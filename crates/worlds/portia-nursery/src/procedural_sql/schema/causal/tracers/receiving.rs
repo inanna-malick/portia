@@ -1,4 +1,4 @@
-use super::{DbProjectionOp, ReceiptEvidence, ReceiptHistory, Tracer};
+use super::{DbProjectionOp, OperationalSqlWorld, ReceiptEvidence, ReceiptHistory, Tracer};
 use std::fmt::Write;
 
 /// Authored physical identifiers for the registry, ledger, and service vocabularies.
@@ -27,6 +27,47 @@ CREATE TABLE $orders ($order_id INTEGER PRIMARY KEY, $sku TEXT NOT NULL, $expect
 CREATE TABLE $receipts ($receipt INTEGER PRIMARY KEY, $order_id INTEGER NOT NULL REFERENCES $orders($order_id), $bin INTEGER NOT NULL REFERENCES $bins($bin), $shift INTEGER NOT NULL, $units INTEGER NOT NULL CHECK($units>0));
 CREATE TABLE $movements ($movement INTEGER PRIMARY KEY ON CONFLICT IGNORE, $receipt INTEGER UNIQUE ON CONFLICT IGNORE REFERENCES $receipts($receipt), $order_id INTEGER NOT NULL REFERENCES $orders($order_id), $bin INTEGER NOT NULL REFERENCES $bins($bin), $shift INTEGER NOT NULL, $units INTEGER NOT NULL CHECK($units>0));
 ")
+}
+
+/// SQLite's two UNIQUE conflict policies silently skip a colliding INSERT or
+/// UPDATE. PostgreSQL keeps the physical keys and skips exactly those rows in a
+/// BEFORE trigger. The statement lock serializes competing writers to this one
+/// world's movements before any row is tested.
+pub(in super::super) fn postgres_triggers(world: &OperationalSqlWorld) -> String {
+    let t = Tracer::from_world(world);
+    let table = t.name("movements");
+    let movement = t.name("movement");
+    let receipt = t.name("receipt");
+    let order = t.name("order_id");
+    let bin = t.name("bin");
+    let shift = t.name("shift");
+    let units = t.name("units");
+    format!("CREATE FUNCTION serialize_movement_writes() RETURNS trigger LANGUAGE plpgsql AS $lock$
+BEGIN
+    PERFORM pg_advisory_xact_lock(TG_RELID::bigint);
+    RETURN NULL;
+END;
+$lock$;
+CREATE TRIGGER serialize_movement_writes BEFORE INSERT OR UPDATE ON {table}
+    FOR EACH STATEMENT EXECUTE FUNCTION serialize_movement_writes();
+
+CREATE FUNCTION ignore_duplicate_movement() RETURNS trigger LANGUAGE plpgsql AS $ignore$
+BEGIN
+    -- SQLite checks NOT NULL and CHECK before applying its UNIQUE conflict policy.
+    IF NEW.{movement} IS NULL OR NEW.{order} IS NULL OR NEW.{bin} IS NULL OR
+       NEW.{shift} IS NULL OR NEW.{units} IS NULL OR NEW.{units} <= 0 THEN
+        RETURN NEW;
+    END IF;
+    IF EXISTS (SELECT 1 FROM {table} AS stored
+               WHERE (stored.{movement} = NEW.{movement} OR stored.{receipt} = NEW.{receipt})
+                 AND (TG_OP = 'INSERT' OR stored.{movement} <> OLD.{movement})) THEN
+        RETURN NULL;
+    END IF;
+    RETURN NEW;
+END;
+$ignore$;
+CREATE TRIGGER ignore_duplicate_movement BEFORE INSERT OR UPDATE ON {table}
+    FOR EACH ROW EXECUTE FUNCTION ignore_duplicate_movement();")
 }
 
 pub(super) fn seed(t: &Tracer, history: ReceiptHistory) -> String {

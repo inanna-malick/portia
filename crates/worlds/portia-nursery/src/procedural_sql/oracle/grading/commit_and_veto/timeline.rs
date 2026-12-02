@@ -151,13 +151,13 @@ mod tests {
             let mut current = before.clone();
             let mut deltas = Vec::new();
             for sql in interim.iter().copied().chain(std::iter::once(approved)) {
-                execute_sqlite_statement(&physical, sql).unwrap();
+                execute_statement(&physical, sql).unwrap();
                 let after = TypedDbSnapshot::capture(&physical).unwrap();
                 deltas.push(current.diff(&after));
                 current = after;
             }
             let expected = portia_sql::clone_backend_to_temp(&db).unwrap();
-            execute_sqlite_statement(&expected, approved).unwrap();
+            execute_statement(&expected, approved).unwrap();
             let expected = TypedDbSnapshot::capture(&expected).unwrap();
             assert_eq!(current, expected);
             super::check_intermediate_commits(&before, &expected, &deltas, &schemas)

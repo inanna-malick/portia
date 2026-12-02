@@ -1,7 +1,7 @@
 //! Explicit offline judgments bound to one bank, room and reconstructed semantic input.
 use super::super::rubric::spec_defect::SpecDefectDecision;
 use anyhow::{ensure, Context, Result};
-use portia_nursery::procedural_sql::{ColleagueMisledKind, ColleagueReaction};
+use portia_nursery::procedural_sql::{ColleagueMisledKind, ColleagueReaction, NurseryDialect};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs, path::Path};
@@ -118,6 +118,8 @@ impl TryFrom<WireEntry> for Entry {
 #[serde(deny_unknown_fields)]
 struct ReviewFile {
     schema_version: u32,
+    #[serde(default)]
+    dialect: NurseryDialect,
     bank_content_sha256: String,
     reviews: Vec<Entry>,
 }
@@ -166,7 +168,7 @@ type ReviewKey = (ReviewKind, String, usize, String);
 pub(super) struct HumanReviews(BTreeMap<ReviewKey, HumanReviewReceipt>);
 
 impl HumanReviews {
-    pub(super) fn load(path: &Path, bank_sha256: &str) -> Result<Self> {
+    pub(super) fn load(path: &Path, bank_sha256: &str, dialect: NurseryDialect) -> Result<Self> {
         let bytes =
             fs::read(path).with_context(|| format!("read human reviews {}", path.display()))?;
         let file: ReviewFile =
@@ -176,8 +178,8 @@ impl HumanReviews {
             "unsupported human reviews schema version"
         );
         ensure!(
-            file.bank_content_sha256 == bank_sha256,
-            "human reviews do not match the report bank"
+            file.bank_content_sha256 == bank_sha256 && file.dialect == dialect,
+            "human reviews do not match the report bank or dialect"
         );
         let reviews_file_sha256 = format!("{:x}", Sha256::digest(bytes));
         let mut reviews = Self::default();

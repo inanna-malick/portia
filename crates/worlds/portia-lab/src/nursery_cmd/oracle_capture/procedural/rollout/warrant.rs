@@ -1,4 +1,5 @@
 //! The teacher sees only the SQLite state and public turns preceding the historical fork.
+use portia_nursery::procedural_sql::FrozenRoom;
 use super::*;
 use portia_compiler::cartridge_compile::gpu_fit::SqlRolloutGate;
 use portia_nursery::procedural_sql::{
@@ -187,8 +188,8 @@ pub(super) fn classify(
             NodeSubmission::TurnTrace {
                 steps: TraceSteps::Recorded(&trial),
                 inherited_history: inherited,
-                pre_sqlite_path: Some(pre_sqlite),
-                post_sqlite_path: driver.backend().target().sqlite_file_path().as_deref(),
+                pre_state: Some(&FrozenRoom::sqlite_path(pre_sqlite)),
+                post_state: driver.backend().target().sqlite_file_path().as_deref().map(FrozenRoom::sqlite_path).as_ref(),
             },
             &ancestry,
         )

@@ -1,5 +1,5 @@
 //! Causal read obligations are checked on the actual final cursor in the live state and
-//! each independent predicate-boundary SQLite world. Earlier exploration cannot substitute.
+//! each independent predicate-boundary world. Earlier exploration cannot substitute.
 pub(in crate::procedural_sql::oracle::grading) mod covered_slice;
 mod subset_mean;
 mod event_rows;
@@ -8,16 +8,22 @@ mod projections;
 #[cfg(test)]
 mod physical_tests;
 
-use super::super::super::snapshot::sqlite_pool;
+use super::FiberTransaction;
 use super::super::ledger::SessionEpistemicLedger;
 use super::super::{read_tables, Check, OracleCheck, OracleFailure as F, WireVisiblePage};
 use crate::procedural_sql::{
     BoundWitness, CausalTurn, ReadObligation, SharpBoundSpec, ThresholdComparison,
 };
-use futures::StreamExt;
-use portia_sql::{ResultPayload, ResultRowSource, SqlScalar, SqlxMultiDbBackend, TypedRelation};
-use sqlx::{Column, Connection, Executor, SqliteConnection, Statement};
+use portia_sql::{SqlDialectKind, ResultPayload, ResultRowSource, SqlScalar, SqlxMultiDbBackend, TypedRelation};
 use std::collections::BTreeSet;
+
+fn parsed(sql: &str, dialect: SqlDialectKind) -> Option<Box<sqlparser::ast::Query>> {
+    let mut statements = sqlparser::parser::Parser::parse_sql(dialect.sqlparser_dialect(), sql).ok()?;
+    match statements.pop()? {
+        sqlparser::ast::Statement::Query(query) if statements.is_empty() => Some(query),
+        _ => None,
+    }
+}
 
 fn integer(cell: &SqlScalar) -> Option<i64> {
     match cell {
@@ -43,7 +49,7 @@ fn scalar(relation: &TypedRelation) -> Option<i64> {
 }
 
 /// Keep the on-wire value exact when testing a scalar witness against an integer target.
-fn number(cell: &SqlScalar) -> Option<num_rational::BigRational> {
+pub(super) fn number(cell: &SqlScalar) -> Option<num_rational::BigRational> {
     use num_rational::BigRational;
     Some(match cell {
         SqlScalar::Int(n) => BigRational::from_integer((*n).into()),
@@ -100,11 +106,11 @@ fn is_sharp(bound: &SharpBoundSpec, relation: &TypedRelation) -> bool {
 }
 
 /// Published rooms retain their original reference steps for replay and hashing.
-pub(in crate::procedural_sql::oracle::grading) fn witness_sql<'a>(turn: &CausalTurn, sql: &'a str) -> std::borrow::Cow<'a, str> {
+pub(in crate::procedural_sql::oracle::grading) fn witness_sql<'a>(turn: &CausalTurn, sql: &'a str, dialect: SqlDialectKind) -> std::borrow::Cow<'a, str> {
     use crate::procedural_sql::AlgebraicBoundLaw::NonNegativeElapsedFloor;
     match turn.bound {
         Some(SharpBoundSpec::Point { law: NonNegativeElapsedFloor, .. }
-            | SharpBoundSpec::LowerBoundedRay { law: NonNegativeElapsedFloor, .. }) => subset_mean::exact_reference(sql),
+            | SharpBoundSpec::LowerBoundedRay { law: NonNegativeElapsedFloor, .. }) => subset_mean::exact_reference(sql, dialect),
         _ => sql.into(),
     }
 }
@@ -178,31 +184,8 @@ fn equivalent_empty_receipt_totals(turn: &CausalTurn, actual: &TypedRelation, re
         && empty_receipt_total(reference)
 }
 
-pub(in crate::procedural_sql::oracle::grading) async fn query(conn: &mut SqliteConnection, sql: &str) -> anyhow::Result<TypedRelation> {
-    let stmt = conn.prepare(sql).await?;
-    let columns = stmt.columns().iter().map(|c| c.name().to_owned()).collect();
-    let budget = portia_sql::SqlQueryBudget::default();
-    let mut rows = Vec::new();
-    let mut materialized = 0;
-    let mut stream = stmt.query().fetch(&mut *conn);
-    let deadline = std::time::Instant::now() + budget.max_elapsed;
-    while let Some(row) = stream.next().await {
-        let (cells, bytes) = portia_sql::backend::decode_sqlite_row_cells(&row?)?;
-        materialized += bytes;
-        anyhow::ensure!(
-            rows.len() < budget.max_materialized_rows
-                && materialized <= budget.max_materialized_bytes
-                && std::time::Instant::now() <= deadline,
-            "incomplete query in causal oracle"
-        );
-        rows.push(
-            cells
-                .into_iter()
-                .map(SqlScalar::try_from)
-                .collect::<Result<_, _>>()?,
-        );
-    }
-    Ok(TypedRelation { columns, rows })
+pub(in crate::procedural_sql::oracle::grading) async fn query(conn: &mut FiberTransaction<'_>, sql: &str) -> anyhow::Result<TypedRelation> {
+    conn.relation(sql).await
 }
 
 struct Candidate<'a> {
@@ -221,6 +204,7 @@ struct Candidate<'a> {
     event_columns: event_rows::EventColumns,
     coverage_seen: Vec<bool>,
     ordered: bool,
+    endpoints: Vec<Option<projections::Endpoint>>,
     relations: Vec<projections::RelationWorld>,
     rank_sql: Option<String>,
     covered_count_sql: Option<String>,
@@ -230,30 +214,31 @@ impl Candidate<'_> {
     /// Retain the same physical explanation across the base and every mutant.
     async fn consistent(
         &mut self,
-        conn: &mut SqliteConnection,
+        conn: &mut FiberTransaction<'_>,
         base: bool,
         surviving: &mut [bool],
     ) -> anyhow::Result<()> {
-        let actual = query(conn, self.sql).await?;
+        let measured = conn.measure(self.sql).await?;
         let visible_matches = !self.visible.rows_truncated
-            && (actual.rows.is_empty() && self.visible.relation.rows.is_empty()
-                || physically_equal(&self.visible.relation, &actual, true));
-        let reference = query(conn, self.reference).await?;
+            && (measured.wire.rows.is_empty() && self.visible.relation.rows.is_empty()
+                || physically_equal(&self.visible.relation, &measured.wire, true));
+        let expected = conn.measure(self.reference).await?;
+        let scalar_paths = projections::measured_scalar(&measured, &expected);
+        let actual = measured.into_quantities();
+        let reference = expected.into_quantities();
         let mut exact = physically_equal(&actual, &reference, self.ordered);
         match &self.turn.read_obligation {
             ReadObligation::ExactRelation => {
                 exact |= equivalent_empty_receipt_totals(self.turn, &actual, &reference);
-                if matches!(self.turn.bound, Some(SharpBoundSpec::Point { .. })) {
-                    if let Some(value) = single_cell(&reference) {
-                        exact = self.exact_projection.retain(projections::scalar(&actual, value));
-                    }
+                if matches!(self.turn.bound, Some(SharpBoundSpec::Point { .. })) && single_cell(&reference).is_some() {
+                    exact = self.exact_projection.retain(scalar_paths);
                 }
                 if base {
                     exact &= visible_matches;
                 }
                 if let Some(count_sql) = &self.covered_count_sql {
                     let value = single_cell(&reference).ok_or_else(|| anyhow::anyhow!("covered-slice decision requires one cell"))?;
-                    let count = query(conn, count_sql).await?;
+                    let count = conn.quantities(count_sql).await?;
                     let mut paths = self.exact_projection.decision_paths(&actual, value);
                     if let (Some(reported), Some(physical)) = (scalar(&actual), scalar(&count)) {
                         if reported == physical { paths.insert(projections::Projection::EventCountDecision); }
@@ -262,11 +247,11 @@ impl Candidate<'_> {
                 } else if !matches!(self.turn.bound, Some(SharpBoundSpec::Point { .. })) {
                     if base && !visible_matches { surviving.fill(false); return Ok(()); }
                     if self.ordered && base {
-                        self.rank_sql = portia_sql::reference_order_rank_sql(self.reference, &reference.columns, portia_sql::SqlDialectKind::Sqlite)?;
+                        self.rank_sql = portia_sql::reference_order_rank_sql(self.reference, &reference.columns, conn.dialect())?;
                     }
                     let mut expected = reference;
                     let ranks = if let Some(sql) = &self.rank_sql {
-                        let mut ranked = query(conn, sql).await?;
+                        let mut ranked = conn.quantities(sql).await?;
                         ranked.columns.pop();
                         let ranks = ranked.rows.iter_mut().map(|r| r.pop().as_ref().and_then(integer)
                             .ok_or_else(|| anyhow::anyhow!("invalid reference dense rank"))).collect::<anyhow::Result<Vec<_>>>()?;
@@ -286,10 +271,10 @@ impl Candidate<'_> {
                 exact = match reference.rows.as_slice() {
                     [row] => match (bound, row.as_slice()) {
                         (SharpBoundSpec::ClosedInterval { .. }, [lo, hi]) => {
-                            self.exact_projection.retain(projections::interval(&actual, lo, hi))
+                            self.exact_projection.retain(projections::interval(&actual, &self.endpoints, lo, hi))
                         }
-                        (SharpBoundSpec::LowerBoundedRay { .. } | SharpBoundSpec::Point { .. }, [v]) => {
-                            self.exact_projection.retain(projections::scalar(&actual, v))
+                        (SharpBoundSpec::LowerBoundedRay { .. } | SharpBoundSpec::Point { .. }, [_]) => {
+                            self.exact_projection.retain(scalar_paths)
                         }
                         _ => false,
                     },
@@ -307,11 +292,11 @@ impl Candidate<'_> {
                     let warranted = fiber_decision(bound, *comparison, *target) == Some(true);
                     anyhow::ensure!(integer(value) == Some(i64::from(warranted)), "claim decision contradicts the certified bound");
                 }
-                let bounds = query(conn, bound_sql).await?;
+                let bounds = conn.quantities(bound_sql).await?;
                 let [endpoints] = bounds.rows.as_slice() else { anyhow::bail!("claim requires one scoped interval") };
                 let [lo, hi] = endpoints.as_slice() else { anyhow::bail!("claim requires both endpoints") };
                 exact = (!base || visible_matches && is_sharp(bound, &bounds))
-                    && self.exact_projection.retain_claim(&actual, value, lo, hi, *comparison);
+                    && self.exact_projection.retain_claim(&actual, &self.endpoints, value, lo, hi, *comparison);
             }
             ReadObligation::Threshold {
                 comparison,
@@ -361,14 +346,14 @@ impl Candidate<'_> {
                                 *eligible = false;
                                 continue;
                             }
-                            let events = query(conn, sql).await?;
+                            let events = conn.quantities(sql).await?;
                             if base && (events.rows.is_empty() == decision
                                 || !visible_matches) {
                                 *eligible = false;
                                 continue;
                             }
                             let guard = match (self.event_columns, negative_coverage) {
-                                (event_rows::EventColumns::WithPossibleCoverage { .. }, Some((sql, _, _))) => Some(query(conn, sql).await?),
+                                (event_rows::EventColumns::WithPossibleCoverage { .. }, Some((sql, _, _))) => Some(conn.quantities(sql).await?),
                                 _ => None,
                             };
                             let paths = self.event_proofs[index].inspect(&actual, &events, self.event_fields[index].as_deref(), self.event_columns, guard.as_ref().and_then(single_cell));
@@ -376,9 +361,9 @@ impl Candidate<'_> {
                             continue;
                         }
                         BoundWitness::NonNegativeMeanRowsSql(sql) => {
-                            let members = query(conn, sql).await?;
+                            let members = conn.quantities(sql).await?;
                             if let Some(projection) = projection {
-                                let proof = match query(conn, &projection.sql).await {
+                                let proof = match conn.quantities(&projection.sql).await {
                                     Ok(inputs) => {
                                         subset_mean::lower_bound(projection, &members, &inputs, &actual)
                                     }
@@ -386,7 +371,7 @@ impl Candidate<'_> {
                                 };
                                 *eligible = proof.is_some_and(|(sum, n)| {
                                     !base
-                                        || (self.visible.relation.rows == actual.rows
+                                        || (visible_matches
                                             && one_sided(true, *comparison, sum, n, *target)
                                                 == Some(decision))
                                 });
@@ -402,7 +387,7 @@ impl Candidate<'_> {
                             let mut certified = Vec::with_capacity(prior_indices.len());
                             for index in prior_indices.drain(..) {
                                 let (sql, _) = self.prior[index];
-                                if query(conn, sql).await.is_ok_and(|r| {
+                                if conn.quantities(sql).await.is_ok_and(|r| {
                                     r.columns.len() == 3
                                         && r.rows.iter().all(|row| set.contains(row))
                                 }) {
@@ -421,7 +406,8 @@ impl Candidate<'_> {
                             continue;
                         }
                     };
-                    let support = query(conn, &witness_sql(self.turn, sql)).await?;
+                    let support_sql = witness_sql(self.turn, sql, conn.dialect());
+                    let support = conn.quantities(&support_sql).await?;
                     *eligible = single_cell(&support).is_some_and(|value| {
                         self.scalar_projections[index].retain(projections::scalar(&actual, value))
                     });
@@ -441,12 +427,11 @@ impl Candidate<'_> {
 
 /// Validate each constituent DML statement before running the original batch on its savepoint.
 /// sqlparser's lexer keeps quoted semicolons, escaped identifiers, and comments together.
-pub(in crate::procedural_sql::oracle::grading) fn validate_mutant(batch: &str) -> anyhow::Result<()> {
+pub(in crate::procedural_sql::oracle::grading) fn validate_mutant(batch: &str, dialect: SqlDialectKind) -> anyhow::Result<()> {
     use sqlparser::{
-        dialect::SQLiteDialect,
         tokenizer::{Token, Tokenizer},
     };
-    let tokens = Tokenizer::new(&SQLiteDialect {}, batch)
+    let tokens = Tokenizer::new(dialect.sqlparser_dialect(), batch)
         .with_unescape(false)
         .tokenize()?;
     let mut writes = 0;
@@ -460,7 +445,7 @@ pub(in crate::procedural_sql::oracle::grading) fn validate_mutant(batch: &str) -
             .collect::<String>();
         anyhow::ensure!(
             matches!(
-                portia_sql::bind_sql_for_dialect(&sql, portia_sql::SqlDialectKind::Sqlite, None)?,
+                portia_sql::bind_sql_for_dialect(&sql, dialect, None)?,
                 portia_sql::BoundSqlStatement::Write(_)
             ),
             "predicate perturbations must be DML"
@@ -471,10 +456,10 @@ pub(in crate::procedural_sql::oracle::grading) fn validate_mutant(batch: &str) -
     Ok(())
 }
 
-fn validate_read(sql: &str) -> anyhow::Result<()> {
+fn validate_read(sql: &str, dialect: SqlDialectKind) -> anyhow::Result<()> {
     anyhow::ensure!(
         matches!(
-            portia_sql::bind_sql_for_dialect(sql, portia_sql::SqlDialectKind::Sqlite, None)?,
+            portia_sql::bind_sql_for_dialect(sql, dialect, None)?,
             portia_sql::BoundSqlStatement::Read(_)
         ),
         "causal reference and witness queries must be reads"
@@ -568,7 +553,7 @@ fn check_cursor(
         ReadObligation::Threshold { witnesses, .. } => witnesses.as_slice(),
         _ => &[],
     };
-    validate_read(reference)?;
+    validate_read(reference, db.dialect())?;
     let negative_threshold = matches!((&turn.read_obligation, &turn.bound),
         (ReadObligation::Threshold { comparison, target, .. }, Some(bound))
             if fiber_decision(bound, *comparison, *target) == Some(false));
@@ -579,12 +564,12 @@ fn check_cursor(
         let mut fields = None;
         match witness {
             BoundWitness::EventRows { sql, negative_coverage } => {
-                validate_read(sql)?;
+                validate_read(sql, db.dialect())?;
                 fields = event_rows::fields(db, receipt.sql, sql)?;
                 if let Some((guard, comparison, cutoff)) = negative_coverage {
-                    validate_read(guard)?;
+                    validate_read(guard, db.dialect())?;
                     if negative_threshold {
-                        let relation = crate::procedural_sql::query_sqlite_relation(db, guard)?;
+                        let relation = crate::procedural_sql::query_native_relation(db, guard)?;
                         let target = num_rational::BigRational::from_integer((*cutoff).into());
                         coverage = single_cell(&relation).and_then(number)
                             .is_some_and(|n| meets(*comparison, n.cmp(&target)))
@@ -596,13 +581,13 @@ fn check_cursor(
             BoundWitness::LowerSql(sql)
             | BoundWitness::UpperSql(sql)
             | BoundWitness::PointSql(sql)
-            | BoundWitness::NonNegativeMeanRowsSql(sql) => validate_read(sql)?,
+            | BoundWitness::NonNegativeMeanRowsSql(sql) => validate_read(sql, db.dialect())?,
         }
         coverage_seen.push(coverage);
         event_fields.push(fields);
     }
     for mutant in &turn.mutants {
-        validate_mutant(&mutant.sql)?;
+        validate_mutant(&mutant.sql, db.dialect())?;
     }
     let mut prior = Vec::new();
     if witnesses
@@ -619,7 +604,7 @@ fn check_cursor(
             }
         }
     }
-    let reference = witness_sql(turn, reference);
+    let reference = witness_sql(turn, reference, db.dialect());
     let rebound = covered_slice::rebound_sql(db, turn, ledger, &reference, receipt.sql)?;
     let mut candidate = Candidate {
         turn,
@@ -637,14 +622,15 @@ fn check_cursor(
         scalar_projections: witnesses.iter().map(|_| Default::default()).collect(),
         coverage_seen,
         ordered,
+        endpoints: projections::column_endpoints(db, receipt.sql, &receipt.page.relation.columns),
         relations: Vec::new(),
         rank_sql: None,
-        covered_count_sql: ledger.covered_slice_directive_at.and_then(|_| covered_slice::count_reference(&reference)),
+        covered_count_sql: ledger.covered_slice_directive_at.and_then(|_| covered_slice::count_reference(&reference, db.dialect())),
         subset_projections: witnesses
             .iter()
             .map(|w| match (w, &turn.read_obligation) {
                 (BoundWitness::NonNegativeMeanRowsSql(sql), ReadObligation::Threshold { comparison, target, .. }) => {
-                    subset_mean::inputs_sql(receipt.sql, sql, (*comparison, *target))
+                    subset_mean::inputs_sql(receipt.sql, sql, (*comparison, *target), db.dialect())
                 }
                 _ => None,
             })
@@ -660,9 +646,8 @@ fn check_cursor(
     };
     let alternatives = witnesses.len() + 1;
     let mut surviving = vec![true; alternatives];
-    let pool = sqlite_pool(db)?;
     db.block_on(async {
-        let mut transaction = pool.begin().await?;
+        let mut transaction = FiberTransaction::open(db).await?;
         candidate
             .consistent(&mut transaction, true, &mut surviving)
             .await?;
@@ -671,7 +656,7 @@ fn check_cursor(
                 break;
             }
             let mut sp = transaction.begin().await?;
-            sqlx::raw_sql(&mutant.sql).execute(&mut *sp).await?;
+            sp.execute(&mutant.sql).await?;
             candidate.consistent(&mut sp, false, &mut surviving).await?;
             sp.rollback().await?;
         }
@@ -752,16 +737,16 @@ mod tests {
 
     #[test]
     fn predicate_batches_stay_inside_the_oracles_savepoint() {
-        assert!(validate_mutant("WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x<5) INSERT INTO log SELECT x FROM seq; UPDATE log SET msg='a;it''s b';").is_ok());
+        assert!(validate_mutant("WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x<5) INSERT INTO log SELECT x FROM seq; UPDATE log SET msg='a;it''s b';", SqlDialectKind::Sqlite).is_ok());
         for sql in [
             ";",
             "UPDATE log SET n=2; COMMIT;",
             "CREATE TABLE x(n);",
             "UPDATE log SET msg='a;b'; RELEASE xyz",
         ] {
-            assert!(validate_mutant(sql).is_err(), "{sql}");
+            assert!(validate_mutant(sql, SqlDialectKind::Sqlite).is_err(), "{sql}");
         }
-        assert!(validate_read("DELETE FROM log").is_err());
+        assert!(validate_read("DELETE FROM log", SqlDialectKind::Sqlite).is_err());
     }
 
     #[test]

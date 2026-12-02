@@ -32,6 +32,10 @@ pub enum Domain {
     TreasuryAndSettlement,
     SolarAndGridTelemetry,
     RetailPromotionsAndInventory,
+    CadastralSurvey,
+    MusicEngraving,
+    Bookbinding,
+    Typesetting,
 }
 
 impl Domain {
@@ -47,13 +51,17 @@ impl Domain {
         Self::SolarAndGridTelemetry,
         Self::RetailPromotionsAndInventory,
     ];
-    pub fn inventory(
-        partition: CategoryPartition,
-    ) -> Result<&'static [Self; 4], QuantitativeError> {
+    pub const FRESH: [Self; 4] = [
+        Self::CadastralSurvey,
+        Self::MusicEngraving,
+        Self::Bookbinding,
+        Self::Typesetting,
+    ];
+    pub const fn inventory(partition: CategoryPartition) -> &'static [Self; 4] {
         match partition {
-            CategoryPartition::CalibrationFit => Ok(&Self::FIT),
-            CategoryPartition::InternalDev => Ok(&Self::DEV),
-            CategoryPartition::InternalFresh => Err(QuantitativeError::Sealed),
+            CategoryPartition::CalibrationFit => &Self::FIT,
+            CategoryPartition::InternalDev => &Self::DEV,
+            CategoryPartition::InternalFresh => &Self::FRESH,
         }
     }
     pub const fn entity_slugs(self) -> [&'static str; 3] {
@@ -66,6 +74,10 @@ impl Domain {
             Self::TreasuryAndSettlement => ["settlement_amount", "wire_batch", "clearing_id"],
             Self::SolarAndGridTelemetry => ["metered_energy", "inverter_string", "substation_id"],
             Self::RetailPromotionsAndInventory => ["beverage_case", "store_display", "promotion_id"],
+            Self::CadastralSurvey => ["survey_traverse", "boundary_chain", "cairn_mark"],
+            Self::MusicEngraving => ["engraved_duration", "motif_voice", "barline_mark"],
+            Self::Bookbinding => ["folio_gathering", "binding_quire", "quiremark"],
+            Self::Typesetting => ["typeset_depth", "galley_measure", "compositor_slug"],
         }
     }
 
@@ -75,6 +87,10 @@ impl Domain {
             Self::WarehouseAndFreight | Self::ClinicalAndLabReagents | Self::SolarAndGridTelemetry => 1000,
             Self::BatchManufacturing | Self::TreasuryAndSettlement => 100,
             Self::RetailPromotionsAndInventory => 12,
+            Self::CadastralSurvey => 22,
+            Self::MusicEngraving => 16,
+            Self::Bookbinding => 25,
+            Self::Typesetting => 20,
         }
     }
 
@@ -88,6 +104,10 @@ impl Domain {
             Self::TreasuryAndSettlement => ("USD", "¢"),
             Self::SolarAndGridTelemetry => ("kWh", "Wh"),
             Self::RetailPromotionsAndInventory => ("case", "bottle"),
+            Self::CadastralSurvey => ("chain", "yard"),
+            Self::MusicEngraving => ("semibreve", "semiquaver"),
+            Self::Bookbinding => ("quire", "sheet"),
+            Self::Typesetting => ("point", "twip"),
         };
         match scale {
             UnitScale::Native => large,
@@ -224,8 +244,8 @@ impl fmt::Display for MagnitudeProfile {
 
 #[derive(Debug, Clone, Eq, PartialEq, thiserror::Error)]
 pub enum QuantitativeError {
-    #[error("InternalFresh is sealed; no quantitative domain inventory is available")]
-    Sealed,
+    #[error("InternalFresh quantitative worlds are reserved for frozen evaluation")]
+    FreshAcquisitionForbidden,
     #[error("quantitative domain does not belong to root partition {0:?}")]
     DomainMismatch(LatentRootId),
     #[error("invalid quantitative tape or pair: {0}")]

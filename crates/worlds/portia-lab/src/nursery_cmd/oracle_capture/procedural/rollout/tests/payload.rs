@@ -129,7 +129,7 @@ fn committed_read_fork_measures_pre_token_state_and_restores_exact_pair_in_fit_e
         node,
         None,
         &node_runner::NodeParentFrontier::root(),
-        dir.path(),
+        &portia_nursery::procedural_sql::NurseryDatabaseSweep::start(Default::default())?,
         &ProceduralTreeRunConfig {
             self_check: true,
             structural_only: true,

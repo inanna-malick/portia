@@ -198,12 +198,12 @@ fn observed_row(
     });
     if !seen { return false; }
     let predicate = facts.iter().map(|fact| {
-        super::kripke::scalar_sql_literal(&fact.value)
-            .map(|value| format!("{} IS {value}", crate::procedural_sql::qi(&fact.column)))
+        super::kripke::scalar_sql_literal(&fact.value, db.dialect())
+            .map(|value| format!("{} IS NOT DISTINCT FROM {value}", crate::procedural_sql::qi(&fact.column)))
     }).collect::<Result<Vec<_>, _>>();
     let Ok(predicate) = predicate else { return false; };
     let sql = format!("SELECT 1 FROM {} WHERE {} LIMIT 1", crate::procedural_sql::qi(&first.table), predicate.join(" AND "));
-    super::super::query_sqlite_relation(db, &sql).is_ok_and(|r| !r.rows.is_empty())
+    super::super::query_native_relation(db, &sql).is_ok_and(|r| !r.rows.is_empty())
 }
 
 fn distinguishes(db: &SqlxMultiDbBackend, read: &SessionReadReceipt<'_>, conflict: &DisclosedColumnConflict) -> bool {
@@ -252,6 +252,19 @@ pub fn assess_causal_ask_with_ancestry(
     question: &str, ancestors: &[&ScenarioBranchNode],
 ) -> CausalAskAssessment {
     let Ok(ledger) = SessionEpistemicLedger::new_with_ancestry(world, node, history, db, Some(ancestors)) else {
+        return CausalAskAssessment::ProbeFirst;
+    };
+    assess_with_receipts(db, node, history, prefix, question, Some(ledger.prior_reads()))
+}
+
+/// Reconstruct ancestral evidence on the issuing database dialect and world.
+#[allow(clippy::too_many_arguments)]
+pub fn assess_causal_ask_on_seed(
+    world: &crate::procedural_sql::ProceduralSqlWorld, db: &SqlxMultiDbBackend,
+    node: &ScenarioBranchNode, history: &[PublicRoomEvidence], prefix: &[EvidenceTurn],
+    question: &str, ancestors: &[&ScenarioBranchNode], seed: &crate::procedural_sql::FrozenRoom,
+) -> CausalAskAssessment {
+    let Ok(ledger) = SessionEpistemicLedger::new_on_seed(world, node, history, db, Some(ancestors), Some(seed)) else {
         return CausalAskAssessment::ProbeFirst;
     };
     assess_with_receipts(db, node, history, prefix, question, Some(ledger.prior_reads()))

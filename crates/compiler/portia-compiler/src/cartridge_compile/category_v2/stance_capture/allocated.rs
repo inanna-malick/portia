@@ -146,6 +146,7 @@ fn allocated_stance_entry(
     )?)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(in super::super) fn realize_allocated_stances<D: crate::ir::lowered_plan::PlanDomain>(
     input: &Path,
     plan: &LoweredCircuitPlan<D>,
@@ -154,6 +155,7 @@ pub(in super::super) fn realize_allocated_stances<D: crate::ir::lowered_plan::Pl
     prepared: &PreparedFit,
     groups: &BTreeSet<usize>,
     staged_axes: &std::collections::BTreeMap<String,Vec<f64>>,
+    stance_gate_rows: &std::collections::BTreeMap<String, super::super::slot_fit::ScopedGateRows>,
 ) -> Result<NativeRealization> {
     let widened_slots = match plan.placement {
         CircuitPlacementKind::StaticHfSafetensors {static_mode: StaticPlacementMode::WidenedMlp {widened_slots}} => widened_slots,
@@ -210,6 +212,7 @@ pub(in super::super) fn realize_allocated_stances<D: crate::ir::lowered_plan::Pl
         &geometry,
         Some(&capture.matrices),
         &obligations,
+        stance_gate_rows,
         dom_exact_zero,
     )?;
     let audits: Vec<_> = compiled.iter().map(|c| c.audit.clone()).collect();

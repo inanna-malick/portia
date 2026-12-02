@@ -4245,9 +4245,11 @@ name = "portia-nursery"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "futures",
  "hex",
  "lark-bpe-proptest",
+ "nix 0.29.0",
  "num-rational",
  "num-traits",
  "portia-compiler",

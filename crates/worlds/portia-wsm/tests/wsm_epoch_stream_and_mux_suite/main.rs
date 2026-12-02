@@ -21,6 +21,7 @@ use portia_compiler::export_safetensors::{
 use portia_compiler::wire::{WireCartridgeManifestJson, WireSlotEntryJson};
 use portia_core::LayerIndex;
 use portia_wsm::category::stream_epochs::{
+    StreamCartridge,
     run_unbounded_category_epoch_stream, EpochManifest, EpochStreamConfig, EpochTransitionRecord,
     LiveTwinEpochExecutor, StreamTwin, TwinEvaluation, EPOCH_MANIFEST_SCHEMA_VERSION,
 };
@@ -300,7 +301,7 @@ fn epoch_stream_swaps_cartridge_three_times_preserves_snapshots_and_tracks_ancho
         domain: Some(CategoryDomainKind::Discourse),
         use_independent_renderer: false,
         max_items: Some(12),
-        watch_cartridge: Some(watch_path.clone()),
+        cartridge: StreamCartridge::Watch(watch_path.clone()),
         max_anchor_replays_per_epoch: 16,
     };
 
@@ -461,7 +462,7 @@ fn epoch_stream_handles_stock_none_cartridge_and_respects_anchor_replay_cap() {
         domain: None,
         use_independent_renderer: true,
         max_items: Some(4),
-        watch_cartridge: None,
+        cartridge: StreamCartridge::Stock,
         max_anchor_replays_per_epoch: 4,
     };
     let mut stock_exec = MockEpochExec::new(None, BTreeMap::new(), BTreeMap::new());
@@ -503,7 +504,7 @@ fn epoch_stream_handles_stock_none_cartridge_and_respects_anchor_replay_cap() {
         domain: Some(CategoryDomainKind::Reduction),
         use_independent_renderer: false,
         max_items: Some(8),
-        watch_cartridge: Some(watch_path.clone()),
+        cartridge: StreamCartridge::Watch(watch_path.clone()),
         max_anchor_replays_per_epoch: 2,
     };
     let mut capped_exec = MockEpochExec::new(

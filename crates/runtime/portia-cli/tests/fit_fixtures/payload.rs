@@ -141,6 +141,7 @@ fn two_live_stock_read_forks_fit_and_reload_the_warranted_payload_receiver() -> 
         Some(&lexicon),
     )?;
     let bank = json_file(&bank_path)?;
+    ensure!(bank["partition"] == "calibration_train");
     let checkpoint = dir.join("models--Qwen--Qwen3.5-0.8B/snapshots/tiny-stage-fixture");
     let mut cmd = python();
     cmd.arg("--write-checkpoint")
@@ -178,7 +179,9 @@ fn two_live_stock_read_forks_fit_and_reload_the_warranted_payload_receiver() -> 
             .arg(&path);
         command(record)?;
         let bytes = fs::read(&path)?;
-        reports.insert(digest(&bytes), serde_json::from_slice::<Value>(&bytes)?);
+        let report: Value = serde_json::from_slice(&bytes)?;
+        ensure!(report["dialect"] == "sqlite");
+        reports.insert(digest(&bytes), report);
         harvest.arg("--rollout-report").arg(&path);
     }
     ensure!(
@@ -361,5 +364,58 @@ fn two_live_stock_read_forks_fit_and_reload_the_warranted_payload_receiver() -> 
         dir.join("verified-loaded-payload.json"),
         serde_json::to_vec(&loaded)?,
     )?;
+    postgres_episode(&repo, &lab, &checkpoint, &candidate, &dir, &release.replay_sha256)?;
+    Ok(())
+}
+
+/// Exercise the same installed Read bank on a fresh held-out PostgreSQL world.
+fn postgres_episode(repo: &Path, lab: &Path, checkpoint: &Path, candidate: &Path,
+    dir: &Path, release_sha256: &str) -> Result<()> {
+    use portia_sql::session::{parse_sql_tool_response_wire, ParsedSqlToolResponse};
+    let report_path = dir.join("postgres-episode.json");
+    let trace_path = dir.join("postgres-worker.jsonl");
+    fs::File::create(&trace_path)?;
+    let mut live = live_nursery(repo, lab, checkpoint, candidate);
+    live.env("PORTIA_CLI_BIN", env!("CARGO_BIN_EXE_portia-cli"))
+        .env("PORTIA_ALLOW_WIND_TUNNEL", "1")
+        .args(["--dialect", "postgres", "--episodes", "1", "--seed", "17", "--only-node", "0",
+            "--max-turns", "5", "--structural-only", "--decode-preset", "wind-tunnel-rapid"])
+        .arg("--out-json").arg(&report_path)
+        .arg("--trace-jsonl").arg(&trace_path);
+    command(live)?;
+    let report = json_file(&report_path)?;
+    let candidate_sha = digest(fs::read(candidate)?);
+    ensure!(report["dialect"] == "postgres" && report["bank_partition"] == "held_out_eval" && report["self_check"] == false
+        && report["cartridge_sha256"] == candidate_sha);
+    let ready = fs::read_to_string(trace_path)?.lines().map(serde_json::from_str::<Value>)
+        .collect::<serde_json::Result<Vec<_>>>()?.into_iter()
+        .find(|entry| entry["event"] == "worker_ready"
+            && entry["provenance"]["cartridge_sha256"] == candidate_sha)
+        .context("missing mounted PostgreSQL worker")?;
+    let worker = &ready["provenance"];
+    ensure!(worker["actual_model_loaded"] == true && worker["cartridge_mounted"] == true
+        && worker["measured_hello"]["mounted_banks_sha256"] == release_sha256);
+    let room = &report["episodes"][0]["nodes"][0];
+    ensure!(room["wire_style"] == "post_think_direct" && room["observed_status"] == "completed");
+    let socket: EpisodeWireSpan = serde_json::from_value(room["sql_socket_span"].clone())?;
+    let EpisodeSpanKind::EnvironmentSocket { socket: descriptor, turn_index: 0 } = socket.kind
+        else { anyhow::bail!("missing byte-zero SQL environment") };
+    ensure!(descriptor.dialect == portia_sql::SqlDialectKind::Postgres
+        && socket.text == descriptor.system_envelope() && !socket.token_ids.is_empty());
+    let turns = room["turns"].as_array().context("missing PostgreSQL turns")?;
+    let mut catalog = false;
+    let mut read = false;
+    for turn in turns {
+        let response = parse_sql_tool_response_wire(turn["observation"].as_str().context("missing SQL response")?)
+            .map_err(anyhow::Error::msg)?;
+        match (turn["action"]["mode"].as_str(), response) {
+            (Some("probe"), ParsedSqlToolResponse::ProbeOk { ddl_or_catalog }) =>
+                catalog |= !ddl_or_catalog.is_empty(),
+            (Some("read"), ParsedSqlToolResponse::ReadOk { relation, .. }) =>
+                read |= catalog && !relation.rows.is_empty(),
+            _ => {}
+        }
+    }
+    ensure!(read, "expected a measured Read on a discovered PostgreSQL table");
     Ok(())
 }

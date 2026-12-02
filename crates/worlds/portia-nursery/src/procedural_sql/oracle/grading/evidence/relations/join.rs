@@ -1,15 +1,19 @@
 //! Reconstruct a joined singleton from complete, separately observed keyed rows.
-use super::{expression, observed_query, parse, physically_equal, select, Reads, WireVisiblePage};
-use crate::procedural_sql::{qi, query_sqlite_relation, CausalTurn};
+use super::{catalog_key, expression, observed_query, parse, physically_equal, query_complete_receipt, select, Reads, WireVisiblePage};
+use crate::procedural_sql::{qi, CausalTurn};
 use anyhow::Result;
-use portia_sql::{BoundReadQuery, BoundSqlStatement, SqlxMultiDbBackend};
+use portia_sql::{BoundReadQuery, BoundSqlStatement, SqlDialectKind, SqlxMultiDbBackend, TableName};
 use sqlparser::ast::{
-    BinaryOperator, Expr, GroupByExpr, JoinConstraint, JoinOperator, Query, Select, SelectItem,
+    BinaryOperator, Expr, GroupByExpr, Ident, JoinConstraint, JoinOperator, Query, Select, SelectItem,
     SetExpr, TableAlias, TableFactor, Value,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) fn base_table(source: &TableFactor) -> Option<(&str, TableAlias)> {
+fn resolved(ident: &Ident, dialect: SqlDialectKind) -> String {
+    catalog_key(TableName::from_ast_ident(ident, dialect).as_str(), dialect)
+}
+
+pub(super) fn base_table(source: &TableFactor, dialect: SqlDialectKind) -> Option<(String, TableAlias)> {
     let TableFactor::Table {
         name,
         alias,
@@ -26,7 +30,7 @@ pub(super) fn base_table(source: &TableFactor) -> Option<(&str, TableAlias)> {
         name: ident.clone(),
         columns: Vec::new(),
     });
-    alias.columns.is_empty().then_some((&ident.value, alias))
+    alias.columns.is_empty().then(|| (resolved(ident, dialect), alias))
 }
 
 pub(super) fn row_projection(s: &Select) -> bool {
@@ -43,11 +47,11 @@ pub(super) fn row_projection(s: &Select) -> bool {
         })
 }
 
-pub(super) fn column<'a>(expr: &'a Expr, qualifier: &str) -> Option<&'a str> {
+pub(super) fn column(expr: &Expr, qualifier: &Ident, dialect: SqlDialectKind) -> Option<String> {
     match expr {
-        Expr::Identifier(id) => Some(&id.value),
+        Expr::Identifier(id) => Some(resolved(id, dialect)),
         Expr::CompoundIdentifier(parts) => match parts.as_slice() {
-            [table, id] if table.value.eq_ignore_ascii_case(qualifier) => Some(&id.value),
+            [table, id] if TableName::from_ast_ident(table, dialect) == TableName::from_ast_ident(qualifier, dialect) => Some(resolved(id, dialect)),
             _ => None,
         },
         _ => None,
@@ -56,29 +60,29 @@ pub(super) fn column<'a>(expr: &'a Expr, qualifier: &str) -> Option<&'a str> {
 
 // A row returned by WHERE fk = <literal> discloses that join key even if the
 // SELECT list omitted it. Use the agent's literal itself in the reconstruction.
-fn equalities(expr: &Expr, qualifier: &str, values: &mut BTreeMap<String, String>) {
+fn equalities(expr: &Expr, qualifier: &Ident, dialect: SqlDialectKind, values: &mut BTreeMap<String, String>) {
     let Expr::BinaryOp { left, op, right } = expr else {
         if let Expr::IsNull(operand) = expr {
-            if let Some(name) = column(operand, qualifier) { values.insert(name.to_ascii_lowercase(), "NULL".into()); }
+            if let Some(name) = column(operand, qualifier, dialect) { values.insert(name, "NULL".into()); }
         }
         if let Expr::Nested(inner) = expr {
-            equalities(inner, qualifier, values);
+            equalities(inner, qualifier, dialect, values);
         }
         return;
     };
     match op {
         BinaryOperator::And => {
-            equalities(left, qualifier, values);
-            equalities(right, qualifier, values);
+            equalities(left, qualifier, dialect, values);
+            equalities(right, qualifier, dialect, values);
         }
         BinaryOperator::Eq => {
             for (lhs, rhs) in [(left, right), (right, left)] {
                 if let (
                     Some(key),
                     Expr::Value(Value::SingleQuotedString(_) | Value::Number(_, _)),
-                ) = (column(lhs, qualifier), rhs.as_ref())
+                ) = (column(lhs, qualifier, dialect), rhs.as_ref())
                 {
-                    values.insert(key.to_ascii_lowercase(), rhs.to_string());
+                    values.insert(key, rhs.to_string());
                 }
             }
         }
@@ -86,19 +90,19 @@ fn equalities(expr: &Expr, qualifier: &str, values: &mut BTreeMap<String, String
     }
 }
 
-struct Side<'a> {
-    name: &'a str,
+struct Side {
+    name: String,
     alias: TableAlias,
     columns: Vec<String>,
 }
 
-impl<'a> Side<'a> {
-    fn new(source: &'a TableFactor, bound: &BoundReadQuery) -> Option<Self> {
-        let (name, alias) = base_table(source)?;
+impl Side {
+    fn new(source: &TableFactor, bound: &BoundReadQuery, dialect: SqlDialectKind) -> Option<Self> {
+        let (name, alias) = base_table(source, dialect)?;
         let columns: Option<Vec<_>> = bound
             .column_refs
             .iter()
-            .filter(|(table, _)| table.as_str().eq_ignore_ascii_case(name))
+            .filter(|(table, _)| catalog_key(table.as_str(), dialect) == name)
             .map(|(_, col)| col.clone())
             .collect();
         Some(Self {
@@ -114,7 +118,7 @@ impl<'a> Side<'a> {
             if page.rows_truncated {
                 continue;
             }
-            let Some(q) = parse(sql) else { continue };
+            let Some(q) = parse(sql, db.dialect()) else { continue };
             let Some(s) = select(&q) else { continue };
             let [from] = s.from.as_slice() else { continue };
             if q.with.is_some() || !row_projection(s) {
@@ -124,33 +128,33 @@ impl<'a> Side<'a> {
             // query intact so a change of label or membership replays on each mutant.
             let mut sources = std::iter::once(&from.relation)
                 .chain(from.joins.iter().map(|join| &join.relation))
-                .filter_map(base_table)
-                .filter(|(name, _)| name.eq_ignore_ascii_case(self.name));
+                .filter_map(|source| base_table(source, db.dialect()))
+                .filter(|(name, _)| name == &self.name);
             let Some((_, alias)) = sources.next() else { continue };
             if sources.next().is_some() {
                 continue;
             }
-            let origins = portia_sql::projected_origins(db, sql, self.name)?;
+            let origins = portia_sql::projected_origins(db, sql, &self.name)?;
             let labels = &page.relation.columns;
             let mut available = BTreeMap::new();
             // An unqualified predicate on a joined row may constrain another
             // table. Only direct physical projections supply keys in that case.
             if from.joins.is_empty() {
                 if let Some(predicate) = &s.selection {
-                    equalities(predicate, &alias.name.value, &mut available);
+                    equalities(predicate, &alias.name, db.dialect(), &mut available);
                 }
             }
-            // SQLite's own origin metadata excludes invented columns and computed constants.
+            // Physical origin metadata excludes invented columns and computed constants.
             for (origin, label) in origins.iter().zip(labels) {
                 if let Some(origin) = origin {
                     if labels
                         .iter()
-                        .filter(|x| x.eq_ignore_ascii_case(label))
+                        .filter(|x| catalog_key(x, db.dialect()) == catalog_key(label, db.dialect()))
                         .count()
                         == 1
                     {
                         available.insert(
-                            origin.to_ascii_lowercase(),
+                            catalog_key(origin, db.dialect()),
                             format!("receipt.{}", qi(label)),
                         );
                     }
@@ -161,7 +165,7 @@ impl<'a> Side<'a> {
                 .iter()
                 .map(|column| {
                     available
-                        .get(&column.to_ascii_lowercase())
+                        .get(&catalog_key(column, db.dialect()))
                         .map(|v| format!("{v} AS {}", qi(column)))
                 })
                 .collect();
@@ -170,7 +174,7 @@ impl<'a> Side<'a> {
             };
             // Receipt ancestry can predate a between-room change. Recheck the exact visible
             // row on the effective prestate before allowing its cells to join a later read.
-            if !query_sqlite_relation(db, sql)
+            if !query_complete_receipt(db, sql)
                 .is_ok_and(|r| physically_equal(&r, &page.relation, false))
             {
                 continue;
@@ -185,7 +189,7 @@ impl<'a> Side<'a> {
             .filter_map(|sql| {
                 Some(TableFactor::Derived {
                     lateral: false,
-                    subquery: parse(&sql)?,
+                    subquery: parse(&sql, db.dialect())?,
                     alias: Some(self.alias.clone()),
                 })
             })
@@ -193,7 +197,7 @@ impl<'a> Side<'a> {
     }
 }
 
-/// Lift a literal child FK to the singleton PK previously read by the agent. SQLite
+/// Lift a literal child FK to the singleton PK previously read by the agent. The database
 /// authenticates both column origins. Replaying this expression follows a rekeyed
 /// parent through the same lookup on every counterfactual.
 pub(in crate::procedural_sql::oracle::grading) fn key_substitutions(
@@ -201,7 +205,7 @@ pub(in crate::procedural_sql::oracle::grading) fn key_substitutions(
     prior: Reads<'_>,
     sql: &str,
 ) -> Result<Vec<String>> {
-    let Some(q) = parse(sql) else {
+    let Some(q) = parse(sql, db.dialect()) else {
         return Ok(Vec::new());
     };
     let Some(s) = select(&q) else {
@@ -217,19 +221,19 @@ pub(in crate::procedural_sql::oracle::grading) fn key_substitutions(
         .iter()
         .flat_map(|f| std::iter::once(&f.relation).chain(f.joins.iter().map(|j| &j.relation)))
     {
-        let Some((table, alias)) = base_table(source) else {
+        let Some((table, alias)) = base_table(source, db.dialect()) else {
             continue;
         };
         let Some(schema) = schemas
             .iter()
-            .find(|s| s.table_name.eq_ignore_ascii_case(table))
+            .find(|s| catalog_key(&s.table_name, db.dialect()) == table)
         else {
             continue;
         };
         let mut literals = BTreeMap::new();
-        equalities(predicate, &alias.name.value, &mut literals);
+        equalities(predicate, &alias.name, db.dialect(), &mut literals);
         for edge in &schema.foreign_keys {
-            let Some(literal) = literals.get(&edge.child_fk_column.to_ascii_lowercase()) else {
+            let Some(literal) = literals.get(&catalog_key(&edge.child_fk_column, db.dialect())) else {
                 continue;
             };
             for &(lookup, page) in prior {
@@ -239,7 +243,7 @@ pub(in crate::procedural_sql::oracle::grading) fn key_substitutions(
                 if page.rows_truncated {
                     continue;
                 }
-                let Some(lookup_query) = parse(lookup) else {
+                let Some(lookup_query) = parse(lookup, db.dialect()) else {
                     continue;
                 };
                 let Some(parent) = select(&lookup_query) else {
@@ -249,17 +253,17 @@ pub(in crate::procedural_sql::oracle::grading) fn key_substitutions(
                     continue;
                 };
                 if !from.joins.is_empty()
-                    || !base_table(&from.relation)
-                        .is_some_and(|(name, _)| name.eq_ignore_ascii_case(&edge.parent_table))
+                    || base_table(&from.relation, db.dialect())
+                        .is_none_or(|(name, _)| name != catalog_key(&edge.parent_table, db.dialect()))
                     || !row_projection(parent)
                 {
                     continue;
                 }
                 let origins = portia_sql::projected_origins(db, lookup, &edge.parent_table)?;
                 for (ordinal, (origin, cell)) in origins.iter().zip(row).enumerate() {
-                    if !origin
+                    if origin
                         .as_ref()
-                        .is_some_and(|name| name.eq_ignore_ascii_case(&edge.parent_pk_column))
+                        .is_none_or(|name| catalog_key(name, db.dialect()) != catalog_key(&edge.parent_pk_column, db.dialect()))
                     {
                         continue;
                     }
@@ -271,7 +275,7 @@ pub(in crate::procedural_sql::oracle::grading) fn key_substitutions(
                     if &value != literal {
                         continue;
                     }
-                    if !query_sqlite_relation(db, lookup)
+                    if !query_complete_receipt(db, lookup)
                         .is_ok_and(|now| physically_equal(&now, &page.relation, true))
                     {
                         continue;
@@ -281,7 +285,7 @@ pub(in crate::procedural_sql::oracle::grading) fn key_substitutions(
                         .collect::<Vec<_>>()
                         .join(",");
                     let key = format!("WITH key_receipt({cells}) AS ({lookup_query}) SELECT MAX(key_cell_{ordinal}) FROM key_receipt HAVING COUNT(*)=1");
-                    let Some(key) = parse(&key) else { continue };
+                    let Some(key) = parse(&key, db.dialect()) else { continue };
                     let mut rebound = q.clone();
                     let SetExpr::Select(s) = rebound.body.as_mut() else {
                         continue;
@@ -289,7 +293,8 @@ pub(in crate::procedural_sql::oracle::grading) fn key_substitutions(
                     if let Some(where_) = &mut s.selection {
                         if substitute_equality(
                             where_,
-                            &alias.name.value,
+                            &alias.name,
+                            db.dialect(),
                             &edge.child_fk_column,
                             literal,
                             &key,
@@ -307,27 +312,28 @@ pub(in crate::procedural_sql::oracle::grading) fn key_substitutions(
 
 fn substitute_equality(
     expr: &mut Expr,
-    alias: &str,
+    alias: &Ident,
+    dialect: SqlDialectKind,
     field: &str,
     literal: &str,
     key: &Query,
 ) -> usize {
     match expr {
-        Expr::Nested(inner) => substitute_equality(inner, alias, field, literal, key),
+        Expr::Nested(inner) => substitute_equality(inner, alias, dialect, field, literal, key),
         Expr::BinaryOp {
             left,
             op: BinaryOperator::And,
             right,
         } => {
-            substitute_equality(left, alias, field, literal, key)
-                + substitute_equality(right, alias, field, literal, key)
+            substitute_equality(left, alias, dialect, field, literal, key)
+                + substitute_equality(right, alias, dialect, field, literal, key)
         }
         Expr::BinaryOp {
             left,
             op: BinaryOperator::Eq,
             right,
         } => {
-            let is_key = |e| column(e, alias).is_some_and(|name| name.eq_ignore_ascii_case(field));
+            let is_key = |e| column(e, alias, dialect).is_some_and(|name| name == catalog_key(field, dialect));
             if is_key(left) && right.to_string() == literal {
                 **right = Expr::Subquery(Box::new(key.clone()));
                 1
@@ -384,12 +390,12 @@ pub(super) fn observed(
         return Ok(false);
     };
     let (Some(left), Some(right)) = (
-        Side::new(&from.relation, &bound),
-        Side::new(&join.relation, &bound),
+        Side::new(&from.relation, &bound, db.dialect()),
+        Side::new(&join.relation, &bound, db.dialect()),
     ) else {
         return Ok(false);
     };
-    if left.name.eq_ignore_ascii_case(right.name) {
+    if left.name == right.name {
         return Ok(false);
     }
     let left = left.receipts(db, reads)?;
@@ -408,7 +414,7 @@ pub(super) fn observed(
             s.from[0].joins[0].relation = r.clone();
             let sql = rebuilt.to_string();
             // Join only the complete, authenticated relations seen in the trace.
-            if let Ok(relation) = query_sqlite_relation(db, &sql) {
+            if let Ok(relation) = query_complete_receipt(db, &sql) {
                 joined.push((
                         sql,
                         WireVisiblePage {
@@ -438,7 +444,7 @@ mod tests {
     use super::*;
     use crate::procedural_sql::oracle::grading::WireVisiblePage;
     use crate::procedural_sql::{
-        ArcTemplate, PredicateBoundary, PredicateMutant, ResolutionLocus, StoryBeat,
+        query_sqlite_relation, ArcTemplate, PredicateBoundary, PredicateMutant, ResolutionLocus, StoryBeat,
     };
 
     #[test]

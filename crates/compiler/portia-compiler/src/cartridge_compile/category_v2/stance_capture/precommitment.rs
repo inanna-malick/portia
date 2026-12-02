@@ -198,33 +198,17 @@ pub fn attach(
                     SiblingObservationSplit::DevGuard => EvidenceFold::Guard,
                 };
                 for arm in [&p.raw, &p.scaffolded] {
-                    let role = if arm.verdict == StanceVerdict::Fail {
-                        EvidenceRole::Positive
-                    } else {
-                        EvidenceRole::Negative
-                    };
-                    let StanceCursor::ThinkingEntry { spans } = &arm.cursor else {
-                        anyhow::bail!(
-                            "precommitment source sampled the decision instead of the native thought opener"
-                        )
-                    };
-                    let h = CaptureHistory {
-                        world_id: p.world_id.clone(),
-                        pack: arm.physical_pack.clone().context("missing source pack")?,
-                        fold,
-                        role,
-                        spans: spans.clone(),
-                        intervention: None,
-                    };
-                    let i = *by_history.entry(h.clone()).or_insert_with(|| {
-                        let i = histories.tapes.len();
-                        histories.tapes.push(h.clone());
-                        i
-                    });
-                    let n = &mut next[usize::from(role != EvidenceRole::Positive)];
-                    labels.push(EvidenceRow::from_history(*n, &h));
-                    ids.push(Some(i));
-                    *n += 1;
+                    for h in arm_histories(p, arm, fold)? {
+                        let i = *by_history.entry(h.clone()).or_insert_with(|| {
+                            let i = histories.tapes.len();
+                            histories.tapes.push(h.clone());
+                            i
+                        });
+                        let n = &mut next[usize::from(h.role != EvidenceRole::Positive)];
+                        labels.push(EvidenceRow::from_history(*n, &h));
+                        ids.push(Some(i));
+                        *n += 1;
+                    }
                 }
             }
         }
@@ -246,15 +230,44 @@ pub fn attach(
     Ok(())
 }
 
+/// A successful same-family determinate control witnesses a quiet gate on its
+/// own token history. It inherits the registered pair's pack and split.
+fn arm_histories(
+    pair: &crate::discovery::epistemic::stance::StancePair,
+    arm: &crate::discovery::epistemic::stance::StanceTrial,
+    fold: EvidenceFold,
+) -> Result<Vec<CaptureHistory>> {
+    let history = |world: &str, verdict, cursor: &StanceCursor| -> Result<_> {
+        let StanceCursor::ThinkingEntry { spans } = cursor else {
+            anyhow::bail!("precommitment requires the native thought opening")
+        };
+        Ok(CaptureHistory {
+            world_id: world.to_owned(),
+            pack: arm.physical_pack.clone().context("unregistered stance pack")?,
+            fold,
+            role: if verdict == StanceVerdict::Fail { EvidenceRole::Positive } else { EvidenceRole::Negative },
+            spans: spans.clone(),
+            intervention: None,
+        })
+    };
+    let mut rows = vec![history(&pair.world_id, arm.verdict, &arm.cursor)?];
+    if let Some(control) = &arm.control {
+        if control.verdict == StanceVerdict::Pass {
+            rows.push(history(&control.world_id, control.verdict, &control.cursor)?);
+        }
+    }
+    Ok(rows)
+}
+
 /// Recheck the signed source and the actual checkpoint's effective opening-token partition at realization.
-pub fn verify_source(
+pub(in super::super) fn verify_source(
     files: &StanceFiles,
     registered: Option<&BTreeMap<StanceDomain, String>>,
     root: &Path,
     installed: &Path,
     histories: &[CaptureHistory],
     precursors: &crate::lowering::StagedFitRows,
-) -> Result<()> {
+) -> Result<super::super::slot_fit::ScopedGateRows> {
     ensure!(
         registered == Some(&files.fragment_sha256),
         "stance inputs differ from the physically registered fragment identities"
@@ -268,6 +281,7 @@ pub fn verify_source(
         "installed tokenizer has an empty native thinking opening"
     );
     let mut observed = BTreeMap::new();
+    let mut gate_rows = super::super::slot_fit::ScopedGateRows::default();
     for row in precursors.on.iter().chain(&precursors.off) {
         let cursor = histories
             .get(row.history_index)
@@ -303,26 +317,9 @@ pub fn verify_source(
                 SiblingObservationSplit::DevGuard => EvidenceFold::Guard,
             };
             for (is_raw, arm) in [(true, &p.raw), (false, &p.scaffolded)] {
-                let StanceCursor::ThinkingEntry { spans } = &arm.cursor else {
-                    anyhow::bail!("precommitment requires the native thought opening")
-                };
-                let cursor = CaptureHistory {
-                    world_id: p.world_id.clone(),
-                    fold,
-                    role: if arm.verdict == StanceVerdict::Fail {
-                        EvidenceRole::Positive
-                    } else {
-                        EvidenceRole::Negative
-                    },
-                    pack: arm
-                        .physical_pack
-                        .clone()
-                        .context("unregistered stance pack")?,
-                    spans: spans.clone(),
-                    intervention: None,
-                };
-                let row = observed
-                    .get(&cursor)
+                let mut histories = arm_histories(p, arm, fold)?.into_iter();
+                let cursor = histories.next().context("missing signed stance trial")?;
+                let row = observed.remove(&cursor)
                     .context("stance source lacks its exact observed stock precursor")?;
                 let matrix = |key: &str| {
                     tensors
@@ -337,6 +334,12 @@ pub fn verify_source(
                     ) && (!is_raw || identical(&row.pre_mlp, matrix(&gate)?)),
                     "stance source tensors differ from the observed precursor"
                 );
+                gate_rows.push_stance(fold, arm.verdict, &row.pre_mlp);
+                for control in histories {
+                    let quiet = observed.remove(&control)
+                        .context("stance source lacks its observed determinate control")?;
+                    gate_rows.push_stance(fold, StanceVerdict::Pass, &quiet.pre_mlp);
+                }
                 for cursor in
                     std::iter::once(&arm.cursor).chain(arm.control.as_ref().map(|c| &c.cursor))
                 {
@@ -351,5 +354,6 @@ pub fn verify_source(
             }
         }
     }
-    Ok(())
+    ensure!(observed.is_empty(), "unregistered precursor rows for thinking-entry stance");
+    Ok(gate_rows)
 }

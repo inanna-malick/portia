@@ -195,7 +195,7 @@ fn prepare_for_stage(
             knobs,
         );
     }
-    let mut spec = portia_sql::recipes::read_sql_fit_capture(path, installed)?;
+    let mut spec = portia_sql::recipes::read_sql_fit_capture(path, installed, mode)?;
     if let Some(source) = replay {
         spec.fit_evidence.stage_replay = Some(source.archive.clone());
     }
@@ -381,7 +381,7 @@ pub(super) fn compile(input: &Path, out: &Path, args: &FitArgs, mode: FitMode, r
                 .prefix("run-")
                 .tempdir_in(work)?
                 .keep();
-            if let Some(layout)=staged::layout(input,category.as_ref(),args.installed_checkpoint.as_deref())? {
+            if let Some(layout)=staged::layout(input,category.as_ref(),args.installed_checkpoint.as_deref(),mode.into())? {
                 if let Some(file) = &args.stage_archive {
                     let file = file.canonicalize()?;
                     native_source::protect(out, file.parent().context("stage archive requires a parent directory")?)?;

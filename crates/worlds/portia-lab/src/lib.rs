@@ -80,7 +80,7 @@ pub use nursery_cmd::{
     AbortKind, AncestorWaveSummary, BucketStats, CompactNodeTranscriptTurn, ForensicFailurePacket,
     ForensicTurnRecord, MidTurnAbortDiagnostic, NurseryActFilter, NurseryActTier, NurseryAppFilter,
     NurseryScenarioBankJson, NurserySynthMode, OracleCaptureHarvestConfig,
-    OracleCaptureHarvestReceipt, OracleCaptureHarvestStatus, ProceduralTreeRunConfig,
+    OracleCaptureHarvestReceipt, OracleCaptureHarvestStatus, ProceduralTreeRunConfig, WorkerSharing,
     ProceduralTreeSweepReport, RubricGradeOutcome, ScenarioEpisodeTreeReceipt, ScenarioNodeReceipt,
     SharedRewriteTransport, ValidatedCalibrationPayload, DEFAULT_CODEX_LUNA_MODEL,
     DEFAULT_NURSERY_NODE_MAX_TURNS, DEFAULT_NURSERY_TREE_DEPTH, DEFAULT_NURSERY_TREE_SEED,

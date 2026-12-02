@@ -7,6 +7,7 @@ mod certificate;
 pub(crate) use certificate::verify_witnesses;
 mod dispatch;
 mod receiving;
+pub(super) use receiving::postgres_triggers as receiving_postgres_triggers;
 #[cfg(test)]
 mod tests;
 

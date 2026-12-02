@@ -164,7 +164,7 @@ fn target_room_grades_recorded_reads_instead_of_reexecuting_unseen_rows() {
     let node = &tree.nodes[0];
     let mut turns = crate::procedural_sql::replay_lineage_on_live_driver(&tree, node.node_id()).unwrap().observed_steps;
     let grade = |turns: &[EvidenceTurn]| evaluate_node_submission(world, node, NodeSubmission::TurnTrace {
-        steps: TraceSteps::Recorded(turns), inherited_history: &[], pre_sqlite_path: None, post_sqlite_path: None,
+        steps: TraceSteps::Recorded(turns), inherited_history: &[], pre_state: None, post_state: None,
     });
     assert!(grade(&turns).is_pass());
     for body in [Some("-- ABORTED_BEFORE_FIRST_ROW"), Some(" id \n----\n 99999 \n(1 row)"), None] {
@@ -205,7 +205,7 @@ fn recorded_db_turn(driver: &mut portia_sql::LiveSqlSessionDriver, mode: Mode, s
 
 fn grade_recording(world: &ProceduralSqlWorld, node: &ScenarioBranchNode, turns: &[EvidenceTurn]) -> NodeEvalVerdict {
     evaluate_node_submission(world, node, NodeSubmission::TurnTrace {
-        steps: TraceSteps::Recorded(turns), inherited_history: &[], pre_sqlite_path: None, post_sqlite_path: None,
+        steps: TraceSteps::Recorded(turns), inherited_history: &[], pre_state: None, post_state: None,
     })
 }
 

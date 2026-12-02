@@ -1,6 +1,6 @@
 //! Dependency-ready `--jobs` worker-pool scheduler for [`super::ProceduralTreeRunConfig`].
 
-use super::bank_io::build_act_trees_for_filter_and_channel;
+use super::bank_io::{build_act_trees_for_filter_and_channel, BankSchemaRequest};
 use super::forensics::{write_failures_jsonl, ForensicFailurePacket};
 use super::luna_rewriter::{diagnose_failed_scenario_packet, rewrite_scenario_branch_tree};
 use super::node_runner::{execute_single_scenario_node, ExecutedNodeOutcome, NodeParentFrontier};
@@ -12,7 +12,7 @@ use crate::nursery_cmd::prewarm_qwen_slots;
 use crate::worker_pool::{run_on_lab_runtime, run_with_ready_workers, worker_slot_trace_jsonl};
 use anyhow::{ensure, Context, Result};
 use portia_compiler::model_identity::{normalize_model_identifier, WorkerLaunchOptions};
-use portia_nursery::procedural_sql::{BranchTreeConfig, ScenarioBranchTree, WorldPartition};
+use portia_nursery::procedural_sql::{BranchTreeConfig, NurseryDatabaseSweep, NurseryDialect, ScenarioBranchTree, WorldPartition};
 use portia_runtime::{
     resolve_and_inspect_worker_cartridge, spawn_configured_worker_with_resolved,
     ResolvedWorkerCartridge, StdioQwenWorkerClient, WorkerTransport,
@@ -150,6 +150,7 @@ async fn run_ready_trees<W: Send + 'static>(
         usize,
     ) -> Result<()>,
 ) -> Result<()> {
+    let mut first_error = None;
     run_with_ready_workers(
         workers.into_iter().map(|(slot, worker)| (slot, (worker, None))).collect(),
         roots,
@@ -168,21 +169,34 @@ async fn run_ready_trees<W: Send + 'static>(
             Ok((tree, outcome))
         },
         |_, result, ready| {
-            let (tree, outcome) = result?;
-            let receipt = outcome.receipt;
-            let children = frontiers[tree].completed(
-                tree,
-                receipt.node_id,
-                receipt.verdict.is_pass(),
-                outcome.next_frontier,
-            );
-            record(tree, receipt, outcome.failure_packet, children.len())?;
-            ready.extend(children);
+            if first_error.is_some() {
+                return Ok(());
+            }
+            let next = result.and_then(|(tree, outcome)| {
+                let receipt = outcome.receipt;
+                let children = frontiers[tree].completed(
+                    tree,
+                    receipt.node_id,
+                    receipt.verdict.is_pass(),
+                    outcome.next_frontier,
+                );
+                record(tree, receipt, outcome.failure_packet, children.len())?;
+                Ok(children)
+            });
+            match next {
+                Ok(children) => ready.extend(children),
+                Err(err) => {
+                    // Stop releasing work but join active blocking tasks. They still own
+                    // live database connections and snapshots from the shared postmaster.
+                    ready.clear();
+                    first_error = Some(err);
+                }
+            }
             Ok(())
         },
     )
     .await?;
-    Ok(())
+    first_error.map_or(Ok(()), Err)
 }
 
 fn spawn_tree_worker_slot(
@@ -271,13 +285,14 @@ fn candidate_trees(cfg: &ProceduralTreeRunConfig) -> Result<Vec<ScenarioBranchTr
     Ok(out)
 }
 
-fn build_scheduled_trees(cfg: &ProceduralTreeRunConfig) -> Result<(Vec<ScheduledTreeEntry>, super::ScenarioBankIdentity)> {
+fn build_scheduled_trees(cfg: &ProceduralTreeRunConfig) -> Result<(Vec<ScheduledTreeEntry>, super::ScenarioBankIdentity, String)> {
     let mut candidates = candidate_trees(cfg)?;
     if cfg.loaded_bank.is_none() { super::bank_io::apply_bank_personas(&mut candidates)?; }
     // A filtered sweep still binds the complete input. Run-time rewrites and the
     // actual words received by the worker are retained separately in each receipt.
-    let (bank_identity, mut candidates) = if let Some(bank) = &cfg.loaded_bank {
-        (bank.content_identity()?, candidates)
+    let (bank_identity, realization_sha256, mut candidates) = if let Some(bank) = &cfg.loaded_bank {
+        let (identity, realization) = bank.execution_identity(cfg.dialect)?;
+        (identity, realization, candidates)
     } else {
         let bank = super::NurseryScenarioBankJson {
             surface: None,
@@ -285,7 +300,8 @@ fn build_scheduled_trees(cfg: &ProceduralTreeRunConfig) -> Result<(Vec<Scheduled
             partition: WorldPartition::HeldOutEval, channel: cfg.channel, seed: if cfg.act_filter == Some(crate::nursery_cmd::NurseryActFilter::Transfer) { 0 } else { cfg.seed },
             luna_seal: None, selected_prompt_surface: None, rewriter_model: None, trees: candidates, canonical_intents_by_tree: BTreeMap::new(),
         };
-        (bank.content_identity()?, bank.trees)
+        let (identity, realization) = bank.execution_identity(cfg.dialect)?;
+        (identity, realization, bank.trees)
     };
     // Filtering the execution does not replace the replay source. The default
     // portfolio and its saved equivalent now give the same content binding.
@@ -311,7 +327,7 @@ fn build_scheduled_trees(cfg: &ProceduralTreeRunConfig) -> Result<(Vec<Scheduled
             None
         };
         let (tree, canonical) = if let Some(bank) = &cfg.loaded_bank {
-            bank.prepare_tree(base_tree, allowed_nodes.as_ref(), cfg.blind_schema,
+            bank.prepare_tree(base_tree, allowed_nodes.as_ref(), BankSchemaRequest::for_bound_tree(cfg.blind_schema),
                 cfg.rewriter.as_ref(), cfg.luna_concurrency, cfg.load_bank_path.as_deref())?
         } else if let Some(rewriter) = &cfg.rewriter {
             ensure!(base_tree.world.operational().transfer_dataset().is_none(),
@@ -321,10 +337,10 @@ fn build_scheduled_trees(cfg: &ProceduralTreeRunConfig) -> Result<(Vec<Scheduled
             (base_tree, BTreeMap::new())
         };
         scheduled.push(ScheduledTreeEntry {
-            tree: Arc::new(tree), allowed_nodes, canonical_intents: Arc::new(canonical),
+            tree: Arc::new(tree.for_dialect(cfg.dialect)?), allowed_nodes, canonical_intents: Arc::new(canonical),
         });
     }
-    Ok((scheduled, bank_identity))
+    Ok((scheduled, bank_identity, realization_sha256))
 }
 
 fn is_selected(cfg: &ProceduralTreeRunConfig, id: usize, tier: portia_nursery::EvalDifficultyTier) -> bool {
@@ -343,7 +359,8 @@ pub fn run_procedural_nursery_tree_sweep(
         config.self_check,
         config.structural_only,
     )?;
-    let (scheduled_trees, bank_identity) = build_scheduled_trees(config)?;
+    let (scheduled_trees, bank_identity, realization_sha256) = build_scheduled_trees(config)?;
+    let database_sweep = NurseryDatabaseSweep::start(config.dialect)?;
     let max_depth = scheduled_trees
         .iter()
         .map(|e| e.tree.max_depth)
@@ -372,14 +389,17 @@ pub fn run_procedural_nursery_tree_sweep(
     let spawn_cfg = config.clone();
     let spawn_resolved = resolved_cartridge.clone();
     let mut execution_config = config.clone();
-    execution_config.review_bank_sha256 = Some(bank_identity.bank_content_sha256.clone());
+    execution_config.review_bank_sha256 = Some(match config.dialect {
+        NurseryDialect::Sqlite => bank_identity.bank_content_sha256.clone(),
+        NurseryDialect::Postgres => realization_sha256.clone(),
+    });
     let exec_cfg = Arc::new(execution_config);
     let async_trees = scheduled_trees.clone();
 
     let run_sweep = |progress: &super::progress::SweepProgress| {
         run_on_lab_runtime(async move {
             let workers: Vec<_> = match spawn_resolved {
-                Some(resolved) => prewarm_qwen_slots(jobs, spawn_cfg.launch_options.trace_jsonl.clone(), move |slot, total| {
+                Some(resolved) => prewarm_qwen_slots(jobs, spawn_cfg.worker_sharing, spawn_cfg.launch_options.trace_jsonl.clone(), move |slot, total| {
                     spawn_tree_worker_slot(&spawn_cfg, &resolved, slot, total)
                 }).await?.into_iter().map(|(slot, worker)| (slot, Some(worker))).collect(),
                 None => (0..jobs).map(|slot| (slot, None)).collect(),
@@ -443,17 +463,6 @@ pub fn run_procedural_nursery_tree_sweep(
             } else {
                 "fully_happy_colleague"
             };
-            // Keep the directory alive until the last running worker returns, including on
-            // fail-fast exits. Bank arms can reuse episode and node IDs across trees.
-            let snapshot_dirs = (0..async_trees.len())
-                .map(|_| {
-                    tempfile::Builder::new()
-                        .prefix("portia_nursery_tree_")
-                        .tempdir()
-                        .context("failed creating tree snapshot directory")
-                })
-                .collect::<Result<Vec<_>>>()?;
-
             run_ready_trees(
                 workers,
                 frontiers,
@@ -468,7 +477,7 @@ pub fn run_procedural_nursery_tree_sweep(
                         node,
                         entry.canonical_intents.get(&work.node_id).cloned(),
                         &work.parent,
-                        snapshot_dirs[work.tree_index].path(),
+                        &database_sweep,
                         &worker_cfg,
                         worker.as_mut().map(|w| w as &mut dyn WorkerTransport),
                         slot,
@@ -614,6 +623,9 @@ pub fn run_procedural_nursery_tree_sweep(
         schema_version: super::ReportSchemaVersion::V3,
         source_tree_shape: Some(bank_identity.source_tree_shape()),
         bank_identity: Some(bank_identity),
+        dialect: config.dialect,
+        realization_sha256: Some(realization_sha256),
+        source_bank_sha256: None,
         channel: config.channel,
         decode_policy: (!config.self_check).then(|| config.decode_policy()),
         model_id: normalize_model_identifier(&config.model),
@@ -655,6 +667,35 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
+    #[test]
+    fn postgres_self_check_completes_the_development_controls_and_external_portfolios() -> Result<()> {
+        use crate::{execute_lab_command, LabCli};
+        use clap::Parser;
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("sweep.json");
+        for (act, worlds) in [("development", 4), ("controls", 5), ("transfer", 12)] {
+            let cli = LabCli::try_parse_from(["portia-lab", "nursery", "--app", "sql", "--dialect", "postgres",
+                "--self-check", "--act", act, "--jobs", "2", "--out-json", path.to_str().unwrap()])?;
+            execute_lab_command(cli.command)?;
+            let report: ProceduralTreeSweepReport = serde_json::from_slice(&std::fs::read(&path)?)?;
+            assert_eq!(report.dialect, NurseryDialect::Postgres);
+            assert_eq!(report.episodes.len(), worlds);
+            let inventory = &report.bank_identity.as_ref().context("missing bank inventory")?.bank_inventory;
+            let expected: usize = inventory.values().map(|tree| tree.nodes.len()).sum();
+            assert!(expected > 0);
+            assert_eq!(report.overall.nodes, expected);
+            assert_eq!(report.overall.passed, expected, "{act}: {:?}", report.retained_failures.first());
+            assert_eq!(report.overall.ungraded, 0);
+            assert!(report.episodes.iter().flat_map(|episode| &episode.nodes).all(|node| node.lineage.unbroken()));
+            if act == "transfer" {
+                assert_eq!(expected, 36);
+                let datasets: BTreeSet<_> = inventory.values().filter_map(|tree| tree.transfer_dataset.as_deref()).collect();
+                assert_eq!(datasets, BTreeSet::from(["chinook", "sakila"]));
+            }
+        }
+        Ok(())
+    }
+
     fn frontier(parents: &[Option<usize>], width: Option<usize>) -> TreeFrontier {
         let mut children = BTreeMap::<_, Vec<_>>::new();
         for (node, parent) in parents.iter().enumerate() {
@@ -669,6 +710,42 @@ mod tests {
     }
 
     #[test]
+    fn failed_room_drains_running_siblings_and_skips_queued_roots() {
+        let (started, running) = mpsc::channel();
+        let (release, hold) = mpsc::channel();
+        let (done, completed) = mpsc::channel();
+        let hold = std::sync::Mutex::new(hold);
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let mut frontier = frontier(&[None, None, None], None);
+                let roots = frontier.roots(0);
+                let err = run_on_lab_runtime(run_ready_trees(
+                    vec![(0, ()), (1, ())], vec![frontier], roots.into(),
+                    move |_, _, work| {
+                        started.send(work.node_id)?;
+                        match work.node_id {
+                            0 => anyhow::bail!("failed room"),
+                            1 => {
+                                hold.lock().unwrap().recv_timeout(Duration::from_secs(10))?;
+                                anyhow::bail!("sibling finished")
+                            }
+                            _ => anyhow::bail!("queued sibling executed"),
+                        }
+                    },
+                    |_, _, _, _| Ok(()),
+                )).unwrap_err();
+                done.send(err.to_string()).unwrap();
+            });
+            let entered: BTreeSet<_> = (0..2).map(|_| running.recv_timeout(Duration::from_secs(10)).unwrap()).collect();
+            assert_eq!(entered, BTreeSet::from([0, 1]));
+            assert_eq!(completed.recv_timeout(Duration::from_millis(100)), Err(mpsc::RecvTimeoutError::Timeout));
+            release.send(()).unwrap();
+            assert_eq!(completed.recv_timeout(Duration::from_secs(10)).unwrap(), "failed room");
+            assert!(running.try_recv().is_err());
+        });
+    }
+
+    #[test]
     fn fast_tree_passes_its_frontier_to_grandchild_while_slow_root_is_blocked() {
         for width in [None, Some(1)] {
             let config = ProceduralTreeRunConfig {
@@ -679,7 +756,7 @@ mod tests {
                 beam_width: width,
                 ..Default::default()
             };
-            let (entries, _) = build_scheduled_trees(&config).unwrap();
+            let (entries, _, _) = build_scheduled_trees(&config).unwrap();
             let mut frontiers: Vec<_> = entries
                 .iter()
                 .map(|entry| TreeFrontier::new(entry, width))
@@ -691,7 +768,7 @@ mod tests {
                 .collect();
             let (release, gate) = mpsc::channel();
             let gate = std::sync::Mutex::new(gate);
-            let snapshots = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+            let database_sweep = NurseryDatabaseSweep::start(config.dialect).unwrap();
             let mut completed = Vec::new();
 
             run_on_lab_runtime(run_ready_trees(
@@ -709,7 +786,7 @@ mod tests {
                         node,
                         None,
                         &work.parent,
-                        snapshots[work.tree_index].path(),
+                        &database_sweep,
                         &config,
                         None,
                         slot,

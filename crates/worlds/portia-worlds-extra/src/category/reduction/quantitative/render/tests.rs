@@ -1,6 +1,6 @@
 use super::*;
 
-// Stems of the group and identifier nouns in the two world inventories, in locale
+// Stems of the group and identifier nouns in the partition inventories, in locale
 // order. Looking for these declared content stems in the opposite *rendered*
 // vocabulary also checks compounds and scripts without whitespace boundaries.
 fn content_stems(domain: Domain, language: Language) -> (&'static str, &'static str) {
@@ -69,14 +69,50 @@ fn content_stems(domain: Domain, language: Language) -> (&'static str, &'static 
             ("特設", "販促"),
             ("展架", "促销"),
         ],
+        Domain::CadastralSurvey => [
+            ("travers", "cairn"),
+            ("poligonal", "mojón"),
+            ("cheminement", "bornage"),
+            ("polygonz", "grenzstein"),
+            ("多角路線", "境界標"),
+            ("导线", "界桩"),
+        ],
+        Domain::MusicEngraving => [
+            ("instrumental", "rehearsal"),
+            ("instrumental", "de sección"),
+            ("instrumental", "répétition"),
+            ("instrumental", "probenzeichen"),
+            ("楽器声部", "練習記号"),
+            ("器乐声部", "排练记号"),
+        ],
+        Domain::Bookbinding => [
+            ("gathering", "collation"),
+            ("cuadernill", "plegado"),
+            ("cahier", "pliage"),
+            ("buchlag", "falzsignatur"),
+            ("折丁", "丁合"),
+            ("书帖", "配帖"),
+        ],
+        Domain::Typesetting => [
+            ("galley", "composing stick"),
+            ("galerad", "componedor"),
+            ("galée", "composteur"),
+            ("satzschiff", "winkelhaken"),
+            ("組版ゲラ", "植字ステッキ"),
+            ("排字盘", "排字尺"),
+        ],
     };
     stems[language_index(language)]
 }
 
 #[test]
-fn fit_and_dev_do_not_share_declared_entity_stems_or_measurement_units() {
+fn partitions_do_not_share_declared_entity_stems_or_measurement_units() {
     for language in Language::ALL {
-        for (origin, other) in [(Domain::FIT, Domain::DEV), (Domain::DEV, Domain::FIT)] {
+        for (origin, other) in [
+            (Domain::FIT, Domain::DEV), (Domain::DEV, Domain::FIT),
+            (Domain::FRESH, Domain::FIT), (Domain::FIT, Domain::FRESH),
+            (Domain::FRESH, Domain::DEV), (Domain::DEV, Domain::FRESH),
+        ] {
             for domain in origin {
                 let source = vocabulary(domain, language);
                 let (group_root, identifier_root) = content_stems(domain, language);
@@ -146,7 +182,7 @@ fn postings_conversion_and_references_are_observable_one_at_a_time() {
         divisor: 7,
         percent: 75,
     };
-    for domain in Domain::FIT.into_iter().chain(Domain::DEV) {
+    for domain in Domain::FIT.into_iter().chain(Domain::DEV).chain(Domain::FRESH) {
         for language in Language::ALL {
             let words = vocabulary(domain, language);
             let (credit, debit) = domains::posting_labels(domain, language_index(language));

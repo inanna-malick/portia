@@ -5,6 +5,50 @@ use portia_worlds_extra::rust_ast::rust_driver::{parse_domain_flexible, parse_sc
 use std::path::Path;
 
 #[test]
+fn worker_sharing_controls_both_sql_evaluation_and_reference_capture() -> anyhow::Result<()> {
+    use crate::{NurseryCommandMode, WorkerSharing};
+
+    for args in [&[][..], &["--oracle-capture-out", "capture.json"][..]] {
+        for (flags, expected) in [
+            (&[][..], WorkerSharing::SharedVram),
+            (&["--worker-sharing", "shared-vram"][..], WorkerSharing::SharedVram),
+            (&["--worker-sharing", "process-per-job"][..], WorkerSharing::ProcessPerJob),
+        ] {
+            let cli = LabCli::try_parse_from(["portia-lab", "nursery", "--jobs", "3"]
+                .into_iter().chain(args.iter().chain(flags).copied()))?;
+            match NurseryCommandMode::try_from_cli(cli.command)? {
+                NurseryCommandMode::EvalSweep { jobs, worker_sharing, .. }
+                | NurseryCommandMode::HarvestOracleCapture { jobs, worker_sharing, .. } => {
+                    assert_eq!((jobs, worker_sharing), (3, expected));
+                }
+                mode => panic!("unexpected nursery mode {mode:?}"),
+            }
+        }
+    }
+    assert!(LabCli::try_parse_from(["portia-lab", "nursery", "--worker-sharing", "invalid"]).is_err());
+    Ok(())
+}
+
+#[test]
+fn sql_dialect_defaults_to_sqlite_and_regrade_uses_the_recorded_engine() {
+    use crate::NurseryCommandMode;
+    use portia_nursery::procedural_sql::NurseryDialect::{Postgres, Sqlite};
+    let parse = |args: &[&str]| -> anyhow::Result<_> {
+        let cli = LabCli::try_parse_from(["portia-lab", "nursery"].into_iter().chain(args.iter().copied()))?;
+        NurseryCommandMode::try_from_cli(cli.command)
+    };
+    assert!(matches!(parse(&[]).unwrap(), NurseryCommandMode::EvalSweep { dialect: Sqlite, .. }));
+    assert!(matches!(parse(&["--self-check", "--dialect", "postgres"]).unwrap(),
+        NurseryCommandMode::EvalSweep { dialect: Postgres, effective_self_check: true, .. }));
+    assert!(matches!(parse(&["--from-report-json", "run.json"]).unwrap(),
+        NurseryCommandMode::RenderReport { dialect: None, .. }));
+    assert!(matches!(parse(&["--from-report-json", "run.json", "--dialect", "sqlite"]).unwrap(),
+        NurseryCommandMode::RenderReport { dialect: Some(Sqlite), .. }));
+    assert!(parse(&["--dialect", "mysql"]).is_err());
+    assert!(parse(&["--app", "rust-ast", "--dialect", "postgres"]).is_err());
+}
+
+#[test]
 fn rapid_decode_is_opt_in_and_selects_distinct_sql_phase_budgets() {
     use crate::NurseryCommandMode;
     let parse = |args: &[&str]| {
@@ -667,20 +711,20 @@ fn three_act_portfolio_and_24_world_calibration_bank_save_verify_and_load_end_to
     assert_eq!(xhard_rep.overall.nodes, 108);
     assert_eq!(xhard_rep.overall.passed, 108);
 
-    // 4. `--build-calibration-bank --episodes 24 --save-bank-json ... --bank-only` builds and
+    // 4. `--build-calibration-bank --calibration-worlds 24 --save-bank-json ... --bank-only` builds and
     //    H=0-verifies the full 24-world v2 calibration corpus on live SQLite!
     let cal_bank_path = tmp.path().join("cal_v2_24_bank.json");
     let save_cal_cli = LabCli::try_parse_from([
         "portia-lab",
         "nursery",
         "--build-calibration-bank",
-        "--episodes",
+        "--calibration-worlds",
         "24",
         "--save-bank-json",
         cal_bank_path.to_str().unwrap(),
         "--bank-only",
     ])
-    .expect("parse --build-calibration-bank --episodes 24");
+    .expect("parse --build-calibration-bank --calibration-worlds 24");
     crate::execute_lab_command(save_cal_cli.command)
         .expect("build and verify 24-world calibration bank");
 
@@ -990,6 +1034,59 @@ fn twin_requires_a_complete_human_portfolio_and_tier_names_fail_closed() {
     let cli = LabCli::try_parse_from(["portia-lab", "nursery", "--difficulty-tier", "easy,hard", "--difficulty-tier", "medium"]).unwrap();
     assert!(matches!(NurseryCommandMode::try_from_cli(cli.command).unwrap(), NurseryCommandMode::EvalSweep { difficulty_tiers, .. }
         if difficulty_tiers == [EvalDifficultyTier::Easy, EvalDifficultyTier::Hard, EvalDifficultyTier::Medium]));
+}
+
+#[test]
+fn calibration_thinking_limit_is_scoped_to_reference_capture() -> anyhow::Result<()> {
+    use crate::NurseryCommandMode;
+    for (flags, expected) in [
+        (&[][..], None),
+        (&["--calibration-thinking-tokens", "256"][..], Some(256)),
+        (&["--calibration-thinking-tokens", "0"][..], Some(0)),
+    ] {
+        let cli = LabCli::try_parse_from(["portia-lab", "nursery", "--oracle-capture-out", "capture.json"]
+            .into_iter().chain(flags.iter().copied()))?;
+        assert!(matches!(NurseryCommandMode::try_from_cli(cli.command)?,
+            NurseryCommandMode::HarvestOracleCapture { calibration_thinking_tokens, .. }
+            if calibration_thinking_tokens == expected));
+    }
+    assert!(LabCli::try_parse_from(["portia-lab", "nursery", "--calibration-thinking-tokens", "256"]).is_err());
+    Ok(())
+}
+
+#[test]
+fn calibration_worlds_counts_independent_roots_only_for_generated_banks_and_captures() {
+    use crate::NurseryCommandMode;
+    let lower = |args: &[&str]| -> anyhow::Result<_> {
+        let cli = LabCli::try_parse_from(["portia-lab", "nursery"].into_iter().chain(args.iter().copied()))?;
+        NurseryCommandMode::try_from_cli(cli.command)
+    };
+    let bank = ["--build-calibration-bank", "--save-bank-json", "bank.json"];
+    let capture = ["--oracle-capture-out", "capture.json"];
+    for flags in [&bank[..], &capture] {
+        for (extra, expected) in [
+            (&[][..], 24), (&["--calibration-worlds", "4"], 4),
+            (&["--calibration-worlds", "6"], 6), (&["--calibration-worlds", "26"], 26),
+            (&["--episodes", "1"], 1), (&["--episodes", "2"], 2),
+        ] {
+            match lower(&[flags, extra].concat()).unwrap() {
+                NurseryCommandMode::BuildBankOnly { episodes, .. }
+                | NurseryCommandMode::HarvestOracleCapture { episodes, .. } => assert_eq!(episodes, expected),
+                other => panic!("unexpected mode {other:?}"),
+            }
+        }
+        for count in ["0", "2", "5", "28"] {
+            assert!(lower(&[flags, &["--calibration-worlds", count]].concat()).is_err());
+        }
+        assert!(lower(&[flags, &["--calibration-worlds", "4", "--episodes", "4"]].concat()).is_err());
+    }
+    assert!(lower(&["--calibration-worlds", "4"]).is_err());
+    assert!(lower(&["--oracle-capture-out", "capture.json", "--load-bank-json", "bank.json",
+        "--calibration-worlds", "4"]).is_err());
+    for source in ["luna", "openai"] {
+        assert!(lower(&["--oracle-capture-out", "capture.json", "--load-bank-json", "bank.json",
+            "--synth-user", source]).unwrap_err().to_string().contains("offline replay"));
+    }
 }
 
 #[test]

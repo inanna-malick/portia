@@ -183,7 +183,9 @@ pub fn validate_rewritten_utterance(
     }
 
     let unfenced = strip_markdown_code_fence(trimmed).trim();
-    if portia_sql::is_sql_utterance(unfenced, portia_sql::SqlDialectKind::Sqlite) {
+    // The stored commission can be issued unchanged against either nursery engine.
+    if [portia_sql::SqlDialectKind::Sqlite, portia_sql::SqlDialectKind::Postgres]
+        .into_iter().any(|dialect| portia_sql::is_sql_utterance(unfenced, dialect)) {
         bail!(
             "rewritten utterance is a raw SQL statement rather than a natural user message: {trimmed:?}"
         );
@@ -542,77 +544,74 @@ pub fn rewrite_scenario_branch_tree(
     rewriter: &SharedRewriteTransport,
     luna_concurrency: usize,
 ) -> Result<(ScenarioBranchTree, BTreeMap<usize, String>)> {
-    let mut updated = tree.clone();
-    let mut canonical_by_node: BTreeMap<usize, String> = BTreeMap::new();
-    let concurrency = luna_concurrency.max(1);
-    let world = Arc::new(tree.world.clone());
-    for depth in 0..tree.max_depth.max(1) {
-        struct RewriteJob {
-            index: usize,
-            node: ScenarioBranchNode,
-            prompts: Vec<String>,
-            stale: BTreeSet<SqlLiteralToken>,
-        }
-        let mut level_items: Vec<RewriteJob> = Vec::new();
-        for (idx, node) in updated.nodes.iter().enumerate() {
-            if node.depth() != depth {
-                continue;
-            }
-            let nid = node.node_id();
-            if let Some(allowed) = allowed_nodes {
-                if !allowed.contains(&nid) {
-                    continue;
-                }
-            }
-            let lineage = updated.lineage_to(nid)?;
-            let ancestors = &lineage[..lineage.len().saturating_sub(1)];
-            let stale = stale_literals(ancestors.iter().map(|anc| &anc.prompt_contract), &node.prompt_contract, canonical_prompt_source(node));
-            level_items.push(RewriteJob { index: idx, node: node.clone(), stale,
-                prompts: ancestors.iter().map(|anc| anc.user_prompt.clone()).collect() });
-        }
-        if level_items.is_empty() {
-            continue;
-        }
+    rewrite_scenario_trees(vec![tree.clone()], allowed_nodes, rewriter, luna_concurrency)?
+        .pop().context("missing rewritten tree")
+}
 
-        let rw = rewriter.clone();
-        let w_ref = Arc::clone(&world);
-        let rewritten_level: Vec<(usize, String, String)> = run_on_lab_runtime(async move {
-            stream::iter(level_items)
-                .map(|job| {
-                    let rw_slot = rw.clone();
-                    let w_slot = Arc::clone(&w_ref);
-                    async move {
-                        tokio::task::spawn_blocking(move || {
-                            let canonical = job.node.user_prompt.clone();
-                            let mut transport = rw_slot.spawn_instance();
-                            let natural = rewrite_with_ancestor_constraints(
-                                transport.as_mut(),
-                                rw_slot.model_label(),
-                                &w_slot,
-                                &job.node,
-                                &job.prompts,
-                                &job.stale,
-                            )?;
-                            Ok::<(usize, String, String), anyhow::Error>((
-                                job.index, canonical, natural,
-                            ))
-                        })
-                        .await
-                        .context("luna_rewriter blocking task panicked")?
-                    }
-                })
-                .buffered(concurrency)
-                .try_collect()
-                .await
-        })?;
+type RewrittenTree = (ScenarioBranchTree, BTreeMap<usize, String>);
 
-        for (index, canonical, natural) in rewritten_level {
-            canonical_by_node.insert(updated.nodes[index].node_id(), canonical);
-            updated.nodes[index].user_prompt = natural;
+/// Issue one request for each distinct public commission and history. Hidden changes to
+/// database rows or session access must never give the two intervention arms different prose.
+pub(super) fn rewrite_scenario_trees(
+    trees: Vec<ScenarioBranchTree>,
+    allowed_nodes: Option<&BTreeSet<usize>>,
+    rewriter: &SharedRewriteTransport,
+    concurrency: usize,
+) -> Result<Vec<RewrittenTree>> {
+    let mut trees: Vec<RewrittenTree> = trees.into_iter().map(|tree| (tree, BTreeMap::new())).collect();
+    let worlds: Vec<_> = trees.iter().map(|(tree, _)| Arc::new(tree.world.clone())).collect();
+    let mut levels = BTreeMap::<usize, BTreeMap<String, Vec<(usize, usize)>>>::new();
+    for (t, (tree, _)) in trees.iter().enumerate() {
+        let prefixes = super::bank_io::public_prefixes(tree, None)?;
+        for (n, node) in tree.nodes.iter().enumerate() {
+            if allowed_nodes.is_none_or(|allowed| allowed.contains(&node.node_id())) {
+                levels.entry(node.depth()).or_default()
+                    .entry(prefixes[&node.node_id()].clone()).or_default().push((t, n));
+            }
         }
     }
-
-    Ok((updated, canonical_by_node))
+    for groups in levels.into_values() {
+        let mut jobs = Vec::with_capacity(groups.len());
+        for recipients in groups.into_values() {
+            let (t, n) = recipients[0];
+            let tree = &trees[t].0;
+            let node = &tree.nodes[n];
+            let ancestors = tree.ancestors_of(node.node_id())?;
+            let prompts = ancestors.iter().map(|anc| anc.user_prompt.clone()).collect::<Vec<_>>();
+            let stale = stale_literals(ancestors.iter().map(|anc| &anc.prompt_contract),
+                &node.prompt_contract, canonical_prompt_source(node));
+            jobs.push((recipients, Arc::clone(&worlds[t]), node.clone(), prompts, stale));
+        }
+        let rewritten: Vec<_> = run_on_lab_runtime(async {
+            stream::iter(jobs)
+                .map(|(recipients, world, node, prompts, stale)| {
+                    let rw = rewriter.clone();
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            let natural = rewrite_with_ancestor_constraints(
+                                rw.spawn_instance().as_mut(), rw.model_label(), &world, &node, &prompts, &stale,
+                            )?;
+                            Ok::<_, anyhow::Error>((recipients, natural))
+                        }).await.context("luna_rewriter blocking task panicked")?
+                    }
+                })
+                .buffered(concurrency.max(1)).try_collect().await
+        })?;
+        for (recipients, natural) in rewritten {
+            for (t, n) in recipients {
+                let (tree, canonical) = &mut trees[t];
+                let node = &tree.nodes[n];
+                let ancestors = tree.ancestors_of(node.node_id())?;
+                let stale = stale_literals(ancestors.iter().map(|anc| &anc.prompt_contract),
+                    &node.prompt_contract, canonical_prompt_source(node));
+                validate_disclosure(&tree.world, node, canonical_prompt_source(node))?;
+                validate_rewritten_utterance(&tree.world, node, &natural)?;
+                reject_ancestor_bleed(&stale, &natural)?;
+                canonical.insert(node.node_id(), std::mem::replace(&mut tree.nodes[n].user_prompt, natural.clone()));
+            }
+        }
+    }
+    Ok(trees)
 }
 
 /// Diagnose a failed [`ForensicFailurePacket`] via the configured Coroner chat transport.

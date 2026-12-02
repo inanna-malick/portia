@@ -414,7 +414,7 @@ mod tests {
                     targets.push(data.unwrap_or(body).to_owned());
                     let verdict = evaluate_node_submission(&tree.world,node,NodeSubmission::TurnTrace {
                         steps:TraceSteps::Recorded(&receipt.observed_steps),inherited_history:&receipt.inherited_history,
-                        pre_sqlite_path:None, post_sqlite_path:None,
+                        pre_state: None, post_state: None,
                     });
                     assert!(verdict.is_perfect(), "{verdict:?}");
                     transitions.insert((tree.nodes[parent].is_read_only(),node.is_read_only()));
@@ -445,7 +445,7 @@ mod tests {
                 let replay = replay_lineage_on_live_driver(&tree, node.node_id())?;
                 let verdict = evaluate_node_submission(&tree.world, node, NodeSubmission::TurnTrace {
                     steps: TraceSteps::Recorded(&replay.observed_steps), inherited_history: &replay.inherited_history,
-                    pre_sqlite_path: None, post_sqlite_path: None,
+                    pre_state: None, post_state: None,
                 });
                 ensure!(verdict.is_perfect(), "{next_rule}: {verdict:?}");
                 prefixes.push(replay.harvested_prefixes[1].1.clone());
@@ -478,7 +478,7 @@ mod tests {
             let receipt = replay_lineage_on_live_driver(&persisted, node.node_id()).unwrap_or_else(|err| panic!("{exercise:?}: {err:#}"));
             let verdict = evaluate_node_submission(&persisted.world, node, NodeSubmission::TurnTrace {
                 steps: TraceSteps::Recorded(&receipt.observed_steps), inherited_history: &receipt.inherited_history,
-                pre_sqlite_path: None, post_sqlite_path: None,
+                pre_state: None, post_state: None,
             });
             assert!(verdict.is_perfect(), "{exercise:?}: {verdict:?}");
             for (rule, _, _) in receipt.harvested_prefixes { labels.insert(rule); }

@@ -18,6 +18,30 @@ use portia_runtime::CaptureBoundary;
 use portia_sql::session::{parse_sql_tool_response_wire, ParsedSqlToolResponse, ReadPurpose};
 
 #[test]
+fn reference_thinking_limit_is_independent_of_base_plan_and_payload_limits() {
+    use super::harvester::reference_decode_policy;
+    use portia_core::QwenTurnWireStyle::{PostThinkDirect, PreThinkWithPlan};
+    use portia_runtime::ThinkingBudgetPolicy::ForceCloseAtBudget;
+
+    for plan_limit in [0, 160, 900] {
+        let base = reference_decode_policy(PreThinkWithPlan, plan_limit, None);
+        assert_eq!(base.max_thinking_tokens, plan_limit.max(1));
+        assert_eq!(base.max_payload_tokens, plan_limit.max(1));
+        let post = reference_decode_policy(PostThinkDirect, plan_limit, None);
+        assert_eq!(post.thinking_budget_policy, ForceCloseAtBudget);
+        assert_eq!(post.max_thinking_tokens, 512);
+        assert_eq!(post.max_payload_tokens, plan_limit.max(1));
+        for cap in [0, 3, 512, 2048] {
+            assert_eq!(reference_decode_policy(PreThinkWithPlan, plan_limit, Some(cap)), base);
+            let explicit = reference_decode_policy(PostThinkDirect, plan_limit, Some(cap));
+            assert_eq!(explicit.max_thinking_tokens, cap);
+            assert_eq!(explicit.max_payload_tokens, post.max_payload_tokens);
+            assert_eq!(explicit.thinking_budget_policy, ForceCloseAtBudget);
+        }
+    }
+}
+
+#[test]
 fn capture_protocol_uses_the_explicit_family_on_every_legacy_runtime_worker() {
     use portia_compiler::model_identity::RuntimeProvenance;
     use portia_core::{ModelFamily, QwenTurnWireStyle};
@@ -465,8 +489,8 @@ fn checkpoint_rescue_and_oracle_replay_synthesize_identical_grounded_ancestor_pl
         (BankResolutionPolicy::default(), CartridgeBank::Base),
         (BankResolutionPolicy::from_manifest_wire_keys(["ThinkingStance"]), CartridgeBank::ThinkingStance),
     ] {
-        let post = crate::nursery_cmd::scenario_tree::node_runner::synthesize_checkpoint_lineage_with_style(
-            &tree, deep_node.node_id(), &policy, QwenTurnWireStyle::PostThinkDirect, None,
+        let post = crate::nursery_cmd::scenario_tree::node_runner::synthesize_checkpoint_lineage_with_style_on(
+            &tree, deep_node.node_id(), &policy, QwenTurnWireStyle::PostThinkDirect, &portia_nursery::procedural_sql::NurseryDatabaseSweep::start(Default::default()).unwrap(),
         ).unwrap();
         let turns = openers(post.wire_history.iter());
         assert_eq!(turns.len(), pre_openers.len());
@@ -782,8 +806,8 @@ fn variant_schema_digests_share_a_release_root_while_conflicting_siblings_fail_e
     };
     use std::collections::{BTreeMap, BTreeSet};
     let channel = InteractionChannel::HumanColleague;
-    let trees = calibration_corpus_for_channel(channel, None, 6, DEFAULT_ORACLE_CAPTURE_SEED, None);
-    assert_eq!(super::calibration_world_count(&trees).unwrap(), 6);
+    let trees = calibration_corpus_for_channel(channel, None, 12, DEFAULT_ORACLE_CAPTURE_SEED, None);
+    assert_eq!(super::calibration_world_count(&trees).unwrap(), 12);
 
     let mut roots = BTreeMap::<String, BTreeSet<DbProjectionOp>>::new();
     for tree in &trees {
@@ -793,9 +817,9 @@ fn variant_schema_digests_share_a_release_root_while_conflicting_siblings_fail_e
         roots.entry(format!("{hash:x}")).or_default()
             .insert(tree.world.causal_state().calibration_baseline().projection);
     }
-    assert_eq!(roots.len(), 6);
-    assert_eq!(roots.values().filter(|kinds| kinds.len() > 1).count(), 3,
-        "billing, cohort and workspace each emit multiple structural projection families");
+    assert_eq!(roots.len(), 12);
+    assert_eq!(roots.values().filter(|kinds| kinds.len() > 1).count(), 6,
+        "billing, cohort and workspace each emit multiple structural projection families on both folds");
 
     let seed = trees[0].world.seed();
     let mut state = *trees[0].world.causal_state();

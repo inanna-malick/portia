@@ -271,10 +271,18 @@ pub fn prepare_fit_at_with_knobs<D:PlanDomain+Serialize>(source:&FitSource<'_,D>
         ensure!(&admitted == retained, "archived Rapid receiver subset differs from the physically inhabited allocation");
         ensure!(active_groups.is_none_or(|active| active.is_subset(retained)), "partial stage selected an unavailable physical receiver");
         unavailable
-    } else if !evidence.physical_histories.payload_readouts.is_empty() || evidence.measured_readouts.values().any(|r| r.direction.is_none())
+    } else if evidence.physical_histories.is_empty() && evidence.measured_readouts.values().any(|r| matches!(r, MeasuredSqlReadout::NoFitCompetitor)) {
+        let omitted = evidence.sql_readout_omissions(&allocation)?;
+        ensure!(mode == CompilationMode::WindTunnelRapid || omitted.is_empty(),
+            "sealed compilation has unavailable SQL readouts {omitted:?}");
+        omitted
+    } else if !evidence.physical_histories.payload_readouts.is_empty() || evidence.measured_readouts.values().any(|r| r.omission().is_some())
         || allocation.allocated_wires.iter().any(|w| sensors.uninhabited(&w.label, &evidence.physical_histories.tapes)) {
         evidence.uninhabited_groups(program, &physical, &allocation, mode, &selection)?
     } else {BTreeMap::new()};
+    if !unavailable.is_empty() && unavailable.len() == allocation.coalesced_groups.len() {
+        bail!("no valid retained physical receivers: {unavailable:?}");
+    }
     let mut receivers = BTreeMap::new();
     let measured_kernels = program
         .kernels
@@ -295,8 +303,11 @@ pub fn prepare_fit_at_with_knobs<D:PlanDomain+Serialize>(source:&FitSource<'_,D>
                 _ => k.receivers.iter().all(owns),
             }
         });
-        let available = archive_scope.is_none_or(|retained| k.receivers.iter().all(|r| allocation.allocated_wires.iter().any(|w|
-            (w.label == r.leaf() || w.wire.leaf_name.as_deref() == Some(r.leaf())) && retained.contains(&w.coalesce_group_id))));
+        let available = k.receivers.iter().all(|receiver| allocation.allocated_wires.iter().any(|wire| {
+            (wire.label == receiver.leaf() || wire.wire.leaf_name.as_deref() == Some(receiver.leaf()))
+                && !unavailable.contains_key(&wire.coalesce_group_id)
+                && archive_scope.is_none_or(|retained| retained.contains(&wire.coalesce_group_id))
+        }));
         let (outcome, stage) = if active && available {
             super::operations::stage(k, &allocation, evidence, mode)?
         } else {
@@ -741,7 +752,7 @@ pub fn prepare_fit_at_with_knobs<D:PlanDomain+Serialize>(source:&FitSource<'_,D>
         {
             let radians = angle.radians();
             let sensor = sensors.archived_target(wire, evidence, physical_rows.as_ref(), &mut supplemental)?;
-            let installed = evidence.measured_sql_readout(wire)?.and_then(|r| r.direction.as_deref());
+            let installed = evidence.measured_sql_readout(wire)?.and_then(|r| r.direction());
             ensure!(sensor.is_none() || installed.is_none(), "{key}: paired sensor and installed token readout both claim the receiver");
             let measured = sensor.as_deref().or(installed);
             ensure!(target_dir.is_empty() || measured.is_none_or(|direction| direction == target_dir), "{key}: declared target differs from measured SQL readout");

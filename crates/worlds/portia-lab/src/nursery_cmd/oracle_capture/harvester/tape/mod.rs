@@ -41,6 +41,8 @@ pub(in crate::nursery_cmd) struct DecisionTape {
     router: Cursor,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mode_label_grammar: Option<mode_label::ModeLabelGrammar>,
+    #[serde(skip)]
+    lexical_close_start: Option<usize>,
     payload: SpanRange,
     result_fork: Option<Cursor>,
     sql: Option<sql::BoundSqlTape>,
@@ -279,6 +281,10 @@ impl OperationalTape {
         )?;
         Ok(DecisionTape {
             mode_label_grammar: Some(mode_label_grammar),
+            lexical_close_start: match &capture.post_think {
+                Some(trace) => thinking::lexical_close_cursor(trace, tokenizer)?,
+                None => None,
+            },
             history,
             history_sha256,
             entry_prompt_turn: trajectory.entry_prompt_turn,
@@ -374,6 +380,10 @@ impl OperationalTape {
     ) -> Result<()> {
         let trie = tokenizer.tok_env().tok_trie();
         let close = tokenizer.tokenize_str("</think>");
+        let native_close = match close.as_slice() {
+            [id] => Some(*id),
+            _ => None,
+        };
         let mut offsets = Vec::with_capacity(self.spans.len());
         let mut widths = vec![None; trie.vocab_size()];
         self.span_digests.clear();
@@ -396,6 +406,15 @@ impl OperationalTape {
             let bytes = trie.decode(&span.token_ids);
             let collapsed_thinking = span.requested_bank == portia_core::CartridgeBank::ThinkingStance
                 && matches!(span.kind, EpisodeSpanKind::AssistantCollapsedSpan {collapsed_index: 0, ..});
+            if span.thinking_budget_forced {
+                let raw_close = matches!(span.kind, EpisodeSpanKind::AssistantRelaySpan {
+                    phase: portia_core::relay::RelayPhase::ThinkingBody, .. })
+                    && span.requested_bank == portia_core::CartridgeBank::ThinkingStance
+                    && span.pen == portia_core::PenOwner::HarnessPen && span.producer_bank.is_none()
+                    && span.token_ids == close;
+                ensure!((collapsed_thinking || raw_close) && close.len() == 1
+                    && span.token_ids.last() == close.first(), "invalid budget-close marker on span {index}");
+            }
             if collapsed_thinking {
                 let atomic = close.len() == 1 && span.token_ids.last() == close.first();
                 verify_display(&mut Vec::new(), &bytes, &span.text, atomic)
@@ -435,13 +454,8 @@ impl OperationalTape {
                     reply.verify_wire(wire)?;
                 }
                 if let Some(trace) = &d.post_think {
-                    let span = &self.spans[t.turn[0]];
-                    ensure!(
-                        trace.text == span.text
-                            && trace.token_ids == span.token_ids
-                            && trace.teacher_forced == trace.model_emission.is_none(),
-                        "thinking trace does not match worker span or ownership"
-                    );
+                    let span = self.spans.get(t.turn[0]).context("missing Post thinking span")?;
+                    thinking::verify_close_provenance(trace, span, native_close)?;
                     if let Some(emission) = &trace.model_emission {
                         let [lo, hi] = emission
                             .span_tokens
@@ -453,6 +467,7 @@ impl OperationalTape {
                         let included = close.len() == 1 && emission.token_ids.last() == close.first();
                         verify_display(&mut Vec::new(), &trie.decode(&emission.token_ids), &emission.text, included)?;
                     }
+                    t.lexical_close_start = thinking::lexical_close_cursor(trace, tokenizer)?;
                 }
                 let head = self.prefixes.get(t.history).context("unknown captured history head")?;
                 ensure!(history_digest(&d.trajectory_id, d.reference_step, head.digest) == t.history_sha256,

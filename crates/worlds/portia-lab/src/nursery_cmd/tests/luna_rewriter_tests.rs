@@ -112,6 +112,67 @@ impl ChatCompletionTransport for MultilingualRewriteMock {
 }
 
 #[test]
+fn fresh_capture_and_published_bank_share_one_render_per_public_prefix() -> Result<()> {
+    use crate::nursery_cmd::oracle_capture::procedural::build_procedural_work_units;
+    use portia_nursery::procedural_sql::{calibration_corpus_for_channel, ObservationForkFamily};
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone)]
+    struct VaryingRewrite(Arc<AtomicUsize>);
+    impl ChatCompletionTransport for VaryingRewrite {
+        fn complete_chat(&mut self, request: &ChatCompletionRequest) -> Result<String> {
+            let nth = self.0.fetch_add(1, Ordering::SeqCst);
+            let punctuation = format!("{nth:b}").replace('0', "!").replace('1', "?");
+            let intent = extract_intent_from_rewrite_request(request);
+            Ok(serde_json::json!({ "utterance": format!("{intent} {punctuation}") }).to_string())
+        }
+    }
+
+    let seed = DEFAULT_ORACLE_CAPTURE_SEED;
+    let channel = InteractionChannel::HumanColleague;
+    let original = calibration_corpus_for_channel(channel, None, 4, seed, None);
+    for publish in [false, true] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let rw = SharedRewriteTransport::new(VaryingRewrite(Arc::clone(&calls)), "mock");
+        let rendered = if publish {
+            let mut bank = build_calibration_scenario_bank_for_channel(channel, None, 4, seed, Some(&rw), 4, false)?;
+            let signed: NurseryScenarioBankJson = serde_json::from_value(serde_json::to_value(&bank)?)?;
+            let (units, _, _) = build_procedural_work_units(channel, None, 4, seed, Some(&signed.trees), None, 4, false)?;
+            assert!(build_procedural_work_units(channel, None, 4, seed, Some(&signed.trees), Some(&rw), 4, false).is_err());
+            let divergent = bank.trees.iter_mut().flat_map(|tree| &mut tree.nodes)
+                .find(|node| node.scenario.observation_fork.is_some_and(|fork| fork.family == ObservationForkFamily::SessionAccess))
+                .expect("access fork");
+            divergent.user_prompt.push('!');
+            assert!(bank.content_identity().unwrap_err().to_string().contains("different stored utterances"));
+            units
+        } else {
+            build_procedural_work_units(channel, None, 4, seed, None, Some(&rw), 4, false)?.0
+        };
+        let mut issued = BTreeMap::new();
+        let mut repeated_families = BTreeSet::new();
+        assert_eq!(original.len(), rendered.len());
+        for (source, unit) in original.iter().zip(&rendered) {
+            assert_eq!(source.tree_id, unit.tree.tree_id);
+            for (node, rendered_node) in source.nodes.iter().zip(&unit.tree.nodes) {
+                let prefix: Vec<_> = source.lineage_to(node.node_id())?.into_iter()
+                    .map(|anc| (anc.language(), anc.user_prompt.as_str())).collect();
+                if let Some(previous) = issued.insert(prefix, &rendered_node.user_prompt) {
+                    assert_eq!(previous, &rendered_node.user_prompt);
+                    if let Some(fork) = node.scenario.observation_fork {
+                        repeated_families.insert(fork.family);
+                    }
+                }
+            }
+        }
+        assert!(repeated_families.contains(&ObservationForkFamily::SessionAccess));
+        assert!(repeated_families.contains(&ObservationForkFamily::RestrictedMutation));
+        assert_eq!(calls.load(Ordering::SeqCst), issued.len());
+    }
+    Ok(())
+}
+
+#[test]
 fn luna_rewriter_rewrites_all_eight_languages_concurrently_without_english_word_false_positives() {
     let (mock, seen_prompts) = MultilingualRewriteMock::new();
     let rewriter = SharedRewriteTransport::new(mock, "gpt-5.3-codex-spark");
@@ -531,8 +592,29 @@ for line in sys.stdin:
 }
 
 #[test]
-fn cached_named_rooms_need_a_live_rewriter_for_blind_use() {
+fn loaded_blind_bank_allows_prompt_only_rewrites() -> anyhow::Result<()> {
+    use crate::nursery_cmd::scenario_tree::{bank_io::BankSchemaRequest, build_eval_scenario_bank};
+    let (mock, requests) = MultilingualRewriteMock::new();
+    let rw = SharedRewriteTransport::new(mock, "mock");
+    let bank = build_eval_scenario_bank(None, None, 1, None, 431, 3, 2, 8, true, None, 1, None)?;
+    let tree = &bank.trees[0];
+    let selected = BTreeSet::from([0]);
+    let (mut rendered, canonical) = bank.prepare_tree(
+        tree.clone(), Some(&selected), BankSchemaRequest::RequireBlind, Some(&rw), 1, None,
+    )?;
+    assert!(!requests.lock().unwrap().is_empty());
+    assert_ne!(rendered.nodes[0].user_prompt, tree.nodes[0].user_prompt);
+    assert_eq!(canonical[&0], tree.nodes[0].user_prompt);
+    rendered.nodes[0].user_prompt.clone_from(&tree.nodes[0].user_prompt);
+    assert_eq!(&rendered, tree);
+    Ok(())
+}
+
+#[test]
+fn bank_bound_sweeps_preserve_named_rooms_and_independent_playtests_can_derive_blind_rooms() {
+    use crate::nursery_cmd::scenario_tree::bank_io::BankSchemaRequest;
     use crate::nursery_cmd::scenario_tree::{build_eval_scenario_bank, NurseryScenarioBankJson};
+    use portia_nursery::procedural_sql::NurseryDialect;
     let (mock, requests) = MultilingualRewriteMock::new();
     let rw = SharedRewriteTransport::new(mock, "mock");
     let mut bank =
@@ -566,17 +648,30 @@ fn cached_named_rooms_need_a_live_rewriter_for_blind_use() {
     let tree = bank.trees[0].clone();
     let stored = bank.canonical_intents_by_tree[&tree.tree_id].clone();
     let (replayed, canonical) = bank
-        .prepare_tree(tree.clone(), None, false, Some(&rw), 1, None)
+        .prepare_tree(tree.clone(), None, BankSchemaRequest::Recorded, Some(&rw), 1, None)
         .unwrap();
     assert_eq!(replayed, tree);
     assert_eq!(canonical, stored);
     assert!(requests.lock().unwrap().is_empty());
-    let error = bank.prepare_tree(tree.clone(), None, true, None, 1, None).unwrap_err().to_string();
+    for dialect in [NurseryDialect::Sqlite, NurseryDialect::Postgres] {
+        let error = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
+            dialect,
+            loaded_bank: Some(bank.clone()),
+            only_node: Some(0),
+            blind_schema: true,
+            self_check: true,
+            rewriter: Some(rw.clone()),
+            ..ProceduralTreeRunConfig::default()
+        }).unwrap_err().to_string();
+        assert!(error.contains("Bank-bound runs require the stored schema visibility"), "{error}");
+        assert!(requests.lock().unwrap().is_empty());
+    }
+    let error = bank.prepare_tree(tree.clone(), None, BankSchemaRequest::DeriveBlindPlaytest, None, 1, None).unwrap_err().to_string();
     assert!(error.contains(&format!("tree_id={} node_id=0", tree.tree_id)));
     assert!(error.contains("--act three-act --seed 431 --blind-schema"));
     assert!(error.contains("--bank-only --save-bank-json \"$(mktemp -d)/blind-bank.json\""));
     let (blind, canonical) = bank
-        .prepare_tree(tree, None, true, Some(&rw), 1, None)
+        .prepare_tree(tree, None, BankSchemaRequest::DeriveBlindPlaytest, Some(&rw), 1, None)
         .unwrap();
     assert!(blind.nodes.iter().all(|n| n.is_blind_schema()));
     assert!(!requests.lock().unwrap().is_empty());

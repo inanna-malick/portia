@@ -29,6 +29,9 @@ mod refit;
 #[path = "fit_fixtures/payload.rs"]
 mod payload;
 
+#[path = "fit_fixtures/precommitment.rs"]
+mod precommitment;
+
 fn json_file(path: &Path) -> Result<Value> {
     Ok(serde_json::from_slice(&fs::read(path)?)?)
 }
@@ -507,34 +510,31 @@ fn write_calibration_roots(repo: &Path, bank_writer: &str, bank: &Path, lexicon:
     Ok(())
 }
 
-fn stock_nursery(repo: &Path, lab: &Path, checkpoint: &Path, bank: &Path) -> Command {
+fn live_nursery(repo: &Path, lab: &Path, checkpoint: &Path, cartridge: &Path) -> Command {
     let scripts = repo.join("scripts");
     let py = std::env::var_os("PORTIA_PYTHON").unwrap_or_else(|| "python3".into());
     let worker = format!(
-        "{} {} --model-path {} --model-family Qwen/Qwen3.5-0.8B --cartridge-json none",
+        "{} {} --model-path {} --model-family Qwen/Qwen3.5-0.8B --cartridge-json {}",
         portia_cli::worker::posix_shell_quote(&py.to_string_lossy()),
         portia_cli::worker::posix_shell_quote(
             &scripts
                 .join("portia_qwen_stdio_worker.py")
                 .to_string_lossy()
         ),
-        portia_cli::worker::posix_shell_quote(&checkpoint.to_string_lossy())
+        portia_cli::worker::posix_shell_quote(&checkpoint.to_string_lossy()),
+        portia_cli::worker::posix_shell_quote(&cartridge.to_string_lossy())
     );
     let mut cmd = Command::new(lab);
     cmd.current_dir(repo)
         .args(["nursery", "--app", "sql", "--model"])
         .arg(checkpoint)
-        .arg("--load-bank-json")
-        .arg(bank)
+        .arg("--cartridge")
+        .arg(cartridge)
         .args([
             "--synth-user",
             "deterministic",
             "--model-family",
             "Qwen/Qwen3.5-0.8B",
-            "--cartridge",
-            "none",
-            "--episodes",
-            "2",
             "--target-layer",
             "1",
             "--jobs",
@@ -542,6 +542,12 @@ fn stock_nursery(repo: &Path, lab: &Path, checkpoint: &Path, bank: &Path) -> Com
             "--worker-cmd",
         ])
         .arg(worker);
+    cmd
+}
+
+fn stock_nursery(repo: &Path, lab: &Path, checkpoint: &Path, bank: &Path) -> Command {
+    let mut cmd = live_nursery(repo, lab, checkpoint, Path::new("none"));
+    cmd.arg("--load-bank-json").arg(bank).args(["--episodes", "2"]);
     cmd
 }
 

@@ -176,7 +176,7 @@ fn build_obligation_solver_options(
 }
 
 #[derive(Default)]
-struct ScopedGateRows {
+pub(in super::super) struct ScopedGateRows {
     fit_on: Vec<Vec<f64>>,
     fit_off: Vec<Vec<f64>>,
     guard_on: Vec<Vec<f64>>,
@@ -184,6 +184,25 @@ struct ScopedGateRows {
 }
 
 impl ScopedGateRows {
+    /// Record a gate observation only after its fold, arm and exact cursor have
+    /// been matched against an independently registered stance fragment.
+    pub(in super::super) fn push_stance(
+        &mut self,
+        fold: crate::cartridge_compile::gpu_fit::EvidenceFold,
+        verdict: crate::discovery::epistemic::stance::StanceVerdict,
+        row: &[f64],
+    ) {
+        use crate::cartridge_compile::gpu_fit::EvidenceFold::{Fit, Guard};
+        use crate::discovery::epistemic::stance::StanceVerdict::{Fail, Pass};
+        let bucket = match (fold, verdict) {
+            (Fit, Fail) => &mut self.fit_on,
+            (Fit, Pass) => &mut self.fit_off,
+            (Guard, Fail) => &mut self.guard_on,
+            (Guard, Pass) => &mut self.guard_off,
+        };
+        bucket.push(row.to_vec());
+    }
+
     fn from_evidence(
         key: &str,
         evidence: &crate::cartridge_compile::gpu_fit::FitEvidence,
@@ -208,11 +227,29 @@ impl ScopedGateRows {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn signed_stance_gate_rows_separate_both_guard_arms_from_calibration() {
+    use crate::cartridge_compile::gpu_fit::EvidenceFold::{Fit, Guard};
+    use crate::discovery::epistemic::stance::StanceVerdict::{Fail, Pass};
+    let mut rows = ScopedGateRows::default();
+    for (fold, verdict, measurement) in [
+        (Guard, Pass, 5.), (Fit, Fail, 2.), (Guard, Fail, 7.), (Fit, Pass, 3.),
+    ] {
+        rows.push_stance(fold, verdict, &[measurement]);
+    }
+    assert_eq!(rows.fit_on, [[2.]]);
+    assert_eq!(rows.fit_off, [[3.]]);
+    assert_eq!(rows.guard_on, [[7.]]);
+    assert_eq!(rows.guard_off, [[5.]]);
+}
+
 pub(in super::super) fn compile_obligation_records(
     spec: &CategoryCompileOptions,
     geom: &HydratedTopLevelGeometry,
     sc_mats: Option<&SidecarRowMatrices>,
     obligations: &[CategorySlotObligationSpec],
+    stance_rows: &std::collections::BTreeMap<String, ScopedGateRows>,
     dom_exact_zero: bool,
 ) -> Result<(Vec<CompiledObligationRecord>, bool)> {
     let d = geom.hidden_dim;
@@ -235,6 +272,15 @@ pub(in super::super) fn compile_obligation_records(
                 (Some(ScopedGateRows::from_evidence(&ob.obligation_id, &spec.fit_evidence, on, off)?), Some(sibling_rows))
             }
         };
+        let measured = stance_rows.get(&ob.obligation_id);
+        if let Some(rows) = measured {
+            anyhow::ensure!(scoped.is_none() && ob.contrastive_stance.is_some()
+                && rows.fit_on == ob.positive_activations
+                && !rows.fit_off.is_empty() && ob.negative_activations.is_empty()
+                && ob.guard_negative_activations.is_empty(),
+                "ambiguous or incomplete signed stance gate rows for {}", ob.obligation_id);
+        }
+        let scoped = measured.or(scoped.as_ref());
         let ob_pairs: Vec<SiblingPairObservation> = spec
             .sibling_pairs
             .iter()
@@ -277,7 +323,10 @@ pub(in super::super) fn compile_obligation_records(
         } else {
             geom.base_guard_neg_rows.clone()
         };
-        ob_dev_neg_rows.extend(ob.protected_stance_rows.iter().cloned());
+        // Signed staged observations already include both arms of each passing guard.
+        if measured.is_none() {
+            ob_dev_neg_rows.extend(ob.protected_stance_rows.iter().cloned());
+        }
         if let Some(rows) = &scoped {
             ob_guard_rows.extend(rows.guard_on.iter().cloned());
             ob_dev_neg_rows.extend(rows.guard_off.iter().cloned());

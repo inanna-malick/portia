@@ -25,6 +25,7 @@ pub(super) fn register(language: ScenarioLanguage, address: Option<AddressForm>)
             ],
             closings: ["Thanks.", "Much appreciated.", "Thank you for checking."],
             equivalents: &[
+                &["the request concerns this record", "this request refers to the following record"],
                 &["how many", "what number of", "what is the count of"],
                 &[
                     "show me",
@@ -148,6 +149,7 @@ pub(super) fn register(language: ScenarioLanguage, address: Option<AddressForm>)
             ],
             closings: ["谢谢。", "麻烦了。", "多谢帮忙。"],
             equivalents: &[
+                &["这项请求涉及以下记录", "本次请求涉及下列记录"],
                 &["一共", "总共"],
                 &["有多少个", "共有多少个"],
                 &["最终记录", "最后的记录"],
@@ -182,6 +184,9 @@ pub(super) fn register(language: ScenarioLanguage, address: Option<AddressForm>)
             ],
             closings: ["Gracias.", "Muchas gracias.", "Te agradezco la ayuda."],
             equivalents: &[
+                &["la solicitud se refiere a este registro", "el registro al que se refiere la solicitud es el siguiente"],
+                &["importe total facturado", "total facturado"],
+                &["aplica sobre el papel", "aplica en el cálculo teórico"],
                 &["cuántas", "qué cantidad de"],
                 &["al menos", "como mínimo"],
                 &["incluye solo", "incluye únicamente"],
@@ -232,6 +237,9 @@ pub(super) fn register(language: ScenarioLanguage, address: Option<AddressForm>)
                 "よろしくお願いします。",
             ],
             equivalents: &[
+                &["依頼の対象はこちらです", "この依頼の対象は次のとおりです"],
+                &["最初の質問", "一件目の質問"],
+                &["両日を通した", "両日を合わせた"],
                 &["教えてください", "知らせてください"],
                 &["何便ですか", "何便でしょうか"],
                 &["見てください", "ご覧ください"],
@@ -262,6 +270,8 @@ pub(super) fn register(language: ScenarioLanguage, address: Option<AddressForm>)
             ],
             closings: ["Спасибо.", "Благодарю.", "Спасибо за помощь."],
             equivalents: &[
+                &["относится к следующей записи", "касается следующей записи"],
+                &["приступить к вопросам", "перейти к вопросам"],
                 &["сколько", "какое количество"],
                 &["не менее", "как минимум"],
                 &["за оба дня", "за эти два дня"],
@@ -295,6 +305,9 @@ pub(super) fn register(language: ScenarioLanguage, address: Option<AddressForm>)
             ],
             closings: ["Danke.", "Vielen Dank.", "Danke fürs Nachsehen."],
             equivalents: &[
+                &["betrifft folgenden Vorgang", "bezieht sich auf folgenden Vorgang"],
+                &["prüfe danach", "prüfe anschließend"],
+                &["mit meiner ersten Frage beginnen", "mit meiner ersten Frage starten"],
                 &["je möglicher Tarifstufe", "für jede mögliche Tarifstufe"],
                 &[
                     "ohne jemanden doppelt zu zählen",
@@ -338,6 +351,8 @@ pub(super) fn register(language: ScenarioLanguage, address: Option<AddressForm>)
             ],
             closings: ["Merci.", "Merci beaucoup.", "Merci pour ton aide."],
             equivalents: &[
+                &["la demande concerne ce dossier", "la demande porte sur le dossier suivant"],
+                &["un bon moment", "un moment opportun"],
                 &["durée moyenne", "durée en moyenne"],
                 &["tu peux me donner", "tu pourrais me donner"],
                 &["une seule fois par trajet", "une fois seulement par trajet"],
@@ -367,6 +382,8 @@ pub(super) fn register(language: ScenarioLanguage, address: Option<AddressForm>)
             ],
             closings: ["Terima kasih.", "Makasih.", "Terima kasih atas bantuannya."],
             equivalents: &[
+                &["permintaan ini berkaitan dengan catatan berikut", "permintaan ini menyangkut catatan berikut"],
+                &["mulai mengajukan pertanyaan", "mulai menyampaikan pertanyaan"],
                 &["berapa", "berapa banyak"],
                 &["hanya untuk membaca", "hanya untuk baca"],
                 &["hanya mempunyai akses", "hanya memiliki akses"],

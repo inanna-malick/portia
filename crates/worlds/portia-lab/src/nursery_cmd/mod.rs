@@ -248,11 +248,22 @@ use portia_worlds_extra::rust_ast::spec::{RustDomain, RustFixture, ScenarioLangu
 
 pub use portia_wsm::category;
 
-/// Inspect the first physical worker before allocating the remaining nursery capacity.
-/// Workers advertising isolated Qwen slots share one process. A custom worker that
-/// omits the capability keeps one process and its original default slot per job.
+/// Physical Qwen worker allocation for the active SQL evaluation or capture jobs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorkerSharing {
+    /// Share a model process when the worker supports isolated KV slots.
+    #[default]
+    SharedVram,
+    /// Load a separate model process for each active job.
+    ProcessPerJob,
+}
+
+/// Shared VRAM uses isolated KV slots when the worker advertises them. Independent
+/// processes use their original default slot, including the fallback for legacy workers.
 async fn prewarm_qwen_slots<F>(
     jobs: usize,
+    sharing: crate::WorkerSharing,
     trace: Option<std::path::PathBuf>,
     spawn: F,
 ) -> Result<Vec<(usize, portia_runtime::SharedStdioWorkerHandle)>>
@@ -267,28 +278,31 @@ where
         return Ok(Vec::new());
     }
     let spawn = Arc::new(spawn);
-    let first_spawn = Arc::clone(&spawn);
-    let first = tokio::task::spawn_blocking(move || first_spawn(0, jobs)).await??;
-    let shared = first.measured_hello().is_some_and(|hello|
-        hello.capabilities.contains("isolated_kv_slots"));
-    let first = Arc::new(Mutex::new(first));
-    if shared {
-        return (0..jobs).map(|job| {
-            let slot = SharedStdioWorkerHandle::qwen_job(Arc::clone(&first), job);
-            if let Some(path) = worker_slot_trace_jsonl(trace.as_deref(), job, jobs) {
-                slot.set_trace_jsonl(&path)?;
-                slot.trace_record(serde_json::json!({
-                    "event": "worker_slot_ready", "kv_slot": slot.kv_slot(),
-                    "worker_pid": slot.with_physical(|worker| worker.worker_pid()),
-                }))?;
-            }
-            Ok((job, slot))
-        }).collect();
+    let mut slots = Vec::with_capacity(jobs);
+    if sharing == crate::WorkerSharing::SharedVram {
+        let first_spawn = Arc::clone(&spawn);
+        let first = tokio::task::spawn_blocking(move || first_spawn(0, jobs)).await??;
+        let shared = first.measured_hello().is_some_and(|hello|
+            hello.capabilities.contains("isolated_kv_slots"));
+        let first = Arc::new(Mutex::new(first));
+        if shared {
+            slots.extend((0..jobs).map(|job| (job, SharedStdioWorkerHandle::qwen_job(Arc::clone(&first), job))));
+        } else {
+            slots.push((0, SharedStdioWorkerHandle::new(first, "default")));
+        }
     }
-
-    let mut slots = vec![(0, SharedStdioWorkerHandle::new(first, "default"))];
-    for (offset, worker) in prewarm_workers(jobs - 1, move |offset, _| spawn(offset + 1, jobs)).await? {
-        slots.push((offset + 1, SharedStdioWorkerHandle::new(Arc::new(Mutex::new(worker)), "default")));
+    let allocated = slots.len();
+    for (offset, worker) in prewarm_workers(jobs - allocated, move |offset, _| spawn(allocated + offset, jobs)).await? {
+        slots.push((allocated + offset, SharedStdioWorkerHandle::new(Arc::new(Mutex::new(worker)), "default")));
+    }
+    for (job, slot) in &slots {
+        if let Some(path) = worker_slot_trace_jsonl(trace.as_deref(), *job, jobs) {
+            slot.set_trace_jsonl(&path)?;
+            slot.trace_record(serde_json::json!({
+                "event": "worker_slot_ready", "kv_slot": slot.kv_slot(),
+                "worker_pid": slot.with_physical(|worker| worker.worker_pid()),
+            }))?;
+        }
     }
     Ok(slots)
 }

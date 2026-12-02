@@ -30,9 +30,8 @@ use super::aggregate_inputs::server::ServerAggregate;
 use super::row_decode::LiveSqlxPool;
 use super::write_tx::{run_mysql_write, run_postgres_write, run_sqlite_write, WriteTxArgs};
 
-fn is_pg_statement_timeout(err: &sqlx::Error) -> bool {
-    matches!(err, sqlx::Error::Database(db) if db.code().as_deref() == Some("57014"))
-}
+mod postgres_read;
+pub use postgres_read::query_postgres_readonly_in_transaction;
 
 fn is_mysql_statement_timeout(err: &sqlx::Error) -> bool {
     matches!(
@@ -53,6 +52,8 @@ pub struct SqlxMultiDbBackend {
     pub(in crate::backend) access_mode: DbAccessMode,
     pub(in crate::backend) initial_access_mode: DbAccessMode,
     pub(in crate::backend) isolated_sandbox: Option<Arc<tempfile::TempDir>>,
+    // The database owner releases the underlying resource after the pool and its runtime.
+    database_owner: Option<Box<dyn Send + Sync>>,
     pub(in crate::backend) catalog_discovery_calls: AtomicU64,
     #[cfg(test)]
     pub(crate) fail_data_version_probe: bool,
@@ -159,6 +160,7 @@ impl SqlxMultiDbBackend {
             access_mode: access,
             initial_access_mode: access,
             isolated_sandbox: None,
+            database_owner: None,
             catalog_discovery_calls: AtomicU64::new(0),
             #[cfg(test)]
             fail_data_version_probe: false,
@@ -168,6 +170,12 @@ impl SqlxMultiDbBackend {
     #[must_use]
     pub const fn target(&self) -> &DbTarget {
         &self.target
+    }
+
+    /// Retain ownership of a temporary database until this connection pool has been dropped.
+    pub fn with_database_owner(mut self, owner: impl Send + Sync + 'static) -> Self {
+        self.database_owner = Some(Box::new(owner));
+        self
     }
     #[must_use]
     pub const fn dialect(&self) -> SqlDialectKind {
@@ -283,64 +291,8 @@ impl SqlxMultiDbBackend {
                     let backend_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
                         .fetch_one(&mut *tx)
                         .await?;
-                    let timeout_ms = budget.max_elapsed.as_millis().clamp(1, 3_600_000) as u64;
-                    sqlx::raw_sql(&format!("SET LOCAL statement_timeout = '{timeout_ms}ms'"))
-                        .execute(&mut *tx)
-                        .await?;
-                    let started = Instant::now();
-                    let step = match tx.prepare(sql).await {
-                        Ok(stmt) => 'execute: {
-                            let cols: Vec<String> =
-                                stmt.columns().iter().map(|c| c.name().to_string()).collect();
-                            let ty = match stmt.columns() {
-                                [column] => Some(column.type_info().clone()),
-                                _ => None,
-                            };
-                            drop(stmt);
-                            let gauge = match ty {
-                                Some(ty) => match tokio::time::timeout(
-                                    budget.max_elapsed.saturating_sub(started.elapsed()),
-                                    ServerAggregate::postgres(&mut tx, sql, &ty),
-                                ).await {
-                                    Ok(gauge) => gauge,
-                                    Err(_) => break 'execute Ok((cols, Vec::new(), Some(
-                                        SqlStreamLimitHit::MaxElapsed {
-                                            limit_ms: timeout_ms,
-                                            elapsed_ms: started.elapsed().as_millis() as u64,
-                                        },
-                                    ))),
-                                },
-                                None => None,
-                            };
-                            let result = collect_bounded_stream(
-                                cols,
-                                sqlx::raw_sql(ServerAggregate::sql(gauge.as_ref(), sql)).fetch(&mut *tx),
-                                (budget, started),
-                                cancel_flag,
-                                None,
-                                is_pg_statement_timeout,
-                                |r| ServerAggregate::postgres_row(gauge.as_ref(), r),
-                            )
-                            .await;
-                            null_elimination = ServerAggregate::finish(
-                                gauge.as_ref(), matches!(&result, Ok((_, _, None))),
-                            );
-                            result
-                        }
-                        Err(_) if cancel_flag.is_some_and(SqlCancellation::is_cancelled) => {
-                            Err(ReadonlyQueryError::QueryCancelled)
-                        }
-                        Err(e) if is_pg_statement_timeout(&e) => Ok((
-                            Vec::new(),
-                            Vec::new(),
-                            Some(SqlStreamLimitHit::MaxElapsed {
-                                limit_ms: timeout_ms,
-                                elapsed_ms: started.elapsed().as_millis() as u64,
-                            }),
-                        )),
-                        Err(e) => Err(ReadonlyQueryError::Database(e)),
-                    };
-                    if !matches!(&step, Ok((_, _, None))) {
+                    let step = postgres_read::read(&mut tx, sql, referenced_tables, budget, cancel_flag).await;
+                    if !matches!(&step, Ok(outcome) if outcome.limit_hit.is_none()) {
                         let _ = tokio::time::timeout(
                             Duration::from_millis(25),
                             sqlx::query("SELECT pg_cancel_backend($1)")
@@ -352,7 +304,7 @@ impl SqlxMultiDbBackend {
                     } else {
                         let _ = tx.rollback().await;
                     }
-                    step?
+                    return step;
                 }
                 LiveSqlxPool::MySql(pool) => {
                     let mut conn = pool.acquire().await?;

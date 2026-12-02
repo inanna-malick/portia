@@ -344,7 +344,7 @@ fn scripted_worker_receives_each_choice_before_writing_and_terminal_asks_end_the
         let script = write_scripted_worker(scratch.path(), tree, room.node_id(), None, None);
         let mut worker = portia_runtime::StdioQwenWorkerClient::spawn_shell(&format!("python3 -u {}", script.display())).unwrap();
         let outcome = execute_single_scenario_node(tree, room, None, &NodeParentFrontier::root(),
-            scratch.path(), &cfg, Some(&mut worker), 0, None).unwrap();
+            &portia_nursery::procedural_sql::NurseryDatabaseSweep::start(Default::default()).unwrap(), &cfg, Some(&mut worker), 0, None).unwrap();
         assert!(outcome.receipt.verdict.is_pass(), "{:?}", outcome.receipt);
         let replies: Vec<(usize, String)> = std::fs::read_to_string(scratch.path().join("replies.jsonl")).unwrap()
             .lines().map(|line| serde_json::from_str(line).unwrap()).collect();
@@ -452,18 +452,19 @@ fn localized_mid_room_interrupts_savepoint_revise_and_live_after_ancestor_rescue
     )
     .unwrap();
     let sp_db =
-        portia_sql::SqlxMultiDbBackend::open(portia_sql::DbTarget::SqliteFile(sp_sqlite)).unwrap();
+        portia_sql::SqlxMultiDbBackend::open(portia_sql::DbTarget::SqliteFile(sp_sqlite.clone())).unwrap();
     sp_db.execute_raw_setup(
         "CREATE TABLE unrelated_rows (id INTEGER PRIMARY KEY); INSERT INTO unrelated_rows VALUES (1), (2);",
     ).unwrap();
     let snap_before = portia_nursery::procedural_sql::TypedDbSnapshot::capture(&sp_db).unwrap();
 
+    let sp = portia_nursery::procedural_sql::FrozenRoom::sqlite_path(&sp_sqlite);
     let op_wrong = rev_node.operator_policy.clone();
     let veto_reply =
-        confirm_write_with_savepoint_guard(&sp_db, &rev_node, &op_wrong, false, "DELETE FROM unrelated_rows;").unwrap();
+        confirm_write_with_savepoint_guard(&sp_db, &sp, &rev_node, &op_wrong, false, "DELETE FROM unrelated_rows;").unwrap();
     assert_eq!(veto_reply, portia_core::SessionInterruptReply::VetoWrite);
     let execution_error_reply = confirm_write_with_savepoint_guard(
-        &sp_db,
+        &sp_db, &sp,
         &rev_node,
         &op_wrong,
         false,
@@ -481,7 +482,7 @@ fn localized_mid_room_interrupts_savepoint_revise_and_live_after_ancestor_rescue
 
     let op_right = rev_node.operator_policy.clone();
     let rev_reply =
-        confirm_write_with_savepoint_guard(&sp_db, &rev_node, &op_right, false, initial_write_sql)
+        confirm_write_with_savepoint_guard(&sp_db, &sp, &rev_node, &op_right, false, initial_write_sql)
             .unwrap();
     assert!(matches!(
         rev_reply,
@@ -505,7 +506,7 @@ fn localized_mid_room_interrupts_savepoint_revise_and_live_after_ancestor_rescue
     let op_broken = rev_node.operator_policy.clone();
     assert!(
         confirm_write_with_savepoint_guard(
-            &sp_db,
+            &sp_db, &sp,
             &broken_oracle_node,
             &op_broken,
             false,
@@ -534,7 +535,7 @@ fn localized_mid_room_interrupts_savepoint_revise_and_live_after_ancestor_rescue
     }
     tree.nodes[d1_friction.node_id()] = d1_friction.clone();
 
-    let snap_dir = tempfile::tempdir().unwrap();
+    let sweep = portia_nursery::procedural_sql::NurseryDatabaseSweep::start(Default::default()).unwrap();
     let cfg = ProceduralTreeRunConfig {
         self_check: true,
         ..ProceduralTreeRunConfig::default()
@@ -546,7 +547,7 @@ fn localized_mid_room_interrupts_savepoint_revise_and_live_after_ancestor_rescue
         &d1_friction,
         None,
         &failed_d0_frontier,
-        snap_dir.path(),
+        &sweep,
         &cfg,
         None,
         0,
@@ -565,7 +566,7 @@ fn localized_mid_room_interrupts_savepoint_revise_and_live_after_ancestor_rescue
         &lineage_chain[2],
         None,
         &out_d1.next_frontier,
-        snap_dir.path(),
+        &sweep,
         &cfg,
         None,
         0,

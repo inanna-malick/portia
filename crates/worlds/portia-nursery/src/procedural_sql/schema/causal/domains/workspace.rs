@@ -146,6 +146,18 @@ pub(crate) fn names(w: &OperationalSqlWorld) -> Workspace {
         balance: 300 + (w.seed % 7500) as i64,
     }
 }
+pub(in super::super) fn guard(b: &Workspace) -> super::super::trigger::UpdateGuard {
+    let [t, id, _, _, _, arch] = b.account;
+    let [i, _, amount, paid] = b.bill;
+    super::super::trigger::UpdateGuard {
+        name: format!("guard_{arch}"),
+        table: t,
+        column: arch,
+        predicate: format!("NEW.{arch} IS NOT NULL AND EXISTS (SELECT 1 FROM {i} WHERE {id}=NEW.{id} AND {amount}>0 AND {paid} IS NULL)"),
+        message: "outstanding receivable",
+    }
+}
+
 pub(super) fn ddl(w: &OperationalSqlWorld) -> String {
     let b = names(w);
     let [t, id, name, cache, legacy, arch] = b.account;
@@ -162,11 +174,12 @@ pub(super) fn ddl(w: &OperationalSqlWorld) -> String {
             format!(",{recipient} INTEGER CHECK({recipient}={id})"),
         _ => String::new(),
     };
+    let guard = guard(&b).sqlite_sql();
     format!("CREATE TABLE {t} ({id} INTEGER PRIMARY KEY,{name} TEXT UNIQUE NOT NULL,{cache} INTEGER NOT NULL CHECK({cache}>=0),{legacy} TEXT,{arch} DATE);
 CREATE TABLE {s} ({sid} INTEGER PRIMARY KEY,{id} INTEGER NOT NULL REFERENCES {t}({id}),{revoked} DATE);
 CREATE TABLE {h} ({hid} INTEGER PRIMARY KEY,{id} INTEGER NOT NULL REFERENCES {t}({id}),{env} TEXT NOT NULL,{on} INTEGER NOT NULL CHECK({on} IN(0,1)),{fail} INTEGER NOT NULL CHECK({fail}>=0),UNIQUE({id},{env}));
 CREATE TABLE {i} ({iid} INTEGER PRIMARY KEY,{id} INTEGER NOT NULL REFERENCES {t}({id}),{amount} INTEGER NOT NULL CHECK({amount}>=0),{paid} DATE{column});
-CREATE TRIGGER guard_{arch} BEFORE UPDATE OF {arch} ON {t} WHEN NEW.{arch} IS NOT NULL AND EXISTS (SELECT 1 FROM {i} WHERE {id}=NEW.{id} AND {amount}>0 AND {paid} IS NULL) BEGIN SELECT RAISE(ABORT,'outstanding receivable'); END;")
+{guard}")
 }
 pub(super) fn seed(w: &OperationalSqlWorld, open: bool) -> String {
     let b = names(w);

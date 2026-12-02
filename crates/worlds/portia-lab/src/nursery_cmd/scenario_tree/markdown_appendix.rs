@@ -258,6 +258,10 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
                 );
             }
         }
+        let _ = writeln!(out, "| **SQL dialect** | `{}` |", self.dialect);
+        if let Some(digest) = &self.realization_sha256 {
+            let _ = writeln!(out, "| **Physical database realization SHA-256** | `{digest}` |");
+        }
         if let Some(identity) = &self.bank_identity {
             let _ = writeln!(out, "| **Bank SHA-256** | `{}` |", identity.bank_content_sha256);
             let shape = identity.source_tree_shape();

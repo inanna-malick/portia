@@ -411,7 +411,7 @@ fn sql_stance_records_the_one_cursor_stage_chain_and_requires_measured_obligatio
     assert_eq!(turns.len(),3);
     assert!(turns.iter().all(|t|t.trigger==turns[0].trigger && t.sites.len()==6));
     use portia_compiler::cartridge_compile::gpu_fit::{FitEvidence, MeasuredSqlReadout};
-    let measured = MeasuredSqlReadout { direction: Some(vec![0., 1.]), contrast: None };
+    let measured = MeasuredSqlReadout::Measured { direction: vec![0., 1.], contrast: None };
     let mut evidence = FitEvidence { measured_readouts: [(rule.as_str().to_owned(), measured.clone())].into(), ..Default::default() };
     super::export::project_decision_readouts(&sql, &mut evidence).unwrap();
     for turn in turns {
@@ -436,7 +436,7 @@ fn sql_stance_records_the_one_cursor_stage_chain_and_requires_measured_obligatio
         "theta_rad":0.1, "gate_target":1.0, "gate_neg_target":-1.0
     });
     std::fs::write(&bad_source, serde_json::to_vec(&serde_json::json!({"lowered_circuit_plan":sql, "obligations":[ob]})).unwrap()).unwrap();
-    assert!(read_sql_fit_capture(&bad_source, None).unwrap_err().to_string().contains("source mode, bank or pivot layer"));
+    assert!(read_sql_fit_capture(&bad_source, None, portia_compiler::wire::fitting::CompilationMode::WindTunnelRapid).unwrap_err().to_string().contains("source mode, bank or pivot layer"));
 }
 
 #[test]

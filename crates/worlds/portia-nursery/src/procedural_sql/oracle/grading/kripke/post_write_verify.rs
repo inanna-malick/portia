@@ -5,11 +5,10 @@
 use std::collections::BTreeMap;
 
 use portia_sql::schema::{CanonicalSqlType, ColumnGenerationPolicy, TableSchema};
-use sqlx::Connection;
 
-use super::super::super::snapshot::{query_wire_page_in_savepoint, sqlite_pool, TypedDbDiff};
+use super::super::super::snapshot::TypedDbDiff;
 use super::super::*;
-use super::{cols_set_eq, cols_where_eq, eval_savepoint_pages, scalar_sql_literal};
+use super::{FiberTransaction, cols_set_eq, cols_where_eq, eval_savepoint_pages, scalar_sql_literal};
 use crate::procedural_sql::schema::qi;
 
 fn pk_indices_for_table<'a>(schema: &TableSchema, col_names: &'a [String]) -> (Vec<usize>, Vec<&'a str>) {
@@ -38,27 +37,21 @@ fn perturb_inserted_cell_sql(
     tbl_q: &str,
     col_schema: &portia_sql::schema::ColumnSchema,
     where_pk: &str,
+    dialect: portia_sql::SqlDialectKind,
 ) -> String {
     let col_q = qi(&col_schema.name);
-    match col_schema.col_type {
-        CanonicalSqlType::Integer => {
-            format!("UPDATE {tbl_q} SET {col_q} = COALESCE({col_q}, 0) + 37 WHERE {where_pk}")
-        }
-        CanonicalSqlType::Real => {
-            format!("UPDATE {tbl_q} SET {col_q} = COALESCE({col_q}, 0.0) + 3.25 WHERE {where_pk}")
-        }
-        CanonicalSqlType::Boolean => {
-            format!("UPDATE {tbl_q} SET {col_q} = 1 - COALESCE({col_q}, 0) WHERE {where_pk}")
-        }
-        CanonicalSqlType::Text
-        | CanonicalSqlType::Blob
-        | CanonicalSqlType::Timestamp
-        | CanonicalSqlType::Json => {
-            format!(
-                "UPDATE {tbl_q} SET {col_q} = '__kr_' || COALESCE(CAST({col_q} AS TEXT), '') WHERE {where_pk}"
-            )
-        }
-    }
+    use CanonicalSqlType::*;
+    let value = match (col_schema.col_type, dialect) {
+        (Boolean, portia_sql::SqlDialectKind::Postgres) => format!("NOT COALESCE({col_q}, FALSE)"),
+        (Blob, portia_sql::SqlDialectKind::Postgres) => format!("COALESCE({col_q}, ''::bytea) || decode('01', 'hex')"),
+        (Timestamp, portia_sql::SqlDialectKind::Postgres) => format!("COALESCE({col_q} + INTERVAL '1 day 1 second', '2001-01-01')"),
+        (Json, portia_sql::SqlDialectKind::Postgres) => format!("json_build_array({col_q})"),
+        (Integer, _) => format!("COALESCE({col_q}, 0) + 37"),
+        (Real, _) => format!("COALESCE({col_q}, 0.0) + 3.25"),
+        (Boolean, _) => format!("1 - COALESCE({col_q}, 0)"),
+        (Text | Blob | Timestamp | Json, _) => format!("'__kr_' || COALESCE(CAST({col_q} AS TEXT), '')"),
+    };
+    format!("UPDATE {tbl_q} SET {col_q} = {value} WHERE {where_pk}")
 }
 
 /// Verify that `post_commit_reads` (`step_idx > last_commit_idx`) causally witness the committed
@@ -89,6 +82,7 @@ pub(in super::super) fn witness_post_write_verification(
         return Ok(false);
     }
 
+    let dialect = candidate.dialect();
     let mut candidate_worlds: Vec<Vec<String>> = Vec::new();
     for change in &delta.tables {
         if !required_tables.is_empty()
@@ -142,7 +136,7 @@ pub(in super::super) fn witness_post_write_verification(
             .collect::<Vec<_>>()
             .join(", ");
         let pk_proj = pk_names.iter().map(|c| qi(c)).collect::<Vec<_>>().join(", ");
-        let remaining_pks = query_sqlite_relation(
+        let remaining_pks = crate::procedural_sql::query_native_relation(
             candidate,
             &format!("SELECT {pk_proj} FROM {tbl_q} ORDER BY {pk_proj} ASC LIMIT 8"),
         )?
@@ -151,7 +145,7 @@ pub(in super::super) fn witness_post_write_verification(
         // 1. Updated rows (`key` in both `removed` and `added`): revert each changed cell and the whole row.
         for (key, old_row) in &removed_by_key {
             if let Some(new_row) = added_by_key.get(key) {
-                let where_pk = cols_where_eq(&pk_names, key)?;
+                let where_pk = cols_where_eq(&pk_names, key, dialect)?;
                 let mut all_reverts = Vec::new();
                 for &col_idx in &non_generated_idxs {
                     let col_name = &col_names[col_idx];
@@ -159,7 +153,7 @@ pub(in super::super) fn witness_post_write_verification(
                         let assign = format!(
                             "{} = {}",
                             qi(col_name),
-                            scalar_sql_literal(&old_row[col_idx])?
+                            scalar_sql_literal(&old_row[col_idx], dialect)?
                         );
                         candidate_worlds.push(vec![format!(
                             "UPDATE {tbl_q} SET {assign} WHERE {where_pk}"
@@ -181,12 +175,12 @@ pub(in super::super) fn witness_post_write_verification(
             if removed_by_key.contains_key(key) {
                 continue;
             }
-            let where_pk = cols_where_eq(&pk_names, key)?;
+            let where_pk = cols_where_eq(&pk_names, key, dialect)?;
             candidate_worlds.push(vec![format!("DELETE FROM {tbl_q} WHERE {where_pk}")]);
             for col_sc in &schema.columns {
                 if !col_sc.is_primary_key() && col_sc.generation.allows_update_assignment() {
                     candidate_worlds.push(vec![perturb_inserted_cell_sql(
-                        &tbl_q, col_sc, &where_pk,
+                        &tbl_q, col_sc, &where_pk, dialect,
                     )]);
                 }
             }
@@ -207,7 +201,7 @@ pub(in super::super) fn witness_post_write_verification(
                 .collect();
             let val_lits = non_gen_vals
                 .iter()
-                .map(scalar_sql_literal)
+                .map(|value| scalar_sql_literal(value, dialect))
                 .collect::<Result<Vec<_>, F>>()?
                 .join(", ");
             let ins_sql =
@@ -219,8 +213,8 @@ pub(in super::super) fn witness_post_write_verification(
                 .iter()
                 .find(|cand| cand.as_slice() != key.as_slice())
             {
-                let where_other = cols_where_eq(&pk_names, other_pk)?;
-                let set_all = cols_set_eq(&non_gen_col_refs, &non_gen_vals)?;
+                let where_other = cols_where_eq(&pk_names, other_pk, dialect)?;
+                let set_all = cols_set_eq(&non_gen_col_refs, &non_gen_vals, dialect)?;
                 candidate_worlds.push(vec![format!(
                     "UPDATE {tbl_q} SET {set_all} WHERE {where_other}"
                 )]);
@@ -235,36 +229,21 @@ pub(in super::super) fn witness_post_write_verification(
         return Ok(!post_commit_reads.is_empty());
     }
 
-    let pool = sqlite_pool(candidate)?;
     candidate.block_on(async {
-        let mut conn = pool
-            .acquire()
-            .await
-            .map_err(|e| F::Evaluation(e.to_string()))?;
-        let mut outer_tx = conn
-            .begin()
-            .await
-            .map_err(|e| F::Evaluation(e.to_string()))?;
+        let mut outer_tx = FiberTransaction::open(candidate).await?;
         let outcome: Result<bool, F> = async {
-            let triggers: Vec<String> = sqlx::query_scalar(
-                "SELECT name FROM sqlite_schema WHERE type = 'trigger' AND name NOT LIKE 'sqlite_%'",
-            )
-            .fetch_all(&mut *outer_tx)
-            .await
-            .map_err(|e| F::Evaluation(e.to_string()))?;
-
             let ref_baseline =
-                query_wire_page_in_savepoint(&mut outer_tx, verify_read_sql).await?;
+                outer_tx.wire_page(verify_read_sql).await?;
             let mut read_baselines = Vec::with_capacity(post_commit_reads.len());
             for &(sql, observed) in post_commit_reads {
-                read_baselines.push(query_wire_page_in_savepoint(&mut outer_tx, sql).await?.within_observation(observed));
+                read_baselines.push(outer_tx.wire_page(sql).await?.within_observation(observed));
             }
 
+            outer_tx.isolate_write_effects().await?;
             let mut relevant_worlds = 0usize;
             for dmls in &candidate_worlds {
                 let Some(eval) = eval_savepoint_pages(
                     &mut outer_tx,
-                    &triggers,
                     dmls,
                     post_commit_reads,
                     Some(verify_read_sql),
@@ -303,6 +282,53 @@ pub(in super::super) fn witness_post_write_verification(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn postgres_fibers_preserve_sibling_state_and_require_a_causal_post_write_read() -> anyhow::Result<()> {
+        use crate::procedural_sql::{
+            CausalWorldState, DbProjectionOp, NurseryDatabaseSweep, NurseryDialect, ProceduralSqlWorld, WorldPartition,
+        };
+        let sweep = NurseryDatabaseSweep::start(NurseryDialect::Postgres)?;
+        let world = ProceduralSqlWorld::try_from_causal(WorldPartition::HeldOutEval, 72, CausalWorldState {
+            projection: DbProjectionOp::Cohort { unfinished_jobs: true },
+            disturbances: Default::default(),
+            operational_rows: 160u16.try_into()?,
+        })?;
+        let db = sweep.world(&world)?.fork()?.open()?;
+        db.execute_raw_setup("CREATE TABLE fiber_counter(id INTEGER PRIMARY KEY, n INTEGER);
+            INSERT INTO fiber_counter VALUES (1,3),(2,NULL)")?;
+        let before = TypedDbSnapshot::capture(&db)?;
+        db.execute_raw_setup("UPDATE fiber_counter SET n=7 WHERE id=1")?;
+        let after = TypedDbSnapshot::capture(&db)?;
+        let delta = before.diff(&after);
+        let reference = "SELECT SUM(n) AS total FROM fiber_counter";
+        let decoy = "SELECT COUNT(*) AS total FROM fiber_counter";
+        let visible = |sql| super::super::super::ledger::visible_page(&db, sql);
+        let observed = visible(reference)?;
+        assert_eq!(observed.null_elimination, portia_sql::NullElimination::Eliminated);
+        assert!(witness_post_write_verification(&db, &before, &delta, reference, &[(reference, &observed)])?);
+        assert!(!witness_post_write_verification(&db, &before, &delta, reference, &[(decoy, &visible(decoy)?)])?);
+
+        db.block_on(async {
+            let mut root = FiberTransaction::open(&db).await?;
+            let mut child = root.begin().await?;
+            child.execute("UPDATE fiber_counter SET n=11 WHERE id=2").await?;
+            assert!(child.relation("SELECT no_such_column FROM fiber_counter").await.is_err());
+            let amounts = child.measure("SELECT 7.00::numeric, '7.00'::text, 7.000000000000000001::numeric").await?;
+            assert_eq!(amounts.wire.rows[0][0], SqlScalar::Text("7.00".into()));
+            assert_eq!(amounts.into_quantities().rows[0], [
+                SqlScalar::Int(7), SqlScalar::Text("7.00".into()), SqlScalar::Text("7.000000000000000001".into()),
+            ]);
+            let changed = child.wire_page(reference).await?;
+            assert_ne!(changed.null_elimination, observed.null_elimination);
+            assert!(!changed.wire_eq(&observed));
+            child.rollback().await?;
+            assert!(root.wire_page(reference).await?.wire_eq(&observed));
+            root.rollback().await
+        })?;
+        assert_eq!(TypedDbSnapshot::capture(&db)?, after);
+        Ok(())
+    }
 
     #[test]
     fn post_write_evidence_tracks_both_parts_of_the_key_and_rolls_back_trigger_effects() {
@@ -402,7 +428,7 @@ mod tests {
             let replay = replay_lineage_on_live_driver(attempt, room).unwrap();
             evaluate_node_submission_with_ancestry(&tree.world, &tree.nodes[room], NodeSubmission::TurnTrace {
                 steps: TraceSteps::Recorded(&replay.observed_steps), inherited_history: &replay.inherited_history,
-                pre_sqlite_path: None, post_sqlite_path: None,
+                pre_state: None, post_state: None,
             }, &tree.ancestors_of(room).unwrap())
         };
         let baseline = grade(&tree);

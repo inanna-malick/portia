@@ -3,6 +3,7 @@ mod histories;
 #[cfg(test)]
 mod tests;
 
+use portia_nursery::procedural_sql::FrozenRoom;
 use super::*;
 use crate::nursery_cmd::scenario_tree::CompactNodeTranscriptTurn;
 use portia_nursery::procedural_sql::{
@@ -195,8 +196,8 @@ impl Teacher<'_> {
             NodeSubmission::TurnTrace {
                 steps: TraceSteps::Recorded(&trial),
                 inherited_history: self.inherited,
-                pre_sqlite_path: Some(self.pre_sqlite),
-                post_sqlite_path: self.driver.backend().target().sqlite_file_path().as_deref(),
+                pre_state: Some(&FrozenRoom::sqlite_path(self.pre_sqlite)),
+                post_state: self.driver.backend().target().sqlite_file_path().as_deref().map(FrozenRoom::sqlite_path).as_ref(),
             },
             &ancestors,
         )

@@ -7,7 +7,7 @@ pub use payload::{PayloadCorrectionDuty, PayloadForkSource, PayloadTokenPair};
 
 use crate::cartridge_compile::{MountTarget, PipeSlotObligationSpec};
 use crate::ir::PlacementProfileReceipt;
-use crate::wire::fitting::{CompilationMode, FitDisposition, WorldFolds};
+use crate::wire::fitting::{CompilationMode, FitDisposition, FitOmission, WorldFolds};
 use portia_core::{CheckpointCompatibilityKey, LayerIndex};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -407,9 +407,47 @@ pub struct PhaseCarrierMeasurement {
 
 /// A direction measured against the output head and the token identities that define it.
 #[derive(Debug, Clone, PartialEq)]
-pub struct MeasuredSqlReadout {
-    pub direction: Option<Vec<f64>>,
-    pub contrast: Option<crate::cartridge_compile::TokenReadoutContrastSpec>,
+pub enum MeasuredSqlReadout {
+    Measured {
+        direction: Vec<f64>,
+        contrast: Option<crate::cartridge_compile::TokenReadoutContrastSpec>,
+    },
+    Degenerate,
+    NoFitCompetitor,
+}
+
+impl MeasuredSqlReadout {
+    pub(crate) fn from_direction(
+        direction: Option<Vec<f64>>,
+        contrast: Option<crate::cartridge_compile::TokenReadoutContrastSpec>,
+    ) -> Self {
+        match direction {
+            Some(direction) => Self::Measured { direction, contrast },
+            None => Self::Degenerate,
+        }
+    }
+
+    pub(crate) fn direction(&self) -> Option<&[f64]> {
+        match self {
+            Self::Measured { direction, .. } => Some(direction),
+            Self::Degenerate | Self::NoFitCompetitor => None,
+        }
+    }
+
+    pub(crate) fn contrast(&self) -> Option<&crate::cartridge_compile::TokenReadoutContrastSpec> {
+        match self {
+            Self::Measured { contrast, .. } => contrast.as_ref(),
+            Self::Degenerate | Self::NoFitCompetitor => None,
+        }
+    }
+
+    pub(crate) fn omission(&self) -> Option<FitOmission> {
+        match self {
+            Self::Measured { .. } => None,
+            Self::Degenerate => Some(FitOmission::DegenerateReadout),
+            Self::NoFitCompetitor => Some(FitOmission::NoFitCompetitor),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

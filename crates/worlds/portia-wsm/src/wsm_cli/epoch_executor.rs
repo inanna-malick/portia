@@ -1,7 +1,7 @@
 //! Single-PID warm Qwen epoch executor (`LiveQwenEpochExecutor`) and manifest / `register_mux`
 //! loader helpers (`0` subprocess respawn across `hot_mount_cartridge`, `0` double-prefill).
 
-use super::{prompt::CheckpointChatTemplateStyle, select_active_bank_from_manifest};
+use super::{prompt::CheckpointChatTemplateStyle, select_active_bank_from_manifest, StreamRenderer};
 use crate::category::stream_epochs::{
     LiveTwinEpochExecutor, StreamTwin, TwinEvaluation, TwinSideTokenIds,
 };
@@ -149,7 +149,7 @@ impl LiveQwenEpochExecutor {
             None,
             initial_cartridge,
             partition,
-            independent_renderer,
+            if independent_renderer { StreamRenderer::CategoryIndependent } else { StreamRenderer::CategoryPrimary },
             explicit_bank,
             register_mux,
             mux_sha,
@@ -162,14 +162,14 @@ impl LiveQwenEpochExecutor {
         explicit_model_family: Option<&str>,
         initial_cartridge: Option<&Path>,
         partition: CategoryPartition,
-        independent_renderer: bool,
+        renderer: StreamRenderer,
         explicit_bank: Option<CartridgeBank>,
         register_mux: Option<BranchlessBankMuxWireSpec>,
         register_mux_sha256: Option<String>,
     ) -> Result<Self> {
         ensure!(
-            partition != CategoryPartition::InternalFresh || independent_renderer,
-            "InternalFresh holdout requires independent_renderer = true on LiveQwenEpochExecutor"
+            partition != CategoryPartition::InternalFresh || renderer != StreamRenderer::CategoryPrimary,
+            "InternalFresh requires a holdout renderer"
         );
         let resolved_family = resolve_model_family(model, explicit_model_family)?;
         let model_family = resolved_family
@@ -178,19 +178,19 @@ impl LiveQwenEpochExecutor {
             .unwrap_or_else(|| model.trim().to_string());
         let has_mux = register_mux.is_some();
 
-        let (cartridge, mounted_sha, active_bank) = match CartridgeRequestSpec::from_optional_cli_path(initial_cartridge) {
-            CartridgeRequestSpec::ExplicitFile(p) => {
+        let (cartridge, mounted_sha, active_bank) = match initial_cartridge {
+            Some(p) => {
                 ensure!(
                     p.is_file(),
                     "initial cartridge path does not exist or is not a regular file: {}",
                     p.display()
                 );
-                let (sha256, manifest) = read_and_parse_manifest(&p)?;
+                let (sha256, manifest) = read_and_parse_manifest(p)?;
                 let bank =
                     select_active_bank_from_manifest(Some(&manifest), explicit_bank, has_mux)?;
-                (CartridgeRequestSpec::ExplicitFile(p), Some(sha256), bank)
+                (CartridgeRequestSpec::ExplicitFile(p.to_owned()), Some(sha256), bank)
             }
-            CartridgeRequestSpec::AutoDefaultForModel | CartridgeRequestSpec::UnpatchedBase => {
+            None => {
                 let bank = select_active_bank_from_manifest(None, explicit_bank, has_mux)?;
                 (CartridgeRequestSpec::UnpatchedBase, None, bank)
             }
@@ -206,6 +206,9 @@ impl LiveQwenEpochExecutor {
             &launch_opts,
         )
         .with_context(|| format!("failed spawning Qwen stdio worker for {model:?}"))?;
+        ensure!(worker.provenance.cartridge_sha256 == mounted_sha
+            && worker.provenance.cartridge_mounted == mounted_sha.is_some(),
+            "worker mount differs from the cartridge selected for the stream");
         let (stop_tokens, local_bpe_encoder) = worker_tokenizer(
             &mut worker,
             model,
@@ -425,6 +428,8 @@ impl LiveQwenEpochExecutor {
 }
 
 impl LiveTwinEpochExecutor for LiveQwenEpochExecutor {
+    fn mounted_cartridge_sha256(&self) -> Option<&str> { self.mounted_cartridge_sha256.as_deref() }
+
     fn model_family_id(&self) -> &str {
         &self.model_family
     }

@@ -160,7 +160,7 @@ impl WireRun<'_> {
         nodes: &[(usize, Case)],
     ) -> Result<()> {
         let tree = bank.tree(episode)?;
-        let snapshots = tempfile::tempdir()?;
+        let sweep = portia_nursery::procedural_sql::NurseryDatabaseSweep::start(Default::default())?;
         let mut parent = NodeParentFrontier::root();
         let cfg = ProceduralTreeRunConfig {
             model: self.model.into(),
@@ -199,7 +199,7 @@ impl WireRun<'_> {
                     node,
                     node.canonical_spec.clone(),
                     &parent,
-                    snapshots.path(),
+                    &sweep,
                     &cfg,
                     Some(&mut worker),
                     0,

@@ -128,6 +128,24 @@ pub(super) fn scan_existing_epochs(
             manifest_path.display(),
             prior_manifest.epoch_dir_name
         );
+        ensure!(
+            prior_manifest.evidence_tier == config.evidence_tier(),
+            "evidence tier mismatch in {}", manifest_path.display()
+        );
+        let snapshot = dir_path.join("cartridge_snapshot.json");
+        let suffix = match &prior_manifest.cartridge_sha256 {
+            Some(digest) => {
+                let (_, actual) = read_sha256(&snapshot)?;
+                ensure!(actual == *digest, "cartridge snapshot digest mismatch in {}", snapshot.display());
+                &digest[..8]
+            }
+            None => {
+                ensure!(!snapshot.try_exists()?, "stock epoch has a cartridge snapshot");
+                "stock000"
+            }
+        };
+        ensure!(prior_manifest.epoch_dir_name == format!("epoch_{idx:04}_{suffix}"),
+            "epoch directory name does not match its cartridge identity");
         if let Some(prior_seed) = prior_manifest.seed {
             if prior_seed != config.seed {
                 bail!(
@@ -161,6 +179,10 @@ pub(super) fn scan_existing_epochs(
                 manifest_path.display(), config.domain_selection()
             ),
             WsmWorldSource::Quantitative => {
+                if let Some(domains) = &prior_manifest.quantitative_domains {
+                    ensure!(domains == QuantitativeDomain::inventory(config.partition),
+                        "quantitative resume requires the original domain inventory");
+                }
                 ensure!(
                     prior_manifest.renderer_id.as_deref() == Some(expected_renderer_id)
                         && prior_manifest.seed == Some(config.seed)

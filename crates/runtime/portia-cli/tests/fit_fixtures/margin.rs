@@ -60,8 +60,8 @@ fn stock_margin_replays_held_out_logits_and_rejects_substituted_observations() -
     let mut evidence = FitEvidence::default();
     evidence.measured_readouts.insert(
         label.clone(),
-        MeasuredSqlReadout {
-            direction: Some(target),
+        MeasuredSqlReadout::Measured {
+            direction: target,
             contrast: Some(TokenReadoutContrastSpec {
                 promote_token_ids: vec![TokenId(40)],
                 suppress_token_ids: vec![TokenId(41)],

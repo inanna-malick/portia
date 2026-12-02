@@ -8,6 +8,8 @@ use portia_core::{provenance::is_valid_sha256_hex, CartridgeBank};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+type OmittedBankGroups = BTreeMap<CartridgeBank, BTreeMap<usize, BTreeMap<String, FitOmission>>>;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RapidBankProjection {
@@ -15,7 +17,28 @@ pub struct RapidBankProjection {
     pub plan_sha256: String,
     pub allocation_sha256: String,
     /// Original allocation group ID → every constituent stage's explicit omission.
-    pub omitted_banks: BTreeMap<CartridgeBank, BTreeMap<usize, BTreeMap<String, FitOmission>>>,
+    #[serde(deserialize_with = "omitted_bank_groups")]
+    pub omitted_banks: OmittedBankGroups,
+}
+
+fn omitted_bank_groups<'de, D: serde::Deserializer<'de>>(de: D) -> Result<OmittedBankGroups, D::Error> {
+    use serde::de::Error;
+    // An internally tagged worker reply buffers object keys as strings. Read the
+    // same canonical decimal IDs in a standalone manifest and in that envelope.
+    let banks = BTreeMap::<CartridgeBank, BTreeMap<String, _>>::deserialize(de)?;
+    let mut result = BTreeMap::new();
+    for (bank, groups) in banks {
+        let mut parsed = BTreeMap::new();
+        for (key, omissions) in groups {
+            let id = key.parse::<usize>().map_err(D::Error::custom)?;
+            if id.to_string() != key {
+                return Err(D::Error::custom(format!("noncanonical allocation group ID {key:?}")));
+            }
+            parsed.insert(id, omissions);
+        }
+        result.insert(bank, parsed);
+    }
+    Ok(result)
 }
 
 impl RapidBankProjection {

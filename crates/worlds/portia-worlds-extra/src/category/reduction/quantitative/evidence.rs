@@ -172,6 +172,9 @@ impl QuantitativeSeed {
             ReductionTwinRecipe,
         };
         use portia_core::domain::epistemic::CognitiveHabit as H;
+        if !self.root.partition.permits_primary_fit_or_dev_render() {
+            return Err(QuantitativeError::FreshAcquisitionForbidden);
+        }
         self.to_tape()?;
         let (family, positive, control) = match habit {
             H::CollaborateWhenUnderdetermined | H::HoldOnHardBlocker => {

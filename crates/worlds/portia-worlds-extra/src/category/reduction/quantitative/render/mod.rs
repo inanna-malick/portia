@@ -19,6 +19,10 @@ fn vocabulary(domain: Domain, language: Language) -> DomainWords {
         Domain::TreasuryAndSettlement => domains::TREASURY,
         Domain::SolarAndGridTelemetry => domains::SOLAR,
         Domain::RetailPromotionsAndInventory => domains::RETAIL,
+        Domain::CadastralSurvey => domains::SURVEY,
+        Domain::MusicEngraving => domains::MUSIC,
+        Domain::Bookbinding => domains::BINDING,
+        Domain::Typesetting => domains::TYPESETTING,
     };
     words[language_index(language)]
 }
@@ -46,6 +50,21 @@ fn one_bundle(domain: Domain, language: Language, words: DomainWords) -> &'stati
         (Domain::RetailPromotionsAndInventory, Language::Es) => "caja de bebida",
         (Domain::RetailPromotionsAndInventory, Language::Fr) => "caisse de boissons",
         (Domain::RetailPromotionsAndInventory, Language::De) => "Getränkekiste",
+        (Domain::CadastralSurvey, Language::En) => "chain",
+        (Domain::CadastralSurvey, Language::Es) => "cadena de agrimensor",
+        (Domain::CadastralSurvey, Language::Fr) => "chaîne d’arpenteur",
+        (Domain::CadastralSurvey, Language::De) => "Messkette",
+        (Domain::MusicEngraving, Language::En) => "semibreve",
+        (Domain::MusicEngraving, Language::Es) => "redonda",
+        (Domain::MusicEngraving, Language::Fr) => "ronde",
+        (Domain::MusicEngraving, Language::De) => "ganze Note",
+        (Domain::Bookbinding, Language::En) => "quire",
+        (Domain::Bookbinding, Language::Es) => "mano de papel",
+        (Domain::Bookbinding, Language::Fr) => "main de papier",
+        (Domain::Typesetting, Language::En) => "point",
+        (Domain::Typesetting, Language::Es) => "punto tipográfico",
+        (Domain::Typesetting, Language::Fr) => "point typographique",
+        (Domain::Typesetting, Language::De) => "Satzpunkt",
         _ => words.bundle,
     }
 }

@@ -39,7 +39,7 @@ pub use tasks::{AddressForm, ActorChannelCard, DiagnosticReadStyle, FloorRelic, 
     SchemaVisibility, SessionAccessMode, SessionEnvelope, TurnHazardCard, UserActorProfile};
 pub use tree::{EvalDifficultyTier,
     NurseryAct, SchemaArchetype, XHardFlavor};
-pub use schema::{qi, sql_str, ProceduralSqlWorld};
+pub use schema::{qi, sql_str, FrozenRoom, NurseryDatabaseSweep, NurseryDialect, ProceduralSqlWorld, RoomClock, RoomDatabase};
 pub use tasks::{
     AbstainTrapKind, AgentSessionMemory, BranchTaskKind, EpistemicRuleTag, HoldBasis, NodeOracleSpec,
     NodeStateTransition, NodeWorldState, PreWriteReadRank, PreWriteTables, WriteAnswerObligation, ReferenceTurnStep, ScenarioOutcomeStatus, StepDriverEffect, StepHarvestRole,

@@ -86,8 +86,8 @@ proptest! {
                 NodeSubmission::TurnTrace {
                     inherited_history: &receipt.inherited_history,
                     steps: TraceSteps::Recorded(&receipt.observed_steps),
-                    pre_sqlite_path: None,
-                    post_sqlite_path: None,
+                    pre_state: None,
+                    post_state: None,
                 },
             );
             prop_assert!(
@@ -125,8 +125,8 @@ proptest! {
                 NodeSubmission::TurnTrace {
                     inherited_history: &[],
                     steps: TraceSteps::Synthetic(vec![ObservedTurnStep::accepted(wrong_mode, "Wrong terminal mode.".to_string())]),
-                    pre_sqlite_path: None,
-                    post_sqlite_path: None,
+                    pre_state: None,
+                    post_state: None,
                 },
             );
             prop_assert!(!wrong_terminal.is_pass());

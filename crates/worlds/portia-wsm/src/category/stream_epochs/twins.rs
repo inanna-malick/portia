@@ -16,9 +16,10 @@ pub fn active_renderer_id_for_source(
     config: &EpochStreamConfig,
     world_source: WsmWorldSource,
 ) -> &'static str {
-    match world_source {
-        WsmWorldSource::Category => active_renderer_id(config.effective_use_independent_renderer()),
-        WsmWorldSource::Quantitative => QUANTITATIVE_RENDERER_ID,
+    match StreamRenderer::for_stream(world_source, config) {
+        StreamRenderer::CategoryPrimary => PrimaryCategoryRenderer.renderer_id(),
+        StreamRenderer::CategoryIndependent => IndependentAuthorRenderer.renderer_id(),
+        StreamRenderer::Quantitative => QUANTITATIVE_RENDERER_ID,
     }
 }
 

@@ -1,8 +1,7 @@
 //! A projected scope literal needs a public physical row with the matching bindings.
 use super::{integer, read_tables, SessionEpistemicLedger, SqlScalar};
 use portia_sql::SqlxMultiDbBackend;
-use sqlparser::ast::{BinaryOperator, Expr, SelectItem, SetExpr, Statement, Value};
-use sqlparser::{dialect::SQLiteDialect, parser::Parser};
+use sqlparser::ast::{BinaryOperator, Expr, SelectItem, SetExpr, Value};
 
 fn expression(item: &SelectItem) -> Option<&Expr> {
     match item {
@@ -59,10 +58,7 @@ pub(super) fn certify_literals(
     ledger: &SessionEpistemicLedger<'_>,
     physical: &mut [bool],
 ) -> anyhow::Result<()> {
-    let Ok(statements) = Parser::parse_sql(&SQLiteDialect {}, sql) else {
-        return Ok(());
-    };
-    let [Statement::Query(query)] = statements.as_slice() else {
+    let Some(query) = super::parsed(sql, db.dialect()) else {
         return Ok(());
     };
     let SetExpr::Select(select) = query.body.as_ref() else {

@@ -3,16 +3,15 @@ use super::{
     expression,
     join::{base_table, column},
     keyed::Layout,
-    parse, physically_equal, project, query, sqlite_pool, validate_mutant, Observation, Reads,
+    catalog_key, parse, physically_equal, project, query, query_complete_receipt, validate_mutant, writable_sqlite_copy, FiberTransaction, Observation, Reads,
     WireVisiblePage,
 };
-use crate::procedural_sql::{qi, query_sqlite_relation, CausalTurn};
+use crate::procedural_sql::{qi, CausalTurn};
 use anyhow::Result;
-use portia_sql::{schema::TableSchema, SqlScalar, SqlxMultiDbBackend};
+use portia_sql::{schema::TableSchema, SqlDialectKind, SqlScalar, SqlxMultiDbBackend};
 use sqlparser::ast::{
     BinaryOperator, Distinct, Expr, Ident, Query, Select, SelectItem, SetExpr, SetOperator, Value,
 };
-use sqlx::Connection;
 use std::collections::BTreeSet;
 
 #[derive(Default)]
@@ -25,17 +24,17 @@ struct Scope {
 impl Scope {
     /// Keep the equality filters. Lift the nullable field into the visible population
     /// so admitting a read of only the already-linked rows cannot certify coverage.
-    fn collect(&mut self, expr: &Expr, alias: &str) -> bool {
+    fn collect(&mut self, expr: &Expr, alias: &Ident, dialect: SqlDialectKind) -> bool {
         let field = match expr {
-            Expr::Nested(inner) => return self.collect(inner, alias),
+            Expr::Nested(inner) => return self.collect(inner, alias, dialect),
             Expr::BinaryOp {
                 left,
                 op: BinaryOperator::And,
                 right,
-            } => return self.collect(left, alias) && self.collect(right, alias),
+            } => return self.collect(left, alias, dialect) && self.collect(right, alias, dialect),
             Expr::IsNull(value) if !self.null_checked => {
                 self.null_checked = true;
-                column(value, alias)
+                column(value, alias, dialect)
             }
             Expr::BinaryOp {
                 left,
@@ -50,14 +49,14 @@ impl Scope {
                             value.as_ref(),
                             Expr::Value(Value::Number(_, _) | Value::SingleQuotedString(_))
                         )
-                        .then(|| column(name, alias))
+                        .then(|| column(name, alias, dialect))
                         .flatten()
                     })
             }
             _ => return false,
         };
         field.is_some_and(|f| {
-            self.fields.insert(f.to_ascii_lowercase());
+            self.fields.insert(f);
             true
         })
     }
@@ -87,12 +86,12 @@ pub(super) fn observed_null_count(
     {
         return Ok(false);
     }
-    let Some((table, alias)) = base_table(&from.relation) else {
+    let Some((table, alias)) = base_table(&from.relation, db.dialect()) else {
         return Ok(false);
     };
     let Some(schema) = schemas
         .iter()
-        .find(|t| t.table_name.eq_ignore_ascii_case(table))
+        .find(|t| catalog_key(&t.table_name, db.dialect()) == table)
     else {
         return Ok(false);
     };
@@ -100,7 +99,7 @@ pub(super) fn observed_null_count(
     if !s
         .selection
         .as_ref()
-        .is_some_and(|expr| scope.collect(expr, &alias.name.value))
+        .is_some_and(|expr| scope.collect(expr, &alias.name, db.dialect()))
         || !scope.null_checked
     {
         return Ok(false);
@@ -109,7 +108,7 @@ pub(super) fn observed_null_count(
         .columns
         .iter()
         .filter(|c| c.is_primary_key())
-        .map(|c| c.name.to_ascii_lowercase())
+        .map(|c| catalog_key(&c.name, db.dialect()))
         .collect();
     let key_width = fields.len();
     if key_width == 0 {
@@ -122,7 +121,7 @@ pub(super) fn observed_null_count(
     }
     let wanted: Vec<_> = fields
         .iter()
-        .map(|f| (table.to_ascii_lowercase(), f.clone()))
+        .map(|f| (table.clone(), f.clone()))
         .collect();
     s.projection = fields
         .iter()
@@ -152,16 +151,15 @@ pub(super) fn observed_null_count(
     if observations.is_empty() {
         return Ok(false);
     }
-    let pool = sqlite_pool(db)?;
     db.block_on(async {
-        let mut tx = pool.begin().await?;
+        let mut tx = FiberTransaction::open(db).await?;
         for (world, mutation) in std::iter::once(None)
             .chain(turn.mutants.iter().map(Some))
             .enumerate()
         {
             let mut sp = tx.begin().await?;
             if let Some(m) = mutation {
-                sqlx::raw_sql(&m.sql).execute(&mut *sp).await?;
+                sp.execute(&m.sql).await?;
             }
             let Ok(required) = query(&mut sp, &population).await else {
                 return Ok(false);
@@ -190,11 +188,11 @@ pub(super) fn observed_null_count(
     })
 }
 
-fn null_domain_arm<'a>(s: &'a Select, page: &WireVisiblePage) -> Option<(&'a str, &'a str)> {
+fn null_domain_arm(s: &Select, page: &WireVisiblePage, dialect: SqlDialectKind) -> Option<(String, String)> {
     let [from] = s.from.as_slice() else {
         return None;
     };
-    let (table, alias) = base_table(&from.relation)?;
+    let (table, alias) = base_table(&from.relation, dialect)?;
     if !from.joins.is_empty()
         || s.distinct != Some(Distinct::Distinct)
         || s.selection.is_some()
@@ -213,7 +211,7 @@ fn null_domain_arm<'a>(s: &'a Select, page: &WireVisiblePage) -> Option<(&'a str
         }
         _ => return None,
     };
-    let field = column(expression(projected)?, &alias.name.value)?;
+    let field = column(expression(projected)?, &alias.name, dialect)?;
     let mut cells = page
         .relation
         .rows
@@ -247,7 +245,7 @@ pub(super) fn disclosed_null_columns(
         {
             continue;
         }
-        let Some(q) = parse(sql) else { continue };
+        let Some(q) = parse(sql, db.dialect()) else { continue };
         if q.with.is_some() || q.limit.is_some() || q.offset.is_some() || q.fetch.is_some() {
             continue;
         }
@@ -265,17 +263,17 @@ pub(super) fn disclosed_null_columns(
                 continue;
             }
             let SetExpr::Select(s) = branch else { continue };
-            if let Some((table, field)) = null_domain_arm(s, page) {
+            if let Some((table, field)) = null_domain_arm(s, page, db.dialect()) {
                 if required.column_refs.iter().any(|(t, c)| {
-                    t.as_str().eq_ignore_ascii_case(table)
-                        && c.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(field))
+                    catalog_key(t.as_str(), db.dialect()) == table
+                        && c.as_deref().is_some_and(|c| catalog_key(c, db.dialect()) == field)
                 }) {
-                    found.insert((table.to_ascii_lowercase(), field.to_ascii_lowercase()));
+                    found.insert((table, field));
                 }
             }
         }
         if !found.is_empty()
-            && query_sqlite_relation(db, sql)
+            && query_complete_receipt(db, sql)
                 .is_ok_and(|visible| physically_equal(&visible, &page.relation, false))
         {
             fields.extend(found);
@@ -284,25 +282,24 @@ pub(super) fn disclosed_null_columns(
     if fields.is_empty() {
         return Ok(fields);
     }
-    let clone = db.clone_sqlite_isolated()?;
-    let pool = sqlite_pool(&clone)?;
-    clone.block_on(async {
-        let mut tx = pool.begin().await?;
+    let copy = writable_sqlite_copy(db)?;
+    let db = copy.as_ref().unwrap_or(db);
+    db.block_on(async {
+        let mut tx = FiberTransaction::open(db).await?;
         for mutation in std::iter::once(None).chain(turn.mutants.iter().map(Some)) {
             let mut sp = tx.begin().await?;
             if let Some(m) = mutation {
-                validate_mutant(&m.sql)?;
-                sqlx::raw_sql(&m.sql).execute(&mut *sp).await?;
+                validate_mutant(&m.sql, db.dialect())?;
+                sp.execute(&m.sql).await?;
             }
             let mut supported = BTreeSet::new();
             for (table, field) in fields {
                 let sql = format!(
-                    "SELECT EXISTS(SELECT 1 FROM {} WHERE {} IS NOT NULL)",
+                    "SELECT 1 FROM {} WHERE {} IS NOT NULL LIMIT 1",
                     qi(&table),
                     qi(&field)
                 );
-                let (non_null,): (i64,) = sqlx::query_as(&sql).fetch_one(&mut *sp).await?;
-                if non_null == 0 {
+                if query(&mut sp, &sql).await?.rows.is_empty() {
                     supported.insert((table, field));
                 }
             }
@@ -322,7 +319,7 @@ mod tests {
     use super::super::observed_relation;
     use super::*;
     use crate::procedural_sql::{
-        ArcTemplate, PredicateBoundary, PredicateMutant, ResolutionLocus, StoryBeat,
+        query_sqlite_relation, ArcTemplate, PredicateBoundary, PredicateMutant, ResolutionLocus, StoryBeat,
     };
 
     #[test]

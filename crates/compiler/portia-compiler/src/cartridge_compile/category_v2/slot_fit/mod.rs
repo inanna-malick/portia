@@ -470,7 +470,7 @@ pub(super) use fit::{
 };
 
 mod assemble;
-pub(super) use assemble::compile_obligation_records;
+pub(super) use assemble::{compile_obligation_records, ScopedGateRows};
 
 #[cfg(test)]
 mod tests;

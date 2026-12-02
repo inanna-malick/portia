@@ -38,6 +38,8 @@ A marked installed checkpoint records its resident register inventory in `config
 
 ## Release identity and portable captures
 
+`wire/deployment/rapid.rs` owns the Rapid bank projection carried by worker startup metadata. Omitted bank groups are keyed by canonical decimal group IDs on JSON and checked as numeric IDs on load. `wire/fitting.rs` distinguishes a missing Fit competitor from generic insufficient support in the published omission inventory.
+
 The checkpoint compatibility key covers framed model, shard and tokenizer metadata. `wire/deployment/substrate.rs` additionally hashes the full installed files and resident recurrent executable. The verified substrate survives moving the checkpoint tree with its logical filenames. Solver-knob digests describe Rapid fit requests. Receiver observation identities bind the exact mounted weights, hook, intervention and ordered token/bank tapes. The compiler owns portable harvest and detached-archive storage. When loading a published manifest, the runtime checks its executable, compilation receipt, installed substrate and bank routing before mounting.
 
 A sparse Rapid dynamic release records its original exhaustive bank policy, full allocation digest, and the explicit stage omissions for every whole bank projected to Base in `wire/deployment/rapid.rs`. The solver-free verifier checks that census against the fitted dispositions and signed group replay.

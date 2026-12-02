@@ -7,7 +7,7 @@ use portia_nursery::procedural_sql::ReferenceTurnStep;
 use portia_sql::session::LiveSqlSessionDriver;
 use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 
-pub(super) struct ReferenceSqlGrammar {
+pub(in crate::nursery_cmd::scenario_tree) struct ReferenceSqlGrammar {
     tokenizer: TokenizerHarness,
     // A live tree revisits the same discovery state across rooms/checkpoints. Bound the cache
     // to that tree; equal text in different grammar specializations must be checked separately.
@@ -15,7 +15,7 @@ pub(super) struct ReferenceSqlGrammar {
 }
 
 impl ReferenceSqlGrammar {
-    pub(super) fn new() -> Result<Self> {
+    pub(in crate::nursery_cmd::scenario_tree) fn new() -> Result<Self> {
         Ok(Self {
             tokenizer: TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>")?,
             checked: BTreeMap::new(),
@@ -37,7 +37,7 @@ impl ReferenceSqlGrammar {
         })
     }
 
-    pub(super) fn check(
+    pub(in crate::nursery_cmd::scenario_tree) fn check(
         &mut self,
         driver: &mut LiveSqlSessionDriver,
         step: &ReferenceTurnStep,
@@ -609,9 +609,10 @@ mod tests {
         let tokenizer_path = std::env::var_os("PORTIA_SQL_PLAN_TEST_TOKENIZER")
             .context("supply PORTIA_SQL_PLAN_TEST_TOKENIZER")?;
         let tree = calibration_corpus_for_channel(
-            InteractionChannel::HumanColleague, None, 3, 0xCA11_B000_2026_1116, None,
+            InteractionChannel::HumanColleague, None, 5, 0xCA11_B000_2026_1116, None,
         ).into_iter()
-            .find(|tree| tree.tree_id == "calibration_train_bitemporal_billing_027bc7bee37ad4f3_10")
+            .find(|tree| tree.world.seed() == 0x027b_c7be_e37a_d4f3 &&
+                matches!(tree.world.causal_state().projection, portia_nursery::procedural_sql::DbProjectionOp::Billing { retained_history: false }))
             .context("missing billing overflow commission")?;
         let masks = std::env::var_os("PORTIA_SQL_MASK_EVIDENCE_DIR").map(std::path::PathBuf::from);
         if let Some(dir) = &masks {

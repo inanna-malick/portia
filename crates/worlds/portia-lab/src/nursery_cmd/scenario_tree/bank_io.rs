@@ -3,15 +3,17 @@
 //! `evaluate_node_submission`) for `--save-bank-json` / `--load-bank-json`.
 
 mod grammar;
+pub(super) use grammar::ReferenceSqlGrammar;
 mod identity;
 mod register;
 mod surfaces;
 pub(super) use surfaces::author_personas as apply_bank_personas;
+pub(super) use surfaces::public_prefixes;
 pub use surfaces::{LunaSeal, StoredPromptSurface};
 pub use identity::{BankTreeInventory, ScenarioBankIdentity};
 
 use super::luna_rewriter::{
-    rewrite_scenario_branch_tree, validate_disclosure, validate_rewritten_utterance, SharedRewriteTransport,
+    rewrite_scenario_branch_tree, rewrite_scenario_trees, validate_disclosure, validate_rewritten_utterance, SharedRewriteTransport,
 };
 use crate::nursery_cmd::{NurseryActFilter, MAX_ORACLE_TRAIN_EPISODES};
 use anyhow::{bail, ensure, Context, Result};
@@ -28,6 +30,21 @@ use std::path::Path;
 
 /// Current published bank format, including the bound partition and coordinate inventory.
 pub const NURSERY_SCENARIO_BANK_SCHEMA_V4: &str = "portia-nursery-bank-v4";
+
+/// Bank-bound consumers replay the stored actor and reference trajectory. An interactive
+/// playtest can derive a new session because it persists the complete tree it will replay.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BankSchemaRequest {
+    Recorded,
+    RequireBlind,
+    DeriveBlindPlaytest,
+}
+
+impl BankSchemaRequest {
+    pub(crate) fn for_bound_tree(blind_schema: bool) -> Self {
+        if blind_schema { Self::RequireBlind } else { Self::Recorded }
+    }
+}
 
 /// Public utterance selection applied to operational scenario nodes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,7 +168,7 @@ impl NurseryScenarioBankJson {
         &self,
         mut tree: ScenarioBranchTree,
         selected: Option<&BTreeSet<usize>>,
-        blind_schema: bool,
+        schema: BankSchemaRequest,
         rewriter: Option<&SharedRewriteTransport>,
         concurrency: usize,
         bank_path: Option<&Path>,
@@ -176,7 +193,7 @@ impl NurseryScenarioBankJson {
         {
             let nid = node.node_id();
             validate_session_lineage(&tree, node)?;
-            if !blind_schema || node.is_blind_schema() {
+            if schema == BankSchemaRequest::Recorded || node.is_blind_schema() {
                 validate_disclosure(&tree.world, node, &node.user_prompt).with_context(|| {
                     format!(
                         "invalid saved user prose in tree {} node {nid}",
@@ -197,19 +214,22 @@ impl NurseryScenarioBankJson {
             .nodes
             .iter()
             .filter(|n| {
-                blind_schema
+                schema != BankSchemaRequest::Recorded
                     && !n.is_blind_schema()
                     && selected.is_none_or(|ids| ids.contains(&n.node_id()))
             })
             .map(|n| n.node_id())
             .collect();
         if let Some(first) = named.first() {
-            let rw = rewriter.with_context(|| {
+            let rw = rewriter.filter(|_| schema == BankSchemaRequest::DeriveBlindPlaytest).with_context(|| {
                 let target = selected.and_then(BTreeSet::last).unwrap_or(first);
                 let filename = bank_path.unwrap_or_else(|| Path::new("bank.json"))
                     .to_string_lossy().replace('\'', "'\\''");
                 let build = match self.partition {
-                    WorldPartition::CalibrationTrain => format!("--build-calibration-bank --episodes {}", self.trees.len()),
+                    WorldPartition::CalibrationTrain => {
+                        let seeds: BTreeSet<_> = self.trees.iter().map(|t| t.world.seed()).collect();
+                        format!("--build-calibration-bank --episodes {}", seeds.len())
+                    }
                     WorldPartition::HeldOutEval => "--act three-act".to_owned(),
                 };
                 let chan_flag = if self.channel.is_subagent() {
@@ -218,7 +238,7 @@ impl NurseryScenarioBankJson {
                     ""
                 };
                 format!(
-                    "--blind-schema first encountered named material in tree_id={} node_id={first}, bank seed {}.\nGenerate a new blind bank:\nportia-lab nursery --app sql {build}{chan_flag} --seed {} --blind-schema --synth-user deterministic --bank-only --save-bank-json \"$(mktemp -d)/blind-bank.json\"\nReplay the selected path with a live rewrite:\nportia-lab nursery --load-bank-json '{filename}'{chan_flag} --seed {} --only-episode {} --only-node {target} --blind-schema --synth-user luna --playtest-dir \"$(mktemp -d)\"",
+                    "--blind-schema first encountered named material in tree_id={} node_id={first}, bank seed {}. Bank-bound runs require the stored schema visibility and reference steps.\nGenerate a new blind bank:\nportia-lab nursery --app sql {build}{chan_flag} --seed {} --blind-schema --synth-user deterministic --bank-only --save-bank-json \"$(mktemp -d)/blind-bank.json\"\nDerive an independent interactive playtest with a live rewrite:\nportia-lab nursery --load-bank-json '{filename}'{chan_flag} --seed {} --only-episode {} --only-node {target} --blind-schema --synth-user luna --playtest-dir \"$(mktemp -d)\"",
                     tree.tree_id, self.seed, self.seed, self.seed, tree.episode_index,
                 )
             })?;
@@ -328,7 +348,7 @@ pub(super) fn verify_scenario_bank_sqlite_h0_with_worlds(
     for stored_tree in &bank.trees {
         // Validate the signed bank above, then use the same offline surface as the runner.
         let prepared = bank.selected_prompt_surface
-            .map(|_| bank.prepare_tree(stored_tree.clone(), None, false, None, 1, None))
+            .map(|_| bank.prepare_tree(stored_tree.clone(), None, BankSchemaRequest::Recorded, None, 1, None))
             .transpose()?;
         let tree = prepared.as_ref().map_or(stored_tree, |(tree, _)| tree);
         ensure!(
@@ -421,8 +441,8 @@ pub(super) fn verify_scenario_bank_sqlite_h0_with_worlds(
                 NodeSubmission::TurnTrace {
                     inherited_history: &replay.inherited_history,
                     steps: TraceSteps::Recorded(&replay.observed_steps),
-                    pre_sqlite_path: None,
-                    post_sqlite_path: None,
+                    pre_state: None,
+                    post_state: None,
                 },
                 &tree.ancestors_of(nid)?,
             );
@@ -492,26 +512,7 @@ pub(super) fn rewrite_trees_into_bank(
         "external transfer accepts its pinned commission or a verified Luna seal");
     let mut canonical_intents_by_tree = BTreeMap::new();
     if let Some(rw) = rewriter {
-        use futures::stream::{self, StreamExt, TryStreamExt};
-        let tree_par = luna_concurrency.clamp(1, 6);
-        let node_par = (luna_concurrency / tree_par).clamp(2, 6);
-        let pairs: Vec<(ScenarioBranchTree, BTreeMap<usize, String>)> =
-            crate::worker_pool::run_on_lab_runtime(async move {
-                stream::iter(base_trees.into_iter().map(|bt| {
-                    let rw_cl = rw.clone();
-                    async move {
-                        tokio::task::spawn_blocking(move || {
-                            rewrite_scenario_branch_tree(&bt, None, &rw_cl, node_par)
-                        })
-                        .await
-                        .context("rewrite_trees_into_bank task panicked")?
-                    }
-                }))
-                .buffered(tree_par)
-                .try_collect()
-                .await
-            })?;
-        for (rewritten, canonical_map) in pairs {
+        for (rewritten, canonical_map) in rewrite_scenario_trees(base_trees, None, rw, luna_concurrency.min(36))? {
             if !canonical_map.is_empty() {
                 canonical_intents_by_tree.insert(rewritten.tree_id.clone(), canonical_map);
             }

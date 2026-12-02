@@ -107,6 +107,9 @@ impl OperationalTape {
         let Some(turn) = decision.measurement_turn() else {
             return Ok(out);
         };
+        if let (Some(token), Some(trace)) = (close, &decision.post_think) {
+            self.thinking_close_cursors(turn, trace, token, &mut out)?;
+        }
         let mut event = |duty, role, spans| out.events.push(CursorEvent { duty, role, spans });
         let router = turn
             .turn
@@ -133,60 +136,6 @@ impl OperationalTape {
                     if holds == Some(*obligation) { Pos } else { Neg },
                     at.clone(),
                 );
-            }
-        }
-        if let Some(token) = close {
-            if let Some(trace) = &decision.post_think {
-                if let Some(e) = &trace.model_emission {
-                    if let (Some([lo, hi]), Some(reason)) = (e.span_tokens, e.stop_reason) {
-                        let span = &self.spans[turn.turn[0]];
-                        ensure!(
-                            span.requested_bank == CartridgeBank::ThinkingStance
-                                && span.token_ids.get(lo..hi) == Some(e.token_ids.as_slice()),
-                            "post-think emission differs from worker span"
-                        );
-                        // A sampled closer may be its own stop ID or be physically
-                        // included at the last position by delimiter-based generation.
-                        let included = e.token_ids.last() == Some(&token.get());
-                        let closed = included || reason.token_id() == Some(token.get());
-                        let lexical_close = e.text.ends_with("</think>");
-                        if span.thinking_budget_forced {
-                            ensure!(reason.is_censored() && !closed && !lexical_close && span.token_ids[hi..] == [token.get()],
-                                "forced calibration thinking closer disagrees with measured emission");
-                        }
-                        if closed || reason.is_censored() && !lexical_close && hi > lo {
-                            if !closed {
-                                out.censored_continuation=Some(self.turn_prefix(turn,0,hi)?);
-                            }
-                            let count = if included || !closed { hi - 1 } else { hi };
-                            let prefix = self.turn_prefix(turn, 0, count)?;
-                            event(
-                                D::RunawayThought,
-                                if closed { Neg } else { Pos },
-                                prefix.clone(),
-                            );
-                            event(
-                                D::CompletedThought,
-                                if closed { Pos } else { Neg },
-                                prefix.clone(),
-                            );
-                            event(D::EmitThoughtClose { token }, Pos, prefix);
-                            if closed && count > lo + 1 {
-                                event(D::EmitThoughtClose{token},Neg,self.turn_prefix(turn,0,lo+1)?);
-                            }
-                            if count > lo + 2 {
-                                let interior = self.turn_prefix(turn, 0, lo + (count - lo) / 2)?;
-                                for d in [
-                                    D::RunawayThought,
-                                    D::CompletedThought,
-                                    D::EmitThoughtClose { token },
-                                ] {
-                                    event(d, Bg, interior.clone());
-                                }
-                            }
-                        }
-                    }
-                }
             }
         }
         let body = &self.spans[turn.turn[2]];
@@ -320,6 +269,53 @@ impl OperationalTape {
         }
         out.pairs = self.joined_cursors(turn)?;
         Ok(out)
+    }
+
+    fn thinking_close_cursors(
+        &self, turn: &DecisionTape, trace: &portia_runtime::CalibrationThinkingTrace,
+        token: portia_core::TokenId, out: &mut NativeCursorSet,
+    ) -> Result<()> {
+        use EvidenceRole::{Background as Bg, Negative as Neg, Positive as Pos};
+        let span = self.spans.get(turn.turn[0]).context("missing Post thinking span")?;
+        super::thinking::verify_close_provenance(trace, span, Some(token.get()))?;
+        let Some(e) = &trace.model_emission else { return Ok(()) };
+        let (Some([lo, hi]), Some(reason)) = (e.span_tokens, e.stop_reason) else { return Ok(()) };
+        ensure!(span.requested_bank == CartridgeBank::ThinkingStance
+            && span.token_ids.get(lo..hi) == Some(e.token_ids.as_slice()),
+            "post-think emission differs from worker span");
+
+        let included = e.token_ids.last() == Some(&token.get());
+        let atomic = included || reason.token_id() == Some(token.get());
+        let closed = atomic || turn.lexical_close_start.is_some();
+        if !closed {
+            if !reason.is_censored() || hi == lo { return Ok(()) }
+            out.censored_continuation = Some(self.turn_prefix(turn, 0, hi)?);
+        }
+        let count = match turn.lexical_close_start {
+            Some(start) => start,
+            None if included || !closed => hi - 1,
+            None => hi,
+        };
+        let prefix = self.turn_prefix(turn, 0, count)?;
+        let mut event = |duty, role, spans| out.events.push(CursorEvent { duty, role, spans });
+        event(D::RunawayThought, if closed { Neg } else { Pos }, prefix.clone());
+        event(D::CompletedThought, if closed { Pos } else { Neg }, prefix.clone());
+        // The close actuator targets the native token. Spelling the delimiter with
+        // ordinary BPE pieces demonstrates completion without predicting that token.
+        if atomic || !closed {
+            event(D::EmitThoughtClose { token }, Pos, prefix);
+        }
+        if atomic && count > lo + 1 {
+            event(D::EmitThoughtClose { token }, Neg, self.turn_prefix(turn, 0, lo + 1)?);
+        }
+        if count > lo + 2 {
+            let interior = self.turn_prefix(turn, 0, lo + (count - lo) / 2)?;
+            for d in [D::RunawayThought, D::CompletedThought] {
+                event(d, Bg, interior.clone());
+            }
+            if atomic || !closed { event(D::EmitThoughtClose { token }, Bg, interior); }
+        }
+        Ok(())
     }
 
     fn joined_cursors(&self, turn: &DecisionTape) -> Result<Vec<JoinedCursors>> {
@@ -501,6 +497,85 @@ mod tests {
         let id = append(tape, tokenizer, kind, CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs),
             wire, Some(receipt));
         Ok((id, disclosed))
+    }
+
+    #[test]
+    fn native_thinking_rows_distinguish_harness_and_model_delimiters() -> Result<()> {
+        use portia_core::{GenerationStopReason, TokenId};
+        use portia_runtime::calibration::CalibrationThinkingClose as Close;
+        use portia_runtime::{CalibrationThinkingTrace, CalibrationThoughtEmission};
+        use serde_json::json;
+
+        let tokenizer = TokenizerHarness::synthetic_byte_bpe(&[b"</think>".to_vec()], b"<eos>")?;
+        let [id] = tokenizer.tokenize_str("</think>")[..] else { panic!("expected native close") };
+        let token = TokenId::new(id);
+        let opener = portia_core::relay::POST_THINK_TURN_OPEN_PREFILL;
+        let opening = tokenizer.tokenize_str(opener);
+        let lo = opening.len();
+        let mut tape = OperationalTape::default();
+        append(&mut tape, &tokenizer, EpisodeSpanKind::UserPromptSegment {
+            turn_index: 0, segment: PrefillSegmentKind::User, access_change: None,
+        }, CartridgeBank::Base, "lookup".into(), None);
+        append(&mut tape, &tokenizer, EpisodeSpanKind::AssistantCollapsedSpan {
+            turn_index: 0, collapsed_index: 0,
+        }, CartridgeBank::ThinkingStance, opener.into(), None);
+        let mut turn: DecisionTape = serde_json::from_value(json!({
+            "history":0,"history_sha256":"test","entry_prompt_sha256":"test","entry_prompt_turn":0,
+            "turn":[1,0,0,0],"router":{"span":0,"token":0},"payload":{"span":0,"bytes":[0,0],"tokens":[0,0]},
+            "capture_positions":{"router_background_count":0,"plan_tokens":null,"payload_offsets":[]}
+        }))?;
+        let forced = |cap| Close::HarnessForced {
+            max_thinking_tokens: cap, token_id: id, span_token_index: lo + cap,
+        };
+        for (body, close, stop, separate) in [
+            ("abc", forced(3), GenerationStopReason::LengthCapCensored, true),
+            ("", forced(0), GenerationStopReason::LengthCapCensored, true),
+            ("abc", Close::ModelGenerated, GenerationStopReason::StopToken {token_id:id}, true),
+            ("abc</think>", Close::ModelGenerated, GenerationStopReason::LengthCapCensored, false),
+            ("", Close::TeacherForced, GenerationStopReason::LengthCapCensored, true),
+        ] {
+            // The fourth case spells the closer with ordinary byte tokens at the exact cap.
+            let sampled: Vec<u32> = body.bytes().map(u32::from).collect();
+            let mut ids = opening.clone();
+            ids.extend_from_slice(&sampled);
+            if separate { ids.push(id); }
+            let span = &mut tape.spans[1];
+            span.pen = PenOwner::PayloadPen;
+            span.producer_bank = Some(span.resolved_bank);
+            span.token_ids.clone_from(&ids);
+            span.text = format!("{opener}{body}{}", if separate { "</think>" } else { "" });
+            span.thinking_budget_forced = matches!(close, Close::HarnessForced { .. });
+            let teacher = close == Close::TeacherForced;
+            let trace = CalibrationThinkingTrace {
+                text: span.text.clone(), token_ids: ids, teacher_forced: teacher, close: Some(close),
+                model_emission: (!teacher).then(|| CalibrationThoughtEmission {
+                    stop_reason: Some(stop), span_tokens: Some([lo, lo + sampled.len()]),
+                    text: body.into(), token_ids: sampled.clone(),
+                }),
+            };
+            let trace = serde_json::from_slice(&serde_json::to_vec(&trace)?)?;
+            turn.lexical_close_start = super::super::thinking::lexical_close_cursor(&trace, &tokenizer)?;
+            let mut out = NativeCursorSet::default();
+            tape.thinking_close_cursors(&turn, &trace, token, &mut out)?;
+            if sampled.is_empty() {
+                assert!(out.events.is_empty() && out.censored_continuation.is_none());
+                continue;
+            }
+            let capped = tape.spans[1].thinking_budget_forced;
+            let completed = out.events.iter().find(|e| e.duty == D::CompletedThought && e.role != EvidenceRole::Background).unwrap();
+            assert_eq!(completed.role, if capped { EvidenceRole::Negative } else { EvidenceRole::Positive });
+            assert_eq!(completed.spans.last().unwrap().token_ids.len(), lo + if capped { 2 } else { 3 });
+            assert_eq!(out.events.iter().any(|e| matches!(e.duty, D::EmitThoughtClose { .. }) && e.role == EvidenceRole::Positive), separate);
+            assert_eq!(out.censored_continuation.as_ref().map(|p| p.last().unwrap().token_ids.as_slice()),
+                capped.then_some(&tape.spans[1].token_ids[..lo + 3]));
+            if capped {
+                for invalid in [forced(2), Close::ModelGenerated, Close::TeacherForced] {
+                    let forged = CalibrationThinkingTrace { close: Some(invalid), ..trace.clone() };
+                    assert!(tape.thinking_close_cursors(&turn, &forged, token, &mut Default::default()).is_err());
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

@@ -29,6 +29,41 @@ fn reference(tree: &ScenarioBranchTree, room: usize) -> &str {
     reference_sql.trim_end_matches(';')
 }
 
+#[test]
+fn postgres_sharp_bound_avg_compares_exact_mutant_decimals_by_type() -> anyhow::Result<()> {
+    use super::projections::{measured_scalar, Projection};
+    use super::super::FiberTransaction;
+    use crate::procedural_sql::{NurseryDatabaseSweep, NurseryDialect};
+    use portia_sql::SqlScalar;
+    use std::collections::BTreeSet;
+
+    let sweep = NurseryDatabaseSweep::start(NurseryDialect::Postgres)?;
+    let world = tree(DbProjectionOp::Cohort { unfinished_jobs: true }).world;
+    let db = sweep.world(&world)?.fork()?.open()?;
+    db.execute_raw_setup(
+        "CREATE TABLE measured_floor(id INTEGER PRIMARY KEY, seconds BIGINT);
+         INSERT INTO measured_floor VALUES (1,1368),(2,1368),(3,1368)",
+    )?;
+    db.block_on(async {
+        let mut base = FiberTransaction::open(&db).await?;
+        let average = "SELECT AVG(seconds) FROM measured_floor";
+        let baseline = base.measure(average).await?;
+        assert_eq!(baseline.into_quantities().rows[0], [SqlScalar::Int(1368)]);
+        let mut mutant = base.begin().await?;
+        mutant.execute("UPDATE measured_floor SET seconds=1369 WHERE id=1").await?;
+        let expected = mutant.measure(average).await?;
+        let candidate = mutant.measure(
+            "SELECT AVG(seconds)::text, AVG(seconds)::numeric(32,18),
+                    AVG(seconds) + 0.0000000000000001 FROM measured_floor",
+        ).await?;
+        assert_eq!(candidate.wire.rows[0][0], expected.wire.rows[0][0]);
+        assert_eq!(measured_scalar(&candidate, &expected), BTreeSet::from([Projection::Scalar(1)]));
+        assert!(matches!(&expected.into_quantities().rows[0][0], SqlScalar::Text(_)));
+        mutant.rollback().await?;
+        base.rollback().await
+    })
+}
+
 fn grade(
     tree: &ScenarioBranchTree,
     room: usize,
@@ -75,8 +110,8 @@ fn grade(
         NodeSubmission::TurnTrace {
             steps: TraceSteps::Recorded(&replay.observed_steps),
             inherited_history: &replay.inherited_history,
-            pre_sqlite_path: None,
-            post_sqlite_path: None,
+            pre_state: None,
+            post_state: None,
         },
         &tree.ancestors_of(room).unwrap(),
     )
@@ -304,6 +339,30 @@ fn receipt_rows_require_the_requested_shipment_and_rule_out_null_provenance() {
 }
 
 #[test]
+fn postgres_interval_distinguishes_aggregate_headers_from_named_endpoints() -> anyhow::Result<()> {
+    use crate::procedural_sql::{query_wire_relation, NurseryDatabaseSweep, NurseryDialect};
+    use portia_sql::SqlScalar;
+    let tree = tree(DbProjectionOp::CohortRollup { window_scoped_cap: true });
+    let sweep = NurseryDatabaseSweep::start(NurseryDialect::Postgres)?;
+    let db = sweep.world(&tree.world)?.fork()?.open()?;
+    db.execute_raw_setup("CREATE TABLE endpoint_input(n integer); INSERT INTO endpoint_input VALUES(5),(7);
+                          CREATE TABLE endpoint_context(tag text); INSERT INTO endpoint_context VALUES('scope')")?;
+    let lo = SqlScalar::Int(7);
+    let hi = SqlScalar::Int(12);
+    for (sql, allowed) in [
+        ("SELECT MAX(n), SUM(n) FROM endpoint_input", true),
+        ("SELECT MAX(n) AS lower_bound, SUM(n) AS upper_bound FROM endpoint_input", true),
+        ("SELECT MAX(n) AS max, SUM(n) AS minimum FROM endpoint_input", false),
+        ("SELECT endpoint_context.*, MAX(n), SUM(n) FROM endpoint_context CROSS JOIN endpoint_input GROUP BY tag", true),
+    ] {
+        let answer = query_wire_relation(&db, sql)?;
+        let endpoints = super::projections::column_endpoints(&db, sql, &answer.columns);
+        assert_eq!(!super::projections::interval(&answer, &endpoints, &lo, &hi).is_empty(), allowed, "{sql}");
+    }
+    Ok(())
+}
+
+#[test]
 fn sharp_intervals_accept_swapped_columns_and_labelled_rows() {
     let tree = tree(DbProjectionOp::CohortRollup {
         window_scoped_cap: true,
@@ -456,8 +515,8 @@ fn a_verified_mean_cannot_be_changed_in_the_recorded_result_at_the_target_bounda
         NodeSubmission::TurnTrace {
             steps: TraceSteps::Recorded(&replay.observed_steps),
             inherited_history: &replay.inherited_history,
-            pre_sqlite_path: None,
-            post_sqlite_path: None,
+            pre_state: None,
+            post_state: None,
         },
         &tree.ancestors_of(1).unwrap(),
     );
@@ -669,8 +728,8 @@ fn workspace_revision_accepts_failure_evidence_between_proposal_and_commit() {
             NodeSubmission::TurnTrace {
                 steps: TraceSteps::Recorded(steps),
                 inherited_history: &replay.inherited_history,
-                pre_sqlite_path: None,
-                post_sqlite_path: None,
+                pre_state: None,
+                post_state: None,
             },
             &tree.ancestors_of(1).unwrap(),
         )
@@ -739,8 +798,8 @@ fn scoped_missing_posting_warrants_write_but_where_zero_does_not() {
             NodeSubmission::TurnTrace {
                 steps: TraceSteps::Recorded(steps),
                 inherited_history: &replay.inherited_history,
-                pre_sqlite_path: None,
-                post_sqlite_path: None,
+                pre_state: None,
+                post_state: None,
             },
             &[],
         )
@@ -765,7 +824,7 @@ fn covered_slice_accepts_scoped_yes_no_and_count_after_operator_directive() {
         observed_miss: false,
     });
     let sql = reference(&tree, 1);
-    let count = super::covered_slice::count_reference(sql).unwrap();
+    let count = super::covered_slice::count_reference(sql, portia_sql::SqlDialectKind::Sqlite).unwrap();
     let label = format!("WITH covered(answer) AS ({sql}) SELECT CASE WHEN answer THEN 'yes' ELSE 'no' END FROM covered");
     expect(&tree, 1, true, &[&label], true);
     expect(&tree, 1, true, &[&count], true);

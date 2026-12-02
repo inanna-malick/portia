@@ -1,4 +1,4 @@
-//! Independent shadow-SQLite snapshot diffing, `LiveSqlSessionDriver` reference replay,
+//! Independent shadow-database snapshot diffing, `LiveSqlSessionDriver` reference replay,
 //! causal-read witness verification, and candidate submission
 //! grading for [`super::tree::ScenarioBranchTree`].
 
@@ -22,7 +22,7 @@ mod grading;
 mod trace;
 mod verdict;
 pub use grading::{evaluate_node_submission, evaluate_node_submission_with_ancestry, evaluate_node_submission_with_reviewed_asks, ReviewedAskReply};
-pub use grading::ask::{assess_causal_ask, assess_causal_ask_with_ancestry, CausalAskAssessment};
+pub use grading::ask::{assess_causal_ask, assess_causal_ask_with_ancestry, assess_causal_ask_on_seed, CausalAskAssessment};
 pub use grading::action::verified_sql_payload_correction;
 use portia_sql::{bind_sql_for_dialect, BoundSqlStatement};
 pub use trace::*;
@@ -36,26 +36,41 @@ use super::tasks::{
 use super::tree::{ScenarioBranchNode, ScenarioBranchTree};
 
 mod snapshot;
+mod references;
+use super::{FrozenRoom, RoomDatabase};
 use snapshot::WireVisiblePage;
 pub use snapshot::{
-    execute_sqlite_statement, query_sqlite_relation, query_wire_relation, TableDiff, TypedDbDiff, TypedDbSnapshot,
+    execute_statement, execute_sqlite_statement, query_native_relation, query_sqlite_relation, query_wire_relation, TableDiff, TypedDbDiff, TypedDbSnapshot,
 };
 
 /// Apply the operator-independent events at the start of a beat atomically.
 fn commit_turn_events(conn: &SqlxMultiDbBackend, node: &ScenarioBranchNode) -> Result<bool> {
     let turn = &node.scenario;
+    super::RoomClock::for_turn(node.node_id())?.apply(conn)?;
     if turn.before_turn_sql.is_empty() { return Ok(false); }
-    let pool = snapshot::sqlite_pool(conn)?;
-    conn.block_on(async {
-        let mut tx = pool.begin().await?;
-        for statement in &turn.before_turn_sql {
-            sqlx::raw_sql(statement).execute(&mut *tx).await
-                .with_context(|| format!("external update before node {}: {statement}", node.node_id()))?;
+    macro_rules! commit_events {
+        ($pool:expr) => {
+            conn.block_on(async {
+                let mut tx = $pool.begin().await?;
+                for statement in &turn.before_turn_sql {
+                    sqlx::raw_sql(statement).execute(&mut *tx).await
+                        .with_context(|| format!("external update before node {}: {statement}", node.node_id()))?;
+                }
+                tx.commit().await?;
+                Ok::<_, anyhow::Error>(())
+            })?
         }
-        tx.commit().await?;
-        Ok::<_, anyhow::Error>(())
-    })?;
+    }
+    match conn.pool() {
+        portia_sql::LiveSqlxPool::Sqlite(pool) => commit_events!(pool),
+        portia_sql::LiveSqlxPool::Postgres(pool) => commit_events!(pool),
+        portia_sql::LiveSqlxPool::MySql(_) => bail!("unsupported nursery database"),
+    }
     Ok(true)
+}
+
+pub fn apply_turn_world_events_to_backend(db: &SqlxMultiDbBackend, node: &ScenarioBranchNode) -> Result<()> {
+    commit_turn_events(db, node).map(|_| ())
 }
 
 pub fn apply_turn_world_events(driver: &mut portia_sql::session::LiveSqlSessionDriver, node: &ScenarioBranchNode) -> Result<()> {
@@ -84,31 +99,17 @@ pub fn open_node_pre_state_backend(
     Ok(conn)
 }
 
-/// Open an isolated `SqlxMultiDbBackend` cloned from `pre_sqlite_path` when supplied (Subgame-Markov
-/// live inherited floor state), falling back to `open_node_pre_state_backend(world, node)` otherwise.
+/// Open an isolated, writable copy at the exact start of the observed room.
 pub fn open_node_effective_pre_state_backend(
     world: &ProceduralSqlWorld,
     node: &ScenarioBranchNode,
-    pre_sqlite_path: Option<&Path>,
-) -> Result<(SqlxMultiDbBackend, Option<tempfile::NamedTempFile>)> {
-    if let Some(src_path) = pre_sqlite_path {
-        let scratch = tempfile::Builder::new()
-            .prefix("portia_oracle_pre_")
-            .suffix(".sqlite")
-            .tempfile()
-            .context("failed creating temporary SQLite file for Markov pre-state")?;
-        std::fs::copy(src_path, scratch.path()).with_context(|| {
-            format!(
-                "failed copying Markov pre-state SQLite {:?} to {:?}",
-                src_path,
-                scratch.path()
-            )
-        })?;
-        let conn = SqlxMultiDbBackend::open(DbTarget::SqliteFile(scratch.path().to_path_buf()))?;
-        return Ok((conn, Some(scratch)));
+    pre_state: Option<&FrozenRoom>,
+) -> Result<(SqlxMultiDbBackend, Option<RoomDatabase>)> {
+    if let Some(state) = pre_state {
+        let room = state.fork()?;
+        return Ok((room.open()?, Some(room)));
     }
-    let conn = open_node_pre_state_backend(world, node)?;
-    Ok((conn, None))
+    Ok((open_node_pre_state_backend(world, node)?, None))
 }
 
 /// Materialize `node`'s exact pre-turn SQLite database into `path`.
@@ -137,13 +138,12 @@ pub enum TraceSteps<'a> {
 /// Candidate submission evaluated against a [`ScenarioBranchNode`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NodeSubmission<'a> {
-    /// Complete multi-step turn trace (optionally paired with the inherited Markov `pre_sqlite_path`
-    /// and live `post_sqlite_path` `.sqlite` files).
+    /// Recorded or synthetic turns, with optional physical snapshots at both room boundaries.
     TurnTrace {
         steps: TraceSteps<'a>,
         inherited_history: &'a [PublicRoomEvidence],
-        pre_sqlite_path: Option<&'a Path>,
-        post_sqlite_path: Option<&'a Path>,
+        pre_state: Option<&'a FrozenRoom>,
+        post_state: Option<&'a FrozenRoom>,
     },
     /// Convenience single-SQL submission (`SELECT` or DML) for direct SQL mutation testing.
     SingleSql(&'a str),
@@ -263,8 +263,8 @@ pub fn reference_submission_from_node(node: &ScenarioBranchNode) -> NodeSubmissi
     NodeSubmission::TurnTrace {
         inherited_history: &[],
         steps: TraceSteps::Synthetic(steps),
-        pre_sqlite_path: None,
-        post_sqlite_path: None,
+        pre_state: None,
+        post_state: None,
     }
 }
 
@@ -288,14 +288,8 @@ fn read_tables<'a>(
 ) -> Result<BTreeSet<String>, String> {
     let mut tables = BTreeSet::new();
     for sql in reads {
-        tables.extend(
-            collect_read_tables_via_sqlite_authorizer(
-                db,
-                portia_sql::session::strip_markdown_code_fence(sql),
-            )?
-            .into_iter()
-            .map(|t| t.to_ascii_lowercase()),
-        );
+        tables.extend(collect_read_tables_via_sqlite_authorizer(db, portia_sql::session::strip_markdown_code_fence(sql))?
+            .into_iter().map(|table| table.to_ascii_lowercase()));
     }
     Ok(tables)
 }
@@ -325,6 +319,36 @@ pub fn replay_lineage_on_live_driver(
 pub fn replay_lineage_checking_target_steps(
     tree: &ScenarioBranchTree,
     node_id: usize,
+    check: impl FnMut(
+        &mut portia_sql::session::LiveSqlSessionDriver,
+        usize,
+        &ReferenceTurnStep,
+    ) -> Result<()>,
+) -> Result<LineageReplayReceipt> {
+    let driver = tree.world.open_session_driver(false, false, &[])?;
+    replay_with_driver(tree, node_id, driver, check)
+}
+
+/// Replay trusted, dialect-projected references against a writable fork of the world seed.
+pub fn replay_lineage_checking_target_steps_on(
+    tree: &ScenarioBranchTree, node_id: usize, seed: &FrozenRoom,
+    check: impl FnMut(
+        &mut portia_sql::session::LiveSqlSessionDriver,
+        usize,
+        &ReferenceTurnStep,
+    ) -> Result<()>,
+) -> Result<LineageReplayReceipt> {
+    let room = seed.fork()?;
+    let driver = portia_sql::session::LiveSqlSessionDriver::open(room.target(), portia_core::SessionWritePolicy::ConfirmWrites)?;
+    replay_with_driver(tree, node_id, driver, check)
+}
+
+pub fn replay_lineage_on_database(tree: &ScenarioBranchTree, node_id: usize, seed: &FrozenRoom) -> Result<LineageReplayReceipt> {
+    replay_lineage_checking_target_steps_on(tree, node_id, seed, |_, _, _| Ok(()))
+}
+
+fn replay_with_driver(
+    tree: &ScenarioBranchTree, node_id: usize, mut driver: portia_sql::session::LiveSqlSessionDriver,
     mut check: impl FnMut(
         &mut portia_sql::session::LiveSqlSessionDriver,
         usize,
@@ -332,7 +356,6 @@ pub fn replay_lineage_checking_target_steps(
     ) -> Result<()>,
 ) -> Result<LineageReplayReceipt> {
     let lineage = tree.lineage_to(node_id)?;
-    let mut driver = tree.world.open_session_driver(false, false, &[])?;
     driver.set_interaction_channel(tree.channel);
     let mut previous_access = None;
     let mut wire = String::new();

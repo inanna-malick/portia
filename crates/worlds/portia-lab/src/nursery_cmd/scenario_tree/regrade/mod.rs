@@ -1,5 +1,4 @@
-//! Regrade recorded SQLite states and checkpoints against `H = 0` shadow-SQLite + parallelized
-//! cached/live `sql-human-sim-v4` colleague evaluation (`ClientVisibleSession`).
+//! Regrade recorded sessions on their original SQL dialect, then evaluate client-visible evidence.
 
 pub(super) mod human_reviews;
 use human_reviews::{HumanReviewReceipt, HumanReviews, ReviewKind};
@@ -12,27 +11,26 @@ use crate::worker_pool::run_on_lab_runtime;
 use anyhow::{bail, ensure, Context, Result};
 use futures::stream::{self, StreamExt, TryStreamExt};
 use portia_nursery::procedural_sql::{
-    evaluate_node_submission_with_reviewed_asks, execute_sqlite_statement, write_node_pre_state_sqlite_file,
+    evaluate_node_submission_with_reviewed_asks, execute_statement, FrozenRoom, NurseryDatabaseSweep, NurseryDialect,
     EvidenceTurn, NodeEvalVerdict, NodeSubmission, TraceSteps, OracleFailure,
-    PublicRoomEvidence, ScenarioBranchTree,
+    PublicRoomEvidence, RoomClock, ScenarioBranchTree,
 };
-use portia_sql::{DbTarget, SqlxMultiDbBackend};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 const REGRADE_RUBRIC_CONCURRENCY: usize = 8;
 
-fn apply_commits(pre: &Path, post: PathBuf, turns: &[EvidenceTurn]) -> Result<PathBuf> {
+fn apply_commits(pre: &FrozenRoom, turns: &[EvidenceTurn]) -> Result<FrozenRoom> {
     use portia_sql::{bind_sql_for_dialect, BoundSqlStatement};
     let mut writes = turns
         .iter()
         .filter_map(|turn| turn.action.committed())
         .peekable();
     if writes.peek().is_none() {
-        return Ok(pre.to_owned());
+        return Ok(pre.clone());
     }
-    std::fs::copy(pre, &post)?;
-    let db = SqlxMultiDbBackend::open(DbTarget::SqliteFile(post.clone()))?;
+    let post = pre.fork()?;
+    let db = post.open()?;
     for turn in writes {
         let sql = portia_sql::session::strip_markdown_code_fence(turn);
         let parsed = bind_sql_for_dialect(sql, db.dialect(), None)?;
@@ -40,9 +38,10 @@ fn apply_commits(pre: &Path, post: PathBuf, turns: &[EvidenceTurn]) -> Result<Pa
             matches!(parsed, BoundSqlStatement::Write(_)),
             "recorded write must contain a single DML statement"
         );
-        execute_sqlite_statement(&db, sql)?;
+        execute_statement(&db, sql)?;
     }
-    Ok(post)
+    drop(db);
+    post.freeze()
 }
 
 enum PendingNodeRubric {
@@ -56,7 +55,7 @@ enum PendingNodeRubric {
     },
 }
 
-/// Re-grade every explored node inside `report` against `bank`'s shadow-SQLite 3-tier
+/// Re-grade every explored node inside `report` against its bank's physical realization and 3-tier
 /// [`NodeEvalVerdict`] (`Perfect | Cleared | Failed`) and `sql-human-sim-v4` colleague reaction
 /// (`Satisfied | Friction | Misled`), parallelizing cached/live rubric checks in Pass 2.
 pub fn regrade_report_with_bank(
@@ -82,10 +81,23 @@ pub(crate) fn regrade_report(
         bank.channel.cli_slug()
     );
     let identity = report.bank_identity.as_ref().context("archived report has no bank binding and is read-only")?;
+    let projected = if let Some(digest) = &report.source_bank_sha256 {
+        ensure!(&bank.content_identity()?.bank_content_sha256 == digest, "report source bank SHA-256 differs from the supplied bank");
+        let surface = identity.bank_surface.context("derived report lacks its issued language and flavor")?;
+        Some(super::twinned_bank::project_loaded_surface(bank, surface)?
+            .context("source bank already has the reported surface")?)
+    } else { None };
+    let bank = projected.as_ref().unwrap_or(bank);
     identity.verify_report(&report, bank)?;
     let mut human_reviews = human_reviews_path
-        .map(|path| HumanReviews::load(path, &identity.bank_content_sha256))
+        .map(|path| HumanReviews::load(path, &identity.bank_content_sha256, report.dialect))
         .transpose()?.unwrap_or_default();
+    // SQLite review archives predate the realization field. Their existing bank digest
+    // already binds the exact SQLite program and must continue to identify those reviews.
+    let review_bank_sha256 = match report.dialect {
+        NurseryDialect::Sqlite => &identity.bank_content_sha256,
+        NurseryDialect::Postgres => report.realization_sha256.as_ref().context("missing PostgreSQL realization")?,
+    };
     let tree_by_id: BTreeMap<&str, &ScenarioBranchTree> =
         bank.trees.iter().map(|t| (t.tree_id.as_str(), t)).collect();
     let pkt_by_key: BTreeMap<(String, usize), super::ForensicFailurePacket> = report
@@ -101,7 +113,8 @@ pub(crate) fn regrade_report(
         super::rubric::preflight_verify_official_sweep_judge(false, false)?;
     }
 
-    // Pass 1: Fast synchronous per-episode SQLite snapshot chain + `ClientVisibleSession` capture.
+    // Pass 1 reconstructs each physical parent and the client-visible evidence on that room.
+    let sweep = NurseryDatabaseSweep::start(report.dialect)?;
     let mut pending_items: Vec<((usize, usize), PendingNodeRubric)> = Vec::new();
     let mut scored_counts = Vec::with_capacity(report.episodes.len());
     for (ep_idx, ep) in report.episodes.iter_mut().enumerate() {
@@ -113,8 +126,9 @@ pub(crate) fn regrade_report(
                 ep.tree_id
             );
         };
-        let scratch = tempfile::tempdir()?;
-        let mut snapshots = BTreeMap::<usize, PathBuf>::new();
+        let selected = tree.for_dialect(report.dialect)?;
+        let tree = &selected;
+        let mut snapshots = BTreeMap::<usize, FrozenRoom>::new();
         let rescue_tree = ep.nodes.iter().any(|r| r.lineage == super::LineageContinuity::CheckpointRescued).then(|| {
             // The checkpoint driver ran against the issued surface. Runtime rewriting can
             // legitimately change these public requests on top of a sealed source bank.
@@ -155,49 +169,36 @@ pub(crate) fn regrade_report(
             let pre = match parent.filter(|_| !rescue) {
                 Some(id) => {
                     let inherited = snapshots.get(&id).cloned().with_context(|| {
-                        format!("{} lacks inherited SQLite snapshot from {id}", coordinate())
+                        format!("{} lacks inherited room snapshot from {id}", coordinate())
                     })?;
-                    if !node.scenario.before_turn_sql.is_empty() {
-                        let pre = scratch.path().join(format!("{}_pre.sqlite", node.node_id()));
-                        std::fs::copy(&inherited, &pre).with_context(coordinate)?;
-                        portia_nursery::procedural_sql::apply_turn_world_events_to_snapshot(&pre, node)
-                            .with_context(coordinate)?;
-                        pre
-                    } else {
-                        inherited
-                    }
+                    let clock = match rec.trigger_clock {
+                        Some(clock) => clock,
+                        None => RoomClock::for_turn(node.node_id())?,
+                    };
+                    super::node_runner::apply_node_events(&inherited, node, clock).with_context(coordinate)?
                 }
-                None => {
-                    let path = scratch
-                        .path()
-                        .join(format!("{}_pre.sqlite", node.node_id()));
-                    if rescue && node.depth() > 0 {
-                        let canonical = super::node_runner::synthesize_checkpoint_lineage_with_style(
-                            rescue_tree.as_ref().context("missing checkpoint source")?, node.node_id(),
-                            &portia_core::relay::BankResolutionPolicy::default(),
-                            rec.wire_style.unwrap_or_default(), Some(&path))
-                            .with_context(coordinate)?;
-                        ensure!(rec.inherited_history == canonical.inherited_history,
-                            "{} inherited evidence differs from its registered rescue checkpoint", coordinate());
-                    } else {
-                        write_node_pre_state_sqlite_file(&tree.world, node, &path).with_context(coordinate)?;
-                    }
-                    path
+                None if rescue && node.depth() > 0 => {
+                    let canonical = super::node_runner::synthesize_checkpoint_lineage_with_style_on(
+                        rescue_tree.as_ref().context("missing checkpoint source")?, node.node_id(),
+                        &portia_core::relay::BankResolutionPolicy::default(),
+                        rec.wire_style.unwrap_or_default(), &sweep,
+                    ).with_context(coordinate)?;
+                    ensure!(rec.inherited_history == canonical.inherited_history,
+                        "{} inherited evidence differs from its registered rescue checkpoint", coordinate());
+                    canonical.physical.context("rescued lineage has no physical checkpoint")?
                 }
+                None => super::node_runner::prepare_node_prestate(&sweep, &tree.world, node)
+                    .with_context(coordinate)?,
             };
-            let post = apply_commits(
-                &pre,
-                scratch
-                    .path()
-                    .join(format!("{}_post.sqlite", node.node_id())),
-                &ev_turns,
-            )
-            .with_context(coordinate)?;
+            if let Some(clock) = rec.trigger_clock {
+                ensure!(pre.clock() == clock, "{} replay did not restore the recorded trigger clock", coordinate());
+            }
+            let post = apply_commits(&pre, &ev_turns).with_context(coordinate)?;
 
             let mut visible_node = node.clone();
             visible_node.user_prompt.clone_from(&rec.user_prompt);
             let reviews = super::node_runner::review::review_asks(tree, &visible_node, &rec.inherited_history,
-                &ev_turns, &pre, rec.canonical_intent.as_deref(), &rec.spec_reviews, judge_ungraded, report.bank_identity.as_ref().map(|id| id.bank_content_sha256.as_str()), true)?;
+                &ev_turns, &pre, rec.canonical_intent.as_deref(), &rec.spec_reviews, judge_ungraded, Some(review_bank_sha256.as_str()), true)?;
             rec.spec_reviews = reviews;
             for review in rec.spec_reviews.iter_mut().filter(|r| r.basis.before_reply()
                 && r.grading_decision() == super::spec_defect::SpecDefectDecision::NeedsReview) {
@@ -209,8 +210,8 @@ pub(crate) fn regrade_report(
                 NodeSubmission::TurnTrace {
                     inherited_history: &rec.inherited_history,
                     steps: TraceSteps::Recorded(&ev_turns),
-                    pre_sqlite_path: Some(&pre),
-                    post_sqlite_path: Some(&post),
+                    pre_state: Some(&pre),
+                    post_state: Some(&post),
                 },
                 &tree.ancestors_of(node.node_id())?, &super::node_runner::review::reviewed_replies(&rec.spec_reviews),
             );
@@ -395,3 +396,6 @@ pub(crate) fn regrade_report(
 
     Ok(report)
 }
+
+#[cfg(test)]
+mod tests;

@@ -8,7 +8,7 @@ use std::{
     path::Path,
 };
 
-/// Whole-database sorted row-multiset snapshot of a SQLite instance.
+/// Whole-database sorted row multisets of a nursery database.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TypedDbSnapshot {
     pub tables: BTreeMap<String, TypedRelation>,
@@ -218,10 +218,91 @@ pub fn query_sqlite_relation(conn: &SqlxMultiDbBackend, sql: &str) -> Result<Typ
     Ok(TypedRelation { columns, rows })
 }
 
+fn canonical_timestamp(text: &str) -> Option<String> {
+    use chrono::{DateTime, NaiveDateTime};
+    let utc = DateTime::parse_from_rfc3339(text)
+        .or_else(|_| DateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f%#z"))
+        .map(|time| time.naive_utc())
+        .or_else(|_| NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f")).ok()?;
+    Some(utc.format("%Y-%m-%d %H:%M:%S%.f").to_string())
+}
+
+pub(super) fn snapshot_decimal(text: &str) -> SqlScalar {
+    // SQLite NUMERIC affinity stores exact integral values as INTEGER. Preserve greater
+    // PostgreSQL precision when the shortest round-trip binary64 decimal differs.
+    let normalized = if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.') } else { text };
+    if let Ok(integer) = normalized.parse::<i64>() { return SqlScalar::Int(integer); }
+    if let Ok(real) = normalized.parse::<f64>() {
+        if real.is_finite() && real.to_string() == normalized { return SqlScalar::Real(real.into()); }
+    }
+    SqlScalar::Text(normalized.to_owned())
+}
+
+/// Native relational values for durable comparisons, independent of wire display limits.
+pub fn query_native_relation(db: &SqlxMultiDbBackend, sql: &str) -> Result<TypedRelation> {
+    let pool = match db.pool() {
+        LiveSqlxPool::Sqlite(_) => return query_sqlite_relation(db, sql),
+        LiveSqlxPool::Postgres(pool) => pool,
+        LiveSqlxPool::MySql(_) => bail!("unsupported nursery database"),
+    };
+    // The simple protocol retains PostgreSQL's canonical text representation of numeric,
+    // temporal and domain values, including timestamps and arbitrary precision NUMERIC.
+    let records = db.block_on(sqlx::raw_sql(sql).fetch_all(pool))?;
+    let names = |cols: &[sqlx::postgres::PgColumn]| cols.iter().map(|c| c.name().to_owned()).collect();
+    let columns = match records.first() {
+        Some(row) => names(row.columns()),
+        None => names(db.block_on(pool.describe(sql))?.columns()),
+    };
+    let rows = records.iter().map(|row| {
+        let (wire, _) = portia_sql::backend::decode_postgres_row_cells(row)?;
+        wire.into_iter().enumerate().map(|(i, value)| {
+            let raw = row.try_get_raw(i)?;
+            if raw.is_null() { return Ok(SqlScalar::Null); }
+            Ok(match raw.type_info().name() {
+                "BYTEA" => SqlScalar::Blob(row.try_get::<Vec<u8>, _>(i)?),
+                "NUMERIC" => {
+                    let text = raw.as_str().map_err(sqlx::Error::Decode)?;
+                    snapshot_decimal(text)
+                }
+                "TIMESTAMP" | "TIMESTAMPTZ" => {
+                    let text = raw.as_str().map_err(sqlx::Error::Decode)?;
+                    SqlScalar::Text(canonical_timestamp(text).unwrap_or_else(|| text.into()))
+                }
+                _ => SqlScalar::try_from(value)?,
+            })
+        }).collect::<Result<Vec<_>>>()
+    }).collect::<Result<Vec<_>>>()?;
+    Ok(TypedRelation { columns, rows })
+}
+
+/// Try a submitted write in a rollback-only transaction, preserving SQLSTATE on rejection.
+pub(super) fn rollback_write(db: &SqlxMultiDbBackend, sql: &str) -> Result<Result<u64, sqlx::Error>> {
+    match db.pool() {
+        LiveSqlxPool::Sqlite(pool) => db.block_on(async {
+            let mut tx = pool.begin().await?;
+            let result = sqlx::query(sql).execute(&mut *tx).await.map(|r| r.rows_affected());
+            tx.rollback().await?;
+            Ok(result)
+        }),
+        LiveSqlxPool::Postgres(pool) => db.block_on(async {
+            let mut tx = pool.begin().await?;
+            let mut result = sqlx::query(sql).execute(&mut *tx).await.map(|r| r.rows_affected());
+            if result.is_ok() {
+                if let Err(error) = sqlx::query("SET CONSTRAINTS ALL IMMEDIATE").execute(&mut *tx).await {
+                    result = Err(error);
+                }
+            }
+            tx.rollback().await?;
+            Ok(result)
+        }),
+        LiveSqlxPool::MySql(_) => bail!("unsupported nursery database"),
+    }
+}
+
 /// Check the declared reason against the real pre-state. A prohibited write is tried only
 /// inside a rollback-only transaction. Syntax failures and zero-row updates prove no blocker.
 pub(super) fn hold_evidence(db: &SqlxMultiDbBackend, sql: &str, basis: &crate::procedural_sql::HoldBasis) -> Result<TypedRelation> {
-    let relation = query_sqlite_relation(db, sql)?;
+    let relation = query_native_relation(db, sql)?;
     anyhow::ensure!(!relation.rows.is_empty(), "hold has no physical evidence");
     use crate::procedural_sql::HoldBasis;
     let (write, storage_constraint) = match basis {
@@ -237,27 +318,24 @@ pub(super) fn hold_evidence(db: &SqlxMultiDbBackend, sql: &str, basis: &crate::p
         // read-only error cannot establish a trigger/constraint violation. Clone that
         // exact snapshot (including its committed WAL), preserving inherited changes.
         let isolated;
-        let probe = if db.is_read_only() {
+        let probe = if db.is_read_only() && db.dialect() == portia_sql::SqlDialectKind::Sqlite {
             isolated = db.clone_sqlite_isolated()?;
             &isolated
         } else {
             db
         };
-        let pool = sqlite_pool(probe)?;
-        let outcome = probe.block_on(async {
-            let mut tx = pool.begin().await?;
-            let outcome = sqlx::query(write).execute(&mut *tx).await;
-            tx.rollback().await?;
-            Ok::<_, sqlx::Error>(outcome)
-        })?;
+        let outcome = rollback_write(probe, write)?;
         match outcome {
-            Ok(result) if !storage_constraint && result.rows_affected() > 0 => {}
+            Ok(affected) if !storage_constraint && affected > 0 => {}
             Ok(_) if !storage_constraint => bail!("the conditional write has no physical target"),
             Err(e) if !storage_constraint => return Err(anyhow::Error::from(e).context("an operator condition must withhold a physically executable write")),
-            Err(sqlx::Error::Database(e)) if e.code().and_then(|s| s.parse::<u32>().ok())
-                .is_some_and(|c| c & 255 == 19) => {}
-            Err(e) => return Err(anyhow::Error::from(e).context("prohibited write failed without a SQLite constraint violation")),
-            Ok(result) => bail!("prohibited write did not violate a SQLite constraint ({} rows affected)", result.rows_affected()),
+            Err(sqlx::Error::Database(e)) if e.code().is_some_and(|code| match db.dialect() {
+                portia_sql::SqlDialectKind::Postgres => code.starts_with("23"),
+                portia_sql::SqlDialectKind::Sqlite => code.parse::<u32>().is_ok_and(|code| code & 255 == 19),
+                portia_sql::SqlDialectKind::MySql => false,
+            }) => {}
+            Err(e) => return Err(anyhow::Error::from(e).context("prohibited write failed without a constraint violation")),
+            Ok(affected) => bail!("prohibited write did not violate a constraint ({affected} rows affected)"),
         }
     }
     Ok(relation)
@@ -270,6 +348,16 @@ pub fn execute_sqlite_statement(conn: &SqlxMultiDbBackend, sql: &str) -> Result<
         .block_on(sqlx::query(sql).execute(pool))
         .with_context(|| format!("SQLite statement failed on {sql:?}"))?;
     Ok(res.rows_affected() as usize)
+}
+
+/// Execute the statement verbatim on the issuing database.
+pub fn execute_statement(db: &SqlxMultiDbBackend, sql: &str) -> Result<usize> {
+    match db.pool() {
+        LiveSqlxPool::Sqlite(_) => execute_sqlite_statement(db, sql),
+        LiveSqlxPool::Postgres(pool) => db.block_on(sqlx::query(sql).execute(pool))
+            .map(|r| r.rows_affected() as usize).with_context(|| format!("PostgreSQL statement failed on {sql:?}")),
+        LiveSqlxPool::MySql(_) => bail!("unsupported nursery database"),
+    }
 }
 
 fn multiset_diff(left: &[Vec<SqlScalar>], right: &[Vec<SqlScalar>]) -> Vec<Vec<SqlScalar>> {
@@ -350,21 +438,53 @@ impl crate::procedural_sql::WorldIdentifierInventory {
 
 impl TypedDbSnapshot {
     pub fn capture(conn: &SqlxMultiDbBackend) -> Result<Self> {
-        let pool = sqlite_pool(conn)?;
-        let names: Vec<String> = conn.block_on(
-            sqlx::query_scalar(
-                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name;",
-            )
-            .fetch_all(pool),
-        )?;
+        let names: Vec<String> = match conn.pool() {
+            LiveSqlxPool::Sqlite(pool) => conn.block_on(sqlx::query_scalar(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+            ).fetch_all(pool))?,
+            LiveSqlxPool::Postgres(pool) => conn.block_on(sqlx::query_scalar(
+                "SELECT tablename::text FROM pg_catalog.pg_tables WHERE schemaname = current_schema() ORDER BY tablename"
+            ).fetch_all(pool))?,
+            LiveSqlxPool::MySql(_) => bail!("unsupported nursery database"),
+        };
         let mut tables = BTreeMap::new();
         for name in names {
             let sql = format!("SELECT * FROM {}", crate::procedural_sql::qi(&name));
-            let mut table = query_sqlite_relation(conn, &sql)?;
+            let mut table = query_native_relation(conn, &sql)?;
             table.rows.sort();
             tables.insert(name, table);
         }
         Ok(Self { tables })
+    }
+
+    /// Compare logical values across dialects. SQLite stores Boolean and temporal
+    /// values as integers and text, even when a column declares their logical type.
+    /// Same-engine write grading uses `capture` to retain the original SQLite bytes.
+    pub fn capture_logical(conn: &SqlxMultiDbBackend) -> Result<Self> {
+        let mut snapshot = Self::capture(conn)?;
+        if let LiveSqlxPool::Sqlite(pool) = conn.pool() {
+            for (name, table) in &mut snapshot.tables {
+                let types: Vec<(String, String)> = conn.block_on(sqlx::query_as(
+                    "SELECT name, upper(trim(type)) FROM pragma_table_xinfo(?) WHERE upper(trim(type)) IN ('DATETIME','TIMESTAMP','TIMESTAMPTZ','BOOLEAN','BOOL')"
+                ).bind(name).fetch_all(pool))?;
+                for (column, kind) in types {
+                    let Some(index) = table.columns.iter().position(|name| name == &column) else { continue; };
+                    for row in &mut table.rows {
+                        match (&mut row[index], kind.as_str()) {
+                            (SqlScalar::Text(text), "DATETIME" | "TIMESTAMP" | "TIMESTAMPTZ") => {
+                                if let Some(time) = canonical_timestamp(text) { *text = time; }
+                            }
+                            (value @ SqlScalar::Int(0 | 1), "BOOLEAN" | "BOOL") => {
+                                *value = SqlScalar::Bool(*value == SqlScalar::Int(1));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                table.rows.sort();
+            }
+        }
+        Ok(snapshot)
     }
 
     pub fn capture_file(path: &Path) -> Result<Self> {
@@ -408,6 +528,18 @@ impl TypedDbSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logical_timestamp_parity_preserves_native_sqlite_write_diffs() -> Result<()> {
+        let db = SqlxMultiDbBackend::open_in_memory()?;
+        db.execute_raw_setup("CREATE TABLE events(t DATETIME); INSERT INTO events VALUES('2005-05-25 01:06:36.000')")?;
+        let native = TypedDbSnapshot::capture(&db)?;
+        let logical = TypedDbSnapshot::capture_logical(&db)?;
+        execute_statement(&db, "UPDATE events SET t='2005-05-25 01:06:36'")?;
+        assert!(!native.diff(&TypedDbSnapshot::capture(&db)?).is_empty());
+        assert_eq!(logical, TypedDbSnapshot::capture_logical(&db)?);
+        Ok(())
+    }
 
     #[test]
     fn answer_relation_uses_wire_cells_for_every_row_and_preserves_native_snapshots() {

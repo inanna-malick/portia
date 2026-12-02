@@ -4,7 +4,7 @@ use super::{
 };
 use crate::nursery_cmd::scenario_tree::{ProceduralTreeSweepReport, SourceTreeShape};
 use anyhow::{ensure, Context, Result};
-use portia_nursery::procedural_sql::{ArcTemplate, BranchNodeCoord, OperationalDisturbances, OperationalWorldPurpose, WorldPartition};
+use portia_nursery::procedural_sql::{ArcTemplate, BranchNodeCoord, NurseryDialect, OperationalDisturbances, OperationalWorldPurpose, RoomClock, WorldPartition};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -84,6 +84,7 @@ impl NurseryScenarioBankJson {
     pub(super) fn inventory(&self) -> Result<BTreeMap<String, BankTreeInventory>> {
         ensure!(!self.trees.is_empty(), "scenario bank contains zero trees");
         if let Some(seal) = &self.luna_seal { seal.verify(self)?; }
+        super::surfaces::check_calibration_rewrites(self)?;
         if self.trees.iter().any(|t| t.world.operational().transfer_dataset().is_some()) {
             use portia_nursery::procedural_sql::tree::build_transfer_eval_portfolio_for_channel;
             use portia_nursery::{InteractionChannel, ScenarioBranchTree};
@@ -199,6 +200,46 @@ impl NurseryScenarioBankJson {
         self.identity_of(&mut self.materialized_value()?)
     }
 
+    /// Bind the same published bank to the physical program issued on the selected engine.
+    pub fn execution_identity(&self, dialect: NurseryDialect) -> Result<(ScenarioBankIdentity, String)> {
+        let identity = self.content_identity()?;
+        let realization = self.hash_realization(&identity, dialect)?;
+        Ok((identity, realization))
+    }
+
+    fn hash_realization(&self, identity: &ScenarioBankIdentity, dialect: NurseryDialect) -> Result<String> {
+        let mut hash = Sha256::new();
+        hash.update(b"portia.sql_nursery_realization.v1\0");
+        serde_json::to_writer(&mut hash, &(dialect, &identity.bank_content_sha256))?;
+        // The existing bank hash already binds all SQLite DDL and seed SQL. PostgreSQL
+        // may use different constraints, views and trigger bodies for the same row state.
+        if dialect == NurseryDialect::Postgres {
+            serde_json::to_writer(&mut hash, RoomClock::ALGORITHM)?;
+            let mut programs = BTreeMap::new();
+            let mut trees = BTreeMap::new();
+            for tree in &self.trees {
+                let recipe = serde_json::to_vec(tree.world.operational())?;
+                let digest = match programs.entry(recipe) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        let program = tree.world.postgres_materialization_sql()
+                            .with_context(|| format!("rendering PostgreSQL realization of {}", tree.tree_id))?;
+                        let mut physical = Sha256::new();
+                        serde_json::to_writer(&mut physical, &program)?;
+                        entry.insert(format!("{:x}", physical.finalize()))
+                    }
+                };
+                // An offline replay also issues the dialect projection of the authored
+                // references and predicate mutants. Pin these alongside the seed program.
+                let mut references = Sha256::new();
+                serde_json::to_writer(&mut references, &tree.for_dialect(dialect)?.nodes)?;
+                trees.insert(&tree.tree_id, (digest.clone(), format!("{:x}", references.finalize())));
+            }
+            serde_json::to_writer(&mut hash, &trees)?;
+        }
+        Ok(format!("{:x}", hash.finalize()))
+    }
+
     pub(in crate::nursery_cmd::scenario_tree) fn published_document(&self) -> Result<Value> {
         let mut material = self.materialized_value()?;
         let identity = self.identity_of(&mut material)?;
@@ -290,6 +331,12 @@ impl ScenarioBankIdentity {
         bank: &NurseryScenarioBankJson,
     ) -> Result<()> {
         ensure!(self == &bank.content_identity()?, "report bank content SHA-256, partition or inventory does not match supplied scenario bank");
+        match &report.realization_sha256 {
+            Some(digest) => ensure!(*digest == bank.hash_realization(self, report.dialect)?,
+                "report physical realization differs from the supplied bank or dialect"),
+            None => ensure!(report.dialect == NurseryDialect::Sqlite,
+                "PostgreSQL report lacks a bank-bound physical realization"),
+        }
         if let Some(shape) = report.source_tree_shape {
             ensure!(shape == self.source_tree_shape(), "report source tree shape does not match bank inventory");
         }
@@ -350,6 +397,29 @@ impl ScenarioBankIdentity {
                 // Observed prompts/transcripts may differ from a canonical prompt after a
                 // run-time rewrite. The task and world are fixed by the bank.
                 let expected = &material.nodes[rec.node_id];
+                let clock = match report.dialect {
+                    NurseryDialect::Sqlite => None,
+                    NurseryDialect::Postgres => Some(RoomClock::for_turn(expected.node_id())?),
+                };
+                ensure!(rec.trigger_clock == clock,
+                    "tree {} node {} trigger clock differs from the bank-bound room", ep.tree_id, rec.node_id);
+                if report.dialect == NurseryDialect::Postgres && !report.self_check
+                    && rec.parent_node_id.is_none() && !rec.turns.is_empty() {
+                    ensure!(rec.kv_entry == Some(crate::nursery_cmd::scenario_tree::ParentKvEntry::Cold)
+                        && rec.sql_socket_span.is_some(), "live PostgreSQL root lacks its cold socket");
+                }
+                if let Some(span) = &rec.sql_socket_span {
+                    let socket = portia_sql_types::SqlSessionSocket {
+                        dialect: report.dialect.sql_dialect(),
+                        access: expected.session.access_mode,
+                        caller: report.channel,
+                    };
+                    ensure!(rec.parent_node_id.is_none()
+                        && matches!(span.kind, portia_runtime::EpisodeSpanKind::EnvironmentSocket { turn_index: 0, socket: observed } if observed == socket)
+                        && portia_sql_types::SqlSessionSocket::strip_system_envelope(&span.text) == Some((socket, "")),
+                        "report cold socket differs from the bank-bound room or dialect");
+                }
+
                 if let Some(surface) = report.prompt_surface {
                     let issued = match surface {
                         super::StoredPromptSurface::Canonical => bank.canonical_intents_by_tree.get(&ep.tree_id)

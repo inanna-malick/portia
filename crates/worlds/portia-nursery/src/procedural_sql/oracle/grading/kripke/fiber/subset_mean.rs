@@ -1,22 +1,13 @@
 //! Recover the actual inputs to an observed SUM/COUNT or AVG. The projection keeps
 //! the submitted joins, filters and CASE. Each nonzero summand needs a distinct,
 //! authentic member and its certified elapsed floor. Zero is sound for any member.
-use super::{integer, SqlScalar, ThresholdComparison, TypedRelation};
+use super::{integer, parsed, SqlDialectKind, SqlScalar, ThresholdComparison, TypedRelation};
 use sqlparser::ast::{
     BinaryOperator, DataType, DuplicateTreatment, Expr, FunctionArg, FunctionArgExpr, FunctionArguments,
-    GroupByExpr, Ident, ObjectName, Query, Select, SelectItem, SetExpr, Statement, TableFactor,
+    GroupByExpr, Ident, ObjectName, Select, SelectItem, SetExpr, TableFactor,
     Value,
 };
-use sqlparser::{dialect::SQLiteDialect, parser::Parser};
 use std::collections::{BTreeMap, BTreeSet};
-
-fn select_query(sql: &str) -> Option<Box<Query>> {
-    let mut statements = Parser::parse_sql(&SQLiteDialect {}, sql).ok()?;
-    match statements.pop()? {
-        Statement::Query(query) if statements.is_empty() => Some(query),
-        _ => None,
-    }
-}
 
 fn projection(item: &SelectItem) -> Option<&Expr> {
     match item {
@@ -82,8 +73,8 @@ fn aggregate_input(expr: &Expr, names: &[&str]) -> Option<Expr> {
 
 /// Historical elapsed-mean references divided two SQLite INTEGER aggregates.
 /// Replay their original population, summands and NULL handling with real division.
-pub(super) fn exact_reference(sql: &str) -> std::borrow::Cow<'_, str> {
-    let Some(mut query) = select_query(sql) else { return sql.into() };
+pub(super) fn exact_reference(sql: &str, dialect: SqlDialectKind) -> std::borrow::Cow<'_, str> {
+    let Some(mut query) = parsed(sql, dialect) else { return sql.into() };
     let SetExpr::Select(select) = query.body.as_mut() else { return sql.into() };
     let mut changed = false;
     for item in &mut select.projection {
@@ -95,7 +86,7 @@ pub(super) fn exact_reference(sql: &str) -> std::borrow::Cow<'_, str> {
             **left = Expr::Cast {
                 kind: sqlparser::ast::CastKind::Cast,
                 expr: left.clone(),
-                data_type: DataType::Real,
+                data_type: if dialect == SqlDialectKind::Postgres { DataType::DoublePrecision } else { DataType::Real },
                 format: None,
             };
             changed = true;
@@ -143,9 +134,9 @@ pub(super) struct AggregateInputs {
     comparison: Option<(ThresholdComparison, i64)>,
 }
 
-pub(super) fn inputs_sql(submitted: &str, support: &str, question: (ThresholdComparison, i64)) -> Option<AggregateInputs> {
-    let mut query = select_query(submitted)?;
-    let source = select_query(support)?;
+pub(super) fn inputs_sql(submitted: &str, support: &str, question: (ThresholdComparison, i64), dialect: SqlDialectKind) -> Option<AggregateInputs> {
+    let mut query = parsed(submitted, dialect)?;
+    let source = parsed(support, dialect)?;
     let (SetExpr::Select(candidate), SetExpr::Select(source)) =
         (query.body.as_mut(), source.body.as_ref())
     else {

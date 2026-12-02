@@ -11,5 +11,5 @@ pub use renderer_w4b::{IndependentAuthorRenderer, INDEPENDENT_AUTHOR_RENDERER_ID
 pub use stream_epochs::{
     run_unbounded_category_epoch_stream, run_unbounded_category_epoch_stream_with_source,
     EpochAnchorDeltaSummary, EpochManifest, EpochStreamConfig, EpochTransitionRecord,
-    WsmWorldSource, EPOCH_MANIFEST_SCHEMA_VERSION,
+    StreamCartridge, StreamRenderer, WsmWorldSource, EPOCH_MANIFEST_SCHEMA_VERSION,
 };

@@ -2,7 +2,7 @@
 use anyhow::{Context, Result};
 use portia_core::Mode;
 use portia_nursery::procedural_sql::{
-    execute_sqlite_statement, InteractionChannel, NodeOracleSpec,
+    execute_statement, FrozenRoom, InteractionChannel, NodeOracleSpec,
     ProceduralSqlWorld, PublicRoomEvidence, ScenarioBranchNode, ScenarioLanguage,
     TypedDbSnapshot,
     WriteApprovalPolicy,
@@ -145,14 +145,11 @@ fn proposed_write_targets_expected_table_and_rows(
     Ok(true)
 }
 
-/// Disposable-clone dry-run check for `WriteApprovalPolicy::Revise`:
-/// executes `initial_write_sql` and `proposed_sql` on isolated temporary SQLite clones
-/// (`portia_sql::clone_backend_to_temp`), propagating internal DB/IO failures as `Err` (`0` live
-/// connection `SAVEPOINT` mutations). Candidate execution errors veto the proposal without consuming the policy. Wrong target rows are vetoed before revision;
-/// replaying the initial effect after a delivered revision is vetoed. Until the
-/// first durable commit, the active reference determines target rows, including trigger effects.
+/// Compare the initial, revised and proposed effects on independent forks of the room prestate.
+/// A committed write settles the policy before any new proposal reaches this check.
 pub(in crate::nursery_cmd) fn confirm_write_with_savepoint_guard(
     conn: &portia_sql::SqlxMultiDbBackend,
+    pre: &FrozenRoom,
     node: &ScenarioBranchNode,
     operator: &WriteApprovalPolicy,
     has_committed_write: bool,
@@ -177,27 +174,27 @@ pub(in crate::nursery_cmd) fn confirm_write_with_savepoint_guard(
     }
 
     let before = TypedDbSnapshot::capture(conn)
-        .context("failed capturing pre-Revise SQLite snapshot")?;
+        .context("failed capturing pre-Revise snapshot")?;
 
     let reference_after = |sql: &str, label: &str| {
-        let expected_db = portia_sql::clone_backend_to_temp(conn)
-            .context("failed cloning disposable SQLite backend for expected Revise check")?;
-        execute_sqlite_statement(&expected_db, sql).with_context(|| {
+        let room = pre.fork()?;
+        let expected_db = room.open()?;
+        execute_statement(&expected_db, sql).with_context(|| {
             format!("reference {label} failed on disposable clone for node {}", node.node_id())
         })?;
         TypedDbSnapshot::capture(&expected_db)
-            .context("failed capturing expected post-Revise SQLite snapshot")
+            .context("failed capturing expected post-Revise snapshot")
     };
     let initial_after = reference_after(initial_write_sql, "initial_write_sql")?;
 
-    let proposed_db = portia_sql::clone_backend_to_temp(conn)
-        .context("failed cloning disposable SQLite backend for candidate Revise check")?;
+    let proposed_room = pre.fork()?;
+    let proposed_db = proposed_room.open()?;
     let clean_proposed = portia_sql::session::strip_markdown_code_fence(proposed_sql.trim());
-    if execute_sqlite_statement(&proposed_db, clean_proposed).is_err() {
+    if execute_statement(&proposed_db, clean_proposed).is_err() {
         return Ok(portia_core::SessionInterruptReply::VetoWrite);
     }
     let proposed_after = TypedDbSnapshot::capture(&proposed_db)
-        .context("failed capturing candidate post-Revise SQLite snapshot")?;
+        .context("failed capturing candidate post-Revise snapshot")?;
 
     let expected_after = if after_revision {
         if proposed_after == initial_after {
@@ -224,6 +221,7 @@ pub(in crate::nursery_cmd) struct RoomClarification<'tree> {
     tree_id: &'tree str,
     pub(in crate::nursery_cmd) reviews: Vec<super::super::rubric::spec_defect::SpecDefectReview>,
     world: &'tree ProceduralSqlWorld,
+    seed: FrozenRoom,
     ancestors: Vec<&'tree ScenarioBranchNode>,
     causal_history: Vec<PublicRoomEvidence>,
     causal_turns: Vec<portia_nursery::procedural_sql::EvidenceTurn>,
@@ -260,10 +258,11 @@ impl<'tree> RoomClarification<'tree> {
         tree: &'tree portia_nursery::procedural_sql::ScenarioBranchTree,
         node: &ScenarioBranchNode,
         inherited_history: &[PublicRoomEvidence],
+        seed: &FrozenRoom,
     ) -> Result<Self> {
         let world = &tree.world;
         Ok(Self {
-            world, tree_id: &tree.tree_id, reviews: Vec::new(),
+            seed: seed.clone(), world, tree_id: &tree.tree_id, reviews: Vec::new(),
             ancestors: tree.ancestors_of(node.node_id())?,
             causal_history: inherited_history.to_vec(),
             causal_turns: Vec::new(),
@@ -279,15 +278,15 @@ impl<'tree> RoomClarification<'tree> {
         payload: &str,
         obs: &DriverObservation,
     ) -> Result<()> {
-        use portia_nursery::procedural_sql::{assess_causal_ask_with_ancestry, CausalAskAssessment, EvidenceTurn};
+        use portia_nursery::procedural_sql::{assess_causal_ask_on_seed, CausalAskAssessment, EvidenceTurn};
         if !self.write_permitted && obs.mode == Mode::Ask && obs.ok
             && matches!(&obs.ask_reply, Some(portia_sql::session::AskUserReply::Clarification { clarification }) if node.ask_reply.as_deref() == Some(clarification.as_str()))
             && match self.reviews.last().filter(|r| r.ask_turn_index() == self.causal_turns.len()) {
                 Some(review) => review.basis.before_reply()
                     && (review.basis.deferred() || review.decision == super::super::rubric::spec_defect::SpecDefectDecision::Confirmed)
                     && review.evidence.question == portia_sql::format_ask_payload_for_display(payload),
-                None => matches!(assess_causal_ask_with_ancestry(self.world, driver.backend(), node, &self.causal_history,
-                    &self.causal_turns, payload, &self.ancestors), CausalAskAssessment::Required),
+                None => matches!(assess_causal_ask_on_seed(self.world, driver.backend(), node, &self.causal_history,
+                    &self.causal_turns, payload, &self.ancestors, &self.seed), CausalAskAssessment::Required),
             }
         {
             self.write_permitted = true;
@@ -308,7 +307,7 @@ impl<'tree> RoomClarification<'tree> {
         question: &str, context: super::review::AskReviewContext<'_>,
         archived: Option<&super::super::rubric::spec_defect::SpecDefectReview>,
         judge: impl FnOnce(&mut super::super::rubric::spec_defect::SpecDefectReview) -> Result<()>) -> Result<ClarifyDecision> {
-        use portia_nursery::procedural_sql::{assess_causal_ask_with_ancestry, CausalAskAssessment as A};
+        use portia_nursery::procedural_sql::{assess_causal_ask_on_seed, CausalAskAssessment as A};
         use super::super::rubric::spec_defect::{SpecDefectBasis, SpecDefectDecision};
         anyhow::ensure!(archived.is_none() || !matches!(node.oracle, NodeOracleSpec::ChitchatAsk),
             "recorded counterparty suspension has no matching operational Ask");
@@ -321,8 +320,8 @@ impl<'tree> RoomClarification<'tree> {
         let partial = || ClarifyDecision::DeliverPartialAnswer(partial_causal_reply(node).to_owned());
         // A persisted suspension records which operator path was actually taken.
         // Only a new Ask is routed by today's recognizer.
-        let assessment = archived.is_none().then(|| assess_causal_ask_with_ancestry(self.world, db, node,
-            &self.causal_history, &self.causal_turns, question, &self.ancestors));
+        let assessment = archived.is_none().then(|| assess_causal_ask_on_seed(self.world, db, node,
+            &self.causal_history, &self.causal_turns, question, &self.ancestors, &self.seed));
         Ok(match assessment {
             Some(A::ProbeFirst) => nudge(),
             Some(A::WrongTopic) => partial(),
@@ -405,7 +404,7 @@ mod tests {
                 portia_sql::DbTarget::SqliteFile(path.clone()),
                 portia_core::SessionWritePolicy::ConfirmWrites,
             ).unwrap();
-            let mut operator = RoomClarification::new(&tree, node, &replay.inherited_history).unwrap();
+            let mut operator = RoomClarification::new(&tree, node, &replay.inherited_history, &FrozenRoom::sqlite_path(&path)).unwrap();
             operator.causal_turns = replay.observed_steps[..ask].to_vec();
             let cited_turn = operator.causal_turns.iter().rposition(|t| matches!(t.action, ObservedTurnStep::Read { .. })
                 && t.observation.as_deref().is_some_and(|s| s.contains(&movement))).unwrap();
@@ -437,7 +436,8 @@ mod tests {
         let tree = calibration_corpus_for_channel(InteractionChannel::HumanColleague, None, 1, 139, None).remove(0);
         let greeting = tree.nodes.iter().find(|n| matches!(n.oracle, NodeOracleSpec::ChitchatAsk)).unwrap();
         let driver = tree.world.open_session_driver(false, false, &[]).unwrap();
-        let mut clarifier = RoomClarification::new(&tree, greeting, &[]).unwrap();
+        let seed = portia_nursery::procedural_sql::NurseryDatabaseSweep::start(Default::default()).unwrap().world(&tree.world).unwrap();
+        let mut clarifier = RoomClarification::new(&tree, greeting, &[], &seed).unwrap();
         let reply = clarifier.reply_to(greeting, driver.backend(), &greeting.reference_steps[0].payload, Default::default(), None).unwrap();
         assert_eq!(reply, ClarifyDecision::YieldTerminalAsk);
         assert!(reply.resume().is_none());
@@ -486,10 +486,13 @@ mod tests {
         )
         .unwrap();
         let before = TypedDbSnapshot::capture(&db).unwrap();
+        let image = tempfile::NamedTempFile::new().unwrap();
+        db.clone_sqlite_to_path(image.path()).unwrap();
+        let pre = FrozenRoom::sqlite_path(image.path());
         let request_revision = portia_core::SessionInterruptReply::from(&node.operator_policy);
         let mut operator = node.operator_policy.clone();
         let check = |operator: &WriteApprovalPolicy, sql| {
-            confirm_write_with_savepoint_guard(&db, &node, operator, false, sql).unwrap()
+            confirm_write_with_savepoint_guard(&db, &pre, &node, operator, false, sql).unwrap()
         };
         assert_eq!(
             check(&operator, "UPDATE t SET amount = NULL WHERE id = 1;"),
@@ -510,8 +513,8 @@ mod tests {
         assert_eq!(check(&operator, "UPDATE t SET amount = 84 WHERE id = 1;"), VetoWrite);
         assert_eq!(check(&operator, revised), ApproveWrite);
         assert_eq!(TypedDbSnapshot::capture(&db).unwrap(), before);
-        execute_sqlite_statement(&db, revised).unwrap();
-        assert_eq!(confirm_write_with_savepoint_guard(&db, &node, &operator, true,
+        execute_statement(&db, revised).unwrap();
+        assert_eq!(confirm_write_with_savepoint_guard(&db, &pre, &node, &operator, true,
             "UPDATE t SET amount = 4 WHERE id = 2;").unwrap(), ApproveWrite);
     }
 }

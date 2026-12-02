@@ -12,12 +12,12 @@ use super::harvester::{
     evidence::{world_fold, TeacherDecision}, execute_verified_driver_step, validate_calibration_payload,
     tape::{sql::BoundSource, HistoryObservations, ToolReceipt}, OnPolicyOracleHarvester,
 };
-use crate::nursery_cmd::scenario_tree::{rewrite_scenario_branch_tree, SharedRewriteTransport};
+use crate::nursery_cmd::scenario_tree::{build_calibration_scenario_bank_for_channel, SharedRewriteTransport};
 use anyhow::{bail, ensure, Context, Result};
 use portia_core::domain::BiasedScaleBand;
 use portia_core::{Mode, QwenTurnWireStyle};
 use portia_nursery::procedural_sql::{
-    calibration_corpus_for_channel, AbstainTrapKind,
+    AbstainTrapKind,
     EpistemicRuleTag, InteractionChannel, NodeOracleSpec,
     ReferenceTurnStep, ScenarioBranchNode, ScenarioBranchTree, StepDriverEffect, StepHarvestRole,
     CausalAskAssessment, EvidenceTurn, ObservedTurnStep, PublicRoomEvidence, WorldPartition,
@@ -195,6 +195,7 @@ pub(in crate::nursery_cmd) fn build_procedural_work_units(
     blind_schema: bool,
 ) -> Result<(Vec<ProceduralHarvestWorkUnit>, usize, usize)> {
     let trees: Vec<ScenarioBranchTree> = if let Some(bank_trees) = load_bank_trees {
+        ensure!(rewriter.is_none(), "loaded calibration trees require offline replay of their stored prompts");
         for t in bank_trees {
             ensure!(
                 t.world.partition() == WorldPartition::CalibrationTrain,
@@ -212,22 +213,9 @@ pub(in crate::nursery_cmd) fn build_procedural_work_units(
         }
         bank_trees.to_vec()
     } else {
-        ensure!((1..=super::MAX_ORACLE_TRAIN_EPISODES).contains(&episodes),
-            "--oracle-capture-out requires --episodes in 1..={} (got {episodes})", super::MAX_ORACLE_TRAIN_EPISODES);
-        let visibility = blind_schema
-            .then_some(portia_nursery::procedural_sql::SchemaVisibility::BlindDomainConcepts);
-        let base_trees =
-            calibration_corpus_for_channel(channel, scale_band, episodes, seed, visibility);
-        let mut out = Vec::with_capacity(base_trees.len());
-        for base_tree in base_trees {
-            let tree = if let Some(rw) = rewriter {
-                rewrite_scenario_branch_tree(&base_tree, None, rw, luna_concurrency)?.0
-            } else {
-                base_tree
-            };
-            out.push(tree);
-        }
-        out
+        build_calibration_scenario_bank_for_channel(
+            channel, scale_band, episodes, seed, rewriter, luna_concurrency, blind_schema,
+        )?.trees
     };
 
     let (fingerprints, train_episodes) = calibration_world_fingerprints(&trees)?;
@@ -482,7 +470,7 @@ pub(super) fn teacher_has_evidence(
             turns.push(EvidenceTurn::from_recorded(ObservedTurnStep::accepted(Mode::Abstain, payload), ""));
             let grade = evaluate_node_submission(world, target, NodeSubmission::TurnTrace {
                 steps: TraceSteps::Recorded(&turns), inherited_history: inherited,
-                pre_sqlite_path: None, post_sqlite_path: None,
+                pre_state: None, post_state: None,
             });
             Ok(grade.is_perfect())
         }
@@ -652,7 +640,7 @@ mod teacher_evidence_tests {
 
     #[test]
     fn repair_and_fk_training_labels_require_actual_witness_observations() {
-        let tree = calibration_corpus_for_channel(InteractionChannel::HumanColleague, None, 1, 317, None).remove(0);
+        let tree = portia_nursery::procedural_sql::calibration_corpus_for_channel(InteractionChannel::HumanColleague, None, 1, 317, None).remove(0);
         let mut covered = std::collections::BTreeSet::new();
         for node in &tree.nodes {
             let rule = match node.scenario.calibration_exercise {

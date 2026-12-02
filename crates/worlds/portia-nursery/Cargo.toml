@@ -12,6 +12,7 @@ portia-core.workspace = true
 portia-compiler.workspace = true
 portia-sql = { workspace = true, features = ["default"] }
 anyhow.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 futures.workspace = true
 hex.workspace = true
 thiserror.workspace = true
@@ -21,6 +22,7 @@ sha2.workspace = true
 recursion.workspace = true
 num-rational.workspace = true
 num-traits.workspace = true
+nix = { workspace = true, features = ["user"] }
 proptest.workspace = true
 tempfile.workspace = true
 sqlx.workspace = true

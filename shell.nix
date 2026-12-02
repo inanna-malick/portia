@@ -514,7 +514,7 @@ PY
       fi
       export PORTIA_MANAGED_BIN="$venv/bin"
       export PATH="$PORTIA_MANAGED_BIN:$EXO_TARGET_DIR/release:$EXO_TARGET_DIR/debug''${path_suffix%:}"
-      export PYTHONPATH="$PWD/scripts:''${PYTHONPATH:-}"
+      export PYTHONPATH="$PWD/scripts''${PYTHONPATH:+:$PYTHONPATH}"
     fi
 
     echo "[portia nix-shell] Ready (PORTIA_PYTHON=''${PORTIA_PYTHON:-python3})."

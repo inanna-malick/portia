@@ -1,5 +1,4 @@
-//! Retrieve physical result-column names from SQLite's own compiled query, including
-//! columns renamed by nested CTEs, joins and derived tables.
+//! Retrieve physical result-column names from the database's compiled query.
 use crate::{EngineError, LiveSqlxPool, SqlxMultiDbBackend};
 use libsqlite3_sys as sqlite;
 use std::ffi::{CStr, CString};
@@ -18,16 +17,37 @@ impl Drop for StmtGuard {
     }
 }
 
-/// Return the physical target-column origin at each output position of a SQLite read.
+/// Return the physical target-column origin at each output position of a read.
 pub fn projected_origins(
     db: &SqlxMultiDbBackend,
     sql: &str,
     table: &str,
 ) -> Result<Vec<Option<String>>, EngineError> {
-    let LiveSqlxPool::Sqlite(pool) = db.pool() else {
-        return Err(EngineError::Backend(
-            "SQLite projection metadata required".into(),
-        ));
+    let pool = match db.pool() {
+        LiveSqlxPool::Sqlite(pool) => pool,
+        LiveSqlxPool::Postgres(pool) => {
+            use sqlx::{postgres::types::Oid, Executor, Statement};
+            return db.block_on(async {
+                let mut conn = pool.acquire().await?;
+                let statement = conn.prepare(sql).await?;
+                let fields: Vec<(Oid, i16, String)> = sqlx::query_as(
+                    "SELECT c.oid, a.attnum, a.attname::text
+                     FROM pg_catalog.pg_class c
+                     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                     JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
+                     WHERE n.nspname = current_schema() AND c.relname::text = $1
+                       AND c.relkind IN ('r', 'p') AND a.attnum > 0 AND NOT a.attisdropped",
+                ).bind(table).fetch_all(&mut *conn).await?;
+                let names: std::collections::HashMap<_, _> = fields.into_iter()
+                    .map(|(oid, num, name)| ((oid, num), name)).collect();
+                Ok(statement.columns().iter().map(|column| {
+                    names.get(&(column.relation_id()?, column.relation_attribute_no()?)).cloned()
+                }).collect())
+            });
+        }
+        LiveSqlxPool::MySql(_) => return Err(EngineError::Backend(
+            "physical projection metadata unavailable for MySQL".into(),
+        )),
     };
     let sql = CString::new(sql).map_err(|e| EngineError::Backend(e.to_string()))?;
     db.runtime.block_on(async {

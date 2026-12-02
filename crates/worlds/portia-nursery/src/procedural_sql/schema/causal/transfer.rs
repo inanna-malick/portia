@@ -76,6 +76,21 @@ impl ExternalTransferFixture {
             Self::Sakila => (asset!("sakila", "schema.sql"), asset!("sakila", "rows.sql")),
         }
     }
+
+    /// Native declarations before loading the pinned rows and constraints to install afterwards.
+    pub(crate) fn postgres_ddl(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Chinook => (
+                asset!("chinook", "postgres_schema.sql"),
+                asset!("chinook", "postgres_after_seed.sql"),
+            ),
+            Self::Sakila => (
+                asset!("sakila", "postgres_schema.sql"),
+                asset!("sakila", "postgres_after_seed.sql"),
+            ),
+        }
+    }
+
     fn manifest(self) -> serde_json::Value {
         let text = match self {
             Self::Chinook => asset!("chinook", "manifest.json"),

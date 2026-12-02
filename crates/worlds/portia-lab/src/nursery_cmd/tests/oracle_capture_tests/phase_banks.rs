@@ -11,6 +11,58 @@ const LANES: usize = 4;
 const STEPS: usize = 5;
 const FAMILY: &str = "Qwen/Qwen3.5-0.8B";
 
+#[test]
+fn worker_sharing_allocates_the_requested_processes_and_private_kv_slots() -> Result<()> {
+    use crate::WorkerSharing::{ProcessPerJob, SharedVram};
+    let dir = tempfile::tempdir()?;
+    let metadata = dir.path().join("metadata.json");
+    let reply = metadata.to_string_lossy().replace('\'', "'\\''");
+    let command = format!(r#"while IFS= read -r request; do
+        case "$request" in
+            *runtime_metadata*) cat '{reply}' ;;
+            *) echo '{{"status":"unknown_op","op":"drop_kv_slot"}}' ;;
+        esac
+    done"#);
+    for (sharing, isolated_slots, processes) in [
+        (SharedVram, true, 1), (ProcessPerJob, true, LANES), (SharedVram, false, LANES),
+    ] {
+        let capabilities = if isolated_slots { vec!["isolated_kv_slots"] } else { vec![] };
+        let response = serde_json::json!({
+            "status": "runtime_metadata", "executable_ready": true, "available_banks": [],
+            "provenance": {"measured_hello": {
+                "canonical_model_family": FAMILY, "config_sha256": "a".repeat(64),
+                "tokenizer_sha256": "b".repeat(64), "compute_dtype": "bfloat16",
+                "rmsnorm_convention": "one_plus_offset", "rms_norm_eps": 1e-6,
+                "query_layout": "interleaved_output_gate", "tie_word_embeddings": true,
+                "hidden_size": 4, "intermediate_size": 8, "num_hidden_layers": 1,
+                "num_attention_heads": 1, "num_key_value_heads": 1, "head_dim": 4,
+                "vocab_size": 128, "capabilities": capabilities,
+            }},
+        });
+        std::fs::write(&metadata, format!("{response}\n"))?;
+        let command = command.clone();
+        let slots = crate::worker_pool::run_on_lab_runtime(crate::nursery_cmd::prewarm_qwen_slots(
+            LANES, sharing, None, move |_, _| {
+                let mut worker = StdioQwenWorkerClient::spawn_shell(&command)?;
+                worker.handshake_runtime_metadata(FAMILY)?;
+                Ok(worker)
+            },
+        ))?;
+        assert_eq!(slots.len(), LANES);
+        let mut pids = BTreeSet::new();
+        let mut identities = BTreeSet::new();
+        for (job, slot) in &slots {
+            let pid = slot.with_physical(|worker| worker.worker_pid());
+            pids.insert(pid);
+            let name = if processes == 1 { format!("nursery.{job}.default") } else { "default".to_owned() };
+            assert_eq!(slot.kv_slot(), name);
+            assert!(identities.insert((pid, name)));
+        }
+        assert_eq!(pids.len(), processes);
+    }
+    Ok(())
+}
+
 fn phase_bank(lane: usize, second: bool) -> CartridgeBank {
     if lane.is_multiple_of(2) ^ second {
         CartridgeBank::ThinkingStance
@@ -84,7 +136,7 @@ fn four_interleaved_jobs_reproduce_serial_steered_logits_and_cached_states() -> 
     let run = |jobs| -> Result<Vec<Vec<PrefillOutcome>>> {
         let command = command.clone();
         let mut slots = crate::worker_pool::run_on_lab_runtime(
-            crate::nursery_cmd::prewarm_qwen_slots(jobs, None, move |_, _| {
+            crate::nursery_cmd::prewarm_qwen_slots(jobs, crate::WorkerSharing::SharedVram, None, move |_, _| {
                 let mut worker = StdioQwenWorkerClient::spawn_shell(&command)?;
                 worker.handshake_runtime_metadata(FAMILY)?;
                 Ok(worker)

@@ -370,7 +370,7 @@ fn both_missing_contract_endpoints_are_attained_by_admissible_saturday_enrollmen
         let replay = replay_lineage_on_live_driver(&tree, n.node_id())?;
         let grade = evaluate_node_submission(&tree.world, n, NodeSubmission::TurnTrace {
             steps: TraceSteps::Recorded(&replay.observed_steps), inherited_history: &replay.inherited_history,
-            pre_sqlite_path: None, post_sqlite_path: None });
+            pre_state: None, post_state: None });
         ensure!(grade.is_perfect(), "historical credit node {}: {grade:?}", n.node_id());
     }
     Ok(())

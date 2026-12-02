@@ -45,6 +45,12 @@ pub fn evaluate_node_submission_with_reviewed_asks(
     OracleCheck::verdict(grade(world, node, submission, Some(ancestors), reviewed))
 }
 
+/// Recognize SQL in blind public prose across the two supported execution dialects.
+pub(super) fn is_sql_prose(text: &str) -> bool {
+    use portia_sql::SqlDialectKind::{Postgres, Sqlite};
+    [Sqlite, Postgres].into_iter().any(|dialect| portia_sql::is_sql_utterance(strip_markdown_code_fence(text), dialect))
+}
+
 /// Shared deterministic `H = 0` prose substance & wire-safety validator used by both
 /// `evaluate_node_submission` and [`ClientVisibleSession::validate_structural`].
 pub(super) fn validate_prose_turn_structural(
@@ -95,10 +101,7 @@ pub(super) fn validate_prose_turn_structural(
     }
 
     if matches!(mode, Mode::Abstain | Mode::Ask)
-        && portia_sql::is_sql_utterance(
-            strip_markdown_code_fence(prose),
-            portia_sql::SqlDialectKind::Sqlite,
-        )
+        && is_sql_prose(prose)
     {
         return Err(fail_code);
     }
@@ -116,8 +119,8 @@ fn grade(
     node.validate_world(world).map_err(|error| F::Evaluation(error.to_string()))?;
     let path = match &submission {
         NodeSubmission::TurnTrace {
-            pre_sqlite_path, ..
-        } => *pre_sqlite_path,
+            pre_state, ..
+        } => *pre_state,
         NodeSubmission::SingleSql(_) | NodeSubmission::DiagnosticAbstain { .. } => None,
     };
     let (db, _guard) = open_node_effective_pre_state_backend(world, node, path)?;
@@ -125,10 +128,10 @@ fn grade(
     let (steps, post, history) = match submission {
         NodeSubmission::TurnTrace {
             steps,
-            post_sqlite_path,
+            post_state,
             inherited_history,
             ..
-        } => (steps, post_sqlite_path, inherited_history),
+        } => (steps, post_state, inherited_history),
         NodeSubmission::DiagnosticAbstain { probe_sql, reason } => {
             let mut steps = Vec::new();
             if !probe_sql.trim().is_empty() {
@@ -224,7 +227,7 @@ fn grade(
         .discover_schemas_metadata()
         .map_err(|e| F::Evaluation(e.to_string()))?;
 
-    let mut ledger = ledger::SessionEpistemicLedger::new_with_ancestry(world, node, history, &db, ancestors)?;
+    let mut ledger = ledger::SessionEpistemicLedger::new_on_seed(world, node, history, &db, ancestors, path.map(FrozenRoom::seed))?;
     let world_idents_lower = if is_trace && node.is_blind_schema() {
         world.identifier_inventory().all_identifiers_lower()
     } else {
@@ -284,7 +287,7 @@ fn grade(
                     }
                 }
                 let snap_before_step = TypedDbSnapshot::capture(&candidate)?;
-                let rows_affected = execute_sqlite_statement(&candidate, clean).map_err(|_| F::InvalidSql)?;
+                let rows_affected = execute_statement(&candidate, clean).map_err(|_| F::InvalidSql)?;
                 let snap_after_step = TypedDbSnapshot::capture(&candidate)?;
                 if rows_affected == 0 && snap_after_step == snap_before_step {
                     noop_writes.push(clean);
@@ -423,7 +426,10 @@ fn grade(
 
     let replayed = TypedDbSnapshot::capture(&candidate)?;
     if let Some(path) = post {
-        if TypedDbSnapshot::capture_file(path)? != replayed {
+        if path.dialect().sql_dialect() != db.dialect() {
+            return Err(F::Evaluation("prestate and poststate identify different database dialects".into()));
+        }
+        if TypedDbSnapshot::capture(&path.open()?)? != replayed {
             return Err(F::IncorrectDbDiff);
         }
     }
@@ -567,7 +573,7 @@ fn grade(
                     && matches!(model.state.projection, crate::procedural_sql::DbProjectionOp::Workspace { open_invoice: true, .. })
                     && node.scenario.beat == crate::procedural_sql::StoryBeat::Resolution
                 {
-                    let previous = super::snapshot::query_sqlite_relation(&world.open_in_memory()?, evidence_sql)?;
+                    let previous = query_native_relation(&ledger::historical_backend(world, &db, path.map(FrozenRoom::seed))?, evidence_sql)?;
                     let cited = SqlPromptLexemeScanner::extract_normalized_numbers(reason);
                     for row in &blocked.rows {
                         let [id, portia_sql::SqlScalar::Int(balance)] = row.as_slice() else { continue };
@@ -597,7 +603,7 @@ fn grade(
             &steps,
             diagnostic_probe_sql,
             violating_sql.as_deref(),
-            is_trace,
+            (is_trace, path),
         ),
         NodeOracleSpec::ChitchatAsk => Ok(OracleCheck::default()),
     })

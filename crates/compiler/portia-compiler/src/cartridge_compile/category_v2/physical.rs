@@ -107,6 +107,7 @@ pub fn realize_bound_native_groups<D: Clone + crate::ir::lowered_plan::PlanDomai
     let physical_rules = prepared.circuit.capture_plan()?.candidates;
     let mut stance = BTreeSet::new();
     let mut staged_stance_axes = BTreeMap::new();
+    let mut stance_gate_rows = BTreeMap::new();
     let mut physical = BTreeSet::new();
     for &id in group_ids {
         let group = prepared.allocation.coalesced_groups.get(id).filter(|g| g.group_id==id).context("unknown allocated native group")?;
@@ -126,8 +127,9 @@ pub fn realize_bound_native_groups<D: Clone + crate::ir::lowered_plan::PlanDomai
                         if let Some(axis) = rows.measured_targets.get(name) {
                             staged_stance_axes.insert(name.clone(), axis.clone());
                         }
-                        super::stance_capture::precommitment::verify_source(files, options.fit_evidence.physical_histories.precommitment.get(name),
+                        let gates = super::stance_capture::precommitment::verify_source(files, options.fit_evidence.physical_histories.precommitment.get(name),
                             input.parent().unwrap_or(Path::new(".")), installed, &archive.histories, &rows)?;
+                        stance_gate_rows.insert(name.clone(), gates);
                     }
                     stance.insert(id);
                 }
@@ -149,7 +151,7 @@ pub fn realize_bound_native_groups<D: Clone + crate::ir::lowered_plan::PlanDomai
     let mut candidate = if stance.is_empty() {
         direct.take().context("missing physical realization")?
     } else {
-        let mut projected = super::stance_capture::realize_allocated_stances(input, &plan, options, &mut capture, prepared, &stance, &staged_stance_axes)?;
+        let mut projected = super::stance_capture::realize_allocated_stances(input, &plan, options, &mut capture, prepared, &stance, &staged_stance_axes, &stance_gate_rows)?;
         if let Some(direct) = direct {
             join_physical_stance(&mut projected, direct, prepared.stage_replay.is_some())?;
         }

@@ -334,11 +334,29 @@ pub struct CapturedPayloadBoundaryRow {
     pub captured_layers: LayerMap<CapturedLayerState>,
 }
 
+/// Origin of the completed thinking delimiter at the physical pre-router cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CalibrationThinkingClose {
+    TeacherForced,
+    ModelGenerated,
+    HarnessForced {
+        max_thinking_tokens: usize,
+        /// The checkpoint's native close ID acknowledged under the harness pen.
+        token_id: u32,
+        /// Zero-based position of that ID in the first collapsed span.
+        span_token_index: usize,
+    },
+}
+
 /// Exact framed thinking span consumed on a post-think worker before the mode decision.
 /// The open frame and closing delimiter stay with the body because a BPE token may cross
 /// a text boundary. The unframed inner text is available as `generated_plan_line`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CalibrationThinkingTrace {
+    /// Older captures lack a physical witness for the origin of the delimiter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close: Option<CalibrationThinkingClose>,
     /// Exact model emissions, excluding the separate stop-token instruction and any
     /// deterministic framing appended by the harness. Absent on teacher-forced turns.
     pub model_emission: Option<CalibrationThoughtEmission>,

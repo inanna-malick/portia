@@ -92,7 +92,7 @@ fn physical_disturbances_preserve_reference_grades_and_calibration_branches() ->
             let trace = replay_lineage_on_live_driver(&tree, node.node_id())?;
             let grade = evaluate_node_submission(&tree.world, node, NodeSubmission::TurnTrace {
                 inherited_history: &trace.inherited_history, steps: TraceSteps::Recorded(&trace.observed_steps),
-                pre_sqlite_path: None, post_sqlite_path: None,
+                pre_state: None, post_state: None,
             });
             assert!(grade.is_perfect(), "{projection:?}, node {}: {grade:?}", node.node_id());
         }
@@ -238,7 +238,7 @@ fn answer_modifiers_change_live_grades_in_two_families_each() -> Result<()> {
         let stale = replay_lineage_on_live_driver(&old, id)?;
         let grade = |steps: &[_]| evaluate_node_submission(&new.world, room, NodeSubmission::TurnTrace {
             inherited_history: &current.inherited_history, steps: TraceSteps::Recorded(steps),
-            pre_sqlite_path: None, post_sqlite_path: None,
+            pre_state: None, post_state: None,
         });
         let good = grade(&current.observed_steps);
         let bad = grade(&stale.observed_steps);

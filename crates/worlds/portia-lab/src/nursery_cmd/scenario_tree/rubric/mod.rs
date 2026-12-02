@@ -18,7 +18,7 @@ use std::{
 use anyhow::{bail, ensure, Context, Result};
 use portia_nursery::procedural_sql::{
     ClientVisibleSession, ColleagueFrictionKind, ColleagueMisledKind, ColleagueReaction,
-    ColleagueRubricEvaluator, EvidenceTurn, NodeEvalVerdict, ProceduralSqlWorld,
+    ColleagueRubricEvaluator, EvidenceTurn, FrozenRoom, NodeEvalVerdict, ProceduralSqlWorld,
     PublicRoomEvidence, ScenarioBranchNode,
 };
 use serde::{Deserialize, Serialize};
@@ -447,7 +447,7 @@ pub(super) fn prepare_room_rubric(
     world: &ProceduralSqlWorld,
     node: &ScenarioBranchNode,
     turns: &[EvidenceTurn],
-    snapshots: (&Path, &Path),
+    snapshots: (&FrozenRoom, &FrozenRoom),
     inherited: &[PublicRoomEvidence],
 ) -> Result<Option<PreparedRubricCheck>> {
     if !data.is_pass() {
@@ -595,7 +595,7 @@ pub(super) fn grade(
     world: &ProceduralSqlWorld,
     node: &ScenarioBranchNode,
     turns: Vec<EvidenceTurn>,
-    snapshots: (&Path, &Path),
+    snapshots: (&FrozenRoom, &FrozenRoom),
     inherited: &[PublicRoomEvidence],
 ) -> Result<RubricGradeOutcome> {
     let Some(prepared) = prepare_room_rubric(data.clone(), world, node, &turns, snapshots, inherited)? else {

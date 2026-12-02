@@ -36,7 +36,7 @@ impl QuantitativeSeed {
     }
 
     pub(super) fn draw(tape: &mut ChoiceTape) -> Result<Self, QuantitativeError> {
-        let domains = Domain::inventory(tape.root_id.partition)?;
+        let domains = Domain::inventory(tape.root_id.partition);
         if tape.root_id.domain != CategoryDomainKind::Reduction {
             return Err(QuantitativeError::Invalid("root must be a reduction"));
         }
@@ -66,7 +66,7 @@ impl QuantitativeSeed {
     }
 
     pub fn to_tape(&self) -> Result<ChoiceTape, QuantitativeError> {
-        let domain = Domain::inventory(self.root.partition)?
+        let domain = Domain::inventory(self.root.partition)
             .iter()
             .position(|d| *d == self.domain)
             .ok_or_else(|| QuantitativeError::DomainMismatch(self.root.clone()))?;

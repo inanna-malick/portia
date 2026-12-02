@@ -119,21 +119,21 @@ fn roundtrip_preserves_compound_groups_and_excludes_matrix_bytes() -> Result<()>
 }
 
 pub(super) fn execute_work_unit_into_shard(
-    tokenizer: &lark_bpe_proptest::TokenizerHarness,
+    setup: &super::HarvestGeometrySetup,
     worker: &mut dyn WorkerTransport,
     unit: &ProceduralHarvestWorkUnit,
-    aux_layer: Option<usize>,
-    resolved_layer: usize,
-    expected_hidden_dim: usize,
     max_plan_tokens: usize,
+    max_thinking_tokens: Option<usize>,
 ) -> Result<HarvesterShard> {
     let mut harvester = OnPolicyOracleHarvester::new_with_aux_layer(
-        tokenizer, worker,
-        aux_layer,
-        resolved_layer,
-        expected_hidden_dim,
+        &setup.tokenizer.harness, worker,
+        setup.aux_layer,
+        setup.resolved_layer,
+        setup.expected_hidden_dim,
         max_plan_tokens,
-    );
+    )
+    .with_wire_style(setup.wire_style)
+    .with_max_thinking_tokens(max_thinking_tokens);
     harvester.reset_world_prefix_cache()?;
     for &node_id in &unit.node_ids {
         harvest_single_procedural_node(&mut harvester, &unit.tree, node_id)?;
@@ -293,29 +293,24 @@ where
 
     let output = output_path.to_path_buf();
     let (setup, ordered_shards, mut replay_worker, checkpoints) = run_on_lab_runtime(async move {
-        let mut workers = prewarm_qwen_slots(worker_count, trace, spawn_worker_slot)
+        let mut workers = prewarm_qwen_slots(worker_count, cfg_snapshot.worker_sharing, trace, spawn_worker_slot)
             .await
             .context("parallel oracle capture worker pre-warm failed")?;
-        let setup = super::prepare_harvest_geometry(
+        let setup = Arc::new(super::prepare_harvest_geometry(
             workers.iter_mut().map(|(_, worker)| worker),
             &cfg_snapshot,
-        )?;
+        )?);
         let checkpoints = Arc::new(super::checkpoint::Checkpoints::open(
             &output, &setup, &cfg_snapshot, &capture_units,
             workers.iter_mut().map(|(slot, worker)| (*slot, worker)))?);
         let worker_checkpoints = Arc::clone(&checkpoints);
         let indexed_units: Vec<_> = capture_units.into_iter().enumerate().collect();
-        let (aux_l, layer, hidden_dim, max_plan) = (
-            setup.aux_layer,
-            setup.resolved_layer,
-            setup.expected_hidden_dim,
-            cfg_snapshot.max_plan_tokens,
-        );
-
-        let tokenizer = setup.tokenizer.harness.clone();
+        let capture_setup = Arc::clone(&setup);
+        let max_plan_tokens = cfg_snapshot.max_plan_tokens;
+        let max_thinking_tokens = cfg_snapshot.max_thinking_tokens;
         let (shards, mut returned) =
             run_with_prewarmed_workers(workers, indexed_units, move |worker, slot, (idx, unit)| {
-                worker_checkpoints.run(idx, slot, &unit, || execute_work_unit_into_shard(&tokenizer, worker, &unit, aux_l, layer, hidden_dim, max_plan))
+                worker_checkpoints.run(idx, slot, &unit, || execute_work_unit_into_shard(&capture_setup, worker, &unit, max_plan_tokens, max_thinking_tokens))
                     .with_context(|| format!("parallel oracle capture unit {idx} failed"))
             })
             .await?;
@@ -337,7 +332,8 @@ where
         setup.expected_hidden_dim,
         config.max_plan_tokens,
     )
-    .with_wire_style(setup.wire_style);
+    .with_wire_style(setup.wire_style)
+    .with_max_thinking_tokens(config.max_thinking_tokens);
     combined.worker = replay_worker.as_mut().map(|worker| worker as &mut dyn WorkerTransport);
     merge_shards_in_canonical_order(&mut combined, ordered_shards);
     let result = super::finalize_oracle_capture_harvest(

@@ -1,28 +1,22 @@
 //! Factor one grouped parent/child/status singleton into the observations that establish it.
 use super::{
     aggregate_receipts, expression, join::base_table, observed_query, observed_relation,
-    physically_equal, query, select, sqlite_pool, validate_mutant, Reads,
+    catalog_key, physically_equal, query, query_complete_receipt, select, validate_mutant, writable_sqlite_copy, FiberTransaction, Reads,
 };
-use crate::procedural_sql::{query_sqlite_relation, CausalTurn};
+use crate::procedural_sql::CausalTurn;
 use anyhow::Result;
-use portia_sql::{schema::TableSchema, SqlxMultiDbBackend};
+use portia_sql::{schema::TableSchema, SqlDialectKind, SqlxMultiDbBackend};
 use sqlparser::ast::{
-    BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr,
+    BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident,
     JoinConstraint, JoinOperator, Query, Value,
 };
-use sqlx::Connection;
 
-fn field<'a>(expr: &'a Expr, qualifier: &str) -> Option<&'a str> {
-    let Expr::CompoundIdentifier(parts) = expr else {
-        return None;
-    };
-    match parts.as_slice() {
-        [table, col] if table.value.eq_ignore_ascii_case(qualifier) => Some(&col.value),
-        _ => None,
-    }
+fn field(expr: &Expr, qualifier: &Ident, dialect: SqlDialectKind) -> Option<String> {
+    let Expr::CompoundIdentifier(_) = expr else { return None };
+    super::join::column(expr, qualifier, dialect)
 }
 
-fn selector<'a>(predicate: &'a Expr, qualifier: &str) -> Option<&'a Expr> {
+fn selector<'a>(predicate: &'a Expr, qualifier: &Ident, dialect: SqlDialectKind) -> Option<&'a Expr> {
     let Expr::BinaryOp {
         left,
         op: BinaryOperator::Eq,
@@ -31,7 +25,7 @@ fn selector<'a>(predicate: &'a Expr, qualifier: &str) -> Option<&'a Expr> {
     else {
         return None;
     };
-    (field(left, qualifier).is_some()
+    (field(left, qualifier, dialect).is_some()
         && matches!(
             right.as_ref(),
             Expr::Value(Value::SingleQuotedString(_) | Value::Number(_, _))
@@ -54,9 +48,10 @@ struct Components {
 
 fn counts_non_null_child(
     expr: &Expr,
-    alias: &str,
+    alias: &Ident,
     table: &str,
     schemas: &[TableSchema],
+    dialect: SqlDialectKind,
 ) -> Option<()> {
     let Expr::Function(f) = expr else {
         return None;
@@ -75,12 +70,12 @@ fn counts_non_null_child(
     let [FunctionArg::Unnamed(FunctionArgExpr::Expr(counted))] = list.args.as_slice() else {
         return None;
     };
-    let counted = field(counted, alias)?;
+    let counted = field(counted, alias, dialect)?;
     if !schemas.iter().any(|t| {
-        t.table_name.eq_ignore_ascii_case(table)
+        catalog_key(&t.table_name, dialect) == table
             && t.columns
                 .iter()
-                .any(|c| c.name.eq_ignore_ascii_case(counted) && c.constraint.is_not_null())
+                .any(|c| catalog_key(&c.name, dialect) == counted && c.constraint.is_not_null())
     }) {
         return None;
     }
@@ -88,7 +83,7 @@ fn counts_non_null_child(
 }
 
 impl Components {
-    fn from_query(reference: &Query, schemas: &[TableSchema]) -> Option<Self> {
+    fn from_query(reference: &Query, schemas: &[TableSchema], dialect: SqlDialectKind) -> Option<Self> {
         let s = select(reference)?;
         let GroupByExpr::Expressions(groups, _) = &s.group_by else {
             return None;
@@ -116,12 +111,12 @@ impl Components {
         else {
             return None;
         };
-        let (parent_table, parent_alias) = base_table(&from.relation)?;
-        let (status_table, status_alias) = base_table(&status.relation)?;
-        let (child_table, child_alias) = base_table(&child.relation)?;
-        if parent_table.eq_ignore_ascii_case(status_table)
-            || parent_table.eq_ignore_ascii_case(child_table)
-            || child_table.eq_ignore_ascii_case(status_table)
+        let (parent_table, parent_alias) = base_table(&from.relation, dialect)?;
+        let (status_table, status_alias) = base_table(&status.relation, dialect)?;
+        let (child_table, child_alias) = base_table(&child.relation, dialect)?;
+        if parent_table == status_table
+            || parent_table == child_table
+            || child_table == status_table
         {
             return None;
         }
@@ -135,20 +130,20 @@ impl Components {
         };
         let (parent_pred, status_pred) =
             [(left, right), (right, left)].into_iter().find(|(p, q)| {
-                selector(p, &parent_alias.name.value).is_some()
-                    && selector(q, &status_alias.name.value).is_some()
+                selector(p, &parent_alias.name, dialect).is_some()
+                    && selector(q, &status_alias.name, dialect).is_some()
             })?;
-        let status_field = selector(status_pred, &status_alias.name.value)?;
+        let status_field = selector(status_pred, &status_alias.name, dialect)?;
         let mut parent_fields = Vec::new();
         let mut status_fields = vec![status_field.to_string()];
         let mut counted = false;
         let mut fields = Vec::new();
         for item in &s.projection {
             let expr = expression(item)?;
-            if field(expr, &parent_alias.name.value).is_some() && groups.contains(expr) {
+            if field(expr, &parent_alias.name, dialect).is_some() && groups.contains(expr) {
                 fields.push(Field::Parent(parent_fields.len()));
                 parent_fields.push(expr.to_string());
-            } else if field(expr, &status_alias.name.value).is_some() && groups.contains(expr) {
+            } else if field(expr, &status_alias.name, dialect).is_some() && groups.contains(expr) {
                 let value = expr.to_string();
                 let index = status_fields
                     .iter()
@@ -159,7 +154,7 @@ impl Components {
                 }
                 fields.push(Field::Status(index));
             } else {
-                counts_non_null_child(expr, &child_alias.name.value, child_table, schemas)?;
+                counts_non_null_child(expr, &child_alias.name, &child_table, schemas, dialect)?;
                 counted = true;
                 fields.push(Field::Count);
             }
@@ -199,7 +194,7 @@ pub(super) fn observed(
         return Ok(false);
     }
     let schemas = db.discover_schemas_metadata()?;
-    let Some(parts) = Components::from_query(reference, &schemas) else {
+    let Some(parts) = Components::from_query(reference, &schemas, db.dialect()) else {
         return Ok(false);
     };
     // A correlated JOIN involving the removed side has no independent operand.
@@ -214,11 +209,11 @@ pub(super) fn observed(
         .copied()
         .filter(|(sql, page)| {
             !page.rows_truncated
-                && query_sqlite_relation(db, sql)
+                && query_complete_receipt(db, sql)
                     .is_ok_and(|actual| physically_equal(&actual, &page.relation, false))
         })
         .collect();
-    let counts = aggregate_receipts(&current, &["COUNT"]);
+    let counts = aggregate_receipts(&current, &["COUNT"], db.dialect());
     let counts: Vec<_> = counts.iter().map(|(s, p)| (s.as_str(), p)).collect();
     if counts.is_empty()
         || !observed_query(db, turn, &counts, &parts.count, None)?
@@ -227,16 +222,16 @@ pub(super) fn observed(
     {
         return Ok(false);
     }
-    let clone = db.clone_sqlite_isolated()?;
-    let pool = sqlite_pool(&clone)?;
+    let copy = writable_sqlite_copy(db)?;
+    let db = copy.as_ref().unwrap_or(db);
     let sql = reference.to_string();
-    clone.block_on(async {
-        let mut tx = pool.begin().await?;
+    db.block_on(async {
+        let mut tx = FiberTransaction::open(db).await?;
         for mutation in std::iter::once(None).chain(turn.mutants.iter().map(Some)) {
             let mut sp = tx.begin().await?;
             if let Some(m) = mutation {
-                validate_mutant(&m.sql)?;
-                sqlx::raw_sql(&m.sql).execute(&mut *sp).await?;
+                validate_mutant(&m.sql, db.dialect())?;
+                sp.execute(&m.sql).await?;
             }
             let target = query(&mut sp, &sql).await?;
             let parent = query(&mut sp, &parts.parent).await?;

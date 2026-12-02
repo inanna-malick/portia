@@ -11,8 +11,9 @@ pub const CATEGORY_TAPE_SCHEMA_VERSION: u32 = 2;
 pub const CATEGORY_GENERATOR_VERSION: u32 = 1;
 
 /// Three-way split firewall isolating circuit fitting (`CalibrationFit`), internal model
-/// selection / diagnostics (`InternalDev`), and independent-author / fresh evaluation
-/// (`InternalFresh`).
+/// selection / diagnostics (`InternalDev`), and frozen evaluation (`InternalFresh`).
+/// Category streams use their independent-author renderer on Fresh. Quantitative
+/// streams hold out the domain vocabulary and conversion factors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CategoryPartition {

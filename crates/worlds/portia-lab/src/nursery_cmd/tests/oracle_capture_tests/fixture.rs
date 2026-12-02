@@ -8,7 +8,7 @@ use half::bf16;
 use portia_core::Mode;
 use portia_nursery::procedural_sql::{
     calibration_corpus_for_channel, replay_lineage_on_live_driver, InteractionChannel,
-    StepHarvestRole,
+    ScenarioBranchNode, ScenarioBranchTree, StepHarvestRole,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -189,47 +189,54 @@ pub(in crate::nursery_cmd::tests) fn write_procedural_oracle_mock_worker_cmd_for
     max_episodes: usize,
     seed: u64,
 ) -> String {
-    std::fs::create_dir_all(dir).expect("create mock worker dir");
     let trees = calibration_corpus_for_channel(channel, None, max_episodes, seed, None);
+    let rooms = trees.iter().flat_map(|tree| tree.nodes.iter().map(move |node| (tree, node)));
+    write_procedural_oracle_worker_for_rooms(dir, checkpoint, rooms)
+}
+
+pub(in crate::nursery_cmd) fn write_procedural_oracle_worker_for_rooms<'a>(
+    dir: &Path,
+    checkpoint: &Path,
+    rooms: impl IntoIterator<Item = (&'a ScenarioBranchTree, &'a ScenarioBranchNode)>,
+) -> String {
+    std::fs::create_dir_all(dir).expect("create mock worker dir");
     let mut route_map: BTreeMap<String, (std::collections::BTreeSet<usize>, usize)> = BTreeMap::new();
     let mut payloads = std::collections::BTreeSet::new();
 
-    for tree in &trees {
-        for node in &tree.nodes {
-            let receipt = replay_lineage_on_live_driver(tree, node.node_id())
-                .expect("procedural calibration lineage must replay");
-            let harvested_payloads: Vec<(EpistemicRuleTag, &str)> = node
-                .reference_steps
+    for (tree, node) in rooms {
+        let receipt = replay_lineage_on_live_driver(tree, node.node_id())
+            .expect("procedural calibration lineage must replay");
+        let harvested_payloads: Vec<(EpistemicRuleTag, &str)> = node
+            .reference_steps
+            .iter()
+            .filter_map(|s| match s.harvest_role {
+                StepHarvestRole::Harvest(rule) => Some((rule, s.payload.as_str())),
+                _ => None,
+            })
+            .collect();
+        let tail_start = receipt.harvested_prefixes.len() - harvested_payloads.len();
+        for ((rule_a, prefix_wire, _), (rule_b, payload)) in receipt.harvested_prefixes[tail_start..]
+            .iter()
+            .zip(harvested_payloads)
+        {
+            assert_eq!(rule_a, &rule_b);
+            payloads.insert((rule_b.expected_mode::<Mode>().as_str(), payload.trim_end_matches('\n').to_owned()));
+            let rule_idx = EpistemicRuleTag::ALL
                 .iter()
-                .filter_map(|s| match s.harvest_role {
-                    StepHarvestRole::Harvest(rule) => Some((rule, s.payload.as_str())),
-                    _ => None,
-                })
-                .collect();
-            let tail_start = receipt.harvested_prefixes.len() - harvested_payloads.len();
-            for ((rule_a, prefix_wire, _), (rule_b, payload)) in receipt.harvested_prefixes[tail_start..]
-                .iter()
-                .zip(harvested_payloads)
-            {
-                assert_eq!(rule_a, &rule_b);
-                payloads.insert((rule_b.expected_mode::<Mode>().as_str(), payload.trim_end_matches('\n').to_owned()));
-                let rule_idx = EpistemicRuleTag::ALL
-                    .iter()
-                    .position(|r| r == rule_a)
-                    .expect("known rule");
-                let verb_dim = if rule_a.expected_mode::<Mode>() == Mode::Write {
-                    classify_dml_verb_dim(payload)
-                } else {
-                    76
-                };
-                let key = normalize_plan_lines_in_wire(prefix_wire);
-                // Identical prefixes yield identical model activations, even when
-                // the oracle takes different admissible actions on each replay.
-                let (rules, write_dim) = route_map.entry(key).or_insert_with(|| (Default::default(), verb_dim));
-                rules.insert(rule_idx);
-                if rule_a.expected_mode::<Mode>() == Mode::Write {
-                    *write_dim = verb_dim;
-                }
+                .position(|r| r == rule_a)
+                .expect("known rule");
+            let verb_dim = if rule_a.expected_mode::<Mode>() == Mode::Write {
+                classify_dml_verb_dim(payload)
+            } else {
+                76
+            };
+            let key = normalize_plan_lines_in_wire(prefix_wire);
+            // Identical prefixes yield identical model activations, even when
+            // the oracle takes different admissible actions on each replay.
+            let (rules, write_dim) = route_map.entry(key).or_insert_with(|| (Default::default(), verb_dim));
+            rules.insert(rule_idx);
+            if rule_a.expected_mode::<Mode>() == Mode::Write {
+                *write_dim = verb_dim;
             }
         }
     }
@@ -269,7 +276,7 @@ fn write_worker_command(
     ]);
     std::fs::write(&map_path, serde_json::to_vec(&(route_map, payloads, header_pieces, tokenizer, artifact)).unwrap()).unwrap();
     std::fs::write(&py_path, PROCEDURAL_MOCK_WORKER_PY).unwrap();
-    format!("python3 {:?} {:?}", py_path, map_path)
+    format!("PYTHONPATH={dir:?} PORTIA_SCRIPTS_DIR={dir:?} python3 {py_path:?} {map_path:?}")
 }
 
 const PROCEDURAL_MOCK_WORKER_PY: &str = r####"import codecs, hashlib, json, sys

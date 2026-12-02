@@ -3,6 +3,26 @@ use super::*;
 use crate::ir::{regalloc::RegisterAllocationPlan, Circuit};
 
 impl FitEvidence {
+    /// Associate a verified omission with its whole physical receiver group. This also
+    /// applies to direct fits whose activation rows have no online replay tapes.
+    pub(super) fn sql_readout_omissions(
+        &self,
+        allocation: &RegisterAllocationPlan,
+    ) -> Result<BTreeMap<usize, FitOmission>> {
+        let mut omitted = BTreeMap::new();
+        for wire in &allocation.allocated_wires {
+            if let Some(reason) = self.measured_sql_readout(wire)?.and_then(MeasuredSqlReadout::omission) {
+                // Coalesced leaves share one physical omission. Retain the missing
+                // competitor diagnosis even when a sibling also has a zero axis.
+                let group_reason = omitted.entry(wire.coalesce_group_id).or_insert(reason);
+                if reason == FitOmission::NoFitCompetitor {
+                    *group_reason = reason;
+                }
+            }
+        }
+        Ok(omitted)
+    }
+
     pub fn uninhabited_groups(
         &self,
         program: &FitProgram,
@@ -13,27 +33,33 @@ impl FitEvidence {
     ) -> Result<BTreeMap<usize, FitOmission>> {
         let required_inventory=program.required_inventory(allocation);
         let sensors = super::super::operations::semantic::sensors::SensorPairs::resolve(program, self, allocation)?;
-        let mut unavailable = BTreeMap::new();
+        let mut unavailable = self.sql_readout_omissions(allocation)?;
         let producers = super::selection::physical_producers(allocation, program)?;
         ensure!(selection.is_empty() || mode == CompilationMode::WindTunnelRapid, "operator stage selection is Rapid-only");
         // A requested real operand conflict is decidable before touching measurement files.
-        if !selection.enable.is_empty() {
-            selection.retained(allocation, &producers, &BTreeMap::new())?;
+        if !selection.is_empty() {
+            let excluded = if selection.enable.is_empty() {
+                FitSelection::ids(&selection.disable, allocation)?
+            } else {
+                let requested = selection.retained(allocation, &producers, &BTreeMap::new())?;
+                (0..producers.len()).filter(|id| !requested.contains(id)).collect()
+            };
+            for (group, reason) in &mut unavailable {
+                if excluded.contains(group) && *reason == FitOmission::NoFitCompetitor {
+                    *reason = FitOmission::OperatorDisabled;
+                }
+            }
         }
         let mut measured = BTreeSet::new();
 
         for wire in &allocation.allocated_wires {
             if sensors.uninhabited(&wire.label, &self.physical_histories.tapes) {
-                unavailable.insert(wire.coalesce_group_id, FitOmission::MissingMeasurements);
-            }
-            if self.measured_sql_readout(wire)?.is_some_and(|r| r.direction.is_none())
-            {
-                unavailable.insert(wire.coalesce_group_id, FitOmission::DegenerateReadout);
+                unavailable.entry(wire.coalesce_group_id).or_insert(FitOmission::MissingMeasurements);
             }
             if matches!(wire.wire.organ(),crate::ir::Organ::MarginAssist{..}) {
                 let readout=self.measured_sql_readout(wire)?;
                 let registered=self.physical_histories.native_cursors.contains_key(&wire.label) || readout.is_some() || self.receiver_rails.contains_key(&wire.label);
-                if registered && (!self.receiver_rails.contains_key(&wire.label) || !readout.is_some_and(|r|r.contrast.is_some() && r.direction.is_some())) {
+                if registered && (!self.receiver_rails.contains_key(&wire.label) || readout.is_none_or(|r| r.contrast().is_none())) {
                     unavailable.entry(wire.coalesce_group_id).or_insert(FitOmission::MissingMeasurements);
                 }
             }
@@ -143,6 +169,12 @@ impl FitEvidence {
             mode == CompilationMode::WindTunnelRapid || unavailable.is_empty(),
             "sealed compilation is missing registered inputs for physical groups {unavailable:?}"
         );
+        if !unavailable.is_empty() && unavailable.len() == allocation.coalesced_groups.len() {
+            let omissions: BTreeMap<_, _> = allocation.allocated_wires.iter()
+                .map(|wire| (&wire.label, unavailable[&wire.coalesce_group_id]))
+                .collect();
+            bail!("no valid retained physical receivers: {omissions:?}");
+        }
         Ok(unavailable)
     }
 }

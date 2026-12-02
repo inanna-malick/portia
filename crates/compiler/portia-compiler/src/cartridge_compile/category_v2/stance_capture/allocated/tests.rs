@@ -481,7 +481,7 @@ fn mixed_stance(routed: bool) -> anyhow::Result<()> {
         .dev_neg_max_gate_bf16
         .is_some_and(|gate| gate < -8.5));
     assert_eq!(realized.dev_neg_exact_zero_fraction, Some(1.));
-    assert_eq!(realized.annotations["dev_neg_rows_checked"], 2);
+    assert_eq!(realized.annotations["dev_neg_rows_checked"], if routed { 10 } else { 2 });
     assert_eq!(
         realized.scaffold_guard_outcomes[&stance_key],
         [StanceDomain::Math, StanceDomain::Sql]

@@ -12,7 +12,7 @@ mod tensor_vm_and_custody;
 mod tests;
 
 use crate::category::{
-    run_unbounded_category_epoch_stream_with_source, EpochStreamConfig, WsmWorldSource,
+    run_unbounded_category_epoch_stream_with_source, EpochStreamConfig, StreamCartridge, StreamRenderer, WsmWorldSource,
 };
 use crate::write_json_atomic_persist;
 use crate::wsm_cmd::bf16_gate::{
@@ -56,6 +56,9 @@ pub enum WsmSubcommand {
         model: String,
         #[arg(long)]
         model_family: Option<String>,
+        /// Mount one immutable candidate for the entire stream, including a frozen holdout.
+        #[arg(long, conflicts_with = "watch_cartridge")]
+        cartridge: Option<PathBuf>,
         #[arg(long)]
         watch_cartridge: Option<PathBuf>,
         #[arg(long)]
@@ -358,6 +361,7 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
             seed,
             model,
             model_family,
+            cartridge,
             watch_cartridge,
             max_items,
             independent_renderer,
@@ -369,14 +373,20 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
             tensor_vm_bundle_dir,
         } => {
             let parsed_partition = parse_wsm_stream_partition(&partition)?;
+            let cartridge = match (cartridge, watch_cartridge) {
+                (None, None) => StreamCartridge::Stock,
+                (Some(path), None) => StreamCartridge::Pinned(path),
+                (None, Some(path)) => StreamCartridge::Watch(path),
+                (Some(_), Some(_)) => bail!("--cartridge and --watch-cartridge are mutually exclusive"),
+            };
             if parsed_partition == CategoryPartition::InternalFresh {
                 ensure!(
-                    watch_cartridge.is_none(),
+                    !matches!(cartridge, StreamCartridge::Watch(_)),
                     "--watch-cartridge multi-epoch hot-reload is forbidden on --partition fresh (InternalFresh is a frozen single-epoch holdout)"
                 );
             }
             let effective_independent_renderer =
-                independent_renderer || parsed_partition == CategoryPartition::InternalFresh;
+                independent_renderer || (world_source == WsmWorldSource::Category && parsed_partition == CategoryPartition::InternalFresh);
             let effective_max_anchor_replays =
                 if parsed_partition == CategoryPartition::InternalFresh {
                     0
@@ -400,16 +410,17 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
                 domain: None,
                 use_independent_renderer: effective_independent_renderer,
                 max_items,
-                watch_cartridge: watch_cartridge.clone(),
+                cartridge,
                 max_anchor_replays_per_epoch: effective_max_anchor_replays,
             };
             world_source.validate_stream(&config)?;
+            let renderer = StreamRenderer::for_stream(world_source, &config);
             let mut executor = LiveQwenEpochExecutor::spawn_with_family(
                 &model,
                 model_family.as_deref(),
-                watch_cartridge.as_deref(),
+                config.cartridge.initial_path(),
                 parsed_partition,
-                effective_independent_renderer,
+                renderer,
                 explicit_bank,
                 register_mux,
                 register_mux_sha256,

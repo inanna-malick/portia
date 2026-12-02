@@ -19,6 +19,7 @@ use sqlparser::tokenizer::Token;
 
 use crate::engine::SqlWriteOp;
 
+pub use execution::executor::query_postgres_readonly_in_transaction;
 pub use execution::sqlite_read::query_sqlite_readonly_in_transaction;
 
 pub(crate) mod connection;

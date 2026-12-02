@@ -8,6 +8,8 @@ use portia_sql::{DbTarget, SqlxMultiDbBackend};
 
 pub(crate) mod causal;
 mod physical;
+mod rooms;
+pub use rooms::{FrozenRoom, NurseryDatabaseSweep, NurseryDialect, RoomClock, RoomDatabase};
 
 pub use causal::{CausalWorldState, OperationalDisturbances, OperationalAnswerModifier, DbProjectionOp, DispatchFrontier, ReceiptEvidence, RemittanceAllocation, StatementRecipientStorage};
 pub(crate) use physical::with_sqlite;

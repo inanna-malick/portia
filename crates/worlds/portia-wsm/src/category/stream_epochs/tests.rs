@@ -70,6 +70,10 @@ struct MockSwapExecutor {
 }
 
 impl LiveTwinEpochExecutor for MockSwapExecutor {
+    fn mounted_cartridge_sha256(&self) -> Option<&str> {
+        self.mounted_snapshots.last().map(|(_, sha)| sha.as_str())
+    }
+
     fn model_family_id(&self) -> &str {
         "qwen3-0.6b-mock"
     }
@@ -156,7 +160,7 @@ fn twelve_consecutive_pairs_cover_all_twelve_recipes_and_cache_single_pass() {
         domain: None,
         use_independent_renderer: true,
         max_items: Some(12),
-        watch_cartridge: None,
+        cartridge: StreamCartridge::Stock,
         max_anchor_replays_per_epoch: 4,
     };
     let mut cache = TwinPairStreamCache::new();
@@ -247,7 +251,7 @@ fn epoch_stream_handles_resume_post_replay_flip_censored_counts_and_failure_toke
             domain: Some(CategoryDomainKind::Discourse),
             use_independent_renderer: false,
             max_items: Some(2),
-            watch_cartridge: None,
+            cartridge: StreamCartridge::Stock,
             max_anchor_replays_per_epoch: 4,
         },
         &mut stock_exec,
@@ -264,7 +268,7 @@ fn epoch_stream_handles_resume_post_replay_flip_censored_counts_and_failure_toke
             domain: Some(CategoryDomainKind::Discourse),
             use_independent_renderer: false,
             max_items: Some(2),
-            watch_cartridge: None,
+            cartridge: StreamCartridge::Stock,
             max_anchor_replays_per_epoch: 4,
         },
         &mut stock_exec,
@@ -312,7 +316,7 @@ fn epoch_stream_handles_resume_post_replay_flip_censored_counts_and_failure_toke
             domain: None,
             use_independent_renderer: true,
             max_items: Some(6),
-            watch_cartridge: Some(watched_path.clone()),
+            cartridge: StreamCartridge::Watch(watched_path.clone()),
             max_anchor_replays_per_epoch: 4,
         },
         &mut watch_exec,
@@ -379,7 +383,7 @@ fn epoch_stream_handles_resume_post_replay_flip_censored_counts_and_failure_toke
             domain: None,
             use_independent_renderer: true,
             max_items: Some(1),
-            watch_cartridge: fail_exec.watch_path.clone(),
+            cartridge: StreamCartridge::Watch(fail_exec.watch_path.clone().unwrap()),
             max_anchor_replays_per_epoch: 4,
         },
         &mut fail_exec,
@@ -406,7 +410,7 @@ fn wsm_astra_a14_internal_fresh_enforces_independent_renderer_blocks_watch_resum
         domain: None,
         use_independent_renderer: false,
         max_items: Some(1),
-        watch_cartridge: None,
+        cartridge: StreamCartridge::Stock,
         max_anchor_replays_per_epoch: 16,
     })
     .err()
@@ -426,7 +430,7 @@ fn wsm_astra_a14_internal_fresh_enforces_independent_renderer_blocks_watch_resum
         domain: None,
         use_independent_renderer: true,
         max_items: Some(1),
-        watch_cartridge: Some(watched),
+        cartridge: StreamCartridge::Watch(watched),
         max_anchor_replays_per_epoch: 16,
     })
     .err()
@@ -447,7 +451,7 @@ fn wsm_astra_a14_internal_fresh_enforces_independent_renderer_blocks_watch_resum
         domain: Some(CategoryDomainKind::Discourse),
         use_independent_renderer: true,
         max_items: Some(2),
-        watch_cartridge: None,
+        cartridge: StreamCartridge::Stock,
         max_anchor_replays_per_epoch: 16,
     };
     assert_eq!(fresh_cfg.effective_max_anchor_replays(), 0);
@@ -632,7 +636,7 @@ fn resume_fixture(dir: &tempfile::TempDir) -> (EpochStreamConfig, MockSwapExecut
         domain: Some(CategoryDomainKind::Reduction),
         use_independent_renderer: false,
         max_items: Some(2),
-        watch_cartridge: None,
+        cartridge: StreamCartridge::Stock,
         max_anchor_replays_per_epoch: 2,
     };
     let exec = MockSwapExecutor {
@@ -646,6 +650,46 @@ fn resume_fixture(dir: &tempfile::TempDir) -> (EpochStreamConfig, MockSwapExecut
         fresh_seen: BTreeSet::new(),
     };
     (cfg, exec)
+}
+
+#[test]
+fn quantitative_fresh_publishes_one_verified_stock_or_pinned_epoch() -> Result<()> {
+    for pinned in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let (mut cfg, mut worker) = resume_fixture(&dir);
+        cfg.partition = CategoryPartition::InternalFresh;
+        cfg.use_independent_renderer = false;
+        let bytes = br#"{"lowered_plan_sha256":"fixture"}"#;
+        let digest = hex::encode(Sha256::digest(bytes));
+        if pinned {
+            let path = dir.path().join("candidate.json");
+            fs::write(&path, bytes)?;
+            cfg.cartridge = StreamCartridge::Pinned(path.clone());
+            let mut stale = EpochStreamDriver::new_with_source(cfg.clone(), WsmWorldSource::Quantitative, MagnitudeProfile::Standard)?;
+            assert!(stale.run(&mut worker).unwrap_err().to_string().contains("pinned epoch digest"));
+            assert!(!dir.path().join("current").exists());
+            worker.mounted_snapshots.push((path, digest.clone()));
+        }
+        let open = || EpochStreamDriver::new_with_source(cfg.clone(), WsmWorldSource::Quantitative, MagnitudeProfile::Standard);
+        let mut driver = open()?;
+        assert_eq!(driver.run(&mut worker)?.len(), 1);
+        let epoch = dir.path().join("current");
+        let receipt: EpochManifest = serde_json::from_slice(&fs::read(epoch.join("epoch_manifest.json"))?)?;
+        assert_eq!(receipt.renderer_id.as_deref(), Some(QUANTITATIVE_RENDERER_ID));
+        assert_eq!(receipt.evidence_tier, EVIDENCE_TIER_FROZEN_HOLDOUT);
+        assert_eq!(receipt.quantitative_domains.as_ref(), Some(QuantitativeDomain::inventory(cfg.partition)));
+        assert_eq!(receipt.cartridge_sha256, pinned.then_some(digest));
+        assert_eq!(worker.mounted_snapshots.len(), usize::from(pinned));
+        if pinned { assert_eq!(fs::read(epoch.join("cartridge_snapshot.json"))?, bytes); }
+        assert!(driver.run(&mut worker).is_err());
+        assert!(open().is_err());
+        for line in fs::read_to_string(epoch.join("failures.jsonl"))?.lines() {
+            let row: StreamedTwinFailureRecord = serde_json::from_str(line)?;
+            assert!(row.holdout_prompt_and_tokens_withheld);
+            assert!(row.left_user_prompt.is_empty() && row.right_user_prompt.is_empty());
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -893,4 +937,26 @@ fn resume_rejects_incomplete_records_and_fabricated_parent_references() {
         record[field] = value.into();
         assert!(check_row("anchor_replay.jsonl", rows.lines().count() + 1, record).contains(why));
     }
+}
+
+
+#[test]
+fn resumed_epochs_verify_the_stored_tier_and_cartridge_bytes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut cfg, mut worker) = resume_fixture(&dir);
+    let file = dir.path().join("watched.json");
+    fs::write(&file, "{}")?;
+    cfg.cartridge = StreamCartridge::Watch(file);
+    EpochStreamDriver::new(cfg.clone())?.run(&mut worker)?;
+    let epoch = dir.path().join("current");
+    let manifest = epoch.join("epoch_manifest.json");
+    let original = fs::read(&manifest)?;
+    let mut forged: EpochManifest = serde_json::from_slice(&original)?;
+    forged.evidence_tier = EVIDENCE_TIER_FROZEN_HOLDOUT.into();
+    fs::write(&manifest, serde_json::to_vec(&forged)?)?;
+    assert!(EpochStreamDriver::new(cfg.clone()).err().unwrap().to_string().contains("evidence tier"));
+    fs::write(manifest, original)?;
+    fs::write(epoch.join("cartridge_snapshot.json"), "{ }")?;
+    assert!(EpochStreamDriver::new(cfg).err().unwrap().to_string().contains("snapshot digest"));
+    Ok(())
 }

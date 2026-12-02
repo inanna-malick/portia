@@ -168,32 +168,61 @@ pub(super) fn public_treatment(tree: &ScenarioBranchTree) -> Option<usize> {
 
 /// Equal public prefixes may precede different hidden physical results. The choice
 /// of body and the entire editable inventory must also be identical at that cursor.
+pub(in crate::nursery_cmd::scenario_tree) fn public_prefixes(
+    tree: &ScenarioBranchTree, stored_canonical: Option<&BTreeMap<usize, String>>,
+) -> Result<BTreeMap<usize, String>> {
+    let mut prefixes = BTreeMap::new();
+    let treatment = public_treatment(tree);
+    for node in &tree.nodes {
+        let prompt = if let Some(basis) = &node.public_commission_source {
+            ensure!(
+                basis.treatment == treatment,
+                "commission has the wrong public treatment"
+            );
+            &basis.prompt
+        } else if let Some(canonical) = stored_canonical {
+            canonical.get(&node.node_id()).context("missing original public commission")?
+        } else {
+            &node.user_prompt
+        };
+        let parent = node.parent_node_id().map(|p| prefixes.get(&p).context("missing parent prefix")).transpose()?;
+        let prefix = digest(&(parent, node.language(), treatment, prompt))?;
+        prefixes.insert(node.node_id(), prefix);
+    }
+    Ok(prefixes)
+}
+
 fn check_public_prefixes(trees: &[ScenarioBranchTree]) -> Result<()> {
     let mut seen = BTreeMap::<String, String>::new();
     for tree in trees {
-        let mut prefixes = BTreeMap::new();
+        let prefixes = public_prefixes(tree, None)?;
         for node in &tree.nodes {
-            let basis = node
-                .public_commission_source
-                .as_ref()
-                .context("missing localized authoring source")?;
-            let parent = node
-                .parent_node_id()
-                .map(|p| prefixes.get(&p).context("missing parent prefix"))
-                .transpose()?;
-            ensure!(
-                basis.treatment == public_treatment(tree),
-                "commission has the wrong public treatment"
-            );
-            let prefix = digest(&(parent, node.language(), basis.treatment, &basis.prompt))?;
             let request = Commission::from_node(tree, node)?.id()?;
-            if let Some(previous) = seen.insert(prefix.clone(), request.clone()) {
+            if let Some(previous) = seen.insert(prefixes[&node.node_id()].clone(), request.clone()) {
                 ensure!(
                     previous == request,
                     "two identical public prefixes disagree on their commissioning options"
                 );
             }
-            prefixes.insert(node.node_id(), prefix);
+        }
+    }
+    Ok(())
+}
+
+/// Historical unsealed rewrites can have a valid content hash but different prose
+/// for the same calibration intervention. Reject that bank without changing its bytes.
+pub(super) fn check_calibration_rewrites(bank: &NurseryScenarioBankJson) -> Result<()> {
+    if bank.partition != WorldPartition::CalibrationTrain || bank.rewriter_model.is_none() || bank.luna_seal.is_some() {
+        return Ok(());
+    }
+    let mut issued = BTreeMap::new();
+    for tree in &bank.trees {
+        let canonical = bank.canonical_intents_by_tree.get(&tree.tree_id).context("missing original calibration commissions")?;
+        let prefixes = public_prefixes(tree, Some(canonical))?;
+        for node in &tree.nodes {
+            if let Some(previous) = issued.insert(prefixes[&node.node_id()].clone(), &node.user_prompt) {
+                ensure!(previous == &node.user_prompt, "matched calibration commissions have different stored utterances in {} at node {}", tree.tree_id, node.node_id());
+            }
         }
     }
     Ok(())
@@ -875,7 +904,7 @@ mod tests {
                         for (index, edits) in &c.allowed_edits {
                             let body = &c.equivalent_bodies[*index];
                             for (from, replacements) in edits {
-                                if let Some(start) = body.to_ascii_lowercase().find(from) {
+                                if let Some(start) = body.find(from).or_else(|| body.to_ascii_lowercase().find(from)) {
                                     for replacement in replacements {
                                         let mut new = body.clone();
                                         new.replace_range(start..start + from.len(), replacement);
@@ -906,6 +935,16 @@ mod tests {
                 &serde_json::json!({"answers":answers}),
             )?)
         }
+    }
+
+    #[test]
+    fn small_calibration_luna_banks_have_eligible_edits_for_every_public_prefix() -> Result<()> {
+        let mut trees = calibration_corpus_for_channel(InteractionChannel::HumanColleague, None, 6,
+            crate::nursery_cmd::DEFAULT_ORACLE_CAPTURE_SEED, None);
+        author_personas(&mut trees)?;
+        // Four worlds are the prefix of six. Validate public commissioning options
+        // from every arm before the first network request would be issued.
+        check_public_prefixes(&trees)
     }
 
     #[test]
@@ -983,7 +1022,7 @@ mod tests {
         let published = bank.content_identity()?;
         for choice in [StoredPromptSurface::Canonical, StoredPromptSurface::Luna] {
             bank.select_prompt_surface(Some(choice))?;
-            let (tree, _) = bank.prepare_tree(bank.trees[0].clone(), None, false, None, 1, None)?;
+            let (tree, _) = bank.prepare_tree(bank.trees[0].clone(), None, BankSchemaRequest::Recorded, None, 1, None)?;
             assert_eq!(
                 tree.nodes[0].user_prompt == canonical[&0],
                 choice == StoredPromptSurface::Canonical
@@ -1004,7 +1043,7 @@ fn calibration_commissions_publish_and_reload_with_their_reference_language() ->
     let channel = InteractionChannel::HumanColleague;
     // The erased-contract child in the third sampled physical family was the first
     // default-seed publication failure. Exercise the real generator and native saver.
-    let tree = calibration_corpus_for_channel(channel, None, 3, DEFAULT_ORACLE_CAPTURE_SEED, None)
+    let tree = calibration_corpus_for_channel(channel, None, 5, DEFAULT_ORACLE_CAPTURE_SEED, None)
         .into_iter().find(|t| matches!(t.world.causal_state().projection, DbProjectionOp::Billing { retained_history: false }))
         .context("missing the erased-contract calibration arm")?;
     let language = tree.nodes[0].language();

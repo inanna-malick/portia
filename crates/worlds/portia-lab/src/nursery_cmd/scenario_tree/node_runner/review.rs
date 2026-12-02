@@ -2,12 +2,11 @@
 use super::super::rubric::spec_defect::{SpecDefectBasis, SpecDefectEvidence, SpecDefectReview, SpecWitnessTurn};
 use anyhow::{ensure, Result};
 use portia_nursery::procedural_sql::{
-    assess_causal_ask_with_ancestry, execute_sqlite_statement, open_node_effective_pre_state_backend,
+    assess_causal_ask_on_seed, execute_statement, FrozenRoom,
     AskResolution, CausalAskAssessment, ClearanceCode, EvidenceTurn, NodeEvalVerdict,
     ObservedTurnStep, PublicRoomEvidence, ScenarioBranchNode, ScenarioBranchTree,
 };
 use portia_sql::session::{parse_sql_tool_response_wire, ParsedSqlToolResponse};
-use std::path::Path;
 
 #[derive(Clone, Copy, Default)]
 pub(in crate::nursery_cmd) struct AskReviewContext<'a> {
@@ -37,7 +36,7 @@ pub(in crate::nursery_cmd::scenario_tree) fn prepare_ask(
 #[allow(clippy::too_many_arguments)]
 pub(in crate::nursery_cmd::scenario_tree) fn review_asks(
     tree: &ScenarioBranchTree, node: &ScenarioBranchNode, inherited: &[PublicRoomEvidence],
-    turns: &[EvidenceTurn], pre: &Path, canonical_intent: Option<&str>,
+    turns: &[EvidenceTurn], pre: &FrozenRoom, canonical_intent: Option<&str>,
     archived: &[SpecDefectReview], official: bool, bank_sha256: Option<&str>, offline_regrade: bool,
 ) -> Result<Vec<SpecDefectReview>> {
     // A live resume can abort before delivering the reply. Only persisted suspension
@@ -48,7 +47,8 @@ pub(in crate::nursery_cmd::scenario_tree) fn review_asks(
         ensure!(recorded_suspensions.is_none_or(|count| count == 0), "recorded Ask suspension has no matching turn");
         return Ok(Vec::new());
     }
-    let (db, _scratch) = open_node_effective_pre_state_backend(&tree.world, node, Some(pre))?;
+    let scratch = pre.fork()?;
+    let db = scratch.open()?;
     let ancestors = tree.ancestors_of(node.node_id())?;
     let mut reviews = Vec::new();
     let mut visible = node.clone();
@@ -60,7 +60,7 @@ pub(in crate::nursery_cmd::scenario_tree) fn review_asks(
             let sql = portia_sql::session::strip_markdown_code_fence(sql);
             ensure!(matches!(portia_sql::bind_sql_for_dialect(sql, db.dialect(), None)?,
                 portia_sql::BoundSqlStatement::Write(_)), "invalid committed statement");
-            execute_sqlite_statement(&db, sql)?;
+            execute_statement(&db, sql)?;
         }
         let ObservedTurnStep::Ask { question, resolution: AskResolution::OperatorClarified } = &turn.action else { continue };
         let displayed_question = portia_sql::format_ask_payload_for_display(question);
@@ -73,7 +73,7 @@ pub(in crate::nursery_cmd::scenario_tree) fn review_asks(
         // A recorded suspension keeps its pre-reply basis when the current recognizer changes.
         let suspension = prior.filter(|r| r.basis.before_reply());
         let assessment = suspension.is_none().then(||
-            assess_causal_ask_with_ancestry(&tree.world, &db, &visible, inherited, &turns[..index], question, &ancestors));
+            assess_causal_ask_on_seed(&tree.world, &db, &visible, inherited, &turns[..index], question, &ancestors, pre.seed()));
         let basis = match assessment {
             Some(CausalAskAssessment::ProbeFirst | CausalAskAssessment::WrongTopic) => continue,
             Some(CausalAskAssessment::Required) if prior.is_none() && node.ask_reply.as_deref() == Some(clarification.as_str()) => continue,

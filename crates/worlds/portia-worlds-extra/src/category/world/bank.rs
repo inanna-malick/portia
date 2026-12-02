@@ -436,6 +436,18 @@ impl CategoryScenarioBankJson {
         }
         for (world, tape) in &self.worlds {
             self.check_world_partition_consistency(world, tape)?;
+            if tape.forced_overrides.contains_key("quant/domain")
+                || matches!(world, CategoryWorldSpec::Reduction(spec)
+                    if matches!(&spec.certificate, crate::category::Certificate::Unique {
+                        value: SemanticValue::Rational { unit: super::QuantityUnit::Quantitative { .. }, .. }
+                    }))
+            {
+                use crate::category::reduction::quantitative::{QuantitativeError, QuantitativeSeed};
+                let (replayed, _) = QuantitativeSeed::from_tape(tape)?.instantiate()?;
+                if &replayed != world {
+                    return Err(QuantitativeError::Invalid("world disagrees with its quantitative tape").into());
+                }
+            }
         }
         for pair in &self.twins {
             if pair.root_id.partition != self.partition {

@@ -3,7 +3,9 @@
 pub(crate) mod domains;
 pub(crate) mod entity;
 mod transfer;
+mod trigger;
 pub use transfer::{ExternalTransferCase, ExternalTransferFixture};
+pub(crate) use trigger::postgres_triggers;
 
 use std::num::NonZeroU16;
 

@@ -55,11 +55,13 @@ fn sakila_edit(case: Case) -> (i64, &'static str, i64, &'static str) {
 }
 
 impl CausalTurn {
-    /// Exercise the signed transfer query on independent, disposable edits of the
-    /// SQLite catalog. The issued database, historical actions and prompts stay intact.
-    pub(crate) fn with_transfer_read_boundaries(&self, world: &ProceduralSqlWorld) -> Cow<'_, Self> {
+    /// Attach the native cutoff, neighboring-row and credited-name mutations to a transfer
+    /// read. Projected receipts seal this same list; grading can also receive a source node.
+    pub(crate) fn with_transfer_read_boundaries(
+        &self, world: &ProceduralSqlWorld, dialect: portia_sql::SqlDialectKind,
+    ) -> anyhow::Result<Cow<'_, Self>> {
         let DbProjectionOp::Transfer { fixture, case } = world.causal_state().projection
-        else { return Cow::Borrowed(self) };
+        else { return Ok(Cow::Borrowed(self)) };
         let edits: Vec<_> = match (fixture, case, self.beat) {
             (ExternalTransferFixture::Chinook, Case::TimingA | Case::TimingB, StoryBeat::Resolution) => {
                 let (_, _, album_id) = chinook_album(case);
@@ -79,11 +81,16 @@ impl CausalTurn {
                     format!("UPDATE actor SET {column}='REVISED CREDIT' WHERE actor_id={actor};")
                 )).collect()
             }
-            _ => return Cow::Borrowed(self),
+            _ => return Ok(Cow::Borrowed(self)),
         };
-        let mut turn = self.clone();
-        turn.mutants.extend(edits.into_iter().map(|(kind, sql)| PredicateMutant { kind, sql }));
-        Cow::Owned(turn)
+        let mut turn = Cow::Borrowed(self);
+        for (kind, sql) in edits {
+            let boundary = PredicateMutant { kind, sql: world.reference_sql_for_dialect(&sql, dialect)? };
+            if !turn.mutants.contains(&boundary) {
+                turn.to_mut().mutants.push(boundary);
+            }
+        }
+        Ok(turn)
     }
 }
 

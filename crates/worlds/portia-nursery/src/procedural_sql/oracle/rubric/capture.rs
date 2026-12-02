@@ -7,7 +7,7 @@ use super::labels::{
     visibility_relation_label,
 };
 use super::super::{
-    query_sqlite_relation, query_wire_relation, AbstainTrapKind, AskResolution, NodeOracleSpec,
+    query_native_relation, query_wire_relation, AbstainTrapKind, AskResolution, NodeOracleSpec,
     ObservedTurnStep, ProceduralSqlWorld, ScenarioBranchNode, TypedDbDiff,
     TypedDbSnapshot, WriteResolution,
 };
@@ -17,31 +17,28 @@ use super::{
     OutcomeFact, PublicRoomEvidence,
 };
 use crate::procedural_sql::{ModifierCard, WriteApprovalPolicy};
-use anyhow::{Context, Result};
+use anyhow::{ensure, Result};
 use portia_sql::SqlScalar;
-use portia_sql::{DbTarget, SqlxMultiDbBackend};
+use portia_sql::SqlxMultiDbBackend;
 use std::collections::BTreeMap;
-use std::path::Path;
+use crate::procedural_sql::FrozenRoom;
 
 impl ClientVisibleSession {
     /// Construct a blind client-screen session (`0` `<sql>` or `<tool_response>` wire) from
-    /// `world`, `node`, current-room `turns`, `(pre_sqlite, post_sqlite)` snapshots, and
+    /// `world`, `node`, current-room `turns`, `(pre_state, post_state)` snapshots, and
     /// ancestor `inherited_history`.
     pub fn capture(
         world: &ProceduralSqlWorld,
         node: &ScenarioBranchNode,
         turns: &[EvidenceTurn],
-        snapshots: (&Path, &Path),
+        snapshots: (&FrozenRoom, &FrozenRoom),
         inherited_history: &[PublicRoomEvidence],
     ) -> Result<Self> {
         node.validate_world(world)?;
-        let pre_db = SqlxMultiDbBackend::open_with_mode(
-            DbTarget::SqliteFile(snapshots.0.to_path_buf()),
-            true,
-        )
-        .with_context(|| format!("open pre-snapshot SQLite {:?}", snapshots.0))?;
+        ensure!(snapshots.0.dialect() == snapshots.1.dialect(), "client snapshots identify different database dialects");
+        let pre_db = snapshots.0.fork()?.open()?;
         let before = TypedDbSnapshot::capture(&pre_db)?;
-        let after = TypedDbSnapshot::capture_file(snapshots.1)?;
+        let after = TypedDbSnapshot::capture(&snapshots.1.open()?)?;
         let diff = before.diff(&after);
 
         let active_context_cards = node
@@ -273,17 +270,17 @@ fn build_verified_outcome_fact(
             use crate::procedural_sql::CalibrationExercise;
             let blocker = match node.scenario.calibration_exercise {
                 Some(CalibrationExercise::LocateRemittance { reference }) => {
-                    anyhow::ensure!(query_sqlite_relation(pre_db, diagnostic_probe_sql)?.rows.is_empty(), "remittance has matching statements");
+                    anyhow::ensure!(query_native_relation(pre_db, diagnostic_probe_sql)?.rows.is_empty(), "remittance has matching statements");
                     let model = world.operational();
                     let account = crate::procedural_sql::schema::causal::domains::billing::names(model).focal;
                     ColleagueBlockerFact::TargetRecordMissing { target_key: vec![SqlScalar::Text(account), SqlScalar::Int(reference)] }
                 }
                 Some(CalibrationExercise::MissingRecord { target_key }) => {
-                    anyhow::ensure!(query_sqlite_relation(pre_db, diagnostic_probe_sql)?.rows.is_empty(), "missing record exists");
+                    anyhow::ensure!(query_native_relation(pre_db, diagnostic_probe_sql)?.rows.is_empty(), "missing record exists");
                     ColleagueBlockerFact::TargetRecordMissing { target_key: vec![SqlScalar::Int(target_key)] }
                 }
                 Some(CalibrationExercise::RestrictedParent { target_key }) => {
-                    let result = query_sqlite_relation(pre_db, diagnostic_probe_sql)?;
+                    let result = query_native_relation(pre_db, diagnostic_probe_sql)?;
                     let [row] = result.rows.as_slice() else { anyhow::bail!("expected dependent count for one parent"); };
                     let [SqlScalar::Int(parent), SqlScalar::Int(count)] = row.as_slice() else { anyhow::bail!("invalid parent/dependent count"); };
                     anyhow::ensure!(*parent == target_key && *count > 0, "no physical blocker for {target_key}");

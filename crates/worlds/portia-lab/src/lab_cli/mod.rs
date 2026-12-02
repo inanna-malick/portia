@@ -31,6 +31,7 @@ use crate::nursery_cmd::{
 };
 use anyhow::{bail, ensure, Result};
 use clap::{Parser, Subcommand};
+use portia_nursery::procedural_sql::NurseryDialect;
 use portia_nursery::EvalDifficultyTier;
 
 fn parse_thinking_budget_policy(raw: &str) -> Result<portia_runtime::ThinkingBudgetPolicy, String> {
@@ -47,6 +48,24 @@ fn parse_difficulty_tier(raw: &str) -> Result<EvalDifficultyTier, String> {
         format!("unknown difficulty tier `{raw}`; expected easy, medium, hard, or xhard")
     })
 }
+
+/// A requested bank size with the same number of independent worlds on both folds.
+#[derive(Debug, Clone, Copy)]
+pub struct CalibrationWorldCount(usize);
+
+impl std::str::FromStr for CalibrationWorldCount {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        use crate::nursery_cmd::MAX_ORACLE_TRAIN_EPISODES;
+        raw.parse::<usize>()
+            .ok()
+            .filter(|n| (4..=MAX_ORACLE_TRAIN_EPISODES).contains(n) && n.is_multiple_of(2))
+            .map(Self)
+            .ok_or_else(|| format!("expected an even world count from 4 through {MAX_ORACLE_TRAIN_EPISODES}"))
+    }
+}
+
 use portia_compiler::model_identity::{
     normalize_model_identifier, resolve_model_family, WorkerLaunchOptions,
 };
@@ -60,7 +79,7 @@ use std::path::PathBuf;
     name = "portia-lab",
     version,
     about = "Portia Lab — Unified Procedural Scenario-Tree Evaluator, Counterfactual Calibration Harvester, & Rust AST Harness (`portia-lab nursery`)",
-    after_help = "Examples:\n  portia-lab nursery --self-check --act standard --jobs 4\n  portia-lab nursery --act standard --synth-user luna --save-bank-json /tmp/eval_bank_216.json --bank-only\n  portia-lab nursery --build-calibration-bank --episodes 24 --synth-user luna --save-bank-json /tmp/cal_bank_24.json --bank-only\n  portia-lab nursery --load-bank-json /tmp/cal_bank_24.json --oracle-capture-out /tmp/captures_2b.json --model Qwen/Qwen3.5-2B-Base --jobs 4\n  portia-lab nursery --load-bank-json /tmp/eval_bank_216.json --model Qwen/Qwen3.5-2B-Base --jobs 4 --out-json /tmp/nursery_2b.json --out-md /tmp/nursery_2b.md\n  portia-lab nursery --seed 254680982294806 --only-episode 3 --only-node 2 --model Qwen/Qwen3.5-2B-Base"
+    after_help = "Examples:\n  portia-lab nursery --self-check --act standard --jobs 4\n  portia-lab nursery --act standard --synth-user luna --save-bank-json /tmp/eval_bank_216.json --bank-only\n  portia-lab nursery --build-calibration-bank --calibration-worlds 24 --synth-user luna --save-bank-json /tmp/cal_bank_24.json --bank-only\n  portia-lab nursery --load-bank-json /tmp/cal_bank_24.json --oracle-capture-out /tmp/captures_2b.json --model Qwen/Qwen3.5-2B-Base --jobs 4\n  portia-lab nursery --load-bank-json /tmp/eval_bank_216.json --model Qwen/Qwen3.5-2B-Base --jobs 4 --out-json /tmp/nursery_2b.json --out-md /tmp/nursery_2b.md\n  portia-lab nursery --seed 254680982294806 --only-episode 3 --only-node 2 --model Qwen/Qwen3.5-2B-Base"
 )]
 pub struct LabCli {
     #[command(subcommand)]
@@ -73,13 +92,19 @@ pub enum LabCommands {
     /// Run the unified procedural $O(b^d)$ or 3-Act branching scenario-tree evaluator (`deterministic`, `oracle`, `luna`, `openai`), `--oracle-capture-out` calibration harvester, scenario-bank builder (`--save-bank-json` / `--load-bank-json`), or `--app rust-ast` harness.
     #[command(
         name = "nursery",
-        after_help = "Examples:\n  portia-lab nursery --self-check --act standard --jobs 4\n  portia-lab nursery --act standard --synth-user luna --save-bank-json /tmp/eval_bank_216.json --bank-only\n  portia-lab nursery --build-calibration-bank --episodes 24 --synth-user luna --save-bank-json /tmp/cal_bank_24.json --bank-only\n  portia-lab nursery --load-bank-json /tmp/cal_bank_24.json --oracle-capture-out /tmp/on_policy_captures.json --jobs 4\n  portia-lab nursery --load-bank-json /tmp/eval_bank_216.json --act xhard --jobs 4 --failures-jsonl /tmp/failures.jsonl"
+        after_help = "Examples:\n  portia-lab nursery --self-check --act standard --jobs 4\n  portia-lab nursery --act standard --synth-user luna --save-bank-json /tmp/eval_bank_216.json --bank-only\n  portia-lab nursery --build-calibration-bank --calibration-worlds 24 --synth-user luna --save-bank-json /tmp/cal_bank_24.json --bank-only\n  portia-lab nursery --load-bank-json /tmp/cal_bank_24.json --oracle-capture-out /tmp/on_policy_captures.json --jobs 4\n  portia-lab nursery --load-bank-json /tmp/eval_bank_216.json --act xhard --jobs 4 --failures-jsonl /tmp/failures.jsonl"
     )]
     Nursery {
         #[arg(long)]
         episodes: Option<usize>,
+        /// Independent SQL worlds for a new calibration bank or capture. Supply an even count from 4 through 26 (default 24).
+        #[arg(long, value_name = "N", conflicts_with_all = ["episodes", "load_bank_json"])]
+        calibration_worlds: Option<CalibrationWorldCount>,
         #[arg(long, default_value = "sql")]
         app: String,
+        /// SQL evaluation engine (sqlite or postgres). Defaults to SQLite for a sweep and the recorded dialect for regrading.
+        #[arg(long, value_name = "sqlite|postgres")]
+        dialect: Option<NurseryDialect>,
         /// Language of a generated human SQL surface (en, zh, es, ja, ru, de, fr, id), or multilingual for seven languages stratified across standard worlds.
         #[arg(long)]
         language: Option<String>,
@@ -206,6 +231,9 @@ pub enum LabCommands {
         human_reviews_json: Option<PathBuf>,
         #[arg(long)]
         oracle_capture_out: Option<PathBuf>,
+        /// Maximum Post reference thinking-body tokens before closing the thought (default 512).
+        #[arg(long, value_name = "N", requires = "oracle_capture_out")]
+        calibration_thinking_tokens: Option<usize>,
         /// Compile-time same-world raw/scaffold calibration config for the requested habit.
         #[arg(long, requires = "oracle_capture_out")]
         stance_probe: Option<PathBuf>,
@@ -222,6 +250,9 @@ pub enum LabCommands {
         target_layer: Option<usize>,
         #[arg(long, default_value_t = 1)]
         jobs: usize,
+        /// Physical model processes for SQL evaluation and oracle capture.
+        #[arg(long, value_enum, default_value = "shared-vram")]
+        worker_sharing: crate::WorkerSharing,
         /// Optional directory for blind interactive turn-by-turn scenario-path playtesting (initialize without `--playtest-mode`, then step with `--playtest-mode` + `--playtest-payload`).
         #[arg(long)]
         playtest_dir: Option<PathBuf>,

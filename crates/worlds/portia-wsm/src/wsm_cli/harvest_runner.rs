@@ -253,7 +253,7 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
     rows.groups.retain(|_, g| g.provenance.iter().any(|row| row.root.partition.is_allowed_for_fit()));
     let HarvestRows { groups, prompt_end_rows, stock_pass_off_rows, sibling_pairs, root_records,
         zero_pass_roots, .. } = rows;
-    ensure!(!groups.is_empty(), "wsm harvest found no distinct paired pre-decision activations across {roots} roots");
+    ensure!(!groups.is_empty() || precommitment_files.is_some(), "wsm harvest found no distinct paired pre-decision activations across {roots} roots");
     let d = norm_vec.len();
     let background = if let Some(num_background_prefixes) = bf16_background_prefixes {
         capture_harvest_bf16_background_rows(
@@ -283,14 +283,21 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
     }
 
     let protect_stems = protect_stock_pass_stems || equation_trigger_cursor;
-    let (circuit, mut slot_obligations) = supervision::declare_subcones(&groups, hosts, d, exact_bf16_zero, protect_stems)?;
+    let (motor, mut slot_obligations) = if groups.is_empty() {
+        (None, Vec::new())
+    } else {
+        let (circuit, obligations) =
+            supervision::declare_subcones(&groups, hosts, d, exact_bf16_zero, protect_stems)?;
+        (Some((circuit, groups.len())), obligations)
+    };
     let (circuit, placement, bank_routing, widened_slots) =
-        stance::mount_habits(circuit, inspect_layer, groups.len(), precommitment_files.is_some())?;
-    let capture_stages = if hosts.sequence.is_some() {
+        stance::mount_habits(motor, inspect_layer, precommitment_files.is_some())?;
+    let sequence = hosts.sequence.filter(|_| !groups.is_empty());
+    let capture_stages = if sequence.is_some() {
         // The native placement compiler produces a physical capture schedule after calibration.
         Vec::new()
     } else { circuit.capture_plan()?.stages };
-    let placement_request = hosts.sequence.map(|(band, _)| {
+    let placement_request = sequence.map(|(band, _)| {
         circuit.placement_measurement_requests(band.topology, widened_slots, None)
     }).transpose()?;
     let inline_norm_weight = norm_vec.clone();
@@ -354,6 +361,10 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
     let history_receipt = fit_evidence.physical_histories.deflation_binding()?;
     if let Some(row) = &history_receipt {
         sidecar_map.insert("deflation_history_sha256".into(), std::slice::from_ref(row));
+    }
+    let semantic_receipt = fit_evidence.semantic_binding()?;
+    if let Some(row) = &semantic_receipt {
+        sidecar_map.insert("semantic_history_sha256".into(), std::slice::from_ref(row));
     }
     write_sidecar_atomic(out_sidecar_safetensors, &sidecar_map)?;
     let (mut binding_rcpt, _) =

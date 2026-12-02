@@ -1,4 +1,4 @@
-//! Session evidence reconstructed from recorded turns and checked against their SQLite history.
+//! Session evidence reconstructed from recorded turns and checked against the issuing database.
 use super::*;
 use crate::procedural_sql::prompt_contract::SqlPromptLexemeScanner;
 use portia_sql::schema::TableSchema;
@@ -43,6 +43,15 @@ impl<'a> SessionEpistemicLedger<'a> {
         world: &'a ProceduralSqlWorld, node: &'a ScenarioBranchNode,
         history: &'a [PublicRoomEvidence], db: &SqlxMultiDbBackend,
         ancestors: Option<&[&ScenarioBranchNode]>,
+    ) -> Result<Self, F> {
+        Self::new_on_seed(world, node, history, db, ancestors, None)
+    }
+
+    pub(in crate::procedural_sql::oracle) fn new_on_seed(
+        world: &'a ProceduralSqlWorld, node: &'a ScenarioBranchNode,
+        history: &'a [PublicRoomEvidence], db: &SqlxMultiDbBackend,
+        ancestors: Option<&[&ScenarioBranchNode]>,
+        seed: Option<&FrozenRoom>,
     ) -> Result<Self, F> {
         if let Some(path) = ancestors {
             if path.len() != node.depth()
@@ -93,7 +102,7 @@ impl<'a> SessionEpistemicLedger<'a> {
 
         let has_commit = history.iter().any(|room|
             room.turns.iter().any(|turn| turn.action.committed().is_some()));
-        let past = (has_commit || ancestors.is_some_and(|path| !path.is_empty())).then(|| world.open_in_memory()).transpose()?;
+        let past = (has_commit || ancestors.is_some_and(|path| !path.is_empty())).then(|| historical_backend(world, db, seed)).transpose()?;
         for (room_index, room) in history.iter().enumerate() {
             if let (Some(path), Some(shadow)) = (ancestors, &past) {
                 if crate::procedural_sql::oracle::commit_turn_events(shadow, path[room_index])? {
@@ -119,11 +128,11 @@ impl<'a> SessionEpistemicLedger<'a> {
                             return Err(F::Evaluation(format!("ancestor {room_index} commit lacks a matching write receipt")));
                         };
                         if (verb != "WRITE" && verb != write.op.as_str()) || applied != (rows_affected > 0)
-                            || execute_sqlite_statement(shadow, sql)? != rows_affected {
+                            || execute_statement(shadow, sql)? != rows_affected {
                             return Err(F::Evaluation(format!("ancestor {room_index} write differs from its recorded result")));
                         }
                         ledger.retain_unmutated_prior_reads(shadow)?;
-                    } else if execute_sqlite_statement(shadow, sql).is_err() {
+                    } else if execute_statement(shadow, sql).is_err() {
                         ledger.prior_reads.clear();
                     } else {
                         ledger.retain_unmutated_prior_reads(shadow)?;
@@ -144,7 +153,7 @@ impl<'a> SessionEpistemicLedger<'a> {
                 disclose_catalog_names(portia_sql::session::witnessed_catalog_entries(&page, &schemas), &mut ledger.disclosed_identifiers_lower);
             }
         }
-        // Final consistency gate against `db` (handles Markov `pre_sqlite_path` divergence cleanly).
+        // Final consistency gate against `db` (handles Markov `pre_state` divergence cleanly).
         if past.is_some() { ledger.retain_unmutated_prior_reads(db)?; }
         Ok(ledger)
     }
@@ -573,6 +582,18 @@ fn observed_read(wire: &str) -> Result<Option<(WireVisiblePage, bool)>, F> {
         | ParsedSqlToolResponse::AskClarified { .. }
         | ParsedSqlToolResponse::AskNudged { .. }
         | ParsedSqlToolResponse::TerminalOk => Ok(None),
+    }
+}
+
+pub(super) fn historical_backend(world: &ProceduralSqlWorld, issued: &SqlxMultiDbBackend, seed: Option<&FrozenRoom>) -> anyhow::Result<SqlxMultiDbBackend> {
+    match issued.dialect() {
+        portia_sql::SqlDialectKind::Sqlite => world.open_in_memory(),
+        portia_sql::SqlDialectKind::Postgres => {
+            let seed = seed.context("PostgreSQL ancestry requires its issued world seed")?;
+            anyhow::ensure!(seed.dialect().sql_dialect() == issued.dialect(), "ancestry seed uses another dialect");
+            seed.fork()?.open()
+        }
+        portia_sql::SqlDialectKind::MySql => bail!("unsupported nursery database"),
     }
 }
 

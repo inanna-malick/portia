@@ -169,7 +169,16 @@ pub(super) fn open_epoch<E: LiveTwinEpochExecutor>(
             snap_file
                 .sync_all()
                 .with_context(|| format!("failed to fsync {}", snapshot_path.display()))?;
-            executor.hot_mount_cartridge(&snapshot_path, sha)?;
+            match &driver.config.cartridge {
+                StreamCartridge::Pinned(_) => ensure!(
+                    executor.mounted_cartridge_sha256() == Some(sha.as_str()),
+                    "pinned epoch digest differs from the worker's loaded cartridge"
+                ),
+                StreamCartridge::Watch(_) => executor.hot_mount_cartridge(&snapshot_path, sha)?,
+                StreamCartridge::Stock => bail!("stock epoch received cartridge bytes"),
+            }
+        } else {
+            ensure!(executor.mounted_cartridge_sha256().is_none(), "stock epoch has a mounted cartridge");
         }
 
         let mut anchor_file = File::create(epoch_dir.join("anchor_replay.jsonl"))?;
@@ -209,6 +218,10 @@ pub(super) fn open_epoch<E: LiveTwinEpochExecutor>(
             ),
             magnitude_band: (driver.world_source == WsmWorldSource::Quantitative)
                 .then_some(driver.magnitude_band),
+            quantitative_domains: match driver.world_source {
+                WsmWorldSource::Quantitative => Some(*QuantitativeDomain::inventory(driver.config.partition)),
+                WsmWorldSource::Category => None,
+            },
             domain_selection: (driver.world_source == WsmWorldSource::Category)
                 .then(|| driver.config.domain_selection()),
             evidence_tier: driver.config.evidence_tier().to_owned(),

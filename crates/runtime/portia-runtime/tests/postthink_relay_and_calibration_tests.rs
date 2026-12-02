@@ -28,6 +28,7 @@ use portia_runtime::{
     SampledTokenOutcome, SessionEvent, SessionResetPolicy, SessionRunError, WorkerFatalError,
     WorkerRequest, WorkerTransport,
 };
+use portia_runtime::calibration::{CalibrationThinkingClose, CalibrationThinkingTrace};
 use proptest::prelude::*;
 use std::collections::{BTreeMap, VecDeque};
 
@@ -735,6 +736,73 @@ fn cold_framing_leaves_first_token_for_thinking() {
 }
 
 #[test]
+fn calibration_records_who_closed_identical_batched_and_stepped_thinking() {
+    let mut transcripts = Vec::new();
+    for forced in [false, true] {
+        let budget = if forced { 1 } else { 2 };
+        let stop = if forced {
+            GenerationStopReason::LengthCapCensored
+        } else {
+            GenerationStopReason::StopToken { token_id: TOKEN_THINK_CLOSE }
+        };
+        for batched in [false, true] {
+            let raw_mode = if batched {
+                RawMode::Reply(GenerateRawTokensReply {
+                    emitted_token_ids: vec![401],
+                    text: "Inspect.".into(),
+                    stop_reason: stop,
+                    seq_len_after: 10,
+                    final_mux_state: None,
+                    tensor_vm_any_active: None,
+                })
+            } else {
+                RawMode::Unsupported
+            };
+            let mut worker = PostThinkMockWorker::new_post_think(BankResolutionPolicy::AllRequestedMounted, raw_mode);
+            if !batched {
+                worker.sampled_queue.push_back((RelayPhase::ThinkingBody, 401, "Inspect.".into()));
+                if !forced {
+                    worker.sampled_queue.push_back((RelayPhase::ThinkingBody, TOKEN_THINK_CLOSE, "</think>".into()));
+                }
+            }
+            let capture = drive_teacher_forced_or_on_policy_capture_turn(
+                &mut worker, 0, &[CalibrationHistoryEntry::UserPrompt("Check.".into())],
+                common::calibration_header(Mode::Probe),
+                CalibrationPlanMode::OnPolicy {
+                    decode_policy: portia_runtime::TurnDecodePolicy {
+                        max_thinking_tokens: budget,
+                        ..portia_runtime::TurnDecodePolicy::WIND_TUNNEL_RAPID
+                    },
+                },
+                probe_payload(), &CaptureRequest::none(),
+            ).unwrap();
+            let trace = capture.post_think.as_ref().unwrap();
+            assert_eq!(trace.token_ids, [100, TOKEN_NEWLINE, 401, TOKEN_THINK_CLOSE]);
+            assert_eq!(trace.token_ids, capture.spans[0].token_ids);
+            let emission = trace.model_emission.as_ref().unwrap();
+            assert_eq!(emission.stop_reason, Some(stop));
+            assert_eq!(emission.span_tokens, Some([2, 3]));
+            assert_eq!(emission.token_ids, [401]);
+            assert_eq!(emission.text, "Inspect.");
+            let (close, pen) = if forced {
+                (CalibrationThinkingClose::HarnessForced {
+                    max_thinking_tokens: budget, token_id: TOKEN_THINK_CLOSE, span_token_index: 3,
+                }, PenOwner::HarnessPen)
+            } else {
+                (CalibrationThinkingClose::ModelGenerated, PenOwner::PayloadPen)
+            };
+            assert_eq!(trace.close, Some(close));
+            assert_eq!(capture.spans[0].thinking_budget_forced, forced);
+            let consumed: Vec<_> = worker.consumes.iter().copied()
+                .filter(|(_, _, id, _)| *id == TOKEN_THINK_CLOSE).collect();
+            assert_eq!(consumed, [(CartridgeBank::ThinkingStance, pen, TOKEN_THINK_CLOSE, false)]);
+            transcripts.push((capture.full_turn_wire, capture.spans.map(|span| span.token_ids)));
+        }
+    }
+    assert!(transcripts.windows(2).all(|pair| pair[0] == pair[1]));
+}
+
+#[test]
 fn calibration_honors_fallback_budget_and_cold_chunk_boundary() {
     let history = [CalibrationHistoryEntry::UserPrompt("Inspect.".into())];
     for max_plan_tokens in [0, 3] {
@@ -755,10 +823,18 @@ fn calibration_honors_fallback_budget_and_cold_chunk_boundary() {
         );
         if max_plan_tokens == 0 {
             assert!(worker.last_raw_req.is_none());
+            assert!(worker.sample_settings.is_empty());
         }
         let capture = capture.unwrap();
         assert_eq!(capture.generated_plan_line, " step".repeat(max_plan_tokens));
         assert!(capture.spans[0].thinking_budget_forced);
+        let trace = capture.post_think.as_ref().unwrap();
+        let end = 2 + max_plan_tokens;
+        assert_eq!(trace.model_emission.as_ref().unwrap().span_tokens, Some([2, end]));
+        assert_eq!(trace.close, Some(CalibrationThinkingClose::HarnessForced {
+            max_thinking_tokens: max_plan_tokens, token_id: TOKEN_THINK_CLOSE, span_token_index: end,
+        }));
+        assert_eq!(&trace.token_ids[end..], &[TOKEN_THINK_CLOSE]);
     }
     let mut worker = PostThinkMockWorker::new_post_think(
         BankResolutionPolicy::AllRequestedMounted,
@@ -777,6 +853,13 @@ fn calibration_honors_fallback_budget_and_cold_chunk_boundary() {
         &CaptureRequest::none(),
     )
     .unwrap();
+    let trace = capture.post_think.as_ref().unwrap();
+    assert_eq!(trace.close, Some(CalibrationThinkingClose::TeacherForced));
+    assert!(trace.model_emission.is_none());
+    let mut archived = serde_json::to_value(trace).unwrap();
+    assert!(archived.as_object_mut().unwrap().remove("close").is_some());
+    let restored: CalibrationThinkingTrace = serde_json::from_value(archived).unwrap();
+    assert_eq!(restored, CalibrationThinkingTrace { close: None, ..trace.clone() });
     assert_eq!(capture.spans[0].text, format!("{POST_THINK_TURN_OPEN_PREFILL}\n</think>"));
     assert_eq!(
         worker.prefills[1],
@@ -927,7 +1010,12 @@ fn literal_close_requires_exact_end_of_raw_batch_for_both_drivers() {
             |_| {},
         );
         if valid {
-            assert_eq!(result.unwrap().generated_plan_line, "خبار");
+            let capture = result.unwrap();
+            assert_eq!(capture.generated_plan_line, "خبار");
+            let trace = capture.post_think.unwrap();
+            assert_eq!(trace.close, Some(CalibrationThinkingClose::ModelGenerated));
+            assert!(trace.model_emission.unwrap().text.ends_with("</think>"));
+            assert!(!capture.spans[0].thinking_budget_forced);
             let (turn, _) = live.unwrap();
             assert_eq!(turn.plan, "خبار");
             let replay = emit_replay_spans_for_completed_turn(0, &turn, &worker.policy).unwrap();

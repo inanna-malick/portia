@@ -403,13 +403,16 @@ fn publish_signed_capture(measured: bool) -> Result<()> {
         } else {
             portia_runtime::DEFAULT_WORKER_RPC_TIMEOUT_SECS
         });
+        let reference_decode_policy = super::super::harvester::reference_decode_policy(
+            worker.provenance.qwen_turn_wire_style(), cfg.max_plan_tokens, cfg.max_thinking_tokens,
+        );
         let attempt = json!({
             "source_commit": source_commit, "bank_file": bank_file, "bank_file_sha256": bank_file_sha256,
             "source_bank_sha256": bank_digest, "tree_id": tree.tree_id, "node_ids": units[0].node_ids,
             "fixture": if measured { "signed_cold_greeting" } else { "signed_attendance_lineage" },
             "room_count": lineage.len(), "outer_action_limit": turns.len(),
-            "inner_generation_token_limit": super::super::harvester::generation_token_limit(
-                worker.provenance.qwen_turn_wire_style(), cfg.max_plan_tokens),
+            "inner_generation_token_limit": reference_decode_policy.max_thinking_tokens,
+            "reference_decode_policy": reference_decode_policy,
             "inner_rpc_timeout_secs": inner_rpc_timeout, "episode_index": tree.episode_index,
             "generation_phase": if label == "post" { "ThinkingBody" } else { "PlanBody" },
             "checkpoint_geometry": "measured", "model_choice_measured": measured,
@@ -437,6 +440,8 @@ fn publish_signed_capture(measured: bool) -> Result<()> {
                 && receipt.branch_nodes_harvested == lineage.len()
         );
         let doc: Value = serde_json::from_reader(fs::File::open(&published)?)?;
+        ensure!(doc["reference_decode_policy"] == serde_json::to_value(reference_decode_policy)?,
+            "published reference policy differs from the signed attempt");
         let vocab = open_capture_tokenizer(&published)?;
         ensure!(vocab.tok_env().tok_trie().vocab_size() == 248_077);
         let source = TokenizerHarness::from_hf_tokenizer_json(&tokenizer)?;

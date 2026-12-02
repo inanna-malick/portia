@@ -50,7 +50,7 @@ use portia_compiler::model_identity::WorkerLaunchOptions;
 use portia_core::domain::BiasedScaleBand;
 use portia_core::CartridgeRequestSpec;
 use portia_nursery::procedural_sql::{
-    EvalDifficultyTier, InteractionChannel, NurseryAct, ScenarioLanguage, ScenarioOutcomeStatus, SchemaArchetype,
+    EvalDifficultyTier, InteractionChannel, NurseryAct, NurseryDialect, ScenarioLanguage, ScenarioOutcomeStatus, SchemaArchetype,
     SubagentBriefStyle, XHardFlavor,
 };
 use serde::{Deserialize, Serialize};
@@ -86,6 +86,7 @@ impl NurseryDecodePreset {
 /// Configuration for [`run_procedural_nursery_tree_sweep`].
 #[derive(Debug, Clone)]
 pub struct ProceduralTreeRunConfig {
+    pub dialect: NurseryDialect,
     pub record_calibration_rollout: bool,
     pub model: String,
     pub cartridge: CartridgeRequestSpec,
@@ -111,6 +112,7 @@ pub struct ProceduralTreeRunConfig {
     pub decode_preset: NurseryDecodePreset,
     pub thinking_budget_policy: Option<portia_runtime::ThinkingBudgetPolicy>,
     pub jobs: usize,
+    pub worker_sharing: crate::WorkerSharing,
     pub self_check: bool,
     pub structural_only: bool,
     pub blind_schema: bool,
@@ -135,6 +137,7 @@ impl ProceduralTreeRunConfig {
 impl Default for ProceduralTreeRunConfig {
     fn default() -> Self {
         Self {
+            dialect: NurseryDialect::default(),
             record_calibration_rollout: false,
             model: "Qwen/Qwen3.5-0.8B-Base".to_string(),
             cartridge: CartridgeRequestSpec::AutoDefaultForModel,
@@ -163,6 +166,7 @@ impl Default for ProceduralTreeRunConfig {
             decode_preset: NurseryDecodePreset::default(),
             thinking_budget_policy: None,
             jobs: 1,
+            worker_sharing: crate::WorkerSharing::default(),
             self_check: false,
             structural_only: false,
             blind_schema: false,
@@ -365,6 +369,9 @@ pub struct ParentKvCounts {
 /// reports stay readable while full DDL/diffs live in `retained_failures`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScenarioNodeReceipt {
+    /// Logical PostgreSQL statement-clock origin used for trigger timestamps during this room.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_clock: Option<portia_nursery::procedural_sql::RoomClock>,
     /// Exact spans returned by the live worker in calibration recording mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollout: Option<RecordedSqlRoom>,
@@ -547,6 +554,15 @@ pub struct SourceTreeShape {
 pub struct ProceduralTreeSweepReport<N = ScenarioNodeReceipt, F = ForensicFailurePacket> {
     #[serde(default)]
     pub schema_version: ReportSchemaVersion,
+    /// Archived reports were evaluated on SQLite.
+    #[serde(default)]
+    pub dialect: NurseryDialect,
+    /// Binds the canonical bank to the physical database program for this engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub realization_sha256: Option<String>,
+    /// Canonical content digest of the loaded bank used to derive the issued language and flavor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_bank_sha256: Option<String>,
     #[serde(flatten)]
     pub bank_identity: Option<ScenarioBankIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -3,6 +3,7 @@
 use super::bank_io::{rewrite_trees_into_bank, verify_scenario_bank_sqlite_h0_with_worlds};
 use super::{NurseryScenarioBankJson, ScenarioPromptSurface, SharedRewriteTransport};
 use anyhow::{ensure, Result};
+use portia_nursery::procedural_sql::NurseryDialect;
 use portia_nursery::{InteractionChannel, ScenarioBranchTree};
 use std::path::Path;
 
@@ -133,12 +134,35 @@ fn render_bank(
     Ok(bank)
 }
 
+/// A loaded language/flavor override must produce the same issued bank during offline
+/// regrade. Live rewrites of its requests are recorded separately by the room runner.
+pub(crate) fn project_loaded_surface(
+    source: &NurseryScenarioBankJson,
+    surface: ScenarioPromptSurface,
+) -> Result<Option<NurseryScenarioBankJson>> {
+    if source.surface == Some(surface) {
+        return Ok(None);
+    }
+    if source.surface.is_none() && surface.flavor == Default::default() {
+        let mut matches = true;
+        for tree in &source.trees {
+            let language = surface.tree_language(tree)?;
+            matches &= tree.nodes.iter().all(|node| node.language() == language);
+        }
+        if matches { return Ok(None); }
+    }
+    let mut issued = source.clone();
+    issued.luna_seal = None;
+    issued.selected_prompt_surface = None;
+    render_bank(issued, Some(surface), None, 1).map(Some)
+}
+
 /// Materialize every requested arm from one source, validate the entire group,
 /// then publish each destination atomically. All arms share the world witness checks.
 pub(crate) fn finish_eval_bank(
     bank: NurseryScenarioBankJson,
     surface: Option<ScenarioPromptSurface>,
-    primary: Option<&Path>,
+    primary: Option<(&Path, NurseryDialect)>,
     ipc: Option<(Vec<ScenarioBranchTree>, &Path)>,
     surface_twin: Option<&Path>,
     rewriter: Option<&SharedRewriteTransport>,
@@ -172,12 +196,20 @@ pub(crate) fn finish_eval_bank(
     for (peer, _) in &twins {
         verify_twins(&bank.trees, &peer.trees, peer.channel)?;
     }
-    if let Some(path) = primary {
+    if let Some((path, dialect)) = primary {
         let mut checked = std::collections::BTreeSet::new();
         let documents = std::iter::once((&bank, path))
             .chain(twins.iter().map(|(b, p)| (b, *p)))
             .map(|(b, p)| {
                 verify_scenario_bank_sqlite_h0_with_worlds(b, &mut checked)?;
+                if dialect == NurseryDialect::Postgres {
+                    let report = super::run_procedural_nursery_tree_sweep(&super::ProceduralTreeRunConfig {
+                        dialect, channel: b.channel, loaded_bank: Some(b.clone()), self_check: true,
+                        ..Default::default()
+                    })?;
+                    ensure!(report.episodes.iter().all(|episode| episode.nodes.iter().all(|node| node.verdict.is_perfect())),
+                        "PostgreSQL reference verification failed: {:?}", report.retained_failures.first());
+                }
                 Ok((b.published_document()?, p))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -208,7 +240,7 @@ pub(crate) fn save_twinned_eval_banks(
     finish_eval_bank(
         source,
         None,
-        Some(human_path),
+        Some((human_path, NurseryDialect::Sqlite)),
         Some((ipc, ipc_path)),
         None,
         rewriter,
@@ -313,6 +345,24 @@ mod tests {
         let report: ProceduralTreeSweepReport =
             serde_json::from_slice(&std::fs::read(&report_file).unwrap()).unwrap();
         assert_eq!(report.bank_identity.as_ref(), Some(&localized));
+        assert!(report.source_bank_sha256.is_none());
+        let derived_file = tmp.path().join("derived.json");
+        run(&[
+            "--load-bank-json", primary.to_str().unwrap(), "--language", "fr", "--flavor", "shift-handoff",
+            "--only-episode", &episode, "--self-check", "--out-json", derived_file.to_str().unwrap(),
+        ]).unwrap();
+        let derived: ProceduralTreeSweepReport = serde_json::from_slice(&std::fs::read(derived_file).unwrap()).unwrap();
+        assert_eq!(derived.source_bank_sha256.as_ref(), Some(&identity.bank_content_sha256));
+        assert_eq!(derived.bank_identity, report.bank_identity);
+        assert_eq!(derived.realization_sha256, report.realization_sha256);
+        let replay = crate::nursery_cmd::regrade_report_with_bank(derived.clone(), &clean).unwrap();
+        assert_eq!(replay.overall, derived.overall);
+        assert!(crate::nursery_cmd::regrade_report_with_bank(derived.clone(), &variant).unwrap_err()
+            .to_string().contains("source bank SHA-256"));
+        let mut wrong_program = derived;
+        wrong_program.realization_sha256 = Some("0".repeat(64));
+        assert!(crate::nursery_cmd::regrade_report_with_bank(wrong_program, &clean).unwrap_err()
+            .to_string().contains("physical realization"));
         let fresh_report = tmp.path().join("fresh.json");
         run(&[
             "--act",

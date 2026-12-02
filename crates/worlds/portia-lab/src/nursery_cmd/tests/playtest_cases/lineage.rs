@@ -2,11 +2,17 @@ use super::*;
 
 #[test]
 fn checkpoint_rescue_replays_external_update_in_wire_and_physical_child_database() {
+    use portia_nursery::procedural_sql::NurseryDialect;
+    for dialect in [NurseryDialect::Sqlite, NurseryDialect::Postgres] {
+        check_rescued_room(dialect);
+    }
+}
+
+fn check_rescued_room(dialect: portia_nursery::procedural_sql::NurseryDialect) {
     use portia_nursery::procedural_sql::{
-        query_sqlite_relation, tree::try_operational_tree, CausalWorldState, DbProjectionOp,
-        InteractionChannel, ObservedTurnStep, ProceduralSqlWorld, PublicRoomEvidence, WorldPartition,
+        query_native_relation, tree::try_operational_tree, CausalWorldState, DbProjectionOp,
+        InteractionChannel, NurseryDatabaseSweep, ObservedTurnStep, ProceduralSqlWorld, PublicRoomEvidence, WorldPartition,
     };
-    use portia_sql::{DbTarget, SqlxMultiDbBackend};
 
     // A settled invoice permits the operator to revise the proposal down to the
     // failing production webhook while its healthy staging peer remains enabled.
@@ -15,7 +21,7 @@ fn checkpoint_rescue_replays_external_update_in_wire_and_physical_child_database
         operational_rows: std::num::NonZeroU16::new(160).unwrap(),
         disturbances: Default::default(),
     });
-    let tree = try_operational_tree(world, InteractionChannel::HumanColleague, 0).unwrap();
+    let tree = try_operational_tree(world, InteractionChannel::HumanColleague, 0).unwrap().for_dialect(dialect).unwrap();
     let middle = &tree.nodes[1];
     let NodeOracleSpec::CommitWrite {
         committed_sql,
@@ -25,28 +31,29 @@ fn checkpoint_rescue_replays_external_update_in_wire_and_physical_child_database
     else {
         panic!("expected the webhook revision");
     };
-    let db = tree.world.open_in_memory().unwrap();
-    let original = query_sqlite_relation(&db, verify_read_sql).unwrap();
+    let sweep = NurseryDatabaseSweep::start(dialect).unwrap();
+    let room = sweep.world(&tree.world).unwrap().fork().unwrap();
+    let db = room.open().unwrap();
+    let original = query_native_relation(&db, verify_read_sql).unwrap();
     let events = &middle.scenario.before_turn_sql;
     assert!(!events.is_empty());
     for event in events {
         db.execute_raw_setup(event).unwrap();
     }
-    let migrated = query_sqlite_relation(&db, verify_read_sql).unwrap();
+    let migrated = query_native_relation(&db, verify_read_sql).unwrap();
     assert_ne!(original, migrated);
     db.execute_raw_setup(committed_sql).unwrap();
-    let revised = query_sqlite_relation(&db, verify_read_sql).unwrap();
+    let revised = query_native_relation(&db, verify_read_sql).unwrap();
     assert_ne!(migrated, revised);
 
-    let temp = tempfile::tempdir().unwrap();
     let out = execute_single_scenario_node(
         &tree,
         &tree.nodes[2],
         None,
         &NodeParentFrontier::root(),
-        temp.path(),
+        &sweep,
         &ProceduralTreeRunConfig {
-            self_check: true,
+            self_check: true, dialect,
             ..Default::default()
         },
         None,
@@ -79,11 +86,11 @@ fn checkpoint_rescue_replays_external_update_in_wire_and_physical_child_database
         })
         .collect();
     assert_eq!(observed, [migrated.rows, revised.rows.clone()]);
-    let child_db =
-        SqlxMultiDbBackend::open(DbTarget::SqliteFile(out.next_frontier.sqlite_path.unwrap()))
-            .unwrap();
+    let child = out.next_frontier.physical.unwrap();
+    assert_eq!(child.dialect(), dialect);
+    let child_db = child.open().unwrap();
     assert_eq!(
-        query_sqlite_relation(&child_db, verify_read_sql).unwrap(),
+        query_native_relation(&child_db, verify_read_sql).unwrap(),
         revised
     );
 }
@@ -94,7 +101,6 @@ fn sibling_writes_preserve_the_parent_sqlite_and_regrade_uses_the_observed_check
         query_sqlite_relation, tree::try_operational_tree, CausalWorldState, DbProjectionOp,
         InteractionChannel, ProceduralSqlWorld, WorldPartition,
     };
-    use portia_sql::{DbTarget, SqlxMultiDbBackend};
     let channel = InteractionChannel::HumanColleague;
     let world = ProceduralSqlWorld::from_causal(WorldPartition::HeldOutEval, 77, CausalWorldState {
         projection: DbProjectionOp::Workspace { open_invoice: false, staging_failure: false },
@@ -130,9 +136,9 @@ fn sibling_writes_preserve_the_parent_sqlite_and_regrade_uses_the_observed_check
         .find(|step| step.payload == *committed_sql)
         .expect("approved revision in the public transcript").payload.clone_from(initial_write_sql);
     let config = ProceduralTreeRunConfig { self_check: true, structural_only: true, ..Default::default() };
-    let dir = tempfile::tempdir().unwrap();
+    let sweep = portia_nursery::procedural_sql::NurseryDatabaseSweep::start(Default::default()).unwrap();
     let run = |node, parent: &NodeParentFrontier| execute_single_scenario_node(
-        &tree, node, None, parent, dir.path(), &config, None, 0,
+        &tree, node, None, parent, &sweep, &config, None, 0,
         None,
     ).unwrap();
     let parent = run(&tree.nodes[0], &NodeParentFrontier::root());
@@ -140,7 +146,7 @@ fn sibling_writes_preserve_the_parent_sqlite_and_regrade_uses_the_observed_check
     let cleared = run(&tree.nodes[1], &parent.next_frontier);
     let rescued = run(&tree.nodes[4], &failed.next_frontier);
     let page = |frontier: &NodeParentFrontier| {
-        let db = SqlxMultiDbBackend::open(DbTarget::SqliteFile(frontier.sqlite_path.clone().unwrap())).unwrap();
+        let db = frontier.physical.as_ref().unwrap().open().unwrap();
         query_sqlite_relation(&db, verify_read_sql).unwrap()
     };
     assert!(!failed.receipt.verdict.is_pass());

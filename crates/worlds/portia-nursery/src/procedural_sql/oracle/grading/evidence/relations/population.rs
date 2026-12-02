@@ -5,7 +5,7 @@ use super::{
 };
 use crate::procedural_sql::{AlgebraicBoundLaw, AskGrounding, CausalTurn, SharpBoundSpec};
 use anyhow::Result;
-use portia_sql::{SqlScalar, SqlxMultiDbBackend};
+use portia_sql::{SqlDialectKind, SqlScalar, SqlxMultiDbBackend};
 use sqlparser::ast::{
     BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, SelectItem,
     SetExpr, Value,
@@ -34,10 +34,10 @@ pub(super) fn observed(
     let [basis] = rule.facts.as_slice() else {
         return Ok(false);
     };
-    let Some(targets) = daily_aggregates(daily, census) else {
+    let Some(targets) = daily_aggregates(daily, census, db.dialect()) else {
         return Ok(false);
     };
-    let operands = aggregate_receipts(reads, &["MAX", "SUM"]);
+    let operands = aggregate_receipts(reads, &["MAX", "SUM"], db.dialect());
     let operands: Vec<_> = operands.iter().map(|(s, p)| (s.as_str(), p)).collect();
     for target in targets {
         if !observed_query(db, turn, &operands, &target, None)? {
@@ -59,7 +59,7 @@ pub(super) fn observed(
         }
         // A candidate may count only the qualifying population. When the roster changes its
         // basis the count becomes zero, while the unrestricted count remains positive.
-        let Some(mut eligible) = parse(roster).filter(|q| counts_rows(q)) else {
+        let Some(mut eligible) = parse(roster, db.dialect()).filter(|q| counts_rows(q)) else {
             continue;
         };
         let SetExpr::Select(s) = eligible.body.as_mut() else {
@@ -94,8 +94,8 @@ pub(super) fn observed(
 
 /// Project the bound's MAX and SUM over the declared dated rows. The census identifies
 /// the measured column, so a neighboring date or an unrelated numeric field cannot supply it.
-fn daily_aggregates(daily: &str, census: &str) -> Option<[String; 2]> {
-    let daily = parse(daily)?;
+fn daily_aggregates(daily: &str, census: &str, dialect: SqlDialectKind) -> Option<[String; 2]> {
+    let daily = parse(daily, dialect)?;
     let [_, count] = select(&daily)?.projection.as_slice() else {
         return None;
     };
@@ -103,7 +103,7 @@ fn daily_aggregates(daily: &str, census: &str) -> Option<[String; 2]> {
     if !matches!(count, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
         return None;
     }
-    let census = parse(census)?;
+    let census = parse(census, dialect)?;
     let [lower, _] = select(&census)?.projection.as_slice() else {
         return None;
     };

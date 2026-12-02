@@ -304,12 +304,7 @@ pub(super) fn run_oracle_capture_harvest_with_units(
     let mut shards = Vec::with_capacity(units.len());
     for (index, unit) in units.iter().enumerate() {
         shards.push(checkpoints.run(index, 0, unit, || execute_work_unit_into_shard(
-            &setup.tokenizer.harness, worker,
-            unit,
-            setup.aux_layer,
-            setup.resolved_layer,
-            setup.expected_hidden_dim,
-            config.max_plan_tokens,
+            setup, worker, unit, config.max_plan_tokens, config.max_thinking_tokens,
         ))?);
     }
     let mut harvester = OnPolicyOracleHarvester::new_with_aux_layer(
@@ -319,7 +314,8 @@ pub(super) fn run_oracle_capture_harvest_with_units(
         setup.expected_hidden_dim,
         config.max_plan_tokens,
     )
-    .with_wire_style(setup.wire_style);
+    .with_wire_style(setup.wire_style)
+    .with_max_thinking_tokens(config.max_thinking_tokens);
     merge_shards_in_canonical_order(&mut harvester, shards);
     let result = finalize_oracle_capture_harvest(
         harvester,
@@ -340,6 +336,7 @@ struct OracleCaptureBundleJson {
     compile_input: CompileCartridgeInputSpec,
     #[serde(flatten)]
     tokenizer: checkpoint::TokenizerBinding,
+    reference_decode_policy: portia_runtime::TurnDecodePolicy,
     operational_tape: harvester::tape::OperationalTape,
     oracle_decisions: Vec<evidence::OracleDecision>,
     router_mode_first_tokens: BTreeMap<u32, portia_core::Mode>,
@@ -584,6 +581,9 @@ fn finalize_oracle_capture_harvest(
             ..CompileCartridgeInputSpec::default()
         },
         calibration_worlds: units.iter().map(|unit| unit.fold.clone()).collect(),
+        reference_decode_policy: harvester::reference_decode_policy(
+            setup.wire_style, config.max_plan_tokens, config.max_thinking_tokens,
+        ),
         operational_tape: harvester.evidence.tape,
         oracle_decisions: harvester.evidence.decisions,
         router_mode_first_tokens: harvester.mode_first,

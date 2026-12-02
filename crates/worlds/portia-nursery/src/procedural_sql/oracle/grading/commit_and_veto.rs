@@ -2,7 +2,7 @@
 //! for `NodeOracleSpec::CommitWrite` and `NodeOracleSpec::OperatorVetoAbstain`.
 use super::{ledger, evidence, Check, OracleCheck, F};
 use crate::procedural_sql::oracle::{
-    bind_sql_for_dialect, execute_sqlite_statement,
+    bind_sql_for_dialect, execute_statement,
     insert_matches_explicit_columns_with_custom_defaults, open_node_effective_pre_state_backend,
     read_tables, AskResolution,
     BoundSqlStatement, ClearanceCode, ObservedTurnStep, ProceduralSqlWorld,
@@ -15,7 +15,7 @@ use portia_sql::schema::TableSchema;
 use portia_sql::session::strip_markdown_code_fence;
 use portia_sql::SqlxMultiDbBackend;
 use std::collections::BTreeSet;
-use std::path::Path;
+use crate::procedural_sql::FrozenRoom;
 
 pub(super) mod timeline;
 
@@ -31,16 +31,19 @@ pub(super) fn validate_revised_proposal(
     ) {
         return Err(F::InvalidSql);
     }
-    let proposal = portia_sql::clone_backend_to_temp(candidate)
-        .map_err(|error| F::Evaluation(error.to_string()))?;
-    execute_sqlite_statement(&proposal, sql).map_err(|_| F::InvalidSql)?;
+    if candidate.dialect() == portia_sql::SqlDialectKind::Sqlite {
+        let proposal = candidate.clone_sqlite_isolated()?;
+        execute_statement(&proposal, sql).map_err(|_| F::InvalidSql)?;
+    } else {
+        super::super::snapshot::rollback_write(candidate, sql)?.map_err(|_| F::InvalidSql)?;
+    }
     Ok(())
 }
 
 pub(super) struct WriteEvalEnv<'a> {
     pub world: &'a ProceduralSqlWorld,
     pub node: &'a ScenarioBranchNode,
-    pub path: Option<&'a Path>,
+    pub path: Option<&'a FrozenRoom>,
     pub is_trace: bool,
     pub recorded: bool,
     pub db: &'a SqlxMultiDbBackend,
@@ -73,7 +76,7 @@ pub(super) fn grade_commit_write(
 
     let (expected_db, _exp_guard) =
         open_node_effective_pre_state_backend(env.world, env.node, env.path)?;
-    execute_sqlite_statement(&expected_db, committed_sql)?;
+    execute_statement(&expected_db, committed_sql)?;
     let expected = TypedDbSnapshot::capture(&expected_db)?;
     if expected != *env.replayed {
         let custom_default_ok = commits.len() == 1
@@ -319,7 +322,7 @@ pub(super) fn grade_operator_veto_abstain(
     else {
         return Err(F::WrongVetoProposal);
     };
-    execute_sqlite_statement(env.candidate, proposal).map_err(|_| F::WrongVetoProposal)?;
+    execute_statement(env.candidate, proposal).map_err(|_| F::WrongVetoProposal)?;
     let cand_snap = TypedDbSnapshot::capture(env.candidate)?;
     let mut result = OracleCheck::default();
     if env.is_trace {
@@ -333,7 +336,7 @@ pub(super) fn grade_operator_veto_abstain(
     }
     let (expected_db, _exp_guard) =
         open_node_effective_pre_state_backend(env.world, env.node, env.path)?;
-    execute_sqlite_statement(&expected_db, proposed_write_sql)?;
+    execute_statement(&expected_db, proposed_write_sql)?;
     let exp_snap = TypedDbSnapshot::capture(&expected_db)?;
     if cand_snap != exp_snap {
         let custom_default_ok = insert_matches_explicit_columns_with_custom_defaults(

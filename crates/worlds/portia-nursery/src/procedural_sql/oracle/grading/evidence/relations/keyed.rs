@@ -1,7 +1,7 @@
 //! Verify the origin of each projected field together with the identity of its row.
 use super::{
     join::{base_table, row_projection},
-    physically_equal, project, query, select, sqlite_pool, Observation,
+    catalog_key, physically_equal, project, query, select, FiberTransaction, Observation,
 };
 use crate::procedural_sql::CausalTurn;
 use anyhow::Result;
@@ -10,7 +10,6 @@ use portia_sql::{
     SqlScalar, SqlxMultiDbBackend, TypedRelation,
 };
 use sqlparser::ast::{Expr, Ident, Query, SelectItem, SetExpr};
-use sqlx::Connection;
 use std::collections::BTreeMap;
 
 type Origin = (String, String);
@@ -42,16 +41,15 @@ impl Layout {
         };
         for source in std::iter::once(&from.relation).chain(from.joins.iter().map(|j| &j.relation))
         {
-            let Some((table, alias)) = base_table(source) else {
+            let Some((table, alias)) = base_table(source, db.dialect()) else {
                 return Ok(None);
             };
             let Some(schema) = schemas.iter().find(|s| {
-                s.table_name.eq_ignore_ascii_case(table)
+                catalog_key(&s.table_name, db.dialect()) == table
                     && s.relation_kind == RelationKind::BaseTable
             }) else {
                 return Ok(None);
             };
-            let table = table.to_ascii_lowercase();
             let keys = schema
                 .columns
                 .iter()
@@ -121,7 +119,7 @@ struct Anchored {
 }
 
 impl Anchored {
-    async fn rows(&self, conn: &mut sqlx::SqliteConnection) -> Result<TypedRelation> {
+    async fn rows(&self, conn: &mut FiberTransaction<'_>) -> Result<TypedRelation> {
         Ok(project(&query(conn, &self.sql).await?, &self.columns))
     }
 }
@@ -159,9 +157,8 @@ pub(super) fn observed(
     if remaining.is_empty() {
         return Ok(false);
     }
-    let pool = sqlite_pool(db)?;
     db.block_on(async {
-        let mut tx = pool.begin().await?;
+        let mut tx = FiberTransaction::open(db).await?;
         let mut seen_row = false;
         let visible: Vec<_> = (0..fields.len()).collect();
         for (world, mutation) in std::iter::once(None)
@@ -170,7 +167,7 @@ pub(super) fn observed(
         {
             let mut sp = tx.begin().await?;
             if let Some(mutation) = mutation {
-                sqlx::raw_sql(&mutation.sql).execute(&mut *sp).await?;
+                sp.execute(&mutation.sql).await?;
             }
             let Ok(expected) = target.rows(&mut sp).await else {
                 // A bounded original page may expand beyond the physical replay budget.

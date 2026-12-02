@@ -525,7 +525,7 @@ pub fn calibration_corpus_for_channel(
     };
     let _ = visibility;
     let mut corpus = Vec::with_capacity(count + count.div_ceil(ArcTemplate::REPORTED.len()));
-    for index in 0..count {
+    for index in super::calibration::seed_indices().take(count) {
         let pack = calibration_pack(seed, index);
         let world_seed = sampled_seed(OperationalWorldPurpose::Calibration, seed, index);
         let rows = operational_rows(world_seed, band);

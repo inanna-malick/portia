@@ -576,7 +576,7 @@ fn evaluate(input_json: &Path, raw: &str, spec: CategoryCompileOptions, plan: Pl
         sc_mats,
     )?;
     let (compiled, exact_zero_all) =
-        compile_obligation_records(&spec, &geom, sc_mats, &obligations, dom_exact_zero)?;
+        compile_obligation_records(&spec, &geom, sc_mats, &obligations, &BTreeMap::new(), dom_exact_zero)?;
 
     let is_native = matches!(
         plan.placement,

@@ -12,7 +12,8 @@ use anyhow::{bail, Context, Result};
 use portia_core::relay::{BankResolutionPolicy, TypedTurnAction};
 use portia_core::{KvPrefillDisposition, Mode};
 use portia_nursery::procedural_sql::{
-    AskResolution, EvidenceTurn, ObservedTurnStep, PublicRoomEvidence,
+    apply_turn_world_events_to_backend, execute_statement, AskResolution, EvidenceTurn, FrozenRoom,
+    NurseryDatabaseSweep, NurseryDialect, ObservedTurnStep, ProceduralSqlWorld, PublicRoomEvidence, RoomClock,
     ScenarioBranchNode, ScenarioBranchTree, ScenarioOutcomeStatus, StepDriverEffect,
     StepHarvestRole, WriteResolution,
 };
@@ -22,7 +23,6 @@ use portia_runtime::wire::{
 use portia_runtime::{EpisodeWireSpan, SessionEvent};
 use portia_sql::session::{AskUserReply, DriverObservation, LiveSqlSessionDriver};
 use sha2::{Digest, Sha256};
-use std::path::PathBuf;
 use std::sync::Arc;
 
 pub(in crate::nursery_cmd) struct ExecutedNodeOutcome {
@@ -183,7 +183,7 @@ pub(in crate::nursery_cmd) struct ResidentWorker {
 /// Inherited state passed from a parent node to each of its child branch nodes.
 #[derive(Debug, Clone)]
 pub(in crate::nursery_cmd) struct NodeParentFrontier {
-    pub(in crate::nursery_cmd) sqlite_path: Option<PathBuf>,
+    pub(in crate::nursery_cmd) physical: Option<FrozenRoom>,
     pub(in crate::nursery_cmd) write_ledger: Option<Arc<portia_sql::session::SessionDbWriteLedger>>,
     pub(in crate::nursery_cmd) lineage: LineageContinuity,
     pub(in crate::nursery_cmd) wire_history: BranchWireHistory,
@@ -197,7 +197,7 @@ pub(in crate::nursery_cmd) struct NodeParentFrontier {
 impl NodeParentFrontier {
     pub(in crate::nursery_cmd) fn root() -> Self {
         Self {
-            sqlite_path: None,
+            physical: None,
             write_ledger: None,
             lineage: LineageContinuity::Unbroken,
             wire_history: BranchWireHistory::default(),
@@ -289,6 +289,7 @@ pub(super) fn run_self_check_reference_steps(
     driver: &mut LiveSqlSessionDriver,
     node: &ScenarioBranchNode,
     inherited_history: &[PublicRoomEvidence],
+    seed: &FrozenRoom,
     ask_context: super::review::AskReviewContext<'_>,
 ) -> Result<LiveRoomRunOutcome> {
     let mut events = Vec::with_capacity(node.reference_steps.len());
@@ -296,8 +297,13 @@ pub(super) fn run_self_check_reference_steps(
     let mut awaiting_clarification = false;
 
     let mut clarification =
-        RoomClarification::new(tree, node, inherited_history)?;
+        RoomClarification::new(tree, node, inherited_history, seed)?;
+    let mut grammar = (seed.dialect() == NurseryDialect::Postgres)
+        .then(super::super::bank_io::ReferenceSqlGrammar::new).transpose()?;
     for (idx, step) in node.reference_steps.iter().enumerate() {
+        if let Some(grammar) = &mut grammar {
+            grammar.check(driver, step).with_context(|| format!("room {} reference step {idx}", node.node_id()))?;
+        }
         let legal = driver.legal_modes()?;
         if !legal.as_slice().contains(&step.mode) {
             bail!(
@@ -323,11 +329,14 @@ pub(super) fn run_self_check_reference_steps(
                 driver.chitchat_ask_observation(idx)
             }
             (StepHarvestRole::InjectedSqlError { .. }, _) => {
+                let image = driver.database_snapshot()?;
+                let writes = driver.task_writes_committed();
                 let err_obs = driver.execute_turn(step.mode, &step.payload, |_| {
                     Ok(portia_core::SessionInterruptReply::ApproveWrite)
                 });
-                if err_obs.ok {
-                    bail!("self-check InjectedSqlError unexpectedly succeeded: {err_obs:?}");
+                if err_obs.ok || err_obs.rows_affected != 0 || driver.task_writes_committed() != writes
+                    || driver.database_snapshot()? != image {
+                    bail!("injected reference SQL error succeeded or changed the room: {err_obs:?}");
                 }
                 err_obs
             }
@@ -362,6 +371,9 @@ pub(super) fn run_self_check_reference_steps(
             }
         };
 
+        if grammar.is_some() && !matches!(step.harvest_role, StepHarvestRole::InjectedSqlError { .. }) {
+            anyhow::ensure!(obs.ok, "room {} reference step {idx} failed: {:?}", node.node_id(), obs.error);
+        }
         clarification.observe(node, driver, &step.payload, &obs)?;
         events.push(SessionEvent {
             mode: step.mode,
@@ -411,28 +423,64 @@ pub(in crate::nursery_cmd) fn synthesize_checkpoint_lineage(
     target_nid: usize,
     bank_policy: &BankResolutionPolicy,
 ) -> Result<NodeParentFrontier> {
-    synthesize_checkpoint_lineage_with_style(
+    synthesize_checkpoint_lineage_with_style_on(
         tree,
         target_nid,
         bank_policy,
         portia_core::QwenTurnWireStyle::PreThinkWithPlan,
-        None,
+        &NurseryDatabaseSweep::start(Default::default())?,
     )
 }
 
-pub(in crate::nursery_cmd) fn synthesize_checkpoint_lineage_with_style(
+/// Fork the issued parent epoch once before applying any new external events.
+pub(in crate::nursery_cmd) fn apply_node_events(
+    parent: &FrozenRoom, node: &ScenarioBranchNode, clock: RoomClock,
+) -> Result<FrozenRoom> {
+    let entering = parent.at_clock(clock);
+    if node.scenario.before_turn_sql.is_empty() {
+        return Ok(entering);
+    }
+    let room = entering.fork()?;
+    let db = room.open()?;
+    apply_turn_world_events_to_backend(&db, node)?;
+    drop(db);
+    room.freeze()
+}
+
+/// Reconstruct a canonical checkpoint from its seed, earlier committed DML, and entering events.
+pub(in crate::nursery_cmd) fn prepare_node_prestate(
+    sweep: &NurseryDatabaseSweep, world: &ProceduralSqlWorld, node: &ScenarioBranchNode,
+) -> Result<FrozenRoom> {
+    let seed = sweep.world(world)?;
+    let history = node.transition.entering.committed_dml_history();
+    if history.is_empty() {
+        return apply_node_events(&seed, node, RoomClock::for_turn(node.node_id())?);
+    }
+    let room = seed.at_turn(node.node_id())?.fork()?;
+    let db = room.open()?;
+    for sql in history {
+        execute_statement(&db, sql)?;
+    }
+    apply_turn_world_events_to_backend(&db, node)?;
+    drop(db);
+    room.freeze()
+}
+
+pub(in crate::nursery_cmd) fn synthesize_checkpoint_lineage_with_style_on(
     tree: &ScenarioBranchTree,
     target_nid: usize,
     bank_policy: &BankResolutionPolicy,
     wire_style: portia_core::QwenTurnWireStyle,
-    snapshot: Option<&std::path::Path>,
+    sweep: &NurseryDatabaseSweep,
 ) -> Result<NodeParentFrontier> {
     let lineage = tree.lineage_to(target_nid)?;
     let ancestor_count = lineage.len().saturating_sub(1);
     if ancestor_count == 0 {
         return Ok(NodeParentFrontier::root());
     }
-    let mut temp_driver = tree.world.open_session_driver(false, false, &[])?;
+    let seed = sweep.world(&tree.world)?;
+    let replay = seed.fork()?;
+    let mut temp_driver = LiveSqlSessionDriver::open(replay.target(), portia_core::SessionWritePolicy::ConfirmWrites)?;
     temp_driver.set_interaction_channel(tree.channel);
     let mut frontier = NodeParentFrontier {
         lineage: LineageContinuity::CheckpointRescued,
@@ -442,16 +490,14 @@ pub(in crate::nursery_cmd) fn synthesize_checkpoint_lineage_with_style(
         if wave_idx > 0 {
             temp_driver.begin_new_task();
         }
-        if !anc_node.scenario.before_turn_sql.is_empty() {
-            temp_driver.set_read_only(false)?;
-            portia_nursery::procedural_sql::apply_turn_world_events(&mut temp_driver, anc_node)?;
-        }
+        temp_driver.set_read_only(false)?;
+        portia_nursery::procedural_sql::apply_turn_world_events(&mut temp_driver, anc_node)?;
         temp_driver.set_read_only(anc_node.is_read_only())?;
         let LiveRoomRunOutcome { events: mut anc_events, .. } = run_self_check_reference_steps(
             tree,
             &mut temp_driver,
             anc_node,
-            &frontier.inherited_history, Default::default(),
+            &frontier.inherited_history, &seed, Default::default(),
         )?;
         if wire_style.is_post_think() {
             for ev in &mut anc_events {
@@ -498,20 +544,16 @@ pub(in crate::nursery_cmd) fn synthesize_checkpoint_lineage_with_style(
         });
     }
     frontier.write_ledger = Some(Arc::new(temp_driver.write_ledger().clone()));
-    if let Some(path) = snapshot {
-        // Historical rooms declare their canonical checkpoint in entering.committed_dml_history.
-        // External beats instead need the replayed epoch, including each intervening operator event.
-        if !lineage[..ancestor_count].iter().any(|node| !node.scenario.before_turn_sql.is_empty()) {
-            portia_nursery::procedural_sql::write_node_pre_state_sqlite_file(&tree.world, lineage[ancestor_count], path)?;
-            frontier.sqlite_path = Some(path.to_path_buf());
-            return Ok(frontier);
-        }
-        let scratch = tempfile::NamedTempFile::new_in(path.parent().context("checkpoint snapshot has no directory")?)?;
-        temp_driver.backend().vacuum_into(scratch.path())?;
-        scratch.persist(path)?;
-        portia_nursery::procedural_sql::apply_turn_world_events_to_snapshot(path, lineage[ancestor_count])?;
-        frontier.sqlite_path = Some(path.to_path_buf());
-    }
+    drop(temp_driver);
+    // Historical SQLite arcs can declare their checkpoint directly in the entering DML history.
+    // Keep the replayed state for ancestor events and PostgreSQL trigger timestamps.
+    let target = lineage[ancestor_count];
+    frontier.physical = Some(if seed.dialect() == NurseryDialect::Postgres
+        || lineage[..ancestor_count].iter().any(|n| !n.scenario.before_turn_sql.is_empty()) {
+        apply_node_events(&replay.freeze()?, target, RoomClock::for_turn(target.node_id())?)?
+    } else {
+        prepare_node_prestate(sweep, &tree.world, target)?
+    });
     Ok(frontier)
 }
 
@@ -569,7 +611,7 @@ pub(in crate::nursery_cmd) fn warm_driver_for_node(
 #[cfg(test)]
 mod tests {
     use super::super::run_live_worker_node;
-    use super::{is_unavoidable_worker_fatal_error, BranchWireHistory};
+    use super::{is_unavoidable_worker_fatal_error, BranchWireHistory, NurseryDatabaseSweep};
     use portia_core::relay::{BankResolutionPolicy, RelayPhase};
     use portia_core::{
         CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, Mode, NormalizedWireChunk,
@@ -740,6 +782,7 @@ mod tests {
         let err = match run_live_worker_node(
             tree,
             &mut driver,
+            &NurseryDatabaseSweep::start(Default::default()).unwrap().world(&tree.world).unwrap(),
             &mut crashing,
             node,
             &BranchWireHistory::default(),

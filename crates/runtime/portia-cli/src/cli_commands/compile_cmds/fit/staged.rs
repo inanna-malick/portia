@@ -27,6 +27,7 @@ pub(super) fn layout(
     input: &Path,
     category: Option<&CategoryV2CompileInputSpec>,
     installed: Option<&Path>,
+    mode: CompilationMode,
 ) -> Result<Option<OnlineLayout>> {
     if let Some(raw) =
         portia_compiler::cartridge_compile::category_v2::topic_fence::read_capture(input)?
@@ -59,7 +60,7 @@ pub(super) fn layout(
             opts.placement_measurements.as_ref(),
         )?);
     }
-    let spec = portia_sql::recipes::read_sql_fit_capture(input, installed)?;
+    let spec = portia_sql::recipes::read_sql_fit_capture(input, installed, mode)?;
     if spec.fit_evidence.physical_histories.is_empty() {
         return Ok(None);
     }

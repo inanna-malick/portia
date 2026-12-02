@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use super::discourse::DiscourseWorldSpec;
 use super::morphism::TwinPair;
 use super::reduction::ReductionWorldSpec;
-use super::tape::{ChoiceTape, LatentRootId};
+use super::tape::{CategoryPartition, ChoiceTape, LatentRootId};
 
 pub use bank::{CategoryScenarioBankJson, CategoryWorldSpec, TwinArmRole, TwinTargetSide};
 pub use values::{RationalValue, SemanticValue};
@@ -140,29 +140,30 @@ pub enum QuantityUnit {
 }
 
 impl QuantityUnit {
-    pub const ALL: [Self; 25] = {
+    pub const ALL: [Self; 33] = {
         use crate::category::reduction::quantitative::{Domain, UnitScale};
         let general = [
             Self::Dimensionless, Self::Items, Self::Minutes, Self::Hours, Self::Days,
             Self::Meters, Self::Kilograms, Self::Credits, Self::PercentPoints,
         ];
-        let mut all = [Self::Dimensionless; 25];
+        let mut all = [Self::Dimensionless; 33];
         let mut index = 0;
         while index < general.len() {
             all[index] = general[index];
             index += 1;
         }
-        let mut domain_index = 0;
-        while domain_index < 8 {
-            let domain = if domain_index < 4 {
-                Domain::FIT[domain_index]
-            } else {
-                Domain::DEV[domain_index - 4]
-            };
-            all[index] = Self::Quantitative { domain, scale: UnitScale::Native };
-            all[index + 1] = Self::Quantitative { domain, scale: UnitScale::Subdivision };
-            index += 2;
-            domain_index += 1;
+        let mut partition_index = 0;
+        while partition_index < CategoryPartition::ALL.len() {
+            let domains = Domain::inventory(CategoryPartition::ALL[partition_index]);
+            let mut domain_index = 0;
+            while domain_index < domains.len() {
+                let domain = domains[domain_index];
+                all[index] = Self::Quantitative { domain, scale: UnitScale::Native };
+                all[index + 1] = Self::Quantitative { domain, scale: UnitScale::Subdivision };
+                index += 2;
+                domain_index += 1;
+            }
+            partition_index += 1;
         }
         all
     };

@@ -1,4 +1,6 @@
 use super::write_postthink_smoke_bank_at;
+use crate::WorkerSharing;
+use crate::nursery_cmd::scenario_tree::bank_io::BankSchemaRequest;
 use crate::nursery_cmd::{
     load_scenario_bank_json, run_oracle_capture_harvest_configured, run_procedural_nursery_tree_sweep,
     NurseryDecodePreset, OracleCaptureHarvestConfig, ProceduralTreeRunConfig,
@@ -28,10 +30,25 @@ fn rollout_report_siblings_reuse_reference_trees_and_merge_measured_rows() -> Re
     let quoted = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', "'\\''"));
     let family = "Qwen/Qwen3.5-0.8B";
     let model = checkpoint.to_str().context("checkpoint path is not UTF-8")?;
-    let worker = format!(
-        "env CUDA_VISIBLE_DEVICES='' HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 {} {} --model-path {} --model-family {family} --cartridge-json none",
-        quoted(Path::new(&python)), quoted(&scripts.join("portia_qwen_stdio_worker.py")), quoted(&checkpoint)
+    let relocated_scripts = dir.path().join("colab-package/scripts");
+    fs::create_dir_all(&relocated_scripts)?;
+    for entry in fs::read_dir(&scripts)? {
+        let path = entry?.path();
+        if path.is_file() && path.extension().is_some_and(|extension| extension == "py") {
+            fs::copy(&path, relocated_scripts.join(path.file_name().unwrap()))?;
+        }
+    }
+    for name in ["worker_common", "qwen_worker", "portia_schemas"] {
+        let copy = Command::new("cp").arg("-R").arg(scripts.join(name))
+            .arg(&relocated_scripts).status()?;
+        ensure!(copy.success(), "copy worker package {name}");
+    }
+    let worker_at = |scripts: &Path| format!(
+        "PORTIA_SCRIPTS_DIR={0} PYTHONPATH={0} CUDA_VISIBLE_DEVICES='' HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 {1} -u {2} --model-path {3} --model-family {family} --cartridge-json none",
+        quoted(scripts), quoted(Path::new(&python)), quoted(&scripts.join("portia_qwen_stdio_worker.py")), quoted(&checkpoint)
     );
+    let worker = worker_at(&scripts);
+    let relocated_worker = worker_at(&relocated_scripts);
     let launch = WorkerLaunchOptions { model_family: Some(family.into()), ..Default::default() };
     let bank_file = dir.path().join("calibration.json");
     write_postthink_smoke_bank_at(&bank_file, Some(ArcTemplate::DispatchWatermark), 2)?;
@@ -72,7 +89,7 @@ fn rollout_report_siblings_reuse_reference_trees_and_merge_measured_rows() -> Re
     }
     assert_eq!(reports.len(), 2);
     let trees = bank.trees.iter().map(|tree|
-        bank.prepare_tree(tree.clone(), None, false, None, 1, Some(&bank_file)).map(|(tree, _)| tree)
+        bank.prepare_tree(tree.clone(), None, BankSchemaRequest::Recorded, None, 1, Some(&bank_file)).map(|(tree, _)| tree)
     ).collect::<Result<Vec<_>>>()?;
     let config = OracleCaptureHarvestConfig {
         model_family: family.into(), checkpoint_dir: Some(checkpoint.clone()),
@@ -80,19 +97,22 @@ fn rollout_report_siblings_reuse_reference_trees_and_merge_measured_rows() -> Re
         channel: bank.channel, seed: bank.seed, episodes: 2, jobs: 1, target_layer: Some(1),
         ..Default::default()
     };
-    let run = |name: &str, inputs: &[usize], jobs: usize, output: &Path, expected_fresh: usize| -> Result<_> {
+    let run = |name: &str, inputs: &[usize], jobs: usize, worker_sharing: WorkerSharing, output: &Path, expected_fresh: usize| -> Result<_> {
         let capture = output.join(format!("{name}.json"));
         let trace = output.join(format!("{name}.trace.jsonl"));
         let launch = WorkerLaunchOptions { trace_jsonl: Some(trace.clone()), ..launch.clone() };
         let config = OracleCaptureHarvestConfig {
             rollout_reports: inputs.iter().map(|&i| (reports[i].0.clone(), bank_sha.clone())).collect(),
-            jobs,
+            jobs, worker_sharing,
+            // A sibling can explicitly request the cap used by the default reference capture.
+            max_thinking_tokens: (!inputs.is_empty()).then_some(512),
             ..config.clone()
         };
+        let mounted_worker = if inputs.is_empty() { &worker } else { &relocated_worker };
         let receipt = run_oracle_capture_harvest_configured(
-            model, &CartridgeRequestSpec::UnpatchedBase, Some(&worker), &launch, &config, &capture,
+            model, &CartridgeRequestSpec::UnpatchedBase, Some(mounted_worker), &launch, &config, &capture,
         )?;
-        assert_physical_launches(&trace, jobs)?;
+        assert_physical_launches(&trace, jobs, worker_sharing)?;
         let bundle: serde_json::Value = serde_json::from_slice(&fs::read(&capture)?)?;
         let fit: FitEvidence = serde_json::from_value(bundle["fit_evidence"].clone())?;
         let sidecar = bundle["activations_safetensors"].as_str().context("missing activation sidecar")?;
@@ -114,20 +134,23 @@ fn rollout_report_siblings_reuse_reference_trees_and_merge_measured_rows() -> Re
         }
         Ok((receipt.total_captured_states, fit.physical_histories.rollout_rows, activation_sha))
     };
-    let base = run("base", &[], 1, dir.path(), 4)?;
+    // Independent processes publish the reference trees. Shared workers in the relocated
+    // package subsequently attach those trees and acquire only new rollout evidence.
+    use WorkerSharing::{ProcessPerJob, SharedVram};
+    let base = run("base", &[], 2, ProcessPerJob, dir.path(), 4)?;
     assert!(base.1.is_empty());
-    let one = run("one", &[0], 1, dir.path(), 0)?;
-    let two = run("two", &[0, 1], 1, dir.path(), 0)?;
+    let one = run("one", &[0], 1, SharedVram, dir.path(), 0)?;
+    let two = run("two", &[0, 1], 1, SharedVram, dir.path(), 0)?;
     assert_eq!(one.0, base.0 + one.1.len());
     assert_eq!(two.0, base.0 + two.1.len());
     assert!(base.0 < one.0 && one.0 < two.0);
     assert_ne!(base.2, one.2);
     assert_ne!(one.2, two.2);
-    assert_eq!(run("duplicate-reversed", &[1, 0, 1], 1, dir.path(), 0)?, two);
+    assert_eq!(run("duplicate-reversed", &[1, 0, 1], 2, SharedVram, dir.path(), 0)?, two);
 
     let parallel = dir.path().join("parallel");
     fs::create_dir(&parallel)?;
-    assert_eq!(run("two", &[0, 1], 4, &parallel, 4)?, two);
+    assert_eq!(run("two", &[0, 1], 4, SharedVram, &parallel, 4)?, two);
     for name in ["two.json", "effective_tokenizer.json", "two.json.activations.safetensors"] {
         let serial = fs::read(dir.path().join(name))?;
         assert!(!serial.is_empty() && serial == fs::read(parallel.join(name))?, "{name} differs across jobs");
@@ -135,7 +158,7 @@ fn rollout_report_siblings_reuse_reference_trees_and_merge_measured_rows() -> Re
     Ok(())
 }
 
-fn assert_physical_launches(trace: &Path, jobs: usize) -> Result<()> {
+fn assert_physical_launches(trace: &Path, jobs: usize, worker_sharing: WorkerSharing) -> Result<()> {
     let mut launches = 0;
     let mut pids = BTreeSet::new();
     let mut slots = BTreeSet::new();
@@ -147,17 +170,23 @@ fn assert_physical_launches(trace: &Path, jobs: usize) -> Result<()> {
             match entry["event"].as_str() {
                 Some("worker_starting") => launches += 1,
                 Some("worker_slot_ready") => {
-                    pids.insert(entry["worker_pid"].as_u64().context("missing physical worker PID")?);
-                    assert!(slots.insert(entry["kv_slot"].as_str().context("missing logical slot ID")?.to_owned()));
+                    let pid = entry["worker_pid"].as_u64().context("missing physical worker PID")?;
+                    let slot = entry["kv_slot"].as_str().context("missing logical slot ID")?;
+                    pids.insert(pid);
+                    assert!(slots.insert((pid, slot.to_owned())), "a physical KV slot was assigned twice");
                 }
                 _ => {}
             }
         }
     }
-    assert_eq!(launches, 1, "expected exactly one stock Qwen process launch");
+    let expected_processes = match worker_sharing {
+        WorkerSharing::SharedVram => 1,
+        WorkerSharing::ProcessPerJob => jobs,
+    };
+    assert_eq!(launches, expected_processes);
     if jobs > 1 {
         assert_eq!(slots.len(), jobs);
-        assert_eq!(pids.len(), 1);
+        assert_eq!(pids.len(), expected_processes);
     }
     Ok(())
 }
@@ -170,8 +199,8 @@ fn check_shared_eval(
     launch: &WorkerLaunchOptions,
     dir: &Path,
 ) -> Result<()> {
-    let run = |jobs| -> Result<_> {
-        let trace = dir.join(format!("eval-{jobs}.jsonl"));
+    let run = |jobs, worker_sharing| -> Result<_> {
+        let trace = dir.join(format!("eval-{jobs}-{worker_sharing:?}.jsonl"));
         let mut report = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
             record_calibration_rollout: true,
             model: model.into(),
@@ -183,13 +212,14 @@ fn check_shared_eval(
             load_bank_path: Some(bank_path.to_owned()),
             only_node: Some(0),
             jobs,
+            worker_sharing,
             max_turns: 1,
             decode_preset: NurseryDecodePreset::WindTunnelRapid,
             structural_only: true,
             ..Default::default()
         })?;
         assert_eq!(report.jobs, jobs);
-        assert_physical_launches(&trace, jobs)?;
+        assert_physical_launches(&trace, jobs, worker_sharing)?;
         let mut used = BTreeSet::new();
         for tree in &mut report.episodes {
             assert_eq!(tree.nodes.len(), 1);
@@ -207,10 +237,12 @@ fn check_shared_eval(
         assert_eq!(used.len(), jobs);
         Ok(report)
     };
-    let serial = run(1)?;
-    let shared = run(4)?;
-    assert_eq!(serial.episodes, shared.episodes);
-    assert_eq!(serial.retained_failures, shared.retained_failures);
-    assert_eq!(serial.structural_scores, shared.structural_scores);
+    let serial = run(1, WorkerSharing::SharedVram)?;
+    for sharing in [WorkerSharing::SharedVram, WorkerSharing::ProcessPerJob] {
+        let parallel = run(4, sharing)?;
+        assert_eq!(serial.episodes, parallel.episodes);
+        assert_eq!(serial.retained_failures, parallel.retained_failures);
+        assert_eq!(serial.structural_scores, parallel.structural_scores);
+    }
     Ok(())
 }

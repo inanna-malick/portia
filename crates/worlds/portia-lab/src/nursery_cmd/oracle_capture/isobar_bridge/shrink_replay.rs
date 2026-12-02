@@ -299,7 +299,8 @@ impl ReplayWorker<'_> {
             self.setup.expected_hidden_dim,
             self.config.max_plan_tokens,
         )
-        .with_wire_style(self.setup.wire_style);
+        .with_wire_style(self.setup.wire_style)
+        .with_max_thinking_tokens(self.config.max_thinking_tokens);
         sink.reset_world_prefix_cache()?;
         let harvest = tree
             .lineage_to(original.node_id)?

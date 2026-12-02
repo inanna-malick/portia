@@ -67,6 +67,7 @@ pub enum PlaytestCommand {
 #[derive(Debug, Clone)]
 pub enum NurseryCommandMode {
     RenderReport {
+        dialect: Option<NurseryDialect>,
         progress_file: Option<PathBuf>,
         from_report_json: PathBuf,
         human_reviews_json: Option<PathBuf>,
@@ -77,6 +78,7 @@ pub enum NurseryCommandMode {
         out_md: Option<PathBuf>,
     },
     BuildBankOnly {
+        dialect: NurseryDialect,
         progress_file: Option<PathBuf>,
         save_bank_json: PathBuf,
         save_subagent_twin_json: Option<PathBuf>,
@@ -104,6 +106,7 @@ pub enum NurseryCommandMode {
     HarvestOracleCapture {
         progress_file: Option<PathBuf>,
         oracle_capture_out: PathBuf,
+        calibration_thinking_tokens: Option<usize>,
         rollout_reports: Vec<PathBuf>,
         stance_probe: Option<PathBuf>,
         precommitment_files:Option<PathBuf>,
@@ -126,6 +129,7 @@ pub enum NurseryCommandMode {
         launch_options: WorkerLaunchOptions,
         target_layer: Option<usize>,
         jobs: usize,
+        worker_sharing: crate::WorkerSharing,
         out_json: Option<PathBuf>,
     },
     Playtest {
@@ -133,6 +137,7 @@ pub enum NurseryCommandMode {
         progress_file: Option<PathBuf>,
     },
     EvalSweep {
+        dialect: NurseryDialect,
         record_calibration_rollout: bool,
         difficulty_tiers: Vec<EvalDifficultyTier>,
         save_subagent_twin_json: Option<PathBuf>,
@@ -162,6 +167,7 @@ pub enum NurseryCommandMode {
         thinking_budget_policy: Option<portia_runtime::ThinkingBudgetPolicy>,
         followup_waves: usize,
         jobs: usize,
+        worker_sharing: crate::WorkerSharing,
         effective_self_check: bool,
         structural_only: bool,
         blind_schema: bool,
@@ -185,8 +191,10 @@ impl NurseryCommandMode {
     pub fn try_from_cli(command: LabCommands) -> Result<Self> {
         let LabCommands::Nursery {
             episodes,
+            calibration_worlds,
             language, flavor, save_surface_twin_json,
             app,
+            dialect,
             channel,
             synth_user,
             scale_band,
@@ -231,6 +239,7 @@ impl NurseryCommandMode {
             from_report_json,
             human_reviews_json,
             oracle_capture_out,
+            calibration_thinking_tokens,
             record_calibration_rollout,
             rollout_reports,
             stance_probe,
@@ -239,6 +248,7 @@ impl NurseryCommandMode {
             shrink_failures,
             target_layer,
             jobs,
+            worker_sharing,
             playtest_dir,
             playtest_mode,
             playtest_payload,
@@ -255,6 +265,14 @@ impl NurseryCommandMode {
         let explicit_act = parse_nursery_act_filter(act.as_deref())?;
         let parsed_channel: InteractionChannel = channel.parse()?;
         let app_filter: NurseryAppFilter = app.parse()?;
+        if dialect.is_some() {
+            ensure!(app_filter != NurseryAppFilter::RustAstHylo, "--dialect applies to the SQL nursery");
+        }
+        if dialect == Some(NurseryDialect::Postgres) {
+            ensure!(oracle_capture_out.is_none() && !build_calibration_bank,
+                "SQL cartridge calibration uses SQLite worlds");
+            ensure!(playtest_dir.is_none(), "interactive playtest directories store SQLite sessions");
+        }
         if decode_preset != crate::nursery_cmd::NurseryDecodePreset::Release || thinking_budget_policy.is_some() {
             ensure!(app_filter == NurseryAppFilter::Sql && !bank_only
                 && !build_calibration_bank && from_report_json.is_none() && playtest_dir.is_none()
@@ -266,7 +284,19 @@ impl NurseryCommandMode {
             && episodes.is_none() && branch_factor.is_none() && user_turns.is_none()
             && followup_waves == 0 && max_nodes == 750 && scale_band == "stratified";
         let act_filter = explicit_act.or(standard_default.then_some(NurseryActFilter::ThreeAct));
-        let episodes = episodes.unwrap_or(8);
+        let generate_calibration = (build_calibration_bank || oracle_capture_out.is_some())
+            && load_bank_json.is_none();
+        ensure!(calibration_worlds.is_none() || (generate_calibration && app_filter == NurseryAppFilter::Sql),
+            "--calibration-worlds requires a new SQL calibration bank or oracle capture");
+        let episodes = if generate_calibration {
+            let count = calibration_worlds.map(|count| count.0).or(episodes)
+                .unwrap_or(portia_nursery::procedural_sql::DEFAULT_CALIBRATION_WORLD_COUNT);
+            ensure!((1..=crate::nursery_cmd::MAX_ORACLE_TRAIN_EPISODES).contains(&count),
+                "calibration --episodes must be in 1..={}", crate::nursery_cmd::MAX_ORACLE_TRAIN_EPISODES);
+            count
+        } else {
+            episodes.unwrap_or(8)
+        };
         // Transfer fixtures embed their revision and data hashes. Every caller authenticates
         // the same corpus, regardless of an evaluation's random seed.
         let seed = if explicit_act == Some(NurseryActFilter::Transfer) { Some(0) } else { seed };
@@ -401,6 +431,7 @@ impl NurseryCommandMode {
                 );
             }
             return Ok(Self::RenderReport {
+                dialect,
                 progress_file,
                 from_report_json: src_report_path,
                 human_reviews_json,
@@ -431,6 +462,9 @@ impl NurseryCommandMode {
 
         let parsed_scale_band = parse_nursery_scale_band(&scale_band)?;
         let synth_mode: NurserySynthMode = synth_user.parse()?;
+        ensure!(oracle_capture_out.is_none() || load_bank_json.is_none()
+            || matches!(synth_mode, NurserySynthMode::Deterministic | NurserySynthMode::Oracle),
+            "capturing a loaded calibration bank requires offline replay of its stored prompts");
         if explicit_act == Some(NurseryActFilter::Transfer) {
             ensure!(save_bank_json.is_none() || only_episode.is_none(),
                 "the external transfer bank contains all pinned cases; use --only-episode on evaluation without saving a slice");
@@ -538,6 +572,7 @@ impl NurseryCommandMode {
             return Ok(Self::HarvestOracleCapture {
                 progress_file,
                 oracle_capture_out: capture_out_path,
+                calibration_thinking_tokens,
                 rollout_reports,
                 stance_probe,
                 precommitment_files,
@@ -559,6 +594,7 @@ impl NurseryCommandMode {
                 launch_options,
                 target_layer,
                 jobs: jobs.max(1),
+                worker_sharing,
                 out_json,
             });
         }
@@ -574,6 +610,7 @@ impl NurseryCommandMode {
                 );
             }
             return Ok(Self::BuildBankOnly {
+                dialect: dialect.unwrap_or_default(),
                 progress_file,
                 save_bank_json: save_path,
                 save_subagent_twin_json,
@@ -611,6 +648,7 @@ impl NurseryCommandMode {
         }
 
         Ok(Self::EvalSweep {
+            dialect: dialect.unwrap_or_default(),
             record_calibration_rollout,
             save_subagent_twin_json,
             surface, save_surface_twin_json,
@@ -638,6 +676,7 @@ impl NurseryCommandMode {
             thinking_budget_policy,
             followup_waves,
             jobs: jobs.max(1),
+            worker_sharing,
             effective_self_check,
             structural_only,
             blind_schema,

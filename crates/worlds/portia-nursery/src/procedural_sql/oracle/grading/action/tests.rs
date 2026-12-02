@@ -31,23 +31,33 @@ fn trial_driver(driver: &LiveSqlSessionDriver) -> LiveSqlSessionDriver {
 
 #[test]
 fn rollout_sql_read_proves_the_committed_cursor_and_skips_exploration_and_equivalents() {
-    let tree = tree();
+    for dialect in [NurseryDialect::Sqlite, NurseryDialect::Postgres] {
+        check_read_correction(dialect);
+    }
+}
+
+fn check_read_correction(dialect: NurseryDialect) {
+    let sweep = NurseryDatabaseSweep::start(dialect).unwrap();
+    let tree = tree().for_dialect(dialect).unwrap();
+    let seed = sweep.world(&tree.world).unwrap();
     let node = &tree.nodes[0];
     let NodeOracleSpec::ReadQuery { reference_sql, .. } = &node.oracle else {
         panic!()
     };
-    let canonical = replay_lineage_on_live_driver(&tree, node.node_id()).unwrap();
-    let pre = tempfile::NamedTempFile::new().unwrap();
-    write_node_pre_state_sqlite_file(&tree.world, node, pre.path()).unwrap();
+    let canonical = replay_lineage_on_database(&tree, node.node_id(), &seed).unwrap();
+    let entry = seed.fork().unwrap();
+    apply_turn_world_events_to_backend(&entry.open().unwrap(), node).unwrap();
+    let pre = entry.freeze().unwrap();
     let mut seen = false;
-    replay_lineage_checking_target_steps(&tree, node.node_id(), |driver, index, step| {
+    replay_lineage_checking_target_steps_on(&tree, node.node_id(), &seed, |driver, index, step| {
         if step.mode != Mode::Read || step.payload != *reference_sql {
             return Ok(());
         }
         seen = true;
         for (suffix, wrong) in [(" LIMIT 1;", true), (" ASC;", false)] {
             let sql = format!("{}{suffix}", reference_sql.trim_end_matches(';'));
-            let mut trial = trial_driver(driver);
+            let mut trial = LiveSqlSessionDriver::from_backend(pre.fork()?.open()?, SessionWritePolicy::ConfirmWrites)?;
+            trial.mark_all_tables_probed()?;
             let reply = trial.execute_turn(Mode::Read, &sql, |_| unreachable!());
             assert!(reply.ok, "{:?}", reply.error);
             let observed = EvidenceTurn::from_recorded(
@@ -62,7 +72,7 @@ fn rollout_sql_read_proves_the_committed_cursor_and_skips_exploration_and_equiva
                     &tree,
                     node,
                     driver,
-                    pre.path(),
+                    &pre,
                     &canonical.inherited_history,
                     &canonical.observed_steps[..index],
                     &observed,
@@ -148,7 +158,7 @@ fn rollout_sql_read_repairs_witnessed_bind_error_only_from_disclosed_schema() {
                     &tree,
                     node,
                     state,
-                    pre.path(),
+                    &FrozenRoom::sqlite_path(pre.path()),
                     &canonical.inherited_history,
                     &canonical.observed_steps[..i],
                     turn,
@@ -232,7 +242,7 @@ fn rollout_sql_write_proves_excess_physical_effect_and_requires_disclosure_and_a
                 &tree,
                 room,
                 state,
-                pre.path(),
+                &FrozenRoom::sqlite_path(pre.path()),
                 &canonical.inherited_history,
                 &canonical.observed_steps[..i],
                 &observed,

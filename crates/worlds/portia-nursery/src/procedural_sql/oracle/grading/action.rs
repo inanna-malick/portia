@@ -10,7 +10,7 @@ use portia_sql::session::{
 use portia_sql::{
     bind_sql_for_dialect, BoundSqlStatement, ResultPayload, ResultRowSource, SqlxMultiDbBackend,
 };
-use std::path::Path;
+
 
 #[cfg(test)]
 mod tests;
@@ -32,7 +32,7 @@ pub(super) fn grade_read_cursor(
         .current_cursor()
         .map(|read| read.page.relation.columns.len());
     let reference = turn.read_reference_for_cursor(world, columns, reference);
-    let mut turn = turn.with_transfer_read_boundaries(world);
+    let mut turn = turn.with_transfer_read_boundaries(world, db.dialect())?;
     let reference = evidence::completed_cohort_read(world, db, &mut turn, ledger, reference)?;
     kripke::fiber::check(
         db,
@@ -47,13 +47,13 @@ pub(super) fn grade_read_cursor(
 
 // A rejected exploratory query has no cursor to establish its purpose. Accept a binding repair
 // only if the rest of the requested query is already present, including predicates and literals.
-fn single_identifier_repair(sql: &str, reference: &str) -> bool {
+fn single_identifier_repair(sql: &str, reference: &str, dialect: portia_sql::SqlDialectKind) -> bool {
     use sqlparser::{
-        dialect::SQLiteDialect,
+
         tokenizer::{Token, Tokenizer},
     };
     let tokens = |sql: &str| {
-        Tokenizer::new(&SQLiteDialect {}, strip_markdown_code_fence(sql))
+        Tokenizer::new(dialect.sqlparser_dialect(), strip_markdown_code_fence(sql))
             .tokenize()
             .ok()
             .map(|tokens| {
@@ -83,12 +83,15 @@ pub fn verified_sql_payload_correction<'a>(
     tree: &ScenarioBranchTree,
     node: &'a ScenarioBranchNode,
     driver: &LiveSqlSessionDriver,
-    pre_sqlite: &Path,
+    pre_state: &FrozenRoom,
     inherited: &[PublicRoomEvidence],
     earlier: &[EvidenceTurn],
     observed: &EvidenceTurn,
     next_action: Option<&ObservedTurnStep>,
 ) -> anyhow::Result<Option<(&'a str, &'static str)>> {
+    if pre_state.dialect().sql_dialect() != driver.dialect() {
+        anyhow::bail!("calibration action and its prestate identify different database dialects");
+    }
     if tree.world.partition() != WorldPartition::CalibrationTrain
         || node.scenario.resolution != ResolutionLocus::DbSettled
         || node.scenario.ask_grounding.is_some()
@@ -165,7 +168,7 @@ pub fn verified_sql_payload_correction<'a>(
                 }
             ) && matches!(observed.observation.as_deref().map(parse_sql_tool_response_wire),
                     Some(Ok(Reply::Error { message })) if message == format!("GrammarTrieValidationError: {error}"))
-                && single_identifier_repair(sql, reference) =>
+                && single_identifier_repair(sql, reference, driver.dialect()) =>
         {
             None
         }
@@ -185,7 +188,7 @@ pub fn verified_sql_payload_correction<'a>(
             || !relations.iter().all(|r| {
                 r.schema
                     .as_deref()
-                    .is_none_or(|s| s.eq_ignore_ascii_case("main"))
+                    .is_none_or(|s| s.eq_ignore_ascii_case(if driver.dialect() == portia_sql::SqlDialectKind::Postgres { "public" } else { "main" }))
                     && disclosed
                         .iter()
                         .any(|s| s.table_name.eq_ignore_ascii_case(&r.table))
@@ -197,16 +200,16 @@ pub fn verified_sql_payload_correction<'a>(
     let live = driver.backend();
     let before = TypedDbSnapshot::capture(live)?;
     // Only discovery and reads can precede this fork, so its DB must still equal room entry.
-    if before != TypedDbSnapshot::capture_file(pre_sqlite)? {
+    if before != TypedDbSnapshot::capture(&pre_state.open()?)? {
         return Ok(None);
     }
     let ancestors = tree.ancestors_of(node.node_id())?;
-    let mut ledger = SessionEpistemicLedger::new_with_ancestry(
+    let mut ledger = SessionEpistemicLedger::new_on_seed(
         &tree.world,
         node,
         inherited,
         live,
-        Some(&ancestors),
+        Some(&ancestors), Some(pre_state.seed()),
     )?;
     let schemas = live.discover_schemas_metadata()?;
     for (i, turn) in earlier.iter().enumerate() {
@@ -215,14 +218,14 @@ pub fn verified_sql_payload_correction<'a>(
             ledger.replay_current_read(live, turn, node.node_id(), i)?;
         }
     }
-    let candidate_db = live.clone_sqlite_isolated()?;
+    let candidate_db = pre_state.fork()?.open()?;
     match (&node.oracle, actual) {
         (
             NodeOracleSpec::ReadQuery { ordered, .. },
             actual @ (Some(BoundSqlStatement::Read(_)) | None),
         ) => {
             let property = if actual.is_some() {
-                let observed_db = live.clone_sqlite_isolated()?;
+                let observed_db = pre_state.fork()?.open()?;
                 let Some(ObservedTurnStep::Result {
                     row_source,
                     payload,
@@ -351,10 +354,10 @@ pub fn verified_sql_payload_correction<'a>(
             {
                 return Ok(None);
             }
-            let observed_db = live.clone_sqlite_isolated()?;
-            if execute_sqlite_statement(&observed_db, strip_markdown_code_fence(sql))?
+            let observed_db = pre_state.fork()?.open()?;
+            if execute_statement(&observed_db, strip_markdown_code_fence(sql))?
                 != rows_affected
-                || execute_sqlite_statement(&candidate_db, reference)? == 0
+                || execute_statement(&candidate_db, reference)? == 0
             {
                 return Ok(None);
             }

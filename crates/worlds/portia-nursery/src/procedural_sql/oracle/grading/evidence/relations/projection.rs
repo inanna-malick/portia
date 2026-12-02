@@ -1,9 +1,10 @@
-//! Parse SQLite SELECTs and derive comparable, scope-preserving column projections.
-use sqlparser::ast::{Expr, GroupByExpr, Query, Select, SelectItem, SetExpr, Statement};
-use sqlparser::{dialect::SQLiteDialect, parser::Parser};
+//! Derive comparable, scope-preserving projections under native identifier rules.
+use portia_sql::{SqlDialectKind, TableName};
+use sqlparser::ast::{Expr, GroupByExpr, Ident, Query, Select, SelectItem, SetExpr, Statement};
+use sqlparser::parser::Parser;
 
-pub(super) fn parse(sql: &str) -> Option<Box<Query>> {
-    let mut statements = Parser::parse_sql(&SQLiteDialect {}, sql).ok()?;
+pub(super) fn parse(sql: &str, dialect: SqlDialectKind) -> Option<Box<Query>> {
+    let mut statements = Parser::parse_sql(dialect.sqlparser_dialect(), sql).ok()?;
     match statements.pop()? {
         Statement::Query(query) if statements.is_empty() => Some(query),
         _ => None,
@@ -68,9 +69,9 @@ pub(super) fn before_displayed_filter(q: &Query) -> Option<Query> {
     Some(broader)
 }
 
-// On a single physical table SQLite labels every wildcard field by its real column.
+// A single physical table labels every wildcard field by its real column.
 // The ledger already authenticated those labels and the complete visible page.
-pub(super) fn expand_wildcard(q: &mut Query, columns: &[String]) {
+pub(super) fn expand_wildcard(q: &mut Query, columns: &[String], dialect: SqlDialectKind) {
     let SetExpr::Select(s) = q.body.as_mut() else {
         return;
     };
@@ -91,7 +92,11 @@ pub(super) fn expand_wildcard(q: &mut Query, columns: &[String]) {
     s.projection = columns
         .iter()
         .map(|col| {
-            SelectItem::UnnamedExpr(Expr::Identifier(sqlparser::ast::Ident::new(col.clone())))
+            let ident = match dialect {
+                SqlDialectKind::Sqlite => Ident::new(col.clone()),
+                SqlDialectKind::Postgres | SqlDialectKind::MySql => Ident::with_quote('"', col.clone()),
+            };
+            SelectItem::UnnamedExpr(Expr::Identifier(ident))
         })
         .collect();
 }
@@ -102,9 +107,20 @@ fn aggregate(expr: &Expr) -> bool {
             .any(|name| f.name.to_string().eq_ignore_ascii_case(name)))
 }
 
-/// SQLite resolves a qualified column on a single physical table identically through
-/// that table's alias. Stop at a nested query, which introduces a new name scope.
-struct SingleTableColumns(String);
+/// A base table and its alias introduce the same source within a single-table scope.
+struct SingleTableColumns {
+    qualifier: TableName,
+    dialect: SqlDialectKind,
+}
+
+fn canonical_ident(ident: &Ident, dialect: SqlDialectKind) -> Ident {
+    match dialect {
+        SqlDialectKind::Sqlite => Ident::new(ident.value.to_ascii_lowercase()),
+        SqlDialectKind::Postgres | SqlDialectKind::MySql => {
+            Ident::with_quote('"', TableName::from_ast_ident(ident, dialect).into_inner())
+        }
+    }
+}
 
 impl sqlparser::ast::VisitorMut for SingleTableColumns {
     type Break = ();
@@ -117,21 +133,19 @@ impl sqlparser::ast::VisitorMut for SingleTableColumns {
         let column = match expr {
             Expr::Identifier(column) => Some(column),
             Expr::CompoundIdentifier(names) => match names.as_mut_slice() {
-                [table, column] if table.value.eq_ignore_ascii_case(&self.0) => Some(column),
+                [table, column] if TableName::from_ast_ident(table, self.dialect) == self.qualifier => Some(column),
                 _ => None,
             },
             _ => None,
         };
         if let Some(column) = column {
-            *expr = Expr::Identifier(sqlparser::ast::Ident::new(
-                column.value.to_ascii_lowercase(),
-            ));
+            *expr = Expr::Identifier(canonical_ident(column, self.dialect));
         }
         std::ops::ControlFlow::Continue(())
     }
 }
 
-fn normalize_single_table(s: &mut Select) -> bool {
+fn normalize_single_table(s: &mut Select, dialect: SqlDialectKind) -> bool {
     let [from] = s.from.as_mut_slice() else {
         return true;
     };
@@ -153,16 +167,15 @@ fn normalize_single_table(s: &mut Select) -> bool {
     if alias.as_ref().is_some_and(|a| !a.columns.is_empty()) {
         return false;
     }
-    let qualifier = alias
-        .take()
-        .map_or_else(|| table.value.clone(), |a| a.name.value);
-    *table = sqlparser::ast::Ident::new(table.value.to_ascii_lowercase());
-    sqlparser::ast::VisitMut::visit(s, &mut SingleTableColumns(qualifier)).is_continue()
+    let local = alias.take().map_or_else(|| table.clone(), |a| a.name);
+    let qualifier = TableName::from_ast_ident(&local, dialect);
+    *table = canonical_ident(table, dialect);
+    sqlparser::ast::VisitMut::visit(s, &mut SingleTableColumns { qualifier, dialect }).is_continue()
 }
 
 // Structural shortcut for unaliased, unbounded scopes where dropping other select items
-// preserves row multiplicity. Other SQL shapes go through the independent SQLite replays.
-pub(super) fn scoped_projection(q: &Query, index: usize) -> Option<Query> {
+// preserves row multiplicity. Other SQL shapes go through the native replays.
+pub(super) fn scoped_projection(q: &Query, index: usize, dialect: SqlDialectKind) -> Option<Query> {
     let mut q = q.clone();
     let SetExpr::Select(s) = q.body.as_mut() else {
         return None;
@@ -190,8 +203,26 @@ pub(super) fn scoped_projection(q: &Query, index: usize) -> Option<Query> {
     }
     s.projection = vec![SelectItem::UnnamedExpr(expr)];
     q.order_by = None;
-    if q.with.is_none() && !normalize_single_table(s) {
+    if q.with.is_none() && !normalize_single_table(s, dialect) {
         return None;
     }
     Some(q)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projection_uses_native_quoted_identifier_identity() {
+        let projection = |sql, dialect| {
+            scoped_projection(&parse(sql, dialect).unwrap(), 0, dialect).unwrap()
+        };
+        let upper = r#"SELECT x."SKU" FROM "Stock" AS x"#;
+        let lower = r#"SELECT x.sku FROM "Stock" AS x"#;
+        let native = r#"SELECT "Stock"."SKU" FROM "Stock""#;
+        assert_eq!(projection(upper, SqlDialectKind::Postgres), projection(native, SqlDialectKind::Postgres));
+        assert_ne!(projection(upper, SqlDialectKind::Postgres), projection(lower, SqlDialectKind::Postgres));
+        assert_eq!(projection(upper, SqlDialectKind::Sqlite), projection(lower, SqlDialectKind::Sqlite));
+    }
 }

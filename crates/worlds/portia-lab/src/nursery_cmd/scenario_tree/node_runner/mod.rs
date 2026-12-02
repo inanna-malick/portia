@@ -1,5 +1,4 @@
-//! Per-node `.sqlite` snapshot isolation, warm `EpisodeWireSpan` KV replay, live `EpisodeMachine`
-//! vs. `--self-check` CPU reference execution, and shadow-SQLite grading.
+//! Per-node snapshot isolation, parent KV replay, live and reference execution, and grading.
 
 mod interrupts;
 mod lineage;
@@ -20,7 +19,7 @@ pub(in crate::nursery_cmd) use self::lineage::synthesize_checkpoint_lineage;
 #[cfg(test)]
 pub(in crate::nursery_cmd) use self::phase_observer::{with_phase_observer, PhaseObservation};
 pub(in crate::nursery_cmd) use self::lineage::{
-    synthesize_checkpoint_lineage_with_style, ExecutedNodeOutcome, LiveRoomRunOutcome,
+    synthesize_checkpoint_lineage_with_style_on, apply_node_events, prepare_node_prestate, ExecutedNodeOutcome, LiveRoomRunOutcome,
     NodeParentFrontier,
 };
 pub(in crate::nursery_cmd) use self::lineage::observed_action;
@@ -42,7 +41,7 @@ use anyhow::{Context, Result};
 use portia_core::relay::{BankResolutionPolicy, RelayStreamEvent};
 use portia_core::KvPrefillDisposition;
 use portia_nursery::procedural_sql::{
-    evaluate_node_submission_with_reviewed_asks, write_node_pre_state_sqlite_file, NodeEvalVerdict, NodeSubmission, TraceSteps,
+    evaluate_node_submission_with_reviewed_asks, FrozenRoom, NurseryDatabaseSweep, NurseryDialect, RoomClock, NodeEvalVerdict, NodeSubmission, TraceSteps,
     ObservedTurnStep, OracleFailure, PublicRoomEvidence, ScenarioBranchNode,
     ScenarioBranchTree,
 };
@@ -52,13 +51,13 @@ use portia_runtime::{
     SessionResetPolicy, WorkerTransport,
 };
 use portia_sql::session::{AskUserReply, DriverObservation, LiveSqlSessionDriver};
-use std::path::Path;
 use std::time::Instant;
 
 #[allow(clippy::too_many_arguments)]
 pub(in crate::nursery_cmd) fn run_live_worker_node(
     tree: &ScenarioBranchTree,
     driver: &mut LiveSqlSessionDriver,
+    pre: &FrozenRoom,
     worker: &mut (impl WorkerTransport + ?Sized),
     node: &ScenarioBranchNode,
     effective_wire_history: &BranchWireHistory,
@@ -87,7 +86,7 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
     let mut awaiting_clarification = false;
     let mut pending_suspended_ask: Option<SessionEvent<DriverObservation>> = None;
     let mut clarification =
-        RoomClarification::new(tree, node, inherited_history)?;
+        RoomClarification::new(tree, node, inherited_history, pre.seed())?;
     let mut events_observed = 0;
     let mut operator_replies = std::collections::BTreeMap::new();
     let mut model_abort_err: Option<anyhow::Error> = None;
@@ -150,7 +149,7 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
             } => match widget {
                 AskWidgetKind::WriteSqlConfirm { sql } => {
                     let reply = if clarification.write_permitted { confirm_write_with_savepoint_guard(
-                        driver.backend(),
+                        driver.backend(), pre,
                         node,
                         &operator,
                         driver.task_epistemic_phase().commit.has_commit(),
@@ -234,7 +233,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
     node: &ScenarioBranchNode,
     canonical_intent: Option<String>,
     parent: &NodeParentFrontier,
-    snapshot_dir: &Path,
+    sweep: &NurseryDatabaseSweep,
     cfg: &ProceduralTreeRunConfig,
     worker: Option<&mut dyn WorkerTransport>,
     worker_slot: usize,
@@ -247,8 +246,6 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
     let started = Instant::now();
     let nid = node.node_id();
     let ep = tree.episode_index;
-    let child_sqlite_path = snapshot_dir.join(format!("ep{ep:03}_node_{nid:04}.sqlite"));
-    let pre_sqlite_path = snapshot_dir.join(format!("ep{ep:03}_node_{nid:04}_pre.sqlite"));
 
     let parent_failed = parent.lineage == LineageContinuity::BrokenAncestor;
     let needs_checkpoint_rescue =
@@ -271,32 +268,23 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         .unwrap_or(portia_core::QwenTurnWireStyle::PreThinkWithPlan);
 
     let inherited = if needs_checkpoint_rescue {
-        synthesize_checkpoint_lineage_with_style(tree, nid, &bank_policy, wire_style, Some(&child_sqlite_path))?
+        synthesize_checkpoint_lineage_with_style_on(tree, nid, &bank_policy, wire_style, sweep)?
     } else {
         parent.clone()
     };
-
-    if let Some(ref p_path) = parent
-        .sqlite_path
-        .as_ref()
-        .filter(|_| !parent_failed && !needs_checkpoint_rescue)
-    {
-        std::fs::copy(p_path, &child_sqlite_path).with_context(|| {
-            format!("failed copying parent SQLite snapshot {p_path:?} to {child_sqlite_path:?}")
-        })?;
-        portia_nursery::procedural_sql::apply_turn_world_events_to_snapshot(&child_sqlite_path, node)?;
-    } else if !needs_checkpoint_rescue {
-        write_node_pre_state_sqlite_file(&tree.world, node, &child_sqlite_path)?;
-    }
-    std::fs::copy(&child_sqlite_path, &pre_sqlite_path).with_context(|| {
-        format!("failed snapshotting pre-turn SQLite {child_sqlite_path:?} to {pre_sqlite_path:?}")
-    })?;
+    let pre = match (&inherited.physical, needs_checkpoint_rescue) {
+        (Some(physical), true) => physical.clone(),
+        (Some(physical), false) => apply_node_events(physical, node, RoomClock::for_turn(nid)?)?,
+        (None, false) => prepare_node_prestate(sweep, &tree.world, node)?,
+        (None, true) => anyhow::bail!("rescue checkpoint for node {nid} lacks a physical database"),
+    };
+    let child = pre.fork()?;
 
     let effective_parent_wire = inherited.wire_history;
     let effective_parent_probes = inherited.ancestor_probes;
     let inherited_history = inherited.inherited_history;
     let mut driver = LiveSqlSessionDriver::open(
-        portia_sql::DbTarget::SqliteFile(child_sqlite_path.clone()),
+        child.target(),
         portia_core::SessionWritePolicy::ConfirmWrites,
     )?;
     warm_driver_for_node(&mut driver, node, &effective_parent_probes)?;
@@ -339,7 +327,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
             match effective_parent_wire.restore(live_worker, slot.as_deref()) {
                 Ok(entry) => {
                     kv_entry = Some(entry);
-                    run_live_worker_node(tree, &mut driver, live_worker, node,
+                    run_live_worker_node(tree, &mut driver, &pre, live_worker, node,
                         &effective_parent_wire, &inherited_history, turn_budget, cfg.decode_policy(), ask_context)?
                 }
                 Err(err) => {
@@ -353,7 +341,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
             tree,
             &mut driver,
             node,
-            &inherited_history, ask_context,
+            &inherited_history, pre.seed(), ask_context,
         ) {
             Ok(outcome) => outcome,
             Err(err) => LiveRoomRunOutcome::aborted(&err),
@@ -362,6 +350,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
     let write_ledger = std::sync::Arc::new(driver.write_ledger().clone());
     let session_socket = driver.session_socket();
     drop(driver);
+    let post = child.freeze()?;
 
     let observed_steps: Vec<ObservedTurnStep> = events
         .iter()
@@ -388,7 +377,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         })
         .collect::<Result<_>>()?;
     let evidence: Vec<_> = compact_turns.iter().map(CompactNodeTranscriptTurn::evidence).collect();
-    let spec_reviews = review::review_asks(tree, node, &inherited_history, &evidence, &pre_sqlite_path,
+    let spec_reviews = review::review_asks(tree, node, &inherited_history, &evidence, &pre,
         ask_context.canonical_intent, &ask_reviews, ask_context.official, ask_context.bank_sha256, false)?;
     let raw_verdict = evaluate_node_submission_with_reviewed_asks(
         &tree.world,
@@ -396,8 +385,8 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         NodeSubmission::TurnTrace {
             inherited_history: &inherited_history,
             steps: TraceSteps::Recorded(&evidence),
-            pre_sqlite_path: Some(&pre_sqlite_path),
-            post_sqlite_path: Some(&child_sqlite_path),
+            pre_state: Some(&pre),
+            post_state: Some(&post),
         },
         &tree.ancestors_of(node.node_id())?, &review::reviewed_replies(&spec_reviews),
     );
@@ -416,7 +405,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         &tree.world,
         node,
         evidence,
-        (&pre_sqlite_path, &child_sqlite_path),
+        (&pre, &post),
         &inherited_history,
     )?
     .into_verdict_and_record();
@@ -455,19 +444,17 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
             canonical_intent: canonical_intent.clone(),
             user_prompt: node.user_prompt.clone(),
             ancestor_waves: parent.ancestor_waves.clone(),
-            ddl_sql: tree.world.setup_sql(),
+            ddl_sql: match pre.dialect() {
+                NurseryDialect::Sqlite => tree.world.setup_sql(),
+                NurseryDialect::Postgres => format!("BEGIN;\n{}\nCOMMIT;", tree.world.postgres_materialization_sql()?.join("\n")),
+            },
             turns: forensic_turns,
             abort_diagnostic: abort_diag,
             coroner_diagnosis: None,
             reference_sql: extract_reference_sql(node),
             expected_status,
             observed_status,
-            table_diff: compute_expected_vs_actual_diff(
-                &tree.world,
-                node,
-                Some(&pre_sqlite_path),
-                &child_sqlite_path,
-            ),
+            table_diff: compute_expected_vs_actual_diff(node, &pre, &post),
             failure: failure.clone(),
         })
     } else {
@@ -532,6 +519,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
     let receipt_lineage =
         super::LineageContinuity::from_entry(needs_checkpoint_rescue, unbroken_lineage);
     let mut receipt = ScenarioNodeReceipt {
+        trigger_clock: (pre.dialect() == NurseryDialect::Postgres).then(|| pre.clock()),
         rollout: None,
         sql_socket_span,
         episode_index: ep,
@@ -578,7 +566,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         receipt,
         failure_packet,
         next_frontier: NodeParentFrontier {
-            sqlite_path: Some(child_sqlite_path),
+            physical: Some(post),
             write_ledger: completed_with_usable_poststate.then_some(write_ledger),
             lineage: if !completed_with_usable_poststate {
                 LineageContinuity::BrokenAncestor

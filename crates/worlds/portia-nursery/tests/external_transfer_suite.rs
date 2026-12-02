@@ -131,8 +131,8 @@ fn all_external_commissions_replay_and_grade_the_same_sources_for_both_channels(
                     NodeSubmission::TurnTrace {
                         inherited_history: &replay.inherited_history,
                         steps: TraceSteps::Recorded(&replay.observed_steps),
-                        pre_sqlite_path: None,
-                        post_sqlite_path: None,
+                        pre_state: None,
+                        post_state: None,
                     },
                 );
                 if !grade.is_perfect() {
@@ -247,7 +247,7 @@ fn both_transfer_channels_enforce_the_strict_broadcast_cutoff_on_either_album() 
                 let grade = evaluate_node_submission_with_ancestry(&tree.world, node, NodeSubmission::TurnTrace {
                     inherited_history: &replay.inherited_history,
                     steps: TraceSteps::Recorded(&replay.observed_steps),
-                    pre_sqlite_path: None, post_sqlite_path: None,
+                    pre_state: None, post_state: None,
                 }, &tree.ancestors_of(room)?);
                 let expected = if passes { NodeEvalVerdict::Perfect } else {
                     NodeEvalVerdict::Failed { failure: OracleFailure::ResultMismatch }
@@ -286,6 +286,108 @@ fn transaction_commissions_distinguish_header_fanout_and_open_loans() -> Result<
                 ensure!(query_sqlite_relation(&db, evidence_sql)?.rows.is_empty());
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn postgres_transfer_templates_preserve_every_seeded_row_and_native_constraints() -> Result<()> {
+    use portia_sql::LiveSqlxPool;
+    let sweep = NurseryDatabaseSweep::start(NurseryDialect::Postgres)?;
+    for fixture in ExternalTransferFixture::ALL {
+        let world = ProceduralSqlWorld::for_purpose(
+            OperationalWorldPurpose::Transfer, fixture.seed(), CausalWorldState {
+                projection: DbProjectionOp::Transfer { fixture, case: ExternalTransferCase::CatalogA },
+                operational_rows: fixture.rows().try_into()?, disturbances: Default::default(),
+            },
+        )?;
+        let seed = sweep.world(&world)?;
+        let room = seed.fork()?;
+        let pg = room.open()?;
+        let original = TypedDbSnapshot::capture_logical(&world.open_in_memory()?)?;
+        let loaded = TypedDbSnapshot::capture_logical(&pg)?;
+        let delta = original.diff(&loaded);
+        ensure!(delta.is_empty(), "{} snapshot differs: {}", fixture.slug(), delta.summary());
+        let LiveSqlxPool::Postgres(pool) = pg.pool() else { anyhow::bail!("expected live PostgreSQL") };
+        match fixture {
+            ExternalTransferFixture::Chinook => {
+                ensure!(loaded.tables.len() == 9);
+                let projection = r#"SELECT t."Name" AS "Title", a."Title" AS "Name",
+                    t."TrackId"+0 AS "TrackId", NULL::text AS "Name"
+                    FROM "Track" t JOIN "Album" a ON a."AlbumId"=t."AlbumId" LIMIT 0"#;
+                let origins = |table| portia_sql::projected_origins(&pg, projection, table);
+                ensure!(origins("Track")? == vec![Some("Name".into()), None, None, None]);
+                ensure!(origins("Album")? == vec![None, Some("Title".into()), None, None]);
+                ensure!(origins("track")? == vec![None; 4]);
+
+                let observed = pg.block_on(async {
+                    use portia_sql::backend::query_postgres_readonly_in_transaction;
+                    let mut tx = pool.begin().await?;
+                    sqlx::query(r#"UPDATE "Employee" SET "ReportsTo" = NULL"#).execute(&mut *tx).await?;
+                    let invalid = query_postgres_readonly_in_transaction(
+                        &mut tx, r#"SELECT missing FROM "Employee""#, Default::default(), None,
+                    ).await;
+                    ensure!(invalid.is_err());
+                    let result = query_postgres_readonly_in_transaction(
+                        &mut tx, r#"SELECT COUNT("ReportsTo") FROM "Employee""#, Default::default(), None,
+                    ).await?;
+                    tx.rollback().await?;
+                    Ok::<_, anyhow::Error>(result)
+                })?;
+                ensure!(observed.rows == vec![vec![serde_json::json!(0)]]);
+                ensure!(observed.null_elimination == portia_sql::NullElimination::Eliminated);
+                let max: i32 = pg.block_on(sqlx::query_scalar(
+                    r#"SELECT max("ArtistId") FROM "Artist""#
+                ).fetch_one(pool))?;
+                let inserted: i32 = pg.block_on(sqlx::query_scalar(
+                    r#"INSERT INTO "Artist" ("Name") VALUES ('Identity witness') RETURNING "ArtistId""#
+                ).fetch_one(pool))?;
+                ensure!(inserted == max + 1, "identity sequence did not follow the restored rows");
+                let error = pg.block_on(sqlx::query(r#"UPDATE "Album" SET "ArtistId"=-1"#)
+                    .execute(pool)).unwrap_err();
+                ensure!(error.as_database_error().and_then(|e| e.code()).as_deref() == Some("23503"));
+            }
+            ExternalTransferFixture::Sakila => {
+                ensure!(loaded.tables.len() == 15);
+                let triggers: i64 = pg.block_on(sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_trigger WHERE NOT tgisinternal
+                     AND tgfoid='sakila_touch_last_update()'::regprocedure"
+                ).fetch_one(pool))?;
+                ensure!(triggers == 30);
+                let touched: bool = pg.block_on(async {
+                    let mut tx = pool.begin().await?;
+                    sqlx::raw_sql(
+                        "UPDATE portia_nursery.clock_origin
+                         SET utc_second=extract(epoch FROM TIMESTAMPTZ '2034-05-19 13:04:12Z')::bigint;
+                         UPDATE film SET length=length+1 WHERE film_id IN (1,2);
+                         SAVEPOINT preview;
+                         UPDATE actor SET first_name='PREVIEW' WHERE actor_id=19;
+                         ROLLBACK TO preview;
+                         UPDATE actor SET actor_id=50019 WHERE actor_id=19;"
+                    ).execute(&mut *tx).await?;
+                    let touched: bool = sqlx::query_scalar(
+                        "SELECT (SELECT count(*)=2 AND bool_and(last_update=TIMESTAMP '2034-05-19 13:04:12')
+                                 FROM film WHERE film_id IN (1,2))
+                          AND (SELECT last_update=TIMESTAMP '2034-05-19 13:04:13' FROM actor WHERE actor_id=50019)
+                          AND (SELECT count(*)>0 AND bool_and(last_update=TIMESTAMP '2034-05-19 13:04:13')
+                               FROM film_actor WHERE actor_id=50019)"
+                    ).fetch_one(&mut *tx).await?;
+                    tx.commit().await?;
+                    Ok::<_, sqlx::Error>(touched)
+                })?;
+                ensure!(touched, "row count, rollback, or cascade changed the action's logical timestamp");
+                let error = pg.block_on(sqlx::query("UPDATE store SET manager_staff_id=-1")
+                    .execute(pool)).unwrap_err();
+                ensure!(error.as_database_error().and_then(|e| e.code()).as_deref() == Some("23503"));
+                let last_tick: bool = pg.block_on(sqlx::query_scalar(
+                    "SELECT to_timestamp(last_value)=TIMESTAMPTZ '2034-05-19 13:04:13Z'
+                     FROM portia_nursery.action_clock"
+                ).fetch_one(pool))?;
+                ensure!(last_tick, "rejected FK write consumed a clock tick");
+            }
+        }
+        let fresh = TypedDbSnapshot::capture_logical(&seed.open()?)?;
+        ensure!(original == fresh, "{} template was mutated by a room", fixture.slug());
     }
     Ok(())
 }

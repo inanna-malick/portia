@@ -146,6 +146,42 @@ pub(super) const RETAIL: [W; 6] = [
     ),
 ];
 
+pub(super) const SURVEY: [W; 6] = [
+    W::new("A cadastral surveyor is updating the measured length of parcel boundaries.", "traverses", "yards", "chains", "cairn mark"),
+    W::new("Un equipo de agrimensura actualiza la longitud de los linderos de las parcelas.", "poligonales", "yardas", "cadenas de agrimensor", "marca del mojón"),
+    W::new("Un géomètre met à jour la longueur des limites cadastrales.", "cheminements", "yards", "chaînes d’arpenteur", "repère de bornage"),
+    W::new("Das Vermessungsamt gleicht die vermessenen Längen der Flurstücksgrenzen ab.", "Polygonzüge", "Yards", "Messketten", "Grenzsteinmarke"),
+    W::new("測量班が地籍図に記す境界線の長さを更新している。", "多角路線", "ヤード", "チェーン", "境界標の刻印"),
+    W::new("地籍测量队正在更新地块边界的实测长度。", "导线", "码", "测链", "界桩刻号"),
+];
+
+pub(super) const MUSIC: [W; 6] = [
+    W::new("A music engraver is revising the written duration of parts in an orchestral score.", "instrumental voices", "semiquavers", "semibreves", "rehearsal mark"),
+    W::new("Una copista revisa la duración escrita de las partes de una partitura.", "voces instrumentales", "semicorcheas", "redondas", "letra de sección"),
+    W::new("Une éditrice musicale révise les durées notées dans une partition d’orchestre.", "voix instrumentales", "doubles croches", "rondes", "lettre de répétition"),
+    W::new("Die Notenstecherin überarbeitet die notierte Dauer einzelner Orchesterstimmen.", "Instrumentalstimmen", "Sechzehntelnoten", "ganze Noten", "Probenzeichen"),
+    W::new("楽譜の浄書担当が総譜に記された各声部の音価を見直している。", "楽器声部", "十六分音符", "全音符", "練習記号"),
+    W::new("制谱员正在核对总谱中各声部写出的时值。", "器乐声部", "十六分音符", "全音符", "排练记号"),
+];
+
+pub(super) const BINDING: [W; 6] = [
+    W::new("A bindery counts the blank paper set aside for sewing gatherings. It uses modern printers’ quires.", "gatherings", "sheets", "quires", "binder’s collation mark"),
+    W::new("Un taller de encuadernación cuenta el papel en blanco reservado para coser los cuadernillos.", "cuadernillos", "hojas", "manos de papel", "signatura de plegado"),
+    W::new("Un atelier de reliure décompte le papier blanc réservé à la couture des cahiers.", "cahiers cousus", "feuilles", "mains de papier", "signature de pliage"),
+    W::new("Eine Buchbinderei zählt das zum Heften der Buchlagen bereitgelegte Papier.", "Buchlagen", "Bogen", "Buch Papier", "Falzsignatur"),
+    W::new("製本所が、折丁をかがるために確保した用紙を数えている。", "折丁", "枚", "クワイア", "丁合記号"),
+    W::new("装订车间正在清点为锁线装订预留的白纸。", "书帖", "张", "帖", "配帖标记"),
+];
+
+pub(super) const TYPESETTING: [W; 6] = [
+    W::new("A compositor is adjusting the vertical depth of columns in a page layout.", "galleys", "twips", "points", "composing stick number"),
+    W::new("Una tipógrafa ajusta la profundidad de las columnas en la maqueta de una página.", "galeradas", "twips", "puntos tipográficos", "número de componedor"),
+    W::new("Une typographe règle la hauteur des colonnes dans la mise en pages.", "galées", "twips", "points typographiques", "numéro de composteur"),
+    W::new("Ein Schriftsetzer korrigiert die Satzhöhe der Spalten im Seitenumbruch.", "Satzschiffe", "Twips", "Satzpunkte", "Winkelhakennummer"),
+    W::new("組版担当が紙面の段組みの高さを調整している。", "組版ゲラ", "ツイップ", "ポイント", "植字ステッキの番号"),
+    W::new("排字工正在调整版面上各栏的纵向高度。", "排字盘", "缇", "磅", "排字尺编号"),
+];
+
 /// Posting labels describe why the measured quantity enters or leaves this account.
 pub(super) fn posting_labels(domain: super::Domain, locale: usize) -> (&'static str, &'static str) {
     use super::Domain;
@@ -216,6 +252,38 @@ pub(super) fn posting_labels(domain: super::Domain, locale: usize) -> (&'static 
             ("Aktionslieferungen", "zurückgerufene Getränke"),
             ("販促用入荷", "回収飲料"),
             ("促销到货", "召回饮品"),
+        ],
+        Domain::CadastralSurvey => [
+            ("surveyed extensions", "excluded stretches"),
+            ("tramos medidos", "tramos excluidos"),
+            ("extensions arpentées", "segments exclus"),
+            ("neu vermessene Abschnitte", "ausgenommene Strecken"),
+            ("延長した測線", "除外した区間"),
+            ("新测延伸段", "剔除区段"),
+        ],
+        Domain::MusicEngraving => [
+            ("inserted passages", "excised passages"),
+            ("pasajes añadidos", "pasajes suprimidos"),
+            ("passages insérés", "passages supprimés"),
+            ("eingefügte Passagen", "gestrichene Passagen"),
+            ("追加した楽節", "削除した楽節"),
+            ("增补乐段", "删去乐段"),
+        ],
+        Domain::Bookbinding => [
+            ("paper drawn for sewing", "spoiled paper"),
+            ("papel reservado", "papel estropeado"),
+            ("papier réservé", "papier gâché"),
+            ("bereitgelegtes Papier", "Makulaturabzüge"),
+            ("取り置きした用紙", "損紙"),
+            ("预留用纸", "损纸"),
+        ],
+        Domain::Typesetting => [
+            ("inserted leading", "removed leading"),
+            ("interlineado añadido", "interlineado retirado"),
+            ("interlignes ajoutées", "interlignes retirées"),
+            ("eingefügter Durchschuss", "entfernter Durchschuss"),
+            ("追加した行間", "取り除いた行間"),
+            ("增加的行距", "删除的行距"),
         ],
     };
     labels[locale]

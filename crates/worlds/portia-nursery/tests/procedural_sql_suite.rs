@@ -55,8 +55,8 @@ fn ensure_shared_portfolio_audited() {
                     NodeSubmission::TurnTrace {
                         steps: TraceSteps::Recorded(&receipt.observed_steps),
                         inherited_history: &receipt.inherited_history,
-                        pre_sqlite_path: None,
-                        post_sqlite_path: None,
+                        pre_state: None,
+                        post_state: None,
                     },
                 );
                 assert!(grade.is_pass(), "{} {beat:?}: {grade:?}", tree.tree_id);

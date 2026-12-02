@@ -13,6 +13,7 @@ enum Argument {
     Word(String),
     File { name: String, sha256: String },
     InstalledCheckpoint,
+    ScriptsDirectory,
     Assignment(String, Box<Argument>),
 }
 
@@ -37,12 +38,19 @@ fn executable(name: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-fn package(root: &Path, dir: &Path, files: &mut BTreeMap<PathBuf, String>) -> Result<()> {
+fn package(root: &Path, dir: &Path, files: &mut BTreeMap<PathBuf, String>) -> Result<bool> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
-        if entry.file_type()?.is_dir() && path.join("__init__.py").is_file() {
-            package(root, &path, files)?;
+        let kind = entry.file_type()?;
+        if kind.is_symlink() && path.is_dir() {
+            // importlib can follow this edge outside the measured package, or round a cycle.
+            return Ok(false);
+        }
+        if kind.is_dir() && path.join("__init__.py").is_file() {
+            if !package(root, &path, files)? {
+                return Ok(false);
+            }
         } else if path.extension().is_some_and(|ext| ext == "py") && path.is_file() {
             files.insert(
                 path.strip_prefix(root)?.to_owned(),
@@ -50,7 +58,7 @@ fn package(root: &Path, dir: &Path, files: &mut BTreeMap<PathBuf, String>) -> Re
             );
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 const ENVIRONMENT: &[&str] = &[
@@ -58,6 +66,8 @@ const ENVIRONMENT: &[&str] = &[
     "PORTIA_CARTRIDGE_JSON",
     "PORTIA_CLI_BIN",
     "PORTIA_DEVICE",
+    "PORTIA_SCRIPTS_DIR",
+    "PYTHONPATH",
     "PORTIA_DISABLE_TORCH_COMPILE",
     "PORTIA_DTYPE",
     "PORTIA_EXPERT_GPU_CACHE_MB",
@@ -87,7 +97,18 @@ fn option_value(value: &str, checkpoint: &Path) -> Result<Option<Argument>> {
     Ok(Some(Argument::Word(value.to_owned())))
 }
 
-fn setting(name: &str, value: &str, checkpoint: &Path) -> Result<Option<Argument>> {
+fn setting(name: &str, value: &str, checkpoint: &Path, scripts: &Path) -> Result<Option<Argument>> {
+    if matches!(name, "PORTIA_SCRIPTS_DIR" | "PYTHONPATH") {
+        let matches_root = |path: &Path| {
+            !path.as_os_str().is_empty() && path.canonicalize().is_ok_and(|dir| dir == scripts)
+        };
+        let portable = if name == "PYTHONPATH" {
+            !value.is_empty() && std::env::split_paths(value).all(|path| matches_root(&path))
+        } else {
+            matches_root(Path::new(value))
+        };
+        return Ok(portable.then_some(Argument::ScriptsDirectory));
+    }
     if matches!(
         name,
         "PORTIA_CARTRIDGE_JSON" | "PORTIA_CLI_BIN" | "PORTIA_PLACEMENT_EVIDENCE_PATH"
@@ -122,30 +143,15 @@ pub(super) fn portable_source(
     let checkpoint = checkpoint.canonicalize()?;
     let mut words = words.iter().peekable();
     let mut arguments = Vec::new();
-    let mut environment = BTreeMap::new();
-    for &name in ENVIRONMENT {
-        if let Some(value) = std::env::var_os(name) {
-            let Some(value) = setting(
-                name,
-                value.to_str().context("non-UTF-8 worker setting")?,
-                &checkpoint,
-            )?
-            else {
-                return Ok(None);
-            };
-            environment.insert(name.to_owned(), value);
-        }
-    }
-    if words.peek().is_some_and(|s| s.as_str() == "env") {
-        words.next();
-        while let Some((name, val)) = words.peek().and_then(|w| w.split_once('=')) {
+    let mut overrides = BTreeMap::new();
+    let has_env = words.next_if(|word| word.as_str() == "env").is_some();
+    let shell_launch = matches!(launch, [sh, flag, _] if sh == "sh" && flag == "-c");
+    if has_env || shell_launch {
+        while let Some((name, value)) = words.peek().and_then(|word| word.split_once('=')) {
             if !ENVIRONMENT.contains(&name) {
                 return Ok(None);
             }
-            let Some(value) = setting(name, val, &checkpoint)? else {
-                return Ok(None);
-            };
-            environment.insert(name.to_owned(), value);
+            overrides.insert(name, value);
             words.next();
         }
     }
@@ -180,16 +186,41 @@ pub(super) fn portable_source(
     arguments.push(file(script)?);
     let root = script.canonicalize()?;
     let root = root.parent().context("worker entrypoint has no parent")?;
+    let mut environment = BTreeMap::new();
+    for &name in ENVIRONMENT {
+        let value = overrides.get(name).map(std::ffi::OsString::from)
+            .or_else(|| std::env::var_os(name));
+        if let Some(value) = value {
+            let Some(value) = value.to_str() else { return Ok(None) };
+            let Some(argument) = setting(name, value, &checkpoint, root)? else { return Ok(None) };
+            environment.insert(name, argument);
+        }
+    }
     let mut files = BTreeMap::new();
     if script
         .file_name()
         .is_some_and(|name| name == "portia_qwen_stdio_worker.py")
     {
         for name in ["worker_common", "qwen_worker", "portia_schemas"] {
-            package(root, &root.join(name), &mut files)?;
+            if !package(root, &root.join(name), &mut files)? {
+                return Ok(None);
+            }
         }
-    } else {
-        package(root, root, &mut files)?;
+        // Root modules can shadow imports on PYTHONPATH. Python can also load
+        // sitecustomize and usercustomize before the entrypoint imports anything.
+        for entry in std::fs::read_dir(root)? {
+            let path = entry?.path();
+            if path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| matches!(ext, "py" | "pyc" | "so"))
+                && path.is_file()
+            {
+                files.insert(path.strip_prefix(root)?.to_owned(), hash_local_file_sha256(&path)?.0);
+            }
+        }
+        if ["sitecustomize", "usercustomize"].iter().any(|name| root.join(name).is_dir()) {
+            return Ok(None);
+        }
+    } else if !package(root, root, &mut files)? {
+        return Ok(None);
     }
     for word in words {
         if let Some((option, value)) = word
@@ -274,6 +305,9 @@ mod tests {
             ..Default::default()
         };
         let args = vec![
+            "env".into(),
+            format!("PYTHONPATH={}", root.join("worker").display()),
+            format!("PORTIA_SCRIPTS_DIR={}", root.join("worker").display()),
             "python3".to_owned(),
             root.join("worker/run.py").display().to_string(),
             "--model-path".into(),
@@ -315,6 +349,8 @@ mod tests {
         let source = |setting: &str| {
             let launch = [
                 "env".into(),
+                format!("PYTHONPATH={}", dir.path().display()),
+                format!("PORTIA_SCRIPTS_DIR={}", dir.path().display()),
                 "HF_HUB_OFFLINE=1".into(),
                 setting.into(),
                 "python3".into(),
@@ -327,8 +363,31 @@ mod tests {
                 "installed",
             )
         };
+        let stock_source = |prefix: &str, paths: &str| {
+            let command = format!("{prefix} PORTIA_SCRIPTS_DIR={root} PYTHONPATH='{paths}' python3 -u {root}/{entry} --model Qwen/Qwen3.5-2B",
+                root=dir.path().display());
+            portable_source(&["sh".into(), "-c".into(), command], &RuntimeProvenance::default(), &checkpoint, "installed")
+        };
+        let scripts_dir = dir.path().to_str().unwrap();
+        let bare = stock_source("", scripts_dir)?.context("bare shell assignments")?;
+        assert_eq!(Some(bare.clone()), stock_source("env", scripts_dir)?);
+        assert_eq!(Some(bare), stock_source("", &format!("{scripts_dir}:{scripts_dir}"))?);
+        for bad in ["", "/nonexistent", &format!("{scripts_dir}:"), &format!("{scripts_dir}:/tmp")] {
+            assert!(stock_source("", bad)?.is_none(), "{bad:?}");
+        }
         let offline = "TRANSFORMERS_OFFLINE=1";
         let baseline = source(offline)?.context("offline stock launch must be reusable")?;
+        let startup = dir.path().join("sitecustomize.py");
+        fs::write(&startup, b"# interpreter initialization")?;
+        assert_ne!(source(offline)?.context("stock worker with startup hook")?, baseline);
+        fs::remove_file(startup)?;
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("qwen_worker/linked_module");
+            std::os::unix::fs::symlink(dir.path().join("portia_schemas"), &link)?;
+            assert!(source(offline)?.is_none());
+            fs::remove_file(link)?;
+        }
         let online = source("TRANSFORMERS_OFFLINE=0")?.context("online stock launch")?;
         assert_ne!(baseline, online);
         assert!(source("UNREGISTERED_VARIABLE=1")?.is_none());

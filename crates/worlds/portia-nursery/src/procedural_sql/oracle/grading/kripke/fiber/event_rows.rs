@@ -38,7 +38,7 @@ impl EventColumns {
                 super::BoundWitness::EventRows {
                     negative_coverage: Some((sql, _, _)),
                     ..
-                } => super::covered_slice::parsed(sql),
+                } => super::parsed(sql, db.dialect()),
                 _ => None,
             })
             .collect::<Vec<_>>();
@@ -88,15 +88,11 @@ fn probe_pair(
 ) -> Option<EventColumns> {
     use sqlparser::ast::{
         visit_expressions_mut, BinaryOperator, Expr, FunctionArg, FunctionArgExpr,
-        FunctionArguments, Statement, Value,
+        FunctionArguments, Value,
     };
-    use sqlparser::{dialect::SQLiteDialect, parser::Parser};
     use std::ops::ControlFlow;
 
-    let statements = Parser::parse_sql(&SQLiteDialect {}, sql).ok()?;
-    let [Statement::Query(query)] = statements.as_slice() else {
-        return None;
-    };
+    let query = super::parsed(sql, db.dialect())?;
     let mut profiles = [[0_i64; 3]; 2];
     for n in 0..3 {
         let mut probe = query.clone();

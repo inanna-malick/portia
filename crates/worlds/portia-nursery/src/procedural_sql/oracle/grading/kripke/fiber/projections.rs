@@ -80,7 +80,7 @@ impl Projections {
     /// Each contextual column must remain the same endpoint in every world. With just
     /// one unlabelled endpoint, use the endpoint that certifies the universal claim.
     pub(super) fn retain_claim(
-        &mut self, actual: &TypedRelation, value: &SqlScalar, lo: &SqlScalar, hi: &SqlScalar,
+        &mut self, actual: &TypedRelation, endpoints: &[Option<Endpoint>], value: &SqlScalar, lo: &SqlScalar, hi: &SqlScalar,
         cmp: super::ThresholdComparison,
     ) -> bool {
         let mut paths = BTreeSet::new();
@@ -94,11 +94,11 @@ impl Projections {
             let context: Vec<_> = (0..row.len()).filter(|i| *i != column).collect();
             let mut record = |lower: Option<usize>, upper: Option<usize>| {
                 if lower.zip(upper).is_some_and(|(i, j)| i > j
-                    && endpoint(&actual.columns[i]).is_none() && endpoint(&actual.columns[j]).is_none()) {
+                    && endpoints.get(i).copied().flatten().is_none() && endpoints.get(j).copied().flatten().is_none()) {
                     return;
                 }
-                if lower.is_none_or(|i| same_number(&row[i], lo) && endpoint(&actual.columns[i]) != Some(Endpoint::Upper))
-                    && upper.is_none_or(|i| same_number(&row[i], hi) && endpoint(&actual.columns[i]) != Some(Endpoint::Lower)) {
+                if lower.is_none_or(|i| same_number(&row[i], lo) && endpoints.get(i).copied().flatten() != Some(Endpoint::Upper))
+                    && upper.is_none_or(|i| same_number(&row[i], hi) && endpoints.get(i).copied().flatten() != Some(Endpoint::Lower)) {
                     paths.insert(Projection::Claim { column, vocabulary, lower, upper });
                 }
             };
@@ -106,7 +106,7 @@ impl Projections {
                 [] => record(None, None),
                 [i] => {
                     let increasing = matches!(cmp, super::ThresholdComparison::AtLeast | super::ThresholdComparison::GreaterThan);
-                    match endpoint(&actual.columns[*i]).unwrap_or(if increasing { Endpoint::Lower } else { Endpoint::Upper }) {
+                    match endpoints.get(*i).copied().flatten().unwrap_or(if increasing { Endpoint::Lower } else { Endpoint::Upper }) {
                         Endpoint::Lower => record(Some(*i), None),
                         Endpoint::Upper => record(None, Some(*i)),
                     }
@@ -138,6 +138,21 @@ pub(super) fn scalar(actual: &TypedRelation, wanted: &SqlScalar) -> BTreeSet<Pro
     numeric_columns(actual, wanted, Projection::Scalar)
 }
 
+pub(super) fn measured_scalar(
+    actual: &super::super::transaction::FiberRelation, reference: &super::super::transaction::FiberRelation,
+) -> BTreeSet<Projection> {
+    let ([row], [expected]) = (actual.wire.rows.as_slice(), reference.wire.rows.as_slice()) else {
+        return BTreeSet::new();
+    };
+    let [wanted] = expected.as_slice() else { return BTreeSet::new() };
+    let target = reference.number(0, wanted);
+    row.iter().enumerate().filter_map(|(i, value)| {
+        let matches = (wanted == &SqlScalar::Null && value == &SqlScalar::Null)
+            || target.as_ref().is_some_and(|n| actual.number(i, value).as_ref() == Some(n));
+        matches.then_some(Projection::Scalar(i))
+    }).collect()
+}
+
 fn numeric_columns(actual: &TypedRelation, wanted: &SqlScalar, projection: fn(usize) -> Projection) -> BTreeSet<Projection> {
     let [row] = actual.rows.as_slice() else {
         return BTreeSet::new();
@@ -150,7 +165,7 @@ fn numeric_columns(actual: &TypedRelation, wanted: &SqlScalar, projection: fn(us
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Endpoint {
+pub(super) enum Endpoint {
     Lower,
     Upper,
 }
@@ -197,8 +212,53 @@ fn endpoint(label: &str) -> Option<Endpoint> {
     }
 }
 
+/// PostgreSQL gives bare expressions labels such as `max`. Only names selected by
+/// the user or exposed by a source column can identify an interval endpoint.
+pub(super) fn column_endpoints(db: &portia_sql::SqlxMultiDbBackend, sql: &str, columns: &[String]) -> Vec<Option<Endpoint>> {
+    use sqlparser::ast::{Expr, Ident, SelectItem, SetExpr};
+    use sqlx::{Column, Executor};
+    let mut roles: Vec<_> = columns.iter().map(|name| endpoint(name)).collect();
+    let portia_sql::LiveSqlxPool::Postgres(pool) = db.pool() else { return roles };
+    if roles.iter().all(Option::is_none) { return roles; }
+    let Some(mut query) = super::parsed(sql, db.dialect()) else { return roles };
+    let mut body = query.body.as_mut();
+    let select = loop {
+        match body {
+            SetExpr::Select(select) => break select,
+            SetExpr::Query(query) => body = query.body.as_mut(),
+            SetExpr::SetOperation { left, .. } => body = left.as_mut(),
+            _ => return roles,
+        }
+    };
+    let has_wildcard = select.projection.iter().any(|p| matches!(p, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _)));
+    let mut changed = false;
+    for (i, item) in select.projection.iter_mut().enumerate() {
+        if let SelectItem::UnnamedExpr(expr) = item {
+            if matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) { continue; }
+            if has_wildcard {
+                *item = SelectItem::ExprWithAlias { expr: expr.clone(), alias: Ident::with_quote('"', format!("({expr})")) };
+            } else if let Some(role) = roles.get_mut(i) {
+                *role = None;
+            }
+            changed = true;
+        }
+    }
+    if changed && has_wildcard {
+        // Let the native planner expand "*" alongside unnamed expressions. Prepare
+        // only for field names; execute the original candidate on every physical fiber.
+        query.order_by = None;
+        if let Ok(shape) = db.block_on(pool.describe(&query.to_string())) {
+            if shape.columns().len() == roles.len() {
+                roles = shape.columns().iter().map(|column| endpoint(column.name())).collect();
+            }
+        }
+    }
+    roles
+}
+
 pub(super) fn interval(
     actual: &TypedRelation,
+    endpoints: &[Option<Endpoint>],
     lo: &SqlScalar,
     hi: &SqlScalar,
 ) -> BTreeSet<Projection> {
@@ -206,14 +266,14 @@ pub(super) fn interval(
     match actual.rows.as_slice() {
         [row] => {
             for (i, a) in row.iter().enumerate() {
-                if !same_number(a, lo) || endpoint(&actual.columns[i]) == Some(Endpoint::Upper) {
+                if !same_number(a, lo) || endpoints.get(i).copied().flatten() == Some(Endpoint::Upper) {
                     continue;
                 }
                 for (j, b) in row.iter().enumerate() {
                     if i != j
-                        && (i < j || endpoint(&actual.columns[i]).is_some() || endpoint(&actual.columns[j]).is_some())
+                        && (i < j || endpoints.get(i).copied().flatten().is_some() || endpoints.get(j).copied().flatten().is_some())
                         && same_number(b, hi)
-                        && endpoint(&actual.columns[j]) != Some(Endpoint::Lower)
+                        && endpoints.get(j).copied().flatten() != Some(Endpoint::Lower)
                     {
                         paths.insert(Projection::Interval(i, j));
                     }

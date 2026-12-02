@@ -112,7 +112,7 @@ fn channel_serde_defaults_and_client_visible_session_wire_preserve_colleague_par
         &colleague_tree.world,
         &colleague_tree.nodes[0],
         &[],
-        (&c_pre, &c_pre),
+        (&portia_nursery::procedural_sql::FrozenRoom::sqlite_path(&c_pre), &portia_nursery::procedural_sql::FrozenRoom::sqlite_path(&c_pre)),
         &[],
     )
     .unwrap();
@@ -129,7 +129,7 @@ fn channel_serde_defaults_and_client_visible_session_wire_preserve_colleague_par
         &subagent_tree.world,
         &subagent_tree.nodes[0],
         &[],
-        (&s_pre, &s_pre),
+        (&portia_nursery::procedural_sql::FrozenRoom::sqlite_path(&s_pre), &portia_nursery::procedural_sql::FrozenRoom::sqlite_path(&s_pre)),
         &[],
     )
     .unwrap();
@@ -190,8 +190,8 @@ proptest! {
                 NodeSubmission::TurnTrace {
                     inherited_history: &replay.inherited_history,
                     steps: TraceSteps::Recorded(&replay.observed_steps),
-                    pre_sqlite_path: None,
-                    post_sqlite_path: None,
+                    pre_state: None,
+                    post_state: None,
                 },
             );
             prop_assert_eq!(verdict, NodeEvalVerdict::Perfect);

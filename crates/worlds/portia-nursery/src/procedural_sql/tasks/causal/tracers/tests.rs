@@ -180,8 +180,8 @@ fn operational_tracer_reference_steps_replay_and_grade_the_live_cursor() {
                 NodeSubmission::TurnTrace {
                     inherited_history: &replay.inherited_history,
                     steps: TraceSteps::Recorded(&replay.observed_steps),
-                    pre_sqlite_path: None,
-                    post_sqlite_path: None,
+                    pre_state: None,
+                    post_state: None,
                 },
             );
             assert!(
@@ -324,7 +324,7 @@ fn dispatch_operator_can_hold_or_report_at_the_same_frontier_before_either_closi
                 if let Some(previous) = &public { assert_eq!(previous, &observed); } else { public = Some(observed); }
                 let grade = |steps: &[_]| evaluate_node_submission(&tree.world, node, NodeSubmission::TurnTrace {
                     inherited_history: &replay.inherited_history, steps: TraceSteps::Recorded(steps),
-                    pre_sqlite_path: None, post_sqlite_path: None,
+                    pre_state: None, post_state: None,
                 });
                 assert!(grade(&replay.observed_steps).is_perfect(), "{partition:?} {seed}: {:?}",grade(&replay.observed_steps));
                 let terminal = replay.observed_steps.last().unwrap();
@@ -498,8 +498,8 @@ fn final_cursor_grader_rejects_uncertified_absence_and_receipts_from_another_sku
             NodeSubmission::TurnTrace {
                 inherited_history: &replay.inherited_history,
                 steps: TraceSteps::Recorded(&replay.observed_steps),
-                pre_sqlite_path: None,
-                post_sqlite_path: None,
+                pre_state: None,
+                post_state: None,
             },
         );
         assert!(!verdict.is_pass(), "{projection:?}: {verdict:?}");
@@ -538,7 +538,7 @@ fn split_frontier_and_missed_dispatch_reads_ground_the_hold() {
     assert_eq!(assess(&replay.observed_steps[..pos+1]), CausalAskAssessment::ProbeFirst);
     let verdict = evaluate_node_submission(&tree.world, node, NodeSubmission::TurnTrace {
         inherited_history: &replay.inherited_history, steps: TraceSteps::Recorded(&replay.observed_steps),
-        pre_sqlite_path: None, post_sqlite_path: None,
+        pre_state: None, post_state: None,
     });
     assert!(verdict.is_pass(), "{verdict:?}");
 }

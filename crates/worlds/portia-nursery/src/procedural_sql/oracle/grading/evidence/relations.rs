@@ -10,17 +10,40 @@ mod projection;
 
 use super::super::kripke::fiber::{physically_equal, query, validate_mutant, witness_sql};
 use super::super::{read_tables, WireVisiblePage};
-use crate::procedural_sql::oracle::snapshot::sqlite_pool;
+use super::super::kripke::FiberTransaction;
+use crate::procedural_sql::oracle::snapshot::wire_relation;
 use crate::procedural_sql::{AskGrounding, CausalTurn};
 use anyhow::Result;
-use portia_sql::{BoundSqlStatement, SqlxMultiDbBackend, TypedRelation};
+use portia_sql::{BoundSqlStatement, SqlDialectKind, SqlxMultiDbBackend, TypedRelation};
 use projection::{expand_wildcard, expression, parse, scoped_projection, select};
 use sqlparser::ast::{
     Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Query, SelectItem, SetExpr,
 };
-use sqlx::Connection;
 
 type Reads<'a> = &'a [(&'a str, &'a WireVisiblePage)];
+
+/// A displayed key can identify another row only when its full value was disclosed.
+fn query_complete_receipt(db: &SqlxMultiDbBackend, sql: &str) -> Result<TypedRelation> {
+    let result = db.query_readonly(sql, Default::default(), None)?;
+    anyhow::ensure!(result.rows.iter().flatten().all(|cell|
+        portia_runtime::truncate_wire_cell_value(cell) == *cell),
+        "wire receipt contains a clipped cell");
+    wire_relation(result)
+}
+
+// PostgreSQL room handles allow rollback-only fibers even when their session policy is
+// read-only. A SQLite file opened OS-read-only needs a writable snapshot first.
+fn writable_sqlite_copy(db: &SqlxMultiDbBackend) -> Result<Option<SqlxMultiDbBackend>> {
+    (db.is_read_only() && db.dialect() == SqlDialectKind::Sqlite)
+        .then(|| db.clone_sqlite_isolated()).transpose()
+}
+
+fn catalog_key(name: &str, dialect: SqlDialectKind) -> String {
+    match dialect {
+        SqlDialectKind::Sqlite => name.to_ascii_lowercase(),
+        SqlDialectKind::Postgres | SqlDialectKind::MySql => name.to_owned(),
+    }
+}
 
 fn project(relation: &TypedRelation, columns: &[usize]) -> TypedRelation {
     TypedRelation {
@@ -64,6 +87,7 @@ fn witnessed_columns(
     candidate: &Observation<'_>,
     reference: &Query,
     expected: &[TypedRelation],
+    dialect: SqlDialectKind,
 ) -> Vec<Option<usize>> {
     let width = candidate.page.relation.columns.len();
     (0..expected[0].columns.len())
@@ -71,7 +95,7 @@ fn witnessed_columns(
             if !candidate.supported.get(target).copied().unwrap_or(false) {
                 return None;
             }
-            let wanted = scoped_projection(reference, target);
+            let wanted = scoped_projection(reference, target, dialect);
             let varying = expected[1..].iter().any(|world| {
                 !physically_equal(
                     &project(world, &[target]),
@@ -81,7 +105,7 @@ fn witnessed_columns(
             });
             let mut possible = Vec::new();
             for i in 0..width {
-                let direct = wanted.is_some() && scoped_projection(&candidate.syntax, i) == wanted;
+                let direct = wanted.is_some() && scoped_projection(&candidate.syntax, i, dialect) == wanted;
                 // The entire population can vary while a literal projected next to a real column
                 // stays fixed. A copied constant cannot establish the origin of that field.
                 let literal = select(&candidate.syntax)
@@ -153,13 +177,13 @@ fn proves_cardinality(candidate: &Observation<'_>, expected: &[TypedRelation]) -
             [row] if matches!(row.as_slice(), [portia_sql::SqlScalar::Int(n)] if usize::try_from(*n) == Ok(actual.rows.len()))))
 }
 
-fn proof(observations: &[Observation<'_>], reference: &Query, expected: &[TypedRelation]) -> bool {
+fn proof(observations: &[Observation<'_>], reference: &Query, expected: &[TypedRelation], dialect: SqlDialectKind) -> bool {
     let mut disclosed = vec![false; expected[0].columns.len()];
     for observation in observations {
         if counts_rows(reference) && proves_cardinality(observation, expected) {
             return true;
         }
-        let map = witnessed_columns(observation, reference, expected);
+        let map = witnessed_columns(observation, reference, expected, dialect);
         for (covered, column) in disclosed.iter_mut().zip(&map) {
             *covered |= column.is_some();
         }
@@ -183,13 +207,13 @@ fn proof(observations: &[Observation<'_>], reference: &Query, expected: &[TypedR
         && expected.iter().all(|r| r.rows.len() == 1)
 }
 
-/// A scalar SQLite AVG is TOTAL(x) / COUNT(x). Authenticate the two operands
-/// independently, preserving the scope and contribution expression on every world.
-fn mean_components(q: &Query) -> Option<[String; 3]> {
+/// Authenticate the numerator and the non-NULL count of a mean independently,
+/// preserving the scope and contribution expression on every world.
+fn mean_components(q: &Query, dialect: SqlDialectKind) -> Option<[String; 3]> {
     if select(q)?.projection.len() != 1 {
         return None;
     }
-    let mut q = scoped_projection(q, 0)?;
+    let mut q = scoped_projection(q, 0, dialect)?;
     let SetExpr::Select(s) = q.body.as_mut() else {
         return None;
     };
@@ -218,7 +242,10 @@ fn mean_components(q: &Query) -> Option<[String; 3]> {
         unreachable!()
     };
     args.args = vec![FunctionArg::Unnamed(FunctionArgExpr::Wildcard)];
-    f.name.0[0] = sqlparser::ast::Ident::new("TOTAL");
+    f.name.0[0] = sqlparser::ast::Ident::new(match dialect {
+        SqlDialectKind::Sqlite => "TOTAL",
+        SqlDialectKind::Postgres | SqlDialectKind::MySql => "SUM",
+    });
     let components = [f.clone(), count, population].map(|function| {
         let mut q = q.clone();
         let SetExpr::Select(s) = q.body.as_mut() else {
@@ -232,10 +259,10 @@ fn mean_components(q: &Query) -> Option<[String; 3]> {
 
 /// Project only genuinely observed aggregate operands. A clock displayed in an
 /// adjacent column must not supply the dependencies of a hardcoded elapsed total.
-fn aggregate_receipts(reads: Reads<'_>, names: &[&str]) -> Vec<(String, WireVisiblePage)> {
+fn aggregate_receipts(reads: Reads<'_>, names: &[&str], dialect: SqlDialectKind) -> Vec<(String, WireVisiblePage)> {
     let mut operands = Vec::new();
     for &(sql, page) in reads {
-        let Some(q) = parse(sql).filter(|_| !page.rows_truncated && page.relation.rows.len() == 1)
+        let Some(q) = parse(sql, dialect).filter(|_| !page.rows_truncated && page.relation.rows.len() == 1)
         else {
             continue;
         };
@@ -252,7 +279,7 @@ fn aggregate_receipts(reads: Reads<'_>, names: &[&str]) -> Vec<(String, WireVisi
             {
                 continue;
             }
-            if let Some(projected) = scoped_projection(&q, index) {
+            if let Some(projected) = scoped_projection(&q, index, dialect) {
                 operands.push((
                     projected.to_string(),
                     WireVisiblePage {
@@ -296,7 +323,7 @@ fn empty_from_count(
     {
         return Ok(false);
     }
-    let counts = aggregate_receipts(reads, &["COUNT"]);
+    let counts = aggregate_receipts(reads, &["COUNT"], db.dialect());
     let zero = portia_sql::SqlScalar::Int(0);
     let observed: Vec<_> = counts.iter()
         .filter(|(_, p)| matches!(p.relation.rows.as_slice(), [row] if matches!(row.as_slice(), [n] if n.key_eq(&zero))))
@@ -304,7 +331,7 @@ fn empty_from_count(
     if observed.is_empty() {
         return Ok(false);
     }
-    let projection = parse("SELECT COUNT(*)").expect("static COUNT projection");
+    let projection = parse("SELECT COUNT(*)", db.dialect()).expect("static COUNT projection");
     s.projection = select(&projection)
         .expect("static SELECT")
         .projection
@@ -321,7 +348,7 @@ pub(in crate::procedural_sql::oracle::grading) fn observed_relation(
     reads: Reads<'_>,
     reference: &str,
 ) -> Result<bool> {
-    let reference = witness_sql(turn, reference);
+    let reference = witness_sql(turn, reference, db.dialect());
     if observed_query(db, turn, reads, &reference, None)? {
         return Ok(true);
     }
@@ -331,7 +358,7 @@ pub(in crate::procedural_sql::oracle::grading) fn observed_relation(
             if observed_query(db, turn, &[(lifted.as_str(), page)], &reference, None)? { return Ok(true); }
         }
     }
-    let Some(syntax) = parse(&reference) else {
+    let Some(syntax) = parse(&reference, db.dialect()) else {
         return Ok(false);
     };
     if let Some(broader) = projection::before_displayed_filter(&syntax) {
@@ -339,13 +366,13 @@ pub(in crate::procedural_sql::oracle::grading) fn observed_relation(
             return Ok(true);
         }
     }
-    let Some([total, count, population]) = mean_components(&syntax) else {
+    let Some([total, count, population]) = mean_components(&syntax, db.dialect()) else {
         return Ok(grouped::observed(db, turn, reads, &syntax)?
             || empty_from_count(db, turn, reads, &syntax)?
             || join::observed(db, turn, reads, &syntax)?);
     };
-    let totals = aggregate_receipts(reads, &["SUM", "TOTAL"]);
-    let counts = aggregate_receipts(reads, &["COUNT"]);
+    let totals = aggregate_receipts(reads, &["SUM", "TOTAL"], db.dialect());
+    let counts = aggregate_receipts(reads, &["COUNT"], db.dialect());
     if totals.is_empty() || counts.is_empty() {
         return Ok(false);
     }
@@ -364,10 +391,10 @@ fn observed_query(
     reference: &str,
     population: Option<&str>,
 ) -> Result<bool> {
-    let Some(syntax) = parse(reference) else {
+    let Some(syntax) = parse(reference, db.dialect()) else {
         return Ok(false);
     };
-    let scope = population.and_then(parse);
+    let scope = population.and_then(|sql| parse(sql, db.dialect()));
     let dependencies = scope.as_deref().unwrap_or(&syntax);
     let sources = read_tables(db, [reference]).map_err(anyhow::Error::msg)?;
     if sources.is_empty() {
@@ -408,14 +435,14 @@ fn observed_query(
         if page.rows_truncated {
             continue;
         }
-        let Some(mut actual) = parse(sql) else {
+        let Some(mut actual) = parse(sql, db.dialect()) else {
             continue;
         };
         // Identical parsed reads on verified wire pages entail the same relation on any world.
         if population.is_none() && actual == syntax {
             return Ok(true);
         }
-        expand_wildcard(&mut actual, &page.relation.columns);
+        expand_wildcard(&mut actual, &page.relation.columns, db.dialect());
         let actual_sources = read_tables(db, [sql]).map_err(anyhow::Error::msg)?;
         let Some(bound) = bind(sql) else { continue };
         let supported: Vec<_> = requirements
@@ -426,7 +453,7 @@ fn observed_query(
                         (c.is_none() && bound.referenced_tables.contains(t))
                             || bound.column_refs.contains(&(t.clone(), c.clone()))
                             || bound.column_refs.contains(&(t.clone(), None))
-                            || c.as_ref().is_some_and(|name| disclosed.contains(&(t.as_str().to_ascii_lowercase(), name.to_ascii_lowercase())))
+                            || c.as_ref().is_some_and(|name| disclosed.contains(&(catalog_key(t.as_str(), db.dialect()), catalog_key(name, db.dialect()))))
                     })
             })
             .collect();
@@ -444,13 +471,13 @@ fn observed_query(
         return Ok(false);
     }
     for mutant in &turn.mutants {
-        validate_mutant(&mutant.sql)?;
+        validate_mutant(&mutant.sql, db.dialect())?;
     }
-    let clone = db.clone_sqlite_isolated()?;
-    let pool = sqlite_pool(&clone)?;
+    let copy = writable_sqlite_copy(db)?;
+    let db = copy.as_ref().unwrap_or(db);
     let mut expected = Vec::new();
-    let proven: bool = clone.block_on(async {
-        let mut tx = pool.begin().await?;
+    let proven: bool = db.block_on(async {
+        let mut tx = FiberTransaction::open(db).await?;
         expected.push(query(&mut tx, reference).await?);
         for candidate in &mut candidates {
             if let Ok(actual) = query(&mut tx, candidate.sql).await {
@@ -462,7 +489,7 @@ fn observed_query(
         candidates.retain(|c| !c.worlds.is_empty());
         for mutant in &turn.mutants {
             let mut sp = tx.begin().await?;
-            sqlx::raw_sql(&mutant.sql).execute(&mut *sp).await?;
+            sp.execute(&mutant.sql).await?;
             expected.push(query(&mut sp, reference).await?);
             for candidate in &mut candidates {
                 if let Ok(actual) = query(&mut sp, candidate.sql).await {
@@ -479,23 +506,23 @@ fn observed_query(
                 if matches!(row.as_slice(), [portia_sql::SqlScalar::Int(n)] if *n > 0))
             });
             return anyhow::Ok(positive
-                && (proof(&candidates, &scope, &expected)
-                    || proof(&candidates, &syntax, &expected)));
+                && (proof(&candidates, &scope, &expected, db.dialect())
+                    || proof(&candidates, &syntax, &expected, db.dialect())));
         }
-        Ok(proof(&candidates, &syntax, &expected))
+        Ok(proof(&candidates, &syntax, &expected, db.dialect()))
     })?;
     if proven || population.is_some() {
         return Ok(proven);
     }
-    if counts_rows(&syntax) && filtered::observed_null_count(&clone, turn, &candidates, &syntax, &schemas)? {
+    if counts_rows(&syntax) && filtered::observed_null_count(db, turn, &candidates, &syntax, &schemas)? {
         return Ok(true);
     }
-    keyed::observed(&clone, turn, &candidates, &syntax, reference, &schemas, &expected)
+    keyed::observed(db, turn, &candidates, &syntax, reference, &schemas, &expected)
 }
 
 /// The complete dated assignment history also establishes both the surviving tier and
 /// the absence of Saturday coverage. Recover its account scope from the signed read.
-fn membership_history(turn: &CausalTurn, rule: &AskGrounding) -> Option<String> {
+fn membership_history(turn: &CausalTurn, rule: &AskGrounding, dialect: SqlDialectKind) -> Option<String> {
     use crate::procedural_sql::{ArcTemplate, ResolutionLocus, StoryBeat};
     use sqlparser::ast::BinaryOperator;
     if (turn.arc, turn.beat, turn.resolution) != (
@@ -505,7 +532,7 @@ fn membership_history(turn: &CausalTurn, rule: &AskGrounding) -> Option<String> 
     }
     let [_, current] = rule.required_reads.as_slice() else { return None };
     let [start_fact] = rule.facts.as_slice() else { return None };
-    let mut history = parse(current)?;
+    let mut history = parse(current, dialect)?;
     let SetExpr::Select(s) = history.body.as_mut() else { return None };
     let Expr::BinaryOp { left: account, op: BinaryOperator::And, right } = s.selection.take()? else {
         return None;
@@ -513,12 +540,43 @@ fn membership_history(turn: &CausalTurn, rule: &AskGrounding) -> Option<String> 
     let Expr::IsNull(end) = *right else { return None };
     let Expr::CompoundIdentifier(names) = end.as_ref() else { return None };
     let [table, _] = names.as_slice() else { return None };
-    if !table.value.eq_ignore_ascii_case(&start_fact.table) || s.projection.len() != 3 {
+    if portia_sql::TableName::from_ast_ident(table, dialect)
+        != portia_sql::TableName::for_dialect(&start_fact.table, dialect) || s.projection.len() != 3 {
         return None;
     }
     s.projection.push(SelectItem::UnnamedExpr(*end));
     s.selection = Some(*account);
     Some(history.to_string())
+}
+
+/// Exact decimals travel as quoted text on the wire. Only PostgreSQL's description of
+/// the original read can distinguish a displayed decimal from a text identifier.
+fn observed_citation(db: &SqlxMultiDbBackend, reads: Reads<'_>, wanted: &portia_sql::SqlScalar) -> Result<bool> {
+    use portia_sql::{LiveSqlxPool, SqlScalar};
+    use sqlx::{Column, Executor, TypeInfo};
+
+    if reads.iter().any(|(_, page)| page.relation.rows.iter().flatten().any(|cell| cell.key_eq(wanted))) {
+        return Ok(true);
+    }
+    let LiveSqlxPool::Postgres(pool) = db.pool() else { return Ok(false) };
+    if !matches!(wanted, SqlScalar::Int(_) | SqlScalar::UInt(_) | SqlScalar::Real(_)) {
+        return Ok(false);
+    }
+    for &(sql, page) in reads {
+        let candidate_columns: std::collections::BTreeSet<_> = page.relation.rows.iter()
+            .flat_map(|row| row.iter().enumerate()).filter_map(|(i, cell)| {
+                let SqlScalar::Text(raw) = cell else { return None };
+                super::super::super::snapshot::snapshot_decimal(raw).key_eq(wanted).then_some(i)
+            }).collect();
+        if !candidate_columns.is_empty() {
+            let result = db.block_on(pool.describe(sql))?;
+            if candidate_columns.into_iter().any(|i|
+                result.columns().get(i).is_some_and(|column| column.type_info().name() == "NUMERIC")) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 pub(in crate::procedural_sql::oracle::grading) fn observed_grounding(
@@ -527,15 +585,13 @@ pub(in crate::procedural_sql::oracle::grading) fn observed_grounding(
     rule: &AskGrounding,
     reads: Reads<'_>,
 ) -> Result<bool> {
-    let seen_citations = rule.required_citations.iter().all(|value| {
-        reads.iter().any(|(_, p)| {
-            p.relation
-                .rows
-                .iter()
-                .flatten()
-                .any(|cell| cell.key_eq(value))
-        })
-    });
+    let mut seen_citations = true;
+    for value in &rule.required_citations {
+        if !observed_citation(db, reads, value)? {
+            seen_citations = false;
+            break;
+        }
+    }
     for arm in std::iter::once(&rule.required_reads)
         .filter(|_| seen_citations)
         .chain(&rule.alternative_reads)
@@ -554,7 +610,7 @@ pub(in crate::procedural_sql::oracle::grading) fn observed_grounding(
             return Ok(true);
         }
     }
-    if let Some(history) = membership_history(turn, rule).filter(|_| seen_citations) {
+    if let Some(history) = membership_history(turn, rule, db.dialect()).filter(|_| seen_citations) {
         if observed_relation(db, turn, reads, &history)? {
             return Ok(true);
         }
@@ -571,6 +627,49 @@ mod tests {
         StoryBeat,
     };
     use portia_sql::DbTarget;
+
+    #[test]
+    fn postgres_mean_requires_the_observed_numeric_column_on_every_mutant() -> Result<()> {
+        use crate::procedural_sql::{tree::BranchTreeConfig, NurseryDatabaseSweep, NurseryDialect};
+
+        let sweep = NurseryDatabaseSweep::start(NurseryDialect::Postgres)?;
+        let world = BranchTreeConfig::default().materialize().world;
+        let db = sweep.world(&world)?.fork()?.open()?;
+        db.execute_raw_setup(r#"CREATE TABLE "GraderPair" (id INTEGER PRIMARY KEY,
+            "Amount" NUMERIC(8,2), amount NUMERIC(8,2));
+            INSERT INTO "GraderPair" VALUES (1,8.25,8.25),(2,8.25,8.25),(3,NULL,NULL);"#)?;
+        let mut turn = CausalTurn::new(ArcTemplate::GovernedRemediation, StoryBeat::Resolution,
+            ResolutionLocus::DbSettled);
+        turn.mutants.push(PredicateMutant {
+            kind: PredicateBoundary::MissingFilter,
+            sql: r#"UPDATE "GraderPair" SET "Amount"=18.25 WHERE id=1;"#.into(),
+        });
+        let numerator = r#"SELECT SUM("Amount") FROM "GraderPair""#;
+        let other = r#"SELECT SUM(amount) FROM "GraderPair""#;
+        let denominator = r#"SELECT COUNT("Amount") FROM "GraderPair""#;
+        let page = |sql| -> Result<WireVisiblePage> {
+            Ok(WireVisiblePage { null_elimination: Default::default(),
+                relation: query_complete_receipt(&db, sql)?, rows_truncated: false })
+        };
+        let expected = r#"SELECT AVG("Amount") FROM "GraderPair""#;
+        let sum = page(numerator)?;
+        let wrong = page(other)?;
+        let count = page(denominator)?;
+        assert_eq!(sum.relation.rows, wrong.relation.rows);
+        assert!(observed_relation(&db, &turn, &[(numerator, &sum), (denominator, &count)], expected)?);
+        assert!(!observed_relation(&db, &turn, &[(other, &wrong), (denominator, &count)], expected)?);
+        assert_eq!(page(numerator)?.relation, sum.relation);
+        let numeric = "SELECT CAST(160 AS NUMERIC)";
+        let text = "SELECT CAST('160' AS TEXT)";
+        let numeric_page = page(numeric)?;
+        let text_page = page(text)?;
+        assert_eq!(numeric_page.relation.rows, text_page.relation.rows);
+        let wanted = portia_sql::SqlScalar::Int(160);
+        assert!(observed_citation(&db, &[(numeric, &numeric_page)], &wanted)?);
+        assert!(!observed_citation(&db, &[(text, &text_page)], &wanted)?);
+
+        Ok(())
+    }
 
     #[test]
     fn separate_scalars_compose_without_crossing_rows_or_scopes() {

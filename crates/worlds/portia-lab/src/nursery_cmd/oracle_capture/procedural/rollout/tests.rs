@@ -601,13 +601,13 @@ fn measured_rollout_merges_prospective_spin_and_rejection_into_separate_router_g
     record(Mode::Read, &wrong)?;
     record(Mode::Read, reference_sql)?;
     record(Mode::Read, reference_sql)?;
-    let receipt_dir = tempfile::tempdir()?;
+    let sweep = portia_nursery::procedural_sql::NurseryDatabaseSweep::start(Default::default())?;
     let mut receipt = node_runner::execute_single_scenario_node(
         &unit.tree,
         node,
         None,
         &node_runner::NodeParentFrontier::root(),
-        receipt_dir.path(),
+        &sweep,
         &ProceduralTreeRunConfig {
             self_check: true,
             structural_only: true,

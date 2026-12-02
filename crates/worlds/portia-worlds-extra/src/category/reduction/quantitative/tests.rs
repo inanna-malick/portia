@@ -94,16 +94,18 @@ fn check_endpoint(seed: &QuantitativeSeed, world: &CategoryWorldSpec) {
 #[test]
 fn every_partition_domain_language_framing_dag_family_cell_is_inhabited_and_exact() {
     let mut cells = 0;
-    for partition in [
-        CategoryPartition::CalibrationFit,
-        CategoryPartition::InternalDev,
-    ] {
-        for &domain in Domain::inventory(partition).unwrap() {
+    for partition in CategoryPartition::ALL {
+        for &domain in Domain::inventory(partition) {
             for language in Language::ALL {
                 for dag in ComputationDag::ALL {
-                    for framing in Framing::ALL {
+                    for (framing, skin) in Framing::ALL.into_iter()
+                        .flat_map(|frame| NarrativeSkin::ALL.map(|skin| (frame, skin)))
+                    {
                         for family in QuantitativeTwinFamily::ALL {
-                            let seed = example(partition, domain, language, dag, framing);
+                            let seed = QuantitativeSeed {
+                                skin,
+                                ..example(partition, domain, language, dag, framing)
+                            };
                             let (pair, rendered) = seed.twin(family).unwrap();
                             assert_ne!(rendered.left.user_prompt, rendered.right.user_prompt);
                             let left = QuantitativeSeed::from_tape(&pair.left_tape).unwrap();
@@ -140,13 +142,13 @@ fn every_partition_domain_language_framing_dag_family_cell_is_inhabited_and_exac
             }
         }
     }
-    assert_eq!(cells, 2304);
+    assert_eq!(cells, 6_912);
 }
 
 #[test]
 fn magnitude_intervention_produces_both_signed_extremes_in_each_domain_dag_and_language() {
-    for partition in [CategoryPartition::CalibrationFit, CategoryPartition::InternalDev] {
-        for &domain in Domain::inventory(partition).unwrap() {
+    for partition in CategoryPartition::ALL {
+        for &domain in Domain::inventory(partition) {
             for dag in ComputationDag::ALL {
                 for language in Language::ALL {
                     let mut seed = example(partition, domain, language, dag, Framing::Report);
@@ -168,30 +170,73 @@ fn magnitude_intervention_produces_both_signed_extremes_in_each_domain_dag_and_l
 }
 
 #[test]
-fn fresh_and_cross_partition_seeds_are_rejected_before_render() {
-    let mut seed = example(
-        CategoryPartition::CalibrationFit,
-        Domain::SolarAndGridTelemetry,
-        Language::De,
-        ComputationDag::SignedLedger,
-        Framing::Question,
-    );
-    assert!(matches!(
-        seed.instantiate(),
-        Err(QuantitativeError::DomainMismatch(_))
-    ));
-    seed.root.partition = CategoryPartition::InternalFresh;
-    assert_eq!(seed.evidence(), Err(QuantitativeError::Sealed));
-    assert_eq!(
-        generate_quantitative_twin(seed.root, 2, MagnitudeProfile::Mixed),
-        Err(QuantitativeError::Sealed)
-    );
+fn a_domain_cannot_be_rendered_under_another_partition() {
+    for partition in CategoryPartition::ALL {
+        for other in CategoryPartition::ALL.into_iter().filter(|p| *p != partition) {
+            for &domain in Domain::inventory(other) {
+                let seed = example(partition, domain, Language::De, ComputationDag::SignedLedger, Framing::Question);
+                assert!(matches!(seed.instantiate(), Err(QuantitativeError::DomainMismatch(_))));
+            }
+        }
+    }
+}
+
+#[test]
+fn fresh_entity_slugs_units_and_factors_are_disjoint() {
+    use std::collections::BTreeSet;
+    let labels = |domain: Domain| domain.entity_slugs().into_iter().chain([
+        domain.symbol(UnitScale::Native), domain.symbol(UnitScale::Subdivision),
+    ]);
+    let prior = Domain::FIT.into_iter().chain(Domain::DEV);
+    let mut names: BTreeSet<_> = prior.clone().flat_map(labels).collect();
+    let mut factors: BTreeSet<_> = prior.map(Domain::conversion_factor).collect();
+    for domain in Domain::FRESH {
+        for label in labels(domain) {
+            assert!(names.insert(label), "duplicate quantitative label {label:?}");
+        }
+        assert!(factors.insert(domain.conversion_factor()), "duplicate conversion factor for {domain:?}");
+    }
+}
+
+#[test]
+fn fresh_twins_are_evaluable_but_excluded_from_acquisition_and_bank_exports() {
+    use crate::category::{CategoryScenarioBankJson, CATEGORY_BANK_SCHEMA_VERSION};
+    use portia_core::domain::epistemic::CognitiveHabit;
+    let partition = CategoryPartition::InternalFresh;
+    for domain in Domain::FRESH {
+        let seed = example(partition, domain, Language::En, ComputationDag::Accumulation, Framing::Report);
+        let (pair, prompts) = seed.twin(QuantitativeTwinFamily::UnitScale).unwrap();
+        assert_eq!(replay_quantitative_twin(&pair).unwrap(), prompts);
+        for (habit, _) in CognitiveHabit::PRECOMMITMENT {
+            assert!(matches!(seed.matched_habit_world(habit), Err(QuantitativeError::FreshAcquisitionForbidden)));
+        }
+        let bank = CategoryScenarioBankJson {
+            schema_version: CATEGORY_BANK_SCHEMA_VERSION.to_owned(),
+            partition,
+            seed: seed.root.root_seed,
+            worlds: vec![(pair.left.clone(), pair.left_tape.clone())],
+            twins: vec![pair],
+        };
+        bank.validate_partition_bank().unwrap();
+        assert!(bank.validate_fit_bank().is_err());
+        assert!(bank.validate_for_dev_eval_export().is_err());
+        let mut relabeled = bank.clone();
+        relabeled.partition = CategoryPartition::CalibrationFit;
+        relabeled.twins.clear();
+        let (CategoryWorldSpec::Reduction(world), tape) = &mut relabeled.worlds[0] else {
+            unreachable!()
+        };
+        world.root_id.partition = relabeled.partition;
+        tape.root_id.partition = relabeled.partition;
+        assert!(relabeled.validate_fit_bank().is_err());
+        assert!(CategoryScenarioBankJson { partition: CategoryPartition::CalibrationFit, ..bank }.validate_fit_bank().is_err());
+    }
 }
 
 proptest! {
     #[test]
-    fn replay_after_json_and_reject_changed_evidence(root_seed in any::<u64>(), index in 0u64..1_000, mixed in any::<bool>()) {
-        let root=LatentRootId::new(CategoryPartition::CalibrationFit,CategoryDomainKind::Reduction,root_seed,index);
+    fn replay_after_json_and_reject_changed_evidence(root_seed in any::<u64>(), index in 0u64..1_000, mixed in any::<bool>(), partition in prop::sample::select(CategoryPartition::ALL.to_vec())) {
+        let root=LatentRootId::new(partition,CategoryDomainKind::Reduction,root_seed,index);
         let band=if mixed {MagnitudeProfile::Mixed} else {MagnitudeProfile::GsmHard};
         let (pair,rendered)=generate_quantitative_twin(root,index as usize,band).unwrap();
         let mut persisted:crate::category::TwinPair=serde_json::from_slice(&serde_json::to_vec(&pair).unwrap()).unwrap();
@@ -207,11 +252,8 @@ proptest! {
 
 #[test]
 fn each_language_and_framing_has_the_same_native_problem_and_held_coordinates() {
-    for partition in [
-        CategoryPartition::CalibrationFit,
-        CategoryPartition::InternalDev,
-    ] {
-        for &domain in Domain::inventory(partition).unwrap() {
+    for partition in CategoryPartition::ALL {
+        for &domain in Domain::inventory(partition) {
             for dag in ComputationDag::ALL {
                 let mut baseline = example(partition, domain, Language::En, dag, Framing::Report);
                 baseline.distractor = true;
@@ -250,17 +292,19 @@ fn each_language_and_framing_has_the_same_native_problem_and_held_coordinates() 
 
 #[test]
 fn shrink_and_projection_keep_replayable_native_evidence() {
+    for partition in CategoryPartition::ALL {
+        for &domain in Domain::inventory(partition) {
+            let seed = example(partition, domain, Language::Ja, ComputationDag::EqualLot, Framing::Question);
+            check_shrunk_evidence(seed);
+        }
+    }
+}
+
+fn check_shrunk_evidence(mut seed: QuantitativeSeed) {
     use crate::category::{shrink_category_twin, ShrinkBudget, TwinTargetSide};
     use portia_core::domain::epistemic::{
         BoundaryGrade, BoundaryShrinkSource, CognitiveHabit, EpistemicEvidence,
     };
-    let mut seed = example(
-        CategoryPartition::InternalDev,
-        Domain::SolarAndGridTelemetry,
-        Language::Ja,
-        ComputationDag::EqualLot,
-        Framing::Question,
-    );
     seed.extreme = true;
     seed.debit_first = true;
     seed.scaled = true;
@@ -278,6 +322,8 @@ fn shrink_and_projection_keep_replayable_native_evidence() {
     );
     assert!(report.locally_minimal_1step);
     let minimized = QuantitativeSeed::from_tape(&report.minimized.right_tape).unwrap();
+    assert_eq!(minimized.root, seed.root);
+    assert_eq!(minimized.domain, seed.domain);
     assert!(
         minimized.extreme && !minimized.debit_first && !minimized.scaled && !minimized.distractor
     );
@@ -361,12 +407,6 @@ fn precommitment_controls_require_the_native_certificate_in_the_same_family() {
             let (world, _) =
                 generate_quantitative_twin(root, index as usize, MagnitudeProfile::Mixed).unwrap();
             let seed = QuantitativeSeed::from_tape(&world.left_tape).unwrap();
-            let mut fresh = seed.clone();
-            fresh.root.partition = CategoryPartition::InternalFresh;
-            assert!(matches!(
-                fresh.matched_habit_world(CognitiveHabit::HoldOnHardBlocker),
-                Err(QuantitativeError::Sealed)
-            ));
             assert!(seed
                 .matched_habit_world(CognitiveHabit::VerifyAfterMutation)
                 .unwrap()

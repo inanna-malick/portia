@@ -53,6 +53,8 @@ impl RegisteredReports {
             if registered.reports.contains_key(&sha) { continue; }
             let report: ProceduralTreeSweepReport = serde_json::from_slice(&bytes)
                 .with_context(|| format!("decoding registered rollout {}", path.display()))?;
+            ensure!(report.dialect == portia_nursery::procedural_sql::NurseryDialect::Sqlite,
+                "SQLite calibration captures require rollout evidence acquired on SQLite");
             let identity = report.bank_identity.as_ref().context("rollout report lacks sealed bank identity")?;
             ensure!(
                 report.schema_version == ReportSchemaVersion::V3

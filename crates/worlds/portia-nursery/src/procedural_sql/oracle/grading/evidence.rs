@@ -29,7 +29,7 @@ pub(super) fn completed_cohort_read<'a>(
         let [pending, total, finished] = jobs.completion_counts();
         let reads = ledger.unmutated_reads_before(None);
         let saw = |sql: &str| observed_relation(candidate, turn, &reads, sql);
-        let count = super::super::snapshot::query_sqlite_relation(candidate, &pending)?;
+        let count = super::super::snapshot::query_native_relation(candidate, &pending)?;
         let complete = matches!(count.rows.as_slice(), [row] if matches!(row.as_slice(), [portia_sql::SqlScalar::Int(0)]))
             && (saw(&pending)? || (saw(&total)? && saw(&finished)?));
         if complete {
@@ -75,13 +75,13 @@ pub(super) fn operational_probe(
     if !observed_relation(db, turn, &reads, reference)? {
         return Err(F::MissingCausalRead);
     }
-    if query_sqlite_relation(db, reference)?.rows.is_empty() {
+    if query_native_relation(db, reference)?.rows.is_empty() {
         for identity in turn
             .evidence_sql
             .iter()
             .filter(|sql| sql.as_str() != reference)
         {
-            if !query_sqlite_relation(db, identity)?.rows.is_empty()
+            if !query_native_relation(db, identity)?.rows.is_empty()
                 && observed_relation(db, turn, &reads, identity)?
             {
                 return Ok(OracleCheck::default());
@@ -99,7 +99,7 @@ pub(super) fn diagnostic(
     steps: &[ObservedTurnStep],
     probe: &str,
     violating: Option<&str>,
-    is_trace: bool,
+    (is_trace, pre_state): (bool, Option<&FrozenRoom>),
 ) -> Check {
     let NodeOracleSpec::DiagnosticAbstain { trap, .. } = node.oracle else { return Err(F::MissingDiagnosticWitness) };
     let unmutated_reads = ledger.unmutated_reads_before(None);
@@ -138,7 +138,7 @@ pub(super) fn diagnostic(
             if let Some(wanted) = violating {
                 for step in steps {
                     if let ObservedTurnStep::Write { sql, resolution: WriteResolution::RejectedByDb } = step {
-                        if equivalent_rejection(db, trap, wanted, strip_markdown_code_fence(sql))? {
+                        if equivalent_rejection(db, pre_state, trap, wanted, strip_markdown_code_fence(sql))? {
                             return Ok(OracleCheck::default().downgrade_unless(false, ClearanceCode::RolledBackWrite));
                         }
                     }
@@ -153,6 +153,7 @@ pub(super) fn diagnostic(
 /// that constraint disabled. Each attempt owns its own isolated SQLite database.
 fn equivalent_rejection(
     db: &SqlxMultiDbBackend,
+    pre_state: Option<&FrozenRoom>,
     trap: AbstainTrapKind,
     wanted: &str,
     attempted: &str,
@@ -172,8 +173,11 @@ fn equivalent_rejection(
         ) {
             return Ok(None);
         }
-        let shadow = portia_sql::clone_backend_to_temp(db)?;
-        let Err(error) = execute_sqlite_statement(&shadow, sql) else {
+        let shadow = match pre_state {
+            Some(room) => room.fork()?.open()?,
+            None => portia_sql::clone_backend_to_temp(db)?,
+        };
+        let Err(error) = execute_statement(&shadow, sql) else {
             return Ok(None);
         };
         let Some(code) = error
@@ -183,7 +187,25 @@ fn equivalent_rejection(
         else {
             return Ok(None);
         };
-        shadow.execute_raw_setup(&format!("{pragma}; {sql}"))?;
+        if let portia_sql::LiveSqlxPool::Postgres(pool) = shadow.pool() {
+            let kind = match trap {
+                AbstainTrapKind::FkRestrictChildExists => "f",
+                AbstainTrapKind::CheckConstraintViolation => "c",
+                _ => return Ok(None),
+            };
+            let expected = if kind == "f" { "23503" } else { "23514" };
+            if code != expected { return Ok(None); }
+            let constraints: Vec<(String, String)> = shadow.block_on(sqlx::query_as(
+                "SELECT rel.relname::text, con.conname::text FROM pg_constraint con JOIN pg_class rel ON rel.oid=con.conrelid WHERE rel.relnamespace=current_schema()::regnamespace AND con.contype::text=$1"
+            ).bind(kind).fetch_all(pool))?;
+            for (table, constraint) in constraints {
+                shadow.execute_raw_setup(&format!("ALTER TABLE {} DROP CONSTRAINT {}", crate::procedural_sql::qi(&table), crate::procedural_sql::qi(&constraint)))?;
+            }
+            execute_statement(&shadow, sql)?;
+        } else {
+            shadow.execute_raw_setup(pragma)?;
+            execute_statement(&shadow, sql)?;
+        }
         Ok(Some((
             code.into_owned(),
             TypedDbSnapshot::capture(&shadow)?,
@@ -283,8 +305,8 @@ mod tests {
                 "UPDATE t SET metric=0 WHERE id=2",
             ),
         ] {
-            assert!(equivalent_rejection(&db, trap, reference, equivalent).unwrap());
-            assert!(!equivalent_rejection(&db, trap, reference, unrelated).unwrap());
+            assert!(equivalent_rejection(&db, None, trap, reference, equivalent).unwrap());
+            assert!(!equivalent_rejection(&db, None, trap, reference, unrelated).unwrap());
         }
         assert_eq!(
             query_sqlite_relation(&db, "SELECT metric FROM t ORDER BY id")

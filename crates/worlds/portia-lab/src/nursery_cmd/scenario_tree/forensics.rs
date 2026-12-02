@@ -6,8 +6,8 @@ use crate::synth_user::OpenAiCoronerDiagnosis;
 use anyhow::{Context, Result};
 use portia_core::{CoreProtocolError, Mode};
 use portia_nursery::procedural_sql::{
-    execute_sqlite_statement, open_node_effective_pre_state_backend, TypedDbSnapshot, NodeOracleSpec,
-    ProceduralSqlWorld, ScenarioBranchNode, ScenarioOutcomeStatus, TableDiff, WriteApprovalPolicy,
+    execute_statement, FrozenRoom, TypedDbSnapshot, NodeOracleSpec,
+    ScenarioBranchNode, ScenarioOutcomeStatus, TableDiff, WriteApprovalPolicy,
 };
 use portia_runtime::SessionRunError;
 use serde::{Deserialize, Serialize};
@@ -255,21 +255,15 @@ pub(super) fn extract_reference_sql(node: &ScenarioBranchNode) -> Vec<String> {
 }
 
 pub(super) fn compute_expected_vs_actual_diff(
-    world: &ProceduralSqlWorld,
-    node: &ScenarioBranchNode,
-    pre_sqlite_path: Option<&Path>,
-    post_sqlite_path: &Path,
+    node: &ScenarioBranchNode, pre: &FrozenRoom, post: &FrozenRoom,
 ) -> Vec<TableDiff> {
-    let Ok(actual_snap) = TypedDbSnapshot::capture_file(post_sqlite_path) else {
+    let Ok(actual_snap) = post.open().and_then(|db| TypedDbSnapshot::capture(&db)) else {
         return Vec::new();
     };
-    let Ok((ref_conn, _ref_guard)) =
-        open_node_effective_pre_state_backend(world, node, pre_sqlite_path)
-    else {
-        return Vec::new();
-    };
+    let Ok(room) = pre.fork() else { return Vec::new() };
+    let Ok(ref_conn) = room.open() else { return Vec::new() };
     if let NodeOracleSpec::CommitWrite { committed_sql, .. } = &node.oracle {
-        if execute_sqlite_statement(&ref_conn, committed_sql).is_err() {
+        if execute_statement(&ref_conn, committed_sql).is_err() {
             return Vec::new();
         }
     }
@@ -301,6 +295,9 @@ pub(super) fn format_replay_command(
             cfg.seed, cfg.branch_factor, cfg.max_depth
         )
     };
+    if cfg.dialect == portia_nursery::procedural_sql::NurseryDialect::Postgres {
+        cmd.push_str(" --dialect postgres");
+    }
     if cfg.load_bank_path.is_some() {
         if let Some(act) = cfg.act_filter {
             cmd.push_str(&format!(" --act {}", act.as_cli_slug()));

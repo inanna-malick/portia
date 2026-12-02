@@ -6,6 +6,84 @@ use portia_compiler::cartridge_compile::gpu_fit::EvidenceRole;
 use portia_compiler::lowering::CaptureBankSpan;
 use portia_core::{CartridgeBank, Mode, TokenId};
 use portia_runtime::EpisodeSpanKind;
+use portia_runtime::calibration::CalibrationThinkingClose;
+use portia_runtime::{CalibrationThinkingTrace, EpisodeWireSpan};
+
+/// An ordinary BPE can contain both body text and part of a lexical delimiter.
+/// Its prediction is the last cursor before any closing bytes enter the KV.
+pub(super) fn lexical_close_cursor(
+    trace: &CalibrationThinkingTrace, tokenizer: &lark_bpe_proptest::TokenizerHarness,
+) -> Result<Option<usize>> {
+    let Some(e) = trace.model_emission.as_ref().filter(|e| e.text.ends_with("</think>")) else {
+        return Ok(None);
+    };
+    let [lo, hi] = e.span_tokens.context("unlocated lexical Post delimiter")?;
+    ensure!(hi.checked_sub(lo) == Some(e.token_ids.len()), "invalid lexical delimiter range");
+    let trie = tokenizer.tok_env().tok_trie();
+    let mut bytes = 0;
+    for (i, id) in e.token_ids.iter().enumerate().rev() {
+        ensure!((*id as usize) < trie.vocab_size(), "invalid BPE in lexical Post delimiter");
+        bytes += trie.decode(&[*id]).len();
+        if bytes >= b"</think>".len() {
+            return Ok(Some(lo + i));
+        }
+    }
+    anyhow::bail!("lexical Post delimiter lacks its recorded BPEs")
+}
+
+/// Bind the published owner to the measured first span. The half-open emission range
+/// ends before a separately consumed delimiter, whether the model or harness chose it.
+pub(super) fn verify_close_provenance(
+    trace: &CalibrationThinkingTrace, span: &EpisodeWireSpan, native_close: Option<u32>,
+) -> Result<()> {
+    ensure!(trace.token_ids == span.token_ids && trace.text == span.text
+        && trace.teacher_forced == trace.model_emission.is_none(),
+        "Post thinking trace differs from the recorded span or teacher");
+    let forced = matches!(&trace.close, Some(CalibrationThinkingClose::HarnessForced { .. }));
+    if trace.close.is_some() {
+        ensure!(span.thinking_budget_forced == forced, "Post close owner differs from budget marker");
+    }
+    if trace.close.is_none() && !span.thinking_budget_forced {
+        return Ok(()); // Historical trace without explicit close ownership.
+    }
+    ensure!(matches!(span.kind, EpisodeSpanKind::AssistantCollapsedSpan {collapsed_index: 0, ..})
+        && span.requested_bank == CartridgeBank::ThinkingStance
+        && span.pen == portia_core::PenOwner::PayloadPen && span.producer_bank == Some(span.resolved_bank)
+        && span.text.starts_with(portia_core::relay::POST_THINK_TURN_OPEN_PREFILL)
+        && span.text.ends_with("</think>"), "invalid framed Post thinking span");
+    let framed_body = span.text.strip_prefix(portia_core::relay::POST_THINK_TURN_OPEN_PREFILL)
+        .context("missing thinking opener")?;
+    let completed_body = portia_core::bpe::exact_thinking_body(framed_body)?.context("missing Post close")?;
+    if trace.close == Some(CalibrationThinkingClose::TeacherForced) {
+        ensure!(trace.teacher_forced, "teacher close has a model emission");
+        return Ok(());
+    }
+    let emission = trace.model_emission.as_ref().context("missing model emission before Post close")?;
+    let [lo, hi] = emission.span_tokens.context("unlocated model emission before Post close")?;
+    ensure!(lo > 0 && span.token_ids.get(lo..hi) == Some(emission.token_ids.as_slice()),
+        "Post close has a mismatched model token range");
+    let reason = emission.stop_reason.context("missing generation stop for Post close")?;
+    let suffix = &span.token_ids[hi..];
+    let lexical_close = portia_core::bpe::exact_thinking_body(&emission.text)?.is_some();
+    let separate_close = completed_body == emission.text;
+    if span.thinking_budget_forced {
+        let id = native_close.context("budget close must be one native token")?;
+        ensure!(reason.is_censored() && separate_close && !lexical_close && !emission.token_ids.contains(&id)
+            && suffix == [id], "budget close is not a separate harness token after a censored emission");
+        if let Some(CalibrationThinkingClose::HarnessForced { max_thinking_tokens, token_id, span_token_index }) = &trace.close {
+            ensure!(*max_thinking_tokens == emission.token_ids.len() && *token_id == id && *span_token_index == hi,
+                "budget close witness differs from the cap, delimiter, or physical cursor");
+        }
+    } else {
+        // Single-token fallback may record the last lexical piece as its stop.
+        let lexical_stop = reason.is_censored() || reason.token_id().is_some_and(|id| emission.token_ids.last() == Some(&id));
+        ensure!(lexical_close && lexical_stop && suffix.is_empty() && framed_body == emission.text
+            || native_close.is_some_and(|id| separate_close && !lexical_close && reason.token_id() == Some(id)
+                && suffix == [id] && !emission.token_ids.contains(&id)),
+            "model close lacks an emitted delimiter or an acknowledged stop token");
+    }
+    Ok(())
+}
 
 /// Compare the display emitted by the worker's incremental UTF-8 decoder. A
 /// truncated trailing scalar stays pending until another body token arrives.
@@ -89,16 +167,17 @@ impl OperationalTape {
         let Some(trace) = &decision.post_think else {
             return Ok(None);
         };
+        let span = self
+            .spans
+            .get(turn.turn[0])
+            .context("missing Post thinking span")?;
+        verify_close_provenance(trace, span, Some(close.get()))?;
         let Some(sampled) = &trace.model_emission else {
             return Ok(None);
         };
         let [lo, hi] = sampled
             .span_tokens
             .context("unlocated sampled Post thought")?;
-        let span = self
-            .spans
-            .get(turn.turn[0])
-            .context("missing Post thinking span")?;
         ensure!(
             !trace.teacher_forced
                 && span.requested_bank == CartridgeBank::ThinkingStance
@@ -107,10 +186,12 @@ impl OperationalTape {
                 && span.token_ids.get(lo..hi) == Some(sampled.token_ids.as_slice()),
             "sampled thought does not belong to its acknowledged ThinkingStance span"
         );
-        let body = sampled
-            .token_ids
-            .strip_suffix(&[close.get()])
-            .unwrap_or(&sampled.token_ids);
+        let body = if let Some(index) = turn.lexical_close_start {
+            let end = index.checked_sub(lo).context("lexical delimiter precedes model emission")?;
+            sampled.token_ids.get(..end).context("lexical delimiter outside model emission")?
+        } else {
+            sampled.token_ids.strip_suffix(&[close.get()]).unwrap_or(&sampled.token_ids)
+        };
         ensure!(
             !body.contains(&close.get()),
             "sampled thought includes tokens beyond close"
@@ -118,9 +199,6 @@ impl OperationalTape {
         let closed = sampled.text.ends_with("</think>") || body.len() < sampled.token_ids.len()
             || sampled.stop_reason.and_then(|r| r.token_id()) == Some(close.get());
         let censored = !closed && sampled.stop_reason.is_some_and(|r| r.is_censored());
-        if span.thinking_budget_forced {
-            ensure!(censored && span.token_ids[hi..] == [close.get()], "invalid forced Post thinking suffix");
-        }
         Ok((closed || !body.is_empty()).then_some(ThoughtEntry {
             decision,
             turn,

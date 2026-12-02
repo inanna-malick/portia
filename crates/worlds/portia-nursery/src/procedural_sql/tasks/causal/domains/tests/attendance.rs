@@ -17,8 +17,8 @@ fn grade_replay(tree: &ScenarioBranchTree) -> (LineageReplayReceipt, NodeEvalVer
         NodeSubmission::TurnTrace {
             steps: TraceSteps::Recorded(&replay.observed_steps),
             inherited_history: &replay.inherited_history,
-            pre_sqlite_path: None,
-            post_sqlite_path: None,
+            pre_state: None,
+            post_state: None,
         },
         &tree.ancestors_of(END).unwrap(),
     );

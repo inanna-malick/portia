@@ -1,11 +1,12 @@
 use super::*;
 use anyhow::Context;
-use crate::nursery_cmd::scenario_tree::twinned_bank::finish_eval_bank;
+use crate::nursery_cmd::scenario_tree::bank_io::BankSchemaRequest;
+use crate::nursery_cmd::scenario_tree::twinned_bank::{finish_eval_bank, project_loaded_surface};
 use crate::nursery_cmd::ScenarioPromptSurface;
 
 fn prepare_eval_arms(
     source: NurseryScenarioBankJson,
-    surface: Option<ScenarioPromptSurface>, primary: Option<&std::path::Path>, ipc: Option<&std::path::Path>, surface_twin: Option<&std::path::Path>,
+    surface: Option<ScenarioPromptSurface>, primary: Option<(&std::path::Path, NurseryDialect)>, ipc: Option<&std::path::Path>, surface_twin: Option<&std::path::Path>,
     rewriter: Option<&SharedRewriteTransport>, concurrency: usize,
 ) -> Result<NurseryScenarioBankJson> {
     let ipc = ipc.map(|path| -> Result<_> {
@@ -18,6 +19,7 @@ fn prepare_eval_arms(
 fn emit_saved_bank_receipt(
     bank: &NurseryScenarioBankJson,
     save_path: &std::path::Path,
+    dialect: NurseryDialect,
     twin_path: Option<&std::path::Path>,
     surface_path: Option<&std::path::Path>,
     out_json: Option<&std::path::Path>,
@@ -38,7 +40,10 @@ fn emit_saved_bank_receipt(
         summary["subagent_twin_path"] = serde_json::json!(path);
     }
     if let Some(path) = surface_path { summary["surface_twin_path"] = serde_json::json!(path); }
-    summary["bank_content_sha256"] = serde_json::json!(bank.content_identity()?.bank_content_sha256);
+    let (identity, realization) = bank.execution_identity(dialect)?;
+    summary["bank_content_sha256"] = serde_json::json!(identity.bank_content_sha256);
+    summary["dialect"] = serde_json::json!(dialect);
+    summary["realization_sha256"] = serde_json::json!(realization);
     summary["surface"] = serde_json::json!(bank.surface);
     let json_txt = serde_json::to_string_pretty(&summary)?;
     if let Some(path) = out_json {
@@ -76,6 +81,7 @@ fn load_verified_channel_bank(
 pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
     let progress_file = match mode {
         NurseryCommandMode::RenderReport {
+            dialect,
             progress_file,
             from_report_json,
             human_reviews_json,
@@ -94,10 +100,15 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
             struct ReportHeader {
                 #[serde(default)]
                 schema_version: ReportSchemaVersion,
+                #[serde(default)]
+                dialect: NurseryDialect,
             }
             let header: ReportHeader = serde_json::from_str(&raw)?;
+            ensure!(dialect.is_none_or(|requested| requested == header.dialect),
+                "requested SQL dialect differs from the recorded {} report", header.dialect);
             let (json, md) = match header.schema_version {
                 ReportSchemaVersion::V2 => {
+                    ensure!(header.dialect == NurseryDialect::Sqlite, "archived v2 reports only support SQLite");
                     anyhow::ensure!(spec_defects_jsonl.is_none(), "archived v2 report has no spec review evidence");
                     anyhow::ensure!(
                         load_bank_json.is_none(),
@@ -141,6 +152,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
             progress_file
         }
         NurseryCommandMode::BuildBankOnly {
+            dialect,
             save_subagent_twin_json,
             surface, save_surface_twin_json,
             progress_file,
@@ -216,15 +228,16 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                 save_verified_scenario_bank_json(&bank, &save_bank_json)?;
                 bank
             } else {
-                prepare_eval_arms(bank, surface, Some(&save_bank_json), save_subagent_twin_json.as_deref(),
+                prepare_eval_arms(bank, surface, Some((&save_bank_json, dialect)), save_subagent_twin_json.as_deref(),
                     save_surface_twin_json.as_deref(), rewriter.as_ref(), luna_concurrency)?
             };
-            emit_saved_bank_receipt(&bank, &save_bank_json, save_subagent_twin_json.as_deref(), save_surface_twin_json.as_deref(), out_json.as_deref())?;
+            emit_saved_bank_receipt(&bank, &save_bank_json, dialect, save_subagent_twin_json.as_deref(), save_surface_twin_json.as_deref(), out_json.as_deref())?;
             progress_file
         }
         NurseryCommandMode::HarvestOracleCapture {
             progress_file,
             oracle_capture_out,
+            calibration_thinking_tokens,
             rollout_reports,
             stance_probe,
                 precommitment_files,
@@ -246,6 +259,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
             launch_options,
             target_layer,
             jobs,
+            worker_sharing,
             out_json,
         } => {
             let rewriter =
@@ -294,7 +308,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                                 bank.prepare_tree(
                                     tree,
                                     None,
-                                    blind_schema,
+                                    BankSchemaRequest::for_bound_tree(blind_schema),
                                     rewriter.as_ref(),
                                     luna_concurrency,
                                     load_bank_json.as_deref(),
@@ -317,6 +331,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
             };
 
             let harvest_cfg = OracleCaptureHarvestConfig {
+                max_thinking_tokens: calibration_thinking_tokens,
                 rollout_reports,
                 reference_bank_sha256,
                 stance_probe,
@@ -340,6 +355,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                 load_bank_trees: bank_trees,
                 target_layer,
                 jobs,
+                worker_sharing,
                 rewriter: harvest_rewriter,
                 luna_concurrency,
                 ..OracleCaptureHarvestConfig::default()
@@ -423,6 +439,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
             progress_file
         }
         NurseryCommandMode::EvalSweep {
+            dialect,
             record_calibration_rollout,
             save_subagent_twin_json,
             surface, save_surface_twin_json,
@@ -450,6 +467,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
             thinking_budget_policy,
             followup_waves,
             jobs,
+            worker_sharing,
             effective_self_check,
             structural_only,
             blind_schema,
@@ -475,6 +493,14 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                 .unwrap_or(DEFAULT_NURSERY_TREE_SEED);
 
             let mut active_eval_bank = loaded_bank;
+            let mut source_bank_sha256 = None;
+            if let (Some(source), Some(surface)) = (&active_eval_bank, surface) {
+                if let Some(issued) = project_loaded_surface(source, surface)? {
+                    ensure!(prompt_surface.is_none(), "--prompt-surface selects stored prose and requires the stored language and flavor");
+                    source_bank_sha256 = Some(source.content_identity()?.bank_content_sha256);
+                    active_eval_bank = Some(issued);
+                }
+            }
             if save_bank_json.is_some() || (surface.is_some() && active_eval_bank.is_none()) {
                 let loaded_canary_bank = match canary_bank_json.as_deref() {
                     Some(c_path) => {
@@ -513,9 +539,9 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                 active_eval_bank = Some(bank);
             }
 
-            if surface.is_some() || save_bank_json.is_some() {
+            if (load_bank_json.is_none() && surface.is_some()) || save_bank_json.is_some() {
                 let source = active_eval_bank.take().context("missing evaluation bank for requested surface")?;
-                active_eval_bank = Some(prepare_eval_arms(source, surface, save_bank_json.as_deref(),
+                active_eval_bank = Some(prepare_eval_arms(source, surface, save_bank_json.as_deref().map(|path| (path, dialect)),
                     save_subagent_twin_json.as_deref(), save_surface_twin_json.as_deref(),
                     rewriter.as_ref(), luna_concurrency)?);
             }
@@ -529,6 +555,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
             }
 
             let build_sql_tree_cfg = || ProceduralTreeRunConfig {
+                dialect,
                 record_calibration_rollout,
                 difficulty_tiers: difficulty_tiers.clone(),
                 model: model.clone(),
@@ -553,6 +580,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                 decode_preset,
                 thinking_budget_policy,
                 jobs,
+                worker_sharing,
                 self_check: effective_self_check,
                 structural_only,
                 blind_schema,
@@ -563,24 +591,21 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                 progress_file: progress_file.clone(),
             };
 
-            let write_sql_outputs =
-                |rep: &crate::nursery_cmd::ProceduralTreeSweepReport| -> Result<()> {
-                    if let Some(path) = &spec_defects_jsonl { rep.write_spec_defects_jsonl(path)?; }
-                    if let Some(ref md_path) = out_md {
-                        if let Some(parent) = md_path.parent() {
-                            std::fs::create_dir_all(parent)?;
-                        }
-                        std::fs::write(md_path, rep.render_markdown_appendix())?;
+            let run_sql = || -> Result<crate::nursery_cmd::ProceduralTreeSweepReport> {
+                let mut rep = run_procedural_nursery_tree_sweep(&build_sql_tree_cfg())?;
+                rep.source_bank_sha256 = source_bank_sha256.clone();
+                if let Some(path) = &spec_defects_jsonl { rep.write_spec_defects_jsonl(path)?; }
+                if let Some(ref md_path) = out_md {
+                    if let Some(parent) = md_path.parent() {
+                        std::fs::create_dir_all(parent)?;
                     }
-                    Ok(())
-                };
+                    std::fs::write(md_path, rep.render_markdown_appendix())?;
+                }
+                Ok(rep)
+            };
 
             let json_txt = match app_filter {
-                NurseryAppFilter::Sql => {
-                    let report = run_procedural_nursery_tree_sweep(&build_sql_tree_cfg())?;
-                    write_sql_outputs(&report)?;
-                    report.to_json_pretty()?
-                }
+                NurseryAppFilter::Sql => run_sql()?.to_json_pretty()?,
                 NurseryAppFilter::RustAstHylo => {
                     let rust_cfg = RustAstSweepRunConfig {
                         episodes,
@@ -603,9 +628,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                     serde_json::to_string_pretty(&val)?
                 }
                 NurseryAppFilter::All => {
-                    let sql_scenario_tree =
-                        run_procedural_nursery_tree_sweep(&build_sql_tree_cfg())?;
-                    write_sql_outputs(&sql_scenario_tree)?;
+                    let sql_scenario_tree = run_sql()?;
                     let rust_cfg = RustAstSweepRunConfig {
                         episodes,
                         only_episode,

@@ -40,7 +40,7 @@ pub(super) fn correction(
             tree,
             node,
             driver,
-            pre_sqlite,
+            &portia_nursery::procedural_sql::FrozenRoom::sqlite_path(pre_sqlite),
             inherited,
             earlier,
             &observed,

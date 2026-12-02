@@ -255,9 +255,8 @@ impl HarvestCapture<'_> {
 }
 
 pub(super) fn mount_habits(
-    motor: portia_compiler::ir::Circuit,
+    motor: Option<(portia_compiler::ir::Circuit, usize)>,
     pivot: usize,
-    motor_groups: usize,
     requested: bool,
 ) -> Result<(
     portia_compiler::ir::Circuit,
@@ -271,12 +270,12 @@ pub(super) fn mount_habits(
         numerics::sod::ChordalAngleRad,
     };
     use portia_core::domain::epistemic::CognitiveHabit;
-    let width = motor_groups
+    let width = motor.as_ref().map_or(0, |(_, groups)| *groups)
         .checked_mul(2)
         .context("WSM slot capacity overflow")?;
     if !requested {
         return Ok((
-            motor,
+            motor.context("a motor-only harvest requires measured motor rows")?.0,
             CircuitPlacementKind::StaticHfSafetensors {
                 static_mode: StaticPlacementMode::WidenedMlp {
                     widened_slots: width,
@@ -317,7 +316,10 @@ pub(super) fn mount_habits(
         .checked_add(2 * CognitiveHabit::PRECOMMITMENT.len())
         .context("WSM habit slot capacity overflow")?;
     Ok((
-        motor.and(entry),
+        match motor {
+            Some((measured, _)) => measured.and(entry),
+            None => entry,
+        },
         CircuitPlacementKind::DynamicRuntimeSpan,
         Some(policy),
         width,

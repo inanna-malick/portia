@@ -20,7 +20,7 @@ impl FitSelection {
         self.enable.is_empty() && self.disable.is_empty()
     }
 
-    fn ids(
+    pub(super) fn ids(
         names: &BTreeSet<String>,
         allocation: &RegisterAllocationPlan,
     ) -> Result<BTreeSet<usize>> {

@@ -127,25 +127,38 @@ fn rejected_thinking_persists_only_the_bound_worker_attempt() -> anyhow::Result<
     let parts = tmp.path().join(".portia-reference-captures");
     let script = worker.join("procedural_oracle_mock_worker.py");
     let original_script = fs::read(&script)?;
-    let mut observations = std::collections::BTreeSet::new();
-    for (piece, count) in [(b"x", 1), (b"x", 1), (b"y", 2)] {
+    let mut observations = std::collections::BTreeMap::<usize, std::collections::BTreeSet<String>>::new();
+    for (piece, requested_cap) in [(b"x", None), (b"x", Some(512)), (b"y", None), (b"x", Some(3))] {
+        let effective_cap = requested_cap.unwrap_or(512);
+        let config = OracleCaptureHarvestConfig { max_thinking_tokens: requested_cap, ..cfg.clone() };
         fs::write(worker.join("reject-thinking"), piece)?;
         // The running process retains its loaded code. A disk rewrite before its response
         // must not relabel an already opened checkpoint run or create a different receipt.
         fs::write(&script, &original_script)?;
         fs::write(worker.join("modify-worker-after-launch"), [])?;
         let cmd = cmd.clone();
-        let err = run_oracle_capture_harvest_with_factory(&cfg, &output, move |_, _| {
+        let err = run_oracle_capture_harvest_with_factory(&config, &output, move |_, _| {
             Ok(StdioQwenWorkerClient::spawn_shell(&cmd)?)
         }).expect_err("worker overran the registered thinking budget");
         let Some(RuntimeError::Calibration(CalibrationError::RejectedThinking { observation, .. })) =
             err.downcast_ref::<RuntimeError>() else { anyhow::bail!("lost original rejection: {err:#}") };
-        observations.insert(observation.emission.text.clone());
+        assert_eq!(observation.emission.token_ids.len(), effective_cap + 1);
+        observations.entry(effective_cap).or_default().insert(observation.emission.text.clone());
         assert!(!output.exists());
         let runs = fs::read_dir(&parts)?.collect::<std::io::Result<Vec<_>>>()?;
-        assert_eq!(runs.len(), 1);
-        let receipts = fs::read_dir(runs[0].path().join("rejected"))?.collect::<std::io::Result<Vec<_>>>()?;
-        assert_eq!(receipts.len(), count);
+        assert_eq!(runs.len(), observations.len(), "each effective cap must select its own reference tree cache");
+        let mut current_run = None;
+        for run in runs {
+            let source: serde_json::Value = serde_json::from_reader(fs::File::open(run.path().join("source.json"))?)?;
+            let policy: portia_runtime::TurnDecodePolicy = serde_json::from_value(source["reference_decode_policy"].clone())?;
+            if policy.max_thinking_tokens == effective_cap {
+                assert_eq!(policy.thinking_budget_policy, portia_runtime::ThinkingBudgetPolicy::ForceCloseAtBudget);
+                assert!(current_run.replace(run.path()).is_none(), "equivalent explicit and default caps must share one source");
+            }
+        }
+        let receipts = fs::read_dir(current_run.expect("missing current reference source").join("rejected"))?
+            .collect::<std::io::Result<Vec<_>>>()?;
+        assert_eq!(receipts.len(), observations[&effective_cap].len());
         let mut recorded = std::collections::BTreeSet::new();
         for receipt in receipts {
             let bytes = fs::read(receipt.path())?;
@@ -177,7 +190,7 @@ fn rejected_thinking_persists_only_the_bound_worker_attempt() -> anyhow::Result<
             assert_eq!(reason["token_budget"].as_u64().unwrap() + 1, reason["tokens_generated"].as_u64().unwrap());
             recorded.insert(actual.emission.text);
         }
-        assert_eq!(recorded, observations);
+        assert_eq!(recorded, observations[&effective_cap]);
     }
     Ok(())
 }

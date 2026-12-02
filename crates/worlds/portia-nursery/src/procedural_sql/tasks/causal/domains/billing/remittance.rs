@@ -382,8 +382,8 @@ mod tests {
                         NodeSubmission::TurnTrace {
                             inherited_history: &receipt.inherited_history,
                             steps: TraceSteps::Recorded(&receipt.observed_steps),
-                            pre_sqlite_path: None,
-                            post_sqlite_path: None,
+                            pre_state: None,
+                            post_state: None,
                         },
                     );
                     ensure!(
@@ -414,8 +414,8 @@ mod tests {
                             NodeSubmission::TurnTrace {
                                 inherited_history: &later.inherited_history,
                                 steps: TraceSteps::Recorded(&later.observed_steps),
-                                pre_sqlite_path: None,
-                                post_sqlite_path: None,
+                                pre_state: None,
+                                post_state: None,
                             },
                         );
                         ensure!(verdict.is_perfect(), "physical blocker failed: {verdict:?}");

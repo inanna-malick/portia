@@ -598,20 +598,14 @@ fn quantitative_export_fit_bank_and_stream_partition_firewalls() {
         assert_eq!(families.len(), QuantitativeTwinFamily::ALL.len());
     }
 
-    // Fail closed when `--world-source quantitative` is paired with `--partition fresh` or `--independent-renderer`.
-    let cli_fresh = TestCli::try_parse_from([
-        "test",
-        "stream",
-        "--run-dir",
-        dir.path().join("fresh_quantitative").to_str().unwrap(),
-        "--partition",
-        "fresh",
-        "--world-source",
-        "quantitative",
-    ])
-    .unwrap();
-    let fresh_err = execute_wsm_subcommand(cli_fresh.sub).unwrap_err();
-    assert!(fresh_err.to_string().contains("forbidden on --partition fresh"), "{fresh_err}");
+    assert!(TestCli::try_parse_from([
+        "test", "stream", "--run-dir", "example", "--partition", "fresh",
+        "--world-source", "quantitative", "--cartridge", "fixed.json",
+    ]).is_ok());
+    assert!(TestCli::try_parse_from([
+        "test", "stream", "--run-dir", "example", "--cartridge", "fixed.json",
+        "--watch-cartridge", "moving.json",
+    ]).is_err());
 
     let cli_indep = TestCli::try_parse_from([
         "test",
@@ -690,7 +684,7 @@ for line in sys.stdin:
         domain: None,
         use_independent_renderer: false,
         max_items: Some(2),
-        watch_cartridge: None,
+        cartridge: StreamCartridge::Stock,
         max_anchor_replays_per_epoch: 4,
     };
     let recs = run_unbounded_category_epoch_stream_with_source(

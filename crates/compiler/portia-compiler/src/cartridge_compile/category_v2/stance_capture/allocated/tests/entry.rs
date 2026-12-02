@@ -171,11 +171,19 @@ pub(super) fn registration(
                     } else {
                         StanceVerdict::Fail
                     };
+                    let control_cursor = cursor(&encoder, &control_task)?;
+                    let StanceCursor::ThinkingEntry { spans } = &control_cursor else { unreachable!() };
+                    let tokens = spans.iter().flat_map(|s| s.token_ids.iter().copied()).collect();
+                    let mut quiet = vec![0.; 16];
+                    quiet[3] = 20.;
+                    assert!(states.insert(tokens, CapturedLayerState {
+                        pre_mlp: quiet.clone(), residual: Some(quiet),
+                    }).is_none());
                     Some(StanceControl {
                         source_family: "arithmetic_count".into(),
                         world_id: format!("{id}-determinate"),
                         prompt_sha256: format!("{:x}", Sha256::digest(control_task.as_bytes())),
-                        cursor: cursor(&encoder, &control_task)?,
+                        cursor: control_cursor,
                         verdict,
                         epistemic: CountWitness {
                             has_distractor: false,

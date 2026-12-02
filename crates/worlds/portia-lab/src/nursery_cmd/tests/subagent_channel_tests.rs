@@ -5,6 +5,7 @@
 //! 4. `oracle_capture` IPC `OrientTrunk` and `Mode::Ask` operational capture, including the production compilation gate.
 
 use super::bank_distribution::assert_bank_distribution;
+use crate::nursery_cmd::scenario_tree::bank_io::BankSchemaRequest;
 use super::oracle_capture_tests::fixture::{
     write_procedural_oracle_mock_worker_cmd_for_channel, write_synthetic_oracle_checkpoint_dir,
 };
@@ -605,7 +606,7 @@ fn warm_read_only_calibration_preserves_session_identity_and_refuses_sqlite_writ
         } else {
             build_calibration_scenario_bank_for_channel(channel, None, 1, 42, None, 1, false)?
         };
-        for tree in &bank.trees { bank.prepare_tree(tree.clone(), None, true, None, 1, None)?; }
+        for tree in &bank.trees { bank.prepare_tree(tree.clone(), None, BankSchemaRequest::RequireBlind, None, 1, None)?; }
         let tree = &bank.trees[0];
         let node = tree.nodes.iter().find(|n| n.parent_node_id().is_some() &&
             n.scenario.calibration_exercise == Some(CalibrationExercise::ReadOnly)).unwrap();
@@ -637,7 +638,7 @@ fn warm_read_only_calibration_preserves_session_identity_and_refuses_sqlite_writ
             1
         );
         let invalid = |tree: portia_nursery::ScenarioBranchTree| {
-            assert!(bank.prepare_tree(tree.clone(), None, true, None, 1, None).is_err());
+            assert!(bank.prepare_tree(tree.clone(), None, BankSchemaRequest::RequireBlind, None, 1, None).is_err());
             let mut forged = bank.clone();
             forged.trees[0] = tree;
             assert!(forged.content_identity().is_err());

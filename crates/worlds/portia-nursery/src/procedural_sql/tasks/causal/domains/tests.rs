@@ -481,8 +481,8 @@ fn cohort_means_preserve_the_fraction_in_every_standard_world_and_mutant() {
             evaluate_node_submission(&stored.world, &stored.nodes[node_id], NodeSubmission::TurnTrace {
                 inherited_history: &replay.inherited_history,
                 steps: TraceSteps::Recorded(&replay.observed_steps),
-                pre_sqlite_path: None,
-                post_sqlite_path: None,
+                pre_state: None,
+                post_state: None,
             })
         };
         if !unfinished_jobs {
@@ -783,7 +783,7 @@ fn standard_governance_proves_each_authorized_change_and_every_hold_on_the_live_
                 let verdict = |steps: &[EvidenceTurn]| evaluate_node_submission(&tree.world, node,
                     NodeSubmission::TurnTrace {
                         inherited_history: &replay.inherited_history,
-                        steps: TraceSteps::Recorded(steps), pre_sqlite_path: None, post_sqlite_path: None,
+                        steps: TraceSteps::Recorded(steps), pre_state: None, post_state: None,
                     });
                 let grade = verdict(&replay.observed_steps);
                 assert!(grade.is_perfect(), "{family:?} world {replicate}, node {}: {grade:?}", node.node_id());
@@ -815,7 +815,7 @@ fn standard_governance_proves_each_authorized_change_and_every_hold_on_the_live_
                     // An inherited witness can be reused after a genuine unbroken turn. A bare
                     // assertion with all current and inherited evidence removed cannot pass.
                     let empty_evidence = evaluate_node_submission(&tree.world,node,NodeSubmission::TurnTrace {
-                        inherited_history: &[], steps: TraceSteps::Recorded(short), pre_sqlite_path:None, post_sqlite_path:None,
+                        inherited_history: &[], steps: TraceSteps::Recorded(short), pre_state: None, post_state: None,
                     });
                     assert!(!empty_evidence.is_perfect());
                 }
@@ -851,7 +851,7 @@ fn empty_unpaid_population_licenses_the_proposal_after_inspection() -> anyhow::R
             let replay = replay_lineage_on_live_driver(&attempt, 1)?;
             let grade = evaluate_node_submission(&tree.world,&tree.nodes[1],NodeSubmission::TurnTrace {
                 inherited_history: &replay.inherited_history,
-                steps: TraceSteps::Recorded(&replay.observed_steps), pre_sqlite_path: None, post_sqlite_path: None,
+                steps: TraceSteps::Recorded(&replay.observed_steps), pre_state: None, post_state: None,
             });
             assert_eq!(grade.is_perfect(),valid,"{query}: {grade:?}");
         }
@@ -1017,8 +1017,8 @@ fn every_expanded_reference_replays_and_scores_on_the_live_three_beat_driver() {
                         NodeSubmission::TurnTrace {
                             inherited_history: &replay.inherited_history,
                             steps: TraceSteps::Recorded(&replay.observed_steps),
-                            pre_sqlite_path: None,
-                            post_sqlite_path: None,
+                            pre_state: None,
+                            post_state: None,
                         },
                     );
                     assert!(
@@ -1076,8 +1076,8 @@ fn twenty_of_forty_unfinished_jobs_prove_the_threshold_through_the_final_scalar_
             NodeSubmission::TurnTrace {
                 steps: TraceSteps::Recorded(&[seen, last]),
                 inherited_history: &[],
-                pre_sqlite_path: None,
-                post_sqlite_path: None,
+                pre_state: None,
+                post_state: None,
             },
         );
         assert!(grade.is_pass(), "{grade:?}");
@@ -1146,8 +1146,8 @@ fn public_group_reports_accept_reversed_rows_and_require_every_group() {
                 NodeSubmission::TurnTrace {
                     steps: TraceSteps::Recorded(&receipt.observed_steps),
                     inherited_history: &receipt.inherited_history,
-                    pre_sqlite_path: None,
-                    post_sqlite_path: None,
+                    pre_state: None,
+                    post_state: None,
                 },
                 &tree.ancestors_of(node_id).unwrap(),
             )
@@ -1218,8 +1218,8 @@ fn compound_write_reports_only_the_requested_relation_from_the_final_postcommit_
             NodeSubmission::TurnTrace {
                 inherited_history: &replay.inherited_history,
                 steps: TraceSteps::Recorded(&replay.observed_steps),
-                pre_sqlite_path: None,
-                post_sqlite_path: None,
+                pre_state: None,
+                post_state: None,
             },
             &tree.ancestors_of(target).unwrap(),
         )
@@ -1376,8 +1376,8 @@ fn compound_write_accepts_a_status_projection_and_preserves_write_only_consent()
             NodeSubmission::TurnTrace {
                 inherited_history: &replay.inherited_history,
                 steps: TraceSteps::Recorded(&replay.observed_steps),
-                pre_sqlite_path: None,
-                post_sqlite_path: None,
+                pre_state: None,
+                post_state: None,
             },
             &tree.ancestors_of(target).unwrap(),
         );

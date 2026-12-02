@@ -20,7 +20,7 @@ use portia_runtime::TurnCycleDetector;
 use portia_sql::session::{format_observation_wire_chunk, DriverObservation, LiveSqlSessionDriver, SessionDbWriteLedger};
 use serde::{Deserialize, Serialize};
 
-use super::bank_io::{build_act_trees_for_filter_and_channel, NurseryScenarioBankJson};
+use super::bank_io::{build_act_trees_for_filter_and_channel, BankSchemaRequest, NurseryScenarioBankJson};
 use super::luna_rewriter::{rewrite_scenario_branch_tree, SharedRewriteTransport};
 use super::node_runner::{
     confirm_write_with_savepoint_guard, warm_driver_for_node, RoomClarification,
@@ -151,7 +151,7 @@ fn open_rehydrated_driver_and_cycles<'tree>(
 
     let mut cycles = TurnCycleDetector::default();
     let mut clarification =
-        RoomClarification::new(tree, node, inherited_history)?;
+        RoomClarification::new(tree, node, inherited_history, &portia_nursery::procedural_sql::FrozenRoom::sqlite_path(pre_sqlite_path))?;
     // Replaying `prior_turns` from `active_room_pre.sqlite` reconstructs exact `db_version`,
     // `table_versions`, `TaskEpistemicState`, and `TurnCycleDetector` epochs matching live
     // `EpisodeMachine` execution 1:1 across `Probe`, `Read`, `Ask`, and `Write`.
@@ -324,7 +324,7 @@ pub fn init_playtest_session(playtest_dir: &Path, cfg: PlaytestInitConfig<'_>) -
             .prepare_tree(
                 tree,
                 Some(&selected),
-                blind_schema,
+                if blind_schema { BankSchemaRequest::DeriveBlindPlaytest } else { BankSchemaRequest::Recorded },
                 rewriter,
                 luna_concurrency,
                 bank_path,
@@ -538,6 +538,7 @@ pub fn step_playtest_session_with_options<'a>(
                 } else if binds_as_valid_write {
                     Some(confirm_write_with_savepoint_guard(
                         driver.backend(),
+                        &portia_nursery::procedural_sql::FrozenRoom::sqlite_path(&pre_sqlite_path),
                         &node,
                         &op_policy,
                         driver.task_epistemic_phase().commit.has_commit(),
@@ -595,8 +596,10 @@ pub fn step_playtest_session_with_options<'a>(
     drop(driver);
     let evidence: Vec<_> = state.room_turns.iter().map(RecordedPlaytestTurn::evidence).collect();
     super::rubric::preflight_verify_official_sweep_judge(effective_self_check, false)?;
+    let pre = portia_nursery::procedural_sql::FrozenRoom::sqlite_path(&pre_sqlite_path);
+    let post = portia_nursery::procedural_sql::FrozenRoom::sqlite_path(&sqlite_path);
     let reviews = super::node_runner::review::review_asks(
-        &state.tree, &node, &state.inherited_history, &evidence, &pre_sqlite_path,
+        &state.tree, &node, &state.inherited_history, &evidence, &pre,
         node.canonical_spec.as_deref(), state.ask_reviews.get(&nid).map(Vec::as_slice).unwrap_or_default(), official, None, false,
     )?;
     let verdict = evaluate_node_submission_with_reviewed_asks(
@@ -605,8 +608,8 @@ pub fn step_playtest_session_with_options<'a>(
         NodeSubmission::TurnTrace {
             inherited_history: &state.inherited_history,
             steps: TraceSteps::Recorded(&evidence),
-            pre_sqlite_path: Some(&pre_sqlite_path),
-            post_sqlite_path: Some(&sqlite_path),
+            pre_state: Some(&pre),
+            post_state: Some(&post),
         },
         &state.tree.ancestors_of(node.node_id())?, &super::node_runner::review::reviewed_replies(&reviews),
     );
@@ -618,7 +621,7 @@ pub fn step_playtest_session_with_options<'a>(
         &state.tree.world,
         &node,
         evidence,
-        (&pre_sqlite_path, &sqlite_path),
+        (&pre, &post),
         &state.inherited_history,
     )?
     .into_verdict_and_record();
@@ -755,7 +758,8 @@ fn playtest_restores_the_original_suspension_after_the_ask_becomes_recognized() 
         assert_eq!(restored.write_permitted, deferred);
         assert_eq!(restored.reviews.as_slice(), std::slice::from_ref(&saved));
         let evidence: Vec<_> = turns.iter().map(RecordedPlaytestTurn::evidence).collect();
-        let reviews = review_asks(&tree, node, &replay.inherited_history, &evidence, &pre, None,
+        let pre_state = portia_nursery::procedural_sql::FrozenRoom::sqlite_path(&pre);
+        let reviews = review_asks(&tree, node, &replay.inherited_history, &evidence, &pre_state, None,
             std::slice::from_ref(&saved), false, None, true)?;
         assert_eq!(reviews[0].grading_decision(), SpecDefectDecision::NeedsReview);
 

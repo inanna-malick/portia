@@ -60,13 +60,14 @@ fn pending_spec_objection_preserves_real_sqlite_and_answer_for_child_and_offline
         structural_only: true,
         ..Default::default()
     };
+    let sweep = portia_nursery::procedural_sql::NurseryDatabaseSweep::start(Default::default()).unwrap();
     let execute = |index, frontier: &NodeParentFrontier| {
         execute_single_scenario_node(
             tree,
             &tree.nodes[index],
             None,
             frontier,
-            scratch.path(),
+            &sweep,
             &cfg,
             None,
             0,
@@ -75,17 +76,15 @@ fn pending_spec_objection_preserves_real_sqlite_and_answer_for_child_and_offline
         .unwrap()
     };
     let opened = execute(0, &NodeParentFrontier::root());
-    let pending = execute(1, &opened.next_frontier);
+    let mut pending = execute(1, &opened.next_frontier);
     assert_eq!(pending.receipt.verdict, NodeEvalVerdict::NeedsReview);
     let image = |f: &NodeParentFrontier| {
-        portia_sql::SqlxMultiDbBackend::open(portia_sql::DbTarget::SqliteFile(
-            f.sqlite_path.clone().expect("completed physical room"),
-        ))
+        f.physical.as_ref().expect("completed physical room").open()
         .unwrap()
     };
-    image(&pending.next_frontier)
-        .execute_raw_setup("PRAGMA user_version = 4181;")
-        .unwrap();
+    let marked = pending.next_frontier.physical.as_ref().unwrap().fork().unwrap();
+    marked.open().unwrap().execute_raw_setup("PRAGMA user_version = 4181;").unwrap();
+    pending.next_frontier.physical = Some(marked.freeze().unwrap());
     let next = execute(2, &pending.next_frontier);
     let read_marker = |f: &NodeParentFrontier| {
         portia_nursery::procedural_sql::query_sqlite_relation(

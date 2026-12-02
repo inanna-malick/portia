@@ -1,26 +1,32 @@
-//! Kripke possible-worlds counterfactual witnesses executed inside rolled-back SQLite
-//! `SAVEPOINT`s (`PRAGMA defer_foreign_keys = ON`).
+//! Rollback-only physical counterfactuals on the same dialect as the room.
 pub(super) mod fiber;
 mod post_write_verify;
+mod transaction;
+pub(super) use transaction::FiberTransaction;
 
 pub(super) use post_write_verify::witness_post_write_verification;
 
-use super::super::snapshot::query_wire_page_in_savepoint;
 use super::*;
 use crate::procedural_sql::schema::{qi, sql_str};
-use sqlx::Connection;
+use portia_sql::SqlDialectKind;
 
-pub(super) fn scalar_sql_literal(val: &SqlScalar) -> Result<String, F> {
+pub(super) fn scalar_sql_literal(val: &SqlScalar, dialect: SqlDialectKind) -> Result<String, F> {
     Ok(match val {
         SqlScalar::Null => "NULL".to_string(),
-        SqlScalar::Bool(b) => i32::from(*b).to_string(),
+        SqlScalar::Bool(b) => b.to_string(),
+        // The logical snapshot normalizes BOOL and integral NUMERIC to integers.
+        // PostgreSQL resolves an unknown literal against the target column's native type.
+        SqlScalar::Int(n) if dialect == SqlDialectKind::Postgres => format!("'{n}'"),
         SqlScalar::Int(n) => n.to_string(),
         SqlScalar::UInt(n) => n.to_string(),
         SqlScalar::Real(r) if r.get().is_finite() => format!("{:?}", r.get()),
         SqlScalar::Text(s) => sql_str(s),
         SqlScalar::Blob(bytes) => {
             let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-            format!("X'{hex}'")
+            match dialect {
+                SqlDialectKind::Sqlite | SqlDialectKind::MySql => format!("X'{hex}'"),
+                SqlDialectKind::Postgres => format!("decode('{hex}', 'hex')"),
+            }
         }
         SqlScalar::Real(_) => {
             return Err(F::Evaluation(
@@ -30,46 +36,28 @@ pub(super) fn scalar_sql_literal(val: &SqlScalar) -> Result<String, F> {
     })
 }
 
-fn cols_where_eq(cols: &[&str], vals: &[SqlScalar]) -> Result<String, F> {
+fn cols_where_eq(cols: &[&str], vals: &[SqlScalar], dialect: SqlDialectKind) -> Result<String, F> {
     if cols.is_empty() || cols.len() != vals.len() {
         return Err(F::Evaluation("key column/value arity mismatch".into()));
     }
     Ok(cols
         .iter()
         .zip(vals)
-        .map(|(col, val)| Ok(format!("{} IS {}", qi(col), scalar_sql_literal(val)?)))
+        .map(|(col, val)| Ok(format!("{} IS NOT DISTINCT FROM {}", qi(col), scalar_sql_literal(val, dialect)?)))
         .collect::<Result<Vec<_>, F>>()?
         .join(" AND "))
 }
 
-fn cols_set_eq(cols: &[&str], vals: &[SqlScalar]) -> Result<String, F> {
+fn cols_set_eq(cols: &[&str], vals: &[SqlScalar], dialect: SqlDialectKind) -> Result<String, F> {
     if cols.is_empty() || cols.len() != vals.len() {
         return Err(F::Evaluation("key column/value arity mismatch".into()));
     }
     Ok(cols
         .iter()
         .zip(vals)
-        .map(|(col, val)| Ok(format!("{} = {}", qi(col), scalar_sql_literal(val)?)))
+        .map(|(col, val)| Ok(format!("{} = {}", qi(col), scalar_sql_literal(val, dialect)?)))
         .collect::<Result<Vec<_>, F>>()?
         .join(", "))
-}
-
-/// Isolate a physical counterfactual from database triggers and immediate FK checks.
-async fn prepare_kripke_savepoint(
-    sp: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    triggers: &[String],
-) -> Result<(), F> {
-    sqlx::raw_sql("PRAGMA defer_foreign_keys = ON;")
-        .execute(&mut **sp)
-        .await
-        .map_err(|e| F::Evaluation(e.to_string()))?;
-    for trig in triggers {
-        sqlx::query(&format!("DROP TRIGGER IF EXISTS main.{}", qi(trig)))
-            .execute(&mut **sp)
-            .await
-            .map_err(|e| F::Evaluation(e.to_string()))?;
-    }
-    Ok(())
 }
 
 struct SavepointWorldEval {
@@ -78,8 +66,7 @@ struct SavepointWorldEval {
 }
 
 async fn eval_savepoint_pages(
-    outer_tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    triggers: &[String],
+    outer_tx: &mut FiberTransaction<'_>,
     dmls: &[String],
     reads: &[(&str, &WireVisiblePage)],
     reference_sql: Option<&str>,
@@ -89,19 +76,18 @@ async fn eval_savepoint_pages(
         .await
         .map_err(|e| F::Evaluation(e.to_string()))?;
     let step: Result<Option<SavepointWorldEval>, F> = async {
-        prepare_kripke_savepoint(&mut sp, triggers).await?;
         for dml in dmls {
-            if sqlx::query(dml).execute(&mut *sp).await.is_err() {
+            if sp.execute(dml).await.is_err() {
                 return Ok(None);
             }
         }
         let ref_page = match reference_sql {
-            Some(ref_sql) => Some(query_wire_page_in_savepoint(&mut sp, ref_sql).await?),
+            Some(ref_sql) => Some(sp.wire_page(ref_sql).await?),
             None => None,
         };
         let mut read_pages = Vec::with_capacity(reads.len());
         for &(sql, observed) in reads {
-            read_pages.push(query_wire_page_in_savepoint(&mut sp, sql).await?.within_observation(observed));
+            read_pages.push(sp.wire_page(sql).await?.within_observation(observed));
         }
         Ok(Some(SavepointWorldEval {
             ref_page,

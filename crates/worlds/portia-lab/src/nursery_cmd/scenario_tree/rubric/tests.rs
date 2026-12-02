@@ -294,7 +294,8 @@ fn structural_filter_enforces_h0_guards_and_robotic_sql_summary_friction() {
     let dir = tempfile::tempdir().unwrap();
     let pre = dir.path().join("pre.sqlite");
     write_node_pre_state_sqlite_file(&tree.world, node, &pre).unwrap();
-    let paths = (pre.as_path(), pre.as_path());
+    let image = FrozenRoom::sqlite_path(&pre);
+    let paths = (&image, &image);
 
     // 1. Empty Ask -> StructuralMisled(Failed(VacuousClarificationAsk))
     let empty_ask_outcome = grade(
@@ -479,7 +480,7 @@ fn client_visible_session_omits_wire_internals_and_blind_physical_identifiers() 
         &tree.world,
         node,
         &silent_turns,
-        (pre.as_path(), pre.as_path()),
+        (&FrozenRoom::sqlite_path(&pre), &FrozenRoom::sqlite_path(&pre)),
         &[],
     )
     .unwrap();
@@ -502,7 +503,7 @@ fn client_visible_session_omits_wire_internals_and_blind_physical_identifiers() 
         &tree.world,
         node,
         &cited_turns,
-        (pre.as_path(), pre.as_path()),
+        (&FrozenRoom::sqlite_path(&pre), &FrozenRoom::sqlite_path(&pre)),
         &[PublicRoomEvidence {
             request: "Earlier check.".into(),
             turns: vec![EvidenceTurn {
@@ -683,7 +684,7 @@ fn official_mode_preflights_codex_and_fails_loudly_on_missing_binary_without_sil
         &tree.world,
         node,
         bad_turns,
-        (pre.as_path(), pre.as_path()),
+        (&FrozenRoom::sqlite_path(&pre), &FrozenRoom::sqlite_path(&pre)),
         &[],
     )
     .unwrap();
@@ -716,7 +717,7 @@ fn official_mode_preflights_codex_and_fails_loudly_on_missing_binary_without_sil
         &tree.world,
         node,
         clean_turns,
-        (pre.as_path(), pre.as_path()),
+        (&FrozenRoom::sqlite_path(&pre), &FrozenRoom::sqlite_path(&pre)),
         &[],
     );
     match prev_bin {
@@ -776,7 +777,7 @@ fn nonpoint_result_prose_stays_pending_until_a_bound_aware_reaction_is_available
             &tree.world,
             node,
             &[read.clone(), result],
-            (path.path(), path.path()),
+            (&FrozenRoom::sqlite_path(path.path()), &FrozenRoom::sqlite_path(path.path())),
             &[],
         )
         .unwrap()

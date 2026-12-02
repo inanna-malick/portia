@@ -22,6 +22,7 @@ use anyhow::{anyhow, Result};
 use portia_compiler::wire::{WireCartridgeManifestJson, WireSlotEntryJson};
 use portia_core::LayerIndex;
 use portia_wsm::category::stream_epochs::{
+    StreamCartridge,
     run_unbounded_category_epoch_stream, EpochManifest, EpochStreamConfig, EpochTransitionRecord,
     LiveTwinEpochExecutor, StreamTwin, TwinEvaluation,
 };
@@ -397,7 +398,7 @@ fn twelve_pairs_cover_all_twelve_recipes_and_canonical_renderer_ids() {
             domain: None,
             use_independent_renderer: use_independent,
             max_items: Some(12),
-            watch_cartridge: None,
+            cartridge: StreamCartridge::Stock,
             max_anchor_replays_per_epoch: 4,
         };
         let mut exec = ScriptedEpochExec::new(None);
@@ -514,7 +515,7 @@ fn non_truncating_run_dir_resume_starts_at_max_epoch_plus_one() {
         domain: None,
         use_independent_renderer: false,
         max_items: Some(4),
-        watch_cartridge: Some(watch_path.clone()),
+        cartridge: StreamCartridge::Watch(watch_path.clone()),
         max_anchor_replays_per_epoch: 4,
     };
     let mut exec1 = ScriptedEpochExec::new(Some(watch_path.clone()));
@@ -616,7 +617,7 @@ fn non_truncating_run_dir_resume_starts_at_max_epoch_plus_one() {
         domain: Some(CategoryDomainKind::Discourse),
         use_independent_renderer: false,
         max_items: Some(2),
-        watch_cartridge: None,
+        cartridge: StreamCartridge::Stock,
         max_anchor_replays_per_epoch: 2,
     };
     let mut gap_exec = ScriptedEpochExec::new(None);
@@ -651,7 +652,7 @@ fn failed_replay_or_hot_mount_preserves_current_symlink() {
         domain: None,
         use_independent_renderer: false,
         max_items: Some(6),
-        watch_cartridge: Some(watch_a.clone()),
+        cartridge: StreamCartridge::Watch(watch_a.clone()),
         max_anchor_replays_per_epoch: 8,
     };
     let mut exec_a = ScriptedEpochExec::new(Some(watch_a));
@@ -691,7 +692,7 @@ fn failed_replay_or_hot_mount_preserves_current_symlink() {
         domain: None,
         use_independent_renderer: false,
         max_items: Some(5),
-        watch_cartridge: Some(watch_b.clone()),
+        cartridge: StreamCartridge::Watch(watch_b.clone()),
         max_anchor_replays_per_epoch: 4,
     };
     let mut exec_b = ScriptedEpochExec::new(Some(watch_b));
@@ -763,7 +764,7 @@ proptest! {
             domain: Some(CategoryDomainKind::Discourse),
             use_independent_renderer: false,
             max_items: Some((healthy_epochs + 1) * 2),
-            watch_cartridge: Some(watch_path),
+            cartridge: StreamCartridge::Watch(watch_path),
             max_anchor_replays_per_epoch: 8,
         };
 
@@ -796,7 +797,7 @@ fn censored_or_unscored_accounting_and_failure_token_ids() {
         domain: None,
         use_independent_renderer: false,
         max_items: Some(6),
-        watch_cartridge: Some(watch_path.clone()),
+        cartridge: StreamCartridge::Watch(watch_path.clone()),
         max_anchor_replays_per_epoch: 16,
     };
 

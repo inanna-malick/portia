@@ -5,7 +5,7 @@ use crate::category::IndependentAuthorRenderer;
 use anyhow::{bail, ensure, Context, Result};
 use portia_core::CartridgeBank;
 use portia_worlds_extra::category::reduction::quantitative::{
-    generate_quantitative_twin, MagnitudeProfile, QUANTITATIVE_RENDERER_ID,
+    generate_quantitative_twin, Domain as QuantitativeDomain, MagnitudeProfile, QUANTITATIVE_RENDERER_ID,
 };
 use portia_worlds_extra::category::{
     generate_discourse_twin_pair, generate_reduction_twin_pair,
@@ -37,7 +37,7 @@ pub enum WsmWorldSource {
     /// Default Category I (`Discourse`) & Category II (`Reduction`) twin generators.
     #[default]
     Category,
-    /// Coherent quantitative twin worlds (`CalibrationFit ⊥ InternalDev`).
+    /// Coherent quantitative twins with disjoint Fit, Dev and Fresh domains.
     Quantitative,
 }
 
@@ -52,10 +52,6 @@ impl WsmWorldSource {
 
     pub(crate) fn validate_stream(self, config: &EpochStreamConfig) -> Result<()> {
         if self == Self::Quantitative {
-            ensure!(
-                config.partition != CategoryPartition::InternalFresh,
-                "--world-source quantitative is forbidden on --partition fresh (InternalFresh is sealed)"
-            );
             ensure!(
                 !config.use_independent_renderer,
                 "--world-source quantitative cannot be combined with --independent-renderer"
@@ -84,6 +80,41 @@ impl std::fmt::Display for WsmWorldSource {
     }
 }
 
+/// The renderer that supplies the actual prompt pair to a worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamRenderer {
+    CategoryPrimary,
+    CategoryIndependent,
+    Quantitative,
+}
+
+impl StreamRenderer {
+    pub fn for_stream(source: WsmWorldSource, config: &EpochStreamConfig) -> Self {
+        match source {
+            WsmWorldSource::Category if config.effective_use_independent_renderer() => Self::CategoryIndependent,
+            WsmWorldSource::Category => Self::CategoryPrimary,
+            WsmWorldSource::Quantitative => Self::Quantitative,
+        }
+    }
+}
+
+/// A pinned weight file is mounted once. Only a watched file can advance an epoch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamCartridge {
+    Stock,
+    Pinned(PathBuf),
+    Watch(PathBuf),
+}
+
+impl StreamCartridge {
+    pub fn initial_path(&self) -> Option<&Path> {
+        match self {
+            Self::Stock => None,
+            Self::Pinned(path) | Self::Watch(path) => Some(path),
+        }
+    }
+}
+
 /// Configuration for open-ended streaming evaluation with live cartridge hot-reload (`0` GPU model reload).
 #[derive(Debug, Clone)]
 pub struct EpochStreamConfig {
@@ -93,7 +124,7 @@ pub struct EpochStreamConfig {
     pub domain: Option<CategoryDomainKind>,
     pub use_independent_renderer: bool,
     pub max_items: Option<usize>,
-    pub watch_cartridge: Option<PathBuf>,
+    pub cartridge: StreamCartridge,
     pub max_anchor_replays_per_epoch: usize,
 }
 
@@ -119,7 +150,7 @@ impl EpochStreamConfig {
     #[must_use]
     pub const fn evidence_tier(&self) -> &'static str {
         if matches!(self.partition, CategoryPartition::InternalFresh)
-            && self.watch_cartridge.is_none()
+            && !matches!(self.cartridge, StreamCartridge::Watch(_))
         {
             EVIDENCE_TIER_FROZEN_HOLDOUT
         } else {
@@ -170,6 +201,8 @@ pub struct EpochManifest {
     pub renderer_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub magnitude_band: Option<MagnitudeProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quantitative_domains: Option<[QuantitativeDomain; 4]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain_selection: Option<CategoryDomainSelection>,
     #[serde(default = "default_adaptive_dev_evidence_tier")]
@@ -284,6 +317,8 @@ pub struct TwinEvaluation {
 /// `cartridge_snapshot.json` freezing, and `anchor_replay.jsonl` without requiring a GPU.
 pub trait LiveTwinEpochExecutor {
     fn model_family_id(&self) -> &str;
+    /// Manifest digest acknowledged by the resident worker at its initial mount.
+    fn mounted_cartridge_sha256(&self) -> Option<&str> { None }
     fn hot_mount_cartridge(
         &mut self,
         cartridge_json_path: &Path,
@@ -411,11 +446,11 @@ impl EpochStreamDriver {
         world_source.validate_stream(&config)?;
         if config.partition == CategoryPartition::InternalFresh {
             ensure!(
-                config.use_independent_renderer,
+                world_source == WsmWorldSource::Quantitative || config.use_independent_renderer,
                 "InternalFresh holdout stream requires use_independent_renderer = true (primary fit renderer reuse is forbidden on InternalFresh)"
             );
             ensure!(
-                config.watch_cartridge.is_none(),
+                !matches!(config.cartridge, StreamCartridge::Watch(_)),
                 "InternalFresh holdout stream forbids --watch-cartridge multi-epoch hot-reload"
             );
         }
@@ -475,7 +510,7 @@ impl EpochStreamDriver {
             !self.needs_rescan,
             "epoch run interrupted; reopen the driver to rescan committed evidence"
         );
-        let initial_payload = match self.config.watch_cartridge.as_deref() {
+        let initial_payload = match self.config.cartridge.initial_path() {
             Some(path) => Some(read_sha256(path)?),
             None => None,
         };
@@ -490,6 +525,8 @@ impl EpochStreamDriver {
         let parent_anchors = self.resume_parent_anchors.clone();
         let epochs_dir = self.config.run_dir.join("epochs");
         let _lock = storage::reserve_epoch_writer(&epochs_dir)?;
+        ensure!(self.config.partition != CategoryPartition::InternalFresh || epoch_index == 0,
+            "InternalFresh permits one frozen epoch per run directory");
         self.needs_rescan = true;
         ensure!(
             storage::list_epoch_dirs(&epochs_dir)?.0 == epoch_index,
@@ -517,7 +554,7 @@ impl EpochStreamDriver {
             next_pair_idx = pair_idx.checked_add(1).context("pair index exhausted")?;
 
             if pair_idx != self.start_pair_idx {
-                if let Some(ref watch_path) = self.config.watch_cartridge {
+                if let StreamCartridge::Watch(ref watch_path) = self.config.cartridge {
                     ensure!(
                         self.config.partition != CategoryPartition::InternalFresh,
                         "InternalFresh holdout stream forbids mid-stream cartridge hot-reload"

@@ -13,6 +13,7 @@ use crate::numerics::checkpoint::{
     },
     qwen_geometry::{mode_readout_starters, named_readout_rows, QwenCheckpointConfig},
 };
+use crate::wire::fitting::CompilationMode;
 use anyhow::{ensure, Context, Result};
 use portia_core::{Mode, TokenId};
 use std::collections::BTreeMap;
@@ -64,13 +65,13 @@ impl CompileCartridgeInputSpec {
     /// Resolve submitted SQL contrasts only from measured W_U. Recheck lexical row
     /// identity and final RMSNorm against the installed checkpoint when supplied.
     pub fn hydrate_fit_readouts(&mut self, input: &Path, installed: Option<&Path>) -> Result<()> {
-        self.hydrate_fit_readouts_for(input, installed, |_| true)
+        self.hydrate_fit_readouts_for(input, installed, CompilationMode::ReleaseSealed, |_| true)
     }
 
     /// A source capture can record BPE alternatives without a corresponding physical leaf.
     /// Preserve those original observations while fitting only the supplied receiver inventory.
     pub fn hydrate_fit_readouts_for(
-        &mut self, input: &Path, installed: Option<&Path>, authored: impl Fn(&str) -> bool,
+        &mut self, input: &Path, installed: Option<&Path>, mode: CompilationMode, authored: impl Fn(&str) -> bool,
     ) -> Result<()> {
         self.fit_evidence.validate_payload_readouts()?;
         if self.compiler_weight_geometry.is_none() {
@@ -98,7 +99,7 @@ impl CompileCartridgeInputSpec {
             let direction = self.fit_evidence.payload_direction(leaf, geometry)?;
             let (stage, _) = self.fit_evidence.sql_stage(leaf)?.context("missing registered payload stage")?;
             let key = stage.to_owned();
-            ensure!(self.fit_evidence.measured_readouts.insert(key, MeasuredSqlReadout { direction, contrast: None }).is_none(),
+            ensure!(self.fit_evidence.measured_readouts.insert(key, MeasuredSqlReadout::from_direction(direction, None)).is_none(),
                 "duplicate measured payload readout {leaf}");
         }
         for leaf in self.fit_evidence.post_think_readouts.keys() {
@@ -109,16 +110,21 @@ impl CompileCartridgeInputSpec {
             let direction = geometry.try_token_readout(&contrast)?;
             self.fit_evidence.measured_readouts.insert(
                 leaf.clone(),
-                MeasuredSqlReadout {
-                    direction,
-                    contrast: Some(contrast),
-                },
+                MeasuredSqlReadout::from_direction(direction, Some(contrast)),
             );
         }
         for ob in self.obligations.iter().flatten().filter(|ob| authored(&ob.obligation_id)) {
-            let (direction, contrast) = if let Some(raw) = &ob.readout_contrast {
-                let contrast = fit_token_contrast(raw, &self.fit_evidence, &ob.obligation_id)?;
-                (geometry.try_token_readout(&contrast)?, Some(contrast))
+            let readout = if let Some(raw) = &ob.readout_contrast {
+                match fit_token_contrast(raw, &self.fit_evidence, &ob.obligation_id)? {
+                    Some(contrast) => MeasuredSqlReadout::from_direction(
+                        geometry.try_token_readout(&contrast)?, Some(contrast),
+                    ),
+                    None => {
+                        ensure!(mode == CompilationMode::WindTunnelRapid,
+                            "{}: no fit-world competitor for measured token contrast", ob.obligation_id);
+                        MeasuredSqlReadout::NoFitCompetitor
+                    }
+                }
             } else if let Some(mode) = ob
                 .expected_mode
                 .filter(|_| is_orient_trunk(ob.mount.policy()))
@@ -159,12 +165,13 @@ impl CompileCartridgeInputSpec {
                         })
                     })
                     .transpose()?;
-                (direction, contrast)
+                MeasuredSqlReadout::from_direction(direction, contrast)
             } else {
                 continue;
             };
             ensure!(
-                ob.v_target.is_empty() || direction.as_ref() == Some(&ob.v_target),
+                ob.v_target.is_empty() || matches!(readout, MeasuredSqlReadout::NoFitCompetitor)
+                    || readout.direction() == Some(ob.v_target.as_slice()),
                 "{}: submitted target disagrees with measured W_U contrast",
                 ob.obligation_id
             );
@@ -173,10 +180,7 @@ impl CompileCartridgeInputSpec {
                     .measured_readouts
                     .insert(
                         ob.obligation_id.clone(),
-                        MeasuredSqlReadout {
-                            direction,
-                            contrast
-                        }
+                        readout
                     )
                     .is_none(),
                 "duplicate SQL readout registration for {}",
@@ -191,7 +195,7 @@ fn fit_token_contrast(
     raw: &TokenReadoutContrastSpec,
     evidence: &FitEvidence,
     key: &str,
-) -> Result<TokenReadoutContrastSpec> {
+) -> Result<Option<TokenReadoutContrastSpec>> {
     let mut contrast = raw.clone();
     if !raw.competitor_by_row.is_empty() {
         let (_, rows) = evidence
@@ -211,12 +215,11 @@ fn fit_token_contrast(
                 contrast.competitor_by_row.remove(row);
             }
         }
-        ensure!(
-            !contrast.competitor_by_row.is_empty(),
-            "{key}: no fit-world competitor for measured token contrast"
-        );
+        if contrast.competitor_by_row.is_empty() {
+            return Ok(None);
+        }
     }
-    Ok(contrast)
+    Ok(Some(contrast))
 }
 
 impl FitEvidence {
@@ -310,6 +313,7 @@ mod tests {
         e.stages.insert("read/close".into(), labels.clone());
         assert_eq!(
             fit_token_contrast(&raw, &e, "close")
+                .unwrap()
                 .unwrap()
                 .competitor_by_row,
             [(0, TokenId::new(2))].into()

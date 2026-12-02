@@ -292,7 +292,7 @@ mod tests {
                 assert_eq!(node.reference_steps[cursor+1].payload.starts_with("RETURN rows\n"), index == 0);
                 assert!(evaluate_node_submission(&tree.world, node, NodeSubmission::TurnTrace {
                     steps: TraceSteps::Recorded(&replay.observed_steps), inherited_history: &replay.inherited_history,
-                    pre_sqlite_path: None, post_sqlite_path: None,
+                    pre_state: None, post_state: None,
                 }).is_perfect());
                 prefixes.push((replay.harvested_prefixes[cursor].1.clone(), node.reference_steps[cursor].payload.clone()));
             }
@@ -329,7 +329,7 @@ mod tests {
                         let receipt = replay_lineage_on_live_driver(tree, node.node_id())?;
                         let verdict = evaluate_node_submission(&tree.world, node, NodeSubmission::TurnTrace {
                             steps: TraceSteps::Recorded(&receipt.observed_steps), inherited_history: &receipt.inherited_history,
-                            pre_sqlite_path: None, post_sqlite_path: None,
+                            pre_state: None, post_state: None,
                         });
                         assert!(verdict.is_perfect(), "{kind:?} {warm} {expected}: {verdict:?}");
                         let db = open_node_pre_state_backend(&tree.world, node)?;

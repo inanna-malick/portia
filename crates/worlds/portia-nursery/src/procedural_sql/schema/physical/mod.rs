@@ -1,5 +1,8 @@
 //! Operational seeds are the persisted source of truth. Schema, identifiers and table widths
 //! come from the same seeded SQLite database the session and shadow oracle will open.
+mod postgres;
+mod reference_sql;
+
 use std::sync::Arc;
 
 use anyhow::{ensure, Context, Result};

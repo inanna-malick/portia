@@ -11,9 +11,9 @@ use anyhow::Result;
 use portia_sql::{SqlScalar, SqlxMultiDbBackend, TypedRelation};
 use sqlparser::ast::{
     visit_expressions, BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArguments,
-    Query, SelectItem, SetExpr, Statement, TableFactor, Value, VisitMut, VisitorMut,
+    Query, SelectItem, SetExpr, TableFactor, Value, VisitMut, VisitorMut,
 };
-use sqlparser::{dialect::SQLiteDialect, parser::Parser};
+use super::{parsed, SqlDialectKind};
 use std::ops::ControlFlow;
 
 pub(in crate::procedural_sql::oracle::grading) fn is_directive(
@@ -32,14 +32,6 @@ pub(in crate::procedural_sql::oracle::grading) fn is_directive(
         )
         && matches!(world.causal_state().projection, DbProjectionOp::Dispatch { .. })
         && Tracer::from_world(world.operational()).dispatch_policy == DispatchReportPolicy::CoveredSlice
-}
-
-pub(super) fn parsed(sql: &str) -> Option<Box<Query>> {
-    let mut statements = Parser::parse_sql(&SQLiteDialect {}, sql).ok()?;
-    match statements.pop()? {
-        Statement::Query(q) if statements.is_empty() => Some(q),
-        _ => None,
-    }
 }
 
 pub(super) fn frontier_field(q: &Query) -> Option<(&str, &str)> {
@@ -108,8 +100,8 @@ fn event_clock(reference: &Query, table: &str, field: &str) -> Option<(String, S
 }
 
 /// Replace the reference EXISTS by a count over exactly the same event population.
-pub(super) fn count_reference(sql: &str) -> Option<String> {
-    let mut q = parsed(sql)?;
+pub(super) fn count_reference(sql: &str, dialect: SqlDialectKind) -> Option<String> {
+    let mut q = parsed(sql, dialect)?;
     let SetExpr::Select(s) = q.body.as_mut() else {
         return None;
     };
@@ -130,7 +122,7 @@ pub(super) fn count_reference(sql: &str) -> Option<String> {
     let SetExpr::Select(events) = subquery.body.as_mut() else {
         return None;
     };
-    let count = parsed("SELECT COUNT(*)")?;
+    let count = parsed("SELECT COUNT(*)", dialect)?;
     let SetExpr::Select(count) = *count.body else {
         return None;
     };
@@ -271,13 +263,13 @@ pub(super) fn rebound_sql(
         return Ok(None);
     }
     let (Some(reference), Some(cursor), Some(rule)) =
-        (parsed(reference), parsed(sql), &turn.ask_grounding)
+        (parsed(reference, db.dialect()), parsed(sql, db.dialect()), &turn.ask_grounding)
     else {
         return Ok(None);
     };
     let reads = ledger.unmutated_reads_before(Some(index));
     for guard in rule.alternative_reads.iter().filter_map(|arm| arm.first()) {
-        let Some(q) = parsed(guard) else { continue };
+        let Some(q) = parsed(guard, db.dialect()) else { continue };
         let Some((table, field)) = frontier_field(&q) else {
             continue;
         };
@@ -291,7 +283,7 @@ pub(super) fn rebound_sql(
             if page.rows_truncated {
                 continue;
             }
-            let Some(source) = parsed(read) else { continue };
+            let Some(source) = parsed(read, db.dialect()) else { continue };
             // A computed SQL column may lack an alias. SQLite derives its name from the exact
             // source whitespace; bind the recorded cell by ordinal across AST re-rendering.
             let aliases = (0..row.len())
@@ -304,7 +296,7 @@ pub(super) fn rebound_sql(
                 };
                 let label = format!("cell_{ordinal}");
                 let projection = format!("WITH observed_frontier({aliases}) AS ({source}) SELECT {label} FROM observed_frontier");
-                let Some(operand) = parsed(&projection) else {
+                let Some(operand) = parsed(&projection, db.dialect()) else {
                     continue;
                 };
                 let Some(rebound) = bind_clock(db, &cursor, &events, &valid, *value, &operand)

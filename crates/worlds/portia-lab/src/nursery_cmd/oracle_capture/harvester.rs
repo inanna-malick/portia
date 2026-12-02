@@ -25,12 +25,22 @@ use portia_sql::session::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) fn generation_token_limit(style: QwenTurnWireStyle, configured: usize) -> usize {
+pub(super) fn reference_decode_policy(
+    style: QwenTurnWireStyle,
+    max_plan_tokens: usize,
+    max_thinking_tokens: Option<usize>,
+) -> portia_runtime::TurnDecodePolicy {
+    let payload_limit = max_plan_tokens.max(1);
+    let mut policy = portia_runtime::TurnDecodePolicy {
+        max_payload_tokens: payload_limit,
+        max_thinking_tokens: payload_limit,
+        ..Default::default()
+    };
     if style.is_post_think() {
-        configured.max(512)
-    } else {
-        configured.max(1)
+        policy.max_thinking_tokens = max_thinking_tokens.unwrap_or(512);
+        policy.thinking_budget_policy = portia_runtime::ThinkingBudgetPolicy::ForceCloseAtBudget;
     }
+    policy
 }
 
 
@@ -249,6 +259,7 @@ pub(in crate::nursery_cmd) struct OnPolicyOracleHarvester<'a> {
     pub(in crate::nursery_cmd) target_layer: usize,
     pub(in crate::nursery_cmd) expected_hidden_dim: usize,
     pub(in crate::nursery_cmd) max_plan_tokens: usize,
+    max_thinking_tokens: Option<usize>,
     pub(in crate::nursery_cmd) active_trajectory_id: u32,
     pub(super) trajectory_counts: BTreeMap<super::CalibrationTrajectoryVariant, usize>,
     pub(in crate::nursery_cmd) turn_counter: usize,
@@ -319,6 +330,12 @@ impl<'a> OnPolicyOracleHarvester<'a> {
         self
     }
 
+    #[must_use]
+    pub(in crate::nursery_cmd) const fn with_max_thinking_tokens(mut self, limit: Option<usize>) -> Self {
+        self.max_thinking_tokens = limit;
+        self
+    }
+
     fn build_internal(
         tokenizer: &lark_bpe_proptest::TokenizerHarness,
         worker: Option<&'a mut dyn WorkerTransport>,
@@ -342,6 +359,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             target_layer,
             expected_hidden_dim,
             max_plan_tokens: max_plan_tokens.max(1),
+            max_thinking_tokens: None,
             active_trajectory_id: 0,
             turn_counter: 0,
             trajectory_counts: BTreeMap::new(),
@@ -424,11 +442,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
         };
         let capture_req = CaptureRequest::pre_mlp_and_residual(req_layers);
         let plan_mode = CalibrationPlanMode::OnPolicy {
-            decode_policy: portia_runtime::TurnDecodePolicy {
-                max_thinking_tokens: generation_token_limit(self.wire_style, self.max_plan_tokens),
-                max_payload_tokens: self.max_plan_tokens.max(1),
-                ..Default::default()
-            },
+            decode_policy: reference_decode_policy(self.wire_style, self.max_plan_tokens, self.max_thinking_tokens),
         };
         let newline = super::checkpoint::encode_span(&self.tokenizer, "\n")?;
         let [(newline_id, _)] = newline.as_slice() else {

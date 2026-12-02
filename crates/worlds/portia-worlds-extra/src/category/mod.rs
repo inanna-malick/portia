@@ -75,7 +75,7 @@ pub enum CategoryError {
     Quantitative(#[from] reduction::quantitative::QuantitativeError),
 
     #[error(
-        "partition {partition} is forbidden in calibration/fitting exports (InternalFresh is sealed for independent-author evaluation)"
+        "partition {partition} is forbidden in calibration/fitting exports (InternalFresh is reserved for frozen evaluation)"
     )]
     InternalFreshForbiddenInFitExport { partition: CategoryPartition },
 

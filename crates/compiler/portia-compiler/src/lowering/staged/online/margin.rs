@@ -61,7 +61,7 @@ impl NativeContrast {
         let spec = evidence
             .measured_sql_readout(wire)
             .map_err(|e| bad(e.to_string()))?
-            .and_then(|r| r.contrast.as_ref())
+            .and_then(|r| r.contrast())
             .ok_or_else(|| bad(format!("{}: missing installed token contrast", wire.label)))?;
         let target_margin = MarginFloor::try_from(
             evidence

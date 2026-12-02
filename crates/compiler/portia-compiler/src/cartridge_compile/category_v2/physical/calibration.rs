@@ -156,8 +156,8 @@ pub fn bind_stage_calibration(
         if category.is_none() {
             PipeSlotObligationSpec::for_allocated_leaf(sql_obligations.as_deref().unwrap_or_default(), leaf)?;
             if let Some(direction) = evidence.measured_sql_readout(leaf)? {
-                let row = direction.direction.as_ref().with_context(|| format!("{}: selected degenerate SQL readout", leaf.label))?;
-                state.bind_target_direction(&leaf.label, layer, row.clone())?;
+                let row = direction.direction().with_context(|| format!("{}: selected SQL readout is unavailable", leaf.label))?;
+                state.bind_target_direction(&leaf.label, layer, row.to_vec())?;
             }
         }
         let Some(ob) = declared.get(leaf.label.as_str()) else {

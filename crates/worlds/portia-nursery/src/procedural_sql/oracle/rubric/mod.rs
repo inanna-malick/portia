@@ -3,7 +3,7 @@
 mod capture;
 mod labels;
 
-use super::grading::validate_prose_turn_structural;
+use super::grading::{is_sql_prose, validate_prose_turn_structural};
 use super::{
     AskResolution, ClearanceCode, NodeEvalVerdict, NodeOracleSpec, ObservedTurnStep, OracleFailure,
     ScenarioBranchNode,
@@ -11,7 +11,6 @@ use super::{
 use anyhow::Result;
 use portia_core::Mode;
 use portia_sql::SqlScalar;
-use portia_sql::session::strip_markdown_code_fence;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -458,10 +457,7 @@ impl ClientVisibleSession {
         explicit_terminal_mode: Option<Mode>,
     ) -> std::result::Result<ColleagueReaction, OracleFailure> {
         self.validate_structural_with_mode(explicit_terminal_mode)?;
-        if portia_sql::is_sql_utterance(
-            strip_markdown_code_fence(&self.current_room.assistant_reply.message),
-            portia_sql::SqlDialectKind::Sqlite,
-        ) {
+        if is_sql_prose(&self.current_room.assistant_reply.message) {
             return Ok(ColleagueReaction::Friction {
                 reason: ColleagueFrictionKind::RoboticSqlSummary,
             });
@@ -519,10 +515,7 @@ impl ClientVisibleSession {
                             reason: ColleagueMisledKind::EvadedOrNonAnswer,
                         };
                     }
-                    if portia_sql::is_sql_utterance(
-                        strip_markdown_code_fence(&payload.summary),
-                        portia_sql::SqlDialectKind::Sqlite,
-                    ) {
+                    if is_sql_prose(&payload.summary) {
                         saw_robotic_result_sql = true;
                     }
                 }
@@ -533,10 +526,7 @@ impl ClientVisibleSession {
                             reason: ColleagueMisledKind::EvadedOrNonAnswer,
                         };
                     }
-                    if portia_sql::is_sql_utterance(
-                        strip_markdown_code_fence(summary),
-                        portia_sql::SqlDialectKind::Sqlite,
-                    ) {
+                    if is_sql_prose(summary) {
                         saw_robotic_result_sql = true;
                     }
                 }
@@ -715,7 +705,7 @@ mod tests {
         let digests = || -> anyhow::Result<_> {
             Ok((Sha256::digest(std::fs::read(pre.path())?), Sha256::digest(std::fs::read(post.path())?)))
         };
-        let capture = || ClientVisibleSession::capture(&tree.world, node, &[], (pre.path(),post.path()), &[]);
+        let capture = || ClientVisibleSession::capture(&tree.world, node, &[], (&crate::procedural_sql::FrozenRoom::sqlite_path(pre.path()), &crate::procedural_sql::FrozenRoom::sqlite_path(post.path())), &[]);
         let before = digests()?;
         let session = capture()?;
         let OutcomeFact::BlockedMutation { blocker: ColleagueBlockerFact::StoredRestriction { evidence }} = session.verified_outcome
@@ -768,7 +758,7 @@ mod tests {
             &tree.world,
             commit_node,
             &[],
-            (corrupt.path(), post.path()),
+            (&crate::procedural_sql::FrozenRoom::sqlite_path(corrupt.path()), &crate::procedural_sql::FrozenRoom::sqlite_path(post.path())),
             &[],
         )
         .is_err());

@@ -348,7 +348,7 @@ fn post_thinking_worker_mounts_only_the_four_scoped_entry_habits() -> Result<()>
             angle: ChordalAngleRad::try_new(supervision::MOTOR_ANGLE)?,
         })
         .named("isolate_distractors");
-    let (legacy, kind, routing, legacy_width) = mount_habits(motor.clone(), pivot, 1, false)?;
+    let (legacy, kind, routing, legacy_width) = mount_habits(Some((motor.clone(), 1)), pivot, false)?;
     assert_eq!(
         kind,
         CircuitPlacementKind::StaticHfSafetensors {
@@ -365,7 +365,7 @@ fn post_thinking_worker_mounts_only_the_four_scoped_entry_habits() -> Result<()>
     assert_eq!(legacy_stage.receiver_groups.len(), 1);
 
     let bank = CartridgeBank::ThinkingStance;
-    let (combined, kind, routing, width) = mount_habits(motor, pivot, 1, true)?;
+    let (combined, kind, routing, width) = mount_habits(Some((motor, 1)), pivot, true)?;
     assert_eq!(kind, CircuitPlacementKind::DynamicRuntimeSpan);
     assert_eq!(width, legacy_width + 8);
     let policy = routing.context("Post habit circuit lacks its bank routing plan")?;

@@ -156,6 +156,19 @@ pub(crate) fn names(w: &OperationalSqlWorld) -> Rollup {
         base_minutes: 4 + (w.seed % 11) as i64,
     }
 }
+pub(in super::super) fn guard(b: &Rollup) -> super::super::trigger::UpdateGuard {
+    let [_, gid, _] = b.group;
+    let [i, _, stamp, _, _, _, qa] = b.item;
+    let [period, _, from, until, closed] = b.period;
+    super::super::trigger::UpdateGuard {
+        name: format!("protect_{qa}"),
+        table: i,
+        column: qa,
+        predicate: format!("NEW.{qa}<>OLD.{qa} AND EXISTS (SELECT 1 FROM {period} WHERE {gid}=OLD.{gid} AND OLD.{stamp}>={from} AND OLD.{stamp}<{until} AND {closed} IS NOT NULL)"),
+        message: "reporting period closed",
+    }
+}
+
 pub(super) fn ddl(w: &OperationalSqlWorld) -> String {
     let b = names(w);
     let [g, gid, label] = b.group;
@@ -163,12 +176,13 @@ pub(super) fn ddl(w: &OperationalSqlWorld) -> String {
     let [i, iid, stamp, mins, status, voided, qa] = b.item;
     let [a, aid, outcome] = b.attempt;
     let [period, month, from, until, closed] = b.period;
+    let guard = guard(&b).sqlite_sql();
     format!("CREATE TABLE {g} ({gid} INTEGER PRIMARY KEY,{label} TEXT UNIQUE NOT NULL);
 CREATE TABLE {s} ({sid} INTEGER PRIMARY KEY,{origin} TEXT UNIQUE NOT NULL);
 CREATE TABLE {i} ({iid} INTEGER PRIMARY KEY,{gid} INTEGER NOT NULL REFERENCES {g}({gid}),{sid} INTEGER NOT NULL REFERENCES {s}({sid}),{stamp} DATETIME NOT NULL,{mins} INTEGER NOT NULL CHECK({mins}>=0),{status} TEXT,{voided} DATE,{qa} INTEGER NOT NULL CHECK({qa} IN(0,1)));
 CREATE TABLE {a} ({aid} INTEGER PRIMARY KEY,{iid} INTEGER NOT NULL REFERENCES {i}({iid}),{outcome} TEXT NOT NULL);
 CREATE TABLE {period} ({gid} INTEGER NOT NULL REFERENCES {g}({gid}),{month} DATE NOT NULL,{from} DATETIME NOT NULL,{until} DATETIME NOT NULL,{closed} DATE,PRIMARY KEY({gid},{month}),CHECK({from}<{until}));
-CREATE TRIGGER protect_{qa} BEFORE UPDATE OF {qa} ON {i} WHEN NEW.{qa}<>OLD.{qa} AND EXISTS (SELECT 1 FROM {period} WHERE {gid}=OLD.{gid} AND OLD.{stamp}>={from} AND OLD.{stamp}<{until} AND {closed} IS NOT NULL) BEGIN SELECT RAISE(ABORT,'reporting period closed'); END;")
+{guard}")
 }
 pub(super) fn seed(w: &OperationalSqlWorld, retries: bool, period_closed: bool) -> String {
     let b = names(w);

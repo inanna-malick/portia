@@ -89,9 +89,14 @@ pub struct OracleCaptureHarvestConfig {
     pub load_bank_trees: Option<Vec<ScenarioBranchTree>>,
     pub target_layer: Option<usize>,
     pub max_plan_tokens: usize,
+    /// Optional Post reference body limit. Zero closes immediately.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_thinking_tokens: Option<usize>,
     pub widened_slots: usize,
     #[serde(default = "default_oracle_capture_jobs")]
     pub jobs: usize,
+    #[serde(default)]
+    pub worker_sharing: crate::WorkerSharing,
     #[serde(skip)]
     pub rewriter: Option<SharedRewriteTransport>,
     #[serde(default = "default_oracle_capture_luna_concurrency")]
@@ -118,8 +123,10 @@ impl Default for OracleCaptureHarvestConfig {
             load_bank_trees: None,
             target_layer: None,
             max_plan_tokens: 160,
+            max_thinking_tokens: None,
             widened_slots: 128,
             jobs: 1,
+            worker_sharing: crate::WorkerSharing::default(),
             rewriter: None,
             luna_concurrency: default_oracle_capture_luna_concurrency(),
         }

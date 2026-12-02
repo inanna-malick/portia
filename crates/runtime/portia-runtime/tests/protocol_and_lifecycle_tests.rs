@@ -64,14 +64,28 @@ fn worker_request_and_response_serde_roundtrip_multi_layer_capture_and_aliases()
     assert_eq!(legacy_begin, WorkerRequest::ResetTaskState);
 
     // `WorkerResponse::RuntimeMetadata` wire keys (`"OrientTrunk"`, `"ModePayload:Read"`, `"Base"` stripped):
+    let policy = serde_json::json!({
+        "protocol": "qwen_post_think_direct", "steered_banks": ["OrientTrunk", "ModePayload:Write"],
+        "declared_base_passthrough_banks": ["Base"]
+    });
+    let hash = "1".repeat(64);
     let meta: WorkerResponse = serde_json::from_value(serde_json::json!({
         "status": "runtime_metadata",
-        "provenance": { "requested_model": "Qwen/Qwen3.5-0.8B-Base", "cartridge_mounted": true },
+        "provenance": { "requested_model": "Qwen/Qwen3.5-0.8B", "cartridge_mounted": true, "bank_release": {
+            "protocol": "qwen_post_think_direct", "steered_banks": ["OrientTrunk"],
+            "declared_base_passthrough_banks": ["Base", "ModePayload:Write"],
+            "rapid_projection": { "declared": policy, "plan_sha256": hash, "allocation_sha256": hash,
+                "omitted_banks": {"ModePayload:Write": {"23": {"write_opener": "missing_measurements"}}} },
+            "mode": "wind_tunnel_rapid", "compute_dtype": "bfloat16", "widened_slots": 2,
+            "installed_substrate": {"base_intermediate_size": 32, "files": {},
+                "worker_tokenizer_sha256": hash, "sha256": hash},
+            "bank_payloads_sha256": hash, "replay_sha256": hash
+        }},
         "available_banks": ["Base", "OrientTrunk", "ModePayload:Read", "Prefill:Schema"]
     }))
     .expect("runtime_metadata deserialize");
     let WorkerResponse::RuntimeMetadata {
-        available_banks, ..
+        available_banks, provenance, ..
     } = &meta
     else {
         panic!("expected RuntimeMetadata");
@@ -79,6 +93,9 @@ fn worker_request_and_response_serde_roundtrip_multi_layer_capture_and_aliases()
     assert!(!available_banks.contains(&CartridgeBank::Base));
     assert!(available_banks.contains(&CartridgeBank::OrientTrunk));
     assert!(available_banks.contains(&CartridgeBank::ModePayload(Mode::Read)));
+    let projection = provenance.bank_release.as_ref().unwrap().rapid_projection.as_ref().unwrap();
+    assert_eq!(projection.omitted_banks[&CartridgeBank::ModePayload(Mode::Write)][&23]["write_opener"],
+        portia_arch::wire::fitting::FitOmission::MissingMeasurements);
     let meta_roundtrip: WorkerResponse =
         serde_json::from_str(&serde_json::to_string(&meta).expect("ser")).expect("de");
     assert_eq!(meta_roundtrip, meta);

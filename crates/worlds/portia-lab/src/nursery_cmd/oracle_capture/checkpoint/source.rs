@@ -26,6 +26,7 @@ pub(in crate::nursery_cmd::oracle_capture) fn checkpoint_files(path: &Path) -> R
 #[derive(Serialize)]
 pub(super) struct Source {
     version: u32,
+    reference_decode_policy: portia_runtime::TurnDecodePolicy,
     executable: String,
     workers: BTreeSet<String>,
     // The job-to-worker schedule does not change the run digest.
@@ -93,7 +94,10 @@ impl Source {
                 ("manifest", Some(hash_local_file_sha256(path)?.0)),
         };
         Ok(Self {
-            version: 3,
+            version: 4,
+            reference_decode_policy: super::super::harvester::reference_decode_policy(
+                setup.wire_style, cfg.max_plan_tokens, cfg.max_thinking_tokens,
+            ),
             effective_tokenizer_sha256: setup.tokenizer.sha256.clone(),
             executable: hash_local_file_sha256(&executable)?.0,
             stable_producer,
@@ -109,7 +113,6 @@ impl Source {
                 setup.resolved_layer,
                 setup.expected_hidden_dim,
                 setup.base_intermediate_size,
-                cfg.max_plan_tokens,
                 cartridge,
                 cfg.channel,
                 cfg.seed,

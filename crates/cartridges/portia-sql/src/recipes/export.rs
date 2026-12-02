@@ -39,6 +39,7 @@ pub fn read_sql_capture(path: &Path) -> Result<CompileCartridgeInputSpec> {
 pub fn read_sql_fit_capture(
     path: &Path,
     installed: Option<&Path>,
+    mode: portia_compiler::wire::fitting::CompilationMode,
 ) -> Result<CompileCartridgeInputSpec> {
     let mut plan = None;
     let mut spec = CompileCartridgeInputSpec::read_with_plan_validator(path, |raw, spec| {
@@ -66,7 +67,7 @@ pub fn read_sql_fit_capture(
             authored.insert(rule.as_str().to_owned());
         }
     }
-    spec.hydrate_fit_readouts_for(path, installed, |name| authored.contains(name))?;
+    spec.hydrate_fit_readouts_for(path, installed, mode, |name| authored.contains(name))?;
     project_decision_readouts(&plan, &mut spec.fit_evidence)?;
     Ok(spec)
 }
