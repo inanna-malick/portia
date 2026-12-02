@@ -549,7 +549,7 @@ fn emit_post(
             let _ = writeln!(out, "pne_nested_{depth}{kind}::_: {}", arms.join(" | "));
         }
     }
-    emit_inherited_exprs(out, &typing, false);
+    emit_inherited_exprs(out, "pne_", &typing, false);
     for frame in scopes {
         let id = frame.requirements();
         let suffix = frame.suffix();
@@ -561,26 +561,19 @@ fn emit_post(
     }
 }
 
-pub(super) fn emit_inherited_exprs(out: &mut String, typing: &ScopedColumnTyping, wildcard_seen: bool) {
+pub(super) fn emit_inherited_exprs(out: &mut String, p: &str, typing: &ScopedColumnTyping, wildcard_seen: bool) {
     let mut template = String::new();
-    emit_full_scoped_select_exprs(&mut template, "pne_", "pne_sc_", typing, r#""*""#, false);
+    emit_full_scoped_select_exprs(&mut template, p, &format!("{p}sc_"), typing, r#""*""#, false);
     emit_from_tails_ord_and_core(
-        &mut template,
-        "pne_",
-        None,
-        "pne_sc_expr",
-        "pne_sc_proj_expr",
-        "pne_having_expr",
-        "pne_agg_having_expr",
-        "pne_sc_ordering_term",
-        "pne_agg_ordering_term",
-        "pne_ordering_term",
-        wildcard_seen,
+        &mut template, p, None,
+        &format!("{p}sc_expr"), &format!("{p}sc_proj_expr"), &format!("{p}having_expr"),
+        &format!("{p}agg_having_expr"), &format!("{p}sc_ordering_term"),
+        &format!("{p}agg_ordering_term"), &format!("{p}ordering_term"), wildcard_seen,
     );
     super::super::super::scoped_rules::inherit_parameter(
-        out, &template, "pne_",
+        out, &template, p,
         |name| name.starts_with("pne_leaf_") || name.starts_with("pne_nested_"),
-        |name| matches!(name, "pne_sc_expr" | "pne_sc_d0_expr" | "pne_sc_d1_expr") || name.starts_with("pne_f_"),
+        |name| name.strip_prefix(p).is_some_and(|suffix| matches!(suffix, "sc_expr" | "sc_d0_expr" | "sc_d1_expr") || suffix.starts_with("f_")),
     );
 }
 

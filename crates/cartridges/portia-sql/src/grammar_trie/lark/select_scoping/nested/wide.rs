@@ -11,6 +11,7 @@ pub(in super::super) fn emit(
     out: &mut String,
     relations: &[CompiledReadRelationSpec],
     analytical: bool,
+    has_using: bool,
 ) {
     for budget in SubqueryBudget::ALL {
         let depth = budget.prefix();
@@ -36,24 +37,9 @@ pub(in super::super) fn emit(
             let _ = writeln!(out, "pne_nested_{depth}{kind}::_: ( {name}{stem}::_{aliases} ) %if le(_, 0xffffffffffffffff)");
         }
 
-        let (group, having, agg_having, order) = match budget {
-            SubqueryBudget::Full => ("pne_sc_proj_expr".into(), "pne_expr".into(), "pne_agg_having_expr".into(), ["pne_sc_ord_expr".into(), "pne_agg_ord_expr".into(), "pne_ord_expr".into()]),
-            _ => {
-                let d = if budget == SubqueryBudget::NoCalls { 0 } else { 1 };
-                (format!("pne_sc_arg{d}_projection"), format!("pne_arg{d}_value"), format!("pne_{depth}agg_predicate"), [format!("pne_sc_arg{d}_arith"), format!("pne_{depth}agg_measure"), format!("pne_arg{d}_arith")])
-            }
-        };
-        let _ = writeln!(out, "{name}group::_: K_GROUP K_BY {group}::_ ( \",\" {group}::_ ){{0,4}} ( K_HAVING {having}::_ )?");
-        for (kind, term) in ["sc", "agg", "any"].into_iter().zip(order) {
-            let _ = writeln!(out, "{name}ord_{kind}::_: ( K_ORDER K_BY {term}::_ SORT_DIR? ( \",\" {term}::_ SORT_DIR? )? )? subq_limit_opt");
-        }
-        for (kind, ending) in [
-            ("sc", format!("( {name}group::_ {name}ord_any::_ | {name}ord_sc::_ )")),
-            ("agg", format!("( {name}group::_ {name}ord_any::_ | ( K_HAVING {agg_having}::_ )? {name}ord_agg::_ )")),
-            ("grp", format!("{name}group::_ {name}ord_any::_")),
-        ] {
+        emit_endings(out, &name, "pne_", budget);
+        for kind in ["sc", "agg", "grp"] {
             let final_rule = format!("{name}end_{kind}");
-            let _ = writeln!(out, "{final_rule}::_: ( ( K_WHERE {predicate}::_ )? {ending} ) %if le(_, 0xffffffffffffffff)");
             let source = format!("{name}source_{kind}");
             let first = Sources { bare: true, other: None };
             Chain { first, later: first, alias: RequiredAlias::None, constraint: &constraint, cross: false, max: 3 }
@@ -63,6 +49,11 @@ pub(in super::super) fn emit(
             // Every alternative is a subset of the true outer frame; each
             // material source sets its bit exactly once in the local chain.
             let mut next = source;
+            if has_using {
+                let options = format!("{name}{kind}_sources");
+                let _ = writeln!(out, "{options}::_: {next}::_ | {name}using_{kind}::_");
+                next = options;
+            }
             for i in (0..relations.len()).rev() {
                 let shadow = format!("{name}{kind}_shadow_{i}");
                 let _ = writeln!(out, "{shadow}::_: {next}::_ %if le(_, 0xffffffffffffffff) | {next}::clear_bit({i}) %if bit_set({i})");
@@ -70,5 +61,28 @@ pub(in super::super) fn emit(
             }
             let _ = writeln!(out, "{name}subq_from_{kind}::_: K_FROM {next}::_ %if le(_, 0xffffffffffffffff)");
         }
+    }
+}
+
+pub(in super::super) fn emit_endings(out: &mut String, name: &str, expr: &str, budget: SubqueryBudget) {
+    let depth = budget.prefix();
+    let predicate = format!("{expr}sc_{}", budget.predicate());
+    let (group, having, agg_having, order) = match budget {
+        SubqueryBudget::Full => (format!("{expr}sc_proj_expr"), format!("{expr}expr"), format!("{expr}agg_having_expr"), [format!("{expr}sc_ord_expr"), format!("{expr}agg_ord_expr"), format!("{expr}ord_expr")]),
+        _ => {
+            let d = if budget == SubqueryBudget::NoCalls { 0 } else { 1 };
+            (format!("{expr}sc_arg{d}_projection"), format!("{expr}arg{d}_value"), format!("{expr}{depth}agg_predicate"), [format!("{expr}sc_arg{d}_arith"), format!("{expr}{depth}agg_measure"), format!("{expr}arg{d}_arith")])
+        }
+    };
+    let _ = writeln!(out, "{name}group::_: K_GROUP K_BY {group}::_ ( \",\" {group}::_ ){{0,4}} ( K_HAVING {having}::_ )?");
+    for (kind, term) in ["sc", "agg", "any"].into_iter().zip(order) {
+        let _ = writeln!(out, "{name}ord_{kind}::_: ( K_ORDER K_BY {term}::_ SORT_DIR? ( \",\" {term}::_ SORT_DIR? )? )? subq_limit_opt");
+    }
+    for (kind, ending) in [
+        ("sc", format!("( {name}group::_ {name}ord_any::_ | {name}ord_sc::_ )")),
+        ("agg", format!("( {name}group::_ {name}ord_any::_ | ( K_HAVING {agg_having}::_ )? {name}ord_agg::_ )")),
+        ("grp", format!("{name}group::_ {name}ord_any::_")),
+    ] {
+        let _ = writeln!(out, "{name}end_{kind}::_: ( ( K_WHERE {predicate}::_ )? {ending} ) %if le(_, 0xffffffffffffffff)");
     }
 }

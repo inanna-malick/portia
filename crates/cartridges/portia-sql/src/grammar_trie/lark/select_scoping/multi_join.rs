@@ -391,6 +391,8 @@ pub(super) fn emit_homonym_qualified_join_rules(
             out, rel_specs, dialect,
             [uniq_num_term, uniq_non_num_term, uniq_text_term, uniq_bool_term],
             analytical_aliases && dedup_schemas.iter().any(|sc| !sc.columns.is_empty()),
+            all_schemas_using,
+            !discovered_pairs.is_empty(),
         ))
     } else {
     emit_from_tails_ord_and_core(

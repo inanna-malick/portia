@@ -2,7 +2,7 @@
 //! a correlated outer SELECT. The source witness and expression symbols share
 //! a concrete identity until the inner FROM completes.
 mod wide;
-pub(super) use wide::emit as emit_wide;
+pub(super) use wide::{emit as emit_wide, emit_endings as emit_wide_endings};
 
 use super::super::{
     keywords_and_idents::compile_schema_ident_terminal, numeric_exprs::column_homonym_key,
