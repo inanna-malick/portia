@@ -13,7 +13,7 @@ use super::expr_family::{emit_full_scoped_select_exprs, extend_typing_with_using
 use super::mealy_heads::{emit_from_tails_ord_and_core, emit_post_handoff_mealy_tails};
 use super::{
     AllSharedUsingSpec, CompiledReadRelationSpec, DiscoveredUsingCol, DiscoveredUsingPair,
-    ScopedColumnTyping,
+    ScopedColumnTyping, SubqueryBudget,
 };
 
 const MAX_USING_CHAINS: usize = 4;
@@ -402,7 +402,9 @@ fn emit_lazy_using_scope(
     emit_only_heads: bool,
     chain_handoffs: &[(String, String)],
     wide_typing: Option<&ScopedColumnTyping>,
-    mut scoped_sources: impl FnMut(&mut String, &str, &str) -> Vec<String>,
+    top: bool,
+    nested: &mut BTreeMap<String, Vec<String>>,
+    mut scoped_sources: impl FnMut(&mut String, &str, &str, Option<SubqueryBudget>) -> Vec<String>,
 ) {
     let pairs_slice: Vec<(&str, &str)> = using_cols
         .iter()
@@ -415,6 +417,94 @@ fn emit_lazy_using_scope(
         &pairs_slice,
         dialect,
     );
+    let emit_tails = |out: &mut String, p: &str, source: Option<&str>| {
+        emit_from_tails_ord_and_core(
+            out,
+            p,
+            source,
+            &format!("{p}sc_expr"),
+            &format!("{p}sc_proj_expr"),
+            &format!("{p}having_expr"),
+            &format!("{p}agg_having_expr"),
+            &format!("{p}sc_ordering_term"),
+            &format!("{p}agg_ordering_term"),
+            &format!("{p}ordering_term"),
+            false,
+        );
+    };
+    if let Some(wide) = wide_typing {
+        let p = format!("{up}post_");
+        let (post, _, _) = extend_typing_with_using_terms(
+            wide,
+            partition,
+            involved_schemas,
+            &pairs_slice,
+            dialect,
+        );
+        let mut template = String::new();
+        emit_full_scoped_select_exprs(
+            &mut template,
+            &p,
+            &format!("{p}sc_"),
+            &post,
+            r#""*""#,
+            false,
+        );
+        emit_tails(&mut template, &p, None);
+        super::super::scoped_rules::inherit_parameter(
+            out,
+            &template,
+            &p,
+            |name| name.starts_with("pne_leaf_") || name.starts_with("pne_nested_"),
+            |name| {
+                name.starts_with(&format!("{p}f_"))
+                    || name == format!("{p}sc_expr")
+                    || name == format!("{p}sc_d0_expr")
+                    || name == format!("{p}sc_d1_expr")
+            },
+        );
+        let _ = writeln!(
+            out,
+            "{p}on::_: K_ON {p}sc_expr::_ %if le(_, 0xffffffffffffffff)"
+        );
+        for budget in SubqueryBudget::ALL {
+            let depth = budget.prefix();
+            let name = format!("{p}{depth}nested_");
+            super::nested::emit_wide_endings(out, &name, &p, budget);
+            let _ = writeln!(
+                out,
+                "wide_{name}on::_: K_ON {p}sc_{}::_ %if le(_, 0xffffffffffffffff)",
+                budget.predicate()
+            );
+            for kind in ["sc", "agg", "grp"] {
+                let source = format!("{name}source_{kind}");
+                let arms = scoped_sources(out, &source, &format!("{name}end_{kind}"), Some(budget));
+                if !arms.is_empty() {
+                    let _ = writeln!(
+                        out,
+                        "{source}::_: ( {} ) %if le(_, 0xffffffffffffffff)",
+                        arms.join(" | ")
+                    );
+                    nested
+                        .entry(format!("wq_{depth}using_{kind}"))
+                        .or_default()
+                        .push(format!("{source}::_"));
+                }
+            }
+        }
+        if !top {
+            return;
+        }
+        for kind in ["sc", "agg", "grp"] {
+            for end in ["core", "ord"] {
+                let f = format!("{up}f_{kind}_{end}");
+                let branches = scoped_sources(out, &f, &format!("{p}f_{kind}_{end}"), None);
+                let _ = writeln!(out, "{f}: K_FROM ( {} )", branches.join(" | "));
+            }
+        }
+    } else {
+        emit_tails(out, up, Some(clause_nt));
+    }
     let up_sc = format!("{up}sc_");
     emit_full_scoped_select_exprs(out, up, &up_sc, &u_typing, wildcard_qual, false);
     if emit_only_heads {
@@ -471,66 +561,6 @@ fn emit_lazy_using_scope(
             u_agg = u_agg,
         );
     }
-    let emit_tails = |out: &mut String, p: &str, source: Option<&str>| {
-        emit_from_tails_ord_and_core(
-            out,
-            p,
-            source,
-            &format!("{p}sc_expr"),
-            &format!("{p}sc_proj_expr"),
-            &format!("{p}having_expr"),
-            &format!("{p}agg_having_expr"),
-            &format!("{p}sc_ordering_term"),
-            &format!("{p}agg_ordering_term"),
-            &format!("{p}ordering_term"),
-            false,
-        );
-    };
-    if let Some(wide) = wide_typing {
-        let p = format!("{up}post_");
-        let (post, _, _) = extend_typing_with_using_terms(
-            wide,
-            partition,
-            involved_schemas,
-            &pairs_slice,
-            dialect,
-        );
-        let mut template = String::new();
-        emit_full_scoped_select_exprs(
-            &mut template,
-            &p,
-            &format!("{p}sc_"),
-            &post,
-            r#""*""#,
-            false,
-        );
-        emit_tails(&mut template, &p, None);
-        super::super::scoped_rules::inherit_parameter(
-            out,
-            &template,
-            &p,
-            |name| name.starts_with("pne_leaf_") || name.starts_with("pne_nested_"),
-            |name| {
-                name.starts_with(&format!("{p}f_"))
-                    || name == format!("{p}sc_expr")
-                    || name == format!("{p}sc_d0_expr")
-                    || name == format!("{p}sc_d1_expr")
-            },
-        );
-        let _ = writeln!(
-            out,
-            "{p}on::_: K_ON {p}sc_expr::_ %if le(_, 0xffffffffffffffff)"
-        );
-        for kind in ["sc", "agg", "grp"] {
-            for end in ["core", "ord"] {
-                let f = format!("{up}f_{kind}_{end}");
-                let branches = scoped_sources(out, &f, &format!("{p}f_{kind}_{end}"));
-                let _ = writeln!(out, "{f}: K_FROM ( {} )", branches.join(" | "));
-            }
-        }
-    } else {
-        emit_tails(out, up, Some(clause_nt));
-    }
     emit_post_handoff_mealy_tails(out, up, &up_sc, chain_handoffs);
 }
 
@@ -557,6 +587,7 @@ pub(super) fn emit_shared_using_pair_rules(
 
     let require_unread =
         rel_specs.iter().any(|r| !r.allowed_single) && rel_specs.iter().any(|r| r.allowed_single);
+    let mut nested = BTreeMap::new();
     let mut group_clauses: BTreeMap<usize, Vec<String>> = BTreeMap::new();
     let mut group_meta: BTreeMap<usize, (Vec<&TableSchema>, Vec<DiscoveredUsingCol>)> =
         BTreeMap::new();
@@ -582,6 +613,8 @@ pub(super) fn emit_shared_using_pair_rules(
         };
         if admitted {
             group_clauses.entry(pair.group_idx).or_default().push(p_nt);
+        }
+        if admitted || wide_typing.is_some() {
             let entry = group_meta
                 .entry(pair.group_idx)
                 .or_insert_with(|| (Vec::new(), pair.cols.clone()));
@@ -597,16 +630,15 @@ pub(super) fn emit_shared_using_pair_rules(
         gb: usize,
         schemas: Vec<&'a TableSchema>,
         cols: Vec<&'a DiscoveredUsingCol>,
-        branches: Vec<(String, [usize; 3])>,
+        branches: Vec<(String, [usize; 3], bool, bool)>,
     }
+    let mut outer_chains = BTreeSet::new();
+    let mut inner_chains = BTreeSet::new();
     let mut chain_groups: BTreeMap<(usize, usize, usize), ChainGroupEntry<'_>> = BTreeMap::new();
     for idx_a in 0..pairs.len() {
         for idx_b in (idx_a + 1)..pairs.len() {
             let (pa, pb) = (&pairs[idx_a], &pairs[idx_b]);
-            if pa.group_idx == pb.group_idx
-                || !group_clauses.contains_key(&pa.group_idx)
-                || !group_clauses.contains_key(&pb.group_idx)
-            {
+            if pa.group_idx == pb.group_idx {
                 continue;
             }
             let Some((a, piv, b)) = shared_pivot_endpoints(pa, pb) else {
@@ -617,20 +649,26 @@ pub(super) fn emit_shared_using_pair_rules(
             {
                 continue;
             }
-            if require_unread
-                && !rel_specs[a].allowed_single
-                && !rel_specs[piv].allowed_single
-                && !rel_specs[b].allowed_single
-            {
-                continue;
-            }
             let g_pair = (
                 pa.group_idx.min(pb.group_idx),
                 pa.group_idx.max(pb.group_idx),
                 piv,
             );
-            if !chain_groups.contains_key(&g_pair) && chain_groups.len() >= MAX_USING_CHAINS {
+            let top = group_clauses.contains_key(&pa.group_idx)
+                && group_clauses.contains_key(&pb.group_idx)
+                && (!require_unread
+                    || [a, piv, b].into_iter().any(|i| rel_specs[i].allowed_single))
+                && (outer_chains.contains(&g_pair) || outer_chains.len() < MAX_USING_CHAINS);
+            let inner = wide_typing.is_some()
+                && (inner_chains.contains(&g_pair) || inner_chains.len() < MAX_USING_CHAINS);
+            if !top && !inner {
                 continue;
+            }
+            if top {
+                outer_chains.insert(g_pair);
+            }
+            if inner {
+                inner_chains.insert(g_pair);
             }
             let (ta, tpiv, tb) = (
                 &rel_specs[a].tbl_term_name,
@@ -660,11 +698,11 @@ pub(super) fn emit_shared_using_pair_rules(
                     entry.schemas.push(sc);
                 }
             }
-            entry.branches.push((branch, [a, piv, b]));
+            entry.branches.push((branch, [a, piv, b], top, inner));
         }
     }
-    for (_, entry) in chain_groups {
-        let c_idx = chain_prefixes.len();
+    for (c_idx, (_, entry)) in chain_groups.into_iter().enumerate() {
+        let top = entry.branches.iter().any(|entry| entry.2);
         let (cp, clause_nt) = (
             format!("uch{c_idx}_"),
             format!("join_uchain_{c_idx}_clause"),
@@ -673,7 +711,7 @@ pub(super) fn emit_shared_using_pair_rules(
             let branches: Vec<_> = entry
                 .branches
                 .iter()
-                .map(|(branch, _)| branch.as_str())
+                .map(|(branch, ..)| branch.as_str())
                 .collect();
             let _ = writeln!(out, "{clause_nt}: {}", branches.join(" | "));
         }
@@ -690,17 +728,28 @@ pub(super) fn emit_shared_using_pair_rules(
             false,
             &[],
             wide_typing,
-            |_, _, ending| {
+            top,
+            &mut nested,
+            |_, _, ending, budget| {
                 entry
                     .branches
                     .iter()
-                    .map(|(branch, indices)| {
+                    .filter(|(_, _, top, inner)| if budget.is_some() { *inner } else { *top })
+                    .map(|(branch, indices, _, _)| {
                         let mask = indices.iter().fold(0_u64, |mask, &i| mask | (1_u64 << i));
-                        format!("( {branch} ) {ending}::{mask:#x}")
+                        let arg = if budget.is_some() {
+                            format!("bit_or({mask:#x})")
+                        } else {
+                            format!("{mask:#x}")
+                        };
+                        format!("( {branch} ) {ending}::{arg}")
                     })
                     .collect()
             },
         );
+        if !top {
+            continue;
+        }
         handoffs_by_group
             .entry(entry.ga)
             .or_default()
@@ -739,7 +788,56 @@ pub(super) fn emit_shared_using_pair_rules(
             true,
             &[],
             wide_typing,
-            |out, f, ending| {
+            true,
+            &mut nested,
+            |out, f, ending, budget| {
+                if let Some(budget) = budget {
+                    use super::analytical::joins::{
+                        Chain, Prefix, RequiredAlias, ScopedDeclarations, Sources,
+                    };
+                    let bare = Sources {
+                        bare: true,
+                        other: None,
+                    };
+                    let depth = budget.prefix();
+                    let on = format!("wide_uk_all_post_{depth}nested_on");
+                    let chain = Chain {
+                        first: bare,
+                        later: bare,
+                        alias: RequiredAlias::None,
+                        constraint: &on,
+                        cross: false,
+                        max: 3,
+                    };
+                    let count = if shared.cols.len() == 1 {
+                        (rel_specs.len() - 1).min(3)
+                    } else {
+                        1
+                    };
+                    return (1..=count)
+                        .map(|n| {
+                            let rule = format!("{f}_{n}");
+                            let prefix = Prefix {
+                                first_unread: None,
+                                required: n,
+                                leading: n,
+                                constraint: u_sh,
+                            };
+                            chain.emit_scoped(
+                                out,
+                                &rule,
+                                rel_specs,
+                                prefix,
+                                Some(ending),
+                                ScopedDeclarations {
+                                    inherit_outer: true,
+                                    ..Default::default()
+                                },
+                            );
+                            format!("{rule}::_")
+                        })
+                        .collect();
+                }
                 shared_source.emit_with_ending(
                     out,
                     &format!("{f}_source"),
@@ -752,14 +850,21 @@ pub(super) fn emit_shared_using_pair_rules(
         );
         head_prefixes.push("uk_all_".to_string());
     }
-    for (g_idx, p_nts) in group_clauses {
-        let (schemas_g, cols_g) = &group_meta[&g_idx];
+    for (g_idx, (schemas_g, cols_g)) in &group_meta {
+        let p_nts = group_clauses.get(g_idx);
+        let top = p_nts.is_some();
         let (up, g_nt) = (format!("uk{g_idx}_"), format!("join_using_k{g_idx}_clause"));
         if wide_typing.is_none() {
-            let _ = writeln!(out, "{g_nt}: {}", p_nts.join(" | "));
+            let _ = writeln!(
+                out,
+                "{g_nt}: {}",
+                p_nts
+                    .expect("legacy groups have source clauses")
+                    .join(" | ")
+            );
         }
         let col_refs: Vec<&DiscoveredUsingCol> = cols_g.iter().collect();
-        let handoffs = handoffs_by_group.remove(&g_idx).unwrap_or_default();
+        let handoffs = handoffs_by_group.remove(g_idx).unwrap_or_default();
         emit_lazy_using_scope(
             out,
             &up,
@@ -773,26 +878,46 @@ pub(super) fn emit_shared_using_pair_rules(
             true,
             &handoffs,
             wide_typing,
-            |out, f, ending| {
+            top,
+            &mut nested,
+            |out, f, ending, budget| {
                 let mut branches = Vec::new();
-                for pair in pairs.iter().filter(|pair| pair.group_idx == g_idx) {
+                let (before, after) = match budget {
+                    Some(budget) => (
+                        format!("wide_{}nested_on", budget.prefix()),
+                        format!("wide_{up}post_{}nested_on", budget.prefix()),
+                    ),
+                    None => ("wide_on".to_string(), format!("{up}post_on")),
+                };
+                let arg = if budget.is_some() { "_" } else { "0" };
+                for pair in pairs.iter().filter(|pair| pair.group_idx == *g_idx) {
                     let name = format!("{f}_{}_{}", pair.i, pair.j);
                     let scope = PairScope {
-                        aliases: analytical_aliases,
-                        need_unread: require_unread
+                        aliases: budget.is_none() && analytical_aliases,
+                        need_unread: budget.is_none()
+                            && require_unread
                             && !rel_specs[pair.i].allowed_single
                             && !rel_specs[pair.j].allowed_single,
-                        before_on: "wide_on",
-                        after_on: &format!("{up}post_on"),
+                        before_on: &before,
+                        after_on: &after,
                     };
                     if emit_scoped_pair_sources(out, &name, pair, rel_specs, scope, ending) {
-                        branches.push(format!("{name}::0"));
+                        branches.push(format!("{name}::{arg}"));
                     }
                 }
                 branches
             },
         );
-        head_prefixes.push(up);
+        if top {
+            head_prefixes.push(up);
+        }
+    }
+    for (name, arms) in nested {
+        let _ = writeln!(
+            out,
+            "{name}::_: ( {} ) %if le(_, 0xffffffffffffffff)",
+            arms.join(" | ")
+        );
     }
     let mut from_prefixes = head_prefixes.clone();
     from_prefixes.extend(chain_prefixes);
