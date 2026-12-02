@@ -108,7 +108,7 @@ impl FitEvidence {
                         }
                         super::selectors(&mut selectors, row.fold, row.role).push(row.row);
                     }
-                    if let Some(reason) = self.payload_guard_omission(local, &selectors) {
+                    if let Some(reason) = self.payload_guard_omission(wire, &selectors)? {
                         unavailable.entry(id).or_insert(reason);
                     }
                     if let Some(reason) = super::insufficient(&selectors, mode) {
