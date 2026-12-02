@@ -27,7 +27,13 @@ pub(super) struct Trial {
     pub(super) case: usize,
     operator: [Span; 1],
     tool: [Span; 1],
-    terminals: std::collections::BTreeMap<Mode, Vec<Span>>,
+    terminals: std::collections::BTreeMap<Mode, TerminalTrial>,
+}
+
+#[derive(Serialize)]
+struct TerminalTrial {
+    before_payload: Vec<Span>,
+    payload_and_seal: Vec<Span>,
 }
 
 /// Run the live token-stepped relay. Only model-owned IDs come from the registration.
@@ -38,7 +44,7 @@ fn terminal_spans(
     protocol: BankProtocol,
     tokenizer: &HfPlainBpeEncoder,
     vocab: usize,
-) -> Result<Vec<Span>> {
+) -> Result<TerminalTrial> {
     let style = match protocol {
         BankProtocol::QwenPreThinkWithPlan => QwenTurnWireStyle::PreThinkWithPlan,
         BankProtocol::QwenPostThinkDirect => QwenTurnWireStyle::PostThinkDirect,
@@ -54,7 +60,8 @@ fn terminal_spans(
         BankResolutionPolicy::AllRequestedMounted,
         &grammar,
         None,
-        portia_sql_types::lexer::sql_has_unclosed_quote,
+        // Result and Abstain use the relay's native JSON/prose literal scanner.
+        |_| unreachable!("a terminal-only relay cannot scan SQL literals"),
     );
     let mut spans: Vec<Span> = Vec::new();
     let mut consume = |bank, ids: &[u32]| {
@@ -124,7 +131,10 @@ fn terminal_spans(
             }
         };
     }
-    Ok(spans)
+    let entry = spans.iter().position(|span| span.bank == CartridgeBank::ModePayload(mode))
+        .context("terminal replay has no physical payload entry")?;
+    let payload_and_seal = spans.split_off(entry);
+    Ok(TerminalTrial { before_payload: spans, payload_and_seal })
 }
 
 pub(super) fn trials(

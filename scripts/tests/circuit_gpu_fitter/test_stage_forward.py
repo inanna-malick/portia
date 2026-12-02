@@ -82,7 +82,8 @@ class ShutterAnchorTests(unittest.TestCase):
         case = {"slot": "r", "bank": "OrientTrunk", "prime_open": [span("Base", 10)],
                 "prime_clear": [span("Base", 0)], "latch": [1], "clear": [2], "read": [3, 4]}
         trial = {"case": 0, "operator": [span("Prefill:User", 14, 2)], "tool": [span("Prefill:ToolObs", 6)],
-                 "terminals": {"Result": [span("OrientTrunk", 2), span("ModePayload:Result", 30), span("Base", 15)]}}
+                 "terminals": {"Result": {"before_payload": [span("OrientTrunk", 2)],
+                                          "payload_and_seal": [span("ModePayload:Result", 30), span("Base", 15)]}}}
         float_model, bf16_model = Model(torch.float32), Model(torch.bfloat16)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -102,7 +103,7 @@ class ShutterAnchorTests(unittest.TestCase):
         for arm, value, peak, sibling in (
                 (raw["first_tokens"]["operator"], -4., 4., 10.), (raw["operator"], -6., 6., 9.),
                 (raw["tool"], 16., 16., 9.), (raw["terminals"]["Result"], -3., 18., 9.)):
-            self.assertEqual(arm, {"state": {"before": [10.], "after": [value], "siblings_before": [[9.]],
+            self.assertEqual(arm, {"state": {"before": [12. if arm is raw["terminals"]["Result"] else 10.], "after": [value], "siblings_before": [[9.]],
                                               "siblings_after": [[sibling]]},
                                    "muted_logits": [peak, 2 * peak], "read_effect": [value + 7, -2 * (value + 7)]})
         self.assertEqual(raw["first_tokens"]["tool"], raw["tool"])

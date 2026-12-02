@@ -116,12 +116,12 @@ class StockReplay:
 
     def anchor(self, case, trial, slot, state_run):
         result = {"case": trial["case"], "first_tokens": {}, "terminals": {}}
-        arms = [(result, key, trial[key]) for key in ("operator", "tool")]
+        arms = [(result, key, [], trial[key]) for key in ("operator", "tool")]
         arms.extend(
-            (result["terminals"], mode, spans)
-            for mode, spans in trial["terminals"].items()
+            (result["terminals"], mode, terminal["before_payload"], terminal["payload_and_seal"])
+            for mode, terminal in trial["terminals"].items()
         )
-        for destination, key, spans in arms:
+        for destination, key, prefix, spans in arms:
             if not spans or any(not span["tokens"] for span in spans):
                 raise ValueError("empty turn anchor span")
             if destination is result:
@@ -135,6 +135,8 @@ class StockReplay:
                 cuts = [[(span["bank"], span["tokens"]) for span in spans]]
 
             cache = self.prime(case["prime_open"])
+            for span in prefix:
+                cache = self.step(span["bank"], span["tokens"], cache).cache
             muted = None
             if state_run:
                 before, siblings_before = self.states(cache, slot)

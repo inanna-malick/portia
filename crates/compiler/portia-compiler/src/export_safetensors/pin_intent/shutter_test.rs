@@ -339,7 +339,7 @@ pub(in crate::export_safetensors) fn physical(
             let timeline: serde_json::Value =
                 serde_json::from_reader(std::fs::File::open(args[3])?)?;
             let terminals = &timeline["turn_anchors"][0]["terminals"];
-            let abstain = terminals["Abstain"].as_array().unwrap();
+            let abstain = terminals["Abstain"]["payload_and_seal"].as_array().unwrap();
             assert_eq!(
                 abstain[abstain.len() - 2],
                 json!({"bank":terminal, "tokens":[54,69,54,60,54,71]})
@@ -348,7 +348,7 @@ pub(in crate::export_safetensors) fn physical(
                 abstain.last().unwrap(),
                 &json!({"bank":"Base","tokens":[72,57,54]})
             );
-            let result_spans = terminals["Result"].as_array().unwrap();
+            let result_spans = terminals["Result"]["payload_and_seal"].as_array().unwrap();
             assert_eq!(
                 result_spans[result_spans.len() - 2],
                 json!({"bank":result, "tokens":[68,70,54,61,54,62,60,54]})
