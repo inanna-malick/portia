@@ -500,6 +500,7 @@ fn result_fork_uses_the_first_divergent_native_token_and_its_byte_interval() {
 
 #[test]
 fn bounded_placement_follows_scoped_twin_readers_and_bank_specific_motors() {
+    use portia_compiler::cartridge_compile::gpu_fit::PayloadCorrectionDuty;
     use portia_compiler::ir::OrganRole;
     let post = test_plan(Some("Qwen/Qwen3.5-0.8B"), 8, Some(3), 7, None).unwrap();
     let base = test_plan(Some("Qwen/Qwen3.5-0.8B-Base"), 8, Some(3), 7, None).unwrap();
@@ -507,6 +508,21 @@ fn bounded_placement_follows_scoped_twin_readers_and_bank_specific_motors() {
         let routing = plan.lowered().bank_routing.as_ref().unwrap();
         assert_eq!(routing.steered_banks.contains(&CartridgeBank::ThinkingStance), post_think);
         let measured=plan.native_measurement_duties();
+        for mode in Mode::ALL {
+            let payload = portia_core::MountPolicy::DynamicBank(CartridgeBank::ModePayload(mode));
+            let repetition = SqlMeasurementDuty::ProseRepeatHeadwind { mode };
+            let leaves: Vec<_> = measured.iter().filter(|leaf| leaf.duty.as_ref() == Some(&repetition)).collect();
+            if matches!(mode, Mode::Ask | Mode::Abstain | Mode::Result) {
+                assert_eq!(leaves.len(), 1);
+                assert_eq!(leaves[0].mount, payload);
+            } else {
+                assert!(leaves.is_empty());
+            }
+            let plan_close = PayloadCorrectionDuty::PlanClose(mode);
+            let leaf = measured.iter().find(|leaf| leaf.name == plan_close.leaf_name());
+            assert_eq!(leaf.map(|leaf| leaf.mount), (!post_think).then_some(
+                portia_core::MountPolicy::DynamicBank(CartridgeBank::ModePlan(mode))));
+        }
         for (habit,name) in portia_core::domain::epistemic::CognitiveHabit::PRECOMMITMENT {
             assert_eq!(measured.iter().filter(|d|d.name==name && d.mount==portia_core::MountPolicy::DynamicBank(CartridgeBank::ThinkingStance)
                 && d.duty==Some(SqlMeasurementDuty::PrecommitmentHabit{habit})).count(),usize::from(post_think));
