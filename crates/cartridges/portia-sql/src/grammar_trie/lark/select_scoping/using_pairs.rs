@@ -465,7 +465,7 @@ fn emit_post_exprs(out: &mut String, p: &str, post: &ScopedColumnTyping, compact
     for budget in SubqueryBudget::ALL {
         let depth = budget.prefix();
         let name = format!("{p}{depth}nested_");
-        super::nested::emit_wide_endings(out, &name, &p, budget);
+        super::nested::emit_wide_endings(out, &name, p, budget);
         let _ = writeln!(
             out,
             "wide_{name}on::_: K_ON {p}sc_{}::_ %if le(_, 0xffffffffffffffff)",
