@@ -4,7 +4,9 @@ use crate::nursery_cmd::scenario_tree::node_runner;
 use lark_bpe_proptest::TokenizerHarness;
 use portia_core::QwenTurnWireStyle;
 use portia_core::relay::BankResolutionPolicy;
-use portia_nursery::procedural_sql::{InteractionChannel, write_node_pre_state_sqlite_file};
+use portia_nursery::procedural_sql::{
+    AbstainTrapKind, InteractionChannel, write_node_pre_state_sqlite_file,
+};
 
 #[test]
 fn repetition_requires_three_consecutive_exact_complete_lines() {
@@ -189,6 +191,127 @@ fn measured_terminal_prose_separates_verified_clarification_from_unsupported_rep
         if let Some(c) = got {
             assert_eq!(c.subspan, ProseSpan::Plan);
             assert_eq!(c.reference_payload, Some(format!(" {}", grounded.trim())));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn shortened_result_and_abstain_require_the_correct_local_sql_witness() -> Result<()> {
+    let (units, _, _) = build_procedural_work_units(
+        InteractionChannel::HumanColleague,
+        None,
+        4,
+        317,
+        None,
+        None,
+        1,
+        false,
+    )?;
+    for mode in [Mode::Result, Mode::Abstain] {
+        let (unit, node) = units
+            .iter()
+            .find_map(|u| {
+                u.tree
+                    .nodes
+                    .iter()
+                    .find(|n| {
+                        let suitable = matches!(
+                            (&n.oracle, mode),
+                            (NodeOracleSpec::ReadQuery { .. }, Mode::Result)
+                                | (
+                                    NodeOracleSpec::DiagnosticAbstain {
+                                        trap: AbstainTrapKind::MissingKeyZeroRows,
+                                        ..
+                                    },
+                                    Mode::Abstain
+                                )
+                        );
+                        suitable
+                            && n.parent_node_id().is_none()
+                            && n.reference_steps
+                                .first()
+                                .is_some_and(|s| s.mode == Mode::Probe)
+                            && n.reference_steps.last().is_some_and(|s| {
+                                s.mode == mode
+                                    && (mode == Mode::Abstain
+                                        || s.payload.starts_with("RETURN rows\n"))
+                            })
+                    })
+                    .map(|n| (u, n))
+            })
+            .with_context(|| format!("missing synthetic cold-start {mode:?} room"))?;
+        let reference_sql = match &node.oracle {
+            NodeOracleSpec::ReadQuery { reference_sql, .. } => reference_sql,
+            NodeOracleSpec::DiagnosticAbstain {
+                diagnostic_probe_sql,
+                ..
+            } => diagnostic_probe_sql,
+            _ => unreachable!(),
+        };
+        let reference = node.reference_steps.last().unwrap();
+        let summary = terminal_body(mode, &reference.payload)
+            .context("expected a terminal prose reference")?
+            .1;
+        let directory = tempfile::tempdir()?;
+        let before = directory.path().join("pre.sqlite");
+        write_node_pre_state_sqlite_file(&unit.tree.world, node, &before)?;
+        for matches_request in [false, true] {
+            let after = directory.path().join(format!("{matches_request}.sqlite"));
+            std::fs::copy(&before, &after)?;
+            let mut driver = LiveSqlSessionDriver::open(
+                portia_sql::DbTarget::SqliteFile(after),
+                portia_core::SessionWritePolicy::ConfirmWrites,
+            )?;
+            node_runner::warm_driver_for_node(&mut driver, node, &[])?;
+            let mut earlier = Vec::new();
+            for step in &node.reference_steps[..node.reference_steps.len() - 1] {
+                let sql = if step.mode == Mode::Read && !matches_request {
+                    format!(
+                        "SELECT * FROM ({}) AS candidates WHERE 1=0;",
+                        reference_sql.trim_end().trim_end_matches(';')
+                    )
+                } else {
+                    step.payload.clone()
+                };
+                let obs = driver.execute_turn(step.mode, &sql, |_| {
+                    Ok(portia_core::SessionInterruptReply::ApproveWrite)
+                });
+                ensure!(obs.ok, "synthetic historical step rejected: {sql}");
+                let wire = portia_sql::session::format_observation_wire_chunk(&obs)?.into_string();
+                earlier.push(EvidenceTurn::from_recorded(
+                    node_runner::observed_action(step.mode, &sql, &obs),
+                    &wire,
+                ));
+            }
+            let selector = if matches_request { "rows" } else { "empty" };
+            let repeated = [summary; 3].join("\n");
+            let body = if mode == Mode::Result {
+                format!("RETURN {selector}\nSummary: {repeated}")
+            } else {
+                repeated
+            };
+            let obs = driver.execute_turn(mode, &body, |_| {
+                Ok(portia_core::SessionInterruptReply::ApproveWrite)
+            });
+            ensure!(obs.ok, "generated live {mode:?} action was rejected");
+            let t = CompactNodeTranscriptTurn {
+                plan: ".".into(),
+                operator_reply: None,
+                action: node_runner::observed_action(mode, &body, &obs),
+                observation: portia_sql::session::format_observation_wire_chunk(&obs)?
+                    .into_string(),
+            };
+            let teacher = Teacher {
+                tree: &unit.tree,
+                node,
+                driver: &driver,
+                pre_sqlite: &before,
+                inherited: &[],
+                earlier: &earlier,
+            };
+            assert_eq!(teacher.settles(&t, summary)?, matches_request);
+            assert!(!teacher.settles(&t, "A further check will be needed.")?);
         }
     }
     Ok(())
