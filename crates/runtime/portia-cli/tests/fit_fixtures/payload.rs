@@ -185,6 +185,20 @@ fn two_live_stock_read_forks_fit_and_reload_the_warranted_payload_receiver() -> 
     command(harvest)?;
     let source = portia_sql::recipes::read_sql_capture(&capture)?;
     let physical = &source.fit_evidence.physical_histories;
+    let installed = source
+        .fit_evidence
+        .installed_substrate_sha256
+        .as_ref()
+        .context("missing physical substrate in capture")?;
+    ensure!(
+        physical.acquisition
+            == Some(
+                portia_compiler::cartridge_compile::gpu_fit::AcquisitionMount::stock(
+                    installed.clone()
+                )?
+            ),
+        "normal stock capture failed to authenticate its installed checkpoint"
+    );
     let duty = PayloadCorrectionDuty::Read;
     let name = duty.leaf_name();
     ensure!(physical.rollout_reports.keys().eq(reports.keys()));
@@ -286,7 +300,10 @@ fn two_live_stock_read_forks_fit_and_reload_the_warranted_payload_receiver() -> 
         .bank_release
         .as_ref()
         .context("missing bank publication")?;
-    ensure!(release.resolve(duty.bank())? == duty.bank());
+    ensure!(
+        release.resolve(duty.bank())? == duty.bank()
+            && release.installed_substrate.sha256 == *installed
+    );
     let history_path = dir.join("guard-history.json");
     let fork_path = dir.join("guard-fork.json");
     fs::write(&history_path, serde_json::to_vec(history)?)?;
