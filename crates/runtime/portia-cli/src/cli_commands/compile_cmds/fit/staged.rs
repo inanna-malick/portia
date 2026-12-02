@@ -233,7 +233,10 @@ impl Run<'_> {
             dir,
             self.category,
             super::StageInputs {
-                replay: Some((archive, self.work)),
+                replay: Some(super::StageReplaySource {
+                    archive,
+                    directory: self.work,
+                }),
                 groups,
             },
             Some(self.installed),
@@ -494,7 +497,10 @@ pub(super) fn reproduce(
         output_dir,
         category,
         super::StageInputs {
-            replay: Some((&archive, directory)),
+            replay: Some(super::StageReplaySource {
+                archive: &archive,
+                directory,
+            }),
             groups: None,
         },
         Some(installed),

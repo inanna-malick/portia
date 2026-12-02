@@ -108,9 +108,15 @@ impl FitArgs {
     }
 }
 
+#[derive(Clone, Copy)]
+struct StageReplaySource<'a> {
+    archive: &'a StageEvidenceArchive,
+    directory: &'a Path,
+}
+
 #[derive(Default)]
 struct StageInputs<'a> {
-    replay: Option<(&'a StageEvidenceArchive, &'a Path)>,
+    replay: Option<StageReplaySource<'a>>,
     groups: Option<&'a BTreeSet<usize>>,
 }
 
@@ -128,8 +134,8 @@ fn prepare_for_stage(
         portia_compiler::cartridge_compile::category_v2::topic_fence::read_capture(path)?
     {
         let (plan, mut evidence) = raw.author(path)?;
-        if let Some((archive, _)) = replay {
-            evidence.stage_replay = Some(archive.clone());
+        if let Some(source) = replay {
+            evidence.stage_replay = Some(source.archive.clone());
         }
         return prepare_fit_at_with_knobs(
             &FitSource {
@@ -147,7 +153,7 @@ fn prepare_for_stage(
             dir,
             &BTreeSet::new(),
             groups,
-            replay.map(|(_, p)| p),
+            replay.map(|source| source.directory),
             knobs,
         );
     }
@@ -156,8 +162,8 @@ fn prepare_for_stage(
         let options = &spec.options;
         let scoped_gates = spec.validate_scoped_siblings(path)?;
         let mut evidence = options.fit_evidence.clone();
-        if let Some((archive, _)) = replay {
-            evidence.stage_replay = Some(archive.clone());
+        if let Some(source) = replay {
+            evidence.stage_replay = Some(source.archive.clone());
         }
         let native_leaves = options
             .slot_obligations
@@ -186,13 +192,13 @@ fn prepare_for_stage(
             dir,
             &native_leaves,
             groups,
-            replay.map(|(_, p)| p),
+            replay.map(|source| source.directory),
             knobs,
         );
     }
     let mut spec = portia_sql::recipes::read_sql_fit_capture(path, installed)?;
-    if let Some((archive, _)) = replay {
-        spec.fit_evidence.stage_replay = Some(archive.clone());
+    if let Some(source) = replay {
+        spec.fit_evidence.stage_replay = Some(source.archive.clone());
     }
     let raw = spec
         .lowered_circuit_plan
@@ -228,7 +234,7 @@ fn prepare_for_stage(
         dir,
         &native_leaves,
         groups,
-        replay.map(|(_, p)| p),
+        replay.map(|source| source.directory),
         knobs,
     )
 }
