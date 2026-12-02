@@ -32,6 +32,7 @@ fn emit_args(
     projection: bool,
 ) {
     let strict = typing.dialect == SqlDialectKind::Postgres;
+    let physical_sqlite = max_depth == 2 && typing.dialect == SqlDialectKind::Sqlite;
     let text_leaf = if typing.text_col_ref_rhs.is_some() {
         format!("STRING_LITERAL | {scope}text_col_ref")
     } else {
@@ -153,8 +154,7 @@ fn emit_args(
         // At a punctuation boundary the tokenizer speculates through several operators and
         // opening parentheses. A complete numeric lexeme keeps those prefixes in the lexer.
         // It takes the same typed continuation as the ordinary numeric atom.
-        let physical_numbers =
-            max_depth == 2 && depth > 0 && typing.dialect == SqlDialectKind::Sqlite;
+        let physical_numbers = physical_sqlite && depth > 0;
         let arithmetic_tail = if physical_numbers {
             format!("( arg_arith_op {arg}atom | PHYSICAL_ARITH_NUMBER )*")
         } else {
@@ -170,7 +170,14 @@ fn emit_args(
                 r#" | PHYSICAL_PAREN_NUMBER {value_tail} ")""#
             );
         }
-        let _ = writeln!(out, "{arg}value: K_NOT? ADD_OP? {arg}atom {value_tail}\n{arg}and: {arg}predicate ( K_AND {arg}predicate ){{0,3}}");
+        // Share the NOT/sign transition across speculative FROM frames. The
+        // explicit optional keeps the unsigned operand visible during prefix factoring.
+        let value_prefix = if physical_sqlite {
+            "physical_unary_prefix?"
+        } else {
+            "K_NOT? ADD_OP?"
+        };
+        let _ = writeln!(out, "{arg}value: {value_prefix} {arg}atom {value_tail}\n{arg}and: {arg}predicate ( K_AND {arg}predicate ){{0,3}}");
         let _ = writeln!(out, "{arg}predicate: K_NOT? {arg}arith {arg}cmp_tail?\n{arg}cmp_tail: {comparison} | IS_PRED | BETWEEN_OP {arg}arith K_AND {arg}arith | LIKE_OP {arg}arith ( K_ESCAPE {arg}arith )? | IN_OP ( {scalar} | {arg}value ( \",\" {arg}value )* ) \")\"\n{arg}arith: ADD_OP? {arg}atom {arithmetic_tail}\n{arg}atom: {atoms} | {parenthesized} | {arg}value_case");
         if projection && (max_depth == 1 || depth == max_depth) {
             let _ = writeln!(out, "{arg}projection: K_NOT? ADD_OP? ( {nonliteral} | \"(\" {arg}projection \")\" | {arg}value_case ) {value_tail}");
