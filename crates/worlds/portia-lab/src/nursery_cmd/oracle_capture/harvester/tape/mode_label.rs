@@ -22,6 +22,14 @@ pub(super) struct ModeLabelGrammar {
     grammar_sha256: String,
 }
 
+impl super::DecisionTape {
+    pub(in crate::nursery_cmd::oracle_capture::harvester) fn singleton_mode(&self, mode: Mode) -> bool {
+        self.mode_label_grammar.as_ref().is_some_and(|g| {
+            g.allowed_modes.as_slice() == [WireModeLabel(mode)]
+        })
+    }
+}
+
 impl ModeLabelGrammar {
     pub(super) fn measure<'a>(
         legal: &LegalModeSet,
@@ -122,6 +130,16 @@ impl ModeLabelGrammar {
             prefix_tokens_sha256,
             grammar_sha256: format!("{:x}", Sha256::digest(receipt)),
         })
+    }
+
+    pub(super) fn verify_observed(&self, choice:&portia_runtime::CalibrationModeChoice, tokenizer:&TokenizerHarness)->Result<()> {
+        ensure!(choice.legal.0.len()>=2 && choice.legal.0.iter().copied().map(WireModeLabel).eq(self.allowed_modes.iter().copied())
+            && choice.legal.0.contains(&choice.mode) && !choice.token_ids.is_empty(),
+            "completed routing label was not sampled under its actual competing modes");
+        let text=tokenizer.tok_env().tok_trie().decode(&choice.token_ids);
+        let label=format!(" {}]",choice.mode.as_str());
+        ensure!(text==label.as_bytes() || text==format!("{label}\n").as_bytes(),"sampled routing BPE does not complete the recorded mode");
+        Ok(())
     }
 
     pub(super) fn verify<'a>(

@@ -11,7 +11,7 @@ mod types;
 pub use plan::plan_ended_complete_sentence;
 pub use prefix_cache::{CalibrationPrefixSlotCache, MAX_CALIBRATION_PREFIX_SLOTS};
 pub use types::{
-    CalibrationTurnTokens, classify_payload_capture_boundaries,
+    CalibrationTurnTokens, CalibrationModeChoice, classify_payload_capture_boundaries,
     validate_alternating_chatml_roles, validate_calibration_history, CalibrationHistoryEntry,
     CalibrationPlanMode, CalibrationThinkingTrace, CalibrationThoughtEmission, RejectedThinkingObservation, CalibrationTurnCapture, CaptureBoundary, CapturedPayloadBoundaryRow,
     CapturedPlanStepRow, ForcedPayloadSpec, RouterBackgroundStep,
@@ -260,6 +260,8 @@ pub fn drive_calibration_turn_with_prefix_cache<W: WorkerTransport + ?Sized>(
         plan_token_start,
         router_top_token_ids,
         post_think: None,
+        completed_choice:None,
+        thinking_entry_layers: Default::default(),
         oracle_mode,
         generated_plan_line,
         router_decision_layers,
@@ -292,8 +294,10 @@ fn drive_post_think_calibration_turn_after_history<W: WorkerTransport + ?Sized>(
     let requested_bank = CartridgeBank::ThinkingStance;
     let resolved_bank = policy.resolve(requested_bank);
     let mut unconsumed_sample = None;
-    let result = step_post_think_untraced_thinking(
+    let mut thinking_entry_layers = Default::default();
+    let result = step_post_think_body(
         worker, resolved_bank, plan_mode, &mut span0_tids, &mut model_emission, &mut unconsumed_sample,
+        capture, &mut thinking_entry_layers,
     );
     let generated_plan_line = match result {
         Ok(body) => body,
@@ -327,6 +331,11 @@ fn drive_post_think_calibration_turn_after_history<W: WorkerTransport + ?Sized>(
     let router_decision_layers = mode_open_out.captured_layers;
     let router_top_token_ids = mode_open_out.top_token_ids;
     let mut span1_tids = recorded_prefill_ids(mode_open_out.token_ids)?;
+
+    let completed_choice = match &mode_header.competing_modes {
+        Some(legal) if legal.0.len()>=2 => measure_post_choice(worker,legal,orient_res,turn_index)?,
+        _ => None,
+    };
 
     // 4. Consume `<space><MODE>]` INCLUDING closing `]` (`tid = 60`) under `OrientTrunk` WITH `capture`!
     let mut router_background = Vec::with_capacity(mode_header.tokens.len());
@@ -432,10 +441,12 @@ fn drive_post_think_calibration_turn_after_history<W: WorkerTransport + ?Sized>(
     );
 
     Ok(CalibrationTurnCapture {
+        completed_choice,
         wire_style: QwenTurnWireStyle::PostThinkDirect,
         history_spans,
         plan_token_start: None,
         router_top_token_ids,
+        thinking_entry_layers,
         post_think: Some(CalibrationThinkingTrace {
             text: spans[0].text.clone(),
             token_ids: spans[0].token_ids.clone(),
@@ -455,13 +466,50 @@ fn drive_post_think_calibration_turn_after_history<W: WorkerTransport + ?Sized>(
     })
 }
 
-fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
+fn measure_post_choice<W:WorkerTransport+?Sized>(
+    worker:&mut W, legal:&portia_core::LegalModeSet, bank:CartridgeBank, turn:usize,
+) -> Result<Option<CalibrationModeChoice>> {
+    let owner=worker.active_kv_slot_id().to_owned();
+    let fork=format!("{owner}.portia-calibration.mode.{turn}");
+    if !worker.clone_kv_slot(&owner,&fork)? { return Ok(None); }
+    worker.select_kv_slot(&fork);
+    let measured=(||{
+        let mut grammar=Some(portia_core::relay::RelayMachine::mode_label_grammar(legal));
+        let Some(GrammarCartridgeSpec::LiteralSet(literals))=&grammar else {return Ok(None)};
+        let labels=literals.as_slice().to_owned();
+        let bound=labels.iter().map(String::len).max().unwrap_or(0);
+        let mut text=String::new();
+        let mut token_ids=Vec::new();
+        for _ in 0..bound {
+            let sample=worker.sample_token(bank,PenOwner::RouterPen,RelayPhase::ModeLabel,None,grammar.take(),None)?;
+            if sample.token_piece.is_empty(){return Ok(None);}
+            text.push_str(&sample.token_piece);
+            if !labels.iter().any(|label|label.starts_with(&text)){return Ok(None);}
+            let ack=worker.consume_token(bank,PenOwner::RouterPen,sample.token_id,&CaptureRequest::none())?;
+            verify_consumed_id(sample.token_id,&ack.token_ids)?;
+            token_ids.push(sample.token_id);
+            if labels.contains(&text) {
+                let mode=legal.0.iter().copied().find(|m| text.strip_suffix('\n').unwrap_or(&text)==format!(" {}]",m.as_str()));
+                return Ok(mode.map(|mode|CalibrationModeChoice{mode,legal:legal.clone(),token_ids}));
+            }
+        }
+        Ok(None)
+    })();
+    worker.select_kv_slot(&owner);
+    worker.drop_kv_slot(&fork)?;
+    measured
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_post_think_body<W: WorkerTransport + ?Sized>(
     worker: &mut W,
     thinking_bank: CartridgeBank,
     plan_mode: CalibrationPlanMode,
     span0_tids: &mut Vec<u32>,
     model_emission: &mut Option<CalibrationThoughtEmission>,
     unconsumed_sample: &mut Option<(u32, String)>,
+    capture: &CaptureRequest,
+    entry_layers: &mut portia_core::LayerMap<portia_core::CapturedLayerState>,
 ) -> Result<String> {
     let untraced = CaptureRequest::none();
     let thinking_tokens = QwenThinkingTokens::for_family(worker.provenance().protocol_family().as_ref());
@@ -506,7 +554,13 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
             Ok(acc)
         }
         CalibrationPlanMode::OnPolicy { decode_policy } => {
-            span0_tids.extend(prefill(worker, POST_THINK_TURN_OPEN_PREFILL)?);
+            let opening = worker.prefill(
+                thinking_bank, PenOwner::HarnessPen,
+                NormalizedWireChunk::from_user_prompt_envelope(POST_THINK_TURN_OPEN_PREFILL),
+                KvPrefillDisposition::AppendIntraTurnKv, capture,
+            )?;
+            span0_tids.extend(recorded_prefill_ids(opening.token_ids)?);
+            *entry_layers = opening.captured_layers;
             let emission_start = span0_tids.len();
             let max_plan_tokens = decode_policy.max_thinking_tokens;
             if max_plan_tokens == 0 {

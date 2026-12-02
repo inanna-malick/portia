@@ -4,7 +4,7 @@ use crate::discovery::DownstreamSwigluBlock;
 use crate::error::V2CompilerError;
 use crate::export_safetensors::compute_native_base_triplet_sha256;
 use crate::numerics::{dot_f64, l2_norm, normalize_unit_vec, silu_f64, StateMatrix};
-use crate::wire::HeadwindAudit;
+use crate::wire::{HeadwindAudit, HeadwindTarget};
 use crate::wire::WireNativeMlpReplaceSpecJson;
 pub use evidence::{HeadwindCapture, HeadwindEvidence, HeadwindWorldRow};
 use half::bf16;
@@ -89,14 +89,15 @@ pub(crate) fn conditional_solver_config(
     Ok(fitted)
 }
 
+/// Fit the signed failed-minus-passing twin contrast against independent background rows.
 pub(crate) fn fit_damping(
     native: &DownstreamSwigluBlock,
-    failed: &StateMatrix,
-    passed: &StateMatrix,
+    [failed, passed]: [&StateMatrix; 2],
     background: &StateMatrix,
     wrong_minus_right: &[f64],
     max_channels: usize,
     epsilon_bg: f64,
+    conditional_slot: (portia_core::MountPolicy, portia_core::PhysicalSlotIndex),
 ) -> Result<DampingFit, V2CompilerError> {
     if !(2..=8).contains(&max_channels) || !epsilon_bg.is_finite() || epsilon_bg < 0.0 {
         return Err(invalid(
@@ -223,7 +224,8 @@ pub(crate) fn fit_damping(
                 differential_push: push,
                 max_background_l2: 0.,
                 epsilon_bg,
-                native_projection: false,
+                target: HeadwindTarget::Conditional { mount: conditional_slot.0, slot_lo: conditional_slot.1 },
+                replay: None,
             },
         });
     }
@@ -262,7 +264,8 @@ pub(crate) fn fit_damping(
         twin_count: failed.nrows(),
         background_count: background.nrows(),
         differential_push: selected.iter().map(|c| c.push).sum(),
-        native_projection: true,
+        target: HeadwindTarget::NativeProjection,
+        replay: None,
         max_background_l2: drift.iter().map(|v| l2_norm(v)).fold(0., f64::max),
         epsilon_bg,
     };
@@ -277,46 +280,170 @@ pub(crate) fn verify_guard(
     audit: &mut HeadwindAudit,
     effect: impl Fn(&[f64]) -> Result<Vec<f64>, V2CompilerError>,
 ) -> Result<(), V2CompilerError> {
+    verify_guard_effects(capture, axis, audit, |x| effect(x).map(|v| [v]))
+}
+
+fn verify_guard_effects<const N: usize>(
+    capture: &HeadwindCapture,
+    axis: &[f64],
+    audit: &mut HeadwindAudit,
+    effects: impl Fn(&[f64]) -> Result<[Vec<f64>; N], V2CompilerError>,
+) -> Result<(), V2CompilerError> {
     let axis = normalize_unit_vec(axis).ok_or_else(|| invalid("invalid headwind readout axis"))?;
-    let deployed = |rows: &StateMatrix, i| -> Result<Vec<f64>, V2CompilerError> {
+    let deployed = |rows: &StateMatrix, i| -> Result<[Vec<f64>; N], V2CompilerError> {
         let x: Vec<_> = rows
             .row(i)
             .iter()
             .map(|v| bf16::from_f64(*v).to_f64())
             .collect();
-        let delta = effect(&x)?;
-        if delta.len() != axis.len() || !delta.iter().all(|v| v.is_finite()) {
+        let deltas = effects(&x)?;
+        if deltas.iter().any(|v| v.len() != axis.len() || !v.iter().all(|x| x.is_finite())) {
             return Err(invalid("invalid held-out damping effect"));
         }
-        Ok(delta)
+        Ok(deltas)
     };
     let mut worst = f64::INFINITY;
     for i in 0..capture.failed.nrows() {
-        let advantage = dot_f64(&axis, &deployed(&capture.passed, i)?)
-            - dot_f64(&axis, &deployed(&capture.failed, i)?);
-        if !advantage.is_finite() || advantage <= 0. {
-            return Err(invalid(
-                "no differential damping on a withheld headwind pair",
-            ));
+        let passed = deployed(&capture.passed, i)?;
+        let failed = deployed(&capture.failed, i)?;
+        for (passed, failed) in passed.iter().zip(&failed) {
+            let advantage = dot_f64(&axis, passed) - dot_f64(&axis, failed);
+            if !advantage.is_finite() || advantage <= 0. {
+                return Err(invalid("no differential damping on a withheld headwind pair"));
+            }
+            worst = worst.min(advantage);
         }
-        worst = worst.min(advantage);
     }
     let mut max_bg: f64 = 0.;
     for i in 0..capture.background.nrows() {
-        let drift = l2_norm(&deployed(&capture.background, i)?);
-        if !drift.is_finite() || drift > audit.epsilon_bg {
-            return Err(invalid(format!(
-                "held-out headwind background drift {drift} exceeds {}",
-                audit.epsilon_bg
-            )));
+        for effect in deployed(&capture.background, i)? {
+            let drift = l2_norm(&effect);
+            if !drift.is_finite() || drift > audit.epsilon_bg {
+                return Err(invalid(format!(
+                    "held-out headwind background drift {drift} exceeds {}", audit.epsilon_bg
+                )));
+            }
+            max_bg = max_bg.max(drift);
         }
-        max_bg = max_bg.max(drift);
     }
     audit.evidence_sha256 = capture.digest()?;
     audit.guard_twin_count = capture.failed.nrows();
     audit.guard_background_count = capture.background.nrows();
     audit.min_guard_differential_push = worst;
     audit.max_background_l2 = max_bg;
+    Ok(())
+}
+
+/// Check both this brake's own interval and the complete additive edit at its active bank.
+/// Each comparison uses the same paired held-out rows and independent background controls.
+pub(crate) fn verify_conditional_guard(
+    capture: &HeadwindCapture,
+    native: &DownstreamSwigluBlock,
+    axis: &[f64],
+    audit: &mut HeadwindAudit,
+    slots: std::ops::Range<usize>,
+    co_mounted: &[&crate::wire::WireSlotEntryJson],
+) -> Result<(), V2CompilerError> {
+    let mut matches = co_mounted
+        .iter()
+        .filter(|e| e.slot_lo == slots.start && e.slot_hi == slots.end);
+    let selected = matches
+        .next()
+        .ok_or_else(|| invalid("conditional headwind interval is absent"))?;
+    if matches.next().is_some() {
+        return Err(invalid("conditional headwind interval is ambiguous"));
+    }
+    verify_guard_effects(capture, axis, audit, |x| {
+        let row = super::actuation::MlpProjectionRow::from_native(native, x)?;
+        let own = row.delta([*selected])?;
+        let joint = if co_mounted.len() == 1 { own.clone() } else { row.delta(co_mounted.iter().copied())? };
+        Ok([own, joint])
+    })
+}
+
+/// Recompute both signed effects on the actual slot order and native down accumulator.
+pub(crate) fn verify_mounted_conditional(
+    capture: &HeadwindCapture,
+    native: &DownstreamSwigluBlock,
+    axis: &[f64],
+    audit: &mut HeadwindAudit,
+    manifest: &crate::wire::WireCartridgeManifestJson,
+) -> Result<(), V2CompilerError> {
+    use portia_core::{LayerIndex, MountPolicy, WireBankKey};
+    if capture.provenance.wrong_minus_right_sha256 != HeadwindWorldRow::digest(axis) {
+        return Err(invalid("conditional headwind replay changed its signed readout"));
+    }
+    let HeadwindTarget::Conditional { mount, slot_lo } = audit.target else {
+        return Err(invalid("expected a typed conditional brake"));
+    };
+    if audit.layer != native.layer_idx
+        || manifest.base_intermediate_size != native.intermediate_size
+        || manifest
+            .native_slot_replacements
+            .iter()
+            .any(|edit| edit.layer_index == audit.layer)
+    {
+        return Err(invalid(
+            "conditional guard requires the same installed native host MLP",
+        ));
+    }
+    let layer = LayerIndex::new(audit.layer);
+    let lo = slot_lo.get();
+    let hi = lo
+        .checked_add(2)
+        .ok_or_else(|| invalid("conditional headwind slot overflow"))?;
+    let permanent = manifest
+        .permanent_static
+        .get(&layer)
+        .map_or(&[][..], Vec::as_slice);
+    let selected = match mount {
+        MountPolicy::PermanentStatic => permanent,
+        MountPolicy::DynamicBank(bank) => manifest
+            .banks
+            .get(&WireBankKey(bank))
+            .and_then(|ls| ls.get(&layer))
+            .map_or(&[][..], Vec::as_slice),
+    };
+    if selected
+        .iter()
+        .filter(|e| e.slot_lo == lo && e.slot_hi == hi)
+        .count()
+        != 1
+    {
+        return Err(invalid(
+            "conditional headwind pair differs from its recorded mount",
+        ));
+    }
+    let mut worst = f64::INFINITY;
+    let mut collateral = 0.0_f64;
+    let mut measured = audit.clone();
+    let mut check = |bank_rows: &[crate::wire::WireSlotEntryJson]| -> Result<(), V2CompilerError> {
+        let mut rows: Vec<_> = permanent.iter().chain(bank_rows).collect();
+        rows.sort_by_key(|e| e.slot_lo);
+        if rows.windows(2).any(|e| e[0].slot_hi > e[1].slot_lo) {
+            return Err(invalid("physically co-mounted headwind rows overlap"));
+        }
+        verify_conditional_guard(capture, native, axis, &mut measured, lo..hi, &rows)?;
+        worst = worst.min(measured.min_guard_differential_push);
+        collateral = collateral.max(measured.max_background_l2);
+        Ok(())
+    };
+    match mount {
+        MountPolicy::DynamicBank(_) => check(selected)?,
+        MountPolicy::PermanentStatic => {
+            check(&[])?;
+            for rows in manifest
+                .banks
+                .values()
+                .filter_map(|layers| layers.get(&layer))
+            {
+                check(rows)?;
+            }
+        }
+    }
+    measured.min_guard_differential_push = worst;
+    measured.max_background_l2 = collateral;
+    *audit = measured;
     Ok(())
 }
 
@@ -462,7 +589,16 @@ mod tests {
         assert!(rcpt.bisimulation_holds());
         assert_eq!(rcpt.headwind_audits[0].max_background_l2, 0.);
         assert_eq!(out.allocated[0].rel_slot_lo, out.allocated[0].rel_slot_hi);
-        let busy = fit_damping(&native, &fail, &pass, &fail, &[1., 0., 0., 0.], 2, 0.01).unwrap();
+        let busy = fit_damping(
+            &native,
+            [&fail, &pass],
+            &fail,
+            &[1., 0., 0., 0.],
+            2,
+            0.01,
+            (portia_core::MountPolicy::PermanentStatic, portia_core::PhysicalSlotIndex::new(3)),
+        )
+        .unwrap();
         assert!(matches!(busy,DampingFit::Conditional{ counter_push, .. } if counter_push[0]<0.));
     }
     #[test]
@@ -520,12 +656,14 @@ mod tests {
             ..Default::default()
         };
         geom.downstream_mlps.insert(2, native);
+        let readout = basis(4, 1.);
+        let heldout = provenance(&fail, &pass, &bg, &readout)
+            .bind_rows(fail.clone(), pass.clone(), bg.clone())
+            .unwrap();
         captures.bind_headwind(
             crate::ir::TriggerHandle::Locus(failed),
             layer,
-            provenance(&fail, &pass, &bg, &basis(4, 1.))
-                .bind_rows(fail.clone(), pass.clone(), bg.clone())
-                .unwrap(),
+            heldout.clone(),
         );
         let out = compile_circuit(&program, &captures, &geom).unwrap();
         assert!(out.manifest.native_slot_replacements.is_empty());
@@ -541,8 +679,43 @@ mod tests {
             .as_ref()
             .unwrap()
             .headwind_audits[0];
-        assert!(!audit.native_projection);
+        assert!(matches!(audit.target, HeadwindTarget::Conditional { .. }));
         assert!(audit.max_background_l2 <= audit.epsilon_bg);
+        // An apparent slot write can disappear on rounding the widened native down projection.
+        let mut large_native = geom.downstream_mlps[&layer.get()].clone();
+        large_native.w_down_cols = mat(&[basis(4, 65_536.), basis(4, 65_536.)]);
+        let unobservable = verify_conditional_guard(
+            &heldout, &large_native, &readout, &mut audit.clone(),
+            entry.slot_lo..entry.slot_hi, &[entry],
+        ).unwrap_err();
+        assert!(unobservable.to_string().contains("no differential damping"));
+        let mut neighbor = entry.clone();
+        neighbor.slot_lo += 2;
+        neighbor.slot_hi += 2;
+        let mut dead = entry.clone();
+        dead.w_down.iter_mut().for_each(|row| row.fill(0.));
+        let check = |own: &crate::wire::WireSlotEntryJson, other: &crate::wire::WireSlotEntryJson| {
+            verify_conditional_guard(
+                &heldout, &geom.downstream_mlps[&layer.get()], &readout, &mut audit.clone(), own.slot_lo..own.slot_hi, &[own, other],
+            )
+        };
+        // A neighbor supplies a signed correction, but the declared brake is dead.
+        assert!(check(&dead, &neighbor).is_err());
+        // The declared brake works alone, but its co-mounted neighbor cancels it.
+        neighbor.w_down.iter_mut().flatten().for_each(|v| *v = -*v);
+        assert!(check(entry, &neighbor).is_err());
+        neighbor.w_down.iter_mut().for_each(|row| row.fill(0.));
+        check(entry, &neighbor).unwrap();
+        // The neighbor leaves both matched arms intact and leaks only on a protected world.
+        neighbor.w_gate[0].fill(0.);
+        neighbor.w_up[0].fill(0.);
+        neighbor.w_gate[0][2] = 1.;
+        neighbor.w_up[0][2] = 1.;
+        neighbor.w_down[3][0] = 1.;
+        assert!(check(entry, &neighbor)
+            .unwrap_err()
+            .to_string()
+            .contains("background drift"));
         // Drive the real staged frontend. The reader sees the released upstream stage.
         // Both microturns use the same commitment cursor, with observed precursor mounts.
         use crate::ir::{Circuit, TriggerHandle};

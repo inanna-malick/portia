@@ -82,6 +82,7 @@ impl StageInterferenceReport {
                 || (s.predecessor_groups == s.deployed_groups
                     && (s.predecessor_executable_sha256 != s.deployed_executable_sha256
                         || s.predecessor_history_sha256 != s.deployed_history_sha256
+                        || s.predecessor_inputs_sha256 != s.deployed_inputs_sha256
                         || s.max_bf16_input_delta != 0.))
             {
                 return Err(format!("invalid staged receiver proof at index {index}"));

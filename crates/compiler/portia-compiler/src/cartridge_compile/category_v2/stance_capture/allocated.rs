@@ -78,8 +78,8 @@ fn selected_obligations<D>(
                 && candidate.sites.len() == 1
                 && candidate.sites[0].layer == *layer
                 && group.host_mlp_layer == layer.get()
-                && group.mount_policy == MountPolicy::PermanentStatic,
-            "stance needs a named, unipolar, uninhibited permanent rotation on its declared layer"
+                && matches!(group.mount_policy, MountPolicy::PermanentStatic | MountPolicy::DynamicBank(portia_core::CartridgeBank::ThinkingStance)),
+            "stance needs a named, unipolar and uninhibited rotation on its registered layer and phase"
         );
         let stage = schedule
             .stages
@@ -101,14 +101,18 @@ fn selected_obligations<D>(
             .cloned()
             .context("missing exact named stance obligation")?;
         ensure!(matches.next().is_none() && ob.contrastive_stance.is_some() && ob.physical_capture.is_none()
-            && ob.layer_idx == layer.get() && ob.mount.as_ref().is_none_or(|m| m.policy() == group.mount_policy)
+            && ob.layer_idx == layer.get() && ob.mount.as_ref().map_or(MountPolicy::PermanentStatic, |m| m.policy()) == group.mount_policy
             && ob.explicit_native_slot_index.is_none(),
             "stance obligation {} is duplicated or disagrees with its allocated organ, layer or mount", ob.obligation_id);
+        // A routed SHW direction is computed from both pinned source domains at
+        // realization. An explicit author-supplied direction must still agree.
+        let fitted_direction = group.mount_policy == MountPolicy::DynamicBank(portia_core::CartridgeBank::ThinkingStance)
+            && matches!(ob.contrastive_stance, Some(super::StanceCaptureInput::CalibrationFiles(_)));
         ensure!(
-            !target_dir.is_empty()
-                && target_dir.iter().all(|v| v.is_finite())
-                && target_dir.iter().any(|&v| v != 0.),
-            "stance {} requires an explicit declared direction",
+            target_dir.is_empty() && fitted_direction
+                || target_dir.iter().all(|v| v.is_finite()) && target_dir.iter().any(|&v| v != 0.),
+
+            "stance {} requires a finite declared direction or a registered thought-entry fit",
             ob.obligation_id
         );
         ob.declared_target_dir.clone_from(target_dir);
@@ -149,12 +153,17 @@ pub(in super::super) fn realize_allocated_stances<D: crate::ir::lowered_plan::Pl
     capture: &mut BoundCapture,
     prepared: &PreparedFit,
     groups: &BTreeSet<usize>,
+    staged_axes: &std::collections::BTreeMap<String,Vec<f64>>,
 ) -> Result<NativeRealization> {
-    let CircuitPlacementKind::StaticHfSafetensors {
-        static_mode: StaticPlacementMode::WidenedMlp { widened_slots },
-    } = plan.placement
-    else {
-        bail!("contrastive stance requires static widened MLP placement")
+    let widened_slots = match plan.placement {
+        CircuitPlacementKind::StaticHfSafetensors {static_mode: StaticPlacementMode::WidenedMlp {widened_slots}} => widened_slots,
+        CircuitPlacementKind::DynamicRuntimeSpan => {
+            let routing = plan.bank_routing.as_ref().context("entry stance requires declared bank routing")?;
+            ensure!(routing.steered_banks.contains(&portia_core::CartridgeBank::ThinkingStance),
+                "entry stance is outside the authored bank policy");
+            prepared.widened_slots
+        }
+        _ => bail!("contrastive stance requires allocated widened MLP slots"),
     };
     ensure!(widened_slots == prepared.widened_slots && options.widened_slots.is_none_or(|w| w == widened_slots)
         && options.emit_sham_c1_out.is_none() && options.emit_label_permuted_out.is_none() && options.emit_slot_ablations_dir.is_none()
@@ -172,6 +181,11 @@ pub(in super::super) fn realize_allocated_stances<D: crate::ir::lowered_plan::Pl
         "allocated stance outside requested category stratum"
     );
     let guards = resolve_stance_obligations(input, options, Some(capture), &mut obligations)?;
+    for ob in &obligations {
+        if let Some(axis) = staged_axes.get(&ob.obligation_id) {
+            ensure!(axis == &ob.target_readout_vector, "stage direction differs from registered stance calibration");
+        }
+    }
     fold_obligation_inline_fit_vectors_into_sidecar_receipt(
         Some(&mut capture.receipt),
         &obligations,
@@ -231,9 +245,11 @@ pub(in super::super) fn realize_allocated_stances<D: crate::ir::lowered_plan::Pl
     for (id, record) in ids.into_iter().zip(compiled) {
         let group = &prepared.allocation.coalesced_groups[id];
         let entry = allocated_stance_entry(record.slot, group, prepared.base_intermediate_size)?;
-        manifest
-            .permanent_static
-            .entry(LayerIndex::new(group.host_mlp_layer))
+        let layers = match group.mount_policy {
+            MountPolicy::PermanentStatic => &mut manifest.permanent_static,
+            MountPolicy::DynamicBank(bank) => manifest.banks.entry(portia_core::WireBankKey(bank)).or_default(),
+        };
+        layers.entry(LayerIndex::new(group.host_mlp_layer))
             .or_default()
             .push(entry);
         let span = &prepared.allocation.allocated_wires[group.member_wire_indices[0]].span;
@@ -264,7 +280,8 @@ pub(in super::super) fn realize_allocated_stances<D: crate::ir::lowered_plan::Pl
         dev_neg_max_gate_bf16: dev_neg.map(|(g, _, _)| g),
         dev_neg_exact_zero_fraction: dev_neg.map(|(_, f, _)| f),
         manifest,
-        installed: false,
+        installed_sha256: None,
+        pending_headwinds: Vec::new(),
         source_sha256: prepared.request.source_sha256.clone(),
         realized_groups: groups.clone(),
     })

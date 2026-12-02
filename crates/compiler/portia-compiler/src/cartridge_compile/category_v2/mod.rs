@@ -109,7 +109,8 @@ fn emit_zero_widen_identity_bundle(
         native_replaced_slots: 0,
         annotations,
         source_sha256: String::new(),
-        installed: false,
+        installed_sha256: None,
+        pending_headwinds: Vec::new(),
         realized_groups: Default::default(),
         controls: vec![],
         bisimulation_holds: true,
@@ -375,15 +376,20 @@ fn resolve_stance_obligations(input_json: &Path, spec: &CategoryCompileOptions, 
     let mut scaffold_guard_outcomes = BTreeMap::new();
     for ob in obligations {
         if let Some(stance) = &ob.contrastive_stance {
-            anyhow::ensure!(ob.mount.as_ref().is_none_or(|m| m.policy() == MountPolicy::PermanentStatic),
-                "stance obligations require permanent static slots");
+            let entry_habit = match ob.mount.as_ref().map_or(MountPolicy::PermanentStatic, MountTarget::policy) {
+                MountPolicy::PermanentStatic => None,
+                MountPolicy::DynamicBank(portia_core::CartridgeBank::ThinkingStance) => {
+                    Some(stance_capture::precommitment::entry_habit(&ob.obligation_id)?)
+                }
+                _ => anyhow::bail!("contrastive stance is outside its declared phase"),
+            };
             anyhow::ensure!(ob.positive_activations.is_empty() && ob.target_readout_vector.is_empty()
                 && spec.target_readout_vector.is_empty() && spec.promote_unembed.is_none() && ob.promote_unembed.is_none()
                 && ob.suppress_unembed.is_none() && spec.suppress_unembed.is_none() && spec.sibling_pairs.is_empty(),
                 "ambiguous stance fit or readout source");
             let sidecar = capture.as_deref_mut().context("stance requires measured activation sidecar")?;
             let revision = spec.checkpoint_revision.as_deref().context("stance requires a checkpoint revision")?;
-            let (fit, stance_digest) = stance.resolve(input_json.parent().unwrap_or(Path::new(".")), &sidecar.matrices, revision, ob.layer_idx)?;
+            let (fit, stance_digest) = stance.resolve(input_json.parent().unwrap_or(Path::new(".")), &sidecar.matrices, revision, ob.layer_idx, entry_habit)?;
             use sha2::{Digest, Sha256};
             let mut hash = Sha256::new();
             hash.update(b"portia_stance_v1");
@@ -435,7 +441,9 @@ pub fn realize_native_category(
     anyhow::ensure!(installed_width.is_none_or(|width| width == candidate.manifest.base_intermediate_size), "native output width differs from installed checkpoint");
     use sha2::{Digest, Sha256};
     candidate.source_sha256 = format!("{:x}", Sha256::digest(raw.as_bytes()));
-    candidate.installed = installed.is_some() && !allow_synthetic;
+    if installed.is_some() && !allow_synthetic {
+        candidate.seal_installed()?;
+    }
     Ok(candidate)
 }
 
@@ -704,7 +712,8 @@ fn evaluate(input_json: &Path, raw: &str, spec: CategoryCompileOptions, plan: Pl
         native_replaced_slots: native_emitted,
         annotations,
         source_sha256: String::new(),
-        installed: false,
+        installed_sha256: None,
+        pending_headwinds: Vec::new(),
         realized_groups: Default::default(),
         controls: sham_control.into_iter().chain(ab_controls).chain(lp_out_opt).collect(),
         bisimulation_holds: bisim_ok,

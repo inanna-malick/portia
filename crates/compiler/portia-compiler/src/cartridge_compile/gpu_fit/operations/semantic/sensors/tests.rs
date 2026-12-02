@@ -168,6 +168,8 @@ fn scoped_sensor_target_roundtrips_mounted_archive_and_rejects_a_relabelled_duty
     )?;
     let sha = "ab".repeat(32);
     let archive = StageEvidenceArchive {
+        fit_batches: Vec::new(),
+        frozen_executable_sha256: None,
         plan_sha256: sha.clone(),
         checkpoint_config_sha256: sha.clone(),
         allocation_sha256: allocation.physical_sha256()?,

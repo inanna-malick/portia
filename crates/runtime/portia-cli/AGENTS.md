@@ -62,3 +62,5 @@ A routed numerical capture that targets a preinstalled recurrent host records it
 For an allocated phase-carrier preview, pass `--materialize-rail-preview-width N` with `compile --emit-rail-capture-request`. The plan names the baseline, a new checkpoint directory and the absolute producer slot. The Rust exporter installs the registered rows before issuing the stock comparison request. Omit the width to measure an existing checkpoint.
 
 The CPU regression `cargo test -p portia-cli --test semantic_publication stock_margin_` generates and reloads a two-layer Qwen3.5 checkpoint, measures its installed token-zero rail, and compares a two-slot margin receiver to independent held-out output logits. It checks rejection after changing a single guard sign and recomputing the archive digests.
+
+The staged fit driver records the ordered fitted group batches and their physical executable digests in `stage-evidence.json`. Archival compilation checks the original batch order before it certifies the combined program.

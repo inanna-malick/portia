@@ -88,6 +88,36 @@ mod tests {
     use portia_arch::wire::{PinIntentSlot, RailInitPolicy};
     use portia_core::CartridgeBank;
 
+    #[test]
+    fn independent_banked_headwinds_own_distinct_replayable_slot_pairs() {
+        use crate::ir::{Circuit, HostSpan};
+        use crate::wire::{WireCartridgeManifestJson, WireSlotEntryJson};
+        use portia_core::{MountPolicy, WireBankKey};
+        let bank = CartridgeBank::ThinkingStance;
+        let layer = LayerIndex::new(1);
+        let brake = || Locus::new().drives(Organ::DampHeadwind {
+            layer, passed_twin: Locus::new(), wrong_minus_right: vec![],
+            max_channels: 1, epsilon_bg: 0.02,
+        });
+        let program = Circuit::all([brake().named("cold"), brake().named("warm")])
+            .mounted_on(HostSpan::new(MountPolicy::DynamicBank(bank)));
+        assert!(allocate_neural_registers(&program, 3).is_err());
+        let allocation = allocate_neural_registers(&program, 4).unwrap();
+        let mut manifest = WireCartridgeManifestJson { base_intermediate_size: 8, widened_slots: 4, ..Default::default() };
+        let entries = manifest.banks.entry(WireBankKey(bank)).or_default().entry(layer).or_default();
+        for (i,group) in allocation.coalesced_groups.iter().enumerate() {
+            assert_eq!(group.rel_slot_lo..group.rel_slot_hi, i*2..i*2+2);
+            entries.push(WireSlotEntryJson { slot_lo:8+group.rel_slot_lo, slot_hi:8+group.rel_slot_hi, ..Default::default() });
+        }
+        for group in &allocation.coalesced_groups {
+            let selected = crate::lowering::project_stage_manifest(&manifest, &allocation, &[group.group_id].into()).unwrap().unwrap();
+            let actual = &selected.banks[&WireBankKey(bank)][&layer];
+            assert_eq!(actual.len(),1);
+            assert_eq!(actual[0].slot_lo,8+group.rel_slot_lo);
+        }
+        assert!(allocate_neural_registers(&Circuit::all([brake(),brake()]), 4).is_err());
+    }
+
     fn matrix(value: f64) -> StateMatrix {
         StateMatrix::from_rows("native fixture", &[vec![value, -value]]).unwrap()
     }
@@ -353,6 +383,8 @@ mod tests {
         )
         .unwrap();
         let mut archive = StageEvidenceArchive {
+            fit_batches: Vec::new(),
+            frozen_executable_sha256: None,
             retained_groups: None,
             plan_sha256: "a".repeat(64),
             checkpoint_config_sha256: "b".repeat(64),

@@ -4,7 +4,7 @@ use super::{harvest_single_procedural_node, world_fold, ProceduralHarvestWorkUni
 use anyhow::{ensure, Context, Result};
 use portia_compiler::{
     cartridge_compile::category_v2::stance_capture::{StanceCollector, StanceProbeConfig},
-    discovery::{epistemic::stance::StanceDomain, sibling_cov::SiblingObservationSplit},
+    discovery::{epistemic::stance::{StanceDomain, StanceCursor, StanceSample}, sibling_cov::SiblingObservationSplit},
 };
 use portia_core::{domain::epistemic::BoundaryGrade, CapturedLayerState};
 use std::{collections::BTreeSet, path::Path};
@@ -88,15 +88,25 @@ pub(in crate::nursery_cmd::oracle_capture) fn collect(
             result?;
             let mut rows = replay.evidence.decisions.iter().filter_map(|decision| {
                 let (actual, grade) = decision.stance_trial(habit)?;
-                (actual == cursor).then_some((decision.router_row, grade))
+                (actual == cursor).then_some((decision, grade))
             });
-            let Some((row, grade)) = rows.next() else {
-                return Ok((BoundaryGrade::Inapplicable, CapturedLayerState::default()));
+            let Some((decision, grade)) = rows.next() else {
+                return Ok((BoundaryGrade::Inapplicable, StanceSample::from(CapturedLayerState::default())));
             };
             ensure!(
                 rows.next().is_none(),
                 "ambiguous replayed SQL stance cursor"
             );
+            if setup.wire_style.is_post_think() {
+                let close = setup.plan.stance.as_ref().and_then(|s| s.thinking_close).context("Post stance has no registered close token")?;
+                let site = replay.evidence.tape.thought_entry(decision, close)?
+                    .context("precommitment stance replay lacks a sampled thought")?;
+                let cursor = StanceCursor::thinking_entry(site.prefix(&replay.evidence.tape, 0)?)?;
+                let state = decision.thinking_entry_layers.get(&portia_core::LayerIndex::new(setup.resolved_layer))
+                    .context("missing measured pre-first-token thinking layer")?.clone();
+                return Ok((grade, StanceSample { state, cursor, source_family:None, control:None, physical_pack:Some(serde_json::to_value(unit.fold.pack)?.as_str().context("missing SQL pack")?.into()) }));
+            }
+            let row = decision.router_row;
             ensure!(
                 row < replay.pre_rows.len() && row < replay.res_rows.len(),
                 "missing SQL stance capture row {row}"
@@ -106,7 +116,7 @@ pub(in crate::nursery_cmd::oracle_capture) fn collect(
                 CapturedLayerState {
                     pre_mlp: replay.pre_rows.row(row)?.to_vec(),
                     residual: Some(replay.res_rows.row(row)?.to_vec()),
-                },
+                }.into(),
             ))
         })?;
         if retained {

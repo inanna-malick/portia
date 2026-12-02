@@ -7,7 +7,7 @@ use crate::ir::{CaptureStageSpec, Circuit, Organ};
 use crate::lowering::tables::CaptureRegistry;
 use crate::wire::WireCartridgeManifestJson;
 use portia_core::{LayerIndex, MountPolicy, WireBankKey};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Both tensors and replay observations are hydrated from the bound immutable capture sidecars.
 pub struct CapturedStageInputs<'a> {
@@ -27,7 +27,7 @@ pub fn project_stage_manifest(
     allocation: &RegisterAllocationPlan,
     groups: &BTreeSet<usize>,
 ) -> Result<Option<WireCartridgeManifestJson>, V2CompilerError> {
-    project_registered_groups(manifest, allocation, groups, |_| Ok(manifest))
+    project_registered_groups(manifest, allocation, groups, |_| Ok((0, manifest)))
 }
 
 /// Project registered physical groups from one published manifest, or from the exact
@@ -36,7 +36,7 @@ pub(super) fn project_registered_groups<'a>(
     header: &WireCartridgeManifestJson,
     allocation: &RegisterAllocationPlan,
     groups: &BTreeSet<usize>,
-    source: impl Fn(usize) -> Result<&'a WireCartridgeManifestJson, V2CompilerError>,
+    source: impl Fn(usize) -> Result<(usize, &'a WireCartridgeManifestJson), V2CompilerError>,
 ) -> Result<Option<WireCartridgeManifestJson>, V2CompilerError> {
     if groups.is_empty() {
         return Ok(None);
@@ -51,8 +51,15 @@ pub(super) fn project_registered_groups<'a>(
         placement_profile: header.placement_profile.clone(),
         ..Default::default()
     };
+    // A byte position has meaning within its measured source. Distinct fit batches
+    // each start at zero. Filtering a published manifest uses one source batch.
+    let mut slots = BTreeMap::<_, BTreeMap<(usize, usize), _>>::new();
+    let mut occupied_slots = BTreeSet::new();
+    let mut edited_native_slots = BTreeSet::new();
+    let mut pins = BTreeMap::new();
+    let mut replacements = BTreeMap::new();
     for &id in groups {
-        let manifest = source(id)?;
+        let (batch, manifest) = source(id)?;
         let g = allocation
             .coalesced_groups
             .get(id)
@@ -72,7 +79,7 @@ pub(super) fn project_registered_groups<'a>(
             Organ::PinIntent { clipboard } => {
                 let canonical = symbols.published_clipboard(clipboard.clone())?;
                 use crate::wire::RailInitPolicy as Rail;
-                let mut realized = manifest.pin_intents.iter().filter(|p| {
+                let mut realized = manifest.pin_intents.iter().enumerate().filter(|(_, p)| {
                     p.layer == canonical.layer
                         && p.slots == canonical.slots
                         && p.span_close == canonical.span_close
@@ -98,7 +105,7 @@ pub(super) fn project_registered_groups<'a>(
                                 _ => false,
                             })
                 });
-                let pin = realized
+                let (index, pin) = realized
                     .next()
                     .ok_or_else(|| invalid("allocated clipboard is absent from the executable"))?;
                 if realized.next().is_some() {
@@ -106,17 +113,22 @@ pub(super) fn project_registered_groups<'a>(
                         "ambiguous physical realization of an allocated clipboard",
                     ));
                 }
-                projection.pin_intents.push(pin.clone());
+                if pins.insert((batch, index), pin.clone()).is_some() {
+                    return Err(invalid("two groups selected the same native clipboard"));
+                }
             }
-            Organ::DampHeadwind { .. } => {
+            Organ::DampHeadwind { .. } if g.mount_policy == MountPolicy::PermanentStatic => {
                 let native = manifest
                     .native_slot_replacements
                     .iter()
-                    .filter(|s| s.layer_index == g.host_mlp_layer)
+                    .enumerate().filter(|(_, s)| s.layer_index == g.host_mlp_layer)
                     .collect::<Vec<_>>();
                 match native.as_slice() {
-                    [edit] if g.mount_policy == MountPolicy::PermanentStatic => {
-                        projection.native_slot_replacements.push((*edit).clone())
+                    [(index, edit)] => {
+                        if edit.slot_indices.iter().any(|&slot| !edited_native_slots.insert((layer, slot)))
+                            || replacements.insert((batch, *index), (*edit).clone()).is_some() {
+                            return Err(invalid("two groups selected the same native slot replacement"));
+                        }
                     }
                     [] if lo == hi => {
                         // Conditional brake is the unique spare pair after all allocated MLP rows.
@@ -147,18 +159,18 @@ pub(super) fn project_registered_groups<'a>(
             let mut matches = source
                 .into_iter()
                 .flatten()
-                .filter(|e| e.slot_lo == start && e.slot_hi == end);
-            let entry = matches
+                .enumerate().filter(|(_, e)| e.slot_lo == start && e.slot_hi == end);
+            let (index, entry) = matches
                 .next()
                 .ok_or_else(|| invalid("missing allocated group in executable"))?;
             if matches.next().is_some() {
                 return Err(invalid("ambiguous group slot range"));
             }
-            let dest = match g.mount_policy {
-                MountPolicy::PermanentStatic => &mut projection.permanent_static,
-                MountPolicy::DynamicBank(b) => projection.banks.entry(WireBankKey(b)).or_default(),
-            };
-            dest.entry(layer).or_default().push(entry.clone());
+            if (start..end).any(|slot| !occupied_slots.insert((g.mount_policy, layer, slot)))
+                || slots.entry((g.mount_policy, layer)).or_default()
+                    .insert((batch, index), entry.clone()).is_some() {
+                return Err(invalid("two groups selected the same physical slot range"));
+            }
         }
         for &i in &g.member_wire_indices {
             if let Some(b) = allocation.allocated_wires[i].span.mode_grammar.as_ref().filter(|b| b.grammar.is_constrained()) {
@@ -171,7 +183,55 @@ pub(super) fn project_registered_groups<'a>(
             }
         }
     }
+    for ((mount, layer), selected) in slots {
+        let dest = match mount {
+            MountPolicy::PermanentStatic => &mut projection.permanent_static,
+            MountPolicy::DynamicBank(b) => projection.banks.entry(WireBankKey(b)).or_default(),
+        };
+        dest.insert(layer, selected.into_values().collect());
+    }
+    projection.pin_intents = pins.into_values().collect();
+    crate::wire::PinIntentSpec::slots_by_id(&projection.pin_intents)?;
+    projection.native_slot_replacements = replacements.into_values().collect();
     Ok(Some(projection))
+}
+
+/// Reconstruct an online fit from its frozen batches. A batch commits to the source
+/// order of its own rows. The full, unmodified projection proves that every physical
+/// edit in the new candidate is accounted for before any vectors are reordered.
+pub(super) fn project_frozen_batches(
+    candidate: &WireCartridgeManifestJson,
+    allocation: &RegisterAllocationPlan,
+    batches: &[super::FrozenFitBatch],
+) -> Result<WireCartridgeManifestJson, V2CompilerError> {
+    let mut origin = BTreeMap::new();
+    for (index, batch) in batches.iter().enumerate() {
+        for &group in &batch.receiver_groups {
+            if origin.insert(group, index).is_some() {
+                return Err(invalid("a frozen fit group occurs in more than one batch"));
+            }
+        }
+        let projected = project_stage_manifest(candidate, allocation, &batch.receiver_groups)?
+            .ok_or_else(|| invalid("empty frozen fit batch"))?;
+        if projected.physical_executable_sha256()? != batch.executable_sha256 {
+            return Err(invalid("refitted coefficients or row order differ from the frozen fit batch"));
+        }
+    }
+    let groups = origin.keys().copied().collect();
+    let original = project_stage_manifest(candidate, allocation, &groups)?
+        .ok_or_else(|| invalid("missing frozen fit batches"))?;
+    if original.physical_executable_sha256()? != candidate.physical_executable_sha256()? {
+        return Err(invalid("frozen fit batches do not cover the complete executable"));
+    }
+    let ordered = project_registered_groups(candidate, allocation, &groups, |id| {
+        Ok((origin[&id], candidate))
+    })?.ok_or_else(|| invalid("missing frozen fit batches"))?;
+    let mut result = candidate.clone();
+    result.banks = ordered.banks;
+    result.permanent_static = ordered.permanent_static;
+    result.native_slot_replacements = ordered.native_slot_replacements;
+    result.pin_intents = ordered.pin_intents;
+    Ok(result)
 }
 
 fn projected_executable(

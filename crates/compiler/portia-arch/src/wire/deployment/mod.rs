@@ -145,6 +145,9 @@ pub struct DynamicBankRelease {
     pub installed_substrate: InstalledSubstrate,
     pub widened_slots: usize,
     pub bank_payloads_sha256: String,
+    /// Binds the physical brakes to the fit, folds and measured co-mounted writers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headwind_audits_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recurrent_shutters: Option<recurrent::VerifiedShutterReplay>,
     /// Original native compilation, installed projection and physical guard cohort.
@@ -186,6 +189,12 @@ impl DynamicBankRelease {
         )?;
         let overlay = if let Some(projection) = &self.rapid_projection {
             hash_record(b"portia.dynamic_release.rapid_projection.v1", &(overlay, projection))?
+        } else { overlay };
+        let overlay = if let Some(sha) = &self.headwind_audits_sha256 {
+            if !portia_core::provenance::is_valid_sha256_hex(sha) {
+                return Err(invalid("invalid bank headwind audit commitment"));
+            }
+            hash_record(b"portia.dynamic_release.headwinds.v1", &(overlay, sha))?
         } else { overlay };
         match (self.recurrent_shutter_sha256()?, &self.native_origin_sha256) {
             (Some(proof), Some(origin)) if portia_core::provenance::is_valid_sha256_hex(origin) => {
@@ -262,6 +271,16 @@ impl DynamicBankRelease {
         cart: &WireCartridgeManifest<K>,
     ) -> Result<(), V2CompilerError> {
         self.verify_commitment()?;
+        if self.headwind_audits_sha256 != cart.headwind_audits_sha256()? {
+            return Err(invalid("bank release differs from its measured headwind audits"));
+        }
+        if cart.bisimulation_receipt.as_ref().is_some_and(|observed| {
+            !observed.headwind_audits.is_empty() && !observed.compute_acceptance().headwind_ok
+        }) {
+            return Err(invalid("bank release carries a failed headwind control"));
+        }
+        cart.verify_headwind_targets()?;
+        cart.verify_physical_executable()?;
         let archive_protocol = cart
             .model_family()?
             .and_then(|id| portia_core::ModelFamily::parse_flexible(id).ok())
@@ -425,6 +444,17 @@ fn verify_shutter_drivers<K: ManifestCoordKey>(
 }
 
 impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
+    fn headwind_audits_sha256(&self) -> Result<Option<String>, V2CompilerError> {
+        let Some(observed) = self.bisimulation_receipt.as_ref().filter(|r| !r.headwind_audits.is_empty()) else {
+            return Ok(None);
+        };
+        let compilation = self.compilation.as_ref()
+            .ok_or_else(|| invalid("dynamic headwind release requires its measured compilation"))?;
+        // The same staged executable can have different numerical transactions, held-out
+        // worlds and measured Fisher effects. Bind the evidence for every sibling.
+        hash_record(b"portia.headwind.audits.v2", &(&observed.headwind_audits, compilation)).map(Some)
+    }
+
     pub fn verify_dynamic_bank_release(&self) -> Result<(), V2CompilerError> {
         if let Some(release) = &self.bank_release {
             release.validate(self)?;
@@ -466,6 +496,7 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
             installed_substrate,
             widened_slots: self.widened_slots,
             bank_payloads_sha256: self.physical_executable_sha256()?,
+            headwind_audits_sha256: self.headwind_audits_sha256()?,
             replay_sha256: String::new(),
             recurrent_shutters: proof,
         };

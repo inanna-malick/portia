@@ -105,6 +105,7 @@ pub fn bind_stage_calibration(
             .unwrap_or_default();
         sql_owned = CategoryCompileOptions {
             slot_obligations: source.slot_obligations,
+            checkpoint_revision: source.checkpoint_revision,
             activations_safetensors: source.activations_safetensors,
             activations_safetensors_sha256: source.activations_safetensors_sha256,
             ..Default::default()
@@ -115,7 +116,7 @@ pub fn bind_stage_calibration(
     for ob in options
         .slot_obligations
         .iter()
-        .filter(|o| o.physical_capture.is_some())
+        .filter(|o| o.physical_capture.is_some() || o.contrastive_stance.is_some())
     {
         ensure!(
             declared.insert(&ob.obligation_id, ob).is_none(),
@@ -160,6 +161,37 @@ pub fn bind_stage_calibration(
             }
         }
         let Some(ob) = declared.get(leaf.label.as_str()) else {
+            if let Organ::DampHeadwind { passed_twin, .. } = leaf.wire.organ() {
+                if let Some(pairs) = evidence.physical_histories.entry_headwinds.get(&leaf.label) {
+                    let h = &evidence.physical_histories;
+                    let ids = h.rows.get(&leaf.label).context("entry headwind lacks source histories")?;
+                    let labels = evidence.stages.get(&leaf.label).context("entry headwind lacks native labels")?;
+                    let mut known = BTreeSet::new();
+                    let mut pair_ids = BTreeSet::new();
+                    for pair in pairs {
+                        let [bad,good]=pair.cursors;
+                        let failed=h.tapes.get(bad).context("entry headwind failed cursor missing")?;
+                        let passed=h.tapes.get(good).context("entry headwind passed cursor missing")?;
+                        use crate::cartridge_compile::gpu_fit::EvidenceRole::{Positive,Negative};
+                        ensure!(failed.role==Positive && passed.role==Negative && failed.world_id == passed.world_id && failed.fold==passed.fold
+                            && failed.pack==passed.pack && failed.spans!=passed.spans && known.insert(&failed.world_id) && !pair.source.is_empty()
+                            && [failed,passed].iter().all(|r| r.intervention.is_none() && r.spans.last().is_some_and(|s|s.requested_bank==portia_core::CartridgeBank::ThinkingStance)),
+                            "invalid matched early-thought headwind source");
+                        pair_ids.extend([bad,good]);
+                    }
+                    ensure!(ids.len()==labels.len() && ids.iter().zip(labels).filter(|(_,l)|l.role!=crate::cartridge_compile::gpu_fit::EvidenceRole::Background)
+                            .map(|(i,_)|i.context("unobserved thought cursor")).collect::<Result<BTreeSet<_>>>()? == pair_ids,
+                        "native headwind pairs differ from the captured fit/guard rows");
+                    if !state.measured_directions.contains_key(&(leaf.label.clone(),layer)) {
+                        let failed=registry.resolve(leaf.wire.trigger(),layer)?.pos_residuals.mean_row();
+                        let passed=registry.resolve((*passed_twin).into(),layer)?.pos_residuals.mean_row();
+                        ensure!(failed.len()==passed.len(),"entry headwind residual widths differ");
+                        let axis:Vec<_>=failed.iter().zip(&passed).map(|(f,p)|f-p).collect();
+                        let unit=crate::numerics::normalize_unit_vec(&axis).context("matched early thought has no failed-minus-passed direction")?;
+                        state.bind_target_direction(&leaf.label,layer,unit)?;
+                    }
+                }
+            }
             if matches!(leaf.wire.organ(), Organ::MarginAssist { .. }) {
                 let rail = evidence.receiver_rails.get(&leaf.label).context("missing rail for the scoped pre-MLP receiver")?;
                 let source_dir=input.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new("."));
@@ -182,6 +214,25 @@ pub fn bind_stage_calibration(
             }
             continue;
         };
+        if let Some(stance) = &ob.contrastive_stance {
+            let mount = ob.mount.as_ref().map_or(MountPolicy::PermanentStatic, super::super::MountTarget::policy);
+            ensure!(ob.physical_capture.is_none() && ob.layer_idx == layer.get() && mount == leaf.span.mount,
+                "stance calibration differs from its allocated layer or mount");
+            if mount == MountPolicy::DynamicBank(portia_core::CartridgeBank::ThinkingStance) {
+                let super::super::stance_capture::StanceCaptureInput::CalibrationFiles(files) = stance else {
+                    bail!("thought-entry stage requires registered fragments");
+                };
+                ensure!(evidence.physical_histories.precommitment.get(&leaf.label) == Some(&files.fragment_sha256),
+                    "stance calibration differs from registered fragment identities");
+                let habit = super::super::stance_capture::precommitment::entry_habit(&leaf.label)?;
+                let revision = options.checkpoint_revision.as_deref().context("stance requires a checkpoint revision")?;
+                let (fit, _) = stance.resolve(input.parent().unwrap_or(Path::new(".")), &Default::default(), revision, layer.get(), Some(habit))?;
+                state.bind_target_direction(&leaf.label, layer, fit.direction)?;
+            }
+            let width = registry.resolve(leaf.wire.trigger(), layer)?.on_cursor_pre_mlp.hidden_dim();
+            state.target_direction(&leaf.label, layer, declared_axis.context("stance requires a rotation target")?, width)?;
+            continue;
+        }
         let ev = ob
             .physical_capture
             .as_ref()

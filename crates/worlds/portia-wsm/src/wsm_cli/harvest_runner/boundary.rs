@@ -1,5 +1,7 @@
 //! Greedy checkpoint measurements on one-edit quantitative covers. Every probe starts at clean KV.
-use super::super::harvest_support::{QuantitativeBoundaryEvidence, QuantitativeBoundaryReceipt};
+use super::super::harvest_support::{
+    QuantitativeBoundaryEvidence, QuantitativeBoundaryReceipt, QuantitativeStanceOmission,
+};
 use super::*;
 use portia_compiler::{
     cartridge_compile::category_v2::stance_capture::StanceCollector,
@@ -15,6 +17,7 @@ use portia_worlds_extra::category::{ModelObservation, TerminationVerdict};
 #[derive(Default)]
 pub(super) struct BoundaryRows {
     pub receipts: Vec<QuantitativeBoundaryReceipt>,
+    pub stance_omissions: Vec<QuantitativeStanceOmission>,
     pub passes: Vec<Vec<f64>>,
     pub failures: Vec<Vec<f64>>,
     pub pass_residuals: Vec<Vec<f64>>,
@@ -24,6 +27,7 @@ pub(super) struct BoundaryRows {
 impl BoundaryRows {
     pub(super) fn append(&mut self, mut other: Self) {
         self.receipts.append(&mut other.receipts);
+        self.stance_omissions.append(&mut other.stance_omissions);
         self.passes.append(&mut other.passes);
         self.failures.append(&mut other.failures);
         self.pass_residuals.append(&mut other.pass_residuals);
@@ -110,16 +114,20 @@ impl HarvestCapture<'_> {
         &self,
         worker: &mut StdioQwenWorkerClient,
         seed: &QuantitativeSeed,
+        pack: HarvestPack,
         split: SiblingObservationSplit,
         collector: &mut StanceCollector,
-    ) -> Result<()> {
+    ) -> Result<Option<QuantitativeStanceOmission>> {
+        if self.post_think {
+            return self.observe_thinking_stance(worker, seed, pack, split, collector);
+        }
         if !seed
             .evidence()?
             .epistemic_reading()
             .habits
             .contains(&collector.habit())
         {
-            return Ok(());
+            return Ok(None);
         }
         let (world, rendered) = seed.instantiate()?;
         collector.observe(
@@ -136,7 +144,7 @@ impl HarvestCapture<'_> {
                 Ok((grade, state))
             },
         )?;
-        Ok(())
+        Ok(None)
     }
 
     /// Select InternalDev worlds by the same generator coordinates and native habit predicate,
@@ -146,7 +154,8 @@ impl HarvestCapture<'_> {
         worker: &mut StdioQwenWorkerClient,
         roots: usize,
         collector: &mut StanceCollector,
-    ) -> Result<()> {
+    ) -> Result<Vec<QuantitativeStanceOmission>> {
+        let mut omissions = Vec::new();
         for index in 0..roots {
             let root = LatentRootId::new(
                 CategoryPartition::InternalDev,
@@ -156,9 +165,13 @@ impl HarvestCapture<'_> {
             );
             let (pair, _) = generate_quantitative_twin(root, index, self.magnitude_band)?;
             let seed = QuantitativeSeed::from_tape(&pair.right_tape)?;
-            self.observe_stance(worker, &seed, SiblingObservationSplit::DevGuard, collector)?;
+            if let Some(cell) = self.observe_stance(
+                worker, &seed, HarvestPack::of(&pair), SiblingObservationSplit::DevGuard, collector,
+            )? {
+                omissions.push(cell);
+            }
         }
-        Ok(())
+        Ok(omissions)
     }
 
     pub(super) fn mine_quantitative_boundaries<'a>(
@@ -179,12 +192,15 @@ impl HarvestCapture<'_> {
             let seed = QuantitativeSeed::from_tape(&pair.right_tape)?;
             if let Some(collector) = stance.as_deref_mut() {
                 ensure!(pair.root_id.partition.is_allowed_for_fit(), "stance fitting requires CalibrationFit");
-                self.observe_stance(
+                if let Some(cell) = self.observe_stance(
                     worker,
                     &seed,
+                    HarvestPack::of(pair),
                     SiblingObservationSplit::CalibrationFit,
                     collector,
-                )?;
+                )? {
+                    boundaries.stance_omissions.push(cell);
+                }
             }
             let portia_worlds_extra::category::TwinMorphism::Reduction(
                 portia_worlds_extra::category::ReductionTwinKind::Quantitative { family, .. }
@@ -381,6 +397,7 @@ for line in sys.stdin:
         ))
         .unwrap();
         let capture = HarvestCapture {
+            post_think: false,
             prompt_style,
             stop_tokens: &stop_tokens,
             inspect_layer: 1,

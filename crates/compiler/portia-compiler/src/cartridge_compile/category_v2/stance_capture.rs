@@ -2,7 +2,7 @@
 use portia_arch::report::write_json_atomic_persist;
 use crate::discovery::{
     epistemic::stance::{
-        ContrastiveStanceCapture, StanceDomain, StanceFit, StanceGuardOutcomes, StancePair,
+        ContrastiveStanceCapture, StanceDomain, StanceFit, StanceGuardOutcomes, StancePair, StanceSample,
     },
     sibling_cov::SiblingObservationSplit,
 };
@@ -15,7 +15,6 @@ use anyhow::{ensure, Context, Result};
 use portia_core::{
     domain::epistemic::{BoundaryGrade, CognitiveHabit, EpistemicEvidence},
     relay::protocol::LayerHookPoint,
-    CapturedLayerState,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -94,16 +93,18 @@ impl StanceCollector {
         })
     }
 
+    pub fn scaffold(&self) -> &str { &self.spec.scaffold }
+
     pub fn habit(&self) -> CognitiveHabit {
         self.spec.habit
     }
 
-    pub fn observe<E: EpistemicEvidence>(
+    pub fn observe<E: EpistemicEvidence, S: Into<StanceSample>>(
         &mut self,
         world: String,
         split: SiblingObservationSplit,
         task: &str,
-        observe: impl FnMut(&str) -> Result<(BoundaryGrade<E>, CapturedLayerState)>,
+        observe: impl FnMut(&str) -> Result<(BoundaryGrade<E>, S)>,
     ) -> Result<bool> {
         if split == SiblingObservationSplit::DevGuard {
             ensure!(
@@ -193,6 +194,8 @@ pub enum StanceCaptureInput {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StanceFiles {
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
+    pub fragment_sha256:BTreeMap<StanceDomain,String>,
     pub math: PathBuf,
     pub sql: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -206,8 +209,14 @@ impl StanceCaptureInput {
         matrices: &SidecarRowMatrices,
         revision: &str,
         layer: usize,
+        entry_habit: Option<CognitiveHabit>,
     ) -> Result<(StanceFit, String)> {
         let fit = |capture: &ContrastiveStanceCapture, rows: &SidecarRowMatrices| -> Result<_> {
+            use crate::discovery::epistemic::stance::StanceCursor;
+            ensure!(entry_habit.is_none_or(|expected| expected == capture.habit)
+                && capture.pairs.iter().flat_map(|p| [&p.raw,&p.scaffolded]).all(|a|
+                    matches!(a.cursor, StanceCursor::ThinkingEntry { .. }) == entry_habit.is_some()),
+                "stance capture does not match the authored habit and physical entry phase");
             let mut hash = Sha256::new();
             hash.update(serde_json::to_vec(capture)?);
             hash.update(compute_logical_sidecar_sha256(rows)?.as_bytes());
@@ -228,10 +237,7 @@ impl StanceCaptureInput {
                 ] {
                     let Some(name) = name else { continue };
                     let name = input_dir.join(name);
-                    let fragment: Fragment =
-                        serde_json::from_reader(fs::File::open(&name).with_context(|| {
-                            format!("opening stance capture {}", name.display())
-                        })?)?;
+                    let fragment = files.open_fragment(&name, domain, entry_habit.is_some())?;
                     let file = name
                         .parent()
                         .unwrap_or(input_dir)
@@ -287,5 +293,6 @@ impl StanceCaptureInput {
     }
 }
 
+pub mod precommitment;
 mod allocated;
 pub(super) use allocated::realize_allocated_stances;

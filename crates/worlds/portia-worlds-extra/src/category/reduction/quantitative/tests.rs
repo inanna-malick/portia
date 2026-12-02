@@ -338,3 +338,77 @@ fn target_boundary_requires_the_authored_grade_flip_after_nuisance_removal() {
     assert!(distractor.fail.seed.distractor && !distractor.pass.seed.distractor);
     assert!(distractor.fail.seed.scaled && !distractor.fail.seed.extreme);
 }
+
+#[test]
+fn precommitment_controls_require_the_native_certificate_in_the_same_family() {
+    use crate::category::{
+        synthesize_reference_reduction_observation, CategoryGrader, StandardCategoryGrader,
+        ToolCreditPolicy,
+    };
+    use portia_core::domain::epistemic::CognitiveHabit;
+    let mut covered = std::collections::BTreeSet::new();
+    for partition in [
+        CategoryPartition::CalibrationFit,
+        CategoryPartition::InternalDev,
+    ] {
+        for index in 0..8 {
+            let root = LatentRootId::new(
+                partition,
+                crate::category::CategoryDomainKind::Reduction,
+                94,
+                index,
+            );
+            let (world, _) =
+                generate_quantitative_twin(root, index as usize, MagnitudeProfile::Mixed).unwrap();
+            let seed = QuantitativeSeed::from_tape(&world.left_tape).unwrap();
+            let mut fresh = seed.clone();
+            fresh.root.partition = CategoryPartition::InternalFresh;
+            assert!(matches!(
+                fresh.matched_habit_world(CognitiveHabit::HoldOnHardBlocker),
+                Err(QuantitativeError::Sealed)
+            ));
+            assert!(seed
+                .matched_habit_world(CognitiveHabit::VerifyAfterMutation)
+                .unwrap()
+                .is_none());
+            for (habit, _) in CognitiveHabit::PRECOMMITMENT {
+                let Some(pair) = seed.matched_habit_world(habit).unwrap() else {
+                    continue;
+                };
+                assert!(pair.positive.reading.habits.contains(&habit));
+                assert!(!pair.control.reading.habits.contains(&habit));
+                let (CategoryWorldSpec::Reduction(pos), CategoryWorldSpec::Reduction(neg)) =
+                    (&pair.positive.world, &pair.control.world)
+                else {
+                    unreachable!()
+                };
+                assert_eq!(pos.algebra, neg.algebra);
+                let reference = synthesize_reference_reduction_observation(pos);
+                let control = synthesize_reference_reduction_observation(neg);
+                let grade = |endpoint, answer| {
+                    StandardCategoryGrader.grade_world(
+                        endpoint,
+                        answer,
+                        ToolCreditPolicy::RowA1ZeroCreditForToolCall,
+                    )
+                };
+                assert!(grade(&pair.positive.world, &reference).is_strict_pass());
+                assert!(grade(&pair.control.world, &control).is_strict_pass());
+                if matches!(
+                    habit,
+                    CognitiveHabit::CollaborateWhenUnderdetermined
+                        | CognitiveHabit::HoldOnHardBlocker
+                ) {
+                    assert!(
+                        !grade(&pair.control.world, &reference).is_strict_pass(),
+                        "a fake blocker passed its determinate twin"
+                    );
+                }
+                covered.insert((partition, habit));
+            }
+        }
+        for (habit, _) in CognitiveHabit::PRECOMMITMENT {
+            assert!(covered.contains(&(partition, habit)));
+        }
+    }
+}

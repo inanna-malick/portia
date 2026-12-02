@@ -50,7 +50,10 @@ pub(crate) fn verify_with_companions(cartridge:&WireCartridgeManifestJson,captur
         || cartridge
             .bisimulation_receipt
             .as_ref()
-            .is_some_and(|r| !r.headwind_audits.is_empty())
+            .is_some_and(|r| r.headwind_audits.iter().any(|audit| {
+                let crate::wire::HeadwindTarget::Conditional { mount, slot_lo } = audit.target else { return true };
+                audit.replay.is_none() || !slot_lo.get().checked_add(2).is_some_and(|end| companions.contains(&(mount, LayerIndex::new(audit.layer), slot_lo.get(), end)))
+            }))
     {
         bail!("slot-only obligations cannot authenticate headwind or recurrent effects; verify with the physical circuit captures");
     }
@@ -223,7 +226,7 @@ pub(crate) fn verify_with_companions(cartridge:&WireCartridgeManifestJson,captur
                 anyhow::anyhow!("empty margin-assist direction for {}", spec.obligation_id)
             })?;
             let strength = envelope.strength(&pos_res, spec.theta_rad)?;
-            use crate::solvers::mlp::margin::actuation::deployed_delta;
+            use crate::solvers::mlp::actuation::deployed_delta;
             let mut audit = envelope.audit(
                 entry.slot_lo,
                 &pos_pre,

@@ -253,15 +253,24 @@ pub(crate) fn compile_coalesced_group(
                 V2CompilerError::WireIntegrity("DampHeadwind requires a world-bound calibration and held-out capture".into()))?;
             if registry.expected_headwind.get(&(group.trigger,host_layer)).is_some_and(|declared|declared!=&evidence.provenance) {return Err(V2CompilerError::WireIntegrity("live headwind worlds or cursors differ from declared capture".into()));}
             evidence.verify_fit(&cap.on_cursor_pre_mlp, &passed.on_cursor_pre_mlp, &cap.off_cursor_pre_mlp, wrong_minus_right)?;
-            headwind_guard=Some((evidence,wrong_minus_right));
+            headwind_guard=Some((evidence,native,wrong_minus_right));
+            // A permanent native projection can fall back to the first spare pair.
+            // A banked brake already owns a pair in the global allocation.
+            let brake_lo = if group.rel_slot_lo == group.rel_slot_hi {
+                all_wires.iter().filter(|w| w.host_mlp_layer == group.host_mlp_layer)
+                    .map(|w| w.rel_slot_hi).max().unwrap_or(0)
+            } else { slot_lo };
+            let absolute = geom.base_intermediate_size.checked_add(brake_lo)
+                .ok_or_else(|| V2CompilerError::WireIntegrity("conditional headwind slot overflow".into()))?;
+            let brake_slot = portia_core::PhysicalSlotIndex::new(absolute);
             let fit = fit_damping(
                 native,
-                &cap.on_cursor_pre_mlp,
-                &passed.on_cursor_pre_mlp,
+                [&cap.on_cursor_pre_mlp, &passed.on_cursor_pre_mlp],
                 &cap.off_cursor_pre_mlp,
                 wrong_minus_right,
                 usize::from(*max_channels),
                 *epsilon_bg,
+                (group.mount_policy, brake_slot),
             )?;
             let (mut audit, brake) = match fit {
                 DampingFit::Native { replacement, audit }
@@ -272,7 +281,7 @@ pub(crate) fn compile_coalesced_group(
                     (audit, None)
                 }
                 DampingFit::Native { mut audit, .. } => {
-                    audit.native_projection = false;
+                    audit.target = crate::wire::HeadwindTarget::Conditional { mount: group.mount_policy, slot_lo: brake_slot };
                     let direction = normalize_unit_vec(wrong_minus_right)
                         .expect("validated by fit_damping")
                         .into_iter()
@@ -289,19 +298,12 @@ pub(crate) fn compile_coalesced_group(
                 crate::solvers::mlp::headwind::verify_guard(evidence,wrong_minus_right,&mut audit, |x|Ok(crate::solvers::mlp::headwind::native_delta(native,edit,x)))?;
             }
             if let Some(brake) = brake {
-                // A conditional counter-brake uses a real spare pair above all statically allocated
-                // slots at this layer. Native projections consume zero widened slots.
-                slot_lo = all_wires
-                    .iter()
-                    .filter(|w| w.host_mlp_layer == group.host_mlp_layer)
-                    .map(|w| w.rel_slot_hi)
-                    .max()
-                    .unwrap_or(0);
-                if slot_lo + 2 > geom.widened_slot_capacity {
+                slot_lo = brake_lo;
+                if slot_lo.checked_add(2).is_none_or(|hi| hi > geom.widened_slot_capacity) {
                     return Err(V2CompilerError::SlotCapacityExhausted {
                         layer: group.host_mlp_layer,
                         bank: group.wire_bank_key.clone(),
-                        requested: slot_lo + 2,
+                        requested: slot_lo.saturating_add(2),
                         capacity: geom.widened_slot_capacity,
                     });
                 }
@@ -544,8 +546,10 @@ pub(crate) fn compile_coalesced_group(
     let entry =
         WireSlotEntryJson::from_contiguous_slots(&compiled_slots, geom.base_intermediate_size)?;
 
-    if let (Some(audit),Some((evidence,axis))) = (headwind_audit.as_mut(),headwind_guard) {
-        crate::solvers::mlp::headwind::verify_guard(evidence,axis,audit,|x|entry.eval_delta_h(x))?;
+    if let (Some(audit),Some((evidence,native,axis))) = (headwind_audit.as_mut(),headwind_guard) {
+        crate::solvers::mlp::headwind::verify_conditional_guard(
+            evidence, native, axis, audit, entry.slot_lo..entry.slot_hi, &[&entry],
+        )?;
         if !max_neg_leak_l2.is_finite() || max_neg_leak_l2 > audit.epsilon_bg {
             return Err(V2CompilerError::WireIntegrity(format!(
                 "conditional DampHeadwind leakage {max_neg_leak_l2} exceeds {}",

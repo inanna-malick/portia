@@ -99,6 +99,7 @@ pub fn realize_bound_native_groups<D: Clone + crate::ir::lowered_plan::PlanDomai
         "mixed groups require organ-specific controls and cannot absorb auxiliary vocabulary edits");
     let physical_rules = prepared.circuit.capture_plan()?.candidates;
     let mut stance = BTreeSet::new();
+    let mut staged_stance_axes = BTreeMap::new();
     let mut physical = BTreeSet::new();
     for &id in group_ids {
         let group = prepared.allocation.coalesced_groups.get(id).filter(|g| g.group_id==id).context("unknown allocated native group")?;
@@ -106,7 +107,23 @@ pub fn realize_bound_native_groups<D: Clone + crate::ir::lowered_plan::PlanDomai
         let name = &physical_rules.get(*index).context("missing allocated circuit leaf")?.rule;
         if let Some(ob)=options.slot_obligations.iter().find(|ob|&ob.obligation_id==name) {
             match (&ob.contrastive_stance,&ob.physical_capture) {
-                (Some(_),None)=>{stance.insert(id);}
+                (Some(input_source), None) => {
+                    if group.mount_policy == portia_core::MountPolicy::DynamicBank(portia_core::CartridgeBank::ThinkingStance) {
+                        let super::stance_capture::StanceCaptureInput::CalibrationFiles(files) = input_source else {
+                            bail!("banked thought-entry stance requires independent registered calibration fragments");
+                        };
+                        options.fit_evidence.verify_semantic_binding(capture.matrices.get("semantic_history_sha256").map(Vec::as_slice))?;
+                        let archive = prepared.stage_replay.as_ref().context("thought-entry stance requires observed predecessor rows")?;
+                        let rows = archive.predecessor_fit_rows(&prepared.circuit, &prepared.allocation, id, &prepared.stage_directory,
+                            &prepared.request.plan_sha256, topology.compatibility.checkpoint_config_sha256())?;
+                        if let Some(axis) = rows.measured_targets.get(name) {
+                            staged_stance_axes.insert(name.clone(), axis.clone());
+                        }
+                        super::stance_capture::precommitment::verify_source(files, options.fit_evidence.physical_histories.precommitment.get(name),
+                            input.parent().unwrap_or(Path::new(".")), installed, &archive.histories, &rows)?;
+                    }
+                    stance.insert(id);
+                }
                 (None,Some(_))=>{physical.insert(id);}
                 _=>bail!("native stage {name} requires one registered source"),
             }
@@ -125,59 +142,112 @@ pub fn realize_bound_native_groups<D: Clone + crate::ir::lowered_plan::PlanDomai
     let mut candidate = if stance.is_empty() {
         direct.take().context("missing physical realization")?
     } else {
-        let mut projected = super::stance_capture::realize_allocated_stances(input, &plan, options, &mut capture, prepared, &stance)?;
+        let mut projected = super::stance_capture::realize_allocated_stances(input, &plan, options, &mut capture, prepared, &stance, &staged_stance_axes)?;
         if let Some(direct) = direct {
-            join_physical_stance(&mut projected, direct)?;
+            join_physical_stance(&mut projected, direct, prepared.stage_replay.is_some())?;
         }
         projected
     };
     ensure!(&candidate.realized_groups == group_ids && candidate.manifest.base_intermediate_size == prepared.base_intermediate_size
         && candidate.manifest.widened_slots == prepared.widened_slots, "native realization differs from the global allocation");
     candidate.source_sha256.clone_from(&prepared.request.source_sha256);
-    candidate.installed = true;
+    candidate.seal_installed()?;
     Ok(candidate)
 }
 
 /// Combine the measured DC gates with the additional native organ audits. The
 /// caller still verifies cross-stage interference on the final fitted executable.
-fn join_physical_stance(stance: &mut NativeRealization, physical: NativeRealization) -> Result<()> {
-    ensure!(stance.realized_groups.is_disjoint(&physical.realized_groups)
-        && stance.manifest.base_intermediate_size == physical.manifest.base_intermediate_size
-        && stance.manifest.widened_slots == physical.manifest.widened_slots,
-        "native stage selections or their checkpoint geometry conflict");
-    let joined = &mut stance.manifest;
+fn join_physical_stance(
+    stance: &mut NativeRealization,
+    physical: NativeRealization,
+    staged: bool,
+) -> Result<()> {
     let native = physical.manifest;
-    ensure!(native.vocab_patches.is_empty() && native.banks.is_empty(), "permanent stance requires static physical siblings");
-    for (layer, slots) in native.permanent_static {
-        let entries = joined.permanent_static.entry(layer).or_default();
-        entries.extend(slots);
-        entries.sort_by_key(|entry|entry.slot_lo);
-        ensure!(entries.windows(2).all(|w|w[0].slot_hi <= w[1].slot_lo), "overlapping native and stance slot ranges");
+    ensure!(
+        stance.realized_groups.is_disjoint(&physical.realized_groups)
+            && stance.manifest.base_intermediate_size == native.base_intermediate_size
+            && stance.manifest.widened_slots == native.widened_slots
+            && stance.manifest.model_family()? == native.model_family()?
+            && stance.manifest.checkpoint_compatibility == native.checkpoint_compatibility
+            && stance.manifest.header.as_ref().and_then(|h| h.checkpoint_revision.as_ref())
+                == native.header.as_ref().and_then(|h| h.checkpoint_revision.as_ref()),
+        "native stage selections or their checkpoint geometry conflict"
+    );
+    for manifest in [&stance.manifest, &native] {
+        ensure!(
+            manifest.vocab_patches.is_empty() && manifest.compilation.is_none()
+                && manifest.bank_release.is_none() && manifest.softcapped_swiglu.is_none()
+                && manifest.provenance_record.is_none(),
+            "native stance composition cannot absorb vocabulary edits, softcaps or published commitments"
+        );
+        manifest.verify_schema_integrity_allowing_identity()?;
+    }
+    if let Some(audit) = &native.bisimulation_receipt {
+        ensure!(
+            !audit.headwind_audits.is_empty() || !audit.margin_assists.is_empty()
+                || !audit.epistemic_bridges.is_empty() || !audit.deltanet_controls.is_empty()
+                || !audit.reflex_clamps.is_empty(),
+            "unrecognized physical group evidence"
+        );
+    }
+    ensure!(native.placement_profile.is_none() || native.placement_profile == stance.manifest.placement_profile,
+        "native placement differs from the stance allocation");
+    ensure!(native.placement_study.is_none() || native.placement_study == stance.manifest.placement_study,
+        "native placement study differs from stance");
+
+    // Preserve the input candidate on failure, including its audited executable digest.
+    let mut joined = stance.manifest.clone();
+    merge_layer_entries(&mut joined.permanent_static, native.permanent_static);
+    for (bank, layers) in native.banks {
+        merge_layer_entries(joined.banks.entry(bank).or_default(), layers);
     }
     joined.native_slot_replacements.extend(native.native_slot_replacements);
     joined.pin_intents.extend(native.pin_intents);
     for (mode, grammar) in native.mode_grammars {
-        ensure!(joined.mode_grammars.get(&mode).is_none_or(|g|g==&grammar), "conflicting native grammars");
-        joined.mode_grammars.insert(mode,grammar);
+        ensure!(joined.mode_grammars.get(&mode).is_none_or(|g| g == &grammar), "conflicting native grammars");
+        joined.mode_grammars.insert(mode, grammar);
     }
-    if let Some(physical_audit)=native.bisimulation_receipt {
-        ensure!(!physical_audit.headwind_audits.is_empty() || !physical_audit.margin_assists.is_empty(), "unrecognized physical group evidence");
-        let audit = joined.bisimulation_receipt.as_mut().context("missing scoped stance gate audit")?;
-        audit.total_leaves_verified += physical_audit.total_leaves_verified;
-        audit.positive_rows_checked += physical_audit.positive_rows_checked;
-        audit.negative_rows_checked += physical_audit.negative_rows_checked;
-        audit.max_negative_swiglu_leak_l2 = audit.max_negative_swiglu_leak_l2.max(physical_audit.max_negative_swiglu_leak_l2);
-        audit.leak_ceiling = audit.leak_ceiling.min(physical_audit.leak_ceiling);
-        audit.headwind_audits.extend(physical_audit.headwind_audits);
-        audit.margin_assists.extend(physical_audit.margin_assists);
-    }
-    joined.seal_physical_executable()?;
+    let gate = joined.bisimulation_receipt.take().context("missing scoped stance gate audit")?;
+    let mut observations = crate::cartridge_compile::gpu_fit::join_observations(native.bisimulation_receipt, gate)?;
+    // Staged conditional rows can be replayed on the joined executable. Their source
+    // summaries still refer to the measured physical manifest verified above.
+    let pending = if staged
+        && observations.margin_assists.is_empty()
+        && observations.epistemic_bridges.is_empty()
+        && observations.deltanet_controls.is_empty()
+        && observations.reflex_clamps.is_empty()
+        && observations.headwind_audits.iter().all(|a|
+            matches!(a.target, crate::wire::HeadwindTarget::Conditional { .. }) && a.replay.is_none()
+        )
+    {
+        std::mem::take(&mut observations.headwind_audits)
+    } else {
+        Vec::new()
+    };
+    joined.bisimulation_receipt = Some(observations);
+
+    // This checks every bank against its own rows and the co-mounted permanent rows.
+    // A physical receipt for a different full executable requires new physical evidence.
     joined.verify_compiled_circuit_integrity()?;
+    stance.bisimulation_holds = joined.pin_intents.is_empty()
+        && joined.bisimulation_receipt.as_ref().is_some_and(|r| r.bisimulation_holds());
+    stance.manifest = joined;
+    stance.pending_headwinds.extend(pending);
     stance.realized_groups.extend(physical.realized_groups);
     stance.native_replaced_slots += physical.native_replaced_slots;
-    stance.bisimulation_holds = joined.pin_intents.is_empty() && joined.bisimulation_receipt.as_ref().is_some_and(|r|r.bisimulation_holds());
     stance.exact_bf16_zero_verified = false;
     Ok(())
+}
+
+fn merge_layer_entries(
+    target: &mut BTreeMap<LayerIndex, Vec<crate::wire::WireSlotEntryJson>>,
+    source: BTreeMap<LayerIndex, Vec<crate::wire::WireSlotEntryJson>>,
+) {
+    for (layer, mut slots) in source {
+        let entries = target.entry(layer).or_default();
+        entries.append(&mut slots);
+        entries.sort_by_key(|entry| entry.slot_lo);
+    }
 }
 
 pub(super) fn emit<D>(
@@ -491,7 +561,8 @@ fn finish<D>(mut manifest:crate::wire::WireCartridgeManifestJson,plan:&LoweredCi
         widened_slots: capacity,
         native_replaced_slots,
         source_sha256: String::new(),
-        installed: false,
+        installed_sha256: None,
+        pending_headwinds: Vec::new(),
         realized_groups,
         annotations,
         controls: vec![],

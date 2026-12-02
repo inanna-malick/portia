@@ -10,7 +10,7 @@ use crate::ir::regalloc::{
 use crate::ir::{Circuit, EpistemicBus, Organ};
 mod archive;
 pub use archive::{
-    ArchivedReceiverRows, ArchivedStage, ArchivedStagePass, StageEvidenceArchive, StagedFitRow,
+    ArchivedReceiverRows, ArchivedStage, ArchivedStagePass, FrozenFitBatch, StageEvidenceArchive, StagedFitRow,
     StagedFitRows, StagedNativeRow,
 };
 mod calibration;
@@ -227,12 +227,14 @@ where
         codebooks,
         artifacts: Default::default(),
         captures: Default::default(),
+        deployed_headwinds: Default::default(),
         group_stage: Default::default(),
     };
     let (candidate, report) = traversal.execute(&mut driver)?;
     let NativeStageDriver {
         artifacts,
         captures,
+        deployed_headwinds,
         group_stage,
         ..
     } = driver;
@@ -240,7 +242,11 @@ where
         allocation,
         artifacts,
         buses,
-        |id, trigger, layer| captures[&group_stage[&id]].resolve(trigger, layer),
+        |id| {
+            let stage = group_stage[&id];
+            let source = &captures[&stage];
+            (source, deployed_headwinds.get(&stage).unwrap_or(source))
+        },
         geom,
         crate::wire::DEFAULT_SWIGLU_LEAK_CEILING,
         receipt,
@@ -264,6 +270,7 @@ struct NativeStageDriver<'a, F> {
     codebooks: BTreeMap<EpistemicBusId, PrebuiltBusCodebook>,
     artifacts: BTreeMap<usize, CompiledGroupArtifact>,
     captures: BTreeMap<usize, CaptureRegistry>,
+    deployed_headwinds: BTreeMap<usize, CaptureRegistry>,
     group_stage: BTreeMap<usize, usize>,
 }
 
@@ -301,6 +308,8 @@ where
                     .iter()
                     .map(|&id| (id, stage.stage_index)),
             );
+        } else if !observation.registry.headwind.is_empty() {
+            self.deployed_headwinds.insert(stage.stage_index, observation.registry);
         }
         Ok(())
     }
@@ -342,3 +351,6 @@ where
         Ok(result)
     }
 }
+
+#[cfg(test)]
+mod tests;

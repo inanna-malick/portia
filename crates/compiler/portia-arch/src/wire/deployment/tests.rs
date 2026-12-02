@@ -493,3 +493,295 @@ fn rapid_diagnostic_projects_only_registered_whole_bank_omissions() {
     let decoded = WireCartridgeManifestJson::from_json_str(&cart.to_json_compact().unwrap()).unwrap();
     assert_eq!(decoded.bank_release.unwrap().rapid_projection, Some(projection));
 }
+
+#[test]
+fn conditional_headwind_release_binds_each_physical_pair_and_its_deployed_inputs() {
+    use crate::wire::{
+        HeadwindAudit, HeadwindReplay, HeadwindTarget, ModeDecodeAudit, ResidualSource,
+        WireBisimulationReceipt,
+        stage_replay::{StageInterferenceReceipt, StageInterferenceReport},
+    };
+    use portia_core::{MountPolicy, PhysicalSlotIndex, WireBankKey};
+    let dir = tempdir().unwrap();
+    native_checkpoint(dir.path());
+    let mut cart = candidate(dir.path(), true);
+    let routing = cart.bank_release.take().unwrap().routing;
+    let bank = CartridgeBank::ThinkingStance;
+    let layer = LayerIndex::new(0);
+    let pair = |lo| WireSlotEntryJson {
+        slot_lo: lo,
+        slot_hi: lo + 2,
+        w_gate: vec![vec![1.]; 2],
+        w_up: vec![vec![0.75]; 2],
+        w_down: vec![vec![0.5; 2]],
+        ..Default::default()
+    };
+    cart.widened_slots = 4;
+    cart.banks
+        .get_mut(&WireBankKey(bank))
+        .unwrap()
+        .insert(layer, vec![pair(32), pair(34)]);
+    let exe = cart.physical_executable_sha256().unwrap();
+    let hash = "1".repeat(64);
+    let controls = |id, lo| HeadwindAudit {
+        target: HeadwindTarget::Conditional {
+            mount: MountPolicy::DynamicBank(bank),
+            slot_lo: PhysicalSlotIndex::new(lo),
+        },
+        replay: Some(HeadwindReplay {
+            group_id: id,
+            native_executable_sha256: exe.clone(),
+            native_evidence_sha256: hash.clone(),
+            deployed_inputs_sha256: hash.clone(),
+        }),
+        layer: 0,
+        channels: vec![0, 1],
+        executable_sha256: exe.clone(),
+        evidence_sha256: hash.clone(),
+        guard_twin_count: 3,
+        guard_background_count: 3,
+        min_guard_differential_push: 0.25,
+        twin_count: 3,
+        background_count: 3,
+        differential_push: 0.3,
+        max_background_l2: 0.,
+        epsilon_bg: 0.01,
+    };
+    cart.bisimulation_receipt = Some(WireBisimulationReceipt {
+        total_leaves_verified: 2,
+        positive_rows_checked: 3,
+        negative_rows_checked: 3,
+        min_positive_gate_pre_silu: 2.,
+        max_negative_gate_pre_silu: -8.,
+        max_negative_swiglu_leak_l2: 0.,
+        leak_ceiling: 0.05,
+        min_positive_chordal_cosine: 1.,
+        mode_decode: ModeDecodeAudit::Unchecked,
+        residual_source: ResidualSource::ObservedResiduals,
+        post_bf16_forbidden_leak_rad: None,
+        post_bf16_forbidden_leak_tan: None,
+        epistemic_bridges: vec![],
+        deltanet_controls: vec![],
+        reflex_clamps: vec![],
+        margin_assists: vec![],
+        headwind_audits: vec![controls(0, 32), controls(1, 34)],
+    });
+    let signed = cart.compilation.as_mut().unwrap();
+    signed.executable_sha256 = exe.clone();
+    signed.measurements.insert(
+        "phase".into(),
+        BTreeMap::from([
+            (
+                "guard_owned_lower_signed_write".into(),
+                0.026177325581395346,
+            ),
+            ("guard_lower_signed_write".into(), 0.3125787590123457),
+        ]),
+    );
+    signed.interference = Some(StageInterferenceReport {
+        executable_sha256: exe,
+        allocation_sha256: hash.clone(),
+        allocated_groups: 2,
+        omitted_groups: BTreeSet::new(),
+        stages: vec![StageInterferenceReceipt {
+            stage_index: 0,
+            receiver_groups: BTreeSet::from([0, 1]),
+            predecessor_groups: BTreeSet::new(),
+            deployed_groups: BTreeSet::new(),
+            allocation_sha256: hash.clone(),
+            predecessor_executable_sha256: None,
+            deployed_executable_sha256: None,
+            predecessor_history_sha256: hash.clone(),
+            deployed_history_sha256: hash.clone(),
+            predecessor_inputs_sha256: hash.clone(),
+            deployed_inputs_sha256: hash,
+            min_signed_bf16_input_delta: 0.,
+            max_signed_bf16_input_delta: 0.,
+            max_bf16_input_delta: 0.,
+            receiver_bound: 0.,
+        }],
+    });
+    cart.bind_dynamic_bank_release(
+        &routing,
+        InstalledSubstrate::read(dir.path()).unwrap(),
+        None,
+        None,
+    )
+    .unwrap();
+    cart.verify_compiled_circuit_integrity().unwrap();
+
+    let raw = cart.to_json_compact().unwrap();
+    let read = WireCartridgeManifestJson::from_json_str(&raw).unwrap();
+    assert_eq!(read.compilation, cart.compilation);
+    let edited_sha = serde_json::Value::from("9".repeat(64));
+    for (pointer, replacement) in [
+        (
+            "/compilation/measurements/phase/guard_owned_lower_signed_write",
+            serde_json::Value::from(0.375),
+        ),
+        (
+            "/compilation/measurements/phase/guard_lower_signed_write",
+            0.3125.into(),
+        ),
+        ("/compilation/numerical/request_sha256", edited_sha.clone()),
+        ("/compilation/numerical/response_sha256", edited_sha.clone()),
+        ("/compilation/numerical/coefficients_sha256", edited_sha),
+        (
+            "/compilation/interference/stages/0/receiver_bound",
+            0.01.into(),
+        ),
+    ] {
+        let mut edited: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        *edited.pointer_mut(pointer).unwrap() = replacement;
+        let shaped: WireCartridgeManifestJson = serde_json::from_value(edited.clone()).unwrap();
+        shaped.compilation.as_ref().unwrap().validate().unwrap();
+        assert_ne!(
+            shaped.headwind_audits_sha256().unwrap(),
+            cart.headwind_audits_sha256().unwrap()
+        );
+        assert!(
+            WireCartridgeManifestJson::from_json_str(&edited.to_string()).is_err(),
+            "{pointer}"
+        );
+    }
+
+    let mut report = cart
+        .compilation
+        .as_ref()
+        .unwrap()
+        .interference
+        .clone()
+        .unwrap();
+    let stage = &mut report.stages[0];
+    stage.predecessor_inputs_sha256 = "9".repeat(64);
+    assert!(
+        report
+            .verify(&report.executable_sha256, &report.allocation_sha256)
+            .is_err()
+    );
+    // A distinct deployed mount can physically produce a different receiver matrix.
+    let stage = &mut report.stages[0];
+    stage.deployed_groups.insert(0);
+    stage.deployed_executable_sha256 = Some(report.executable_sha256.clone());
+    report
+        .verify(&report.executable_sha256, &report.allocation_sha256)
+        .unwrap();
+
+    let mut malformed = cart.bank_release.clone().unwrap();
+    malformed.headwind_audits_sha256 = Some("invalid".into());
+    assert!(malformed.replay_digest().is_err());
+    assert!(malformed.verify_commitment().is_err());
+
+    let mut tampered = cart.clone();
+    let records = &mut tampered
+        .bisimulation_receipt
+        .as_mut()
+        .unwrap()
+        .headwind_audits;
+    let (a, b) = records.split_at_mut(1);
+    std::mem::swap(&mut a[0].target, &mut b[0].target);
+    assert!(tampered.verify_headwind_targets().is_ok()); // Both addresses remain occupied.
+    assert!(tampered.verify_dynamic_bank_release().is_err());
+    tampered = cart.clone();
+    tampered
+        .bisimulation_receipt
+        .as_mut()
+        .unwrap()
+        .headwind_audits
+        .pop();
+    assert!(tampered.verify_dynamic_bank_release().is_err());
+
+    let record = &cart.bisimulation_receipt.as_ref().unwrap().headwind_audits[0];
+    for target in [
+        record.target,
+        HeadwindTarget::Conditional {
+            mount: MountPolicy::PermanentStatic,
+            slot_lo: PhysicalSlotIndex::new(34),
+        },
+        HeadwindTarget::Conditional {
+            mount: MountPolicy::DynamicBank(bank),
+            slot_lo: PhysicalSlotIndex::new(33),
+        },
+        HeadwindTarget::NativeProjection,
+    ] {
+        let mut alternate = cart.clone();
+        alternate
+            .bisimulation_receipt
+            .as_mut()
+            .unwrap()
+            .headwind_audits[1]
+            .target = target;
+        assert!(alternate.verify_headwind_targets().is_err());
+    }
+    let mut overlapping = cart.clone();
+    overlapping
+        .banks
+        .get_mut(&WireBankKey(bank))
+        .unwrap()
+        .get_mut(&layer)
+        .unwrap()[1] = pair(33);
+    overlapping
+        .bisimulation_receipt
+        .as_mut()
+        .unwrap()
+        .headwind_audits[1]
+        .target = HeadwindTarget::Conditional {
+        mount: MountPolicy::DynamicBank(bank),
+        slot_lo: PhysicalSlotIndex::new(33),
+    };
+    assert!(overlapping.verify_headwind_targets().is_err());
+
+    let mut unpinned = cart.clone();
+    unpinned
+        .bisimulation_receipt
+        .as_mut()
+        .unwrap()
+        .headwind_audits[1]
+        .replay
+        .as_mut()
+        .unwrap()
+        .deployed_inputs_sha256 = "b".repeat(64);
+    assert!(unpinned.verify_headwind_targets().is_err());
+
+    let mut precursor = cart.clone();
+    precursor
+        .bisimulation_receipt
+        .as_mut()
+        .unwrap()
+        .headwind_audits[0]
+        .replay = None;
+    assert!(precursor.verify_headwind_targets().is_ok());
+    precursor.compilation.as_mut().unwrap().mode = CompilationMode::ReleaseSealed;
+    assert!(precursor.verify_headwind_targets().is_err());
+
+    let mut failed = cart.clone();
+    failed.bank_release = None;
+    failed
+        .bisimulation_receipt
+        .as_mut()
+        .unwrap()
+        .headwind_audits[0]
+        .min_guard_differential_push = 0.;
+    assert!(
+        failed
+            .bind_dynamic_bank_release(
+                &routing,
+                InstalledSubstrate::read(dir.path()).unwrap(),
+                None,
+                None
+            )
+            .is_err()
+    );
+
+    let mut old = serde_json::to_value(record).unwrap();
+    old.as_object_mut().unwrap().remove("target");
+    old["native_projection"] = true.into();
+    assert_eq!(
+        serde_json::from_value::<HeadwindAudit>(old.clone())
+            .unwrap()
+            .target,
+        HeadwindTarget::NativeProjection
+    );
+    old["native_projection"] = false.into();
+    assert!(serde_json::from_value::<HeadwindAudit>(old).is_err());
+}

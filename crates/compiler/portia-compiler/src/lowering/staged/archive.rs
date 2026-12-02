@@ -22,6 +22,12 @@ use std::path::{Component, Path};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StageEvidenceArchive {
+    /// Original online fit order. Each batch binds the exact fitted executable before the next capture.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fit_batches: Vec<FrozenFitBatch>,
+    /// Combined executable observed by the traversal that issued these batches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frozen_executable_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retained_groups: Option<BTreeSet<usize>>,
     pub plan_sha256: String,
@@ -30,6 +36,13 @@ pub struct StageEvidenceArchive {
     pub histories: Vec<CaptureHistory>,
     pub stages: Vec<ArchivedStage>,
 }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FrozenFitBatch {
+    pub receiver_groups: BTreeSet<usize>,
+    pub executable_sha256: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ArchivedStage {
@@ -455,6 +468,34 @@ pub struct StagedFitRows {
 }
 
 impl StageEvidenceArchive {
+    /// Recover the authenticated executable order across independently fitted stages.
+    /// A legacy archive already encodes its single observed candidate's original order.
+    pub(crate) fn frozen_candidate(
+        &self,
+        allocation: &RegisterAllocationPlan,
+        candidate: &WireCartridgeManifestJson,
+    ) -> Result<Option<WireCartridgeManifestJson>, V2CompilerError> {
+        if self.fit_batches.is_empty() {
+            if self.frozen_executable_sha256.is_some() {
+                return Err(invalid("frozen executable has no fit batches"));
+            }
+            return Ok(None);
+        }
+        let actual: BTreeSet<_> = self.fit_batches.iter()
+            .flat_map(|b| b.receiver_groups.iter().copied()).collect();
+        let retained = self.retained_groups.clone()
+            .unwrap_or_else(|| (0..allocation.coalesced_groups.len()).collect());
+        if actual != retained {
+            return Err(invalid("frozen fit batches differ from the admitted receiver groups"));
+        }
+        let frozen = super::verify::project_frozen_batches(candidate, allocation, &self.fit_batches)?;
+        if self.frozen_executable_sha256.as_deref() != Some(frozen.physical_executable_sha256()?.as_str()) {
+            return Err(invalid("fit batches differ from their frozen combined executable"));
+        }
+        Ok(Some(frozen))
+    }
+
+
     fn bound_directory(
         &self,
         allocation: &RegisterAllocationPlan,
@@ -718,6 +759,11 @@ impl StageEvidenceArchive {
             expected_plan_sha256,
             expected_checkpoint_sha256,
         )?;
+        if let Some(frozen) = self.frozen_candidate(allocation, manifest)? {
+            if frozen.physical_executable_sha256()? != manifest.physical_executable_sha256()? {
+                return Err(invalid("candidate order differs from the measured fit batches"));
+            }
+        }
         measure_stage_interference(
             circuit,
             allocation,

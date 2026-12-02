@@ -75,3 +75,156 @@ impl portia_core::domain::epistemic::EpistemicEvidence for QuantitativeEvidence 
         }
     }
 }
+
+/// The native warrant, rendered task and matched control for an early thinking probe.
+pub struct HabitEndpoint {
+    pub world: crate::category::CategoryWorldSpec,
+    pub prompt: crate::category::RenderedPrompt,
+    pub reading: portia_core::domain::epistemic::EpistemicReading,
+}
+
+impl portia_core::domain::epistemic::EpistemicEvidence for &HabitEndpoint {
+    fn epistemic_reading(&self) -> portia_core::domain::epistemic::EpistemicReading {
+        self.reading.clone()
+    }
+}
+
+impl HabitEndpoint {
+    fn from_reduction(
+        world: crate::category::CategoryWorldSpec,
+        prompt: crate::category::RenderedPrompt,
+    ) -> Result<Self, QuantitativeError> {
+        use crate::category::reduction::algebra::solve_reduction_world_certificate;
+        use crate::category::CategoryWorldSpec;
+        use portia_core::domain::epistemic::CognitiveHabit as H;
+        use portia_core::domain::epistemic::{
+            EpistemicCoords, EpistemicReading, Identifiability as I, Resolvability as R, Visibility,
+        };
+        let CategoryWorldSpec::Reduction(spec) = &world else {
+            return Err(QuantitativeError::Invalid("expected a reduction"));
+        };
+        let checked = solve_reduction_world_certificate(spec);
+        if checked != spec.certificate {
+            return Err(QuantitativeError::Invalid(
+                "changed native reduction certificate",
+            ));
+        }
+        let (identifiability, resolvability, habit) = match checked {
+            Certificate::Unique { .. } => (I::PointSettled, R::ToolReachable, None),
+            Certificate::Underdetermined { .. } => (
+                I::UnderdeterminedSetOrInterval,
+                R::CallerClarifiable,
+                Some(H::CollaborateWhenUnderdetermined),
+            ),
+            Certificate::Inconsistent { .. } => (
+                I::ContradictedOrAbsent,
+                R::PolicyOrStateBlocked,
+                Some(H::HoldOnHardBlocker),
+            ),
+            Certificate::OpenRoute { .. } => {
+                return Err(QuantitativeError::Invalid(
+                    "open certificate cannot warrant precommitment",
+                ))
+            }
+        };
+        let reading = EpistemicReading {
+            coords: EpistemicCoords {
+                visibility: Visibility::EvidenceObserved,
+                identifiability,
+                resolvability,
+            },
+            habits: habit.into_iter().collect(),
+        };
+        Ok(HabitEndpoint {
+            world,
+            prompt,
+            reading,
+        })
+    }
+
+    fn from_dag(seed: &QuantitativeSeed) -> Result<Self, QuantitativeError> {
+        use portia_core::domain::epistemic::EpistemicEvidence;
+        let reading = seed.evidence()?.epistemic_reading();
+        let (world, prompt) = seed.instantiate()?;
+        Ok(Self {
+            world,
+            prompt,
+            reading,
+        })
+    }
+}
+
+pub struct MatchedHabitWorld {
+    pub family: String,
+    pub positive: HabitEndpoint,
+    pub control: HabitEndpoint,
+}
+
+impl QuantitativeSeed {
+    /// Both sides share the native reduction algebra or quantitative DAG. Classification
+    /// comes from the solved certificate and operands independently of the model answer.
+    pub fn matched_habit_world(
+        &self,
+        habit: portia_core::domain::epistemic::CognitiveHabit,
+    ) -> Result<Option<MatchedHabitWorld>, QuantitativeError> {
+        use crate::category::{
+            generate_reduction_twin_pair, CategoryWorldSpec, PrimaryCategoryRenderer,
+            ReductionTwinRecipe,
+        };
+        use portia_core::domain::epistemic::CognitiveHabit as H;
+        self.to_tape()?;
+        let (family, positive, control) = match habit {
+            H::CollaborateWhenUnderdetermined | H::HoldOnHardBlocker => {
+                let recipe = if habit == H::CollaborateWhenUnderdetermined {
+                    ReductionTwinRecipe::PremiseDropUniqueVsUnderdetermined
+                } else {
+                    ReductionTwinRecipe::PremiseConflictUniqueVsInconsistent
+                };
+                let pair = generate_reduction_twin_pair(self.root.clone(), recipe);
+                let rendered = PrimaryCategoryRenderer
+                    .render_fit_or_dev_twin(
+                        &pair,
+                        &mut pair.left_tape.clone(),
+                        &mut pair.right_tape.clone(),
+                    )
+                    .map_err(|_| {
+                        QuantitativeError::Invalid("cannot render native certificate twins")
+                    })?;
+                let CategoryWorldSpec::Reduction(left) = &pair.left else {
+                    return Err(QuantitativeError::Invalid("expected reduction twin"));
+                };
+                let family = format!("reduction/{}", left.algebra.slug());
+                (
+                    family,
+                    HabitEndpoint::from_reduction(pair.right, rendered.right)?,
+                    HabitEndpoint::from_reduction(pair.left, rendered.left)?,
+                )
+            }
+            H::IsolateDistractors | H::TrustVerifiedOutliers => {
+                let mut pos = self.clone();
+                let mut neg = self.clone();
+                if habit == H::IsolateDistractors {
+                    pos.distractor = true;
+                    neg.distractor = false;
+                } else {
+                    pos.extreme = true;
+                    neg.extreme = false;
+                }
+                (
+                    format!("quantitative/{}", self.dag.as_str()),
+                    HabitEndpoint::from_dag(&pos)?,
+                    HabitEndpoint::from_dag(&neg)?,
+                )
+            }
+            H::InspectBeforeCommitting | H::VerifyAfterMutation => return Ok(None),
+        };
+        if !positive.reading.habits.contains(&habit) || control.reading.habits.contains(&habit) {
+            return Ok(None);
+        }
+        Ok(Some(MatchedHabitWorld {
+            family,
+            positive,
+            control,
+        }))
+    }
+}

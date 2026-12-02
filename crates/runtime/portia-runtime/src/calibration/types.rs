@@ -255,20 +255,33 @@ pub fn validate_alternating_chatml_roles(prefix_wire: &str) -> Result<()> {
     Ok(())
 }
 
-/// Checkpoint encoding of the complete router-owned header and the forced plan delimiter.
+/// A complete constrained label sampled on a fork of the physical pre-action cursor.
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+pub struct CalibrationModeChoice {
+    pub mode: Mode,
+    pub legal: portia_core::LegalModeSet,
+    pub token_ids: Vec<u32>,
+}
+
+/// Checkpoint encoding of the complete router-owned header and forced plan delimiter.
 pub struct CalibrationTurnTokens {
     pub(super) mode: Mode,
     pub(super) tokens: Vec<(u32, String)>,
     pub(super) newline_id: u32,
+    pub(super) competing_modes: Option<portia_core::LegalModeSet>,
 }
 
 impl CalibrationTurnTokens {
+    pub fn observe_post_mode(mut self, legal:portia_core::LegalModeSet)->Self {
+        self.competing_modes=Some(legal);self
+    }
+
     pub fn new(mode: Mode, tokens: Vec<(u32, String)>, newline_id: u32) -> Result<Self> {
         let wire: String = tokens.iter().map(|(_, s)| s.as_str()).collect();
         if wire != format!(" {}]", mode.as_str()) {
             return Err(CalibrationError::ModeHeaderMismatch { mode, wire }.into());
         }
-        Ok(Self { mode, tokens, newline_id })
+        Ok(Self { mode, tokens, newline_id, competing_modes:None })
     }
 }
 
@@ -363,11 +376,14 @@ pub struct RejectedThinkingObservation {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CalibrationTurnCapture {
+    pub completed_choice: Option<CalibrationModeChoice>,
     /// Worker-acknowledged history, including cached spans and the last observation.
     pub history_spans: Vec<EpisodeWireSpan>,
     /// Raw model top-k at the mode fork, before forcing any oracle label.
     pub router_top_token_ids: Vec<u32>,
     pub post_think: Option<CalibrationThinkingTrace>,
+    /// Actual last state of the Post opening frame, before the first model-owned thought token.
+    pub thinking_entry_layers: LayerMap<CapturedLayerState>,
     pub wire_style: QwenTurnWireStyle,
     pub oracle_mode: Mode,
     pub generated_plan_line: String,
