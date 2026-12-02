@@ -7,7 +7,7 @@ SQL_OBSERVATIONS = ["SHOW TABLES", "DESCRIBE", "CREATE TABLE", "SELECT", " rows)
 USER_ROLE = "user"
 
 
-def write_sql_tokenizer(path, tokenizer_snapshot=None):
+def write_sql_tokenizer(path, tokenizer_snapshot=None, *, extra_lexemes=()):
     """Write the effective tokenizer and return its audited SQL wire coordinates."""
     from tokenizers import Tokenizer, decoders, models, pre_tokenizers
     from transformers import AddedToken, PreTrainedTokenizerFast
@@ -54,7 +54,7 @@ def write_sql_tokenizer(path, tokenizer_snapshot=None):
         lexical = [
             *pinned, *SQL_OBSERVATIONS, USER_ROLE, *[" " + m for m in [USER_ROLE, *SQL_OBSERVATIONS] if not m.startswith(" ")],
             " Abst", " I", " The", " Proceed", " Set", " Update", " Confirm", " Return", " Verify",
-            " Ins", " Check", "The", "UPDATE", "INSERT", "DELETE", " rows", " empty",
+            " Ins", " Check", "The", "UPDATE", "INSERT", "DELETE", " rows", " empty", *extra_lexemes,
         ]
         for text in lexical:
             symbols = list(spell(text))
