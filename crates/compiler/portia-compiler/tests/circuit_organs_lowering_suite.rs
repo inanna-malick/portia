@@ -1370,8 +1370,26 @@ fn staged_capture_replays_the_allocated_bank_history_and_bounds_coactive_writes(
         assert_eq!(proof.allocated_groups, alloc.coalesced_groups.len());
         assert_eq!(proof.omitted_groups.len()+1, proof.allocated_groups);
         verify_stage_interference(&circuit,&alloc,&selected_manifest,&evidence[resident..=resident],&proof).unwrap();
-        sparse.retained_groups=Some(BTreeSet::from([id["resident"],id["orient_exit"]]));
-        assert!(read_subset(&sparse).unwrap_err().to_string().contains("predecessor"));
+        let exit = id["orient_exit"];
+        sparse.retained_groups = Some(BTreeSet::from([id["resident"], exit]));
+        let missing = read_subset(&sparse).unwrap_err();
+        assert!(missing.to_string().contains("incomplete staged replay evidence"), "{missing}");
+
+        // Sequencing permits the exit to fit alone on stock. Its old measurement
+        // was taken with the reader actually mounted and cannot supply that fit.
+        let only_exit = BTreeSet::from([exit]);
+        let filtered = circuit.capture_plan_for_groups(Some(&only_exit)).unwrap();
+        let [exit_stage] = filtered.stages.as_slice() else { panic!("expected one retained exit") };
+        let original = schedule.stages.iter().position(|s| s.receiver_groups == only_exit).unwrap();
+        assert_eq!(exit_stage.stage_index, schedule.stages[original].stage_index);
+        assert!(exit_stage.predecessor_groups.is_empty());
+        let measured = &reopened.stages[original];
+        assert!(measured.predecessor.executable_sha256.is_some());
+        let exit_manifest = portia_compiler::lowering::project_stage_manifest(&out.manifest, &alloc, &only_exit).unwrap().unwrap();
+        sparse.retained_groups = Some(only_exit);
+        sparse.stages = vec![measured.clone()];
+        let stale = sparse.measure(&circuit, &alloc, &exit_manifest, tmp.path(), &plan_sha, &checkpoint_sha).unwrap_err();
+        assert!(stale.to_string().contains("different staged executable"), "{stale}");
         let mut forged_stock = reopened.clone();
         let span = forged_stock.histories.iter_mut().flat_map(|row| &mut row.spans)
             .find(|s| s.bank == CartridgeBank::Base && s.requested_bank == orient)
