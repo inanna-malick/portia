@@ -217,7 +217,10 @@ pub(super) fn share(grammar: String, relation_scopes: usize) -> String {
                 if let Some((continuation, exit)) = rhs.rsplit_once(" | ").filter(|(_, exit)| {
                     !exit.is_empty() && exit.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
                 }) {
-                    if s.family.starts_with("pn_") {
+                    // Before the first FROM, every possible source frame can still
+                    // predict a scalar continuation. Keep their comma as a single
+                    // prediction in the ordered root.
+                    if s.family.starts_with("pn_") && !s.family.ends_with("_ord_ms") {
                         record_physical_continuation(alternatives, continuation, position);
                     } else {
                         alternatives.entry(continuation.to_owned()).or_default().push(position);
