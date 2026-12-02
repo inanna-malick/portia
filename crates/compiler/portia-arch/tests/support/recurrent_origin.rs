@@ -26,6 +26,7 @@ fn native_receipt(overlay: &CompilationReceipt, executable: &str) -> Compilation
         executable_sha256: native.executable_sha256.clone(),
         allocation_sha256: allocation.clone(),
         stages: vec![StageInterferenceReceipt {
+            payload_guard_margins: Vec::new(),
             stage_index: 0,
             receiver_groups: BTreeSet::from([0]),
             predecessor_groups: BTreeSet::new(),

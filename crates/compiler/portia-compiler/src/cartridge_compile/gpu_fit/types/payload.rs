@@ -94,6 +94,21 @@ pub struct PayloadForkSource {
 }
 
 impl FitEvidence {
+    pub(crate) fn payload_guard_omission(&self, name: &str, rows: &super::FitSelectors) -> Option<crate::wire::fitting::FitOmission> {
+        use crate::wire::fitting::FitOmission;
+        PayloadCorrectionDuty::from_leaf_name(name)?;
+        if !self.physical_histories.payload_readouts.contains_key(name) { Some(FitOmission::MissingMeasurements) }
+        else if self.physical_histories.rows.get(name).into_iter().flatten().flatten().any(|&id|
+            self.physical_histories.tapes.get(id).is_none_or(|h| h.spans.iter().any(|span| span.bank != CartridgeBank::Base))) {
+            // The v2 staged recorder identifies its source tapes with the installed stock resolver.
+            // Preserve the historical resolved banks rather than replaying a different source.
+            Some(FitOmission::UpstreamUnavailable)
+        }
+        else if rows.guard_positive.is_empty() { Some(FitOmission::NoGuardPositive) }
+        else if rows.guard_negative.is_empty() { Some(FitOmission::NoGuardNegative) }
+        else { None }
+    }
+
     pub(crate) fn validate_payload_readouts(&self) -> Result<()> {
         let physical = &self.physical_histories;
         let mut claimed = BTreeSet::new();

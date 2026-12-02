@@ -202,8 +202,8 @@ impl<'a> StageForwardRequest<'a> {
             mount,
             placement,
             deflation_bases: BTreeMap::new(),
+            logit_contrasts:margin::requests(stage,alloc,&inputs,evidence,&histories)?,
             histories,
-            logit_contrasts:margin::requests(stage,alloc,&inputs,evidence)?,
             inputs,
         })
     }
@@ -533,8 +533,15 @@ impl StageForwardRequest<'_> {
                 }
             })
             .collect();
+        let mut payload_margins = BTreeMap::<usize, Vec<_>>::new();
+        for contrast in &self.logit_contrasts {
+            if let Some(readout) = &contrast.payload {
+                payload_margins.entry(contrast.leaf).or_default().push(readout.clone());
+            }
+        }
         let arm = ArchivedStagePass {
-            observed_margins:self.logit_contrasts.iter().map(|p|(p.leaf,p.contrast.clone())).collect(),
+            payload_margins,
+            observed_margins:self.logit_contrasts.iter().filter(|m| m.payload.is_none()).map(|p|(p.leaf,p.contrast.clone())).collect(),
             margin_receivers,
             relational: Default::default(),
             executable_sha256: self.mount.executable_sha256().map(str::to_owned),

@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Linker table binding `(TriggerHandle, LayerIndex) -> RuleCaptureData` and `(KeySpanLocus, GQA) -> KeySpanCapture`.
 #[derive(Debug, Clone, Default)]
 pub struct CaptureRegistry {
+    pub(crate) payload_margins: super::staged::online::margin::payload::MeasuredPayloadMargins,
     pub(crate) observed_margins:BTreeMap<usize,super::staged::online::margin::NativeMarginTrace>,
     pub(crate) expected_headwind: BTreeMap<(TriggerHandle, LayerIndex), crate::solvers::mlp::headwind::HeadwindEvidence>,
     pub(crate) measured_directions: BTreeMap<(String, LayerIndex), Vec<f64>>,

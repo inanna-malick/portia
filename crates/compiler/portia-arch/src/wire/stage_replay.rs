@@ -1,10 +1,34 @@
 //! Measured receiver changes on matched causal and deployed token/bank replays.
 use portia_core::provenance::is_valid_sha256_hex;
 use serde::{Deserialize, Serialize};
+use portia_core::TokenId;
 use std::collections::BTreeSet;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct PayloadGuardMargin {
+    pub receiver: String,
+    pub world_id: String,
+    pub cursor_sha256: String,
+    pub preferred: TokenId,
+    pub sampled: TokenId,
+    pub predecessor_margin: f64,
+    pub deployed_margin: f64,
+}
+
+impl PayloadGuardMargin {
+    pub fn passes(&self) -> bool {
+        self.preferred != self.sampled && !self.world_id.is_empty() && !self.receiver.is_empty()
+            && is_valid_sha256_hex(&self.cursor_sha256) && self.predecessor_margin.is_finite()
+            && self.deployed_margin.is_finite() && self.deployed_margin > 0.
+            && self.deployed_margin >= self.predecessor_margin
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StageInterferenceReceipt {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub payload_guard_margins: Vec<PayloadGuardMargin>,
     pub stage_index: usize,
     pub receiver_groups: BTreeSet<usize>,
     pub predecessor_groups: BTreeSet<usize>,
@@ -53,6 +77,7 @@ impl StageInterferenceReport {
             };
             if (self.omitted_groups.is_empty() && s.stage_index != index)
                 || (index > 0 && s.stage_index <= self.stages[index - 1].stage_index)
+                || s.payload_guard_margins.iter().any(|guard| !guard.passes())
                 || s.allocation_sha256 != allocation_sha256
                 || s.receiver_groups.is_empty()
                 || !seen.is_disjoint(&s.receiver_groups)
