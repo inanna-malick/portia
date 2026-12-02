@@ -19,6 +19,7 @@ Reads `portia-lab nursery --out-json eval_*.json` (`ProceduralTreeSweepReport`) 
 from __future__ import annotations
 
 from contextlib import ExitStack
+from dataclasses import asdict
 import json
 import math
 from pathlib import Path
@@ -41,6 +42,7 @@ from ..frontier_db import (
     _is_pass_verdict,
     _is_failed_verdict,
     _verdict_tier,
+    records_stock_nursery_run,
 )
 from ..model_hooks import (
     CartridgeBankMounter,
@@ -73,7 +75,8 @@ from .harvest import (
     _extract_stop_token_from_reason,
     _infer_category_targets,
     _infer_category_targets_and_cursor,
-    _load_cartridge_manifest_fail_closed,
+    pair_cartridge_source,
+    resolve_replay_cartridge,
     _load_xray_eval_source_impl,
     _normalize_category_model_family,
     _resolve_epoch_cartridge_path,
@@ -143,12 +146,14 @@ def run_branch_xray_cli(args: Any) -> Dict[str, Any]:
 
     default_model_id: Optional[str] = None
     default_cart_path: Optional[str] = None
+    recorded_stock = False
     if getattr(args, "db", "") and getattr(args, "where", ""):
         from ..frontier_db import select_xray_pairs_from_frontier_where
 
         pairs = select_xray_pairs_from_frontier_where(args.db, args.where, top_k=args.top_k)
         if not pairs:
-            out_empty: Dict[str, Any] = {"where": args.where, "lenses": lenses, "pairs": []}
+            out_empty: Dict[str, Any] = {"where": args.where, "lenses": lenses, "groups": [], "pairs": [],
+                                         "comparison": "No matching rooms were analyzed."}
             if atlas_bundle is not None:
                 out_empty["atlas_pt"] = atlas_bundle.source_path
             (out_dir / "branch_xray_summary.json").write_text(json.dumps(out_empty, indent=2), encoding="utf-8")
@@ -171,6 +176,7 @@ def run_branch_xray_cli(args: Any) -> Dict[str, Any]:
             return {"spot_check": spot, "pairs": []}
         default_model_id = report.get("model_id")
         default_cart_path = report.get("cartridge_path")
+        recorded_stock = report.get("recorded_stock", False) or records_stock_nursery_run(report)
 
         if args.episode is not None and args.fail_node is not None:
             ep_match = next(e for e in report["episodes"] if int(e["episode_index"]) == int(args.episode))
@@ -214,7 +220,7 @@ def run_branch_xray_cli(args: Any) -> Dict[str, Any]:
                     "fail_fork_turn": fork_t,
                     "fail_verdict": fc.get("verdict"),
                     "active_bank": fc.get("active_bank") or report.get("active_bank"),
-                    "cartridge_path": fc.get("cartridge_path") or ep_match.get("cartridge_path") or report.get("cartridge_path"),
+                    **pair_cartridge_source(report, ep_match, fc),
                     "k_div": fc.get("k_div", 0),
                     "raw_stop_token_id": fc.get("raw_stop_token_id"),
                     "decision_cursor_pos": fc.get("decision_cursor_pos"),
@@ -227,7 +233,7 @@ def run_branch_xray_cli(args: Any) -> Dict[str, Any]:
         out_empty = {
             "spot_check": spot,
             "model_id": getattr(args, "model", None) or default_model_id or "Qwen/Qwen3-0.6B",
-            "cartridge": getattr(args, "cartridge", None) or default_cart_path,
+            "comparison": "No matching rooms were analyzed.",
             "groups": [],
             "lenses": lenses,
             "pairs": [],
@@ -237,9 +243,11 @@ def run_branch_xray_cli(args: Any) -> Dict[str, Any]:
         (out_dir / "branch_xray_summary.json").write_text(json.dumps(out_empty, indent=2), encoding="utf-8")
         return out_empty
 
-    # Group pairs by `(model_id, cartridge_path)` so multi-scale SQL WHERE slices (`0.8B/2B/4B`) never
-    # reuse `pairs[0]`'s checkpoint or cartridge across scales, and validate every cartridge fail-closed!
-    grouped_pairs: Dict[Tuple[str, Optional[str]], List[Tuple[int, Dict[str, Any]]]] = {}
+    # Resolve every recorded identity before model loading or figure publication. A reused
+    # path in two archived runs can denote different bytes, even on the same checkpoint.
+    grouped_pairs = {}
+    relocation = getattr(args, "cartridge", None) or None
+    counterfactual = getattr(args, "counterfactual_cartridge", None) or None
     for idx, pm in enumerate(pairs):
         eff_model_id = (
             getattr(args, "model", None)
@@ -247,16 +255,17 @@ def run_branch_xray_cli(args: Any) -> Dict[str, Any]:
             or default_model_id
             or "Qwen/Qwen3.5-0.8B-Base"
         )
-        eff_cart_path = (
-            getattr(args, "cartridge", None)
-            or pm.get("cartridge_path")
-            or default_cart_path
+        identity = (
+            pm.get("cartridge_path", default_cart_path),
+            pm.get("cartridge_sha256"),
+            pm.get("recorded_stock", recorded_stock),
         )
-        grouped_pairs.setdefault((str(eff_model_id), eff_cart_path), []).append((idx, pm))
+        grouped_pairs.setdefault((str(eff_model_id), identity), []).append((idx, pm))
 
-    manifests_by_group: Dict[Tuple[str, Optional[str]], Optional[Dict[str, Any]]] = {}
-    for grp_key in grouped_pairs:
-        manifests_by_group[grp_key] = _load_cartridge_manifest_fail_closed(grp_key[1])
+    groups = []
+    for (model_id, identity), items in grouped_pairs.items():
+        manifest, replay = resolve_replay_cartridge(*identity, relocation, counterfactual)
+        groups.append((model_id, manifest, replay, items))
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     indexed_records: List[Tuple[int, Dict[str, Any]]] = []
@@ -265,8 +274,8 @@ def run_branch_xray_cli(args: Any) -> Dict[str, Any]:
     tokenizer: Any = None
     n_layers_model = 0
 
-    for (grp_model_id, grp_cart_path), grp_items in grouped_pairs.items():
-        manifest = manifests_by_group[(grp_model_id, grp_cart_path)]
+    for grp_model_id, manifest, replay, grp_items in groups:
+        grp_cart_path = replay.analyzed_path
         if loaded_model_id != grp_model_id or model is None:
             if model is not None:
                 del model
@@ -309,6 +318,7 @@ def run_branch_xray_cli(args: Any) -> Dict[str, Any]:
             return rec_d
 
         for idx, pm in grp_items:
+            pm = dict(pm, cartridge_header=replay.plot_header())
             ep = pm["episode"]
             pass_nid = pm.get("pass_node_id")
             pair_fb_bank = pm.get("active_bank")
@@ -323,6 +333,7 @@ def run_branch_xray_cli(args: Any) -> Dict[str, Any]:
                 )
             except MissingTurnFraming as exc:
                 indexed_records.append((idx, {"model_id": grp_model_id, "cartridge_path": grp_cart_path,
+                                              "cartridge_provenance": asdict(replay),
                                               "tree_id": pm["tree_id"], "pass_node_id": pass_nid,
                                               "fail_node_id": pm["fail_node_id"], "figures": {},
                                               "unavailable": str(exc)}))
@@ -362,6 +373,7 @@ def run_branch_xray_cli(args: Any) -> Dict[str, Any]:
             rec_summary: Dict[str, Any] = {
                 "model_id": grp_model_id,
                 "cartridge_path": grp_cart_path,
+                "cartridge_provenance": asdict(replay),
                 "active_bank": active_b_pair,
                 "tree_id": pm["tree_id"],
                 "episode_index": pm["episode_index"],
@@ -646,14 +658,13 @@ def run_branch_xray_cli(args: Any) -> Dict[str, Any]:
 
     indexed_records.sort(key=lambda pair_r: pair_r[0])
     rendered_records = [r for _, r in indexed_records]
-    first_grp = next(iter(grouped_pairs.keys()), ("Qwen/Qwen3.5-0.8B-Base", None))
     out_manifest: Dict[str, Any] = {
         "spot_check": spot,
-        "model_id": first_grp[0] if len(grouped_pairs) == 1 else "multi_scale_grouped",
-        "cartridge": first_grp[1] if len(grouped_pairs) == 1 else "multi_scale_grouped",
+        "model_id": groups[0][0] if len(groups) == 1 else "multi_scale_grouped",
+        "cartridge": groups[0][2].analyzed_path if len(groups) == 1 else "multi_scale_grouped",
         "groups": [
-            {"model_id": k[0], "cartridge": k[1], "count": len(v)}
-            for k, v in grouped_pairs.items()
+            {"model_id": model_id, "cartridge": replay.analyzed_path, "cartridge_provenance": asdict(replay), "count": len(items)}
+            for model_id, _, replay, items in groups
         ],
         "lenses": lenses,
         "pairs": rendered_records,

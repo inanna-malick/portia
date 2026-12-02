@@ -686,6 +686,9 @@ class TestCategoryXrayAndMounterGuard(unittest.TestCase):
 
             self.assertGreaterEqual(len(summary.get("pairs", [])), 1)
             pair0 = summary["pairs"][0]
+            recorded = pair0["cartridge_provenance"]
+            self.assertEqual(recorded["status"], "Verified")
+            self.assertTrue(any(recorded["recorded_sha256"][:12] in text for text in plot_texts))
             self.assertIn("overview", pair0.get("figures", {}))
             self.assertTrue(Path(pair0["figures"]["overview"]).read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
 
@@ -694,6 +697,30 @@ class TestCategoryXrayAndMounterGuard(unittest.TestCase):
                 "Pure Full-GQA Architecture (0 Gated-DeltaNet layers)",
                 combined_text,
             )
+
+            snapshot = Path(recorded["analyzed_path"])
+            snapshot.write_bytes(snapshot.read_bytes() + b"\n")
+            with patch.object(btx, "load_qwen_for_mech_interp") as loader:
+                with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                    run_branch_xray_cli(cli_args)
+                loader.assert_not_called()
+            from mech_interp.workbench import main
+            argv = ["workbench", "branch-xray", "--eval-json", str(current_failures),
+                    "--out-dir", str(out_dir), "--lenses", "overview,deltanet_erasure",
+                    "--episode", "0", "--fail-node", "1", "--pass-node", "0",
+                    "--counterfactual-cartridge", str(snapshot)]
+            with (
+                patch.object(btx, "load_qwen_for_mech_interp", side_effect=_fake_qwen3_loader),
+                patch.object(sys, "argv", argv),
+                _capture_matplotlib_texts() as plot_texts,
+            ):
+                main()
+            summary = json.loads((out_dir / "branch_xray_summary.json").read_text())
+            alternate = summary["pairs"][0]["cartridge_provenance"]
+            self.assertEqual(alternate["status"], "Counterfactual")
+            self.assertEqual(alternate["recorded_sha256"], recorded["recorded_sha256"])
+            self.assertEqual(alternate["analyzed_sha256"], hashlib.sha256(snapshot.read_bytes()).hexdigest())
+            self.assertGreaterEqual(sum("Counterfactual cartridge" in text for text in plot_texts), 2)
 
 
 if __name__ == "__main__":

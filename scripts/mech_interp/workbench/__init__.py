@@ -447,7 +447,9 @@ def main() -> None:
         bx.add_argument("--db", default="", help="Optional frontier.sqlite path for SQL-predicate X-ray selection")
         bx.add_argument("--where", default="", help="SQL WHERE filter over room_runs r (e.g. \"r.scale_tag='2b' AND r.tags_csv LIKE '%%warm_abstain_echo%%'\")")
         bx.add_argument("--model", default="", help="Checkpoint ID (defaults to report['model_id'])")
-        bx.add_argument("--cartridge", default="", help="Cartridge JSON path (defaults to report['cartridge_path'])")
+        cartridge = bx.add_mutually_exclusive_group()
+        cartridge.add_argument("--cartridge", help="Location of the recorded cartridge; relocated bytes must match its SHA-256")
+        cartridge.add_argument("--counterfactual-cartridge", metavar="PATH|none", help="Analyze these substitute weights and label the figures counterfactual")
         bx.add_argument("--out-dir", required=True, help="Output directory for .png X-rays & spotcheck JSON")
         bx.add_argument(
             "--lenses",

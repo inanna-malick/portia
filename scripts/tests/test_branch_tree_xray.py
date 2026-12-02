@@ -1,3 +1,4 @@
+import hashlib
 import json
 import sqlite3
 from pathlib import Path
@@ -14,7 +15,7 @@ from mech_interp.branch_tree_xray import (
     ALL_XRAY_LENSES,
     load_xray_eval_source,
     _compute_branch_forward_and_span_atp,
-    _load_cartridge_manifest_fail_closed,
+    resolve_replay_cartridge,
     discover_differential_branch_pairs,
     parse_requested_lenses,
     reconstruct_node_lineage_spans,
@@ -26,7 +27,7 @@ from mech_interp.branch_tree_xray import (
     run_branch_xray_cli,
     spot_check_eval_report_context_windows,
 )
-from mech_interp.branch_tree_xray.harvest import comparison_labels
+from mech_interp.branch_tree_xray.harvest import comparison_labels, pair_cartridge_source
 from mech_interp.frontier_db import (
     SCHEMA_SQL,
     index_eval_report_into_db,
@@ -122,6 +123,46 @@ def _archive_frontier(db: Path, archive: Path, *, legacy_outcomes: bool) -> None
 
 
 class TestBranchTreeXray(unittest.TestCase):
+    def test_cartridge_identity_and_explicit_substitution(self):
+        with tempfile.TemporaryDirectory() as td:
+            original = Path(td) / "source.json"
+            moved = Path(td) / "relocated.json"
+            original.write_bytes(b'{"banks":{}}\n')
+            moved.write_bytes(original.read_bytes())
+            digest = hashlib.sha256(original.read_bytes()).hexdigest()
+            report = {"cartridge_path": str(original), "cartridge_sha256": digest}
+            self.assertEqual(pair_cartridge_source(report, {}, {"cartridge_sha256": None}), report)
+            with self.assertRaisesRegex(ValueError, "conflicting recorded"):
+                pair_cartridge_source(report, {}, {"cartridge_sha256": "f" * 64})
+            manifest, verified = resolve_replay_cartridge(str(original), digest, False, str(moved), None)
+            self.assertEqual(manifest, {"banks": {}})
+            self.assertEqual((verified.status, verified.analyzed_sha256), ("Verified", digest))
+            original.write_bytes(b'{"banks":{}}')
+            changed = hashlib.sha256(original.read_bytes()).hexdigest()
+            with self.assertRaisesRegex(ValueError, "cartridge SHA-256 mismatch"):
+                resolve_replay_cartridge(str(original), digest, False, None, None)
+            _, alternate = resolve_replay_cartridge(str(original), digest, False, None, str(original))
+            self.assertEqual((alternate.status, alternate.recorded_sha256, alternate.analyzed_sha256),
+                             ("Counterfactual", digest, changed))
+            self.assertIn(digest[:12], alternate.plot_header())
+            self.assertIn(changed[:12], alternate.plot_header())
+            _, legacy = resolve_replay_cartridge(str(original), None, False, None, None)
+            self.assertEqual(legacy.status, "LegacyUnverified")
+            self.assertIn("unverified", legacy.plot_header())
+            with self.assertRaisesRegex(ValueError, "--counterfactual-cartridge"):
+                resolve_replay_cartridge(str(original), None, False, str(moved), None)
+            with self.assertRaises(FileNotFoundError):
+                resolve_replay_cartridge(str(original) + ".missing", digest, False, None, None)
+            _, unknown = resolve_replay_cartridge(None, None, False, None, None)
+            self.assertEqual(unknown.status, "LegacyUnverified")
+            self.assertIsNone(unknown.analyzed_sha256)
+            for path in ("stock", "none"):
+                manifest, stock = resolve_replay_cartridge(path, None, False, None, None)
+                self.assertIsNone(manifest)
+                self.assertEqual(stock.status, "Stock")
+                with self.assertRaisesRegex(ValueError, "--counterfactual-cartridge"):
+                    resolve_replay_cartridge(path, None, False, str(moved), None)
+
     def test_frontier_reads_historical_one_row_footers_only_with_one_visible_row(self):
         from mech_interp.sql_organs.wire_templates import OBS_CLOSE, OBS_OPEN, psql_read_count
 
@@ -651,12 +692,6 @@ class TestBranchTreeXray(unittest.TestCase):
         import torch
         from transformers import Qwen3_5ForCausalLM, Qwen3_5TextConfig
 
-        self.assertIsNone(_load_cartridge_manifest_fail_closed(None))
-        self.assertIsNone(_load_cartridge_manifest_fail_closed("none"))
-        self.assertIsNone(_load_cartridge_manifest_fail_closed("stock"))
-        with self.assertRaises(FileNotFoundError):
-            _load_cartridge_manifest_fail_closed("/nonexistent/path/missing_cartridge.json")
-
         class _AsciiTok:
             vocab_size = 64
 
@@ -735,6 +770,7 @@ class TestBranchTreeXray(unittest.TestCase):
             c_2b.write_text(json.dumps(cart_manifest), encoding="utf-8")
             rep_08b["cartridge_path"] = str(c_08b)
             rep_2b["cartridge_path"] = str(c_2b)
+            rep_2b["cartridge_sha256"] = hashlib.sha256(c_2b.read_bytes()).hexdigest()
 
             ev_08b = td_p / "eval_08b.json"
             ev_2b = td_p / "eval_2b.json"
@@ -813,6 +849,13 @@ class TestBranchTreeXray(unittest.TestCase):
                 summary = run_branch_xray_cli(cli_args)
             self.assertEqual(loaded_models, ["Qwen/Qwen3.5-0.8B-Base", "Qwen/Qwen3.5-2B-Base"])
             self.assertEqual(len(summary["groups"]), 2)
+            self.assertEqual([p["cartridge_provenance"]["status"] for p in summary["pairs"]],
+                             ["LegacyUnverified", "Verified"])
+            with patch("mech_interp.branch_tree_xray.load_qwen_for_mech_interp") as load_model:
+                c_2b.write_bytes(c_2b.read_bytes() + b"\n")
+                with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                    run_branch_xray_cli(cli_args)
+                load_model.assert_not_called()
             self.assertEqual(
                 [(p["model_id"], p["cartridge_path"], p["pass_node_id"]) for p in summary["pairs"]],
                 [

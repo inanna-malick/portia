@@ -13,6 +13,7 @@ def render_deltanet_householder_erasure_vs_gqa_card(
     *,
     r3c_label: str = "R3c Post-SQL-Error (Repair vs Repeat)",
     r8a_label: str = "R8a RepeatedTurn Post-SELECT (WRITE vs READ)",
+    subtitle: str | None = None,
 ) -> str:
     """
     Render Gate-1 Card `fig7_deltanet_householder_erasure_vs_gqa_echo.png`:
@@ -192,7 +193,8 @@ def render_deltanet_householder_erasure_vs_gqa_card(
     )
 
     fig.suptitle(
-        "Hybrid Gated-DeltaNet Householder Key-Erasure vs. Penultimate/Final Full-GQA Conformity Echo",
+        "Hybrid Gated-DeltaNet Householder Key-Erasure vs. Penultimate/Final Full-GQA Conformity Echo"
+        + ("\n" + subtitle if subtitle else ""),
         fontsize=12.2,
         fontweight="bold",
     )

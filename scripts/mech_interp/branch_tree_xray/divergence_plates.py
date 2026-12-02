@@ -82,7 +82,8 @@ def render_sibling_deltanet_erasure_card(
         ax_gqa.legend(loc="upper left", fontsize=8.0)
         ax_gqa.grid(axis="y", alpha=0.25)
         fig.suptitle(
-            f"Lens 4: {_pkg.PURE_FULL_GQA_ANNOTATION} | {pair_meta['tree_id']} n={pair_meta['fail_node_id']}",
+            f"Lens 4: {_pkg.PURE_FULL_GQA_ANNOTATION} | {pair_meta['tree_id']} n={pair_meta['fail_node_id']}"
+            + ("\n" + pair_meta["cartridge_header"] if "cartridge_header" in pair_meta else ""),
             fontsize=11.0,
             fontweight="bold",
         )
@@ -159,6 +160,7 @@ def render_sibling_deltanet_erasure_card(
         r8a_analysis=fail_ana,
         r3c_label=r3c_lbl,
         r8a_label=r8a_lbl,
+        subtitle=pair_meta.get("cartridge_header"),
     )
     return {
         "figure": str(out_png),
@@ -474,7 +476,8 @@ def render_payload_bpe_divergence_card(
 
     fig.suptitle(
         f"Mid-Payload BPE-Divergence X-Ray: {pair_meta['tree_id']} n={pair_meta['fail_node_id']} (Turn {div_spec['turn_index']}, "
-        f"LCP={div_spec['lcp_bpe_tokens']} BPE toks) | Ref={pos_lbl!r} vs Obs={neg_lbl!r}",
+        f"LCP={div_spec['lcp_bpe_tokens']} BPE toks) | Ref={pos_lbl!r} vs Obs={neg_lbl!r}"
+        + ("\n" + pair_meta["cartridge_header"] if "cartridge_header" in pair_meta else ""),
         fontsize=11.5,
         fontweight="bold",
     )

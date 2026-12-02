@@ -569,7 +569,8 @@ def render_sibling_branch_xray_card(
     )
     fig.suptitle(
         f"{card_hdr} (d={pair_meta['depth']}, parent={pair_meta['parent_node_id']}, "
-        f"lineage={pair_meta['lineage']}) | Target={pos_m} vs Actual={neg_m}",
+        f"lineage={pair_meta['lineage']}) | Target={pos_m} vs Actual={neg_m}"
+        + ("\n" + pair_meta["cartridge_header"] if "cartridge_header" in pair_meta else ""),
         fontsize=12,
         fontweight="bold",
     )

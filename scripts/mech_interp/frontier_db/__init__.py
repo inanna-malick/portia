@@ -561,6 +561,11 @@ def query_frontier_sql(db_path: str | Path, sql: str) -> List[Dict[str, Any]]:
         conn.close()
 
 
+def records_stock_nursery_run(report: Dict[str, Any]) -> bool:
+    return (report.get("schema_version") == "portia-nursery-report-v3" and report.get("self_check") is False
+            and report.get("cartridge_path") is None and report.get("cartridge_sha256") is None)
+
+
 def select_xray_pairs_from_frontier_where(
     db_path: str | Path, where_sql: str, *, top_k: int = 4
 ) -> List[Dict[str, Any]]:
@@ -574,7 +579,7 @@ def select_xray_pairs_from_frontier_where(
     conn = _query_connection(db_path)
     try:
         q = f"""
-        SELECT r.*, ru.eval_json_path, ru.failures_jsonl_path, ru.cartridge_path
+        SELECT r.*, ru.eval_json_path, ru.failures_jsonl_path, ru.cartridge_path, ru.cartridge_sha256
         FROM room_runs r
         JOIN runs ru ON ru.run_id = r.run_id
         WHERE r.passed = 0 AND ({where_sql})
@@ -595,6 +600,8 @@ def select_xray_pairs_from_frontier_where(
         pairs_out: List[Dict[str, Any]] = []
         for row in matched:
             rep = _load_rep(row["eval_json_path"])
+            if rep.get("cartridge_sha256") != row["cartridge_sha256"]:
+                raise ValueError(f"indexed cartridge digest differs from report for {row['run_id']}")
             ep = next(e for e in rep["episodes"] if e["tree_id"] == row["tree_id"])
             fc = next(n for n in ep["nodes"] if int(n["node_id"]) == int(row["node_id"]))
             pkt = next(
@@ -644,6 +651,8 @@ def select_xray_pairs_from_frontier_where(
                     "scale_tag": row["scale_tag"],
                     "model_id": row["model_id"],
                     "cartridge_path": row["cartridge_path"],
+                    "cartridge_sha256": row["cartridge_sha256"],
+                    "recorded_stock": records_stock_nursery_run(rep),
                     "pair_kind": "sql_where_filtered",
                     "where_predicate": where_sql,
                     "episode": ep,

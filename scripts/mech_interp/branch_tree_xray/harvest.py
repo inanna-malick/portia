@@ -4,8 +4,34 @@ from __future__ import annotations
 from .. import branch_tree_xray as _pkg
 from .lineage import _recorded_socket_span
 
+from dataclasses import dataclass
+from enum import StrEnum
+import hashlib
+import json
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+import re
+from typing import Any, Dict, List, Optional, Tuple, assert_never
+
+
+def _recorded_cartridge_digest(*digests: Optional[str]) -> Optional[str]:
+    recorded = None
+    for digest in digests:
+        if digest is None:
+            continue
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", digest):
+            raise ValueError("invalid recorded cartridge_sha256")
+        if recorded is not None and recorded != digest.lower():
+            raise ValueError("conflicting recorded cartridge SHA-256 values")
+        recorded = digest.lower()
+    return recorded
+
+
+def pair_cartridge_source(report, episode, node):
+    return {
+        "cartridge_path": node.get("cartridge_path") or episode.get("cartridge_path") or report.get("cartridge_path"),
+        "cartridge_sha256": _recorded_cartridge_digest(report.get("cartridge_sha256"),
+                                                      episode.get("cartridge_sha256"), node.get("cartridge_sha256")),
+    }
 
 
 def _normalize_category_model_family(raw_fam: Optional[str]) -> Optional[str]:
@@ -45,7 +71,7 @@ def _resolve_epoch_cartridge_path(
     if raw_cart is not None and str(raw_cart).strip():
         s = str(raw_cart).strip()
         if s.lower() in ("none", "stock"):
-            return None
+            return "none"
         cand = _pkg.Path(s)
         if cand.is_file():
             return str(cand)
@@ -174,6 +200,10 @@ def _extract_category_arm_fields(
         "raw_stop_token_id": _pick_stop_tid(),
         "active_bank": _pick_active_bank(),
         "cartridge_path": arm_cart,
+        "cartridge_sha256": _recorded_cartridge_digest(
+            ep_m.get("cartridge_sha256"), row.get("cartridge_sha256"), row.get(f"{side}_cartridge_sha256"),
+            arm_d.get("cartridge_sha256") if isinstance(arm_d, dict) else None,
+        ),
         "wire_text": str(p_txt),
         "raw_verdict": v_arm if isinstance(v_arm, dict) else {},
     }
@@ -453,6 +483,7 @@ def _load_xray_eval_source_impl(path: str | Path, *, fail_closed_capture: bool =
                 "active_bank": a_rec["active_bank"],
                 "requested_bank": a_rec["active_bank"] or "Base",
                 "cartridge_path": _pkg._resolve_epoch_cartridge_path(a_rec.get("cartridge_path"), ep_dir, row_cart),
+                "cartridge_sha256": a_rec["cartridge_sha256"],
                 "category_pos_target": pt,
                 "category_neg_target": nt,
             }
@@ -472,6 +503,9 @@ def _load_xray_eval_source_impl(path: str | Path, *, fail_closed_capture: bool =
         "failures_jsonl_path": str(p),
         "model_id": model_id or "Qwen/Qwen3-0.6B",
         "cartridge_path": default_cart,
+        "cartridge_sha256": ep_manifest.get("cartridge_sha256"),
+        "recorded_stock": ep_manifest.get("schema_version") == "portia-category-epoch-v1"
+            and "cartridge_sha256" in ep_manifest and ep_manifest["cartridge_sha256"] is None,
         "active_bank": _pkg.canonical_manifest_bank(ep_manifest["active_bank"]) if ep_manifest.get("active_bank") else None,
         "episodes": episodes,
         "retained_failures": [],
@@ -583,7 +617,7 @@ def discover_differential_branch_pairs(
                     "fail_fork_turn": fork_t,
                     "fail_verdict": fc.get("verdict"),
                     "active_bank": fc.get("active_bank") or report.get("active_bank"),
-                    "cartridge_path": fc.get("cartridge_path") or ep.get("cartridge_path") or report.get("cartridge_path"),
+                    **pair_cartridge_source(report, ep, fc),
                     "k_div": fc.get("k_div", 0),
                     "raw_stop_token_id": fc.get("raw_stop_token_id"),
                     "decision_cursor_pos": fc.get("decision_cursor_pos"),
@@ -598,19 +632,76 @@ def discover_differential_branch_pairs(
     return combined[: max(1, top_k)]
 
 
-def _load_cartridge_manifest_fail_closed(cart_path: Optional[str]) -> Optional[Dict[str, Any]]:
-    """
-    Load a `WireCartridgeManifestJson` fail-closed: returns `None` only when `cart_path` is empty
-    or explicitly `"none"` / `"stock"`. Raises `FileNotFoundError` if a non-stock path is missing.
-    """
-    if not cart_path:
+class CartridgeReplayStatus(StrEnum):
+    VERIFIED = "Verified"
+    COUNTERFACTUAL = "Counterfactual"
+    LEGACY_UNVERIFIED = "LegacyUnverified"
+    STOCK = "Stock"
+
+
+@dataclass(frozen=True)
+class CartridgeReplay:
+    status: CartridgeReplayStatus
+    recorded_path: Optional[str]
+    recorded_sha256: Optional[str]
+    recorded_stock: bool
+    analyzed_path: Optional[str]
+    analyzed_sha256: Optional[str]
+
+    def plot_header(self) -> str:
+        analyzed = self.analyzed_sha256[:12] if self.analyzed_sha256 else "stock"
+        match self.status:
+            case CartridgeReplayStatus.VERIFIED:
+                return f"Verified cartridge · SHA-256 {analyzed}"
+            case CartridgeReplayStatus.COUNTERFACTUAL:
+                recorded = self.recorded_sha256[:12] if self.recorded_sha256 else ("stock" if self.recorded_stock else "unverified")
+                return f"Counterfactual cartridge · recorded {recorded} · analyzed {analyzed}"
+            case CartridgeReplayStatus.LEGACY_UNVERIFIED:
+                return f"Legacy cartridge identity unverified · analyzed {analyzed}"
+            case CartridgeReplayStatus.STOCK:
+                return "Recorded stock · no cartridge mounted"
+        assert_never(self.status)
+
+
+def _manifest_path(value: Optional[str]) -> Optional[Path]:
+    if value is None or str(value).strip().lower() in ("", "none", "stock"):
         return None
-    norm = str(cart_path).strip()
-    if not norm or norm.lower() in ("none", "stock"):
-        return None
-    p = _pkg.Path(norm)
-    if not p.is_file():
-        raise FileNotFoundError(
-            f"Cartridge manifest does not exist (refusing to run Base W_0 under a Cartridge label): {norm}"
-        )
-    return _pkg.json.loads(p.read_text(encoding="utf-8"))
+    return Path(value)
+
+
+def resolve_replay_cartridge(
+    recorded_path: Optional[str], recorded_sha256: Optional[str], recorded_stock: bool,
+    relocation: Optional[str], counterfactual: Optional[str],
+) -> Tuple[Optional[Dict[str, Any]], CartridgeReplay]:
+    """Bind the decoded manifest to the exact bytes used in the replay receipt."""
+    if relocation is not None and counterfactual is not None:
+        raise ValueError("choose either --cartridge or --counterfactual-cartridge")
+    original = _manifest_path(recorded_path)
+    recorded_sha256 = _recorded_cartridge_digest(recorded_sha256)
+    if recorded_path is not None and str(recorded_path).strip().lower() in ("stock", "none"):
+        recorded_stock = True
+    if recorded_stock and (recorded_sha256 is not None or original is not None):
+        raise ValueError("recorded stock cartridge conflicts with the recorded cartridge identity")
+
+    selection = counterfactual if counterfactual is not None else relocation
+    chosen = original if selection is None else _manifest_path(selection)
+    if counterfactual is None and relocation is not None and recorded_sha256 is None:
+        if (chosen.resolve() if chosen else None) != (original.resolve() if original else None):
+            raise ValueError("a different cartridge without a recorded digest requires --counterfactual-cartridge")
+
+    raw = chosen.read_bytes() if chosen is not None else None
+    actual = hashlib.sha256(raw).hexdigest() if raw is not None else None
+    if counterfactual is not None:
+        status = CartridgeReplayStatus.COUNTERFACTUAL
+    elif recorded_sha256 is not None:
+        if actual != recorded_sha256:
+            raise ValueError(f"cartridge SHA-256 mismatch: recorded {recorded_sha256}, analyzed {actual or 'stock'}. "
+                             "Use --cartridge for matching bytes or --counterfactual-cartridge for a substitution.")
+        status = CartridgeReplayStatus.VERIFIED
+    else:
+        status = CartridgeReplayStatus.STOCK if recorded_stock else CartridgeReplayStatus.LEGACY_UNVERIFIED
+    manifest = json.loads(raw) if raw is not None else None
+    if raw is not None and (not isinstance(manifest, dict) or not manifest):
+        raise ValueError(f"expected a cartridge manifest object in {chosen}")
+    return manifest, CartridgeReplay(status, recorded_path, recorded_sha256, recorded_stock,
+                                     str(chosen) if chosen else None, actual)

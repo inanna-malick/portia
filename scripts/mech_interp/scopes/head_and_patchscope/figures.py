@@ -15,6 +15,8 @@ def render_head_source_token_heatmap(
     corpus_deltanet_top20: Sequence[Dict[str, Any]],
     corpus_upstream_top16: Sequence[Dict[str, Any]],
     problem_id: str = "MATH_ALG_01",
+    *,
+    subtitle: str | None = None,
 ) -> str:
     """
     Render the 3-panel high-resolution figure `probes/figures/qwen_head_source_token_heatmap.png`:
@@ -243,7 +245,8 @@ def render_head_source_token_heatmap(
     axes[2].set_xlim(-max_up * 1.32, max_up * 1.32)
 
     fig.suptitle(
-        f"Head & Receptor Microscope ({problem_id}) — Value-Weighted Source-Token DLA (Full-GQA), Gated-DeltaNet Heads, & {tgt_lbl} Receptor",
+        f"Head & Receptor Microscope ({problem_id}) — Value-Weighted Source-Token DLA (Full-GQA), Gated-DeltaNet Heads, & {tgt_lbl} Receptor"
+        + ("\n" + subtitle if subtitle else ""),
         fontsize=12.5,
         fontweight="bold",
         y=0.98,

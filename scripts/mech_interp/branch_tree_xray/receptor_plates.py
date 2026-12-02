@@ -409,6 +409,8 @@ def render_neuron_atp_and_multitoken_patchscopes_card(
     )
 
     out_png.parent.mkdir(parents=True, exist_ok=True)
+    if "cartridge_header" in pair_meta:
+        fig.suptitle(pair_meta["cartridge_header"])
     fig.savefig(out_png, dpi=155)
     _pkg.plt.close(fig)
 
@@ -493,7 +495,8 @@ def render_head_and_receptor_microscope_card(
         for u in rep_attr["upstream_heads_into_target_neuron"][:16]
     ]
     prob_id = f"{pair_meta['tree_id']} n={pair_meta['fail_node_id']}"
-    render_head_source_token_heatmap(out_png, rep_attr, dn_top20, up_top16, problem_id=prob_id)
+    render_head_source_token_heatmap(out_png, rep_attr, dn_top20, up_top16, problem_id=prob_id,
+                                     subtitle=pair_meta.get("cartridge_header"))
     return {
         "figure": str(out_png),
         "target_receptor": rep_attr["target_neuron"],
