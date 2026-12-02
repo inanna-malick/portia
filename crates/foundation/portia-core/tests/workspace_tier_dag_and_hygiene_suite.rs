@@ -332,11 +332,25 @@ fn docs_and_notebooks_have_valid_relative_links_and_no_local_paths() {
         .ancestors()
         .nth(3)
         .unwrap();
-    let mut md_files = Vec::new();
+    let mut md_files = BTreeSet::new();
     for top in ["README.md", "LLMs.txt"] {
         let p = root.join(top);
         if p.is_file() {
-            md_files.push(p);
+            md_files.insert(p);
+        }
+    }
+    let entries = ignore::WalkBuilder::new(root)
+        .standard_filters(false)
+        .git_ignore(true)
+        .require_git(false)
+        .follow_links(false)
+        .filter_entry(|entry| entry.file_name() != ".git")
+        .build();
+    for entry in entries {
+        let entry = entry.expect("walk repository maps");
+        if entry.file_name() == "AGENTS.md" && entry.file_type().is_some_and(|kind| kind.is_file())
+        {
+            md_files.insert(entry.into_path());
         }
     }
     let mut docs_all = Vec::new();
@@ -344,13 +358,14 @@ fn docs_and_notebooks_have_valid_relative_links_and_no_local_paths() {
     docs_all.sort();
     for p in &docs_all {
         if p.extension().and_then(|s| s.to_str()) == Some("md") {
-            md_files.push(p.clone());
+            md_files.insert(p.clone());
         }
     }
 
     let mut broken_links = Vec::new();
     for md_path in &md_files {
-        let text = std::fs::read_to_string(md_path).unwrap();
+        let text = std::fs::read_to_string(md_path)
+            .unwrap_or_else(|err| panic!("read {}: {err}", md_path.display()));
         let parent = md_path.parent().unwrap();
         let mut in_fence = false;
         for (line_idx, line) in text.lines().enumerate() {

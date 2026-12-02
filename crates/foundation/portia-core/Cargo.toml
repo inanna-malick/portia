@@ -18,6 +18,7 @@ sha2.workspace = true
 recursion.workspace = true
 
 [dev-dependencies]
+ignore.workspace = true
 portia-sql-types = { workspace = true, features = ["sql-parser"] }
 lark-bpe-proptest.workspace = true
 proptest.workspace = true

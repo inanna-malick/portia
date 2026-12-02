@@ -4096,6 +4096,7 @@ dependencies = [
 name = "portia-core"
 version = "0.1.0"
 dependencies = [
+ "ignore",
  "lark-bpe-proptest",
  "portia-sql-types",
  "proptest",
