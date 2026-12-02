@@ -41,26 +41,64 @@ pub(super) struct ProseCorrection {
 /// Only ASCII newline separates lines. The spelling, indentation and punctuation of a bullet
 /// belong to it; nonconsecutive, paraphrased and empty lines do not establish this failure.
 pub(in crate::nursery_cmd::oracle_capture) fn repeated_line(body: &str) -> Option<usize> {
-    let mut preceding = None;
-    let mut count = 0;
-    let mut second = 0;
-    let mut offset = 0;
-    for line in body.split('\n') {
-        if preceding == Some(line) && !line.trim().is_empty() {
-            count += 1;
-            if count == 2 {
-                second = offset;
+    fn triple<'a>(units: impl Iterator<Item = (usize, &'a str)>) -> Option<usize> {
+        let mut preceding = None;
+        let mut count = 0;
+        let mut second = 0;
+        for (offset, unit) in units {
+            if preceding == Some(unit) && !unit.trim().is_empty() {
+                count += 1;
+                if count == 2 {
+                    second = offset;
+                }
+                if count == 3 {
+                    return Some(second);
+                }
+            } else {
+                count = 1;
             }
-            if count == 3 {
-                return Some(second);
-            }
-        } else {
-            count = 1;
+            preceding = Some(unit);
         }
-        preceding = Some(line);
-        offset += line.len() + 1;
+        None
     }
-    None
+    let mut offset = 0;
+    let lines: Vec<_> = body
+        .split('\n')
+        .map(|line| {
+            let start = offset;
+            offset += line.len() + 1;
+            (start, line)
+        })
+        .collect();
+    let repeated = triple(lines.iter().copied());
+    // A wrapped bullet has a marker and one or more indented continuation lines.
+    // Unrelated prose and sibling items each end the bullet and break its run.
+    let mut index = 0;
+    let bullets = std::iter::from_fn(|| {
+        let &(start, line) = lines.get(index)?;
+        index += 1;
+        let unindented = line.trim_start_matches(' ');
+        let marker = ["- ", "* ", "+ ", "• "]
+            .into_iter()
+            .find(|marker| unindented.starts_with(marker));
+        let Some(marker) = marker else {
+            return Some((start, ""));
+        };
+        if unindented[marker.len()..].trim().is_empty() {
+            return Some((start, ""));
+        }
+        let indent = line.len() - unindented.len() + 2;
+        let mut end = start + line.len();
+        while let Some(&(next, rest)) = lines.get(index) {
+            if rest.trim().is_empty() || rest.bytes().take_while(|&b| b == b' ').count() < indent {
+                break;
+            }
+            end = next + rest.len();
+            index += 1;
+        }
+        Some((start, &body[start..end]))
+    });
+    repeated.into_iter().chain(triple(bullets)).min()
 }
 
 pub(in crate::nursery_cmd::oracle_capture) fn terminal_body(

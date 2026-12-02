@@ -9,6 +9,15 @@ use portia_nursery::procedural_sql::{InteractionChannel, write_node_pre_state_sq
 #[test]
 fn repetition_requires_three_consecutive_exact_complete_lines() {
     assert_eq!(repeated_line("A\nA\nA"), Some(2));
+    let wrapped = "- Invoice 41\n  Balance 23";
+    assert_eq!(
+        repeated_line(&[wrapped; 3].join("\n")),
+        Some(wrapped.len() + 1)
+    );
+    assert_eq!(
+        repeated_line("- Invoice\n  Balance 1\n- Invoice\n  Balance 2\n- Invoice\n  Balance 3"),
+        None
+    );
     assert_eq!(
         repeated_line("Résumé\n- 値\n- 値\n- 値\nmore"),
         Some("Résumé\n- 値\n".len())
