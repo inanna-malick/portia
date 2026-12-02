@@ -310,12 +310,19 @@ impl ResultPayload {
                 )
             }
         };
+        // llguidance can accept a whole vocabulary slice when its first expression
+        // matches the lexeme's head. Keep the unpadded and padded starts disjoint.
+        let first = r#"(?:[^\s\x00-\x1f"\\<>{}\[\]:]|\\["\\\/])"#;
+        let head = format!(r"(?:{first}|(?: |\\n|\\t|\\r){{1,8}}{first})");
+        let plain = r#"[^"\\\x00-\x1F\x7F<>]"#;
         format!(
             concat!(
                 "start: \"{{\\\"rows\\\":[\" rows_tail \"\\n</result>\"\n",
                 "rows_tail: {rows_tail}\n",
-                "summary_tail: \",\\\"summary\\\":\" SUMMARY_STR \"}}\"\n",
-                "SUMMARY_STR: /\"(?: |\\\\n|\\\\t|\\\\r){{0,8}}(?:[^\\s\\x00-\\x1f\"\\\\<>{{}}\\[\\]:]|\\\\[\"\\\\\\/])(?:[^\\x00-\\x1f\"\\\\<>]|\\\\[\"\\\\\\/bfnrt]){{0,399}}\"/\n",
+                "summary_tail: \",\\\"summary\\\":\\\"\" SUMMARY_STR \"\\\"}}\"\n",
+                "SUMMARY_STR: /{head}(?:[^\\x00-\\x1f\"\\\\<>]|\\\\[\"\\\\\\/bfnrt]){{0,399}}/\n",
+                "// llguidance-slice: {plain}{{1,10}}\n",
+                "// llguidance-slice: {head}{plain}{{0,28}}\n",
                 "row_obj: \"{{\" row_kv (\",\" row_kv)* \"}}\"\n",
                 "row_kv: ROW_KEY \":\" row_scalar\n",
                 "row_scalar: \"null\" | \"true\" | \"false\" | ROW_NUM | ROW_STR\n",
@@ -324,6 +331,8 @@ impl ResultPayload {
                 "ROW_STR: /\"(?:[^\\x00-\\x1f\"\\\\]|\\\\(?:[\"\\\\\\/bfnrt]|u(?:[0-9a-ce-fA-CE-F][0-9a-fA-F]{{3}}|[dD][0-7][0-9a-fA-F]{{2}}))){{0,512}}\"/\n",
             ),
             rows_tail = rows_tail,
+            head = head,
+            plain = plain,
         )
     }
 

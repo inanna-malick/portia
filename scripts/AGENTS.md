@@ -14,6 +14,8 @@ Rust issues the circuit, physical allocation, stage request and publication deci
 | Garak provenance and HF release datasets | [garak_lab](garak_lab/), [hf_release](hf_release/) |
 | Colab job and lease orchestration | [wsm_cavalry](wsm_cavalry/) |
 
+On a matcher cache miss, `GrammarCache` adds the Lark source’s `// llguidance-slice: REGEX` hints to the tokenizer’s native slices. Both workers use the resulting mask.
+
 Keep `worker_common` independent of both model workers. Keep runtime sampling, consume acknowledgments, KV entry and checkpoint identity aligned with the [Rust protocol](../crates/runtime/portia-runtime/AGENTS.md). Inkling's sidecar banks support different overlays in separate slots. For Qwen, the installed checkpoint owns permanent native heads. The worker checks its identity before mounting or reloading a switched MLP bank. Its routing manifest explicitly declares the phases that pass through to Base.
 
 For Qwen workers advertising `isolated_kv_slots`, nursery jobs share one loaded checkpoint. Each job has its own KV/DeltaNet cache, parser state, UTF-8 decoder and calibration forks. The worker mounts the requested bank before the serialized model forward. A forced slot reset affects that slot. A failed physical bank rollback invalidates the process. With an explicit sampling seed, token-step draws include the effective bank and BPE prefix in their seed. Unseeded clients use the normal random generator. [Worker slot lifecycle](qwen_worker/engine/kv_slots.py) · [Rust worker leases](../crates/worlds/portia-lab/src/nursery_cmd/mod.rs)
