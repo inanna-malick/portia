@@ -225,6 +225,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
         NurseryCommandMode::HarvestOracleCapture {
             progress_file,
             oracle_capture_out,
+            rollout_report,
             stance_probe,
                 precommitment_files,
             receiver_rails,
@@ -250,6 +251,10 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
             let rewriter =
                 SharedRewriteTransport::from_synth_mode(synth_mode, openai_model.as_deref())?;
             let loaded_bank = load_verified_channel_bank(load_bank_json.as_deref(), channel, prompt_surface)?;
+            let rollout_report = rollout_report.map(|path| -> Result<_> {
+                let bank = loaded_bank.as_ref().context("--rollout-report needs its verified calibration bank")?;
+                Ok((path, bank.content_identity()?.bank_content_sha256))
+            }).transpose()?;
             let mut prebuilt_cal_bank: Option<NurseryScenarioBankJson> = None;
             if let Some(ref save_path) = save_bank_json {
                 let cal_seed = seed.unwrap_or(DEFAULT_ORACLE_CAPTURE_SEED);
@@ -310,6 +315,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
             };
 
             let harvest_cfg = OracleCaptureHarvestConfig {
+                rollout_report,
                 stance_probe,
                 precommitment_files,
                 receiver_rails,
@@ -414,6 +420,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
             progress_file
         }
         NurseryCommandMode::EvalSweep {
+            record_calibration_rollout,
             save_subagent_twin_json,
             surface, save_surface_twin_json,
             difficulty_tiers,
@@ -510,13 +517,14 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
 
             if let Some(ref bank) = active_eval_bank {
                 ensure!(
-                    bank.partition == WorldPartition::HeldOutEval,
-                    "--load-bank-json has partition {:?}; pass --oracle-capture-out <PATH> when harvesting a CalibrationTrain bank",
+                    bank.partition == if record_calibration_rollout { WorldPartition::CalibrationTrain } else { WorldPartition::HeldOutEval },
+                    "--load-bank-json has partition {:?}; --record-calibration-rollout requires CalibrationTrain, ordinary evaluation requires HeldOutEval",
                     bank.partition
                 );
             }
 
             let build_sql_tree_cfg = || ProceduralTreeRunConfig {
+                record_calibration_rollout,
                 difficulty_tiers: difficulty_tiers.clone(),
                 model: model.clone(),
                 cartridge: cartridge.clone(),

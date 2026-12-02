@@ -1,4 +1,5 @@
 use super::*;
+use anyhow::Context;
 
 fn files_overlap(left: &std::path::Path, right: &std::path::Path) -> bool {
     left.starts_with(right) || right.starts_with(left)
@@ -103,6 +104,7 @@ pub enum NurseryCommandMode {
     HarvestOracleCapture {
         progress_file: Option<PathBuf>,
         oracle_capture_out: PathBuf,
+        rollout_report: Option<PathBuf>,
         stance_probe: Option<PathBuf>,
         precommitment_files:Option<PathBuf>,
         receiver_rails: Option<PathBuf>,
@@ -131,6 +133,7 @@ pub enum NurseryCommandMode {
         progress_file: Option<PathBuf>,
     },
     EvalSweep {
+        record_calibration_rollout: bool,
         difficulty_tiers: Vec<EvalDifficultyTier>,
         save_subagent_twin_json: Option<PathBuf>,
         surface: Option<crate::nursery_cmd::ScenarioPromptSurface>,
@@ -224,6 +227,8 @@ impl NurseryCommandMode {
             from_report_json,
             human_reviews_json,
             oracle_capture_out,
+            record_calibration_rollout,
+            rollout_report,
             stance_probe,
                 precommitment_files,
             receiver_rails,
@@ -426,6 +431,33 @@ impl NurseryCommandMode {
         }
         let effective_self_check = self_check || synth_mode == NurserySynthMode::Oracle;
 
+        if record_calibration_rollout || rollout_report.is_some() {
+            ensure!(
+                app_filter == NurseryAppFilter::Sql && explicit_act.is_none() && load_bank_json.is_some()
+                    && !build_calibration_bank && !bank_only && playtest_dir.is_none() && from_report_json.is_none()
+                    && surface.is_none() && synth_mode == NurserySynthMode::Deterministic,
+                "calibration rollout requires the stored CalibrationTrain SQL bank and an unmodified prompt surface"
+            );
+        }
+        if record_calibration_rollout {
+            ensure!(!effective_self_check && oracle_capture_out.is_none() && out_json.is_some(),
+                "--record-calibration-rollout requires a live worker and --out-json");
+            let bank = output_destination(load_bank_json.as_deref().context("missing rollout bank")?)?;
+            for output in [&out_json, &out_md, &failures_jsonl, &spec_defects_jsonl, &trace_jsonl, &progress_file]
+                .into_iter().flatten() {
+                ensure!(!files_overlap(&bank, &output_destination(output)?), "calibration report output conflicts with its source bank");
+            }
+        }
+        if let Some(report) = &rollout_report {
+            ensure!(!effective_self_check, "--rollout-report requires a live worker");
+            let capture = oracle_capture_out.as_ref().context("--rollout-report requires --oracle-capture-out")?;
+            let sidecar = capture.with_file_name(crate::nursery_cmd::activation_sidecar_name(capture)?);
+            let source = output_destination(report)?;
+            for output in [Some(capture), Some(&sidecar), out_json.as_ref(), progress_file.as_ref()].into_iter().flatten() {
+                ensure!(!files_overlap(&source, &output_destination(output)?), "--rollout-report conflicts with an output");
+            }
+        }
+
         if let Some(pt_dir) = playtest_dir {
             if oracle_capture_out.is_some()
                 || save_bank_json.is_some()
@@ -495,6 +527,7 @@ impl NurseryCommandMode {
             return Ok(Self::HarvestOracleCapture {
                 progress_file,
                 oracle_capture_out: capture_out_path,
+                rollout_report,
                 stance_probe,
                 precommitment_files,
                 receiver_rails,
@@ -567,6 +600,7 @@ impl NurseryCommandMode {
         }
 
         Ok(Self::EvalSweep {
+            record_calibration_rollout,
             save_subagent_twin_json,
             surface, save_surface_twin_json,
             difficulty_tiers: difficulty_tier,

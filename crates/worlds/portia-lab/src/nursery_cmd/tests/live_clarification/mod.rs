@@ -63,6 +63,17 @@ fn play(
 ) -> (Vec<ScenarioNodeReceipt>, Vec<(usize, String)>) {
     let result = play_script(tree, leaf, early_ask, None);
     for node in &result.0 {
+        assert!(node.rollout.is_none());
+        if node.parent_node_id.is_none() {
+            let observed = node.sql_socket_span.as_ref().expect("cold root's physical socket");
+            let portia_runtime::EpisodeSpanKind::EnvironmentSocket { socket, .. } = observed.kind else {
+                panic!("first worker span did not open the physical SQL session")
+            };
+            assert_eq!(observed.text, socket.system_envelope());
+            assert_eq!(observed.token_ids, [4]); // The scripted worker's actual prefill acknowledgement.
+        } else {
+            assert!(node.sql_socket_span.is_none());
+        }
         assert!(node.lineage.unbroken() && node.verdict.is_pass(),
             "{} {}: {:?} {:?}", node.node_id, node.task_kind.slug(), node.verdict.failure_reason(), node.turns);
     }
@@ -333,7 +344,7 @@ fn scripted_worker_receives_each_choice_before_writing_and_terminal_asks_end_the
         let script = write_scripted_worker(scratch.path(), tree, room.node_id(), None, None);
         let mut worker = portia_runtime::StdioQwenWorkerClient::spawn_shell(&format!("python3 -u {}", script.display())).unwrap();
         let outcome = execute_single_scenario_node(tree, room, None, &NodeParentFrontier::root(),
-            scratch.path(), &cfg, Some(&mut worker), 0).unwrap();
+            scratch.path(), &cfg, Some(&mut worker), 0, None).unwrap();
         assert!(outcome.receipt.verdict.is_pass(), "{:?}", outcome.receipt);
         let replies: Vec<(usize, String)> = std::fs::read_to_string(scratch.path().join("replies.jsonl")).unwrap()
             .lines().map(|line| serde_json::from_str(line).unwrap()).collect();
@@ -539,6 +550,7 @@ fn localized_mid_room_interrupts_savepoint_revise_and_live_after_ancestor_rescue
         &cfg,
         None,
         0,
+        None,
     )
     .unwrap();
     assert!(out_d1.receipt.verdict.is_pass());
@@ -557,6 +569,7 @@ fn localized_mid_room_interrupts_savepoint_revise_and_live_after_ancestor_rescue
         &cfg,
         None,
         0,
+        None,
     )
     .unwrap();
     assert!(out_d2.receipt.verdict.is_pass());

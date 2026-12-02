@@ -354,6 +354,10 @@ fn finalize_oracle_capture_harvest(
     checkpoints: &checkpoint::Checkpoints,
 ) -> Result<OracleCaptureHarvestReceipt> {
     let output_path = &checkpoints.output;
+    let rollout_rows = if let Some((report, bank_sha256))=&config.rollout_report {
+        procedural::rollout::collect(&mut harvester, setup, units, report, bank_sha256,
+            checkpoints.rollout_sha256.as_deref().context("missing registered rollout checksum")?)?
+    } else { Default::default() };
     let total_rows = harvester.pre_rows.len();
     anyhow::ensure!(
         harvester.row_token_ids.len() == total_rows,
@@ -420,7 +424,7 @@ fn finalize_oracle_capture_harvest(
     let diagnostic = !scope.reasons.is_empty();
 
     let rejected=if setup.wire_style.is_post_think(){checkpoints.cold_entry_failures(units,&setup.tokenizer.harness)?}else{Vec::new()};
-    let mut fit_evidence=procedural::fit_evidence(units, &harvester.row_trajectory_ids, &assembled.obligations, &harvester.evidence, &setup.plan, &sibling_pairs, rejected)?;
+    let mut fit_evidence=procedural::fit_evidence(units, &harvester, &assembled.obligations, &setup.plan, &sibling_pairs, rejected, &rollout_rows)?;
     if let Some(path)=&config.receiver_rails {
         procedural::rails::attach(path,&setup.checkpoint_dir,&setup.plan,&mut fit_evidence,output_path)?;
     }

@@ -252,6 +252,9 @@ pub struct EntryHeadwindSupport {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PhysicalFitHistories {
+    /// Imported router rows index the same physical activation matrices as reference rows.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rollout_rows: BTreeMap<usize, RolloutRowSource>,
     /// Complete physical prefixes for registered semantic duties, before the
     /// allocator chooses the layers at which to measure their actual rows.
     #[serde(default, skip_serializing_if="BTreeMap::is_empty")]
@@ -274,11 +277,35 @@ pub struct PhysicalFitHistories {
     pub rows: BTreeMap<String,Vec<Option<usize>>>,
 }
 
+/// Chronological evidence establishing the teacher at the last consumed router token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SqlRolloutGate { Uninspected, SettledRead, SqlRejection }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RolloutRowSource {
+    pub report_sha256: String,
+    pub bank_sha256: String,
+    pub transcript_sha256: String,
+    pub pre_action_sqlite_sha256: String,
+    pub tree_id: String,
+    pub node_id: usize,
+    pub turn_index: usize,
+    pub gate: SqlRolloutGate,
+    pub attempted: portia_core::Mode,
+    pub warranted: portia_sql_types::EpistemicRuleTag,
+}
+
 impl FitEvidence {
     /// Seal source lineage, row roles, operand file and per-scope rails before making the SQL capture visible.
     pub fn semantic_binding(&self) -> Result<Option<Vec<f64>>, serde_json::Error> {
         use sha2::{Digest, Sha256};
-        if self.physical_histories.semantic_twins.is_empty() && self.physical_histories.entry_headwinds.is_empty() && self.physical_histories.precommitment.is_empty() { return Ok(None); }
+        let histories = &self.physical_histories;
+        if histories.semantic_twins.is_empty() && histories.rollout_rows.is_empty()
+            && histories.entry_headwinds.is_empty() && histories.precommitment.is_empty() {
+            return Ok(None);
+        }
         let mut hash=Sha256::new();
         hash.update(b"portia-semantic-twin-source-v1");
         serde_json::to_writer(&mut hash,&(&self.physical_histories,&self.stages,&self.receiver_rails,&self.operands))?;
@@ -303,7 +330,7 @@ impl PhysicalFitHistories {
         Ok(Some(hash.finalize().iter().map(|&b| f64::from(b)).collect()))
     }
 
-    pub fn is_empty(&self) -> bool { self.tapes.is_empty() && self.rows.is_empty() && self.receiver_rows.is_empty() && self.native_cursors.is_empty() && self.relational.is_empty() && self.semantic_twins.is_empty() && self.entry_headwinds.is_empty() && self.precommitment.is_empty() }
+    pub fn is_empty(&self) -> bool { self.rollout_rows.is_empty() && self.tapes.is_empty() && self.rows.is_empty() && self.receiver_rows.is_empty() && self.native_cursors.is_empty() && self.relational.is_empty() && self.semantic_twins.is_empty() && self.entry_headwinds.is_empty() && self.precommitment.is_empty() }
 
     pub fn from_stages(stages:BTreeMap<String,Vec<Option<crate::lowering::CaptureHistory>>>) -> Self {
         let mut interned=BTreeMap::new();

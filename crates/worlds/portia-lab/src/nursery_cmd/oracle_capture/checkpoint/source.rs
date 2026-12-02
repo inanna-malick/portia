@@ -110,6 +110,8 @@ pub(super) struct Source {
     pub(super) worker_slots: BTreeMap<usize, String>,
     checkpoint: BTreeMap<String, String>,
     effective_tokenizer_sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) rollout: Option<(String, String)>,
     setup: String,
     pub(super) units: Vec<String>,
     stable_producer: bool,
@@ -143,6 +145,7 @@ impl Source {
         Ok(Self {
             version: 2,
             effective_tokenizer_sha256: setup.tokenizer.sha256.clone(),
+            rollout: cfg.rollout_report.as_ref().map(|(path, bank)| hash_local_file_sha256(path).map(|hash| (hash.0,bank.clone()))).transpose()?,
             executable: hash_local_file_sha256(&executable)?.0,
             stable_producer,
             workers,

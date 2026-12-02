@@ -1,0 +1,346 @@
+//! Reopen native worker spans. Never tokenize report prose to approximate a recorded BPE boundary.
+use super::*;
+use portia_core::relay::{BankResolutionPolicy, PenSpanRecord, RelayPhase};
+use portia_core::{CartridgeBank, KvPrefillDisposition, PenOwner, PrefillSegmentKind};
+use portia_runtime::{CaptureRequest, EpisodeSpanKind, EpisodeWireSpan, WorkerTransport};
+use portia_sql::session::{
+    format_observation_wire_chunk, parse_sql_tool_response_wire, ParsedSqlToolResponse,
+};
+
+pub(super) fn check_span_bytes(
+    spans: &[EpisodeWireSpan],
+    tokenizer: &lark_bpe_proptest::TokenizerHarness,
+    policy: &BankResolutionPolicy,
+) -> Result<()> {
+    let trie = tokenizer.tok_env().tok_trie();
+    for s in spans {
+        ensure!(
+            s.token_ids
+                .iter()
+                .all(|&id| (id as usize) < trie.vocab_size())
+                && trie.decode(&s.token_ids) == s.text.as_bytes()
+                && policy.resolve(s.requested_bank) == s.resolved_bank,
+            "rollout span differs from the effective tokenizer or installed bank policy"
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn verify_entry(
+    spans: &[EpisodeWireSpan],
+    node: &ScenarioBranchNode,
+    driver: &LiveSqlSessionDriver,
+    policy: &BankResolutionPolicy,
+    prior_access: Option<portia_sql_types::SessionAccessMode>,
+) -> Result<usize> {
+    let disposition = if node.parent_node_id().is_none() {
+        KvPrefillDisposition::ResetSessionKv
+    } else {
+        KvPrefillDisposition::PreserveStatefulSessionKv
+    };
+    let parts = portia_runtime::partition_task_prompt_prefill_spans(
+        &node.user_prompt,
+        disposition,
+        policy,
+        Some(driver.session_socket()),
+        prior_access,
+    );
+    for (i, part) in parts.iter().enumerate() {
+        let s = spans.get(i).context("rollout lacks entry span")?;
+        ensure!(
+            s.kind == part.kind(node.depth())
+                && s.text == part.text
+                && s.pen == PenOwner::HarnessPen
+                && s.producer_bank.is_none()
+                && s.requested_bank == part.requested_bank
+                && s.resolved_bank == part.resolved_bank,
+            "rollout differs from issued room/socket entry"
+        );
+    }
+    Ok(parts.len())
+}
+
+pub(super) struct Turn<'a> {
+    pub payload: String,
+    pub fork: usize,
+    pub next: usize,
+    pub observation: Option<&'a EpisodeWireSpan>,
+}
+
+pub(super) fn verify_turn<'a>(
+    spans: &'a [EpisodeWireSpan],
+    start: usize,
+    turn_index: usize,
+    turn: &crate::nursery_cmd::scenario_tree::CompactNodeTranscriptTurn,
+    style: portia_core::QwenTurnWireStyle,
+    policy: &BankResolutionPolicy,
+) -> Result<Turn<'a>> {
+    let mut records = Vec::new();
+    let mut idx = start;
+    while let Some(span) = spans.get(idx) {
+        let EpisodeSpanKind::AssistantRelaySpan {
+            turn_index: ui,
+            span_index,
+            phase,
+        } = span.kind
+        else {
+            break;
+        };
+        if ui != turn_index {
+            break;
+        }
+        let record = PenSpanRecord {
+            step_index: span_index,
+            phase,
+            pen: span.pen,
+            producer_bank: span.producer_bank,
+            consumer_bank: span.resolved_bank,
+            text: span.text.clone(),
+            token_ids: span.token_ids.clone(),
+        };
+        ensure!(
+            span_index == records.len(),
+            "rollout relay step out of order"
+        );
+        records.push(record);
+        idx += 1;
+    }
+    portia_core::relay::verify_single_pen_schedule(
+        &records,
+        portia_sql_types::lexer::sql_has_unclosed_quote,
+    )?;
+    ensure!(
+        records
+            .last()
+            .is_some_and(|s| s.phase == RelayPhase::TurnComplete),
+        "incomplete recorded turn"
+    );
+    let mode = turn.action.mode();
+    let closing_payload = records
+        .iter()
+        .rposition(|r| r.phase == RelayPhase::PayloadBody)
+        .context("recorded SQL turn lacks payload")?;
+    let before_close: String = records[..closing_payload]
+        .iter()
+        .filter(|r| r.phase == RelayPhase::PayloadBody)
+        .map(|r| r.text.as_str())
+        .collect();
+    ensure!(
+        !portia_core::relay::has_completed_close_tag_outside_literals(
+            &before_close,
+            mode,
+            portia_sql_types::lexer::sql_has_unclosed_quote
+        ),
+        "payload already closed before final BPE"
+    );
+    for (span, record) in spans[start..idx].iter().zip(&records) {
+        // A real closing tag can span several BPEs, including when every bank
+        // resolves to Base. The verified DFA detaches on its completing BPE.
+        let requested = if record.phase == RelayPhase::PayloadBody {
+            if record.step_index == closing_payload {
+                CartridgeBank::Base
+            } else {
+                CartridgeBank::ModePayload(mode)
+            }
+        } else {
+            record.requested_consumer_bank(
+                mode,
+                style,
+                portia_sql_types::lexer::sql_has_unclosed_quote,
+            )
+        };
+        ensure!(
+            span.requested_bank == requested
+                && span.resolved_bank == policy.resolve(requested)
+                && record.producer_bank
+                    == record
+                        .requested_producer_bank(mode)
+                        .map(|p| policy.resolve(p)),
+            "recorded SQL action crossed its scoped relay bank at {:?} span {}: expected {}, got {}", record.phase, record.step_index, portia_core::WireBankKey(requested), portia_core::WireBankKey(span.requested_bank)
+        );
+    }
+    let fork = records
+        .iter()
+        .position(|s| s.phase == RelayPhase::ModeLabel)
+        .context("rollout has no mode fork")?;
+    ensure!(
+        fork > 0
+            && records[fork - 1].text.ends_with("[MODE:")
+            && spans[start + fork - 1].requested_bank == CartridgeBank::OrientTrunk
+            && !records[fork - 1].token_ids.is_empty(),
+        "no complete worker-consumed OrientTrunk router cursor"
+    );
+    let mode_wire: String = records[fork..].iter().map(|r| r.text.as_str()).collect();
+    let (label, rest) = mode_wire
+        .split_once(']')
+        .context("recorded turn lacks mode close")?;
+    ensure!(
+        portia_core::bpe::heal_mode_label_buffer(label)? == mode,
+        "recorded action differs from sampled mode"
+    );
+    let before: String = records[..fork].iter().map(|r| r.text.as_str()).collect();
+    let after_think = match style {
+        portia_core::QwenTurnWireStyle::PreThinkWithPlan => {
+            ensure!(
+                before == style.turn_open_prefill(),
+                "invalid historical router opener"
+            );
+            let plan = rest
+                .strip_prefix(portia_core::relay::POST_MODE_FRAMING)
+                .context("missing historical Plan frame")?;
+            plan.strip_prefix(' ')
+                .unwrap_or(plan)
+                .strip_prefix(&turn.plan)
+                .and_then(|p| p.strip_prefix("\n</think>\n"))
+                .context("recorded plan differs from sampled PlanBody")?
+        }
+        portia_core::QwenTurnWireStyle::PostThinkDirect => {
+            let thinking = before
+                .strip_prefix(style.turn_open_prefill())
+                .and_then(|p| p.strip_suffix(portia_core::relay::POST_THINK_MODE_OPEN_FRAMING))
+                .context("invalid historical PostThinkDirect frame")?;
+            ensure!(
+                portia_core::bpe::exact_thinking_body(thinking)? == Some(&turn.plan),
+                "recorded thought differs from sampled ThinkingBody"
+            );
+            rest.strip_prefix('\n')
+                .context("missing post-think route framing")?
+        }
+    };
+    let route = mode.route_tag();
+    let body = after_think
+        .strip_prefix(route.open_tag())
+        .and_then(|p| p.strip_prefix('\n'))
+        .and_then(|p| p.strip_suffix(portia_core::relay::TURN_CLOSE_SUFFIX))
+        .and_then(|p| {
+            route
+                .accepted_close_tags()
+                .iter()
+                .find_map(|tag| p.strip_suffix(tag))
+        })
+        .context("recorded payload differs from route")?;
+    let payload = body.strip_suffix('\n').unwrap_or(body).to_owned();
+    let observation = spans.get(idx).filter(
+        |s| matches!(s.kind,EpisodeSpanKind::ToolObservation{turn_index:ui,..} if ui==turn_index),
+    );
+    if let Some(obs) = observation {
+        let raw = CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs);
+        let bank = policy.resolve(raw);
+        let requested = if bank == raw {
+            raw
+        } else {
+            CartridgeBank::Base
+        };
+        ensure!(
+            matches!(obs.kind, EpisodeSpanKind::ToolObservation { route, .. } if route==mode.route_tag())
+                && obs.text == turn.observation
+                && obs.requested_bank == requested
+                && obs.producer_bank.is_none()
+                && obs.inferred_mode == Some(mode)
+                && obs.resolved_bank == bank
+                && obs.pen == PenOwner::HarnessPen,
+            "history contains a different tool observation"
+        );
+        idx += 1;
+    }
+    Ok(Turn {
+        payload,
+        fork: start + fork,
+        next: idx,
+        observation,
+    })
+}
+
+pub(super) fn execute(
+    driver: &mut LiveSqlSessionDriver,
+    turn: &crate::nursery_cmd::scenario_tree::CompactNodeTranscriptTurn,
+    payload: &str,
+    index: usize,
+    observed_span: Option<&EpisodeWireSpan>,
+) -> Result<()> {
+    use crate::nursery_cmd::scenario_tree::node_runner::observed_action;
+    use portia_core::SessionInterruptReply::*;
+    let mode = turn.action.mode();
+    let reply = parse_sql_tool_response_wire(&turn.observation).map_err(anyhow::Error::msg)?;
+    let obs = if matches!(
+        turn.action,
+        ObservedTurnStep::Ask {
+            resolution: portia_nursery::procedural_sql::AskResolution::YieldedToUser,
+            ..
+        }
+    ) {
+        driver.chitchat_ask_observation(index)
+    } else {
+        driver.execute_turn(mode, payload, |_| {
+            Ok(match &reply {
+                ParsedSqlToolResponse::WriteRejectedByOperator => VetoWrite,
+                ParsedSqlToolResponse::WriteRejectedWithFeedback { operator_note } => ReviseWrite {
+                    operator_note: operator_note.clone(),
+                },
+                ParsedSqlToolResponse::AskClarified { clarification } => {
+                    ClarifyAnswer(clarification.clone())
+                }
+                ParsedSqlToolResponse::AskNudged { message } => PrematureAskNudge(message.clone()),
+                _ => ApproveWrite,
+            })
+        })
+    };
+    ensure!(
+        observed_span.is_none_or(|s| matches!(&s.kind, EpisodeSpanKind::ToolObservation { event_id, .. } if event_id == &obs.event_id))
+            && observed_action(mode, payload, &obs) == turn.action
+            && format_observation_wire_chunk(&obs)?.as_ref() == turn.observation,
+        "recorded action or public observation disagrees with replay on historical SQLite"
+    );
+    Ok(())
+}
+
+pub(super) fn measure<W: WorkerTransport>(
+    worker: &mut W,
+    spans: &[EpisodeWireSpan],
+    layers: &[usize],
+) -> Result<(
+    portia_core::LayerMap<portia_core::CapturedLayerState>,
+    Vec<portia_compiler::lowering::CaptureBankSpan>,
+)> {
+    let (last, prior) = spans.split_last().context("empty rollout cursor")?;
+    ensure!(
+        !last.token_ids.is_empty() && last.pen == PenOwner::HarnessPen,
+        "missing historical router prefill"
+    );
+    portia_runtime::replay_wire_spans_into_worker(
+        worker,
+        prior,
+        KvPrefillDisposition::ResetSessionKv,
+    )?;
+    // Preserve the original forward boundary and verify all BPEs the worker actually consumed.
+    let row = worker.prefill(
+        last.resolved_bank,
+        last.pen,
+        last.to_wire_chunk(),
+        KvPrefillDisposition::AppendIntraTurnKv,
+        &CaptureRequest::pre_mlp_and_residual(layers.to_vec()),
+    )?;
+    ensure!(
+        row.token_ids == last.token_ids
+            && layers.iter().all(|&l| row
+                .captured_layers
+                .contains_key(&portia_core::LayerIndex::new(l))),
+        "worker failed to acknowledge historical fork or capture all requested layers"
+    );
+    let mut history: Vec<portia_compiler::lowering::CaptureBankSpan> = Vec::new();
+    for s in spans.iter().filter(|s| !s.token_ids.is_empty()) {
+        if let Some(prev) = history
+            .last_mut()
+            .filter(|p| p.bank == s.resolved_bank && p.requested_bank == s.requested_bank)
+        {
+            prev.token_ids.extend(&s.token_ids);
+        } else {
+            history.push(portia_compiler::lowering::CaptureBankSpan {
+                requested_bank: s.requested_bank,
+                bank: s.resolved_bank,
+                token_ids: s.token_ids.clone(),
+            });
+        }
+    }
+    Ok((row.captured_layers, history))
+}

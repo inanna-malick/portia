@@ -57,6 +57,7 @@ pub(super) struct Checkpoints {
     _lock: File,
     dir: PathBuf,
     pub(super) output: PathBuf,
+    pub(super) rollout_sha256: Option<String>,
     identity: String,
     units: Vec<String>,
     worker_slots: std::collections::BTreeMap<usize, String>,
@@ -118,6 +119,7 @@ impl Checkpoints {
             _lock: lock,
             dir,
             output: output.to_owned(),
+            rollout_sha256: source.rollout.map(|(hash, _)| hash),
             identity,
             units: source.units,
             worker_slots: source.worker_slots,
@@ -291,6 +293,7 @@ mod tests {
         std::fs::create_dir(&dir)?;
         let output = tmp.path().join("capture.json");
         let store = Checkpoints {
+            rollout_sha256: None,
             _lock: File::create_new(tmp.path().join("lock"))?,
             dir,
             output: output.clone(),

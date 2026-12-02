@@ -218,10 +218,15 @@ fn spawn_tree_worker_slot(
 }
 
 fn candidate_trees(cfg: &ProceduralTreeRunConfig) -> Result<Vec<ScenarioBranchTree>> {
+    if cfg.record_calibration_rollout {
+        ensure!(!cfg.self_check && cfg.loaded_bank.is_some() && cfg.rewriter.is_none() && cfg.act_filter.is_none(),
+            "recording requires a live worker and the stored CalibrationTrain bank");
+    }
     if let Some(ref bank) = cfg.loaded_bank {
+        let partition = if cfg.record_calibration_rollout { WorldPartition::CalibrationTrain } else { WorldPartition::HeldOutEval };
         ensure!(
-            bank.partition == WorldPartition::HeldOutEval,
-            "--load-bank-json for scenario-tree evaluation requires a HeldOutEval bank (got {:?}; pass --oracle-capture-out for CalibrationTrain banks)",
+            bank.partition == partition && bank.trees.iter().all(|tree| tree.world.partition() == partition),
+            "this scenario-tree run requires {partition:?} bank and worlds (got {:?})",
             bank.partition
         );
         ensure!(
@@ -383,6 +388,24 @@ pub fn run_procedural_nursery_tree_sweep(
             })
             .await?;
 
+            // Hash a shared installed snapshot once while retaining every worker's own measured source.
+            let mut rollout_sources = BTreeMap::new();
+            if exec_cfg.record_calibration_rollout {
+                let mut checkpoints = BTreeMap::new();
+                for (slot, worker) in &workers {
+                    let worker = worker.as_ref().context("missing live rollout worker")?;
+                    let path = worker.provenance.resolved_model_path.as_deref().context("rollout worker lacks a loaded checkpoint path")?;
+                    let path = std::fs::canonicalize(path).with_context(|| format!("opening rollout worker checkpoint {path}"))?;
+                    let installed = match checkpoints.entry(path) {
+                        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            let installed = portia_arch::wire::deployment::InstalledSubstrate::read(entry.key())?;
+                            entry.insert(installed)
+                        }
+                    };
+                    rollout_sources.insert(*slot, super::RecordedSqlSource::measure(&worker.provenance, installed)?);
+                }
+            }
             let provenance = workers
                 .iter()
                 .find_map(|(_, w)| {
@@ -454,6 +477,7 @@ pub fn run_procedural_nursery_tree_sweep(
                         &worker_cfg,
                         worker.as_mut(),
                         slot,
+                        rollout_sources.get(&slot),
                     );
                     events.finished(slot, outcome.as_ref().ok().map(|out| &out.receipt.verdict));
                     outcome
@@ -693,6 +717,7 @@ mod tests {
                         &config,
                         None,
                         slot,
+                        None,
                     )?;
                     if work.tree_index == 1 && node.depth() == 2 {
                         assert!(outcome.receipt.lineage.unbroken());

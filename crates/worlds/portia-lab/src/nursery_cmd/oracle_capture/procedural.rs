@@ -4,6 +4,7 @@
 mod outlier;
 pub(super) mod operands;
 pub(super) mod rails;
+pub(super) mod rollout;
 mod semantic;
 pub(super) mod stance;
 
@@ -50,12 +51,12 @@ pub(super) struct CalibrationWorldFingerprint {
 }
 
 /// Freeze the same native room identity across all its OODA turns and paired branches.
-pub(super) fn fit_evidence(units: &[ProceduralHarvestWorkUnit], rows: &[u32],
+pub(super) fn fit_evidence(units: &[ProceduralHarvestWorkUnit], harvester: &super::OnPolicyOracleHarvester<'_>,
     obligations: &[portia_compiler::cartridge_compile::PipeSlotObligationSpec],
-    decision_evidence: &super::evidence::DecisionEvidence,
     plan: &portia_sql::recipes::LoweredSqlCircuitPlan,
     pairs: &super::evidence::VerifiedPairs,
     rejected: Vec<(u32,Vec<portia_compiler::lowering::CaptureBankSpan>)>,
+    rollouts: &rollout::Rows,
 ) -> Result<portia_compiler::cartridge_compile::gpu_fit::FitEvidence> {
     use portia_compiler::cartridge_compile::gpu_fit::{EvidenceRole, EvidenceRow, FitEvidence};
     let mut worlds = std::collections::BTreeMap::new();
@@ -68,6 +69,8 @@ pub(super) fn fit_evidence(units: &[ProceduralHarvestWorkUnit], rows: &[u32],
         }
     }
     let mut evidence = FitEvidence::default();
+    let rows = &harvester.row_trajectory_ids;
+    let decision_evidence = &harvester.evidence;
     let origins = decision_evidence.tape.stage_row_origins(&decision_evidence.decisions)?;
     // Every global row belongs to one physical world. A failed receiver can
     // also be a different leaf's background, so role is part of this key.
@@ -83,7 +86,7 @@ pub(super) fn fit_evidence(units: &[ProceduralHarvestWorkUnit], rows: &[u32],
                 let fold = CalibrationWorldFingerprint::evidence_fold(*trajectory);
                 let history = match interned.entry((row, role)) {
                     std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
-                    std::collections::btree_map::Entry::Vacant(entry) => *entry.insert(origins.prefix(row)?.map(|spans| {
+                    std::collections::btree_map::Entry::Vacant(entry) => *entry.insert(origins.prefix(row)?.or_else(|| rollouts.get(&row).map(|(_,spans)|spans.clone())).map(|spans| {
                         let index = evidence.physical_histories.tapes.len();
                         evidence.physical_histories.tapes.push(portia_compiler::lowering::CaptureHistory { intervention: None,
                             world_id:world_id.clone(), pack:pack.clone(), fold, role, spans,
@@ -98,6 +101,7 @@ pub(super) fn fit_evidence(units: &[ProceduralHarvestWorkUnit], rows: &[u32],
         ensure!(evidence.stages.insert(ob.obligation_id.clone(),selected).is_none(),"repeated calibration obligation");
         evidence.physical_histories.rows.insert(ob.obligation_id.clone(), histories);
     }
+    evidence.physical_histories.rollout_rows = rollouts.iter().map(|(&row,(source,_))|(row,source.clone())).collect();
     operands::record_native_origins(plan, &mut evidence, decision_evidence, &worlds, rows, pairs, rejected)?;
     Ok(evidence)
 }

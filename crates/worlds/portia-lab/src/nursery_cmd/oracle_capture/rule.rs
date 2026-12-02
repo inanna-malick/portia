@@ -46,6 +46,9 @@ pub const fn is_compiled_structural_payload_boundary(
 pub struct OracleCaptureHarvestConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stance_probe: Option<PathBuf>,
+    /// Measured rollout report and independently opened CalibrationTrain bank identity.
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub rollout_report: Option<(PathBuf, String)>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub precommitment_files:Option<PathBuf>,
     #[serde(default,skip_serializing_if="Option::is_none")]
@@ -84,6 +87,7 @@ impl Default for OracleCaptureHarvestConfig {
         Self {
             stance_probe: None,
             precommitment_files:None,
+            rollout_report: None,
             receiver_rails: None,
             model_family: "Qwen/Qwen3.5-0.8B-Base".to_string(),
             cartridge: CartridgeRequestSpec::AutoDefaultForModel,
