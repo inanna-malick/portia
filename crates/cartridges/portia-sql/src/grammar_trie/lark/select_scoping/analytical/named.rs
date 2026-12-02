@@ -154,36 +154,33 @@ AW_PROJECTED_FIELD: SCHEMA_TABLE_IDENT /[ \n]?\.[ \n]?/ ( IDENTIFIER | QUOTED_ID
     }
     out.push_str("wide_anal_on::_: aw_on::_ %if le(_, 0xffffffffffffffff)\nwide_anal_join_on::_: at_on::_ %if le(_, 0xffffffffffffffff)\nwide_anal_repeat_on::_: ar_on::_ %if le(_, 0xffffffffffffffff)\nwide_anal_phys_on::_: ap_on::_ %if le(_, 0xffffffffffffffff)\nwide_anal_inner_on::_: wi_on::_ %if le(_, 0xffffffffffffffff)\n");
     if relations.iter().any(|rel| rel.unscoped_wildcard_seen) {
-        let mut fresh = Vec::new();
-        let mut joined = vec!["( aw_aliased | aw_cte ) aw_body_s_1::0".to_owned()];
-        let mut declared = Vec::new();
-        for (i, rel) in relations.iter().enumerate() {
-            let bit = 1_u64 << i;
-            joined.push(format!("{} aw_body_s_1::{bit:#x}", rel.tbl_term_name));
-            declared.push(format!("wide_alias_decl_{i} aw_body_s_1::{bit:#x}"));
-            if !rel.unscoped_wildcard_seen {
-                fresh.push(format!("{} aw_s::{bit:#x}", rel.tbl_term_name));
-            }
-        }
-        joined.push(format!("( table_name | ANAL_OPEN_CTE ) ( {} )", declared.join(" | ")));
         let unseen: Vec<_> = relations.iter().filter(|r| !r.unscoped_wildcard_seen)
             .map(|r| r.tbl_term_name.as_str()).collect();
+        let bare = |end: &str| relations.iter().enumerate().filter(|(_, r)| !r.unscoped_wildcard_seen)
+            .map(|(i, r)| format!("{} {end}::{:#x}", r.tbl_term_name, 1u64 << i)).collect::<Vec<_>>();
+        let aliases = |end: &str| (0..relations.len()).map(|i| format!("wide_alias_decl_{i} {end}::{:#x}", 1_u64 << i)).collect::<Vec<_>>().join(" | ");
+        let after_alias = |end: &str| format!("( aw_alias {end}::0 | {} )", aliases(end));
         let mut base = vec!["aw_alias_w".to_owned()];
-        base.extend(fresh.iter().map(|arm| arm.replace("aw_s::", "ap_s::")));
-        let mut body = vec!["aw_ctesingle_w".to_owned(), "ANAL_UNSEEN_NAME aw_s::0".into()];
-        body.extend(fresh);
-        body.extend(joined);
-        let aliases = (0..relations.len()).map(|i| format!("wide_alias_decl_{i} aw_s::{:#x}", 1_u64 << i)).collect::<Vec<_>>().join(" | ");
-        let ending_aliases = (0..relations.len()).map(|i| format!("wide_alias_decl_{i} aw_end::{:#x}", 1_u64 << i)).collect::<Vec<_>>().join(" | ");
-        let _ = writeln!(out, "aw_shadow_alias_end: aw_alias aw_end::0 | {ending_aliases}");
-        let after_alias = format!("( aw_alias aw_s::0 | {aliases} )");
+        base.extend(bare("ap_s"));
         if !unseen.is_empty() {
-            let source = format!("( {} ) {after_alias}", unseen.join(" | "));
-            base.push(source.replace("aw_s::", "ap_s::"));
-            body.push(source);
+            base.push(format!("( {} ) {}", unseen.join(" | "), after_alias("ap_s")));
         }
-        body.push(format!("ANAL_UNSEEN_NAME {after_alias}"));
-        let _ = writeln!(out, "aw_alias_wild: {}\naw_body_wild: {}", base.join(" | "), body.join(" | "));
+        let _ = writeln!(out, "aw_shadow_alias_end: aw_alias aw_end::0 | {}\naw_alias_wild: {}", aliases("aw_end"), base.join(" | "));
+        if packed {
+            emit_compact_wildcard_body(out, relations, unseen);
+        } else {
+            let mut body = vec!["aw_ctesingle_w".to_owned(), "ANAL_UNSEEN_NAME aw_s::0".into(), "( aw_aliased | aw_cte ) aw_body_s_1::0".into()];
+            body.extend(bare("aw_s"));
+            for (i, rel) in relations.iter().enumerate() {
+                body.push(format!("{} aw_body_s_1::{:#x}", rel.tbl_term_name, 1u64 << i));
+            }
+            body.push(format!("( table_name | ANAL_OPEN_CTE ) ( {} )", aliases("aw_body_s_1")));
+            if !unseen.is_empty() {
+                body.push(format!("( {} ) {}", unseen.join(" | "), after_alias("aw_s")));
+            }
+            body.push(format!("ANAL_UNSEEN_NAME {}", after_alias("aw_s")));
+            let _ = writeln!(out, "aw_body_wild: {}", body.join(" | "));
+        }
     }
     if has_catalog_columns {
         out.push_str("wide_anal_alias_inner_scalar::_: anal_inner_head ( anal_inner_value col_alias_opt K_FROM aw_inner_s::_ | anal_inner_agg col_alias_opt K_FROM aw_inner_a::_ | anal_inner_group_agg col_alias_opt K_FROM aw_inner_g::_ ) %if le(_, 0xffffffffffffffff)\nwide_anal_alias_inner_exists::_: anal_inner_head anal_inner_item ( \",\" anal_inner_item ){0,5} K_FROM aw_inner_where_only::_ %if le(_, 0xffffffffffffffff)\n");
@@ -200,6 +197,31 @@ const NEED_ALIAS: u32 = 61;
 const NEED_JOIN: u32 = 62;
 const WITH_ON: u32 = 63;
 const ENDINGS: [&str; 8] = ["s", "a", "g", "w", "so", "ao", "where_only", "end"];
+
+/// A repeated wildcard on a physical source requires a filter, grouping or a
+/// JOIN. Set the obligation on that first source, then use the ordinary JOIN
+/// continuation. Multiple competing tails per table make the mask for a
+/// shared table-name prefix needlessly expensive.
+fn emit_compact_wildcard_body(out: &mut String, relations: &[CompiledReadRelationSpec], mut unseen: Vec<&str>) {
+    let fresh = ((super::MAX_JOIN_HOPS as u64) << HOPS_BIT) | (1u64 << SOURCE_BIT);
+    let repeated = fresh | (1u64 << NEED_JOIN);
+    let mut arms = Vec::new();
+    let mut seen = Vec::new();
+    for (i, rel) in relations.iter().enumerate() {
+        let control = if rel.unscoped_wildcard_seen {
+            seen.push(rel.tbl_term_name.as_str());
+            repeated
+        } else {
+            fresh
+        };
+        arms.push(format!("{} aw_resume::{:#x}", rel.tbl_term_name, control | (1u64 << i)));
+    }
+    unseen.push("ANAL_OPEN_CTE");
+    arms.push(format!("ANAL_OPEN_CTE aw_resume::{fresh:#x}"));
+    arms.push(format!("( {} ) aw_wild_decl::{repeated:#x}", seen.join(" | ")));
+    arms.push(format!("( {} ) aw_wild_decl::{fresh:#x}", unseen.join(" | ")));
+    let _ = writeln!(out, "aw_body_wild: {}\naw_wild_decl::_: ( aw_alias aw_resume::_ | aw_declare::_ ) %if le(_, 0xffffffffffffffff)", arms.join(" | "));
+}
 
 /// A nested SELECT can reenter a pending analytical production while Lark
 /// is compiling its body. The compiler represents such a recursion with an
@@ -478,8 +500,8 @@ fn emit_compact_hops(out: &mut String, relations: &[CompiledReadRelationSpec]) {
         }).collect();
         let _ = writeln!(out, "aw_finish_{ending}::_: {}", clauses.join(" | "));
     }
+    if relations.iter().any(|r| r.unscoped_wildcard_seen) {
+        resume.push(format!("aw_finish_w::_ %if and(eq([{SOURCE_BIT}:{NEED_ALIAS}], 1), and(bit_set({NEED_JOIN}), eq([{HOPS_BIT}:{END_BIT}], {})))", super::MAX_JOIN_HOPS));
+    }
     let _ = writeln!(out, "aw_resume::_: {}", resume.join(" | "));
-    let wildcard_join = ((super::MAX_JOIN_HOPS as u64) << HOPS_BIT)
-        | (1u64 << SOURCE_BIT) | (1u64 << NEED_JOIN);
-    let _ = writeln!(out, "aw_body_s_1::_: aw_resume::bit_or({wildcard_join:#x}) %if {all}");
 }
