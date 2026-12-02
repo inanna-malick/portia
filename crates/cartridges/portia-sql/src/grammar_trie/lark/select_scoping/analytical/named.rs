@@ -183,6 +183,43 @@ const NEED_JOIN: u32 = 62;
 const WITH_ON: u32 = 63;
 const ENDINGS: [&str; 8] = ["s", "a", "g", "w", "so", "ao", "where_only", "end"];
 
+/// A nested SELECT can reenter a pending analytical production while Lark
+/// is compiling its body. The compiler represents such a recursion with an
+/// unconditional placeholder; its optimizer only forwards an identity
+/// argument. Apply each update on a private caller edge, then forward the
+/// resulting word into the shared production, as for physical bind_constant.
+pub(super) fn protect_frame_updates(out: &mut String, grammar: &str) {
+    use super::super::super::scoped_rules::atoms;
+    let mut edges = std::collections::BTreeMap::new();
+    let mut owner = "";
+    for line in grammar.lines() {
+        if let Some((name, _)) = line.split_once(':') {
+            let name = name.trim_end();
+            if !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+                owner = name;
+            }
+        }
+        let mut cursor = 0;
+        atoms(line, |word, token| {
+            cursor += word.len();
+            let updates = line[cursor..].strip_prefix("::").is_some_and(|rhs| !rhs.starts_with('_'));
+            let frame = ["aw_", "ap_", "at_", "ar_", "wide_anal_", "pne_nested_"].iter().any(|prefix| word.starts_with(prefix));
+            if token && updates && frame {
+                let id = edges.len();
+                let edge = edges.entry((owner, word)).or_insert(id);
+                let _ = write!(out, "aw_bind_{edge}");
+            } else {
+                out.push_str(word);
+            }
+        });
+        out.push_str(&line[cursor..]);
+        out.push('\n');
+    }
+    for ((_, target), id) in edges {
+        let _ = writeln!(out, "aw_bind_{id}::_: {target}::_ %if le(_, 0xffffffffffffffff)");
+    }
+}
+
 /// An open CTE can define new columns. A physical alias retains the catalog
 /// type partition; a physical JOIN also requires bare columns to be unique.
 /// Keep that distinction at the column leaves of a shared expression family.
