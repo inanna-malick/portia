@@ -364,20 +364,38 @@ fn catalog_keys_round_trip_and_preview_excludes_multiline_columns() {
 }
 
 #[test]
-fn small_catalog_describe_occurrences_match_the_parser() {
+fn batched_describe_masks_repeated_physical_tables() {
     use crate::session::LiveSqlSessionDriver;
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
-        "CREATE TABLE a(id INT); CREATE TABLE b(id INT);",
+        "CREATE TABLE freight_bins(id INT); CREATE TABLE docks(id INT); CREATE TABLE loads(id INT); CREATE TABLE ships(id INT);",
         portia_core::SessionWritePolicy::ConfirmWrites,
     ).unwrap();
     assert!(driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!()).ok);
     let GrammarCartridgeSpec::LarkGrammar(grammar) = driver.payload_grammar_spec(Mode::Probe).unwrap() else { panic!("expected probe grammar") };
-    let allowed = "DESCRIBE a; DESCRIBE a; DESCRIBE b, a;";
-    let rejected = "DESCRIBE a; DESCRIBE a; DESCRIBE b, a, b;";
-    verify_lark_suite("duplicate DESCRIBE targets", grammar, vec![format!("{allowed}\n</sql>")], vec![format!("{rejected}\n</sql>")]);
-    assert_eq!(crate::bind_sql_for_dialect(allowed, SqlDialectKind::Sqlite, None).unwrap(),
-        crate::BoundSqlStatement::Probe(crate::NormalizedProbeCommand::DescribeTables(vec!["a".into(), "b".into()])));
-    assert!(crate::bind_sql_for_dialect(rejected, SqlDialectKind::Sqlite, None).is_err());
+    let spans = |sql: &[&str]| sql.iter().map(|s| format!("{s};\n</sql>")).collect();
+    verify_lark_suite("distinct SQLite DESCRIBE targets", grammar,
+        spans(&["DESCRIBE freight_bins", "DESCRIBE ships, docks, loads, freight_bins",
+                r#"DESCRIBE "freight_binS"; DESCRIBE ships, loads; describe docks"#]),
+        spans(&[r#"DESCRIBE "freight_bins", "freight_binS""#, "DESCRIBE docks; DESCRIBE DOCKS",
+                "DESCRIBE docks, ships, freight_bins, docks", "DESCRIBE freight_bins, loads, docks, LOADS",
+                "DESCRIBE loads, docks, ships, ships", "DESCRIBE docks, loads, ships, freight_bins, docks"]));
+    // Direct commands and historical actions still describe a repeated identity once.
+    assert_eq!(crate::bind_sql_for_dialect("DESCRIBE docks; DESCRIBE DOCKS, loads;", SqlDialectKind::Sqlite, None).unwrap(),
+        crate::BoundSqlStatement::Probe(crate::NormalizedProbeCommand::DescribeTables(vec!["docks".into(), "loads".into()])));
+}
+
+#[test]
+fn batched_describe_keeps_exact_server_identities_and_indices_above_63() {
+    let mut names: Vec<_> = (0..66).map(|i| format!("id_{i:02}")).collect();
+    names.extend(["freight_bins".into(), "freight_binS".into()]);
+    let spans = |sql: &[&str]| sql.iter().map(|s| format!("{s};\n</sql>")).collect();
+    for dialect in [SqlDialectKind::Postgres, SqlDialectKind::MySql] {
+        let cart = EpistemicSqlGrammarCartridge { dialect, ..cart_probing_unobserved(&names, &[]) };
+        let GrammarCartridgeSpec::LarkGrammar(grammar) = compile_epistemic_span_grammar(&cart, Mode::Probe).unwrap() else { panic!("expected probe grammar") };
+        verify_lark_suite(format!("distinct {dialect:?} DESCRIBE targets"), grammar,
+            spans(&[r#"DESCRIBE "freight_bins", "freight_binS""#, "DESCRIBE id_65, id_00, id_64, id_01"]),
+            spans(&[r#"DESCRIBE freight_bins, "freight_bins""#, "DESCRIBE id_65, id_64; DESCRIBE id_65"]));
+    }
 }
 
 #[test]
