@@ -788,8 +788,11 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
     let GrammarCartridgeSpec::LarkGrammar(grammar) = compile_epistemic_span_grammar(&partial_probed_cart, Mode::Probe).unwrap()
         else { panic!("expected probe grammar") };
     verify_lark_suite("one remaining target", grammar,
-        vec!["DESCRIBE bgp_incidents_audit_log; DESCRIBE bgp_incidents_audit_log;\n</sql>".into()],
-        vec!["DESCRIBE bgp_incidents;\n</sql>".into()]);
+        vec!["DESCRIBE bgp_incidents_audit_log;\n</sql>".into()],
+        vec![
+            "DESCRIBE bgp_incidents_audit_log; DESCRIBE bgp_incidents_audit_log;\n</sql>".into(),
+            "DESCRIBE bgp_incidents;\n</sql>".into(),
+        ]);
 
     let GrammarCartridgeSpec::LarkGrammar(read_lark) =
         compile_epistemic_span_grammar(&partial_probed_cart, Mode::Read).unwrap()

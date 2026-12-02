@@ -99,23 +99,23 @@ fn pg_insert_values_check_each_target_by_position_and_preserve_default_scope() {
     let schemas = sample_schemas();
     let pg = SqlDialectKind::Postgres;
     for sql in [
-        "INSERT INTO orders(amount) VALUES (DEFAULT), (17.5)",
-        "INSERT INTO orders(amount) SELECT '17'",
-        "INSERT INTO orders(amount) SELECT amount FROM orders",
+        "INSERT INTO orders(id, amount) VALUES (1, DEFAULT), (2, 17.5)",
+        "INSERT INTO orders(id, amount) SELECT 1, '17'",
+        "INSERT INTO orders(id, amount) SELECT id, amount FROM orders",
     ] {
         bind_sql_for_dialect(sql, pg, Some(&schemas)).unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
     for sql in [
-        "INSERT INTO orders(amount) VALUES (1), (TRUE)",
-        "INSERT INTO orders(amount) VALUES (CURRENT_TIMESTAMP)",
-        "INSERT INTO orders(amount) SELECT CAST('5' AS TEXT)",
-        "INSERT INTO orders(amount) SELECT id = 2 FROM orders",
-        "INSERT INTO orders(amount) VALUES (1 + DEFAULT)",
+        "INSERT INTO orders(id, amount) VALUES (1, 1), (2, TRUE)",
+        "INSERT INTO orders(id, amount) VALUES (1, CURRENT_TIMESTAMP)",
+        "INSERT INTO orders(id, amount) SELECT 1, CAST('5' AS TEXT)",
+        "INSERT INTO orders(id, amount) SELECT id, id = 2 FROM orders",
+        "INSERT INTO orders(id, amount) VALUES (1, 1 + DEFAULT)",
         "VALUES (DEFAULT)",
     ] {
         assert!(bind_sql_for_dialect(sql, pg, Some(&schemas)).is_err(), "{sql}");
     }
-    assert!(bind_sql_for_dialect("INSERT INTO orders(amount) VALUES (DEFAULT)", SqlDialectKind::Sqlite, Some(&schemas)).is_err());
+    assert!(bind_sql_for_dialect("INSERT INTO orders(id, amount) VALUES (1, DEFAULT)", SqlDialectKind::Sqlite, Some(&schemas)).is_err());
 }
 
 #[test]
