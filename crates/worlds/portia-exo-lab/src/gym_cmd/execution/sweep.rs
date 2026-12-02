@@ -334,7 +334,7 @@ pub(crate) fn run_gym_command_with_binding(
         if let Some(binding) = &binding {
             for (_, worker) in &workers {
                 let provenance = worker.provenance();
-                if provenance.cartridge_sha256 != binding.cartridge_sha256
+                if provenance.cartridge_sha256.as_deref() != binding.cartridge.sha256()
                     || binding.checkpoint_revision.as_ref().is_some_and(|revision| {
                         provenance.checkpoint_revision.as_ref() != Some(revision)
                     })

@@ -13,7 +13,6 @@ from typing import Any
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from ..sidecar_banks import VisitStepSidecarBank
 from .blob_store import BlobNotFoundError
 
 MAX_LAB_HTTP_BODY_BYTES: int = 16 * 1024 * 1024
@@ -220,45 +219,25 @@ def mount_lab_routes(app: FastAPI, daemon: Any) -> None:
                 eng = daemon.engine
 
                 def _inner() -> dict[str, Any]:
-                    temp_sc_bank: VisitStepSidecarBank | None = None
-                    if cart_path is not None:
-                        raw_cart = json.loads(cart_path.read_bytes())
-                        gate_cap = float(getattr(eng.text_config, "mlp_gate_softcap", 4.0))
-                        up_cap = float(getattr(eng.text_config, "mlp_up_softcap", 25.0))
-                        temp_sc_bank = VisitStepSidecarBank.from_cartridge_manifest(
-                            raw_cart,
-                            d_model=eng.d_model,
-                            base_m=eng.base_intermediate_size,
-                            topology=eng.topology,
-                            gate_cap=gate_cap,
-                            up_cap=up_cap,
-                            device=eng.device,
+                    daemon.blob_store.blob_dir.mkdir(parents=True, exist_ok=True)
+                    with tempfile.TemporaryDirectory(
+                        dir=daemon.blob_store.blob_dir, prefix=".lab_cap_"
+                    ) as tmp_dir_str:
+                        b_paths = run_capture_spec(
+                            spec,
+                            model=eng.model,
+                            tokenizer=eng.tokenizer,
+                            out_dir_override=tmp_dir_str,
+                            arm=arm,
+                            run_id=run_id,
+                            cartridge_manifest_path=cart_path,
+                            active_bank=active_bank,
                         )
-                        temp_sc_bank.bind_model(eng.model, eng.text_model)
-                    try:
-                        daemon.blob_store.blob_dir.mkdir(parents=True, exist_ok=True)
-                        with tempfile.TemporaryDirectory(
-                            dir=daemon.blob_store.blob_dir, prefix=".lab_cap_"
-                        ) as tmp_dir_str:
-                            b_paths = run_capture_spec(
-                                spec,
-                                model=eng.model,
-                                tokenizer=eng.tokenizer,
-                                out_dir_override=tmp_dir_str,
-                                arm=arm,
-                                run_id=run_id,
-                                sidecar_bank=temp_sc_bank,
-                                active_bank=active_bank,
-                            )
-                            summary = validate_unified_bundle(tmp_dir_str)
-                            sha_a, _ = daemon.blob_store.commit_local_file(b_paths.anchors_parquet)
-                            sha_e, _ = daemon.blob_store.commit_local_file(b_paths.expert_fires_parquet)
-                            sha_s, _ = daemon.blob_store.commit_local_file(b_paths.attn_spans_parquet)
-                            sha_st, _ = daemon.blob_store.commit_local_file(b_paths.states_safetensors)
-                    finally:
-                        if temp_sc_bank is not None:
-                            temp_sc_bank.unbind_model()
-
+                        summary = validate_unified_bundle(tmp_dir_str)
+                        sha_a, _ = daemon.blob_store.commit_local_file(b_paths.anchors_parquet)
+                        sha_e, _ = daemon.blob_store.commit_local_file(b_paths.expert_fires_parquet)
+                        sha_s, _ = daemon.blob_store.commit_local_file(b_paths.attn_spans_parquet)
+                        sha_st, _ = daemon.blob_store.commit_local_file(b_paths.states_safetensors)
                     return {
                         "status": "ok",
                         "bundle_blobs": {

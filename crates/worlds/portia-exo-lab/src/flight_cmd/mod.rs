@@ -9,7 +9,7 @@ pub use actions::{
     deflate_flight_at_turn_or_bisect, ensure_materialized_d1_bundle_for_flight,
     fork_flight_branch_at_turn, render_flight_ekg, render_flight_status_card,
     render_flight_turn_zoom_card, resolve_flight_turn_selector, stop_flight_session,
-    xray_flight_at_turn, FlightDeflateReceipt, FlightXrayReceipt, MAX_FLIGHT_CARD_TOKENS,
+    xray_flight_at_turn, FlightDeflateReceipt, FlightXrayWeights, FlightXrayReceipt, MAX_FLIGHT_CARD_TOKENS,
 };
 pub use breakpoints::{
     apply_break_on_spec, evaluate_turn_breakpoint, min_finite_clause_mass, FlightPauseReason,

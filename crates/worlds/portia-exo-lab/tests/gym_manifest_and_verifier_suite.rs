@@ -586,6 +586,18 @@ fn single_task_gym_resume_validates_identity_before_skipping_a_completed_episode
     std::fs::write(&tokenizer, b"{}").unwrap();
     let changed = [
         GymRunConfig {
+            wire_profile: portia_core::exo::ExoWireProfile::NativeSympathetic,
+            ..cfg.clone()
+        },
+        GymRunConfig {
+            sampling: portia_core::ExoSamplingParams { temperature: 0.3, ..cfg.sampling.clone() },
+            ..cfg.clone()
+        },
+        GymRunConfig {
+            thinking_budget_policy: portia_core::ThinkingBudgetPolicy::AbortOnBudget,
+            ..cfg.clone()
+        },
+        GymRunConfig {
             seed: cfg.seed + 1,
             resume: false,
             ..cfg.clone()

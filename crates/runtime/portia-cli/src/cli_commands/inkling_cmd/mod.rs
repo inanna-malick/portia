@@ -175,6 +175,11 @@ pub struct D1AlcovePatchReceipt {
 /// Sub-actions under `portia-cli inkling`.
 #[derive(Debug, Clone, Subcommand)]
 pub enum InklingSubcommand {
+    /// Emit the canonical tml_v0 effort system frame used by live Exo and offline captures.
+    FrameEffort {
+        #[arg(long)]
+        effort_milli: u16,
+    },
     /// Verify the `15`-token `Exo` Parent-Hub ISA (`12` cloned opcodes + native `Python` + `2` cloned roles `< 200_058`, skipping `200_054`).
     #[command(name = "verify-isa")]
     VerifyIsa {

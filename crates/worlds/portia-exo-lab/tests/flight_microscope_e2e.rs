@@ -101,6 +101,7 @@ struct PlannedTurn {
 
 #[derive(Debug, Default)]
 struct SurgicalMockWorker {
+    provenance: portia_compiler::model_identity::RuntimeProvenance,
     active_slot: String,
     slot_events: Vec<String>,
     cloned_slots: Vec<(String, String)>,
@@ -323,6 +324,9 @@ impl SurgicalMockWorker {
 }
 
 impl WorkerTransport for SurgicalMockWorker {
+    fn provenance(&self) -> portia_compiler::model_identity::RuntimeProvenance {
+        self.provenance.clone()
+    }
     fn bank_resolution_policy(&self) -> BankResolutionPolicy {
         BankResolutionPolicy::AllRequestedMounted
     }
@@ -1049,9 +1053,12 @@ async fn flight_session_lifecycle_breakpoints_ekg_fork_bisect_deflate_clean_slot
         portia_core::CartridgeRequestSpec::AutoDefaultForModel,
         None,
         TmlReasoningEffort::XHigh099,
+        Default::default(),
+        Default::default(),
         Some(20261124),
         profile,
         true,
+        None,
         &mut worker,
         sandbox,
         bpe_enc,
@@ -1059,7 +1066,7 @@ async fn flight_session_lifecycle_breakpoints_ekg_fork_bisect_deflate_clean_slot
     .await
     .expect("boot FlightSession");
 
-    assert!(render_flight_ekg(&session.state, None, None).is_err());
+    assert!(render_flight_ekg(&session.state, None, None, None).is_err());
     assert!(!run_dir.join("bundle/anchors.parquet").exists());
 
     // 1. Step until anomaly breakpoint trips warm:
@@ -1167,7 +1174,7 @@ async fn flight_session_lifecycle_breakpoints_ekg_fork_bisect_deflate_clean_slot
     assert!(!child_dir.exists());
 
     // 3. Render `flight_ekg.png` from live D1 bundle:
-    let ekg_png = render_flight_ekg(&session.state, None, None).expect("render flight_ekg.png");
+    let ekg_png = render_flight_ekg(&session.state, None, None, None).expect("render flight_ekg.png");
     let ekg_bytes = std::fs::read(&ekg_png).expect("read flight_ekg.png");
     assert!(ekg_bytes.starts_with(&PNG_MAGIC), "flight_ekg.png must be a valid PNG");
 
@@ -1266,6 +1273,7 @@ async fn flight_session_lifecycle_breakpoints_ekg_fork_bisect_deflate_clean_slot
         None,
         true,
         Some(&tmp.path().join("xray_gate1_unpatched")),
+        &Default::default(),
     )
     .expect_err("xray --include-gate1 without a mounted cartridge manifest must fail closed");
     assert!(
@@ -1280,6 +1288,7 @@ async fn flight_session_lifecycle_breakpoints_ekg_fork_bisect_deflate_clean_slot
         None,
         false,
         None,
+        &Default::default(),
     )
     .expect("xray_flight_at_turn");
     assert_eq!(
@@ -1547,16 +1556,19 @@ fn flight_and_gym_patch_eval_cli_parsing_and_multi_arm_comparison() {
         model: Some("thinkingmachines/Inkling-2-Mini".to_string()),
         arms: vec![
             GymPatchEvalArmSpec {
+                wire_profile: None,
                 name: "stock".to_string(),
                 arm: D1ExperimentArm::Stock,
                 cartridge: None,
             },
             GymPatchEvalArmSpec {
+                wire_profile: Some(portia_core::exo::ExoWireProfile::NativeSympathetic),
                 name: "sham-custom-stem".to_string(),
                 arm: D1ExperimentArm::Sham,
                 cartridge: Some(tmp.path().join("arbitrary_cartridge_filename.json")),
             },
             GymPatchEvalArmSpec {
+                wire_profile: None,
                 name: "patch-custom-stem".to_string(),
                 arm: D1ExperimentArm::Patch,
                 cartridge: Some(tmp.path().join("another_arbitrary_stem.json")),
@@ -1678,6 +1690,14 @@ fn flight_and_gym_patch_eval_cli_parsing_and_multi_arm_comparison() {
             Some(manifest_path.as_path()),
         )
         .expect("derive_patch_eval_arm_config");
+        assert_eq!(arm_cfg.wire_profile, arm_spec.wire_profile.unwrap_or(base_cfg.wire_profile));
+        let binding_path = arm_cfg.out_json.as_ref().unwrap().parent().unwrap()
+            .join(portia_exo_lab::PATCH_EVAL_ARM_BINDING_FILENAME);
+        let binding: portia_exo_lab::PatchEvalArmBinding =
+            serde_json::from_slice(&std::fs::read(binding_path).unwrap()).unwrap();
+        assert_eq!(binding.wire_profile, arm_cfg.wire_profile);
+        assert_eq!(binding.effort, arm_cfg.effort);
+        assert_eq!(binding.sampling, arm_cfg.sampling);
         let arm_report = arm_cfg.out_json.expect("arm out_json");
         assert!(arm_report.is_file(), "missing arm report {}", arm_report.display());
         let arm_patch_txt = std::fs::read_to_string(
@@ -1725,6 +1745,11 @@ fn d1_bundle_bidirectional_rust_python_and_duckdb_trace_interop() {
     let py_bdir = tmp.path().join("py_bundle");
 
     // ── (a) Rust write -> natural-key upsert + k_div append -> h0_pass backfill -> trace CLI + Python validate ──
+    let provenance = portia_core::exo::lab_bridge::D1CaptureProvenance::new(
+        portia_core::TmlReasoningEffort::HIGH,
+        portia_core::ExoSamplingParams { seed: Some(71), ..Default::default() },
+        portia_core::exo::lab_bridge::CaptureCartridgeSource::Stock,
+    ).unwrap();
     let base_anchors = vec![
         D1AnchorRecord {
             anchor_id: AnchorId::new(0),
@@ -1750,6 +1775,7 @@ fn d1_bundle_bidirectional_rust_python_and_duckdb_trace_interop() {
             payload_preview: "rg parse_port".to_string(),
             obs_preview: "src/lib.rs:1".to_string(),
             actor_path: Some("root".to_string()),
+            capture_provenance: Some(provenance.clone()),
             route_score_domain: Some(D1RouteScoreDomain::PostSigmoid128),
             emitted_token_id: None,
             phenomenon_tag: None,
@@ -1780,6 +1806,7 @@ fn d1_bundle_bidirectional_rust_python_and_duckdb_trace_interop() {
             payload_preview: "edit src/lib.rs".to_string(),
             obs_preview: "applied 1 edit".to_string(),
             actor_path: Some("root".to_string()),
+            capture_provenance: None,
             route_score_domain: Some(D1RouteScoreDomain::PostSigmoid128),
             emitted_token_id: None,
             phenomenon_tag: None,
@@ -1830,6 +1857,18 @@ fn d1_bundle_bidirectional_rust_python_and_duckdb_trace_interop() {
 
     write_d1_bundle(&rust_bdir, &base_anchors, &states, &ef_rows, &as_rows)
         .expect("write_d1_bundle");
+    let (initial, _) = load_hydrated_d1_bundle(&rust_bdir).unwrap();
+    assert_eq!(initial[0].capture_provenance.as_ref(), Some(&provenance));
+    assert!(initial[1].capture_provenance.is_none());
+    let manifest_path = rust_bdir.join("current/generation_manifest.json");
+    let manifest_bytes = std::fs::read(&manifest_path).unwrap();
+    let mut manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes).unwrap();
+    assert_eq!(manifest["capture_provenance"]["0"], serde_json::to_value(&provenance).unwrap());
+    manifest["capture_provenance"] = serde_json::json!({});
+    std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    assert!(load_hydrated_d1_bundle(&rust_bdir).is_err());
+    std::fs::write(manifest_path, manifest_bytes).unwrap();
+
 
     // Upsert natural key `(run-interop-1, root, 1, cot_end_handoff)` + append 2 `k_div` siblings:
     let mut upsert_req = D1AppendBundleRequest {
@@ -2322,9 +2361,12 @@ async fn warm_and_cold_flight_resume_preserves_context_tree_checkpoints_and_fail
         portia_core::CartridgeRequestSpec::AutoDefaultForModel,
         None,
         TmlReasoningEffort::XHigh099,
+        Default::default(),
+        Default::default(),
         Some(99),
         profile,
         true,
+        None,
         &mut worker,
         sb,
         bpe_enc.clone(),
@@ -2628,6 +2670,7 @@ async fn warm_and_cold_flight_resume_preserves_context_tree_checkpoints_and_fail
         None,
         false,
         None,
+        &Default::default(),
     )
     .expect_err("xray on child subagent turn must fail closed");
     assert!(
@@ -2824,9 +2867,12 @@ async fn disposable_flight_clone_measured_opcode_logits_fork_pause_resume_and_ca
         portia_core::CartridgeRequestSpec::AutoDefaultForModel,
         None,
         TmlReasoningEffort::XHigh099,
+        Default::default(),
+        Default::default(),
         Some(123),
         profile,
         true,
+        None,
         &mut worker,
         sb,
         bpe_enc.clone(),
@@ -3103,9 +3149,12 @@ async fn flight_start_and_fork_over_linked_git_worktree_preserve_host_worktree_i
         portia_core::CartridgeRequestSpec::AutoDefaultForModel,
         None,
         TmlReasoningEffort::XHigh099,
+        Default::default(),
+        Default::default(),
         Some(7),
         profile,
         true,
+        None,
         &mut worker,
         sb,
         bpe_enc,
@@ -3238,7 +3287,7 @@ async fn b7_b9_b11_shortened_warm_prefix_resume_live_child_fork_guard_patch_eval
     .unwrap();
     let mut dummy_worker = SurgicalMockWorker::default();
     let bpe_enc: Arc<dyn PlainBpeEncoder> = Arc::new(BytePlusOneBpeEncoder);
-    let conflict_res = FlightSession::boot_with_arm(
+    let conflict_res = FlightSession::boot(
         tmp.path().join("bad_stock_flight"),
         "bad-stock",
         FlightTargetSpec::LocalWorkspace {
@@ -3252,6 +3301,8 @@ async fn b7_b9_b11_shortened_warm_prefix_resume_live_child_fork_guard_patch_eval
         portia_core::CartridgeRequestSpec::ExplicitFile(dummy_cart.clone()),
         None,
         TmlReasoningEffort::XHigh099,
+        Default::default(),
+        Default::default(),
         Some(1),
         RunResourceProfile::from_preset(HardwareProfilePreset::DeterministicTest),
         true,
@@ -3282,6 +3333,13 @@ async fn b7_b9_b11_shortened_warm_prefix_resume_live_child_fork_guard_patch_eval
     })
     .unwrap();
     let mut worker = SurgicalMockWorker::default();
+    use sha2::Digest;
+    worker.provenance.cartridge_mounted = true;
+    worker.provenance.cartridge_path = Some(dummy_cart.to_string_lossy().into_owned());
+    worker.provenance.cartridge_sha256 = Some(hex::encode(sha2::Sha256::digest(
+        std::fs::read(&dummy_cart).unwrap(),
+    )));
+
     for step_idx in 0..3 {
         worker.turns.push_back(PlannedTurn {
             channel: ExoChannel::Bash,
@@ -3307,7 +3365,7 @@ async fn b7_b9_b11_shortened_warm_prefix_resume_live_child_fork_guard_patch_eval
     let mut profile = RunResourceProfile::from_preset(HardwareProfilePreset::DeterministicTest);
     profile.breakpoints.pause_every_turns = 0;
     let run_dir = tmp.path().join("flight_b7_b9_b11");
-    let mut session = FlightSession::boot_with_arm(
+    let mut session = FlightSession::boot(
         &run_dir,
         "f-b7",
         FlightTargetSpec::LocalWorkspace {
@@ -3321,6 +3379,8 @@ async fn b7_b9_b11_shortened_warm_prefix_resume_live_child_fork_guard_patch_eval
         portia_core::CartridgeRequestSpec::ExplicitFile(dummy_cart.clone()),
         None,
         TmlReasoningEffort::XHigh099,
+        Default::default(),
+        Default::default(),
         Some(42),
         profile,
         true,
@@ -3364,6 +3424,7 @@ async fn b7_b9_b11_shortened_warm_prefix_resume_live_child_fork_guard_patch_eval
         None,
         false,
         None,
+        &Default::default(),
     )
     .expect("B11: patched flight xray without --include-gate1 must preserve Cards 1..4");
     assert_eq!(patched_xray.cards.len(), 4);
@@ -3467,6 +3528,7 @@ async fn b7_b9_b11_shortened_warm_prefix_resume_live_child_fork_guard_patch_eval
     let stock_derived = portia_exo_lab::derive_patch_eval_arm_config(
         &base_gym_cfg,
         &GymPatchEvalArmSpec {
+            wire_profile: None,
             name: "stock".to_string(),
             arm: D1ExperimentArm::Stock,
             cartridge: None,
@@ -3485,6 +3547,7 @@ async fn b7_b9_b11_shortened_warm_prefix_resume_live_child_fork_guard_patch_eval
         portia_exo_lab::derive_patch_eval_arm_config(
             &base_gym_cfg,
             &GymPatchEvalArmSpec {
+                wire_profile: None,
                 name: "bad-stock".to_string(),
                 arm: D1ExperimentArm::Stock,
                 cartridge: Some(dummy_cart.clone()),
@@ -3500,6 +3563,7 @@ async fn b7_b9_b11_shortened_warm_prefix_resume_live_child_fork_guard_patch_eval
         portia_exo_lab::derive_patch_eval_arm_config(
             &base_gym_cfg,
             &GymPatchEvalArmSpec {
+                wire_profile: None,
                 name: "bad-patch".to_string(),
                 arm: D1ExperimentArm::Patch,
                 cartridge: None,
@@ -3543,6 +3607,7 @@ async fn b7_b9_b11_shortened_warm_prefix_resume_live_child_fork_guard_patch_eval
             )),
             model: Some("thinkingmachines/Inkling-2-Mini".to_string()),
             arms: vec![GymPatchEvalArmSpec {
+                wire_profile: None,
                 name: "patch-only".to_string(),
                 arm: D1ExperimentArm::Patch,
                 cartridge: Some(dummy_cart.clone()),
@@ -3608,11 +3673,13 @@ async fn b7_b9_b11_shortened_warm_prefix_resume_live_child_fork_guard_patch_eval
             model: Some("thinkingmachines/Inkling-2-Mini".to_string()),
             arms: vec![
                 GymPatchEvalArmSpec {
+                    wire_profile: None,
                     name: "stock".to_string(),
                     arm: D1ExperimentArm::Stock,
                     cartridge: None,
                 },
                 GymPatchEvalArmSpec {
+                    wire_profile: None,
                     name: "patch".to_string(),
                     arm: D1ExperimentArm::Patch,
                     cartridge: Some(dummy_cart.clone()),

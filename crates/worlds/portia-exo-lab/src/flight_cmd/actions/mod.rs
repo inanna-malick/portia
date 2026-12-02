@@ -20,7 +20,7 @@ use crate::gym_cmd::{
 };
 use crate::lab_cli::write_json_atomic_persist;
 use lark_bpe_proptest::TokenizerHarness;
-use portia_compiler::model_identity::resolve_default_worker_python;
+use portia_compiler::cartridge_compile::gpu_fit::FitterBackend;
 use portia_core::coords::{ContainerId, GlobalStep, JjOpId, VisitStepIndex};
 use portia_core::exo::{
     CartridgeRequestSpec, DeflateSelector, DeflateTurnResolution, ExoAnchorKind,
@@ -35,7 +35,7 @@ use portia_exo::sandbox::{
 use portia_exo::scheduler::ActorTurnStreamRecord;
 use portia_exo::{
     flatten_token_tape, pen_spans_to_replay_spans, top5_opcode_logits_from_map, ContextNode,
-    ContextTree, ExoEpisodeState, TurnId, WorkspaceLease,
+    ContextTree, TurnId, WorkspaceLease,
 };
 use portia_runtime::WorkerTransport;
 use serde::{Deserialize, Serialize};
@@ -74,26 +74,12 @@ fn clamp_card_tokens(text: String, budget: usize) -> String {
     kept.join("\n")
 }
 
-fn locate_workbench_script() -> Result<PathBuf, GymError> {
-    let rel = "scripts/portia_mech_interp_workbench.py";
-    let cand = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../")
-        .join(rel);
-    if cand.is_file() {
-        return Ok(cand);
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        for anc in cwd.ancestors() {
-            let p = anc.join(rel);
-            if p.is_file() {
-                return Ok(p);
-            }
-        }
-    }
-    Err(GymError::Io(std::io::Error::new(
-        std::io::ErrorKind::NotFound,
-        format!("missing {rel}"),
-    )))
+fn workbench_command() -> Result<std::process::Command, GymError> {
+    let entry = "portia_mech_interp_workbench.py";
+    let backend = FitterBackend::discover_entry(entry).map_err(std::io::Error::other)?;
+    let mut cmd = backend.command().map_err(std::io::Error::other)?;
+    cmd.arg(backend.scripts().join(entry));
+    Ok(cmd)
 }
 
 /// Resolve a [`FlightTurnSelector`] (`GlobalStep` vs actor-scoped `(actor_id, turn_index)`)
@@ -276,6 +262,7 @@ pub fn render_flight_ekg(
     state: &FlightSessionState,
     skeleton_override: Option<&Path>,
     out_png_override: Option<&Path>,
+    relocated_source: Option<&Path>,
 ) -> Result<PathBuf, GymError> {
     let bundle_dir = ensure_materialized_d1_bundle_for_flight(state)?;
     let pinned_bundle_dir = portia_compiler::inkling::resolve_d1_bundle_read_paths(&bundle_dir)
@@ -283,17 +270,18 @@ pub fn render_flight_ekg(
         .parent()
         .map_or_else(|| bundle_dir.clone(), Path::to_path_buf);
     let target_png = out_png_override.map_or_else(|| state.ekg_png_path(), Path::to_path_buf);
-    let wb = locate_workbench_script()?;
-    let py = resolve_default_worker_python(Some(&wb));
 
-    let mut cmd = std::process::Command::new(&py);
-    cmd.arg(&wb).args([
+    let mut cmd = workbench_command()?;
+    cmd.args([
         "flight-ekg",
         "--bundle-dir",
         &pinned_bundle_dir.to_string_lossy(),
         "--out-png",
         &target_png.to_string_lossy(),
     ]);
+    if let Some(path) = relocated_source {
+        cmd.arg("--cartridge").arg(path);
+    }
     let turns_jl = state.turns_jsonl_path();
     if turns_jl.is_file() {
         cmd.args(["--turns-jsonl", &turns_jl.to_string_lossy()]);
@@ -324,6 +312,6 @@ use fork::{extract_single_turn_tokens_from_tree, truncate_context_tree_before_tu
 mod deflation;
 pub use deflation::{deflate_flight_at_turn_or_bisect, FlightDeflateReceipt};
 mod xray;
-pub use xray::{xray_flight_at_turn, FlightXrayReceipt};
+pub use xray::{xray_flight_at_turn, FlightXrayReceipt, FlightXrayWeights};
 mod stop;
 pub use stop::stop_flight_session;

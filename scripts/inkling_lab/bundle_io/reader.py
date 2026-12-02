@@ -85,6 +85,7 @@ def _open_read_and_validate_parquet_tables(
 
     if not (
         anchors_tbl.schema.equals(_pkg.ANCHORS_ARROW_SCHEMA, check_metadata=False)
+        or anchors_tbl.schema.equals(_pkg.LEGACY_28_ANCHORS_ARROW_SCHEMA, check_metadata=False)
         or anchors_tbl.schema.equals(_pkg.LEGACY_26_ANCHORS_ARROW_SCHEMA, check_metadata=False)
     ):
         raise ValueError(
@@ -136,6 +137,7 @@ def _open_read_and_validate_parquet_tables(
         manifest_obj = _pkg.verify_generation_manifest(
             resolved.pinned_dir,
             expected_n_anchors=n_anchors,
+            anchors_table=anchors_tbl,
             actual_digests=actual_digests,
             allow_large_file_stat_cache=False,
         )

@@ -441,7 +441,7 @@ pub fn backfill_d1_h0_pass_parquet(
         {
             let _ = publish_d1_generation_unlocked(
                 bundle_dir,
-                rows.len(),
+                &rows,
                 &batch,
                 GenerationPayload::ReuseExisting(read_paths),
                 prior_commits,

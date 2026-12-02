@@ -107,7 +107,7 @@ const fn default_gym_seed() -> u64 {
 }
 
 /// CLI execution configuration for `portia-lab gym`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GymRunConfig {
     pub manifest_json: Option<PathBuf>,
     pub import_from_deepswe: Option<PathBuf>,
@@ -124,6 +124,13 @@ pub struct GymRunConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokenizer_json: Option<PathBuf>,
     pub effort: TmlReasoningEffort,
+    #[serde(default)]
+    pub wire_profile: portia_core::exo::ExoWireProfile,
+    #[serde(default)]
+    pub sampling: portia_core::ExoSamplingParams,
+    #[serde(default)]
+    pub thinking_budget_policy: portia_core::ThinkingBudgetPolicy,
+
     pub max_turns: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_timeout_secs_override: Option<u64>,
@@ -156,9 +163,13 @@ pub struct GymRunConfig {
 
 impl GymRunConfig {
     pub(crate) fn scheduler_config(&self) -> ActorSchedulerConfig {
+        let mut cfg = ActorSchedulerConfig::default();
+        cfg.resource_profile.thinking_budget_policy = self.thinking_budget_policy;
         ActorSchedulerConfig {
+            wire_profile: self.wire_profile,
+            sampling: self.sampling.clone(),
             max_total_turns: u32::try_from(self.max_turns.max(1)).unwrap_or(u32::MAX),
-            ..ActorSchedulerConfig::default()
+            ..cfg
         }
     }
 
@@ -181,6 +192,9 @@ impl Default for GymRunConfig {
             worker_url: None,
             tokenizer_json: None,
             effort: TmlReasoningEffort::XHigh099,
+            wire_profile: Default::default(),
+            thinking_budget_policy: portia_core::ThinkingBudgetPolicy::ForceCloseAtBudget,
+            sampling: Default::default(),
             max_turns: DEFAULT_GYM_MAX_TURNS,
             agent_timeout_secs_override: None,
             jobs: 1,

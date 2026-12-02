@@ -20,7 +20,7 @@ use portia_exo::{ActorId, TurnId, WorkspaceLease};
 use serde::Deserialize;
 use sqlx::Row;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use thiserror::Error;
 
 /// Hard upper bound (`<= 198` estimated BPE tokens, strictly `< 200`) on rendered `portia-lab trace` CLI tables (`D1`).
@@ -29,7 +29,7 @@ pub const MAX_TRACE_CLI_TOKENS: usize = 198;
 /// Environment variable overriding path resolution for `scripts/inkling_lab/trace_queries.py`.
 pub const PORTIA_TRACE_QUERIES_PY_ENV: &str = "PORTIA_TRACE_QUERIES_PY";
 
-const TRACE_QUERIES_REL_PATH: &str = "scripts/inkling_lab/trace_queries.py";
+const TRACE_QUERIES_REL_PATH: &str = "inkling_lab/trace_queries.py";
 const INTERNAL_TOKEN_BUDGET: usize = 178;
 const MAX_CELL_CHARS: usize = 28;
 
@@ -409,7 +409,6 @@ pub fn render_trace_subcommand(action: &TraceSubcommand) -> Result<String, Trace
 }
 
 mod query;
-pub use query::resolve_trace_queries_script;
 use query::{render_compact_markdown_table, run_python_duckdb_bridge, PythonBridgeTablePayload};
 mod attempts;
 use attempts::{

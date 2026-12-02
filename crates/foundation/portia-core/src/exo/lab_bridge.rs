@@ -770,8 +770,9 @@ pub struct CaptureSpecItem {
     pub anchor_token_offsets: Vec<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollout_max_tokens: Option<usize>,
-    #[serde(default)]
     pub effort: TmlReasoningEffort,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampling: Option<super::ExoSamplingParams>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_item_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -828,6 +829,8 @@ pub enum PatchEvalArmWeights {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PatchEvalArmSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_profile: Option<super::ExoWireProfile>,
     #[serde(default)]
     pub weights: PatchEvalArmWeights,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -844,8 +847,9 @@ pub struct PatchEvalPromptItem {
     pub prompt_wire: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_new_tokens: Option<usize>,
-    #[serde(default)]
     pub effort: TmlReasoningEffort,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampling: Option<super::ExoSamplingParams>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_substring: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

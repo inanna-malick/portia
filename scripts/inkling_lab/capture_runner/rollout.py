@@ -301,7 +301,7 @@ def run_zero_hook_rollout(
     *,
     max_new_tokens: int,
     seed: int = 42,
-    effort: float = 0.99,
+    effort: float,
     temperature: float = 1.0,
     min_p: float = 0.02,
     sidecar_bank: Any = None,

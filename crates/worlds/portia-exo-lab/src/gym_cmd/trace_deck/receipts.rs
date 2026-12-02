@@ -3,6 +3,8 @@ use super::*;
 /// Single `Visit-41` QR-deflated sibling rollout sampled from `t - 1`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MinedSiblingRollout {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_provenance: Option<portia_core::exo::lab_bridge::D1CaptureProvenance>,
     pub sibling_index: usize,
     pub seed: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -35,6 +37,8 @@ pub struct MinedSiblingRollout {
 /// Paired `Pass ⊥ Fail` `t - 1` counterfactual sibling bundle produced by `--mine-siblings`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SiblingMiningReceipt {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_capture_provenance: Option<portia_core::exo::lab_bridge::D1CaptureProvenance>,
     pub target_turn_id: TurnId,
     pub restored_pre_turn_jj_op_id: String,
     pub restored_pre_turn_snapshot_id: SnapshotId,
@@ -79,6 +83,7 @@ pub(super) async fn grade_completed_sibling_turn<P, F>(
     turn_id: TurnId,
     sib_idx: usize,
     sib_seed: u64,
+    source: &portia_core::exo::lab_bridge::CaptureCartridgeSource,
     bank_policy: &portia_core::relay::BankResolutionPolicy,
     spec: &ExoIsaTurnRequestSpec,
     span_out: ExoIsaTurnOutput,
@@ -196,6 +201,11 @@ where
     };
 
     Ok(MinedSiblingRollout {
+        capture_provenance: Some(portia_core::exo::lab_bridge::D1CaptureProvenance::new(
+            spec.effort,
+            portia_core::ExoSamplingParams { seed: Some(eff_seed), ..spec.sampling.clone() },
+            source.clone(),
+        ).map_err(portia_exo::HarnessInternalError::CoreProtocol)?),
         sibling_index: sib_idx,
         seed: eff_seed,
         discovery_arm,

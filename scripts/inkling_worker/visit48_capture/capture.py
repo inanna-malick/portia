@@ -519,7 +519,24 @@ def capture_visit48_safetensors(
         "sidecar_atp_48": sidecar_atp_48.contiguous(),
         "unforced_token_mask": unforced_token_mask.contiguous(),
     }
+    if active_sb is engine.sidecar_bank:
+        provenance = engine.runtime_provenance
+        cartridge_path = provenance.get("cartridge_path")
+        cartridge_digest = provenance.get("cartridge_sha256")
+    elif active_sb is engine._stock_sidecar_bank:
+        cartridge_path = cartridge_digest = None
+    else:
+        cartridge_digest = next((key for key, bank in engine._overlay_banks_by_sha.items() if bank is active_sb), None)
+        if not cartridge_digest:
+            raise ValueError("cannot identify the manifest of the active capture overlay")
+        cartridge_path = str(engine.blob_store.require_path(cartridge_digest))
+    if active_sb.is_mounted and not cartridge_digest:
+        raise ValueError("missing manifest digest for the mounted capture overlay")
+    prefix_ids = list(slot.session_token_ids) if spans and slot is not None else []
     metadata = {
+        "cartridge_path": cartridge_path or ("none" if not cartridge_digest else ""),
+        "cartridge_sha256": cartridge_digest or "none",
+        "prefix_token_ids_sha256": _pkg.hashlib.sha256(_pkg.json.dumps(prefix_ids, separators=(",", ":")).encode()).hexdigest(),
         "schema_version": _pkg.PORTIA_INKLING_VISIT48_SCHEMA_V1,
         "coda_lens_mode": "block4_layers18_23_final_input",
         "model_id": str(

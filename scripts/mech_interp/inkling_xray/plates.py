@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .provenance import CaptureIdentity, write_summary
 from .lenses import (
     compute_block_attn_res_and_sink_lens,
     compute_loop_visit_drift_and_message_gate_lens,
@@ -52,6 +53,9 @@ def render_visit48_four_card_suite(
     episode_id: str | None = None,
     turn_id: int | None = None,
     anchor_ids: Sequence[int] | None = None,
+    source_identity: CaptureIdentity | None = None,
+    relocation: str | None = None,
+    counterfactual: str | None = None,
     grammar_spec: dict[str, Any] | str | None = None,
     ll_tokenizer: Any | None = None,
 ) -> Visit48XRayPlates:
@@ -81,6 +85,15 @@ def render_visit48_four_card_suite(
         else sib_arg
     )
 
+    measured = CaptureIdentity.read(loaded.metadata)
+    source = source_identity or measured
+    _, comparison = source.bind(measured, relocation, counterfactual)
+    header = comparison["plot_header"]
+    if sib_loaded is not None:
+        sibling_source = CaptureIdentity.read(sib_loaded.metadata)
+        if sibling_source.digest != measured.digest:
+            raise ValueError("sibling sidecars use different cartridge weights")
+        sibling_source.bind(sibling_source)
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -198,6 +211,7 @@ def render_visit48_four_card_suite(
     ax1b.set_title(f"Card 1B: Sublayer DLA @ [{dla_tok_lbl}]", fontsize=9.2, fontweight="bold")
     ax1b.legend(loc="lower right", fontsize=7.5)
     ax1b.grid(axis="x", alpha=0.25)
+    fig1.suptitle(header, fontsize=10)
     fig1.savefig(card1_path)
     plt.close(fig1)
 
@@ -257,6 +271,7 @@ def render_visit48_four_card_suite(
     ax2d.set_xticklabels(["Q_msg", "K_msg", "V_msg", "MLP_msg"], fontsize=8)
     ax2d.set_title("Card 2D: Cross-Loop MessageAttnRes beta_3 Share (L17_prev vs L11_prev)", fontsize=9.2, fontweight="bold")
     fig2.colorbar(im2d, ax=ax2d, fraction=0.032, pad=0.02)
+    fig2.suptitle(header, fontsize=10)
     fig2.savefig(card2_path)
     plt.close(fig2)
 
@@ -345,6 +360,7 @@ def render_visit48_four_card_suite(
     )
     ax3d.legend(loc="lower right", fontsize=7.5)
     ax3d.grid(axis="x", alpha=0.25)
+    fig3.suptitle(header, fontsize=10)
     fig3.savefig(card3_path)
     plt.close(fig3)
 
@@ -429,9 +445,11 @@ def render_visit48_four_card_suite(
     else:
         ax4d.axis("off")
         ax4d.text(0.5, 0.5, "L23 sink mass unavailable", ha="center", transform=ax4d.transAxes)
+    fig4.suptitle(header, fontsize=10)
     fig4.savefig(card4_path)
     plt.close(fig4)
 
+    write_summary(out_dir, comparison)
     return Visit48XRayPlates(
         card1_patchscopes_dla_png=card1_path,
         card2_loop_drift_gate_png=card2_path,

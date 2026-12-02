@@ -24,6 +24,9 @@ def try_resolve_portia_cli_binary(
         return binary.absolute() if binary.is_file() and _pkg.os.access(binary, _pkg.os.X_OK) else None
 
     root = repo_root if repo_root is not None else _pkg.Path(__file__).resolve().parents[3]
+    packaged = root / "bin" / "portia-cli"
+    if packaged.is_file() and _pkg.os.access(packaged, _pkg.os.X_OK):
+        return packaged.absolute()
     for target_root in _pkg.candidate_cargo_target_dirs(root):
         for profile in ("release", "debug"):
             binary = target_root / profile / "portia-cli"
@@ -43,6 +46,6 @@ def resolve_portia_cli_binary(
             raise FileNotFoundError(f"Configured portia-cli binary is missing or not executable: {selected}")
         raise FileNotFoundError(
             "Pre-built Rust binary `portia-cli` not found in CARGO_TARGET_DIR, target/{release,debug}, "
-            "or PATH; build via `cargo build --release -p portia-cli` or set PORTIA_CLI_BIN"
+            "packaged bin/, or PATH; build via `cargo build --release -p portia-cli` or set PORTIA_CLI_BIN"
         )
     return binary

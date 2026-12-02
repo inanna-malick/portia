@@ -478,5 +478,96 @@ class InklingXRayD1BundleSuite(unittest.TestCase):
                 _assert_valid_png(self, Path(p_str))
 
 
+class CartridgeProvenanceTests(unittest.TestCase):
+    def test_counterfactual_flight_requires_warm_prefix_turn_tokens_and_all_visits(self):
+        from types import SimpleNamespace
+        from mech_interp.inkling_xray.provenance import verify_flight_cursor
+
+        checkpoint = {"global_step": 1, "prefix_token_ids_sha256": "a" * 64, "emitted_tokens": [200008, 204]}
+        state = {"turn_checkpoints": [checkpoint]}
+        measured = SimpleNamespace(metadata={"prefix_token_ids_sha256": "a" * 64},
+                                   token_ids=(200008, 204), visit_steps=tuple(range(48)))
+        verify_flight_cursor(state, 1, measured)
+        for wrong in ({"metadata": {"prefix_token_ids_sha256": "b" * 64}},
+                      {"token_ids": (200008,)}, {"visit_steps": (41, 47)}):
+            with self.assertRaisesRegex(ValueError, "recorded flight cursor"):
+                verify_flight_cursor(state, 1, SimpleNamespace(**(vars(measured) | wrong)))
+        with self.assertRaisesRegex(ValueError, "recorded turn prefix"):
+            verify_flight_cursor(state, 2, measured)
+
+    def test_verified_relocation_and_counterfactual_require_measured_bytes(self):
+        import hashlib
+        from mech_interp.inkling_xray.provenance import CaptureIdentity
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "relocated.json"
+            path.write_text('{"banks": {}}')
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            recorded = CaptureIdentity(str(Path(temp) / "moved.json"), digest)
+            _, matched = recorded.bind(recorded, relocation=str(path))
+            self.assertEqual(matched["comparison_mode"], "matched")
+            path.write_text('{"other": 1}')
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                recorded.bind(recorded, relocation=str(path))
+            stock = CaptureIdentity("none", "none")
+            with self.assertRaisesRegex(ValueError, "measured sidecar"):
+                recorded.bind(recorded, counterfactual="none")
+            _, substituted = recorded.bind(stock, counterfactual="none")
+            self.assertEqual(substituted["source_cartridge_sha256"], digest)
+            self.assertEqual(substituted["analyzed_cartridge_sha256"], "none")
+            self.assertEqual(substituted["comparison_mode"], "counterfactual")
+            legacy = CaptureIdentity(str(path), None)
+            self.assertEqual(legacy.bind(legacy)[1]["comparison_mode"], "legacy_unverified")
+
+    def test_real_visit48_relocation_and_stock_counterfactual_plates(self):
+        import json
+        import os
+        import subprocess
+        from inkling_worker import LiveInkling2LoopEngine, capture_visit48_safetensors
+        from inkling_worker.self_test import build_miniature_inkling_components
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            def capture(name, manifest):
+                model, tok, ll_tok = build_miniature_inkling_components(release_proof=True)
+                engine = LiveInkling2LoopEngine.from_model_and_tokenizer(
+                    model, tok, ll_tokenizer=ll_tok, cartridge_bundle=manifest,
+                    blob_dir=root / name, use_compile=False,
+                )
+                target = root / (name + ".safetensors")
+                capture_visit48_safetensors(engine, target, spans=[
+                    {"consumer_bank": "ExoPayload:rg", "token_ids": [101, 102]}
+                ], top_k_coda_logits=2)
+                return target, engine.runtime_provenance.get("cartridge_path")
+
+            slot = {"slot_lo": 8, "slot_hi": 9, "w_gate": [[0.2] * 64],
+                    "w_up": [[0.3] * 64], "w_down": [[0.1] for _ in range(64)]}
+            patched, source = capture("patched", {"model_id": "thinkingmachines/Inkling-2-Mini",
+                                     "base_intermediate_size": 8, "widened_slots": 1,
+                                     "banks": {"ExoPayload:rg": {"23": [slot]}}})
+            stock, _ = capture("stock", None)
+            relocated = root / "relocated.json"
+            Path(source).rename(relocated)
+            for name, measured, options in [
+                ("matched", patched, ["--cartridge", str(relocated)]),
+                ("counterfactual", stock, ["--recorded-sidecar", str(patched), "--counterfactual-cartridge", "none"]),
+            ]:
+                out = root / name
+                cmd = [sys.executable, str(SCRIPTS_DIR / "portia_mech_interp_workbench.py"), "visit48-xray",
+                       "--sidecar", str(measured), "--out-dir", str(out), *options]
+                run = subprocess.run(cmd, capture_output=True, text=True, env={**os.environ, "PYTHONPATH": str(SCRIPTS_DIR)})
+                self.assertEqual(run.returncode, 0, run.stderr)
+                data = json.loads(run.stdout)
+                self.assertEqual(data["comparison_mode"], name)
+                self.assertEqual(json.loads((out / "inkling_xray_summary.json").read_bytes())["comparison_mode"], name)
+                self.assertTrue(all(Path(path).read_bytes().startswith(PNG_MAGIC) for path in data["cards"]))
+
+    def test_content_thinking_is_canonical_inkling_token(self):
+        import re
+        from mech_interp.inkling_xray.sidecar_schema import CHANNEL_ISA_TOKEN_IDS
+        rust = SCRIPTS_DIR.parent / "crates/foundation/portia-core/src/exo/tml_v0.rs"
+        value = re.search(r"const TOK_CONTENT_THINKING: u32 = ([0-9_]+)", rust.read_text()).group(1)
+        self.assertEqual(CHANNEL_ISA_TOKEN_IDS["content_thinking"], int(value))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -228,6 +228,9 @@ pub struct FlightTurnCheckpoint {
     pub pre_turn_episode_state: Option<ExoEpisodeState>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub emitted_tokens: Vec<u32>,
+    /// Hash of the compact JSON token-ID array preceding this turn on its actor's slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_token_ids_sha256: Option<String>,
 }
 
 /// Non-destructive child branch spawned by `portia-lab flight fork --at <selector>`.
@@ -266,7 +269,13 @@ pub struct FlightSessionState {
     pub worker_cmd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokenizer_json: Option<PathBuf>,
+    #[serde(flatten, with = "portia_core::exo::lab_bridge::optional_capture_source")]
+    pub cartridge_source: Option<portia_core::exo::lab_bridge::CaptureCartridgeSource>,
     pub effort: TmlReasoningEffort,
+    #[serde(default)]
+    pub wire_profile: portia_core::exo::ExoWireProfile,
+    #[serde(default)]
+    pub sampling: portia_core::ExoSamplingParams,
     pub seed: u64,
     pub max_turns: u32,
     pub kv_slot_prefix: String,
@@ -388,6 +397,25 @@ impl FlightSessionState {
         Ok(parsed)
     }
 
+    fn scheduler_config(&self) -> ActorSchedulerConfig {
+        ActorSchedulerConfig {
+            max_total_turns: self.max_turns.min(self.resource_profile.breakpoints.catastrophe_max_turns.max(1)),
+            wire_profile: self.wire_profile,
+            sampling: self.sampling.clone(),
+            kv_slot_prefix: Some(self.kv_slot_prefix.clone()),
+            capture_bundle_dir: Some(self.bundle_dir()),
+            capture_anchor_kinds: vec![ExoAnchorKind::CotEndHandoff],
+            ..ActorSchedulerConfig::from_resource_profile(self.resource_profile.clone())
+        }
+    }
+
+    pub(super) fn root_episode_with_tree(&self, tree: ContextTree) -> ExoEpisodeState {
+        let mut episode = ExoEpisodeState::new(self.root_epistemic.clone(), tree);
+        episode.effort = self.effort;
+        self.scheduler_config().configure_actor(&mut episode, &portia_exo::ActorId::root(), self.seed);
+        episode
+    }
+
     pub fn save_atomic(&self) -> Result<(), GymError> {
         std::fs::create_dir_all(&self.run_dir)?;
         let path = Self::state_json_path(&self.run_dir);
@@ -397,10 +425,7 @@ impl FlightSessionState {
 
     #[must_use]
     pub fn root_kv_slot(&self) -> KvSlotId {
-        ActorSchedulerConfig {
-            kv_slot_prefix: Some(self.kv_slot_prefix.clone()),
-            ..ActorSchedulerConfig::default()
-        }
+        self.scheduler_config()
         .resolve_actor_kv_slot(&ActorNodeId::root())
     }
 }

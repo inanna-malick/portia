@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 /// Exhaustive CLI dispatch mode for `portia-lab gym`, rejecting conflicting flag combinations
 /// (`--import-from-deepswe` with `--patch-eval-spec`, simultaneous `--worker-url` + `--worker-cmd`)
 /// fail-closed at the CLI boundary.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum GymCommandMode {
     ImportDeepSwe {
         import_from_deepswe: PathBuf,

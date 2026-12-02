@@ -10,55 +10,37 @@ pub(super) struct PythonBridgeTablePayload {
     pub(super) total_rows: usize,
 }
 
-/// Locate `scripts/inkling_lab/trace_queries.py` cleanly via `PORTIA_TRACE_QUERIES_PY` override,
-/// `CARGO_MANIFEST_DIR`, or current working directory / executable ancestors (`0` `.unwrap()`).
-pub fn resolve_trace_queries_script() -> Result<PathBuf, TraceCliError> {
-    if let Ok(raw_override) = std::env::var(PORTIA_TRACE_QUERIES_PY_ENV) {
-        let trimmed = raw_override.trim();
-        if !trimmed.is_empty() {
-            let candidate = PathBuf::from(trimmed);
-            if candidate.is_file() {
-                return Ok(candidate);
-            }
+/// Resolve the trace bridge and its interpreter together, honoring the standalone override.
+fn trace_query_command() -> Result<std::process::Command, TraceCliError> {
+    use portia_compiler::cartridge_compile::gpu_fit::FitterBackend;
+    let override_script = std::env::var(PORTIA_TRACE_QUERIES_PY_ENV).unwrap_or_default();
+    let mut command = if override_script.trim().is_empty() {
+        let build = || -> anyhow::Result<_> {
+            let backend = FitterBackend::discover_entry(TRACE_QUERIES_REL_PATH)?;
+            let mut command = backend.command()?;
+            command.arg(backend.scripts().join(TRACE_QUERIES_REL_PATH));
+            Ok(command)
+        };
+        build().map_err(|err| TraceCliError::ScriptNotFound {
+            detail: err.to_string(),
+        })?
+    } else {
+        let path = Path::new(override_script.trim());
+        if !path.is_file() {
             return Err(TraceCliError::ScriptNotFound {
                 detail: format!(
-                    "{PORTIA_TRACE_QUERIES_PY_ENV}={trimmed:?} does not point to an existing file"
+                    "{PORTIA_TRACE_QUERIES_PY_ENV}={path:?} does not point to an existing file"
                 ),
             });
         }
-    }
-
-    let manifest_candidate = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../")
-        .join(TRACE_QUERIES_REL_PATH);
-    if manifest_candidate.is_file() {
-        return Ok(manifest_candidate);
-    }
-
-    if let Ok(cwd) = std::env::current_dir() {
-        for ancestor in cwd.ancestors() {
-            let candidate = ancestor.join(TRACE_QUERIES_REL_PATH);
-            if candidate.is_file() {
-                return Ok(candidate);
-            }
-        }
-    }
-
-    if let Ok(exe_path) = std::env::current_exe() {
-        for ancestor in exe_path.ancestors() {
-            let candidate = ancestor.join(TRACE_QUERIES_REL_PATH);
-            if candidate.is_file() {
-                return Ok(candidate);
-            }
-        }
-    }
-
-    Err(TraceCliError::ScriptNotFound {
-        detail: format!(
-            "searched {PORTIA_TRACE_QUERIES_PY_ENV}, {}, and current_dir/current_exe ancestors",
-            manifest_candidate.display()
-        ),
-    })
+        let mut command = std::process::Command::new(resolve_default_worker_python(Some(path)));
+        command.arg(path);
+        command
+    };
+    command
+        .env("OMP_NUM_THREADS", "1")
+        .env("MKL_NUM_THREADS", "1");
+    Ok(command)
 }
 
 fn truncate_cell(raw: &str, max_chars: usize) -> String {
@@ -166,8 +148,8 @@ pub(super) fn run_python_duckdb_bridge(
     arg1: &str,
     arg2: &str,
 ) -> Result<String, TraceCliError> {
-    let trace_queries_py = resolve_trace_queries_script()?;
-    let python_bin = resolve_default_worker_python(Some(&trace_queries_py));
+    let mut command = trace_query_command()?;
+    let python_bin = command.get_program().to_string_lossy().into_owned();
 
     let opt_str = |p: &Option<PathBuf>| -> String {
         p.as_ref()
@@ -179,8 +161,7 @@ pub(super) fn run_python_duckdb_bridge(
         serde_json::to_string(&sources.jsonl_files)?
     };
 
-    let out = Command::new(&python_bin)
-        .arg(&trace_queries_py)
+    let out = command
         .args([
             mode,
             &opt_str(&sources.anchors_parquet),

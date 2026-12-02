@@ -358,6 +358,7 @@ pub fn write_episode_anchors_parquet(
                 .filter(|m| m.is_finite());
 
             anchors.push(D1IncomingAnchor {
+                capture_provenance: rec.capture_provenance.clone(),
                 requested_anchor_id: Some(aid),
                 run_id: Some(episode_id.to_owned()),
                 task_id: Some(task_id.to_owned()),

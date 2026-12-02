@@ -52,8 +52,10 @@ pub struct D1CommittedAttemptSpan {
 }
 
 /// Per-generation seal manifest written to `<bundle_dir>/generations/gen_<uuid>/generation_manifest.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct D1GenerationManifest {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub capture_provenance: BTreeMap<u64, portia_core::exo::lab_bridge::D1CaptureProvenance>,
     pub schema_version: String,
     pub generation_uuid: String,
     pub n_anchors: usize,
@@ -62,8 +64,31 @@ pub struct D1GenerationManifest {
     pub committed_attempts: BTreeMap<String, D1CommittedAttemptSpan>,
 }
 
+impl D1GenerationManifest {
+    pub(super) fn captured_sources(anchors: &[crate::D1AnchorRecord]) -> BTreeMap<u64, portia_core::exo::lab_bridge::D1CaptureProvenance> {
+        anchors.iter().filter_map(|anchor| anchor.capture_provenance.clone()
+            .map(|source| (anchor.anchor_id.get(), source))).collect()
+    }
+
+    pub(super) fn check_anchors(&self, gen_dir: &Path, anchors: &[crate::D1AnchorRecord]) -> Result<(), D1ManifestVerifyError> {
+        let manifest_path = gen_dir.join(D1_GENERATION_MANIFEST_FILENAME);
+        if self.n_anchors != anchors.len() {
+            return Err(D1ManifestVerifyError::AnchorCountMismatch {
+                manifest_path, expected_from_manifest: self.n_anchors,
+                manifest_n_anchors: self.n_anchors, actual_n_anchors: anchors.len(),
+            });
+        }
+        if self.capture_provenance != Self::captured_sources(anchors) {
+            return Err(D1ManifestVerifyError::CorruptBundleManifest {
+                manifest_path, detail: "capture provenance differs from anchors.parquet".to_owned(),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Summary returned by [` super::validate_d1_bundle_dir `].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct D1BundleValidationReport {
     pub paths: ParquetSafetensorsBundlePaths,
     pub n_anchors: usize,
@@ -454,7 +479,14 @@ pub fn verify_d1_generation_manifest(
     expected_n_anchors: Option<usize>,
 ) -> Result<D1GenerationManifest, D1ManifestVerifyError> {
     let empty = BTreeMap::new();
-    verify_manifest_against_digests(gen_dir, expected_n_anchors, &empty)
+    let manifest = verify_manifest_against_digests(gen_dir, expected_n_anchors, &empty)?;
+    let anchors = super::read_d1_anchors_parquet(&gen_dir.join(ParquetSafetensorsBundlePaths::ANCHORS_FILENAME))
+        .map_err(|err| D1ManifestVerifyError::CorruptBundleManifest {
+            manifest_path: gen_dir.join(D1_GENERATION_MANIFEST_FILENAME),
+            detail: err.to_string(),
+        })?;
+    manifest.check_anchors(gen_dir, &anchors)?;
+    Ok(manifest)
 }
 
 /// Prune superseded `generations/gen_*` snapshots under `.d1.lock` while always preserving at least

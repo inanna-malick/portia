@@ -264,7 +264,12 @@ def main() -> None:
         vx.add_argument("--turn-id", type=int, default=None, help="Optional turn index filter when --sidecar points to a D1 bundle")
         vx.add_argument("--anchor-ids", default="", help="Optional comma-separated anchor IDs when --sidecar points to a D1 bundle")
         vx.add_argument("--include-gate1", action="store_true", help="Also render card5_gate1_diode_router_wake.png")
-        vx.add_argument("--cartridge", default="", help="Optional WireSiteCartridgeManifestJson path for Card 5 Gate-1 audit")
+        identity_group = vx.add_mutually_exclusive_group()
+        identity_group.add_argument("--cartridge", help="Relocated byte-identical source manifest")
+        identity_group.add_argument("--counterfactual-cartridge", metavar="PATH|none", help="Cartridge used for the measured counterfactual forward")
+        source_group = vx.add_mutually_exclusive_group()
+        source_group.add_argument("--recorded-sidecar", help="Original sidecar for an independent same-prefix comparison")
+        source_group.add_argument("--flight-state", help="Flight state supplying the source cartridge for a replay capture")
         vx.add_argument("--out-dir", required=True, help="Output directory for the .png X-ray cards")
         vx_args = vx.parse_args(sys.argv[2:])
         parsed_aids = (
@@ -329,9 +334,25 @@ def main() -> None:
             else None
         )
         out_p = Path(vx_args.out_dir)
+        from mech_interp.inkling_xray.provenance import CaptureIdentity, verify_flight_cursor, verify_same_cursor
+        measured = CaptureIdentity.read(bundle.metadata)
+        source = measured
+        if vx_args.recorded_sidecar:
+            original = load_visit48_sidecar(Path(vx_args.recorded_sidecar))
+            verify_same_cursor(original, bundle)
+            source = CaptureIdentity.read(original.metadata)
+        elif vx_args.flight_state:
+            state = json.loads(Path(vx_args.flight_state).read_bytes())
+            if vx_args.counterfactual_cartridge is not None:
+                verify_flight_cursor(state, vx_args.turn_id, bundle)
+            source = CaptureIdentity.read(state)
+        elif vx_args.counterfactual_cartridge is not None:
+            raise ValueError("counterfactual comparison requires --recorded-sidecar or a flight replay")
+        manifest, comparison = source.bind(measured, vx_args.cartridge, vx_args.counterfactual_cartridge)
         plates = render_visit48_four_card_suite(
             bundle,
             out_p,
+            source_identity=source, relocation=vx_args.cartridge, counterfactual=vx_args.counterfactual_cartridge,
             sibling_fail_bundle=sib,
             skeleton_path=sk_arg,
         )
@@ -355,7 +376,8 @@ def main() -> None:
                         out_p / "card5_gate1_diode_router_wake.png",
                         bundle_dir=pinned_gate1_gen,
                         skeleton_path=sk_arg,
-                        cartridge_manifest=vx_args.cartridge or None,
+                        cartridge_manifest=(vx_args.counterfactual_cartridge or vx_args.cartridge or source.path) if manifest is not None else None,
+                        provenance_header=comparison["plot_header"],
                     )
                     card_list.append(str(gate1_metrics["figure"]))
                 except InsufficientGate1LabelsError as exc:
@@ -375,6 +397,7 @@ def main() -> None:
         print(
             json.dumps(
                 {
+                    **comparison,
                     "schema_version": bundle.schema_version,
                     "coda_lens_mode": bundle.coda_lens_mode,
                     "model_id": bundle.model_id,
@@ -404,12 +427,14 @@ def main() -> None:
         fe.add_argument("--turns-jsonl", default="", help="Optional turns_stream.jsonl path for actor posture bands")
         fe.add_argument("--skeleton", default="", help="Optional inkling_skeleton.safetensors path")
         fe.add_argument("--episode-id", default="", help="Optional episode/task ID filter")
+        fe.add_argument("--cartridge", help="Relocated manifest of the recorded flight")
         fe_args = fe.parse_args(sys.argv[2:])
         png_path = render_episode_flight_ekg(
             Path(fe_args.bundle_dir),
             out_png=Path(fe_args.out_png) if fe_args.out_png else None,
             skeleton_path=Path(fe_args.skeleton) if fe_args.skeleton else None,
             episode_id=fe_args.episode_id or None,
+            cartridge=fe_args.cartridge,
             turns_jsonl_path=Path(fe_args.turns_jsonl) if fe_args.turns_jsonl else None,
         )
         print(json.dumps({"flight_ekg_png": str(png_path)}, indent=2))

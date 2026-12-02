@@ -119,7 +119,7 @@ where
     let pre_state = ckpt_opt
         .as_ref()
         .and_then(|c| c.pre_turn_episode_state.clone())
-        .unwrap_or_else(|| ExoEpisodeState::new(state.root_epistemic.clone(), pre_tree.clone()));
+        .unwrap_or_else(|| state.root_episode_with_tree(pre_tree.clone()));
 
     let tree_turn_extract =
         extract_single_turn_tokens_from_tree(&state.root_context_tree, target_rec.turn_id);

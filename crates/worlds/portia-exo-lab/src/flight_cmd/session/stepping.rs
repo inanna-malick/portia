@@ -266,7 +266,14 @@ where
                         snap_receipt.last_turn_pre_state.clone()
                     };
 
+                let prefix_token_ids_sha256 = pre_turn_episode_state.as_ref().map(|ep| {
+                    use sha2::{Digest, Sha256};
+                    let ids: Vec<_> = flatten_token_tape(&ep.context_tree)
+                        .spans.iter().flat_map(|span| span.token_ids.iter().copied()).collect();
+                    serde_json::to_vec(&ids).map(|bytes| hex::encode(Sha256::digest(bytes)))
+                }).transpose()?;
                 checkpoints.push(FlightTurnCheckpoint {
+                    prefix_token_ids_sha256,
                     global_step: GlobalStep::new(rec.global_step),
                     turn_id: rec.turn_id,
                     actor_id: rec.actor_id.as_str().to_string(),

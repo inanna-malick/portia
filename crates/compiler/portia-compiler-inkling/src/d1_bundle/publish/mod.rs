@@ -237,15 +237,7 @@ fn open_and_verify_bundle_members(
     }
 
     if let Some(ref m) = manifest {
-        if m.n_anchors != n_anchors {
-            return Err(D1ManifestVerifyError::AnchorCountMismatch {
-                manifest_path: resolved.pinned_dir.join(D1_GENERATION_MANIFEST_FILENAME),
-                expected_from_manifest: m.n_anchors,
-                manifest_n_anchors: m.n_anchors,
-                actual_n_anchors: n_anchors,
-            }
-            .into());
-        }
+        m.check_anchors(&resolved.pinned_dir, &anchors)?;
     }
 
     Ok(VerifiedOpenBundleMembers {

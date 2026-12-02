@@ -78,8 +78,12 @@ def _coerce_anchor_dict(rec: AnchorRecord | Mapping[str, Any]) -> dict[str, Any]
             "phenomenon_tag": rec.phenomenon_tag,
             "repo_slug": rec.repo_slug,
             "trajectory_role": rec.trajectory_role,
+            "capture_provenance": rec.capture_provenance,
         }
     )
+    provenance = raw.get("capture_provenance")
+    if isinstance(provenance, str):
+        provenance = json.loads(provenance)
     aid = int(raw["anchor_id"])
     pid_raw = raw.get("parent_anchor_id")
     pid = None if pid_raw is None else int(pid_raw)
@@ -92,6 +96,7 @@ def _coerce_anchor_dict(rec: AnchorRecord | Mapping[str, Any]) -> dict[str, Any]
     arm_raw = "stock" if raw_arm is None or str(raw_arm).strip() == "" else str(raw_arm)
     return {
         "anchor_id": aid,
+        "capture_provenance": (json.dumps(provenance, allow_nan=False, sort_keys=True) if provenance is not None else None),
         "parent_anchor_id": pid,
         "run_id": str(run_id_val),
         "task_id": str(raw["task_id"]),

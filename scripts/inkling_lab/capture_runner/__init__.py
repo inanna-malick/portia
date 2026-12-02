@@ -93,7 +93,7 @@ from .prompt import (
     assert_zero_forward_hooks,
     count_registered_hooks,
     encode_prompt_for_inkling,
-    format_effort_scalar,
+    rollout_sampling,
     load_inkling_model_and_tokenizer,
     parse_tml_effort,
     unwrap_inkling_text_model,

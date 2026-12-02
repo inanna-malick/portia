@@ -28,6 +28,8 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
             worker_cmd,
             tokenizer_json,
             effort,
+            wire_profile,
+            thinking_budget_policy,
             seed,
         } => {
             let _ = WorkerEndpointSpec::try_from_cli(worker_url.as_deref(), worker_cmd.as_deref())?;
@@ -41,6 +43,7 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
             let preset =
                 parse_hardware_profile_preset(&profile).map_err(|e| anyhow::anyhow!("{e}"))?;
             let mut resource_profile = RunResourceProfile::from_preset(preset);
+            resource_profile.thinking_budget_policy = thinking_budget_policy;
             resource_profile.breakpoints.pause_every_turns = pause_every;
             resource_profile.breakpoints.catastrophe_max_turns = max_turns.max(1);
             apply_break_on_spec(&mut resource_profile.breakpoints, &break_on)
@@ -93,7 +96,7 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
                         base_git_rev,
                         test_cmd,
                     };
-                    let mut session = FlightSession::boot_with_arm(
+                    let mut session = FlightSession::boot(
                         &run_dir,
                         eff_fid,
                         target,
@@ -102,6 +105,8 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
                         cartridge,
                         skeleton,
                         parsed_effort,
+                        wire_profile,
+                        Default::default(),
                         Some(seed),
                         resource_profile,
                         keep_warm,
@@ -203,7 +208,7 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
                         test_cmd,
                         ephemeral_fork_image: None,
                     };
-                    let mut session = FlightSession::boot_with_arm(
+                    let mut session = FlightSession::boot(
                         &run_dir,
                         eff_fid,
                         target,
@@ -212,6 +217,8 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
                         cartridge,
                         skeleton,
                         parsed_effort,
+                        wire_profile,
+                        Default::default(),
                         Some(seed),
                         resource_profile,
                         keep_warm,
@@ -328,7 +335,7 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
             out_png,
         } => {
             let state = FlightSessionState::load(&run_dir)?;
-            let png = render_flight_ekg(&state, skeleton.as_deref(), out_png.as_deref())?;
+            let png = render_flight_ekg(&state, skeleton.as_deref(), out_png.as_deref(), None)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
@@ -475,6 +482,8 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
             run_dir,
             at_turn,
             skeleton,
+            cartridge,
+            counterfactual_cartridge,
             include_gate1,
             out_dir,
             worker_url,
@@ -482,11 +491,19 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
         } => {
             let state = FlightSessionState::load(&run_dir)?;
             let selector: FlightTurnSelector = at_turn.parse()?;
-            let mut worker_opt = try_connect_optional_flight_worker(
-                &state,
-                worker_url.as_deref(),
-                worker_cmd.as_deref(),
-            )?;
+            use crate::flight_cmd::FlightXrayWeights;
+            let weights = match (cartridge, counterfactual_cartridge) {
+                (None, None) => FlightXrayWeights::Recorded,
+                (Some(path), None) => FlightXrayWeights::Relocated(path),
+                (None, Some(path)) if path == std::path::Path::new("none") => FlightXrayWeights::CounterfactualStock,
+                (None, Some(path)) => FlightXrayWeights::CounterfactualFile(path),
+                (Some(_), Some(_)) => bail!("choose a relocation or a counterfactual manifest"),
+            };
+            let mounted = weights.mount(&state)?;
+            let (url, cmd) = resolve_effective_worker_endpoints(&state, worker_url.as_deref(), worker_cmd.as_deref())?;
+            let mut worker_opt = if url.is_some() || cmd.is_some() || weights.is_counterfactual() {
+                Some(connect_flight_worker(&state.model, &mounted, url, cmd)?)
+            } else { None };
             let receipt = xray_flight_at_turn(
                 &state,
                 worker_opt.as_mut(),
@@ -494,6 +511,7 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
                 skeleton.as_deref(),
                 include_gate1,
                 out_dir.as_deref(),
+                &weights,
             )?;
             println!("{}", serde_json::to_string_pretty(&receipt)?);
         }

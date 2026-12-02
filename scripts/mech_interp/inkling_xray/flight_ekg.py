@@ -41,6 +41,7 @@ def render_episode_flight_ekg(
     skeleton_path: Path | str | None = None,
     episode_id: str | None = None,
     turns_jsonl_path: Path | str | None = None,
+    cartridge: str | None = None,
 ) -> Path:
     """Render the `5`-panel `(48 Visits x Turns t0..t_now)` Episode-Horizon Activation EKG (`flight_ekg.png`):
     1. `Pass 1 / Pass 2 / Pass 3 / Coda` opcode margin map w/ `mid_knew_late_overwrote` markers,
@@ -406,8 +407,11 @@ def render_episode_flight_ekg(
     ax5.legend(h5_l + h5_r, l5_l + l5_r, loc="upper right", ncol=5, fontsize=7.0, framealpha=0.90)
     ax5.grid(axis="y", alpha=0.22)
 
+    from .provenance import CaptureIdentity
+    identity = CaptureIdentity.read(bundle.metadata)
+    _, comparison = identity.bind(identity, cartridge)
     fig.suptitle(
-        f"Portia Exo Episode Flight EKG — {bundle.model_id} ({n_cols} anchors x {n_visits} visits)",
+        f"Portia Exo Episode Flight EKG — {bundle.model_id} ({n_cols} anchors x {n_visits} visits)\n{comparison['plot_header']}",
         fontsize=11.0,
         fontweight="bold",
     )

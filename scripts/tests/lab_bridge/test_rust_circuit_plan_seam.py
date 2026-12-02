@@ -451,6 +451,10 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
                 shared.touch(mode=0o755)
                 with patch.dict(os.environ, {"CARGO_TARGET_DIR": str(root / "shared")}):
                     self.assertEqual(fc.try_resolve_portia_cli_binary(repo_root=root), shared)
+                    packaged = root / "bin" / "portia-cli"
+                    packaged.parent.mkdir()
+                    packaged.touch(mode=0o755)
+                    self.assertEqual(fc.try_resolve_portia_cli_binary(repo_root=root), packaged)
 
                 checkout = root / "worktrees" / "wt-active"
                 checkout.mkdir(parents=True)

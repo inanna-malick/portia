@@ -11,15 +11,24 @@ pub struct FitterBackend {
 
 impl FitterBackend {
     pub fn discover() -> Result<Self> {
+        Self::discover_entry("mech_interp/circuit_gpu_fitter/__main__.py")
+    }
+
+    pub fn discover_entry(entry: &str) -> Result<Self> {
         Self::resolve(
+            entry,
             std::env::var_os("PORTIA_SCRIPTS_DIR"),
             std::env::current_exe()?,
             &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts"),
         )
     }
 
-    fn resolve(configured: Option<OsString>, executable: PathBuf, source: &Path) -> Result<Self> {
-        const ENTRY: &str = "mech_interp/circuit_gpu_fitter/__main__.py";
+    fn resolve(
+        entry: &str,
+        configured: Option<OsString>,
+        executable: PathBuf,
+        source: &Path,
+    ) -> Result<Self> {
         let root = if let Some(dir) = configured {
             PathBuf::from(dir)
         } else {
@@ -27,15 +36,15 @@ impl FitterBackend {
                 .parent()
                 .context("missing binary directory")?
                 .join("../scripts");
-            if packaged.join(ENTRY).is_file() {
+            if packaged.join(entry).is_file() {
                 packaged
             } else {
                 source.to_owned()
             }
         };
         ensure!(
-            root.join(ENTRY).is_file(),
-            "missing fitter at {}; supply its scripts directory via PORTIA_SCRIPTS_DIR",
+            root.join(entry).is_file(),
+            "missing {entry} at {}; supply its scripts directory via PORTIA_SCRIPTS_DIR",
             root.display()
         );
         Ok(Self {
@@ -100,8 +109,12 @@ mod tests {
             (None, &packaged),
             (Some(override_dir.clone().into_os_string()), &override_dir),
         ] {
-            let backend =
-                FitterBackend::resolve(configured, executable.clone(), &missing_build_tree)?;
+            let backend = FitterBackend::resolve(
+                "mech_interp/circuit_gpu_fitter/__main__.py",
+                configured,
+                executable.clone(),
+                &missing_build_tree,
+            )?;
             for argv in [
                 vec!["-c", "from pathlib import Path; import mech_interp.circuit_gpu_fitter as m; print(Path(m.__file__).resolve().parents[2])"],
                 vec!["-m", "mech_interp.circuit_gpu_fitter"],
@@ -112,6 +125,7 @@ mod tests {
             }
         }
         assert!(FitterBackend::resolve(
+            "mech_interp/circuit_gpu_fitter/__main__.py",
             Some(missing_build_tree.clone().into_os_string()),
             executable,
             &packaged

@@ -273,6 +273,12 @@ pub enum LabCommands {
         /// `tml_v0` reasoning effort preset (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `[0.0, 1.0)`).
         #[arg(long, default_value = "xhigh")]
         effort: String,
+        /// Select the declaration, grammar and payload codec for this run.
+        #[arg(long, default_value = "legacy-json")]
+        wire_profile: portia_core::exo::ExoWireProfile,
+        /// Choose how deliberation ends when it uses its token budget.
+        #[arg(long, default_value = "force-close-at-budget")]
+        thinking_budget_policy: portia_core::ThinkingBudgetPolicy,
         /// Maximum turns per task episode (shared across parent and forked `SpecTester` / `Implementer` / `Reviewer` actors).
         #[arg(long, default_value_t = crate::gym_cmd::DEFAULT_GYM_MAX_TURNS)]
         max_turns: usize,

@@ -5,6 +5,24 @@ use portia_worlds_extra::rust_ast::rust_driver::{parse_domain_flexible, parse_sc
 use std::path::Path;
 
 #[test]
+fn flight_and_gym_bind_the_same_wire_and_budget_settings() {
+    use portia_core::exo::ExoWireProfile::{LegacyJson, NativeSympathetic};
+    use portia_core::ThinkingBudgetPolicy::{AbortOnBudget, ForceCloseAtBudget};
+    for (flags, wire, policy) in [
+        (&[][..], LegacyJson, ForceCloseAtBudget),
+        (&["--wire-profile", "native-sympathetic", "--thinking-budget-policy", "abort-on-budget"][..], NativeSympathetic, AbortOnBudget),
+    ] {
+        let gym = LabCli::try_parse_from(["portia-lab", "gym"].into_iter().chain(flags.iter().copied())).unwrap();
+        let cfg = super::build_gym_run_config_from_cli(gym.command).unwrap();
+        assert_eq!((cfg.wire_profile, cfg.thinking_budget_policy), (wire, policy));
+        assert_eq!(cfg.sampling.temperature, 1.0);
+        let flight = LabCli::try_parse_from(["portia-lab", "flight", "start", "--run-dir", "."].into_iter().chain(flags.iter().copied())).unwrap();
+        let LabCommands::Flight { action: super::FlightSubcommand::Start { wire_profile, thinking_budget_policy, .. } } = flight.command else { panic!("expected flight start") };
+        assert_eq!((wire_profile, thinking_budget_policy), (wire, policy));
+    }
+}
+
+#[test]
 fn rapid_decode_is_opt_in_and_selects_distinct_sql_phase_budgets() {
     use crate::NurseryCommandMode;
     let parse = |args: &[&str]| {

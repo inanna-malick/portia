@@ -79,6 +79,12 @@ pub enum FlightSubcommand {
         /// `tml_v0` reasoning effort preset (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `[0.0, 1.0)`).
         #[arg(long, default_value = "xhigh")]
         effort: String,
+        /// Select the declaration, grammar and payload codec for this run.
+        #[arg(long, default_value = "legacy-json")]
+        wire_profile: portia_core::exo::ExoWireProfile,
+        /// Choose how deliberation ends when it uses its token budget.
+        #[arg(long, default_value = "force-close-at-budget")]
+        thinking_budget_policy: portia_core::ThinkingBudgetPolicy,
         /// Base deterministic RNG seed.
         #[arg(long, default_value_t = DEFAULT_VAULT_SPLIT_SEED)]
         seed: u64,
@@ -181,6 +187,12 @@ pub enum FlightSubcommand {
         at_turn: String,
         #[arg(long)]
         skeleton: Option<PathBuf>,
+        /// Byte-identical copy of the recorded cartridge manifest.
+        #[arg(long, conflicts_with = "counterfactual_cartridge")]
+        cartridge: Option<PathBuf>,
+        /// Replay this turn under a substitute manifest or stock (`none`).
+        #[arg(long, value_name = "PATH|none")]
+        counterfactual_cartridge: Option<PathBuf>,
         /// Also render `card5_gate1_diode_router_wake.png` stop-the-line audit plate.
         #[arg(long, default_value_t = true)]
         include_gate1: bool,

@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import hashlib
+
 from .. import patch_eval as _pkg
+from ..capture_runner import rollout_sampling
 from . import AnchorRecord, Any, AttnSpanRecord, ExpertFireRecord, Mapping, Path, json, torch
 
 
@@ -71,7 +74,7 @@ def run_patch_eval_spec(
     if not prompts:
         raise ValueError("PatchEvalTargetSpec::Prompts.prompts must be non-empty")
 
-    base_seed = int(manifest.get("seed", 42))
+    base_seed = int(manifest["seed"] if manifest.get("seed") is not None else 42)
     req_kinds = [_pkg.normalize_anchor_kind(k) for k in (manifest.get("anchor_kinds") or _pkg.VALID_ANCHOR_KINDS)]
     topology = _pkg.INKLING_2_MINI_3PASS
     raw_steps = manifest.get("site_steps") or []
@@ -110,6 +113,8 @@ def run_patch_eval_spec(
         w_kind = str(w_spec.get("kind") or "unpatched_stock").lower()
         arm_col = _pkg._canonical_bundle_arm(arm_name, w_kind)
 
+        cartridge_path = cartridge_sha = "none"
+
         def _run_arm_prompts(sidecar_bank: Any = None, active_bank: str = "Base") -> tuple[int, int]:
             passed_cnt = 0
             total_cnt = 0
@@ -130,12 +135,15 @@ def run_patch_eval_spec(
                     prompt_wire=str(p_item["prompt_wire"]),
                     effort=effort,
                 )
+                sampling = rollout_sampling(p_item.get("sampling") or arm_spec.get("sampling") or manifest.get("sampling"), base_seed + p_idx)
                 rollout = _pkg.run_zero_hook_rollout(
                     model,
                     tokenizer,
                     prompt_ids,
                     max_new_tokens=max_new,
-                    seed=base_seed + p_idx,
+                    seed=sampling["seed"],
+                    temperature=sampling["temperature"],
+                    min_p=sampling["min_p"],
                     effort=effort,
                     sidecar_bank=sidecar_bank,
                     role_bank=role_bank_cand,
@@ -204,6 +212,11 @@ def run_patch_eval_spec(
 
                     anchors_out.append(
                         _pkg.AnchorRecord(
+                            capture_provenance={
+                                "effort_milli": round(effort * 1000),
+                                "sampling": sampling,
+                                "cartridge_path": cartridge_path, "cartridge_sha256": cartridge_sha,
+                            },
                             anchor_id=aid,
                             parent_anchor_id=pid,
                             run_id=run_id,
@@ -260,6 +273,9 @@ def run_patch_eval_spec(
             st_path = _pkg.Path(raw_st_path)
             is_delta = bool(w_spec.get("is_delta", False))
             guard = _pkg.InMemorySafetensorsOverlayGuard(model, st_path, is_delta=is_delta)
+            cartridge_path = str(st_path.resolve(strict=True))
+            with st_path.open("rb") as weights:
+                cartridge_sha = hashlib.file_digest(weights, "sha256").hexdigest()
             with guard:
                 p_cnt, t_cnt = _run_arm_prompts()
             arm_restore_diff = guard.max_restore_abs_diff
@@ -269,7 +285,9 @@ def run_patch_eval_spec(
             if not raw_m_path:
                 raise ValueError(f"cartridge_manifest arm {arm_name!r} missing 'manifest_path'/'path'")
             m_path = _pkg.Path(raw_m_path)
-            raw_cart = json.loads(m_path.read_text(encoding="utf-8"))
+            cart_bytes = m_path.read_bytes()
+            cartridge_path, cartridge_sha = str(m_path.resolve()), hashlib.sha256(cart_bytes).hexdigest()
+            raw_cart = json.loads(cart_bytes)
             sc_bank = _pkg.VisitStepSidecarBank.from_cartridge_manifest(
                 raw_cart,
                 d_model=d_model,
