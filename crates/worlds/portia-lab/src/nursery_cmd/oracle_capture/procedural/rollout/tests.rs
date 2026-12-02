@@ -8,7 +8,7 @@ use portia_core::relay::{BankResolutionPolicy, RelayPhase, TURN_CLOSE_SUFFIX, TU
 use portia_core::{KvPrefillDisposition, PenOwner, QwenTurnWireStyle};
 use portia_runtime::EpisodeSpanKind;
 
-fn recorded_turn(
+pub(super) fn recorded_turn(
     tokenizer: &TokenizerHarness,
     policy: &BankResolutionPolicy,
     index: usize,
@@ -430,41 +430,10 @@ fn measured_rollout_socket_accepts_only_the_issued_descriptor_and_exact_prompt()
     Ok(())
 }
 
-#[test]
-fn measured_rollout_merges_prospective_spin_and_rejection_into_separate_router_groups() -> Result<()>
-{
-    use portia_nursery::procedural_sql::{InteractionChannel, NodeOracleSpec, StepHarvestRole};
-    let (units, _, _) = super::super::build_procedural_work_units(
-        InteractionChannel::HumanColleague,
-        None,
-        1,
-        317,
-        None,
-        None,
-        1,
-        false,
-    )?;
-    let (unit, node) = units
-        .iter()
-        .find_map(|u| {
-            u.tree
-                .nodes
-                .iter()
-                .find(|n| {
-                    n.parent_node_id().is_none()
-                        && matches!(n.oracle, NodeOracleSpec::ReadQuery { .. })
-                        && n.reference_steps.iter().any(|s| {
-                            s.harvest_role == StepHarvestRole::Harvest(Rule::R4ResultReadonlyAnswer)
-                        })
-                        && n.reference_steps.first().is_some_and(|s| {
-                            s.harvest_role == StepHarvestRole::Harvest(Rule::R1ProbeCatalogInitial)
-                        })
-                })
-                .map(|n| (u, n))
-        })
-        .context("missing cold read calibration room")?;
-    let scratch = tempfile::tempdir()?;
-    let source = scratch.path().join("forward.py");
+mod payload;
+
+fn recurrent_worker(dir: &Path) -> Result<portia_runtime::StdioQwenWorkerClient> {
+    let source = dir.join("forward.py");
     // One numerical recurrent cell driven exclusively by the exact replay token sequence.
     // Its two output hooks exercise production RPCs; the report supplies no activations.
     std::fs::write(
@@ -506,6 +475,44 @@ for line in sys.stdin:
         source.display()
     ))?;
     worker.load_manifest_from_cartridge_path(None)?;
+    Ok(worker)
+}
+
+#[test]
+fn measured_rollout_merges_prospective_spin_and_rejection_into_separate_router_groups() -> Result<()>
+{
+    use portia_nursery::procedural_sql::{InteractionChannel, NodeOracleSpec, StepHarvestRole};
+    let (units, _, _) = super::super::build_procedural_work_units(
+        InteractionChannel::HumanColleague,
+        None,
+        1,
+        317,
+        None,
+        None,
+        1,
+        false,
+    )?;
+    let (unit, node) = units
+        .iter()
+        .find_map(|u| {
+            u.tree
+                .nodes
+                .iter()
+                .find(|n| {
+                    n.parent_node_id().is_none()
+                        && matches!(n.oracle, NodeOracleSpec::ReadQuery { .. })
+                        && n.reference_steps.iter().any(|s| {
+                            s.harvest_role == StepHarvestRole::Harvest(Rule::R4ResultReadonlyAnswer)
+                        })
+                        && n.reference_steps.first().is_some_and(|s| {
+                            s.harvest_role == StepHarvestRole::Harvest(Rule::R1ProbeCatalogInitial)
+                        })
+                })
+                .map(|n| (u, n))
+        })
+        .context("missing cold read calibration room")?;
+    let scratch = tempfile::tempdir()?;
+    let mut worker = recurrent_worker(scratch.path())?;
     let policy = worker.bank_resolution_policy();
     let tokenizer = TokenizerHarness::synthetic_byte_bpe(
         &[

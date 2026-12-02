@@ -23,6 +23,7 @@ mod trace;
 mod verdict;
 pub use grading::{evaluate_node_submission, evaluate_node_submission_with_ancestry, evaluate_node_submission_with_reviewed_asks, ReviewedAskReply};
 pub use grading::ask::{assess_causal_ask, assess_causal_ask_with_ancestry, CausalAskAssessment};
+pub use grading::action::verified_sql_payload_correction;
 use portia_sql::{bind_sql_for_dialect, BoundSqlStatement};
 pub use trace::*;
 pub use verdict::{ClearanceCode, NodeEvalVerdict, OracleFailure};

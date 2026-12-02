@@ -115,6 +115,10 @@ impl Rows {
             .context("recorded forced Post thoughts require the checkpoint thinking-close token")?;
         let duties = plan.native_measurement_duties();
         let physical = &mut evidence.physical_histories;
+        let source = physical
+            .acquisition
+            .as_ref()
+            .context("forced thinking rollout lacks its measured acquisition mount")?;
         let digest = |h: &CaptureHistory| -> Result<[u8; 32]> {
             let mut sha = Sha256::new();
             serde_json::to_writer(&mut sha, h)?;
@@ -145,6 +149,7 @@ impl Rows {
                     spans,
                     intervention: None,
                 };
+                source.verify_history(&h)?;
                 let hash = digest(&h)?;
                 if let Some(&i) = known.get(&hash) {
                     ensure!(
@@ -190,17 +195,13 @@ impl Rows {
                     }
                     _ => continue,
                 };
-                // The staged native replay interface starts on the stock checkpoint.
-                // Installed rollouts retain their measured banks for the lexical readout.
-                if !self.mounted_source && before.iter().all(|s| s.bank == CartridgeBank::Base) {
-                    let i = intern(role, before.clone())?;
-                    let cursors = physical
-                        .native_cursors
-                        .entry(leaf.scoped.clone())
-                        .or_default();
-                    if !cursors.contains(&i) {
-                        cursors.push(i);
-                    }
+                let i = intern(role, before.clone())?;
+                let cursors = physical
+                    .native_cursors
+                    .entry(leaf.scoped.clone())
+                    .or_default();
+                if !cursors.contains(&i) {
+                    cursors.push(i);
                 }
                 if fold == EvidenceFold::Fit {
                     evidence
@@ -332,6 +333,10 @@ mod tests {
             (2, ("fit".into(), "pack".into())),
             (3, ("guard".into(), "pack".into())),
         ]);
+        assert!(rows.bind_forced_thoughts(&plan, &worlds, &mut fit).is_err());
+        let stock =
+            portia_compiler::cartridge_compile::gpu_fit::AcquisitionMount::stock("a".repeat(64))?;
+        fit.physical_histories.acquisition = Some(stock);
         rows.bind_forced_thoughts(&plan, &worlds, &mut fit)?;
         let completed = plan
             .native_measurement_duties()

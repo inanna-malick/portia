@@ -560,7 +560,9 @@ impl StageReplay {
         alloc: &RegisterAllocationPlan,
     ) -> BTreeSet<usize> {
         let mut groups = stage.predecessor_groups.clone();
+        let payload_pivots = super::online::margin::payload::final_logit_pivots(stage, alloc);
         for history in &self.histories {
+            let final_logits = payload_pivots.contains(&history.input);
             let layer = match history.input {
                 ReceiverInput::On(_, l)
                 | ReceiverInput::Residual(_, l)
@@ -580,7 +582,7 @@ impl StageReplay {
                             .coalesced_groups
                             .iter()
                             .filter(|g| {
-                                (earlier_token
+                                (earlier_token || final_logits
                                     || g.host_mlp_layer < layer
                                     || (g.host_mlp_layer == layer
                                         && g.member_wire_indices.iter().any(|&i| {
@@ -612,6 +614,7 @@ pub(super) fn receiver_inputs_digest(
     let mut hash = Sha256::new();
     let parameters = super::calibration::Calibration::read(stage, allocation, registry)?;
     serde_json::to_writer(&mut hash, &parameters).map_err(|e| err(e.to_string()))?;
+    super::online::margin::payload::hash(&registry.payload_margins, &mut hash)?;
     for (index, observation) in &registry.observed_margins {
         serde_json::to_writer(&mut hash, &(index, &observation.contrast, observation.logits.len())).map_err(|e|err(e.to_string()))?;
         for value in &observation.logits {hash.update(value.to_le_bytes());}
@@ -684,6 +687,9 @@ pub(super) fn compare(
         }
 
     }
+    let payload_guard_margins = super::online::margin::payload::guard(
+        stage, alloc, &groups, reference, &isolated.payload_margins, &physical.payload_margins,
+    )?;
     let mut min_signed = f64::INFINITY;
     let mut max_signed = f64::NEG_INFINITY;
 
@@ -727,6 +733,7 @@ pub(super) fn compare(
         receiver_inputs_digest(stage, alloc, physical, deployed)?
     };
     Ok(StageInterferenceReceipt {
+        payload_guard_margins,
         stage_index: stage.stage_index,
         receiver_groups: stage.receiver_groups.clone(),
         predecessor_groups: stage.predecessor_groups.clone(),

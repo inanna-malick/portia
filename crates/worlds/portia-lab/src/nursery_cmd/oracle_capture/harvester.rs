@@ -238,7 +238,7 @@ pub(super) struct RecordedRoom {
 }
 
 pub(in crate::nursery_cmd) struct OnPolicyOracleHarvester<'a> {
-    tokenizer: lark_bpe_proptest::TokenizerHarness,
+    pub(super) tokenizer: lark_bpe_proptest::TokenizerHarness,
     pub(super) mode_first: BTreeMap<u32, Mode>,
     pub(in crate::nursery_cmd) worker: Option<&'a mut dyn WorkerTransport>,
     pub(in crate::nursery_cmd) wire_style: QwenTurnWireStyle,

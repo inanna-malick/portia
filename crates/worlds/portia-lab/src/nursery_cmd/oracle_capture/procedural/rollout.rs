@@ -1,6 +1,9 @@
 //! Admit measured CalibrationTrain turns on the exact physical SQLite and worker prefix.
+pub(in crate::nursery_cmd::oracle_capture) mod prose;
 mod replay;
 mod thinking;
+mod payload;
+mod sql;
 mod warrant;
 
 use super::{OnPolicyOracleHarvester, ProceduralHarvestWorkUnit};
@@ -8,7 +11,7 @@ use crate::nursery_cmd::scenario_tree::{
     self, ProceduralTreeSweepReport, RecordedSqlSource, ReportSchemaVersion, ScenarioNodeReceipt,
 };
 use anyhow::{ensure, Context, Result};
-use portia_compiler::{cartridge_compile::gpu_fit::{RolloutRowSource, SqlRolloutGate}, lowering::CaptureBankSpan};
+use portia_compiler::{cartridge_compile::gpu_fit::{AcquisitionMount, RolloutRowSource, SqlRolloutGate}, lowering::CaptureBankSpan};
 use portia_core::{CartridgeBank, Mode, WireBankKey};
 use portia_nursery::procedural_sql::{
     EvidenceTurn, ObservedTurnStep, PublicRoomEvidence, ScenarioBranchNode, ScenarioBranchTree,
@@ -69,11 +72,18 @@ impl RegisteredReports {
     }
 }
 
+pub(super) struct RolloutCorrection {
+    reference_payload: String,
+    property: String,
+}
+
 #[derive(Default)]
 pub(in crate::nursery_cmd::oracle_capture) struct Rows {
-    mounted_source: bool,
     /// Exact prefix through the last sampled token, before the harness supplied its closer.
     pub(in crate::nursery_cmd::oracle_capture) forced_thoughts: BTreeMap<(u32, Vec<CaptureBankSpan>), BTreeSet<String>>,
+    pub(super) acquisition: Option<AcquisitionMount>,
+    pub(in crate::nursery_cmd::oracle_capture) payload: payload::PayloadRows,
+    pub(super) prose: prose::Rows,
     pub(super) by_row: BTreeMap<usize, (RolloutRowSource, Vec<CaptureBankSpan>)>,
     pub(super) reports: BTreeMap<String, String>,
     forks: BTreeMap<[u8; 32], ObservedFork>,
@@ -156,6 +166,7 @@ pub(in crate::nursery_cmd::oracle_capture) fn collect(
     setup: &super::super::HarvestGeometrySetup,
     units: &[ProceduralHarvestWorkUnit],
     reports: &RegisteredReports,
+    cartridge: &portia_core::CartridgeRequestSpec,
 ) -> Result<Rows> {
     let mut rows = Rows::default();
     if reports.reports.is_empty() { return Ok(rows); }
@@ -166,12 +177,34 @@ pub(in crate::nursery_cmd::oracle_capture) fn collect(
         .context("rollout import requires original worker")?;
     let provenance = worker.provenance();
     let source = RecordedSqlSource::measure(&provenance, &installed)?;
-    rows.mounted_source = provenance.cartridge_mounted;
+    let mounted_sha = provenance.cartridge_sha256.clone();
+    let measured = provenance.measured_hello.as_ref().context("missing original worker hello")?;
+    let acquisition = match (&mounted_sha, provenance.cartridge_mounted) {
+        (None, false) => {
+            ensure!(measured.mounted_banks_sha256.is_none() && provenance.bank_release.is_none()
+                && provenance.cartridge_path.as_deref().is_none_or(portia_core::CartridgeRequestSpec::is_unpatched_sentinel),
+                "stock rollout source reported a mounted cartridge or physical bank fingerprint");
+            AcquisitionMount::stock(installed.sha256)?
+        }
+        (Some(sha), true) => {
+            let path = match cartridge {
+                portia_core::CartridgeRequestSpec::ExplicitFile(path) => Some(path.as_path()),
+                _ => provenance.cartridge_path.as_deref().map(Path::new),
+            }.with_context(|| format!("mounted rollout requires the original source manifest {sha}; supply its local copy with --cartridge"))?;
+            let manifest = std::fs::read_to_string(path).with_context(|| format!(
+                "source manifest {sha} unavailable at {}; supply the exact local acquisition manifest with --cartridge", path.display()))?;
+            AcquisitionMount::mounted(installed.sha256, sha.clone(), measured.mounted_banks_sha256.clone()
+                .context("mounted rollout lacks the original worker's physical bank fingerprint")?, manifest)?
+        }
+        _ => anyhow::bail!("inconsistent original worker mount flag and acquisition manifest fingerprint"),
+    };
+    rows.acquisition = Some(acquisition);
     let mut trees = BTreeMap::new();
     for unit in units {
         ensure!(trees.insert(unit.tree.tree_id.as_str(), unit).is_none(), "duplicate rollout world binding");
     }
     for (sha, registered) in &reports.reports {
+        ensure!(registered.report.cartridge_sha256 == mounted_sha, "rollout report and original worker have different acquisition manifests");
         collect_report(harvester, setup, &trees, sha, registered, &source, &mut rows)?;
         rows.reports.insert(sha.clone(), registered.bank_sha256.clone());
     }
@@ -413,6 +446,52 @@ fn process_room(
                 h.groups.entry(rule).or_default().push(row);
                 Ok(MeasuredRow { target: row, auxiliary })
             })?;
+        }
+        let report = payload::ReportTurn {
+            report: sha, bank: bank_sha, transcript: &room.transcript_sha256,
+            tree: &tree.tree_id, node: rec.node_id, turn: i,
+        };
+        use portia_compiler::cartridge_compile::gpu_fit::PayloadCorrectionDuty;
+        let duty = match mode {
+            Mode::Read => Some(PayloadCorrectionDuty::Read),
+            Mode::Write => Some(PayloadCorrectionDuty::Write),
+            Mode::Probe | Mode::Ask | Mode::Result | Mode::Abstain => None,
+        };
+        if let Some(duty) = duty {
+            if let Some(correction) = sql::correction(tree, node, &driver, &pre, &history, &earlier,
+                t, rec.turns.get(i + 1), &turn.payload)? {
+                rows.payload.record(h, tokenizer, &driver, duty,
+                    driver.payload_grammar_spec(mode)?, &spans, turn.payload_spans.clone(), &turn.payload,
+                    &correction, &report, None)?;
+            }
+        }
+        if let Some(prose::ProseCorrection { subspan, first_repeat_byte,
+            reference_payload: Some(reference_payload), property }) = prose::observe(
+                &mut rows.prose, tree, node, &driver, &pre, &history, &earlier, t, &turn.payload,
+                &spans, idx..turn.next, tokenizer, h.wire_style, h.active_trajectory_id,
+                sha, &room.transcript_sha256,
+            )?
+        {
+            let correction = RolloutCorrection { reference_payload, property: property.into() };
+            let (duty, section, grammar, observed) = match subspan {
+                prose::ProseSpan::Plan => (
+                    PayloadCorrectionDuty::PlanClose(mode),
+                    turn.plan_spans.clone().context("prose teacher nominated a missing Base plan")?,
+                    portia_core::GrammarCartridgeSpec::lark(portia_core::relay::PLAN_BODY_SINGLE_LINE_LARK),
+                    format!(" {}", t.plan),
+                ),
+                prose::ProseSpan::Payload => {
+                    let duty = match mode {
+                        Mode::Ask => PayloadCorrectionDuty::AskClose,
+                        Mode::Result => PayloadCorrectionDuty::ResultClose,
+                        Mode::Abstain => PayloadCorrectionDuty::AbstainClose,
+                        Mode::Probe | Mode::Read | Mode::Write => anyhow::bail!("prose teacher outside terminal bank"),
+                    };
+                    (duty, turn.payload_spans.clone(), driver.payload_grammar_spec(mode)?, turn.payload.clone())
+                }
+            };
+            rows.payload.record(h, tokenizer, &driver, duty, grammar, &spans, section, &observed,
+                &correction, &report, Some(first_repeat_byte))?;
         }
         replay::execute(&mut driver, t, &turn.payload, ui, turn.observation, node)?;
         if i + 1 < rec.turns.len() {

@@ -106,4 +106,6 @@ The driver accepts an explicit session write policy when opening a typed databas
 
 `SqlRecipe::native_measurement_duties` in `recipes/elaborate/measure.rs` maps concrete scoped native leaves to their mounted phase, rule/clipboard obligation or decision event for calibration capture.
 
+Fresh SQL plans declare bounded rollout correction receivers on Read and Write payloads, validated Ask, Result and Abstain closers, and the Base wire’s Plan closers. The `payload_diodes.rollout_corrections` field preserves physical allocations for recorded plans that predate these receivers.
+
 The scoped obligation clipboard reserves ClearOnly on the operator-prefill and terminal output banks. A Read/Write/Ask/Probe payload close keeps the active task's evidence. `TaskBoundaryDischarge` is supervised only at recorded task entries and physically accepted terminal completions.

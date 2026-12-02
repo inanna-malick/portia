@@ -474,6 +474,7 @@ fn rapid_diagnostic_projects_only_registered_whole_bank_omissions() {
     receipt.interference = Some(StageInterferenceReport {
         allocated_groups: 2, omitted_groups: BTreeSet::from([1]), executable_sha256: receipt.executable_sha256.clone(),
         allocation_sha256: allocation.clone(), stages: vec![StageInterferenceReceipt {
+            payload_guard_margins: Vec::new(),
             stage_index: 0, receiver_groups: BTreeSet::from([0]), predecessor_groups: BTreeSet::new(),
             deployed_groups: BTreeSet::from([0]), allocation_sha256: allocation.clone(),
             predecessor_executable_sha256: None, deployed_executable_sha256: Some(receipt.executable_sha256.clone()),
@@ -610,6 +611,7 @@ fn conditional_headwind_release_binds_each_physical_pair_and_its_deployed_inputs
         allocated_groups: 2,
         omitted_groups: BTreeSet::new(),
         stages: vec![StageInterferenceReceipt {
+            payload_guard_margins: Vec::new(),
             stage_index: 0,
             receiver_groups: BTreeSet::from([0, 1]),
             predecessor_groups: BTreeSet::new(),

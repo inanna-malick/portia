@@ -266,7 +266,7 @@ impl RelationalProbe {
                     "{}: relational cursor crosses worlds, phases or roles",
                     op.key
                 );
-                h.verify_effective_banks(&BTreeSet::new())?;
+                source.verify_source_history(h)?;
                 let id = *lookup.entry(index).or_insert_with(|| {
                     let n = histories.len();
                     histories.push(h.clone());
@@ -648,6 +648,12 @@ pub(in crate::lowering::staged) fn archived_forward_files(
         && issued.histories.iter().zip(&response.histories).all(|(a,b)| a.same_requested_cursor(b)),
         "detached forward disagrees with its registered stage, substrate, mount or measured histories");
     issued.mount.verify_realization()?;
+    if let Some(acquisition) = &issued.acquisition {
+        ensure!(acquisition.substrate_sha256() == substrate.sha256(), "detached acquisition belongs to another checkpoint");
+        for row in &issued.histories { acquisition.verify_history(row)?; }
+    } else {
+        for row in &issued.histories { row.verify_effective_banks(&BTreeSet::new())?; }
+    }
     issued.placement.verify(&issued.mount, &issued.histories)?;
     if let Some(manifest) = issued.mount.manifest() {
         ensure!(Some(manifest.physical_executable_sha256()?.as_str()) == executable,
@@ -699,10 +705,10 @@ fn verify_archived_receivers(
         Some(&arm.sidecar.raw_safetensors_sha256),
         Some(&arm.sidecar.logical_capture_sha256),
     )?;
+    let margin_leaves: BTreeSet<_> = arm.observed_margins.keys().chain(arm.payload_margins.keys()).collect();
     ensure!(
         arm.inputs.len() == issued.inputs.len()
-            && arm.observed_margins.len() == issued.logit_contrasts.len()
-            && arm.observed_margins.keys().eq(arm.margin_receivers.keys())
+            && margin_leaves.into_iter().eq(arm.margin_receivers.keys())
             && captured.len() == issued.inputs.len() + issued.logit_contrasts.len(),
         "detached archive and physical forward have different receiver or margin operands"
     );
@@ -736,25 +742,47 @@ fn verify_archived_receivers(
             }
         }
     }
-    let contrasts: BTreeMap<_, _> = issued.logit_contrasts.iter().map(|op| (op.tensor.as_str(), op)).collect();
-    for (&leaf, expected) in &arm.observed_margins {
-        let name = super::margin::NativeMarginTrace::tensor_name(leaf);
-        let op = contrasts.get(name.as_str()).context("absent registered physical logit contrast")?;
-        let pivot = issued.inputs.get(arm.margin_receivers[&leaf])
-            .context("detached margin refers to an absent pivot receiver")?;
+    let mut contrasts: BTreeMap<_, _> = issued.logit_contrasts.iter().map(|op| (op.tensor.as_str(), op)).collect();
+    ensure!(contrasts.len() == issued.logit_contrasts.len(), "duplicate issued logit contrast tensor");
+    let mut verify = |leaf, name: String, expected: &super::margin::NativeContrast, ordinals: Option<&[usize]>| -> Result<()> {
+        let op = contrasts.remove(name.as_str()).context("absent or duplicated physical logit contrast")?;
+        let pivot = issued.inputs.get(arm.margin_receivers[&leaf]).context("absent logit pivot receiver")?;
+        let same_histories = match ordinals {
+            Some(rows) => {
+                !rows.is_empty() && rows.windows(2).all(|pair| pair[0] < pair[1])
+                    && rows.len() == op.history_indices.len()
+                    && rows.iter().zip(&op.history_indices)
+                        .all(|(&ordinal, index)| pivot.history_indices.get(ordinal) == Some(index))
+            }
+            None => pivot.history_indices == op.history_indices,
+        };
         let column = captured.get(&name).context("absent physical logit column")?;
         let calibrated = recorded.get(&name).context("absent calibrated logit row")?;
         ensure!(
             expected == &op.contrast
                 && pivot.hook == StageForwardHook::PreMlpNormalized
-                && pivot.history_indices == op.history_indices
+                && same_histories
                 && column.len() == op.history_indices.len()
                 && matches!(calibrated.as_slice(), [values] if values.len() == column.len()
                     && values.iter().zip(column).all(|(x, row)|
                         matches!(row.as_slice(), [actual] if actual.to_bits() == x.to_bits()))),
             "detached margin {leaf} differs from its measured contrast or ordered logit column"
         );
+        Ok(())
+    };
+    for (&leaf, expected) in &arm.observed_margins {
+        verify(leaf, super::margin::NativeMarginTrace::tensor_name(leaf), expected, None)?;
     }
+    for (&leaf, readouts) in &arm.payload_margins {
+        ensure!(!readouts.is_empty(), "detached payload receiver omitted its token pairs");
+        for readout in readouts {
+            ensure!(issued.acquisition.as_ref().map(super::AcquisitionMount::identity_sha256) == readout.acquisition_sha256,
+                "detached payload readout carries a different original acquisition mount");
+            verify(leaf, readout.tensor_name(leaf),
+                &super::margin::NativeContrast::token_pair(readout.pair), Some(&readout.ordinals))?;
+        }
+    }
+    ensure!(contrasts.is_empty(), "detached archive omitted issued logit contrasts");
     Ok(())
 }
 

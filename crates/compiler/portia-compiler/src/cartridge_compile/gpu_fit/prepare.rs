@@ -197,6 +197,7 @@ pub fn prepare_fit_at_with_knobs<D:PlanDomain+Serialize>(source:&FitSource<'_,D>
         Some(&binding.raw_safetensors_sha256),
         Some(&binding.logical_capture_sha256),
     )?;
+    source.evidence.validate_payload_readouts()?;
     source.evidence.verify_semantic_binding(geometry.get("semantic_history_sha256").map(Vec::as_slice))?;
     let circuit = plan
         .circuit
@@ -221,6 +222,7 @@ pub fn prepare_fit_at_with_knobs<D:PlanDomain+Serialize>(source:&FitSource<'_,D>
         Some(value) => (std::borrow::Cow::Borrowed(&value.circuit), value.allocation.clone(), &value.program, &value.evidence, value.circuit.capture_plan()?),
         None => (physical, allocation, program, source.evidence, schedule),
     };
+    crate::lowering::online::margin::payload::verify_registration(evidence, &allocation)?;
     let required_inventory=program.required_inventory(&allocation);
     let mut registered_native=native_leaves.clone();
     registered_native.extend(allocation.allocated_wires.iter().filter(|w|
@@ -269,7 +271,7 @@ pub fn prepare_fit_at_with_knobs<D:PlanDomain+Serialize>(source:&FitSource<'_,D>
         ensure!(&admitted == retained, "archived Rapid receiver subset differs from the physically inhabited allocation");
         ensure!(active_groups.is_none_or(|active| active.is_subset(retained)), "partial stage selected an unavailable physical receiver");
         unavailable
-    } else if evidence.measured_readouts.values().any(|r| r.direction.is_none())
+    } else if !evidence.physical_histories.payload_readouts.is_empty() || evidence.measured_readouts.values().any(|r| r.direction.is_none())
         || allocation.allocated_wires.iter().any(|w| sensors.uninhabited(&w.label, &evidence.physical_histories.tapes)) {
         evidence.uninhabited_groups(program, &physical, &allocation, mode, &selection)?
     } else {BTreeMap::new()};
@@ -718,7 +720,7 @@ pub fn prepare_fit_at_with_knobs<D:PlanDomain+Serialize>(source:&FitSource<'_,D>
         }) {
             Some(FitOmission::UpstreamUnavailable)
         } else {
-            insufficient(&selected, mode)
+            insufficient(&selected, mode).or_else(|| evidence.payload_guard_omission(&short_key, &selected))
         };
         let omit = |why: FitOmission| -> Result<FitDisposition> {
             ensure!(

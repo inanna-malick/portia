@@ -4,20 +4,25 @@ from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Literal
 import hashlib
 import struct
 
 import torch
 
-from portia_schemas._json import Field
+from portia_schemas._json import Field, parse_json, read_json_object
 from ..wire import identifier, members, sha256
 from mech_interp.model_hooks import CartridgeBankMounter, _get_layers
 from worker_common.banks import (
     canonical_manifest_bank,
+    cartridge_family,
     copy_qwen_mlp_slot_entries,
+    resolve_fallback_bank_key,
     validate_mlp_bundle_tensors,
 )
+from worker_common.checkpoint.verified_banks import inspect_recorded_qwen_banks, require_recurrent_release
+from worker_common.checkpoint.family import _parse_requested_family_hint
 
 
 @dataclass(frozen=True)
@@ -65,6 +70,44 @@ def read_mount(field: Field) -> Substrate | Overlay:
             arm.fail("installed_native requires an absolute checkpoint path and a PIN projection")
         realization = InstalledNative(path, sha256(arm.get("installed_substrate_sha256")))
     return Overlay(groups, executable, manifest.obj(), realization)
+
+
+def acquisition_resolver(request: Field, checkpoint_path: Path | None):
+    """Validate the source that recorded the tokens. The stage mounts its own projection."""
+    def stock(requested):
+        return resolve_fallback_bank_key(requested, {})
+
+    if "acquisition" not in request.obj():
+        return stock
+    origin = request.get("acquisition")
+    kind = origin.get("kind").one_of({"stock", "mounted"})
+    fields = {"kind", "installed_substrate_sha256"}
+    members(origin, fields if kind == "stock" else fields | {"manifest_json", "manifest_sha256", "mounted_banks_sha256"})
+    if sha256(origin.get("installed_substrate_sha256")) != request.get("installed_substrate_sha256").value:
+        origin.fail("acquisition was recorded on a different installed substrate")
+    if checkpoint_path is None:
+        origin.fail("acquisition requires the installed source checkpoint")
+    if kind == "stock":
+        require_recurrent_release(None, checkpoint_path)
+        return stock
+
+    raw = origin.get("manifest_json").text().encode("utf-8")
+    digest = sha256(origin.get("manifest_sha256"))
+    if hashlib.sha256(raw).hexdigest() != digest:
+        origin.fail("acquisition manifest bytes differ from their recorded digest")
+    manifest = Field(parse_json(raw, origin.path), origin.path).obj()
+    compat = request.get("checkpoint").get("compatibility")
+    family = cartridge_family(manifest)
+    if family is not None and (_parse_requested_family_hint(family) or family) != compat.get("canonical_model_family").text():
+        origin.fail("acquisition manifest names a different model family")
+    # The Qwen worker's Rust release verifier opens the exact original manifest.
+    # Its installed-substrate and placement confirmations are checked at their source paths.
+    config = read_json_object(checkpoint_path / "config.json")
+    with TemporaryDirectory(prefix="portia-acquisition-") as tmp:
+        path = Path(tmp) / "manifest.json"
+        path.write_bytes(raw)
+        return inspect_recorded_qwen_banks(manifest, checkpoint_path, path, digest, sha256(origin.get("mounted_banks_sha256")),
+                                           compat.get("compute_dtype").text(), config.get("text_config", config))
 
 
 def _triplet(mlp, slots):

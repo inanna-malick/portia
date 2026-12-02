@@ -284,6 +284,9 @@ pub struct ResultArrayOpenDiodeSpec {
 /// `ModePayload:*` span closer, `Result` non-empty array commitment, `R4 ⊥ R10` read-only `Plan:` step-0, and DML opener diode specification.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PayloadSpanDiodePlan {
+    /// Older recorded recipes used only the structural opener and closer receivers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rollout_corrections: bool,
     pub include_closers: bool,
     pub close_token_id: TokenId,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

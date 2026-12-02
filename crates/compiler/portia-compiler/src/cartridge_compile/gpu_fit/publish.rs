@@ -5,7 +5,7 @@ mod shutters;
 mod routing;
 use super::prepare::digest;
 use super::{FitKernel, FitResponse, PreparedFit};
-use crate::wire::fitting::{CompilationMode, CompilationReceipt, NumericalFitTransaction};
+use crate::wire::fitting::{CompilationMode, CompilationReceipt, FitDisposition, NumericalFitTransaction};
 use crate::wire::{WireCartridgeHeader, WireCartridgeManifestJson, WireSlotEntryJson};
 use anyhow::{bail, ensure, Context, Result};
 use portia_core::{MountPolicy, WireBankKey};
@@ -537,6 +537,16 @@ pub fn publish_fit(prepared:PreparedFit, files:Option<(&Path,&Path)>, installed:
         })
         .transpose()?
     };
+    for (index, wire) in prepared.allocation.allocated_wires.iter().enumerate() {
+        let Some(duty) = wire.wire.leaf_name.as_deref().and_then(super::PayloadCorrectionDuty::from_leaf_name) else { continue };
+        if matches!(prepared.outcomes.get(&prepared.wire_stage_keys[index]), Some(FitDisposition::Fitted { .. })) {
+            let proof = interference.as_ref().context("fitted payload correction needs deployed guard replay")?;
+            ensure!(wire.span.mount == MountPolicy::DynamicBank(duty.bank()) && proof.stages.iter().any(|s|
+                s.receiver_groups.contains(&wire.coalesce_group_id) && s.deployed_groups.contains(&wire.coalesce_group_id) &&
+                s.payload_guard_margins.iter().any(|g| g.receiver == wire.label && g.passes())),
+                "{}: missing deployed paired logit guard", wire.label);
+        }
+    }
     if let Some(observed) = staged {
         ensure!(interference.as_ref() == Some(observed),
             "published coefficients or archived interference differ from the frozen stage traversal");

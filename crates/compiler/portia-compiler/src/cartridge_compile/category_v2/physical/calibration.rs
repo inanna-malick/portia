@@ -168,6 +168,9 @@ pub fn bind_stage_calibration(
                     let labels = evidence.stages.get(&leaf.label).context("entry headwind lacks native labels")?;
                     let mut known = BTreeSet::new();
                     let mut pair_ids = BTreeSet::new();
+                    let portia_core::MountPolicy::DynamicBank(bank) = leaf.span.mount else {
+                        anyhow::bail!("paired headwind requires a logical bank");
+                    };
                     for pair in pairs {
                         let [bad,good]=pair.cursors;
                         let failed=h.tapes.get(bad).context("entry headwind failed cursor missing")?;
@@ -175,8 +178,8 @@ pub fn bind_stage_calibration(
                         use crate::cartridge_compile::gpu_fit::EvidenceRole::{Positive,Negative};
                         ensure!(failed.role==Positive && passed.role==Negative && failed.world_id == passed.world_id && failed.fold==passed.fold
                             && failed.pack==passed.pack && failed.spans!=passed.spans && known.insert(&failed.world_id) && !pair.source.is_empty()
-                            && [failed,passed].iter().all(|r| r.intervention.is_none() && r.spans.last().is_some_and(|s|s.requested_bank==portia_core::CartridgeBank::ThinkingStance)),
-                            "invalid matched early-thought headwind source");
+                            && [failed,passed].iter().all(|r| r.intervention.is_none() && r.spans.last().is_some_and(|s|s.requested_bank==bank)),
+                            "invalid matched headwind world, fold or logical source bank");
                         pair_ids.extend([bad,good]);
                     }
                     ensure!(ids.len()==labels.len() && ids.iter().zip(labels).filter(|(_,l)|l.role!=crate::cartridge_compile::gpu_fit::EvidenceRole::Background)
@@ -187,7 +190,7 @@ pub fn bind_stage_calibration(
                         let passed=registry.resolve((*passed_twin).into(),layer)?.pos_residuals.mean_row();
                         ensure!(failed.len()==passed.len(),"entry headwind residual widths differ");
                         let axis:Vec<_>=failed.iter().zip(&passed).map(|(f,p)|f-p).collect();
-                        let unit=crate::numerics::normalize_unit_vec(&axis).context("matched early thought has no failed-minus-passed direction")?;
+                        let unit=crate::numerics::normalize_unit_vec(&axis).context("matched headwind has no failed-minus-passed direction")?;
                         state.bind_target_direction(&leaf.label,layer,unit)?;
                     }
                 }

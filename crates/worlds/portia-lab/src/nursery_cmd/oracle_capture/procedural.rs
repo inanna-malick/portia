@@ -101,10 +101,13 @@ pub(super) fn fit_evidence(units: &[ProceduralHarvestWorkUnit], harvester: &supe
         ensure!(evidence.stages.insert(ob.obligation_id.clone(),selected).is_none(),"repeated calibration obligation");
         evidence.physical_histories.rows.insert(ob.obligation_id.clone(), histories);
     }
+    evidence.physical_histories.acquisition = rollouts.acquisition.clone();
     evidence.physical_histories.rollout_reports = rollouts.reports.clone();
     evidence.physical_histories.rollout_rows = rollouts.by_row.iter().map(|(&row,(source,_))|(row,source.clone())).collect();
+    rollouts.payload.bind(&mut evidence, harvester, &worlds)?;
     operands::record_native_origins(plan, &mut evidence, decision_evidence, &worlds, rows, pairs, rejected)?;
     rollouts.bind_forced_thoughts(plan, &worlds, &mut evidence)?;
+    rollouts.prose.bind(plan, &mut evidence, decision_evidence, &worlds, rows, &harvester.tokenizer)?;
     Ok(evidence)
 }
 

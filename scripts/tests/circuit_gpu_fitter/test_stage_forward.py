@@ -18,6 +18,7 @@ from transformers import Qwen3Config, Qwen3ForCausalLM, Qwen3_5ForCausalLM, Qwen
 
 from mech_interp.circuit_gpu_fitter.stage_forward import _fingerprint, _observed_mount, _read_request, measure_stage
 from mech_interp.circuit_gpu_fitter.stage_forward.hooks import capture_receivers
+from worker_common.banks import compute_mounted_qwen_banks_sha256
 from worker_common.checkpoint import compute_framed_tokenizer_sha256, compute_rust_parity_checkpoint_config_sha256
 
 
@@ -341,6 +342,54 @@ class StageForwardTests(unittest.TestCase):
         self.assertEqual(read("before"), read("after"))
         self.assertNotEqual(read("projected")["sidecar"], read("before")["sidecar"])
         self.assertEqual(set(read("fit")["measurements"]), {"probe"})
+
+    def test_verified_acquisition_is_independent_of_the_stage_mount(self):
+        src, dest = self.root / "request.json", self.root / "result.json"
+        req = self.request("b" * 64, "a" * 64)
+        req["mount"] = {"kind": "substrate"}
+        req["histories"] = deepcopy(self.histories)
+        # The real rollout switched banks on this span. Its replacement predecessor is stock.
+        req["histories"][0]["spans"][0]["bank"] = "ThinkingStance"
+        raw = json.dumps(self.manifest, indent=1) + "\n"
+        digest = compute_mounted_qwen_banks_sha256(self.manifest["banks"], {}, torch_mod=torch, compute_dtype=torch.bfloat16)
+        mounted = {"kind": "mounted", "manifest_json": raw, "manifest_sha256": hashlib.sha256(raw.encode()).hexdigest(),
+                   "installed_substrate_sha256": req["installed_substrate_sha256"], "mounted_banks_sha256": digest}
+        with mock.patch("mech_interp.circuit_gpu_fitter.stage_forward._fingerprint", side_effect=self.fingerprint):
+            src.write_text(json.dumps({**req, "acquisition": mounted}))
+            result = measure_stage(src, dest, checkpoint_path=self.ckpt, device="cpu")
+        self.assert_mount(result, src, {"kind": "substrate", "installed_substrate_sha256": "b" * 64})
+        self.assert_observations(result, switched=False)
+        for origin in [
+            {**mounted, "manifest_json": raw.rstrip()},
+            {**mounted, "mounted_banks_sha256": "c" * 64},
+            {**mounted, "installed_substrate_sha256": "c" * 64},
+            {"kind": "stock", "installed_substrate_sha256": "b" * 64},
+        ]:
+            with self.subTest(origin=origin["kind"]):
+                src.write_text(json.dumps({**req, "acquisition": origin}))
+                with self.assertRaisesRegex(ValueError, "acquisition"):
+                    _read_request(src, self.ckpt)
+
+        # Permanent rows still identify an acquisition even when every recorded bank is Base.
+        static = deepcopy(self.manifest)
+        static["permanent_static"] = static["banks"].pop("ThinkingStance")
+        measured = compute_mounted_qwen_banks_sha256({}, static["permanent_static"], torch_mod=torch, compute_dtype=torch.bfloat16)
+        self.assertNotEqual(measured, digest)
+        # A single entry in the historical manifest was normalized to a list by the live loader.
+        static["permanent_static"]["0"] = static["permanent_static"]["0"][0]
+        static["banks"]["ModePayload:Read"] = {}
+        mounted["mounted_banks_sha256"] = measured
+        raw = json.dumps(static)
+        src.write_text(json.dumps({**req, "histories": self.histories, "acquisition": {
+            **mounted, "manifest_json": raw, "manifest_sha256": hashlib.sha256(raw.encode()).hexdigest()}}))
+        _read_request(src, self.ckpt)
+        # A release receipt cannot be downgraded to legacy fallback when its material is absent.
+        static["compilation"] = {}
+        raw = json.dumps(static)
+        src.write_text(json.dumps({**req, "histories": self.histories, "acquisition": {
+            **mounted, "manifest_json": raw, "manifest_sha256": hashlib.sha256(raw.encode()).hexdigest()}}))
+        with self.assertRaisesRegex(ValueError, "bank release"):
+            _read_request(src, self.ckpt)
 
     def test_substrate_and_permanent_runtime_rows_keep_their_physical_mounts(self):
         src, dest = self.root / "request.json", self.root / "result.json"

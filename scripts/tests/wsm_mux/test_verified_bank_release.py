@@ -12,7 +12,7 @@ from inkling_worker.batching.http_daemon.dispatch import _RequestDispatch
 from inkling_worker.kv_snapshots import compute_token_pair_prefix_sha256
 from inkling_worker.sidecar_banks import VisitStepSidecarBank
 from worker_common.banks import bind_replay_prefix, require_dynamic_mountable
-from worker_common.checkpoint.verified_banks import inspect_bank_release
+from worker_common.checkpoint.verified_banks import inspect_bank_release, inspect_recorded_qwen_banks
 
 
 class VerifiedBankReleaseTests(unittest.TestCase):
@@ -115,3 +115,27 @@ class VerifiedBankReleaseTests(unittest.TestCase):
         daemon.engine.sidecar_bank = None
         with self.assertRaisesRegex(ValueError, "no longer"):
             daemon._verify_bank_release({"op": "prefill", "_expected_bank_release": witness.replay_sha256})
+
+    def test_recorded_rapid_source_can_be_inspected_with_live_mounts_disabled(self):
+        self.release["mode"] = self.raw["compilation"]["mode"] = "wind_tunnel_rapid"
+        self.release["protocol"] = "qwen_post_think_direct"
+        fp = self.stage()
+        result = SimpleNamespace(returncode=0, stdout=json.dumps(fp), stderr="")
+        with patch.dict(os.environ, {}, clear=True), \
+             patch("worker_common.checkpoint.verified_banks.resolve_portia_cli_binary", return_value="cli"), \
+             patch("worker_common.checkpoint.verified_banks.subprocess.run", return_value=result):
+            with self.assertRaisesRegex(ValueError, "explicit diagnostic"):
+                inspect_bank_release(self.raw, self.checkpoint, self.path, self.sha, compute_dtype="bfloat16")
+            config = {"hidden_size": 2, "intermediate_size": 8, "num_hidden_layers": 1}
+            def inspect(mounted):
+                return inspect_recorded_qwen_banks(self.raw, self.checkpoint, self.path, self.sha, mounted, "bfloat16", config)
+
+            resolve = inspect(self.release["replay_sha256"])
+            self.assertEqual(resolve("OrientTrunk"), "Base")
+            with self.assertRaisesRegex(ValueError, "unreachable"):
+                resolve("ThinkingStance")
+            with self.assertRaisesRegex(ValueError, "mounted bank digest"):
+                inspect("b" * 64)
+            result.stdout = json.dumps({**fp, "bank_release_sha256": "a" * 64})
+            with self.assertRaisesRegex(ValueError, "fingerprint"):
+                inspect(self.release["replay_sha256"])

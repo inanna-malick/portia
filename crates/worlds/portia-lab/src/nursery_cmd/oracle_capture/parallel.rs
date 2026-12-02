@@ -374,7 +374,11 @@ pub fn run_oracle_capture_harvest_configured(
     let launch_opts = launch_options.clone();
     let resolved_for_spawn = Arc::clone(&resolved);
 
-    let mut receipt = run_harvest_with_pool(config, output_path, launch_opts.trace_jsonl.clone(), move |slot, jobs| {
+    let mut config = config.clone();
+    if let Some(path) = &resolved.resolved_path {
+        config.cartridge = CartridgeRequestSpec::ExplicitFile(path.clone());
+    }
+    let mut receipt = run_harvest_with_pool(&config, output_path, launch_opts.trace_jsonl.clone(), move |slot, jobs| {
         let slot_opts = WorkerLaunchOptions {
             model_family: launch_opts.model_family.clone(),
             allow_cartridge_model_mismatch: launch_opts.allow_cartridge_model_mismatch,
@@ -389,7 +393,7 @@ pub fn run_oracle_capture_harvest_configured(
             &slot_opts,
         )?)
     })?;
-    receipt.cartridge_path = report_cart_path;
-    receipt.cartridge_sha256 = report_cart_sha;
+    receipt.cartridge_path = report_cart_path.or(receipt.cartridge_path);
+    receipt.cartridge_sha256 = report_cart_sha.or(receipt.cartridge_sha256);
     Ok(receipt)
 }

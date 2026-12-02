@@ -78,7 +78,7 @@ fn footprint(
 /// Each delta is from the same pre-turn database to the state after a commit. An
 /// allowed row insertion may be filled out over successive commits. Deleting an
 /// existing row on an update, or using a different row as scratch, exceeds the grant.
-pub(super) fn check_intermediate_commits(
+pub(in crate::procedural_sql::oracle::grading) fn check_intermediate_commits(
     before: &TypedDbSnapshot,
     expected: &TypedDbSnapshot,
     intermediate: &[TypedDbDiff],

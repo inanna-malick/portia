@@ -1,7 +1,10 @@
 //! An installed receiver's local rows and its final output margins must refer
 //! to the same pivot histories, checkpoint and mounted precursor.
+#[path = "margin/payload.rs"]
+pub(crate) mod payload;
+
 use super::{bad, ForwardOperand};
-use crate::cartridge_compile::gpu_fit::FitEvidence;
+use crate::cartridge_compile::gpu_fit::{FitEvidence, PayloadTokenPair};
 use crate::ir::{
     regalloc::{AllocatedWireLeaf, RegisterAllocationPlan},
     CaptureStageSpec, Organ,
@@ -93,6 +96,86 @@ pub struct LogitContrast {
     pub history_indices: Vec<usize>,
     #[serde(skip)]
     pub(crate) leaf: usize,
+    #[serde(skip)]
+    pub(crate) payload: Option<PayloadMarginReadout>,
+}
+
+/// Positions in this leaf's on-cursor receiver matrix where this exact next-token fork was witnessed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PayloadMarginReadout {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acquisition_sha256: Option<String>,
+    pub pair: PayloadTokenPair,
+    pub ordinals: Vec<usize>,
+}
+
+impl PayloadMarginReadout {
+    pub(super) fn tensor_name(&self, leaf: usize) -> String {
+        let banked = payload_tensor_name(leaf, self.pair);
+        match &self.acquisition_sha256 { Some(source) => format!("{banked}.{source}"), None => banked }
+    }
+}
+
+pub(in crate::lowering::staged) fn payload_tensor_name(leaf: usize, pair: PayloadTokenPair) -> String {
+    format!("payload_margin.{leaf}.{}.{}", pair.preferred.0, pair.sampled.0)
+}
+
+impl NativeContrast {
+    pub(in crate::lowering::staged) fn token_pair(pair: PayloadTokenPair) -> Self {
+        Self {
+            promote: vec![pair.preferred.0],
+            suppress: vec![pair.sampled.0],
+            target_margin: MarginFloor::default(),
+        }
+    }
+}
+
+pub(crate) fn payload_readouts(
+    evidence: &FitEvidence,
+    wire: &AllocatedWireLeaf,
+    histories: &[CaptureHistory],
+    pivot_history_indices: &[usize],
+) -> Result<Vec<PayloadMarginReadout>, V2CompilerError> {
+    let physical = &evidence.physical_histories;
+    let Some(by_tape) = wire.wire.leaf_name.as_ref().and_then(|key| physical.payload_readouts.get(key))
+    else { return Ok(Vec::new()) };
+    let source = physical.acquisition.as_ref().ok_or_else(|| bad("payload margins require the authenticated original worker mount"))?;
+    let acquisition_sha256 = source.identity_sha256();
+    let mut readouts = match_payload_forks(by_tape, &physical.tapes, histories, pivot_history_indices)?;
+    for readout in &mut readouts { readout.acquisition_sha256 = Some(acquisition_sha256.clone()); }
+    Ok(readouts)
+}
+
+fn match_payload_forks(
+    by_tape: &BTreeMap<usize, BTreeSet<PayloadTokenPair>>,
+    tapes: &[CaptureHistory],
+    histories: &[CaptureHistory],
+    pivot_history_indices: &[usize],
+) -> Result<Vec<PayloadMarginReadout>, V2CompilerError> {
+    let mut by_world = BTreeMap::<&str, Vec<(usize, &CaptureHistory)>>::new();
+    for (ordinal, &i) in pivot_history_indices.iter().enumerate() {
+        let history = histories.get(i).ok_or_else(|| bad("unregistered payload receiver history"))?;
+        by_world.entry(&history.world_id).or_default().push((ordinal, history));
+    }
+    let mut by_pair = BTreeMap::<_, Vec<usize>>::new();
+    for (tape, pairs) in by_tape {
+        let origin = tapes.get(*tape).ok_or_else(|| bad("payload fork refers to an unregistered tape"))?;
+        let mut matching = by_world.get(origin.world_id.as_str()).into_iter().flatten()
+            .filter(|(_, h)| h.same_requested_cursor(origin));
+        let (ordinal, _) = matching.next()
+            .ok_or_else(|| bad("payload fork is absent from its allocated on-cursor receiver"))?;
+        if matching.next().is_some() { return Err(bad("payload fork matches multiple receiver cursors")); }
+        if pairs.is_empty() { return Err(bad("payload cursor has no registered token alternatives")); }
+        for &pair in pairs {
+            if pair.preferred == pair.sampled { return Err(bad("payload fork compares a token with itself")); }
+            by_pair.entry(pair).or_default().push(*ordinal);
+        }
+    }
+    Ok(by_pair.into_iter().map(|(pair, mut ordinals)| {
+        ordinals.sort_unstable();
+        PayloadMarginReadout { acquisition_sha256: None, pair, ordinals }
+    }).collect())
 }
 
 pub(in crate::lowering::staged) fn pivot_receiver(
@@ -110,12 +193,28 @@ pub(super) fn requests(
     allocation: &RegisterAllocationPlan,
     inputs: &[ForwardOperand],
     evidence: &FitEvidence,
+    histories: &[CaptureHistory],
 ) -> Result<Vec<LogitContrast>, V2CompilerError> {
     let keys = stage.receiver_inputs(allocation);
     let mut result = Vec::new();
     for id in &stage.receiver_groups {
         for &leaf in &allocation.coalesced_groups[*id].member_wire_indices {
             let wire = &allocation.allocated_wires[leaf];
+            if wire.wire.leaf_name.as_ref()
+                .is_some_and(|key| evidence.physical_histories.payload_readouts.contains_key(key))
+            {
+                let i = pivot_receiver(&keys, allocation, leaf)?;
+                let pivot = &inputs[i].history_indices;
+                for readout in payload_readouts(evidence, wire, histories, pivot)? {
+                    result.push(LogitContrast {
+                        tensor: readout.tensor_name(leaf),
+                        contrast: NativeContrast::token_pair(readout.pair),
+                        history_indices: readout.ordinals.iter().map(|&ordinal| pivot[ordinal]).collect(),
+                        leaf,
+                        payload: Some(readout),
+                    });
+                }
+            }
             if !matches!(wire.wire.organ(), Organ::MarginAssist { .. })
                 || !evidence.receiver_rails.contains_key(&wire.label)
             {
@@ -127,6 +226,7 @@ pub(super) fn requests(
                 contrast: NativeContrast::registered(evidence, wire)?,
                 history_indices: inputs[i].history_indices.clone(),
                 leaf,
+                payload: None,
             });
         }
     }
@@ -144,6 +244,37 @@ fn counterfactual_preserves_registered_floor_on_both_classes() {
     assert!(c.preserves_margin(0.5, 0.5));
     assert!(!c.preserves_margin(5., 0.75));
     assert!(c.preserves_margin(5., 1.));
+}
+
+#[test]
+fn payload_forks_bind_each_token_pair_to_its_own_receiver_ordinals() {
+    use crate::cartridge_compile::gpu_fit::{EvidenceFold, EvidenceRole};
+    use crate::lowering::CaptureBankSpan;
+    use portia_core::{CartridgeBank, Mode, TokenId};
+    let bank = CartridgeBank::ModePayload(Mode::Read);
+    let history = |world: &str, token, fold| CaptureHistory {
+        world_id: world.into(),
+        pack: "queries".into(),
+        fold,
+        role: EvidenceRole::Positive,
+        spans: vec![CaptureBankSpan { requested_bank: bank, bank: CartridgeBank::Base, token_ids: vec![token] }],
+        intervention: None,
+    };
+    let a = PayloadTokenPair { preferred: TokenId(19), sampled: TokenId(3) };
+    let b = PayloadTokenPair { preferred: TokenId(19), sampled: TokenId(4) };
+    let tapes = [history("train", 21, EvidenceFold::Fit), history("guard", 27, EvidenceFold::Guard)];
+    let forks = BTreeMap::from([(0, BTreeSet::from([a])), (1, BTreeSet::from([a, b]))]);
+    let mut deployed = tapes.to_vec();
+    for h in &mut deployed { h.spans[0].bank = bank; }
+    let matched = match_payload_forks(&forks, &tapes, &deployed, &[1, 0]).unwrap();
+    assert_eq!(matched, vec![
+        PayloadMarginReadout { acquisition_sha256: None, pair: a, ordinals: vec![0, 1] },
+        PayloadMarginReadout { acquisition_sha256: None, pair: b, ordinals: vec![0] }
+    ]);
+    assert!(match_payload_forks(&forks, &tapes, &deployed, &[1]).is_err());
+    assert!(match_payload_forks(&forks, &tapes, &deployed, &[1, 0, 1]).is_err());
+    deployed[1].fold = EvidenceFold::Fit;
+    assert!(match_payload_forks(&forks, &tapes, &deployed, &[1, 0]).is_err());
 }
 #[derive(Debug, Clone)]
 pub(crate) struct NativeMarginTrace {

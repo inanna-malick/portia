@@ -1,4 +1,5 @@
 use super::*;
+use portia_compiler::cartridge_compile::gpu_fit::PayloadCorrectionDuty;
 use portia_compiler::discovery::gqa_bus::EpistemicAxis;
 use portia_compiler::ir::bus::EpistemicBus;
 use portia_compiler::ir::gqa::{GqaWindow, NonEmptyHeads, PointerActuation};
@@ -227,6 +228,7 @@ pub(super) fn shared_abstain_induction_ledges_for_tier_and_style(
 
 pub fn shared_payload_span_diode_plan(tokens: &SqlRecipeTokens) -> PayloadSpanDiodePlan {
     PayloadSpanDiodePlan {
+        rollout_corrections: true,
         include_closers: true,
         close_token_id: tokens.newlines[0],
         write_openers: tokens.write_openers.to_vec(),
@@ -440,6 +442,10 @@ pub(super) fn build_sql_scale_circuit(
         for mode in Mode::ALL {
             let target_plan_bank = NonBaseCartridgeBank::ModePlan(mode);
             let mut plan_leaves = Vec::new();
+            if payload_diodes.rollout_corrections {
+                plan_leaves.push(mk_leaf(Organ::ResidualRotation { layer: dst_l, target_dir: Vec::new(), angle: theta_diode },
+                    PayloadCorrectionDuty::PlanClose(mode).leaf_name().into()));
+            }
             for ob_diode in &plan.step_zero_obligation_diodes {
                 if ob_diode.bank == target_plan_bank {
                     let org = Organ::ResidualRotation {
@@ -505,6 +511,20 @@ pub(super) fn build_sql_scale_circuit(
     for mode in Mode::ALL {
         let target_pay_bank = NonBaseCartridgeBank::ModePayload(mode);
         let mut pay_leaves = Vec::new();
+        if payload_diodes.rollout_corrections {
+            for duty in PayloadCorrectionDuty::PAYLOAD.into_iter().filter(|duty| duty.mode() == mode) {
+                pay_leaves.push(mk_leaf(Organ::ResidualRotation { layer: dst_l, target_dir: Vec::new(), angle: theta_diode },
+                    duty.leaf_name().into()));
+            }
+        }
+        if payload_diodes.rollout_corrections && matches!(mode, Mode::Ask | Mode::Abstain | Mode::Result) {
+            let passed_twin = mint_det_locus();
+            let organ = Organ::DampHeadwind {
+                layer: stance.map_or(dst_l, |s| s.brake_layer), passed_twin,
+                wrong_minus_right: Vec::new(), max_channels: 8, epsilon_bg: 0.02,
+            };
+            pay_leaves.push(mk_leaf(organ, format!("payload_{}_repeat_headwind", mode.as_str().to_lowercase())));
+        }
         for ledge in shared_induction_ledges {
             if ledge.bank == target_pay_bank {
                 let org = Organ::ResidualRotation {

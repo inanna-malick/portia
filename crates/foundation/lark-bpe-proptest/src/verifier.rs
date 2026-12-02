@@ -401,9 +401,17 @@ impl GrammarVerifier {
         text: &str,
         mut observe: impl FnMut(TokenMaskStep<'_>),
     ) -> Result<TraceVerdict> {
+        self.verify_token_sequence_canonical_with_masks(&self.greedy_tokens(text)?, &mut observe)
+    }
+
+    /// Observe the production mask on the exact recorded checkpoint token partition.
+    pub fn verify_token_sequence_canonical_with_masks(
+        &self,
+        tokens: &[u32],
+        mut observe: impl FnMut(TokenMaskStep<'_>),
+    ) -> Result<TraceVerdict> {
         Ok(self.trace_parser(
-            self.canonical.deep_clone(), &self.greedy_tokens(text)?, None,
-            &mut |micros| micros, &mut observe,
+            self.canonical.deep_clone(), tokens, None, &mut |micros| micros, &mut observe,
         )?.verdict)
     }
     /// Check greedy tokens in both forcing modes, even on rejection. On agreement, return the

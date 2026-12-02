@@ -56,6 +56,9 @@ pub struct ArchivedStage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ArchivedStagePass {
+    /// Pair-specific positive pivot ordinals for each correction receiver.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub payload_margins: BTreeMap<usize, Vec<super::online::margin::PayloadMarginReadout>>,
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
     pub observed_margins:BTreeMap<usize,super::online::margin::NativeContrast>,
     /// Receiver ordinal whose physical rows supplied this leaf's next-token margins.
@@ -170,6 +173,10 @@ impl ArchivedStagePass {
             observed_margins.insert(i,trace.contrast.clone());
             views.insert(super::online::margin::NativeMarginTrace::tensor_name(i),SidecarRows::Single(&trace.logits));
         }
+        let payload_margins = super::online::margin::payload::archive(&registry.payload_margins, &mut views);
+        for &leaf in payload_margins.keys() {
+            margin_receivers.insert(leaf, super::online::margin::pivot_receiver(&order, allocation, leaf)?);
+        }
         let temporary =
             tempfile::NamedTempFile::new_in(directory).map_err(|e| invalid(e.to_string()))?;
         let logical = write_f64_sidecar_views(temporary.path(), &views)?;
@@ -191,6 +198,7 @@ impl ArchivedStagePass {
         }
         histories.extend(added.into_iter().cloned());
         Ok(Self {
+            payload_margins,
             observed_margins,
             margin_receivers,
             relational: Default::default(),
@@ -251,7 +259,7 @@ impl ArchivedStagePass {
             ));
         }
         for (&leaf, &receiver) in &self.margin_receivers {
-            if !self.observed_margins.contains_key(&leaf)
+            if !(self.observed_margins.contains_key(&leaf) || self.payload_margins.contains_key(&leaf))
                 || receiver != super::online::margin::pivot_receiver(&order, allocation, leaf)?
             {
                 return Err(invalid("archived margin receiver differs from its allocated pivot"));
@@ -380,6 +388,7 @@ impl ArchivedStagePass {
                 )?,
             );
         }
+        data.payload_margins = super::online::margin::payload::restore(stage, allocation, &histories, &self.payload_margins, &mut tensors)?;
         super::online::margin::restore(&mut data,stage,allocation,&histories,&self.observed_margins,&mut tensors,pass)?;
         if let Some(bind) = online {
             if !tensors.is_empty() {
