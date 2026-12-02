@@ -309,6 +309,9 @@ pub(super) fn format_replay_command(
     if cfg.self_check {
         cmd.push_str(" --self-check");
     } else {
+        if cfg.decode_preset == super::NurseryDecodePreset::WindTunnelRapid {
+            cmd.push_str(" --decode-preset wind-tunnel-rapid");
+        }
         cmd.push_str(&format!(" --model {:?}", cfg.model));
         if let Some(cart) = cfg.cartridge.cli_arg() {
             cmd.push_str(&format!(" --cartridge {:?}", cart));

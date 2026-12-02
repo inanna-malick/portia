@@ -738,6 +738,7 @@ mod tests {
             &[],
             8,
             Default::default(),
+            Default::default(),
         ) {
             Ok(_) => panic!("expected WorkerFatalError to fail fast"),
             Err(e) => e,

@@ -11,7 +11,7 @@ use crate::TableName;
 
 use super::expr_binder::{
     ensure_ident_not_unquoted_reserved, ensure_object_name_not_unquoted_reserved,
-    find_table_schema, is_ignored_sqlite_system_table, normalize_column_ident, resolve_column,
+    find_table_schema, is_ignored_sqlite_system_table, normalize_column_ident,
     BoundRelationCols, ScopeEnv,
 };
 use super::query_binder::{QueryBinder, QueryScopeAcc};
@@ -145,7 +145,7 @@ impl<'a> QueryBinder<'a> {
                         idents,
                         start,
                         right_start,
-                        self.dialect,
+                        self,
                     )?);
                 }
                 Some(JoinConstraint::Using(idents)) => {
@@ -320,10 +320,9 @@ impl<'a> QueryBinder<'a> {
                         )
                     };
                     let origins = if let (Some(column), true) = (column, check_cols) {
-                        resolve_column(
+                        self.resolve_column(
                             qualifier.as_ref(),
                             column,
-                            self.dialect,
                             &combined_scope,
                             "SELECT",
                         )?
