@@ -1,4 +1,5 @@
 //! Admit measured CalibrationTrain turns on the exact physical SQLite and worker prefix.
+pub(in crate::nursery_cmd::oracle_capture) mod prose;
 mod replay;
 mod payload;
 mod sql;
@@ -78,6 +79,7 @@ pub(super) struct RolloutCorrection {
 #[derive(Default)]
 pub(in crate::nursery_cmd::oracle_capture) struct Rows {
     pub(in crate::nursery_cmd::oracle_capture) payload: payload::PayloadRows,
+    pub(super) prose: prose::Rows,
     pub(super) by_row: BTreeMap<usize, (RolloutRowSource, Vec<CaptureBankSpan>)>,
     pub(super) reports: BTreeMap<String, String>,
     forks: BTreeMap<[u8; 32], ObservedFork>,

@@ -8,7 +8,7 @@ use portia_core::relay::{BankResolutionPolicy, RelayPhase, TURN_CLOSE_SUFFIX, TU
 use portia_core::{KvPrefillDisposition, PenOwner, QwenTurnWireStyle};
 use portia_runtime::EpisodeSpanKind;
 
-fn recorded_turn(
+pub(super) fn recorded_turn(
     tokenizer: &TokenizerHarness,
     policy: &BankResolutionPolicy,
     index: usize,

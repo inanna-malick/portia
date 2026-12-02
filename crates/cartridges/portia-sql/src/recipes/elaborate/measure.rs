@@ -26,6 +26,7 @@ pub enum SqlMeasurementDuty {
     },
     ColdUninspectedHeadwind,
     WarmPriorThoughtHeadwind,
+    ProseRepeatHeadwind { mode: Mode },
     PrecommitmentHabit { habit: portia_core::domain::epistemic::CognitiveHabit },
     RunawayThought,
     CompletedThought,
@@ -92,6 +93,9 @@ impl SqlRecipe {
             ),
             ("gqa_habit_eyelid_unblend".into(), D::GqaHabitRelease),
         ]);
+        for mode in [Mode::Ask, Mode::Abstain, Mode::Result] {
+            declared.insert(format!("payload_{}_repeat_headwind", mode.as_str().to_lowercase()), D::ProseRepeatHeadwind { mode });
+        }
         for &rule in EpistemicRuleTag::ALL.iter() {
             declared.insert(rule.as_str().into(), D::Decision { rule });
             declared.insert(format!("ribbon_{rule}"), D::Decision { rule });

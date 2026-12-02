@@ -495,3 +495,38 @@ mod tests {
         Ok(())
     }
 }
+
+impl OperationalTape {
+    /// A warranted reference turn supplies a clean interior prose continuation. Its sentence,
+    /// row selector and final delimiter must not become an affirmative next-token label.
+    pub(in crate::nursery_cmd::oracle_capture) fn clean_prose_interior(
+        &self, decision: &OracleDecision, tokenizer: &lark_bpe_proptest::TokenizerHarness,
+    ) -> Result<Option<Prefix>> {
+        use crate::nursery_cmd::oracle_capture::procedural::rollout::prose::{repeated_line, terminal_body};
+        if !decision.primary_warranted() { return Ok(None); }
+        let Some(turn) = decision.measurement_turn() else { return Ok(None); };
+        if turn.driver_reply.is_none() { return Ok(None); }
+        let span = &self.spans[turn.payload.span];
+        let [lo, hi] = turn.payload.bytes;
+        let wire = span.text.get(lo..hi).context("reference prose body has invalid bytes")?;
+        let Some((start, message)) = terminal_body(decision.expected_mode, wire) else { return Ok(None); };
+        if message.trim().is_empty() || repeated_line(message).is_some() { return Ok(None); }
+        let [first,end] = turn.payload.tokens;
+        let ids = span.token_ids.get(first..end).context("invalid reference prose token range")?;
+        let trie = tokenizer.tok_env().tok_trie();
+        if trie.decode(ids) != wire.as_bytes() { return Ok(None); }
+        let midpoint = start + message.len()/2;
+        let mut offset = 0;
+        for (index,&id) in ids.iter().enumerate() {
+            let after = offset + trie.decode(&[id]).len();
+            if offset >= start && (offset..after).contains(&midpoint) {
+                let prefix = self.turn_prefix(turn, 2, first + index)?;
+                if prefix.last().is_some_and(|s| s.requested_bank == CartridgeBank::ModePayload(decision.expected_mode)) {
+                    return Ok(Some(prefix));
+                }
+            }
+            offset = after;
+        }
+        Ok(None)
+    }
+}

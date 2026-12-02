@@ -105,6 +105,7 @@ pub(super) fn fit_evidence(units: &[ProceduralHarvestWorkUnit], harvester: &supe
     evidence.physical_histories.rollout_rows = rollouts.by_row.iter().map(|(&row,(source,_))|(row,source.clone())).collect();
     rollouts.payload.bind(&mut evidence, harvester, &worlds)?;
     operands::record_native_origins(plan, &mut evidence, decision_evidence, &worlds, rows, pairs, rejected)?;
+    rollouts.prose.bind(plan, &mut evidence, decision_evidence, &worlds, rows, &harvester.tokenizer)?;
     Ok(evidence)
 }
 

@@ -1,0 +1,137 @@
+use super::*;
+use crate::nursery_cmd::oracle_capture::procedural::build_procedural_work_units;
+use crate::nursery_cmd::scenario_tree::node_runner;
+use lark_bpe_proptest::TokenizerHarness;
+use portia_core::QwenTurnWireStyle;
+use portia_core::relay::BankResolutionPolicy;
+use portia_nursery::procedural_sql::{InteractionChannel, write_node_pre_state_sqlite_file};
+
+#[test]
+fn repetition_requires_three_consecutive_exact_complete_lines() {
+    assert_eq!(repeated_line("A\nA\nA"), Some(2));
+    assert_eq!(
+        repeated_line("Résumé\n- 値\n- 値\n- 値\nmore"),
+        Some("Résumé\n- 値\n".len())
+    );
+    for clean in [
+        "one line",
+        "- same\n- same",
+        "A\nB\nA\nA",
+        "One. One. One.",
+        "- North 5\n- West 5\n- South 5",
+        "A\n A\nA",
+        "A\nA\nA.",
+        "   \n   \n   ",
+        "The invoice is pending.\nThe payment is pending.\nThe credit is pending.",
+    ] {
+        assert_eq!(repeated_line(clean), None, "{clean}");
+    }
+    assert_eq!(
+        terminal_body(Mode::Result, "RETURN rows\nSummary: a\nb")
+            .unwrap()
+            .1,
+        "a\nb"
+    );
+    assert!(terminal_body(Mode::Result, r#"{"rows":[],"summary":"a"}"#).is_none());
+    assert!(terminal_body(Mode::Read, "SELECT price, price, price FROM prices;").is_none());
+}
+
+#[test]
+fn measured_terminal_prose_separates_verified_clarification_from_unsupported_repeat() -> Result<()>
+{
+    let (units, _, _) = build_procedural_work_units(
+        InteractionChannel::HumanColleague,
+        None,
+        1,
+        317,
+        None,
+        None,
+        1,
+        false,
+    )?;
+    let (unit, node) = units
+        .iter()
+        .find_map(|u| {
+            u.tree
+                .nodes
+                .iter()
+                .find(|n| {
+                    n.parent_node_id().is_none() && matches!(n.oracle, NodeOracleSpec::ChitchatAsk)
+                })
+                .map(|node| (u, node))
+        })
+        .context("missing synthetic greeting control")?;
+    let dir = tempfile::tempdir()?;
+    let pre = dir.path().join("before.sqlite");
+    let post = dir.path().join("after.sqlite");
+    write_node_pre_state_sqlite_file(&unit.tree.world, node, &pre)?;
+    std::fs::copy(&pre, &post)?;
+    let mut driver = LiveSqlSessionDriver::open(
+        portia_sql::DbTarget::SqliteFile(post),
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    )?;
+    node_runner::warm_driver_for_node(&mut driver, node, &[])?;
+    driver.set_interaction_channel(unit.tree.channel);
+    let tokenizer = TokenizerHarness::synthetic_byte_bpe(&[b"\n-".to_vec()], b"<eos>")?;
+    let policy = BankResolutionPolicy::UnpatchedBaseTrunk;
+    let reference = node
+        .reference_steps
+        .iter()
+        .find(|s| s.mode == Mode::Ask)
+        .context("missing reference Ask")?;
+    let question = reference.payload.as_str();
+    for style in [
+        QwenTurnWireStyle::PostThinkDirect,
+        QwenTurnWireStyle::PreThinkWithPlan,
+    ] {
+        let mut rows = Rows::default();
+        for (first, count, credit) in [
+            (question, 3, true),
+            ("- Unsupported balance claim.", 7, false),
+            ("- Unsupported balance claim.", 2, false),
+        ] {
+            let body = vec![first; count].join("\n");
+            let mut turn = CompactNodeTranscriptTurn {
+                plan: if style.is_post_think() {
+                    ".".into()
+                } else {
+                    "Check.".into()
+                },
+                observation: String::new(),
+                action: ObservedTurnStep::accepted(Mode::Ask, &body),
+                operator_reply: None,
+            };
+            let obs = driver.chitchat_ask_observation(0);
+            turn.observation =
+                portia_sql::session::format_observation_wire_chunk(&obs)?.into_string();
+            let spans =
+                super::super::tests::recorded_turn(&tokenizer, &policy, 0, style, Mode::Ask, &body);
+            let verified =
+                replay::verify_turn(&spans, 0, 0, &turn, style, &policy, &mut Default::default())?;
+            let got = observe(
+                &mut rows,
+                &unit.tree,
+                node,
+                &driver,
+                &pre,
+                &[],
+                &[],
+                &turn,
+                &verified.payload,
+                &spans,
+                0..verified.next,
+                &tokenizer,
+                style,
+                unit.fold.world_id,
+                "report",
+                "transcript",
+            )?;
+            assert_eq!(got.is_some(), count >= 3);
+            if let Some(c) = got {
+                assert_eq!(c.subspan, ProseSpan::Payload);
+                assert_eq!(c.reference_payload.as_deref(), credit.then_some(first));
+            }
+        }
+    }
+    Ok(())
+}
