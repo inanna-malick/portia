@@ -168,6 +168,19 @@ fn extract_unscoped_wildcard_read_table(sql: &str, dialect: SqlDialectKind) -> O
     Some(tbl_name)
 }
 
+pub(super) fn lexical_qualifiers(dedup_schemas: &[&TableSchema], dialect: SqlDialectKind) -> bool {
+    dedup_schemas.len() > super::MAX_PRE_FROM_PER_TABLE_SELECT_RELATIONS && {
+        let names: BTreeSet<_> = dedup_schemas
+            .iter()
+            .map(|schema| column_homonym_key(schema.table_name.trim(), dialect))
+            .collect();
+        dedup_schemas.iter().all(|schema| {
+            !schema.columns.is_empty()
+                && schema.columns.iter().all(|col| !names.contains(&column_homonym_key(col.name.trim(), dialect)))
+        })
+    }
+}
+
 pub(super) fn compile_read_relation_specs(
     out: &mut String,
     terminal_defs: &mut Vec<String>,
@@ -183,20 +196,7 @@ pub(super) fn compile_read_relation_specs(
     let mut qual_bool_branches = Vec::new();
     let mut qual_any_branches = Vec::new();
 
-    let lexical_qualifiers = dedup_schemas.len() > super::MAX_PRE_FROM_PER_TABLE_SELECT_RELATIONS
-        && {
-            let names: BTreeSet<_> = dedup_schemas
-                .iter()
-                .map(|schema| column_homonym_key(schema.table_name.trim(), dialect))
-                .collect();
-            dedup_schemas.iter().all(|schema| {
-                !schema.columns.is_empty()
-                    && schema
-                        .columns
-                        .iter()
-                        .all(|col| !names.contains(&column_homonym_key(col.name.trim(), dialect)))
-            })
-        };
+    let lexical_qualifiers = lexical_qualifiers(dedup_schemas, dialect);
     let dot = if lexical_qualifiers {
         r"/[ \n]?\.[ \n]?/"
     } else {

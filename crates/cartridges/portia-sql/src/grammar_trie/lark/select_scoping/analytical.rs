@@ -97,8 +97,9 @@ fn emit_aliased_physical_join(
     relations: &[CompiledReadRelationSpec],
     has_unique_bare_column: bool,
     integrated_join_head: bool,
-    wide_read: bool,
+    wide_wildcard: Option<&str>,
 ) -> String {
+    let wide_read = wide_wildcard.is_some();
     let mut branches = Vec::new();
     // Separate native symbols preserve each scope when both derivations are
     // live before FROM. A union of two parameters to one symbol can accept
@@ -144,7 +145,7 @@ fn emit_aliased_physical_join(
                 "aq_",
                 &format!("{scope}_sc_"),
                 &typing,
-                qualified_wildcard(wide_read),
+                wide_wildcard.unwrap_or_else(|| qualified_wildcard(false)),
                 true,
             );
         }
@@ -227,6 +228,7 @@ pub(super) fn emit_analytical_select(
     wide_read: bool,
 ) {
     let start = out.len();
+    let fused = wide_read && super::epoch_anti_replay::lexical_qualifiers(schemas, dialect);
     if wide_read {
         named::emit_wide(out, relations, schemas, dialect, partition, join_columns, has_catalog_columns);
     }
@@ -268,7 +270,7 @@ pub(super) fn emit_analytical_select(
             family,
             scalar,
             &typing,
-            qualified_wildcard(wide_read),
+            qualified_wildcard(fused),
             has_catalog_columns,
         );
     }
@@ -291,7 +293,7 @@ pub(super) fn emit_analytical_select(
             "alias_sorted_scalar: K_SELECT SELECT_MODIFIER? alias_scalar_proj_1 K_FROM table_name ( K_WHERE physical_sc_expr )? group_clause? alias_sort\n",
             "alias_sorted_agg: K_SELECT SELECT_MODIFIER? alias_agg_proj_1 K_FROM table_name ( K_WHERE physical_sc_expr )? ( group_clause | K_HAVING physical_agg_having_expr )? alias_sort\n",
         )); }
-        let alias_joins = emit_aliased_physical_join(out, partition, dialect, relations, distinct_joins, integrated_join_head, wide_read);
+        let alias_joins = emit_aliased_physical_join(out, partition, dialect, relations, distinct_joins, integrated_join_head, wide_read.then_some(qualified_wildcard(fused)));
         let group_source = if wide_read { "K_FROM aw_one_g" } else { "K_FROM anal_base_rel ( K_WHERE physical_sc_expr )? group_clause anal_base_end" };
         emit_grouped_calculation(out, "group_calc", "physical_", group_source);
         let joined = if scoped_catalog && distinct_joins {
@@ -317,7 +319,7 @@ pub(super) fn emit_analytical_select(
             ""
         };
         let _ = writeln!(out, "catalog_projection_stmt: {alias_joins} | group_calc_stmt | alias_sorted_scalar | alias_sorted_agg{joined}");
-        let scalar_item = format!(r#"( "*" | {} | physical_sc_select_value )"#, qualified_wildcard(wide_read));
+        let scalar_item = format!(r#"( "*" | {} | physical_sc_select_value )"#, qualified_wildcard(fused));
         emit_marked_projection(out, "alias_scalar_proj", &scalar_item, "alias_scalar_mark", "physical_sc_res_col");
         emit_marked_projection(out, "alias_agg_proj", "physical_agg_proj_expr", "alias_agg_mark", "physical_agg_res_col");
     }
@@ -357,7 +359,7 @@ pub(super) fn emit_analytical_select(
         "output_name: any_name | qualifier_dot column_name\n",
         "physical_order_key: output_ord_expr SORT_DIR?\n",
     ));
-    let catalog_col = if wide_read { " | AW_PROJECTED_FIELD" } else { "" };
+    let catalog_col = if fused { " | AW_PROJECTED_FIELD" } else { "" };
     let _ = writeln!(out, "anal_col: any_name | qualifier_dot any_name{catalog_col}");
     let cte_source = if wide_read { "aw_ctesingle_where_only" } else { "anal_body_rel ( K_WHERE anal_sc_expr )?" };
     let _ = writeln!(out, r#"anal_cte_scalar: K_SELECT SELECT_MODIFIER? ( anal_col | count_open ( "*" | K_DISTINCT? anal_col ) ")" | agg_open K_DISTINCT? anal_col ")" ) col_alias_opt K_FROM {cte_source}"#);
@@ -383,7 +385,7 @@ pub(super) fn emit_analytical_select(
             "anal_inner_order: K_ORDER K_BY anal_inner_key ( \",\" anal_inner_key )*\n",
             "anal_inner_key: anal_inner_value_key | anal_inner_agg_key\n",
         ));
-        let _ = writeln!(out, r#"anal_inner_item: anal_inner_value | "*" | {}"#, qualified_wildcard(wide_read));
+        let _ = writeln!(out, r#"anal_inner_item: anal_inner_value | "*" | {}"#, qualified_wildcard(fused));
         if !wide_read {
         let inner = joins::Sources { bare: true, other: Some("anal_aliased_rel | anal_derived_rel") };
         joins::Chain { first: inner, later: inner, alias: joins::RequiredAlias::Second, constraint: "( K_ON anal_inner_pred | anal_using )", cross: false, max: MAX_JOIN_HOPS }
@@ -607,7 +609,7 @@ pub(super) fn emit_analytical_select(
                 &format!("{prefix}stmt"),
                 &prefix,
                 &format!("{family}_sc_select_value col_alias_opt"),
-                &format!(r#"( "*" | {} )"#, qualified_wildcard(wide_read)),
+                &format!(r#"( "*" | {} )"#, qualified_wildcard(fused)),
                 aggregate,
                 mixed,
                 &format!("{prefix}any"),

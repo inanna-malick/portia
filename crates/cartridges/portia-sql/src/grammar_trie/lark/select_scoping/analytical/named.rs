@@ -96,8 +96,8 @@ pub(super) fn emit_wide(out: &mut String, relations: &[CompiledReadRelationSpec]
     // A qualified known field is a single lexer token on a wide catalog.
     // Match that boundary for a wildcard or a projected column of a shadow
     // CTE, whose fields may differ from those of the physical relation.
-    out.push_str(r#"AW_CATALOG_STAR: SCHEMA_TABLE_IDENT /[ \n]{0,4}\.[ \n]{0,4}\*/
-AW_PROJECTED_FIELD: SCHEMA_TABLE_IDENT /[ \n]{0,4}\.[ \n]{0,4}/ ( IDENTIFIER | QUOTED_IDENT )
+    out.push_str(r#"AW_CATALOG_STAR: SCHEMA_TABLE_IDENT /[ \n]?\.[ \n]?\*/
+AW_PROJECTED_FIELD: SCHEMA_TABLE_IDENT /[ \n]?\.[ \n]?/ ( IDENTIFIER | QUOTED_IDENT )
 "#);
     out.push_str("AW_OPEN_IMPLICIT: IMPLICIT_ALIAS & ( /[ \\n]/ OPEN_QUALIFIER_IDENT )\naw_alias: K_AS OPEN_QUALIFIER_IDENT | AW_OPEN_IMPLICIT\naw_aliased: table_name aw_alias\naw_derived_query: \"(\" ( anal_plain_stmt | anal_compound ) \")\"\naw_derived: aw_derived_query aw_alias?\naw_cte: ANAL_OPEN_CTE aw_alias?\n");
     emit_post_expressions(out, relations, schemas, dialect, partition, unique, has_catalog_columns);
@@ -412,13 +412,15 @@ fn emit_compact_hops(out: &mut String, relations: &[CompiledReadRelationSpec]) {
     let all = "le(_, 0xffffffffffffffff)";
     let mut first = Vec::new();
     let mut next = Vec::new();
-    let mut declared = Vec::new();
+    let mut explicit = Vec::new();
+    let mut implicit = Vec::new();
     let mut actual = Vec::new();
     for (i, rel) in relations.iter().enumerate() {
         let consumed = format!("{} aw_after::set_bit({i})", rel.tbl_term_name);
         first.push(format!("( {consumed} ) %if {all}"));
         next.push(format!("( {consumed} ) %if bit_clear({i})"));
-        declared.push(format!("( wide_alias_decl_{i} aw_after_alias::set_bit({i}) ) %if {all}"));
+        explicit.push(format!("( {} aw_after_alias::set_bit({i}) ) %if {all}", rel.tbl_term_name));
+        implicit.push(format!("( WIDE_IMPLICIT_ALIAS_{i} aw_after_alias::set_bit({i}) ) %if {all}"));
         if 2 * relations.len() <= HOPS_BIT as usize {
             // Physical occurrence and visible spelling differ after AS. The
             // distinct-source branch uses both masks when they fit, so a
@@ -428,8 +430,10 @@ fn emit_compact_hops(out: &mut String, relations: &[CompiledReadRelationSpec]) {
             actual.push(format!("( {} aw_after::bit_or({both:#x}) ) %if and(bit_clear({i}), bit_clear({visited})) | ( {} aw_distinct_alias::set_bit({visited}) ) %if bit_clear({visited})", rel.tbl_term_name, rel.tbl_term_name));
         }
     }
-    let _ = writeln!(out, "aw_first_bare::_: {}\naw_next_bare::_: {}\naw_declare::_: {}",
-        first.join(" | "), next.join(" | "), declared.join(" | "));
+    let _ = writeln!(out, "aw_first_bare::_: {}\naw_next_bare::_: {}", first.join(" | "), next.join(" | "));
+    // AS has the same spelling for every declaration. Consume it before
+    // predicting a catalog name to keep that whole set out of the source row.
+    let _ = writeln!(out, "aw_declare::_: ( K_AS aw_explicit::_ | aw_implicit::_ ) %if {all}\naw_explicit::_: {}\naw_implicit::_: {}", explicit.join(" | "), implicit.join(" | "));
     for (name, body) in [
         ("alias", "aw_aliased aw_after_alias::_ | table_name aw_declare::_"),
         ("cte", "aw_cte aw_after_alias::_ | ANAL_OPEN_CTE aw_declare::_"),
