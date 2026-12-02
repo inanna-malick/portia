@@ -305,7 +305,7 @@ impl Chain<'_> {
                 };
                 if relations.len() <= u64::BITS as usize {
                     let scoped = ending
-                        .and_then(|_| successor.as_deref())
+                        .and(successor.as_deref())
                         .map(|next| after_source(out, &body, tail, next.trim()));
                     for (index, rel) in relations
                         .iter()
