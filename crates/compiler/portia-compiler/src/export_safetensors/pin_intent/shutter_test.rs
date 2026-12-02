@@ -87,7 +87,8 @@ pub(in crate::export_safetensors) fn physical(
         dir,
         &on,
         LayerIndex::new(1),
-        96..160, None,
+        96..160,
+        None,
     )
     .unwrap();
     assert!(verify_phase_carrier(
@@ -96,12 +97,28 @@ pub(in crate::export_safetensors) fn physical(
         dir,
         &on,
         LayerIndex::new(1),
-        97..161, None,
+        97..161,
+        None,
     )
     .is_err());
-    let altered = RailConsumerWitness { guard: scoped_guard, ..on.clone() };
-    assert!(super::transport::receiver_rail_capture_layer(dir, &altered).unwrap_err().to_string().contains("scope differs"));
-    let err = verify_phase_carrier(&source, &preview, dir, &altered, LayerIndex::new(1), 96..160, None).unwrap_err();
+    let altered = RailConsumerWitness {
+        guard: scoped_guard,
+        ..on.clone()
+    };
+    assert!(super::transport::receiver_rail_capture_layer(dir, &altered)
+        .unwrap_err()
+        .to_string()
+        .contains("scope differs"));
+    let err = verify_phase_carrier(
+        &source,
+        &preview,
+        dir,
+        &altered,
+        LayerIndex::new(1),
+        96..160,
+        None,
+    )
+    .unwrap_err();
     assert!(err.to_string().contains("different native register"));
     let load = |w: &RailConsumerWitness| {
         let bytes = std::fs::read(dir.join(&w.capture_file)).unwrap();
@@ -283,7 +300,13 @@ pub(in crate::export_safetensors) fn physical(
         task["bank_payloads_sha256"] = json!(m.physical_executable_sha256().unwrap());
         task["installed_substrate_sha256"] =
             json!(InstalledSubstrate::read(&task_host).unwrap().sha256);
-        task["turn_anchors"] = json!([{"slot":id,"body":"status","terminal_bodies":{"Abstain":"unavailable","Result":"RETURN empty\nSummary: unavailable"}}]);
+        task["turn_anchors"] = json!([{
+            "slot":id, "body":"status",
+            "terminal_sampled_tokens":{
+                "Abstain":[58,65,67,60,54,71,72],
+                "Result":[58,65,68,61,54,62,60,54,63]
+            }
+        }]);
         for c in task["cases"].as_array_mut().unwrap() {
             for key in ["prime_open", "prime_clear"] {
                 let spans = c[key].as_array_mut().unwrap();
@@ -313,14 +336,55 @@ pub(in crate::export_safetensors) fn physical(
         let sum = format!("{:x}", sha2::Sha256::digest(&data));
         std::fs::write(&path, data).unwrap();
         shutter_probe::replay_with_stock(&task_host, m, &task_routes, &path, &sum, |args| {
+            let timeline: serde_json::Value =
+                serde_json::from_reader(std::fs::File::open(args[3])?)?;
+            let terminals = &timeline["turn_anchors"][0]["terminals"];
+            let abstain = terminals["Abstain"].as_array().unwrap();
+            assert_eq!(
+                abstain[abstain.len() - 2],
+                json!({"bank":terminal, "tokens":[54,69,54,60,54,71]})
+            );
+            assert_eq!(
+                abstain.last().unwrap(),
+                &json!({"bank":"Base","tokens":[72,57,54]})
+            );
+            let result_spans = terminals["Result"].as_array().unwrap();
+            assert_eq!(
+                result_spans[result_spans.len() - 2],
+                json!({"bank":result, "tokens":[68,70,54,61,54,62,60,54]})
+            );
+            assert_eq!(
+                result_spans.last().unwrap(),
+                &json!({"bank":"Base","tokens":[63,57,54]})
+            );
             stock.action("replay_shutter", &args);
             Ok(())
         })
     };
     let proof = run_task("registered-anchors", &anchored).unwrap();
     let a = &proof.turn_anchors[&id];
-    eprintln!("stock task anchor signed state/read {:.7}/{:.7}, tool/sibling drift {:.8}/{:.8}, muted logits {:.8}",
-        a.signed_state_floor.get(),a.signed_read_floor.get(),a.retained_state_drift.get(),a.sibling_max_abs.get(),a.muted_logits_max_abs.get());
+    for (cursor, bounds) in [("first", &a.first_token), ("end", &a.endpoint)] {
+        eprintln!("stock task anchor {cursor} signed state/read {:.7}/{:.7}, tool/sibling drift {:.8}/{:.8}, muted logits {:.8}",
+            bounds.signed_state_floor.get(),bounds.signed_read_floor.get(),bounds.retained_state_drift.get(),bounds.sibling_max_abs.get(),bounds.muted_logits_max_abs.get());
+    }
+    let mut late = proof.clone();
+    late.turn_anchors
+        .get_mut(&id)
+        .unwrap()
+        .first_token
+        .signed_state_floor = 0f32.try_into().unwrap();
+    let config: serde_json::Value =
+        serde_json::from_reader(std::fs::File::open(task_host.join("config.json")).unwrap())
+            .unwrap();
+    let host = serde_json::from_value(config["portia_recurrent_host"].clone()).unwrap();
+    assert!(late
+        .validate(
+            &host,
+            &task_routes,
+            &proof.installed_substrate_sha256,
+            &proof.bank_payloads_sha256
+        )
+        .is_err());
     let mut stale = anchored.clone();
     stale
         .banks
