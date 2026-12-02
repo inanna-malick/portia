@@ -11,6 +11,7 @@ import re
 import torch
 
 from portia_schemas.nursery_report import recorded_sql_socket_envelopes
+from worker_common.utf8_stream import IncrementalUtf8Decoder
 
 from mech_interp.branch_tree_xray.span_forward import _mount_bank_grad_safe
 
@@ -48,6 +49,7 @@ class ReplaySpan:
     marker: int | None
     byte_edges: tuple[int, ...]
     resolved_bank: str | None = None
+    thinking_budget_forced: bool = False
 
     def token_at_byte(self, offset):
         _index(offset, self.byte_edges[-1], 'byte offset in recorded span')
@@ -131,13 +133,24 @@ def _decode_spans(raw_spans, tokenizer):
         if not ids or any(type(i) is not int or i < 0 or i >= len(tokenizer) for i in ids):
             raise ValueError(f'span {index} has missing or invalid worker token IDs')
         parts = [piece(i) for i in ids]
-        if any(not b for b in parts) or b''.join(parts) != text.encode() or tokenizer.decode(
+        role = _span_role(raw)
+        forced = raw.get('thinking_budget_forced', False)
+        native_close = role == 'think' and ids[-1] == added.get('</think>')
+        if type(forced) is not bool or forced and (not native_close or raw['requested_bank'] != 'ThinkingStance'):
+            raise ValueError(f'span {index} invalid forced Post thinking close')
+        if any(not b for b in parts):
+            raise ValueError(f'span {index} has empty checkpoint token bytes')
+        if native_close:
+            decoder = IncrementalUtf8Decoder()
+            parts = [decoder.decode(b).encode() for b in parts[:-1]] + [b'</think>']
+            if b''.join(parts) != text.encode():
+                raise ValueError(f'span {index} thinking BPE display differs from the worker')
+        elif b''.join(parts) != text.encode() or tokenizer.decode(
                 list(ids), skip_special_tokens=False, clean_up_tokenization_spaces=False) != text:
             raise ValueError(f'span {index} checkpoint token bytes differ from recorded worker text')
         edges = [0]
         for b in parts:
             edges.append(edges[-1] + len(b))
-        role = _span_role(raw)
         if not raw.get('requested_bank') or not raw.get('resolved_bank') or not raw.get('pen'):
             raise ValueError(f'span {index} lacks worker bank or pen provenance')
         if role == 'socket':
@@ -158,7 +171,7 @@ def _decode_spans(raw_spans, tokenizer):
                     raise ValueError(f'span {index}: invalid typed access transition')
             elif text.startswith(prefix):
                 raise ValueError(f'span {index}: access notice lacks its typed transition')
-        span = ReplaySpan(index, raw['requested_bank'], role, text, 0, len(ids), None, tuple(edges), raw['resolved_bank'])
+        span = ReplaySpan(index, raw['requested_bank'], role, text, 0, len(ids), None, tuple(edges), raw['resolved_bank'], forced)
         marker = None
         if role == 'orient':
             colon = text.encode().rindex(b'[MODE:') + len(b'[MODE:') - 1
@@ -257,6 +270,8 @@ def _verify_thought(tape, span, thought, version):
     if type(forced) is not bool or forced != (emission is None):
         raise ValueError(f'{tape.fixture}: post-think provenance contradicts teacher-forced status')
     if emission is None:
+        if span.thinking_budget_forced:
+            raise ValueError(f'{tape.fixture}: budget-forced Post thinking has no sampled emission')
         return
     text = emission['text']
     # Thinking generation begins after the harness prefill. A separately consumed stop or
@@ -267,12 +282,17 @@ def _verify_thought(tape, span, thought, version):
     lo_byte = len(opener.encode())
     hi_byte = lo_byte + len(text.encode())
     try:
-        lo, hi = span.byte_edges.index(lo_byte), span.byte_edges.index(hi_byte)
+        lo = span.byte_edges.index(lo_byte)
     except ValueError as exc:
         raise ValueError(f'{tape.fixture}: model emission crosses the thinking prefill boundary') from exc
+    # Multiple model-owned BPEs can share a display edge when UTF-8 is incomplete.
+    hi = lo + len(emission['token_ids'])
     claimed = emission.get('span_tokens') if version >= 2 else emission.get('span_tokens', [lo, hi])
-    if claimed != [lo, hi] or tuple(emission['token_ids']) != ids[lo:hi]:
+    if (claimed != [lo, hi] or hi >= len(span.byte_edges) or span.byte_edges[hi] != hi_byte
+            or tuple(emission['token_ids']) != ids[lo:hi]):
         raise ValueError(f'{tape.fixture}: model-owned post-think BPE slice disagrees with worker span')
+    if span.thinking_budget_forced and (hi != len(ids) - 1 or emission.get('stop_reason') != {'kind': 'length_cap_censored'}):
+        raise ValueError(f'{tape.fixture}: budget-forced Post closer disagrees with the measured emission')
 
 
 def _verify_native_chronology(raw, decoded, paths, decisions):
@@ -283,7 +303,7 @@ def _verify_native_chronology(raw, decoded, paths, decisions):
         kind, = source['kind']
         fields = {k: v for k, v in source['kind'][kind].items() if k != 'turn_index'}
         identity = (kind, json.dumps(fields, sort_keys=True, separators=(',', ':')),
-                    span.bank, source['resolved_bank'], source['pen'], span.text, tokens)
+                    span.bank, source['resolved_bank'], source['pen'], span.text, tokens, span.thinking_budget_forced)
         identities.append(intern.setdefault(identity, len(intern)))
 
     has_socket = raw.get('requires_environment_socket', False) or any(span.role == 'socket' for span, _ in decoded)

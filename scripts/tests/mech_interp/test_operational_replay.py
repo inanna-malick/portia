@@ -134,6 +134,34 @@ def observation_capture(post):
 
 
 class OperationalReplayTests(unittest.TestCase):
+    def test_budget_forced_thought_owns_the_last_incomplete_utf8_bpe(self):
+        class PostTokenizer(ByteTokenizer):
+            special = {**ByteTokenizer.special, '</think>': 259}
+
+            def __len__(self):
+                return 260
+
+        meta = native_capture(True)
+        opener = '<|im_start|>assistant\n<think>\n'
+        ids = [*opener.encode(), 0xC3, 259]
+        text = opener + '</think>'
+        span = meta['operational_tape']['spans'][1]
+        span.update(text=text, token_ids=ids, requested_bank='ThinkingStance', thinking_budget_forced=True)
+        dec = meta['oracle_decisions'][0]
+        dec['generated_plan_line'] = ''
+        thought = dec['post_think']
+        thought.update(token_ids=ids, text=text)
+        emission = thought['model_emission']
+        emission.update(text='', token_ids=[0xC3], span_tokens=[len(opener), len(opener) + 1],
+                        stop_reason={'kind': 'length_cap_censored'})
+        tape, = load_operational_tapes(meta, PostTokenizer())
+        measured = tape.spans[tape.history_size]
+        self.assertTrue(measured.thinking_budget_forced)
+        self.assertEqual(tape.ids[measured.stop - 2:measured.stop], (0xC3, 259))
+        emission.update(token_ids=[], span_tokens=[len(opener), len(opener)])
+        with self.assertRaisesRegex(ValueError, 'forced Post closer'):
+            load_operational_tapes(meta, PostTokenizer())
+
     def test_exact_bpe_and_distinct_english_ledge_scopes(self):
         for post in (False, True):
             with self.subTest(post=post):
