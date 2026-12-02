@@ -285,7 +285,7 @@ class WorkerTest(unittest.TestCase):
         stage = dict(
             key="native.7",
             layer=7,
-            kernel=dict(kind="semantic_dark_control", ridge=0.0001, margin=1.25),
+            kernel=dict(kind="semantic_dark_control", ridge=0.0001, margin=5.0),
             inputs=dict(activations="act", targets="signs", twin_ids="ids", frame="frame"),
             outputs=dict(controls="port.readers"),
             selectors=selectors([0, 2], [1, 3], gp=[4, 6], gn=[5, 7]),
@@ -299,7 +299,8 @@ class WorkerTest(unittest.TestCase):
         for fold in ("fit", "guard"):
             self.assertGreaterEqual(metrics["native.7"][fold + "_read_signed_min_bf16"], 1.0)
             self.assertGreaterEqual(metrics["native.7"][fold + "_write_signed_min_bf16"], 1.0)
-            self.assertGreater(metrics["native.7"][fold + "_rail_min_bf16"], 0.0)
+            self.assertAlmostEqual(metrics["native.7"][fold + "_rail_min_bf16"], 1., places=2)
+            self.assertAlmostEqual(metrics["native.7"][fold + "_write_signed_min_bf16"], 5., places=1)
             self.assertLess(metrics["native.7"][fold + "_latch_max_abs_error_bf16"], 0.01)
         extra["ids"][4:6] = 0
         self.write(data, extra)

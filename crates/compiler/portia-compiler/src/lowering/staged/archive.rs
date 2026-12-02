@@ -22,6 +22,9 @@ use std::path::{Component, Path};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StageEvidenceArchive {
+    /// Explicit Rapid diagnostic request, independently replayed against the original allocation.
+    #[serde(default, skip_serializing_if = "crate::cartridge_compile::gpu_fit::FitSelection::is_empty")]
+    pub selection: crate::cartridge_compile::gpu_fit::FitSelection,
     /// Original online fit order. Each batch binds the exact fitted executable before the next capture.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fit_batches: Vec<FrozenFitBatch>,
@@ -55,6 +58,9 @@ pub struct ArchivedStage {
 pub struct ArchivedStagePass {
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
     pub observed_margins:BTreeMap<usize,super::online::margin::NativeContrast>,
+    /// Receiver ordinal whose physical rows supplied this leaf's next-token margins.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub margin_receivers: BTreeMap<usize, usize>,
     /// Joint key/query measurements made under this exact physical ancestor projection.
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
     pub relational: BTreeMap<String,super::online::relational::RelationalObservation>,
@@ -70,6 +76,8 @@ pub struct ArchivedStagePass {
 #[serde(deny_unknown_fields)]
 pub struct ArchivedReceiverRows {
     pub tensor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site: Option<(portia_core::LayerIndex, super::online::StageForwardHook)>,
     pub history_indices: Vec<usize>,
     /// Required for the on-cursor matrix of a bipolar axis. A unipolar locus is positive by construction.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -113,7 +121,7 @@ impl ArchivedStagePass {
         let mut added = Vec::new();
         let mut views = BTreeMap::new();
         let mut inputs = Vec::new();
-        for (index, key) in order.into_iter().enumerate() {
+        for (index, key) in order.iter().copied().enumerate() {
             let rows = origins
                 .get(&key)
                 .ok_or_else(|| invalid("missing receiver history for capture"))?;
@@ -140,6 +148,7 @@ impl ArchivedStagePass {
             };
             inputs.push(ArchivedReceiverRows {
                 tensor,
+                site: Some(key.forward_site()),
                 history_indices,
                 polarities,
                 headwind: match key {
@@ -155,7 +164,9 @@ impl ArchivedStagePass {
             views.insert(name.clone(), SidecarRows::Single(row));
         }
         let mut observed_margins=BTreeMap::new();
+        let mut margin_receivers = BTreeMap::new();
         for (&i,trace) in &registry.observed_margins {
+            margin_receivers.insert(i, super::online::margin::pivot_receiver(&order, allocation, i)?);
             observed_margins.insert(i,trace.contrast.clone());
             views.insert(super::online::margin::NativeMarginTrace::tensor_name(i),SidecarRows::Single(&trace.logits));
         }
@@ -181,6 +192,7 @@ impl ArchivedStagePass {
         histories.extend(added.into_iter().cloned());
         Ok(Self {
             observed_margins,
+            margin_receivers,
             relational: Default::default(),
             executable_sha256: replay.executable_sha256.clone(),
             sidecar: SidecarBindingReceipt {
@@ -238,12 +250,22 @@ impl ArchivedStagePass {
                 "stage sidecar does not exactly cover receiver matrices",
             ));
         }
+        for (&leaf, &receiver) in &self.margin_receivers {
+            if !self.observed_margins.contains_key(&leaf)
+                || receiver != super::online::margin::pivot_receiver(&order, allocation, leaf)?
+            {
+                return Err(invalid("archived margin receiver differs from its allocated pivot"));
+            }
+        }
         let mut matrices = BTreeMap::new();
         let mut polarity = BTreeMap::new();
         let mut headwind = BTreeMap::new();
         let mut pins = Vec::new();
         let mut histories = Vec::new();
         for (key, entry) in order.into_iter().zip(&self.inputs) {
+            if entry.site.is_some_and(|site| site != key.forward_site()) {
+                return Err(invalid("archived receiver hook differs from its allocated site"));
+            }
             let values = tensors.remove(&entry.tensor).ok_or_else(|| {
                 invalid(format!("absent or duplicate stage tensor {}", entry.tensor))
             })?;
@@ -795,5 +817,164 @@ impl StageEvidenceArchive {
                 )
             },
         )
+    }
+}
+
+/// An immutable file inventory for the original forward transactions and the calibrated archive.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DetachedStageEvidence {
+    version: String,
+    capture_sha256: String,
+    installed_substrate_sha256: String,
+    mode: crate::wire::fitting::CompilationMode,
+    fit_knobs: crate::cartridge_compile::gpu_fit::FitKnobs,
+    stage_indices: Vec<usize>,
+    archive: StageEvidenceArchive,
+    files: BTreeMap<std::path::PathBuf, String>,
+}
+
+pub(super) fn detached_file(root: &Path, relative: &Path) -> anyhow::Result<std::path::PathBuf> {
+    anyhow::ensure!(!relative.as_os_str().is_empty()
+        && relative.components().all(|c| matches!(c, Component::Normal(_))), "invalid detached evidence path");
+    let member = root.join(relative).canonicalize()?;
+    anyhow::ensure!(member.starts_with(root) && member.is_file(), "detached evidence escapes its root");
+    Ok(member)
+}
+
+fn file_sha(path: &Path) -> anyhow::Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    std::io::copy(&mut std::fs::File::open(path)?, &mut hash)?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+impl DetachedStageEvidence {
+    fn members(
+        &self, root: &Path, substrate: &super::online::SubstrateMount,
+    ) -> anyhow::Result<(BTreeMap<std::path::PathBuf, String>, Vec<std::path::PathBuf>)> {
+        use anyhow::{ensure, Context};
+        let archive = &self.archive;
+        ensure!(self.version == "portia-stage-evidence-v1" && is_valid_sha256_hex(&self.capture_sha256)
+            && self.installed_substrate_sha256 == substrate.sha256()
+            && is_valid_sha256_hex(&archive.checkpoint_config_sha256)
+            && !archive.stages.is_empty() && self.stage_indices.len() == archive.stages.len()
+            && self.stage_indices.windows(2).all(|w| w[0] < w[1])
+            && !archive.fit_batches.is_empty()
+            && archive.frozen_executable_sha256.as_deref().is_some_and(is_valid_sha256_hex),
+            "detached stage archive has a different installed substrate or lacks the frozen traversal");
+        let mut files = BTreeMap::new();
+        let mut forwards = Vec::new();
+        for (&index, stage) in self.stage_indices.iter().zip(&archive.stages) {
+            for (pass, label, arm) in [
+                (super::StagePass::Predecessors, "predecessors", Some(&stage.predecessor)),
+                (super::StagePass::Deployed, "deployed", stage.deployed.as_ref()),
+            ] {
+                let Some(arm) = arm else { continue };
+                let path = Path::new(&arm.sidecar.sidecar_rel_path);
+                let actual = file_sha(&detached_file(root, path)?)?;
+                ensure!(actual == arm.sidecar.raw_safetensors_sha256, "calibrated receiver sidecar changed");
+                files.insert(path.to_owned(), actual);
+                let mut passes = vec![(std::path::PathBuf::from(format!("stage-{index}-{label}")),
+                    arm.executable_sha256.as_deref(), None)];
+                for joint in arm.relational.values() {
+                    let dir = Path::new(&joint.sidecar.sidecar_rel_path).parent().context("missing joint directory")?;
+                    ensure!(dir.components().count() == 1 && dir.to_str().is_some_and(|s| s.starts_with(&format!("joint-{index}-"))),
+                        "joint certificate has a different stage directory");
+                    passes.push((dir.into(), joint.executable_sha256.as_deref(), Some(joint)));
+                }
+                for (relative, executable, joint) in passes {
+                    let dir = root.join(&relative).canonicalize()?;
+                    ensure!(dir.starts_with(root) && dir.is_dir() && !forwards.contains(&dir),
+                        "duplicate or external detached stage directory");
+                    let ordinary = joint.is_none().then_some(arm);
+                    let names = super::online::relational::archived_forward_files(
+                        &dir, archive, index, pass, executable, substrate, joint, ordinary)?;
+                    for name in names {
+                        let member = relative.join(name);
+                        files.insert(member.clone(), file_sha(&detached_file(root, &member)?)?);
+                    }
+                    forwards.push(dir);
+                }
+            }
+        }
+        Ok((files, forwards))
+    }
+
+    fn read(file: &Path, substrate: &super::online::SubstrateMount) -> anyhow::Result<(Self, Vec<super::online::observations::ArchivedObservation>)> {
+        use anyhow::{ensure, Context};
+        use sha2::{Digest, Sha256};
+        let file = file.canonicalize()?;
+        let bytes = std::fs::read(&file)?;
+        let filename = format!("{:x}.stage-evidence.json", Sha256::digest(&bytes));
+        ensure!(file.file_name().and_then(|n| n.to_str()) == Some(filename.as_str()), "detached package digest mismatch");
+        let receipt: Self = serde_json::from_slice(&bytes)?;
+        let directory = file.parent().context("archive needs a parent")?;
+        let (files, forwards) = receipt.members(directory, substrate)?;
+        ensure!(files == receipt.files, "detached stage evidence inventory differs from its digests");
+        let mut imports = Vec::new();
+        for path in forwards {
+            let relative = path.strip_prefix(directory)?.join("observation.json");
+            if let Some(sha) = receipt.files.get(&relative) {
+                imports.push(super::online::observations::ArchivedObservation::new(path, sha.clone()));
+            }
+        }
+        Ok((receipt, imports))
+    }
+}
+
+impl StageEvidenceArchive {
+    /// Package the installed substrate binding, matrices, and original bytes of every measured forward.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_detached(
+        &self, source: &Path, destination: &Path, stages: &[CaptureStageSpec],
+        substrate: &super::online::SubstrateMount, capture: &Path, mode: crate::wire::fitting::CompilationMode,
+        fit_knobs: &crate::cartridge_compile::gpu_fit::FitKnobs,
+    ) -> anyhow::Result<std::path::PathBuf> {
+        use anyhow::{ensure, Context};
+        use sha2::{Digest, Sha256};
+        let source = source.canonicalize()?;
+        ensure!(!destination.try_exists()?, "detached archive destination already exists");
+        let stage_indices = self.stages.iter().map(|arm| {
+            stages.iter().find(|s| s.receiver_groups == arm.receiver_groups)
+                .map(|s| s.stage_index).context("unregistered detached stage")
+        }).collect::<anyhow::Result<_>>()?;
+        let mut receipt = DetachedStageEvidence {
+            version: "portia-stage-evidence-v1".into(), capture_sha256: file_sha(capture)?,
+            installed_substrate_sha256: substrate.sha256().into(), mode, fit_knobs: fit_knobs.clone(),
+            stage_indices, archive: self.clone(), files: BTreeMap::new(),
+        };
+        let (files, _) = receipt.members(&source, substrate)?;
+        let staging = tempfile::tempdir_in(destination.parent().context("archive needs a parent")?)?;
+        for (member, sha) in &files {
+            let target = staging.path().join(member);
+            std::fs::create_dir_all(target.parent().context("member needs a parent")?)?;
+            std::fs::copy(detached_file(&source, member)?, &target)?;
+            ensure!(&file_sha(&target)? == sha, "stage file changed while packaging");
+        }
+        receipt.files = files;
+        let bytes = serde_json::to_vec_pretty(&receipt)?;
+        let filename = format!("{:x}.stage-evidence.json", Sha256::digest(&bytes));
+        std::fs::write(staging.path().join(&filename), bytes)?;
+        std::fs::rename(staging.path(), destination)?;
+        Ok(destination.join(filename))
+    }
+
+    /// Reopen the package at its current location and verify its complete inventory before import.
+    pub fn open_detached(
+        file: &Path, substrate: &super::online::SubstrateMount,
+    ) -> anyhow::Result<(Self, Vec<super::online::observations::ArchivedObservation>)> {
+        let (receipt, forwards) = DetachedStageEvidence::read(file, substrate)?;
+        Ok((receipt.archive, forwards))
+    }
+
+    pub fn open_frozen(
+        file: &Path, substrate: &super::online::SubstrateMount,
+        capture: &Path, mode: crate::wire::fitting::CompilationMode,
+    ) -> anyhow::Result<(Self, crate::cartridge_compile::gpu_fit::FitKnobs)> {
+        let (receipt, _) = DetachedStageEvidence::read(file, substrate)?;
+        anyhow::ensure!(receipt.capture_sha256 == file_sha(capture)? && receipt.mode == mode,
+            "frozen stage reproduction requires the original capture and compilation mode");
+        Ok((receipt.archive, receipt.fit_knobs))
     }
 }

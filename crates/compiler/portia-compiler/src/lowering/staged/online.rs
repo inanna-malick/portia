@@ -4,6 +4,8 @@
 pub mod relational;
 #[path = "online/margin.rs"]
 pub mod margin;
+#[path = "online/observations.rs"]
+pub mod observations;
 #[path = "online/mount.rs"]
 mod mount;
 pub use mount::{ObservedMount, StageMount, StagePlacement, SubstrateMount};
@@ -105,7 +107,7 @@ impl super::replay::ReceiverCursor {
 }
 
 impl ReceiverInput {
-    fn forward_site(self) -> (LayerIndex, StageForwardHook) {
+    pub(super) fn forward_site(self) -> (LayerIndex, StageForwardHook) {
         use StageForwardHook as H;
         match self {
             Self::On(_, l) | Self::Off(_, l) | Self::HeadwindGuard(_, l, _) => {
@@ -429,9 +431,16 @@ impl StageForwardRequest<'_> {
     /// Validate receipt identity, actual mounted phases, ordered cursors, tensor names and shapes.
     pub fn verify_observation(&self,response:&StageForwardResponse,request_sha256:&str,directory:&std::path::Path)
         -> Result<(crate::ir::SidecarBindingReceipt,crate::ir::lowered_plan::SidecarRowMatrices),V2CompilerError> {
+        let substrate = self.installed_substrate_sha256.sha256();
+        let mount_matches = if directory.join("observation.json").try_exists().map_err(|e| bad(e.to_string()))? {
+            observations::observed_mount_matches(directory, &serde_json::to_vec(self).map_err(|e| bad(e.to_string()))?,
+                &self.mount, substrate, response).map_err(|e| bad(e.to_string()))?
+        } else {
+            self.mount.observed(substrate, &response.mount)
+        };
         if response.schema_version != "portia-stage-forward-result-v2"
             || response.request_sha256 != request_sha256
-            || !self.mount.observed(self.installed_substrate_sha256.sha256(), &response.mount)
+            || !mount_matches
             || response.histories.len() != self.histories.len()
             || !self
                 .histories
@@ -487,7 +496,7 @@ impl StageForwardRequest<'_> {
         use super::{ArchivedReceiverRows, ArchivedStagePass};
         use crate::solvers::swiglu::polarity::CursorPolarity;
         let stage = stages
-            .get(self.stage_index)
+            .iter().find(|stage| stage.stage_index == self.stage_index)
             .ok_or_else(|| bad("unknown stage forward receiver"))?;
         let (sidecar,tensors)=self.verify_observation(&response,request_sha256,directory)?;
         let installed_banks=super::replay::installed_banks(self.mount.manifest());
@@ -495,6 +504,9 @@ impl StageForwardRequest<'_> {
         if self.inputs.len() != canonical.len() {
             return Err(bad("stage request omits a receiver"));
         }
+        let margin_receivers = self.logit_contrasts.iter().map(|m| {
+            Ok((m.leaf, margin::pivot_receiver(&canonical, allocation, m.leaf)?))
+        }).collect::<Result<_, V2CompilerError>>()?;
         let inputs = self
             .inputs
             .iter()
@@ -514,6 +526,7 @@ impl StageForwardRequest<'_> {
                 };
                 ArchivedReceiverRows {
                     tensor: op.tensor.clone(),
+                    site: Some((op.layer, op.hook)),
                     history_indices: op.history_indices.clone(),
                     polarities,
                     headwind: None,
@@ -522,6 +535,7 @@ impl StageForwardRequest<'_> {
             .collect();
         let arm = ArchivedStagePass {
             observed_margins:self.logit_contrasts.iter().map(|p|(p.leaf,p.contrast.clone())).collect(),
+            margin_receivers,
             relational: Default::default(),
             executable_sha256: self.mount.executable_sha256().map(str::to_owned),
             sidecar,
@@ -554,6 +568,7 @@ impl super::StageReplay {
 
 /// Resolved layout before the first live tensor pass. No unmeasured coefficients enter this step.
 pub struct OnlineLayout {
+    pub topology: crate::ir::PlanTopologyWitness,
     pub circuit: crate::ir::Circuit,
     pub allocation: RegisterAllocationPlan,
     pub evidence: FitEvidence,
@@ -566,6 +581,17 @@ pub struct OnlineLayout {
     pub base_intermediate_size: usize,
 }
 impl OnlineLayout {
+    pub fn with_fit_knobs(mut self, knobs: &crate::cartridge_compile::gpu_fit::FitKnobs) -> Result<Self, V2CompilerError> {
+        if let Some(fit) = knobs.apply(&self.circuit, &self.allocation, self.widened_slots, &self.program, &self.evidence)
+            .map_err(|e| bad(e.to_string()))? {
+            self.circuit = fit.circuit;
+            self.allocation = fit.allocation;
+            self.evidence = fit.evidence;
+            self.program = fit.program;
+        }
+        Ok(self)
+    }
+
     pub fn for_plan<D: crate::ir::lowered_plan::PlanDomain + Serialize>(
         plan: &crate::ir::LoweredCircuitPlan<D>,
         evidence: &FitEvidence,
@@ -598,6 +624,7 @@ impl OnlineLayout {
             revision: revision.into(),
         };
         Ok(Some(Self {
+            topology: topo.clone(),
             circuit: circuit.into_owned(),
             allocation,
             evidence: evidence.clone(),

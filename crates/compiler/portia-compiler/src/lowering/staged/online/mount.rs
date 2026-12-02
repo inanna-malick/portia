@@ -52,7 +52,7 @@ impl Serialize for SubstrateMount {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "Vec<usize>")]
 pub struct NonEmptyStageGroups(BTreeSet<usize>);
 
@@ -196,55 +196,45 @@ impl<M: Borrow<WireCartridgeManifestJson>> StageMount<M> {
             Self::Overlay(o) => o.groups.0 == *groups,
         }
     }
+    pub(super) fn verify_realization(&self) -> Result<(), V2CompilerError> {
+        let Self::Overlay(o) = self else {return Ok(());};
+        if matches!(&o.realization, OverlayRealization::InstalledNative { path, .. } if !path.is_absolute())
+            || o.manifest.borrow().pin_intents.is_empty() != matches!(o.realization, OverlayRealization::Runtime {})
+        {
+            return Err(bad("physical stage executable or realization differs from its allocated projection"));
+        }
+        Ok(())
+    }
     pub(super) fn verify_projection(
         &self,
         allocation: &RegisterAllocationPlan,
     ) -> Result<(), V2CompilerError> {
-        let Self::Overlay(o) = self else {
-            return Ok(());
-        };
-        let manifest = o.manifest.borrow();
-        if allocated_digest(manifest, &o.groups, allocation)? != o.executable_sha256
-            || matches!(&o.realization, OverlayRealization::InstalledNative { path, .. } if !path.is_absolute())
-            || manifest.pin_intents.is_empty()
-                != matches!(o.realization, OverlayRealization::Runtime {})
-        {
-            return Err(bad(
-                "physical stage executable or realization differs from its allocated projection",
-            ));
+        self.verify_realization()?;
+        if let Self::Overlay(o)=self {
+            if allocated_digest(o.manifest.borrow(), &o.groups, allocation)? != o.executable_sha256 {
+                return Err(bad("physical stage executable or realization differs from its allocated projection"));
+            }
         }
         Ok(())
     }
-    pub(super) fn observed(&self, substrate: &str, actual: &ObservedMount) -> bool {
-        match (self, actual) {
-            (
-                Self::Substrate {},
-                ObservedMount::Substrate {
-                    installed_substrate_sha256,
+    pub(super) fn identity(&self, substrate: &StageSha256) -> ObservedMount {
+        match self {
+            Self::Substrate {} => ObservedMount::Substrate { installed_substrate_sha256: substrate.clone() },
+            Self::Overlay(o) => ObservedMount::Overlay {
+                groups: o.groups.clone(),
+                executable_sha256: o.executable_sha256.clone(),
+                installed_substrate_sha256: match &o.realization {
+                    OverlayRealization::Runtime {} => substrate.clone(),
+                    OverlayRealization::InstalledNative { installed_substrate_sha256, .. } => installed_substrate_sha256.clone(),
                 },
-            ) => substrate == installed_substrate_sha256.as_str(),
-            (
-                Self::Overlay(o),
-                ObservedMount::Overlay {
-                    groups,
-                    executable_sha256,
-                    installed_substrate_sha256,
-                },
-            ) => {
-                let installed = match &o.realization {
-                    OverlayRealization::Runtime {} => substrate,
-                    OverlayRealization::InstalledNative {
-                        installed_substrate_sha256,
-                        ..
-                    } => installed_substrate_sha256.as_str(),
-                };
-                &o.groups == groups
-                    && &o.executable_sha256 == executable_sha256
-                    && installed == installed_substrate_sha256.as_str()
             }
-            _ => false,
         }
     }
+
+    pub(super) fn observed(&self, substrate: &str, actual: &ObservedMount) -> bool {
+        StageSha256::try_from(substrate.to_owned()).is_ok_and(|source| self.identity(&source) == *actual)
+    }
+
 }
 
 // Reproject even archived requests. Only the coefficients at the requested global groups
@@ -265,7 +255,7 @@ fn allocated_digest(
     digest.try_into()
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ObservedMount {
     Substrate {
@@ -276,6 +266,19 @@ pub enum ObservedMount {
         executable_sha256: StageSha256,
         installed_substrate_sha256: StageSha256,
     },
+}
+
+impl ObservedMount {
+    /// Logical consumers may share an allocated span. Only the installed checkpoint and
+    /// address-bearing executable affect the forward; the original response keeps its groups.
+    pub(super) fn physical(&self) -> (Option<&StageSha256>, &StageSha256) {
+        match self {
+            Self::Substrate { installed_substrate_sha256 } => (None, installed_substrate_sha256),
+            Self::Overlay { executable_sha256, installed_substrate_sha256, .. } => {
+                (Some(executable_sha256), installed_substrate_sha256)
+            }
+        }
+    }
 }
 
 #[cfg(test)]

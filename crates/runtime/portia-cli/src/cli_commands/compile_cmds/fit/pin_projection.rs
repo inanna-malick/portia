@@ -50,6 +50,7 @@ fn reopen(
                 .map(|archive| (archive, s.stage_directory.as_path())),
             s.active_groups.as_ref(),
             Some(source),
+            &s.fit_knobs,
         )?;
         let native = realize_native(&s.capture, &prepared, Some(source))?;
         let files = s

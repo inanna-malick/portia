@@ -47,6 +47,51 @@ pub struct SidecarBindingReceipt {
     pub logical_capture_sha256: String,
 }
 
+/// Copy a registered artifact into a movable capture, verifying the actual
+/// bytes on reuse and preserving an existing destination on failure.
+pub fn retain_capture_artifact(
+    root: &Path, source: &Path, relative: &Path, sha256: &str,
+) -> anyhow::Result<()> {
+    use anyhow::{Context, ensure};
+    use sha2::{Digest, Sha256};
+    use std::{fs, io, path::Component};
+    ensure!(!relative.as_os_str().is_empty()
+        && relative.components().all(|part| matches!(part, Component::Normal(_))),
+        "registered capture artifact needs a contained relative filename");
+    let root = if root.as_os_str().is_empty() { Path::new(".") } else { root };
+    fs::create_dir_all(root)?;
+    let mut directory = root.to_path_buf();
+    for part in relative.parent().context("capture asset has no directory")?.components() {
+        directory.push(part);
+        match fs::create_dir(&directory) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
+        ensure!(directory.symlink_metadata()?.is_dir(), "capture asset directory is not a regular directory");
+    }
+    let digest = |file: &Path| -> anyhow::Result<String> {
+        let mut hash = Sha256::new();
+        io::copy(&mut fs::File::open(file)?, &mut hash)?;
+        Ok(format!("{:x}", hash.finalize()))
+    };
+    let target = root.join(relative);
+    if !target.try_exists()? {
+        let mut temp = tempfile::NamedTempFile::new_in(directory)?;
+        io::copy(&mut fs::File::open(source)?, temp.as_file_mut())?;
+        ensure!(digest(temp.path())? == sha256, "capture artifact changed: {}", source.display());
+        temp.as_file_mut().sync_all()?;
+        match temp.persist_noclobber(&target) {
+            Ok(_) => {}
+            Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.error.into()),
+        }
+    }
+    ensure!(target.symlink_metadata()?.is_file() && digest(&target)? == sha256,
+        "capture asset differs from its registered bytes: {}", target.display());
+    Ok(())
+}
+
 /// Domain payload tag carried inside [`LoweredCircuitPlan`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "domain", rename_all = "snake_case")]

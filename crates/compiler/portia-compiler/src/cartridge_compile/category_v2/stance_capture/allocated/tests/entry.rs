@@ -401,6 +401,7 @@ impl Sources {
             });
         }
         Ok(StageEvidenceArchive {
+            selection: Default::default(),
             fit_batches: Vec::new(),
             frozen_executable_sha256: None,
             retained_groups: None,

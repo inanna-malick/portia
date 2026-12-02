@@ -78,13 +78,16 @@ def _frame(request, checkpoint, stack, device):
     members(f, {
         "schema_version", "baseline", "rank", "hidden_size", "physical_vocab", "word_tensor",
         "final_norm_tensor", "consumer_norm_tensors", "coactive_operands", "max_word_projection",
-        "max_reader_norm", "amplitude", "probe_count",
+        "max_reader_norm", "amplitude", "probe_count", "max_coactive_projection",
     })
     f.get("schema_version").one_of(["portia-rail-frame-v1"])
     hidden, vocab = f.get("hidden_size").uint(), f.get("physical_vocab").uint()
     rank, probes = f.get("rank").uint(hidden), f.get("probe_count").uint(hidden)
     amplitude = f.get("amplitude").number()
     bound, max_norm = f.get("max_word_projection").number(), f.get("max_reader_norm").number()
+    coactive_bound = f.get("max_coactive_projection").number()
+    if not 0. <= coactive_bound <= 1.:
+        raise ValueError("invalid co-active projection bound")
     if min(hidden, vocab, rank, probes, amplitude, bound, max_norm) <= 0:
         raise ValueError("frame geometry, gain and registered bounds must be positive")
     get = _checkpoint_views(stack, checkpoint, request["baseline"]["files"])
@@ -158,11 +161,26 @@ def _frame(request, checkpoint, stack, device):
     deployed = (directions * amplitude / probes).bfloat16().double() * (probes / amplitude)
     if not torch.isfinite(deployed).all() or (torch.linalg.vector_norm(deployed, dim=0) == 0).any():
         raise ValueError("BF16 producer cannot represent the proposed frame")
+    max_producer_overlap = 0.0
+    max_consumer_overlap = 0.0
     for item in operands:
         row = constraint(item)
         length = torch.linalg.vector_norm(row)
-        if length > 0 and float(((row / length) @ unit).abs().max()) > 1e-5:
+        if not length:
+            continue
+        row /= length
+        if float((row @ unit).abs().max()) > 1e-5:
             raise ValueError("proposed frame intersects a co-active operand")
+        if item.get("kind").text() == "reader":
+            max_producer_overlap = max(max_producer_overlap, float((row @ deployed).abs().max()))
+        else:
+            for g in consumer_gains:
+                # The stored reader consumes the checkpoint's gain-scaled input.
+                effective = (unit / g[:, None]).bfloat16().double() * g[:, None]
+                max_consumer_overlap = max(max_consumer_overlap, float((row @ effective).abs().max()))
+    if max(max_producer_overlap, max_consumer_overlap) > coactive_bound:
+        raise ValueError(f"BF16 co-active projection exceeds {coactive_bound}: "
+                         f"producer={max_producer_overlap}, consumer={max_consumer_overlap}")
     reader_norm = 0.0
     for gain_vector in consumer_gains:
         reader = unit / gain_vector[:, None]
@@ -201,6 +219,8 @@ def _frame(request, checkpoint, stack, device):
         "frame": {"claim": "checked_low_leakage", "rail": rows[0], "wires": rows[1:]},
         "max_abs_word_projection": nominal_max, "max_bf16_word_projection": physical_max,
         "largest_token_id": worst_id, "max_reader_norm": reader_norm,
+        "max_bf16_producer_coactive_projection": max_producer_overlap,
+        "max_bf16_consumer_coactive_projection": max_consumer_overlap,
         "ambient_min_singular": float(ambient[0].clamp_min(0.).sqrt()),
         "direction_evidence": [
             {"index": i, "role": "reference" if i == 0 else "data",

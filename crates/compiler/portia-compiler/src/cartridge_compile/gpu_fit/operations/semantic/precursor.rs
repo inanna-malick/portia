@@ -10,6 +10,8 @@ use std::path::PathBuf;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PinProjectionSource {
+    #[serde(default, skip_serializing_if="super::super::super::FitKnobs::is_empty")]
+    pub fit_knobs: super::super::super::FitKnobs,
     pub capture: PathBuf,
     pub capture_sha256: String,
     pub mode: CompilationMode,
@@ -87,12 +89,14 @@ pub fn check_pin_projection(
         ensure!(
             p.request.plan_sha256 == first.request.plan_sha256
                 && p.request.source_sha256 == first.request.source_sha256
+                && p.request.fit_knobs_sha256 == first.request.fit_knobs_sha256
                 && p.request.checkpoint.compatibility == first.request.checkpoint.compatibility
                 && p.installed_substrate_sha256.as_deref() == Some(&physical.sha256)
                 && projection.header == c.manifest.header,
             "stage candidates differ in substrate, authored capture or physical plan"
         );
         records.push(PinProjectionSource {
+            fit_knobs: p.request.fit_knobs.clone(),
             capture: p.source_path.clone(),
             capture_sha256: p.request.source_sha256.clone(),
             mode: p.request.compilation_mode,

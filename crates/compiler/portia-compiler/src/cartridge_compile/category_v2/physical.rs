@@ -78,6 +78,13 @@ pub fn realize_native_groups(input: &Path, prepared: &PreparedFit, group_ids: &B
 #[allow(clippy::too_many_arguments)]
 pub fn realize_bound_native_groups<D: Clone + crate::ir::lowered_plan::PlanDomain>(input:&Path,source:&str,plan:&LoweredCircuitPlan<D>,options:&CategoryCompileOptions,prepared:&PreparedFit,group_ids:&BTreeSet<usize>,installed:&Path)->Result<NativeRealization>{
     ensure!(format!("{:x}",Sha256::digest(source.as_bytes()))==prepared.request.source_sha256,"native source differs from the fitting request");
+    let declared_evidence = &options.fit_evidence;
+    let mut effective_options;
+    let options = if options.fit_evidence.margin_floors != prepared.margin_floors {
+        effective_options = options.clone();
+        effective_options.fit_evidence.margin_floors.clone_from(&prepared.margin_floors);
+        &effective_options
+    } else { options };
     let mut plan=plan.clone();
     ensure!(super::verify_installed_category(options, &plan, installed)? == prepared.base_intermediate_size, "mixed native checkpoint width differs from allocated bank geometry");
     let topology = plan.topology.as_ref().context("missing checkpoint topology")?;
@@ -112,7 +119,7 @@ pub fn realize_bound_native_groups<D: Clone + crate::ir::lowered_plan::PlanDomai
                         let super::stance_capture::StanceCaptureInput::CalibrationFiles(files) = input_source else {
                             bail!("banked thought-entry stance requires independent registered calibration fragments");
                         };
-                        options.fit_evidence.verify_semantic_binding(capture.matrices.get("semantic_history_sha256").map(Vec::as_slice))?;
+                        declared_evidence.verify_semantic_binding(capture.matrices.get("semantic_history_sha256").map(Vec::as_slice))?;
                         let archive = prepared.stage_replay.as_ref().context("thought-entry stance requires observed predecessor rows")?;
                         let rows = archive.predecessor_fit_rows(&prepared.circuit, &prepared.allocation, id, &prepared.stage_directory,
                             &prepared.request.plan_sha256, topology.compatibility.checkpoint_config_sha256())?;
@@ -151,6 +158,7 @@ pub fn realize_bound_native_groups<D: Clone + crate::ir::lowered_plan::PlanDomai
     ensure!(&candidate.realized_groups == group_ids && candidate.manifest.base_intermediate_size == prepared.base_intermediate_size
         && candidate.manifest.widened_slots == prepared.widened_slots, "native realization differs from the global allocation");
     candidate.source_sha256.clone_from(&prepared.request.source_sha256);
+    candidate.fit_knobs_sha256.clone_from(&prepared.request.fit_knobs_sha256);
     candidate.seal_installed()?;
     Ok(candidate)
 }
@@ -561,6 +569,7 @@ fn finish<D>(mut manifest:crate::wire::WireCartridgeManifestJson,plan:&LoweredCi
         widened_slots: capacity,
         native_replaced_slots,
         source_sha256: String::new(),
+        fit_knobs_sha256: None,
         installed_sha256: None,
         pending_headwinds: Vec::new(),
         realized_groups,

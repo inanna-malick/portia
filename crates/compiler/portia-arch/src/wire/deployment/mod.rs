@@ -422,6 +422,10 @@ fn verify_shutter_drivers<K: ManifestCoordKey>(
                         d.layer == driver.layer
                             && d.slot_lo < driver.slot_hi
                             && driver.slot_lo < d.slot_hi
+                            && !(d.slot_lo == driver.slot_lo && d.slot_hi == driver.slot_hi
+                                && d.coefficients_sha256 == driver.coefficients_sha256
+                                && driver.layer.get() == 0
+                                && super::dark_frame::is_homogeneous_producer(entry))
                     })
                 {
                     return Err(invalid(

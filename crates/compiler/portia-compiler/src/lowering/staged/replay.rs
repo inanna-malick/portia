@@ -680,7 +680,7 @@ pub(super) fn compare(
         // interventions. A sufficient native decision must remain sufficient;
         // a deficient one must not move farther from the declared target.
         for (&native,&treated) in before.logits.iter().zip(&after.logits) {
-            if treated<native.min(0.) {return Err(err("mounted intervention regressed the observed native decision margin"));}
+            if !before.contrast.preserves_margin(native, treated) {return Err(err("mounted intervention regressed the observed native decision margin"));}
         }
 
     }

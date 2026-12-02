@@ -283,6 +283,7 @@ pub(in super::super) fn realize_allocated_stances<D: crate::ir::lowered_plan::Pl
         installed_sha256: None,
         pending_headwinds: Vec::new(),
         source_sha256: prepared.request.source_sha256.clone(),
+        fit_knobs_sha256: prepared.request.fit_knobs_sha256.clone(),
         realized_groups: groups.clone(),
     })
 }

@@ -80,7 +80,9 @@ def _read_request(path):
         field.get("layer").uint()
         field.get("hook").one_of(HOOKS)
     for field in req.get("logit_contrasts", []).items():
-        members(field, {"tensor", "promote", "suppress", "history_indices"})
+        members(field, {"tensor", "promote", "suppress", "history_indices"}, {"target_margin"})
+        if field.get("target_margin", 0).number() < 0:
+            field.fail("native logit margin floor must be nonnegative")
         register_output(field)
         tokens = set()
         for side in ("promote", "suppress"):

@@ -192,11 +192,12 @@ fn install(
         .prefix("native-source-")
         .tempdir_in(&work)?;
     let manifest_path = run.path().join("native.json");
-    let source_mode = match &offline {
+    let (source_mode, source_knobs) = match &offline {
         Some((request, _)) => {
             let recorded: portia_compiler::cartridge_compile::gpu_fit::FitRequest =
                 serde_json::from_reader(fs::File::open(request)?)?;
-            match recorded.compilation_mode {
+            ensure!(recorded.fit_knobs.sha256()? == recorded.fit_knobs_sha256, "native source fit-knob digest differs from its controls");
+            let mode = match recorded.compilation_mode {
                 portia_compiler::wire::fitting::CompilationMode::ReleaseSealed => {
                     FitMode::ReleaseSealed
                 }
@@ -207,15 +208,17 @@ fn install(
                     );
                     FitMode::WindTunnelRapid
                 }
-            }
+            };
+            (mode, recorded.fit_knobs)
         }
-        None => mode,
+        None => (mode, Default::default()),
     };
     let (request, response) = offline.unzip();
     super::compile(
         &capture,
         &manifest_path,
         &FitArgs {
+            resolved_knobs: source_knobs,
             fit_request: request,
             fit_response: response,
             installed_checkpoint: Some(source.clone()),

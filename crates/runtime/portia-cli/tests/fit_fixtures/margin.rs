@@ -71,6 +71,9 @@ fn stock_margin_replays_held_out_logits_and_rejects_substituted_observations() -
         },
     );
     evidence.receiver_rails.insert(label.clone(), rail);
+    // The fixture's BF16 output head gives oppositely signed native margins.
+    // Register a small positive floor at the actual receiver before capture.
+    evidence.margin_floors.insert(label.clone(), 0.0625);
     let mut role_rows = [0; 2];
     for i in 0..12 {
         let fold = if i < 6 {
@@ -214,6 +217,7 @@ fn stock_margin_replays_held_out_logits_and_rejects_substituted_observations() -
         root,
     )?;
     let mut archive = StageEvidenceArchive {
+        selection: Default::default(),
         fit_batches: Vec::new(),
         frozen_executable_sha256: None,
         plan_sha256: plan_sha.clone(),
@@ -255,7 +259,7 @@ fn stock_margin_replays_held_out_logits_and_rejects_substituted_observations() -
             && rows
                 .margin
                 .as_ref()
-                .is_some_and(|m| m.homogeneous_rail.is_some() && m.saturation_deficit > 0.),
+                .is_some_and(|m| m.homogeneous_rail.is_some() && m.target_margin == 0.0625 && m.saturation_deficit > 0.),
         "missing signed actual margin receipt"
     );
     ensure!(

@@ -1,6 +1,8 @@
 //! Execute physically staged fits in dependency order and archive each mounted readback.
 mod relational;
+mod cache;
 use super::FitArgs;
+use portia_compiler::lowering::online::observations::{self, ImportedObservations, ObservationGeometry};
 use anyhow::{ensure, Context, Result};
 use portia_compiler::cartridge_compile::{
     category_v2::CategoryV2CompileInputSpec,
@@ -13,7 +15,6 @@ use portia_compiler::lowering::{
     StageEvidenceArchive, StageObservation, StagePass, StageTraversal,
 };
 use portia_compiler::wire::{fitting::CompilationMode, WireCartridgeManifestJson};
-use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
     collections::BTreeSet,
@@ -89,6 +90,9 @@ struct Run<'a> {
     original_stages: &'a [CaptureStageSpec],
     stages: &'a [CaptureStageSpec],
     substrate: &'a SubstrateMount,
+    geometry: ObservationGeometry,
+    device: String,
+    imported: ImportedObservations,
 }
 type FittedGroup = (PreparedFit, FittedCandidate);
 impl Run<'_> {
@@ -125,7 +129,18 @@ impl Run<'_> {
         let req = directory.join("request.json");
         let rsp = directory.join("response.json");
         write_json(&req, request)?;
-        let digest = format!("{:x}", Sha256::digest(std::fs::read(&req)?));
+        let issued = std::fs::read(&req)?;
+        let forward = || self.launch(&req, &rsp);
+        if let Some(hit) = self.imported.observe(directory, request, &issued)? {
+            return Ok(hit);
+        }
+        if let Some(root) = &self.args.stage_observation_cache {
+            return observations::acquire(root, self.geometry.clone(), directory, request, &issued, forward);
+        }
+        observations::acquire_uncached(&self.geometry, directory, request, &issued, forward)
+    }
+
+    fn launch(&self, req: &Path, rsp: &Path) -> Result<()> {
         let python = std::env::var_os("PORTIA_PYTHON").unwrap_or_else(|| "python3".into());
         let mut cmd = Command::new(python);
         let mut paths = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts")];
@@ -135,21 +150,18 @@ impl Run<'_> {
         cmd.env("PYTHONPATH", std::env::join_paths(paths)?)
             .env("PORTIA_CLI_BIN", std::env::current_exe()?)
             .args(["-m", "mech_interp.circuit_gpu_fitter", "--stage-forward"])
-            .arg(&req)
+            .arg(req)
             .arg("--response")
-            .arg(&rsp)
+            .arg(rsp)
             .arg("--checkpoint")
             .arg(self.installed);
-        if let Some(device) = self.args.fit_device {
-            cmd.arg("--device").arg(device.worker_name());
-        }
+        cmd.arg("--device").arg(&self.device);
         ensure!(
             cmd.status()?.success(),
             "physical stage forward failed for {}",
             req.display()
         );
-        let response: StageForwardResponse = serde_json::from_slice(&std::fs::read(rsp)?)?;
-        Ok((response, digest))
+        Ok(())
     }
 
     fn forward(
@@ -176,7 +188,7 @@ impl Run<'_> {
             self.substrate,
             &self.layout.allocation,
             stage,
-            &self.original_stages[stage.stage_index],
+            self.original_stages.iter().find(|s| s.stage_index == stage.stage_index).context("missing allocated stage ordinal")?,
             pass,
             mount,
             &self.layout.evidence,
@@ -223,6 +235,7 @@ impl Run<'_> {
             Some((archive, self.work)),
             groups,
             Some(self.installed),
+            &self.args.resolved_knobs,
         )
     }
 
@@ -397,8 +410,18 @@ pub(super) fn run(
     let installed = installed.canonicalize()?;
     let substrate = SubstrateMount::read(&installed)?;
     let work = workdir.canonicalize()?;
-    let traversal = StageTraversal::for_online(&layout, mode, substrate)?;
+    let selection=portia_compiler::cartridge_compile::gpu_fit::FitSelection {
+        enable: args.enable.iter().cloned().collect(),
+        disable: args.disable.iter().cloned().collect(),
+    };
+    let sources = args.stage_archive.as_deref()
+        .map(|path| StageEvidenceArchive::open_detached(path, &substrate).map(|(_,dirs)| dirs))
+        .transpose()?.unwrap_or_default();
+    let traversal = StageTraversal::for_online(&layout, mode, substrate, &selection)?;
+    let (device,geometry) = cache::measure_geometry(args.fit_device, &layout, &installed)?;
+    let imported = ImportedObservations::from_archive(&sources,&geometry)?;
     let run = Run {
+        imported, geometry, device,
         input,
         category,
         args,
@@ -410,6 +433,7 @@ pub(super) fn run(
         layout: &layout,
     };
     let archive = StageEvidenceArchive {
+        selection,
         fit_batches: Vec::new(),
         frozen_executable_sha256: None,
         retained_groups: traversal.sparse_selection().cloned(),
@@ -432,6 +456,7 @@ pub(super) fn run(
     let FileStageDriver { run, mut archive, .. } = driver;
     archive.frozen_executable_sha256 = Some(report.executable_sha256.clone());
     write_json(&work.join("stage-evidence.json"), &archive)?;
+    archive.write_detached(&work, &work.join("stage-evidence"), run.stages, run.substrate, input, mode, &args.resolved_knobs)?;
     let final_dir = work.join("final");
     std::fs::create_dir(&final_dir)?;
     let prepared = run.prepare(mode, &final_dir, &archive, None)?;
@@ -445,5 +470,36 @@ pub(super) fn run(
         Some(&report),
         out,
     )?;
+    args.report(&manifest)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn reproduce(
+    input: &Path, mode: CompilationMode, output_dir: &Path, category: Option<&CategoryV2CompileInputSpec>,
+    args: &FitArgs, out: &Path, layout: OnlineLayout, index: &Path,
+) -> Result<()> {
+    let installed = args.installed_checkpoint.as_deref().context("missing installed stage checkpoint")?;
+    let substrate = SubstrateMount::read(installed)?;
+    let (archive, original_knobs) = StageEvidenceArchive::open_frozen(index, &substrate, input, mode)?;
+    let layout = layout.with_fit_knobs(&original_knobs)?;
+    ensure!(archive.plan_sha256 == layout.plan_sha256 && archive.allocation_sha256 == layout.allocation.physical_sha256()?
+        && archive.checkpoint_config_sha256 == layout.checkpoint.compatibility.checkpoint_config_sha256(),
+        "frozen stage evidence does not belong to the supplied capture plan, allocation and checkpoint");
+    let directory = index.parent().context("missing detached evidence directory")?;
+    let prepared = super::prepare_for_stage(
+        input, mode, output_dir, category, Some((&archive, directory)), None, Some(installed), &original_knobs,
+    )?;
+    prepared.check_output(out, Some(installed), &[index])?;
+    let numerical = if prepared.request.stages.is_empty() {
+        None
+    } else {
+        let req = output_dir.join("fit-request.json");
+        let rsp = output_dir.join("fit-response.json");
+        write_json(&req, &prepared.request)?;
+        super::run_numerical(&req, &rsp, args)?;
+        Some((req, rsp))
+    };
+    let native = super::realize_native(input, &prepared, Some(installed))?;
+    let manifest = publish_fit(args.bind_origin(prepared)?, files(&numerical), Some(installed), native.as_ref(), None, out)?;
     args.report(&manifest)
 }

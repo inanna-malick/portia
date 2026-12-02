@@ -55,7 +55,8 @@ fn order_batches(
     );
 
     for probe in probes {
-        let Some(probe) = probe? else { continue };
+        let Some(mut probe) = probe? else { continue };
+        probe.retain_ancestors(retained);
         if probe.groups.is_disjoint(retained) {
             continue;
         }
@@ -126,6 +127,10 @@ pub struct RelationalProbe {
 }
 
 impl RelationalProbe {
+    pub fn retain_ancestors(&mut self, retained: &BTreeSet<usize>) {
+        self.predecessors.retain(|id| retained.contains(id));
+    }
+
     pub fn resolve(
         op: &PlannedKernel,
         allocation: &RegisterAllocationPlan,
@@ -555,11 +560,14 @@ impl RelationalProbe {
                     .is_some_and(|s| s.starts_with(&format!("joint-{}-", req.stage_index))),
             "joined capture selection changed at replay"
         );
+        let performed = super::observations::observed_request_sha256(request_dir, &request_bytes)?;
         ensure!(
             rsp.schema_version == "portia-stage-forward-result-v2"
-                && rsp.request_sha256 == receipt.request_sha256
+                && rsp.request_sha256 == performed
                 && rsp.histories == receipt.histories
-                && req.mount.observed(req.installed_substrate_sha256.as_str(), &rsp.mount)
+                && super::observations::observed_mount_matches(
+                    request_dir, &request_bytes, &req.mount, req.installed_substrate_sha256.as_str(), &rsp,
+                )?
                 && rsp.sidecar.sha256 == binding.raw_safetensors_sha256
                 && rsp.sidecar.path.as_path()
                     == Path::new(path.file_name().context("no joined tensor name")?),
@@ -653,4 +661,165 @@ mod tests {
             assert!(order_batches(&malformed, &retained, []).is_err());
         }
     }
+}
+
+/// Inspect the immutable worker transaction which supplied one archived receiver or joint pass.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::lowering::staged) fn archived_forward_files(
+    directory: &Path,
+    archive: &StageEvidenceArchive,
+    stage_index: usize,
+    pass: super::StagePass,
+    executable: Option<&str>,
+    substrate: &super::SubstrateMount,
+    joint: Option<&RelationalObservation>,
+    ordinary: Option<&super::super::ArchivedStagePass>,
+) -> Result<Vec<std::path::PathBuf>> {
+    use super::observations::{observed_request_sha256, IssuedForward};
+    use sha2::{Digest, Sha256};
+    let mut files = vec!["request.json".into(), "response.json".into()];
+    let checked = |name: &Path| -> Result<std::path::PathBuf> {
+        ensure!(name.components().count() == 1 && matches!(name.components().next(), Some(Component::Normal(_))),
+            "invalid detached forward member {}", name.display());
+        let file = directory.join(name).canonicalize()?;
+        ensure!(file.starts_with(directory) && file.is_file(), "detached forward member escapes {}", directory.display());
+        Ok(file)
+    };
+    let raw = std::fs::read(checked(Path::new("request.json"))?)?;
+    let issued: IssuedForward = serde_json::from_slice(&raw)?;
+    let response: super::StageForwardResponse =
+        serde_json::from_slice(&std::fs::read(checked(Path::new("response.json"))?)?)?;
+    let has_cache = directory.join("observation.json").try_exists()?;
+    ensure!(directory.join("observed-request.json").try_exists()? == has_cache,
+        "detached forward is missing its original cache transaction");
+    if has_cache {
+        for name in ["observation.json", "observed-request.json"] {
+            checked(Path::new(name))?;
+            files.push(name.into());
+        }
+    }
+    let actual_request = observed_request_sha256(directory, &raw)?;
+    ensure!(issued.schema_version == "portia-stage-forward-v2"
+        && issued.plan_sha256.as_str() == archive.plan_sha256
+        && issued.allocation_sha256.as_str() == archive.allocation_sha256
+        && issued.checkpoint_config_sha256.as_str() == archive.checkpoint_config_sha256
+        && issued.checkpoint.compatibility.checkpoint_config_sha256() == archive.checkpoint_config_sha256
+        && issued.installed_substrate_sha256.as_str() == substrate.sha256()
+        && issued.stage_index == stage_index && issued.pass == pass
+        && issued.mount.executable_sha256() == executable
+        && response.schema_version == "portia-stage-forward-result-v2"
+        && response.request_sha256 == actual_request
+        && super::observations::observed_mount_matches(directory, &raw, &issued.mount, substrate.sha256(), &response)?
+        && issued.histories.len() == response.histories.len()
+        && issued.histories.iter().zip(&response.histories).all(|(a,b)| a.same_requested_cursor(b)),
+        "detached forward disagrees with its registered stage, substrate, mount or measured histories");
+    issued.mount.verify_realization()?;
+    issued.placement.verify(&issued.mount, &issued.histories)?;
+    if let Some(manifest) = issued.mount.manifest() {
+        ensure!(Some(manifest.physical_executable_sha256()?.as_str()) == executable,
+            "detached stage mount has different coefficients");
+    }
+    let banks = super::super::replay::installed_banks(issued.mount.manifest());
+    for row in &response.histories { row.verify_effective_banks(&banks)?; }
+    if let Some(joint) = joint {
+        ensure!(format!("{:x}", Sha256::digest(&raw)) == joint.request_sha256
+            && joint.installed_substrate_sha256 == substrate.sha256()
+            && joint.inputs == issued.inputs && joint.histories == response.histories
+            && issued.mount.has_groups(&joint.mounted_groups)
+            && Some(response.sidecar.path.as_path()) == Path::new(&joint.sidecar.sidecar_rel_path).file_name().map(Path::new)
+            && response.sidecar.sha256 == joint.sidecar.raw_safetensors_sha256,
+            "detached joint certificate disagrees with its original physical observation");
+    }
+    let tensor = checked(&response.sidecar.path)?;
+    ensure!(joint.is_some() != ordinary.is_some(), "detached forward needs one calibrated owner");
+    if let Some(arm) = ordinary {
+        verify_archived_receivers(
+            directory.parent().context("detached forward needs an archive root")?,
+            &tensor, archive, arm, &issued, &response,
+        )?;
+    } else {
+        let mut bytes = std::fs::File::open(tensor)?;
+        let mut hash = Sha256::new();
+        std::io::copy(&mut bytes, &mut hash)?;
+        ensure!(format!("{:x}", hash.finalize()) == response.sidecar.sha256, "detached raw stage tensor changed");
+    }
+    files.push(response.sidecar.path);
+    Ok(files)
+}
+
+fn verify_archived_receivers(
+    root: &Path,
+    tensor: &Path,
+    archive: &StageEvidenceArchive,
+    arm: &super::super::ArchivedStagePass,
+    issued: &super::observations::IssuedForward,
+    response: &super::StageForwardResponse,
+) -> Result<()> {
+    use crate::ir::bind_and_verify_activation_sidecar;
+    use crate::solvers::swiglu::polarity::CursorPolarity;
+
+    let calibrated = super::super::archive::detached_file(root, Path::new(&arm.sidecar.sidecar_rel_path))?;
+    let (_, captured) = bind_and_verify_activation_sidecar(tensor, Some(&response.sidecar.sha256), None)?;
+    let (_, recorded) = bind_and_verify_activation_sidecar(
+        &calibrated,
+        Some(&arm.sidecar.raw_safetensors_sha256),
+        Some(&arm.sidecar.logical_capture_sha256),
+    )?;
+    ensure!(
+        arm.inputs.len() == issued.inputs.len()
+            && arm.observed_margins.len() == issued.logit_contrasts.len()
+            && arm.observed_margins.keys().eq(arm.margin_receivers.keys())
+            && captured.len() == issued.inputs.len() + issued.logit_contrasts.len(),
+        "detached archive and physical forward have different receiver or margin operands"
+    );
+    for (i, (input, saved)) in issued.inputs.iter().zip(&arm.inputs).enumerate() {
+        let rows = captured.get(&input.tensor).context("absent physical receiver matrix")?;
+        let saved_rows = recorded.get(&saved.tensor).context("absent calibrated receiver matrix")?;
+        ensure!(
+            input.tensor == format!("receiver.{i}") && input.tensor == saved.tensor
+                && saved.site == Some((input.layer, input.hook))
+                && rows.len() == saved_rows.len()
+                && rows.len() == input.history_indices.len()
+                && rows.len() == saved.history_indices.len()
+                && (saved.polarities.is_empty() || saved.polarities.len() == rows.len()),
+            "detached receiver {i} differs from its measured matrix, order, or row count"
+        );
+        for (row, (&local, &global)) in input.history_indices.iter().zip(&saved.history_indices).enumerate() {
+            let measured = &rows[row];
+            let saved_row = &saved_rows[row];
+            ensure!(measured.iter().map(|v| v.to_bits()).eq(saved_row.iter().map(|v| v.to_bits())),
+                "detached receiver {i} row {row} differs from its measured values");
+            let observed = response.histories.get(local).context("absent physical receiver history")?;
+            ensure!(archive.histories.get(global) == Some(observed),
+                "detached receiver {i} row {row} differs from its measured cursor");
+            if let Some(polarity) = saved.polarities.get(row) {
+                let expected = match observed.role {
+                    EvidenceRole::Positive => CursorPolarity::PlusOne,
+                    EvidenceRole::Negative => CursorPolarity::MinusOne,
+                    EvidenceRole::Background => CursorPolarity::ZeroNeutral,
+                };
+                ensure!(*polarity == expected, "detached receiver {i} row {row} has different polarity");
+            }
+        }
+    }
+    let contrasts: BTreeMap<_, _> = issued.logit_contrasts.iter().map(|op| (op.tensor.as_str(), op)).collect();
+    for (&leaf, expected) in &arm.observed_margins {
+        let name = super::margin::NativeMarginTrace::tensor_name(leaf);
+        let op = contrasts.get(name.as_str()).context("absent registered physical logit contrast")?;
+        let pivot = issued.inputs.get(arm.margin_receivers[&leaf])
+            .context("detached margin refers to an absent pivot receiver")?;
+        let column = captured.get(&name).context("absent physical logit column")?;
+        let calibrated = recorded.get(&name).context("absent calibrated logit row")?;
+        ensure!(
+            expected == &op.contrast
+                && pivot.hook == StageForwardHook::PreMlpNormalized
+                && pivot.history_indices == op.history_indices
+                && column.len() == op.history_indices.len()
+                && matches!(calibrated.as_slice(), [values] if values.len() == column.len()
+                    && values.iter().zip(column).all(|(x, row)|
+                        matches!(row.as_slice(), [actual] if actual.to_bits() == x.to_bits()))),
+            "detached margin {leaf} differs from its measured contrast or ordered logit column"
+        );
+    }
+    Ok(())
 }

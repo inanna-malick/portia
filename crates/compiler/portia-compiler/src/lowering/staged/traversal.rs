@@ -82,6 +82,7 @@ impl<'a> StageTraversal<'a> {
         layout: &'a super::online::OnlineLayout,
         mode: CompilationMode,
         resident: super::online::SubstrateMount,
+        selection: &crate::cartridge_compile::gpu_fit::FitSelection,
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(
             layout.evidence.installed_substrate_sha256.as_deref() == Some(resident.sha256()),
@@ -92,6 +93,7 @@ impl<'a> StageTraversal<'a> {
             &layout.circuit,
             &layout.allocation,
             mode,
+            selection,
         )?;
         anyhow::ensure!(
             mode == CompilationMode::WindTunnelRapid || missing.is_empty(),

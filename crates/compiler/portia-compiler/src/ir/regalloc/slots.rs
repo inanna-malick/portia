@@ -18,13 +18,13 @@ struct Reservation {
     mount: MountPolicy,
     lo: usize,
     hi: usize,
-    driver: Option<ClipboardSlotId>,
+    drivers: BTreeSet<ClipboardSlotId>,
 }
 
 impl Reservation {
     fn protects_against(&self, other: MountPolicy, banks: &DriverBanks) -> bool {
-        match (self.driver, other) {
-            (Some(slot), MountPolicy::DynamicBank(bank)) => !banks[&slot].contains(&bank),
+        match other {
+            MountPolicy::DynamicBank(bank) => self.drivers.iter().any(|slot| !banks[slot].contains(&bank)),
             _ => false,
         }
     }
@@ -58,7 +58,7 @@ impl LayerSlotBook {
     fn alloc(
         &mut self,
         policy: MountPolicy,
-        driver: Option<ClipboardSlotId>,
+        drivers: &BTreeSet<ClipboardSlotId>,
         banks: &DriverBanks,
         layer: usize,
         span: usize,
@@ -71,7 +71,7 @@ impl LayerSlotBook {
         };
         loop {
             let hi = lo + span;
-            let reservation = Reservation { mount: policy, lo, hi, driver };
+            let reservation = Reservation { mount: policy, lo, hi, drivers: drivers.clone() };
             let conflict = self.occupied.iter().find(|other| {
                 let other_pol = other.mount;
                 let same_region = matches!(
@@ -162,12 +162,14 @@ pub(super) fn finalize_register_plan(
     let mut uid_meta: BTreeMap<usize, (String, MountPolicy, TriggerHandle, LayerIndex)> =
         BTreeMap::new();
     let mut driver_banks = DriverBanks::new();
+    let mut drivers_by_bank = BTreeMap::<CartridgeBank, BTreeSet<ClipboardSlotId>>::new();
     let mut labels_and_spans = Vec::with_capacity(summary.wires.len());
 
     for (leaf_index, w) in summary.wires.iter().enumerate() {
         let layer_idx = w.host_layer;
         let span = w.span.clone().unwrap_or_default();
         if let Some((slot, bank)) = super::phase_carrier::declared_driver(&w.wire, span.mount)? {
+            drivers_by_bank.entry(bank).or_default().insert(slot);
             if !driver_banks.entry(slot).or_default().insert(bank) {
                 return Err(V2CompilerError::WireIntegrity("multiple phase carriers drive the same installed slot in one bank".into()));
             }
@@ -290,11 +292,15 @@ pub(super) fn finalize_register_plan(
         }
     }
 
+    // A bank contains one physical homogeneous reference. Separate logical groups
+    // keep the native slot, shutter role, signed controls and ordinals of each user.
+    let mut bank_references = BTreeMap::<CartridgeBank, (usize, usize, usize)>::new();
+    let empty_drivers = BTreeSet::new();
     let mut max_used = 0usize;
     for g in &mut groups {
         let wire = &allocated_wires[g.member_wire_indices[0]].wire;
-        let driver = match wire.organ() {
-            crate::ir::Organ::PhaseCarrier { installed_slot, .. } => Some(*installed_slot),
+        let carrier_bank = match (wire.organ(), g.mount_policy) {
+            (crate::ir::Organ::PhaseCarrier { .. }, MountPolicy::DynamicBank(bank)) => Some(bank),
             _ => None,
         };
         // Banked native damping must be a switched SwiGLU pair. Reserve it with
@@ -303,14 +309,24 @@ pub(super) fn finalize_register_plan(
             (crate::ir::Organ::DampHeadwind { .. }, MountPolicy::DynamicBank(_)) => 2,
             _ => wire.required_slot_span(),
         };
-        let (rel_lo, rel_hi) = books.entry(g.host_mlp_layer).or_default().alloc(
-            g.mount_policy,
-            driver,
-            &driver_banks,
-            g.host_mlp_layer,
-            span,
-            widened_slot_capacity,
-        )?;
+        let (rel_lo, rel_hi) = if let Some(&(first, lo, hi)) = carrier_bank.and_then(|b| bank_references.get(&b)) {
+            if !super::same_reference(wire.organ(), allocated_wires[first].wire.organ()) {
+                return Err(V2CompilerError::WireIntegrity(format!(
+                    "incompatible homogeneous references in {}: {} and {}",
+                    g.wire_bank_key, allocated_wires[first].label, g.group_label
+                )));
+            }
+            (lo, hi)
+        } else {
+            let drivers = carrier_bank.map(|bank| &drivers_by_bank[&bank]).unwrap_or(&empty_drivers);
+            let range = books.entry(g.host_mlp_layer).or_default().alloc(
+                g.mount_policy, drivers, &driver_banks, g.host_mlp_layer, span, widened_slot_capacity,
+            )?;
+            if let Some(bank) = carrier_bank {
+                bank_references.insert(bank, (g.member_wire_indices[0], range.0, range.1));
+            }
+            range
+        };
         g.rel_slot_lo = rel_lo;
         g.rel_slot_hi = rel_hi;
         if g.member_wire_indices.len() > 1 {

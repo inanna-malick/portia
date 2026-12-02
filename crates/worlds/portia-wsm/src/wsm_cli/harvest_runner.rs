@@ -348,7 +348,7 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
     supervision::attach_histories(&mut fit_evidence, &groups, &background, hosts)?;
     if let Some(registration) = precommitment_files {
         portia_compiler::cartridge_compile::category_v2::stance_capture::precommitment::attach(
-            registration, &circuit, &checkpoint_revision, &mut fit_evidence, &mut slot_obligations,
+            registration, out_spec_json.parent().unwrap_or(Path::new(".")), &circuit, &checkpoint_revision, &mut fit_evidence, &mut slot_obligations,
         )?;
     }
     let history_receipt = fit_evidence.physical_histories.deflation_binding()?;
@@ -366,9 +366,12 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
             .map(PathBuf::from)
             .unwrap_or_else(|| out_sidecar_safetensors.to_path_buf())
     } else {
-        std::env::current_dir()
-            .context("failed resolving current_dir for sidecar_ref_path")?
-            .join(out_sidecar_safetensors)
+        let local = PathBuf::from(format!("{}.activations.safetensors", binding_rcpt.raw_safetensors_sha256));
+        portia_compiler::ir::lowered_plan::retain_capture_artifact(
+            out_spec_json.parent().unwrap_or(Path::new(".")), out_sidecar_safetensors,
+            &local, &binding_rcpt.raw_safetensors_sha256,
+        )?;
+        local
     };
     binding_rcpt.sidecar_rel_path = sidecar_ref_path.to_string_lossy().into_owned();
 

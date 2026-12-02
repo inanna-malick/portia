@@ -204,6 +204,7 @@ pub fn prepare_rail_frame(
             ]
             .into_iter()
             .all(|v| v.is_finite() && v > 0.)
+            && (0.0..=1.0).contains(&plan.max_coactive_projection)
             && !plan.consumer_layers.is_empty()
             && plan
                 .consumer_layers
@@ -293,6 +294,7 @@ pub fn prepare_rail_frame(
         coactive_operands: plan.coactive_operands.clone(),
         max_word_projection: plan.max_word_projection,
         max_reader_norm: plan.max_reader_norm,
+        max_coactive_projection: plan.max_coactive_projection,
         amplitude: plan.amplitude,
         probe_count: plan.probe_count,
     })

@@ -75,6 +75,8 @@ pub struct NativeRealization {
     pub(super) installed_sha256: Option<[u8; 32]>,
     pub(super) pending_headwinds: Vec<HeadwindAudit>,
     pub(crate) source_sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) fit_knobs_sha256: Option<String>,
     pub realized_groups: std::collections::BTreeSet<usize>,
 }
 

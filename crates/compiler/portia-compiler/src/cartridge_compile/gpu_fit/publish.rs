@@ -5,7 +5,7 @@ mod shutters;
 mod routing;
 use super::prepare::digest;
 use super::{FitKernel, FitResponse, PreparedFit};
-use crate::wire::fitting::{CompilationReceipt, NumericalFitTransaction};
+use crate::wire::fitting::{CompilationMode, CompilationReceipt, NumericalFitTransaction};
 use crate::wire::{WireCartridgeHeader, WireCartridgeManifestJson, WireSlotEntryJson};
 use anyhow::{bail, ensure, Context, Result};
 use portia_core::{MountPolicy, WireBankKey};
@@ -144,6 +144,11 @@ impl PreparedFit {
                 "output overwrites the installed checkpoint"
             );
         }
+        let fragments = self.source_directory.join("stance-fragments");
+        for sha in &self.stance_fragments {
+            ensure!(portia_core::provenance::is_valid_sha256_hex(sha), "invalid stance fragment digest");
+            ensure!(!target.starts_with(fragments.join(sha)), "output overwrites a registered stance fragment");
+        }
         let mut protected = vec![self.source_path.clone(), self.request.capture.path.clone()];
         if let Some(original) = &self.native_source {
             let dir=self.source_path.parent().context("source capture needs a parent directory")?;
@@ -236,10 +241,13 @@ pub fn realize_fitted_coefficients(
     };
     let mut obligations=prepared.obligations.clone();
     let request=&prepared.request;
+    ensure!(request.fit_knobs.sha256()? == request.fit_knobs_sha256
+        && (request.fit_knobs.is_empty() || request.compilation_mode == CompilationMode::WindTunnelRapid),
+        "fit controls differ from their Rapid transaction commitment");
     let identity=&request.checkpoint.compatibility;
     let mut manifest = if let Some(native)=native {
         native.verify_installed()?;
-        ensure!(native.source_sha256==request.source_sha256 &&
+        ensure!(native.source_sha256==request.source_sha256 && native.fit_knobs_sha256==request.fit_knobs_sha256 &&
             native.realized_groups==prepared.native_groups && !prepared.native_groups.is_empty(),
             "native fit is for a different capture or allocation");
         native.manifest.clone()
@@ -562,6 +570,7 @@ pub fn publish_fit(prepared:PreparedFit, files:Option<(&Path,&Path)>, installed:
         mode: request.compilation_mode,
         plan_sha256: request.plan_sha256.clone(),
         capture_sha256: request.source_sha256.clone(),
+        fit_knobs_sha256: request.fit_knobs_sha256.clone(),
         numerical: numerical.map(|fit| fit.receipt),
         executable_sha256,
         interference,

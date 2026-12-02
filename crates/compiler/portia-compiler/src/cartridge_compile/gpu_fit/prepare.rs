@@ -1,5 +1,9 @@
 //! Derive row selectors, numerical targets and physical addresses from a single resolved circuit.
 mod availability;
+mod knobs;
+pub use knobs::{FitKnobs, LeafKnobs, OperationKnobs};
+mod selection;
+pub use selection::FitSelection;
 mod verification;
 use super::*;
 use crate::cartridge_compile::{
@@ -149,6 +153,13 @@ pub fn prepare_fit_with_native<D: PlanDomain + Serialize>(
 pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:CompilationMode,request_dir:&Path,
     native_leaves:&BTreeSet<String>,active_groups:Option<&BTreeSet<usize>>,stage_directory:Option<&Path>
 )->Result<PreparedFit>{
+    prepare_fit_at_with_knobs(source, mode, request_dir, native_leaves, active_groups, stage_directory, &FitKnobs::default())
+}
+
+pub fn prepare_fit_at_with_knobs<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:CompilationMode,request_dir:&Path,
+    native_leaves:&BTreeSet<String>,active_groups:Option<&BTreeSet<usize>>,stage_directory:Option<&Path>,knobs:&FitKnobs,
+)->Result<PreparedFit>{
+    ensure!(knobs.is_empty() || mode == CompilationMode::WindTunnelRapid, "fit knobs require WindTunnelRapid");
     ensure!(active_groups.is_none() || mode == CompilationMode::WindTunnelRapid, "a partial allocation cannot seal a release");
     let plan = source.plan;
     plan.validate_v2()?;
@@ -202,14 +213,19 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         );
     }
     let allocation = allocate_neural_registers(&physical, source.widened_slots)?;
-    let required_inventory=program.required_inventory(&allocation);
-    let mut registered_native=native_leaves.clone();
-    registered_native.extend(allocation.allocated_wires.iter().filter(|w|
-        crate::cartridge_compile::category_v2::registered_leaf(source.evidence,w)).map(|w|w.label.clone()));
-    let native_leaves=&registered_native;
     if let Some(receipt) = &profile {
         crate::ir::placement::verify_selected_allocation(receipt, &allocation)?;
     }
+    let effective = knobs.apply(&physical, &allocation, source.widened_slots, program, source.evidence)?;
+    let (physical, allocation, program, evidence, schedule) = match &effective {
+        Some(value) => (std::borrow::Cow::Borrowed(&value.circuit), value.allocation.clone(), &value.program, &value.evidence, value.circuit.capture_plan()?),
+        None => (physical, allocation, program, source.evidence, schedule),
+    };
+    let required_inventory=program.required_inventory(&allocation);
+    let mut registered_native=native_leaves.clone();
+    registered_native.extend(allocation.allocated_wires.iter().filter(|w|
+        crate::cartridge_compile::category_v2::registered_leaf(evidence,w)).map(|w|w.label.clone()));
+    let native_leaves=&registered_native;
     let source_dir = source
         .input
         .canonicalize()?
@@ -238,27 +254,31 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         ensure!(groups.iter().all(|&group|group < allocation.coalesced_groups.len()), "stage request names an unknown physical group");
     }
 
-    let sensors = super::operations::semantic::sensors::SensorPairs::resolve(program, source.evidence, &allocation)?;
-    let packs = source.evidence.packed()?;
-    let archive_scope = source.evidence.stage_replay.as_ref().and_then(|archive| archive.retained_groups.as_ref());
-    let unavailable = if let Some(retained) = archive_scope {
+    let sensors = super::operations::semantic::sensors::SensorPairs::resolve(program, evidence, &allocation)?;
+    let packs = evidence.packed()?;
+    let archive_scope = evidence.stage_replay.as_ref().and_then(|archive| archive.retained_groups.as_ref());
+    let selection = evidence.stage_replay.as_ref().map(|archive|archive.selection.clone()).unwrap_or_default();
+    ensure!(selection.is_empty() || mode == CompilationMode::WindTunnelRapid,"operator stage selection is Rapid-only");
+    let unavailable = if archive_scope.is_some() || !selection.is_empty() {
         ensure!(mode == CompilationMode::WindTunnelRapid, "a sparse Rapid stage archive cannot seal a release");
-        ensure!(!source.evidence.physical_histories.is_empty(), "sparse staged capture lacks the original physical registration");
-        let unavailable = source.evidence.uninhabited_groups(program, &physical, &allocation, mode)?;
+        ensure!(!evidence.physical_histories.is_empty(), "sparse staged capture lacks the original physical registration");
+        let unavailable = evidence.uninhabited_groups(program, &physical, &allocation, mode, &selection)?;
         let admitted: BTreeSet<_> = (0..allocation.coalesced_groups.len()).filter(|id| !unavailable.contains_key(id)).collect();
+        let full: BTreeSet<_>=(0..allocation.coalesced_groups.len()).collect();
+        let retained = archive_scope.unwrap_or(&full);
         ensure!(&admitted == retained, "archived Rapid receiver subset differs from the physically inhabited allocation");
         ensure!(active_groups.is_none_or(|active| active.is_subset(retained)), "partial stage selected an unavailable physical receiver");
         unavailable
-    } else if source.evidence.measured_readouts.values().any(|r| r.direction.is_none())
-        || allocation.allocated_wires.iter().any(|w| sensors.uninhabited(&w.label, &source.evidence.physical_histories.tapes)) {
-        source.evidence.uninhabited_groups(program, &physical, &allocation, mode)?
+    } else if evidence.measured_readouts.values().any(|r| r.direction.is_none())
+        || allocation.allocated_wires.iter().any(|w| sensors.uninhabited(&w.label, &evidence.physical_histories.tapes)) {
+        evidence.uninhabited_groups(program, &physical, &allocation, mode, &selection)?
     } else {BTreeMap::new()};
     let mut receivers = BTreeMap::new();
     let measured_kernels = program
         .kernels
         .iter()
         .filter(|kernel| !kernel.receivers.is_empty())
-        .map(|kernel| super::operations::resolve_receivers(kernel, &allocation,source.evidence,&required_inventory))
+        .map(|kernel| super::operations::resolve_receivers(kernel, &allocation,evidence,&required_inventory))
         .collect::<Result<Vec<_>>>()?;
     for k in &measured_kernels {
         ensure!(
@@ -276,7 +296,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         let available = archive_scope.is_none_or(|retained| k.receivers.iter().all(|r| allocation.allocated_wires.iter().any(|w|
             (w.label == r.leaf() || w.wire.leaf_name.as_deref() == Some(r.leaf())) && retained.contains(&w.coalesce_group_id))));
         let (outcome, stage) = if active && available {
-            super::operations::stage(k, &allocation, source.evidence, mode)?
+            super::operations::stage(k, &allocation, evidence, mode)?
         } else {
             (FitDisposition::Omitted{reason:FitOmission::UpstreamUnavailable},None)
         };
@@ -288,16 +308,17 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
             );
         }
         if let Some(s) = stage {
-            if source.evidence.physical_histories.semantic_twins.contains_key(&k.key) {
-                let (matrices, histories) = super::operations::semantic::observed::operands(k,source.evidence,&allocation,&physical,
+            if evidence.physical_histories.semantic_twins.contains_key(&k.key) {
+                let (matrices, histories) = super::operations::semantic::observed::operands(k,evidence,&allocation,&physical,
                     &stage_dir,&source_dir,&plan_sha256,topo.compatibility.checkpoint_config_sha256(),&geometry)?;
                 semantic_history_indices.insert(k.key.clone(),histories);
                 for (name,rows) in matrices { ensure!(supplemental.insert(name,rows).is_none(),"duplicate physical semantic operand"); }
             }
-            if let Some(probe)=crate::lowering::online::relational::RelationalProbe::resolve(k,&allocation,&source.evidence.physical_histories)? {
-                let archive=source.evidence.stage_replay.as_ref().context("joint relational forward requires a physical stage archive")?;
-                let substrate=source.evidence.installed_substrate_sha256.as_deref().context("relational forward lacks installed substrate witness")?;
-                probe.check_registration(k,source.evidence,&source_dir)?;
+            if let Some(mut probe)=crate::lowering::online::relational::RelationalProbe::resolve(k,&allocation,&evidence.physical_histories)? {
+                let archive=evidence.stage_replay.as_ref().context("joint relational forward requires a physical stage archive")?;
+                let substrate=evidence.installed_substrate_sha256.as_deref().context("relational forward lacks installed substrate witness")?;
+                if let Some(groups)=archive_scope {probe.retain_ancestors(groups);}
+                probe.check_registration(k,evidence,&source_dir)?;
                 let tensors=probe.read(k,archive,&stage_dir,substrate,&allocation)?;
                 for (name,matrix) in tensors {ensure!(supplemental.insert(name,matrix).is_none(),"two numerical kernels claim the same joined operand");}
             }
@@ -309,7 +330,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
     }
     if mode == CompilationMode::ReleaseSealed && allocation.coalesced_groups.len() > 1 {
         ensure!(
-            source.evidence.stage_replay.is_some(),
+            evidence.stage_replay.is_some(),
             "multi-group release requires independent deployed receiver histories"
         );
     }
@@ -322,26 +343,26 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
             .as_deref()
             .unwrap_or(&wire.label)
             .to_string();
-        let key=if required_inventory.contains(&wire.label) || native_leaves.contains(&wire.label) || source.evidence.phase_carriers.contains_key(&wire.label) || source.evidence.stages.contains_key(&wire.label) {wire.label.clone()} else {short_key.clone()};
+        let key=if required_inventory.contains(&wire.label) || native_leaves.contains(&wire.label) || evidence.phase_carriers.contains_key(&wire.label) || evidence.stages.contains_key(&wire.label) {wire.label.clone()} else {short_key.clone()};
         wire_stage_keys.push(key.clone());
         ensure!(
             !outcomes.contains_key(&key),
             "ambiguous numerical leaf name {key}"
         );
-        ensure!(wire.label==short_key || !source.evidence.stages.contains_key(&short_key) || !source.evidence.stages.contains_key(&wire.label),"{key}: ambiguous compact and scoped observations for the same receiver");
-        let evidence_key=if source.evidence.stages.contains_key(&wire.label){&wire.label}else{&short_key};
+        ensure!(wire.label==short_key || !evidence.stages.contains_key(&short_key) || !evidence.stages.contains_key(&wire.label),"{key}: ambiguous compact and scoped observations for the same receiver");
+        let evidence_key=if evidence.stages.contains_key(&wire.label){&wire.label}else{&short_key};
         consumed.insert(evidence_key.clone());
         let native_key = native_leaves.get(&wire.label).or_else(|| native_leaves.get(&short_key));
         let by_native = native_key.is_some();
         if wire.span.mount==portia_core::MountPolicy::DynamicBank(portia_core::CartridgeBank::ThinkingStance)
             && portia_core::domain::epistemic::CognitiveHabit::PRECOMMITMENT.iter().any(|(_,name)|*name==short_key)
         {
-            let signed=source.evidence.physical_histories.precommitment.contains_key(&wire.label);
-            ensure!(by_native==signed && (!source.evidence.stages.contains_key(evidence_key) || signed),
+            let signed=evidence.physical_histories.precommitment.contains_key(&wire.label);
+            ensure!(by_native==signed && (!evidence.stages.contains_key(evidence_key) || signed),
                 "{key}: thought-entry habit requires its own pinned cross-domain SHW source");
         }
         let is_carrier=matches!(wire.wire.organ(),Organ::PhaseCarrier{..});
-        let phase_measurement=source.evidence.phase_carriers.get(&key);
+        let phase_measurement=evidence.phase_carriers.get(&key);
         if let Some(measurement)=phase_measurement {
             ensure!(is_carrier && !by_native && plan.bank_routing.is_some() && !measurement.preview_checkpoint.as_os_str().is_empty(),
                 "{key}: phase measurement must belong to one deterministic routed carrier");
@@ -356,7 +377,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
             continue;
         }
         if let Some(result) = super::operations::semantic::clipboard_outcome(
-            wire, &key, &allocation, &measured_kernels, &outcomes, source.evidence, by_native,
+            wire, &key, &allocation, &measured_kernels, &outcomes, evidence, by_native,
         )? {
             if matches!(result, FitDisposition::Fitted { .. }) {
                 super::operations::semantic::check_placement(wire, &plan.placement, plan.bank_routing.as_ref(), active_groups.is_some())?;
@@ -377,7 +398,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
             ensure!(!receivers.contains_key(&key) && !program.kernels.iter().any(|k|k.key==key), "{key}: both numerical and native compilation claim this physical leaf");
             let group=&allocation.coalesced_groups[wire.coalesce_group_id];
             ensure!(if is_carrier {group.member_wire_indices.len()==1} else {group.member_wire_indices.iter().all(|&n|{let w=&allocation.allocated_wires[n];native_leaves.contains(&w.label)||native_leaves.contains(w.wire.leaf_name.as_ref().unwrap_or(&w.label))})}, "{key}: a physical group must have one solver");
-            let rows=source.evidence.stages.get(evidence_key).map(Vec::as_slice).unwrap_or_default();
+            let rows=evidence.stages.get(evidence_key).map(Vec::as_slice).unwrap_or_default();
             let mut selection=FitSelectors::default();let mut folds=WorldFolds::default();
             for row in rows {
                 selectors(&mut selection,row.fold,row.role).push(row.row);
@@ -385,30 +406,29 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
                     match row.fold {EvidenceFold::Fit=>&mut folds.fit,EvidenceFold::Guard=>&mut folds.guard}.insert(row.world_id.clone());
                 }
             }
-            let upstream_missing=group.predecessor_groups.iter().any(|&id| allocation.coalesced_groups[id].member_wire_indices.iter().any(|&n| {
-                let w=&allocation.allocated_wires[n]; let done=active_groups.is_some() && source.evidence.stage_replay.as_ref().is_some_and(|a|a.stages.iter().any(|s|s.receiver_groups.contains(&id))); !done && !matches!(outcomes.get(&w.label).or_else(||outcomes.get(w.wire.leaf_name.as_ref().unwrap_or(&w.label))),Some(FitDisposition::Fitted{..}))
+            let upstream_missing=group.predecessor_groups.iter().filter(|&id| archive_scope.is_none_or(|g|g.contains(id))).any(|&id| allocation.coalesced_groups[id].member_wire_indices.iter().any(|&n| {
+                let w=&allocation.allocated_wires[n]; let done=active_groups.is_some() && evidence.stage_replay.as_ref().is_some_and(|a|a.stages.iter().any(|s|s.receiver_groups.contains(&id))); !done && !matches!(outcomes.get(&w.label).or_else(||outcomes.get(w.wire.leaf_name.as_ref().unwrap_or(&w.label))),Some(FitDisposition::Fitted{..}))
             }));
             let missing=if upstream_missing {Some(FitOmission::UpstreamUnavailable)} else if is_carrier && phase_measurement.is_none(){Some(FitOmission::MissingMeasurements)}else{insufficient(&selection,mode)};
             let outcome=if let Some(reason)=missing {
                 ensure!(mode==CompilationMode::WindTunnelRapid,"release native stage {key} missing {reason:?}");
                 FitDisposition::Omitted{reason}
             } else {
-                let archive=source.evidence.stage_replay.as_ref().context("native realization requires measured physical receiver histories")?;
+                let archive=evidence.stage_replay.as_ref().context("native realization requires measured physical receiver histories")?;
                 let staged=archive.predecessor_fit_rows(&physical,&allocation,wire.coalesce_group_id,&stage_dir,&plan_sha256,topo.compatibility.checkpoint_config_sha256())?;
                 if matches!(wire.wire.organ(),Organ::MarginAssist{..}) {
-                    if let Some(rail)=source.evidence.receiver_rails.get(&wire.label) {
-                        let spec=source.evidence.measured_sql_readout(wire)?.and_then(|r|r.contrast.as_ref()).context("margin has no signed installed vocabulary contrast")?;
-                        let expected=crate::lowering::online::margin::NativeContrast::from_readout(spec)?;
+                    if let Some(rail)=evidence.receiver_rails.get(&wire.label) {
+                        let expected=crate::lowering::online::margin::NativeContrast::registered(evidence,wire)?;
                         ensure!(staged.observed_margin.as_ref()==Some(&expected) && staged.margin.as_ref().and_then(|m|m.homogeneous_rail.as_deref())==Some(rail),
                             "{key}: raw staged logit contrast or installed rail differs from registered margin");
                     }
                 }
                 let mut registered=Vec::new();
                 for (ordinal,row) in rows.iter().enumerate() {
-                    if let Some(origins)=source.evidence.physical_histories.rows.get(evidence_key) {
+                    if let Some(origins)=evidence.physical_histories.rows.get(evidence_key) {
                         ensure!(origins.len()==rows.len(),"native rows and history registration differ in length");
                         let id=origins[ordinal].context("unregistered native source sample")?;
-                        let origin=source.evidence.physical_histories.tapes.get(id).context("native sample outside source corpus")?;
+                        let origin=evidence.physical_histories.tapes.get(id).context("native sample outside source corpus")?;
                         ensure!(origin.world_id==row.world_id && origin.fold==row.fold && origin.pack==row.pack && origin.role==row.role,"native observation changed its physical supervision");
                         let matches = |index| archive.histories.get(index)
                             .is_some_and(|history: &crate::lowering::CaptureHistory| history.same_requested_cursor(origin));
@@ -468,11 +488,10 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
                     "relational receiver has unverified coalesced/inhibited writes"
                 );
                 ensure!(
-                    source
-                        .evidence
+                    evidence
                         .stages
                         .get(&key)
-                        .is_none_or(|e| e == &source.evidence.stages[&op.key]),
+                        .is_none_or(|e| e == &evidence.stages[&op.key]),
                     "relational receiver must use the jointly observed edge pairs"
                 );
                 allocated.insert(
@@ -488,8 +507,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
                 continue;
             }
         }
-        let rows = source
-            .evidence
+        let rows = evidence
             .stages
             .get(evidence_key)
             .map(Vec::as_slice)
@@ -511,10 +529,10 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         let mut known = BTreeSet::new();
         let mut pres = Vec::new();
         let mut residuals = Vec::new();
-        let histories=source.evidence.physical_histories.rows.get(evidence_key);
+        let histories=evidence.physical_histories.rows.get(evidence_key);
         if let Some(reg)=histories {ensure!(reg.len()==rows.len(),"{key}: logical row/tape counts differ");}
         let group=&allocation.coalesced_groups[wire.coalesce_group_id];
-        if !rows.is_empty() && !group.predecessor_groups.is_empty() && source.evidence.stage_replay.as_ref().is_none_or(|a|!a.stages.iter().any(|stage|stage.receiver_groups.contains(&wire.coalesce_group_id))){
+        if !rows.is_empty() && !group.predecessor_groups.is_empty() && evidence.stage_replay.as_ref().is_none_or(|a|!a.stages.iter().any(|stage|stage.receiver_groups.contains(&wire.coalesce_group_id))){
             ensure!(mode==CompilationMode::WindTunnelRapid,"release stage {key} missing its physical predecessor");
             outcomes.insert(key.clone(),FitDisposition::Omitted{reason:FitOmission::UpstreamUnavailable});
             continue;
@@ -522,14 +540,13 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         let mut applied_rows=Vec::new();
         let mut verification_sources = Vec::new();
         let scoped = geometry.contains_key(&format!("{evidence_key}.positive_activations"));
-        if scoped && (histories.is_none() || source.evidence.stage_replay.is_none()) {
+        if scoped && (histories.is_none() || evidence.stage_replay.is_none()) {
             ensure!(
                 source.scoped_gates.matches(evidence_key.as_str(), wire.host_mlp_layer, &binding.raw_safetensors_sha256, wire.wire.organ()),
                 "{key}: scoped evidence does not belong to the resolved physical layer"
             );
         }
-        let physical_rows = source
-            .evidence
+        let physical_rows = evidence
             .stage_replay
             .as_ref()
             .filter(|_| {
@@ -559,7 +576,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
                 declared_rows.extend(indices.iter().map(|&i| (role, i)));
             }
         }
-        let predecessor = source.evidence.stage_replay.as_ref().and_then(|archive| archive.stages.iter()
+        let predecessor = evidence.stage_replay.as_ref().and_then(|archive| archive.stages.iter()
             .find(|stage| stage.receiver_groups.contains(&wire.coalesce_group_id)));
         let mut seen_cursors = BTreeMap::new();
         let mut seen_rows = BTreeMap::new();
@@ -572,7 +589,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
                     "release stage {key} lacks the physical intervention history for {} row {}", r.world_id, r.row);
                 // A deflated lane still has measured static operands. Replaying its
                 // tokens through stock weights cannot reconstruct its intervention.
-                if active_groups.is_some() || source.evidence.stage_replay.is_some()
+                if active_groups.is_some() || evidence.stage_replay.is_some()
                     || !group.predecessor_groups.is_empty() || !physical_sibling {
                     continue;
                 }
@@ -608,8 +625,8 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
                 };
                 let mut replayed_history = None;
                 let (pre,res)=if let (Some(Some(tape)),Some(physical))=(registered,&physical_rows) {
-                    let measured=source.evidence.stage_replay.as_ref().context("missing stage archive")?;
-                    let original=source.evidence.physical_histories.tapes.get(tape).context("registered tape out of range")?;
+                    let measured=evidence.stage_replay.as_ref().context("missing stage archive")?;
+                    let original=evidence.physical_histories.tapes.get(tape).context("registered tape out of range")?;
                     ensure!(original.world_id==r.world_id && original.pack==r.pack && original.fold==r.fold && original.role==r.role,"{key}: registered tape differs from supervised world/fold/role");
                     let table=if r.role==EvidenceRole::Positive{&physical.on}else{&physical.off};
                     let mut matching=table.iter().filter(|row|measured.histories.get(row.history_index).is_some_and(|measured|measured.same_requested_cursor(original)));
@@ -656,7 +673,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
                     (pre,res)
                 };
                 let origin = if !scoped && physical_rows.is_none() {
-                    let history = registered.flatten().map(|id| source.evidence.physical_histories.tapes
+                    let history = registered.flatten().map(|id| evidence.physical_histories.tapes
                         .get(id).context("global receiver history index outside the capture")).transpose()?;
                     verification::VerificationOrigin::Captured { row: r, history }
                 } else if let (Some(history), Some(_)) = (replayed_history, original.filter(|_| !scoped)) {
@@ -676,19 +693,20 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
             selectors(&mut selected, r.fold, r.role).push(index);
         }
         let group = &allocation.coalesced_groups[wire.coalesce_group_id];
-        let missing_predecessor = group.predecessor_groups.iter().any(|p| {
+        let selected_predecessors = || group.predecessor_groups.iter().filter(|&id| archive_scope.is_none_or(|g|g.contains(id)));
+        let missing_predecessor = selected_predecessors().any(|p| {
             allocation.coalesced_groups[*p]
                 .member_wire_indices
                 .iter()
                 .any(|&idx| {
                     let leaf = &allocation.allocated_wires[idx];
                     let local=leaf.wire.leaf_name.as_deref().unwrap_or(&leaf.label);
-                    let already_captured=active_groups.is_some() && source.evidence.stage_replay.as_ref().is_some_and(|a|a.stages.iter().any(|s|s.receiver_groups.contains(p)));
+                    let already_captured=active_groups.is_some() && evidence.stage_replay.as_ref().is_some_and(|a|a.stages.iter().any(|s|s.receiver_groups.contains(p)));
                     !already_captured && !matches!(outcomes.get(&leaf.label).or_else(||outcomes.get(local)),Some(FitDisposition::Fitted{..}))
                 })
         });
-        let unsupported = if !group.predecessor_groups.is_empty()
-            && (source.evidence.stage_replay.is_none() || missing_predecessor)
+        let unsupported = if selected_predecessors().next().is_some()
+            && (evidence.stage_replay.is_none() || missing_predecessor)
         {
             Some(FitOmission::UpstreamUnavailable)
         } else if group.member_wire_indices.len() > 1 || !wire.inhibited_by.is_empty() {
@@ -720,8 +738,8 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         } = wire.wire.organ()
         {
             let radians = angle.radians();
-            let sensor = sensors.archived_target(wire, source.evidence, physical_rows.as_ref(), &mut supplemental)?;
-            let installed = source.evidence.measured_sql_readout(wire)?.and_then(|r| r.direction.as_deref());
+            let sensor = sensors.archived_target(wire, evidence, physical_rows.as_ref(), &mut supplemental)?;
+            let installed = evidence.measured_sql_readout(wire)?.and_then(|r| r.direction.as_deref());
             ensure!(sensor.is_none() || installed.is_none(), "{key}: paired sensor and installed token readout both claim the receiver");
             let measured = sensor.as_deref().or(installed);
             ensure!(target_dir.is_empty() || measured.is_none_or(|direction| direction == target_dir), "{key}: declared target differs from measured SQL readout");
@@ -754,7 +772,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
                 .map(|r| (r.into(), format!("{prefix}.{r}")))
                 .collect();
             for (role, values) in super::fisher_geometry::operands(
-                evidence_key, &applied_rows, source.evidence, &geometry, pres[0].len(),
+                evidence_key, &applied_rows, evidence, &geometry, pres[0].len(),
             )? {
                 let address = format!("{prefix}.{role}");
                 supplemental.insert(address.clone(), values);
@@ -855,7 +873,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
     }
     contrasts.bind(&mut stages, &obligations, &verification.activations, &mut supplemental)?;
     ensure!(
-        source.evidence.stages.keys().chain(source.evidence.paired_midpoints.keys()).all(|k| consumed.contains(k)),
+        evidence.stages.keys().chain(evidence.paired_midpoints.keys()).all(|k| consumed.contains(k)),
         "capture includes supervision for an absent circuit leaf"
     );
     ensure!(
@@ -881,7 +899,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         ensure!(&fitted == retained, "realized Rapid groups differ from the verified physical stage selection");
     }
     ensure!(&native_seen==native_leaves,"native declaration is absent from the physical circuit");
-    ensure!(source.evidence.phase_carriers.keys().eq(carrier_measurements.iter()),"unregistered phase carrier measurement");
+    ensure!(evidence.phase_carriers.keys().eq(carrier_measurements.iter()),"unregistered phase carrier measurement");
     ensure!(!stages.is_empty() || !native_groups.is_empty() || !phase_carriers.is_empty(), "no inhabited numerical or native stages");
     let represented:BTreeSet<_>=outcomes.values().filter_map(|o|if let FitDisposition::Fitted{worlds}=o{Some(worlds)}else{None})
         .flat_map(|w|w.fit.iter().chain(&w.guard)).cloned().collect();
@@ -892,19 +910,25 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         &packs,
         &outcomes,
     )?;
-    ensure!(source.evidence.receiver_rails.keys().all(|leaf| allocation.allocated_wires.iter().any(|wire| wire.label==*leaf && matches!(wire.wire.organ(), Organ::MarginAssist{..})) || measured_kernels.iter().any(|k|k.receivers.iter().any(|r|matches!(r,FitReceiver::Clipboard{leaf:name,..} if leaf==name)))),
+    ensure!(evidence.receiver_rails.keys().all(|leaf| allocation.allocated_wires.iter().any(|wire| wire.label==*leaf && matches!(wire.wire.organ(), Organ::MarginAssist{..})) || measured_kernels.iter().any(|k|k.receivers.iter().any(|r|matches!(r,FitReceiver::Clipboard{leaf:name,..} if leaf==name)))),
         "rail evidence names a leaf outside an authored margin or semantic clipboard");
+    ensure!(evidence.margin_floors.iter().all(|(leaf, floor)| floor.is_finite() && *floor >= 0.
+        && evidence.receiver_rails.contains_key(leaf)
+        && allocation.allocated_wires.iter().any(|wire| wire.label == *leaf && matches!(wire.wire.organ(), Organ::MarginAssist { .. }))),
+        "native margin floor requires a finite nonnegative value and an allocated homogeneous margin receiver");
     let request = FitRequest {
         schema_version: "portia-circuit-fit-request-v1".into(),
         compilation_mode: mode,
         plan_sha256,
-        recurrent_shutter_request: source.evidence.recurrent_shutter_request.as_ref().map(|file| -> Result<TensorFile> {
+        recurrent_shutter_request: evidence.recurrent_shutter_request.as_ref().map(|file| -> Result<TensorFile> {
             ensure!(plan.bank_routing.is_some(), "recurrent shutter requests require a dynamic bank policy");
             let path=source.input.parent().unwrap_or(Path::new(".")).join(&file.path).canonicalize()?;
             ensure!(digest(&std::fs::read(&path)?)==file.sha256, "recurrent shutter request SHA mismatch");
             Ok(TensorFile {path, sha256:file.sha256.clone()})
         }).transpose()?,
-        installed_substrate_sha256: source.evidence.installed_substrate_sha256.clone(),
+        installed_substrate_sha256: evidence.installed_substrate_sha256.clone(),
+        fit_knobs_sha256: knobs.sha256()?,
+        fit_knobs: knobs.clone(),
         source_sha256: digest(&std::fs::read(source.input)?),
         checkpoint: FitCheckpoint {
             compatibility: topo.compatibility.clone(),
@@ -916,8 +940,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
             logical_sha256: binding.logical_capture_sha256.clone(),
         },
         supplemental: supplemental_file(request_dir, &supplemental)?,
-        operands: source
-            .evidence
+        operands: evidence
             .operands
             .as_ref()
             .map(|file| -> Result<TensorFile> {
@@ -939,19 +962,21 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
             .transpose()?,
         stages,
     };
-    operation_rows.extend(measured_kernels.iter().filter_map(|op| source.evidence.stages.get(&op.key).map(|rows|(op.key.clone(),rows.clone()))));
-    ensure!(source.evidence.native_source.is_none() || (plan.bank_routing.is_some() && source.evidence.installed_substrate_sha256.is_some() && source.evidence.recurrent_shutter_request.is_some()),
+    operation_rows.extend(measured_kernels.iter().filter_map(|op| evidence.stages.get(&op.key).map(|rows|(op.key.clone(),rows.clone()))));
+    ensure!(evidence.native_source.is_none() || (plan.bank_routing.is_some() && evidence.installed_substrate_sha256.is_some() && evidence.recurrent_shutter_request.is_some()),
         "native source requires a new independently captured routed overlay with a registered shutter replay");
     Ok(PreparedFit {
+        stance_fragments: evidence.physical_histories.precommitment.values().flat_map(|domains| domains.values().cloned()).collect(),
+        margin_floors: evidence.margin_floors.clone(),
         phase_carriers,
-        native_source:source.evidence.native_source.clone(),native_origin:None,
+        native_source:evidence.native_source.clone(),native_origin:None,
         request,
         required_packs: program.required_packs.clone(),
         packs,
         outcomes,
         obligations,
         active_groups: active_groups.cloned(),
-        receiver_rails: source.evidence.receiver_rails.clone(),
+        receiver_rails: evidence.receiver_rails.clone(),
         operation_rows,
         semantic_history_indices,
         measured_kernels,
@@ -959,7 +984,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         partial:active_groups.is_some(),
         circuit: physical.into_owned(),
         allocation,
-        stage_replay: source.evidence.stage_replay.clone(),
+        stage_replay: evidence.stage_replay.clone(),
         source_path: source.input.canonicalize()?,
         stage_directory:stage_dir,
         source_directory: source
@@ -968,7 +993,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
             .parent()
             .context("missing capture parent")?
             .to_owned(),
-        installed_substrate_sha256: source.evidence.installed_substrate_sha256.clone(),
+        installed_substrate_sha256: evidence.installed_substrate_sha256.clone(),
         base_intermediate_size: source.base_intermediate_size,
         widened_slots: source.widened_slots,
         placement_profile: profile,

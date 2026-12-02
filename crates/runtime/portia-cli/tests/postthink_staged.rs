@@ -22,6 +22,10 @@ use std::{
     process::Command,
 };
 
+#[cfg(unix)]
+#[path = "fit_fixtures/refit.rs"]
+mod refit;
+
 fn json_file(path: &Path) -> Result<Value> {
     Ok(serde_json::from_slice(&fs::read(path)?)?)
 }

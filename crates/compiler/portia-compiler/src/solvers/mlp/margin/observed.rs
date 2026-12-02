@@ -1,6 +1,6 @@
 //! Fit a local homogeneous decision readout against observed final logits at a
 //! registered pivot. Each independent fit world has the same total weight.
-use super::{MarginAssistCapture, MarginFitScale};
+use super::{MarginAssistCapture, MarginFitScale, MarginReadoutSpectrum};
 use crate::cartridge_compile::gpu_fit::{EvidenceFold, EvidenceRole};
 use crate::lowering::{CaptureHistory, RuleCaptureData};
 use crate::numerics::{dot_f64, StateMatrix};
@@ -24,12 +24,27 @@ impl MarginAssistCapture {
                     .zip(b)
                     .all(|(a, b)| (a - b).abs() <= 1e-11 * (1. + a.abs()))
         };
+        let same_spectrum =
+            |a: &Option<MarginReadoutSpectrum>, b: &Option<MarginReadoutSpectrum>| match (a, b) {
+                (Some(a), Some(b)) => {
+                    a.retained_rank == b.retained_rank
+                        && same(&a.singular_values, &b.singular_values)
+                        && same(&[a.cutoff, a.reader_norm], &[b.cutoff, b.reader_norm])
+                }
+                _ => false,
+            };
         self.homogeneous_rail == other.homogeneous_rail
             && match (&self.fit_scale, &other.fit_scale) {
-                (Some(a), Some(b)) => same(
-                    &[a.reference_floor, a.mean_pivot_radius],
-                    &[b.reference_floor, b.mean_pivot_radius],
-                ),
+                (Some(a), Some(b)) => {
+                    same(
+                        &[a.reference_floor, a.mean_pivot_radius],
+                        &[b.reference_floor, b.mean_pivot_radius],
+                    ) && ((same_spectrum(&a.native_spectrum, &b.native_spectrum)
+                        && same_spectrum(&a.commitment_spectrum, &b.commitment_spectrum))
+                        || (other.target_margin == 0.
+                            && b.native_spectrum.is_none()
+                            && b.commitment_spectrum.is_none()))
+                }
                 (None, None) => true,
                 _ => false,
             }
@@ -42,6 +57,7 @@ impl MarginAssistCapture {
 }
 pub(crate) struct MarginRows<'a> {
     pass: crate::lowering::StagePass,
+    target_margin: f64,
     pub pivot: &'a StateMatrix,
     pub residuals: &'a StateMatrix,
     pub released: &'a StateMatrix,
@@ -57,9 +73,11 @@ impl<'a> MarginRows<'a> {
         logits: &'a [f64],
         pivot: &'a [CaptureHistory],
         released: &'a [CaptureHistory],
+        target_margin: f64,
     ) -> Result<Self, V2CompilerError> {
         let result = Self {
             pass,
+            target_margin,
             pivot: &capture.on_cursor_pre_mlp,
             residuals: &capture.pos_residuals,
             released: &capture.off_cursor_pre_mlp,
@@ -67,6 +85,11 @@ impl<'a> MarginRows<'a> {
             pivot_histories: pivot,
             released_histories: released,
         };
+        if !target_margin.is_finite() || target_margin < 0. {
+            return Err(invalid(
+                "native logit margin floor must be finite and nonnegative",
+            ));
+        }
         if result.residuals.nrows() != pivot.len()
             || result.residuals.hidden_dim() != result.pivot.hidden_dim()
             || result.pivot.nrows() != pivot.len()
@@ -131,16 +154,21 @@ impl<'a> MarginRows<'a> {
             }
             floor = floor.min(r);
             let radius = radii.entry(&h.world_id).or_default();
-            radius.0 += crate::numerics::l2_norm(self.residuals.row(i));
+            let measured_radius = crate::numerics::l2_norm(self.residuals.row(i));
+            if !measured_radius.is_finite() || measured_radius <= 0. {
+                return Err(invalid("fit pivot has no finite positive residual radius"));
+            }
+            radius.0 += measured_radius;
             radius.1 += 1;
             let y = self.native_logits[i];
             native.push((h.world_id.as_str(), x, y * r));
             commitment.push((h.world_id.as_str(), x, 1. / r));
-            if y < 0. {
+            let deficit = self.target_margin - y;
+            if deficit > 0. {
                 losing_by_world
                     .entry(&h.world_id)
-                    .and_modify(|v| *v = v.max(-y))
-                    .or_insert(-y);
+                    .and_modify(|v| *v = v.max(deficit))
+                    .or_insert(deficit);
             } else {
                 clear = true;
             }
@@ -157,21 +185,25 @@ impl<'a> MarginRows<'a> {
         for (i, h) in off {
             commitment.push((h.world_id.as_str(), self.released.row(i), 0.));
         }
-        // A tie is the physical decision boundary. Saturation uses the lower
-        // median of independent losing worlds’ worst fit deficits.
+        // Saturation uses the lower median of the worst registered-floor
+        // deficit in each independently sampled deficient fit world.
         let mut deficits = losing_by_world.into_values().collect::<Vec<_>>();
         deficits.sort_by(f64::total_cmp);
+        let (native_margin_readout, native_spectrum) = solve(&native)?;
+        let (commitment_readout, commitment_spectrum) = solve(&commitment)?;
         let envelope = MarginAssistCapture {
-            native_margin_readout: solve(&native)?,
-            commitment_readout: solve(&commitment)?,
+            native_margin_readout,
+            commitment_readout,
             unit_bias_readout: reader,
             fit_scale: Some(MarginFitScale {
                 reference_floor: floor,
+                native_spectrum: Some(native_spectrum),
+                commitment_spectrum: Some(commitment_spectrum),
                 mean_pivot_radius: radii.values().map(|(r, n)| r / (*n as f64)).sum::<f64>()
                     / (radii.len() as f64),
             }),
             homogeneous_rail: Some(Box::new(rail.clone())),
-            target_margin: 0.,
+            target_margin: self.target_margin,
             saturation_deficit: deficits[(deficits.len() - 1) / 2],
         };
         self.verify(&envelope)?;
@@ -181,7 +213,7 @@ impl<'a> MarginRows<'a> {
     pub fn verify(&self, env: &MarginAssistCapture) -> Result<(), V2CompilerError> {
         let d = self.pivot.hidden_dim();
         if env.homogeneous_rail.is_none()
-            || env.target_margin != 0.
+            || env.target_margin != self.target_margin
             || !env.saturation_deficit.is_finite()
             || env.saturation_deficit <= 0.
             || [
@@ -206,7 +238,9 @@ impl<'a> MarginRows<'a> {
                 || (commitment - 1.).abs() > 0.02
                 || self.pass == crate::lowering::StagePass::Predecessors
                     && ((predicted - observed).abs() > 0.02 * env.saturation_deficit
-                        || observed != 0. && predicted.signum() != observed.signum())
+                        || observed != 0. && predicted.signum() != observed.signum()
+                        || observed != self.target_margin
+                            && (predicted < self.target_margin) != (observed < self.target_margin))
             {
                 return Err(invalid("fit or guard pivot fails its actual signed logit margin, homogeneous reference or commitment"));
             }
@@ -223,14 +257,24 @@ impl<'a> MarginRows<'a> {
     }
 }
 
-// Moore-Penrose solution in the observed row span. Row weights prevent
-// additional branches of one root from displacing another physical world.
-fn solve(rows: &[(&str, &[f64], f64)]) -> Result<Vec<f64>, V2CompilerError> {
+// World-weighted truncated SVD. The fit rows set the spectral scale; BF16
+// unit roundoff (half an ULP at one) sets the relative precision of the
+// deployed operands. Guard rows never choose which directions survive.
+fn solve(
+    rows: &[(&str, &[f64], f64)],
+) -> Result<(Vec<f64>, MarginReadoutSpectrum), V2CompilerError> {
     let d = rows
         .first()
         .ok_or_else(|| invalid("empty fitted design"))?
         .1
         .len();
+    if d == 0
+        || rows
+            .iter()
+            .any(|(_, x, y)| x.len() != d || !y.is_finite() || x.iter().any(|v| !v.is_finite()))
+    {
+        return Err(invalid("nonfinite or unaligned native margin design"));
+    }
     let mut counts = BTreeMap::<&str, usize>::new();
     for (world, _, _) in rows {
         *counts.entry(world).or_default() += 1;
@@ -244,13 +288,14 @@ fn solve(rows: &[(&str, &[f64], f64)]) -> Result<Vec<f64>, V2CompilerError> {
         .thin_svd()
         .map_err(|_| invalid("native margin SVD did not converge"))?;
     let s = svd.S().column_vector();
-    let rank = rows.len().min(d);
-    let cutoff = s[0] * f64::EPSILON * (rows.len().max(d) as f64);
+    let singular_values = (0..rows.len().min(d)).map(|k| s[k]).collect::<Vec<_>>();
+    if singular_values.iter().any(|x| !x.is_finite()) || s[0] <= 0. {
+        return Err(invalid("empty or nonfinite native margin spectrum"));
+    }
+    let cutoff = s[0] * (1. / 256.);
+    let retained_rank = singular_values.iter().take_while(|&&v| v > cutoff).count();
     let mut result = vec![0.; d];
-    for k in 0..rank {
-        if s[k] <= cutoff {
-            continue;
-        }
+    for k in 0..retained_rank {
         let gain = rows
             .iter()
             .enumerate()
@@ -261,5 +306,49 @@ fn solve(rows: &[(&str, &[f64], f64)]) -> Result<Vec<f64>, V2CompilerError> {
             *v += gain * svd.V()[(i, k)];
         }
     }
-    Ok(result)
+    let reader_norm = crate::numerics::l2_norm(&result);
+    if !reader_norm.is_finite() {
+        return Err(invalid("nonfinite fitted native margin reader"));
+    }
+    Ok((
+        result,
+        MarginReadoutSpectrum {
+            singular_values,
+            cutoff,
+            retained_rank,
+            reader_norm,
+        },
+    ))
+}
+
+#[test]
+fn fit_spectrum_discards_sub_bf16_directions() {
+    let tiny = 1e-10;
+    let observations = [
+        ("fit-a", 1., 0., tiny, 3.),
+        ("fit-b", 1., 0., -tiny, 1.),
+        ("fit-c", 0., 1., tiny, -2.),
+        ("fit-d", 0., 1., -tiny, -4.),
+        ("fit-e", 1., 1., 0., -1.),
+        ("fit-f", 1., 1., 0., -1.),
+    ];
+    let design = observations.map(|(world, first, second, weak, logit)| {
+        let mut row = vec![0.; 2048];
+        row[0] = first;
+        row[1023] = second;
+        row[2047] = weak;
+        (world, row, logit)
+    });
+    let rows = design.each_ref().map(|(world, x, logit)| (*world, x.as_slice(), *logit));
+    let (reader, spectrum) = solve(&rows).unwrap();
+    assert_eq!(spectrum.singular_values.len(), 6);
+    assert_eq!(spectrum.retained_rank, 2);
+    assert!(spectrum.singular_values[1] > spectrum.cutoff);
+    let weak = spectrum.singular_values[2];
+    assert!(weak > 0. && weak < 1e-8 && weak < spectrum.cutoff);
+    assert!((reader[0] - 2.).abs() < 1e-10 && (reader[1023] + 3.).abs() < 1e-10);
+    assert!(reader[2047].abs() < 1e-10);
+    assert!((spectrum.reader_norm - 13_f64.sqrt()).abs() < 1e-10);
+    // The first pair has opposite deviations along the discarded direction.
+    assert!((dot_f64(&reader, rows[0].1) - rows[0].2).abs() > 0.9);
 }

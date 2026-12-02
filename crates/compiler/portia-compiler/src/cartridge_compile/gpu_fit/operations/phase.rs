@@ -125,6 +125,7 @@ pub(in crate::cartridge_compile::gpu_fit) fn install(
         .as_ref()
         .context("phase carrier requires installed native registers")?;
     let mut routes = BTreeSet::new();
+    let mut mounted = BTreeMap::new();
     for (key, c) in &fit.phase_carriers {
         let wire = &fit.allocation.allocated_wires[c.wire_index];
         let Organ::PhaseCarrier {
@@ -179,7 +180,15 @@ pub(in crate::cartridge_compile::gpu_fit) fn install(
             *probe_count,
             *amplitude,
         )?;
-        super::super::publish::mount_entry(manifest, wire.span.mount, LayerIndex::new(0), entry);
+        // Each consuming slot has now passed its own physical replay. Their
+        // common producer must contribute exactly once to the deployed residual.
+        let address = (bank(wire)?, entry.slot_lo, entry.slot_hi);
+        if let Some(prior) = mounted.get(&address) {
+            ensure!(prior == &entry, "{key}: co-mounted reference coefficients conflict");
+        } else {
+            mounted.insert(address, entry.clone());
+            super::super::publish::mount_entry(manifest, wire.span.mount, LayerIndex::new(0), entry);
+        }
     }
     Ok(())
 }

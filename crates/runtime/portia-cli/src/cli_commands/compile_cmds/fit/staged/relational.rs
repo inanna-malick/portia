@@ -1,5 +1,6 @@
 //! Measure the joined operands of a compiler-scheduled relational batch against its common precursor.
 use super::*;
+use sha2::{Digest, Sha256};
 use portia_compiler::lowering::online::relational::{RelationalObservation, RelationalProbe};
 
 pub(super) fn observe(
@@ -19,7 +20,7 @@ pub(super) fn observe(
         .flat_map(|s| s.receiver_groups.iter().copied())
         .collect();
     for (ordinal, op) in run.layout.program.kernels.iter().enumerate() {
-        let Some(probe) = RelationalProbe::resolve(
+        let Some(mut probe) = RelationalProbe::resolve(
             op,
             &run.layout.allocation,
             &run.layout.evidence.physical_histories,
@@ -27,6 +28,9 @@ pub(super) fn observe(
         else {
             continue;
         };
+        if let Some(retained) = &archive.retained_groups {
+            probe.retain_ancestors(retained);
+        }
         if probe.groups.is_disjoint(&groups) {
             continue;
         }
@@ -63,10 +67,13 @@ pub(super) fn observe(
         let (response, digest) = run.invoke(&mut request, &dir)?;
         let (mut binding, _) = request.verify_observation(&response, &digest, &dir)?;
         binding.sidecar_rel_path = format!("{name}/{}", binding.sidecar_rel_path);
+        // The local issuance belongs to this plan. A cache receipt separately proves the
+        // original worker transaction measured exactly this projected relation.
+        let issued = format!("{:x}", Sha256::digest(std::fs::read(dir.join("request.json"))?));
         let observation = RelationalObservation {
             executable_sha256: request.mount.executable_sha256().map(str::to_owned),
             mounted_groups: probe.predecessors.clone(),
-            request_sha256: digest,
+            request_sha256: issued,
             installed_substrate_sha256: run.substrate.sha256().into(),
             sidecar: binding,
             histories: response.histories,

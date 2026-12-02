@@ -2,6 +2,7 @@
 //! Equivalence Planner (`ir::regalloc`).
 
 mod phase_carrier;
+pub(crate) use phase_carrier::same_reference;
 mod slots;
 
 use self::slots::finalize_register_plan;

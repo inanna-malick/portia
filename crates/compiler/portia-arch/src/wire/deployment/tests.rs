@@ -92,6 +92,7 @@ fn candidate(dir: &Path, steer: bool) -> WireCartridgeManifestJson {
         native_origin: None,
         mode,
         plan_sha256: sha.clone(),
+        fit_knobs_sha256: None,
         capture_sha256: sha.clone(),
         numerical: steer.then_some(crate::wire::fitting::NumericalFitTransaction {
             request_sha256: sha.clone(),
@@ -351,6 +352,29 @@ fn marked_substrate_requires_exhaustive_shutters_bound_to_actual_phase_rows() {
         );
         assert!(cart.bank_release.is_none());
     }
+    // Separate native registers may share the same measured reference. A coincident
+    // interval on an ordinary learned shutter, or distinct physical bytes, is insufficient.
+    let mut pair = proof.clone();
+    let peer = crate::ir_id::ClipboardSlotId::new_local();
+    let shared: Vec<_> = pair.probes.iter().cloned().map(|mut p| { p.slot = peer; p }).collect();
+    pair.probes.extend(shared);
+    let mut physical = cart.clone();
+    assert!(super::verify_shutter_drivers(&physical,&pair).is_err());
+    let row = &mut physical.banks.get_mut(&ThinkingStance.into()).unwrap().get_mut(&layer).unwrap()[0];
+    *row = crate::wire::WireSlotEntryJson {
+        slot_lo: 32, slot_hi: 34,
+        w_gate: vec![vec![1., 0.], vec![-1., 0.]], w_up: vec![vec![1., 0.], vec![-1., 0.]],
+        w_down: vec![vec![0.; 2], vec![0.25; 2]], ..Default::default()
+    };
+    for d in pair.probes.iter_mut().filter_map(|p| p.driver.as_mut()) {
+        d.slot_lo = row.slot_lo;
+        d.slot_hi = row.slot_hi;
+        d.coefficients_sha256 = shutter_driver_sha256(ThinkingStance,layer,row).unwrap();
+    }
+    super::verify_shutter_drivers(&physical,&pair).unwrap();
+    let alias = pair.probes.iter_mut().rev().find_map(|p| p.driver.as_mut()).unwrap();
+    alias.coefficients_sha256 = "0".repeat(64);
+    assert!(super::verify_shutter_drivers(&physical,&pair).is_err());
     cart.bind_dynamic_bank_release(&old.routing, installed, Some(proof), None)
         .unwrap();
     let ready = cart.bank_release.as_ref().unwrap();
