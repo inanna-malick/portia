@@ -324,9 +324,12 @@ fn joined_numeric_literals_preserve_suffixes_and_column_scope() {
             format!("SELECT shipments.weight+(ABS(dispatches.weight)) {physical};"),
             format!("SELECT shipments.weight+((dispatches.weight)) {physical};"),
             format!("SELECT shipments.weight*(-dispatches.weight) {physical};"),
+            format!("SELECT MAX(NOT -shipments.weight) {physical};"),
+            format!("SELECT MAX(shipments.weight,dispatches.weight) {physical};"),
         ],
         must_reject: vec![
             format!("SELECT shipments.weight*(.5e+2+depots.weight) {physical};"),
+            format!("SELECT MAX(shipments.weight,depots.weight) {physical};"),
             format!("SELECT s.weight {aliased} WHERE d.weight=(5.+shipments.weight);"),
             format!("SELECT shipments.weight*(1e+) {physical};"),
             format!("SELECT shipments.weight+((*dispatches.weight)) {physical};"),
