@@ -517,7 +517,6 @@ fn emit_post(
     operands: &[projection::Operand],
     dialect: SqlDialectKind,
 ) {
-    use super::super::super::scoped_rules::atoms;
     let mut leaf = |kind: &str, slot: usize| {
         let arms: Vec<_> = operands.iter().filter_map(|op| op.post_arm(slot)).collect();
         if arms.is_empty() {
@@ -550,81 +549,7 @@ fn emit_post(
             let _ = writeln!(out, "pne_nested_{depth}{kind}::_: {}", arms.join(" | "));
         }
     }
-    let mut template = String::new();
-    emit_full_scoped_select_exprs(&mut template, "pne_", "pne_sc_", &typing, r#""*""#, false);
-    emit_from_tails_ord_and_core(
-        &mut template,
-        "pne_",
-        None,
-        "pne_sc_expr",
-        "pne_sc_proj_expr",
-        "pne_having_expr",
-        "pne_agg_having_expr",
-        "pne_sc_ordering_term",
-        "pne_agg_ordering_term",
-        "pne_ordering_term",
-        false,
-    );
-    // Native Lark rejects a parameter on schema-independent leaves. Propagate
-    // it from guarded columns and nested-query terminals to their callers.
-    let mut inputs = BTreeMap::<&str, Vec<&str>>::new();
-    let mut rule = "";
-    for line in template.lines() {
-        let body = if let Some((name, rhs)) = line
-            .split_once(':')
-            .filter(|(name, _)| name.starts_with("pne_"))
-        {
-            rule = name.trim_end();
-            rhs
-        } else {
-            line
-        };
-        atoms(body, |word, is_atom| {
-            if is_atom && word.starts_with("pne_") {
-                inputs.entry(rule).or_default().push(word);
-            }
-        });
-    }
-    let mut inherited: BTreeSet<_> = inputs
-        .values()
-        .flatten()
-        .copied()
-        .filter(|name| name.starts_with("pne_leaf_") || name.starts_with("pne_nested_"))
-        .collect();
-    loop {
-        let previous = inherited.len();
-        for (&name, deps) in &inputs {
-            if deps.iter().any(|dep| inherited.contains(dep)) {
-                inherited.insert(name);
-            }
-        }
-        if inherited.len() == previous {
-            break;
-        }
-    }
-    for line in template.lines() {
-        let (name, body) = line.split_once(':').unwrap_or(("", line));
-        let name = name.trim_end();
-        // llguidance's native one-use shortcut cannot inline a production
-        // called with a constant parameter. Keep its actual frame entry points.
-        let entry = matches!(
-            name,
-            "pne_sc_expr" | "pne_sc_d0_expr" | "pne_sc_d1_expr"
-        ) || name.starts_with("pne_f_");
-        if entry {
-            let _ = write!(out, "{name}::_: ( ");
-        }
-        atoms(if entry { body } else { line }, |word, is_atom| {
-            out.push_str(word);
-            if is_atom && inherited.contains(word) {
-                out.push_str("::_");
-            }
-        });
-        if entry {
-            out.push_str(" ) %if le(_, 0xffffffffffffffff)");
-        }
-        out.push('\n');
-    }
+    emit_inherited_exprs(out, "pne_", &typing, false);
     for frame in scopes {
         let id = frame.requirements();
         let suffix = frame.suffix();
@@ -634,6 +559,22 @@ fn emit_post(
             bind_constant(out, &format!("{depth}pn_pred_{suffix}"), &format!("pne_sc_{predicate}"), id);
         }
     }
+}
+
+pub(super) fn emit_inherited_exprs(out: &mut String, p: &str, typing: &ScopedColumnTyping, wildcard_seen: bool) {
+    let mut template = String::new();
+    emit_full_scoped_select_exprs(&mut template, p, &format!("{p}sc_"), typing, r#""*""#, false);
+    emit_from_tails_ord_and_core(
+        &mut template, p, None,
+        &format!("{p}sc_expr"), &format!("{p}sc_proj_expr"), &format!("{p}having_expr"),
+        &format!("{p}agg_having_expr"), &format!("{p}sc_ordering_term"),
+        &format!("{p}agg_ordering_term"), &format!("{p}ordering_term"), wildcard_seen,
+    );
+    super::super::super::scoped_rules::inherit_parameter(
+        out, &template, p,
+        |name| name.starts_with("pne_leaf_") || name.starts_with("pne_nested_"),
+        |name| name.strip_prefix(p).is_some_and(|suffix| matches!(suffix, "sc_expr" | "sc_d0_expr" | "sc_d1_expr") || suffix.starts_with("f_")),
+    );
 }
 
 #[cfg(test)]

@@ -1131,3 +1131,113 @@ fn bounded_subquery_predicates_preserve_types_scope_and_remaining_calls() {
         }
     }
 }
+
+#[test]
+fn wide_using_paths_only_expose_qualifiers_already_consumed() {
+    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
+    use lark_bpe_proptest::TraceVerdict;
+
+    let schemas = [
+        ("accounts", vec!["acct_id", "credits"]),
+        ("links", vec!["acct_id", "zone_id"]),
+        ("zones", vec!["zone_id", "quota"]),
+        ("parcels", vec!["weight"]),
+        ("bins", vec!["volume"]),
+        ("depots", vec!["capacity"]),
+        ("routes", vec!["distance"]),
+    ].map(|(name, columns)| TableSchema::new(name, columns.into_iter().map(|col| col_nn(col, "INTEGER")).collect()));
+    let limits = lark_bpe_proptest::worker_parser_limits();
+    let tokenizer = TokenizerHarness::synthetic_byte_bpe(
+        &[b"\"ROUTES\".".to_vec(), b"routes.".to_vec(), b"links.".to_vec()], b"<eos>"
+    ).unwrap();
+    for tier in [ReadGrammarTier::StrictContextFree, ReadGrammarTier::AnalyticalWithCteAndAliases] {
+        let grammar = specialize_portable_lark_for_schemas_with_tier(&schemas, "start: select_stmt \";\"", Mode::Read, SqlDialectKind::Sqlite, &[], None, tier);
+        let verifier = GrammarVerifier::with_limits(tokenizer.clone(), GrammarUnderTest::Lark(extract_lark(grammar)), limits.clone()).unwrap_or_else(|error| panic!("{tier:?} USING grammar: {error}"));
+        for sql in [
+            "SELECT acct_id FROM accounts JOIN links USING (acct_id) WHERE links.zone_id = acct_id;",
+            "SELECT acct_id FROM parcels JOIN accounts ON parcels.weight = accounts.credits JOIN links USING (acct_id) JOIN bins ON bins.volume = acct_id;",
+            "SELECT acct_id,zone_id FROM accounts JOIN links USING (acct_id) JOIN zones USING (zone_id) WHERE zones.quota = acct_id;",
+            "SELECT weight FROM parcels WHERE EXISTS (SELECT 1 FROM accounts JOIN links USING (acct_id) WHERE acct_id = parcels.weight);",
+            "SELECT weight FROM parcels WHERE EXISTS (SELECT 1 FROM accounts JOIN links USING (acct_id) JOIN zones USING (zone_id) WHERE zone_id = parcels.weight);",
+        ] {
+            crate::bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)).unwrap();
+            let verdict = verifier.verify_str_with_item_ceiling(sql, limits.step_max_items).unwrap();
+            assert!(verdict.is_accepted(), "{tier:?} {sql}: {verdict:?}");
+        }
+        // Joining the second owner with ON keeps both zone_id columns.
+        // Only a second USING(zone_id) may introduce that group's bare term.
+        for sql in [
+            "SELECT acct_id FROM accounts JOIN links USING (acct_id) JOIN zones ON links.zone_id=zones.zone_id WHERE zone_id = 1;",
+            "SELECT weight FROM parcels WHERE EXISTS (SELECT 1 FROM accounts JOIN links USING (acct_id) JOIN zones ON links.zone_id=zones.zone_id WHERE zone_id = 1);",
+        ] {
+            assert!(crate::bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)).is_err());
+            let verdict = verifier.verify_str_with_item_ceiling(sql, limits.step_max_items).unwrap();
+            assert!(!verdict.is_accepted(), "{tier:?} {sql}: {verdict:?}");
+        }
+        for prefix in [
+            "SELECT acct_id FROM accounts JOIN links USING (acct_id) WHERE \"ROUTES\".",
+            "SELECT acct_id FROM parcels JOIN accounts ON links.",
+            "SELECT acct_id FROM accounts JOIN links USING (acct_id) JOIN parcels ON routes.",
+            "SELECT acct_id,zone_id FROM accounts JOIN links USING (acct_id) JOIN zones USING (zone_id) GROUP BY routes.",
+            "SELECT weight FROM parcels WHERE EXISTS (SELECT 1 FROM accounts JOIN links USING (acct_id) WHERE routes.",
+        ] {
+            let verdict = verifier.verify_string_greedy(prefix).unwrap();
+            assert!(matches!(verdict, TraceVerdict::MaskRejectedAtStep { .. }), "{tier:?} {prefix}: {verdict:?}");
+        }
+    }
+}
+
+#[test]
+fn wide_post_from_physical_aliases_retain_the_column_type_partition() {
+    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
+    let mut schemas = vec![
+        TableSchema::new("events", vec![col_nn("id", "INTEGER"), col_nn("active", "BOOLEAN")]),
+        TableSchema::new("orders", vec![col_nn("id", "INTEGER"), col_nn("cost", "INTEGER")]),
+    ];
+    schemas.extend((0..5).map(|i| TableSchema::new(format!("room{i}"), vec![col_nn("code", "TEXT")])));
+    let dialect = SqlDialectKind::Postgres;
+    let verifier = build_sql_verifier(specialize_portable_lark_for_schemas_with_tier(
+        &schemas, "start: select_stmt \";\"", Mode::Read, dialect, &[], None, ReadGrammarTier::AnalyticalWithCteAndAliases,
+    ));
+    for (sql, binds) in [
+        ("SELECT orders.id FROM events AS orders WHERE orders.active = TRUE;", true),
+        ("SELECT orders.id FROM events AS orders WHERE events.active = TRUE;", false),
+        ("WITH q AS (SELECT orders.id FROM events AS orders WHERE orders.active = TRUE) SELECT id FROM q;", true),
+        ("SELECT e.id FROM events e WHERE e.id IN (SELECT orders.id FROM events AS orders WHERE orders.active = TRUE);", true),
+        ("WITH q AS (SELECT orders.id FROM events AS orders WHERE room0.code = 'x') SELECT id FROM q;", false),
+        ("SELECT e.id FROM events e WHERE e.id IN (SELECT orders.id FROM events AS orders WHERE room0.code = 'x');", false),
+        ("SELECT e.id FROM events e JOIN orders o ON e.id=o.id WHERE o.cost=1;", true),
+        ("SELECT e.id FROM events e JOIN orders o ON e.id=o.id WHERE id=1;", false),
+        ("SELECT o.id FROM orders o JOIN orders other ON o.id=other.id WHERE o.cost=1;", true),
+        ("SELECT o.id FROM orders o JOIN orders other ON o.id=other.id WHERE cost=1;", false),
+    ] {
+        assert_eq!(crate::bind_sql_for_dialect(sql, dialect, Some(&schemas)).is_ok(), binds, "{sql}");
+        let verdict = verifier.verify_string_greedy(sql).unwrap();
+        assert_eq!(verdict.is_accepted(), binds, "{sql}: {verdict:?}");
+    }
+    let sql = "SELECT orders.id FROM events AS orders WHERE orders.active = 1;";
+    let verdict = verifier.verify_string_greedy(sql).unwrap();
+    assert!(!verdict.is_accepted(), "{sql}: {verdict:?}");
+}
+
+#[test]
+fn wide_all_shared_using_keeps_nested_prefixes_distinct_from_clause_grades() {
+    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
+    let schemas: Vec<_> = (0..7).map(|i| TableSchema::new(format!("src{i}"), vec![
+        col_pk("id", "INTEGER"), col_nn(&format!("value{i}"), "INTEGER"),
+    ])).collect();
+    let grammar = specialize_portable_lark_for_schemas_with_tier(
+        &schemas, "start: select_stmt \";\"", Mode::Read, SqlDialectKind::Sqlite, &[], None,
+        ReadGrammarTier::StrictContextFree,
+    );
+    let verifier = build_sql_verifier(grammar);
+    for (sql, accepted) in [
+        ("SELECT id FROM src0 JOIN src1 USING (id) JOIN src2 USING (id) WHERE src2.value2=id;", true),
+        ("SELECT value0 FROM src0 WHERE EXISTS (SELECT 1 FROM src1 JOIN src2 USING (id) JOIN src3 USING (id) WHERE id=src0.id);", true),
+        ("SELECT value0 FROM src0 WHERE EXISTS (SELECT 1 FROM src1 JOIN src2 USING (id) JOIN src3 USING (id) WHERE id=src6.id);", false),
+    ] {
+        assert_eq!(crate::bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(), accepted, "{sql}");
+        let result = verifier.verify_string_greedy(sql).unwrap();
+        assert_eq!(result.is_accepted(), accepted, "{sql}: {result:?}");
+    }
+}

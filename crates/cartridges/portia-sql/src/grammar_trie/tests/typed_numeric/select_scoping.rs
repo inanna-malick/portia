@@ -1772,3 +1772,156 @@ fn analytical_inner_scalar_coalesce_rejects_ungrouped_column_fallback() {
         }
     }
 }
+
+#[test]
+fn wide_post_from_qualifiers_follow_the_join_prefix() {
+    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
+    let schemas: Vec<_> = (0..9)
+        .map(|i| TableSchema::new(format!("rel{i}"), vec![col_nn(&format!("val{i}"), "INTEGER")]))
+        .collect();
+    let grammar = specialize_portable_lark_for_schemas_with_tier(
+        &schemas, "start: select_stmt \";\"", Mode::Read, SqlDialectKind::Sqlite, &[], None,
+        ReadGrammarTier::StrictContextFree,
+    );
+    let verifier = build_sql_verifier(grammar);
+    for (sql, accepted) in [
+        ("SELECT rel0.val0 FROM rel0 JOIN rel1 ON rel0.val0=rel1.val1;", true),
+        ("SELECT rel0.val0 FROM rel0 JOIN rel1 ON rel2.val2=rel1.val1 JOIN rel2 ON rel2.val2=rel1.val1;", false),
+        ("SELECT rel0.val0 FROM rel0 JOIN rel1 ON rel0.val0=rel1.val1 WHERE rel2.val2=1;", false),
+        ("SELECT rel0.val0 FROM rel0 JOIN rel1 ON rel0.val0=rel1.val1 ORDER BY rel2.val2;", false),
+        ("SELECT rel0.val0 FROM rel0 ORDER BY rel2.val2;", false),
+        ("SELECT rel0.val0 FROM rel0 ORDER BY rel0.val0;", true),
+        ("SELECT rel0.val0 FROM rel0 WHERE EXISTS (SELECT 1 FROM rel1 WHERE rel1.val1=rel0.val0);", true),
+        ("SELECT rel0.val0 FROM rel0 WHERE EXISTS (SELECT 1 FROM rel1 WHERE rel1.val1=rel2.val2);", false),
+        ("SELECT rel0.val0 FROM rel0 WHERE EXISTS (SELECT 1 FROM rel1 JOIN rel2 ON rel0.val0=rel2.val2 WHERE rel1.val1=rel0.val0);", true),
+        ("SELECT rel0.val0 FROM rel0 WHERE EXISTS (SELECT 1 FROM rel1 JOIN rel2 ON rel3.val3=rel2.val2);", false),
+        ("SELECT rel0.val0 FROM rel0 JOIN rel2 ON rel0.val0=rel2.val2 WHERE EXISTS (SELECT 1 FROM rel1 JOIN rel0 ON rel0.val0=rel1.val1 WHERE rel2.val2=rel1.val1);", true),
+        ("SELECT rel0.val0 FROM rel0 WHERE EXISTS (SELECT 1 FROM rel1 JOIN rel1 ON rel1.val1=rel0.val0);", false),
+    ] {
+        assert_eq!(crate::bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(), accepted, "{sql}");
+        let verdict = verifier.verify_string_greedy(sql).unwrap();
+        assert_eq!(verdict.is_accepted(), accepted, "{sql}: {verdict:?}");
+    }
+}
+
+#[test]
+fn wide_post_from_masks_the_unjoined_qualifier_at_its_discriminating_token() {
+    use lark_bpe_proptest::TraceVerdict;
+    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
+    let mut schemas = vec![
+        TableSchema::new("Invoice", vec![col_pk("InvoiceId", "INTEGER")]),
+        TableSchema::new("InvoiceLine", vec![col_nn("InvoiceId", "INTEGER"), col_nn("TrackId", "INTEGER")]),
+        TableSchema::new("Track", vec![col_pk("TrackId", "INTEGER")]),
+    ];
+    schemas.extend((0..6).map(|i| TableSchema::new(format!("other{i}"), vec![col_nn(&format!("v{i}"), "INTEGER")])));
+    let mut tokenizers = vec![synthetic_sql_tokenizer()];
+    if let Some((_, qwen)) = cached_qwen35_tokenizer() {
+        tokenizers.push(qwen);
+    } else {
+        assert!(std::env::var_os("PORTIA_REQUIRE_QWEN_TOKENIZER").is_none(), "Qwen tokenizer fixture required");
+    }
+    for tier in [ReadGrammarTier::StrictContextFree, ReadGrammarTier::AnalyticalWithCteAndAliases] {
+        let lark = extract_lark(specialize_portable_lark_for_schemas_with_tier(
+            &schemas, "start: select_stmt \";\"", Mode::Read, SqlDialectKind::Sqlite, &[], None, tier,
+        ));
+        for tokenizer in &tokenizers {
+            let limits = lark_bpe_proptest::worker_parser_limits();
+            let verifier = GrammarVerifier::with_limits(tokenizer.clone(), GrammarUnderTest::Lark(lark.clone()), limits.clone()).unwrap();
+            for before in [
+                "SELECT Invoice.InvoiceId FROM Invoice INNER JOIN InvoiceLine ON ",
+                "SELECT Invoice.InvoiceId FROM Invoice JOIN InvoiceLine ON Invoice.InvoiceId=InvoiceLine.InvoiceId WHERE ",
+                "SELECT Invoice.InvoiceId FROM Invoice JOIN InvoiceLine ON Invoice.InvoiceId=InvoiceLine.InvoiceId GROUP BY ",
+                "SELECT Invoice.InvoiceId FROM Invoice JOIN InvoiceLine ON Invoice.InvoiceId=InvoiceLine.InvoiceId GROUP BY Invoice.InvoiceId HAVING ",
+                "SELECT Invoice.InvoiceId FROM Invoice JOIN InvoiceLine ON Invoice.InvoiceId=InvoiceLine.InvoiceId ORDER BY ",
+            ] {
+                let bad = format!("{before}Track.");
+                let tokens = tokenizer.tokenize_str(&bad);
+                for verdict in [verifier.verify_token_sequence(&tokens).unwrap(), verifier.verify_token_sequence_canonical(&tokens).unwrap()] {
+                    let TraceVerdict::MaskRejectedAtStep { step_index, token_id, .. } = verdict else {
+                        panic!("{tier:?} must mask the qualifier by its dot: {bad}: {verdict:?}")
+                    };
+                    let trie = tokenizer.tok_env().tok_trie();
+                    let end: usize = tokens[..=step_index].iter().map(|id| trie.token(*id).len()).sum();
+                    assert!(end > before.len() && end <= bad.len(), "masked an earlier valid prefix of {bad} at {end}");
+                    eprintln!("{tier:?} {bad} blocked token {token_id} at byte {end}");
+                }
+                let good = if before.ends_with("HAVING ") || before.ends_with("ON ") || before.ends_with("WHERE ") {
+                    format!("{before}Invoice.InvoiceId=InvoiceLine.InvoiceId;")
+                } else {
+                    format!("{before}Invoice.InvoiceId;")
+                };
+                let verdict = verifier.verify_str_with_item_ceiling(&good, limits.step_max_items).unwrap();
+                assert!(verdict.is_accepted(), "{tier:?} {good}: {verdict:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn wide_post_from_uses_the_final_native_bit_and_retains_the_65_table_fallback() {
+    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
+    for count in [63, 64, 65] {
+        let schemas: Vec<_> = (0..count).map(|i| TableSchema::new(
+            format!("t{i:02}"), vec![col_nn(&format!("v{i:02}"), "INTEGER")],
+        )).collect();
+        let last = count - 1;
+        let present = format!("SELECT t00.v00 FROM t00 JOIN t{last:02} ON t00.v00=t{last:02}.v{last:02} ORDER BY t{last:02}.v{last:02};");
+        let absent = format!("SELECT t00.v00 FROM t00 JOIN t01 ON t00.v00=t01.v01 WHERE t{last:02}.v{last:02}=1;");
+        let nested = format!("SELECT t{last:02}.v{last:02} FROM t{last:02} WHERE EXISTS (SELECT t01.v01,t00.v00 FROM t00 JOIN t01 ON t00.v00=t01.v01 WHERE t{last:02}.v{last:02}=t00.v00);");
+        let tiers: &[ReadGrammarTier] = if count == 63 {
+            &[ReadGrammarTier::StrictContextFree]
+        } else {
+            &[ReadGrammarTier::StrictContextFree, ReadGrammarTier::AnalyticalWithCteAndAliases]
+        };
+        for &tier in tiers {
+            let grammar = specialize_portable_lark_for_schemas_with_tier(
+                &schemas, "start: select_stmt \";\"", Mode::Read, SqlDialectKind::Sqlite, &[], None, tier,
+            );
+            let verifier = build_sql_verifier(grammar);
+            for (sql, binds, accepted) in [(&present, true, true), (&nested, true, true), (&absent, false, count == 65)] {
+                assert_eq!(crate::bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(), binds);
+                let verdict = verifier.verify_string_greedy(sql).unwrap();
+                assert_eq!(verdict.is_accepted(), accepted, "{tier:?} {sql}: {verdict:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn wide_post_from_correlated_alias_can_shadow_an_enclosing_source() {
+    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
+    let schemas: Vec<_> = (0..7)
+        .map(|i| TableSchema::new(format!("r{i}"), vec![col_nn(&format!("v{i}"), "INTEGER")]))
+        .collect();
+    let verifier = build_sql_verifier(specialize_portable_lark_for_schemas_with_tier(
+        &schemas, "start: select_stmt \";\"", Mode::Read, SqlDialectKind::Sqlite, &[], None,
+        ReadGrammarTier::AnalyticalWithCteAndAliases,
+    ));
+    for (operand, valid) in [("r2.v2", true), ("r3.v3", false)] {
+        let sql = format!("SELECT r0.v0 FROM r0 JOIN r2 ON r0.v0=r2.v2 WHERE EXISTS (SELECT 1 FROM r1 AS x JOIN r0 ON r0.v0=x.v1 WHERE {operand}=x.v1);");
+        assert_eq!(crate::bind_sql_for_dialect(&sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(), valid);
+        let verdict = verifier.verify_string_greedy(&sql).unwrap();
+        assert_eq!(verdict.is_accepted(), valid, "{sql}: {verdict:?}");
+    }
+}
+
+#[test]
+fn wide_post_from_requires_the_disclosed_table_even_when_its_fields_are_unknown() {
+    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
+    let schemas: Vec<_> = (0..7).map(|i| TableSchema::new(format!("r{i}"), vec![])).collect();
+    for tier in [ReadGrammarTier::StrictContextFree, ReadGrammarTier::AnalyticalWithCteAndAliases] {
+        let verifier = build_sql_verifier(specialize_portable_lark_for_schemas_with_tier(
+            &schemas, "start: select_stmt \";\"", Mode::Read, SqlDialectKind::Sqlite, &[], None, tier,
+        ));
+        for (operand, valid) in [("r0.unknown", true), ("r2.unknown", false)] {
+            let sql = format!("SELECT * FROM r0 JOIN r1 ON {operand}=r1.unknown;");
+            let verdict = verifier.verify_string_greedy(&sql).unwrap();
+            assert_eq!(verdict.is_accepted(), valid, "{tier:?} {sql}: {verdict:?}");
+            if tier == ReadGrammarTier::AnalyticalWithCteAndAliases {
+                let cte = format!("WITH sample_rows(v) AS (SELECT r0.unknown FROM r0 JOIN r1 ON {operand}=r1.unknown) SELECT v FROM sample_rows;");
+                let verdict = verifier.verify_string_greedy(&cte).unwrap();
+                assert_eq!(verdict.is_accepted(), valid, "{tier:?} {cte}: {verdict:?}");
+            }
+        }
+    }
+}

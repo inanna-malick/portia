@@ -87,6 +87,126 @@ fn intern_atoms<'a>(body: &'a str, lexemes: &mut Lexemes<'a>, out: &mut String) 
     out.push_str(&body[copied..i]);
 }
 
+/// Thread the native table word through callers of a scope-sensitive leaf.
+/// Lexical/constant rules cannot accept a native parameter.
+pub(super) fn inherit_parameter(
+    out: &mut String,
+    template: &str,
+    prefix: &str,
+    leaf: impl Fn(&str) -> bool,
+    entry: impl Fn(&str) -> bool,
+) {
+    use std::collections::{BTreeMap, BTreeSet};
+    // Native Lark rejects a parameter on schema-independent leaves. Propagate
+    // it from guarded columns and nested-query terminals to their callers.
+    let mut inputs = BTreeMap::<&str, Vec<&str>>::new();
+    let mut rule = "";
+    for line in template.lines() {
+        let body = if let Some((name, rhs)) = line
+            .split_once(':')
+            .filter(|(name, _)| name.starts_with(prefix))
+        {
+            rule = name.trim_end();
+            rhs
+        } else {
+            line
+        };
+        atoms(body, |word, is_atom| {
+            if is_atom && (word.starts_with(prefix) || leaf(word)) {
+                inputs.entry(rule).or_default().push(word);
+            }
+        });
+    }
+    let mut inherited: BTreeSet<_> = inputs
+        .values()
+        .flatten()
+        .copied()
+        .filter(|name| leaf(name))
+        .collect();
+    loop {
+        let previous = inherited.len();
+        for (&name, deps) in &inputs {
+            if deps.iter().any(|dep| inherited.contains(dep)) {
+                inherited.insert(name);
+            }
+        }
+        if inherited.len() == previous {
+            break;
+        }
+    }
+    for line in template.lines() {
+        let (name, body) = line.split_once(':').unwrap_or(("", line));
+        let name = name.trim_end();
+        // llguidance's native one-use shortcut cannot inline a production
+        // called with a constant parameter. Keep its actual frame entry points.
+        let entry = entry(name);
+        if entry {
+            let _ = write!(out, "{name}::_: ( ");
+        }
+        atoms(if entry { body } else { line }, |word, is_atom| {
+            out.push_str(word);
+            if is_atom && inherited.contains(word) {
+                out.push_str("::_");
+            }
+        });
+        if entry {
+            out.push_str(" ) %if le(_, 0xffffffffffffffff)");
+        }
+        out.push('\n');
+    }
+}
+
+/// The wide Read entry mounts one root. Avoid interning and shipping copied
+/// expression families which that particular schema and root never call.
+pub(super) fn reachable_rules(grammar: &str) -> String {
+    use std::collections::{HashMap, HashSet};
+    let mut definitions = HashMap::<&str, Vec<&str>>::new();
+    let mut current = None;
+    for line in grammar.lines() {
+        let trimmed = line.trim_start();
+        if let Some((name, _, rhs)) = header(line) {
+            current = Some(name);
+            definitions.entry(name).or_default().push(rhs);
+        } else if trimmed.starts_with('|') {
+            if let Some(name) = current {
+                definitions.entry(name).or_default().push(trimmed);
+            }
+        } else if !trimmed.is_empty() && !trimmed.starts_with('#') && !trimmed.starts_with("//") {
+            // The public specializer accepts custom Lark entries. Keep their
+            // directives, attributes and imports intact if they use other forms.
+            return grammar.to_owned();
+        }
+    }
+    if !definitions.contains_key("start") {
+        return grammar.to_owned();
+    }
+    let mut pending = vec!["start"];
+    let mut live = HashSet::new();
+    while let Some(name) = pending.pop() {
+        if live.insert(name) {
+            for &rhs in &definitions[name] {
+                atoms(rhs, |word, atom| {
+                    if atom && definitions.contains_key(word) && !live.contains(word) {
+                        pending.push(word);
+                    }
+                });
+            }
+        }
+    }
+    let mut out = String::with_capacity(grammar.len());
+    let mut keep = false;
+    for line in grammar.lines() {
+        if let Some((name, _, _)) = header(line) {
+            keep = live.contains(name);
+        }
+        if keep {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 /// Lower schema-dependent fragments surrounding the verified, prelowered SQL core.
 pub(super) fn bounded_read(parser: &str, catalog: &str) -> String {
     const CORE: &str = include_str!(concat!(env!("OUT_DIR"), "/bounded_read.lark"));

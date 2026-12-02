@@ -80,3 +80,406 @@ pub(super) fn emit(
     }
     let _ = writeln!(out, "catalog_named_alias_stmt: {}", aliases.join(" | "));
 }
+
+/// A wide analytical frame carries the *visible spelling*, including a catalog
+/// name introduced by AS. The source's original name disappears when aliased.
+pub(super) fn emit_wide(out: &mut String, relations: &[CompiledReadRelationSpec], schemas: &[&super::TableSchema],
+    dialect: super::SqlDialectKind, partition: &super::super::SelectExprColumnPartition,
+    unique: Option<&std::collections::BTreeSet<&str>>, has_catalog_columns: bool) {
+    let mut qualified = vec![r#"( OPEN_QUALIFIER_IDENT "." ) %if le(_, 0xffffffffffffffff)"#.to_owned()];
+    for (i, rel) in relations.iter().enumerate() {
+        let table = &rel.tbl_term_name;
+        let _ = writeln!(out, "WIDE_IMPLICIT_ALIAS_{i}: IMPLICIT_ALIAS & ( /[ \\n]/ {table} )\nwide_alias_decl_{i}: K_AS {table} | WIDE_IMPLICIT_ALIAS_{i}");
+        qualified.push(format!(r#"( {table} "." ) %if bit_set({i})"#));
+    }
+    let _ = writeln!(out, "aw_leaf_dot::_: {}", qualified.join(" | "));
+    // A qualified known field is a single lexer token on a wide catalog.
+    // Match that boundary for a wildcard or a projected column of a shadow
+    // CTE, whose fields may differ from those of the physical relation.
+    out.push_str(r#"AW_CATALOG_STAR: SCHEMA_TABLE_IDENT /[ \n]?\.[ \n]?\*/
+AW_PROJECTED_FIELD: SCHEMA_TABLE_IDENT /[ \n]?\.[ \n]?/ ( IDENTIFIER | QUOTED_IDENT )
+"#);
+    out.push_str("AW_OPEN_IMPLICIT: IMPLICIT_ALIAS & ( /[ \\n]/ OPEN_QUALIFIER_IDENT )\naw_alias: K_AS OPEN_QUALIFIER_IDENT | AW_OPEN_IMPLICIT\naw_aliased: table_name aw_alias\naw_derived_query: \"(\" ( anal_plain_stmt | anal_compound ) \")\"\naw_derived: aw_derived_query aw_alias?\naw_cte: ANAL_OPEN_CTE aw_alias?\n");
+    emit_post_expressions(out, relations, schemas, dialect, partition, unique, has_catalog_columns);
+    emit_inner_predicate(out, has_catalog_columns);
+    // Each projection class returns to the clause tail inside its actual FROM
+    // frame. Inner alias/derived scopes inherit the outer names for correlation.
+    use super::joins::{Chain, Prefix, RequiredAlias, ScopedDeclarations, Sources};
+    let packed = relations.len() <= HOPS_BIT as usize;
+    if packed {
+        emit_compact_hops(out, relations);
+    }
+    for (key, first_bare, first_other, first_decl, later_other, later_decl, max, required, alias, inherit, ends) in [
+        ("bare", true, None, None, None, None, 0, 0, RequiredAlias::None, false, &["so", "ao"][..]),
+        ("one", true, Some("aw_aliased"), Some("table_name"), None, None, 0, 0, RequiredAlias::None, false, &["s", "a", "g"][..]),
+        ("alias", false, Some("aw_aliased"), Some("table_name"), None, None, 0, 0, RequiredAlias::None, false, &["s", "a", "g", "w"][..]),
+        ("phys", true, Some("aw_aliased"), Some("table_name"), Some("aw_aliased"), Some("table_name"), super::MAX_JOIN_HOPS, 0, RequiredAlias::None, false, &["s", "a", "g"][..]),
+        ("body", true, Some("aw_aliased | aw_cte"), Some("table_name | ANAL_OPEN_CTE"), Some("aw_aliased | aw_cte"), Some("table_name | ANAL_OPEN_CTE"), super::MAX_JOIN_HOPS, 0, RequiredAlias::None, false, &["s", "a", "g"][..]),
+        ("derived", false, Some("aw_derived"), Some("aw_derived_query"), Some("aw_aliased | aw_derived"), Some("table_name | aw_derived_query"), super::MAX_JOIN_HOPS, 0, RequiredAlias::None, false, &["s", "a", "g"][..]),
+        ("joined", true, Some("aw_aliased"), Some("table_name"), Some("aw_aliased"), Some("table_name"), super::MAX_JOIN_HOPS, 1, RequiredAlias::Anywhere, false, &["s", "a", "g"][..]),
+        ("distinct", true, Some("aw_aliased"), Some("table_name"), Some("aw_aliased"), Some("table_name"), super::MAX_JOIN_HOPS, 1, RequiredAlias::Anywhere, false, &["s", "a", "g"][..]),
+        ("ctesingle", true, Some("aw_aliased | aw_cte"), Some("table_name | ANAL_OPEN_CTE"), None, None, 0, 0, RequiredAlias::None, false, &["where_only", "w"][..]),
+        ("inner", true, Some("aw_aliased | aw_derived"), Some("table_name | aw_derived_query"), Some("aw_aliased | aw_derived"), Some("table_name | aw_derived_query"), super::MAX_JOIN_HOPS, 0, RequiredAlias::Second, true, &["s", "a", "g", "where_only"][..]),
+    ] {
+        if key == "inner" && !has_catalog_columns {
+            continue;
+        }
+        let (ending, constraint) = match key {
+            "joined" => ("ar", "wide_anal_repeat_on"),
+            "distinct" => ("at", "wide_anal_join_on"),
+            "alias" | "bare" | "phys" | "one" => ("ap", "wide_anal_phys_on"),
+            "inner" => ("wi", "wide_anal_inner_on"),
+            _ => ("aw", "wide_anal_on"),
+        };
+        let chain = Chain {
+            first: Sources { bare: first_bare, other: first_other },
+            later: Sources { bare: true, other: later_other },
+            alias, constraint, cross: key != "inner", max,
+        };
+        let prefix = Prefix { first_unread: None, required, leading: 0, constraint };
+        let decl = ScopedDeclarations { first: first_decl, later: later_decl, inherit_outer: inherit };
+        for &end in ends {
+            let entry = format!("aw_{key}_{end}");
+            if packed {
+                emit_compact_entry(out, &entry, key, end, max);
+            } else {
+                let source = if inherit { format!("{entry}_source") } else { entry.clone() };
+                chain.emit_scoped(out, &source, relations, prefix, Some(&format!("{ending}_{end}")), decl);
+                if inherit {
+                    let shadow = super::super::nested::outer_shadow_entries(out, &entry, &source, relations.len(), max);
+                    let _ = writeln!(out, "{entry}::_: {shadow}::_ %if le(_, 0xffffffffffffffff)");
+                }
+            }
+        }
+    }
+    out.push_str("wide_anal_on::_: aw_on::_ %if le(_, 0xffffffffffffffff)\nwide_anal_join_on::_: at_on::_ %if le(_, 0xffffffffffffffff)\nwide_anal_repeat_on::_: ar_on::_ %if le(_, 0xffffffffffffffff)\nwide_anal_phys_on::_: ap_on::_ %if le(_, 0xffffffffffffffff)\nwide_anal_inner_on::_: wi_on::_ %if le(_, 0xffffffffffffffff)\n");
+    if relations.iter().any(|rel| rel.unscoped_wildcard_seen) {
+        let mut fresh = Vec::new();
+        let mut joined = vec!["( aw_aliased | aw_cte ) aw_body_s_1::0".to_owned()];
+        let mut declared = Vec::new();
+        for (i, rel) in relations.iter().enumerate() {
+            let bit = 1_u64 << i;
+            joined.push(format!("{} aw_body_s_1::{bit:#x}", rel.tbl_term_name));
+            declared.push(format!("wide_alias_decl_{i} aw_body_s_1::{bit:#x}"));
+            if !rel.unscoped_wildcard_seen {
+                fresh.push(format!("{} aw_s::{bit:#x}", rel.tbl_term_name));
+            }
+        }
+        joined.push(format!("( table_name | ANAL_OPEN_CTE ) ( {} )", declared.join(" | ")));
+        let unseen: Vec<_> = relations.iter().filter(|r| !r.unscoped_wildcard_seen)
+            .map(|r| r.tbl_term_name.as_str()).collect();
+        let mut base = vec!["aw_alias_w".to_owned()];
+        base.extend(fresh.iter().map(|arm| arm.replace("aw_s::", "ap_s::")));
+        let mut body = vec!["aw_ctesingle_w".to_owned(), "ANAL_UNSEEN_NAME aw_s::0".into()];
+        body.extend(fresh);
+        body.extend(joined);
+        let aliases = (0..relations.len()).map(|i| format!("wide_alias_decl_{i} aw_s::{:#x}", 1_u64 << i)).collect::<Vec<_>>().join(" | ");
+        let ending_aliases = (0..relations.len()).map(|i| format!("wide_alias_decl_{i} aw_end::{:#x}", 1_u64 << i)).collect::<Vec<_>>().join(" | ");
+        let _ = writeln!(out, "aw_shadow_alias_end: aw_alias aw_end::0 | {ending_aliases}");
+        let after_alias = format!("( aw_alias aw_s::0 | {aliases} )");
+        if !unseen.is_empty() {
+            let source = format!("( {} ) {after_alias}", unseen.join(" | "));
+            base.push(source.replace("aw_s::", "ap_s::"));
+            body.push(source);
+        }
+        body.push(format!("ANAL_UNSEEN_NAME {after_alias}"));
+        let _ = writeln!(out, "aw_alias_wild: {}\naw_body_wild: {}", base.join(" | "), body.join(" | "));
+    }
+    if has_catalog_columns {
+        out.push_str("wide_anal_alias_inner_scalar::_: anal_inner_head ( anal_inner_value col_alias_opt K_FROM aw_inner_s::_ | anal_inner_agg col_alias_opt K_FROM aw_inner_a::_ | anal_inner_group_agg col_alias_opt K_FROM aw_inner_g::_ ) %if le(_, 0xffffffffffffffff)\nwide_anal_alias_inner_exists::_: anal_inner_head anal_inner_item ( \",\" anal_inner_item ){0,5} K_FROM aw_inner_where_only::_ %if le(_, 0xffffffffffffffff)\n");
+    }
+}
+
+// Up to 53 visible names fit beside a three-bit remaining-hop count, a
+// clause ending, a relation namespace and three flags. A larger catalog
+// uses Chain's explicit control states and all 64 native bits for names.
+const HOPS_BIT: u32 = 53;
+const END_BIT: u32 = 56;
+const SOURCE_BIT: u32 = 59;
+const NEED_ALIAS: u32 = 61;
+const NEED_JOIN: u32 = 62;
+const WITH_ON: u32 = 63;
+const ENDINGS: [&str; 8] = ["s", "a", "g", "w", "so", "ao", "where_only", "end"];
+
+/// A nested SELECT can reenter a pending analytical production while Lark
+/// is compiling its body. The compiler represents such a recursion with an
+/// unconditional placeholder; its optimizer only forwards an identity
+/// argument. Apply each update on a private caller edge, then forward the
+/// resulting word into the shared production, as for physical bind_constant.
+pub(super) fn protect_frame_updates(out: &mut String, grammar: &str) {
+    use super::super::super::scoped_rules::atoms;
+    let mut edges = std::collections::BTreeMap::new();
+    let mut owner = "";
+    for line in grammar.lines() {
+        if let Some((name, _)) = line.split_once(':') {
+            let name = name.trim_end();
+            if !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+                owner = name;
+            }
+        }
+        let mut cursor = 0;
+        atoms(line, |word, token| {
+            cursor += word.len();
+            let updates = line[cursor..].strip_prefix("::").is_some_and(|rhs| !rhs.starts_with('_'));
+            let frame = ["aw_", "ap_", "at_", "ar_", "wi_", "wide_anal_", "pne_nested_"].iter().any(|prefix| word.starts_with(prefix));
+            if token && updates && frame {
+                let id = edges.len();
+                let edge = edges.entry((owner, word)).or_insert(id);
+                let _ = write!(out, "aw_bind_{edge}");
+            } else {
+                out.push_str(word);
+            }
+        });
+        out.push_str(&line[cursor..]);
+        out.push('\n');
+    }
+    for ((_, target), id) in edges {
+        let _ = writeln!(out, "aw_bind_{id}::_: {target}::_ %if le(_, 0xffffffffffffffff)");
+    }
+}
+
+fn emit_inner_predicate(out: &mut String, has_catalog_columns: bool) {
+    // Reuse the bounded analytical scalar operand used by the original
+    // correlated SELECT. Its fields gain a physical frame, not additional
+    // expression nesting or additional scalar-call depth.
+    let core = super::super::super::PORTABLE_SQL_EXPR_CORE_LARK_GRAMMAR;
+    let mut template = String::from("wi_field: aw_leaf_dot? column_name\n");
+    for line in core.lines().filter(|line| line.starts_with("anal_inner_atom ") || line.starts_with("anal_inner_value ")) {
+        template.push_str(&line.replace("anal_inner_", "wi_").replace("physical_col", "wi_field"));
+        template.push('\n');
+    }
+    template.push_str(concat!(
+        "wi_cmp: wi_value ( cmp_op wi_value | IS_PRED | LIKE_OP wi_value | BETWEEN_OP wi_value K_AND wi_value | IN_OP ( pne_nested_scalar | wi_value ( \",\" wi_value )* ) \")\" )?\n",
+        "wi_term: K_NOT? ( wi_cmp | EXISTS_OPEN pne_nested_exists \")\" | \"(\" wi_pred \")\" )\n",
+        "wi_pred: wi_term ( BOOL_LOGIC_OP wi_term )*\nwi_where: K_WHERE wi_pred\n",
+        "wi_where_only: wi_where?\n",
+        "wi_s: wi_where? aw_group? aw_order? limit_tail?\n",
+        "wi_a: wi_where? ( aw_group | K_HAVING aw_agg_having_expr )? aw_order? limit_tail?\n",
+        "wi_g: wi_where? aw_group aw_order? limit_tail?\n",
+    ));
+    let using = if has_catalog_columns { " | anal_using" } else { "" };
+    let _ = writeln!(template, "wi_on: K_ON wi_pred{using}");
+    super::super::super::scoped_rules::inherit_parameter(out, &template, "wi_",
+        |rule| rule.starts_with("aw_") || rule.starts_with("pne_nested_"),
+        |rule| matches!(rule, "wi_s" | "wi_a" | "wi_g" | "wi_where_only" | "wi_on"));
+}
+
+/// An open CTE can define new columns. A physical alias retains the catalog
+/// type partition; a physical JOIN also requires bare columns to be unique.
+/// Keep that distinction at the column leaves of a shared expression family.
+fn emit_post_expressions(out: &mut String, relations: &[CompiledReadRelationSpec], schemas: &[&super::TableSchema],
+    dialect: super::SqlDialectKind, partition: &super::super::SelectExprColumnPartition,
+    unique: Option<&std::collections::BTreeSet<&str>>, has_catalog_columns: bool) {
+    use super::super::{PhysicalScope, SelectExprColumnPartition, SubqueryBudget};
+    use super::super::super::numeric_exprs::{column_homonym_key, partition_columns_by_homonym};
+    let types = match partition {
+        SelectExprColumnPartition::AllUntyped => [None, Some("column_name"), Some("column_name"), None],
+        SelectExprColumnPartition::Typed { num_term_def, non_num_term_def, text_term_def, bool_term_def } => [
+            num_term_def.as_ref().map(|_| "num_column_name"),
+            non_num_term_def.as_ref().map(|_| "non_num_column_name"),
+            text_term_def.as_ref().map(|_| "text_column_name"),
+            bool_term_def.as_ref().map(|_| "bool_column_name"),
+        ],
+    };
+    let mut sets = partition_columns_by_homonym(schemas.iter().flat_map(|s| &s.columns), dialect);
+    sets.strictly_non_numeric.extend(sets.homonym_mixed);
+    let unique_sets = [sets.strictly_numeric, sets.strictly_non_numeric, sets.strictly_text, sets.strictly_boolean];
+    let unique_terms = ["JOIN_UNIQ_NUM_COL_IDENT", "JOIN_UNIQ_NON_NUM_COL_IDENT", "JOIN_UNIQ_STR_COL_IDENT", "JOIN_UNIQ_BOOL_COL_IDENT"];
+    let packed = relations.len() <= HOPS_BIT as usize;
+    let mut families: [Vec<Option<String>>; 4] = Default::default();
+    for (i, kind) in ["num", "other", "text", "bool"].into_iter().enumerate() {
+        let open = matches!(i, 1 | 2).then_some("aw_leaf_dot? any_name".to_owned());
+        let single = if dialect == super::SqlDialectKind::Postgres {
+            types[i].map(|c| format!("aw_leaf_dot? {c}"))
+        } else {
+            matches!(i, 1 | 2).then_some("aw_leaf_dot? column_name".to_owned())
+        };
+        let mut joined: Vec<_> = types[i].into_iter().map(|c| format!("aw_leaf_dot {c}")).collect();
+        // Homonyms can have different types in different physical relations.
+        // Qualifying the name recovers its exact per-table column partition.
+        let mut qualified = Vec::new();
+        for (ordinal, rel) in relations.iter().enumerate() {
+            let term = match i {
+                0 => rel.num_term_name.as_deref(),
+                1 | 2 if rel.untyped_any => Some("any_name"),
+                1 => rel.non_num_term_name.as_deref(),
+                2 => rel.text_term_name.as_deref(),
+                _ => rel.bool_term_name.as_deref(),
+            };
+            if let Some(term) = term {
+                qualified.push(format!(r#"( {} "." {term} ) %if bit_set({ordinal})"#, rel.tbl_term_name));
+            }
+        }
+        if !qualified.is_empty() {
+            let leaf = format!("aw_leaf_qualified_{kind}");
+            let _ = writeln!(out, "{leaf}::_: {}", qualified.join(" | "));
+            joined.push(leaf);
+        }
+        let repeated = (!joined.is_empty()).then(|| joined.join(" | "));
+        if unique.is_some_and(|names| unique_sets[i].iter().any(|c| names.contains(column_homonym_key(c, dialect).as_str()))) {
+            joined.push(unique_terms[i].to_owned());
+        }
+        let choices = [open, single, (!joined.is_empty()).then(|| joined.join(" | ")), repeated];
+        if packed {
+            let leaf = format!("aw_leaf_{kind}");
+            let mut arms = Vec::new();
+            for (style, body) in choices.into_iter().enumerate() {
+                if let Some(body) = body {
+                    let rhs = body.replace("aw_leaf_dot", "aw_leaf_dot::_");
+                    let rhs = rhs.replace(&format!("aw_leaf_qualified_{kind}"), &format!("aw_leaf_qualified_{kind}::_"));
+                    arms.push(format!("( {rhs} ) %if eq([62:64], {style})"));
+                }
+            }
+            if arms.is_empty() {
+                families[0].push(None);
+            } else {
+                let _ = writeln!(out, "{leaf}::_: {}", arms.join(" | "));
+                families[0].push(Some(leaf));
+            }
+        } else {
+            for (family, choice) in families.iter_mut().zip(choices) {
+                family.push(choice);
+            }
+        }
+    }
+    for (style, (prefix, columns)) in ["aw", "ap", "at", "ar"].into_iter().zip(families).enumerate() {
+        if columns.is_empty() {
+            for ending in ENDINGS.into_iter().chain(["on"]) {
+                let _ = writeln!(out, "{prefix}_{ending}::_: aw_{ending}::bit_or({:#x}) %if le(_, 0xffffffffffffffff)", (style as u64) << 62);
+            }
+            continue;
+        }
+        let [num_col_ref_rhs, non_num_col_ref_rhs, text_col_ref_rhs, bool_col_ref_rhs]: [Option<String>; 4] = columns.try_into().unwrap_or_else(|_| unreachable!("four column types"));
+        let typing = super::ScopedColumnTyping { dialect, physical_scope: Some(PhysicalScope::WideFrame),
+            num_col_ref_rhs, non_num_col_ref_rhs, text_col_ref_rhs, bool_col_ref_rhs };
+        let mut template = String::new();
+        super::emit_full_scoped_select_exprs(&mut template, &format!("{prefix}_"), &format!("{prefix}_sc_"), &typing, r#"aw_leaf_dot "*""#, true);
+        let group_key = format!("{prefix}_group_key");
+        let order_key = format!("{prefix}_order_key");
+        let output_name = if has_catalog_columns { "AJ_OUTPUT_NAME" } else { "any_name" };
+        let using = if has_catalog_columns { " | anal_using" } else { "" };
+        let _ = writeln!(template, "{group_key}: {prefix}_sc_proj_expr | {output_name}\n{order_key}: {prefix}_ordering_term | {output_name} SORT_DIR?");
+        let _ = writeln!(template, "{prefix}_on: K_ON {prefix}_sc_expr{using}\n{prefix}_where: K_WHERE {prefix}_sc_expr\n{prefix}_group: K_GROUP K_BY {group_key} ( \",\" {group_key} )* ( K_HAVING {prefix}_expr )?\n{prefix}_order: K_ORDER K_BY {order_key} ( \",\" {order_key} )*");
+        for (name, tail) in [("s", "where? group? order?"), ("a", "where? ( group | K_HAVING agg_having_expr )? order?"),
+            ("g", "where? group order?"), ("w", "( where group? | group ) order?"), ("so", "where? group? order"), ("ao", "where? ( group | K_HAVING agg_having_expr )? order"), ("end", "order?")] {
+            let body = tail.split(' ').map(|w| if w.as_bytes()[0].is_ascii_lowercase() { format!("{prefix}_{w}") } else { w.to_owned() }).collect::<Vec<_>>().join(" ");
+            let _ = writeln!(template, "{prefix}_{name}: {body} limit_tail?");
+        }
+        let _ = writeln!(template, "{prefix}_where_only: {prefix}_where?");
+        if packed {
+            let fields = (1u64 << relations.len()) - 1;
+            template = template.replace("pne_nested_", "aw_nested_");
+            for budget in SubqueryBudget::ALL {
+                let depth = budget.prefix();
+                for k in ["scalar", "exists"] {
+                    let _ = writeln!(out, "aw_nested_{depth}{k}::_: pne_nested_{depth}{k}::bit_and({fields:#x}) %if le(_, 0xffffffffffffffff)");
+                }
+            }
+        }
+        let tag = format!("{prefix}_");
+        super::super::super::scoped_rules::inherit_parameter(out, &template, &tag,
+            |name| name.starts_with("aw_leaf_") || name.starts_with("pne_nested_") || name.starts_with("aw_nested_"),
+            |name| name.strip_prefix(&tag).is_some_and(|suffix| suffix == "on" || ENDINGS.contains(&suffix)));
+    }
+}
+
+fn emit_compact_entry(out: &mut String, name: &str, key: &str, end: &str, max: usize) {
+    let end = ENDINGS.iter().position(|&e| e == end).expect("analytical ending");
+    let (source, first, needs_alias, needs_join) = match key {
+        "bare" => (0, "bare", false, false),
+        "alias" => (0, "alias", false, false),
+        "one" | "phys" => (0, "physical", false, false),
+        "body" | "ctesingle" => (1, "body", false, false),
+        "derived" => (2, "derived", false, false),
+        "joined" => (0, "physical", true, true),
+        "distinct" => (0, "distinct", true, true),
+        "inner" => (3, "inner", true, false),
+        _ => unreachable!("analytical source shape"),
+    };
+    let end = if key == "joined" { end + 3 } else { end };
+    let control = ((max as u64) << HOPS_BIT) | ((end as u64) << END_BIT)
+        | (source << SOURCE_BIT) | ((needs_alias as u64) << NEED_ALIAS)
+        | ((needs_join as u64) << NEED_JOIN);
+    if key == "inner" {
+        let _ = writeln!(out, "{name}::_: aw_first_{first}::bit_or({control:#x}) %if le(_, 0xffffffffffffffff)");
+    } else {
+        let _ = writeln!(out, "{name}: aw_first_{first}::{control:#x}");
+    }
+}
+
+fn emit_compact_hops(out: &mut String, relations: &[CompiledReadRelationSpec]) {
+    let fields = (1u64 << relations.len()) - 1;
+    let all = "le(_, 0xffffffffffffffff)";
+    let mut first = Vec::new();
+    let mut next = Vec::new();
+    let mut explicit = Vec::new();
+    let mut implicit = Vec::new();
+    let mut actual = Vec::new();
+    for (i, rel) in relations.iter().enumerate() {
+        let consumed = format!("{} aw_after::set_bit({i})", rel.tbl_term_name);
+        first.push(format!("( {consumed} ) %if {all}"));
+        next.push(format!("( {consumed} ) %if bit_clear({i})"));
+        explicit.push(format!("( {} aw_after_alias::set_bit({i}) ) %if {all}", rel.tbl_term_name));
+        implicit.push(format!("( WIDE_IMPLICIT_ALIAS_{i} aw_after_alias::set_bit({i}) ) %if {all}"));
+        if 2 * relations.len() <= HOPS_BIT as usize {
+            // Physical occurrence and visible spelling differ after AS. The
+            // distinct-source branch uses both masks when they fit, so a
+            // globally unique bare column cannot refer to two occurrences.
+            let visited = i + relations.len();
+            let both = (1u64 << i) | (1u64 << visited);
+            actual.push(format!("( {} aw_after::bit_or({both:#x}) ) %if and(bit_clear({i}), bit_clear({visited})) | ( {} aw_distinct_alias::set_bit({visited}) ) %if bit_clear({visited})", rel.tbl_term_name, rel.tbl_term_name));
+        }
+    }
+    let _ = writeln!(out, "aw_first_bare::_: {}\naw_next_bare::_: {}", first.join(" | "), next.join(" | "));
+    // AS has the same spelling for every declaration. Consume it before
+    // predicting a catalog name to keep that whole set out of the source row.
+    let _ = writeln!(out, "aw_declare::_: ( K_AS aw_explicit::_ | aw_implicit::_ ) %if {all}\naw_explicit::_: {}\naw_implicit::_: {}", explicit.join(" | "), implicit.join(" | "));
+    for (name, body) in [
+        ("alias", "aw_aliased aw_after_alias::_ | table_name aw_declare::_"),
+        ("cte", "aw_cte aw_after_alias::_ | ANAL_OPEN_CTE aw_declare::_"),
+        ("derived", "aw_derived aw_after_alias::_ | aw_derived_query aw_declare::_"),
+        ("physical", "aw_first_bare::_ | aw_first_alias::_"),
+        ("body", "aw_first_physical::_ | aw_first_cte::_"),
+        ("inner_source", "aw_first_physical::_ | aw_first_derived::_"),
+    ] {
+        let _ = writeln!(out, "aw_first_{name}::_: ( {body} ) %if {all}");
+    }
+    let shadow = super::super::nested::outer_shadow_entries(out, "aw_inner", "aw_first_inner_source", relations.len(), super::MAX_JOIN_HOPS);
+    let _ = writeln!(out, "aw_first_inner::_: {shadow}::_ %if {all}");
+    let distinct = format!("and(eq([{SOURCE_BIT}:{NEED_ALIAS}], 0), and(bit_set({NEED_JOIN}), lt([{END_BIT}:{SOURCE_BIT}], 3)))");
+    let ordinary = if actual.is_empty() {
+        let _ = writeln!(out, "aw_first_distinct::_: aw_first_physical::_ %if {all}");
+        all.to_owned()
+    } else {
+        let _ = writeln!(out, "aw_first_distinct::_: {}\naw_distinct_alias::_: ( aw_alias aw_after_alias::_ | aw_declare::_ ) %if {all}", actual.join(" | "));
+        format!("not({distinct})")
+    };
+    // If the first correlated source is bare, its second source must have
+    // an alias. Other physical joins may defer the first alias to a later hop.
+    let extra = if actual.is_empty() { String::new() } else { format!(" | aw_first_distinct::_ %if {distinct}") };
+    let _ = writeln!(out, "aw_next_source::_: aw_first_alias::_ %if {ordinary} | aw_next_bare::_ %if and({ordinary}, or(ne([{SOURCE_BIT}:{NEED_ALIAS}], 3), bit_clear({NEED_ALIAS}))) | aw_first_cte::_ %if eq([{SOURCE_BIT}:{NEED_ALIAS}], 1) | aw_first_derived::_ %if ge([{SOURCE_BIT}:{NEED_ALIAS}], 2){extra}");
+    let _ = writeln!(out, "aw_join_op::_: ( JOIN_OP aw_next_source::set_bit({WITH_ON}) ) %if {all} | ( CROSS_JOIN aw_next_source::clear_bit({WITH_ON}) ) %if ne([{SOURCE_BIT}:{NEED_ALIAS}], 3)");
+    let _ = writeln!(out, "aw_after_alias::_: aw_after::clear_bit({NEED_ALIAS}) %if {all}\naw_after::_: ( aw_join_check::_ aw_resume::_ ) %if bit_set({WITH_ON}) | aw_resume::_ %if bit_clear({WITH_ON})");
+    let styles = [
+        ("aw", format!("and(gt([{SOURCE_BIT}:{NEED_ALIAS}], 0), lt([{SOURCE_BIT}:{NEED_ALIAS}], 3))")),
+        ("wi", format!("eq([{SOURCE_BIT}:{NEED_ALIAS}], 3)")),
+        ("ap", format!("and(eq([{SOURCE_BIT}:{NEED_ALIAS}], 0), bit_clear({NEED_JOIN}))")),
+        ("at", distinct),
+        ("ar", format!("and(eq([{SOURCE_BIT}:{NEED_ALIAS}], 0), and(bit_set({NEED_JOIN}), ge([{END_BIT}:{SOURCE_BIT}], 3)))")),
+    ];
+    let checks: Vec<_> = styles.iter().map(|(p, guard)| format!("{p}_on::bit_and({fields:#x}) %if {guard}")).collect();
+    let _ = writeln!(out, "aw_join_check::_: {}", checks.join(" | "));
+    let mut resume = vec![format!("aw_join_op::decr([{HOPS_BIT}:{END_BIT}]) %if gt([{HOPS_BIT}:{END_BIT}], 0)")];
+    for (i, ending) in ENDINGS.iter().enumerate() {
+        resume.push(format!("aw_finish_{ending}::_ %if and(eq([{END_BIT}:{SOURCE_BIT}], {i}), and(bit_clear({NEED_ALIAS}), or(bit_clear({NEED_JOIN}), lt([{HOPS_BIT}:{END_BIT}], {}))))", super::MAX_JOIN_HOPS));
+        let clauses: Vec<_> = styles.iter().filter(|(p, _)| *p != "wi" || matches!(*ending, "s" | "a" | "g" | "where_only")).map(|(p, guard)| {
+            let ending = if *p == "ar" && (3..6).contains(&i) { ENDINGS[i - 3] } else { ending };
+            format!("{p}_{ending}::bit_and({fields:#x}) %if {guard}")
+        }).collect();
+        let _ = writeln!(out, "aw_finish_{ending}::_: {}", clauses.join(" | "));
+    }
+    let _ = writeln!(out, "aw_resume::_: {}", resume.join(" | "));
+    let wildcard_join = ((super::MAX_JOIN_HOPS as u64) << HOPS_BIT)
+        | (1u64 << SOURCE_BIT) | (1u64 << NEED_JOIN);
+    let _ = writeln!(out, "aw_body_s_1::_: aw_resume::bit_or({wildcard_join:#x}) %if {all}");
+}

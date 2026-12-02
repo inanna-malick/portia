@@ -993,8 +993,11 @@ pub(in crate::grammar_trie) fn assemble_specialized_portable_lark(
     out.push_str("table_name\t: SCHEMA_TABLE_IDENT\n");
     let _ = writeln!(out, "column_name\t: {column_rhs}");
     let scoped_read = mode == Mode::Read && dedup.len() <= super::select_scoping::MAX_SCOPED_QUALIFIER_RELATIONS;
-    if scoped_read {
+    let wide_read = mode == Mode::Read && !scoped_read && dedup.len() <= u64::BITS as usize;
+    if scoped_read || wide_read {
         terminal_defs.push(super::keywords_and_idents::open_qualifier_terminal(&dedup, dialect));
+    }
+    if scoped_read {
         out.push_str("qualifier_dot: OPEN_QUALIFIER_IDENT \".\"\ncatalog_wildcard: \"*\"\n");
     } else {
         out.push_str("qualifier_dot: any_name \".\"\ncatalog_wildcard: \"*\" | table_name \".\" \"*\"\n");
@@ -1022,7 +1025,10 @@ pub(in crate::grammar_trie) fn assemble_specialized_portable_lark(
         tier == super::ReadGrammarTier::AnalyticalWithCteAndAliases,
         has_catalog_columns,
         scoped_read,
+        wide_read,
     );
+    let qualified = if wide_read && qual_rules.has_qual_any { " | qual_any_col" } else { "" };
+    let _ = writeln!(out, "physical_col: column_name | qualifier_dot column_name{qualified}");
     emit_typed_expr_rules(
         &mut out,
         &mut terminal_defs,
@@ -1070,6 +1076,9 @@ pub(in crate::grammar_trie) fn assemble_specialized_portable_lark(
     let lark = if compact_parser {
         out.push_str(PORTABLE_SQL_EXPR_CORE_LARK_GRAMMAR);
         out.push_str(&catalog);
+        if wide_read {
+            out = super::scoped_rules::reachable_rules(&out);
+        }
         super::scoped_rules::share_relation_scopes(&out)
     } else {
         super::scoped_rules::bounded_read(&out, &catalog)
