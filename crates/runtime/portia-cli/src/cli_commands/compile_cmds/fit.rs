@@ -1,6 +1,7 @@
 //! Rust owns both ends of the numerical request. Offline and synchronous callers use the same verifier.
 pub(super) mod pin_projection;
 mod staged;
+mod backend;
 mod native_source;
 use anyhow::{ensure, Context, Result};
 use portia_compiler::cartridge_compile::category_v2::CategoryV2CompileInputSpec;
@@ -13,7 +14,6 @@ use portia_compiler::lowering::StageEvidenceArchive;
 use portia_compiler::cartridge_compile::category_v2::NativeRealization;
 use std::{
     path::{Path, PathBuf},
-    process::Command,
 };
 
 #[derive(Debug, Copy, Clone, clap::ValueEnum)]
@@ -423,34 +423,21 @@ pub(super) fn compile(input: &Path, out: &Path, args: &FitArgs, mode: FitMode, r
     args.report(&manifest)
 }
 
-fn run_numerical(req:&Path,rsp:&Path,args:&FitArgs)->Result<()> {
-            let python = std::env::var_os("PORTIA_PYTHON").unwrap_or_else(|| "python3".into());
-            let mut worker = Command::new(python);
-            worker
-                .args(["-m", "mech_interp.circuit_gpu_fitter", "--request"])
-                .arg(req)
-                .arg("--response")
-                .arg(rsp);
-            if let Some(p) = &args.installed_checkpoint {
-                worker.arg("--checkpoint").arg(p);
-            }
-            if let Some(device) = args.fit_device {
-                worker.arg("--device").arg(device.worker_name());
-            }
-            let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts");
-            let mut path = vec![scripts];
-            if let Some(previous) = std::env::var_os("PYTHONPATH") {
-                path.extend(std::env::split_paths(&previous));
-            }
-            worker.env("PYTHONPATH", std::env::join_paths(path)?);
-            ensure!(
-                worker
-                    .status()
-                    .context("starting the numerical stage fitter")?
-                    .success(),
-                "numerical fit failed; archived request at {}",
-                req.display()
-            );
+fn run_numerical(req: &Path, rsp: &Path, args: &FitArgs) -> Result<()> {
+    let backend = backend::FitterBackend::discover()?;
+    let mut worker = backend.command()?;
+    worker.args(["-m", "mech_interp.circuit_gpu_fitter", "--request"])
+        .arg(req).arg("--response").arg(rsp);
+    if let Some(p) = &args.installed_checkpoint {
+        worker.arg("--checkpoint").arg(p);
+    }
+    if let Some(device) = args.fit_device {
+        worker.arg("--device").arg(device.worker_name());
+    }
+    ensure!(
+        worker.status().context("starting the numerical stage fitter")?.success(),
+        "numerical fit failed; archived request at {}", req.display()
+    );
     Ok(())
 }
 

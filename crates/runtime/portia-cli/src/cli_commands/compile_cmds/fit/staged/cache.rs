@@ -3,6 +3,7 @@ use super::*;
 use portia_compiler::lowering::online::observations::ObservationGeometry;
 
 pub(super) fn measure_geometry(
+    backend: &FitterBackend,
     device: Option<super::super::FitDevice>,
     layout: &OnlineLayout,
     checkpoint: &Path,
@@ -48,22 +49,13 @@ print(json.dumps(dict(device=device, hardware=hardware, packages=packages, worke
          ("NVIDIA_TF32_OVERRIDE", "TORCH_ALLOW_TF32_CUBLAS_OVERRIDE", "CUBLAS_WORKSPACE_CONFIG",
           "ONEDNN_MAX_CPU_ISA", "MKL_CBWR")}), sort_keys=True))
 "#;
-    // Match the module search order of Run::launch. The cache must describe the
-    // actual worker selected by PORTIA_PYTHON, including for an automatic device.
-    let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts");
-    let mut paths = vec![scripts.clone()];
-    if let Some(p) = std::env::var_os("PYTHONPATH") {
-        paths.extend(std::env::split_paths(&p));
-    }
-    let python = std::env::var_os("PORTIA_PYTHON").unwrap_or_else(|| "python3".into());
-    let output = Command::new(python)
-        .env("PYTHONPATH", std::env::join_paths(paths)?)
+    let output = backend.command()?
         .args([
             "-c",
             DESCRIBE,
             device.map(|d| d.worker_name()).unwrap_or(""),
         ])
-        .arg(scripts)
+        .arg(&backend.scripts)
         .output()?;
     ensure!(
         output.status.success(),

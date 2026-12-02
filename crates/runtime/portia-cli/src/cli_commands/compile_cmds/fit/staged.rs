@@ -1,7 +1,7 @@
 //! Execute physically staged fits in dependency order and archive each mounted readback.
 mod relational;
 mod cache;
-use super::FitArgs;
+use super::{backend::FitterBackend, FitArgs};
 use portia_compiler::lowering::online::observations::{self, ImportedObservations, ObservationGeometry};
 use anyhow::{ensure, Context, Result};
 use portia_compiler::cartridge_compile::{
@@ -19,7 +19,6 @@ use std::{
     borrow::Cow,
     collections::BTreeSet,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 pub(super) fn layout(
@@ -92,6 +91,7 @@ struct Run<'a> {
     substrate: &'a SubstrateMount,
     geometry: ObservationGeometry,
     device: String,
+    backend: FitterBackend,
     imported: ImportedObservations,
 }
 type FittedGroup = (PreparedFit, FittedCandidate);
@@ -141,15 +141,8 @@ impl Run<'_> {
     }
 
     fn launch(&self, req: &Path, rsp: &Path) -> Result<()> {
-        let python = std::env::var_os("PORTIA_PYTHON").unwrap_or_else(|| "python3".into());
-        let mut cmd = Command::new(python);
-        let mut paths = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts")];
-        if let Some(p) = std::env::var_os("PYTHONPATH") {
-            paths.extend(std::env::split_paths(&p));
-        }
-        cmd.env("PYTHONPATH", std::env::join_paths(paths)?)
-            .env("PORTIA_CLI_BIN", std::env::current_exe()?)
-            .args(["-m", "mech_interp.circuit_gpu_fitter", "--stage-forward"])
+        let mut cmd = self.backend.command()?;
+        cmd.args(["-m", "mech_interp.circuit_gpu_fitter", "--stage-forward"])
             .arg(req)
             .arg("--response")
             .arg(rsp)
@@ -423,10 +416,11 @@ pub(super) fn run(
         .map(|path| StageEvidenceArchive::open_detached(path, &substrate).map(|(_,dirs)| dirs))
         .transpose()?.unwrap_or_default();
     let traversal = StageTraversal::for_online(&layout, mode, substrate, &selection)?;
-    let (device,geometry) = cache::measure_geometry(args.fit_device, &layout, &installed)?;
+    let backend = FitterBackend::discover()?;
+    let (device,geometry) = cache::measure_geometry(&backend, args.fit_device, &layout, &installed)?;
     let imported = ImportedObservations::from_archive(&sources,&geometry)?;
     let run = Run {
-        imported, geometry, device,
+        imported, geometry, device, backend,
         input,
         category,
         args,
