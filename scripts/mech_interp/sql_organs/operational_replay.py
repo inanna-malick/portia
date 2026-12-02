@@ -140,7 +140,7 @@ def _decode_spans(raw_spans, tokenizer):
             raise ValueError(f'span {index} invalid forced Post thinking close')
         if any(not b for b in parts):
             raise ValueError(f'span {index} has empty checkpoint token bytes')
-        if native_close:
+        if native_close and b''.join(parts) != text.encode():
             decoder = IncrementalUtf8Decoder()
             parts = [decoder.decode(b).encode() for b in parts[:-1]] + [b'</think>']
             if b''.join(parts) != text.encode():

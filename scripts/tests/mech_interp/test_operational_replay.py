@@ -162,6 +162,14 @@ class OperationalReplayTests(unittest.TestCase):
         emission.update(token_ids=[], span_tokens=[len(opener), len(opener)])
         with self.assertRaisesRegex(ValueError, 'forced Post closer'):
             load_operational_tapes(meta, PostTokenizer())
+        # A completed scalar retains the original physical BPE offsets in its byte map.
+        ids = [*opener.encode(), 0xC3, 0xA9, 259]
+        span.update(text=opener + 'é</think>', token_ids=ids)
+        dec['generated_plan_line'] = 'é'
+        thought.update(text=span['text'], token_ids=ids)
+        emission.update(text='é', token_ids=[0xC3, 0xA9], span_tokens=[len(opener), len(opener) + 2])
+        tape, = load_operational_tapes(meta, PostTokenizer())
+        self.assertEqual(tape.spans[tape.history_size].byte_edges[len(opener) + 1], len(opener) + 1)
 
     def test_xray_preserves_open_thinking_bpe_before_the_native_close(self):
         from mech_interp.branch_tree_xray import BranchWireSpan, _resolve_token_spans
