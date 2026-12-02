@@ -1,6 +1,7 @@
 //! Multi-dialect `sqlx` connection pool (`LiveSqlxPool`), bounded streaming read execution,
 //! lossless cell decoding, and transaction-guarded write enforcement (`SqlxMultiDbBackend`).
 
+mod aggregate_inputs;
 pub(crate) mod executor;
 pub(crate) mod row_decode;
 pub(crate) mod sqlite_read;

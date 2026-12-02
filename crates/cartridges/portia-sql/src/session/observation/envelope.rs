@@ -165,6 +165,8 @@ struct DriverObservationWire {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     read_completeness: Option<portia_core::ReadCompleteness>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    null_elimination: Option<crate::NullElimination>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     repeated_read: Option<Box<RepeatedRead>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     write_commit_receipt: Option<Box<WriteCommitReceipt>>,
@@ -197,6 +199,7 @@ pub struct DriverObservation {
     pub write_confirm: WriteConfirmState,
     pub is_chat_continuation: bool,
     pub execution_limit_hit: Option<SqlExecutionLimitHit>,
+    pub null_elimination: Option<crate::NullElimination>,
     pub read_completeness: Option<portia_core::ReadCompleteness>,
     pub repeated_read: Option<Box<RepeatedRead>>,
     pub write_commit_receipt: Option<Box<WriteCommitReceipt>>,
@@ -310,7 +313,7 @@ impl DriverObservation {
             || matches!(self.operation, Some(ObservationOperation::SqlWrite(_))) && self.mode != Mode::Write {
             return Err("operation does not match observation mode");
         }
-        if (self.read_completeness.is_some() || self.execution_limit_hit.is_some() || self.repeated_read.is_some())
+        if (self.null_elimination.is_some() || self.read_completeness.is_some() || self.execution_limit_hit.is_some() || self.repeated_read.is_some())
             && !(self.ok && self.mode == Mode::Read) {
             return Err("read metadata requires a successful Read");
         }
@@ -394,6 +397,7 @@ impl DriverObservation {
             is_chat_continuation: false,
             execution_limit_hit: None,
             read_completeness: None,
+            null_elimination: None,
             repeated_read: None,
             write_commit_receipt: None,
             task_committed_writes: None,
@@ -594,6 +598,12 @@ impl DriverObservation {
     #[must_use]
     pub fn with_rows_affected(mut self, rows_affected: usize) -> Self {
         self.rows_affected = rows_affected;
+        self.checked()
+    }
+
+    #[must_use]
+    pub(crate) fn with_null_elimination(mut self, observation: crate::NullElimination) -> Self {
+        self.null_elimination = Some(observation);
         self.checked()
     }
 

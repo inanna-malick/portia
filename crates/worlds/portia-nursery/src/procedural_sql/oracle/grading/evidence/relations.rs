@@ -256,6 +256,7 @@ fn aggregate_receipts(reads: Reads<'_>, names: &[&str]) -> Vec<(String, WireVisi
                 operands.push((
                     projected.to_string(),
                     WireVisiblePage {
+                        null_elimination: Default::default(),
                         relation: project(&page.relation, &[index]),
                         rows_truncated: false,
                     },
@@ -592,6 +593,7 @@ mod tests {
             let pages: Vec<_> = queries
                 .iter()
                 .map(|s| WireVisiblePage {
+                    null_elimination: Default::default(),
                     relation: query_sqlite_relation(&db, s).unwrap(),
                     rows_truncated: false,
                 })

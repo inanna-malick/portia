@@ -293,131 +293,59 @@ pub(super) fn emit_homonym_qualified_join_rules(
     emit_expr_family(out, "jn_sc_", &join_typing, true, false, open_aliases);
     emit_agg_expr_rules(out, "jn_", "jn_sc_", &join_typing);
 
-    let _ = writeln!(
-        out,
-        concat!(
-            "jn_hop\t: join_operator table_or_subquery jn_join_constraint\n",
-            "jn_hop_opt2\t: ( jn_hop ( jn_hop )? )?\n",
-            "jn_hop_1to3\t: jn_hop jn_hop_opt2"
-        )
-    );
-
     let mut join_clause_branches = Vec::new();
     let require_unread_in_join =
         rel_specs.iter().any(|r| !r.allowed_single) && rel_specs.iter().any(|r| r.allowed_single);
-    let unread_join_terms = if require_unread_in_join && multi_table_available {
-        let unread_names: Vec<&str> = rel_specs
-            .iter()
-            .filter(|r| r.allowed_single)
-            .map(|r| dedup_schemas[r.schema_idx].table_name.as_str())
-            .collect();
-        let read_names: Vec<&str> = rel_specs
-            .iter()
-            .filter(|r| !r.allowed_single)
-            .map(|r| dedup_schemas[r.schema_idx].table_name.as_str())
-            .collect();
-        compile_schema_ident_terminal(unread_names, "UNREAD_JOIN_TBL_IDENT", dialect).map(|u_def| {
-            terminal_defs.push(u_def);
-            let r_term = compile_schema_ident_terminal(read_names, "READ_JOIN_TBL_IDENT", dialect)
-                .map(|r_def| {
-                    terminal_defs.push(r_def);
-                    "READ_JOIN_TBL_IDENT"
-                });
-            ("UNREAD_JOIN_TBL_IDENT", r_term)
-        })
-    } else {
-        None
-    };
+    if require_unread_in_join && rel_specs.len() > u64::BITS as usize {
+        for (unread, term) in [
+            (true, "UNREAD_JOIN_TBL_IDENT"),
+            (false, "READ_JOIN_TBL_IDENT"),
+        ] {
+            let names = rel_specs
+                .iter()
+                .filter(|r| r.allowed_single == unread)
+                .map(|r| dedup_schemas[r.schema_idx].table_name.as_str());
+            if let Some(decl) = compile_schema_ident_terminal(names, term, dialect) {
+                terminal_defs.push(decl);
+            }
+        }
+    }
 
     let typed_shared = match all_schemas_using {
         Some(AllSchemasUsing::TypedShared(s)) => Some(s),
         _ => None,
     };
+    use super::analytical::joins::CatalogHops;
+    let ordinary = "jn_join_constraint";
     if multi_table_available {
+        join_clause_branches.extend(CatalogHops::Ordinary(ordinary).emit(
+            out,
+            "jn_bare_source",
+            rel_specs,
+            false,
+            None,
+        ));
         if let Some(shared) = typed_shared {
-            let _ = writeln!(
-                out,
-                "jn_all_uhop\t: join_operator table_or_subquery {}",
-                shared.using_clause
-            );
-        }
-        if let Some((u_term, r_term_opt)) = unread_join_terms {
-            join_clause_branches.push(format!("{u_term} jn_hop_1to3"));
-            if let Some(r_term) = r_term_opt {
-                let _ = writeln!(
-                    out,
-                    "jn_rhop_opt2\t: ( join_operator {r_term} jn_join_constraint ( join_operator {r_term} jn_join_constraint )? )?"
-                );
-                join_clause_branches.push(format!(
-                    "{r_term} jn_rhop_opt2 join_operator {u_term} jn_join_constraint jn_hop_opt2"
-                ));
-            }
-            if let Some(shared) = typed_shared {
-                let u_sh = &shared.using_clause;
-                if shared.cols.len() == 1 {
-                    join_clause_branches.push(format!(
-                        "{u_term} jn_all_uhop ( jn_hop ( jn_hop )? | jn_all_uhop jn_hop )"
-                    ));
-                    if let Some(r_term) = r_term_opt {
-                        join_clause_branches.push(format!(
-                            "{r_term} join_operator {u_term} {u_sh} ( jn_hop ( jn_hop )? | jn_all_uhop jn_hop )"
-                        ));
-                        join_clause_branches.push(format!(
-                            "{r_term} join_operator {r_term} {u_sh} ( join_operator {u_term} jn_join_constraint ( jn_hop )? | join_operator {u_term} {u_sh} jn_hop | join_operator {r_term} {u_sh} join_operator {u_term} jn_join_constraint )"
-                        ));
-                    }
-                } else {
-                    join_clause_branches
-                        .push(format!("{u_term} jn_all_uhop jn_hop ( jn_hop )?"));
-                    if let Some(r_term) = r_term_opt {
-                        join_clause_branches.push(format!(
-                            "{r_term} join_operator {u_term} {u_sh} jn_hop ( jn_hop )?"
-                        ));
-                        join_clause_branches.push(format!(
-                            "{r_term} join_operator {r_term} {u_sh} join_operator {u_term} jn_join_constraint ( jn_hop )?"
-                        ));
-                    }
-                }
-            }
-        } else {
-            join_clause_branches.push("table_or_subquery jn_hop_1to3".to_string());
-            if let Some(shared) = typed_shared {
-                if shared.cols.len() == 1 {
-                    join_clause_branches.push(
-                        "table_or_subquery jn_all_uhop ( jn_hop ( jn_hop )? | jn_all_uhop jn_hop )"
-                            .to_string(),
-                    );
-                } else {
-                    join_clause_branches
-                        .push("table_or_subquery jn_all_uhop jn_hop ( jn_hop )?".to_string());
-                }
-            }
+            let mixed = CatalogHops::Mixed {
+                using: &shared.using_clause,
+                ordinary,
+                composite: shared.cols.len() != 1,
+            };
+            join_clause_branches.extend(mixed.emit(out, "jn_mixed_source", rel_specs, false, None));
         }
     }
-    for rspec in rel_specs.iter().filter(|r| r.has_self_fk) {
-        let tbl = &rspec.tbl_term_name;
-        if let Some((u_term, r_term_opt)) = unread_join_terms {
-            if rspec.allowed_single {
-                join_clause_branches.push(format!(
-                    "{tbl} K_AS {self_a_lit} join_operator {tbl} K_AS {self_b_lit} jn_join_constraint jn_hop_opt2"
-                ));
-            } else if r_term_opt.is_some() {
-                join_clause_branches.push(format!(
-                    "{tbl} K_AS {self_a_lit} join_operator {tbl} K_AS {self_b_lit} jn_join_constraint jn_rhop_opt2 join_operator {u_term} jn_join_constraint jn_hop_opt2"
-                ));
-            } else {
-                join_clause_branches.push(format!(
-                    "{tbl} K_AS {self_a_lit} join_operator {tbl} K_AS {self_b_lit} jn_join_constraint join_operator {u_term} jn_join_constraint jn_hop_opt2"
-                ));
-            }
-        } else if multi_table_available {
-            join_clause_branches.push(format!(
-                "{tbl} K_AS {self_a_lit} join_operator {tbl} K_AS {self_b_lit} jn_join_constraint jn_hop_opt2"
-            ));
-        } else {
-            join_clause_branches.push(format!(
-                "{tbl} K_AS {self_a_lit} join_operator {tbl} K_AS {self_b_lit} jn_join_constraint"
-            ));
+    for (index, rel) in rel_specs.iter().enumerate().filter(|(_, r)| r.has_self_fk) {
+        let table = &rel.tbl_term_name;
+        let pair =
+            format!("{table} K_AS {self_a_lit} join_operator {table} K_AS {self_b_lit} {ordinary}");
+        if !require_unread_in_join || rel.allowed_single {
+            join_clause_branches.push(pair.clone());
+        }
+        if multi_table_available {
+            let closed = Some((pair.as_str(), rel.allowed_single));
+            let name = format!("jn_self_source_{index}");
+            join_clause_branches
+                .extend(CatalogHops::Ordinary(ordinary).emit(out, &name, rel_specs, false, closed));
         }
     }
 
@@ -486,7 +414,6 @@ pub(super) fn emit_homonym_qualified_join_rules(
         &wildcard_qual,
         discovered_pairs,
         typed_shared,
-        unread_join_terms,
         analytical_aliases,
     );
     // Distinct aliased sources and catalog JOINs use the same typed projections.

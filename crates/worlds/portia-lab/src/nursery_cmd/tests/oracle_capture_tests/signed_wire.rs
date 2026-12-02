@@ -132,6 +132,7 @@ fn verify_attendance_disclosure(
             relation,
             rows_truncated: false,
             repeated_unchanged: false,
+            ..
         } = parse_sql_tool_response_wire(&span.text).map_err(anyhow::Error::msg)?
         {
             days_seen |= relation.rows.len() == 2
@@ -208,7 +209,6 @@ impl WireRun<'_> {
             let outcome = outcome.with_context(|| {
                 format!("{} {label}/n{id} {}", self.model, tree.channel.cli_slug())
             })?;
-            drop(worker);
             let trace = &outcome.receipt;
             let next = outcome.next_frontier;
             let wire: Vec<_> = next.wire_history.iter().cloned().collect();
@@ -233,12 +233,12 @@ impl WireRun<'_> {
             );
             ensure!(socket.text == physical.system_envelope() && physical.caller == tree.channel);
             if !socket.token_ids.is_empty() {
-                let expected_width = if tree.channel.is_subagent() { 20 } else { 19 };
-                ensure!(
-                    socket.token_ids.len() == expected_width,
-                    "wrong SQLite socket token width"
-                );
+                let tokenizer = tokenizers::Tokenizer::from_bytes(worker.effective_tokenizer_json()?)
+                    .map_err(anyhow::Error::msg)?;
+                let expected = tokenizer.encode(socket.text.as_str(), false).map_err(anyhow::Error::msg)?;
+                ensure!(socket.token_ids == expected.get_ids(), "SQLite socket differs from the checkpoint tokenization");
             }
+            drop(worker);
             let expected_change = node
                 .parent_node_id()
                 .map(|parent| tree.nodes[parent].session.access_mode)

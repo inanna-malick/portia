@@ -1,0 +1,351 @@
+//! A material JOIN tail inherits the names of bare physical sources.
+//! An aliased source leaves its physical spelling available for another hop.
+use super::CompiledReadRelationSpec;
+use std::fmt::Write;
+
+#[derive(Clone, Copy)]
+pub(in super::super) struct Sources<'a> {
+    pub bare: bool,
+    /// Derived relations, aliased physical tables or noncatalog CTE names.
+    pub other: Option<&'a str>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(in super::super) enum RequiredAlias {
+    None,
+    /// The qualified projection branch requires at least one table alias.
+    Anywhere,
+    /// A bare first relation in a correlated inner source needs an aliased next relation.
+    Second,
+}
+
+pub(in super::super) struct Chain<'a> {
+    pub first: Sources<'a>,
+    pub later: Sources<'a>,
+    pub alias: RequiredAlias,
+    pub constraint: &'a str,
+    pub cross: bool,
+    pub max: usize,
+}
+
+/// The first unread relation can appear after an initial run of read
+/// relations. Positions count from the base source, at zero.
+#[derive(Clone, Copy)]
+pub(in super::super) struct Prefix<'a> {
+    pub first_unread: Option<usize>,
+    pub required: usize,
+    pub leading: usize,
+    pub constraint: &'a str,
+}
+
+impl Prefix<'_> {
+    /// Catalogs wider than the native occurrence mask keep their existing
+    /// binder-checked table-name language, including the unread partition.
+    fn wide_table(self, position: usize) -> &'static str {
+        match self.first_unread {
+            Some(first) if first == position => "UNREAD_JOIN_TBL_IDENT",
+            Some(first) if position < first => "READ_JOIN_TBL_IDENT",
+            _ => "table_name",
+        }
+    }
+
+    fn permits(self, position: usize, relation: &CompiledReadRelationSpec) -> bool {
+        match self.first_unread {
+            Some(first) if position <= first => relation.allowed_single == (position == first),
+            _ => true,
+        }
+    }
+}
+
+impl Chain<'_> {
+    pub(in super::super) fn emit(
+        &self,
+        out: &mut String,
+        name: &str,
+        relations: &[CompiledReadRelationSpec],
+    ) {
+        self.emit_with_prefix(out, name, relations, 1, self.constraint)
+    }
+
+    /// The legacy subquery source allows a leading run of shared-key USING
+    /// clauses followed by ordinary ON clauses. Both share one occupancy mask.
+    pub(in super::super) fn emit_with_prefix(
+        &self,
+        out: &mut String,
+        name: &str,
+        relations: &[CompiledReadRelationSpec],
+        required: usize,
+        leading_constraint: &str,
+    ) {
+        self.emit_pattern(
+            out,
+            name,
+            relations,
+            Prefix {
+                first_unread: None,
+                required,
+                leading: required,
+                constraint: leading_constraint,
+            },
+        );
+    }
+
+    pub(in super::super) fn emit_pattern(
+        &self,
+        out: &mut String,
+        name: &str,
+        relations: &[CompiledReadRelationSpec],
+        prefix: Prefix<'_>,
+    ) {
+        let bounded = relations.len() <= u64::BITS as usize;
+        let mut initial = Vec::new();
+        if let Some(other) = self.first.other {
+            initial.push(format!("( {other} ) {name}_1::0"));
+        }
+        if self.first.bare {
+            let tag = if self.alias == RequiredAlias::None {
+                ""
+            } else {
+                "_needs_alias"
+            };
+            if bounded {
+                for (index, rel) in relations
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, rel)| prefix.permits(0, rel))
+                {
+                    initial.push(format!(
+                        "{} {name}{tag}_1::{:#x}",
+                        rel.tbl_term_name,
+                        1_u64 << index
+                    ));
+                }
+            } else {
+                initial.push(format!("{} {name}{tag}_1::0", prefix.wide_table(0)));
+            }
+        }
+        let _ = writeln!(out, "{name}: {}", initial.join(" | "));
+        for hop in 1..=self.max {
+            let next = hop + 1;
+            if hop < self.max {
+                // llguidance requires a parameter-forwarding rule when an
+                // optional tail is entered with a nonidentity argument.
+                let optional = if hop < prefix.required { "" } else { "?" };
+                let _ = writeln!(out, "{name}_more_{hop}::_: {name}_{next}::_{optional} %if le(_, 0xffffffffffffffff)");
+            }
+            let constraint = if hop <= prefix.leading {
+                prefix.constraint
+            } else {
+                self.constraint
+            };
+            self.emit_hop(out, name, relations, hop, false, constraint, prefix);
+            if self.alias == RequiredAlias::Anywhere
+                || (self.alias == RequiredAlias::Second && hop == 1)
+            {
+                self.emit_hop(out, name, relations, hop, true, constraint, prefix);
+            }
+        }
+    }
+
+    fn emit_hop(
+        &self,
+        out: &mut String,
+        name: &str,
+        relations: &[CompiledReadRelationSpec],
+        hop: usize,
+        needs_alias: bool,
+        constraint: &str,
+        prefix: Prefix<'_>,
+    ) {
+        let tag = if needs_alias { "_needs_alias" } else { "" };
+        let mut modes = Vec::new();
+        for (mode, op, tail) in [("on", "JOIN_OP", constraint), ("cross", "CROSS_JOIN", "")] {
+            if mode == "cross" && !self.cross {
+                continue;
+            }
+            let body = format!("{name}{tag}_{mode}_{hop}");
+            modes.push(format!("{op} {body}::_"));
+            let mut arms = Vec::new();
+            let other = if needs_alias && self.alias == RequiredAlias::Second {
+                Some("anal_aliased_rel")
+            } else {
+                self.later.other
+            };
+            if let Some(other) = other {
+                let more = if hop < self.max {
+                    format!(" {name}_more_{hop}::_")
+                } else {
+                    String::new()
+                };
+                arms.push(format!(
+                    "( ( {other} ) {tail}{more} ) %if le(_, 0xffffffffffffffff)"
+                ));
+            }
+            if self.later.bare
+                && (!needs_alias || (self.alias == RequiredAlias::Anywhere && hop < self.max))
+            {
+                let successor = if hop == self.max {
+                    None
+                } else if needs_alias {
+                    Some(format!(" {name}_needs_alias_{}", hop + 1))
+                } else {
+                    Some(format!(" {name}_more_{hop}"))
+                };
+                if relations.len() <= u64::BITS as usize {
+                    for (index, rel) in relations
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, rel)| prefix.permits(hop, rel))
+                    {
+                        let more = successor
+                            .as_ref()
+                            .map(|next| format!("{next}::set_bit({index})"))
+                            .unwrap_or_default();
+                        arms.push(format!(
+                            "( {} {tail}{more} ) %if bit_clear({index})",
+                            rel.tbl_term_name
+                        ));
+                    }
+                } else {
+                    let more = successor
+                        .map(|next| format!("{next}::_"))
+                        .unwrap_or_default();
+                    arms.push(format!(
+                        "( {} {tail}{more} ) %if le(_, 0xffffffffffffffff)",
+                        prefix.wide_table(hop)
+                    ));
+                }
+            }
+            let _ = writeln!(out, "{body}::_: {}", arms.join(" | "));
+        }
+        // Once every bare table has been used, even the next JOIN keyword is
+        // impossible. Mask it here so the parser never reaches a dead row.
+        let guard = if self.later.other.is_some() || relations.len() > u64::BITS as usize {
+            "le(_, 0xffffffffffffffff)".to_owned()
+        } else if prefix.first_unread.is_some_and(|first| hop <= first) {
+            let alternatives: Vec<_> = relations
+                .iter()
+                .enumerate()
+                .filter(|(_, rel)| prefix.permits(hop, rel))
+                .map(|(i, _)| format!("bit_clear({i})"))
+                .collect();
+            alternatives
+                .into_iter()
+                .reduce(|left, right| format!("or({left}, {right})"))
+                .expect("nonempty read partition")
+        } else {
+            let full = u64::MAX >> (u64::BITS as usize - relations.len());
+            format!("ne(_, {full:#x})")
+        };
+        let _ = writeln!(
+            out,
+            "{name}{tag}_{hop}::_: ( {} ) %if {guard}",
+            modes.join(" | ")
+        );
+    }
+}
+
+/// Source shapes of the catalog-only scopes. Repeat-read exhaustion allows
+/// up to two already-read hops before the required unread relation and two
+/// hops afterward. A composite USING group admits one coalescing hop.
+pub(in super::super) enum CatalogHops<'a> {
+    Ordinary(&'a str),
+    Shared {
+        using: &'a str,
+        composite: bool,
+    },
+    Mixed {
+        using: &'a str,
+        ordinary: &'a str,
+        composite: bool,
+    },
+}
+
+impl CatalogHops<'_> {
+    pub(in super::super) fn emit(
+        &self,
+        out: &mut String,
+        name: &str,
+        relations: &[CompiledReadRelationSpec],
+        aliases: bool,
+        closed: Option<(&str, bool)>,
+    ) -> Vec<String> {
+        let require_unread = relations.iter().any(|r| r.allowed_single)
+            && relations.iter().any(|r| !r.allowed_single);
+        let read = relations.iter().filter(|r| !r.allowed_single).count();
+        let later = Sources {
+            bare: true,
+            other: aliases.then_some("anal_aliased_rel"),
+        };
+        let first = match closed {
+            Some((source, _)) => Sources {
+                bare: false,
+                other: Some(source),
+            },
+            None => later,
+        };
+        let mut names = Vec::new();
+        let last = if require_unread { 3 } else { 0 };
+        for pos in 0..=last {
+            if require_unread
+                && (closed.is_some_and(|(_, unread)| unread != (pos == 0))
+                    || read + usize::from(closed.is_some()) < pos)
+            {
+                continue;
+            }
+            let mut emit = |required: usize, max: usize, leading: usize, lead: &str, tail: &str| {
+                let max = if later.other.is_none() {
+                    max.min(relations.len() - usize::from(first.bare))
+                } else {
+                    max
+                };
+                if required > max || pos > required {
+                    return;
+                }
+                let rule = format!("{name}_{}", names.len());
+                let chain = Chain {
+                    first,
+                    later,
+                    alias: RequiredAlias::None,
+                    constraint: tail,
+                    cross: false,
+                    max,
+                };
+                let prefix = Prefix {
+                    first_unread: require_unread.then_some(pos),
+                    required,
+                    leading,
+                    constraint: lead,
+                };
+                chain.emit_pattern(out, &rule, relations, prefix);
+                names.push(rule);
+            };
+            let max = match pos {
+                0 if closed.is_some() => 2,
+                0 => 3,
+                n => n + 2,
+            };
+            match *self {
+                Self::Ordinary(on) => emit(pos.max(1), max, 0, on, on),
+                Self::Shared { using, composite } => {
+                    if composite {
+                        emit(1, 1, 0, using, using);
+                    } else {
+                        emit(pos.max(1), max, 0, using, using);
+                    }
+                }
+                Self::Mixed {
+                    using,
+                    ordinary,
+                    composite,
+                } => {
+                    emit(2, 3, 1, using, ordinary);
+                    if !composite {
+                        emit(3, 3, 2, using, ordinary);
+                    }
+                }
+            }
+        }
+        names
+    }
+}

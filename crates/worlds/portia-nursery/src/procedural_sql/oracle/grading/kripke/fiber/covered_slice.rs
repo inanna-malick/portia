@@ -312,6 +312,7 @@ pub(super) fn rebound_sql(
                     continue;
                 };
                 let observed = WireVisiblePage {
+                    null_elimination: Default::default(),
                     relation: TypedRelation {
                         columns: vec![label],
                         rows: vec![vec![cell.clone()]],
@@ -357,6 +358,7 @@ mod tests {
             sql: "UPDATE frontiers SET through=50 WHERE site='A' AND shift=7 AND feed='carrier'; UPDATE events SET valid=75".into() }];
         let rebind = |sql: &str, final_sql: &str, declared: &str, released: Option<usize>| {
             let page = |sql| WireVisiblePage {
+                null_elimination: Default::default(),
                 relation: query_sqlite_relation(&db, sql).unwrap(),
                 rows_truncated: false,
             };

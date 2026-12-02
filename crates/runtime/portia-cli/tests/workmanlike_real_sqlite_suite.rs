@@ -244,6 +244,7 @@ fn big_2500_rows_32kb_utf8_and_8kb_blob_stay_bounded_in_rpc_context_window() {
         relation,
         rows_truncated: true,
         repeated_unchanged: false,
+        ..
     } = parse_sql_tool_response_wire(read).unwrap()
     else {
         panic!("expected a probe followed by a truncated read");

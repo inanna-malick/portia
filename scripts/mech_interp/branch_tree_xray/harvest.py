@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from .. import branch_tree_xray as _pkg
+from .lineage import _recorded_socket_span
 
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -311,10 +312,12 @@ def _hydrate_sql_eval_report_wire_metadata(report: Dict[str, Any], report_path: 
                 raise ValueError("conflicting report and episode wire_style")
             ep["wire_style"] = report["wire_style"]
         tid = str(ep.get("tree_id", ""))
-        for node in ep.get("nodes", []):
+        for node in (*ep.get("lineage_setup", []), *ep.get("nodes", [])):
             if node.get("node_kind") == "category_arm":
                 continue
             nid = int(node.get("node_id", 0))
+            if _recorded_socket_span(node) is not None:
+                continue
             if "sql_socket" not in node and (
                 (tid, nid) in bank_access_by_node
                 or node.get("access_mode") is not None

@@ -90,7 +90,7 @@ fn interrupt_during_final_stream_poll_cancels_eof_and_truncated_read() {
         let result = runtime.block_on(collect_bounded_stream(
             vec!["id".into()],
             stream,
-            budget,
+            (budget, std::time::Instant::now()),
             Some(&driver.operation_cancellation()),
             None,
             |_| false,

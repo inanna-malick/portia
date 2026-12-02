@@ -66,6 +66,23 @@ pub const DEFAULT_NURSERY_NODE_MAX_TURNS: usize = 16;
 /// Default multi-turn tree depth when `--branch-factor 3` is active (`1 + 3 + 9 + 27 = 40`..`121` nodes/episode).
 pub const DEFAULT_NURSERY_TREE_DEPTH: usize = 4;
 
+/// Phase budgets for a live SQL rollout, independent of its cartridge compilation mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum NurseryDecodePreset {
+    #[default]
+    Release,
+    WindTunnelRapid,
+}
+
+impl NurseryDecodePreset {
+    pub fn policy(self) -> portia_runtime::TurnDecodePolicy {
+        match self {
+            Self::Release => portia_runtime::TurnDecodePolicy::default(),
+            Self::WindTunnelRapid => portia_runtime::TurnDecodePolicy::WIND_TUNNEL_RAPID,
+        }
+    }
+}
+
 /// Configuration for [`run_procedural_nursery_tree_sweep`].
 #[derive(Debug, Clone)]
 pub struct ProceduralTreeRunConfig {
@@ -91,6 +108,7 @@ pub struct ProceduralTreeRunConfig {
     pub beam_width: Option<usize>,
     pub max_total_nodes: usize,
     pub max_turns: usize,
+    pub decode_preset: NurseryDecodePreset,
     pub jobs: usize,
     pub self_check: bool,
     pub structural_only: bool,
@@ -131,6 +149,7 @@ impl Default for ProceduralTreeRunConfig {
             beam_width: None,
             max_total_nodes: 750,
             max_turns: DEFAULT_NURSERY_NODE_MAX_TURNS,
+            decode_preset: NurseryDecodePreset::default(),
             jobs: 1,
             self_check: false,
             structural_only: false,
@@ -505,6 +524,9 @@ pub struct ProceduralTreeSweepReport<N = ScenarioNodeReceipt, F = ForensicFailur
     pub source_tree_shape: Option<SourceTreeShape>,
     #[serde(default)]
     pub channel: InteractionChannel,
+    /// Measured rollouts record the effective limits. Archived and reference-only reports may omit them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_policy: Option<portia_runtime::TurnDecodePolicy>,
     pub model_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cartridge_path: Option<String>,

@@ -364,20 +364,38 @@ fn catalog_keys_round_trip_and_preview_excludes_multiline_columns() {
 }
 
 #[test]
-fn small_catalog_describe_occurrences_match_the_parser() {
+fn batched_describe_masks_repeated_physical_tables() {
     use crate::session::LiveSqlSessionDriver;
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
-        "CREATE TABLE a(id INT); CREATE TABLE b(id INT);",
+        "CREATE TABLE freight_bins(id INT); CREATE TABLE docks(id INT); CREATE TABLE loads(id INT); CREATE TABLE ships(id INT);",
         portia_core::SessionWritePolicy::ConfirmWrites,
     ).unwrap();
     assert!(driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!()).ok);
     let GrammarCartridgeSpec::LarkGrammar(grammar) = driver.payload_grammar_spec(Mode::Probe).unwrap() else { panic!("expected probe grammar") };
-    let allowed = "DESCRIBE a; DESCRIBE a; DESCRIBE b, a;";
-    let rejected = "DESCRIBE a; DESCRIBE a; DESCRIBE b, a, b;";
-    verify_lark_suite("duplicate DESCRIBE targets", grammar, vec![format!("{allowed}\n</sql>")], vec![format!("{rejected}\n</sql>")]);
-    assert_eq!(crate::bind_sql_for_dialect(allowed, SqlDialectKind::Sqlite, None).unwrap(),
-        crate::BoundSqlStatement::Probe(crate::NormalizedProbeCommand::DescribeTables(vec!["a".into(), "b".into()])));
-    assert!(crate::bind_sql_for_dialect(rejected, SqlDialectKind::Sqlite, None).is_err());
+    let spans = |sql: &[&str]| sql.iter().map(|s| format!("{s};\n</sql>")).collect();
+    verify_lark_suite("distinct SQLite DESCRIBE targets", grammar,
+        spans(&["DESCRIBE freight_bins", "DESCRIBE ships, docks, loads, freight_bins",
+                r#"DESCRIBE "freight_binS"; DESCRIBE ships, loads; describe docks"#]),
+        spans(&[r#"DESCRIBE "freight_bins", "freight_binS""#, "DESCRIBE docks; DESCRIBE DOCKS",
+                "DESCRIBE docks, ships, freight_bins, docks", "DESCRIBE freight_bins, loads, docks, LOADS",
+                "DESCRIBE loads, docks, ships, ships", "DESCRIBE docks, loads, ships, freight_bins, docks"]));
+    // Direct commands and historical actions still describe a repeated identity once.
+    assert_eq!(crate::bind_sql_for_dialect("DESCRIBE docks; DESCRIBE DOCKS, loads;", SqlDialectKind::Sqlite, None).unwrap(),
+        crate::BoundSqlStatement::Probe(crate::NormalizedProbeCommand::DescribeTables(vec!["docks".into(), "loads".into()])));
+}
+
+#[test]
+fn batched_describe_keeps_exact_server_identities_and_indices_above_63() {
+    let mut names: Vec<_> = (0..66).map(|i| format!("id_{i:02}")).collect();
+    names.extend(["freight_bins".into(), "freight_binS".into()]);
+    let spans = |sql: &[&str]| sql.iter().map(|s| format!("{s};\n</sql>")).collect();
+    for dialect in [SqlDialectKind::Postgres, SqlDialectKind::MySql] {
+        let cart = EpistemicSqlGrammarCartridge { dialect, ..cart_probing_unobserved(&names, &[]) };
+        let GrammarCartridgeSpec::LarkGrammar(grammar) = compile_epistemic_span_grammar(&cart, Mode::Probe).unwrap() else { panic!("expected probe grammar") };
+        verify_lark_suite(format!("distinct {dialect:?} DESCRIBE targets"), grammar,
+            spans(&[r#"DESCRIBE "freight_bins", "freight_binS""#, "DESCRIBE id_65, id_00, id_64, id_01"]),
+            spans(&[r#"DESCRIBE freight_bins, "freight_bins""#, "DESCRIBE id_65, id_64; DESCRIBE id_65"]));
+    }
 }
 
 #[test]
@@ -502,6 +520,49 @@ fn batch_describe_marks_composite_pk_order_with_and_without_stats() {
     let body = result.probe_wire_sql().unwrap();
     assert!(body.contains("left_id INTEGER NOT NULL,  -- pk 2/2, ") && body.contains("right_id INTEGER NOT NULL,  -- pk 1/2, "), "{body}");
     assert!(body.contains("PRIMARY KEY (right_id, left_id)") && body.contains("CREATE TABLE empty_pairs"));
+}
+
+#[test]
+fn describe_key_sketches_follow_composite_edges_nullable_references_and_incoming_unique_keys() {
+    use crate::session::{render_describe_table_ddl_sketch, witnessed_describe_prefix, LiveSqlSessionDriver};
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
+        r#"CREATE TABLE anchors(x INTEGER, y INTEGER NOT NULL, "LinkToken" TEXT UNIQUE,
+                                misleading_id TEXT UNIQUE, PRIMARY KEY(y, x));
+           CREATE TABLE uses_anchor(x_ref INTEGER, y_ref INTEGER, tag_ref TEXT REFERENCES anchors(linktoken),
+                                    unused_ref TEXT REFERENCES anchors(linktoken), loose_id TEXT,
+                                    FOREIGN KEY(y_ref, x_ref) REFERENCES anchors(y, x));
+           INSERT INTO anchors VALUES(701, 999, 'secret-A', 'one'), (702, 999, 'secret-B', 'two'),
+                                     (NULL, 999, 'secret-C', 'three');
+           INSERT INTO uses_anchor VALUES(701, 999, 'secret-A', NULL, 'visible'),
+                                         (701, 999, 'secret-A', NULL, 'other'),
+                                         (NULL, NULL, NULL, NULL, 'other');"#,
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    ).unwrap();
+    assert!(driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!()).ok);
+    let obs = driver.execute_turn(Mode::Probe, "DESCRIBE anchors, uses_anchor;", |_| unreachable!());
+    let wire = obs.probe_wire_sql().unwrap();
+    let column_sketch = |name: &str| wire.lines()
+        .find_map(|line| line.strip_prefix(&format!("  {name} "))?.split_once("  -- ").map(|(_, sketch)| sketch))
+        .unwrap();
+    assert!(wire.contains("  x INTEGER,  -- pk 2/2"), "{wire}");
+    assert!(wire.contains("  y INTEGER NOT NULL,  -- pk 1/2"), "{wire}");
+    assert_eq!(column_sketch("x"), "pk 2/2, referenced key, 2 distinct, 1 null");
+    assert_eq!(column_sketch("y"), "pk 1/2, referenced key, 1 distinct, 0 nulls");
+    assert_eq!(column_sketch(r#""LinkToken""#), "referenced key, 3 distinct, 0 nulls");
+    assert_eq!(column_sketch("x_ref"), "fk -> anchors.x, 1 distinct, 1 null");
+    assert_eq!(column_sketch("y_ref"), "fk -> anchors.y, 1 distinct, 1 null");
+    assert_eq!(column_sketch("tag_ref"), "fk -> anchors.linktoken, 1 distinct, 1 null");
+    assert_eq!(column_sketch("unused_ref"), "fk -> anchors.linktoken, 0 distinct, 3 nulls");
+    assert_eq!(column_sketch("loose_id"), "vals: 'other', 'visible'");
+    assert_eq!(column_sketch("misleading_id"), "vals: 'one', 'three', 'two'");
+    assert!(!wire.contains("secret-") && !wire.contains("701") && !wire.contains("999"));
+    assert!(wire.contains("FOREIGN KEY (y_ref, x_ref) REFERENCES anchors(y, x)"));
+    let schemas = driver.inspect_schema_metadata().unwrap();
+    let target = |name: &str| schemas.iter().find(|s| s.table_name == name).unwrap();
+    assert_eq!(witnessed_describe_prefix(wire, &[target("anchors"), target("uses_anchor")]), 2);
+    let offline = render_describe_table_ddl_sketch(None, target("uses_anchor"));
+    assert!(offline.contains("-- fk -> anchors.x\n"));
+    assert!(!offline.contains(" distinct"));
 }
 
 #[test]

@@ -193,7 +193,7 @@ class PublicSession:
         if pen == HARNESS and text.startswith("<|im_start|>system\n"):
             socket = re.fullmatch(r"<\|im_start\|>system\nenv: (sqlite3|postgres|mysql), "
                                   r"(read-write|read-only), (colleague session|subagent IPC) "
-                                  r"\(schema undisclosed\)\.<\|im_end\|>\n", text)
+                                  r"\((?:<sql> tool connected, )?schema undisclosed\)\.<\|im_end\|>\n", text)
             if socket:
                 self.environment = {"dialect": socket[1], "access": socket[2], "caller": socket[3]}
             return

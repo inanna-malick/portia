@@ -16,12 +16,9 @@ pub fn probe_mutation(
     mutation: &str,
     sql: &str,
 ) -> Result<Option<crate::ReadonlyQueryOutcome>, EngineError> {
-    use crate::backend::{
-        connection::target::validate_readonly_sql, execution::sqlite_read::read_in_transaction,
-    };
+    use crate::backend::query_sqlite_readonly_in_transaction;
     use sqlx::Connection;
 
-    let referenced_tables = validate_readonly_sql(shadow.dialect(), sql)?;
     let crate::LiveSqlxPool::Sqlite(pool) = shadow.pool() else {
         return Err(EngineError::Backend("row witnesses require SQLite".into()));
     };
@@ -62,14 +59,7 @@ pub fn probe_mutation(
                     }
                     Err(err) => return Err(EngineError::from(err)),
                 }
-                let (columns, rows, limit_hit) =
-                    read_in_transaction(&mut savepoint, sql, Default::default(), None).await?;
-                Ok(Some(crate::ReadonlyQueryOutcome {
-                    columns,
-                    rows,
-                    referenced_tables,
-                    limit_hit,
-                }))
+                Ok(Some(query_sqlite_readonly_in_transaction(&mut savepoint, sql, Default::default(), None).await?))
             }
             .await;
             savepoint.rollback().await?;

@@ -302,6 +302,7 @@ fn repeated_read_reports_prior_count_and_remaining_relations_until_the_epoch_cha
         relation: rep_rel,
         rows_truncated: rep_trunc,
         repeated_unchanged: rep_flag,
+        ..
     } = parse_sql_tool_response_wire(&repeat_wire).unwrap()
     else {
         panic!("expected ReadOk");
@@ -424,6 +425,7 @@ fn large_repeated_read_caps_inline_rows_at_sixteen_with_consistent_truncation_me
         relation: first_rel,
         rows_truncated: first_trunc,
         repeated_unchanged: first_rep,
+        ..
     } = parse_sql_tool_response_wire(&first_wire).unwrap()
     else {
         panic!("expected ReadOk");
@@ -440,6 +442,7 @@ fn large_repeated_read_caps_inline_rows_at_sixteen_with_consistent_truncation_me
         relation: sec_rel,
         rows_truncated: sec_trunc,
         repeated_unchanged: sec_rep,
+        ..
     } = parse_sql_tool_response_wire(&second_wire).unwrap()
     else {
         panic!("expected ReadOk");

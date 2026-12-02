@@ -185,7 +185,7 @@ pub(super) async fn discover_postgres_schemas(
                     i as i64,
                     c.name.clone(),
                     normalize_sea_postgres_type(&c.col_type),
-                    ColumnConstraint::from_pk_and_notnull(ordinal.is_some(), c.not_null.is_some()),
+                    ColumnConstraint::from_pk_and_notnull(ordinal.is_some(), ordinal.is_some() || c.not_null.is_some()),
                 )
                 .with_primary_key_ordinal(ordinal)
                 .with_generation(generation)
@@ -411,7 +411,7 @@ pub(super) async fn discover_mysql_schemas(
                     i as i64,
                     c.name.clone(),
                     col_type,
-                    ColumnConstraint::from_pk_and_notnull(ordinal.is_some(), !c.null),
+                    ColumnConstraint::from_pk_and_notnull(ordinal.is_some(), ordinal.is_some() || !c.null),
                 )
                 .with_primary_key_ordinal(ordinal)
                 .with_generation(generation)

@@ -349,6 +349,7 @@ mod tests {
             let pages: Vec<_> = sql
                 .iter()
                 .map(|q| WireVisiblePage {
+                    null_elimination: Default::default(),
                     relation: query_sqlite_relation(&db, q).unwrap(),
                     rows_truncated: false,
                 })

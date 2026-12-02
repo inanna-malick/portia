@@ -48,6 +48,7 @@ pub(super) fn witness(
         relation,
         rows_truncated: false,
         repeated_unchanged: false,
+        ..
     })) = last
         .observation
         .as_deref()

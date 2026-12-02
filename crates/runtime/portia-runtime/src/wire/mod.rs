@@ -270,6 +270,16 @@ mod task_prompt_tests {
                         wire,
                         socket.system_envelope() + &format_user_prompt_envelope(prompt)
                     );
+                    let historical = wire.replace("(<sql> tool connected, schema undisclosed)", "(schema undisclosed)");
+                    assert_ne!(wire, historical);
+                    let user_envelope = format_user_prompt_envelope(prompt);
+                    for archived in [&wire, &historical] {
+                        assert_eq!(SqlSessionSocket::strip_system_envelope(archived), Some((socket, user_envelope.as_str())));
+                        crate::calibration::validate_alternating_chatml_roles(archived).unwrap();
+                    }
+                    let forged = wire.replace("tool connected", "tool selects accounts");
+                    assert!(SqlSessionSocket::strip_system_envelope(&forged).is_none());
+                    assert!(crate::calibration::validate_alternating_chatml_roles(&forged).is_err());
                     for previous in [access, flipped] {
                         let warm = partition_task_prompt_prefill_spans(
                             prompt,

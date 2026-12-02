@@ -1,5 +1,6 @@
 //! Schema-bound SELECTs with lexical table aliases and up to three CTE definitions.
 
+pub(super) mod joins;
 mod named;
 
 use std::fmt::Write as _;
@@ -7,6 +8,8 @@ use std::fmt::Write as _;
 use super::expr_family::{emit_full_scoped_select_exprs, emit_scoped_expr_family};
 use super::mealy_heads::{emit_bounded_comma_tail, emit_single_head_mealy_select, emit_wildcard_gated_mealy_select};
 use super::{CompiledReadRelationSpec, ScopedColumnTyping, SqlDialectKind, TableSchema, MAX_SELECT_PROJECTION_COLS};
+
+const MAX_JOIN_HOPS: usize = 6;
 
 /// A bounded projection list containing at least one item with the indicated
 /// property. The tail starts at the position of that item, preserving the cap.
@@ -76,7 +79,10 @@ fn emit_distinct_aliased_source(out: &mut String, relations: &[CompiledReadRelat
     // Enter the optional hop after applying the mask. llguidance cannot
     // inline an EBNF optional called with a nonidentity parameter.
     out.push_str("aj_more::_: aj_hop::_? %if le(_, 0xffffffffffffffff)\n");
-    out.push_str("aj_hop::_: JOIN_OP aj_on::_ | CROSS_JOIN aj_cross::_\naj_needs_alias_hop::_: JOIN_OP aj_needs_alias_on::_ | CROSS_JOIN aj_needs_alias_cross::_\n");
+    // Each previous distinct table sets one bit; the first source is not a hop.
+    for (entry, branch) in [("aj_hop", "aj"), ("aj_needs_alias_hop", "aj_needs_alias")] {
+        let _ = writeln!(out, "{entry}::_: ( JOIN_OP {branch}_on::_ | CROSS_JOIN {branch}_cross::_ ) %if bit_count_le(_, {MAX_JOIN_HOPS})");
+    }
 }
 
 /// With a repeated physical source only qualified references are safe. When a
@@ -141,13 +147,20 @@ fn emit_aliased_physical_join(
         if distinct {
             emit_distinct_aliased_source(out, relations);
         } else {
-            out.push_str(
-                r#"aq_hop: JOIN_OP anal_base_rel aq_constraint | CROSS_JOIN anal_base_rel
-aq_bare_hop: JOIN_OP table_name aq_constraint | CROSS_JOIN table_name
-aq_first_alias: JOIN_OP anal_aliased_rel aq_constraint | CROSS_JOIN anal_aliased_rel
-aq_source: K_FROM ( anal_aliased_rel aq_hop+ | table_name aq_bare_hop* aq_first_alias aq_hop* )
-"#,
-            );
+            let base = joins::Sources {
+                bare: true,
+                other: Some("anal_aliased_rel"),
+            };
+            joins::Chain {
+                first: base,
+                later: base,
+                alias: joins::RequiredAlias::Anywhere,
+                constraint: "aq_constraint",
+                cross: true,
+                max: MAX_JOIN_HOPS,
+            }
+            .emit(out, "aq_joined", relations);
+            out.push_str("aq_source: K_FROM aq_joined\n");
         }
         let _ = writeln!(
             out,
@@ -307,6 +320,7 @@ pub(super) fn emit_analytical_select(
         "anal_alias: K_AS IDENTIFIER | IMPLICIT_ALIAS\n",
         "anal_base_rel: table_name anal_alias?\n",
         "anal_body_rel: (table_name | CTE_NAME) anal_alias?\n",
+        "ANAL_OPEN_CTE: CTE_NAME & ~SCHEMA_TABLE_IDENT\n",
         "anal_first_scalar: physical_col | ( physical_sc_select_value | literal_value ) K_AS any_name\n",
         "anal_first_aggregate: physical_agg_proj_expr K_AS any_name\n",
         "anal_def_scalar: anal_col | ( anal_sc_select_value | literal_value ) K_AS any_name\n",
@@ -327,7 +341,6 @@ pub(super) fn emit_analytical_select(
         out.push_str(concat!(
             "anal_inner_head: K_SELECT SELECT_MODIFIER?\n",
             "anal_inner_item: anal_inner_value | \"*\" | qualifier_dot \"*\"\n",
-            "anal_inner_source: anal_aliased_rel | anal_derived_rel | anal_inner_source JOIN_OP (anal_base_rel | anal_derived_rel) ( K_ON anal_inner_pred | anal_using ) | table_name JOIN_OP anal_aliased_rel ( K_ON anal_inner_pred | anal_using )\n",
             "anal_inner_pred: anal_inner_term ( BOOL_LOGIC_OP anal_inner_term )*\n",
             "anal_inner_term: K_NOT? ( anal_inner_cmp | EXISTS_OPEN anal_inner_exists \")\" | \"(\" anal_inner_pred \")\" )\n",
 
@@ -339,6 +352,10 @@ pub(super) fn emit_analytical_select(
             "anal_inner_order: K_ORDER K_BY anal_inner_key ( \",\" anal_inner_key )*\n",
             "anal_inner_key: anal_inner_value_key | anal_inner_agg_key\n",
         ));
+        let inner = joins::Sources { bare: true, other: Some("anal_aliased_rel | anal_derived_rel") };
+        joins::Chain { first: inner, later: inner, alias: joins::RequiredAlias::Second, constraint: "( K_ON anal_inner_pred | anal_using )", cross: false, max: MAX_JOIN_HOPS }
+            .emit(out, "anal_inner_joined", relations);
+        out.push_str("anal_inner_source: anal_aliased_rel | anal_derived_rel | anal_inner_joined\n");
         let aggregates = super::super::scalar_args::dialect_aggregates(dialect, "anal_inner_value", "anal_inner_value");
         let _ = writeln!(out, r#"anal_inner_agg: count_open ( "*" | K_DISTINCT? anal_inner_value ) ")" | agg_open K_DISTINCT? anal_inner_value ")"{aggregates} | coalesce_open anal_inner_agg ( "," anal_inner_value )+ ")""#);
         // In a catalog-only outer query, an unaliased inner source must use the
@@ -408,14 +425,6 @@ pub(super) fn emit_analytical_select(
         };
         let predicate = format!("{family}_sc_expr");
         let using = if has_catalog_columns { " | anal_using" } else { "" };
-        let join_relation = match scope {
-            "base" => "anal_base_rel",
-            "derived" => "( anal_derived_rel | anal_base_rel )",
-            _ => relation,
-        };
-        let joined = format!(
-            "JOIN_OP {join_relation} ( K_ON {predicate}{using} ) | CROSS_JOIN {join_relation}"
-        );
         let filter = format!("K_WHERE {predicate}");
         let (group_key, order_key) = if scope == "base" {
             ("physical_group_key", "physical_order_key")
@@ -427,17 +436,50 @@ pub(super) fn emit_analytical_select(
         let order = format!("K_ORDER K_BY {order_key} ( \",\" {order_key} )*");
         let _ = writeln!(out, "{prefix}end: ({order} limit_tail? | limit_tail)?");
         let post_join = format!("{filter} ({group})? {prefix}end | {group} {prefix}end | {order} limit_tail? | limit_tail");
-        let optional_joins = if scope == "base" {
-            String::new()
+        // An alias shadows its physical table name. Only bare catalog names
+        // consume occupancy bits; open CTE names are resolved by the binder.
+        let joined_source = format!("{prefix}joined");
+        let multiple = scope != "base";
+        if multiple {
+            let catalog_or_cte = matches!(scope, "body" | "def");
+            let first = joins::Sources {
+                bare: scope != "derived",
+                other: Some(match scope {
+                    "derived" => "anal_derived_rel",
+                    _ if catalog_or_cte => "anal_aliased_rel | ANAL_OPEN_CTE anal_alias?",
+                    _ => "anal_aliased_rel",
+                }),
+            };
+            let later = joins::Sources {
+                bare: true,
+                other: Some(match scope {
+                    "derived" => "anal_aliased_rel | anal_derived_rel",
+                    _ if catalog_or_cte => "anal_aliased_rel | ANAL_OPEN_CTE anal_alias?",
+                    _ => "anal_aliased_rel",
+                }),
+            };
+            joins::Chain {
+                first,
+                later,
+                alias: joins::RequiredAlias::None,
+                constraint: &format!("( K_ON {predicate}{using} )"),
+                cross: true,
+                max: MAX_JOIN_HOPS,
+            }
+            .emit(out, &joined_source, relations);
+        }
+        let source = if multiple {
+            format!("( {relation} | {joined_source} )")
         } else {
-            let _ = writeln!(out, "{prefix}joins: ({joined}) | {prefix}joins ({joined})");
-            format!("({prefix}joins)? ")
+            relation.to_owned()
         };
-        let _ = writeln!(out, "{prefix}any: K_FROM {relation} {prefix}tail");
-        let _ = writeln!(out, "{prefix}aggregate_from: K_FROM {relation} {optional_joins}({filter})? ( {group} | K_HAVING {family}_agg_having_expr )? {prefix}end");
-        let joined_tail = if scope == "base" { String::new() } else { format!("{prefix}joins ({post_join})? | ") };
-        let _ = writeln!(out, "{prefix}tail: ({joined_tail}{post_join})?");
-        let _ = writeln!(out, "{prefix}grouped: K_FROM {relation} {optional_joins}({filter})? {group} {prefix}end");
+        let _ = writeln!(out, "{prefix}any: K_FROM {source} {prefix}tail");
+        let _ = writeln!(out, "{prefix}aggregate_from: K_FROM {source} ({filter})? ( {group} | K_HAVING {family}_agg_having_expr )? {prefix}end");
+        let _ = writeln!(out, "{prefix}tail: ({post_join})?");
+        let _ = writeln!(
+            out,
+            "{prefix}grouped: K_FROM {source} ({filter})? {group} {prefix}end"
+        );
         let (scalar, aggregate, mixed) = if scope == "first" {
             (
                 "anal_first_scalar",
@@ -465,13 +507,13 @@ pub(super) fn emit_analytical_select(
             let source = if scope == "base" {
                 "anal_base_rel"
             } else {
-                relation
+                &source
             };
             let _ = writeln!(
                 out,
                 "{prefix}neutral: ( literal_value | {family}_sc_query_scalar ) col_alias_opt"
             );
-            let _ = writeln!(out, "{prefix}independent: K_SELECT SELECT_MODIFIER? ( {prefix}sc_independent K_FROM {source} {prefix}tail | {prefix}agg_independent K_FROM {source} {optional_joins}({filter})? ( {group} | K_HAVING {family}_agg_having_expr )? {prefix}end )");
+            let _ = writeln!(out, "{prefix}independent: K_SELECT SELECT_MODIFIER? ( {prefix}sc_independent K_FROM {source} {prefix}tail | {prefix}agg_independent K_FROM {source} ({filter})? ( {group} | K_HAVING {family}_agg_having_expr )? {prefix}end )");
             for (class, item) in [("sc", scalar), ("agg", aggregate)] {
                 let _ = writeln!(out, "{prefix}{class}_independent: ( {prefix}neutral ( \",\" {prefix}neutral )* \",\" {item} | {item} ( \",\" {item} )* \",\" {prefix}neutral ) ( \",\" ( {item} | {prefix}neutral ) )*");
             }
@@ -485,7 +527,10 @@ pub(super) fn emit_analytical_select(
             if scope == "body" {
                 unseen.push("ANAL_UNSEEN_NAME");
             }
-            let _ = write!(out, "{prefix}wild_from: K_FROM {relation} ( {joined_tail}{filter} ({group})? {prefix}end | {group} {prefix}end )");
+            let _ = write!(out, "{prefix}wild_from: K_FROM {relation} ( {filter} ({group})? {prefix}end | {group} {prefix}end )");
+            if multiple {
+                let _ = write!(out, " | K_FROM {joined_source} {prefix}tail");
+            }
             if !unseen.is_empty() {
                 let _ = write!(
                     out,

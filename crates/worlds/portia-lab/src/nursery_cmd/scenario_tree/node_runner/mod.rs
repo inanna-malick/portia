@@ -63,14 +63,14 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
     node: &ScenarioBranchNode,
     effective_wire_history: &BranchWireHistory,
     inherited_history: &[PublicRoomEvidence],
-    turn_budget: usize, ask_context: review::AskReviewContext<'_>,
+    turn_budget: usize, decode_policy: portia_runtime::TurnDecodePolicy, ask_context: review::AskReviewContext<'_>,
 ) -> Result<LiveRoomRunOutcome> {
     let reset_model_session = effective_wire_history.is_empty();
     let ep_cfg = EpisodeConfig {
         model_family: worker.provenance().protocol_family(),
         prior_kv_has_tool_obs: effective_wire_history.has_tool_obs,
         max_turns: turn_budget,
-        decode_policy: Default::default(),
+        decode_policy,
         base_ui_turn_index: node.depth(),
         reset_policy: if reset_model_session {
             SessionResetPolicy::ResetModelAndEnvSession
@@ -328,7 +328,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
                 Ok(entry) => {
                     kv_entry = Some(entry);
                     run_live_worker_node(tree, &mut driver, live_worker, node,
-                        &effective_parent_wire, &inherited_history, turn_budget, ask_context)?
+                        &effective_parent_wire, &inherited_history, turn_budget, cfg.decode_preset.policy(), ask_context)?
                 }
                 Err(err) => {
                     let err = anyhow::Error::from(err);

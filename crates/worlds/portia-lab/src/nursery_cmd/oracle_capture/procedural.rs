@@ -401,6 +401,7 @@ pub(super) fn teacher_has_evidence(
         let receipt = turn.observation.as_deref().map(portia_sql::session::parse_sql_tool_response_wire);
         let Some(Ok(portia_sql::session::ParsedSqlToolResponse::ReadOk {
             relation, rows_truncated: false, repeated_unchanged: false,
+            ..
         })) = receipt else { return Ok(false) };
         let physical = portia_nursery::procedural_sql::query_wire_relation(driver.backend(), sql)?;
         if cursor.sql.as_deref() != Some(sql.trim()) || physical.rows != relation.rows

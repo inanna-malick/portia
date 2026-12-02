@@ -56,6 +56,12 @@ pub struct TurnDecodePolicy {
 }
 
 impl TurnDecodePolicy {
+    pub const WIND_TUNNEL_RAPID: Self = Self {
+        max_thinking_tokens: 1024,
+        max_payload_tokens: 512,
+        thinking_sampling: ThinkingSampling::GREEDY,
+    };
+
     pub const fn with_equal_limits(limit: usize) -> Self {
         Self { max_thinking_tokens: limit, max_payload_tokens: limit, thinking_sampling: ThinkingSampling::GREEDY }
     }

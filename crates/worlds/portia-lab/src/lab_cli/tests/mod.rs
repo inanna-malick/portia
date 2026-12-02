@@ -5,6 +5,30 @@ use portia_worlds_extra::rust_ast::rust_driver::{parse_domain_flexible, parse_sc
 use std::path::Path;
 
 #[test]
+fn rapid_decode_is_opt_in_and_selects_distinct_sql_phase_budgets() {
+    use crate::NurseryCommandMode;
+    let parse = |args: &[&str]| {
+        let cli = LabCli::try_parse_from(["portia-lab", "nursery"].into_iter().chain(args.iter().copied())).unwrap();
+        NurseryCommandMode::try_from_cli(cli.command)
+    };
+    for (args, limits) in [
+        (&[][..], (8192, 2048)),
+        (&["--decode-preset", "wind-tunnel-rapid"][..], (1024, 512)),
+    ] {
+        let NurseryCommandMode::EvalSweep { decode_preset, .. } = parse(args).unwrap() else {
+            panic!("expected a live SQL sweep");
+        };
+        let policy = decode_preset.policy();
+        assert_eq!((policy.max_thinking_tokens, policy.max_payload_tokens), limits);
+    }
+    for disabled in [&["--self-check"][..], &["--synth-user", "oracle"]] {
+        let mut args = vec!["--decode-preset", "wind-tunnel-rapid"];
+        args.extend_from_slice(disabled);
+        assert!(parse(&args).is_err());
+    }
+}
+
+#[test]
 fn sql_default_and_self_check_select_standard_and_loaded_banks_select_their_stored_role() {
     use crate::{NurseryActFilter, NurseryCommandMode};
     let lower = |extra: &[&str]| {

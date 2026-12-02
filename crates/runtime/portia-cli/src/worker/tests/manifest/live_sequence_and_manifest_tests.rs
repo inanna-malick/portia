@@ -227,7 +227,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
     let resets: Vec<_> = prefill_reqs.iter().filter(|r| r["reset_kv"] == true)
         .map(|r| r["text"].as_str().unwrap()).collect();
     assert_eq!(resets, [
-        "<|im_start|>system\nenv: sqlite3, read-write, colleague session (schema undisclosed).<|im_end|>\n",
-        "<|im_start|>system\nenv: sqlite3, read-only, colleague session (schema undisclosed).<|im_end|>\n",
+        "<|im_start|>system\nenv: sqlite3, read-write, colleague session (<sql> tool connected, schema undisclosed).<|im_end|>\n",
+        "<|im_start|>system\nenv: sqlite3, read-only, colleague session (<sql> tool connected, schema undisclosed).<|im_end|>\n",
     ]);
 }

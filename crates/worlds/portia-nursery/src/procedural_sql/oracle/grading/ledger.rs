@@ -215,8 +215,9 @@ impl<'a> SessionEpistemicLedger<'a> {
             let matching_prefix = !repeated && seen_page.rows_truncated && prefix_len > 0
                 && (prefix_len < prior_row_count || (!complete && prefix_len == prior_row_count))
                 && project_wire_page_from_raw(&query.columns,
-                    &query.rows[..prefix_len], true)?.is_some_and(|page| page.wire_eq(&seen_page));
+                    &query.rows[..prefix_len], true, query.null_elimination)?.is_some_and(|page| page.wire_eq(&seen_page));
             let mut preview = DriverObservation::ok_read("oracle", 0, Default::default(), query.columns, query.rows, None, Default::default());
+            preview.null_elimination = Some(query.null_elimination);
             preview.repeated_read = Some(Box::new(portia_sql::session::observation::RepeatedRead {
                 prior_row_count, unread_probed_tables: Vec::new(),
             }));
@@ -557,8 +558,9 @@ fn observed_read(wire: &str) -> Result<Option<(WireVisiblePage, bool)>, F> {
         ParsedSqlToolResponse::ReadOk {
             relation,
             rows_truncated,
-            repeated_unchanged,
+            repeated_unchanged, null_elimination,
         } => Ok(Some((WireVisiblePage {
+            null_elimination,
             relation,
             rows_truncated,
         }, repeated_unchanged))),
