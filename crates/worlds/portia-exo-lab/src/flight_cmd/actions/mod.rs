@@ -12,7 +12,7 @@ use crate::gym_cmd::{
     append_mined_siblings_to_phenomenon_vault, backfill_episode_h0_pass_parquet,
     bisect_jj_milestones, build_gym_forensic_packet, cleanup_episode_kv_slots,
     extract_jj_milestones_from_turns, is_verified_nonempty_diff_sibling_outcome,
-    mine_visit41_siblings_at_turn_with_arm, resolve_and_verify_exo_static_bins_dir,
+    mine_visit41_siblings_at_turn, SiblingDiscovery, SiblingMiningRequest, resolve_and_verify_exo_static_bins_dir,
     run_separate_verifier_container_with_tasks_dir, write_episode_anchors_parquet, ExoEpisodeRow,
     FinalizedPatchReceipt, GymEpisodeFinalizer, GymEpisodeForensicPacket, GymError, GymTraceDeck,
     GymVerifierError, GymVerifierReceipt, GymVerifierVerdict, RecordedVcsCoordinate, SiblingMiningReceipt, SweepLeaseId,
