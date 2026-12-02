@@ -375,7 +375,7 @@ fn finalize_oracle_capture_harvest(
         assembled.obligations.len()
     );
     let mut readout_ids=assembled.payload_token_vec.clone();
-    readout_ids.extend(rollout_rows.payload.readout_ids());
+    readout_ids.extend(rollout_rows.payload.fit_readout_ids(&harvester.row_trajectory_ids)?);
     if let Some(close)=setup.plan.stance.as_ref().and_then(|stance|stance.thinking_close) {
         readout_ids.push(close.get());
         for decision in &harvester.evidence.decisions {
@@ -386,8 +386,9 @@ fn finalize_oracle_capture_harvest(
                 }
             }
         }
-        readout_ids.sort_unstable();readout_ids.dedup();
     }
+    readout_ids.sort_unstable();
+    readout_ids.dedup();
     let mut weight_geometry = CompilerWeightGeometrySpec::extract_from_checkpoint(
         &setup.checkpoint_dir,
         &CheckpointGeometryOptions::new(Some(setup.resolved_layer), &readout_ids),

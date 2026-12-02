@@ -168,13 +168,20 @@ impl PayloadRows {
             return Ok(());
         }
         if let Some(byte) = required_byte {
-            let end = fork.byte_offset
-                + tokenizer
-                    .tok_env()
-                    .tok_trie()
-                    .decode(&[fork.pair.sampled.get()])
-                    .len();
-            if !(fork.byte_offset..end).contains(&byte) {
+            let trie = tokenizer.tok_env().tok_trie();
+            let width = [fork.pair.sampled, fork.pair.preferred]
+                .into_iter()
+                .map(|id| trie.decode(&[id.get()]).len())
+                .max()
+                .unwrap_or(0);
+            let first_changed_byte = wire
+                .bytes()
+                .zip(target.bytes())
+                .take_while(|(a, b)| a == b)
+                .count();
+            if first_changed_byte != byte
+                || !(fork.byte_offset..fork.byte_offset + width).contains(&byte)
+            {
                 return Ok(());
             }
         }
@@ -268,13 +275,25 @@ impl PayloadRows {
         Ok(())
     }
 
-    pub(in crate::nursery_cmd::oracle_capture) fn readout_ids(
+    pub(in crate::nursery_cmd::oracle_capture) fn fit_readout_ids(
         &self,
-    ) -> impl Iterator<Item = u32> + '_ {
-        self.by_row.values().flat_map(|(_, _, rows)| {
-            rows.iter()
-                .flat_map(|w| [w.pair.preferred.get(), w.pair.sampled.get()])
-        })
+        trajectories: &[u32],
+    ) -> Result<BTreeSet<u32>> {
+        use portia_compiler::cartridge_compile::gpu_fit::EvidenceFold;
+        let mut selected = BTreeSet::new();
+        for (row, (_, _, witnesses)) in &self.by_row {
+            let trajectory = *trajectories
+                .get(*row)
+                .context("payload row has no physical world")?;
+            if super::super::CalibrationWorldFingerprint::evidence_fold(trajectory)
+                == EvidenceFold::Fit
+            {
+                for witness in witnesses {
+                    selected.extend([witness.pair.preferred.get(), witness.pair.sampled.get()]);
+                }
+            }
+        }
+        Ok(selected)
     }
 }
 
