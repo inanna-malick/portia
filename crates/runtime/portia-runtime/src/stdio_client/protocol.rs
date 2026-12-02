@@ -116,7 +116,10 @@ fn deserialize_null_default_pathbuf<'de, D: serde::Deserializer<'de>>(
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum WorkerRequest {
-    RuntimeMetadata,
+    RuntimeMetadata {
+        #[serde(default, skip_serializing_if = "is_false")]
+        include_installed_substrate: bool,
+    },
     EffectiveTokenizerChunk { offset: usize },
     ResetSession,
     #[serde(rename = "begin_task", alias = "reset_task_state")]
@@ -274,7 +277,7 @@ impl WorkerRequest {
     /// `"kv_slot"` for multi-session KV/DeltaNet/48-visit multiplexing on a shared trunk worker.
     pub fn to_wire_json_with_slot(&self, kv_slot: Option<&str>) -> serde_json::Result<String> {
         let bound_slot = match self {
-            Self::RuntimeMetadata
+            Self::RuntimeMetadata { .. }
             | Self::EffectiveTokenizerChunk { .. }
             | Self::ReloadCartridgeBundle { .. }
             | Self::ReloadCartridge { .. }
@@ -387,6 +390,8 @@ pub enum WorkerResponse {
     },
     RuntimeMetadata {
         provenance: RuntimeProvenance,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        installed_substrate: Option<portia_arch::wire::deployment::InstalledSubstrate>,
         #[serde(
             default,
             skip_serializing_if = "BTreeSet::is_empty",

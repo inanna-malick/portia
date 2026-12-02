@@ -64,6 +64,14 @@ impl CompileCartridgeInputSpec {
     /// Resolve submitted SQL contrasts only from measured W_U. Recheck lexical row
     /// identity and final RMSNorm against the installed checkpoint when supplied.
     pub fn hydrate_fit_readouts(&mut self, input: &Path, installed: Option<&Path>) -> Result<()> {
+        self.hydrate_fit_readouts_for(input, installed, |_| true)
+    }
+
+    /// A source capture can record BPE alternatives without a corresponding physical leaf.
+    /// Preserve those original observations while fitting only the supplied receiver inventory.
+    pub fn hydrate_fit_readouts_for(
+        &mut self, input: &Path, installed: Option<&Path>, authored: impl Fn(&str) -> bool,
+    ) -> Result<()> {
         self.fit_evidence.validate_payload_readouts()?;
         if self.compiler_weight_geometry.is_none() {
             ensure!(
@@ -72,7 +80,7 @@ impl CompileCartridgeInputSpec {
                         .obligations
                         .iter()
                         .flatten()
-                        .any(|ob| ob.readout_contrast.is_some()),
+                        .any(|ob| authored(&ob.obligation_id) && ob.readout_contrast.is_some()),
                 "submitted SQL contrasts require captured output-head geometry"
             );
             return Ok(());
@@ -107,7 +115,7 @@ impl CompileCartridgeInputSpec {
                 },
             );
         }
-        for ob in self.obligations.iter().flatten() {
+        for ob in self.obligations.iter().flatten().filter(|ob| authored(&ob.obligation_id)) {
             let (direction, contrast) = if let Some(raw) = &ob.readout_contrast {
                 let contrast = fit_token_contrast(raw, &self.fit_evidence, &ob.obligation_id)?;
                 (geometry.try_token_readout(&contrast)?, Some(contrast))

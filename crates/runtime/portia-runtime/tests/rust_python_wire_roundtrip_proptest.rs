@@ -731,9 +731,10 @@ class Collar4SpliceWireSpecModel(StrictBase):
 
 class ReqRuntimeMetadata(StrictBase):
     op: Literal["runtime_metadata"]
+    include_installed_substrate: StrictBool = False
 
     def to_wire(self) -> dict[str, Any]:
-        return {"op": "runtime_metadata"}
+        return self.model_dump(exclude_defaults=True)
 
 
 class ReqEffectiveTokenizerChunk(StrictBase):
@@ -1800,6 +1801,7 @@ class RespRuntimeMetadata(StrictBase):
     provenance: RuntimeProvenanceModel
     available_banks: list[StrictStr] = Field(default_factory=list)
     executable_ready: StrictBool = False
+    installed_substrate: dict[str, Any] | None = None
 
     def to_wire(self) -> dict[str, Any]:
         banks_out = sorted(
@@ -1813,6 +1815,8 @@ class RespRuntimeMetadata(StrictBase):
             out["available_banks"] = banks_out
         if self.executable_ready:
             out["executable_ready"] = True
+        if self.installed_substrate is not None:
+            out["installed_substrate"] = self.installed_substrate
         return out
 
 
@@ -3297,7 +3301,7 @@ fn arb_worker_request() -> BoxedStrategy<WorkerRequest> {
         );
 
     prop_oneof![
-        Just(WorkerRequest::RuntimeMetadata),
+        any::<bool>().prop_map(|include_installed_substrate| WorkerRequest::RuntimeMetadata { include_installed_substrate }),
         (0usize..12_000_000).prop_map(|offset| WorkerRequest::EffectiveTokenizerChunk { offset }),
         Just(WorkerRequest::ResetSession),
         Just(WorkerRequest::ResetTaskState),
@@ -3481,6 +3485,7 @@ fn arb_worker_response() -> BoxedStrategy<WorkerResponse> {
                     provenance,
                     available_banks,
                     executable_ready,
+                    installed_substrate: None,
                 }
             },
         );

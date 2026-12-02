@@ -55,7 +55,7 @@ impl StdioQwenWorkerClient {
             })?;
         if matches!(
             req,
-            WorkerRequest::RuntimeMetadata | WorkerRequest::ReloadCartridgeBundle { .. }
+            WorkerRequest::RuntimeMetadata { .. } | WorkerRequest::ReloadCartridgeBundle { .. }
         ) {
             self.last_explicit_executable_ready = val
                 .get("executable_ready")
