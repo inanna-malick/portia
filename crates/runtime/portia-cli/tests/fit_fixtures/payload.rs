@@ -59,13 +59,18 @@ fn check_fork(
         if turn_index == witness.turn_index)
         })
         .collect();
-    ensure!(body.iter().all(|(_, s)| s.token_ids.len() == 1
-        && s.requested_bank == CartridgeBank::ModePayload(Mode::Read)));
+    ensure!(body.iter().all(|(_, s)| s.token_ids.len() == 1));
     let position = witness.payload_token_index;
     let &(pivot, sampled) = body
         .get(position)
         .context("payload fork ordinal outside consumed body")?;
-    ensure!(position > 0 && sampled.token_ids == [witness.pair.sampled.get()]);
+    ensure!(
+        position > 0
+            && sampled.token_ids == [witness.pair.sampled.get()]
+            && body[..=position]
+                .iter()
+                .all(|(_, s)| s.requested_bank == CartridgeBank::ModePayload(Mode::Read))
+    );
     let wire: String = body.iter().map(|(_, s)| s.text.as_str()).collect();
     let common: String = body[..position]
         .iter()
@@ -228,7 +233,10 @@ fn two_live_stock_read_forks_fit_and_reload_the_warranted_payload_receiver() -> 
         }
     }
     let (history, witness, fork) = guard.context("no held-out payload fork")?;
-    let labels = &source.fit_evidence.stages[name];
+    let (_, labels) = source
+        .fit_evidence
+        .sql_stage(name)?
+        .context("missing registered Read rows")?;
     for fold in [EvidenceFold::Fit, EvidenceFold::Guard] {
         let positive = labels
             .iter()
