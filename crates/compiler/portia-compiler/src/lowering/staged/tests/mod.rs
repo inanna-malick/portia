@@ -4,7 +4,9 @@ mod source;
 use crate::{
     discovery::DownstreamSwigluBlock,
     ir::{regalloc::allocate_neural_registers, Circuit, HostSpan, Locus, Organ},
-    lowering::{project_stage_manifest, realize_native_stage_groups, ModelGeometryTables},
+    lowering::{
+        project_stage_manifest, realize_native_stage_groups, FrozenFitBatch, ModelGeometryTables,
+    },
     numerics::sod::ChordalAngleRad,
     wire::WireCartridgeManifestJson,
 };
@@ -22,6 +24,12 @@ const NAMES: [&str; 4] = [
 ];
 const REVISION: &str = "conditional-four-leaf-v1";
 const FAMILY: &str = "Qwen/Qwen3-0.6B";
+
+fn entries_by_group(m: &WireCartridgeManifestJson) -> Vec<crate::wire::WireSlotEntryJson> {
+    let mut entries = m.banks[&WireBankKey(BANK)][&LayerIndex::new(0)].clone();
+    entries.sort_unstable_by_key(|e| e.slot_lo);
+    entries
+}
 
 #[test]
 fn three_conditional_brakes_keep_their_own_signed_effect_beside_a_fisher_receiver() -> Result<()> {
@@ -56,6 +64,14 @@ fn three_conditional_brakes_keep_their_own_signed_effect_beside_a_fisher_receive
                 .named(NAMES[i])
         })
         .collect::<Vec<_>>();
+    // These two budgets both demand equality on BF16 inputs. Their distinct
+    // declared bounds schedule the numerical receiver before the native batch.
+    for brake in &mut leaves {
+        let Circuit::Wire(leaf) = brake else {
+            anyhow::bail!("expected a single brake")
+        };
+        leaf.receiver_input_bound = f64::MIN_POSITIVE.try_into().unwrap();
+    }
     leaves.push(
         triggers[3]
             .rotates_to(
@@ -85,60 +101,112 @@ fn three_conditional_brakes_keep_their_own_signed_effect_beside_a_fisher_receive
             matrix(&native.down_cols)?,
         )?,
     );
-    let ids = BTreeSet::from([0, 1, 2]);
-    let entries = |m: &WireCartridgeManifestJson| m.banks[&WireBankKey(BANK)][&layer].clone();
-    let mut preview = WireCartridgeManifestJson {
-        base_intermediate_size: stock.base_intermediate_size,
-        widened_slots: 8,
-        model_id: Some(FAMILY.into()),
-        ..Default::default()
-    };
-    let mut rows = Vec::new();
-    let mut audits = Vec::new();
-    for id in &ids {
-        let scope = BTreeSet::from([*id]);
-        let source = archive
-            .stage_observation(
-                &circuit,
-                &allocation,
-                *id,
-                crate::lowering::StagePass::Predecessors,
-                dir,
-                &archive.plan_sha256,
-                &archive.checkpoint_config_sha256,
-            )?
-            .0
-            .registry;
-        let isolated =
-            realize_native_stage_groups(&allocation, &[(&scope, &source)], &geom)?.manifest;
-        let audit = isolated
-            .bisimulation_receipt
-            .as_ref()
-            .unwrap()
-            .headwind_audits[0]
-            .clone();
-        assert!(matches!(
-            audit.target,
-            crate::wire::HeadwindTarget::Conditional { .. }
-        ));
-        audits.push(audit);
-        let isolated = entries(&isolated);
-        assert_eq!(isolated.len(), 1);
-        assert_eq!(isolated[0].slot_lo, stock.base_intermediate_size + 2 * id);
-        rows.extend(isolated);
-    }
-    // Exact numerical fitting enters via the same Fisher worker used by normal compilation.
+    let brakes = BTreeSet::from([0, 1, 2]);
+    let number = BTreeSet::from([3]);
+    let stages = circuit.capture_plan()?.stages;
+    assert_eq!(stages.len(), 2);
+    assert_eq!(stages[0].receiver_groups, number);
+    assert_eq!(stages[1].receiver_groups, brakes);
     let fisher = source::fit_fisher(dir, &stock, &circuit, &allocation, &archive)?;
-    rows.push(fisher);
-    preview
+    let registered = archive
+        .stage_observation(
+            &circuit,
+            &allocation,
+            0,
+            crate::lowering::StagePass::Predecessors,
+            dir,
+            &archive.plan_sha256,
+            &archive.checkpoint_config_sha256,
+        )?
+        .0
+        .registry;
+    let native =
+        realize_native_stage_groups(&allocation, &[(&brakes, &registered)], &geom)?.manifest;
+    let mut audits = native
+        .bisimulation_receipt
+        .as_ref()
+        .unwrap()
+        .headwind_audits
+        .clone();
+    assert_eq!(audits.len(), 3);
+    for (i, a) in audits.iter().enumerate() {
+        assert!(
+            matches!(a.target, crate::wire::HeadwindTarget::Conditional { mount: MountPolicy::DynamicBank(BANK),slot_lo } if slot_lo.get() == stock.base_intermediate_size+2*i)
+        );
+    }
+    let all = BTreeSet::from([0, 1, 2, 3]);
+    let preview = super::verify::project_registered_groups(&fisher, &allocation, &all, |id| {
+        if number.contains(&id) {
+            Ok((0, &fisher))
+        } else {
+            Ok((1, &native))
+        }
+    })?
+    .unwrap();
+    let positions: Vec<_> = preview.banks[&WireBankKey(BANK)][&layer]
+        .iter()
+        .map(|e| e.slot_lo)
+        .collect();
+    assert_eq!(positions, [22, 16, 18, 20]);
+    // A single measured batch may already use a non-ascending physical order.
+    // Subset projection must preserve the source order even across skipped slots.
+    let mut descending = native.clone();
+    descending.bisimulation_receipt = None;
+    let bank = WireBankKey(BANK);
+    descending
         .banks
-        .entry(WireBankKey(BANK))
-        .or_default()
-        .insert(layer, rows);
+        .get_mut(&bank)
+        .unwrap()
+        .get_mut(&layer)
+        .unwrap()
+        .reverse();
+    let partial =
+        project_stage_manifest(&descending, &allocation, &BTreeSet::from([0, 2]))?.unwrap();
+    assert_eq!(
+        partial.banks[&bank][&layer]
+            .iter()
+            .map(|e| e.slot_lo)
+            .collect::<Vec<_>>(),
+        [20, 16]
+    );
+    let reversed_sha = descending.physical_executable_sha256()?;
+    let reversed = FrozenFitBatch {
+        receiver_groups: brakes.clone(),
+        executable_sha256: reversed_sha.clone(),
+    };
+    let refit = super::verify::project_frozen_batches(
+        &descending,
+        &allocation,
+        std::slice::from_ref(&reversed),
+    )?;
+    assert_eq!(refit.physical_executable_sha256()?, reversed_sha);
+    assert!(super::verify::project_frozen_batches(&native, &allocation, &[reversed]).is_err());
+    let mut overlap = allocation.clone();
+    overlap.coalesced_groups[1].rel_slot_lo = overlap.coalesced_groups[0].rel_slot_lo;
+    overlap.coalesced_groups[1].rel_slot_hi = overlap.coalesced_groups[0].rel_slot_hi;
+    let colliding = super::verify::project_registered_groups(
+        &native,
+        &overlap,
+        &BTreeSet::from([0, 1]),
+        |id| Ok((id, &native)),
+    );
+    assert!(colliding
+        .unwrap_err()
+        .to_string()
+        .contains("same physical slot range"));
+    let fit_batches = vec![
+        FrozenFitBatch {
+            receiver_groups: number,
+            executable_sha256: fisher.physical_executable_sha256()?,
+        },
+        FrozenFitBatch {
+            receiver_groups: brakes,
+            executable_sha256: native.physical_executable_sha256()?,
+        },
+    ];
     let file = dir.join("all-realized.json");
     fs::write(&file, serde_json::to_vec(&preview)?)?;
     let mounted = Observations::measure(dir, Some(&file))?;
-    let all = BTreeSet::from([0, 1, 2, 3]);
     let sha = project_stage_manifest(&preview, &allocation, &all)?
         .unwrap()
         .physical_executable_sha256()?;
@@ -159,6 +227,8 @@ fn three_conditional_brakes_keep_their_own_signed_effect_beside_a_fisher_receive
         dir,
         Some((archive, sha.as_str())),
     )?;
+    archive.fit_batches = fit_batches;
+    archive.frozen_executable_sha256 = Some(sha.clone());
     let frozen = archive.measure(
         &circuit,
         &allocation,
@@ -167,8 +237,8 @@ fn three_conditional_brakes_keep_their_own_signed_effect_beside_a_fisher_receive
         &archive.plan_sha256,
         &archive.checkpoint_config_sha256,
     )?;
-    let entries = &preview.banks[&WireBankKey(BANK)][&layer];
-    let complete: Vec<_> = entries.iter().collect();
+    let complete: Vec<_> = preview.banks[&WireBankKey(BANK)][&layer].iter().collect();
+    let entries = entries_by_group(&preview);
     for i in 0..3 {
         let actual = archive
             .stage_observation(
