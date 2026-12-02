@@ -297,12 +297,9 @@ impl Chain<'_> {
                 arms.push(format!(
                     "( ( {source} ) {alias_body}::_ ) %if le(_, 0xffffffffffffffff)"
                 ));
+                let after = after_source(out, &alias_body, tail, &next);
                 let choices: Vec<_> = (0..relations.len())
-                    .map(|i| {
-                        let mask = format!("set_bit({i})");
-                        let condition = constraint_arg(tail, &mask, ending);
-                        format!("wide_alias_decl_{i} {condition} {next}::{mask}")
-                    })
+                    .map(|i| format!("wide_alias_decl_{i} {after}::set_bit({i})"))
                     .collect();
                 let _ = writeln!(out, "{alias_body}::_: {}", choices.join(" | "));
             }
@@ -317,20 +314,26 @@ impl Chain<'_> {
                     Some(format!(" {name}_more_{hop}"))
                 };
                 if relations.len() <= u64::BITS as usize {
+                    let scoped = ending
+                        .and_then(|_| successor.as_deref())
+                        .map(|next| after_source(out, &body, tail, next.trim()));
                     for (index, rel) in relations
                         .iter()
                         .enumerate()
                         .filter(|(_, rel)| prefix.permits(hop, rel))
                     {
-                        let more = successor
-                            .as_ref()
-                            .map(|next| format!("{next}::set_bit({index})"))
-                            .unwrap_or_default();
-                        let tail = constraint_arg(tail, &format!("set_bit({index})"), ending);
-                        arms.push(format!(
-                            "( {} {tail}{more} ) %if bit_clear({index})",
-                            rel.tbl_term_name
-                        ));
+                        let tbl = &rel.tbl_term_name;
+                        if let Some(after) = &scoped {
+                            arms.push(format!(
+                                "( {tbl} {after}::set_bit({index}) ) %if bit_clear({index})"
+                            ));
+                        } else {
+                            let more = successor
+                                .as_ref()
+                                .map(|next| format!("{next}::set_bit({index})"))
+                                .unwrap_or_default();
+                            arms.push(format!("( {tbl} {tail}{more} ) %if bit_clear({index})"));
+                        }
                     }
                 } else {
                     let more = successor
@@ -372,6 +375,19 @@ impl Chain<'_> {
             modes.join(" | ")
         );
     }
+}
+
+/// Update the word once when the source is consumed. ON and the remaining
+/// clauses see that same word. The private guarded rule also keeps a computed
+/// argument off llguidance's unconditional recursive placeholder.
+fn after_source(out: &mut String, owner: &str, condition: &str, next: &str) -> String {
+    let after = format!("{owner}_after");
+    let condition = constraint_arg(condition, "_", Some(next));
+    let _ = writeln!(
+        out,
+        "{after}::_: ( {condition} {next}::_ ) %if le(_, 0xffffffffffffffff)"
+    );
+    after
 }
 
 fn constraint_arg(rule: &str, argument: &str, ending: Option<&str>) -> String {
