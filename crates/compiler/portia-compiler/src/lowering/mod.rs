@@ -8,7 +8,6 @@ pub mod captures;
 pub(crate) mod extract;
 mod staged;
 pub use staged::online;
-pub(crate) use staged::project_frozen_batches;
 pub mod tables;
 
 pub use audit::chordal::min_positive_chordal_push_cosine;
