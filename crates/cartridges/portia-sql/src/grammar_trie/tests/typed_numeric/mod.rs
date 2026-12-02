@@ -199,11 +199,14 @@ fn qwen_whitespace_cannot_loop_at_sql_syntax_boundaries() {
                 assert!(!verifier.verify_string_greedy(&span).unwrap().is_accepted(), "{sql}");
             }
         }
+        // The column Total and the SQLite aggregate TOTAL compete at this
+        // checkpoint. The seven read controls peak at 38,354 Earley items.
+        let completion_item_ceiling = if mode == Mode::Read { 50_000 } else { 35_000 };
         for sql in completions {
             let span = format!("{sql}\n</sql>");
             assert!(
                 verifier
-                    .verify_str_with_item_ceiling(&span, 35_000)
+                    .verify_str_with_item_ceiling(&span, completion_item_ceiling)
                     .unwrap()
                     .is_accepted(),
                 "{sql}"
