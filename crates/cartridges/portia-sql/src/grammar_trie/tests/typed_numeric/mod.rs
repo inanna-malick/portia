@@ -1131,3 +1131,48 @@ fn bounded_subquery_predicates_preserve_types_scope_and_remaining_calls() {
         }
     }
 }
+
+#[test]
+fn wide_using_paths_only_expose_qualifiers_already_consumed() {
+    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
+    use lark_bpe_proptest::TraceVerdict;
+
+    let schemas = [
+        ("accounts", vec!["acct_id", "credits"]),
+        ("links", vec!["acct_id", "zone_id"]),
+        ("zones", vec!["zone_id", "quota"]),
+        ("parcels", vec!["weight"]),
+        ("bins", vec!["volume"]),
+        ("depots", vec!["capacity"]),
+        ("routes", vec!["distance"]),
+    ].map(|(name, columns)| TableSchema::new(name, columns.into_iter().map(|col| col_nn(col, "INTEGER")).collect()));
+    let limits = lark_bpe_proptest::worker_parser_limits();
+    let tokenizer = TokenizerHarness::synthetic_byte_bpe(
+        &[b"\"ROUTES\".".to_vec(), b"routes.".to_vec(), b"links.".to_vec()], b"<eos>"
+    ).unwrap();
+    for tier in [ReadGrammarTier::StrictContextFree, ReadGrammarTier::AnalyticalWithCteAndAliases] {
+        let grammar = specialize_portable_lark_for_schemas_with_tier(&schemas, "start: select_stmt \";\"", Mode::Read, SqlDialectKind::Sqlite, &[], None, tier);
+        let verifier = GrammarVerifier::with_limits(tokenizer.clone(), GrammarUnderTest::Lark(extract_lark(grammar)), limits.clone()).unwrap();
+        for sql in [
+            "SELECT acct_id FROM accounts JOIN links USING (acct_id) WHERE links.zone_id = acct_id;",
+            "SELECT acct_id FROM parcels JOIN accounts ON parcels.weight = accounts.credits JOIN links USING (acct_id) JOIN bins ON bins.volume = acct_id;",
+            "SELECT acct_id,zone_id FROM accounts JOIN links USING (acct_id) JOIN zones USING (zone_id) WHERE zones.quota = acct_id;",
+            "SELECT weight FROM parcels WHERE EXISTS (SELECT 1 FROM accounts JOIN links USING (acct_id) WHERE acct_id = parcels.weight);",
+            "SELECT weight FROM parcels WHERE EXISTS (SELECT 1 FROM accounts JOIN links USING (acct_id) JOIN zones USING (zone_id) WHERE zone_id = parcels.weight);",
+        ] {
+            crate::bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)).unwrap();
+            let verdict = verifier.verify_str_with_item_ceiling(sql, limits.step_max_items).unwrap();
+            assert!(verdict.is_accepted(), "{tier:?} {sql}: {verdict:?}");
+        }
+        for prefix in [
+            "SELECT acct_id FROM accounts JOIN links USING (acct_id) WHERE \"ROUTES\".",
+            "SELECT acct_id FROM parcels JOIN accounts ON links.",
+            "SELECT acct_id FROM accounts JOIN links USING (acct_id) JOIN parcels ON routes.",
+            "SELECT acct_id,zone_id FROM accounts JOIN links USING (acct_id) JOIN zones USING (zone_id) GROUP BY routes.",
+            "SELECT weight FROM parcels WHERE EXISTS (SELECT 1 FROM accounts JOIN links USING (acct_id) WHERE routes.",
+        ] {
+            let verdict = verifier.verify_string_greedy(prefix).unwrap();
+            assert!(matches!(verdict, TraceVerdict::MaskRejectedAtStep { .. }), "{tier:?} {prefix}: {verdict:?}");
+        }
+    }
+}
