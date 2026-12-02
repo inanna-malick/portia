@@ -88,9 +88,12 @@ impl OperationalTape {
             !body.contains(&close.get()),
             "sampled thought includes tokens beyond close"
         );
-        let closed = body.len() < sampled.token_ids.len()
+        let closed = sampled.text.ends_with("</think>") || body.len() < sampled.token_ids.len()
             || sampled.stop_reason.and_then(|r| r.token_id()) == Some(close.get());
         let censored = !closed && sampled.stop_reason.is_some_and(|r| r.is_censored());
+        if span.thinking_budget_forced {
+            ensure!(censored && span.token_ids[hi..] == [close.get()], "invalid forced Post thinking suffix");
+        }
         Ok((closed || !body.is_empty()).then_some(ThoughtEntry {
             decision,
             turn,

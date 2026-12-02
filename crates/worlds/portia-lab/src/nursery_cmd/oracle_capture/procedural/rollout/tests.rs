@@ -151,6 +151,7 @@ fn measured_rollout_reopens_exact_stock_post_thinking_and_multitoken_close() -> 
     let style = QwenTurnWireStyle::PostThinkDirect;
     let mut spans = recorded_turn(&tok, &policy, 0, style, Mode::Probe, "SHOW TABLES;");
     let receipt = CompactNodeTranscriptTurn {
+        thinking_budget_forced: false,
         plan: ".".into(),
         operator_reply: None,
         action: ObservedTurnStep::Probe {
@@ -193,6 +194,7 @@ fn measured_rollout_preserves_partial_final_and_nudged_ask_latches() -> Result<(
         let obs = live.execute_turn(Mode::Ask, question, |_| Ok(reply.clone()));
         assert!(obs.ok);
         let mut turn = CompactNodeTranscriptTurn {
+            thinking_budget_forced: false,
             plan: ".".into(),
             action: node_runner::observed_action(Mode::Ask, question, &obs),
             observation: format_observation_wire_chunk(&obs)?.into_string(),
@@ -219,6 +221,7 @@ fn measured_rollout_preserves_partial_final_and_nudged_ask_latches() -> Result<(
     let nudge = PrematureAskNudge("Inspect a quantity first.".into());
     let obs = live.execute_turn(Mode::Ask, question, |_| Ok(nudge.clone()));
     let turn = CompactNodeTranscriptTurn {
+        thinking_budget_forced: false,
         plan: ".".into(),
         action: node_runner::observed_action(Mode::Ask, question, &obs),
         observation: format_observation_wire_chunk(&obs)?.into_string(),
@@ -270,6 +273,7 @@ fn measured_rollout_preserves_tool_observation_origin_when_resolved_to_base() ->
     let sql = "SHOW TABLES;";
     let mut spans = recorded_turn(&tokenizer, &policy, 0, style, mode, sql);
     let receipt = CompactNodeTranscriptTurn {
+        thinking_budget_forced: false,
         plan: ".".into(),
         operator_reply: None,
         action: ObservedTurnStep::Probe { sql: sql.into() },
@@ -544,6 +548,7 @@ for line in sys.stdin:
         let wire = portia_sql::session::format_observation_wire_chunk(&obs)?.into_string();
         let action = node_runner::observed_action(mode, sql, &obs);
         turns.push(CompactNodeTranscriptTurn {
+            thinking_budget_forced: false,
             plan: "Check.".into(),
             operator_reply: None,
             action,
@@ -671,13 +676,14 @@ for line in sys.stdin:
         scratch.path(),
         &sha_a,
         &bank_sha,
+        None,
         &mut rows,
     )?;
     let acquired = h.pre_rows.len();
     let duplicate = tempfile::tempdir()?;
     process_room(
         &mut h, &tokenizer, &unit.tree, node, &receipt, None, duplicate.path(),
-        &sha_b, &bank_sha, &mut rows,
+        &sha_b, &bank_sha, None, &mut rows,
     )?;
     assert_eq!(h.pre_rows.len(), acquired);
     assert!(rows.by_row.values().all(|(record, _)| {
@@ -788,6 +794,7 @@ for line in sys.stdin:
         dir.path(),
         "x",
         "y",
+        None,
         &mut Rows::default()
     )
     .is_err());
@@ -885,6 +892,7 @@ fn measured_rollout_keeps_split_utf8_payload_tokens_on_their_sampled_records() -
         }
     }
     let receipt = CompactNodeTranscriptTurn {
+        thinking_budget_forced: false,
         action: ObservedTurnStep::Read { sql: sql.into() },
         plan: ".".into(),
         observation: String::new(),

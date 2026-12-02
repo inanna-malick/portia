@@ -299,7 +299,7 @@ fn drive_post_think_calibration_turn_after_history<W: WorkerTransport + ?Sized>(
         worker, resolved_bank, plan_mode, &mut span0_tids, &mut model_emission, &mut unconsumed_sample,
         capture, &mut thinking_entry_layers,
     );
-    let generated_plan_line = match result {
+    let (generated_plan_line, thinking_budget_forced) = match result {
         Ok(body) => body,
         Err(source) => {
             if source.downcast_ref::<portia_core::CoreProtocolError>().is_some()
@@ -440,8 +440,7 @@ fn drive_post_think_calibration_turn_after_history<W: WorkerTransport + ?Sized>(
         spans[0].text, spans[1].text, spans[2].text, spans[3].text
     );
 
-    spans[0].thinking_budget_forced = model_emission.as_ref().is_some_and(|emission|
-        emission.stop_reason.is_some_and(|stop| stop.is_censored()) && !emission.text.ends_with("</think>"));
+    spans[0].thinking_budget_forced = thinking_budget_forced;
     Ok(CalibrationTurnCapture {
         completed_choice,
         wire_style: QwenTurnWireStyle::PostThinkDirect,
@@ -512,7 +511,7 @@ fn step_post_think_body<W: WorkerTransport + ?Sized>(
     unconsumed_sample: &mut Option<(u32, String)>,
     capture: &CaptureRequest,
     entry_layers: &mut portia_core::LayerMap<portia_core::CapturedLayerState>,
-) -> Result<String> {
+) -> Result<(String, bool)> {
     let untraced = CaptureRequest::none();
     let thinking_tokens = QwenThinkingTokens::for_family(worker.provenance().protocol_family().as_ref());
     let prefill = |worker: &mut W, text: &str| {
@@ -529,7 +528,7 @@ fn step_post_think_body<W: WorkerTransport + ?Sized>(
             if plan_tokens.is_empty() {
                 let suffix = if line_body.is_some() { "" } else { "</think>" };
                 span0_tids.extend(prefill(worker, &format!("{POST_THINK_TURN_OPEN_PREFILL}{plan_line}{suffix}"))?);
-                return Ok(line_body.unwrap_or(&plan_line).to_owned());
+                return Ok((line_body.unwrap_or(&plan_line).to_owned(), false));
             }
             let acc: String = plan_tokens.iter().map(|(_, piece)| piece.as_str()).collect();
             let ids: Vec<_> = plan_tokens.iter().map(|(tid, _)| *tid).collect();
@@ -550,10 +549,10 @@ fn step_post_think_body<W: WorkerTransport + ?Sized>(
                 span0_tids.push(tid);
             }
             if let Some(body) = body {
-                return Ok(body.to_owned());
+                return Ok((body.to_owned(), false));
             }
             span0_tids.extend(prefill(worker, "</think>")?);
-            Ok(acc)
+            Ok((acc, false))
         }
         CalibrationPlanMode::OnPolicy { decode_policy } => {
             let opening = worker.prefill(
@@ -610,7 +609,7 @@ fn step_post_think_body<W: WorkerTransport + ?Sized>(
                     budget?;
                     let body = thinking_tokens.checked_raw_body(&reply.text, &emission.token_ids, reply.stop_reason)?;
                     if let Some(body) = body {
-                        return Ok(body.to_owned());
+                        return Ok((body.to_owned(), false));
                     }
                     if let Some(stop_tid) = reply
                         .stop_reason.token_id()
@@ -624,7 +623,7 @@ fn step_post_think_body<W: WorkerTransport + ?Sized>(
                         )?;
                         verify_consumed_id(stop_tid, &closed.token_ids)?;
                         span0_tids.push(stop_tid);
-                        return Ok(reply.text);
+                        return Ok((reply.text, false));
                     }
                     if let Some(id) = reply.stop_reason.token_id() {
                         return Err(portia_core::CoreProtocolError::BoundaryViolation(format!(
@@ -675,7 +674,7 @@ fn step_post_think_body<W: WorkerTransport + ?Sized>(
                         }
                         if let Some(body) = body {
                             emitted.stop_reason = Some(portia_core::relay::GenerationStopReason::StopToken { token_id: sampled.token_id });
-                            return Ok(body.to_owned());
+                            return Ok((body.to_owned(), false));
                         }
                     }
                     emitted.stop_reason.get_or_insert(portia_core::relay::GenerationStopReason::LengthCapCensored);
@@ -694,7 +693,7 @@ fn step_post_think_body<W: WorkerTransport + ?Sized>(
             let ack = worker.consume_token(thinking_bank, PenOwner::HarnessPen, close, &untraced)?;
             verify_consumed_id(close, &ack.token_ids)?;
             span0_tids.push(close);
-            Ok(raw_think)
+            Ok((raw_think, true))
         }
     }
 }

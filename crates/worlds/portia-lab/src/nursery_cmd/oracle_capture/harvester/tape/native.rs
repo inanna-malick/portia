@@ -149,7 +149,12 @@ impl OperationalTape {
                         // included at the last position by delimiter-based generation.
                         let included = e.token_ids.last() == Some(&token.get());
                         let closed = included || reason.token_id() == Some(token.get());
-                        if closed || reason.is_censored() && hi > lo {
+                        let lexical_close = e.text.ends_with("</think>");
+                        if span.thinking_budget_forced {
+                            ensure!(reason.is_censored() && !closed && !lexical_close && span.token_ids[hi..] == [token.get()],
+                                "forced calibration thinking closer disagrees with measured emission");
+                        }
+                        if closed || reason.is_censored() && !lexical_close && hi > lo {
                             if !closed {
                                 out.censored_continuation=Some(self.turn_prefix(turn,0,hi)?);
                             }

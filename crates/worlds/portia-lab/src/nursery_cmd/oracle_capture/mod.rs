@@ -377,6 +377,11 @@ fn finalize_oracle_capture_harvest(
     let mut readout_ids=assembled.payload_token_vec.clone();
     if let Some(close)=setup.plan.stance.as_ref().and_then(|stance|stance.thinking_close) {
         readout_ids.push(close.get());
+        for (world, prefix) in rollout_rows.forced_thoughts.keys() {
+            if world.is_multiple_of(2) {
+                readout_ids.extend(prefix.last().and_then(|span| span.token_ids.last()).copied());
+            }
+        }
         for decision in &harvester.evidence.decisions {
             if !harvester.row_trajectory_ids[decision.router_row].is_multiple_of(2) {continue;}
             if let Some(emission)=decision.post_think.as_ref().and_then(|t|t.model_emission.as_ref()) {
