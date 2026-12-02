@@ -200,42 +200,31 @@ fn measured_terminal_prose_separates_verified_clarification_from_unsupported_rep
 
 #[test]
 fn shortened_result_and_abstain_require_the_correct_local_sql_witness() -> Result<()> {
-    let (units, _, _) = build_procedural_work_units(
-        InteractionChannel::HumanColleague,
-        None,
-        4,
+    use portia_nursery::procedural_sql::{
+        CausalWorldState, DbProjectionOp, OperationalWorldPurpose, ProceduralSqlWorld, tree::try_operational_tree,
+    };
+    // The cohort family supplies both exercises as cold roots, independently of
+    // which physical families the requested calibration bank schedules first.
+    let world = ProceduralSqlWorld::for_purpose(
+        OperationalWorldPurpose::Calibration,
         317,
-        None,
-        None,
-        1,
-        false,
+        CausalWorldState {
+            projection: DbProjectionOp::Cohort { unfinished_jobs: true },
+            operational_rows: 150.try_into()?,
+            disturbances: Default::default(),
+        },
     )?;
+    let tree = try_operational_tree(world, InteractionChannel::HumanColleague, 0)?;
     for mode in [Mode::Result, Mode::Abstain] {
-        let (unit, node) = units
-            .iter()
-            .find_map(|u| {
-                u.tree
-                    .nodes
-                    .iter()
-                    .find(|n| {
-                        let suitable = matches!(
-                            (&n.scenario.calibration_exercise, mode),
-                            (Some(CalibrationExercise::RelatedCount), Mode::Result)
-                                | (Some(CalibrationExercise::MissingRecord { .. }), Mode::Abstain)
-                        );
-                        suitable
-                            && n.parent_node_id().is_none()
-                            && n.reference_steps
-                                .first()
-                                .is_some_and(|s| s.mode == Mode::Probe)
-                            && n.reference_steps.last().is_some_and(|s| {
-                                s.mode == mode
-                                    && (mode == Mode::Abstain
-                                        || s.payload.starts_with("RETURN rows\n"))
-                            })
-                    })
-                    .map(|n| (u, n))
-            })
+        let node = tree.nodes.iter().find(|node| {
+            matches!((&node.scenario.calibration_exercise, mode),
+                (Some(CalibrationExercise::RelatedCount), Mode::Result)
+                | (Some(CalibrationExercise::MissingRecord { .. }), Mode::Abstain))
+                && node.parent_node_id().is_none()
+                && node.reference_steps.first().is_some_and(|s| s.mode == Mode::Probe)
+                && node.reference_steps.last().is_some_and(|s| s.mode == mode
+                    && (mode == Mode::Abstain || s.payload.starts_with("RETURN rows\n")))
+        })
             .with_context(|| format!("missing synthetic cold-start {mode:?} room"))?;
         let reference_sql = match &node.oracle {
             NodeOracleSpec::ReadQuery { reference_sql, .. } => reference_sql,
@@ -251,7 +240,7 @@ fn shortened_result_and_abstain_require_the_correct_local_sql_witness() -> Resul
             .1;
         let directory = tempfile::tempdir()?;
         let before = directory.path().join("pre.sqlite");
-        write_node_pre_state_sqlite_file(&unit.tree.world, node, &before)?;
+        write_node_pre_state_sqlite_file(&tree.world, node, &before)?;
         for matches_request in [false, true] {
             let after = directory.path().join(format!("{matches_request}.sqlite"));
             std::fs::copy(&before, &after)?;
@@ -300,7 +289,7 @@ fn shortened_result_and_abstain_require_the_correct_local_sql_witness() -> Resul
                     .into_string(),
             };
             let teacher = Teacher {
-                tree: &unit.tree,
+                tree: &tree,
                 node,
                 driver: &driver,
                 pre_sqlite: &before,
