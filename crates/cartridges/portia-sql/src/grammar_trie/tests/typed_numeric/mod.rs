@@ -1167,6 +1167,8 @@ fn wide_using_paths_only_expose_qualifiers_already_consumed() {
         // Joining the second owner with ON keeps both zone_id columns.
         // Only a second USING(zone_id) may introduce that group's bare term.
         for sql in [
+            "SELECT acct_id,zone_id FROM accounts JOIN links USING (acct_id) JOIN zones ON links.zone_id=zones.zone_id;",
+            "SELECT zone_id,acct_id FROM accounts JOIN links USING (acct_id) JOIN zones ON links.zone_id=zones.zone_id;",
             "SELECT acct_id FROM accounts JOIN links USING (acct_id) JOIN zones ON links.zone_id=zones.zone_id WHERE zone_id = 1;",
             "SELECT weight FROM parcels WHERE EXISTS (SELECT 1 FROM accounts JOIN links USING (acct_id) JOIN zones ON links.zone_id=zones.zone_id WHERE zone_id = 1);",
         ] {
