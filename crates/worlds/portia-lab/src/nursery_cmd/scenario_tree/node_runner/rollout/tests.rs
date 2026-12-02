@@ -87,12 +87,14 @@ fn calibration_rollout_seal_binds_workers_weights_consumed_tokens_and_room_turns
 with open(sys.argv[1]) as f: reply = json.load(f)
 for line in sys.stdin:
     request = json.loads(line)
-    assert request["op"] == "runtime_metadata" and request["include_installed_substrate"] is True
-    print(json.dumps(reply), flush=True)
+    assert request["op"] == "runtime_metadata"
+    payload = dict(reply)
+    if not request.get("include_installed_substrate", False): del payload["installed_substrate"]
+    print(json.dumps(payload), flush=True)
 "#)?;
     let mut worker = StdioQwenWorkerClient::spawn_shell(&format!("python3 -u {} {}", rpc.display(), reply_file.display()))?;
     worker.set_remote_worker(true);
-    worker.provenance = remote_provenance;
+    worker.handshake_runtime_metadata(&remote_provenance.requested_model)?;
     let mut paths = BTreeMap::new();
     let (remote, measured) = RecordedSqlSource::acquire(&mut worker, &mut paths)?;
     assert!(paths.is_empty());
