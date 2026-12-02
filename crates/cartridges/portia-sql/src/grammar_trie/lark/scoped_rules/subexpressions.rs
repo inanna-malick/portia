@@ -138,7 +138,10 @@ pub(super) fn inline_physical_suspensions(grammar: String) -> String {
         let mut pos = 0;
         super::atoms(body, |word, atom| {
             pos += word.len();
-            if atom && let Some((_, _, uses)) = candidates.get_mut(word) {
+            if !atom {
+                return;
+            }
+            if let Some((_, _, uses)) = candidates.get_mut(word) {
                 if plain
                     && !body[pos..]
                         .trim_start()
