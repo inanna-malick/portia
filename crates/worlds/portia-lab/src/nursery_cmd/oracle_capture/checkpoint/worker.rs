@@ -174,7 +174,7 @@ pub(super) fn portable_source(
     let Some(script) = words.next().map(Path::new) else {
         return Ok(None);
     };
-    if !script.is_file() || !script.extension().is_some_and(|ext| ext == "py") {
+    if !script.is_file() || script.extension().is_none_or(|ext| ext != "py") {
         return Ok(None);
     }
     arguments.push(file(script)?);
