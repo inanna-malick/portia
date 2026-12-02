@@ -36,5 +36,5 @@ SQL write receipts use `portia_sql::WriteCommitReceipt`. The pooled daemon opens
 ## Verification
 
 ```bash
-nix-shell --run "CARGO_BUILD_JOBS=2 cargo test -p portia-rpc"
+nix-shell --run "CUDA_VISIBLE_DEVICES= CARGO_BUILD_JOBS=2 cargo test -p portia-rpc"
 ```

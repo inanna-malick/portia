@@ -30,5 +30,5 @@
 Use the physical checkpoint snapshot for deployed-mask comparisons. Record its identity and whether the check used canonical forcing, disabled forcing or an explicit token partition. Tokenizer-only verification requires no model weights.
 
 ```bash
-nix-shell --run "CARGO_BUILD_JOBS=2 cargo test -p lark-bpe-proptest"
+nix-shell --run "CUDA_VISIBLE_DEVICES= CARGO_BUILD_JOBS=2 cargo test -p lark-bpe-proptest"
 ```

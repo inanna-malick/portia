@@ -23,6 +23,6 @@ Add each new `TensorEdit` to both `src/tensor/validation.rs` and `src/tensor/str
 `tests/hybrid.rs` checks layer layouts, dtype conversions and rollback. `tests/operations.rs` exercises tensor edits, `tests/inkling.rs` covers expert formats and tokenizer edits, and `tests/memory.rs` checks the streaming memory bound. `tests/hf_qwen35.rs` drives the local stock Hugging Face reload test. The compiler's native register and shutter tests also consume the synthetic stock fixtures in `tests/hf_dark_pin.py` and `tests/shutter.py`.
 
 ```bash
-nix-shell --run 'CARGO_BUILD_JOBS=2 cargo test -p safetensors-surgeon --test hybrid --test checkpoints --test operations'
-nix-shell --run 'CARGO_BUILD_JOBS=2 cargo test -p safetensors-surgeon --test inkling --test memory'
+nix-shell --run 'CUDA_VISIBLE_DEVICES= CARGO_BUILD_JOBS=2 cargo test -p safetensors-surgeon --test hybrid --test checkpoints --test operations'
+nix-shell --run 'CUDA_VISIBLE_DEVICES= CARGO_BUILD_JOBS=2 cargo test -p safetensors-surgeon --test inkling --test memory'
 ```
