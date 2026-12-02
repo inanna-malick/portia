@@ -13,6 +13,7 @@ pub(super) fn check_span_bytes(
     policy: &BankResolutionPolicy,
 ) -> Result<()> {
     let trie = tokenizer.tok_env().tok_trie();
+    let close = tokenizer.tokenize_str("</think>");
     let mut pending = Vec::new();
     for (index, s) in spans.iter().enumerate() {
         ensure!(
@@ -36,26 +37,10 @@ pub(super) fn check_span_bytes(
             continue;
         }
         ensure!(!s.token_ids.is_empty(), "rollout model span {index} lacks a consumed token");
-        pending.extend(bytes);
-        let mut raw = pending.as_slice();
-        let mut shown = s.text.as_bytes();
-        while !raw.is_empty() {
-            let error = std::str::from_utf8(raw).err();
-            let valid = error.map_or(raw.len(), |err| err.valid_up_to());
-            shown = shown.strip_prefix(&raw[..valid])
-                .with_context(|| format!("rollout decoded bytes differ at model span {index}"))?;
-            raw = &raw[valid..];
-            let Some(invalid) = error.and_then(|err| err.error_len()) else {
-                // An incomplete trailing scalar emits nothing until another token arrives.
-                break;
-            };
-            shown = shown.strip_prefix("�".as_bytes())
-                .with_context(|| format!("rollout UTF-8 replacement differs at model span {index}"))?;
-            raw = &raw[invalid..];
-        }
-        ensure!(shown.is_empty(), "rollout display has extra bytes at model span {index}");
-        let consumed = pending.len() - raw.len();
-        pending.drain(..consumed);
+        let atomic_close = matches!(s.kind, EpisodeSpanKind::AssistantRelaySpan {phase: RelayPhase::ThinkingBody, ..})
+            && close.len() == 1 && s.token_ids.last() == close.first();
+        crate::nursery_cmd::oracle_capture::harvester::tape::verify_display(&mut pending, &bytes, &s.text, atomic_close)
+            .with_context(|| format!("rollout model span {index}"))?;
     }
     Ok(())
 }

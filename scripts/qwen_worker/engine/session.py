@@ -103,6 +103,11 @@ class _EngineSession:
             return dec.push_token_bytes(raw_b, final=False)
         return dec.decode(raw_b, final=False)
 
+    def _decode_phase_token(self, phase: str, tid: int) -> str:
+        if phase == "ThinkingBody" and tid == self._sampling_vocabulary.think_close:
+            self._utf8_incremental_decoder().reset()
+        return self._decode_incremental_utf8_step(tid)
+
     def reset_task_execution_state(self) -> None:
         _, active_id = self._ensure_kv_slot_table()
         slot = self._current_slot()

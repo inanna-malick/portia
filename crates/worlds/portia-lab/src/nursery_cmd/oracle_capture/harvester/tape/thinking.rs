@@ -7,6 +7,33 @@ use portia_compiler::lowering::CaptureBankSpan;
 use portia_core::{CartridgeBank, Mode, TokenId};
 use portia_runtime::EpisodeSpanKind;
 
+/// Compare the display emitted by the worker's incremental UTF-8 decoder. A
+/// truncated trailing scalar stays pending until another body token arrives.
+pub(in crate::nursery_cmd::oracle_capture) fn verify_display(
+    pending: &mut Vec<u8>, bytes: &[u8], shown: &str, atomic_close: bool,
+) -> Result<()> {
+    let (bytes, shown) = if atomic_close {
+        (bytes.strip_suffix(b"</think>").context("invalid native thinking token bytes")?,
+         shown.strip_suffix("</think>").context("missing native thinking delimiter")?)
+    } else { (bytes, shown) };
+    pending.extend_from_slice(bytes);
+    let mut raw = pending.as_slice();
+    let mut shown = shown.as_bytes();
+    while !raw.is_empty() {
+        let error = std::str::from_utf8(raw).err();
+        let valid = error.map_or(raw.len(), |err| err.valid_up_to());
+        shown = shown.strip_prefix(&raw[..valid]).context("model display differs from decoded bytes")?;
+        raw = &raw[valid..];
+        let Some(invalid) = error.and_then(|err| err.error_len()) else { break };
+        shown = shown.strip_prefix("�".as_bytes()).context("model display differs at invalid UTF-8")?;
+        raw = &raw[invalid..];
+    }
+    ensure!(shown.is_empty(), "extra bytes in model display");
+    let consumed = if atomic_close { pending.len() } else { pending.len() - raw.len() };
+    pending.drain(..consumed);
+    Ok(())
+}
+
 pub(in crate::nursery_cmd::oracle_capture) struct ThoughtEntry<'a> {
     decision: &'a OracleDecision,
     turn: &'a DecisionTape,
@@ -265,5 +292,32 @@ impl OperationalTape {
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod utf8_budget_tests {
+    use super::*;
+    use portia_runtime::EpisodeWireSpan;
+
+    #[test]
+    fn capped_post_display_keeps_partial_utf8_ids_without_inventing_a_replacement() -> Result<()> {
+        let tokenizer = lark_bpe_proptest::TokenizerHarness::synthetic_byte_bpe(&[b"</think>".to_vec()], b"eos")?;
+        let opener = portia_core::relay::POST_THINK_TURN_OPEN_PREFILL;
+        let mut token_ids = tokenizer.tokenize_str(opener);
+        token_ids.extend(tokenizer.tok_env().tok_trie().greedy_tokenize(b"x\xc3"));
+        token_ids.extend(tokenizer.tokenize_str("</think>"));
+        let mut tape = OperationalTape::default();
+        tape.spans.push(EpisodeWireSpan {
+            kind: EpisodeSpanKind::AssistantCollapsedSpan {turn_index: 0, collapsed_index: 0},
+            pen: portia_core::PenOwner::PayloadPen, requested_bank: CartridgeBank::ThinkingStance,
+            resolved_bank: CartridgeBank::Base, producer_bank: Some(CartridgeBank::Base),
+            thinking_budget_forced: true, text: format!("{opener}x</think>"), token_ids,
+            inferred_mode: None, captured_layers: Default::default(), captured_sites: Default::default(),
+        });
+        tape.verify(&mut [], &tokenizer, &[])?;
+        tape.spans[0].text = format!("{opener}x�</think>");
+        assert!(tape.verify(&mut [], &tokenizer, &[]).is_err());
+        Ok(())
     }
 }
