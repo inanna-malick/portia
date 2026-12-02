@@ -90,8 +90,8 @@ impl SubqueryBudget {
     fn predicate(self) -> &'static str {
         match self {
             Self::Full => "expr",
-            Self::NoCalls => "arg0_value",
-            Self::OneCall => "arg1_value",
+            Self::NoCalls => "d0_expr",
+            Self::OneCall => "d1_expr",
         }
     }
 }
@@ -472,12 +472,10 @@ pub(super) fn emit_select_scoping_rules(
         dialect,
         typed_shared.map(|s| &s.col_keys),
     );
-    for (prefix, predicate) in [
-        ("", "sc_expr"),
-        ("d0_", "sc_arg0_value"),
-        ("d1_", "sc_arg1_value"),
-    ] {
-        let _ = writeln!(out, "{prefix}join_constraint\t: K_ON {predicate}{fallback}");
+    for budget in SubqueryBudget::ALL {
+        let prefix = budget.prefix();
+        let predicate = budget.predicate();
+        let _ = writeln!(out, "{prefix}join_constraint\t: K_ON sc_{predicate}{fallback}");
         using_pairs::emit_subquery_join_clause(
             out,
             prefix,
@@ -519,7 +517,7 @@ pub(super) fn emit_select_scoping_rules(
                 &format!("{prefix}any_col"),
             ],
             [
-                &format!("{scalar}value"),
+                &format!("sc_{prefix}expr"),
                 &format!("{scalar}projection"),
                 &format!("arg{depth}_value"),
                 &format!("{aggregate}predicate"),

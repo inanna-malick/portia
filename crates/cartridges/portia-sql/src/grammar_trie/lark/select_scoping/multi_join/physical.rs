@@ -594,7 +594,7 @@ fn emit_post(
         // called with a constant parameter. Keep its actual frame entry points.
         let entry = matches!(
             name,
-            "pne_sc_expr" | "pne_sc_arg0_value" | "pne_sc_arg1_value"
+            "pne_sc_expr" | "pne_sc_d0_expr" | "pne_sc_d1_expr"
         ) || name.starts_with("pne_f_");
         if entry {
             let _ = write!(out, "{name}::_: ( ");
