@@ -277,7 +277,7 @@ impl Sources<'_> {
             .frames
             .keys()
             .copied()
-            .filter(|f| f.count() >= 2)
+            .filter(|f| f.count() >= 2 || analytical && f.eligible(relations))
             .collect();
         if shared_post {
             emit_post(out, &frames, &operands, dialect);
@@ -394,6 +394,11 @@ impl Sources<'_> {
                 format!("{calc}_mark")
             });
             for (ending, heads) in [("core", &mut core), ("ord", &mut ordered)] {
+                // Single-source ordered/core SELECTs already have their own strict
+                // families. Include this frame only at the inferred-column CTE entry.
+                if frame.count() == 1 {
+                    continue;
+                }
                 let head = format!("{prefix}{ending}");
                 let fields = [
                     format!("{scalar}res_col"),
@@ -444,7 +449,7 @@ impl Sources<'_> {
                 cte.push(head);
             }
             if shared_post {
-                let suspended = starts.include(&prefix, &out[begin..], analytical);
+                let suspended = starts.include(&prefix, &out[begin..], frame.count() >= 2, analytical);
                 out.push_str(&suspended);
             }
         }
