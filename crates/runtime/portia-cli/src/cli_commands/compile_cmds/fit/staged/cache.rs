@@ -55,7 +55,7 @@ print(json.dumps(dict(device=device, hardware=hardware, packages=packages, worke
             DESCRIBE,
             device.map(|d| d.worker_name()).unwrap_or(""),
         ])
-        .arg(&backend.scripts)
+        .arg(backend.scripts())
         .output()?;
     ensure!(
         output.status.success(),

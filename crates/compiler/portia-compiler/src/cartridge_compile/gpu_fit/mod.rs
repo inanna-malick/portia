@@ -1,4 +1,6 @@
 //! Rust lowering and verification boundary for the synchronous numerical fitter.
+mod backend;
+pub use backend::FitterBackend;
 mod grammar;
 pub use grammar::{compile_grammar, NativeGrammarProgram};
 mod fisher_geometry;

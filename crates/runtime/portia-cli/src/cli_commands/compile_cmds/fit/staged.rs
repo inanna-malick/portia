@@ -1,7 +1,9 @@
 //! Execute physically staged fits in dependency order and archive each mounted readback.
 mod relational;
 mod cache;
-use super::{backend::FitterBackend, FitArgs};
+mod worker;
+use worker::{Operation, StageWorker};
+use super::{FitterBackend, FitArgs};
 use portia_compiler::lowering::online::observations::{self, ImportedObservations, ObservationGeometry};
 use anyhow::{ensure, Context, Result};
 use portia_compiler::cartridge_compile::{
@@ -90,8 +92,6 @@ struct Run<'a> {
     stages: &'a [CaptureStageSpec],
     substrate: &'a SubstrateMount,
     geometry: ObservationGeometry,
-    device: String,
-    backend: FitterBackend,
     imported: ImportedObservations,
 }
 type FittedGroup = (PreparedFit, FittedCandidate);
@@ -122,6 +122,7 @@ impl Run<'_> {
 
     fn invoke(
         &self,
+        worker: &mut StageWorker,
         request: &mut StageForwardRequest<'_>,
         directory: &Path,
     ) -> Result<(StageForwardResponse, String)> {
@@ -130,7 +131,7 @@ impl Run<'_> {
         let rsp = directory.join("response.json");
         write_json(&req, request)?;
         let issued = std::fs::read(&req)?;
-        let forward = || self.launch(&req, &rsp);
+        let forward = || worker.submit(Operation::StageForward, &req, &rsp, &issued);
         if let Some(hit) = self.imported.observe(directory, request, &issued)? {
             return Ok(hit);
         }
@@ -140,25 +141,9 @@ impl Run<'_> {
         observations::acquire_uncached(&self.geometry, directory, request, &issued, forward)
     }
 
-    fn launch(&self, req: &Path, rsp: &Path) -> Result<()> {
-        let mut cmd = self.backend.command()?;
-        cmd.args(["-m", "mech_interp.circuit_gpu_fitter", "--stage-forward"])
-            .arg(req)
-            .arg("--response")
-            .arg(rsp)
-            .arg("--checkpoint")
-            .arg(self.installed);
-        cmd.arg("--device").arg(&self.device);
-        ensure!(
-            cmd.status()?.success(),
-            "physical stage forward failed for {}",
-            req.display()
-        );
-        Ok(())
-    }
-
     fn forward(
         &self,
+        worker: &mut StageWorker,
         stage: &CaptureStageSpec,
         pass: StagePass,
         groups: &BTreeSet<usize>,
@@ -187,7 +172,7 @@ impl Run<'_> {
             &self.layout.evidence,
             self.layout.bank_routing.as_ref().into(),
         )?;
-        let (response, digest) = self.invoke(&mut request, &directory)?;
+        let (response, digest) = self.invoke(worker, &mut request, &directory)?;
         let (registry, replay) = request.accept(
             response,
             &digest,
@@ -237,14 +222,14 @@ impl Run<'_> {
         )
     }
 
-    fn fit_files(&self, prepared: &PreparedFit, dir: &Path) -> Result<Option<(PathBuf, PathBuf)>> {
+    fn fit_files(&self, worker: &mut StageWorker, prepared: &PreparedFit, dir: &Path) -> Result<Option<(PathBuf, PathBuf)>> {
         if prepared.request.stages.is_empty() {
             return Ok(None);
         }
         let req = dir.join("fit-request.json");
         let rsp = dir.join("fit-response.json");
         write_json(&req, &prepared.request)?;
-        super::run_numerical(&req, &rsp, self.args)?;
+        worker.submit(Operation::Fit, &req, &rsp, &std::fs::read(&req)?)?;
         Ok(Some((req, rsp)))
     }
 }
@@ -255,6 +240,7 @@ fn files(p: &Option<(PathBuf, PathBuf)>) -> Option<(&Path, &Path)> {
 
 struct FileStageDriver<'a> {
     run: Run<'a>,
+    worker: StageWorker,
     completed: Vec<FittedGroup>,
     archive: StageEvidenceArchive,
 }
@@ -269,6 +255,7 @@ impl StageDriver for FileStageDriver<'_> {
         calibration: Option<&CaptureRegistry>,
     ) -> Result<StageObservation> {
         self.run.forward(
+            &mut self.worker,
             request.stage,
             request.pass,
             request.mounted_groups,
@@ -360,6 +347,7 @@ impl StageDriver for FileStageDriver<'_> {
     ) -> Result<WireCartridgeManifestJson> {
         relational::observe(
             &self.run,
+            &mut self.worker,
             batch,
             precursor,
             &self.completed,
@@ -374,7 +362,7 @@ impl StageDriver for FileStageDriver<'_> {
             &self.archive,
             Some(groups),
         )?;
-        let numerical = self.run.fit_files(&prepared, &dir)?;
+        let numerical = self.run.fit_files(&mut self.worker, &prepared, &dir)?;
         let native = super::realize_native(self.run.input, &prepared, Some(self.run.installed))?;
         let fitted = realize_fitted_coefficients(
             &prepared,
@@ -420,7 +408,7 @@ pub(super) fn run(
     let (device,geometry) = cache::measure_geometry(&backend, args.fit_device, &layout, &installed)?;
     let imported = ImportedObservations::from_archive(&sources,&geometry)?;
     let run = Run {
-        imported, geometry, device, backend,
+        imported, geometry,
         input,
         category,
         args,
@@ -447,19 +435,21 @@ pub(super) fn run(
         stages: vec![],
     };
     let mut driver = FileStageDriver {
+        worker: StageWorker::new(&backend, &installed, &device)?,
         run,
         completed: vec![],
         archive,
     };
     let (_, report) = traversal.execute(&mut driver)?;
-    let FileStageDriver { run, mut archive, .. } = driver;
+    let FileStageDriver { run, mut worker, mut archive, .. } = driver;
     archive.frozen_executable_sha256 = Some(report.executable_sha256.clone());
     write_json(&work.join("stage-evidence.json"), &archive)?;
     archive.write_detached(&work, &work.join("stage-evidence"), run.stages, run.substrate, input, mode, &args.resolved_knobs)?;
     let final_dir = work.join("final");
     std::fs::create_dir(&final_dir)?;
     let prepared = run.prepare(mode, &final_dir, &archive, None)?;
-    let numerical = run.fit_files(&prepared, &final_dir)?;
+    let numerical = run.fit_files(&mut worker, &prepared, &final_dir)?;
+    worker.finish()?;
     let native = super::realize_native(input, &prepared, Some(&installed))?;
     let manifest = publish_fit(
         args.bind_origin(prepared)?,

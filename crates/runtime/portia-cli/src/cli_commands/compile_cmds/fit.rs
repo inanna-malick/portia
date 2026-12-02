@@ -1,12 +1,11 @@
 //! Rust owns both ends of the numerical request. Offline and synchronous callers use the same verifier.
 pub(super) mod pin_projection;
 mod staged;
-mod backend;
 mod native_source;
 use anyhow::{ensure, Context, Result};
 use portia_compiler::cartridge_compile::category_v2::CategoryV2CompileInputSpec;
 use portia_compiler::cartridge_compile::gpu_fit::{
-    prepare_fit_at_with_knobs, FitKnobs, publish_fit, write_json, FitSource, PreparedFit,
+    prepare_fit_at_with_knobs, FitterBackend, FitKnobs, publish_fit, write_json, FitSource, PreparedFit,
 };
 use portia_compiler::wire::fitting::CompilationMode;
 use std::collections::BTreeSet;
@@ -424,7 +423,7 @@ pub(super) fn compile(input: &Path, out: &Path, args: &FitArgs, mode: FitMode, r
 }
 
 fn run_numerical(req: &Path, rsp: &Path, args: &FitArgs) -> Result<()> {
-    let backend = backend::FitterBackend::discover()?;
+    let backend = FitterBackend::discover()?;
     let mut worker = backend.command()?;
     worker.args(["-m", "mech_interp.circuit_gpu_fitter", "--request"])
         .arg(req).arg("--response").arg(rsp);

@@ -5,6 +5,7 @@ use portia_compiler::lowering::online::relational::{RelationalObservation, Relat
 
 pub(super) fn observe(
     run: &Run<'_>,
+    worker: &mut StageWorker,
     batch: &[usize],
     manifest: Option<&WireCartridgeManifestJson>,
     completed: &[FittedGroup],
@@ -64,7 +65,7 @@ pub(super) fn observe(
             run.layout.bank_routing.as_ref().into(),
         )?;
         probe.select(&mut request)?;
-        let (response, digest) = run.invoke(&mut request, &dir)?;
+        let (response, digest) = run.invoke(worker, &mut request, &dir)?;
         let (mut binding, _) = request.verify_observation(&response, &digest, &dir)?;
         binding.sidecar_rel_path = format!("{name}/{}", binding.sidecar_rel_path);
         // The local issuance belongs to this plan. A cache receipt separately proves the

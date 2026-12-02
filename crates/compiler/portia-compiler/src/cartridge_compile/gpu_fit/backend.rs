@@ -4,13 +4,13 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub(super) struct FitterBackend {
-    pub(super) scripts: PathBuf,
+pub struct FitterBackend {
+    scripts: PathBuf,
     executable: PathBuf,
 }
 
 impl FitterBackend {
-    pub(super) fn discover() -> Result<Self> {
+    pub fn discover() -> Result<Self> {
         Self::resolve(
             std::env::var_os("PORTIA_SCRIPTS_DIR"),
             std::env::current_exe()?,
@@ -44,7 +44,11 @@ impl FitterBackend {
         })
     }
 
-    pub(super) fn command(&self) -> Result<Command> {
+    pub fn scripts(&self) -> &Path {
+        &self.scripts
+    }
+
+    pub fn command(&self) -> Result<Command> {
         let mut paths = vec![self.scripts.clone()];
         if let Some(previous) = std::env::var_os("PYTHONPATH") {
             paths.extend(std::env::split_paths(&previous));
@@ -52,8 +56,10 @@ impl FitterBackend {
         let python = std::env::var_os("PORTIA_PYTHON").unwrap_or_else(|| "python3".into());
         let mut cmd = Command::new(python);
         cmd.env("PYTHONPATH", std::env::join_paths(paths)?)
-            .env("PYTHONSAFEPATH", "1")
-            .env("PORTIA_CLI_BIN", &self.executable);
+            .env("PYTHONSAFEPATH", "1");
+        if self.executable.file_stem() == Some(std::ffi::OsStr::new("portia-cli")) {
+            cmd.env("PORTIA_CLI_BIN", &self.executable);
+        }
         Ok(cmd)
     }
 }
