@@ -123,6 +123,62 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn sakila_post_from_masks_an_unjoined_qualifier_on_the_full_disclosure() -> Result<()> {
+        use lark_bpe_proptest::TraceVerdict;
+        use portia_core::{Mode, SessionWritePolicy};
+        use portia_nursery::procedural_sql::ExternalTransferFixture;
+        use portia_sql::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
+
+        let bank = super::super::load_scenario_bank_json(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../artifacts/nursery_bank/eval_transfer_colleague_36n.json"),
+        )?;
+        let tree = bank.trees.iter().find(|tree| matches!(
+            tree.world.causal_state().projection,
+            DbProjectionOp::Transfer { fixture: ExternalTransferFixture::Sakila, .. }
+        )).context("missing signed Sakila tree")?;
+        let mut driver = LiveSqlSessionDriver::from_setup_sql(
+            &tree.world.ddl_sql(), SessionWritePolicy::ConfirmWrites,
+        )?;
+        driver.mark_all_tables_probed()?;
+        let (_, schemas) = driver.inspect_epistemic_schema_state()?;
+        ensure!(schemas.len() == 15, "expected full Sakila disclosure");
+        let tokenizer = match std::env::var_os("PORTIA_SQL_PLAN_TEST_TOKENIZER") {
+            Some(path) => TokenizerHarness::from_hf_tokenizer_json(std::path::Path::new(&path))?,
+            None => TokenizerHarness::synthetic_byte_bpe(
+                &[b" staff".to_vec(), b" JOIN ".to_vec(), b" ON ".to_vec()], b"<eos>",
+            )?,
+        };
+        let strict = specialize_portable_lark_for_schemas_with_tier(
+            &schemas, "start: select_stmt \";\\n</sql>\"", Mode::Read, portia_sql::SqlDialectKind::Sqlite,
+            &[], None, ReadGrammarTier::StrictContextFree,
+        );
+        let source = "SELECT film.film_id FROM film JOIN film_actor ON ";
+        let joined = "film.film_id=film_actor.film_id";
+        let (_, close) = portia_core::relay::format_assistant_turn_payload_framing("", Mode::Read, "");
+        for spec in [strict, driver.payload_grammar_spec(Mode::Read)?] {
+            let GrammarCartridgeSpec::LarkGrammar(lark) = spec else { bail!("missing Read grammar") };
+            let verifier = GrammarVerifier::with_limits(
+                tokenizer.clone(), GrammarUnderTest::Lark(lark.as_ref().clone()),
+                lark_bpe_proptest::worker_parser_limits(),
+            )?;
+            let full = format!("{source}{joined} WHERE film_actor.actor_id=1;{close}");
+            ensure!(verifier.verify_string_greedy(&full)?.is_accepted(), "missing legal Sakila join");
+            for before in [source.to_owned(), format!("{source}{joined} WHERE ")] {
+                let tokens = tokenizer.tokenize_str(&format!("{before}staff."));
+                let verdict = verifier.verify_token_sequence_canonical(&tokens)?;
+                let TraceVerdict::MaskRejectedAtStep { step_index, .. } = verdict else {
+                    bail!("Sakila qualifier remains available at {before}staff.: {verdict:?}");
+                };
+                let trie = tokenizer.tok_env().tok_trie();
+                let end: usize = tokens[..=step_index].iter().map(|id| trie.token(*id).len()).sum();
+                ensure!(end > before.len(), "earlier legal prefix rejected at {end} in {before}");
+            }
+        }
+        Ok(())
+    }
+
     /// Replay the signed reference spelling after its exact parent turns and schema disclosures.
     /// The live driver supplies epoch fences. For audience we also compile a strict grammar on
     /// that same disclosure. No model is loaded.
