@@ -79,7 +79,8 @@ pub(super) fn effective_timeout_for_request(
         | WorkerRequest::CaptureVisit48Sidecar { .. } => {
             base_timeout.max(Duration::from_secs(DEFAULT_INKLING_SPAN_RPC_TIMEOUT_SECS))
         }
-        WorkerRequest::ReplayFromSnapshot { .. }
+        WorkerRequest::RuntimeMetadata { include_installed_substrate: true }
+        | WorkerRequest::ReplayFromSnapshot { .. }
         | WorkerRequest::ReplayDeflatedTurn { .. }
         | WorkerRequest::SpliceKvSlot { .. }
         | WorkerRequest::CloneKvSlot { .. }
@@ -90,7 +91,7 @@ pub(super) fn effective_timeout_for_request(
         | WorkerRequest::InspectBf16Forward { .. } => base_timeout.max(Duration::from_secs(
             DEFAULT_INKLING_CONTROL_RPC_TIMEOUT_SECS,
         )),
-        WorkerRequest::RuntimeMetadata
+        WorkerRequest::RuntimeMetadata { include_installed_substrate: false }
         | WorkerRequest::EffectiveTokenizerChunk { .. }
         | WorkerRequest::ResetSession
         | WorkerRequest::ResetTaskState
