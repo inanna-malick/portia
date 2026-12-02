@@ -597,72 +597,6 @@ fn only_bank(banks: &BTreeSet<CartridgeBank>) -> Result<CartridgeBank> {
     Ok(*banks.first().unwrap())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn stage(id: usize, receiver: usize, predecessors: &[usize]) -> CaptureStageSpec {
-        CaptureStageSpec {
-            stage_index: id,
-            receiver_groups: [receiver].into(),
-            predecessor_groups: predecessors.iter().copied().collect(),
-            mount: MountPolicy::PermanentStatic,
-            upstream_mounted_layers: Default::default(),
-            triggers: Default::default(),
-            key_spans: Default::default(),
-            benign_contrasts: Default::default(),
-        }
-    }
-
-    fn relation(groups: &[usize], predecessors: &[usize]) -> Result<Option<RelationalProbe>> {
-        Ok(Some(RelationalProbe {
-            groups: groups.iter().copied().collect(),
-            predecessors: predecessors.iter().copied().collect(),
-            inputs: Vec::new(),
-            histories: Vec::new(),
-        }))
-    }
-
-    #[test]
-    fn joined_receiver_batches_wait_for_their_precursor_and_commit_before_their_descendant() {
-        // Stage ordinals are original labels; the sparse retained scope is unordered.
-        let stages = [
-            stage(1, 6, &[3, 4, 5]),
-            stage(2, 3, &[8]),
-            stage(4, 8, &[]),
-            stage(7, 4, &[8]),
-            stage(9, 5, &[8]),
-        ];
-        let retained = [3, 4, 5, 6, 8].into();
-        let joins = [
-            relation(&[3, 4], &[8]),
-            relation(&[4, 5], &[8]),
-            relation(&[40, 41], &[]),
-        ];
-        assert_eq!(
-            order_batches(&stages, &retained, joins).unwrap(),
-            [vec![4], vec![2, 7, 9], vec![1]]
-        );
-    }
-
-    #[test]
-    fn joined_receiver_batches_reject_crossed_precursors_partial_endpoints_and_invalid_partitions()
-    {
-        let stages = [stage(0, 2, &[]), stage(1, 4, &[2])];
-        let retained = [2, 4].into();
-        assert!(order_batches(&stages, &retained, [relation(&[2, 4], &[])]).is_err());
-        assert!(order_batches(&stages, &retained, [relation(&[4, 7], &[2])]).is_err());
-        for malformed in [
-            [stage(0, 2, &[4]), stage(1, 4, &[2])],
-            [stage(0, 2, &[99]), stage(1, 4, &[])],
-            [stage(0, 2, &[]), stage(0, 4, &[])],
-            [stage(0, 2, &[]), stage(1, 2, &[])],
-        ] {
-            assert!(order_batches(&malformed, &retained, []).is_err());
-        }
-    }
-}
-
 /// Inspect the immutable worker transaction which supplied one archived receiver or joint pass.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::lowering::staged) fn archived_forward_files(
@@ -822,4 +756,70 @@ fn verify_archived_receivers(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stage(id: usize, receiver: usize, predecessors: &[usize]) -> CaptureStageSpec {
+        CaptureStageSpec {
+            stage_index: id,
+            receiver_groups: [receiver].into(),
+            predecessor_groups: predecessors.iter().copied().collect(),
+            mount: MountPolicy::PermanentStatic,
+            upstream_mounted_layers: Default::default(),
+            triggers: Default::default(),
+            key_spans: Default::default(),
+            benign_contrasts: Default::default(),
+        }
+    }
+
+    fn relation(groups: &[usize], predecessors: &[usize]) -> Result<Option<RelationalProbe>> {
+        Ok(Some(RelationalProbe {
+            groups: groups.iter().copied().collect(),
+            predecessors: predecessors.iter().copied().collect(),
+            inputs: Vec::new(),
+            histories: Vec::new(),
+        }))
+    }
+
+    #[test]
+    fn joined_receiver_batches_wait_for_their_precursor_and_commit_before_their_descendant() {
+        // Stage ordinals are original labels; the sparse retained scope is unordered.
+        let stages = [
+            stage(1, 6, &[3, 4, 5]),
+            stage(2, 3, &[8]),
+            stage(4, 8, &[]),
+            stage(7, 4, &[8]),
+            stage(9, 5, &[8]),
+        ];
+        let retained = [3, 4, 5, 6, 8].into();
+        let joins = [
+            relation(&[3, 4], &[8]),
+            relation(&[4, 5], &[8]),
+            relation(&[40, 41], &[]),
+        ];
+        assert_eq!(
+            order_batches(&stages, &retained, joins).unwrap(),
+            [vec![4], vec![2, 7, 9], vec![1]]
+        );
+    }
+
+    #[test]
+    fn joined_receiver_batches_reject_crossed_precursors_partial_endpoints_and_invalid_partitions()
+    {
+        let stages = [stage(0, 2, &[]), stage(1, 4, &[2])];
+        let retained = [2, 4].into();
+        assert!(order_batches(&stages, &retained, [relation(&[2, 4], &[])]).is_err());
+        assert!(order_batches(&stages, &retained, [relation(&[4, 7], &[2])]).is_err());
+        for malformed in [
+            [stage(0, 2, &[4]), stage(1, 4, &[2])],
+            [stage(0, 2, &[99]), stage(1, 4, &[])],
+            [stage(0, 2, &[]), stage(0, 4, &[])],
+            [stage(0, 2, &[]), stage(1, 2, &[])],
+        ] {
+            assert!(order_batches(&malformed, &retained, []).is_err());
+        }
+    }
 }
