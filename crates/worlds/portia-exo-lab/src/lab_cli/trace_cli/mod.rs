@@ -298,118 +298,39 @@ pub enum TraceSubcommand {
 /// Execute a `portia-lab trace {status, tree, flares, phenomena, bisect, html, sql}` command and
 /// return the rendered `<= 198`-token Markdown table (`D1`).
 pub fn render_trace_subcommand(action: &TraceSubcommand) -> Result<String, TraceCliError> {
-    match action {
-        TraceSubcommand::Status {
-            bundle_dir,
-            sqlite_db,
-            jsonl,
-        } => {
-            let sources = TraceDataSources::resolve(
+    let (bundle_dir, sqlite_db, jsonl, query) = match action {
+        TraceSubcommand::Status { bundle_dir, sqlite_db, jsonl } =>
+            (bundle_dir, sqlite_db, jsonl, TraceQuery::Status),
+        TraceSubcommand::Tree { task, bundle_dir, sqlite_db, jsonl } =>
+            (bundle_dir, sqlite_db, jsonl, TraceQuery::Tree { task }),
+        TraceSubcommand::Flares { bundle_dir, sqlite_db, jsonl, rut_cos_threshold, clause_attn_floor } =>
+            (bundle_dir, sqlite_db, jsonl, TraceQuery::Flares {
+                rut_cos_threshold: *rut_cos_threshold,
+                clause_attn_floor: *clause_attn_floor,
+            }),
+        TraceSubcommand::Phenomena { bundle_dir, sqlite_db, jsonl } =>
+            (bundle_dir, sqlite_db, jsonl, TraceQuery::Phenomena),
+        TraceSubcommand::Html { out_html, task, bundle_dir, sqlite_db, jsonl } =>
+            (bundle_dir, sqlite_db, jsonl, TraceQuery::Html { out_html, task: task.as_deref() }),
+        TraceSubcommand::Sql { query, bundle_dir, sqlite_db, jsonl, max_rows } =>
+            (bundle_dir, sqlite_db, jsonl, TraceQuery::Sql { query, max_rows: *max_rows }),
+        TraceSubcommand::Bisect { check_cmd, archive, task, bundle_dir, sqlite_db, jsonl, invert } =>
+            return run_trace_bisect_subcommand(
+                check_cmd,
+                archive.as_deref(),
+                task.as_deref(),
                 bundle_dir.as_deref(),
                 sqlite_db.as_deref(),
                 jsonl.as_deref(),
-            )?;
-            run_python_duckdb_bridge(&sources, "status", "", "")
-        }
-        TraceSubcommand::Tree {
-            task,
-            bundle_dir,
-            sqlite_db,
-            jsonl,
-        } => {
-            let sources = TraceDataSources::resolve(
-                bundle_dir.as_deref(),
-                sqlite_db.as_deref(),
-                jsonl.as_deref(),
-            )?;
-            run_python_duckdb_bridge(&sources, "tree", task, "")
-        }
-        TraceSubcommand::Flares {
-            bundle_dir,
-            sqlite_db,
-            jsonl,
-            rut_cos_threshold,
-            clause_attn_floor,
-        } => {
-            let sources = TraceDataSources::resolve(
-                bundle_dir.as_deref(),
-                sqlite_db.as_deref(),
-                jsonl.as_deref(),
-            )?;
-            run_python_duckdb_bridge(
-                &sources,
-                "flares",
-                &rut_cos_threshold.to_string(),
-                &clause_attn_floor.to_string(),
-            )
-        }
-        TraceSubcommand::Phenomena {
-            bundle_dir,
-            sqlite_db,
-            jsonl,
-        } => {
-            let sources = TraceDataSources::resolve(
-                bundle_dir.as_deref(),
-                sqlite_db.as_deref(),
-                jsonl.as_deref(),
-            )?;
-            run_python_duckdb_bridge(&sources, "phenomena", "", "")
-        }
-        TraceSubcommand::Bisect {
-            check_cmd,
-            archive,
-            task,
-            bundle_dir,
-            sqlite_db,
-            jsonl,
-            invert,
-        } => run_trace_bisect_subcommand(
-            check_cmd,
-            archive.as_deref(),
-            task.as_deref(),
-            bundle_dir.as_deref(),
-            sqlite_db.as_deref(),
-            jsonl.as_deref(),
-            *invert,
-        ),
-        TraceSubcommand::Html {
-            out_html,
-            task,
-            bundle_dir,
-            sqlite_db,
-            jsonl,
-        } => {
-            let sources = TraceDataSources::resolve(
-                bundle_dir.as_deref(),
-                sqlite_db.as_deref(),
-                jsonl.as_deref(),
-            )?;
-            run_python_duckdb_bridge(
-                &sources,
-                "html",
-                &out_html.to_string_lossy(),
-                task.as_deref().unwrap_or(""),
-            )
-        }
-        TraceSubcommand::Sql {
-            query,
-            bundle_dir,
-            sqlite_db,
-            jsonl,
-            max_rows,
-        } => {
-            let sources = TraceDataSources::resolve(
-                bundle_dir.as_deref(),
-                sqlite_db.as_deref(),
-                jsonl.as_deref(),
-            )?;
-            run_python_duckdb_bridge(&sources, "sql", query, &max_rows.max(&1).to_string())
-        }
-    }
+                *invert,
+            ),
+    };
+    let sources = TraceDataSources::resolve(bundle_dir.as_deref(), sqlite_db.as_deref(), jsonl.as_deref())?;
+    run_python_duckdb_bridge(&sources, query)
 }
 
 mod query;
-use query::{render_compact_markdown_table, run_python_duckdb_bridge, PythonBridgeTablePayload};
+use query::{render_compact_markdown_table, run_python_duckdb_bridge, PythonBridgeTablePayload, TraceQuery};
 mod attempts;
 use attempts::{
     collect_jsonl_bisect_attempts, infer_task_id_from_attempt_id, select_unique_bisect_attempt,
