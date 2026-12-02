@@ -144,14 +144,13 @@ impl Run<'_> {
     fn forward(
         &self,
         worker: &mut StageWorker,
-        stage: &CaptureStageSpec,
-        pass: StagePass,
-        groups: &BTreeSet<usize>,
+        capture: &StageCaptureRequest<'_>,
         manifest: Option<&WireCartridgeManifestJson>,
         completed: &[FittedGroup],
         fixed_calibration: Option<&CaptureRegistry>,
     ) -> Result<StageObservation> {
-        let name = match pass {
+        let stage = capture.stage;
+        let name = match capture.pass {
             StagePass::Predecessors => "predecessors",
             StagePass::Deployed => "deployed",
         };
@@ -159,7 +158,7 @@ impl Run<'_> {
             .work
             .join(format!("stage-{}-{name}", stage.stage_index));
         std::fs::create_dir(&directory)?;
-        let (mount, _installation) = self.mount(groups, manifest, &directory, completed)?;
+        let (mount, _installation) = self.mount(capture.mounted_groups, manifest, &directory, completed)?;
         let mut request = StageForwardRequest::new(
             &self.layout.plan_sha256,
             &self.layout.checkpoint,
@@ -167,7 +166,7 @@ impl Run<'_> {
             &self.layout.allocation,
             stage,
             self.original_stages.iter().find(|s| s.stage_index == stage.stage_index).context("missing allocated stage ordinal")?,
-            pass,
+            capture.pass,
             mount,
             &self.layout.evidence,
             self.layout.bank_routing.as_ref().into(),
@@ -256,9 +255,7 @@ impl StageDriver for FileStageDriver<'_> {
     ) -> Result<StageObservation> {
         self.run.forward(
             &mut self.worker,
-            request.stage,
-            request.pass,
-            request.mounted_groups,
+            request,
             projection,
             &self.completed,
             calibration,
