@@ -484,7 +484,7 @@ fn validate_read(sql: &str) -> anyhow::Result<()> {
 
 /// RETURN rows preserves the driver's output names and exact observed cell values, even when a
 /// recorder has changed the order of fields in a JSON object.
-fn copies_cursor(payload: &ResultPayload, page: &WireVisiblePage) -> bool {
+pub(in crate::procedural_sql::oracle::grading) fn copies_cursor(payload: &ResultPayload, page: &WireVisiblePage) -> bool {
     let names = portia_sql::session::allocate_unique_json_column_keys(&page.relation.columns);
     payload.rows.len() == page.relation.rows.len()
         && payload.rows.iter().zip(&page.relation.rows).all(|(reported, observed)| {

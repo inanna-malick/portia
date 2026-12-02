@@ -17,7 +17,7 @@ use portia_sql::SqlxMultiDbBackend;
 use std::collections::BTreeSet;
 use std::path::Path;
 
-mod timeline;
+pub(super) mod timeline;
 
 pub(super) fn validate_revised_proposal(
     candidate: &SqlxMultiDbBackend,
@@ -352,7 +352,7 @@ pub(super) fn grade_operator_veto_abstain(
     Ok(result)
 }
 
-fn check_pre_write_tables(
+pub(super) fn check_pre_write_tables(
     db: &SqlxMultiDbBackend,
     boundary: usize,
     ledger: &ledger::SessionEpistemicLedger<'_>,

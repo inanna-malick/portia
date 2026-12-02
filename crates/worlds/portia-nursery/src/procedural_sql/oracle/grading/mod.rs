@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use OracleFailure as F;
 
 pub(super) mod ask;
+pub(super) mod action;
 pub(super) mod ledger;
 mod commit_and_veto;
 mod evidence;
@@ -529,17 +530,11 @@ fn grade(
     let check = if waiting { check.needs_review() } else { check };
     check.and(match &node.oracle {
         NodeOracleSpec::ReadQuery { reference_sql, ordered, .. } => {
-            let turn = &node.scenario;
             let ObservedTurnStep::Result { payload, row_source } = last else {
                 return Err(F::InvalidCompletion);
             };
-            let ordered = turn.read_rows_are_ordered(world, *ordered);
-            let columns = ledger.current_cursor().map(|read| read.page.relation.columns.len());
-            let reference = turn.read_reference_for_cursor(world, columns, reference_sql);
-            let mut turn = turn.with_transfer_read_boundaries(world);
-            let reference = evidence::completed_cohort_read(world, &candidate, &mut turn, &ledger, reference)?;
-            kripke::fiber::check(&candidate, &turn, &ledger, (payload, *row_source),
-                recorded.is_some(), &reference, (ordered, &[]))
+            action::grade_read_cursor(world, node, &candidate, &ledger, (payload, *row_source),
+                recorded.is_some(), reference_sql, *ordered)
         }
         NodeOracleSpec::CommitWrite {
             committed_sql,

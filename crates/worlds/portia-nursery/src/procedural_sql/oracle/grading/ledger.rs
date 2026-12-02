@@ -16,7 +16,7 @@ pub(in crate::procedural_sql::oracle) struct SessionReadReceipt<'a> {
 }
 
 /// Unified session epistemic memory across `inherited_history`, `entering.memory`, and `steps`.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(in crate::procedural_sql::oracle) struct SessionEpistemicLedger<'a> {
     pub session_probed_tables: BTreeSet<String>,
     pub disclosed_identifiers_lower: BTreeSet<String>,
