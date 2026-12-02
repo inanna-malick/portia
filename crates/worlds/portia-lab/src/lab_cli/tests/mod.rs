@@ -966,6 +966,10 @@ fn calibration_rollout_record_and_import_require_distinct_live_train_operations(
     assert!(matches!(lower(&record).unwrap(), NurseryCommandMode::EvalSweep { record_calibration_rollout: true, .. }));
     let import = ["--oracle-capture-out", "capture.json", "--rollout-report", "tape.json", "--load-bank-json", "train.json"];
     assert!(matches!(lower(&import).unwrap(), NurseryCommandMode::HarvestOracleCapture { rollout_report: Some(_), .. }));
+    let combined = [&import[..], &["--precommitment-files", "habits.json", "--receiver-rails", "rails.json"]].concat();
+    assert!(matches!(lower(&combined).unwrap(), NurseryCommandMode::HarvestOracleCapture {
+        rollout_report: Some(rollout), precommitment_files: Some(habits), receiver_rails: Some(rails), ..
+    } if rollout.to_str() == Some("tape.json") && habits.to_str() == Some("habits.json") && rails.to_str() == Some("rails.json")));
     for extra in [&["--self-check"][..], &["--synth-user", "oracle"], &["--app", "all"], &["--act", "development"]] {
         assert!(lower(&[&record[..], extra].concat()).is_err(), "{extra:?}");
     }

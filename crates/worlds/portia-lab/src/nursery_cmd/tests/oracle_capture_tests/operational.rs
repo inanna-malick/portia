@@ -227,7 +227,17 @@ fn postthink_access_and_fk_publish_scoped_semantic_controls() -> anyhow::Result<
             assert_eq!((&a.world_id, &a.pack, a.fold), (&b.world_id, &b.pack, b.fold));
             assert_ne!(a.spans, b.spans);
         }
-        assert!(controls.pairs.iter().any(|t| t.source.starts_with(&format!("{witness}/close/"))));
+        let mut boundaries = controls.pairs.iter().filter(|t| t.source.starts_with(&format!("{witness}/boundary/"))).peekable();
+        assert!(boundaries.peek().is_some(), "missing verified task-boundary comparison for {witness}");
+        for twin in boundaries {
+            use portia_core::{CartridgeBank, Mode, PrefillSegmentKind};
+            let [on, off] = twin.cursors.map(|i| &histories.tapes[i]);
+            assert_eq!((&on.world_id, &on.pack, on.fold), (&off.world_id, &off.pack, off.fold));
+            assert!(matches!(on.spans.last().unwrap().requested_bank, CartridgeBank::PrefillSegment(PrefillSegmentKind::User)
+                | CartridgeBank::ModePayload(Mode::Result | Mode::Abstain)));
+            assert!(matches!(off.spans.last().unwrap().requested_bank, CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs)
+                | CartridgeBank::ModePayload(Mode::Probe | Mode::Read | Mode::Write | Mode::Ask)));
+        }
         assert_eq!(controls.ports.len(), 4);
         assert_eq!(controls.sensors.len(), 4);
     }
