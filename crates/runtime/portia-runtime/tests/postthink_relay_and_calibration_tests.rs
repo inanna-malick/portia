@@ -435,7 +435,7 @@ fn drive_calibration_turn_post_think_captures_router_after_budgeted_thinking() {
         values: CaptureValues::PreMlpAndResidual,
     };
 
-    // Turn 0: 1-RTT <think>...</think> under Base (untraced!), then \n[MODE: under OrientTrunk (traced!).
+    // ThinkingStance captures the opener before sampling. OrientTrunk captures the mode decision.
     let mut worker = PostThinkMockWorker::new_post_think(
         BankResolutionPolicy::AllRequestedMounted,
         RawMode::Reply(GenerateRawTokensReply {
@@ -474,19 +474,17 @@ fn drive_calibration_turn_post_think_captures_router_after_budgeted_thinking() {
         "Need table list before querying.\n"
     );
     assert!(cap0.plan_rows.is_empty());
-    assert_eq!(cap0.generated_plan_line, "Need table list before querying.\n");
-    // router_decision_layers was captured specifically at POST_THINK_MODE_OPEN_FRAMING ("\n[MODE:" -> tag 100.0)!
+    assert_eq!(cap0.thinking_entry_layers[&LayerIndex(22)].pre_mlp[0], 200.0);
     assert_eq!(
         cap0.router_decision_layers[&LayerIndex(22)].pre_mlp[0],
         100.0
     );
-    // Verify <think> open & </think> consume were strictly untraced, and \nPlan: was never prefilled!
     assert!(worker
         .prefills
         .iter()
         .any(|(b, _, t, traced)| *b == CartridgeBank::ThinkingStance
             && t == POST_THINK_TURN_OPEN_PREFILL
-            && !*traced));
+            && *traced));
     assert!(!worker.prefills.iter().any(|(_, _, t, _)| t.contains("Plan:")));
     assert!(worker
         .consumes
