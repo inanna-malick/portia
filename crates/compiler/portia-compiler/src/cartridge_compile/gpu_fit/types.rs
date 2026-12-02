@@ -1,5 +1,8 @@
 //! Numerical kernels known to the Rust lowering. Tensor names are addresses in a measured
 //! archive, never deployment addresses. The fitter cannot choose its host, bank or slot range.
+mod payload;
+pub use payload::{PayloadCorrectionDuty, PayloadForkSource, PayloadTokenPair};
+
 use crate::cartridge_compile::{MountTarget, PipeSlotObligationSpec};
 use crate::ir::PlacementProfileReceipt;
 use crate::wire::fitting::{CompilationMode, FitDisposition, WorldFolds};
@@ -259,6 +262,12 @@ pub struct PhysicalFitHistories {
     /// Imported router rows index the same physical activation matrices as reference rows.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub rollout_rows: BTreeMap<usize, RolloutRowSource>,
+    /// Legal next-token contrasts at the pre-token tape, grouped by authored receiver.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub payload_readouts: BTreeMap<String, BTreeMap<usize, BTreeSet<PayloadTokenPair>>>,
+    /// Semantic and grammar evidence for each pair, preserving independent reports of one cursor.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub payload_forks: BTreeMap<usize, BTreeSet<PayloadForkSource>>,
     /// Complete physical prefixes for registered semantic duties, before the
     /// allocator chooses the layers at which to measure their actual rows.
     #[serde(default, skip_serializing_if="BTreeMap::is_empty")]
@@ -309,7 +318,7 @@ impl FitEvidence {
     pub fn semantic_binding(&self) -> Result<Option<Vec<f64>>, serde_json::Error> {
         use sha2::{Digest, Sha256};
         let histories = &self.physical_histories;
-        if histories.semantic_twins.is_empty() && histories.rollout_rows.is_empty() && histories.rollout_reports.is_empty()
+        if histories.semantic_twins.is_empty() && histories.payload_readouts.is_empty() && histories.payload_forks.is_empty() && histories.rollout_rows.is_empty() && histories.rollout_reports.is_empty()
             && histories.entry_headwinds.is_empty() && histories.precommitment.is_empty() {
             return Ok(None);
         }
@@ -341,7 +350,7 @@ impl PhysicalFitHistories {
         Ok(Some(hash.finalize().iter().map(|&b| f64::from(b)).collect()))
     }
 
-    pub fn is_empty(&self) -> bool { self.rollout_rows.is_empty() && self.rollout_reports.is_empty() && self.tapes.is_empty() && self.rows.is_empty() && self.receiver_rows.is_empty() && self.native_cursors.is_empty() && self.relational.is_empty() && self.semantic_twins.is_empty() && self.entry_headwinds.is_empty() && self.precommitment.is_empty() }
+    pub fn is_empty(&self) -> bool { self.payload_readouts.is_empty() && self.payload_forks.is_empty() && self.rollout_rows.is_empty() && self.rollout_reports.is_empty() && self.tapes.is_empty() && self.rows.is_empty() && self.receiver_rows.is_empty() && self.native_cursors.is_empty() && self.relational.is_empty() && self.semantic_twins.is_empty() && self.entry_headwinds.is_empty() && self.precommitment.is_empty() }
 
     pub fn from_stages(stages:BTreeMap<String,Vec<Option<crate::lowering::CaptureHistory>>>) -> Self {
         let mut interned=BTreeMap::new();

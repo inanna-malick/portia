@@ -64,9 +64,10 @@ impl CompileCartridgeInputSpec {
     /// Resolve submitted SQL contrasts only from measured W_U. Recheck lexical row
     /// identity and final RMSNorm against the installed checkpoint when supplied.
     pub fn hydrate_fit_readouts(&mut self, input: &Path, installed: Option<&Path>) -> Result<()> {
+        self.fit_evidence.validate_payload_readouts()?;
         if self.compiler_weight_geometry.is_none() {
             ensure!(
-                self.fit_evidence.post_think_readouts.is_empty()
+                self.fit_evidence.physical_histories.payload_readouts.is_empty() && self.fit_evidence.post_think_readouts.is_empty()
                     && !self
                         .obligations
                         .iter()
@@ -85,6 +86,11 @@ impl CompileCartridgeInputSpec {
             .map(|path| geometry.verify_installed_readouts(path))
             .transpose()?;
         let modes = geometry.optional_mode_readouts(geometry.rmsnorm_convention)?;
+        for leaf in self.fit_evidence.physical_histories.payload_readouts.keys() {
+            let direction = self.fit_evidence.payload_direction(leaf, geometry)?;
+            ensure!(self.fit_evidence.measured_readouts.insert(leaf.clone(), MeasuredSqlReadout { direction, contrast: None }).is_none(),
+                "duplicate measured payload readout {leaf}");
+        }
         for leaf in self.fit_evidence.post_think_readouts.keys() {
             let contrast = self
                 .fit_evidence
