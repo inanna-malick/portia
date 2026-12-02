@@ -249,29 +249,6 @@ fn read_fit_knobs(path: &Path, output: &Path, mode: FitMode) -> Result<FitKnobs>
     Ok(knobs)
 }
 
-#[cfg(test)]
-mod knob_input_tests {
-    use super::*;
-
-    #[test]
-    fn fit_knobs_require_distinct_input_and_rapid_mode() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let input = dir.path().join("knobs.json");
-        let output = dir.path().join("output.json");
-        let rapid = FitMode::WindTunnelRapid;
-        assert!(read_fit_knobs(&input, &output, rapid).is_err());
-        std::fs::write(&input, r#"{"operations":{"pin":{"ridge":0.0001}}}"#)?;
-        assert!(read_fit_knobs(&input, &output, rapid).is_ok());
-        assert!(read_fit_knobs(&input, &input, rapid).is_err());
-        assert!(read_fit_knobs(&input, &output, FitMode::ReleaseSealed).is_err());
-        for raw in ["{}", r#"{"owners":{}}"#, r#"{"leaves":{"pin":{"ridge":1}}}"#] {
-            std::fs::write(&input, raw)?;
-            assert!(read_fit_knobs(&input, &output, rapid).is_err());
-        }
-        Ok(())
-    }
-}
-
 fn realize_native(input:&Path,prepared:&PreparedFit,installed:Option<&Path>)->Result<Option<NativeRealization>> {
     if prepared.native_groups.is_empty() {return Ok(None);}
     let installed=installed.context("native physical groups require the installed checkpoint")?;
@@ -475,4 +452,27 @@ fn run_numerical(req:&Path,rsp:&Path,args:&FitArgs)->Result<()> {
                 req.display()
             );
     Ok(())
+}
+
+#[cfg(test)]
+mod knob_input_tests {
+    use super::*;
+
+    #[test]
+    fn fit_knobs_require_distinct_input_and_rapid_mode() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let input = dir.path().join("knobs.json");
+        let output = dir.path().join("output.json");
+        let rapid = FitMode::WindTunnelRapid;
+        assert!(read_fit_knobs(&input, &output, rapid).is_err());
+        std::fs::write(&input, r#"{"operations":{"pin":{"ridge":0.0001}}}"#)?;
+        assert!(read_fit_knobs(&input, &output, rapid).is_ok());
+        assert!(read_fit_knobs(&input, &input, rapid).is_err());
+        assert!(read_fit_knobs(&input, &output, FitMode::ReleaseSealed).is_err());
+        for raw in ["{}", r#"{"owners":{}}"#, r#"{"leaves":{"pin":{"ridge":1}}}"#] {
+            std::fs::write(&input, raw)?;
+            assert!(read_fit_knobs(&input, &output, rapid).is_err());
+        }
+        Ok(())
+    }
 }
