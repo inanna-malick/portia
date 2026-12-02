@@ -111,7 +111,7 @@ mod downstream_api_witness {
             gqa_bus::{synthesize_epistemic_codebook, EpistemicAxis, GqaPointerLayer},
             DownstreamSwigluBlock,
         },
-        export_safetensors::export_cartridge_to_safetensors_dir,
+        export_safetensors::export_cartridge_to_safetensors_dir_with_receipt,
         find_latest_hf_snapshot,
         ir::{
             regalloc::allocate_neural_registers,

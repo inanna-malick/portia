@@ -91,18 +91,6 @@ impl<'a> NativeSlotDeltaNorm<'a> {
         (d_gate, d_up, d_down)
     }
 
-    /// Frobenius edit norm `||W_new - W_orig[sj]||_F` against this native MLP slot.
-    pub fn frobenius_norm_from(&self, slot: &CompiledSlotBf16) -> f64 {
-        slot.w_gate
-            .iter()
-            .zip(self.w_gate_orig)
-            .chain(slot.w_up.iter().zip(self.w_up_orig))
-            .chain(slot.w_down.iter().zip(self.w_down_col_orig))
-            .map(|(w, &w0)| (w.to_f64() - w0).powi(2))
-            .sum::<f64>()
-            .sqrt()
-    }
-
     /// Frobenius norm `||W_new||_F` (widened slot baseline where `W_orig == 0`).
     pub fn slot_frobenius_norm(slot: &CompiledSlotBf16) -> f64 {
         slot.w_gate
@@ -112,16 +100,6 @@ impl<'a> NativeSlotDeltaNorm<'a> {
             .map(|v| v.to_f64().powi(2))
             .sum::<f64>()
             .sqrt()
-    }
-
-    /// Placement-aware edit norm: `||W_new - W_orig[sj]||_F` for `Some(native_base)` or
-    /// `||W_new||_F` for widened slots (`None`).
-    #[allow(dead_code)]
-    pub fn edit_frobenius_norm(slot: &CompiledSlotBf16, native_base: Option<Self>) -> f64 {
-        match native_base {
-            Some(base) => base.frobenius_norm_from(slot),
-            None => Self::slot_frobenius_norm(slot),
-        }
     }
 
     /// Storage-precision (`bf16`) Frobenius edit norm `||bf16(W_new) - bf16(W_orig[sj])||_F`

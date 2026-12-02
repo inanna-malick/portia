@@ -315,7 +315,7 @@ fn real_qwen35_08b_safetensors_compiles_all_six_isometric_organs_end_to_end() {
 fn qwen35_checkpoint_reader_rmsnorm_1p_evaluators_and_safetensors_exporter_invariants() {
     use half::bf16;
     use portia_compiler::export_safetensors::{
-        export_cartridge_to_safetensors_dir, export_cartridge_to_safetensors_dir_with_options,
+        export_cartridge_to_safetensors_dir_with_receipt,
         ExportSafetensorsOptions,
     };
     use portia_compiler::numerics::l2_norm;
@@ -402,8 +402,8 @@ fn qwen35_checkpoint_reader_rmsnorm_1p_evaluators_and_safetensors_exporter_invar
     };
     let cart_path = exp_tmp.path().join("cart.json");
     std::fs::write(&cart_path, cart.to_json_compact().unwrap()).unwrap();
-    let receipt = export_cartridge_to_safetensors_dir(&in_dir, &cart_path, &out_dir, &[], false).unwrap();
-    assert_eq!(receipt.tensors_modified, 6);
+    let receipt = export_cartridge_to_safetensors_dir_with_receipt(&in_dir, &cart_path, &out_dir, &[], false, &ExportSafetensorsOptions::default()).unwrap();
+    assert_eq!(receipt.patch_receipt.tensors_modified, 6);
     let patched_cfg: Value = serde_json::from_str(&std::fs::read_to_string(out_dir.join("config.json")).unwrap()).unwrap();
     assert_eq!(patched_cfg["text_config"]["intermediate_size"], 8);
 
@@ -415,7 +415,7 @@ fn qwen35_checkpoint_reader_rmsnorm_1p_evaluators_and_safetensors_exporter_invar
     )
     .unwrap();
     std::fs::copy(in_dir.join("model.safetensors"), instruct_dir.join("model.safetensors")).unwrap();
-    assert!(export_cartridge_to_safetensors_dir(&instruct_dir, &cart_path, &exp_tmp.path().join("bad_inst"), &[], false).is_err());
+    assert!(export_cartridge_to_safetensors_dir_with_receipt(&instruct_dir, &cart_path, &exp_tmp.path().join("bad_inst"), &[], false, &ExportSafetensorsOptions::default()).is_err());
 
     cart.banks.insert(
         WireBankKey(CartridgeBank::OrientTrunk),
@@ -423,11 +423,11 @@ fn qwen35_checkpoint_reader_rmsnorm_1p_evaluators_and_safetensors_exporter_invar
     );
     let dyn_cart_path = exp_tmp.path().join("dyn_cart.json");
     std::fs::write(&dyn_cart_path, cart.to_json_compact().unwrap()).unwrap();
-    assert!(export_cartridge_to_safetensors_dir(&in_dir, &dyn_cart_path, &exp_tmp.path().join("bad_dyn"), &[], false)
+    assert!(export_cartridge_to_safetensors_dir_with_receipt(&in_dir, &dyn_cart_path, &exp_tmp.path().join("bad_dyn"), &[], false, &ExportSafetensorsOptions::default())
         .unwrap_err()
         .to_string()
         .contains("declares dynamic banks"));
-    let ok_static = export_cartridge_to_safetensors_dir_with_options(
+    let ok_static = export_cartridge_to_safetensors_dir_with_receipt(
         &in_dir,
         &dyn_cart_path,
         &exp_tmp.path().join("ok_static"),
@@ -436,7 +436,7 @@ fn qwen35_checkpoint_reader_rmsnorm_1p_evaluators_and_safetensors_exporter_invar
         &ExportSafetensorsOptions { static_only: true, ..Default::default() },
     )
     .unwrap();
-    assert_eq!(ok_static.tensors_modified, 6);
+    assert_eq!(ok_static.patch_receipt.tensors_modified, 6);
 
     // 3. Synthetic untied sharded Qwen3.5 checkpoint geometry & evaluators:
     let untied_tmp = TempDir::new().unwrap();

@@ -82,7 +82,7 @@ fn write_safetensors_items(path: &Path, items: &[(String, Dtype, Vec<usize>, Vec
 #[test]
 fn wave9a_sparse_vocab_qr_4bucket_cv_cw2_l23_geodesic_quiet_alcoves_and_d1_3d_export_weld() {
     use portia_compiler::export_safetensors::{
-        export_cartridge_to_safetensors_dir_with_options, ExportSafetensorsOptions,
+        export_cartridge_to_safetensors_dir_with_receipt, ExportSafetensorsOptions,
     };
 
     let mut rng = DetRng::new(0x09AC_238A);
@@ -308,7 +308,7 @@ fn wave9a_sparse_vocab_qr_4bucket_cv_cw2_l23_geodesic_quiet_alcoves_and_d1_3d_ex
     assert!(geo_rec.max_row_norm_rel_drift < 1e-6 && geo_rec.qk_perturbation_l2 == 0.0);
 
     // 3. End-to-end `compile_inkling_from_d1_bundle` + `compile_quiet_alcoves_from_d1_bundle` +
-    //    unified `export_cartridge_to_safetensors_dir_with_options` (`3D MXFP8` + `--patch-exo-tokenizer`
+    //    unified `export_cartridge_to_safetensors_dir_with_receipt` (`3D MXFP8` + `--patch-exo-tokenizer`
     //    + fail-closed rejection of looped `L6..19` non-uniform `pass_scale != [1,1,1]`!):
     let tmp = tempfile::tempdir().unwrap();
     let ckpt_dir = tmp.path().join("mini_mxfp8_ckpt");
@@ -632,10 +632,10 @@ fn wave9a_sparse_vocab_qr_4bucket_cv_cw2_l23_geodesic_quiet_alcoves_and_d1_3d_ex
     }).unwrap_err();
     assert!(error.to_string().contains("native brakes"), "{error}");
 
-    // Unified `export_cartridge_to_safetensors_dir_with_options` on 3D MXFP8 Inkling checkpoint!
+    // Unified `export_cartridge_to_safetensors_dir_with_receipt` on 3D MXFP8 Inkling checkpoint!
     let cart_path = tmp.path().join("d1_manifest.json");
     std::fs::write(&cart_path, d1_out.manifest.to_json_pretty().unwrap()).unwrap();
-    let export_rec = export_cartridge_to_safetensors_dir_with_options(
+    let export_rec = export_cartridge_to_safetensors_dir_with_receipt(
         &ckpt_dir,
         &cart_path,
         &out_dir,
@@ -650,7 +650,7 @@ fn wave9a_sparse_vocab_qr_4bucket_cv_cw2_l23_geodesic_quiet_alcoves_and_d1_3d_ex
             ..Default::default()
         },
     ).unwrap();
-    assert!(export_rec.tensors_modified >= 24 * 4);
+    assert!(export_rec.patch_receipt.tensors_modified >= 24 * 4);
     let patched_cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(out_dir.join("config.json")).unwrap()).unwrap();
     assert_eq!(patched_cfg["n_routed_experts"], 20); // 16 + 4 padded
     let patched_tok_raw = std::fs::read_to_string(out_dir.join("tokenizer.json")).unwrap();
