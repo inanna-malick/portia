@@ -157,14 +157,15 @@ mod tests {
         let source = "SELECT film.film_id FROM film JOIN film_actor ON ";
         let joined = "film.film_id=film_actor.film_id";
         let (_, close) = portia_core::relay::format_assistant_turn_payload_framing("", Mode::Read, "");
-        for spec in [strict, driver.payload_grammar_spec(Mode::Read)?] {
+        for (tier, spec) in [("strict", strict), ("mounted", driver.payload_grammar_spec(Mode::Read)?)] {
             let GrammarCartridgeSpec::LarkGrammar(lark) = spec else { bail!("missing Read grammar") };
             let verifier = GrammarVerifier::with_limits(
                 tokenizer.clone(), GrammarUnderTest::Lark(lark.as_ref().clone()),
                 lark_bpe_proptest::worker_parser_limits(),
             )?;
             let full = format!("{source}{joined} WHERE film_actor.actor_id=1;{close}");
-            ensure!(verifier.verify_string_greedy(&full)?.is_accepted(), "missing legal Sakila join");
+            let legal = verifier.verify_string_greedy(&full)?;
+            ensure!(legal.is_accepted(), "{tier} rejects legal Sakila join {full}: {legal:?}");
             for before in [source.to_owned(), format!("{source}{joined} WHERE ")] {
                 let tokens = tokenizer.tokenize_str(&format!("{before}staff."));
                 let verdict = verifier.verify_token_sequence_canonical(&tokens)?;
