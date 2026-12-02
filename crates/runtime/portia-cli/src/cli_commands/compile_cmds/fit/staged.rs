@@ -411,6 +411,7 @@ pub(super) fn run(
     };
     let archive = StageEvidenceArchive {
         fit_batches: Vec::new(),
+        frozen_executable_sha256: None,
         retained_groups: traversal.sparse_selection().cloned(),
         plan_sha256: layout.plan_sha256.clone(),
         checkpoint_config_sha256: layout
@@ -428,7 +429,8 @@ pub(super) fn run(
         archive,
     };
     let (_, report) = traversal.execute(&mut driver)?;
-    let FileStageDriver { run, archive, .. } = driver;
+    let FileStageDriver { run, mut archive, .. } = driver;
+    archive.frozen_executable_sha256 = Some(report.executable_sha256.clone());
     write_json(&work.join("stage-evidence.json"), &archive)?;
     let final_dir = work.join("final");
     std::fs::create_dir(&final_dir)?;

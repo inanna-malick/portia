@@ -384,6 +384,7 @@ mod tests {
         .unwrap();
         let mut archive = StageEvidenceArchive {
             fit_batches: Vec::new(),
+            frozen_executable_sha256: None,
             retained_groups: None,
             plan_sha256: "a".repeat(64),
             checkpoint_config_sha256: "b".repeat(64),
