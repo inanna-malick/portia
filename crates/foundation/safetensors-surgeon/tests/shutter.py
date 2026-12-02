@@ -77,6 +77,9 @@ def prepare(root, *, bounded_nuisance=True):
                 phase = intrinsic if calibrating else 1
                 w -= 2 * phase
                 r -= 2 * phase
+                # The clear-only phase admits just the structural cursors.
+                if not calibrating and token in (15, 60):
+                    w = -0.32
             row[2 + 3 * slot : 5 + 3 * slot] = (
                 scale * torch.tensor([w, l, r])
                 + lexical_noise[token, 2 + 3 * slot : 5 + 3 * slot]
@@ -101,7 +104,7 @@ def prepare(root, *, bounded_nuisance=True):
 
     for t in range(len(rows)):
         names = (
-            {7: "latch", 1: "discharge", 4: "read", 3: "close"},
+            {7: "latch", 1: "discharge", 4: "read", 3: "close", 15:"close", 60:"close"},
             {8: "latch", 2: "discharge", 9: "read", 3: "close"},
         )
         row(t, [SIGN[n.get(t, "idle")] for n in names], 0, False)

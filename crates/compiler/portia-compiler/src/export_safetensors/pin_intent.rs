@@ -4,7 +4,7 @@ pub(super) mod shutter_test;
 pub(super) mod tests;
 mod transport;
 mod phase;
-pub use phase::{materialize_phase_carrier_preview, phase_carrier_entry,verify_phase_carrier};
+pub use phase::{check_consumer_window, materialize_reference_rail_teardown, materialize_phase_carrier_preview, phase_carrier_entry,verify_phase_carrier};
 use super::receipt::ClipboardSlotPlacement;
 use anyhow::{ensure, Context, Result};
 use portia_arch::{
@@ -382,3 +382,6 @@ pub(super) fn lower(
     }
     Ok((hybrid.append_attention_to(checkpoint, plan)?, placements))
 }
+
+#[cfg(test)]
+pub(super) use transport::receiver as verify_measured_consumer;

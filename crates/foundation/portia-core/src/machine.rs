@@ -19,6 +19,36 @@ use std::collections::BTreeMap;
 /// Standard `Send + Sync` boxed error boundary for domain-environment callbacks.
 pub type BoxedEnvError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
+/// Neutralize raw Qwen3.5 ChatML special tokens (`<|im_start|>`, `<|im_end|>`, `<|endoftext|>`) and
+/// `</tool_response>` tags inside untrusted `user_prompt` text while preserving `<schema>...</schema>`.
+#[must_use]
+pub fn sanitize_user_prompt_for_chatml(user_prompt: &str) -> Cow<'_, str> {
+    const FORBIDDEN: [&str; 5] = [
+        "<|im_start|>",
+        "<|im_end|>",
+        "<|endoftext|>",
+        "<tool_response>",
+        "</tool_response>",
+    ];
+    if !FORBIDDEN.iter().any(|tok| user_prompt.contains(tok)) {
+        return Cow::Borrowed(user_prompt);
+    }
+    let sanitized = user_prompt
+        .replace("<|im_start|>", "<\u{200b}|im_start|>")
+        .replace("<|im_end|>", "<\u{200b}|im_end|>")
+        .replace("<|endoftext|>", "<\u{200b}|endoftext|>")
+        .replace("<tool_response>", "<\u{200b}tool_response>")
+        .replace("</tool_response>", "</\u{200b}tool_response>");
+    Cow::Owned(sanitized)
+}
+
+/// The harness frames untrusted operator text independently of a tool continuation.
+#[must_use]
+pub fn format_user_prompt_envelope(user_prompt: &str) -> String {
+    let safe = sanitize_user_prompt_for_chatml(user_prompt);
+    format!("<|im_start|>user\n{safe}<|im_end|>\n")
+}
+
 /// Escape `<` and `>` as RFC 8259 Unicode escapes (`\u003c`, `\u003e`) across serialized JSON
 /// `<tool_response>` payloads so untrusted database cells, column identifiers, or tool outputs
 /// cannot inject raw `</tool_response>` or ChatML `<|im_end|>` / `<|im_start|>` tokens.

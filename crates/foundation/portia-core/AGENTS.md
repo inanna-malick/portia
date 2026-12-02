@@ -55,3 +55,5 @@ Bank keys everywhere use the exact spelling from `CartridgeBank::wire_key`. Mani
 `RelayMachine::mode_label_grammar` supplies the exact literal set for both the live routing cursor and archived pre-action SQL grammar evidence.
 
 `BankResolutionPolicy::Released` resolves the declared phase bank and binds the ordered effective-bank/token prefix digest to the installed release for KV replay.
+
+The core user-envelope formatter and ObservationWireChunk are shared by actual turn prefill and stock recurrent task-boundary verification. They preserve the operator/tool distinction even where the ChatML role token is identical.

@@ -98,23 +98,52 @@ class StockReplay:
             "siblings_after": siblings_after,
         }
 
+    def measure_token(self, bank, token, cache, slot):
+        """Advance the original cache and measure this slot's full-vocabulary influence."""
+        with suppress_recurrent_output(self.model, slot):
+            off = self.step(bank, [token], deepcopy(cache)).logits[0, -1].float()
+        out = self.step(bank, [token], cache)
+        return out.cache, out.logits[0, -1].float() - off
+
+    def read_effect(self, case, slot, tokens, cache):
+        if len(tokens) > 1:
+            cache = self.step(case["bank"], tokens[:-1], cache).cache
+        _, effect = self.measure_token(case["bank"], tokens[-1], cache, slot)
+        return effect.cpu().tolist()
+
     def effect(self, prime, case, slot, tokens):
-        # On the exact final token compare actual tied logits with a selective
-        # ablation. Both branches consume identical tokens, mounted banks and KV.
-        seen = []
-        for ablated in (False, True):
-            cache = self.prime(prime)
-            if len(tokens) > 1:
-                cache = self.step(case["bank"], tokens[:-1], cache).cache
-            guard = (
-                suppress_recurrent_output(self.model, slot)
-                if ablated
-                else contextlib.nullcontext()
-            )
-            with guard:
-                out = self.step(case["bank"], tokens[-1:], cache)
-                seen.append(out.logits[0, -1].float().cpu())
-        return (seen[0] - seen[1]).tolist()
+        return self.read_effect(case, slot, tokens, self.prime(prime))
+
+    def anchor(self, case, trial, slot, state_run):
+        result = {"case": trial["case"], "terminals": {}}
+        arms = [(result, key, trial[key]) for key in ("operator", "tool")]
+        arms.extend(
+            (result["terminals"], mode, spans)
+            for mode, spans in trial["terminals"].items()
+        )
+        for destination, key, spans in arms:
+            cache = self.prime(case["prime_open"])
+            if state_run:
+                before, siblings_before = self.states(cache, slot)
+                for span in spans:
+                    cache = self.step(span["bank"], span["tokens"], cache).cache
+                after, siblings_after = self.states(cache, slot)
+                destination[key] = {"state": {
+                    "before": before, "after": after,
+                    "siblings_before": siblings_before, "siblings_after": siblings_after,
+                }}
+            else:
+                muted = None
+                for span in spans:
+                    for token in span["tokens"]:
+                        cache, influence = self.measure_token(span["bank"], token, cache, slot)
+                        effect = influence.abs()
+                        muted = effect if muted is None else torch.maximum(effect, muted)
+                destination[key] = {
+                    "muted_logits": muted.cpu().tolist(),
+                    "read_effect": self.read_effect(case, slot, case["read"], cache),
+                }
+        return result
 
     def timeline(self, cursors, case, slot, state_run):
         """Advance one stock cache; fork only the measured token's private output."""
@@ -163,7 +192,8 @@ def run(checkpoint, manifest_path, request_path, timing_path, output):
     from itertools import groupby
 
     started = perf_counter()
-    cursors = json.loads(timing_path.read_bytes())
+    timing = json.loads(timing_path.read_bytes())
+    cursors, anchors = timing["timing"], timing["turn_anchors"]
     request = json.loads(request_path.read_bytes())
     config = json.loads((checkpoint / "config.json").read_bytes())
     host = config["portia_recurrent_host"]
@@ -253,10 +283,22 @@ def run(checkpoint, manifest_path, request_path, timing_path, output):
                                 json.dumps(row, allow_nan=False, separators=(",", ":"))
                             )
                             offset += 1
+                    for trial in anchors:
+                        case = request["cases"][trial["case"]]
+                        row = runner.anchor(case, trial, slots[case["slot"]], floating == torch.float32)
+                        path = scratch / f"{offset}.json"
+                        if floating == torch.bfloat16:
+                            earlier = json.loads(path.read_bytes())
+                            for kind in ("operator", "tool"):
+                                row[kind].update(earlier[kind])
+                            for mode, arm in row["terminals"].items():
+                                arm.update(earlier["terminals"][mode])
+                        path.write_text(json.dumps(row, allow_nan=False, separators=(",", ":")))
+                        offset += 1
                     del runner
                 del model
             with output.open("xb") as dest:
-                for i in range(len(request["cases"]) + len(cursors)):
+                for i in range(len(request["cases"]) + len(cursors) + len(anchors)):
                     dest.write((scratch / f"{i}.json").read_bytes() + b"\n")
 
     print(

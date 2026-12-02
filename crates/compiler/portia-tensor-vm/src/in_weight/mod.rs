@@ -177,6 +177,45 @@ impl RamHeadWeights {
         Ok(())
     }
 
+    /// The final private head emits an opposite-signed reference residual.
+    /// A positive K/Q query a single continuously overwritten value channel.
+    /// Its native RMSNormGated vector has magnitude sqrt(value_dim) * gain;
+    /// the SiLU read gate follows the measured normalized positive rail.
+    /// A downstream stock logit guard must measure the residual error.
+    pub fn teardown_rail(
+        &mut self,
+        reader: &[f32],
+        rail: &[f32],
+        amplitude: f32,
+        value_gain: f32,
+    ) -> Result<(), TensorVmError> {
+        if self.heads != 1
+            || !self.assigned.is_empty()
+            || rail.len() != self.hidden
+            || reader.len() != self.hidden
+            || !value_gain.is_finite()
+            || value_gain.abs() < 1e-6
+            || !amplitude.is_finite()
+            || amplitude <= 0.
+            || reader.iter().chain(rail).any(|v| !v.is_finite())
+        {
+            return Err(invalid("invalid reference teardown head"));
+        }
+        self.assigned.insert(0);
+        const GATE: f32 = 8.0;
+        let silu = GATE / (1. + (-GATE).exp());
+        for i in 0..self.hidden {
+            self.key[i] = GATE * reader[i];
+            self.query[i] = GATE * reader[i];
+            self.value[i] = GATE * reader[i];
+            self.beta[i] = 32. * reader[i];
+            self.read_gate[i] = GATE * reader[i];
+            self.out[i * self.width] =
+                -rail[i] * amplitude / (value_gain * (self.value_dim as f32).sqrt() * silu);
+        }
+        Ok(())
+    }
+
     pub fn into_payload(self) -> Result<Qwen35DeltaPayload, TensorVmError> {
         let kernel = |channels| -> Result<_, TensorVmError> {
             let mut weights = zeros(channels, self.taps)?;

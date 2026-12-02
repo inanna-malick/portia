@@ -1,4 +1,5 @@
 //! Fresh stock execution for the native recurrent substrate and its phase-switched SwiGLU drivers.
+mod anchor;
 use anyhow::{ensure, Context, Result};
 use portia_arch::{
     ir_id::ClipboardSlotId,
@@ -51,6 +52,8 @@ struct Probe {
     installed_substrate_sha256: String,
     bank_payloads_sha256: String,
     cases: Vec<Case>,
+    #[serde(default)]
+    turn_anchors: Vec<anchor::Registration>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -76,6 +79,7 @@ struct Raw {
 enum Boundary {
     SessionStart,
     UserPrefill,
+    NewUserTask,
     AssistantFraming,
     SqlClose,
     ThinkingCarry,
@@ -103,6 +107,7 @@ struct TimingRow {
 
 fn post_timing(
     cases: &[Case],
+    host: &RecurrentHost,
     tokenizer: &portia_arch::bpe_encoder::HfPlainBpeEncoder,
 ) -> Result<Vec<Cursor>> {
     use portia_core::PrefillSegmentKind;
@@ -118,6 +123,15 @@ fn post_timing(
             continue;
         }
         seen.insert(case.slot, i);
+        let user_bank = CartridgeBank::PrefillSegment(PrefillSegmentKind::User);
+        let task_scoped = host
+            .slots
+            .iter()
+            .find(|slot| slot.slot == case.slot)
+            .is_some_and(|slot| {
+                slot.phase_roles.get(&user_bank)
+                    == Some(&portia_arch::wire::deployment::recurrent::ShutterRole::ClearOnly)
+            });
         for (open, spans) in [(true, &case.prime_open), (false, &case.prime_clear)] {
             let mut found = BTreeSet::new();
             for (j, span) in spans.iter().enumerate() {
@@ -141,6 +155,15 @@ fn post_timing(
                     CartridgeBank::ThinkingStance => Boundary::ThinkingCarry,
                     _ => continue,
                 };
+                let new_task = boundary == Boundary::UserPrefill
+                    && task_scoped
+                    && text
+                        .strip_prefix("<|im_start|>user\n")
+                        .and_then(|s| s.strip_suffix("<|im_end|>\n"))
+                        .is_some_and(|body| {
+                            !body.trim().is_empty()
+                                && portia_core::format_user_prompt_envelope(body) == text
+                        });
                 found.insert(boundary);
                 for (k, &token) in span.tokens.iter().enumerate() {
                     cursors.push(Cursor {
@@ -149,7 +172,11 @@ fn post_timing(
                         span: j,
                         offset: k,
                         token,
-                        boundary,
+                        boundary: if new_task && k == 0 {
+                            Boundary::NewUserTask
+                        } else {
+                            boundary
+                        },
                     });
                 }
             }
@@ -357,14 +384,19 @@ pub(in crate::export_safetensors) fn replay_with_stock(
     }
     ensure!(required.is_empty(), "stock registration omits slot/phase");
     let temp = tempfile::tempdir()?;
+    let encoder = tokenizer.encoder()?;
     let cursors =
         if routing.protocol == portia_arch::wire::deployment::BankProtocol::QwenPostThinkDirect {
-            post_timing(&p.cases, &tokenizer.encoder()?)?
+            post_timing(&p.cases, &host, &encoder)?
         } else {
             Vec::new()
         };
     let timeline = temp.path().join("timing.json");
-    std::fs::write(&timeline, serde_json::to_vec(&cursors)?)?;
+    let anchors = anchor::trials(&p.turn_anchors, &p.cases, &host, &encoder)?;
+    std::fs::write(
+        &timeline,
+        serde_json::to_vec(&serde_json::json!({"timing":cursors, "turn_anchors":anchors}))?,
+    )?;
     let cart = temp.path().join("overlay.json");
     let raw = temp.path().join("evidence.jsonl");
     std::fs::write(&cart, serde_json::to_vec(manifest)?)?;
@@ -424,14 +456,38 @@ pub(in crate::export_safetensors) fn replay_with_stock(
             &row.cursor == expected && row.logits_effect.len() == physical,
             "stock timing row does not cover the registered cursor/full output"
         );
+        let drift = delta(&row.before, &row.after)?;
+        let state_ok = if expected.boundary == Boundary::NewUserTask {
+            let blank = maximum(row.before.iter().copied())? <= 1e-6 && drift <= 1e-6;
+            blank || row.after[1] - row.after[0] >= 1.
+        } else {
+            drift <= 1e-6
+        };
         ensure!(
-            delta(&row.before, &row.after)? <= 1e-6 && maximum(row.logits_effect)? <= 1e-3,
+            state_ok && maximum(row.logits_effect)? <= 1e-3,
             "private register observable at off-phase {:?} (case {}, span {}, token {})",
             expected.boundary,
             expected.case,
             expected.span,
             expected.offset
         );
+    }
+    let mut turn_anchors = std::collections::BTreeMap::new();
+    for trial in &anchors {
+        line.clear();
+        ensure!(
+            reader.read_until(b'\n', &mut line)? > 0,
+            "stock runner omitted a turn anchor"
+        );
+        digest.update(&line);
+        let proof = anchor::reduce(
+            trial,
+            &p.cases[trial.case],
+            &line,
+            physical,
+            host.slots.len() + host.protected_siblings.len(),
+        )?;
+        turn_anchors.insert(p.cases[trial.case].slot, proof);
     }
     ensure!(reader.fill_buf()?.is_empty(), "extra shutter cases");
     let result = VerifiedShutterReplay {
@@ -442,6 +498,7 @@ pub(in crate::export_safetensors) fn replay_with_stock(
         runner_sha256: runner_digest,
         raw_rows_sha256: format!("{:x}", digest.finalize()),
         probes,
+        turn_anchors,
     };
     result.validate(&host, routing, &installed.sha256, &executable)?;
     // Keep the observed arrays for independent reproduction and inspection.

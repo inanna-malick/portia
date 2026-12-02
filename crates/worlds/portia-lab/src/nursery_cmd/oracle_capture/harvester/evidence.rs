@@ -558,6 +558,36 @@ impl DecisionEvidence {
         Ok(())
     }
 
+    pub(in crate::nursery_cmd) fn record_terminal(
+        &mut self,
+        trajectory: &CaptureTrajectory,
+        step: usize,
+        obs: &portia_sql::DriverObservation,
+    ) -> anyhow::Result<()> {
+        use anyhow::Context as _;
+        let d = self
+            .decisions
+            .last_mut()
+            .filter(|d| {
+                d.trajectory_id == trajectory.trajectory_id
+                    && d.reference_step == step
+                    && d.expected_mode == obs.mode
+            })
+            .context("terminal driver observation lacks its captured decision")?;
+        let tape = d
+            .tape
+            .as_mut()
+            .context("terminal decision lacks its tape")?;
+        anyhow::ensure!(
+            tape.driver_reply.is_none(),
+            "terminal decision already has a driver outcome"
+        );
+        tape.driver_reply = Some(super::tape::RecordedDriverReply::Completed {
+            terminal: super::tape::AcceptedTerminal::from_driver(obs)?,
+        });
+        Ok(())
+    }
+
     pub(in crate::nursery_cmd) fn record_reply(&mut self, trajectory: &CaptureTrajectory, step: usize, receipt: &super::tape::ToolReceipt, wire: &str) -> anyhow::Result<()> {
         let decision = self.decisions.last_mut().filter(|decision| decision.trajectory_id == trajectory.trajectory_id && decision.reference_step == step)
             .ok_or_else(|| anyhow::anyhow!("physical tool reply has no matching captured router decision"))?;

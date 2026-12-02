@@ -154,6 +154,7 @@ fn procedural_oracle_capture_harvest_records_warranted_rules_and_rejects_undersi
     let mut observed_replies = std::collections::BTreeSet::new();
     let mut executed_replies = std::collections::BTreeSet::new();
     let mut seen_ddl = false;
+    let mut accepted_terminal_count = 0;
     let source_trees = portia_nursery::procedural_sql::calibration_corpus_for_channel(
         cfg.channel, cfg.scale_band, cfg.episodes, cfg.seed, None,
     );
@@ -172,9 +173,8 @@ fn procedural_oracle_capture_harvest_records_warranted_rules_and_rejects_undersi
         assert_eq!(tape["entry_prompt_turn"].as_u64().unwrap() == 0, decision["entry"] == "cold");
         assert_eq!(tape["entry_prompt_sha256"].as_str().unwrap().len(), 64);
         assert_eq!(tape["history_sha256"].as_str().unwrap().len(), 64);
-        if let Some(reply) = tape["driver_reply"].as_object() {
+        if let Some(digest) = tape["driver_reply"]["wire_sha256"].as_str() {
             use sha2::{Digest, Sha256};
-            let digest = reply["wire_sha256"].as_str().unwrap();
             let wire = replies[digest].as_str().unwrap();
             assert_eq!(digest, format!("{:x}", Sha256::digest(wire.as_bytes())));
             executed_replies.insert(digest);
@@ -205,6 +205,21 @@ fn procedural_oracle_capture_harvest_records_warranted_rules_and_rejects_undersi
         }
         let span = &spans[tape["payload"]["span"].as_u64().unwrap() as usize];
         assert_eq!(tape["payload"]["span"], tape["turn"][2]);
+        if let Some(receipt) = tape["driver_reply"]["terminal"].as_object() {
+            use sha2::{Digest, Sha256};
+            let (mode, claim) = receipt.iter().next().unwrap();
+            assert_eq!(receipt.len(), 1);
+            assert!(matches!(mode.as_str(), "result" | "abstain"));
+            let bounds = tape["payload"]["bytes"].as_array().unwrap();
+            let start = bounds[0].as_u64().unwrap() as usize;
+            let end = bounds[1].as_u64().unwrap() as usize;
+            let body = &span["text"].as_str().unwrap()[start..end];
+            assert_eq!(
+                claim["payload_sha256"],
+                format!("{:x}", Sha256::digest(body.trim().as_bytes()))
+            );
+            accepted_terminal_count += 1;
+        }
         if let Some(statement) = tape["sql"].as_object() {
             for select in statement["select"].as_array().unwrap() {
                 let lo = select["bytes"][0].as_u64().unwrap() as usize;
@@ -223,6 +238,7 @@ fn procedural_oracle_capture_harvest_records_warranted_rules_and_rejects_undersi
         }
     }
     assert!(!observed_replies.is_disjoint(&executed_replies));
+    assert!(accepted_terminal_count > 0);
     assert!(seen_ddl);
     assert!(observed_languages.len() > 1, "expected multilingual calibration decisions");
     assert!(history_span_count > prefixes.len() * 2);

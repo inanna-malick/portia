@@ -1176,3 +1176,43 @@ fn verify_transport_case(prepare: &str) {
 
     stock.action("verify_pin",&[dir]);
 }
+
+
+#[test]
+fn measured_reference_teardown_preserves_interior_rail_and_removes_final_residual() {
+    use portia_arch::wire::{RailCapturePlan, RailConsumerWitness};
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let mut stock = StockPin::start();
+    stock.action("prepare_teardown", &[dir]);
+    let frame = serde_json::from_reader(std::fs::File::open(dir.join("frame.json")).unwrap()).unwrap();
+    let base = dir.join("base");
+    let uncorrected = dir.join("producer");
+    materialize_phase_carrier_preview(&base, &uncorrected, 32..96, &frame, 32, 1e-5, 64).unwrap();
+    let mut plan = RailCapturePlan {
+        guard: Default::default(), baseline_checkpoint: "base".into(), producer_checkpoint: "producer".into(),
+        layer: 2, consumer_prefixes: vec![vec![], vec![18,21]], frame, producer_slot_lo:32,
+        probe_count:32, amplitude:1e-5,
+    };
+    let request = |plan: &RailCapturePlan| {
+        let req = prepare_rail_capture(plan, dir).unwrap();
+        std::fs::write(dir.join("request.json"), serde_json::to_vec(&req).unwrap()).unwrap();
+    };
+    request(&plan);
+    stock.action("capture_exit", &[dir]);
+    plan.producer_checkpoint = "corrected".into();
+    let witness = dir.join("exit.json");
+    // No valid physical slot after the final consumer at L2.
+    assert!(materialize_reference_rail_teardown(&plan,dir,&witness,64).is_err());
+    assert!(!dir.join("corrected").exists());
+    plan.layer=1;
+    materialize_reference_rail_teardown(&plan,dir,&witness,64).unwrap();
+    request(&plan);
+    stock.action("capture_corrected", &[dir]);
+    let observed:RailConsumerWitness=serde_json::from_reader(std::fs::File::open(dir.join("interior.json")).unwrap()).unwrap();
+    let g=safetensors_surgeon::Qwen35GeometryWitness::read(&dir.join("corrected")).unwrap();
+    super::pin_intent::verify_measured_consumer(&dir.join("corrected"),dir,&observed,1,&g,96).unwrap();
+    stock.action("measure_teardown", &[dir]);
+    plan.layer=2;
+    assert!(prepare_rail_capture(&plan, dir).unwrap_err().to_string().contains("read window"));
+}

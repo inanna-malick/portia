@@ -153,6 +153,9 @@ pub struct CompileArgs {
     /// Create the capture plan's absent producer checkpoint with this many allocated SwiGLU slots.
     #[arg(long, requires = "emit_rail_capture_request")]
     pub materialize_rail_preview_width: Option<std::num::NonZeroUsize>,
+    /// Calibrate a final private DeltaNet head on this uncompensated last-layer capture.
+    #[arg(long, requires = "materialize_rail_preview_width")]
+    pub rail_teardown_calibration: Option<PathBuf>,
     /// Resolve a RailFramePlan and its coactive physical addresses against the tied checkpoint.
     #[arg(long,requires="input_json",conflicts_with_all=["emit_rail_capture_request","emit_placement_request","emit_circuit_plan","compilation_mode"])]
     pub emit_rail_frame_request: bool,
@@ -180,10 +183,14 @@ pub fn compile_subcommand(args: &CompileArgs) -> Result<()> {
                 let hi = plan.probe_count.checked_mul(2)
                     .and_then(|n| plan.producer_slot_lo.checked_add(n))
                     .context("rail preview slot range overflows")?;
-                portia_compiler::export_safetensors::materialize_phase_carrier_preview(
-                    &base.join(&plan.baseline_checkpoint), &base.join(&plan.producer_checkpoint),
-                    plan.producer_slot_lo..hi, &plan.frame, plan.probe_count, plan.amplitude, width.get(),
-                )?;
+                if let Some(calibration) = &args.rail_teardown_calibration {
+                    portia_compiler::export_safetensors::materialize_reference_rail_teardown(&plan,base,calibration,width.get())?;
+                } else {
+                    portia_compiler::export_safetensors::materialize_phase_carrier_preview(
+                        &base.join(&plan.baseline_checkpoint), &base.join(&plan.producer_checkpoint),
+                        plan.producer_slot_lo..hi, &plan.frame, plan.probe_count, plan.amplitude, width.get(),
+                    )?;
+                }
             }
             serde_json::to_value(portia_compiler::export_safetensors::prepare_rail_capture(&plan,base)?)?
         };

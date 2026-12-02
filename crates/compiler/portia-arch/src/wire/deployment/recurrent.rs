@@ -227,6 +227,16 @@ pub struct ShutterPhaseProof {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct TurnAnchorProof {
+    pub signed_state_floor: ShutterMetric,
+    pub signed_read_floor: ShutterMetric,
+    pub retained_state_drift: ShutterMetric,
+    pub muted_logits_max_abs: ShutterMetric,
+    pub sibling_max_abs: ShutterMetric,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VerifiedShutterReplay {
     pub installed_substrate_sha256: String,
     pub pin_executable_sha256: String,
@@ -235,6 +245,8 @@ pub struct VerifiedShutterReplay {
     pub raw_rows_sha256: String,
     pub runner_sha256: String,
     pub probes: Vec<ShutterPhaseProof>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub turn_anchors: BTreeMap<ClipboardSlotId, TurnAnchorProof>,
 }
 impl VerifiedShutterReplay {
     pub fn validate(
@@ -261,6 +273,30 @@ impl VerifiedShutterReplay {
             return Err(invalid("shutter replay physical identity mismatch"));
         }
         let phases = routing.protocol.reachable_banks();
+        let anchored = host
+            .slots
+            .iter()
+            .filter(|slot| {
+                slot.phase_roles
+                    .contains_key(&CartridgeBank::PrefillSegment(
+                        portia_core::PrefillSegmentKind::User,
+                    ))
+            })
+            .map(|slot| slot.slot)
+            .collect::<BTreeSet<_>>();
+        if self.turn_anchors.keys().copied().collect::<BTreeSet<_>>() != anchored
+            || self.turn_anchors.values().any(|v| {
+                v.signed_state_floor.get() < 1.
+                    || v.signed_read_floor.get() < 0.25
+                    || v.retained_state_drift.get() > 1e-6
+                    || v.sibling_max_abs.get() > 1e-6
+                    || v.muted_logits_max_abs.get() > 1e-3
+            })
+        {
+            return Err(invalid(
+                "turn anchor fails physical transition or continuation controls",
+            ));
+        }
         let mut required = BTreeSet::new();
         for s in &host.slots {
             if s.phase_roles

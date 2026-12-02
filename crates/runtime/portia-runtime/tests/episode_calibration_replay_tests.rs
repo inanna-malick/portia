@@ -926,14 +926,25 @@ fn calibration_harvester_four_span_replay_and_stdio_8mib_safety_contracts() {
 
     let (events, _, live_spans) = drive_episode_with_worker(&mut env, &mut l_worker, "Inspect accounts.", EpisodeConfig::default(), None, |_, _| unreachable!(), |_| {}).expect("live");
     for s in &live_spans {
-        if matches!(s.kind, EpisodeSpanKind::UserPromptSegment { .. } | EpisodeSpanKind::ToolObservation { .. }) {
-            assert_eq!((s.requested_bank, s.resolved_bank), (CartridgeBank::Base, CartridgeBank::Base));
-        }
+        let part = match s.kind {
+            EpisodeSpanKind::UserPromptSegment { segment, .. } => segment,
+            EpisodeSpanKind::ToolObservation { .. } => portia_core::PrefillSegmentKind::ToolObs,
+            _ => continue,
+        };
+        assert_eq!(s.requested_bank, CartridgeBank::PrefillSegment(part));
+        assert_eq!(s.resolved_bank, CartridgeBank::Base);
     }
     let mut exact_worker = ScriptedWorker::new(policy.clone());
     replay_wire_spans_into_worker(&mut exact_worker, &live_spans, KvPrefillDisposition::ResetSessionKv).unwrap();
     let replay_spans = emit_replay_spans_for_episode(0, "Inspect accounts.", KvPrefillDisposition::ResetSessionKv, &events, &policy).unwrap();
     assert_eq!(replay_spans.len(), 15);
+    let prefills = |spans: &[portia_runtime::EpisodeWireSpan]| {
+        spans.iter().filter(|span| matches!(span.kind,
+            EpisodeSpanKind::UserPromptSegment { .. } | EpisodeSpanKind::ToolObservation { .. }))
+            .map(|span| (span.requested_bank, span.resolved_bank, span.text.clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(prefills(&replay_spans), prefills(&live_spans));
     use portia_core::relay::QwenTurnWireStyle::{PostThinkDirect, PreThinkWithPlan};
     for style in [PreThinkWithPlan, PostThinkDirect] {
         let plan = "Fast-forward.\n";

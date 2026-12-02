@@ -45,7 +45,50 @@ pub(in crate::nursery_cmd) struct DecisionTape {
     result_fork: Option<Cursor>,
     sql: Option<sql::BoundSqlTape>,
     capture_positions: CapturePositions,
-    pub(super) driver_reply: Option<observation::ToolOutcome>,
+    pub(super) driver_reply: Option<RecordedDriverReply>,
+}
+
+/// An accepted terminal action ends the task. Incomplete tapes can also have no tool reply.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub(super) enum RecordedDriverReply {
+    Tool(observation::ToolOutcome),
+    Completed { terminal: AcceptedTerminal },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum AcceptedTerminal {
+    Result { payload_sha256: String },
+    Abstain { payload_sha256: String },
+}
+
+impl AcceptedTerminal {
+    pub(super) fn from_driver(obs: &portia_sql::DriverObservation) -> Result<Self> {
+        ensure!(
+            obs.ok && !obs.is_chat_continuation,
+            "expected an accepted terminal SQL action"
+        );
+        let body = obs
+            .message
+            .as_deref()
+            .context("terminal receipt lacks its accepted payload")?;
+        let payload_sha256 = format!("{:x}", Sha256::digest(body.trim().as_bytes()));
+        match obs.mode {
+            Mode::Result if obs.resolved_result.is_some() => Ok(Self::Result { payload_sha256 }),
+            Mode::Abstain => Ok(Self::Abstain { payload_sha256 }),
+            _ => anyhow::bail!("driver did not settle a terminal result"),
+        }
+    }
+
+    fn verify(&self, mode: Mode, body: &str) -> Result<()> {
+        let digest = format!("{:x}", Sha256::digest(body.trim().as_bytes()));
+        ensure!(
+            matches!((self,mode),(Self::Result{payload_sha256},Mode::Result) | (Self::Abstain{payload_sha256},Mode::Abstain) if *payload_sha256==digest),
+            "terminal driver receipt differs from the measured mode or payload"
+        );
+        Ok(())
+    }
 }
 
 /// Consecutive activation rows after the router, in harvester insertion order. Router
@@ -281,7 +324,7 @@ impl OperationalTape {
         self.driver_replies
             .entry(receipt.outcome.wire_sha256.clone())
             .or_insert_with(|| wire.to_owned());
-        tape.driver_reply = Some(receipt.outcome.clone());
+        tape.driver_reply = Some(RecordedDriverReply::Tool(receipt.outcome.clone()));
     }
 
     /// Each shard owns an independent physical tree. Keep deterministic clean indices in canonical tree order.
@@ -377,7 +420,7 @@ impl OperationalTape {
         }
         for d in decisions {
             if let Some(t) = &mut d.tape {
-                if let Some(reply) = &t.driver_reply {
+                if let Some(RecordedDriverReply::Tool(reply)) = &t.driver_reply {
                     let wire = self
                         .driver_replies
                         .get(&reply.wire_sha256)
@@ -440,7 +483,13 @@ impl OperationalTape {
                     d.router_row
                 );
                 let span = &self.spans[t.payload.span];
-                let body = span.text.get(t.payload.bytes[0]..t.payload.bytes[1]).context("invalid payload byte range")?;
+                let body = span
+                    .text
+                    .get(t.payload.bytes[0]..t.payload.bytes[1])
+                    .context("invalid payload byte range")?;
+                if let Some(RecordedDriverReply::Completed { terminal }) = &t.driver_reply {
+                    terminal.verify(d.expected_mode, body)?;
+                }
                 t.verify_result_selector(d.expected_mode, body, off)?;
                 ensure!(d.result_selector.is_some() == (d.warranted && t.result_fork.is_some()),
                     "warranted Result selector lacks a captured activation row");
@@ -510,6 +559,26 @@ impl DecisionTape {
 mod shard_metadata_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn terminal_supervision_requires_the_live_action_and_its_recorded_body() -> Result<()> {
+        let observation = portia_sql::DriverObservation::ok_terminal(
+            "terminal",
+            Mode::Abstain,
+            0,
+            BTreeMap::new(),
+            Some("insufficient rows".into()),
+            Default::default(),
+        );
+        let receipt = AcceptedTerminal::from_driver(&observation)?;
+        receipt.verify(Mode::Abstain, "insufficient rows")?;
+        assert!(receipt.verify(Mode::Abstain, "sufficient rows").is_err());
+        assert!(receipt.verify(Mode::Result, "insufficient rows").is_err());
+        let mut unresolved_result = observation;
+        unresolved_result.mode = Mode::Result;
+        assert!(AcceptedTerminal::from_driver(&unresolved_result).is_err());
+        Ok(())
+    }
 
     #[test]
     fn restored_selector_must_still_cover_the_original_branch_byte() -> Result<()> {

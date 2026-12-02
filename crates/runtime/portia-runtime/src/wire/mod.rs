@@ -76,11 +76,7 @@ pub fn allocate_unique_json_column_keys(cols: &[String]) -> Vec<String> {
 }
 
 /// Format a user prompt into `<|im_start|>user\n{user_prompt}<|im_end|>\n` (neutralizing ChatML injections).
-#[must_use]
-pub fn format_user_prompt_envelope(user_prompt: &str) -> String {
-    let safe_prompt = sanitize_user_prompt_for_chatml(user_prompt);
-    format!("<|im_start|>user\n{safe_prompt}<|im_end|>\n")
-}
+pub use portia_core::format_user_prompt_envelope;
 
 /// Build the initial normalized ChatML prompt for any domain environment.
 pub fn build_initial_prompt<E: crate::EpistemicDomainEnv + ?Sized>(
@@ -197,7 +193,7 @@ pub fn partition_task_prompt_prefill_spans(
             segment: PrefillSegmentKind::User,
             access_change: transition,
         },
-        requested_bank: if resolved_bank == user_bank { user_bank } else { CartridgeBank::Base },
+        requested_bank: user_bank,
         resolved_bank,
         kv_disposition: initial_disposition,
         chunk: NormalizedWireChunk::from_user_prompt_envelope(&envelope),

@@ -171,21 +171,43 @@ def _frame(request, checkpoint, stack, device):
                           float(torch.linalg.vector_norm(reader.bfloat16().double(), dim=0).max()))
     if reader_norm > max_norm:
         raise ValueError(f"gain-compensated reader norm {reader_norm} exceeds {max_norm}")
-    nominal_max = 0.0
-    physical_max, worst_id = -1.0, 0
+    # Reserve the darkest usable direction for the reference before allocating
+    # data lanes. A co-active constraint can rule it out completely; silently
+    # promoting the second singular mode would change the declared aperture.
+    ambient = energies if complement is None else torch.linalg.eigvalsh(gram)
+    tolerance = eig_eps * float(ambient.abs().max())
+    next_band = ambient[ambient > ambient[0] + tolerance]
+    rayleigh = (unit * (gram @ unit)).sum(dim=0).clamp_min(0.)
+    if complement is not None and len(next_band) and rayleigh[0] >= next_band[0] - tolerance:
+        raise ValueError("co-active operands exclude the bottom reference band")
+    nominal = torch.zeros(rank, dtype=unit.dtype, device=device)
+    physical = torch.full_like(nominal, -1.)
+    worst_tokens = torch.zeros(rank, dtype=torch.long, device=device)
     for start, block in word_blocks():
-        nominal_max = max(nominal_max, float((block @ unit).abs().max()))
-        leakage = (block @ deployed).abs()
-        peak, flat = leakage.flatten().max(dim=0)
-        if float(peak) > physical_max:
-            physical_max, worst_id = float(peak), start + int(flat) // rank
-    if max(nominal_max, physical_max) > bound:
-        raise ValueError(f"word projection exceeds registered bound {bound}: linear={nominal_max}, BF16={physical_max}, token={worst_id}")
+        nominal = torch.maximum(nominal, (block @ unit).abs().amax(dim=0))
+        peak, ids = (block @ deployed).abs().max(dim=0)
+        worst_tokens = torch.where(peak > physical, ids + start, worst_tokens)
+        physical = torch.maximum(physical, peak)
+    nominal_max = float(nominal.max())
+    physical_max, axis = physical.max(dim=0)
+    physical_max, worst_id = float(physical_max), int(worst_tokens[axis])
+    for i in range(rank):
+        if max(float(nominal[i]), float(physical[i])) > bound:
+            label = "reference" if i == 0 else f"data wire {i}"
+            raise ValueError(f"{label} word projection exceeds registered bound {bound}: "
+                             f"linear={float(nominal[i])}, BF16={float(physical[i])}, token={int(worst_tokens[i])}")
     rows = directions.T.cpu().tolist()
     return {
         "frame": {"claim": "checked_low_leakage", "rail": rows[0], "wires": rows[1:]},
         "max_abs_word_projection": nominal_max, "max_bf16_word_projection": physical_max,
         "largest_token_id": worst_id, "max_reader_norm": reader_norm,
+        "ambient_min_singular": float(ambient[0].clamp_min(0.).sqrt()),
+        "direction_evidence": [
+            {"index": i, "role": "reference" if i == 0 else "data",
+             "word_projection_l2": float(rayleigh[i].sqrt()),
+             "max_bf16_word_projection": float(physical[i]), "largest_token_id": int(worst_tokens[i])}
+            for i in range(rank)
+        ],
     }
 
 
