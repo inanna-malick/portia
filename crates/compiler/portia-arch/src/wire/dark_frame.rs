@@ -128,21 +128,33 @@ pub(super) fn is_homogeneous_producer(entry: &super::WireSlotEntryJson) -> bool 
     let width = entry.w_gate.len();
     let hidden = entry.w_down.len();
     let probes = width / 2;
-    if probes == 0 || width % 2 != 0 || probes > hidden
+    if probes == 0
+        || !width.is_multiple_of(2)
+        || probes > hidden
         || entry.slot_hi.checked_sub(entry.slot_lo) != Some(width)
-        || entry.w_gate != entry.w_up || entry.router_weights.is_some()
-        || entry.router_biases.is_some() || entry.post_conv_calibrated || entry.pass_scale != [1.; 3]
+        || entry.w_gate != entry.w_up
+        || entry.router_weights.is_some()
+        || entry.router_biases.is_some()
+        || entry.post_conv_calibrated
+        || entry.pass_scale != [1.; 3]
     {
         return false;
     }
-    let uniform_down = entry.w_down.iter().all(|row| row.len() == width
-        && row[0].is_finite() && row.iter().all(|&x| x == row[0]));
-    uniform_down && entry.w_down.iter().any(|row| row[0] != 0.)
+    let uniform_down = entry.w_down.iter().all(|row| {
+        row.len() == width && row[0].is_finite() && row.iter().all(|&x| x == row[0])
+    });
+    uniform_down
+        && entry.w_down.iter().any(|row| row[0] != 0.)
         && entry.w_gate.chunks_exact(2).enumerate().all(|(probe, pair)| {
             let coord = probe * hidden / probes;
-            pair[0].len() == hidden && pair[1].len() == hidden
+            pair[0].len() == hidden
+                && pair[1].len() == hidden
                 && pair[0].iter().zip(&pair[1]).enumerate().all(|(i, (&a, &b))| {
-                    if i == coord { a.is_finite() && a != 0. && b == -a } else { a == 0. && b == 0. }
+                    if i == coord {
+                        a.is_finite() && a != 0. && b == -a
+                    } else {
+                        a == 0. && b == 0.
+                    }
                 })
         })
 }

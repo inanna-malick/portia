@@ -312,6 +312,9 @@ fn relational_publication(online: bool, cached: bool) -> Result<()> {
             assert!(StageEvidenceArchive::open_detached(&index, &installed).is_err(), "accepted changed {name}");
             fs::write(file, original)?;
         }
+        if !cached {
+            reject_rehashed_receiver(&index, &installed)?;
+        }
         let config_bytes = fs::read(checkpoint.join("config.json"))?;
         let shard = installed.installed().files.keys().find(|k| k.ends_with(".safetensors"))
             .context("fixture checkpoint has no weight shard")?;
@@ -395,6 +398,40 @@ fn relational_publication(online: bool, cached: bool) -> Result<()> {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(!rejected.exists());
+    Ok(())
+}
+
+fn reject_rehashed_receiver(
+    index: &Path,
+    substrate: &portia_compiler::lowering::online::SubstrateMount,
+) -> Result<()> {
+    use portia_compiler::lowering::StageEvidenceArchive;
+    let mut receipt: serde_json::Value = serde_json::from_slice(&fs::read(index)?)?;
+    let arm = receipt["archive"]["stages"].as_array_mut().context("missing archived stages")?
+        .iter_mut().map(|stage| &mut stage["predecessor"])
+        .find(|pass| pass["inputs"][0]["tensor"].is_string()).context("missing ordinary receiver")?;
+    let relative = arm["sidecar"]["sidecar_rel_path"].as_str().context("missing calibrated sidecar")?.to_owned();
+    let tensor = arm["inputs"][0]["tensor"].as_str().context("missing receiver tensor")?;
+    let directory = index.parent().context("archive lacks parent")?;
+    let calibrated = directory.join(&relative);
+    let original = fs::read(&calibrated)?;
+    let (_, mut matrices) = bind_and_verify_activation_sidecar(&calibrated, None, None)?;
+    let cell = matrices.get_mut(tensor).and_then(|rows| rows.first_mut()).and_then(|row| row.first_mut())
+        .context("empty receiver tensor")?;
+    *cell = f64::from_bits(cell.to_bits() ^ 1);
+    let rows = matrices.iter().map(|(name, rows)| (name.clone(), rows.as_slice())).collect();
+    portia_compiler::write_f64_row_matrices_sidecar(&calibrated, &rows)?;
+    let (binding, _) = bind_and_verify_activation_sidecar(&calibrated, None, None)?;
+    arm["sidecar"]["raw_safetensors_sha256"] = json!(binding.raw_safetensors_sha256);
+    arm["sidecar"]["logical_capture_sha256"] = json!(binding.logical_capture_sha256);
+    receipt["files"][relative] = json!(binding.raw_safetensors_sha256);
+    let bytes = serde_json::to_vec(&receipt)?;
+    let forged = directory.join(format!("{:x}.stage-evidence.json", Sha256::digest(&bytes)));
+    fs::write(&forged, bytes)?;
+    let result = StageEvidenceArchive::open_detached(&forged, substrate);
+    fs::write(calibrated, original)?;
+    let error = result.err().context("accepted calibrated rows different from their signed physical forward")?;
+    assert!(error.to_string().contains("differs from its measured values"), "{error:#}");
     Ok(())
 }
 

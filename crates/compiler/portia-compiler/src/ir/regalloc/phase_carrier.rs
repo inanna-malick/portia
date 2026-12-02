@@ -262,7 +262,7 @@ mod tests {
         manifest.banks.entry(WireBankKey(READ)).or_default().insert(0.into(), vec![row.clone()]);
         for groups in [BTreeSet::from([0]), BTreeSet::from([1]), BTreeSet::from([0,1])] {
             let projected = project_stage_manifest(&manifest, &alloc, &groups).unwrap().unwrap();
-            assert_eq!(projected.banks[&WireBankKey(READ)][&0.into()], [row.clone()]);
+            assert_eq!(projected.banks[&WireBankKey(READ)][&0.into()].as_slice(), std::slice::from_ref(&row));
         }
         if let Organ::PhaseCarrier { frame, .. } = &mut second { frame.rail.swap(0,3); }
         let error = allocate_neural_registers(&circuit(second), 8).unwrap_err();
