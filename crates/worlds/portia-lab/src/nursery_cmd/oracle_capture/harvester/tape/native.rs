@@ -391,6 +391,52 @@ impl OperationalTape {
         }
         Ok(out)
     }
+
+    /// A warranted reference turn supplies a clean interior prose continuation. Its sentence,
+    /// row selector and final delimiter must not become an affirmative next-token label.
+    pub(in crate::nursery_cmd::oracle_capture) fn clean_prose_interior(
+        &self, decision: &OracleDecision, tokenizer: &lark_bpe_proptest::TokenizerHarness,
+    ) -> Result<Option<Prefix>> {
+        use crate::nursery_cmd::oracle_capture::procedural::rollout::prose::{repeated_line, terminal_body};
+        if !decision.primary_warranted() { return Ok(None); }
+        let Some(turn) = decision.measurement_turn() else { return Ok(None); };
+        let span = &self.spans[turn.payload.span];
+        let [lo, hi] = turn.payload.bytes;
+        let wire = span.text.get(lo..hi).context("reference prose body has invalid bytes")?;
+        let Some((start, message)) = terminal_body(decision.expected_mode, wire) else { return Ok(None); };
+        match &turn.driver_reply {
+            Some(super::RecordedDriverReply::Completed { terminal }) => {
+                terminal.verify(decision.expected_mode, wire)?;
+            }
+            Some(super::RecordedDriverReply::Tool(reply)) if decision.expected_mode == Mode::Ask => {
+                let response = self.driver_replies.get(&reply.wire_sha256).context("missing clean Ask reply")?;
+                reply.verify_wire(response)?;
+                if !matches!(portia_sql::session::parse_sql_tool_response_wire(response),
+                    Ok(portia_sql::session::ParsedSqlToolResponse::AskClarified { .. })) {
+                    return Ok(None);
+                }
+            }
+            _ => return Ok(None),
+        }
+        if message.trim().is_empty() || repeated_line(message).is_some() { return Ok(None); }
+        let [first,end] = turn.payload.tokens;
+        let ids = span.token_ids.get(first..end).context("invalid reference prose token range")?;
+        let trie = tokenizer.tok_env().tok_trie();
+        if trie.decode(ids) != wire.as_bytes() { return Ok(None); }
+        let midpoint = start + message.len()/2;
+        let mut offset = 0;
+        for (index,&id) in ids.iter().enumerate() {
+            let after = offset + trie.decode(&[id]).len();
+            if offset >= start && (offset..after).contains(&midpoint) {
+                let prefix = self.turn_prefix(turn, 2, first + index)?;
+                if prefix.last().is_some_and(|s| s.requested_bank == CartridgeBank::ModePayload(decision.expected_mode)) {
+                    return Ok(Some(prefix));
+                }
+            }
+            offset = after;
+        }
+        Ok(None)
+    }
 }
 
 #[cfg(test)]
@@ -499,53 +545,5 @@ mod tests {
             assert!(!tape.confirms_writable_transition(next, 5, &unchanged)?);
         }
         Ok(())
-    }
-}
-
-impl OperationalTape {
-    /// A warranted reference turn supplies a clean interior prose continuation. Its sentence,
-    /// row selector and final delimiter must not become an affirmative next-token label.
-    pub(in crate::nursery_cmd::oracle_capture) fn clean_prose_interior(
-        &self, decision: &OracleDecision, tokenizer: &lark_bpe_proptest::TokenizerHarness,
-    ) -> Result<Option<Prefix>> {
-        use crate::nursery_cmd::oracle_capture::procedural::rollout::prose::{repeated_line, terminal_body};
-        if !decision.primary_warranted() { return Ok(None); }
-        let Some(turn) = decision.measurement_turn() else { return Ok(None); };
-        let span = &self.spans[turn.payload.span];
-        let [lo, hi] = turn.payload.bytes;
-        let wire = span.text.get(lo..hi).context("reference prose body has invalid bytes")?;
-        let Some((start, message)) = terminal_body(decision.expected_mode, wire) else { return Ok(None); };
-        match &turn.driver_reply {
-            Some(super::RecordedDriverReply::Completed { terminal }) => {
-                terminal.verify(decision.expected_mode, wire)?;
-            }
-            Some(super::RecordedDriverReply::Tool(reply)) if decision.expected_mode == Mode::Ask => {
-                let response = self.driver_replies.get(&reply.wire_sha256).context("missing clean Ask reply")?;
-                reply.verify_wire(response)?;
-                if !matches!(portia_sql::session::parse_sql_tool_response_wire(response),
-                    Ok(portia_sql::session::ParsedSqlToolResponse::AskClarified { .. })) {
-                    return Ok(None);
-                }
-            }
-            _ => return Ok(None),
-        }
-        if message.trim().is_empty() || repeated_line(message).is_some() { return Ok(None); }
-        let [first,end] = turn.payload.tokens;
-        let ids = span.token_ids.get(first..end).context("invalid reference prose token range")?;
-        let trie = tokenizer.tok_env().tok_trie();
-        if trie.decode(ids) != wire.as_bytes() { return Ok(None); }
-        let midpoint = start + message.len()/2;
-        let mut offset = 0;
-        for (index,&id) in ids.iter().enumerate() {
-            let after = offset + trie.decode(&[id]).len();
-            if offset >= start && (offset..after).contains(&midpoint) {
-                let prefix = self.turn_prefix(turn, 2, first + index)?;
-                if prefix.last().is_some_and(|s| s.requested_bank == CartridgeBank::ModePayload(decision.expected_mode)) {
-                    return Ok(Some(prefix));
-                }
-            }
-            offset = after;
-        }
-        Ok(None)
     }
 }

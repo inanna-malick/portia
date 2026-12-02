@@ -42,6 +42,8 @@ portia-cli compile --input-json "$capture" --installed-checkpoint "$checkpoint" 
 
 Qwen's `runtime_metadata` request accepts `include_installed_substrate`. The worker measures the complete checkpoint descriptor on demand and checks its load-time file identity before reusing it across slots. Ordinary handshakes read the framed metadata without reading every shard. [Worker metadata](qwen_worker/protocol.py) · [Checkpoint identity](worker_common/checkpoint/digests.py)
 
+The public SQL Read fixture builds its small stock HF checkpoint from the generated room vocabulary. Its checkpoint and tokenizer builders live together in [tests/hf_release](tests/hf_release/).
+
 Stage-forward [source acquisition verification](mech_interp/circuit_gpu_fitter/stage_forward/mount.py) checks each recorded effective bank against the original Qwen manifest bytes and installed source checkpoint. It reuses the live worker's release and slot validation, including sealed placement confirmations. The reported stage measurements come from the separately requested predecessor or deployed projection.
 
 - [branch_tree_xray/lineage.py](mech_interp/branch_tree_xray/lineage.py) slices measured rollout spans to the selected `ModeLabel`. It keeps the original token IDs and requested bank, including `ThinkingStance` on Post. [span_forward.py](mech_interp/branch_tree_xray/span_forward.py) validates recorded token IDs against span text, resolves the cursor's target token, and mounts each requested bank for the selected analysis arm. A terminal Result or Abstain ends its turn. The next genuine user prompt and a tool reply have distinct roles even though both use the ChatML user envelope. Historical compact reconstructions carry an inference marker.
