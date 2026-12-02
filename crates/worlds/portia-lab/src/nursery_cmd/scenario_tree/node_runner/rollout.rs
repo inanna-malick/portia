@@ -2,7 +2,8 @@
 use super::super::ScenarioNodeReceipt;
 use anyhow::{ensure, Context, Result};
 use portia_arch::{model_identity::RuntimeProvenance, wire::deployment::InstalledSubstrate};
-use portia_runtime::EpisodeWireSpan;
+use portia_runtime::{EpisodeSpanKind, EpisodeWireSpan};
+use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -18,6 +19,7 @@ fn digest(domain: &[u8], body: &impl Serialize) -> Result<String> {
 pub struct RecordedSqlSource {
     sha256: String,
     wire_style: portia_core::QwenTurnWireStyle,
+    think_close: u32,
 }
 
 impl RecordedSqlSource {
@@ -60,8 +62,33 @@ impl RecordedSqlSource {
         Ok(Self {
             sha256,
             wire_style: worker.qwen_turn_wire_style(),
+            think_close: portia_core::bpe::QwenThinkingTokens::for_family(worker.protocol_family().as_ref()).think_close,
         })
     }
+}
+
+/// Convert UI turn indices to offsets in the room, including its final unfinished turn.
+pub(super) fn forced_turn_offsets(spans: &[EpisodeWireSpan], depth: usize, completed: usize) -> Result<BTreeSet<usize>> {
+    use portia_core::{relay::RelayPhase, CartridgeBank, PenOwner};
+    let mut offsets = BTreeSet::new();
+    for span in spans {
+        let close_turn = match span.kind {
+            EpisodeSpanKind::AssistantRelaySpan { turn_index, phase: RelayPhase::ThinkingBody, .. }
+                if span.pen == PenOwner::HarnessPen => Some(turn_index),
+            _ => None,
+        };
+        ensure!(span.thinking_budget_forced == close_turn.is_some(),
+            "forced thinking marker differs from the acknowledged harness pen");
+        if let Some(turn) = close_turn {
+            ensure!(span.requested_bank == CartridgeBank::ThinkingStance
+                && matches!(span.resolved_bank, CartridgeBank::Base | CartridgeBank::ThinkingStance)
+                && span.producer_bank.is_none() && span.text == "</think>" && span.token_ids.len() == 1,
+                "invalid forced thinking close span");
+            let offset = turn.checked_sub(depth).context("forced close predates room")?;
+            ensure!(offset <= completed && offsets.insert(offset), "forced close outside room or repeated");
+        }
+    }
+    Ok(offsets)
 }
 
 /// The executing room's own acknowledged spans, including partially completed live rooms.
@@ -103,6 +130,13 @@ impl RecordedSqlRoom {
                 && (s.text.is_empty() || !s.token_ids.is_empty())),
             "rollout spans require acknowledged token IDs and no activation overrides"
         );
+        let forced = forced_turn_offsets(spans, receipt.depth, receipt.turns_executed)?;
+        ensure!(receipt.turns.iter().enumerate().all(|(index, turn)| turn.thinking_budget_forced == forced.contains(&index))
+            && receipt.unfinished_thinking_budget_forced == forced.contains(&receipt.turns_executed),
+            "room thinking budget telemetry differs from acknowledged spans");
+        ensure!(forced.is_empty() || (source.wire_style == portia_core::QwenTurnWireStyle::PostThinkDirect
+            && spans.iter().filter(|s| s.thinking_budget_forced).all(|s| s.token_ids == [source.think_close])),
+            "forced thinking close differs from the measured Post worker");
         digest(
             b"portia.sql_rollout_room.v1\0",
             &(

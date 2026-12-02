@@ -620,7 +620,7 @@ pub fn run_procedural_nursery_tree_sweep(
         source_tree_shape: Some(bank_identity.source_tree_shape()),
         bank_identity: Some(bank_identity),
         channel: config.channel,
-        decode_policy: (!config.self_check).then(|| config.decode_preset.policy()),
+        decode_policy: (!config.self_check).then(|| config.decode_policy()),
         model_id: normalize_model_identifier(&config.model),
         cartridge_path: report_cartridge_path.or(worker_cart_path),
         cartridge_sha256: report_cartridge_sha256.or(worker_cart_sha256),

@@ -159,6 +159,7 @@ pub enum NurseryCommandMode {
         max_nodes: usize,
         max_turns: usize,
         decode_preset: crate::nursery_cmd::NurseryDecodePreset,
+        thinking_budget_policy: Option<portia_runtime::ThinkingBudgetPolicy>,
         followup_waves: usize,
         jobs: usize,
         effective_self_check: bool,
@@ -216,6 +217,7 @@ impl NurseryCommandMode {
             openai_model,
             max_turns,
             decode_preset,
+            thinking_budget_policy,
             followup_waves,
             branch_factor,
             beam_width,
@@ -253,10 +255,10 @@ impl NurseryCommandMode {
         let explicit_act = parse_nursery_act_filter(act.as_deref())?;
         let parsed_channel: InteractionChannel = channel.parse()?;
         let app_filter: NurseryAppFilter = app.parse()?;
-        if decode_preset != crate::nursery_cmd::NurseryDecodePreset::Release {
+        if decode_preset != crate::nursery_cmd::NurseryDecodePreset::Release || thinking_budget_policy.is_some() {
             ensure!(app_filter == NurseryAppFilter::Sql && !bank_only
                 && !build_calibration_bank && from_report_json.is_none() && playtest_dir.is_none()
-                && oracle_capture_out.is_none(), "--decode-preset wind-tunnel-rapid requires a live SQL nursery rollout");
+                && oracle_capture_out.is_none(), "thinking budget and decode options require a live SQL nursery rollout");
         }
         let standard_default = app_filter != NurseryAppFilter::RustAstHylo
             && load_bank_json.is_none() && from_report_json.is_none() && playtest_dir.is_none()
@@ -437,8 +439,8 @@ impl NurseryCommandMode {
                 "external transfer uses fixed authored English prompts and plain flavor");
         }
         let effective_self_check = self_check || synth_mode == NurserySynthMode::Oracle;
-        ensure!(!effective_self_check || decode_preset == crate::nursery_cmd::NurseryDecodePreset::Release,
-            "--decode-preset wind-tunnel-rapid requires model-generated turns");
+        ensure!(!effective_self_check || (decode_preset == crate::nursery_cmd::NurseryDecodePreset::Release && thinking_budget_policy.is_none()),
+            "thinking budget and decode options require model-generated turns");
 
         if record_calibration_rollout || !rollout_reports.is_empty() {
             ensure!(
@@ -633,6 +635,7 @@ impl NurseryCommandMode {
             max_nodes: max_nodes.max(1),
             max_turns: max_turns.max(1),
             decode_preset,
+            thinking_budget_policy,
             followup_waves,
             jobs: jobs.max(1),
             effective_self_check,

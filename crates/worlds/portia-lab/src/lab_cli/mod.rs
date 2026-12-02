@@ -33,6 +33,15 @@ use anyhow::{bail, ensure, Result};
 use clap::{Parser, Subcommand};
 use portia_nursery::EvalDifficultyTier;
 
+fn parse_thinking_budget_policy(raw: &str) -> Result<portia_runtime::ThinkingBudgetPolicy, String> {
+    use portia_runtime::ThinkingBudgetPolicy;
+    match raw {
+        "abort-on-budget" => Ok(ThinkingBudgetPolicy::AbortOnBudget),
+        "force-close-at-budget" => Ok(ThinkingBudgetPolicy::ForceCloseAtBudget),
+        _ => Err("expected abort-on-budget or force-close-at-budget".into()),
+    }
+}
+
 fn parse_difficulty_tier(raw: &str) -> Result<EvalDifficultyTier, String> {
     EvalDifficultyTier::from_slug(raw).ok_or_else(|| {
         format!("unknown difficulty tier `{raw}`; expected easy, medium, hard, or xhard")
@@ -162,6 +171,9 @@ pub enum LabCommands {
         /// Set thinking and payload limits for live SQL rooms. Release uses 8192/2048, wind-tunnel-rapid uses 1024/512.
         #[arg(long, value_enum, default_value = "release")]
         decode_preset: crate::nursery_cmd::NurseryDecodePreset,
+        /// Action when live Post thinking reaches its cap (abort-on-budget or force-close-at-budget).
+        #[arg(long, value_parser = parse_thinking_budget_policy)]
+        thinking_budget_policy: Option<portia_runtime::ThinkingBudgetPolicy>,
         #[arg(long, default_value_t = DEFAULT_NURSERY_NODE_MAX_TURNS)]
         max_turns: usize,
         #[arg(long, default_value_t = 0)]
