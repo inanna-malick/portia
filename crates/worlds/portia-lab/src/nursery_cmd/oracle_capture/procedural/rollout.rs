@@ -1,5 +1,7 @@
 //! Admit measured CalibrationTrain turns on the exact physical SQLite and worker prefix.
 mod replay;
+mod payload;
+mod sql;
 mod warrant;
 
 use super::{OnPolicyOracleHarvester, ProceduralHarvestWorkUnit};
@@ -68,8 +70,14 @@ impl RegisteredReports {
     }
 }
 
+pub(super) struct RolloutCorrection {
+    reference_payload: String,
+    property: String,
+}
+
 #[derive(Default)]
 pub(in crate::nursery_cmd::oracle_capture) struct Rows {
+    pub(in crate::nursery_cmd::oracle_capture) payload: payload::PayloadRows,
     pub(super) by_row: BTreeMap<usize, (RolloutRowSource, Vec<CaptureBankSpan>)>,
     pub(super) reports: BTreeMap<String, String>,
     forks: BTreeMap<[u8; 32], ObservedFork>,
@@ -400,6 +408,24 @@ fn process_room(
                 h.groups.entry(rule).or_default().push(row);
                 Ok(MeasuredRow { target: row, auxiliary })
             })?;
+        }
+        let report = payload::ReportTurn {
+            report: sha, bank: bank_sha, transcript: &room.transcript_sha256,
+            tree: &tree.tree_id, node: rec.node_id, turn: i,
+        };
+        use portia_compiler::cartridge_compile::gpu_fit::PayloadCorrectionDuty;
+        let duty = match mode {
+            Mode::Read => Some(PayloadCorrectionDuty::Read),
+            Mode::Write => Some(PayloadCorrectionDuty::Write),
+            Mode::Probe | Mode::Ask | Mode::Result | Mode::Abstain => None,
+        };
+        if let Some(duty) = duty {
+            if let Some(correction) = sql::correction(tree, node, &driver, &pre, &history, &earlier,
+                t, rec.turns.get(i + 1), &turn.payload)? {
+                rows.payload.record(h, tokenizer, &driver, duty,
+                    driver.payload_grammar_spec(mode)?, &spans, turn.payload_spans.clone(), &turn.payload,
+                    &correction, &report, None)?;
+            }
         }
         replay::execute(&mut driver, t, &turn.payload, ui, turn.observation, node)?;
         if i + 1 < rec.turns.len() {

@@ -280,6 +280,9 @@ impl OracleDecision {
         self.world_id==other.world_id && self.episode_index==other.episode_index && self.tree_id==other.tree_id
     }
     pub(super) fn primary_warranted(&self)->bool {self.warranted && self.variant == CalibrationTrajectoryVariant::CanonicalPrimary}
+    pub(in crate::nursery_cmd::oracle_capture) fn verified_primary_rows(&self) -> Option<std::ops::Range<usize>> {
+        self.primary_warranted().then(|| self.router_row..self.router_row + self.capture_row_count)
+    }
     pub(super) fn observed_primary_mode(&self) -> Option<Mode> {
         self.primary_warranted()
             .then(||self.completed_choice.as_ref().map(|c|c.mode)).flatten()

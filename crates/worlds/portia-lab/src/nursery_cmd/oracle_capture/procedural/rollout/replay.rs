@@ -152,6 +152,7 @@ pub(super) fn verify_entry(
 pub(super) struct Turn<'a> {
     pub payload: String,
     pub fork: usize,
+    pub payload_spans: std::ops::Range<usize>,
     pub next: usize,
     pub observation: Option<&'a EpisodeWireSpan>,
 }
@@ -210,6 +211,8 @@ pub(super) fn verify_turn<'a>(
         .iter()
         .rposition(|r| r.phase == RelayPhase::PayloadBody)
         .context("recorded SQL turn lacks payload")?;
+    let opening_payload = records.iter().position(|r| r.phase == RelayPhase::PayloadBody)
+        .context("recorded SQL turn lacks a payload opener")?;
     let before_close: String = records[..closing_payload]
         .iter()
         .filter(|r| r.phase == RelayPhase::PayloadBody)
@@ -329,6 +332,7 @@ pub(super) fn verify_turn<'a>(
     Ok(Turn {
         payload,
         fork: start + fork,
+        payload_spans: start + opening_payload..start + closing_payload + 1,
         next: idx,
         observation,
     })
@@ -404,31 +408,32 @@ pub(super) fn measure<W: WorkerTransport>(
     layers: &[usize],
 ) -> Result<portia_core::LayerMap<portia_core::CapturedLayerState>> {
     let (last, prior) = spans.split_last().context("empty rollout cursor")?;
-    ensure!(
-        !last.token_ids.is_empty() && last.pen == PenOwner::HarnessPen,
-        "missing historical router prefill"
-    );
+    ensure!(!last.token_ids.is_empty(), "historical cursor lacks a worker acknowledgment");
     portia_runtime::replay_wire_spans_into_worker(
         worker,
         prior,
         KvPrefillDisposition::ResetSessionKv,
     )?;
-    // Preserve the original forward boundary and verify all BPEs the worker actually consumed.
-    let row = worker.prefill(
-        last.resolved_bank,
-        last.pen,
-        last.to_wire_chunk(),
-        KvPrefillDisposition::AppendIntraTurnKv,
-        &CaptureRequest::pre_mlp_and_residual(layers.to_vec()),
-    )?;
+    let capture = CaptureRequest::pre_mlp_and_residual(layers.to_vec());
+    // A sampled BPE can contain only part of a UTF-8 scalar. Replay its ID
+    // directly; only harness-prefilled bytes have an independent text encoding.
+    let (tokens, captured) = if last.pen == PenOwner::HarnessPen {
+        let row = worker.prefill(last.resolved_bank, last.pen, last.to_wire_chunk(),
+            KvPrefillDisposition::AppendIntraTurnKv, &capture)?;
+        (row.token_ids, row.captured_layers)
+    } else {
+        let [id] = last.token_ids.as_slice() else {
+            anyhow::bail!("historical pre-token capture requires the native model consume boundary")
+        };
+        let row = worker.consume_token(last.resolved_bank, last.pen, *id, &capture)?;
+        (row.token_ids, row.captured_layers)
+    };
     ensure!(
-        row.token_ids == last.token_ids
-            && layers.iter().all(|&l| row
-                .captured_layers
-                .contains_key(&portia_core::LayerIndex::new(l))),
+        tokens == last.token_ids
+            && layers.iter().all(|&l| captured.contains_key(&portia_core::LayerIndex::new(l))),
         "worker failed to acknowledge historical fork or capture all requested layers"
     );
-    Ok(row.captured_layers)
+    Ok(captured)
 }
 
 pub(super) fn tape(spans: &[EpisodeWireSpan]) -> Vec<CaptureBankSpan> {

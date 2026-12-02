@@ -375,6 +375,7 @@ fn finalize_oracle_capture_harvest(
         assembled.obligations.len()
     );
     let mut readout_ids=assembled.payload_token_vec.clone();
+    readout_ids.extend(rollout_rows.payload.readout_ids());
     if let Some(close)=setup.plan.stance.as_ref().and_then(|stance|stance.thinking_close) {
         readout_ids.push(close.get());
         for decision in &harvester.evidence.decisions {
