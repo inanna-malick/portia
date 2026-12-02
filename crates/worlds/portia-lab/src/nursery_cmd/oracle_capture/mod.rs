@@ -530,9 +530,9 @@ fn finalize_oracle_capture_harvest(
     if plan.lowered().bank_routing.is_some(){
         fit_evidence.installed_substrate_sha256=Some(portia_arch::wire::deployment::InstalledSubstrate::read(&setup.checkpoint_dir)?.sha256);
     }
-    let acquisition_provenance = harvester.worker.as_ref().map(|w| &w.provenance);
-    let cartridge_path = acquisition_provenance.and_then(|p| p.cartridge_path.clone());
-    let cartridge_sha256 = acquisition_provenance.and_then(|p| p.cartridge_sha256.clone());
+    let acquisition_provenance = harvester.worker.as_ref().map(|w| w.provenance());
+    let cartridge_path = acquisition_provenance.as_ref().and_then(|p| p.cartridge_path.clone());
+    let cartridge_sha256 = acquisition_provenance.as_ref().and_then(|p| p.cartridge_sha256.clone());
     let bundle_json = OracleCaptureBundleJson {
         tokenizer,
         room_counts_by_depth,
