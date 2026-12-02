@@ -59,11 +59,57 @@ pub(super) enum PhysicalScope {
     JoinedFrame,
 }
 
+/// A subquery inherits the number of scalar function or CAST calls available
+/// in the expression that entered it. Its projection, ON, and WHERE must agree.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SubqueryBudget {
+    Full,
+    NoCalls,
+    OneCall,
+}
+
+impl SubqueryBudget {
+    const ALL: [Self; 3] = [Self::Full, Self::NoCalls, Self::OneCall];
+
+    pub(super) fn for_remaining_calls(calls: usize) -> Self {
+        match calls {
+            0 => Self::NoCalls,
+            1 => Self::OneCall,
+            _ => Self::Full,
+        }
+    }
+
+    pub(super) fn prefix(self) -> &'static str {
+        match self {
+            Self::Full => "",
+            Self::NoCalls => "d0_",
+            Self::OneCall => "d1_",
+        }
+    }
+
+    fn predicate(self) -> &'static str {
+        match self {
+            Self::Full => "expr",
+            Self::NoCalls => "arg0_value",
+            Self::OneCall => "arg1_value",
+        }
+    }
+}
+
 impl ScopedColumnTyping {
     pub(super) fn nested_query(&self, ordinary: &str, kind: &str) -> String {
+        self.nested_query_at_depth(ordinary, kind, SubqueryBudget::Full)
+    }
+
+    pub(super) fn nested_query_at_depth(&self, ordinary: &str, kind: &str, budget: SubqueryBudget) -> String {
+        let depth = budget.prefix();
         match self.physical_scope {
-            Some(PhysicalScope::Visible(mask)) => format!("( {ordinary} | nested_{kind}_{mask} )"),
-            Some(PhysicalScope::JoinedFrame) => format!("( {ordinary} | pne_nested_{kind} )"),
+            Some(PhysicalScope::Visible(mask)) => {
+                format!("( {ordinary} | nested_{depth}{kind}_{mask} )")
+            }
+            Some(PhysicalScope::JoinedFrame) => {
+                format!("( {ordinary} | pne_nested_{depth}{kind} )")
+            }
             None => ordinary.to_owned(),
         }
     }

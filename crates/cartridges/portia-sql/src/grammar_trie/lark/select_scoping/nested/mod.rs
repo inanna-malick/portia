@@ -1,8 +1,10 @@
 //! An inner SELECT may refer to a visible physical relation in its own FROM or
 //! a correlated outer SELECT. The source witness and expression symbols share
 //! a concrete identity until the inner FROM completes.
-use super::super::{keywords_and_idents::compile_schema_ident_terminal, numeric_exprs::column_homonym_key};
-use super::{CompiledReadRelationSpec, SqlDialectKind};
+use super::super::{
+    keywords_and_idents::compile_schema_ident_terminal, numeric_exprs::column_homonym_key,
+};
+use super::{CompiledReadRelationSpec, SqlDialectKind, SubqueryBudget};
 use crate::schema::TableSchema;
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -47,50 +49,83 @@ pub(super) fn emit(
             *spellings.entry(col.name.trim()).or_default() |= 1 << i;
         }
     }
-    let shadowed: Vec<_> = spellings.into_iter()
+    let shadowed: Vec<_> = spellings
+        .into_iter()
         .filter_map(|(name, exact)| {
             let mask = *owners.get(column_homonym_key(name, dialect).as_str())?;
             (mask.count_ones() > 1).then_some((name, exact, mask))
         })
         .collect();
-    for outer in 0..limit {
-        let mut scalar = Vec::new();
-        let mut exists = Vec::new();
-        let mut cte = Vec::new();
-        let mut by_visibility = BTreeMap::<u8, Vec<&str>>::new();
-        for (inner, source) in &sources {
-            by_visibility.entry(inner | outer).or_default().push(source);
-        }
-        for (visible, frames) in by_visibility {
-            let tail = format!("nested_from_{outer}_{visible}");
-            let _ = writeln!(
+    for budget in SubqueryBudget::ALL {
+        let depth = budget.prefix();
+        for outer in 0..limit {
+            let mut scalar = Vec::new();
+            let mut exists = Vec::new();
+            let mut cte = Vec::new();
+            let mut by_visibility = BTreeMap::<u8, Vec<&str>>::new();
+            for (inner, source) in &sources {
+                by_visibility.entry(inner | outer).or_default().push(source);
+            }
+            for (visible, frames) in by_visibility {
+                // Keep the physical source witness beside its continuation. A
+                // separate rule for every (outer, visible, depth) would exhaust
+                // the native symbol table on the six-relation billing schema.
+                let tail = format!(
+                    "K_FROM ( {} ) nested_{depth}tail_{visible}",
+                    source_choices(&frames, depth)
+                );
+                scalar.push(format!("nested_scalar_item_{visible} col_alias_opt {tail}"));
+                exists.push(format!("nested_exists_items_{visible} {tail}"));
+                if outer == 0 && budget == SubqueryBudget::Full {
+                    cte.push(format!("( nested_field_{visible} | nested_scalar_item_{visible} OUTPUT_ALIAS ) {tail}"));
+                }
+            }
+            append_shadowed_projections(
                 out,
-                "{tail}: K_FROM ( {} ) nested_tail_{visible}",
-                frames.join(" | ")
+                &mut scalar,
+                outer,
+                &sources,
+                &shadowed,
+                dialect,
+                budget,
             );
-            scalar.push(format!("nested_scalar_item_{visible} col_alias_opt {tail}"));
-            exists.push(format!("nested_exists_items_{visible} {tail}"));
-            if outer == 0 {
-                cte.push(format!("( nested_field_{visible} | nested_scalar_item_{visible} OUTPUT_ALIAS ) {tail}"));
+            if !cte.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "nested_cte: K_SELECT SELECT_MODIFIER? ( {} )",
+                    cte.join(" | ")
+                );
+            }
+            if !sources.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "nested_{depth}scalar_{outer}: K_SELECT SELECT_MODIFIER? ( {} )",
+                    scalar.join(" | ")
+                );
+                let _ = writeln!(
+                    out,
+                    "nested_{depth}exists_{outer}: K_SELECT SELECT_MODIFIER? ( {} )",
+                    exists.join(" | ")
+                );
             }
         }
-        append_shadowed_projections(out, &mut scalar, outer, &sources, &shadowed, dialect);
-        if !cte.is_empty() {
-            let _ = writeln!(out, "nested_cte: K_SELECT SELECT_MODIFIER? ( {} )", cte.join(" | "));
-        }
-        if !sources.is_empty() {
-            let _ = writeln!(
-                out,
-                "nested_scalar_{outer}: K_SELECT SELECT_MODIFIER? ( {} )",
-                scalar.join(" | ")
-            );
-            let _ = writeln!(
-                out,
-                "nested_exists_{outer}: K_SELECT SELECT_MODIFIER? ( {} )",
-                exists.join(" | ")
-            );
-        }
     }
+}
+
+// Source names are owned by this emitter. Only a material JOIN has an ON
+// predicate whose remaining call depth differs between the three entries.
+fn source_choices(sources: &[&str], depth: &str) -> String {
+    sources
+        .iter()
+        .map(|name| {
+            if name.starts_with("pn_from_") {
+                format!("{depth}{name}")
+            } else {
+                (*name).to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" | ")
 }
 
 // The ordinary visibility rules already cover unique bare and qualified
@@ -104,7 +139,9 @@ fn append_shadowed_projections(
     sources: &[(u8, String)],
     columns: &[(&str, u8, u8)],
     dialect: SqlDialectKind,
+    budget: SubqueryBudget,
 ) {
+    let depth = budget.prefix();
     let mut groups = BTreeMap::<BTreeMap<u8, Vec<&str>>, Vec<&str>>::new();
     for &(name, exact, owners) in columns {
         let mut frames = BTreeMap::new();
@@ -113,7 +150,10 @@ fn append_shadowed_projections(
                 && (inner & owners).count_ones() == 1
                 && outer & owners & !inner != 0
             {
-                frames.entry(outer | inner).or_insert_with(Vec::new).push(source.as_str());
+                frames
+                    .entry(outer | inner)
+                    .or_insert_with(Vec::new)
+                    .push(source.as_str());
             }
         }
         if !frames.is_empty() {
@@ -123,11 +163,22 @@ fn append_shadowed_projections(
     for (i, (frames, names)) in groups.into_iter().enumerate() {
         let term = format!("NESTED_LOCAL_{outer}_{i}");
         if let Some(def) = compile_schema_ident_terminal(names, &term, dialect) {
-            let _ = writeln!(out, "{def}");
-            let tails: Vec<_> = frames.into_iter()
-                .map(|(visible, sources)| format!("( {} ) nested_tail_{visible}", sources.join(" | ")))
+            if budget == SubqueryBudget::Full {
+                let _ = writeln!(out, "{def}");
+            }
+            let tails: Vec<_> = frames
+                .into_iter()
+                .map(|(visible, sources)| {
+                    format!(
+                        "( {} ) nested_{depth}tail_{visible}",
+                        source_choices(&sources, depth)
+                    )
+                })
                 .collect();
-            scalar.push(format!("{term} col_alias_opt K_FROM ( {} )", tails.join(" | ")));
+            scalar.push(format!(
+                "{term} col_alias_opt K_FROM ( {} )",
+                tails.join(" | ")
+            ));
         }
     }
 }
@@ -211,6 +262,7 @@ fn emit_values(
     let mut fields = Vec::new();
     let mut measures = Vec::new();
     let mut conditions = Vec::new();
+    let mut scalar_tests = Vec::new();
     for (class, choices, literal) in [
         ("num", numbers, "NUMERIC_LITERAL"),
         ("text", texts, "STRING_LITERAL"),
@@ -233,7 +285,7 @@ fn emit_values(
         };
         conditions.push(format!("{field} ( {cmp} {value} | IS_PRED )"));
         if class == "num" {
-            conditions.push(format!("NUM_FUNC1_OPEN {field} \")\" {cmp} {value}"));
+            scalar_tests.push(format!("NUM_FUNC1_OPEN {field} \")\" {cmp} {value}"));
         }
         if class != "bool" || dialect != SqlDialectKind::Postgres {
             measures.push(field.clone());
@@ -245,7 +297,7 @@ fn emit_values(
         fields.push("column_name".into());
     }
     let field = format!("nested_field_{mask}");
-    let predicate = format!("nested_pred_{mask}");
+
     let _ = writeln!(out, "{field}: {}", fields.join(" | "));
     let _ = write!(
         out,
@@ -265,22 +317,37 @@ fn emit_values(
         wildcards.join(" | ")
     );
     let _ = writeln!(out, "nested_exists_items_{mask}: \"1\" | nested_exists_item_{mask} ( \",\" nested_exists_item_{mask} ){{0,5}}");
-    conditions.push(format!("\"(\" {predicate} \")\""));
-    conditions.push(format!("EXISTS_OPEN nested_exists_{mask} \")\""));
-    conditions.push(format!("{field} IN_OP nested_scalar_{mask} \")\""));
-    // A single-relation expression has a concrete symbol, even before an
-    // outer FROM commits its frame. It retains the existing function, CAST
-    // and predicate language on each visible relation without crossing scope.
-    let any_allowed = relations.iter().any(|r| r.allowed_single);
-    for (index, relation) in relations.iter().enumerate() {
-        if mask == 1 << index && (!any_allowed || relation.allowed_single) {
-            conditions.push(format!("s{index}_sc_expr"));
-        }
-    }
-    let _ = writeln!(out, "nested_condition_{mask}: {}", conditions.join(" | "));
-    let _ = writeln!(out, "{predicate}: K_NOT? nested_condition_{mask} ( BOOL_LOGIC_OP K_NOT? nested_condition_{mask} ){{0,4}}");
     let order_term = format!("nested_order_term_{mask}");
     let _ = writeln!(out, "{order_term}: {field} SORT_DIR?");
-    let _ = writeln!(out, "nested_order_{mask}: K_ORDER K_BY {order_term} ( \",\" {order_term} ){{0,4}}");
-    let _ = writeln!(out, "nested_tail_{mask}: ( K_WHERE {predicate} )? nested_order_{mask}? subq_limit_opt");
+    let _ = writeln!(
+        out,
+        "nested_order_{mask}: K_ORDER K_BY {order_term} ( \",\" {order_term} ){{0,4}}"
+    );
+    let any_allowed = relations.iter().any(|r| r.allowed_single);
+    for budget in SubqueryBudget::ALL {
+        let depth = budget.prefix();
+        let expression = budget.predicate();
+        let mut alternatives = conditions.clone();
+        if budget != SubqueryBudget::NoCalls {
+            alternatives.extend(scalar_tests.iter().cloned());
+        }
+        let predicate = format!("nested_{depth}pred_{mask}");
+        alternatives.push(format!("\"(\" {predicate} \")\""));
+        alternatives.push(format!("EXISTS_OPEN nested_{depth}exists_{mask} \")\""));
+        alternatives.push(format!("{field} IN_OP nested_{depth}scalar_{mask} \")\""));
+        // A single visible relation has a complete typed expression with this
+        // same remaining call budget. Recursing into a SELECT cannot reset it.
+        for (index, relation) in relations.iter().enumerate() {
+            if mask == 1 << index && (!any_allowed || relation.allowed_single) {
+                alternatives.push(format!("s{index}_sc_{expression}"));
+            }
+        }
+        let condition = format!("nested_{depth}condition_{mask}");
+        let _ = writeln!(out, "{condition}: {}", alternatives.join(" | "));
+        let _ = writeln!(
+            out,
+            "{predicate}: K_NOT? {condition} ( BOOL_LOGIC_OP K_NOT? {condition} ){{0,4}}"
+        );
+        let _ = writeln!(out, "nested_{depth}tail_{mask}: ( K_WHERE {predicate} )? nested_order_{mask}? subq_limit_opt");
+    }
 }

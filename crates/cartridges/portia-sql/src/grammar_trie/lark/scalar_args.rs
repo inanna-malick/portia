@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use super::select_scoping::ScopedColumnTyping;
+use super::select_scoping::{ScopedColumnTyping, SubqueryBudget};
 use crate::backend::SqlDialectKind;
 
 pub(super) fn emit_scalar_args(
@@ -109,13 +109,18 @@ fn emit_args(
         );
         let _ = writeln!(out, "{arg}num: ADD_OP? {arg}num_atom ( arg_arith_op {arg}num_atom )*\n{arg}num_atom: {} | \"(\" {arg}num \")\" | {arg}num_case", measures.join(" | "));
         let mut values = measures;
-        let query_prefix = if depth <= 1 {
-            format!("d{depth}_")
-        } else {
-            String::new()
-        };
-        let exists = typing.nested_query(&format!("{query_prefix}exists_subquery_stmt"), "exists");
-        let scalar = typing.nested_query(&format!("{query_prefix}subquery_stmt"), "scalar");
+        let budget = SubqueryBudget::for_remaining_calls(depth);
+        let query_prefix = budget.prefix();
+        let exists = typing.nested_query_at_depth(
+            &format!("{query_prefix}exists_subquery_stmt"),
+            "exists",
+            budget,
+        );
+        let scalar = typing.nested_query_at_depth(
+            &format!("{query_prefix}subquery_stmt"),
+            "scalar",
+            budget,
+        );
         let query_atoms = format!("EXISTS_OPEN {exists} \")\" | \"(\" {scalar} \")\"");
         if max_depth < 2 {
             values.push(query_atoms.clone());

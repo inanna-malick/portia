@@ -8,7 +8,7 @@ use super::super::{
     expr_family::emit_full_scoped_select_exprs,
     mealy_heads::{emit_capped_projection, emit_from_tails_ord_and_core},
     AllSchemasUsing, CompiledReadRelationSpec, DiscoveredUsingPair, PhysicalScope,
-    ScopedColumnTyping, MAX_SCOPED_QUALIFIER_RELATIONS,
+    ScopedColumnTyping, SubqueryBudget, MAX_SCOPED_QUALIFIER_RELATIONS,
 };
 use crate::{schema::TableSchema, SqlDialectKind};
 use std::collections::{BTreeMap, BTreeSet};
@@ -219,11 +219,20 @@ impl<'a> Sources<'a> {
         Self { frames, keys }
     }
 
-    pub fn emit(&self, out: &mut String, relations: &[CompiledReadRelationSpec]) {
+    fn emit_sources(&self, out: &mut String, relations: &[CompiledReadRelationSpec], budget: SubqueryBudget) {
+        let depth = budget.prefix();
         let mut by_mask = BTreeMap::<u8, Vec<String>>::new();
         for (frame, branches) in &self.frames {
-            let symbol = format!("pn_src_{}", frame.suffix());
-            let _ = writeln!(out, "{symbol}: {}", branches.join(" | "));
+            let symbol = format!("{depth}pn_src_{}", frame.suffix());
+            let body = branches.join(" | ");
+            let _ = write!(out, "{symbol}: ");
+            super::super::super::scoped_rules::atoms(&body, |word, atom| {
+                if atom && (word.starts_with("pn_src_") || word.starts_with("pn_pred_")) {
+                    out.push_str(depth);
+                }
+                out.push_str(word);
+            });
+            out.push('\n');
             if frame.self_table.is_some() || frame.tables.count_ones() < 2 {
                 continue;
             }
@@ -237,7 +246,7 @@ impl<'a> Sources<'a> {
             }
         }
         for (mask, branches) in by_mask {
-            let _ = writeln!(out, "pn_from_{mask}: {}", branches.join(" | "));
+            let _ = writeln!(out, "{depth}pn_from_{mask}: {}", branches.join(" | "));
         }
     }
 }
@@ -259,7 +268,9 @@ impl Sources<'_> {
         dialect: SqlDialectKind,
         analytical: bool,
     ) {
-        self.emit(out, relations);
+        for budget in SubqueryBudget::ALL {
+            self.emit_sources(out, relations, budget);
+        }
         let operands = projection::operands(self, schemas, relations, terminals, dialect);
         let shared_post = relations.len() > 2;
         let frames: Vec<_> = self
@@ -337,7 +348,11 @@ impl Sources<'_> {
                 emit_full_scoped_select_exprs(out, &prefix, &scalar, typing, &wildcard, false);
             }
             if !shared_post {
-                let _ = writeln!(out, "pn_pred_{suffix}: {scalar}expr");
+                for budget in SubqueryBudget::ALL {
+                    let depth = budget.prefix();
+                    let predicate = budget.predicate();
+                    let _ = writeln!(out, "{depth}pn_pred_{suffix}: {scalar}{predicate}");
+                }
             }
             if !frame.eligible(relations) {
                 continue;
@@ -510,12 +525,15 @@ fn emit_post(
         .map(|f| f.visible_tables())
         .filter(|m| *m != 0)
         .collect();
-    for kind in ["exists", "scalar"] {
-        let arms: Vec<_> = visible
-            .iter()
-            .map(|mask| format!("nested_{kind}_{mask} %if eq([0:6], {mask})"))
-            .collect();
-        let _ = writeln!(out, "pne_nested_{kind}::_: {}", arms.join(" | "));
+    for budget in SubqueryBudget::ALL {
+        let depth = budget.prefix();
+        for kind in ["exists", "scalar"] {
+            let arms: Vec<_> = visible
+                .iter()
+                .map(|mask| format!("nested_{depth}{kind}_{mask} %if eq([0:6], {mask})"))
+                .collect();
+            let _ = writeln!(out, "pne_nested_{depth}{kind}::_: {}", arms.join(" | "));
+        }
     }
     let mut template = String::new();
     emit_full_scoped_select_exprs(&mut template, "pne_", "pne_sc_", &typing, r#""*""#, false);
@@ -574,7 +592,10 @@ fn emit_post(
         let name = name.trim_end();
         // llguidance's native one-use shortcut cannot inline a production
         // called with a constant parameter. Keep its actual frame entry points.
-        let entry = name == "pne_sc_expr" || name.starts_with("pne_f_");
+        let entry = matches!(
+            name,
+            "pne_sc_expr" | "pne_sc_arg0_value" | "pne_sc_arg1_value"
+        ) || name.starts_with("pne_f_");
         if entry {
             let _ = write!(out, "{name}::_: ( ");
         }
@@ -592,7 +613,11 @@ fn emit_post(
     for frame in scopes {
         let id = frame.requirements();
         let suffix = frame.suffix();
-        bind_constant(out, &format!("pn_pred_{suffix}"), "pne_sc_expr", id);
+        for budget in SubqueryBudget::ALL {
+            let depth = budget.prefix();
+            let predicate = budget.predicate();
+            bind_constant(out, &format!("{depth}pn_pred_{suffix}"), &format!("pne_sc_{predicate}"), id);
+        }
     }
 }
 
@@ -697,7 +722,7 @@ mod tests {
         let operands = projection::operands(&sources, &refs, &relations, &mut terminals, dialect);
         let arms: Vec<_> = operands.iter().filter_map(|op| op.post_arm(0)).collect();
         let mut grammar = String::new();
-        sources.emit(&mut grammar, &relations);
+        sources.emit_sources(&mut grammar, &relations, SubqueryBudget::Full);
         let mut tails = Vec::new();
         for frame in sources.frames.keys().filter(|frame| frame.count() == 2) {
             let suffix = frame.suffix();
