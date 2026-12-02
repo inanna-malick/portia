@@ -93,6 +93,12 @@ pub(super) fn emit_wide(out: &mut String, relations: &[CompiledReadRelationSpec]
         qualified.push(format!(r#"( {table} "." ) %if bit_set({i})"#));
     }
     let _ = writeln!(out, "aw_leaf_dot::_: {}", qualified.join(" | "));
+    // A qualified known field is a single lexer token on a wide catalog.
+    // Match that boundary for a wildcard or a projected column of a shadow
+    // CTE, whose fields may differ from those of the physical relation.
+    out.push_str(r#"AW_CATALOG_STAR: SCHEMA_TABLE_IDENT /[ \n]{0,4}\.[ \n]{0,4}\*/
+AW_PROJECTED_FIELD: SCHEMA_TABLE_IDENT /[ \n]{0,4}\.[ \n]{0,4}/ ( IDENTIFIER | QUOTED_IDENT )
+"#);
     out.push_str("AW_OPEN_IMPLICIT: IMPLICIT_ALIAS & ( /[ \\n]/ OPEN_QUALIFIER_IDENT )\naw_alias: K_AS OPEN_QUALIFIER_IDENT | AW_OPEN_IMPLICIT\naw_aliased: table_name aw_alias\naw_derived_query: \"(\" ( anal_plain_stmt | anal_compound ) \")\"\naw_derived: aw_derived_query aw_alias?\naw_cte: ANAL_OPEN_CTE aw_alias?\n");
     emit_post_expressions(out, relations, schemas, dialect, partition, unique, has_catalog_columns);
     emit_inner_predicate(out, has_catalog_columns);

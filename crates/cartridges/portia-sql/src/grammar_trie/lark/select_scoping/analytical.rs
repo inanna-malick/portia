@@ -10,6 +10,9 @@ use super::mealy_heads::{emit_bounded_comma_tail, emit_single_head_mealy_select,
 use super::{CompiledReadRelationSpec, ScopedColumnTyping, SqlDialectKind, TableSchema, MAX_SELECT_PROJECTION_COLS};
 
 const MAX_JOIN_HOPS: usize = 6;
+fn qualified_wildcard(wide: bool) -> &'static str {
+    if wide { r#"( qualifier_dot "*" | AW_CATALOG_STAR )"# } else { r#"qualifier_dot "*""# }
+}
 
 /// A bounded projection list containing at least one item with the indicated
 /// property. The tail starts at the position of that item, preserving the cap.
@@ -141,7 +144,7 @@ fn emit_aliased_physical_join(
                 "aq_",
                 &format!("{scope}_sc_"),
                 &typing,
-                r#"qualifier_dot "*""#,
+                qualified_wildcard(wide_read),
                 true,
             );
         }
@@ -265,7 +268,7 @@ pub(super) fn emit_analytical_select(
             family,
             scalar,
             &typing,
-            "qualifier_dot \"*\"",
+            qualified_wildcard(wide_read),
             has_catalog_columns,
         );
     }
@@ -314,7 +317,8 @@ pub(super) fn emit_analytical_select(
             ""
         };
         let _ = writeln!(out, "catalog_projection_stmt: {alias_joins} | group_calc_stmt | alias_sorted_scalar | alias_sorted_agg{joined}");
-        emit_marked_projection(out, "alias_scalar_proj", r#"( "*" | qualifier_dot "*" | physical_sc_select_value )"#, "alias_scalar_mark", "physical_sc_res_col");
+        let scalar_item = format!(r#"( "*" | {} | physical_sc_select_value )"#, qualified_wildcard(wide_read));
+        emit_marked_projection(out, "alias_scalar_proj", &scalar_item, "alias_scalar_mark", "physical_sc_res_col");
         emit_marked_projection(out, "alias_agg_proj", "physical_agg_proj_expr", "alias_agg_mark", "physical_agg_res_col");
     }
     let projection = if has_catalog_columns { " | catalog_projection_stmt" } else { "" };
@@ -353,7 +357,7 @@ pub(super) fn emit_analytical_select(
         "output_name: any_name | qualifier_dot column_name\n",
         "physical_order_key: output_ord_expr SORT_DIR?\n",
     ));
-    let catalog_col = if wide_read { " | qual_any_col" } else { "" };
+    let catalog_col = if wide_read { " | AW_PROJECTED_FIELD" } else { "" };
     let _ = writeln!(out, "anal_col: any_name | qualifier_dot any_name{catalog_col}");
     let cte_source = if wide_read { "aw_ctesingle_where_only" } else { "anal_body_rel ( K_WHERE anal_sc_expr )?" };
     let _ = writeln!(out, r#"anal_cte_scalar: K_SELECT SELECT_MODIFIER? ( anal_col | count_open ( "*" | K_DISTINCT? anal_col ) ")" | agg_open K_DISTINCT? anal_col ")" ) col_alias_opt K_FROM {cte_source}"#);
@@ -368,7 +372,6 @@ pub(super) fn emit_analytical_select(
     if has_catalog_columns {
         out.push_str(concat!(
             "anal_inner_head: K_SELECT SELECT_MODIFIER?\n",
-            "anal_inner_item: anal_inner_value | \"*\" | qualifier_dot \"*\"\n",
             "anal_inner_pred: anal_inner_term ( BOOL_LOGIC_OP anal_inner_term )*\n",
             "anal_inner_term: K_NOT? ( anal_inner_cmp | EXISTS_OPEN anal_inner_exists \")\" | \"(\" anal_inner_pred \")\" )\n",
 
@@ -380,6 +383,7 @@ pub(super) fn emit_analytical_select(
             "anal_inner_order: K_ORDER K_BY anal_inner_key ( \",\" anal_inner_key )*\n",
             "anal_inner_key: anal_inner_value_key | anal_inner_agg_key\n",
         ));
+        let _ = writeln!(out, r#"anal_inner_item: anal_inner_value | "*" | {}"#, qualified_wildcard(wide_read));
         if !wide_read {
         let inner = joins::Sources { bare: true, other: Some("anal_aliased_rel | anal_derived_rel") };
         joins::Chain { first: inner, later: inner, alias: joins::RequiredAlias::Second, constraint: "( K_ON anal_inner_pred | anal_using )", cross: false, max: MAX_JOIN_HOPS }
@@ -603,7 +607,7 @@ pub(super) fn emit_analytical_select(
                 &format!("{prefix}stmt"),
                 &prefix,
                 &format!("{family}_sc_select_value col_alias_opt"),
-                "( \"*\" | qualifier_dot \"*\" )",
+                &format!(r#"( "*" | {} )"#, qualified_wildcard(wide_read)),
                 aggregate,
                 mixed,
                 &format!("{prefix}any"),
