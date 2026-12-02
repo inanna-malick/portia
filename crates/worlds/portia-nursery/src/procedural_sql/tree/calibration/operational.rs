@@ -492,8 +492,9 @@ mod tests {
     }
 
     #[test]
-    fn operational_training_error_inputs_are_admissible_under_the_sql_grammar() {
-        use lark_bpe_proptest::{GrammarUnderTest, GrammarVerifier, TokenizerHarness};
+    fn operational_training_error_inputs_are_admissible_under_the_sql_grammar() -> anyhow::Result<()> {
+        use anyhow::Context;
+        use lark_bpe_proptest::{worker_parser_limits, GrammarUnderTest, GrammarVerifier, TokenizerHarness};
         use portia_core::GrammarCartridgeSpec;
         use portia_sql::compile_portable_lark_grammar_for_schemas_for_dialect;
         let tree = calibration_corpus_for_channel(InteractionChannel::HumanColleague, None, 1, 0x311, None).remove(0);
@@ -504,14 +505,19 @@ mod tests {
                 if !matches!(step.harvest_role, StepHarvestRole::InjectedSqlError { .. }) { continue; }
                 let grammar = compile_portable_lark_grammar_for_schemas_for_dialect(schemas, step.mode, portia_sql::SqlDialectKind::Sqlite);
                 let GrammarCartridgeSpec::LarkGrammar(grammar) = grammar else { panic!("missing SQL grammar") };
-                let tokenizer = TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap();
-                let verifier = GrammarVerifier::new(tokenizer, GrammarUnderTest::Lark(std::sync::Arc::unwrap_or_clone(grammar))).unwrap();
-                let receipt = verifier.verify_string_greedy(&step.payload).unwrap();
-                assert!(receipt.is_accepted(), "{:?}: {} {receipt:?}", step.mode, step.payload);
+                let context = || format!("{} node {} {:?}: {}", tree.tree_id, node.node_id(), step.mode, step.payload);
+                let verifier = GrammarVerifier::with_limits(
+                    TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>")?,
+                    GrammarUnderTest::Lark(std::sync::Arc::unwrap_or_clone(grammar)),
+                    worker_parser_limits(),
+                ).with_context(context)?;
+                let receipt = verifier.verify_string_greedy(&step.payload).with_context(context)?;
+                anyhow::ensure!(receipt.is_accepted(), "{}: {receipt:?}", context());
                 checked.insert(step.mode);
             }
         }
         assert_eq!(checked, BTreeSet::from([Mode::Read, Mode::Write]));
+        Ok(())
     }
 
     #[test]
