@@ -10,7 +10,7 @@ use crate::ir::regalloc::{
 use crate::ir::{Circuit, EpistemicBus, Organ};
 mod archive;
 pub use archive::{
-    ArchivedReceiverRows, ArchivedStage, ArchivedStagePass, StageEvidenceArchive, StagedFitRow,
+    ArchivedReceiverRows, ArchivedStage, ArchivedStagePass, FrozenFitBatch, StageEvidenceArchive, StagedFitRow,
     StagedFitRows, StagedNativeRow,
 };
 mod calibration;
@@ -37,6 +37,7 @@ pub use replay::{
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 pub use traversal::{StageDriver, StageObservation, StageResident, StageTraversal};
+pub(crate) use verify::project_frozen_batches;
 pub use verify::{project_stage_manifest, verify_stage_interference, CapturedStageInputs};
 
 pub(crate) type PrebuiltBusMap = BTreeMap<
