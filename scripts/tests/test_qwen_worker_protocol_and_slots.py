@@ -925,6 +925,29 @@ class QwenWorkerProtocolAndSlotsTests(unittest.TestCase):
         )
         self.assertEqual(ok_peer["token_id"], 7)
 
+        eng._worker_poisoned = False
+        eng.model.fail_next = True
+        requests = [
+            {"op": "consume_token", "kv_slot": "q_healthy", "token_id": 19},
+            {"op": "generate_raw_tokens", "kv_slot": "scratch", "prefix_slot_id": "q_slot",
+             "max_new_tokens": 1, "stop_token_ids": []},
+            {"op": "sample_token", "kv_slot": "q_healthy"},
+            {"op": "runtime_metadata"},
+            {"op": "consume_token", "kv_slot": "unused"},  # malformed request, independent of either fault
+        ]
+        stdout = io.StringIO()
+        with (patch.object(worker_mod, "LiveQwen35Engine", return_value=eng),
+              patch.object(sys, "argv", ["worker"]), patch.object(eng, "close"),
+              patch.object(eng, "ensure_measured_hello", return_value=None),
+              patch.object(sys, "stdin", io.StringIO("\n".join(map(json.dumps, requests)))),
+              patch.object(sys, "stdout", stdout)):
+            self.assertEqual(worker_mod.main(), 0)
+        during, prefix, after, metadata, malformed = map(json.loads, stdout.getvalue().splitlines())
+        for response, slot in [(during, "q_healthy"), (prefix, "q_slot"), (after, "q_healthy")]:
+            self.assertEqual((response["error_kind"], response["kv_slot"]), ("slot_poisoned", slot))
+        self.assertEqual(malformed["error_kind"], "request_error")
+        self.assertTrue(metadata["executable_ready"])
+
         # 3. `prefill(..., reset_kv=True)` recovers `"q_slot"` cleanly; fault on batch 2 of multi-batch prefill
         #    commits batch 1 only and poisons `"q_slot"`, then `reset_session` recovers cleanly:
         rec_pre = worker_mod.handle_worker_request(

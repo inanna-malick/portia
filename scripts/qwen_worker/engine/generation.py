@@ -142,8 +142,7 @@ class _TokenGeneration:
                 if saved_prev_banks is not None and has_banks_attr:
                     slot.session_token_banks.clear()
                     slot.session_token_banks.extend(saved_prev_banks)
-            self._poison_slot(slot, f"_forward_tokens failed: {exc}")
-            raise
+            raise self._poison_slot(slot, "_forward_tokens", exc)
 
     def prefill(
         self,
@@ -191,8 +190,7 @@ class _TokenGeneration:
             slot.poison_reason = None  # type: ignore[attr-defined]
             return forwarded
         except BaseException as exc:
-            self._poison_slot(slot, f"prefill failed: {exc}")
-            raise
+            raise self._poison_slot(slot, "prefill", exc)
 
     def _clear_model_rope_on_reset(self, slot: _KvSlotState) -> None:
         self._write_model_rope_deltas(None)
@@ -363,8 +361,7 @@ class _TokenGeneration:
             elif has_recorded_banks:
                 slot.session_token_banks[-1] = eff_label
         except BaseException as exc:
-            self._poison_slot(slot, f"refresh_slot_last_logits failed: {exc}")
-            raise
+            raise self._poison_slot(slot, "refresh_slot_last_logits", exc)
 
     def sample_token(
         self,
@@ -434,12 +431,18 @@ class _TokenGeneration:
                 masked[t] = logits[t]
             logits = masked
 
+        # A replayed or cloned cursor draws the same token independent of other sessions' draws.
+        generator = None
+        if temperature is not None and float(temperature) > 0.0:
+            seed = int.from_bytes(slot.prefix_digest()[:8], "little")
+            generator = self.torch.Generator(device=logits.device).manual_seed(seed)
         next_tid = _pkg.sample_next_token(
             self._sampling_vocabulary.mask_logits(logits, phase, constrained=matcher is not None or allowed_token_ids is not None),
             empty_error="no finite legal token after Qwen vocabulary constraints",
             temperature=temperature,
             top_p=top_p,
             min_p=min_p,
+            generator=generator,
         )
 
         if matcher is not None:
@@ -465,5 +468,4 @@ class _TokenGeneration:
             slot.phase = _pkg._QWEN_PHASE_IDLE  # type: ignore[attr-defined]
             slot.poison_reason = None  # type: ignore[attr-defined]
         except BaseException as exc:
-            self._poison_slot(slot, f"consume_token failed: {exc}")
-            raise
+            raise self._poison_slot(slot, "consume_token", exc)

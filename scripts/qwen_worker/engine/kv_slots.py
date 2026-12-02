@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from .. import engine as _pkg
+from ..kv_slot import PoisonedKvSlotError
 from . import Any, _KvSlotState, copy, gc
 
 
@@ -27,18 +28,13 @@ class _KvSlotLifecycle:
     def _assert_slot_not_poisoned(self, slot: _KvSlotState, slot_id: str) -> None:
         if getattr(slot, "phase", _pkg._QWEN_PHASE_IDLE) == _pkg._QWEN_PHASE_POISONED:
             reason = getattr(slot, "poison_reason", None) or "failed or cancelled operation"
-            raise RuntimeError(
-                f"kv_slot '{slot_id}' is poisoned after failed/cancelled operation ({reason}); "
-                f"call reset_session or replay from clean snapshot"
-            )
+            raise PoisonedKvSlotError(slot_id, reason)
 
-    def _poison_slot(self, slot: _KvSlotState, reason: str) -> None:
+    def _poison_slot(self, slot: _KvSlotState, operation: str, exc: BaseException) -> BaseException:
         if getattr(slot, "phase", _pkg._QWEN_PHASE_IDLE) != _pkg._QWEN_PHASE_POISONED or not getattr(
             slot, "poison_reason", None
         ):
-            slot.poison_reason = (  # type: ignore[attr-defined]
-                str(reason).strip() if str(reason).strip() else "failed forward pass"
-            )
+            slot.poison_reason = f"{operation} failed: {exc}"
         slot.phase = _pkg._QWEN_PHASE_POISONED  # type: ignore[attr-defined]
         slot.past_key_values = None
         slot.last_logits = None
@@ -48,6 +44,10 @@ class _KvSlotLifecycle:
         if getattr(slot, "utf8_decoder", None) is not None and hasattr(slot.utf8_decoder, "reset"):
             slot.utf8_decoder.reset()
         self._write_model_rope_deltas(None)
+        if isinstance(exc, Exception) and not isinstance(exc, PoisonedKvSlotError):
+            _, slot_id = self._ensure_kv_slot_table()
+            return PoisonedKvSlotError(slot_id, slot.poison_reason)
+        return exc
 
     @staticmethod
     def _record_forwarded_tokens(slot: _KvSlotState, ids: list[int], bank_key: str = "Base") -> None:

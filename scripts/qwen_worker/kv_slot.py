@@ -18,6 +18,15 @@ def _new_utf8_decoder() -> IncrementalUtf8Decoder:
     return IncrementalUtf8Decoder()
 
 
+class PoisonedKvSlotError(RuntimeError):
+    def __init__(self, slot_id: str, reason: str) -> None:
+        self.slot_id = slot_id
+        super().__init__(
+            f"kv_slot '{slot_id}' is poisoned after failed/cancelled operation ({reason}); "
+            "call reset_session or replay from clean snapshot"
+        )
+
+
 @dataclasses.dataclass
 class _KvSlotState:
     """Isolated per-session KV/DeltaNet cache, logits, llguidance automaton, and UTF-8 stream state."""
@@ -61,16 +70,24 @@ class _KvSlotState:
             self._prefix_hash.update(token_pair_wire_bytes(self.session_token_banks[i], self.session_token_ids[i]))
             self._hashed_tokens += 1
 
+    def prefix_digest(self) -> bytes:
+        """Digest the committed cursor, including the refreshable final token/bank pair."""
+        if len(self.session_token_ids) != len(self.session_token_banks):
+            raise ValueError("Qwen token cursor has incomplete effective bank history")
+        if not self.session_token_ids:
+            return hashlib.sha256().digest()
+        self._extend_prefix_hash()
+        digest = self._prefix_hash.copy()
+        digest.update(token_pair_wire_bytes(self.session_token_banks[-1], self.session_token_ids[-1]))
+        return digest.digest()
+
     def resident_prefix_sha256(self, mounted_banks_sha256: str | None, verified_release=None) -> str | None:
         if (self.phase != "idle_committed" or self.past_key_values is None or self.last_logits is None
                 or self.mux_spec_sha256 is not None or self.kv_banks_sha256 != mounted_banks_sha256
                 or not self.session_token_ids or len(self.session_token_ids) != len(self.session_token_banks)
                 or self.last_logits_bank != self.session_token_banks[-1]):
             return None
-        self._extend_prefix_hash()
-        digest = self._prefix_hash.copy()
-        digest.update(token_pair_wire_bytes(self.session_token_banks[-1], self.session_token_ids[-1]))
-        return bind_replay_prefix(digest.hexdigest(), verified_release)
+        return bind_replay_prefix(self.prefix_digest().hex(), verified_release)
 
     def fail_span(self, reason: str) -> RuntimeError:
         self.span_error = reason

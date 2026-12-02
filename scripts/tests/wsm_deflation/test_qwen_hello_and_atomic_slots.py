@@ -113,6 +113,82 @@ def _make_mock_engine(model: torch.nn.Module, model_family: str) -> LiveQwen35En
 
 
 class TestQwenHelloAndAtomicSlots(unittest.TestCase):
+    def test_interleaved_physical_banks_match_serial_grammar_captures_and_replayed_draws(self) -> None:
+        from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+        from transformers import PreTrainedTokenizerFast
+        from tests.wsm_deflation.test_reload_mux_and_rng_parity import (
+            _build_engine, _build_planted_qwen3_model, _planted_slot,
+        )
+
+        alphabet = sorted(pre_tokenizers.ByteLevel.alphabet())
+        backend = Tokenizer(models.BPE({char: i for i, char in enumerate(alphabet)}, []))
+        backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+        backend.decoder = decoders.ByteLevel()
+        tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, eos_token="<eos>")
+        engine = _build_engine(_build_planted_qwen3_model(vocab_size=len(tokenizer)), widen=1)
+        engine.tokenizer = tokenizer
+        engine.cartridges["ModePayload:Read"] = {"0": [_planted_slot(64, out_coord=4, down_scale=8.0)]}
+        hello = handle_worker_request(engine, {"op": "hello"})
+        self.assertIn("isolated_kv_slots", hello["provenance"]["measured_hello"]["capabilities"])
+
+        # The first bank's planted head selects row 9. The second bank's real SwiGLU edit
+        # changes the logits to row 12 and the pre-MLP activation at the following layer.
+        lanes = [("Base", "éx", 9), ("ModePayload:Read", "ÿy", 12)]
+        def conversation(slot, bank, payload, expected_top):
+            def call(op, **args):
+                return handle_worker_request(engine, {"op": op, "kv_slot": slot, "bank": bank, **args})
+
+            opened = call("prefill", text="P", reset_kv=True, capture_layers=[1], capture_residual=True)
+            self.assertEqual(opened["top_token_ids"][0], expected_top)
+            yield opened
+            grammar = {"LarkGrammar": f"start: {json.dumps(payload, ensure_ascii=False)}"}
+            pieces = []
+            for tid in tokenizer.encode(payload, add_special_tokens=False):
+                sampled = call("sample_token", phase="PayloadBody", grammar_spec=grammar)
+                self.assertEqual(sampled["token_id"], tid)
+                pieces.append(sampled["token_piece"])
+                yield sampled
+                yield call("consume_token", token_id=tid, capture_layers=[1], capture_residual=True)
+                grammar = None
+            self.assertEqual(pieces[0], "")
+            self.assertEqual("".join(pieces), payload)
+
+        serial = [list(conversation("default", *spec)) for spec in lanes]
+        self.assertNotEqual(serial[0][0]["captured_layers"], serial[1][0]["captured_layers"])
+        shared = [conversation(f"tree.{i}", *spec) for i, spec in enumerate(lanes)]
+        for i, replies in enumerate(zip(*shared, strict=True)):
+            self.assertEqual(list(replies), [run[i] for run in serial])
+
+        args = {"bank": "ModePayload:Read", "phase": "PlanBody", "temperature": 1,
+                "allowed_token_ids": list(range(24, 40))}
+        def draw(slot):
+            reply = handle_worker_request(engine, {"op": "sample_token", "kv_slot": slot, **args})
+            handle_worker_request(engine, {"op": "consume_token", "kv_slot": slot, "bank": args["bank"],
+                                           "token_id": reply["token_id"]})
+            return reply["token_id"]
+
+        # Fork the Base tip and independently replay it. Switching to the new bank on
+        # the first sample refreshes the mutable last BPE on all three cursors.
+        self.assertTrue(engine.clone_kv_slot("tree.0", "fork"))
+        prefix = list(engine._kv_slots["tree.0"].session_token_ids)
+        handle_worker_request(engine, {"op": "prefill", "kv_slot": "replay", "bank": "Base",
+                                       "reset_kv": True, "token_batches": [prefix]})
+        process_rng = torch.get_rng_state()
+        expected = [draw("tree.0") for _ in range(6)]
+        for token in expected:
+            draw("tree.1")
+            self.assertEqual(draw("replay"), token)
+            self.assertEqual(draw("fork"), token)
+        self.assertTrue(torch.equal(torch.get_rng_state(), process_rng))
+
+        # A dropped then rebuilt slot and a reset then rebuilt slot recover the same stream.
+        self.assertTrue(engine.drop_kv_slot("replay"))
+        for slot in ("replay", "fork"):
+            handle_worker_request(engine, {"op": "reset_session", "kv_slot": slot})
+            handle_worker_request(engine, {"op": "prefill", "kv_slot": slot, "bank": "Base",
+                                           "token_batches": [[t] for t in prefix]})
+            self.assertEqual([draw(slot) for _ in expected], expected)
+
     def test_shard_hash_parity_and_framed_tokenizer_sha256(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             ckpt = Path(td)
