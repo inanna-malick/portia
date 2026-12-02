@@ -1795,6 +1795,8 @@ fn wide_post_from_qualifiers_follow_the_join_prefix() {
         ("SELECT rel0.val0 FROM rel0 WHERE EXISTS (SELECT 1 FROM rel1 WHERE rel1.val1=rel2.val2);", false),
         ("SELECT rel0.val0 FROM rel0 WHERE EXISTS (SELECT 1 FROM rel1 JOIN rel2 ON rel0.val0=rel2.val2 WHERE rel1.val1=rel0.val0);", true),
         ("SELECT rel0.val0 FROM rel0 WHERE EXISTS (SELECT 1 FROM rel1 JOIN rel2 ON rel3.val3=rel2.val2);", false),
+        ("SELECT rel0.val0 FROM rel0 JOIN rel2 ON rel0.val0=rel2.val2 WHERE EXISTS (SELECT 1 FROM rel1 JOIN rel0 ON rel0.val0=rel1.val1 WHERE rel2.val2=rel1.val1);", true),
+        ("SELECT rel0.val0 FROM rel0 WHERE EXISTS (SELECT 1 FROM rel1 JOIN rel1 ON rel1.val1=rel0.val0);", false),
     ] {
         assert_eq!(crate::bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(), accepted, "{sql}");
         let verdict = verifier.verify_string_greedy(sql).unwrap();
@@ -1865,11 +1867,12 @@ fn wide_post_from_uses_the_final_native_bit_and_retains_the_65_table_fallback() 
         let last = count - 1;
         let present = format!("SELECT t00.v00 FROM t00 JOIN t{last:02} ON t00.v00=t{last:02}.v{last:02} ORDER BY t{last:02}.v{last:02};");
         let absent = format!("SELECT t00.v00 FROM t00 JOIN t01 ON t00.v00=t01.v01 WHERE t{last:02}.v{last:02}=1;");
+        let nested = format!("SELECT t{last:02}.v{last:02} FROM t{last:02} WHERE EXISTS (SELECT t01.v01,t00.v00 FROM t00 JOIN t01 ON t00.v00=t01.v01 WHERE t{last:02}.v{last:02}=t00.v00);");
         let grammar = specialize_portable_lark_for_schemas_with_tier(
             &schemas, "start: select_stmt \";\"", Mode::Read, SqlDialectKind::Sqlite, &[], None, ReadGrammarTier::StrictContextFree,
         );
         let verifier = build_sql_verifier(grammar);
-        for (sql, binds, accepted) in [(present, true, true), (absent, false, count == 65)] {
+        for (sql, binds, accepted) in [(present, true, true), (nested, true, true), (absent, false, count == 65)] {
             assert_eq!(crate::bind_sql_for_dialect(&sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(), binds);
             let verdict = verifier.verify_string_greedy(&sql).unwrap();
             assert_eq!(verdict.is_accepted(), accepted, "{sql}: {verdict:?}");
