@@ -48,6 +48,11 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
             ),
         )
         .map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))?;
+        if let Some(brakes) = &self.inkling_brakes {
+            hash.update(b"portia.inkling.brakes.v1");
+            serde_json::to_writer(&mut hash, brakes)
+                .map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))?;
+        }
         Ok(format!("{:x}", hash.finalize()))
     }
 

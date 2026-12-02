@@ -7,10 +7,10 @@ use super::{
     InklingCompilerError, INKLING_GATE_SOFTCAP, INKLING_ROUTED_SCALING_FACTOR,
     INKLING_TOP_K_EXPERTS, INKLING_UP_SOFTCAP,
 };
-use portia_numerics::{dot_f64, normalize_unit_vec, StateMatrix};
 use faer::linalg::matmul::matmul;
 use faer::{Accum, Mat, Par};
 use portia_core::{CartridgeBank, LayerIndex, VisitIndex};
+use portia_numerics::{dot_f64, normalize_unit_vec, StateMatrix};
 use serde::{Deserialize, Serialize};
 
 pub use portia_arch::inkling::DeadlockedRouterBiasError;
@@ -360,7 +360,7 @@ mod conformal;
 pub use conformal::{
     evaluate_conformal_diode_repo_cv, evaluate_conformal_diode_repo_cv_with_midpoints,
     shannon_entropy_weighted_kl_from_logits, shannon_entropy_weighted_kl_from_probs,
-    verify_disjoint_repo_groups, ConformalRepoCvReport, EntropyWeightedKlReport,
-    SplitConformalThreshold, DEFAULT_CONFORMAL_ALPHA, DEFAULT_HIPPOCRATIC_KL_H_BUDGET_NATS,
-    MAX_GATE1_CONFORMAL_ALPHA,
+    verify_disjoint_repo_groups, ConformalGuardAudit, ConformalRepoCvReport,
+    EntropyWeightedKlReport, SplitConformalThreshold, DEFAULT_CONFORMAL_ALPHA,
+    DEFAULT_HIPPOCRATIC_KL_H_BUDGET_NATS, MAX_GATE1_CONFORMAL_ALPHA,
 };

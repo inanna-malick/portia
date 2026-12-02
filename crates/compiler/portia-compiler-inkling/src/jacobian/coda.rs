@@ -132,7 +132,7 @@ impl Default for CodaReadoutOptions {
         Self {
             target_logit_delta: 4.5,
             logit_softcap: INKLING_LOGIT_SOFTCAP,
-            outlier_coords: EMPIRICAL_OUTLIER_COORDS.to_vec(),
+            outlier_coords: Vec::new(),
             precompensate_sconv: true,
             eps: INKLING_RMS_EPS,
         }
@@ -242,6 +242,7 @@ pub fn compute_coda_l23_readout_target(
         .copied()
         .filter(|&c| c < d)
         .collect();
+    outlier_set.extend(crate::empirical_outlier_coords_for_dim(d));
     if options.precompensate_sconv {
         for c in sconv.near_singular_coords(MIN_STATIC_SCONV_CURSOR_GAIN) {
             outlier_set.insert(c);

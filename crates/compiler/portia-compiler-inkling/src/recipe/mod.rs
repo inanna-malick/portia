@@ -1,5 +1,5 @@
 //! Inkling's two-tier `Exo` cartridge recipe builder (`inkling::recipe`):
-//! 1. **`OrientTrunk` stays laminar `W_0`** (`0` `OrientTrunk` MLP slots!) powered by the `16+1`
+//! 1. **`OrientTrunk` stays laminar `W_0`** (`0` `OrientTrunk` MLP slots!) powered by the `13+2`
 //!    untied `vocab_patches` + `\nNext: <op>` thinking anchor.
 //! 2. **`layers.23` (`LayerIndex(23)`) `ExoPayload(ch)` slots** (`ExoPayload:fold`, `ExoPayload:commit`,
 //!    `ExoPayload:fork`, `ExoPayload:rewind`, or caller-supplied `ExoChannel` starter-token contrasts)
@@ -33,11 +33,10 @@ use super::vocab_isa::{
 };
 use super::{
     empirical_outlier_coords_for_dim, InklingCheckpointExportPlan, InklingCompilerError,
-    InklingWidenedExpertSlot, InklingWidenedExpertSpec, EMPIRICAL_OUTLIER_COORDS,
-    INKLING_HIDDEN_SIZE, INKLING_MOE_INTERMEDIATE_SIZE, INKLING_RMS_EPS,
+    InklingWidenedExpertSlot, InklingWidenedExpertSpec, INKLING_HIDDEN_SIZE,
+    INKLING_MOE_INTERMEDIATE_SIZE, INKLING_RMS_EPS,
 };
 use portia_arch::model_identity::INKLING_2_MINI_MODEL_ID;
-use portia_numerics::{dot_f64, l2_norm, StateMatrix};
 use portia_arch::wire::{
     ManifestCoordKey, SiteMap, WireCartridgeHeader, WireCartridgeManifest,
     WireSiteCartridgeManifestJson, WireSlotEntryJson, WireSoftcapSpec, WireVocabChannelPatchJson,
@@ -53,6 +52,7 @@ use portia_core::{
     AnchorId, AnchorParent, CartridgeBank, ExoRoleStance, LayerIndex, LoopSiteCoord,
     RecurrentLoopTopology, TokenId, TokenOffset, WireBankKey,
 };
+use portia_numerics::{dot_f64, l2_norm, StateMatrix};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -101,98 +101,49 @@ fn bundle_to_wire_slot_entry(
     }
 }
 
-/// Lower a validated `Inkling-2-Mini` [`WireCartridgeManifest<K>`] (`WireCartridgeManifestJson` or
-/// `WireSiteCartridgeManifestJson`) into an [`InklingCheckpointExportPlan`] (`128 -> 128 + K` routed experts
-/// + untied `vocab_patches`) when all routed entries are already pre-conv calibrated (`post_conv_calibrated == false`).
+/// Geometry available when converting post-convolution sidecars to static MoE weights.
+#[derive(Clone, Copy, Default)]
+pub enum InklingExportGeometry<'a> {
+    #[default]
+    Precalibrated,
+    Skeleton(&'a HydratedInklingSkeleton),
+    Checkpoint {
+        shortconv: &'a BTreeMap<usize, ShortConvWeights>,
+        reader_queries: &'a BTreeMap<usize, StateMatrix>,
+    },
+}
+
+/// Permanent slots and vocabulary patches are always exported. An empty selection
+/// of dynamic banks therefore exports only the permanent portion of a cartridge.
+#[derive(Clone, Copy, Default)]
+pub enum ExportBankSelection<'a> {
+    #[default]
+    All,
+    Selected(&'a BTreeSet<WireBankKey>),
+}
+
+#[derive(Default)]
+pub struct InklingExportOptions<'a> {
+    pub geometry: InklingExportGeometry<'a>,
+    pub banks: ExportBankSelection<'a>,
+    pub pad_to_multiple: Option<usize>,
+}
+
+/// Lower a validated manifest to static routed experts and vocabulary rows.
+/// A post-convolution write requires cursor gains from the measured checkpoint.
+/// Static experts execute on every visit and require uniform pass scaling.
 pub fn build_inkling_export_plan<K: ManifestCoordKey>(
     manifest: &WireCartridgeManifest<K>,
-    pad_to_multiple: Option<usize>,
-) -> Result<InklingCheckpointExportPlan, InklingCompilerError> {
-    build_inkling_export_plan_with_shortconv(
-        manifest,
-        None,
-        None,
-        &EMPIRICAL_OUTLIER_COORDS,
-        pad_to_multiple,
-    )
-}
-
-/// Lower a validated `Inkling-2-Mini` [`WireCartridgeManifest<K>`] (`WireCartridgeManifestJson` or
-/// `WireSiteCartridgeManifestJson`) into an [`InklingCheckpointExportPlan`] using a [`HydratedInklingSkeleton`]
-/// for `ShortConv` cursor precompensation and causal `BlockAttnRes` reader nullspace protection.
-pub fn build_inkling_export_plan_from_skeleton<K: ManifestCoordKey>(
-    manifest: &WireCartridgeManifest<K>,
-    skeleton: &HydratedInklingSkeleton,
-    include_banks: Option<&[String]>,
-    static_only: bool,
-    pad_to_multiple: Option<usize>,
-) -> Result<InklingCheckpointExportPlan, InklingCompilerError> {
-    let mut protected_by_layer = BTreeMap::new();
-    let total_layers = skeleton.topology.total_physical_layers();
-    for l in 0..total_layers {
-        let site = LoopSiteCoord::from_layer(LayerIndex::new(l));
-        if skeleton.topology.site_to_step(site).is_some() {
-            if let Some(pq) =
-                collect_causal_downstream_queries(&skeleton.reader_query_bank, site, false)?
-            {
-                protected_by_layer.insert(l, pq);
-            }
-        }
-    }
-    let outliers = empirical_outlier_coords_for_dim(skeleton.config.hidden_size);
-    build_inkling_export_plan_filtered_internal(
-        manifest,
-        Some(&skeleton.post_mlp_sconv),
-        (!protected_by_layer.is_empty()).then_some(&protected_by_layer),
-        outliers,
-        pad_to_multiple,
-        include_banks,
-        static_only,
-        Some(skeleton.config.hidden_size),
-    )
-}
-
-/// Lower a validated `Inkling-2-Mini` [`WireCartridgeManifest<K>`] (`WireCartridgeManifestJson` or
-/// `WireSiteCartridgeManifestJson`) into an [`InklingCheckpointExportPlan`]:
-/// - Pre-conv entries (`post_conv_calibrated == false`) already carry `/ g_i`-precompensated `w_down`.
-/// - Post-conv entries (`post_conv_calibrated == true`, storing $\Delta h \in \ker(Q_{\text{causal}})$ directly)
-///   guard/zero coordinates with `|g_i| < 1e-3` **before** nullspace projection against `protected_queries_by_layer`
-///   and divide remaining coordinates by `g_i = (1 + w_conv[:, 3]) / sqrt(5)`, emitting `post_conv_calibrated: false`
-///   static `.safetensors` MoE slots with `0` singular-tap blowup.
-/// - Supports vocab-only (`widened_slots == 0`) manifests when `vocab_patches` is non-empty.
-/// - Rejects recurrent visit-specific sites (`"17@2"`) and non-uniform `pass_scale != [1, 1, 1]`
-///   (including looped layers `L6..19`), directing multi-pass slots to runtime sidecar mode.
-pub fn build_inkling_export_plan_with_shortconv<K: ManifestCoordKey>(
-    manifest: &WireCartridgeManifest<K>,
-    sconv_by_layer: Option<&BTreeMap<usize, ShortConvWeights>>,
-    protected_queries_by_layer: Option<&BTreeMap<usize, StateMatrix>>,
-    outlier_coords: &[usize],
-    pad_to_multiple: Option<usize>,
-) -> Result<InklingCheckpointExportPlan, InklingCompilerError> {
-    build_inkling_export_plan_filtered_internal(
-        manifest,
-        sconv_by_layer,
-        protected_queries_by_layer,
-        outlier_coords,
-        pad_to_multiple,
-        None,
-        false,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn build_inkling_export_plan_filtered_internal<K: ManifestCoordKey>(
-    manifest: &WireCartridgeManifest<K>,
-    sconv_by_layer: Option<&BTreeMap<usize, ShortConvWeights>>,
-    protected_queries_by_layer: Option<&BTreeMap<usize, StateMatrix>>,
-    outlier_coords: &[usize],
-    pad_to_multiple: Option<usize>,
-    include_banks: Option<&[String]>,
-    static_only: bool,
-    fallback_hidden_size: Option<usize>,
+    options: InklingExportOptions<'_>,
 ) -> Result<InklingCheckpointExportPlan, InklingCompilerError> {
     manifest.verify_schema_integrity()?;
+    if manifest.inkling_brakes.is_some() {
+        return Err(InklingCompilerError::InvalidSpec {
+            context: "build_inkling_export_plan::inkling_brakes",
+            reason: "native brakes require the runtime sidecar or a separate patch-alcoves export"
+                .to_string(),
+        });
+    }
     let model_id = manifest
         .model_family()?
         .unwrap_or(INKLING_2_MINI_MODEL_ID)
@@ -211,45 +162,67 @@ pub fn build_inkling_export_plan_filtered_internal<K: ManifestCoordKey>(
                 .next()
                 .map(|e| e.w_down.len())
         })
-        .or(fallback_hidden_size)
         .ok_or(InklingCompilerError::EmptyInput {
             context: "build_inkling_export_plan::hidden_size",
         })?;
 
-    let mut selected_bank_keys: Option<BTreeSet<WireBankKey>> = None;
-    if let Some(raw_banks) = include_banks {
-        let mut set = BTreeSet::new();
-        for raw_b in raw_banks {
-            let parsed = CartridgeBank::from_wire_key(raw_b)
-                .map(WireBankKey)
-                .ok_or_else(|| InklingCompilerError::InvalidSpec {
-                    context: "build_inkling_export_plan::include_banks",
-                    reason: format!("invalid --include-bank wire key {raw_b:?}"),
-                })?;
-            if !manifest.banks.contains_key(&parsed) {
-                return Err(InklingCompilerError::InvalidSpec {
-                    context: "build_inkling_export_plan::include_banks",
-                    reason: format!("requested --include-bank {raw_b:?} not found in manifest"),
+    let mut skeleton_queries = BTreeMap::new();
+    let measured_geometry = match options.geometry {
+        InklingExportGeometry::Precalibrated => None,
+        InklingExportGeometry::Checkpoint {
+            shortconv,
+            reader_queries,
+        } => Some((shortconv, reader_queries)),
+        InklingExportGeometry::Skeleton(skeleton) => {
+            if skeleton.config.hidden_size != hidden_size {
+                return Err(InklingCompilerError::DimensionMismatch {
+                    context: "build_inkling_export_plan::skeleton",
+                    expected: hidden_size,
+                    actual: skeleton.config.hidden_size,
                 });
             }
-            set.insert(parsed);
+            for layer in 0..skeleton.topology.total_physical_layers() {
+                let site = LoopSiteCoord::from_layer(LayerIndex::new(layer));
+                if skeleton.topology.site_to_step(site).is_some() {
+                    if let Some(queries) =
+                        collect_causal_downstream_queries(&skeleton.reader_query_bank, site, false)?
+                    {
+                        skeleton_queries.insert(layer, queries);
+                    }
+                }
+            }
+            Some((&skeleton.post_mlp_sconv, &skeleton_queries))
         }
-        selected_bank_keys = Some(set);
-    }
-
+    };
+    let outlier_coords = empirical_outlier_coords_for_dim(hidden_size);
     let mut selected_groups: Vec<(String, K, &Vec<WireSlotEntryJson>)> = Vec::new();
     for (&coord, entries) in &manifest.permanent_static {
         selected_groups.push(("UnifiedStatic".to_string(), coord, entries));
     }
-    if !static_only {
-        for (bk, cmap) in &manifest.banks {
-            if let Some(ref allow) = selected_bank_keys {
-                if !allow.contains(bk) {
-                    continue;
+    match options.banks {
+        ExportBankSelection::All => {
+            for (bank, sites) in &manifest.banks {
+                for (&site, entries) in sites {
+                    selected_groups.push((bank.as_str().to_owned(), site, entries));
                 }
             }
-            for (&coord, entries) in cmap {
-                selected_groups.push((bk.as_str().to_string(), coord, entries));
+        }
+        ExportBankSelection::Selected(banks) => {
+            for bank in banks {
+                let sites =
+                    manifest
+                        .banks
+                        .get(bank)
+                        .ok_or_else(|| InklingCompilerError::InvalidSpec {
+                            context: "build_inkling_export_plan::include_banks",
+                            reason: format!(
+                                "requested --include-bank {} not found in manifest",
+                                bank.as_str()
+                            ),
+                        })?;
+                for (&site, entries) in sites {
+                    selected_groups.push((bank.as_str().to_owned(), site, entries));
+                }
             }
         }
     }
@@ -267,11 +240,10 @@ pub fn build_inkling_export_plan_filtered_internal<K: ManifestCoordKey>(
         let layer_idx = layer_typed.get();
 
         for entry in entries {
-            let uniform_pass_scale = entry
-                .pass_scale
-                .iter()
-                .all(|&ps| (ps - 1.0).abs() <= 1e-6);
-            if !uniform_pass_scale || ((6..=19).contains(&layer_idx) && entry.pass_scale != DEFAULT_PASS_SCALE) {
+            let uniform_pass_scale = entry.pass_scale.iter().all(|&ps| (ps - 1.0).abs() <= 1e-6);
+            if !uniform_pass_scale
+                || ((6..=19).contains(&layer_idx) && entry.pass_scale != DEFAULT_PASS_SCALE)
+            {
                 return Err(InklingCompilerError::InvalidSpec {
                     context: "build_inkling_export_plan::pass_scale",
                     reason: format!(
@@ -287,8 +259,8 @@ pub fn build_inkling_export_plan_filtered_internal<K: ManifestCoordKey>(
             for s in 0..entry.slot_span() {
                 let abs_slot = entry.slot_lo + s;
                 let w_down_col: Vec<f32> = if entry.post_conv_calibrated {
-                    let sconv = sconv_by_layer
-                        .and_then(|m| m.get(&layer_idx))
+                    let sconv = measured_geometry
+                        .and_then(|(layers, _)| layers.get(&layer_idx))
                         .ok_or_else(|| InklingCompilerError::InvalidSpec {
                             context: "build_inkling_export_plan",
                             reason: format!(
@@ -302,8 +274,9 @@ pub fn build_inkling_export_plan_filtered_internal<K: ManifestCoordKey>(
                             actual: sconv.w_conv0.len(),
                         });
                     }
-                    let delta_post: Vec<f64> =
-                        (0..hidden_size).map(|r| f64::from(entry.w_down[r][s])).collect();
+                    let delta_post: Vec<f64> = (0..hidden_size)
+                        .map(|r| f64::from(entry.w_down[r][s]))
+                        .collect();
                     let mut guarded: Vec<usize> = outlier_coords
                         .iter()
                         .copied()
@@ -314,13 +287,11 @@ pub fn build_inkling_export_plan_filtered_internal<K: ManifestCoordKey>(
                             guarded.push(c);
                         }
                     }
-                    let q_rows: Vec<Vec<f64>> = protected_queries_by_layer
-                        .and_then(|pm| pm.get(&layer_idx))
+                    let q_rows: Vec<Vec<f64>> = measured_geometry
+                        .and_then(|(_, queries)| queries.get(&layer_idx))
                         .map(|pq| (0..pq.nrows()).map(|r| pq.row(r).to_vec()).collect())
                         .unwrap_or_default();
-                    let needs_reproj = guarded.iter().any(|&c| delta_post[c].abs() > 0.0);
-                    let delta_guarded = if needs_reproj && (!q_rows.is_empty() || !guarded.is_empty())
-                    {
+                    let delta_guarded = if !q_rows.is_empty() || !guarded.is_empty() {
                         project_orthogonal_two_pass(&delta_post, &q_rows, &guarded, 1e-12)?
                     } else {
                         delta_post
@@ -369,7 +340,7 @@ pub fn build_inkling_export_plan_filtered_internal<K: ManifestCoordKey>(
         moe_intermediate_size: manifest.base_intermediate_size,
         appended_experts,
         vocab_patches: manifest.vocab_patches.clone(),
-        pad_to_multiple,
+        pad_to_multiple: options.pad_to_multiple,
         dead_pad_router_bias: -1.0,
     })
 }
@@ -496,6 +467,10 @@ impl FullStackSiteDisposition {
     }
 }
 
+mod margin;
+pub mod stage_native;
+pub use margin::{fit_margin_deficit_slot, MarginDeficitFit, MarginDeficitSolution};
+
 mod full_stack;
 pub use full_stack::{
     compile_inkling_full_stack_exo_manifest, distill_counterfactual_siblings_at_k_div,
@@ -525,6 +500,6 @@ pub use compile::compile_inkling_from_d1_bundle;
 
 mod alcoves;
 pub use alcoves::{
-    compile_certified_quiet_alcoves_from_d1_bundle, compile_quiet_alcoves_from_d1_bundle,
-    CompiledD1AlcoveBundleOutput,
+    compile_quiet_alcoves_from_d1_bundle, CompiledD1AlcoveBundleOutput, D1AlcoveOptions,
+    D1AlcoveReadout, D1AlcoveSelection,
 };

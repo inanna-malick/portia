@@ -197,31 +197,46 @@ impl<'a> StageTraversal<'a> {
         let by_index: BTreeMap<_, _> = self.stages.iter().map(|s| (s.stage_index, s)).collect();
         let mut fitted = BTreeMap::new();
         let mut references = BTreeMap::new();
-        for (batch_index, batch) in self.batches.iter().enumerate() {
-            let first = batch
-                .first()
-                .and_then(|i| by_index.get(i))
-                .ok_or_else(|| invalid("unknown or empty stage batch"))?;
-            let predecessors = &first.predecessor_groups;
+        use portia_arch::wire::stage_replay::{CausalFitSchedule, PhysicalStageBatch};
+        let batches = self
+            .batches
+            .iter()
+            .map(|batch| {
+                let first = batch
+                    .first()
+                    .and_then(|i| by_index.get(i))
+                    .ok_or_else(|| invalid("unknown or empty stage batch"))?;
+                let mut receivers = BTreeSet::new();
+                for member in batch {
+                    let stage = by_index
+                        .get(member)
+                        .ok_or_else(|| invalid("unknown physical receiver stage"))?;
+                    if stage.predecessor_groups != first.predecessor_groups
+                        || !receivers.is_disjoint(&stage.receiver_groups)
+                    {
+                        return Err(invalid(
+                            "atomic fit overlaps groups or has different predecessors",
+                        ));
+                    }
+                    receivers.extend(&stage.receiver_groups);
+                }
+                Ok(PhysicalStageBatch {
+                    stages: batch,
+                    predecessors: first.predecessor_groups.clone(),
+                    receivers,
+                })
+            })
+            .collect::<Result<Vec<_>, V2CompilerError>>()?;
+        CausalFitSchedule::new(batches)?.execute(|batch_index, batch, predecessors, groups| {
             let precursor = self.project(&fitted, predecessors)?;
             let digest = precursor
                 .as_ref()
                 .map(WireCartridgeManifestJson::physical_executable_sha256)
                 .transpose()?;
-            let mut groups = BTreeSet::new();
             for i in batch {
                 let stage = by_index
                     .get(i)
                     .ok_or_else(|| invalid("unknown physical receiver stage"))?;
-                if &stage.predecessor_groups != predecessors
-                    || !groups.is_disjoint(&stage.receiver_groups)
-                    || references.contains_key(i)
-                {
-                    return Err(invalid(
-                        "repeated receiver or different predecessor in an atomic fit",
-                    )
-                    .into());
-                }
                 if let Some(profile) = self.placement {
                     for &group in &stage.receiver_groups {
                         for &wire in &self.allocation.coalesced_groups[group].member_wire_indices {
@@ -254,9 +269,8 @@ impl<'a> StageTraversal<'a> {
                     ),
                 );
                 driver.retain(stage, request.pass, observed)?;
-                groups.extend(&stage.receiver_groups);
             }
-            let output = driver.fit(batch, &groups, precursor.as_ref())?;
+            let output = driver.fit(batch, groups, precursor.as_ref())?;
             if (output.base_intermediate_size, output.widened_slots)
                 != (
                     self.initial.base_intermediate_size,
@@ -265,7 +279,7 @@ impl<'a> StageTraversal<'a> {
             {
                 return Err(invalid("stage fit changed the allocated physical width").into());
             }
-            let exact = project_stage_manifest(&output, self.allocation, &groups)?
+            let exact = project_stage_manifest(&output, self.allocation, groups)?
                 .ok_or_else(|| invalid("empty physical batch"))?;
             if exact.physical_executable_sha256()? != output.physical_executable_sha256()? {
                 return Err(invalid(
@@ -274,12 +288,16 @@ impl<'a> StageTraversal<'a> {
                 .into());
             }
             let batch_manifest = Arc::new(output);
-            for group in groups {
-                if fitted.insert(group, (batch_index, Arc::clone(&batch_manifest))).is_some() {
+            for &group in groups {
+                if fitted
+                    .insert(group, (batch_index, Arc::clone(&batch_manifest)))
+                    .is_some()
+                {
                     return Err(invalid("a group was fitted twice").into());
                 }
             }
-        }
+            Ok::<_, D::Error>(())
+        })?;
         let candidate = self
             .project(&fitted, &self.retained)?
             .ok_or_else(|| invalid("empty staged executable"))?;

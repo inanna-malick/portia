@@ -25,10 +25,10 @@ pub use receipt::{
     QwenExportPlacement, PORTIA_EXPORT_RECEIPT_SCHEMA_V1,
 };
 
-use crate::inkling::recipe::build_inkling_export_plan_filtered_internal;
 use crate::inkling::{
-    build_inkling_export_plan_from_skeleton, canonical_exo_isa_tokenizer_rewrite_specs,
-    empirical_outlier_coords_for_dim, extract_inkling_skeleton, HydratedInklingSkeleton,
+    build_inkling_export_plan, canonical_exo_isa_tokenizer_rewrite_specs,
+    extract_inkling_skeleton, ExportBankSelection, HydratedInklingSkeleton,
+    InklingExportGeometry, InklingExportOptions,
     ShortConvWeights, SCONV_KERNEL_SIZE,
 };
 use crate::model_identity::{

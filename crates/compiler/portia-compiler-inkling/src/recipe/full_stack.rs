@@ -476,10 +476,7 @@ pub fn compile_inkling_full_stack_exo_manifest(
         let mut guarded_w_down = ob.readout_w_down.clone();
         let outlier_coords = match ob.dynamic_outlier_k {
             Some(k) => merge_outlier_coords_with_empirical(&ob.x_pos, k.clamp(1, d))?,
-            None => EMPIRICAL_OUTLIER_COORDS
-                .into_iter()
-                .filter(|&c| c < d)
-                .collect(),
+            None => crate::empirical_outlier_coords_for_dim(d).to_vec(),
         };
         for c in outlier_coords {
             guarded_w_down[c] = 0.0;
@@ -587,6 +584,7 @@ pub fn compile_inkling_full_stack_exo_manifest(
         provenance_record: None,
         pin_intents: Vec::new(),
         native_slot_replacements: Vec::new(),
+        inkling_brakes: None,
         compilation: None,
         placement_study: None,
         placement_profile: None,

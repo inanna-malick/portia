@@ -2,7 +2,7 @@
 //! 4-tap `post_mlp_convolution` (`ShortConv`), and `Coda` `layers.23` readout calculus in `fp64`.
 
 use super::{
-    InklingCompilerError, EMPIRICAL_OUTLIER_COORDS, INKLING_GATE_SOFTCAP, INKLING_LOGIT_SOFTCAP,
+    InklingCompilerError, INKLING_GATE_SOFTCAP, INKLING_LOGIT_SOFTCAP,
     INKLING_RMS_EPS, INKLING_UP_SOFTCAP, SCONV_KERNEL_SIZE,
 };
 use faer::Mat;

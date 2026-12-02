@@ -78,10 +78,7 @@ pub fn compile_upstream_quiet_alcoves(
                 let d = rm.readout_w_down.len();
                 let mut guarded = match rm.dynamic_outlier_k {
                     Some(k) => merge_outlier_coords_with_empirical(&rm.x_pos, k.clamp(1, d))?,
-                    None => EMPIRICAL_OUTLIER_COORDS
-                        .into_iter()
-                        .filter(|&c| c < d)
-                        .collect(),
+                    None => crate::empirical_outlier_coords_for_dim(d).to_vec(),
                 };
                 for c in sconv.near_singular_coords(MIN_STATIC_SCONV_CURSOR_GAIN) {
                     if !guarded.contains(&c) {

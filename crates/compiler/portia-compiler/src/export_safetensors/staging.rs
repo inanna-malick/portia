@@ -255,6 +255,7 @@ pub(super) fn export_inkling_3d_cartridge(
     }
 
     let mut emitted_banks = Vec::new();
+    let mut selected_banks = std::collections::BTreeSet::new();
     if cart.permanent_static.values().any(|v| !v.is_empty()) {
         emitted_banks.push("permanent_static".to_string());
     }
@@ -270,7 +271,7 @@ pub(super) fn export_inkling_3d_cartridge(
                 bail!("requested --include-bank {raw_bank:?} contains zero slot entries");
             }
             let canonical = bank.0.wire_key().to_string();
-            if !emitted_banks.contains(&canonical) {
+            if selected_banks.insert(bank) {
                 emitted_banks.push(canonical);
             }
         }
@@ -279,76 +280,40 @@ pub(super) fn export_inkling_3d_cartridge(
         emitted_banks.push("vocab_patches".to_string());
     }
 
-    let include_filter = (!include_banks.is_empty()).then_some(include_banks);
     let any_post_conv = cart
         .permanent_static
         .values()
         .flatten()
-        .chain(
-            cart.banks
-                .iter()
-                .filter(|(bk, _)| {
-                    !options.static_only
-                        && include_filter
-                            .is_none_or(|ibs| ibs.iter().any(|b| b == bk.0.wire_key()))
-                })
-                .flat_map(|(_, sm)| sm.values().flatten()),
-        )
-        .any(|e| e.post_conv_calibrated);
-
-    let export_plan = if let Some(ref skel_path) = options.skeleton_safetensors {
-        let skel = HydratedInklingSkeleton::from_safetensors_path(skel_path)
-            .with_context(|| format!("failed hydrating skeleton {}", skel_path.display()))?;
-        build_inkling_export_plan_from_skeleton(
-            cart,
-            &skel,
-            include_filter,
-            options.static_only,
-            options.pad_experts_to_multiple,
-        )
-        .context("build_inkling_export_plan_from_skeleton failed")?
+        .chain(selected_banks.iter().flat_map(|bank| cart.banks[bank].values().flatten()))
+        .any(|entry| entry.post_conv_calibrated);
+    let skeleton = if let Some(path) = &options.skeleton_safetensors {
+        Some(HydratedInklingSkeleton::from_safetensors_path(path)
+            .with_context(|| format!("failed hydrating skeleton {}", path.display()))?)
     } else if any_post_conv {
-        let tmp_skel = ScopedTempFile::new("auto_skeleton");
-        let full_skel_opt = extract_inkling_skeleton(checkpoint_dir, tmp_skel.path())
+        let tmp = ScopedTempFile::new("auto_skeleton");
+        extract_inkling_skeleton(checkpoint_dir, tmp.path())
             .ok()
-            .and_then(|_| HydratedInklingSkeleton::from_safetensors_path(tmp_skel.path()).ok());
-        if let Some(skel) = full_skel_opt {
-            build_inkling_export_plan_from_skeleton(
-                cart,
-                &skel,
-                include_filter,
-                options.static_only,
-                options.pad_experts_to_multiple,
-            )
-            .context("build_inkling_export_plan_from_skeleton failed")?
-        } else {
-            let (sconv_map, prot_map) =
-                load_partial_checkpoint_sconv_and_queries(checkpoint_dir, hf.hidden_size)?;
-            build_inkling_export_plan_filtered_internal(
-                cart,
-                (!sconv_map.is_empty()).then_some(&sconv_map),
-                (!prot_map.is_empty()).then_some(&prot_map),
-                empirical_outlier_coords_for_dim(hf.hidden_size),
-                options.pad_experts_to_multiple,
-                include_filter,
-                options.static_only,
-                Some(hf.hidden_size),
-            )
-            .context("build_inkling_export_plan_with_shortconv failed")?
-        }
+            .and_then(|_| HydratedInklingSkeleton::from_safetensors_path(tmp.path()).ok())
     } else {
-        build_inkling_export_plan_filtered_internal(
-            cart,
-            None,
-            None,
-            empirical_outlier_coords_for_dim(hf.hidden_size),
-            options.pad_experts_to_multiple,
-            include_filter,
-            options.static_only,
-            Some(hf.hidden_size),
-        )
-        .context("build_inkling_export_plan failed")?
+        None
     };
+    let partial;
+    let geometry = match &skeleton {
+        Some(skel) => InklingExportGeometry::Skeleton(skel),
+        None if any_post_conv => {
+            partial = load_partial_checkpoint_sconv_and_queries(checkpoint_dir, hf.hidden_size)?;
+            InklingExportGeometry::Checkpoint {
+                shortconv: &partial.0,
+                reader_queries: &partial.1,
+            }
+        }
+        None => InklingExportGeometry::Precalibrated,
+    };
+    let export_plan = build_inkling_export_plan(cart, InklingExportOptions {
+        geometry,
+        banks: ExportBankSelection::Selected(&selected_banks),
+        pad_to_multiple: options.pad_experts_to_multiple,
+    }).context("build_inkling_export_plan failed")?;
 
     let widen_plan = export_plan
         .to_surgeon_widen_plan(copy_unmodified_shards)

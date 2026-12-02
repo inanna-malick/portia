@@ -320,6 +320,7 @@ pub fn compile_garak_organ_recipe(
         softcapped_swiglu: None,
         bank_release: None,
         mode_grammars: BTreeMap::new(),
+        inkling_brakes: None,
         bisimulation_receipt: None,
     };
     manifest

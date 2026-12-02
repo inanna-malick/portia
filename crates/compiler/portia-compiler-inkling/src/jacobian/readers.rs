@@ -240,7 +240,7 @@ pub fn discover_top_k_rms_outlier_coords_with_eps(
 }
 
 /// Discover the top-$K$ (`K = 8..16`) empirical RMS outlier coordinates from `states` and union
-/// them in sorted order with [`EMPIRICAL_OUTLIER_COORDS`] (`< hidden_dim`).
+/// them in sorted order with the checkpoint-specific empirical coordinates.
 pub fn merge_outlier_coords_with_empirical(
     states: &StateMatrix,
     k: usize,
@@ -249,16 +249,12 @@ pub fn merge_outlier_coords_with_empirical(
     let k_clamped = k.min(d).max(1);
     let dynamic = discover_top_k_rms_outlier_coords(states, k_clamped)?;
     let mut union_set: BTreeSet<usize> = dynamic.into_iter().collect();
-    for &c in &EMPIRICAL_OUTLIER_COORDS {
-        if c < d {
-            union_set.insert(c);
-        }
-    }
+    union_set.extend(crate::empirical_outlier_coords_for_dim(d));
     Ok(union_set.into_iter().collect())
 }
 
 /// Compute a causally-scoped readout target at `site` using [`collect_causal_downstream_queries`],
-/// dynamic top-$K$ (`K = 8..16`) RMS outlier discovery unioned with [`EMPIRICAL_OUTLIER_COORDS`],
+/// dynamic top-$K$ (`K = 8..16`) RMS outlier discovery unioned with [`crate::EMPIRICAL_OUTLIER_COORDS`],
 /// and 4-tap `ShortConv` `(1 + w_conv[:, 3]) / sqrt(5)` cursor precompensation.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_causal_site_readout_target(

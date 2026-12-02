@@ -16,7 +16,7 @@ use portia_compiler::inkling::{
     compile_quiet_alcoves_from_d1_bundle, evaluate_conformal_diode_repo_cv_with_midpoints,
     extract_inkling_skeleton, install_verified_d1_generation_from_staging, load_hydrated_d1_bundle,
     resolve_d1_bundle_read_paths, simulate_surgery_from_skeleton_path, validate_d1_bundle_dir,
-    verify_exo_isa_in_bounds, AlcoveHabitatPolicy, CompiledD1AlcoveBundleOutput, CompiledD1BundleOutput,
+    verify_exo_isa_in_bounds, D1AlcoveOptions, D1AlcoveReadout, CompiledD1AlcoveBundleOutput, CompiledD1BundleOutput,
     ConformalRepoCvReport, D1AnchorRecord, D1BundleCompileOptions, DiodeTargets, FullStackSiteDisposition,
     Gate1SlotDiagnostics, HydratedInklingSkeleton, HydratedLabStatesBundle, InklingCheckpointConfig,
     InklingFullStackExoRecipe, InklingFullStackSiteObligation, SkeletonExtractionReceipt,

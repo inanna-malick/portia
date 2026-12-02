@@ -259,6 +259,7 @@ fn bisimulation_fails_closed_on_undecodable_orient_trunk_and_co_mounted_dynamic_
         [(l0, vec![mk_leak_entry(18, 1, 2)])].into_iter().collect(),
     );
     let co_cart = WireCartridgeManifestJson {
+        inkling_brakes: None,
         header: None,
         model_id: Some("Qwen/Qwen3.5-0.8B".into()),
         checkpoint_compatibility: None,

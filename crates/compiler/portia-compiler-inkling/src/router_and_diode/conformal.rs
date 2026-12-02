@@ -23,6 +23,59 @@ pub struct SplitConformalThreshold {
     pub clamped_to_max_bg: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ConformalGuardAudit {
+    InsufficientSupport {
+        background_repos: usize,
+        positive_cursors: usize,
+    },
+    Calibrated {
+        threshold: SplitConformalThreshold,
+    },
+}
+
+impl ConformalGuardAudit {
+    /// Each control is the maximum activation across all histories from one
+    /// held-out repository. A strict infinite tail has no finite certificate.
+    pub fn calibrate(
+        background_repo_maxima: &[f64],
+        positives: &[f64],
+        alpha: f64,
+    ) -> Result<Self, InklingCompilerError> {
+        let insufficient = Self::InsufficientSupport {
+            background_repos: background_repo_maxima.len(),
+            positive_cursors: positives.len(),
+        };
+        if !alpha.is_finite() || !(0.0..=MAX_GATE1_CONFORMAL_ALPHA).contains(&alpha) || alpha == 0.0
+        {
+            return Err(InklingCompilerError::InvalidSpec {
+                context: "ConformalGuardAudit",
+                reason: "Gate-1 significance must be positive and at most 0.005".into(),
+            });
+        }
+        if background_repo_maxima.is_empty() || positives.is_empty() {
+            return Ok(insufficient);
+        }
+        let threshold = SplitConformalThreshold::calibrate(
+            background_repo_maxima,
+            Some(positives),
+            alpha,
+            true,
+        )?;
+        Ok(if threshold.threshold.is_finite() {
+            Self::Calibrated { threshold }
+        } else {
+            insufficient
+        })
+    }
+
+    pub fn certified(&self) -> bool {
+        matches!(self, Self::Calibrated {threshold}
+            if threshold.verify_gate1().is_ok() && threshold.min_pos_margin.is_some_and(|m|m>0.))
+    }
+}
+
 impl SplitConformalThreshold {
     /// Calibrate an exact Vovk `(n + 1)` finite-sample conformal threshold over exchangeable
     /// calibration background scores `scores_bg` (`rank = (n + 1) - floor((n + 1) * alpha)`).

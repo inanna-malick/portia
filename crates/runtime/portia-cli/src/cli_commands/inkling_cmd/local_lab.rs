@@ -285,9 +285,11 @@ pub fn run_inkling_patch_alcoves_from_d1_bundle(
         &anchors,
         &states,
         &skeleton,
-        None,
-        l23_geodesic_antitilt,
-        AlcoveHabitatPolicy::UpstreamQuietOnly,
+        D1AlcoveOptions {
+            l23_antitilt: l23_geodesic_antitilt,
+            readout: D1AlcoveReadout::AllowAnalytical,
+            ..Default::default()
+        },
     )
     .with_context(|| {
         format!(
