@@ -46,6 +46,8 @@ fn check_physical_qualifiers(tokenizer: TokenizerHarness) {
                 ("SELECT shipments.id FROM shipments JOIN dispatches ON shipments.id = dispatches.id WHERE freight_bins.weight = 2;", false),
                 ("SELECT shipments.id FROM shipments JOIN dispatches ON freight_bins.id = dispatches.id JOIN freight_bins ON dispatches.id = freight_bins.id;", false),
                 ("SELECT freight_bins.weight FROM shipments;", false),
+                ("SELECT ABS(-shipments.weight+dispatches.weight) FROM shipments JOIN dispatches ON shipments.id=dispatches.id;", true),
+                ("SELECT ABS(-shipments.weight+dispatches.weight) FROM shipments;", false),
                 ("SELECT SUM(shipments.weight*dispatches.weight+freight_bins.weight) AS total FROM shipments JOIN dispatches ON shipments.id=dispatches.id JOIN freight_bins ON dispatches.id=freight_bins.id;", true),
                 ("SELECT SUM(shipments.weight*dispatches.weight+freight_bins.weight) AS total FROM shipments JOIN dispatches ON shipments.id=dispatches.id;", false),
                 ("SELECT freight_bins.weight FROM shipments s JOIN dispatches d ON s.id = d.id;", false),

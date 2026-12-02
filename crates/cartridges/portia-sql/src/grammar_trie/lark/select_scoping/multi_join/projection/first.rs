@@ -231,29 +231,6 @@ impl<'a> Row<'a> {
         }
         let mut ordinary = Vec::new();
         for (word, mut tails) in d.words {
-            if phase == Phase::Projection && word == "NUM_FUNC1_OPEN" {
-                // Before FROM is known, ABS and SIGN predict a numeric operand in
-                // each candidate frame. Inline a single sequence at that boundary
-                // so predicting it does not enqueue a second item per frame.
-                for tail in &mut tails {
-                    let Some((operand, rest)) = tail.split_once(' ') else {
-                        continue;
-                    };
-                    if !matches!(
-                        operand.strip_prefix(self.prefix),
-                        Some("sc_arg1_num" | "d1_agg_inner")
-                    ) {
-                        continue;
-                    }
-                    if let Some(body) = self
-                        .rules
-                        .get(operand)
-                        .filter(|body| choices(body).len() == 1)
-                    {
-                        *tail = join(body, rest);
-                    }
-                }
-            }
             tails.sort_unstable();
             tails.dedup();
             if let Some(next) = phase.after(&word) {
@@ -360,6 +337,9 @@ enum Phase {
     // A compound arm, derived SELECT, or exposed CASE condition needs its
     // common first symbol but can keep the remainder on its original return.
     FirstSymbol,
+    // Scalar, aggregate and mixed fields may all begin with ABS or SIGN. A
+    // leading sign leaves each candidate alive until the following operand.
+    UnaryOperand,
     CteProjection,
     CteOperand,
     CteCase,
@@ -377,6 +357,7 @@ impl Phase {
             Self::Projection
                 | Self::CteProjection
                 | Self::FirstSymbol
+                | Self::UnaryOperand
                 | Self::Operand
                 | Self::CteOperand
                 | Self::CteCase
@@ -391,6 +372,8 @@ impl Phase {
             };
         }
         match (self, word) {
+            (Self::Projection, "NUM_FUNC1_OPEN") => Some(Self::UnaryOperand),
+            (Self::UnaryOperand, "ADD_OP" | "physical_unary_prefix") => Some(Self::FirstSymbol),
             (Self::CteOperand, "K_CASE") => Some(Self::CteCase),
             (Self::CteCase, "WHEN_HEAD") => Some(Self::FirstSymbol),
             (Self::Projection | Self::Parenthesized | Self::Condition, "sqlite_binary_open") => {
