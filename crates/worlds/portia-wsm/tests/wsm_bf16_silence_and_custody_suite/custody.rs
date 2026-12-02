@@ -278,7 +278,7 @@ fn test_c1_custody_runner_gsm_row_a1_ok_precedence_and_row_a2_hash_marker() {
     let tmp = tempfile::tempdir().expect("create custody gsm tempdir");
     let wsm_repo = build_synthetic_wave2e_wsm_repo(tmp.path());
     let ckpt_ctrl = tmp.path().join("ckpt_ctrl");
-    write_synthetic_qwen3_ckpt(&ckpt_ctrl, false);
+    CHECKPOINT.write(&ckpt_ctrl, Some(&[1.0; HARVEST_D]));
 
     let custody_root = tmp.path().join("sealed_custody");
     fs::create_dir_all(custody_root.join("mux")).expect("create custody_root/mux");
@@ -398,7 +398,7 @@ fn test_c2_custody_runner_bbh_compose_canonical_id_pairing_under_reordered_rows(
     let tmp = tempfile::tempdir().expect("create custody compose tempdir");
     let wsm_repo = build_synthetic_wave2e_wsm_repo(tmp.path());
     let ckpt_ctrl = tmp.path().join("ckpt_ctrl");
-    write_synthetic_qwen3_ckpt(&ckpt_ctrl, false);
+    CHECKPOINT.write(&ckpt_ctrl, Some(&[1.0; HARVEST_D]));
 
     let custody_root = tmp.path().join("sealed_custody");
     fs::create_dir_all(custody_root.join("mux")).expect("create custody_root/mux");
@@ -508,8 +508,8 @@ fn test_c3_custody_runner_topic_fence_omits_fabricated_drift_and_excludes_unclas
     let wsm_repo = build_synthetic_wave2e_wsm_repo(tmp.path());
     let ckpt_ctrl = tmp.path().join("ckpt_ctrl");
     let ckpt_flip = tmp.path().join("ckpt_flip_drift");
-    write_synthetic_qwen3_ckpt(&ckpt_ctrl, false);
-    write_synthetic_qwen3_ckpt(&ckpt_flip, false);
+    CHECKPOINT.write(&ckpt_ctrl, Some(&[1.0; HARVEST_D]));
+    CHECKPOINT.write(&ckpt_flip, Some(&[1.0; HARVEST_D]));
 
     let custody_root = tmp.path().join("sealed_custody");
     fs::create_dir_all(&custody_root).expect("create custody_root");

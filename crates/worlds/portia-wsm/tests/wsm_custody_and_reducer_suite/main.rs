@@ -2,6 +2,10 @@
 //! `RowA1` pure-weights hook/processor preflight, `27`-task / `12`-tool / `15`-non-tool BBH macro
 //! reduction, paired discordant 95% CIs, and the zero-raw-text aggregate firewall (`Brick 2B6`).
 
+#[path = "../fixtures/bf16.rs"]
+mod bf16_fixture;
+use bf16_fixture::encode_bf16_slice;
+
 use clap::Parser;
 use portia_compiler::model_identity::compute_snapshot_compatibility_key;
 use portia_core::ComputeDtype;
@@ -57,21 +61,6 @@ const BBH_NON_TOOL_15: [&str; 15] = [
 
 fn sha256_hex(label: &str) -> String {
     format!("{:x}", Sha256::digest(label.as_bytes()))
-}
-
-fn encode_bf16_slice(values: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(values.len() * 2);
-    for &v in values {
-        let bits = v.to_bits();
-        let round_bias = 0x7FFF_u32 + ((bits >> 16) & 1);
-        let bf16_bits = if v.is_nan() {
-            0x7FC0_u16
-        } else {
-            ((bits.wrapping_add(round_bias)) >> 16) as u16
-        };
-        out.extend_from_slice(&bf16_bits.to_le_bytes());
-    }
-    out
 }
 
 /// Initialize a synthetic standalone git repository representing an untouched WSM checkout

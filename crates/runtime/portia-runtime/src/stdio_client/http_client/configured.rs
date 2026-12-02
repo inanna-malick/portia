@@ -42,6 +42,22 @@ pub enum ConfiguredWorkerClient {
 }
 
 impl ConfiguredWorkerClient {
+    fn transport(&self) -> &dyn WorkerTransport {
+        match self {
+            Self::Stdio(worker) => worker,
+            Self::SharedStdio(worker) => worker,
+            Self::Http(worker) => worker,
+        }
+    }
+
+    fn transport_mut(&mut self) -> &mut dyn WorkerTransport {
+        match self {
+            Self::Stdio(worker) => worker,
+            Self::SharedStdio(worker) => worker,
+            Self::Http(worker) => worker,
+        }
+    }
+
     #[must_use]
     pub fn with_cancellation_token(mut self, token: CancellationToken) -> Self {
         self.set_cancellation_token(token);
@@ -129,75 +145,39 @@ impl ConfiguredWorkerClient {
 
 impl WorkerTransport for ConfiguredWorkerClient {
     fn worker_pid(&self) -> Option<u32> {
-        match self {
-            Self::Stdio(w) => Some(w.worker_pid()),
-            Self::SharedStdio(w) => w.worker_pid(),
-            Self::Http(w) => w.worker_pid(),
-        }
+        self.transport().worker_pid()
     }
 
     fn bank_resolution_policy(&self) -> BankResolutionPolicy {
-        match self {
-            Self::Stdio(w) => WorkerTransport::bank_resolution_policy(w),
-            Self::SharedStdio(w) => WorkerTransport::bank_resolution_policy(w),
-            Self::Http(w) => WorkerTransport::bank_resolution_policy(w),
-        }
+        self.transport().bank_resolution_policy()
     }
 
     fn manifest_mode_grammar(&self, mode: Mode) -> Option<GrammarCartridgeSpec> {
-        match self {
-            Self::Stdio(w) => w.manifest_mode_grammar(mode),
-            Self::SharedStdio(w) => w.manifest_mode_grammar(mode),
-            Self::Http(w) => w.manifest_mode_grammar(mode),
-        }
+        self.transport().manifest_mode_grammar(mode)
     }
 
     fn provenance(&self) -> RuntimeProvenance {
-        match self {
-            Self::Stdio(w) => w.provenance(),
-            Self::SharedStdio(w) => w.provenance(),
-            Self::Http(w) => w.provenance(),
-        }
+        self.transport().provenance()
     }
 
     fn reset_session(&mut self) -> Result<()> {
-        match self {
-            Self::Stdio(w) => WorkerTransport::reset_session(w),
-            Self::SharedStdio(w) => WorkerTransport::reset_session(w),
-            Self::Http(w) => WorkerTransport::reset_session(w),
-        }
+        self.transport_mut().reset_session()
     }
 
     fn reset_task_state(&mut self) -> Result<()> {
-        match self {
-            Self::Stdio(w) => WorkerTransport::reset_task_state(w),
-            Self::SharedStdio(w) => WorkerTransport::reset_task_state(w),
-            Self::Http(w) => WorkerTransport::reset_task_state(w),
-        }
+        self.transport_mut().reset_task_state()
     }
 
     fn active_kv_slot_id(&self) -> &str {
-        match self {
-            Self::Stdio(w) => WorkerTransport::active_kv_slot_id(w),
-            Self::SharedStdio(w) => WorkerTransport::active_kv_slot_id(w),
-            Self::Http(w) => WorkerTransport::active_kv_slot_id(w),
-        }
+        self.transport().active_kv_slot_id()
     }
 
     fn select_kv_slot(&mut self, kv_slot: &str) {
-        match self {
-            Self::Stdio(w) => WorkerTransport::select_kv_slot(w, kv_slot),
-            Self::SharedStdio(w) => WorkerTransport::select_kv_slot(w, kv_slot),
-            Self::Http(w) => WorkerTransport::select_kv_slot(w, kv_slot),
-        }
+        self.transport_mut().select_kv_slot(kv_slot)
     }
 
     fn clone_kv_slot(&mut self, src_slot: &str, dst_slot: &str) -> Result<bool> {
-        match self {
-            Self::Stdio(w) => WorkerTransport::clone_kv_slot(w, src_slot, dst_slot),
-            Self::SharedStdio(w) => WorkerTransport::clone_kv_slot(w, src_slot, dst_slot),
-            Self::Http(w) => WorkerTransport::clone_kv_slot(w, src_slot, dst_slot),
-        }
+        self.transport_mut().clone_kv_slot(src_slot, dst_slot)
     }
 
     fn clone_kv_slot_with_role(
@@ -207,33 +187,15 @@ impl WorkerTransport for ConfiguredWorkerClient {
         dst_role_bank: Option<CartridgeBank>,
         reprefill_spans: Vec<ReplaySuffixSpan>,
     ) -> Result<ClonedKvSlotOutcome> {
-        match self {
-            Self::Stdio(w) => {
-                WorkerTransport::clone_kv_slot_with_role(w, src, dst, dst_role_bank, reprefill_spans)
-            }
-            Self::SharedStdio(w) => {
-                WorkerTransport::clone_kv_slot_with_role(w, src, dst, dst_role_bank, reprefill_spans)
-            }
-            Self::Http(w) => {
-                WorkerTransport::clone_kv_slot_with_role(w, src, dst, dst_role_bank, reprefill_spans)
-            }
-        }
+        self.transport_mut().clone_kv_slot_with_role(src, dst, dst_role_bank, reprefill_spans)
     }
 
     fn drop_kv_slot(&mut self, kv_slot: &str) -> Result<bool> {
-        match self {
-            Self::Stdio(w) => WorkerTransport::drop_kv_slot(w, kv_slot),
-            Self::SharedStdio(w) => WorkerTransport::drop_kv_slot(w, kv_slot),
-            Self::Http(w) => WorkerTransport::drop_kv_slot(w, kv_slot),
-        }
+        self.transport_mut().drop_kv_slot(kv_slot)
     }
 
     fn drop_kv_slots_prefix(&mut self, prefix: &str) -> Result<Vec<String>> {
-        match self {
-            Self::Stdio(w) => WorkerTransport::drop_kv_slots_prefix(w, prefix),
-            Self::SharedStdio(w) => WorkerTransport::drop_kv_slots_prefix(w, prefix),
-            Self::Http(w) => WorkerTransport::drop_kv_slots_prefix(w, prefix),
-        }
+        self.transport_mut().drop_kv_slots_prefix(prefix)
     }
 
     fn set_episode_deadline(&mut self, deadline: Option<Instant>) {
@@ -260,11 +222,7 @@ impl WorkerTransport for ConfiguredWorkerClient {
         &mut self,
         active_kv_slots: Vec<KvSlotId>,
     ) -> Result<InactiveSlotsPagedOutcome> {
-        match self {
-            Self::Stdio(w) => WorkerTransport::page_inactive_slots(w, active_kv_slots),
-            Self::SharedStdio(w) => WorkerTransport::page_inactive_slots(w, active_kv_slots),
-            Self::Http(w) => WorkerTransport::page_inactive_slots(w, active_kv_slots),
-        }
+        self.transport_mut().page_inactive_slots(active_kv_slots)
     }
 
     fn prefill(
@@ -275,13 +233,7 @@ impl WorkerTransport for ConfiguredWorkerClient {
         kv_disposition: KvPrefillDisposition,
         capture: &CaptureRequest,
     ) -> Result<PrefillOutcome> {
-        match self {
-            Self::Stdio(w) => WorkerTransport::prefill(w, bank, pen, chunk, kv_disposition, capture),
-            Self::SharedStdio(w) => {
-                WorkerTransport::prefill(w, bank, pen, chunk, kv_disposition, capture)
-            }
-            Self::Http(w) => WorkerTransport::prefill(w, bank, pen, chunk, kv_disposition, capture),
-        }
+        self.transport_mut().prefill(bank, pen, chunk, kv_disposition, capture)
     }
 
     fn prefill_untraced(
@@ -291,13 +243,7 @@ impl WorkerTransport for ConfiguredWorkerClient {
         chunk: NormalizedWireChunk,
         kv_disposition: KvPrefillDisposition,
     ) -> Result<PrefillOutcome> {
-        match self {
-            Self::Stdio(w) => WorkerTransport::prefill_untraced(w, bank, pen, chunk, kv_disposition),
-            Self::SharedStdio(w) => {
-                WorkerTransport::prefill_untraced(w, bank, pen, chunk, kv_disposition)
-            }
-            Self::Http(w) => WorkerTransport::prefill_untraced(w, bank, pen, chunk, kv_disposition),
-        }
+        self.transport_mut().prefill_untraced(bank, pen, chunk, kv_disposition)
     }
 
     fn prefill_token_batches(
@@ -307,17 +253,7 @@ impl WorkerTransport for ConfiguredWorkerClient {
         batches: &[Vec<u32>],
         kv_disposition: KvPrefillDisposition,
     ) -> Result<()> {
-        match self {
-            Self::Stdio(w) => {
-                WorkerTransport::prefill_token_batches(w, bank, pen, batches, kv_disposition)
-            }
-            Self::SharedStdio(w) => {
-                WorkerTransport::prefill_token_batches(w, bank, pen, batches, kv_disposition)
-            }
-            Self::Http(w) => {
-                WorkerTransport::prefill_token_batches(w, bank, pen, batches, kv_disposition)
-            }
-        }
+        self.transport_mut().prefill_token_batches(bank, pen, batches, kv_disposition)
     }
 
     fn sample_token(
@@ -329,17 +265,14 @@ impl WorkerTransport for ConfiguredWorkerClient {
         grammar_spec: Option<GrammarCartridgeSpec>,
         sampling: Option<crate::ThinkingSampling>,
     ) -> Result<SampledTokenOutcome> {
-        match self {
-            Self::Stdio(w) => {
-                WorkerTransport::sample_token(w, bank, pen, phase, allowed_token_ids, grammar_spec, sampling)
-            }
-            Self::SharedStdio(w) => {
-                WorkerTransport::sample_token(w, bank, pen, phase, allowed_token_ids, grammar_spec, sampling)
-            }
-            Self::Http(w) => {
-                WorkerTransport::sample_token(w, bank, pen, phase, allowed_token_ids, grammar_spec, sampling)
-            }
-        }
+        self.transport_mut().sample_token(
+            bank,
+            pen,
+            phase,
+            allowed_token_ids,
+            grammar_spec,
+            sampling,
+        )
     }
 
     fn consume_token(
@@ -349,11 +282,7 @@ impl WorkerTransport for ConfiguredWorkerClient {
         token_id: u32,
         capture: &CaptureRequest,
     ) -> Result<ConsumeTokenOutcome> {
-        match self {
-            Self::Stdio(w) => WorkerTransport::consume_token(w, bank, pen, token_id, capture),
-            Self::SharedStdio(w) => WorkerTransport::consume_token(w, bank, pen, token_id, capture),
-            Self::Http(w) => WorkerTransport::consume_token(w, bank, pen, token_id, capture),
-        }
+        self.transport_mut().consume_token(bank, pen, token_id, capture)
     }
 
     fn generate_span(
@@ -361,11 +290,7 @@ impl WorkerTransport for ConfiguredWorkerClient {
         spec: ExoIsaTurnRequestSpec,
         capture: &CaptureRequest,
     ) -> Result<GeneratedSpanOutcome> {
-        match self {
-            Self::Stdio(w) => WorkerTransport::generate_span(w, spec, capture),
-            Self::SharedStdio(w) => WorkerTransport::generate_span(w, spec, capture),
-            Self::Http(w) => WorkerTransport::generate_span(w, spec, capture),
-        }
+        self.transport_mut().generate_span(spec, capture)
     }
 
     fn generate_span_batch(
@@ -373,11 +298,7 @@ impl WorkerTransport for ConfiguredWorkerClient {
         specs: Vec<ExoIsaTurnRequestSpec>,
         capture: &CaptureRequest,
     ) -> Result<Vec<GeneratedSpanOutcome>> {
-        match self {
-            Self::Stdio(w) => WorkerTransport::generate_span_batch(w, specs, capture),
-            Self::SharedStdio(w) => WorkerTransport::generate_span_batch(w, specs, capture),
-            Self::Http(w) => WorkerTransport::generate_span_batch(w, specs, capture),
-        }
+        self.transport_mut().generate_span_batch(specs, capture)
     }
 
     fn generate_span_batch_settled(
@@ -385,66 +306,42 @@ impl WorkerTransport for ConfiguredWorkerClient {
         specs: Vec<ExoIsaTurnRequestSpec>,
         capture: &CaptureRequest,
     ) -> Result<Vec<SpanBatchMemberOutcome>> {
-        match self {
-            Self::Stdio(w) => WorkerTransport::generate_span_batch_settled(w, specs, capture),
-            Self::SharedStdio(w) => WorkerTransport::generate_span_batch_settled(w, specs, capture),
-            Self::Http(w) => WorkerTransport::generate_span_batch_settled(w, specs, capture),
-        }
+        self.transport_mut().generate_span_batch_settled(specs, capture)
     }
 
     fn generate_deflated_siblings(
         &mut self,
         request: ExoDeflatedSiblingsRequest,
     ) -> Result<GeneratedDeflatedSiblingsOutcome> {
-        match self {
-            Self::Stdio(w) => WorkerTransport::generate_deflated_siblings(w, request),
-            Self::SharedStdio(w) => WorkerTransport::generate_deflated_siblings(w, request),
-            Self::Http(w) => WorkerTransport::generate_deflated_siblings(w, request),
-        }
+        self.transport_mut().generate_deflated_siblings(request)
     }
 
     fn generate_qwen_deflated_siblings(
         &mut self,
         request: QwenDeflatedSiblingsRequest,
     ) -> Result<GeneratedQwenDeflatedSiblingsOutcome> {
-        match self {
-            Self::Stdio(w) => WorkerTransport::generate_qwen_deflated_siblings(w, request),
-            Self::SharedStdio(w) => WorkerTransport::generate_qwen_deflated_siblings(w, request),
-            Self::Http(w) => WorkerTransport::generate_qwen_deflated_siblings(w, request),
-        }
+        self.transport_mut().generate_qwen_deflated_siblings(request)
     }
 
     fn generate_raw_tokens(
         &mut self,
         request: GenerateRawTokensRequest,
     ) -> Result<GeneratedRawTokensOutcome> {
-        match self {
-            Self::Stdio(w) => WorkerTransport::generate_raw_tokens(w, request),
-            Self::SharedStdio(w) => WorkerTransport::generate_raw_tokens(w, request),
-            Self::Http(w) => WorkerTransport::generate_raw_tokens(w, request),
-        }
+        self.transport_mut().generate_raw_tokens(request)
     }
 
     fn generate_raw_tokens_batch(
         &mut self,
         request: GenerateRawTokensBatchRequest,
     ) -> Result<GeneratedRawTokensBatchOutcome> {
-        match self {
-            Self::Stdio(w) => WorkerTransport::generate_raw_tokens_batch(w, request),
-            Self::SharedStdio(w) => WorkerTransport::generate_raw_tokens_batch(w, request),
-            Self::Http(w) => WorkerTransport::generate_raw_tokens_batch(w, request),
-        }
+        self.transport_mut().generate_raw_tokens_batch(request)
     }
 
     fn inspect_bf16_forward(
         &mut self,
         request: InspectBf16ForwardRequest,
     ) -> Result<InspectedBf16ForwardOutcome> {
-        match self {
-            Self::Stdio(w) => WorkerTransport::inspect_bf16_forward(w, request),
-            Self::SharedStdio(w) => WorkerTransport::inspect_bf16_forward(w, request),
-            Self::Http(w) => WorkerTransport::inspect_bf16_forward(w, request),
-        }
+        self.transport_mut().inspect_bf16_forward(request)
     }
 
     fn replay_from_snapshot(
@@ -471,32 +368,13 @@ impl WorkerTransport for ConfiguredWorkerClient {
         suffix_spans: Vec<ReplaySuffixSpan>,
         save_post_replay_snapshot: Option<SnapshotId>,
     ) -> Result<ReplayedSnapshotOutcome> {
-        match self {
-            Self::Stdio(w) => WorkerTransport::replay_from_snapshot_with_sha(
-                w,
-                snapshot_id,
-                prefix_unchanged_tokens,
-                expected_prefix_sha256,
-                suffix_spans,
-                save_post_replay_snapshot,
-            ),
-            Self::SharedStdio(w) => WorkerTransport::replay_from_snapshot_with_sha(
-                w,
-                snapshot_id,
-                prefix_unchanged_tokens,
-                expected_prefix_sha256,
-                suffix_spans,
-                save_post_replay_snapshot,
-            ),
-            Self::Http(w) => WorkerTransport::replay_from_snapshot_with_sha(
-                w,
-                snapshot_id,
-                prefix_unchanged_tokens,
-                expected_prefix_sha256,
-                suffix_spans,
-                save_post_replay_snapshot,
-            ),
-        }
+        self.transport_mut().replay_from_snapshot_with_sha(
+            snapshot_id,
+            prefix_unchanged_tokens,
+            expected_prefix_sha256,
+            suffix_spans,
+            save_post_replay_snapshot,
+        )
     }
 
     fn replay_deflated_turn(
@@ -505,17 +383,7 @@ impl WorkerTransport for ConfiguredWorkerClient {
         intervention: ExoDeflatedTurnInterventionSpec,
         save_post_turn_snapshot: Option<SnapshotId>,
     ) -> Result<ReplayedDeflatedTurnOutcome> {
-        match self {
-            Self::Stdio(w) => {
-                WorkerTransport::replay_deflated_turn(w, spans, intervention, save_post_turn_snapshot)
-            }
-            Self::SharedStdio(w) => {
-                WorkerTransport::replay_deflated_turn(w, spans, intervention, save_post_turn_snapshot)
-            }
-            Self::Http(w) => {
-                WorkerTransport::replay_deflated_turn(w, spans, intervention, save_post_turn_snapshot)
-            }
-        }
+        self.transport_mut().replay_deflated_turn(spans, intervention, save_post_turn_snapshot)
     }
 
     fn splice_kv_slot(
@@ -524,26 +392,7 @@ impl WorkerTransport for ConfiguredWorkerClient {
         replacement_spans: Vec<ReplaySuffixSpan>,
         save_post_splice_snapshot: Option<SnapshotId>,
     ) -> Result<SplicedKvSlotOutcome> {
-        match self {
-            Self::Stdio(w) => WorkerTransport::splice_kv_slot(
-                w,
-                splice,
-                replacement_spans,
-                save_post_splice_snapshot,
-            ),
-            Self::SharedStdio(w) => WorkerTransport::splice_kv_slot(
-                w,
-                splice,
-                replacement_spans,
-                save_post_splice_snapshot,
-            ),
-            Self::Http(w) => WorkerTransport::splice_kv_slot(
-                w,
-                splice,
-                replacement_spans,
-                save_post_splice_snapshot,
-            ),
-        }
+        self.transport_mut().splice_kv_slot(splice, replacement_spans, save_post_splice_snapshot)
     }
 
     fn capture_visit48_sidecar(
@@ -553,28 +402,11 @@ impl WorkerTransport for ConfiguredWorkerClient {
         spans: Vec<ReplaySuffixSpan>,
         top_k_coda_logits: usize,
     ) -> Result<Visit48SidecarOutcome> {
-        match self {
-            Self::Stdio(w) => WorkerTransport::capture_visit48_sidecar(
-                w,
-                output_safetensors_path,
-                site_steps,
-                spans,
-                top_k_coda_logits,
-            ),
-            Self::SharedStdio(w) => WorkerTransport::capture_visit48_sidecar(
-                w,
-                output_safetensors_path,
-                site_steps,
-                spans,
-                top_k_coda_logits,
-            ),
-            Self::Http(w) => WorkerTransport::capture_visit48_sidecar(
-                w,
-                output_safetensors_path,
-                site_steps,
-                spans,
-                top_k_coda_logits,
-            ),
-        }
+        self.transport_mut().capture_visit48_sidecar(
+            output_safetensors_path,
+            site_steps,
+            spans,
+            top_k_coda_logits,
+        )
     }
 }

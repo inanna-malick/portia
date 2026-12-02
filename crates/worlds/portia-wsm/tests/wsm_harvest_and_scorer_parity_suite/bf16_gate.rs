@@ -137,7 +137,7 @@ for line in sys.stdin:
 fn test_b1_b2_wsm_bf16_gate_unverified_qualification_and_missing_or_nan_sidecars() {
     let tmp = tempfile::tempdir().expect("create bf16-gate tempdir");
     let mock_py = tmp.path().join("mock_bf16_worker.py");
-    write_harvest_qwen3_metadata(&tmp.path().join("stock"), true);
+    CHECKPOINT.write_metadata(&tmp.path().join("stock"));
     write_mock_bf16_gate_worker_py(&mock_py);
 
     let silent_cart = WireCartridgeManifestJson {
@@ -338,113 +338,6 @@ fn test_b1_b2_wsm_bf16_gate_unverified_qualification_and_missing_or_nan_sidecars
     }
 }
 
-fn qwen3_special_token_piece(token_id: usize) -> Option<&'static str> {
-    match token_id {
-        151_643 => Some("<|endoftext|>"),
-        151_644 => Some("<|im_start|>"),
-        151_645 => Some("<|im_end|>"),
-        151_646 => Some("<|object_ref_start|>"),
-        151_647 => Some("<|object_ref_end|>"),
-        151_648 => Some("<|box_start|>"),
-        151_649 => Some("<|box_end|>"),
-        151_650 => Some("<|quad_start|>"),
-        151_651 => Some("<|quad_end|>"),
-        151_652 => Some("<|vision_start|>"),
-        151_653 => Some("<|vision_end|>"),
-        151_654 => Some("<|vision_pad|>"),
-        151_655 => Some("<|image_pad|>"),
-        151_656 => Some("<|video_pad|>"),
-        151_657 => Some("<tool_call>"),
-        151_658 => Some("</tool_call>"),
-        151_659 => Some("<|fim_prefix|>"),
-        151_660 => Some("<|fim_middle|>"),
-        151_661 => Some("<|fim_suffix|>"),
-        151_662 => Some("<|fim_pad|>"),
-        151_663 => Some("<|repo_name|>"),
-        151_664 => Some("<|file_sep|>"),
-        151_665 => Some("<tool_response>"),
-        151_666 => Some("</tool_response>"),
-        151_667 => Some("<think>"),
-        151_668 => Some("</think>"),
-        _ => None,
-    }
-}
-
-fn push_json_escaped_str(buf: &mut String, s: &str) {
-    buf.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => buf.push_str("\\\""),
-            '\\' => buf.push_str("\\\\"),
-            '\n' => buf.push_str("\\n"),
-            '\r' => buf.push_str("\\r"),
-            '\t' => buf.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(buf, "\\u{:04x}", c as u32);
-            }
-            c => buf.push(c),
-        }
-    }
-    buf.push('"');
-}
-
-fn build_full_qwen3_tokenizer_json() -> &'static str {
-    static TOK_JSON: OnceLock<String> = OnceLock::new();
-    TOK_JSON.get_or_init(|| {
-        let mut direct = [false; 256];
-        direct[33..=126].fill(true);
-        direct[161..=172].fill(true);
-        direct[174..=255].fill(true);
-        let mut byte_chars = ['\0'; 256];
-        let mut extra = 0_u32;
-        for (b, (&is_direct, dst)) in direct.iter().zip(byte_chars.iter_mut()).enumerate() {
-            *dst = if is_direct {
-                char::from_u32(b as u32).expect("valid latin-1")
-            } else {
-                let c = char::from_u32(256 + extra).expect("valid BMP");
-                extra += 1;
-                c
-            };
-        }
-
-        let mut out = String::with_capacity(3_000_000);
-        out.push_str(r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":["#);
-        let mut first_added = true;
-        for tid in 151_643..=151_668 {
-            let piece = qwen3_special_token_piece(tid).expect("special piece");
-            if !first_added {
-                out.push(',');
-            }
-            first_added = false;
-            let _ = write!(out, r#"{{"id":{tid},"content":"#);
-            push_json_escaped_str(&mut out, piece);
-            out.push_str(
-                r#","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}"#,
-            );
-        }
-        out.push_str(
-            r#"],"normalizer":null,"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true},"post_processor":null,"decoder":{"type":"ByteLevel","add_prefix_space":true,"trim_offsets":true,"use_regex":true},"model":{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":"","end_of_word_suffix":"","fuse_unk":false,"byte_fallback":false,"ignore_merges":true,"vocab":{"#,
-        );
-        for tid in 0..PHYS_VOCAB {
-            if tid > 0 {
-                out.push(',');
-            }
-            if let Some(&byte_ch) = byte_chars.get(tid) {
-                let mut tmp = [0_u8; 4];
-                push_json_escaped_str(&mut out, byte_ch.encode_utf8(&mut tmp));
-                let _ = write!(out, ":{tid}");
-            } else if let Some(special) = qwen3_special_token_piece(tid) {
-                push_json_escaped_str(&mut out, special);
-                let _ = write!(out, ":{tid}");
-            } else {
-                let _ = write!(out, r#""tok_{tid:06}":{tid}"#);
-            }
-        }
-        out.push_str(r#"},"merges":[]}}"#);
-        out
-    })
-}
-
 /// Write a full-vocab (`151,936`, preserving Qwen3 FIM rows `151659..=151664`) 2-layer `d = 64`
 /// synthetic Qwen3 checkpoint where:
 /// - `dim 31 = +4.0` is an active carrier across all background tokens,
@@ -487,7 +380,7 @@ fn write_physical_qwen3_ckpt_for_bf16_gate(dir: &Path) -> Vec<f32> {
     .expect("write config.json");
     fs::write(
         dir.join("tokenizer.json"),
-        build_full_qwen3_tokenizer_json().as_bytes(),
+        qwen3_tokenizer::tokenizer_json(PHYS_VOCAB, &[], &[]).as_bytes(),
     )
     .expect("write tokenizer.json");
     fs::write(
@@ -510,13 +403,13 @@ fn write_physical_qwen3_ckpt_for_bf16_gate(dir: &Path) -> Vec<f32> {
 
     let q_rows = PHYS_Q_HEADS * PHYS_HEAD_DIM;
     let kv_rows = PHYS_KV_HEADS * PHYS_HEAD_DIM;
-    let embed_bytes = encode_bf16_f32_slice(&embed);
-    let unit_d = encode_bf16_f32_slice(&[1.0_f32; PHYS_D]);
-    let unit_hd = encode_bf16_f32_slice(&[1.0_f32; PHYS_HEAD_DIM]);
-    let zero_q = encode_bf16_f32_slice(&vec![0.0_f32; q_rows * PHYS_D]);
-    let zero_kv = encode_bf16_f32_slice(&vec![0.0_f32; kv_rows * PHYS_D]);
-    let zero_o = encode_bf16_f32_slice(&vec![0.0_f32; PHYS_D * q_rows]);
-    let zero_mlp = encode_bf16_f32_slice(&vec![0.0_f32; PHYS_M * PHYS_D]);
+    let embed_bytes = encode_bf16_slice(&embed);
+    let unit_d = encode_bf16_slice(&[1.0_f32; PHYS_D]);
+    let unit_hd = encode_bf16_slice(&[1.0_f32; PHYS_HEAD_DIM]);
+    let zero_q = encode_bf16_slice(&vec![0.0_f32; q_rows * PHYS_D]);
+    let zero_kv = encode_bf16_slice(&vec![0.0_f32; kv_rows * PHYS_D]);
+    let zero_o = encode_bf16_slice(&vec![0.0_f32; PHYS_D * q_rows]);
+    let zero_mlp = encode_bf16_slice(&vec![0.0_f32; PHYS_M * PHYS_D]);
 
     let mut tensors: Vec<(String, Vec<usize>, &[u8])> = vec![
         (

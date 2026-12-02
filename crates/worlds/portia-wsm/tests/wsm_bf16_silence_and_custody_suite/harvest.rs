@@ -7,7 +7,7 @@ fn test_a_hub_id_wsm_harvest_resolved_snapshot_cross_subdir_and_pre_decision_pur
     // Temp checkpoint directory name deliberately omits `"qwen"` / `"0.6b"` so resolution relies
     // on handshake `resolved_model_path` + `ckpt_dir/config.json` and `ckpt_dir/model.safetensors`.
     let ckpt_dir = tmp.path().join("local_hub_snapshot_7f3a9c");
-    write_synthetic_qwen3_ckpt(&ckpt_dir, true);
+    CHECKPOINT.write(&ckpt_dir, Some(&NON_UNIT_NORM_WEIGHTS));
 
     let expected_compat = compute_snapshot_compatibility_key(
         &ckpt_dir,
@@ -25,7 +25,10 @@ fn test_a_hub_id_wsm_harvest_resolved_snapshot_cross_subdir_and_pre_decision_pur
     let lookup_path = tmp.path().join("twin_lookup.json");
     fs::write(
         &lookup_path,
-        serde_json::to_vec(&build_harvest_twin_prompt_lookup(&ckpt_dir, seed, roots))
+        serde_json::to_vec(&harvest_fixture::twin_prompt_lookup(
+            &ckpt_dir, seed, roots,
+            &[CategoryPartition::CalibrationFit, CategoryPartition::InternalDev], Some(CHECKPOINT.model),
+        ))
             .expect("serialize twin lookup"),
     )
     .expect("write twin_lookup.json");
@@ -96,7 +99,7 @@ fn test_a_hub_id_wsm_harvest_resolved_snapshot_cross_subdir_and_pre_decision_pur
     );
     assert_eq!(
         parsed_spec.options.base_intermediate_size,
-        Some(SYNTH_M),
+        Some(HARVEST_M),
         "base_intermediate_size must come from resolved_model_path config.json"
     );
     assert_eq!(
@@ -112,10 +115,10 @@ fn test_a_hub_id_wsm_harvest_resolved_snapshot_cross_subdir_and_pre_decision_pur
         .expect("missing geometry.norm_weight in sidecar");
     assert_eq!(norm_rows.len(), 1);
     let norm_row = &norm_rows[0];
-    assert_eq!(norm_row.len(), SYNTH_D);
+    assert_eq!(norm_row.len(), HARVEST_D);
     assert_ne!(
         norm_row.as_slice(),
-        &[1.0_f64; SYNTH_D][..],
+        &[1.0_f64; HARVEST_D][..],
         "geometry.norm_weight must NOT fall back to all-1.0s when worker handshake resolved_model_path has real weights"
     );
     for (dim, (&obs, &exp)) in norm_row.iter().zip(NON_UNIT_NORM_WEIGHTS.iter()).enumerate() {
@@ -160,7 +163,7 @@ fn test_a_hub_id_wsm_harvest_resolved_snapshot_cross_subdir_and_pre_decision_pur
     let options = &parsed_spec.options;
     let fit_source = portia_compiler::cartridge_compile::gpu_fit::FitSource {
         plan: parsed_spec.plan.lowered(), input: &spec_path, checkpoint_revision: options.checkpoint_revision.as_deref().unwrap(),
-        evidence: &options.fit_evidence, base_intermediate_size: SYNTH_M, widened_slots: 2 * options.slot_obligations.len(),
+        evidence: &options.fit_evidence, base_intermediate_size: HARVEST_M, widened_slots: 2 * options.slot_obligations.len(),
         placement: None, obligations: &[],
         scoped_gates,
     };
@@ -174,7 +177,7 @@ fn test_a_hub_id_wsm_harvest_resolved_snapshot_cross_subdir_and_pre_decision_pur
     let stage = prepared.request.stages.iter().find(|s| s.key == "stochastic_rescue").unwrap();
     let supplement = read_activation_sidecar(&prepared.request.supplemental.as_ref().unwrap().path).unwrap();
     let gram = &supplement[&stage.inputs["pair_gram"]];
-    assert_eq!((gram.len(), gram[0].len()), (SYNTH_D, SYNTH_D));
+    assert_eq!((gram.len(), gram[0].len()), (HARVEST_D, HARVEST_D));
     for role in ["world_ids", "row_weights"] {
         assert_eq!(supplement[&stage.inputs[role]].len(), evidence.len());
     }
@@ -185,7 +188,7 @@ fn test_a_hub_id_wsm_harvest_resolved_snapshot_cross_subdir_and_pre_decision_pur
         let output = &sc_mats[&format!("stochastic_rescue.{role}_post_mlp_residuals")];
         assert_eq!(gate_rows.len(), output.len());
         for ((gate, residual), post) in gate_rows.iter().zip(residuals).zip(output) {
-            assert_eq!(residual, &vec![1.0; SYNTH_D]);
+            assert_eq!(residual, &vec![1.0; HARVEST_D]);
             assert_eq!(gate.iter().map(|v| v * 2.0).collect::<Vec<_>>(), *post);
         }
     }
@@ -344,7 +347,7 @@ fn test_a_hub_id_wsm_harvest_resolved_snapshot_cross_subdir_and_pre_decision_pur
             "k_div==0 harvest leaked post_divergence_*_mean sentinel into pre-decision activations: {row:?}"
         );
     }
-    let mut fallback_e0 = vec![0.0_f64; SYNTH_D];
+    let mut fallback_e0 = vec![0.0_f64; HARVEST_D];
     fallback_e0[0] = 1.0;
     assert_ne!(
         spec_k0.options.slot_obligations[0].target_readout_vector, fallback_e0,

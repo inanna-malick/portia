@@ -120,7 +120,7 @@ for line in sys.stdin:
 fn test_b_wsm_bf16_gate_native_emulated_and_missing_dtype_qualification() {
     let tmp = tempfile::tempdir().expect("create bf16-gate tempdir");
     let mock_py = tmp.path().join("mock_bf16_worker.py");
-    write_synthetic_qwen3_checkpoint_metadata(&tmp.path().join("stock"));
+    CHECKPOINT.write_metadata(&tmp.path().join("stock"));
     write_mock_bf16_gate_worker_py(&mock_py);
 
     let silent_cart = WireCartridgeManifestJson {
