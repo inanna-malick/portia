@@ -20,7 +20,7 @@ pub struct RecordedSqlSource {
     sha256: String,
     wire_style: portia_core::QwenTurnWireStyle,
     think_close: u32,
-    remote: bool,
+    legacy_local_sha256: Option<String>,
 }
 
 impl RecordedSqlSource {
@@ -46,7 +46,7 @@ impl RecordedSqlSource {
     }
 
     pub(in crate::nursery_cmd) fn verify_current_worker(&self, worker: &RuntimeProvenance, installed: &InstalledSubstrate) -> Result<()> {
-        ensure!(self == &Self::measure_at(worker, installed, self.remote)?, "rollout worker changed acquisition source after capture registration");
+        ensure!(self == &Self::measure_at(worker, installed, self.legacy_local_sha256.is_none())?, "rollout worker changed acquisition source after capture registration");
         Ok(())
     }
 
@@ -79,22 +79,20 @@ impl RecordedSqlSource {
             portia_core::provenance::is_valid_sha256_hex(effective),
             "invalid rollout effective tokenizer digest"
         );
-        let sha256 = digest(
-            if remote { b"portia.sql_rollout_source.worker-measured.v2\0" } else { b"portia.sql_rollout_source.v1\0" },
-            &(
-                &installed.sha256,
-                hello,
-                effective,
-                &worker.checkpoint_revision,
-                worker.cartridge_mounted,
-                &worker.cartridge_sha256,
-                &worker.device,
-            ),
-        )?;
+        let physical = (
+            &installed.sha256, hello, effective, &worker.checkpoint_revision,
+            worker.cartridge_mounted, &worker.cartridge_sha256, &worker.device,
+        );
+        let sha256 = digest(b"portia.sql_rollout_source.worker-measured.v2\0", &physical)?;
+        // Prior reports opened a path on the coordinator. A remote replay cannot
+        // certify that this path addressed the original worker's checkpoint.
+        let legacy_local_sha256 = if remote { None } else {
+            Some(digest(b"portia.sql_rollout_source.v1\0", &physical)?)
+        };
         Ok(Self {
             sha256,
             wire_style: worker.qwen_turn_wire_style(),
-            remote,
+            legacy_local_sha256,
             think_close: portia_core::bpe::QwenThinkingTokens::for_family(worker.protocol_family().as_ref()).think_close,
         })
     }
@@ -137,6 +135,7 @@ impl RecordedSqlRoom {
     fn transcript(
         receipt: &ScenarioNodeReceipt,
         source: &RecordedSqlSource,
+        provenance_sha256: &str,
         spans: &[EpisodeWireSpan],
         bank_sha256: &str,
     ) -> Result<String> {
@@ -174,7 +173,7 @@ impl RecordedSqlRoom {
             b"portia.sql_rollout_room.v1\0",
             &(
                 bank_sha256,
-                &source.sha256,
+                provenance_sha256,
                 receipt.episode_index,
                 &receipt.tree_id,
                 receipt.node_id,
@@ -199,7 +198,7 @@ impl RecordedSqlRoom {
         spans: Vec<EpisodeWireSpan>,
         bank_sha256: &str,
     ) -> Result<Self> {
-        let transcript_sha256 = Self::transcript(receipt, source, &spans, bank_sha256)?;
+        let transcript_sha256 = Self::transcript(receipt, source, &source.sha256, &spans, bank_sha256)?;
         Ok(Self {
             provenance_sha256: source.sha256.clone(),
             spans,
@@ -214,11 +213,11 @@ impl RecordedSqlRoom {
         bank_sha256: &str,
     ) -> Result<()> {
         ensure!(
-            self.provenance_sha256 == source.sha256,
+            self.provenance_sha256 == source.sha256 || source.legacy_local_sha256.as_ref() == Some(&self.provenance_sha256),
             "rollout measured source differs from replay worker"
         );
         ensure!(
-            self.transcript_sha256 == Self::transcript(receipt, source, &self.spans, bank_sha256)?,
+            self.transcript_sha256 == Self::transcript(receipt, source, &self.provenance_sha256, &self.spans, bank_sha256)?,
             "rollout transcript digest differs from its observed room, actions or wire"
         );
         Ok(())

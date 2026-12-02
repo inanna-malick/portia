@@ -97,7 +97,7 @@ for line in sys.stdin:
     let (remote, measured) = RecordedSqlSource::acquire(&mut worker, &mut paths)?;
     assert!(paths.is_empty());
     assert_eq!(installed, measured);
-    assert_ne!(source, remote);
+    assert_eq!(source.sha256, remote.sha256);
     remote.verify_current_worker(&worker.provenance, &installed)?;
     let cfg = ProceduralTreeRunConfig {
         episodes: 1,
@@ -136,6 +136,12 @@ for line in sys.stdin:
     let sealed = RecordedSqlRoom::seal(&receipt, &source, vec![input], &bank)?;
     assert!(sealed.verify(&receipt, &source, &"b".repeat(64)).is_err());
     sealed.verify(&receipt, &source, &bank)?;
+    sealed.verify(&receipt, &remote, &bank)?;
+    let mut legacy = sealed.clone();
+    legacy.provenance_sha256 = source.legacy_local_sha256.clone().unwrap();
+    legacy.transcript_sha256 = RecordedSqlRoom::transcript(&receipt, &source, &legacy.provenance_sha256, &legacy.spans, &bank)?;
+    legacy.verify(&receipt, &source, &bank)?;
+    assert!(legacy.verify(&receipt, &remote, &bank).is_err());
     let mut ambiguous = receipt.clone();
     ambiguous.sql_socket_span = sealed.spans.first().cloned();
     assert!(sealed.verify(&ambiguous, &source, &bank).is_err());
