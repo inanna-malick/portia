@@ -399,7 +399,7 @@ pub fn render_describe_table_ddl_sketch(
         Some(db) => sample_table_for_sketch(db, schema),
         None => (schema.row_count, None),
     };
-    let items = describe_items(schema, sample_rows.as_deref().unwrap_or_default());
+    let items = describe_items(schema, sample_rows.as_deref());
     let sample = sample_rows.as_ref().filter(|rows| total_rows != TableRowCount::Exact(rows.len() as u64))
         .map_or_else(String::new, |rows| format!(" (sampled {} rows)", rows.len()));
     let mut out = format!("-- table: {tname} ({total_rows} rows){sample}\nCREATE TABLE {tname} (\n");
@@ -413,7 +413,7 @@ pub fn render_describe_table_ddl_sketch(
     out
 }
 
-fn describe_items(schema: &TableSchema, sample_rows: &[Vec<serde_json::Value>]) -> Vec<(String, Option<String>)> {
+fn describe_items(schema: &TableSchema, sample_rows: Option<&[Vec<serde_json::Value>]>) -> Vec<(String, Option<String>)> {
     let pk_cols = primary_key_names(schema, format_ddl_ident);
     let composite_pk = pk_cols.len() > 1;
 
@@ -427,12 +427,7 @@ fn describe_items(schema: &TableSchema, sample_rows: &[Vec<serde_json::Value>]) 
 
     for (col_idx, col) in schema.columns.iter().enumerate() {
         let name = format_ddl_ident(&col.name);
-        let mut decl = format!("{name} {}", col.col_type.as_str());
-        if col.is_primary_key() && !composite_pk {
-            decl.push_str(" PRIMARY KEY");
-        } else if !col.nullable() {
-            decl.push_str(" NOT NULL");
-        }
+        let mut decl = format!("{name} {}", col.ddl_type_and_constraint(composite_pk));
         if matches!(col.generation, ColumnGenerationPolicy::GeneratedAlwaysIdentity) {
             decl.push_str(" GENERATED ALWAYS AS IDENTITY");
         }
@@ -441,13 +436,29 @@ fn describe_items(schema: &TableSchema, sample_rows: &[Vec<serde_json::Value>]) 
                 decl.push_str(&format!(" DEFAULT ({expr})"));
             }
         }
-        let mut sketch = summarize_column_sketch(col, col_idx, sample_rows);
-        if composite_pk && col.is_primary_key() {
-            if let Some(index) = pk_cols.iter().position(|pk| pk == &name) {
-                let marker = format!("pk {}/{}", index + 1, pk_cols.len());
-                sketch = Some(match sketch { Some(stats) => format!("{marker}, {stats}"), None => marker });
+        let matches_local = |edge_column: &str| {
+            // SQLite can preserve the spelling from REFERENCES rather than the declared column.
+            col.name == edge_column || (col.name.eq_ignore_ascii_case(edge_column)
+                && !schema.columns.iter().any(|other| other.name == edge_column))
+        };
+        let mut roles = Vec::new();
+        if col.is_primary_key() {
+            if composite_pk {
+                let position = pk_cols.iter().position(|pk| pk == &name).expect("declared primary key");
+                roles.push(format!("pk {}/{}", position + 1, pk_cols.len()));
+            } else {
+                roles.push("pk".to_owned());
             }
         }
+        let targets: BTreeSet<_> = schema.foreign_keys.iter()
+            .filter(|edge| matches_local(&edge.child_fk_column))
+            .map(|edge| format!("fk -> {}.{}", catalog_key_ident(&edge.parent_table), catalog_key_ident(&edge.parent_pk_column)))
+            .collect();
+        roles.extend(targets);
+        if schema.referenced_by.iter().any(|edge| matches_local(&edge.parent_pk_column)) {
+            roles.push("referenced key".to_owned());
+        }
+        let sketch = summarize_column_sketch(col, col_idx, sample_rows, roles);
         items.push((decl, sketch));
     }
 
@@ -580,7 +591,7 @@ fn consume_describe_block<'a>(body: &'a str, schema: &TableSchema) -> Option<&'a
     }
     let rest = ddl.strip_prefix(&format!("CREATE TABLE {name} (\n"))?;
     let mut rest = rest;
-    let items = describe_items(schema, &[]);
+    let items = describe_items(schema, None);
     if items.is_empty() { rest = rest.strip_prefix('\n')?; }
     for (index, (declaration, _)) in items.into_iter().enumerate() {
         rest = rest.strip_prefix(&declaration)?;

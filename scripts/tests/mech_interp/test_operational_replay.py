@@ -301,9 +301,11 @@ class OperationalReplayTests(unittest.TestCase):
                     raw['spans'].append(dict(kind=kind, text=text, requested_bank='Base', resolved_bank='Base',
                                              pen='HarnessPen', token_ids=list(text.encode())))
                     return sid
+                # Exercise both physical socket revisions through token and history verification.
+                notice_text = '<sql> tool connected, schema undisclosed' if post else 'schema undisclosed'
                 socket = span({'EnvironmentSocket': dict(turn_index=0, socket=dict(
                     dialect='sqlite', caller='human_colleague', access='read_write'))},
-                    '<|im_start|>system\nenv: sqlite3, read-write, colleague session (schema undisclosed).<|im_end|>\n')
+                    f'<|im_start|>system\nenv: sqlite3, read-write, colleague session ({notice_text}).<|im_end|>\n')
                 notice = span({'UserPromptSegment': dict(turn_index=1, segment='User', access_change='read_only')},
                               '<|im_start|>user\nenv: access changed to read-only.\nAgain<|im_end|>\n')
                 warm = deepcopy(first)

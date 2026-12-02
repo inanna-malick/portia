@@ -139,15 +139,16 @@ class PublicProjection(unittest.TestCase):
                                                    "turns": [], "history": []})
 
     def test_access_notice_updates_the_physical_session_once(self):
-        session = PublicSession()
-        session.prefill(HARNESS, "<|im_start|>system\nenv: sqlite3, read-write, colleague session "
-                                 "(schema undisclosed).<|im_end|>\n")
-        session.prefill(HARNESS, user("Inspect the due count."))
-        self.assertEqual(session.state()["environment"]["access"], "read-write")
-        session.begin_task()
-        session.prefill(HARNESS, user("env: access changed to read-only.\nApply the change."))
-        self.assertEqual(session.state()["prompt"], "Apply the change.")
-        self.assertEqual(session.state()["environment"]["access"], "read-only")
+        for notice in ("<sql> tool connected, schema undisclosed", "schema undisclosed"):
+            session = PublicSession()
+            session.prefill(HARNESS, "<|im_start|>system\nenv: sqlite3, read-write, colleague session "
+                                     f"({notice}).<|im_end|>\n")
+            session.prefill(HARNESS, user("Inspect the due count."))
+            self.assertEqual(session.state()["environment"]["access"], "read-write")
+            session.begin_task()
+            session.prefill(HARNESS, user("env: access changed to read-only.\nApply the change."))
+            self.assertEqual(session.state()["prompt"], "Apply the change.")
+            self.assertEqual(session.state()["environment"]["access"], "read-only")
 
     def test_batch_discloses_only_matching_table_blocks(self):
         session = PublicSession()

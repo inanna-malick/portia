@@ -10,6 +10,8 @@ import re
 
 import torch
 
+from portia_schemas.nursery_report import recorded_sql_socket_envelopes
+
 from mech_interp.branch_tree_xray.span_forward import _mount_bank_grad_safe
 
 
@@ -131,14 +133,8 @@ def _decode_spans(raw_spans, tokenizer):
         if role == 'socket':
             fields = raw['kind']['EnvironmentSocket']
             socket = fields['socket']
-            dialects = {'sqlite': 'sqlite3', 'mysql': 'mysql', 'postgres': 'postgres'}
-            callers = {'human_colleague': 'colleague session', 'subagent_ipc': 'subagent IPC'}
-            if (set(socket) != {'dialect', 'caller', 'access'} or socket.get('dialect') not in dialects
-                    or socket.get('caller') not in callers or socket.get('access') not in ('read_only', 'read_write')):
-                raise ValueError(f'span {index}: invalid environment socket')
-            expected = (f"<|im_start|>system\nenv: {dialects[socket['dialect']]}, {socket['access'].replace('_', '-')}, "
-                        f"{callers[socket['caller']]} (schema undisclosed).<|im_end|>\n")
-            if (fields.get('turn_index') != 0 or text != expected or raw['pen'] != 'HarnessPen'
+            expected = recorded_sql_socket_envelopes(socket)
+            if (fields.get('turn_index') != 0 or text not in expected or raw['pen'] != 'HarnessPen'
                     or raw['requested_bank'] != 'Base' or raw['resolved_bank'] != 'Base'
                     or raw.get('producer_bank') is not None or raw.get('inferred_mode') is not None):
                 raise ValueError(f'span {index}: socket provenance or bytes differ from its typed environment')

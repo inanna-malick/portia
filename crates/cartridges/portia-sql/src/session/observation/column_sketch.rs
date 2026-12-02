@@ -1,7 +1,7 @@
 //! Column value summaries for sampled DESCRIBE rows.
 
 use crate::schema::{CanonicalSqlType, ColumnGenerationPolicy, ColumnSchema};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 const SKETCH_MAX_INLINE_DISTINCT: usize = 6;
 const SKETCH_MAX_SAMPLE_STR_CHARS: usize = 48;
@@ -37,7 +37,8 @@ fn format_number_compact(n: f64) -> String {
 pub(super) fn summarize_column_sketch(
     col: &ColumnSchema,
     col_idx: usize,
-    sample_rows: &[Vec<serde_json::Value>],
+    sample_rows: Option<&[Vec<serde_json::Value>]>,
+    mut key_roles: Vec<String>,
 ) -> Option<String> {
     let gen_prefix = match col.generation {
         ColumnGenerationPolicy::GeneratedExpression { stored: true } => {
@@ -53,9 +54,28 @@ pub(super) fn summarize_column_sketch(
         | ColumnGenerationPolicy::GeneratedAlwaysIdentity => None,
     };
 
-    if sample_rows.is_empty() {
-        return gen_prefix.map(str::to_string);
+    if !key_roles.is_empty() {
+        key_roles.extend(gen_prefix.map(str::to_owned));
+        if let Some(rows) = sample_rows {
+            let mut distinct = HashSet::new();
+            let mut nulls = 0;
+            for value in rows.iter().filter_map(|row| row.get(col_idx)) {
+                if value.is_null() {
+                    nulls += 1;
+                } else {
+                    distinct.insert(value);
+                }
+            }
+            key_roles.push(format!("{} distinct", distinct.len()));
+            let unit = if nulls == 1 { "null" } else { "nulls" };
+            key_roles.push(format!("{nulls} {unit}"));
+        }
+        return Some(key_roles.join(", "));
     }
+
+    let Some(sample_rows) = sample_rows.filter(|rows| !rows.is_empty()) else {
+        return gen_prefix.map(str::to_string);
+    };
 
     let mut null_count = 0usize;
     let mut non_null: Vec<&serde_json::Value> = Vec::with_capacity(sample_rows.len());

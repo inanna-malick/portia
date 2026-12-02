@@ -7,6 +7,8 @@ from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 import torch
 
+from portia_schemas.nursery_report import recorded_sql_socket_envelopes, sql_socket_envelopes
+
 
 MISSING_FAILURE_PROMPT_TOKENS_MSG = (
     "failure record lacks captured prompt_token_ids; refusing to synthesize a fake prompt-only forward pass"
@@ -226,13 +228,29 @@ def _normalize_access_label(raw_access: Optional[str]) -> Optional[str]:
     raise ValueError(f"Invalid SQL session access mode {raw_access!r}")
 
 
-def _format_sql_session_socket_envelope(socket: Dict[str, Any]) -> str:
+def _sql_socket_bytes(socket: Dict[str, Any]) -> tuple[str, str]:
     dialect_raw = str(socket.get("dialect") or "sqlite3").strip().lower()
     dialect = "sqlite3" if dialect_raw in ("sqlite", "sqlite3") else dialect_raw
     access = _normalize_access_label(socket.get("access_mode") or socket.get("access")) or "read-write"
     caller_raw = str(socket.get("caller") or socket.get("channel") or "human_colleague").strip().lower()
-    caller = "subagent IPC" if "subagent" in caller_raw or caller_raw == "ipc" else "colleague session"
-    return f"<|im_start|>system\nenv: {dialect}, {access}, {caller} (schema undisclosed).<|im_end|>\n"
+    callers = {"subagent_ipc": "subagent IPC", "subagent-ipc": "subagent IPC", "subagent ipc": "subagent IPC",
+               "subagent": "subagent IPC", "ipc": "subagent IPC", "human_colleague": "colleague session",
+               "human-colleague": "colleague session", "colleague": "colleague session", "colleague session": "colleague session"}
+    return sql_socket_envelopes(dialect, access, callers.get(caller_raw, caller_raw))
+
+
+def _recorded_socket_span(room: dict) -> dict | None:
+    """Return the actual cold socket from a lean room or its full calibration history."""
+    lean = room.get("sql_socket_span")
+    rollout = room.get("rollout") or {}
+    if lean is not None and room.get("rollout") is not None:
+        raise ValueError("lean socket and full rollout cannot both supply the environment socket")
+    spans = rollout.get("spans") or room.get("spans") or (room.get("turns") or [{}])[0].get("spans") or []
+    first = spans[0] if spans else None
+    full = first if first and isinstance(first.get("kind"), dict) and "EnvironmentSocket" in first["kind"] else None
+    if lean is not None and full is not None and lean != full:
+        raise ValueError("conflicting recorded environment sockets")
+    return lean if lean is not None else full
 
 
 def _format_task_user_envelope(user_prompt: str, access_transition: Optional[str]) -> str:
@@ -334,7 +352,9 @@ def reconstruct_node_lineage_spans(
     context window and `[t_0, t_e)` bank schedule up to `stop_before_turn` (at `[MODE:` fork).
     If `stop_before_turn` is `None`, stops at the final turn's `[MODE:` fork (or turn 0 if empty).
     """
-    nodes_by_id: Dict[int, Dict[str, Any]] = {int(n["node_id"]): n for n in episode.get("nodes", [])}
+    nodes_by_id: Dict[int, Dict[str, Any]] = {int(n["node_id"]): n for n in (
+        *episode.get("lineage_setup", []), *episode.get("nodes", [])
+    )}
     if node_id not in nodes_by_id:
         raise KeyError(f"node_id={node_id} absent from episode {episode.get('tree_id')}")
 
@@ -384,16 +404,30 @@ def reconstruct_node_lineage_spans(
     wire_style = _witnessed_wire_style(episode, chain)
     spans: List[BranchWireSpan] = []
     disclosed_access: Optional[str] = None
-    first_socket = chain[0].get("sql_socket") or target_node.get("sql_socket") or episode.get("sql_socket")
+    root = chain[0]
+    socket_span = _recorded_socket_span(root)
+    first_socket = root.get("sql_socket") or episode.get("sql_socket")
+    if socket_span is not None:
+        kind = socket_span.get("kind")
+        fields = kind.get("EnvironmentSocket") if isinstance(kind, dict) else None
+        recorded = fields.get("socket") if isinstance(fields, dict) else None
+        text = socket_span.get("text")
+        ids = socket_span.get("token_ids")
+        if (not isinstance(recorded, dict) or set(recorded) != {"dialect", "caller", "access"}
+                or fields.get("turn_index") != 0 or socket_span.get("pen") != "HarnessPen"
+                or socket_span.get("requested_bank") != "Base" or socket_span.get("resolved_bank") != "Base"
+                or socket_span.get("producer_bank") is not None or socket_span.get("inferred_mode") is not None
+                or not isinstance(ids, list) or any(type(i) is not int or not 0 <= i < 2**32 for i in ids)
+                or text not in recorded_sql_socket_envelopes(recorded)
+                or (first_socket is not None and text not in _sql_socket_bytes(first_socket))):
+            raise ValueError("recorded environment socket conflicts with SQL session metadata")
+        first_socket = recorded
+        spans.append(_pkg.BranchWireSpan("Base", "Base", text, "env_socket", tuple(ids) if ids else None))
+    else:
+        first_socket = first_socket or target_node.get("sql_socket")
+        if isinstance(first_socket, dict):
+            spans.append(_pkg.BranchWireSpan("Base", "Base", _sql_socket_bytes(first_socket)[1], "inferred_legacy_env_socket"))
     if isinstance(first_socket, dict):
-        spans.append(
-            _pkg.BranchWireSpan(
-                "Base",
-                "Base",
-                _format_sql_session_socket_envelope(first_socket),
-                "env_socket",
-            )
-        )
         disclosed_access = _normalize_access_label(
             first_socket.get("access_mode") or first_socket.get("access")
         ) or "read-write"

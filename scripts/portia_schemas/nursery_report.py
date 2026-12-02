@@ -8,6 +8,28 @@ from typing import Literal
 from ._json import Field, read_json
 
 
+def sql_socket_envelopes(dialect: str, access: str, caller: str) -> tuple[str, str]:
+    """Current emission and historical bytes for one physical SQL connection."""
+    if dialect not in ("sqlite3", "postgres", "mysql") or access not in ("read-only", "read-write") or caller not in (
+        "colleague session", "subagent IPC"
+    ):
+        raise ValueError("invalid physical SQL socket")
+    prefix = f"<|im_start|>system\nenv: {dialect}, {access}, {caller} "
+    return (prefix + "(<sql> tool connected, schema undisclosed).<|im_end|>\n",
+            prefix + "(schema undisclosed).<|im_end|>\n")
+
+
+def recorded_sql_socket_envelopes(socket: dict) -> tuple[str, str]:
+    """Verify the closed Rust SqlSessionSocket enums before matching signed bytes."""
+    dialects = {"sqlite": "sqlite3", "postgres": "postgres", "mysql": "mysql"}
+    access = {"read_only": "read-only", "read_write": "read-write"}
+    callers = {"human_colleague": "colleague session", "subagent_ipc": "subagent IPC"}
+    if (not isinstance(socket, dict) or set(socket) != {"dialect", "access", "caller"}
+            or socket["dialect"] not in dialects or socket["access"] not in access or socket["caller"] not in callers):
+        raise ValueError("invalid environment socket")
+    return sql_socket_envelopes(dialects[socket["dialect"]], access[socket["access"]], callers[socket["caller"]])
+
+
 _MODES = ("Probe", "Read", "Ask", "Write", "Result", "Abstain")
 _CLEARANCE_CODES = frozenset("""
     extra_projection recovered_sql_error custom_defaults missing_verification missing_ideal_read

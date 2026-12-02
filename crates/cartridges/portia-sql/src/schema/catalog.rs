@@ -133,7 +133,7 @@ pub fn normalize_sql_type_name(raw: &str) -> CanonicalSqlType {
     }
 }
 
-/// Closed 3-state relational nullability & primary-key constraint (`|Type| == |ValidStates|`).
+/// Catalog nullability and primary-key membership. SQLite rowid tables admit nullable keys.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
 )]
@@ -143,13 +143,14 @@ pub enum ColumnConstraint {
     Nullable,
     NotNull,
     PrimaryKey,
+    NullablePrimaryKey,
 }
 
 impl ColumnConstraint {
     #[inline]
     #[must_use]
     pub const fn is_primary_key(self) -> bool {
-        matches!(self, Self::PrimaryKey)
+        matches!(self, Self::PrimaryKey | Self::NullablePrimaryKey)
     }
 
     #[inline]
@@ -161,18 +162,17 @@ impl ColumnConstraint {
     #[inline]
     #[must_use]
     pub const fn is_nullable(self) -> bool {
-        matches!(self, Self::Nullable)
+        matches!(self, Self::Nullable | Self::NullablePrimaryKey)
     }
 
     #[inline]
     #[must_use]
     pub const fn from_pk_and_notnull(is_pk: bool, notnull: bool) -> Self {
-        if is_pk {
-            Self::PrimaryKey
-        } else if notnull {
-            Self::NotNull
-        } else {
-            Self::Nullable
+        match (is_pk, notnull) {
+            (true, true) => Self::PrimaryKey,
+            (true, false) => Self::NullablePrimaryKey,
+            (false, true) => Self::NotNull,
+            (false, false) => Self::Nullable,
         }
     }
 }
@@ -330,6 +330,22 @@ impl ColumnSchema {
     #[must_use]
     pub const fn is_primary_key(&self) -> bool {
         self.constraint.is_primary_key()
+    }
+
+    pub(crate) fn ddl_type_and_constraint(&self, composite_pk: bool) -> String {
+        if self.is_primary_key() && !composite_pk {
+            // INTEGER PRIMARY KEY would turn a nullable SQLite integer key into a rowid alias.
+            let ty = if self.nullable() && self.col_type == CanonicalSqlType::Integer {
+                "INT"
+            } else {
+                self.col_type.as_str()
+            };
+            format!("{ty} PRIMARY KEY")
+        } else if self.notnull() {
+            format!("{} NOT NULL", self.col_type.as_str())
+        } else {
+            self.col_type.as_str().to_owned()
+        }
     }
 
     #[inline]

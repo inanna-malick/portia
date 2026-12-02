@@ -161,6 +161,59 @@ fn sqlite_discovery_marks_exact_bounded_and_unmeasured_row_counts() {
 }
 
 #[test]
+fn sqlite_key_nullability_and_rowid_generation_follow_catalog_storage() {
+    use crate::schema::{ColumnConstraint as C, ColumnGenerationPolicy as G};
+    use crate::session::render_describe_table_ddl_sketch;
+    let db = SqlxMultiDbBackend::open(DbTarget::SqliteMemory).unwrap();
+    db.execute_raw_setup(
+        "CREATE TABLE ordinary(k INTEGER PRIMARY KEY);
+         CREATE TABLE table_desc(k INTEGER, PRIMARY KEY(k DESC));
+         CREATE TABLE inline_desc(k INTEGER PRIMARY KEY DESC);
+         CREATE TABLE short_int(k INT PRIMARY KEY);
+         CREATE TABLE explicit(k TEXT NOT NULL PRIMARY KEY);
+         CREATE TABLE strict_key(k TEXT PRIMARY KEY) STRICT;
+         CREATE TABLE strict_alias(k INTEGER PRIMARY KEY) STRICT;
+         CREATE TABLE no_rowid(k INTEGER PRIMARY KEY) WITHOUT ROWID;
+         INSERT INTO ordinary VALUES(NULL);
+         INSERT INTO table_desc VALUES(NULL);
+         INSERT INTO inline_desc VALUES(NULL);
+         INSERT INTO short_int VALUES(NULL);
+         INSERT INTO strict_alias VALUES(NULL);"
+    ).unwrap();
+    let schemas = db.discover_schemas().unwrap();
+    for (name, constraint, generation) in [
+        ("ordinary", C::PrimaryKey, G::GeneratedByDefaultIdentity),
+        ("table_desc", C::PrimaryKey, G::GeneratedByDefaultIdentity),
+        ("strict_alias", C::PrimaryKey, G::GeneratedByDefaultIdentity),
+        ("inline_desc", C::NullablePrimaryKey, G::None),
+        ("short_int", C::NullablePrimaryKey, G::None),
+        ("explicit", C::PrimaryKey, G::None),
+        ("strict_key", C::PrimaryKey, G::None),
+        ("no_rowid", C::PrimaryKey, G::None),
+    ] {
+        let table = schemas.iter().find(|s| s.table_name == name).unwrap();
+        let key = &table.columns[0];
+        assert!(key.is_primary_key());
+        assert_eq!(key.constraint, constraint, "{name}");
+        assert_eq!(key.generation, generation, "{name}");
+        let ddl = render_describe_table_ddl_sketch(Some(&db), table);
+        if key.nullable() {
+            assert!(ddl.contains("k INT PRIMARY KEY  -- pk, 0 distinct, 1 null"), "{ddl}");
+            assert!(crate::schema_normalizer::render_canonical_table_ddl(table, &[]).contains("k INT PRIMARY KEY"));
+        } else if key.generation == G::GeneratedByDefaultIdentity {
+            assert!(ddl.contains("-- pk, 1 distinct, 0 nulls"), "{ddl}");
+        } else {
+            assert!(db.execute_raw_setup(&format!("INSERT INTO {name} VALUES(NULL)")).is_err(), "{name}");
+        }
+    }
+    let legacy: C = serde_json::from_str(r#""primary_key""#).unwrap();
+    assert!(legacy.is_primary_key() && legacy.is_not_null() && !legacy.is_nullable());
+    assert_eq!(serde_json::to_string(&legacy).unwrap(), r#""primary_key""#);
+    let nullable: C = serde_json::from_str(r#""nullable_primary_key""#).unwrap();
+    assert!(nullable.is_primary_key() && nullable.is_nullable() && !nullable.is_not_null());
+}
+
+#[test]
 fn live_sqlite_discovery_probe_rows_blob_decode_and_fk_enforcement() {
     let db = SqlxMultiDbBackend::open(DbTarget::SqliteMemory).unwrap();
     db.execute_raw_setup(

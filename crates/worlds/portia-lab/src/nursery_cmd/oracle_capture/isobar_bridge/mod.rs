@@ -71,7 +71,7 @@ fn complete_history(mut spans: &[EpisodeWireSpan], observation: &EpisodeWireSpan
             socket,
         } = first.kind
         {
-            if first.text != socket.system_envelope()
+            if portia_sql_types::SqlSessionSocket::strip_system_envelope(&first.text) != Some((socket, ""))
                 || first.pen != portia_core::PenOwner::HarnessPen
                 || first.requested_bank != portia_core::CartridgeBank::Base
                 || first.resolved_bank != portia_core::CartridgeBank::Base
