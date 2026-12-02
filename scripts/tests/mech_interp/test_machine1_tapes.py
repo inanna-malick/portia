@@ -263,6 +263,25 @@ class NativePhysicalChronologyTests(unittest.TestCase):
             with self.subTest(post=post):
                 self.verify(self.fixture(post))
 
+    def test_completed_room_cannot_gain_a_physical_tool_reply(self):
+        from hashlib import sha256
+        for post in (False, True):
+            with self.subTest(post=post):
+                meta = self.fixture(post)
+                first, later, warm = meta['oracle_decisions']
+                later['tape']['driver_reply'] = {'terminal': {'abstain': {
+                    'payload_sha256': sha256('不明'.encode()).hexdigest()}}}
+                self.verify(meta)
+                prefixes = meta['operational_tape']['prefixes']
+                next_room = prefixes.pop()
+                first_reply = next(node for node in prefixes if node.get('observation') == first['tape']['driver_reply'])
+                prefixes.append(dict(first_reply, parent=next_room['parent']))
+                next_room['parent'] = len(prefixes) - 1
+                prefixes.append(next_room)
+                warm['tape']['history'] = len(prefixes) - 1
+                with self.assertRaisesRegex(ValueError, 'physical ancestor'):
+                    self.verify(meta)
+
     def test_deleted_history_swapped_actors_and_foreign_ancestor_cannot_replay(self):
         for post in (False, True):
             for change, error in [('empty', 'nonempty'), ('gap', 'reference step'), ('actor', 'contradicts physical'),
