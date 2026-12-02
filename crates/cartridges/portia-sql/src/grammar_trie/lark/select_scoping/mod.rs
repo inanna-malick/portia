@@ -59,6 +59,8 @@ pub(super) struct ScopedColumnTyping {
 pub(super) enum PhysicalScope {
     Visible(u8),
     JoinedFrame,
+    /// Wide catalog: the native argument holds only visible physical names.
+    WideFrame,
     /// A five- or six-table computed projection has not consumed its outer
     /// FROM. Its correlated names are candidates for the completed SQL binder.
     DisclosedCatalog,
@@ -115,6 +117,7 @@ impl ScopedColumnTyping {
             Some(PhysicalScope::JoinedFrame) => {
                 format!("( {ordinary} | pne_nested_{depth}{kind} )")
             }
+            Some(PhysicalScope::WideFrame) => format!("pne_nested_{depth}{kind}"),
             Some(PhysicalScope::DisclosedCatalog) => {
                 format!("( {ordinary} | nested_{depth}{kind}_catalog )")
             }
@@ -556,6 +559,7 @@ pub(super) fn emit_select_scoping_rules(
                 None,
                 false,
                 scoped_read,
+                wide_read,
             );
         }
         return qual_rules;
@@ -573,7 +577,7 @@ pub(super) fn emit_select_scoping_rules(
     let unique_columns = multi_join::unique_join_columns(&rel_specs);
     let analytical_root = analytical && epoch_scope.required_unread_tables.is_none();
     let extra = if analytical_root {
-        analytical::emit_analytical_select(out, &rel_specs, dedup_schemas, dialect, partition, has_catalog_columns, (rel_specs.len() >= 2).then_some(&unique_columns), separate_join, scoped_read);
+        analytical::emit_analytical_select(out, &rel_specs, dedup_schemas, dialect, partition, has_catalog_columns, (rel_specs.len() >= 2).then_some(&unique_columns), separate_join, scoped_read, wide_read);
         " | analytical_root_select"
     } else {
         ""

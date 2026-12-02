@@ -19,7 +19,7 @@ pub(super) fn emit_scalar_args(
     allow_aggregate: bool,
     allow_dialect_calls: bool,
 ) {
-    let projection = if scope == "sc_" { Projection::Scoped } else { Projection::None };
+    let projection = if scope == "sc_" || (scope == "pne_sc_" && typing.physical_scope == Some(super::select_scoping::PhysicalScope::WideFrame)) { Projection::Scoped } else { Projection::None };
     emit_args(out, scope, typing, allow_aggregate, allow_dialect_calls, 1, projection);
 }
 

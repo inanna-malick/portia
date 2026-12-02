@@ -28,6 +28,15 @@ pub(in super::super) struct Chain<'a> {
     pub max: usize,
 }
 
+/// A source followed by a catalog-spelled correlation name contributes that
+/// alias to the visible mask. Open aliases use the ordinary 'other' branch.
+#[derive(Clone, Copy, Default)]
+pub(in super::super) struct ScopedDeclarations<'a> {
+    pub first: Option<&'a str>,
+    pub later: Option<&'a str>,
+    pub inherit_outer: bool,
+}
+
 /// The first unread relation can appear after an initial run of read
 /// relations. Positions count from the base source, at zero.
 #[derive(Clone, Copy)]
@@ -110,34 +119,59 @@ impl Chain<'_> {
         prefix: Prefix<'_>,
         ending: Option<&str>,
     ) {
+        self.emit_scoped(out, name, relations, prefix, ending, ScopedDeclarations::default());
+    }
+
+    pub(in super::super) fn emit_scoped(
+        &self,
+        out: &mut String,
+        name: &str,
+        relations: &[CompiledReadRelationSpec],
+        prefix: Prefix<'_>,
+        ending: Option<&str>,
+        declarations: ScopedDeclarations<'_>,
+    ) {
         let bounded = relations.len() <= u64::BITS as usize;
         let mut initial = Vec::new();
-        if let Some(other) = self.first.other {
-            initial.push(format!("( {other} ) {name}_1::0"));
-        }
-        if self.first.bare {
-            let tag = if self.alias == RequiredAlias::None {
-                ""
-            } else {
-                "_needs_alias"
-            };
-            if bounded {
-                for (index, rel) in relations
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, rel)| prefix.permits(0, rel))
-                {
-                    initial.push(format!(
-                        "{} {name}{tag}_1::{:#x}",
-                        rel.tbl_term_name,
-                        1_u64 << index
-                    ));
-                }
-            } else {
-                initial.push(format!("{} {name}{tag}_1::0", prefix.wide_table(0)));
+        let bare_tag = if self.alias == RequiredAlias::None { "" } else { "_needs_alias" };
+        let arg = if declarations.inherit_outer { "_" } else { "0" };
+        let tail = |requires_alias: bool| {
+            let tag = if requires_alias { bare_tag } else { "" };
+            let mut next = Vec::new();
+            if self.max != 0 {
+                next.push(format!("{name}{tag}_1"));
+            }
+            if prefix.required == 0 && tag.is_empty() {
+                next.extend(ending.map(str::to_owned));
+            }
+            next
+        };
+        for next in tail(false) {
+            if let Some(other) = self.first.other {
+                initial.push(format!("( {other} ) {next}::{arg}"));
+            }
+            if let Some(source) = declarations.first {
+                let aliases: Vec<_> = (0..relations.len()).map(|i| {
+                    let mask = if declarations.inherit_outer { format!("set_bit({i})") } else { format!("{:#x}", 1u64 << i) };
+                    format!("wide_alias_decl_{i} {next}::{mask}")
+                }).collect();
+                initial.push(format!("( {source} ) ( {} )", aliases.join(" | ")));
             }
         }
-        let _ = writeln!(out, "{name}: {}", initial.join(" | "));
+        if self.first.bare {
+            for next in tail(true) {
+                if bounded {
+                    for (index, rel) in relations.iter().enumerate().filter(|(_, rel)| prefix.permits(0, rel)) {
+                        let mask = if declarations.inherit_outer { format!("set_bit({index})") } else { format!("{:#x}", 1u64 << index) };
+                        initial.push(format!("{} {next}::{mask}", rel.tbl_term_name));
+                    }
+                } else {
+                    initial.push(format!("{} {next}::0", prefix.wide_table(0)));
+                }
+            }
+        }
+        let signature = if declarations.inherit_outer { "::_" } else { "" };
+        let _ = writeln!(out, "{name}{signature}: {}", initial.join(" | "));
         for hop in 1..=self.max {
             let next = hop + 1;
             if hop < self.max {
@@ -153,11 +187,11 @@ impl Chain<'_> {
                 };
                 let _ = writeln!(out, "{name}_more_{hop}::_: {more} %if le(_, 0xffffffffffffffff)");
             }
-            self.emit_hop(out, name, relations, hop, false, prefix, ending);
+            self.emit_hop(out, name, relations, hop, false, prefix, ending, declarations.later);
             if self.alias == RequiredAlias::Anywhere
                 || (self.alias == RequiredAlias::Second && hop == 1)
             {
-                self.emit_hop(out, name, relations, hop, true, prefix, ending);
+                self.emit_hop(out, name, relations, hop, true, prefix, ending, declarations.later);
             }
         }
     }
@@ -171,6 +205,7 @@ impl Chain<'_> {
         needs_alias: bool,
         prefix: Prefix<'_>,
         ending: Option<&str>,
+        declared_alias: Option<&str>,
     ) {
         let constraint = if hop <= prefix.leading {
             prefix.constraint
@@ -186,7 +221,7 @@ impl Chain<'_> {
             let body = format!("{name}{tag}_{mode}_{hop}");
             modes.push(format!("{op} {body}::_"));
             let mut arms = Vec::new();
-            let other = if needs_alias && self.alias == RequiredAlias::Second {
+            let other = if needs_alias && self.alias == RequiredAlias::Second && ending.is_none() {
                 Some("anal_aliased_rel")
             } else {
                 self.later.other
@@ -201,6 +236,17 @@ impl Chain<'_> {
                 arms.push(format!(
                     "( ( {other} ) {tail}{more} ) %if le(_, 0xffffffffffffffff)"
                 ));
+            }
+            if let Some(source) = declared_alias {
+                let next = if hop < self.max { format!("{name}_more_{hop}") } else { ending.expect("scoped alias continuation").to_owned() };
+                let alias_body = format!("{body}_decl");
+                arms.push(format!("( ( {source} ) {alias_body}::_ ) %if le(_, 0xffffffffffffffff)"));
+                let choices: Vec<_> = (0..relations.len()).map(|i| {
+                    let mask = format!("set_bit({i})");
+                    let condition = constraint_arg(tail, &mask, ending);
+                    format!("wide_alias_decl_{i} {condition} {next}::{mask}")
+                }).collect();
+                let _ = writeln!(out, "{alias_body}::_: {}", choices.join(" | "));
             }
             if self.later.bare
                 && (!needs_alias || (self.alias == RequiredAlias::Anywhere && hop < self.max))
@@ -242,7 +288,7 @@ impl Chain<'_> {
         }
         // Once every bare table has been used, even the next JOIN keyword is
         // impossible. Mask it here so the parser never reaches a dead row.
-        let guard = if self.later.other.is_some() || relations.len() > u64::BITS as usize {
+        let guard = if self.later.other.is_some() || declared_alias.is_some() || relations.len() > u64::BITS as usize {
             "le(_, 0xffffffffffffffff)".to_owned()
         } else if prefix.first_unread.is_some_and(|first| hop <= first) {
             let alternatives: Vec<_> = relations

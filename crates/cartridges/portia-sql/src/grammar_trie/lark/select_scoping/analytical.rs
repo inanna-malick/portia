@@ -216,6 +216,7 @@ pub(super) fn emit_analytical_select(
     join_columns: Option<&std::collections::BTreeSet<&str>>,
     integrated_join_head: bool,
     scoped_catalog: bool,
+    wide_read: bool,
 ) {
     let open_typing = |column: &str| ScopedColumnTyping {
         dialect,

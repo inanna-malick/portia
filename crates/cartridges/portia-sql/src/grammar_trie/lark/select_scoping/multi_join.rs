@@ -386,11 +386,12 @@ pub(super) fn emit_homonym_qualified_join_rules(
         jn_constraint = jn_constraint_rhs,
         wildcard_qual = wildcard_qual,
     );
-    if wide_read {
-        wide::emit(
+    let wide_typing = if wide_read {
+        Some(wide::emit(
             out, rel_specs, dialect,
             [uniq_num_term, uniq_non_num_term, uniq_text_term, uniq_bool_term],
-        );
+            analytical_aliases && dedup_schemas.iter().any(|sc| !sc.columns.is_empty()),
+        ))
     } else {
     emit_from_tails_ord_and_core(
         out,
@@ -405,7 +406,8 @@ pub(super) fn emit_homonym_qualified_join_rules(
         "jn_ordering_term",
         false,
     );
-    }
+        None
+    };
     if !separate_join {
         return;
     }

@@ -108,6 +108,26 @@ pub(super) fn emit_subquery(
     allow_correlation: bool,
     scoped_physical: bool,
 ) {
+    emit_subquery_heads(out, prefix, single_expr, projections, allow_correlation, scoped_physical);
+    let sub = format!("{prefix}subq_");
+    let _ = writeln!(out, "{sub}source: K_FROM {prefix}join_clause ( K_WHERE {predicate} )?\n{sub}group: K_GROUP K_BY {group} ( \",\" {group} ){{0,4}} ( K_HAVING {having} )?");
+    for (kind, term) in ["sc", "agg", "any"].into_iter().zip(ordering) {
+        let _ = writeln!(
+            out,
+            "{sub}ord_{kind}: ( K_ORDER K_BY {term} ( \",\" {term} )? )? subq_limit_opt"
+        );
+    }
+    let _ = writeln!(out, "{sub}from_sc: {sub}source ( {sub}group {sub}ord_any | {sub}ord_sc )\n{sub}from_agg: {sub}source ( {sub}group {sub}ord_any | ( K_HAVING {agg_having} )? {sub}ord_agg )\n{sub}from_grp: {sub}source {sub}group {sub}ord_any");
+}
+
+pub(super) fn emit_subquery_heads(
+    out: &mut String,
+    prefix: &str,
+    single_expr: &str,
+    projections: [&str; 3],
+    allow_correlation: bool,
+    scoped_physical: bool,
+) {
     let sub = format!("{prefix}subq_");
     let from = ["sc", "agg", "grp"].map(|kind| format!("{sub}from_{kind}"));
     emit_capped_projection(
@@ -136,14 +156,6 @@ pub(super) fn emit_subquery(
     };
     let _ = writeln!(out, "{prefix}exists_subquery_stmt: {sub}exists_list | K_SELECT SELECT_MODIFIER? \"1\" {sub}from_sc{extra_exists}{physical_exists}");
     let _ = writeln!(out, "{prefix}subquery_stmt: K_SELECT SELECT_MODIFIER? ( {single_expr} {sub}from_sc | {aggregate} {sub}from_agg ){extra_scalar}{physical_scalar}");
-    let _ = writeln!(out, "{sub}source: K_FROM {prefix}join_clause ( K_WHERE {predicate} )?\n{sub}group: K_GROUP K_BY {group} ( \",\" {group} ){{0,4}} ( K_HAVING {having} )?");
-    for (kind, term) in ["sc", "agg", "any"].into_iter().zip(ordering) {
-        let _ = writeln!(
-            out,
-            "{sub}ord_{kind}: ( K_ORDER K_BY {term} ( \",\" {term} )? )? subq_limit_opt"
-        );
-    }
-    let _ = writeln!(out, "{sub}from_sc: {sub}source ( {sub}group {sub}ord_any | {sub}ord_sc )\n{sub}from_agg: {sub}source ( {sub}group {sub}ord_any | ( K_HAVING {agg_having} )? {sub}ord_agg )\n{sub}from_grp: {sub}source {sub}group {sub}ord_any");
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -562,7 +562,6 @@ fn emit_post(
 }
 
 pub(super) fn emit_inherited_exprs(out: &mut String, typing: &ScopedColumnTyping, wildcard_seen: bool) {
-    use super::super::super::scoped_rules::atoms;
     let mut template = String::new();
     emit_full_scoped_select_exprs(&mut template, "pne_", "pne_sc_", typing, r#""*""#, false);
     emit_from_tails_ord_and_core(
@@ -578,66 +577,11 @@ pub(super) fn emit_inherited_exprs(out: &mut String, typing: &ScopedColumnTyping
         "pne_ordering_term",
         wildcard_seen,
     );
-    // Native Lark rejects a parameter on schema-independent leaves. Propagate
-    // it from guarded columns and nested-query terminals to their callers.
-    let mut inputs = BTreeMap::<&str, Vec<&str>>::new();
-    let mut rule = "";
-    for line in template.lines() {
-        let body = if let Some((name, rhs)) = line
-            .split_once(':')
-            .filter(|(name, _)| name.starts_with("pne_"))
-        {
-            rule = name.trim_end();
-            rhs
-        } else {
-            line
-        };
-        atoms(body, |word, is_atom| {
-            if is_atom && word.starts_with("pne_") {
-                inputs.entry(rule).or_default().push(word);
-            }
-        });
-    }
-    let mut inherited: BTreeSet<_> = inputs
-        .values()
-        .flatten()
-        .copied()
-        .filter(|name| name.starts_with("pne_leaf_") || name.starts_with("pne_nested_"))
-        .collect();
-    loop {
-        let previous = inherited.len();
-        for (&name, deps) in &inputs {
-            if deps.iter().any(|dep| inherited.contains(dep)) {
-                inherited.insert(name);
-            }
-        }
-        if inherited.len() == previous {
-            break;
-        }
-    }
-    for line in template.lines() {
-        let (name, body) = line.split_once(':').unwrap_or(("", line));
-        let name = name.trim_end();
-        // llguidance's native one-use shortcut cannot inline a production
-        // called with a constant parameter. Keep its actual frame entry points.
-        let entry = matches!(
-            name,
-            "pne_sc_expr" | "pne_sc_d0_expr" | "pne_sc_d1_expr"
-        ) || name.starts_with("pne_f_");
-        if entry {
-            let _ = write!(out, "{name}::_: ( ");
-        }
-        atoms(if entry { body } else { line }, |word, is_atom| {
-            out.push_str(word);
-            if is_atom && inherited.contains(word) {
-                out.push_str("::_");
-            }
-        });
-        if entry {
-            out.push_str(" ) %if le(_, 0xffffffffffffffff)");
-        }
-        out.push('\n');
-    }
+    super::super::super::scoped_rules::inherit_parameter(
+        out, &template, "pne_",
+        |name| name.starts_with("pne_leaf_") || name.starts_with("pne_nested_"),
+        |name| matches!(name, "pne_sc_expr" | "pne_sc_d0_expr" | "pne_sc_d1_expr") || name.starts_with("pne_f_"),
+    );
 }
 
 #[cfg(test)]

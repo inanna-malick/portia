@@ -12,7 +12,8 @@ pub(super) fn emit(
     relations: &[CompiledReadRelationSpec],
     dialect: SqlDialectKind,
     unique: [Option<&str>; 4],
-) {
+    analytical: bool,
+) -> ScopedColumnTyping {
     let mut leaf = |kind: usize, name: &str| {
         let mut arms = Vec::new();
         for (index, relation) in relations.iter().enumerate() {
@@ -43,12 +44,13 @@ pub(super) fn emit(
     };
     let typing = ScopedColumnTyping {
         dialect,
-        physical_scope: None,
+        physical_scope: Some(super::super::PhysicalScope::WideFrame),
         num_col_ref_rhs: leaf(0, "num"),
         non_num_col_ref_rhs: leaf(1, "other"),
         text_col_ref_rhs: leaf(2, "text"),
         bool_col_ref_rhs: leaf(3, "bool"),
     };
+    super::super::nested::emit_wide(out, relations, analytical);
     let seen = relations.iter().any(|r| r.unscoped_wildcard_seen);
     super::physical::emit_inherited_exprs(out, &typing, seen);
     out.push_str("wide_on::_: K_ON pne_sc_expr::_ %if le(_, 0xffffffffffffffff)\n");
@@ -84,4 +86,5 @@ pub(super) fn emit(
     }
     // Analytical grouped computations may finish with a bounded compound.
     out.push_str("jn_order_or_limit: ( K_ORDER K_BY jn_ordering_term ( \",\" jn_ordering_term ){0,4} )? limit_tail?\n");
+    typing
 }

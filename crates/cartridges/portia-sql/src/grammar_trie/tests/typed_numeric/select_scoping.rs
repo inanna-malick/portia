@@ -1791,6 +1791,10 @@ fn wide_post_from_qualifiers_follow_the_join_prefix() {
         ("SELECT rel0.val0 FROM rel0 JOIN rel1 ON rel0.val0=rel1.val1 ORDER BY rel2.val2;", false),
         ("SELECT rel0.val0 FROM rel0 ORDER BY rel2.val2;", false),
         ("SELECT rel0.val0 FROM rel0 ORDER BY rel0.val0;", true),
+        ("SELECT rel0.val0 FROM rel0 WHERE EXISTS (SELECT 1 FROM rel1 WHERE rel1.val1=rel0.val0);", true),
+        ("SELECT rel0.val0 FROM rel0 WHERE EXISTS (SELECT 1 FROM rel1 WHERE rel1.val1=rel2.val2);", false),
+        ("SELECT rel0.val0 FROM rel0 WHERE EXISTS (SELECT 1 FROM rel1 JOIN rel2 ON rel0.val0=rel2.val2 WHERE rel1.val1=rel0.val0);", true),
+        ("SELECT rel0.val0 FROM rel0 WHERE EXISTS (SELECT 1 FROM rel1 JOIN rel2 ON rel3.val3=rel2.val2);", false),
     ] {
         assert_eq!(crate::bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(), accepted, "{sql}");
         let verdict = verifier.verify_string_greedy(sql).unwrap();
