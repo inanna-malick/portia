@@ -320,10 +320,19 @@ fn stock_margin_replays_held_out_logits_and_rejects_substituted_observations() -
         .context("missing active arm")?;
     absent.observed_margins.clear();
     absent.sidecar = rewrite("stripped.safetensors", &stripped)?;
-    ensure!(
-        verify(&missing).is_err_and(|e| e.to_string().contains("counterfactual omitted")),
-        "accepted a self-consistent archive without treated output observations"
-    );
+    let orphan = verify(&missing).expect_err("accepted a margin receiver without its contrast");
+    ensure!(orphan.to_string().contains("archived margin receiver differs from its allocated pivot"),
+        "unexpected error for the dangling receiver: {orphan}");
+    missing.stages[0]
+        .deployed
+        .as_mut()
+        .context("missing active arm")?
+        .margin_receivers
+        .clear();
+    let missing = verify(&missing)
+        .expect_err("accepted a self-consistent archive without treated output observations");
+    ensure!(missing.to_string().contains("counterfactual omitted"),
+        "unexpected error for the missing treated contrast: {missing}");
     let mut reversed = active.clone();
     reversed
         .get_mut("observed_margin.0")
@@ -335,10 +344,10 @@ fn stock_margin_replays_held_out_logits_and_rejects_substituted_observations() -
         .as_mut()
         .context("no active margin")?
         .sidecar = rewrite("regressed.safetensors", &reversed)?;
-    ensure!(
-        verify(&regressed).is_err_and(|e| e.to_string().contains("regressed the observed")),
-        "accepted a rehashed archive with harmful treated output"
-    );
+    let regression = verify(&regressed)
+        .expect_err("accepted a rehashed archive with harmful treated output");
+    ensure!(regression.to_string().contains("regressed the observed"),
+        "unexpected error for the harmful treated output: {regression}");
     let changed = rewrite("changed-guard.safetensors", &matrices)?;
     let mut altered = archive.clone();
     altered.stages[0].predecessor.sidecar = changed;
