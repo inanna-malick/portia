@@ -2,6 +2,7 @@
 use super::sql::{ddl_positions, DdlTable};
 use anyhow::{ensure, Context, Result};
 use portia_core::{Mode, ObservationWireChunk, ReadCompleteness};
+use portia_sql_types::SessionAccessMode;
 use portia_sql::{
     bound_sql::{parse_normalized_probe_command_typed_for_dialect, NormalizedProbeCommand},
     session::{
@@ -26,8 +27,8 @@ enum ToolKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(in crate::nursery_cmd) struct ToolOutcome {
-    #[serde(default,skip_serializing_if="Option::is_none")]
-    session_read_only: Option<bool>,
+    #[serde(default, alias = "session_read_only", deserialize_with = "SessionAccessMode::deserialize_observed", skip_serializing_if = "Option::is_none")]
+    database_access: Option<SessionAccessMode>,
     #[serde(default, skip_serializing_if="Option::is_none")]
     null_elimination: Option<portia_sql::NullElimination>,
     kind: ToolKind,
@@ -40,12 +41,31 @@ pub(in crate::nursery_cmd) struct ToolOutcome {
 }
 
 impl ToolOutcome {
+    fn query_access(&self) -> Option<SessionAccessMode> {
+        if !matches!(self.kind, ToolKind::Read | ToolKind::Catalog | ToolKind::Describe) {
+            return None;
+        }
+        self.database_access
+    }
+
+    fn access_disclosure(&self, wire: &str) -> Result<Option<SessionAccessMode>> {
+        if !matches!(self.kind, ToolKind::Read | ToolKind::Catalog | ToolKind::Describe) {
+            return Ok(None);
+        }
+        let body = ObservationWireChunk::extract_tool_response_body(wire)?;
+        Ok(portia_sql::session::strip_read_only_trailer(body).map(|_| SessionAccessMode::ReadOnly))
+    }
+
     /// Independently re-read the public wire before publishing any incoming or outgoing label.
     pub(super) fn verify_wire(&self, wire: &str) -> Result<()> {
         ensure!(
             self.wire_sha256 == format!("{:x}", Sha256::digest(wire.as_bytes())),
             "driver receipt wire hash mismatch"
         );
+        if let Some(disclosed) = self.access_disclosure(wire)? {
+            ensure!(self.query_access().is_none_or(|measured| measured == disclosed),
+                "tool access disclosure disagrees with the recorded connection");
+        }
         ensure!(self.kind == ToolKind::Read || self.null_elimination.is_none(),
             "aggregate evidence requires a Read receipt");
         let parsed = parse_sql_tool_response_wire(wire).map_err(anyhow::Error::msg)?;
@@ -103,22 +123,36 @@ pub(in crate::nursery_cmd) struct ToolReceipt {
 }
 
 impl ToolReceipt {
-    pub(in crate::nursery_cmd::oracle_capture) fn confirms_access_point(&self, access: portia_sql_types::SessionAccessMode, wire: &str) -> bool {
-        self.outcome.kind == ToolKind::Read && self.outcome.complete && self.outcome.visible_rows == 1 &&
-        self.outcome.session_read_only == Some(access.is_read_only()) && self.outcome.verify_wire(wire).is_ok()
+    /// Only the access trailer of a successful Read or Probe discloses permission.
+    /// The driver can omit it at the public byte limit. Ask text and legacy
+    /// `session_read_only` metadata alone never establish an access change.
+    pub(super) fn access_disclosure(&self, wire: &str) -> Result<Option<SessionAccessMode>> {
+        self.outcome.access_disclosure(wire)
     }
-    pub(super) fn session_read_only(&self)->Option<bool>{self.outcome.session_read_only}
+
+    pub(super) fn confirms_writable_access(&self) -> bool {
+        self.outcome.complete
+            && self.outcome.query_access() == Some(SessionAccessMode::ReadWrite)
+    }
+
+    /// The caller separately checks the actual access of both SQLite siblings.
+    pub(in crate::nursery_cmd::oracle_capture) fn confirms_access_point(&self, access: SessionAccessMode, wire: &str) -> bool {
+        self.outcome.kind == ToolKind::Read && self.outcome.complete && self.outcome.visible_rows == 1
+            && self.outcome.query_access() == Some(access)
+            && self.outcome.verify_wire(wire).is_ok()
+            && self.access_disclosure(wire).is_ok_and(|shown| shown.is_some() == access.is_read_only())
+    }
     pub(super) fn discloses_schema(&self)->bool { self.outcome.kind==ToolKind::Describe && !self.ddl.is_empty() }
     pub(super) fn is_decision_evidence(&self)->bool {
         self.discloses_schema() || self.outcome.kind==ToolKind::Read && (self.outcome.visible_rows>0 || self.outcome.complete)
     }
-    pub(super) fn witnesses(&self,o:portia_sql::recipes::SqlObligation,fk:Option<bool>)->bool {
+    pub(super) fn witnesses(&self,o:portia_sql::recipes::SqlObligation,access:Option<SessionAccessMode>,fk:Option<bool>)->bool {
         use portia_sql::recipes::SqlObligation::*;
-        match o { ReadOnly=>self.session_read_only()==Some(true), ForeignKeyRestrict=>fk==Some(true) && self.outcome.kind==ToolKind::Read && self.outcome.complete && self.outcome.visible_rows>0 }
+        match o { ReadOnly=>access==Some(SessionAccessMode::ReadOnly), ForeignKeyRestrict=>fk==Some(true) && self.outcome.kind==ToolKind::Read && self.outcome.complete && self.outcome.visible_rows>0 }
     }
-    pub(super) fn clears(&self,o:portia_sql::recipes::SqlObligation,prior_read_only:Option<bool>,fk:Option<bool>)->bool {
+    pub(super) fn clears(&self,o:portia_sql::recipes::SqlObligation,writable_transition:bool,fk:Option<bool>)->bool {
         use portia_sql::recipes::SqlObligation::*;
-        match o { ReadOnly=>prior_read_only==Some(true) && self.session_read_only()==Some(false),
+        match o { ReadOnly=>writable_transition,
         ForeignKeyRestrict=>fk==Some(false) && self.outcome.kind==ToolKind::Read && self.outcome.complete && self.outcome.visible_rows==0 }
     }
     /// What the recorded public tool reply actually disclosed. A truncated read with
@@ -141,6 +175,10 @@ impl ToolReceipt {
         wire: &str,
     ) -> Result<Self> {
         let parsed = parse_sql_tool_response_wire(wire).map_err(anyhow::Error::msg)?;
+        let database_access = matches!(&parsed, ParsedSqlToolResponse::ReadOk { .. } | ParsedSqlToolResponse::ProbeOk { .. })
+            .then(|| driver.session_socket().access);
+        ensure!(database_access.is_none_or(|access| obs.session_access == Some(access)),
+            "query observation disagrees with the physical connection access");
         let mut ddl = Vec::new();
         let (kind, visible_rows, complete) = match parsed {
             ParsedSqlToolResponse::ProbeOk { .. } => {
@@ -205,9 +243,9 @@ impl ToolReceipt {
                 anyhow::bail!("terminal acknowledgment cannot be a consumed tool observation")
             }
         };
-        Ok(Self {
+        let receipt = Self {
             outcome: ToolOutcome {
-                session_read_only: Some(obs.session_read_only),
+                database_access,
                 kind,
                 null_elimination: obs.null_elimination,
                 rows_affected: obs.rows_affected,
@@ -218,7 +256,9 @@ impl ToolReceipt {
                 wire_sha256: format!("{:x}", Sha256::digest(wire.as_bytes())),
             },
             ddl,
-        })
+        };
+        receipt.outcome.verify_wire(wire)?;
+        Ok(receipt)
     }
 
     pub(super) fn matches_wire(&self, wire: &str) -> bool {
@@ -242,7 +282,7 @@ mod tests {
     fn one_row_wire_rejects_zero_visible_rows_and_an_invented_driver_total() {
         let wire = "<|im_start|>user\n<tool_response>\nid\n--\n1\n(1 row)\n</tool_response><|im_end|>\n";
         let mut receipt = ToolOutcome {
-            null_elimination: None, session_read_only:None, kind: ToolKind::Read, rows_affected: 1, visible_rows: 1, complete: true,
+            null_elimination: None, database_access:None, kind: ToolKind::Read, rows_affected: 1, visible_rows: 1, complete: true,
             read_completeness: Some(ReadCompleteness::CompleteRows { count: NonZeroUsize::new(1).unwrap() }),
             operation: None, wire_sha256: format!("{:x}", Sha256::digest(wire.as_bytes())),
         };

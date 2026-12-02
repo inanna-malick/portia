@@ -156,7 +156,9 @@ pub fn format_observation_wire_chunk(obs: &DriverObservation) -> Result<Observat
             Mode::Probe => {
                 let mut body = obs.probe_wire_sql().ok_or_else(|| anyhow::anyhow!("successful SQL probe lacks its delivered catalog or DDL"))?.to_owned();
                 if probe_ends_with_reserved_line(&body) { body.push('\\'); }
-                if obs.session_read_only { append_if_fits(&mut body, READ_ONLY_TRAILER, MAX_WIRE_PROBE_BYTES); }
+                if obs.session_access == Some(portia_sql_types::SessionAccessMode::ReadOnly) {
+                    append_if_fits(&mut body, READ_ONLY_TRAILER, MAX_WIRE_PROBE_BYTES);
+                }
                 body
             }
             Mode::Read => {
@@ -202,7 +204,9 @@ pub fn format_observation_wire_chunk(obs: &DriverObservation) -> Result<Observat
                     if let Some(receipts) = obs.task_committed_writes() {
                         append_if_fits(&mut body, &transaction_trailer(receipts), MAX_WIRE_OBSERVATION_BYTES);
                     }
-                    if obs.session_read_only { append_if_fits(&mut body, READ_ONLY_TRAILER, MAX_WIRE_OBSERVATION_BYTES); }
+                    if obs.session_access == Some(portia_sql_types::SessionAccessMode::ReadOnly) {
+                        append_if_fits(&mut body, READ_ONLY_TRAILER, MAX_WIRE_OBSERVATION_BYTES);
+                    }
                 }
                 body
             }

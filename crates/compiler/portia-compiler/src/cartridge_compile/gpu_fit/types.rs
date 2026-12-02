@@ -252,6 +252,10 @@ pub struct EntryHeadwindSupport {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PhysicalFitHistories {
+    /// Exact report bytes and their sealed CalibrationTrain bank, including reports
+    /// whose verified rooms contributed no additional router rows.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rollout_reports: BTreeMap<String, String>,
     /// Imported router rows index the same physical activation matrices as reference rows.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub rollout_rows: BTreeMap<usize, RolloutRowSource>,
@@ -288,6 +292,9 @@ pub struct RolloutRowSource {
     pub report_sha256: String,
     pub bank_sha256: String,
     pub transcript_sha256: String,
+    /// Other authenticated reports observing this same fork, each with its own room seal.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub additional_report_transcripts: BTreeMap<String, String>,
     pub pre_action_sqlite_sha256: String,
     pub tree_id: String,
     pub node_id: usize,
@@ -302,7 +309,7 @@ impl FitEvidence {
     pub fn semantic_binding(&self) -> Result<Option<Vec<f64>>, serde_json::Error> {
         use sha2::{Digest, Sha256};
         let histories = &self.physical_histories;
-        if histories.semantic_twins.is_empty() && histories.rollout_rows.is_empty()
+        if histories.semantic_twins.is_empty() && histories.rollout_rows.is_empty() && histories.rollout_reports.is_empty()
             && histories.entry_headwinds.is_empty() && histories.precommitment.is_empty() {
             return Ok(None);
         }
@@ -330,7 +337,7 @@ impl PhysicalFitHistories {
         Ok(Some(hash.finalize().iter().map(|&b| f64::from(b)).collect()))
     }
 
-    pub fn is_empty(&self) -> bool { self.rollout_rows.is_empty() && self.tapes.is_empty() && self.rows.is_empty() && self.receiver_rows.is_empty() && self.native_cursors.is_empty() && self.relational.is_empty() && self.semantic_twins.is_empty() && self.entry_headwinds.is_empty() && self.precommitment.is_empty() }
+    pub fn is_empty(&self) -> bool { self.rollout_rows.is_empty() && self.rollout_reports.is_empty() && self.tapes.is_empty() && self.rows.is_empty() && self.receiver_rows.is_empty() && self.native_cursors.is_empty() && self.relational.is_empty() && self.semantic_twins.is_empty() && self.entry_headwinds.is_empty() && self.precommitment.is_empty() }
 
     pub fn from_stages(stages:BTreeMap<String,Vec<Option<crate::lowering::CaptureHistory>>>) -> Self {
         let mut interned=BTreeMap::new();

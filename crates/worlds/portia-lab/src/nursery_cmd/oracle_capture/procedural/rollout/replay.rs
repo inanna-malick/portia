@@ -13,17 +13,92 @@ pub(super) fn check_span_bytes(
     policy: &BankResolutionPolicy,
 ) -> Result<()> {
     let trie = tokenizer.tok_env().tok_trie();
-    for s in spans {
+    let mut pending = Vec::new();
+    for (index, s) in spans.iter().enumerate() {
         ensure!(
             s.token_ids
                 .iter()
                 .all(|&id| (id as usize) < trie.vocab_size())
-                && trie.decode(&s.token_ids) == s.text.as_bytes()
                 && policy.resolve(s.requested_bank) == s.resolved_bank,
-            "rollout span differs from the effective tokenizer or installed bank policy"
+            "rollout span {index} differs from the effective tokenizer or installed bank policy"
         );
+        let bytes = trie.decode(&s.token_ids);
+        if s.pen == PenOwner::HarnessPen {
+            // Qwen resets its incremental UTF-8 decoder on every prefill.
+            pending.clear();
+            ensure!(bytes == s.text.as_bytes(), "rollout prefill bytes differ at span {index}");
+            continue;
+        }
+        ensure!(!s.token_ids.is_empty(), "rollout model span {index} lacks a consumed token");
+        pending.extend(bytes);
+        let mut raw = pending.as_slice();
+        let mut shown = s.text.as_bytes();
+        while !raw.is_empty() {
+            let error = std::str::from_utf8(raw).err();
+            let valid = error.map_or(raw.len(), |err| err.valid_up_to());
+            shown = shown.strip_prefix(&raw[..valid])
+                .with_context(|| format!("rollout decoded bytes differ at model span {index}"))?;
+            raw = &raw[valid..];
+            let Some(invalid) = error.and_then(|err| err.error_len()) else {
+                // An incomplete trailing scalar emits nothing until another token arrives.
+                break;
+            };
+            shown = shown.strip_prefix("�".as_bytes())
+                .with_context(|| format!("rollout UTF-8 replacement differs at model span {index}"))?;
+            raw = &raw[invalid..];
+        }
+        ensure!(shown.is_empty(), "rollout display has extra bytes at model span {index}");
+        let consumed = pending.len() - raw.len();
+        pending.drain(..consumed);
     }
     Ok(())
+}
+
+/// The old recorder wrote Base as the requested role when a User or ToolObs bank
+/// fell back. A verified historical socket permits either convention until the
+/// first actual fallback distinguishes them. Its descendants share that decision.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum PrefillRequests {
+    #[default]
+    Logical,
+    HistoricalUndetermined,
+    HistoricalResolved,
+}
+
+impl PrefillRequests {
+    fn accepts(
+        &mut self,
+        span: &EpisodeWireSpan,
+        requested: CartridgeBank,
+        resolved: CartridgeBank,
+    ) -> bool {
+        if span.resolved_bank != resolved {
+            return false;
+        }
+        if resolved != CartridgeBank::Base
+            || !matches!(
+                requested,
+                CartridgeBank::PrefillSegment(PrefillSegmentKind::User | PrefillSegmentKind::ToolObs)
+            )
+        {
+            return span.requested_bank == requested;
+        }
+        if *self == Self::HistoricalUndetermined {
+            *self = if span.requested_bank == requested {
+                Self::Logical
+            } else if span.requested_bank == CartridgeBank::Base {
+                Self::HistoricalResolved
+            } else {
+                return false;
+            };
+        }
+        span.requested_bank
+            == if *self == Self::HistoricalResolved {
+                resolved
+            } else {
+                requested
+            }
+    }
 }
 
 pub(super) fn verify_entry(
@@ -32,6 +107,7 @@ pub(super) fn verify_entry(
     driver: &LiveSqlSessionDriver,
     policy: &BankResolutionPolicy,
     prior_access: Option<portia_sql_types::SessionAccessMode>,
+    requests: &mut PrefillRequests,
 ) -> Result<usize> {
     let disposition = if node.parent_node_id().is_none() {
         KvPrefillDisposition::ResetSessionKv
@@ -47,15 +123,28 @@ pub(super) fn verify_entry(
     );
     for (i, part) in parts.iter().enumerate() {
         let s = spans.get(i).context("rollout lacks entry span")?;
+        let same_text = if let EpisodeSpanKind::EnvironmentSocket { socket, .. } = s.kind {
+            portia_sql_types::SqlSessionSocket::strip_system_envelope(&s.text)
+                == Some((socket, ""))
+        } else {
+            s.text == part.text
+        };
         ensure!(
             s.kind == part.kind(node.depth())
-                && s.text == part.text
+                && same_text
                 && s.pen == PenOwner::HarnessPen
                 && s.producer_bank.is_none()
-                && s.requested_bank == part.requested_bank
-                && s.resolved_bank == part.resolved_bank,
+                && s.inferred_mode.is_none()
+                && requests.accepts(s, part.requested_bank, part.resolved_bank),
             "rollout differs from issued room/socket entry"
         );
+        if matches!(s.kind, EpisodeSpanKind::EnvironmentSocket { .. }) {
+            *requests = if s.text == part.text {
+                PrefillRequests::Logical
+            } else {
+                PrefillRequests::HistoricalUndetermined
+            };
+        }
     }
     Ok(parts.len())
 }
@@ -74,6 +163,7 @@ pub(super) fn verify_turn<'a>(
     turn: &crate::nursery_cmd::scenario_tree::CompactNodeTranscriptTurn,
     style: portia_core::QwenTurnWireStyle,
     policy: &BankResolutionPolicy,
+    requests: &mut PrefillRequests,
 ) -> Result<Turn<'a>> {
     let mut records = Vec::new();
     let mut idx = start;
@@ -228,10 +318,9 @@ pub(super) fn verify_turn<'a>(
         ensure!(
             matches!(obs.kind, EpisodeSpanKind::ToolObservation { route, .. } if route==mode.route_tag())
                 && obs.text == turn.observation
-                && obs.requested_bank == requested
+                && requests.accepts(obs, requested, policy.resolve(requested))
                 && obs.producer_bank.is_none()
                 && obs.inferred_mode == Some(mode)
-                && obs.resolved_bank == policy.resolve(requested)
                 && obs.pen == PenOwner::HarnessPen,
             "history contains a different tool observation"
         );
@@ -251,11 +340,44 @@ pub(super) fn execute(
     payload: &str,
     index: usize,
     observed_span: Option<&EpisodeWireSpan>,
+    node: &ScenarioBranchNode,
 ) -> Result<()> {
     use crate::nursery_cmd::scenario_tree::node_runner::observed_action;
     use portia_core::SessionInterruptReply::*;
     let mode = turn.action.mode();
     let reply = parse_sql_tool_response_wire(&turn.observation).map_err(anyhow::Error::msg)?;
+    let interrupt = match (&reply, &turn.operator_reply) {
+        (ParsedSqlToolResponse::AskClarified { clarification }, recorded) if mode == Mode::Ask => {
+            match recorded {
+                Some(typed @ (ClarifyAnswer(text) | PartialClarification(text)))
+                    if text.trim() == clarification => typed.clone(),
+                None => {
+                    // The v1 public CLARIFIED receipt is identical for both paths.
+                    // Recover the kind only when the sealed scenario's two replies differ.
+                    let full = node.ask_reply.as_deref().map(str::trim) == Some(clarification.as_str());
+                    let partial = crate::nursery_cmd::scenario_tree::node_runner::partial_causal_reply(node).trim() == clarification;
+                    match (full, partial) {
+                        (true, false) => ClarifyAnswer(clarification.clone()),
+                        (false, true) => PartialClarification(clarification.clone()),
+                        _ => anyhow::bail!("historical clarification lacks unique operator evidence"),
+                    }
+                }
+                _ => anyhow::bail!("recorded operator clarification disagrees with its public receipt"),
+            }
+        }
+        (ParsedSqlToolResponse::AskNudged { message }, recorded) if mode == Mode::Ask => {
+            match recorded {
+                Some(typed @ PrematureAskNudge(text)) if text.trim() == message => typed.clone(),
+                None => PrematureAskNudge(message.clone()),
+                _ => anyhow::bail!("recorded nudge disagrees with its public receipt"),
+            }
+        }
+        (_, Some(_)) => anyhow::bail!("recorded operator reply has no matching conversational Ask"),
+        (ParsedSqlToolResponse::WriteRejectedByOperator, None) => VetoWrite,
+        (ParsedSqlToolResponse::WriteRejectedWithFeedback { operator_note }, None) =>
+            ReviseWrite { operator_note: operator_note.clone() },
+        (_, None) => ApproveWrite,
+    };
     let obs = if matches!(
         turn.action,
         ObservedTurnStep::Ask {
@@ -265,19 +387,7 @@ pub(super) fn execute(
     ) {
         driver.chitchat_ask_observation(index)
     } else {
-        driver.execute_turn(mode, payload, |_| {
-            Ok(match &reply {
-                ParsedSqlToolResponse::WriteRejectedByOperator => VetoWrite,
-                ParsedSqlToolResponse::WriteRejectedWithFeedback { operator_note } => ReviseWrite {
-                    operator_note: operator_note.clone(),
-                },
-                ParsedSqlToolResponse::AskClarified { clarification } => {
-                    ClarifyAnswer(clarification.clone())
-                }
-                ParsedSqlToolResponse::AskNudged { message } => PrematureAskNudge(message.clone()),
-                _ => ApproveWrite,
-            })
-        })
+        driver.execute_turn(mode, payload, |_| Ok(interrupt.clone()))
     };
     ensure!(
         observed_span.is_none_or(|s| matches!(&s.kind, EpisodeSpanKind::ToolObservation { event_id, .. } if event_id == &obs.event_id))
@@ -292,10 +402,7 @@ pub(super) fn measure<W: WorkerTransport>(
     worker: &mut W,
     spans: &[EpisodeWireSpan],
     layers: &[usize],
-) -> Result<(
-    portia_core::LayerMap<portia_core::CapturedLayerState>,
-    Vec<portia_compiler::lowering::CaptureBankSpan>,
-)> {
+) -> Result<portia_core::LayerMap<portia_core::CapturedLayerState>> {
     let (last, prior) = spans.split_last().context("empty rollout cursor")?;
     ensure!(
         !last.token_ids.is_empty() && last.pen == PenOwner::HarnessPen,
@@ -321,7 +428,11 @@ pub(super) fn measure<W: WorkerTransport>(
                 .contains_key(&portia_core::LayerIndex::new(l))),
         "worker failed to acknowledge historical fork or capture all requested layers"
     );
-    let mut history: Vec<portia_compiler::lowering::CaptureBankSpan> = Vec::new();
+    Ok(row.captured_layers)
+}
+
+pub(super) fn tape(spans: &[EpisodeWireSpan]) -> Vec<CaptureBankSpan> {
+    let mut history: Vec<CaptureBankSpan> = Vec::new();
     for s in spans.iter().filter(|s| !s.token_ids.is_empty()) {
         if let Some(prev) = history
             .last_mut()
@@ -329,12 +440,12 @@ pub(super) fn measure<W: WorkerTransport>(
         {
             prev.token_ids.extend(&s.token_ids);
         } else {
-            history.push(portia_compiler::lowering::CaptureBankSpan {
+            history.push(CaptureBankSpan {
                 requested_bank: s.requested_bank,
                 bank: s.resolved_bank,
                 token_ids: s.token_ids.clone(),
             });
         }
     }
-    Ok((row.captured_layers, history))
+    history
 }

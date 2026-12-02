@@ -86,8 +86,8 @@ pub(super) fn fit_evidence(units: &[ProceduralHarvestWorkUnit], harvester: &supe
                 let fold = CalibrationWorldFingerprint::evidence_fold(*trajectory);
                 let history = match interned.entry((row, role)) {
                     std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
-                    std::collections::btree_map::Entry::Vacant(entry) => *entry.insert(origins.prefix(row)?.or_else(|| rollouts.get(&row).map(|(_,spans)|spans.clone())).map(|spans| {
-                        let index = evidence.physical_histories.tapes.len();
+                    std::collections::btree_map::Entry::Vacant(entry) => *entry.insert(origins.prefix(row)?.or_else(|| rollouts.by_row.get(&row).map(|(_,spans)|spans.clone())).map(|spans| {
+                    let index = evidence.physical_histories.tapes.len();
                         evidence.physical_histories.tapes.push(portia_compiler::lowering::CaptureHistory { intervention: None,
                             world_id:world_id.clone(), pack:pack.clone(), fold, role, spans,
                         });
@@ -101,7 +101,8 @@ pub(super) fn fit_evidence(units: &[ProceduralHarvestWorkUnit], harvester: &supe
         ensure!(evidence.stages.insert(ob.obligation_id.clone(),selected).is_none(),"repeated calibration obligation");
         evidence.physical_histories.rows.insert(ob.obligation_id.clone(), histories);
     }
-    evidence.physical_histories.rollout_rows = rollouts.iter().map(|(&row,(source,_))|(row,source.clone())).collect();
+    evidence.physical_histories.rollout_reports = rollouts.reports.clone();
+    evidence.physical_histories.rollout_rows = rollouts.by_row.iter().map(|(&row,(source,_))|(row,source.clone())).collect();
     operands::record_native_origins(plan, &mut evidence, decision_evidence, &worlds, rows, pairs, rejected)?;
     Ok(evidence)
 }

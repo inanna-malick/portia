@@ -49,7 +49,7 @@ pub(in crate::nursery_cmd) const fn premature_ask_nudge_for_channel(
 }
 
 /// A partial reply must keep both re-asking and the operator's choice open.
-pub(super) fn partial_causal_reply(node: &ScenarioBranchNode) -> &str {
+pub(in crate::nursery_cmd) fn partial_causal_reply(node: &ScenarioBranchNode) -> &str {
     if let Some(reply) = node.scenario.ask_grounding.as_ref()
         .and_then(|rule| rule.otherwise_reply.as_deref())
         .filter(|text| !text.trim().is_empty() && Some(text.trim()) != node.ask_reply.as_deref().map(str::trim))

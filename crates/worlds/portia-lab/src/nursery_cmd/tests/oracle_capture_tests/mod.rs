@@ -5,6 +5,7 @@ mod e2e;
 pub(super) mod fixture;
 mod operational;
 mod parallel_jobs;
+mod rollout_reports;
 mod signed_wire;
 
 /// Publish two independent calibration roots for the CLI's PostThinkDirect worker smoke.
@@ -26,17 +27,24 @@ fn write_two_dispatch_root_postthink_bank() -> anyhow::Result<()> {
 fn write_postthink_smoke_bank(
     family: Option<portia_nursery::procedural_sql::ArcTemplate>,
 ) -> anyhow::Result<()> {
+    use anyhow::Context;
+    let path = std::path::PathBuf::from(
+        std::env::var_os("PORTIA_POSTTHINK_SMOKE_BANK")
+            .context("PORTIA_POSTTHINK_SMOKE_BANK must name the output bank")?,
+    );
+    write_postthink_smoke_bank_at(&path, family)
+}
+
+fn write_postthink_smoke_bank_at(
+    path: &std::path::Path,
+    family: Option<portia_nursery::procedural_sql::ArcTemplate>,
+) -> anyhow::Result<()> {
     use crate::nursery_cmd::{
         build_calibration_scenario_bank, load_scenario_bank_json, save_verified_scenario_bank_json,
         DEFAULT_ORACLE_CAPTURE_SEED,
     };
     use anyhow::Context;
-    use std::{collections::BTreeSet, path::PathBuf};
-
-    let path = PathBuf::from(
-        std::env::var_os("PORTIA_POSTTHINK_SMOKE_BANK")
-            .context("PORTIA_POSTTHINK_SMOKE_BANK must name the output bank")?,
-    );
+    use std::collections::BTreeSet;
     let world_count = family.map_or(2, |_| {
         portia_nursery::procedural_sql::ArcTemplate::REPORTED.len() + 1
     });
@@ -81,8 +89,8 @@ fn write_postthink_smoke_bank(
         tree.max_depth = 1;
         tree.branch_factor = 1;
     }
-    save_verified_scenario_bank_json(&bank, &path)?;
-    let loaded = load_scenario_bank_json(&path)?;
+    save_verified_scenario_bank_json(&bank, path)?;
+    let loaded = load_scenario_bank_json(path)?;
     anyhow::ensure!(
         loaded.trees == bank.trees,
         "persisted calibration roots differ from procedural source"

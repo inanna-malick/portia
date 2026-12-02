@@ -36,6 +36,7 @@ pub(super) fn effective_node_turn_budget(configured_max_turns: usize, table_coun
 }
 
 pub(in crate::nursery_cmd) struct LiveRoomRunOutcome {
+    pub(super) operator_replies: std::collections::BTreeMap<usize, portia_core::SessionInterruptReply>,
     pub(super) ask_reviews: Vec<super::super::rubric::spec_defect::SpecDefectReview>,
     pub(super) events: Vec<SessionEvent<DriverObservation>>,
     pub(super) awaiting_clarification: bool,
@@ -46,6 +47,7 @@ pub(in crate::nursery_cmd) struct LiveRoomRunOutcome {
 impl LiveRoomRunOutcome {
     pub(super) fn aborted(err: &anyhow::Error) -> Self {
         Self {
+            operator_replies: Default::default(),
             ask_reviews: Vec::new(), events: Vec::new(),
             awaiting_clarification: false,
             abort_diag: Some(build_abort_diagnostic(err, &InFlightTurnTracker::default())),
@@ -290,6 +292,7 @@ pub(super) fn run_self_check_reference_steps(
     ask_context: super::review::AskReviewContext<'_>,
 ) -> Result<LiveRoomRunOutcome> {
     let mut events = Vec::with_capacity(node.reference_steps.len());
+    let mut operator_replies = std::collections::BTreeMap::new();
     let mut awaiting_clarification = false;
 
     let mut clarification =
@@ -342,7 +345,11 @@ pub(super) fn run_self_check_reference_steps(
             (_, StepDriverEffect::Execute { .. }) => {
                 if step.mode == Mode::Ask {
                     if let Some(reply) = clarification.reply_to(node, driver.backend(), &step.payload, ask_context, None)?.resume() {
-                        driver.execute_turn(step.mode, &step.payload, |_| Ok(reply.clone()))
+                        let observation = driver.execute_turn(step.mode, &step.payload, |_| Ok(reply.clone()));
+                        if observation.ok {
+                            operator_replies.insert(idx, reply);
+                        }
+                        observation
                     } else {
                         awaiting_clarification = true;
                         driver.chitchat_ask_observation(idx)
@@ -367,7 +374,7 @@ pub(super) fn run_self_check_reference_steps(
         });
     }
 
-    Ok(LiveRoomRunOutcome { events, awaiting_clarification, ask_reviews: clarification.reviews, abort_diag: None, live_spans: Vec::new() })
+    Ok(LiveRoomRunOutcome { events, operator_replies, awaiting_clarification, ask_reviews: clarification.reviews, abort_diag: None, live_spans: Vec::new() })
 }
 
 pub(super) fn emit_completed_room_replay_spans(

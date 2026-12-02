@@ -2,6 +2,7 @@
 //! and evidence as one immutable directory, then resume in the original tree and row order.
 mod rejected;
 mod source;
+mod worker;
 #[cfg(test)]
 pub(super) use source::checkpoint_files;
 mod tokenizer;
@@ -10,7 +11,7 @@ pub(in crate::nursery_cmd) use tokenizer::{encode_span, mode_first_tokens};
 pub(super) use portia_arch::bpe_encoder::TokenizerBinding;
 pub(super) use tokenizer::CaptureTokenizer;
 use super::{
-    parallel::HarvesterShard, procedural::ProceduralHarvestWorkUnit, HarvestGeometrySetup,
+    parallel::HarvesterShard, procedural::{rollout::RegisteredReports, ProceduralHarvestWorkUnit}, HarvestGeometrySetup,
     OracleCaptureHarvestConfig,
 };
 use anyhow::{ensure, Context, Result};
@@ -21,6 +22,7 @@ use std::{
     fs::File,
     io::{BufReader, BufWriter, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 const MATRIX_FILES: [&str; 4] = ["pre.f64", "residual.f64", "aux-pre.f64", "aux-residual.f64"];
@@ -54,10 +56,15 @@ fn write_synced<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 }
 
 pub(super) struct Checkpoints {
-    _lock: File,
+    _output_lock: File,
+    _reference_lock: File,
     dir: PathBuf,
+    publication_dir: PathBuf,
+    reusable: bool,
+    trees_acquired: AtomicUsize,
+    trees_reused: AtomicUsize,
     pub(super) output: PathBuf,
-    pub(super) rollout_sha256: Option<String>,
+    pub(super) rollout_reports: RegisteredReports,
     identity: String,
     units: Vec<String>,
     worker_slots: std::collections::BTreeMap<usize, String>,
@@ -84,10 +91,28 @@ impl Checkpoints {
             .open(parts.join("lock"))?;
         lock.try_lock()
             .with_context(|| format!("capture output {} is already in use", output.display()))?;
+        // The frozen reports belong only to this publication. Every reference
+        // tree can be reconstructed and authenticated before any report rows
+        // are appended to its in-memory copy.
+        ensure!(config.rollout_reports.iter().all(|(_, bank)| config.reference_bank_sha256.as_ref().is_none_or(|expected| expected == bank)),
+            "rollout report registration differs from the opened reference bank");
+        let rollout_reports = RegisteredReports::new(&config.rollout_reports)?;
         let source = source::Source::new(setup, config, units, workers)?;
         let identity = source::digest(&source)?;
-        let dir = source.run_dir(&parts, &identity)?;
+        let reference_root = if source.stable_producer {
+            output_parent(output).join(".portia-reference-captures")
+        } else {
+            parts.clone()
+        };
+        std::fs::create_dir_all(&reference_root)?;
+        File::open(output_parent(output))?.sync_all()?;
+        let dir = source.run_dir(&reference_root, &identity)?;
         std::fs::create_dir_all(&dir)?;
+        // Sibling outputs may request the same physical source concurrently.
+        // Serialize that source only; unrelated banks and models can acquire in parallel.
+        let reference_lock = File::options().create(true).truncate(false).read(true).write(true)
+            .open(dir.join("lock"))?;
+        reference_lock.lock().with_context(|| format!("locking reference capture {}", dir.display()))?;
         let binding = dir.join("source.json");
         if binding.exists() {
             let value: serde_json::Value =
@@ -114,12 +139,17 @@ impl Checkpoints {
             }
         }
         File::open(&dir)?.sync_all()?;
-        File::open(&parts)?.sync_all()?;
+        File::open(&reference_root)?.sync_all()?;
         Ok(Self {
-            _lock: lock,
+            _output_lock: lock,
+            _reference_lock: reference_lock,
             dir,
+            publication_dir: parts,
+            reusable: source.stable_producer,
+            trees_acquired: AtomicUsize::new(0),
+            trees_reused: AtomicUsize::new(0),
             output: output.to_owned(),
-            rollout_sha256: source.rollout.map(|(hash, _)| hash),
+            rollout_reports,
             identity,
             units: source.units,
             worker_slots: source.worker_slots,
@@ -135,7 +165,7 @@ impl Checkpoints {
         harvest: impl FnOnce() -> Result<HarvesterShard>,
     ) -> Result<HarvesterShard> {
         let dir = self.dir.join(format!("tree_{index:04}"));
-        if dir.exists() {
+        if dir.join("complete.json").try_exists()? {
             let shard = self.restore(index, &dir).with_context(|| {
                 format!(
                     "invalid completed capture tree {index} at {}",
@@ -147,7 +177,14 @@ impl Checkpoints {
                 index + 1,
                 self.units.len()
             );
+            self.trees_reused.fetch_add(1, Ordering::Relaxed);
             return Ok(shard);
+        }
+        // An uncommitted tree has no witness for any of its rows. Reacquire
+        // that unit; a *committed* checksum mismatch above remains an error.
+        if dir.try_exists()? {
+            std::fs::remove_dir_all(&dir)
+                .with_context(|| format!("discarding incomplete reference tree {}", dir.display()))?;
         }
         let mut shard = match harvest() {
             Ok(shard) => shard,
@@ -186,6 +223,7 @@ impl Checkpoints {
         File::open(tmp)?.sync_all()?;
         std::fs::rename(tmp, &dir)?;
         File::open(&self.dir)?.sync_all()?;
+        self.trees_acquired.fetch_add(1, Ordering::Relaxed);
         eprintln!(
             "[oracle-capture] checkpointed tree {} of {} ({} captured rows)",
             index + 1,
@@ -193,6 +231,10 @@ impl Checkpoints {
             rows[0]
         );
         Ok(shard)
+    }
+
+    pub(super) fn reference_tree_counts(&self) -> (usize, usize) {
+        (self.trees_acquired.load(Ordering::Relaxed), self.trees_reused.load(Ordering::Relaxed))
     }
 
     fn restore(&self, index: usize, dir: &Path) -> Result<HarvesterShard> {
@@ -226,7 +268,7 @@ impl Checkpoints {
     }
 
     pub(super) fn pending_sidecar(&self) -> PathBuf {
-        self.dir.join("activations.pending")
+        self.publication_dir.join("activations.pending")
     }
 
     /// Keep the original filename on fresh captures. When a previous publication still
@@ -254,7 +296,7 @@ impl Checkpoints {
 
     /// Publish complete, fsynced bytes before replacing the one public JSON pointer.
     pub(super) fn publish(&self, sidecar: &str, metadata: &impl Serialize) -> Result<()> {
-        let staged = self.dir.join("metadata.pending");
+        let staged = self.publication_dir.join("metadata.pending");
         let mut writer = BufWriter::new(File::create(&staged)?);
         serde_json::to_writer(&mut writer, metadata)?;
         writer.flush()?;
@@ -271,7 +313,10 @@ impl Checkpoints {
     }
 
     pub(super) fn finish(&self) -> Result<()> {
-        std::fs::remove_dir_all(&self.dir).context("releasing completed capture checkpoints")
+        if !self.reusable {
+            std::fs::remove_dir_all(&self.dir).context("releasing opaque reference capture")?;
+        }
+        Ok(())
     }
 }
 
@@ -293,8 +338,13 @@ mod tests {
         std::fs::create_dir(&dir)?;
         let output = tmp.path().join("capture.json");
         let store = Checkpoints {
-            rollout_sha256: None,
-            _lock: File::create_new(tmp.path().join("lock"))?,
+            rollout_reports: RegisteredReports::default(),
+            _output_lock: File::create_new(tmp.path().join("output-lock"))?,
+            _reference_lock: File::create_new(tmp.path().join("reference-lock"))?,
+            publication_dir: dir.clone(),
+            reusable: true,
+            trees_acquired: AtomicUsize::new(0),
+            trees_reused: AtomicUsize::new(0),
             dir,
             output: output.clone(),
             identity: String::new(),

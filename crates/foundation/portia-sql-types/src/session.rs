@@ -80,6 +80,24 @@ pub enum SessionAccessMode {
 }
 
 impl SessionAccessMode {
+    /// Read typed observation access and old read-only flags. The old false
+    /// default also appeared on Ask and other nondisclosing turns.
+    pub fn deserialize_observed<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Self>, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Observed {
+            Mode(SessionAccessMode),
+            LegacyReadOnly(bool),
+        }
+        Ok(match Option::<Observed>::deserialize(deserializer)? {
+            Some(Observed::Mode(mode)) => Some(mode),
+            Some(Observed::LegacyReadOnly(true)) => Some(Self::ReadOnly),
+            Some(Observed::LegacyReadOnly(false)) | None => None,
+        })
+    }
+
     #[must_use]
     pub const fn is_read_only(self) -> bool {
         matches!(self, Self::ReadOnly)

@@ -989,11 +989,18 @@ fn calibration_rollout_record_and_import_require_distinct_live_train_operations(
     let record = ["--record-calibration-rollout", "--load-bank-json", "train.json", "--out-json", "tape.json", "--structural-only"];
     assert!(matches!(lower(&record).unwrap(), NurseryCommandMode::EvalSweep { record_calibration_rollout: true, .. }));
     let import = ["--oracle-capture-out", "capture.json", "--rollout-report", "tape.json", "--load-bank-json", "train.json"];
-    assert!(matches!(lower(&import).unwrap(), NurseryCommandMode::HarvestOracleCapture { rollout_report: Some(_), .. }));
+    assert!(matches!(lower(&["--oracle-capture-out", "capture.json"]).unwrap(),
+        NurseryCommandMode::HarvestOracleCapture { rollout_reports, .. } if rollout_reports.is_empty()));
+    assert!(matches!(lower(&import).unwrap(), NurseryCommandMode::HarvestOracleCapture { rollout_reports, .. }
+        if rollout_reports == [std::path::Path::new("tape.json")]));
     let combined = [&import[..], &["--precommitment-files", "habits.json", "--receiver-rails", "rails.json"]].concat();
     assert!(matches!(lower(&combined).unwrap(), NurseryCommandMode::HarvestOracleCapture {
-        rollout_report: Some(rollout), precommitment_files: Some(habits), receiver_rails: Some(rails), ..
-    } if rollout.to_str() == Some("tape.json") && habits.to_str() == Some("habits.json") && rails.to_str() == Some("rails.json")));
+        rollout_reports, precommitment_files: Some(habits), receiver_rails: Some(rails), ..
+    } if rollout_reports == [std::path::Path::new("tape.json")] && habits.to_str() == Some("habits.json") && rails.to_str() == Some("rails.json")));
+    let multiple = [&import[..], &["--rollout-report", "another.json"]].concat();
+    assert!(matches!(lower(&multiple).unwrap(), NurseryCommandMode::HarvestOracleCapture { rollout_reports, .. }
+        if rollout_reports == [std::path::Path::new("tape.json"), std::path::Path::new("another.json")]));
+    assert!(lower(&[&import[..], &["--rollout-report", "capture.json"]].concat()).is_err());
     for extra in [&["--self-check"][..], &["--synth-user", "oracle"], &["--app", "all"], &["--act", "development"]] {
         assert!(lower(&[&record[..], extra].concat()).is_err(), "{extra:?}");
     }

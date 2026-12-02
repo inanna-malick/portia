@@ -9,7 +9,7 @@ mod phase_observer;
 pub(super) mod review;
 
 pub(in crate::nursery_cmd) use self::interrupts::{
-    confirm_write_with_savepoint_guard, RoomClarification,
+    confirm_write_with_savepoint_guard, partial_causal_reply, RoomClarification,
 };
 #[cfg(test)]
 pub(in crate::nursery_cmd) use self::interrupts::{
@@ -89,6 +89,7 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
     let mut clarification =
         RoomClarification::new(tree, node, inherited_history)?;
     let mut events_observed = 0;
+    let mut operator_replies = std::collections::BTreeMap::new();
     let mut model_abort_err: Option<anyhow::Error> = None;
 
     loop {
@@ -172,11 +173,17 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
                 }
                 AskWidgetKind::ConversationalClarify => {
                     if let Some(reply) = clarification.reply_to(node, driver.backend(), &completed_turn.payload, ask_context, None)?.resume() {
-                        if let Err(err) = machine.resume_ask_reply(driver, worker, &reply) {
-                            let err = anyhow::Error::from(err);
-                            if is_unavoidable_worker_fatal_error(&err) {
-                                return Err(err);
+                        let turn_index = machine.events().len();
+                        let resumed = machine.resume_ask_reply_with(driver, worker, &reply, |event| {
+                            if let EpisodeStreamEvent::TurnExecuted { event, .. } = event {
+                                if event.observation.ok {
+                                    operator_replies.insert(turn_index, reply.clone());
+                                }
                             }
+                        });
+                        if let Err(err) = resumed {
+                            let err = anyhow::Error::from(err);
+                            if is_unavoidable_worker_fatal_error(&err) { return Err(err); }
                             model_abort_err = Some(err);
                             break;
                         }
@@ -214,6 +221,7 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
         .map(|err| build_abort_diagnostic(err, &tracker));
     Ok(LiveRoomRunOutcome {
         events,
+        operator_replies,
         awaiting_clarification,
         abort_diag,
         live_spans: machine.spans().to_vec(), ask_reviews: clarification.reviews,
@@ -316,6 +324,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
     let mut kv_entry = None;
     let LiveRoomRunOutcome {
         events,
+        mut operator_replies,
         awaiting_clarification,
         abort_diag,
         live_spans, ask_reviews,
@@ -362,10 +371,12 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
     let compact_turns: Vec<_> = events
         .iter()
         .zip(&observed_steps)
-        .map(|(ev, action)| {
+        .enumerate()
+        .map(|(index, (ev, action))| {
             Ok(CompactNodeTranscriptTurn {
                 plan: ev.plan.clone(),
                 action: action.clone(),
+                operator_reply: operator_replies.remove(&index),
                 observation: portia_sql::session::format_observation_wire_chunk(&ev.observation)?
                     .into_string(),
             })

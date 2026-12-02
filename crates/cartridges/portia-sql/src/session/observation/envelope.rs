@@ -172,8 +172,8 @@ struct DriverObservationWire {
     write_commit_receipt: Option<Box<WriteCommitReceipt>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     task_committed_writes: Option<Box<[CommittedWriteSummary]>>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    session_read_only: bool,
+    #[serde(default, alias = "session_read_only", deserialize_with = "portia_sql_types::SessionAccessMode::deserialize_observed", skip_serializing_if = "Option::is_none")]
+    session_access: Option<portia_sql_types::SessionAccessMode>,
     #[serde(flatten, deserialize_with = "read_probe_metadata")]
     probe_constraints: Option<Box<ProbeTableConstraints>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -204,7 +204,7 @@ pub struct DriverObservation {
     pub repeated_read: Option<Box<RepeatedRead>>,
     pub write_commit_receipt: Option<Box<WriteCommitReceipt>>,
     task_committed_writes: Option<Box<[CommittedWriteSummary]>>,
-    pub session_read_only: bool,
+    pub session_access: Option<portia_sql_types::SessionAccessMode>,
     pub probe_constraints: Option<Box<ProbeTableConstraints>>,
     pub resolved_result: Option<Box<portia_sql_types::ResultPayload>>,
 }
@@ -306,8 +306,8 @@ impl DriverObservation {
         if self.task_committed_writes.is_some() && self.mode != Mode::Read {
             return Err("task_committed_writes requires Read");
         }
-        if self.session_read_only && !matches!(self.mode, Mode::Read | Mode::Probe) {
-            return Err("session_read_only requires Read or Probe");
+        if self.session_access.is_some() && !matches!(self.mode, Mode::Read | Mode::Probe) {
+            return Err("observed session access requires Read or Probe");
         }
         if matches!(self.operation, Some(ObservationOperation::SqlRead(_))) && self.mode != Mode::Read
             || matches!(self.operation, Some(ObservationOperation::SqlWrite(_))) && self.mode != Mode::Write {
@@ -401,7 +401,7 @@ impl DriverObservation {
             repeated_read: None,
             write_commit_receipt: None,
             task_committed_writes: None,
-            session_read_only: false,
+            session_access: None,
             probe_constraints: None,
             resolved_result: None,
         }

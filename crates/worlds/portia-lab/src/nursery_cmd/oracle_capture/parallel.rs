@@ -310,7 +310,7 @@ where
             .await?;
 
         // A requested joint replay uses one original worker. Release every other slot.
-        let replay_worker = if cfg_snapshot.shrink_failures || cfg_snapshot.stance_probe.is_some() || cfg_snapshot.rollout_report.is_some() {
+        let replay_worker = if cfg_snapshot.shrink_failures || cfg_snapshot.stance_probe.is_some() || !cfg_snapshot.rollout_reports.is_empty() {
             returned.pop().map(|(_, worker)| worker)
         } else {
             None

@@ -33,6 +33,20 @@ const fn default_oracle_capture_seed() -> u64 {
     DEFAULT_ORACLE_CAPTURE_SEED
 }
 
+fn read_rollout_reports<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<(PathBuf, String)>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Reports {
+        Many(Vec<(PathBuf, String)>),
+        One((PathBuf, String)),
+    }
+    Ok(match Option::<Reports>::deserialize(deserializer)? {
+        None => Vec::new(),
+        Some(Reports::Many(reports)) => reports,
+        Some(Reports::One(report)) => vec![report],
+    })
+}
+
 #[must_use]
 pub const fn is_compiled_structural_payload_boundary(
     mode: Mode,
@@ -46,9 +60,11 @@ pub const fn is_compiled_structural_payload_boundary(
 pub struct OracleCaptureHarvestConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stance_probe: Option<PathBuf>,
-    /// Measured rollout report and independently opened CalibrationTrain bank identity.
-    #[serde(default, skip_serializing_if="Option::is_none")]
-    pub rollout_report: Option<(PathBuf, String)>,
+    /// Measured rollout reports and the independently opened CalibrationTrain bank identity.
+    #[serde(default, alias = "rollout_report", deserialize_with = "read_rollout_reports", skip_serializing_if = "Vec::is_empty")]
+    pub rollout_reports: Vec<(PathBuf, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_bank_sha256: Option<String>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub precommitment_files:Option<PathBuf>,
     #[serde(default,skip_serializing_if="Option::is_none")]
@@ -87,7 +103,8 @@ impl Default for OracleCaptureHarvestConfig {
         Self {
             stance_probe: None,
             precommitment_files:None,
-            rollout_report: None,
+            rollout_reports: Vec::new(),
+            reference_bank_sha256: None,
             receiver_rails: None,
             model_family: "Qwen/Qwen3.5-0.8B-Base".to_string(),
             cartridge: CartridgeRequestSpec::AutoDefaultForModel,
@@ -140,6 +157,10 @@ pub struct OracleCaptureHarvestReceipt {
     pub widened_slots: usize,
     pub seed: u64,
     pub train_episodes_harvested: usize,
+    #[serde(default)]
+    pub reference_trees_acquired: usize,
+    #[serde(default)]
+    pub reference_trees_reused: usize,
     pub branch_nodes_harvested: usize,
     #[serde(default)]
     pub trajectory_counts: BTreeMap<super::CalibrationTrajectoryVariant, usize>,

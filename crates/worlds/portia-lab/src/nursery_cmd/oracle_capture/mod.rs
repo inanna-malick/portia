@@ -354,10 +354,7 @@ fn finalize_oracle_capture_harvest(
     checkpoints: &checkpoint::Checkpoints,
 ) -> Result<OracleCaptureHarvestReceipt> {
     let output_path = &checkpoints.output;
-    let rollout_rows = if let Some((report, bank_sha256))=&config.rollout_report {
-        procedural::rollout::collect(&mut harvester, setup, units, report, bank_sha256,
-            checkpoints.rollout_sha256.as_deref().context("missing registered rollout checksum")?)?
-    } else { Default::default() };
+    let rollout_rows = procedural::rollout::collect(&mut harvester, setup, units, &checkpoints.rollout_reports)?;
     let total_rows = harvester.pre_rows.len();
     anyhow::ensure!(
         harvester.row_token_ids.len() == total_rows,
@@ -540,7 +537,10 @@ fn finalize_oracle_capture_harvest(
     checkpoints.publish(&sidecar_file_name, &bundle_json)
         .with_context(|| format!("publishing oracle capture bundle {}", output_path.display()))?;
 
+    let (reference_trees_acquired, reference_trees_reused) = checkpoints.reference_tree_counts();
     Ok(OracleCaptureHarvestReceipt {
+        reference_trees_acquired,
+        reference_trees_reused,
         trajectory_counts: harvester.trajectory_counts,
         diagnostic,
         rule_support: support,

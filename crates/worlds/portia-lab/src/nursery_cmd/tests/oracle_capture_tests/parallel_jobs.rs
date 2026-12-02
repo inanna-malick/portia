@@ -31,7 +31,7 @@ fn interrupt_and_resume(
             Ok(StdioQwenWorkerClient::spawn_shell(&cmd)?)
         })
     };
-    let parts = output.with_added_extension("parts");
+    let parts = output.parent().unwrap().join(".portia-reference-captures");
     let stop = worker_dir.join("stop-after-tree");
     let log = worker_dir.join("router-prefixes.log");
     let interrupted_wire = worker_dir.join("interrupted-wire");
@@ -89,8 +89,14 @@ fn interrupt_and_resume(
     edited.set_len(original_len)?;
     drop(edited);
 
+    // No completion marker means no trusted rows for this unit. Publication
+    // can recover it without reacquiring the already committed first tree.
+    let incomplete = run_dir.join("tree_0001");
+    fs::create_dir(&incomplete)?;
+    fs::write(incomplete.join("pre.f64"), b"interrupted rows")?;
     let receipt = run(cfg)?;
-    assert!(!run_dir.exists(), "completed capture should release its checkpoints");
+    assert!(first_shard.join("complete.json").is_file());
+    assert!(incomplete.join("complete.json").is_file());
     assert!(fs::metadata(log)?.len() > first_tree_routers.len() as u64);
     Ok(receipt)
 }
@@ -118,7 +124,7 @@ fn rejected_thinking_persists_only_the_bound_worker_attempt() -> anyhow::Result<
         ..Default::default()
     };
     let output = tmp.path().join("capture.json");
-    let parts = output.with_added_extension("parts");
+    let parts = tmp.path().join(".portia-reference-captures");
     let script = worker.join("procedural_oracle_mock_worker.py");
     let original_script = fs::read(&script)?;
     let mut observations = std::collections::BTreeSet::new();
@@ -136,7 +142,9 @@ fn rejected_thinking_persists_only_the_bound_worker_attempt() -> anyhow::Result<
             err.downcast_ref::<RuntimeError>() else { anyhow::bail!("lost original rejection: {err:#}") };
         observations.insert(observation.emission.text.clone());
         assert!(!output.exists());
-        let receipts = fs::read_dir(parts.join("rejected"))?.collect::<std::io::Result<Vec<_>>>()?;
+        let runs = fs::read_dir(&parts)?.collect::<std::io::Result<Vec<_>>>()?;
+        assert_eq!(runs.len(), 1);
+        let receipts = fs::read_dir(runs[0].path().join("rejected"))?.collect::<std::io::Result<Vec<_>>>()?;
         assert_eq!(receipts.len(), count);
         let mut recorded = std::collections::BTreeSet::new();
         for receipt in receipts {
@@ -238,6 +246,21 @@ fn parallel_jobs_3_produces_byte_identical_operational_capture_as_jobs_1() {
         .expect("resumed single-worker harvest");
     let log = worker_dir.join("router-prefixes.log");
     let resumed_routers = sorted_router_log(&log);
+    // An independent publication in the same directory opens the same measured
+    // reference source. Compare actual worker router prefixes including multiplicity.
+    let sibling = resumed.join("sibling.json");
+    let sibling_cmd = cmd.clone();
+    let sibling_receipt = run_oracle_capture_harvest_with_factory(&cfg_j1, &sibling, move |_, _| {
+        Ok(StdioQwenWorkerClient::spawn_shell(&sibling_cmd)?)
+    }).expect("reuse the published per-bank reference source");
+    assert_eq!(sibling_receipt.total_captured_states, receipt_j1.total_captured_states);
+    assert_eq!(sibling_receipt.reference_trees_acquired, 0);
+    assert_eq!(sibling_receipt.reference_trees_reused, cfg_j1.load_bank_trees.as_ref().unwrap().len());
+    assert_eq!(sorted_router_log(&log), resumed_routers, "sibling reacquired reference model rows");
+    assert_same_capture_file(
+        &out_j1.with_added_extension("activations.safetensors"),
+        &sibling.with_added_extension("activations.safetensors"),
+    ).unwrap();
     fs::write(&log, "").unwrap();
 
     let cfg_j3 = OracleCaptureHarvestConfig {

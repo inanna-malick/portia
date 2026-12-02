@@ -315,6 +315,10 @@ pub struct CompactNodeTranscriptTurn {
     pub plan: String,
     pub observation:String,
     pub action: portia_nursery::procedural_sql::ObservedTurnStep,
+    /// The host decision passed to the SQL driver. Partial and final answers
+    /// have identical public framing but advance different task latches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator_reply: Option<portia_core::SessionInterruptReply>,
 }
 
 impl CompactNodeTranscriptTurn {

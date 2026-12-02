@@ -57,6 +57,40 @@ fn psql_alias_and_cell_round_trip_through_the_observation_envelope() {
 }
 
 #[test]
+fn observation_access_is_typed_and_legacy_false_is_unknown() {
+    use crate::session::format_observation_wire_chunk;
+    use portia_sql_types::SessionAccessMode::{ReadOnly, ReadWrite};
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
+        "CREATE TABLE items (qty INTEGER);", portia_core::SessionWritePolicy::ConfirmWrites
+    ).unwrap();
+    driver.mark_all_tables_probed().unwrap();
+    let rw = driver.execute_turn(Mode::Read, "SELECT qty FROM items;", |_| unreachable!());
+    assert!(rw.ok);
+    assert_eq!(rw.session_access, Some(ReadWrite));
+    assert_eq!(serde_json::to_value(&rw).unwrap()["session_access"], "read_write");
+    driver.set_read_only(true).unwrap();
+    let ro = driver.execute_turn(Mode::Probe, "DESCRIBE items;", |_| unreachable!());
+    assert!(ro.ok);
+    assert_eq!(ro.session_access, Some(ReadOnly));
+    assert!(format_observation_wire_chunk(&ro).unwrap().contains("-- session_access: READ_ONLY"));
+    let ask = driver.execute_turn(Mode::Ask, "Which item?", |_| {
+        Ok(portia_core::SessionInterruptReply::PartialClarification("Describe the item.".into()))
+    });
+    assert!(ask.ok);
+    assert_eq!(ask.session_access, None);
+    let mut historical = serde_json::to_value(&ask).unwrap();
+    assert!(historical.get("session_access").is_none());
+    historical["session_read_only"] = false.into();
+    assert_eq!(serde_json::from_value::<DriverObservation>(historical.clone()).unwrap().session_access, None);
+    historical["session_read_only"] = true.into();
+    assert!(serde_json::from_value::<DriverObservation>(historical).is_err());
+    let mut legacy_probe = serde_json::to_value(&ro).unwrap();
+    legacy_probe.as_object_mut().unwrap().remove("session_access");
+    legacy_probe["session_read_only"] = true.into();
+    assert_eq!(serde_json::from_value::<DriverObservation>(legacy_probe).unwrap().session_access, Some(ReadOnly));
+}
+
+#[test]
 fn trailer_like_catalog_lines_are_not_lossy() {
     use crate::session::{format_observation_wire_chunk, parse_sql_tool_response_wire, ParsedSqlToolResponse};
     let exact = "-- session_access: READ_ONLY (writes disabled)";
@@ -64,7 +98,7 @@ fn trailer_like_catalog_lines_are_not_lossy() {
     for catalog in ["-- sample".into(), format!("-- sample\n{exact}"), format!("-- sample\n{exact}\\"), exact.into()] {
         for read_only in [true, false] {
             let mut probe = DriverObservation::ok_probe("probe", 0, Default::default(), vec![], vec![], Default::default(), catalog.clone());
-            probe.session_read_only = read_only;
+            probe.session_access = read_only.then_some(portia_sql_types::SessionAccessMode::ReadOnly);
             let wire = format_observation_wire_chunk(&probe).unwrap();
             assert_eq!(parse_sql_tool_response_wire(&wire).unwrap(), ParsedSqlToolResponse::ProbeOk { ddl_or_catalog: catalog.clone() });
             assert!(wires.insert(wire.to_string()));
@@ -396,7 +430,7 @@ fn wire_budget_keeps_complete_rows_or_aborts_without_replacing_the_cursor() {
         "db_version_before": 0, "db_version_after": 1, "rows_affected": 1, "mutated_tables": ["wide_notes"]
     })).unwrap();
     assert!(receipt.op.is_none() && receipt.target_table.is_none());
-    with_trailers.session_read_only = true;
+    with_trailers.session_access = Some(portia_sql_types::SessionAccessMode::ReadOnly);
     with_trailers = with_trailers.with_task_committed_writes(vec![(&receipt).into(); 40]);
     let bounded = format_observation_wire_chunk(&with_trailers).unwrap();
     assert!(bounded.len() <= MAX_WIRE_OBSERVATION_BYTES);
@@ -642,7 +676,7 @@ fn null_elimination_follows_the_inputs_to_the_sqlite_aggregate() {
     assert_eq!(null_elimination, NullElimination::Unobserved);
     assert_eq!(relation.columns, [line]);
     let mut probe = DriverObservation::ok_probe("ddl", 0, Default::default(), vec![], vec![], Default::default(), format!("-- catalog\n{line}"));
-    probe.session_read_only = true;
+    probe.session_access = Some(portia_sql_types::SessionAccessMode::ReadOnly);
     let encoded = format_observation_wire_chunk(&probe).unwrap();
     assert_eq!(parse_sql_tool_response_wire(&encoded).unwrap(), ParsedSqlToolResponse::ProbeOk { ddl_or_catalog: format!("-- catalog\n{line}") });
     let obs = driver.execute_read("collation".into(), "SELECT MIN(s), MAX(s), COUNT(DISTINCT s) FROM t");

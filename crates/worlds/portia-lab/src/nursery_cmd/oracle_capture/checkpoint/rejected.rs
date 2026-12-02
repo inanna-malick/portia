@@ -1,4 +1,4 @@
-//! Failed attempts live outside resumable tree checkpoints and survive capture publication.
+//! Failed attempts share the physical reference source with their successful retries.
 use super::super::{
     harvester::evidence::RejectedThinkingSite, procedural::CalibrationWorldFingerprint,
 };
@@ -86,10 +86,9 @@ impl Checkpoints {
         };
         let bytes = serde_json::to_vec(&record)?;
         let digest = format!("{:x}", Sha256::digest(&bytes));
-        let parts = self.output.with_added_extension("parts");
-        let dir = parts.join("rejected");
+        let dir = self.dir.join("rejected");
         std::fs::create_dir_all(&dir)?;
-        File::open(&parts)?.sync_all()?;
+        File::open(&self.dir)?.sync_all()?;
         let path = dir.join(format!("{digest}.json"));
         let mut pending = tempfile::NamedTempFile::new_in(&dir)?;
         pending.write_all(&bytes)?;
@@ -126,7 +125,7 @@ impl Checkpoints {
             unit_index:usize,unit_sha256:String,world:serde_json::Value,fold:EvidenceFold,
             cursor:RejectedThinkingSite, observation:RejectedThinkingObservation,
         }
-        let dir=self.output.with_added_extension("parts").join("rejected");
+        let dir=self.dir.join("rejected");
         if !dir.exists(){return Ok(Vec::new());}
         let mut rows=Vec::new();
         let mut paths=std::fs::read_dir(dir)?.map(|p|p.map(|p|p.path())).collect::<std::io::Result<Vec<_>>>()?;
@@ -137,8 +136,8 @@ impl Checkpoints {
             ensure!(path.file_stem().and_then(|p|p.to_str()) == Some(format!("{:x}",Sha256::digest(&bytes)).as_str()),
                 "rejected thinking changed after the worker receipt was published");
             let record:Stored=serde_json::from_slice(&bytes)?;
-            if record.source_sha256 != self.identity {continue;}
-            ensure!(record.schema=="portia.calibration.rejected_thinking.v1"
+            ensure!(record.source_sha256 == self.identity
+                && record.schema=="portia.calibration.rejected_thinking.v1"
                 && format!("{:x}",Sha256::digest(record.source.get().as_bytes())) == self.identity
                 && self.worker_slots.values().any(|s|s==&record.worker_sha256)
                 && self.units.get(record.unit_index)==Some(&record.unit_sha256),"unbound rejected thinking worker/source");

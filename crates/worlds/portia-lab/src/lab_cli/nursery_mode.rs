@@ -104,7 +104,7 @@ pub enum NurseryCommandMode {
     HarvestOracleCapture {
         progress_file: Option<PathBuf>,
         oracle_capture_out: PathBuf,
-        rollout_report: Option<PathBuf>,
+        rollout_reports: Vec<PathBuf>,
         stance_probe: Option<PathBuf>,
         precommitment_files:Option<PathBuf>,
         receiver_rails: Option<PathBuf>,
@@ -230,7 +230,7 @@ impl NurseryCommandMode {
             human_reviews_json,
             oracle_capture_out,
             record_calibration_rollout,
-            rollout_report,
+            rollout_reports,
             stance_probe,
                 precommitment_files,
             receiver_rails,
@@ -440,7 +440,7 @@ impl NurseryCommandMode {
         ensure!(!effective_self_check || decode_preset == crate::nursery_cmd::NurseryDecodePreset::Release,
             "--decode-preset wind-tunnel-rapid requires model-generated turns");
 
-        if record_calibration_rollout || rollout_report.is_some() {
+        if record_calibration_rollout || !rollout_reports.is_empty() {
             ensure!(
                 app_filter == NurseryAppFilter::Sql && explicit_act.is_none() && load_bank_json.is_some()
                     && !build_calibration_bank && !bank_only && playtest_dir.is_none() && from_report_json.is_none()
@@ -457,7 +457,7 @@ impl NurseryCommandMode {
                 ensure!(!files_overlap(&bank, &output_destination(output)?), "calibration report output conflicts with its source bank");
             }
         }
-        if let Some(report) = &rollout_report {
+        for report in &rollout_reports {
             ensure!(!effective_self_check, "--rollout-report requires a live worker");
             let capture = oracle_capture_out.as_ref().context("--rollout-report requires --oracle-capture-out")?;
             let sidecar = capture.with_file_name(crate::nursery_cmd::activation_sidecar_name(capture)?);
@@ -536,7 +536,7 @@ impl NurseryCommandMode {
             return Ok(Self::HarvestOracleCapture {
                 progress_file,
                 oracle_capture_out: capture_out_path,
-                rollout_report,
+                rollout_reports,
                 stance_probe,
                 precommitment_files,
                 receiver_rails,

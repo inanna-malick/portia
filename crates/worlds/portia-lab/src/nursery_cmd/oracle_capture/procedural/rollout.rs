@@ -7,7 +7,7 @@ use crate::nursery_cmd::scenario_tree::{
     self, ProceduralTreeSweepReport, RecordedSqlSource, ReportSchemaVersion, ScenarioNodeReceipt,
 };
 use anyhow::{ensure, Context, Result};
-use portia_compiler::{cartridge_compile::gpu_fit::RolloutRowSource, lowering::CaptureBankSpan};
+use portia_compiler::{cartridge_compile::gpu_fit::{RolloutRowSource, SqlRolloutGate}, lowering::CaptureBankSpan};
 use portia_core::{CartridgeBank, Mode, WireBankKey};
 use portia_nursery::procedural_sql::{
     EvidenceTurn, ObservedTurnStep, PublicRoomEvidence, ScenarioBranchNode, ScenarioBranchTree,
@@ -22,11 +22,125 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(in crate::nursery_cmd::oracle_capture) type Rows =
-    BTreeMap<usize, (RolloutRowSource, Vec<CaptureBankSpan>)>;
+#[derive(Default)]
+pub(in crate::nursery_cmd::oracle_capture) struct RegisteredReports {
+    reports: BTreeMap<String, RegisteredReport>,
+}
+
+struct RegisteredReport {
+    bank_sha256: String,
+    report: ProceduralTreeSweepReport,
+}
+
+impl RegisteredReports {
+    pub(in crate::nursery_cmd::oracle_capture) fn new(inputs: &[(PathBuf, String)]) -> Result<Self> {
+        let mut registered = Self::default();
+        let mut paths = BTreeSet::new();
+        for (path, bank) in inputs {
+            ensure!(
+                Some(bank) == inputs.first().map(|(_, first)| first)
+                    && portia_core::provenance::is_valid_sha256_hex(bank),
+                "rollout reports must identify the same sealed calibration bank"
+            );
+            if !paths.insert(path) { continue; }
+            let bytes = std::fs::read(path)
+                .with_context(|| format!("reading registered rollout {}", path.display()))?;
+            let sha = format!("{:x}", Sha256::digest(&bytes));
+            if registered.reports.contains_key(&sha) { continue; }
+            let report: ProceduralTreeSweepReport = serde_json::from_slice(&bytes)
+                .with_context(|| format!("decoding registered rollout {}", path.display()))?;
+            let identity = report.bank_identity.as_ref().context("rollout report lacks sealed bank identity")?;
+            ensure!(
+                report.schema_version == ReportSchemaVersion::V3
+                    && !report.self_check
+                    && identity.bank_partition == WorldPartition::CalibrationTrain
+                    && &identity.bank_content_sha256 == bank
+                    && !report.episodes.is_empty()
+                    && report.total_episodes == report.episodes.len(),
+                "rollout requires measured on-policy report on the supplied CalibrationTrain bank"
+            );
+            let mut rooms = report.episodes.iter().flat_map(|ep| ep.nodes.iter().chain(&ep.lineage_setup)).peekable();
+            ensure!(rooms.peek().is_some() && rooms.all(|room| room.rollout.is_some()),
+                "registered rollout report has missing recorded rooms");
+            registered.reports.insert(sha, RegisteredReport { report, bank_sha256: bank.clone() });
+        }
+        Ok(registered)
+    }
+}
+
+#[derive(Default)]
+pub(in crate::nursery_cmd::oracle_capture) struct Rows {
+    pub(super) by_row: BTreeMap<usize, (RolloutRowSource, Vec<CaptureBankSpan>)>,
+    pub(super) reports: BTreeMap<String, String>,
+    forks: BTreeMap<[u8; 32], ObservedFork>,
+}
+
+struct ObservedFork {
+    trajectory: u32,
+    gate: SqlRolloutGate,
+    warranted: Rule,
+    targets: BTreeMap<(Mode, u32), MeasuredRow>,
+}
+
+#[derive(Clone, Copy)]
+struct MeasuredRow {
+    target: usize,
+    auxiliary: Option<usize>,
+}
+
+impl Rows {
+    fn observe(
+        &mut self,
+        witness: RolloutRowSource,
+        trajectory: u32,
+        target: u32,
+        prefix: &[EpisodeWireSpan],
+        append: impl FnOnce(Option<MeasuredRow>) -> Result<MeasuredRow>,
+    ) -> Result<()> {
+        // Subsequent room turns and the report wrapper may differ while the
+        // teacher and worker at this exact pre-action SQLite/token cursor agree.
+        let mut digest = Sha256::new();
+        digest.update(b"portia.sql_rollout_fork.v1\0");
+        serde_json::to_writer(&mut digest, &(
+            &witness.bank_sha256, &witness.tree_id, witness.node_id, witness.turn_index,
+            &witness.pre_action_sqlite_sha256,
+        ))?;
+        // The final prefill is captured separately. Preserve the actual call
+        // boundaries, including harness-prefilled and model-consumed segments.
+        for span in prefix {
+            serde_json::to_writer(&mut digest, &(
+                span.pen, span.requested_bank, span.resolved_bank, span.producer_bank, &span.token_ids,
+            ))?;
+        }
+        let tape = replay::tape(prefix);
+        let fork = self.forks.entry(digest.finalize().into()).or_insert_with(|| ObservedFork {
+            trajectory, gate: witness.gate, warranted: witness.warranted, targets: BTreeMap::new(),
+        });
+        ensure!(fork.trajectory == trajectory && fork.gate == witness.gate && fork.warranted == witness.warranted,
+            "identical physical rollout fork has conflicting world/fold or teacher evidence");
+        let observed = (witness.attempted, target);
+        if let Some(row) = fork.targets.get(&observed) {
+            let (first, recorded) = self.by_row.get_mut(&row.target).context("missing measured rollout row")?;
+            ensure!(*recorded == tape, "rollout fork digest does not match the measured tape");
+            if first.report_sha256 == witness.report_sha256 {
+                ensure!(first.transcript_sha256 == witness.transcript_sha256, "conflicting rollout room seals");
+            } else if let Some(previous) = first.additional_report_transcripts.get(&witness.report_sha256) {
+                ensure!(*previous == witness.transcript_sha256, "conflicting rollout room seals");
+            } else {
+                first.additional_report_transcripts.insert(witness.report_sha256, witness.transcript_sha256);
+            }
+        } else {
+            let row = append(fork.targets.values().next().copied())?;
+            ensure!(self.by_row.insert(row.target, (witness, tape)).is_none(), "duplicate rollout activation row");
+            fork.targets.insert(observed, row);
+        }
+        Ok(())
+    }
+}
 
 struct Parent {
     db: PathBuf,
+    prefill_requests: replay::PrefillRequests,
     probes: Vec<String>,
     ledger: portia_sql::SessionDbWriteLedger,
     spans: Vec<EpisodeWireSpan>,
@@ -37,53 +151,66 @@ pub(in crate::nursery_cmd::oracle_capture) fn collect(
     harvester: &mut OnPolicyOracleHarvester<'_>,
     setup: &super::super::HarvestGeometrySetup,
     units: &[ProceduralHarvestWorkUnit],
-    report_path: &Path,
-    bank_sha256: &str,
-    report_sha256: &str,
+    reports: &RegisteredReports,
 ) -> Result<Rows> {
-    let bytes = std::fs::read(report_path)?;
-    let sha = format!("{:x}", Sha256::digest(&bytes));
-    ensure!(sha == report_sha256, "rollout report changed after capture registration");
-    let report: ProceduralTreeSweepReport = serde_json::from_slice(&bytes)?;
-    let identity = report
-        .bank_identity
-        .context("rollout report lacks sealed bank identity")?;
-    ensure!(
-        report.schema_version == ReportSchemaVersion::V3
-            && !report.self_check
-            && identity.bank_partition == WorldPartition::CalibrationTrain
-            && identity.bank_content_sha256 == bank_sha256
-            && report.total_episodes == report.episodes.len(),
-        "rollout requires measured on-policy report on the supplied CalibrationTrain bank"
-    );
+    let mut rows = Rows::default();
+    if reports.reports.is_empty() { return Ok(rows); }
     let installed = portia_arch::wire::deployment::InstalledSubstrate::read(&setup.checkpoint_dir)?;
     let worker = harvester
         .worker
         .as_ref()
         .context("rollout import requires original worker")?;
     let source = RecordedSqlSource::measure(&worker.provenance, &installed)?;
-    let mut rows = Rows::new();
+    let mut trees = BTreeMap::new();
+    for unit in units {
+        ensure!(trees.insert(unit.tree.tree_id.as_str(), unit).is_none(), "duplicate rollout world binding");
+    }
+    for (sha, registered) in &reports.reports {
+        collect_report(harvester, setup, &trees, sha, registered, &source, &mut rows)?;
+        rows.reports.insert(sha.clone(), registered.bank_sha256.clone());
+    }
+    Ok(rows)
+}
+
+fn collect_report(
+    harvester: &mut OnPolicyOracleHarvester<'_>,
+    setup: &super::super::HarvestGeometrySetup,
+    trees: &BTreeMap<&str, &ProceduralHarvestWorkUnit>,
+    sha: &str,
+    registered: &RegisteredReport,
+    source: &RecordedSqlSource,
+    rows: &mut Rows,
+) -> Result<()> {
+    let report = &registered.report;
+    let bank_sha256 = registered.bank_sha256.as_str();
+    let identity = report.bank_identity.as_ref().context("missing registered rollout bank")?;
     let mut seen = BTreeSet::new();
-    for ep in report.episodes {
-        ensure!(seen.insert(ep.tree_id.clone()), "repeated rollout tree");
-        let unit = units
-            .iter()
-            .find(|u| u.tree.tree_id == ep.tree_id)
+    let mut measured_rooms = 0;
+    for ep in &report.episodes {
+        ensure!(seen.insert(&ep.tree_id), "repeated rollout tree");
+        let unit = trees.get(ep.tree_id.as_str())
             .context("rollout tree absent from capture bank")?;
         let tree = &unit.tree;
+        let inventory = identity.bank_inventory.get(&tree.tree_id)
+            .context("rollout tree absent from registered inventory")?;
         ensure!(
             tree.world.partition() == WorldPartition::CalibrationTrain
                 && tree.episode_index == ep.episode_index
                 && tree.channel == report.channel
-                && identity.bank_inventory.contains_key(&tree.tree_id),
+                && inventory.episode_index == tree.episode_index
+                && inventory.domain_slug == tree.world.domain_slug()
+                && ep.domain_slug == inventory.domain_slug
+                && ep.table_count == tree.world.table_count()
+                && ep.columns_per_table == tree.world.columns_per_table()
+                && ep.schema_trait == tree.world.schema_trait_slug()
+                && ep.explored_nodes == ep.nodes.len(),
             "different recorded physical tree"
         );
         harvester.active_trajectory_id = unit.fold.world_id;
         let dir = tempfile::tempdir()?;
         let mut parents = BTreeMap::<usize, Parent>::new();
         let mut visited = BTreeSet::new();
-        let mut rooms = ep.nodes;
-        rooms.extend(ep.lineage_setup);
+        let mut rooms: Vec<_> = ep.nodes.iter().chain(&ep.lineage_setup).collect();
         rooms.sort_by_key(|r| (r.depth, r.node_id));
         for rec in rooms {
             let node = tree
@@ -97,6 +224,7 @@ pub(in crate::nursery_cmd::oracle_capture) fn collect(
                     && node.node_id() == rec.node_id
                     && node.depth() == rec.depth
                     && node.parent_node_id() == rec.parent_node_id
+                    && inventory.nodes.get(rec.node_id) == Some(&node.coord)
                     && rec.task_kind == node.task_kind
                     && rec.user_prompt == node.user_prompt,
                 "recorded rollout room differs from sealed source"
@@ -105,7 +233,8 @@ pub(in crate::nursery_cmd::oracle_capture) fn collect(
                 .rollout
                 .as_ref()
                 .context("historical transcript lacks measured live rollout spans")?;
-            measured.verify(&rec, &source, bank_sha256)?;
+            measured.verify(rec, source, bank_sha256)?;
+            measured_rooms += 1;
             // Rescue roots and paths descending from a rescue did not inherit a completely measured on-policy prefix.
             if !rec.lineage.unbroken() {
                 continue;
@@ -123,23 +252,20 @@ pub(in crate::nursery_cmd::oracle_capture) fn collect(
                 &setup.tokenizer.harness,
                 tree,
                 node,
-                &rec,
+                rec,
                 parent,
                 dir.path(),
-                &sha,
+                sha,
                 bank_sha256,
-                &mut rows,
+                rows,
             )?;
             if rec.completed_with_usable_poststate == Some(true) {
                 parents.insert(rec.node_id, child);
             }
         }
     }
-    ensure!(
-        !rows.is_empty(),
-        "no independently warranted rollout forks in measured report"
-    );
-    Ok(rows)
+    ensure!(measured_rooms > 0, "rollout report contains no authenticated room");
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -194,14 +320,25 @@ fn process_room(
     let offset = spans.len();
     replay::check_span_bytes(&room.spans, tokenizer, &policy)?;
     spans.extend_from_slice(&room.spans);
-    let mut idx = offset + replay::verify_entry(&room.spans, node, &driver, &policy, prior)?;
+    let mut prefill_requests = parent.map(|p| p.prefill_requests).unwrap_or_default();
+    let mut idx = offset
+        + replay::verify_entry(
+            &room.spans,
+            node,
+            &driver,
+            &policy,
+            prior,
+            &mut prefill_requests,
+        )?;
     let mut earlier = Vec::new();
     for (i, t) in rec.turns.iter().enumerate() {
         let ui = node
             .depth()
             .checked_add(i)
             .context("rollout turn index overflow")?;
-        let turn = replay::verify_turn(&spans, idx, ui, t, h.wire_style, &policy)?;
+        let turn = replay::verify_turn(
+            &spans, idx, ui, t, h.wire_style, &policy, &mut prefill_requests,
+        )?;
         let mode = t.action.mode();
         ensure!(
             driver.legal_modes()?.as_slice().contains(&mode),
@@ -218,6 +355,7 @@ fn process_room(
                 report_sha256: sha.into(),
                 bank_sha256: bank_sha.into(),
                 transcript_sha256: room.transcript_sha256.clone(),
+                additional_report_transcripts: BTreeMap::new(),
                 pre_action_sqlite_sha256: state,
                 tree_id: tree.tree_id.clone(),
                 node_id: node.node_id(),
@@ -233,24 +371,37 @@ fn process_room(
             let layers = std::iter::once(h.target_layer)
                 .chain(h.aux_layer)
                 .collect::<Vec<_>>();
-            let (measured, tape) = replay::measure(
-                h.worker.as_deref_mut().context("missing worker")?,
-                &spans[..turn.fork],
-                &layers,
-            )?;
-            let row = h.push_captured_state(
-                &measured,
-                WireBankKey(CartridgeBank::OrientTrunk),
-                target,
-                "rollout router",
-            )?;
-            h.groups.entry(rule).or_default().push(row);
-            ensure!(
-                rows.insert(row, (witness, tape)).is_none(),
-                "duplicate rollout activation row"
-            );
+            let prefix = &spans[..turn.fork];
+            rows.observe(witness, h.active_trajectory_id, target, prefix, |previous| {
+                // The matrix stores one sampled next token per row. Different
+                // continuations of the same fork reuse its measured activations.
+                let measured = if let Some(row) = previous {
+                    let state = |pre: &portia_compiler::CaptureRows, res: &portia_compiler::CaptureRows, index| -> Result<_> {
+                        Ok(portia_core::CapturedLayerState {
+                            pre_mlp: pre.row(index)?.to_vec(),
+                            residual: Some(res.row(index)?.to_vec()),
+                        })
+                    };
+                    let mut layers = portia_core::LayerMap::from([(
+                        portia_core::LayerIndex::new(h.target_layer), state(&h.pre_rows, &h.res_rows, row.target)?,
+                    )]);
+                    if let Some(aux) = h.aux_layer {
+                        let index = row.auxiliary.context("rollout fork lacks its measured auxiliary layer")?;
+                        layers.insert(portia_core::LayerIndex::new(aux), state(&h.aux_pre_rows, &h.aux_res_rows, index)?);
+                    }
+                    layers
+                } else {
+                    replay::measure(h.worker.as_deref_mut().context("missing worker")?, prefix, &layers)?
+                };
+                let auxiliary = h.aux_layer.map(|_| h.aux_pre_rows.len());
+                let row = h.push_captured_state(
+                    &measured, WireBankKey(CartridgeBank::OrientTrunk), target, "rollout router",
+                )?;
+                h.groups.entry(rule).or_default().push(row);
+                Ok(MeasuredRow { target: row, auxiliary })
+            })?;
         }
-        replay::execute(&mut driver, t, &turn.payload, ui, turn.observation)?;
+        replay::execute(&mut driver, t, &turn.payload, ui, turn.observation, node)?;
         if i + 1 < rec.turns.len() {
             ensure!(
                 turn.observation.is_some(),
@@ -279,6 +430,7 @@ fn process_room(
     });
     Ok(Parent {
         db,
+        prefill_requests,
         probes,
         ledger: driver.write_ledger().clone(),
         spans,

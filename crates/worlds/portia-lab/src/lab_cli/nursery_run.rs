@@ -225,7 +225,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
         NurseryCommandMode::HarvestOracleCapture {
             progress_file,
             oracle_capture_out,
-            rollout_report,
+            rollout_reports,
             stance_probe,
                 precommitment_files,
             receiver_rails,
@@ -251,10 +251,6 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
             let rewriter =
                 SharedRewriteTransport::from_synth_mode(synth_mode, openai_model.as_deref())?;
             let loaded_bank = load_verified_channel_bank(load_bank_json.as_deref(), channel, prompt_surface)?;
-            let rollout_report = rollout_report.map(|path| -> Result<_> {
-                let bank = loaded_bank.as_ref().context("--rollout-report needs its verified calibration bank")?;
-                Ok((path, bank.content_identity()?.bank_content_sha256))
-            }).transpose()?;
             let mut prebuilt_cal_bank: Option<NurseryScenarioBankJson> = None;
             if let Some(ref save_path) = save_bank_json {
                 let cal_seed = seed.unwrap_or(DEFAULT_ORACLE_CAPTURE_SEED);
@@ -271,6 +267,12 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                 prebuilt_cal_bank = Some(bank);
             }
 
+            let reference_bank_sha256 = loaded_bank.as_ref().or(prebuilt_cal_bank.as_ref())
+                .map(|bank| bank.content_identity().map(|id| id.bank_content_sha256)).transpose()?;
+            let rollout_reports = rollout_reports.into_iter().map(|path| {
+                let bank_sha = reference_bank_sha256.as_ref().context("--rollout-report needs its verified calibration bank")?;
+                Ok((path, bank_sha.clone()))
+            }).collect::<Result<Vec<_>>>()?;
             let (bank_trees, harvest_seed, harvest_episodes, harvest_rewriter) = if let Some(bank) =
                 prebuilt_cal_bank
             {
@@ -315,7 +317,8 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
             };
 
             let harvest_cfg = OracleCaptureHarvestConfig {
-                rollout_report,
+                rollout_reports,
+                reference_bank_sha256,
                 stance_probe,
                 precommitment_files,
                 receiver_rails,
