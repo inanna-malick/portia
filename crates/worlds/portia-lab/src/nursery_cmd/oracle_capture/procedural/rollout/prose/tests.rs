@@ -132,6 +132,55 @@ fn measured_terminal_prose_separates_verified_clarification_from_unsupported_rep
                 assert_eq!(c.reference_payload.as_deref(), credit.then_some(first));
             }
         }
+        let grounded = reference.grounded_plan_line();
+        let repeated_plan = [grounded.trim(); 3].join(" ");
+        let observation = driver.chitchat_ask_observation(0);
+        let turn = CompactNodeTranscriptTurn {
+            plan: repeated_plan.clone(),
+            observation: portia_sql::session::format_observation_wire_chunk(&observation)?
+                .into_string(),
+            action: ObservedTurnStep::accepted(Mode::Ask, question),
+            operator_reply: None,
+        };
+        let mut spans =
+            super::super::tests::recorded_turn(&tokenizer, &policy, 0, style, Mode::Ask, question);
+        for span in &mut spans {
+            use portia_core::relay::RelayPhase;
+            if let portia_runtime::EpisodeSpanKind::AssistantRelaySpan { phase, .. } = span.kind {
+                let text = match phase {
+                    RelayPhase::PlanBody => format!(" {repeated_plan}\n"),
+                    RelayPhase::ThinkingBody => format!("{repeated_plan}</think>"),
+                    _ => continue,
+                };
+                span.token_ids = tokenizer.tokenize_str(&text);
+                span.text = text;
+            }
+        }
+        let verified =
+            replay::verify_turn(&spans, 0, 0, &turn, style, &policy, &mut Default::default())?;
+        let got = observe(
+            &mut rows,
+            &unit.tree,
+            node,
+            &driver,
+            &pre,
+            &[],
+            &[],
+            &turn,
+            &verified.payload,
+            &spans,
+            0..verified.next,
+            &tokenizer,
+            style,
+            unit.fold.world_id,
+            "report",
+            "transcript",
+        )?;
+        assert_eq!(got.is_some(), !style.is_post_think());
+        if let Some(c) = got {
+            assert_eq!(c.subspan, ProseSpan::Plan);
+            assert_eq!(c.reference_payload, Some(format!(" {}", grounded.trim())));
+        }
     }
     Ok(())
 }
