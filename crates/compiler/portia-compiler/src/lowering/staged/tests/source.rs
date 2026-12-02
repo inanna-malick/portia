@@ -241,6 +241,7 @@ impl Observations {
             (
                 StageEvidenceArchive {
                     fit_batches: Vec::new(),
+                    frozen_executable_sha256: None,
                     plan_sha256: format!("{:x}", Sha256::digest(serde_json::to_vec(&plan)?)),
                     checkpoint_config_sha256: plan
                         .topology

@@ -25,6 +25,9 @@ pub struct StageEvidenceArchive {
     /// Original online fit order. Each batch binds the exact fitted executable before the next capture.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fit_batches: Vec<FrozenFitBatch>,
+    /// Combined executable observed by the traversal that issued these batches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frozen_executable_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retained_groups: Option<BTreeSet<usize>>,
     pub plan_sha256: String,
@@ -473,6 +476,9 @@ impl StageEvidenceArchive {
         candidate: &WireCartridgeManifestJson,
     ) -> Result<Option<WireCartridgeManifestJson>, V2CompilerError> {
         if self.fit_batches.is_empty() {
+            if self.frozen_executable_sha256.is_some() {
+                return Err(invalid("frozen executable has no fit batches"));
+            }
             return Ok(None);
         }
         let actual: BTreeSet<_> = self.fit_batches.iter()
@@ -482,7 +488,11 @@ impl StageEvidenceArchive {
         if actual != retained {
             return Err(invalid("frozen fit batches differ from the admitted receiver groups"));
         }
-        super::verify::project_frozen_batches(candidate, allocation, &self.fit_batches).map(Some)
+        let frozen = super::verify::project_frozen_batches(candidate, allocation, &self.fit_batches)?;
+        if self.frozen_executable_sha256.as_deref() != Some(frozen.physical_executable_sha256()?.as_str()) {
+            return Err(invalid("fit batches differ from their frozen combined executable"));
+        }
+        Ok(Some(frozen))
     }
 
 

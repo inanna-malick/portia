@@ -215,6 +215,7 @@ fn stock_margin_replays_held_out_logits_and_rejects_substituted_observations() -
     )?;
     let mut archive = StageEvidenceArchive {
         fit_batches: Vec::new(),
+        frozen_executable_sha256: None,
         plan_sha256: plan_sha.clone(),
         checkpoint_config_sha256: checkpoint.compatibility.checkpoint_config_sha256().into(),
         allocation_sha256: allocation.physical_sha256()?,

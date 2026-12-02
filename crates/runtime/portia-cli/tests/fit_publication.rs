@@ -319,6 +319,7 @@ fn rapid_rejects_an_archive_that_omits_a_physically_replayable_independent_group
         PhysicalFitHistories::from_stages(BTreeMap::from([("observed".into(), logical)]));
     evidence.stage_replay = Some(StageEvidenceArchive {
         fit_batches: Vec::new(),
+        frozen_executable_sha256: None,
         retained_groups: Some(BTreeSet::new()),
         plan_sha256: "1".repeat(64),
         checkpoint_config_sha256: "2".repeat(64),
