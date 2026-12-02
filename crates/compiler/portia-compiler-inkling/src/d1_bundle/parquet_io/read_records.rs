@@ -176,7 +176,13 @@ pub(crate) fn read_d1_anchors_parquet_from_file(
                 None => None,
             };
 
+            let capture_provenance = if let Some(column) = batch.column_by_name("capture_provenance") {
+                read_str_at(column.as_ref(), r, "capture_provenance", path)?
+                    .map(|text| serde_json::from_str(&text))
+                    .transpose().map_err(|e| bundle_io_err(path, format!("invalid capture_provenance: {e}")))?
+            } else { None };
             out.push(D1AnchorRecord {
+                capture_provenance,
                 anchor_id: AnchorId::new(expected_aid as u64),
                 parent_anchor_id,
                 run_id: read_str_at(c_run.as_ref(), r, "run_id", path)?

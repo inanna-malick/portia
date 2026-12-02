@@ -358,8 +358,10 @@ where
     )
     .await;
 
-    let step_err = slice_res.err();
-    let mut receipt = scheduler.run_receipt()?;
+    let (mut receipt, step_err) = match slice_res {
+        Ok(slice) => (slice.receipt, None),
+        Err(err) => (scheduler.run_receipt()?, Some(err)),
+    };
     if let Some(deck) = trace_deck {
         let finish_res = deck
             .finish_episode(
@@ -375,12 +377,11 @@ where
         }
     }
 
-    if exec_opts.drop_slots_on_exit {
+    if exec_opts.drop_slots_on_exit || step_err.is_some() || !receipt.aborted_attempts.is_empty() {
         scheduler.drop_all_kv_slots(worker);
     }
 
     if let Some(err) = step_err {
-        scheduler.drop_all_kv_slots(worker);
         return Err(err);
     }
 

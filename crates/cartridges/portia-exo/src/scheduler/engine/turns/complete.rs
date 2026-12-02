@@ -1,5 +1,6 @@
 use super::dispatch::{DispatchedTool, ToolTurn};
 use super::*;
+use portia_core::exo::lab_bridge::{CaptureCartridgeSource, D1CaptureProvenance};
 
 impl<P: GuestExecPort> ActorScheduler<P> {
     pub(in crate::scheduler::engine) async fn finish_actor_turn_output<
@@ -29,6 +30,22 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             .effective_seed
             .or(turn_spec.sampling.seed)
             .unwrap_or(self.base_seed);
+        let provenance = worker.provenance();
+        let source = CaptureCartridgeSource::from_worker(
+            provenance.cartridge_path.map(Into::into),
+            provenance.cartridge_sha256,
+            provenance.cartridge_mounted,
+        )
+        .map_err(HarnessInternalError::CoreProtocol)?;
+        let capture_provenance = D1CaptureProvenance::new(
+            turn_spec.effort,
+            portia_core::exo::ExoSamplingParams {
+                seed: Some(rng_seed),
+                ..turn_spec.sampling.clone()
+            },
+            source,
+        )
+        .map_err(HarnessInternalError::CoreProtocol)?;
         let deflation_spec_sha16 = raw_span_out
             .deflated_intervention
             .as_ref()
@@ -96,7 +113,21 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                 max_tokens: branch_max_payload,
             })
         } else {
-            parse_channel_payload(channel, &raw_payload)
+            parse_channel_payload(turn_spec.wire_profile, channel, &raw_payload)
+        };
+
+        let thinking_budget_forced = completed
+            .spans
+            .iter()
+            .any(|span| span.thinking_budget_forced);
+        let termination = if payload_truncated {
+            portia_core::exo::ExoTurnTerminationKind::PayloadTruncated
+        } else if parsed_res.is_err() {
+            portia_core::exo::ExoTurnTerminationKind::MalformedPayload
+        } else if thinking_budget_forced {
+            portia_core::exo::ExoTurnTerminationKind::ThinkingBudgetForced
+        } else {
+            portia_core::exo::ExoTurnTerminationKind::Clean
         };
 
         // ADR-02: snapshot primary `/app` digest before mutating child tool calls so we verify
@@ -273,8 +304,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
         // `ExecActionReply.env_state` carries the exact post-turn epistemic pressure & context tree.
         if let Some(node) = self.nodes.get_mut(&actor_id) {
             node.replay_tape
-                .0
-                .push(RecordedEffectReply::GenerateSpan(raw_span_out_for_tape));
+                .record_generate_span(&turn_spec, raw_span_out_for_tape);
             let mut env_for_tape = node.episode.clone();
             if let Some((ref sp_req, _)) = splice_for_tape {
                 env_for_tape.epistemic.pending_kv_splice = Some(sp_req.clone());
@@ -426,6 +456,10 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             rng_seed,
             posture_after,
             outcome_ok: tool_outcome.is_ok(),
+            thinking_budget_forced,
+            wire_profile: turn_spec.wire_profile,
+            capture_provenance: Some(capture_provenance),
+            termination,
             deflation_spec_sha16,
             visit41_anchor_id,
             v41_whitened_max_lag4_cos,

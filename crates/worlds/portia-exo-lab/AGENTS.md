@@ -6,6 +6,8 @@ This library implements the `gym`, `flight` and `trace` commands exposed by `por
 - `src/gym_cmd/`: manifests, frozen vault partitions, finalization, forensics and separate verifier containers. Do not expose held-out verifier assets to the agent.
 - Containerized gym and flight runs mount four executable static binaries at `/opt/exo/bin`. Stage `portia-exo-guest` from `portia-sandbox` for `x86_64-unknown-linux-musl` alongside dereferenced `jj`, `rg` and `fd`. The resolver verifies the staged `exo-static-bins` directory or the bundle supplied in `PORTIA_EXO_BINS_DIR`. [Guest package](../../runtime/portia-sandbox/Cargo.toml) · [Staging and verification](src/gym_cmd/execution/static_tools.rs) · [Task lifecycle](src/gym_cmd/execution/)
 - A standalone gym sweep persists its effective model, cartridge, task manifest and generation settings in `<out_json>.run_binding.json`. A/B arms use `arm_run_binding.json` in each arm directory. Existing nonempty ledgers or summaries require their matching binding before reuse. Failed attempts remain eligible for retry.
+- Live gym and flight start bind `--wire-profile`, effort, sampling and `--thinking-budget-policy` before tokenization. A patch-eval arm may override the wire profile. Flight resume checks these coordinates against the saved actor tree and verifies the mounted cartridge digest.
+- Gym and flight traces record `termination` and `thinking_budget_forced`. A pre-opcode budget abort occupies an attempt row with a null channel. Forensic packets preserve these attempts alongside completed turns and their termination counts. Historical SQLite decks migrate when opened.
 - `gym_cmd/trace_deck/`: SQLite episode store, first-unforced loci, sibling receipts/mining, D1 bundles and phenomenon vault publication.
 - `src/flight_cmd/session/`: persisted state, session boot/resume and scheduler stepping. Flight checkpoints preserve observed Git and Jujutsu IDs as strings, missing coordinates as null, and malformed historical IDs as `{"invalid_raw": "..."}`. Rewinds require a usable operation ID. `actions/` implements status cards, fork, deflation, X-ray and shutdown. Keep RAII cleanup intact; never remove Docker images.
 - `src/lab_cli/`: flight commands, fault-isolated gym ledgers/resume, trace queries, attempt selection and Jujutsu replay/bisect.
@@ -20,5 +22,7 @@ nix-shell --run 'CUDA_VISIBLE_DEVICES= CARGO_BUILD_JOBS=2 PORTIA_REQUIRE_LIVE_DO
 ```
 
 Use `portia_core::NormalizedWireChunk` when replaying normalized wire prefixes.
+
+Flight X-ray verifies the acquisition digest and accepts a byte-identical relocated manifest through `--cartridge FILE`. With `--counterfactual-cartridge FILE|none`, it replays the recorded prefix in a fresh worker slot and writes comparison plates under the selected turn's `counterfactual-<digest>` directory. The flight EKG and Gate-1 use the recorded D1 acquisition. [Flight X-ray](src/flight_cmd/actions/xray.rs)
 
 Flight fork and sibling mining bypass token-only snapshot restore for intervention-bearing prefixes. They use the scheduler’s intervention-aware cold rebuild, as does flight X-ray. A failed fork rebuild drops the child slot.

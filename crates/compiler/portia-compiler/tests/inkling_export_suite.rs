@@ -1,6 +1,7 @@
 use half::bf16;
 use portia_compiler::inkling::{
-    build_inkling_export_plan_from_skeleton, compile_exo_isa_vocab_patches_multidepth,
+    InklingExportGeometry, InklingExportOptions, D1AlcoveOptions, D1AlcoveSelection, D1AlcoveReadout,
+    build_inkling_export_plan, compile_exo_isa_vocab_patches_multidepth,
     compile_inkling_from_d1_bundle, compile_l23_geodesic_copy_head_antitilt,
     compile_quiet_alcoves_from_d1_bundle, compile_static_moe_router_row,
     compile_upstream_quiet_alcoves, d1_visit_step_to_site_and_disposition,
@@ -609,11 +610,27 @@ fn wave9a_sparse_vocab_qr_4bucket_cv_cw2_l23_geodesic_quiet_alcoves_and_d1_3d_ex
 
     // Quiet alcove + L23 geodesic anti-tilt direct compilation from D1 bundle:
     let alcove_bundle_out = compile_quiet_alcoves_from_d1_bundle(
-        &anchors, &d1_states, &skel, Some(&[VerifiedQuietAlcove::L21Expert8]),
-        true, AlcoveHabitatPolicy::UpstreamQuietOnly,
+        &anchors, &d1_states, &skel,
+        D1AlcoveOptions {
+            alcoves: D1AlcoveSelection::Selected(&[VerifiedQuietAlcove::L21Expert8]),
+            l23_antitilt: true,
+            readout: D1AlcoveReadout::AllowAnalytical,
+            ..Default::default()
+        },
     ).unwrap();
     assert!(alcove_bundle_out.l23_antitilt_receipt.is_some());
     assert!(alcove_bundle_out.skeleton_simulation.passed);
+
+    let mut with_native_brakes = d1_out.manifest.clone();
+    with_native_brakes.inkling_brakes = Some(portia_compiler::wire::InklingBrakes {
+        alcoves: alcove_bundle_out.plan.alcoves,
+        antitilt: alcove_bundle_out.plan.l23_attention_patch,
+    });
+    let error = build_inkling_export_plan(&with_native_brakes, InklingExportOptions {
+        geometry: InklingExportGeometry::Skeleton(&skel),
+        ..Default::default()
+    }).unwrap_err();
+    assert!(error.to_string().contains("native brakes"), "{error}");
 
     // Unified `export_cartridge_to_safetensors_dir_with_options` on 3D MXFP8 Inkling checkpoint!
     let cart_path = tmp.path().join("d1_manifest.json");
@@ -648,6 +665,9 @@ fn wave9a_sparse_vocab_qr_4bucket_cv_cw2_l23_geodesic_quiet_alcoves_and_d1_3d_ex
         WireBankKey(CartridgeBank::OrientTrunk),
         BTreeMap::from([(LoopSiteCoord::new(LayerIndex::new(17), VisitIndex::new(2)), vec![entry17])]),
     );
-    let err_looped = build_inkling_export_plan_from_skeleton(&looped_manifest, &skel, None, false, None).unwrap_err();
+    let err_looped = build_inkling_export_plan(&looped_manifest, InklingExportOptions {
+        geometry: InklingExportGeometry::Skeleton(&skel),
+        ..Default::default()
+    }).unwrap_err();
     assert!(err_looped.to_string().contains("sidecar"), "expected runtime sidecar guidance, got: {err_looped}");
 }

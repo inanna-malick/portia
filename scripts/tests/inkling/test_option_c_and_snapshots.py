@@ -17,6 +17,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parents[2]
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+from inkling_worker.batching.http_daemon import InklingHttpDaemon
 from inkling_worker.engine import (  # noqa: E402
     EXO_CHANNEL_TOKEN_IDS,
     EXO_CHANNEL_TOKEN_STRINGS,
@@ -46,6 +47,7 @@ from tests.inkling.fixtures import (  # noqa: E402
     assert_all_snapshot_tensors_on_cpu,
     assert_cache_ring_and_conv_bounds,
     fresh_mini_engine,
+    http_post_json,
     kl_from_logits,
     max_cache_and_conv_diff,
     verify_option_c_pen_schedule,
@@ -55,6 +57,72 @@ from worker_common.grammar import GrammarCache  # noqa: E402
 
 
 class InklingOptionCSnapshotsAndSlotsTests(unittest.TestCase):
+    def test_settled_thinking_budget_abort_rolls_back_only_its_lane(self) -> None:
+        _, _, engine = fresh_mini_engine()
+        prefix = [TOK_MESSAGE_USER, TOK_CONTENT_TEXT, 45, 46, 47, TOK_END_MESSAGE]
+        token = engine.plain_codec.encode_plain("x")[0]
+        hdr = "\n\n## Read Plan\n"
+        branch = {
+            "channel": "read", "payload_grammar": {"LarkGrammar": 'start: "ok"'},
+            "max_payload_tokens": 4,
+            "plan_gear_shift": {"plan_bank": "Base", "section_header_markdown": hdr, "max_plan_tokens": 2},
+        }
+        specs = []
+        for seed in range(4):
+            slot = str(seed)
+            handle_inkling_worker_request(engine, {"op": "prefill", "kv_slot": slot, "bank": "Base",
+                                                   "token_batches": [prefix], "reset_kv": True})
+            specs.append({"kv_slot": slot, "effort": 900, "branches": [branch],
+                          "max_orient_thinking_tokens": 1, "sampling": {"seed": seed}})
+        missing_effort = dict(specs[0])
+        del missing_effort["effort"]
+        with self.assertRaisesRegex(ValueError, "requires explicit effort"):
+            handle_inkling_worker_request(engine, {"op": "generate_span", **missing_effort})
+        self.assertEqual(engine._kv_slots["0"].session_token_ids, prefix)
+        specs[2]["thinking_budget_policy"] = "force_close_at_budget"
+        # Lanes 0 and 2 sample an accepting plain token on the last orient draw.
+        # Lane 1 closes orient naturally then exhausts its plan. Lane 3 is the reference.
+        draws = {0: [token], 1: [TOK_END_MESSAGE, token, token], 2: [token]}
+        def choose(logits, *, generator, **kwargs):
+            queue = draws[generator.initial_seed()]
+            picked = queue.pop(0) if queue else TOK_END_MESSAGE
+            self.assertTrue(torch.isfinite(logits[picked]))
+            return picked
+
+        with mock.patch.object(engine, "_sample_from_logits", side_effect=choose):
+            result = handle_inkling_worker_request(engine, {"op": "generate_span_batch", "specs": specs[:3]})
+        self.assertEqual(result["status"], "generated_span_batch_partial")
+        orient, plan, good = result["outcomes"]
+        self.assertEqual(orient, {"outcome": "thinking_budget_aborted", "slot_id": "0", "phase": "ThinkingBody", "budget": 1})
+        self.assertEqual(plan, {"outcome": "thinking_budget_aborted", "slot_id": "1", "phase": "PlanBody", "budget": 2})
+        ref = engine._kv_slots["3"]
+        for slot in ["0", "1"]:
+            recovered = engine._kv_slots[slot]
+            self.assertEqual(recovered.session_token_ids, prefix)
+            self.assertEqual(max_cache_and_conv_diff(recovered.cache, ref.cache), (0.0, 0.0))
+            self.assertTrue(torch.equal(recovered.last_logits, ref.last_logits))
+        self.assertEqual(good["outcome"], "committed")
+        self.assertEqual(good["output"]["raw_payload"], "ok")
+        self.assertTrue(good["output"]["thinking_budget_forced"])
+        self.assertNotIn("plan_section_md", good["output"])
+
+        daemon = InklingHttpDaemon(engine, host="127.0.0.1", port=0, coalesce_window_s=0.0)
+        daemon.start_background()
+        try:
+            draws[0] = [token]
+            with mock.patch.object(engine, "_sample_from_logits", side_effect=choose):
+                failed = http_post_json(daemon.url, {"op": "generate_span", **specs[0]})
+                self.assertEqual(failed["status"], "thinking_budget_aborted")
+                self.assertEqual(engine._kv_slots["0"].session_token_ids, prefix)
+                draws[0] = [token]
+                retry = http_post_json(daemon.url, {
+                    "op": "generate_span", **specs[0], "thinking_budget_policy": "force_close_at_budget",
+                })
+                self.assertEqual(retry["status"], "generated_span")
+                self.assertTrue(retry["thinking_budget_forced"])
+        finally:
+            daemon.close()
+
     def test_markdown_mask_in_scalar_and_batched_orient_and_plan(self) -> None:
         from inkling_worker.batching.step_batcher.lookahead import MARKDOWN_DOC_LARK
 
@@ -84,7 +152,7 @@ class InklingOptionCSnapshotsAndSlotsTests(unittest.TestCase):
                 slot = f"md_{batched}_{seed}"
                 handle_inkling_worker_request(engine, {"op": "prefill", "bank": "Base", "kv_slot": slot,
                     "token_batches": [[TOK_MESSAGE_USER, TOK_CONTENT_TEXT, 41, TOK_END_MESSAGE]], "reset_kv": True})
-                specs.append({"kv_slot": slot, "max_orient_thinking_tokens": 1 if orient == "#" else 6, "branches": [branch],
+                specs.append({"kv_slot": slot, "effort": 990, "thinking_budget_policy": "force_close_at_budget", "max_orient_thinking_tokens": 1 if orient == "#" else 6, "branches": [branch],
                               "open_thinking_envelope": True, "sampling": {"temperature": 0.0, "seed": seed}})
                 samples[seed] = []
                 for body in ([orient] if orient == "#" else [orient, plan]):
@@ -198,6 +266,8 @@ class InklingOptionCSnapshotsAndSlotsTests(unittest.TestCase):
                     "op": "generate_span",
                     "open_thinking_envelope": False,
                     "sampling": {"temperature": 0.0, "seed": 3},
+                    "effort": 990,
+                    "thinking_budget_policy": "force_close_at_budget",
                     "branches": [
                         {
                             "channel": "rg",
@@ -255,6 +325,8 @@ class InklingOptionCSnapshotsAndSlotsTests(unittest.TestCase):
                                 "role_stance_bank": "Base",
                                 "orient_bank": "OrientTrunk",
                                 "open_thinking_envelope": True,
+                                "effort": 990,
+                                "thinking_budget_policy": "force_close_at_budget",
                                 "max_orient_thinking_tokens": 3,
                                 "sampling": {"temperature": 0.0, "seed": 11},
                                 "branches": [
@@ -288,7 +360,7 @@ class InklingOptionCSnapshotsAndSlotsTests(unittest.TestCase):
                                 [TOK_END_MESSAGE, TOK_MODEL_END_SAMPLING],
                             )
 
-            # Reaching the orient budget still counts as truncated when the plan closes early.
+            # Even an accepting orient prefix at its cap must skip a tentative plan.
             handle_inkling_worker_request(
                 engine,
                 {"op": "prefill", "kv_slot": "alpha3_slot", "bank": "Base", "token_batches": [prompt_ids], "reset_kv": True},
@@ -302,7 +374,7 @@ class InklingOptionCSnapshotsAndSlotsTests(unittest.TestCase):
                 # Calls 1..2: Beat-1 orient tokens != TOK_END_MESSAGE -> orient_truncated = True
                 if call_idx in (1, 2):
                     return text_token
-                # Call 3: Beat-3 plan token == TOK_END_MESSAGE -> saw_end_plan = True
+                # The payload literal fast-forwards after the forced handoff.
                 if call_idx == 3:
                     return TOK_END_MESSAGE
                 return orig_sample(logits_1d, **kwargs)
@@ -317,6 +389,8 @@ class InklingOptionCSnapshotsAndSlotsTests(unittest.TestCase):
                         "op": "generate_span",
                         "kv_slot": "alpha3_slot",
                         "open_thinking_envelope": True,
+                        "effort": 990,
+                        "thinking_budget_policy": "force_close_at_budget",
                         "max_orient_thinking_tokens": 2,
                         "sampling": {"temperature": 0.0, "seed": 7},
                         "branches": [
@@ -335,7 +409,9 @@ class InklingOptionCSnapshotsAndSlotsTests(unittest.TestCase):
                         ],
                     },
                 )
-            self.assertTrue(out_a3["thinking_truncated"])
+            self.assertTrue(out_a3["thinking_budget_forced"])
+            self.assertNotIn("plan_section_md", out_a3)
+            self.assertEqual([sp["phase"] for sp in out_a3["spans"] if sp["thinking_budget_forced"]], ["PostThinkingPrefill"])
             self.assertEqual(
                 [sp["token_ids"] for sp in out_a3["spans"] if sp["phase"] == "ThinkingBody"],
                 [[text_token, text_token]],
@@ -380,6 +456,8 @@ class InklingOptionCSnapshotsAndSlotsTests(unittest.TestCase):
                 branch_sample_count += 1
                 # Beat 2 tentative opcode = edit; post-Beat-3 re-sampled opcode = read!
                 return tok_edit if branch_sample_count == 1 else tok_read
+            if branch_sample_count == 0:
+                return TOK_END_MESSAGE
             return orig_sample(logits_1d, **kwargs)
 
         with mock.patch.object(engine, "_sample_from_logits", side_effect=_pivot_sample):
@@ -391,6 +469,8 @@ class InklingOptionCSnapshotsAndSlotsTests(unittest.TestCase):
                     "role_stance_bank": "Base",
                     "orient_bank": "OrientTrunk",
                     "open_thinking_envelope": True,
+                    "effort": 990,
+                    "thinking_budget_policy": "force_close_at_budget",
                     "max_orient_thinking_tokens": 2,
                     "sampling": {"temperature": 0.0, "seed": 29},
                     "branches": [

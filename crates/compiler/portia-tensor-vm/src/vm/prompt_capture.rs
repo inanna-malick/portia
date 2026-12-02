@@ -310,12 +310,10 @@ impl ReferenceTensorVm {
                         }
                     }
                     4 => self.dyn_max_cap_words[b] = min_pos(self.dyn_max_cap_words[b], cn.max(1)),
-                    6 => {
-                        if self.p_range_lo[b] > 0 && cn >= self.p_range_lo[b] {
-                            self.dyn_min_cap_words[b] =
-                                self.dyn_min_cap_words[b].max(self.p_range_lo[b]);
-                            self.dyn_max_cap_words[b] = min_pos(self.dyn_max_cap_words[b], cn);
-                        }
+                    6 if self.p_range_lo[b] > 0 && cn >= self.p_range_lo[b] => {
+                        self.dyn_min_cap_words[b] =
+                            self.dyn_min_cap_words[b].max(self.p_range_lo[b]);
+                        self.dyn_max_cap_words[b] = min_pos(self.dyn_max_cap_words[b], cn);
                     }
                     _ => {}
                 }

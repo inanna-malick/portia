@@ -171,6 +171,12 @@ pub enum CalibrationError {
 /// Unified typed error hierarchy returned across `portia-runtime`.
 #[derive(Debug, Error)]
 pub enum RuntimeError {
+    #[error("thinking budget aborted in {phase:?} after {budget} samples")]
+    ThinkingBudgetAborted {
+        phase: portia_core::exo::ExoThinkingPhase,
+        budget: usize,
+        slot_id: Option<String>,
+    },
     #[error("{0}")]
     Protocol(#[from] CoreProtocolError),
     #[error("{0}")]

@@ -27,6 +27,7 @@ pub(super) struct ResumeProbeWorker {
     unsupported_token_batches: bool,
     pub(super) interventions: Vec<(usize, ExoDeflatedTurnInterventionSpec)>,
     fail_clone_probe: bool,
+    abort_thinking: bool,
     reported_deflated_cursor: Option<usize>,
     snapshots: BTreeMap<(String, SnapshotId), ProbeSnapshot>,
     pub(super) scripted_turns: Vec<ExoIsaTurnOutput>,
@@ -310,6 +311,13 @@ impl WorkerTransport for ResumeProbeWorker {
         spec: ExoIsaTurnRequestSpec,
         _capture: &CaptureRequest,
     ) -> portia_runtime::Result<ExoIsaTurnOutput> {
+        if self.abort_thinking {
+            return Err(RuntimeError::ThinkingBudgetAborted {
+                phase: portia_core::exo::ExoThinkingPhase::ThinkingBody,
+                budget: spec.max_orient_thinking_tokens,
+                slot_id: spec.kv_slot.map(|slot| slot.0),
+            });
+        }
         if self.scripted_turns.is_empty() {
             return Err(WorkerFatalError::ProtocolMismatch("no scripted turn".into()).into());
         }
@@ -367,7 +375,8 @@ pub(super) fn init_tiny_git_repo(root: &std::path::Path) {
 
 #[tokio::test]
 async fn byte0_legend_changes_only_declaration_and_preserves_worker_snapshot_witness() {
-    use portia_core::exo::{DEFAULT_EXO_KERNEL_CARD, EXO_TOOL_DECLARE_XML};
+    use portia_core::exo::DEFAULT_EXO_KERNEL_CARD;
+    let default_legend = crate::render_byte0_legend_for_profile(Default::default());
 
     let compact = "read path:lo-hi; rg; edit; commit; respond";
     let mut lengths = Vec::new();
@@ -415,8 +424,8 @@ async fn byte0_legend_changes_only_declaration_and_preserves_worker_snapshot_wit
         else {
             panic!("expected Byte-0 system declaration");
         };
-        let legend = custom.unwrap_or(EXO_TOOL_DECLARE_XML);
-        assert_eq!(wire_text.lines().next(), Some(legend));
+        let legend = custom.unwrap_or(&default_legend);
+        assert!(wire_text.starts_with(legend));
         let encode = |body: &str| BytePlusOneBpeEncoder.encode_plain(body).unwrap();
         let expected = FramedWireTokens::frame_system_xml(&encode("tool_declare"), &encode(legend))
             .concat_framed(&FramedWireTokens::frame_exo_role_obs(
@@ -426,9 +435,7 @@ async fn byte0_legend_changes_only_declaration_and_preserves_worker_snapshot_wit
             ))
             .concat_framed(&FramedWireTokens::frame_role_text(
                 ExoRoleEnvelope::System,
-                &encode(&ExoEpisodeState::effort_system_body(
-                    TmlReasoningEffort::XHigh099,
-                )),
+                &encode(&TmlReasoningEffort::XHigh099.system_body()),
             ));
         assert_eq!(tokens, &expected);
         lengths.push(tokens.len());
@@ -452,7 +459,7 @@ async fn byte0_legend_changes_only_declaration_and_preserves_worker_snapshot_wit
     }
     assert_eq!(
         lengths[0] - lengths[1],
-        EXO_TOOL_DECLARE_XML.len() - compact.len()
+        default_legend.len() - compact.len()
     );
 }
 
@@ -475,7 +482,7 @@ async fn rewind_reuses_pinned_read_snapshot_only_for_unchanged_content() {
         TmlReasoningEffort::HIGH,
         ExoRoleStance::Coordinator,
         SessionAccessMode::ReadOnly,
-        None,
+        &crate::render_byte0_legend_for_profile(Default::default()),
         &encoder,
     )
     .unwrap();
@@ -593,7 +600,7 @@ async fn rewind_reuses_pinned_read_snapshot_only_for_unchanged_content() {
     let completed = InklingExoIsaProtocol::finalize_span_output(
         &policy, &episode.open_turn_spec(1).unwrap(), build_read_span_output(&encoder),
     ).unwrap();
-    let call = parse_channel_payload(ExoChannel::Read, &completed.action.raw_payload).unwrap();
+    let call = parse_channel_payload(portia_core::exo::ExoWireProfile::LegacyJson, ExoChannel::Read, &completed.action.raw_payload).unwrap();
     for id in [TurnId(1), TurnId(2)] {
         let outcome = execute_exo_tool_call(&mut sandbox, id, &call).await.unwrap().unwrap();
         let record = build_turn_record_for_completed(
@@ -884,3 +891,136 @@ async fn invalid_cached_trim_rejects_fork_before_allocating_any_sibling() {
 }
 
 pub(super) mod replay;
+
+#[tokio::test]
+async fn thinking_closure_and_profile_bind_live_dom_stream_and_replay() {
+    use crate::schema::wire_codec::{NativeCodingToolset, ToolsetHList};
+    use portia_core::exo::{ExoTurnTerminationKind, ExoWireProfile};
+
+    let raw = r#"{"spans":[{"path":"src/lib.rs"}]}"#;
+    let call =
+        crate::parse_channel_payload(ExoWireProfile::LegacyJson, ExoChannel::Read, raw).unwrap();
+    for profile in [
+        ExoWireProfile::LegacyJson,
+        ExoWireProfile::NativeSympathetic,
+    ] {
+        let wire = match profile {
+            ExoWireProfile::LegacyJson => raw.to_owned(),
+            ExoWireProfile::NativeSympathetic => {
+                NativeCodingToolset::encode_exo_call(&call).unwrap()
+            }
+        };
+        for forced in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            init_tiny_git_repo(tmp.path());
+            let mut worker = ResumeProbeWorker::default();
+            let mut output = build_span_output(&BytePlusOneBpeEncoder, ExoChannel::Read, &wire);
+            let budget = output.spans[1].token_ids.len() + usize::from(!forced);
+            output.spans[2].thinking_budget_forced = forced;
+            output.thinking_budget_forced = forced;
+            output.thinking_truncated = forced;
+            worker.scripted_turns.push(output);
+            let mut config = ActorSchedulerConfig {
+                wire_profile: profile,
+                ..Default::default()
+            };
+            config.resource_profile.max_orient_thinking_tokens = budget;
+            let mut scheduler = ActorScheduler::boot_root(
+                &mut worker,
+                attach_test_sandbox(&tmp).await,
+                "Inspect",
+                TmlReasoningEffort::HIGH,
+                config,
+                42,
+                Arc::new(BytePlusOneBpeEncoder),
+            )
+            .await
+            .unwrap();
+            scheduler.step_next_turn(&mut worker).await.unwrap();
+            let record = &scheduler.turn_records()[0];
+            assert!(record.outcome_ok);
+            assert_eq!(record.wire_profile, profile);
+            assert_eq!(record.thinking_budget_forced, forced);
+            assert_eq!(record.bank_spans.iter().filter(|span| span.thinking_budget_forced)
+                .map(|span| span.phase).collect::<Vec<_>>(),
+                if forced { vec![RelayPhase::PostThinkingPrefill] } else { vec![] });
+            assert_eq!(
+                record.termination,
+                if forced {
+                    ExoTurnTerminationKind::ThinkingBudgetForced
+                } else {
+                    ExoTurnTerminationKind::Clean
+                }
+            );
+            let root = scheduler.node(scheduler.root_id()).unwrap();
+            assert!(root.episode.context_tree.children.iter().any(|n| {
+                matches!(&n.label, ContextNode::TurnRecord(turn) if turn.thinking_budget_forced == forced)
+            }));
+            let initial = scheduler.initial_root_episode_state.clone();
+            let replay = |state: &ExoEpisodeState| {
+                replay_episode_tape_on_cpu(
+                    state,
+                    &root.replay_tape,
+                    worker.bank_resolution_policy(),
+                )
+            };
+            let (replayed, _, _) = replay(&initial).unwrap();
+            assert_eq!(replayed.context_tree, root.episode.context_tree);
+            let mut crossed = initial;
+            crossed.wire_profile = match profile {
+                ExoWireProfile::LegacyJson => ExoWireProfile::NativeSympathetic,
+                ExoWireProfile::NativeSympathetic => ExoWireProfile::LegacyJson,
+            };
+            assert!(replay(&crossed).is_err());
+        }
+    }
+}
+
+#[tokio::test]
+async fn budget_abort_records_a_channelless_attempt_before_tool_dispatch() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_tiny_git_repo(tmp.path());
+    let mut worker = ResumeProbeWorker {
+        abort_thinking: true,
+        ..Default::default()
+    };
+    let mut config = ActorSchedulerConfig::default();
+    config.resource_profile.thinking_budget_policy =
+        portia_core::ThinkingBudgetPolicy::AbortOnBudget;
+    config.resource_profile.max_orient_thinking_tokens = 1;
+    let mut scheduler = ActorScheduler::boot_root(
+        &mut worker,
+        attach_test_sandbox(&tmp).await,
+        "Inspect",
+        TmlReasoningEffort::HIGH,
+        config,
+        42,
+        Arc::new(BytePlusOneBpeEncoder),
+    )
+    .await
+    .unwrap();
+    let before = scheduler.initial_root_episode_state.context_tree.clone();
+    let err = scheduler.step_next_turn(&mut worker).await.unwrap_err();
+    let SchedulerError::ThinkingBudgetAborted {
+        attempt,
+        additional_attempts,
+    } = err
+    else {
+        panic!("expected a thinking-budget abort");
+    };
+    assert!(additional_attempts.is_empty());
+    assert_eq!(attempt.actor_id, ActorId::root());
+    assert_eq!(attempt.budget, 1);
+    let json = serde_json::to_value(attempt).unwrap();
+    assert_eq!(json["termination"], "thinking_budget_aborted");
+    assert!(json.get("channel").is_none());
+    assert_eq!(
+        scheduler
+            .node(scheduler.root_id())
+            .unwrap()
+            .episode
+            .context_tree,
+        before
+    );
+    assert!(scheduler.turn_records().is_empty());
+}

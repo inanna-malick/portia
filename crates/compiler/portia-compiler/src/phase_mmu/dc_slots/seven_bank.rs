@@ -204,6 +204,7 @@ where
         softcapped_swiglu: None,
         bank_release: None,
         mode_grammars,
+        inkling_brakes: None,
         bisimulation_receipt: None,
     };
     manifest.verify_schema_integrity()?;

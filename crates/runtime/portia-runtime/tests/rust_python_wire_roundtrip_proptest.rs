@@ -204,8 +204,8 @@ def _parse_and_reemit_effort_milli(raw: Any) -> int:
     if isinstance(raw, bool) or not isinstance(raw, int):
         raise ValueError(f"Expected integer MilliScalar effort, got {raw!r}")
     f_cap = capture_runner.parse_tml_effort(raw)
-    f_turn = step_batcher._parse_optional_turn_effort(raw)
-    if f_turn is None or abs(f_cap - f_turn) > 1e-12:
+    f_turn = step_batcher.parse_tml_effort(raw)
+    if f_cap != f_turn:
         raise ValueError(f"Effort parser disagreement on {raw!r}: {f_cap} vs {f_turn}")
     milli = int(round(f_cap * 1000.0))
     if not (0 <= milli < 1000) or milli != raw:
@@ -625,7 +625,9 @@ class ExoSamplingParamsModel(StrictBase):
 class ExoIsaTurnRequestSpecModel(StrictBase):
     role_stance_bank: StrictStr
     orient_bank: StrictStr = "OrientTrunk"
-    effort: StrictInt = 990
+    effort: StrictInt
+    wire_profile: Literal["LegacyJson", "NativeSympathetic"] = "LegacyJson"
+    thinking_budget_policy: Literal["abort_on_budget", "force_close_at_budget"] = "abort_on_budget"
     max_orient_thinking_tokens: StrictInt = 16384
     branches: list[ExoIsaBranchSpecModel]
     visit41_deflator: Visit41DeflationWireSpecModel | None = None
@@ -659,6 +661,8 @@ class ExoIsaTurnRequestSpecModel(StrictBase):
             "effort": _parse_and_reemit_effort_milli(self.effort),
             "max_orient_thinking_tokens": int(self.max_orient_thinking_tokens),
             "branches": branches_wire,
+            "wire_profile": self.wire_profile,
+            "thinking_budget_policy": self.thinking_budget_policy,
             "sampling": self.sampling.to_wire(),
             "capture_residual": bool(self.capture_residual),
         }
@@ -1547,6 +1551,7 @@ def _reemit_captured_sites(raw_map: dict[str, CapturedLayerStateModel]) -> dict[
 
 
 class PenSpanRecordModel(StrictBase):
+    thinking_budget_forced: StrictBool = False
     step_index: StrictInt
     phase: RelayPhaseLiteral
     pen: PenOwnerLiteral
@@ -1557,6 +1562,7 @@ class PenSpanRecordModel(StrictBase):
 
     def to_wire(self) -> dict[str, Any]:
         return {
+            **({"thinking_budget_forced": True} if self.thinking_budget_forced else {}),
             "step_index": int(self.step_index),
             "phase": str(self.phase),
             "pen": str(self.pen),
@@ -1634,6 +1640,7 @@ class ExoIsaTurnOutputModel(StrictBase):
     raw_payload: StrictStr
     injected_hud: StrictStr | None = None
     thinking_truncated: StrictBool = False
+    thinking_budget_forced: StrictBool = False
     payload_truncated: StrictBool = False
     spans: list[PenSpanRecordModel] = Field(default_factory=list)
     seq_len_after: StrictInt = 0
@@ -1678,6 +1685,8 @@ class ExoIsaTurnOutputModel(StrictBase):
             out["plan_section_md"] = str(self.plan_section_md)
         if self.injected_hud is not None:
             out["injected_hud"] = str(self.injected_hud)
+        if self.thinking_budget_forced:
+            out["thinking_budget_forced"] = True
         if self.payload_truncated:
             out["payload_truncated"] = True
         if self.captured_sites:
@@ -1912,6 +1921,26 @@ class SpanBatchCommittedOutcomeModel(StrictBase):
         }
 
 
+class RespThinkingBudgetAborted(StrictBase):
+    status: Literal["thinking_budget_aborted"]
+    phase: Literal["ThinkingBody", "PlanBody"]
+    budget: StrictInt
+    slot_id: StrictStr | None = None
+
+    def to_wire(self) -> dict[str, Any]:
+        return self.model_dump(exclude_none=True)
+
+
+class SpanBatchThinkingBudgetAborted(StrictBase):
+    outcome: Literal["thinking_budget_aborted"]
+    phase: Literal["ThinkingBody", "PlanBody"]
+    budget: StrictInt
+    slot_id: StrictStr
+
+    def to_wire(self) -> dict[str, Any]:
+        return self.model_dump()
+
+
 class SpanBatchFailedOutcomeModel(StrictBase):
     outcome: Literal["failed"]
     slot_id: StrictStr
@@ -1926,7 +1955,7 @@ class SpanBatchFailedOutcomeModel(StrictBase):
 
 
 SpanBatchMemberOutcomeUnion = Annotated[
-    Union[SpanBatchCommittedOutcomeModel, SpanBatchFailedOutcomeModel],
+    Union[SpanBatchCommittedOutcomeModel, SpanBatchFailedOutcomeModel, SpanBatchThinkingBudgetAborted],
     Field(discriminator="outcome"),
 ]
 
@@ -2334,6 +2363,7 @@ WorkerResponseAdapter = TypeAdapter(
             RespGeneratedSpan,
             RespGeneratedSpanBatch,
             RespGeneratedSpanBatchPartial,
+            RespThinkingBudgetAborted,
             RespGeneratedDeflatedSiblings,
             RespGeneratedRawTokens,
             RespGeneratedRawTokensBatch,
@@ -2389,7 +2419,8 @@ class CaptureSpecItemModel(StrictBase):
     anchor_kinds: list[StrictStr] = Field(default_factory=list)
     anchor_token_offsets: list[StrictInt] = Field(default_factory=list)
     rollout_max_tokens: StrictInt | None = None
-    effort: StrictInt = 990
+    effort: StrictInt
+    sampling: ExoSamplingParamsModel | None = None
     parent_item_id: StrictStr | None = None
     actor_id: StrictStr | None = None
     role_stance: StrictStr | None = None
@@ -2410,6 +2441,8 @@ class CaptureSpecItemModel(StrictBase):
             "habitat": str(self.habitat),
             "effort": _parse_and_reemit_effort_milli(self.effort),
         }
+        if self.sampling is not None:
+            out["sampling"] = self.sampling.to_wire()
         if self.prompt_wire is not None:
             out["prompt_wire"] = str(self.prompt_wire)
         if self.prompt_token_ids:
@@ -2512,11 +2545,14 @@ ArmWeightsUnion = Annotated[
 
 
 class PatchEvalArmSpecModel(StrictBase):
+    wire_profile: Literal["LegacyJson", "NativeSympathetic"] | None = None
     weights: ArmWeightsUnion = Field(default_factory=lambda: ArmWeightsStock(kind="unpatched_stock"))
     description: StrictStr | None = None
 
     def to_wire(self) -> dict[str, Any]:
         out: dict[str, Any] = {"weights": self.weights.to_wire()}
+        if self.wire_profile is not None:
+            out["wire_profile"] = self.wire_profile
         if self.description is not None:
             out["description"] = str(self.description)
         return out
@@ -2527,7 +2563,8 @@ class PatchEvalPromptItemModel(StrictBase):
     habitat: StrictStr = ""
     prompt_wire: StrictStr
     max_new_tokens: StrictInt | None = None
-    effort: StrictInt = 990
+    effort: StrictInt
+    sampling: ExoSamplingParamsModel | None = None
     expected_substring: StrictStr | None = None
     expected_any_substrings: list[StrictStr] = Field(default_factory=list)
     forbidden_substring: StrictStr | None = None
@@ -2545,6 +2582,8 @@ class PatchEvalPromptItemModel(StrictBase):
             "prompt_wire": str(self.prompt_wire),
             "effort": _parse_and_reemit_effort_milli(self.effort),
         }
+        if self.sampling is not None:
+            out["sampling"] = self.sampling.to_wire()
         if self.max_new_tokens is not None:
             if self.max_new_tokens < 0:
                 raise ValueError("Negative max_new_tokens")
@@ -3543,13 +3582,29 @@ fn arb_worker_response() -> BoxedStrategy<WorkerResponse> {
         arb_exo_isa_turn_output().prop_map(|output| WorkerResponse::GeneratedSpan { output });
     let gen_batch = proptest::collection::vec(arb_exo_isa_turn_output(), 1..=3)
         .prop_map(|outputs| WorkerResponse::GeneratedSpanBatch { outputs });
+    let budget_abort = (
+        prop_oneof![
+            Just(portia_core::exo::ExoThinkingPhase::ThinkingBody),
+            Just(portia_core::exo::ExoThinkingPhase::PlanBody),
+        ],
+        0usize..=16_384,
+    );
+    let aborted = (budget_abort.clone(), prop::option::of(arb_trimmed_slot())).prop_map(
+        |((phase, budget), slot_id)| WorkerResponse::ThinkingBudgetAborted {
+            phase,
+            budget,
+            slot_id,
+        },
+    );
     let gen_batch_partial = (
         arb_trimmed_slot(),
         arb_exo_isa_turn_output(),
         arb_trimmed_slot(),
         arb_hostile_tml_string(),
+        budget_abort,
+        arb_trimmed_slot(),
     )
-        .prop_map(|(s0, out0, s1, err1)| WorkerResponse::GeneratedSpanBatchPartial {
+        .prop_map(|(s0, out0, s1, err1, (phase, budget), slot_id)| WorkerResponse::GeneratedSpanBatchPartial {
             outcomes: vec![
                 SpanBatchMemberOutcome::Committed {
                     slot_id: s0,
@@ -3558,6 +3613,11 @@ fn arb_worker_response() -> BoxedStrategy<WorkerResponse> {
                 SpanBatchMemberOutcome::Failed {
                     slot_id: s1,
                     error: err1,
+                },
+                SpanBatchMemberOutcome::ThinkingBudgetAborted {
+                    slot_id,
+                    phase,
+                    budget,
                 },
             ],
         });
@@ -3812,6 +3872,7 @@ fn arb_worker_response() -> BoxedStrategy<WorkerResponse> {
         gen_span,
         gen_batch,
         gen_batch_partial,
+        aborted,
         gen_sibs,
         gen_qwen_sibs,
         gen_raw_resp,
@@ -4026,6 +4087,13 @@ proptest! {
         resp in arb_worker_response(),
     ) {
         let req_wire = serde_json::to_string(&req).expect("serialize WorkerRequest");
+        if let WorkerRequest::GenerateSpan { .. } = &req {
+            let mut missing_effort: serde_json::Value = serde_json::from_str(&req_wire).unwrap();
+            missing_effort.as_object_mut().unwrap().remove("effort").unwrap();
+            let wire = missing_effort.to_string();
+            prop_assert!(serde_json::from_str::<WorkerRequest>(&wire).is_err());
+            prop_assert!(python_roundtrip_json("worker_request", &wire).is_err());
+        }
         let py_req_wire = python_roundtrip_json("worker_request", &req_wire)
             .unwrap_or_else(|e| panic!("Python worker_request rejected valid request {req_wire}: {e}"));
         let req_rt: WorkerRequest = serde_json::from_str(&py_req_wire)
@@ -4067,6 +4135,11 @@ proptest! {
         eval_manifest in arb_patch_eval_spec_manifest(),
     ) {
         let cap_wire = serde_json::to_string(&cap_manifest).expect("serialize CaptureSpecManifest");
+        let mut missing_effort: serde_json::Value = serde_json::from_str(&cap_wire).unwrap();
+        missing_effort["items"][0].as_object_mut().unwrap().remove("effort").unwrap();
+        let wire = missing_effort.to_string();
+        prop_assert!(serde_json::from_str::<CaptureSpecManifest>(&wire).is_err());
+        prop_assert!(python_roundtrip_json("capture_spec_manifest", &wire).is_err());
         let py_cap_wire = python_roundtrip_json("capture_spec_manifest", &cap_wire)
             .unwrap_or_else(|e| panic!("Python capture_spec_manifest rejected {cap_wire}: {e}"));
         let cap_rt: CaptureSpecManifest = serde_json::from_str(&py_cap_wire)
@@ -4074,6 +4147,13 @@ proptest! {
         prop_assert_eq!(cap_rt, cap_manifest);
 
         let eval_wire = serde_json::to_string(&eval_manifest).expect("serialize PatchEvalSpecManifest");
+        let mut missing_effort: serde_json::Value = serde_json::from_str(&eval_wire).unwrap();
+        if let Some(prompts) = missing_effort["tasks_or_prompts"]["prompts"].as_array_mut() {
+            prompts[0].as_object_mut().unwrap().remove("effort").unwrap();
+            let wire = missing_effort.to_string();
+            prop_assert!(serde_json::from_str::<PatchEvalSpecManifest>(&wire).is_err());
+            prop_assert!(python_roundtrip_json("patch_eval_spec_manifest", &wire).is_err());
+        }
         let py_eval_wire = python_roundtrip_json("patch_eval_spec_manifest", &eval_wire)
             .unwrap_or_else(|e| panic!("Python patch_eval_spec_manifest rejected {eval_wire}: {e}"));
         let eval_rt: PatchEvalSpecManifest = serde_json::from_str(&py_eval_wire)

@@ -44,10 +44,11 @@ def build_miniature_inkling_components(
     seed: int = 17,
     vocab_full: bool = True,
     build_ll_tok: bool = True,
+    release_proof: bool = False,
 ) -> tuple[Any, Any, Any]:
     """Build deterministic miniature `D = 64`, `24 -> 48`-visit `Inkling2LoopForCausalLM` + `15`-token `tml_v0` tokenizer."""
     global _CACHED_MINI_FIXTURE
-    if vocab_full and seed == 17 and _CACHED_MINI_FIXTURE is not None:
+    if vocab_full and seed == 17 and not release_proof and _CACHED_MINI_FIXTURE is not None:
         cached_model, cached_hf_tok, cached_ll_tok = _CACHED_MINI_FIXTURE
         return copy.deepcopy(cached_model), cached_hf_tok, cached_ll_tok
 
@@ -66,18 +67,18 @@ def build_miniature_inkling_components(
         unpadded_vocab_size=unpadded_sz,
         hidden_size=64,
         num_hidden_layers=24,
-        num_attention_heads=4,
+        num_attention_heads=16 if release_proof else 4,
         num_key_value_heads=2,
-        head_dim=16,
+        head_dim=4 if release_proof else 16,
         swa_num_attention_heads=4,
         swa_num_key_value_heads=2,
         swa_head_dim=16,
         sliding_window_size=8,
         d_rel=8,
         rel_extent=8,
-        moe_intermediate_size=32,
-        n_routed_experts=8,
-        num_experts_per_tok=2,
+        moe_intermediate_size=8 if release_proof else 32,
+        n_routed_experts=128 if release_proof else 8,
+        num_experts_per_tok=8 if release_proof else 2,
         loop_layer_index_start=6,
         loop_layer_index_end=18,
         loop_num_passes=3,
@@ -90,6 +91,13 @@ def build_miniature_inkling_components(
         for name, p in model.named_parameters():
             if "static_weight" in name or name.endswith(".query"):
                 torch.nn.init.normal_(p, mean=0.0, std=0.03)
+            if release_proof and name.endswith("message_input.query"):
+                # Forty-eight independent random cross-pass readers plus the native
+                # downstream readers exhaust a 64-dimensional miniature. Keep the
+                # synthetic message-reader subspace rank four so a protected write exists.
+                p[..., 4:] = 0.0
+            if release_proof and name.endswith("message_gate_proj.weight"):
+                p.mul_(8.0)
 
     # The tokenizer exposes its alphabet in hash-set iteration order. The seeded
     # miniature model needs reproducible byte-to-row identity across test processes.
@@ -137,22 +145,23 @@ def build_miniature_inkling_components(
         from worker_common.grammar import INKLING_ENDOFTEXT_ID, build_ll_tokenizer
 
         ll_tok = build_ll_tokenizer(hf_tok, natural_vocab_limit=natural_limit, keep_eos_token_id=INKLING_ENDOFTEXT_ID)
-        if vocab_full and seed == 17:
+        if vocab_full and seed == 17 and not release_proof:
             _CACHED_MINI_FIXTURE = (copy.deepcopy(model), hf_tok, ll_tok)
     return model, hf_tok, ll_tok
 
 
-def _mini_ckpt_cache_dir(seed: int) -> Path:
+def _mini_ckpt_cache_dir(seed: int, release_proof: bool) -> Path:
     uid = os.getuid() if hasattr(os, "getuid") else 0
     base = Path("/tmp") if Path("/tmp").is_dir() else Path(tempfile.gettempdir())
-    return base / f"portia_mini_inkling_ckpt_v3_s{seed}_u{uid}"
+    fixture = "release_128x8_v2" if release_proof else "mini"
+    return base / f"portia_{fixture}_inkling_ckpt_v3_s{seed}_u{uid}"
 
 
-def _write_miniature_inkling_files(dst_dir: Path, *, seed: int = 17) -> None:
+def _write_miniature_inkling_files(dst_dir: Path, *, seed: int = 17, release_proof: bool = False) -> None:
     from safetensors.torch import save_file
 
     dst_dir.mkdir(parents=True, exist_ok=True)
-    model, hf_tok, _ = build_miniature_inkling_components(seed=seed, vocab_full=True, build_ll_tok=False)
+    model, hf_tok, _ = build_miniature_inkling_components(seed=seed, vocab_full=True, build_ll_tok=False, release_proof=release_proof)
     model.config.to_json_file(dst_dir / "config.json")
     tensors = {k: v.detach().cpu().contiguous().clone() for k, v in model.state_dict().items()}
     save_file(tensors, str(dst_dir / "model.safetensors"))
@@ -163,24 +172,24 @@ def _write_miniature_inkling_files(dst_dir: Path, *, seed: int = 17) -> None:
     )
 
 
-def save_miniature_inkling_checkpoint(ckpt_dir: Path, *, seed: int = 17) -> Path:
+def save_miniature_inkling_checkpoint(ckpt_dir: Path, *, seed: int = 17, release_proof: bool = False) -> Path:
     """Save miniature `D = 64` `Inkling2LoopForCausalLM` + tokenizer + provenance to `ckpt_dir`."""
     ckpt_dir = Path(ckpt_dir)
     ckpt_dir.mkdir(parents=True, exist_ok=True)
-    cache_dir = _mini_ckpt_cache_dir(seed)
+    cache_dir = _mini_ckpt_cache_dir(seed, release_proof)
     ready_marker = cache_dir / ".ready"
     if not ready_marker.is_file():
         staging = cache_dir.with_name(f"{cache_dir.name}.tmp.{os.getpid()}")
         if staging.exists():
             shutil.rmtree(staging, ignore_errors=True)
-        _write_miniature_inkling_files(staging, seed=seed)
+        _write_miniature_inkling_files(staging, seed=seed, release_proof=release_proof)
         (staging / ".ready").write_text("ok\n", encoding="utf-8")
         try:
             os.replace(staging, cache_dir)
         except OSError:
             shutil.rmtree(staging, ignore_errors=True)
             if not ready_marker.is_file():
-                _write_miniature_inkling_files(ckpt_dir, seed=seed)
+                _write_miniature_inkling_files(ckpt_dir, seed=seed, release_proof=release_proof)
                 return ckpt_dir
 
     for entry in cache_dir.iterdir():
@@ -384,6 +393,8 @@ def _run_self_test_ieee_fp32() -> dict[str, Any]:
                     "role_stance_bank": "ExoRole:coordinator",
                     "orient_bank": "OrientTrunk",
                     "open_thinking_envelope": True,
+                    "effort": 990,
+                    "thinking_budget_policy": "force_close_at_budget",
                     "max_orient_thinking_tokens": 5,
                     "sampling": {"temperature": 1.0, "min_p": 0.02, "seed": seed_try},
                     "branches": [
@@ -448,7 +459,9 @@ def _run_self_test_ieee_fp32() -> dict[str, Any]:
             "role_stance_bank": "ExoRole:coordinator",
             "orient_bank": "OrientTrunk",
             "open_thinking_envelope": True,
-            "max_orient_thinking_tokens": 2,
+            "effort": 990,
+            "thinking_budget_policy": "force_close_at_budget",
+            "max_orient_thinking_tokens": 0,
             "sampling": {"temperature": 1.0, "min_p": 0.02, "seed": 11},
             "branches": [
                 {
@@ -537,6 +550,8 @@ def _run_self_test_ieee_fp32() -> dict[str, Any]:
                     "kv_slot": f"{pfx}_0",
                     "role_stance_bank": "ExoRole:coordinator",
                     "orient_bank": "OrientTrunk",
+                    "effort": 990,
+                    "thinking_budget_policy": "force_close_at_budget",
                     "max_orient_thinking_tokens": 2,
                     "clause_token_spans": [[0, 3]],
                     "visit41_deflator": {
@@ -560,6 +575,8 @@ def _run_self_test_ieee_fp32() -> dict[str, Any]:
                     "kv_slot": f"{pfx}_1",
                     "role_stance_bank": "ExoRole:coordinator",
                     "orient_bank": "OrientTrunk",
+                    "effort": 990,
+                    "thinking_budget_policy": "force_close_at_budget",
                     "max_orient_thinking_tokens": 2,
                     "sampling": {"temperature": 0.0, "min_p": 0.02, "seed": 32},
                     "branches": [

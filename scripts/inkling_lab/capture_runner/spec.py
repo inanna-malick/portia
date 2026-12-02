@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+
 from .. import capture_runner as _pkg
 from . import (
     AnchorRecord,
@@ -24,7 +26,6 @@ def run_capture_spec(
     out_dir_override: Path | str | None = None,
     arm: str = "stock",
     run_id: str = "capture_v2_3",
-    sidecar_bank: Any = None,
     cartridge_manifest_path: Path | str | None = None,
     active_bank: str = "Base",
 ) -> BundlePaths:
@@ -69,20 +70,22 @@ def run_capture_spec(
     d_hidden = int(getattr(text_cfg, "hidden_size", 64))
     base_moe_inter = int(getattr(text_cfg, "moe_intermediate_size", 32))
 
-    owned_sidecar_bank: VisitStepSidecarBank | None = None
-    eff_sidecar_bank = sidecar_bank
+    eff_sidecar_bank: VisitStepSidecarBank | None = None
+    cartridge_path = cartridge_sha = "none"
     raw_cart_path = cartridge_manifest_path or manifest.get("cartridge_manifest_path")
-    if eff_sidecar_bank is None and raw_cart_path is not None:
-        raw_cart = json.loads(_pkg.Path(raw_cart_path).read_text(encoding="utf-8"))
-        owned_sidecar_bank = _pkg.VisitStepSidecarBank.from_cartridge_manifest(
+    if raw_cart_path is not None:
+        source = _pkg.Path(raw_cart_path).resolve(strict=True)
+        cart_bytes = source.read_bytes()
+        cartridge_path, cartridge_sha = str(source), hashlib.sha256(cart_bytes).hexdigest()
+        raw_cart = json.loads(cart_bytes)
+        eff_sidecar_bank = _pkg.VisitStepSidecarBank.from_cartridge_manifest(
             raw_cart,
             d_model=d_hidden,
             base_m=base_moe_inter,
             topology=topology,
             device=next(tm.parameters()).device,
         )
-        owned_sidecar_bank.bind_model(model, tm)
-        eff_sidecar_bank = owned_sidecar_bank
+        eff_sidecar_bank.bind_model(model, tm)
 
     anchors_out: list[AnchorRecord] = []
     ef_out: list[ExpertFireRecord] = []
@@ -111,13 +114,16 @@ def run_capture_spec(
                 effort=effort,
             )
             max_rollout = int(item["rollout_max_tokens"]) if item.get("rollout_max_tokens") is not None else 0
+            sampling = _pkg.rollout_sampling(item.get("sampling") or manifest.get("sampling"), base_seed + item_idx)
             rollout = _pkg.run_zero_hook_rollout(
                 model,
                 tokenizer,
                 prompt_ids,
                 max_new_tokens=max_rollout,
-                seed=base_seed + item_idx,
+                seed=sampling["seed"],
                 effort=effort,
+                temperature=sampling["temperature"],
+                min_p=sampling["min_p"],
                 sidecar_bank=eff_sidecar_bank,
                 role_bank=role_bank_cand,
             )
@@ -201,6 +207,11 @@ def run_capture_spec(
                 anchors_out.append(
                     _pkg.AnchorRecord(
                         anchor_id=aid,
+                        capture_provenance={
+                            "effort_milli": round(effort * 1000),
+                            "sampling": sampling,
+                            "cartridge_path": cartridge_path, "cartridge_sha256": cartridge_sha,
+                        },
                         parent_anchor_id=pid,
                         run_id=run_id,
                         task_id=item_id,
@@ -248,8 +259,8 @@ def run_capture_spec(
                         )
                     )
     finally:
-        if owned_sidecar_bank is not None:
-            owned_sidecar_bank.unbind_model()
+        if eff_sidecar_bank is not None:
+            eff_sidecar_bank.unbind_model()
 
     mlp_all = (
         torch.cat(mlp_chunks, dim=0)

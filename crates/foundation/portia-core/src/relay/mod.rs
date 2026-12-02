@@ -167,6 +167,7 @@ pub use scanners::{
     validate_terminal_prose_wire_safety,
 };
 pub use types::{
+    ThinkingBudgetPolicy,
     BankMount, BankResolutionPolicy, CompletedRelayTurn, PenSpanRecord, PlannedTrunkStep,
     RelayPhase, RelayStreamEvent, TypedTurnAction,
 };

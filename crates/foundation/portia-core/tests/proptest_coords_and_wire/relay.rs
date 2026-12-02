@@ -1,4 +1,5 @@
 use super::*;
+use portia_core::relay::protocol::inkling_exo_isa::OptionCSpanEndings;
 
 #[test]
 fn qwen_literal_constraints_must_not_contain_empty_alternatives() {
@@ -78,6 +79,8 @@ proptest! {
         let spec = ExoIsaTurnRequestSpec {
             role_stance_bank: CartridgeBank::ExoRole(ExoRoleStance::Implementer),
             orient_bank: CartridgeBank::OrientTrunk,
+            thinking_budget_policy: portia_core::ThinkingBudgetPolicy::ForceCloseAtBudget,
+            wire_profile: portia_core::exo::ExoWireProfile::LegacyJson,
             effort: TmlReasoningEffort::XHigh099,
             max_orient_thinking_tokens: 128,
             branches: vec![
@@ -347,7 +350,10 @@ proptest! {
             hud_pair,
             &payload_text,
             &body_tokens,
-            split_payload,
+            OptionCSpanEndings {
+                thinking_budget_forced: false,
+                harness_detach_end_message: split_payload,
+            },
         )
         .expect("build_option_c_spans must satisfy verify_pen_schedule");
         let built_reply = ExoIsaTurnOutput {
@@ -506,6 +512,148 @@ proptest! {
 
 }
 
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn retained_thinking_ends_at_the_active_phase_budget(
+        orient_ids in proptest::collection::vec(0..INKLING_NATURAL_VOCAB_LIMIT, 1..8),
+        plan_ids in proptest::collection::vec(0..INKLING_NATURAL_VOCAB_LIMIT, 1..8),
+        effort in 1u16..1000,
+        with_plan in any::<bool>(),
+    ) {
+        use portia_core::exo::ExoWireProfile;
+        use portia_core::relay::protocol::inkling_exo_isa::OptionCPlanSpanInput;
+        use portia_core::ThinkingBudgetPolicy::{AbortOnBudget, ForceCloseAtBudget};
+
+        // The stock mount physically consumes every token on Base. An OrientTrunk
+        // close here would change the KV prefix even though it has identical IDs.
+        let bank = CartridgeBank::Base;
+        let mount = BankResolutionPolicy::UnpatchedBaseTrunk;
+        let channel = ExoChannel::Fork;
+        let plan = with_plan.then_some(OptionCPlanSpanInput {
+            plan_bank: bank, header_text: "## Fork Plan", header_tokens: &[31],
+            body_text: "plan", body_tokens: &plan_ids,
+        });
+        for profile in [ExoWireProfile::LegacyJson, ExoWireProfile::NativeSympathetic] {
+            for forced in [false, true] {
+                // A natural stop consumes the final draw, which contributes no plain ID.
+                // Entering plan also required a natural stop in the orient phase.
+                let spec = ExoIsaTurnRequestSpec {
+                    wire_profile: profile,
+                    effort: TmlReasoningEffort::from_milli(effort).unwrap(),
+                    thinking_budget_policy: ForceCloseAtBudget,
+                    max_orient_thinking_tokens: orient_ids.len() + usize::from(with_plan || !forced),
+                    branches: vec![ExoIsaBranchSpec {
+                        channel,
+                        plan_gear_shift: with_plan.then_some(ExoPlanGearShiftSpec {
+                            plan_bank: CartridgeBank::ExoPlan(channel),
+                            section_header_markdown: "## Fork Plan".into(),
+                            max_plan_tokens: plan_ids.len() + usize::from(!forced),
+                            arm_visit41_deflator: false,
+                        }),
+                        payload_bank: CartridgeBank::ExoPayload(channel),
+                        prefill_hud_text: None,
+                        payload_grammar: GrammarCartridgeSpec::Unconstrained,
+                        max_payload_tokens: 8,
+                    }],
+                    ..Default::default()
+                };
+                let spans = InklingExoIsaProtocol::build_option_c_spans(
+                    bank, bank, channel, bank, "orient", &orient_ids, plan, None, "x", &[42],
+                    OptionCSpanEndings {
+                        thinking_budget_forced: forced,
+                        harness_detach_end_message: false,
+                    },
+                ).unwrap();
+                let output = ExoIsaTurnOutput {
+                    channel,
+                    spans,
+                    orient_thinking_md: "orient".into(),
+                    plan_section_md: with_plan.then(|| "plan".into()),
+                    raw_payload: "x".into(),
+                    thinking_budget_forced: forced,
+                    thinking_truncated: forced,
+                    ..Default::default()
+                };
+                let check = |request: &ExoIsaTurnRequestSpec, reply: &ExoIsaTurnOutput| {
+                    InklingExoIsaProtocol::finalize_span_output(&mount, request, reply.clone())
+                };
+                let turn = check(&spec, &output).unwrap();
+                prop_assert_eq!(turn.thinking_budget_forced(), forced);
+                let close = turn.spans.iter().position(|span| span.phase == RelayPhase::PostThinkingPrefill).unwrap();
+                prop_assert_eq!(&turn.spans[close].token_ids, &[TOK_END_MESSAGE, TOK_MESSAGE_MODEL]);
+                prop_assert_eq!(turn.spans[close].pen, PenOwner::HarnessPen);
+                prop_assert_eq!(turn.spans[close].consumer_bank, bank);
+                prop_assert_eq!(turn.spans.iter().filter(|span| span.thinking_budget_forced).count(), usize::from(forced));
+
+                let mut changed = output.clone();
+                changed.spans[close].thinking_budget_forced = !forced;
+                prop_assert!(check(&spec, &changed).is_err(), "span and turn receipts must agree");
+                changed.thinking_budget_forced = !forced;
+                changed.thinking_truncated = !forced;
+                prop_assert!(check(&spec, &changed).is_err(), "the active budget determines the truthful receipt");
+                let abort = ExoIsaTurnRequestSpec { thinking_budget_policy: AbortOnBudget, ..spec.clone() };
+                prop_assert_eq!(check(&abort, &output).is_ok(), !forced);
+
+                if forced {
+                    let mut misplaced = output.clone();
+                    misplaced.spans[close].thinking_budget_forced = false;
+                    misplaced.spans[close - 1].thinking_budget_forced = true;
+                    prop_assert!(check(&spec, &misplaced).is_err());
+                    let mut malformed_close = output.clone();
+                    malformed_close.spans[close].token_ids.pop();
+                    prop_assert!(check(&spec, &malformed_close).is_err());
+                    let mut wrong_owner = output.clone();
+                    wrong_owner.spans[close].pen = PenOwner::PayloadPen;
+                    prop_assert!(check(&spec, &wrong_owner).is_err());
+                }
+                let mut wrong_bank = output.clone();
+                wrong_bank.spans[close].consumer_bank = CartridgeBank::OrientTrunk;
+                prop_assert!(check(&spec, &wrong_bank).is_err(), "thinking close must use the resolved orient bank");
+                let muted = ExoIsaTurnRequestSpec { effort: TmlReasoningEffort::NONE, ..spec.clone() };
+                prop_assert!(check(&muted, &output).is_err(), "effort zero disables the thinking envelope");
+                let zero_orient = ExoIsaTurnRequestSpec { max_orient_thinking_tokens: 0, ..spec.clone() };
+                prop_assert!(check(&zero_orient, &output).is_err(), "zero orient draws cannot produce plain IDs");
+                if with_plan {
+                    let mut missing_header = output.clone();
+                    missing_header.spans.retain(|s| s.phase != RelayPhase::PostModePrefill);
+                    for (index, span) in missing_header.spans.iter_mut().enumerate() {
+                        span.step_index = index;
+                    }
+                    prop_assert!(check(&spec, &missing_header).is_err(), "plan body needs its configured header");
+                    let mut no_header = spec.clone();
+                    no_header.branches[0].plan_gear_shift.as_mut().unwrap().section_header_markdown.clear();
+                    prop_assert!(check(&no_header, &missing_header).is_ok(), "an explicitly empty header emits no span");
+                    no_header.max_orient_thinking_tokens = orient_ids.len();
+                    prop_assert!(check(&no_header, &missing_header).is_err(), "headerless plan also requires a natural orient stop");
+                    let mut zero_plan = spec.clone();
+                    zero_plan.branches[0].plan_gear_shift.as_mut().unwrap().max_plan_tokens = 0;
+                    prop_assert!(check(&zero_plan, &output).is_err(), "zero plan draws cannot produce plain IDs");
+                    let already_exhausted = ExoIsaTurnRequestSpec {
+                        max_orient_thinking_tokens: orient_ids.len(), ..spec
+                    };
+                    prop_assert!(check(&already_exhausted, &output).is_err(), "orient exhaustion cannot enter plan");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn exo_turn_request_requires_explicit_effort_and_defaults_legacy_policy() {
+    use portia_core::{exo::ExoWireProfile, ThinkingBudgetPolicy};
+    let mut wire = serde_json::to_value(ExoIsaTurnRequestSpec::default()).unwrap();
+    let fields = wire.as_object_mut().unwrap();
+    fields.remove("wire_profile");
+    fields.remove("thinking_budget_policy");
+    let legacy: ExoIsaTurnRequestSpec = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(legacy.wire_profile, ExoWireProfile::LegacyJson);
+    assert_eq!(legacy.thinking_budget_policy, ThinkingBudgetPolicy::AbortOnBudget);
+    wire.as_object_mut().unwrap().remove("effort");
+    assert!(serde_json::from_value::<ExoIsaTurnRequestSpec>(wire).is_err());
+}
+
 #[test]
 fn finalize_span_output_preserves_edit_to_read_pivot_and_accepts_truncated_payload() {
     use portia_core::exo::{ExoChannel, ExoIsaBranchSpec, ExoPlanGearShiftSpec};
@@ -561,7 +709,7 @@ fn finalize_span_output_preserves_edit_to_read_pivot_and_accepts_truncated_paylo
         None,
         r#"{"path":"src/lib.rs","lo":1,"hi":40}"#,
         &[301, 302],
-        false,
+        OptionCSpanEndings::default(),
     )
     .expect("build pivot spans");
 
@@ -648,7 +796,7 @@ fn finalize_span_output_preserves_edit_to_read_pivot_and_accepts_truncated_paylo
         None,
         r#"{"path":"src/lib.rs","old":"unterminated"#,
         &[301, 302, 303],
-        false,
+        OptionCSpanEndings::default(),
     )
     .expect("build truncated spans");
     let unflagged_trunc = ExoIsaTurnOutput {
@@ -676,8 +824,8 @@ fn finalize_span_output_preserves_edit_to_read_pivot_and_accepts_truncated_paylo
             &spec,
             unflagged_trunc
         )
-        .is_err(),
-        "unflagged truncated JSON must still fail strict object check"
+        .is_ok(),
+        "a framed malformed payload must reach the active profile decoder"
     );
 
     let flagged_trunc = ExoIsaTurnOutput {

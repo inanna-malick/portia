@@ -3,6 +3,8 @@ use super::*;
 /// Single `Visit-41` QR-deflated sibling rollout sampled from `t - 1`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MinedSiblingRollout {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_provenance: Option<portia_core::exo::lab_bridge::D1CaptureProvenance>,
     pub sibling_index: usize,
     pub seed: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -35,6 +37,8 @@ pub struct MinedSiblingRollout {
 /// Paired `Pass ⊥ Fail` `t - 1` counterfactual sibling bundle produced by `--mine-siblings`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SiblingMiningReceipt {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_capture_provenance: Option<portia_core::exo::lab_bridge::D1CaptureProvenance>,
     pub target_turn_id: TurnId,
     pub restored_pre_turn_jj_op_id: String,
     pub restored_pre_turn_snapshot_id: SnapshotId,
@@ -79,6 +83,7 @@ pub(super) async fn grade_completed_sibling_turn<P, F>(
     turn_id: TurnId,
     sib_idx: usize,
     sib_seed: u64,
+    source: &portia_core::exo::lab_bridge::CaptureCartridgeSource,
     bank_policy: &portia_core::relay::BankResolutionPolicy,
     spec: &ExoIsaTurnRequestSpec,
     span_out: ExoIsaTurnOutput,
@@ -136,8 +141,8 @@ where
         .collect();
 
     let (parsed_call_opt, tool_outcome_opt) =
-        match parse_channel_payload(completed.mode, &completed.action.raw_payload) {
-            Ok(call) => match execute_exo_tool_call(sandbox, turn_id, &call).await {
+        match parse_channel_payload(spec.wire_profile, completed.mode, &completed.action.raw_payload) {
+            Ok(call) if !completed.action.payload_truncated => match execute_exo_tool_call(sandbox, turn_id, &call).await {
                 Ok(Ok(ok_out)) => (Some(call), Some(ok_out)),
                 Ok(Err(model_err)) => (
                     Some(call),
@@ -151,7 +156,7 @@ where
                     return Err(GymError::ExoHarness(harness_err));
                 }
             },
-            Err(_) => (None, None),
+            Ok(_) | Err(_) => (None, None),
         };
 
     let passed = match evaluate_sibling(
@@ -196,6 +201,11 @@ where
     };
 
     Ok(MinedSiblingRollout {
+        capture_provenance: Some(portia_core::exo::lab_bridge::D1CaptureProvenance::new(
+            spec.effort,
+            portia_core::ExoSamplingParams { seed: Some(eff_seed), ..spec.sampling.clone() },
+            source.clone(),
+        ).map_err(portia_exo::HarnessInternalError::CoreProtocol)?),
         sibling_index: sib_idx,
         seed: eff_seed,
         discovery_arm,

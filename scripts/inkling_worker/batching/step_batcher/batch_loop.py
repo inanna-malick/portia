@@ -7,6 +7,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
+from enum import Enum
 
 import torch
 
@@ -68,45 +69,55 @@ _TURN_EFFORT_PRESETS: dict[str, float] = {
     "high": 0.9,
     "xhigh": 0.99,
     "xhigh099": 0.99,
+    "max": 0.99,
 }
 
 
-def _parse_optional_turn_effort(raw_effort: Any) -> float | None:
-    """Parse optional `req['effort']` (`MilliScalar` `0..999` or float `0.0..0.999`, `S3 P0-3`)."""
-    if raw_effort is None:
-        return None
-    if isinstance(raw_effort, bool):
-        raise ValueError(f"Invalid boolean effort {raw_effort!r}")
-    if isinstance(raw_effort, dict):
-        if "milli" in raw_effort:
-            raw_effort = raw_effort["milli"]
-        elif "value" in raw_effort:
-            raw_effort = raw_effort["value"]
-    if isinstance(raw_effort, int):
-        if 0 <= raw_effort <= 999:
-            return float(raw_effort) / 1000.0
-        raise ValueError(f"MilliScalar integer effort {raw_effort} out of 0..999")
-    if isinstance(raw_effort, float):
-        if not _pkg.math.isfinite(raw_effort):
-            raise ValueError(f"Non-finite effort {raw_effort!r}")
-        if 0.0 <= raw_effort < 1.0:
-            return float(raw_effort)
-        if 1.0 <= raw_effort <= 999.0 and raw_effort.is_integer():
-            return float(raw_effort) / 1000.0
-        raise ValueError(f"Float effort {raw_effort} must lie in [0.0, 1.0)")
-    if isinstance(raw_effort, str):
-        key = raw_effort.strip().lower()
-        if key in _pkg._TURN_EFFORT_PRESETS:
-            return _pkg._TURN_EFFORT_PRESETS[key]
-        if key.isdigit():
-            iv = int(key)
-            if 0 <= iv <= 999:
-                return float(iv) / 1000.0
-        fv = float(key)
-        if not _pkg.math.isfinite(fv) or not 0.0 <= fv < 1.0:
-            raise ValueError(f"String effort {raw_effort!r} must parse into [0.0, 1.0)")
-        return fv
-    raise ValueError(f"Unsupported effort value {raw_effort!r}")
+class ThinkingBudgetAborted(Exception):
+    def __init__(self, phase: str, budget: int, slot_id: str):
+        super().__init__(f"{phase} exhausted its {budget}-token budget on {slot_id}")
+        self.phase = phase
+        self.budget = budget
+        self.slot_id = slot_id
+
+    def wire(self, tag: str) -> dict[str, Any]:
+        return {tag: "thinking_budget_aborted", "phase": self.phase, "budget": self.budget, "slot_id": self.slot_id}
+
+
+class ThinkingBudgetPolicy(Enum):
+    ABORT = "abort_on_budget"
+    FORCE_CLOSE = "force_close_at_budget"
+
+    def close(self, exhausted: bool, phase: str, budget: int, slot_id: str) -> bool:
+        if exhausted and self is ThinkingBudgetPolicy.ABORT:
+            raise ThinkingBudgetAborted(phase, budget, slot_id)
+        return exhausted
+
+
+def parse_tml_effort(raw: Any, presets: dict[str, float] = _TURN_EFFORT_PRESETS) -> float:
+    """Parse the explicit milliscalar carried by a turn or capture."""
+    if raw is None or isinstance(raw, bool):
+        raise ValueError("tml_v0 turn requires explicit effort in [0,1)")
+    if isinstance(raw, dict):
+        if set(raw) == {"milli"}:
+            raw = raw["milli"]
+        elif set(raw) == {"value"}:
+            raw = raw["value"]
+    if isinstance(raw, str):
+        raw = raw.strip().lower()
+        if raw in presets:
+            raw = presets[raw]
+        else:
+            raw = float(raw)
+    if type(raw) is int:
+        milli = raw
+    elif type(raw) is float and _pkg.math.isfinite(raw) and 0.0 <= raw < 1.0:
+        milli = _pkg.math.floor(raw * 1000 + 0.5)
+    else:
+        raise ValueError(f"invalid tml_v0 effort {raw!r}")
+    if not 0 <= milli < 1000:
+        raise ValueError(f"tml_v0 effort {milli} outside 0..999 milliscalars")
+    return milli / 1000
 
 
 @contextmanager
@@ -212,7 +223,7 @@ class _BatchLoop:
         topo = self.engine.topology
         loop_start = topo.prelude_layers
         loop_end = loop_start + topo.loop_layers
-        tm = self.engine.text_model
+        tm = sb._braked_backbone.text_model if sb._braked_backbone is not None else self.engine.text_model
 
         for layer_idx in range(topo.total_physical_layers):
             is_loop = loop_start <= layer_idx < loop_end
@@ -327,8 +338,20 @@ class _BatchLoop:
         """Step `B >= 1` active `q_len = 1` decode cursors in one `[B, 1, D]` trunk/MoE/LM-head pass."""
         if not cursors:
             return []
-
         eng = self.engine
+        groups: dict[int, list[tuple[int, BatchStepCursor]]] = {}
+        for idx, cur in enumerate(cursors):
+            sb = cur.sidecar_bank if cur.sidecar_bank is not None else eng._effective_sidecar_bank_for_slot(cur.slot)
+            model = sb.effective_model(eng.model)
+            groups.setdefault(id(model), []).append((idx, cur))
+        if len(groups) > 1:
+            # Sharing an MoE forward requires the same physical router/attention parameters.
+            ordered = []
+            for group in groups.values():
+                outputs = self.step_decode_batch([cur for _, cur in group])
+                ordered.extend((idx, item) for (idx, _), item in zip(group, outputs, strict=True))
+            return [item for _, item in sorted(ordered, key=lambda pair: pair[0])]
+
         cfg = eng.text_config
         topo = eng.topology
         dev = eng.device
@@ -611,7 +634,7 @@ class _BatchLoop:
                 )
                 position_ids = pos_ids_per_slot[0] if b_sz == 1 else _pkg.torch.cat(pos_ids_per_slot, dim=0)
                 pass_out = _pkg.run_48_visit_pass(
-                    eng.model,
+                    model,
                     input_ids,
                     position_ids=position_ids,
                     use_cache=False,

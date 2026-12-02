@@ -61,15 +61,7 @@ impl ThinkingSampling {
 // Construction and deserialization both exclude NaN.
 impl Eq for ThinkingSampling {}
 
-/// Action at the Post thinking sample limit. Payload exhaustion always aborts.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ThinkingBudgetPolicy {
-    /// Also the behavior of recorded policies that predate this setting.
-    #[default]
-    AbortOnBudget,
-    ForceCloseAtBudget,
-}
+pub use portia_core::ThinkingBudgetPolicy;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

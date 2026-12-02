@@ -9,18 +9,11 @@ use crate::schema::wire_codec::{
     CompiledChannelWire, LegacyJsonToolset, NativeCodingToolset, ToolsetHList,
 };
 use crate::types::{ExoToolCall, TurnId, WorkspaceRelPath};
+pub use portia_core::exo::ExoWireProfile;
 use portia_core::exo::{ExoChannel, ExoIsaBranchSpec, ExoPlanGearShiftSpec};
 use portia_core::{CartridgeBank, GrammarCartridgeSpec};
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ExoWireProfile {
-    #[default]
-    LegacyJson,
-    NativeSympathetic,
-}
 
 pub fn render_byte0_legend_for_profile(profile: ExoWireProfile) -> String {
     let mut legend = String::new();
@@ -105,33 +98,15 @@ pub struct FoldHudTelemetry<'a> {
 /// appending `dirty@{rev}=[path1, path2]` whenever `uncommitted_dirty_paths` is non-empty (`D6`)
 /// and `neglected_clauses=[c0, ...]` when `L23` goal-clause attention drops (`D5`).
 #[must_use]
-pub fn format_fold_kv_hud(
-    context_tree: Option<&ContextTree>,
-    turns_elapsed: u32,
-    collapsible_turns: u32,
-    uncommitted_dirty_paths: &[WorkspaceRelPath],
-    dirty_base_rev_short: Option<&str>,
-) -> String {
-    format_fold_kv_hud_with_clauses(
+pub fn format_fold_kv_hud(hud: FoldHudTelemetry<'_>) -> String {
+    let FoldHudTelemetry {
         context_tree,
         turns_elapsed,
         collapsible_turns,
         uncommitted_dirty_paths,
         dirty_base_rev_short,
-        &[],
-    )
-}
-
-/// Format the live `[kv=...]` HUD banner with optional `neglected_clause_indices` (`D5`, `D6`).
-#[must_use]
-pub fn format_fold_kv_hud_with_clauses(
-    context_tree: Option<&ContextTree>,
-    turns_elapsed: u32,
-    collapsible_turns: u32,
-    uncommitted_dirty_paths: &[WorkspaceRelPath],
-    dirty_base_rev_short: Option<&str>,
-    neglected_clause_indices: &[usize],
-) -> String {
+        neglected_clause_indices,
+    } = hud;
     let dirty_suffix = if uncommitted_dirty_paths.is_empty() {
         String::new()
     } else {
@@ -195,65 +170,39 @@ pub fn format_fold_kv_hud_with_clauses(
     }
 }
 
-/// Lower `legal` into per-opcode [`ExoIsaBranchSpec`] descriptors with optional live `[kv=...]`
-/// HUD telemetry (including `dirty@{rev}=[...]` uncommitted-edit awareness and `L23` neglected
-/// goal-clause indices) injected onto `ExoChannel::Fold`.
-pub fn build_exo_isa_branches_with_hud(
-    legal: &LegalExoChannelSet,
-    arm_visit41_deflator: bool,
-    fold_hud_context: Option<FoldHudTelemetry<'_>>,
-) -> Result<Vec<ExoIsaBranchSpec>, HarnessInternalError> {
-    build_exo_isa_branches_with_budgets(
-        legal,
-        arm_visit41_deflator,
-        fold_hud_context,
-        DEFAULT_MAX_PLAN_GEAR_TOKENS,
-        DEFAULT_MAX_TOOL_PAYLOAD_TOKENS,
-    )
+/// Inputs used together when compiling a live turn's channel automata.
+#[derive(Clone, Copy, Debug)]
+pub struct ExoBranchOptions<'a> {
+    pub profile: ExoWireProfile,
+    pub arm_visit41_deflator: bool,
+    pub fold_hud: Option<FoldHudTelemetry<'a>>,
+    pub max_plan_tokens: usize,
+    pub max_payload_tokens: usize,
 }
 
-/// Lower `legal` into per-opcode [`ExoIsaBranchSpec`] descriptors with explicit per-span token
-/// budgets from `RunResourceProfile`.
-pub fn build_exo_isa_branches_with_budgets(
+impl Default for ExoBranchOptions<'_> {
+    fn default() -> Self {
+        Self {
+            profile: ExoWireProfile::default(),
+            arm_visit41_deflator: false,
+            fold_hud: None,
+            max_plan_tokens: DEFAULT_MAX_PLAN_GEAR_TOKENS,
+            max_payload_tokens: DEFAULT_MAX_TOOL_PAYLOAD_TOKENS,
+        }
+    }
+}
+
+pub fn build_exo_isa_branches(
     legal: &LegalExoChannelSet,
-    arm_visit41_deflator: bool,
-    fold_hud_context: Option<FoldHudTelemetry<'_>>,
-    max_plan_tokens: usize,
-    max_payload_tokens: usize,
+    options: ExoBranchOptions<'_>,
 ) -> Result<Vec<ExoIsaBranchSpec>, HarnessInternalError> {
-    build_profile_branches(
-        ExoWireProfile::default(),
-        legal,
+    let ExoBranchOptions {
+        profile,
         arm_visit41_deflator,
-        fold_hud_context,
+        fold_hud: fold_hud_context,
         max_plan_tokens,
         max_payload_tokens,
-    )
-}
-
-pub fn build_exo_isa_branches_for_profile(
-    profile: ExoWireProfile,
-    legal: &LegalExoChannelSet,
-    arm_visit41_deflator: bool,
-) -> Result<Vec<ExoIsaBranchSpec>, HarnessInternalError> {
-    build_profile_branches(
-        profile,
-        legal,
-        arm_visit41_deflator,
-        None,
-        DEFAULT_MAX_PLAN_GEAR_TOKENS,
-        DEFAULT_MAX_TOOL_PAYLOAD_TOKENS,
-    )
-}
-
-fn build_profile_branches(
-    profile: ExoWireProfile,
-    legal: &LegalExoChannelSet,
-    arm_visit41_deflator: bool,
-    fold_hud_context: Option<FoldHudTelemetry<'_>>,
-    max_plan_tokens: usize,
-    max_payload_tokens: usize,
-) -> Result<Vec<ExoIsaBranchSpec>, HarnessInternalError> {
+    } = options;
     if legal.is_empty() {
         return Err(HarnessInternalError::SchemaLowering {
             detail: "cannot build ExoIsaBranchSpec list for empty LegalExoChannelSet".to_string(),
@@ -273,16 +222,12 @@ fn build_profile_branches(
                 max_plan_tokens: eff_plan,
                 arm_visit41_deflator: arm_for_channel,
             });
-        let prefill_hud_text = (channel == ExoChannel::Fold).then(|| match fold_hud_context {
-            Some(hud) => format_fold_kv_hud_with_clauses(
-                hud.context_tree,
-                hud.turns_elapsed,
-                hud.collapsible_turns,
-                hud.uncommitted_dirty_paths,
-                hud.dirty_base_rev_short,
-                hud.neglected_clause_indices,
-            ),
-            None => format_fold_kv_hud(None, 1, 1, &[], None),
+        let prefill_hud_text = (channel == ExoChannel::Fold).then(|| {
+            format_fold_kv_hud(fold_hud_context.unwrap_or(FoldHudTelemetry {
+                turns_elapsed: 1,
+                collapsible_turns: 1,
+                ..Default::default()
+            }))
         });
         branches.push(ExoIsaBranchSpec {
             channel,
@@ -296,32 +241,7 @@ fn build_profile_branches(
     Ok(branches)
 }
 
-/// Lower `legal` into per-opcode [`ExoIsaBranchSpec`] descriptors for `InklingExoIsaProtocol`.
-///
-/// - `11` JSON opcodes receive memoized Held-Karp $2^N$ `LarkGrammar` (`start: ws obj_0 ws`),
-/// - `ExoChannel::Fold` (`200_056`) receives the memoized Kleene-`*` `O(1)` cyclic `LarkGrammar`
-///   plus live `[kv=...]` `prefill_hud_text`,
-/// - `ExoChannel::Python` (`200_057`) runs unconstrained free-text Python REPL cells,
-/// - `{Fork, Fold, Rewind, Commit, MsgParent, MsgSubagent}` auto-attach `ExoPlanGearShiftSpec`
-///   with `arm_visit41_deflator = true` on `Rewind` or `consecutive_check_failures >= 2`.
-pub fn build_exo_isa_branches(
-    legal: &LegalExoChannelSet,
-    arm_visit41_deflator: bool,
-) -> Result<Vec<ExoIsaBranchSpec>, HarnessInternalError> {
-    build_exo_isa_branches_with_hud(legal, arm_visit41_deflator, None)
-}
-
-/// Parse and validate an [`ExoChannel`] payload into a typed [`ExoToolCall`], rejecting duplicate
-/// JSON keys, unknown fields, and invalid argument ranges while keeping `Fold` permissive for both
-/// fluent builder chains (with optional `[kv=...]` HUD banner) and JSON `{"script":"..."}`.
 pub fn parse_channel_payload(
-    channel: ExoChannel,
-    raw_payload: &str,
-) -> Result<ExoToolCall, ModelVisibleToolError> {
-    parse_channel_payload_for_profile(ExoWireProfile::default(), channel, raw_payload)
-}
-
-pub fn parse_channel_payload_for_profile(
     profile: ExoWireProfile,
     channel: ExoChannel,
     raw_payload: &str,

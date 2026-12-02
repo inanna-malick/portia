@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum FlightPauseReason {
+    ThinkingBudgetAborted { global_step: GlobalStep },
     /// Whitened `Visit-41` lag-4 cosine exceeded `rut_v41_cos_threshold` or consecutive bounces >= 2.
     RutDetected {
         global_step: GlobalStep,
@@ -59,6 +60,7 @@ impl FlightPauseReason {
                 prev_min_clause,
                 cur_min_clause,
             } => format!("clause_drop@s{global_step}({prev_min_clause:.3}->{cur_min_clause:.3})"),
+            Self::ThinkingBudgetAborted { global_step } => format!("thinking_budget_aborted@s{global_step}"),
             Self::Truncated { global_step } => format!("truncated@s{global_step}"),
             Self::VerifiedDiffReady { global_step } => format!("verified_diff@s{global_step}"),
             Self::PeriodicCheckpoint {

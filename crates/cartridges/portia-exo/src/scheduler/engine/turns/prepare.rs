@@ -61,9 +61,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                     detail: err.to_string(),
                 }
             })?;
-            let rng_seed = derive_turn_rng_seed(self.base_seed, actor_id.actor_id(), TurnId(t_u32));
             spec.kv_slot = Some(node.kv_slot.clone());
-            spec.sampling.seed = Some(rng_seed);
             spec.save_pre_turn_snapshot =
                 Some(SnapshotId::new(format!("{}_pre_t{t_u32}", node.kv_slot)));
             spec.save_post_turn_snapshot = None;

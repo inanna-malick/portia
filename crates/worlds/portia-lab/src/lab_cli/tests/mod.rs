@@ -49,6 +49,24 @@ fn sql_dialect_defaults_to_sqlite_and_regrade_uses_the_recorded_engine() {
 }
 
 #[test]
+fn flight_and_gym_bind_the_same_wire_and_budget_settings() {
+    use portia_core::exo::ExoWireProfile::{LegacyJson, NativeSympathetic};
+    use portia_core::ThinkingBudgetPolicy::{AbortOnBudget, ForceCloseAtBudget};
+    for (flags, wire, policy) in [
+        (&[][..], LegacyJson, ForceCloseAtBudget),
+        (&["--wire-profile", "native-sympathetic", "--thinking-budget-policy", "abort-on-budget"][..], NativeSympathetic, AbortOnBudget),
+    ] {
+        let gym = LabCli::try_parse_from(["portia-lab", "gym"].into_iter().chain(flags.iter().copied())).unwrap();
+        let cfg = super::build_gym_run_config_from_cli(gym.command).unwrap();
+        assert_eq!((cfg.wire_profile, cfg.thinking_budget_policy), (wire, policy));
+        assert_eq!(cfg.sampling.temperature, 1.0);
+        let flight = LabCli::try_parse_from(["portia-lab", "flight", "start", "--run-dir", "."].into_iter().chain(flags.iter().copied())).unwrap();
+        let LabCommands::Flight { action: super::FlightSubcommand::Start { wire_profile, thinking_budget_policy, .. } } = flight.command else { panic!("expected flight start") };
+        assert_eq!((wire_profile, thinking_budget_policy), (wire, policy));
+    }
+}
+
+#[test]
 fn rapid_decode_is_opt_in_and_selects_distinct_sql_phase_budgets() {
     use crate::NurseryCommandMode;
     let parse = |args: &[&str]| {
@@ -948,6 +966,10 @@ pq.write_table(attn, os.path.join(d, "attn_spans.parquet"))
         "l23_clause_attn_mass": [0.01, 0.25]
     });
     let _ = ActorTurnStreamRecord {
+        thinking_budget_forced: false,
+        termination: portia_core::exo::ExoTurnTerminationKind::Clean,
+        wire_profile: Default::default(),
+        capture_provenance: None,
         global_step: 0,
         actor_id: ActorId::root(),
         parent_actor_id: None,

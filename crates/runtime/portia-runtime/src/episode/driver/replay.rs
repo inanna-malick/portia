@@ -61,7 +61,22 @@ where
             (EpisodeStep::ConsumeToken { cont, .. }, RecordedEffectReply::ConsumeToken(r)) => {
                 cont.resume(r.clone())?
             }
-            (EpisodeStep::GenerateSpan { cont, .. }, RecordedEffectReply::GenerateSpan(r)) => {
+            (EpisodeStep::GenerateSpan { req, cont }, RecordedEffectReply::BoundGenerateSpan { binding, reply }) => {
+                let mut expected = ExoGenerationBinding::for_reply(&req, reply);
+                if let Some(intervention) = &reply.deflated_intervention {
+                    expected.sampling.seed = Some(intervention.effective_seed);
+                }
+                if binding != &expected {
+                    return Err(RuntimeError::invalid_transition(format!(
+                        "Exo generation binding mismatch at effect {idx}: recorded {binding:?}, requested {expected:?}"
+                    )));
+                }
+                cont.resume(reply.clone())?
+            }
+            (EpisodeStep::GenerateSpan { req, cont }, RecordedEffectReply::GenerateSpan(r)) => {
+                if req.wire_profile != portia_core::exo::ExoWireProfile::LegacyJson {
+                    return Err(RuntimeError::invalid_transition("legacy tape predates the native Exo wire profile"));
+                }
                 cont.resume(r.clone())?
             }
             (
@@ -130,7 +145,7 @@ where
                     }
                     RecordedEffectReply::SampleToken(_) => "sample_token",
                     RecordedEffectReply::ConsumeToken(_) => "consume_token",
-                    RecordedEffectReply::GenerateSpan(_) => "generate_span",
+                    RecordedEffectReply::GenerateSpan(_) | RecordedEffectReply::BoundGenerateSpan { .. } => "generate_span",
                     RecordedEffectReply::ReplayFromSnapshot(_) => "replay_from_snapshot",
                     RecordedEffectReply::SpliceKvSlot(_) => "splice_kv_slot",
                     RecordedEffectReply::ExecAction { .. } => "exec_action",

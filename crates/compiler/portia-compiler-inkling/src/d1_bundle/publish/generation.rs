@@ -11,7 +11,7 @@ pub(super) enum GenerationPayload<'a> {
 
 pub(super) fn publish_d1_generation_unlocked(
     root_dir: &Path,
-    n_anchors: usize,
+    anchors: &[D1AnchorRecord],
     anchors_batch: &RecordBatch,
     payload: GenerationPayload<'_>,
     committed_attempts: BTreeMap<String, D1CommittedAttemptSpan>,
@@ -63,7 +63,8 @@ pub(super) fn publish_d1_generation_unlocked(
     let manifest = D1GenerationManifest {
         schema_version: D1_BUNDLE_SCHEMA_VERSION.to_string(),
         generation_uuid: gen_uuid.clone(),
-        n_anchors,
+        n_anchors: anchors.len(),
+        capture_provenance: D1GenerationManifest::captured_sources(anchors),
         files,
         committed_attempts,
     };
@@ -230,7 +231,8 @@ pub fn install_verified_d1_generation_from_staging(
     let manifest = D1GenerationManifest {
         schema_version: D1_BUNDLE_SCHEMA_VERSION.to_string(),
         generation_uuid: gen_uuid.clone(),
-        n_anchors,
+        n_anchors: anchors.len(),
+        capture_provenance: D1GenerationManifest::captured_sources(&anchors),
         files: actual_files,
         committed_attempts: BTreeMap::new(),
     };
@@ -303,7 +305,7 @@ pub(super) fn write_d1_bundle_unlocked_with_commits(
 
     publish_d1_generation_unlocked(
         bundle_dir,
-        anchors.len(),
+        anchors,
         &anchors_batch,
         GenerationPayload::Fresh {
             ef_batch: &ef_batch,

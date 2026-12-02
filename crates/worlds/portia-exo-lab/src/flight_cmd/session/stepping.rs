@@ -50,6 +50,9 @@ fn reconstruct_pre_turn_episode_state_from_node(
 
     let mut state = ExoEpisodeState::new(ep, pre_tree);
     state.effort = effort;
+    state.wire_profile = actor_episode.wire_profile;
+    state.sampling.clone_from(&actor_episode.sampling);
+    state.sampling_seed_source.clone_from(&actor_episode.sampling_seed_source);
     state.apply_resource_profile(resource_profile);
     state
         .clause_token_spans
@@ -127,6 +130,7 @@ where
         .min(policy.catastrophe_max_turns.max(1));
     let mut executed_in_slice = 0u32;
     let mut checkpoints = Vec::new();
+    let mut aborted_attempts = Vec::new();
     let mut pause_reason: Option<FlightPauseReason> = None;
 
     let initial_root_template = scheduler
@@ -160,7 +164,7 @@ where
             let msg = err.to_string();
             msg.contains("HTTP worker request cancelled") || msg.contains("timed out")
         };
-        let step_progressed: bool = match deadline {
+        let progress: Result<bool, portia_exo::SchedulerError> = async { Ok(match deadline {
             Some(dl) => {
                 let rem = dl.saturating_duration_since(tokio::time::Instant::now());
                 if rem.is_zero() {
@@ -174,7 +178,7 @@ where
                     {
                         Ok(Ok(v)) => v,
                         Ok(Err(err)) if is_deadline_cancel(&err, dl) => Vec::new(),
-                        Ok(Err(err)) => return Err(err.into()),
+                        Ok(Err(err)) => return Err(err),
                         Err(_) => Vec::new(),
                     };
                     if !batched.is_empty() {
@@ -188,7 +192,7 @@ where
                             {
                                 Ok(Ok(opt)) => opt.is_some(),
                                 Ok(Err(err)) if is_deadline_cancel(&err, dl) => false,
-                                Ok(Err(err)) => return Err(err.into()),
+                                Ok(Err(err)) => return Err(err),
                                 Err(_) => false,
                             }
                         }
@@ -203,7 +207,7 @@ where
                     scheduler.step_next_turn(worker).await?.is_some()
                 }
             }
-        };
+        }) }.await;
 
         let all_turns = scheduler.turn_records();
         if all_turns.len() > prev_len {
@@ -262,7 +266,14 @@ where
                         snap_receipt.last_turn_pre_state.clone()
                     };
 
+                let prefix_token_ids_sha256 = pre_turn_episode_state.as_ref().map(|ep| {
+                    use sha2::{Digest, Sha256};
+                    let ids: Vec<_> = flatten_token_tape(&ep.context_tree)
+                        .spans.iter().flat_map(|span| span.token_ids.iter().copied()).collect();
+                    serde_json::to_vec(&ids).map(|bytes| hex::encode(Sha256::digest(bytes)))
+                }).transpose()?;
                 checkpoints.push(FlightTurnCheckpoint {
+                    prefix_token_ids_sha256,
                     global_step: GlobalStep::new(rec.global_step),
                     turn_id: rec.turn_id,
                     actor_id: rec.actor_id.as_str().to_string(),
@@ -318,12 +329,30 @@ where
             }
         }
 
+        let step_progressed = match progress {
+            Ok(progressed) => progressed,
+            Err(portia_exo::SchedulerError::ThinkingBudgetAborted { attempt, additional_attempts }) => {
+                pause_reason = Some(FlightPauseReason::ThinkingBudgetAborted {
+                    global_step: GlobalStep::new(attempt.global_step),
+                });
+                aborted_attempts.push(*attempt);
+                aborted_attempts.extend(additional_attempts);
+                if let Some(deck) = trace_deck {
+                    for aborted in &aborted_attempts {
+                        deck.record_abort(episode_id, aborted).await?;
+                    }
+                }
+                break;
+            }
+            Err(err) => return Err(err.into()),
+        };
         if pause_reason.is_some() || !step_progressed {
             break;
         }
     }
 
-    let receipt = scheduler.run_receipt()?;
+    let mut receipt = scheduler.run_receipt()?;
+    receipt.aborted_attempts = aborted_attempts;
     let resolved_reason = pause_reason.unwrap_or_else(|| {
         if scheduler.is_root_terminal() {
             FlightPauseReason::RootCompleted {

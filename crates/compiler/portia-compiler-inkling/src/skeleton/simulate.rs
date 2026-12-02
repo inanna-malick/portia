@@ -427,12 +427,10 @@ pub fn simulate_surgery_against_skeleton(
         }
 
         let mut max_outlier_abs = 0.0_f64;
-        for &c in &EMPIRICAL_OUTLIER_COORDS {
-            if c < d {
-                max_outlier_abs = max_outlier_abs
-                    .max(effective_delta[c].abs())
-                    .max(item.w_down[c].abs());
-            }
+        for &c in crate::empirical_outlier_coords_for_dim(d) {
+            max_outlier_abs = max_outlier_abs
+                .max(effective_delta[c].abs())
+                .max(item.w_down[c].abs());
         }
         let causal_nullspace_passed =
             max_reader_cos <= spec.nullspace_tol && max_outlier_abs <= spec.nullspace_tol;

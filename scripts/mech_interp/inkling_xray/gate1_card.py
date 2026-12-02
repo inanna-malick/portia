@@ -256,6 +256,7 @@ def render_card5_gate1_diode_router_wake(
     *,
     bundle_dir: Path | str | Any | None = None,
     skeleton_path: Path | str | None = None,
+    provenance_header: str | None = None,
     cartridge_manifest: dict[str, Any] | Path | str | None = None,
     x_bg_by_habitat: dict[str, Any] | None = None,
     x_sib_fail: Any | None = None,
@@ -284,25 +285,31 @@ def render_card5_gate1_diode_router_wake(
     )
     from inkling_lab.skeleton import load_inkling_skeleton
 
-    if isinstance(cartridge_manifest, dict):
-        manifest_obj = cartridge_manifest
-    elif cartridge_manifest is not None and str(cartridge_manifest).strip():
-        manifest_path = Path(cartridge_manifest)
-        if not manifest_path.is_file():
-            raise FileNotFoundError(f"Cartridge manifest file not found: {manifest_path}")
-        manifest_obj = json.loads(manifest_path.read_text(encoding="utf-8"))
-    else:
-        raise ValueError("render_card5_gate1_diode_router_wake requires a cartridge_manifest")
-
-    if not isinstance(manifest_obj, dict):
-        raise ValueError("cartridge_manifest must decode to a JSON object")
-
     verified_gen: VerifiedBundleGeneration | None = None
     if isinstance(bundle_dir, (BundlePaths, VerifiedBundleGeneration)):
         verified_gen = resolve_and_verify_bundle_generation(bundle_dir)
     elif bundle_dir is not None and str(bundle_dir).strip():
         verified_gen = resolve_and_verify_bundle_generation(Path(bundle_dir))
 
+    from .provenance import manifest_identity
+    identity = manifest_identity(verified_gen)
+    if isinstance(cartridge_manifest, dict):
+        if identity.digest is not None:
+            # The acquisition and publication readers must agree on the exact parsed coefficients.
+            recorded_obj, recorded_comparison = identity.bind(identity)
+            if recorded_obj != cartridge_manifest:
+                raise ValueError("Gate-1 cartridge differs from the measured D1 generation")
+            provenance_header = recorded_comparison["plot_header"]
+        manifest_obj = cartridge_manifest
+    elif cartridge_manifest:
+        manifest_obj, comparison = identity.bind(identity, str(cartridge_manifest))
+        provenance_header = comparison["plot_header"]
+    else:
+        raise ValueError("render_card5_gate1_diode_router_wake requires a cartridge_manifest")
+    if not isinstance(manifest_obj, dict):
+        raise ValueError("cartridge_manifest must decode to a JSON object")
+    if provenance_header is None:
+        provenance_header = "Legacy cartridge identity unverified"
     sk_obj: dict[str, Any] | None = None
     if skeleton_path is not None and str(skeleton_path).strip():
         sk_path = Path(skeleton_path)
@@ -800,6 +807,8 @@ def render_card5_gate1_diode_router_wake(
     ax5c.legend(loc="upper right", fontsize=7.2, framealpha=0.90)
     ax5c.grid(axis="y", alpha=0.25)
 
+    if provenance_header:
+        fig.suptitle(provenance_header, fontsize=10)
     fig.savefig(target_png)
     plt.close(fig)
 

@@ -2,6 +2,7 @@
 //! [`WireCartridgeManifestJson`] (`LayerIndex`) and site-aware [`WireSiteCartridgeManifestJson`]
 //! (`LoopSiteCoord`, `ADR-03`) with shared schema integrity validation.
 
+mod brakes;
 mod executable;
 use crate::error::V2CompilerError;
 use crate::qwen_config::QWEN3_VOCAB_SIZE;
@@ -57,6 +58,15 @@ fn check_qwen3_vocab(vp: &WireVocabChannelPatchJson) -> Result<(), V2CompilerErr
     Ok(())
 }
 
+/// Zero-width native edits mounted during Inkling stage replay and inference.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InklingBrakes {
+    #[serde(default)]
+    pub alcoves: Vec<safetensors_surgeon::inkling::InklingDormantAlcoveSpec>,
+    pub antitilt: Option<safetensors_surgeon::inkling::L23AttentionGeodesicPatchSpec>,
+}
+
 /// Parametric executable runtime manifest consumed by `portia_qwen_stdio_worker.py`,
 /// `portia_inkling_stdio_worker.py`, `portia-runtime`, and `portia-cli`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -85,6 +95,8 @@ pub struct WireCartridgeManifest<K: ManifestCoordKey = LayerIndex> {
     pub pin_intents: Vec<super::PinIntentSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub native_slot_replacements: Vec<super::WireNativeMlpReplaceSpecJson>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inkling_brakes: Option<InklingBrakes>,
     #[serde(default, with = "crate::wire::layer::banks_keyed_by_coord")]
     pub banks: BTreeMap<WireBankKey, BTreeMap<K, Vec<WireSlotEntryJson>>>,
     #[serde(
@@ -125,6 +137,7 @@ impl<K: ManifestCoordKey> Default for WireCartridgeManifest<K> {
             softcapped_swiglu: None,
             bank_release: None,
             mode_grammars: BTreeMap::new(),
+            inkling_brakes: None,
             bisimulation_receipt: None,
         }
     }
@@ -173,6 +186,7 @@ impl From<&WireCartridgeManifestJson> for WireSiteCartridgeManifestJson {
             softcapped_swiglu: layer_manifest.softcapped_swiglu,
             bank_release: layer_manifest.bank_release.clone(),
             mode_grammars: layer_manifest.mode_grammars.clone(),
+            inkling_brakes: layer_manifest.inkling_brakes.clone(),
             bisimulation_receipt: layer_manifest.bisimulation_receipt.clone(),
         }
     }
@@ -261,6 +275,7 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
             softcapped_swiglu: self.softcapped_swiglu,
             bank_release: self.bank_release.clone(),
             mode_grammars: self.mode_grammars.clone(),
+            inkling_brakes: self.inkling_brakes.clone(),
             bisimulation_receipt: self.bisimulation_receipt.clone(),
         })
     }
@@ -336,11 +351,14 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
             && self.compilation.as_ref().is_some_and(|r| r.mode == super::fitting::CompilationMode::ReleaseSealed
                 && r.stages.len() == 1 && matches!(r.stages.values().next(), Some(super::fitting::FitDisposition::GrammarOnly { .. })))
             && self.widened_slots == 0 && self.permanent_static.is_empty() && self.bisimulation_receipt.is_none();
-        if self.bank_release.as_ref().is_some_and(|r| r.routing.steered_banks.is_empty()) && !grammar_only {
+        let inkling_global = self.bank_release.as_ref().is_some_and(|r| r.routing.protocol == super::deployment::BankProtocol::InklingExo)
+            && (!self.vocab_patches.is_empty() || self.inkling_brakes.is_some());
+        if self.bank_release.as_ref().is_some_and(|r| r.routing.steered_banks.is_empty()) && !grammar_only && !inkling_global {
             return Err(V2CompilerError::WireIntegrity("a passthrough-only release requires the explicit grammar-only publication".into()));
         }
         let requires_no_widened_mlp = (!self.vocab_patches.is_empty()
             || !self.native_slot_replacements.is_empty()
+            || self.inkling_brakes.is_some()
             || !self.pin_intents.is_empty())
             && self.banks.is_empty()
             && self.permanent_static.is_empty();
@@ -354,8 +372,25 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
             )));
         }
         let base_m = self.base_intermediate_size;
-        let max_slot = base_m + self.widened_slots;
-        let mut inferred_d: Option<usize> = None;
+        let max_slot = base_m.checked_add(self.widened_slots).ok_or_else(|| {
+            V2CompilerError::WireIntegrity("absolute slot interval overflows usize".into())
+        })?;
+        let mut inferred_d = match &self.inkling_brakes {
+            Some(brakes) => {
+                let checkpoint_family = self.checkpoint_compatibility.as_ref()
+                    .map(CheckpointCompatibilityKey::canonical_model_family);
+                if declared_family.or(checkpoint_family).is_none()
+                    || [declared_family, checkpoint_family].into_iter().flatten()
+                        .any(|s| !ModelFamily::parse_flexible(s).is_ok_and(|f| f.is_inkling()))
+                {
+                    return Err(V2CompilerError::WireIntegrity(
+                        "native Inkling brakes require an Inkling model identity".into(),
+                    ));
+                }
+                Some(brakes.verify(base_m)?)
+            }
+            None => None,
+        };
         let mut static_by_coord: BTreeMap<K, BTreeSet<usize>> = BTreeMap::new();
         let mut total_slot_entries = 0usize;
 

@@ -5,7 +5,7 @@ use super::{RelayDispatchStyle, WireProtocol};
 use crate::coords::{CapturedLayerState, LoopSiteCoord, SiteMap};
 pub use crate::exo::tml_v0::DEFAULT_DEFLATED_SIBLING_STEM_TOKENS;
 use crate::exo::{
-    decode_strict_json_object, is_valid_lowercase_sha256_hex, validate_framed_wire, ExoAnchorKind,
+    is_valid_lowercase_sha256_hex, validate_framed_wire, ExoAnchorKind,
     ExoChannel, ExoIsaBranchSpec, ExoPlanGearShiftSpec, ExoSamplingParams, KvSlotId, ReplaySuffixSpan,
     SnapshotId, TmlReasoningEffort, Visit41DeflationWireSpec, DEFAULT_EXO_MAX_TURN_TOKENS,
     INKLING_NATURAL_VOCAB_LIMIT, INKLING_UNPADDED_VOCAB_SIZE, TOK_CONTENT_TEXT, TOK_CONTENT_THINKING,
@@ -49,8 +49,11 @@ pub struct ExoIsaTurnRequestSpec {
     pub role_stance_bank: CartridgeBank,
     #[serde(default = "default_orient_bank")]
     pub orient_bank: CartridgeBank,
-    #[serde(default)]
     pub effort: TmlReasoningEffort,
+    #[serde(default)]
+    pub thinking_budget_policy: crate::ThinkingBudgetPolicy,
+    #[serde(default)]
+    pub wire_profile: crate::exo::ExoWireProfile,
     #[serde(default = "default_max_orient_thinking_tokens")]
     pub max_orient_thinking_tokens: usize,
     pub branches: Vec<ExoIsaBranchSpec>,
@@ -84,6 +87,8 @@ impl Default for ExoIsaTurnRequestSpec {
             role_stance_bank: CartridgeBank::ExoRole(ExoRoleStance::Implementer),
             orient_bank: default_orient_bank(),
             effort: TmlReasoningEffort::XHigh099,
+            thinking_budget_policy: crate::ThinkingBudgetPolicy::AbortOnBudget,
+            wire_profile: crate::exo::ExoWireProfile::LegacyJson,
             max_orient_thinking_tokens: default_max_orient_thinking_tokens(),
             branches: Vec::new(),
             visit41_deflator: None,
@@ -303,6 +308,8 @@ pub struct ExoIsaTurnOutput {
     #[serde(default)]
     pub thinking_truncated: bool,
     #[serde(default, skip_serializing_if = "is_false")]
+    pub thinking_budget_forced: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
     pub payload_truncated: bool,
     #[serde(default)]
     pub spans: Vec<PenSpanRecord>,
@@ -372,6 +379,7 @@ impl Default for ExoIsaTurnOutput {
             raw_payload: String::new(),
             injected_hud: None,
             thinking_truncated: false,
+            thinking_budget_forced: false,
             payload_truncated: false,
             spans: Vec::new(),
             seq_len_after: 0,
@@ -410,5 +418,5 @@ pub use siblings::{
 };
 mod spans;
 use spans::{check_all_plain_tokens, check_no_forbidden_tokens, span_violation};
-pub use spans::{InklingExoIsaProtocol, InklingExoRelayState, OptionCPlanSpanInput};
+pub use spans::{InklingExoIsaProtocol, InklingExoRelayState, OptionCPlanSpanInput, OptionCSpanEndings};
 mod protocol;

@@ -75,7 +75,7 @@ CHANNEL_ISA_TOKEN_IDS: dict[str, int] = {
     "fold": 200_056,
     "python": 200_057,
     "content_text": 200_004,
-    "content_thinking": 200_005,
+    "content_thinking": 200_008,
 }
 
 ISA_TOKEN_ID_TO_CHANNEL: dict[int, str] = {v: k for k, v in CHANNEL_ISA_TOKEN_IDS.items()}
@@ -824,8 +824,12 @@ def load_visit48_from_d1_bundle(
     )
 
     model_id = str(st_meta.get("model_id", "thinkingmachines/Inkling-2-Mini"))
+    from .provenance import manifest_identity
+    identity = manifest_identity(verified_gen, sel_ids)
     out_meta = {
         **st_meta,
+        **({"cartridge_sha256": identity.digest} if identity.digest is not None else {}),
+        **({"cartridge_path": identity.path} if identity.path is not None else {}),
         "source_bundle_format": st_meta.get("schema_version", "portia-exo-bundle-v2.3"),
         "source_bundle_dir": str(root),
         "pinned_bundle_dir": str(pinned_dir),

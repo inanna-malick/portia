@@ -46,6 +46,11 @@ pub type InspectedBf16ForwardOutcome = InspectBf16ForwardReply;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum SpanBatchMemberOutcome {
+    ThinkingBudgetAborted {
+        phase: portia_core::exo::ExoThinkingPhase,
+        budget: usize,
+        slot_id: String,
+    },
     Committed {
         slot_id: String,
         output: Box<ExoIsaTurnOutput>,
@@ -54,6 +59,19 @@ pub enum SpanBatchMemberOutcome {
         slot_id: String,
         error: String,
     },
+}
+
+impl SpanBatchMemberOutcome {
+    pub(crate) fn into_output(self) -> Result<GeneratedSpanOutcome> {
+        match self {
+            Self::Committed { output, .. } => Ok(*output),
+            Self::Failed { slot_id, error } => Err(WorkerFatalError::RemoteWorkerError {
+                message: format!("slot {slot_id:?}: {error}"),
+            }.into()),
+            Self::ThinkingBudgetAborted { phase, budget, slot_id } =>
+                Err(crate::RuntimeError::ThinkingBudgetAborted { phase, budget, slot_id: Some(slot_id) }),
+        }
+    }
 }
 
 /// Outcome of `WorkerRequest::ReplayDeflatedTurn` (`B1`).
@@ -251,22 +269,7 @@ pub trait WorkerTransport {
         capture: &CaptureRequest,
     ) -> Result<Vec<GeneratedSpanOutcome>> {
         let outcomes = self.generate_span_batch_settled(specs, capture)?;
-        let mut outputs = Vec::with_capacity(outcomes.len());
-        let mut first_err: Option<String> = None;
-        for item in outcomes {
-            match item {
-                SpanBatchMemberOutcome::Committed { output, .. } => outputs.push(*output),
-                SpanBatchMemberOutcome::Failed { slot_id, error } => {
-                    if first_err.is_none() {
-                        first_err = Some(format!("slot {slot_id:?}: {error}"));
-                    }
-                }
-            }
-        }
-        if let Some(message) = first_err {
-            return Err(WorkerFatalError::RemoteWorkerError { message }.into());
-        }
-        Ok(outputs)
+        outcomes.into_iter().map(SpanBatchMemberOutcome::into_output).collect()
     }
     /// Execute `GenerateSpanBatch` returning explicit per-member terminal outcomes (`B6`),
     /// preserving any committed lane outputs when a sibling lane fails.
@@ -286,6 +289,8 @@ pub trait WorkerTransport {
                     slot_id,
                     output: Box::new(out),
                 }),
+                Err(crate::RuntimeError::ThinkingBudgetAborted { phase, budget, .. }) =>
+                    outcomes.push(SpanBatchMemberOutcome::ThinkingBudgetAborted { slot_id, phase, budget }),
                 Err(err) => outcomes.push(SpanBatchMemberOutcome::Failed {
                     slot_id,
                     error: err.to_string(),

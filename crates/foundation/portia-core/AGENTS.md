@@ -24,6 +24,10 @@ This crate owns the pure protocol and domain types shared by the worker, runtime
 
 `coords/` owns layer and visit coordinates, capture maps and canonical serde keys. `LayerMap` uses layer numbers and `SiteMap` adds a visit suffix at nonzero visits. Keep checkpoint-relative `PlainBpeTokens` distinct from framed control-token sequences. `ObservationWireChunk` and the user-envelope formatter preserve the provenance of operator and tool data. SQL access and caller vocabulary is shared through `portia-sql-types`. Signed world generation belongs in the nursery.
 
+## Inkling thinking closure
+
+`ExoIsaTurnRequestSpec` binds the effort, wire profile, branch budgets, sampling and thinking-budget policy. `InklingExoIsaProtocol` verifies that a forced close follows exactly the active orient or plan budget. The harness consumes `[200010, 200001]` on the resolved orient bank and marks that span. Sampled plain token IDs remain authoritative for retained thinking. The selected Exo profile handles strict payload decoding. [Inkling wire](src/relay/protocol/inkling_exo_isa/)
+
 ## Verification
 
 ```sh

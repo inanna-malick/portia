@@ -53,6 +53,10 @@ fn trace_d1_canonical_bundle_failures_jsonl_relative_drop_sandbox_html_and_bisec
         }
     };
     let turn0 = ActorTurnStreamRecord {
+        thinking_budget_forced: false,
+        termination: portia_core::exo::ExoTurnTerminationKind::Clean,
+        wire_profile: Default::default(),
+        capture_provenance: None,
         global_step: 0,
         actor_id: ActorId::new("root<script>alert(1)</script>").unwrap_or_else(|_| ActorId::root()),
         parent_actor_id: None,
@@ -74,6 +78,10 @@ fn trace_d1_canonical_bundle_failures_jsonl_relative_drop_sandbox_html_and_bisec
         anchor_telemetry: Some(mk_attn_tel(0, 0.40)),
     };
     let turn1 = ActorTurnStreamRecord {
+        thinking_budget_forced: false,
+        termination: portia_core::exo::ExoTurnTerminationKind::Clean,
+        wire_profile: Default::default(),
+        capture_provenance: None,
         global_step: 1,
         actor_id: ActorId::root(),
         parent_actor_id: None,
@@ -231,6 +239,8 @@ fn trace_d1_canonical_bundle_failures_jsonl_relative_drop_sandbox_html_and_bisec
         visit48_sidecar_path: None,
         initial_root_episode_state: None,
         episode_replay_tapes: Default::default(),
+        termination_counts: Default::default(),
+        aborted_attempts: vec![],
         actor_turn_records: vec![turn0, turn1],
         sibling_mining: None,
     };
@@ -345,6 +355,10 @@ fn trace_d1_canonical_bundle_failures_jsonl_relative_drop_sandbox_html_and_bisec
             let _ = sb.finalize_to_git_head().await?;
             let dig = sb.tracked_tree_digest().await?;
             recs.push(ActorTurnStreamRecord {
+                thinking_budget_forced: false,
+                termination: portia_core::exo::ExoTurnTerminationKind::Clean,
+                wire_profile: Default::default(),
+                capture_provenance: None,
                 global_step: step,
                 actor_id: ActorId::root(),
                 parent_actor_id: None,
@@ -436,6 +450,10 @@ fn trace_cli_resolves_and_queries_multiple_jsonl_files_inside_colon_paths() {
     std::fs::create_dir_all(&colon_dir).expect("mkdir colon_dir");
 
     let rec = ActorTurnStreamRecord {
+        thinking_budget_forced: false,
+        termination: portia_core::exo::ExoTurnTerminationKind::Clean,
+        wire_profile: Default::default(),
+        capture_provenance: None,
         global_step: 0,
         actor_id: ActorId::root(),
         parent_actor_id: None,

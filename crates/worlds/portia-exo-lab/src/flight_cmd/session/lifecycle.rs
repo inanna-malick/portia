@@ -21,46 +21,8 @@ impl<P: GuestExecPort> FlightSession<P> {
         cartridge: CartridgeRequestSpec,
         skeleton_path: Option<PathBuf>,
         effort: TmlReasoningEffort,
-        seed: Option<u64>,
-        resource_profile: RunResourceProfile,
-        keep_warm: bool,
-        worker: &mut W,
-        sandbox: JjSandbox<P>,
-        bpe_encoder: Arc<dyn PlainBpeEncoder>,
-    ) -> Result<Self, GymError> {
-        Self::boot_with_arm(
-            run_dir,
-            flight_id,
-            target,
-            goal_markdown,
-            model,
-            cartridge,
-            skeleton_path,
-            effort,
-            seed,
-            resource_profile,
-            keep_warm,
-            None,
-            worker,
-            sandbox,
-            bpe_encoder,
-        )
-        .await
-    }
-
-    /// Boot a new [`FlightSession`] with an optional explicit [`D1ExperimentArm`], enforcing
-    /// arm-cartridge consistency from Turn 0 (`B9`) so SQLite `exo_episodes.suite`, `flight_state.json`,
-    /// and `D1` `anchors.parquet` carry identical arm labels.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn boot_with_arm<W: WorkerTransport + ?Sized>(
-        run_dir: impl Into<PathBuf>,
-        flight_id: impl Into<String>,
-        target: FlightTargetSpec,
-        goal_markdown: &str,
-        model: impl Into<String>,
-        cartridge: CartridgeRequestSpec,
-        skeleton_path: Option<PathBuf>,
-        effort: TmlReasoningEffort,
+        wire_profile: portia_core::exo::ExoWireProfile,
+        sampling: portia_core::ExoSamplingParams,
         seed: Option<u64>,
         resource_profile: RunResourceProfile,
         keep_warm: bool,
@@ -77,6 +39,7 @@ impl<P: GuestExecPort> FlightSession<P> {
         })?;
 
         let cartridge = FlightSessionState::start_cartridge(explicit_arm, cartridge)?;
+        let cartridge_source = flight_cartridge_source(worker, &cartridge)?;
         let resolved_arm = explicit_arm.unwrap_or(match &cartridge {
             CartridgeRequestSpec::AutoDefaultForModel | CartridgeRequestSpec::UnpatchedBase => D1ExperimentArm::Stock,
             CartridgeRequestSpec::ExplicitFile(_) => D1ExperimentArm::Patch,
@@ -92,6 +55,8 @@ impl<P: GuestExecPort> FlightSession<P> {
         let max_turns = resource_profile.breakpoints.catastrophe_max_turns.max(1);
         let sched_cfg = ActorSchedulerConfig {
             max_total_turns: max_turns,
+            wire_profile,
+            sampling: sampling.clone(),
             kv_slot_prefix: Some(kv_prefix.clone()),
             capture_bundle_dir: Some(run_dir_buf.join("bundle")),
             capture_anchor_kinds: vec![ExoAnchorKind::CotEndHandoff],
@@ -143,6 +108,7 @@ impl<P: GuestExecPort> FlightSession<P> {
         let persisted_jj_checkpoints = scheduler.sandbox().checkpoints().clone();
 
         let state = FlightSessionState {
+            cartridge_source: Some(cartridge_source),
             schema_version: FLIGHT_SESSION_SCHEMA_VERSION.to_string(),
             flight_id: fid,
             run_dir: run_dir_buf,
@@ -156,6 +122,8 @@ impl<P: GuestExecPort> FlightSession<P> {
             worker_cmd: None,
             tokenizer_json: None,
             effort,
+            wire_profile,
+            sampling,
             seed: eff_seed,
             max_turns,
             kv_slot_prefix: kv_prefix,
@@ -168,6 +136,7 @@ impl<P: GuestExecPort> FlightSession<P> {
             persisted_scheduler_state,
             persisted_jj_checkpoints,
             turn_records: Vec::new(),
+            aborted_attempts: Vec::new(),
             turn_checkpoints: Vec::new(),
             branches: Vec::new(),
             pending_operator_directive: None,
@@ -190,6 +159,15 @@ impl<P: GuestExecPort> FlightSession<P> {
         bpe_encoder: Arc<dyn PlainBpeEncoder>,
         warm_kv_already_live: bool,
     ) -> Result<Self, GymError> {
+        if !state.aborted_attempts.is_empty() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "budget-aborted flight has no resumable current turn").into());
+        }
+        if let Some(expected) = &state.cartridge_source {
+            let actual = flight_cartridge_source(worker, &state.cartridge)?;
+            if actual.digest_marker() != expected.digest_marker() {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "worker cartridge differs from recorded flight digest").into());
+            }
+        }
         state.resource_profile.validate().map_err(|e| {
             GymError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -202,16 +180,12 @@ impl<P: GuestExecPort> FlightSession<P> {
         sandbox.set_configured_verification_argv(state.target.verification_argv());
         sandbox.restore_checkpoints(state.persisted_jj_checkpoints.clone());
 
-        let mut ep_state = state.persisted_root_state.clone().unwrap_or_else(|| {
-            let mut s = ExoEpisodeState::new(
-                state.root_epistemic.clone(),
-                state.root_context_tree.clone(),
-            );
-            s.effort = state.effort;
-            s.apply_resource_profile(&state.resource_profile);
-            s
-        });
-        ep_state.effort = state.effort;
+        let mut ep_state = state.persisted_root_state.clone()
+            .unwrap_or_else(|| state.root_episode_with_tree(state.root_context_tree.clone()));
+        if ep_state.effort != state.effort || ep_state.wire_profile != state.wire_profile
+            || ep_state.sampling != state.sampling || ep_state.thinking_budget_policy != state.resource_profile.thinking_budget_policy {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "flight generation settings differ from persisted root").into());
+        }
         ep_state.apply_resource_profile(&state.resource_profile);
 
         // B7: Establish & cryptographically verify the live warm prefix BEFORE appending any
@@ -352,6 +326,7 @@ impl<P: GuestExecPort> FlightSession<P> {
                                         | RecordedEffectReply::SampleToken(_)
                                         | RecordedEffectReply::ConsumeToken(_)
                                         | RecordedEffectReply::GenerateSpan(_)
+                                        | RecordedEffectReply::BoundGenerateSpan { .. }
                                         | RecordedEffectReply::ReplayFromSnapshot(_)
                                         | RecordedEffectReply::SpliceKvSlot(_)
                                         | RecordedEffectReply::SuspendedAsk { .. }
@@ -371,20 +346,7 @@ impl<P: GuestExecPort> FlightSession<P> {
             }
         }
 
-        let ceiling = state.max_turns.min(
-            state
-                .resource_profile
-                .breakpoints
-                .catastrophe_max_turns
-                .max(1),
-        );
-        let sched_cfg = ActorSchedulerConfig {
-            max_total_turns: ceiling,
-            kv_slot_prefix: Some(state.kv_slot_prefix.clone()),
-            capture_bundle_dir: Some(state.bundle_dir()),
-            capture_anchor_kinds: vec![ExoAnchorKind::CotEndHandoff],
-            ..ActorSchedulerConfig::from_resource_profile(state.resource_profile.clone())
-        };
+        let sched_cfg = state.scheduler_config();
         let prior_turns_executed = u32::try_from(state.turn_records.len()).unwrap_or(u32::MAX);
 
         let turns_jl = state.turns_jsonl_path();
@@ -413,8 +375,13 @@ impl<P: GuestExecPort> FlightSession<P> {
             persisted_tree.total_turns_executed = persisted_tree
                 .total_turns_executed
                 .max(prior_turns_executed);
-            if let Some(root_pn) = persisted_tree.nodes.get_mut(&persisted_tree.root_id) {
-                root_pn.episode.effort = state.effort;
+            if persisted_tree.nodes.values().any(|node| {
+                node.episode.effort != state.effort || node.episode.wire_profile != state.wire_profile
+                    || node.episode.sampling != state.sampling
+                    || node.episode.thinking_budget_policy != state.resource_profile.thinking_budget_policy
+            }) {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
+                    "persisted actor generation settings differ from flight settings").into());
             }
             ActorScheduler::resume_persisted_tree(
                 worker,
@@ -466,6 +433,9 @@ impl<P: GuestExecPort> FlightSession<P> {
         worker: &mut W,
         step_limit: Option<u32>,
     ) -> Result<FlightPauseReason, GymError> {
+        if let Some(attempt) = self.state.aborted_attempts.first() {
+            return Ok(FlightPauseReason::ThinkingBudgetAborted { global_step: GlobalStep::new(attempt.global_step) });
+        }
         self.state.status = FlightStatusKind::Running;
         let bundle_dir = self.state.bundle_dir();
         let task_id = self.state.target.task_id().to_string();
@@ -491,8 +461,10 @@ impl<P: GuestExecPort> FlightSession<P> {
             Some(&bundle_dir),
             &prior_history,
         )
-        .await?;
-
+        .await;
+        let slice = slice?;
+        let aborted = !slice.receipt.aborted_attempts.is_empty();
+        self.state.aborted_attempts.extend(slice.receipt.aborted_attempts.iter().cloned());
         if slice.receipt.turn_records.len() > prev_sched_turns {
             self.state
                 .turn_records
@@ -510,7 +482,7 @@ impl<P: GuestExecPort> FlightSession<P> {
         self.state.persisted_scheduler_state = Some(self.scheduler.export_persisted_state());
         self.state.persisted_jj_checkpoints = self.scheduler.sandbox().checkpoints().clone();
         self.state.last_pause_reason = Some(slice.pause_reason.clone());
-        self.state.status = if self.scheduler.is_root_terminal() && !self.state.keep_warm {
+        self.state.status = if aborted || (self.scheduler.is_root_terminal() && !self.state.keep_warm) {
             FlightStatusKind::Stopped
         } else {
             FlightStatusKind::Paused
@@ -530,5 +502,29 @@ pub fn parse_hardware_profile_preset(raw: &str) -> Result<HardwareProfilePreset,
         other => Err(format!(
             "unsupported hardware profile {other:?}; expected h200|a100|workstation|test"
         )),
+    }
+}
+
+fn flight_cartridge_source<W: WorkerTransport + ?Sized>(
+    worker: &W, request: &CartridgeRequestSpec,
+) -> Result<portia_core::exo::lab_bridge::CaptureCartridgeSource, GymError> {
+    use portia_core::exo::lab_bridge::CaptureCartridgeSource;
+    use sha2::{Digest, Sha256};
+    let source = worker.provenance();
+    let invalid = |message| std::io::Error::new(std::io::ErrorKind::InvalidData, message);
+    let path = match request {
+        CartridgeRequestSpec::ExplicitFile(path) => Some(std::fs::canonicalize(path)?),
+        CartridgeRequestSpec::AutoDefaultForModel | CartridgeRequestSpec::UnpatchedBase =>
+            source.cartridge_path.map(PathBuf::from),
+    };
+    let recorded = CaptureCartridgeSource::from_worker(path, source.cartridge_sha256, source.cartridge_mounted)
+        .map_err(portia_exo::HarnessInternalError::CoreProtocol)?;
+    match request {
+        CartridgeRequestSpec::ExplicitFile(path) if hex::encode(Sha256::digest(std::fs::read(path)?)) != recorded.digest_marker() =>
+            Err(invalid("worker cartridge differs from requested flight manifest").into()),
+        CartridgeRequestSpec::UnpatchedBase if !matches!(recorded, CaptureCartridgeSource::Stock) =>
+            Err(invalid("worker has a cartridge on a stock flight").into()),
+        CartridgeRequestSpec::ExplicitFile(_) | CartridgeRequestSpec::AutoDefaultForModel | CartridgeRequestSpec::UnpatchedBase =>
+            Ok(recorded),
     }
 }

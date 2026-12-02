@@ -18,7 +18,7 @@ use crate::types::{
 };
 use portia_core::exo::{
     ExoForkKind, ExoRoleEnvelope, FramedWireTokens, KvSlotId, InklingPlainBpeTokens, ReplaySuffixSpan, SnapshotId,
-    TmlReasoningEffort, DEFAULT_EXO_KERNEL_CARD, EXO_TOOL_DECLARE_XML, TOK_CONTENT_THINKING, TOK_END_MESSAGE,
+    TmlReasoningEffort, DEFAULT_EXO_KERNEL_CARD, TOK_CONTENT_THINKING, TOK_END_MESSAGE,
     TOK_MESSAGE_MODEL,
 };
 use portia_core::hylo::{CollapsibleExt, RoseFrame, RoseTree};

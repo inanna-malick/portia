@@ -21,7 +21,7 @@ use super::router_and_diode::{
     audit_router_bias_candidate, kth_largest, simulate_inkling_topk_router, RouterBiasAudit,
 };
 use super::{
-    InklingCheckpointConfig, InklingCompilerError, EMPIRICAL_OUTLIER_COORDS,
+    InklingCheckpointConfig, InklingCompilerError,
     INKLING_ROUTED_SCALING_FACTOR, SCONV_KERNEL_SIZE,
 };
 use portia_numerics::{dot_f64, l2_norm, normalize_unit_vec, StateMatrix};

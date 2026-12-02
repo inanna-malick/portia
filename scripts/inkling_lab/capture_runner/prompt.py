@@ -1,5 +1,14 @@
 from __future__ import annotations
 
+from functools import lru_cache
+import subprocess
+
+from inkling_worker.batching.step_batcher.batch_loop import (
+    _TURN_EFFORT_PRESETS as _EFFORT_PRESETS,
+    parse_tml_effort as _parse_effort,
+)
+from worker_common.checkpoint import resolve_portia_cli_binary
+
 from .. import capture_runner as _pkg
 from . import (
     Any,
@@ -13,16 +22,6 @@ from . import (
     torch,
 )
 
-
-_EFFORT_PRESETS: dict[str, float] = {
-    "none": 0.0,
-    "minimal": 0.1,
-    "low": 0.2,
-    "medium": 0.7,
-    "high": 0.9,
-    "xhigh": 0.99,
-    "xhigh099": 0.99,
-}
 
 _PIVOT_WORDS: tuple[str, ...] = ("wait", "actually", "however", "but ", "aha")
 _ID_TO_EXO_OP: dict[int, str] = {int(tid): name for name, tid in EXO_CHANNEL_TOKEN_IDS.items()}
@@ -61,42 +60,29 @@ def assert_zero_forward_hooks(model: torch.nn.Module, context: str = "model") ->
 
 
 def parse_tml_effort(raw: Any) -> float:
-    """Parse Rust `TmlReasoningEffort` (`MilliScalar` integer `0..999`), float `[0, 1)`, or preset string."""
-    if raw is None:
-        return 0.99
-    if isinstance(raw, bool):
-        raise ValueError(f"Invalid boolean effort {raw!r}")
-    if isinstance(raw, int):
-        if raw == 0:
-            return 0.0
-        if 1 <= raw < 1000:
-            return raw / 1000.0
-        raise ValueError(f"MilliScalar integer effort {raw} out of 0..1000")
-    if isinstance(raw, float):
-        if not math.isfinite(raw) or not 0.0 <= raw < 1.0:
-            raise ValueError(f"Float effort {raw} must lie in [0.0, 1.0)")
-        return raw
-    if isinstance(raw, str):
-        key = raw.strip().lower()
-        if key in _pkg._EFFORT_PRESETS:
-            return _pkg._EFFORT_PRESETS[key]
-        val = float(key)
-        if not math.isfinite(val) or not 0.0 <= val < 1.0:
-            raise ValueError(f"String effort {raw!r} must parse into [0.0, 1.0)")
-        return val
-    raise ValueError(f"Unsupported effort value {raw!r}")
+    return _parse_effort(raw, presets=_pkg._EFFORT_PRESETS)
 
 
-def format_effort_scalar(effort: float) -> str:
-    """Format continuous thinking effort cleanly (`0.99`, `0.9`, `0`), matching Rust `ExoEpisodeState::effort_system_body`."""
-    milli = round(effort * 1000.0)
-    if milli == 0:
-        return "0"
-    if milli % 100 == 0:
-        return f"0.{milli // 100}"
-    if milli % 10 == 0:
-        return f"0.{milli // 10:02d}"
-    return f"0.{milli:03d}"
+@lru_cache(maxsize=1000)
+def _canonical_effort_wire(cli: Path, milli: int) -> str:
+    return subprocess.run(
+        [str(cli), "inkling", "frame-effort", "--effort-milli", str(milli)],
+        check=True, capture_output=True, text=True,
+    ).stdout.rstrip("\n")
+
+
+def rollout_sampling(raw: dict[str, Any] | None, fallback_seed: int) -> dict[str, Any]:
+    raw = raw or {}
+    temperature = float(raw.get("temperature", 1.0))
+    min_p = float(raw.get("min_p", 0.02))
+    seed = raw.get("seed")
+    if seed is None:
+        seed = fallback_seed
+    if not math.isfinite(temperature) or temperature < 0 or not 0 <= min_p <= 1:
+        raise ValueError("sampling requires finite temperature >= 0 and 0 <= min_p <= 1")
+    if type(seed) is not int or not 0 <= seed < 2**64:
+        raise ValueError("sampling seed must be an unsigned 64-bit integer")
+    return {"temperature": temperature, "min_p": min_p, "seed": seed}
 
 
 def load_inkling_model_and_tokenizer(
@@ -123,46 +109,48 @@ def encode_prompt_for_inkling(
     *,
     prompt_wire: str | None = None,
     prompt_token_ids: Sequence[int] = (),
-    effort: float = 0.99,
+    effort: float,
 ) -> list[int]:
     """Encode a `CaptureSpec` / `PatchEvalSpec` prompt into `tml_v0` wire token IDs with explicit effort."""
-    if prompt_token_ids:
-        return [int(t) for t in prompt_token_ids]
+    if prompt_token_ids and prompt_wire:
+        raise ValueError("provide either prompt_wire or prompt_token_ids")
     text = prompt_wire or ""
-    codec = _pkg.PlainVocabCodec(tokenizer, natural_vocab_limit=_pkg.INKLING_NATURAL_VOCAB_LIMIT)
     vocab_sz = int(getattr(tokenizer, "vocab_size", len(tokenizer)))
-    has_full_tml_vocab = vocab_sz >= 200_058 or len(tokenizer) >= 200_058
+    if max(vocab_sz, len(tokenizer)) < 200_058:
+        return list(prompt_token_ids) or list(tokenizer.encode(text, add_special_tokens=False)) or [0]
 
-    if not has_full_tml_vocab:
-        ids = list(tokenizer.encode(text, add_special_tokens=False))
-        return ids if ids else [0]
+    codec = _pkg.PlainVocabCodec(tokenizer, natural_vocab_limit=_pkg.INKLING_NATURAL_VOCAB_LIMIT)
+    if prompt_token_ids:
+        ids = list(prompt_token_ids)
+    elif "<|message_" in text:
+        ids = _pkg.tokenize_tml_v0_wire_text(text, codec)
+    else:
+        ids = [_pkg.TOK_MESSAGE_USER, TOK_CONTENT_TEXT, *codec.encode_plain(text), TOK_END_MESSAGE]
 
-    if "<|message_" in text:
-        wire_text = text
-        if "Thinking effort level:" not in wire_text:
-            eff_str = _pkg.format_effort_scalar(effort)
-            sys_hdr = f"<|message_system|><|content_text|>Thinking effort level: {eff_str}<|end_message|>"
-            non_sys_tags = (
-                "<|message_user|>",
-                "<|message_parent|>",
-                "<|message_model|>",
-                "<|message_tool|>",
-                "<|message_child|>",
-            )
-            insert_positions = [wire_text.find(tag) for tag in non_sys_tags if tag in wire_text]
-            if insert_positions:
-                pos = min(insert_positions)
-                wire_text = wire_text[:pos] + sys_hdr + wire_text[pos:]
-            else:
-                wire_text = wire_text + sys_hdr
-        return _pkg.tokenize_tml_v0_wire_text(wire_text, codec)
-
-    eff_str = _pkg.format_effort_scalar(effort)
-    wire_text = (
-        f"<|message_system|><|content_text|>Thinking effort level: {eff_str}<|end_message|>"
-        f"<|message_user|><|content_text|>{text}<|end_message|>"
-    )
-    return _pkg.tokenize_tml_v0_wire_text(wire_text, codec)
+    wire = _canonical_effort_wire(resolve_portia_cli_binary(), round(effort * 1000))
+    header = _pkg.tokenize_tml_v0_wire_text(wire, codec)
+    first_message = next((i for i, tok in enumerate(ids) if tok in {
+        _pkg.TOK_MESSAGE_USER, _pkg.TOK_MESSAGE_PARENT, _pkg.TOK_MESSAGE_MODEL,
+        _pkg.TOK_MESSAGE_TOOL, _pkg.TOK_MESSAGE_CHILD,
+    }), len(ids))
+    seen = False
+    for i, tok in enumerate(ids):
+        if tok != _pkg.TOK_MESSAGE_SYSTEM or ids[i+1:i+2] != [TOK_CONTENT_TEXT]:
+            continue
+        try:
+            end = ids.index(TOK_END_MESSAGE, i + 2)
+        except ValueError as exc:
+            raise ValueError("incomplete tml_v0 system frame") from exc
+        body = tokenizer.decode(ids[i+2:end], skip_special_tokens=False)
+        if body.startswith("Thinking effort level:"):
+            if seen or i >= first_message or ids[i:end+1] != header:
+                raise ValueError("duplicate, misplaced or mismatched tml_v0 effort header")
+            seen = True
+    if not seen:
+        if prompt_token_ids:
+            raise ValueError("pre-tokenized capture requires its recorded tml_v0 effort header")
+        ids[first_message:first_message] = header
+    return ids
 
 
 def _sample_next_token_seeded(

@@ -386,6 +386,7 @@ impl WorkerTransport for DeterministicDockerE2eWorker {
 
         let seq_len_after: usize = spans.iter().map(|s| s.token_ids.len()).sum();
         Ok(ExoIsaTurnOutput {
+            thinking_budget_forced: false,
             channel: scripted.channel,
             pre_plan_channel: None,
             orient_thinking_md: scripted.thinking_md,

@@ -127,6 +127,7 @@ pub fn d1_anchors_arrow_schema() -> SchemaRef {
         Field::new("phenomenon_tag", DataType::Utf8, true),
         Field::new("repo_slug", DataType::Utf8, true),
         Field::new("trajectory_role", DataType::Utf8, true),
+        Field::new("capture_provenance", DataType::Utf8, true),
     ]))
 }
 

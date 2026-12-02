@@ -146,6 +146,7 @@ where
 {
     if k_siblings == 0 {
         return Ok(SiblingMiningReceipt {
+            baseline_capture_provenance: None,
             target_turn_id: turn_id,
             restored_pre_turn_jj_op_id: pre_turn_jj_op_id.to_string(),
             restored_pre_turn_snapshot_id: pre_turn_snapshot_id.clone(),
@@ -178,6 +179,10 @@ where
     })?;
 
     let v41_site = visit41_site_coord();
+    let provenance = worker.provenance();
+    let source = portia_core::exo::lab_bridge::CaptureCartridgeSource::from_worker(
+        provenance.cartridge_path.map(PathBuf::from), provenance.cartridge_sha256, provenance.cartridge_mounted,
+    ).map_err(portia_exo::HarnessInternalError::CoreProtocol)?;
     let bank_policy = worker.bank_resolution_policy();
     let mut siblings = Vec::with_capacity(k_siblings);
     let mut best_k_div: Option<usize> = None;
@@ -214,6 +219,10 @@ where
 
     let mut base_turn = base_spec.clone();
     base_turn.sampling.seed = Some(base_seed);
+    let baseline_provenance = portia_core::exo::lab_bridge::D1CaptureProvenance::new(
+        base_turn.effort, base_turn.sampling.clone(),
+        source.clone(),
+    ).map_err(portia_exo::HarnessInternalError::CoreProtocol)?;
     // B2: When targeting an existing `D1` vault (such as a `48`-visit flight bundle), capture ALL
     // `site_visits` present in `states.safetensors` so appending divergent siblings never aborts on missing visits!
     if let Some(vault_dir) = deflation_vault_dir {
@@ -396,6 +405,7 @@ where
                 turn_id,
                 sib_idx,
                 sib_seed,
+                &source,
                 &bank_policy,
                 &base_turn,
                 span_out,
@@ -443,6 +453,7 @@ where
             basis_safetensors_path: persisted_basis_path.or(reply.basis_safetensors_path),
             basis_spec_sha16: persisted_spec_sha16,
             baseline_k_div_cursors: reply.baseline_k_div_cursors,
+            baseline_capture_provenance: Some(baseline_provenance),
             baseline_captured_sites,
         });
     }
@@ -541,6 +552,7 @@ where
             turn_id,
             sib_idx,
             sib_seed,
+            &source,
             &bank_policy,
             &spec,
             span_out,
@@ -562,7 +574,7 @@ where
         Some(_) | None => (None, None),
     };
 
-    let baseline_captured_sites = siblings
+    let baseline_capture = siblings
         .iter()
         .find(|sib| {
             !sib.passed && sib.turn_tokens == baseline_fail_tokens && !sib.captured_sites.is_empty()
@@ -571,9 +583,9 @@ where
             siblings.iter().find(|sib| {
                 sib.turn_tokens == baseline_fail_tokens && !sib.captured_sites.is_empty()
             })
-        })
-        .map(|sib| sib.captured_sites.clone())
-        .unwrap_or_default();
+        });
+    let baseline_captured_sites = baseline_capture.map(|sib| sib.captured_sites.clone()).unwrap_or_default();
+    let baseline_capture_provenance = baseline_capture.and_then(|sib| sib.capture_provenance.clone());
 
     sandbox.rewind_to_op(&tip_digest.jj_op_id).await?;
 
@@ -595,6 +607,7 @@ where
         basis_safetensors_path,
         basis_spec_sha16,
         baseline_k_div_cursors: Vec::new(),
+        baseline_capture_provenance,
         baseline_captured_sites,
     })
 }

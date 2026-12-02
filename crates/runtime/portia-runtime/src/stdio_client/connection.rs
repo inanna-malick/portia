@@ -76,6 +76,9 @@ impl StdioQwenWorkerClient {
         if let WorkerResponse::Error { error_kind: Some(WorkerErrorKind::SlotPoisoned), message } = response {
             return Err(RuntimeError::SlotPoisoned { message });
         }
+        if let WorkerResponse::ThinkingBudgetAborted { phase, budget, slot_id } = response {
+            return Err(RuntimeError::ThinkingBudgetAborted { phase, budget, slot_id });
+        }
         Ok(response)
     }
 

@@ -38,6 +38,16 @@ portia-cli compile --input-json "$capture" --installed-checkpoint "$checkpoint" 
   --compilation-mode wind-tunnel-rapid --enable OrientTrunk --out-json "$output"
 ```
 
+## Inkling visit captures
+
+Every Exo turn and lab capture carries an explicit thinking effort. The Rust framer emits the tml_v0 system message. Standalone capture requests obtain the same bytes through `portia-cli inkling frame-effort` and validate a recorded tokenized header before replay. D1 anchors record the effort, sampling parameters and cartridge digest used for the measurement. Readers verify those records against the generation manifest. [Capture framing](inkling_lab/capture_runner/prompt.py) · [Generation verifier](inkling_lab/bundle_io/generations.py)
+
+A budget-forced orient retains every sampled token ID and closes the thinking envelope before the opcode. An already-entered plan keeps its header and sampled plan tokens on forced closure. The worker marks the closing handoff span. An abort restores the slot's pre-turn KV, ShortConv state and logits so other batch members can finish and the slot can retry. [Step batcher](inkling_worker/batching/step_batcher/) · [Slot rollback tests](tests/inkling/test_option_c_and_snapshots.py)
+
+A visit48 sidecar records the manifest SHA-256 for its actual slot overlay, the input token prefix digest, and the measured visits. `visit48-xray --cartridge FILE` accepts a relocated copy of the recorded manifest. To compare a fresh stock capture of the same prefix, use `--sidecar STOCK_CAPTURE --recorded-sidecar ORIGINAL_CAPTURE --counterfactual-cartridge none`. The plate headers and `inkling_xray_summary.json` carry the source and analyzed identities. Historical captures without a digest carry a legacy-unverified label. The flight command can replay the recorded turn under explicitly selected comparison weights. [Replay identity](mech_interp/inkling_xray/provenance.py) · [Visit capture](inkling_worker/visit48_capture/capture.py)
+
+The resident stage worker replays each token-bank history from fresh KV, measures every requested visit and verifies restoration after each mounted predecessor. The release proof packages both Rust executables, hides the checkout and compares the published Guard receipt against a fresh Python worker. Run `PYTHONPATH=scripts python3 -m tests.inkling.stages.release_proof --bin-dir "$CARGO_TARGET_DIR/debug" --out-dir "$fresh_dir"` inside the project shell. [Resident worker](inkling_lab/stage_worker.py) · [Physical brakes](inkling_worker/sidecar_banks/brakes.py) · [Release proof](tests/inkling/stages/release_proof.py)
+
 ## SQL wire and X-rays
 
 `branch-xray` checks the cartridge file against the recorded `cartridge_sha256` before loading the model. Use `--cartridge "$relocated_manifest"` for a byte-identical copy. To replay the recorded tokens under different weights, use `--counterfactual-cartridge "$other_manifest"` or `--counterfactual-cartridge none`. Figure headers identify the comparison, and `branch_xray_summary.json` records the source and analyzed identities. A legacy named cartridge without a recorded digest carries `LegacyUnverified`; keep the original manifest with its report. [Replay identity](mech_interp/branch_tree_xray/harvest.py) · [CLI arguments](mech_interp/workbench/__init__.py)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from .. import http_daemon as _pkg
+from ..step_batcher import ThinkingBudgetAborted
 from . import _ActiveSpanCoroutine, _QueuedSpanRequest, time
 
 
@@ -220,6 +221,9 @@ class _SpanScheduler:
                                 next_active.append(ac)
                             except StopIteration as stop:
                                 ac.item.future.set_result({"status": "generated_span", **stop.value})
+                                finished_slots.append(ac.item.slot_id)
+                            except ThinkingBudgetAborted as aborted:
+                                ac.item.future.set_exception(aborted)
                                 finished_slots.append(ac.item.slot_id)
                             except Exception as exc:  # noqa: BLE001
                                 if callable(poison_by_id):

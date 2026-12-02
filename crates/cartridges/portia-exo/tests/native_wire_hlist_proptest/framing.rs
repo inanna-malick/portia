@@ -1,4 +1,5 @@
 use super::*;
+use portia_core::exo::ExoWireProfile::LegacyJson;
 
 #[test]
 fn metadata_consumes_exactly_one_field_without_trimming() {
@@ -57,7 +58,7 @@ fn default_fork_validates_every_trim_before_returning_the_batch() {
             .to_string()
     };
     let good = batch("ctx.keep_goal().build()");
-    assert!(parse_channel_payload(ExoChannel::Fork, &good).is_ok());
+    assert!(parse_channel_payload(LegacyJson, ExoChannel::Fork, &good).is_ok());
     for bad in [
         "[kv=12]\nctx.keep_goal().build()",
         "del ctx.t3..=t1",
@@ -66,7 +67,7 @@ fn default_fork_validates_every_trim_before_returning_the_batch() {
     ] {
         assert!(
             matches!(
-                parse_channel_payload(ExoChannel::Fork, &batch(bad)),
+                parse_channel_payload(LegacyJson, ExoChannel::Fork, &batch(bad)),
                 Err(ModelVisibleToolError::InvalidFoldScript { detail }) if detail.contains("second")
             ),
             "{bad}"
@@ -78,7 +79,7 @@ fn default_fork_validates_every_trim_before_returning_the_batch() {
 fn legacy_fork_replays_wildcard_arrays_but_never_promotes_tagged_prefixes() {
     use serde_json::json;
     let wire = |owned_paths| json!({"subtasks":[{"name":"child","role_stance":"reviewer","contract":"audit","owned_paths":owned_paths}]}).to_string();
-    let decode = |scope| parse_channel_payload(ExoChannel::Fork, &wire(scope));
+    let decode = |scope| parse_channel_payload(LegacyJson, ExoChannel::Fork, &wire(scope));
     for wildcard in ["*", "./*/"] {
         let paths = json!(["src", wildcard]);
         let error = decode(json!({"kind":"prefixes", "paths":paths})).unwrap_err();
@@ -87,7 +88,7 @@ fn legacy_fork_replays_wildcard_arrays_but_never_promotes_tagged_prefixes() {
     for unrestricted in [json!("*"), json!(["."]), json!(["*"]), json!(["src", "*"]), json!(["./*/", "tests"]), json!({"kind":"unrestricted"})] {
         let payload = wire(unrestricted);
         assert!(legacy()[&ExoChannel::Fork].verify_string_greedy(&payload).unwrap().is_accepted());
-        let ExoToolCall::Fork(batch) = parse_channel_payload(ExoChannel::Fork, &payload).unwrap() else { panic!() };
+        let ExoToolCall::Fork(batch) = parse_channel_payload(LegacyJson, ExoChannel::Fork, &payload).unwrap() else { panic!() };
         assert_eq!(batch.subtasks.as_slice()[0].owned_paths, OwnedPathSet::Unrestricted);
     }
     assert!(decode(json!(["*", "../outside"])).is_err());
@@ -108,10 +109,10 @@ fn fold_keyword_trivia_survives_legacy_json_round_trip() {
         let expected = ExoToolCall::Fold(FoldRequest {script:script.into()});
         for (profile, verifiers) in [(ExoWireProfile::LegacyJson, legacy()), (ExoWireProfile::NativeSympathetic, native())] {
             assert!(verifiers[&Fold].verify_string_greedy(script).unwrap().is_accepted());
-            assert_eq!(parse_channel_payload_for_profile(profile, Fold, script).unwrap(), expected);
+            assert_eq!(parse_channel_payload(profile, Fold, script).unwrap(), expected);
         }
         let wrapped = serde_json::json!({"script":script}).to_string();
-        let req = parse_channel_payload(Fold, &wrapped).unwrap();
+        let req = parse_channel_payload(LegacyJson, Fold, &wrapped).unwrap();
         assert_eq!(req, expected);
         assert_eq!(LegacyJsonToolset::encode_exo_call(&req).unwrap(), script);
     }

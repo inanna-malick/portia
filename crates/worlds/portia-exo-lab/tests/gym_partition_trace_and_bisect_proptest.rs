@@ -184,6 +184,7 @@ fn build_mock_turn_output(
     }
     let seq_len_after = spans.iter().map(|s| s.token_ids.len()).sum();
     ExoIsaTurnOutput {
+        thinking_budget_forced: false,
         channel,
         pre_plan_channel: None,
         orient_thinking_md: thinking_md,
@@ -219,6 +220,7 @@ struct GymMockWorker {
     fail_replay_from_snapshot: bool,
     deflated_requests: Vec<ExoDeflatedSiblingsRequest>,
     generate_span_calls: usize,
+    abort_on_thinking_budget: bool,
     planned_deflated_siblings: Vec<(ExoChannel, String, String)>,
     basis_rows_to_write: Vec<Vec<f32>>,
     reported_basis_rank: usize,
@@ -304,6 +306,13 @@ impl WorkerTransport for GymMockWorker {
         _capture: &CaptureRequest,
     ) -> RuntimeResult<GeneratedSpanOutcome> {
         self.generate_span_calls += 1;
+        if self.abort_on_thinking_budget {
+            assert_eq!(spec.thinking_budget_policy, portia_core::ThinkingBudgetPolicy::AbortOnBudget);
+            return Err(portia_runtime::RuntimeError::ThinkingBudgetAborted {
+                phase: portia_core::exo::ExoThinkingPhase::ThinkingBody,
+                budget: spec.max_orient_thinking_tokens, slot_id: None,
+            });
+        }
         let (channel, thinking_md, raw_payload, v41_vec) =
             self.turns.pop_front().expect("queued turn");
         let streamed_aid = if self.stream_d1_states {
@@ -523,6 +532,48 @@ fn canonical_deepswe_113_vault_enforces_repo_disjointness_5_folds_and_blind_83_g
             .len(),
         30
     );
+}
+
+#[tokio::test]
+async fn gym_persists_budget_abort_at_the_attempt_with_no_invented_tool_turn() {
+    use portia_core::exo::ExoWireProfile;
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_local_git_repo(&repo, &[("sample", "sample")]);
+    let sandbox = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &repo).unwrap()),
+        WorkspaceLease::default(),
+    ).await.unwrap();
+    let jsonl = tmp.path().join("turns.jsonl");
+    let sqlite = tmp.path().join("trace.sqlite");
+    let deck = GymTraceDeck::open(Some(&jsonl), Some(&sqlite)).await.unwrap();
+    let task = portia_exo_lab::gym_cmd::AgentVisibleTaskSpec {
+        task_id: "capture-budget-abort".into(), repo: "fixture".into(), base_commit: None,
+        agent_image: "local".into(), workdir: "/app".into(), user_prompt: "Read sample".into(),
+        agent_timeout_secs: 10, cpus: 1, memory_mb: 64,
+    };
+    let mut worker = GymMockWorker { abort_on_thinking_budget: true, ..Default::default() };
+    let cfg = GymRunConfig {
+        wire_profile: ExoWireProfile::NativeSympathetic,
+        thinking_budget_policy: portia_core::ThinkingBudgetPolicy::AbortOnBudget,
+        seed: 8181, ..Default::default()
+    };
+    let (_, receipt) = run_actor_scheduler_gym_episode(
+        &mut worker, sandbox, "attempt", &task, &cfg, Arc::new(BytePlusOneBpeEncoder), Some(&deck),
+    ).await.unwrap();
+    assert!(receipt.turn_records.is_empty());
+    assert_eq!(worker.generate_span_calls, 1);
+    assert_eq!(receipt.aborted_attempts.len(), 1);
+    let attempt = &receipt.aborted_attempts[0];
+    assert_eq!(attempt.wire_profile, cfg.wire_profile);
+    let stream: serde_json::Value = serde_json::from_slice(&std::fs::read(jsonl).unwrap()).unwrap();
+    assert_eq!(stream["termination"], "thinking_budget_aborted");
+    assert!(stream.get("channel").is_none());
+    let row: (Option<String>, String, String) = sqlx::query_as("SELECT channel, termination, aborted_attempt_json FROM exo_turns WHERE episode_id = 'attempt'")
+        .fetch_one(deck.sqlite_pool().unwrap()).await.unwrap();
+    assert!(row.0.is_none());
+    assert_eq!(row.1, "thinking_budget_aborted");
+    assert_eq!(serde_json::from_str::<portia_exo::scheduler::AbortedActorTurn>(&row.2).unwrap(), *attempt);
 }
 
 #[tokio::test]
@@ -1121,6 +1172,10 @@ async fn sustained_80_turn_safetensors_deflation_stream_stays_under_12_mib_with_
         deck.record_turn(
             "ep-80-turn-deflation",
             &ActorTurnStreamRecord {
+                thinking_budget_forced: false,
+                termination: portia_core::exo::ExoTurnTerminationKind::Clean,
+                wire_profile: Default::default(),
+                capture_provenance: None,
                 global_step: turn_idx,
                 actor_id: ActorId::root(),
                 parent_actor_id: None,
@@ -1990,6 +2045,10 @@ fn b12_trace_bisect_keys_sqlite_jsonl_and_archives_by_attempt_id_and_rejects_amb
                     let _ = sb.finalize_to_git_head().await.expect("finalize git");
                     let dig = sb.tracked_tree_digest().await.expect("post_op");
                     recs.push(ActorTurnStreamRecord {
+                        thinking_budget_forced: false,
+                        termination: portia_core::exo::ExoTurnTerminationKind::Clean,
+                        wire_profile: Default::default(),
+                        capture_provenance: None,
                         global_step: step,
                         actor_id: ActorId::root(),
                         parent_actor_id: None,
@@ -2321,6 +2380,10 @@ async fn b2_b4_b12_per_anchor_telemetry_sqlite_d1_roundtrip_distinct_kdiv_guard_
     .unwrap();
     write_states_safetensors_atomic(&st0, &stage0.join("states.safetensors")).unwrap();
     let mut t0_vec = vec![ActorTurnStreamRecord {
+        thinking_budget_forced: false,
+        termination: portia_core::exo::ExoTurnTerminationKind::Clean,
+        wire_profile: Default::default(),
+        capture_provenance: None,
         global_step: 0,
         actor_id: ActorId::root(),
         parent_actor_id: None,
@@ -2423,6 +2486,10 @@ async fn b2_b4_b12_per_anchor_telemetry_sqlite_d1_roundtrip_distinct_kdiv_guard_
         }],
     };
     let rec1 = ActorTurnStreamRecord {
+        thinking_budget_forced: false,
+        termination: portia_core::exo::ExoTurnTerminationKind::Clean,
+        wire_profile: Default::default(),
+        capture_provenance: None,
         global_step: 0,
         actor_id: ActorId::root(),
         parent_actor_id: None,
@@ -2576,6 +2643,7 @@ async fn b2_b4_b12_per_anchor_telemetry_sqlite_d1_roundtrip_distinct_kdiv_guard_
         },
     );
     let bad_mining = SiblingMiningReceipt {
+        baseline_capture_provenance: None,
         target_turn_id: TurnId(0),
         restored_pre_turn_jj_op_id: "op0".to_string(),
         restored_pre_turn_snapshot_id: SnapshotId::new("s0"),
@@ -2586,6 +2654,7 @@ async fn b2_b4_b12_per_anchor_telemetry_sqlite_d1_roundtrip_distinct_kdiv_guard_
         baseline_held_out_h0_pass: None,
         siblings: vec![
             MinedSiblingRollout {
+                capture_provenance: None,
                 sibling_index: 0,
                 seed: 1,
                 discovery_arm: None,
@@ -2602,6 +2671,7 @@ async fn b2_b4_b12_per_anchor_telemetry_sqlite_d1_roundtrip_distinct_kdiv_guard_
                 captured_sites: cap_map.clone(),
             },
             MinedSiblingRollout {
+                capture_provenance: None,
                 sibling_index: 1,
                 seed: 2,
                 discovery_arm: None,
@@ -2643,3 +2713,6 @@ async fn b2_b4_b12_per_anchor_telemetry_sqlite_d1_roundtrip_distinct_kdiv_guard_
         "unexpected error: {dup_err}"
     );
 }
+
+#[path = "gym_partition_trace_and_bisect_proptest/live_closure.rs"]
+mod live_closure;

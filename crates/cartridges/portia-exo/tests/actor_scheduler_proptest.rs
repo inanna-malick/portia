@@ -1077,6 +1077,49 @@ fn assert_live_slots_match_dom<P: portia_exo::sandbox::GuestExecPort>(
             .flat_map(|s| s.token_ids)
             .collect();
         let kv_tokens = worker.slot_tokens(node.kv_slot.as_str());
+        let parent_effort = scheduler.node(&ActorNodeId::root()).unwrap().episode.effort;
+        assert_eq!(
+            node.episode.effort, parent_effort,
+            "fork inherited the root effort"
+        );
+        let frame =
+            portia_exo::ExoEpisodeState::frame_effort_system_tokens(parent_effort, |body| {
+                worker.enc.encode_plain(body)
+            })
+            .unwrap();
+        // Fold can legitimately emit other system text messages. Count the framed effort body.
+        let mut headers = kv_tokens
+            .windows(frame.len())
+            .enumerate()
+            .filter_map(|(index, window)| (window == frame.as_slice()).then_some(index));
+        let index = headers
+            .next()
+            .expect("Byte-0 contains a thinking-effort frame");
+        assert!(
+            headers.next().is_none(),
+            "effort frame duplicated for {actor_id}"
+        );
+        assert!(
+            kv_tokens[index..].starts_with(frame.as_slice()),
+            "effort value changed"
+        );
+        let first_non_system = kv_tokens
+            .iter()
+            .position(|&tid| {
+                [
+                    TOK_MESSAGE_USER,
+                    TOK_MESSAGE_MODEL,
+                    TOK_MESSAGE_TOOL,
+                    ExoRoleEnvelope::Parent.token_id(),
+                    ExoRoleEnvelope::Child.token_id(),
+                ]
+                .contains(&tid)
+            })
+            .unwrap_or(kv_tokens.len());
+        assert!(
+            index + frame.len() <= first_non_system,
+            "effort frame follows first non-system message"
+        );
         assert_eq!(
             dom_tokens,
             kv_tokens,
@@ -1477,7 +1520,7 @@ async fn cached_clone_boot_trim_d3_d4_d5_d6_and_blocking_msg_parent_budget_auto_
         &mut worker,
         sandbox,
         goal,
-        TmlReasoningEffort::XHigh099,
+        TmlReasoningEffort::HIGH,
         custom_cfg,
         2026,
         Arc::new(BytePlusOneBpeEncoder),
@@ -1573,7 +1616,7 @@ async fn speculative_fork_deflated_siblings_safetensors_vault_and_escalate_casca
         &mut worker,
         sandbox,
         "Solve src/sol.py.",
-        TmlReasoningEffort::XHigh099,
+        TmlReasoningEffort::HIGH,
         ActorSchedulerConfig { max_tree_depth: 3, max_concurrent_gpu_slots: 3, max_children_per_fork: 4, max_total_turns: 32, ..ActorSchedulerConfig::default() },
         7,
         Arc::new(BytePlusOneBpeEncoder),
@@ -1923,6 +1966,7 @@ proptest! {
 
     #[test]
     fn prop_stateful_scheduler_kv_dom_and_snapshot_seq_len_exact_across_random_trajectories(
+        effort_milli in 0_u16..1000,
         ops in proptest::collection::vec(arb_sched_prop_op(), 3..=9)
     ) {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -1947,7 +1991,7 @@ proptest! {
                 &mut worker,
                 sandbox,
                 "Maintain exact KV == DOM across random Fold, Commit, Rewind, and Truncated turns.",
-                TmlReasoningEffort::XHigh099,
+                TmlReasoningEffort::from_milli(effort_milli).unwrap(),
                 ActorSchedulerConfig {
                     max_total_turns: 32,
                     ..ActorSchedulerConfig::default()

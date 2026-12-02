@@ -224,12 +224,7 @@ pub async fn fork_flight_branch_at_turn<W: WorkerTransport + ?Sized>(
     let restored_ep_state = ckpt_opt
         .as_ref()
         .and_then(|c| c.pre_turn_episode_state.clone())
-        .unwrap_or_else(|| {
-            let mut s = ExoEpisodeState::new(state.root_epistemic.clone(), truncated_tree.clone());
-            s.effort = state.effort;
-            s.apply_resource_profile(&state.resource_profile);
-            s
-        });
+        .unwrap_or_else(|| state.root_episode_with_tree(truncated_tree.clone()));
 
     // B7: Reject historical fork boundaries that have live or suspended child subagents BEFORE
     // reserving `branch_run_dir`, cloning KV slots, or committing Docker containers!
@@ -342,6 +337,7 @@ pub async fn fork_flight_branch_at_turn<W: WorkerTransport + ?Sized>(
     };
 
     let mut child_state = state.clone();
+    child_state.aborted_attempts.clear();
     child_state.flight_id.clone_from(&branch_id);
     child_state.run_dir.clone_from(&branch_run_dir);
     child_state.kv_slot_prefix = child_kv_prefix;

@@ -333,13 +333,17 @@ impl DynamicBankRelease {
                 ));
             }
         }
+        let inkling_global_overlay = !grammar_only
+            && self.routing.protocol == BankProtocol::InklingExo
+            && archive_protocol == Some(BankProtocol::InklingExo)
+            && (!cart.vocab_patches.is_empty() || cart.inkling_brakes.is_some());
         if cart
             .checkpoint_compatibility
             .as_ref()
             .map_or(portia_core::ComputeDtype::Bfloat16, |k| k.compute_dtype())
             != self.compute_dtype
             || receipt.mode != self.mode
-            || (self.routing.steered_banks.is_empty() != grammar_only)
+            || (self.routing.steered_banks.is_empty() != grammar_only && !inkling_global_overlay)
             || (grammar_only && self.mode != super::fitting::CompilationMode::ReleaseSealed)
         {
             return Err(invalid(
@@ -355,7 +359,8 @@ impl DynamicBankRelease {
         if !cart.native_slot_replacements.is_empty()
             || !cart.permanent_static.is_empty()
             || !cart.pin_intents.is_empty()
-            || !cart.vocab_patches.is_empty()
+            || (!cart.vocab_patches.is_empty() && !inkling_global_overlay)
+            || (cart.inkling_brakes.is_some() && !inkling_global_overlay)
         {
             return Err(invalid("install native, recurrent and vocabulary edits in the checkpoint before sealing a dynamic release"));
         }

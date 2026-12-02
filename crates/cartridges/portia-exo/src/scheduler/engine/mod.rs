@@ -19,7 +19,8 @@ pub use self::state_and_receipt::{
 pub(crate) use self::telemetry_and_basis::build_deflation_wire_spec_safetensors_with_gamma;
 pub use self::telemetry_and_basis::{
     build_deflation_wire_spec_safetensors, persist_deflation_basis_safetensors,
-    top5_opcode_logits_from_map, ActorTurnStreamRecord, ExoTurnAnchorTelemetry, PenSpanWindow,
+    top5_opcode_logits_from_map, AbortedActorTurn, ActorTurnStreamRecord, ExoTurnAnchorTelemetry,
+    PenSpanWindow,
 };
 
 pub use self::cold_replay::{cold_replay_context_tree_on_selected_slot, tree_has_any_deflated_turn};

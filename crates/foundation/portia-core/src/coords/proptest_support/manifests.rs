@@ -1,3 +1,4 @@
+use super::exo_wire::arb_exo_sampling_params;
 use super::{
     arb_d1_experiment_arm, arb_exo_anchor_kind, arb_exo_patchable_token_id, arb_exo_role_stance,
     arb_hostile_tml_string, arb_nonempty_hostile_string, arb_nonempty_rel_path,
@@ -44,6 +45,7 @@ fn arb_capture_spec_item() -> BoxedStrategy<CaptureSpecItem> {
             proptest::collection::vec(0usize..=128, 0..=3),
             prop::option::of(0usize..=512),
             arb_tml_reasoning_effort(),
+            prop::option::of(arb_exo_sampling_params()),
         ),
         (
             prop::option::of(arb_trimmed_id_string()),
@@ -68,6 +70,7 @@ fn arb_capture_spec_item() -> BoxedStrategy<CaptureSpecItem> {
                     anchor_token_offsets,
                     rollout_max_tokens,
                     effort,
+                    sampling,
                 ),
                 (
                     parent_item_id,
@@ -89,6 +92,7 @@ fn arb_capture_spec_item() -> BoxedStrategy<CaptureSpecItem> {
                 anchor_token_offsets,
                 rollout_max_tokens,
                 effort,
+                sampling,
                 parent_item_id,
                 actor_id,
                 role_stance,
@@ -148,6 +152,7 @@ fn arb_patch_eval_prompt_item() -> BoxedStrategy<PatchEvalPromptItem> {
         arb_hostile_tml_string(),
         prop::option::of(1usize..=256),
         arb_tml_reasoning_effort(),
+        prop::option::of(arb_exo_sampling_params()),
         prop::option::of(arb_hostile_tml_string()),
         proptest::collection::vec(arb_nonempty_hostile_string(), 0..=2),
         prop::option::of(arb_nonempty_hostile_string()),
@@ -160,6 +165,7 @@ fn arb_patch_eval_prompt_item() -> BoxedStrategy<PatchEvalPromptItem> {
                 prompt_wire,
                 max_new_tokens,
                 effort,
+                sampling,
                 expected_substring,
                 expected_any_substrings,
                 forbidden_substring,
@@ -170,6 +176,7 @@ fn arb_patch_eval_prompt_item() -> BoxedStrategy<PatchEvalPromptItem> {
                 prompt_wire,
                 max_new_tokens,
                 effort,
+                sampling,
                 expected_substring,
                 expected_any_substrings,
                 forbidden_substring,
@@ -185,8 +192,10 @@ pub fn arb_patch_eval_spec_manifest() -> BoxedStrategy<PatchEvalSpecManifest> {
     let arm_spec = (
         arb_patch_eval_arm_weights(),
         prop::option::of(arb_hostile_tml_string()),
+        prop::option::of(prop_oneof![Just(crate::exo::ExoWireProfile::LegacyJson), Just(crate::exo::ExoWireProfile::NativeSympathetic)]),
     )
-        .prop_map(|(weights, description)| PatchEvalArmSpec {
+        .prop_map(|(weights, description, wire_profile)| PatchEvalArmSpec {
+            wire_profile,
             weights,
             description,
         });

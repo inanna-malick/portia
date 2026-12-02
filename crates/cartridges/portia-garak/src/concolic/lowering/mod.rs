@@ -299,6 +299,7 @@ pub fn lower_and_compile_garak_v2(
         softcapped_swiglu: None,
         bank_release: None,
         mode_grammars: BTreeMap::new(),
+        inkling_brakes: None,
         bisimulation_receipt: bisim,
     };
     manifest

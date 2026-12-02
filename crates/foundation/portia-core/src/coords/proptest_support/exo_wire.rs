@@ -9,7 +9,7 @@ use crate::exo::{
     ExoIsaBranchSpec, ExoPlanGearShiftSpec, ExoSamplingParams, KvSlotId, SnapshotId,
     Visit41DeflationWireSpec, MAX_DEFLATED_SIBLINGS, MAX_DEFLATED_SIBLING_STEM_TOKENS,
 };
-use crate::relay::protocol::inkling_exo_isa::OptionCPlanSpanInput;
+use crate::relay::protocol::inkling_exo_isa::{OptionCPlanSpanInput, OptionCSpanEndings};
 use crate::relay::protocol::{ExoIsaTurnOutput, ExoIsaTurnRequestSpec, InklingExoIsaProtocol};
 use crate::relay::{GrammarCartridgeSpec, NonEmptyLiterals};
 use crate::CartridgeBank;
@@ -196,7 +196,7 @@ fn arb_unique_exo_branches() -> BoxedStrategy<Vec<ExoIsaBranchSpec>> {
         .boxed()
 }
 
-fn arb_exo_sampling_params() -> BoxedStrategy<ExoSamplingParams> {
+pub(super) fn arb_exo_sampling_params() -> BoxedStrategy<ExoSamplingParams> {
     let temp = (0u32..=256u32).prop_map(|k| f64::from(k) / 128.0);
     let min_p = prop_oneof![
         Just(0.0),
@@ -232,6 +232,8 @@ pub fn arb_exo_isa_turn_request_spec() -> BoxedStrategy<ExoIsaTurnRequestSpec> {
             role_bank,
             orient_bank,
             arb_tml_reasoning_effort(),
+            prop_oneof![Just(crate::exo::ExoWireProfile::LegacyJson), Just(crate::exo::ExoWireProfile::NativeSympathetic)],
+            prop_oneof![Just(crate::ThinkingBudgetPolicy::AbortOnBudget), Just(crate::ThinkingBudgetPolicy::ForceCloseAtBudget)],
             0usize..=16_384,
             arb_unique_exo_branches(),
             prop::option::of(arb_visit41_deflation_wire_spec()),
@@ -255,6 +257,8 @@ pub fn arb_exo_isa_turn_request_spec() -> BoxedStrategy<ExoIsaTurnRequestSpec> {
                     role_stance_bank,
                     orient_bank,
                     effort,
+                    wire_profile,
+                    thinking_budget_policy,
                     max_orient_thinking_tokens,
                     branches,
                     visit41_deflator,
@@ -272,6 +276,8 @@ pub fn arb_exo_isa_turn_request_spec() -> BoxedStrategy<ExoIsaTurnRequestSpec> {
                     emit_states_blob,
                 ),
             )| ExoIsaTurnRequestSpec {
+                wire_profile,
+                thinking_budget_policy,
                 role_stance_bank,
                 orient_bank,
                 effort,
@@ -431,7 +437,7 @@ pub fn arb_exo_isa_turn_output() -> BoxedStrategy<ExoIsaTurnOutput> {
                     hud_ref,
                     &raw_payload,
                     &payload_toks,
-                    payload_truncated,
+                    OptionCSpanEndings { thinking_budget_forced: thinking_truncated, harness_detach_end_message: payload_truncated },
                 )
                 .unwrap_or_default();
                 let injected_hud = opt_hud.map(|(txt, _)| txt);
@@ -444,6 +450,7 @@ pub fn arb_exo_isa_turn_output() -> BoxedStrategy<ExoIsaTurnOutput> {
                     raw_payload,
                     injected_hud,
                     thinking_truncated,
+                    thinking_budget_forced: thinking_truncated,
                     payload_truncated,
                     spans,
                     seq_len_after: prefix_extra + span_tokens,

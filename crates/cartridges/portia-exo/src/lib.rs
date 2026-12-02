@@ -13,13 +13,12 @@ pub mod scheduler;
 pub mod schema;
 pub mod types;
 
-pub use automaton::exo_isa_wire::{build_exo_isa_branches_for_profile, parse_channel_payload_for_profile, render_byte0_legend_for_profile, ExoWireProfile};
+pub use automaton::exo_isa_wire::{render_byte0_legend_for_profile, ExoWireProfile};
 pub use schema::wire_codec::{LegacyJsonToolset, NativeCodingToolset, ReviewerReadOnlyToolset};
 
 pub use automaton::{
-    advance, build_exo_isa_branches, build_exo_isa_branches_with_budgets,
-    build_exo_isa_branches_with_hud, classify_context_pressure, detect_neglected_clause_indices,
-    format_fold_kv_hud, format_fold_kv_hud_with_clauses, legal_channels,
+    advance, build_exo_isa_branches, ExoBranchOptions, classify_context_pressure, detect_neglected_clause_indices,
+    format_fold_kv_hud, legal_channels,
     outcome_to_transition_event, parse_channel_payload, ContextPressure, ExoActorRole,
     ExoEpisodeState, ExoEpistemicState, ExoTransitionEvent, FoldHudTelemetry, LegalExoChannelSet,
     SessionAccessMode, WorktreePosture, DEFAULT_MAX_PLAN_GEAR_TOKENS,
@@ -68,7 +67,7 @@ pub use scheduler::{
     resolve_tokenizer_json_for_model, resolve_tokenizer_json_in_cache_root,
     top5_opcode_logits_from_map, validate_disjoint_fork_leases,
     validate_disjoint_grouped_sibling_leases, ActorNodeId, ActorNodeState, ActorRunStatus,
-    ActorScheduler, ActorSchedulerConfig, ActorTurnOutcome, ActorTurnStreamRecord,
+    ActorScheduler, ActorSchedulerConfig, ActorTurnOutcome, AbortedActorTurn, ActorTurnStreamRecord,
     AttenuatedChildLease, BuiltSubagentCharter, BytePlusOneBpeEncoder, CheckpointPauseReason,
     ChildCloneBootOutcome, ClonedKvLineage, DoorwayCharter, ExoTurnAnchorTelemetry,
     HfPlainBpeEncoder, PenSpanWindow, PersistedActorNodeState, PersistedSchedulerState,

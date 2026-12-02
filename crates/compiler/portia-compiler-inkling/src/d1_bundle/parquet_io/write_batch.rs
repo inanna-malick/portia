@@ -188,6 +188,11 @@ pub(crate) fn build_anchors_record_batch(
         .iter()
         .map(|r| r.trajectory_role.to_wire_string())
         .collect();
+    let provenance = anchors.iter().map(|r| {
+        r.capture_provenance.as_ref().map(serde_json::to_string).transpose()
+    }).collect::<Result<Vec<_>, _>>().map_err(|e| InklingCompilerError::InvalidSpec {
+        context: "D1 capture provenance", reason: e.to_string(),
+    })?;
     let trajectory_roles: StringArray = role_wires.iter().map(|s| Some(s.as_str())).collect();
 
     let columns: Vec<ArrayRef> = vec![
@@ -219,6 +224,7 @@ pub(crate) fn build_anchors_record_batch(
         Arc::new(phenom_tags),
         Arc::new(repo_slugs),
         Arc::new(trajectory_roles),
+        Arc::new(StringArray::from(provenance)),
     ];
 
     RecordBatch::try_new(schema, columns).map_err(|e| InklingCompilerError::InvalidSpec {

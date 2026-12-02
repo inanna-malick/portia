@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+
 from .. import bundle_io as _pkg
 from . import (
     Any,
@@ -99,6 +101,7 @@ def verify_generation_manifest(
     gen_dir: Path | str,
     *,
     expected_n_anchors: int | None = None,
+    anchors_table: pa.Table | None = None,
     actual_digests: Mapping[str, str] | None = None,
     allow_large_file_stat_cache: bool = False,
 ) -> dict[str, Any]:
@@ -207,6 +210,11 @@ def verify_generation_manifest(
                 f"(expected {expected_sha}, actual {actual_sha})"
             )
 
+    if anchors_table is None:
+        with pq.ParquetFile(gdir / _pkg.ANCHORS_FILENAME) as anchors:
+            anchors_table = anchors.read(columns=["anchor_id", "capture_provenance"])
+    if manifest_obj.get("capture_provenance", {}) != capture_provenance_by_anchor(anchors_table):
+        raise ValueError("generation capture provenance differs from anchors.parquet")
     return manifest_obj
 
 
@@ -324,6 +332,36 @@ def _hardlink_or_copy_atomic(src: Path, dest: Path) -> None:
     os.replace(tmp, dest)
 
 
+def capture_provenance_by_anchor(anchors_table: pa.Table) -> dict[str, Any]:
+    if "capture_provenance" not in anchors_table.column_names:
+        return {}
+    records = {}
+    for row in anchors_table.select(["anchor_id", "capture_provenance"]).to_pylist():
+        if row["capture_provenance"] is None:
+            continue
+        record = json.loads(row["capture_provenance"])
+        if not isinstance(record, dict):
+            raise ValueError("D1 capture provenance must be an object")
+        effort, sampling = record.get("effort_milli"), record.get("sampling")
+        if type(effort) is not int or not 0 <= effort < 1000 or not isinstance(sampling, dict):
+            raise ValueError("invalid D1 effort or sampling")
+        temperature, min_p, seed = sampling.get("temperature"), sampling.get("min_p"), sampling.get("seed")
+        if type(temperature) not in (float, int) or not math.isfinite(temperature) or temperature < 0:
+            raise ValueError("invalid D1 sampling temperature")
+        if type(min_p) not in (float, int) or not 0 <= min_p <= 1:
+            raise ValueError("invalid D1 sampling min_p")
+        if seed is not None and (type(seed) is not int or not 0 <= seed < 2**64):
+            raise ValueError("invalid D1 sampling seed")
+        path, digest = record.get("cartridge_path"), record.get("cartridge_sha256")
+        if digest == "none":
+            if path not in (None, "", "none"):
+                raise ValueError("stock D1 provenance contains a cartridge path")
+        elif not _is_valid_sha256_hex(digest) or digest != digest.lower():
+            raise ValueError("D1 cartridge_sha256 must be lowercase SHA-256")
+        records[str(row["anchor_id"])] = record
+    return records
+
+
 def _publish_generation_unlocked(
     root_dir: Path,
     *,
@@ -337,6 +375,7 @@ def _publish_generation_unlocked(
 ) -> BundlePaths:
     """Write a complete 4-file generation under `<bundle_dir>/generations/gen_<uuid>/`, `fsync`,
     atomically swap `<bundle_dir>/current`, and refresh top-level hardlinks (`R-8`)."""
+    provenance = capture_provenance_by_anchor(anchors_table)
     gen_uuid = uuid.uuid4().hex
     gens_root = root_dir / _pkg.GENERATIONS_DIRNAME
     gen_dir = gens_root / f"gen_{gen_uuid}"
@@ -369,6 +408,7 @@ def _publish_generation_unlocked(
     manifest_obj = {
         "schema_version": _pkg.BUNDLE_SCHEMA_VERSION,
         "generation_uuid": gen_uuid,
+        "capture_provenance": provenance,
         "n_anchors": int(n_anchors),
         "files": {
             _pkg.ANCHORS_FILENAME: _pkg._sha256_file(gen_paths.anchors_parquet),

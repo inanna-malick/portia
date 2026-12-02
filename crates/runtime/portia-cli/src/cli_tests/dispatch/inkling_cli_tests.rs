@@ -709,6 +709,7 @@ fn inkling_cli_skeleton_extract_simulate_and_python_lab_bridge_roundtrip() {
     arms.insert(
         "stock".to_string(),
         PatchEvalArmSpec {
+            wire_profile: None,
             weights: PatchEvalArmWeights::UnpatchedStock,
             description: Some("stock arm".into()),
         },
@@ -716,6 +717,7 @@ fn inkling_cli_skeleton_extract_simulate_and_python_lab_bridge_roundtrip() {
     arms.insert(
         "exomonad".to_string(),
         PatchEvalArmSpec {
+            wire_profile: None,
             weights: PatchEvalArmWeights::CartridgeManifest {
                 manifest_path: bundle_compiled_manifest_path.clone(),
             },
@@ -1399,6 +1401,7 @@ fn inkling_cli_remote_worker_url_uploads_blobs_and_downloads_bundles_without_che
             (
                 "stock".to_string(),
                 PatchEvalArmSpec {
+                    wire_profile: None,
                     weights: PatchEvalArmWeights::UnpatchedStock,
                     description: None,
                 },
@@ -1406,6 +1409,7 @@ fn inkling_cli_remote_worker_url_uploads_blobs_and_downloads_bundles_without_che
             (
                 "overlay".to_string(),
                 PatchEvalArmSpec {
+                    wire_profile: None,
                     weights: PatchEvalArmWeights::SafetensorsOverlay {
                         safetensors_path: patch_st_path.clone(),
                         is_delta: true,
@@ -1416,6 +1420,7 @@ fn inkling_cli_remote_worker_url_uploads_blobs_and_downloads_bundles_without_che
             (
                 "manifest".to_string(),
                 PatchEvalArmSpec {
+                    wire_profile: None,
                     weights: PatchEvalArmWeights::CartridgeManifest {
                         manifest_path: cart_path.clone(),
                     },

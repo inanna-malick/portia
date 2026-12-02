@@ -6,6 +6,8 @@ pub use portia_core::RouteScoreDomain as D1RouteScoreDomain;
 
 #[derive(Serialize, Deserialize)]
 struct RawD1AnchorRecordWire {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    capture_provenance: Option<portia_core::exo::lab_bridge::D1CaptureProvenance>,
     anchor_id: i64,
     #[serde(default)]
     parent_anchor_id: Option<i64>,
@@ -68,6 +70,7 @@ struct RawD1AnchorRecordWire {
 /// `RouteScoreDomain`, `TokenId`, `RepoSlug`, `TrajectoryRole`) in exact `1:1` bijection with Parquet columns.
 #[derive(Debug, Clone, PartialEq)]
 pub struct D1AnchorRecord {
+    pub capture_provenance: Option<portia_core::exo::lab_bridge::D1CaptureProvenance>,
     pub anchor_id: AnchorId,
     pub parent_anchor_id: AnchorParent,
     pub run_id: String,
@@ -101,6 +104,7 @@ pub struct D1AnchorRecord {
 impl Default for D1AnchorRecord {
     fn default() -> Self {
         Self {
+            capture_provenance: None,
             anchor_id: AnchorId::new(0),
             parent_anchor_id: AnchorParent::Root,
             run_id: String::new(),
@@ -136,6 +140,7 @@ impl Default for D1AnchorRecord {
 impl Serialize for D1AnchorRecord {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let wire = RawD1AnchorRecordWire {
+            capture_provenance: self.capture_provenance.clone(),
             anchor_id: self.anchor_id.as_i64(),
             parent_anchor_id: self.parent_anchor_id.to_optional_i64(),
             run_id: self.run_id.clone(),
@@ -244,6 +249,7 @@ impl<'de> Deserialize<'de> for D1AnchorRecord {
             None => TrajectoryRole::PrimaryEpisode,
         };
         Ok(Self {
+            capture_provenance: raw.capture_provenance,
             anchor_id,
             parent_anchor_id,
             run_id: raw.run_id,

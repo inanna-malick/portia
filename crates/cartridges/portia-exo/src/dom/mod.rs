@@ -44,6 +44,8 @@ pub struct TurnRecordNode {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retained_thinking_md: Option<String>,
     #[serde(default)]
+    pub thinking_budget_forced: bool,
+    #[serde(default)]
     pub raw_payload: String,
     /// Absent when the worker selected a channel but its invocation could not be decoded.
     pub call: Option<ExoToolCall>,

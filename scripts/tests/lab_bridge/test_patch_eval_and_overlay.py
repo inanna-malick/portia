@@ -151,12 +151,14 @@ class PatchEvalAndOverlaySuite(unittest.TestCase):
                     "kind": "prompts",
                     "prompts": [
                         {
+                            "effort": 990,
                             "item_id": "task_alpha",
                             "habitat": "Python",
                             "prompt_wire": "Implement merge_sorted_intervals cleanly.",
                             "max_new_tokens": 6,
                         },
                         {
+                            "effort": 990,
                             "item_id": "task_beta",
                             "habitat": "Rust",
                             "prompt_wire": "Implement FixedRing buffer cleanly.",

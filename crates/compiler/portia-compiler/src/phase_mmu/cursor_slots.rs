@@ -350,6 +350,7 @@ pub fn compile_cursor_gated_seven_bank_phase_mmu(
         softcapped_swiglu: None,
         bank_release: None,
         mode_grammars,
+        inkling_brakes: None,
         bisimulation_receipt: Some(receipt),
     };
     manifest.verify_schema_integrity()?;

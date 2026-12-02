@@ -19,6 +19,9 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                 actor: persisted.root_id,
             });
         }
+        for node in persisted.nodes.values() {
+            config.validate_resume(&node.episode, bpe_encoder.as_ref())?;
+        }
         sandbox.restore_persisted_state(persisted.sandbox_state);
 
         let mut rehydrated_nodes: BTreeMap<ActorNodeId, ActorNodeState> = BTreeMap::new();
@@ -34,7 +37,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             let resolved_slot = config.resolve_actor_kv_slot(&node_id);
             pn.kv_slot = resolved_slot.clone();
             pn.episode.epistemic.child_fork_kind = pn.parent.as_ref().map(|_| pn.fork_kind);
-            pn.episode.apply_resource_profile(&config.resource_profile);
+            config.configure_actor(&mut pn.episode, node_id.actor_id(), base_seed);
             infer_goal_clause_spans_if_empty(&mut pn.episode, bpe_encoder.as_ref());
 
             let collapsible = count_turn_records_in_tree(&pn.episode.context_tree);
@@ -179,9 +182,11 @@ impl<P: GuestExecPort> ActorScheduler<P> {
         lru_gpu_slots.truncate(max_gpu);
         worker.page_inactive_slots(lru_gpu_slots.clone())?;
 
-        persisted
-            .initial_root_episode_state
-            .apply_resource_profile(&config.resource_profile);
+        config.configure_actor(
+            &mut persisted.initial_root_episode_state,
+            persisted.root_id.actor_id(),
+            base_seed,
+        );
 
         let mut spawn_order = persisted.spawn_order;
         for id in rehydrated_nodes.keys() {

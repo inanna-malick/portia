@@ -10,57 +10,45 @@ pub struct CompiledD1AlcoveBundleOutput {
     pub skeleton_simulation: SkeletonSimulationReport,
 }
 
-/// Like [`compile_quiet_alcoves_from_d1_bundle`], additionally requiring measured per-anchor
-/// `h_final` (`h_final_present`) and `final_input_alpha` reader weights (`B13.2`, `B13.4`).
-pub fn compile_certified_quiet_alcoves_from_d1_bundle(
-    anchors: &[D1AnchorRecord],
-    states: &HydratedLabStatesBundle,
-    skeleton: &HydratedInklingSkeleton,
-    requested_alcoves: Option<&[VerifiedQuietAlcove]>,
-    enable_l23_geodesic_antitilt: bool,
-    habitat_policy: AlcoveHabitatPolicy,
-) -> Result<CompiledD1AlcoveBundleOutput, InklingCompilerError> {
-    compile_quiet_alcoves_from_d1_bundle_inner(
-        anchors,
-        states,
-        skeleton,
-        requested_alcoves,
-        enable_l23_geodesic_antitilt,
-        habitat_policy,
-        false,
-    )
+/// Evidence accepted for the final Coda readout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum D1AlcoveReadout {
+    Measured,
+    AllowAnalytical,
 }
 
-/// Compile zero-widening `UPSTREAM_QUIET_ALCOVES` (`L20.e33`, `L21.e8`, `L18.{e4, e78}`, `L22.e113`)
-/// gated at post-CoT `cot_end_handoff` (+ optional `CW-2` `L23` geodesic copy-head anti-tilt) directly
-/// from a `D1` capture bundle and [`HydratedInklingSkeleton`] (`0` hand-solved float arrays!).
+/// A single-contrast capture uses its first supported quiet site by default.
+#[derive(Debug, Clone, Copy)]
+pub enum D1AlcoveSelection<'a> {
+    FirstAvailableQuiet,
+    Selected(&'a [VerifiedQuietAlcove]),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct D1AlcoveOptions<'a> {
+    pub alcoves: D1AlcoveSelection<'a>,
+    pub habitat_policy: AlcoveHabitatPolicy,
+    pub readout: D1AlcoveReadout,
+    pub l23_antitilt: bool,
+}
+
+impl Default for D1AlcoveOptions<'_> {
+    fn default() -> Self {
+        Self {
+            alcoves: D1AlcoveSelection::FirstAvailableQuiet,
+            habitat_policy: AlcoveHabitatPolicy::UpstreamQuietOnly,
+            readout: D1AlcoveReadout::Measured,
+            l23_antitilt: false,
+        }
+    }
+}
+
+/// Compile quiet native experts and optional L23 copy-head rotations from D1 measurements.
 pub fn compile_quiet_alcoves_from_d1_bundle(
     anchors: &[D1AnchorRecord],
     states: &HydratedLabStatesBundle,
     skeleton: &HydratedInklingSkeleton,
-    requested_alcoves: Option<&[VerifiedQuietAlcove]>,
-    enable_l23_geodesic_antitilt: bool,
-    habitat_policy: AlcoveHabitatPolicy,
-) -> Result<CompiledD1AlcoveBundleOutput, InklingCompilerError> {
-    compile_quiet_alcoves_from_d1_bundle_inner(
-        anchors,
-        states,
-        skeleton,
-        requested_alcoves,
-        enable_l23_geodesic_antitilt,
-        habitat_policy,
-        true,
-    )
-}
-
-fn compile_quiet_alcoves_from_d1_bundle_inner(
-    anchors: &[D1AnchorRecord],
-    states: &HydratedLabStatesBundle,
-    skeleton: &HydratedInklingSkeleton,
-    requested_alcoves: Option<&[VerifiedQuietAlcove]>,
-    enable_l23_geodesic_antitilt: bool,
-    habitat_policy: AlcoveHabitatPolicy,
-    allow_analytical_readout: bool,
+    options: D1AlcoveOptions<'_>,
 ) -> Result<CompiledD1AlcoveBundleOutput, InklingCompilerError> {
     if anchors.len() < 2 {
         return Err(InklingCompilerError::InvalidSpec {
@@ -120,8 +108,10 @@ fn compile_quiet_alcoves_from_d1_bundle_inner(
         bg_ids = neg_ids.clone();
     }
 
-    let candidate_alcoves: &[VerifiedQuietAlcove] =
-        requested_alcoves.unwrap_or(&UPSTREAM_QUIET_ALCOVES);
+    let candidate_alcoves = match options.alcoves {
+        D1AlcoveSelection::FirstAvailableQuiet => &UPSTREAM_QUIET_ALCOVES[..],
+        D1AlcoveSelection::Selected(sites) => sites,
+    };
     let mut obligations = Vec::new();
     let mut x_green_by_layer = BTreeMap::new();
     let mut x_bg_by_layer = BTreeMap::new();
@@ -169,7 +159,7 @@ fn compile_quiet_alcoves_from_d1_bundle_inner(
             12,
             0.5,
             false,
-            allow_analytical_readout,
+            options.readout == D1AlcoveReadout::AllowAnalytical,
         )?;
         if alcove_readout_cert.is_none() || !cert.is_measured_final_reader() {
             alcove_readout_cert = Some(cert);
@@ -186,7 +176,7 @@ fn compile_quiet_alcoves_from_d1_bundle_inner(
         obligations.push(qob);
 
         // Default single-contrast bundle furnishes the primary quiet alcove cleanly unless multiple rooms requested:
-        if requested_alcoves.is_none() {
+        if matches!(options.alcoves, D1AlcoveSelection::FirstAvailableQuiet) {
             break;
         }
     }
@@ -209,7 +199,7 @@ fn compile_quiet_alcoves_from_d1_bundle_inner(
         &skeleton.routers,
         Some(&skeleton.post_mlp_sconv),
         Some(&skeleton.reader_query_bank),
-        habitat_policy,
+        options.habitat_policy,
     )?;
 
     let mut all_alcoves = Vec::new();
@@ -228,7 +218,7 @@ fn compile_quiet_alcoves_from_d1_bundle_inner(
         layer_audits.push(cl.audit);
     }
 
-    let (l23_attn_patch, l23_antitilt_receipt) = if enable_l23_geodesic_antitilt {
+    let (l23_attn_patch, l23_antitilt_receipt) = if options.l23_antitilt {
         if let (Some(ref sink_p), Some(ref gate_p), Some(slot47)) = (
             &skeleton.l23_sink_proj,
             &skeleton.l23_o_gate_proj,
@@ -253,7 +243,10 @@ fn compile_quiet_alcoves_from_d1_bundle_inner(
                 compile_l23_geodesic_copy_head_antitilt(sink_p, gate_p, &x_tilt, &x_bg23, &opts)?;
             (Some(patch), Some(rec))
         } else {
-            (None, None)
+            return Err(InklingCompilerError::InvalidSpec {
+                context: "compile_quiet_alcoves_from_d1_bundle::l23_antitilt",
+                reason: "L23 antitilt requires sink_proj, o_proj.gate_proj and visit 47 observations".to_string(),
+            });
         }
     } else {
         (None, None)

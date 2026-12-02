@@ -205,7 +205,7 @@ proptest! {
                     None,
                     r#"{"pat":"x"}"#,
                     &[601, 602],
-                    false,
+                    Default::default(),
                 )
                 .expect("valid option C spans")
             } else {

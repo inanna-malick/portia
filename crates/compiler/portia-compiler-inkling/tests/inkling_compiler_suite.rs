@@ -23,7 +23,7 @@ use portia_compiler_inkling::{
     audit_router_bias_candidate, block_attn_res_forward, block_attn_res_jacobian,
     block_attn_res_multi_query_forward, block_attn_res_multi_query_jacobian,
     build_inkling_alcove_patch_plan, build_inkling_export_plan,
-    build_inkling_export_plan_from_skeleton, build_inkling_export_plan_with_shortconv,
+    InklingExportGeometry, InklingExportOptions,
     canonical_exo_isa_tokenizer_rewrite_specs, canonicalize_skeleton_tensor_key,
     coda_direct_readout_forward, coda_h_final_cotangent, collect_causal_downstream_queries,
     compile_biorthogonal_layer_alcoves, compile_exo_isa_vocab_patches_multidepth,
@@ -613,10 +613,28 @@ fn root_cause_1_post_conv_calibrated_roundtrip_nullspace_and_static_export_curso
 
     let sconv_map = BTreeMap::from([(23usize, sconv23.clone())]);
     let pq_map = BTreeMap::from([(23usize, full_prot)]);
-    let export_plan = build_inkling_export_plan_with_shortconv(&compiled.manifest, Some(&sconv_map), Some(&pq_map), &[], Some(8)).unwrap();
+    let export_plan = build_inkling_export_plan(&compiled.manifest, InklingExportOptions {
+        geometry: InklingExportGeometry::Checkpoint { shortconv: &sconv_map, reader_queries: &pq_map },
+        pad_to_multiple: Some(8),
+        ..Default::default()
+    }).unwrap();
+
+    // An already-masked singular tap does not establish orthogonality to a new causal reader.
+    let bank = WireBankKey(CartridgeBank::ExoPayload(ExoChannel::Edit));
+    let mut changed_reader = compiled.manifest.clone();
+    let slots = changed_reader.banks.get_mut(&bank).unwrap().get_mut(&site_l23).unwrap();
+    slots[0].w_down[0][0] = 1.0;
+    let mut reader = vec![0.0; d];
+    reader[0] = 1.0;
+    let readers = BTreeMap::from([(23, StateMatrix::from_rows("new_reader", &[reader]).unwrap())]);
+    let projected = build_inkling_export_plan(&changed_reader, InklingExportOptions {
+        geometry: InklingExportGeometry::Checkpoint { shortconv: &sconv_map, reader_queries: &readers },
+        ..Default::default()
+    }).unwrap();
+    assert!(projected.appended_experts[0].slots[0].w_down[0].abs() < 1e-12);
 
     // 1. Fail-closed export without ShortConv weights when `post_conv_calibrated == true`:
-    assert!(build_inkling_export_plan(&compiled.manifest, Some(8)).is_err());
+    assert!(build_inkling_export_plan(&compiled.manifest, InklingExportOptions::default()).is_err());
 
     // 2. Sidecar (`post_conv_calibrated == true`) passes `simulate_surgery_against_skeleton` with `< 1e-6` nullspace:
     let sidecar_spec = SkeletonSurgerySpec::from_wire_site_manifest(&compiled.manifest, 1e-6).unwrap();
@@ -664,8 +682,11 @@ fn root_cause_1_post_conv_calibrated_roundtrip_nullspace_and_static_export_curso
         "expected positive target logit shift under anisotropic/negative/zero g_i, got {margin_base} -> {margin_patched}"
     );
 
-    // Direct `build_inkling_export_plan_from_skeleton` roundtrip check:
-    let plan2 = build_inkling_export_plan_from_skeleton(&compiled.manifest, &skeleton, None, false, Some(8)).unwrap();
+    let plan2 = build_inkling_export_plan(&compiled.manifest, InklingExportOptions {
+        geometry: InklingExportGeometry::Skeleton(&skeleton),
+        pad_to_multiple: Some(8),
+        ..Default::default()
+    }).unwrap();
     assert_eq!(plan2.appended_experts.len(), export_plan.appended_experts.len());
 }
 
@@ -1925,7 +1946,7 @@ fn d1_bundle_suite_pinned_generation_manifest_sha256_and_zero_leak_lock_table() 
 #[test]
 fn astra_b13_strict_predecision_orient_measured_coda_emitted_slot_and_law7_vocab_guards() {
     use portia_compiler_inkling::{
-        compile_biorthogonal_layer_alcoves, compile_certified_quiet_alcoves_from_d1_bundle,
+        compile_biorthogonal_layer_alcoves, compile_quiet_alcoves_from_d1_bundle, D1AlcoveOptions, D1AlcoveSelection,
         compile_exo_isa_vocab_patches_multidepth, compile_inkling_from_d1_bundle,
         compile_inkling_full_stack_exo_manifest, extract_inkling_skeleton,
         project_embed_to_modula_sphere, project_unembed_to_unit_sphere, AlcoveRoomObligation,
@@ -2268,13 +2289,14 @@ fn astra_b13_strict_predecision_orient_measured_coda_emitted_slot_and_law7_vocab
         "missing h_final_present on readout anchor must fail closed"
     );
     assert!(
-        compile_certified_quiet_alcoves_from_d1_bundle(
+        compile_quiet_alcoves_from_d1_bundle(
             &anchors,
             &states_missing_hf,
             &skel,
-            Some(&[VerifiedQuietAlcove::L21Expert8]),
-            false,
-            portia_compiler_inkling::AlcoveHabitatPolicy::UpstreamQuietOnly,
+            D1AlcoveOptions {
+                alcoves: D1AlcoveSelection::Selected(&[VerifiedQuietAlcove::L21Expert8]),
+                ..Default::default()
+            },
         )
         .is_err(),
         "certified alcove compile must fail closed when h_final_present is false"

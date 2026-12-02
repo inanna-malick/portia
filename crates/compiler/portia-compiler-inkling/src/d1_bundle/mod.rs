@@ -333,6 +333,8 @@ impl<'de> Deserialize<'de> for D1AttnSpanRecord {
 /// and signed `parent_anchor_id` (such as `-1` sentinel parent links) for `id_remap` resolution.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct D1IncomingAnchor {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_provenance: Option<portia_core::exo::lab_bridge::D1CaptureProvenance>,
     pub requested_anchor_id: Option<i64>,
     pub parent_anchor_id: Option<i64>,
     pub run_id: Option<String>,
@@ -422,6 +424,7 @@ impl TryFrom<&D1AnchorRecord> for D1IncomingAnchor {
             emitted_token_id,
             phenomenon_tag: rec.phenomenon_tag.clone(),
             repo_slug: rec.repo_slug.as_ref().map(|s| s.as_str().to_string()),
+            capture_provenance: rec.capture_provenance.clone(),
             trajectory_role: Some(rec.trajectory_role.to_wire_string()),
         })
     }
@@ -432,6 +435,15 @@ impl D1IncomingAnchor {
         &self,
         target: &mut D1AnchorRecord,
     ) -> Result<(), InklingCompilerError> {
+        if let Some(source) = &self.capture_provenance {
+            if target.capture_provenance.as_ref().is_some_and(|known| known != source) {
+                return Err(InklingCompilerError::InvalidSpec {
+                    context: "D1IncomingAnchor::apply_upsert_onto::capture_provenance",
+                    reason: format!("conflicting capture source for anchor {}", target.anchor_id),
+                });
+            }
+            target.capture_provenance = Some(source.clone());
+        }
         if let Some(pid) = self.parent_anchor_id {
             let p_aid = AnchorId::try_from(pid).map_err(|_| InklingCompilerError::InvalidSpec {
                 context: "D1IncomingAnchor::parent_anchor_id",
@@ -740,6 +752,7 @@ impl D1IncomingAnchor {
         };
 
         Ok(D1AnchorRecord {
+            capture_provenance: self.capture_provenance,
             anchor_id: AnchorId::new(assigned_id as u64),
             parent_anchor_id,
             run_id,

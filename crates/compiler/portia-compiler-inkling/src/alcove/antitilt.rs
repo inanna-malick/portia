@@ -68,16 +68,17 @@ fn rotate_row_geodesic_so_d(
         *ti -= p2 * wi;
     }
 
-    let rotated_f64: Vec<f64> = if let Some(t_hat) = normalize_unit_vec(&t_perp) {
-        let (ct, st) = (theta_rad.cos(), theta_rad.sin());
-        w_hat
-            .iter()
-            .zip(&t_hat)
-            .map(|(&wi, &ti)| target_norm * (ct * wi + st * ti))
-            .collect()
-    } else {
-        w_hat.iter().map(|&wi| target_norm * wi).collect()
-    };
+    let tangent =
+        normalize_unit_vec(&t_perp).ok_or_else(|| InklingCompilerError::DegenerateReadout {
+            context: "compile_l23_geodesic_copy_head_antitilt::tangent",
+            reason: "copy-head row has no independent tilt direction".to_string(),
+        })?;
+    let (ct, st) = (theta_rad.cos(), theta_rad.sin());
+    let rotated_f64: Vec<f64> = w_hat
+        .iter()
+        .zip(&tangent)
+        .map(|(&wi, &ti)| target_norm * (ct * wi + st * ti))
+        .collect();
 
     let out_f32 = safetensors_surgeon::inkling::project_sphere_f64_to_f32(
         &rotated_f64,

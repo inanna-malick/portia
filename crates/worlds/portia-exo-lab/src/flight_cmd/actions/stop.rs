@@ -272,7 +272,7 @@ pub async fn stop_flight_session<W: WorkerTransport + ?Sized>(
         }
         packet.episode_replay_tapes = tapes;
     }
-    packet.actor_turn_records = state.turn_records.clone();
+    packet.record_attempts(state.turn_records.clone(), state.aborted_attempts.clone());
 
     state.status = FlightStatusKind::Stopped;
     state.keep_warm = false;

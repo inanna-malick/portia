@@ -1,33 +1,5 @@
 use super::*;
 
-fn resolve_scripts_dir() -> Result<PathBuf> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(home) = std::env::var("PORTIA_HOME") {
-        if !home.trim().is_empty() {
-            candidates.push(PathBuf::from(home.trim()).join("scripts"));
-        }
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.extend(cwd.ancestors().take(5).map(|ancestor| ancestor.join("scripts")));
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        for anc in exe.ancestors().take(5) {
-            candidates.push(anc.join("scripts"));
-        }
-    }
-    if let Some(manifest_root) = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors().nth(3)
-    {
-        candidates.push(manifest_root.join("scripts"));
-    }
-    for cand in candidates {
-        if cand.join("inkling_lab/__init__.py").is_file() {
-            return Ok(cand);
-        }
-    }
-    bail!("could not locate `scripts/inkling_lab/__init__.py` relative to workspace or PORTIA_HOME")
-}
-
 fn push_unique_ld(entries: &mut Vec<String>, cand: &str) {
     let trimmed = cand.trim();
     if !trimmed.is_empty() && !entries.iter().any(|e| e == trimmed) {
@@ -76,24 +48,15 @@ fn build_python_ld_library_path(py_bin: &str) -> Option<String> {
 }
 
 pub(super) fn invoke_inkling_lab_python(args: &[String]) -> Result<String> {
-    let scripts_dir = resolve_scripts_dir()?;
-    let worker_anchor = scripts_dir.join("portia_inkling_stdio_worker.py");
-    let py_bin = resolve_default_worker_python(Some(&worker_anchor));
-
-    let py_path = match std::env::var("PYTHONPATH") {
-        Ok(existing) if !existing.trim().is_empty() => {
-            format!("{}:{existing}", scripts_dir.display())
-        }
-        _ => scripts_dir.display().to_string(),
-    };
-
-    let mut cmd = Command::new(&py_bin);
-    cmd.arg("-m")
-        .arg("inkling_lab")
+    let backend = portia_compiler::cartridge_compile::gpu_fit::FitterBackend::discover_entry(
+        "inkling_lab/__main__.py",
+    )?;
+    let mut cmd = backend.command()?;
+    let py_bin = cmd.get_program().to_string_lossy().into_owned();
+    cmd.args(["-m", "inkling_lab"])
         .args(args)
-        .env("PYTHONPATH", py_path)
-        .env("OMP_NUM_THREADS", "1")
         .env("OPENBLAS_NUM_THREADS", "1")
+        .env("OMP_NUM_THREADS", "1")
         .env("MKL_NUM_THREADS", "1");
     if let Some(ld_path) = build_python_ld_library_path(&py_bin) {
         cmd.env("LD_LIBRARY_PATH", ld_path);
@@ -285,9 +248,11 @@ pub fn run_inkling_patch_alcoves_from_d1_bundle(
         &anchors,
         &states,
         &skeleton,
-        None,
-        l23_geodesic_antitilt,
-        AlcoveHabitatPolicy::UpstreamQuietOnly,
+        D1AlcoveOptions {
+            l23_antitilt: l23_geodesic_antitilt,
+            readout: D1AlcoveReadout::AllowAnalytical,
+            ..Default::default()
+        },
     )
     .with_context(|| {
         format!(

@@ -55,8 +55,9 @@ class BundleIoAndCaptureSuite(unittest.TestCase):
         self.assertAlmostEqual(parse_tml_effort("high"), 0.90)
         self.assertAlmostEqual(parse_tml_effort("xhigh"), 0.99)
         self.assertAlmostEqual(parse_tml_effort(0.7), 0.70)
-        with self.assertRaises(ValueError):
-            parse_tml_effort(1000)
+        for invalid in (None, True, 1000, 0.9999):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                parse_tml_effort(invalid)
 
     def test_parquet_float_vector_column_rejected_and_mmap_query_under_20ms(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -191,6 +192,7 @@ class BundleIoAndCaptureSuite(unittest.TestCase):
                     },
                     {
                         "item_id": "probe_sibling_pass",
+                        "sampling": {"temperature": 0.9, "min_p": 0.01, "seed": 37},
                         "parent_item_id": "probe_root",
                         "habitat": "Rust",
                         "prompt_wire": "Write a ring buffer ```rust\npub struct Ring;",
@@ -230,6 +232,19 @@ class BundleIoAndCaptureSuite(unittest.TestCase):
 
             paths = run_capture_spec(spec, model=model, tokenizer=tokenizer)
             self.assertEqual(count_registered_hooks(model), 0)
+            manifest = json.loads((paths.bundle_dir / "current" / "generation_manifest.json").read_text())
+            rows = pq.read_table(paths.anchors_parquet, columns=["anchor_id", "task_id", "capture_provenance"])
+            cases = {item["item_id"]: (idx, item) for idx, item in enumerate(spec["items"])}
+            for row in rows.to_pylist():
+                idx, item = cases[row["task_id"]]
+                expected = {
+                    "effort_milli": item["effort"],
+                    "sampling": item.get("sampling", {"temperature": 1.0, "min_p": 0.02, "seed": 17 + idx}),
+                    "cartridge_path": "none",
+                    "cartridge_sha256": "none",
+                }
+                self.assertEqual(json.loads(row["capture_provenance"]), expected)
+                self.assertEqual(manifest["capture_provenance"][str(row["anchor_id"])], expected)
             stats = validate_unified_bundle(paths.bundle_dir)
             self.assertEqual(stats["n_sites"], 48)
             self.assertEqual(stats["hidden_size"], 64)
@@ -354,6 +369,13 @@ class BundleIoAndCaptureSuite(unittest.TestCase):
             cli_stats = validate_unified_bundle(cli_out_dir)
             self.assertEqual(cli_stats["n_sites"], 3)
 
+            # X-ray callers pin the generation without materializing its state tensors.
+            from inkling_lab.bundle_io import resolve_and_verify_bundle_generation
+            manifest["capture_provenance"]["0"]["sampling"]["temperature"] = 0.5
+            (paths.bundle_dir / "current" / "generation_manifest.json").write_text(json.dumps(manifest))
+            with self.assertRaisesRegex(ValueError, "provenance differs"):
+                resolve_and_verify_bundle_generation(paths.bundle_dir)
+
     def test_anchor_only_global_hub_attention_and_d2304_outlier_masked_whitened_lag4_cos(self) -> None:
         model, _, _ = build_miniature_inkling_components()
         tm, cfg = unwrap_inkling_text_model(model)
@@ -471,7 +493,6 @@ class BundleIoAndCaptureSuite(unittest.TestCase):
         from inkling_lab.capture_runner import (
             _sample_next_token_seeded,
             encode_prompt_for_inkling,
-            format_effort_scalar,
             resolve_five_hinge_anchors,
         )
         from inkling_worker.engine import (
@@ -486,16 +507,25 @@ class BundleIoAndCaptureSuite(unittest.TestCase):
 
         _, tokenizer, _ = build_miniature_inkling_components()
 
-        # 1. `format_effort_scalar(0.0) == "0"` and `encode_prompt_for_inkling` injects mandatory effort
-        #    even when `<|message_system|>` (`tool_declare`) is already present without `"Thinking effort level:"`:
-        self.assertEqual(format_effort_scalar(0.0), "0")
-        self.assertEqual(format_effort_scalar(0.99), "0.99")
         tool_decl_wire = (
             "<|message_system|><|content_xml|>tool_declare<tools/><|end_message|>"
             "<|message_user|><|content_text|>Fix parser<|end_message|>"
         )
         encoded_decl = encode_prompt_for_inkling(tokenizer, prompt_wire=tool_decl_wire, effort=0.0)
-        self.assertGreaterEqual(encoded_decl.count(TOK_MESSAGE_SYSTEM), 2)
+        self.assertEqual(encoded_decl.count(TOK_MESSAGE_SYSTEM), 2)
+        self.assertEqual(encoded_decl, encode_prompt_for_inkling(
+            tokenizer, prompt_token_ids=encoded_decl, effort=0.0,
+        ))
+        first_user = encoded_decl.index(TOK_MESSAGE_USER)
+        header_start = encoded_decl.index(TOK_MESSAGE_SYSTEM, 1)
+        header = encoded_decl[header_start:first_user]
+        for invalid in (encoded_decl[first_user:], encoded_decl + header, header + encoded_decl):
+            with self.assertRaises(ValueError):
+                encode_prompt_for_inkling(tokenizer, prompt_token_ids=invalid, effort=0.0)
+        with self.assertRaises(ValueError):
+            encode_prompt_for_inkling(tokenizer, prompt_token_ids=encoded_decl, effort=0.99)
+        plain = encode_prompt_for_inkling(tokenizer, prompt_wire="Thinking effort level: 0", effort=0.99)
+        self.assertEqual(plain.count(TOK_MESSAGE_SYSTEM), 1)
         natural_decoded = tokenizer.decode([t for t in encoded_decl if t < 199_998], skip_special_tokens=False)
         self.assertIn("Thinking effort level: 0", natural_decoded)
 
@@ -688,7 +718,7 @@ class BundleIoAndCaptureSuite(unittest.TestCase):
                 run_capture_spec(
                     {
                         "route_score_domain": "bogus_domain",
-                        "items": [{"item_id": "bad", "prompt_wire": "x", "rollout_max_tokens": 1}],
+                        "items": [{"effort": 990, "item_id": "bad", "prompt_wire": "x", "rollout_max_tokens": 1}],
                         "out_dir": str(tmp_path / "bad_out"),
                         "site_steps": [47],
                     },

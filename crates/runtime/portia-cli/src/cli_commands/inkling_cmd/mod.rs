@@ -5,6 +5,8 @@
 //! Two-Ticket `CaptureSpec ⋈ PatchEvalSpec` Lab execution bridge (`D1 & D2`).
 
 mod manifest;
+mod stage_worker;
+mod staged;
 pub use manifest::CompileManifestArgs;
 
 use anyhow::{bail, Context, Result};
@@ -16,14 +18,14 @@ use portia_compiler::inkling::{
     compile_quiet_alcoves_from_d1_bundle, evaluate_conformal_diode_repo_cv_with_midpoints,
     extract_inkling_skeleton, install_verified_d1_generation_from_staging, load_hydrated_d1_bundle,
     resolve_d1_bundle_read_paths, simulate_surgery_from_skeleton_path, validate_d1_bundle_dir,
-    verify_exo_isa_in_bounds, AlcoveHabitatPolicy, CompiledD1AlcoveBundleOutput, CompiledD1BundleOutput,
+    verify_exo_isa_in_bounds, D1AlcoveOptions, D1AlcoveReadout, CompiledD1AlcoveBundleOutput, CompiledD1BundleOutput,
     ConformalRepoCvReport, D1AnchorRecord, D1BundleCompileOptions, DiodeTargets, FullStackSiteDisposition,
     Gate1SlotDiagnostics, HydratedInklingSkeleton, HydratedLabStatesBundle, InklingCheckpointConfig,
     InklingFullStackExoRecipe, InklingFullStackSiteObligation, SkeletonExtractionReceipt,
     SkeletonSimulationReport, SkeletonSurgerySpec, DEFAULT_CONFORMAL_ALPHA,
     DEFAULT_HIPPOCRATIC_KL_H_BUDGET_NATS, INKLING_HIDDEN_SIZE, INKLING_MOE_INTERMEDIATE_SIZE,
 };
-use portia_compiler::model_identity::{resolve_default_worker_python, INKLING_2_MINI_MODEL_ID};
+use portia_compiler::model_identity::INKLING_2_MINI_MODEL_ID;
 use portia_compiler::numerics::StateMatrix;
 use portia_compiler::wire::{WireSiteCartridgeManifestJson, WireVocabChannelPatchJson};
 use portia_core::coords::{LayerMap, LoopSiteCoord, VisitStepIndex};
@@ -42,7 +44,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -175,6 +176,11 @@ pub struct D1AlcovePatchReceipt {
 /// Sub-actions under `portia-cli inkling`.
 #[derive(Debug, Clone, Subcommand)]
 pub enum InklingSubcommand {
+    /// Emit the canonical tml_v0 effort system frame used by live Exo and offline captures.
+    FrameEffort {
+        #[arg(long)]
+        effort_milli: u16,
+    },
     /// Verify the `15`-token `Exo` Parent-Hub ISA (`12` cloned opcodes + native `Python` + `2` cloned roles `< 200_058`, skipping `200_054`).
     #[command(name = "verify-isa")]
     VerifyIsa {
@@ -218,6 +224,8 @@ pub enum InklingSubcommand {
         #[arg(long, default_value_t = false)]
         patch_exo_tokenizer: bool,
     },
+    /// Fit loop-visit banks against predecessor-mounted histories.
+    Compile(staged::CompileArgs),
     /// Compile a two-tier `Inkling-2-Mini` `WireSiteCartridgeManifestJson` from a serialized `InklingFullStackManifestSpec` JSON file or a `D1` `lab-capture` bundle directory (`anchors.parquet` + `states.safetensors`).
     #[command(name = "compile-manifest")]
     CompileManifest(CompileManifestArgs),

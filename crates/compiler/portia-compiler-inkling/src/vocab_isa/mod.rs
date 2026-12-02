@@ -422,6 +422,7 @@ use calibration::calibrate_unembed_rows;
 
 mod multidepth;
 pub use multidepth::compile_exo_isa_vocab_patches_multidepth;
+pub(crate) use multidepth::channel_embed_patches;
 
 mod cross_validation;
 pub use cross_validation::{evaluate_exo_isa_unembed_lgo_cv, VocabIsaLgoCvReport};

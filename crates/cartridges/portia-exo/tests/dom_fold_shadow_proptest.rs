@@ -238,6 +238,7 @@ fn make_turn_node(turn_id: TurnId, call: ExoToolCall, obs_body: &str, mutated: b
         turn_id,
         pre_turn_snapshot: Some(SnapshotId::new(format!("pre_{turn_id}"))),
         post_turn_snapshot: Some(SnapshotId::new(format!("post_{turn_id}"))),
+        thinking_budget_forced: false,
         retained_thinking_md: Some(cot_md),
         raw_payload: action_json,
         call: Some(call),

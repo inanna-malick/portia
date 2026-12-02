@@ -95,10 +95,7 @@ pub fn compile_biorthogonal_layer_alcoves(
         let mut guarded_wd = rm.readout_w_down.clone();
         let outliers = match rm.dynamic_outlier_k {
             Some(k) => merge_outlier_coords_with_empirical(&rm.x_pos, k.clamp(1, d))?,
-            None => EMPIRICAL_OUTLIER_COORDS
-                .into_iter()
-                .filter(|&c| c < d)
-                .collect(),
+            None => crate::empirical_outlier_coords_for_dim(d).to_vec(),
         };
         for c in outliers {
             guarded_wd[c] = 0.0;

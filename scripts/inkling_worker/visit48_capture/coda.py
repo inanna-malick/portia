@@ -54,7 +54,8 @@ def _run_coda_block4_from_visit(
 
     from ..kv_snapshots import enforce_no_record_past
 
-    backbone = _pkg.unwrap_inkling_text_backbone(engine.model)
+    eff_sb = sidecar_bank if sidecar_bank is not None else engine.sidecar_bank
+    backbone = _pkg.unwrap_inkling_text_backbone(eff_sb.effective_model(engine.model))
     tm = backbone.text_model
     cfg = backbone.text_config
     topology = engine.topology
@@ -62,7 +63,6 @@ def _run_coda_block4_from_visit(
     loop_end = int(cfg.loop_layer_index_end)
     n_layers = int(cfg.num_hidden_layers)
     coda_first_visit = topology.total_visit_steps - (n_layers - loop_end)
-    eff_sb = sidecar_bank if sidecar_bank is not None else engine.sidecar_bank
 
     if v_step >= topology.total_visit_steps - 1:
         final_h = tm.final_input(b_seq, h_seq)[0]

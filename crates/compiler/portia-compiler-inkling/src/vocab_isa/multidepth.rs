@@ -77,52 +77,14 @@ where
         bounds.cloned_channels.clone()
     };
 
-    for &ch in &target_channels {
-        let Some(tids) = tint_ids_by_channel.get(&ch) else {
-            return Err(InklingCompilerError::InvalidSpec {
-                context: "compile_exo_isa_vocab_patches",
-                reason: format!("missing tint_ids_by_channel for {ch}"),
-            });
-        };
-        if tids.is_empty() || tids.iter().any(|&t| (t as usize) >= unpadded_v) {
-            return Err(InklingCompilerError::VocabBounds {
-                reason: format!("invalid tint_ids_by_channel for {ch} (unpadded_v={unpadded_v})"),
-            });
-        }
-    }
-
-    let common_embed_donors = build_common_embed_donor_basis(
+    let mut patches = channel_embed_patches(
         embed_weight,
-        &[TOK_INVOKE_TOOL_JSON, TOK_INVOKE_TOOL_TEXT],
+        &target_channels,
+        tint_ids_by_channel,
         embed_norm_weight,
-        options.eps,
+        unpadded_v,
+        options,
     )?;
-    let mut cross_channel_qr_bank: Vec<Vec<f64>> = Vec::with_capacity(target_channels.len());
-    let mut embed_rows: BTreeMap<ExoChannel, Vec<f64>> = BTreeMap::new();
-    for &ch in &target_channels {
-        let e_row = if ch.original_unused_str().is_some() {
-            compile_channel_embed_row_with_qr_bank(
-                embed_weight,
-                ch.embed_donor_token_id(),
-                &tint_ids_by_channel[&ch],
-                options.tint_alpha,
-                embed_norm_weight,
-                options.eps,
-                &common_embed_donors,
-                &mut cross_channel_qr_bank,
-            )?
-            .0
-        } else {
-            let nat_e = embed_weight.get_row(ch.token_id()).ok_or_else(|| {
-                InklingCompilerError::VocabBounds {
-                    reason: format!("missing native channel embed row {}", ch.token_id()),
-                }
-            })?;
-            project_embed_to_modula_sphere(nat_e)?
-        };
-        embed_rows.insert(ch, e_row);
-    }
-
     let mut donor_groups: BTreeMap<u32, Vec<ExoChannel>> = BTreeMap::new();
     for &ch in &target_channels {
         donor_groups
@@ -323,27 +285,12 @@ where
         }
     }
 
-    let target_embed_radius = (d as f64).sqrt();
-    let mut patches = Vec::with_capacity(target_channels.len() + 2);
-    for &ch in &target_channels {
-        let embed_f32 = to_sphere_polished_f32(
-            &embed_rows[&ch],
-            target_embed_radius,
-            "compile_exo_isa_vocab_patches::embed_row",
-        )?;
-        let unembed_f32 = to_sphere_polished_f32(
+    for (patch, ch) in patches.iter_mut().zip(target_channels) {
+        patch.unembed_row = Some(to_sphere_polished_f32(
             &unembed_rows[&ch],
             1.0,
             "compile_exo_isa_vocab_patches::unembed_row",
-        )?;
-        patches.push(WireVocabChannelPatchJson {
-            label: format!("channel:{}", ch.as_str()),
-            token_id: ch.token_id(),
-            token_str: ch.token_str().to_string(),
-            donor_token_id: ch.unembed_donor_token_id(),
-            embed_row: embed_f32,
-            unembed_row: Some(unembed_f32),
-        });
+        )?);
     }
     let role_patches = compile_role_envelope_vocab_patches(
         embed_weight,
@@ -354,5 +301,73 @@ where
         options.eps,
     )?;
     patches.extend(role_patches);
+    Ok(patches)
+}
+
+pub(crate) fn channel_embed_patches<E: VocabRowSource + ?Sized>(
+    embed_weight: &E,
+    target_channels: &[ExoChannel],
+    tint_ids_by_channel: &BTreeMap<ExoChannel, Vec<u32>>,
+    embed_norm_weight: Option<&[f64]>,
+    unpadded_v: usize,
+    options: &VocabIsaCompileOptions,
+) -> Result<Vec<WireVocabChannelPatchJson>, InklingCompilerError> {
+    for &ch in target_channels {
+        let Some(tids) = tint_ids_by_channel.get(&ch) else {
+            return Err(InklingCompilerError::InvalidSpec {
+                context: "compile_exo_isa_vocab_patches",
+                reason: format!("missing tint_ids_by_channel for {ch}"),
+            });
+        };
+        if tids.is_empty() || tids.iter().any(|&t| (t as usize) >= unpadded_v) {
+            return Err(InklingCompilerError::VocabBounds {
+                reason: format!("invalid tint_ids_by_channel for {ch} (unpadded_v={unpadded_v})"),
+            });
+        }
+    }
+
+    let common_embed_donors = build_common_embed_donor_basis(
+        embed_weight,
+        &[TOK_INVOKE_TOOL_JSON, TOK_INVOKE_TOOL_TEXT],
+        embed_norm_weight,
+        options.eps,
+    )?;
+    let mut cross_channel_qr_bank: Vec<Vec<f64>> = Vec::with_capacity(target_channels.len());
+    let mut patches = Vec::with_capacity(target_channels.len());
+    for &ch in target_channels {
+        let e_row = if ch.original_unused_str().is_some() {
+            compile_channel_embed_row_with_qr_bank(
+                embed_weight,
+                ch.embed_donor_token_id(),
+                &tint_ids_by_channel[&ch],
+                options.tint_alpha,
+                embed_norm_weight,
+                options.eps,
+                &common_embed_donors,
+                &mut cross_channel_qr_bank,
+            )?
+            .0
+        } else {
+            let nat_e = embed_weight.get_row(ch.token_id()).ok_or_else(|| {
+                InklingCompilerError::VocabBounds {
+                    reason: format!("missing native channel embed row {}", ch.token_id()),
+                }
+            })?;
+            project_embed_to_modula_sphere(nat_e)?
+        };
+        patches.push(WireVocabChannelPatchJson {
+            label: format!("channel:{}", ch.as_str()),
+            token_id: ch.token_id(),
+            token_str: ch.token_str().to_string(),
+            donor_token_id: ch.unembed_donor_token_id(),
+            embed_row: to_sphere_polished_f32(
+                &e_row,
+                (embed_weight.hidden_dim() as f64).sqrt(),
+                "compile_exo_isa_vocab_patches::embed_row",
+            )?,
+            unembed_row: None,
+        });
+    }
+
     Ok(patches)
 }

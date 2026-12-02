@@ -30,11 +30,11 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             effort,
             ExoRoleStance::Coordinator,
             access_mode,
-            config.custom_byte0_tool_legend.as_deref(),
+            &config.byte0_legend(),
             bpe_encoder.as_ref(),
         )?;
         root_episode.epistemic.has_writable_paths = root_lease.has_writable_paths();
-        root_episode.apply_resource_profile(&config.resource_profile);
+        config.configure_actor(&mut root_episode, root_id.actor_id(), base_seed);
         let initial_root_episode_state = root_episode.clone();
         let root_replay_tape = initial_replay_tape_for_episode(&root_episode);
 

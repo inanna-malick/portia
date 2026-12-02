@@ -75,13 +75,15 @@ _LEGACY_26_ANCHORS_FIELDS: list[pa.Field] = [
 ]
 LEGACY_26_ANCHORS_ARROW_SCHEMA: pa.Schema = pa.schema(_LEGACY_26_ANCHORS_FIELDS)
 
-ANCHORS_ARROW_SCHEMA: pa.Schema = pa.schema(
+LEGACY_28_ANCHORS_ARROW_SCHEMA: pa.Schema = pa.schema(
     [
         *_LEGACY_26_ANCHORS_FIELDS,
         pa.field("repo_slug", pa.string(), nullable=True),
         pa.field("trajectory_role", pa.string(), nullable=True),
     ]
 )
+
+ANCHORS_ARROW_SCHEMA = LEGACY_28_ANCHORS_ARROW_SCHEMA.append(pa.field("capture_provenance", pa.string()))
 
 EXPERT_FIRES_ARROW_SCHEMA: pa.Schema = pa.schema(
     [
@@ -219,6 +221,7 @@ class AnchorRecord:
     phenomenon_tag: str | None = None
     repo_slug: str | None = None
     trajectory_role: str = "primary"
+    capture_provenance: dict[str, Any] | None = None
 
 
 @dataclass(slots=True)

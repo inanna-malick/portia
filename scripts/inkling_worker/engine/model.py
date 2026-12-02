@@ -127,19 +127,17 @@ class LiveInkling2LoopEngine(_SlotOperations, _TurnDecode, _SnapshotReplay):
         inst.load_dtype = param.dtype
         model.eval()
         artifact_family = _pkg.cartridge_family(cartridge_bundle) if cartridge_bundle is not None else None
-        bundle_sha = (
-            _pkg.hashlib.sha256(
-                _pkg.json.dumps(cartridge_bundle, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
-            ).hexdigest()
-            if cartridge_bundle is not None
-            else None
-        )
+        store = blob_store if blob_store is not None else _pkg.BlobStore(blob_dir)
+        bundle_sha = None
+        if cartridge_bundle is not None:
+            raw = _pkg.json.dumps(cartridge_bundle, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+            bundle_sha, _ = store.put_bytes(raw)
         provenance = {
             "requested_model": requested_model,
             "resolved_model_family": model_family or artifact_family or requested_model,
             "cartridge_model_family": artifact_family,
             "cartridge_sha256": bundle_sha,
-            "cartridge_path": None,
+            "cartridge_path": str(store.require_path(bundle_sha)) if bundle_sha else None,
             "model_mismatch_override": bool(allow_cartridge_model_mismatch),
             "cartridge_mounted": False,
             "actual_model_loaded": True,
@@ -158,7 +156,7 @@ class LiveInkling2LoopEngine(_SlotOperations, _TurnDecode, _SnapshotReplay):
             natural_vocab_limit=_pkg.INKLING_NATURAL_VOCAB_LIMIT if natural_vocab_limit is None else natural_vocab_limit,
             use_compile=use_compile,
             allow_unpatched_exo_isa=_pkg._resolve_allow_unpatched_exo_isa(allow_unpatched_exo_isa),
-            blob_store=blob_store if blob_store is not None else _pkg.BlobStore(blob_dir),
+            blob_store=store,
         )
         return inst
 

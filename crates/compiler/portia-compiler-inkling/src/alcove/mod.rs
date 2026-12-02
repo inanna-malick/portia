@@ -14,7 +14,7 @@ use super::router_and_diode::{
     split_spherical_subcones, DeadlockedRouterBiasError, DiodeTargets, RouterSlotDisposition,
     StaticRouterOptions, QUIET_ALCOVE_BG_LOGIT_CEILING,
 };
-use super::{InklingCompilerError, EMPIRICAL_OUTLIER_COORDS, INKLING_MOE_INTERMEDIATE_SIZE};
+use super::{InklingCompilerError, INKLING_MOE_INTERMEDIATE_SIZE};
 use portia_arch::wire::WireVocabChannelPatchJson;
 use portia_core::{ExpertIndex, LayerIndex, LoopSiteCoord};
 use portia_numerics::{dot_f64, l2_norm, normalize_unit_vec, StateMatrix};
@@ -51,7 +51,8 @@ pub const DEFAULT_BEHAVIORAL_QUIET_ALCOVES: [VerifiedQuietAlcove; 5] = UPSTREAM_
 
 /// `L23` Self-Ventriloquism copy heads (`{H1, H3, H9, H12, H13}`) suppressed via small-angle (`1.5°-3.1°`)
 /// geodesic $SO(d)$ rotation across `sink_proj` and `o_proj.gate_proj` (`CW-2/CW-3`).
-pub const L23_SELF_VENTRILOQUISM_COPY_HEADS: [usize; 5] = [1, 3, 9, 12, 13];
+pub const L23_SELF_VENTRILOQUISM_COPY_HEADS: [usize; 5] =
+    portia_arch::wire::InklingBrakes::L23_COPY_HEADS;
 
 /// Minimum geodesic anti-tilt rotation angle in degrees (`1.5°`).
 pub const MIN_L23_GEODESIC_ANGLE_DEG: f64 = 1.5;

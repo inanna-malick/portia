@@ -3,6 +3,12 @@ use super::*;
 /// Dispatch `portia-cli inkling <sub-action>`.
 pub fn inkling_subcommand(action: InklingSubcommand) -> Result<()> {
     match action {
+        InklingSubcommand::FrameEffort { effort_milli } => {
+            let effort = portia_core::TmlReasoningEffort::from_milli(effort_milli)
+                .context("effort-milli must be in 0..1000")?;
+            println!("{}", effort.system_wire());
+            Ok(())
+        }
         InklingSubcommand::VerifyIsa { unpadded_limit } => {
             let limit = unpadded_limit.unwrap_or(INKLING_UNPADDED_VOCAB_SIZE as u32);
             let report =
@@ -106,6 +112,7 @@ pub fn inkling_subcommand(action: InklingSubcommand) -> Result<()> {
             }
             Ok(())
         }
+        InklingSubcommand::Compile(args) => staged::compile(args),
         InklingSubcommand::CompileManifest(args) => manifest::compile_manifest(args),
         InklingSubcommand::ExtractSkeleton {
             checkpoint_dir,

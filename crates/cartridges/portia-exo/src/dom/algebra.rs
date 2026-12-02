@@ -531,7 +531,7 @@ fn pin_framer_accepts_only_whole_files_or_positive_paired_bounds() {
         let ContextNode::PinnedFileExcerpt { wire_text, .. } = result.unwrap() else { panic!("expected pin") };
         assert_eq!(wire_text, r#"[pinned "src/a\nb].rs": no lines (of 0)]"#);
         assert!(verifier.verify_string_greedy(&bodies[0]).unwrap().is_accepted());
-        let ExoToolCall::Read(decoded) = crate::parse_channel_payload(ExoChannel::Read, &bodies[0]).unwrap() else { panic!("expected Read") };
+        let ExoToolCall::Read(decoded) = crate::parse_channel_payload(portia_core::exo::ExoWireProfile::LegacyJson, ExoChannel::Read, &bodies[0]).unwrap() else { panic!("expected Read") };
         assert_eq!(decoded.spans.as_slice(), &[span]);
     }
 }

@@ -22,7 +22,7 @@ pub use self::layer::{
     keyed_by_layer, keyed_by_site, LayerMap, ManifestCoordKey, SiteMap, MAX_WIRE_LAYER_INDEX,
 };
 pub use self::manifest::{
-    WireCartridgeManifest, WireCartridgeManifestJson, WireSiteCartridgeManifestJson,
+    InklingBrakes, WireCartridgeManifest, WireCartridgeManifestJson, WireSiteCartridgeManifestJson,
 };
 pub use self::receipt::{
     ModeDecodeAudit, ReceiptAcceptanceSummary, ResidualSource, VerifiedModeDecodes,

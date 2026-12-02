@@ -211,12 +211,10 @@ impl ReferenceTensorVm {
                         }
                     }
                     4 => self.dyn_max_cap_words[b] = min_pos(self.dyn_max_cap_words[b], cn.max(1)),
-                    6 => {
-                        if self.p_range_lo[b] > 0 && cn >= self.p_range_lo[b] {
-                            self.dyn_min_cap_words[b] =
-                                self.dyn_min_cap_words[b].max(self.p_range_lo[b]);
-                            self.dyn_max_cap_words[b] = min_pos(self.dyn_max_cap_words[b], cn);
-                        }
+                    6 if self.p_range_lo[b] > 0 && cn >= self.p_range_lo[b] => {
+                        self.dyn_min_cap_words[b] =
+                            self.dyn_min_cap_words[b].max(self.p_range_lo[b]);
+                        self.dyn_max_cap_words[b] = min_pos(self.dyn_max_cap_words[b], cn);
                     }
                     _ => {}
                 }
@@ -429,12 +427,10 @@ impl ReferenceTensorVm {
                         }
                     }
                     4 => self.dyn_max_cap_words[b] = min_pos(self.dyn_max_cap_words[b], n.max(1)),
-                    6 => {
-                        if self.p_range_lo[b] > 0 && n >= self.p_range_lo[b] {
-                            self.dyn_min_cap_words[b] =
-                                self.dyn_min_cap_words[b].max(self.p_range_lo[b]);
-                            self.dyn_max_cap_words[b] = min_pos(self.dyn_max_cap_words[b], n);
-                        }
+                    6 if self.p_range_lo[b] > 0 && n >= self.p_range_lo[b] => {
+                        self.dyn_min_cap_words[b] =
+                            self.dyn_min_cap_words[b].max(self.p_range_lo[b]);
+                        self.dyn_max_cap_words[b] = min_pos(self.dyn_max_cap_words[b], n);
                     }
                     _ => {}
                 }
@@ -475,13 +471,11 @@ impl ReferenceTensorVm {
                             self.dyn_let_min[b] = self.dyn_let_min[b].max(n);
                             self.dyn_let_max[b] = min_pos(self.dyn_let_max[b], n.max(1));
                         }
-                        6 => {
-                            if self.p_range_lo[b] > 0 && n >= self.p_range_lo[b] {
-                                self.dyn_let_idx[b] = ch - 1;
-                                self.dyn_let_min[b] =
-                                    self.dyn_let_min[b].max(self.p_range_lo[b]);
-                                self.dyn_let_max[b] = min_pos(self.dyn_let_max[b], n);
-                            }
+                        6 if self.p_range_lo[b] > 0 && n >= self.p_range_lo[b] => {
+                            self.dyn_let_idx[b] = ch - 1;
+                            self.dyn_let_min[b] =
+                                self.dyn_let_min[b].max(self.p_range_lo[b]);
+                            self.dyn_let_max[b] = min_pos(self.dyn_let_max[b], n);
                         }
                         _ => {}
                     }
@@ -502,11 +496,9 @@ impl ReferenceTensorVm {
                     }
                     4 => self.latch_kw_freq_slot(b, w1, 0, n.max(1), false),
                     5 => self.latch_kw_freq_slot(b, w1, n, n.max(1), true),
-                    6 => {
-                        if self.p_range_lo[b] > 0 && n >= self.p_range_lo[b] {
-                            let lo = self.p_range_lo[b];
-                            self.latch_kw_freq_slot(b, w1, lo, n, true);
-                        }
+                    6 if self.p_range_lo[b] > 0 && n >= self.p_range_lo[b] => {
+                        let lo = self.p_range_lo[b];
+                        self.latch_kw_freq_slot(b, w1, lo, n, true);
                     }
                     _ => {}
                 }

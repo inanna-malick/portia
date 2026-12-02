@@ -1,4 +1,7 @@
 //! Measured receiver changes on matched causal and deployed token/bank replays.
+mod schedule;
+pub use schedule::{CausalFitSchedule, PhysicalStageBatch};
+
 use portia_core::provenance::is_valid_sha256_hex;
 use serde::{Deserialize, Serialize};
 use portia_core::TokenId;

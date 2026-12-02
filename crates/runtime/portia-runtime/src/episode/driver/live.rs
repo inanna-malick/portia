@@ -92,9 +92,9 @@ where
                 cur = cont.resume(reply)?;
             }
             EpisodeStep::GenerateSpan { req, cont } => {
-                let reply = execute_worker_generate_span(worker, req, &cont.ledger.config.capture)?;
+                let reply = execute_worker_generate_span(worker, &req, &cont.ledger.config.capture)?;
                 if let Some(t) = tape.as_deref_mut() {
-                    t.0.push(RecordedEffectReply::GenerateSpan(reply.clone()));
+                    t.record_generate_span(&req, reply.clone());
                 }
                 cur = cont.resume(reply)?;
             }
@@ -274,9 +274,9 @@ where
                 cur = cont.resume(reply)?;
             }
             EpisodeStep::GenerateSpan { req, cont } => {
-                let reply = execute_worker_generate_span(worker, req, &cont.ledger.config.capture)?;
+                let reply = execute_worker_generate_span(worker, &req, &cont.ledger.config.capture)?;
                 if let Some(t) = tape.as_deref_mut() {
-                    t.0.push(RecordedEffectReply::GenerateSpan(reply.clone()));
+                    t.record_generate_span(&req, reply.clone());
                 }
                 cur = cont.resume(reply)?;
             }

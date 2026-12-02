@@ -67,7 +67,9 @@ class _ManifestLoader:
             raise ValueError("banks and permanent_static must be site maps")
 
         passthrough = verified_release is not None and not verified_release.steered
-        is_vocab_only = bool(raw_vpatches) and not bank_map and not permanent
+        brakes = raw.get("inkling_brakes")
+        has_brakes = brakes is not None and (brakes.get("alcoves") or brakes.get("antitilt") is not None)
+        is_vocab_only = bool(raw_vpatches or has_brakes) and not bank_map and not permanent
         capacity = raw.get("widened_slots", 0 if is_vocab_only else None)
         if (
             not isinstance(capacity, int)
@@ -250,7 +252,8 @@ class _ManifestLoader:
                         )
                         out.mount_sidecar(bank_name, sidecar)
 
-        if not entry_count and not out._vocab_patches and not passthrough:
+        out._brakes = brakes if has_brakes else None
+        if not entry_count and not out._vocab_patches and not has_brakes and not passthrough:
             raise ValueError("Empty executable sidecar cartridge")
         for (b_name, v_step), s_set in occupied.items():
             if b_name != "__permanent_static__" and s_set.intersection(

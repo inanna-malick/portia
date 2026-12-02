@@ -6,7 +6,7 @@ use crate::gym_cmd::{
 };
 use crate::lab_cli::{episodes_jsonl_path_for_out_json, write_json_atomic_persist};
 use portia_compiler::model_identity::{
-    normalize_model_identifier, resolve_default_worker_python, WorkerLaunchOptions,
+    normalize_model_identifier, WorkerLaunchOptions,
 };
 use portia_core::exo::{CartridgeRequestSpec, D1ExperimentArm};
 use portia_core::{ModelFamily, TmlReasoningEffort};
@@ -20,9 +20,60 @@ use std::path::{Path, PathBuf};
 pub const GYM_PATCH_EVAL_SCHEMA_VERSION: &str = "portia-gym-patch-eval-v1";
 pub const PATCH_EVAL_ARM_BINDING_FILENAME: &str = "arm_run_binding.json";
 
+/// A gym binding describes the mounted file or the stock model.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "StoredCartridge", into = "StoredCartridge")]
+pub enum GymBoundCartridge {
+    Stock,
+    Manifest { path: PathBuf, sha256: String },
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredCartridge {
+    cartridge_spec: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cartridge_sha256: Option<String>,
+}
+
+impl GymBoundCartridge {
+    pub(crate) fn sha256(&self) -> Option<&str> {
+        match self {
+            Self::Stock => None,
+            Self::Manifest { sha256, .. } => Some(sha256),
+        }
+    }
+}
+
+impl TryFrom<StoredCartridge> for GymBoundCartridge {
+    type Error = std::io::Error;
+
+    fn try_from(stored: StoredCartridge) -> Result<Self, Self::Error> {
+        let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid gym cartridge binding");
+        match (stored.cartridge_spec.as_str(), stored.cartridge_sha256) {
+            ("none", None) => Ok(Self::Stock),
+            ("none" | "", _) | (_, None) => Err(invalid()),
+            (path, Some(sha256)) if sha256.len() == 64 && sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) => {
+                Ok(Self::Manifest { path: path.into(), sha256 })
+            }
+            (_, Some(_)) => Err(invalid()),
+        }
+    }
+}
+
+impl From<GymBoundCartridge> for StoredCartridge {
+    fn from(binding: GymBoundCartridge) -> Self {
+        match binding {
+            GymBoundCartridge::Stock => Self { cartridge_spec: "none".into(), cartridge_sha256: None },
+            GymBoundCartridge::Manifest { path, sha256 } => Self {
+                cartridge_spec: path.to_string_lossy().into_owned(), cartridge_sha256: Some(sha256)
+            },
+        }
+    }
+}
+
 /// Effective configuration persisted alongside every gym ledger, including each named A/B arm.
 /// Resume validates the binding before reading a completed result.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PatchEvalArmBinding {
     pub model: String,
     pub checkpoint_revision: Option<String>,
@@ -30,13 +81,19 @@ pub struct PatchEvalArmBinding {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arm_name: Option<String>,
     pub canonical_bundle_arm: D1ExperimentArm,
-    pub cartridge_spec: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cartridge_sha256: Option<String>,
+    #[serde(flatten)]
+    pub cartridge: GymBoundCartridge,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manifest_sha256: Option<String>,
     pub seed: u64,
     pub effort: TmlReasoningEffort,
+    #[serde(default)]
+    pub wire_profile: portia_core::exo::ExoWireProfile,
+    #[serde(default)]
+    pub sampling: portia_core::ExoSamplingParams,
+    #[serde(default)]
+    pub thinking_budget_policy: portia_core::ThinkingBudgetPolicy,
+
     pub max_turns: u32,
     pub catastrophe_max_turns: u32,
     pub max_orient_thinking_tokens: usize,
@@ -95,11 +152,13 @@ impl PatchEvalArmBinding {
             suite: cfg.suite.clone(),
             arm_name: arm_name.map(str::to_owned),
             canonical_bundle_arm: cfg.arm,
-            cartridge_spec,
-            cartridge_sha256: cartridge.expected_sha256,
+            cartridge: StoredCartridge { cartridge_spec, cartridge_sha256: cartridge.expected_sha256 }.try_into()?,
             manifest_sha256: Some(manifest_sha256),
             seed: cfg.seed,
             effort: cfg.effort,
+            wire_profile: cfg.wire_profile,
+            sampling: cfg.sampling.clone(),
+            thinking_budget_policy: cfg.thinking_budget_policy,
             max_turns: scheduler.max_total_turns,
             catastrophe_max_turns: profile.breakpoints.catastrophe_max_turns,
             max_orient_thinking_tokens: profile.max_orient_thinking_tokens,
@@ -194,6 +253,8 @@ impl PatchEvalArmBinding {
 /// Single arm inside a containerized `DeepSWE` [`GymPatchEvalSpec`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GymPatchEvalArmSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_profile: Option<portia_core::exo::ExoWireProfile>,
     /// Arm display/file identifier (e.g. `"stock"`, `"sham_seed1"`, `"patch"`).
     pub name: String,
     /// Explicit closed-universe `D1` experiment arm (`stock | sham | patch | exomonad`).
@@ -226,9 +287,8 @@ fn default_spec_schema() -> String {
 pub struct GymPatchEvalArmSummary {
     pub arm: String,
     pub canonical_bundle_arm: D1ExperimentArm,
-    pub cartridge_spec: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cartridge_sha256: Option<String>,
+    #[serde(flatten)]
+    pub cartridge: GymBoundCartridge,
     pub total_tasks: usize,
     pub passed_tasks: usize,
     pub errored_tasks: usize,
@@ -346,6 +406,7 @@ pub fn derive_patch_eval_arm_config(
     arm_cfg.manifest_json = eff_manifest.map(Path::to_path_buf);
     arm_cfg.cartridge = resolved_cartridge;
     arm_cfg.arm = arm_spec.arm;
+    arm_cfg.wire_profile = arm_spec.wire_profile.unwrap_or(base_cfg.wire_profile);
 
     if let Some(ref root_out) = base_cfg.out_json {
         let parent = root_out
@@ -400,8 +461,8 @@ pub fn run_gym_patch_eval_spec(
         || (raw_val.get("arms").is_none()
             && (raw_val.get("overlays").is_some() || raw_val.get("prompts").is_some()));
     if is_python_prompt_manifest {
-        let scripts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts");
-        let py_bin = resolve_default_worker_python(Some(&scripts_dir.join("inkling_lab/__main__.py")));
+        let backend = portia_compiler::cartridge_compile::gpu_fit::FitterBackend::discover_entry("inkling_lab/__main__.py")
+            .map_err(std::io::Error::other)?;
         let out_dir = base_cfg
             .capture_bundle_dir
             .clone()
@@ -416,8 +477,8 @@ pub fn run_gym_patch_eval_spec(
             .unwrap_or_else(|| std::env::temp_dir().join("portia_patch_eval_bundle"));
         std::fs::create_dir_all(&out_dir)?;
 
-        let mut cmd = std::process::Command::new(&py_bin);
-        cmd.current_dir(&scripts_dir).args([
+        let mut cmd = backend.command().map_err(std::io::Error::other)?;
+        cmd.args([
             "-m",
             "inkling_lab",
             "eval-patch",
@@ -523,8 +584,7 @@ pub fn run_gym_patch_eval_spec(
 
     let mut raw_arm_reports: Vec<(
         GymPatchEvalArmSpec,
-        String,
-        Option<String>,
+        GymBoundCartridge,
         GymSweepReport,
     )> = Vec::with_capacity(prepared_arms.len());
     let mut stock_rate_opt: Option<f64> = None;
@@ -533,8 +593,7 @@ pub fn run_gym_patch_eval_spec(
 
     for (arm_spec, arm_cfg, binding) in prepared_arms {
         let rep = run_gym_command_with_binding(&arm_cfg, Some(&binding))?;
-        let cart_spec_label = binding.cartridge_spec;
-        let cart_sha256 = binding.cartridge_sha256;
+        let cartridge = binding.cartridge;
         if arm_spec.arm == D1ExperimentArm::Stock && stock_rate_opt.is_none() {
             stock_rate_opt = Some(rep.pass_rate);
         }
@@ -568,7 +627,7 @@ pub fn run_gym_patch_eval_spec(
                     format!("infra_error:{}", err_rec.error),
                 );
         }
-        raw_arm_reports.push((arm_spec, cart_spec_label, cart_sha256, rep));
+        raw_arm_reports.push((arm_spec, cartridge, rep));
     }
 
     let baseline_rate = stock_rate_opt.ok_or_else(|| {
@@ -580,11 +639,10 @@ pub fn run_gym_patch_eval_spec(
 
     let arm_summaries = raw_arm_reports
         .into_iter()
-        .map(|(arm_spec, cartridge_spec, cartridge_sha256, rep)| GymPatchEvalArmSummary {
+        .map(|(arm_spec, cartridge, rep)| GymPatchEvalArmSummary {
             arm: arm_spec.name,
             canonical_bundle_arm: arm_spec.arm,
-            cartridge_spec,
-            cartridge_sha256,
+            cartridge,
             total_tasks: rep.total_tasks,
             passed_tasks: rep.passed_tasks,
             errored_tasks: rep.errored_tasks.len(),

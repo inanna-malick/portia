@@ -770,8 +770,9 @@ pub struct CaptureSpecItem {
     pub anchor_token_offsets: Vec<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollout_max_tokens: Option<usize>,
-    #[serde(default)]
     pub effort: TmlReasoningEffort,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampling: Option<super::ExoSamplingParams>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_item_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -828,6 +829,8 @@ pub enum PatchEvalArmWeights {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PatchEvalArmSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_profile: Option<super::ExoWireProfile>,
     #[serde(default)]
     pub weights: PatchEvalArmWeights,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -844,8 +847,9 @@ pub struct PatchEvalPromptItem {
     pub prompt_wire: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_new_tokens: Option<usize>,
-    #[serde(default)]
     pub effort: TmlReasoningEffort,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampling: Option<super::ExoSamplingParams>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_substring: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -916,4 +920,147 @@ pub struct HippocraticPreflightReport {
     pub cot_truncated_pct: f64,
     pub deepswe_firewall_clean: bool,
     pub passed: bool,
+}
+
+/// Authenticated weights used for a live turn or a D1 capture.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "StoredCaptureSource", into = "StoredCaptureSource")]
+pub enum CaptureCartridgeSource {
+    Stock,
+    Mounted(MeasuredCartridgeFile),
+}
+
+/// A worker may attest a digest without exposing its local mount path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeasuredCartridgeFile {
+    path: Option<PathBuf>,
+    sha256: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredCaptureSource {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cartridge_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cartridge_sha256: Option<String>,
+}
+
+impl TryFrom<StoredCaptureSource> for CaptureCartridgeSource {
+    type Error = CoreProtocolError;
+
+    fn try_from(raw: StoredCaptureSource) -> Result<Self, Self::Error> {
+        let digest = raw.cartridge_sha256.ok_or_else(||
+            CoreProtocolError::BoundaryViolation("recorded cartridge source requires its digest".into()))?;
+        Self::from_columns(raw.cartridge_path, Some(digest))
+    }
+}
+
+impl From<CaptureCartridgeSource> for StoredCaptureSource {
+    fn from(source: CaptureCartridgeSource) -> Self {
+        match source {
+            CaptureCartridgeSource::Stock => Self {
+                cartridge_path: Some("none".into()), cartridge_sha256: Some("none".into()),
+            },
+            CaptureCartridgeSource::Mounted(file) => Self {
+                cartridge_path: file.path, cartridge_sha256: Some(file.sha256),
+            },
+        }
+    }
+}
+
+impl CaptureCartridgeSource {
+    pub fn from_worker(path: Option<PathBuf>, digest: Option<String>, mounted: bool) -> Result<Self, CoreProtocolError> {
+        let source = Self::from_columns(path, digest)?;
+        if mounted != matches!(source, Self::Mounted(_)) {
+            return Err(CoreProtocolError::BoundaryViolation("worker cartridge mount and recorded digest disagree".into()));
+        }
+        Ok(source)
+    }
+
+    fn from_columns(path: Option<PathBuf>, digest: Option<String>) -> Result<Self, CoreProtocolError> {
+        let path = path.filter(|p| !p.as_os_str().is_empty() && p != std::path::Path::new("none"));
+        match digest {
+            None if path.is_none() => Ok(Self::Stock),
+            Some(sha) if sha == "none" && path.is_none() => Ok(Self::Stock),
+            Some(sha256) if sha256.len() == 64 && sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
+                Ok(Self::Mounted(MeasuredCartridgeFile { path, sha256 })),
+            _ => Err(CoreProtocolError::BoundaryViolation("invalid recorded cartridge path or SHA-256".into())),
+        }
+    }
+
+    pub fn path(&self) -> Option<&std::path::Path> {
+        match self {
+            Self::Stock => None,
+            Self::Mounted(file) => file.path.as_deref(),
+        }
+    }
+
+    /// Wire representation used to compare a recorded source against an X-ray mount.
+    pub fn digest_marker(&self) -> &str {
+        match self {
+            Self::Stock => "none",
+            Self::Mounted(file) => &file.sha256,
+        }
+    }
+}
+
+/// Historical flights omit both source fields. Reject partially recorded sources.
+pub mod optional_capture_source {
+    use super::{CaptureCartridgeSource, StoredCaptureSource};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(value: &Option<CaptureCartridgeSource>, s: S) -> Result<S::Ok, S::Error> {
+        let raw = value.clone().map(StoredCaptureSource::from).unwrap_or(StoredCaptureSource {
+            cartridge_path: None, cartridge_sha256: None,
+        });
+        raw.serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<CaptureCartridgeSource>, D::Error> {
+        let raw = StoredCaptureSource::deserialize(d)?;
+        if raw.cartridge_path.is_none() && raw.cartridge_sha256.is_none() {
+            Ok(None)
+        } else {
+            CaptureCartridgeSource::try_from(raw).map(Some).map_err(serde::de::Error::custom)
+        }
+    }
+}
+
+/// Measured source weights and sampling settings of a captured D1 anchor.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RawCaptureProvenance")]
+pub struct D1CaptureProvenance {
+    pub effort_milli: TmlReasoningEffort,
+    pub sampling: super::ExoSamplingParams,
+    #[serde(flatten)]
+    pub cartridge: CaptureCartridgeSource,
+}
+
+#[derive(Deserialize)]
+struct RawCaptureProvenance {
+    effort_milli: TmlReasoningEffort,
+    sampling: super::ExoSamplingParams,
+    #[serde(flatten)]
+    cartridge: CaptureCartridgeSource,
+}
+
+impl TryFrom<RawCaptureProvenance> for D1CaptureProvenance {
+    type Error = CoreProtocolError;
+
+    fn try_from(raw: RawCaptureProvenance) -> Result<Self, Self::Error> {
+        if !raw.sampling.temperature.is_finite() || raw.sampling.temperature < 0.0
+            || !(0.0..=1.0).contains(&raw.sampling.min_p)
+        {
+            return Err(CoreProtocolError::BoundaryViolation("invalid D1 sampling settings".into()));
+        }
+        Ok(Self { effort_milli: raw.effort_milli, sampling: raw.sampling, cartridge: raw.cartridge })
+    }
+}
+
+impl D1CaptureProvenance {
+    pub fn new(
+        effort_milli: TmlReasoningEffort, sampling: super::ExoSamplingParams, cartridge: CaptureCartridgeSource,
+    ) -> Result<Self, CoreProtocolError> {
+        RawCaptureProvenance { effort_milli, sampling, cartridge }.try_into()
+    }
 }

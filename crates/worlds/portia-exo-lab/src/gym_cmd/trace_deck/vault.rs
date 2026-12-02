@@ -135,6 +135,7 @@ pub fn append_mined_siblings_to_phenomenon_vault(
     };
 
     let shared = D1IncomingAnchor {
+        capture_provenance: mining.baseline_capture_provenance.clone(),
         run_id: Some(run_id.to_owned()),
         task_id: Some(task_id.to_owned()),
         repo_slug: Some(RepoSlug::infer_from_task_id(task_id).as_str().to_owned()),
@@ -381,6 +382,7 @@ pub fn append_mined_siblings_to_phenomenon_vault(
                 anchors.push(D1IncomingAnchor {
                     requested_anchor_id: Some(sib_pre_aid_for_distinct_base),
                     parent_anchor_id: Some(base_post_aid),
+                    capture_provenance: sib.capture_provenance.clone(),
                     trajectory_role: Some(role.to_wire_string()),
                     anchor_kind: Some("k_div_pre_cursor".to_owned()),
                     tok_idx: Some(token_position("tok_idx", k_div - 1)?),
@@ -416,6 +418,7 @@ pub fn append_mined_siblings_to_phenomenon_vault(
             anchors.push(D1IncomingAnchor {
                 requested_anchor_id: s_post_req_aid,
                 parent_anchor_id: Some(base_post_aid),
+                capture_provenance: sib.capture_provenance.clone(),
                 trajectory_role: Some(role.to_wire_string()),
                 anchor_kind: Some("k_div".to_owned()),
                 tok_idx: Some(token_position("tok_idx", k_div)?),
@@ -531,6 +534,7 @@ pub fn append_mined_siblings_to_phenomenon_vault(
             };
             anchors.push(D1IncomingAnchor {
                 parent_anchor_id: branch_parent,
+                capture_provenance: sib.capture_provenance.clone(),
                 trajectory_role: Some(role.to_wire_string()),
                 anchor_kind: Some("k_div".to_owned()),
                 tok_idx: Some(token_position("tok_idx", k_div)?),
