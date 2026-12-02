@@ -392,7 +392,14 @@ pub(in crate::export_safetensors) fn replay_with_stock(
             Vec::new()
         };
     let timeline = temp.path().join("timing.json");
-    let anchors = anchor::trials(&p.turn_anchors, &p.cases, &host, &encoder)?;
+    let anchors = anchor::trials(
+        &p.turn_anchors,
+        &p.cases,
+        &host,
+        &encoder,
+        routing.protocol,
+        vocab.min(physical),
+    )?;
     std::fs::write(
         &timeline,
         serde_json::to_vec(&serde_json::json!({"timing":cursors, "turn_anchors":anchors}))?,

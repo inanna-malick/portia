@@ -115,34 +115,54 @@ class StockReplay:
         return self.read_effect(case, slot, tokens, self.prime(prime))
 
     def anchor(self, case, trial, slot, state_run):
-        result = {"case": trial["case"], "terminals": {}}
+        result = {"case": trial["case"], "first_tokens": {}, "terminals": {}}
         arms = [(result, key, trial[key]) for key in ("operator", "tool")]
         arms.extend(
             (result["terminals"], mode, spans)
             for mode, spans in trial["terminals"].items()
         )
         for destination, key, spans in arms:
+            if not spans or any(not span["tokens"] for span in spans):
+                raise ValueError("empty turn anchor span")
+            if destination is result:
+                # Each speaker trial is one registered span; keep the same cache across its cuts.
+                span, = spans
+                tokens = span["tokens"]
+                cuts = [[(span["bank"], tokens[:1])]]
+                if len(tokens) > 1:
+                    cuts.append([(span["bank"], tokens[1:])])
+            else:
+                cuts = [[(span["bank"], span["tokens"]) for span in spans]]
+
             cache = self.prime(case["prime_open"])
+            muted = None
             if state_run:
                 before, siblings_before = self.states(cache, slot)
-                for span in spans:
-                    cache = self.step(span["bank"], span["tokens"], cache).cache
-                after, siblings_after = self.states(cache, slot)
-                destination[key] = {"state": {
-                    "before": before, "after": after,
-                    "siblings_before": siblings_before, "siblings_after": siblings_after,
-                }}
-            else:
-                muted = None
-                for span in spans:
-                    for token in span["tokens"]:
-                        cache, influence = self.measure_token(span["bank"], token, cache, slot)
-                        effect = influence.abs()
-                        muted = effect if muted is None else torch.maximum(effect, muted)
-                destination[key] = {
-                    "muted_logits": muted.cpu().tolist(),
-                    "read_effect": self.read_effect(case, slot, case["read"], cache),
-                }
+            for index, cut in enumerate(cuts):
+                for bank, tokens in cut:
+                    if state_run:
+                        cache = self.step(bank, tokens, cache).cache
+                    else:
+                        for token in tokens:
+                            cache, influence = self.measure_token(bank, token, cache, slot)
+                            effect = influence.abs()
+                            muted = effect if muted is None else torch.maximum(effect, muted)
+                if state_run:
+                    after, siblings_after = self.states(cache, slot)
+                    arm = {"state": {
+                        "before": before, "after": after,
+                        "siblings_before": siblings_before, "siblings_after": siblings_after,
+                    }}
+                else:
+                    # Reading the first cut consumes tokens. Preserve the continuing trial's cache.
+                    read_cache = deepcopy(cache) if index + 1 < len(cuts) else cache
+                    arm = {
+                        "muted_logits": muted.cpu().tolist(),
+                        "read_effect": self.read_effect(case, slot, case["read"], read_cache),
+                    }
+                if destination is result and index == 0:
+                    result["first_tokens"][key] = arm
+            destination[key] = arm
         return result
 
     def timeline(self, cursors, case, slot, state_run):
@@ -291,8 +311,9 @@ def run(checkpoint, manifest_path, request_path, timing_path, output):
                             earlier = json.loads(path.read_bytes())
                             for kind in ("operator", "tool"):
                                 row[kind].update(earlier[kind])
-                            for mode, arm in row["terminals"].items():
-                                arm.update(earlier["terminals"][mode])
+                            for group in ("terminals", "first_tokens"):
+                                for key, arm in row[group].items():
+                                    arm.update(earlier[group][key])
                         path.write_text(json.dumps(row, allow_nan=False, separators=(",", ":")))
                         offset += 1
                     del runner

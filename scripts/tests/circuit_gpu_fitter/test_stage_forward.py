@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import subprocess
 import sys
 import tempfile
@@ -26,6 +27,91 @@ def history(name, banks):
 
 def receiver(name, layer, hook, indices):
     return {"tensor": name, "layer": layer, "hook": hook, "history_indices": indices}
+
+
+class ShutterAnchorTests(unittest.TestCase):
+    def test_first_and_last_tokens_share_a_prime_and_reads_preserve_the_continuation(self):
+        from contextlib import nullcontext
+        from mech_interp.circuit_gpu_fitter.stage_forward import shutter
+
+        class Cache:
+            def __init__(self, dtype):
+                self.cells = torch.tensor([[[[0.]], [[9.]]]], dtype=dtype)
+
+            def get_recurrent_state(self, layer):
+                assert layer == 0
+                return self.cells
+
+        class Model:
+            device = torch.device("cpu")
+            config = SimpleNamespace(linear_value_head_dim=1)
+
+            def __init__(self, dtype):
+                self.proj = SimpleNamespace(weight=torch.tensor([[1., 1.], [-2., 1.]], dtype=dtype))
+                self.layers = [SimpleNamespace(linear_attn=SimpleNamespace(out_proj=self.proj))]
+                self.calls = []
+
+            def get_input_embeddings(self):
+                return self.proj
+
+            get_output_embeddings = get_input_embeddings
+
+            def eval(self):
+                return self
+
+            def switch(self, bank):
+                self.bank = bank
+
+            def __call__(self, input_ids, cache, **kwargs):
+                cache = cache or Cache(self.proj.weight.dtype)
+                token = input_ids.item()
+                active = bool(self.proj.weight[0, 0])
+                self.calls.append((self.bank, token, active))
+                direction = -1 if self.bank in ("Prefill:User", "ModePayload:Result") else 1
+                cache.cells[0, 0, 0, 0] += direction * token
+                if self.bank == "Prefill:User":
+                    cache.cells[0, 1, 0, 0] += 1 if token == 14 else -1
+                logits = self.proj.weight @ cache.cells.flatten()
+                return SimpleNamespace(cache=cache, logits=logits.reshape(1, 1, 2))
+
+        def span(bank, *tokens):
+            return {"bank": bank, "tokens": tokens}
+
+        host = {"slots": [{"slot": "r", "layer": 0, "value_head": 0, "address": 0}],
+                "protected_siblings": [{"id": "s", "layer": 0, "value_head": 1, "address": 0}]}
+        case = {"slot": "r", "bank": "OrientTrunk", "prime_open": [span("Base", 10)],
+                "prime_clear": [span("Base", 0)], "latch": [1], "clear": [2], "read": [3, 4]}
+        trial = {"case": 0, "operator": [span("Prefill:User", 14, 2)], "tool": [span("Prefill:ToolObs", 6)],
+                 "terminals": {"Result": [span("OrientTrunk", 2), span("ModePayload:Result", 30), span("Base", 15)]}}
+        float_model, bf16_model = Model(torch.float32), Model(torch.bfloat16)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, obj in {"config": {"portia_recurrent_host": host}, "manifest": {}, "request": {"cases": [case]},
+                              "timing": {"timing": [], "turn_anchors": [trial]}}.items():
+                (root / f"{name}.json").write_text(json.dumps(obj))
+            with mock.patch.object(shutter.Qwen3_5ForCausalLM, "from_pretrained",
+                                   side_effect=[(float_model, {}), (bf16_model, {})]), \
+                    mock.patch.object(shutter, "checked_stage_mount",
+                                      side_effect=lambda model, manifest: nullcontext((model.switch, None))):
+                shutter.run(root, root / "manifest.json", root / "request.json", root / "timing.json", root / "raw")
+            _, raw = map(json.loads, (root / "raw").read_text().splitlines())
+
+        self.assertEqual(set(raw), {"case", "first_tokens", "operator", "tool", "terminals"})
+        self.assertEqual(set(raw["first_tokens"]), {"operator", "tool"})
+        # The terminal traverses 10 -> 12 -> -18 -> -3. Only per-token ablation sees the interior maximum.
+        for arm, value, peak, sibling in (
+                (raw["first_tokens"]["operator"], -4., 4., 10.), (raw["operator"], -6., 6., 9.),
+                (raw["tool"], 16., 16., 9.), (raw["terminals"]["Result"], -3., 18., 9.)):
+            self.assertEqual(arm, {"state": {"before": [10.], "after": [value], "siblings_before": [[9.]],
+                                              "siblings_after": [[sibling]]},
+                                   "muted_logits": [peak, 2 * peak], "read_effect": [value + 7, -2 * (value + 7)]})
+        self.assertEqual(raw["first_tokens"]["tool"], raw["tool"])
+        self.assertEqual(float_model.calls.count(("Prefill:ToolObs", 6, True)), 1)
+        self.assertEqual(bf16_model.calls.count(("Prefill:ToolObs", 6, True)), 1)
+        self.assertEqual(bf16_model.calls.count(("Prefill:ToolObs", 6, False)), 1)
+        # Two case read controls, two operator cuts, one tool cut and one terminal cut.
+        self.assertEqual(bf16_model.calls.count(("OrientTrunk", 4, True)), 6)
+        self.assertEqual(bf16_model.calls.count(("OrientTrunk", 4, False)), 6)
 
 
 class StageForwardTests(unittest.TestCase):

@@ -228,6 +228,13 @@ pub struct ShutterPhaseProof {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TurnAnchorProof {
+    pub first_token: TurnAnchorBounds,
+    pub endpoint: TurnAnchorBounds,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TurnAnchorBounds {
     pub signed_state_floor: ShutterMetric,
     pub signed_read_floor: ShutterMetric,
     pub retained_state_drift: ShutterMetric,
@@ -285,13 +292,17 @@ impl VerifiedShutterReplay {
             .map(|slot| slot.slot)
             .collect::<BTreeSet<_>>();
         if self.turn_anchors.keys().copied().collect::<BTreeSet<_>>() != anchored
-            || self.turn_anchors.values().any(|v| {
-                v.signed_state_floor.get() < 1.
-                    || v.signed_read_floor.get() < 0.25
-                    || v.retained_state_drift.get() > 1e-6
-                    || v.sibling_max_abs.get() > 1e-6
-                    || v.muted_logits_max_abs.get() > 1e-3
-            })
+            || self
+                .turn_anchors
+                .values()
+                .flat_map(|proof| [&proof.first_token, &proof.endpoint])
+                .any(|v| {
+                    v.signed_state_floor.get() < 1.
+                        || v.signed_read_floor.get() < 0.25
+                        || v.retained_state_drift.get() > 1e-6
+                        || v.sibling_max_abs.get() > 1e-6
+                        || v.muted_logits_max_abs.get() > 1e-3
+                })
         {
             return Err(invalid(
                 "turn anchor fails physical transition or continuation controls",

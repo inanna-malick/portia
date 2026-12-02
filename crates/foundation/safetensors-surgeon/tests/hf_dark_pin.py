@@ -136,8 +136,11 @@ def prepare_pin(
     names += [f"ordinary_{i}" for i in range(len(names), config.vocab_size)]
     if shutter:
         names[15:21] = ["<|im_start|>", "user", "<think>", "carry", "scratch", "</sql>"]
-    if shutter:
         names[54:64] = ["\n", "<tool_response>", "</tool_response>", "<|im_end|>", "status", "</to_user>", "unavailable", "RETURN empty", "Summary: ", "</result>"]
+        # A sampled Result label straddles its route prefill; Abstain can emit
+        # either the fused closing tag or two distinct tokens with identical bytes.
+        names[64:73] = ["assistant", "</think>", "[MODE:", " ABSTAIN]", " RESULT]\n",
+                        "<to_user>", "<result>", "</to_", "user>"]
     tok = Tokenizer(models.BPE({s: i for i, s in enumerate(names)}, []))
     if shutter:
         from tokenizers import AddedToken, decoders
@@ -145,7 +148,7 @@ def prepare_pin(
         tok.add_special_tokens([AddedToken(s, normalized=False, special=True) for s in
                                 ("<|im_start|>", "<|im_end|>")])
         tok.add_tokens([AddedToken(s, normalized=False) for s in
-                        ("user", "\n", "<tool_response>", "</tool_response>", "status", "</to_user>", "unavailable", "RETURN empty", "Summary: ", "</result>")])
+                        ["user", "<think>", *names[54:57], *names[58:73]]])
     tok.save(str(base / "tokenizer.json"))
     directions = [
         (embed[a].float() - embed[b].float()).tolist() for a, b in [(10, 11), (12, 13)]
