@@ -1842,7 +1842,7 @@ fn wide_post_from_masks_the_unjoined_qualifier_at_its_discriminating_token() {
                     };
                     let trie = tokenizer.tok_env().tok_trie();
                     let end: usize = tokens[..=step_index].iter().map(|id| trie.token(*id).len()).sum();
-                    assert!(end > before.trim_end().len() && end <= bad.len(), "masked an earlier valid prefix of {bad} at {end}");
+                    assert!(end > before.len() && end <= bad.len(), "masked an earlier valid prefix of {bad} at {end}");
                     eprintln!("{tier:?} {bad} blocked token {token_id} at byte {end}");
                 }
                 let good = if before.ends_with("HAVING ") || before.ends_with("ON ") || before.ends_with("WHERE ") {

@@ -106,29 +106,18 @@ impl Chain<'_> {
         relations: &[CompiledReadRelationSpec],
         prefix: Prefix<'_>,
     ) {
-        self.emit_continuation(out, name, relations, prefix, None);
-    }
-
-    /// Native arguments are inherited only. Consume the final clauses inside
-    /// the source continuation, while the names accumulated by FROM still live.
-    pub(in super::super) fn emit_continuation(
-        &self,
-        out: &mut String,
-        name: &str,
-        relations: &[CompiledReadRelationSpec],
-        prefix: Prefix<'_>,
-        ending: Option<&str>,
-    ) {
         self.emit_scoped(
             out,
             name,
             relations,
             prefix,
-            ending,
+            None,
             ScopedDeclarations::default(),
         );
     }
 
+    /// Native arguments are inherited only. Consume the final clauses inside
+    /// the source continuation, while the names accumulated by FROM still live.
     pub(in super::super) fn emit_scoped(
         &self,
         out: &mut String,
@@ -246,6 +235,7 @@ impl Chain<'_> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_hop(
         &self,
         out: &mut String,
@@ -435,6 +425,20 @@ impl CatalogHops<'_> {
         closed: Option<(&str, bool)>,
         ending: Option<&str>,
     ) -> Vec<String> {
+        self.emit_scoped(out, name, relations, aliases, closed, ending, ScopedDeclarations::default())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in super::super) fn emit_scoped(
+        &self,
+        out: &mut String,
+        name: &str,
+        relations: &[CompiledReadRelationSpec],
+        aliases: bool,
+        closed: Option<(&str, bool)>,
+        ending: Option<&str>,
+        declarations: ScopedDeclarations<'_>,
+    ) -> Vec<String> {
         let require_unread = relations.iter().any(|r| r.allowed_single)
             && relations.iter().any(|r| !r.allowed_single);
         let read = relations.iter().filter(|r| !r.allowed_single).count();
@@ -482,7 +486,7 @@ impl CatalogHops<'_> {
                     leading,
                     constraint: lead,
                 };
-                chain.emit_continuation(out, &rule, relations, prefix, ending);
+                chain.emit_scoped(out, &rule, relations, prefix, ending, declarations);
                 names.push(rule);
             };
             let max = match pos {
