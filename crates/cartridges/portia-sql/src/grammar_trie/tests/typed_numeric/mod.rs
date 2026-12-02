@@ -1184,7 +1184,7 @@ fn wide_post_from_physical_aliases_retain_the_column_type_partition() {
         TableSchema::new("events", vec![col_nn("id", "INTEGER"), col_nn("active", "BOOLEAN")]),
         TableSchema::new("orders", vec![col_nn("id", "INTEGER"), col_nn("cost", "INTEGER")]),
     ];
-    schemas.extend((0..4).map(|i| TableSchema::new(format!("room{i}"), vec![col_nn("code", "TEXT")])));
+    schemas.extend((0..5).map(|i| TableSchema::new(format!("room{i}"), vec![col_nn("code", "TEXT")])));
     let dialect = SqlDialectKind::Postgres;
     let verifier = build_sql_verifier(specialize_portable_lark_for_schemas_with_tier(
         &schemas, "start: select_stmt \";\"", Mode::Read, dialect, &[], None, ReadGrammarTier::AnalyticalWithCteAndAliases,

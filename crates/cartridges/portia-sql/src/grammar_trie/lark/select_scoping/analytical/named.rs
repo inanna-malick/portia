@@ -85,7 +85,7 @@ pub(super) fn emit(
 /// name introduced by AS. The source's original name disappears when aliased.
 pub(super) fn emit_wide(out: &mut String, relations: &[CompiledReadRelationSpec], schemas: &[&super::TableSchema],
     dialect: super::SqlDialectKind, partition: &super::super::SelectExprColumnPartition,
-    unique: Option<&std::collections::BTreeSet<&str>>) {
+    unique: Option<&std::collections::BTreeSet<&str>>, has_catalog_columns: bool) {
     let mut qualified = vec![r#"( OPEN_QUALIFIER_IDENT "." ) %if le(_, 0xffffffffffffffff)"#.to_owned()];
     for (i, rel) in relations.iter().enumerate() {
         let table = &rel.tbl_term_name;
@@ -94,7 +94,7 @@ pub(super) fn emit_wide(out: &mut String, relations: &[CompiledReadRelationSpec]
     }
     let _ = writeln!(out, "aw_leaf_dot::_: {}", qualified.join(" | "));
     out.push_str("AW_OPEN_IMPLICIT: IMPLICIT_ALIAS & ( /[ \\n]/ OPEN_QUALIFIER_IDENT )\naw_alias: K_AS OPEN_QUALIFIER_IDENT | AW_OPEN_IMPLICIT\naw_aliased: table_name aw_alias\naw_derived_query: \"(\" ( anal_plain_stmt | anal_compound ) \")\"\naw_derived: aw_derived_query aw_alias?\naw_cte: ANAL_OPEN_CTE aw_alias?\n");
-    emit_post_expressions(out, relations, schemas, dialect, partition, unique);
+    emit_post_expressions(out, relations, schemas, dialect, partition, unique, has_catalog_columns);
     // Each projection class returns to the clause tail inside its actual FROM
     // frame. Inner alias/derived scopes inherit the outer names for correlation.
     use super::joins::{Chain, Prefix, RequiredAlias, ScopedDeclarations, Sources};
@@ -114,6 +114,9 @@ pub(super) fn emit_wide(out: &mut String, relations: &[CompiledReadRelationSpec]
         ("ctesingle", true, Some("aw_aliased | aw_cte"), Some("table_name | ANAL_OPEN_CTE"), None, None, 0, 0, RequiredAlias::None, false, &["where_only", "w"][..]),
         ("inner", true, Some("aw_aliased | aw_derived"), Some("table_name | aw_derived_query"), Some("aw_aliased | aw_derived"), Some("table_name | aw_derived_query"), super::MAX_JOIN_HOPS, 0, RequiredAlias::Second, true, &["s", "a", "g", "where_only"][..]),
     ] {
+        if key == "inner" && !has_catalog_columns {
+            continue;
+        }
         let (ending, constraint) = match key {
             "joined" => ("ar", "wide_anal_repeat_on"),
             "distinct" => ("at", "wide_anal_join_on"),
@@ -132,7 +135,12 @@ pub(super) fn emit_wide(out: &mut String, relations: &[CompiledReadRelationSpec]
             if packed {
                 emit_compact_entry(out, &entry, key, end, max);
             } else {
-                chain.emit_scoped(out, &entry, relations, prefix, Some(&format!("{ending}_{end}")), decl);
+                let source = if inherit { format!("{entry}_source") } else { entry.clone() };
+                chain.emit_scoped(out, &source, relations, prefix, Some(&format!("{ending}_{end}")), decl);
+                if inherit {
+                    let shadow = super::super::nested::outer_shadow_entries(out, &entry, &source, relations.len(), max);
+                    let _ = writeln!(out, "{entry}::_: {shadow}::_ %if le(_, 0xffffffffffffffff)");
+                }
             }
         }
     }
@@ -169,7 +177,9 @@ pub(super) fn emit_wide(out: &mut String, relations: &[CompiledReadRelationSpec]
         body.push(format!("ANAL_UNSEEN_NAME {after_alias}"));
         let _ = writeln!(out, "aw_alias_wild: {}\naw_body_wild: {}", base.join(" | "), body.join(" | "));
     }
-    out.push_str("wide_anal_alias_inner_scalar::_: anal_inner_head ( anal_inner_value col_alias_opt K_FROM aw_inner_s::_ | anal_inner_agg col_alias_opt K_FROM aw_inner_a::_ | anal_inner_group_agg col_alias_opt K_FROM aw_inner_g::_ ) %if le(_, 0xffffffffffffffff)\nwide_anal_alias_inner_exists::_: anal_inner_head anal_inner_item ( \",\" anal_inner_item ){0,5} K_FROM aw_inner_where_only::_ %if le(_, 0xffffffffffffffff)\n");
+    if has_catalog_columns {
+        out.push_str("wide_anal_alias_inner_scalar::_: anal_inner_head ( anal_inner_value col_alias_opt K_FROM aw_inner_s::_ | anal_inner_agg col_alias_opt K_FROM aw_inner_a::_ | anal_inner_group_agg col_alias_opt K_FROM aw_inner_g::_ ) %if le(_, 0xffffffffffffffff)\nwide_anal_alias_inner_exists::_: anal_inner_head anal_inner_item ( \",\" anal_inner_item ){0,5} K_FROM aw_inner_where_only::_ %if le(_, 0xffffffffffffffff)\n");
+    }
 }
 
 // Up to 53 visible names fit beside a three-bit remaining-hop count, a
@@ -225,7 +235,7 @@ pub(super) fn protect_frame_updates(out: &mut String, grammar: &str) {
 /// Keep that distinction at the column leaves of a shared expression family.
 fn emit_post_expressions(out: &mut String, relations: &[CompiledReadRelationSpec], schemas: &[&super::TableSchema],
     dialect: super::SqlDialectKind, partition: &super::super::SelectExprColumnPartition,
-    unique: Option<&std::collections::BTreeSet<&str>>) {
+    unique: Option<&std::collections::BTreeSet<&str>>, has_catalog_columns: bool) {
     use super::super::{PhysicalScope, SelectExprColumnPartition, SubqueryBudget};
     use super::super::super::numeric_exprs::{column_homonym_key, partition_columns_by_homonym};
     let types = match partition {
@@ -312,8 +322,10 @@ fn emit_post_expressions(out: &mut String, relations: &[CompiledReadRelationSpec
         super::emit_full_scoped_select_exprs(&mut template, &format!("{prefix}_"), &format!("{prefix}_sc_"), &typing, r#"aw_leaf_dot "*""#, true);
         let group_key = format!("{prefix}_group_key");
         let order_key = format!("{prefix}_order_key");
-        let _ = writeln!(template, "{group_key}: {prefix}_sc_proj_expr | AJ_OUTPUT_NAME\n{order_key}: {prefix}_ordering_term | AJ_OUTPUT_NAME SORT_DIR?");
-        let _ = writeln!(template, "{prefix}_on: K_ON {prefix}_sc_expr | anal_using\n{prefix}_where: K_WHERE {prefix}_sc_expr\n{prefix}_group: K_GROUP K_BY {group_key} ( \",\" {group_key} )* ( K_HAVING {prefix}_expr )?\n{prefix}_order: K_ORDER K_BY {order_key} ( \",\" {order_key} )*");
+        let output_name = if has_catalog_columns { "AJ_OUTPUT_NAME" } else { "any_name" };
+        let using = if has_catalog_columns { " | anal_using" } else { "" };
+        let _ = writeln!(template, "{group_key}: {prefix}_sc_proj_expr | {output_name}\n{order_key}: {prefix}_ordering_term | {output_name} SORT_DIR?");
+        let _ = writeln!(template, "{prefix}_on: K_ON {prefix}_sc_expr{using}\n{prefix}_where: K_WHERE {prefix}_sc_expr\n{prefix}_group: K_GROUP K_BY {group_key} ( \",\" {group_key} )* ( K_HAVING {prefix}_expr )?\n{prefix}_order: K_ORDER K_BY {order_key} ( \",\" {order_key} )*");
         for (name, tail) in [("s", "where? group? order?"), ("a", "where? ( group | K_HAVING agg_having_expr )? order?"),
             ("g", "where? group order?"), ("w", "( where group? | group ) order?"), ("so", "where? group? order"), ("ao", "where? ( group | K_HAVING agg_having_expr )? order"), ("end", "order?")] {
             let body = tail.split(' ').map(|w| if w.as_bytes()[0].is_ascii_lowercase() { format!("{prefix}_{w}") } else { w.to_owned() }).collect::<Vec<_>>().join(" ");
@@ -390,10 +402,12 @@ fn emit_compact_hops(out: &mut String, relations: &[CompiledReadRelationSpec]) {
         ("derived", "aw_derived aw_after_alias::_ | aw_derived_query aw_declare::_"),
         ("physical", "aw_first_bare::_ | aw_first_alias::_"),
         ("body", "aw_first_physical::_ | aw_first_cte::_"),
-        ("inner", "aw_first_physical::_ | aw_first_derived::_"),
+        ("inner_source", "aw_first_physical::_ | aw_first_derived::_"),
     ] {
         let _ = writeln!(out, "aw_first_{name}::_: ( {body} ) %if {all}");
     }
+    let shadow = super::super::nested::outer_shadow_entries(out, "aw_inner", "aw_first_inner_source", relations.len(), super::MAX_JOIN_HOPS);
+    let _ = writeln!(out, "aw_first_inner::_: {shadow}::_ %if {all}");
     let distinct = format!("and(eq([{SOURCE_BIT}:{NEED_ALIAS}], 0), and(bit_set({NEED_JOIN}), lt([{END_BIT}:{SOURCE_BIT}], 3)))");
     let ordinary = if actual.is_empty() {
         let _ = writeln!(out, "aw_first_distinct::_: aw_first_physical::_ %if {all}");
