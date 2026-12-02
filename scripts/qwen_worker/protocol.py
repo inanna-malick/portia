@@ -193,6 +193,7 @@ def handle_worker_request(engine: LiveQwen35Engine, req: dict[str, Any]) -> dict
             temperature=sampling.get("temperature"),
             top_p=sampling.get("top_p"),
             min_p=sampling.get("min_p"),
+            seed=sampling.get("seed"),
             capture_layers=layers,
             capture_residual=cap_res,
         )

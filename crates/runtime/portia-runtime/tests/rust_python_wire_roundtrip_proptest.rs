@@ -808,6 +808,7 @@ class ThinkingSampler(StrictBase):
     temperature: StrictFloat = Field(ge=0, allow_inf_nan=False)
     top_p: StrictFloat = Field(gt=0, le=1)
     min_p: StrictFloat = Field(ge=0, le=1)
+    seed: StrictInt | None = Field(default=None, ge=0, le=2**64 - 1)
 
 class ReqSampleToken(StrictBase):
     thinking_sampling: ThinkingSampler | None = None
@@ -827,7 +828,7 @@ class ReqSampleToken(StrictBase):
             "phase": str(self.phase),
         }
         if self.thinking_sampling is not None:
-            out["thinking_sampling"] = self.thinking_sampling.model_dump()
+            out["thinking_sampling"] = self.thinking_sampling.model_dump(exclude_none=True)
         if self.kv_slot is not None:
             out["kv_slot"] = banks._normalize_kv_slot_id(self.kv_slot)
         if self.allowed_token_ids is not None:
@@ -3012,10 +3013,13 @@ fn arb_worker_request() -> BoxedStrategy<WorkerRequest> {
         arb_relay_phase(),
         prop::option::of(proptest::collection::vec(0u32..199_998, 1..=4)),
         prop::option::of(arb_runtime_grammar_spec()),
+        prop::option::of(any::<u64>()),
     )
-        .prop_map(|(bank, pen, phase, allowed_token_ids, grammar_spec)| {
+        .prop_map(|(bank, pen, phase, allowed_token_ids, grammar_spec, seed)| {
+            let sampler = portia_runtime::ThinkingSampling::GREEDY;
             WorkerRequest::SampleToken {
-                thinking_sampling: (phase == RelayPhase::ThinkingBody).then_some(portia_runtime::ThinkingSampling::GREEDY),
+                thinking_sampling: (phase == RelayPhase::ThinkingBody)
+                    .then_some(seed.map_or(sampler, |s| sampler.with_seed(s))),
                 bank,
                 pen,
                 phase,

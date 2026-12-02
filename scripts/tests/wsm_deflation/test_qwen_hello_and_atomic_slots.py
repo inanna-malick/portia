@@ -159,7 +159,7 @@ class TestQwenHelloAndAtomicSlots(unittest.TestCase):
         for i, replies in enumerate(zip(*shared, strict=True)):
             self.assertEqual(list(replies), [run[i] for run in serial])
 
-        args = {"bank": "ModePayload:Read", "phase": "PlanBody", "temperature": 1,
+        args = {"bank": "ModePayload:Read", "phase": "PlanBody", "temperature": 1, "seed": 612,
                 "allowed_token_ids": list(range(24, 40))}
         def draw(slot):
             reply = handle_worker_request(engine, {"op": "sample_token", "kv_slot": slot, **args})
@@ -188,6 +188,18 @@ class TestQwenHelloAndAtomicSlots(unittest.TestCase):
             handle_worker_request(engine, {"op": "prefill", "kv_slot": slot, "bank": "Base",
                                            "token_batches": [[t] for t in prefix]})
             self.assertEqual([draw(slot) for _ in expected], expected)
+
+        args["seed"] += 1
+        handle_worker_request(engine, {"op": "prefill", "kv_slot": "fork", "bank": "Base",
+                                       "reset_kv": True, "token_batches": [prefix]})
+        self.assertNotEqual([draw("fork") for _ in expected], expected)
+        del args["seed"]
+        state = torch.get_rng_state()
+        try:
+            draw("fork")
+            self.assertFalse(torch.equal(state, torch.get_rng_state()))
+        finally:
+            torch.set_rng_state(state)
 
     def test_shard_hash_parity_and_framed_tokenizer_sha256(self) -> None:
         with tempfile.TemporaryDirectory() as td:

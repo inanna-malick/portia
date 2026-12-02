@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from functools import cached_property
+import hashlib
 
 from worker_common.sampling import QwenSamplingVocabulary
 
@@ -374,10 +375,13 @@ class _TokenGeneration:
         temperature: float | None = None,
         top_p: float | None = None,
         min_p: float | None = None,
+        seed: int | None = None,
         capture_layers: list[int] | None = None,
         capture_residual: bool = False,
     ) -> tuple[int, str]:
         del _pen
+        if seed is not None and (type(seed) is not int or not 0 <= seed < 2**64):
+            raise ValueError("sample_token seed must be an unsigned 64-bit integer")
         _, active_id = self._ensure_kv_slot_table()
         slot = self._current_slot()
         self._assert_slot_not_poisoned(slot, active_id)
@@ -431,11 +435,11 @@ class _TokenGeneration:
                 masked[t] = logits[t]
             logits = masked
 
-        # A replayed or cloned cursor draws the same token independent of other sessions' draws.
+        # An explicitly seeded replicate follows its physical cursor through cloning and replay.
         generator = None
-        if temperature is not None and float(temperature) > 0.0:
-            seed = int.from_bytes(slot.prefix_digest()[:8], "little")
-            generator = self.torch.Generator(device=logits.device).manual_seed(seed)
+        if seed is not None and temperature is not None and float(temperature) > 0.0:
+            digest = hashlib.sha256(seed.to_bytes(8, "little") + slot.prefix_digest()).digest()
+            generator = self.torch.Generator(device=logits.device).manual_seed(int.from_bytes(digest[:8], "little"))
         next_tid = _pkg.sample_next_token(
             self._sampling_vocabulary.mask_logits(logits, phase, constrained=matcher is not None or allowed_token_ids is not None),
             empty_error="no finite legal token after Qwen vocabulary constraints",
