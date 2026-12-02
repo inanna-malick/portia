@@ -1918,7 +1918,7 @@ fn wide_post_from_requires_the_disclosed_table_even_when_its_fields_are_unknown(
             let verdict = verifier.verify_string_greedy(&sql).unwrap();
             assert_eq!(verdict.is_accepted(), valid, "{tier:?} {sql}: {verdict:?}");
             if tier == ReadGrammarTier::AnalyticalWithCteAndAliases {
-                let cte = format!("WITH rows(v) AS (SELECT r0.unknown FROM r0 JOIN r1 ON {operand}=r1.unknown) SELECT v FROM rows;");
+                let cte = format!("WITH sample_rows(v) AS (SELECT r0.unknown FROM r0 JOIN r1 ON {operand}=r1.unknown) SELECT v FROM sample_rows;");
                 let verdict = verifier.verify_string_greedy(&cte).unwrap();
                 assert_eq!(verdict.is_accepted(), valid, "{tier:?} {cte}: {verdict:?}");
             }
