@@ -50,6 +50,13 @@ fn legal_fork(
     {
         return Ok(None);
     }
+    let byte_offset = trie.decode(&observed[..position]).len();
+    let sampled_piece = trie.decode(&[bad]);
+    // A noncanonical split can diverge in token ID while still permitting the
+    // exact warranted action. That original LCP has no justified negative.
+    if reference.as_bytes()[byte_offset..].starts_with(&sampled_piece) {
+        return Ok(None);
+    }
     let verifier = GrammarVerifier::with_limits(
         tokenizer.clone(),
         GrammarUnderTest::Lark(source.to_owned()),
@@ -85,7 +92,7 @@ fn legal_fork(
     }
     Ok(witness.map(|(mask_sha256, allowed)| Fork {
         position,
-        byte_offset: trie.decode(&observed[..position]).len(),
+        byte_offset,
         pair: PayloadTokenPair {
             preferred: TokenId::new(good),
             sampled: TokenId::new(bad),
@@ -405,6 +412,17 @@ impl PayloadRows {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_different_token_partition_still_admitting_the_reference_receives_no_negative() -> Result<()> {
+        let tok = TokenizerHarness::synthetic_byte_bpe(&[b"SELECT ".to_vec()], b"eos")?;
+        let model_ids: Vec<u32> = b"SELECT x;".iter().copied().map(u32::from).collect();
+        let grammar = r#"start: "SELECT " ("x" | "y") ";""#;
+        assert!(legal_fork(&tok, grammar, &model_ids, "SELECT y;")?.is_none());
+        let greedy = tok.tokenize_str("SELECT x;");
+        assert_eq!(legal_fork(&tok, grammar, &greedy, "SELECT y;")?.unwrap().position, 1);
+        Ok(())
+    }
+
     #[test]
     fn exact_lcp_checks_both_ids_on_the_mounted_mask_including_straddled_bpes() -> Result<()> {
         let tok = TokenizerHarness::synthetic_byte_bpe(

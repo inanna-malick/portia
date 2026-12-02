@@ -138,7 +138,7 @@ pub(crate) fn payload_readouts(
     pivot_history_indices: &[usize],
 ) -> Result<Vec<PayloadMarginReadout>, V2CompilerError> {
     let physical = &evidence.physical_histories;
-    let Some(by_tape) = wire.wire.leaf_name.as_ref().and_then(|key| physical.payload_readouts.get(key))
+    let Some(by_tape) = evidence.payload_pairs_for_wire(wire).map_err(|e| bad(e.to_string()))?
     else { return Ok(Vec::new()) };
     let source = physical.acquisition.as_ref().ok_or_else(|| bad("payload margins require the authenticated original worker mount"))?;
     let acquisition_sha256 = source.identity_sha256();
@@ -200,8 +200,7 @@ pub(super) fn requests(
     for id in &stage.receiver_groups {
         for &leaf in &allocation.coalesced_groups[*id].member_wire_indices {
             let wire = &allocation.allocated_wires[leaf];
-            if wire.wire.leaf_name.as_ref()
-                .is_some_and(|key| evidence.physical_histories.payload_readouts.contains_key(key))
+            if evidence.payload_pairs_for_wire(wire).map_err(|e| bad(e.to_string()))?.is_some()
             {
                 let i = pivot_receiver(&keys, allocation, leaf)?;
                 let pivot = &inputs[i].history_indices;

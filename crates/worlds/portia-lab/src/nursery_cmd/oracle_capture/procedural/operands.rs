@@ -304,6 +304,8 @@ pub(in crate::nursery_cmd::oracle_capture) fn bind(
     let authored = plan.native_measurement_duties();
     let raw = std::mem::take(&mut evidence.stages);
     let histories = std::mem::take(&mut evidence.physical_histories.rows);
+    let mut payload = std::mem::take(&mut evidence.physical_histories.payload_readouts);
+    let mut bound_payload = BTreeSet::new();
     for leaf in &authored {
         let source = match &leaf.duty {
             Some(SqlMeasurementDuty::Decision { rule }) => rule.as_str(),
@@ -337,7 +339,13 @@ pub(in crate::nursery_cmd::oracle_capture) fn bind(
             .physical_histories
             .rows
             .insert(leaf.scoped.clone(), origins);
+        ensure!(!bound_payload.contains(source), "{source}: ambiguous payload correction receiver");
+        if let Some(pairs) = payload.remove(source) {
+            bound_payload.insert(source.to_owned());
+            evidence.physical_histories.payload_readouts.insert(leaf.scoped.clone(), pairs);
+        }
     }
+    ensure!(payload.is_empty(), "payload correction has no allocated SQL receiver");
     // Transformer directions from the observed continuation compete only on genuinely
     // inhabited physical stages. The stage planner will read these prefixes at the winning site.
     for (leaf,ids) in &evidence.physical_histories.native_cursors {

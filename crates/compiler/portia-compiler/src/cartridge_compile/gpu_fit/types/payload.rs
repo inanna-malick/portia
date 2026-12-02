@@ -1,6 +1,7 @@
 //! Pair a semantic correction with the actual sampled token at its installed receiver.
 use super::{EvidenceFold, EvidenceRole, FitEvidence};
 use crate::cartridge_compile::CompilerWeightGeometrySpec;
+use crate::ir::regalloc::AllocatedWireLeaf;
 use anyhow::{ensure, Context, Result};
 use portia_core::{CartridgeBank, Mode, TokenId};
 use serde::{Deserialize, Serialize};
@@ -94,14 +95,25 @@ pub struct PayloadForkSource {
 }
 
 impl FitEvidence {
-    pub(crate) fn payload_guard_omission(&self, name: &str, rows: &super::FitSelectors) -> Option<crate::wire::fitting::FitOmission> {
+    /// Resolve historical compact registrations through the same unique SQL stage as their tapes.
+    pub(crate) fn payload_pairs_for_wire(&self, wire: &AllocatedWireLeaf) -> Result<Option<&BTreeMap<usize, BTreeSet<PayloadTokenPair>>>> {
+        let registered = &self.physical_histories.payload_readouts;
+        let scoped = registered.get(&wire.label);
+        let Some(local) = wire.wire.leaf_name.as_deref().filter(|&name| name != wire.label) else { return Ok(scoped) };
+        let Some(compact) = registered.get(local) else { return Ok(scoped) };
+        ensure!(scoped.is_none(), "{}: duplicate compact and scoped payload comparisons", wire.label);
+        let (stage, _) = self.sql_stage(local)?.context("compact payload comparisons lack a registered SQL stage")?;
+        Ok((stage == local || stage == wire.label).then_some(compact))
+    }
+
+    pub(crate) fn payload_guard_omission(&self, wire: &AllocatedWireLeaf, rows: &super::FitSelectors) -> Result<Option<crate::wire::fitting::FitOmission>> {
         use crate::wire::fitting::FitOmission;
-        PayloadCorrectionDuty::from_leaf_name(name)?;
-        if !self.physical_histories.payload_readouts.contains_key(name) { Some(FitOmission::MissingMeasurements) }
+        if wire.wire.leaf_name.as_deref().and_then(PayloadCorrectionDuty::from_leaf_name).is_none() { return Ok(None); }
+        Ok(if self.payload_pairs_for_wire(wire)?.is_none() { Some(FitOmission::MissingMeasurements) }
         else if self.physical_histories.acquisition.is_none() { Some(FitOmission::UpstreamUnavailable) }
         else if rows.guard_positive.is_empty() { Some(FitOmission::NoGuardPositive) }
         else if rows.guard_negative.is_empty() { Some(FitOmission::NoGuardNegative) }
-        else { None }
+        else { None })
     }
 
     pub(crate) fn validate_payload_readouts(&self) -> Result<()> {
@@ -113,10 +125,12 @@ impl FitEvidence {
                 "original acquisition substrate differs from the capture geometry");
         }
         let mut claimed = BTreeSet::new();
+        let mut receivers = BTreeSet::new();
         for (key, readouts) in &physical.payload_readouts {
-            let duty = PayloadCorrectionDuty::from_leaf_name(key).context("unknown payload correction receiver")?;
-            let rows = self.stages.get(key).context("payload readout has no registered rows")?;
-            let origins = physical.rows.get(key).context("payload readout has no physical tape assignments")?;
+            let (stage, rows) = self.sql_stage(key)?.with_context(|| format!("{key}: payload readout has no registered rows"))?;
+            let duty = PayloadCorrectionDuty::from_leaf_name(stage.rsplit('/').next().unwrap_or(stage)).context("unknown payload correction receiver")?;
+            ensure!(receivers.insert(stage), "{stage}: multiple payload registrations for one receiver");
+            let origins = physical.rows.get(stage).with_context(|| format!("{stage}: payload readout has no physical tape assignments"))?;
             ensure!(!readouts.is_empty() && rows.len() == origins.len(), "{key}: missing or misaligned payload evidence");
             let mut positive = BTreeSet::new();
             let mut seen = BTreeSet::new();
@@ -149,7 +163,7 @@ impl FitEvidence {
                         && physical.rollout_reports.get(&source.report_sha256) == Some(&source.bank_sha256),
                         "{key}: unauthenticated or contradictory payload fork");
                 }
-                claimed.insert(id);
+                ensure!(claimed.insert(id), "{stage}: payload fork already claimed by another receiver");
             }
             ensure!(positive.into_iter().eq(readouts.keys().copied()), "{key}: comparison outside a positive tape");
         }
@@ -237,6 +251,28 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(evidence.payload_direction(PayloadCorrectionDuty::Read.leaf_name(),&geometry)?,Some(vec![1.,0.]));
+        Ok(())
+    }
+
+    #[test]
+    fn payload_readout_resolves_the_unique_scoped_stage_for_existing_and_new_captures() -> Result<()> {
+        let mut evidence = measured();
+        let local = PayloadCorrectionDuty::Read.leaf_name();
+        let full = format!("portia_sql_Sub1B/{local}");
+        let rows = evidence.stages.remove(local).unwrap();
+        let tapes = evidence.physical_histories.rows.remove(local).unwrap();
+        evidence.stages.insert(full.clone(), rows.clone());
+        evidence.physical_histories.rows.insert(full.clone(), tapes);
+        evidence.validate_payload_readouts()?;
+        let second = format!("another_scope/{local}");
+        evidence.stages.insert(second.clone(), rows);
+        assert!(evidence.validate_payload_readouts().unwrap_err().to_string().contains("ambiguous"));
+        evidence.stages.remove(&second);
+        let pairs = evidence.physical_histories.payload_readouts.remove(local).unwrap();
+        evidence.physical_histories.payload_readouts.insert(full, pairs.clone());
+        evidence.validate_payload_readouts()?;
+        evidence.physical_histories.payload_readouts.insert(local.into(), pairs);
+        assert!(evidence.validate_payload_readouts().is_err());
         Ok(())
     }
 

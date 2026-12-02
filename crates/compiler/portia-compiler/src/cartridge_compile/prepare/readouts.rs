@@ -88,7 +88,9 @@ impl CompileCartridgeInputSpec {
         let modes = geometry.optional_mode_readouts(geometry.rmsnorm_convention)?;
         for leaf in self.fit_evidence.physical_histories.payload_readouts.keys() {
             let direction = self.fit_evidence.payload_direction(leaf, geometry)?;
-            ensure!(self.fit_evidence.measured_readouts.insert(leaf.clone(), MeasuredSqlReadout { direction, contrast: None }).is_none(),
+            let (stage, _) = self.fit_evidence.sql_stage(leaf)?.context("missing registered payload stage")?;
+            let key = stage.to_owned();
+            ensure!(self.fit_evidence.measured_readouts.insert(key, MeasuredSqlReadout { direction, contrast: None }).is_none(),
                 "duplicate measured payload readout {leaf}");
         }
         for leaf in self.fit_evidence.post_think_readouts.keys() {
