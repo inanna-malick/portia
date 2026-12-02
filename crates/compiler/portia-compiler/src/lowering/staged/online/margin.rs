@@ -1,5 +1,6 @@
 //! An installed receiver's local rows and its final output margins must refer
 //! to the same pivot histories, checkpoint and mounted precursor.
+#[path = "margin/payload.rs"]
 pub(crate) mod payload;
 
 use super::{bad, ForwardOperand};
