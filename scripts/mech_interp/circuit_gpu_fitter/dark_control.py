@@ -55,9 +55,9 @@ def fit_dark_control(stage, data):
     first, second = (list(x) for x in zip(*fit.values()))
     bf16_rows = rows.to(torch.bfloat16)
     x = bf16_rows.double() @ frame.T
-    write_read_rail = (0, 2, 3)
     target = y.double().clone()
-    target[:, list(write_read_rail)] *= margin
+    # The signed detector target is a fit amplitude. The transported reference is unit-normalized.
+    target[:, [0, 2]] *= margin
     controls = []
     for col in range(4):
         # Absolute equations retain the stock operating point and the constant positive rail.
@@ -70,12 +70,18 @@ def fit_dark_control(stage, data):
         paired = (target[first, col] != 0) & (target[second, col] != 0)
         a = torch.cat([a, (x[first] - x[second])[paired]])
         b = torch.cat([b, (target[first, col] - target[second, col])[paired]])
-        normal = a.T @ a
-        normal.diagonal().add_(ridge)
-        controls.append((torch.linalg.solve(normal, a.T @ b) @ frame).float())
+        if a.shape[0] < a.shape[1]:
+            normal = a @ a.T
+            normal.diagonal().add_(ridge)
+            reader = a.T @ torch.linalg.solve(normal, b)
+        else:
+            normal = a.T @ a
+            normal.diagonal().add_(ridge)
+            reader = torch.linalg.solve(normal, a.T @ b)
+        controls.append((reader @ frame).float())
     controls = torch.stack(controls)
     deployed = bf16_rows @ controls.to(torch.bfloat16).T
-    metrics = {}
+    metrics = {"detector_fit_target": float(margin), "rail_fit_target": 1.0}
     for fold, pairs in (("fit", fit), ("guard", guard)):
         if not pairs:
             continue

@@ -432,7 +432,7 @@ fn finalize_oracle_capture_harvest(
     let mut slot_obligations=Vec::new();
     if let Some(registration)=&config.precommitment_files {
         portia_compiler::cartridge_compile::category_v2::stance_capture::precommitment::attach(
-            registration,&setup.plan.circuit,setup.checkpoint_revision.as_deref().context("missing checkpoint identity for thought-entry whitening")?,
+            registration,output_path.parent().unwrap_or(Path::new(".")),&setup.plan.circuit,setup.checkpoint_revision.as_deref().context("missing checkpoint identity for thought-entry whitening")?,
             &mut fit_evidence,&mut slot_obligations)?;
     }
     let semantic_digest = fit_evidence.semantic_binding()?.map(|sha|vec![sha]);

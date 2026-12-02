@@ -121,6 +121,32 @@ impl OmegaDarkFrame {
     }
 }
 
+/// Recognize the signed coordinate pairs and the single constant down direction
+/// emitted by `bootstrap_slots`. A physical shutter may share an interval only
+/// in this form, with independent state/readback proofs for every native slot.
+pub(super) fn is_homogeneous_producer(entry: &super::WireSlotEntryJson) -> bool {
+    let width = entry.w_gate.len();
+    let hidden = entry.w_down.len();
+    let probes = width / 2;
+    if probes == 0 || width % 2 != 0 || probes > hidden
+        || entry.slot_hi.checked_sub(entry.slot_lo) != Some(width)
+        || entry.w_gate != entry.w_up || entry.router_weights.is_some()
+        || entry.router_biases.is_some() || entry.post_conv_calibrated || entry.pass_scale != [1.; 3]
+    {
+        return false;
+    }
+    let uniform_down = entry.w_down.iter().all(|row| row.len() == width
+        && row[0].is_finite() && row.iter().all(|&x| x == row[0]));
+    uniform_down && entry.w_down.iter().any(|row| row[0] != 0.)
+        && entry.w_gate.chunks_exact(2).enumerate().all(|(probe, pair)| {
+            let coord = probe * hidden / probes;
+            pair[0].len() == hidden && pair[1].len() == hidden
+                && pair[0].iter().zip(&pair[1]).enumerate().all(|(i, (&a, &b))| {
+                    if i == coord { a.is_finite() && a != 0. && b == -a } else { a == 0. && b == 0. }
+                })
+        })
+}
+
 /// Which physical output is excluded from the paired carrier-only leakage probe.
 /// The full release replay always observes the unmodified live readout.
 #[derive(Copy, Clone, Default, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -233,6 +259,10 @@ pub enum CoactiveFrameOperand {
     Writer {tensor:String,index:usize},
 }
 
+// Preserve the existing nominal orthogonality requirement for older operator
+// plans, applying the same limit to the actually stored BF16 coefficients.
+const fn default_coactive_projection_bound() -> f32 { 1e-5 }
+
 /// Caller declares the finite circuit and the allowed projection/gain bounds.
 /// Matrix dimensions and all checkpoint filenames are resolved by Rust.
 #[derive(Clone,Debug,Deserialize)]
@@ -244,6 +274,8 @@ pub struct RailFramePlan {
     pub coactive_operands:Vec<CoactiveFrameOperand>,
     pub max_word_projection:f32,
     pub max_reader_norm:f32,
+    #[serde(default = "default_coactive_projection_bound")]
+    pub max_coactive_projection:f32,
     pub amplitude:f32,
     pub probe_count:usize,
 }
@@ -260,6 +292,7 @@ pub struct RailFrameRequest{
     pub coactive_operands:Vec<CoactiveFrameOperand>,
     pub max_word_projection:f32,
     pub max_reader_norm:f32,
+    pub max_coactive_projection:f32,
     pub amplitude:f32,
     pub probe_count:usize,
 }

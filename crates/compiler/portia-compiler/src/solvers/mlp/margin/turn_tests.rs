@@ -6,6 +6,90 @@ use crate::wire::MarginAssistAudit;
 const MARGINS: [f64; 5] = [-1.5, -1.25, -0.5, 0.5, 1.];
 const AXIS: [f64; 4] = [0., 0., 0., 1.];
 
+#[test]
+fn registered_floor_drives_only_deficient_measured_pivots() {
+    use crate::cartridge_compile::gpu_fit::{EvidenceFold, EvidenceRole};
+    use crate::lowering::{CaptureHistory, StagePass};
+
+    let history = |i, fold, role| CaptureHistory {
+        world_id: format!("margin-{i}"),
+        pack: "margin".into(),
+        fold,
+        role,
+        spans: vec![],
+        intervention: None,
+    };
+    let logits = [0.5, 5., 0.5, 5.];
+    let pivots = (0..4)
+        .map(|i| {
+            history(
+                i,
+                if i < 2 {
+                    EvidenceFold::Fit
+                } else {
+                    EvidenceFold::Guard
+                },
+                EvidenceRole::Positive,
+            )
+        })
+        .collect::<Vec<_>>();
+    let holds = [
+        history(4, EvidenceFold::Fit, EvidenceRole::Negative),
+        history(5, EvidenceFold::Guard, EvidenceRole::Negative),
+    ];
+    let off = matrix(&[[1., 0., 0., 0.]; 2]);
+    let cap = RuleCaptureData::standard_positive(
+        matrix(&logits.map(|m| [1., m, 1., 0.])),
+        matrix(&[[1., 0., 0., 0.]; 4]),
+        off.clone(),
+        Default::default(),
+    );
+    let measured = observed::MarginRows::from_capture(
+        StagePass::Predecessors,
+        &cap,
+        &logits,
+        &pivots,
+        &holds,
+        1.,
+    )
+    .unwrap();
+    let env = measured
+        .fit(&super::tests::test_rail(), vec![1., 0., 0., 0.])
+        .unwrap();
+    assert_eq!((env.target_margin, env.saturation_deficit), (1., 0.5));
+    let (slots, audit, _) = env
+        .compile(&cap, &off, Some(&logits), &AXIS, 4f64.to_radians(), 8, 0)
+        .unwrap();
+    assert_eq!((audit.deficient_pivots, audit.clear_pivots), (2, 2));
+    assert_eq!(audit.saturated_turns.unwrap().pivots.get(), 2);
+    for (i, &margin) in logits.iter().enumerate() {
+        let write = slots.eval_delta_h(cap.on_cursor_pre_mlp.row(i)).unwrap();
+        assert_eq!(write[3] > 0.05, margin < 1.);
+    }
+    // The guard prediction crosses +1 even though its error is within the
+    // 0.01-logit tolerance for this saturation deficit.
+    let held_logits = [0.5, 5., 0.998, 5.];
+    let wrong_side = RuleCaptureData::standard_positive(
+        matrix(&[0.5, 5., 1.002, 5.].map(|m| [1., m, 1., 0.])),
+        matrix(&[[1., 0., 0., 0.]; 4]),
+        off,
+        Default::default(),
+    );
+    let guard = observed::MarginRows::from_capture(
+        StagePass::Predecessors,
+        &wrong_side,
+        &held_logits,
+        &pivots,
+        &holds,
+        1.,
+    )
+    .unwrap();
+    assert!(guard.verify(&env).is_err());
+    let mut substituted = env;
+    substituted.target_margin = 0.;
+    assert!(measured.verify(&substituted).is_err());
+}
+
 fn matrix(rows: &[[f64; 4]]) -> StateMatrix {
     StateMatrix::from_rows(
         "margin turn fixture",

@@ -133,11 +133,30 @@ class FitRequest:
         members(
             root,
             {"schema_version", "compilation_mode", "plan_sha256", "checkpoint", "capture", "stages"},
-            {"supplemental", "operands", "source_sha256", "installed_substrate_sha256"},
+            {"supplemental", "operands", "source_sha256", "installed_substrate_sha256", "fit_knobs", "fit_knobs_sha256"},
         )
         root.get("schema_version").one_of({"portia-circuit-fit-request-v1"})
         mode = root.get("compilation_mode").one_of({"wind_tunnel_rapid", "release_sealed"})
         sha256(root.get("plan_sha256"))
+        if "fit_knobs_sha256" in root.obj():
+            sha256(root.get("fit_knobs_sha256"))
+        if ("fit_knobs" in root.obj()) != ("fit_knobs_sha256" in root.obj()):
+            root.fail("fit controls and their Rust-bound digest must occur together")
+        if "fit_knobs" in root.obj():
+            knobs = root.get("fit_knobs")
+            if mode != "wind_tunnel_rapid":
+                knobs.fail("fit controls require wind_tunnel_rapid")
+            members(knobs, {"leaves", "operations"})
+            for owner, fields in (
+                ("leaves", {"angle_rad", "target_margin", "interference_tolerance"}),
+                ("operations", {"angle_rad", "ridge", "target_margin"}),
+            ):
+                entries = knobs.get(owner)
+                for key in entries.obj():
+                    settings = entries.get(key)
+                    members(settings, set(), fields)
+                    for name in settings.obj():
+                        settings.get(name).number()
         if "source_sha256" in root.obj():
             sha256(root.get("source_sha256"))
         checkpoint = root.get("checkpoint")

@@ -996,7 +996,7 @@ fn verify_transport_case(prepare: &str) {
         let plan=RailFramePlan{baseline_checkpoint:"base".into(),rank:1,consumer_layers:vec![1],
             coactive_operands:vec![CoactiveFrameOperand::Reader{tensor:"model.layers.0.mlp.gate_proj.weight".into(),index:0,norm_tensor:"model.layers.0.post_attention_layernorm.weight".into()},
                 CoactiveFrameOperand::Writer{tensor:"model.layers.0.mlp.down_proj.weight".into(),index:0}],
-            max_word_projection:1e-5,max_reader_norm:2.,amplitude:1e-5,probe_count:32};
+            max_word_projection:1e-5,max_coactive_projection:1e-5,max_reader_norm:2.,amplitude:1e-5,probe_count:32};
         let req=prepare_rail_frame(&plan,dir).unwrap();
         std::fs::write(dir.join("spectral_request.json"),serde_json::to_vec(&req).unwrap()).unwrap();
         stock.action("propose",&[dir]);

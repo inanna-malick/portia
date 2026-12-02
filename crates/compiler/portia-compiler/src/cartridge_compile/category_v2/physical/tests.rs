@@ -243,6 +243,7 @@ fn candidate(
         installed_sha256: None,
         pending_headwinds: Vec::new(),
         source_sha256: String::new(),
+        fit_knobs_sha256: None,
         realized_groups: BTreeSet::from([group]),
     }
 }

@@ -71,6 +71,95 @@ struct StageLeafReq {
     benign_contrast: Option<(Locus, LayerIndex)>,
 }
 
+/// Physical input channels required by a receiver in the original allocation.
+/// A plain sequential edge constrains fit order and has no carrier of its own.
+pub(crate) fn structural_producers(
+    a: &crate::ir::regalloc::RegisterAllocationPlan,
+) -> Vec<BTreeMap<usize, String>> {
+    use portia_arch::wire::PulseDriver;
+    let mut producers = vec![BTreeMap::new(); a.coalesced_groups.len()];
+    let doc = crate::ir::IrDocument::from_allocation(a);
+    for w in &a.allocated_wires {
+        let needed = &mut producers[w.coalesce_group_id];
+        for upstream in &a.allocated_wires {
+            let structural = match (w.wire.organ(), upstream.wire.organ()) {
+                (
+                    Organ::EpistemicRead {
+                        bus, projection, ..
+                    },
+                    Organ::EpistemicStamp {
+                        bus: source, axis, ..
+                    },
+                ) if bus.id() == source.id()
+                    && projection.iter().any(|(selected, _)| selected == *axis) =>
+                {
+                    Some(format!(
+                        "bus {} axis {axis}",
+                        doc.published_id(bus.id()).unwrap_or(bus.id())
+                    ))
+                }
+                (Organ::PinIntent { clipboard }, Organ::ResidualRotation { target_dir, .. })
+                    if target_dir.is_empty()
+                        && a.coalesced_groups[w.coalesce_group_id]
+                            .predecessor_groups
+                            .contains(&upstream.coalesce_group_id) =>
+                {
+                    let wanted = |driver: &PulseDriver| {
+                        matches!((driver,upstream.wire.trigger()),
+                        (PulseDriver::SemanticTwinDiode{locus}, TriggerHandle::Locus(source)) if *locus==source.id())
+                    };
+                    clipboard
+                        .slots
+                        .iter()
+                        .find(|s| wanted(&s.latch) || wanted(&s.discharge) || wanted(&s.read))
+                        .map(|s| {
+                            format!(
+                                "clipboard slot {} sensor {}",
+                                doc.published_id(s.id).unwrap_or(s.id),
+                                upstream.label
+                            )
+                        })
+                        .or_else(|| {
+                            wanted(&clipboard.span_close)
+                                .then(|| format!("clipboard span-close sensor {}", upstream.label))
+                        })
+                }
+                (
+                    Organ::PinIntent { clipboard },
+                    Organ::PhaseCarrier {
+                        installed_slot,
+                        role,
+                        ..
+                    },
+                ) => match upstream.span.mount {
+                    portia_core::MountPolicy::DynamicBank(bank)
+                        if clipboard.slots.iter().any(|s| {
+                            doc.published_id(s.id) == Some(*installed_slot)
+                                && s.phase_roles.get(&bank) == Some(role)
+                        }) =>
+                    {
+                        Some(format!(
+                            "u₀ carrier for clipboard slot {installed_slot} bank {} role {role:?}",
+                            bank.wire_key()
+                        ))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(reason) = structural.or_else(|| {
+                w.inhibited_by
+                    .iter()
+                    .any(|i| i.label == upstream.label)
+                    .then(|| "priority inhibitor".to_owned())
+            }) {
+                needed.insert(upstream.coalesce_group_id, reason);
+            }
+        }
+    }
+    producers
+}
+
 pub(crate) fn build_capture_plan(circuit: &Circuit, retained: Option<&BTreeSet<usize>>) -> Result<CapturePlan, V2CompilerError> {
     let candidates = placement::capture(circuit, None)?;
     let needs_binding = circuit.collapse_frames(|frame: CircuitFrame<bool>| match frame {
@@ -111,10 +200,17 @@ pub(crate) fn build_capture_plan(circuit: &Circuit, retained: Option<&BTreeSet<u
     }
     let reg_plan = allocate_neural_registers(circuit, usize::MAX)?;
     if let Some(groups)=retained {
-        for &id in groups {
-            let group=reg_plan.coalesced_groups.get(id).ok_or_else(||V2CompilerError::WireIntegrity("diagnostic subset references an unallocated group".into()))?;
-            if !group.predecessor_groups.is_subset(groups) {
-                return Err(V2CompilerError::WireIntegrity("diagnostic subset omits a predecessor of a retained group".into()));
+        if groups.iter().any(|&id| id>=reg_plan.coalesced_groups.len()) {
+            return Err(V2CompilerError::WireIntegrity("diagnostic subset references an unallocated group".into()));
+        }
+        for (id, required) in structural_producers(&reg_plan).into_iter().enumerate() {
+            if groups.contains(&id) {
+                for (producer,carrier) in required {
+                    if !groups.contains(&producer) {
+                        return Err(V2CompilerError::WireIntegrity(format!("selected receiver {} requires producer {} for {carrier}",
+                            reg_plan.coalesced_groups[id].group_label,reg_plan.coalesced_groups[producer].group_label)));
+                    }
+                }
             }
         }
     }
@@ -276,6 +372,13 @@ pub(crate) fn build_capture_plan(circuit: &Circuit, retained: Option<&BTreeSet<u
         .enumerate()
         .map(|(i, mut stage)| {
             stage.stage_index = i;
+            // Preserve the stage address in the full schedule. Mount only those
+            // physical predecessors that participate in the selected runtime.
+            if let Some(groups) = retained {
+                stage.predecessor_groups.retain(|id| groups.contains(id));
+                stage.upstream_mounted_layers = stage.predecessor_groups.iter()
+                    .map(|&id| LayerIndex::new(reg_plan.coalesced_groups[id].host_mlp_layer)).collect();
+            }
             stage
         })
         .filter(|stage| !stage.receiver_groups.is_empty())

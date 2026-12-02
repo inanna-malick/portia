@@ -91,6 +91,7 @@ pub(in super::super) fn entry_habit(label: &str) -> Result<CognitiveHabit> {
 /// Registration keys are CognitiveHabit names. File paths are relative to the registration.
 pub fn attach(
     registration_path: &Path,
+    capture_dir: &Path,
     circuit: &Circuit,
     revision: &str,
     evidence: &mut FitEvidence,
@@ -145,13 +146,31 @@ pub fn attach(
                 && !obligations.iter().any(|o| o.obligation_id == *key),
             "precommitment already bound to a different solver"
         );
-        files.math = dir.join(&files.math).canonicalize()?;
-        files.sql = dir.join(&files.sql).canonicalize()?;
-        files.coding_guard = files
-            .coding_guard
-            .as_ref()
-            .map(|p| dir.join(p).canonicalize())
-            .transpose()?;
+        // Copy signed bytes into the harvest. Each fragment keeps its own relative tensor
+        // binding, allowing independent fragments to reuse the same original filename.
+        fs::create_dir_all(capture_dir)?;
+        let archive = |domain, locator: &Path| -> Result<std::path::PathBuf> {
+            let source = dir.join(locator);
+            let fragment = files.open_fragment(&source, domain, true)?;
+            let sha = &files.fragment_sha256[&domain];
+            let relative_dir = std::path::PathBuf::from("stance-fragments").join(sha);
+            let sidecar = Path::new(&fragment.sidecar.sidecar_rel_path);
+            ensure!(!sidecar.as_os_str().is_empty() && sidecar.components().all(|p| matches!(p, std::path::Component::Normal(_))),
+                "signed stance fragment must name a contained relative sidecar");
+            let original = source.parent().unwrap_or(dir).join(sidecar);
+            crate::ir::bind_and_verify_activation_sidecar(&original, Some(&fragment.sidecar.raw_safetensors_sha256),
+                Some(&fragment.sidecar.logical_capture_sha256))?;
+            crate::ir::lowered_plan::retain_capture_artifact(capture_dir, &original, &relative_dir.join(sidecar), &fragment.sidecar.raw_safetensors_sha256)?;
+            let packed = relative_dir.join("fragment.json");
+            crate::ir::lowered_plan::retain_capture_artifact(capture_dir, &source, &packed, sha)?;
+            Ok(packed)
+        };
+        let math = archive(StanceDomain::Math, &files.math)?;
+        let sql = archive(StanceDomain::Sql, &files.sql)?;
+        let coding = files.coding_guard.as_ref().map(|p|archive(StanceDomain::Coding,p)).transpose()?;
+        files.math = math;
+        files.sql = sql;
+        files.coding_guard = coding;
         let mut labels = Vec::new();
         let mut ids = Vec::new();
         let mut next = [0usize; 2];
@@ -161,7 +180,7 @@ pub fn attach(
             (StanceDomain::Coding, files.coding_guard.as_ref()),
         ] {
             let Some(path) = path else { continue };
-            let f = files.open_fragment(path, domain, true)?;
+            let f = files.open_fragment(&capture_dir.join(path), domain, true)?;
             let c = &f.capture;
             ensure!(
                 c.habit == habit

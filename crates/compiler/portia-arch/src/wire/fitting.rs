@@ -23,6 +23,7 @@ pub struct WorldFolds {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FitOmission {
+    OperatorDisabled,
     NoFitPositive,
     NoFitNegative,
     NoGuardPositive,
@@ -57,6 +58,9 @@ pub struct CompilationReceipt {
     pub mode: CompilationMode,
     pub plan_sha256: String,
     pub capture_sha256: String,
+    /// Hash of normalized operator fit controls for a Rapid refit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fit_knobs_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub numerical: Option<NumericalFitTransaction>,
     pub executable_sha256: String,
@@ -100,6 +104,11 @@ impl CompilationReceipt {
             return Err(invalid(
                 "malformed plan, capture, request, response, coefficient or executable digest",
             ));
+        }
+        if self.fit_knobs_sha256.as_ref().is_some_and(|sha|
+            self.mode != CompilationMode::WindTunnelRapid || !is_valid_sha256_hex(sha))
+        {
+            return Err(invalid("fit controls require a Rapid receipt and a valid digest"));
         }
         let pure_grammar = self.stages.len() == 1
             && matches!(

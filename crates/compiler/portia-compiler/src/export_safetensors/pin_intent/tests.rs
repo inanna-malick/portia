@@ -220,6 +220,7 @@ pub(in crate::export_safetensors) fn semantic_fixture(
         native_origin: None,
         mode: CompilationMode::WindTunnelRapid,
         plan_sha256: fit.plan_sha256.clone(),
+        fit_knobs_sha256: None,
         capture_sha256: fit.capture_sha256.clone(),
         numerical: Some(portia_arch::wire::fitting::NumericalFitTransaction {
             request_sha256: fit.request_sha256.clone(),

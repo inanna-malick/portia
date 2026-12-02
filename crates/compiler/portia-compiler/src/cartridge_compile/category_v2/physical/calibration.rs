@@ -199,8 +199,7 @@ pub fn bind_stage_calibration(
                     "{}: measured rail consumer and placed margin layer differ",leaf.label);
                 let index = allocation.allocated_wires.iter().position(|w| w.label==leaf.label).context("unallocated margin receiver")?;
                 let trace = registry.observed_margins.get(&index).context("missing actual final-logit observations at the registered pivot")?;
-                let contrast = evidence.measured_sql_readout(leaf)?.and_then(|r|r.contrast.as_ref()).context("missing physical token contrast")?;
-                ensure!(trace.contrast==crate::lowering::online::margin::NativeContrast::from_readout(contrast)?,"archived output token contrast differs from registered SQL target");
+                ensure!(trace.contrast==crate::lowering::online::margin::NativeContrast::registered(evidence,leaf)?,"archived output contrast or margin floor differs from registered SQL target");
                 let key=(leaf.wire.trigger(),layer);
                 let rows=trace.rows(registry.resolve(key.0,key.1)?)?;
                 state.fit_installed_margin(key.0,key.1,installed,rail,&rows)?;

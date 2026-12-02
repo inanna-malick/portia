@@ -1293,6 +1293,7 @@ fn staged_capture_replays_the_allocated_bank_history_and_bounds_coactive_writes(
         let plan_sha = "a".repeat(64);
         let checkpoint_sha = "b".repeat(64);
         let archive = StageEvidenceArchive {
+            selection: Default::default(),
             fit_batches: Vec::new(),
             frozen_executable_sha256: None,
             retained_groups: None,

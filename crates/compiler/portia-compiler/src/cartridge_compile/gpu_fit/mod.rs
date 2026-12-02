@@ -10,13 +10,14 @@ impl FitEvidence {
             && self.recurrent_shutter_request.is_none()
             && self.stages.is_empty()
             && self.receiver_rails.is_empty()
+            && self.margin_floors.is_empty()
             && self.stage_replay.is_none()
             && self.installed_substrate_sha256.is_none()
             && self.paired_midpoints.is_empty() && self.post_think_readouts.is_empty()
     }
 }
 mod prepare;
-pub use prepare::{prepare_fit, prepare_fit_at,prepare_fit_with_native, FitSource};
+pub use prepare::{FitKnobs, LeafKnobs, OperationKnobs, prepare_fit, prepare_fit_at_with_knobs, prepare_fit_at,prepare_fit_with_native, FitSelection, FitSource};
 mod publish;
 pub(super) use publish::join_observations;
 pub use operations::semantic::precursor::{check_pin_projection, materialize_pin_precursor, CheckedPinProjection, PinProjectionSource, PinProjectionRecord, PIN_PROJECTION_RECORD};

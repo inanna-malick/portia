@@ -44,6 +44,17 @@ pub(super) fn declared_driver(
     Ok(Some((*installed_slot, bank)))
 }
 
+/// Only these operands affect the layer-zero homogeneous producer. Consumer
+/// slot IDs, roles, and measured readout loci remain independently verified.
+pub(crate) fn same_reference(a: &Organ, b: &Organ) -> bool {
+    match (a, b) {
+        (Organ::PhaseCarrier { frame: af, probe_count: ap, amplitude: aa, .. },
+         Organ::PhaseCarrier { frame: bf, probe_count: bp, amplitude: ba, .. }) =>
+            af.rail.iter().map(|x| x.to_bits()).eq(bf.rail.iter().map(|x| x.to_bits())) && ap == bp && aa == ba,
+        _ => false,
+    }
+}
+
 impl RegisterAllocationPlan {
     /// Check an allocated bank driver against the physical register and declared role of the installed host.
     pub fn phase_carrier_host_slot<'a>(
@@ -95,7 +106,7 @@ mod tests {
     use portia_arch::ir_id::IrScope;
     use portia_arch::wire::deployment::recurrent::ShutterRole;
     use portia_core::{LayerIndex, Mode, WireBankKey};
-    use std::{collections::BTreeMap, num::NonZeroU64};
+    use std::{collections::{BTreeMap, BTreeSet}, num::NonZeroU64};
 
     const READ: CartridgeBank = CartridgeBank::ModePayload(Mode::Read);
     const OTHER: CartridgeBank = CartridgeBank::ModePayload(Mode::Result);
@@ -227,6 +238,35 @@ mod tests {
             .unwrap()[0]
             .slot_hi -= 1;
         assert!(project_stage_manifest(&manifest, &alloc, &[1].into()).is_err());
+    }
+
+    #[test]
+    fn shared_reference_is_one_physical_write_with_distinct_receivers() {
+        let loc = Locus::new();
+        let other = ClipboardSlotId::new_local();
+        let mut second = carrier(2);
+        let Organ::PhaseCarrier { installed_slot, .. } = &mut second else { unreachable!() };
+        *installed_slot = other;
+        let circuit = |second| phase(READ, carrier(2), loc).and(phase(READ, second, Locus::new()));
+        let alloc = allocate_neural_registers(&circuit(second.clone()), 4).unwrap();
+        assert_eq!(alloc.max_widened_slots_used, 4);
+        assert_eq!(alloc.coalesced_groups.len(), 2);
+        let row = WireSlotEntryJson {
+            slot_lo: 32, slot_hi: 36,
+            w_gate: vec![vec![1.,0.],vec![-1.,0.],vec![0.,1.],vec![0.,-1.]],
+            w_up: vec![vec![1.,0.],vec![-1.,0.],vec![0.,1.],vec![0.,-1.]],
+            w_down: vec![vec![0.;4],vec![0.25;4]],
+            ..Default::default()
+        };
+        let mut manifest=WireCartridgeManifestJson { base_intermediate_size:32, widened_slots:4, ..Default::default() };
+        manifest.banks.entry(WireBankKey(READ)).or_default().insert(0.into(), vec![row.clone()]);
+        for groups in [BTreeSet::from([0]), BTreeSet::from([1]), BTreeSet::from([0,1])] {
+            let projected = project_stage_manifest(&manifest, &alloc, &groups).unwrap().unwrap();
+            assert_eq!(projected.banks[&WireBankKey(READ)][&0.into()], [row.clone()]);
+        }
+        if let Organ::PhaseCarrier { frame, .. } = &mut second { frame.rail.swap(0,3); }
+        let error = allocate_neural_registers(&circuit(second), 8).unwrap_err();
+        assert!(error.to_string().contains("incompatible homogeneous references"));
     }
 
     #[test]

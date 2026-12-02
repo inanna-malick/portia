@@ -55,6 +55,7 @@ pub(super) fn project_registered_groups<'a>(
     // each start at zero. Filtering a published manifest uses one source batch.
     let mut slots = BTreeMap::<_, BTreeMap<(usize, usize), _>>::new();
     let mut occupied_slots = BTreeSet::new();
+    let mut references = BTreeMap::new();
     let mut edited_native_slots = BTreeSet::new();
     let mut pins = BTreeMap::new();
     let mut replacements = BTreeMap::new();
@@ -166,9 +167,25 @@ pub(super) fn project_registered_groups<'a>(
             if matches.next().is_some() {
                 return Err(invalid("ambiguous group slot range"));
             }
-            if (start..end).any(|slot| !occupied_slots.insert((g.mount_policy, layer, slot)))
+            let shared = match first.organ() {
+                Organ::PhaseCarrier { .. } => {
+                    let address = (g.mount_policy, layer, start, end);
+                    if let Some(&(prior_wire, prior_entry)) = references.get(&address) {
+                        if !crate::ir::regalloc::same_reference(first.organ(), prior_wire)
+                            || prior_entry != entry {
+                            return Err(invalid("shared phase carrier has different physical coefficients"));
+                        }
+                        true
+                    } else {
+                        references.insert(address, (first.organ(), entry));
+                        false
+                    }
+                }
+                _ => false,
+            };
+            if !shared && ((start..end).any(|slot| !occupied_slots.insert((g.mount_policy, layer, slot)))
                 || slots.entry((g.mount_policy, layer)).or_default()
-                    .insert((batch, index), entry.clone()).is_some() {
+                    .insert((batch, index), entry.clone()).is_some()) {
                 return Err(invalid("two groups selected the same physical slot range"));
             }
         }

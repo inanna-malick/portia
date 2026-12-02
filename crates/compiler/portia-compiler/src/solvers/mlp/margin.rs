@@ -13,9 +13,23 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct MarginReadoutSpectrum {
+    pub singular_values: Vec<f64>,
+    pub cutoff: f64,
+    pub retained_rank: usize,
+    pub reader_norm: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MarginFitScale {
     pub reference_floor: f64,
     pub mean_pivot_radius: f64,
+    /// Earlier tie-boundary captures stored only the floor and radius.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_spectrum: Option<MarginReadoutSpectrum>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment_spectrum: Option<MarginReadoutSpectrum>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -420,8 +434,7 @@ mod tests {
             .bisimulation_holds());
     }
 
-    #[test]
-    fn homogeneous_threshold_survives_rms_changes_and_requires_positive_held_out_rail() {
+    pub(super) fn test_rail() -> portia_arch::wire::RailConsumerWitness {
         use portia_arch::wire::{DarkReadoutClaim,OmegaDarkFrame,RailConsumerWitness};
         // The numerical envelope only consumes the rail axis; installed identity is
         // checked separately by the stock checkpoint binder.
@@ -432,8 +445,13 @@ mod tests {
             recurrent_host: None,
             sha256: String::new(),
         };
-        let reference=RailConsumerWitness{guard: Default::default(), frame:OmegaDarkFrame{claim:DarkReadoutClaim::CheckedLowLeakage,
-            rail:vec![1.,0.,0.,0.],wires:vec![]}, producer_slot_lo:2,probe_count:1,amplitude:1.,consumer_prefixes:vec![],baseline:substrate.clone(),request_sha256:String::new(),producer:substrate,capture_file:String::new(),capture_sha256:String::new()};
+        RailConsumerWitness{guard: Default::default(), frame:OmegaDarkFrame{claim:DarkReadoutClaim::CheckedLowLeakage,
+            rail:vec![1.,0.,0.,0.],wires:vec![]}, producer_slot_lo:2,probe_count:1,amplitude:1.,consumer_prefixes:vec![],baseline:substrate.clone(),request_sha256:String::new(),producer:substrate,capture_file:String::new(),capture_sha256:String::new()}
+    }
+
+    #[test]
+    fn homogeneous_threshold_survives_rms_changes_and_requires_positive_held_out_rail() {
+        let reference = test_rail();
         let envelope=MarginAssistCapture{fit_scale:None,homogeneous_rail:Some(Box::new(reference)),unit_bias_readout:vec![1.,0.,0.,0.],
             native_margin_readout:vec![0.,1.,0.,0.],commitment_readout:vec![0.,0.,1.,0.],target_margin:1.,saturation_deficit:1.};
         let rows=|name,input:&[[f64;4]]| StateMatrix::from_rows(name,&input.iter().map(|x|x.to_vec()).collect::<Vec<_>>()).unwrap();

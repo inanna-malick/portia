@@ -309,6 +309,10 @@ impl FitEvidence {
         let mut hash=Sha256::new();
         hash.update(b"portia-semantic-twin-source-v1");
         serde_json::to_writer(&mut hash,&(&self.physical_histories,&self.stages,&self.receiver_rails,&self.operands))?;
+        if !self.margin_floors.is_empty() {
+            hash.update(b"registered-margin-floors");
+            serde_json::to_writer(&mut hash, &self.margin_floors)?;
+        }
         Ok(Some(hash.finalize().iter().copied().map(f64::from).collect()))
     }
     pub fn verify_semantic_binding(&self, observed:Option<&[Vec<f64>]>) -> anyhow::Result<()> {
@@ -399,6 +403,10 @@ pub struct FitEvidence {
     /// Cold/warm capture of the installed token-zero producer, keyed by the allocated native receiver leaf.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub receiver_rails: BTreeMap<String, portia_arch::wire::RailConsumerWitness>,
+    /// Required signed logit advantage at an allocated MarginAssist receiver.
+    /// Omitting a receiver preserves its physical tie boundary.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub margin_floors: BTreeMap<String, f64>,
     #[serde(default,skip_serializing_if="PhysicalFitHistories::is_empty")]
     pub physical_histories: PhysicalFitHistories,
     /// In capture-matrix order, each post-divergence pair names its positive and negative gate row.
@@ -471,6 +479,10 @@ pub struct FitCheckpoint {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FitRequest {
+    #[serde(default, skip_serializing_if = "super::FitKnobs::is_empty")]
+    pub fit_knobs: super::FitKnobs,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fit_knobs_sha256: Option<String>,
     pub schema_version: String,
     pub compilation_mode: CompilationMode,
     pub plan_sha256: String,
@@ -499,6 +511,8 @@ pub struct FitResponse {
 }
 
 pub struct PreparedFit {
+    pub(super) stance_fragments: BTreeSet<String>,
+    pub(crate) margin_floors: BTreeMap<String, f64>,
     pub(super) phase_carriers: BTreeMap<String,super::operations::phase::Carrier>,
     pub(super) native_source:Option<NativeFitSource>,
     pub(super) native_origin:Option<Box<crate::wire::fitting::NativeOrigin>>,

@@ -339,8 +339,10 @@ fn mixed_stance(routed: bool) -> anyhow::Result<()> {
     let mut slot_obligations = Vec::new();
     let sources = routed
         .then(|| {
+            let registration_dir = tmp.path().join("original-capture");
+            fs::create_dir(&registration_dir)?;
             entry::registration(
-                tmp.path(),
+                &registration_dir,
                 &checkpoint,
                 &contrast.checkpoint_revision,
                 layer.get(),
@@ -350,6 +352,7 @@ fn mixed_stance(routed: bool) -> anyhow::Result<()> {
     if let Some(sources) = &sources {
         crate::cartridge_compile::category_v2::stance_capture::precommitment::attach(
             &sources.registration,
+            tmp.path(),
             &circuit(Vec::new()),
             &contrast.checkpoint_revision,
             &mut evidence,
@@ -636,7 +639,23 @@ fn mixed_stance(routed: bool) -> anyhow::Result<()> {
             assert!(format!("{error:#}").contains(expected), "{error:#}");
         }
         fitted.stage_replay = Some(pristine);
-        let path = tmp.path().join("Math.json");
+        use sha2::Digest;
+        let original_dir = tmp.path().join("original-capture");
+        let bytes = fs::read(original_dir.join("Math.json"))?;
+        let path = tmp.path().join("stance-fragments").join(format!("{:x}", sha2::Sha256::digest(&bytes))).join("fragment.json");
+        fs::rename(original_dir, tmp.path().join("offline-original"))?;
+        // Move the entire packaged registration to a second root, with the original
+        // sidecars absent. The normal fit reader must recover the same direction and SHA.
+        let moved = tempfile::tempdir()?;
+        let packaged = tmp.path().join("stance-fragments");
+        let detached = moved.path().join("stance-fragments");
+        let stance = options.slot_obligations.iter().find_map(|o| o.contrastive_stance.as_ref()).unwrap();
+        let (_, expected) = stance.resolve(tmp.path(), &matrices, &contrast.checkpoint_revision, layer.get(), Some(habit))?;
+        fs::rename(&packaged,&detached)?;
+        assert_eq!(stance.resolve(moved.path(), &matrices, &contrast.checkpoint_revision, layer.get(), Some(habit))?.1, expected);
+        fs::rename(detached,packaged)?;
+        realize_native_groups(&input, &fitted, &groups, &checkpoint)?;
+        assert!(fitted.check_output(&path, Some(&checkpoint), &[]).is_err());
         let source = fs::read(&path)?;
         let mut changed = source.clone();
         changed.push(b' ');

@@ -9,16 +9,20 @@ impl FitEvidence {
         circuit: &Circuit,
         allocation: &RegisterAllocationPlan,
         mode: CompilationMode,
+        selection: &FitSelection,
     ) -> Result<BTreeMap<usize, FitOmission>> {
         let required_inventory=program.required_inventory(allocation);
         let sensors = super::super::operations::semantic::sensors::SensorPairs::resolve(program, self, allocation)?;
         let mut unavailable = BTreeMap::new();
-        let mut links = Vec::new();
+        let producers = super::selection::physical_producers(allocation, program)?;
+        ensure!(selection.is_empty() || mode == CompilationMode::WindTunnelRapid, "operator stage selection is Rapid-only");
+        // A requested real operand conflict is decidable before touching measurement files.
+        if !selection.enable.is_empty() {
+            selection.retained(allocation, &producers, &BTreeMap::new())?;
+        }
         let mut measured = BTreeSet::new();
-        let mut requirements = BTreeMap::<String, BTreeSet<usize>>::new();
-        let mut group_by_key = BTreeMap::new();
+
         for wire in &allocation.allocated_wires {
-            group_by_key.insert(wire.label.as_str(), wire.coalesce_group_id);
             if sensors.uninhabited(&wire.label, &self.physical_histories.tapes) {
                 unavailable.insert(wire.coalesce_group_id, FitOmission::MissingMeasurements);
             }
@@ -33,16 +37,6 @@ impl FitEvidence {
                     unavailable.entry(wire.coalesce_group_id).or_insert(FitOmission::MissingMeasurements);
                 }
             }
-            requirements
-                .entry(wire.label.clone())
-                .or_default()
-                .insert(wire.coalesce_group_id);
-            if let Some(local) = &wire.wire.leaf_name {
-                requirements
-                    .entry(local.clone())
-                    .or_default()
-                    .insert(wire.coalesce_group_id);
-            }
         }
         for kernel in program.kernels.iter().filter(|k| !k.receivers.is_empty()) {
             let op = super::super::operations::resolve_receivers(
@@ -52,7 +46,6 @@ impl FitEvidence {
                 &required_inventory,
             )?;
             let (disposition, _) = super::super::operations::stage(&op, allocation, self, mode)?;
-            let mut groups = BTreeSet::new();
             for target in &op.receivers {
                 let wire = allocation
                     .allocated_wires
@@ -62,7 +55,6 @@ impl FitEvidence {
                             || w.wire.leaf_name.as_deref() == Some(target.leaf())
                     })
                     .context("numerical receiver has no allocation")?;
-                groups.insert(wire.coalesce_group_id);
                 if !matches!(target, FitReceiver::Transport { .. }) {
                     measured.insert(wire.label.as_str());
                 }
@@ -70,8 +62,6 @@ impl FitEvidence {
                     unavailable.entry(wire.coalesce_group_id).or_insert(reason);
                 }
             }
-            requirements.insert(op.key.clone(), groups.clone());
-            links.push(groups);
         }
         for stage in circuit.capture_plan()?.stages {
             for &id in &stage.receiver_groups {
@@ -129,59 +119,22 @@ impl FitEvidence {
                 }
             }
         }
-        let mut dependencies = Vec::new();
-        for op in &program.kernels {
-            for dependency in &op.depends_on {
-                let upstream = requirements
-                    .get(dependency)
-                    .with_context(|| format!("unknown fit dependency {dependency:?}"))?;
-                let users = requirements
-                    .get(&op.key)
-                    .context("analytical dependency has no physical consumer")?;
-                dependencies.push((upstream, users));
+        let retained = selection.retained(allocation, &producers, &unavailable)?;
+        if !selection.is_empty() {
+            for id in 0..producers.len() {
+                if !retained.contains(&id) {
+                    unavailable.entry(id).or_insert(FitOmission::OperatorDisabled);
+                }
             }
         }
-        // Multi-receiver operations are atomic. A missing endpoint can invalidate a
-        // different stage, which in turn may invalidate its causal descendants.
         loop {
             let before = unavailable.len();
-            for groups in &links {
-                if groups.iter().any(|id| unavailable.contains_key(id)) {
-                    for &id in groups {
-                        unavailable
-                            .entry(id)
-                            .or_insert(FitOmission::UpstreamUnavailable);
-                    }
+            for (id, required) in producers.iter().enumerate() {
+                if required.keys().any(|p| unavailable.contains_key(p)) {
+                    unavailable.entry(id).or_insert(FitOmission::UpstreamUnavailable);
                 }
             }
-            for &(upstream, users) in &dependencies {
-                if upstream.iter().any(|id| unavailable.contains_key(id)) {
-                    for id in users {
-                        unavailable
-                            .entry(*id)
-                            .or_insert(FitOmission::UpstreamUnavailable);
-                    }
-                }
-            }
-            for group in &allocation.coalesced_groups {
-                let missing = group
-                    .predecessor_groups
-                    .iter()
-                    .any(|p| unavailable.contains_key(p))
-                    || group.inhibited_by.iter().any(|i| {
-                        group_by_key
-                            .get(i.label.as_str())
-                            .is_some_and(|id| unavailable.contains_key(id))
-                    });
-                if missing {
-                    unavailable
-                        .entry(group.group_id)
-                        .or_insert(FitOmission::UpstreamUnavailable);
-                }
-            }
-            if before == unavailable.len() {
-                break;
-            }
+            if unavailable.len() == before {break;}
         }
         ensure!(
             mode == CompilationMode::WindTunnelRapid || unavailable.is_empty(),

@@ -52,7 +52,7 @@ class RailFrameTest(unittest.TestCase):
                 {"kind": "writer", "tensor": "down.weight", "index": 0},
                 {"kind": "writer", "tensor": "down.weight", "index": 1},
             ],
-            "max_word_projection": bound, "max_reader_norm": 1.1, "amplitude": 0.125, "probe_count": 4,
+            "max_coactive_projection": 0.01, "max_word_projection": bound, "max_reader_norm": 1.1, "amplitude": 0.125, "probe_count": 4,
         }
         request = self.root / "request.json"
         request.write_text(json.dumps(self.spec))
@@ -106,6 +106,26 @@ class RailFrameTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "BF16="):
             propose_frame(request, out, self.base, device="cpu")
         self.assertFalse(out.exists())
+
+    def test_bf16_producer_and_gain_compensated_consumer_block_rounded_constraint_leaks(self):
+        for kind, operand in (("reader", {"norm_tensor": "reader_gain.weight"}), ("writer", {})):
+            with self.subTest(kind=kind):
+                request = self.request([1, -0.5, 1, 1], bound=1., receiver_gain=[0.5, 0., 0., 0.])
+                native = load_file(self.base / "decoder.safetensors")
+                native["reader_gain.weight"] = torch.zeros(4, dtype=torch.bfloat16)
+                axis = torch.tensor([6., -1., 0., 0.], dtype=torch.bfloat16)
+                native["gates.weight"] = axis[None]
+                native["down.weight"] = torch.column_stack([axis, torch.eye(4)[:, 2], torch.eye(4)[:, 3]]).bfloat16()
+                save_file(native, self.base / "decoder.safetensors")
+                self.spec["baseline"] = compute_installed_substrate(self.base)
+                self.spec["coactive_operands"] = [
+                    dict(kind=kind, tensor="gates.weight" if kind == "reader" else "down.weight", index=0, **operand),
+                    *[dict(kind="writer", tensor="down.weight", index=i) for i in [1, 2]],
+                ]
+                self.spec["max_coactive_projection"] = 1e-6
+                request.write_text(json.dumps(self.spec))
+                with self.assertRaisesRegex(ValueError, "BF16 co-active projection exceeds"):
+                    propose_frame(request, self.root / "rejected.json", self.base, device="cpu")
 
     def test_one_low_axis_reserves_reference_and_rejects_bright_data(self):
         request = self.request([1, -0.49609375, 1, 1], bound=0.01)

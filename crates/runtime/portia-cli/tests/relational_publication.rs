@@ -31,15 +31,20 @@ use std::{
 
 #[test]
 fn rust_replays_signed_bf16_qk_margins_and_rejects_a_redigested_readout_leak() -> Result<()> {
-    relational_publication(false)
+    relational_publication(false, false)
 }
 
 #[test]
 fn physically_forwards_separate_banks_on_one_installed_precursor() -> Result<()> {
-    relational_publication(true)
+    relational_publication(true, false)
 }
 
-fn relational_publication(online: bool) -> Result<()> {
+#[test]
+fn cached_joint_forward_survives_detachment_from_its_original_run_and_cache() -> Result<()> {
+    relational_publication(true, true)
+}
+
+fn relational_publication(online: bool, cached: bool) -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -216,7 +221,15 @@ fn relational_publication(online: bool) -> Result<()> {
         cmd
     };
     let manifest_path = root.join("manifest.json");
-    let output = run(&manifest_path).args(["--fit-device", "cpu"]).output()?;
+    let cache = root.join("forward-cache");
+    let mut command = run(&manifest_path);
+    if cached {
+        let warm = run(&root.join("warm.json")).args(["--fit-device", "cpu", "--stage-observation-cache"])
+            .arg(&cache).output()?;
+        assert!(warm.status.success(), "{}", String::from_utf8_lossy(&warm.stderr));
+        command.arg("--stage-observation-cache").arg(&cache);
+    }
+    let output = command.args(["--fit-device", "cpu"]).output()?;
     assert!(
         output.status.success(),
         "{}",
@@ -267,6 +280,49 @@ fn relational_publication(online: bool) -> Result<()> {
             .histories
             .iter()
             .any(|h| h.spans.last().unwrap().requested_bank == query_bank));
+        let moved = root.join("transported-stage-evidence");
+        fs::rename(fit_dir.join("stage-evidence"), &moved)?;
+        fs::remove_dir_all(&fit_dir)?;
+        if cached {
+            fs::remove_dir_all(&cache)?;
+            fs::remove_dir_all(root.join("warm.json.fit"))?;
+        }
+        let index = fs::read_dir(&moved)?.filter_map(|e| e.ok()).map(|e| e.path())
+            .find(|p| p.file_name().is_some_and(|name| name.to_string_lossy().ends_with(".stage-evidence.json")))
+            .context("missing content-addressed detached stage index")?;
+        use portia_compiler::lowering::{online::SubstrateMount, StageEvidenceArchive};
+        let installed = SubstrateMount::read(&checkpoint)?;
+        let (reopened, dirs) = StageEvidenceArchive::open_detached(&index, &installed)?;
+        assert_eq!(archive, reopened);
+        let joint = dirs.iter().map(|entry| entry.directory()).find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("joint-")))
+            .context("detached archive omitted joint physical transaction")?;
+        let response: serde_json::Value = serde_json::from_slice(&fs::read(joint.join("response.json"))?)?;
+        let tensor = response["sidecar"]["path"].as_str().context("missing joint response tensor")?;
+        let published = root.join("replayed.json");
+        let replay = run(&published).args(["--fit-device", "cpu", "--stage-archive"]).arg(&index).output()?;
+        assert!(replay.status.success(), "{}", String::from_utf8_lossy(&replay.stderr));
+        let rebuilt = WireCartridgeManifestJson::from_json_str(&fs::read_to_string(published)?)?;
+        assert_eq!(manifest.physical_executable_sha256()?, rebuilt.physical_executable_sha256()?);
+        for name in ["request.json", "response.json", "observation.json", "observed-request.json", tensor] {
+            let file = joint.join(name);
+            let original = fs::read(&file)?;
+            let mut changed = original.clone();
+            changed.push(b' ');
+            fs::write(&file, changed)?;
+            assert!(StageEvidenceArchive::open_detached(&index, &installed).is_err(), "accepted changed {name}");
+            fs::write(file, original)?;
+        }
+        let config_bytes = fs::read(checkpoint.join("config.json"))?;
+        let shard = installed.installed().files.keys().find(|k| k.ends_with(".safetensors"))
+            .context("fixture checkpoint has no weight shard")?;
+        let weight = checkpoint.join(shard);
+        let mut bytes = fs::read(&weight)?;
+        *bytes.last_mut().context("empty weight shard")? ^= 1;
+        fs::write(weight, bytes)?;
+        let other = SubstrateMount::read(&checkpoint)?;
+        assert_eq!(config_bytes, fs::read(checkpoint.join("config.json"))?);
+        assert_ne!(installed.sha256(), other.sha256());
+        assert!(StageEvidenceArchive::open_detached(&index, &other).is_err());
         return Ok(());
     }
     let independent =

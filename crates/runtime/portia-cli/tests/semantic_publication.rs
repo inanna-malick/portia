@@ -399,7 +399,7 @@ fn publish_clipboard(transported: bool) -> Result<()> {
         .map(|(s, &local)| {
             let kernel = FitKernel::SemanticDarkControl {
                 ridge: if transported { 1e-12 } else { 1e-6 },
-                margin: 2.,
+                margin: 5.,
             };
             Ok(PlannedKernel {
                 key: format!("control{s}"),
@@ -495,6 +495,7 @@ fn publish_clipboard(transported: bool) -> Result<()> {
             })
             .collect(),
         stage_replay: Some(StageEvidenceArchive {
+            selection: Default::default(),
             fit_batches: Vec::new(),
             frozen_executable_sha256: None,
             retained_groups: None,

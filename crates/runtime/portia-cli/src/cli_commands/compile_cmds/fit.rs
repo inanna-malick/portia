@@ -5,7 +5,7 @@ mod native_source;
 use anyhow::{ensure, Context, Result};
 use portia_compiler::cartridge_compile::category_v2::CategoryV2CompileInputSpec;
 use portia_compiler::cartridge_compile::gpu_fit::{
-    prepare_fit_at, publish_fit, write_json, FitSource, PreparedFit,
+    prepare_fit_at_with_knobs, FitKnobs, publish_fit, write_json, FitSource, PreparedFit,
 };
 use portia_compiler::wire::fitting::CompilationMode;
 use std::collections::BTreeSet;
@@ -57,6 +57,11 @@ enum FitInvocation {
 pub struct FitArgs {
     #[arg(skip)]
     invocation: FitInvocation,
+    /// JSON fit-only physics overrides keyed by scoped receiver or numerical operation.
+    #[arg(long, requires="compilation_mode")]
+    pub fit_knobs: Option<PathBuf>,
+    #[arg(skip)]
+    resolved_knobs: FitKnobs,
     /// Fit inhabited stages on targeted captures, or enforce release evidence coverage.
     #[arg(long,value_enum,conflicts_with_all=["emit_circuit_plan","emit_placement_request"])]
     pub compilation_mode: Option<FitMode>,
@@ -71,6 +76,18 @@ pub struct FitArgs {
     /// Installed checkpoint beneath a dynamic overlay, also used by checkpoint-dependent kernels.
     #[arg(long)]
     pub installed_checkpoint: Option<PathBuf>,
+    /// Select a physical scoped leaf or bank and its required wire producers (Rapid).
+    #[arg(long, requires_all=["installed_checkpoint","compilation_mode"],conflicts_with_all=["fit_request","fit_response","emit_fit_request"])]
+    pub enable: Vec<String>,
+    /// Omit a physical scoped leaf or bank (Rapid). A required producer cannot be disabled.
+    #[arg(long, requires_all=["installed_checkpoint","compilation_mode"],conflicts_with_all=["fit_request","fit_response","emit_fit_request"])]
+    pub disable: Vec<String>,
+    /// Reuse hash-verified physical stage forwards across online fits.
+    #[arg(long, requires_all=["installed_checkpoint","compilation_mode"], conflicts_with_all=["fit_request","fit_response","emit_fit_request"])]
+    pub stage_observation_cache: Option<PathBuf>,
+    /// Reopen a detached stage-evidence manifest. Fit overrides reuse matching original forwards.
+    #[arg(long, requires_all=["installed_checkpoint","compilation_mode"], conflicts_with_all=["fit_request","fit_response","emit_fit_request"])]
+    pub stage_archive: Option<PathBuf>,
     /// Device for the synchronous numerical fit.
     #[arg(long, value_enum)]
     pub fit_device: Option<FitDevice>,
@@ -96,14 +113,14 @@ fn prepare_for_stage(
     mode: CompilationMode,
     dir: &Path,
     category: Option<&CategoryV2CompileInputSpec>,
-    replay:Option<(&StageEvidenceArchive,&Path)>, groups:Option<&BTreeSet<usize>>, installed:Option<&Path>,
+    replay:Option<(&StageEvidenceArchive,&Path)>, groups:Option<&BTreeSet<usize>>, installed:Option<&Path>, knobs: &FitKnobs,
 ) -> Result<PreparedFit> {
     if let Some(raw) =
         portia_compiler::cartridge_compile::category_v2::topic_fence::read_capture(path)?
     {
         let (plan, mut evidence) = raw.author(path)?;
         if let Some((archive,_))=replay {evidence.stage_replay=Some(archive.clone());}
-        return prepare_fit_at(
+        return prepare_fit_at_with_knobs(
             &FitSource {
                 input: path,
                 plan: &plan,
@@ -116,7 +133,7 @@ fn prepare_for_stage(
                 scoped_gates: Default::default(),
             },
             mode,
-            dir, &BTreeSet::new(), groups,replay.map(|(_,p)|p),
+            dir, &BTreeSet::new(), groups,replay.map(|(_,p)|p),knobs,
         );
     }
     if let Some(spec) = category {
@@ -128,7 +145,7 @@ fn prepare_for_stage(
         let native_leaves=options.slot_obligations.iter()
             .filter(|ob|ob.physical_capture.is_some() || ob.contrastive_stance.is_some())
             .map(|ob|ob.obligation_id.clone()).collect();
-        return prepare_fit_at(
+        return prepare_fit_at_with_knobs(
             &FitSource {
                 plan,
                 input: path,
@@ -146,7 +163,7 @@ fn prepare_for_stage(
                 obligations: &[],
             },
             mode,
-            dir,&native_leaves,groups,replay.map(|(_,p)|p),
+            dir,&native_leaves,groups,replay.map(|(_,p)|p),knobs,
         );
     }
     let mut spec = portia_sql::recipes::read_sql_fit_capture(path, installed)?;
@@ -157,7 +174,7 @@ fn prepare_for_stage(
         .context("missing authored SQL plan")?;
     let plan: portia_sql::recipes::LoweredSqlCircuitPlan = serde_json::from_str(raw.get())?;
     let native_leaves=spec.slot_obligations.iter().filter(|ob|ob.physical_capture.is_some() || ob.contrastive_stance.is_some()).map(|ob|ob.obligation_id.clone()).collect();
-    prepare_fit_at(
+    prepare_fit_at_with_knobs(
         &FitSource {
             plan: plan.lowered(),
             input: path,
@@ -177,8 +194,41 @@ fn prepare_for_stage(
             obligations: spec.obligations.as_deref().unwrap_or(&[]),
         },
         mode,
-        dir,&native_leaves,groups,replay.map(|(_,p)|p),
+        dir,&native_leaves,groups,replay.map(|(_,p)|p),knobs,
     )
+}
+
+fn read_fit_knobs(path: &Path, output: &Path, mode: FitMode) -> Result<FitKnobs> {
+    ensure!(matches!(mode, FitMode::WindTunnelRapid), "--fit-knobs requires wind-tunnel-rapid");
+    let source = path.canonicalize().with_context(|| format!("opening --fit-knobs {}", path.display()))?;
+    ensure!(!output.exists() || source != output.canonicalize()?, "fit output overwrites --fit-knobs");
+    let knobs: FitKnobs = serde_json::from_reader(std::fs::File::open(&source)?)
+        .with_context(|| format!("reading --fit-knobs {}", source.display()))?;
+    ensure!(!knobs.is_empty(), "empty --fit-knobs file");
+    Ok(knobs)
+}
+
+#[cfg(test)]
+mod knob_input_tests {
+    use super::*;
+
+    #[test]
+    fn fit_knobs_require_distinct_input_and_rapid_mode() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let input = dir.path().join("knobs.json");
+        let output = dir.path().join("output.json");
+        let rapid = FitMode::WindTunnelRapid;
+        assert!(read_fit_knobs(&input, &output, rapid).is_err());
+        std::fs::write(&input, r#"{"operations":{"pin":{"ridge":0.0001}}}"#)?;
+        assert!(read_fit_knobs(&input, &output, rapid).is_ok());
+        assert!(read_fit_knobs(&input, &input, rapid).is_err());
+        assert!(read_fit_knobs(&input, &output, FitMode::ReleaseSealed).is_err());
+        for raw in ["{}", r#"{"owners":{}}"#, r#"{"leaves":{"pin":{"ridge":1}}}"#] {
+            std::fs::write(&input, raw)?;
+            assert!(read_fit_knobs(&input, &output, rapid).is_err());
+        }
+        Ok(())
+    }
 }
 
 fn realize_native(input:&Path,prepared:&PreparedFit,installed:Option<&Path>)->Result<Option<NativeRealization>> {
@@ -191,6 +241,14 @@ fn realize_native(input:&Path,prepared:&PreparedFit,installed:Option<&Path>)->Re
 }
 
 pub(super) fn compile(input: &Path, out: &Path, args: &FitArgs, mode: FitMode, read_only: bool) -> Result<()> {
+    let selected = !args.enable.is_empty() || !args.disable.is_empty();
+    ensure!(!selected || CompilationMode::from(mode)==CompilationMode::WindTunnelRapid, "operator stage selection is Rapid-only");
+    let parsed;
+    let args = if let Some(path) = &args.fit_knobs {
+        let knobs = read_fit_knobs(path, out, mode)?;
+        parsed = FitArgs { resolved_knobs: knobs, ..args.clone() };
+        &parsed
+    } else { args };
     if read_only {
         let spec=portia_sql::recipes::read_sql_capture(input)?;
         ensure!(spec.obligations.as_ref().is_some_and(|obs| obs.iter().all(|ob| ob.expected_mode!=Some(portia_core::Mode::Write))), "read-only publication requires a captured SQL plan with write obligations excluded");
@@ -217,10 +275,11 @@ pub(super) fn compile(input: &Path, out: &Path, args: &FitArgs, mode: FitMode, r
             .is_some_and(|p| p.grammar_only.is_some())
         {
             ensure!(
-                !args.emit_fit_request
+                args.fit_knobs.is_none() && !args.emit_fit_request
                     && args.fit_request.is_none()
                     && args.fit_response.is_none()
-                    && args.fit_device.is_none(),
+                    && args.fit_device.is_none()
+                    && args.stage_observation_cache.is_none() && args.stage_archive.is_none() && !selected,
                 "grammar-only release has no numerical fit request, response or device"
             );
             let installed = args
@@ -261,7 +320,7 @@ pub(super) fn compile(input: &Path, out: &Path, args: &FitArgs, mode: FitMode, r
     let args = bound.as_ref().unwrap_or(args);
     std::fs::create_dir_all(dir)?;
     if args.emit_fit_request {
-        let prepared = prepare_for_stage(input, mode.into(), dir, category.as_ref(),None,None,args.installed_checkpoint.as_deref())?;
+        let prepared = prepare_for_stage(input, mode.into(), dir, category.as_ref(),None,None,args.installed_checkpoint.as_deref(),&args.resolved_knobs)?;
         prepared.check_output(out, args.installed_checkpoint.as_deref(), &[])?;
         ensure!(!prepared.request.stages.is_empty(), "native-only compilation does not issue a numerical request");
         return write_json(out, &prepared.request);
@@ -277,7 +336,7 @@ pub(super) fn compile(input: &Path, out: &Path, args: &FitArgs, mode: FitMode, r
                 r.parent()
                     .filter(|p| !p.as_os_str().is_empty())
                     .unwrap_or(Path::new(".")),
-                category.as_ref(), None,None,args.installed_checkpoint.as_deref(),
+                category.as_ref(), None,None,args.installed_checkpoint.as_deref(),&args.resolved_knobs,
             )?,
         ),
         (Some(_), None) | (None, Some(_)) => anyhow::bail!("offline fitting requires both the archived request and response"),
@@ -295,11 +354,21 @@ pub(super) fn compile(input: &Path, out: &Path, args: &FitArgs, mode: FitMode, r
                 .tempdir_in(work)?
                 .keep();
             if let Some(layout)=staged::layout(input,category.as_ref(),args.installed_checkpoint.as_deref())? {
-                return staged::run(input,mode.into(),&saved,category.as_ref(),args,out,layout);
+                if let Some(file) = &args.stage_archive {
+                    let file = file.canonicalize()?;
+                    native_source::protect(out, file.parent().context("stage archive requires a parent directory")?)?;
+                    if args.fit_knobs.is_none() && !selected {
+                        return staged::reproduce(input, mode.into(), &saved, category.as_ref(), args, out, layout, &file);
+                    }
+                }
+                return staged::run(input,mode.into(),&saved,category.as_ref(),args,out,layout.with_fit_knobs(&args.resolved_knobs)?);
             }
+            ensure!(args.stage_archive.is_none(), "--stage-archive requires registered stage histories");
+            ensure!(!selected,"--enable/--disable require registered online physical stage histories");
+            ensure!(args.stage_observation_cache.is_none(), "--stage-observation-cache requires a capture with registered online stage histories");
             let req = saved.join("request.json");
             let rsp = saved.join("response.json");
-            let prepared = prepare_for_stage(input, mode.into(), &saved, category.as_ref(),None,None,args.installed_checkpoint.as_deref())?;
+            let prepared = prepare_for_stage(input, mode.into(), &saved, category.as_ref(),None,None,args.installed_checkpoint.as_deref(),&args.resolved_knobs)?;
             prepared.check_output(out, args.installed_checkpoint.as_deref(), &[])?;
             if prepared.request.stages.is_empty() {
                 let native=realize_native(input,&prepared,args.installed_checkpoint.as_deref())?;
