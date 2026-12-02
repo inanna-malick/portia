@@ -498,12 +498,13 @@ fn emit_group_entries(out: &mut String, p: &str, tag: usize) {
 
 struct SharedPost {
     empty: ScopedColumnTyping,
+    share_keys: bool,
     keys: Vec<[Option<String>; 4]>,
     mask: u64,
 }
 
 impl SharedPost {
-    fn new(dialect: SqlDialectKind, width: usize) -> Self {
+    fn new(dialect: SqlDialectKind, width: usize, share_keys: bool) -> Self {
         Self {
             empty: ScopedColumnTyping {
                 dialect,
@@ -513,6 +514,7 @@ impl SharedPost {
                 text_col_ref_rhs: None,
                 bool_col_ref_rhs: None,
             },
+            share_keys,
             keys: Vec::new(),
             mask: (1_u64 << width) - 1,
         }
@@ -578,6 +580,179 @@ impl SharedPost {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SourceShape<'a> {
+    nested: bool,
+    inherited: bool,
+    before_on: &'a str,
+    after_on: &'a str,
+}
+
+struct Grade {
+    entry: String,
+    ending: String,
+    before_on: String,
+    after_on: String,
+}
+
+fn source_grades(up: &str, post: &str, nested: bool) -> Vec<Grade> {
+    let mut grades = Vec::new();
+    if nested {
+        for budget in SubqueryBudget::ALL {
+            let depth = budget.prefix();
+            let stem = format!("{post}{depth}nested_");
+            for kind in ["sc", "agg", "grp"] {
+                grades.push(Grade {
+                    entry: format!("wq_{depth}using_{kind}"),
+                    ending: format!("{stem}end_{kind}"),
+                    before_on: format!("wide_{depth}nested_on"),
+                    after_on: format!("wide_{stem}on"),
+                });
+            }
+        }
+    } else {
+        for kind in ["sc", "agg", "grp"] {
+            for end in ["core", "ord"] {
+                grades.push(Grade {
+                    entry: format!("{up}f_{kind}_{end}"),
+                    ending: format!("{post}f_{kind}_{end}"),
+                    before_on: "wide_on".into(),
+                    after_on: format!("{post}on"),
+                });
+            }
+        }
+    }
+    grades
+}
+
+/// The source word holds the projection/depth grade until a constraint or
+/// ending needs the table names. Its caller still retains the original word.
+fn grade_dispatch<'a>(
+    out: &mut String,
+    name: &str,
+    mask: u64,
+    rules: impl Iterator<Item = &'a str>,
+) {
+    let mut groups: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (grade, rule) in rules.enumerate() {
+        groups.entry(rule).or_default().push(grade);
+    }
+    let op = format!("bit_and({mask:#x})");
+    if groups.len() == 1 {
+        let target = *groups.first_key_value().expect("at least one SQL grade").0;
+        apply_word(out, name, target, &op);
+        return;
+    }
+    let mut arms = Vec::new();
+    for (target, grades) in groups {
+        let first = grades[0];
+        let last = *grades.last().expect("group has a grade");
+        let to = format!("{name}_{first}");
+        let _ = writeln!(out, "{to}::_: {target}::_ %if le(_, 0xffffffffffffffff)");
+        // Each ON depth has three adjacent grades. Endings have one.
+        debug_assert_eq!(last - first + 1, grades.len());
+        let cond = if first == last {
+            format!("eq([{GROUP_SHIFT}:64], {first})")
+        } else {
+            format!("and(ge([{GROUP_SHIFT}:64], {first}), le([{GROUP_SHIFT}:64], {last}))")
+        };
+        arms.push(format!("{to}::{op} %if {cond}"));
+    }
+    let _ = writeln!(out, "{name}::_: {}", arms.join(" | "));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_using_from(
+    out: &mut String,
+    up: &str,
+    post: &str,
+    top: bool,
+    physical_mask: Option<u64>,
+    nested: &mut BTreeMap<String, Vec<String>>,
+    mut sources: impl FnMut(&mut String, &str, &str, SourceShape<'_>) -> Vec<String>,
+) {
+    for inner in [false, true] {
+        if !inner && !top {
+            continue;
+        }
+        let grades = source_grades(up, post, inner);
+        let owner = format!("{up}{}", if inner { "inner" } else { "outer" });
+        if let Some(mask) = physical_mask {
+            let before = format!("wide_{owner}_b");
+            let after = format!("wide_{owner}_a");
+            let end = format!("{owner}_e");
+            let shape = SourceShape {
+                nested: inner,
+                inherited: true,
+                before_on: &before,
+                after_on: &after,
+            };
+            let arms = sources(out, &owner, &end, shape);
+            if arms.is_empty() {
+                continue;
+            }
+            grade_dispatch(
+                out,
+                &before,
+                mask,
+                grades.iter().map(|g| g.before_on.as_str()),
+            );
+            grade_dispatch(
+                out,
+                &after,
+                mask,
+                grades.iter().map(|g| g.after_on.as_str()),
+            );
+            grade_dispatch(out, &end, mask, grades.iter().map(|g| g.ending.as_str()));
+            let _ = writeln!(
+                out,
+                "{owner}::_: ( {} ) %if le(_, 0xffffffffffffffff)",
+                arms.join(" | ")
+            );
+            for (i, grade) in grades.iter().enumerate() {
+                let tag = (i as u64) << GROUP_SHIFT;
+                let enter = format!("{owner}_{i}");
+                let _ = writeln!(out, "{enter}::_: {owner}::_ %if le(_, 0xffffffffffffffff)");
+                if inner {
+                    nested
+                        .entry(grade.entry.clone())
+                        .or_default()
+                        .push(format!("{enter}::bit_or({tag:#x})"));
+                } else {
+                    let _ = writeln!(out, "{}: K_FROM {enter}::{tag:#x}", grade.entry);
+                }
+            }
+        } else {
+            for (i, grade) in grades.iter().enumerate() {
+                let source = format!("{owner}_{i}");
+                let shape = SourceShape {
+                    nested: inner,
+                    inherited: inner,
+                    before_on: &grade.before_on,
+                    after_on: &grade.after_on,
+                };
+                let arms = sources(out, &source, &grade.ending, shape);
+                if arms.is_empty() {
+                    continue;
+                }
+                if inner {
+                    let _ = writeln!(
+                        out,
+                        "{source}::_: ( {} ) %if le(_, 0xffffffffffffffff)",
+                        arms.join(" | ")
+                    );
+                    nested
+                        .entry(grade.entry.clone())
+                        .or_default()
+                        .push(format!("{source}::_"));
+                } else {
+                    let _ = writeln!(out, "{}: K_FROM ( {} )", grade.entry, arms.join(" | "));
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_lazy_using_scope(
     out: &mut String,
@@ -595,7 +770,7 @@ fn emit_lazy_using_scope(
     top: bool,
     compact: &mut Option<SharedPost>,
     nested: &mut BTreeMap<String, Vec<String>>,
-    mut scoped_sources: impl FnMut(&mut String, &str, &str, Option<SubqueryBudget>) -> Vec<String>,
+    scoped_sources: impl FnMut(&mut String, &str, &str, SourceShape<'_>) -> Vec<String>,
 ) {
     let pairs_slice: Vec<(&str, &str)> = using_cols
         .iter()
@@ -610,16 +785,19 @@ fn emit_lazy_using_scope(
     );
     if let Some(wide) = wide_typing {
         let p = format!("{up}post_");
-        let tag = compact.as_mut().and_then(|pool| {
-            let (extra, _, _) = extend_typing_with_using_terms(
-                &pool.empty,
-                partition,
-                involved_schemas,
-                &pairs_slice,
-                dialect,
-            );
-            pool.register(extra)
-        });
+        let tag = compact
+            .as_mut()
+            .filter(|pool| pool.share_keys)
+            .and_then(|pool| {
+                let (extra, _, _) = extend_typing_with_using_terms(
+                    &pool.empty,
+                    partition,
+                    involved_schemas,
+                    &pairs_slice,
+                    dialect,
+                );
+                pool.register(extra)
+            });
         if let Some(tag) = tag {
             // These private boundaries are the only callers that apply a
             // group tag. Their recursive expression callees use identity.
@@ -634,34 +812,17 @@ fn emit_lazy_using_scope(
             );
             emit_post_exprs(out, &p, &post, false);
         }
-        for budget in SubqueryBudget::ALL {
-            let depth = budget.prefix();
-            let name = format!("{p}{depth}nested_");
-            for kind in ["sc", "agg", "grp"] {
-                let source = format!("{name}source_{kind}");
-                let arms = scoped_sources(out, &source, &format!("{name}end_{kind}"), Some(budget));
-                if !arms.is_empty() {
-                    let _ = writeln!(
-                        out,
-                        "{source}::_: ( {} ) %if le(_, 0xffffffffffffffff)",
-                        arms.join(" | ")
-                    );
-                    nested
-                        .entry(format!("wq_{depth}using_{kind}"))
-                        .or_default()
-                        .push(format!("{source}::_"));
-                }
-            }
-        }
+        emit_using_from(
+            out,
+            up,
+            &p,
+            top,
+            compact.as_ref().map(|p| p.mask),
+            nested,
+            scoped_sources,
+        );
         if !top {
             return;
-        }
-        for kind in ["sc", "agg", "grp"] {
-            for end in ["core", "ord"] {
-                let f = format!("{up}f_{kind}_{end}");
-                let branches = scoped_sources(out, &f, &format!("{p}f_{kind}_{end}"), None);
-                let _ = writeln!(out, "{f}: K_FROM ( {} )", branches.join(" | "));
-            }
         }
     } else {
         emit_using_tails(out, up, Some(clause_nt));
@@ -751,8 +912,8 @@ pub(super) fn emit_shared_using_pair_rules(
     let multiple_groups = pairs.first().is_some_and(|first| {
         all_shared.is_some() || pairs.iter().any(|pair| pair.group_idx != first.group_idx)
     });
-    let mut compact = (wide_typing.is_some() && multiple_groups && rel_specs.len() <= GROUP_SHIFT)
-        .then(|| SharedPost::new(dialect, rel_specs.len()));
+    let mut compact = (wide_typing.is_some() && rel_specs.len() <= GROUP_SHIFT)
+        .then(|| SharedPost::new(dialect, rel_specs.len(), multiple_groups));
     let mut nested = BTreeMap::new();
     let mut group_clauses: BTreeMap<usize, Vec<String>> = BTreeMap::new();
     let mut group_meta: BTreeMap<usize, (Vec<&TableSchema>, Vec<DiscoveredUsingCol>)> =
@@ -897,7 +1058,7 @@ pub(super) fn emit_shared_using_pair_rules(
             top,
             &mut compact,
             &mut nested,
-            |out, source, ending, budget| {
+            |out, source, ending, shape| {
                 let finish = format!("{source}_chain_end");
                 let _ = writeln!(
                     out,
@@ -906,10 +1067,10 @@ pub(super) fn emit_shared_using_pair_rules(
                 entry
                     .branches
                     .iter()
-                    .filter(|(_, _, top, inner)| if budget.is_some() { *inner } else { *top })
+                    .filter(|(_, _, top, inner)| if shape.nested { *inner } else { *top })
                     .map(|(branch, indices, _, _)| {
                         let mask = indices.iter().fold(0_u64, |mask, &i| mask | (1_u64 << i));
-                        let arg = if budget.is_some() {
+                        let arg = if shape.inherited {
                             format!("bit_or({mask:#x})")
                         } else {
                             format!("{mask:#x}")
@@ -963,8 +1124,8 @@ pub(super) fn emit_shared_using_pair_rules(
             true,
             &mut compact,
             &mut nested,
-            |out, f, ending, budget| {
-                if let Some(budget) = budget {
+            |out, f, ending, shape| {
+                if shape.nested {
                     use super::analytical::joins::{
                         Chain, Prefix, RequiredAlias, ScopedDeclarations, Sources,
                     };
@@ -972,13 +1133,12 @@ pub(super) fn emit_shared_using_pair_rules(
                         bare: true,
                         other: None,
                     };
-                    let depth = budget.prefix();
-                    let on = format!("wide_uk_all_post_{depth}nested_on");
+
                     let chain = Chain {
                         first: bare,
                         later: bare,
                         alias: RequiredAlias::None,
-                        constraint: &on,
+                        constraint: shape.after_on,
                         cross: false,
                         max: 3,
                     };
@@ -1011,14 +1171,23 @@ pub(super) fn emit_shared_using_pair_rules(
                         })
                         .collect();
                 }
-                shared_source.emit_with_ending(
+                let names = shared_source.emit_scoped(
                     out,
                     &format!("{f}_source"),
                     rel_specs,
                     aliases,
                     None,
                     Some(ending),
-                )
+                    super::analytical::joins::ScopedDeclarations {
+                        inherit_outer: shape.inherited,
+                        ..Default::default()
+                    },
+                );
+                if shape.inherited {
+                    names.into_iter().map(|n| format!("{n}::_")).collect()
+                } else {
+                    names
+                }
             },
         );
         head_prefixes.push("uk_all_".to_string());
@@ -1054,26 +1223,19 @@ pub(super) fn emit_shared_using_pair_rules(
             top,
             &mut compact,
             &mut nested,
-            |out, f, ending, budget| {
+            |out, f, ending, shape| {
                 let mut branches = Vec::new();
-                let (before, after) = match budget {
-                    Some(budget) => (
-                        format!("wide_{}nested_on", budget.prefix()),
-                        format!("wide_{up}post_{}nested_on", budget.prefix()),
-                    ),
-                    None => ("wide_on".to_string(), format!("{up}post_on")),
-                };
-                let arg = if budget.is_some() { "_" } else { "0" };
+                let arg = if shape.inherited { "_" } else { "0" };
                 for pair in pairs.iter().filter(|pair| pair.group_idx == *g_idx) {
                     let name = format!("{f}_{}_{}", pair.i, pair.j);
                     let scope = PairScope {
-                        aliases: budget.is_none() && analytical_aliases,
-                        need_unread: budget.is_none()
+                        aliases: !shape.nested && analytical_aliases,
+                        need_unread: !shape.nested
                             && require_unread
                             && !rel_specs[pair.i].allowed_single
                             && !rel_specs[pair.j].allowed_single,
-                        before_on: &before,
-                        after_on: &after,
+                        before_on: shape.before_on,
+                        after_on: shape.after_on,
                     };
                     if emit_scoped_pair_sources(out, &name, pair, rel_specs, scope, ending) {
                         branches.push(format!("{name}::{arg}"));
