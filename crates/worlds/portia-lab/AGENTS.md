@@ -27,7 +27,7 @@ A receipt carries the displayed request, acknowledged actions and observations, 
 
 `ProceduralTreeSweepReport` contains `ScenarioNodeReceipt` entries, the selected decode policy, `source_tree_shape`, stratified scores, and `parent_kv` counts for cold, resident and replayed entries. `scenario_tree/scoreboard/` computes operational room and complete-unbroken-world totals. Read `passed`, `fully_observed` and `available` together to account for ungraded rooms. `overall.pass_rate` uses graded rooms. `scenario_tree/progress.rs` reports completions to stderr. `--progress-file PATH` writes separate atomic snapshots with depth, nodes released and completed, pass/fail counts, active work and elapsed time. `--failures-jsonl` exports failure packets.
 
-## Calibration and rollout capture
+## Calibration capture and DAgger rollout import
 
 A calibration bank uses `WorldPartition::CalibrationTrain` and at most `MAX_ORACLE_TRAIN_EPISODES` independent worlds. Fit and guard keep distinct physical world seeds. A physical projection retains its SQLite and pair-neutral digests. A capture work unit spans one tree and resets its prefix cache at the tree boundary. `PreThinkWithPlan` and `PostThinkDirect` use their own measured turn wire and token boundaries.
 
