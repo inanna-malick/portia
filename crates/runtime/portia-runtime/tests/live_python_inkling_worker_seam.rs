@@ -74,6 +74,10 @@ fn resolve_venv_python(ws_root: &Path) -> PathBuf {
     PathBuf::from("python3")
 }
 
+fn seam_omp_threads() -> std::ffi::OsString {
+    std::env::var_os("OMP_NUM_THREADS").unwrap_or_else(|| "2".into())
+}
+
 /// Materialize miniature `D = 64`, `24 -> 48`-visit `Inkling2LoopForCausalLM` + `200,058`-vocab
 /// `PreTrainedTokenizerFast` + synthetic `"12@1"` / `"17@2"` sidecar cartridge JSON in `temp_root`.
 fn materialize_miniature_inkling_fixture(temp_root: &Path) -> (PathBuf, PathBuf) {
@@ -97,7 +101,7 @@ save_miniature_inkling_checkpoint(Path(sys.argv[2]))
         .arg(&ckpt_dir)
         .env("TRANSFORMERS_NO_TORCHVISION", "1")
         .env("TRANSFORMERS_NO_TF", "1")
-        .env("OMP_NUM_THREADS", "2")
+        .env("OMP_NUM_THREADS", seam_omp_threads())
         .status()
         .expect("spawn python helper to materialize miniature Inkling checkpoint");
     assert!(
@@ -681,7 +685,7 @@ fn live_rust_stdio_client_to_python_inkling_worker_end_to_end_seam() {
     std::env::set_var("PORTIA_DEVICE", "cpu");
     std::env::set_var("PORTIA_DTYPE", "float32");
     std::env::set_var("PORTIA_TORCH_COMPILE", "0");
-    std::env::set_var("OMP_NUM_THREADS", "2");
+    std::env::set_var("OMP_NUM_THREADS", seam_omp_threads());
 
     let temp = tempfile::tempdir().expect("create tempdir");
     let (ckpt_dir, cart_path) = materialize_miniature_inkling_fixture(temp.path());

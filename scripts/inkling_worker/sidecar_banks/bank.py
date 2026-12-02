@@ -7,6 +7,7 @@ import torch.nn as nn
 
 from .. import sidecar_banks as _pkg
 from .manifest import _ManifestLoader
+from .brakes import bind_brakes
 
 
 _CANONICAL_EXO_ROLES: frozenset[str] = frozenset(
@@ -31,6 +32,8 @@ class VisitStepSidecarBank(_ManifestLoader):
         up_cap: float = 25.0,
     ) -> None:
         self.verified_release = None
+        self._brakes = None
+        self._braked_backbone = None
         self.topology = topology
         self.gate_cap = float(gate_cap)
         self.up_cap = float(up_cap)
@@ -73,7 +76,10 @@ class VisitStepSidecarBank(_ManifestLoader):
 
     @property
     def is_mounted(self) -> bool:
-        return bool(self.verified_release or self._by_bank or self._permanent_static or self._vocab_patches)
+        return bool(self._brakes or self.verified_release or self._by_bank or self._permanent_static or self._vocab_patches)
+
+    def effective_model(self, stock):
+        return stock if self._braked_backbone is None else self._braked_backbone
 
     def resolve_bank_key(self, bank: Any) -> str:
         if bank is None:
@@ -171,6 +177,9 @@ class VisitStepSidecarBank(_ManifestLoader):
         lm_inner = getattr(tm, "language_model", None)
         if lm_inner is not None:
             tm = lm_inner
+        if self._brakes is not None:
+            self._braked_backbone = bind_brakes(model, self._brakes)
+            tm = self._braked_backbone.text_model
         self._bound_embed_mod = getattr(tm, "embed_tokens", None) or getattr(tm, "embed", None)
         self._bound_lm_head = getattr(model, "lm_head", None) or getattr(getattr(model, "llm", None), "unembed", None)
 
@@ -238,6 +247,7 @@ class VisitStepSidecarBank(_ManifestLoader):
 
     def unbind_model(self) -> None:
         """Detach cached module pointers (`embed.weight` and `lm_head.weight` were never mutated)."""
+        self._braked_backbone = None
         self._embed_lut = None
         self._embed_patch_matrix = None
         self._unembed_patch_ids = None

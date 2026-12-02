@@ -112,6 +112,7 @@ pub fn inkling_subcommand(action: InklingSubcommand) -> Result<()> {
             }
             Ok(())
         }
+        InklingSubcommand::Compile(args) => staged::compile(args),
         InklingSubcommand::CompileManifest(args) => manifest::compile_manifest(args),
         InklingSubcommand::ExtractSkeleton {
             checkpoint_dir,

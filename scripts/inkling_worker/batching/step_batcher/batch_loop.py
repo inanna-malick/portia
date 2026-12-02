@@ -223,7 +223,7 @@ class _BatchLoop:
         topo = self.engine.topology
         loop_start = topo.prelude_layers
         loop_end = loop_start + topo.loop_layers
-        tm = self.engine.text_model
+        tm = sb._braked_backbone.text_model if sb._braked_backbone is not None else self.engine.text_model
 
         for layer_idx in range(topo.total_physical_layers):
             is_loop = loop_start <= layer_idx < loop_end
@@ -338,8 +338,20 @@ class _BatchLoop:
         """Step `B >= 1` active `q_len = 1` decode cursors in one `[B, 1, D]` trunk/MoE/LM-head pass."""
         if not cursors:
             return []
-
         eng = self.engine
+        groups: dict[int, list[tuple[int, BatchStepCursor]]] = {}
+        for idx, cur in enumerate(cursors):
+            sb = cur.sidecar_bank if cur.sidecar_bank is not None else eng._effective_sidecar_bank_for_slot(cur.slot)
+            model = sb.effective_model(eng.model)
+            groups.setdefault(id(model), []).append((idx, cur))
+        if len(groups) > 1:
+            # Sharing an MoE forward requires the same physical router/attention parameters.
+            ordered = []
+            for group in groups.values():
+                outputs = self.step_decode_batch([cur for _, cur in group])
+                ordered.extend((idx, item) for (idx, _), item in zip(group, outputs, strict=True))
+            return [item for _, item in sorted(ordered, key=lambda pair: pair[0])]
+
         cfg = eng.text_config
         topo = eng.topology
         dev = eng.device
@@ -622,7 +634,7 @@ class _BatchLoop:
                 )
                 position_ids = pos_ids_per_slot[0] if b_sz == 1 else _pkg.torch.cat(pos_ids_per_slot, dim=0)
                 pass_out = _pkg.run_48_visit_pass(
-                    eng.model,
+                    model,
                     input_ids,
                     position_ids=position_ids,
                     use_cache=False,

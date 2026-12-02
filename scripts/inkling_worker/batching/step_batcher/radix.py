@@ -563,7 +563,7 @@ class _SiblingsRadixStep:
             return v_res
 
         out_pass = _pkg.run_48_visit_pass(
-            self.eng.model,
+            self.eff_sb.effective_model(self.eng.model),
             inp_batch,
             cache=self.radix_cache,
             use_cache=True,

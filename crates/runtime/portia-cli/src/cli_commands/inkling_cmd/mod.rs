@@ -5,6 +5,8 @@
 //! Two-Ticket `CaptureSpec ⋈ PatchEvalSpec` Lab execution bridge (`D1 & D2`).
 
 mod manifest;
+mod stage_worker;
+mod staged;
 pub use manifest::CompileManifestArgs;
 
 use anyhow::{bail, Context, Result};
@@ -23,7 +25,7 @@ use portia_compiler::inkling::{
     SkeletonSimulationReport, SkeletonSurgerySpec, DEFAULT_CONFORMAL_ALPHA,
     DEFAULT_HIPPOCRATIC_KL_H_BUDGET_NATS, INKLING_HIDDEN_SIZE, INKLING_MOE_INTERMEDIATE_SIZE,
 };
-use portia_compiler::model_identity::{resolve_default_worker_python, INKLING_2_MINI_MODEL_ID};
+use portia_compiler::model_identity::INKLING_2_MINI_MODEL_ID;
 use portia_compiler::numerics::StateMatrix;
 use portia_compiler::wire::{WireSiteCartridgeManifestJson, WireVocabChannelPatchJson};
 use portia_core::coords::{LayerMap, LoopSiteCoord, VisitStepIndex};
@@ -42,7 +44,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -223,6 +224,8 @@ pub enum InklingSubcommand {
         #[arg(long, default_value_t = false)]
         patch_exo_tokenizer: bool,
     },
+    /// Fit loop-visit banks against predecessor-mounted histories.
+    Compile(staged::CompileArgs),
     /// Compile a two-tier `Inkling-2-Mini` `WireSiteCartridgeManifestJson` from a serialized `InklingFullStackManifestSpec` JSON file or a `D1` `lab-capture` bundle directory (`anchors.parquet` + `states.safetensors`).
     #[command(name = "compile-manifest")]
     CompileManifest(CompileManifestArgs),

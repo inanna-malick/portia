@@ -103,7 +103,7 @@ def capture_visit48_safetensors(
     if not all_token_ids:
         raise ValueError("capture_visit48_safetensors received zero tokens across spans")
 
-    backbone = _pkg.unwrap_inkling_text_backbone(engine.model)
+    backbone = _pkg.unwrap_inkling_text_backbone(active_sb.effective_model(engine.model))
     tm = backbone.text_model
     cfg = backbone.text_config
     dev = engine.device

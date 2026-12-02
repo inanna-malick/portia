@@ -54,6 +54,12 @@ portia-cli export-safetensors --checkpoint-dir "$snapshot" --cartridge-json thin
   --include-bank ThinkingStance --out-dir "$export_dir"
 ```
 
+## Inkling compilation
+
+`inkling compile-manifest --bundle-dir DIR` compiles a D1 Parquet generation. For physical stage captures, `inkling compile --capture-json FILE --checkpoint-dir DIR --compilation-mode wind-tunnel-rapid --stage-archive FILE --out-json FILE` runs the selected stages against one resident checkpoint. Each forward starts with fresh KV and follows the recorded token-bank history. Repeat `--enable` and `--disable` to select Rapid targets. Rapid accepts `--fit-knobs FILE`. ReleaseSealed checks the full recipe and disjoint Guard evidence with fixed fit controls. The manifest's adjacent `.stages.json` file records the stage measurements and load counts. [Staged CLI](src/cli_commands/inkling_cmd/staged.rs) · [Inkling compiler](../../compiler/portia-compiler-inkling/AGENTS.md)
+
+For offline refits, pass the existing `--stage-archive FILE` and its matching `--skeleton-safetensors FILE` with the capture. The CLI verifies the archived requests and loads the sparse geometry once. A refit that needs an uncached physical observation requires the checkpoint. `scripts/package_portable_linux_bins.sh --with-scripts` installs this command and the worker scripts together. [Package script](../../../scripts/package_portable_linux_bins.sh)
+
 ## Verification
 
 ```sh
