@@ -53,7 +53,10 @@ impl Source {
             .iter()
             .map(|u| digest(&(u.tree.as_ref(), &u.node_ids, &u.fold)))
             .collect::<Result<_>>()?;
-        let checkpoint = InstalledSubstrate::read(&setup.checkpoint_dir)?;
+        let checkpoint = match &setup.rollout_acquisition {
+            Some((installed, _)) => installed.clone(),
+            None => InstalledSubstrate::read(&setup.checkpoint_dir)?,
+        };
         let mut known_invocations = true;
         let mut worker_slots = BTreeMap::new();
         let mut producers = BTreeMap::<u32, String>::new();

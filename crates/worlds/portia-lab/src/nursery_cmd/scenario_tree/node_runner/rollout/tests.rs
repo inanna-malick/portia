@@ -72,6 +72,33 @@ fn calibration_rollout_seal_binds_workers_weights_consumed_tokens_and_room_turns
         }
     }))?;
     let source = RecordedSqlSource::measure(&prov, &installed)?;
+    // An SSH lane names a worker-only path. Its optional runtime_metadata receipt
+    // carries the native file inventory, independently of the coordinator mount.
+    let mut remote_provenance = prov.clone();
+    remote_provenance.resolved_model_path = Some("/remote-only/private/model".into());
+    let response = serde_json::json!({
+        "status": "runtime_metadata", "provenance": remote_provenance, "executable_ready": true,
+        "available_banks": [], "installed_substrate": installed,
+    });
+    let reply_file = dir.path().join("remote-reply.json");
+    fs::write(&reply_file, serde_json::to_vec(&response)?)?;
+    let rpc = dir.path().join("remote.py");
+    fs::write(&rpc, r#"import json, sys
+with open(sys.argv[1]) as f: reply = json.load(f)
+for line in sys.stdin:
+    request = json.loads(line)
+    assert request["op"] == "runtime_metadata" and request["include_installed_substrate"] is True
+    print(json.dumps(reply), flush=True)
+"#)?;
+    let mut worker = StdioQwenWorkerClient::spawn_shell(&format!("python3 -u {} {}", rpc.display(), reply_file.display()))?;
+    worker.set_remote_worker(true);
+    worker.provenance = remote_provenance;
+    let mut paths = BTreeMap::new();
+    let (remote, measured) = RecordedSqlSource::acquire(&mut worker, &mut paths)?;
+    assert!(paths.is_empty());
+    assert_eq!(installed, measured);
+    assert_ne!(source, remote);
+    remote.verify_current_worker(&worker.provenance, &installed)?;
     let cfg = ProceduralTreeRunConfig {
         episodes: 1,
         branch_factor: 1,
@@ -120,8 +147,9 @@ fn calibration_rollout_seal_binds_workers_weights_consumed_tokens_and_room_turns
     assert!(sealed.verify(&replaced, &source, &bank).is_err());
     check_forced_close_reporting(&receipt, &source, &sealed, &bank)?;
     write_weight(&[3, 4])?;
-    let modified_weights =
-        RecordedSqlSource::measure(&prov, &InstalledSubstrate::read(dir.path())?)?;
+    let changed = InstalledSubstrate::read(dir.path())?;
+    assert!(remote.verify_current_worker(&worker.provenance, &changed).is_err());
+    let modified_weights = RecordedSqlSource::measure(&prov, &changed)?;
     assert!(sealed.verify(&receipt, &modified_weights, &bank).is_err());
     let mut absent = prov.clone();
     absent.actual_model_loaded = false;

@@ -170,13 +170,15 @@ pub(in crate::nursery_cmd::oracle_capture) fn collect(
 ) -> Result<Rows> {
     let mut rows = Rows::default();
     if reports.reports.is_empty() { return Ok(rows); }
-    let installed = portia_arch::wire::deployment::InstalledSubstrate::read(&setup.checkpoint_dir)?;
+    let (installed, sources) = setup.rollout_acquisition.as_ref().context("missing original worker checkpoint registration")?;
     let worker = harvester
         .worker
         .as_ref()
         .context("rollout import requires original worker")?;
     let provenance = worker.provenance();
-    let source = RecordedSqlSource::measure(&provenance, &installed)?;
+    let pid = worker.worker_pid().context("rollout replay requires its original physical worker")?;
+    let source = sources.get(&pid).context("rollout replay worker was not registered on the original substrate")?;
+    source.verify_current_worker(&provenance, installed)?;
     let mounted_sha = provenance.cartridge_sha256.clone();
     let measured = provenance.measured_hello.as_ref().context("missing original worker hello")?;
     let acquisition = match (&mounted_sha, provenance.cartridge_mounted) {
@@ -184,7 +186,7 @@ pub(in crate::nursery_cmd::oracle_capture) fn collect(
             ensure!(measured.mounted_banks_sha256.is_none() && provenance.bank_release.is_none()
                 && provenance.cartridge_path.as_deref().is_none_or(portia_core::CartridgeRequestSpec::is_unpatched_sentinel),
                 "stock rollout source reported a mounted cartridge or physical bank fingerprint");
-            AcquisitionMount::stock(installed.sha256)?
+            AcquisitionMount::stock(installed.sha256.clone())?
         }
         (Some(sha), true) => {
             let path = match cartridge {
@@ -193,7 +195,7 @@ pub(in crate::nursery_cmd::oracle_capture) fn collect(
             }.with_context(|| format!("mounted rollout requires the original source manifest {sha}; supply its local copy with --cartridge"))?;
             let manifest = std::fs::read_to_string(path).with_context(|| format!(
                 "source manifest {sha} unavailable at {}; supply the exact local acquisition manifest with --cartridge", path.display()))?;
-            AcquisitionMount::mounted(installed.sha256, sha.clone(), measured.mounted_banks_sha256.clone()
+            AcquisitionMount::mounted(installed.sha256.clone(), sha.clone(), measured.mounted_banks_sha256.clone()
                 .context("mounted rollout lacks the original worker's physical bank fingerprint")?, manifest)?
         }
         _ => anyhow::bail!("inconsistent original worker mount flag and acquisition manifest fingerprint"),
@@ -205,7 +207,7 @@ pub(in crate::nursery_cmd::oracle_capture) fn collect(
     }
     for (sha, registered) in &reports.reports {
         ensure!(registered.report.cartridge_sha256 == mounted_sha, "rollout report and original worker have different acquisition manifests");
-        collect_report(harvester, setup, &trees, sha, registered, &source, &mut rows)?;
+        collect_report(harvester, setup, &trees, sha, registered, source, &mut rows)?;
         rows.reports.insert(sha.clone(), registered.bank_sha256.clone());
     }
     Ok(rows)
