@@ -442,6 +442,7 @@ pub(super) fn overlay(
         Some(projection.physical_executable_sha256()?),
     )?;
     let archive = StageEvidenceArchive {
+        fit_batches: Vec::new(),
         retained_groups: None,
         plan_sha256: digest(&serde_json::to_vec(&plan)?),
         checkpoint_config_sha256: compat.checkpoint_config_sha256().into(),

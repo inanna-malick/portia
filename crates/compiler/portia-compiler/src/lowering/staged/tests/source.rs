@@ -240,6 +240,7 @@ impl Observations {
             let plan = self.plan(dir, circuit, &dir.join("stock"))?;
             (
                 StageEvidenceArchive {
+                    fit_batches: Vec::new(),
                     plan_sha256: format!("{:x}", Sha256::digest(serde_json::to_vec(&plan)?)),
                     checkpoint_config_sha256: plan
                         .topology
