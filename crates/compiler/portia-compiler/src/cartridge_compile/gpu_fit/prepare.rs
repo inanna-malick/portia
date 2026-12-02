@@ -966,6 +966,7 @@ pub fn prepare_fit_at_with_knobs<D:PlanDomain+Serialize>(source:&FitSource<'_,D>
     ensure!(evidence.native_source.is_none() || (plan.bank_routing.is_some() && evidence.installed_substrate_sha256.is_some() && evidence.recurrent_shutter_request.is_some()),
         "native source requires a new independently captured routed overlay with a registered shutter replay");
     Ok(PreparedFit {
+        rapid_selection: selection.publication_receipt(&allocation, program, &unavailable)?,
         stance_fragments: evidence.physical_histories.precommitment.values().flat_map(|domains| domains.values().cloned()).collect(),
         margin_floors: evidence.margin_floors.clone(),
         phase_carriers,

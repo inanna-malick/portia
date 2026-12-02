@@ -7,7 +7,7 @@ use portia_compiler::{
     },
     discovery::gqa_bus::EpistemicAxis,
     ir::{
-        bind_and_verify_activation_sidecar, CircuitDomainSpec, CircuitPlacementKind, EpistemicBus,
+        bind_and_verify_activation_sidecar, Circuit, CircuitDomainSpec, CircuitPlacementKind, EpistemicBus,
         GqaWindow, HostSpan, Locus, LoweredCircuitPlan, NonEmptyHeads, PlanTopologyWitness,
         CIRCUIT_PLAN_V2_SCHEMA_VERSION,
     },
@@ -23,7 +23,7 @@ use portia_core::{CartridgeBank, ComputeDtype, LayerIndex, PrefillSegmentKind, W
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     process::Command,
@@ -42,6 +42,91 @@ fn physically_forwards_separate_banks_on_one_installed_precursor() -> Result<()>
 #[test]
 fn cached_joint_forward_survives_detachment_from_its_original_run_and_cache() -> Result<()> {
     relational_publication(true, true)
+}
+
+/// The publishable program needs the three key and three query groups in the
+/// registered joint fit, including the Provenance stamp used by read0.
+fn verify_selected_bus_publication(path: &Path, circuit: &Circuit) -> Result<()> {
+    let allocation = portia_compiler::ir::regalloc::allocate_neural_registers(circuit, 6)?;
+    let group = |name| {
+        allocation
+            .allocated_wires
+            .iter()
+            .find(|wire| wire.label == name)
+            .map(|wire| wire.coalesce_group_id)
+            .context("unallocated test receiver")
+    };
+    let reader = group("read0")?;
+    let stamp = group("stamp0")?;
+    let raw = fs::read_to_string(path)?;
+    let manifest = WireCartridgeManifestJson::from_json_str(&raw)?;
+    let receipt = manifest
+        .compilation
+        .as_ref()
+        .context("missing joint fit receipt")?;
+    receipt.validate()?;
+    let wire: serde_json::Value = serde_json::from_str(&raw)?;
+    let selected = &wire["compilation"]["rapid_selection"];
+    assert_eq!(selected["enabled"], json!(["read0"]));
+    assert_eq!(selected["disabled"], json!([]));
+    assert_eq!(selected["explicitly_selected_groups"], json!([reader]));
+    let producers = selected["automatic_producers"]
+        .as_array()
+        .context("automatic producer edges")?;
+    let proof = receipt
+        .interference
+        .as_ref()
+        .context("published groups were physically replayed")?;
+    let fitted: BTreeSet<_> = proof
+        .stages
+        .iter()
+        .flat_map(|stage| stage.receiver_groups.iter().copied())
+        .collect();
+    assert_eq!(fitted.len(), allocation.coalesced_groups.len());
+    let mut automatic = BTreeSet::new();
+    let mut registered_stamp = false;
+    for edge in producers {
+        let producer = serde_json::from_value::<usize>(edge["group"].clone())?;
+        let consumer = serde_json::from_value::<usize>(edge["consumer"].clone())?;
+        let why = edge["requirement"]
+            .as_str()
+            .context("physical input requirement")?;
+        assert!(
+            producer != consumer
+                && producer != reader
+                && fitted.contains(&consumer)
+                && !why.is_empty()
+        );
+        automatic.insert(producer);
+        registered_stamp |= producer == stamp
+            && consumer == reader
+            && why.contains("bus")
+            && why.contains("Provenance");
+    }
+    assert_eq!(
+        automatic,
+        fitted
+            .difference(&BTreeSet::from([reader]))
+            .copied()
+            .collect()
+    );
+    assert!(
+        registered_stamp,
+        "missing typed Provenance input: {selected}"
+    );
+
+    let mut dropped = receipt.clone();
+    dropped
+        .rapid_selection
+        .as_mut()
+        .context("published Rapid policy")?
+        .automatic_producers
+        .clear();
+    assert!(
+        dropped.validate().is_err(),
+        "accepted a fitted bus with all automatic producers erased"
+    );
+    Ok(())
 }
 
 fn relational_publication(online: bool, cached: bool) -> Result<()> {
@@ -224,9 +309,11 @@ fn relational_publication(online: bool, cached: bool) -> Result<()> {
     let cache = root.join("forward-cache");
     let mut command = run(&manifest_path);
     if cached {
-        let warm = run(&root.join("warm.json")).args(["--fit-device", "cpu", "--stage-observation-cache"])
+        let warm_path = root.join("warm.json");
+        let warm = run(&warm_path).args(["--enable", "read0", "--fit-device", "cpu", "--stage-observation-cache"])
             .arg(&cache).output()?;
         assert!(warm.status.success(), "{}", String::from_utf8_lossy(&warm.stderr));
+        verify_selected_bus_publication(&warm_path, plan.circuit.as_ref().context("registered bus")?)?;
         command.arg("--stage-observation-cache").arg(&cache);
     }
     let output = command.args(["--fit-device", "cpu"]).output()?;

@@ -201,6 +201,11 @@ fn eight_relocated_refits_reuse_physical_observations_and_keep_sparse_stage_ordi
             cmd.env("PORTIA_TEST_WORKER_THREADS", "2");
         }
         command(cmd)?;
+        let published = json_file(&output)?;
+        ensure!(
+            published["compilation"].get("rapid_selection").is_none(),
+            "fit knobs alone cannot invent an operator group selection"
+        );
         let manifest = WireCartridgeManifestJson::from_json_str(&fs::read_to_string(&output)?)?;
         ensure!(
             programs.insert(manifest.physical_executable_sha256()?),
@@ -392,6 +397,7 @@ fn check_bank_ablations(fit: &Refit<'_>, bundle: &Path) -> Result<()> {
         let (mut cmd, output, _) = fit.command(bundle, &format!("only-{name}"));
         cmd.args(["--enable", name, "--disable", disabled.wire_key()]);
         command(cmd)?;
+        let published = json_file(&output)?;
         let m = WireCartridgeManifestJson::from_json_str(&fs::read_to_string(output)?)?;
         let routing = m
             .bank_release
@@ -408,6 +414,17 @@ fn check_bank_ablations(fit: &Refit<'_>, bundle: &Path) -> Result<()> {
         let [stage] = proof.stages.as_slice() else {
             anyhow::bail!("expected only {keep}")
         };
+        let selection = &published["compilation"]["rapid_selection"];
+        ensure!(
+            selection["enabled"] == json!([name])
+                && selection["disabled"] == json!([disabled.wire_key()]),
+            "lost the exact operator leaf and bank selectors: {selection}"
+        );
+        ensure!(
+            selection["explicitly_selected_groups"] == json!(stage.receiver_groups)
+                && selection["automatic_producers"] == json!([]),
+            "a scheduling predecessor became a required producer: {selection}"
+        );
         ensure!(
             stage.predecessor_groups.is_empty() && stage.predecessor_executable_sha256.is_none()
         );

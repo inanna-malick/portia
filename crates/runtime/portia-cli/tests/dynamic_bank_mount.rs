@@ -67,6 +67,7 @@ fn seal(dir: &Path, weight: f32, source_sha: &str) -> WireCartridgeManifestJson 
         native_origin: None,
         mode: CompilationMode::ReleaseSealed,
         plan_sha256: sha.clone(),
+        rapid_selection: None,
         fit_knobs_sha256: None,
         capture_sha256: sha.clone(),
         numerical: Some(portia_compiler::wire::fitting::NumericalFitTransaction {

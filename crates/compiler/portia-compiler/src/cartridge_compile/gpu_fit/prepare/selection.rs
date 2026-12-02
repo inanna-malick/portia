@@ -2,8 +2,9 @@
 //! fitting; physical operand edges decide which producers must remain.
 use super::*;
 use crate::ir::regalloc::RegisterAllocationPlan;
+use portia_arch::wire::fitting::{AutomaticProducer, RapidSelectionReceipt};
 use serde::Deserialize;
-type PhysicalProducers = Vec<BTreeMap<usize, String>>;
+type PhysicalProducers = Vec<BTreeMap<usize, BTreeSet<String>>>;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -54,9 +55,48 @@ impl FitSelection {
     pub(super) fn retained(
         &self,
         a: &RegisterAllocationPlan,
-        producers: &[BTreeMap<usize, String>],
+        producers: &[BTreeMap<usize, BTreeSet<String>>],
         missing: &BTreeMap<usize, FitOmission>,
     ) -> Result<BTreeSet<usize>> {
+        Ok(self.resolve(a, producers, missing)?.0)
+    }
+
+    /// Reconstruct the public explanation from the same typed producer graph and
+    /// original allocation used by staged admission. Omission reasons remain in the
+    /// stage census, including requested leaves without physical measurements.
+    pub fn publication_receipt(
+        &self,
+        allocation: &RegisterAllocationPlan,
+        program: &FitProgram,
+        unavailable: &BTreeMap<usize, FitOmission>,
+    ) -> Result<Option<RapidSelectionReceipt>> {
+        if self.is_empty() {
+            return Ok(None);
+        }
+        ensure!(
+            unavailable
+                .keys()
+                .all(|&id| id < allocation.coalesced_groups.len()),
+            "unknown group in physical omission census"
+        );
+        let producers = physical_producers(allocation, program)?;
+        let (resolved, receipt) = self.resolve(allocation, &producers, unavailable)?;
+        let admitted = (0..allocation.coalesced_groups.len())
+            .filter(|id| !unavailable.contains_key(id))
+            .collect::<BTreeSet<_>>();
+        ensure!(
+            resolved == admitted,
+            "Rapid selection closure differs from the verified physical group census"
+        );
+        Ok(Some(receipt))
+    }
+
+    fn resolve(
+        &self,
+        a: &RegisterAllocationPlan,
+        producers: &[BTreeMap<usize, BTreeSet<String>>],
+        missing: &BTreeMap<usize, FitOmission>,
+    ) -> Result<(BTreeSet<usize>, RapidSelectionReceipt)> {
         let label = |id: usize| {
             a.coalesced_groups[id]
                 .member_wire_indices
@@ -72,19 +112,42 @@ impl FitSelection {
                 .filter(|id| !disabled.contains(id) && !missing.contains_key(id))
                 .collect()
         } else {
-            enabled.iter().copied().collect()
+            enabled
+                .iter()
+                .copied()
+                .filter(|id| !missing.contains_key(id))
+                .collect()
         };
         let mut retained = BTreeSet::new();
+        let mut automatic = BTreeSet::new();
         while let Some(id) = pending.pop() {
             if !retained.insert(id) {
                 continue;
             }
-            for (&producer, carrier) in &producers[id] {
-                let user = label(id);
-                let name = label(producer);
-                ensure!(!disabled.contains(&producer), "physical receiver {user} requires explicitly disabled producer {name} for {carrier}");
-                if !self.is_empty() && !missing.contains_key(&id) {
-                    ensure!(!missing.contains_key(&producer), "physical receiver {user} requires unavailable producer {name} for {carrier}");
+            for (&producer, requirements) in &producers[id] {
+                if disabled.contains(&producer)
+                    || (!self.is_empty() && missing.contains_key(&producer))
+                {
+                    let reason = if disabled.contains(&producer) {
+                        "explicitly disabled"
+                    } else {
+                        "unavailable"
+                    };
+                    let carriers = requirements.iter().cloned().collect::<Vec<_>>().join(", ");
+                    bail!(
+                        "physical receiver {} requires {reason} producer {} for {carriers}",
+                        label(id),
+                        label(producer)
+                    );
+                }
+                if !enabled.is_empty() && !enabled.contains(&producer) {
+                    for requirement in requirements {
+                        automatic.insert(AutomaticProducer {
+                            group: producer,
+                            consumer: id,
+                            requirement: requirement.clone(),
+                        });
+                    }
                 }
                 pending.push(producer);
             }
@@ -97,7 +160,13 @@ impl FitSelection {
                 .map(|&id| label(id))
                 .collect::<Vec<_>>()
         );
-        Ok(retained)
+        let receipt = RapidSelectionReceipt {
+            enabled: self.enable.clone(),
+            disabled: self.disable.clone(),
+            explicitly_selected_groups: enabled,
+            automatic_producers: automatic.into_iter().collect(),
+        };
+        Ok((retained, receipt))
     }
 }
 
@@ -133,7 +202,8 @@ pub(super) fn physical_producers(
             for &other in &members {
                 producers[member]
                     .entry(other)
-                    .or_insert_with(|| format!("joint fit {}", kernel.key));
+                    .or_default()
+                    .insert(format!("joint fit {}", kernel.key));
             }
         }
         names.insert(&kernel.key, members);
@@ -157,7 +227,8 @@ pub(super) fn physical_producers(
                 for &producer in upstream {
                     producers[user]
                         .entry(producer)
-                        .or_insert_with(|| format!("declared fit operand {dep}"));
+                        .or_default()
+                        .insert(format!("declared fit operand {dep}"));
                 }
             }
         }
@@ -227,6 +298,142 @@ mod tests {
             .iter()
             .all(|s| message.contains(*s)),
             "{message}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rapid_receipt_replays_joint_and_transitive_wires_without_orphaning_producers() -> Result<()>
+    {
+        let angle = ChordalAngleRad::new(0.1);
+        let bus = EpistemicBus::new(
+            GqaWindow::before_gqa(3.into())?,
+            NonEmptyHeads::try_new([0])?,
+        );
+        let key = bus
+            .stamp(EpistemicAxis::Provenance, Locus::new(), angle)
+            .named("key")
+            .mounted_on(HostSpan::dynamic_bank(ThinkingStance));
+        let query = bus
+            .read(EpistemicAxis::Provenance, Locus::new(), angle)
+            .named("query")
+            .mounted_on(HostSpan::dynamic_bank(OrientTrunk));
+        let rotation = |name: &str| {
+            Locus::new()
+                .rotates_to(4.into(), vec![1., 0.], angle)
+                .named(name)
+        };
+        let graph = key
+            .and(query)
+            .then(rotation("motor"))
+            .and(rotation("control"));
+        let alloc = allocate_neural_registers(&graph, 16)?;
+        let id = |name: &str| {
+            alloc
+                .allocated_wires
+                .iter()
+                .find(|w| w.label == name)
+                .unwrap()
+                .coalesce_group_id
+        };
+        let program = FitProgram {
+            kernels: vec![
+                PlannedKernel {
+                    key: "bridge".into(),
+                    layer: 2.into(),
+                    kernel: FitKernel::NopeRelationalBridge {
+                        rank: 1,
+                        gqa_layer: 3.into(),
+                        copy_heads: vec![0],
+                    },
+                    inputs: Default::default(),
+                    depends_on: vec![],
+                    receivers: vec![
+                        FitReceiver::Key {
+                            leaf: "key".into(),
+                            channel: 0,
+                        },
+                        FitReceiver::Query {
+                            leaf: "query".into(),
+                            channel: 0,
+                        },
+                    ],
+                },
+                PlannedKernel {
+                    key: "motor".into(),
+                    layer: 4.into(),
+                    kernel: FitKernel::FisherDiode {
+                        slots: 2,
+                        angle_rad: 0.1,
+                        target_column: None,
+                    },
+                    inputs: Default::default(),
+                    depends_on: vec!["query".into()],
+                    receivers: vec![],
+                },
+            ],
+            ..Default::default()
+        };
+        let selection = FitSelection {
+            enable: BTreeSet::from(["motor".into(), "control".into()]),
+            ..Default::default()
+        };
+        let receipt = selection
+            .publication_receipt(&alloc, &program, &BTreeMap::new())?
+            .unwrap();
+        assert_eq!(
+            receipt.explicitly_selected_groups,
+            BTreeSet::from([id("motor"), id("control")])
+        );
+        let edges = &receipt.automatic_producers;
+        assert_eq!(edges.len(), 4);
+        let matches = |p, c, r: &str| {
+            edges
+                .iter()
+                .any(|e| e.group == id(p) && e.consumer == id(c) && e.requirement.contains(r))
+        };
+        assert!(
+            matches("key", "query", "Provenance") && matches("key", "query", "joint fit bridge")
+        );
+        assert!(
+            matches("query", "key", "joint fit bridge")
+                && matches("query", "motor", "declared fit operand query")
+        );
+        let raw_missing = BTreeMap::from([(id("motor"), FitOmission::NoFitPositive)]);
+        assert_eq!(
+            selection.retained(&alloc, &physical_producers(&alloc, &program)?, &raw_missing)?,
+            BTreeSet::from([id("control")])
+        );
+        // The initial evidence omission is independent of operator pruning.
+        // A producer included only for that missing root cannot enter the candidate.
+        let mut final_missing = raw_missing;
+        assert!(selection
+            .publication_receipt(&alloc, &program, &final_missing)
+            .is_err());
+        for name in ["query", "key"] {
+            final_missing.insert(id(name), FitOmission::OperatorDisabled);
+        }
+        let sparse = selection
+            .publication_receipt(&alloc, &program, &final_missing)?
+            .unwrap();
+        assert_eq!(
+            sparse.explicitly_selected_groups,
+            receipt.explicitly_selected_groups
+        );
+        assert!(sparse.automatic_producers.is_empty());
+        let disabled = FitSelection {
+            disable: BTreeSet::from(["control".into()]),
+            ..Default::default()
+        };
+        let receipt = disabled
+            .publication_receipt(
+                &alloc,
+                &program,
+                &BTreeMap::from([(id("control"), FitOmission::OperatorDisabled)]),
+            )?
+            .unwrap();
+        assert!(
+            receipt.explicitly_selected_groups.is_empty() && receipt.automatic_producers.is_empty()
         );
         Ok(())
     }

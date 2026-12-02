@@ -1,6 +1,8 @@
 //! Deployment-independent record of the exact fitting request, captured worlds and executable.
 mod native_origin;
+mod selection;
 pub use native_origin::NativeOrigin;
+pub use selection::{AutomaticProducer, RapidSelectionReceipt};
 use crate::error::V2CompilerError;
 use portia_core::provenance::is_valid_sha256_hex;
 use serde::{Deserialize, Serialize};
@@ -61,6 +63,9 @@ pub struct CompilationReceipt {
     /// Hash of normalized operator fit controls for a Rapid refit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fit_knobs_sha256: Option<String>,
+    /// Explicit Rapid selectors and the physical producers included to satisfy them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rapid_selection: Option<RapidSelectionReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub numerical: Option<NumericalFitTransaction>,
     pub executable_sha256: String,
@@ -140,6 +145,13 @@ impl CompilationReceipt {
         }
         if self.measurements.iter().any(|(k,m)|!matches!(self.stages.get(k),Some(FitDisposition::Fitted{..}))||m.is_empty()||m.values().any(|v|!v.is_finite())){
             return Err(invalid("physical measurement belongs to an absent stage or is nonfinite"));
+        }
+        if let Some(selection) = &self.rapid_selection {
+            if self.mode != CompilationMode::WindTunnelRapid {
+                return Err(invalid("only Rapid fits can carry operator ablations"));
+            }
+            let proof = self.interference.as_ref().ok_or_else(|| invalid("Rapid selectors require a measured physical schedule"))?;
+            selection.validate(proof).map_err(invalid)?;
         }
         if let Some(proof) = &self.interference {
             if self.mode == CompilationMode::ReleaseSealed && !proof.omitted_groups.is_empty() {

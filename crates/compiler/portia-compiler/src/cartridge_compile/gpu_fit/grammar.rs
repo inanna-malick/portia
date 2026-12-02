@@ -157,6 +157,7 @@ pub fn compile_grammar(
         native_origin: None,
         mode,
         plan_sha256: digest(&serde_json::to_vec(plan)?),
+        rapid_selection: None,
         fit_knobs_sha256: None,
         capture_sha256: capture,
         numerical: None,

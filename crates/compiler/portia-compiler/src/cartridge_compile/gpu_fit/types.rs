@@ -518,6 +518,7 @@ pub struct FitResponse {
 }
 
 pub struct PreparedFit {
+    pub(super) rapid_selection: Option<crate::wire::fitting::RapidSelectionReceipt>,
     pub(super) stance_fragments: BTreeSet<String>,
     pub(crate) margin_floors: BTreeMap<String, f64>,
     pub(super) phase_carriers: BTreeMap<String,super::operations::phase::Carrier>,

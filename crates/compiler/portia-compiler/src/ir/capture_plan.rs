@@ -75,14 +75,20 @@ struct StageLeafReq {
 /// A plain sequential edge constrains fit order and has no carrier of its own.
 pub(crate) fn structural_producers(
     a: &crate::ir::regalloc::RegisterAllocationPlan,
-) -> Vec<BTreeMap<usize, String>> {
+) -> Vec<BTreeMap<usize, BTreeSet<String>>> {
     use portia_arch::wire::PulseDriver;
-    let mut producers = vec![BTreeMap::new(); a.coalesced_groups.len()];
+    let mut producers = vec![BTreeMap::<usize, BTreeSet<String>>::new(); a.coalesced_groups.len()];
     let doc = crate::ir::IrDocument::from_allocation(a);
     for w in &a.allocated_wires {
         let needed = &mut producers[w.coalesce_group_id];
         for upstream in &a.allocated_wires {
-            let structural = match (w.wire.organ(), upstream.wire.organ()) {
+            let mut require = |reason| {
+                needed
+                    .entry(upstream.coalesce_group_id)
+                    .or_default()
+                    .insert(reason);
+            };
+            match (w.wire.organ(), upstream.wire.organ()) {
                 (
                     Organ::EpistemicRead {
                         bus, projection, ..
@@ -93,10 +99,10 @@ pub(crate) fn structural_producers(
                 ) if bus.id() == source.id()
                     && projection.iter().any(|(selected, _)| selected == *axis) =>
                 {
-                    Some(format!(
+                    require(format!(
                         "bus {} axis {axis}",
                         doc.published_id(bus.id()).unwrap_or(bus.id())
-                    ))
+                    ));
                 }
                 (Organ::PinIntent { clipboard }, Organ::ResidualRotation { target_dir, .. })
                     if target_dir.is_empty()
@@ -105,24 +111,27 @@ pub(crate) fn structural_producers(
                             .contains(&upstream.coalesce_group_id) =>
                 {
                     let wanted = |driver: &PulseDriver| {
-                        matches!((driver,upstream.wire.trigger()),
-                        (PulseDriver::SemanticTwinDiode{locus}, TriggerHandle::Locus(source)) if *locus==source.id())
+                        matches!((driver, upstream.wire.trigger()),
+                        (PulseDriver::SemanticTwinDiode { locus }, TriggerHandle::Locus(source)) if *locus == source.id())
                     };
-                    clipboard
-                        .slots
-                        .iter()
-                        .find(|s| wanted(&s.latch) || wanted(&s.discharge) || wanted(&s.read))
-                        .map(|s| {
-                            format!(
-                                "clipboard slot {} sensor {}",
-                                doc.published_id(s.id).unwrap_or(s.id),
-                                upstream.label
-                            )
-                        })
-                        .or_else(|| {
-                            wanted(&clipboard.span_close)
-                                .then(|| format!("clipboard span-close sensor {}", upstream.label))
-                        })
+                    for slot in &clipboard.slots {
+                        for (port, driver) in [
+                            ("latch", &slot.latch),
+                            ("discharge", &slot.discharge),
+                            ("read", &slot.read),
+                        ] {
+                            if wanted(driver) {
+                                require(format!(
+                                    "clipboard slot {} {port} sensor {}",
+                                    doc.published_id(slot.id).unwrap_or(slot.id),
+                                    upstream.label
+                                ));
+                            }
+                        }
+                    }
+                    if wanted(&clipboard.span_close) {
+                        require(format!("clipboard span-close sensor {}", upstream.label));
+                    }
                 }
                 (
                     Organ::PinIntent { clipboard },
@@ -131,29 +140,20 @@ pub(crate) fn structural_producers(
                         role,
                         ..
                     },
-                ) => match upstream.span.mount {
-                    portia_core::MountPolicy::DynamicBank(bank)
-                        if clipboard.slots.iter().any(|s| {
-                            doc.published_id(s.id) == Some(*installed_slot)
-                                && s.phase_roles.get(&bank) == Some(role)
-                        }) =>
-                    {
-                        Some(format!(
-                            "u₀ carrier for clipboard slot {installed_slot} bank {} role {role:?}",
-                            bank.wire_key()
-                        ))
+                ) => {
+                    if let portia_core::MountPolicy::DynamicBank(bank) = upstream.span.mount {
+                        if clipboard.slots.iter().any(|slot| {
+                            doc.published_id(slot.id) == Some(*installed_slot)
+                                && slot.phase_roles.get(&bank) == Some(role)
+                        }) {
+                            require(format!("u₀ carrier for clipboard slot {installed_slot} bank {} role {role:?}",bank.wire_key()));
+                        }
                     }
-                    _ => None,
-                },
-                _ => None,
-            };
-            if let Some(reason) = structural.or_else(|| {
-                w.inhibited_by
-                    .iter()
-                    .any(|i| i.label == upstream.label)
-                    .then(|| "priority inhibitor".to_owned())
-            }) {
-                needed.insert(upstream.coalesce_group_id, reason);
+                }
+                _ => {}
+            }
+            if w.inhibited_by.iter().any(|i| i.label == upstream.label) {
+                require(format!("priority inhibitor {}", upstream.label));
             }
         }
     }
@@ -205,9 +205,10 @@ pub(crate) fn build_capture_plan(circuit: &Circuit, retained: Option<&BTreeSet<u
         }
         for (id, required) in structural_producers(&reg_plan).into_iter().enumerate() {
             if groups.contains(&id) {
-                for (producer,carrier) in required {
+                for (producer,requirements) in required {
                     if !groups.contains(&producer) {
-                        return Err(V2CompilerError::WireIntegrity(format!("selected receiver {} requires producer {} for {carrier}",
+                        let carriers = requirements.into_iter().collect::<Vec<_>>().join(", ");
+                        return Err(V2CompilerError::WireIntegrity(format!("selected receiver {} requires producer {} for {carriers}",
                             reg_plan.coalesced_groups[id].group_label,reg_plan.coalesced_groups[producer].group_label)));
                     }
                 }

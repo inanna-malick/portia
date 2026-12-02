@@ -92,6 +92,7 @@ fn candidate(dir: &Path, steer: bool) -> WireCartridgeManifestJson {
         native_origin: None,
         mode,
         plan_sha256: sha.clone(),
+        rapid_selection: None,
         fit_knobs_sha256: None,
         capture_sha256: sha.clone(),
         numerical: steer.then_some(crate::wire::fitting::NumericalFitTransaction {

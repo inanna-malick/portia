@@ -570,6 +570,7 @@ pub fn publish_fit(prepared:PreparedFit, files:Option<(&Path,&Path)>, installed:
         mode: request.compilation_mode,
         plan_sha256: request.plan_sha256.clone(),
         capture_sha256: request.source_sha256.clone(),
+        rapid_selection: prepared.rapid_selection,
         fit_knobs_sha256: request.fit_knobs_sha256.clone(),
         numerical: numerical.map(|fit| fit.receipt),
         executable_sha256,
