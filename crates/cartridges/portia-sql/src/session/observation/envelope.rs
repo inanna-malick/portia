@@ -218,7 +218,13 @@ impl Serialize for DriverObservation {
 
 impl<'de> Deserialize<'de> for DriverObservation {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        DriverObservationWire::deserialize(deserializer)?.into_validated().map_err(serde::de::Error::custom)
+        let mut observation = DriverObservationWire::deserialize(deserializer)?;
+        // Older drivers attached the connection's read-only flag even to failed
+        // queries. Only an error was delivered at that cursor.
+        if !observation.ok && matches!(observation.mode, Mode::Read | Mode::Probe) {
+            observation.session_access = None;
+        }
+        observation.into_validated().map_err(serde::de::Error::custom)
     }
 }
 
@@ -306,8 +312,8 @@ impl DriverObservation {
         if self.task_committed_writes.is_some() && self.mode != Mode::Read {
             return Err("task_committed_writes requires Read");
         }
-        if self.session_access.is_some() && !matches!(self.mode, Mode::Read | Mode::Probe) {
-            return Err("observed session access requires Read or Probe");
+        if self.session_access.is_some() && !(self.ok && matches!(self.mode, Mode::Read | Mode::Probe)) {
+            return Err("observed session access requires a successful Read or Probe");
         }
         if matches!(self.operation, Some(ObservationOperation::SqlRead(_))) && self.mode != Mode::Read
             || matches!(self.operation, Some(ObservationOperation::SqlWrite(_))) && self.mode != Mode::Write {

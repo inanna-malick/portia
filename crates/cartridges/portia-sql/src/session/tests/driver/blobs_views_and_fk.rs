@@ -88,6 +88,14 @@ fn observation_access_is_typed_and_legacy_false_is_unknown() {
     legacy_probe.as_object_mut().unwrap().remove("session_access");
     legacy_probe["session_read_only"] = true.into();
     assert_eq!(serde_json::from_value::<DriverObservation>(legacy_probe).unwrap().session_access, Some(ReadOnly));
+    let mut rejected = driver.execute_turn(Mode::Read, "SELECT missing FROM items;", |_| unreachable!());
+    assert!(!rejected.ok);
+    assert_eq!(rejected.session_access, None);
+    let mut old_error = serde_json::to_value(&rejected).unwrap();
+    old_error["session_read_only"] = true.into();
+    assert_eq!(serde_json::from_value::<DriverObservation>(old_error).unwrap().session_access, None);
+    rejected.session_access = Some(ReadOnly);
+    assert!(serde_json::to_value(&rejected).is_err());
 }
 
 #[test]
