@@ -69,6 +69,8 @@ mod tests {
         WorldPartition,
     };
 
+    const SIX_RELATION_BILLING_SOURCE_BYTES: usize = 3_000_000;
+
     fn greedy_mask_trace(
         verifier: &GrammarVerifier,
         body: &str,
@@ -535,6 +537,68 @@ mod tests {
                 "fully disclosed billing {case}: {trace:?}"
             );
         }
+        ensure!(bytes <= SIX_RELATION_BILLING_SOURCE_BYTES, "billing grammar is {bytes} bytes");
+        Ok(())
+    }
+
+    /// This historical calibration commission exposed two independent native
+    /// parser row overflows: the ABS opener and its following projected field.
+    #[test]
+    #[ignore = "requires a local Qwen checkpoint tokenizer"]
+    fn fully_disclosed_six_relation_billing_accepts_the_overflow_commission() -> Result<()> {
+        use portia_nursery::procedural_sql::calibration_corpus_for_channel;
+        use sha2::{Digest, Sha256};
+
+        let tokenizer_path = std::env::var_os("PORTIA_SQL_PLAN_TEST_TOKENIZER")
+            .context("supply PORTIA_SQL_PLAN_TEST_TOKENIZER")?;
+        let tree = calibration_corpus_for_channel(
+            InteractionChannel::HumanColleague, None, 3, 0xCA11_B000_2026_1116, None,
+        ).into_iter()
+            .find(|tree| tree.tree_id == "calibration_train_bitemporal_billing_027bc7bee37ad4f3_10")
+            .context("missing billing overflow commission")?;
+        let masks = std::env::var_os("PORTIA_SQL_MASK_EVIDENCE_DIR").map(std::path::PathBuf::from);
+        if let Some(dir) = &masks {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut checked = false;
+        replay_lineage_checking_target_steps(&tree, 7, |driver, index, step| {
+            if index != 0 {
+                return Ok(());
+            }
+            ensure!(step.mode == portia_core::Mode::Read);
+            let (_, schemas) = driver.inspect_epistemic_schema_state()?;
+            ensure!(schemas.len() == 6);
+            let (_, close) = portia_core::relay::format_assistant_turn_payload_framing("", step.mode, "");
+            let body = format!("{}{close}", step.payload);
+            let GrammarCartridgeSpec::LarkGrammar(source) = driver.payload_grammar_spec(step.mode)? else {
+                bail!("expected mounted billing Read grammar");
+            };
+            let sha = format!("{:x}", Sha256::digest(source.as_bytes()));
+            if let Some(dir) = &masks {
+                std::fs::write(dir.join(format!("{sha}.lark")), source.as_bytes())?;
+            }
+            for (label, tokenizer) in [
+                ("byte", TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>")?),
+                ("Qwen", TokenizerHarness::from_hf_tokenizer_json(std::path::Path::new(&tokenizer_path))?),
+            ] {
+                let verifier = GrammarVerifier::with_limits(
+                    tokenizer, GrammarUnderTest::Lark(source.as_ref().clone()),
+                    lark_bpe_proptest::worker_parser_limits(),
+                )?;
+                let mut steps = Vec::new();
+                let verdict = greedy_mask_trace(&verifier, &body, masks.as_deref(), &mut BTreeSet::new(), &mut steps)?;
+                eprintln!("billing_overflow_commission {}", serde_json::json!({
+                    "tree":tree.tree_id,"node":7,"step":index,"tokenizer":label,"grammar_sha256":sha,
+                    "source_bytes":source.len(),"framed_body":body,"mask_steps":steps,"verdict":verdict,
+                }));
+                ensure!(verdict.is_accepted(), "{label} {body}: {verdict:?}");
+            }
+            ensure!(source.len() <= SIX_RELATION_BILLING_SOURCE_BYTES,
+                "commission grammar is {} bytes", source.len());
+            checked = true;
+            Ok(())
+        })?;
+        ensure!(checked, "billing commission has no first step");
         Ok(())
     }
 

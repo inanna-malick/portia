@@ -5,6 +5,13 @@ use std::fmt::Write as _;
 use super::select_scoping::{ScopedColumnTyping, SubqueryBudget};
 use crate::backend::SqlDialectKind;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Projection {
+    None,
+    Scoped,
+    Catalog,
+}
+
 pub(super) fn emit_scalar_args(
     out: &mut String,
     scope: &str,
@@ -12,14 +19,21 @@ pub(super) fn emit_scalar_args(
     allow_aggregate: bool,
     allow_dialect_calls: bool,
 ) {
-    emit_args(out, scope, typing, allow_aggregate, allow_dialect_calls, 1, scope == "sc_");
+    let projection = if scope == "sc_" { Projection::Scoped } else { Projection::None };
+    emit_args(out, scope, typing, allow_aggregate, allow_dialect_calls, 1, projection);
 }
 
 /// A physical projection starts at the outermost scalar call, one level above
 /// operands inside another function. It shares the established typed argument
 /// grammar and the nonliteral projection entry used by ordinary SELECTs.
-pub(super) fn emit_projection_args(out: &mut String, scope: &str, typing: &ScopedColumnTyping) {
-    emit_args(out, scope, typing, false, true, 2, true);
+pub(super) fn emit_projection_args(
+    out: &mut String,
+    scope: &str,
+    typing: &ScopedColumnTyping,
+    catalog: bool,
+) {
+    let projection = if catalog { Projection::Catalog } else { Projection::Scoped };
+    emit_args(out, scope, typing, false, true, 2, projection);
 }
 
 fn emit_args(
@@ -29,8 +43,9 @@ fn emit_args(
     allow_aggregate: bool,
     allow_dialect_calls: bool,
     max_depth: usize,
-    projection: bool,
+    mode: Projection,
 ) {
+    let projection = mode != Projection::None;
     let strict = typing.dialect == SqlDialectKind::Postgres;
     let physical_sqlite = max_depth == 2 && typing.dialect == SqlDialectKind::Sqlite;
     let text_leaf = if typing.text_col_ref_rhs.is_some() {
@@ -203,6 +218,22 @@ fn emit_args(
         let _ = writeln!(out, "{arg}cmp_tail: {comparison} | IS_PRED | BETWEEN_OP {arg}arith K_AND {arg}arith | LIKE_OP {arg}arith ( K_ESCAPE {arg}arith )? | IN_OP ( {scalar} | {arg}value ( \",\" {arg}value )* ) \")\"\n{arg}arith: ADD_OP? {arg}atom {arithmetic_tail}\n{arg}atom: {atoms} | {parenthesized} | {arg}value_case");
         if projection && (max_depth == 1 || depth == max_depth) {
             let _ = writeln!(out, "{arg}projection: K_NOT? ADD_OP? ( {nonliteral} | \"(\" {arg}projection \")\" | {arg}value_case ) {value_tail}");
+            if mode == Projection::Catalog && depth == max_depth {
+                // A direct field is consumed by the owner-tracking list. A
+                // computed field may use disclosed columns across several sources.
+                let direct = [format!("{scope}col_ref"), format!("{scope}bool_col_ref")];
+                let (columns, computed): (Vec<_>, Vec<_>) = values[1..]
+                    .iter()
+                    .map(String::as_str)
+                    .partition(|arm| direct.iter().any(|column| column == arm));
+                let complex = computed.join(" | ");
+                let columns = columns.join(" | ");
+                // Consuming a leading column commits to an operator here.
+                // Parentheses and unary signs without additional operands are
+                // also valid computed expressions and use the catalog binder.
+                let nonempty = format!("arg_arith_op {arg}atom {value_tail} | {arg}cmp_tail {conjunctions} {disjunctions} | {arg}conjunction ( {arg}conjunction {arg}conjunction? )? {disjunctions} | {arg}disjunction ( {arg}disjunction {arg}disjunction? )?");
+                let _ = writeln!(out, "{arg}computed: K_NOT? ADD_OP? ( {complex} | \"(\" {arg}projection \")\" | {arg}value_case ) {value_tail} | ( {columns} ) ( {nonempty} ) | ( K_NOT ADD_OP? | ADD_OP ) ( {columns} ) {value_tail}");
+            }
             super::select_scoping::emit_window(
                 out,
                 &arg,
