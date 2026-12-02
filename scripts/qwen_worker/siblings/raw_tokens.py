@@ -343,10 +343,16 @@ def generate_raw_tokens_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any]
 
     content_ids = emitted[:-1] if raw_stop is not None and emitted else emitted
     stop_reason = token_or_length_stop(raw_stop)
+    # Post thinking ends at a protocol boundary. Preserve incomplete UTF-8 in the
+    # slot decoder just as stepped sampling does; the token still belongs to KV.
+    if phase == "ThinkingBody":
+        text = "".join(engine._decode_phase_token(phase, tid) for tid in content_ids)
+    else:
+        text = engine._decode_token_ids(content_ids)
     reply: dict[str, Any] = {
         "status": "generated_raw_tokens",
         "emitted_token_ids": content_ids,
-        "text": engine._decode_token_ids(content_ids),
+        "text": text,
         "stop_reason": stop_reason,
         "seq_len_after": len(slot.session_token_ids),
     }

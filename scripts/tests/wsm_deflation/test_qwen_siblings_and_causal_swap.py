@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from safetensors.torch import load_file
 from tokenizers import Tokenizer
@@ -90,6 +91,34 @@ def _build_engine(model: torch.nn.Module, family: str, widen: int = 2) -> LiveQw
 
 
 class TestQwenSiblingsRawTokensBf16AndCausalSwap(unittest.TestCase):
+    def test_post_thinking_cut_preserves_incomplete_utf8_token_in_raw_and_stepped_kv(self) -> None:
+        cfg = Qwen3Config(vocab_size=32, hidden_size=16, intermediate_size=16, head_dim=8,
+                          num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=1)
+        model = Qwen3ForCausalLM(cfg).eval()
+        eng = _build_engine(model, "Qwen/Qwen3-0.6B", widen=0)
+        backend = Tokenizer(WordLevel({f"t{i}": i for i in range(20)}, unk_token="t0"))
+        backend.add_tokens(["</think>"])
+        eng.tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend)
+        def clipped_head(_module, _args, output):
+            logits = torch.full_like(output, -torch.inf)
+            logits[..., 7] = 100.
+            logits[..., 20] = 0.
+            return logits
+        with model.lm_head.register_forward_hook(clipped_head), patch.object(
+            eng, "_raw_token_bytes", side_effect={7: b"x\xc3", 20: b"</think>"}.__getitem__,
+        ):
+            raw = handle_worker_request(eng, dict(op="generate_raw_tokens", phase="ThinkingBody",
+                prompt_token_ids=[2], max_new_tokens=1, stop_token_ids=[20]))
+            self.assertEqual((raw["emitted_token_ids"], raw["text"]), ([7], "x"))
+            self.assertEqual(eng._current_slot().session_token_ids[-1], 7)
+            handle_worker_request(eng, dict(op="prefill", bank="Base", token_batches=[[2]], reset_kv=True))
+            req = dict(op="sample_token", bank="Base", phase="ThinkingBody")
+            body = handle_worker_request(eng, req)
+            self.assertEqual((body["token_id"], body["token_piece"]), (7, "x"))
+            handle_worker_request(eng, dict(op="consume_token", bank="Base", token_id=7))
+            closer = handle_worker_request(eng, dict(req, allowed_token_ids=[20]))
+            self.assertEqual((closer["token_id"], closer["token_piece"]), (20, "</think>"))
+
     def test_stops_follow_checkpoint_evidence_and_explicit_requests(self) -> None:
         engine = SimpleNamespace(
             model=SimpleNamespace(

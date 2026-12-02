@@ -13,7 +13,7 @@ mod observation;
 mod stage;
 mod native;
 mod thinking;
-pub(in crate::nursery_cmd::oracle_capture) use thinking::{EntryDuty,ThoughtLineage};
+pub(in crate::nursery_cmd::oracle_capture) use thinking::{verify_display, EntryDuty,ThoughtLineage};
 pub(in crate::nursery_cmd::oracle_capture) use native::NativeCursorSet;
 pub(in crate::nursery_cmd) mod sql;
 pub(in crate::nursery_cmd) use observation::ToolReceipt;
@@ -373,6 +373,7 @@ impl OperationalTape {
         row_tokens: &[u32],
     ) -> Result<()> {
         let trie = tokenizer.tok_env().tok_trie();
+        let close = tokenizer.tokenize_str("</think>");
         let mut offsets = Vec::with_capacity(self.spans.len());
         let mut widths = vec![None; trie.vocab_size()];
         self.span_digests.clear();
@@ -392,10 +393,16 @@ impl OperationalTape {
                 byte_count += *widths[id as usize].get_or_insert_with(|| trie.decode(&[id]).len());
                 ends.push(byte_count);
             }
-            ensure!(
-                trie.decode(&span.token_ids) == span.text.as_bytes(),
-                "worker BPE does not decode to operational span {index}"
-            );
+            let bytes = trie.decode(&span.token_ids);
+            let collapsed_thinking = span.requested_bank == portia_core::CartridgeBank::ThinkingStance
+                && matches!(span.kind, EpisodeSpanKind::AssistantCollapsedSpan {collapsed_index: 0, ..});
+            if collapsed_thinking {
+                let atomic = close.len() == 1 && span.token_ids.last() == close.first();
+                verify_display(&mut Vec::new(), &bytes, &span.text, atomic)
+                    .with_context(|| format!("collapsed Post display at span {index}"))?;
+            } else {
+                ensure!(bytes == span.text.as_bytes(), "worker BPE does not decode to operational span {index}");
+            }
             // Preserve the exact consumed prefix through the tool turn delimiter. The
             // following newline is the separate ToolObs boundary that may write the slot.
             let marker = span.text.strip_suffix('\n').filter(|text| text.ends_with("<|im_end|>"))
@@ -441,9 +448,10 @@ impl OperationalTape {
                             .context("model emission lacks worker positions")?;
                         let prefix = portia_core::relay::POST_THINK_TURN_OPEN_PREFILL;
                         ensure!(offsets[t.turn[0]].get(lo) == Some(&prefix.len()) && span.text.starts_with(prefix)
-                            && span.token_ids.get(lo..hi) == Some(emission.token_ids.as_slice())
-                            && trie.decode(&emission.token_ids) == emission.text.as_bytes(),
+                            && span.token_ids.get(lo..hi) == Some(emission.token_ids.as_slice()),
                             "model emission is not the exact sampled data following the worker prefill");
+                        let included = close.len() == 1 && emission.token_ids.last() == close.first();
+                        verify_display(&mut Vec::new(), &trie.decode(&emission.token_ids), &emission.text, included)?;
                     }
                 }
                 let head = self.prefixes.get(t.history).context("unknown captured history head")?;
