@@ -156,6 +156,57 @@ pub(super) fn inherit_parameter(
     }
 }
 
+/// The wide Read entry mounts one root. Avoid interning and shipping copied
+/// expression families which that particular schema and root never call.
+pub(super) fn reachable_rules(grammar: &str) -> String {
+    use std::collections::{HashMap, HashSet};
+    let mut definitions = HashMap::<&str, Vec<&str>>::new();
+    let mut current = None;
+    for line in grammar.lines() {
+        let trimmed = line.trim_start();
+        if let Some((name, _, rhs)) = header(line) {
+            current = Some(name);
+            definitions.entry(name).or_default().push(rhs);
+        } else if trimmed.starts_with('|') {
+            if let Some(name) = current {
+                definitions.entry(name).or_default().push(trimmed);
+            }
+        } else if !trimmed.is_empty() && !trimmed.starts_with('#') && !trimmed.starts_with("//") {
+            // The public specializer accepts custom Lark entries. Keep their
+            // directives, attributes and imports intact if they use other forms.
+            return grammar.to_owned();
+        }
+    }
+    if !definitions.contains_key("start") {
+        return grammar.to_owned();
+    }
+    let mut pending = vec!["start"];
+    let mut live = HashSet::new();
+    while let Some(name) = pending.pop() {
+        if live.insert(name) {
+            for &rhs in &definitions[name] {
+                atoms(rhs, |word, atom| {
+                    if atom && definitions.contains_key(word) && !live.contains(word) {
+                        pending.push(word);
+                    }
+                });
+            }
+        }
+    }
+    let mut out = String::with_capacity(grammar.len());
+    let mut keep = false;
+    for line in grammar.lines() {
+        if let Some((name, _, _)) = header(line) {
+            keep = live.contains(name);
+        }
+        if keep {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 /// Lower schema-dependent fragments surrounding the verified, prelowered SQL core.
 pub(super) fn bounded_read(parser: &str, catalog: &str) -> String {
     const CORE: &str = include_str!(concat!(env!("OUT_DIR"), "/bounded_read.lark"));

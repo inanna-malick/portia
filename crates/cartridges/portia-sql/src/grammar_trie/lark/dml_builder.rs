@@ -1074,6 +1074,9 @@ pub(in crate::grammar_trie) fn assemble_specialized_portable_lark(
     let lark = if compact_parser {
         out.push_str(PORTABLE_SQL_EXPR_CORE_LARK_GRAMMAR);
         out.push_str(&catalog);
+        if wide_read {
+            out = super::scoped_rules::reachable_rules(&out);
+        }
         super::scoped_rules::share_relation_scopes(&out)
     } else {
         super::scoped_rules::bounded_read(&out, &catalog)

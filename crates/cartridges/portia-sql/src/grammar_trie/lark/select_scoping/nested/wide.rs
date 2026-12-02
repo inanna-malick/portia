@@ -26,7 +26,7 @@ pub(in super::super) fn emit(
             (format!("( {arg}projection | {arg}window ) col_alias_opt"), format!("{depth}sc_col"), format!("{depth}agg_col"), format!("{depth}any_col"))
         };
         let mut heads = String::new();
-        emit_subquery_heads(&mut heads, &name, &single, [&scalar, &aggregate, &any], false, false);
+        emit_subquery_heads(&mut heads, &name, &single, [&scalar, &aggregate, &any], false, false, true);
         inherit_parameter(out, &heads, &name, |rule| rule.starts_with(&format!("{name}subq_from_")), |_| false);
         for (kind, stem) in [("scalar", "subquery_stmt"), ("exists", "exists_subquery_stmt")] {
             let aliases = if analytical && budget == SubqueryBudget::Full {

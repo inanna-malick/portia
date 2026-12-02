@@ -108,7 +108,7 @@ pub(super) fn emit_subquery(
     allow_correlation: bool,
     scoped_physical: bool,
 ) {
-    emit_subquery_heads(out, prefix, single_expr, projections, allow_correlation, scoped_physical);
+    emit_subquery_heads(out, prefix, single_expr, projections, allow_correlation, scoped_physical, false);
     let sub = format!("{prefix}subq_");
     let _ = writeln!(out, "{sub}source: K_FROM {prefix}join_clause ( K_WHERE {predicate} )?\n{sub}group: K_GROUP K_BY {group} ( \",\" {group} ){{0,4}} ( K_HAVING {having} )?");
     for (kind, term) in ["sc", "agg", "any"].into_iter().zip(ordering) {
@@ -127,13 +127,17 @@ pub(super) fn emit_subquery_heads(
     projections: [&str; 3],
     allow_correlation: bool,
     scoped_physical: bool,
+    full_word: bool,
 ) {
     let sub = format!("{prefix}subq_");
     let from = ["sc", "agg", "grp"].map(|kind| format!("{sub}from_{kind}"));
+    // The compact projection ladder packs its count above a 16-bit relation
+    // field. An inherited full-word scope needs separate count symbols.
+    let stages = if full_word { format!("{sub}field") } else { sub.clone() };
     emit_capped_projection(
         out,
         &format!("{sub}exists_list"),
-        &sub,
+        &stages,
         6,
         projections,
         from.each_ref().map(String::as_str),
