@@ -200,8 +200,13 @@ fn emit_args(
         let value_tail = format!("{arithmetic_tail} {arg}cmp_tail? {conjunctions} {disjunctions}");
         let mut comparison = format!("cmp_op {arg}arith");
         let mut parenthesized = format!(r#""(" {arg}value ")""#);
-        if physical_numbers {
+        // The catalog projection competes with table-scoped CTE fields until
+        // FROM. Both must consume a comparison and its right operand on the
+        // same lexical boundaries for a singleton source to remain possible.
+        if physical_numbers && mode == Projection::Scoped {
             let _ = write!(comparison, " | PHYSICAL_CMP_NUMBER {arithmetic_tail}");
+        }
+        if physical_numbers {
             let _ = write!(
                 parenthesized,
                 r#" | PHYSICAL_PAREN_NUMBER {value_tail} ")""#

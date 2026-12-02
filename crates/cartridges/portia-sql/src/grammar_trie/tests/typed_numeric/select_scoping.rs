@@ -134,6 +134,34 @@ fn fifth_disclosure_keeps_direct_owners_and_binds_arithmetic_before_execution() 
 }
 
 #[test]
+fn inferred_cte_keeps_the_single_source_of_a_computed_projection() {
+    let mut schemas: Vec<_> = ["entries", "labels", "routes", "events", "notes"]
+        .into_iter()
+        .map(|name| TableSchema::new(name, vec![col_pk("id", "INTEGER")]))
+        .collect();
+    schemas[0].columns.push(col_nn("caption", "TEXT"));
+    let grammar = compile_portable_lark_grammar_for_schemas_for_dialect(
+        &schemas, Mode::Read, SqlDialectKind::Sqlite,
+    );
+    let verifier = build_sql_verifier(grammar);
+    for (source, comparison, accepted) in [
+        ("entries", ">0", true),
+        ("entries", "> 0", true),
+        ("labels", ">0", false),
+    ] {
+        let sql = format!(
+            "WITH ranks AS (SELECT caption AS label,CASE WHEN instr(lower('draft'),lower(caption)){comparison} THEN 1 ELSE NULL END AS priority FROM {source} WHERE id>0) SELECT label,priority FROM ranks;"
+        );
+        assert_eq!(
+            crate::bind_sql_for_dialect(&sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(),
+            accepted, "{sql}",
+        );
+        let verdict = verifier.verify_string_greedy(&sql).unwrap();
+        assert_eq!(verdict.is_accepted(), accepted, "{sql}: {verdict:?}");
+    }
+}
+
+#[test]
 fn fifth_disclosure_defers_projected_correlation_ownership_to_the_binder() {
     let mut driver = crate::LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE t1(id INTEGER PRIMARY KEY,v INTEGER,outer_value INTEGER);
