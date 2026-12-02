@@ -511,11 +511,24 @@ impl OperationalTape {
         use crate::nursery_cmd::oracle_capture::procedural::rollout::prose::{repeated_line, terminal_body};
         if !decision.primary_warranted() { return Ok(None); }
         let Some(turn) = decision.measurement_turn() else { return Ok(None); };
-        if turn.driver_reply.is_none() { return Ok(None); }
         let span = &self.spans[turn.payload.span];
         let [lo, hi] = turn.payload.bytes;
         let wire = span.text.get(lo..hi).context("reference prose body has invalid bytes")?;
         let Some((start, message)) = terminal_body(decision.expected_mode, wire) else { return Ok(None); };
+        match &turn.driver_reply {
+            Some(super::RecordedDriverReply::Completed { terminal }) => {
+                terminal.verify(decision.expected_mode, wire)?;
+            }
+            Some(super::RecordedDriverReply::Tool(reply)) if decision.expected_mode == Mode::Ask => {
+                let response = self.driver_replies.get(&reply.wire_sha256).context("missing clean Ask reply")?;
+                reply.verify_wire(response)?;
+                if !matches!(portia_sql::session::parse_sql_tool_response_wire(response),
+                    Ok(portia_sql::session::ParsedSqlToolResponse::AskClarified { .. })) {
+                    return Ok(None);
+                }
+            }
+            _ => return Ok(None),
+        }
         if message.trim().is_empty() || repeated_line(message).is_some() { return Ok(None); }
         let [first,end] = turn.payload.tokens;
         let ids = span.token_ids.get(first..end).context("invalid reference prose token range")?;
