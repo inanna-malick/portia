@@ -133,16 +133,11 @@ impl Chain<'_> {
                 let optional = if hop < prefix.required { "" } else { "?" };
                 let _ = writeln!(out, "{name}_more_{hop}::_: {name}_{next}::_{optional} %if le(_, 0xffffffffffffffff)");
             }
-            let constraint = if hop <= prefix.leading {
-                prefix.constraint
-            } else {
-                self.constraint
-            };
-            self.emit_hop(out, name, relations, hop, false, constraint, prefix);
+            self.emit_hop(out, name, relations, hop, false, prefix);
             if self.alias == RequiredAlias::Anywhere
                 || (self.alias == RequiredAlias::Second && hop == 1)
             {
-                self.emit_hop(out, name, relations, hop, true, constraint, prefix);
+                self.emit_hop(out, name, relations, hop, true, prefix);
             }
         }
     }
@@ -154,9 +149,13 @@ impl Chain<'_> {
         relations: &[CompiledReadRelationSpec],
         hop: usize,
         needs_alias: bool,
-        constraint: &str,
         prefix: Prefix<'_>,
     ) {
+        let constraint = if hop <= prefix.leading {
+            prefix.constraint
+        } else {
+            self.constraint
+        };
         let tag = if needs_alias { "_needs_alias" } else { "" };
         let mut modes = Vec::new();
         for (mode, op, tail) in [("on", "JOIN_OP", constraint), ("cross", "CROSS_JOIN", "")] {
