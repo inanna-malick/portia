@@ -35,8 +35,8 @@ pub(crate) fn verify_registration(
             let group = allocation.coalesced_groups.get(group).ok_or_else(|| bad("unknown archived receiver group"))?;
             for &leaf in &group.member_wire_indices {
                 let wire = &allocation.allocated_wires[leaf];
-                let Some(duty) = wire.wire.leaf_name.as_deref().and_then(PayloadCorrectionDuty::from_leaf_name) else {continue};
-                if !evidence.physical_histories.payload_readouts.contains_key(duty.leaf_name()) {
+                if wire.wire.leaf_name.as_deref().and_then(PayloadCorrectionDuty::from_leaf_name).is_none() {continue;}
+                if evidence.payload_pairs_for_wire(wire).map_err(|e| bad(e.to_string()))?.is_none() {
                     return Err(bad("archived payload receiver has no measured source registration"));
                 }
                 for arm in std::iter::once(&stage.predecessor).chain(&stage.deployed) {

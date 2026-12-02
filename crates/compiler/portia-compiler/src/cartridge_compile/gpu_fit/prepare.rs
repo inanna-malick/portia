@@ -720,7 +720,7 @@ pub fn prepare_fit_at_with_knobs<D:PlanDomain+Serialize>(source:&FitSource<'_,D>
         }) {
             Some(FitOmission::UpstreamUnavailable)
         } else {
-            insufficient(&selected, mode).or_else(|| evidence.payload_guard_omission(&short_key, &selected))
+            insufficient(&selected, mode).or(evidence.payload_guard_omission(wire, &selected)?)
         };
         let omit = |why: FitOmission| -> Result<FitDisposition> {
             ensure!(
