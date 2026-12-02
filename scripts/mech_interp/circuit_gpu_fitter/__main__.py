@@ -1,9 +1,34 @@
-"""Execute one Rust-bound fit request and write its numerical result."""
+"""Run Rust-issued numerical fits and physical stage measurements."""
 
 import argparse
+from contextlib import redirect_stdout
+import json
 from pathlib import Path
+import sys
 
-from .worker import fit_request
+from portia_schemas._json import Field, parse_json
+from .wire import members
+from .worker import ResidentCheckpoint, fit_request
+
+
+def serve_stages(checkpoint, device, frames, acknowledgments):
+    from .stage_forward import measure_stage
+
+    checkpoint = checkpoint.resolve(strict=True)
+    resident = ResidentCheckpoint()
+    for line in frames:
+        frame = Field(parse_json(line, "stage worker stdin"))
+        members(frame, {"op", "request", "response"})
+        operation = frame.get("op").one_of({"stage_forward", "fit"})
+        request = Path(frame.get("request").text())
+        response = Path(frame.get("response").text())
+        if not request.is_absolute() or not response.is_absolute():
+            raise ValueError("a stage worker frame requires absolute request and response paths")
+        run = measure_stage if operation == "stage_forward" else fit_request
+        with redirect_stdout(sys.stderr):
+            receipt = run(request, response, checkpoint_path=checkpoint, device=device, resident=resident)
+        # Both executors bind this digest to the bytes they consumed and publish the response atomically.
+        print(json.dumps({"request_sha256": receipt["request_sha256"]}), file=acknowledgments, flush=True)
 
 
 def main() -> None:
@@ -11,7 +36,8 @@ def main() -> None:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--request", type=Path)
     mode.add_argument("--stage-forward", type=Path, help="measure a Rust-projected physical stage")
-    parser.add_argument("--response", required=True, type=Path)
+    mode.add_argument("--stdio", action="store_true", help="serve serial fit and forward requests on a resident checkpoint")
+    parser.add_argument("--response", type=Path)
     parser.add_argument("--checkpoint", type=Path)
     measurement = parser.add_mutually_exclusive_group()
     measurement.add_argument("--rail-baseline", type=Path, help="stock baseline for a Rust rail capture request")
@@ -20,6 +46,15 @@ def main() -> None:
     )
     parser.add_argument("--device", choices=("cpu", "cuda"), default=None)
     args = parser.parse_args()
+    if args.stdio:
+        if args.response is not None or args.rail_baseline is not None or args.placement_capture is not None:
+            parser.error("--stdio takes request and response paths from stdin")
+        if args.checkpoint is None or args.device is None:
+            parser.error("--stdio requires --checkpoint and --device")
+        serve_stages(args.checkpoint, args.device, sys.stdin, sys.stdout)
+        return
+    if args.response is None:
+        parser.error("--request and --stage-forward require --response")
     if args.stage_forward is not None:
         if args.placement_capture is not None or args.rail_baseline is not None:
             parser.error("measurement flags require --request")

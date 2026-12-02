@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import json
 import math
 import os
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -60,6 +62,42 @@ def _load_local_model(checkpoint: Path, compute_dtype: str, device: torch.device
     return model.eval().to(device)
 
 
+@dataclass
+class _LoadedCheckpoint:
+    substrate_sha256: str
+    identity: dict
+    device: torch.device
+    model: torch.nn.Module
+
+
+class ResidentCheckpoint:
+    """A serial fitter owns one physical model. Each forward scopes its overlay separately."""
+
+    def __init__(self):
+        self._loaded: _LoadedCheckpoint | None = None
+
+    def acquire(self, source, identity, substrate_sha256, device, *, native_path=None):
+        if self._loaded is not None:
+            if (self._loaded.substrate_sha256 == substrate_sha256
+                    and self._loaded.identity == identity and self._loaded.device == device):
+                _verify_checkpoint_identity(source, identity)
+                return self._loaded.model
+            # Release all references, including cyclic HF modules, before loading the next host.
+            old_device = self._loaded.device
+            self._loaded = None
+            gc.collect()
+            if old_device.type == "cuda":
+                with torch.cuda.device(old_device):
+                    torch.cuda.empty_cache()
+        if native_path is None:
+            model = _load_model(source, identity, device)
+        else:
+            _verify_checkpoint_identity(source, identity)
+            model = _load_local_model(native_path, identity["compatibility"]["compute_dtype"], device)
+        self._loaded = _LoadedCheckpoint(substrate_sha256, identity, device, model)
+        return model
+
+
 def _atomic_write(path: Path, contents: bytes):
     path.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(dir=path.parent, delete=False) as sink:
@@ -74,7 +112,7 @@ def _atomic_write(path: Path, contents: bytes):
             temp.unlink(missing_ok=True)
 
 
-def fit_request(request_path: Path, response_path: Path, *, checkpoint_path=None, device=None):
+def fit_request(request_path: Path, response_path: Path, *, checkpoint_path=None, device=None, resident=None):
     request_path, response_path = Path(request_path).resolve(), Path(response_path).resolve()
     request = FitRequest.open(request_path)
     files = [f for f in (request.capture, request.supplemental, request.operands) if f is not None]
@@ -103,6 +141,7 @@ def fit_request(request_path: Path, response_path: Path, *, checkpoint_path=None
     physical = any(
         s.kernel.get("kind").value in {"laminar_transport", "nope_relational_bridge"} for s in request.stages
     )
+    model = None
     if physical:
         from worker_common.checkpoint import compute_installed_substrate_sha256
 
@@ -111,7 +150,8 @@ def fit_request(request_path: Path, response_path: Path, *, checkpoint_path=None
             or compute_installed_substrate_sha256(checkpoint_path) != request.installed_substrate_sha256
         ):
             raise ValueError("complete installed checkpoint differs from the physical fit request")
-    model = _load_model(checkpoint_path, request.checkpoint, device) if physical else None
+        models = resident if resident is not None else ResidentCheckpoint()
+        model = models.acquire(checkpoint_path, request.checkpoint, request.installed_substrate_sha256, device)
     coefficients, measurements = {}, {}
     with torch.no_grad(), torch.device(device):
         for stage in request.stages:

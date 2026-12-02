@@ -6,6 +6,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+import weakref
 
 import torch
 from safetensors.torch import load_file, save_file
@@ -78,6 +79,28 @@ class WorkerTest(unittest.TestCase):
         archive = self.root / response["coefficients"]["path"]
         self.assertEqual(digest(archive), response["coefficients"]["sha256"])
         return response["measurements"], load_file(archive)
+
+    def test_resident_model_releases_old_checkpoint_before_host_replacement(self):
+        from mech_interp.circuit_gpu_fitter.worker import ResidentCheckpoint
+
+        references = []
+        def load(*_args):
+            self.assertTrue(all(ref() is None for ref in references))
+            model = torch.nn.Linear(1, 1)
+            references.append(weakref.ref(model))
+            return model
+
+        slot = ResidentCheckpoint()
+        device = torch.device("cpu")
+        with (patch("mech_interp.circuit_gpu_fitter.worker._load_model", side_effect=load),
+              patch("mech_interp.circuit_gpu_fitter.worker._load_local_model", side_effect=load),
+              patch("mech_interp.circuit_gpu_fitter.worker._verify_checkpoint_identity")):
+            slot.acquire(self.root, self.base["checkpoint"], "1" * 64, device)
+            slot.acquire(self.root, self.base["checkpoint"], "2" * 64, device, native_path=self.root / "installed")
+            self.assertIs(slot.acquire(self.root, self.base["checkpoint"], "2" * 64, device,
+                                       native_path=self.root / "identical-copy"), references[-1]())
+            slot.acquire(self.root, self.base["checkpoint"], "1" * 64, device)
+        self.assertEqual(len(references), 3)
 
     def test_guard_mutation_changes_metrics_and_preserves_coefficients(self):
         self.write()
