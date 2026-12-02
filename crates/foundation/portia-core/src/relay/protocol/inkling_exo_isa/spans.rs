@@ -137,6 +137,7 @@ impl InklingExoIsaProtocol {
     ) -> Result<Vec<PenSpanRecord>, CoreProtocolError> {
         let mut spans = Vec::with_capacity(9);
         spans.push(PenSpanRecord {
+            thinking_budget_forced: false,
             step_index: spans.len(),
             phase: RelayPhase::TurnOpenPrefill,
             pen: PenOwner::HarnessPen,
@@ -147,6 +148,7 @@ impl InklingExoIsaProtocol {
         });
         if !orient_thinking_tokens.is_empty() {
             spans.push(PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: spans.len(),
                 phase: RelayPhase::ThinkingBody,
                 pen: PenOwner::PayloadPen,
@@ -158,6 +160,7 @@ impl InklingExoIsaProtocol {
         }
         if let Some(plan) = plan_section {
             spans.push(PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: spans.len(),
                 phase: RelayPhase::PostModePrefill,
                 pen: PenOwner::HarnessPen,
@@ -168,6 +171,7 @@ impl InklingExoIsaProtocol {
             });
             if !plan.body_tokens.is_empty() {
                 spans.push(PenSpanRecord {
+                    thinking_budget_forced: false,
                     step_index: spans.len(),
                     phase: RelayPhase::PlanBody,
                     pen: PenOwner::PayloadPen,
@@ -179,6 +183,7 @@ impl InklingExoIsaProtocol {
             }
         }
         spans.push(PenSpanRecord {
+            thinking_budget_forced: false,
             step_index: spans.len(),
             phase: RelayPhase::PostThinkingPrefill,
             pen: PenOwner::HarnessPen,
@@ -188,6 +193,7 @@ impl InklingExoIsaProtocol {
             token_ids: vec![TOK_END_MESSAGE, TOK_MESSAGE_MODEL],
         });
         spans.push(PenSpanRecord {
+            thinking_budget_forced: false,
             step_index: spans.len(),
             phase: RelayPhase::ModeLabel,
             pen: PenOwner::RouterPen,
@@ -199,6 +205,7 @@ impl InklingExoIsaProtocol {
         if let Some((hud_text, hud_tokens)) = injected_hud {
             if !hud_tokens.is_empty() {
                 spans.push(PenSpanRecord {
+                    thinking_budget_forced: false,
                     step_index: spans.len(),
                     phase: RelayPhase::PostPlanPrefill,
                     pen: PenOwner::HarnessPen,
@@ -211,6 +218,7 @@ impl InklingExoIsaProtocol {
         }
         if harness_detach_end_message {
             spans.push(PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: spans.len(),
                 phase: RelayPhase::PayloadBody,
                 pen: PenOwner::PayloadPen,
@@ -220,6 +228,7 @@ impl InklingExoIsaProtocol {
                 token_ids: payload_plain_tokens.to_vec(),
             });
             spans.push(PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: spans.len(),
                 phase: RelayPhase::TurnComplete,
                 pen: PenOwner::HarnessPen,
@@ -233,6 +242,7 @@ impl InklingExoIsaProtocol {
             combined_ids.extend_from_slice(payload_plain_tokens);
             combined_ids.push(TOK_END_MESSAGE);
             spans.push(PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: spans.len(),
                 phase: RelayPhase::PayloadBody,
                 pen: PenOwner::PayloadPen,
@@ -242,6 +252,7 @@ impl InklingExoIsaProtocol {
                 token_ids: combined_ids,
             });
             spans.push(PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: spans.len(),
                 phase: RelayPhase::TurnComplete,
                 pen: PenOwner::HarnessPen,

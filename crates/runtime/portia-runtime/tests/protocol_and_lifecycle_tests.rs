@@ -1146,6 +1146,7 @@ fn generate_deflated_siblings_wire_contract_slot_binding_remote_hydration_and_tr
     let make_valid_spans = |ch: ExoChannel, payload_txt: &str, payload_tok: u32| -> Vec<PenSpanRecord> {
         vec![
             PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: 0,
                 phase: RelayPhase::TurnOpenPrefill,
                 pen: PenOwner::HarnessPen,
@@ -1155,6 +1156,7 @@ fn generate_deflated_siblings_wire_contract_slot_binding_remote_hydration_and_tr
                 token_ids: vec![TOK_MESSAGE_MODEL, TOK_CONTENT_THINKING],
             },
             PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: 1,
                 phase: RelayPhase::ThinkingBody,
                 pen: PenOwner::PayloadPen,
@@ -1164,6 +1166,7 @@ fn generate_deflated_siblings_wire_contract_slot_binding_remote_hydration_and_tr
                 token_ids: vec![101, 102],
             },
             PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: 2,
                 phase: RelayPhase::PostThinkingPrefill,
                 pen: PenOwner::HarnessPen,
@@ -1173,6 +1176,7 @@ fn generate_deflated_siblings_wire_contract_slot_binding_remote_hydration_and_tr
                 token_ids: vec![TOK_END_MESSAGE, TOK_MESSAGE_MODEL],
             },
             PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: 3,
                 phase: RelayPhase::ModeLabel,
                 pen: PenOwner::RouterPen,
@@ -1182,6 +1186,7 @@ fn generate_deflated_siblings_wire_contract_slot_binding_remote_hydration_and_tr
                 token_ids: vec![ch.token_id()],
             },
             PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: 4,
                 phase: RelayPhase::PayloadBody,
                 pen: PenOwner::PayloadPen,
@@ -1191,6 +1196,7 @@ fn generate_deflated_siblings_wire_contract_slot_binding_remote_hydration_and_tr
                 token_ids: vec![payload_tok, TOK_END_MESSAGE],
             },
             PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: 5,
                 phase: RelayPhase::TurnComplete,
                 pen: PenOwner::HarnessPen,
@@ -1577,6 +1583,7 @@ mod http_cas_and_resilience_suite {
     fn valid_option_c_spans(payload: &str) -> Vec<PenSpanRecord> {
         vec![
             PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: 0,
                 phase: RelayPhase::TurnOpenPrefill,
                 pen: PenOwner::HarnessPen,
@@ -1586,6 +1593,7 @@ mod http_cas_and_resilience_suite {
                 token_ids: vec![TOK_MESSAGE_MODEL, TOK_CONTENT_THINKING],
             },
             PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: 1,
                 phase: RelayPhase::ThinkingBody,
                 pen: PenOwner::PayloadPen,
@@ -1595,6 +1603,7 @@ mod http_cas_and_resilience_suite {
                 token_ids: vec![101],
             },
             PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: 2,
                 phase: RelayPhase::PostThinkingPrefill,
                 pen: PenOwner::HarnessPen,
@@ -1604,6 +1613,7 @@ mod http_cas_and_resilience_suite {
                 token_ids: vec![TOK_END_MESSAGE, TOK_MESSAGE_MODEL],
             },
             PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: 3,
                 phase: RelayPhase::ModeLabel,
                 pen: PenOwner::RouterPen,
@@ -1613,6 +1623,7 @@ mod http_cas_and_resilience_suite {
                 token_ids: vec![ExoChannel::Rg.token_id()],
             },
             PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: 4,
                 phase: RelayPhase::PayloadBody,
                 pen: PenOwner::PayloadPen,
@@ -1622,6 +1633,7 @@ mod http_cas_and_resilience_suite {
                 token_ids: vec![205, TOK_END_MESSAGE],
             },
             PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: 5,
                 phase: RelayPhase::TurnComplete,
                 pen: PenOwner::HarnessPen,

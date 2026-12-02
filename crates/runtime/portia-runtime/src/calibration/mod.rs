@@ -440,6 +440,8 @@ fn drive_post_think_calibration_turn_after_history<W: WorkerTransport + ?Sized>(
         spans[0].text, spans[1].text, spans[2].text, spans[3].text
     );
 
+    spans[0].thinking_budget_forced = model_emission.as_ref().is_some_and(|emission|
+        emission.stop_reason.is_some_and(|stop| stop.is_censored()) && !emission.text.ends_with("</think>"));
     Ok(CalibrationTurnCapture {
         completed_choice,
         wire_style: QwenTurnWireStyle::PostThinkDirect,
@@ -563,7 +565,7 @@ fn step_post_think_body<W: WorkerTransport + ?Sized>(
             *entry_layers = opening.captured_layers;
             let emission_start = span0_tids.len();
             let max_plan_tokens = decode_policy.max_thinking_tokens;
-            if max_plan_tokens == 0 {
+            if max_plan_tokens == 0 && !decode_policy.force_thinking_close(RelayPhase::ThinkingBody) {
                 return Err(crate::SessionRunError::TokenBudgetExceeded {
                     tokens_generated: 0, token_budget: 0, phase_at_exhaustion: "ThinkingBody".into(),
                     partial_text: POST_THINK_TURN_OPEN_PREFILL.to_owned(),
@@ -586,7 +588,14 @@ fn step_post_think_body<W: WorkerTransport + ?Sized>(
                 register_mux: None,
                 tensor_vm_bundle_dir: None,
             };
-            let mut raw_think = match worker.generate_raw_tokens(raw_req) {
+            let raw_think = if max_plan_tokens == 0 {
+                *model_emission = Some(CalibrationThoughtEmission {
+                    stop_reason: Some(portia_core::GenerationStopReason::LengthCapCensored),
+                    span_tokens: Some([emission_start, emission_start]),
+                    ..Default::default()
+                });
+                String::new()
+            } else { match worker.generate_raw_tokens(raw_req) {
                 Ok(reply) => {
                     // The batch has already advanced KV. Record its acknowledged body before
                     // strict budget and wire validation; the separate stop token is not consumed.
@@ -617,6 +626,11 @@ fn step_post_think_body<W: WorkerTransport + ?Sized>(
                         span0_tids.push(stop_tid);
                         return Ok(reply.text);
                     }
+                    if let Some(id) = reply.stop_reason.token_id() {
+                        return Err(portia_core::CoreProtocolError::BoundaryViolation(format!(
+                            "unclosed <think> in ThinkingBody: terminal token {id} before </think>"
+                        )).into());
+                    }
                     reply.text
                 }
                 Err(err)
@@ -638,9 +652,9 @@ fn step_post_think_body<W: WorkerTransport + ?Sized>(
                         *unconsumed_sample = Some((sampled.token_id, sampled.token_piece.clone()));
                         if sampled.token_id == thinking_tokens.im_end || sampled.token_id == thinking_tokens.endoftext {
                             emitted.stop_reason = Some(portia_core::relay::GenerationStopReason::StopToken { token_id: sampled.token_id });
-                            let candidate = format!("{text}{}", sampled.token_piece);
-                            portia_core::bpe::exact_thinking_body(&candidate)?;
-                            break;
+                            return Err(portia_core::CoreProtocolError::BoundaryViolation(format!(
+                                "unclosed <think> in ThinkingBody: terminal token {} before </think>", sampled.token_id
+                            )).into());
                         }
                         thinking_tokens.validate_close_piece(sampled.token_id, &sampled.token_piece)?;
                         text.push_str(&sampled.token_piece);
@@ -668,15 +682,18 @@ fn step_post_think_body<W: WorkerTransport + ?Sized>(
                     text
                 }
                 Err(err) => return Err(err),
-            };
-
-            let close = if raw_think.is_empty() {
-                "</think>"
-            } else {
-                raw_think.push('\n');
-                "\n</think>"
-            };
-            span0_tids.extend(prefill(worker, close)?);
+            }};
+            let generated = span0_tids.len() - emission_start;
+            if generated != max_plan_tokens || !decode_policy.force_thinking_close(RelayPhase::ThinkingBody) {
+                return Err(crate::SessionRunError::TokenBudgetExceeded {
+                    tokens_generated: generated, token_budget: max_plan_tokens, phase_at_exhaustion: "ThinkingBody".into(),
+                    partial_text: format!("{POST_THINK_TURN_OPEN_PREFILL}{raw_think}"),
+                }.into());
+            }
+            let close = thinking_tokens.think_close;
+            let ack = worker.consume_token(thinking_bank, PenOwner::HarnessPen, close, &untraced)?;
+            verify_consumed_id(close, &ack.token_ids)?;
+            span0_tids.push(close);
             Ok(raw_think)
         }
     }

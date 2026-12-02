@@ -403,6 +403,7 @@ mod tests {
     ) -> usize {
         let span = tape.spans.len();
         tape.spans.push(EpisodeWireSpan {
+            thinking_budget_forced: false,
             kind, pen: PenOwner::HarnessPen, requested_bank: bank, resolved_bank: CartridgeBank::Base,
             producer_bank: None, inferred_mode: None, token_ids: tokenizer.tokenize_str(&text), text,
             captured_layers: Default::default(), captured_sites: Default::default(),

@@ -280,6 +280,7 @@ fn verify_single_pen_schedule_rejects_hybrid_and_malformed_post_think_mixtures()
     hybrid_with_plan.insert(
         4,
         PenSpanRecord {
+            thinking_budget_forced: false,
             step_index: 4,
             phase: RelayPhase::PostModePrefill,
             pen: PenOwner::HarnessPen,
@@ -292,6 +293,7 @@ fn verify_single_pen_schedule_rejects_hybrid_and_malformed_post_think_mixtures()
     hybrid_with_plan.insert(
         5,
         PenSpanRecord {
+            thinking_budget_forced: false,
             step_index: 5,
             phase: RelayPhase::PlanBody,
             pen: PenOwner::PayloadPen,

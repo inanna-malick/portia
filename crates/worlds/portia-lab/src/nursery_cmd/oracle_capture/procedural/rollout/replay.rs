@@ -180,6 +180,7 @@ pub(super) fn verify_turn<'a>(
             break;
         }
         let record = PenSpanRecord {
+            thinking_budget_forced: span.thinking_budget_forced,
             step_index: span_index,
             phase,
             pen: span.pen,

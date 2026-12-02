@@ -26,6 +26,7 @@ pub(super) fn extract_single_turn_tokens_from_tree(
                 let toks = tr.action_tokens.as_slice().to_vec();
                 let spans = if tr.action_spans.is_empty() {
                     vec![PenSpanRecord {
+                        thinking_budget_forced: false,
                         step_index: 0,
                         phase: RelayPhase::TurnComplete,
                         pen: tr.action_pen,
@@ -39,6 +40,7 @@ pub(super) fn extract_single_turn_tokens_from_tree(
                         .iter()
                         .enumerate()
                         .map(|(i, rs)| PenSpanRecord {
+                            thinking_budget_forced: false,
                             step_index: i,
                             phase: if i + 1 == tr.action_spans.len() {
                                 RelayPhase::TurnComplete

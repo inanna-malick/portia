@@ -277,6 +277,7 @@ fn trace_spans(
 #[test]
 fn trace_spans_rejects_mismatch_in_either_direction() {
     let span = portia_core::relay::PenSpanRecord {
+        thinking_budget_forced: false,
         step_index: 0,
         phase: RelayPhase::TurnOpenPrefill,
         pen: PenOwner::HarnessPen,

@@ -124,6 +124,7 @@ fn recorded_turn(
         .enumerate()
         .map(
             |(span_index, (phase, pen, requested, producer, text))| EpisodeWireSpan {
+                thinking_budget_forced: false,
                 kind: EpisodeSpanKind::AssistantRelaySpan {
                     turn_index: index,
                     span_index,
@@ -242,6 +243,7 @@ fn recorded_observation(
 ) -> EpisodeWireSpan {
     let requested_bank = CartridgeBank::PrefillSegment(portia_core::PrefillSegmentKind::ToolObs);
     EpisodeWireSpan {
+        thinking_budget_forced: false,
         kind: EpisodeSpanKind::ToolObservation {
             turn_index,
             event_id,
@@ -327,6 +329,7 @@ fn recorded_entry(
     )
     .into_iter()
     .map(|part| EpisodeWireSpan {
+        thinking_budget_forced: false,
         kind: part.kind(node.depth()),
         pen: PenOwner::HarnessPen,
         requested_bank: part.requested_bank,
@@ -871,6 +874,7 @@ fn measured_rollout_keeps_split_utf8_payload_tokens_on_their_sampled_records() -
         (b"';", "';"),
     ];
     spans.splice(payload..=payload, parts.iter().map(|&(raw, display)| EpisodeWireSpan {
+        thinking_budget_forced: false,
         token_ids: trie.greedy_tokenize(raw),
         text: display.into(),
         ..template.clone()
@@ -912,6 +916,7 @@ fn measured_rollout_resets_utf8_carry_on_prefill_and_rejects_unacknowledged_empt
     let turn = recorded_turn(&tokenizer, &policy, 0, QwenTurnWireStyle::PostThinkDirect, Mode::Read, "SELECT 1;");
     let sample = turn.iter().find(|s| s.text == "SELECT 1;").unwrap();
     let piece = |raw: &[u8], text: &str| EpisodeWireSpan {
+        thinking_budget_forced: false,
         token_ids: tokenizer.tok_env().tok_trie().greedy_tokenize(raw),
         text: text.into(),
         ..sample.clone()

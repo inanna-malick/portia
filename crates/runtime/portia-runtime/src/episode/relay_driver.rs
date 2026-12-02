@@ -129,6 +129,18 @@ where
             let steps = counts.in_phase(phase);
             let max_tokens_per_turn = decode_policy.limit(phase);
             if steps >= max_tokens_per_turn {
+                if steps == max_tokens_per_turn && decode_policy.force_thinking_close(phase) {
+                    let span = relay.force_thinking_close()?;
+                    let out = worker.consume_token(span.consumer_bank, span.pen, thinking_tokens.think_close, capture)?;
+                    if out.token_ids != span.token_ids {
+                        return Err(WorkerFatalError::ProtocolMismatch("worker did not acknowledge the native forced thinking closer".into()).into());
+                    }
+                    partial_text.push_str(&span.text);
+                    requested_banks.push(CartridgeBank::ThinkingStance);
+                    step_captures.push((out.captured_layers, out.captured_sites));
+                    on_event(&RelayStreamEvent::HarnessPrefillSpan { span });
+                    continue;
+                }
                 return Err(SessionRunError::TokenBudgetExceeded {
                     tokens_generated: steps,
                     token_budget: max_tokens_per_turn,
@@ -165,6 +177,8 @@ where
                     Ok(reply) => {
                         let total = SessionRunError::check_raw_thinking_budget(&reply, steps, max_tokens_per_turn, &partial_text)?;
                         let body = thinking_tokens.checked_raw_body(&reply.text, &reply.emitted_token_ids, reply.stop_reason)?;
+                        let open_batch = body.is_none() && reply.stop_reason.is_censored()
+                            && total == raw_budget && decode_policy.force_thinking_close(phase);
                         let close_id = match (body, reply.stop_reason.token_id())
                         {
                             (Some(_), _) => None,
@@ -174,6 +188,7 @@ where
                                     "unclosed <think> in ThinkingBody: stop token {other_stop} emitted before </think>; restore the pre-turn prefix or reset KV before retrying"
                                 )).into());
                             }
+                            (None, None) if open_batch => None,
                             (None, None) => {
                                 return Err(SessionRunError::TokenBudgetExceeded {
                                     tokens_generated: steps + reply.emitted_token_ids.len(),
@@ -184,12 +199,16 @@ where
                                 .into())
                             }
                         };
-                        let span = relay.step_thinking_body_span(
-                            reply.emitted_token_ids,
-                            &reply.text,
-                            close_id,
-                            if close_id.is_some() { "</think>" } else { "" },
-                        )?;
+                        let span = if open_batch {
+                            relay.step_open_thinking_span(reply.emitted_token_ids, reply.text)?
+                        } else {
+                            relay.step_thinking_body_span(
+                                reply.emitted_token_ids,
+                                &reply.text,
+                                close_id,
+                                if close_id.is_some() { "</think>" } else { "" },
+                            )?
+                        };
                         let captures = if let Some(id) = close_id {
                             let out = worker.consume_token(
                                 thinking_bank,
@@ -197,6 +216,9 @@ where
                                 id,
                                 capture,
                             )?;
+                            if out.token_ids != [id] {
+                                return Err(WorkerFatalError::ProtocolMismatch("worker did not acknowledge the sampled thinking closer".into()).into());
+                            }
                             (out.captured_layers, out.captured_sites)
                         } else {
                             Default::default()

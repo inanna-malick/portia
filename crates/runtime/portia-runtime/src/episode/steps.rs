@@ -69,6 +69,7 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
                 &self.config.capture,
             )?;
             self.spans.push(EpisodeWireSpan {
+                thinking_budget_forced: false,
                 kind,
                 pen: PenOwner::HarnessPen,
                 requested_bank: seg.requested_bank,
@@ -311,6 +312,7 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
             &self.config.capture,
         )?;
         self.spans.push(EpisodeWireSpan {
+            thinking_budget_forced: false,
             kind: EpisodeSpanKind::ToolObservation {
                 turn_index: ui_turn_index,
                 event_id: obs.event_id().to_string(),

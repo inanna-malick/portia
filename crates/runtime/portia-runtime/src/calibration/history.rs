@@ -77,6 +77,7 @@ pub(super) fn prefill_history<W: WorkerTransport + ?Sized>(
                         segment.kv_disposition,
                     )?;
                     tape.push(EpisodeWireSpan {
+                        thinking_budget_forced: false,
                         kind,
                         pen: PenOwner::HarnessPen,
                         requested_bank: segment.requested_bank,
@@ -142,6 +143,7 @@ pub(super) fn prefill_history<W: WorkerTransport + ?Sized>(
                     disposition,
                 )?;
                 tape.push(EpisodeWireSpan {
+                    thinking_budget_forced: false,
                     kind: EpisodeSpanKind::ToolObservation {
                         turn_index: turn_index - 1,
                         event_id: String::new(),

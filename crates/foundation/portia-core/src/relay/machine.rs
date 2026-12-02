@@ -292,6 +292,7 @@ impl RelayMachine<QwenChatMlProtocol> {
         let phase_at_record = self.state.phase;
 
         let record = PenSpanRecord {
+            thinking_budget_forced: false,
             step_index: self.state.spans.len(),
             phase: phase_at_record,
             pen: PenOwner::HarnessPen,

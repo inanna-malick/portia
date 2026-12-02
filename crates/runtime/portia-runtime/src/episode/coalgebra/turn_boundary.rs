@@ -152,6 +152,10 @@ pub(super) fn lift_turn_step<
             let limit = ledger.config.decode_policy.limit(req.phase);
             let generated = ledger.turn_tokens_generated.in_phase(req.phase);
             if generated >= limit {
+                if generated == limit && ledger.config.decode_policy.force_thinking_close(req.phase) {
+                    let close = P::force_thinking_close(turn_cont.state, turn_cont.spec)?;
+                    return lift_turn_step(env_state, ledger, close);
+                }
                 return Err(SessionRunError::TokenBudgetExceeded {
                     tokens_generated: generated,
                     token_budget: limit,

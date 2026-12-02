@@ -89,6 +89,7 @@ fn calibration_rollout_seal_binds_workers_weights_consumed_tokens_and_room_turns
     assert!(receipt.rollout.is_none() && receipt.sql_socket_span.is_none());
     receipt.wire_style = Some(source.wire_style);
     let input = EpisodeWireSpan {
+        thinking_budget_forced: false,
         kind: EpisodeSpanKind::UserPromptSegment {
             turn_index: 0,
             segment: portia_core::PrefillSegmentKind::User,

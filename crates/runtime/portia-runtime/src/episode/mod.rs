@@ -4,7 +4,7 @@
 pub mod coalgebra;
 mod cycle;
 mod decode;
-pub use decode::{ThinkingSampling, TurnDecodePolicy, TurnTokenCounts};
+pub use decode::{ThinkingBudgetPolicy, ThinkingSampling, TurnDecodePolicy, TurnTokenCounts};
 pub mod driver;
 mod relay_driver;
 mod steps;
@@ -479,6 +479,7 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
                 let records = self.spans.iter().filter_map(|span| {
                     if let EpisodeSpanKind::AssistantRelaySpan { turn_index: index, phase, span_index } = span.kind {
                         (index == turn_index).then(|| portia_core::relay::PenSpanRecord {
+                            thinking_budget_forced: span.thinking_budget_forced,
                             step_index: span_index, phase, pen: span.pen, producer_bank: span.producer_bank,
                             consumer_bank: span.resolved_bank, text: span.text.clone(), token_ids: span.token_ids.clone(),
                         })

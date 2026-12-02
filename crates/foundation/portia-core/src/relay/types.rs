@@ -116,6 +116,9 @@ pub enum RelayPhase {
 /// Recorded step in a turn's Single-Pen schedule trace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PenSpanRecord {
+    /// The harness supplied the native Post thinking closer at the registered sample limit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub thinking_budget_forced: bool,
     pub step_index: usize,
     pub phase: RelayPhase,
     pub pen: PenOwner,
@@ -132,6 +135,9 @@ impl PenSpanRecord {
     /// Canonical requested producer bank for this span's phase and `turn_mode` before manifest resolution.
     #[must_use]
     pub const fn requested_producer_bank(&self, turn_mode: Mode) -> Option<CartridgeBank> {
+        if self.thinking_budget_forced {
+            return None;
+        }
         match self.phase {
             RelayPhase::PostThinkingPrefill
             | RelayPhase::TurnOpenPrefill
