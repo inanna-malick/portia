@@ -575,30 +575,23 @@ def discover_differential_branch_pairs(
             is_cat_group = any(c.get("node_kind") == "category_arm" for c in failed_c)
             if not passed_c and fallback_pc is None and not is_cat_group:
                 continue
+            pairs = sibling_pairs if passed_c and pid is not None else root_pairs
             for fc in failed_c:
                 pc = passed_c[0] if passed_c else fallback_pc
                 pkt = pkt_map.get((ep["tree_id"], int(fc["node_id"])))
-                if fc.get("node_kind") == "category_arm":
+                is_cat_node = fc.get("node_kind") == "category_arm"
+                if is_cat_node:
+                    pair_kind = "category_twin_sibling" if pc is not None else "category_twin_both_failed"
                     pos_m = str(fc.get("category_pos_target") or "The")
                     neg_m = str(fc.get("category_neg_target") or "I")
                     fork_t: Optional[int] = 0
                 else:
                     assert pc is not None
                     pos_m, neg_m, fork_t = _pkg._infer_expected_vs_observed_modes(fc, pkt)
-                pair_kind = (
-                    "category_twin_sibling"
-                    if (fc.get("node_kind") == "category_arm" and pc is not None)
-                    else (
-                        "category_twin_both_failed"
-                        if fc.get("node_kind") == "category_arm"
-                        else (
-                            "shared_parent_sibling"
-                            if (passed_c and pid is not None)
-                            else ("same_world_roots" if (passed_c and pid is None) else "parent_or_cousin_in_world")
-                        )
-                    )
-                )
-                is_cat_node = fc.get("node_kind") == "category_arm"
+                    if passed_c:
+                        pair_kind = "shared_parent_sibling" if pid is not None else "same_world_roots"
+                    else:
+                        pair_kind = "parent_or_cousin_in_world"
                 entry = {
                     "pair_kind": pair_kind,
                     "is_category": is_cat_node,
@@ -622,10 +615,7 @@ def discover_differential_branch_pairs(
                     "raw_stop_token_id": fc.get("raw_stop_token_id"),
                     "decision_cursor_pos": fc.get("decision_cursor_pos"),
                 }
-                if passed_c and pid is not None:
-                    sibling_pairs.append(entry)
-                else:
-                    root_pairs.append(entry)
+                pairs.append(entry)
 
     sibling_pairs.sort(key=lambda x: (0 if x["lineage"] == "unbroken" else 1, -x["depth"]))
     combined = sibling_pairs + root_pairs
