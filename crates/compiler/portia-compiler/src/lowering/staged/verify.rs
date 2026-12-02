@@ -196,6 +196,44 @@ pub(super) fn project_registered_groups<'a>(
     Ok(Some(projection))
 }
 
+/// Reconstruct an online fit from its frozen batches. A batch commits to the source
+/// order of its own rows. The full, unmodified projection proves that every physical
+/// edit in the new candidate is accounted for before any vectors are reordered.
+pub(crate) fn project_frozen_batches(
+    candidate: &WireCartridgeManifestJson,
+    allocation: &RegisterAllocationPlan,
+    batches: &[super::FrozenFitBatch],
+) -> Result<WireCartridgeManifestJson, V2CompilerError> {
+    let mut origin = BTreeMap::new();
+    for (index, batch) in batches.iter().enumerate() {
+        for &group in &batch.receiver_groups {
+            if origin.insert(group, index).is_some() {
+                return Err(invalid("a frozen fit group occurs in more than one batch"));
+            }
+        }
+        let projected = project_stage_manifest(candidate, allocation, &batch.receiver_groups)?
+            .ok_or_else(|| invalid("empty frozen fit batch"))?;
+        if projected.physical_executable_sha256()? != batch.executable_sha256 {
+            return Err(invalid("refitted coefficients or row order differ from the frozen fit batch"));
+        }
+    }
+    let groups = origin.keys().copied().collect();
+    let original = project_stage_manifest(candidate, allocation, &groups)?
+        .ok_or_else(|| invalid("missing frozen fit batches"))?;
+    if original.physical_executable_sha256()? != candidate.physical_executable_sha256()? {
+        return Err(invalid("frozen fit batches do not cover the complete executable"));
+    }
+    let ordered = project_registered_groups(candidate, allocation, &groups, |id| {
+        Ok((origin[&id], candidate))
+    })?.ok_or_else(|| invalid("missing frozen fit batches"))?;
+    let mut result = candidate.clone();
+    result.banks = ordered.banks;
+    result.permanent_static = ordered.permanent_static;
+    result.native_slot_replacements = ordered.native_slot_replacements;
+    result.pin_intents = ordered.pin_intents;
+    Ok(result)
+}
+
 fn projected_executable(
     manifest: &WireCartridgeManifestJson,
     allocation: &RegisterAllocationPlan,
