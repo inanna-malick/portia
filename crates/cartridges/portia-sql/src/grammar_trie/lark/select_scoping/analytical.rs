@@ -235,20 +235,28 @@ pub(super) fn emit_analytical_select(
         text_col_ref_rhs: Some(column.into()),
         bool_col_ref_rhs: None,
     };
+    // On wide schemas a catalog-qualified projection can lex as one token.
+    // Carry that same token through the prospective alias branch until FROM
+    // establishes whether the spelling is a physical name or a declared alias.
+    let physical = if wide_read { "physical_col | qual_any_col" } else { "physical_col" };
     for (family, scalar, typing) in [
         ("anal_", "anal_sc_", open_typing("anal_col")),
         ("physical_", "physical_sc_", match partition {
-            _ if dialect != SqlDialectKind::Postgres => open_typing("physical_col"),
-            super::SelectExprColumnPartition::AllUntyped => open_typing("physical_col"),
+            _ if dialect != SqlDialectKind::Postgres => open_typing(physical),
+            super::SelectExprColumnPartition::AllUntyped => open_typing(physical),
             super::SelectExprColumnPartition::Typed { num_term_def, non_num_term_def, text_term_def, bool_term_def } => {
-                let col = |term: &str| format!("qualifier_dot? {term}");
+                let col = |term: &str, fused: &str, available: bool| if wide_read && available {
+                    format!("qualifier_dot? {term} | {fused}")
+                } else {
+                    format!("qualifier_dot? {term}")
+                };
                 ScopedColumnTyping {
                     dialect,
                     physical_scope: None,
-                    num_col_ref_rhs: num_term_def.as_ref().map(|_| col("num_column_name")),
-                    non_num_col_ref_rhs: non_num_term_def.as_ref().map(|_| col("non_num_column_name")),
-                    text_col_ref_rhs: text_term_def.as_ref().map(|_| col("text_column_name")),
-                    bool_col_ref_rhs: bool_term_def.as_ref().map(|_| col("bool_column_name")),
+                    num_col_ref_rhs: num_term_def.as_ref().map(|_| col("num_column_name", "qual_num_col", relations.iter().any(|r| r.num_term_name.is_some()))),
+                    non_num_col_ref_rhs: non_num_term_def.as_ref().map(|_| col("non_num_column_name", "qual_non_num_col", relations.iter().any(|r| r.non_num_term_name.is_some()))),
+                    text_col_ref_rhs: text_term_def.as_ref().map(|_| col("text_column_name", "qual_text_col", relations.iter().any(|r| r.text_term_name.is_some()))),
+                    bool_col_ref_rhs: bool_term_def.as_ref().map(|_| col("bool_column_name", "qual_bool_col", relations.iter().any(|r| r.bool_term_name.is_some()))),
                 }
             }
         }),
@@ -334,7 +342,6 @@ pub(super) fn emit_analytical_select(
         "anal_first_cte: CTE_NAME anal_first_cte_body\n",
         "anal_cte: CTE_NAME anal_cte_body\n",
         "anal_cte_body: ( CTE_AS_OPEN anal_def_stmt | anal_cte_cols CTE_AS_OPEN anal_body_stmt ) \")\"\n",
-        "anal_col: any_name | qualifier_dot any_name\n",
         "anal_alias: K_AS IDENTIFIER | IMPLICIT_ALIAS\n",
         "anal_base_rel: table_name anal_alias?\n",
         "anal_body_rel: (table_name | CTE_NAME) anal_alias?\n",
@@ -347,6 +354,8 @@ pub(super) fn emit_analytical_select(
         "output_name: any_name | qualifier_dot column_name\n",
         "physical_order_key: output_ord_expr SORT_DIR?\n",
     ));
+    let catalog_col = if wide_read { " | qual_any_col" } else { "" };
+    let _ = writeln!(out, "anal_col: any_name | qualifier_dot any_name{catalog_col}");
     let cte_source = if wide_read { "aw_ctesingle_where_only" } else { "anal_body_rel ( K_WHERE anal_sc_expr )?" };
     let _ = writeln!(out, r#"anal_cte_scalar: K_SELECT SELECT_MODIFIER? ( anal_col | count_open ( "*" | K_DISTINCT? anal_col ) ")" | agg_open K_DISTINCT? anal_col ")" ) col_alias_opt K_FROM {cte_source}"#);
     let (physical_first, named_first) = if scoped_catalog && relations.len() >= 2 {
