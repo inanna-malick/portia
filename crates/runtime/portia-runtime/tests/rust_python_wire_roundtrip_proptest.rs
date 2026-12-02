@@ -2301,7 +2301,7 @@ class RespInactiveSlotsPaged(StrictBase):
 class RespError(StrictBase):
     status: Literal["error"]
     message: StrictStr
-    error_kind: Literal["request_error", "worker_poisoned", "other"] | None = None
+    error_kind: Literal["request_error", "slot_poisoned", "worker_poisoned", "other"] | None = None
 
     def to_wire(self) -> dict[str, Any]:
         out = {"status": "error", "message": str(self.message)}
@@ -3784,6 +3784,7 @@ fn arb_worker_response() -> BoxedStrategy<WorkerResponse> {
         });
     let error_kind = proptest::option::of(prop_oneof![
         Just(portia_runtime::WorkerErrorKind::RequestError),
+        Just(portia_runtime::WorkerErrorKind::SlotPoisoned),
         Just(portia_runtime::WorkerErrorKind::WorkerPoisoned),
         Just(portia_runtime::WorkerErrorKind::Other),
     ]);

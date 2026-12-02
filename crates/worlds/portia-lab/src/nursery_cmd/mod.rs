@@ -247,6 +247,52 @@ use portia_nursery::WorldPartition;
 use portia_worlds_extra::rust_ast::spec::{RustDomain, RustFixture, ScenarioLanguage};
 
 pub use portia_wsm::category;
+
+/// Inspect the first physical worker before allocating the remaining nursery capacity.
+/// Workers advertising isolated Qwen slots share one process. A custom worker that
+/// omits the capability keeps one process and its original default slot per job.
+async fn prewarm_qwen_slots<F>(
+    jobs: usize,
+    trace: Option<std::path::PathBuf>,
+    spawn: F,
+) -> Result<Vec<(usize, portia_runtime::SharedStdioWorkerHandle)>>
+where
+    F: Fn(usize, usize) -> Result<portia_runtime::StdioQwenWorkerClient> + Send + Sync + 'static,
+{
+    use crate::worker_pool::{prewarm_workers, worker_slot_trace_jsonl};
+    use portia_runtime::SharedStdioWorkerHandle;
+    use std::sync::{Arc, Mutex};
+
+    if jobs == 0 {
+        return Ok(Vec::new());
+    }
+    let spawn = Arc::new(spawn);
+    let first_spawn = Arc::clone(&spawn);
+    let first = tokio::task::spawn_blocking(move || first_spawn(0, jobs)).await??;
+    let shared = first.measured_hello().is_some_and(|hello|
+        hello.capabilities.contains("isolated_kv_slots"));
+    let first = Arc::new(Mutex::new(first));
+    if shared {
+        return (0..jobs).map(|job| {
+            let slot = SharedStdioWorkerHandle::qwen_job(Arc::clone(&first), job);
+            if let Some(path) = worker_slot_trace_jsonl(trace.as_deref(), job, jobs) {
+                slot.set_trace_jsonl(&path)?;
+                slot.trace_record(serde_json::json!({
+                    "event": "worker_slot_ready", "kv_slot": slot.kv_slot(),
+                    "worker_pid": slot.with_physical(|worker| worker.worker_pid()),
+                }))?;
+            }
+            Ok((job, slot))
+        }).collect();
+    }
+
+    let mut slots = vec![(0, SharedStdioWorkerHandle::new(first, "default"))];
+    for (offset, worker) in prewarm_workers(jobs - 1, move |offset, _| spawn(offset + 1, jobs)).await? {
+        slots.push((offset + 1, SharedStdioWorkerHandle::new(Arc::new(Mutex::new(worker)), "default")));
+    }
+    Ok(slots)
+}
+
 mod oracle_capture;
 pub mod scenario_tree;
 #[cfg(test)]

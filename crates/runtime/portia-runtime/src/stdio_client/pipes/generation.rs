@@ -193,6 +193,9 @@ impl SharedStdioWorkerHandle {
         mut request: QwenDeflatedSiblingsRequest,
     ) -> Result<GeneratedQwenDeflatedSiblingsOutcome> {
         request.validate()?;
+        if let Some(slot) = request.qwen_turn.kv_slot.as_mut() {
+            *slot = KvSlotId::new(self.physical_slot(slot.as_str()));
+        }
         if request.qwen_turn.capture_layers.is_empty() && !self.default_capture.layers.is_empty() {
             request.qwen_turn.capture_layers = self.default_capture.layers.clone();
             request.qwen_turn.capture_residual = self.default_capture.values.includes_residual();
@@ -224,9 +227,17 @@ impl SharedStdioWorkerHandle {
 
     pub(super) fn rpc_generate_raw_tokens(
         &mut self,
-        request: GenerateRawTokensRequest,
+        mut request: GenerateRawTokensRequest,
     ) -> Result<GeneratedRawTokensOutcome> {
         request.validate()?;
+        if let Some(slot) = request.prefix_slot_id.as_mut() {
+            *slot = self.physical_slot(slot);
+        }
+        if let Some(slot) = request.slot_id.as_mut() {
+            *slot = self.physical_slot(slot);
+            self.owned_kv_slots.insert(slot.clone());
+            self.slot_closed = false;
+        }
         let req = WorkerRequest::GenerateRawTokens { request };
         let resp = {
             let mut guard = self

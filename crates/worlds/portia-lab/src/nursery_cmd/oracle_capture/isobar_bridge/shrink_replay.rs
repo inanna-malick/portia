@@ -17,7 +17,7 @@ use portia_nursery::procedural_sql::{
     ScenarioBranchTree, StepDriverEffect, StoryBeat, WorldPartition,
 };
 use portia_nursery::InteractionChannel;
-use portia_runtime::{EpisodeSpanKind, EpisodeWireSpan, StdioQwenWorkerClient};
+use portia_runtime::{EpisodeSpanKind, EpisodeWireSpan, WorkerTransport};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use portia_core::domain::epistemic::{BoundaryGrade, BoundaryShrinkSource, MinimalBoundaryTwin};
@@ -235,7 +235,7 @@ pub(super) fn retain_displayed_surfaces(source: &ScenarioBranchNode, node: &mut 
 }
 
 struct ReplayWorker<'a> {
-    worker: &'a mut StdioQwenWorkerClient,
+    worker: &'a mut dyn WorkerTransport,
     setup: &'a HarvestGeometrySetup,
     config: &'a OracleCaptureHarvestConfig,
 }
@@ -372,7 +372,7 @@ impl ReplayWorker<'_> {
 }
 
 pub(in crate::nursery_cmd) fn shrink_captured_pairs(
-    worker: &mut StdioQwenWorkerClient,
+    worker: &mut dyn WorkerTransport,
     setup: &HarvestGeometrySetup,
     config: &OracleCaptureHarvestConfig,
     units: &[ProceduralHarvestWorkUnit],

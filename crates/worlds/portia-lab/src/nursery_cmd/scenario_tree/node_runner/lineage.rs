@@ -136,7 +136,7 @@ impl BranchWireHistory {
 
     pub(super) fn restore(
         &self,
-        worker: &mut impl portia_runtime::WorkerTransport,
+        worker: &mut (impl portia_runtime::WorkerTransport + ?Sized),
         candidate_slot: Option<&str>,
     ) -> portia_runtime::Result<super::super::ParentKvEntry> {
         use super::super::ParentKvEntry;

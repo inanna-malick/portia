@@ -12,6 +12,9 @@ impl WorkerTransport for StdioQwenWorkerClient {
     fn provenance(&self) -> RuntimeProvenance {
         self.provenance.clone()
     }
+    fn worker_pid(&self) -> Option<u32> {
+        Some(StdioQwenWorkerClient::worker_pid(self))
+    }
 
     fn reset_session(&mut self) -> Result<()> {
         let _ = self.query_stdio_worker(&WorkerRequest::ResetSession)?;

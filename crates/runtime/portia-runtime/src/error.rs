@@ -177,6 +177,9 @@ pub enum RuntimeError {
     SessionRun(#[from] SessionRunError),
     #[error("{0}")]
     WorkerFatal(#[from] WorkerFatalError),
+    /// The addressed KV slot can be reset or replayed while sibling slots remain usable.
+    #[error("worker KV slot requires recovery: {message}")]
+    SlotPoisoned { message: String },
     #[error("{0}")]
     WorkerLaunch(#[from] WorkerLaunchError),
     #[error("{0}")]

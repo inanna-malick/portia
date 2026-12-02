@@ -425,8 +425,11 @@ fn stdio_first_worker_poison_reply_invalidates_direct_and_shared_slots() {
 import json, sys
 fatal = json.loads(sys.argv[1])
 for line in sys.stdin:
-    op = json.loads(line)["op"]
-    if op == "reset_session":
+    req = json.loads(line)
+    op = req["op"]
+    if req.get("kv_slot") == "nursery.1.default" and op == "reset_task_state":
+        reply = {"status":"error", "message":"forward failed", "error_kind":"slot_poisoned"}
+    elif op == "reset_session":
         reply = {"status":"error", "message":"worker_poisoned: ordinary input", "error_kind":"request_error"}
     elif op == "generate_span_batch":
         reply = fatal
@@ -454,6 +457,10 @@ for line in sys.stdin:
             .unwrap();
             let client = Arc::new(Mutex::new(client));
             let mut peer = SharedStdioWorkerHandle::new(Arc::clone(&client), "peer");
+            let mut lane = SharedStdioWorkerHandle::qwen_job(Arc::clone(&client), 1);
+            assert!(matches!(lane.reset_task_state(), Err(portia_runtime::RuntimeError::SlotPoisoned { .. })));
+            peer.reset_task_state().unwrap();
+            assert!(lane.is_worker_healthy());
             let ordinary = peer.reset_session().unwrap_err();
             assert!(matches!(
                 ordinary.downcast_ref::<WorkerFatalError>(),
@@ -479,6 +486,8 @@ for line in sys.stdin:
             ));
             assert!(!client.lock().unwrap().is_healthy());
             assert!(!peer.is_worker_healthy());
+            assert!(matches!(lane.reset_task_state(),
+                Err(portia_runtime::RuntimeError::WorkerFatal(WorkerFatalError::WorkerPoisoned { .. }))));
             let retired = peer.reset_session().unwrap_err();
             assert!(matches!(
                 retired.downcast_ref::<WorkerFatalError>(),

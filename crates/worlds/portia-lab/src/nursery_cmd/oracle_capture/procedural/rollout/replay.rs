@@ -398,7 +398,7 @@ pub(super) fn execute(
     Ok(())
 }
 
-pub(super) fn measure<W: WorkerTransport>(
+pub(super) fn measure<W: WorkerTransport + ?Sized>(
     worker: &mut W,
     spans: &[EpisodeWireSpan],
     layers: &[usize],

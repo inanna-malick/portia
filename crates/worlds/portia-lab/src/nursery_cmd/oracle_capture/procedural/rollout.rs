@@ -160,7 +160,7 @@ pub(in crate::nursery_cmd::oracle_capture) fn collect(
         .worker
         .as_ref()
         .context("rollout import requires original worker")?;
-    let source = RecordedSqlSource::measure(&worker.provenance, &installed)?;
+    let source = RecordedSqlSource::measure(&worker.provenance(), &installed)?;
     let mut trees = BTreeMap::new();
     for unit in units {
         ensure!(trees.insert(unit.tree.tree_id.as_str(), unit).is_none(), "duplicate rollout world binding");

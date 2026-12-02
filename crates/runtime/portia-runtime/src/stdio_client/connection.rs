@@ -6,7 +6,7 @@ impl StdioQwenWorkerClient {
         kv_slot: Option<&str>,
         req: &WorkerRequest,
     ) -> Result<WorkerResponse> {
-        if self.worker_poisoned {
+        if self.worker_poisoned || self.broken_pipe {
             return Err(WorkerFatalError::WorkerPoisoned {
                 message: "the worker is no longer usable".into(),
             }
@@ -72,6 +72,9 @@ impl StdioQwenWorkerClient {
                 message: message.to_owned(),
             }
             .into());
+        }
+        if let WorkerResponse::Error { error_kind: Some(WorkerErrorKind::SlotPoisoned), message } = response {
+            return Err(RuntimeError::SlotPoisoned { message });
         }
         Ok(response)
     }

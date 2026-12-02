@@ -49,7 +49,7 @@ use portia_nursery::procedural_sql::{
 use portia_runtime::{
     AskChitchatPolicy, AskWidgetKind, CaptureRequest, EpisodeConfig,
     EpisodeMachine, EpisodeStreamEvent, EpisodeYield, SessionEvent,
-    SessionResetPolicy, StdioQwenWorkerClient, WorkerTransport,
+    SessionResetPolicy, WorkerTransport,
 };
 use portia_sql::session::{AskUserReply, DriverObservation, LiveSqlSessionDriver};
 use std::path::Path;
@@ -59,7 +59,7 @@ use std::time::Instant;
 pub(in crate::nursery_cmd) fn run_live_worker_node(
     tree: &ScenarioBranchTree,
     driver: &mut LiveSqlSessionDriver,
-    worker: &mut impl WorkerTransport,
+    worker: &mut (impl WorkerTransport + ?Sized),
     node: &ScenarioBranchNode,
     effective_wire_history: &BranchWireHistory,
     inherited_history: &[PublicRoomEvidence],
@@ -236,7 +236,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
     parent: &NodeParentFrontier,
     snapshot_dir: &Path,
     cfg: &ProceduralTreeRunConfig,
-    worker: Option<&mut StdioQwenWorkerClient>,
+    worker: Option<&mut dyn WorkerTransport>,
     worker_slot: usize,
     rollout_source: Option<&super::RecordedSqlSource>,
 ) -> Result<ExecutedNodeOutcome> {
@@ -260,7 +260,8 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         .as_deref()
         .map(WorkerTransport::bank_resolution_policy)
         .unwrap_or(BankResolutionPolicy::UnpatchedBaseTrunk);
-    let live_wire_style = worker.as_deref().map(|w| w.provenance().qwen_turn_wire_style());
+    let provenance = worker.as_deref().map(WorkerTransport::provenance);
+    let live_wire_style = provenance.as_ref().map(|p| p.qwen_turn_wire_style());
     let wire_style = live_wire_style
         .or_else(|| {
             portia_core::ModelFamily::parse_flexible(&cfg.model)
@@ -313,13 +314,15 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         bank_sha256: cfg.review_bank_sha256.as_deref(), canonical_intent: canonical_intent.as_deref() };
     let is_live = worker.is_some();
     let resident_worker = worker.as_deref().and_then(|w| {
-        w.measured_hello()
-            .filter(|hello| hello.capabilities.contains("resident_prefix_sha256"))
-            .map(|hello| lineage::ResidentWorker {
-                pool_slot: worker_slot,
-                process: w.worker_pid(),
-                mount_sha256: hello.mounted_banks_sha256.clone(),
-            })
+        let hello = provenance.as_ref()?.measured_hello.as_ref()?;
+        if !hello.capabilities.contains("resident_prefix_sha256") {
+            return None;
+        }
+        Some(lineage::ResidentWorker {
+            pool_slot: worker_slot,
+            process: w.worker_pid()?,
+            mount_sha256: hello.mounted_banks_sha256.clone(),
+        })
     });
     let mut kv_entry = None;
     let LiveRoomRunOutcome {
@@ -332,7 +335,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         Some(live_worker) => {
             let candidate = unbroken_lineage && resident_worker.is_some()
                 && resident_worker == inherited.resident_prefix;
-            let slot = candidate.then(|| live_worker.active_kv_slot().unwrap_or("default").to_owned());
+            let slot = candidate.then(|| live_worker.active_kv_slot_id().to_owned());
             match effective_parent_wire.restore(live_worker, slot.as_deref()) {
                 Ok(entry) => {
                     kv_entry = Some(entry);
