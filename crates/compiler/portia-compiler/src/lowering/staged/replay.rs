@@ -67,6 +67,12 @@ pub struct CaptureHistory {
 }
 
 impl CaptureHistory {
+    /// Hash the complete recorded tape with its world, role, fold and physically resolved banks.
+    pub fn cursor_sha256(&self) -> Result<String, V2CompilerError> {
+        let bytes = serde_json::to_vec(self).map_err(|e| err(e.to_string()))?;
+        Ok(format!("{:x}", Sha256::digest(bytes)))
+    }
+
     fn same_origin(&self, other: &Self) -> bool {
         self.world_id == other.world_id
             && self.pack == other.pack
@@ -688,7 +694,7 @@ pub(super) fn compare(
 
     }
     let payload_guard_margins = super::online::margin::payload::guard(
-        stage, alloc, &groups, reference, &isolated.payload_margins, &physical.payload_margins,
+        stage, alloc, &groups, (reference, deployed), &isolated.payload_margins, &physical.payload_margins,
     )?;
     let mut min_signed = f64::INFINITY;
     let mut max_signed = f64::NEG_INFINITY;

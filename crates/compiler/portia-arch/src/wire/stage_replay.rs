@@ -8,7 +8,11 @@ use std::collections::BTreeSet;
 pub struct PayloadGuardMargin {
     pub receiver: String,
     pub world_id: String,
+    /// SHA-256 of the original serialized CaptureHistory, including the worker's actual banks.
     pub cursor_sha256: String,
+    pub acquisition_sha256: String,
+    pub predecessor_cursor_sha256: String,
+    pub deployed_cursor_sha256: String,
     pub preferred: TokenId,
     pub sampled: TokenId,
     pub predecessor_margin: f64,
@@ -18,7 +22,8 @@ pub struct PayloadGuardMargin {
 impl PayloadGuardMargin {
     pub fn passes(&self) -> bool {
         self.preferred != self.sampled && !self.world_id.is_empty() && !self.receiver.is_empty()
-            && is_valid_sha256_hex(&self.cursor_sha256) && self.predecessor_margin.is_finite()
+            && [&self.cursor_sha256, &self.acquisition_sha256, &self.predecessor_cursor_sha256, &self.deployed_cursor_sha256]
+                .into_iter().all(|sha| is_valid_sha256_hex(sha)) && self.predecessor_margin.is_finite()
             && self.deployed_margin.is_finite() && self.deployed_margin > 0.
             && self.deployed_margin >= self.predecessor_margin
     }

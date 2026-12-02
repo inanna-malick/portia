@@ -104,16 +104,17 @@ pub struct LogitContrast {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PayloadMarginReadout {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub acquisition_sha256: Option<String>,
+    pub acquisition_sha256: String,
     pub pair: PayloadTokenPair,
     pub ordinals: Vec<usize>,
+    /// Source tape hash for each corresponding pivot ordinal, before any re-forward.
+    pub source_cursor_sha256: Vec<String>,
 }
 
 impl PayloadMarginReadout {
     pub(super) fn tensor_name(&self, leaf: usize) -> String {
         let banked = payload_tensor_name(leaf, self.pair);
-        match &self.acquisition_sha256 { Some(source) => format!("{banked}.{source}"), None => banked }
+        format!("{banked}.{}", self.acquisition_sha256)
     }
 }
 
@@ -141,10 +142,7 @@ pub(crate) fn payload_readouts(
     let Some(by_tape) = evidence.payload_pairs_for_wire(wire).map_err(|e| bad(e.to_string()))?
     else { return Ok(Vec::new()) };
     let source = physical.acquisition.as_ref().ok_or_else(|| bad("payload margins require the authenticated original worker mount"))?;
-    let acquisition_sha256 = source.identity_sha256();
-    let mut readouts = match_payload_forks(by_tape, &physical.tapes, histories, pivot_history_indices)?;
-    for readout in &mut readouts { readout.acquisition_sha256 = Some(acquisition_sha256.clone()); }
-    Ok(readouts)
+    match_payload_forks(by_tape, &physical.tapes, histories, pivot_history_indices, &source.identity_sha256())
 }
 
 fn match_payload_forks(
@@ -152,13 +150,14 @@ fn match_payload_forks(
     tapes: &[CaptureHistory],
     histories: &[CaptureHistory],
     pivot_history_indices: &[usize],
+    acquisition_sha256: &str,
 ) -> Result<Vec<PayloadMarginReadout>, V2CompilerError> {
     let mut by_world = BTreeMap::<&str, Vec<(usize, &CaptureHistory)>>::new();
     for (ordinal, &i) in pivot_history_indices.iter().enumerate() {
         let history = histories.get(i).ok_or_else(|| bad("unregistered payload receiver history"))?;
         by_world.entry(&history.world_id).or_default().push((ordinal, history));
     }
-    let mut by_pair = BTreeMap::<_, Vec<usize>>::new();
+    let mut by_pair = BTreeMap::<_, BTreeMap<usize, String>>::new();
     for (tape, pairs) in by_tape {
         let origin = tapes.get(*tape).ok_or_else(|| bad("payload fork refers to an unregistered tape"))?;
         let mut matching = by_world.get(origin.world_id.as_str()).into_iter().flatten()
@@ -167,14 +166,17 @@ fn match_payload_forks(
             .ok_or_else(|| bad("payload fork is absent from its allocated on-cursor receiver"))?;
         if matching.next().is_some() { return Err(bad("payload fork matches multiple receiver cursors")); }
         if pairs.is_empty() { return Err(bad("payload cursor has no registered token alternatives")); }
+        let source_sha = origin.cursor_sha256()?;
         for &pair in pairs {
             if pair.preferred == pair.sampled { return Err(bad("payload fork compares a token with itself")); }
-            by_pair.entry(pair).or_default().push(*ordinal);
+            if by_pair.entry(pair).or_default().insert(*ordinal, source_sha.clone()).is_some() {
+                return Err(bad("two original payload tapes claim one token comparison at this pivot"));
+            }
         }
     }
-    Ok(by_pair.into_iter().map(|(pair, mut ordinals)| {
-        ordinals.sort_unstable();
-        PayloadMarginReadout { acquisition_sha256: None, pair, ordinals }
+    Ok(by_pair.into_iter().map(|(pair, cursors)| {
+        let (ordinals, source_cursor_sha256) = cursors.into_iter().unzip();
+        PayloadMarginReadout { acquisition_sha256: acquisition_sha256.to_owned(), pair, ordinals, source_cursor_sha256 }
     }).collect())
 }
 
@@ -265,15 +267,20 @@ fn payload_forks_bind_each_token_pair_to_its_own_receiver_ordinals() {
     let forks = BTreeMap::from([(0, BTreeSet::from([a])), (1, BTreeSet::from([a, b]))]);
     let mut deployed = tapes.to_vec();
     for h in &mut deployed { h.spans[0].bank = bank; }
-    let matched = match_payload_forks(&forks, &tapes, &deployed, &[1, 0]).unwrap();
+    let acquisition_sha = "a".repeat(64);
+    let matched = match_payload_forks(&forks, &tapes, &deployed, &[1, 0], &acquisition_sha).unwrap();
+    let train_sha = tapes[0].cursor_sha256().unwrap();
+    let guard_sha = tapes[1].cursor_sha256().unwrap();
     assert_eq!(matched, vec![
-        PayloadMarginReadout { acquisition_sha256: None, pair: a, ordinals: vec![0, 1] },
-        PayloadMarginReadout { acquisition_sha256: None, pair: b, ordinals: vec![0] }
+        PayloadMarginReadout { acquisition_sha256: acquisition_sha.clone(), pair: a, ordinals: vec![0, 1],
+            source_cursor_sha256: vec![guard_sha.clone(), train_sha] },
+        PayloadMarginReadout { acquisition_sha256: acquisition_sha.clone(), pair: b, ordinals: vec![0],
+            source_cursor_sha256: vec![guard_sha] }
     ]);
-    assert!(match_payload_forks(&forks, &tapes, &deployed, &[1]).is_err());
-    assert!(match_payload_forks(&forks, &tapes, &deployed, &[1, 0, 1]).is_err());
+    assert!(match_payload_forks(&forks, &tapes, &deployed, &[1], &acquisition_sha).is_err());
+    assert!(match_payload_forks(&forks, &tapes, &deployed, &[1, 0, 1], &acquisition_sha).is_err());
     deployed[1].fold = EvidenceFold::Fit;
-    assert!(match_payload_forks(&forks, &tapes, &deployed, &[1, 0]).is_err());
+    assert!(match_payload_forks(&forks, &tapes, &deployed, &[1, 0], &acquisition_sha).is_err());
 }
 #[derive(Debug, Clone)]
 pub(crate) struct NativeMarginTrace {

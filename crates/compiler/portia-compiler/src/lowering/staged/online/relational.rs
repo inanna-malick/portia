@@ -776,8 +776,15 @@ fn verify_archived_receivers(
     for (&leaf, readouts) in &arm.payload_margins {
         ensure!(!readouts.is_empty(), "detached payload receiver omitted its token pairs");
         for readout in readouts {
-            ensure!(issued.acquisition.as_ref().map(super::AcquisitionMount::identity_sha256) == readout.acquisition_sha256,
+            ensure!(issued.acquisition.as_ref().map(super::AcquisitionMount::identity_sha256).as_ref() == Some(&readout.acquisition_sha256),
                 "detached payload readout carries a different original acquisition mount");
+            let pivot = issued.inputs.get(arm.margin_receivers[&leaf]).context("missing detached payload pivot")?;
+            ensure!(readout.ordinals.len() == readout.source_cursor_sha256.len(), "detached payload source tape count differs");
+            for (&ordinal, source_sha) in readout.ordinals.iter().zip(&readout.source_cursor_sha256) {
+                let history = pivot.history_indices.get(ordinal).and_then(|&i| issued.histories.get(i))
+                    .context("detached payload source tape index exceeds the issued forward")?;
+                ensure!(history.cursor_sha256()? == *source_sha, "detached payload comparison substituted its original tape");
+            }
             verify(leaf, readout.tensor_name(leaf),
                 &super::margin::NativeContrast::token_pair(readout.pair), Some(&readout.ordinals))?;
         }
