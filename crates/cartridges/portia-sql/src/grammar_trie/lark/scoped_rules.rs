@@ -140,13 +140,66 @@ pub(super) fn share_relation_scopes(grammar: &str) -> String {
     }
     let lexical = subexpressions::share_lexical_choices(&out);
     let projected = projection::share(subexpressions::share_repeated_groups(lexical), 0);
-    subexpressions::share_identical_physical_rules(projected)
+    let shared = subexpressions::share_identical_physical_rules(projected);
+    subexpressions::inline_physical_suspensions(shared)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use lark_bpe_proptest::{GrammarUnderTest, GrammarVerifier, TokenizerHarness};
+
+    #[test]
+    fn short_suspensions_preserve_their_caller_and_ebnf_boundaries() {
+        let raw = r#"start: pn_1_0_0_suspend_1 "a" | pn_1_0_0_suspend_2 "b" | pn_1_0_0_suspend_2 "c" | literal
+pn_1_0_0_suspend_1: x y
+pn_1_0_0_suspend_2: x pn_1_0_0_suspend_1
+x: "x"
+y: "y"
+literal: "pn_1_0_0_suspend_1" # pn_1_0_0_suspend_2
+"#;
+        let compact = subexpressions::inline_physical_suspensions(raw.to_owned());
+        assert!(compact.starts_with(r#"start: x y "a" | x x y "b" | x x y "c" | literal"#));
+        assert!(compact.ends_with(
+            r##"literal: "pn_1_0_0_suspend_1" # pn_1_0_0_suspend_2
+"##
+        ));
+        let tokenizer = TokenizerHarness::synthetic_byte_bpe(&[b"xy".to_vec()], b"<eos>").unwrap();
+        for source in [raw.to_string(), compact] {
+            let matcher =
+                GrammarVerifier::new(tokenizer.clone(), GrammarUnderTest::Lark(source)).unwrap();
+            for (text, accepted) in [
+                ("xya", true),
+                ("xxyb", true),
+                ("xxyc", true),
+                ("xyb", false),
+                ("xxya", false),
+            ] {
+                assert_eq!(
+                    matcher.verify_string_greedy(text).unwrap().is_accepted(),
+                    accepted,
+                    "{text}"
+                );
+            }
+        }
+        for guarded in [
+            "guard: pn_1_0_0_suspend_1 ?",
+            "guard::_: pn_1_0_0_suspend_1 %if eq(_, 1)",
+            "guard: pn_1_0_0_suspend_1::{1}",
+            "GUARD: pn_1_0_0_suspend_1",
+        ] {
+            let source = format!("start: pn_1_0_0_suspend_1\npn_1_0_0_suspend_1: x y\n{guarded}\n");
+            assert_eq!(
+                subexpressions::inline_physical_suspensions(source.clone()),
+                source
+            );
+        }
+        let cycle = "start: pn_1_0_0_suspend_1\npn_1_0_0_suspend_1: x pn_1_0_0_suspend_1\n";
+        assert_eq!(
+            subexpressions::inline_physical_suspensions(cycle.into()),
+            cycle
+        );
+    }
 
     #[test]
     fn equal_physical_rules_share_returns_without_crossing_from_scopes() {

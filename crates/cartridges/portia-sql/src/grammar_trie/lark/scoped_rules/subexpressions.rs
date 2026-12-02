@@ -36,37 +36,146 @@ pub(super) fn share_identical_physical_rules(mut grammar: String) -> String {
         if aliases.is_empty() {
             return grammar;
         }
-        let mut out = String::with_capacity(grammar.len());
-        for line in grammar.lines() {
-            if !line.contains("pn_") || line.starts_with(|c: char| c.is_ascii_uppercase()) {
-                let _ = writeln!(out, "{line}");
+        grammar = rewrite_physical_rules(&grammar, &aliases);
+    }
+}
+
+fn rewrite_physical_rules(grammar: &str, aliases: &HashMap<&str, impl AsRef<str>>) -> String {
+    let mut out = String::with_capacity(grammar.len());
+    for line in grammar.lines() {
+        if !line.contains("pn_") || line.starts_with(|c: char| c.is_ascii_uppercase()) {
+            let _ = writeln!(out, "{line}");
+            continue;
+        }
+        let header = line.as_bytes().first().is_some_and(u8::is_ascii_lowercase);
+        let body = if let Some((head, rhs)) = line.split_once(':').filter(|_| header) {
+            if aliases.contains_key(head.trim_end()) {
                 continue;
             }
-            let header = line.as_bytes().first().is_some_and(u8::is_ascii_lowercase);
-            let body = if let Some((head, rhs)) = line.split_once(':').filter(|_| header) {
-                if aliases.contains_key(head.trim_end()) {
-                    continue;
-                }
-                out.push_str(head);
-                out.push(':');
-                rhs
+            out.push_str(head);
+            out.push(':');
+            rhs
+        } else {
+            line
+        };
+        let mut consumed = 0;
+        super::atoms(body, |word, is_atom| {
+            let renamed = if is_atom && word.starts_with("pn_") {
+                aliases.get(word).map(AsRef::as_ref).unwrap_or(word)
             } else {
-                line
+                word
             };
-            let mut consumed = 0;
-            super::atoms(body, |word, is_atom| {
-                let renamed = if is_atom && word.starts_with("pn_") {
-                    aliases.get(word).copied().unwrap_or(word)
-                } else {
-                    word
-                };
-                out.push_str(renamed);
-                consumed += word.len();
-            });
-            out.push_str(&body[consumed..]); // Preserve a trailing comment verbatim.
-            out.push('\n');
+            out.push_str(renamed);
+            consumed += word.len();
+        });
+        out.push_str(&body[consumed..]); // Preserve a trailing comment verbatim.
+        out.push('\n');
+    }
+    out
+}
+
+fn suspension(name: &str) -> Option<(&str, usize)> {
+    let (frame, id) = name.strip_prefix("pn_")?.split_once("_suspend_")?;
+    let mut fields = frame.split('_');
+    if !(0..3).all(|_| {
+        fields
+            .next()
+            .is_some_and(|field| !field.is_empty() && field.bytes().all(|b| b.is_ascii_digit()))
+    }) || fields.next().is_some()
+    {
+        return None;
+    }
+    Some((frame, id.parse().ok()?))
+}
+
+// A physical projection suspension has a concrete frame identity. Insert its
+// exact continuation at its uses when the copy costs less than the definition.
+// Suspensions only expand earlier suspensions of the same frame. This gives a
+// topological order without traversing the surrounding recursive SQL grammar.
+pub(super) fn inline_physical_suspensions(grammar: String) -> String {
+    let mut candidates = HashMap::new();
+    let mut lines = grammar
+        .lines()
+        .filter(|line| {
+            let line = line.trim_start();
+            !line.is_empty() && !line.starts_with('#') && !line.starts_with("//")
+        })
+        .peekable();
+    while let Some(line) = lines.next() {
+        let Some((name, body)) = declaration(line) else {
+            continue;
+        };
+        let Some((frame, id)) = suspension(name) else {
+            continue;
+        };
+        let body = body.trim();
+        if lines
+            .peek()
+            .is_some_and(|next| next.trim_start().starts_with('|'))
+            || !(2..=4).contains(&body.split_ascii_whitespace().count())
+            || !body.split_ascii_whitespace().all(|atom| {
+                atom.as_bytes()[0].is_ascii_lowercase()
+                    && atom
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                    && suspension(atom).is_none_or(|(child, n)| child == frame && n < id)
+            })
+        {
+            continue;
         }
-        grammar = out;
+        candidates.insert(name, (id, body, 0usize));
+    }
+    if candidates.is_empty() {
+        return grammar;
+    }
+
+    for line in grammar.lines().filter(|line| line.contains("_suspend_")) {
+        let rule = declaration(line);
+        let body = rule.map_or(line, |(_, rhs)| rhs);
+        let plain = rule.is_some_and(|(name, _)| name.as_bytes()[0].is_ascii_lowercase())
+            && !body.contains("::")
+            && !body.contains('%');
+        let mut pos = 0;
+        super::atoms(body, |word, atom| {
+            pos += word.len();
+            if atom && let Some((_, _, uses)) = candidates.get_mut(word) {
+                if plain
+                    && !body[pos..]
+                        .trim_start()
+                        .starts_with(['*', '+', '?', '{', ':', '~'])
+                {
+                    *uses = uses.saturating_add(1);
+                } else {
+                    *uses = usize::MAX;
+                }
+            }
+        });
+    }
+    let mut selected: Vec<_> = candidates
+        .into_iter()
+        .filter(|(name, (_, body, uses))| {
+            (2..=3).contains(uses)
+                && uses * body.len() <= name.len() + 3 + body.len() + uses * name.len()
+        })
+        .collect();
+    selected.sort_unstable_by_key(|(_, (id, _, _))| *id);
+    let mut replacements: HashMap<&str, String> = HashMap::new();
+    for (name, (_, body, _)) in selected {
+        let expanded = body
+            .split_ascii_whitespace()
+            .map(|word| replacements.get(word).map_or(word, String::as_str))
+            .collect::<Vec<_>>()
+            .join(" ");
+        // Bound transitive expansion even for a generated chain with many
+        // earlier references. Unexpanded children retain their declarations.
+        if expanded.split_ascii_whitespace().count() <= 4 {
+            replacements.insert(name, expanded);
+        }
+    }
+    if replacements.is_empty() {
+        grammar
+    } else {
+        rewrite_physical_rules(&grammar, &replacements)
     }
 }
 
