@@ -218,9 +218,7 @@ impl InklingFullStackSiteObligation {
         }
     }
 
-    /// Build Tier-2 (`OrientTrunk` `cot_end_handoff` readiness `k <= k_div - 1` + `ExoPayload:<op>`
-    /// post-divergence `k >= k_div` unimodal spherical sub-cone `min_internal_cos >= 0.92`) obligations
-    /// directly from `ΔPrefix == 0` counterfactual sibling pairs!
+    /// Fit the optional plan at the pre-divergence cursor and the payload on divergent siblings.
     #[allow(clippy::too_many_arguments)]
     pub fn tier2_from_counterfactual_pairs(
         channel: ExoChannel,
@@ -229,13 +227,6 @@ impl InklingFullStackSiteObligation {
         payload_disposition: FullStackSiteDisposition,
         payload_w_down: Vec<f64>,
         x_bg_payload: StateMatrix,
-        cot_end_handoff_spec: Option<(
-            LoopSiteCoord,
-            FullStackSiteDisposition,
-            StateMatrix,
-            StateMatrix,
-            Vec<f64>,
-        )>,
         exo_plan_spec: Option<(
             LoopSiteCoord,
             FullStackSiteDisposition,
@@ -253,43 +244,13 @@ impl InklingFullStackSiteObligation {
         }
         let mut out = Vec::new();
 
-        if let Some((orient_site, orient_disp, x_neg_orient, x_bg_orient, w_down_orient)) =
-            cot_end_handoff_spec
-        {
-            let Some(pre_cursors) = split.pre_divergence_cursors.clone() else {
-                return Err(InklingCompilerError::InvalidSpec {
-                    context: "tier2_from_counterfactual_pairs::cot_end_handoff",
-                    reason: "cot_end_handoff requires k_div >= 1 pre-divergence cursors".to_string(),
-                });
-            };
-            out.push(Self {
-                obligation_id: format!("orient_cot_end_handoff_{}", channel.as_str()),
-                bank: CartridgeBank::OrientTrunk,
-                site: orient_site,
-                disposition: orient_disp,
-                diode: diode_payload.clone(),
-                x_pos: pre_cursors,
-                x_neg: x_neg_orient,
-                x_bg: x_bg_orient,
-                x_pos_other_passes: None,
-                pos_group_ids: Some(split.pre_divergence_cursor_repo_ids.clone()),
-                neg_group_ids: None,
-                bg_group_ids: None,
-                pair_midpoints: None,
-                readout_w_down: w_down_orient,
-                dynamic_outlier_k,
-                post_conv_calibrated,
-            });
-        }
-
         if let Some((plan_site, plan_disp, x_neg_plan, x_bg_plan, w_down_plan)) = exo_plan_spec {
-            let Some(plan_pos) = split.pre_divergence_cursors.clone() else {
+            let Some(plan_pos) = split.pre_divergence_cursors else {
                 return Err(InklingCompilerError::InvalidSpec {
                     context: "tier2_from_counterfactual_pairs::exo_plan",
                     reason: "exo_plan requires k_div >= 1 pre-divergence cursors (refusing post_divergence_pass leakage)".to_string(),
                 });
             };
-            let plan_groups = split.pre_divergence_cursor_repo_ids.clone();
             out.push(Self {
                 obligation_id: format!("exo_plan_{}", channel.as_str()),
                 bank: CartridgeBank::ExoPlan(channel),
@@ -300,7 +261,7 @@ impl InklingFullStackSiteObligation {
                 x_neg: x_neg_plan,
                 x_bg: x_bg_plan,
                 x_pos_other_passes: None,
-                pos_group_ids: Some(plan_groups),
+                pos_group_ids: Some(split.pre_divergence_cursor_repo_ids),
                 neg_group_ids: None,
                 bg_group_ids: None,
                 pair_midpoints: None,
@@ -397,7 +358,7 @@ impl InklingFullStackSiteObligation {
 }
 
 /// Full-stack Two-Tier (`ExoRole:<stance>` `L10..17` `[1,1,0]/[0,0,1]` Core + `L22/L23` Coda +
-/// `OrientTrunk` `cot_end_handoff` + `ExoPlan:<op>` + `ExoPayload:<op>`) recipe.
+/// `ExoPlan:<op>` + `ExoPayload:<op>`) recipe.
 #[derive(Debug, Clone, PartialEq)]
 pub struct InklingFullStackExoRecipe {
     pub model_id: String,
@@ -436,7 +397,7 @@ pub struct CompiledInklingFullStackManifest {
 /// Compile `InklingFullStackExoRecipe` into a validated `WireSiteCartridgeManifestJson` (`Spec 02 §5`):
 /// - **Tier 1 (`ExoRole:{coordinator, spec_tester, implementer, reviewer}`):** `L10..17` Core slots
 ///   bifurcated into Pass 1–2 Telegraph (`[1.0, 1.0, 0.0]`) and Pass-3 Readout (`[0.0, 0.0, 1.0]`) + `L22/L23` Coda slots.
-/// - **Tier 2 (`OrientTrunk` `cot_end_handoff` + `ExoPlan:<op>` + `ExoPayload:<op>`):** `k_div`-split
+/// - **Tier 2 (`ExoPlan:<op>` + `ExoPayload:<op>`):** `k_div`-split
 ///   pre-divergence readiness (`k <= k_div - 1`) and post-divergence unimodal spherical sub-cone (`min_internal_cos >= 0.92`)
 ///   `SoftcappedSwiGLU` Zener diodes (`[-0.270, +4.0]`).
 pub fn compile_inkling_full_stack_exo_manifest(
