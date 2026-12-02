@@ -1804,6 +1804,7 @@ fn wide_post_from_qualifiers_follow_the_join_prefix() {
 
 #[test]
 fn wide_post_from_masks_the_unjoined_qualifier_at_its_discriminating_token() {
+    use lark_bpe_proptest::TraceVerdict;
     use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
     let mut schemas = vec![
         TableSchema::new("Invoice", vec![col_pk("InvoiceId", "INTEGER")]),
