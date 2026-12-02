@@ -33,7 +33,14 @@ fn write_postthink_smoke_bank(
         std::env::var_os("PORTIA_POSTTHINK_SMOKE_BANK")
             .context("PORTIA_POSTTHINK_SMOKE_BANK must name the output bank")?,
     );
-    write_postthink_smoke_bank_at(&path, family, 1)
+    write_postthink_smoke_bank_at(&path, family, 1)?;
+    if let Some(output) = std::env::var_os("PORTIA_POSTTHINK_TABLE_LEXICON") {
+        let bank = crate::nursery_cmd::load_scenario_bank_json(&path)?;
+        let names: std::collections::BTreeSet<_> =
+            bank.trees.iter().flat_map(|tree| tree.world.all_table_names()).collect();
+        std::fs::write(output, serde_json::to_vec(&names)?)?;
+    }
+    Ok(())
 }
 
 fn write_postthink_smoke_bank_at(
