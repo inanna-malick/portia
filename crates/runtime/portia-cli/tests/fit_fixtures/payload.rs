@@ -312,6 +312,27 @@ fn two_live_stock_read_forks_fit_and_reload_the_warranted_payload_receiver() -> 
         release.resolve(duty.bank())? == duty.bank()
             && release.installed_substrate.sha256 == *installed
     );
+    let mut deployed = history.clone();
+    for span in &mut deployed.spans {
+        span.bank = release.resolve(span.requested_bank)?;
+    }
+    let acquisition = physical
+        .acquisition
+        .as_ref()
+        .context("missing original mount")?;
+    ensure!(
+        margin.acquisition_sha256 == acquisition.identity_sha256()
+            && margin.predecessor_cursor_sha256 == margin.cursor_sha256
+            && margin.deployed_cursor_sha256 == digest(serde_json::to_vec(&deployed)?)
+            && margin.deployed_cursor_sha256 != margin.predecessor_cursor_sha256
+    );
+    let controls = &result.measurements[&leaf.scoped];
+    ensure!(
+        controls.get("guard_off_worlds") == Some(&1.)
+            && controls
+                .get("guard_upper_off_l2")
+                .is_some_and(|off| *off >= 0. && *off < 0.02)
+    );
     let history_path = dir.join("guard-history.json");
     let fork_path = dir.join("guard-fork.json");
     fs::write(&history_path, serde_json::to_vec(history)?)?;
@@ -336,5 +357,9 @@ fn two_live_stock_read_forks_fit_and_reload_the_warranted_payload_receiver() -> 
             && loaded["payload_margin"].as_f64() == Some(margin.deployed_margin),
         "installed worker readback differs from published held-out guard"
     );
+    fs::write(
+        dir.join("verified-loaded-payload.json"),
+        serde_json::to_vec(&loaded)?,
+    )?;
     Ok(())
 }
