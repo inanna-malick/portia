@@ -495,7 +495,13 @@ def comparison_labels(pair):
         inherited = reference.get('inherited_history')
         same_prefix = (reference.get('lineage') == target.get('lineage') == 'unbroken'
                        and bool(inherited) and inherited == target.get('inherited_history'))
-        title = "ΔPrefix=0 Adjacent-Branch X-Ray" if same_prefix else "Shared-Parent Branch X-Ray"
+        witnessed = pair.get("wire_provenance", {})
+        if same_prefix and witnessed.get("pass") == witnessed.get("fail") == "recorded_rollout":
+            title = "Shared recorded ancestor prefix"
+        elif same_prefix:
+            title = "Shared-Parent Branch X-Ray (inferred wire)"
+        else:
+            title = "Shared-Parent Branch X-Ray"
         return "Sibling PASS", "Sibling FAIL", title
     return ("PASS" if passed else "Reference"), "FAIL", "Branch Comparison X-Ray"
 

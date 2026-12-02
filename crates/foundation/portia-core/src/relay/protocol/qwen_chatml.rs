@@ -397,6 +397,27 @@ impl WireProtocol for QwenChatMlProtocol {
         })
     }
 
+    fn replay_thinking_span(
+        state: Self::State,
+        mut token_ids: Vec<u32>,
+        text: &str,
+    ) -> Result<Self::State, CoreProtocolError> {
+        let mut relay = RelayMachine::<Self> { state };
+        let close_id = relay.state.thinking_tokens.think_close;
+        if token_ids.last() == Some(&close_id) {
+            let body = text.strip_suffix("</think>").ok_or_else(|| {
+                CoreProtocolError::BoundaryViolation(
+                    "recorded atomic thinking close is missing its </think> text".into(),
+                )
+            })?;
+            token_ids.pop();
+            relay.step_thinking_body_span(token_ids, body, Some(close_id), "</think>")?;
+        } else {
+            relay.step_thinking_body_span(token_ids, text, None, "")?;
+        }
+        Ok(relay.state)
+    }
+
     fn resume_consume_coalgebra(
         state: Self::State,
         spec: Self::TurnSpec,

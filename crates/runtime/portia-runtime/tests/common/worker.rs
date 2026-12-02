@@ -5,7 +5,7 @@
 use portia_core::coords::LayerMap;
 use portia_core::bpe::{TOKEN_CLOSE_BRACKET, TOKEN_DOUBLE_NEWLINE, TOKEN_NEWLINE};
 use portia_core::proptest_support::qwen_token_fixtures::{TOKEN_CONT_AIN, TOKEN_CONT_BE, TOKEN_CONT_K, TOKEN_CONT_ST, TOKEN_SPACE_AB, TOKEN_SPACE_AS, TOKEN_SPACE_PRO, TOKEN_SPACE_READ, TOKEN_SPACE_RESULT, TOKEN_SPACE_WRITE};
-use portia_core::relay::{BankResolutionPolicy, RelayPhase};
+use portia_core::relay::{BankResolutionPolicy, GenerateRawTokensReply, GenerateRawTokensRequest, RelayPhase};
 use portia_core::{
     CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, LayerIndex, NormalizedWireChunk,
     Mode, PenOwner,
@@ -54,6 +54,7 @@ pub enum RecordedOp {
 pub struct ScriptedWorker {
     pub policy: BankResolutionPolicy,
     pub samples: VecDeque<(u32, String, Vec<u32>)>,
+    pub raw_reply: Option<GenerateRawTokensReply>,
     pub ops: Vec<RecordedOp>,
     pub step_counter: usize,
     pub active_kv_slot: String,
@@ -67,6 +68,7 @@ impl ScriptedWorker {
         Self {
             policy,
             samples: VecDeque::new(),
+            raw_reply: None,
             ops: Vec::new(),
             step_counter: 0,
             active_kv_slot: "default".to_string(),
@@ -158,6 +160,13 @@ pub fn mode_tokens(mode: Mode) -> Vec<(u32, &'static str)> {
 }
 
 impl WorkerTransport for ScriptedWorker {
+    fn generate_raw_tokens(&mut self, request: GenerateRawTokensRequest) -> Result<GenerateRawTokensReply> {
+        request.validate()?;
+        self.raw_reply.take().ok_or_else(|| WorkerFatalError::UnknownOp {
+            op: "generate_raw_tokens".to_owned(),
+        }.into())
+    }
+
     fn bank_resolution_policy(&self) -> BankResolutionPolicy {
         self.policy.clone()
     }

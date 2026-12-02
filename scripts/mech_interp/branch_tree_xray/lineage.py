@@ -167,6 +167,7 @@ class BranchWireSpan(NamedTuple):
     text: str
     span_role: str  # e.g. "ancestor_room", "user_prompt", "probe_obs", "read_obs", "write_obs", "orient", "plan", "payload"
     token_ids: Optional[Tuple[int, ...]] = None
+    recorded_phase: Optional[str] = None
 
 
 def _is_terminal_yield_turn(canon_mode: str, action: Dict[str, Any], is_last_turn: bool) -> bool:
@@ -192,7 +193,7 @@ def _witnessed_wire_style(episode, chain):
             if explicit not in (pre, post):
                 raise ValueError(f"Invalid recorded QwenTurnWireStyle {explicit!r}")
             styles.add(explicit)
-        for container in [record, *record.get("turns", ())]:
+        for container in [record, record.get("rollout") or {}, *record.get("turns", ())]:
             for span in container.get("spans", ()):
                 if not span.get("token_ids"):
                     continue
@@ -204,11 +205,13 @@ def _witnessed_wire_style(episode, chain):
                 if phase in ("PlanBody", "PostPlanPrefill"):
                     styles.add(pre)
                 bank = span.get("requested_bank")
+                if bank == "ThinkingStance":
+                    styles.add(post)
                 if isinstance(bank, str) and bank.startswith("ModePlan:"):
                     styles.add(pre)
                 collapsed = kind.get("AssistantCollapsedSpan", {}) if isinstance(kind, dict) else {}
                 if collapsed.get("collapsed_index") == 0:
-                    if bank == "Base":
+                    if bank in ("Base", "ThinkingStance"):
                         styles.add(post)
                     elif bank == "OrientTrunk":
                         styles.add(pre)
@@ -259,6 +262,115 @@ def _format_task_user_envelope(user_prompt: str, access_transition: Optional[str
     return f"<|im_start|>user\n{user_prompt}<|im_end|>\n"
 
 
+def _rollout_prefix(chain, fork_index, wire_style, socket_span):
+    """Walk each executing room once and stop before the requested router action."""
+    def measured_entry(room):
+        return (room.get("lineage") == "unbroken"
+                or (room.get("lineage") in ("conditional_after_rejected_ask", "conditional_after_ancestor_verdict")
+                    and room.get("kv_entry") in ("resident", "replayed")))
+    if any(not measured_entry(room) or room.get("rollout") is None for room in chain):
+        raise MissingTurnFraming("exact SQL X-ray unavailable: inherited rollout prefix was rescued or not recorded")
+    spans = []
+    for depth, room in enumerate(chain):
+        measured = room["rollout"]["spans"]
+        if not measured or room.get("depth") != depth:
+            raise MissingTurnFraming("exact SQL X-ray unavailable: missing physical room ancestry")
+        if ((depth == 0 and room.get("kv_entry") not in (None, "cold"))
+                or (depth != 0 and room.get("kv_entry") not in (None, "resident", "replayed"))):
+            raise MissingTurnFraming("exact SQL X-ray unavailable: physical KV entry disagrees with room ancestry")
+        pos = 0
+        if depth == 0:
+            if socket_span is None or measured[0] != socket_span:
+                raise ValueError("cold rollout lacks its recorded environment socket")
+            pos = 1
+        if pos >= len(measured) or "UserPromptSegment" not in measured[pos]["kind"]:
+            raise ValueError("recorded room lacks its user entry")
+        ancestor = depth < len(chain) - 1
+        if ancestor and room.get("completed_with_usable_poststate") is False:
+            raise MissingTurnFraming("exact SQL X-ray unavailable: ancestor has no usable physical poststate")
+        previous_turn = None
+        next_step = 0
+        for i, span in enumerate(measured):
+            kind, = span["kind"]
+            fields = span["kind"][kind]
+            ids = span["token_ids"]
+            req, actual = span["requested_bank"], span["resolved_bank"]
+            if (not isinstance(ids, list) or any(type(t) is not int or not 0 <= t < 2**32 for t in ids)
+                    or not isinstance(span["text"], str) or (span["text"] and not ids)
+                    or not isinstance(req, str) or actual not in (req, "Base")):
+                raise ValueError("invalid token IDs, bytes or bank in recorded SQL rollout")
+            if kind == "EnvironmentSocket":
+                if i != 0 or depth != 0:
+                    raise ValueError("unexpected environment socket in a warm SQL history")
+                role = "env_socket"
+            elif kind == "UserPromptSegment":
+                if (fields["turn_index"] != depth or previous_turn is not None or span["pen"] != "HarnessPen"
+                        or req not in ("Base", "Prefill:" + fields["segment"])):
+                    raise ValueError("out-of-order recorded room entry")
+                role = "ancestor_room" if ancestor else "user_prompt"
+            elif kind == "ToolObservation":
+                if (previous_turn is None or fields["turn_index"] != previous_turn
+                        or span["pen"] != "HarnessPen" or req not in ("Base", "Prefill:ToolObs")):
+                    raise ValueError("tool observation lacks its recorded turn")
+                compact = room["turns"][previous_turn - depth]["action"]
+                if compact["mode"].lower() in ("result", "abstain"):
+                    raise ValueError("terminal SQL action cannot issue a physical tool observation")
+                role = "tool_obs"
+            elif kind == "AssistantRelaySpan":
+                turn, step, phase = fields["turn_index"], fields["span_index"], fields["phase"]
+                if type(turn) is not int or type(step) is not int:
+                    raise ValueError("invalid recorded relay coordinates")
+                if turn != previous_turn:
+                    if turn != (depth if previous_turn is None else previous_turn + 1):
+                        raise ValueError("noncontiguous recorded SQL turn")
+                    previous_turn, next_step = turn, 0
+                if step != next_step:
+                    raise ValueError("noncontiguous recorded relay span")
+                next_step += 1
+                if phase == "ThinkingBody" or (phase == "TurnOpenPrefill" and wire_style == "post_think_direct"):
+                    if req not in ("ThinkingStance", "Base"):
+                        raise ValueError("unexpected Post thinking request in recorded SQL rollout")
+                elif phase in ("PostThinkingPrefill", "TurnOpenPrefill") and req != "OrientTrunk":
+                    raise ValueError("invalid router prefill bank in recorded SQL rollout")
+                if not ancestor and turn - depth == fork_index and phase == "ModeLabel":
+                    expected = "PostThinkingPrefill" if wire_style == "post_think_direct" else "TurnOpenPrefill"
+                    previous = measured[i - 1]
+                    if (previous["kind"].get("AssistantRelaySpan", {}).get("phase") != expected
+                            or previous["requested_bank"] != "OrientTrunk" or not previous["token_ids"]
+                            or not previous["text"].endswith("[MODE:") or not ids):
+                        raise ValueError("recorded router lacks a physical pre-label cursor")
+                    spans[-1] = spans[-1]._replace(span_role="mode_fork_cursor")
+                    return spans
+                role = {
+                    "TurnOpenPrefill": "think" if wire_style == "post_think_direct" else "orient",
+                    "ThinkingBody": "think", "PostThinkingPrefill": "orient", "ModeLabel": "orient",
+                    "PostModePrefill": "plan" if wire_style == "pre_think_with_plan" else "payload",
+                    "PlanBody": "plan", "PostPlanPrefill": "payload", "PayloadBody": "payload",
+                    "TurnComplete": "close",
+                }[phase]
+            else:
+                raise ValueError(f"unsupported recorded SQL rollout span {kind!r}")
+            if role not in ("env_socket", "user_prompt", "ancestor_room"):
+                role = ("ancestor_room:" if ancestor else "current:") + role
+            spans.append(BranchWireSpan(req, actual, span["text"], role, tuple(ids),
+                                        fields["phase"] if kind == "AssistantRelaySpan" else kind))
+    raise MissingTurnFraming("exact SQL X-ray unavailable: no sampled ModeLabel at the selected turn")
+
+
+def _lean_thinking_bank(turn):
+    banks = set()
+    for span in turn.get("spans", ()):
+        kind = span.get("kind") or {}
+        if (span.get("token_ids") and (
+                kind.get("AssistantCollapsedSpan", {}).get("collapsed_index") == 0
+                or kind.get("AssistantRelaySpan", {}).get("phase") in ("ThinkingBody", "TurnOpenPrefill"))):
+            if span.get("requested_bank") in ("Base", "ThinkingStance"):
+                banks.add(span["requested_bank"])
+    if len(banks) > 1:
+        raise ValueError("contradictory historical Post thinking banks")
+    return next(iter(banks), "ThinkingStance")
+
+
 def emit_exact_turn_wire_spans(
     canon_mode: str,
     plan: str,
@@ -268,6 +380,7 @@ def emit_exact_turn_wire_spans(
     include_observation: bool,
     role_prefix: str = "",
     wire_style: str,
+    thinking_bank: str = "ThinkingStance",
 ) -> List[BranchWireSpan]:
     """Mirror `crates/runtime/portia-runtime/src/wire/replay.rs:emit_replay_spans_for_turn_with_style` byte-for-byte."""
     open_tag, close_tag = _pkg.MODE_ROUTE_TAGS[canon_mode]
@@ -275,8 +388,8 @@ def emit_exact_turn_wire_spans(
     if wire_style == "post_think_direct":
         spans = [
             _pkg.BranchWireSpan(
-                "Base",
-                "Base",
+                thinking_bank,
+                thinking_bank,
                 f"{_pkg.POST_THINK_TURN_OPEN_PREFILL}{plan}</think>",
                 f"{pfx}think",
             ),
@@ -359,10 +472,16 @@ def reconstruct_node_lineage_spans(
         raise KeyError(f"node_id={node_id} absent from episode {episode.get('tree_id')}")
 
     chain: List[Dict[str, Any]] = []
+    seen = set()
     cur: Optional[Dict[str, Any]] = nodes_by_id[node_id]
     while cur is not None:
+        if cur["node_id"] in seen:
+            raise ValueError("cyclic SQL room ancestry")
+        seen.add(cur["node_id"])
         chain.append(cur)
         pid = cur.get("parent_node_id")
+        if pid is not None and int(pid) not in nodes_by_id:
+            raise MissingTurnFraming("SQL X-ray unavailable: missing inherited room")
         cur = nodes_by_id.get(int(pid)) if pid is not None else None
     chain.reverse()
 
@@ -417,12 +536,12 @@ def reconstruct_node_lineage_spans(
                 or fields.get("turn_index") != 0 or socket_span.get("pen") != "HarnessPen"
                 or socket_span.get("requested_bank") != "Base" or socket_span.get("resolved_bank") != "Base"
                 or socket_span.get("producer_bank") is not None or socket_span.get("inferred_mode") is not None
-                or not isinstance(ids, list) or any(type(i) is not int or not 0 <= i < 2**32 for i in ids)
+                or not isinstance(ids, list) or not ids or any(type(i) is not int or not 0 <= i < 2**32 for i in ids)
                 or text not in recorded_sql_socket_envelopes(recorded)
                 or (first_socket is not None and text not in _sql_socket_bytes(first_socket))):
             raise ValueError("recorded environment socket conflicts with SQL session metadata")
         first_socket = recorded
-        spans.append(_pkg.BranchWireSpan("Base", "Base", text, "env_socket", tuple(ids) if ids else None))
+        spans.append(_pkg.BranchWireSpan("Base", "Base", text, "env_socket", tuple(ids)))
     else:
         first_socket = first_socket or target_node.get("sql_socket")
         if isinstance(first_socket, dict):
@@ -431,6 +550,28 @@ def reconstruct_node_lineage_spans(
         disclosed_access = _normalize_access_label(
             first_socket.get("access_mode") or first_socket.get("access")
         ) or "read-write"
+
+    cur_turns = target_node.get("turns") or []
+    fork_idx = max(0, len(cur_turns) - 1) if stop_before_turn is None else stop_before_turn
+    if type(fork_idx) is not int or not 0 <= fork_idx <= len(cur_turns):
+        raise ValueError("requested turn is outside the recorded SQL room")
+    observed = (_pkg._extract_turn_mode_and_payload(cur_turns[fork_idx]["action"])[0]
+                if fork_idx < len(cur_turns) else None)
+    def result(spans, provenance):
+        return {
+            "tree_id": episode["tree_id"], "episode_index": episode["episode_index"], "node_id": node_id,
+            "parent_node_id": target_node.get("parent_node_id"), "depth": target_node.get("depth", 0),
+            "lineage": target_node.get("lineage"), "verdict": target_node.get("verdict"),
+            "task_kind": target_node.get("task_kind"), "wire_style": wire_style,
+            "fork_turn_index": fork_idx, "observed_fork_mode": observed, "wire_provenance": provenance,
+            "spans": spans, "full_wire_text": "".join(s.text for s in spans),
+        }
+    if target_node.get("rollout") is not None:
+        return result(_rollout_prefix(chain, fork_idx, wire_style, socket_span), "recorded_rollout")
+    if len(chain) > 1 and any(room.get("lineage") != "unbroken" for room in chain):
+        raise MissingTurnFraming("SQL X-ray unavailable: rescued room lacks its consumed ancestral BPE history")
+    if len(chain) == 1 and target_node.get("inherited_history"):
+        raise MissingTurnFraming("SQL X-ray unavailable: inherited history has no recorded parent")
 
     def _next_room_envelope(room_prompt: str, room_node: Optional[Dict[str, Any]]) -> str:
         nonlocal disclosed_access
@@ -475,55 +616,9 @@ def reconstruct_node_lineage_spans(
                         include_observation=inc_obs,
                         role_prefix="ancestor_room",
                         wire_style=wire_style,
+                        thinking_bank=_lean_thinking_bank(t_rec),
                     )
                 )
-    elif target_node.get("inherited_history"):
-        # Rescued lineage fallback: reconstruct from `inherited_history` Room entries.
-        anc_chain = chain[:-1]
-        for h_idx, h_room in enumerate(target_node["inherited_history"]):
-            if isinstance(h_room, dict) and "request" in h_room:
-                req_txt = h_room["request"]
-                h_turns = h_room.get("turns") or []
-            elif isinstance(h_room, dict) and "room" in h_room:
-                req_txt = h_room["room"]["request"]
-                h_turns = h_room["room"].get("turns") or []
-            else:
-                continue
-            anc_meta = anc_chain[h_idx] if h_idx < len(anc_chain) else None
-            anc_env = (
-                _format_task_user_envelope(req_txt, None)
-                if h_idx == 0
-                else _next_room_envelope(req_txt, anc_meta)
-            )
-            spans.append(
-                _pkg.BranchWireSpan(
-                    "Prefill:User",
-                    "Prefill:User",
-                    anc_env,
-                    "ancestor_room",
-                )
-            )
-            synth_plan = (
-                "Complete prior task step.\n"
-                if wire_style == "post_think_direct"
-                else "Complete prior task step."
-            )
-            for t_i, t_rec in enumerate(h_turns):
-                act = t_rec["action"]
-                m_c, pay = _pkg._extract_turn_mode_and_payload(act)
-                obs_txt = t_rec.get("observation") or ""
-                spans.extend(
-                    _pkg.emit_exact_turn_wire_spans(
-                        m_c,
-                        synth_plan,
-                        pay,
-                        obs_txt,
-                        include_observation=bool(obs_txt),
-                        role_prefix="ancestor_room",
-                        wire_style=wire_style,
-                    )
-                )
-
     # 2. Current node user prompt + turns up to `fork_turn_idx`:
     target_env = (
         _format_task_user_envelope(target_node["user_prompt"], None)
@@ -538,10 +633,6 @@ def reconstruct_node_lineage_spans(
             "user_prompt",
         )
     )
-    cur_turns = target_node.get("turns") or []
-    fork_idx = (len(cur_turns) - 1) if stop_before_turn is None else min(stop_before_turn, len(cur_turns))
-    fork_idx = max(0, fork_idx)
-
     for t_i in range(min(fork_idx, len(cur_turns))):
         t_rec = cur_turns[t_i]
         act = t_rec["action"]
@@ -555,16 +646,18 @@ def reconstruct_node_lineage_spans(
                 include_observation=True,
                 role_prefix="current",
                 wire_style=wire_style,
+                thinking_bank=_lean_thinking_bank(t_rec),
             )
         )
 
     # Stop right on `[MODE:` (`OrientTrunk` readout cursor under `wire_style`):
     if wire_style == "post_think_direct":
         fork_plan = cur_turns[fork_idx].get("plan", "") if fork_idx < len(cur_turns) else ""
+        bank = _lean_thinking_bank(cur_turns[fork_idx] if fork_idx < len(cur_turns) else {})
         spans.append(
             _pkg.BranchWireSpan(
-                "Base",
-                "Base",
+                bank,
+                bank,
                 f"{_pkg.POST_THINK_TURN_OPEN_PREFILL}{fork_plan}</think>",
                 "current:think",
             )
@@ -587,25 +680,7 @@ def reconstruct_node_lineage_spans(
             )
         )
 
-    observed_fork_mode = None
-    if fork_idx < len(cur_turns):
-        observed_fork_mode, _ = _pkg._extract_turn_mode_and_payload(cur_turns[fork_idx]["action"])
-
-    return {
-        "tree_id": episode["tree_id"],
-        "episode_index": episode["episode_index"],
-        "node_id": node_id,
-        "parent_node_id": target_node.get("parent_node_id"),
-        "depth": target_node.get("depth", 0),
-        "lineage": target_node.get("lineage"),
-        "verdict": target_node.get("verdict"),
-        "task_kind": target_node.get("task_kind"),
-        "fork_turn_index": fork_idx,
-        "observed_fork_mode": observed_fork_mode,
-        "wire_style": wire_style,
-        "spans": spans,
-        "full_wire_text": "".join(s.text for s in spans),
-    }
+    return result(spans, "inferred_from_compact_turns")
 
 
 def spot_check_eval_report_context_windows(report: Dict[str, Any], *, sample_limit: int = 6) -> Dict[str, Any]:
@@ -675,6 +750,7 @@ def spot_check_eval_report_context_windows(report: Dict[str, Any], *, sample_lim
                             "depth": d,
                             "verdict": verdict,
                             "wire_chars": len(rec["full_wire_text"]),
+                            "wire_provenance": rec.get("wire_provenance"),
                             "wire_preview_head": rec["full_wire_text"][:420],
                             "wire_preview_tail": rec["full_wire_text"][-420:],
                         }

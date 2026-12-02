@@ -247,7 +247,7 @@ def render_neuron_atp_and_multitoken_patchscopes_card(
         da_p, ga_p, am_p, gm_p, m_pass = _fb_fork(mounter, arm_a_manifest, pass_tok_spans, m_tot_width)
         da_f, ga_f, am_f, gm_f, m_fail = _fb_fork(mounter, manifest, fail_tok_spans, m_tot_width)
         if manifest and fail_tok_spans:
-            mounter.mount(_pkg.resolve_fallback_bank_key(fail_tok_spans[-1][0], manifest.get("banks", {})))
+            mounter.mount(_pkg._analysis_bank(fail_tok_spans[-1][0], manifest))
 
         w_u, final_norm_w = _pkg._get_unembedding_and_final_norm(model)
         w_eff_cpu = w_u.cpu().float() * final_norm_w.cpu().float().unsqueeze(0)

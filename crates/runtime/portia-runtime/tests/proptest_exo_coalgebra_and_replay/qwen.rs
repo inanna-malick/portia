@@ -268,6 +268,86 @@ fn postthink_cold_and_warm_openers_match_live_sync_async_and_tape() {
     }
 }
 
+#[test]
+fn postthink_raw_batch_replays_exact_ids_and_enforces_the_thinking_budget() {
+    use portia_core::bpe::{TOKEN_IM_END, TOKEN_THINK_CLOSE};
+    use portia_core::relay::{GenerateRawTokensReply, GenerationStopReason};
+
+    let family: portia_core::ModelFamily = "Qwen/Qwen3.5-4B".parse().unwrap();
+    let prompt = "Inspect accounts.";
+    let policy = BankResolutionPolicy::AllRequestedMounted;
+    let atomic = GenerationStopReason::StopToken { token_id: TOKEN_THINK_CLOSE };
+    for (body_ids, text, stop) in [
+        (vec![], "", atomic),
+        (vec![301], "Inspect.", atomic),
+        (vec![301, 302], "Inspect first.", atomic),
+        (vec![301, 302, 303], "Inspect first.</think>", GenerationStopReason::LengthCapCensored),
+    ] {
+        let mut expected_ids = body_ids.clone();
+        expected_ids.extend(stop.token_id());
+        let config = EpisodeConfig {
+            max_turns: 1,
+            decode_policy: portia_runtime::TurnDecodePolicy {
+                max_thinking_tokens: expected_ids.len(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut live_env = MockDomainEnv::default();
+        let env = QwenCoalgebraEnv::from(&live_env).prepare_for_session(config.reset_policy);
+        let mut worker = ScriptedWorker::new(policy.clone());
+        worker.provenance.resolved_model_family = Some(family.clone());
+        worker.raw_reply = Some(GenerateRawTokensReply {
+            emitted_token_ids: body_ids,
+            text: text.to_owned(),
+            stop_reason: stop,
+            seq_len_after: 12,
+            final_mux_state: None,
+            tensor_vm_any_active: None,
+        });
+        for (id, piece) in super::common::mode_tokens(Mode::Probe) {
+            worker.samples.push_back((id, piece.to_owned(), vec![]));
+        }
+        worker.samples.push_back((700, "SHOW TABLES;\n</sql>".into(), vec![]));
+        let (_, receipt, wire) = drive_episode_with_worker(
+            &mut live_env, &mut worker, prompt, config.clone(), None, |_, _| unreachable!(), |_| {},
+        ).unwrap();
+        assert!(worker.raw_reply.is_none());
+        let idx = wire.iter().position(|span| matches!(
+            span.kind, EpisodeSpanKind::AssistantRelaySpan { phase: RelayPhase::ThinkingBody, .. }
+        )).unwrap();
+        assert_eq!(wire[idx].token_ids, expected_ids);
+
+        let replay = |config: EpisodeConfig, spans: &[portia_runtime::EpisodeWireSpan]| {
+            let initial = EpisodeStep::begin_with_bank_resolution(
+                env.clone(), build_initial_qwen_prefill(prompt, config.reset_policy, &policy),
+                config, policy.clone(),
+            ).unwrap();
+            drive_episode_replay(initial, spans, Some(&family), |env, req| env.exec_step(req), |_, _| unreachable!())
+        };
+        assert_eq!(receipt.provenance, worker.provenance);
+        // A span tape carries the checkpoint family for the relay, while the live runner
+        // adds its worker handshake to the summary after the shared episode completes.
+        let replay_receipt = portia_runtime::SessionSummaryReceipt {
+            provenance: RuntimeProvenance::default(),
+            ..receipt
+        };
+        assert_eq!(replay(config.clone(), &wire).unwrap(), (QwenCoalgebraEnv::from(&live_env), replay_receipt));
+        let mut short = config.clone();
+        short.decode_policy.max_thinking_tokens -= 1;
+        let short_limit = short.decode_policy.max_thinking_tokens;
+        assert!(matches!(
+            replay(short, &wire),
+            Err(RuntimeError::SessionRun(SessionRunError::TokenBudgetExceeded { tokens_generated, token_budget, .. }))
+                if token_budget == short_limit
+                    && tokens_generated == if short_limit == 0 { 0 } else { expected_ids.len() }
+        ));
+        let mut invalid = wire;
+        invalid[idx].token_ids[0] = TOKEN_IM_END;
+        assert!(replay(config, &invalid).is_err());
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
 

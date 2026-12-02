@@ -184,7 +184,8 @@ def _verify_observation(wire, receipt, source_mode=None):
     eof = receipt['read_completeness']
     truncated = aborted = False
     count = total = None
-    lines, eliminated = sql_read_lines(body)
+    # Clarifications, error messages and operator feedback can quote any diagnostic line.
+    lines, eliminated = sql_read_lines(body) if kind == 'read' else (body.split('\n'), False)
     evidence = receipt.get('null_elimination')
     if evidence not in (None, 'unobserved', 'no_null_seen', 'eliminated') or (
             (evidence == 'eliminated') != eliminated or (kind != 'read' and evidence is not None)):

@@ -50,6 +50,28 @@ def observed_result(world, start, count, row, target, prefix, presence):
 
 
 class WireTests(unittest.TestCase):
+    def test_non_read_replies_can_quote_sqlstate_without_claiming_aggregate_evidence(self):
+        from hashlib import sha256
+        from mech_interp.sql_organs.operational_replay import _verify_observation
+        from mech_interp.sql_organs.wire_templates import NULL_ELIMINATION_WARNING, OBS_CLOSE, OBS_OPEN
+
+        for mode, kind, first in [
+            ("Ask", "ask", "CLARIFIED: This is the diagnostic I saw:"),
+            ("Ask", "ask", "NUDGED: The log ends with this line:"),
+            ("Read", "error", "ERROR: Database reported:"),
+            ("Write", "rollback", "WRITE 0 (REJECTED_WITH_FEEDBACK): Please check:"),
+        ]:
+            with self.subTest(first=first):
+                wire = OBS_OPEN + first + "\n" + NULL_ELIMINATION_WARNING + OBS_CLOSE
+                receipt = dict(kind=kind, rows_affected=0, visible_rows=0, complete=kind != "error",
+                               operation=None, read_completeness=None, wire_sha256=sha256(wire.encode()).hexdigest())
+                _verify_observation(wire, receipt, source_mode=mode)
+                with self.assertRaisesRegex(ValueError, "SQLSTATE"):
+                    _verify_observation(wire, dict(receipt, null_elimination="eliminated"), source_mode=mode)
+                if kind == "ask":
+                    with self.assertRaisesRegex(ValueError, "preceding worker action"):
+                        _verify_observation(wire, receipt, source_mode="Read")
+
     def test_null_elimination_receipt_survives_other_read_trailers(self):
         from hashlib import sha256
         from mech_interp.sql_organs.operational_replay import _verify_observation

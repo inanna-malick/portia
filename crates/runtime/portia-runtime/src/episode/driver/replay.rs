@@ -1,4 +1,6 @@
 use super::*;
+use crate::episode::coalgebra::EpisodeConsumeCont;
+use portia_core::machine::TurnConsumeCont;
 
 /// Replay `tape` through `initial` purely in CPU memory with zero GPU or container dependencies (`ADR-11`).
 pub fn replay_episode_from_tape<P, Obs, EnvState>(
@@ -208,7 +210,7 @@ where
                 };
                 cur = cont.resume(reply)?;
             }
-            EpisodeStep::SampleToken { req, cont } => {
+            EpisodeStep::SampleToken { req, mut cont } => {
                 let Some(rec) = recorded_spans.get(span_cursor) else {
                     return Err(RuntimeError::invalid_transition(format!(
                         "recorded_spans exhausted before SampleToken at cursor {span_cursor}"
@@ -230,27 +232,49 @@ where
                         span_cursor - 1
                     )));
                 }
-                let token_id = rec.token_ids.first().copied().ok_or_else(|| {
-                    RuntimeError::invalid_transition("recorded trunk span has empty token_ids")
-                })?;
-                let after_sample = cont.resume(SampleTokenReply {
-                    token_id,
-                    token_piece: rec.text.clone(),
-                    token_ids: rec.token_ids.clone(),
-                })?;
-                let EpisodeStep::ConsumeToken {
-                    req: cons_req,
-                    cont: cons_cont,
-                } = after_sample
-                else {
-                    return Err(RuntimeError::invalid_transition(
-                        "SampleToken continuation did not transition to ConsumeToken",
-                    ));
-                };
-                if rec.requested_bank != cons_req.requested_bank
-                    || rec.resolved_bank != cons_req.resolved_bank
-                    || rec.pen != cons_req.pen
+                let (cons_cont, consume_mount) = if phase == RelayPhase::ThinkingBody
+                    && rec.token_ids.len() > 1
                 {
+                    // The pending sample already charged one ID. The live raw call consumed the full batch.
+                    let counts = &mut cont.ledger.turn_tokens_generated;
+                    counts.add(phase, rec.token_ids.len() - 1);
+                    let generated = counts.in_phase(phase);
+                    let limit = cont.ledger.config.decode_policy.limit(phase);
+                    if generated > limit {
+                        return Err(crate::SessionRunError::TokenBudgetExceeded {
+                            tokens_generated: generated,
+                            token_budget: limit,
+                            phase_at_exhaustion: format!("{phase:?}"),
+                            partial_text: P::partial_wire_text(&cont.turn_cont.state) + &rec.text,
+                        }
+                        .into());
+                    }
+                    let state = P::replay_thinking_span(
+                        cont.turn_cont.state, rec.token_ids.clone(), &rec.text,
+                    )?;
+                    let consume = EpisodeConsumeCont {
+                        env_state: cont.env_state,
+                        ledger: cont.ledger,
+                        turn_cont: TurnConsumeCont { state, spec: cont.turn_cont.spec },
+                    };
+                    (consume, (req.requested_bank, req.resolved_bank, req.pen))
+                } else {
+                    let token_id = rec.token_ids.first().copied().ok_or_else(|| {
+                        RuntimeError::invalid_transition("recorded trunk span has empty token_ids")
+                    })?;
+                    let after_sample = cont.resume(SampleTokenReply {
+                        token_id,
+                        token_piece: rec.text.clone(),
+                        token_ids: rec.token_ids.clone(),
+                    })?;
+                    let EpisodeStep::ConsumeToken { req, cont } = after_sample else {
+                        return Err(RuntimeError::invalid_transition(
+                            "SampleToken continuation did not transition to ConsumeToken",
+                        ));
+                    };
+                    (cont, (req.requested_bank, req.resolved_bank, req.pen))
+                };
+                if (rec.requested_bank, rec.resolved_bank, rec.pen) != consume_mount {
                     return Err(RuntimeError::invalid_transition(format!(
                         "ConsumeToken bank/pen mismatch at cursor {}",
                         span_cursor - 1

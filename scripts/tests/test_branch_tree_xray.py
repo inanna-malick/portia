@@ -122,6 +122,28 @@ def _archive_frontier(db: Path, archive: Path, *, legacy_outcomes: bool) -> None
 
 
 class TestBranchTreeXray(unittest.TestCase):
+    def test_frontier_reads_historical_one_row_footers_only_with_one_visible_row(self):
+        from mech_interp.sql_organs.wire_templates import OBS_CLOSE, OBS_OPEN, psql_read_count
+
+        report = _sample_branch_report()
+        node = report["episodes"][0]["nodes"][0]
+        template = node["turns"][1]
+        reads = []
+        for footer in ("(1 rows)", "(showing 1 rows, truncated)"):
+            for comment in ("", "-- "):
+                for rows in ([" 2 "], [], [" 2 ", " 3 "]):
+                    lines = ["v", "---", *rows, comment + footer]
+                    self.assertIsNone(psql_read_count(lines))
+                    reads.append(dict(template, observation=OBS_OPEN + "\n".join(lines) + OBS_CLOSE))
+        node["turns"][1:2] = reads
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "eval.json"
+            path.write_text(json.dumps(report))
+            database = Path(temp) / "frontier.sqlite"
+            index_eval_report_into_db(database, round_tag="archive", scale_tag="2b", eval_json_path=path)
+            with sqlite3.connect(database) as db:
+                self.assertEqual(db.execute("SELECT nonempty_reads FROM room_runs WHERE node_id=0").fetchone(), (4,))
+
     def test_01003_frontier_tags_only_a_disclosed_aggregate_warning(self):
         from mech_interp.sql_organs.wire_templates import OBS_CLOSE, OBS_OPEN, NULL_ELIMINATION_WARNING
         report = _sample_branch_report()
@@ -153,6 +175,118 @@ class TestBranchTreeXray(unittest.TestCase):
         ep["nodes"][0]["wire_style"] = "post_think_direct"
         with self.assertRaisesRegex(ValueError, "conflicting turn framing"):
             reconstruct_node_lineage_spans(ep, 0)
+
+    def test_recorded_rollout_forwards_original_bpes_and_candidate_banks_before_mode(self):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import torch
+        from mech_interp import branch_tree_xray as xray
+        from tests.mech_interp.test_operational_replay import ByteTokenizer
+
+        class Tokens(ByteTokenizer):
+            def encode(self, text, **kwargs):
+                return list(text.encode())
+
+        tok = Tokens()
+        def span(kind, fields, bank, text, ids=None, pen="HarnessPen"):
+            return dict(kind={kind: fields}, requested_bank=bank, resolved_bank="Base",
+                        pen=pen, text=text, token_ids=list(text.encode()) if ids is None else ids)
+        def turn(index, bank, mode):
+            parts = []
+            def add(phase, requested, text, ids=None, pen="HarnessPen"):
+                parts.append(span("AssistantRelaySpan", dict(turn_index=index, span_index=len(parts), phase=phase),
+                                  requested, text, ids, pen))
+            add("TurnOpenPrefill", bank, "<|im_start|>assistant\n<think>\n")
+            # The first token of the squid has no display text. Keep its individual bank and BPE.
+            squid = list("🦑".encode())
+            add("ThinkingBody", bank, "", squid[:1], "PayloadPen")
+            add("ThinkingBody", bank, "🦑</thi", squid[1:] + list(b"</thi"), "PayloadPen")
+            add("ThinkingBody", bank, "nk>", pen="PayloadPen")
+            add("PostThinkingPrefill", "OrientTrunk", "\n\n[MODE:")
+            add("ModeLabel", "OrientTrunk", " " + mode.upper() + "]", pen="RouterPen")
+            tag = "result" if mode == "Result" else "sql"
+            add("PostModePrefill", f"ModePayload:{mode}", f"\n<{tag}>\n")
+            if mode == "Result":
+                add("PayloadBody", "ModePayload:Result", "RETURN rows", [256, 257], "PayloadPen")
+            else:
+                add("PayloadBody", "ModePayload:Read", "SELECT 1", pen="PayloadPen")
+            add("PayloadBody", f"ModePayload:{mode}", "\n</" + tag, pen="PayloadPen")
+            add("PayloadBody", "Base", ">", pen="PayloadPen")
+            add("TurnComplete", "Base", "<|im_end|>\n")
+            return parts
+        report = _sample_branch_report()
+        ep = report["episodes"][0]
+        ep["wire_style"] = "post_think_direct"
+        root, child = ep["nodes"][:2]
+        root["turns"] = [root["turns"][-1]]  # Compact transcript contains resolved JSON and a terminal acknowledgment.
+        socket = span("EnvironmentSocket", dict(turn_index=0, socket=dict(dialect="sqlite", access="read_write",
+                      caller="human_colleague")), "Base",
+                      "<|im_start|>system\nenv: sqlite3, read-write, colleague session (schema undisclosed).<|im_end|>\n")
+        opening = span("UserPromptSegment", dict(turn_index=0, segment="User"), "Base", root["user_prompt"])
+        parent_spans = [socket, opening, *turn(0, "Base", "Result")]
+        root["rollout"] = {"spans": parent_spans}
+        notice = span("UserPromptSegment", dict(turn_index=1, segment="User", access_change="read_only"),
+                      "Prefill:User", "<|im_start|>user\nenv: access changed to read-only.\nAgain<|im_end|>\n")
+        child["turns"] = [dict(plan="other compact thought", action={"mode": "read", "sql": "SELECT 1"},
+                               observation="irrelevant compact text")]
+        child_spans = [notice, *turn(1, "ThinkingStance", "Read")]
+        child["rollout"] = {"spans": child_spans}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "report.json"
+            path.write_text(json.dumps(report))
+            loaded = load_xray_eval_source(path)["episodes"][0]
+        record = reconstruct_node_lineage_spans(loaded, child["node_id"], stop_before_turn=0)
+        self.assertEqual(record["wire_provenance"], "recorded_rollout")
+        self.assertIn("RETURN rows", record["full_wire_text"])
+        self.assertNotIn("tool_response", record["full_wire_text"])
+        self.assertNotIn("other compact thought", record["full_wire_text"])
+        observed = parent_spans + child_spans[:6]
+        self.assertEqual([(s.requested_bank, s.resolved_bank, s.token_ids) for s in record["spans"]],
+                         [(s["requested_bank"], s["resolved_bank"], tuple(s["token_ids"])) for s in observed])
+
+        class Block(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.post_attention_layernorm = torch.nn.Identity()
+            def forward(self, x):
+                return self.post_attention_layernorm(x)
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.scale = torch.nn.Parameter(torch.ones(1))
+                self.layers = torch.nn.ModuleList([Block()])
+                self.seen = []
+                self.bank = "Base"
+            def forward(self, input_ids, past_key_values, **kwargs):
+                self.seen.append((self.bank, input_ids[0].tolist(), past_key_values or 0))
+                self.layers[0](input_ids.float().unsqueeze(-1))
+                return SimpleNamespace(past_key_values=(past_key_values or 0) + input_ids.numel())
+        for armed in (False, True):
+            model = Model()
+            mount = SimpleNamespace(mount=lambda key: setattr(model, "bank", key))
+            manifest = ({"banks": {"ThinkingStance": {}}, "bank_release": {
+                "steered_banks": ["ThinkingStance"], "declared_base_passthrough_banks": [
+                    "Base", "OrientTrunk", "ModePayload:Result", "Prefill:User"]}} if armed else None)
+            with patch.object(xray, "CartridgeBankMounter", return_value=nullcontext(mount)):
+                xray._capture_cursor_pre_mlp_states(model, tok, record["spans"], manifest)
+            expected = []
+            cursor = 0
+            for raw in observed:
+                ids = raw["token_ids"]
+                actual = "ThinkingStance" if armed and raw["requested_bank"] == "ThinkingStance" else "Base"
+                expected.append((actual, ids, cursor))
+                cursor += len(ids)
+            self.assertEqual(model.seen, expected)
+        payload = reconstruct_payload_bpe_divergence_spans(loaded, child["node_id"], {"reference_sql": ["SELECT 2"]}, tok)
+        self.assertEqual(payload["lcp_prefix_text"], "SELECT ")
+        self.assertEqual(payload["spans"][:len(record["spans"])], record["spans"])
+        self.assertEqual(payload["spans"][-1].token_ids, tuple(b"SELECT "))
+        loaded["nodes"][1].update(lineage="conditional_after_ancestor_verdict", kv_entry="replayed")
+        self.assertEqual(reconstruct_node_lineage_spans(loaded, child["node_id"])["spans"], record["spans"])
+        loaded["nodes"][1]["lineage"] = "checkpoint_rescued"
+        with self.assertRaisesRegex(ValueError, "rescued"):
+            reconstruct_node_lineage_spans(loaded, child["node_id"])
 
     def test_exact_four_span_wire_reconstruction_and_shared_prefix(self) -> None:
         rep = _sample_branch_report("unbroken")
@@ -190,7 +324,7 @@ class TestBranchTreeXray(unittest.TestCase):
     def test_panel_labels_follow_actual_parents_even_for_explicit_and_category_selections(self):
         ep = _sample_branch_report()['episodes'][0]
         pair = dict(episode=ep, pass_node_id=1, fail_node_id=2, pair_kind='explicit')
-        self.assertEqual(comparison_labels(pair), ('Sibling PASS', 'Sibling FAIL', 'ΔPrefix=0 Adjacent-Branch X-Ray'))
+        self.assertEqual(comparison_labels(pair), ('Sibling PASS', 'Sibling FAIL', 'Shared-Parent Branch X-Ray (inferred wire)'))
         recorded = ep['nodes'][1].pop('inherited_history')
         self.assertEqual(comparison_labels(pair)[2], 'Shared-Parent Branch X-Ray')
         ep['nodes'][1]['inherited_history'] = recorded
@@ -688,6 +822,8 @@ class TestBranchTreeXray(unittest.TestCase):
             )
 
     def test_wave4_socket_access_transition_post_think_and_psql_spin_tags(self) -> None:
+        from mech_interp.branch_tree_xray import _resolve_token_spans
+        from tests.mech_interp.test_operational_replay import ByteTokenizer
         psql_zero = "-- (0 rows)\n"
         psql_two = "<|im_start|>user\n<tool_response>\nid | qty\n---+----\n1 | 10\n2 | 20\n-- (2 rows)\n</tool_response><|im_end|>\n"
         rep = _sample_branch_report("unbroken")
@@ -722,9 +858,10 @@ class TestBranchTreeXray(unittest.TestCase):
 
         rec_ro = reconstruct_node_lineage_spans(ep, 1, stop_before_turn=0)
         self.assertEqual(rec_ro["wire_style"], "post_think_direct")
+        self.assertEqual(rec_ro["wire_provenance"], "inferred_from_compact_turns")
         self.assertEqual(
             rec_ro["spans"][0],
-            ("Base", "Base", "<|im_start|>system\nenv: sqlite3, read-write, colleague session (schema undisclosed).<|im_end|>\n", "inferred_legacy_env_socket", None),
+            ("Base", "Base", "<|im_start|>system\nenv: sqlite3, read-write, colleague session (schema undisclosed).<|im_end|>\n", "inferred_legacy_env_socket", None, None),
         )
         self.assertIn("env: access changed to read-only.\nUpdate qty to 20 on that item.", rec_ro["full_wire_text"])
         self.assertTrue(rec_ro["full_wire_text"].endswith("</think>\n\n[MODE:"))
@@ -741,7 +878,19 @@ class TestBranchTreeXray(unittest.TestCase):
                     path.write_text(json.dumps(rep))
                     loaded = load_xray_eval_source(path)["episodes"][0]
                     archived = reconstruct_node_lineage_spans(loaded, 1, stop_before_turn=0)
-                    self.assertEqual(archived["spans"][0], ("Base", "Base", raw, "env_socket", tuple(raw.encode())))
+                    self.assertEqual(archived["spans"][0], ("Base", "Base", raw, "env_socket", tuple(raw.encode()), None))
+                    source = archived["spans"][0]
+                    self.assertEqual(_resolve_token_spans(ByteTokenizer(), "", [source], max_tokens=1)[0][-1], [10])
+                    alternate = (raw.replace("<sql> tool connected, ", "") if "<sql>" in raw else
+                                 raw.replace("schema undisclosed", "<sql> tool connected, schema undisclosed"))
+                    for ids in (tuple(alternate.encode()), (259,), ()):
+                        with self.subTest(key=key, notice=notice, ids=ids[:2]), self.assertRaisesRegex(ValueError, "SQL span"):
+                            _resolve_token_spans(ByteTokenizer(), "", [source._replace(token_ids=ids)], max_tokens=1)
+                    span["token_ids"] = []
+                    path.write_text(json.dumps(rep))
+                    with self.assertRaisesRegex(ValueError, "environment socket"):
+                        reconstruct_node_lineage_spans(load_xray_eval_source(path)["episodes"][0], 1)
+                    span["token_ids"] = list(raw.encode())
                 if key == "rollout":
                     ep["nodes"][0]["sql_socket_span"] = span
                     path.write_text(json.dumps(rep))

@@ -96,6 +96,7 @@ class DeltaNetStateScope(_DeltaNetRecurrence, _CausalInterventions):
         receptor_col: Optional[int] = None,
         target_layer: Optional[int] = None,
         skip_coat_hooks: bool = False,
+        input_ids_override: Optional[Sequence[int]] = None,
     ) -> Dict[str, Any]:
         """
         Scale-invariant (`24L` / `32L` CausalLM & VLM) `Gated-DeltaNet` + `Full-GQA` trajectory
@@ -108,10 +109,10 @@ class DeltaNetStateScope(_DeltaNetRecurrence, _CausalInterventions):
              layers, including `penultimate_gqa_layer` (`L19`/`L27`) and `final_gqa_layer` (`L23`/`L31`).
           4. Aggregates exact additive source-span attribution over SQL-agent wire regions.
         """
-        enc = self.tokenizer(
-            full_text, return_tensors="pt", add_special_tokens=False
-        ).to(self.device)
-        input_ids = enc.input_ids
+        if input_ids_override is None:
+            input_ids = self.tokenizer(full_text, return_tensors="pt", add_special_tokens=False).to(self.device).input_ids
+        else:
+            input_ids = torch.tensor([list(input_ids_override)], dtype=torch.long, device=self.device)
         seq_len = int(input_ids.shape[1])
         t = (
             seq_len - 1
@@ -389,7 +390,7 @@ class DeltaNetStateScope(_DeltaNetRecurrence, _CausalInterventions):
 
         # Exact SQL-agent wire-span source attribution across DeltaNet vs Penult/Final Full-GQA
         wire_spans = _partition_sql_agent_wire_spans(
-            full_text=full_text, tokenizer=self.tokenizer, seq_len=t + 1
+            full_text=full_text, tokenizer=self.tokenizer, seq_len=t + 1, token_ids=input_ids_override
         )
         penult_gqa_src = np.zeros(t + 1, dtype=np.float64)
         final_gqa_src = np.zeros(t + 1, dtype=np.float64)

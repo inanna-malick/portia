@@ -118,6 +118,7 @@ from .receptor_plates import (
     render_neuron_atp_and_multitoken_patchscopes_card,
 )
 from .span_forward import (
+    _analysis_bank,
     _IncrementalSpanScheduledModelProxy,
     _TURN_BLOCK_RE,
     _compute_branch_forward_and_span_atp,
@@ -328,6 +329,14 @@ def run_branch_xray_cli(args: Any) -> Dict[str, Any]:
                 continue
             assert rec_fail is not None
             is_cat = rec_fail.get("node_kind") == "category_arm"
+            if not is_cat:
+                pm = dict(pm, wire_provenance={
+                    label: rec["wire_provenance"] for label, rec in (("pass", rec_pass), ("fail", rec_fail)) if rec
+                })
+                # Check every recorded byte before a lens may crop its input to the tail.
+                for rec in (rec_pass, rec_fail):
+                    if rec:
+                        _resolve_token_spans(tokenizer, "", rec["spans"], max_tokens=0)
             if is_cat and not pm.get("is_category"):
                 pm = dict(
                     pm,
@@ -369,6 +378,8 @@ def run_branch_xray_cli(args: Any) -> Dict[str, Any]:
                 "decision_cursor_pos": rec_fail.get("decision_cursor_pos", pm.get("decision_cursor_pos")),
                 "figures": {},
             }
+            if not is_cat:
+                rec_summary["wire_provenance"] = pm["wire_provenance"]
 
             pass_cart: Optional[Dict[str, Any]] = None
             fail_base: Optional[Dict[str, Any]] = None

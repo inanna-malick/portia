@@ -164,6 +164,7 @@ def _partition_sql_agent_wire_spans(
     full_text: str,
     tokenizer: Any,
     seq_len: int,
+    token_ids: Optional[Sequence[int]] = None,
 ) -> Dict[str, Tuple[int, int]]:
     """
     Partition `0 .. seq_len` into 5 disjoint, exhaustive SQL-agent wire regions:
@@ -175,6 +176,16 @@ def _partition_sql_agent_wire_spans(
             return 0
         if char_pos >= len(full_text):
             return seq_len
+        if token_ids is not None:
+            # The framing markers are ASCII. Locate them in this exact token partition.
+            lo, hi = 0, seq_len
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if len(tokenizer.decode(token_ids[:mid])) < char_pos:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            return lo
         n = len(tokenizer(full_text[:char_pos], add_special_tokens=False).input_ids)
         return max(0, min(n, seq_len))
 

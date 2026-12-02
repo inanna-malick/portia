@@ -4,12 +4,16 @@ from __future__ import annotations
 from .. import branch_tree_xray as _pkg
 
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+from functools import lru_cache
 import re
 
 import torch
 
 from ..model_hooks import CartridgeBankMounter
 from .lineage import BranchWireSpan
+from worker_common import _GPT2_UNICODE_TO_BYTE
+from worker_common.banks import resolve_declared_bank
+from worker_common.utf8_stream import IncrementalUtf8Decoder
 
 
 _TURN_BLOCK_RE = re.compile(
@@ -48,7 +52,7 @@ def _segment_wire_text_into_spans(
                 spans.append(_pkg.BranchWireSpan("Prefill:User", "Prefill:User", full_u, role))
         elif m.group("pt_think") is not None:
             think_txt = f"{_pkg.POST_THINK_TURN_OPEN_PREFILL}{m.group('pt_think')}</think>"
-            spans.append(_pkg.BranchWireSpan("Base", "Base", think_txt, "think"))
+            spans.append(_pkg.BranchWireSpan("ThinkingStance", "ThinkingStance", think_txt, "think"))
             if m.group("pt_cursor") is not None:
                 spans.append(_pkg.BranchWireSpan(cursor_bank, cursor_bank, m.group("pt_opener"), "cursor"))
                 pos = m.end()
@@ -95,7 +99,7 @@ def _segment_wire_text_into_spans(
                 spans.append(_pkg.BranchWireSpan(cursor_bank, cursor_bank, tail, "cursor"))
         elif tail.startswith(_pkg.POST_THINK_TURN_OPEN_PREFILL) and not tail.startswith(_pkg.TURN_OPEN_PREFILL) and "</think>" in tail:
             think_end = tail.find("</think>") + len("</think>")
-            spans.append(_pkg.BranchWireSpan("Base", "Base", tail[:think_end], "think"))
+            spans.append(_pkg.BranchWireSpan("ThinkingStance", "ThinkingStance", tail[:think_end], "think"))
             after_think = tail[think_end:]
             if after_think:
                 m_pt = _pkg.re.match(r"(\n{1,2}\[MODE:\s*([A-Z]+)\])(\n<(?:sql|result|to_user)>\n.*)$", after_think, re.DOTALL)
@@ -130,6 +134,22 @@ def _slice_tail_token_spans(
     return kept_rev
 
 
+def _checkpoint_pieces(tokenizer):
+    added = {v: k.encode() for k, v in tokenizer.get_added_vocab().items()}
+
+    @lru_cache(maxsize=None)
+    def piece(token):
+        if token in added:
+            return added[token]
+        raw = tokenizer.convert_ids_to_tokens(token)
+        if isinstance(raw, bytes):
+            return raw
+        if isinstance(raw, str) and raw and all(c in _GPT2_UNICODE_TO_BYTE for c in raw):
+            return bytes(_GPT2_UNICODE_TO_BYTE[c] for c in raw)
+        raise ValueError(f"checkpoint lacks a byte-level piece for recorded SQL token {token}")
+    return piece
+
+
 def _resolve_token_spans(
     tokenizer: Any,
     wire_text: str,
@@ -140,10 +160,32 @@ def _resolve_token_spans(
 ) -> List[Tuple[str, str, List[int]]]:
     raw_spans = list(spans) if spans else _pkg._segment_wire_text_into_spans(wire_text, cursor_bank=cursor_bank)
     tok_spans: List[Tuple[str, str, List[int]]] = []
+    decoder = IncrementalUtf8Decoder()
+    piece = None
+
+    previous_phase = None
     for sp in raw_spans:
         ids = list(sp.token_ids) if sp.token_ids is not None else tokenizer.encode(sp.text, add_special_tokens=False)
+        phase = sp.recorded_phase or ("EnvironmentSocket" if sp.span_role == "env_socket" else None)
+        if phase != previous_phase and decoder.getstate()[0]:
+            raise ValueError("invalid unfinished UTF-8 scalar at recorded SQL span boundary")
+        if phase is not None:
+            if (sp.token_ids is None or any(type(t) is not int or not 0 <= t < len(tokenizer) for t in ids)
+                    or not ids and (sp.text or phase == "EnvironmentSocket")):
+                raise ValueError("recorded SQL span has missing or out-of-range checkpoint IDs")
+            if phase == "EnvironmentSocket":
+                decoded = tokenizer.decode(ids, skip_special_tokens=False, clean_up_tokenization_spaces=False)
+            else:
+                if piece is None:
+                    piece = _checkpoint_pieces(tokenizer)
+                decoded = decoder.decode(b"".join(map(piece, ids)))
+            if decoded != sp.text:
+                raise ValueError("recorded SQL span bytes disagree with the checkpoint token IDs")
+        previous_phase = phase
         if ids:
             tok_spans.append((sp.requested_bank, sp.span_role, ids))
+    if decoder.getstate()[0] and raw_spans[-1].span_role != "payload_divergence_cursor":
+        raise ValueError("unfinished UTF-8 scalar at recorded SQL fork")
     if tok_spans and cursor_bank and tok_spans[-1][0] != cursor_bank and spans is None:
         rb, rl, rids = tok_spans[-1]
         del rb
@@ -184,13 +226,23 @@ def _make_grad_safe_dynamic_cache(model: torch.nn.Module) -> Any:
         return None
 
 
+def _analysis_bank(requested, manifest):
+    if not manifest:
+        return "Base"
+    banks = manifest.get("banks", {})
+    release = manifest.get("bank_release")
+    if release is not None:
+        return resolve_declared_bank(requested, banks, release["steered_banks"], release["declared_base_passthrough_banks"])
+    return _pkg.resolve_fallback_bank_key(requested, banks)
+
+
 def _mount_bank_grad_safe(
     mounter: CartridgeBankMounter,
     manifest: Optional[Dict[str, Any]],
     req_bank: str,
     active_bank: Optional[str],
 ) -> str:
-    bank = _pkg.resolve_fallback_bank_key(req_bank, manifest.get("banks", {})) if manifest else "Base"
+    bank = _analysis_bank(req_bank, manifest)
     if manifest and bank != active_bank:
         if _pkg.torch.is_grad_enabled():
             for blk in mounter.layers:
@@ -228,10 +280,9 @@ def _run_token_sliced_mlp_fallback(
 
     ranges: List[Tuple[int, int, str]] = []
     cur = 0
-    banks_map = manifest.get("banks", {})
     for req_b, _rl, s_ids in token_spans:
         nxt = cur + len(s_ids)
-        ranges.append((cur, nxt, _pkg.resolve_fallback_bank_key(req_b, banks_map)))
+        ranges.append((cur, nxt, _analysis_bank(req_b, manifest)))
         cur = nxt
 
     layers = _pkg._get_layers(model)
@@ -301,7 +352,7 @@ class _IncrementalSpanScheduledModelProxy:
         if input_ids is None or not self._manifest or len(self._token_spans) <= 1:
             if self._manifest and self._token_spans:
                 self._mounter.mount(
-                    _pkg.resolve_fallback_bank_key(self._token_spans[-1][0], self._manifest.get("banks", {}))
+                    _analysis_bank(self._token_spans[-1][0], self._manifest)
                 )
             return self._model(*args, **kwargs)
 
@@ -473,16 +524,9 @@ def _compute_branch_forward_and_span_atp(
     w_u = w_u.to(device)
     final_norm_w = final_norm_w.to(device)
 
-    token_spans: List[Tuple[str, str, List[int]]] = []
-    all_ids: List[int] = []
-    role_by_tok: List[str] = []
-    for sp in spans:
-        ids = list(sp.token_ids) if sp.token_ids is not None else tokenizer.encode(sp.text, add_special_tokens=False)
-        if not ids:
-            continue
-        token_spans.append((sp.requested_bank, sp.span_role, ids))
-        all_ids.extend(ids)
-        role_by_tok.extend([sp.span_role] * len(ids))
+    token_spans = _resolve_token_spans(tokenizer, "", spans, max_tokens=0)
+    all_ids = [token for _, _, ids in token_spans for token in ids]
+    role_by_tok = [role for _, role, ids in token_spans for _ in ids]
 
     # 1. Exact incremental KV + bank-mounted Patchscopes & DLA:
     states: Dict[int, torch.Tensor] = {}
@@ -506,11 +550,10 @@ def _compute_branch_forward_and_span_atp(
             cleanup.callback(blk.input_layernorm.register_forward_pre_hook(capture_final(pre_in_box, li)).remove)
             cleanup.callback(blk.post_attention_layernorm.register_forward_pre_hook(capture_final(pre_mlp_box, li)).remove)
             cleanup.callback(blk.register_forward_hook(capture_tail(li)).remove)
-        banks = (manifest or {}).get("banks", {})
         past = None
         active = None
         for req_bank, _role, ids in token_spans:
-            bank = _pkg.resolve_fallback_bank_key(req_bank, banks) if manifest else "Base"
+            bank = _analysis_bank(req_bank, manifest)
             if manifest and bank != active:
                 mounter.mount(bank)
                 active = bank

@@ -353,10 +353,7 @@ def index_eval_report_into_db(
                             r_cnt_t += 1
                             body = obs_txt.removeprefix(OBS_OPEN).removesuffix(OBS_CLOSE).removesuffix("\n")
                             lines, eliminated = sql_read_lines(body)
-                            # Older reports also commented the footer after a full table.
-                            if len(lines) >= 3 and lines[-1].startswith("-- ("):
-                                lines[-1] = lines[-1].removeprefix("-- ")
-                            receipt = psql_read_count(lines)
+                            receipt = psql_read_count(lines, archived=True)
                             if receipt is not None:
                                 count = receipt[0]
                                 saw_null_elimination |= eliminated

@@ -104,6 +104,17 @@ pub trait WireProtocol: Clone + fmt::Debug + PartialEq + Eq + 'static {
         ))
     }
 
+    /// Apply a complete, acknowledged multi-token thinking span during token-stepped wire replay.
+    fn replay_thinking_span(
+        _state: Self::State,
+        _token_ids: Vec<u32>,
+        _text: &str,
+    ) -> Result<Self::State, CoreProtocolError> {
+        Err(CoreProtocolError::BoundaryViolation(
+            "protocol does not support batched thinking spans in token-stepped replay".into(),
+        ))
+    }
+
     /// Resume a `TurnConsumeCont<Self>` continuation with `reply` (`ADR-05`).
     fn resume_consume_coalgebra(
         _state: Self::State,

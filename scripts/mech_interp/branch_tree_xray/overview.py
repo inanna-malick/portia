@@ -24,11 +24,7 @@ def _capture_cursor_pre_mlp_states(
     device = next(model.parameters()).device
     layers = _pkg._get_layers(model)
     n_layers = len(layers)
-    token_spans: List[Tuple[str, List[int]]] = []
-    for sp in spans:
-        ids = list(sp.token_ids) if sp.token_ids is not None else tokenizer.encode(sp.text, add_special_tokens=False)
-        if ids:
-            token_spans.append((sp.requested_bank, ids))
+    token_spans = _pkg._resolve_token_spans(tokenizer, "", spans, max_tokens=0)
 
     pre_mlp_box: Dict[int, torch.Tensor] = {}
     final_box: Dict[int, torch.Tensor] = {}
@@ -47,11 +43,10 @@ def _capture_cursor_pre_mlp_states(
             cleanup.callback(blk.post_attention_layernorm.register_forward_pre_hook(_cap_pre(li)).remove)
         if n_layers > 0:
             cleanup.callback(layers[n_layers - 1].register_forward_hook(_cap_out).remove)
-        banks = (manifest or {}).get("banks", {})
         past = None
         active = None
-        for req_bank, ids in token_spans:
-            bank = _pkg.resolve_fallback_bank_key(req_bank, banks) if manifest else "Base"
+        for req_bank, _, ids in token_spans:
+            bank = _pkg._analysis_bank(req_bank, manifest)
             if manifest and bank != active:
                 mounter.mount(bank)
                 active = bank
@@ -150,7 +145,7 @@ def _build_pair_dark_atlas_profile(
 
     with _pkg.CartridgeBankMounter(model, manifest) as mounter:
         if manifest:
-            bank_key = _pkg.resolve_fallback_bank_key(active_bank, manifest.get("banks", {}))
+            bank_key = _pkg._analysis_bank(active_bank, manifest)
             mounter.mount(bank_key)
 
         if neuron_atp_res is not None and neuron_atp_res.get("top_atp_neurons"):

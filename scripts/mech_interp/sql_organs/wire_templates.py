@@ -29,13 +29,19 @@ def sql_read_lines(body):
     return lines, eliminated
 
 
-def psql_read_count(lines):
+def psql_read_count(lines, *, archived=False):
     if not lines:
         return None
     headerless = len(lines) == 1 and lines[0].startswith("-- (")
     if not headerless and (len(lines) < 3 or not re.fullmatch(r"-+(?:\+-+)*", lines[1])):
         return None
-    footer = lines[-1].removeprefix("-- ") if headerless else lines[-1]
+    footer = lines[-1].removeprefix("-- ") if headerless or archived else lines[-1]
+    if archived:
+        # Historical formatters always pluralized the count, including one.
+        if footer == "(1 rows)":
+            footer = "(1 row)"
+        elif footer == "(showing 1 rows, truncated)":
+            footer = "(showing 1 row, truncated)"
     normal = re.fullmatch(r"\(([0-9]+) (row|rows)\)", footer)
     limited = re.fullmatch(r"\(showing ([0-9]+)(?: of ([0-9]+))? (row|rows), truncated\)", footer)
     if normal:

@@ -550,7 +550,7 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
         full_chat = path + open_cur
         spans_raw = _segment_wire_text_into_spans(full_chat)
         self.assertFalse(any(s.requested_bank.startswith("ModePlan:") for s in spans_raw))
-        self.assertEqual(spans_raw[-2].requested_bank, "Base")
+        self.assertEqual(spans_raw[-2].requested_bank, "ThinkingStance")
         self.assertEqual(spans_raw[-2].span_role, "think")
         self.assertEqual(spans_raw[-1].requested_bank, "OrientTrunk")
         self.assertEqual(spans_raw[-1].span_role, "cursor")
@@ -559,9 +559,9 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
         ids, schedule = wire._token_schedule(tokenizer, full_chat, fixture="aquifer_wells/postthink")
         self.assertFalse(any(sp.bank.startswith("ModePlan:") for sp in schedule))
 
-        # Final cursor span must have Base on <think>...</think> and OrientTrunk on \n[MODE: with marker at final ':'
+        # The inferred Post schedule requests ThinkingStance until the OrientTrunk mode fork.
         think_cur, orient_cur = schedule[-2], schedule[-1]
-        self.assertEqual((think_cur.bank, think_cur.role, think_cur.marker), ("Base", "think", None))
+        self.assertEqual((think_cur.bank, think_cur.role, think_cur.marker), ("ThinkingStance", "think", None))
         self.assertEqual((orient_cur.bank, orient_cur.role), ("OrientTrunk", "cursor"))
         self.assertEqual(orient_cur.marker, orient_cur.stop - 1)
         self.assertEqual(tokenizer.decode([ids[orient_cur.marker]]), ":")

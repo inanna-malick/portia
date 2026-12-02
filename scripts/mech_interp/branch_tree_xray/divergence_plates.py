@@ -10,6 +10,8 @@ from typing import Any, Dict, Optional, Sequence
 import torch
 
 from .lineage import BranchWireSpan
+from .span_forward import _checkpoint_pieces
+from worker_common.utf8_stream import IncrementalUtf8Decoder
 
 
 def render_sibling_deltanet_erasure_card(
@@ -42,10 +44,13 @@ def render_sibling_deltanet_erasure_card(
         tokenizer, fail_wire_text, fail_spans, max_tokens=1280, cursor_bank=active_bank
     )
     if not _pkg.has_gated_deltanet_layers(model):
-        f_spans_obj = [_pkg.BranchWireSpan(b, b, "", r, tuple(ids)) for b, r, ids in fail_tok_spans]
+        def cropped(spans):
+            return [_pkg.BranchWireSpan(b, b, tokenizer.decode(ids) if r == "env_socket" else "", r, tuple(ids))
+                    for b, r, ids in spans]
+        f_spans_obj = cropped(fail_tok_spans)
         if has_reference and pass_wire_text is not None:
             p_tok_s = _pkg._resolve_token_spans(tokenizer, pass_wire_text, pass_spans, max_tokens=1280, cursor_bank=active_bank)
-            p_spans_obj = [_pkg.BranchWireSpan(b, b, "", r, tuple(ids)) for b, r, ids in p_tok_s]
+            p_spans_obj = cropped(p_tok_s)
             pass_res = _pkg._compute_branch_forward_and_span_atp(model, tokenizer, p_spans_obj, pos_tok_id, neg_tok_id, manifest)
         else:
             pass_res = _pkg._compute_branch_forward_and_span_atp(model, tokenizer, f_spans_obj, pos_tok_id, neg_tok_id, None)
@@ -107,6 +112,7 @@ def render_sibling_deltanet_erasure_card(
         pass_txt = tokenizer.decode(pass_ids_trunc) if pass_ids_trunc else _pkg._truncate_wire_text_by_tokens(tokenizer, pass_wire_text, max_tokens=1280)
     else:
         pass_tok_spans = fail_tok_spans
+        pass_ids_trunc = fail_ids_trunc
         pass_txt = fail_txt
 
     with _pkg.torch.no_grad(), _pkg.CartridgeBankMounter(model, manifest) as mounter:
@@ -124,6 +130,7 @@ def render_sibling_deltanet_erasure_card(
             neg_tok_id=neg_tok_id,
             target_layer=tgt_l,
             skip_coat_hooks=True,
+            input_ids_override=pass_ids_trunc,
         )
         proxy_fail = _pkg._IncrementalSpanScheduledModelProxy(model, mounter, manifest, fail_tok_spans)
         scope_fail = DeltaNetStateScope(model=proxy_fail, tokenizer=tokenizer, model_name=model_id)
@@ -133,6 +140,7 @@ def render_sibling_deltanet_erasure_card(
             neg_tok_id=neg_tok_id,
             target_layer=tgt_l,
             skip_coat_hooks=True,
+            input_ids_override=fail_ids_trunc,
         )
 
     r3c_lbl = (
@@ -194,6 +202,40 @@ def _align_ref_to_observed_whitespace(obs_payload: str, ref_payload: str) -> str
     if i_obs == n_obs and i_ref == n_ref:
         return obs_payload
     return obs_payload[:i_obs] + ref_payload[i_ref:]
+
+
+def _recorded_payload_prefix(node, index, mode, observed, tokenizer):
+    """Locate the actual first payload token and preserve straddled relay-bank boundaries."""
+    turn = node["depth"] + index
+    spans = []
+    label_seen = False
+    for raw in node["rollout"]["spans"]:
+        relay = raw["kind"].get("AssistantRelaySpan", {})
+        if relay.get("turn_index") != turn:
+            continue
+        phase = relay["phase"]
+        label_seen |= phase == "ModeLabel"
+        if label_seen:
+            spans.append(BranchWireSpan(raw["requested_bank"], raw["resolved_bank"], raw["text"],
+                                        "div_" + phase, tuple(raw["token_ids"]), phase))
+    _pkg._resolve_token_spans(tokenizer, "", spans, max_tokens=0)
+    wire = "".join(s.text for s in spans)
+    opener = "\n" + _pkg.MODE_ROUTE_TAGS[mode][0] + "\n"
+    before, found, payload = wire.partition(opener)
+    if not found or not payload.startswith(observed):
+        return None
+    start = len((before + opener).encode())
+    end = start + len(observed.encode())
+    piece = _checkpoint_pieces(tokenizer)
+    edges = [0]
+    tokens = [t for span in spans for t in span.token_ids]
+    for t in tokens:
+        edges.append(edges[-1] + len(piece(t)))
+    if start not in edges or end not in edges:
+        # Comparing separately tokenized candidate payloads needs a physical body boundary.
+        return None
+    lo, hi = edges.index(start), edges.index(end)
+    return tokens[lo:hi], lo, spans
 
 
 def reconstruct_payload_bpe_divergence_spans(
@@ -284,7 +326,13 @@ def reconstruct_payload_bpe_divergence_spans(
         return None
 
     ref_ids = tokenizer.encode(aligned_ref_payload, add_special_tokens=False)
-    obs_ids = tokenizer.encode(obs_payload, add_special_tokens=False)
+    base_rec = _pkg.reconstruct_node_lineage_spans(episode, node_id, stop_before_turn=chosen_turn_idx)
+    recorded = None
+    if base_rec["wire_provenance"] == "recorded_rollout":
+        recorded = _recorded_payload_prefix(node, chosen_turn_idx, canon_mode, obs_payload, tokenizer)
+        if recorded is None:
+            return None
+    obs_ids = recorded[0] if recorded else tokenizer.encode(obs_payload, add_special_tokens=False)
     lcp_len = 0
     while lcp_len < len(ref_ids) and lcp_len < len(obs_ids) and ref_ids[lcp_len] == obs_ids[lcp_len]:
         lcp_len += 1
@@ -293,18 +341,34 @@ def reconstruct_payload_bpe_divergence_spans(
 
     pos_tid = int(ref_ids[lcp_len])
     neg_tid = int(obs_ids[lcp_len])
-    lcp_text = tokenizer.decode(obs_ids[:lcp_len]) if lcp_len > 0 else ""
+    if recorded:
+        piece = _checkpoint_pieces(tokenizer)
+        lcp_text = IncrementalUtf8Decoder().decode(b"".join(map(piece, obs_ids[:lcp_len])))
+    else:
+        lcp_text = tokenizer.decode(obs_ids[:lcp_len]) if lcp_len > 0 else ""
 
-    base_rec = _pkg.reconstruct_node_lineage_spans(episode, node_id, stop_before_turn=chosen_turn_idx)
     wire_style = base_rec["wire_style"]
     open_tag, _ = _pkg.MODE_ROUTE_TAGS[canon_mode]
-    if wire_style == "post_think_direct":
-        # `base_rec["spans"]` ends with `[current:think, mode_fork_cursor]`:
-        spans = list(base_rec["spans"][:-2])
+    spans = list(base_rec["spans"])
+    if recorded:
+        remaining = recorded[1] + lcp_len
+        decoder = IncrementalUtf8Decoder()
+        phase = None
+        for span in recorded[2]:
+            if remaining == 0:
+                break
+            if span.recorded_phase != phase:
+                decoder.reset()
+            phase = span.recorded_phase
+            ids = span.token_ids[:remaining]
+            text = decoder.decode(b"".join(map(piece, ids)))
+            spans.append(span._replace(text=text, token_ids=ids))
+            remaining -= len(ids)
+        spans[-1] = spans[-1]._replace(span_role="payload_divergence_cursor")
+    elif wire_style == "post_think_direct":
         spans.extend(
             [
-                _pkg.BranchWireSpan("Base", "Base", f"{_pkg.POST_THINK_TURN_OPEN_PREFILL}{plan_txt}</think>", "div_think"),
-                _pkg.BranchWireSpan("OrientTrunk", "OrientTrunk", f"{_pkg.POST_THINK_MODE_OPEN_FRAMING} {canon_mode.upper()}]", "div_orient"),
+                _pkg.BranchWireSpan("OrientTrunk", "OrientTrunk", f" {canon_mode.upper()}]", "div_orient"),
                 _pkg.BranchWireSpan(
                     f"ModePayload:{canon_mode}",
                     f"ModePayload:{canon_mode}",
@@ -314,12 +378,11 @@ def reconstruct_payload_bpe_divergence_spans(
             ]
         )
     else:
-        spans = list(base_rec["spans"][:-1])  # replace `[MODE:` fork cursor with full Orient + Plan + Payload LCP!
         clean_plan = plan_txt.rstrip("\r\n")
         plan_sep = "" if not clean_plan else " "
         spans.extend(
             [
-                _pkg.BranchWireSpan("OrientTrunk", "OrientTrunk", f"{_pkg.TURN_OPEN_PREFILL} {canon_mode.upper()}]", "div_orient"),
+                _pkg.BranchWireSpan("OrientTrunk", "OrientTrunk", f" {canon_mode.upper()}]", "div_orient"),
                 _pkg.BranchWireSpan(f"ModePlan:{canon_mode}", f"ModePlan:{canon_mode}", f"\nPlan:{plan_sep}{clean_plan}\n", "div_plan"),
                 _pkg.BranchWireSpan(
                     f"ModePayload:{canon_mode}",
