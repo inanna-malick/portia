@@ -1886,3 +1886,42 @@ fn wide_post_from_uses_the_final_native_bit_and_retains_the_65_table_fallback() 
         }
     }
 }
+
+#[test]
+fn wide_post_from_correlated_alias_can_shadow_an_enclosing_source() {
+    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
+    let schemas: Vec<_> = (0..7)
+        .map(|i| TableSchema::new(format!("r{i}"), vec![col_nn(&format!("v{i}"), "INTEGER")]))
+        .collect();
+    let verifier = build_sql_verifier(specialize_portable_lark_for_schemas_with_tier(
+        &schemas, "start: select_stmt \";\"", Mode::Read, SqlDialectKind::Sqlite, &[], None,
+        ReadGrammarTier::AnalyticalWithCteAndAliases,
+    ));
+    for (operand, valid) in [("r2.v2", true), ("r3.v3", false)] {
+        let sql = format!("SELECT r0.v0 FROM r0 JOIN r2 ON r0.v0=r2.v2 WHERE EXISTS (SELECT 1 FROM r1 AS x JOIN r0 ON r0.v0=x.v1 WHERE {operand}=x.v1);");
+        assert_eq!(crate::bind_sql_for_dialect(&sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(), valid);
+        let verdict = verifier.verify_string_greedy(&sql).unwrap();
+        assert_eq!(verdict.is_accepted(), valid, "{sql}: {verdict:?}");
+    }
+}
+
+#[test]
+fn wide_post_from_requires_the_disclosed_table_even_when_its_fields_are_unknown() {
+    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
+    let schemas: Vec<_> = (0..7).map(|i| TableSchema::new(format!("r{i}"), vec![])).collect();
+    for tier in [ReadGrammarTier::StrictContextFree, ReadGrammarTier::AnalyticalWithCteAndAliases] {
+        let verifier = build_sql_verifier(specialize_portable_lark_for_schemas_with_tier(
+            &schemas, "start: select_stmt \";\"", Mode::Read, SqlDialectKind::Sqlite, &[], None, tier,
+        ));
+        for (operand, valid) in [("r0.unknown", true), ("r2.unknown", false)] {
+            let sql = format!("SELECT * FROM r0 JOIN r1 ON {operand}=r1.unknown;");
+            let verdict = verifier.verify_string_greedy(&sql).unwrap();
+            assert_eq!(verdict.is_accepted(), valid, "{tier:?} {sql}: {verdict:?}");
+            if tier == ReadGrammarTier::AnalyticalWithCteAndAliases {
+                let cte = format!("WITH rows(v) AS (SELECT r0.unknown FROM r0 JOIN r1 ON {operand}=r1.unknown) SELECT v FROM rows;");
+                let verdict = verifier.verify_string_greedy(&cte).unwrap();
+                assert_eq!(verdict.is_accepted(), valid, "{tier:?} {cte}: {verdict:?}");
+            }
+        }
+    }
+}
