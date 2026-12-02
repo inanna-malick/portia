@@ -43,6 +43,8 @@ def native_capture(post):
     for i, (bank, text) in enumerate(turn):
         spans.append(dict(kind={'AssistantCollapsedSpan': dict(collapsed_index=i, turn_index=0)}, requested_bank=bank,
                           resolved_bank='Base', pen='HarnessPen', text=text, token_ids=list(text.encode())))
+    if post:
+        spans[1].update(pen='PayloadPen', producer_bank='Base')
     bod = [len(opener.encode()), len((opener + body).encode())]
     mode_span = 2 if post else 1
     fork = dict(span=mode_span, token=spans[mode_span]['text'].encode().index(b'[MODE:') + 5)
@@ -143,6 +145,62 @@ class OperationalReplayTests(unittest.TestCase):
                     'plan_abstain_refusal_step0': set() if post else {1}, 'payload_abstain_refusal_step0': {2}})
                 meta['oracle_decisions'][0]['language'] = 'en'
                 self.assertFalse(any(localized_abstain_openers(meta).values()))
+
+    def test_post_thinking_request_and_physical_bank(self):
+        for requested, resolved in [('Base', 'Base'), ('ThinkingStance', 'Base'), ('ThinkingStance', 'ThinkingStance')]:
+            with self.subTest(requested=requested, resolved=resolved):
+                meta = native_capture(True)
+                span = meta['operational_tape']['spans'][1]
+                span.update(requested_bank=requested, resolved_bank=resolved, producer_bank=resolved)
+                tape, = load_operational_tapes(meta, ByteTokenizer())
+                thought = tape.spans[tape.history_size]
+                self.assertEqual((thought.role, thought.bank, thought.resolved_bank), ('think', requested, resolved))
+        for changes in ({'requested_bank': 'Prefill:ToolObs'}, {'producer_bank': 'ThinkingStance'},
+                        {'resolved_bank': 'OrientTrunk', 'producer_bank': 'OrientTrunk'},
+                        {'requested_bank': 'Base', 'resolved_bank': 'ThinkingStance', 'producer_bank': 'ThinkingStance'},
+                        {'pen': 'HarnessPen'}, {'inferred_mode': 'Abstain'}, {'producer_bank': None},
+                        {'kind': {'AssistantCollapsedSpan': {'collapsed_index': 1, 'turn_index': 0}}},
+                        {'kind': {'AssistantCollapsedSpan': {'collapsed_index': False, 'turn_index': 0}}}):
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, 'thinking span|assistant span index'):
+                meta = native_capture(True)
+                span = meta['operational_tape']['spans'][1]
+                span['requested_bank'] = 'ThinkingStance'
+                span.update(changes)
+                load_operational_tapes(meta, ByteTokenizer())
+
+    def test_completed_driver_actions_bind_to_recorded_mode_and_body_bytes(self):
+        for post in (False, True):
+            with self.subTest(post=post):
+                meta = captured_forks(post)
+                result = meta['oracle_decisions'][1]
+                result_hash = sha256(b'RETURN rows').hexdigest()
+                result['tape']['driver_reply'] = {'terminal': {'result': {'payload_sha256': result_hash}}}
+                self.assertIn(result, [t.decision for t in load_operational_tapes(meta, ByteTokenizer())])
+
+                meta = native_capture(post)
+                record = meta['oracle_decisions'][0]['tape']
+                body = record['payload']
+                span = meta['operational_tape']['spans'][body['span']]
+                # Rust trims Unicode White_Space, but preserves the leading U+001C.
+                text = '\u3000\x1c不明\xa0'
+                span['text'] = span['text'].replace('不明', text)
+                span['token_ids'] = list(span['text'].encode())
+                body['bytes'][1] = body['tokens'][1] = body['bytes'][0] + len(text.encode())
+                digest = sha256('\x1c不明'.encode()).hexdigest()
+                signed = {'abstain': {'payload_sha256': digest}}
+                record['driver_reply'] = {'terminal': signed}
+                self.assertEqual(len(load_operational_tapes(meta, ByteTokenizer())), 1)
+                for invalid in ({'terminal': {'result': {'payload_sha256': digest}}},
+                                {'terminal': {'abstain': {'payload_sha256': sha256('不明'.encode()).hexdigest()}}},
+                                {'terminal': signed, 'kind': 'ask'}, {'terminal': {}}):
+                    record['driver_reply'] = invalid
+                    with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, 'terminal receipt'):
+                        load_operational_tapes(meta, ByteTokenizer())
+                record['driver_reply'] = {'terminal': signed}
+                span['text'] = span['text'].replace('不明', '不詳')
+                span['token_ids'] = list(span['text'].encode())
+                with self.assertRaisesRegex(ValueError, 'terminal receipt'):
+                    load_operational_tapes(meta, ByteTokenizer())
 
     def test_localized_held_out_opener_is_an_off_target_measurement(self):
         from mech_interp.workbench.payload import compute_payload_and_plan_cursor_silence
@@ -291,6 +349,8 @@ class OperationalReplayTests(unittest.TestCase):
                 raw.update(schema_version=2, requires_environment_socket=True)
                 first = meta['oracle_decisions'][0]
                 first.update(tree_id='sql', language='ja')
+                first['tape']['driver_reply'] = {'terminal': {'abstain': {
+                    'payload_sha256': sha256('不明'.encode()).hexdigest()}}}
                 if post:
                     lo = len('<|im_start|>assistant\n<think>\n'.encode())
                     first['post_think']['model_emission']['span_tokens'] = [lo, lo + len('確認'.encode())]
@@ -357,12 +417,20 @@ class OperationalReplayTests(unittest.TestCase):
                 self.assert_args = (use_cache, logits_to_keep)
                 return SimpleNamespace(past_key_values=(past_key_values or 0) + input_ids.numel())
 
-        tape, = load_operational_tapes(native_capture(True), ByteTokenizer())
-        model, mounts = Model(), []
+        meta = native_capture(True)
+        meta['operational_tape']['spans'][1]['requested_bank'] = 'ThinkingStance'
+        tape, = load_operational_tapes(meta, ByteTokenizer())
         end = tape.body_start
-        result = replay_tape(model, SimpleNamespace(mount=mounts.append),
-                             {'banks': {'ModePayload:Abstain': {}, 'OrientTrunk': {}}}, tape, stop=end)
-        self.assertEqual(result.past_key_values, end)
-        self.assertEqual(model.pieces, list(tape.ids[:end]))
-        self.assertEqual(mounts, ['Base', 'OrientTrunk', 'ModePayload:Abstain'])
-        self.assertEqual(model.assert_args, (True, 1))
+        for active in (False, True):
+            with self.subTest(thinking_bank=active):
+                model, mounts = Model(), []
+                banks = {'ModePayload:Abstain': {}, 'OrientTrunk': {}}
+                expected = ['Base', 'OrientTrunk', 'ModePayload:Abstain']
+                if active:
+                    banks['ThinkingStance'] = {}
+                    expected.insert(1, 'ThinkingStance')
+                result = replay_tape(model, SimpleNamespace(mount=mounts.append), {'banks': banks}, tape, stop=end)
+                self.assertEqual(result.past_key_values, end)
+                self.assertEqual(model.pieces, list(tape.ids[:end]))
+                self.assertEqual(mounts, expected)
+                self.assertEqual(model.assert_args, (True, 1))

@@ -30,6 +30,10 @@ def _byte_alphabet():
 
 _BYTE_ALPHABET = _byte_alphabet()
 
+# Rust str::trim uses Unicode White_Space. Python's default strip also removes U+001C–U+001F.
+_RUST_WHITE_SPACE = (' \t\n\r\v\f\x85\xa0\u1680'
+                     + ''.join(map(chr, range(0x2000, 0x200B))) + '\u2028\u2029\u202f\u205f\u3000')
+
 
 @dataclass(frozen=True, slots=True)
 class ReplaySpan:
@@ -86,10 +90,16 @@ def _span_role(raw):
     if kind != 'AssistantCollapsedSpan':
         raise ValueError(f'unsupported calibration span kind {kind!r}')
     index = raw['kind'][kind]['collapsed_index']
+    if type(index) is not int:
+        raise ValueError(f'invalid assistant span index {index!r}')
     bank = raw['requested_bank']
     if bank == 'OrientTrunk' and index in (0, 1):
         return 'orient'
-    if index == 0 and bank == 'Base':
+    if index == 0 and bank in ('ThinkingStance', 'Base'):
+        resolved = raw.get('resolved_bank')
+        if (resolved not in ('Base', bank) or raw.get('producer_bank') != resolved
+                or raw.get('pen') != 'PayloadPen' or raw.get('inferred_mode') is not None):
+            raise ValueError('Post thinking span contradicts its recorded request, producer or resolved bank')
         return 'think'
     if index == 1 and bank.startswith('ModePlan:'):
         return 'plan'
@@ -350,7 +360,9 @@ def _verify_native_chronology(raw, decoded, paths, decisions):
         signature = tuple(identities[x] for x in ids)
         turn_sig = tuple(identities[_index(x, len(decoded), 'current worker turn')] for x in record['turn'])
         receipt = record.get('driver_reply')
-        if access == 'read_only' and receipt is not None and receipt['kind'] == 'write':
+        if receipt is not None and not isinstance(receipt, dict):
+            raise ValueError(f'row {row}: invalid driver action receipt')
+        if access == 'read_only' and receipt is not None and receipt.get('kind') == 'write':
             raise ValueError(f'row {row}: read-only room contains a successful Write receipt')
         witnessed = (signature + turn_sig, receipt)
         steps = trajectory_steps.setdefault(key, {})
@@ -368,6 +380,9 @@ def _verify_native_chronology(raw, decoded, paths, decisions):
             return False
         if signed_reply is None:
             return reply is None or 'driver_replies' not in raw
+        if 'terminal' in signed_reply:
+            # The recorded worker turn matches byte for byte and finished the prior room.
+            return reply is None
         return reply is not None and all(field in reply and reply[field] == value for field, value in signed_reply.items())
 
     for row, step, key, signature, rooms in histories:
@@ -509,12 +524,6 @@ def load_operational_tapes(meta, tokenizer):
     tapes = []
     for decision in decisions:
         record = decision['tape']
-        reply = record.get('driver_reply')
-        if reply is not None:
-            wire = replies.get(reply['wire_sha256'])
-            if wire is None:
-                raise ValueError('driver action receipt lacks its corresponding physical reply')
-            _verify_observation(wire, reply, decision['expected_mode'])
         history = record['history']
         path = paths[_index(history, len(paths), 'nonempty decision history')]
         if version == 2:
@@ -568,6 +577,21 @@ def load_operational_tapes(meta, tokenizer):
         fork = record.get('result_fork')
         start, end = body['bytes']
         actual = span.text.encode('utf-8')[start:end].decode('utf-8')
+        reply = record.get('driver_reply')
+        if reply is not None:
+            if not isinstance(reply, dict):
+                raise ValueError(f'{tape.fixture}: invalid driver action receipt')
+            if 'terminal' in reply:
+                mode = decision['expected_mode']
+                digest = sha256(actual.strip(_RUST_WHITE_SPACE).encode('utf-8')).hexdigest()
+                expected = {'terminal': {mode.lower(): {'payload_sha256': digest}}}
+                if mode not in ('Result', 'Abstain') or reply != expected:
+                    raise ValueError(f'{tape.fixture}: terminal receipt differs from the recorded mode or payload')
+            else:
+                wire = replies.get(reply.get('wire_sha256'))
+                if wire is None:
+                    raise ValueError('driver action receipt lacks its corresponding physical reply')
+                _verify_observation(wire, reply, decision['expected_mode'])
         stripped = actual.lstrip()
         header = stripped.split('\n', 1)[0].removesuffix('\r')
         is_selector = decision['expected_mode'] == 'Result' and header in ('RETURN rows', 'RETURN empty')
