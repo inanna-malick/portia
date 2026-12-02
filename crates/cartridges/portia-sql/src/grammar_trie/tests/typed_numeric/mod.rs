@@ -983,3 +983,151 @@ fn result_span_grammar_preserves_qwen35_bpe_fork_tokens_64331_and_8631_at_pos2()
 }
 
 mod select_scoping;
+
+#[test]
+fn bounded_subquery_predicates_preserve_types_scope_and_remaining_calls() {
+    let schemas = vec![
+        TableSchema::new(
+            "t",
+            vec![
+                col_pk("record_id", "INTEGER"),
+                col_nn("balance_credits", "INTEGER"),
+                col_nn("entity_slug", "TEXT"),
+                col_nn("enabled", "BOOLEAN"),
+            ],
+        ),
+        TableSchema::new("notes", vec![col_pk("note_id", "INTEGER")]),
+    ];
+    for dialect in [
+        SqlDialectKind::Sqlite,
+        SqlDialectKind::Postgres,
+        SqlDialectKind::MySql,
+    ] {
+        let cast_type = if dialect == SqlDialectKind::MySql {
+            "SIGNED"
+        } else {
+            "INTEGER"
+        };
+        let verifier = build_sql_verifier(compile_portable_lark_grammar_for_schemas_for_dialect(
+            &schemas,
+            Mode::Read,
+            dialect,
+        ));
+        for (source, predicate, no_calls, one_call) in [
+            ("FROM t WHERE", "t.balance_credits = 7", true, true),
+            (
+                "FROM t WHERE",
+                "t.balance_credits = 'invalid'",
+                false,
+                false,
+            ),
+            (
+                "FROM t WHERE",
+                "'invalid' = t.balance_credits",
+                false,
+                false,
+            ),
+            ("FROM t WHERE", "t.entity_slug = 'active'", true, true),
+            (
+                "FROM t WHERE",
+                "t.balance_credits BETWEEN 1 AND 7",
+                true,
+                true,
+            ),
+            (
+                "FROM t WHERE",
+                "t.balance_credits LIKE 'invalid'",
+                false,
+                false,
+            ),
+            (
+                "FROM t WHERE",
+                "t.balance_credits IN (1, 'invalid')",
+                false,
+                false,
+            ),
+            (
+                "FROM t WHERE",
+                "t.record_id = 1 AND t.balance_credits = 'invalid'",
+                false,
+                false,
+            ),
+            (
+                "FROM notes WHERE",
+                "notes.note_id = t.record_id",
+                true,
+                true,
+            ),
+            (
+                "FROM notes WHERE",
+                "notes.note_id = missing.record_id",
+                false,
+                false,
+            ),
+            ("FROM t WHERE", "ABS(t.balance_credits) = 7", false, true),
+            (
+                "FROM t WHERE",
+                "ABS(ABS(t.balance_credits)) = 7",
+                false,
+                false,
+            ),
+            (
+                "FROM t JOIN notes ON",
+                "t.record_id = notes.note_id",
+                true,
+                true,
+            ),
+            (
+                "FROM t JOIN notes ON",
+                "t.balance_credits = 'invalid'",
+                false,
+                false,
+            ),
+            (
+                "FROM t JOIN notes ON",
+                "ABS(t.record_id) = notes.note_id",
+                false,
+                true,
+            ),
+            (
+                "FROM t JOIN notes ON",
+                "ABS(ABS(t.record_id)) = notes.note_id",
+                false,
+                false,
+            ),
+            ("FROM t WHERE", "t.enabled = TRUE", true, true),
+            ("FROM t JOIN notes ON", "t.enabled = TRUE", true, true),
+        ] {
+            for (casts, accepted) in [(2, no_calls), (1, one_call)] {
+                let mut body = format!("EXISTS(SELECT 1 {source} {predicate})");
+                for _ in 0..casts {
+                    body = format!("CAST({body} AS {cast_type})");
+                }
+                let sql = format!("SELECT {body} FROM t;");
+                let verdict = verifier.verify_string_greedy(&sql).unwrap();
+                assert_eq!(
+                    verdict.is_accepted(),
+                    accepted,
+                    "{dialect:?}: {sql} -> {verdict:?}"
+                );
+            }
+        }
+        if dialect == SqlDialectKind::Postgres {
+            for (source, predicate) in [
+                ("FROM t WHERE", "t.enabled < TRUE"),
+                ("FROM t JOIN notes ON", "t.enabled = 1"),
+            ] {
+                for body in [
+                    format!("CAST(EXISTS(SELECT 1 {source} {predicate}) AS INTEGER)"),
+                    format!(
+                        "CAST(CAST(EXISTS(SELECT 1 {source} {predicate}) AS INTEGER) AS INTEGER)"
+                    ),
+                ] {
+                    let sql = format!("SELECT {body} FROM t;");
+                    let verdict = verifier.verify_string_greedy(&sql).unwrap();
+                    assert!(!verdict.is_accepted(), "{sql} -> {verdict:?}");
+                }
+            }
+        }
+    }
+}
