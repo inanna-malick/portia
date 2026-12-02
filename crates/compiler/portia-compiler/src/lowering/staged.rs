@@ -37,7 +37,6 @@ pub use replay::{
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 pub use traversal::{StageDriver, StageObservation, StageResident, StageTraversal};
-pub(crate) use verify::project_frozen_batches;
 pub use verify::{project_stage_manifest, verify_stage_interference, CapturedStageInputs};
 
 pub(crate) type PrebuiltBusMap = BTreeMap<

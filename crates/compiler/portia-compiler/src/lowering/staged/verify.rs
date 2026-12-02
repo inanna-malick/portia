@@ -199,7 +199,7 @@ pub(super) fn project_registered_groups<'a>(
 /// Reconstruct an online fit from its frozen batches. A batch commits to the source
 /// order of its own rows. The full, unmodified projection proves that every physical
 /// edit in the new candidate is accounted for before any vectors are reordered.
-pub(crate) fn project_frozen_batches(
+pub(super) fn project_frozen_batches(
     candidate: &WireCartridgeManifestJson,
     allocation: &RegisterAllocationPlan,
     batches: &[super::FrozenFitBatch],
