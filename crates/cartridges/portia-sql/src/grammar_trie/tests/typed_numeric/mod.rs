@@ -1164,6 +1164,16 @@ fn wide_using_paths_only_expose_qualifiers_already_consumed() {
             let verdict = verifier.verify_str_with_item_ceiling(sql, limits.step_max_items).unwrap();
             assert!(verdict.is_accepted(), "{tier:?} {sql}: {verdict:?}");
         }
+        // Joining the second owner with ON keeps both zone_id columns.
+        // Only a second USING(zone_id) may introduce that group's bare term.
+        for sql in [
+            "SELECT acct_id FROM accounts JOIN links USING (acct_id) JOIN zones ON links.zone_id=zones.zone_id WHERE zone_id = 1;",
+            "SELECT weight FROM parcels WHERE EXISTS (SELECT 1 FROM accounts JOIN links USING (acct_id) JOIN zones ON links.zone_id=zones.zone_id WHERE zone_id = 1);",
+        ] {
+            assert!(crate::bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)).is_err());
+            let verdict = verifier.verify_str_with_item_ceiling(sql, limits.step_max_items).unwrap();
+            assert!(!verdict.is_accepted(), "{tier:?} {sql}: {verdict:?}");
+        }
         for prefix in [
             "SELECT acct_id FROM accounts JOIN links USING (acct_id) WHERE \"ROUTES\".",
             "SELECT acct_id FROM parcels JOIN accounts ON links.",
