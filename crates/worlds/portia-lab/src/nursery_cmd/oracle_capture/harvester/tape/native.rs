@@ -286,6 +286,8 @@ impl OperationalTape {
 
         let included = e.token_ids.last() == Some(&token.get());
         let atomic = included || reason.token_id() == Some(token.get());
+        ensure!(!e.text.ends_with("</think>") || turn.lexical_close_start.is_some(),
+            "lexical Post close has no verified token boundary");
         let closed = atomic || turn.lexical_close_start.is_some();
         if !closed {
             if !reason.is_censored() || hi == lo { return Ok(()) }
@@ -532,9 +534,10 @@ mod tests {
             ("", forced(0), GenerationStopReason::LengthCapCensored, true),
             ("abc", Close::ModelGenerated, GenerationStopReason::StopToken {token_id:id}, true),
             ("abc</think>", Close::ModelGenerated, GenerationStopReason::LengthCapCensored, false),
+            ("abc</think>", Close::ModelGenerated, GenerationStopReason::StopDelimiter, false),
             ("", Close::TeacherForced, GenerationStopReason::LengthCapCensored, true),
         ] {
-            // The fourth case spells the closer with ordinary byte tokens at the exact cap.
+            // Lexical closers use ordinary byte tokens, including when they end at the exact cap.
             let sampled: Vec<u32> = body.bytes().map(u32::from).collect();
             let mut ids = opening.clone();
             ids.extend_from_slice(&sampled);
@@ -573,6 +576,11 @@ mod tests {
                     let forged = CalibrationThinkingTrace { close: Some(invalid), ..trace.clone() };
                     assert!(tape.thinking_close_cursors(&turn, &forged, token, &mut Default::default()).is_err());
                 }
+                let mut premature = trace.clone();
+                premature.close = Some(Close::ModelGenerated);
+                premature.model_emission.as_mut().unwrap().stop_reason = Some(GenerationStopReason::StopDelimiter);
+                tape.spans[1].thinking_budget_forced = false;
+                assert!(tape.thinking_close_cursors(&turn, &premature, token, &mut Default::default()).is_err());
             }
         }
         Ok(())

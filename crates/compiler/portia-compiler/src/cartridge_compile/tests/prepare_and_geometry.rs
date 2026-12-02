@@ -299,13 +299,13 @@ fn guard_only_write_competitors_respect_rapid_selection_and_sealed_custody() -> 
 
     let thought = CartridgeBank::ThinkingStance;
     let write = CartridgeBank::ModePayload(Mode::Write);
-    let receiver = |name: &str, bank| {
-        Locus::new().rotates_to(1.into(), vec![], ChordalAngleRad::new(0.1))
+    let receiver = |name: &str, bank, layer: usize| {
+        Locus::new().rotates_to(layer.into(), vec![], ChordalAngleRad::new(0.1))
             .named(name).mounted_on(HostSpan::dynamic_bank(bank))
     };
-    let circuit = receiver("thinking", thought)
-        .then(receiver("write_opener", write))
-        .then(receiver("thinking_resume", thought));
+    let circuit = receiver("thinking", thought, 0)
+        .then(receiver("write_opener", write, 1))
+        .then(receiver("thinking_resume", thought, 2));
     let allocation = allocate_neural_registers(&circuit, 8)?;
     let write_group = allocation.allocated_wires.iter()
         .find(|wire| wire.label == "write_opener").unwrap().coalesce_group_id;

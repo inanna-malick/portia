@@ -679,7 +679,11 @@ fn step_post_think_body<W: WorkerTransport + ?Sized>(
                             emitted.text.push_str(&sampled.token_piece);
                         }
                         if let Some(body) = body {
-                            emitted.stop_reason = Some(portia_core::relay::GenerationStopReason::StopToken { token_id: sampled.token_id });
+                            emitted.stop_reason = Some(if sampled.token_id == thinking_tokens.think_close {
+                                portia_core::GenerationStopReason::StopToken { token_id: sampled.token_id }
+                            } else {
+                                portia_core::GenerationStopReason::StopDelimiter
+                            });
                             return Ok((body.to_owned(), CalibrationThinkingClose::ModelGenerated));
                         }
                     }

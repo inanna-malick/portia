@@ -194,13 +194,16 @@ impl QwenThinkingTokens {
         let result = match stop {
             crate::GenerationStopReason::StopToken { token_id } if !self.stop_ids().contains(&token_id) =>
                 Err(CoreProtocolError::BoundaryViolation(format!("unexpected raw thinking stop token {token_id}"))),
-            crate::GenerationStopReason::StopDelimiter =>
-                Err(CoreProtocolError::BoundaryViolation("raw thinking requested no text delimiter".into())),
             _ if !text.is_empty() && ids.is_empty() =>
                 Err(CoreProtocolError::BoundaryViolation("raw thinking text without emitted IDs".into())),
             _ => self.checked_emitted_body(text, ids),
         };
         let result = result.and_then(|body| {
+            if stop == crate::GenerationStopReason::StopDelimiter && body.is_none() {
+                return Err(CoreProtocolError::BoundaryViolation(
+                    "raw thinking delimiter stop without a complete emitted </think>".into(),
+                ));
+            }
             if body.is_some() && stop.token_id().is_some() {
                 return Err(CoreProtocolError::BoundaryViolation(
                     "raw thinking returned both an emitted close and a separate stop token".into(),
@@ -375,6 +378,29 @@ mod tests {
             tokens.checked_raw_body("hi", &[12], crate::GenerationStopReason::StopToken { token_id: tokens.think_close }).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn raw_delimiter_stop_requires_a_single_complete_emitted_thinking_close() {
+        use crate::GenerationStopReason::StopDelimiter;
+
+        let tokens = QwenThinkingTokens::QWEN35;
+        assert_eq!(
+            tokens.checked_raw_body("答</think>", &[12, 13, 14], StopDelimiter).unwrap(),
+            Some("答"),
+        );
+        assert_eq!(tokens.checked_raw_body("</think>", &[13, 14], StopDelimiter).unwrap(), Some(""));
+        for (text, ids) in [
+            ("", &[][..]),
+            ("</think>", &[]),
+            ("</thin", &[13]),
+            ("</think>next", &[13, 14]),
+            ("</think></think>", &[13, 14]),
+            ("</think>", &[tokens.think_close]),
+            ("</think>", &[tokens.im_end]),
+        ] {
+            assert!(tokens.checked_raw_body(text, ids, StopDelimiter).is_err());
+        }
     }
 
     #[test]

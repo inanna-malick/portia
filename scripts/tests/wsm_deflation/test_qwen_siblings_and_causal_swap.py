@@ -10,8 +10,8 @@ import unittest
 from unittest.mock import patch
 
 from safetensors.torch import load_file
-from tokenizers import Tokenizer
-from tokenizers.models import WordLevel
+from tokenizers import Tokenizer, decoders
+from tokenizers.models import BPE, WordLevel
 import torch
 from transformers import PreTrainedTokenizerFast, Qwen3Config, Qwen3ForCausalLM, Qwen3_5ForCausalLM, Qwen3_5TextConfig
 
@@ -91,6 +91,44 @@ def _build_engine(model: torch.nn.Module, family: str, widen: int = 2) -> LiveQw
 
 
 class TestQwenSiblingsRawTokensBf16AndCausalSwap(unittest.TestCase):
+    def test_raw_thinking_stops_at_lexical_close_before_another_token_enters_kv(self) -> None:
+        cfg = Qwen3Config(vocab_size=32, hidden_size=16, intermediate_size=16, head_dim=8,
+                          num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=1)
+        model = Qwen3ForCausalLM(cfg).eval()
+        eng = _build_engine(model, "Qwen/Qwen3-0.6B", widen=0)
+        tokens = [f"t{i}" for i in range(20)]
+        # Byte-level BPE splits "é" across two tokens; the second also starts the close.
+        tokens[7:13] = ["Ã", "©</", "think", ">", "after", "body"]
+        backend = Tokenizer(BPE(vocab={token: i for i, token in enumerate(tokens)}, merges=[]))
+        backend.decoder = decoders.ByteLevel()
+        backend.add_special_tokens(["</think>"])
+        eng.tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend)
+        close = eng.tokenizer.convert_tokens_to_ids("</think>")
+
+        def check(phase, script, expected_ids, text, reason, stop_ids=None):
+            proposals = iter(script)
+            def scripted_head(_module, _args, output):
+                logits = torch.full_like(output, -torch.inf)
+                logits[..., next(proposals, 11)] = 10.
+                return logits
+
+            with model.lm_head.register_forward_hook(scripted_head):
+                reply = handle_worker_request(eng, dict(op="generate_raw_tokens", phase=phase,
+                    prompt_token_ids=[2], max_new_tokens=len(script),
+                    stop_token_ids=[close] if stop_ids is None else stop_ids))
+            self.assertEqual(reply["stop_reason"], reason)
+            self.assertEqual(reply["text"], text)
+            self.assertEqual(reply["emitted_token_ids"], expected_ids)
+            self.assertEqual(eng._current_slot().session_token_ids, [2, *expected_ids])
+            self.assertEqual(reply["seq_len_after"], 1 + len(expected_ids))
+
+        lexical = [7, 8, 9, 10]
+        check("ThinkingBody", [*lexical, 11], lexical, "é</think>", {"kind": "stop_delimiter"})
+        check(None, [*lexical, 11], [*lexical, 11], "é</think>after", {"kind": "length_cap_censored"})
+        check("ThinkingBody", [12, close, 11], [12], "body", {"kind": "stop_token", "token_id": close})
+        check("ThinkingBody", [12, close, 11], [12, close, 11], "body</think>after",
+              {"kind": "length_cap_censored"}, stop_ids=[])
+
     def test_post_thinking_cut_preserves_incomplete_utf8_token_in_raw_and_stepped_kv(self) -> None:
         cfg = Qwen3Config(vocab_size=32, hidden_size=16, intermediate_size=16, head_dim=8,
                           num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=1)

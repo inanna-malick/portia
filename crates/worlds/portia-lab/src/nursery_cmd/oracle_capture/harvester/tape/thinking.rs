@@ -75,11 +75,15 @@ pub(super) fn verify_close_provenance(
                 "budget close witness differs from the cap, delimiter, or physical cursor");
         }
     } else {
-        // Single-token fallback may record the last lexical piece as its stop.
-        let lexical_stop = reason.is_censored() || reason.token_id().is_some_and(|id| emission.token_ids.last() == Some(&id));
-        ensure!(lexical_close && lexical_stop && suffix.is_empty() && framed_body == emission.text
+        let lexical_stop = match reason {
+            portia_core::GenerationStopReason::StopDelimiter | portia_core::GenerationStopReason::LengthCapCensored => true,
+            // Single-token fallback records the last lexical piece as its stop.
+            portia_core::GenerationStopReason::StopToken { token_id } => emission.token_ids.last() == Some(&token_id),
+        };
+        let native_in_body = native_close.is_some_and(|id| emission.token_ids.contains(&id));
+        ensure!(!native_in_body && (lexical_close && lexical_stop && suffix.is_empty() && framed_body == emission.text
             || native_close.is_some_and(|id| separate_close && !lexical_close && reason.token_id() == Some(id)
-                && suffix == [id] && !emission.token_ids.contains(&id)),
+                && suffix == [id])),
             "model close lacks an emitted delimiter or an acknowledged stop token");
     }
     Ok(())

@@ -965,17 +965,30 @@ fn empty_eos_capture_preserves_rejected_terminal_before_routing() {
 
 #[test]
 fn literal_close_requires_exact_end_of_raw_batch_for_both_drivers() {
-    for (ids, suffix, budget, stop) in [
-        (vec![151_668, 101], "", 16, None),
-        (vec![151_668, 101], "", 16, Some(TOKEN_IM_END)), (vec![151_668, 101], "\n", 16, Some(TOKEN_IM_END)), (vec![151_668, 101], "\n[MODE:", 16, Some(TOKEN_IM_END)),
-        (vec![151_668, 101], "x", 16, Some(TOKEN_IM_END)), (vec![151_668, 101], "</think>", 16, Some(TOKEN_IM_END)), (vec![portia_core::bpe::TOKEN_IM_START, 101], "", 16, Some(TOKEN_IM_END)),
-        (vec![151_668, 101], "", 16, Some(301)), (vec![], "", 16, Some(TOKEN_IM_END)), (vec![151_668, 101], "", 2, Some(TOKEN_IM_END)),
+    use GenerationStopReason::{LengthCapCensored, StopDelimiter, StopToken};
+    const BODY: &str = "خبار</think>";
+    const IDS: &[u32] = &[151_668, 101];
+    let native_end = StopToken { token_id: TOKEN_IM_END };
+    for (ids, text, budget, stop, valid) in [
+        (IDS, BODY, 16, StopDelimiter, true),
+        (IDS, BODY, 16, LengthCapCensored, true),
+        (IDS, "خبار", 16, StopDelimiter, false),
+        (IDS, "خبار</think>\n", 16, StopDelimiter, false),
+        (IDS, "خبار</think>\n[MODE:", 16, StopDelimiter, false),
+        (IDS, "خبار</think>x", 16, StopDelimiter, false),
+        (IDS, "خبار</think></think>", 16, StopDelimiter, false),
+        (&[], BODY, 16, StopDelimiter, false),
+        (&[151_668, TOKEN_THINK_CLOSE], BODY, 16, StopDelimiter, false),
+        (&[portia_core::bpe::TOKEN_IM_START, 101], BODY, 16, StopDelimiter, false),
+        (IDS, BODY, 16, native_end, false),
+        (IDS, BODY, 16, StopToken { token_id: TOKEN_THINK_CLOSE }, false),
+        (IDS, BODY, 16, StopToken { token_id: 301 }, false),
+        (IDS, BODY, 2, native_end, false),
     ] {
-        let valid = ids == [151_668, 101] && suffix.is_empty() && budget >= 3 && stop.is_none();
         let reply = GenerateRawTokensReply {
-            emitted_token_ids: ids,
-            text: format!("خبار</think>{suffix}"),
-            stop_reason: stop.map_or(GenerationStopReason::LengthCapCensored, |token_id| GenerationStopReason::StopToken { token_id }),
+            emitted_token_ids: ids.to_vec(),
+            text: text.to_owned(),
+            stop_reason: stop,
             seq_len_after: 10,
             final_mux_state: None,
             tensor_vm_any_active: None,
@@ -1014,16 +1027,27 @@ fn literal_close_requires_exact_end_of_raw_batch_for_both_drivers() {
             assert_eq!(capture.generated_plan_line, "خبار");
             let trace = capture.post_think.unwrap();
             assert_eq!(trace.close, Some(CalibrationThinkingClose::ModelGenerated));
-            assert!(trace.model_emission.unwrap().text.ends_with("</think>"));
+            let emission = trace.model_emission.unwrap();
+            assert_eq!(emission.stop_reason, Some(stop));
+            assert_eq!(emission.text, BODY);
+            assert_eq!(emission.token_ids, IDS);
+            assert_eq!(emission.span_tokens, Some([2, 4]));
+            assert_eq!(trace.text, format!("{POST_THINK_TURN_OPEN_PREFILL}{BODY}"));
+            assert_eq!(trace.token_ids, [100, TOKEN_NEWLINE, 151_668, 101]);
+            assert_eq!(capture.spans[0].text, trace.text);
+            assert_eq!(capture.spans[0].token_ids, trace.token_ids);
             assert!(!capture.spans[0].thinking_budget_forced);
             let (turn, _) = live.unwrap();
             assert_eq!(turn.plan, "خبار");
             let replay = emit_replay_spans_for_completed_turn(0, &turn, &worker.policy).unwrap();
+            assert_eq!(replay[0].text, trace.text);
+            assert_eq!(replay[0].token_ids, trace.token_ids);
+            assert_eq!(turn.full_wire_text, capture.spans.iter().map(|span| span.text.as_str()).collect::<String>());
             let mut target = common::ScriptedWorker::new(worker.policy.clone());
             portia_runtime::replay_wire_spans_into_worker(&mut target, &replay, KvPrefillDisposition::ResetSessionKv).unwrap();
             assert!(matches!(&target.ops[0], common::RecordedOp::ReplayBatches { bank: CartridgeBank::ThinkingStance, batches, .. }
                 if batches == &[vec![100, TOKEN_NEWLINE, 151_668, 101]]));
-            assert!(worker.consumes.iter().all(|entry| entry.2 != TOKEN_IM_END));
+            assert!(worker.consumes.iter().all(|entry| entry.2 != TOKEN_IM_END && entry.2 != TOKEN_THINK_CLOSE));
         } else {
             for err in [result.unwrap_err(), live.unwrap_err()] {
                 assert!(err.to_string().contains("restore the pre-turn prefix or reset KV"));
@@ -1040,6 +1064,48 @@ fn literal_close_requires_exact_end_of_raw_batch_for_both_drivers() {
                 .any(|entry| entry.2 == POST_THINK_MODE_OPEN_FRAMING));
         }
     }
+}
+
+#[test]
+fn stepped_and_batched_ordinary_bpe_closers_record_the_same_stop_delimiter() {
+    let ids = [151_668, 301, 101];
+    let mut captures = Vec::new();
+    for raw in [
+        RawMode::Unsupported,
+        RawMode::Reply(GenerateRawTokensReply {
+            emitted_token_ids: ids.to_vec(),
+            text: "خبار</think>".into(),
+            stop_reason: GenerationStopReason::StopDelimiter,
+            seq_len_after: 10,
+            final_mux_state: None,
+            tensor_vm_any_active: None,
+        }),
+    ] {
+        let stepped = matches!(raw, RawMode::Unsupported);
+        let mut worker = PostThinkMockWorker::new_post_think(BankResolutionPolicy::AllRequestedMounted, raw);
+        if stepped {
+            worker.sampled_queue.extend(ids.into_iter().zip(["خبار", "</th", "ink>"])
+                .map(|(id, piece)| (RelayPhase::ThinkingBody, id, piece.to_owned())));
+        }
+        let capture = drive_teacher_forced_or_on_policy_capture_turn(
+            &mut worker, 0, &[CalibrationHistoryEntry::UserPrompt("Inspect.".into())],
+            common::calibration_header(Mode::Probe),
+            CalibrationPlanMode::OnPolicy { decode_policy: portia_runtime::TurnDecodePolicy::with_equal_limits(3) },
+            probe_payload(), &CaptureRequest::none(),
+        ).unwrap();
+        let trace = capture.post_think.unwrap();
+        assert_eq!(capture.generated_plan_line, "خبار");
+        assert_eq!(trace.close, Some(CalibrationThinkingClose::ModelGenerated));
+        let emission = trace.model_emission.as_ref().unwrap();
+        assert_eq!(emission.stop_reason, Some(GenerationStopReason::StopDelimiter));
+        assert_eq!(emission.text, "خبار</think>");
+        assert_eq!(emission.token_ids, ids);
+        assert_eq!(emission.span_tokens, Some([2, 5]));
+        assert_eq!(trace.token_ids, [100, TOKEN_NEWLINE, 151_668, 301, 101]);
+        assert!(!capture.spans[0].thinking_budget_forced);
+        captures.push((capture.full_turn_wire, trace));
+    }
+    assert_eq!(captures[0], captures[1]);
 }
 
 proptest! {

@@ -18,6 +18,8 @@ Keep `worker_common` independent of both model workers. Keep runtime sampling, c
 
 For Qwen workers advertising `isolated_kv_slots`, nursery jobs share one loaded checkpoint. Each job has its own KV/DeltaNet cache, parser state, UTF-8 decoder and calibration forks. The worker mounts the requested bank before the serialized model forward. A forced slot reset affects that slot. A failed physical bank rollback invalidates the process. With an explicit sampling seed, token-step draws include the effective bank and BPE prefix in their seed. Unseeded clients use the normal random generator. [Worker slot lifecycle](qwen_worker/engine/kv_slots.py) · [Rust worker leases](../crates/worlds/portia-lab/src/nursery_cmd/mod.rs)
 
+In `ThinkingBody`, the Qwen raw worker stops on the BPE that completes a spelled-out `</think>`. Its `stop_delimiter` reply includes the consumed BPEs and their decoded text. The nursery requests the native close as a separate `stop_token` for the runtime to consume. [Raw generation](qwen_worker/siblings/raw_tokens.py)
+
 Run the Rust process and its Python stdio worker together on the machine that hosts the model. Transfer [the packaged Rust binaries](package_portable_linux_bins.sh), matching Python sources and artifacts before launching a remote job. Sampling and consuming tokens use local pipes on that host.
 
 ## Harvest, fit and reopen a measured stage

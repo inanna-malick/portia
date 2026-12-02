@@ -472,7 +472,13 @@ fn finalize_oracle_capture_harvest(
     let scope = capture_scope(&harvester, setup, config, &assembled.obligations, &sibling_pairs, &support);
     let diagnostic = !scope.reasons.is_empty();
 
-    let rejected=if setup.wire_style.is_post_think(){checkpoints.cold_entry_failures(units,&setup.tokenizer.harness)?}else{Vec::new()};
+    let rejected = if setup.wire_style.is_post_think() {
+        let family = ModelFamily::parse_flexible(&setup.model_family);
+        let tokens = portia_core::bpe::QwenThinkingTokens::for_family(family.as_ref());
+        checkpoints.cold_entry_failures(units, &setup.tokenizer.harness, tokens)?
+    } else {
+        Vec::new()
+    };
     let mut fit_evidence=procedural::fit_evidence(units, &harvester, &assembled.obligations, &setup.plan, &sibling_pairs, rejected, &rollout_rows)?;
     if let Some(path)=&config.receiver_rails {
         procedural::rails::attach(path,&setup.checkpoint_dir,&setup.plan,&mut fit_evidence,output_path)?;

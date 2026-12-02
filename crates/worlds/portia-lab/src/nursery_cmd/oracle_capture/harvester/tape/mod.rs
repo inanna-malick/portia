@@ -406,14 +406,13 @@ impl OperationalTape {
             let bytes = trie.decode(&span.token_ids);
             let collapsed_thinking = span.requested_bank == portia_core::CartridgeBank::ThinkingStance
                 && matches!(span.kind, EpisodeSpanKind::AssistantCollapsedSpan {collapsed_index: 0, ..});
-            if span.thinking_budget_forced {
-                let raw_close = matches!(span.kind, EpisodeSpanKind::AssistantRelaySpan {
-                    phase: portia_core::relay::RelayPhase::ThinkingBody, .. })
-                    && span.requested_bank == portia_core::CartridgeBank::ThinkingStance
-                    && span.pen == portia_core::PenOwner::HarnessPen && span.producer_bank.is_none()
-                    && span.token_ids == close;
+            let raw_harness_thought = span.pen == portia_core::PenOwner::HarnessPen && matches!(span.kind,
+                EpisodeSpanKind::AssistantRelaySpan {phase: portia_core::relay::RelayPhase::ThinkingBody, ..});
+            if span.thinking_budget_forced || raw_harness_thought {
+                let raw_close = raw_harness_thought && span.requested_bank == portia_core::CartridgeBank::ThinkingStance
+                    && span.producer_bank.is_none() && span.token_ids == close;
                 ensure!((collapsed_thinking || raw_close) && close.len() == 1
-                    && span.token_ids.last() == close.first(), "invalid budget-close marker on span {index}");
+                    && span.thinking_budget_forced && span.token_ids.last() == close.first(), "invalid budget-close marker on span {index}");
             }
             if collapsed_thinking {
                 let atomic = close.len() == 1 && span.token_ids.last() == close.first();

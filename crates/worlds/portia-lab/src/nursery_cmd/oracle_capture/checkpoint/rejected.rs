@@ -5,19 +5,31 @@ use super::super::{
 use super::{Checkpoints, File, ProceduralHarvestWorkUnit};
 use anyhow::{ensure, Context, Result};
 use portia_compiler::cartridge_compile::gpu_fit::EvidenceFold;
+use portia_core::bpe::QwenThinkingTokens;
 use portia_runtime::{
-    CalibrationError, RejectedThinkingObservation, RuntimeError, SessionRunError,
+    CalibrationError, CalibrationThoughtEmission, RejectedThinkingObservation, RuntimeError, SessionRunError,
 };
 use serde::Serialize;
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use std::io::{ErrorKind, Write};
 
-#[derive(Serialize)]
+#[derive(Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-enum ThinkingFailure<'a> {
-    Session { reason: &'a SessionRunError },
+enum ThinkingFailure {
+    Session { reason: SessionRunError },
     WireBoundary { detail: String },
+}
+
+impl ThinkingFailure {
+    fn is_censored_open_body(&self, emission: &CalibrationThoughtEmission, tokens: QwenThinkingTokens) -> bool {
+        matches!(self, Self::Session { reason: SessionRunError::TokenBudgetExceeded {
+            tokens_generated, token_budget, phase_at_exhaustion, ..
+        }} if phase_at_exhaustion == "ThinkingBody" && *tokens_generated == *token_budget
+            && *tokens_generated == emission.token_ids.len() && *token_budget > 0)
+            && emission.stop_reason.is_some_and(|reason| reason.is_censored()
+                && matches!(tokens.checked_raw_body(&emission.text, &emission.token_ids, reason), Ok(None)))
+    }
 }
 
 #[derive(Serialize)]
@@ -32,7 +44,7 @@ struct RejectedThinkingRecord<'a> {
     fold: EvidenceFold,
     cursor: &'a RejectedThinkingSite,
     observation: &'a RejectedThinkingObservation,
-    failure: ThinkingFailure<'a>,
+    failure: ThinkingFailure,
     message: String,
 }
 
@@ -55,7 +67,7 @@ impl Checkpoints {
             .downcast_ref::<RejectedThinkingSite>()
             .context("procedural rejected thinking has no source cursor")?;
         let failure = if let Some(reason) = source.downcast_ref::<SessionRunError>() {
-            ThinkingFailure::Session { reason }
+            ThinkingFailure::Session { reason: reason.clone() }
         } else {
             let boundary = source
                 .downcast_ref::<portia_core::CoreProtocolError>()
@@ -115,6 +127,7 @@ impl Checkpoints {
 impl Checkpoints {
     pub(in crate::nursery_cmd::oracle_capture) fn cold_entry_failures(
         &self, units:&[ProceduralHarvestWorkUnit], tokenizer:&lark_bpe_proptest::TokenizerHarness,
+        tokens: QwenThinkingTokens,
     ) -> Result<Vec<(u32,Vec<portia_compiler::lowering::CaptureBankSpan>)>> {
         use portia_compiler::lowering::CaptureBankSpan;
         use portia_core::CartridgeBank;
@@ -123,7 +136,7 @@ impl Checkpoints {
         struct Stored {
             schema:String, source_sha256:String, source:Box<RawValue>,worker_sha256:String,
             unit_index:usize,unit_sha256:String,world:serde_json::Value,fold:EvidenceFold,
-            cursor:RejectedThinkingSite, observation:RejectedThinkingObservation,
+            cursor:RejectedThinkingSite, observation:RejectedThinkingObservation, failure:ThinkingFailure,
         }
         let dir=self.dir.join("rejected");
         if !dir.exists(){return Ok(Vec::new());}
@@ -146,7 +159,13 @@ impl Checkpoints {
                 "rejected thought has foreign pack/world/fold");
             let Some(prompt)=record.cursor.cold_catalog_root(&unit.tree)? else {continue};
             let obs=record.observation;
-            if !obs.emission.stop_reason.is_some_and(|r|r.is_censored()) {continue;}
+            if !record.failure.is_censored_open_body(&obs.emission, tokens) {continue;}
+            let trie = tokenizer.tok_env().tok_trie();
+            ensure!(obs.emission.token_ids.iter().all(|&id| (id as usize) < trie.vocab_size()),
+                "rejected thought contains an unknown token");
+            super::super::harvester::tape::verify_display(
+                &mut Vec::new(), &trie.decode(&obs.emission.token_ids), &obs.emission.text, false,
+            )?;
             let [lo,hi]=obs.emission.span_tokens.context("censored thought lacks measured cursor range")?;
             ensure!(obs.requested_bank==CartridgeBank::ThinkingStance && obs.resolved_bank==CartridgeBank::Base
                 && obs.thinking_token_ids.get(..lo)==Some(&opening) && hi==obs.thinking_token_ids.len()
@@ -174,5 +193,38 @@ impl Checkpoints {
             rows.push((unit.fold.world_id,spans));
         }
         Ok(rows)
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use portia_core::GenerationStopReason;
+
+    #[test]
+    fn rejected_wire_boundaries_and_worker_overruns_never_supply_cold_censor_evidence() {
+        let tokens = QwenThinkingTokens::QWEN35;
+        let budget_failure = |generated| ThinkingFailure::Session {
+            reason: SessionRunError::TokenBudgetExceeded {
+                tokens_generated: generated, token_budget: 3,
+                phase_at_exhaustion: "ThinkingBody".into(), partial_text: String::new(),
+            },
+        };
+        let mut emission = CalibrationThoughtEmission {
+            stop_reason: Some(GenerationStopReason::LengthCapCensored), span_tokens: Some([4, 7]),
+            token_ids: vec![1, 2, 3], text: "abc".into(),
+        };
+        assert!(budget_failure(3).is_censored_open_body(&emission, tokens));
+        assert!(!ThinkingFailure::WireBoundary { detail: "reserved token".into() }.is_censored_open_body(&emission, tokens));
+        assert!(!budget_failure(4).is_censored_open_body(&emission, tokens));
+        assert!(!budget_failure(2).is_censored_open_body(&emission, tokens));
+        for text in ["a</think>", "a</think>trailing", "a<|im_end|>"] {
+            emission.text = text.into();
+            assert!(!budget_failure(3).is_censored_open_body(&emission, tokens));
+        }
+        emission.text = "abc".into();
+        emission.token_ids[2] = tokens.think_close;
+        assert!(!budget_failure(3).is_censored_open_body(&emission, tokens));
     }
 }

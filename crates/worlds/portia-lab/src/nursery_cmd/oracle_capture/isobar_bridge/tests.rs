@@ -1,8 +1,8 @@
 use super::*;
 use lark_bpe_proptest::TokenizerHarness;
-use portia_core::relay::{BankResolutionPolicy, TypedTurnAction};
+use portia_core::relay::{BankResolutionPolicy, QwenTurnWireStyle, TypedTurnAction};
 use portia_core::{CartridgeBank, KvPrefillDisposition};
-use portia_runtime::{emit_replay_spans_for_episode, SessionEvent};
+use portia_runtime::{emit_replay_spans_for_episode_with_style, SessionEvent};
 use portia_sql::{session::LiveSqlSessionDriver, SqlxMultiDbBackend};
 
 const LOOKUP: &str = "SELECT qty FROM inventory WHERE id = 6;";
@@ -13,7 +13,7 @@ fn replay(
     disclose: bool,
     sql: &str,
 ) -> Vec<EpisodeWireSpan> {
-    replay_at_size(tokenizer, swap, disclose, sql, 12)
+    replay_at_size(tokenizer, swap, disclose, sql, 12, QwenTurnWireStyle::PreThinkWithPlan)
 }
 
 fn replay_at_size(
@@ -22,6 +22,7 @@ fn replay_at_size(
     disclose: bool,
     sql: &str,
     rows: u16,
+    style: QwenTurnWireStyle,
 ) -> Vec<EpisodeWireSpan> {
     let backend = SqlxMultiDbBackend::open_in_memory().unwrap();
     backend
@@ -65,12 +66,13 @@ fn replay_at_size(
         }
     })
     .collect();
-    let mut spans = emit_replay_spans_for_episode(
+    let mut spans = emit_replay_spans_for_episode_with_style(
         0,
         "How many are left on line six?",
         KvPrefillDisposition::ResetSessionKv,
         &events,
         &BankResolutionPolicy::AllRequestedMounted,
+        style,
     )
     .unwrap();
     for span in &mut spans {
@@ -175,6 +177,21 @@ fn database_replay_rejects_earlier_differences_in_words_tokens_banks_or_query() 
 }
 
 #[test]
+fn observation_fork_rejects_an_identical_prior_thought_with_a_different_close_owner() {
+    let tokenizer = TokenizerHarness::synthetic_byte_bpe(&[b"</think>".to_vec()], b"<eos>").unwrap();
+    let replay = |swap| replay_at_size(&tokenizer, swap, false, LOOKUP, 12, QwenTurnWireStyle::PostThinkDirect);
+    let left = replay(false);
+    let mut right = replay(true);
+    let target = left.len() - 1;
+    let warrants = [(Mode::Ask, None), (Mode::Write, None)];
+    assert!(verify_observation_fork(&tokenizer, &left, &right, target, warrants).is_ok());
+    let thought = right.iter().position(|s| s.requested_bank == CartridgeBank::ThinkingStance).unwrap();
+    right[thought].thinking_budget_forced = true;
+    assert!(matches!(verify_observation_fork(&tokenizer, &left, &right, target, warrants),
+        Err(ForkRejection::PriorSpanDiffers { span }) if span == thought));
+}
+
+#[test]
 fn first_bpe_difference_must_reach_the_differing_observation_byte() {
     let tokenizer = TokenizerHarness::synthetic_byte_bpe(
         &[b">\nA".to_vec(), b">\nB".to_vec(), b"mm".to_vec()],
@@ -247,7 +264,7 @@ fn joint_shrinker_replays_both_arms_and_requires_the_original_failure_and_warran
             assert_eq!(count, candidates[1].operational_rows.get());
             visited.push(count);
             Ok(Some([false, true].map(|swap| {
-                let trace = replay_at_size(&tokenizer, swap, swap && count == 6, LOOKUP, count);
+                let trace = replay_at_size(&tokenizer, swap, swap && count == 6, LOOKUP, count, QwenTurnWireStyle::PreThinkWithPlan);
                 (trace, swap && count != 7, count)
             })))
         },
@@ -331,7 +348,7 @@ fn shrink_replay_requires_original_tape_and_keeps_the_identified_model_failure()
             operational_rows: NonZeroU16::new(rows).unwrap(),
         },
         warrant: (Mode::Result, Some(ResultRowPresence::NonEmpty)),
-        history_spans: replay_at_size(&tokenizer, alternative, false, LOOKUP, rows),
+        history_spans: replay_at_size(&tokenizer, alternative, false, LOOKUP, rows, QwenTurnWireStyle::PreThinkWithPlan),
     };
     let source = build(12, false);
     assert!(shrink_replay::retained(&source, &build(12, false)));

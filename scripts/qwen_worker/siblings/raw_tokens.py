@@ -97,6 +97,22 @@ def generate_raw_tokens_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any]
     gen.manual_seed(seed & 0x7FFF_FFFF_FFFF_FFFF)
     emitted: list[int] = []
     raw_stop: int | None = None
+    lexical_close = False
+    thinking_pieces: list[str] = []
+    thinking_tail = ""
+
+    def reached_thinking_close(token_id: int) -> bool:
+        nonlocal thinking_tail
+        if phase != "ThinkingBody":
+            return False
+        # Use the slot's incremental decoder exactly once per body token. A BPE
+        # may finish a Unicode scalar or straddle the start of the delimiter.
+        piece = engine._decode_phase_token(phase, token_id)
+        thinking_pieces.append(piece)
+        delimiter = "</think>"
+        window = thinking_tail + piece
+        thinking_tail = window[-(len(delimiter) - 1):]
+        return token_id != vocabulary.think_close and delimiter in window
 
     mux_ever_active = False
     vm_ever_active = False
@@ -234,7 +250,8 @@ def generate_raw_tokens_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any]
                         slot.kv_banks_sha256 = cur_banks_sha
                         slot.last_logits_bank = _mux_effective_bank_label(mux)
                     break
-                if step_i + 1 < max_new_tokens or bool(req.get("consume_final_token", True)):
+                lexical_close = reached_thinking_close(nxt_tid)
+                if lexical_close or step_i + 1 < max_new_tokens or bool(req.get("consume_final_token", True)):
                     if vm is not None:
                         cur_emit_act, cur_cmask, cur_emit_logit_delta = _step_tensor_vm_token(vm, nxt_tid)
                     if _step_mux(mux, [nxt_tid], initial_state=mux_init_state):
@@ -244,6 +261,8 @@ def generate_raw_tokens_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any]
                     slot.mux_spec_sha256 = mux_spec_sha
                     slot.kv_banks_sha256 = cur_banks_sha
                     slot.last_logits_bank = _mux_effective_bank_label(mux)
+                if lexical_close:
+                    break
     else:
         if has_prefix:
             pfx_slot = _normalize_kv_slot_id(prefix_slot_raw)
@@ -342,17 +361,18 @@ def generate_raw_tokens_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any]
                         cur_emit_act, cur_cmask, cur_emit_logit_delta = _step_tensor_vm_token(vm, nxt_tid)
                     engine.consume_token(bank, nxt_tid)
                 break
-            if step_i + 1 < max_new_tokens or bool(req.get("consume_final_token", True)):
+            lexical_close = reached_thinking_close(nxt_tid)
+            if lexical_close or step_i + 1 < max_new_tokens or bool(req.get("consume_final_token", True)):
                 if vm is not None:
                     cur_emit_act, cur_cmask, cur_emit_logit_delta = _step_tensor_vm_token(vm, nxt_tid)
                 engine.consume_token(bank, nxt_tid)
+            if lexical_close:
+                break
 
     content_ids = emitted[:-1] if raw_stop is not None and emitted else emitted
-    stop_reason = token_or_length_stop(raw_stop)
-    # Post thinking ends at a protocol boundary. Preserve incomplete UTF-8 in the
-    # slot decoder just as stepped sampling does; the token still belongs to KV.
+    stop_reason = {"kind": "stop_delimiter"} if lexical_close else token_or_length_stop(raw_stop)
     if phase == "ThinkingBody":
-        text = "".join(engine._decode_phase_token(phase, tid) for tid in content_ids)
+        text = "".join(thinking_pieces)
     else:
         text = engine._decode_token_ids(content_ids)
     reply: dict[str, Any] = {
