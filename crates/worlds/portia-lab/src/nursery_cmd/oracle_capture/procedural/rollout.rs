@@ -326,7 +326,7 @@ fn process_room(
     let worker = h.worker.as_ref().context("missing rollout worker")?;
     let policy = worker.bank_resolution_policy();
     let thinking = thinking::ThinkingWindow {
-        tokens: portia_core::bpe::QwenThinkingTokens::for_family(worker.provenance.protocol_family().as_ref()),
+        tokens: portia_core::bpe::QwenThinkingTokens::for_family(worker.provenance().protocol_family().as_ref()),
         policy: decode_policy,
     };
     ensure!(
