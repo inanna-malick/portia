@@ -21,7 +21,7 @@ from worker_common.banks import (
     resolve_fallback_bank_key,
     validate_mlp_bundle_tensors,
 )
-from worker_common.checkpoint.verified_banks import inspect_bank_release, require_recurrent_release
+from worker_common.checkpoint.verified_banks import inspect_recorded_qwen_banks, require_recurrent_release
 from worker_common.checkpoint.family import _parse_requested_family_hint
 
 
@@ -102,18 +102,12 @@ def acquisition_resolver(request: Field, checkpoint_path: Path | None):
         origin.fail("acquisition manifest names a different model family")
     # The Qwen worker's Rust release verifier opens the exact original manifest.
     # Its installed-substrate and placement confirmations are checked at their source paths.
+    config = read_json_object(checkpoint_path / "config.json")
     with TemporaryDirectory(prefix="portia-acquisition-") as tmp:
         path = Path(tmp) / "manifest.json"
         path.write_bytes(raw)
-        release = inspect_bank_release(manifest, checkpoint_path, path, digest,
-                                       compute_dtype=compat.get("compute_dtype").text())
-    config = read_json_object(checkpoint_path / "config.json")
-    text = config.get("text_config", config)
-    validate_mlp_bundle_tensors(manifest, d_model=text["hidden_size"], base_m=text["intermediate_size"],
-                                num_layers=text["num_hidden_layers"], verified_release=release)
-    # Live Qwen stages a bank key when its validated map contains at least one layer.
-    available = {bank for bank, layers in manifest.get("banks", {}).items() if layers}
-    return lambda requested: resolve_fallback_bank_key(requested, available, release)
+        return inspect_recorded_qwen_banks(manifest, checkpoint_path, path, digest,
+                                           compat.get("compute_dtype").text(), config.get("text_config", config))
 
 
 def _triplet(mlp, slots):

@@ -8,7 +8,8 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from worker_common.banks import requires_placement_evidence, resolve_declared_bank
+from worker_common.banks import (requires_placement_evidence, resolve_declared_bank, resolve_fallback_bank_key,
+                                 validate_mlp_bundle_tensors)
 
 from .cli_binary import resolve_portia_cli_binary
 
@@ -57,6 +58,22 @@ def require_recurrent_release(raw, checkpoint, model_config=None):
 
 
 def inspect_bank_release(raw, checkpoint, path, manifest_sha, *, inkling=False, allow_mismatch=False, compute_dtype=None):
+    return _inspect_bank_release(raw, checkpoint, path, manifest_sha, inkling=inkling, allow_mismatch=allow_mismatch,
+                                 compute_dtype=compute_dtype, allow_rapid=os.environ.get("PORTIA_ALLOW_WIND_TUNNEL") == "1")
+
+
+def inspect_recorded_qwen_banks(raw, checkpoint, path, manifest_sha, compute_dtype, text_config):
+    """Authenticate the source of historical tokens and return only its bank resolver."""
+    release = _inspect_bank_release(raw, checkpoint, path, manifest_sha, inkling=False, allow_mismatch=False,
+                                    compute_dtype=compute_dtype, allow_rapid=True)
+    validate_mlp_bundle_tensors(raw, d_model=text_config["hidden_size"], base_m=text_config["intermediate_size"],
+                                num_layers=text_config["num_hidden_layers"], verified_release=release)
+    # Live Qwen stages a bank key when its validated map contains at least one layer.
+    available = {bank for bank, layers in raw.get("banks", {}).items() if layers}
+    return lambda requested: resolve_fallback_bank_key(requested, available, release)
+
+
+def _inspect_bank_release(raw, checkpoint, path, manifest_sha, *, inkling, allow_mismatch, compute_dtype, allow_rapid):
     host = require_recurrent_release(raw, checkpoint)
     if raw is None:
         return None
@@ -75,7 +92,7 @@ def inspect_bank_release(raw, checkpoint, path, manifest_sha, *, inkling=False, 
     if release.get("mode") != mode:
         raise ValueError("Compilation mode differs from bank release")
     rapid = mode == "wind_tunnel_rapid"
-    if mode != "release_sealed" and not (rapid and os.environ.get("PORTIA_ALLOW_WIND_TUNNEL") == "1"):
+    if mode != "release_sealed" and not (rapid and allow_rapid):
         raise ValueError("Wind-tunnel mounting requires an explicit diagnostic worker")
     if str(compute_dtype).removeprefix("torch.") != release.get("compute_dtype"):
         raise ValueError("Released coefficients require the recorded compute dtype")
