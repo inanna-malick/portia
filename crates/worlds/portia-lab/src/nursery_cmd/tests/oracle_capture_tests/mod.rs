@@ -5,6 +5,7 @@ mod e2e;
 pub(super) mod fixture;
 mod operational;
 mod parallel_jobs;
+mod phase_banks;
 mod rollout_reports;
 mod signed_wire;
 
