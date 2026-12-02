@@ -141,6 +141,36 @@ impl<'a> Ladders<'a> {
     }
 }
 
+/// Emit `comma (field tail | other other_tail)` as separate transitions under
+/// the same position guard. Each eligible projection state saves a native choice
+/// symbol and each SELECT form keeps its own return addresses.
+fn record_physical_continuation(
+    alternatives: &mut BTreeMap<String, Vec<usize>>,
+    continuation: &str,
+    position: usize,
+) {
+    if let Some((comma, choices)) = continuation.split_once(" ( ").and_then(|(lead, group)| {
+        let choices = group.strip_suffix(" )")?;
+        // At this point terminals are interned. Expand only a single plain
+        // symbol followed by a choice of symbol sequences, without nested EBNF.
+        let is_symbol = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        let plain_arm = |arm: &str| {
+            !arm.is_empty() && arm.bytes().all(|b| is_symbol(b) || matches!(b, b':' | b' '))
+        };
+        (!lead.is_empty()
+            && lead.bytes().all(is_symbol)
+            && choices.contains(" | ")
+            && choices.split(" | ").all(plain_arm))
+            .then_some((lead, choices))
+    }) {
+        for arm in choices.split(" | ") {
+            alternatives.entry(format!("{comma} {arm}")).or_default().push(position);
+        }
+    } else {
+        alternatives.entry(continuation.to_owned()).or_default().push(position);
+    }
+}
+
 /// The scope pass normalizes parser productions onto one line. Unknown escapes
 /// from the finite ladder fall back to the concrete native grammar verbatim.
 pub(super) fn share(grammar: String, relation_scopes: usize) -> String {
@@ -187,9 +217,18 @@ pub(super) fn share(grammar: String, relation_scopes: usize) -> String {
                 if let Some((continuation, exit)) = rhs.rsplit_once(" | ").filter(|(_, exit)| {
                     !exit.is_empty() && exit.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
                 }) {
-                    for arm in [continuation, exit] {
-                        alternatives.entry(arm.to_owned()).or_default().push(position);
+                    // The ordered scalar root and inferred CTE aliases still
+                    // speculate over every possible FROM frame. Sharing their
+                    // first comma bounds work at the preceding output alias.
+                    let scoped_tail = s.family.contains("_core_")
+                        || s.family.ends_with("_ord_ma")
+                        || s.family.ends_with("_ord_mm");
+                    if s.family.starts_with("pn_") && scoped_tail {
+                        record_physical_continuation(alternatives, continuation, position);
+                    } else {
+                        alternatives.entry(continuation.to_owned()).or_default().push(position);
                     }
+                    alternatives.entry(exit.to_owned()).or_default().push(position);
                 } else {
                     alternatives.entry(rhs).or_default().push(position);
                 }
