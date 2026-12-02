@@ -274,6 +274,18 @@ fn test_2_wsm_bf16_gate_multibank_all_edited_layers_im_start_and_fp16_qualificat
         bf16_rep["qualification_tier"].as_str(),
         Some("diagnostic_unverified_bf16")
     );
+    let source_sha = sha256_hex_bytes(&fs::read(&silent_multibank_path).unwrap());
+    assert_eq!(bf16_rep["cartridge_sha256"], source_sha);
+    let mounted = &bf16_rep["native_overlay_mount"];
+    assert_ne!(
+        bf16_rep["worker_pid"].as_u64().unwrap(),
+        mounted["worker_pid"].as_u64().unwrap()
+    );
+    let substrate = mounted["installed_sha256"].as_str().unwrap();
+    assert!(portia_core::provenance::is_valid_sha256_hex(substrate));
+    let overlay_sha = mounted["overlay_sha256"].as_str().unwrap();
+    assert_ne!(overlay_sha, source_sha);
+    assert_eq!(bf16_rep["exported_vs_mounted_max_abs_logit_diff"], 0.0);
     let layers: Vec<u64> = bf16_rep["inspect_layers"]
         .as_array()
         .expect("inspect_layers array")
@@ -322,6 +334,14 @@ fn test_2_wsm_bf16_gate_multibank_all_edited_layers_im_start_and_fp16_qualificat
         serde_json::from_str(&fs::read_to_string(&bank2_bad_json).expect("read bank2_bad_json"))
             .expect("parse bank2_bad_json");
     assert_eq!(bank2_bad_rep["gate_holds"].as_bool(), Some(false));
+    let leaking_bank = serde_json::to_value(portia_core::CartridgeBank::ModePayload(
+        portia_core::Mode::Ask,
+    ))
+    .unwrap();
+    for bank in bank2_bad_rep["per_bank"].as_array().unwrap() {
+        assert_eq!(bank["bank_holds"], bank["bank"] != leaking_bank);
+    }
+    assert_eq!(bank2_bad_rep["active_bank"], leaking_bank);
 
     // 2c. Worker running in `float16` (`PORTIA_DTYPE=float16`) WITHOUT `--allow-fp16-dev` MUST
     //     fail closed (`gate_holds == false`, non-zero exit) even on the silent diode cartridge!

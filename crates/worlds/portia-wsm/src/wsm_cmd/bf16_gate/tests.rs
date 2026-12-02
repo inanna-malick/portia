@@ -299,6 +299,76 @@ fn background_role_probes_follow_the_checkpoint_across_vocabularies() {
 }
 
 #[test]
+fn mixed_gate_reopens_installed_triplet_and_preserves_only_widened_rows_in_overlay() {
+    use super::manifest_and_sidecar::{parse_gate_manifest, MixedGateMount};
+    use portia_compiler::load_exact_safetensor_f64;
+    use portia_compiler::wire::WireNativeMlpReplaceSpecJson;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let stock = tmp.path().join("stock");
+    write_tiny_qwen3_checkpoint(&stock);
+    let switched = WireSlotEntryJson {
+        slot_lo: 16,
+        slot_hi: 17,
+        w_gate: vec![vec![0.25; 8]],
+        w_up: vec![vec![0.5; 8]],
+        w_down: vec![vec![1.0]; 8],
+        ..Default::default()
+    };
+    let source = WireCartridgeManifestJson {
+        model_id: Some("custom/qwen3".into()),
+        base_intermediate_size: 16,
+        widened_slots: 1,
+        native_slot_replacements: vec![WireNativeMlpReplaceSpecJson {
+            layer_index: 1,
+            slot_indices: vec![5],
+            gate_rows: vec![2.0; 8],
+            up_rows: vec![-4.0; 8],
+            down_cols: vec![8.0; 8],
+            expected_base_triplet_sha256: String::new(),
+        }],
+        banks: BTreeMap::from([(
+            portia_core::WireBankKey(portia_core::CartridgeBank::OrientTrunk),
+            BTreeMap::from([(LayerIndex::new(0), vec![switched])]),
+        )]),
+        ..Default::default()
+    };
+    let path = tmp.path().join("source.json");
+    fs::write(&path, source.to_json_compact().unwrap()).unwrap();
+    let parsed = parse_gate_manifest(&path).unwrap();
+    let prepared =
+        MixedGateMount::prepare(&parsed, &path, &stock, tmp.path(), Some("custom/qwen3")).unwrap();
+    let overlay = parse_gate_manifest(&prepared.overlay).unwrap();
+    assert_eq!(overlay.manifest.banks, source.banks);
+    assert!(overlay.manifest.native_slot_replacements.is_empty());
+    for (name, expected) in [("gate_proj", 2.0), ("up_proj", -4.0), ("down_proj", 8.0)] {
+        let tensor = format!("model.layers.1.mlp.{name}.weight");
+        let (base_shape, base) = load_exact_safetensor_f64(&stock, &tensor).unwrap();
+        let (shape, actual) = load_exact_safetensor_f64(&prepared.checkpoint, &tensor).unwrap();
+        assert_eq!(shape, base_shape);
+        let mut wanted = base;
+        for column in 0..8 {
+            let offset = if name == "down_proj" {
+                column * 16 + 5
+            } else {
+                5 * 8 + column
+            };
+            assert_ne!(wanted[offset], expected);
+            wanted[offset] = expected;
+        }
+        assert_eq!(actual, wanted);
+    }
+    let wrapped = tmp.path().join("wrapped.json");
+    fs::write(&wrapped, serde_json::to_vec(&serde_json::json!({
+        "manifest": source, "native_slot_replacements": []
+    })).unwrap()).unwrap();
+    let conflicting = parse_gate_manifest(&wrapped).unwrap();
+    let error = MixedGateMount::prepare(&conflicting, &wrapped, &stock, tmp.path(), Some("custom/qwen3"))
+        .err().expect("mismatched inner and outer declarations were accepted");
+    assert!(error.to_string().contains("conflicting inner/outer native_slot_replacements"));
+}
+
+#[test]
 fn bf16_physical_gate_passes_silent_antipodal_diode_and_flags_leaky_edit() {
     let tmp = tempfile::tempdir().unwrap();
     let stock = tmp.path().join("stock");

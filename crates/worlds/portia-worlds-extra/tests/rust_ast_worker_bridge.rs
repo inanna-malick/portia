@@ -172,22 +172,22 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         .filter(|r| r["phase"] == "ModeLabel" && r["grammar_spec"].is_object())
         .collect();
     assert_eq!(mode_grammar_reqs.len(), 4);
-    assert_eq!(
-        mode_grammar_reqs[0]["grammar_spec"]["spec"],
-        serde_json::json!([" PROBE]", " ASK]", " ABSTAIN]"])
-    );
-    assert_eq!(
-        mode_grammar_reqs[1]["grammar_spec"]["spec"],
-        serde_json::json!([" PROBE]", " READ]", " ASK]", " WRITE]", " ABSTAIN]"])
-    );
-    assert_eq!(
-        mode_grammar_reqs[2]["grammar_spec"]["spec"],
-        serde_json::json!([" PROBE]", " READ]", " ASK]", " WRITE]", " ABSTAIN]"])
-    );
-    assert_eq!(
-        mode_grammar_reqs[3]["grammar_spec"]["spec"],
-        serde_json::json!([" PROBE]", " READ]", " ASK]", " RESULT]", " ABSTAIN]"])
-    );
+    let admitted_modes: [&[&str]; 4] = [
+        &["PROBE", "ASK", "ABSTAIN"],
+        &["PROBE", "READ", "ASK", "WRITE", "ABSTAIN"],
+        &["PROBE", "READ", "ASK", "WRITE", "ABSTAIN"],
+        &["PROBE", "READ", "ASK", "RESULT", "ABSTAIN"],
+    ];
+    for (request, modes) in mode_grammar_reqs.iter().zip(admitted_modes) {
+        let spellings: Vec<_> = modes
+            .iter()
+            .flat_map(|mode| [format!(" {mode}]"), format!(" {mode}]\n")])
+            .collect();
+        assert_eq!(
+            request["grammar_spec"]["spec"],
+            serde_json::json!(spellings)
+        );
+    }
 
     let payload_grammar_reqs: Vec<&serde_json::Value> = step_reqs
         .iter()

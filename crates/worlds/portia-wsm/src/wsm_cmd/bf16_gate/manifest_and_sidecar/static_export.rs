@@ -12,48 +12,90 @@ fn unwrap_manifest_json_obj(
         )
     })?;
     for top_key in ["native_slot_replacements", "projected_dense_edits"] {
-        if !obj.contains_key(top_key) {
-            if let Some(v) = raw_doc.get(top_key) {
-                obj.insert(top_key.to_string(), v.clone());
+        if let Some(outer) = raw_doc.get(top_key) {
+            if let Some(inner) = obj.get(top_key) {
+                ensure!(inner == outer, "conflicting inner/outer {top_key} in {}", cartridge_path.display());
+            } else {
+                obj.insert(top_key.to_owned(), outer.clone());
             }
         }
     }
     Ok(obj.clone())
 }
 
-fn fold_physical_gate_eval(dst: &mut PhysicalGateWithSha, cand: PhysicalGateWithSha) {
-    let a = &mut dst.report.active_vs_zero_widen;
-    let b = &cand.report.active_vs_zero_widen;
-    a.max_abs_logit_diff_vs_control = a
-        .max_abs_logit_diff_vs_control
-        .max(b.max_abs_logit_diff_vs_control);
-    a.argmax_match_fraction = a.argmax_match_fraction.min(b.argmax_match_fraction);
-    a.pos0_exact_zero_fraction = a.pos0_exact_zero_fraction.min(b.pos0_exact_zero_fraction);
-    a.pos0_tol_1e5_fraction = a.pos0_tol_1e5_fraction.min(b.pos0_tol_1e5_fraction);
-    a.exact_logits_sha256_match_fraction = a
-        .exact_logits_sha256_match_fraction
-        .min(b.exact_logits_sha256_match_fraction);
-    a.max_protected_proj_frob = a.max_protected_proj_frob.max(b.max_protected_proj_frob);
-    a.restored_input_direct_delta_l2 = a
-        .restored_input_direct_delta_l2
-        .max(b.restored_input_direct_delta_l2);
-    a.upstream_drift_mediated_l2 = a
-        .upstream_drift_mediated_l2
-        .max(b.upstream_drift_mediated_l2);
-    a.bit_identical_all_positions &= b.bit_identical_all_positions;
-    a.tolerance_gate_holds &= b.tolerance_gate_holds;
+/// Durable edits are installed before the worker sees any switchable rows.
+pub(in super::super) struct MixedGateMount {
+    pub checkpoint: PathBuf,
+    pub overlay: PathBuf,
+    pub overlay_sha256: String,
+    pub installed_sha256: String,
+}
 
-    dst.report.bit_identical_all_positions &= cand.report.bit_identical_all_positions;
-    dst.report.tolerance_gate_holds &= cand.report.tolerance_gate_holds;
-    dst.report.gate_holds &= cand.report.gate_holds;
-    dst.exact_logits_sha256_match_fraction = dst
-        .exact_logits_sha256_match_fraction
-        .min(cand.exact_logits_sha256_match_fraction);
+impl MixedGateMount {
+    pub(in super::super) fn prepare(
+        parsed: &ParsedGateManifest,
+        cartridge: &Path,
+        stock: &Path,
+        dir: &Path,
+        family: Option<&str>,
+    ) -> Result<Self> {
+        parsed.manifest.verify_schema_integrity()?;
+        ensure!(parsed.manifest.bank_release.is_none() && parsed.manifest.compilation.is_none()
+            && parsed.manifest.pin_intents.is_empty() && !parsed.manifest.has_physical_audit()
+            && parsed.manifest.placement_study.is_none() && parsed.manifest.placement_profile.is_none(),
+            "signed mixed programs require the verified native installation and its released overlay");
+        let mut switched = unwrap_manifest_json_obj(&parsed.raw_doc, cartridge)?;
+        let mut durable = switched.clone();
+        durable.insert("widened_slots".into(), serde_json::json!(0));
+        durable.insert("banks".into(), serde_json::json!({}));
+        durable.remove("permanent_static");
+        for field in [
+            "native_slot_replacements",
+            "projected_dense_edits",
+            "vocab_patches",
+        ] {
+            switched.remove(field);
+        }
+        let durable_path = dir.join("native_stage.json");
+        fs::write(&durable_path, serde_json::to_vec(&durable)?)?;
+        let checkpoint = dir.join("native_stage_checkpoint");
+        let installation = export_cartridge_to_safetensors_dir_with_receipt(
+            stock,
+            &durable_path,
+            &checkpoint,
+            &[],
+            true,
+            &ExportSafetensorsOptions {
+                static_only: true,
+                launch_options: WorkerLaunchOptions {
+                    model_family: family.map(str::to_owned),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .with_context(|| format!("installing durable tensors from {}", cartridge.display()))?;
+        let installed_sha256 = installation
+            .installed_substrate
+            .context("native worker checkpoint lacks an installed substrate receipt")?
+            .sha256;
+        let overlay = dir.join("switchable_stage.json");
+        let bytes = serde_json::to_vec(&switched)?;
+        let overlay_sha256 = hex::encode(Sha256::digest(&bytes));
+        fs::write(&overlay, bytes)?;
+        Ok(Self {
+            checkpoint,
+            overlay,
+            overlay_sha256,
+            installed_sha256,
+        })
+    }
 }
 
 pub(in super::super) struct StaticExportPhysicalGateInput<'a> {
     pub stock_ckpt_dir: &'a Path,
     pub explicit_exported_dir: Option<&'a Path>,
+    pub mixed_mount: Option<&'a MixedGateMount>,
     pub cartridge_path: &'a Path,
     pub parsed: &'a ParsedGateManifest,
     pub model_family_hint: Option<&'a str>,
@@ -68,7 +110,7 @@ pub(in super::super) struct StaticExportPhysicalGateInput<'a> {
 pub(in super::super) fn run_static_export_physical_gate_for_manifest(
     input: &StaticExportPhysicalGateInput<'_>,
     dtype_acc: &mut ReplyDtypeAccumulator,
-) -> Result<PhysicalGateWithSha> {
+) -> Result<BTreeMap<CartridgeBank, PhysicalGateWithSha>> {
     let export_tmp = tempfile::tempdir().context("failed creating bf16 physical export tempdir")?;
     let zw_dir = export_tmp.path().join("zero_widen_ref");
     let effective_family: Option<String> =
@@ -97,6 +139,7 @@ pub(in super::super) fn run_static_export_physical_gate_for_manifest(
         )
     })?;
 
+    let mut exports_by_bank = BTreeMap::new();
     let (primary_export_dir, primary_mounted_bank, mut phys_eval): (
         PathBuf,
         CartridgeBank,
@@ -104,13 +147,7 @@ pub(in super::super) fn run_static_export_physical_gate_for_manifest(
     ) = if let Some(exp_dir) = input.explicit_exported_dir {
         let pe =
             run_bf16_physical_gate_with_sha_fraction(input.stock_ckpt_dir, &zw_dir, exp_dir, None)?;
-        let bank = input
-            .parsed
-            .swept_banks
-            .iter()
-            .copied()
-            .find(|&b| b != CartridgeBank::Base)
-            .unwrap_or(CartridgeBank::Base);
+        let bank = pe.export_bank(&input.parsed.swept_banks)?;
         (exp_dir.to_path_buf(), bank, pe)
     } else {
         let has_any_widened_entries = input
@@ -172,72 +209,24 @@ pub(in super::super) fn run_static_export_physical_gate_for_manifest(
             )?;
             (active_dir, CartridgeBank::Base, pe)
         } else {
-            let full_obj = unwrap_manifest_json_obj(&input.parsed.raw_doc, input.cartridge_path)?;
-            let (base_for_widen, base_changed, widened_cart_json) =
-                if input.parsed.has_native_slot_replacements
-                    || input.parsed.has_projected_dense_edits
-                {
-                    let mut native_slice = full_obj.clone();
-                    native_slice.insert("widened_slots".to_string(), serde_json::json!(0));
-                    native_slice.insert("banks".to_string(), serde_json::json!({}));
-                    native_slice.insert("permanent_static".to_string(), serde_json::json!({}));
-                    native_slice.insert("vocab_patches".to_string(), serde_json::json!([]));
-                    let native_slice_path = export_tmp.path().join("native_dense_stage_slice.json");
-                    fs::write(
-                        &native_slice_path,
-                        serde_json::to_vec(&serde_json::Value::Object(native_slice))?,
-                    )
-                    .context("failed writing native/dense stage slice JSON")?;
-                    let native_stage_dir = export_tmp.path().join("native_dense_stage_ckpt");
-                    export_cartridge_to_safetensors_dir_with_receipt(
-                        input.stock_ckpt_dir,
-                        &native_slice_path,
-                        &native_stage_dir,
-                        &[],
-                        true,
-                        &ExportSafetensorsOptions {
-                            static_only: true,
-                            launch_options: WorkerLaunchOptions {
-                                model_family: effective_family.clone(),
-                                allow_cartridge_model_mismatch: false,
-                                ..Default::default()
-                            },
-                            ..Default::default()
-                        },
-                    )
-                    .with_context(|| {
-                        format!(
-                            "failed staging native/dense edits from {} onto {}",
-                            input.cartridge_path.display(),
-                            input.stock_ckpt_dir.display()
-                        )
-                    })?;
-
-                    let mut widen_slice = full_obj;
-                    widen_slice.remove("native_slot_replacements");
-                    widen_slice.remove("projected_dense_edits");
-                    let widen_slice_path = export_tmp.path().join("widened_stage_slice.json");
-                    fs::write(
-                        &widen_slice_path,
-                        serde_json::to_vec(&serde_json::Value::Object(widen_slice))?,
-                    )
-                    .context("failed writing widened stage slice JSON")?;
-                    (native_stage_dir, true, widen_slice_path)
-                } else if input.parsed.raw_doc.get("manifest").is_some() {
-                    let unwrapped_path = export_tmp.path().join("unwrapped_widened_manifest.json");
-                    fs::write(
-                        &unwrapped_path,
-                        serde_json::to_vec(&serde_json::Value::Object(full_obj))?,
-                    )
-                    .context("failed writing unwrapped widened cartridge JSON")?;
-                    (input.stock_ckpt_dir.to_path_buf(), false, unwrapped_path)
-                } else {
-                    (
-                        input.stock_ckpt_dir.to_path_buf(),
-                        false,
-                        input.cartridge_path.to_path_buf(),
-                    )
-                };
+            let (base_for_widen, widened_cart_json) = if let Some(mixed) = input.mixed_mount {
+                (mixed.checkpoint.clone(), mixed.overlay.clone())
+            } else if input.parsed.raw_doc.get("manifest").is_some() {
+                let full_obj =
+                    unwrap_manifest_json_obj(&input.parsed.raw_doc, input.cartridge_path)?;
+                let unwrapped_path = export_tmp.path().join("unwrapped_widened_manifest.json");
+                fs::write(
+                    &unwrapped_path,
+                    serde_json::to_vec(&serde_json::Value::Object(full_obj))?,
+                )
+                .context("failed writing unwrapped widened cartridge JSON")?;
+                (input.stock_ckpt_dir.to_path_buf(), unwrapped_path)
+            } else {
+                (
+                    input.stock_ckpt_dir.to_path_buf(),
+                    input.cartridge_path.to_path_buf(),
+                )
+            };
 
             let named_banks: Vec<CartridgeBank> = input
                 .parsed
@@ -259,7 +248,7 @@ pub(in super::super) fn run_static_export_physical_gate_for_manifest(
                         static_only: false,
                         launch_options: WorkerLaunchOptions {
                             model_family: effective_family.clone(),
-                            allow_cartridge_model_mismatch: base_changed,
+                            allow_cartridge_model_mismatch: false,
                             ..Default::default()
                         },
                         ..Default::default()
@@ -280,8 +269,7 @@ pub(in super::super) fn run_static_export_physical_gate_for_manifest(
                 )?;
                 (active_dir, CartridgeBank::Base, pe)
             } else {
-                let mut combined_pe: Option<PhysicalGateWithSha> = None;
-                let mut first_dir: Option<PathBuf> = None;
+                let mut first = None;
                 for (b_ord, &bank) in named_banks.iter().enumerate() {
                     let bank_dir = export_tmp
                         .path()
@@ -297,7 +285,7 @@ pub(in super::super) fn run_static_export_physical_gate_for_manifest(
                             static_only: false,
                             launch_options: WorkerLaunchOptions {
                                 model_family: effective_family.clone(),
-                                allow_cartridge_model_mismatch: base_changed,
+                                allow_cartridge_model_mismatch: false,
                                 ..Default::default()
                             },
                             ..Default::default()
@@ -317,19 +305,13 @@ pub(in super::super) fn run_static_export_physical_gate_for_manifest(
                         &bank_dir,
                         None,
                     )?;
-                    match &mut combined_pe {
-                        None => combined_pe = Some(bank_pe),
-                        Some(acc) => fold_physical_gate_eval(acc, bank_pe),
-                    }
-                    if first_dir.is_none() {
-                        first_dir = Some(bank_dir);
+                    if first.is_none() {
+                        first = Some((bank_dir, bank, bank_pe));
+                    } else {
+                        exports_by_bank.insert(bank, bank_pe);
                     }
                 }
-                (
-                    first_dir.expect("named_banks non-empty"),
-                    named_banks[0],
-                    combined_pe.expect("named_banks non-empty"),
-                )
+                first.expect("named_banks non-empty")
             }
         }
     };
@@ -474,5 +456,6 @@ pub(in super::super) fn run_static_export_physical_gate_for_manifest(
     phys_eval.exported_vs_mounted_max_abs_logit_diff = em_max_diff;
     phys_eval.exported_vs_mounted_bit_identical = em_all_bit_identical;
 
-    Ok(phys_eval)
+    exports_by_bank.insert(primary_mounted_bank, phys_eval);
+    Ok(exports_by_bank)
 }
