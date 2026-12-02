@@ -1772,3 +1772,28 @@ fn analytical_inner_scalar_coalesce_rejects_ungrouped_column_fallback() {
         }
     }
 }
+
+#[test]
+fn wide_post_from_qualifiers_follow_the_join_prefix() {
+    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
+    let schemas: Vec<_> = (0..9)
+        .map(|i| TableSchema::new(format!("rel{i}"), vec![col_nn(&format!("val{i}"), "INTEGER")]))
+        .collect();
+    let grammar = specialize_portable_lark_for_schemas_with_tier(
+        &schemas, "start: select_stmt \";\"", Mode::Read, SqlDialectKind::Sqlite, &[], None,
+        ReadGrammarTier::StrictContextFree,
+    );
+    let verifier = build_sql_verifier(grammar);
+    for (sql, accepted) in [
+        ("SELECT rel0.val0 FROM rel0 JOIN rel1 ON rel0.val0=rel1.val1;", true),
+        ("SELECT rel0.val0 FROM rel0 JOIN rel1 ON rel2.val2=rel1.val1 JOIN rel2 ON rel2.val2=rel1.val1;", false),
+        ("SELECT rel0.val0 FROM rel0 JOIN rel1 ON rel0.val0=rel1.val1 WHERE rel2.val2=1;", false),
+        ("SELECT rel0.val0 FROM rel0 JOIN rel1 ON rel0.val0=rel1.val1 ORDER BY rel2.val2;", false),
+        ("SELECT rel0.val0 FROM rel0 ORDER BY rel2.val2;", false),
+        ("SELECT rel0.val0 FROM rel0 ORDER BY rel0.val0;", true),
+    ] {
+        assert_eq!(crate::bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(), accepted, "{sql}");
+        let verdict = verifier.verify_string_greedy(sql).unwrap();
+        assert_eq!(verdict.is_accepted(), accepted, "{sql}: {verdict:?}");
+    }
+}

@@ -97,6 +97,19 @@ impl Chain<'_> {
         relations: &[CompiledReadRelationSpec],
         prefix: Prefix<'_>,
     ) {
+        self.emit_continuation(out, name, relations, prefix, None);
+    }
+
+    /// Native arguments are inherited only. Consume the final clauses inside
+    /// the source continuation, while the names accumulated by FROM still live.
+    pub(in super::super) fn emit_continuation(
+        &self,
+        out: &mut String,
+        name: &str,
+        relations: &[CompiledReadRelationSpec],
+        prefix: Prefix<'_>,
+        ending: Option<&str>,
+    ) {
         let bounded = relations.len() <= u64::BITS as usize;
         let mut initial = Vec::new();
         if let Some(other) = self.first.other {
@@ -130,14 +143,21 @@ impl Chain<'_> {
             if hop < self.max {
                 // llguidance requires a parameter-forwarding rule when an
                 // optional tail is entered with a nonidentity argument.
-                let optional = if hop < prefix.required { "" } else { "?" };
-                let _ = writeln!(out, "{name}_more_{hop}::_: {name}_{next}::_{optional} %if le(_, 0xffffffffffffffff)");
+                let next_rule = format!("{name}_{next}::_");
+                let more = if hop < prefix.required {
+                    next_rule
+                } else if let Some(ending) = ending {
+                    format!("( {next_rule} | {ending}::_ )")
+                } else {
+                    format!("{next_rule}?")
+                };
+                let _ = writeln!(out, "{name}_more_{hop}::_: {more} %if le(_, 0xffffffffffffffff)");
             }
-            self.emit_hop(out, name, relations, hop, false, prefix);
+            self.emit_hop(out, name, relations, hop, false, prefix, ending);
             if self.alias == RequiredAlias::Anywhere
                 || (self.alias == RequiredAlias::Second && hop == 1)
             {
-                self.emit_hop(out, name, relations, hop, true, prefix);
+                self.emit_hop(out, name, relations, hop, true, prefix, ending);
             }
         }
     }
@@ -150,6 +170,7 @@ impl Chain<'_> {
         hop: usize,
         needs_alias: bool,
         prefix: Prefix<'_>,
+        ending: Option<&str>,
     ) {
         let constraint = if hop <= prefix.leading {
             prefix.constraint
@@ -174,8 +195,9 @@ impl Chain<'_> {
                 let more = if hop < self.max {
                     format!(" {name}_more_{hop}::_")
                 } else {
-                    String::new()
+                    ending.map(|rule| format!(" {rule}::_")).unwrap_or_default()
                 };
+                let tail = constraint_arg(tail, "_", ending);
                 arms.push(format!(
                     "( ( {other} ) {tail}{more} ) %if le(_, 0xffffffffffffffff)"
                 ));
@@ -184,7 +206,7 @@ impl Chain<'_> {
                 && (!needs_alias || (self.alias == RequiredAlias::Anywhere && hop < self.max))
             {
                 let successor = if hop == self.max {
-                    None
+                    ending.map(|rule| format!(" {rule}"))
                 } else if needs_alias {
                     Some(format!(" {name}_needs_alias_{}", hop + 1))
                 } else {
@@ -200,6 +222,7 @@ impl Chain<'_> {
                             .as_ref()
                             .map(|next| format!("{next}::set_bit({index})"))
                             .unwrap_or_default();
+                        let tail = constraint_arg(tail, &format!("set_bit({index})"), ending);
                         arms.push(format!(
                             "( {} {tail}{more} ) %if bit_clear({index})",
                             rel.tbl_term_name
@@ -244,6 +267,14 @@ impl Chain<'_> {
     }
 }
 
+fn constraint_arg(rule: &str, argument: &str, ending: Option<&str>) -> String {
+    if ending.is_some() && rule.starts_with("wide_") {
+        format!("{rule}::{argument}")
+    } else {
+        rule.to_owned()
+    }
+}
+
 /// Source shapes of the catalog-only scopes. Repeat-read exhaustion allows
 /// up to two already-read hops before the required unread relation and two
 /// hops afterward. A composite USING group admits one coalescing hop.
@@ -268,6 +299,18 @@ impl CatalogHops<'_> {
         relations: &[CompiledReadRelationSpec],
         aliases: bool,
         closed: Option<(&str, bool)>,
+    ) -> Vec<String> {
+        self.emit_with_ending(out, name, relations, aliases, closed, None)
+    }
+
+    pub(in super::super) fn emit_with_ending(
+        &self,
+        out: &mut String,
+        name: &str,
+        relations: &[CompiledReadRelationSpec],
+        aliases: bool,
+        closed: Option<(&str, bool)>,
+        ending: Option<&str>,
     ) -> Vec<String> {
         let require_unread = relations.iter().any(|r| r.allowed_single)
             && relations.iter().any(|r| !r.allowed_single);
@@ -316,7 +359,7 @@ impl CatalogHops<'_> {
                     leading,
                     constraint: lead,
                 };
-                chain.emit_pattern(out, &rule, relations, prefix);
+                chain.emit_continuation(out, &rule, relations, prefix, ending);
                 names.push(rule);
             };
             let max = match pos {

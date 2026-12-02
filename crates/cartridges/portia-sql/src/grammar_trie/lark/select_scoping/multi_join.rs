@@ -2,6 +2,7 @@
 //! self-FK joins, `UNREAD_JOIN_TBL_IDENT` repeat-read exhaustion joins, and multi-join dispatch).
 
 mod physical;
+mod wide;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -55,6 +56,7 @@ pub(super) fn emit_homonym_qualified_join_rules(
     separate_join: bool,
     analytical_aliases: bool,
     scoped_read: bool,
+    wide_read: bool,
 ) {
     let multi_table_available = rel_specs.len() >= 2;
     let any_self_fk = rel_specs.iter().any(|r| r.has_self_fk);
@@ -384,6 +386,12 @@ pub(super) fn emit_homonym_qualified_join_rules(
         jn_constraint = jn_constraint_rhs,
         wildcard_qual = wildcard_qual,
     );
+    if wide_read {
+        wide::emit(
+            out, rel_specs, dialect,
+            [uniq_num_term, uniq_non_num_term, uniq_text_term, uniq_bool_term],
+        );
+    } else {
     emit_from_tails_ord_and_core(
         out,
         "jn_",
@@ -397,6 +405,7 @@ pub(super) fn emit_homonym_qualified_join_rules(
         "jn_ordering_term",
         false,
     );
+    }
     if !separate_join {
         return;
     }

@@ -517,7 +517,6 @@ fn emit_post(
     operands: &[projection::Operand],
     dialect: SqlDialectKind,
 ) {
-    use super::super::super::scoped_rules::atoms;
     let mut leaf = |kind: &str, slot: usize| {
         let arms: Vec<_> = operands.iter().filter_map(|op| op.post_arm(slot)).collect();
         if arms.is_empty() {
@@ -550,8 +549,22 @@ fn emit_post(
             let _ = writeln!(out, "pne_nested_{depth}{kind}::_: {}", arms.join(" | "));
         }
     }
+    emit_inherited_exprs(out, &typing, false);
+    for frame in scopes {
+        let id = frame.requirements();
+        let suffix = frame.suffix();
+        for budget in SubqueryBudget::ALL {
+            let depth = budget.prefix();
+            let predicate = budget.predicate();
+            bind_constant(out, &format!("{depth}pn_pred_{suffix}"), &format!("pne_sc_{predicate}"), id);
+        }
+    }
+}
+
+pub(super) fn emit_inherited_exprs(out: &mut String, typing: &ScopedColumnTyping, wildcard_seen: bool) {
+    use super::super::super::scoped_rules::atoms;
     let mut template = String::new();
-    emit_full_scoped_select_exprs(&mut template, "pne_", "pne_sc_", &typing, r#""*""#, false);
+    emit_full_scoped_select_exprs(&mut template, "pne_", "pne_sc_", typing, r#""*""#, false);
     emit_from_tails_ord_and_core(
         &mut template,
         "pne_",
@@ -563,7 +576,7 @@ fn emit_post(
         "pne_sc_ordering_term",
         "pne_agg_ordering_term",
         "pne_ordering_term",
-        false,
+        wildcard_seen,
     );
     // Native Lark rejects a parameter on schema-independent leaves. Propagate
     // it from guarded columns and nested-query terminals to their callers.
@@ -624,15 +637,6 @@ fn emit_post(
             out.push_str(" ) %if le(_, 0xffffffffffffffff)");
         }
         out.push('\n');
-    }
-    for frame in scopes {
-        let id = frame.requirements();
-        let suffix = frame.suffix();
-        for budget in SubqueryBudget::ALL {
-            let depth = budget.prefix();
-            let predicate = budget.predicate();
-            bind_constant(out, &format!("{depth}pn_pred_{suffix}"), &format!("pne_sc_{predicate}"), id);
-        }
     }
 }
 

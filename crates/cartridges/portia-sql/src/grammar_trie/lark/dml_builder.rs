@@ -1022,6 +1022,7 @@ pub(in crate::grammar_trie) fn assemble_specialized_portable_lark(
         tier == super::ReadGrammarTier::AnalyticalWithCteAndAliases,
         has_catalog_columns,
         scoped_read,
+        mode == Mode::Read && !scoped_read && dedup.len() <= u64::BITS as usize,
     );
     emit_typed_expr_rules(
         &mut out,

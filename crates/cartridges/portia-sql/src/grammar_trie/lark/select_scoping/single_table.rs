@@ -89,6 +89,7 @@ pub(super) fn emit_single_table_select_rules(
     dialect: crate::SqlDialectKind,
     share_projection: bool,
     scoped_read: bool,
+    wide_read: bool,
 ) {
     let n_rels = rel_specs.len();
     let mut allowed_indices: Vec<usize> = (0..n_rels)
@@ -217,6 +218,7 @@ pub(super) fn emit_single_table_select_rules(
         .map(|i| format!("single_grp_tail_t{i}"))
         .collect();
 
+    if !wide_read {
     emit_bounded_comma_tail(out, "w5_osc", "sc_ordering_term", 4);
     emit_bounded_comma_tail(out, "w5_oag", "agg_ordering_term", 4);
     emit_bounded_comma_tail(out, "w5_oan", "ordering_term", 4);
@@ -239,7 +241,11 @@ pub(super) fn emit_single_table_select_rules(
         grp_t = grp_tails.join(" | "),
     );
 
+    }
     if any_wild_seen {
+        if wide_read {
+            out.push_str("sc_non_wild_res_col: sc_select_value col_alias_opt\nsc_wild_atom: catalog_wildcard\n");
+        } else {
         let wild_tails: Vec<String> = allowed_indices
             .iter()
             .map(|&i| {
@@ -261,6 +267,7 @@ pub(super) fn emit_single_table_select_rules(
             wt = wild_tails.join(" | "),
             grp_t = grp_tails.join(" | "),
         );
+        }
         emit_wildcard_gated_mealy_select(
             out,
             "select_single_ordered",
@@ -334,6 +341,9 @@ pub(super) fn emit_single_table_select_rules(
                 "w5_f_grp_core"
             },
         );
+    }
+    if wide_read {
+        return;
     }
     for &i in &allowed_indices {
         let rspec = &rel_specs[i];
