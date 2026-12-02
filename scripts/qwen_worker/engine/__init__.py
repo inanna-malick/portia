@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from worker_common.checkpoint.verified_banks import inspect_bank_release, require_recurrent_release
+from worker_common.checkpoint.digests import compute_installed_substrate, installed_substrate_stamp
 from worker_common.banks import (
     _GPT2_UNICODE_TO_BYTE,
     _clone_past_key_values,
@@ -93,6 +94,9 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
         self.device = torch.device("cuda" if use_cuda else ("mps" if use_mps else "cpu"))
         self.load_dtype = _resolve_startup_load_dtype(torch)
 
+        previous_root = Path(resolved).resolve()
+        # A first HF download can materialize the snapshot during loading.
+        previous_stamp = self._snapshot_stamp(previous_root) if previous_root.is_dir() else None
         self.tokenizer, self.model, loaded_revision, resolved = _load_checkpoint_local_first(
             requested_model=requested_model,
             resolved_model=resolved,
@@ -103,6 +107,12 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
             auto_tokenizer_cls=AutoTokenizer,
             auto_model_cls=AutoModelForCausalLM,
         )
+        self._substrate_root = Path(resolved).resolve()
+        self._substrate_stamp = self._snapshot_stamp(self._substrate_root)
+        if (previous_root == self._substrate_root and previous_stamp is not None
+                and previous_stamp != self._substrate_stamp):
+            self._substrate_stamp = None
+        self._installed_substrate = None
         decoder_layers = _unwrap_language_model(self.model).layers
         first_mlp = decoder_layers[0].mlp
         self.base_intermediate_size = int(first_mlp.gate_proj.weight.shape[0])
@@ -206,6 +216,31 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
             "measured_hello": measured_hello,
             **({"compatibility_key": compat_key} if compat_key is not None else {}),
         }
+
+    @staticmethod
+    def _snapshot_stamp(root: Path) -> dict | None:
+        try:
+            return installed_substrate_stamp(root)
+        except (OSError, ValueError):
+            # Inference can use checkpoints outside the InstalledSubstrate format.
+            return None
+
+    def measured_installed_substrate(self) -> dict:
+        root = self._substrate_root
+        stamp = self._substrate_stamp
+        if stamp is None or stamp != installed_substrate_stamp(root):
+            raise ValueError("checkpoint files differ from the loaded substrate")
+        if self._installed_substrate is None:
+            descriptor = compute_installed_substrate(root)
+            if stamp != installed_substrate_stamp(root):
+                raise ValueError("checkpoint files changed during substrate measurement")
+            hello = self.runtime_provenance["measured_hello"]
+            if (descriptor["files"]["config.json"] != hello["config_sha256"]
+                    or descriptor["worker_tokenizer_sha256"] != hello["tokenizer_sha256"]
+                    or descriptor["base_intermediate_size"] != self.base_intermediate_size):
+                raise ValueError("installed substrate differs from the loaded checkpoint hello")
+            self._installed_substrate = descriptor
+        return copy.deepcopy(self._installed_substrate)
 
     def ensure_measured_hello(self) -> dict[str, Any] | None:
         """Return or synthesize `measured_hello` strictly from a loaded `model` (`None` when unloaded)."""
