@@ -426,6 +426,7 @@ pub(super) fn emit_homonym_qualified_join_rules(
         discovered_pairs,
         typed_shared,
         analytical_aliases,
+        wide_typing.as_ref(),
     );
     // Distinct aliased sources and catalog JOINs use the same typed projections.
     // Choose their FROM continuations after parsing each projection once.
