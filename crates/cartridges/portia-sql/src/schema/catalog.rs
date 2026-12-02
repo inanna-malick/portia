@@ -332,6 +332,12 @@ impl ColumnSchema {
         self.constraint.is_primary_key()
     }
 
+    /// A nullable SQLite primary key may be omitted in a rowid table.
+    pub const fn requires_explicit_insert_key(&self) -> bool {
+        matches!(self.constraint, ColumnConstraint::PrimaryKey)
+            && self.generation.requires_explicit_pk_insert()
+    }
+
     pub(crate) fn ddl_type_and_constraint(&self, composite_pk: bool) -> String {
         if self.is_primary_key() && !composite_pk {
             // INTEGER PRIMARY KEY would turn a nullable SQLite integer key into a rowid alias.

@@ -187,7 +187,7 @@ fn compile_required_pk_terms(
     let mut seen_pk_keys = BTreeSet::new();
     let mut req_pk_cols = Vec::new();
     for col in insertable_cols {
-        if col.is_primary_key() && col.generation.requires_explicit_pk_insert() {
+        if col.requires_explicit_insert_key() {
             let key = column_homonym_key(col.name.trim(), dialect);
             if seen_pk_keys.insert(key) {
                 req_pk_cols.push(*col);
@@ -838,7 +838,7 @@ insert_pg_num_val: ADD_OP? insert_pg_num_atom ( ARITH_OP insert_pg_num_atom )*
                                 out,
                                 concat!(
                                     "insert_open_{cap}_t{i}{param}\t: {col} ( \")\" insert_after_cols_{cap}{param} | \",\" insert_open_ov_t{i}{param} )\n",
-                                    "insert_open_ov_t{i}{param}\t: {col} ( \")\" insert_open_ov_t{i}{param} | \")\" insert_after_cols_overflow{param} )"
+                                    "insert_open_ov_t{i}{param}\t: {col} ( \",\" insert_open_ov_t{i}{param} | \")\" insert_after_cols_overflow{param} )"
                                 ),
                                 cap = exact_cap,
                                 param = param,

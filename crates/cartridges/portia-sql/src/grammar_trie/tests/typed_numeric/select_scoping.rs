@@ -134,6 +134,60 @@ fn fifth_disclosure_keeps_direct_owners_and_binds_arithmetic_before_execution() 
 }
 
 #[test]
+fn fifth_disclosure_defers_projected_correlation_ownership_to_the_binder() {
+    let mut driver = crate::LiveSqlSessionDriver::from_setup_sql(
+        "CREATE TABLE t1(id INTEGER PRIMARY KEY,v INTEGER,outer_value INTEGER);
+         CREATE TABLE t2(id INTEGER PRIMARY KEY,v INTEGER);
+         CREATE TABLE t3(id INTEGER PRIMARY KEY,v INTEGER);
+         CREATE TABLE t4(id INTEGER PRIMARY KEY,v INTEGER);
+         CREATE TABLE t5(id INTEGER PRIMARY KEY,v INTEGER,outer_value INTEGER);
+         INSERT INTO t1 VALUES(1,2,7);
+         INSERT INTO t2 VALUES(1,10);
+         INSERT INTO t3 VALUES(1,7),(2,11);",
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    ).unwrap();
+    driver.mark_all_tables_probed().unwrap();
+    let (_, schemas) = driver.inspect_epistemic_schema_state().unwrap();
+    let source = extract_lark(driver.payload_grammar_spec(Mode::Read).unwrap());
+    let (_, close) = portia_core::relay::format_assistant_turn_payload_framing("", Mode::Read, "");
+    let cases = [
+        ("outer_value", Some(14)),
+        ("t1.outer_value", Some(14)),
+        ("t5.outer_value", None),
+        ("t3.v", Some(22)),
+    ].map(|(operand, result)| {
+        let sql = format!("SELECT SUM(t1.v*(SELECT MAX(t3.v) FROM t3 WHERE t3.v={operand})) FROM t1 JOIN t2 ON t1.id=t2.id;");
+        assert_eq!(crate::bind_sql_for_dialect(&sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(), result.is_some(), "{sql}");
+        let actual = driver.backend().query_readonly(&sql, Default::default(), None);
+        match result {
+            Some(value) => assert_eq!(actual.unwrap().rows, vec![vec![serde_json::json!(value)]], "{sql}"),
+            None => {
+                assert!(actual.is_err(), "{sql}");
+                let response = driver.execute_turn(Mode::Read, &sql, |_| unreachable!());
+                assert!(!response.ok, "{sql}");
+                assert!(response.error.unwrap().starts_with("GrammarTrieValidationError:"));
+                assert_eq!(driver.task_db_reads_executed(), 0);
+            }
+        }
+        format!("{sql}{close}")
+    });
+    let mut tokenizers = vec![synthetic_sql_tokenizer()];
+    if let Some((_, qwen)) = cached_qwen35_tokenizer() {
+        tokenizers.push(qwen);
+    } else {
+        assert!(std::env::var_os("PORTIA_REQUIRE_QWEN_TOKENIZER").is_none(), "Qwen tokenizer fixture required");
+    }
+    let limits = lark_bpe_proptest::worker_parser_limits();
+    for tokenizer in tokenizers {
+        let verifier = GrammarVerifier::with_limits(tokenizer, GrammarUnderTest::Lark(source.clone()), limits.clone()).unwrap();
+        for sql in &cases {
+            let verdict = verifier.verify_str_with_item_ceiling(sql, limits.step_max_items).unwrap();
+            assert!(verdict.is_accepted(), "{sql}: {verdict:?}");
+        }
+    }
+}
+
+#[test]
 fn multi_operand_physical_projection_qwen_masks() {
     use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier::*};
     let Some((path, tokenizer)) = cached_qwen35_tokenizer() else {
@@ -434,6 +488,46 @@ fn wide_physical_scopes_remain_binder_checked() {
             valid,
             "{sql}"
         );
+    }
+}
+
+#[test]
+fn catalog_spelling_aliases_use_standard_grouped_projection_states() {
+    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
+
+    let schemas = [
+        TableSchema::new("entries", vec![col_pk("id", "INTEGER"), col_nn("v", "INTEGER")]),
+        TableSchema::new("labels", vec![col_pk("id", "INTEGER"), col_nn("label", "TEXT")]),
+    ];
+    let tokenizer = cached_qwen35_tokenizer().map_or_else(synthetic_sql_tokenizer, |(_, tok)| tok);
+    for dialect in [SqlDialectKind::Sqlite, SqlDialectKind::Postgres] {
+        let lark = specialize_portable_lark_for_schemas_with_tier(
+            &schemas, "start: select_stmt \";\"", Mode::Read, dialect, &[], None,
+            ReadGrammarTier::AnalyticalWithCteAndAliases,
+        );
+        let limits = lark_bpe_proptest::worker_parser_limits();
+        let verifier = GrammarVerifier::with_limits(
+            tokenizer.clone(), GrammarUnderTest::Lark(extract_lark(lark)), limits.clone(),
+        ).unwrap();
+        for (sql, accepted) in [
+            ("SELECT ABS(labels.v)+1 FROM entries AS labels;", true),
+            ("SELECT ABS(fresh.v)+1 FROM entries AS fresh;", true),
+            ("SELECT COUNT(labels.v) FROM entries AS labels;", true),
+            ("SELECT labels.v,COUNT(labels.v) FROM entries AS labels GROUP BY labels.v;", true),
+            ("SELECT fresh.v,COUNT(fresh.v) FROM entries AS fresh GROUP BY fresh.v;", true),
+            ("SELECT labels.v,COUNT(labels.v) FROM entries AS labels;", false),
+            ("SELECT COUNT(labels.v),labels.v FROM entries AS labels;", false),
+            ("SELECT fresh.v,COUNT(fresh.v) FROM entries AS fresh;", false),
+            ("SELECT labels.label FROM entries AS labels;", false),
+            ("SELECT ABS(labels.v)+1 FROM entries AS fresh;", false),
+        ] {
+            let verdict = verifier.verify_str_with_item_ceiling(sql, limits.step_max_items)
+                .unwrap_or_else(|err| panic!("{dialect:?} {sql}: {err}"));
+            assert_eq!(verdict.is_accepted(), accepted, "{dialect:?} {sql}: {verdict:?}");
+            if accepted {
+                crate::bind_sql_for_dialect(sql, dialect, Some(&schemas)).unwrap();
+            }
+        }
     }
 }
 
@@ -1269,6 +1363,12 @@ fn wide_insert_above_32_cols_kleene_values_and_composite_integer_pks_hold() {
     let wide_36 = make_wide_table("deep_dungeon_36", 36);
     let wide_55 = make_wide_table("boss_floor_55", 55);
     let wide_85 = make_wide_table("mega_overflow_85", 85);
+    let mut heap = make_wide_table("heap", 82);
+    heap.columns[0] = col_nn("row_id", "INTEGER");
+    let compound = TableSchema::new(
+        "compound",
+        ["a", "b", "c", "d", "e"].map(|name| col_pk(name, "TEXT")).to_vec(),
+    );
     let composite_without_rowid = TableSchema::new(
         "composite_kv",
         vec![
@@ -1286,6 +1386,8 @@ fn wide_insert_above_32_cols_kleene_values_and_composite_integer_pks_hold() {
         wide_36,
         wide_55,
         wide_85,
+        heap,
+        compound,
         composite_without_rowid,
         pure_junction,
     ];
@@ -1321,6 +1423,10 @@ fn wide_insert_above_32_cols_kleene_values_and_composite_integer_pks_hold() {
         name: "wide_insert_kleene_and_composite_pk_write".into(),
         grammar: GrammarUnderTest::Lark(write_lark),
         must_accept: vec![
+            format!("INSERT INTO heap ({}) VALUES ({});", explicit_cols(80), explicit_vals(80)),
+            format!("INSERT INTO heap ({}) VALUES ({});", explicit_cols(81), explicit_vals(81)),
+            format!("INSERT INTO heap ({}) VALUES ({});", explicit_cols(82), explicit_vals(82)),
+            "INSERT INTO compound(e,d,c,b,a) VALUES ('e','d','c','b','a');".into(),
             // 36-col (`DeepDungeon`) & 55-col (`ExtremeBossFloor`) positional and explicit INSERTs:
             format!(
                 "INSERT INTO deep_dungeon_36 VALUES ({});",

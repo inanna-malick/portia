@@ -1,5 +1,6 @@
 //! A catalog spelling used as a correlation name denotes the declared source.
 //! Keep its column type, declaration and wildcard fence in the same production.
+use super::super::mealy_heads::{emit_single_head_mealy_select, emit_wildcard_gated_mealy_select};
 use super::CompiledReadRelationSpec;
 use std::fmt::Write;
 
@@ -40,31 +41,39 @@ pub(super) fn emit(
             if columns.is_empty() {
                 columns.push("any_name".into());
             }
-            let _ = writeln!(
-                out,
-                "{scope}_field: {table} \".\" ( {} )",
-                columns.join(" | ")
-            );
-            let _ = write!(
-                out,
-                "{scope}_value: {scope}_field | count_open K_DISTINCT? {scope}_field \")\""
-            );
+            // The field and all source continuations share the same declaration.
+            // Use the ordinary projection states to decide when GROUP BY is required.
+            let _ = writeln!(out, "{scope}_field: {table} \".\" ( {} )", columns.join(" | "));
+            let mut scalars = vec![format!("{scope}_field")];
+            let mut aggregates = vec![format!("count_open K_DISTINCT? {scope}_field \")\"")];
             if let Some(col) = &source.num_term_name {
-                let _ = write!(out, " | NUM_FUNC1_OPEN {table} \".\" {col} \")\" | agg_open K_DISTINCT? {table} \".\" {col} \")\"");
+                let _ = writeln!(out, "{scope}_numeric: {table} \".\" {col} | NUM_FUNC1_OPEN {table} \".\" {col} \")\"");
+                scalars.push(format!("{scope}_numeric ( arg_arith_op ( {scope}_numeric | ADD_OP? NUMERIC_LITERAL ) )*"));
+                aggregates.push(format!("agg_open K_DISTINCT? {table} \".\" {col} \")\""));
             }
             if let Some(col) = &source.text_term_name {
-                let _ = write!(out, " | STR_FUNC1_OPEN {table} \".\" {col} \")\"");
+                scalars.push(format!("STR_FUNC1_OPEN {table} \".\" {col} \")\""));
             }
-            let _ = writeln!(
-                out,
-                "\n{scope}_item: {scope}_value col_alias_opt | {table} \".\" \"*\""
-            );
-            let _ = writeln!(out, "{scope}_where: K_WHERE {scope}_value ( cmp_op literal_value | IS_PRED )\n{scope}_end: ( K_ORDER K_BY {scope}_field SORT_DIR? )? limit_tail?");
-            let head = format!("K_SELECT SELECT_MODIFIER? {scope}_item ( \",\" {scope}_item ){{0,11}} K_FROM {actual} {p}_decl");
+            let _ = writeln!(out, "{scope}_value: {}\n{scope}_agg_value: {}", scalars.join(" | "), aggregates.join(" | "));
+            let _ = writeln!(out, "{scope}_scalar: {scope}_value col_alias_opt\n{scope}_agg: {scope}_agg_value col_alias_opt");
+            let wildcard = format!("{table} \".\" \"*\"");
+            let scalar = format!("{scope}_item");
+            let aggregate = format!("{scope}_agg");
+            let any = format!("{scope}_any");
+            let _ = writeln!(out, "{scalar}: {scope}_scalar | {wildcard}\n{any}: {scalar} | {aggregate}");
+            let _ = writeln!(out, "{scope}_from: K_FROM {actual} {p}_decl\n{scope}_where: K_WHERE {scope}_value ( cmp_op literal_value | IS_PRED )\n{scope}_group: K_GROUP K_BY {scope}_field ( \",\" {scope}_field ){{0,4}}\n{scope}_end: ( K_ORDER K_BY {scope}_field SORT_DIR? )? limit_tail?");
+            let ordinary = format!("{scope}_ordinary_from");
+            let grouped = format!("{scope}_grouped_from");
+            let _ = writeln!(out, "{ordinary}: {scope}_from {scope}_where? {scope}_group? {scope}_end\n{grouped}: {scope}_from {scope}_where? {scope}_group {scope}_end");
+            let prefix = format!("{scope}_");
             if source.unscoped_wildcard_seen {
-                let _ = writeln!(out, "{scope}_ordinary: {scope}_value col_alias_opt\n{scope}: {head} {scope}_where {scope}_end | K_SELECT SELECT_MODIFIER? {scope}_ordinary ( \",\" {scope}_ordinary ){{0,11}} K_FROM {actual} {p}_decl {scope}_where? {scope}_end");
+                let filtered = format!("{scope}_wild_from");
+                let _ = writeln!(out, "{filtered}: {scope}_from {scope}_where {scope}_group? {scope}_end");
+                emit_wildcard_gated_mealy_select(out, &scope, &prefix, &format!("{scope}_scalar"), &wildcard,
+                    &aggregate, &any, &ordinary, &filtered, &ordinary, &grouped);
             } else {
-                let _ = writeln!(out, "{scope}: {head} {scope}_where? {scope}_end");
+                emit_single_head_mealy_select(out, &scope, &prefix, &scalar, &aggregate,
+                    &any, &ordinary, &ordinary, &grouped);
             }
             aliases.push(scope);
         }

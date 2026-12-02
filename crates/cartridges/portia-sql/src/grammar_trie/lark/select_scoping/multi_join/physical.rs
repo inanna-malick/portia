@@ -8,7 +8,7 @@ use super::super::{
     expr_family::emit_full_scoped_select_exprs,
     mealy_heads::{emit_capped_projection, emit_from_tails_ord_and_core},
     AllSchemasUsing, CompiledReadRelationSpec, DiscoveredUsingPair, PhysicalScope,
-    ScopedColumnTyping, SubqueryBudget, MAX_SCOPED_QUALIFIER_RELATIONS,
+    ScopedColumnTyping, SubqueryBudget, MAX_EXACT_PROJECTION_RELATIONS, MAX_SCOPED_QUALIFIER_RELATIONS,
 };
 use crate::{schema::TableSchema, SqlDialectKind};
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,11 +18,6 @@ use std::fmt::Write as _;
 // and one per relation for self-FK aliases. USING keys occupy the remaining bits.
 const USING_OFFSET: usize = 2 * MAX_SCOPED_QUALIFIER_RELATIONS;
 const MAX_USING_KEYS: usize = u64::BITS as usize - USING_OFFSET;
-
-// Pre-FROM expressions are specialized for every reachable source frame up
-// to this size. Larger catalogs share computed fields and bind their owners
-// once the full SQL statement is available.
-const MAX_EXACT_PROJECTION_RELATIONS: usize = 4;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct TableIdx(u8);

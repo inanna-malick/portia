@@ -45,7 +45,6 @@ impl ProjectionKind {
 fn catalog_fields(
     out: &mut String,
     operands: &[Operand],
-    relations: &[CompiledReadRelationSpec],
     dialect: SqlDialectKind,
     analytical: bool,
 ) {
@@ -58,7 +57,7 @@ fn catalog_fields(
     };
     let typing = ScopedColumnTyping {
         dialect,
-        physical_scope: Some(PhysicalScope::Visible((1 << relations.len()) - 1)),
+        physical_scope: Some(PhysicalScope::DisclosedCatalog),
         num_col_ref_rhs: columns(0),
         non_num_col_ref_rhs: columns(1),
         text_col_ref_rhs: columns(2),
@@ -241,7 +240,7 @@ pub(in super::super) fn emit(
     dialect: SqlDialectKind,
     analytical: bool,
 ) {
-    catalog_fields(out, operands, relations, dialect, analytical);
+    catalog_fields(out, operands, dialect, analytical);
     let all = operands.iter().fold(0, |bits, op| bits | op.bit);
     for (root, ending) in [("pn_core", "core"), ("pn_ordered", "ord")] {
         joined_from(out, sources, relations, all, ending);

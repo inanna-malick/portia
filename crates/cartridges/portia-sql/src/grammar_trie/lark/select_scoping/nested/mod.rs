@@ -4,7 +4,7 @@
 use super::super::{
     keywords_and_idents::compile_schema_ident_terminal, numeric_exprs::column_homonym_key,
 };
-use super::{CompiledReadRelationSpec, SqlDialectKind, SubqueryBudget};
+use super::{CompiledReadRelationSpec, SqlDialectKind, SubqueryBudget, MAX_EXACT_PROJECTION_RELATIONS};
 use crate::schema::TableSchema;
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -19,7 +19,7 @@ pub(super) fn emit(
     let has_unread = relations.iter().any(|relation| relation.allowed_single);
     let mut sources = Vec::new();
     for mask in 1..limit {
-        emit_values(out, relations, mask, dialect, schemas);
+        emit_values(out, relations, Columns::Visible(mask), dialect, schemas);
         if mask.count_ones() == 1 {
             sources.push((
                 mask,
@@ -56,6 +56,22 @@ pub(super) fn emit(
             (mask.count_ones() > 1).then_some((name, exact, mask))
         })
         .collect();
+    // A computed field over a larger catalog has no outer FROM witness yet.
+    // Keep each qualified pair and bare spelling as a candidate. The binder
+    // chooses its nearest owner after it has seen both FROM clauses.
+    if relations.len() > MAX_EXACT_PROJECTION_RELATIONS {
+        emit_values(out, relations, Columns::Catalog, dialect, schemas);
+        let frames: Vec<_> = sources.iter().map(|(_, source)| source.as_str()).collect();
+        for budget in SubqueryBudget::ALL {
+            let depth = budget.prefix();
+            let tail = format!(
+                "K_FROM ( {} ) nested_{depth}tail_catalog",
+                source_choices(&frames, depth)
+            );
+            let _ = writeln!(out, "nested_{depth}scalar_catalog: K_SELECT SELECT_MODIFIER? nested_scalar_item_catalog col_alias_opt {tail}");
+            let _ = writeln!(out, "nested_{depth}exists_catalog: K_SELECT SELECT_MODIFIER? nested_exists_items_catalog {tail}");
+        }
+    }
     for budget in SubqueryBudget::ALL {
         let depth = budget.prefix();
         for outer in 0..limit {
@@ -183,13 +199,23 @@ fn append_shadowed_projections(
     }
 }
 
+#[derive(Clone, Copy)]
+enum Columns {
+    Visible(u8),
+    Catalog,
+}
+
 fn emit_values(
     out: &mut String,
     relations: &[CompiledReadRelationSpec],
-    mask: u8,
+    scope: Columns,
     dialect: SqlDialectKind,
     schemas: &[&TableSchema],
 ) {
+    let (mask, suffix) = match scope {
+        Columns::Visible(mask) => (mask, mask.to_string()),
+        Columns::Catalog => ((1 << relations.len()) - 1, String::from("catalog")),
+    };
     let mut numbers = Vec::new();
     let mut texts = Vec::new();
     let mut booleans = Vec::new();
@@ -210,7 +236,7 @@ fn emit_values(
         }
         let table = &relation.tbl_term_name;
         wildcards.push(format!("{table} \".\" \"*\""));
-        let overlaps = relation
+        let overlaps = matches!(scope, Columns::Visible(_)) && relation
             .col_keys
             .iter()
             .any(|key| owners.get(key.as_str()) != Some(&1));
@@ -271,7 +297,7 @@ fn emit_values(
         if choices.is_empty() {
             continue;
         }
-        let field = format!("nested_{class}_{mask}");
+        let field = format!("nested_{class}_{suffix}");
         let value = format!("{field}_value");
         let _ = writeln!(
             out,
@@ -296,12 +322,12 @@ fn emit_values(
     if fields.is_empty() {
         fields.push("column_name".into());
     }
-    let field = format!("nested_field_{mask}");
+    let field = format!("nested_field_{suffix}");
 
     let _ = writeln!(out, "{field}: {}", fields.join(" | "));
     let _ = write!(
         out,
-        "nested_scalar_item_{mask}: {field} | count_open ( \"*\" | K_DISTINCT? {field} ) \")\""
+        "nested_scalar_item_{suffix}: {field} | count_open ( \"*\" | K_DISTINCT? {field} ) \")\""
     );
     if !measures.is_empty() {
         let _ = write!(
@@ -313,15 +339,15 @@ fn emit_values(
     out.push('\n');
     let _ = writeln!(
         out,
-        "nested_exists_item_{mask}: {field} col_alias_opt | {} | \"*\"",
+        "nested_exists_item_{suffix}: {field} col_alias_opt | {} | \"*\"",
         wildcards.join(" | ")
     );
-    let _ = writeln!(out, "nested_exists_items_{mask}: \"1\" | nested_exists_item_{mask} ( \",\" nested_exists_item_{mask} ){{0,5}}");
-    let order_term = format!("nested_order_term_{mask}");
+    let _ = writeln!(out, "nested_exists_items_{suffix}: \"1\" | nested_exists_item_{suffix} ( \",\" nested_exists_item_{suffix} ){{0,5}}");
+    let order_term = format!("nested_order_term_{suffix}");
     let _ = writeln!(out, "{order_term}: {field} SORT_DIR?");
     let _ = writeln!(
         out,
-        "nested_order_{mask}: K_ORDER K_BY {order_term} ( \",\" {order_term} ){{0,4}}"
+        "nested_order_{suffix}: K_ORDER K_BY {order_term} ( \",\" {order_term} ){{0,4}}"
     );
     let any_allowed = relations.iter().any(|r| r.allowed_single);
     for budget in SubqueryBudget::ALL {
@@ -331,10 +357,10 @@ fn emit_values(
         if budget != SubqueryBudget::NoCalls {
             alternatives.extend(scalar_tests.iter().cloned());
         }
-        let predicate = format!("nested_{depth}pred_{mask}");
+        let predicate = format!("nested_{depth}pred_{suffix}");
         alternatives.push(format!("\"(\" {predicate} \")\""));
-        alternatives.push(format!("EXISTS_OPEN nested_{depth}exists_{mask} \")\""));
-        alternatives.push(format!("{field} IN_OP nested_{depth}scalar_{mask} \")\""));
+        alternatives.push(format!("EXISTS_OPEN nested_{depth}exists_{suffix} \")\""));
+        alternatives.push(format!("{field} IN_OP nested_{depth}scalar_{suffix} \")\""));
         // A single visible relation has a complete typed expression with this
         // same remaining call budget. Recursing into a SELECT cannot reset it.
         for (index, relation) in relations.iter().enumerate() {
@@ -342,12 +368,12 @@ fn emit_values(
                 alternatives.push(format!("s{index}_sc_{expression}"));
             }
         }
-        let condition = format!("nested_{depth}condition_{mask}");
+        let condition = format!("nested_{depth}condition_{suffix}");
         let _ = writeln!(out, "{condition}: {}", alternatives.join(" | "));
         let _ = writeln!(
             out,
             "{predicate}: K_NOT? {condition} ( BOOL_LOGIC_OP K_NOT? {condition} ){{0,4}}"
         );
-        let _ = writeln!(out, "nested_{depth}tail_{mask}: ( K_WHERE {predicate} )? nested_order_{mask}? subq_limit_opt");
+        let _ = writeln!(out, "nested_{depth}tail_{suffix}: ( K_WHERE {predicate} )? nested_order_{suffix}? subq_limit_opt");
     }
 }

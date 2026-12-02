@@ -235,6 +235,21 @@ pub(super) fn bind_insert_ast(
                 insert_targets.push(column);
             }
         }
+        if !ins.columns.is_empty() || ins.source.is_none() {
+            let missing: Vec<_> = target_sc
+                .columns
+                .iter()
+                .filter(|c| c.requires_explicit_insert_key())
+                .filter(|c| !seen_insert_cols.contains(&normalize_schema_column_name(&c.name, dialect)))
+                .map(|c| c.name.as_str())
+                .collect();
+            if !missing.is_empty() {
+                return Err(SqlBindError::Schema(format!(
+                    "INSERT INTO `{target_tbl}` omits required primary-key columns: {}",
+                    missing.join(", ")
+                )));
+            }
+        }
         if ins.columns.is_empty() && !target_sc.columns.is_empty() {
             if let Some(source) = &ins.source {
                 if let Some(blocked) = target_sc.columns.iter().find(|c| {

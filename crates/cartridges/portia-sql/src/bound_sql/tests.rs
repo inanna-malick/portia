@@ -550,3 +550,33 @@ fn positional_insert_records_writable_targets_without_claiming_explicit_columns(
         assert!(write.insert_columns.unwrap().explicit_columns.is_empty());
     }
 }
+
+#[test]
+fn insert_binds_every_required_catalog_key_before_requesting_consent() {
+    let db =
+        crate::SqlxMultiDbBackend::open_with_mode(crate::DbTarget::SqliteMemory, false).unwrap();
+    for ddl in [
+        "CREATE TABLE pairs(a TEXT, b TEXT, c TEXT, d TEXT, e TEXT, issued INTEGER DEFAULT 1, PRIMARY KEY(a,b,c,d,e,issued)) WITHOUT ROWID",
+        "CREATE TABLE legacy(key TEXT PRIMARY KEY, label TEXT)",
+        "CREATE TABLE automatic(id INTEGER PRIMARY KEY, label TEXT)",
+    ] {
+        db.execute_raw_setup(ddl).unwrap();
+    }
+    let schemas = db.discover_schemas_metadata().unwrap();
+    let bind = |sql: &str| bind_sql_for_dialect(sql, db.dialect(), Some(&schemas));
+    for (missing, sql) in [
+        ("d", "INSERT INTO pairs(a,b,c,e) VALUES ('a','b','c','e')"),
+        ("e", "INSERT INTO pairs(a,b,c,d) SELECT 'a','b','c','d'"),
+        ("a, b, c, d, e", "INSERT INTO pairs DEFAULT VALUES"),
+    ] {
+        let error = bind(sql).unwrap_err().to_string();
+        assert!(error.ends_with(&format!("primary-key columns: {missing}")), "{sql}: {error}");
+    }
+    for sql in [
+        "INSERT INTO pairs(E,c,b,d,a) VALUES ('e','c','b','d','a')",
+        "INSERT INTO legacy(label) VALUES ('l')",
+        "INSERT INTO automatic(label) VALUES ('a')",
+    ] {
+        assert!(bind(sql).is_ok(), "{sql}");
+    }
+}

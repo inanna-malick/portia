@@ -32,6 +32,8 @@ pub(super) use expr_family::{
 
 /// Speculate physical FROM membership only while the catalog fits six bits.
 pub(super) const MAX_SCOPED_QUALIFIER_RELATIONS: usize = 6;
+/// Above this size the physical SELECT list shares computed fields across JOIN frames.
+pub(super) const MAX_EXACT_PROJECTION_RELATIONS: usize = 4;
 pub(super) const MAX_PRE_FROM_PER_TABLE_SELECT_RELATIONS: usize = 4;
 pub(super) const MAX_SELECT_PROJECTION_COLS: usize = 12;
 const MAX_USING_PAIRS: usize = 36;
@@ -57,6 +59,9 @@ pub(super) struct ScopedColumnTyping {
 pub(super) enum PhysicalScope {
     Visible(u8),
     JoinedFrame,
+    /// A five- or six-table computed projection has not consumed its outer
+    /// FROM. Its correlated names are candidates for the completed SQL binder.
+    DisclosedCatalog,
 }
 
 /// A subquery inherits the number of scalar function or CAST calls available
@@ -109,6 +114,9 @@ impl ScopedColumnTyping {
             }
             Some(PhysicalScope::JoinedFrame) => {
                 format!("( {ordinary} | pne_nested_{depth}{kind} )")
+            }
+            Some(PhysicalScope::DisclosedCatalog) => {
+                format!("( {ordinary} | nested_{depth}{kind}_catalog )")
             }
             None => ordinary.to_owned(),
         }
