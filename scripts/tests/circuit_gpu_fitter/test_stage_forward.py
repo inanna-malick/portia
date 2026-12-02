@@ -569,12 +569,19 @@ class StageForwardTests(unittest.TestCase):
         self.assert_observations(result)
 
 
-def write_sql_checkpoint(path, tokenizer_snapshot=None, *, clipboard_host=False, separable_router=False):
+def write_sql_checkpoint(path, tokenizer_snapshot=None, *, clipboard_host=False, separable_router=False,
+                         payload_read_tables=None):
     """Construct the tiny stock PostThinkDirect checkpoint used by the CLI/harvest integration tests."""
     from tests.hf_release.sql_tokenizer import MODE_LABELS, SQL_OBSERVATIONS, USER_ROLE, write_sql_tokenizer
 
     path = Path(path)
-    tokenizer, ids = write_sql_tokenizer(path, tokenizer_snapshot)
+    extra_lexemes = ()
+    if payload_read_tables is not None:
+        from tests.circuit_gpu_fitter.payload_read import configure_payload_read, payload_lexemes
+        if tokenizer_snapshot is not None or separable_router:
+            raise ValueError("the payload read fixture requires its generated tokenizer and untied output head")
+        extra_lexemes = payload_lexemes(payload_read_tables)
+    tokenizer, ids = write_sql_tokenizer(path, tokenizer_snapshot, extra_lexemes=extra_lexemes)
     hidden = 32
     layers = ["full_attention"] * 3
     if clipboard_host:
@@ -590,7 +597,9 @@ def write_sql_checkpoint(path, tokenizer_snapshot=None, *, clipboard_host=False,
     model = Qwen3_5ForCausalLM(cfg).to(torch.bfloat16).eval()
     markers = [USER_ROLE, "<tool_response>", *SQL_OBSERVATIONS]
     colon, = tokenizer.encode(":", add_special_tokens=False)
-    if separable_router:
+    if payload_read_tables is not None:
+        configure_payload_read(model, tokenizer, payload_read_tables)
+    elif separable_router:
         configure_sql_verb_attention(model, tokenizer, MODE_LABELS)
     else:
         with torch.no_grad():
@@ -656,6 +665,9 @@ def write_sql_checkpoint(path, tokenizer_snapshot=None, *, clipboard_host=False,
     if separable_router:
         record["observation_features"] = {word: 6 + i for i, word in enumerate(("user", "SHOW TABLES", "DESCRIBE", "SELECT"))}
         del record["stage_transport"]
+    elif payload_read_tables is not None:
+        record["observation_features"] = {"SELECT": 8, "prior_describe_list": 16}
+        del record["stage_transport"]
     (path / "stage_fixture.json").write_text(json.dumps(record, indent=2) + "\n")
     return record
 
@@ -706,7 +718,7 @@ def configure_sql_verb_attention(model, tokenizer, modes):
         emb[close, 0] = 6
 
 
-def verify_worker_history(checkpoint, cartridge, history_path, required_bank="ThinkingStance"):
+def verify_worker_history(checkpoint, cartridge, history_path, required_bank="ThinkingStance", payload_fork=None):
     """Run a supplied physical history through the normal released Qwen bank resolver and KV slot."""
     from qwen_worker.engine import LiveQwen35Engine
     from qwen_worker.protocol import handle_worker_request
@@ -735,8 +747,20 @@ def verify_worker_history(checkpoint, cartridge, history_path, required_bank="Th
         if (list(slot.session_token_ids) != expected_ids or list(slot.session_token_banks) != expected_banks
                 or required_bank not in expected_banks or slot.past_key_values is None):
             raise ValueError(f"live KV differs from the registered {required_bank} history")
-        return {"world_id": history["world_id"], "verified_bank_release_sha256": release.replay_sha256,
-                "token_ids": list(slot.session_token_ids), "effective_banks": list(slot.session_token_banks)}
+        result = {"world_id": history["world_id"], "verified_bank_release_sha256": release.replay_sha256,
+                  "token_ids": list(slot.session_token_ids), "effective_banks": list(slot.session_token_banks)}
+        if payload_fork is not None:
+            proof = json.loads(Path(payload_fork).read_bytes())
+            preferred_ids = engine.tokenizer.encode(proof["reference_wire"], add_special_tokens=False)
+            observed_ids = proof["observed_ids"]
+            position = next(i for i, (a, b) in enumerate(zip(preferred_ids, observed_ids)) if a != b)
+            preferred, sampled = preferred_ids[position], observed_ids[position]
+            if (position != proof["position"] or position == 0 or [preferred, sampled] != proof["pair"]
+                    or expected_ids[-position:] != observed_ids[:position] or expected_banks[-1] != required_bank):
+                raise ValueError("loaded worker tokenizer or KV differs from the sealed interior fork")
+            logits = slot.last_logits.float()
+            result["payload_margin"] = (logits[preferred] - logits[sampled]).item()
+        return result
     finally:
         engine.close()
 
@@ -845,9 +869,18 @@ if __name__ == "__main__":
         parser.add_argument("--tokenizer-snapshot", type=Path)
         parser.add_argument("--clipboard-host", action="store_true")
         parser.add_argument("--separable-router", action="store_true")
+        parser.add_argument("--payload-read-fork", action="store_true")
+        parser.add_argument("--bank-lexicon", type=Path, help="JSON array of public table names for the payload reader")
         options = parser.parse_args()
+        if options.payload_read_fork != (options.bank_lexicon is not None):
+            parser.error("--payload-read-fork and --bank-lexicon must be supplied together")
+        tables = None
+        if options.payload_read_fork:
+            from tests.circuit_gpu_fitter.payload_read import public_tables
+            tables = public_tables(options.bank_lexicon)
         print(json.dumps(write_sql_checkpoint(options.write_checkpoint, options.tokenizer_snapshot,
-                                              clipboard_host=options.clipboard_host, separable_router=options.separable_router), sort_keys=True))
+                                              clipboard_host=options.clipboard_host, separable_router=options.separable_router,
+                                              payload_read_tables=tables), sort_keys=True))
     elif "--verify-export" in sys.argv:
         from argparse import ArgumentParser
         parser = ArgumentParser()
@@ -862,10 +895,12 @@ if __name__ == "__main__":
         from argparse import ArgumentParser
         parser = ArgumentParser()
         parser.add_argument("--verify-history", type=Path, required=True)
+        parser.add_argument("--payload-fork", type=Path)
         parser.add_argument("--checkpoint", type=Path, required=True)
         parser.add_argument("--cartridge", type=Path, required=True)
         parser.add_argument("--bank", default="ThinkingStance")
         options = parser.parse_args()
-        print(json.dumps(verify_worker_history(options.checkpoint, options.cartridge, options.verify_history, options.bank)))
+        print(json.dumps(verify_worker_history(options.checkpoint, options.cartridge, options.verify_history,
+                                               options.bank, options.payload_fork)))
     else:
         unittest.main()

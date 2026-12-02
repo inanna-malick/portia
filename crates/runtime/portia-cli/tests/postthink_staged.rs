@@ -26,6 +26,9 @@ use std::{
 #[path = "fit_fixtures/refit.rs"]
 mod refit;
 
+#[path = "fit_fixtures/payload.rs"]
+mod payload;
+
 fn json_file(path: &Path) -> Result<Value> {
     Ok(serde_json::from_slice(&fs::read(path)?)?)
 }
@@ -464,15 +467,7 @@ fn verify_unmodified_recipe(
     Ok(())
 }
 
-fn harvest_sql_roots(
-    repo: &Path,
-    cli: &Path,
-    checkpoint: &Path,
-    capture: &Path,
-    bank_writer: &str,
-) -> Result<()> {
-    let scripts = repo.join("scripts");
-    let py = std::env::var_os("PORTIA_PYTHON").unwrap_or_else(|| "python3".into());
+fn lab_executable(repo: &Path, cli: &Path) -> Result<PathBuf> {
     let lab = std::env::var_os("PORTIA_LAB_BIN")
         .map(PathBuf::from)
         .unwrap_or_else(|| cli.with_file_name("portia-lab"));
@@ -483,7 +478,10 @@ fn harvest_sql_roots(
             .args(["build", "-p", "portia-lab", "--jobs", "2"]);
         command(build)?;
     }
-    let bank = capture.with_extension("rooms.json");
+    Ok(lab)
+}
+
+fn write_calibration_roots(repo: &Path, bank_writer: &str, bank: &Path, lexicon: Option<&Path>) -> Result<()> {
     // A prebuilt lab libtest runs the same bank writer without taking Cargo's
     // build lock inside the timed operator proof.
     let mut generate = match std::env::var_os("PORTIA_LAB_TEST_BIN") {
@@ -496,13 +494,22 @@ fn harvest_sql_roots(
     };
     generate
         .current_dir(repo)
-        .env("PORTIA_POSTTHINK_SMOKE_BANK", &bank)
+        .env("PORTIA_POSTTHINK_SMOKE_BANK", bank)
         .args([
             "--ignored",
             "--exact",
             &format!("nursery_cmd::tests::oracle_capture_tests::{bank_writer}"),
         ]);
+    if let Some(path) = lexicon {
+        generate.env("PORTIA_POSTTHINK_TABLE_LEXICON", path);
+    }
     command(generate)?;
+    Ok(())
+}
+
+fn stock_nursery(repo: &Path, lab: &Path, checkpoint: &Path, bank: &Path) -> Command {
+    let scripts = repo.join("scripts");
+    let py = std::env::var_os("PORTIA_PYTHON").unwrap_or_else(|| "python3".into());
     let worker = format!(
         "{} {} --model-path {} --model-family Qwen/Qwen3.5-0.8B --cartridge-json none",
         portia_cli::worker::posix_shell_quote(&py.to_string_lossy()),
@@ -518,7 +525,7 @@ fn harvest_sql_roots(
         .args(["nursery", "--app", "sql", "--model"])
         .arg(checkpoint)
         .arg("--load-bank-json")
-        .arg(&bank)
+        .arg(bank)
         .args([
             "--synth-user",
             "deterministic",
@@ -534,9 +541,22 @@ fn harvest_sql_roots(
             "1",
             "--worker-cmd",
         ])
-        .arg(worker)
-        .arg("--oracle-capture-out")
-        .arg(capture);
+        .arg(worker);
+    cmd
+}
+
+fn harvest_sql_roots(
+    repo: &Path,
+    cli: &Path,
+    checkpoint: &Path,
+    capture: &Path,
+    bank_writer: &str,
+) -> Result<()> {
+    let lab = lab_executable(repo, cli)?;
+    let bank = capture.with_extension("rooms.json");
+    write_calibration_roots(repo, bank_writer, &bank, None)?;
+    let mut cmd = stock_nursery(repo, &lab, checkpoint, &bank);
+    cmd.arg("--oracle-capture-out").arg(capture);
     command(cmd)?;
     Ok(())
 }
