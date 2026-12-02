@@ -163,7 +163,12 @@ pub(in crate::grammar_trie::lark) fn emit_window(
     measure: &str,
     order: &str,
 ) {
-    let _ = writeln!(out, "{prefix}window: ranking_call K_OVER {prefix}win_rank_order \")\" | {prefix}win_call K_OVER ( {prefix}win_rank_order | {prefix}win_part )? \")\"\n{prefix}win_rank_order: ORDER_HEAD K_BY {prefix}win_order | {prefix}win_part K_ORDER K_BY {prefix}win_order\n{prefix}win_part: PARTITION_HEAD K_BY {expr} ( \",\" {expr} )*\n{prefix}win_order: {prefix}win_key ( \",\" {prefix}win_key )*\n{prefix}win_key: {order} SORT_DIR?\n{prefix}win_call: count_open ( \"*\" | {expr} ) \")\" | agg_open {measure} \")\" | LAG_LEAD_OPEN {expr} ( \",\" WINDOW_OFFSET ( \",\" {expr} )? )? \")\"");
+    let partition = format!(r#"PARTITION_HEAD K_BY {expr} ( "," {expr} )*"#);
+    let sort_key = format!("{order} SORT_DIR?");
+    let _ = writeln!(out, r#"{prefix}window: ranking_call K_OVER {prefix}win_rank_order ")" | {prefix}win_call K_OVER ( {prefix}win_rank_order | {partition} )? ")"
+{prefix}win_rank_order: ORDER_HEAD K_BY {prefix}win_order | {partition} K_ORDER K_BY {prefix}win_order
+{prefix}win_order: {sort_key} ( "," {sort_key} )*
+{prefix}win_call: count_open ( "*" | {expr} ) ")" | agg_open {measure} ")" | LAG_LEAD_OPEN {expr} ( "," WINDOW_OFFSET ( "," {expr} )? )? ")""#);
 }
 
 pub(in crate::grammar_trie::lark) fn emit_scoped_expr_family(
