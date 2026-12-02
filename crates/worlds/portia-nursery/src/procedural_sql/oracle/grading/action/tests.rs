@@ -113,10 +113,17 @@ fn rollout_sql_write_proves_excess_physical_effect_and_requires_disclosure_and_a
     let canonical = replay_lineage_on_live_driver(&tree, node.node_id()).unwrap();
     let pre = tempfile::NamedTempFile::new().unwrap();
     write_node_pre_state_sqlite_file(&tree.world, node, pre.path()).unwrap();
-    let [table, _, _, _, _, _, flag] =
-        crate::procedural_sql::schema::causal::domains::rollup::names(tree.world.operational())
-            .item;
-    let wrong = format!("UPDATE {table} SET {flag}=1 WHERE {flag}=0;");
+    let rollup =
+        crate::procedural_sql::schema::causal::domains::rollup::names(tree.world.operational());
+    let [table, id, _, _, _, _, flag] = rollup.item;
+    let base = rollup.key + rollup.rows;
+    // All three rows lie in the open period. Only the first two have successful receipts.
+    let wrong = format!(
+        "UPDATE {table} SET {flag}=1 WHERE {id} IN ({},{},{});",
+        base + 1,
+        base + 2,
+        base + 8
+    );
     let mut seen = false;
     replay_lineage_checking_target_steps(&tree, node.node_id(), |driver, i, step| {
         if step.mode != Mode::Write {
@@ -135,6 +142,9 @@ fn rollout_sql_write_proves_excess_physical_effect_and_requires_disclosure_and_a
             Ok(SessionInterruptReply::ApproveWrite)
         });
         assert!(obs.ok && approved, "{:?}", obs.error);
+        assert_eq!(obs.rows_affected, 3);
+        let candidate = driver.backend().clone_sqlite_isolated()?;
+        assert_eq!(execute_sqlite_statement(&candidate, committed_sql)?, 2);
         let observed = EvidenceTurn::from_recorded(
             ObservedTurnStep::accepted(Mode::Write, &wrong),
             &format_observation_wire_chunk(&obs)?,
