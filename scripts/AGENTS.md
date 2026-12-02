@@ -6,7 +6,7 @@
 
 `tests/hf_release/sql_tokenizer.py` writes the tokenizer-only Qwen3.5 SQL fixture used by the public scheduler and tiny stock checkpoint tests. It verifies registered wire token IDs and byte-level round trips before returning the tokenizer.
 
-The SQL wire reader and frontier index consume the ordered aggregate-warning, transaction and access trailers. The frontier room tag `sqlstate:01003` records a disclosed NULL-elimination warning on an actual read.
+The SQL wire reader and frontier index consume the ordered aggregate-warning, transaction and access trailers. The frontier room tag `sqlstate:01003` records a disclosed NULL-elimination warning on an actual read. Archived reports can have a comment-prefixed row-count footer, which the index checks against the visible rows.
 
 SQL Fisher fits consume worker-recorded token spans, physical SQL observations, and resolved banks. The Result payload forks at token 1, after `RETURN` and before ` rows` or ` empty`.
 

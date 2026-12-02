@@ -351,8 +351,11 @@ def index_eval_report_into_db(
                                 probed_set.add(sp[9:].strip().strip('"').lower())
                         elif canon_m == "Read":
                             r_cnt_t += 1
-                            body = obs_txt.removeprefix(OBS_OPEN).removesuffix(OBS_CLOSE)
+                            body = obs_txt.removeprefix(OBS_OPEN).removesuffix(OBS_CLOSE).removesuffix("\n")
                             lines, eliminated = sql_read_lines(body)
+                            # Older reports also commented the footer after a full table.
+                            if len(lines) >= 3 and lines[-1].startswith("-- ("):
+                                lines[-1] = lines[-1].removeprefix("-- ")
                             receipt = psql_read_count(lines)
                             if receipt is not None:
                                 count = receipt[0]
