@@ -113,7 +113,14 @@ pub(super) fn emit_subquery(
         ("", "")
     };
     let aggregate = projections[1];
-    let (physical_scalar, physical_exists) = if scoped_physical { (" | nested_scalar_0", " | nested_exists_0") } else { ("", "") };
+    let (physical_scalar, physical_exists) = if scoped_physical {
+        (
+            format!(" | nested_{prefix}scalar_0"),
+            format!(" | nested_{prefix}exists_0"),
+        )
+    } else {
+        Default::default()
+    };
     let _ = writeln!(out, "{prefix}exists_subquery_stmt: {sub}exists_list | K_SELECT SELECT_MODIFIER? \"1\" {sub}from_sc{extra_exists}{physical_exists}");
     let _ = writeln!(out, "{prefix}subquery_stmt: K_SELECT SELECT_MODIFIER? ( {single_expr} {sub}from_sc | {aggregate} {sub}from_agg ){extra_scalar}{physical_scalar}");
     let _ = writeln!(out, "{sub}source: K_FROM {prefix}join_clause ( K_WHERE {predicate} )?\n{sub}group: K_GROUP K_BY {group} ( \",\" {group} ){{0,4}} ( K_HAVING {having} )?");
