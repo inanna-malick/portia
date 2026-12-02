@@ -22,7 +22,6 @@ use std::{
     fs::File,
     io::{BufRead, BufReader},
     path::Path,
-    process::Command,
 };
 
 #[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -296,12 +295,10 @@ pub fn replay(
         request,
         expected_request_sha256,
         |args| {
-            let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts");
-            let python = std::env::var_os("PORTIA_PYTHON").unwrap_or_else(|| "python3".into());
-            let status = Command::new(python)
+            let backend = crate::cartridge_compile::gpu_fit::FitterBackend::discover()?;
+            let status = backend.command()?
                 .args(["-m", "mech_interp.circuit_gpu_fitter.stage_forward.shutter"])
                 .args(args)
-                .env("PYTHONPATH", scripts)
                 .env("HF_HUB_OFFLINE", "1")
                 .status()?;
             ensure!(status.success(), "stock recurrent shutter replay failed");

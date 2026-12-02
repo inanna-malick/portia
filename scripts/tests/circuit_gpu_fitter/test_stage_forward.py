@@ -1,6 +1,7 @@
 """Numerical stage observations on stock HF blocks using the public stage-forward entry point."""
 from copy import deepcopy
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -12,7 +13,7 @@ import unittest
 from unittest import mock
 
 import torch
-from safetensors.torch import load_file
+from safetensors.torch import load_file, save_file
 from transformers import Qwen3Config, Qwen3ForCausalLM, Qwen3_5ForCausalLM, Qwen3_5TextConfig
 
 from mech_interp.circuit_gpu_fitter.stage_forward import _fingerprint, _observed_mount, _read_request, measure_stage
@@ -289,6 +290,58 @@ class StageForwardTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "integer"):
             _read_request(src)
 
+    def test_resident_fit_and_forward_reuse_stock_and_restore_phase_edits(self):
+        from mech_interp.circuit_gpu_fitter import worker
+        from mech_interp.circuit_gpu_fitter.__main__ import serve_stages
+        from worker_common.checkpoint import compute_installed_substrate_sha256
+
+        source = compute_installed_substrate_sha256(self.ckpt)
+        def fingerprint(checkpoint, manifest, native):
+            return {**self.fingerprint(checkpoint, manifest, native),
+                    "source_substrate_sha256": source, "installed_substrate_sha256": source}
+
+        overlay = self.request(source, fingerprint(self.ckpt, self.manifest, None)["executable_sha256"])
+        stock = {**overlay, "mount": {"kind": "substrate"}}
+        sidecar = self.root / "probes.safetensors"
+        save_file({"ids": torch.tensor([2, 3, 4]), "offsets": torch.tensor([0, 3]),
+                   "forbidden": torch.zeros(1, 16)}, sidecar)
+        fit = {
+            "schema_version": "portia-circuit-fit-request-v1",
+            "compilation_mode": "wind_tunnel_rapid",
+            "plan_sha256": overlay["plan_sha256"],
+            "installed_substrate_sha256": source,
+            "checkpoint": overlay["checkpoint"],
+            "capture": {"path": str(sidecar), "sha256": hashlib.sha256(sidecar.read_bytes()).hexdigest(),
+                        "logical_sha256": "b" * 64},
+            "stages": [{
+                "key": "probe", "layer": 0,
+                "kernel": {"kind": "laminar_transport", "dst_layer": 1, "channels": 1, "probe_rank": 1},
+                "inputs": {"probe_ids": "ids", "probe_offsets": "offsets", "forbidden": "forbidden"},
+                "outputs": {k: k for k in ("basis", "transported", "singular_gains")},
+                "selectors": {"fit_positive": [0], "guard_positive": [], "fit_negative": [],
+                              "guard_negative": [], "fit_background": [], "guard_background": []},
+            }],
+        }
+        frames = []
+        expected = []
+        for name, request in [("before", stock), ("projected", overlay), ("fit", fit), ("after", stock)]:
+            path, response = self.root / f"{name}.json", self.root / f"{name}.out"
+            path.write_text(json.dumps(request))
+            frames.append(json.dumps({"op": "fit" if name == "fit" else "stage_forward",
+                                      "request": str(path), "response": str(response)}))
+            expected.append({"request_sha256": hashlib.sha256(path.read_bytes()).hexdigest()})
+        acks = io.StringIO()
+        with (mock.patch("mech_interp.circuit_gpu_fitter.stage_forward._fingerprint", side_effect=fingerprint),
+              mock.patch.object(worker, "_load_local_model", wraps=worker._load_local_model) as load):
+            serve_stages(self.ckpt, "cpu", frames, acks)
+            self.assertEqual(load.call_count, 1)
+        self.assertEqual([json.loads(line) for line in acks.getvalue().splitlines()], expected)
+        def read(name):
+            return json.loads((self.root / f"{name}.out").read_bytes())
+        self.assertEqual(read("before"), read("after"))
+        self.assertNotEqual(read("projected")["sidecar"], read("before")["sidecar"])
+        self.assertEqual(set(read("fit")["measurements"]), {"probe"})
+
     def test_substrate_and_permanent_runtime_rows_keep_their_physical_mounts(self):
         src, dest = self.root / "request.json", self.root / "result.json"
         req = self.request("b" * 64, "a" * 64)
@@ -379,7 +432,7 @@ class StageForwardTests(unittest.TestCase):
         # otherwise well-formed native request must fail before HF model loading.
         wrong = {**self.fingerprint(self.ckpt, manifest, None), "executable_sha256": "a" * 64}
         with (mock.patch("mech_interp.circuit_gpu_fitter.stage_forward._fingerprint", return_value=wrong) as measured,
-              mock.patch("mech_interp.circuit_gpu_fitter.stage_forward._load_local_model") as load):
+              mock.patch("mech_interp.circuit_gpu_fitter.worker._load_local_model") as load):
             with self.assertRaises(ValueError):
                 measure_stage(src, dest, checkpoint_path=self.ckpt, device="cpu")
             measured.assert_called_once_with(self.ckpt, manifest, installed)

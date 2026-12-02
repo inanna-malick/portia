@@ -15,7 +15,7 @@ from worker_common.banks import canonical_manifest_bank, resolve_declared_bank, 
 from worker_common.checkpoint.cli_binary import resolve_portia_cli_binary
 
 from ..wire import identifier, members, sha256
-from ..worker import _atomic_write, _load_local_model, _load_model, _verify_checkpoint_identity
+from ..worker import ResidentCheckpoint, _atomic_write
 from .hooks import HOOKS, capture_receivers
 from .intervention import load_bases, read_deflation_bases
 from .mount import InstalledNative, Overlay, Substrate, checked_exported_stage_mount, checked_stage_mount, read_mount
@@ -171,7 +171,7 @@ def _observed_mount(receipt, mount: Substrate | Overlay, source_sha: str, source
             "installed_substrate_sha256": observed}
 
 
-def measure_stage(request_path, response_path, *, checkpoint_path, device=None):
+def measure_stage(request_path, response_path, *, checkpoint_path, device=None, resident=None):
     request_path, response_path = Path(request_path).resolve(), Path(response_path).resolve()
     if checkpoint_path is None:
         raise ValueError("stage measurement requires a local checkpoint")
@@ -184,15 +184,12 @@ def measure_stage(request_path, response_path, *, checkpoint_path, device=None):
     if response_path in {request_path, *basis_paths} or any(response_path.is_relative_to(p) for p in (checkpoint_path, native_path) if p):
         raise ValueError("measurement output would overwrite a request operand or checkpoint")
     expected_source = request["installed_substrate_sha256"]
-    _observed_mount(_fingerprint(checkpoint_path, manifest, native_path), mount, expected_source, checkpoint_path)
+    observed = _observed_mount(_fingerprint(checkpoint_path, manifest, native_path), mount, expected_source, checkpoint_path)
     device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
-    if native_path:
-        _verify_checkpoint_identity(checkpoint_path, request["checkpoint"])
-        model = _load_local_model(native_path, request["checkpoint"]["compatibility"]["compute_dtype"], device)
-        apply_mount = checked_exported_stage_mount
-    else:
-        model = _load_model(checkpoint_path, request["checkpoint"], device)
-        apply_mount = checked_stage_mount
+    models = resident if resident is not None else ResidentCheckpoint()
+    model = models.acquire(checkpoint_path, request["checkpoint"], observed["installed_substrate_sha256"],
+                           device, native_path=native_path)
+    apply_mount = checked_exported_stage_mount if native_path is not None else checked_stage_mount
     with torch.inference_mode(), apply_mount(model, manifest) as (activate, readback):
         bases = load_bases(request, model.get_input_embeddings().weight.shape[1])
         histories, rows = capture_receivers(model, lambda bank: activate(resolve(bank)), request["inputs"],

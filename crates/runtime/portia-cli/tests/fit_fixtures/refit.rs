@@ -83,8 +83,7 @@ fn two_room_capture(cli: &Path, bundle: &Path) -> Result<PathBuf> {
     Ok(input.file_name().context("relative capture")?.into())
 }
 
-/// Count the genuine numerical worker's physical forward invocations. All calls
-/// run the ordinary interpreter and worker, including calibration and numerical solves.
+/// Trace requests through the genuine resident worker used by the public CLI.
 fn traced_python(root: &Path) -> Result<PathBuf> {
     let path = root.join("record-worker-call");
     fs::write(
@@ -92,8 +91,11 @@ fn traced_python(root: &Path) -> Result<PathBuf> {
         r#"#!/bin/sh
 export OMP_NUM_THREADS="${PORTIA_TEST_WORKER_THREADS:-1}"
 export MKL_NUM_THREADS="$OMP_NUM_THREADS"
-if [ "$1" = "-m" ] && [ "$2" = "mech_interp.circuit_gpu_fitter" ] && [ "$3" = "--stage-forward" ]; then
-    printf '%s\n' "$4" >> "$PORTIA_TEST_STAGE_CALLS"
+if [ "$1" = "-m" ] && [ "$2" = "mech_interp.circuit_gpu_fitter" ]; then
+    if [ "$3" = "--stdio" ]; then
+        exec "$PORTIA_TEST_INTERPRETER" "$PORTIA_TEST_STAGE_TRACER" "$@"
+    fi
+    printf '%s\n' '{"event":"one_shot"}' >> "$PORTIA_TEST_STAGE_CALLS"
 fi
 exec "$PORTIA_TEST_INTERPRETER" "$@"
 "#,
@@ -119,7 +121,13 @@ impl Refit<'_> {
             &bundle.join(CHECKPOINT),
             &out,
         );
-        cmd.arg("--stage-observation-cache")
+        cmd.current_dir(self.root)
+            .env_remove("PORTIA_SCRIPTS_DIR")
+            .env(
+                "PORTIA_TEST_STAGE_TRACER",
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fit_fixtures/resident_trace.py"),
+            )
+            .arg("--stage-observation-cache")
             .arg(self.root.join("observation-cache"))
             .env("PORTIA_PYTHON", &self.python)
             .env(
@@ -146,9 +154,49 @@ fn calls(path: &Path) -> Result<BTreeSet<PathBuf>> {
         return Ok(BTreeSet::new());
     }
     let log = fs::read_to_string(path)?;
-    let paths: BTreeSet<_> = log.lines().map(PathBuf::from).collect();
+    let events: Vec<Value> = log
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let starts: Vec<_> = events.iter().filter(|e| e["event"] == "start").collect();
+    let [start] = starts.as_slice() else {
+        anyhow::bail!("expected one resident fitter: {events:?}")
+    };
     ensure!(
-        log.lines().count() == paths.len(),
+        start["scripts"].as_str().map(Path::new)
+            == path.parent().map(|p| p.join("scripts")).as_deref(),
+        "worker import escaped the hosted scripts"
+    );
+    ensure!(
+        events
+            .iter()
+            .all(|e| e["pid"].is_u64() && e["pid"] == start["pid"]),
+        "worker replaced or extra one-shot subprocess"
+    );
+    let paths: Vec<_> = events
+        .iter()
+        .filter(|e| e["op"] == "stage_forward")
+        .map(|e| {
+            e["request"]
+                .as_str()
+                .map(PathBuf::from)
+                .context("missing forwarded request")
+        })
+        .collect::<Result<_>>()?;
+    let loads = events.iter().filter(|e| e["event"] == "load").count();
+    // The two rotation kernels need no checkpoint. A cache-only refit never loads it.
+    ensure!(
+        loads == if paths.is_empty() { 0 } else { 1 },
+        "forwards made {loads} HF loads: {paths:?}"
+    );
+    ensure!(
+        events.iter().any(|e| e["op"] == "fit"),
+        "numerical fit did not use the resident worker"
+    );
+    let count = paths.len();
+    let paths: BTreeSet<_> = paths.into_iter().collect();
+    ensure!(
+        count == paths.len(),
         "repeated physical forward for a single pass"
     );
     Ok(paths)
@@ -159,13 +207,23 @@ fn eight_relocated_refits_reuse_physical_observations_and_keep_sparse_stage_ordi
 {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
-    let cli = Path::new(env!("CARGO_BIN_EXE_portia-cli"));
+    let build_cli = Path::new(env!("CARGO_BIN_EXE_portia-cli"));
+    let bin = root.join("bin");
+    fs::create_dir(&bin)?;
+    let cli = bin.join("portia-cli");
+    if fs::hard_link(build_cli, &cli).is_err() {
+        fs::copy(build_cli, &cli)?;
+    }
+    let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts");
+    let mut copy = Command::new("cp");
+    copy.arg("-R").arg(&scripts).arg(root.join("scripts"));
+    command(copy)?;
     let mut bundle = root.join("source");
     let fit = Refit {
         root,
-        cli,
+        cli: &cli,
         python: traced_python(root)?,
-        input_name: two_room_capture(cli, &bundle)?,
+        input_name: two_room_capture(build_cli, &bundle)?,
     };
     let capture_sha = Sha256::digest(fs::read(bundle.join(&fit.input_name))?);
     let mut measurements = BTreeMap::<String, (Value, Value)>::new();
