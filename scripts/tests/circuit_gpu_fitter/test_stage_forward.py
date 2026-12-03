@@ -268,8 +268,9 @@ class StageForwardTests(unittest.TestCase):
         return hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
 
     def assert_mount(self, response, request_path, expected):
-        self.assertEqual(set(response), {"schema_version", "request_sha256", "mount", "histories", "sidecar"})
+        self.assertEqual(set(response), {"schema_version", "request_sha256", "mount", "histories", "sidecar", "bank_arithmetic"})
         self.assertEqual(response["schema_version"], "portia-stage-forward-result-v2")
+        self.assertEqual(response["bank_arithmetic"], "physical_single_rounding_v1")
         self.assertEqual(response["request_sha256"], hashlib.sha256(request_path.read_bytes()).hexdigest())
         self.assertEqual(response["mount"], expected)
 
