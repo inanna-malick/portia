@@ -10,3 +10,12 @@ portia_execution_platform(
     cache = _remote and read_root_config("remote", "cache", "false") == "true",
     toolchain = read_root_config("remote", "toolchain", ""),
 )
+
+# Cargo build scripts for host tools and project crates both target this
+# pinned x86-64 Linux ABI. They consume the same rustc --print=cfg result.
+configured_alias(
+    name = "native_rustc_cfg",
+    actual = "prelude//rust/tools:rustc_cfg",
+    platform = ":platforms",
+    visibility = ["PUBLIC"],
+)

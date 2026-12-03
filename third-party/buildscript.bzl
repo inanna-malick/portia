@@ -17,4 +17,4 @@ def buildscript_run(env = {}, **kwargs):
         if value:
             build_env[variable] = value
     build_env.update(env)
-    _buildscript_run(env = build_env, **kwargs)
+    _buildscript_run(env = build_env, rustc_cfg = "root//platforms:native_rustc_cfg", **kwargs)
