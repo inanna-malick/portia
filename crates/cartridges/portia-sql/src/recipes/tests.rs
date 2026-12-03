@@ -528,6 +528,27 @@ fn post_stance_places_multi_candidate_readers_after_full_gqa() {
 }
 
 #[test]
+fn fresh_post_stance_rejects_an_early_pivot_without_two_upstream_gqas() {
+    use portia_core::QwenTurnWireStyle;
+    let family = "Qwen/Qwen3.5-2B";
+    let seed = test_plan(Some(family), 2048, None, 23, None).unwrap();
+    let author = |target| elaborate_sql_scale_circuit_plan(
+        &test_tokenizer(), seed.topology(),
+        SqlRecipeHardware { d_model: 2048, gqa: portia_arch::qwen_config::GroupedQueryHeads::try_new(8, 2), head_dim: 256 },
+        None, target, None, QwenTurnWireStyle::PostThinkDirect,
+    );
+
+    // The stock GQA blocks at 3 and 7 straddle the early reader limit at 6.
+    // The relay exists, but only its first block could precede the stance brake.
+    let err = author(9).unwrap_err().to_string();
+    assert!(err.contains("two Full-GQA blocks") && err.contains("reader layer 6"), "{err}");
+    let small = author(8).unwrap();
+    let stance = small.stance.as_ref().unwrap();
+    assert_eq!(stance.brake_layer.get(), 0);
+    assert_eq!(stance.sensor_band.steps(), 1..=5);
+}
+
+#[test]
 fn post_probe_closer_is_omitted_on_new_plans_without_renaming_existing_sources() {
     let mode = CartridgeBank::ModePayload(Mode::Probe);
     for (target, old_end) in [(3, 1), (5, 2)] {

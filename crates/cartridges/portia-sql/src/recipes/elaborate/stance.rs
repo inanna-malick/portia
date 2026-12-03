@@ -127,17 +127,18 @@ impl SqlStanceRecipe {
             .rev()
             .find(|&l| topology.layer_attention_kinds[l] == LayerAttentionKind::GatedDeltaNet);
         let last_reader = (first_motor - 1).min(clipboard_layer.map_or(usize::MAX, |l| l - 1));
-        let second_gqa = topology.layer_attention_kinds[..=last_reader]
-            .iter()
-            .enumerate()
-            .filter(|(_, kind)| **kind == LayerAttentionKind::FullGqa)
-            .nth(1)
-            .map(|(layer, _)| layer);
-        let brake = match second_gqa {
-            Some(layer) if style.is_post_think() && last_reader >= 6 => {
-                (last_reader - 4).max(layer + 1)
-            }
-            _ => 0,
+        let brake = if style.is_post_think() && last_reader >= 6 {
+            let (second_gqa, _) = topology.layer_attention_kinds[..=last_reader]
+                .iter()
+                .enumerate()
+                .filter(|(_, kind)| **kind == LayerAttentionKind::FullGqa)
+                .nth(1)
+                .ok_or_else(|| invalid(format!(
+                    "Post stance needs two Full-GQA blocks before its brake, but reader layer {last_reader} has fewer than two upstream blocks; choose a later router target"
+                )))?;
+            (last_reader - 4).max(second_gqa + 1)
+        } else {
+            0
         };
         if brake >= last_reader {
             return Err(invalid("the second full GQA block leaves no downstream stance sensor site"));
