@@ -9,6 +9,7 @@ from worker_common.banks import _clone_past_key_values
 from ...model_hooks import _get_layers
 from ..placement import _direction_digest, _sensor, _signed_unembedding
 from ..wire import identifier, members, sha256
+from .batch import resolve_stage_batch_size
 from .hooks import capture_receivers, forkable_text_model, observed_prefix
 
 
@@ -67,27 +68,47 @@ def _actuator(capture, model, activate, histories, layer, contrast):
             tangent = _unit(seed - seed.dot(axis) * axis - seed.dot(tangent) * tangent)
         return (math.cos(angle) * residual + math.sin(angle) * residual.norm() * tangent).to(row.dtype)
 
-    field = {"tensor": "margin", "promote": [promote], "suppress": [suppress], "history_indices": [0]}
     observed, samples = [], {}
     forkable = forkable_text_model(model)
-    for history in histories:
-        tail, prefix, cache = history, [], None
-        spans = history["spans"]
-        if forkable and history.get("intervention") is None and len(spans) > 1:
-            prefix, cache = observed_prefix(model, activate, spans[:-1])
-            tail = {**history, "spans": spans[-1:]}
-        world = samples.setdefault(history["world_id"], {})
+    if forkable:
+        resolve_stage_batch_size(next(model.parameters()).device)
+        field_all = {
+            "tensor": "margin",
+            "promote": [promote],
+            "suppress": [suppress],
+            "history_indices": list(range(len(histories))),
+        }
         control = None
         for arm in ("stock", "turn", "sham"):
-            edit = None if arm == "stock" else (layer, lambda state: rotated(state, arm == "sham"))
-            initial = cache if arm == "sham" else _clone_past_key_values(cache)
-            (replay,), rows = capture([], [tail], logit_contrasts=[field], residual_turn=edit, initial_cache=initial)
-            del initial
+            edit = None if arm == "stock" else (layer, lambda state, sham=(arm == "sham"): rotated(state, sham))
+            replay, rows = capture([], histories, logit_contrasts=[field_all], residual_turn=edit)
             if control is not None and control != replay:
                 raise ValueError("placement controls were measured under different banks or cursors")
             control = replay
-            world.setdefault(arm + "_margin", []).append(rows["margin"][0])
-        observed.append({**control, "spans": prefix + control["spans"]})
+            margins = rows["margin"]
+            for i, history in enumerate(histories):
+                samples.setdefault(history["world_id"], {}).setdefault(arm + "_margin", []).append(margins[i])
+        observed = control
+    else:
+        field = {"tensor": "margin", "promote": [promote], "suppress": [suppress], "history_indices": [0]}
+        for history in histories:
+            tail, prefix, cache = history, [], None
+            spans = history["spans"]
+            if forkable and history.get("intervention") is None and len(spans) > 1:
+                prefix, cache = observed_prefix(model, activate, spans[:-1])
+                tail = {**history, "spans": spans[-1:]}
+            world = samples.setdefault(history["world_id"], {})
+            control = None
+            for arm in ("stock", "turn", "sham"):
+                edit = None if arm == "stock" else (layer, lambda state, sham=(arm == "sham"): rotated(state, sham))
+                initial = cache if arm == "sham" else _clone_past_key_values(cache)
+                (replay,), rows = capture([], [tail], logit_contrasts=[field], residual_turn=edit, initial_cache=initial)
+                del initial
+                if control is not None and control != replay:
+                    raise ValueError("placement controls were measured under different banks or cursors")
+                control = replay
+                world.setdefault(arm + "_margin", []).append(rows["margin"][0])
+            observed.append({**control, "spans": prefix + control["spans"]})
     worlds = {world: {arm: torch.stack(rows).mean().item() for arm, rows in controls.items()}
               for world, controls in samples.items()}
     return observed, {"kind": "actuator_transmission", "readout_sha256": readout,

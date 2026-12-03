@@ -529,6 +529,315 @@ class StageForwardTests(unittest.TestCase):
         expected = model.model.layers[0].input_layernorm(model.get_input_embeddings()(torch.tensor([4]))).double()
         torch.testing.assert_close(rows["recurrent"], expected, atol=0, rtol=0)
 
+    @staticmethod
+    def _max_bf16_ulp(a: torch.Tensor, b: torch.Tensor) -> int:
+        ai = a.to(torch.bfloat16).view(torch.int16).int()
+        bi = b.to(torch.bfloat16).view(torch.int16).int()
+        ai = torch.where(ai < 0, 0x8000 - ai, ai)
+        bi = torch.where(bi < 0, 0x8000 - bi, bi)
+        return int((ai - bi).abs().max().item())
+
+    def test_hybrid_qwen35_padding_cursor_exactness(self):
+        lengths = [1, 3, 6, 11, 65]
+        for dtype in (torch.float32, torch.bfloat16):
+            with self.subTest(dtype=str(dtype)):
+                torch.manual_seed(41)
+                cfg = Qwen3_5TextConfig(
+                    vocab_size=32, hidden_size=16, intermediate_size=32, num_hidden_layers=4,
+                    num_attention_heads=2, num_key_value_heads=1, head_dim=8,
+                    linear_num_key_heads=2, linear_num_value_heads=2, linear_key_head_dim=8,
+                    linear_value_head_dim=8, linear_conv_kernel_dim=4,
+                    layer_types=["linear_attention", "full_attention", "linear_attention", "full_attention"],
+                )
+                model = Qwen3_5ForCausalLM(cfg).to(dtype=dtype).eval()
+                with torch.no_grad():
+                    for blk in model.model.layers:
+                        if hasattr(blk, "linear_attn"):
+                            blk.linear_attn.dt_bias.uniform_(-1.5, 1.5)
+                            blk.linear_attn.A_log.uniform_(-2.5, 0.5)
+                            blk.linear_attn.conv1d.weight.normal_(0.0, 0.25)
+
+                seqs = [torch.randint(1, 31, (ln,)).tolist() for ln in lengths]
+                bsz, t_max = len(seqs), max(lengths)
+                inp_r = torch.zeros((bsz, t_max), dtype=torch.long)
+                mask_r = torch.zeros((bsz, t_max), dtype=torch.long)
+                inp_l = torch.zeros((bsz, t_max), dtype=torch.long)
+                mask_l = torch.zeros((bsz, t_max), dtype=torch.long)
+                for b, seq in enumerate(seqs):
+                    ln = len(seq)
+                    inp_r[b, :ln] = torch.tensor(seq, dtype=torch.long)
+                    mask_r[b, :ln] = 1
+                    inp_l[b, t_max - ln :] = torch.tensor(seq, dtype=torch.long)
+                    mask_l[b, t_max - ln :] = 1
+                pos_r = torch.arange(t_max, dtype=torch.long).unsqueeze(0).expand(bsz, t_max)
+                pos_l = (mask_l.cumsum(-1) - 1).clamp(min=0)
+
+                with torch.inference_mode():
+                    ref = [model.base_model(input_ids=torch.tensor([s]), use_cache=False).last_hidden_state[0, -1]
+                           for s in seqs]
+                    out_r = model.base_model(input_ids=inp_r, attention_mask=mask_r, position_ids=pos_r,
+                                             use_cache=False).last_hidden_state
+                    out_l = model.base_model(input_ids=inp_l, attention_mask=mask_l, position_ids=pos_l,
+                                             use_cache=False).last_hidden_state
+
+                for b, seq in enumerate(seqs):
+                    cur_r = out_r[b, len(seq) - 1]
+                    cur_l = out_l[b, -1]
+                    if dtype == torch.float32:
+                        self.assertLess((cur_r - ref[b]).abs().max().item(), 1e-5)
+                        self.assertLess((cur_l - ref[b]).abs().max().item(), 1e-5)
+                    else:
+                        self.assertLessEqual(self._max_bf16_ulp(cur_r, ref[b]), 1)
+                        self.assertLessEqual(self._max_bf16_ulp(cur_l, ref[b]), 1)
+
+                # With non-zero causal conv1d bias, right-padding stays causally invariant on [0..len_b).
+                if dtype == torch.float32:
+                    with torch.no_grad():
+                        conv = model.model.layers[0].linear_attn.conv1d
+                        conv.bias = torch.nn.Parameter(torch.full((conv.weight.shape[0],), 0.5, dtype=dtype))
+                    with torch.inference_mode():
+                        ref_bias = [model.base_model(input_ids=torch.tensor([s]), use_cache=False).last_hidden_state[0, -1]
+                                    for s in seqs]
+                        out_r_bias = model.base_model(input_ids=inp_r, attention_mask=mask_r, position_ids=pos_r,
+                                                      use_cache=False).last_hidden_state
+                    for b, seq in enumerate(seqs):
+                        self.assertLess((out_r_bias[b, len(seq) - 1] - ref_bias[b]).abs().max().item(), 1e-5)
+
+    def test_batched_qwen35_multi_bank_capture_and_placement_match_b1(self):
+        from mech_interp.circuit_gpu_fitter.stage_forward.placement import measure_probe
+        from mech_interp.model_hooks import CartridgeBankMounter
+        from portia_schemas._json import Field
+
+        def quant(t: torch.Tensor, dtype: torch.dtype):
+            return (0.2 * t).to(dtype).float().tolist()
+
+        for dtype in (torch.float32, torch.bfloat16):
+            with self.subTest(dtype=str(dtype)):
+                torch.manual_seed(73)
+                cfg = Qwen3_5TextConfig(
+                    vocab_size=32, hidden_size=16, intermediate_size=32, num_hidden_layers=4,
+                    num_attention_heads=2, num_key_value_heads=1, head_dim=8,
+                    linear_num_key_heads=2, linear_num_value_heads=2, linear_key_head_dim=8,
+                    linear_value_head_dim=8, linear_conv_kernel_dim=4,
+                    layer_types=["linear_attention", "full_attention", "linear_attention", "full_attention"],
+                )
+                model = Qwen3_5ForCausalLM(cfg).to(dtype=dtype).eval()
+                with torch.no_grad():
+                    for blk in model.model.layers:
+                        if hasattr(blk, "linear_attn"):
+                            blk.linear_attn.dt_bias.uniform_(-1.0, 1.0)
+                            blk.linear_attn.A_log.uniform_(-2.0, 0.5)
+                            blk.linear_attn.conv1d.weight.normal_(0.0, 0.2)
+
+                cart = {
+                    "base_intermediate_size": 32,
+                    "widened_slots": 4,
+                    "permanent_static": {
+                        "0": [{"slot_lo": 32, "slot_hi": 33,
+                               "w_gate": quant(torch.randn(1, 16), dtype),
+                               "w_up": quant(torch.randn(1, 16), dtype),
+                               "w_down": quant(torch.randn(16, 1), dtype)}],
+                    },
+                    "banks": {
+                        "ThinkingStance": {
+                            "0": [{"slot_lo": 33, "slot_hi": 35,
+                                   "w_gate": quant(torch.randn(2, 16), dtype),
+                                   "w_up": quant(torch.randn(2, 16), dtype),
+                                   "w_down": quant(torch.randn(16, 2), dtype)}],
+                            "2": [{"slot_lo": 33, "slot_hi": 34,
+                                   "w_gate": quant(torch.randn(1, 16), dtype),
+                                   "w_up": quant(torch.randn(1, 16), dtype),
+                                   "w_down": quant(torch.randn(16, 1), dtype)}],
+                        },
+                        "OrientTrunk": {
+                            "1": [{"slot_lo": 33, "slot_hi": 35,
+                                   "w_gate": quant(torch.randn(2, 16), dtype),
+                                   "w_up": quant(torch.randn(2, 16), dtype),
+                                   "w_down": quant(torch.randn(16, 2), dtype)}],
+                            "2": [{"slot_lo": 33, "slot_hi": 34,
+                                   "w_gate": quant(torch.randn(1, 16), dtype),
+                                   "w_up": quant(torch.randn(1, 16), dtype),
+                                   "w_down": quant(torch.randn(16, 1), dtype)}],
+                        },
+                        "ModePayload:Read": {
+                            "3": [{"slot_lo": 34, "slot_hi": 36,
+                                   "w_gate": quant(torch.randn(2, 16), dtype),
+                                   "w_up": quant(torch.randn(2, 16), dtype),
+                                   "w_down": quant(torch.randn(16, 2), dtype)}],
+                        },
+                    },
+                }
+
+                histories = []
+                for w_idx in range(6):
+                    fold = "fit" if w_idx < 3 else "guard"
+                    wid = f"world_{w_idx}"
+                    for r_idx, role in enumerate(("positive", "negative")):
+                        k = 2 * w_idx + r_idx
+                        spans = [
+                            {"requested_bank": "Base", "bank": "Base",
+                             "token_ids": [1 + (k % 7), 2 + (k % 5), 3][: 1 + (k % 3)]},
+                            {"requested_bank": "ThinkingStance", "bank": "Base",
+                             "token_ids": [8 + r_idx, 10 + w_idx, 17, 19][: 1 + ((k + 2) % 4)]},
+                            {"requested_bank": "OrientTrunk", "bank": "Base",
+                             "token_ids": [21 + r_idx, 23 + (k % 4)][: 1 + (k % 2)]},
+                        ]
+                        if k % 3 == 0:
+                            spans.append({"requested_bank": "ModePayload:Read", "bank": "Base",
+                                          "token_ids": [27, 28 + r_idx][: 1 + r_idx]})
+                        histories.append({"world_id": wid, "pack": "fixture", "fold": fold,
+                                          "role": role, "spans": spans})
+
+                # Include duplicate schedules with distinct world metadata to exercise deduplication.
+                dup_histories = [
+                    *histories,
+                    {**deepcopy(histories[0]), "world_id": "dup_a", "fold": "guard"},
+                    {**deepcopy(histories[5]), "world_id": "dup_b", "fold": "guard"},
+                ]
+                total_n = len(dup_histories)
+                fields = [
+                    receiver("rec0", 0, "recurrent_input_after_layer_norm", list(range(total_n))),
+                    receiver("mlp1", 1, "pre_mlp_normalized", list(range(total_n))),
+                    receiver("att1", 1, "residual_after_attention", list(range(total_n))),
+                    receiver("pre2", 2, "resid_pre", list(range(total_n))),
+                    receiver("pst3", 3, "resid_post", list(range(total_n))),
+                ]
+                contrasts = [{"tensor": "margin", "promote": [4, 6], "suppress": [5, 7],
+                              "history_indices": [total_n - 1, 0, 3, 7, 0]}]
+
+                with CartridgeBankMounter(model, cart) as mounter:
+                    def activate(bank: str) -> str:
+                        mounter.mount(bank)
+                        return bank
+
+                    with mock.patch.dict(os.environ, {"PORTIA_STAGE_BATCH_SIZE": "1"}):
+                        obs_b1, mat_b1 = capture_receivers(model, activate, fields, dup_histories,
+                                                           logit_contrasts=contrasts)
+
+                    # Also cross-check against the unbatched KV-cache replay fallback (`not forkable_text_model`).
+                    noop = model.register_forward_pre_hook(lambda _m, _a: None)
+                    try:
+                        obs_kv, mat_kv = capture_receivers(model, activate, fields, dup_histories,
+                                                           logit_contrasts=contrasts)
+                    finally:
+                        noop.remove()
+
+                    decoder_cls = type(model.base_model)
+                    orig_decoder_fwd = decoder_cls.forward
+                    batch_shapes: list[tuple[int, int]] = []
+
+                    def spy_decoder_fwd(self_dec, *args, **kwargs):
+                        ids = args[0] if args else kwargs["input_ids"]
+                        batch_shapes.append(tuple(ids.shape))
+                        return orig_decoder_fwd(self_dec, *args, **kwargs)
+
+                    with (mock.patch.dict(os.environ, {"PORTIA_STAGE_BATCH_SIZE": "8"}),
+                          mock.patch.object(decoder_cls, "forward", spy_decoder_fwd)):
+                        obs_b8, mat_b8 = capture_receivers(model, activate, fields, dup_histories,
+                                                           logit_contrasts=contrasts)
+
+                    # 14 histories with 2 exact schedule duplicates -> 12 unique schedules -> [8, T] + [4, T].
+                    self.assertEqual([b for b, _ in batch_shapes], [8, 4])
+                    self.assertEqual(obs_b8, obs_b1)
+                    self.assertEqual(obs_b8, obs_kv)
+                    self.assertEqual(set(mat_b8), set(mat_b1))
+                    for name in mat_b1:
+                        if dtype == torch.float32:
+                            self.assertLess((mat_b8[name] - mat_b1[name]).abs().max().item(), 1e-5, name)
+                            self.assertLess((mat_b8[name] - mat_kv[name]).abs().max().item(), 1e-5, name)
+                        else:
+                            self.assertLessEqual(self._max_bf16_ulp(mat_b8[name], mat_b1[name]), 1, name)
+                            self.assertLess((mat_b8[name] - mat_kv[name]).abs().max().item(), 1e-2, name)
+
+                    fwd = {"pass": "predecessors", "histories": histories,
+                           "checkpoint": {"compatibility": {"canonical_model_family": "Qwen/Qwen3.5-0.8B"}}}
+                    mount_obs = {"groups": [0], "executable_sha256": "a" * 64}
+                    read_env = Field({
+                        "schema_version": "portia-stage-placement-probe-v1",
+                        "probe": {"rule": "r_sensor", "site": "2", "role": "readability",
+                                  "allocation_sha256": "b" * 64, "predecessor_groups": [0]},
+                        "forward": fwd,
+                        "history_indices": list(range(len(histories))),
+                    })
+                    pos_ordinals = [i for i, h in enumerate(histories) if h["role"] == "positive"]
+                    act_env = Field({
+                        "schema_version": "portia-stage-placement-probe-v1",
+                        "probe": {"rule": "r_motor", "site": "1", "role": "actuator_transmission",
+                                  "allocation_sha256": "c" * 64, "predecessor_groups": [0]},
+                        "forward": fwd,
+                        "history_indices": pos_ordinals,
+                        "contrast": {"promote": 4, "suppress": 5},
+                    })
+
+                    with mock.patch.dict(os.environ, {"PORTIA_STAGE_BATCH_SIZE": "1"}):
+                        robs1, rmeas1 = measure_probe(read_env, model, activate, fwd, {}, mount_obs)
+                        aobs1, ameas1 = measure_probe(act_env, model, activate, fwd, {}, mount_obs)
+
+                    act_shapes: list[tuple[int, int]] = []
+
+                    def spy_act_fwd(self_dec, *args, **kwargs):
+                        ids = args[0] if args else kwargs["input_ids"]
+                        act_shapes.append(tuple(ids.shape))
+                        return orig_decoder_fwd(self_dec, *args, **kwargs)
+
+                    with mock.patch.dict(os.environ, {"PORTIA_STAGE_BATCH_SIZE": "8"}):
+                        robs8, rmeas8 = measure_probe(read_env, model, activate, fwd, {}, mount_obs)
+                        with mock.patch.object(decoder_cls, "forward", spy_act_fwd):
+                            aobs8, ameas8 = measure_probe(act_env, model, activate, fwd, {}, mount_obs)
+
+                    # 6 positive histories at B=8 -> 1 batch per arm * 3 arms ("stock", "turn", "sham") = 3 forwards.
+                    self.assertEqual([b for b, _ in act_shapes], [6, 6, 6])
+                    self.assertEqual(robs8, robs1)
+                    self.assertEqual(aobs8, aobs1)
+                    self.assertEqual(ameas8["measurement"]["readout_sha256"], ameas1["measurement"]["readout_sha256"])
+                    self.assertEqual(ameas8["measurement"]["motor_executable_sha256"],
+                                     ameas1["measurement"]["motor_executable_sha256"])
+
+                    for w, w1 in rmeas1["measurement"]["worlds"].items():
+                        w8 = rmeas8["measurement"]["worlds"][w]
+                        for key in ("positive_projection", "negative_projection"):
+                            if dtype == torch.float32:
+                                self.assertLess(abs(w8[key] - w1[key]), 1e-5)
+                            else:
+                                u = self._max_bf16_ulp(torch.tensor(w8[key]), torch.tensor(w1[key]))
+                                self.assertLessEqual(u, 1)
+
+                    for w, w1 in ameas1["measurement"]["worlds"].items():
+                        w8 = ameas8["measurement"]["worlds"][w]
+                        for key in ("stock_margin", "turn_margin", "sham_margin"):
+                            if dtype == torch.float32:
+                                self.assertLess(abs(w8[key] - w1[key]), 1e-5)
+                            else:
+                                u = self._max_bf16_ulp(torch.tensor(w8[key]), torch.tensor(w1[key]))
+                                self.assertLessEqual(u, 1)
+
+    def test_batched_fallbacks_preserve_interventions_cache_and_batch_size_validation(self):
+        from mech_interp.circuit_gpu_fitter.stage_forward.hooks import observed_prefix
+
+        intervened = {**deepcopy(self.histories[0]), "intervention": {"reference_prompt_tokens": 2}}
+        mixed_histories = [intervened, deepcopy(self.histories[1]), deepcopy(self.histories[2])]
+        fields = [receiver("pst", 1, "resid_post", [0, 1, 2])]
+        with mock.patch.dict(os.environ, {"PORTIA_STAGE_BATCH_SIZE": "1"}):
+            obs1, mat1 = capture_receivers(self.model, lambda _: "Base", fields, mixed_histories)
+        with mock.patch.dict(os.environ, {"PORTIA_STAGE_BATCH_SIZE": "8"}):
+            obs8, mat8 = capture_receivers(self.model, lambda _: "Base", fields, mixed_histories)
+        self.assertEqual(obs8, obs1)
+        torch.testing.assert_close(mat8["pst"], mat1["pst"], rtol=0, atol=1e-2)
+
+        prefix, cache = observed_prefix(self.model, lambda _: "Base", self.histories[0]["spans"][:-1])
+        tail = {**self.histories[0], "spans": self.histories[0]["spans"][-1:]}
+        with mock.patch.dict(os.environ, {"PORTIA_STAGE_BATCH_SIZE": "8"}):
+            (obs_tail,), mat_tail = capture_receivers(
+                self.model, lambda _: "Base", [receiver("pst", 1, "resid_post", [0])], [tail], initial_cache=cache,
+            )
+        self.assertEqual(prefix + obs_tail["spans"], obs1[0]["spans"])
+        self.assertEqual(mat_tail["pst"].shape, (1, 16))
+
+        for invalid in ("0", "-2", "not_an_int"):
+            with self.subTest(invalid=invalid), mock.patch.dict(os.environ, {"PORTIA_STAGE_BATCH_SIZE": invalid}):
+                with self.assertRaisesRegex(ValueError, "PORTIA_STAGE_BATCH_SIZE"):
+                    capture_receivers(self.model, lambda _: "Base", fields, self.histories)
+
     def test_stock_sql_fixture_carries_earlier_observations_to_both_mode_hosts(self):
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
