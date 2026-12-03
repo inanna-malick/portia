@@ -970,11 +970,13 @@ _SQL_OBSERVATION_TOKENS = ("_name", "posted_movements", "-- session_tx: committe
 
 
 def write_sql_checkpoint(path, tokenizer_snapshot=None, *, clipboard_host=False, separable_router=False, hybrid_placement=False,
-                         payload_read_tables=None):
+                         payload_read_tables=None, placement_lexicon=None):
     """Construct the tiny stock PostThinkDirect checkpoint used by the CLI/harvest integration tests."""
     from tests.hf_release.sql_tokenizer import MODE_LABELS, SQL_OBSERVATIONS, USER_ROLE, write_sql_tokenizer
 
     path = Path(path)
+    if placement_lexicon is not None and not hybrid_placement:
+        raise ValueError("placement lexicon requires the hybrid placement fixture")
     separable_router = separable_router or hybrid_placement
     extra_lexemes = (_PLACEMENT_ACCESS_TRAILER, *_SQL_OBSERVATION_TOKENS, "_units \n") if hybrid_placement else ()
     if payload_read_tables is not None:
@@ -982,7 +984,9 @@ def write_sql_checkpoint(path, tokenizer_snapshot=None, *, clipboard_host=False,
         if tokenizer_snapshot is not None or separable_router:
             raise ValueError("the payload read fixture requires its generated tokenizer and untied output head")
         extra_lexemes = payload_lexemes(payload_read_tables)
-    tokenizer, ids = write_sql_tokenizer(path, tokenizer_snapshot, extra_lexemes=extra_lexemes)
+    tokenizer, ids = write_sql_tokenizer(
+        path, tokenizer_snapshot, extra_lexemes=extra_lexemes, placement_lexicon=placement_lexicon,
+    )
     hidden = 48 if hybrid_placement else 32
     layers = (["full_attention", *(["linear_attention"] * 4), "full_attention"]
               if hybrid_placement else ["full_attention"] * 3 + ["linear_attention"] * clipboard_host)
@@ -1428,8 +1432,37 @@ def verify_export(checkpoint, exported, history_path, cartridge, bank="ThinkingS
             "stock_substrate_sha256": stock_sha, "exported_substrate_sha256": export_sha}
 
 
+def serve_placement_fixture():
+    """Keep test helper imports resident while opening a fresh worker for each bank readback."""
+    from contextlib import redirect_stdout
+    import traceback
+
+    for line in sys.stdin:
+        try:
+            request = json.loads(line)
+            checkpoint = Path(request["checkpoint"])
+            with redirect_stdout(sys.stderr):
+                if request["op"] == "write-checkpoint":
+                    result = write_sql_checkpoint(
+                        checkpoint, hybrid_placement=True, placement_lexicon=request.get("lexicon"),
+                    )
+                elif request["op"] == "verify-history":
+                    result = verify_worker_history(
+                        checkpoint, Path(request["cartridge"]), Path(request["history"]), request["bank"],
+                    )
+                else:
+                    raise ValueError(f"unknown placement fixture operation {request['op']!r}")
+            reply = {"ok": True, "result": result}
+        except Exception as exc:
+            traceback.print_exc(file=sys.stderr)
+            reply = {"ok": False, "error": str(exc)}
+        print(json.dumps(reply, allow_nan=False), flush=True)
+
+
 if __name__ == "__main__":
-    if "--write-checkpoint" in sys.argv:
+    if sys.argv[1:] == ["--placement-session"]:
+        serve_placement_fixture()
+    elif "--write-checkpoint" in sys.argv:
         from argparse import ArgumentParser
         parser = ArgumentParser()
         parser.add_argument("--write-checkpoint", type=Path, required=True)

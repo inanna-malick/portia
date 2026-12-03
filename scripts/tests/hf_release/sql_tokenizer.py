@@ -7,7 +7,7 @@ SQL_OBSERVATIONS = ["SHOW TABLES", "DESCRIBE", "CREATE TABLE", "SELECT", " rows)
 USER_ROLE = "user"
 
 
-def write_sql_tokenizer(path, tokenizer_snapshot=None, *, extra_lexemes=()):
+def write_sql_tokenizer(path, tokenizer_snapshot=None, *, extra_lexemes=(), placement_lexicon=None):
     """Write the effective tokenizer and return its audited SQL wire coordinates."""
     from tokenizers import Tokenizer, decoders, models, pre_tokenizers
     from transformers import AddedToken, PreTrainedTokenizerFast
@@ -20,6 +20,8 @@ def write_sql_tokenizer(path, tokenizer_snapshot=None, *, extra_lexemes=()):
     # arbitrary generated database names, quoted identifiers and multilingual text.
     ordinary_markers = ["<think>", "</think>", "<tool_response>", "</tool_response>", "<tool_call>", "</tool_call>"]
     if tokenizer_snapshot is not None:
+        if placement_lexicon is not None:
+            raise ValueError("cannot compact an externally supplied tokenizer")
         from shutil import copy2, copytree
         from transformers import AutoTokenizer
 
@@ -87,6 +89,9 @@ def write_sql_tokenizer(path, tokenizer_snapshot=None, *, extra_lexemes=()):
             else:
                 backend.add_special_tokens([AddedToken(text, normalized=False, special=True)])
             assert backend.token_to_id(text) == row
+        if placement_lexicon is not None:
+            from .placement_lexicon import compact_placement_tokenizer
+            backend = compact_placement_tokenizer(backend, placement_lexicon)
         tokenizer = PreTrainedTokenizerFast(
             tokenizer_object=backend, eos_token="<|im_end|>", pad_token="<|endoftext|>",
             additional_special_tokens=["<|im_start|>"],
