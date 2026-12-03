@@ -15,6 +15,10 @@ if [[ ! $bundle =~ ^/nix/store/[a-z0-9]{32}-portia-s1-worker$ ||
   echo 'Run scripts/buck2/configure to select a retained Portia worker.' >&2
   exit 1
 fi
+if systemctl is-active --quiet portia-buck-worker.service 2>/dev/null &&
+   [[ $(cat /var/lib/portia-buck-worker/active-platform 2>/dev/null || true) == "$platform" ]]; then
+  exec "$@"
+fi
 
 # Tie the worker lifetime to the caller's storage-admitted scope, including
 # cancellation that prevents this shell from running its EXIT handler.
@@ -70,7 +74,7 @@ trap 'exit 129' HUP
 "$sudo" -n "$host/systemd-run" --unit="$unit" --collect --service-type=exec \
   --slice="$slice" --property="BindsTo=$scope" --property="After=$scope" \
   --property=User=nativelink --property=Group=nativelink --property=UMask=0077 \
-  --property=MemoryMax=24G --property=MemorySwapMax=0 --property=CPUQuota=1600% \
+  --property=MemoryMax=64G --property=MemorySwapMax=0 --property=CPUQuota=2800% \
   --property=KillMode=control-group --property=SuccessExitStatus=143 --property=LimitNOFILE=65536 \
   --property=NoNewPrivileges=true --property=ProtectSystem=strict \
   --property=ProtectHome=true --property=PrivateTmp=true --property="ReadWritePaths=$scratch" \

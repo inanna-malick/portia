@@ -56,15 +56,15 @@ let
     inherit lib toolchainClosure;
     pkgs = if probe then pkgs else pkgs // { inherit (runtime) bubblewrap; };
     name = "portia-s1";
-    maxInflightTasks = if probe then 4 else 6;
-    memoryMax = "24G";
+    maxInflightTasks = if probe then 4 else 10;
+    memoryMax = "64G";
   };
   # A Portia link can stage over 2.4 GiB. Lease the active trees until cleanup
   # so eviction cannot race NativeLink's batch of hardlinks. Only those trees
   # may push the cache past its idle target while actions are running.
   workerSettings = worker.settings // {
     stores = map (store: if store.name == "cas" then lib.recursiveUpdate store {
-      fast_slow.fast.filesystem.eviction_policy.max_bytes = 3 * 1024 * 1024 * 1024;
+      fast_slow.fast.filesystem.eviction_policy.max_bytes = 8 * 1024 * 1024 * 1024;
     } else store) worker.settings.stores;
     workers = map (w: lib.recursiveUpdate w {
       local.experimental_active_input_leases = true;
