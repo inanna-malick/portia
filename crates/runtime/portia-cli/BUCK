@@ -305,6 +305,7 @@ cargo_target(
     test_inputs = glob(["tests/postthink_staged/**/*.rs"]) + [
         "tests/fit_fixtures/payload.rs",
         "tests/fit_fixtures/placement.rs",
+        "tests/fit_fixtures/placement/compact.rs",
         "tests/fit_fixtures/precommitment.rs",
         "tests/fit_fixtures/refit.rs",
     ],

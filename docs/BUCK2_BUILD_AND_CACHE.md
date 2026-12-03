@@ -47,7 +47,9 @@ The `proptest_lark_binder_sqlite_seam` harness measures grammar specialization a
 
 The lab unit harness runs six libtest threads and shares four Rayon workers for H=0 verification of independent SQL scenario trees. On swarm-01, verifying a four-world calibration bank with 14 trees and 304 nodes took 101.49 seconds with one worker, 71.22 with two and 48.53 with four. All three runs produced the same bank digest and ordered node inventory. Four workers peaked at 1,018 MiB of process memory.
 
-The full lab portfolio runs a 216-node evaluation, a 108-node subset and a 24-world calibration in one case. Separately, a successful run of the PostThink six-layer placement case alone took 48m04s. The bundled test executor takes one deadline for all suites in an invocation. The project defaults to 90 minutes (5400 seconds), below the NativeLink worker's 7200-second maximum.
+The default lab portfolio tests exercise a 12-room evaluation, its six-room XHard subset, two calibration worlds and a separate six-room IPC run with regrading. Together they took 53.88 seconds on the project worker. The original 216-node evaluation, 108-node subset and 24-world calibration remain available through the [lab's explicit soak commands](../crates/worlds/portia-lab/AGENTS.md#verification).
+
+The bundled test executor takes one deadline for all suites in an invocation. The project defaults to 90 minutes (5400 seconds), below the NativeLink worker's 7200-second maximum.
 
 To override the default, pass the executor timeout after Buck's argument separator and before any `--test-arg`, for example `scripts/buck2/run test //crates/worlds/portia-lab:unit_tests -- --timeout 2400`. Options passed with `--test-arg` still go to the Rust harness. Changing the effective deadline rekeys NativeLink test actions without changing compiler outputs. Use the same deadline when comparing cache runs.
 

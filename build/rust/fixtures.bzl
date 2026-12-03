@@ -55,7 +55,12 @@ def crate_fixture_exports(package):
         )
     elif package == "portia-cli":
         for suite, files in {
-            "postthink": ["precommitment.py", "resident_trace.py"],
+            "postthink": [
+                "placement/bundle.py",
+                "placement/source.zip",
+                "precommitment.py",
+                "resident_trace.py",
+            ],
             "relational": ["relational.py"],
             "semantic": ["margin.py", "semantic.py"],
             "transport": ["transport.py"],
