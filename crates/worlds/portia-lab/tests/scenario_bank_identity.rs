@@ -256,6 +256,47 @@ fn physical_dispatch_bank(
 }
 
 #[test]
+fn bank_verification_reports_the_first_failing_tree_in_document_order() {
+    use portia_nursery::procedural_sql::tree::try_operational_tree;
+
+    let (mut bank, _) = physical_dispatch_bank(WorldPartition::HeldOutEval, 72);
+    let other = try_operational_tree(bank.trees[0].world.clone(), bank.channel, 1).unwrap();
+    bank.trees.push(other);
+    let mut invalid_nodes = Vec::new();
+    for (index, tree) in bank.trees.iter_mut().enumerate() {
+        let mut reads = tree.nodes.iter_mut().filter_map(|node| {
+            let id = node.node_id();
+            let read = node.reference_steps.iter_mut().find(|step| step.mode == portia_core::Mode::Read)?;
+            Some((id, read))
+        });
+        // The earlier tree fails later in its lineage than its concurrent neighbor.
+        let (id, read) = if index == 0 {
+            reads.next_back()
+        } else {
+            reads.next()
+        }
+        .unwrap();
+        read.payload.push_str(" -- operator note");
+        invalid_nodes.push(id);
+    }
+    assert!(invalid_nodes[0] > invalid_nodes[1]);
+
+    for id in invalid_nodes {
+        let err = portia_lab::verify_scenario_bank_sqlite_h0(&bank).unwrap_err();
+        let first = &bank.trees[0].tree_id;
+        assert!(
+            err.to_string().starts_with(&format!("live SQLite lineage replay failed on tree {first} node {id} (")),
+            "{err:#}"
+        );
+        assert!(
+            format!("{err:#}").contains("disallows the reference"),
+            "{err:#}"
+        );
+        bank.trees.reverse();
+    }
+}
+
+#[test]
 fn physical_bank_save_load_and_replay_bind_the_database_the_worker_opens() {
     use portia_lab::{load_scenario_bank_json, save_verified_scenario_bank_json};
     let (bank, expected) = physical_dispatch_bank(WorldPartition::HeldOutEval, 72);

@@ -27,6 +27,7 @@ use portia_nursery::procedural_sql::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use tokenizers::utils::parallelism::MaybeParallelSlice;
 
 /// Current published bank format, including the bound partition and coordinate inventory.
 pub const NURSERY_SCENARIO_BANK_SCHEMA_V4: &str = "portia-nursery-bank-v4";
@@ -345,7 +346,7 @@ pub(super) fn verify_scenario_bank_sqlite_h0_with_worlds(
 
     bank.inventory()?;
     bank.verify_distinct_worlds(checked)?;
-    for stored_tree in &bank.trees {
+    let verify_tree = |stored_tree: &ScenarioBranchTree| -> Result<()> {
         // Validate the signed bank above, then use the same offline surface as the runner.
         let prepared = bank.selected_prompt_surface
             .map(|_| bank.prepare_tree(stored_tree.clone(), None, BankSchemaRequest::Recorded, None, 1, None))
@@ -461,8 +462,21 @@ pub(super) fn verify_scenario_bank_sqlite_h0_with_worlds(
                 );
             }
         }
-    }
-    Ok(())
+        Ok(())
+    };
+
+    // Grammar caches and SQLite sessions belong to one tree. Share the tokenizer's
+    // Rayon pool across banks and cap memory use at four concurrent ranges per bank.
+    // Ordered ranges and find_first retain the serial error when multiple trees fail.
+    let tree_count = bank.trees.len();
+    let serial = std::env::var("RAYON_NUM_THREADS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok()) == Some(1);
+    bank.trees
+        .maybe_par_chunks_cond(tree_count > 1 && !serial, tree_count.div_ceil(4))
+        .map(|trees| trees.iter().try_for_each(verify_tree))
+        .find_first(Result::is_err)
+        .unwrap_or(Ok(()))
 }
 
 /// Run `H = 0` live-SQLite verification on `bank` and write pretty JSON to `path`.
