@@ -62,7 +62,7 @@ impl Source {
             Some((installed, _)) => installed.clone(),
             None => InstalledSubstrate::read(&setup.checkpoint_dir)?,
         };
-        let mut known_invocations = true;
+        let mut all_workers_identified = true;
         let mut numerical_backend_sha256 = BTreeSet::new();
         let mut worker_slots = BTreeMap::new();
         let mut producers = BTreeMap::<u32, String>::new();
@@ -80,7 +80,7 @@ impl Source {
                 let portable = worker.launch_command().map(|args|
                     super::worker::portable_source(args, &worker.provenance, &setup.checkpoint_dir, &checkpoint.sha256)
                 ).transpose()?.flatten();
-                known_invocations &= portable.is_some();
+                all_workers_identified &= portable.is_some() && worker.provenance.numerical_backend_sha256.is_some();
                 let sha = match portable {
                     Some(sha) => sha,
                     None => digest(&(worker.launch_command(), &worker.provenance))?,
@@ -90,9 +90,9 @@ impl Source {
             anyhow::ensure!(worker_slots.insert(slot, worker_sha).is_none(), "duplicate capture worker slot {slot}");
         }
         let workers: BTreeSet<_> = worker_slots.values().cloned().collect();
-        // Reuse across launches requires one identifiable producer for every physical tree,
-        // regardless of scalar worker assignment or frontier lane number.
-        let stable_producer = known_invocations && workers.len() == 1;
+        // Every distinct physical process must report its numerical backend for reuse.
+        // One identified producer can serve any scalar worker assignment or frontier lane.
+        let stable_producer = all_workers_identified && workers.len() == 1;
         #[cfg(target_os = "linux")]
         let executable = PathBuf::from("/proc/self/exe");
         #[cfg(not(target_os = "linux"))]
@@ -139,7 +139,7 @@ impl Source {
         if self.stable_producer {
             return Ok(parts.join(format!("run_{identity}")));
         }
-        eprintln!("[oracle-capture] spooling this invocation separately because worker launches cannot be matched across trees");
+        eprintln!("[oracle-capture] spooling this invocation separately because worker launches or numerical backends cannot be matched across trees");
         Ok(tempfile::Builder::new()
             .prefix("run_opaque_")
             .tempdir_in(parts)?

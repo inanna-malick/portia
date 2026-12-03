@@ -1,10 +1,12 @@
 use super::{worlds, Fixture, Forward, ARMS, FAMILY};
 use crate::nursery_cmd::oracle_capture::{
-    run_oracle_capture_harvest_configured, OracleCaptureHarvestConfig,
+    run_oracle_capture_harvest_configured, run_oracle_capture_harvest_with_factory,
+    OracleCaptureHarvestConfig,
 };
 use crate::WorkerSharing;
 use anyhow::{Context, Result};
 use portia_compiler::{model_identity::WorkerLaunchOptions, read_activation_sidecar};
+use portia_runtime::spawn_configured_worker;
 use serde_json::Value;
 use std::{
     fs,
@@ -21,6 +23,24 @@ fn read_json(path: &Path) -> Result<Value> {
     serde_json::from_slice(&fs::read(path)?).with_context(|| format!("reading {}", path.display()))
 }
 
+fn reference_config(fixture: &Fixture, jobs: usize, mode: WorkerSharing) -> OracleCaptureHarvestConfig {
+    OracleCaptureHarvestConfig {
+        model_family: FAMILY.into(),
+        cartridge: fixture.cartridge.clone(),
+        checkpoint_dir: Some(fixture.checkpoint.clone()),
+        channel: worlds::CHANNEL,
+        seed: worlds::SEED,
+        load_bank_trees: Some(fixture.bank.trees.clone()),
+        target_layer: Some(1),
+        max_thinking_tokens: Some(3),
+        max_plan_tokens: 12,
+        jobs,
+        worker_sharing: mode,
+        max_batch_size: (mode == WorkerSharing::FrontierBatch).then_some(8),
+        ..Default::default()
+    }
+}
+
 impl Capture {
     fn collect(fixture: &Fixture, dir: &Path, jobs: usize, mode: WorkerSharing) -> Result<Self> {
         let reuse = dir.is_dir();
@@ -28,21 +48,7 @@ impl Capture {
             fs::create_dir(dir)?;
         }
         let path = dir.join("capture.json");
-        let config = OracleCaptureHarvestConfig {
-            model_family: FAMILY.into(),
-            cartridge: fixture.cartridge.clone(),
-            checkpoint_dir: Some(fixture.checkpoint.clone()),
-            channel: worlds::CHANNEL,
-            seed: worlds::SEED,
-            load_bank_trees: Some(fixture.bank.trees.clone()),
-            target_layer: Some(1),
-            max_thinking_tokens: Some(3),
-            max_plan_tokens: 12,
-            jobs,
-            worker_sharing: mode,
-            max_batch_size: (mode == WorkerSharing::FrontierBatch).then_some(8),
-            ..Default::default()
-        };
+        let config = reference_config(fixture, jobs, mode);
         let receipt = run_oracle_capture_harvest_configured(
             FAMILY,
             &fixture.cartridge,
@@ -98,6 +104,8 @@ impl Capture {
             .collect::<std::io::Result<Vec<_>>>()?;
         assert_eq!(dirs.len(), 1);
         let shards = dirs[0].path();
+        let source = read_json(&shards.join("source.json"))?;
+        assert_eq!(source["numerical_backend_sha256"].as_array().map(Vec::len), Some(1));
         assert!(
             shards
                 .file_name()
@@ -236,5 +244,54 @@ pub(super) fn check(fixture: &Fixture, root: &Path) -> Result<()> {
         WorkerSharing::FrontierBatch,
     )?;
     captures[2].compare(&reused, true)?;
+    unknown_backends_still_batch_in_private_runs(fixture, root)
+}
+
+fn unknown_backends_still_batch_in_private_runs(fixture: &Fixture, root: &Path) -> Result<()> {
+    let output = root.join("unknown-capture.json");
+    let invalid_rails = root.join("empty-rails.json");
+    fs::write(&invalid_rails, r#"{"schema_version":"portia-sql-receiver-rails-v1","receivers":{}}"#)?;
+    for (index, mode) in [WorkerSharing::Auto, WorkerSharing::FrontierBatch].into_iter().enumerate() {
+        let mut config = reference_config(fixture, 2, mode);
+        for tree in config.load_bank_trees.as_mut().unwrap() {
+            tree.nodes.truncate(1);
+        }
+        config.max_batch_size = Some(2);
+        // Fail only at publication so both opaque stores remain inspectable.
+        config.receiver_rails = Some(invalid_rails.clone());
+        let cartridge = fixture.cartridge.clone();
+        let command = fixture.command.clone();
+        let err = run_oracle_capture_harvest_with_factory(&config, &output, move |_, _| {
+            let mut worker = spawn_configured_worker(
+                FAMILY, &cartridge, Some(&command), "unknown numerical backend fixture",
+                false, &WorkerLaunchOptions::default(),
+            )?;
+            assert!(worker.provenance.effective_tokenizer_sha256.is_some());
+            worker.provenance.numerical_backend_sha256 = None;
+            Ok(worker)
+        })
+        .expect_err("empty rail registration must prevent publication after reference capture");
+        assert!(format!("{err:#}").contains("empty or unsupported SQL rail registration"), "{err:#}");
+
+        let traces = fixture.forward_traces()?;
+        Forward::ensure_ok(&traces);
+        assert!(traces.iter().any(|r| r.width() == 2 && r.capture_rows == 2));
+        let runs = fs::read_dir(output.with_added_extension("parts"))?
+            .collect::<std::io::Result<Vec<_>>>()?;
+        let opaque: Vec<_> = runs
+            .iter()
+            .filter(|run| run.file_name().to_string_lossy().starts_with("run_opaque_"))
+            .collect();
+        assert_eq!(opaque.len(), index + 1);
+        for run in opaque {
+            let source = read_json(&run.path().join("source.json"))?;
+            assert_eq!(source["stable_producer"], false);
+            assert_eq!(source["reference_acquisition"]["kind"], "frontier_batch");
+            assert!(run.path().join("tree_0000/complete.json").is_file());
+            assert!(run.path().join("tree_0001/complete.json").is_file());
+        }
+    }
+    assert!(!output.exists());
+    assert!(!root.join(".portia-reference-captures").exists());
     Ok(())
 }

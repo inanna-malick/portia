@@ -414,7 +414,8 @@ for raw_line in sys.stdin:
         banks = ["OrientTrunk", "Prefill:User", "Prefill:ToolObs", "Prefill:Schema"] + [
             f"{bank}:{mode.title()}" for bank in ("ModePlan", "ModePayload") for mode in MODES]
         resp = {"status": "runtime_metadata", "executable_ready": True, "available_banks": banks,
-                "provenance": {"effective_tokenizer_sha256": exported_sha, "checkpoint_revision": exported_sha, "dtype": "float32"}}
+                "provenance": {"effective_tokenizer_sha256": exported_sha, "checkpoint_revision": exported_sha, "dtype": "float32",
+                               "numerical_backend_sha256": hashlib.sha256(b"portia.test.procedural-oracle.v1").hexdigest()}}
         print(json.dumps(resp), flush=True)
         continue
     if op == "effective_tokenizer_chunk":
