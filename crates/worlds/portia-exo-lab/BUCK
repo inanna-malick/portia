@@ -82,6 +82,42 @@ cargo_target(
     named_deps = _deps_portia_exo_lab_workspace,
 )
 
+_deps_portia_exo_lab_workspace_lab_grammar = {
+    "anyhow": "third_party//:anyhow",
+    "clap": "third_party//:clap",
+    "futures": "third_party//:futures",
+    "hex": "third_party//:hex",
+    "jj_lib": "third_party//:jj-lib",
+    "lark_bpe_proptest": "//crates/foundation/lark-bpe-proptest:lark-bpe-proptest_lab_grammar",
+    "portia_arch": "//crates/compiler/portia-arch:portia-arch_workspace",
+    "portia_compiler": "//crates/compiler/portia-compiler:portia-compiler_workspace_lab_grammar",
+    "portia_core": "//crates/foundation/portia-core:portia-core_workspace",
+    "portia_exo": "//crates/cartridges/portia-exo:portia-exo_workspace_lab_grammar",
+    "portia_runtime": "//crates/runtime/portia-runtime:portia-runtime_workspace",
+    "reqwest": "third_party//:reqwest",
+    "scopeguard": "third_party//:scopeguard",
+    "serde": "third_party//:serde",
+    "serde_json": "third_party//:serde_json",
+    "sha2": "third_party//:sha2",
+    "shell_words": "third_party//:shell-words",
+    "sqlx": "third_party//:sqlx",
+    "tempfile": "third_party//:tempfile",
+    "thiserror": "third_party//:thiserror",
+    "tokio": "third_party//:tokio",
+    "tokio_util": "third_party//:tokio-util",
+    "toml": "third_party//:toml",
+    "uuid": "third_party//:uuid",
+}
+
+cargo_target(
+    package = _package,
+    name = "portia-exo-lab_workspace_lab_grammar",
+    kind = "lib",
+    crate = "portia_exo_lab",
+    source = "src/lib.rs",
+    named_deps = _deps_portia_exo_lab_workspace_lab_grammar,
+)
+
 _deps_docker_deepswe_non_nix_e2e = {
     "anyhow": "third_party//:anyhow",
     "clap": "third_party//:clap",

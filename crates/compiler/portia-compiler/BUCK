@@ -109,6 +109,39 @@ cargo_target(
     named_deps = _deps_portia_compiler_workspace,
 )
 
+_deps_portia_compiler_workspace_lab_grammar = {
+    "anyhow": "third_party//:anyhow",
+    "clarabel": "third_party//:clarabel",
+    "faer": "third_party//:faer",
+    "half": "third_party//:half",
+    "lark_bpe_proptest": "//crates/foundation/lark-bpe-proptest:lark-bpe-proptest_lab_grammar",
+    "memmap2": "third_party//:memmap2",
+    "portia_arch": "//crates/compiler/portia-arch:portia-arch_workspace",
+    "portia_compiler_inkling": "//crates/compiler/portia-compiler-inkling:portia-compiler-inkling_workspace",
+    "portia_core": "//crates/foundation/portia-core:portia-core_workspace",
+    "portia_numerics": "//crates/compiler/portia-numerics:portia-numerics_workspace",
+    "portia_sql_types": "//crates/foundation/portia-sql-types:portia-sql-types_workspace",
+    "portia_tensor_vm": "//crates/compiler/portia-tensor-vm:portia-tensor-vm",
+    "rayon": "third_party//:rayon",
+    "recursion": "third_party//:recursion",
+    "safetensors": "third_party//:safetensors",
+    "safetensors_surgeon": "//crates/foundation/safetensors-surgeon:safetensors-surgeon",
+    "serde": "third_party//:serde",
+    "serde_json": "third_party//:serde_json",
+    "sha2": "third_party//:sha2",
+    "tempfile": "third_party//:tempfile",
+    "thiserror": "third_party//:thiserror",
+}
+
+cargo_target(
+    package = _package,
+    name = "portia-compiler_workspace_lab_grammar",
+    kind = "lib",
+    crate = "portia_compiler",
+    source = "src/lib.rs",
+    named_deps = _deps_portia_compiler_workspace_lab_grammar,
+)
+
 _deps_activation_sidecar_suite = {
     "anyhow": "third_party//:anyhow",
     "clarabel": "third_party//:clarabel",

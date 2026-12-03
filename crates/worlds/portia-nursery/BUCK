@@ -80,6 +80,41 @@ cargo_target(
     named_deps = _deps_portia_nursery_workspace,
 )
 
+_deps_portia_nursery_workspace_lab_grammar = {
+    "anyhow": "third_party//:anyhow",
+    "chrono": "third_party//:chrono",
+    "futures": "third_party//:futures",
+    "hex": "third_party//:hex",
+    "nix": "third_party//:nix",
+    "num_rational": "third_party//:num-rational",
+    "num_traits": "third_party//:num-traits",
+    "portia_compiler": "//crates/compiler/portia-compiler:portia-compiler_workspace_lab_grammar",
+    "portia_core": "//crates/foundation/portia-core:portia-core_workspace",
+    "portia_runtime": "//crates/runtime/portia-runtime:portia-runtime_workspace",
+    "portia_sql": "//crates/cartridges/portia-sql:portia-sql_workspace_lab_grammar",
+    "portia_sql_types": "//crates/foundation/portia-sql-types:portia-sql-types_workspace",
+    "portia_worlds_extra": "//crates/worlds/portia-worlds-extra:portia-worlds-extra_workspace",
+    "proptest": "third_party//:proptest",
+    "recursion": "third_party//:recursion",
+    "serde": "third_party//:serde",
+    "serde_json": "third_party//:serde_json",
+    "sha2": "third_party//:sha2",
+    "sqlparser": "third_party//:sqlparser",
+    "sqlx": "third_party//:sqlx",
+    "tempfile": "third_party//:tempfile",
+    "thiserror": "third_party//:thiserror",
+    "tokio": "third_party//:tokio",
+}
+
+cargo_target(
+    package = _package,
+    name = "portia-nursery_workspace_lab_grammar",
+    kind = "lib",
+    crate = "portia_nursery",
+    source = "src/lib.rs",
+    named_deps = _deps_portia_nursery_workspace_lab_grammar,
+)
+
 _deps_external_transfer_suite = {
     "anyhow": "third_party//:anyhow",
     "chrono": "third_party//:chrono",

@@ -170,6 +170,20 @@ def unit_rules(source, workspace, cargo, env):
     if groups:
         raise SystemExit(f"Cargo units missing from Reindeer: {list(groups)}")
 
+    # The lab's 216-node portfolio repeatedly compiles schema-specific languages.
+    # Follow the actual target-unit edges seen in its regex interning hot path.
+    # Build script/proc macro units and every ordinary Cargo output stay shared.
+    grammar_units = {}
+    candidates = [i for i in names if "target" in roles[i] and kind(units[i]) == "lib"]
+    for crate in ("llguidance", "derivre", "ahash", "zerocopy"):
+        matches = [i for i in candidates if packages[units[i]["pkg_id"]]["name"] == crate]
+        if len(matches) != 1:
+            raise SystemExit(f"expected one {crate} target unit on the lab grammar path, got {matches}")
+        index = matches[0]
+        grammar_units[index] = crate + "_lab_grammar"
+        candidates = [edge["index"] for edge in units[index]["dependencies"]]
+    grammar_labels = {":" + names[i]: ":" + label for i, label in grammar_units.items()}
+
     def emit(fn, attrs):
         return fn + "(\n" + "".join(
             f"    {key} = {starlark(value, 4)},\n" for key, value in attrs.items()) + ")\n"
@@ -217,6 +231,17 @@ def unit_rules(source, workspace, cargo, env):
                     "-Coverflow-checks=" + ("yes" if profile["overflow_checks"] else "no"),
                 ])
             output.append(emit(fn, attrs))
+            if i in grammar_units:
+                variant = dict(attrs, name=grammar_units[i])
+                variant["deps"] = [grammar_labels.get(dep, dep) for dep in attrs.get("deps", [])]
+                if "named_deps" in attrs:
+                    variant["named_deps"] = {key: grammar_labels.get(dep, dep)
+                                             for key, dep in attrs["named_deps"].items()}
+                variant["rustc_flags"] = ["-Copt-level=2" if flag.startswith("-Copt-level=") else flag
+                                          for flag in attrs["rustc_flags"]]
+                if packages[unit["pkg_id"]]["name"] == "llguidance":
+                    variant["visibility"] = ["PUBLIC"]
+                output.append("\n" + emit(fn, variant))
     output.extend(lines[cursor:])
     build_aliases = {}
     for unit in units:

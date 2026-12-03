@@ -5,6 +5,7 @@ import argparse
 from collections import Counter, defaultdict
 import configparser
 from dataclasses import dataclass, replace
+from functools import cache
 import hashlib
 import json
 import os
@@ -166,6 +167,40 @@ class Workspace:
     def directory(self, package):
         return Path(self.by_name[package]["manifest_path"]).parent.relative_to(ROOT).as_posix()
 
+    def apply_test_profiles(self):
+        roots = {(unit.package, self.names[key]): key for key, unit in self.targets.items()}
+        # The SQL timing and lab harnesses exercise the same specialization.
+        timing = self.targets[roots["portia-sql", SQL_TIMING_TEST]]
+        sql = dict(timing.dependencies)["portia_sql"]
+        if self.contexts[sql] != {"workspace"}:
+            raise ValueError("SQL grammar timing library is shared with a Cargo production context")
+        self.targets[sql] = replace(self.targets[sql], opt_level="2")
+
+        # llguidance has an unmangled C ABI. Keep one crate identity throughout
+        # this test executable, including its paths through the compiler and Exo.
+        # Only libraries between that dependency and the lab unit need variants.
+        lab = roots["portia-lab", "unit_tests"]
+
+        @cache
+        def specialize(key):
+            if key.startswith("third_party//:"):
+                return key + "_lab_grammar" if key == "third_party//:llguidance" else key
+            unit = self.targets[key]
+            deps = tuple((alias, specialize(dep)) for alias, dep in unit.dependencies)
+            if deps == unit.dependencies:
+                return key
+            profile = "2" if key == lab or unit.package == "lark-bpe-proptest" else unit.opt_level
+            variant = replace(unit, dependencies=deps, opt_level=profile)
+            if key == lab:
+                self.targets[lab] = variant
+                return lab
+            variant_key = variant.key()
+            self.targets[variant_key] = variant
+            self.names[variant_key] = self.names[key] + "_lab_grammar"
+            return variant_key
+
+        specialize(lab)
+
     def label(self, reference, owner):
         if reference.startswith("third_party//:"):
             return reference
@@ -226,13 +261,6 @@ class Workspace:
             ")",
         ]
         pkg_targets = {self.names[k]: u for k, u in self.targets.items() if u.package == package}
-        if package == "portia-sql" and SQL_TIMING_TEST in pkg_targets:
-            # The grammar timing and lab harnesses exercise the same SQL specialization.
-            # Keep one crate identity across their transitive Rust dependency graphs.
-            library_key = dict(pkg_targets[SQL_TIMING_TEST].dependencies)["portia_sql"]
-            if self.contexts[library_key] != {"workspace"}:
-                raise ValueError("SQL grammar timing library is shared with a Cargo production context")
-            pkg_targets[self.names[library_key]] = replace(self.targets[library_key], opt_level="2")
         if package == "portia-tui":
             opt_levels = {u.opt_level for u in pkg_targets.values() if u.kind == "lib"}
             if len(opt_levels) != 1:
@@ -299,6 +327,7 @@ def main():
     workspace.collect(run_cargo(tools, "build", "--workspace", unit_graph=True, offline=args.offline), "workspace_build")
     workspace.collect(run_cargo(tools, "test", "--workspace", unit_graph=True, offline=args.offline), "workspace")
     workspace.finalize_names()
+    workspace.apply_test_profiles()
     generated = {
         ROOT / workspace.directory(name) / "BUCK": workspace.render(name)
         for name in sorted(workspace.by_name)

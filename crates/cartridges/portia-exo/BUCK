@@ -72,6 +72,37 @@ cargo_target(
     features = ["default"],
 )
 
+_deps_portia_exo_workspace_lab_grammar = {
+    "frunk_core": "third_party//:frunk_core",
+    "hex": "third_party//:hex",
+    "llguidance": "third_party//:llguidance_lab_grammar",
+    "portia_arch": "//crates/compiler/portia-arch:portia-arch_workspace",
+    "portia_core": "//crates/foundation/portia-core:portia-core_workspace",
+    "portia_runtime": "//crates/runtime/portia-runtime:portia-runtime_workspace",
+    "portia_sandbox": "//crates/runtime/portia-sandbox:portia-sandbox_workspace",
+    "recursion": "third_party//:recursion",
+    "regex": "third_party//:regex",
+    "safetensors": "third_party//:safetensors",
+    "serde": "third_party//:serde",
+    "serde_json": "third_party//:serde_json",
+    "sha2": "third_party//:sha2",
+    "shlex": "third_party//:shlex",
+    "tempfile": "third_party//:tempfile",
+    "thiserror": "third_party//:thiserror",
+    "tokenizers": "third_party//:tokenizers",
+    "tokio": "third_party//:tokio",
+}
+
+cargo_target(
+    package = _package,
+    name = "portia-exo_workspace_lab_grammar",
+    kind = "lib",
+    crate = "portia_exo",
+    source = "src/lib.rs",
+    named_deps = _deps_portia_exo_workspace_lab_grammar,
+    features = ["default"],
+)
+
 _deps_actor_scheduler_proptest = {
     "frunk_core": "third_party//:frunk_core",
     "hex": "third_party//:hex",

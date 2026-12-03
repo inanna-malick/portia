@@ -68,6 +68,35 @@ cargo_target(
     named_deps = _deps_portia_wsm_workspace,
 )
 
+_deps_portia_wsm_workspace_lab_grammar = {
+    "anyhow": "third_party//:anyhow",
+    "clap": "third_party//:clap",
+    "flate2": "third_party//:flate2",
+    "half": "third_party//:half",
+    "hex": "third_party//:hex",
+    "portia_arch": "//crates/compiler/portia-arch:portia-arch_workspace",
+    "portia_compiler": "//crates/compiler/portia-compiler:portia-compiler_workspace_lab_grammar",
+    "portia_core": "//crates/foundation/portia-core:portia-core_workspace",
+    "portia_runtime": "//crates/runtime/portia-runtime:portia-runtime_workspace",
+    "portia_worlds_extra": "//crates/worlds/portia-worlds-extra:portia-worlds-extra_workspace",
+    "safetensors": "third_party//:safetensors",
+    "serde": "third_party//:serde",
+    "serde_json": "third_party//:serde_json",
+    "sha2": "third_party//:sha2",
+    "tempfile": "third_party//:tempfile",
+    "uuid": "third_party//:uuid",
+    "walkdir": "third_party//:walkdir",
+}
+
+cargo_target(
+    package = _package,
+    name = "portia-wsm_workspace_lab_grammar",
+    kind = "lib",
+    crate = "portia_wsm",
+    source = "src/lib.rs",
+    named_deps = _deps_portia_wsm_workspace_lab_grammar,
+)
+
 _deps_portia_wsm_bin = {
     "anyhow": "third_party//:anyhow",
     "clap": "third_party//:clap",

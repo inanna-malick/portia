@@ -30,6 +30,27 @@ cargo_target(
     named_deps = _deps_lark_bpe_proptest,
 )
 
+_deps_lark_bpe_proptest_lab_grammar = {
+    "llguidance": "third_party//:llguidance_lab_grammar",
+    "proptest": "third_party//:proptest",
+    "safetensors_surgeon": "//crates/foundation/safetensors-surgeon:safetensors-surgeon",
+    "serde": "third_party//:serde",
+    "serde_json": "third_party//:serde_json",
+    "thiserror": "third_party//:thiserror",
+    "toktrie": "third_party//:toktrie",
+    "toktrie_hf_tokenizers": "third_party//:toktrie_hf_tokenizers",
+}
+
+cargo_target(
+    package = _package,
+    name = "lark-bpe-proptest_lab_grammar",
+    kind = "lib",
+    crate = "lark_bpe_proptest",
+    source = "src/lib.rs",
+    named_deps = _deps_lark_bpe_proptest_lab_grammar,
+    opt_level = "2",
+)
+
 _deps_doctests = {
     "lark_bpe_proptest": ":lark-bpe-proptest",
     "llguidance": "third_party//:llguidance",
