@@ -335,4 +335,24 @@ fn bisimulation_fails_closed_on_undecodable_orient_trunk_and_co_mounted_dynamic_
         verify_wire_cartridge_bisimulation(&co_cart, &capture, &obs_co).is_err(),
         "combined PermanentStatic + dynamic bank off-cursor leak above leak_ceiling=0.12 must fail closed"
     );
+
+    // Each remaining negative is the other interval's registered positive.
+    let mut signed = obs_co;
+    for spec in &mut signed { spec.negative_prompt_indices.retain(|&row| row < 2); }
+    verify_wire_cartridge_bisimulation(&co_cart, &capture, &signed)
+        .expect("the commanded sibling may fire on its own positive");
+
+    // Two further physical intervals write on the same cursor and cancel exactly.
+    // Neither interval has a registered command there.
+    let mut cancelling = co_cart;
+    let bank = CartridgeBank::ModePayload(Mode::Read);
+    let left = mk_leak_entry(20, 1, 2);
+    let mut right = mk_leak_entry(22, 1, 2);
+    for weight in right.w_down.iter_mut().flatten() { *weight = -*weight; }
+    cancelling.banks.get_mut(&WireBankKey(bank)).unwrap().get_mut(&l0).unwrap().extend([left, right]);
+    let mount = portia_core::MountPolicy::DynamicBank(bank);
+    let err = crate::lowering::bisimulation::verify_with_companions(
+        &cancelling, &capture, &signed, &[(mount, l0, 20, 22), (mount, l0, 22, 24)].into(),
+    ).expect_err("opposing uncommanded writes must each respect the leak ceiling");
+    assert!(err.to_string().contains("forward bf16 SwiGLU bisimulation failed"), "{err}");
 }

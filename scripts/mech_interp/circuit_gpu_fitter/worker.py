@@ -49,7 +49,9 @@ def _load_model(checkpoint: Path | None, identity: dict, device: torch.device):
 def _load_local_model(checkpoint: Path, compute_dtype: str, device: torch.device):
     from transformers import AutoModelForCausalLM
     from worker_common.checkpoint import _verify_pretrained_loading_info
+    from worker_common.checkpoint.loading import _install_fast_qwen35_kernels_if_available
 
+    _install_fast_qwen35_kernels_if_available()
     model, diagnostics = AutoModelForCausalLM.from_pretrained(
         checkpoint,
         dtype=getattr(torch, compute_dtype),

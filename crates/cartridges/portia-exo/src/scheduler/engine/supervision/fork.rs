@@ -277,7 +277,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                     }
                 }
             }
-            let built_charter = build_subagent_charter_with_bpe(
+            let built_charter = build_subagent_charter(
                 parent_id,
                 &child_id,
                 &charter_subtask,

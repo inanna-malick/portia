@@ -294,6 +294,45 @@ pub(super) fn register(
             physical.semantic_twins.insert(op.key.clone(), result);
         }
     }
+    retain_independent_pairs(physical)
+}
+
+/// A shared opening socket can reach the same token before either world is
+/// disclosed. It cannot supply independent fit and guard samples for that diode.
+fn retain_independent_pairs(physical: &mut PhysicalFitHistories) -> Result<()> {
+    let tapes = &physical.tapes;
+    let prefix = |id: usize| (&tapes[id].spans, &tapes[id].intervention);
+    let mut labels = BTreeMap::<String, BTreeMap<_, _>>::new();
+    for control in physical.semantic_twins.values() {
+        for (name, pairs) in &control.sensors {
+            let known = labels.entry(name.clone()).or_default();
+            for &id in pairs.iter().flatten() {
+                let h = &tapes[id];
+                let (role, folds) = known.entry(prefix(id)).or_insert((h.role, BTreeSet::new()));
+                ensure!(*role == h.role, "{name}: identical sensor prefix has conflicting roles");
+                folds.insert(h.fold);
+            }
+        }
+    }
+    for control in physical.semantic_twins.values_mut() {
+        let mut shared_ports = BTreeSet::new();
+        for (name, pairs) in &mut control.sensors {
+            let shared = |id| labels[name].get(&prefix(id)).is_some_and(|(_, folds)| folds.len() > 1);
+            pairs.retain(|&[p, n]| !shared(p) && !shared(n));
+            if let Some(port) = control.ports.get(name) {
+                shared_ports.extend(port.iter().copied().filter(|&id| shared(id)));
+            }
+        }
+        control.sensors.retain(|_, pairs| !pairs.is_empty());
+        if !shared_ports.is_empty() {
+            control.pairs.retain(|pair| !pair.cursors.iter().any(|id| shared_ports.contains(id)));
+            let scored: BTreeSet<_> = control.pairs.iter().flat_map(|pair| pair.cursors).collect();
+            control.ports.retain(|_, ids| {
+                ids.retain(|id| scored.contains(id));
+                !ids.is_empty()
+            });
+        }
+    }
     Ok(())
 }
 

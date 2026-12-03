@@ -5,10 +5,12 @@
 
 use portia_sql::backend::SqlQueryBudget;
 use portia_sql::{DbTarget, SqlxMultiDbBackend};
-use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Write};
+use serde_json::json;
 use std::path::Path;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+
+#[path = "support/sql_rpc.rs"]
+mod sql_rpc;
+use sql_rpc::SqlRpcClient;
 
 const MOCK_BREAKPOINT_WORKER_PY: &str = r#"import json, sys
 
@@ -105,84 +107,6 @@ for line in sys.stdin:
     sys.stdout.flush()
 "#;
 
-struct LiveBreakpointRpcClient {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
-    next_id: u64,
-}
-
-impl LiveBreakpointRpcClient {
-    fn spawn(worker_script: &Path) -> Self {
-        let cart_08b = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .ancestors().nth(3)
-            .unwrap()
-            .join("artifacts/portia_v3_unified_cartridge_08b_base.json");
-        let worker_cmd = format!("python3 {} {}", worker_script.display(), cart_08b.display());
-        let mut child = Command::new(env!("CARGO_BIN_EXE_portia-cli"))
-            .args([
-                "rpc",
-                "--stdio",
-                "--default-model",
-                "0.8b-base",
-                "--worker-cmd",
-                &worker_cmd,
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("failed to spawn portia-cli rpc --stdio");
-        Self {
-            stdin: child.stdin.take().unwrap(),
-            stdout: BufReader::new(child.stdout.take().unwrap()),
-            child,
-            next_id: 1,
-        }
-    }
-
-    fn call_raw(&mut self, method: &str, params: Value) -> Value {
-        let id = self.next_id;
-        self.next_id += 1;
-        let msg = serde_json::to_string(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params
-        }))
-        .unwrap();
-        writeln!(self.stdin, "{msg}").unwrap();
-        self.stdin.flush().unwrap();
-        let mut line = String::new();
-        assert!(self.stdout.read_line(&mut line).unwrap() > 0, "EOF on {method}");
-        let parsed: Value = serde_json::from_str(line.trim()).unwrap();
-        assert_eq!(parsed["id"], json!(id));
-        parsed
-    }
-
-    fn call_ok(&mut self, method: &str, params: Value) -> Value {
-        let resp = self.call_raw(method, params);
-        assert!(resp.get("error").is_none(), "JSON-RPC error on {method}: {resp}");
-        resp["result"].clone()
-    }
-
-    fn call_err(&mut self, method: &str, params: Value) -> (i64, String) {
-        let resp = self.call_raw(method, params);
-        assert!(resp.get("error").is_some(), "expected JSON-RPC error on {method}: {resp}");
-        (
-            resp["error"]["code"].as_i64().unwrap(),
-            resp["error"]["message"].as_str().unwrap().to_string(),
-        )
-    }
-}
-
-impl Drop for LiveBreakpointRpcClient {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
 fn read_severities_on_disk(db_path: &Path) -> Vec<(i64, i64)> {
     SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(db_path.to_path_buf()), true)
         .unwrap()
@@ -213,28 +137,28 @@ fn rpc_breakpoint_views_write_confirm_revise_deny_allow_cancel_and_sql_grids() {
         )
         .unwrap();
 
-    let mut client = LiveBreakpointRpcClient::spawn(&worker_script);
+    let mut client = SqlRpcClient::spawn(&worker_script, "python3", &[]);
     assert_eq!(client.call_ok("ping", json!({}))["pong"], json!(true));
 
     // (0) `#[serde(deny_unknown_fields)]` + Multi-DB URL credential redaction & `isolate_db_copy` guard!
-    let (typo_code, typo_msg) = client.call_err(
+    let (typo_code, typo_msg) = client.call(
         "session.open",
         json!({ "db": tickets_db.display().to_string(), "readonly": true }),
-    );
+    ).unwrap_err();
     assert_eq!(typo_code, -32602);
     assert!(typo_msg.contains("unknown field `readonly`"), "{typo_msg}");
 
-    let (_, pg_iso_err) = client.call_err(
+    let (_, pg_iso_err) = client.call(
         "session.open",
         json!({ "db": "postgres://user:secret_pg_pw@localhost:5432/db", "isolate_db_copy": true }),
-    );
+    ).unwrap_err();
     assert!(pg_iso_err.contains("isolate_db_copy is only supported for local SQLite file paths"));
     assert!(!pg_iso_err.contains("secret_pg_pw"));
 
-    let (_, pg_conn_err) = client.call_err(
+    let (_, pg_conn_err) = client.call(
         "session.open",
         json!({ "db": "postgres://user:secret_pg_pw@127.0.0.1:1/db" }),
-    );
+    ).unwrap_err();
     assert!(!pg_conn_err.contains("secret_pg_pw"));
 
     let sqlite_url_with_creds = format!("sqlite://dba:secret_url_pw@{}", tickets_db.display());
@@ -293,11 +217,11 @@ fn rpc_breakpoint_views_write_confirm_revise_deny_allow_cancel_and_sql_grids() {
     assert_eq!(wbp["accepts_revision_note"], json!(true));
 
     // Disjoint state guard (`session.prompt` rejected while paused) + validation errors preserve `awaiting_ask_reply`!
-    let (_, state_err) = client.call_err("session.prompt", json!({ "session_id": sid, "prompt": "illegal while paused" }));
+    let (_, state_err) = client.call("session.prompt", json!({ "session_id": sid, "prompt": "illegal while paused" })).unwrap_err();
     assert!(state_err.contains("awaiting_ask_reply"), "{state_err}");
-    let (_, empty_err) = client.call_err("session.resume", json!({ "session_id": sid, "reply": "   " }));
+    let (_, empty_err) = client.call("session.resume", json!({ "session_id": sid, "reply": "   " })).unwrap_err();
     assert!(empty_err.to_ascii_lowercase().contains("empty"), "{empty_err}");
-    let (_, oob_err) = client.call_err("session.resume", json!({ "session_id": sid, "index": 99 }));
+    let (_, oob_err) = client.call("session.resume", json!({ "session_id": sid, "index": 99 })).unwrap_err();
     assert!(oob_err.contains("out of range"), "{oob_err}");
     assert_eq!(
         client.call_ok("session.list", json!({}))["sessions"][0]["state"],

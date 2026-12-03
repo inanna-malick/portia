@@ -11,7 +11,7 @@ Exo runs Inkling-2-Mini's native `tml_v0` protocol. Read the [architecture decis
 | Guest filesystem, VCS or process execution | [portia-sandbox](../../runtime/portia-sandbox/AGENTS.md). The [Exo sandbox bridge](src/sandbox/) maps typed guest replies to tool outcomes. |
 | DeepSWE rollout, trace or worker implementation | [flight and gym](../../worlds/portia-exo-lab/AGENTS.md) and [Python workers](../../../scripts/AGENTS.md) |
 
-The scheduler binds `ExoWireProfile` to the Byte-0 declaration, `ExoBranchOptions`, strict channel decoder and CPU tape. Fresh actor boots emit one role-framed effort message. Cached clones inherit the parent’s effort frame and value. Fold, Rewind and cold replay preserve the physical IDs. The stream records the verified thinking closure, selected-channel termination and effective capture provenance. A thinking-budget abort identifies the actor and sampled phase before tool dispatch.
+The scheduler builds fork charters with the active BPE encoder and preserves oversized scaffold diffs in the child spill file. It binds `ExoWireProfile` to the Byte-0 declaration, `ExoBranchOptions`, strict channel decoder and CPU tape. Fresh actor boots emit one role-framed effort message. Cached clones inherit the parent’s effort frame and value. Fold, Rewind and cold replay preserve the physical IDs. The stream records the verified thinking closure, selected-channel termination and effective capture provenance. A thinking-budget abort identifies the actor and sampled phase before tool dispatch.
 
 Pure schema and domain transitions stay independent of subprocess and transport I/O. The [public crate](src/lib.rs) enforces exhaustive enum handling and its safety lints. Keep recoverable tool errors distinct from harness faults.
 

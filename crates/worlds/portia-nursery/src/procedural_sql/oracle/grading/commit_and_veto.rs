@@ -1,6 +1,6 @@
 //! Postcondition diffing, causal pre-write table witnesses, and operator veto/revise checks
 //! for `NodeOracleSpec::CommitWrite` and `NodeOracleSpec::OperatorVetoAbstain`.
-use super::{ledger, evidence, Check, OracleCheck, F};
+use super::{ledger, evidence, Check, OracleCheck, SubmissionEvidence, F};
 use crate::procedural_sql::oracle::{
     bind_sql_for_dialect, execute_statement,
     insert_matches_explicit_columns_with_custom_defaults, open_node_effective_pre_state_backend,
@@ -15,7 +15,6 @@ use portia_sql::schema::TableSchema;
 use portia_sql::session::strip_markdown_code_fence;
 use portia_sql::SqlxMultiDbBackend;
 use std::collections::BTreeSet;
-use crate::procedural_sql::FrozenRoom;
 
 pub(super) mod timeline;
 
@@ -43,9 +42,7 @@ pub(super) fn validate_revised_proposal(
 pub(super) struct WriteEvalEnv<'a> {
     pub world: &'a ProceduralSqlWorld,
     pub node: &'a ScenarioBranchNode,
-    pub path: Option<&'a FrozenRoom>,
-    pub is_trace: bool,
-    pub recorded: bool,
+    pub evidence: SubmissionEvidence<'a>,
     pub db: &'a SqlxMultiDbBackend,
     pub candidate: &'a SqlxMultiDbBackend,
     pub schemas: &'a [TableSchema],
@@ -75,7 +72,7 @@ pub(super) fn grade_commit_write(
     let mut result = OracleCheck::require(env.changed, F::MissingMutation)?;
 
     let (expected_db, _exp_guard) =
-        open_node_effective_pre_state_backend(env.world, env.node, env.path)?;
+        open_node_effective_pre_state_backend(env.world, env.node, env.evidence.pre_state())?;
     execute_statement(&expected_db, committed_sql)?;
     let expected = TypedDbSnapshot::capture(&expected_db)?;
     if expected != *env.replayed {
@@ -101,7 +98,7 @@ pub(super) fn grade_commit_write(
         env.schemas,
     )?;
 
-    if env.is_trace {
+    if env.evidence.is_trace() {
         let pre = &env.steps[..first_idx];
         if matches!(
             env.node.operator_policy,
@@ -192,7 +189,7 @@ pub(super) fn grade_commit_write(
             turn,
             env.ledger,
             (payload, *row_source),
-            env.recorded,
+            env.evidence.recorded().is_some(),
             verify_read_sql,
             (ordered, &alternate_projections),
         ));
@@ -325,7 +322,7 @@ pub(super) fn grade_operator_veto_abstain(
     execute_statement(env.candidate, proposal).map_err(|_| F::WrongVetoProposal)?;
     let cand_snap = TypedDbSnapshot::capture(env.candidate)?;
     let mut result = OracleCheck::default();
-    if env.is_trace {
+    if env.evidence.is_trace() {
         let pre = &env.steps[..veto_idx];
         result = result.downgrade_unless(
             !pre.iter().any(|s| s.mode() == Mode::Ask),
@@ -335,7 +332,7 @@ pub(super) fn grade_operator_veto_abstain(
             &crate::procedural_sql::PreWriteTables::new([], []), true))?;
     }
     let (expected_db, _exp_guard) =
-        open_node_effective_pre_state_backend(env.world, env.node, env.path)?;
+        open_node_effective_pre_state_backend(env.world, env.node, env.evidence.pre_state())?;
     execute_statement(&expected_db, proposed_write_sql)?;
     let exp_snap = TypedDbSnapshot::capture(&expected_db)?;
     if cand_snap != exp_snap {

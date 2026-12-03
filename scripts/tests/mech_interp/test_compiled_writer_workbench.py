@@ -595,7 +595,7 @@ def signed_mode_fixture(checkpoint, output, prepare):
             if cohort == 0:
                 logits = forward.logits[0, -1].float()
                 labels = [
-                    decoder.complete(model, forward.past_key_values, logits, relay_literals, alternative)["mode"]
+                    decoder.complete(model, forward.cache, logits, relay_literals, alternative)["mode"]
                     for alternative in (False, True)
                 ]
                 results.append({"labels": labels, "abstain_minus_write": (logits[ids[0]] - logits[ids[1]]).item()})

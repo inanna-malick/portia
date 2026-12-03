@@ -66,6 +66,15 @@ pub struct CaptureHistory {
     pub intervention: Option<super::SiblingForward>,
 }
 
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct PhysicalCursor<'a> {
+    world: &'a str,
+    pack: &'a str,
+    fold: EvidenceFold,
+    intervention: Option<&'a super::SiblingForward>,
+    spans: &'a [CaptureBankSpan],
+}
+
 impl CaptureHistory {
     /// Hash the complete recorded tape with its world, role, fold and physically resolved banks.
     pub fn cursor_sha256(&self) -> Result<String, V2CompilerError> {
@@ -81,8 +90,18 @@ impl CaptureHistory {
     }
 
     /// Leaves can classify an identical physical cursor differently for their own supervision.
+    pub(crate) fn physical_cursor(&self) -> PhysicalCursor<'_> {
+        PhysicalCursor {
+            world: &self.world_id,
+            pack: &self.pack,
+            fold: self.fold,
+            intervention: self.intervention.as_ref(),
+            spans: &self.spans,
+        }
+    }
+
     pub(crate) fn same_physical_cursor(&self, other: &Self) -> bool {
-        self.same_origin(other) && self.spans == other.spans
+        self.physical_cursor() == other.physical_cursor()
     }
 
     /// Match the source trajectory across physically different stage projections.
@@ -406,6 +425,11 @@ impl StageReplay {
             .iter()
             .map(|h| (h.input, h.rows.as_slice()))
             .collect();
+        // Explicit sequential duties must occur in the supplied history. Other retained
+        // writers are mounted for their physical influence whenever the tape selects them.
+        let ordered_transitions: BTreeSet<_> = stage.receiver_groups.iter().flat_map(|&id|
+            alloc.coalesced_groups[id].predecessor_groups.intersection(&stage.predecessor_groups).copied()
+        ).collect();
         for &id in &stage.receiver_groups {
             let group = &alloc.coalesced_groups[id];
             let layer = LayerIndex::new(group.host_mlp_layer);
@@ -532,10 +556,10 @@ impl StageReplay {
                 // impose no relative order, while same-token predecessors already have strict depth.
                 let mut arrival = BTreeMap::new();
                 for s in stages {
-                    for &id in s.receiver_groups.intersection(&stage.predecessor_groups) {
+                    for &id in s.receiver_groups.intersection(&ordered_transitions) {
                         let from =
-                            s.predecessor_groups
-                                .iter()
+                            alloc.coalesced_groups[id].predecessor_groups
+                                .intersection(&ordered_transitions)
                                 .map(|up| {
                                     arrival.get(up).copied().ok_or_else(|| {
                                         err("missing predecessor in replay schedule")

@@ -52,11 +52,11 @@ def _capture_cursor_pre_mlp_states(
                 active = bank
             out = model(
                 input_ids=_pkg.torch.tensor([ids], device=device),
-                past_key_values=past,
+                cache=past,
                 use_cache=True,
                 logits_to_keep=1,
             )
-            past = out.past_key_values
+            past = out.cache
 
     return [pre_mlp_box[i] for i in range(n_layers)], final_box[0]
 
@@ -317,11 +317,11 @@ def _compute_branch_forward_and_span_atp(
                 active = bank
             out = model(
                 input_ids=_pkg.torch.tensor([ids], device=device),
-                past_key_values=past,
+                cache=past,
                 use_cache=True,
                 logits_to_keep=1,
             )
-            past = out.past_key_values
+            past = out.cache
         out_logits = out.logits[0, -1].detach().float()
 
     ids_tail = all_ids[-tail_tokens:]
@@ -403,11 +403,11 @@ def _compute_branch_forward_and_span_atp(
                     active_g = _pkg._mount_bank_grad_safe(mounter, manifest, req_b, active_g)
                     out_step = model(
                         inputs_embeds=embeds[:, offset_g : offset_g + seg_len, :],
-                        past_key_values=past_g,
+                        cache=past_g,
                         use_cache=True,
                         logits_to_keep=1,
                     )
-                    if seg_i == 0 and getattr(out_step, "past_key_values", None) is None:
+                    if seg_i == 0 and getattr(out_step, "cache", None) is None:
                         out_g = _pkg._run_token_sliced_mlp_fallback(
                             model,
                             mounter,
@@ -417,7 +417,7 @@ def _compute_branch_forward_and_span_atp(
                             logits_to_keep=1,
                         )
                         break
-                    past_g = _pkg._upgrade_cache_grad_safe(out_step.past_key_values)
+                    past_g = _pkg._upgrade_cache_grad_safe(out_step.cache)
                     out_g = out_step
                     offset_g += seg_len
             margin_obj = out_g.logits[0, -1, pos_tok_id].float() - out_g.logits[0, -1, neg_tok_id].float()
@@ -517,7 +517,6 @@ def render_sibling_branch_xray_card(
             g["diff_grid"],
             ax=ax_hm,
             cmap="RdBu_r",
-            center=0.0,
             vmin=-12.0,
             vmax=12.0,
             annot=_pkg.np.array(g["top1_grid"], dtype=object),

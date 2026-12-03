@@ -5,7 +5,7 @@
 //! - `run_actor_scheduler_gym_episode` streaming `(actor_id, turn_id, channel, bank_spans, jj_op_id, rng_seed)`
 //!   to `turns_stream.jsonl` + `sqlx` SQLite (`exo_episodes`, `exo_turns`),
 //! - `bisect_jj_milestones` (`O(log_2 M)` `jj op restore` milestone bisector),
-//! - 1-RTT `GenerateDeflatedSiblings` (`mine_visit41_siblings_at_turn_with_vault`) `.safetensors`
+//! - 1-RTT `GenerateDeflatedSiblings` (`mine_visit41_siblings_at_turn`) `.safetensors`
 //!   basis persistence, `k_div = first_diff(Pass, Fail)`, `FirstUnforcedLocus`, & `MissingVisit41Capture`.
 
 use portia_compiler::inkling::{EMPIRICAL_OUTLIER_COORDS, INKLING_HIDDEN_SIZE};
@@ -34,7 +34,7 @@ use portia_exo_lab::{
     append_orthonormal_visit41_direction, append_orthonormal_visit41_direction_whitened,
     bisect_jj_milestones, build_deflation_wire_spec_safetensors, canonical_deepswe_113_vault,
     compute_k_div_first_diff, extract_jj_milestones_from_turns, extract_repo_slug,
-    is_verified_nonempty_diff_sibling_outcome, mine_visit41_siblings_at_turn_with_vault,
+    is_verified_nonempty_diff_sibling_outcome, mine_visit41_siblings_at_turn, SiblingDiscovery, SiblingMiningRequest,
     partition_tasks_leave_repo_out, persist_deflation_basis_safetensors,
     read_deflation_basis_safetensors, resolve_plain_bpe_encoder_for_model,
     restore_jj_replay_archive, run_actor_scheduler_gym_episode,
@@ -804,20 +804,24 @@ async fn trace_deck_streams_sqlite_bisects_jj_in_log2_and_mines_1rtt_visit41_k_d
     let vault_dir = tmp.path().join("vault_d1");
     let pre_snap = SnapshotId::new("root_pre_t0");
     let prefix_tokens = flatten_token_tape(&state_t0.context_tree).total_tokens;
-    let mining = mine_visit41_siblings_at_turn_with_vault(
+    let mining = mine_visit41_siblings_at_turn(
         &mut sandbox,
         &mut sib_worker,
-        &state_t0,
-        TurnId(0),
-        &pre_op,
-        &pre_snap,
-        prefix_tokens,
-        &baseline_fail_tokens,
-        2,
-        1234,
-        &Visit41WhiteningSpec::default(),
-        None,
-        Some(&vault_dir),
+        SiblingMiningRequest {
+            state_at_t_minus_1: &state_t0,
+            turn_id: TurnId(0),
+            pre_turn_jj_op_id: &pre_op,
+            pre_turn_snapshot_id: &pre_snap,
+            prefix_unchanged_tokens: prefix_tokens,
+            baseline_fail_tokens: &baseline_fail_tokens,
+            baseline_turn_spans: Vec::new(),
+            k_siblings: 2,
+            base_seed: 1234,
+            discovery: SiblingDiscovery::AllowDeflatedFallback,
+            whitening: &Visit41WhiteningSpec::default(),
+            tokenizer_harness: None,
+            deflation_vault_dir: Some(&vault_dir),
+        },
         async |sb, _idx, _ch, _call_opt, _payload, outcome_opt| {
             assert!(outcome_opt.is_some_and(|o| matches!(o, ExoToolOutcome::Ok { .. })));
             let ws_root = sb.port().workspace_root();
@@ -825,7 +829,7 @@ async fn trace_deck_streams_sqlite_bisects_jj_in_log2_and_mines_1rtt_visit41_k_d
         },
     )
     .await
-    .expect("1-RTT mine_visit41_siblings_at_turn_with_vault");
+    .expect("1-RTT mine_visit41_siblings_at_turn");
 
     assert_eq!(sib_worker.generate_span_calls, 0);
     assert_eq!(
@@ -855,20 +859,24 @@ async fn trace_deck_streams_sqlite_bisects_jj_in_log2_and_mines_1rtt_visit41_k_d
 
     // Mismatched `loaded_basis.len() != reply.basis_rank` must fail closed:
     sib_worker.reported_basis_rank = 1;
-    let mismatch_err = mine_visit41_siblings_at_turn_with_vault(
+    let mismatch_err = mine_visit41_siblings_at_turn(
         &mut sandbox,
         &mut sib_worker,
-        &state_t0,
-        TurnId(0),
-        &pre_op,
-        &pre_snap,
-        prefix_tokens,
-        &baseline_fail_tokens,
-        2,
-        5678,
-        &Visit41WhiteningSpec::default(),
-        None,
-        Some(&vault_dir),
+        SiblingMiningRequest {
+            state_at_t_minus_1: &state_t0,
+            turn_id: TurnId(0),
+            pre_turn_jj_op_id: &pre_op,
+            pre_turn_snapshot_id: &pre_snap,
+            prefix_unchanged_tokens: prefix_tokens,
+            baseline_fail_tokens: &baseline_fail_tokens,
+            baseline_turn_spans: Vec::new(),
+            k_siblings: 2,
+            base_seed: 5678,
+            discovery: SiblingDiscovery::AllowDeflatedFallback,
+            whitening: &Visit41WhiteningSpec::default(),
+            tokenizer_harness: None,
+            deflation_vault_dir: Some(&vault_dir),
+        },
         async |_sb, _idx, _ch, _call_opt, _payload, _outcome_opt| Ok(true),
     )
     .await
@@ -881,20 +889,24 @@ async fn trace_deck_streams_sqlite_bisects_jj_in_log2_and_mines_1rtt_visit41_k_d
         ..GymMockWorker::default()
     };
     missing_worker.queue_turn(ExoChannel::Edit, shared_thinking, pass_payload, Vec::new());
-    let missing_err = mine_visit41_siblings_at_turn_with_vault(
+    let missing_err = mine_visit41_siblings_at_turn(
         &mut sandbox,
         &mut missing_worker,
-        &state_t0,
-        TurnId(0),
-        &pre_op,
-        &pre_snap,
-        prefix_tokens,
-        &baseline_fail_tokens,
-        1,
-        42,
-        &Visit41WhiteningSpec::default(),
-        None,
-        None,
+        SiblingMiningRequest {
+            state_at_t_minus_1: &state_t0,
+            turn_id: TurnId(0),
+            pre_turn_jj_op_id: &pre_op,
+            pre_turn_snapshot_id: &pre_snap,
+            prefix_unchanged_tokens: prefix_tokens,
+            baseline_fail_tokens: &baseline_fail_tokens,
+            baseline_turn_spans: Vec::new(),
+            k_siblings: 1,
+            base_seed: 42,
+            discovery: SiblingDiscovery::AllowDeflatedFallback,
+            whitening: &Visit41WhiteningSpec::default(),
+            tokenizer_harness: None,
+            deflation_vault_dir: None,
+        },
         async |_sb, _idx, _ch, _call_opt, _payload, _outcome_opt| Ok(true),
     )
     .await
@@ -1808,27 +1820,31 @@ async fn p0_1_and_p0_2_sibling_mining_sha_reprefill_fallback_and_fresh_vault_sin
     evicted_worker.queue_turn(ExoChannel::Edit, "think", &pass_payload, v_pass);
 
     let pre_snap = SnapshotId::new("evicted_fold_snap");
-    let mining_fresh = mine_visit41_siblings_at_turn_with_vault(
+    let mining_fresh = mine_visit41_siblings_at_turn(
         &mut sandbox,
         &mut evicted_worker,
-        &state_t0,
-        TurnId(0),
-        &pre_op,
-        &pre_snap,
-        prefix_tokens,
-        &baseline_fail_tokens,
-        2,
-        9001,
-        &Visit41WhiteningSpec::default(),
-        None,
-        None,
+        SiblingMiningRequest {
+            state_at_t_minus_1: &state_t0,
+            turn_id: TurnId(0),
+            pre_turn_jj_op_id: &pre_op,
+            pre_turn_snapshot_id: &pre_snap,
+            prefix_unchanged_tokens: prefix_tokens,
+            baseline_fail_tokens: &baseline_fail_tokens,
+            baseline_turn_spans: Vec::new(),
+            k_siblings: 2,
+            base_seed: 9001,
+            discovery: SiblingDiscovery::AllowDeflatedFallback,
+            whitening: &Visit41WhiteningSpec::default(),
+            tokenizer_harness: None,
+            deflation_vault_dir: None,
+        },
         async |sb, _idx, _ch, _call_opt, _payload, _outcome_opt| {
             let ws_root = sb.port().workspace_root();
             Ok(std::fs::read_to_string(ws_root.join("calc.py"))?.contains("return x * 2"))
         },
     )
     .await
-    .expect("mine_visit41_siblings_at_turn_with_vault must fall back cleanly to reset + prefill");
+    .expect("mine_visit41_siblings_at_turn must fall back cleanly to reset + prefill");
 
     assert_eq!(
         evicted_worker.replayed_shas,
@@ -1946,20 +1962,24 @@ async fn p0_1_and_p0_2_sibling_mining_sha_reprefill_fallback_and_fresh_vault_sin
     repro_worker.queue_turn(ExoChannel::Edit, "think", fail_payload, v_base);
     repro_worker.queue_turn(ExoChannel::Edit, "think", pass_payload, v_sib_pass);
 
-    let mining_with_base = mine_visit41_siblings_at_turn_with_vault(
+    let mining_with_base = mine_visit41_siblings_at_turn(
         &mut sandbox2,
         &mut repro_worker,
-        &state_t0,
-        TurnId(0),
-        &pre_op2,
-        &pre_snap,
-        prefix_tokens,
-        &baseline_fail_tokens,
-        2,
-        9002,
-        &Visit41WhiteningSpec::default(),
-        None,
-        None,
+        SiblingMiningRequest {
+            state_at_t_minus_1: &state_t0,
+            turn_id: TurnId(0),
+            pre_turn_jj_op_id: &pre_op2,
+            pre_turn_snapshot_id: &pre_snap,
+            prefix_unchanged_tokens: prefix_tokens,
+            baseline_fail_tokens: &baseline_fail_tokens,
+            baseline_turn_spans: Vec::new(),
+            k_siblings: 2,
+            base_seed: 9002,
+            discovery: SiblingDiscovery::AllowDeflatedFallback,
+            whitening: &Visit41WhiteningSpec::default(),
+            tokenizer_harness: None,
+            deflation_vault_dir: None,
+        },
         async |sb, _idx, _ch, _call_opt, _payload, _outcome_opt| {
             let ws_root = sb.port().workspace_root();
             Ok(std::fs::read_to_string(ws_root.join("calc.py"))?.contains("return x * 2"))

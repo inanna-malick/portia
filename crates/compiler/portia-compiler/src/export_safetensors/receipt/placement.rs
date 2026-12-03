@@ -1,7 +1,7 @@
 //! Bind an independent installed-checkpoint test to the exact fitted candidate and mounting policy.
 use super::super::ExportSafetensorsOptions;
 use crate::model_identity::RuntimeProvenance;
-use crate::wire::{placement::PlacementIntervention, ManifestCoordKey, WireCartridgeManifest};
+use crate::wire::{placement::{PlacementCohorts, PlacementIntervention}, ManifestCoordKey, WireCartridgeManifest};
 use anyhow::{bail, ensure, Context, Result};
 use portia_arch::wire::fitting::{CompilationMode, FitDisposition};
 use portia_core::{CheckpointCompatibilityKey, WireBankKey};
@@ -246,12 +246,15 @@ fn verify_placement<K: ManifestCoordKey>(
     let measured = &profile.measurements.source;
     let selected = &profile.feasible[profile.selected];
     let worlds = compiled.worlds();
-    let fit: BTreeSet<_> = measured.fit_worlds.iter().cloned().collect();
-    let guard: BTreeSet<_> = measured.guard_worlds.iter().cloned().collect();
+    let PlacementCohorts::Shared(cohort) = &measured.cohorts else {
+        bail!("native placement confirmation v2 requires one shared preregistration of guard targets and thresholds");
+    };
+    let fit: BTreeSet<_> = cohort.fit_worlds.iter().cloned().collect();
+    let guard: BTreeSet<_> = cohort.guard_worlds.iter().cloned().collect();
     ensure!(
         physical.allocation_sha256 == selected.allocation_sha256
             && measured.checkpoint_revision == physical.checkpoint_revision
-            && measured.registration_sha256 == physical.registration_sha256
+            && cohort.registration_sha256 == physical.registration_sha256
             && fit == worlds.fit
             && guard == worlds.guard,
         "chosen allocation, registration or physical folds disagree with the fitted executable"
@@ -277,7 +280,7 @@ fn verify_placement<K: ManifestCoordKey>(
             && registration.checkpoint_compatibility == *compatibility
             && registration.checkpoint_revision == physical.checkpoint_revision
             && registration.hook == measured.hook
-            && registration.worlds_sha256 == measured.worlds_sha256,
+            && registration.worlds_sha256 == cohort.worlds_sha256,
         "placement registration differs from its captured hook or source"
     );
     let rules: BTreeSet<_> = selected

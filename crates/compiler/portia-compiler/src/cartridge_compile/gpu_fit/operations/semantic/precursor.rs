@@ -84,6 +84,7 @@ pub fn check_pin_projection(
         "physical projection has no allocated PIN or its checkpoint and slot bounds differ"
     );
     let mut records = Vec::new();
+    let allocation_sha256 = first.allocation.physical_sha256()?;
     for &(p, c) in sources {
         c.verify_source(p)?;
         ensure!(
@@ -91,6 +92,8 @@ pub fn check_pin_projection(
                 && p.request.source_sha256 == first.request.source_sha256
                 && p.request.fit_knobs_sha256 == first.request.fit_knobs_sha256
                 && p.request.checkpoint.compatibility == first.request.checkpoint.compatibility
+                && p.allocation.physical_sha256()? == allocation_sha256
+                && p.placement_profile == projection.placement_profile
                 && p.installed_substrate_sha256.as_deref() == Some(&physical.sha256)
                 && projection.header == c.manifest.header,
             "stage candidates differ in substrate, authored capture or physical plan"

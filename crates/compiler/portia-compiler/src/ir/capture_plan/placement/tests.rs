@@ -2,7 +2,7 @@ use super::*;
 use crate::ir::{Locus, OrganRole, StageBand};
 use crate::numerics::sod::ChordalAngleRad;
 use crate::wire::placement::{
-    ConsecutiveStep, MotorContrast, PhysicalPlacementMeasurement, PlacementMeasurementSource,
+    ConsecutiveStep, MotorContrast, PhysicalPlacementMeasurement, PlacementCohort, PlacementCohorts, PlacementMeasurementSource,
     PlacementObservation, SensorContrast,
 };
 use portia_core::{LayerHookPoint, LayerIndex};
@@ -20,10 +20,12 @@ pub(crate) fn measured(
     let source = PlacementMeasurementSource {
         checkpoint_revision: "test-checkpoint".into(),
         hook: LayerHookPoint::PreMlpNormalized,
-        registration_sha256: "a".repeat(64),
-        worlds_sha256: "b".repeat(64),
-        fit_worlds: vec!["fit".into()],
-        guard_worlds: vec!["guard".into()],
+        cohorts: PlacementCohorts::Shared(PlacementCohort {
+            registration_sha256: "a".repeat(64),
+            worlds_sha256: "b".repeat(64),
+            fit_worlds: vec!["fit".into()],
+            guard_worlds: vec!["guard".into()],
+        }),
     };
     let observations = p
         .probes
@@ -126,6 +128,34 @@ fn crossed_sensor_motor_optima_and_guard_are_independent() {
     );
     assert_eq!((r.total_score, r.guard_score), (11., -11.));
     assert!(c.verify_placement(&r, 4, None).is_ok());
+
+    let mut separate = m.clone();
+    let reader = m.source.cohort("r").unwrap().clone();
+    let mut motor = reader.clone();
+    motor.fit_worlds = vec!["motor_fit".into()];
+    motor.guard_worlds = vec!["motor_guard".into()];
+    separate.source.cohorts = PlacementCohorts::PerRule { rule_cohorts: [
+        ("r".into(), reader.clone()), ("t".into(), motor),
+    ].into() };
+    for o in &mut separate.observations {
+        if let PhysicalPlacementMeasurement::ActuatorTransmission { worlds, .. } = &mut o.measurement {
+            for (old, new) in [("fit", "motor_fit"), ("guard", "motor_guard")] {
+                let contrast = worlds.remove(old).unwrap();
+                worlds.insert(new.into(), contrast);
+            }
+        }
+    }
+    let (_, scoped) = c.place_with_resources(&separate, 4, None).unwrap();
+    assert_eq!((scoped.selected, scoped.total_score, scoped.guard_score), (r.selected, 11., -11.));
+    let raw = serde_json::to_value(&separate.source).unwrap();
+    assert_eq!(serde_json::from_value::<PlacementMeasurementSource>(raw.clone()).unwrap(), separate.source);
+    let mut crossed = raw.clone();
+    crossed["rule_cohorts"]["t"]["guard_worlds"][0] = serde_json::json!("fit");
+    assert!(serde_json::from_value::<PlacementMeasurementSource>(crossed).unwrap().validate().is_err());
+    let mut mixed_registration = serde_json::to_value(&m.source).unwrap();
+    mixed_registration["rule_cohorts"] = raw["rule_cohorts"].clone();
+    assert!(serde_json::from_value::<PlacementMeasurementSource>(mixed_registration).is_err());
+    assert_eq!(separate.source.restrict(&[separate.observations[0].probe.clone()]).unwrap().cohort("r").unwrap(), &reader);
 
     let mut inferior = r.clone();
     inferior.selected = 0;

@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import redirect_stdout
+from functools import partial
 import json
 from pathlib import Path
 import sys
@@ -16,18 +17,18 @@ def serve_stages(checkpoint, device, frames, acknowledgments):
 
     checkpoint = checkpoint.resolve(strict=True)
     resident = ResidentCheckpoint()
+    operations = {"stage_forward": measure_stage, "fit": fit_request,
+                  "placement_probe": partial(measure_stage, placement_probe=True)}
     for line in frames:
         frame = Field(parse_json(line, "stage worker stdin"))
         members(frame, {"op", "request", "response"})
-        operation = frame.get("op").one_of({"stage_forward", "fit"})
+        operation = frame.get("op").one_of(operations)
         request = Path(frame.get("request").text())
         response = Path(frame.get("response").text())
         if not request.is_absolute() or not response.is_absolute():
             raise ValueError("a stage worker frame requires absolute request and response paths")
-        run = measure_stage if operation == "stage_forward" else fit_request
         with redirect_stdout(sys.stderr):
-            receipt = run(request, response, checkpoint_path=checkpoint, device=device, resident=resident)
-        # Both executors bind this digest to the bytes they consumed and publish the response atomically.
+            receipt = operations[operation](request, response, checkpoint_path=checkpoint, device=device, resident=resident)
         print(json.dumps({"request_sha256": receipt["request_sha256"]}), file=acknowledgments, flush=True)
 
 

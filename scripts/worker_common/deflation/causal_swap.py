@@ -84,7 +84,7 @@ def _capture_layer_sequence(
     *,
     device: torch.device,
 ) -> tuple[torch.Tensor, torch.Tensor, Any]:
-    """Run an unedited forward pass and return `(layer_seq [T, D], last_logits [V], past_key_values)`."""
+    """Run an unedited forward pass and return `(layer_seq [T, D], last_logits [V], cache)`."""
     layers = unwrap_text_backbone(model).layers
     if not 0 <= int(layer_idx) < len(layers):
         raise ValueError(f"layer_idx {layer_idx} out of range 0..{len(layers)}")
@@ -105,7 +105,7 @@ def _capture_layer_sequence(
 
     if not captured_box:
         raise RuntimeError(f"Layer {layer_idx} forward hook did not fire")
-    return captured_box[-1], res.logits[0, -1].detach().clone(), res.past_key_values
+    return captured_box[-1], res.logits[0, -1].detach().clone(), res.cache
 
 
 def _decode_hook_free_from_state(
@@ -140,10 +140,10 @@ def _decode_hook_free_from_state(
                 break
             out = model(
                 input_ids=torch.tensor([[nxt]], dtype=torch.long, device=device),
-                past_key_values=pkv,
+                cache=pkv,
                 use_cache=True,
             )
-            pkv = out.past_key_values
+            pkv = out.cache
             cur_logits = out.logits[0, -1].detach().float().clone()
 
     return tuple(emitted), token_or_length_stop(raw_stop)
@@ -164,13 +164,13 @@ def _forced_first_action_tail(
     with torch.no_grad():
         out = model(
             input_ids=torch.tensor([[int(forced_action_token_id)]], dtype=torch.long, device=device),
-            past_key_values=pkv,
+            cache=pkv,
             use_cache=True,
         )
     tail_ids, _ = _decode_hook_free_from_state(
         model,
         out.logits[0, -1],
-        out.past_key_values,
+        out.cache,
         vocabulary=vocabulary,
         max_new_tokens=max_tail_tokens,
         stop_token_ids=stop_token_ids,
@@ -332,7 +332,7 @@ def run_single_direction_donor_swap(
                 inp = torch.tensor([rec_ids], dtype=torch.long, device=dev)
                 treated_out = model(input_ids=inp, use_cache=True)
                 treated_logits = treated_out.logits[0, -1].detach().clone()
-                treated_pkv = treated_out.past_key_values
+                treated_pkv = treated_out.cache
         finally:
             handle.remove()
 

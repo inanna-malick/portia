@@ -114,7 +114,7 @@ impl FitEvidence {
                         );
                     }
                     let mut selectors = FitSelectors::default();
-                    for (i, row) in labels.iter().enumerate() {
+                    for (i, row) in self.fit_rows(name, labels)? {
                         if let Some(tapes) = tapes {
                             let Some(index) = tapes[i] else {
                                 continue;
@@ -165,6 +165,7 @@ impl FitEvidence {
             }
             if unavailable.len() == before {break;}
         }
+        sensors.validate_retained(allocation, &unavailable, &self.physical_histories)?;
         ensure!(
             mode == CompilationMode::WindTunnelRapid || unavailable.is_empty(),
             "sealed compilation is missing registered inputs for physical groups {unavailable:?}"

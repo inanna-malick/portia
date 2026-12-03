@@ -1,6 +1,6 @@
 //! Map per-fit selectors back to the actual source row observed by co-mounted writers.
 use super::{EvidenceFold, EvidenceRole, EvidenceRow, LayerIndex};
-use crate::lowering::CaptureHistory;
+use crate::lowering::{CaptureHistory, PhysicalCursor};
 use anyhow::{ensure, Result};
 use std::collections::BTreeMap;
 
@@ -18,8 +18,9 @@ pub(super) enum VerificationOrigin<'a> {
         row: &'a EvidenceRow,
         history: Option<&'a CaptureHistory>,
     },
-    /// The globally registered sidecar address, remeasured on the authenticated predecessor.
+    /// A signed source cursor remeasured on the authenticated predecessor.
     Replayed {
+        address: EvidenceAddress,
         row: &'a EvidenceRow,
         measured: &'a CaptureHistory,
         executable: Option<&'a str>,
@@ -53,6 +54,7 @@ pub(super) struct VerificationRows<'a> {
     pub(super) residuals: BTreeMap<LayerIndex, Vec<Vec<f64>>>,
     // A single FitSource authenticates exactly one sidecar; row addresses are local to its layer.
     global: BTreeMap<GlobalAddress<'a>, GlobalRow<'a>>,
+    projected: BTreeMap<(LayerIndex, Option<&'a str>, PhysicalCursor<'a>), usize>,
 }
 
 impl<'a> VerificationRows<'a> {
@@ -63,42 +65,41 @@ impl<'a> VerificationRows<'a> {
         residual: &[f64],
         origin: VerificationOrigin<'a>,
     ) -> Result<usize> {
-        let source = match origin {
-            VerificationOrigin::RoleLocal => None,
-            VerificationOrigin::Captured { row, history } => Some((
-                GlobalAddress {
+        let (registration, address, projected) = match origin {
+            VerificationOrigin::RoleLocal => (None, None, None),
+            VerificationOrigin::Captured { row, history } => (
+                Some((row, history)),
+                Some(GlobalAddress {
                     layer,
                     projection: Projection::Capture,
                     row: row.row,
-                },
-                row,
-                history,
-            )),
+                }),
+                None,
+            ),
             VerificationOrigin::Replayed {
+                address,
                 row,
                 measured,
                 executable,
-            } => Some((
-                GlobalAddress {
-                    layer,
-                    projection: Projection::Predecessor(executable),
-                    row: row.row,
-                },
-                row,
-                Some(measured),
-            )),
-        };
-        if let Some((address, row, history)) = source {
-            if let Some(h) = history {
-                ensure!(
-                    h.world_id == row.world_id
-                        && h.pack == row.pack
-                        && h.fold == row.fold
-                        && h.role == row.role,
-                    "source row {} at layer {layer} disagrees with its registered history",
-                    row.row
-                );
+            } => {
+                let global = match address {
+                    EvidenceAddress::Global(index) => Some(GlobalAddress {
+                        layer, projection: Projection::Predecessor(executable), row: index,
+                    }),
+                    EvidenceAddress::RoleLocal(..) => None,
+                };
+                (Some((row, Some(measured))), global, Some((layer, executable, measured.physical_cursor())))
             }
+        };
+        if let Some((row, Some(h))) = registration {
+            ensure!(
+                h.world_id == row.world_id && h.pack == row.pack && h.fold == row.fold && h.role == row.role,
+                "source row {} at layer {layer} disagrees with its registered history",
+                row.row
+            );
+        }
+        let global = address.zip(registration);
+        if let Some((address, (row, history))) = global {
             if let Some(prior) = self.global.get_mut(&address) {
                 ensure!(
                     prior.world == row.world_id && prior.pack == row.pack && prior.fold == row.fold,
@@ -118,16 +119,21 @@ impl<'a> VerificationRows<'a> {
                 return Ok(prior.index);
             }
         }
-        // Scoped matrices without a global source address use their own coordinate systems.
-        // Equal numerical vectors or matching role-local ordinals cannot identify their source.
-        let act = self.activations.entry(layer).or_default();
-        let index = act.len();
-        act.push(pre.to_vec());
-        self.residuals
-            .entry(layer)
-            .or_default()
-            .push(residual.to_vec());
-        if let Some((address, row, history)) = source {
+        // Authenticated staged tapes can coincide across otherwise independent role matrices.
+        // Neither equal row numbers nor equal activations establish this correspondence.
+        let index = if let Some(&index) = projected.as_ref().and_then(|key| self.projected.get(key)) {
+            ensure!(self.activations[&layer][index] == pre && self.residuals[&layer][index] == residual,
+                "registered cursor at layer {layer} has conflicting physical operands under the same projection");
+            index
+        } else {
+            let act = self.activations.entry(layer).or_default();
+            let index = act.len();
+            act.push(pre.to_vec());
+            self.residuals.entry(layer).or_default().push(residual.to_vec());
+            if let Some(key) = projected { self.projected.insert(key, index); }
+            index
+        };
+        if let Some((address, (row, history))) = global {
             self.global.insert(
                 address,
                 GlobalRow {
@@ -271,6 +277,7 @@ mod tests {
                 &[pre],
                 &[residual],
                 VerificationOrigin::Replayed {
+                    address: EvidenceAddress::Global(row.row),
                     row: &row,
                     measured: history,
                     executable,
@@ -306,5 +313,19 @@ mod tests {
                 .unwrap(),
             original
         );
+        let negative = EvidenceRow { role: EvidenceRole::Negative, row: 3, ..row.clone() };
+        let off = CaptureHistory { role: EvidenceRole::Negative, ..history.clone() };
+        let mut other_routing = off.clone();
+        other_routing.spans[0].bank = other_routing.spans[0].requested_bank;
+        let mut scoped = |tape, executable, pre| table.insert(
+            layer, &[pre], &[2.], VerificationOrigin::Replayed {
+                address: EvidenceAddress::RoleLocal(negative.role, negative.row),
+                row: &negative, measured: tape, executable,
+            });
+        assert_eq!(scoped(&off, None, 1.).unwrap(), original);
+        assert!(scoped(&off, None, 4.).is_err());
+        assert_ne!(scoped(&off, Some("mounted"), 1.).unwrap(), original);
+        assert_ne!(scoped(&other_routing, None, 1.).unwrap(), original);
+        assert!(scoped(&history, None, 1.).is_err(), "source role must match the signed tape");
     }
 }

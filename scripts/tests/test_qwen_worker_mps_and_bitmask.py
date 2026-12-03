@@ -167,7 +167,7 @@ class QwenWorkerMpsAndBitmaskTests(unittest.TestCase):
             def __call__(self, **kwargs):
                 value = 3 if engine.active_bank == 'Base' else 7
                 norm(torch.tensor([[[value]]]))
-                return SimpleNamespace(past_key_values=None, logits=torch.arange(8).reshape(1, 1, 8))
+                return SimpleNamespace(cache=None, logits=torch.arange(8).reshape(1, 1, 8))
 
         engine.model = Model()
         with patch.object(engine, '_mount_bank', side_effect=lambda bank: setattr(engine, 'active_bank', bank)), patch.object(engine, '_decode_incremental_utf8_step', return_value='x'):
@@ -433,7 +433,7 @@ class QwenWorkerMpsAndBitmaskTests(unittest.TestCase):
             def __call__(
                 self,
                 input_ids: torch.Tensor,
-                past_key_values: object = None,
+                cache: object = None,
                 use_cache: bool = True,
                 logits_to_keep: int = 1,
             ) -> object:
@@ -443,12 +443,12 @@ class QwenWorkerMpsAndBitmaskTests(unittest.TestCase):
                 w_dt = self.layers[0].mlp.gate_proj.weight.dtype
                 if in_dev != w_dev:
                     raise RuntimeError(f"Input {in_dev} != model weight {w_dev}")
-                if isinstance(past_key_values, dict) and past_key_values.get("device") != str(w_dev):
-                    raise RuntimeError(f"KV cache device {past_key_values.get('device')} != model {w_dev}")
+                if isinstance(cache, dict) and cache.get("device") != str(w_dev):
+                    raise RuntimeError(f"KV cache device {cache.get('device')} != model {w_dev}")
                 if w_dev.type == "mps" and self.fail_on_mps:
                     raise NotImplementedError("The operator 'aten::chunk_gated_delta_rule' is not currently implemented for the MPS device")
                 ids = [int(x) for x in input_ids.as_subclass(torch.Tensor)[0].tolist()]
-                prior = list(past_key_values["history"]) if isinstance(past_key_values, dict) else []
+                prior = list(cache["history"]) if isinstance(cache, dict) else []
                 merged = prior + ids
                 self.forward_calls.append({"device": str(w_dev), "dtype": str(w_dt), "ids": ids, "merged": merged})
                 raw_logits = torch.full((1, 1, 16), -8.0, dtype=w_dt)
@@ -458,7 +458,7 @@ class QwenWorkerMpsAndBitmaskTests(unittest.TestCase):
                 return type(
                     "Out",
                     (),
-                    {"past_key_values": {"device": str(w_dev), "history": merged} if use_cache else None, "logits": out_logits},
+                    {"cache": {"device": str(w_dev), "history": merged} if use_cache else None, "logits": out_logits},
                 )()
 
         class SlotTok:

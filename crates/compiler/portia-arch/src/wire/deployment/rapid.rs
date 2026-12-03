@@ -4,11 +4,52 @@ use crate::{
     error::V2CompilerError,
     wire::fitting::{CompilationMode, CompilationReceipt, FitDisposition, FitOmission},
 };
-use portia_core::{provenance::is_valid_sha256_hex, CartridgeBank};
+use portia_core::{provenance::is_valid_sha256_hex, CartridgeBank, MountPolicy};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 type OmittedBankGroups = BTreeMap<CartridgeBank, BTreeMap<usize, BTreeMap<String, FitOmission>>>;
+
+/// Exact preimage of one group in the v1 physical allocation digest. Resource JSON
+/// stays byte-exact across transports that reorder embedded object keys.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhysicalGroupRecord {
+    pub id: usize,
+    pub members: Vec<usize>,
+    pub predecessors: BTreeSet<usize>,
+    pub mount: MountPolicy,
+    pub layer: usize,
+    pub slots: (usize, usize),
+    pub inhibitors: Vec<usize>,
+    pub resources: Vec<String>,
+}
+
+impl PhysicalGroupRecord {
+    pub fn allocation_sha256(records: &[Self]) -> Result<String, V2CompilerError> {
+        let mut hash = Sha256::new();
+        hash.update(b"portia.physical.allocation.v1");
+        for g in records {
+            serde_json::to_writer(&mut hash, &(g.id, &g.members, &g.predecessors, g.mount, g.layer, g.slots.0, g.slots.1, &g.inhibitors)).map_err(invalid)?;
+            for resource in &g.resources { hash.update(resource.as_bytes()); }
+        }
+        Ok(format!("{:x}", hash.finalize()))
+    }
+
+    /// The recurrent shutter owns its declared phases even when its head is static.
+    pub fn steered_banks(&self) -> Result<BTreeSet<CartridgeBank>, V2CompilerError> {
+        let mut banks = BTreeSet::new();
+        if let MountPolicy::DynamicBank(bank) = self.mount { banks.insert(bank); }
+        for resource in &self.resources {
+            let value: serde_json::Value = serde_json::from_str(resource).map_err(invalid)?;
+            if let Ok(clipboard) = crate::wire::PinIntentSpec::deserialize(&value) {
+                banks.extend(clipboard.slots.iter().flat_map(|s| s.phase_roles.keys().copied()));
+            }
+        }
+        Ok(banks)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -19,6 +60,9 @@ pub struct RapidBankProjection {
     /// Original allocation group ID → every constituent stage's explicit omission.
     #[serde(deserialize_with = "omitted_bank_groups")]
     pub omitted_banks: OmittedBankGroups,
+    /// A cross-phase owner needs the original allocation to authenticate the banks it drives.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allocation: Vec<PhysicalGroupRecord>,
 }
 
 fn omitted_bank_groups<'de, D: serde::Deserializer<'de>>(de: D) -> Result<OmittedBankGroups, D::Error> {
@@ -49,7 +93,13 @@ impl RapidBankProjection {
             return Err(invalid("invalid Rapid bank projection source"));
         }
         let mut routing = self.declared.clone();
-        let mut groups = BTreeSet::new();
+        if !self.allocation.is_empty()
+            && (PhysicalGroupRecord::allocation_sha256(&self.allocation)? != self.allocation_sha256
+                || self.allocation.iter().enumerate().any(|(i,g)| g.id != i || g.members.is_empty() || g.resources.len() != g.members.len())) {
+            return Err(invalid("Rapid omission witness differs from the registered physical allocation"));
+        }
+        let mounts: Vec<_> = self.allocation.iter().map(PhysicalGroupRecord::steered_banks).collect::<Result<_,_>>()?;
+        let mut groups = BTreeMap::new();
         let mut stages = BTreeSet::new();
         for (&bank, census) in &self.omitted_banks {
             if !routing.steered_banks.remove(&bank) || census.is_empty() {
@@ -57,9 +107,15 @@ impl RapidBankProjection {
                     "Rapid bank projection requires authored steered groups",
                 ));
             }
+            if !mounts.is_empty() && census.keys().copied().ne(mounts.iter().enumerate().filter_map(|(id,banks)|banks.contains(&bank).then_some(id))) {
+                return Err(invalid("Rapid omission differs from the phase's complete physical owner census"));
+            }
             for (&group, keys) in census {
-                if !groups.insert(group)
-                    || keys.is_empty()
+                if let Some(previous) = groups.insert(group, keys) {
+                    if mounts.is_empty() || previous != keys { return Err(invalid("conflicting or unregistered multi-bank omission")); }
+                    continue;
+                }
+                if keys.is_empty() || self.allocation.get(group).is_some_and(|g|g.members.len() != keys.len())
                     || keys.keys().any(|key| key.is_empty() || !stages.insert(key))
                 {
                     return Err(invalid("ambiguous or empty Rapid group omission"));
@@ -82,6 +138,7 @@ impl RapidBankProjection {
         if receipt.mode != CompilationMode::WindTunnelRapid
             || self.plan_sha256 != receipt.plan_sha256
             || self.allocation_sha256 != physical.allocation_sha256
+            || !self.allocation.is_empty() && self.allocation.len() != physical.allocated_groups
         {
             return Err(invalid(
                 "Rapid bank projection differs from the authored plan or replay allocation",

@@ -35,54 +35,11 @@ pub struct BuiltSubagentCharter {
     pub spilled_scaffold_diff: Option<String>,
 }
 
-/// Build a subagent `Charter` under `subtask.role_stance` and filtered `@scaffold` diff.
-#[must_use]
-pub fn build_subagent_charter(
-    parent_id: &ActorNodeId,
-    child_id: &ActorNodeId,
-    subtask: &SubtaskSpec,
-    read_only: bool,
-    filtered_scaffold_diff: &str,
-) -> DoorwayCharter {
-    build_subagent_charter_for_fork(
-        parent_id,
-        child_id,
-        subtask,
-        ExoForkKind::Subtasks,
-        read_only,
-        filtered_scaffold_diff,
-    )
-}
-
-/// Build a subagent `Charter`, keeping `ExoForkKind::Speculative` candidate headers uniform
-/// across siblings so `GenerateDeflatedSiblings` shares a bit-identical `<|message_parent|>` KV prefix.
-#[must_use]
-pub fn build_subagent_charter_for_fork(
-    parent_id: &ActorNodeId,
-    child_id: &ActorNodeId,
-    subtask: &SubtaskSpec,
-    fork_kind: ExoForkKind,
-    read_only: bool,
-    filtered_scaffold_diff: &str,
-) -> DoorwayCharter {
-    build_subagent_charter_inner(
-        parent_id,
-        child_id,
-        subtask,
-        fork_kind,
-        read_only,
-        filtered_scaffold_diff,
-        EXO_DOORWAY_CHARTER_MAX_TOKENS,
-        None,
-    )
-    .charter
-}
-
 /// Build an exact-BPE-bounded subagent `Charter` (`< max_tokens` via `bpe_encoder`), spilling
 /// oversized `@scaffold` diffs to `.exo_spill/scaffold.diff` (`RunResourceProfile`).
 #[allow(clippy::too_many_arguments)]
 #[must_use]
-pub fn build_subagent_charter_with_bpe(
+pub fn build_subagent_charter(
     parent_id: &ActorNodeId,
     child_id: &ActorNodeId,
     subtask: &SubtaskSpec,
@@ -91,29 +48,6 @@ pub fn build_subagent_charter_with_bpe(
     filtered_scaffold_diff: &str,
     max_tokens: usize,
     bpe_encoder: &dyn PlainBpeEncoder,
-) -> BuiltSubagentCharter {
-    build_subagent_charter_inner(
-        parent_id,
-        child_id,
-        subtask,
-        fork_kind,
-        read_only,
-        filtered_scaffold_diff,
-        max_tokens,
-        Some(bpe_encoder),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_subagent_charter_inner(
-    parent_id: &ActorNodeId,
-    child_id: &ActorNodeId,
-    subtask: &SubtaskSpec,
-    fork_kind: ExoForkKind,
-    read_only: bool,
-    filtered_scaffold_diff: &str,
-    max_tokens: usize,
-    bpe_encoder: Option<&dyn PlainBpeEncoder>,
 ) -> BuiltSubagentCharter {
     let stance_directive = match subtask.role_stance {
         ExoRoleStance::SpecTester => {

@@ -62,7 +62,7 @@ pub use sandbox::{
 };
 pub use scheduler::{
     build_cross_role_reprefill_spans, build_deflation_wire_spec_safetensors,
-    build_subagent_charter_with_bpe, extract_clause_token_spans, max_next_turn_id_in_tree,
+    build_subagent_charter, extract_clause_token_spans, max_next_turn_id_in_tree,
     persist_deflation_basis_safetensors, replay_episode_tape_on_cpu,
     resolve_tokenizer_json_for_model, resolve_tokenizer_json_in_cache_root,
     top5_opcode_logits_from_map, validate_disjoint_fork_leases,

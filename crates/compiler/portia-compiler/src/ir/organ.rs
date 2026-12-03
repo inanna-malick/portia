@@ -15,6 +15,7 @@ use portia_core::{
     SpanGrammarSource,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 #[derive(Deserialize)]
 struct RawDeltaNetWindow {
@@ -391,6 +392,9 @@ impl ModeGrammarBinding {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostSpan {
     pub mount: MountPolicy,
+    /// Earlier-layer edits in these phases can change this receiver on its recorded token history.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub fit_history_banks: BTreeSet<CartridgeBank>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode_grammar: Option<ModeGrammarBinding>,
 }
@@ -404,16 +408,14 @@ impl Default for HostSpan {
 impl HostSpan {
     #[must_use]
     pub const fn permanent_static() -> Self {
-        Self {
-            mount: MountPolicy::PermanentStatic,
-            mode_grammar: None,
-        }
+        Self::new(MountPolicy::PermanentStatic)
     }
 
     #[must_use]
     pub const fn new(mount: MountPolicy) -> Self {
         Self {
             mount,
+            fit_history_banks: BTreeSet::new(),
             mode_grammar: None,
         }
     }

@@ -81,11 +81,11 @@ class NativePublicationReplay(unittest.TestCase):
             block.mlp = _ToySwiGLUMLP(1, 1)
             self.layers = torch.nn.ModuleList([block])
 
-        def forward(self, input_ids, past_key_values, **kwargs):
-            state = torch.zeros(1) if past_key_values is None else past_key_values
+        def forward(self, input_ids, cache, **kwargs):
+            state = torch.zeros(1) if cache is None else cache
             x = torch.ones_like(input_ids, dtype=torch.float32).unsqueeze(-1) + state
             delta = self.layers[0].mlp(x)
-            return SimpleNamespace(past_key_values=state + delta.sum())
+            return SimpleNamespace(cache=state + delta.sum())
 
     def setUp(self):
         self.plan = dict(target_layer=0, orient_router=dict(min_guard_margin=1.5))

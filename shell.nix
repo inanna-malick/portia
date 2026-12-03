@@ -69,6 +69,8 @@ let
 in
 pkgs.mkShell rec {
   name = "portia-dev-shell";
+  # uv supplies the worker dependencies. Keep caller-provided Python paths visible.
+  dontAddPythonPath = true;
 
   buildInputs = [
     pkgs.rustc
@@ -100,7 +102,8 @@ pkgs.mkShell rec {
   EXO_STATIC_TOOLS_DIR = "${exoStaticTools}/bin";
 
   passthru.tests.worktreeVenv = pkgs.runCommandLocal "portia-worktree-venv-test" {
-    nativeBuildInputs = [ pkgs.git pkgs.uv ];
+    nativeBuildInputs = [ pkgs.git pkgs.uv pkgs.python3 ];
+    inherit dontAddPythonPath;
     activation = shellHook;
     passAsFile = [ "activation" ];
   } ''
@@ -158,6 +161,7 @@ PY
       (
         cd "../main tree"
         source "$activationPath"
+        test "$PYTHONPATH" = "$PWD/scripts"
         if [ "$fixture" = valid ]; then
           test "$VIRTUAL_ENV" = "$donor"
           test ! -e "$generation1"

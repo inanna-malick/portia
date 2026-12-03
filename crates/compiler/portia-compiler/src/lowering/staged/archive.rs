@@ -1,5 +1,7 @@
 //! Portable, hash-bound fitter observations. Matrix ordinals refer to the Rust-emitted
 //! receiver input list; token histories are interned once for a multi-stage archive.
+mod numerical;
+pub use numerical::FrozenNumerical;
 use super::verify::{measure_stage, measure_stage_interference, CapturedStageInputs};
 use super::HeadwindGuard;
 use super::{CaptureHistory, InputHistories, ReceiverInput, StageInterferenceReport, StageReplay};
@@ -833,14 +835,48 @@ impl StageEvidenceArchive {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DetachedStageEvidence {
-    version: String,
+    version: DetachedStageVersion,
     capture_sha256: String,
     installed_substrate_sha256: String,
     mode: crate::wire::fitting::CompilationMode,
     fit_knobs: crate::cartridge_compile::gpu_fit::FitKnobs,
     stage_indices: Vec<usize>,
     archive: StageEvidenceArchive,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    placement_profile: Option<crate::ir::PlacementProfileReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    numerical: Option<crate::wire::fitting::NumericalFitTransaction>,
     files: BTreeMap<std::path::PathBuf, String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum DetachedStageVersion {
+    #[serde(rename = "portia-stage-evidence-v1")]
+    V1,
+    #[serde(rename = "portia-stage-evidence-v2")]
+    V2,
+    #[serde(rename = "portia-stage-evidence-v3")]
+    V3,
+}
+
+/// Exact replay uses the complete resolved profile. A different fit can import matching
+/// per-candidate observations from the same explicitly selected package.
+pub enum StageRefitEvidence {
+    Frozen(Box<FrozenStageFit>),
+    Observations(Vec<super::online::observations::ArchivedObservation>),
+}
+
+pub struct FrozenStageFit {
+    version: DetachedStageVersion,
+    pub archive: StageEvidenceArchive,
+    pub knobs: crate::cartridge_compile::gpu_fit::FitKnobs,
+    pub placement: Option<crate::wire::placement::PlacementMeasurements>,
+    pub numerical: Option<FrozenNumerical>,
+}
+
+impl FrozenStageFit {
+    pub fn uses_original_sql_recipe(&self) -> bool { self.version == DetachedStageVersion::V1 }
+    pub fn uses_original_sql_schedule(&self) -> bool { self.version != DetachedStageVersion::V3 }
 }
 
 pub(super) fn detached_file(root: &Path, relative: &Path) -> anyhow::Result<std::path::PathBuf> {
@@ -864,7 +900,7 @@ impl DetachedStageEvidence {
     ) -> anyhow::Result<(BTreeMap<std::path::PathBuf, String>, Vec<std::path::PathBuf>)> {
         use anyhow::{ensure, Context};
         let archive = &self.archive;
-        ensure!(self.version == "portia-stage-evidence-v1" && is_valid_sha256_hex(&self.capture_sha256)
+        ensure!(is_valid_sha256_hex(&self.capture_sha256)
             && self.installed_substrate_sha256 == substrate.sha256()
             && is_valid_sha256_hex(&archive.checkpoint_config_sha256)
             && !archive.stages.is_empty() && self.stage_indices.len() == archive.stages.len()
@@ -874,6 +910,22 @@ impl DetachedStageEvidence {
             "detached stage archive has a different installed substrate or lacks the frozen traversal");
         let mut files = BTreeMap::new();
         let mut forwards = Vec::new();
+        if let Some(receipt) = &self.numerical {
+            FrozenNumerical::new(root, receipt.clone()).members(&mut files)?;
+        }
+        if let Some(profile) = &self.placement_profile {
+            use super::online::observations::placement;
+            profile.validate().map_err(anyhow::Error::msg)?;
+            ensure!(profile.feasible[profile.selected].allocation_sha256 == archive.allocation_sha256,
+                "frozen traversal uses a different measured placement allocation");
+            for observation in &profile.measurements.observations {
+                let relative = placement::member(&observation.probe)?;
+                let path = detached_file(root, &relative)?;
+                let raw = std::fs::read(&path)?;
+                placement::verify_member(&raw, observation, &profile.measurements.source, &archive.plan_sha256, substrate.sha256())?;
+                ensure!(files.insert(relative, super::online::observations::digest(&raw)).is_none(), "duplicate placement transaction");
+            }
+        }
         for (&index, stage) in self.stage_indices.iter().zip(&archive.stages) {
             for (pass, label, arm) in [
                 (super::StagePass::Predecessors, "predecessors", Some(&stage.predecessor)),
@@ -928,6 +980,9 @@ impl DetachedStageEvidence {
                 imports.push(super::online::observations::ArchivedObservation::new(path, sha.clone()));
             }
         }
+        for (relative, sha) in receipt.files.iter().filter(|(p, _)| p.starts_with("placement")) {
+            imports.push(super::online::observations::ArchivedObservation::placement(detached_file(directory, relative)?, sha.clone()));
+        }
         Ok((receipt, imports))
     }
 }
@@ -939,6 +994,8 @@ impl StageEvidenceArchive {
         &self, source: &Path, destination: &Path, stages: &[CaptureStageSpec],
         substrate: &super::online::SubstrateMount, capture: &Path, mode: crate::wire::fitting::CompilationMode,
         fit_knobs: &crate::cartridge_compile::gpu_fit::FitKnobs,
+        placement_profile: Option<&crate::ir::PlacementProfileReceipt>,
+        numerical: Option<&crate::wire::fitting::NumericalFitTransaction>,
     ) -> anyhow::Result<std::path::PathBuf> {
         use anyhow::{ensure, Context};
         use sha2::{Digest, Sha256};
@@ -949,9 +1006,10 @@ impl StageEvidenceArchive {
                 .map(|s| s.stage_index).context("unregistered detached stage")
         }).collect::<anyhow::Result<_>>()?;
         let mut receipt = DetachedStageEvidence {
-            version: "portia-stage-evidence-v1".into(), capture_sha256: file_sha(capture)?,
+            version: DetachedStageVersion::V3, capture_sha256: file_sha(capture)?,
             installed_substrate_sha256: substrate.sha256().into(), mode, fit_knobs: fit_knobs.clone(),
-            stage_indices, archive: self.clone(), files: BTreeMap::new(),
+            stage_indices, archive: self.clone(), placement_profile: placement_profile.cloned(),
+            numerical: numerical.cloned(), files: BTreeMap::new(),
         };
         let (files, _) = receipt.members(&source, substrate)?;
         let staging = tempfile::tempdir_in(destination.parent().context("archive needs a parent")?)?;
@@ -977,13 +1035,32 @@ impl StageEvidenceArchive {
         Ok((receipt.archive, forwards))
     }
 
-    pub fn open_frozen(
+    pub fn open_for_refit(
         file: &Path, substrate: &super::online::SubstrateMount,
         capture: &Path, mode: crate::wire::fitting::CompilationMode,
-    ) -> anyhow::Result<(Self, crate::cartridge_compile::gpu_fit::FitKnobs)> {
-        let (receipt, _) = DetachedStageEvidence::read(file, substrate)?;
-        anyhow::ensure!(receipt.capture_sha256 == file_sha(capture)? && receipt.mode == mode,
-            "frozen stage reproduction requires the original capture and compilation mode");
-        Ok((receipt.archive, receipt.fit_knobs))
+        selection: &crate::cartridge_compile::gpu_fit::FitSelection,
+        knobs: Option<&crate::cartridge_compile::gpu_fit::FitKnobs>,
+    ) -> anyhow::Result<StageRefitEvidence> {
+        let (receipt, observations) = DetachedStageEvidence::read(file, substrate)?;
+        let same_capture = receipt.mode == mode && receipt.capture_sha256 == file_sha(capture)?;
+        let frozen = if selection.is_empty() && knobs.is_none() {
+            anyhow::ensure!(same_capture, "frozen stage reproduction requires the original capture and compilation mode");
+            true
+        } else {
+            same_capture && *selection == receipt.archive.selection
+                && knobs.map_or_else(|| receipt.fit_knobs.is_empty(), |k| k == &receipt.fit_knobs)
+        };
+        Ok(if frozen {
+            let root = file.canonicalize()?;
+            let root = root.parent().ok_or_else(|| invalid("numerical archive has no directory"))?;
+            StageRefitEvidence::Frozen(Box::new(FrozenStageFit {
+                version: receipt.version,
+                archive: receipt.archive, knobs: receipt.fit_knobs,
+                placement: receipt.placement_profile.map(|profile| profile.measurements),
+                numerical: receipt.numerical.map(|r| FrozenNumerical::new(root, r)),
+            }))
+        } else {
+            StageRefitEvidence::Observations(observations)
+        })
     }
 }

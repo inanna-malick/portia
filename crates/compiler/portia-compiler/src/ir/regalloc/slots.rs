@@ -252,6 +252,7 @@ pub(super) fn finalize_register_plan(
             groups.push(AllocatedCoalescedGroup {
                 group_id: gid,
                 predecessor_groups,
+                conditioning_groups: BTreeSet::new(),
                 group_label: label.clone(),
                 trigger: w.wire.trigger(),
                 mount_policy: span.mount,
@@ -339,6 +340,32 @@ pub(super) fn finalize_register_plan(
         }
     }
 
+    // A pre-MLP receiver can depend on lower-layer writes on its own token or on
+    // earlier tokens through attention/recurrent state. Equal-layer MLPs share
+    // their read input. Bank switching follows the original tape on every token.
+    if allocated_wires.iter().any(|w| !w.span.fit_history_banks.is_empty()) {
+        let mut ordered: Vec<_> = (0..groups.len()).collect();
+        ordered.sort_by_key(|&id| groups[id].host_mlp_layer);
+        for (n, &id) in ordered.iter().enumerate() {
+            let group = &groups[id];
+            let banks: BTreeSet<_> = group.member_wire_indices.iter()
+                .flat_map(|&i| &allocated_wires[i].span.fit_history_banks).copied().collect();
+            let mut physical = BTreeSet::new();
+            for &ancestor in &group.predecessor_groups {
+                physical.extend(&groups[ancestor].conditioning_groups);
+            }
+            for &prior in &ordered[..n] {
+                let writer = &groups[prior];
+                if writer.host_mlp_layer < group.host_mlp_layer
+                    && banks.iter().any(|&bank| writer.mount_policy.co_mounted_with(MountPolicy::DynamicBank(bank))) {
+                    physical.insert(prior);
+                    physical.extend(writer.fit_predecessors());
+                }
+            }
+            physical.retain(|up| !group.predecessor_groups.contains(up));
+            groups[id].conditioning_groups = physical;
+        }
+    }
     Ok(RegisterAllocationPlan {
         allocated_wires,
         coalesced_groups: groups,

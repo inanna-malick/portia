@@ -9,6 +9,8 @@ pub mod observations;
 #[path = "online/mount.rs"]
 mod mount;
 pub use mount::{ObservedMount, StageMount, StagePlacement, SubstrateMount};
+mod placement;
+pub use placement::OnlinePlacement;
 use super::{CaptureHistory, HeadwindGuard, PinCaptureHook, ReceiverInput, StagePass};
 use crate::cartridge_compile::gpu_fit::{
     AcquisitionMount, EvidenceFold, EvidenceRole, FitCheckpoint, FitEvidence, TensorFile,
@@ -380,7 +382,8 @@ fn source_rows(
             )));
         }
         let headwind = matches!(leaf.wire.organ(), Organ::DampHeadwind { .. });
-        for (label, &index) in labels.iter().zip(tapes) {
+        for (ordinal, label) in evidence.fit_rows(name, labels)? {
+            let index = tapes[ordinal];
             let wanted = match key {
                 K::HeadwindGuard(_, _, kind) => {
                     label.fold == EvidenceFold::Guard
@@ -580,12 +583,14 @@ impl super::StageReplay {
 }
 
 /// Resolved layout before the first live tensor pass. No unmeasured coefficients enter this step.
+#[derive(Clone)]
 pub struct OnlineLayout {
     pub topology: crate::ir::PlanTopologyWitness,
     pub circuit: crate::ir::Circuit,
     pub allocation: RegisterAllocationPlan,
     pub evidence: FitEvidence,
     pub placement_profile: Option<crate::ir::PlacementProfileReceipt>,
+    binding: placement::Binding,
     pub bank_routing: Option<BankRoutingPlan>,
     pub program: crate::cartridge_compile::gpu_fit::FitProgram,
     pub checkpoint: FitCheckpoint,
@@ -595,6 +600,7 @@ pub struct OnlineLayout {
 }
 impl OnlineLayout {
     pub fn with_fit_knobs(mut self, knobs: &crate::cartridge_compile::gpu_fit::FitKnobs) -> Result<Self, V2CompilerError> {
+        self.ensure_bound()?;
         if let Some(fit) = knobs.apply(&self.circuit, &self.allocation, self.widened_slots, &self.program, &self.evidence)
             .map_err(|e| bad(e.to_string()))? {
             self.circuit = fit.circuit;
@@ -627,7 +633,7 @@ impl OnlineLayout {
             .as_ref()
             .or_else(|| plan.domain_spec.embedded_circuit())
             .ok_or_else(|| bad("physical forward requires the declared circuit"))?;
-        let (circuit, profile) = authored.physical_for_compile(placement, capacity, None)?;
+        let (circuit, profile, binding) = placement::Binding::from_capture(authored, placement, capacity)?;
         let allocation = crate::ir::regalloc::allocate_neural_registers(&circuit, capacity)?;
         if let Some(p) = &profile {
             crate::ir::placement::verify_selected_allocation(p, &allocation)?;
@@ -638,10 +644,11 @@ impl OnlineLayout {
         };
         Ok(Some(Self {
             topology: topo.clone(),
-            circuit: circuit.into_owned(),
+            circuit,
             allocation,
             evidence: evidence.clone(),
             placement_profile: profile,
+            binding,
             bank_routing: plan.bank_routing.clone(),
             program: plan
                 .fitting

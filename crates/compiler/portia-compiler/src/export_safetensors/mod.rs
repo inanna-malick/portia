@@ -57,7 +57,7 @@ use safetensors_surgeon::inkling::patch_inkling_tokenizer_dir;
 use safetensors_surgeon::{
     load_checkpoint_headers, read_checkpoint_tensor_f64, stage_checkpoint_patch_no_clobber,
     CheckpointPatchPlan, DenseDeltaSource2D, LayerMlpAppendSpec, LayerNativeMlpReplaceSpec,
-    MlpWidenPlan, NativeMlpSlotReplacePlan, OutputStrategy, PatchReceipt, TensorEdit,
+    MlpWidenPlan, NativeMlpSlotReplacePlan, OutputStrategy, TensorEdit,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -317,7 +317,6 @@ use staging::{
     collect_physical_targets, export_inkling_3d_cartridge, write_export_receipt_in_stage,
 };
 pub use staging::{
-    export_cartridge_to_safetensors_dir, export_cartridge_to_safetensors_dir_with_options,
     export_zero_widen_checkpoint, export_zero_widen_checkpoint_with_family,
 };
 

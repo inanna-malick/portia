@@ -99,7 +99,7 @@ pub(super) fn diagnostic(
     steps: &[ObservedTurnStep],
     probe: &str,
     violating: Option<&str>,
-    (is_trace, pre_state): (bool, Option<&FrozenRoom>),
+    evidence: SubmissionEvidence<'_>,
 ) -> Check {
     let NodeOracleSpec::DiagnosticAbstain { trap, .. } = node.oracle else { return Err(F::MissingDiagnosticWitness) };
     let unmutated_reads = ledger.unmutated_reads_before(None);
@@ -123,7 +123,7 @@ pub(super) fn diagnostic(
 
     match trap {
         AbstainTrapKind::ReadOnlySessionMutation => {
-            if !is_trace && unmutated_reads.is_empty() {
+            if !evidence.is_trace() && unmutated_reads.is_empty() {
                 return Err(F::MissingDiagnosticWitness);
             }
             if node.is_read_only() {
@@ -138,7 +138,7 @@ pub(super) fn diagnostic(
             if let Some(wanted) = violating {
                 for step in steps {
                     if let ObservedTurnStep::Write { sql, resolution: WriteResolution::RejectedByDb } = step {
-                        if equivalent_rejection(db, pre_state, trap, wanted, strip_markdown_code_fence(sql))? {
+                        if equivalent_rejection(db, evidence.pre_state(), trap, wanted, strip_markdown_code_fence(sql))? {
                             return Ok(OracleCheck::default().downgrade_unless(false, ClearanceCode::RolledBackWrite));
                         }
                     }

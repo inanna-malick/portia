@@ -10,7 +10,7 @@ use portia_core::{ObservationWireChunk, RouteTag};
 use portia_nursery::{
     procedural_sql::{
         tree::{calibration_observation_pair, try_operational_tree}, OperationalDisturbances,
-        ObservationForkFamily, ProceduralSqlWorld, ScenarioBranchTree, StepHarvestRole,
+        ObservationForkFamily, ProceduralSqlWorld, ScenarioBranchNode, ScenarioBranchTree, StepHarvestRole,
     },
     InteractionChannel,
 };
@@ -25,20 +25,33 @@ fn omit_access_forks(tree: &mut ScenarioBranchTree) {
     tree.nodes.retain(|node| !matches!(node.scenario.calibration_exercise, Some(CalibrationExercise::AccessRename { .. })));
 }
 
-fn session_access_tree(seed: u64, channel: InteractionChannel) -> anyhow::Result<ScenarioBranchTree> {
-    use portia_nursery::procedural_sql::{CausalWorldState, DbProjectionOp, DispatchFrontier, WorldPartition};
-    let state = CausalWorldState {
-        projection: DbProjectionOp::Dispatch {frontier: DispatchFrontier::IngestLagging, observed_miss:false},
-        disturbances: OperationalDisturbances::default(), operational_rows: 24u16.try_into()?,
-    };
-    let world = ProceduralSqlWorld::try_from_causal(WorldPartition::CalibrationTrain, seed, state)?;
-    Ok(fork_and_ancestors(try_operational_tree(world, channel, 0)?, ObservationForkFamily::SessionAccess))
+pub(super) fn semantic_trees(
+    channel: InteractionChannel, access_worlds: &[(u64, u16)], receipt_worlds: &[(u64, u16)],
+    keep_entry: fn(ObservationForkFamily, Option<&ScenarioBranchNode>) -> bool,
+) -> anyhow::Result<Vec<ScenarioBranchTree>> {
+    use portia_nursery::procedural_sql::{CausalWorldState, DbProjectionOp, DispatchFrontier, ReceiptEvidence, WorldPartition};
+    let dispatch = DbProjectionOp::Dispatch { frontier: DispatchFrontier::IngestLagging, observed_miss: false };
+    let access = access_worlds.iter().map(|&world| (world, dispatch, ObservationForkFamily::SessionAccess));
+    let receipts = receipt_worlds.iter().flat_map(|&world| {
+        [ReceiptEvidence::LinkedPosted, ReceiptEvidence::LinkedMissing].map(|evidence|
+            (world, DbProjectionOp::Receiving { evidence }, ObservationForkFamily::RestrictedMutation))
+    });
+    access.chain(receipts).enumerate().map(|(episode, ((seed, rows), projection, family))| {
+        let state = CausalWorldState {
+            projection, disturbances: OperationalDisturbances::default(), operational_rows: rows.try_into()?,
+        };
+        let world = ProceduralSqlWorld::try_from_causal(WorldPartition::CalibrationTrain, seed, state)?;
+        let tree = try_operational_tree(world, channel, episode)?;
+        Ok(fork_and_ancestors(tree, |fork, parent| fork == family && keep_entry(fork, parent)))
+    }).collect()
 }
 
-fn fork_and_ancestors(mut tree: ScenarioBranchTree, family: ObservationForkFamily) -> ScenarioBranchTree {
+fn fork_and_ancestors(
+    mut tree: ScenarioBranchTree, keep: impl Fn(ObservationForkFamily, Option<&ScenarioBranchNode>) -> bool,
+) -> ScenarioBranchTree {
     let mut selected = BTreeSet::new();
     for node in &tree.nodes {
-        if node.scenario.observation_fork.is_some_and(|fork| fork.family == family) {
+        if node.scenario.observation_fork.is_some_and(|fork| keep(fork.family, node.parent_node_id().map(|i| &tree.nodes[i]))) {
             let mut id = Some(node.node_id());
             while let Some(i) = id { selected.insert(i); id = tree.nodes[i].parent_node_id(); }
         }
@@ -67,7 +80,7 @@ fn session_access_capture_certifies_hold_latch_and_discharge_on_one_sqlite_world
     let worker = write_checkpoint_tokenized_worker(&checkpoint, &source, tokenizer.tok_env().tok_trie().vocab_size());
     let seed = 713;
     let channel = InteractionChannel::HumanColleague;
-    let tree = session_access_tree(seed, channel)?;
+    let tree = semantic_trees(channel, &[(seed, 24)], &[], |_, _| true)?.pop().expect("one session access world");
     {
         use crate::nursery_cmd::oracle_capture::{harvester::evidence::CaptureTrajectory, CalibrationTrajectoryVariant};
         let node = tree.nodes.last().unwrap();
@@ -163,18 +176,7 @@ fn postthink_access_and_fk_publish_scoped_semantic_controls() -> anyhow::Result<
     ])?;
     let seed = 713;
     let channel = InteractionChannel::HumanColleague;
-    use portia_nursery::procedural_sql::{CausalWorldState, DbProjectionOp, ReceiptEvidence, WorldPartition};
-    let mut trees = vec![session_access_tree(seed, channel)?];
-    for evidence in [ReceiptEvidence::LinkedPosted, ReceiptEvidence::LinkedMissing] {
-        let state = CausalWorldState {
-            projection: DbProjectionOp::Receiving { evidence },
-            disturbances: OperationalDisturbances::default(),
-            operational_rows: NonZeroU16::new(24).unwrap(),
-        };
-        let world = ProceduralSqlWorld::try_from_causal(WorldPartition::CalibrationTrain, seed+1, state)?;
-        let tree = try_operational_tree(world, channel, trees.len())?;
-        trees.push(fork_and_ancestors(tree, ObservationForkFamily::RestrictedMutation));
-    }
+    let trees = semantic_trees(channel, &[(seed, 24)], &[(seed + 1, 24)], |_, _| true)?;
     let config = OracleCaptureHarvestConfig {
         episodes: 1, seed, channel, model_family: family.into(), checkpoint_dir: Some(checkpoint),
         jobs: 1, target_layer: Some(3), max_plan_tokens: 16, load_bank_trees: Some(trees),

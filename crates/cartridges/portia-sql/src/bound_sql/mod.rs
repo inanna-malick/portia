@@ -56,6 +56,13 @@ fn is_probe_verb_word(tok: Option<&Token>) -> bool {
     )
 }
 
+fn malformed_probe(dialect: &dyn Dialect, sql: &str) -> bool {
+    let pre_quote = sql.split(['\'', '"', '`']).next().unwrap_or("");
+    tokenize_non_ws(dialect, pre_quote)
+        .ok()
+        .is_some_and(|toks| is_probe_verb_word(toks.first()))
+}
+
 pub(crate) const MAX_DESCRIBE_TABLES: usize = 4;
 
 fn probe_body_tokens(tokens: &[Token]) -> &[Token] {
@@ -176,17 +183,8 @@ pub fn parse_normalized_probe_command_typed_for_dialect(
     let parser_dialect = dialect.sqlparser_dialect();
     match tokenize_non_ws(parser_dialect, sql) {
         Ok(non_ws) => parse_probe_tokens(&non_ws, dialect),
-        Err(lex_err) => {
-            let pre_quote = sql.split(['\'', '"', '`']).next().unwrap_or("");
-            if tokenize_non_ws(parser_dialect, pre_quote)
-                .ok()
-                .is_some_and(|toks| is_probe_verb_word(toks.first()))
-            {
-                Err(SqlAstError::InvalidProbeSql(lex_err))
-            } else {
-                Ok(None)
-            }
-        }
+        Err(error) if malformed_probe(parser_dialect, sql) => Err(SqlAstError::InvalidProbeSql(error)),
+        Err(_) => Ok(None),
     }
 }
 
@@ -227,19 +225,9 @@ pub fn inspect_sql_for_dialect(
     schemas: Option<&[TableSchema]>,
 ) -> Result<BoundSqlStatement, SqlBindError> {
     let parser_dialect = dialect.sqlparser_dialect();
-    let non_ws = match tokenize_non_ws(parser_dialect, sql) {
-        Ok(toks) => toks,
-        Err(lex_err) => {
-            let pre_quote = sql.split(['\'', '"', '`']).next().unwrap_or("");
-            if tokenize_non_ws(parser_dialect, pre_quote)
-                .ok()
-                .is_some_and(|toks| is_probe_verb_word(toks.first()))
-            {
-                return Err(SqlBindError::Probe(lex_err));
-            }
-            return Err(SqlBindError::Syntax(lex_err));
-        }
-    };
+    let non_ws = tokenize_non_ws(parser_dialect, sql).map_err(|error| {
+        if malformed_probe(parser_dialect, sql) { SqlBindError::Probe(error) } else { SqlBindError::Syntax(error) }
+    })?;
     if non_ws.is_empty() {
         return Err(SqlBindError::EmptySql);
     }

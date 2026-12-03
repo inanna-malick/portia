@@ -3,6 +3,10 @@
 //! sub-`151,643` vocabulary with `eos_token_id = 11` & `microsoft/Phi-4-mini-instruct` `> 199,998`
 //! `prompts_text` delegation), and `Astra B12` `0600` `RowA2GenerationAttestation` parity.
 
+#[path = "../fixtures/bf16.rs"]
+mod bf16_fixture;
+use bf16_fixture::encode_bf16_slice;
+
 use portia_compiler::model_identity::WorkerLaunchOptions;
 use portia_compiler::wire::{WireCartridgeManifestJson, WireSlotEntryJson};
 use portia_core::relay::protocol::{
@@ -33,25 +37,6 @@ const ANS_18_TOKEN_ID: usize = 311;
 const DELIM_NEXT_Q_TOKEN_ID: usize = 312;
 
 #[inline]
-fn f32_to_bf16_le_bytes(v: f32) -> [u8; 2] {
-    let bits = v.to_bits();
-    let round_bias = 0x7FFF_u32 + ((bits >> 16) & 1);
-    let bf16_bits = if v.is_nan() {
-        0x7FC0_u16
-    } else {
-        ((bits.wrapping_add(round_bias)) >> 16) as u16
-    };
-    bf16_bits.to_le_bytes()
-}
-
-fn encode_bf16_slice(values: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(values.len() * 2);
-    for &v in values {
-        out.extend_from_slice(&f32_to_bf16_le_bytes(v));
-    }
-    out
-}
-
 fn sha256_hex_bytes(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }

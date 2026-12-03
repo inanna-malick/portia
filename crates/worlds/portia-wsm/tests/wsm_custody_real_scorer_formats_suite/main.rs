@@ -14,6 +14,14 @@
 //! - HuggingFace Hub `snapshots/<rev>/* -> ../../blobs/<sha>` symlink traversal & broken-link
 //!   rejection in `preflight_untouched_wsm_runner`.
 
+#[path = "../fixtures/bbh.rs"]
+mod bbh_fixture;
+use bbh_fixture::{BBH27_OFFICIAL_NON_TOOL_15, BBH27_OFFICIAL_TOOL_12};
+
+#[path = "../fixtures/bf16.rs"]
+mod bf16_fixture;
+use bf16_fixture::encode_bf16_slice;
+
 use portia_wsm::wsm_cmd::custody_preflight::{
     preflight_untouched_wsm_runner, WsmEvalRowKind, WsmSuiteKind,
 };
@@ -28,53 +36,6 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const BBH27_OFFICIAL_TOOL_12: [&str; 12] = [
-    "boolean_expressions",
-    "logical_deduction_five_objects",
-    "logical_deduction_seven_objects",
-    "logical_deduction_three_objects",
-    "multistep_arithmetic_two",
-    "navigate",
-    "object_counting",
-    "temporal_sequences",
-    "track_shuffled_objects_five_objects",
-    "track_shuffled_objects_seven_objects",
-    "track_shuffled_objects_three_objects",
-    "web_of_lies",
-];
-
-const BBH27_OFFICIAL_NON_TOOL_15: [&str; 15] = [
-    "causal_judgement",
-    "date_understanding",
-    "disambiguation_qa",
-    "dyck_languages",
-    "formal_fallacies",
-    "geometric_shapes",
-    "hyperbaton",
-    "movie_recommendation",
-    "penguins_in_a_table",
-    "reasoning_about_colored_objects",
-    "ruin_names",
-    "salient_translation_error_detection",
-    "snarks",
-    "sports_understanding",
-    "word_sorting",
-];
-
-fn encode_bf16_slice(values: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(values.len() * 2);
-    for &v in values {
-        let bits = v.to_bits();
-        let round_bias = 0x7FFF_u32 + ((bits >> 16) & 1);
-        let bf16_bits = if v.is_nan() {
-            0x7FC0_u16
-        } else {
-            ((bits.wrapping_add(round_bias)) >> 16) as u16
-        };
-        out.extend_from_slice(&bf16_bits.to_le_bytes());
-    }
-    out
-}
 
 fn build_qwen3_ckpt_blobs(weight_seed: u8, behavior_mode: &str) -> Vec<(&'static str, Vec<u8>)> {
     let config_json = serde_json::to_vec_pretty(&serde_json::json!({

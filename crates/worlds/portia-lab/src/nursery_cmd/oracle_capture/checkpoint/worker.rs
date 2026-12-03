@@ -14,6 +14,7 @@ enum Argument {
     File { name: String, sha256: String },
     InstalledCheckpoint,
     ScriptsDirectory,
+    ScriptsDirectoryAtStartup,
     Assignment(String, Box<Argument>),
 }
 
@@ -38,6 +39,11 @@ fn executable(name: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+fn python_module(path: &Path) -> bool {
+    matches!(path.extension().and_then(|ext| ext.to_str()), Some("py" | "pyc" | "so"))
+        && path.is_file()
+}
+
 fn package(root: &Path, dir: &Path, files: &mut BTreeMap<PathBuf, String>) -> Result<bool> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
@@ -51,7 +57,7 @@ fn package(root: &Path, dir: &Path, files: &mut BTreeMap<PathBuf, String>) -> Re
             if !package(root, &path, files)? {
                 return Ok(false);
             }
-        } else if path.extension().is_some_and(|ext| ext == "py") && path.is_file() {
+        } else if python_module(&path) {
             files.insert(
                 path.strip_prefix(root)?.to_owned(),
                 hash_local_file_sha256(&path)?.0,
@@ -210,18 +216,27 @@ pub(super) fn portable_source(
         // sitecustomize and usercustomize before the entrypoint imports anything.
         for entry in std::fs::read_dir(root)? {
             let path = entry?.path();
-            if path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| matches!(ext, "py" | "pyc" | "so"))
-                && path.is_file()
-            {
+            if python_module(&path) {
                 files.insert(path.strip_prefix(root)?.to_owned(), hash_local_file_sha256(&path)?.0);
             }
-        }
-        if ["sitecustomize", "usercustomize"].iter().any(|name| root.join(name).is_dir()) {
-            return Ok(None);
         }
     } else if !package(root, root, &mut files)? {
         return Ok(None);
     }
+    if ["sitecustomize", "usercustomize"].iter().any(|name| root.join(name).is_dir()) {
+        return Ok(None);
+    }
+    // The script directory is implicit on a direct launch. PYTHONPATH also exposes it
+    // during interpreter initialization, when a local startup hook can already run.
+    let on_startup_path = environment.remove("PYTHONPATH").is_some() && files.keys().any(|path| {
+        let module = path.iter().next().and_then(|s| s.to_str()).and_then(|s| s.split('.').next());
+        matches!(module, Some("sitecustomize" | "usercustomize"))
+    });
+    environment.insert("PORTIA_SCRIPTS_DIR", if on_startup_path {
+        Argument::ScriptsDirectoryAtStartup
+    } else {
+        Argument::ScriptsDirectory
+    });
     for word in words {
         if let Some((option, value)) = word
             .split_once('=')
@@ -377,10 +392,12 @@ mod tests {
         }
         let offline = "TRANSFORMERS_OFFLINE=1";
         let baseline = source(offline)?.context("offline stock launch must be reusable")?;
-        let startup = dir.path().join("sitecustomize.py");
-        fs::write(&startup, b"# interpreter initialization")?;
-        assert_ne!(source(offline)?.context("stock worker with startup hook")?, baseline);
-        fs::remove_file(startup)?;
+        for hook in ["sitecustomize.py", "usercustomize.pyc", "sitecustomize.abi3.so"] {
+            let startup = dir.path().join(hook);
+            fs::write(&startup, b"interpreter initialization")?;
+            assert_ne!(source(offline)?.context("stock worker with startup hook")?, baseline);
+            fs::remove_file(startup)?;
+        }
         #[cfg(unix)]
         {
             let link = dir.path().join("qwen_worker/linked_module");

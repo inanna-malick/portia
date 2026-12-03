@@ -1257,7 +1257,6 @@ fn full_stack_pass_bifurcated_k_div_manifest_and_law7_mxfp8_alcoves() {
     obligations.extend(
         InklingFullStackSiteObligation::tier2_from_counterfactual_pairs(
             ExoChannel::Fold, &pairs, site(23, 0), FullStackSiteDisposition::Coda, wd.clone(), x_bg.clone(),
-            Some((site(17, 2), FullStackSiteDisposition::Core(CorePassRegime::ReadoutP3), x_neg.clone(), x_bg.clone(), wd.clone())),
             Some((site(16, 1), FullStackSiteDisposition::Core(CorePassRegime::TelegraphP12), x_neg.clone(), x_bg.clone(), wd)),
             Some(8), true,
         ).unwrap()
@@ -1277,7 +1276,10 @@ fn full_stack_pass_bifurcated_k_div_manifest_and_law7_mxfp8_alcoves() {
     }
     let fs_compiled = compile_inkling_full_stack_exo_manifest(&InklingFullStackExoRecipe::new(d, 64, obligations), Vec::new(), Some(&routers)).unwrap();
     assert_eq!(fs_compiled.manifest.banks[&WireBankKey(CartridgeBank::ExoRole(ExoRoleStance::Coordinator))][&site(15, 0)][0].pass_scale, PASS_SCALE_TELEGRAPH_P12);
-    assert_eq!(fs_compiled.manifest.banks[&WireBankKey(CartridgeBank::OrientTrunk)][&site(17, 2)][0].pass_scale, PASS_SCALE_READOUT_P3);
+    assert_eq!(fs_compiled.manifest.banks[&WireBankKey(CartridgeBank::ExoRole(ExoRoleStance::Implementer))][&site(17, 2)][0].pass_scale, PASS_SCALE_READOUT_P3);
+    assert!(fs_compiled.manifest.banks.contains_key(&WireBankKey(CartridgeBank::ExoPlan(ExoChannel::Fold))));
+    assert!(fs_compiled.manifest.banks.contains_key(&WireBankKey(CartridgeBank::ExoPayload(ExoChannel::Fold))));
+    assert!(!fs_compiled.manifest.banks.contains_key(&WireBankKey(CartridgeBank::OrientTrunk)));
     assert_eq!(WireSiteCartridgeManifestJson::from_json_str(&fs_compiled.manifest.to_json_pretty().unwrap()).unwrap(), fs_compiled.manifest);
 
     // Law-7 `L23.{4, 39, 56, 122}` Biorthogonal Quartet + `L22.e113` `MXFP8` roundtrip (`tensor_byte_delta == 0`):

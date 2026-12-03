@@ -209,6 +209,7 @@ fn result_span_grammar_enforces_parse_wire_inclusion_and_rejects_brace_or_empty_
 
     let must_accept_bodies = [
         r#"{"rows":[],"summary":"Change committed and verified."}"#,
+        r#"{"rows":[],"summary":" \n\t\r    \"quoted\"."}"#,
         r#"{"rows":[{"k":1}],"summary":"0 rows modified; value=\"ok\"."}"#,
         r#"{"rows":[{"k":1,"s":"x"}],"summary":"Perubahan disimpan dan diverifikasi."}"#,
         r#"{"rows":[],"summary":"Line 1\nLine 2 {braces after prose ok}"}"#,
@@ -220,6 +221,7 @@ fn result_span_grammar_enforces_parse_wire_inclusion_and_rejects_brace_or_empty_
     let must_reject_bodies = [
         r#"{"rows":[],"summary":""}"#,
         r#"{"rows":[],"summary":"   "}"#,
+        r#"{"rows":[],"summary":" \n\t\r     Text."}"#,
         "{\"rows\":[],\"summary\":\"\u{00a0}\"}",
         "{\"rows\":[],\"summary\":\"\u{00a0}{bad}\"}",
         "{\"rows\":[],\"summary\":\"\u{3000}{bad}\"}",

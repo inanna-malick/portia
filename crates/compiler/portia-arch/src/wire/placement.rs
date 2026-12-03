@@ -144,6 +144,9 @@ pub struct PlacedLeaf {
 pub struct PlacementProfileReceipt {
     pub measurements: PlacementMeasurements,
     pub leaves: Vec<PlacedLeaf>,
+    /// Authored leaf ordinals omitted by the Rapid fit. Their sites still constrain allocation.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub omitted_leaves: std::collections::BTreeSet<usize>,
     pub feasible: Vec<PlacementAlternative>,
     pub selected: usize,
     pub total_score: f64,

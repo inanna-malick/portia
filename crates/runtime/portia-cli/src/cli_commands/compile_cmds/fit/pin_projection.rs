@@ -4,34 +4,59 @@ use anyhow::{ensure, Context, Result};
 use portia_compiler::{
     cartridge_compile::{
         category_v2::CategoryV2CompileInputSpec,
-        gpu_fit::{self, CheckedPinProjection, PinProjectionRecord, PIN_PROJECTION_RECORD},
+        gpu_fit::{self, CheckedPinProjection, PinProjectionRecord, PinProjectionSource, PIN_PROJECTION_RECORD},
     },
     export_safetensors::{ExportSafetensorsReceipt, StageForwardFingerprint},
+    lowering::online::OnlineLayout,
     wire::{deployment::InstalledSubstrate, WireCartridgeManifestJson},
 };
 use sha2::{Digest, Sha256};
 use std::{fs::File, path::Path};
+
+fn projected_layout(
+    s: &PinProjectionSource, projection: &WireCartridgeManifestJson,
+    category: Option<&CategoryV2CompileInputSpec>, source: &Path,
+) -> Result<Option<OnlineLayout>> {
+    let Some(archive) = &s.stage_replay else { return Ok(None) };
+    let Some(layout) = super::staged::layout(&s.capture, category, Some(source), s.mode)? else { return Ok(None) };
+    let Some(search) = layout.pending_placement(s.mode, &archive.selection)? else { return Ok(None) };
+    // The dry-run fit can install a native predecessor before a winner exists.
+    // Its original allocation must be a feasible member of this capture's search.
+    let bound = match &projection.placement_profile {
+        Some(profile) => {
+            let bound = search.resolve(Some(&profile.measurements))?;
+            ensure!(bound.placement_profile.as_ref() == Some(profile), "private native placement differs from its measured winner");
+            bound
+        }
+        None if search.candidates().probes.is_empty() => search.resolve(None)?,
+        None => {
+            let index = search.candidates().feasible.iter().position(|a| a.allocation_sha256 == archive.allocation_sha256)
+                .context("private native allocation is outside the registered placement search")?;
+            search.candidate(index)?
+        }
+    };
+    ensure!(bound.allocation.physical_sha256()? == archive.allocation_sha256, "private native stage archive belongs to a different allocation");
+    Ok(Some(bound))
+}
 
 fn reopen(
     record: PinProjectionRecord,
     source: &Path,
     scratch: &Path,
 ) -> Result<CheckedPinProjection> {
+    let first = record.sources.first().context("private native projection has no sources")?;
+    let captured = std::fs::read(&first.capture)?;
+    let digest = format!("{:x}", Sha256::digest(&captured));
+    ensure!(digest == first.capture_sha256, "private stage source capture changed");
+    let category = if portia_compiler::cartridge_compile::is_category_v2_compile_input(&first.capture)? {
+        Some(serde_json::from_slice::<CategoryV2CompileInputSpec>(&captured)?)
+    } else { None };
+    let placement = projected_layout(first, &record.projection, category.as_ref(), source)?;
     let mut checked_sources = Vec::new();
     for (i, s) in record.sources.iter().enumerate() {
-        let captured = std::fs::read(&s.capture)?;
-        ensure!(
-            format!("{:x}", Sha256::digest(&captured)) == s.capture_sha256,
-            "private stage source capture changed"
-        );
-        let category =
-            if portia_compiler::cartridge_compile::is_category_v2_compile_input(&s.capture)? {
-                Some(serde_json::from_slice::<CategoryV2CompileInputSpec>(
-                    &captured,
-                )?)
-            } else {
-                None
-            };
+        ensure!(s.capture_sha256 == digest && (s.capture == first.capture
+            || format!("{:x}", Sha256::digest(std::fs::read(&s.capture)?)) == digest),
+            "private native projection mixes captured sources");
         let own = scratch.join(format!("native-{i}"));
         let dir = if let Some((r, _)) = &s.numerical_files {
             r.parent()
@@ -49,6 +74,7 @@ fn reopen(
                 replay: s.stage_replay.as_ref().map(|archive| StageReplaySource {
                     archive,
                     directory: &s.stage_directory,
+                    layout: placement.as_ref(),
                 }),
                 groups: s.active_groups.as_ref(),
             },

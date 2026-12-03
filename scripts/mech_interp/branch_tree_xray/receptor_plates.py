@@ -127,13 +127,13 @@ def render_neuron_atp_and_multitoken_patchscopes_card(
                 active_h = _pkg._mount_bank_grad_safe(mounter, arm_manifest, req_b, active_h)
                 out_h = model(
                     input_ids=_pkg.torch.tensor([seg_ids], device=device),
-                    past_key_values=past_h,
+                    cache=past_h,
                     use_cache=True,
                     logits_to_keep=1,
                 )
-                if seg_i == 0 and getattr(out_h, "past_key_values", None) is None:
+                if seg_i == 0 and getattr(out_h, "cache", None) is None:
                     return None, False
-                past_h = out_h.past_key_values
+                past_h = out_h.cache
         return _pkg._upgrade_cache_grad_safe(past_h), True
 
     def _fb_fork(
@@ -175,7 +175,7 @@ def render_neuron_atp_and_multitoken_patchscopes_card(
             if cache_ok and tok_spans:
                 _pkg._mount_bank_grad_safe(mounter, arm_manifest, tok_spans[-1][0], None)
                 cur_ids = _pkg.torch.tensor([tok_spans[-1][2]], device=device)
-                logits = model(input_ids=cur_ids, past_key_values=past_h, use_cache=True, logits_to_keep=1).logits[0, -1].float()
+                logits = model(input_ids=cur_ids, cache=past_h, use_cache=True, logits_to_keep=1).logits[0, -1].float()
             else:
                 all_ids_f = [tid for _, _, s_ids in tok_spans for tid in s_ids]
                 full_ids_t = _pkg.torch.tensor([all_ids_f], device=device)
@@ -227,7 +227,7 @@ def render_neuron_atp_and_multitoken_patchscopes_card(
                 if cache_ok and tok_spans:
                     _pkg._mount_bank_grad_safe(mounter, arm_manifest, tok_spans[-1][0], None)
                     cur_ids = _pkg.torch.tensor([tok_spans[-1][2]], device=device)
-                    model(input_ids=cur_ids, past_key_values=past_h, use_cache=True, logits_to_keep=1)
+                    model(input_ids=cur_ids, cache=past_h, use_cache=True, logits_to_keep=1)
                 else:
                     all_ids_c = [tid for _, _, s_ids in tok_spans for tid in s_ids]
                     full_ids_c = _pkg.torch.tensor([all_ids_c], device=device)

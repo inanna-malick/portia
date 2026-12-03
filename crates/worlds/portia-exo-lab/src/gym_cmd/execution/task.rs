@@ -342,23 +342,24 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
                         };
                         let pre_epistemic = pre_state.epistemic.clone();
                         let vault_opt = (!is_remote_stdio).then_some(artifacts_root);
-                        match mine_visit41_siblings_at_turn_with_arm(
+                        match mine_visit41_siblings_at_turn(
                             &mut sb,
                             &mut **worker_lease,
-                            pre_state,
-                            last_turn.turn_id,
-                            &last_turn.pre_turn_jj_op_id,
-                            &pre_snap_id,
-                            prefix_unchanged_tokens,
-                            &receipt.last_turn_tokens,
-                            baseline_turn_spans,
-                            cfg.mine_siblings_k,
-                            cfg.seed,
-                            InklingDiscoveryArm::Deflated,
-                            true,
-                            &Visit41WhiteningSpec::default(),
-                            tokenizer_harness,
-                            vault_opt,
+                            SiblingMiningRequest {
+                                state_at_t_minus_1: pre_state,
+                                turn_id: last_turn.turn_id,
+                                pre_turn_jj_op_id: &last_turn.pre_turn_jj_op_id,
+                                pre_turn_snapshot_id: &pre_snap_id,
+                                prefix_unchanged_tokens,
+                                baseline_fail_tokens: &receipt.last_turn_tokens,
+                                baseline_turn_spans,
+                                k_siblings: cfg.mine_siblings_k,
+                                base_seed: cfg.seed,
+                                discovery: SiblingDiscovery::Require(InklingDiscoveryArm::Deflated),
+                                whitening: &Visit41WhiteningSpec::default(),
+                                tokenizer_harness,
+                                deflation_vault_dir: vault_opt,
+                            },
                             async |_sb, _idx, _ch, call_opt, _payload, outcome_opt| {
                                 Ok(is_verified_nonempty_diff_sibling_outcome(
                                     &pre_epistemic,

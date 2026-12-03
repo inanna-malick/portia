@@ -61,14 +61,8 @@ fn two_room_capture(cli: &Path, bundle: &Path) -> Result<PathBuf> {
         .canonicalize()?;
     let scripts = repo.join("scripts");
     let checkpoint = bundle.join(CHECKPOINT);
-    let mut generate =
-        Command::new(std::env::var_os("PORTIA_PYTHON").unwrap_or_else(|| "python3".into()));
-    generate
-        .env("PYTHONPATH", &scripts)
-        .env("PORTIA_CLI_BIN", cli)
-        .arg(scripts.join("tests/circuit_gpu_fitter/test_stage_forward.py"))
-        .arg("--write-checkpoint")
-        .arg(&checkpoint);
+    let mut generate = stage_fixture(&scripts, cli);
+    generate.arg("--write-checkpoint").arg(&checkpoint);
     command(generate)?;
     let source = bundle.join("capture.json");
     harvest_sql_roots(
@@ -84,7 +78,7 @@ fn two_room_capture(cli: &Path, bundle: &Path) -> Result<PathBuf> {
 }
 
 /// Trace requests through the genuine resident worker used by the public CLI.
-fn traced_python(root: &Path) -> Result<PathBuf> {
+pub(super) fn traced_python(root: &Path) -> Result<PathBuf> {
     let path = root.join("record-worker-call");
     fs::write(
         &path,
@@ -92,16 +86,23 @@ fn traced_python(root: &Path) -> Result<PathBuf> {
 export OMP_NUM_THREADS="${PORTIA_TEST_WORKER_THREADS:-1}"
 export MKL_NUM_THREADS="$OMP_NUM_THREADS"
 if [ "$1" = "-m" ] && [ "$2" = "mech_interp.circuit_gpu_fitter" ]; then
-    if [ "$3" = "--stdio" ]; then
-        exec "$PORTIA_TEST_INTERPRETER" "$PORTIA_TEST_STAGE_TRACER" "$@"
-    fi
-    printf '%s\n' '{"event":"one_shot"}' >> "$PORTIA_TEST_STAGE_CALLS"
+    exec "$PORTIA_TEST_INTERPRETER" "$PORTIA_TEST_STAGE_TRACER" "$@"
 fi
 exec "$PORTIA_TEST_INTERPRETER" "$@"
 "#,
     )?;
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
     Ok(path)
+}
+
+pub(super) fn trace(cmd: &mut Command, python: &Path, calls: &Path) {
+    cmd.env(
+        "PORTIA_TEST_STAGE_TRACER",
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fit_fixtures/resident_trace.py"),
+    )
+    .env("PORTIA_PYTHON", python)
+    .env("PORTIA_TEST_INTERPRETER", std::env::var_os("PORTIA_PYTHON").unwrap_or_else(|| "python3".into()))
+    .env("PORTIA_TEST_STAGE_CALLS", calls);
 }
 
 struct Refit<'a> {
@@ -123,23 +124,14 @@ impl Refit<'_> {
         );
         cmd.current_dir(self.root)
             .env_remove("PORTIA_SCRIPTS_DIR")
-            .env(
-                "PORTIA_TEST_STAGE_TRACER",
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fit_fixtures/resident_trace.py"),
-            )
             .arg("--stage-observation-cache")
-            .arg(self.root.join("observation-cache"))
-            .env("PORTIA_PYTHON", &self.python)
-            .env(
-                "PORTIA_TEST_INTERPRETER",
-                std::env::var_os("PORTIA_PYTHON").unwrap_or_else(|| "python3".into()),
-            )
-            .env("PORTIA_TEST_STAGE_CALLS", &calls);
+            .arg(self.root.join("observation-cache"));
+        trace(&mut cmd, &self.python, &calls);
         (cmd, out, calls)
     }
 }
 
-fn transaction(output: &Path) -> Result<PathBuf> {
+pub(super) fn transaction(output: &Path) -> Result<PathBuf> {
     let mut tx = fs::read_dir(output.with_extension("json.fit"))?;
     let run = tx
         .next()

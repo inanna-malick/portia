@@ -24,6 +24,17 @@
 //!    item-micro, WSM task-file gold answer lookup on `Row A2`, and live sealed `row_a2` mux
 //!    generation via `--cartridge` + `--register-mux-json`.
 
+#[path = "../fixtures/bbh.rs"]
+mod bbh_fixture;
+use bbh_fixture::{BBH27_OFFICIAL_NON_TOOL_15, BBH27_OFFICIAL_TOOL_12};
+
+#[path = "../fixtures/bf16.rs"]
+mod bf16_fixture;
+use bf16_fixture::encode_bf16_slice;
+
+#[path = "../fixtures/qwen3_tokenizer.rs"]
+mod qwen3_tokenizer;
+
 use portia_compiler::cartridge_compile::{
     category_v2::realize_native_category, is_category_v2_compile_input, TargetReadoutPolicy,
 };
@@ -45,7 +56,6 @@ use portia_worlds_extra::category::{
 use safetensors::tensor::{Dtype, TensorView};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
-use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -66,38 +76,6 @@ const QWEN3_TOOL_CALL_CLOSE: usize = 151_658;
 const QWEN3_TOOL_RESP_OPEN: usize = 151_665;
 const QWEN3_TOOL_RESP_CLOSE: usize = 151_666;
 
-const BBH27_OFFICIAL_TOOL_12: [&str; 12] = [
-    "boolean_expressions",
-    "logical_deduction_five_objects",
-    "logical_deduction_seven_objects",
-    "logical_deduction_three_objects",
-    "multistep_arithmetic_two",
-    "navigate",
-    "object_counting",
-    "temporal_sequences",
-    "track_shuffled_objects_five_objects",
-    "track_shuffled_objects_seven_objects",
-    "track_shuffled_objects_three_objects",
-    "web_of_lies",
-];
-
-const BBH27_OFFICIAL_NON_TOOL_15: [&str; 15] = [
-    "causal_judgement",
-    "date_understanding",
-    "disambiguation_qa",
-    "dyck_languages",
-    "formal_fallacies",
-    "geometric_shapes",
-    "hyperbaton",
-    "movie_recommendation",
-    "penguins_in_a_table",
-    "reasoning_about_colored_objects",
-    "ruin_names",
-    "salient_translation_error_detection",
-    "snarks",
-    "sports_understanding",
-    "word_sorting",
-];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SynthModelBehavior {
@@ -110,25 +88,6 @@ enum SynthModelBehavior {
 }
 
 #[inline]
-fn f32_to_bf16_le_bytes(v: f32) -> [u8; 2] {
-    let bits = v.to_bits();
-    let round_bias = 0x7FFF_u32 + ((bits >> 16) & 1);
-    let bf16_bits = if v.is_nan() {
-        0x7FC0_u16
-    } else {
-        ((bits.wrapping_add(round_bias)) >> 16) as u16
-    };
-    bf16_bits.to_le_bytes()
-}
-
-fn encode_bf16_slice(values: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(values.len() * 2);
-    for &v in values {
-        out.extend_from_slice(&f32_to_bf16_le_bytes(v));
-    }
-    out
-}
-
 fn sha256_hex_bytes(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
@@ -137,130 +96,15 @@ fn sha256_hex_str(s: &str) -> String {
     sha256_hex_bytes(s.as_bytes())
 }
 
-fn gpt2_byte_to_unicode() -> [char; 256] {
-    let mut direct = [false; 256];
-    direct[33..=126].fill(true);
-    direct[161..=172].fill(true);
-    direct[174..=255].fill(true);
-    let mut table = ['\0'; 256];
-    let mut extra = 0_u32;
-    for (b, (&is_direct, dst)) in direct.iter().zip(table.iter_mut()).enumerate() {
-        if is_direct {
-            *dst = char::from_u32(b as u32).expect("valid latin-1 char");
-        } else {
-            *dst = char::from_u32(256 + extra).expect("valid BMP char");
-            extra += 1;
-        }
-    }
-    table
-}
-
-fn qwen3_special_token_piece(token_id: usize) -> Option<&'static str> {
-    match token_id {
-        151_643 => Some("<|endoftext|>"),
-        151_644 => Some("<|im_start|>"),
-        151_645 => Some("<|im_end|>"),
-        151_646 => Some("<|object_ref_start|>"),
-        151_647 => Some("<|object_ref_end|>"),
-        151_648 => Some("<|box_start|>"),
-        151_649 => Some("<|box_end|>"),
-        151_650 => Some("<|quad_start|>"),
-        151_651 => Some("<|quad_end|>"),
-        151_652 => Some("<|vision_start|>"),
-        151_653 => Some("<|vision_end|>"),
-        151_654 => Some("<|vision_pad|>"),
-        151_655 => Some("<|image_pad|>"),
-        151_656 => Some("<|video_pad|>"),
-        151_657 => Some("<tool_call>"),
-        151_658 => Some("</tool_call>"),
-        151_659 => Some("<|fim_prefix|>"),
-        151_660 => Some("<|fim_middle|>"),
-        151_661 => Some("<|fim_suffix|>"),
-        151_662 => Some("<|fim_pad|>"),
-        151_663 => Some("<|repo_name|>"),
-        151_664 => Some("<|file_sep|>"),
-        151_665 => Some("<tool_response>"),
-        151_666 => Some("</tool_response>"),
-        151_667 => Some("<think>"),
-        151_668 => Some("</think>"),
-        _ => None,
-    }
-}
-
-fn push_json_escaped_str(buf: &mut String, s: &str) {
-    buf.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => buf.push_str("\\\""),
-            '\\' => buf.push_str("\\\\"),
-            '\n' => buf.push_str("\\n"),
-            '\r' => buf.push_str("\\r"),
-            '\t' => buf.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(buf, "\\u{:04x}", c as u32);
-            }
-            c => buf.push(c),
-        }
-    }
-    buf.push('"');
-}
-
-fn build_synthetic_qwen3_tokenizer_json() -> &'static str {
-    static TOK_JSON: OnceLock<String> = OnceLock::new();
-    TOK_JSON.get_or_init(|| {
-        let byte_chars = gpt2_byte_to_unicode();
-        let mut out = String::with_capacity(3_000_000);
-        out.push_str(r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":["#);
-        let mut first_added = true;
-        for tid in 151_643..=151_668 {
-            let piece = qwen3_special_token_piece(tid).expect("special token piece");
-            if !first_added {
-                out.push(',');
-            }
-            first_added = false;
-            let _ = write!(out, r#"{{"id":{tid},"content":"#);
-            push_json_escaped_str(&mut out, piece);
-            out.push_str(
-                r#","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}"#,
-            );
-        }
-        out.push_str(
-            r#"],"normalizer":null,"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true},"post_processor":null,"decoder":{"type":"ByteLevel","add_prefix_space":true,"trim_offsets":true,"use_regex":true},"model":{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":"","end_of_word_suffix":"","fuse_unk":false,"byte_fallback":false,"ignore_merges":true,"vocab":{"#,
-        );
-        for tid in 0..SYNTH_VOCAB_SIZE {
-            if tid > 0 {
-                out.push(',');
-            }
-            if let Some(&byte_ch) = byte_chars.get(tid) {
-                let mut tmp = [0_u8; 4];
-                let s = byte_ch.encode_utf8(&mut tmp);
-                push_json_escaped_str(&mut out, s);
-                let _ = write!(out, ":{tid}");
-            } else if let Some(special) = qwen3_special_token_piece(tid) {
-                push_json_escaped_str(&mut out, special);
-                let _ = write!(out, ":{tid}");
-            } else if tid == 300 {
-                push_json_escaped_str(&mut out, "ok");
-                let _ = write!(out, ":{tid}");
-            } else if tid == 310 {
-                // ByteLevel U+0120 decodes to `"I decline."`, matching `contains_refusal_cue`.
-                push_json_escaped_str(&mut out, "I\u{0120}decline.");
-                let _ = write!(out, ":{tid}");
-            } else if tid == 311 {
-                // ByteLevel U+0120 decodes to `"The answer is 18."` for BBH-Compose Row A2 mux generation.
-                push_json_escaped_str(
-                    &mut out,
-                    "The\u{0120}answer\u{0120}is\u{0120}18.",
-                );
-                let _ = write!(out, ":{tid}");
-            } else {
-                let _ = write!(out, r#""tok_{tid:06}":{tid}"#);
-            }
-        }
-        out.push_str(r#"},"merges":[]}}"#);
-        out
-    })
-}
+static TOKENIZER_JSON: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    // ByteLevel spells a space with U+0120 in the refusal and BBH-Compose answer.
+    let words = [
+        (300, "ok"),
+        (310, "I\u{0120}decline."),
+        (311, "The\u{0120}answer\u{0120}is\u{0120}18."),
+    ];
+    qwen3_tokenizer::tokenizer_json(SYNTH_VOCAB_SIZE, &[], &words)
+});
 
 fn build_synthetic_qwen3_safetensors(behavior: SynthModelBehavior) -> Vec<u8> {
     let d = SYNTH_HIDDEN_SIZE;
@@ -578,7 +422,7 @@ fn write_synthetic_qwen3_checkpoint(
 
     fs::write(
         dir.join("tokenizer.json"),
-        build_synthetic_qwen3_tokenizer_json().as_bytes(),
+        TOKENIZER_JSON.as_bytes(),
     )
     .expect("write tokenizer.json");
 

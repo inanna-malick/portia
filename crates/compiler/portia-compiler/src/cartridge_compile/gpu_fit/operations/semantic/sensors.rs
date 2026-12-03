@@ -7,7 +7,7 @@ use crate::lowering::{
     StagedFitRows,
 };
 use anyhow::{ensure, Context, Result};
-use portia_arch::wire::PulseDriver;
+use portia_arch::wire::{fitting::FitOmission, PulseDriver};
 use portia_core::LayerIndex;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -140,9 +140,20 @@ impl SensorPairs {
                 ids == seen,
                 "sensor pairs do not cover the declared positive and negative rows"
             );
-            direction::validate_pairs(pairs, &evidence.physical_histories)?;
         }
         Ok(out)
+    }
+
+    pub(crate) fn validate_retained(
+        &self, allocation: &RegisterAllocationPlan, omitted: &BTreeMap<usize, FitOmission>,
+        histories: &PhysicalFitHistories,
+    ) -> Result<()> {
+        for wire in allocation.allocated_wires.iter().filter(|w| !omitted.contains_key(&w.coalesce_group_id)) {
+            if let Some(pairs) = self.0.get(&wire.label) {
+                direction::validate_pairs(pairs, histories)?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn uninhabited(&self, leaf: &str, tapes: &[CaptureHistory]) -> bool {

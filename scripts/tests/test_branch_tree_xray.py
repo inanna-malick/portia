@@ -1,3 +1,4 @@
+from contextlib import closing
 import hashlib
 import json
 import sqlite3
@@ -104,7 +105,7 @@ def _archive_frontier(db: Path, archive: Path, *, legacy_outcomes: bool) -> None
         schema = schema.replace("root_to_leaf_available INTEGER,", "root_to_leaf_available INTEGER")
         schema = schema[:schema.index("    portfolio TEXT")] + schema[schema.index("    PRIMARY KEY (run_id, tree_id, node_id)"):]
 
-    with sqlite3.connect(archive) as conn:
+    with closing(sqlite3.connect(archive)) as conn, conn:
         conn.executescript(schema)
         conn.execute("ATTACH DATABASE ? AS live", (str(db),))
         for table in ("runs", "room_runs", "room_tags"):
@@ -182,7 +183,7 @@ class TestBranchTreeXray(unittest.TestCase):
             path.write_text(json.dumps(report))
             database = Path(temp) / "frontier.sqlite"
             index_eval_report_into_db(database, round_tag="archive", scale_tag="2b", eval_json_path=path)
-            with sqlite3.connect(database) as db:
+            with closing(sqlite3.connect(database)) as db, db:
                 self.assertEqual(db.execute("SELECT nonempty_reads FROM room_runs WHERE node_id=0").fetchone(), (4,))
 
     def test_01003_frontier_tags_only_a_disclosed_aggregate_warning(self):
@@ -199,7 +200,7 @@ class TestBranchTreeXray(unittest.TestCase):
             path.write_text(json.dumps(report))
             database = folder / "frontier.sqlite"
             index_eval_report_into_db(database, round_tag="a3", scale_tag="2b", eval_json_path=path)
-            with sqlite3.connect(database) as db:
+            with closing(sqlite3.connect(database)) as db, db:
                 self.assertEqual(db.execute("SELECT node_id FROM room_tags WHERE tag='sqlstate:01003'").fetchall(), [(0,)])
                 self.assertEqual(db.execute("SELECT nonempty_reads FROM room_runs WHERE node_id IN (0,2) ORDER BY node_id").fetchall(), [(1,), (1,)])
 
@@ -299,10 +300,10 @@ class TestBranchTreeXray(unittest.TestCase):
                 self.layers = torch.nn.ModuleList([Block()])
                 self.seen = []
                 self.bank = "Base"
-            def forward(self, input_ids, past_key_values, **kwargs):
-                self.seen.append((self.bank, input_ids[0].tolist(), past_key_values or 0))
+            def forward(self, input_ids, cache, **kwargs):
+                self.seen.append((self.bank, input_ids[0].tolist(), cache or 0))
                 self.layers[0](input_ids.float().unsqueeze(-1))
-                return SimpleNamespace(past_key_values=(past_key_values or 0) + input_ids.numel())
+                return SimpleNamespace(cache=(cache or 0) + input_ids.numel())
         for armed in (False, True):
             model = Model()
             mount = SimpleNamespace(mount=lambda key: setattr(model, "bank", key))
@@ -423,7 +424,7 @@ class TestBranchTreeXray(unittest.TestCase):
             # Recreate the old index layout and classification, then index a different round.
             archive = folder / "archive.sqlite"
             _archive_frontier(db, archive, legacy_outcomes=True)
-            with sqlite3.connect(archive) as c:
+            with closing(sqlite3.connect(archive)) as c, c:
                 c.execute("UPDATE room_runs SET verdict_tier='failed', failure_class='unknown_failure' WHERE node_id=0")
                 c.execute("INSERT INTO room_tags SELECT run_id, tree_id, node_id, 'failure', 'fail:unknown_failure' "
                           "FROM room_runs WHERE node_id=0")
@@ -473,7 +474,7 @@ class TestBranchTreeXray(unittest.TestCase):
                 index_eval_report_into_db(db, round_tag="same", scale_tag=scale, eval_json_path=ev)
             self.assertEqual(query_frontier_sql(db, query), axes)
             _archive_frontier(db, archive, legacy_outcomes=False)
-            with sqlite3.connect(archive) as c:
+            with closing(sqlite3.connect(archive)) as c, c:
                 c.execute("UPDATE room_runs SET arc_family=NULL WHERE node_id=0")
             original_bytes = archive.read_bytes()
             for source in (db, archive):

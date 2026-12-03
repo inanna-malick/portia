@@ -150,23 +150,24 @@ where
 
     let pre_epistemic = pre_state.epistemic.clone();
     let test_cmd_owned = eff_test_cmd;
-    let mining = mine_visit41_siblings_at_turn_with_arm(
+    let mining = mine_visit41_siblings_at_turn(
         sandbox,
         worker,
-        &pre_state,
-        target_rec.turn_id,
-        target_op.as_str(),
-        &pre_snap,
-        prefix_tokens,
-        &baseline_tokens,
-        baseline_turn_spans,
-        k_siblings.max(1),
-        state.seed,
-        InklingDiscoveryArm::Deflated,
-        true,
-        &Visit41WhiteningSpec::default(),
-        tokenizer_harness,
-        Some(&vault_dir),
+        SiblingMiningRequest {
+            state_at_t_minus_1: &pre_state,
+            turn_id: target_rec.turn_id,
+            pre_turn_jj_op_id: target_op.as_str(),
+            pre_turn_snapshot_id: &pre_snap,
+            prefix_unchanged_tokens: prefix_tokens,
+            baseline_fail_tokens: &baseline_tokens,
+            baseline_turn_spans,
+            k_siblings: k_siblings.max(1),
+            base_seed: state.seed,
+            discovery: SiblingDiscovery::Require(InklingDiscoveryArm::Deflated),
+            whitening: &Visit41WhiteningSpec::default(),
+            tokenizer_harness,
+            deflation_vault_dir: Some(&vault_dir),
+        },
         async |sb, _sib_idx, _ch, call_opt, _payload, outcome_opt| {
             if let Some(ref cmd_str) = test_cmd_owned {
                 return run_guest_test_cmd(sb, cmd_str).await;

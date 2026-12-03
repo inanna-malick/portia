@@ -11,7 +11,7 @@ use std::num::NonZeroU64;
 mod stance;
 mod fit;
 mod measure;
-pub use measure::{ClipboardPulse,SqlMeasurementDuty,SqlMeasurementLeaf,SqlObligation};
+pub use measure::{ClipboardPulse,SqlMeasurementDuty,SqlMeasurementLeaf,SqlObligation,SqlRailReceiver};
 pub(super) use fit::sql_fit_program;
 pub use stance::SqlStanceRecipe;
 
@@ -317,8 +317,11 @@ pub(super) fn build_sql_scale_circuit(
                 return Err(V2CompilerError::InvalidConfig{context:"SQL margin assist",reason:format!("{rule}: physical band must follow the auxiliary reader and end by the mode pivot")});
             }
             let group=NonZeroU64::new(i as u64+1).expect("one-based rule");
-            let handoff = portia_compiler::cartridge_compile::input_specs::margin_assist::margin_assist_chain(
-                assist,portia_arch::ir_id::ConsecutiveGroupId::sql_recipe(group),mint_det_locus(),rule.as_str())?;
+            use portia_compiler::cartridge_compile::input_specs::margin_assist::{microturn_chain, MicroturnActuation};
+            let actuation = stance.and_then(|s| s.motor_rails.as_ref())
+                .map_or(MicroturnActuation::Proportional, MicroturnActuation::Registered);
+            let handoff = microturn_chain(assist,portia_arch::ir_id::ConsecutiveGroupId::sql_recipe(group),
+                mint_det_locus(),rule.as_str(),actuation)?;
             orient_l22_leaves.push(handoff);
         } else {
             let org=Organ::ResidualRotation{layer:dst_l,target_dir:Vec::new(),angle:theta_orient};
@@ -329,6 +332,7 @@ pub(super) fn build_sql_scale_circuit(
 
     let mut toolobs_leaves: Vec<Circuit> = Vec::new();
     let decision_reader=stance.filter(|_|margin_assists.contains_key(&EpistemicRuleTag::R8aWriteTargetRow)).map(SqlStanceRecipe::decision_reader);
+    let orient_span = stance.map_or_else(HostSpan::orient_trunk, SqlStanceRecipe::decision_span);
     let orient_branch = if let Some(src_idx) = eff_aux {
         let src_l = LayerIndex::new(src_idx);
         let mut ribbon_leaves: Vec<Circuit> = ribbon_bridge
@@ -379,9 +383,9 @@ pub(super) fn build_sql_scale_circuit(
         }
         let l15_ribbon = fold_parallel(ribbon_leaves)?.scoped("shared_dark_ribbon");
         let readers=match decision_reader {Some(r)=>l15_ribbon & r,None=>l15_ribbon};
-        (readers >> orient_l22).mounted_on(HostSpan::orient_trunk())
+        (readers >> orient_l22).mounted_on(orient_span)
     } else {
-        match decision_reader {Some(r)=>r >> orient_l22,None=>orient_l22}.mounted_on(HostSpan::orient_trunk())
+        match decision_reader {Some(r)=>r >> orient_l22,None=>orient_l22}.mounted_on(orient_span)
     };
 
     // 2. Build `Prefill:ToolObs` + `ModePlan:*`:
@@ -597,6 +601,14 @@ pub(super) fn build_sql_scale_circuit(
     }
 
     let circuit = fold_parallel(top_branches)?.scoped(format!("portia_sql_{scale_tier:?}"));
+    if let Some(rails) = stance.and_then(|s| s.motor_rails.as_ref()) {
+        let motors: BTreeSet<_> = circuit.leaves().into_iter()
+            .filter(|wire| matches!(wire.organ(), Organ::MarginAssist { .. }))
+            .filter_map(WireLeaf::leaf_name).collect();
+        if !motors.into_iter().eq(rails.keys().map(String::as_str)) {
+            return Err(V2CompilerError::WireIntegrity("rail registration names an undeclared SQL motor".into()));
+        }
+    }
     // Statically prove causal `aux_layer < target_layer` staging and neural register allocation!
     let cap_plan = circuit.capture_plan()?;
     Ok((circuit, cap_plan.causal_depth))

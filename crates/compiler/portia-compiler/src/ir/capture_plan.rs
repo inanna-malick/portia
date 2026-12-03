@@ -315,7 +315,7 @@ pub(crate) fn build_capture_plan(circuit: &Circuit, retained: Option<&BTreeSet<u
     let mut ordered_groups: Vec<_> = reg_plan.coalesced_groups.iter().collect();
     ordered_groups.sort_by_key(|g| g.host_mlp_layer);
     for group in ordered_groups {
-        let upstream = group.predecessor_groups.clone();
+        let upstream = group.fit_predecessors();
         let depth = 1 + upstream
             .iter()
             .map(|id| depth_by_group[id])
@@ -333,7 +333,7 @@ pub(crate) fn build_capture_plan(circuit: &Circuit, retained: Option<&BTreeSet<u
             .map(|&i| f64::from(reg_plan.allocated_wires[i].wire.receiver_input_bound))
             .fold(f64::INFINITY, f64::min);
         let stage = buckets
-            .entry((depth, upstream.clone(), group.mount_policy, bound.to_bits()))
+            .entry((depth, upstream.clone(), group.mount_policy, bound.to_bits(), &group.predecessor_groups))
             .or_insert_with(|| CaptureStageSpec {
                 stage_index: 0,
                 receiver_groups: BTreeSet::new(),

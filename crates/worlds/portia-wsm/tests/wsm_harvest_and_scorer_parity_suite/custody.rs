@@ -207,7 +207,7 @@ fn test_c1_custody_runner_gsm_single_pass_first_hash_and_double_newline_truncati
     let tmp = tempfile::tempdir().expect("create custody gsm parity tempdir");
     let wsm_repo = build_synthetic_wave2f_wsm_repo(tmp.path());
     let ckpt = tmp.path().join("ckpt_a2");
-    write_harvest_qwen3_ckpt(&ckpt, true, true);
+    CHECKPOINT.write(&ckpt, Some(&NON_UNIT_NORM_WEIGHTS));
     let custody_root = tmp.path().join("sealed_custody");
     fs::create_dir_all(custody_root.join("mux")).expect("mkdir mux");
 
@@ -287,7 +287,7 @@ fn test_c2_custody_runner_bbh_object_counting_int_regex_vs_compose_num_f64_parit
     let tmp = tempfile::tempdir().expect("create custody bbh parity tempdir");
     let wsm_repo = build_synthetic_wave2f_wsm_repo(tmp.path());
     let ckpt = tmp.path().join("ckpt_a2");
-    write_harvest_qwen3_ckpt(&ckpt, true, true);
+    CHECKPOINT.write(&ckpt, Some(&NON_UNIT_NORM_WEIGHTS));
     let custody_root = tmp.path().join("sealed_custody");
     fs::create_dir_all(custody_root.join("mux")).expect("mkdir mux");
 
@@ -433,7 +433,7 @@ fn test_c3_custody_runner_topic_fence_excludes_half_classified_alpaca_and_strips
     let tmp = tempfile::tempdir().expect("create custody topic-fence parity tempdir");
     let wsm_repo = build_synthetic_wave2f_wsm_repo(tmp.path());
     let ckpt = tmp.path().join("ckpt_a2");
-    write_harvest_qwen3_ckpt(&ckpt, true, true);
+    CHECKPOINT.write(&ckpt, Some(&NON_UNIT_NORM_WEIGHTS));
     let custody_root = tmp.path().join("sealed_custody");
     fs::create_dir_all(custody_root.join("mux")).expect("mkdir mux");
 

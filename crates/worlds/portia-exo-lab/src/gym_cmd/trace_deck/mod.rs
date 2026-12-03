@@ -580,12 +580,9 @@ pub use loci::{
 };
 mod receipts;
 use receipts::grade_completed_sibling_turn;
-pub use receipts::{mine_visit41_siblings_at_turn, MinedSiblingRollout, SiblingMiningReceipt};
+pub use receipts::{MinedSiblingRollout, SiblingMiningReceipt};
 mod mining;
-pub use mining::{
-    mine_visit41_siblings_at_turn_with_arm, mine_visit41_siblings_at_turn_with_options,
-    mine_visit41_siblings_at_turn_with_vault,
-};
+pub use mining::{mine_visit41_siblings_at_turn, SiblingDiscovery, SiblingMiningRequest};
 mod bundles;
 pub use bundles::{
     backfill_episode_h0_pass_parquet, cleanup_episode_staging_bundle_dir,

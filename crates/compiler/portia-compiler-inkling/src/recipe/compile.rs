@@ -222,7 +222,6 @@ pub fn compile_inkling_from_d1_bundle(
                 readout_w_down.clone(),
                 x_bg.clone(),
                 None,
-                None,
                 Some(options.dynamic_outlier_k),
                 options.post_conv_calibrated,
             )?;

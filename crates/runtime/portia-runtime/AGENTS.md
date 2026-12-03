@@ -26,7 +26,7 @@ Cold SQL task entry emits a typed `SqlSessionSocket` with dialect, access and ca
 
 `episode/driver/mod.rs` defines `EpisodeReplayTape` and the typed `RecordedEffectReply` variants. `replay_episode_from_tape` resumes each indexed continuation with its matching effect and checks complete consumption. `drive_episode_replay` checks annotated spans against protocol requests, including the Post thinking body before the mode fork. `wire/replay.rs` restores worker KV from the ordered acknowledged token/bank history. Keep these checks in the shared drivers.
 
-A bound Exo span reply records the requested wire profile, effort, sampling, policy and branch limits. CPU tape replay checks the binding before resuming the span. Both live drivers retain the forced-close marker on the handoff span. A thinking-budget abort identifies the sampled phase and cap, including for individual batch members. [Tape and replay](src/episode/driver/) · [Transport outcomes](src/stdio_client/protocol/transport.rs)
+A bound Exo span reply records the requested wire profile, effort, sampling, policy and branch limits. CPU tape replay checks the binding before resuming the span. The synchronous driver supplies ready host callbacks to the same live effect loop as the asynchronous driver. That loop retains the forced-close marker on the handoff span. A thinking-budget abort identifies the sampled phase and cap, including for individual batch members. [Tape and replay](src/episode/driver/) · [Transport outcomes](src/stdio_client/protocol/transport.rs)
 
 ## Worker transport
 

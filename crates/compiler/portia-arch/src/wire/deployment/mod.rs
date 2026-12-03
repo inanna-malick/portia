@@ -1,6 +1,6 @@
 //! An exhaustive phase-bank routing contract for one installed native checkpoint.
 mod rapid;
-pub use rapid::RapidBankProjection;
+pub use rapid::{PhysicalGroupRecord, RapidBankProjection};
 pub mod recurrent;
 mod substrate;
 #[cfg(test)]

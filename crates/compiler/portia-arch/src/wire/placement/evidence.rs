@@ -6,21 +6,34 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PlacementMeasurementSource {
     pub checkpoint_revision: String,
     pub hook: LayerHookPoint,
+    #[serde(flatten)]
+    pub cohorts: PlacementCohorts,
+}
+
+/// An externally registered study can share a corpus. Live captures register signed tapes per rule.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum PlacementCohorts {
+    Shared(PlacementCohort),
+    PerRule { rule_cohorts: BTreeMap<String, PlacementCohort> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlacementCohort {
     pub registration_sha256: String,
     pub worlds_sha256: String,
     pub fit_worlds: Vec<String>,
     pub guard_worlds: Vec<String>,
 }
 
-impl PlacementMeasurementSource {
-    fn validate(&self) -> Result<(), String> {
+impl PlacementCohort {
+    pub fn validate(&self) -> Result<(), String> {
         let worlds = self.fit_worlds.iter().chain(&self.guard_worlds);
-        if self.checkpoint_revision.trim().is_empty()
-            || !is_valid_sha256_hex(&self.registration_sha256)
+        if !is_valid_sha256_hex(&self.registration_sha256)
             || !is_valid_sha256_hex(&self.worlds_sha256)
             || self.fit_worlds.is_empty()
             || self.guard_worlds.is_empty()
@@ -33,6 +46,62 @@ impl PlacementMeasurementSource {
             );
         }
         Ok(())
+    }
+}
+
+impl PlacementMeasurementSource {
+    pub fn cohort(&self, rule: &str) -> Result<&PlacementCohort, String> {
+        match &self.cohorts {
+            PlacementCohorts::Shared(cohort) => Ok(cohort),
+            PlacementCohorts::PerRule { rule_cohorts } => rule_cohorts.get(rule)
+                .ok_or_else(|| format!("missing placement registration for {rule}")),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.checkpoint_revision.trim().is_empty() {
+            return Err("placement registration lacks its checkpoint revision".into());
+        }
+        match &self.cohorts {
+            PlacementCohorts::Shared(cohort) => cohort.validate(),
+            PlacementCohorts::PerRule { rule_cohorts } => {
+                if rule_cohorts.is_empty() || rule_cohorts.keys().any(|rule| rule.trim().is_empty()) {
+                    return Err("empty per-rule placement registration".into());
+                }
+                let mut fit = BTreeSet::new();
+                let mut guard = BTreeSet::new();
+                for cohort in rule_cohorts.values() {
+                    cohort.validate()?;
+                    fit.extend(&cohort.fit_worlds);
+                    guard.extend(&cohort.guard_worlds);
+                }
+                if !fit.is_disjoint(&guard) {
+                    return Err("placement world changes fold across rules".into());
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub fn validate_rules<'a>(&self, rules: impl IntoIterator<Item = &'a str>) -> Result<(), String> {
+        self.validate()?;
+        if let PlacementCohorts::PerRule { rule_cohorts } = &self.cohorts {
+            let measured: BTreeSet<_> = rules.into_iter().collect();
+            if !measured.into_iter().eq(rule_cohorts.keys().map(String::as_str)) {
+                return Err("placement registrations differ from the measured physical rules".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn restrict(&self, probes: &[PlacementProbe]) -> Result<Self, String> {
+        let mut source = self.clone();
+        if let PlacementCohorts::PerRule { rule_cohorts } = &mut source.cohorts {
+            let retained: BTreeSet<_> = probes.iter().map(|p| &p.rule).collect();
+            rule_cohorts.retain(|rule, _| retained.contains(rule));
+        }
+        source.validate_rules(probes.iter().map(|p| p.rule.as_str()))?;
+        Ok(source)
     }
 }
 
@@ -128,7 +197,8 @@ impl PlacementObservation {
                 "placement probe lacks its allocated site or signed upstream executable".into(),
             );
         }
-        let expected = source.fit_worlds.len() + source.guard_worlds.len();
+        let cohort = source.cohort(&self.probe.rule)?;
+        let expected = cohort.fit_worlds.len() + cohort.guard_worlds.len();
         let fold = |ids: &[String]| -> Result<f64, String> {
             let mut sum = 0.;
             for world in ids {
@@ -179,15 +249,14 @@ impl PlacementObservation {
             }
             Ok(score)
         };
-        Ok((fold(&source.fit_worlds)?, fold(&source.guard_worlds)?))
+        Ok((fold(&cohort.fit_worlds)?, fold(&cohort.guard_worlds)?))
     }
 }
 
 impl PlacementProfileReceipt {
     pub fn uses_measured_sites(&self) -> bool {
-        self.leaves
-            .iter()
-            .any(|leaf| matches!(leaf.requested, StagePlacement::ProfileGuided { .. }))
+        self.leaves.iter().enumerate().any(|(i, leaf)| !self.omitted_leaves.contains(&i)
+            && matches!(leaf.requested, StagePlacement::ProfileGuided { .. }))
     }
 
     pub fn verify_upstream(
@@ -223,9 +292,10 @@ impl PlacementProfileReceipt {
     pub fn replay_selection(&self) -> Result<(usize, f64, f64), String> {
         let m = &self.measurements;
         validate_topology(m.topology)?;
-        m.source.validate()?;
+        m.source.validate_rules(m.observations.iter().map(|o| o.probe.rule.as_str()))?;
         let mut names = BTreeSet::new();
         if self.leaves.is_empty()
+            || self.omitted_leaves.last().is_some_and(|&i| i >= self.leaves.len())
             || self
                 .leaves
                 .iter()
@@ -280,7 +350,7 @@ impl PlacementProfileReceipt {
             let mut seq = BTreeMap::new();
             let mut sensors = BTreeMap::new();
             let mut upstream = BTreeMap::new();
-            for ((leaf, &site), &id) in self.leaves.iter().zip(&a.sites).zip(&a.probes) {
+            for (i, ((leaf, &site), &id)) in self.leaves.iter().zip(&a.sites).zip(&a.probes).enumerate() {
                 let step = m
                     .topology
                     .site_to_step(site)
@@ -289,18 +359,11 @@ impl PlacementProfileReceipt {
                 steps.push(step);
                 match (leaf.requested, id) {
                     (StagePlacement::Fixed { site: fixed }, None) if fixed == site => (),
-                    (StagePlacement::ProfileGuided { role, constraint }, Some(id))
+                    (StagePlacement::ProfileGuided { role, constraint }, id)
                         if constraint.topology == m.topology
-                            && constraint.steps().contains(&step) =>
+                            && constraint.steps().contains(&step)
+                            && id.is_none() == self.omitted_leaves.contains(&i) =>
                     {
-                        let o = m
-                            .observations
-                            .get(id)
-                            .ok_or("placement probe index outside measurement table")?;
-                        if o.probe.rule != leaf.rule || o.probe.role != role || o.probe.site != site
-                        {
-                            return Err("placement observation belongs to a different leaf, site or physical role".into());
-                        }
                         if let Some(anchor) = constraint.sensor_anchor {
                             if sensors.insert(anchor, site).is_some_and(|old| old != site) {
                                 return Err(
@@ -318,6 +381,11 @@ impl PlacementProfileReceipt {
                             if e.0 != start || e.1 != pos.length || !e.2.insert(pos.offset) {
                                 return Err("inconsistent consecutive placement".into());
                             }
+                        }
+                        let Some(id) = id else { continue };
+                        let o = m.observations.get(id).ok_or("placement probe index outside measurement table")?;
+                        if o.probe.rule != leaf.rule || o.probe.role != role || o.probe.site != site {
+                            return Err("placement observation belongs to a different leaf, site or physical role".into());
                         }
                         if upstream
                             .insert(&o.probe.predecessor_groups, &o.upstream_executable_sha256)

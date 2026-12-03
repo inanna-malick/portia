@@ -35,7 +35,7 @@ use self::turn_and_mailbox::{
 };
 use super::boot::{
     boot_cached_clone_child, boot_doorway_fresh_child, boot_root_actor_slot,
-    build_subagent_charter_with_bpe, count_turn_records_in_tree, encode_plain_internal,
+    build_subagent_charter, count_turn_records_in_tree, encode_plain_internal,
     max_next_turn_id_in_tree, prefill_framed_tokens_or_fallback, resolve_fold_pin_cache,
     validate_disjoint_fork_leases, validate_disjoint_grouped_sibling_leases, AttenuatedChildLease,
 };

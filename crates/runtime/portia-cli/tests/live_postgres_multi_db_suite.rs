@@ -6,12 +6,13 @@
 mod pg_support;
 
 use pg_support::PostgresTestCluster;
-use serde_json::{json, Value};
+use serde_json::json;
 use sqlx::{postgres::PgPoolOptions, Row};
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+
+#[path = "support/sql_rpc.rs"]
+mod sql_rpc;
+use sql_rpc::SqlRpcClient;
 
 const MOCK_PG_WORKER_PY: &str = r#"import json, sys
 
@@ -79,81 +80,6 @@ for line in sys.stdin:
     sys.stdout.write(json.dumps(resp) + "\n"); sys.stdout.flush()
 "#;
 
-struct LivePgRpcClient {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
-    next_id: u64,
-}
-
-impl LivePgRpcClient {
-    fn spawn(worker_script: &Path) -> Self {
-        let cart_08b = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .ancestors().nth(3)
-            .unwrap()
-            .join("artifacts/portia_v3_unified_cartridge_08b_base.json");
-        let worker_cmd = format!("python3 {} {}", worker_script.display(), cart_08b.display());
-        let mut child = Command::new(env!("CARGO_BIN_EXE_portia-cli"))
-            .args([
-                "rpc",
-                "--stdio",
-                "--default-model",
-                "0.8b-base",
-                "--worker-cmd",
-                &worker_cmd,
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("failed to spawn portia-cli rpc --stdio");
-        Self {
-            stdin: child.stdin.take().unwrap(),
-            stdout: BufReader::new(child.stdout.take().unwrap()),
-            child,
-            next_id: 1,
-        }
-    }
-
-    fn call_raw(&mut self, method: &str, params: Value) -> Value {
-        let id = self.next_id;
-        self.next_id += 1;
-        let msg = serde_json::to_string(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params
-        }))
-        .unwrap();
-        writeln!(self.stdin, "{msg}").unwrap();
-        self.stdin.flush().unwrap();
-        let mut line = String::new();
-        assert!(self.stdout.read_line(&mut line).unwrap() > 0, "EOF on {method}");
-        let parsed: Value = serde_json::from_str(line.trim()).unwrap();
-        assert_eq!(parsed["id"], json!(id));
-        parsed
-    }
-
-    fn call_ok(&mut self, method: &str, params: Value) -> Value {
-        let resp = self.call_raw(method, params);
-        assert!(resp.get("error").is_none(), "JSON-RPC error on {method}: {resp}");
-        resp["result"].clone()
-    }
-
-    fn call_err(&mut self, method: &str, params: Value) -> String {
-        let resp = self.call_raw(method, params);
-        assert!(resp.get("error").is_some(), "expected JSON-RPC error on {method}: {resp}");
-        resp["error"]["message"].as_str().unwrap().to_string()
-    }
-}
-
-impl Drop for LivePgRpcClient {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
 #[test]
 fn live_postgres_17_rpc_discovery_ooda_write_confirmation_end_to_end() {
     let Some(cluster) = PostgresTestCluster::try_start() else {
@@ -194,10 +120,10 @@ fn live_postgres_17_rpc_discovery_ooda_write_confirmation_end_to_end() {
     let worker_script = worker_dir.path().join("mock_pg_worker.py");
     std::fs::write(&worker_script, MOCK_PG_WORKER_PY).unwrap();
 
-    let mut client = LivePgRpcClient::spawn(&worker_script);
+    let mut client = SqlRpcClient::spawn(&worker_script, "python3", &[]);
     assert_eq!(client.call_ok("ping", json!({}))["pong"], json!(true));
 
-    let iso_err = client.call_err("session.open", json!({ "db": pg_url, "isolate_db_copy": true }));
+    let (_, iso_err) = client.call("session.open", json!({ "db": pg_url, "isolate_db_copy": true })).unwrap_err();
     assert!(iso_err.contains("isolate_db_copy is only supported for local SQLite file paths"), "{iso_err}");
     assert!(!iso_err.contains(secret), "leaked secret in error: {iso_err}");
 

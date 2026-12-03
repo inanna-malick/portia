@@ -21,7 +21,7 @@ pub fn atomic_stage_batches(
     retained: &BTreeSet<usize>,
 ) -> Result<Vec<Vec<usize>>> {
     let probes = layout.program.kernels.iter().map(|op| {
-        RelationalProbe::resolve(op, &layout.allocation, &layout.evidence.physical_histories)
+        RelationalProbe::resolve(op, &layout.allocation, &layout.evidence.physical_histories, Some(retained))
     });
     order_batches(stages, retained, probes)
 }
@@ -55,8 +55,7 @@ fn order_batches(
     );
 
     for probe in probes {
-        let Some(mut probe) = probe? else { continue };
-        probe.retain_ancestors(retained);
+        let Some(probe) = probe? else { continue };
         if probe.groups.is_disjoint(retained) {
             continue;
         }
@@ -127,14 +126,11 @@ pub struct RelationalProbe {
 }
 
 impl RelationalProbe {
-    pub fn retain_ancestors(&mut self, retained: &BTreeSet<usize>) {
-        self.predecessors.retain(|id| retained.contains(id));
-    }
-
     pub fn resolve(
         op: &PlannedKernel,
         allocation: &RegisterAllocationPlan,
         source: &PhysicalFitHistories,
+        retained: Option<&BTreeSet<usize>>,
     ) -> Result<Option<Self>> {
         let FitKernel::NopeRelationalBridge {
             gqa_layer, rank, ..
@@ -177,14 +173,17 @@ impl RelationalProbe {
                 FitReceiver::Query { .. } => query_banks.insert(bank),
                 _ => anyhow::bail!("unexpected relational receiver"),
             };
-            let p = &allocation.coalesced_groups[w.coalesce_group_id].predecessor_groups;
-            ensure!(
-                predecessor.replace(p).is_none_or(|prev| prev == p),
-                "{}: relational endpoints require different upstream executables",
-                op.key
-            );
             groups.insert(w.coalesce_group_id);
+            if retained.is_none_or(|active| active.contains(&w.coalesce_group_id)) {
+                let mut p = allocation.coalesced_groups[w.coalesce_group_id].fit_predecessors();
+                if let Some(active) = retained { p.retain(|id| active.contains(id)); }
+                ensure!(predecessor.as_ref().is_none_or(|prev| prev == &p),
+                    "{}: relational endpoints require different upstream executables", op.key);
+                predecessor = Some(p);
+            }
         }
+        if retained.is_some_and(|active| groups.is_disjoint(active)) { return Ok(None); }
+        ensure!(retained.is_none_or(|active| groups.is_subset(active)), "incomplete physical relational endpoint pair");
         let key_bank = only_bank(&key_banks)?;
         let query_bank = only_bank(&query_banks)?;
         let mut histories = Vec::<CaptureHistory>::new();
@@ -348,7 +347,7 @@ impl RelationalProbe {
         );
         Ok(Some(Self {
             groups,
-            predecessors: predecessor.context("no relational endpoint")?.clone(),
+            predecessors: predecessor.context("no relational endpoint")?,
             inputs,
             histories,
         }))
