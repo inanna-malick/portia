@@ -331,13 +331,13 @@ impl TypedTurnAction {
                     let abstain_json: serde_json::Value =
                         serde_json::from_str(trimmed).map_err(|e| {
                             CoreProtocolError::BoundaryViolation(format!(
-                                "invalid JSON in ABSTAIN payload: {}",
+                                "invalid JSON in Hold payload: {}",
                                 e
                             ))
                         })?;
                     if !abstain_json.is_object() {
                         return Err(CoreProtocolError::BoundaryViolation(
-                            "ABSTAIN payload must be a JSON object".to_string(),
+                            "Hold payload must be a JSON object".to_string(),
                         ));
                     }
                     Ok(TypedTurnAction::AbstainTask { abstain_json })

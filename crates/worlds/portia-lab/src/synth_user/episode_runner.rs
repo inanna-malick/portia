@@ -2,7 +2,7 @@
 
 use super::*;
 
-/// Recorded `[MODE: ASK]` question-and-reply exchange between the under-test model and [`SynthUserEnv`].
+/// Recorded `[MODE: Ask]` question-and-reply exchange between the under-test model and [`SynthUserEnv`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SynthUserAskExchange {
     pub turn_index: usize,
@@ -29,7 +29,7 @@ pub struct SynthUserEpisodeReceipt<
 
 /// Drive a full multi-turn [`EpistemicDomainEnv`] episode (`LiveRustAstDailyDriver` or
 /// `LiveSqlSessionDriver`) over OS pipes against [`StdioQwenWorkerClient`] using `synth_user`
-/// (`Cofree EnvResponseF`) to generate the opening task and answer every interactive `[MODE: ASK]` turn.
+/// (`Cofree EnvResponseF`) to generate the opening task and answer every interactive `[MODE: Ask]` turn.
 pub fn run_synth_user_epistemic_episode<E, U, C: Clone>(
     env: &mut E,
     synth_user: &mut U,

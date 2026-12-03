@@ -200,7 +200,7 @@ class TestFamilyNormsAndGqaLenses(unittest.TestCase):
         rng = np.random.default_rng(31415)
         named = {}
         tok_keys = [
-            "Probe", "Read", "Ask", "Write", "Result", "Abstain",
+            "Probe", "Read", "Ask", "Write", "Result", "Hold",
             "198", "220", "271", "353", "763", "3301", "5369", "8631", "24624", "64331",
         ]
         for idx, k in enumerate(tok_keys):

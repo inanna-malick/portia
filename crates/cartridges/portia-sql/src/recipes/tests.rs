@@ -583,6 +583,18 @@ fn post_probe_closer_is_omitted_on_new_plans_without_renaming_existing_sources()
 }
 
 #[test]
+fn base_plan_hold_promotes_the_single_space_prefixed_checkpoint_token() {
+    let tokenizer = test_tokenizer();
+    let tokens = SqlRecipeTokens::resolve(&tokenizer).unwrap();
+    let encoding = tokenizer.encode(" Hold", false).unwrap();
+    assert_eq!(encoding.get_ids(), [tokens.plan_abstain.promote.get()]);
+    let plan = test_plan(Some("Qwen/Qwen3.5-0.8B-Base"), 8, Some(3), 7, None).unwrap();
+    let ledge = plan.turn_framing.plan().unwrap().step_zero_induction_ledges
+        .iter().find(|ledge| ledge.name == "plan_abstain_refusal_step0").unwrap();
+    assert_eq!(ledge.promote_token_id, tokens.plan_abstain.promote);
+}
+
+#[test]
 fn result_fork_uses_the_first_divergent_native_token_and_its_byte_interval() {
     let source: serde_json::Value = serde_json::from_slice(include_bytes!("../../tests/fixtures/sql_recipe_tokenizer.json")).unwrap();
     for (extra, expected_offset) in [(vec!["RETURN rows", "RETURN empty"],0usize), (vec!["R","ETURN"],2)] {

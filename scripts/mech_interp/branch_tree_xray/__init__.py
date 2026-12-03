@@ -88,7 +88,6 @@ from .lineage import (
     ALL_XRAY_LENSES,
     MISSING_FAILURE_PROMPT_TOKENS_MSG,
     MODE_ROUTE_TAGS,
-    MODE_TOKEN_IDS_QWEN35,
     POST_THINK_MODE_OPEN_FRAMING,
     POST_THINK_TURN_OPEN_PREFILL,
     PURE_FULL_GQA_ANNOTATION,
@@ -118,9 +117,10 @@ from .receptor_plates import (
     render_head_and_receptor_microscope_card,
     render_neuron_atp_and_multitoken_patchscopes_card,
 )
+from portia_schemas.sql_modes import resolve_mode_token_ids
+
 from .span_forward import (
     BranchWireSpan,
-    resolve_mode_token_ids,
     resolve_target_token_id,
     _analysis_bank,
     _IncrementalSpanScheduledModelProxy,

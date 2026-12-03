@@ -154,8 +154,11 @@ def _operational_habit_head_dla(meta, tokenizer, model, fit_worlds, fit_rows, ds
     if not arms:
         return {}, {"source": "analytic_geometry", "reason": "no_warm_fit_result_with_prior_terminal",
                     "missing_prior_banks": missing}
+    from portia_schemas.sql_modes import MODE_WIRE, require_mode_token_id
+
     analyzer = HeadAndPatchscopeAnalyzer(model=model, tokenizer=tokenizer)
-    result_id = analyzer._resolve_single_token_id(" RESULT")
+    vocab_size = int(analyzer.w_u_eff.shape[0])
+    result_id = require_mode_token_id(tokenizer, "Result", vocab_size)
     scores, samples = {}, []
     for bank in terminal_modes:
         if bank not in arms:
@@ -164,10 +167,10 @@ def _operational_habit_head_dla(meta, tokenizer, model, fit_worlds, fit_rows, ds
         stop = tape.cursor("router") + 1
         ids = list(tape.ids[:stop])
         text = tokenizer.decode(ids, skip_special_tokens=False, clean_up_tokenization_spaces=False)
-        candidate = " READ" if bank == "ModePayload:Result" else " ABSTAIN"
+        candidate = "Read" if bank == "ModePayload:Result" else "Abstain"
         report = analyzer.compute_full_head_and_source_attribution(
             text, token_pos=stop - 1, input_ids_override=ids,
-            cand_a_id=analyzer._resolve_single_token_id(candidate), cand_b_id=result_id,
+            cand_a_id=require_mode_token_id(tokenizer, candidate, vocab_size), cand_b_id=result_id,
             target_neuron_layer=dst_layer, target_neuron_col=0,
         )
         if not report["gqa_heads"]:
@@ -177,9 +180,9 @@ def _operational_habit_head_dla(meta, tokenizer, model, fit_worlds, fit_rows, ds
             value = float(head.head_dla)
             if not _pkg.np.isfinite(value):
                 raise ValueError(f"{tape.fixture}: non-finite DLA for head {key}")
-            scores[key] = scores.get(key, 0.0) + (value if candidate == " READ" else 0.45 * max(0.0, value))
+            scores[key] = scores.get(key, 0.0) + (value if candidate == "Read" else 0.45 * max(0.0, value))
         samples.append({"fixture": tape.fixture, "world_id": tape.world_id, "prior_bank": bank,
-                        "router_token_position": stop - 1, "candidate": candidate.strip()})
+                        "router_token_position": stop - 1, "candidate": MODE_WIRE[candidate]})
     return scores, {"source": "recorded_fit_tapes", "samples": samples, "missing_prior_banks": missing}
 
 

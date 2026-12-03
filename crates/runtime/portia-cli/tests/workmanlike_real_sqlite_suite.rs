@@ -37,30 +37,30 @@ def turn(mode_tid, mode_str, plan_tid, plan, pay_tid, payload, close_tag):
 
 SCRIPTS = {
     "RUN_BIG_SCAN": [
-        turn(5140, "PROBE", 1001, "Probe big_events.", 2001, "DESCRIBE big_events;", "</sql>"),
-        turn(18104, "READ", 1002, "Scan all 2500 rows.", 2002, "SELECT event_id, note_utf8, uuid_blob, raw_blob FROM big_events ORDER BY event_id", "</sql>"),
-        turn(27604, "RESULT", 1003, "Report truncated scan.", 2003, '{"rows": [], "summary": "Observed 2500 events cleanly."}', "</result>"),
+        turn(74636, "Probe", 1001, "Probe big_events.", 2001, "DESCRIBE big_events;", "</sql>"),
+        turn(4310, "Read", 1002, "Scan all 2500 rows.", 2002, "SELECT event_id, note_utf8, uuid_blob, raw_blob FROM big_events ORDER BY event_id", "</sql>"),
+        turn(5536, "Result", 1003, "Report truncated scan.", 2003, '{"rows": [], "summary": "Observed 2500 events cleanly."}', "</result>"),
     ],
     "RUN_GNARLY_SCHEMA": [
-        turn(5140, "PROBE", 1101, "Probe reserved order table.", 2101, 'DESCRIBE "order";', "</sql>"),
-        turn(5140, "PROBE", 1109, "Attempt forbidden FK disable pragma.", 2109, "PRAGMA foreign_keys = OFF", "</sql>"),
-        turn(5140, "PROBE", 1102, "Probe untyped loose table.", 2102, "DESCRIBE loose;", "</sql>"),
-        turn(5140, "PROBE", 1103, "Probe SQLite view.", 2103, "DESCRIBE v_order_digest;", "</sql>"),
-        turn(18104, "READ", 1104, "Read view cols.", 2104, 'SELECT "index", "user-id", "first name", key FROM v_order_digest', "</sql>"),
-        turn(18104, "READ", 1105, "Read 0-row untyped result.", 2105, "SELECT x, y FROM loose WHERE x = 'nonexistent'", "</sql>"),
-        turn(37272, "WRITE", 1106, "Update reserved order table.", 2106, 'UPDATE "order" SET "transaction" = \'settled\' WHERE "user-id" = \'usr-7\'', "</sql>"),
-        turn(18104, "READ", 1108, "Verify the settled order.", 2108, 'SELECT "transaction" FROM "order" WHERE "index" = 7', "</sql>"),
-        turn(27604, "RESULT", 1107, "Report gnarly schema result.", 2107, '{"rows": [{"transaction": "settled"}], "summary": "Updated order usr-7."}', "</result>"),
+        turn(74636, "Probe", 1101, "Probe reserved order table.", 2101, 'DESCRIBE "order";', "</sql>"),
+        turn(74636, "Probe", 1109, "Attempt forbidden FK disable pragma.", 2109, "PRAGMA foreign_keys = OFF", "</sql>"),
+        turn(74636, "Probe", 1102, "Probe untyped loose table.", 2102, "DESCRIBE loose;", "</sql>"),
+        turn(74636, "Probe", 1103, "Probe SQLite view.", 2103, "DESCRIBE v_order_digest;", "</sql>"),
+        turn(4310, "Read", 1104, "Read view cols.", 2104, 'SELECT "index", "user-id", "first name", key FROM v_order_digest', "</sql>"),
+        turn(4310, "Read", 1105, "Read 0-row untyped result.", 2105, "SELECT x, y FROM loose WHERE x = 'nonexistent'", "</sql>"),
+        turn(9357, "Write", 1106, "Update reserved order table.", 2106, 'UPDATE "order" SET "transaction" = \'settled\' WHERE "user-id" = \'usr-7\'', "</sql>"),
+        turn(4310, "Read", 1108, "Verify the settled order.", 2108, 'SELECT "transaction" FROM "order" WHERE "index" = 7', "</sql>"),
+        turn(5536, "Result", 1107, "Report gnarly schema result.", 2107, '{"rows": [{"transaction": "settled"}], "summary": "Updated order usr-7."}', "</result>"),
     ],
     "RUN_EMPTY_DB": [
-        turn(5140, "PROBE", 1201, "Discover empty catalog.", 2201, "SHOW TABLES;", "</sql>"),
-        turn(27604, "RESULT", 1202, "Report 0 tables.", 2202, '{"rows": [], "summary": "Database has zero tables."}', "</result>"),
+        turn(74636, "Probe", 1201, "Discover empty catalog.", 2201, "SHOW TABLES;", "</sql>"),
+        turn(5536, "Result", 1202, "Report 0 tables.", 2202, '{"rows": [], "summary": "Database has zero tables."}', "</result>"),
     ],
     "RUN_WAL_LOCK": [
-        turn(5140, "PROBE", 1301, "Probe wal_ledger.", 2301, "DESCRIBE wal_ledger;", "</sql>"),
-        turn(37272, "WRITE", 1302, "Insert after concurrent WAL lock.", 2302, "INSERT INTO wal_ledger VALUES (2, 'session-write')", "</sql>"),
-        turn(18104, "READ", 1304, "Verify the inserted tag.", 2304, "SELECT tag FROM wal_ledger WHERE id = 2", "</sql>"),
-        turn(27604, "RESULT", 1303, "Report WAL write.", 2303, '{"rows": [{"tag": "session-write"}], "summary": "Committed row 2."}', "</result>"),
+        turn(74636, "Probe", 1301, "Probe wal_ledger.", 2301, "DESCRIBE wal_ledger;", "</sql>"),
+        turn(9357, "Write", 1302, "Insert after concurrent WAL lock.", 2302, "INSERT INTO wal_ledger VALUES (2, 'session-write')", "</sql>"),
+        turn(4310, "Read", 1304, "Verify the inserted tag.", 2304, "SELECT tag FROM wal_ledger WHERE id = 2", "</sql>"),
+        turn(5536, "Result", 1303, "Report WAL write.", 2303, '{"rows": [{"tag": "session-write"}], "summary": "Committed row 2."}', "</result>"),
     ],
 }
 

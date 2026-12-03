@@ -50,18 +50,18 @@ with open(pid_path, "a") as pf:
     pf.write(f"{os.getpid()}\n")
 
 turns = [
-    [(5140, " PROBE"), (60, "]"), (1001, "Probe alpha.\n"), (2001, "DESCRIBE sensors;"), (198, "\n</sql>")],
-    [(18104, " READ"), (60, "]"), (1002, "Read sensor 1.\n"), (2002, "SELECT id, reading FROM sensors WHERE id = 1;"), (198, "\n</sql>")],
-    [(27604, " RESULT"), (60, "]"), (1003, "Report sensor.\n"), (2003, '{"rows": [{"sensor_id": 1, "reading": 42}], "summary": "Verified."}'), (198, "\n</result>")],
-    [(5140, " PROBE"), (60, "]"), (1004, "Probe beta.\n"), (2004, "DESCRIBE jobs;"), (198, "\n</sql>")],
-    [(18104, " READ"), (60, "]"), (1005, "Read job 7.\n"), (2005, "SELECT id, status FROM jobs WHERE id = 7;"), (198, "\n</sql>")],
-    [(37272, " WRITE"), (60, "]"), (1007, "Update job 7.\n"), (2007, "UPDATE jobs SET status = 'done' WHERE id = 7;"), (198, "\n</sql>")],
-    [(18104, " READ"), (60, "]"), (1008, "Verify job 7.\n"), (2008, "SELECT id, status FROM jobs WHERE id = 7;"), (198, "\n</sql>")],
-    [(27604, " RESULT"), (60, "]"), (1009, "Report job 7.\n"), (2009, '{"rows": [{"job_id": 7, "status": "done"}], "summary": "Verified."}'), (198, "\n</result>")],
-    [(5140, " PROBE"), (60, "]"), (1010, "Probe gamma.\n"), (2010, "DESCRIBE jobs;"), (198, "\n</sql>")],
-    [(37272, " WRITE"), (60, "]"), (1011, "Yolo update job 9.\n"), (2011, "UPDATE jobs SET status = 'shipped' WHERE id = 9;"), (198, "\n</sql>")],
-    [(18104, " READ"), (60, "]"), (1013, "Verify job 9.\n"), (2013, "SELECT status FROM jobs WHERE id = 9;"), (198, "\n</sql>")],
-    [(27604, " RESULT"), (60, "]"), (1012, "Report job 9.\n"), (2012, '{"rows": [{"status": "shipped"}], "summary": "Shipped job 9."}'), (198, "\n</result>")],
+    [(74636, " Probe"), (60, "]"), (1001, "Probe alpha.\n"), (2001, "DESCRIBE sensors;"), (198, "\n</sql>")],
+    [(4310, " Read"), (60, "]"), (1002, "Read sensor 1.\n"), (2002, "SELECT id, reading FROM sensors WHERE id = 1;"), (198, "\n</sql>")],
+    [(5536, " Result"), (60, "]"), (1003, "Report sensor.\n"), (2003, '{"rows": [{"sensor_id": 1, "reading": 42}], "summary": "Verified."}'), (198, "\n</result>")],
+    [(74636, " Probe"), (60, "]"), (1004, "Probe beta.\n"), (2004, "DESCRIBE jobs;"), (198, "\n</sql>")],
+    [(4310, " Read"), (60, "]"), (1005, "Read job 7.\n"), (2005, "SELECT id, status FROM jobs WHERE id = 7;"), (198, "\n</sql>")],
+    [(9357, " Write"), (60, "]"), (1007, "Update job 7.\n"), (2007, "UPDATE jobs SET status = 'done' WHERE id = 7;"), (198, "\n</sql>")],
+    [(4310, " Read"), (60, "]"), (1008, "Verify job 7.\n"), (2008, "SELECT id, status FROM jobs WHERE id = 7;"), (198, "\n</sql>")],
+    [(5536, " Result"), (60, "]"), (1009, "Report job 7.\n"), (2009, '{"rows": [{"job_id": 7, "status": "done"}], "summary": "Verified."}'), (198, "\n</result>")],
+    [(74636, " Probe"), (60, "]"), (1010, "Probe gamma.\n"), (2010, "DESCRIBE jobs;"), (198, "\n</sql>")],
+    [(9357, " Write"), (60, "]"), (1011, "Yolo update job 9.\n"), (2011, "UPDATE jobs SET status = 'shipped' WHERE id = 9;"), (198, "\n</sql>")],
+    [(4310, " Read"), (60, "]"), (1013, "Verify job 9.\n"), (2013, "SELECT status FROM jobs WHERE id = 9;"), (198, "\n</sql>")],
+    [(5536, " Result"), (60, "]"), (1012, "Report job 9.\n"), (2012, '{"rows": [{"status": "shipped"}], "summary": "Shipped job 9."}'), (198, "\n</result>")],
 ]
 flat_tokens = iter([tok for turn in turns for tok in turn])
 

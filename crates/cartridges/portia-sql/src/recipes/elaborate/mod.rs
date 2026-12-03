@@ -524,7 +524,7 @@ pub(super) fn build_sql_scale_circuit(
                     close_org,
                     format!(
                         "plan_{}_close_0_{}",
-                        mode.as_str().to_lowercase(),
+                        mode.typed_name().to_ascii_lowercase(),
                         plan.sentence_period_diode.promote_token_id
                     ),
                 )
@@ -550,7 +550,7 @@ pub(super) fn build_sql_scale_circuit(
                 layer: stance.map_or(dst_l, |s| s.brake_layer), passed_twin,
                 wrong_minus_right: Vec::new(), max_channels: 8, epsilon_bg: 0.02,
             };
-            pay_leaves.push(mk_leaf(organ, format!("payload_{}_repeat_headwind", mode.as_str().to_lowercase())));
+            pay_leaves.push(mk_leaf(organ, format!("payload_{}_repeat_headwind", mode.typed_name().to_ascii_lowercase())));
         }
         for ledge in shared_induction_ledges {
             if ledge.bank == target_pay_bank {
@@ -599,7 +599,7 @@ pub(super) fn build_sql_scale_circuit(
                 org,
                 format!(
                     "payload_{}_close_0_{}",
-                    mode.as_str().to_lowercase(),
+                    mode.typed_name().to_ascii_lowercase(),
                     payload_diodes.close_token_id
                 ),
             ));

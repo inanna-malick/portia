@@ -9,16 +9,7 @@ from typing import Any, Dict, List, NamedTuple, Optional
 import torch
 
 from mech_interp import CartridgeBankMounter
-
-
-MODE_TOKEN_IDS_QWEN35: Dict[str, int] = {
-    "Probe": 5140,     # ' PRO'
-    "Read": 18104,     # ' READ'
-    "Ask": 5574,       # ' AS'
-    "Write": 37272,    # ' WRITE'
-    "Result": 27604,   # ' RESULT'
-    "Abstain": 13732,  # ' AB'
-}
+from portia_schemas.sql_modes import resolve_mode_token_ids
 
 
 class RecordedForward(NamedTuple):
@@ -216,7 +207,7 @@ def compute_layer_by_token_patchscope_grid(
     mlp_dla = [float(_pkg.torch.dot(d_m, u_dla).item()) for d_m in mlp_deltas]
 
     mode_logits = {
-        m: float(out_logits[tid].item()) for m, tid in _pkg.MODE_TOKEN_IDS_QWEN35.items()
+        m: float(out_logits[tid].item()) for m, tid in resolve_mode_token_ids(tokenizer, out_logits.shape[-1], require_all=True).items()
     }
     return {
         "tok_labels": tok_labels,

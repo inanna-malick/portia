@@ -32,7 +32,6 @@ from worker_common.deflation import compute_sibling_pair_midpoint_gram
 from .capture import (
     EPISODE_START_RULES,
     OracleFitPolicy,
-    MODE_FIRST_BPE_NAME,
     _compute_tensors_content_sha256,
     _is_valid_sha256_hex,
     _try_peek_sql_circuit_plan,

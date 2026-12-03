@@ -16,12 +16,16 @@ Rust tracks the session's discovered tables, described columns, read observation
 
 The relay pairs the weight bank and grammar in a `SpanCartridge` at the same tokenizer boundary. Only one writer owns a token. Rust writes the fixed frame, the model selects a legal mode and writes a short plan, then a mode-specific grammar constrains the payload until the closing tag. The Python worker runs the model and applies the `llguidance` mask. [Relay](../crates/foundation/portia-core/src/relay) · [Worker](../scripts/qwen_worker)
 
-| Mode | Payload | Effect |
-| --- | --- | --- |
-| `PROBE`, `READ` | `<sql>` | Discover relations and columns, then execute a read. The returned observations become available on later turns. |
-| `WRITE` | `<sql>` | Propose a change. By default the operator may approve, veto or request a revision before execution. |
-| `ASK`, `ABSTAIN` | `<to_user>` | Ask for missing information or explain why the agent must stop. |
-| `RESULT` | `<result>` | Emit a JSON object with a `rows` array and a `summary` string. Row values are JSON scalars or null. |
+In a header such as `[MODE: Ask]`, the space and label form one token. The closing `]` is a second token (ID 60) for every label on both tokenizers. The compiler resolves these rows from the installed checkpoint.
+
+| Wire label | Qwen3.5 ID | Qwen3 ID | Payload | Effect |
+| --- | ---: | ---: | --- | --- |
+| `Probe` | 74636 | 77278 | `<sql>` | Discover relations or inspect columns. |
+| `Read` | 4310 | 4457 | `<sql>` | Read data and make the observation available on later turns. |
+| `Ask` | 19814 | 20437 | `<to_user>` | Request missing information. |
+| `Write` | 9357 | 9645 | `<sql>` | Propose a change for the operator to approve, veto or revise. |
+| `Result` | 5536 | 5714 | `<result>` | Return a JSON object with a `rows` array and a `summary` string. |
+| `Hold` | 22041 | 22749 | `<to_user>` | Explain why the agent must stop. Scenario-bank JSON records this mode as `"Abstain"`. |
 
 For example, a completed count query could end like this.
 

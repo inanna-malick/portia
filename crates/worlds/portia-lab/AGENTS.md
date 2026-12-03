@@ -37,6 +37,8 @@ Live SQL keeps each usable parent prefix in an immutable named slot on the share
 
 ## Calibration capture and DAgger rollout import
 
+The router records the exact TitleCase mode literal, its acknowledged tokens, and the pre-label prefix digest. `Hold` is the wire spelling of typed `Mode::Abstain`. Scenario fields and bank keys such as `ModePayload:Abstain` keep the typed name, independent of the model wire.
+
 A fresh calibration bank uses 24 independent `WorldPartition::CalibrationTrain` worlds by default. `--build-calibration-bank --calibration-worlds N` selects an even count from 4 through 26. The same count applies to fresh reference captures. Each fold carries `INSERT`, `UPDATE`, and `DELETE` reference actions and matched permission and foreign-key interventions. All projection trees from a seed stay in its fold. The CLI regression `calibration_worlds_counts_independent_roots_only_for_generated_banks_and_captures` checks the count and loaded-bank boundaries.
 
 `oracle_capture/procedural/semantic.rs` registers paired observations for each scoped clipboard sensor. It retains the source tapes and excludes pairs that reuse an identical token, bank and intervention prefix across fit and guard for the same sensor. This can occur on the opening SQL socket before the world is visible.

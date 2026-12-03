@@ -1,4 +1,4 @@
-//! Out-of-context `[MODE: WRITE]` confirmation state inspection and coroutine step effects
+//! Out-of-context `[MODE: Write]` confirmation state inspection and coroutine step effects
 //! for [`super::TwoPaneTuiState`].
 
 use super::{InteractionItem, TwoPaneTuiState};

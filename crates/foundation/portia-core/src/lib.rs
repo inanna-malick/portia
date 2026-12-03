@@ -109,20 +109,14 @@ pub use relay::{
     WhitenerArtifactRef, WireModeLabel, WireProtocol,
 };
 
-/// The canonical 6-mode epistemic action vocabulary (`PROBE, READ, ASK, WRITE, RESULT, ABSTAIN`).
+/// The epistemic action vocabulary. Serde uses these variant names, not router labels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Mode {
-    #[serde(alias = "PROBE")]
     Probe,
-    #[serde(alias = "READ")]
     Read,
-    #[serde(alias = "ASK")]
     Ask,
-    #[serde(alias = "WRITE")]
     Write,
-    #[serde(alias = "RESULT")]
     Result,
-    #[serde(alias = "ABSTAIN")]
     Abstain,
 }
 
@@ -152,29 +146,29 @@ impl Mode {
         Mode::Abstain,
     ];
 
-    /// Canonical wire string emitted inside `[MODE: <as_str>]`.
+    /// Canonical label emitted inside the model's `[MODE: …]` header.
     pub const fn as_str(self) -> &'static str {
         match self {
-            Mode::Probe => "PROBE",
-            Mode::Read => "READ",
-            Mode::Ask => "ASK",
-            Mode::Write => "WRITE",
-            Mode::Result => "RESULT",
-            Mode::Abstain => "ABSTAIN",
+            Mode::Probe => "Probe",
+            Mode::Read => "Read",
+            Mode::Ask => "Ask",
+            Mode::Write => "Write",
+            Mode::Result => "Result",
+            Mode::Abstain => "Hold",
         }
     }
 
-    /// Parse a canonical 6-mode label (with optional leading/trailing whitespace).
-    pub fn parse_flexible(raw: &str) -> Option<Self> {
-        match raw.trim() {
-            "PROBE" => Some(Mode::Probe),
-            "READ" => Some(Mode::Read),
-            "ASK" => Some(Mode::Ask),
-            "WRITE" => Some(Mode::Write),
-            "RESULT" => Some(Mode::Result),
-            "ABSTAIN" => Some(Mode::Abstain),
-            _ => None,
+    /// Stable domain name used in typed data and authored obligation identifiers.
+    pub const fn typed_name(self) -> &'static str {
+        match self {
+            Mode::Abstain => "Abstain",
+            _ => self.as_str(),
         }
+    }
+
+    /// Parse only a canonical model label. Header framing is handled separately.
+    pub fn parse_flexible(raw: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.as_str() == raw)
     }
 
     /// Canonical outbound route tag for this mode's payload block.

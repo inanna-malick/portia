@@ -275,11 +275,14 @@ class PackageBoundaryTests(unittest.TestCase):
                 cmd.assert_called_once()
                 self.assertEqual(cmd.call_args.args[0].captures, 'input')
 
-    def test_attribution_reads_rebound_workbench_token_map(self):
+    def test_attribution_requires_the_loaded_checkpoint_mode_piece(self):
         import torch
         import portia_mech_interp_workbench as wb
 
-        with patch.object(wb, '_get_layers', return_value=[]), patch.object(wb, 'MODE_TOKEN_IDS_QWEN35', {}):
-            with self.assertRaises(KeyError) as missing:
-                wb.run_atp_and_deltanet_xray(torch.nn.Linear(1, 1), None, '', '', Path('.'))
-            self.assertEqual(missing.exception.args, ('Write',))
+        tokenizer = object()
+        with (patch.object(wb, '_get_layers', return_value=[]),
+              patch.object(wb, '_get_unembedding_and_final_norm', return_value=(torch.zeros(8, 1), None)),
+              patch.object(wb, 'require_mode_token_id', side_effect=ValueError('missing piece')) as resolve):
+            with self.assertRaisesRegex(ValueError, 'missing piece'):
+                wb.run_atp_and_deltanet_xray(torch.nn.Linear(1, 1), tokenizer, '', '', Path('.'))
+            resolve.assert_called_once_with(tokenizer, 'Write', 8)

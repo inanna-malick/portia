@@ -54,7 +54,7 @@ impl LiveSqlSessionDriver {
             return self.fail_obs(
                 event_id,
                 Mode::Ask,
-                "WriteConfirmationVetoed: operator vetoed [MODE: WRITE]; Mode::Ask is sealed"
+                "WriteConfirmationVetoed: operator vetoed [MODE: Write]; Mode::Ask is sealed"
                     .to_string(),
                 None,
             );

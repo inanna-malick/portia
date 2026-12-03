@@ -123,15 +123,14 @@ fn openai_synth_user_drives_5_turn_rust_ast_episode_with_real_rustc_verification
 log_path = sys.argv[1]
 turns = [
     [
-        (5140, " PRO", [5140]),
-        (11261, "BE", [11261]),
+        (74636, " Probe", [74636]),
         (60, "]", [60]),
         (1001, "Inspect Rust AST outline first.\n", [1001, 198]),
         (2001, "inspect rust ast outline", [2001]),
         (198, "\n</sql>", [198, 522]),
     ],
     [
-        (21541, " ASK", [21541]),
+        (19814, " Ask", [19814]),
         (60, "]", [60]),
         (1002, "Clarify underflow invariant and request ipnet crate.\n", [1002, 198]),
         (
@@ -142,14 +141,14 @@ turns = [
         (198, "\n</to_user>", [198, 523]),
     ],
     [
-        (18104, " READ", [18104]),
+        (4310, " Read", [4310]),
         (60, "]", [60]),
         (1003, "Read bgp_noc_step_01 hole signature.\n", [1003, 198]),
         (2003, "fn bgp_noc_step_01", [2003]),
         (198, "\n</sql>", [198, 522]),
     ],
     [
-        (37272, " WRITE", [37272]),
+        (9357, " Write", [9357]),
         (60, "]", [60]),
         (1004, "Splice bgp_noc_step_01 using approved domain helper.\n", [1004, 198]),
         (
@@ -160,7 +159,7 @@ turns = [
         (198, "\n</sql>", [198, 522]),
     ],
     [
-        (27604, " RESULT", [27604]),
+        (5536, " Result", [5536]),
         (60, "]", [60]),
         (1005, "Report rustc-verified completion.\n", [1005, 198]),
         (

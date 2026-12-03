@@ -8,25 +8,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 
-
-def _resolve_probe_token_id(
-    tokenizer: Any, literal: str, default_qwen_id: int, vocab_size: int
-) -> int:
-    """Resolve `literal` to `default_qwen_id` on Qwen3.5 or fallback cleanly on small test vocabs."""
-    if 0 <= default_qwen_id < vocab_size:
-        try:
-            if tokenizer.decode([default_qwen_id]) == literal:
-                return int(default_qwen_id)
-        except Exception:
-            pass
-    try:
-        ids = tokenizer.encode(literal, add_special_tokens=False)
-        if ids:
-            distinct = next((int(t) for t in reversed(ids) if int(t) not in {32, 34}), int(ids[-1]))
-            return min(max(0, distinct), vocab_size - 1)
-    except Exception:
-        pass
-    return min(max(0, int(default_qwen_id)), vocab_size - 1)
+from portia_schemas.sql_modes import resolve_mode_token_ids
 
 
 @torch.no_grad()
@@ -38,6 +20,7 @@ def compute_ribbon_crossfire_and_tail_margins(
     target_trajs: set[int],
     *,
     model: Optional[torch.nn.Module] = None,
+    tokenizer: Any = None,
 ) -> Dict[str, Any]:
     """
     Pure-tensor Gate-1 cross-fire & tail-margin diagnostic (`0` forward passes):
@@ -209,8 +192,10 @@ def compute_ribbon_crossfire_and_tail_margins(
         w_u_m, fn_m = _pkg._get_unembedding_and_final_norm(model)
         w_eff_m = (w_u_m.cpu() * fn_m.cpu().unsqueeze(0)).float()
         v_sz = int(w_eff_m.shape[0])
-        for m_name, tid in _pkg.MODE_TOKEN_IDS_QWEN35.items():
-            mode_vecs[m_name] = w_eff_m[min(tid, v_sz - 1)]
+        if tokenizer is None:
+            raise ValueError("loaded checkpoint requires its tokenizer for mode readouts")
+        for m_name, tid in resolve_mode_token_ids(tokenizer, v_sz, require_all=True).items():
+            mode_vecs[m_name] = w_eff_m[tid]
     else:
         for rid in rule_ids:
             m_name = rule_modes[rid]

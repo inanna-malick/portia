@@ -9,6 +9,7 @@ import re
 
 import torch
 
+from portia_schemas.sql_modes import MODE_FROM_WIRE, MODE_LABEL_PATTERN, MODE_WIRE
 from ..model_hooks import CartridgeBankMounter
 from worker_common import _GPT2_UNICODE_TO_BYTE
 from worker_common.banks import resolve_declared_bank
@@ -27,10 +28,10 @@ class BranchWireSpan(NamedTuple):
 _TURN_BLOCK_RE = re.compile(
     r"<\|im_start\|>user\n(?P<user_body>.*?)<\|im_end\|>\n"
     r"|<\|im_start\|>assistant\n<think>\n(?P<pt_think>(?:(?!</think>|<\|im_(?:start|end)\|>).)*)</think>"
-    r"(?P<pt_header>(?P<pt_opener>\n{1,2}\[MODE:)(?:(?P<pt_cursor>\Z)|\s*(?P<pt_mode>[A-Z]+)\]))"
+    rf"(?P<pt_header>(?P<pt_opener>\n{{1,2}}\[MODE:)(?:(?P<pt_cursor>\Z)| (?P<pt_mode>{MODE_LABEL_PATTERN})\]))"
     r"(?:(?P<pt_payload>\n<(?P<pt_tag>sql|result|to_user)>\n(?:(?!<\|im_end\|>).)*?\n)"
     r"(?P<pt_close></(?P=pt_tag)><\|im_end\|>\n))?"
-    r"|<\|im_start\|>assistant\n<think>\n\[MODE:\s*(?P<mode>[A-Z]+)\]"
+    rf"|<\|im_start\|>assistant\n<think>\n\[MODE: (?P<mode>{MODE_LABEL_PATTERN})\]"
     r"(?P<plan>\nPlan:[^\n]*\n)?"
     r"(?P<payload></think>\n<(?P<tag>sql|result|to_user)>\n.*?\n)?"
     r"(?P<close></(?:sql|result|to_user)><\|im_end\|>\n)?",
@@ -65,8 +66,7 @@ def _segment_wire_text_into_spans(
                 spans.append(_pkg.BranchWireSpan(cursor_bank, cursor_bank, m.group("pt_opener"), "cursor"))
                 pos = m.end()
                 continue
-            raw_pt = m.group("pt_mode").capitalize()
-            canon_pt = _pkg.MODE_CANONICAL.get(raw_pt.lower(), raw_pt)
+            canon_pt = MODE_FROM_WIRE[m.group("pt_mode")]
             orient_pt = m.group("pt_header")
             spans.append(_pkg.BranchWireSpan("OrientTrunk", "OrientTrunk", orient_pt, "orient"))
             if m.group("pt_payload"):
@@ -75,8 +75,7 @@ def _segment_wire_text_into_spans(
             if m.group("pt_close"):
                 spans.append(_pkg.BranchWireSpan("Base", "Base", m.group("pt_close"), "close"))
         else:
-            raw_m = (m.group("mode") or "").capitalize()
-            canon = _pkg.MODE_CANONICAL.get(raw_m.lower(), raw_m)
+            canon = MODE_FROM_WIRE[m.group("mode")]
             orient_txt = f"{_pkg.TURN_OPEN_PREFILL} {m.group('mode')}]"
             spans.append(_pkg.BranchWireSpan("OrientTrunk", "OrientTrunk", orient_txt, "orient"))
             if m.group("plan"):
@@ -96,8 +95,10 @@ def _segment_wire_text_into_spans(
                 nl_plan = tail.find("\nPlan:")
                 if 0 < nl_plan < head_len:
                     m_hdr = tail[:nl_plan]
-                    m_match = _pkg.re.match(r"<\|im_start\|>assistant\n<think>\n\[MODE:\s*([A-Z]+)\]", m_hdr)
-                    c_m = _pkg.MODE_CANONICAL.get(m_match.group(1).lower(), m_match.group(1).capitalize()) if m_match else "Read"
+                    m_match = _pkg.re.match(rf"<\|im_start\|>assistant\n<think>\n\[MODE: ({MODE_LABEL_PATTERN})\]", m_hdr)
+                    if m_match is None:
+                        raise ValueError("invalid SQL mode label before the plan cursor")
+                    c_m = MODE_FROM_WIRE[m_match.group(1)]
                     spans.append(_pkg.BranchWireSpan("OrientTrunk", "OrientTrunk", m_hdr, "orient"))
                     spans.append(_pkg.BranchWireSpan(f"ModePlan:{c_m}", f"ModePlan:{c_m}", tail[nl_plan : head_len + 1], "plan"))
                     spans.append(_pkg.BranchWireSpan(cursor_bank, cursor_bank, tail[head_len + 1 :], "cursor"))
@@ -110,10 +111,10 @@ def _segment_wire_text_into_spans(
             spans.append(_pkg.BranchWireSpan("ThinkingStance", "ThinkingStance", tail[:think_end], "think"))
             after_think = tail[think_end:]
             if after_think:
-                m_pt = _pkg.re.match(r"(\n{1,2}\[MODE:\s*([A-Z]+)\])(\n<(?:sql|result|to_user)>\n.*)$", after_think, re.DOTALL)
+                m_pt = _pkg.re.match(rf"(\n{{1,2}}\[MODE: (?:{MODE_LABEL_PATTERN})\])(\n<(?:sql|result|to_user)>\n.*)$", after_think, re.DOTALL)
                 if m_pt and cursor_bank != "OrientTrunk":
                     spans.append(_pkg.BranchWireSpan("OrientTrunk", "OrientTrunk", m_pt.group(1), "orient"))
-                    spans.append(_pkg.BranchWireSpan(cursor_bank, cursor_bank, m_pt.group(3), "cursor"))
+                    spans.append(_pkg.BranchWireSpan(cursor_bank, cursor_bank, m_pt.group(2), "cursor"))
                 else:
                     spans.append(_pkg.BranchWireSpan(cursor_bank, cursor_bank, after_think, "cursor"))
         else:
@@ -210,36 +211,6 @@ def _resolve_token_spans(
     return _pkg._slice_tail_token_spans(tok_spans, max_tokens)
 
 
-def resolve_mode_token_ids(tokenizer: Any, vocab_len: int) -> Dict[str, int]:
-    """Resolve `[MODE: <MODE>]` continuation token IDs dynamically across `Qwen3`, `Qwen3.5`, and mock vocabs."""
-    resolved: Dict[str, int] = {}
-    canonical_modes = ("Probe", "Read", "Ask", "Write", "Result", "Abstain")
-    for mode_name in canonical_modes:
-        tid_cand: Optional[int] = None
-        upper_m = mode_name.upper()
-        for probe in (f" {upper_m}]", f" {upper_m}", f" {mode_name}", mode_name):
-            enc = tokenizer.encode(probe, add_special_tokens=False)
-            if enc and 0 <= int(enc[0]) < vocab_len:
-                dec = tokenizer.decode([int(enc[0])]).strip()
-                if len(dec) >= 2 and (
-                    upper_m.startswith(dec.upper()) or dec.lower().startswith(mode_name[:3].lower())
-                ):
-                    tid_cand = int(enc[0])
-                    break
-        default_tid = _pkg.MODE_TOKEN_IDS_QWEN35.get(mode_name)
-        if tid_cand is None and default_tid is not None and 0 <= default_tid < vocab_len and vocab_len <= 1024:
-            tid_cand = int(default_tid)
-        if tid_cand is None:
-            enc_fallback = tokenizer.encode(f" {upper_m}", add_special_tokens=False) or tokenizer.encode(
-                mode_name, add_special_tokens=False
-            )
-            if enc_fallback and 0 <= int(enc_fallback[0]) < vocab_len:
-                tid_cand = int(enc_fallback[0])
-        if tid_cand is not None:
-            resolved[mode_name] = tid_cand
-    return resolved
-
-
 def resolve_target_token_id(
     tokenizer: Any,
     target: str | int,
@@ -263,11 +234,12 @@ def resolve_target_token_id(
         raise ValueError(f"Explicit token ID {tid_explicit} out of range for vocab_len={vocab_len}")
 
     if cursor_is_mode_fork:
-        canon_m = _pkg.MODE_CANONICAL.get(stripped.lower())
-        if canon_m is not None:
+        canon_m = MODE_FROM_WIRE.get(stripped, stripped)
+        if canon_m in MODE_WIRE:
             modes_map = _pkg.resolve_mode_token_ids(tokenizer, vocab_len)
-            if canon_m in modes_map:
-                return int(modes_map[canon_m])
+            if canon_m not in modes_map:
+                raise ValueError(f"{canon_m}: tokenizer does not expose its exact single-token mode label")
+            return modes_map[canon_m]
 
     vocab = tokenizer.get_vocab() if hasattr(tokenizer, "get_vocab") else {}
     if isinstance(vocab, dict):
@@ -284,9 +256,6 @@ def resolve_target_token_id(
         if enc and 0 <= int(enc[0]) < vocab_len:
             return int(enc[0])
 
-    modes_fallback = _pkg.resolve_mode_token_ids(tokenizer, vocab_len)
-    if stripped.capitalize() in modes_fallback:
-        return int(modes_fallback[stripped.capitalize()])
     raise ValueError(f"Cannot resolve target token {target!r} within vocab_len={vocab_len}")
 
 

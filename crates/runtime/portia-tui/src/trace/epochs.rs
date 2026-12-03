@@ -145,7 +145,7 @@ pub fn summarize_loaded_cartridge_rack(state: &TwoPaneTuiState) -> Vec<LoadedCar
                     scale.hidden_dim
                 )
             },
-            mechanism: "Mounted at '[MODE:' -> routes PROBE/READ/ASK/WRITE/RESULT/ABSTAIN"
+            mechanism: "Mounted at '[MODE:' -> routes Probe/Read/Ask/Write/Result/Hold"
                 .to_string(),
             is_currently_mounted: last == Some(CartridgeBank::OrientTrunk),
             mount_count: o_m,

@@ -50,7 +50,7 @@ def observation(body):
 
 def checkpoint(sql):
     return [
-        (HARNESS, TURN_OPEN + " PROBE]"),
+        (HARNESS, TURN_OPEN + " Probe]"),
         (PAYLOAD, "\nPlan: Inspect the public catalog.\n"),
         (PAYLOAD, "</think>\n<sql>\n" + sql + "\n"),
         (HARNESS, "</sql><|im_end|>\n"),
@@ -59,7 +59,7 @@ def checkpoint(sql):
 
 def sampled_probe(sql):
     return [
-        (HARNESS, TURN_OPEN), (ROUTER, " PROBE]"),
+        (HARNESS, TURN_OPEN), (ROUTER, " Probe]"),
         (HARNESS, "\nPlan:"), (PAYLOAD, "Inspect.\n"),
         (HARNESS, "</think>\n<sql>\n"), (PAYLOAD, sql + "\n</sql>"),
         (HARNESS, "<|im_end|>\n"),
@@ -169,7 +169,7 @@ class PublicProjection(unittest.TestCase):
             "model role for observation": [*probe, (PAYLOAD, obs[1])],
             "wrong pen for SQL": [*probe[:2], (HARNESS, probe[2][1]), probe[3], obs],
             "wrong order": [probe[0], probe[2], probe[1], probe[3], obs],
-            "read impersonating probe": [(HARNESS, TURN_OPEN + " READ]"), *probe[1:], obs],
+            "read impersonating probe": [(HARNESS, TURN_OPEN + " Read]"), *probe[1:], obs],
             "different described table": [*checkpoint('DESCRIBE "people";'), obs],
             "mismatched DDL": [*probe, (HARNESS, observation(self.schema.replace("CREATE TABLE orders", "CREATE TABLE people")))],
             "new user before response": [*probe, (HARNESS, user("New task")), obs],

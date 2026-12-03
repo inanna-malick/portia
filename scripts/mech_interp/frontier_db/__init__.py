@@ -16,6 +16,8 @@ from pathlib import Path
 import sqlite3
 from typing import Any, Dict, List, Optional, Tuple
 
+from portia_schemas.sql_modes import SQL_MODES
+
 from ..sql_organs.wire_templates import OBS_CLOSE, OBS_OPEN, psql_read_count, sql_read_lines
 from .receipts import (
     _confirmed_defect,
@@ -30,14 +32,7 @@ from .receipts import (
 from .schema import SCHEMA_SQL as SCHEMA_SQL
 from .schema import _initialize_schema, _query_connection
 
-MODE_CANONICAL: Dict[str, str] = {
-    "probe": "Probe",
-    "read": "Read",
-    "ask": "Ask",
-    "write": "Write",
-    "result": "Result",
-    "abstain": "Abstain",
-}
+MODE_CANONICAL = {mode.lower(): mode for mode in SQL_MODES}
 
 
 def _extract_turn_mode_and_payload(action: Dict[str, Any]) -> Tuple[str, str]:

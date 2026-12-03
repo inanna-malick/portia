@@ -9,7 +9,7 @@ use portia_core::{CartridgeBank, LayerIndex, Mode, MountPolicy};
 
 #[test]
 fn error_ordering_preserves_committed_write_on_prefill_failure_and_halts_ask_before_write() {
-    // 1. Out-of-context `[MODE: WRITE]` confirmation failure (e.g. stdin EOF) must halt immediately and NEVER commit SQL:
+    // 1. Out-of-context `[MODE: Write]` confirmation failure (e.g. stdin EOF) must halt immediately and NEVER commit SQL:
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, holder TEXT NOT NULL, credits INT NOT NULL);
              INSERT INTO wallets VALUES (101, 'Inanna', 500);",
@@ -58,13 +58,13 @@ fn error_ordering_preserves_committed_write_on_prefill_failure_and_halts_ask_bef
     let mock_py_code = r#"import json, sys
 turns = [
     [
-        (5140, " PROBE"),
+        (74636, " Probe"),
         (60, "]"),
         (1001, "Probe wallets schema.\n"),
         (2001, "DESCRIBE wallets;\n</sql>"),
     ],
     [
-        (37272, " WRITE"),
+        (9357, " Write"),
         (60, "]"),
         (1002, "Update wallet 101.\n"),
         (2002, "UPDATE wallets SET credits = 550 WHERE wallet_id = 101;\n</sql>"),

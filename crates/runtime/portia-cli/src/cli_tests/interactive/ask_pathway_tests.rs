@@ -80,8 +80,8 @@ fn chitchat_ask_and_universal_write_confirmation_render_cleanly_in_tui_and_repl(
         });
 
     let chitchat_frame = render_two_pane_tui_frame(&chitchat_tui, 160, 45, false);
-    assert!(chitchat_frame.contains("[OODA: ORIENT] Mode: ASK (route: <to_user>)"));
-    assert!(chitchat_frame.contains("╰─ [OODA: ASK -> to_user] Assistant:"));
+    assert!(chitchat_frame.contains("[OODA: ORIENT] Mode: Ask (route: <to_user>)"));
+    assert!(chitchat_frame.contains("╰─ [OODA: Ask -> to_user] Assistant:"));
     assert!(chitchat_frame.contains("Hi there! How can I help you today?"));
 
     let chitchat_ev = vec![make_test_session_event(
@@ -94,7 +94,7 @@ fn chitchat_ask_and_universal_write_confirmation_render_cleanly_in_tui_and_repl(
         0,
     )];
     let chitchat_repl = format_human_readable_session_events(&chitchat_ev);
-    assert!(chitchat_repl.contains("├─ [OODA: ORIENT] Mode: ASK · Chitchat (route: <to_user>)"));
+    assert!(chitchat_repl.contains("├─ [OODA: ORIENT] Mode: Ask · Chitchat (route: <to_user>)"));
     assert!(chitchat_repl.contains("╰─ [OODA: CHITCHAT -> to_user] Assistant:"));
     assert!(chitchat_repl.contains("     Hi there! How can I help you today?"));
 
@@ -114,8 +114,8 @@ fn chitchat_ask_and_universal_write_confirmation_render_cleanly_in_tui_and_repl(
             .to_string(),
     });
     let write_repl = format_human_readable_session_events(&[write_ev]);
-    assert!(write_repl.contains("├─ [OODA: ORIENT] Mode: WRITE · Confirmed (route: <sql>)"));
-    assert!(write_repl.contains("├─ [OODA: ACT -> sql] SQL WRITE:"));
+    assert!(write_repl.contains("├─ [OODA: ORIENT] Mode: Write · Confirmed (route: <sql>)"));
+    assert!(write_repl.contains("├─ [OODA: ACT -> sql] SQL Write:"));
     assert!(write_repl.contains("├─ [OODA: OBSERVE <- DB] Applied (1 row(s) updated)"));
 
     let ask_badge = tui::format_cartridge_bank_badge(CartridgeBank::ModePayload(Mode::Ask));

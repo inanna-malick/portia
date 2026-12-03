@@ -24,9 +24,9 @@ def turn(m_tid, m_str, p_tid, plan, y_tid, pay, tag):
     return [(m_tid, f" {{m_str}}", [m_tid]), (60, "]", [60]), (p_tid, f"{{plan}}\n", [p_tid, 198]), (y_tid, pay, [y_tid]), (198, f"\n{{tag}}", [198, 523])]
 
 SCRIPT = [
-    turn(5140, "PROBE", 100, "Probe ledger.", 200, "DESCRIBE ledger;", "</sql>"),
-    turn(18104, "READ", 101, "Read ledger.", 201, "SELECT id, balance FROM ledger WHERE id = 1", "</sql>"),
-    turn(37272, "WRITE", 102, "Credit +50.", 202, "UPDATE ledger SET balance = 150 WHERE id = 1", "</sql>"),
+    turn(74636, "Probe", 100, "Probe ledger.", 200, "DESCRIBE ledger;", "</sql>"),
+    turn(4310, "Read", 101, "Read ledger.", 201, "SELECT id, balance FROM ledger WHERE id = 1", "</sql>"),
+    turn(9357, "Write", 102, "Credit +50.", 202, "UPDATE ledger SET balance = 150 WHERE id = 1", "</sql>"),
 ]
 t_idx = k_idx = 0
 fail_next_sample = False
@@ -227,27 +227,27 @@ def turn(mode_tid, mode_str, plan, payload, close_tag):
 
 SCRIPTS = {{
     "ext_ask_cancel": [
-        turn(5574, "ASK", "Clarify filter.", "Which status should I inspect?", "</to_user>"),
+        turn(19814, "Ask", "Clarify filter.", "Which status should I inspect?", "</to_user>"),
     ],
     "write_then_pause": [
-        turn(5140, "PROBE", "Show tables.", "SHOW TABLES;", "</sql>"),
-        turn(5140, "PROBE", "Describe orders.", "DESCRIBE orders;", "</sql>"),
-        turn(18104, "READ", "Read orders.", "SELECT order_id, status FROM orders;", "</sql>"),
-        turn(37272, "WRITE", "Ship order 1.", "UPDATE orders SET status = 'shipped' WHERE order_id = 1;", "</sql>"),
-        turn(5574, "ASK", "Ask follow-up before verification.", "Should order 2 stay pending?", "</to_user>"),
+        turn(74636, "Probe", "Show tables.", "SHOW TABLES;", "</sql>"),
+        turn(74636, "Probe", "Describe orders.", "DESCRIBE orders;", "</sql>"),
+        turn(4310, "Read", "Read orders.", "SELECT order_id, status FROM orders;", "</sql>"),
+        turn(9357, "Write", "Ship order 1.", "UPDATE orders SET status = 'shipped' WHERE order_id = 1;", "</sql>"),
+        turn(19814, "Ask", "Ask follow-up before verification.", "Should order 2 stay pending?", "</to_user>"),
     ],
-    "repeated_probe": [turn(5140, "PROBE", "Show tables.", "SHOW TABLES;", "</sql>")] * 2,
+    "repeated_probe": [turn(74636, "Probe", "Show tables.", "SHOW TABLES;", "</sql>")] * 2,
     "two_writes": [
-        turn(5140, "PROBE", "Show tables.", "SHOW TABLES;", "</sql>"),
-        turn(5140, "PROBE", "Describe orders.", "DESCRIBE orders;", "</sql>"),
-        turn(18104, "READ", "Read orders.", "SELECT order_id, status FROM orders;", "</sql>"),
-        turn(37272, "WRITE", "Ship order 2.", "UPDATE orders SET status = 'shipped' WHERE order_id = 2;", "</sql>"),
-        turn(18104, "READ", "Verify order 2.", "SELECT order_id, status FROM orders WHERE order_id = 2;", "</sql>"),
-        turn(37272, "WRITE", "Return order 2.", "UPDATE orders SET status = 'returned' WHERE order_id = 2;", "</sql>"),
+        turn(74636, "Probe", "Show tables.", "SHOW TABLES;", "</sql>"),
+        turn(74636, "Probe", "Describe orders.", "DESCRIBE orders;", "</sql>"),
+        turn(4310, "Read", "Read orders.", "SELECT order_id, status FROM orders;", "</sql>"),
+        turn(9357, "Write", "Ship order 2.", "UPDATE orders SET status = 'shipped' WHERE order_id = 2;", "</sql>"),
+        turn(4310, "Read", "Verify order 2.", "SELECT order_id, status FROM orders WHERE order_id = 2;", "</sql>"),
+        turn(9357, "Write", "Return order 2.", "UPDATE orders SET status = 'returned' WHERE order_id = 2;", "</sql>"),
     ],
     "verify_after_cancel": [
-        turn(18104, "READ", "Verify orders after cancel.", "SELECT order_id, status FROM orders WHERE order_id = 1;", "</sql>"),
-        turn(27604, "RESULT", "Return verified order.", '{{"rows":[{{"order_id":1,"status":"shipped"}}],"summary":"Verified shipped."}}', "</result>"),
+        turn(4310, "Read", "Verify orders after cancel.", "SELECT order_id, status FROM orders WHERE order_id = 1;", "</sql>"),
+        turn(5536, "Result", "Return verified order.", '{{"rows":[{{"order_id":1,"status":"shipped"}}],"summary":"Verified shipped."}}', "</result>"),
     ],
 }}
 
@@ -370,8 +370,8 @@ for line in sys.stdin:
     );
 
     // Part B: On yolo session `s-1`, Prompt 1 commits `Mode::Write` on `orders` and errors when
-    // mock script runs out before verifying -> Prompt 2 starts and Turn 0 MUST seal `Mode::Write` (37272)
-    // and `Mode::Result` (27604) while keeping `Mode::Read` (18104) legal!
+    // mock script runs out before verifying -> Prompt 2 starts and Turn 0 MUST seal `Mode::Write` (9357)
+    // and `Mode::Result` (5536) while keeping `Mode::Read` (4310) legal!
     let p1 = server.dispatch_rpc_request(
         json!(20),
         "session.prompt",
@@ -426,15 +426,15 @@ for line in sys.stdin:
         .collect();
     let turn0_grammar = masks[0]["grammar"].to_string();
     assert!(
-        !turn0_grammar.contains("WRITE") && !turn0_grammar.contains("RESULT"),
+        !turn0_grammar.contains("Write") && !turn0_grammar.contains("Result"),
         "Turn 0 of Prompt 2 must seal Mode::Write and Mode::Result in mounted grammar: {turn0_grammar}"
     );
     assert!(
-        turn0_grammar.contains("READ"),
+        turn0_grammar.contains("Read"),
         "Turn 0 of Prompt 2 must allow Mode::Read in mounted grammar: {turn0_grammar}"
     );
 
-    // A capped READ ends the warm verified task stream. Even if cleanup fails, the
+    // A capped Read ends the warm verified task stream. Even if cleanup fails, the
     // following task must re-emit the physical socket at byte zero.
     std::fs::write(&worker_ops_log, "").unwrap();
     let cleanup_failure = worker_ops_log.with_extension("fail_reset");

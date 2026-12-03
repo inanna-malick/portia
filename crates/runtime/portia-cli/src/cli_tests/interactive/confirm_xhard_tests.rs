@@ -22,7 +22,7 @@ fn three_xhard_axes_clarification_write_confirm_20table_25col_and_multihop_fk() 
     ).unwrap();
     driver.begin_new_task();
 
-    // Axis 1: Ambiguous multi-row read + conversational [MODE: ASK] clarification + out-of-context [MODE: WRITE] confirmation
+    // Axis 1: Ambiguous multi-row read + conversational [MODE: Ask] clarification + out-of-context [MODE: Write] confirmation
     assert!(driver.execute_turn(Mode::Probe, "DESCRIBE bgp_incidents;", |_| unreachable!()).ok);
     let turn0_read = driver.execute_turn(
         Mode::Read,
@@ -133,7 +133,7 @@ fn three_xhard_axes_clarification_write_confirm_20table_25col_and_multihop_fk() 
         );
     }
 
-    // Axis 3: Multi-hop FK read followed by operator-vetoed write sealing WRITE/ASK/RESULT
+    // Axis 3: Multi-hop FK read followed by operator-vetoed write sealing Write/Ask/Result
     driver.begin_new_task();
     assert!(driver.execute_turn(Mode::Probe, "DESCRIBE satellite_downlink_flap_links;", |_| unreachable!()).ok);
     assert!(driver.execute_turn(Mode::Probe, "DESCRIBE thruster_burn_ledgers;", |_| unreachable!()).ok);

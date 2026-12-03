@@ -3,7 +3,7 @@
 //!   ResumeInvalid | ResumeCancel | QueryRead | QueryWriteAttempt | Inspect | Reset | Close | List`
 //!   sequences against an independent shadow state machine (`G_Model`).
 //! - Verifies typestate commutation (`Prompt` only in `Idle`, `Resume` only in `AwaitingAskReply`),
-//!   out-of-context `[MODE: WRITE]` confirmation (`WriteSqlConfirm` with `sql`, `options: ["ALLOW","DENY"]`,
+//!   out-of-context `[MODE: Write]` confirmation (`WriteSqlConfirm` with `sql`, `options: ["ALLOW","DENY"]`,
 //!   `accepts_revision_note: true`), `Approve` / `Veto` / `Revise(note)` / `--yolo` / `read_only`
 //!   semantics, `Esc`-cancel cleanup (`total_tokens_in_kv == 0`), and `isolate_db_copy` sandbox safety.
 
@@ -19,21 +19,21 @@ use std::sync::OnceLock;
 const STATEFUL_MOCK_WORKER_PY: &str = r#"import json, sys
 def turn(m_tid, m_str, p_tid, plan, y_tid, pay, tag):
     return [(m_tid, f" {m_str}", [m_tid]), (60, "]", [60]), (p_tid, f"{plan}\n", [p_tid, 198]), (y_tid, pay, [y_tid]), (198, f"\n{tag}", [198, 523])]
-CHITCHAT_SCRIPT = [turn(5574, "ASK", 101, "Greet operator.", 201, "Hello! How can I inspect widgets?", "</to_user>")]
+CHITCHAT_SCRIPT = [turn(19814, "Ask", 101, "Greet operator.", 201, "Hello! How can I inspect widgets?", "</to_user>")]
 WRITE_COLD_SCRIPT = [
-    turn(5140, "PROBE", 100, "Inspect widgets.", 200, "DESCRIBE widgets;", "</sql>"),
-    turn(18104, "READ", 102, "Read widgets.", 202, "SELECT id, qty FROM widgets ORDER BY id", "</sql>"),
-    turn(37272, "WRITE", 104, "Bump qty on id 1.", 204, "UPDATE widgets SET qty = qty + 1 WHERE id = 1", "</sql>"),
-    turn(18104, "READ", 105, "Verify widgets.", 205, "SELECT id, qty FROM widgets ORDER BY id", "</sql>"),
-    turn(27604, "RESULT", 106, "Done.", 206, '{"rows": [{"updated": 1}], "summary": "Verified."}', "</result>"),
+    turn(74636, "Probe", 100, "Inspect widgets.", 200, "DESCRIBE widgets;", "</sql>"),
+    turn(4310, "Read", 102, "Read widgets.", 202, "SELECT id, qty FROM widgets ORDER BY id", "</sql>"),
+    turn(9357, "Write", 104, "Bump qty on id 1.", 204, "UPDATE widgets SET qty = qty + 1 WHERE id = 1", "</sql>"),
+    turn(4310, "Read", 105, "Verify widgets.", 205, "SELECT id, qty FROM widgets ORDER BY id", "</sql>"),
+    turn(5536, "Result", 106, "Done.", 206, '{"rows": [{"updated": 1}], "summary": "Verified."}', "</result>"),
 ]
 VETO_FOLLOWUP = [
-    turn(13732, "ABSTAIN", 107, "Respect operator veto.", 207, "Operator vetoed SQL write.", "</to_user>"),
+    turn(22041, "Hold", 107, "Respect operator veto.", 207, "Operator vetoed SQL write.", "</to_user>"),
 ]
 REVISE_FOLLOWUP = [
-    turn(37272, "WRITE", 108, "Apply revised target id 2.", 208, "UPDATE widgets SET qty = qty + 1 WHERE id = 2", "</sql>"),
-    turn(18104, "READ", 109, "Verify widgets.", 209, "SELECT id, qty FROM widgets ORDER BY id", "</sql>"),
-    turn(27604, "RESULT", 110, "Done.", 210, '{"rows": [{"updated": 2}], "summary": "Verified."}', "</result>"),
+    turn(9357, "Write", 108, "Apply revised target id 2.", 208, "UPDATE widgets SET qty = qty + 1 WHERE id = 2", "</sql>"),
+    turn(4310, "Read", 109, "Verify widgets.", 209, "SELECT id, qty FROM widgets ORDER BY id", "</sql>"),
+    turn(5536, "Result", 110, "Done.", 210, '{"rows": [{"updated": 2}], "summary": "Verified."}', "</result>"),
 ]
 sessions = {}
 for line in sys.stdin:

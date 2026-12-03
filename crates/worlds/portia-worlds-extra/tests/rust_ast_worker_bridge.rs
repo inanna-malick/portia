@@ -43,29 +43,28 @@ mod unit_tests {
 log_path = sys.argv[1]
 turns = [
     [
-        (5140, " PRO", [5140]),
-        (11261, "BE", [11261]),
+        (74636, " Probe", [74636]),
         (60, "]", [60]),
         (1001, "Inspect Rust AST outline.\n", [1001, 198]),
         (2001, "inspect rust ast outline", [2001]),
         (198, "\n</sql>", [198, 522]),
     ],
     [
-        (18104, " READ", [18104]),
+        (4310, " Read", [4310]),
         (60, "]", [60]),
         (1002, "Inspect compute_clamped_metric hole.\n", [1002, 198]),
         (2002, "fn compute_clamped_metric", [2002]),
         (198, "\n</sql>", [198, 522]),
     ],
     [
-        (37272, " WRITE", [37272]),
+        (9357, " Write", [9357]),
         (60, "]", [60]),
         (1003, "Splice compute_clamped_metric body.\n", [1003, 198]),
         (2003, "compute_clamped_metric => metric.max(floor).saturating_add(delta)", [2003]),
         (198, "\n</sql>", [198, 522]),
     ],
     [
-        (27604, " RESULT", [27604]),
+        (5536, " Result", [5536]),
         (60, "]", [60]),
         (1004, "Report verified Rust AST splice.\n", [1004, 198]),
         (2004, '{"rows":[{"module":"clamped_metric_mod","status":"SPLICED_AND_VERIFIED"}],"summary":"Verified Rust AST splice."}', [2004]),
@@ -173,10 +172,10 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         .collect();
     assert_eq!(mode_grammar_reqs.len(), 4);
     let admitted_modes: [&[&str]; 4] = [
-        &["PROBE", "ASK", "ABSTAIN"],
-        &["PROBE", "READ", "ASK", "WRITE", "ABSTAIN"],
-        &["PROBE", "READ", "ASK", "WRITE", "ABSTAIN"],
-        &["PROBE", "READ", "ASK", "RESULT", "ABSTAIN"],
+        &["Probe", "Ask", "Hold"],
+        &["Probe", "Read", "Ask", "Write", "Hold"],
+        &["Probe", "Read", "Ask", "Write", "Hold"],
+        &["Probe", "Read", "Ask", "Result", "Hold"],
     ];
     for (request, modes) in mode_grammar_reqs.iter().zip(admitted_modes) {
         let spellings: Vec<_> = modes

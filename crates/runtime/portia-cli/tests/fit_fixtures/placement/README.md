@@ -15,6 +15,11 @@ activation and tokenizer files, and the exact stock checkpoint. The archive
 stores the tokenizer once and reconstructs the checkpoint spelling
 byte-for-byte. No placement cache enters the test.
 
+The checkpoint records each of the six Qwen3.5 router labels as one
+leading-space token followed by the closing bracket. Source tapes retain
+the bytes consumed by the relay. The typed abstention mode remains
+`Abstain` and its router label is `Hold`.
+
 To regenerate, run the ignored Rust integration test
 `placement::regenerate_six_layer_placement_source` in `postthink_staged`
 with `PORTIA_PLACEMENT_WRITE_BUNDLE` set to an absolute destination ZIP path.

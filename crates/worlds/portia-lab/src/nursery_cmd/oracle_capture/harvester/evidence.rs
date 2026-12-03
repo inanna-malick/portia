@@ -1119,9 +1119,9 @@ mod router_ranking_tests {
     #[test]
     fn nonmode_winner_is_a_measured_disagreement_and_an_empty_ranking_is_unobserved() {
         use ObservedRouterChoice as Choice;
-        let harness = TokenizerHarness::synthetic_byte_bpe(&[b" READ".to_vec(), b" RESULT".to_vec(), b"PR".to_vec()], b"<eos>").unwrap();
+        let harness = TokenizerHarness::synthetic_byte_bpe(&[b" Read".to_vec(), b" Result".to_vec(), b"PR".to_vec()], b"<eos>").unwrap();
         let table = super::super::super::checkpoint::mode_first_tokens(&harness);
-        let read = harness.tokenize_str(" READ")[0];
+        let read = harness.tokenize_str(" Read")[0];
         let other = harness.tokenize_str("!")[0];
         let choice = Choice::from_ranking(&[other, read], &table);
         assert_eq!(choice, Choice::OtherToken(portia_core::TokenId::new(other)));

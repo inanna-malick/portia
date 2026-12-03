@@ -115,7 +115,7 @@ pub(super) fn write_test_capture_json(path: &Path) {
             PipeSlotObligationSpec {
                 organ: None,
                 readout_contrast: None,
-                obligation_id: format!("orient_{}", mode.as_str().to_ascii_lowercase()),
+                obligation_id: format!("orient_{}", mode.typed_name().to_ascii_lowercase()),
                 mount: MountTarget::resolved(MountPolicy::DynamicBank(CartridgeBank::OrientTrunk)),
                 expected_mode: Some(mode),
                 layer: portia_core::LayerIndex::new(22),

@@ -224,7 +224,7 @@ fn driver_rejects_missing_db_without_creating_file_and_enforces_read_only_and_eo
         .contains("ReadOnlySessionViolation"));
     assert_eq!(write_obs.db_version, 0);
 
-    // 3. Unattended stdin EOF on [MODE: ASK] fails explicitly instead of silently returning empty/ALLOW:
+    // 3. Unattended stdin EOF on [MODE: Ask] fails explicitly instead of silently returning empty/ALLOW:
     let mut eof_reader = io::Cursor::new(&b""[..]);
     let eof_err = read_interactive_ask_reply_from_reader(&mut eof_reader, "Approve write?", None)
         .unwrap_err();
@@ -247,7 +247,7 @@ fn driver_rejects_missing_db_without_creating_file_and_enforces_read_only_and_eo
     assert_eq!(canned, portia_core::SessionInterruptReply::ClarifyAnswer("ALLOW".into()));
 
     // 4. Explicit negations ("no", "DENY") and revision notes ("REVISE: ...", "DENY: not approved")
-    //    on out-of-context `[MODE: WRITE]` confirmation must NEVER execute SQL:
+    //    on out-of-context `[MODE: Write]` confirmation must NEVER execute SQL:
     let write_mode = AskInteractionMode::WriteSqlConfirm {
         sql: "UPDATE items SET val = 99 WHERE id = 1;".to_string(),
     };

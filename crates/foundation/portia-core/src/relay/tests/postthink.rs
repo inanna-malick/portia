@@ -1,5 +1,5 @@
 use crate::bpe::{QWEN3_IM_END, QWEN3_THINK_CLOSE, TOKEN_CLOSE_BRACKET, TOKEN_IM_END, TOKEN_NEWLINE, TOKEN_THINK_CLOSE};
-use crate::proptest_support::qwen_token_fixtures::{TOKEN_SPACE_PRO, TOKEN_SPACE_READ};
+use crate::proptest_support::qwen_token_fixtures::{TOKEN_SPACE_PROBE, TOKEN_SPACE_READ};
 use crate::machine::{
     ConsumeTokenReply, IndexedContinuation, PrefillReply, SampleTokenReply, TurnCoalgebraStep,
 };
@@ -102,7 +102,7 @@ fn post_think_direct_full_turn_dfa_locks_banks_and_preserves_exact_think_bytes()
     assert_eq!(relay.phase(), RelayPhase::ModeLabel);
 
     let m1 = relay
-        .plan_sampled_trunk_token(TOKEN_SPACE_READ, " READ")
+        .plan_sampled_trunk_token(TOKEN_SPACE_READ, " Read")
         .unwrap();
     assert_eq!(m1.phase_after, RelayPhase::ModeLabel);
     let m2 = relay
@@ -147,7 +147,7 @@ fn post_think_direct_full_turn_dfa_locks_banks_and_preserves_exact_think_bytes()
     assert_eq!(completed.payload, "SELECT id FROM items;");
     assert_eq!(
         completed.full_wire_text,
-        "<|im_start|>assistant\n<think>\nInspect schema first.\nSecond line with ] and Plan:.\n</think>\n\n[MODE: READ]\n<sql>\nSELECT id FROM items;\n</sql><|im_end|>\n"
+        "<|im_start|>assistant\n<think>\nInspect schema first.\nSecond line with ] and Plan:.\n</think>\n\n[MODE: Read]\n<sql>\nSELECT id FROM items;\n</sql><|im_end|>\n"
     );
     verify_single_pen_schedule(&completed.spans, portia_sql_types::lexer::sql_has_unclosed_quote).unwrap();
     verify_single_pen_schedule(&completed.spans[..completed.spans.len() - 1], portia_sql_types::lexer::sql_has_unclosed_quote).unwrap();
@@ -187,8 +187,9 @@ fn batched_step_thinking_body_span_and_stop_token_rejection_hold() {
     assert_eq!(batched.phase(), RelayPhase::PostThinkingPrefill);
     batched.flush_harness_prefill(|_| vec![3]).unwrap();
     batched
-        .step_trunk_token(TOKEN_SPACE_PRO, " PROBE]")
+        .step_trunk_token(TOKEN_SPACE_PROBE, " Probe")
         .unwrap();
+    batched.step_trunk_token(TOKEN_CLOSE_BRACKET, "]").unwrap();
     batched.flush_harness_prefill(|_| vec![4]).unwrap();
     for tail in [" ", "\n", "\t", "<|im_end|>"] {
         assert!(matches!(batched.step_trunk_token(55, &format!("SHOW TABLES;\n</sql>{tail}")),
@@ -245,8 +246,9 @@ fn verify_single_pen_schedule_rejects_hybrid_and_malformed_post_think_mixtures()
         .unwrap();
     post_relay.flush_harness_prefill(|_| vec![3]).unwrap();
     post_relay
-        .step_trunk_token(TOKEN_SPACE_READ, " READ]")
+        .step_trunk_token(TOKEN_SPACE_READ, " Read")
         .unwrap();
+    post_relay.step_trunk_token(TOKEN_CLOSE_BRACKET, "]").unwrap();
     post_relay.flush_harness_prefill(|_| vec![4]).unwrap();
     post_relay
         .step_trunk_token(5, "SELECT 1;\n</sql>")
@@ -278,10 +280,10 @@ fn verify_single_pen_schedule_rejects_hybrid_and_malformed_post_think_mixtures()
     // 3. Hybrid: PostThinkDirect with PostModePrefill + PlanBody injected after ModeLabel must fail.
     let mut hybrid_with_plan = post_done.spans.clone();
     hybrid_with_plan.insert(
-        4,
+        5,
         PenSpanRecord {
             thinking_budget_forced: false,
-            step_index: 4,
+            step_index: 5,
             phase: RelayPhase::PostModePrefill,
             pen: PenOwner::HarnessPen,
             producer_bank: None,
@@ -291,10 +293,10 @@ fn verify_single_pen_schedule_rejects_hybrid_and_malformed_post_think_mixtures()
         },
     );
     hybrid_with_plan.insert(
-        5,
+        6,
         PenSpanRecord {
             thinking_budget_forced: false,
-            step_index: 5,
+            step_index: 6,
             phase: RelayPhase::PlanBody,
             pen: PenOwner::PayloadPen,
             producer_bank: Some(CartridgeBank::ModePlan(Mode::Read)),
@@ -415,9 +417,9 @@ fn qwen_turn_grammar_spec_and_coalgebra_support_post_think_and_verbatim_scanners
     assert_eq!(r4.phase, RelayPhase::ModeLabel);
     let step5 = c4
         .resume(SampleTokenReply {
-            token_id: TOKEN_SPACE_PRO,
-            token_piece: " PROBE]".to_string(),
-            token_ids: vec![TOKEN_SPACE_PRO],
+            token_id: TOKEN_SPACE_PROBE,
+            token_piece: " Probe".to_string(),
+            token_ids: vec![TOKEN_SPACE_PROBE],
         })
         .unwrap();
     let TurnCoalgebraStep::ConsumeToken { cont: c5, .. } = step5 else {
@@ -425,16 +427,38 @@ fn qwen_turn_grammar_spec_and_coalgebra_support_post_think_and_verbatim_scanners
     };
     let step6 = c5
         .resume(ConsumeTokenReply {
-            token_ids: vec![TOKEN_SPACE_PRO],
+            token_ids: vec![TOKEN_SPACE_PROBE],
             captured_layers: LayerMap::new(),
             captured_sites: SiteMap::new(),
         })
         .unwrap();
-    let TurnCoalgebraStep::Prefill { req: r6, .. } = step6 else {
+    let TurnCoalgebraStep::SampleToken { req: r6, cont: c6 } = step6 else {
+        panic!("expected closing-bracket sample after the single mode token");
+    };
+    assert_eq!(r6.phase, RelayPhase::ModeLabel);
+    assert_eq!(r6.requested_bank, CartridgeBank::OrientTrunk);
+    let step7 = c6
+        .resume(SampleTokenReply {
+            token_id: TOKEN_CLOSE_BRACKET,
+            token_piece: "]".to_string(),
+            token_ids: vec![TOKEN_CLOSE_BRACKET],
+        })
+        .unwrap();
+    let TurnCoalgebraStep::ConsumeToken { cont: c7, .. } = step7 else {
+        panic!("expected closing-bracket consumption");
+    };
+    let step8 = c7
+        .resume(ConsumeTokenReply {
+            token_ids: vec![TOKEN_CLOSE_BRACKET],
+            captured_layers: LayerMap::new(),
+            captured_sites: SiteMap::new(),
+        })
+        .unwrap();
+    let TurnCoalgebraStep::Prefill { req: r8, .. } = step8 else {
         panic!("expected PostPlanPrefill directly after ModeLabel");
     };
-    assert_eq!(r6.requested_bank, CartridgeBank::ModePayload(Mode::Probe));
-    assert_eq!(r6.chunk.as_str(), "\n<sql>\n");
+    assert_eq!(r8.requested_bank, CartridgeBank::ModePayload(Mode::Probe));
+    assert_eq!(r8.chunk.as_str(), "\n<sql>\n");
 }
 
 proptest! {
@@ -447,7 +471,7 @@ proptest! {
         think_body in prop_oneof![
             Just(String::new()),
             Just("Single line without trailing newline.".to_string()),
-            Just("Multi-line reasoning.\nCheck [MODE: WRITE] and Plan: fake.\n".to_string()),
+            Just("Multi-line reasoning.\nCheck [MODE: Write] and Plan: fake.\n".to_string()),
             "[A-Za-z0-9_ \\[\\]:.\\n]{1,48}",
         ],
         think_cuts in proptest::collection::vec(0usize..64, 0..8),
@@ -521,7 +545,7 @@ fn plan_close_preserves_the_sampled_checkpoint_token() {
             crate::bpe::QwenThinkingTokens::for_family(Some(&family)), portia_sql_types::lexer::sql_has_unclosed_quote
         );
         r.flush_harness_prefill(|_| vec![1]).unwrap();
-        r.step_trunk_token(10, " READ").unwrap();
+        r.step_trunk_token(10, " Read").unwrap();
         r.step_trunk_token(60, "]").unwrap();
         r.flush_harness_prefill(|_| vec![2]).unwrap();
         r.step_trunk_token(11, " Check.").unwrap();

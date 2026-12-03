@@ -100,7 +100,7 @@ class QwenWorkerProtocolAndSlotsTests(unittest.TestCase):
                 return type("Out", (), {"cache": {"ok": True}, "logits": logits})()
 
         class MockTok:
-            _map = {7: b" PRO", 19: b" READ", 3: b" ASK"}
+            _map = {7: b" Probe", 19: b" Read", 3: b" Ask"}
 
             def __len__(self) -> int:
                 return 24
@@ -176,7 +176,7 @@ class QwenWorkerProtocolAndSlotsTests(unittest.TestCase):
         )
         self.assertEqual(samp_resp["status"], "sampled_token")
         self.assertEqual(samp_resp["token_id"], 19)
-        self.assertEqual(samp_resp["token_piece"], " READ")
+        self.assertEqual(samp_resp["token_piece"], " Read")
         self.assertEqual(samp_resp["token_ids"], [19])
         self.assertEqual(samp_resp["top_token_ids"], [7, 19])
         self.assertEqual(samp_resp["captured_layers"], {"2": {"pre_mlp": [6.0] * 4}})
@@ -233,7 +233,7 @@ class QwenWorkerProtocolAndSlotsTests(unittest.TestCase):
         removed_ops = [
             {"op": "extract_compiler_weight_geometry", "target_layer": 22},
             {"op": "capture_payload_activations", "wire_prefix": "a", "payload": "b", "closing_tag": "c", "target_layer": 22},
-            {"op": "capture_and_generate_on_policy_plan", "wire_prefix": "a", "oracle_mode": "PROBE"},
+            {"op": "capture_and_generate_on_policy_plan", "wire_prefix": "a", "oracle_mode": "Probe"},
             {"op": "capture_activations", "layers": [1], "sequences": []},
             {"op": "step_token", "bank": "Base"},
             {"op": "bogus_op"},

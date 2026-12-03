@@ -1,11 +1,11 @@
 //! `DriverObservation` serde/wire invariants and `portia_runtime::EpisodeMachine` end-to-end
-//! out-of-context `[MODE: WRITE]` confirmation (`Revise -> Approve`, FK rollback in
+//! out-of-context `[MODE: Write]` confirmation (`Revise -> Approve`, FK rollback in
 //! `resume_ask_reply`, post-write verification read).
 
 use super::*;
 use portia_core::coords::LayerMap;
 use portia_core::bpe::{TOKEN_CLOSE_BRACKET, TOKEN_NEWLINE};
-use portia_core::proptest_support::qwen_token_fixtures::{TOKEN_CONT_AIN, TOKEN_CONT_BE, TOKEN_CONT_K, TOKEN_CONT_ST, TOKEN_SPACE_AB, TOKEN_SPACE_AS, TOKEN_SPACE_PRO, TOKEN_SPACE_READ, TOKEN_SPACE_RESULT, TOKEN_SPACE_WRITE};
+use portia_core::proptest_support::qwen_token_fixtures::qwen35_mode_token_id;
 use portia_core::relay::{BankResolutionPolicy, RelayPhase};
 use portia_core::{
     CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, NormalizedWireChunk, Mode,
@@ -30,22 +30,8 @@ impl ScriptedSqlWorker {
     }
 
     fn push_turn(&mut self, mode: Mode, plan: &str, payload: &str) {
-        let mut hdr = match mode {
-            Mode::Probe => vec![(TOKEN_SPACE_PRO, " PRO"), (TOKEN_CONT_BE, "BE")],
-            Mode::Read => vec![(TOKEN_SPACE_READ, " READ")],
-            Mode::Ask => vec![(TOKEN_SPACE_AS, " AS"), (TOKEN_CONT_K, "K")],
-            Mode::Write => vec![(TOKEN_SPACE_WRITE, " WRITE")],
-            Mode::Result => vec![(TOKEN_SPACE_RESULT, " RESULT")],
-            Mode::Abstain => vec![
-                (TOKEN_SPACE_AB, " AB"),
-                (TOKEN_CONT_ST, "ST"),
-                (TOKEN_CONT_AIN, "AIN"),
-            ],
-        };
-        hdr.push((TOKEN_CLOSE_BRACKET, "]"));
-        for (tid, piece) in hdr {
-            self.samples.push_back((tid, piece.to_string()));
-        }
+        self.samples.push_back((qwen35_mode_token_id(mode), format!(" {}", mode.as_str())));
+        self.samples.push_back((TOKEN_CLOSE_BRACKET, "]".to_string()));
         self.samples.push_back((3001, format!(" {}", plan.trim())));
         self.samples.push_back((TOKEN_NEWLINE, "\n".to_string()));
         self.samples.push_back((4001, payload.trim().to_string()));

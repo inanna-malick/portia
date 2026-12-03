@@ -8,9 +8,9 @@ use portia_core::bpe::{TOKEN_CLOSE_BRACKET, TOKEN_NEWLINE};
 
 fn fixture_header(mode: Mode) -> CalibrationTurnTokens {
     let pieces = match mode {
-        Mode::Probe => vec![(5140, " PRO"), (11261, "BE")],
-        Mode::Read => vec![(18104, " READ")],
-        Mode::Result => vec![(27604, " RESULT")],
+        Mode::Probe => vec![(74636, " Probe")],
+        Mode::Read => vec![(4310, " Read")],
+        Mode::Result => vec![(5536, " Result")],
         _ => unreachable!("unused fixture mode"),
     };
     CalibrationTurnTokens::new(mode, pieces.into_iter().chain([(TOKEN_CLOSE_BRACKET, "]")])
@@ -516,9 +516,8 @@ fn calibration_prefix_slot_cache_reuses_longest_prefix_evicts_lru_at_6_slots_and
             let piece = match token_id {
                 x if x == TOKEN_CLOSE_BRACKET => "]",
                 x if x == TOKEN_NEWLINE => "\n",
-                5140 => " PRO",
-                11261 => "BE",
-                18104 => " READ",
+                74636 => " Probe",
+                4310 => " Read",
                 301 => " Inspect.",
                 401 => "SHOW TABLES;",
                 402 => "</sql>",

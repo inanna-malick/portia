@@ -46,8 +46,8 @@ fn attach_relay_spans(state: &mut TwoPaneTuiState) {
         PenOwner::RouterPen,
         Some(CartridgeBank::OrientTrunk),
         CartridgeBank::OrientTrunk,
-        "READ".to_string(),
-        vec![18104],
+        " Read".to_string(),
+        vec![4310],
     );
     state.push_context_span(
         ContextSpanKind::RelayPenSpan {
@@ -326,7 +326,7 @@ fn non_qwen35_models_keep_raw_spans_without_qwen_token_badges() {
             .flatten()
             .map(|item| item.text)
             .collect();
-        assert!(text.contains("<|im_start|>user") && text.contains("READ"));
+        assert!(text.contains("<|im_start|>user") && text.contains(" Read"));
         assert!(
             !text.contains("first_tok=") && !text.contains(&TOKEN_IM_START.to_string()),
             "{model}: {text}"

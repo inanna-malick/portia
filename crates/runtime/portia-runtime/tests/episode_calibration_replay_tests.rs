@@ -126,7 +126,6 @@ fn warm_capture_history_replays_exact_ids_and_distinguishes_equal_text_cache_key
 
 use common::{MockDomainEnv, RecordedOp, ScriptedWorker};
 use portia_core::bpe::{TOKEN_CLOSE_BRACKET, TOKEN_DOUBLE_NEWLINE, TOKEN_NEWLINE};
-use portia_core::proptest_support::qwen_token_fixtures::{TOKEN_CONT_K, TOKEN_SPACE_AS};
 use portia_core::relay::{
     has_completed_close_tag_outside_literals, normalize_wire_chunk,
     verify_single_pen_schedule, BankResolutionPolicy, RelayMachine, RelayPhase, TypedTurnAction,
@@ -811,7 +810,7 @@ fn write_confirm_cycle_detector_double_newline_and_wire_seam_regressions() {
     // 3. Preserve the sampled double-newline token across live stdio pipe:
     let py_script = r#"python3 -u -c '
 import json, sys
-samples = [(5140," PRO"),(11261,"BE"),(60,"]"),(3001," Check."),(271,"\n\n"),(4001,"SHOW TABLES;"),(198,"\n"),(5001,"</sql>"),(27604," RESULT"),(60,"]"),(3002," Done."),(271,"\n\n"),(4002,"{\"rows\":[],\"summary\":\"ok\"}"),(198,"\n"),(5002,"</result>")]
+samples = [(74636," Probe"),(60,"]"),(3001," Check."),(271,"\n\n"),(4001,"SHOW TABLES;"),(198,"\n"),(5001,"</sql>"),(5536," Result"),(60,"]"),(3002," Done."),(271,"\n\n"),(4002,"{\"rows\":[],\"summary\":\"ok\"}"),(198,"\n"),(5002,"</result>")]
 for raw in sys.stdin:
     req = json.loads(raw); op = req["op"]
     if op in ("reset_session", "prefill"): print(json.dumps({"status":"prefilled","token_ids":[1]}))
@@ -852,7 +851,7 @@ for raw in sys.stdin:
 
     let mut m = RelayMachine::with_bank_resolution(BankResolutionPolicy::AllRequestedMounted, portia_sql_types::lexer::sql_has_unclosed_quote);
     let _ = m.flush_harness_prefill(|t| vec![t.len() as u32]).unwrap();
-    for (tid, p) in [(TOKEN_SPACE_AS, " AS"), (TOKEN_CONT_K, "K"), (TOKEN_CLOSE_BRACKET, "]")] {
+    for (tid, p) in common::mode_tokens(Mode::Ask) {
         m.step_trunk_token_under_grammar(tid, p, &UnconstrainedGrammarCartridge).unwrap();
     }
     let _ = m.flush_harness_prefill(|t| vec![t.len() as u32]).unwrap();
@@ -910,7 +909,7 @@ fn calibration_harvester_four_span_replay_and_stdio_8mib_safety_contracts() {
     ).expect("teacher-forced capture");
     assert_eq!(
         wire_cap.full_turn_wire,
-        format!("{}<|im_start|>assistant\n<think>\n[MODE: PROBE]\nPlan: Inspect tables.\n</think>\n<sql>\nSHOW TABLES;\n</sql><|im_end|>\n", format_user_prompt_envelope(prompt))
+        format!("{}<|im_start|>assistant\n<think>\n[MODE: Probe]\nPlan: Inspect tables.\n</think>\n<sql>\nSHOW TABLES;\n</sql><|im_end|>\n", format_user_prompt_envelope(prompt))
     );
 
     // 2. Unmounted PrefillSegment -> Base collapse & straddled close-tag replay:

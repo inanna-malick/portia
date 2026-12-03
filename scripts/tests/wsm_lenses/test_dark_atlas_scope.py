@@ -555,8 +555,8 @@ class TestDarkAtlasScope(unittest.TestCase):
                 return toy_qwen, tok, mid
 
             # 1. Omitted `--atlas-pt` is 100% backward-compatible (no `dark_atlas_profile` or `atlas_pt` key):
-            with patch("mech_interp.branch_tree_xray.load_qwen_for_mech_interp", side_effect=_fake_loader), patch.dict(
-                "mech_interp.branch_tree_xray.MODE_TOKEN_IDS_QWEN35", fake_mode_ids, clear=True
+            with patch("mech_interp.branch_tree_xray.load_qwen_for_mech_interp", side_effect=_fake_loader), patch(
+                "mech_interp.branch_tree_xray.resolve_mode_token_ids", return_value=fake_mode_ids
             ):
                 out_no_atlas = run_branch_xray_cli(
                     SimpleNamespace(
@@ -586,7 +586,7 @@ class TestDarkAtlasScope(unittest.TestCase):
                 out_sub = td_p / f"xray_{run_tag}"
                 with patch(
                     "mech_interp.branch_tree_xray.load_qwen_for_mech_interp", side_effect=_fake_loader
-                ), patch.dict("mech_interp.branch_tree_xray.MODE_TOKEN_IDS_QWEN35", fake_mode_ids, clear=True):
+                ), patch("mech_interp.branch_tree_xray.resolve_mode_token_ids", return_value=fake_mode_ids):
                     out_with_atlas = run_branch_xray_cli(
                         SimpleNamespace(
                             eval_json=str(ev_p),

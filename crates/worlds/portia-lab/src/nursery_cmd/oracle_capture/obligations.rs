@@ -180,7 +180,7 @@ pub(super) fn assemble_oracle_obligations(
     let mut next_slot_by_mode: BTreeMap<Mode, usize> = BTreeMap::new();
 
     for ((mode, boundary, target), rows) in &harvester.payload_groups {
-        let obligation_id = format!("payload_{}_{boundary}_{target}", mode.as_str().to_lowercase());
+        let obligation_id = format!("payload_{}_{boundary}_{target}", mode.typed_name().to_ascii_lowercase());
         let captured: BTreeSet<usize> = rows.iter().map(|(idx, _)| *idx).collect();
         let distinct = classes.distinct_rows(captured.iter().copied());
         distinct_payload_positives += distinct.len();
@@ -394,7 +394,7 @@ fn append_mode_plan_obligations(
         let Some(scope_rows) = harvester.plan_scope_rows.get(&mode) else {
             continue;
         };
-        let obligation_id = format!("plan_{}_close_0_{}", mode.as_str().to_lowercase(), newline_id);
+        let obligation_id = format!("plan_{}_close_0_{}", mode.typed_name().to_ascii_lowercase(), newline_id);
         let captured: BTreeSet<usize> = rows.iter().map(|(idx, _)| *idx).collect();
         let distinct = classes.distinct_rows(captured.iter().copied());
         let pos_keys: BTreeSet<_> = distinct

@@ -12,7 +12,7 @@ def render_deltanet_householder_erasure_vs_gqa_card(
     r8a_analysis: Dict[str, Any],
     *,
     r3c_label: str = "R3c Post-SQL-Error (Repair vs Repeat)",
-    r8a_label: str = "R8a RepeatedTurn Post-SELECT (WRITE vs READ)",
+    r8a_label: str = "R8a RepeatedTurn Post-SELECT (Write vs Read)",
     subtitle: str | None = None,
 ) -> str:
     """

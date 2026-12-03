@@ -148,11 +148,7 @@ pub struct CompileCartridgeInputSpec {
     pub residuals: Option<LayerMap<Vec<Vec<f64>>>>,
     #[serde(default)]
     pub obligations: Option<Vec<PipeSlotObligationSpec>>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "input_specs::wire_maps::opt_mode_vec_map"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode_target_vectors: Option<BTreeMap<Mode, Vec<f64>>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_payload_modes: Vec<Mode>,

@@ -207,8 +207,8 @@ fn postthink_cold_and_warm_openers_match_live_sync_async_and_tape() {
                 for (mode, payload) in [(Mode::Probe, "SHOW TABLES;"), (Mode::Read, "SELECT id FROM accounts;")] {
                     worker.samples.push_back((close_id, "</think>".into(), vec![]));
                     let header = match (family.is_qwen3(), mode) {
-                        (true, Mode::Probe) => vec![(5308, " PRO"), (11594, "BE"), (60, "]")],
-                        (true, Mode::Read) => vec![(18666, " READ"), (60, "]")],
+                        (true, Mode::Probe) => [(77278, " Probe"), (60, "]")],
+                        (true, Mode::Read) => [(4457, " Read"), (60, "]")],
                         _ => super::common::mode_tokens(mode),
                     };
                     for (id, piece) in header {

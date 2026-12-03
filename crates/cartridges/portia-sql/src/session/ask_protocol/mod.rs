@@ -1,4 +1,4 @@
-//! Interactive `[MODE: ASK]` conversational clarification and out-of-context `[MODE: WRITE]`
+//! Interactive `[MODE: Ask]` conversational clarification and out-of-context `[MODE: Write]`
 //! confirmation reply types (`AskUserReply`, `CoroutineStepEffect`).
 
 pub mod widget;
@@ -86,18 +86,18 @@ struct AskClarifyJsonReply {
     selected: Option<Vec<serde_json::Value>>,
 }
 
-/// Parse and validate a user clarification reply for `[MODE: ASK]`.
+/// Parse and validate a user clarification reply for `[MODE: Ask]`.
 pub fn parse_clarification_reply(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        bail!("Empty [MODE: ASK] clarification reply");
+        bail!("Empty [MODE: Ask] clarification reply");
     }
     if trimmed.starts_with('{') {
         if let Ok(parsed) = serde_json::from_str::<AskClarifyJsonReply>(trimmed) {
             if let Some(clar_str) = parsed.clarification {
                 let clar_trimmed = clar_str.trim();
                 if clar_trimmed.is_empty() {
-                    bail!("Empty `clarification` field in [MODE: ASK] JSON reply");
+                    bail!("Empty `clarification` field in [MODE: Ask] JSON reply");
                 }
                 return Ok(clar_trimmed.to_string());
             }
@@ -129,7 +129,7 @@ pub fn parse_clarification_reply(raw: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
-/// Parse a user reply on `[MODE: ASK]` into [`AskUserReply::Clarification`].
+/// Parse a user reply on `[MODE: Ask]` into [`AskUserReply::Clarification`].
 pub fn parse_ask_user_reply(raw: &str) -> Result<AskUserReply> {
     Ok(AskUserReply::Clarification {
         clarification: parse_clarification_reply(raw)?,

@@ -111,11 +111,11 @@ fn checkpoint_worker_checks_native_mask_and_exact_ack_before_advancing_the_curso
     assert_eq!(prefix.token_ids, [portia_core::bpe::TOKEN_IM_START]);
     let phase = RelayPhase::ModeLabel;
     let pen = PenOwner::RouterPen;
-    let q = GrammarCartridgeSpec::lark("start: \" ASK]\"");
+    let q = GrammarCartridgeSpec::lark("start: \" Ask]\"");
     let proposal = worker.sample_token(bank, pen, phase, None, Some(q), None)?;
-    assert_eq!(proposal.token_piece, " AS");
+    assert_eq!(proposal.token_piece, " Ask");
     let mismatch = worker
-        .consume_token(bank, pen, 42, &CaptureRequest::none())
+        .consume_token(bank, pen, 60, &CaptureRequest::none())
         .unwrap_err();
     assert!(mismatch.to_string().contains("substitution"), "{mismatch}");
 
@@ -127,7 +127,7 @@ fn checkpoint_worker_checks_native_mask_and_exact_ack_before_advancing_the_curso
         KvPrefillDisposition::AppendIntraTurnKv,
         &CaptureRequest::none(),
     )?;
-    let invalid = GrammarCartridgeSpec::lark("start: \" READ]\"");
+    let invalid = GrammarCartridgeSpec::lark("start: \" Read]\"");
     let failure = worker
         .sample_token(bank, pen, phase, None, Some(invalid), None)
         .unwrap_err();
@@ -159,6 +159,6 @@ fn checkpoint_worker_checks_native_mask_and_exact_ack_before_advancing_the_curso
     };
     assert!(mask(proposal.token_id.into())?);
     let tokenizer = lark_bpe_proptest::TokenizerHarness::from_hf_tokenizer_json(&snapshot.join("tokenizer.json"))?;
-    assert!(!mask(tokenizer.tokenize_str(" READ]")[0].into())?);
+    assert!(!mask(tokenizer.tokenize_str(" Read]")[0].into())?);
     Ok(())
 }

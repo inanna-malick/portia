@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from .. import branch_tree_xray as _pkg
+from portia_schemas.sql_modes import mode_token_piece
 from .harvest import comparison_labels
 
 from pathlib import Path
@@ -370,7 +371,7 @@ def reconstruct_payload_bpe_divergence_spans(
     elif wire_style == "post_think_direct":
         spans.extend(
             [
-                _pkg.BranchWireSpan("OrientTrunk", "OrientTrunk", f" {canon_mode.upper()}]", "div_orient"),
+                _pkg.BranchWireSpan("OrientTrunk", "OrientTrunk", f"{mode_token_piece(canon_mode)}]", "div_orient"),
                 _pkg.BranchWireSpan(
                     f"ModePayload:{canon_mode}",
                     f"ModePayload:{canon_mode}",
@@ -384,7 +385,7 @@ def reconstruct_payload_bpe_divergence_spans(
         plan_sep = "" if not clean_plan else " "
         spans.extend(
             [
-                _pkg.BranchWireSpan("OrientTrunk", "OrientTrunk", f" {canon_mode.upper()}]", "div_orient"),
+                _pkg.BranchWireSpan("OrientTrunk", "OrientTrunk", f"{mode_token_piece(canon_mode)}]", "div_orient"),
                 _pkg.BranchWireSpan(f"ModePlan:{canon_mode}", f"ModePlan:{canon_mode}", f"\nPlan:{plan_sep}{clean_plan}\n", "div_plan"),
                 _pkg.BranchWireSpan(
                     f"ModePayload:{canon_mode}",

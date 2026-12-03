@@ -560,7 +560,7 @@ fn pretrained_qwen35_base_geometry_and_attention_forward() {
     .unwrap();
     assert_eq!((geom.d_model, geom.base_intermediate_size, geom.num_hidden_layers, geom.w_u_top_basis.rank()), (1024, 3584, 24, 96));
     for mode in Mode::ALL {
-        assert_eq!(geom.named_token_unembeddings[&format!("{mode:?}")].len(), 1024);
+        assert_eq!(geom.named_token_unembeddings[mode.as_str()].len(), 1024);
     }
     let gqa15 = load_qwen35_gqa_eval_block(&snap, 15, 1024, 8, 2, 10_000_000.0).unwrap();
     let (ch15, _, _) = gqa15.discover_ov_copy_and_distractor_heads(2, 2);

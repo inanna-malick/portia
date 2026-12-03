@@ -1,4 +1,4 @@
-//! Dialogic `[MODE: ASK]` classification, `CoroutineStepEffect` routing, and
+//! Dialogic `[MODE: Ask]` classification, `CoroutineStepEffect` routing, and
 //! [`EpistemicDomainEnv`] implementation for [`LiveRustAstDailyDriver`].
 
 use super::{observation::AstTurnEffect, RustAstObservation};
@@ -23,7 +23,7 @@ impl LiveRustAstDailyDriver {
             .collect()
     }
 
-    /// Return whether any dialogic `[MODE: ASK]` affordance configured on the session remains pending.
+    /// Return whether any dialogic `[MODE: Ask]` affordance configured on the session remains pending.
     pub fn has_pending_dialogic_affordances(&self) -> bool {
         self.session.spec.dialogic_affordances.iter().any(|aff| {
             let kind = match aff {

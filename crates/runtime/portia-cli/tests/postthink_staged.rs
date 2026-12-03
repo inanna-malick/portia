@@ -385,7 +385,7 @@ fn verify_missing_router_bank(
 }
 
 /// The regular Sub1B recipe sees both measured warrants. Its hidden-width-32
-/// fixture aliases one of the held-out PROBE cursors to the learned READ operand.
+/// fixture aliases one of the held-out Probe cursors to the learned Read operand.
 fn verify_unmodified_recipe(
     cli: &Path,
     source: &Path,
@@ -424,7 +424,7 @@ fn verify_unmodified_recipe(
                 .as_str()
                 .is_some_and(|k| k.rsplit('/').next() == Some(rule))
         })
-        .context("missing regular READ fit")?;
+        .context("missing regular Read fit")?;
     let bindings = &request["supplemental"];
     let (_, rows) = portia_compiler::ir::bind_and_verify_activation_sidecar(
         &fit.join(
@@ -443,20 +443,20 @@ fn verify_unmodified_recipe(
         .get(
             read["inputs"]["activations"]
                 .as_str()
-                .context("missing READ operand")?,
+                .context("missing Read operand")?,
         )
-        .context("missing measured READ rows")?;
+        .context("missing measured Read rows")?;
     let source = portia_sql::recipes::read_sql_capture(source)?;
     let (_, labels) = source
         .fit_evidence
         .sql_stage(rule)?
-        .context("missing regular READ source")?;
+        .context("missing regular Read source")?;
     let index = |k: &str, i: usize| -> Result<usize> {
         Ok(read["selectors"]
             .get(k)
             .and_then(|rows| rows.get(i))
             .and_then(Value::as_u64)
-            .context("missing signed READ cursor")? as usize)
+            .context("missing signed Read cursor")? as usize)
     };
     let pos = index("fit_positive", 0usize)?;
     let guard = read["selectors"]["guard_negative"]
@@ -466,7 +466,7 @@ fn verify_unmodified_recipe(
         .filter_map(Value::as_u64)
         .map(|i| i as usize)
         .find(|&i| table[i] == table[pos])
-        .context("expected identical physical operands in independent READ and PROBE worlds")?;
+        .context("expected identical physical operands in independent Read and Probe worlds")?;
     ensure!(
         labels[pos].world_id != labels[guard].world_id
             && error.contains(&format!(
@@ -852,9 +852,9 @@ fn unmodified_postthink_sql_harvest_exports_and_loads_fitted_router() -> Result<
         .context("missing original held-out SQL router cursor")?;
     let history = dir.join("guard-router.json");
     fs::write(&history, serde_json::to_vec(guard)?)?;
-    let token = json_file(&checkpoint.join("stage_fixture.json"))?["token_ids"][" PROBE]"][0]
+    let token = json_file(&checkpoint.join("stage_fixture.json"))?["token_ids"][" Probe]"][0]
         .as_u64()
-        .context("missing PROBE token")?;
+        .context("missing Probe token")?;
     let export = dir.join("router-hf");
     let mut cmd = Command::new(cli);
     cmd.args(["export-safetensors", "--checkpoint-dir"])

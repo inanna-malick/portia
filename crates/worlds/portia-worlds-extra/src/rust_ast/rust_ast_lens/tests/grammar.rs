@@ -73,7 +73,7 @@ fn rust_ast_hole_grammar_cartridge_and_active_span_cartridge_constrain_payload_b
             ).unwrap()),
         )
     );
-    relay.step_trunk_token(10, " WRITE]").unwrap();
+    relay.step_trunk_token(10, " Write]").unwrap();
     relay.flush_harness_prefill(|_| vec![2]).unwrap();
     assert_eq!(relay.phase(), RelayPhase::PlanBody);
     assert_eq!(

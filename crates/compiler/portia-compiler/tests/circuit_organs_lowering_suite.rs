@@ -325,7 +325,7 @@ fn alphaedit_soc_slack_deltanet_scrubber_inhibition_concolic_and_target_hat_inva
             HostSpan::dynamic_bank(CartridgeBank::OrientTrunk).with_mode_grammar(
                 Mode::Probe,
                 GrammarCartridgeSpec::LiteralSet(NonEmptyLiterals::from_nonempty(
-                    " PROBE".to_string(),
+                    " Probe".to_string(),
                     std::iter::empty(),
                 )),
             ),
@@ -532,7 +532,7 @@ fn epistemic_bus_guards_fusion_reader_inhibition_and_staged_seq_provenance() {
             HostSpan::dynamic_bank(CartridgeBank::OrientTrunk).with_mode_grammar(
                 Mode::Abstain,
                 GrammarCartridgeSpec::LiteralSet(NonEmptyLiterals::from_nonempty(
-                    " ABSTAIN".to_string(),
+                    " Hold".to_string(),
                     std::iter::empty(),
                 )),
             ),
@@ -946,7 +946,7 @@ fn six_organ_bipolar_axis_deltanet_shield_scrub_and_sign_fixed_reflex_clamp() {
             HostSpan::dynamic_bank(CartridgeBank::OrientTrunk).with_mode_grammar(
                 Mode::Write,
                 GrammarCartridgeSpec::LiteralSet(NonEmptyLiterals::from_nonempty(
-                    " WRITE".to_string(),
+                    " Write".to_string(),
                     std::iter::empty(),
                 )),
             ),

@@ -4,7 +4,7 @@
 
 use portia_core::coords::LayerMap;
 use portia_core::bpe::{TOKEN_CLOSE_BRACKET, TOKEN_DOUBLE_NEWLINE, TOKEN_NEWLINE};
-use portia_core::proptest_support::qwen_token_fixtures::{TOKEN_CONT_AIN, TOKEN_CONT_BE, TOKEN_CONT_K, TOKEN_CONT_ST, TOKEN_SPACE_AB, TOKEN_SPACE_AS, TOKEN_SPACE_PRO, TOKEN_SPACE_READ, TOKEN_SPACE_RESULT, TOKEN_SPACE_WRITE};
+use portia_core::proptest_support::qwen_token_fixtures::qwen35_mode_token_id;
 use portia_core::relay::{BankResolutionPolicy, RelayPhase};
 use portia_core::{
     CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, NormalizedWireChunk, Mode,
@@ -37,21 +37,7 @@ impl QueueWorker {
     }
 
     fn enqueue_turn(&mut self, mode: Mode, plan: &str, payload: &str, merged_nl_271: bool) {
-        let mode_seq: &[(&str, u32)] = match mode {
-            Mode::Probe => &[(" PRO", TOKEN_SPACE_PRO), ("BE", TOKEN_CONT_BE)],
-            Mode::Read => &[(" READ", TOKEN_SPACE_READ)],
-            Mode::Ask => &[(" AS", TOKEN_SPACE_AS), ("K", TOKEN_CONT_K)],
-            Mode::Write => &[(" WRITE", TOKEN_SPACE_WRITE)],
-            Mode::Result => &[(" RESULT", TOKEN_SPACE_RESULT)],
-            Mode::Abstain => &[
-                (" AB", TOKEN_SPACE_AB),
-                ("ST", TOKEN_CONT_ST),
-                ("AIN", TOKEN_CONT_AIN),
-            ],
-        };
-        for &(piece, tid) in mode_seq {
-            self.samples.push_back((tid, piece.to_string()));
-        }
+        self.samples.push_back((qwen35_mode_token_id(mode), format!(" {}", mode.as_str())));
         self.samples.push_back((TOKEN_CLOSE_BRACKET, "]".to_string()));
         self.samples.push_back((3001, format!(" {plan}")));
         if merged_nl_271 {

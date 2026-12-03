@@ -1,3 +1,5 @@
+use portia_core::bpe::TOKEN_CLOSE_BRACKET;
+use portia_core::proptest_support::qwen_token_fixtures::{TOKEN_SPACE_PROBE, TOKEN_SPACE_READ};
 use portia_core::relay::{
     GrammarCartridgeSpec, LegalModeSet, PayloadGrammarAutomaton, RelayMachine, RelayPhase,
     SpanCartridge, PLAN_BODY_SINGLE_LINE_LARK,
@@ -10,7 +12,7 @@ use super::{cart_probed, cart_probing_unobserved, cart_undiscovered, col_new, *}
 fn verify_mode_label_span(span: SpanCartridge, legal: &[Mode]) {
     assert_eq!(span.weight_bank, CartridgeBank::OrientTrunk);
     let mut accepts = Vec::new();
-    let mut rejects = vec!["READ]".into(), " ASK]\n\n".into()];
+    let mut rejects = vec!["Read]".into(), " Ask]\n\n".into()];
     for mode in Mode::ALL {
         let label = format!(" {}]", mode.as_str());
         let straddled = format!("{label}\n");
@@ -669,7 +671,8 @@ fn sqlite_lark_specialization_compiles_and_legal_mode_set_mounts_in_relay() {
     let restricted = LegalModeSet::new([Mode::Read, Mode::Abstain]);
     verify_mode_label_span(relay.active_span_cartridge(&restricted), &[Mode::Read, Mode::Abstain]);
 
-    relay.step_trunk_token(10, " READ]").unwrap();
+    relay.step_trunk_token(TOKEN_SPACE_READ, " Read").unwrap();
+    relay.step_trunk_token(TOKEN_CLOSE_BRACKET, "]").unwrap();
     relay.flush_harness_prefill(|_| vec![2]).unwrap();
     assert_eq!(relay.phase(), RelayPhase::PlanBody);
     assert_eq!(
@@ -903,7 +906,8 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
         relay.active_span_cartridge(&unprobed_unknown_catalog),
         &[Mode::Probe, Mode::Ask],
     );
-    relay.step_trunk_token(5140, " PROBE]").unwrap();
+    relay.step_trunk_token(TOKEN_SPACE_PROBE, " Probe").unwrap();
+    relay.step_trunk_token(TOKEN_CLOSE_BRACKET, "]").unwrap();
     relay.flush_harness_prefill(|_| vec![2]).unwrap();
     relay
         .step_trunk_token(20, " Discover SQLite catalog tables.\n")

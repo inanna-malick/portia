@@ -10,6 +10,8 @@ import torch
 from worker_common.grammar import GrammarCache, PinnedGpuBitmaskBuffer
 from worker_common.sampling import QwenSamplingVocabulary
 
+from .physical import MODE_LABELS
+
 
 class ModeReader:
     def __init__(self, tokenizer):
@@ -89,11 +91,14 @@ class ModeReader:
                 "native grammar custody disagrees with precise cursor prefix"
             )
         literals = source["literal_set"]
-        labels = {s.strip().removesuffix("]") for s in literals}
+        modes = set(source["legal_modes"])
+        labels = {f" {mode}]" for mode in modes}
+        texts = set(literals)
         if (
-            any(not x.startswith(" ") for x in literals)
-            or not labels
-            or labels != {str(m).upper() for m in source["legal_modes"]}
+            not modes
+            or not modes.issubset(MODE_LABELS.values())
+            or not labels.issubset(texts)
+            or not texts.issubset(labels | {text + "\n" for text in labels})
         ):
             raise ValueError(f"unexpected native relay mode literals {source}")
         responses = {

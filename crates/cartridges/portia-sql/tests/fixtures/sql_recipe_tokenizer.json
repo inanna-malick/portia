@@ -221,7 +221,7 @@
     },
     {
       "id": 25,
-      "content": " Abst",
+      "content": " Hold",
       "single_word": false,
       "lstrip": false,
       "rstrip": false,
@@ -230,7 +230,7 @@
     },
     {
       "id": 26,
-      "content": "Abst",
+      "content": "Hold",
       "single_word": false,
       "lstrip": false,
       "rstrip": false,
@@ -263,6 +263,60 @@
       "rstrip": false,
       "normalized": false,
       "special": true
+    },
+    {
+      "id": 30,
+      "content": " Probe",
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": false
+    },
+    {
+      "id": 31,
+      "content": " Read",
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": false
+    },
+    {
+      "id": 32,
+      "content": " Ask",
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": false
+    },
+    {
+      "id": 33,
+      "content": " Write",
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": false
+    },
+    {
+      "id": 34,
+      "content": " Result",
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": false
+    },
+    {
+      "id": 35,
+      "content": "]",
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": false
     }
   ],
   "normalizer": null,
@@ -299,11 +353,17 @@
       " Verify": 22,
       " Confirm": 23,
       " Proceed": 24,
-      " Abst": 25,
-      "Abst": 26,
+      " Hold": 25,
+      "Hold": 26,
       "RETURN": 27,
       "<|im_end|>": 28,
-      "</think>": 29
+      "</think>": 29,
+      " Probe": 30,
+      " Read": 31,
+      " Ask": 32,
+      " Write": 33,
+      " Result": 34,
+      "]": 35
     },
     "unk_token": "[UNK]"
   }

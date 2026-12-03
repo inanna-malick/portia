@@ -80,9 +80,9 @@ fn two_pane_tui_renders_interaction_and_annotated_context_window_with_cartridge_
     assert!(frame.contains("──[>> LOADED Base W_0"));
     assert!(frame.contains("──[>> SWAPPED Base ──> Prefill:User"));
     assert!(frame.contains("──[>> SWAPPED PrefillSegment(User) ──> OrientTrunk"));
-    assert!(frame.contains("──[>> SWAPPED ModePlan(Read) ──> ModePayload(READ)"));
+    assert!(frame.contains("──[>> SWAPPED ModePlan(Read) ──> ModePayload(Read)"));
     assert!(frame.contains("──[<< DETACHED ModePayload(Read) ──> Base W_0"));
-    assert!(frame.contains("──[>> SWAPPED ModePlan(Write) ──> ModePayload(WRITE)"));
+    assert!(frame.contains("──[>> SWAPPED ModePlan(Write) ──> ModePayload(Write)"));
     // These annotations must come from the scripted worker's actual tokens.
     assert!(frame.contains("RouterPen: first recorded token 100"), "{frame}");
     assert!(frame.contains("«60 ]»"), "{frame}");

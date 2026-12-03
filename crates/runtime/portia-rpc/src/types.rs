@@ -76,8 +76,8 @@ pub struct PendingOodaTask {
     pub task_mounted_banks: Vec<String>,
 }
 
-/// Exact warm-KV continuation frame when a session pauses at out-of-context `[MODE: WRITE]`
-/// confirmation (`WriteSqlConfirm`) or `[MODE: ASK]` clarification (`ConversationalClarify`).
+/// Exact warm-KV continuation frame when a session pauses at out-of-context `[MODE: Write]`
+/// confirmation (`WriteSqlConfirm`) or `[MODE: Ask]` clarification (`ConversationalClarify`).
 #[derive(Debug)]
 pub struct SuspendedAskState {
     pub task: PendingOodaTask,

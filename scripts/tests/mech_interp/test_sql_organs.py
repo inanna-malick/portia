@@ -21,6 +21,7 @@ SCRIPTS = Path(__file__).resolve().parents[2]
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
+from portia_schemas.sql_modes import MODE_TOKEN_IDS_QWEN35, mode_token_piece
 from mech_interp.sql_organs import diagnostics_and_rails as rails
 from mech_interp.sql_organs import machine1_deltanet_eyelid as machine1
 from tests.mech_interp.fixtures import wire
@@ -29,8 +30,7 @@ from mech_interp.scopes.deltanet_state_scope.recurrence import step_deltanet_rec
 
 def fixture_tokenizer(*, postthink_tokens=False):
     pieces = dict(enumerate(['[UNK]', 'RETURN', ' rows', ' empty', '\n', 'OK', 'Summary', ':', ' OK']))
-    pieces.update({60: ']', 42: 'K', 5140: ' PRO', 11261: 'BE', 18104: ' READ', 37272: ' WRITE',
-                   5574: ' AS', 27604: ' RESULT', 13732: ' AB', 759: 'ST', 6622: 'AIN'})
+    pieces.update({60: ']', **{tid: mode_token_piece(mode) for mode, tid in MODE_TOKEN_IDS_QWEN35.items()}})
     if postthink_tokens:
         pieces.update({248068: '<think>', 271: '\n\n', 248069: '</think>'})
     vocab = {pieces.get(index, f'~unused{index}~'): index for index in range(max(pieces) + 1)}
@@ -295,19 +295,19 @@ class WireTests(unittest.TestCase):
     def test_payload_tag_token_ownership_on_repeated_read(self):
         tokenizer = fixture_tokenizer()
         pieces = ['\n</s', 'ql', '>']
-        tokenizer.add_tokens([*pieces, ']', ']\n', '\nPlan:', ': READ', ' PROBE', ';\n'])
+        tokenizer.add_tokens([*pieces, ']', ']\n', '\nPlan:', ': Read', ': Probe', ';\n'])
         path = next(path for path, labels, _ in wire.machine1_paths(2, wire.CAL_JOIN_SYNTH_SCHEMAS[2])
                        if labels[-2:] == ('ambig_cand', 'ambig_cand'))
         ids, schedule = wire._token_schedule(tokenizer, path, fixture='aquifer_wells/repeat')
-        for piece in (']\n', ': READ', ' PROBE', ';\n'):
+        for piece in (']\n', ': Read', ': Probe', ';\n'):
             merged = tokenizer.convert_tokens_to_ids(piece)
             self.assertIn(merged, tokenizer.encode(path, add_special_tokens=False))
             for span in schedule:
                 if span.role in ('orient', 'plan', 'payload', 'close'):
                     self.assertNotIn(merged, ids[span.start:span.stop])
-        for span, mode in zip((span for span in schedule if span.role == 'orient'), ('PROBE', 'PROBE', 'READ', 'READ'), strict=True):
+        for span, mode in zip((span for span in schedule if span.role == 'orient'), ('Probe', 'Probe', 'Read', 'Read'), strict=True):
             self.assertEqual(ids[span.start:span.marker + 1], tokenizer.encode(wire.TURN_OPEN_PREFILL, add_special_tokens=False))
-            header = [' PRO', 'BE', ']'] if mode == 'PROBE' else [' READ', ']']
+            header = [mode_token_piece(mode), ']']
             self.assertEqual(ids[span.marker + 1:span.stop], tokenizer.convert_tokens_to_ids(header))
         owners = [span.bank for span in schedule for _ in ids[span.start:span.stop]]
         close_ids = tokenizer.convert_tokens_to_ids(pieces)
@@ -338,14 +338,14 @@ class WireTests(unittest.TestCase):
 
     def test_payload_requires_matching_close(self):
         tokenizer = fixture_tokenizer()
-        turn = wire.sql_turn('READ', 'Read wells.', 'SELECT well_no FROM aquifer_wells')
+        turn = wire.sql_turn('Read', 'Read wells.', 'SELECT well_no FROM aquifer_wells')
         user = '<|im_start|>user\nInspect wells.<|im_end|>\n'
         for invalid in [turn.replace(' FROM', '\nFROM'), turn.partition('</sql>')[0], turn.replace('</sql>', '</result>'),
                         turn.partition('</think>')[0], turn.partition('\nPlan:')[0], turn.replace('\nPlan: Read wells.\n', '\n')]:
             with self.subTest(wire=invalid), self.assertRaisesRegex(ValueError, 'single-line SQL payload.*matching close'):
                 wire._token_schedule(tokenizer, user + invalid, fixture='truncated')
-        with self.assertRaisesRegex(machine1.Machine1ReplayError, 'requires PROBE, READ or WRITE'):
-            wire._token_schedule(tokenizer, user + turn.replace('MODE: READ', 'MODE: ASK'), fixture='ask/sql')
+        with self.assertRaisesRegex(machine1.Machine1ReplayError, 'requires Probe, Read or Write'):
+            wire._token_schedule(tokenizer, user + turn.replace('MODE: Read', 'MODE: Ask'), fixture='ask/sql')
         def schedule(chat):
             return wire._token_schedule(tokenizer, chat, fixture='wells')
         for illegal in (user + turn + turn, user + wire.tool_response('1'), wire.tool_response('1'), turn):
@@ -355,17 +355,17 @@ class WireTests(unittest.TestCase):
             schedule(user + turn)
         for bad in ("'unfinished", '"unfinished', '`unfinished', '1 </sql> 0'):
             with self.assertRaisesRegex(machine1.Machine1ReplayError, 'SQL close'):
-                schedule(user + wire.sql_turn('READ', 'Read wells.', 'SELECT ' + bad))
-        schedule(user + wire.sql_turn('READ', 'Read wells.', "SELECT 'it''s </sql>'") + wire.tool_response('1'))
+                schedule(user + wire.sql_turn('Read', 'Read wells.', 'SELECT ' + bad))
+        schedule(user + wire.sql_turn('Read', 'Read wells.', "SELECT 'it''s </sql>'") + wire.tool_response('1'))
         with self.assertRaisesRegex(machine1.Machine1ReplayError, 'lossy replay encoding'):
-            schedule(user + wire.sql_turn('READ', 'Read wells.', "SELECT '雪'"))
+            schedule(user + wire.sql_turn('Read', 'Read wells.', "SELECT '雪'"))
         encode, decode = tokenizer.encode, tokenizer.decode
         with patch.object(tokenizer, 'encode', side_effect=lambda text, **kw: [] if text.startswith('SELECT') else encode(text, **kw)), self.assertRaisesRegex(machine1.Machine1ReplayError, 'empty or lossy'):
             schedule(user + turn + wire.tool_response('1'))
         alias = [11000]
-        with (patch.object(tokenizer, 'encode', side_effect=lambda text, **kw: alias if text == ' READ' else encode(text, **kw)),
-              patch.object(tokenizer, 'decode', side_effect=lambda ids, **kw: ' READ' if ids == alias else decode(ids, **kw)),
-              self.assertRaisesRegex(machine1.Machine1ReplayError, 'expected Rust header piece')):
+        with (patch.object(tokenizer, 'encode', side_effect=lambda text, **kw: alias if text == ' Read' else encode(text, **kw)),
+              patch.object(tokenizer, 'decode', side_effect=lambda ids, **kw: ' Read' if ids == alias else decode(ids, **kw)),
+              self.assertRaisesRegex(machine1.Machine1ReplayError, 'expected Rust header')):
             schedule(user + turn + wire.tool_response('1'))
 
     def test_glacier_describe_uses_seven_key_range(self):
@@ -602,9 +602,8 @@ class GateTests(unittest.TestCase):
     def test_receiver_queries_all_keys_and_opens_only_written_values(self):
         width = 128
         basis = torch.eye(width)
-        modes = ['READ', 'RESULT', 'ABSTAIN', 'WRITE', 'ASK', 'PROBE']
+        modes = ['Read', 'Result', 'Abstain', 'Write', 'Ask', 'Probe']
         tokenizer = fixture_tokenizer()
-        tokenizer.add_tokens([' PROBE'])
         model = torch.nn.Linear(width, 1)
         def weight(matrix):
             return SimpleNamespace(weight=matrix)
@@ -618,8 +617,7 @@ class GateTests(unittest.TestCase):
                 for channel in (1, 2):
                     qkv[key_dim + channel] = (basis[key_dim] + basis[key_dim + channel]) / 2**0.5
             mode_rows = basis[110:116]
-            unembedding = dict(zip([18104, 27604, 13732, 37272, 5574, 5140], mode_rows, strict=True))
-            unembedding[tokenizer.encode(' PROBE', add_special_tokens=False)[0]] = basis[119]
+            unembedding = dict(zip((MODE_TOKEN_IDS_QWEN35[mode] for mode in modes), mode_rows, strict=True))
             z_rows = basis[64:68].clone()
             if key_dim == 6:
                 z_rows[1] = z_rows[0]
@@ -636,7 +634,7 @@ class GateTests(unittest.TestCase):
                     patch.object(machine1, '_get_norm_multiplier', side_effect=lambda _, size, *args, **kw: torch.ones(size)), \
                     patch.object(machine1, '_get_unembedding_and_final_norm', return_value=(unembedding, torch.ones(width))):
                 nerve = machine1.build_cgs2_deltanet_nerve_vectors(model, tokenizer, 1)
-                torch.testing.assert_close(nerve['mode_rows']['PROBE'], mode_rows[modes.index('PROBE')])
+                torch.testing.assert_close(nerve['mode_rows']['Probe'], mode_rows[modes.index('Probe')])
                 channels = list(range(min(18, key_dim)))
                 def active(vector):
                     return (vector.abs() > 1e-6).nonzero().flatten().tolist()

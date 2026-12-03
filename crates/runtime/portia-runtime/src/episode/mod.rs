@@ -318,7 +318,7 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
             };
             return Err(RuntimeError::action_rejected(
                 obs.error_message()
-                    .unwrap_or("Interactive [MODE: ASK] reply rejected"),
+                    .unwrap_or("Interactive [MODE: Ask] reply rejected"),
             ));
         }
         if completed.mode == Mode::Write && obs.write_committed() {
@@ -366,7 +366,7 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
         Ok(obs)
     }
 
-    /// Record a failed interactive `[MODE: ASK]` callback in `self.events`, emit `TurnExecuted`,
+    /// Record a failed interactive `[MODE: Ask]` callback in `self.events`, emit `TurnExecuted`,
     /// transition to `Finished(Errored)`, and return the surfaced [`RuntimeError`].
     pub fn abort_suspended_ask_with<E, Err>(
         &mut self,

@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from portia_schemas import resolved_sidecar_sha256
 from portia_schemas._json import Field, parse_json, read_json_object
 from portia_schemas.capture_and_plan import (
-    SQL_MODES, capture_sidecar_path, sql_recipe,
+    capture_sidecar_path, sql_recipe,
     localized_abstain_openers, observed_disagreement, router_token_modes, row_trajectory_ids,
     verify_calibration_worlds,
 )
@@ -19,9 +19,6 @@ from portia_schemas.capture_and_plan import (
 import torch
 from ...activation_sidecar import read_activation_sidecar, tensors_content_sha256 as _compute_tensors_content_sha256
 from .prosthetics import _resolve_final_norm_scale, _resolve_rmsnorm_convention_and_eps, _scale_raw_norm_weight
-
-
-MODE_FIRST_BPE_NAME = {mode: mode for mode in SQL_MODES}
 
 EPISODE_START_RULES = frozenset({
     "R0_chitchat_ask",

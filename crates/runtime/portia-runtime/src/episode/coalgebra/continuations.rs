@@ -331,7 +331,7 @@ impl<
         if self.ask_widget.is_some() && qwen_mode == Some(Mode::Ask) && !obs.is_ok() {
             return Err(RuntimeError::action_rejected(
                 obs.error_message()
-                    .unwrap_or("Interactive [MODE: ASK] reply rejected"),
+                    .unwrap_or("Interactive [MODE: Ask] reply rejected"),
             ));
         }
 
@@ -394,7 +394,7 @@ impl<
         if qwen_mode == Some(Mode::Result) && !obs.is_ok() {
             return Err(RuntimeError::action_rejected(
                 obs.error_message()
-                    .unwrap_or("[MODE: RESULT] verification failed"),
+                    .unwrap_or("[MODE: Result] verification failed"),
             ));
         }
 

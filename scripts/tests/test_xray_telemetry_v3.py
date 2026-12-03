@@ -15,6 +15,8 @@ _SCRIPTS_DIR = Path(__file__).resolve().parents[1]
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
+from portia_schemas.sql_modes import SQL_MODES, mode_token_piece
+
 from mech_interp import (
     DeltaNetStateScope,
     HeadAndPatchscopeAnalyzer,
@@ -51,6 +53,8 @@ class _ByteTokenizer:
     def __init__(self) -> None:
         self._vocab = {chr(i): i for i in range(32, 127)}
         self._vocab["\n"] = 10
+        self._mode_pieces = {idx: mode_token_piece(mode) for idx, mode in enumerate(SQL_MODES, 1)}
+        self._vocab.update({piece: idx for idx, piece in self._mode_pieces.items()})
         self._vocab["Wait"] = 90
         self._vocab["</think>"] = 91
         self._vocab["\\boxed"] = 92
@@ -63,6 +67,10 @@ class _ByteTokenizer:
 
     def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
         del add_special_tokens
+        if text.endswith("]") and text[:-1] in self._mode_pieces.values():
+            return [self._vocab[text[:-1]], ord("]")]
+        if text in self._mode_pieces.values():
+            return [self._vocab[text]]
         return [ord(ch) % self.vocab_size for ch in text] or [32]
 
     def decode(self, ids: list[int], skip_special_tokens: bool = False) -> str:
@@ -70,7 +78,7 @@ class _ByteTokenizer:
         chars = []
         for idx in ids:
             c = int(idx) % 128
-            chars.append("\n" if c == 10 else (chr(c) if 32 <= c <= 126 else "?"))
+            chars.append(self._mode_pieces.get(c, "\n" if c == 10 else (chr(c) if 32 <= c <= 126 else "?")))
         return "".join(chars)
 
     def __call__(
@@ -570,7 +578,7 @@ class XRayTelemetryV3Tests(unittest.TestCase):
             rep = run_repeated_turn_deltanet_and_gqa_xray(self.vlm, self.tok, round2_cart, tmp_p, target_layer=6)
             self.assertEqual(rep["probe_kind"], "SYNTHETIC_FIXED_WIRE_PROBE")
             self.assertTrue(Path(rep["figure"]).read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
-            self.assertGreater(abs(rep["traces"]["R8a Base (WRITE-READ)"]["logit_margin"]), 1e-5)
+            self.assertGreater(abs(rep["traces"]["R8a Base (Write-Read)"]["logit_margin"]), 1e-5)
 
             f5 = render_ribbon_crossfire_and_post_router_gqa_card(cf, rep, tmp_p / "fig5.png")
             self.assertTrue(f5.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))

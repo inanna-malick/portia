@@ -123,7 +123,7 @@ fn worker_request_and_response_serde_roundtrip_multi_layer_capture_and_aliases()
         token_ids: vec![58, 22098, 25],
         captured_layers: layers,
         captured_sites: sites,
-        top_token_ids: vec![18104, 5140],
+        top_token_ids: vec![4310, 74636],
     };
     let resp_json = serde_json::to_value(&resp).expect("ser resp");
     assert_eq!(resp_json["captured_layers"]["22"]["pre_mlp"], serde_json::json!([1.5, -2.0]));
@@ -185,7 +185,7 @@ fn token_budget_exhaustion_cancellation_and_warm_session_reset_policy() {
     let mut worker = ScriptedWorker::new(BankResolutionPolicy::UnpatchedBaseTrunk);
     worker.push_turn(Mode::Probe, "Long plan.", "SHOW TABLES;", false);
     let tight_cfg = EpisodeConfig {
-        decode_policy: portia_runtime::TurnDecodePolicy::with_equal_limits(2), // Mode::Probe alone needs 3 tokens (" PRO", "BE", "]") + Plan + Payload!
+        decode_policy: portia_runtime::TurnDecodePolicy::with_equal_limits(2), // Probe and its bracket fill the budget before Plan.
         ..EpisodeConfig::default()
     };
     let mut machine = EpisodeMachine::new("List tables.", tight_cfg);

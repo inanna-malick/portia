@@ -34,7 +34,7 @@ impl LiveSqlSessionDriver {
             return self.fail_obs(
                 event_id,
                 Mode::Write,
-                "WriteConfirmationVetoed: operator vetoed [MODE: WRITE] for current task; WRITE blocked"
+                "WriteConfirmationVetoed: operator vetoed [MODE: Write] for current task; WRITE blocked"
                     .to_string(),
                 None,
             );
@@ -276,7 +276,7 @@ impl LiveSqlSessionDriver {
                 let mut reason = crate::WriteRejection::Statement;
                 let err_msg = match &e {
                     GuardedWriteError::OperatorVetoed => {
-                        "WriteConfirmationVetoed: operator vetoed [MODE: WRITE] for current task; WRITE blocked"
+                        "WriteConfirmationVetoed: operator vetoed [MODE: Write] for current task; WRITE blocked"
                             .to_string()
                     }
                     GuardedWriteError::QueryCancelled => {

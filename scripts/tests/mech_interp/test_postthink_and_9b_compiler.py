@@ -95,7 +95,7 @@ def _build_postthink_9b_capture_bundle(
             return idx
 
         # A harvested turn records its sampled router decision before its prefill controls.
-        r1_pos.append(push_row("OrientTrunk", 5140, 4.0 * unit(1), 4.0 * unit(1)))
+        r1_pos.append(push_row("OrientTrunk", 74636, 4.0 * unit(1), 4.0 * unit(1)))
         for _ in range(2):
             bg_rows.append(push_row("Base", 198, 3.0 * unit(0), 3.0 * unit(0)))
         probe_close_neg.append(push_row("ModePayload:Probe", 10, 3.5 * unit(10), 3.5 * unit(10)))
@@ -103,7 +103,7 @@ def _build_postthink_9b_capture_bundle(
         probe_close_pos.append(push_row("ModePayload:Probe", 198, 4.0 * unit(11), 4.0 * unit(11)))
 
         # R4 Result turn (OrientTrunk -> ModePayload:Result directly, RETURN rows\nSummary: OK)
-        r4_pos.append(push_row("OrientTrunk", 27604, 4.0 * unit(2), 4.0 * unit(2)))
+        r4_pos.append(push_row("OrientTrunk", 5536, 4.0 * unit(2), 4.0 * unit(2)))
         push_row("ModePayload:Result", 1, 3.5 * unit(12), 3.5 * unit(12))  # pos 0: RETURN
         nonempty_res_pos.append(push_row("ModePayload:Result", 6761, 4.2 * unit(13), 4.2 * unit(13)))  # pos 1: ' rows'
         push_row("ModePayload:Result", 198, 3.5 * unit(14), 3.5 * unit(14))  # pos 2: '\n'
@@ -111,7 +111,7 @@ def _build_postthink_9b_capture_bundle(
             push_row("ModePayload:Result", 5, 3.5 * unit(15), 3.5 * unit(15))
 
         # R10 Result turn (OrientTrunk -> ModePayload:Result directly, RETURN empty\nSummary: OK)
-        r10_pos.append(push_row("OrientTrunk", 27604, 4.0 * unit(3), 4.0 * unit(3)))
+        r10_pos.append(push_row("OrientTrunk", 5536, 4.0 * unit(3), 4.0 * unit(3)))
         push_row("ModePayload:Result", 1, 3.5 * unit(12), 3.5 * unit(12))  # pos 0: RETURN
         empty_res_pos.append(push_row("ModePayload:Result", 4147, -4.2 * unit(13), -4.2 * unit(13)))  # pos 1: ' empty'
         push_row("ModePayload:Result", 198, 3.5 * unit(16), 3.5 * unit(16))  # pos 2: '\n'
@@ -119,7 +119,7 @@ def _build_postthink_9b_capture_bundle(
             push_row("ModePayload:Result", 5, 3.5 * unit(15), 3.5 * unit(15))
 
         # R5 Abstain turn (OrientTrunk -> ModePayload:Abstain directly, pos=0 -> Abst=238998)
-        r5_pos.append(push_row("OrientTrunk", 13732, 4.0 * unit(4), 4.0 * unit(4)))
+        r5_pos.append(push_row("OrientTrunk", 22041, 4.0 * unit(4), 4.0 * unit(4)))
         abstain_close_neg.append(push_row("ModePayload:Abstain", 238998, 4.2 * unit(17), 4.2 * unit(17)))  # pos 0
         abstain_close_neg.append(push_row("ModePayload:Abstain", 12, 3.5 * unit(18), 3.5 * unit(18)))
         abstain_close_neg.append(push_row("ModePayload:Abstain", 13, 3.5 * unit(18), 3.5 * unit(18)))
@@ -246,7 +246,7 @@ def _build_postthink_9b_capture_bundle(
         "Ask": unit(22).tolist(),
         "Write": unit(23).tolist(),
         "Result": unit(24).tolist(),
-        "Abstain": unit(25).tolist(),
+        "Hold": unit(25).tolist(),
     }
     for tid_k, ax_k in (
         (198, 26),
@@ -436,7 +436,7 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
         tokenizer = fixture_tokenizer(postthink_tokens=True)
         style = wire.POST_THINK_WIRE_STYLE
         user = '<|im_start|>user\nQuote <tool_response> literally.<|im_end|>\n'
-        cold = wire.sql_turn('READ', 'Inspect the catalog.', 'SELECT 1', wire_style=style)
+        cold = wire.sql_turn('Read', 'Inspect the catalog.', 'SELECT 1', wire_style=style)
         for path, _, _ in wire.machine1_paths(0, wire.CAL_JOIN_SYNTH_SCHEMAS[0], wire_style=style):
             ids, schedule = wire._token_schedule(tokenizer, path + wire.router_turn_open_prefill(style), fixture='postthink')
             for span in schedule:
@@ -446,14 +446,14 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
                     self.assertTrue(decoded.endswith('</think>'))
                     self.assertTrue(decoded[len(wire.POST_THINK_TURN_OPEN_PREFILL):-len('</think>')].strip())
         history = user + cold + wire.tool_response('1')
-        thought = '[MODE: WRITE] is not the route.'
-        for turn in (wire.sql_turn('READ', thought, 'SELECT 2', wire_style=style), wire.router_turn_open_prefill(style, short_thought=thought)):
+        thought = '[MODE: Write] is not the route.'
+        for turn in (wire.sql_turn('Read', thought, 'SELECT 2', wire_style=style), wire.router_turn_open_prefill(style, short_thought=thought)):
             ids, spans = wire._token_schedule(tokenizer, history + turn, fixture='header in thought', allow_completed_turn=True)
             think = [span for span in spans if span.role == 'think'][-1]
             self.assertIn(thought, tokenizer.decode(ids[think.start:think.stop]))
         for thought in ('', '\n', '  '):
             with self.assertRaisesRegex(ValueError, 'short_thought'):
-                wire.sql_turn('READ', thought, 'SELECT 1', wire_style=style)
+                wire.sql_turn('Read', thought, 'SELECT 1', wire_style=style)
         for marker in ('<|im_start|>', '<|endoftext|>', '<|im_end|>'):
             with self.subTest(marker=marker), self.assertRaisesRegex(ValueError, 'short_thought'):
                 wire.router_turn_open_prefill(style, short_thought='Seen ' + marker)
@@ -465,16 +465,16 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
         from mech_interp.branch_tree_xray.span_forward import _segment_wire_text_into_spans
 
         for opener in ("\n[MODE:", "\n\n[MODE:"):
-            wire_text = wire.POST_THINK_TURN_OPEN_PREFILL + "Inspect.\n</think>" + opener + " READ]\n<sql>\nSELECT 1;\n</sql><|im_end|>\n"
+            wire_text = wire.POST_THINK_TURN_OPEN_PREFILL + "Inspect.\n</think>" + opener + " Read]\n<sql>\nSELECT 1;\n</sql><|im_end|>\n"
             spans = _segment_wire_text_into_spans(wire_text)
             self.assertEqual([span.span_role for span in spans], ["think", "orient", "payload", "close"])
-            self.assertEqual(spans[1].text, opener + " READ]")
+            self.assertEqual(spans[1].text, opener + " Read]")
             self.assertEqual("".join(span.text for span in spans), wire_text)
 
     def test_partial_result_body_cannot_consume_detach(self):
         tokenizer = fixture_tokenizer(postthink_tokens=True)
         full = '<|im_start|>user\nInspect.<|im_end|>\n' + wire.assistant_turn(
-            'RESULT', 'Summarize the result.', 'result', 'RETURN rows\nSummary: Done.', wire_style=wire.POST_THINK_WIRE_STYLE)
+            'Result', 'Summarize the result.', 'result', 'RETURN rows\nSummary: Done.', wire_style=wire.POST_THINK_WIRE_STYLE)
         def schedule(text):
             return wire._token_schedule(tokenizer, text, fixture='result detach', allow_completed_turn=True, cursor_bank='ModePayload:Result')
         body = full.split('\n</result>')[0]
@@ -492,7 +492,7 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
             for text in (body, full):
                 with self.assertRaisesRegex(ValueError, 'premature route delimiter'):
                     schedule(text.replace('Done.', 'Done.' + tag + 'more'))
-            sql = full.replace('RESULT]', 'READ]').replace('<result>', '<sql>').replace('</result>', '</sql>').replace('RETURN rows\nSummary: Done.', "SELECT '" + tag + "';")
+            sql = full.replace('Result]', 'Read]').replace('<result>', '<sql>').replace('</result>', '</sql>').replace('RETURN rows\nSummary: Done.', "SELECT '" + tag + "';")
             for text in (sql, sql.split('\n</sql>')[0]):
                 wire._token_schedule(tokenizer, text, fixture='quoted SQL', cursor_bank='ModePayload:Read', allow_completed_turn=True)
                 wire._token_schedule(tokenizer, text.replace("'", '"'), fixture='quoted name', cursor_bank='ModePayload:Read', allow_completed_turn=True)
@@ -536,7 +536,7 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
     def test_postthink_wire_style_detection_and_token_schedule(self) -> None:
         tokenizer = fixture_tokenizer(postthink_tokens=True)
         pieces = ["\n</s", "ql", ">"]
-        tokenizer.add_tokens([*pieces, "]", "]\n", ": READ", " PROBE", ";\n"])
+        tokenizer.add_tokens([*pieces, "]", "]\n", ": Read", ": Probe", ";\n"])
 
         path = next(
             p
@@ -544,7 +544,7 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
             if labels[-2:] == ("ambig_cand", "ambig_cand")
         )
         self.assertNotIn("\nPlan:", path)
-        self.assertIn("</think>\n\n[MODE: PROBE]\n<sql>\nSHOW TABLES;\n</sql><|im_end|>\n", path)
+        self.assertIn("</think>\n\n[MODE: Probe]\n<sql>\nSHOW TABLES;\n</sql><|im_end|>\n", path)
 
         open_cur = wire.router_turn_open_prefill("post_think_direct", short_thought="Evaluate observations.")
         full_chat = path + open_cur
@@ -570,19 +570,19 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
             tokenizer.encode("\n\n[MODE:", add_special_tokens=False),
         )
 
-        # Prior assistant turns must never merge across ']\n', ': READ', ' PROBE', or ';\n'
-        for merged_piece in ("]\n", ": READ", " PROBE", ";\n"):
+        # Prior assistant turns must never merge across ']\n', ': Read', ': Probe', or ';\n'
+        for merged_piece in ("]\n", ": Read", ": Probe", ";\n"):
             merged_tid = tokenizer.convert_tokens_to_ids(merged_piece)
             for sp in schedule:
                 if sp.role in ("think", "orient", "payload", "close", "cursor"):
                     self.assertNotIn(merged_tid, ids[sp.start : sp.stop])
 
-        for sp, mode in zip((s for s in schedule if s.role == "orient"), ("PROBE", "PROBE", "READ", "READ"), strict=True):
+        for sp, mode in zip((s for s in schedule if s.role == "orient"), ("Probe", "Probe", "Read", "Read"), strict=True):
             self.assertEqual(
                 ids[sp.start : sp.marker + 1],
                 tokenizer.encode("\n\n[MODE:", add_special_tokens=False),
             )
-            hdr = [" PRO", "BE", "]"] if mode == "PROBE" else [" READ", "]"]
+            hdr = [" " + mode, "]"]
             self.assertEqual(ids[sp.marker + 1 : sp.stop], tokenizer.convert_tokens_to_ids(hdr))
 
         # Observation-to-assistant boundary check must also guard PostThinkDirect <think> opener
@@ -615,7 +615,7 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
                 for span_id in result['tape']['turn']:
                     span = deepcopy(raw['spans'][span_id])
                     span['requested_bank'] = span['requested_bank'].replace('Result', 'Read')
-                    span['text'] = span['text'].replace(' RESULT]', ' READ]').replace('<result>', '<sql>').replace('</result', '</sql').replace('RETURN rows', 'SELECT 1;')
+                    span['text'] = span['text'].replace(' Result]', ' Read]').replace('<result>', '<sql>').replace('</result', '</sql').replace('RETURN rows', 'SELECT 1;')
                     span['token_ids'] = list(span['text'].encode())
                     read_turn.append(len(raw['spans']))
                     raw['spans'].append(span)
@@ -632,10 +632,12 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
             index = {t.fixture: t for t in tapes if t.world_id == 2}
             with self.subTest(post=post), patch('mech_interp.scopes.head_and_patchscope.HeadAndPatchscopeAnalyzer') as cls:
                 analyzer = cls.return_value
-                analyzer._resolve_single_token_id.side_effect = {' RESULT': 1, ' ABSTAIN': 2, ' READ': 3}.__getitem__
+                analyzer.w_u_eff = torch.zeros(4, 1)
                 attribution = analyzer.compute_full_head_and_source_attribution
                 attribution.return_value = {'gqa_heads': [SimpleNamespace(layer=7, head_idx=0, head_dla=2.)]}
-                scores, receipt = _operational_habit_head_dla(meta, tokenizer, object(), {2}, {7, 9}, 22)
+                with patch('portia_schemas.sql_modes.require_mode_token_id', side_effect=lambda _t, mode, _n:
+                           {'Result': 1, 'Abstain': 2, 'Read': 3}[mode]):
+                    scores, receipt = _operational_habit_head_dla(meta, tokenizer, object(), {2}, {7, 9}, 22)
                 self.assertAlmostEqual(scores[7, 0], 2.9)
                 self.assertEqual(receipt['missing_prior_banks'], [])
                 self.assertEqual(len(receipt['samples']), 2)
@@ -644,8 +646,21 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
                     pos = tape.cursor('router')
                     self.assertEqual(call.kwargs['input_ids_override'], list(tape.ids[:pos + 1]))
                     self.assertEqual(call.kwargs['token_pos'], pos)
-                    self.assertEqual(call.kwargs['cand_a_id'], {'READ': 3, 'ABSTAIN': 2}[sample['candidate']])
+                    self.assertEqual(call.kwargs['cand_a_id'], {'Read': 3, 'Hold': 2}[sample['candidate']])
                     self.assertEqual(call.kwargs['cand_b_id'], 1)
+
+    def test_typed_abstain_fisher_obligation_reads_the_wire_named_hold_row(self):
+        from mech_interp.circuit_gpu_fitter.fisher.induction import resolve_obligation_readout_unit
+
+        # Rust checkpoint geometry names the rows by wire spelling, but the
+        # obligation and its explicit mixture keys are serialized Mode variants.
+        geom = {"norm_weight": [1., 1.], "named_token_unembeddings": {"Hold": [1., 0.], "Read": [0., 1.]}}
+        meta = {"model_family": "Qwen/Qwen3-0.6B"}
+        row = resolve_obligation_readout_unit(
+            {"expected_mode": "Abstain"}, geom,
+            {"Abstain": {"explicit_neg_weights": {"Read": 1.}}}, meta=meta,
+        )
+        torch.testing.assert_close(row, torch.tensor([1., -1.]) / 2**0.5)
 
     def test_chunked_vocab_gram_cholesky_matches_exact_gram(self) -> None:
         d, vocab = 16, 4096

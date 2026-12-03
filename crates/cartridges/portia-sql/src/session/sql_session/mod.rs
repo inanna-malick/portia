@@ -1,7 +1,7 @@
 //! Multi-database session driver (`LiveSqlSessionDriver`) powered by [`crate::SqlxMultiDbBackend`],
 //! disjoint `Mode::Probe` (`SHOW TABLES;` / `DESCRIBE <table>;`) vs `Mode::Read` (`SELECT ...`) execution,
 //! lifetime-partitioned [`TaskEpistemicState`], streaming query budgets, cooperative cancellation,
-//! and out-of-context `[MODE: WRITE]` operator confirmation (`Approve | Veto | Revise(note)` + `yolo`).
+//! and out-of-context `[MODE: Write]` operator confirmation (`Approve | Veto | Revise(note)` + `yolo`).
 
 mod ask_exec;
 mod epoch_state;

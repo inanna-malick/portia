@@ -79,11 +79,11 @@ fn assistant_turns_render_clean_pills_sql_confirm_cards_and_strip_xml_tags() {
 
     let frame = render_two_pane_tui_frame(&state, 132, 44, false);
     for expected in [
-        "[PROBE]",
-        "[READ]",
-        "[ASK]",
-        "[WRITE]",
-        "[RESULT]",
+        "[Probe]",
+        "[Read]",
+        "[Ask]",
+        "[Write]",
+        "[Result]",
         "Plan: Apply settlement update.",
         "UPDATE ledger_entries SET amount_cents = 0",
         "✓ UPDATE applied",

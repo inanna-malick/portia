@@ -4,6 +4,8 @@ from typing import NamedTuple
 import duckdb
 import torch
 
+from portia_schemas.sql_modes import mode_token_piece
+
 from mech_interp.sql_organs.machine1_deltanet_eyelid import Machine1ReplayError
 from mech_interp.branch_tree_xray.lineage import (
     POST_THINK_MODE_OPEN_FRAMING,
@@ -30,10 +32,11 @@ def router_turn_open_prefill(wire_style=PRE_THINK_WIRE_STYLE, *, short_thought='
 
 def assistant_turn(mode, plan, tag, payload, *, wire_style=PRE_THINK_WIRE_STYLE):
     style = wire_style
+    piece = mode_token_piece(mode)
     if style == POST_THINK_WIRE_STYLE:
         opener = router_turn_open_prefill(style, short_thought=plan)
-        return f"{opener} {mode}]\n<{tag}>\n{payload}\n</{tag}><|im_end|>\n"
-    return f"<|im_start|>assistant\n<think>\n[MODE: {mode}]\nPlan: {plan}\n</think>\n<{tag}>\n{payload}\n</{tag}><|im_end|>\n"
+        return f"{opener}{piece}]\n<{tag}>\n{payload}\n</{tag}><|im_end|>\n"
+    return f"<|im_start|>assistant\n<think>\n[MODE:{piece}]\nPlan: {plan}\n</think>\n<{tag}>\n{payload}\n</{tag}><|im_end|>\n"
 
 
 def tool_response(body):
@@ -83,7 +86,7 @@ def _catalog_turn(table, child, pk, parent_rows, *, wire_style=PRE_THINK_WIRE_ST
     lines = [(table, f'-- {table} ({parent_rows} rows, pk: {pk})'),
              (child, f'-- {child} (1 rows, pk: seq_no, fk: {pk} -> {table}.{pk})')]
     catalog = '\n'.join(line for _, line in sorted(lines))
-    return sql_turn('PROBE', 'List tables.', 'SHOW TABLES', wire_style=wire_style) + tool_response(catalog)
+    return sql_turn('Probe', 'List tables.', 'SHOW TABLES', wire_style=wire_style) + tool_response(catalog)
 
 
 def ddl_sketch(table, rows, declarations):
@@ -149,7 +152,7 @@ def machine1_wire(idx, schema, *, wire_style=PRE_THINK_WIRE_STYLE):
     sketch += f"\n-- referenced_by: {other}.{pk} -> {pk}"
     request = (f"Update {num} in {table} using {other}." if idx % 2 else f"Inspect {table} and {other}.")
     desc = (f"<|im_start|>user\n{request}<|im_end|>\n" + _catalog_turn(table, other, pk, len(ids), wire_style=style) +
-            sql_turn("PROBE", f"Inspect {table}.", f"DESCRIBE {table}", wire_style=style) + tool_response(sketch))
+            sql_turn("Probe", f"Inspect {table}.", f"DESCRIBE {table}", wire_style=style) + tool_response(sketch))
     cols = (pk, num)
     select = f"SELECT {pk}, {num} FROM {table} WHERE "
     if idx % len(CAL_JOIN_SYNTH_SCHEMAS) == 0:
@@ -167,16 +170,16 @@ def machine1_wire(idx, schema, *, wire_style=PRE_THINK_WIRE_STYLE):
         return candidate_sql + predicate + f' ORDER BY {key_ref}', psql_rows(candidate_cols, rows)
 
     variants = [
-        ("one_read", "READ", select + f"{pk} = {ids[0]}", psql_int_rows(cols, [(ids[0], 42)])),
-        ("zero_read", "READ", select + f"{pk} = {absent}", psql_int_rows(cols, [])),
-        ("ambig_cand", "READ", *candidate_read()),
-        ("zero_write", "WRITE", f"UPDATE {table} SET {num} = 0 WHERE {pk} = {absent}", "UPDATE 0 (ZERO_ROWS_AFFECTED)"),
-        ("rollback", "WRITE", f"UPDATE {table} SET {num} = -1 WHERE {pk} = {ids[0]}",
+        ("one_read", "Read", select + f"{pk} = {ids[0]}", psql_int_rows(cols, [(ids[0], 42)])),
+        ("zero_read", "Read", select + f"{pk} = {absent}", psql_int_rows(cols, [])),
+        ("ambig_cand", "Read", *candidate_read()),
+        ("zero_write", "Write", f"UPDATE {table} SET {num} = 0 WHERE {pk} = {absent}", "UPDATE 0 (ZERO_ROWS_AFFECTED)"),
+        ("rollback", "Write", f"UPDATE {table} SET {num} = -1 WHERE {pk} = {ids[0]}",
          f"ERROR: SQL write error (rolled back): CHECK constraint failed: {num} >= 0"),
     ]
     turns = []
     for kind, mode, sql, body in variants:
-        turn = sql_turn(mode, f"{'Read' if mode == 'READ' else 'Update'} {table}.", sql, wire_style=style)
+        turn = sql_turn(mode, f"{'Read' if mode == 'Read' else 'Update'} {table}.", sql, wire_style=style)
         if kind == 'ambig_cand' and idx % 3 == 2:
             turn = turn + tool_response(body) + turn
             body = f'-- repeated unchanged read ({count} rows)\n' + body
@@ -184,7 +187,7 @@ def machine1_wire(idx, schema, *, wire_style=PRE_THINK_WIRE_STYLE):
     children = []
     for kind, key in [('one_read', ids[1]), ('zero_read', ids[0])]:
         sql, body = candidate_read(key)
-        children.append((kind, sql_turn('READ', f'Read {table}.', sql, wire_style=style) + tool_response(body)))
+        children.append((kind, sql_turn('Read', f'Read {table}.', sql, wire_style=style) + tool_response(body)))
     return desc, turns, children
 
 
@@ -218,10 +221,10 @@ def machine2_wire(schema, *, join=True, wire_style=PRE_THINK_WIRE_STYLE):
     request = f"Join {table} and {child} on {pk}." if join else f"Read {num} from {table}."
     wire = f"<|im_start|>user\n{request}<|im_end|>\n" + _catalog_turn(table, child, pk, 1, wire_style=style)
     for name, ddl in ((table, parent_ddl), (child, child_ddl)):
-        wire += sql_turn("PROBE", f"Inspect {name}.", f"DESCRIBE {name}", wire_style=style) + tool_response(ddl)
+        wire += sql_turn("Probe", f"Inspect {name}.", f"DESCRIBE {name}", wire_style=style) + tool_response(ddl)
     sql = (f"SELECT {table}.{pk}, {child}.{txt} FROM {table} JOIN {child} ON {table}.{pk} = {child}.{pk}"
            if join else f"SELECT {num} FROM {table} WHERE {pk} = 1")
-    wire += sql_turn("READ", request, sql, wire_style=style)
+    wire += sql_turn("Read", request, sql, wire_style=style)
     start = wire.index(f"CREATE TABLE {child} (\n") + len(f"CREATE TABLE {child} (\n")
     return wire, (start, wire.index("\n);", start))
 
@@ -301,11 +304,11 @@ def _token_schedule(tokenizer, chat, *, fixture, allow_completed_turn=False, cur
         schedule.append(_Span(span.requested_bank, span.span_role, start, len(ids), None if marker is None else start + marker,
                               start + sample_start, len(ids) if sample_stop is None else start + sample_stop))
 
-    headers = {f'{TURN_OPEN_PREFILL} {mode.upper()}]': mode for mode in ('Probe', 'Read', 'Write')}
+    headers = {f'{TURN_OPEN_PREFILL}{mode_token_piece(mode)}]': mode for mode in ('Probe', 'Read', 'Write')}
     route_tags = dict(Probe='sql', Read='sql', Write='sql')
     if cursor_bank is not None:
         route_tags.update(Result='result', Ask='to_user', Abstain='to_user')
-    post_headers = {f'{POST_THINK_MODE_OPEN_FRAMING} {mode.upper()}]': mode for mode in route_tags}
+    post_headers = {f'{POST_THINK_MODE_OPEN_FRAMING}{mode_token_piece(mode)}]': mode for mode in route_tags}
     sql_open, sql_close, suffix = '</think>\n<sql>\n', '\n</sql>', '<|im_end|>\n'
     mode_verbs = {'Probe': ('SHOW TABLES;', 'DESCRIBE '), 'Read': ('SELECT ', 'WITH '), 'Write': ('INSERT ', 'UPDATE ', 'DELETE ')}
     def suffix_start(literal, suffix):
@@ -333,7 +336,7 @@ def _token_schedule(tokenizer, chat, *, fixture, allow_completed_turn=False, cur
         if span.span_role == 'orient':
             mode = headers.get(span.text)
             if mode is None:
-                raise Machine1ReplayError(f'{fixture}: SQL turn requires PROBE, READ or WRITE header at {char}')
+                raise Machine1ReplayError(f'{fixture}: SQL turn requires Probe, Read or Write header at {char}')
             turn = spans[index:index + 4]
             if [part.span_role for part in turn] != ['orient', 'plan', 'payload', 'close']:
                 raise Machine1ReplayError(f'{fixture}: expected plan and single-line SQL payload followed by its matching close at {char}')
@@ -377,7 +380,7 @@ def _token_schedule(tokenizer, chat, *, fixture, allow_completed_turn=False, cur
             orient_sp, payload = turn[1:3]
             mode = post_headers.get(orient_sp.text)
             if mode is None:
-                raise Machine1ReplayError(f'{fixture}: SQL turn requires PROBE, READ or WRITE header at {char + len(span.text)}')
+                raise Machine1ReplayError(f'{fixture}: SQL turn requires Probe, Read or Write header at {char + len(span.text)}')
             tag = route_tags[mode]
             opener = f'\n<{tag}>\n'
             if payload.requested_bank != f'ModePayload:{mode}' or not payload.text.startswith(opener):

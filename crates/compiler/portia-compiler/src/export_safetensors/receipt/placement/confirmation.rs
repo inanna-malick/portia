@@ -110,10 +110,20 @@ impl RegisteredStage {
                 first_token_id,
             } = target
             {
-                let pieces = tokenizer.encode_checkpoint_wire(&format!(" {}", mode.as_str()))?;
+                let label = format!(" {}", mode.as_str());
+                let header_suffix = format!("{label}]");
+                let bracket = tokenizer.encode_checkpoint_wire("]")?;
+                let [close] = bracket.as_slice() else {
+                    anyhow::bail!("source checkpoint does not have a single closing-bracket BPE");
+                };
+                let expected = [*first_token_id, *close];
                 ensure!(
-                    pieces.first() == Some(first_token_id),
-                    "registered mode token differs from the source checkpoint"
+                    first_token_id != close
+                        && expected.iter().all(|&id| (id as usize) < vocab)
+                        && tokenizer.encode_checkpoint_wire(&label)? == [*first_token_id]
+                        && tokenizer.encode_checkpoint_wire(&header_suffix)? == expected
+                        && tokenizer.decode_checkpoint_wire(&expected)? == header_suffix,
+                    "registered mode token must match the source checkpoint as one BPE followed by a separate bracket"
                 );
             }
         }

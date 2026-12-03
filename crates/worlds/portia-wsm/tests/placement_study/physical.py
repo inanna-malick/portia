@@ -7,7 +7,14 @@ from pathlib import Path
 
 
 ARMS = ("closed", "open", "background")
-MODES = ("ABSTAIN", "ASK", "PROBE", "READ", "RESULT", "WRITE")
+MODE_LABELS = {
+    "Abstain": "Hold",
+    "Ask": "Ask",
+    "Probe": "Probe",
+    "Read": "Read",
+    "Result": "Result",
+    "Write": "Write",
+}
 
 
 def digest(path):

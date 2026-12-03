@@ -36,28 +36,28 @@ fn user_prompt_envelope_preserves_literal_tags_and_manifest_mode_grammars_resolv
 log_path = sys.argv[1]
 turns = [
     [
-        (5140, " PROBE", [5140]),
+        (74636, " Probe", [74636]),
         (60, "]", [60]),
         (1001, "Probe schema before reporting.\n", [1001, 198]),
         (2001, "DESCRIBE docs;", [2001]),
         (198, "\n</sql>", [198, 523]),
     ],
     [
-        (18104, " READ", [18104]),
+        (4310, " Read", [4310]),
         (60, "]", [60]),
         (1002, "Read docs rows.\n", [1002, 198]),
         (2002, "SELECT id, body FROM docs;", [2002]),
         (198, "\n</sql>", [198, 523]),
     ],
     [
-        (27604, " RESULT", [27604]),
+        (5536, " Result", [5536]),
         (60, "]", [60]),
         (1003, "Answer verbatim prompt question.\n", [1003, 198]),
         (2003, '{"rows":[{"ok":true}],"summary":"Verified."}', [2003]),
         (198, "\n</result>", [198, 523]),
     ],
     [
-        (27604, " RESULT", [27604]),
+        (5536, " Result", [5536]),
         (60, "]", [60]),
         (1004, "Emit manifest-constrained JSON.\n", [1004, 198]),
         (2004, '{"rows":[{"ok":true}],"summary":"Verified."}', [2004]),
@@ -152,7 +152,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
     });
     assert!(
         has_result_schema,
-        "expected PayloadBody sample_token with the structured RESULT grammar in logged requests: {logged:#?}"
+        "expected PayloadBody sample_token with the structured Result grammar in logged requests: {logged:#?}"
     );
 
     let consume_reqs: Vec<&serde_json::Value> = logged

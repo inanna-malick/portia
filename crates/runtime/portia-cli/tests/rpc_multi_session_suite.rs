@@ -1,5 +1,5 @@
 //! End-to-end OS-pipe integration suite for `portia-cli rpc --stdio`: concurrent stateful SQL
-//! sessions (`s-1`, `s-2`), `[MODE: ASK]` coroutine pause/resume, immediate SQLite autocommit
+//! sessions (`s-1`, `s-2`), `[MODE: Ask]` coroutine pause/resume, immediate SQLite autocommit
 //! durability while sessions remain alive, WAL-safe `VACUUM INTO` sandbox isolation with
 //! uncheckpointed `-wal` frames, and forensic `CartridgeBank` + L2-norm dumps.
 
@@ -27,23 +27,23 @@ def turn(mode_tid, mode_str, plan_tid, plan, pay_tid, payload, close_tag):
             (198, f"\n{close_tag}", [198, 523])]
 
 WALLETS_ASK_TASK = [
-    turn(5140, "PROBE", 1001, "Inspect wallets schema.", 2001, "DESCRIBE wallets;", "</sql>"),
-    turn(18104, "READ", 1002, "Read Inanna wallet 101.", 2002, "SELECT wallet_id, holder, credits FROM wallets WHERE wallet_id = 101", "</sql>"),
-    turn(5574, "ASK", 1003, "Clarify credit increment.", 2003, "Should we add 50 credits to wallet 101?", "</to_user>"),
+    turn(74636, "Probe", 1001, "Inspect wallets schema.", 2001, "DESCRIBE wallets;", "</sql>"),
+    turn(4310, "Read", 1002, "Read Inanna wallet 101.", 2002, "SELECT wallet_id, holder, credits FROM wallets WHERE wallet_id = 101", "</sql>"),
+    turn(19814, "Ask", 1003, "Clarify credit increment.", 2003, "Should we add 50 credits to wallet 101?", "</to_user>"),
 ]
 
 WALLETS_WRITE_TASK = [
-    turn(37272, "WRITE", 1004, "Apply +50 update.", 2004, "UPDATE wallets SET credits = credits + 50 WHERE wallet_id = 101", "</sql>"),
-    turn(18104, "READ", 1005, "Verify wallet 101 balance.", 2005, "SELECT wallet_id, holder, credits FROM wallets WHERE wallet_id = 101", "</sql>"),
-    turn(27604, "RESULT", 1006, "Report 550 balance.", 2006, '{"rows": [{"wallet_id": 101, "credits": 550}], "summary": "Verified."}', "</result>"),
+    turn(9357, "Write", 1004, "Apply +50 update.", 2004, "UPDATE wallets SET credits = credits + 50 WHERE wallet_id = 101", "</sql>"),
+    turn(4310, "Read", 1005, "Verify wallet 101 balance.", 2005, "SELECT wallet_id, holder, credits FROM wallets WHERE wallet_id = 101", "</sql>"),
+    turn(5536, "Result", 1006, "Report 550 balance.", 2006, '{"rows": [{"wallet_id": 101, "credits": 550}], "summary": "Verified."}', "</result>"),
 ]
 
 INVENTORY_TASK = [
-    turn(5140, "PROBE", 1101, "Inspect inventory.", 2101, "DESCRIBE inventory;", "</sql>"),
-    turn(18104, "READ", 1102, "Read all WAL-cloned stock.", 2102, "SELECT item_id, sku, qty FROM inventory ORDER BY item_id", "</sql>"),
-    turn(37272, "WRITE", 1103, "Restock +10 in sandbox.", 2103, "UPDATE inventory SET qty = qty + 10 WHERE item_id = 1", "</sql>"),
-    turn(18104, "READ", 1104, "Verify stock.", 2104, "SELECT item_id, sku, qty FROM inventory ORDER BY item_id", "</sql>"),
-    turn(27604, "RESULT", 1105, "Report sandbox stock.", 2105, '{"rows": [{"item_id": 1, "qty": 30}], "summary": "Verified."}', "</result>"),
+    turn(74636, "Probe", 1101, "Inspect inventory.", 2101, "DESCRIBE inventory;", "</sql>"),
+    turn(4310, "Read", 1102, "Read all WAL-cloned stock.", 2102, "SELECT item_id, sku, qty FROM inventory ORDER BY item_id", "</sql>"),
+    turn(9357, "Write", 1103, "Restock +10 in sandbox.", 2103, "UPDATE inventory SET qty = qty + 10 WHERE item_id = 1", "</sql>"),
+    turn(4310, "Read", 1104, "Verify stock.", 2104, "SELECT item_id, sku, qty FROM inventory ORDER BY item_id", "</sql>"),
+    turn(5536, "Result", 1105, "Report sandbox stock.", 2105, '{"rows": [{"item_id": 1, "qty": 30}], "summary": "Verified."}', "</result>"),
 ]
 
 slots = {}
@@ -235,7 +235,7 @@ fn rpc_stdio_server_manages_concurrent_sessions_autocommit_wal_backup_and_forens
         json!("Should we add 50 credits to wallet 101?")
     );
 
-    // Follow-up user reply on warm `s-1` pauses on out-of-context `[MODE: WRITE]` confirmation while `s-2` runs concurrently!
+    // Follow-up user reply on warm `s-1` pauses on out-of-context `[MODE: Write]` confirmation while `s-2` runs concurrently!
     let s1_write_pause = client.call_ok(
         "session.prompt",
         json!({ "session_id": "s-1", "prompt": "wallets_write: Yes, add +50 credits to wallet 101." }),
@@ -265,7 +265,7 @@ fn rpc_stdio_server_manages_concurrent_sessions_autocommit_wal_backup_and_forens
     let s1_done = client.call_ok("session.resume", json!({ "session_id": "s-1", "decision": "ALLOW" }));
     assert_eq!(s1_done["status"], json!("completed"));
     assert_eq!(s1_done["writes_committed"], json!(1));
-    assert_eq!(s1_done["turns"][2]["mode"], json!("RESULT"));
+    assert_eq!(s1_done["turns"][2]["mode"], json!("Result"));
 
     let ext_db = SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(wallets_db), false).unwrap();
     let live_credits = ext_db

@@ -42,15 +42,15 @@ fn streaming_turn_starts_pending_transitions_on_finalize_and_rollback_clears_kv_
         pen: PenOwner::RouterPen,
         producer_bank: Some(CartridgeBank::OrientTrunk),
         consumer_bank: CartridgeBank::OrientTrunk,
-        text: " READ]".to_string(),
-        token_ids: vec![18104, 60],
+        text: " Read]".to_string(),
+        token_ids: vec![4310, 60],
     };
     state.apply_relay_stream_event(
         0,
         &RelayStreamEvent::TrunkTokenStepped {
             phase_after: RelayPhase::PostModePrefill,
             selected_mode: Some(Mode::Read),
-            piece: " READ]".to_string(),
+            piece: " Read]".to_string(),
             span: partial_span.clone(),
             plan_so_far: "Partial plan".to_string(),
             payload_so_far: "SELECT 1".to_string(),
@@ -109,7 +109,7 @@ fn streaming_turn_starts_pending_transitions_on_finalize_and_rollback_clears_kv_
             pen: PenOwner::RouterPen,
             producer_bank: Some(CartridgeBank::OrientTrunk),
             consumer_bank: CartridgeBank::OrientTrunk,
-            text: " READ]".to_string(),
+            text: " Read]".to_string(),
             token_ids: vec![2],
         },
         PenSpanRecord {
@@ -241,7 +241,7 @@ fn reset_clears_preview_rows_and_trace_drawer_records_prefill_and_mode_plan_bank
     assert_eq!(epochs.len(), 3);
     assert!(epochs[0].mount_reason.contains("Prefill:User"));
     assert!(epochs[1].mount_reason.contains("Prefill:Schema"));
-    assert!(epochs[2].mount_reason.contains("ModePlan(READ)"));
+    assert!(epochs[2].mount_reason.contains("ModePlan(Read)"));
     let cards = summarize_loaded_cartridge_rack(&state);
     assert!(cards[2].is_currently_mounted);
 

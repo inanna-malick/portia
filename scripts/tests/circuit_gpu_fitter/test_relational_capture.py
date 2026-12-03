@@ -47,7 +47,7 @@ def read_tape(world, join, entry="warm", *, with_rows=False):
         span('Prefill:ToolObs', 'tool_obs', '<tool_response>fee | $12\n(1 row)</tool_response>')
     history_size = len(spans)
     span('Base', 'think', '<think>確認</think>')
-    orient = span('OrientTrunk', 'orient', '[MODE: READ]', 5)
+    orient = span('OrientTrunk', 'orient', '[MODE: Read]', 5)
     sql = 'SELECT f."金額" FROM fees AS f' + (' JOIN paid AS p ON p.id=f.id' if join else '') + ';'
     payload = span('ModePayload:Read', 'payload', '<sql>\n' + sql + '\n</sql')
     span('Base', 'close', '><|im_end|>\n')

@@ -12,7 +12,7 @@ use portia_core::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Explicit policy governing how conversational chitchat `[MODE: ASK]` turns behave (`|Type| == |ValidStates|`).
+/// Explicit policy governing how conversational chitchat `[MODE: Ask]` turns behave (`|Type| == |ValidStates|`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AskChitchatPolicy {
     /// Interactive CLI / REPL / TUI default: a conversational chitchat `Mode::Ask` (`YieldToPrompt`)

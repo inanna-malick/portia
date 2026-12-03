@@ -1049,8 +1049,8 @@ class StageForwardTests(unittest.TestCase):
         self.assertEqual(think["stop_reason"], {"kind": "stop_token", "token_id": 248069})
         cursor = request("prefill", bank="OrientTrunk", text="\n\n[MODE:")
         self.assertEqual(cursor["token_ids"], [271, 58, 22098, 25])
-        labels = [" PROBE]", " READ]", " WRITE]", " ASK]", " RESULT]", " ABSTAIN]"]
-        self.assertEqual(constrained("OrientTrunk", "RouterPen", "ModeLabel", {"LiteralSet": labels}, "]"), " PROBE]")
+        from tests.hf_release.sql_tokenizer import MODE_LABELS
+        self.assertEqual(constrained("OrientTrunk", "RouterPen", "ModeLabel", {"LiteralSet": MODE_LABELS}, "]"), " Probe]")
         request("prefill", bank="ModePayload:Probe", text="\n<sql>\n")
         self.assertEqual(constrained("ModePayload:Probe", "PayloadPen", "PayloadBody",
                                      {"LarkGrammar": 'start: "SHOW TABLES;"'}, ";"), "SHOW TABLES;")
@@ -1155,8 +1155,8 @@ def write_sql_checkpoint(path, tokenizer_snapshot=None, *, clipboard_host=False,
             period, = tokenizer.encode(".", add_special_tokens=False)
             emb[newline, 31] = 2.
             model.lm_head.weight[period, 31] = 32.
-            for mode, marker in [(" PROBE]", USER_ROLE), (" READ]", "CREATE TABLE"), (" RESULT]", " rows)"),
-                                 (" ASK]", "0 rows)"), (" WRITE]", "SELECT"), (" ABSTAIN]", "DESCRIBE")]:
+            for mode, marker in [(" Probe]", USER_ROLE), (" Read]", "CREATE TABLE"), (" Result]", " rows)"),
+                                 (" Ask]", "0 rows)"), (" Write]", "SELECT"), (" Hold]", "DESCRIBE")]:
                 model.lm_head.weight[ids[mode][0], 14 + markers.index(marker)] = 4.
     model.save_pretrained(path)
     record = {

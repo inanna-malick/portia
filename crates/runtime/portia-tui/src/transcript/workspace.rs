@@ -15,12 +15,12 @@ use portia_sql::{format_abstain_payload_for_display, format_ask_payload_for_disp
 
 fn mode_pill(mode: Mode) -> (&'static str, Color) {
     match mode {
-        Mode::Probe => ("[PROBE]", Color::Cyan),
-        Mode::Read => ("[READ]", Color::Cyan),
-        Mode::Ask => ("[ASK]", Color::Magenta),
-        Mode::Write => ("[WRITE]", Color::Yellow),
-        Mode::Result => ("[RESULT]", Color::Green),
-        Mode::Abstain => ("[ABSTAIN]", Color::Red),
+        Mode::Probe => ("[Probe]", Color::Cyan),
+        Mode::Read => ("[Read]", Color::Cyan),
+        Mode::Ask => ("[Ask]", Color::Magenta),
+        Mode::Write => ("[Write]", Color::Yellow),
+        Mode::Result => ("[Result]", Color::Green),
+        Mode::Abstain => ("[Hold]", Color::Red),
     }
 }
 

@@ -653,7 +653,7 @@ fn post_think_direct_chatml_history_roundtrips_and_skips_empty_plan_obligations(
     wire = format!("{framing}SHOW TABLES;{close_tag}{TURN_CLOSE_SUFFIX}");
     wire.push_str("<|im_start|>user\n<tool_response>\n-- orders (3 rows, cols: id, status)\n</tool_response><|im_end|>\n");
     // Also include a PostThinkDirect block whose <thinking> lacks a trailing newline and a PreThinkWithPlan block:
-    wire.push_str("<|im_start|>assistant\n<think>\nInline thought without trailing newline.</think>\n\n[MODE: READ]\n<sql>\nSELECT id FROM orders;\n</sql><|im_end|>\n");
+    wire.push_str("<|im_start|>assistant\n<think>\nInline thought without trailing newline.</think>\n\n[MODE: Read]\n<sql>\nSELECT id FROM orders;\n</sql><|im_end|>\n");
     wire.push_str("<|im_start|>user\n<tool_response>\nid\n--\n1\n(1 row)\n</tool_response><|im_end|>\n");
     let (pre_framing, pre_close) = format_assistant_turn_payload_framing_with_style(
         "",

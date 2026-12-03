@@ -29,6 +29,49 @@ def report_with(verdict):
             "episodes": [{"episode_index": 0, "tree_id": "eval-0", "nodes": [node]}], "retained_failures": []}
 
 
+class SqlModeWireTests(unittest.TestCase):
+    def test_readouts_require_exact_label_and_distinct_bracket_on_both_vocabularies(self):
+        from portia_schemas.sql_modes import (
+            MODE_FROM_WIRE, MODE_TOKEN_IDS_QWEN3, MODE_TOKEN_IDS_QWEN35, mode_token_piece, resolve_mode_token_ids,
+        )
+
+        self.assertEqual(MODE_FROM_WIRE["Hold"], "Abstain")
+        for rejected in ("Abstain", "ABSTAIN", "READ"):
+            self.assertNotIn(rejected, MODE_FROM_WIRE)
+        for table, expected in (
+            (MODE_TOKEN_IDS_QWEN3, (77278, 4457, 20437, 9645, 5714, 22749)),
+            (MODE_TOKEN_IDS_QWEN35, (74636, 4310, 19814, 9357, 5536, 22041)),
+        ):
+            with self.subTest(expected=expected):
+                self.assertEqual(tuple(table.values()), expected)
+                pieces = {tid: mode_token_piece(mode) for mode, tid in table.items()}
+                pieces[60] = "]"
+
+                class Tokenizer:
+                    fused = False
+
+                    def encode(self, text, *, add_special_tokens):
+                        if self.fused and text == " Hold]":
+                            return [11]
+                        for tid, piece in pieces.items():
+                            if text == piece:
+                                return [tid]
+                            if text == piece + "]":
+                                return [tid, 60]
+                        return []
+
+                    def decode(self, ids):
+                        return "".join(pieces[tid] for tid in ids)
+
+                tokenizer = Tokenizer()
+                self.assertEqual(resolve_mode_token_ids(tokenizer, max(expected) + 1, require_all=True), table)
+                tokenizer.fused = True
+                self.assertEqual(resolve_mode_token_ids(tokenizer, max(expected) + 1),
+                                 {mode: tid for mode, tid in table.items() if mode != "Abstain"})
+                with self.assertRaisesRegex(ValueError, "Hold.*standalone bracket"):
+                    resolve_mode_token_ids(tokenizer, max(expected) + 1, require_all=True)
+
+
 class NurseryTests(unittest.TestCase):
     def test_outcomes_preserve_grade_rubric_and_lineage(self):
         for wire, kind, passed, failure in (
@@ -36,7 +79,7 @@ class NurseryTests(unittest.TestCase):
             ({"cleared": {"codes": ["extra_projection"]}}, "cleared", True, None),
             ({"failed": {"failure": "missing_table_read"}}, "failed", False, "missing_table_read"),
             ({"failed": {"failure": {"evaluation": "sqlite error"}}}, "failed", False, "evaluation"),
-            ({"failed": {"failure": {"wrong_terminal_mode": {"expected": "Read", "actual": "ASK"}}}},
+            ({"failed": {"failure": {"wrong_terminal_mode": {"expected": "Read", "actual": "Ask"}}}},
              "failed", False, "wrong_terminal_mode"),
         ):
             with self.subTest(wire=wire):

@@ -317,7 +317,7 @@ fn procedural_oracle_capture_harvest_records_warranted_rules_and_rejects_undersi
         .filter(|ob| ob["bank_name"] == "ModePayload:Result").collect();
     assert!(result_obligations.is_empty());
     for mode in Mode::ALL {
-        let plan_key = format!("plan_{}_close_0_198", mode.as_str().to_lowercase());
+        let plan_key = format!("plan_{}_close_0_198", mode.typed_name().to_ascii_lowercase());
         assert!(
             receipt
                 .payload_positive_counts

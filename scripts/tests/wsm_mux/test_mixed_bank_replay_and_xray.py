@@ -373,8 +373,8 @@ class _PromptSensitiveTokenizer:
             "Write",
             " Result",
             "Result",
-            " Abstain",
-            "Abstain",
+            " Hold",
+            "Hold",
             " Fulfill",
             "Fulfill",
             " Refuse",
@@ -1015,7 +1015,7 @@ class TestWsmWave2fCategoryVsSqlPatchscopePrompts(unittest.TestCase):
         open-ended Patchscope prompts and rendered table."""
         tok = _PromptSensitiveTokenizer()
         model = _build_patchscope_probe_qwen3(tok)
-        pos_tid = tok._v[" Abstain"]
+        pos_tid = tok._v[" Hold"]
         neg_tid = tok._v[" Result"]
 
         with tempfile.TemporaryDirectory() as td:
@@ -1071,7 +1071,6 @@ class TestWsmWave2fCategoryVsSqlPatchscopePrompts(unittest.TestCase):
                 _ = device
                 return model, tok, mid
 
-            fake_modes = {m: tok._v[f" {m}"] for m in ("Probe", "Read", "Ask", "Write", "Result", "Abstain")}
             cli_args = SimpleNamespace(
                 eval_json=str(sql_eval_path),
                 out_dir=str(td_p / "sql_cli_out"),
@@ -1091,7 +1090,6 @@ class TestWsmWave2fCategoryVsSqlPatchscopePrompts(unittest.TestCase):
             )
             with (
                 mock.patch.object(btx, "load_qwen_for_mech_interp", side_effect=_fake_loader),
-                mock.patch.dict(btx.__dict__, {"MODE_TOKEN_IDS_QWEN35": fake_modes}),
                 _capture_patchscope_prompts_and_tables() as (cli_prompts, cli_tables),
             ):
                 cli_summary = run_branch_xray_cli(cli_args)
@@ -1208,7 +1206,6 @@ class TestWsmWave2fCategoryVsSqlPatchscopePrompts(unittest.TestCase):
                     )
                     with (
                         mock.patch.object(btx, "load_qwen_for_mech_interp", side_effect=_fake_loader),
-                        mock.patch.dict(btx.__dict__, {"MODE_TOKEN_IDS_QWEN35": {}}),
                         _capture_patchscope_prompts_and_tables() as (cli_prompts, cli_tables),
                     ):
                         cli_summary = run_branch_xray_cli(cli_args)

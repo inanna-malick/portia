@@ -1,5 +1,5 @@
 //! End-to-end OS-pipe integration suite for `portia-cli rpc --stdio` out-of-context
-//! `[MODE: WRITE]` confirmation (`write_sql_confirm`), `[MODE: ASK]` warm-KV chitchat yield,
+//! `[MODE: Write]` confirmation (`write_sql_confirm`), `[MODE: Ask]` warm-KV chitchat yield,
 //! `ALLOW` / `DENY` / `REVISE: <note>` validation & retry, `cancel: true` (`Esc` parity),
 //! immediate SQLite autocommit durability, and native SQL result grids.
 
@@ -24,40 +24,40 @@ def turn(mode_tid, mode_str, plan_tid, plan, pay_tid, payload, close_tag):
     ]
 
 CLARIFY_STEP_1_TASK = [
-    turn(5140, "PROBE", 1001, "Inspect tickets schema.", 2001, "DESCRIBE tickets;", "</sql>"),
-    turn(18104, "READ", 1002, "Read open tickets.", 2002, "SELECT ticket_id, service, severity FROM tickets WHERE status_tag = 'OPEN' ORDER BY ticket_id", "</sql>"),
-    turn(5574, "ASK", 1003, "Disambiguate target services.", 2003, "Which open ticket IDs should be escalated to severity 0?", "</to_user>"),
+    turn(74636, "Probe", 1001, "Inspect tickets schema.", 2001, "DESCRIBE tickets;", "</sql>"),
+    turn(4310, "Read", 1002, "Read open tickets.", 2002, "SELECT ticket_id, service, severity FROM tickets WHERE status_tag = 'OPEN' ORDER BY ticket_id", "</sql>"),
+    turn(19814, "Ask", 1003, "Disambiguate target services.", 2003, "Which open ticket IDs should be escalated to severity 0?", "</to_user>"),
 ]
 
 CLARIFY_STEP_2_TASK = [
-    turn(37272, "WRITE", 1004, "Escalate selected tickets 1 and 2.", 2004, "UPDATE tickets SET severity = 0 WHERE ticket_id IN (1, 2)", "</sql>"),
-    turn(18104, "READ", 1005, "Verify escalated tickets.", 2005, "SELECT ticket_id, service, severity FROM tickets WHERE ticket_id IN (1, 2) ORDER BY ticket_id", "</sql>"),
-    turn(27604, "RESULT", 1006, "Report escalated services.", 2006, '{"rows": [{"escalated_id": 1}, {"escalated_id": 2}], "summary": "Verified."}', "</result>"),
+    turn(9357, "Write", 1004, "Escalate selected tickets 1 and 2.", 2004, "UPDATE tickets SET severity = 0 WHERE ticket_id IN (1, 2)", "</sql>"),
+    turn(4310, "Read", 1005, "Verify escalated tickets.", 2005, "SELECT ticket_id, service, severity FROM tickets WHERE ticket_id IN (1, 2) ORDER BY ticket_id", "</sql>"),
+    turn(5536, "Result", 1006, "Report escalated services.", 2006, '{"rows": [{"escalated_id": 1}, {"escalated_id": 2}], "summary": "Verified."}', "</result>"),
 ]
 
 VAULT_DENY_TASK = [
-    turn(18104, "READ", 1102, "Read ticket 3.", 2102, "SELECT ticket_id, service, severity FROM tickets WHERE ticket_id = 3", "</sql>"),
-    turn(37272, "WRITE", 1103, "Escalate vault-core ticket 3.", 2103, "UPDATE tickets SET severity = 0 WHERE ticket_id = 3", "</sql>"),
-    turn(13732, "ABSTAIN", 1104, "Respect operator DENY.", 2104, "Operator vetoed escalation on vault-core.", "</to_user>"),
+    turn(4310, "Read", 1102, "Read ticket 3.", 2102, "SELECT ticket_id, service, severity FROM tickets WHERE ticket_id = 3", "</sql>"),
+    turn(9357, "Write", 1103, "Escalate vault-core ticket 3.", 2103, "UPDATE tickets SET severity = 0 WHERE ticket_id = 3", "</sql>"),
+    turn(22041, "Hold", 1104, "Respect operator DENY.", 2104, "Operator vetoed escalation on vault-core.", "</to_user>"),
 ]
 
 VAULT_REVISE_THEN_ALLOW_TASK = [
-    turn(18104, "READ", 1202, "Read ticket 3.", 2202, "SELECT ticket_id, service, severity FROM tickets WHERE ticket_id = 3", "</sql>"),
-    turn(37272, "WRITE", 1203, "Attempt severity=1 first.", 2203, "UPDATE tickets SET severity = 1 WHERE ticket_id = 3", "</sql>"),
-    turn(37272, "WRITE", 1204, "Apply operator revision severity=0.", 2204, "UPDATE tickets SET severity = 0 WHERE ticket_id = 3", "</sql>"),
-    turn(18104, "READ", 1205, "Verify ticket 3.", 2205, "SELECT ticket_id, service, severity FROM tickets WHERE ticket_id = 3", "</sql>"),
-    turn(27604, "RESULT", 1206, "Report ticket 3 escalated.", 2206, '{"rows": [{"escalated_id": 3}], "summary": "Verified."}', "</result>"),
+    turn(4310, "Read", 1202, "Read ticket 3.", 2202, "SELECT ticket_id, service, severity FROM tickets WHERE ticket_id = 3", "</sql>"),
+    turn(9357, "Write", 1203, "Attempt severity=1 first.", 2203, "UPDATE tickets SET severity = 1 WHERE ticket_id = 3", "</sql>"),
+    turn(9357, "Write", 1204, "Apply operator revision severity=0.", 2204, "UPDATE tickets SET severity = 0 WHERE ticket_id = 3", "</sql>"),
+    turn(4310, "Read", 1205, "Verify ticket 3.", 2205, "SELECT ticket_id, service, severity FROM tickets WHERE ticket_id = 3", "</sql>"),
+    turn(5536, "Result", 1206, "Report ticket 3 escalated.", 2206, '{"rows": [{"escalated_id": 3}], "summary": "Verified."}', "</result>"),
 ]
 
 PAUSE_WARM_TASK = [
-    turn(18104, "READ", 1302, "Read ticket 3.", 2302, "SELECT ticket_id, service, severity FROM tickets WHERE ticket_id = 3", "</sql>"),
-    turn(37272, "WRITE", 1303, "Pause on DELETE for confirmation.", 2303, "DELETE FROM tickets WHERE ticket_id = 3", "</sql>"),
+    turn(4310, "Read", 1302, "Read ticket 3.", 2302, "SELECT ticket_id, service, severity FROM tickets WHERE ticket_id = 3", "</sql>"),
+    turn(9357, "Write", 1303, "Pause on DELETE for confirmation.", 2303, "DELETE FROM tickets WHERE ticket_id = 3", "</sql>"),
 ]
 
 AFTER_CANCEL_TASK = [
-    turn(5140, "PROBE", 1311, "Inspect schema cleanly after Esc cancel.", 2311, "DESCRIBE tickets;", "</sql>"),
-    turn(18104, "READ", 1312, "Read all 3 tickets.", 2312, "SELECT ticket_id, severity FROM tickets ORDER BY ticket_id", "</sql>"),
-    turn(27604, "RESULT", 1313, "Confirm all 3 severities remain 0.", 2313, '{"rows": [{"verified": true}], "summary": "Verified."}', "</result>"),
+    turn(74636, "Probe", 1311, "Inspect schema cleanly after Esc cancel.", 2311, "DESCRIBE tickets;", "</sql>"),
+    turn(4310, "Read", 1312, "Read all 3 tickets.", 2312, "SELECT ticket_id, severity FROM tickets ORDER BY ticket_id", "</sql>"),
+    turn(5536, "Result", 1313, "Confirm all 3 severities remain 0.", 2313, '{"rows": [{"verified": true}], "summary": "Verified."}', "</result>"),
 ]
 
 active_script = CLARIFY_STEP_1_TASK
@@ -184,8 +184,8 @@ fn rpc_breakpoint_views_write_confirm_revise_deny_allow_cancel_and_sql_grids() {
     assert_eq!(opened["session_id"], json!("s-2"));
     let sid = "s-2";
 
-    // (a) Conversational `[MODE: ASK]` yields cleanly to prompt (`status == "completed"`) while preserving
-    //     warm KV & probed schema, followed by out-of-context `write_sql_confirm` on `[MODE: WRITE]`.
+    // (a) Conversational `[MODE: Ask]` yields cleanly to prompt (`status == "completed"`) while preserving
+    //     warm KV & probed schema, followed by out-of-context `write_sql_confirm` on `[MODE: Write]`.
     let clar_yield = client.call_ok(
         "session.prompt",
         json!({ "session_id": sid, "prompt": "Run clarify_step_1 on open tickets." }),
@@ -196,7 +196,7 @@ fn rpc_breakpoint_views_write_confirm_revise_deny_allow_cancel_and_sql_grids() {
         json!("Which open ticket IDs should be escalated to severity 0?")
     );
     let read_trace = &clar_yield["turns"][1];
-    assert_eq!(read_trace["mode"], json!("READ"));
+    assert_eq!(read_trace["mode"], json!("Read"));
     assert_eq!(read_trace["columns"], json!(["ticket_id", "service", "severity"]));
     assert_eq!(read_trace["rows"], json!([[1, "auth-api", 2], [2, "billing-worker", 2]]));
     assert_eq!(read_trace["truncated"], json!(false));
@@ -235,7 +235,7 @@ fn rpc_breakpoint_views_write_confirm_revise_deny_allow_cancel_and_sql_grids() {
     assert_eq!(clar_done["turns"][1]["rows"], json!([[1, "auth-api", 0], [2, "billing-worker", 0]]));
     assert_eq!(read_severities_on_disk(&tickets_db), vec![(1, 0), (2, 0), (3, 2)]);
 
-    // (b) `write_sql_confirm` `decision: "DENY"` seals WRITE/ASK/RESULT and abstains without mutating disk!
+    // (b) `write_sql_confirm` `decision: "DENY"` seals Write/Ask/Result and abstains without mutating disk!
     let deny_pause = client.call_ok("session.prompt", json!({ "session_id": sid, "prompt": "Run vault_deny_task." }));
     assert_eq!(deny_pause["breakpoint"]["widget"], json!("write_sql_confirm"));
     assert_eq!(
@@ -273,7 +273,7 @@ fn rpc_breakpoint_views_write_confirm_revise_deny_allow_cancel_and_sql_grids() {
     assert_eq!(allow_done["writes_committed"], json!(1));
     assert_eq!(read_severities_on_disk(&tickets_db), vec![(1, 0), (2, 0), (3, 0)]);
 
-    // (d) `cancel: true` (`Esc` parity) aborts only the paused WRITE turn before SQL executes and leaves prior writes intact!
+    // (d) `cancel: true` (`Esc` parity) aborts only the paused Write turn before SQL executes and leaves prior writes intact!
     let cancel_pause = client.call_ok("session.prompt", json!({ "session_id": sid, "prompt": "Run pause_warm_task." }));
     assert_eq!(cancel_pause["status"], json!("awaiting_ask_reply"));
     assert_eq!(cancel_pause["breakpoint"]["sql"], json!("DELETE FROM tickets WHERE ticket_id = 3"));

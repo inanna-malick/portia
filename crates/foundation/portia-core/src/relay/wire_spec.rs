@@ -417,7 +417,7 @@ impl PayloadGrammarAutomaton for LegalModeSet {
 
 }
 
-/// Wire label of a [`Mode`] in its canonical `[MODE: …]` spelling (`"PROBE"`, `"RESULT"`, …).
+/// Wire label of a [`Mode`] in its canonical `[MODE: …]` spelling (`"Probe"`, `"Hold"`, …).
 ///
 /// Internal Rust types stay [`Mode`]; only the JSON edge is a string, and it can only be one of the
 /// six canonical labels. Rejects (at deserialization) any label that is not a `Mode`, mirroring the

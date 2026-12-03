@@ -2,7 +2,7 @@
 //!
 //! Enforces Single-Pen handoff invariants across every assistant turn:
 //! - `[MODE:` is prefilled by `HarnessPen` (`H = 0`) under `CartridgeBank::OrientTrunk`.
-//! - `RouterPen` emits the mode token(s) (`" READ"`, `" PRO" + "BE"`, etc.) and `"]"` (`tid = 60`),
+//! - `RouterPen` emits one canonical mode token (`" Read"`, `" Probe"`, etc.) and `"]"` (`tid = 60`),
 //!   all consumed under `CartridgeBank::OrientTrunk`.
 //! - At the newline `"\n"` (`tid = 198`) after `"]"`, `HarnessPen` fast-forwards `"\nPlan:"` under
 //!   `CartridgeBank::Base` and `PayloadPen` emits the single-line `Plan:` body up to `"\n"`

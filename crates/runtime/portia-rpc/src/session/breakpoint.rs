@@ -1,4 +1,4 @@
-//! Out-of-context `[MODE: WRITE]` confirmation (`WriteSqlConfirm`) and `[MODE: ASK]`
+//! Out-of-context `[MODE: Write]` confirmation (`WriteSqlConfirm`) and `[MODE: Ask]`
 //! clarification (`ConversationalClarify`) breakpoint views (`AskBreakpointView`) and
 //! algebraic `session.resume` reply resolution (`SuspendedAskResolution`) for `portia-rpc`.
 
@@ -250,7 +250,7 @@ fn resolve_conversational_clarify_action(
         | SessionResumeAction::SelectMultipleIndices(_)
         | SessionResumeAction::SelectChoices(_) => {
             bail!(
-                "current [MODE: ASK] prompt uses widget 'free_text_input' with 0 selectable options; pass 'reply'/'message' instead"
+                "current [MODE: Ask] prompt uses widget 'free_text_input' with 0 selectable options; pass 'reply'/'message' instead"
             )
         }
     }

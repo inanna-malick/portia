@@ -213,7 +213,7 @@ nix-shell --run "./target/release/portia-cli session open \
 nix-shell --run "./target/release/portia-cli session prompt s-1 \
   'Inspect bgp_incidents and set drop_rate_bps to 500 for incident 102.'"
 
-# Approve, deny, or revise a suspended `[MODE: WRITE]` confirmation breakpoint:
+# Approve, deny, or revise a suspended `[MODE: Write]` confirmation breakpoint:
 nix-shell --run "./target/release/portia-cli session resume s-1 --approve"
 
 # Run a read-only ground-truth SQL verification query directly against the session DB:

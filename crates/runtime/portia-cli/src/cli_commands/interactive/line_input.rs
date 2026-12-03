@@ -1,4 +1,4 @@
-//! Interactive `[MODE: WRITE]` confirmation & `[MODE: ASK]` clarification stdin helpers and [`LineInputFrontend`].
+//! Interactive `[MODE: Write]` confirmation & `[MODE: Ask]` clarification stdin helpers and [`LineInputFrontend`].
 
 use crate::driver::{parse_clarification_reply, AskInteractionMode};
 use anyhow::{bail, Result};
@@ -24,7 +24,7 @@ fn format_prompt_prefix(mode: &AskInteractionMode, question: &str) -> String {
             sanitize_terminal_single_line(sql)
         ),
         AskInteractionMode::ConversationalClarify => {
-            format!("[ASK]: {} -> ", sanitize_terminal_single_line(question))
+            format!("[Ask]: {} -> ", sanitize_terminal_single_line(question))
         }
     }
 }

@@ -7,7 +7,7 @@
 `Portia` supports two primary execution environments over one shared algebraic and wire spine:
 
 1. **Multi-Dialect Stateful SQL Agents (`Qwen/Qwen3.5-0.8B-Base`, `2B-Base`, `4B-Base`, `9B-Base`):**
-   - Zero-system-prompt multi-turn database discovery (`SHOW TABLES;` $\to$ `DESCRIBE <table>;`), read/write query execution across `SQLite`, `PostgreSQL`, and `MySQL`, ambiguity clarification (`ASK`), operator write confirmation (`Approve | Veto | Revise`), and structured `<result>` synthesis, evaluated against procedural $O(b^d)$ database worlds (`portia-nursery`, `portia-lab nursery`).
+   - Zero-system-prompt multi-turn database discovery (`SHOW TABLES;` $\to$ `DESCRIBE <table>;`), read/write query execution across `SQLite`, `PostgreSQL`, and `MySQL`, ambiguity clarification (`Ask`), operator write confirmation (`Approve | Veto | Revise`), and structured `<result>` synthesis, evaluated against procedural $O(b^d)$ database worlds (`portia-nursery`, `portia-lab nursery`).
 2. **Recurrent MoE Software-Engineering Agents (`thinkingmachines/Inkling-2-Mini` `Exo` Coding VM):**
    - `48`-visit recurrent `Inkling2Loop` execution over a `15`-token special-token ISA (`13` single-token `ExoChannel` tool/coordination opcodes + `2` `ExoRoleEnvelope` tokens), Held-Karp $2^N$ key-order-independent `.lark` schemas, recursive `jj`-isolated Parent-Hub multi-agent scheduling (`Fork`, `OctoMerge`, `Rewind`, `Fold`), containerized `DeepSWE v1.1` evaluation (`portia-lab gym`), and interactive single-episode surgical debugging (`portia-lab flight` + `portia-lab trace`).
 

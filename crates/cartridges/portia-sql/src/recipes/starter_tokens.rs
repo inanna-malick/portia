@@ -1,7 +1,7 @@
 //! Lexical SQL readouts, resolved at the generated BPE cursor of the loaded checkpoint.
 use super::LoweredSqlCircuitPlan;
 use anyhow::{anyhow, ensure, Context, Result};
-use portia_core::TokenId;
+use portia_core::{Mode, TokenId};
 use std::path::Path;
 use tokenizers::Tokenizer;
 
@@ -23,14 +23,12 @@ pub struct SqlRecipeTokens {
     pub(super) newlines: [TokenId; 3],
 }
 
-fn starter(tokenizer: &Tokenizer, text: &str) -> Result<TokenId> {
+fn encode_starter(tokenizer: &Tokenizer, text: &str) -> Result<tokenizers::Encoding> {
     let encoding = tokenizer
         .encode(text, false)
         .map_err(|err| anyhow!("encoding {text:?}: {err}"))?;
     let ids = encoding.get_ids();
-    let first = *ids
-        .first()
-        .with_context(|| format!("empty encoding for SQL starter {text:?}"))?;
+    ensure!(!ids.is_empty(), "empty encoding for SQL starter {text:?}");
     let decoded = tokenizer
         .decode(ids, true)
         .map_err(|err| anyhow!("decoding {text:?}: {err}"))?;
@@ -38,14 +36,17 @@ fn starter(tokenizer: &Tokenizer, text: &str) -> Result<TokenId> {
         decoded == text,
         "SQL starter {text:?} did not round-trip, decoded {decoded:?}"
     );
-    Ok(TokenId::new(first))
+    Ok(encoding)
+}
+
+fn starter(tokenizer: &Tokenizer, text: &str) -> Result<TokenId> {
+    Ok(TokenId::new(encode_starter(tokenizer, text)?.get_ids()[0]))
 }
 
 impl SqlRecipeTokens {
     pub fn resolve(tokenizer: &Tokenizer) -> Result<Self> {
         let id = |text: &str| starter(tokenizer, text);
-        let contrast = |promote: &str, suppress: &[&str]| -> Result<Contrast> {
-            let promote = id(promote)?;
+        let contrast_for = |promote: TokenId, suppress: &[&str]| -> Result<Contrast> {
             let suppress: Vec<_> = suppress
                 .iter()
                 .map(|text| id(text))
@@ -56,6 +57,7 @@ impl SqlRecipeTokens {
             );
             Ok(Contrast { promote, suppress })
         };
+        let contrast = |promote, suppress: &[&str]| contrast_for(id(promote)?, suppress);
         // The branch belongs to the complete Result directive: BPE may straddle the
         // separator or encode the shared prefix as several tokens.
         let result = |directive: &str| -> Result<tokenizers::Encoding> {
@@ -89,9 +91,12 @@ impl SqlRecipeTokens {
                 "Result token diverges before its directive"
             );
         }
+        let hold = format!(" {}", Mode::Abstain.as_str());
+        let hold_encoding = encode_starter(tokenizer, &hold)?;
+        ensure!(hold_encoding.get_ids().len() == 1, "Plan Hold starter must be exactly one BPE");
         Ok(Self {
-            plan_abstain: contrast(
-                " Abst",
+            plan_abstain: contrast_for(
+                TokenId::new(hold_encoding.get_ids()[0]),
                 &[" I", " The", " Proceed", " Set", " Update", " Confirm"],
             )?,
             payload_abstain: contrast("The", &["SELECT", "UPDATE", "INSERT", "DELETE"])?,

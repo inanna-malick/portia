@@ -621,7 +621,7 @@ pub fn diagnose_failed_scenario_packet(
 ) -> Result<OpenAiCoronerDiagnosis> {
     let system_prompt = "You are the Portia Trajectory Coroner & Router Shrink Advisor. \
         Analyze the failed SQL scenario-tree node and pinpoint the FIRST turn index where the \
-        agent's chosen mode (`PROBE`, `READ`, `ASK`, `WRITE`, `RESULT`, `ABSTAIN`) or SQL payload \
+        agent's chosen mode (`Probe`, `Read`, `Ask`, `Write`, `Result`, `Hold`) or SQL payload \
         diverged from the expected oracle behavior. Reply with STRICT JSON ONLY:\n\
         {\"divergence_turn_index\": 0, \"observed_mode\": \"WRITE\", \"expected_mode\": \"READ\", \
          \"root_cause\": \"...\", \"shrink_contrast_hint\": \"...\"}";

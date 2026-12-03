@@ -4,7 +4,7 @@
 
 use portia_core::coords::LayerMap;
 use portia_core::bpe::{TOKEN_CLOSE_BRACKET, TOKEN_DOUBLE_NEWLINE, TOKEN_NEWLINE};
-use portia_core::proptest_support::qwen_token_fixtures::{TOKEN_CONT_AIN, TOKEN_CONT_BE, TOKEN_CONT_K, TOKEN_CONT_ST, TOKEN_SPACE_AB, TOKEN_SPACE_AS, TOKEN_SPACE_PRO, TOKEN_SPACE_READ, TOKEN_SPACE_RESULT, TOKEN_SPACE_WRITE};
+use portia_core::proptest_support::qwen_token_fixtures::qwen35_mode_token_id;
 use portia_core::relay::{BankResolutionPolicy, GenerateRawTokensReply, GenerateRawTokensRequest, RelayPhase};
 use portia_core::{
     CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, LayerIndex, NormalizedWireChunk,
@@ -142,21 +142,16 @@ impl ScriptedWorker {
     }
 }
 
-pub fn mode_tokens(mode: Mode) -> Vec<(u32, &'static str)> {
-    let mut v = match mode {
-        Mode::Probe => vec![(TOKEN_SPACE_PRO, " PRO"), (TOKEN_CONT_BE, "BE")],
-        Mode::Read => vec![(TOKEN_SPACE_READ, " READ")],
-        Mode::Ask => vec![(TOKEN_SPACE_AS, " AS"), (TOKEN_CONT_K, "K")],
-        Mode::Write => vec![(TOKEN_SPACE_WRITE, " WRITE")],
-        Mode::Result => vec![(TOKEN_SPACE_RESULT, " RESULT")],
-        Mode::Abstain => vec![
-            (TOKEN_SPACE_AB, " AB"),
-            (TOKEN_CONT_ST, "ST"),
-            (TOKEN_CONT_AIN, "AIN"),
-        ],
+pub fn mode_tokens(mode: Mode) -> [(u32, &'static str); 2] {
+    let piece = match mode {
+        Mode::Probe => " Probe",
+        Mode::Read => " Read",
+        Mode::Ask => " Ask",
+        Mode::Write => " Write",
+        Mode::Result => " Result",
+        Mode::Abstain => " Hold",
     };
-    v.push((TOKEN_CLOSE_BRACKET, "]"));
-    v
+    [(qwen35_mode_token_id(mode), piece), (TOKEN_CLOSE_BRACKET, "]")]
 }
 
 impl WorkerTransport for ScriptedWorker {

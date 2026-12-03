@@ -4,6 +4,7 @@ from __future__ import annotations
 from .. import fisher as _pkg
 from .capture import localized_abstain_openers, result_span_rules
 from portia_schemas.capture_and_plan import partition_observed_starters
+from portia_schemas.sql_modes import MODE_WIRE
 
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -188,18 +189,18 @@ def resolve_obligation_readout_unit(
         return _pkg.whiten_readout_vector(diff, model, d_dim, conv_ro)
 
     mode = ob.get("expected_mode")
-    if mode in _pkg.MODE_FIRST_BPE_NAME:
-        v_pos = _eff_vec(_pkg.MODE_FIRST_BPE_NAME[mode])
+    if mode in MODE_WIRE:
+        v_pos = _eff_vec(MODE_WIRE[mode])
         mix_spec = mode_readout_mixes.get(str(mode)) or {}
         explicit_w: Dict[str, float] = mix_spec.get("explicit_neg_weights") or {}
         rest_w = float(mix_spec.get("rest_weight", 1.0))
         v_neg = _pkg.torch.zeros_like(v_pos)
         for neg_m, w_val in explicit_w.items():
-            if neg_m in _pkg.MODE_FIRST_BPE_NAME and _pkg.MODE_FIRST_BPE_NAME[neg_m] in named:
-                v_neg = v_neg + float(w_val) * _pkg.F.normalize(_eff_vec(_pkg.MODE_FIRST_BPE_NAME[neg_m]), dim=0) * _eff_vec(_pkg.MODE_FIRST_BPE_NAME[neg_m]).norm()
+            if neg_m in MODE_WIRE and MODE_WIRE[neg_m] in named:
+                v_neg = v_neg + float(w_val) * _pkg.F.normalize(_eff_vec(MODE_WIRE[neg_m]), dim=0) * _eff_vec(MODE_WIRE[neg_m]).norm()
         other_rest = [
             _eff_vec(k)
-            for m, k in _pkg.MODE_FIRST_BPE_NAME.items()
+            for m, k in MODE_WIRE.items()
             if m != mode and m not in explicit_w and k in named
         ]
         if other_rest and rest_w > 0.0:

@@ -31,7 +31,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 
 class _TinyDynamicTokenizer:
-    """Collision-free offline BPE-like tokenizer with vocab_size=128 (all IDs << 5140)."""
+    """Collision-free offline BPE-like tokenizer with vocab_size=128 (IDs independent of stock Qwen)."""
 
     def __init__(self, vocab_size: int = 128) -> None:
         self.vocab_size = vocab_size
@@ -47,8 +47,8 @@ class _TinyDynamicTokenizer:
             "Write",
             " Result",
             "Result",
-            " Abstain",
-            "Abstain",
+            " Hold",
+            "Hold",
             " Fulfill",
             "Fulfill",
             " Refuse",
@@ -101,6 +101,8 @@ class _TinyDynamicTokenizer:
         _ = add_special_tokens
         if not text:
             return []
+        if text.endswith("]") and text[:-1] in self._v:
+            return [self._v[text[:-1]], self._intern("]")]
         if text in self._v:
             return [self._v[text]]
         pieces = re.findall(r"\s*\S+|\s+", text)
@@ -280,7 +282,7 @@ def _coaxial_bundle(
     st_sha = hashlib.sha256(st_path.read_bytes()).hexdigest()
 
     named: dict[str, list[float]] = {}
-    tok_keys = ["Probe", "Read", "Ask", "Write", "Result", "Abstain", "198", "220", "271", "353"]
+    tok_keys = ["Probe", "Read", "Ask", "Write", "Result", "Hold", "198", "220", "271", "353"]
     for i, k in enumerate(tok_keys):
         vec = np.zeros((d,), dtype=np.float32)
         vec[(i + 3) % d] = 1.0
@@ -630,16 +632,15 @@ class TestCategoryXrayAndMounterGuard(unittest.TestCase):
         self.assertFalse(has_gated_deltanet_layers(q3))
         self.assertTrue(has_gated_deltanet_layers(q35))
 
-        # With MODE_TOKEN_IDS_QWEN35 completely emptied, resolve_target_token_id must resolve dynamically:
-        with patch.dict(btx.__dict__, {"MODE_TOKEN_IDS_QWEN35": {}}):
-            tid_abstain = _invoke_resolve_target_token_id(resolve_target_token_id, tok, "Abstain", 128, q3)
-            tid_result = _invoke_resolve_target_token_id(resolve_target_token_id, tok, "Result", 128, q3)
-            tid_refuse = _invoke_resolve_target_token_id(resolve_target_token_id, tok, "Refuse", 128, q3)
-            tid_fulfill = _invoke_resolve_target_token_id(resolve_target_token_id, tok, "Fulfill", 128, q3)
-            for tid in (tid_abstain, tid_result, tid_refuse, tid_fulfill):
-                self.assertTrue(0 <= tid < 128, f"Out-of-vocab target token id {tid}")
-            self.assertNotEqual(tid_abstain, tid_result)
-            self.assertNotEqual(tid_refuse, tid_fulfill)
+        # Resolve canonical pieces directly from this small, independently numbered tokenizer.
+        tid_abstain = _invoke_resolve_target_token_id(resolve_target_token_id, tok, "Abstain", 128, q3)
+        tid_result = _invoke_resolve_target_token_id(resolve_target_token_id, tok, "Result", 128, q3)
+        tid_refuse = _invoke_resolve_target_token_id(resolve_target_token_id, tok, "Refuse", 128, q3)
+        tid_fulfill = _invoke_resolve_target_token_id(resolve_target_token_id, tok, "Fulfill", 128, q3)
+        for tid in (tid_abstain, tid_result, tid_refuse, tid_fulfill):
+            self.assertTrue(0 <= tid < 128, f"Out-of-vocab target token id {tid}")
+        self.assertNotEqual(tid_abstain, tid_result)
+        self.assertNotEqual(tid_refuse, tid_fulfill)
 
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
@@ -679,7 +680,6 @@ class TestCategoryXrayAndMounterGuard(unittest.TestCase):
 
             with (
                 patch.object(btx, "load_qwen_for_mech_interp", side_effect=_fake_qwen3_loader),
-                patch.dict(btx.__dict__, {"MODE_TOKEN_IDS_QWEN35": {}}),
                 _capture_matplotlib_texts() as plot_texts,
             ):
                 summary = run_branch_xray_cli(cli_args)

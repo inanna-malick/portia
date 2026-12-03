@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Literal
 
 from ._json import Field, read_json
+from .sql_modes import SQL_MODES
 
 
 def sql_socket_envelopes(dialect: str, access: str, caller: str) -> tuple[str, str]:
@@ -30,7 +31,6 @@ def recorded_sql_socket_envelopes(socket: dict) -> tuple[str, str]:
     return sql_socket_envelopes(dialects[socket["dialect"]], access[socket["access"]], callers[socket["caller"]])
 
 
-_MODES = ("Probe", "Read", "Ask", "Write", "Result", "Abstain")
 _CLEARANCE_CODES = frozenset("""
     extra_projection recovered_sql_error custom_defaults missing_verification missing_ideal_read
     unnecessary_clarification premature_clarification undistinguished_candidates constraint_metadata
@@ -46,7 +46,7 @@ _UNIT_FAILURES = frozenset("""
 
 
 def _mode(field: Field) -> str:
-    return field.one_of((*_MODES, *(mode.upper() for mode in _MODES))).lower()
+    return field.one_of(SQL_MODES).lower()
 
 
 def _failure_tag(field: Field) -> str:

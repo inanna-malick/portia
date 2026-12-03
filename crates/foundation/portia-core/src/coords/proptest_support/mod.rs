@@ -361,16 +361,25 @@ fn arb_nonempty_hostile_string() -> BoxedStrategy<String> {
         .boxed()
 }
 
-/// Recorded Qwen pieces used by deterministic wire fixtures.
+/// Recorded Qwen3.5 mode-label tokens used by deterministic wire fixtures.
 pub mod qwen_token_fixtures {
-    pub const TOKEN_SPACE_PRO: u32 = 5140;
-    pub const TOKEN_SPACE_READ: u32 = 18104;
-    pub const TOKEN_SPACE_AS: u32 = 5574;
-    pub const TOKEN_SPACE_WRITE: u32 = 37272;
-    pub const TOKEN_SPACE_RESULT: u32 = 27604;
-    pub const TOKEN_SPACE_AB: u32 = 13732;
-    pub const TOKEN_CONT_BE: u32 = 11261;
-    pub const TOKEN_CONT_K: u32 = 42;
-    pub const TOKEN_CONT_ST: u32 = 759;
-    pub const TOKEN_CONT_AIN: u32 = 6622;
+    use crate::Mode;
+
+    pub const TOKEN_SPACE_PROBE: u32 = 74636;
+    pub const TOKEN_SPACE_READ: u32 = 4310;
+    pub const TOKEN_SPACE_ASK: u32 = 19814;
+    pub const TOKEN_SPACE_WRITE: u32 = 9357;
+    pub const TOKEN_SPACE_RESULT: u32 = 5536;
+    pub const TOKEN_SPACE_HOLD: u32 = 22041;
+
+    pub const fn qwen35_mode_token_id(mode: Mode) -> u32 {
+        match mode {
+            Mode::Probe => TOKEN_SPACE_PROBE,
+            Mode::Read => TOKEN_SPACE_READ,
+            Mode::Ask => TOKEN_SPACE_ASK,
+            Mode::Write => TOKEN_SPACE_WRITE,
+            Mode::Result => TOKEN_SPACE_RESULT,
+            Mode::Abstain => TOKEN_SPACE_HOLD,
+        }
+    }
 }

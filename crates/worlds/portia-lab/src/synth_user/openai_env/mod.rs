@@ -9,7 +9,7 @@ pub use prompt_builders::SynthUserIntent;
 pub use self::coroner::{parse_coroner_diagnosis_json, OpenAiCoronerDiagnosis};
 
 /// Stateful OpenAI-backed simulated-user coalgebra (`Cofree EnvResponseF`) maintaining per-episode
-/// [`ChatMessage`] conversation history across `opening_prompt` and multi-round `[MODE: ASK]` turns.
+/// [`ChatMessage`] conversation history across `opening_prompt` and multi-round `[MODE: Ask]` turns.
 #[derive(Debug, Clone)]
 pub struct OpenAiChatSynthUserEnv<T: ChatCompletionTransport> {
     transport: T,
@@ -140,9 +140,9 @@ impl<T: ChatCompletionTransport, C: SynthUserIntent> SynthUserEnv<C> for OpenAiC
         let raw_reply = self
             .transport
             .complete_chat(&req)
-            .context("OpenAiChatSynthUserEnv failed to synthesize [MODE: ASK] reply")?;
+            .context("OpenAiChatSynthUserEnv failed to synthesize [MODE: Ask] reply")?;
         if raw_reply.trim().is_empty() {
-            bail!("OpenAiChatSynthUserEnv received empty [MODE: ASK] reply from transport");
+            bail!("OpenAiChatSynthUserEnv received empty [MODE: Ask] reply from transport");
         }
         let reply = raw_reply.trim().to_owned();
         self.history.push(ChatMessage::assistant(&reply));

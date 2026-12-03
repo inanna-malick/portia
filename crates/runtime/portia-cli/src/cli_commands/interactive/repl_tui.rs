@@ -210,7 +210,7 @@ pub fn tui_subcommand(
             SessionOutcomeStatus::Completed | SessionOutcomeStatus::Abstained
         ) {
             bail!(
-                "Session exhausted max_turns ({}) without reaching terminal RESULT or ABSTAIN",
+                "Session exhausted max_turns ({}) without reaching terminal Result or Hold",
                 max_turns
             );
         }

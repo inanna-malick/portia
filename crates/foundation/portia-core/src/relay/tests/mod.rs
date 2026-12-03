@@ -1,7 +1,7 @@
 use super::typestate::TurnAtOpenPrefill;
 use super::*;
 use crate::bpe::{TOKEN_CLOSE_BRACKET, TOKEN_DOUBLE_NEWLINE};
-use crate::proptest_support::qwen_token_fixtures::{TOKEN_SPACE_READ};
+use crate::proptest_support::qwen_token_fixtures::{TOKEN_SPACE_PROBE, TOKEN_SPACE_READ};
 use crate::{CartridgeBank, Mode, PenOwner, RouteTag};
 
 mod plan_lark;
@@ -41,7 +41,7 @@ fn relay_machine_consumes_close_bracket_under_orient_and_switches_on_newline() {
     assert_eq!(relay.phase(), RelayPhase::ModeLabel);
     assert_eq!(relay.active_pen(), PenOwner::RouterPen);
 
-    let m1 = relay.step_trunk_token(TOKEN_SPACE_READ, " READ").unwrap();
+    let m1 = relay.step_trunk_token(TOKEN_SPACE_READ, " Read").unwrap();
     assert_eq!(m1.consumer_bank, CartridgeBank::OrientTrunk);
     let m2 = relay.step_trunk_token(TOKEN_CLOSE_BRACKET, "]").unwrap();
     assert_eq!(m2.consumer_bank, CartridgeBank::OrientTrunk);
@@ -201,7 +201,8 @@ fn typestate_single_pen_turn_enforces_phase_order_and_parses_typed_action() {
     wire_relay
         .flush_harness_prefill(|_| vec![248045, 74455, 198, 248068, 198, 58, 22098, 25])
         .unwrap();
-    wire_relay.step_trunk_token(18104, " READ]").unwrap();
+    wire_relay.step_trunk_token(TOKEN_SPACE_READ, " Read").unwrap();
+    wire_relay.step_trunk_token(TOKEN_CLOSE_BRACKET, "]").unwrap();
     wire_relay
         .flush_harness_prefill(|_| vec![198, 19860, 25])
         .unwrap();
@@ -270,15 +271,15 @@ fn active_span_cartridge_mounts_universal_three_phase_grammars_and_lowers_to_lar
 
     let mode_lits = GrammarCartridgeSpec::LiteralSet(
         NonEmptyLiterals::try_new(vec![
-            " PROBE]".to_string(),
-            " ASK]".to_string(),
+            " Probe]".to_string(),
+            " Ask]".to_string(),
             "quote\"slash\\nl\ncr\r".to_string(),
         ])
         .expect("three literal alternatives are non-empty"),
     );
     assert_eq!(
         mode_lits.to_llguidance_lark().as_deref(),
-        Some("start: \" PROBE]\" | \" ASK]\" | \"quote\\\"slash\\\\nl\\ncr\\r\"")
+        Some("start: \" Probe]\" | \" Ask]\" | \"quote\\\"slash\\\\nl\\ncr\\r\"")
     );
 
     let lark_spec = GrammarCartridgeSpec::lark(PLAN_BODY_SINGLE_LINE_LARK);
@@ -313,12 +314,12 @@ fn active_span_cartridge_mounts_universal_three_phase_grammars_and_lowers_to_lar
             CartridgeBank::OrientTrunk,
             GrammarCartridgeSpec::LiteralSet(
                 NonEmptyLiterals::try_new(vec![
-                    " PROBE]".to_string(),
-                    " PROBE]\n".to_string(),
-                    " ASK]".to_string(),
-                    " ASK]\n".to_string(),
-                    " ABSTAIN]".to_string(),
-                    " ABSTAIN]\n".to_string(),
+                    " Probe]".to_string(),
+                    " Probe]\n".to_string(),
+                    " Ask]".to_string(),
+                    " Ask]\n".to_string(),
+                    " Hold]".to_string(),
+                    " Hold]\n".to_string(),
                 ])
                 .expect("three literal alternatives are non-empty"),
             ),
@@ -326,7 +327,7 @@ fn active_span_cartridge_mounts_universal_three_phase_grammars_and_lowers_to_lar
     );
     assert_eq!(
         mode_cart.grammar.to_llguidance_lark().as_deref(),
-        Some("start: \" PROBE]\" | \" PROBE]\\n\" | \" ASK]\" | \" ASK]\\n\" | \" ABSTAIN]\" | \" ABSTAIN]\\n\"")
+        Some("start: \" Probe]\" | \" Probe]\\n\" | \" Ask]\" | \" Ask]\\n\" | \" Hold]\" | \" Hold]\\n\"")
     );
 
     let empty_mock = EpistemicMockGrammar { modes: vec![] };
@@ -335,7 +336,8 @@ fn active_span_cartridge_mounts_universal_three_phase_grammars_and_lowers_to_lar
         SpanCartridge::unconstrained(CartridgeBank::OrientTrunk)
     );
 
-    relay.step_trunk_token(5140, " PROBE]").unwrap();
+    relay.step_trunk_token(TOKEN_SPACE_PROBE, " Probe").unwrap();
+    relay.step_trunk_token(TOKEN_CLOSE_BRACKET, "]").unwrap();
     assert_eq!(relay.phase(), RelayPhase::PostModePrefill);
     assert_eq!(
         relay.active_span_cartridge(&mock),

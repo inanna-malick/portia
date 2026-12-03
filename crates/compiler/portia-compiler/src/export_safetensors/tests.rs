@@ -606,7 +606,7 @@ fn clipboard_compiler_preserves_mode_grammar_and_rejects_a_locus_inhibitor() {
     }
     let organ = Organ::PinIntent { clipboard };
     let grammar = portia_core::GrammarCartridgeSpec::LiteralSet(
-        portia_core::NonEmptyLiterals::from_nonempty("READ".into(), std::iter::empty()),
+        portia_core::NonEmptyLiterals::from_nonempty("Read".into(), std::iter::empty()),
     );
     let mounted = b.drives(organ.clone()).mounted_on(
         crate::ir::HostSpan::permanent_static()

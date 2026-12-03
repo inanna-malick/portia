@@ -53,7 +53,7 @@ def _synthetic_capture_bundle(
     r_dst = (rng.normal(0.0, 4.0, size=(12, d_model))).round(5).tolist()
     named = {}
     for idx, key in enumerate(
-        ["Probe", "Read", "Ask", "Write", "Result", "Abstain", *map(str, vocab.values()), "220", "353", "561", "1061", "4543", "5369", "8439", "9437"]
+        ["Probe", "Read", "Ask", "Write", "Result", "Hold", *map(str, vocab.values()), "220", "353", "561", "1061", "4543", "5369", "8439", "9437"]
     ):
         v = [0.0] * d_model
         v[idx % d_model] = 1.0
@@ -279,7 +279,7 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
                       ["OrientTrunk", "ModePayload:Probe", "ModePlan:Probe", "Prefill:ToolObs", "Prefill:User"]]:
             calls = []
             mount = Mock(cartridge={"banks": dict.fromkeys(banks)} if banks else None)
-            with patch.dict(wb.MODE_TOKEN_IDS_QWEN35, {"Write": 1, "Read": 2}, clear=True):
+            with patch("mech_interp.workbench.trace.resolve_mode_token_ids", return_value={"Write": 1, "Read": 2}):
                 wb.compute_layer_by_token_patchscope_grid(model, tokenizer, history, 1, 2, mount)
             self.assertEqual([(b, ids) for b, ids, _, _ in calls],
                              [(b if b in banks else "Base", ids) for b, ids in expected])

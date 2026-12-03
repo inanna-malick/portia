@@ -26,7 +26,7 @@ fn clarification_reply_parser_preserves_unicode_and_json_envelopes() {
     );
     assert!(parse_ask_user_reply("   ").is_err());
 
-    // Out-of-context `[MODE: WRITE]` parser distinguishes Approve, Veto, and Revise(note):
+    // Out-of-context `[MODE: Write]` parser distinguishes Approve, Veto, and Revise(note):
     assert_eq!(
         WriteConfirmReply::parse("ALLOW").unwrap(),
         WriteConfirmReply::Approve

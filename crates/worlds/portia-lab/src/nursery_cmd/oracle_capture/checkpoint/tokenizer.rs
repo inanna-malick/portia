@@ -19,11 +19,17 @@ pub(in crate::nursery_cmd) fn mode_first_tokens(
 ) -> std::collections::BTreeMap<u32, portia_core::Mode> {
     use portia_core::Mode;
     let trie = harness.tok_env().tok_trie();
+    let max_suffix_bytes = Mode::ALL
+        .iter()
+        .map(|mode| mode.as_str().len())
+        .max()
+        .expect("mode labels are nonempty")
+        + b"]\n".len();
     (0..trie.info().vocab_size)
         .filter_map(|id| {
             let raw = trie.token(id);
             let spelling = raw.strip_prefix(b" ").unwrap_or(raw);
-            if spelling.is_empty() || spelling.len() > "ABSTAIN]\n".len() {
+            if spelling.is_empty() || spelling.len() > max_suffix_bytes {
                 return None;
             }
             let mut matches = Mode::ALL.into_iter().filter(|mode| {
@@ -143,17 +149,52 @@ mod tests {
     }
 
     #[test]
+    fn ranks_only_unambiguous_canonical_mode_prefixes_and_framed_suffixes() -> Result<()> {
+        use portia_core::Mode;
+        let tokens: &[(&[u8], Option<Mode>)] = &[
+            (b" Ask", Some(Mode::Ask)),
+            (b" Pr", Some(Mode::Probe)),
+            (b" Hold]", Some(Mode::Abstain)),
+            (b" Result]\n", Some(Mode::Result)),
+            (b" Re", None),
+            (b" ABSTAIN", None),
+            (b" Abstain", None),
+            (b" Result]\n\n", None),
+            (b" Result!", None),
+        ];
+        let tokenizer = TokenizerHarness::synthetic_byte_bpe(
+            &tokens.iter().map(|(text, _)| text.to_vec()).collect::<Vec<_>>(),
+            b"<eos>",
+        )?;
+        let trie = tokenizer.tok_env().tok_trie();
+        let modes = mode_first_tokens(&tokenizer);
+        for &(text, expected) in tokens {
+            let id = (0..trie.info().vocab_size)
+                .find(|&id| trie.token(id) == text)
+                .context("synthetic tokenizer is missing a test token")?;
+            assert_eq!(modes.get(&id).copied(), expected, "{text:?}");
+        }
+        assert!(!modes.contains_key(&u32::from(b' ')));
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires cached Qwen3 and Qwen3.5 checkpoint tokenizers"]
     fn both_checkpoint_families_bind_physical_header_and_result_readouts() -> Result<()> {
         use portia_core::Mode;
         let mut result_ids = Vec::new();
-        for model in ["Qwen/Qwen3-0.6B-Base", "Qwen/Qwen3.5-0.8B-Base"] {
+        for (model, starters) in [
+            ("Qwen/Qwen3-0.6B-Base", [77278, 4457, 20437, 9645, 5714, 22749]),
+            ("Qwen/Qwen3.5-0.8B-Base", [74636, 4310, 19814, 9357, 5536, 22041]),
+        ] {
             let path = portia_compiler::find_latest_hf_snapshot(model).context("missing requested snapshot")?;
             let tokenizer = TokenizerHarness::from_hf_tokenizer_json(&path)?;
             let modes = mode_first_tokens(&tokenizer);
-            for mode in Mode::ALL {
-                let header = encode_span(&tokenizer, &format!(" {}]", mode.as_str()))?;
-                assert_eq!(modes.get(&header[0].0), Some(&mode));
+            for (mode, starter_id) in Mode::ALL.into_iter().zip(starters) {
+                let label = format!(" {}", mode.as_str());
+                let header = encode_span(&tokenizer, &format!("{label}]"))?;
+                assert_eq!(header, [(starter_id, label), (60, "]".to_owned())]);
+                assert_eq!(modes.get(&starter_id), Some(&mode));
             }
             let trie = tokenizer.tok_env().tok_trie();
             let ids: Vec<_> = ["rows", "empty"].into_iter().map(|branch| {

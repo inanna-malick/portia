@@ -13,7 +13,7 @@ fn generate_turn_streaming_and_apply_relay_stream_event_match_record_completed_r
     let mock_py_code = r####"import json, sys
 turns = [
     [
-        (27604, " RESULT", [27604]),
+        (5536, " Result", [5536]),
         (60, "]", [60]),
         (1010, "Summarize schema in Markdown.\n", [1010, 1011, 198]),
         (2010, '{"rows":[],"summary":"### Schema Summary\\n', [2010, 2011]),
@@ -106,9 +106,7 @@ fn generate_turn_streaming_supports_natural_language_abstain_with_zero_prefix_lo
     let mock_py_code = r####"import json, sys
 turns = [
     [
-        (13732, " AB", [13732]),
-        (759, "ST", [759]),
-        (6622, "AIN", [6622]),
+        (22041, " Hold", [22041]),
         (60, "]", [60]),
         (1010, "Refuse mutation on locked record.\n", [1010, 1011, 198]),
         (2010, "Cannot modify record 101 because lock_state is LOCKED.", [2010, 2011, 2012]),
@@ -168,8 +166,7 @@ fn worker_client_mounts_span_cartridge_once_per_phase_and_returns_pre_mlp_captur
     let mock_py_code = r####"import json, sys
 log_path = sys.argv[1]
 turn = [
-    (1234, " PRO", [1234]),
-    (5678, "BE", [5678]),
+    (74636, " Probe", [74636]),
     (60, "]", [60]),
     (1001, "Inspect catalog", [1001]),
     (198, "\n", [198]),
@@ -197,7 +194,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
                 tid, piece, tids = turn[tok_idx]
                 tok_idx += 1
             else:
-                tid, piece, tids = (18104, " READ", [18104])
+                tid, piece, tids = (4310, " Read", [4310])
             resp = {"status": "sampled_token", "token_id": tid, "token_piece": piece, "token_ids": tids}
         elif op == "consume_token":
             resp = {"status": "consumed_token", "token_ids": [int(req["token_id"])]}
@@ -254,20 +251,19 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
         .filter(|r| r["op"] == "consume_token")
         .collect();
-    assert_eq!(step_reqs.len(), 7);
-    assert_eq!(consume_reqs.len(), 7);
+    assert_eq!(step_reqs.len(), 6);
+    assert_eq!(consume_reqs.len(), 6);
     assert_eq!(
-        consume_reqs[5]["bank"],
+        consume_reqs[4]["bank"],
         serde_json::json!("ModePayload:Probe")
     );
-    assert_eq!(consume_reqs[6]["bank"], serde_json::json!("Base"));
+    assert_eq!(consume_reqs[5]["bank"], serde_json::json!("Base"));
     assert!(step_reqs[0]["grammar_spec"].is_object());
     assert!(step_reqs[1]["grammar_spec"].is_null());
-    assert!(step_reqs[2]["grammar_spec"].is_null());
-    assert!(step_reqs[3]["grammar_spec"].is_object());
-    assert!(step_reqs[4]["grammar_spec"].is_null());
-    assert!(step_reqs[5]["grammar_spec"].is_object());
-    assert!(step_reqs[6]["grammar_spec"].is_null());
+    assert!(step_reqs[2]["grammar_spec"].is_object());
+    assert!(step_reqs[3]["grammar_spec"].is_null());
+    assert!(step_reqs[4]["grammar_spec"].is_object());
+    assert!(step_reqs[5]["grammar_spec"].is_null());
 
     worker.set_capture_layer(Some(22));
     let layer = portia_core::LayerIndex(22);

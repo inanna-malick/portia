@@ -288,7 +288,7 @@ pub fn format_human_readable_session_events(events: &[SessionEvent<DriverObserva
         match &ask_mode_opt {
             Some(AskInteractionMode::ConversationalClarify) if ev.mode == Mode::Ask => {
                 lines.push(format!(
-                    "├─ [OODA: ORIENT] Mode: ASK · Chitchat (route: <{route_name}>)"
+                    "├─ [OODA: ORIENT] Mode: Ask · Chitchat (route: <{route_name}>)"
                 ));
             }
             Some(AskInteractionMode::WriteSqlConfirm { .. }) => {
@@ -328,7 +328,7 @@ pub fn format_human_readable_session_events(events: &[SessionEvent<DriverObserva
                 );
             }
             Mode::Result => {
-                lines.push("╰─ [OODA: RESULT -> result] Assistant:".to_string());
+                lines.push("╰─ [OODA: Result -> result] Assistant:".to_string());
                 if let portia_core::relay::TypedTurnAction::SubmitResult { payload, .. } = &ev.action {
                     lines.extend(
                         format_result_lines(payload)
@@ -338,7 +338,7 @@ pub fn format_human_readable_session_events(events: &[SessionEvent<DriverObserva
                 }
             }
             Mode::Abstain => {
-                lines.push("╰─ [OODA: ABSTAIN -> to_user] Refusal:".to_string());
+                lines.push("╰─ [OODA: Hold -> to_user] Refusal:".to_string());
                 let disp = sanitize_terminal_text(&format_abstain_payload_for_display(&clean_payload));
                 for pl_line in disp.lines() {
                     lines.push(format!("     {pl_line}"));

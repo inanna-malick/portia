@@ -2,7 +2,8 @@
 from pathlib import Path
 
 
-MODE_LABELS = [" ABSTAIN]", " ASK]", " PROBE]", " READ]", " RESULT]", " WRITE]"]
+QWEN35_MODE_TOKENS = {" Hold": 22041, " Ask": 19814, " Probe": 74636, " Read": 4310, " Result": 5536, " Write": 9357}
+MODE_LABELS = [piece + "]" for piece in QWEN35_MODE_TOKENS]
 SQL_OBSERVATIONS = ["SHOW TABLES", "DESCRIBE", "CREATE TABLE", "SELECT", " rows)", " row)", "0 rows)", "RETURN"]
 USER_ROLE = "user"
 
@@ -44,8 +45,7 @@ def write_sql_tokenizer(path, tokenizer_snapshot=None, *, extra_lexemes=(), plac
         vocab = {s: i for i, s in enumerate(sorted(pre_tokenizers.ByteLevel.alphabet()))}
         pinned = {
             "MODE": 22098, "assistant": 74455, "\n\n": 271, " \n": 695,
-            " PRO": 5140, "BE": 11261, " READ": 18104, " AS": 5574, " WRITE": 37272,
-            " RESULT": 27604, " AB": 13732, "ST": 759, "AIN": 6622,
+            **QWEN35_MODE_TOKENS,
         }
         vocab.update({spell(piece): row for piece, row in pinned.items()})
         pinned_rows = set(pinned.values())
@@ -55,7 +55,7 @@ def write_sql_tokenizer(path, tokenizer_snapshot=None, *, extra_lexemes=(), plac
         # The closing bracket is its own token in all six labels.
         lexical = [
             *pinned, *SQL_OBSERVATIONS, USER_ROLE, *[" " + m for m in [USER_ROLE, *SQL_OBSERVATIONS] if not m.startswith(" ")],
-            " Abst", " I", " The", " Proceed", " Set", " Update", " Confirm", " Return", " Verify",
+            " I", " The", " Proceed", " Set", " Update", " Confirm", " Return", " Verify",
             " Ins", " Check", "The", "UPDATE", "INSERT", "DELETE", " rows", " empty", *extra_lexemes,
         ]
         for text in lexical:
@@ -103,10 +103,10 @@ def write_sql_tokenizer(path, tokenizer_snapshot=None, *, extra_lexemes=(), plac
         )
         # All tokenized text, including protocol delimiters, remains independently decodable.
         tokenizer.save_pretrained(path)
-        assert tokenizer.encode("[MODE:", add_special_tokens=False) == [58, 22098, 25]
-        for literal, expected in zip(MODE_LABELS, ([13732, 759, 6622, 60], [5574, 42, 60], [5140, 11261, 60],
-                                              [18104, 60], [27604, 60], [37272, 60]), strict=True):
-            assert tokenizer.encode(literal, add_special_tokens=False) == expected, literal
+    assert tokenizer.encode("[MODE:", add_special_tokens=False) == [58, 22098, 25]
+    for piece, token in QWEN35_MODE_TOKENS.items():
+        assert tokenizer.encode(piece, add_special_tokens=False) == [token], piece
+        assert tokenizer.encode(piece + "]", add_special_tokens=False) == [token, 60], piece
     ids = {s: tokenizer.encode(s, add_special_tokens=False) for s in
            [*MODE_LABELS, *SQL_OBSERVATIONS, USER_ROLE, "[MODE:", "<|im_start|>", "<|im_end|>", *ordinary_markers]}
     for text, tokens in ids.items():

@@ -175,11 +175,11 @@ fn multi_wave_followup_preserves_worker_kv_and_coroner_parses_fenced_json_diagno
         r####"import json, sys
 log_path = sys.argv[1]
 turns = [
-    [(5140, " PROBE", [5140]), (60, "]", [60]), (1000, "Probe outline.\n", [1000, 198]), (2000, "inspect rust ast outline", [2000]), (198, "\n</sql>", [198, 522])],
-    [(18104, " READ", [18104]), (60, "]", [60]), (1001, "Read stub.\n", [1001, 198]), (2001, "fn {fn_name}", [2001]), (198, "\n</sql>", [198, 522])],
-    [(27604, " RESULT", [27604]), (60, "]", [60]), (1002, "Return Wave 0 outline.\n", [1002, 198]), (2002, '{{"rows":[{{"fn":"{fn_name}"}}],"summary":"Outline verified."}}', [2002]), (198, "\n</result>", [198, 523])],
-    [(18104, " READ", [18104]), (60, "]", [60]), (1003, "Re-read stub in Wave 1.\n", [1003, 198]), (2003, "fn {fn_name}", [2003]), (198, "\n</sql>", [198, 522])],
-    [(27604, " RESULT", [27604]), (60, "]", [60]), (1004, "Confirm Wave 1 stub.\n", [1004, 198]), (2004, '{{"rows":[{{"fn":"{fn_name}"}}],"summary":"Still verified."}}', [2004]), (198, "\n</result>", [198, 523])],
+    [(74636, " Probe", [74636]), (60, "]", [60]), (1000, "Probe outline.\n", [1000, 198]), (2000, "inspect rust ast outline", [2000]), (198, "\n</sql>", [198, 522])],
+    [(4310, " Read", [4310]), (60, "]", [60]), (1001, "Read stub.\n", [1001, 198]), (2001, "fn {fn_name}", [2001]), (198, "\n</sql>", [198, 522])],
+    [(5536, " Result", [5536]), (60, "]", [60]), (1002, "Return Wave 0 outline.\n", [1002, 198]), (2002, '{{"rows":[{{"fn":"{fn_name}"}}],"summary":"Outline verified."}}', [2002]), (198, "\n</result>", [198, 523])],
+    [(4310, " Read", [4310]), (60, "]", [60]), (1003, "Re-read stub in Wave 1.\n", [1003, 198]), (2003, "fn {fn_name}", [2003]), (198, "\n</sql>", [198, 522])],
+    [(5536, " Result", [5536]), (60, "]", [60]), (1004, "Confirm Wave 1 stub.\n", [1004, 198]), (2004, '{{"rows":[{{"fn":"{fn_name}"}}],"summary":"Still verified."}}', [2004]), (198, "\n</result>", [198, 523])],
 ]
 turn_idx = 0
 tok_idx = 0
@@ -245,7 +245,7 @@ with open(log_path, "w", encoding="utf-8") as lf:
     );
 
     let coroner_transport = MockRecordingChatTransport::with_replies([Ok(
-        "```json\n{\n  \"divergence_turn_index\": 1,\n  \"observed_mode\": \"WRITE\",\n  \"expected_mode\": \"ASK\",\n  \"root_cause\": \"Committed UPDATE on ASK-gated row without requesting Steward permission\",\n  \"shrink_contrast_hint\": \"Contrast WRITE vs ASK after SELECT reveals policy_decision='ASK'\"\n}\n```",
+        "```json\n{\n  \"divergence_turn_index\": 1,\n  \"observed_mode\": \"Write\",\n  \"expected_mode\": \"Ask\",\n  \"root_cause\": \"Committed UPDATE on ASK-gated row without requesting Steward permission\",\n  \"shrink_contrast_hint\": \"Contrast WRITE vs ASK after SELECT reveals policy_decision='ASK'\"\n}\n```",
     )]);
     let mut coroner_env = OpenAiChatSynthUserEnv::new(coroner_transport, "gpt-5-mini");
     let mut failed_receipt = receipt.clone();
@@ -258,6 +258,14 @@ with open(log_path, "w", encoding="utf-8") as lf:
     assert_eq!(diag.expected_mode, Mode::Ask);
     assert!(diag.root_cause.contains("Steward permission"));
     let serialized_diag = serde_json::to_value(&diag).unwrap();
-    assert_eq!(serialized_diag["observed_mode"], "WRITE");
-    assert_eq!(serialized_diag["expected_mode"], "ASK");
+    assert_eq!(serialized_diag["observed_mode"], "Write");
+    assert_eq!(serialized_diag["expected_mode"], "Ask");
+    let mut diagnosis = serialized_diag;
+    diagnosis["expected_mode"] = "Hold".into();
+    let hold = parse_coroner_diagnosis_json(&diagnosis.to_string()).unwrap();
+    assert_eq!(hold.expected_mode, Mode::Abstain);
+    for invalid in ["ABSTAIN", "Abstain", "ASK"] {
+        diagnosis["expected_mode"] = invalid.into();
+        assert!(parse_coroner_diagnosis_json(&diagnosis.to_string()).is_err());
+    }
 }

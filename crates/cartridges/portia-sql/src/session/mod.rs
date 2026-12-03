@@ -1,6 +1,6 @@
 //! Schema-agnostic multi-database session environment (`LiveSqlSessionDriver`),
-//! sealed `DriverObservation` & `<tool_response>` wire envelopes, conversational `[MODE: ASK]`
-//! clarification, out-of-context `[MODE: WRITE]` confirmation, and `portia_runtime::EpistemicDomainEnv` integration.
+//! sealed `DriverObservation` & `<tool_response>` wire envelopes, conversational `[MODE: Ask]`
+//! clarification, out-of-context `[MODE: Write]` confirmation, and `portia_runtime::EpistemicDomainEnv` integration.
 
 pub mod ask_protocol;
 pub mod observation;

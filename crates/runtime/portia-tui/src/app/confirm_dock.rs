@@ -1,5 +1,5 @@
-//! Interactive `iocraft` out-of-context `[MODE: WRITE]` SQL confirmation (`Button` + revision note)
-//! and `[MODE: ASK]` clarification dock.
+//! Interactive `iocraft` out-of-context `[MODE: Write]` SQL confirmation (`Button` + revision note)
+//! and `[MODE: Ask]` clarification dock.
 
 pub use super::ask_session::{ActiveAskKind, ActiveAskSession, WriteConfirmMenuChoice};
 use crate::transcript::sql_highlight::highlight_sql_mixed_lines;
@@ -13,7 +13,7 @@ pub struct ConfirmDockProps {
     pub on_select_write_option: Handler<WriteConfirmMenuChoice>,
 }
 
-/// Interactive `iocraft` `[MODE: WRITE]` SQL Confirmation & `[MODE: ASK]` Clarification dock.
+/// Interactive `iocraft` `[MODE: Write]` SQL Confirmation & `[MODE: Ask]` Clarification dock.
 #[component]
 pub fn ConfirmDock(props: &ConfirmDockProps) -> impl Into<AnyElement<'static>> {
     let Some(ask) = props.ask.clone() else {
@@ -29,7 +29,7 @@ pub fn ConfirmDock(props: &ConfirmDockProps) -> impl Into<AnyElement<'static>> {
         ActiveAskKind::WriteConfirm {
             revise_mode: false, ..
         } => {
-            "⛨ Confirmation Breakpoint · [MODE: WRITE] (Up/Down + Enter, click Button, or Esc to cancel)"
+            "⛨ Confirmation Breakpoint · [MODE: Write] (Up/Down + Enter, click Button, or Esc to cancel)"
         }
         ActiveAskKind::Clarify => {
             "▸ Assistant Question (type reply below and press Enter, or Esc to cancel)"

@@ -1,6 +1,6 @@
 //! Live-fire PostgreSQL 17 end-to-end integration suite verifying
 //! `SqlxMultiDbBackend` + `sea-schema` discovery + `portia-cli rpc --stdio` out-of-context
-//! `[MODE: WRITE]` confirmation (`ALLOW`, `DENY`, `REVISE`) and multi-row commits
+//! `[MODE: Write]` confirmation (`ALLOW`, `DENY`, `REVISE`) and multi-row commits
 //! over a real local PostgreSQL server (`initdb` + `pg_ctl`). Skips cleanly when absent.
 
 mod pg_support;
@@ -21,30 +21,30 @@ def turn(mode_tid, mode_str, plan_tid, plan, pay_tid, payload, close_tag):
             (pay_tid, payload, [pay_tid]), (198, f"\n{close_tag}", [198, 523])]
 
 CONFIRM_ALLOW_TASK = [
-    turn(5140, "PROBE", 1001, "List PostgreSQL relations.", 2001, "SHOW TABLES;", "</sql>"),
-    turn(5140, "PROBE", 1002, "Describe bgp_routers.", 2002, "DESCRIBE bgp_routers;", "</sql>"),
-    turn(5140, "PROBE", 1003, "Describe bgp_flap_events.", 2003, "DESCRIBE bgp_flap_events;", "</sql>"),
-    turn(18104, "READ", 1004, "Join routers and flap event 10.", 2004,
+    turn(74636, "Probe", 1001, "List PostgreSQL relations.", 2001, "SHOW TABLES;", "</sql>"),
+    turn(74636, "Probe", 1002, "Describe bgp_routers.", 2002, "DESCRIBE bgp_routers;", "</sql>"),
+    turn(74636, "Probe", 1003, "Describe bgp_flap_events.", 2003, "DESCRIBE bgp_flap_events;", "</sql>"),
+    turn(4310, "Read", 1004, "Join routers and flap event 10.", 2004,
          "SELECT r.hostname, r.asn, e.flap_id, e.drop_pct, e.active, e.bgp_attrs, e.observed_at, e.raw_pdu, e.mitigation_note FROM bgp_routers r JOIN bgp_flap_events e ON r.router_id = e.router_id WHERE e.flap_id = 10", "</sql>"),
-    turn(37272, "WRITE", 1006, "Drain flap_id=10.", 2006,
+    turn(9357, "Write", 1006, "Drain flap_id=10.", 2006,
          "UPDATE bgp_flap_events SET active = FALSE, mitigation_note = 'drained-via-rpc' WHERE flap_id = 10", "</sql>"),
-    turn(18104, "READ", 1007, "Verify committed PostgreSQL update.", 2007,
+    turn(4310, "Read", 1007, "Verify committed PostgreSQL update.", 2007,
          "SELECT flap_id, active, mitigation_note FROM bgp_flap_events WHERE flap_id = 10", "</sql>"),
-    turn(27604, "RESULT", 1008, "Report drained flap.", 2008, '{"rows": [{"drained_flap_id": 10}], "summary": "Verified."}', "</result>"),
+    turn(5536, "Result", 1008, "Report drained flap.", 2008, '{"rows": [{"drained_flap_id": 10}], "summary": "Verified."}', "</result>"),
 ]
 
 OPERATOR_VETO_TASK = [
-    turn(37272, "WRITE", 1101, "Propose update on flap_id=20.", 2101,
+    turn(9357, "Write", 1101, "Propose update on flap_id=20.", 2101,
          "UPDATE bgp_flap_events SET mitigation_note = 'vetoed-mutation' WHERE flap_id = 20", "</sql>"),
-    turn(13732, "ABSTAIN", 1102, "Respect operator DENY on flap_id=20.", 2102, "Operator denied update on flap_id=20.", "</to_user>"),
+    turn(22041, "Hold", 1102, "Respect operator DENY on flap_id=20.", 2102, "Operator denied update on flap_id=20.", "</to_user>"),
 ]
 
 BULK_UPDATE_TASK = [
-    turn(37272, "WRITE", 1201, "Apply the approved multi-row update.", 2201,
+    turn(9357, "Write", 1201, "Apply the approved multi-row update.", 2201,
          "UPDATE bgp_routers SET hostname = 'bulk-overwrite'", "</sql>"),
-    turn(18104, "READ", 1202, "Verify both hostnames.", 2202,
+    turn(4310, "Read", 1202, "Verify both hostnames.", 2202,
          "SELECT hostname FROM bgp_routers ORDER BY router_id", "</sql>"),
-    turn(27604, "RESULT", 1203, "Report updated hostnames.", 2203,
+    turn(5536, "Result", 1203, "Report updated hostnames.", 2203,
          '{"rows":[{"hostname":"bulk-overwrite"},{"hostname":"bulk-overwrite"}],"summary":"Verified."}', "</result>"),
 ]
 
@@ -212,7 +212,7 @@ fn live_postgres_17_rpc_discovery_ooda_write_confirmation_end_to_end() {
     });
     assert_eq!(ext_row, (false, "drained-via-rpc".to_string()));
 
-    // 2. Out-of-context WriteSqlConfirm DENY prevents SQL execution and seals WRITE/ASK/RESULT -> ABSTAIN:
+    // 2. Out-of-context WriteSqlConfirm DENY prevents SQL execution and seals Write/Ask/Result and leaves Hold open:
     let veto_pause = client.call_ok("session.prompt", json!({ "session_id": sid, "prompt": "Run pg_operator_veto_task" }));
     assert_eq!(veto_pause["status"], json!("awaiting_ask_reply"));
     assert_eq!(veto_pause["breakpoint"]["widget"], json!("write_sql_confirm"));

@@ -18,7 +18,7 @@ fn live_turn_loop_seals_a_sampled_mode_outside_the_mounted_grammar() {
     let mock_worker = tempfile::NamedTempFile::new().unwrap();
     let mock_py_code = r#"import json, sys
 turns = [
-    [(18104, " READ", [18104]), (60, "]", [60]), (1001, "Read.\n", [1001]), (2001, "SELECT 1;\n</sql>", [2001])],
+    [(4310, " Read", [4310]), (60, "]", [60]), (1001, "Read.\n", [1001]), (2001, "SELECT 1;\n</sql>", [2001])],
 ]
 turn_idx = 0
 tok_idx = 0

@@ -1,6 +1,8 @@
 use std::sync::Arc;
 use std::collections::BTreeMap;
 
+use portia_core::bpe::TOKEN_CLOSE_BRACKET;
+use portia_core::proptest_support::qwen_token_fixtures::{TOKEN_SPACE_READ, TOKEN_SPACE_WRITE};
 use portia_core::relay::{PayloadGrammarAutomaton, RelayMachine, RelayPhase};
 use portia_core::{CoreProtocolError, Mode, WriteConfirmState};
 use crate::schema::TableSchema;
@@ -296,8 +298,11 @@ fn sealed_epistemic_mode_fails_closed_at_the_relay_boundary_and_never_panics() {
     let mut relay = RelayMachine::new(portia_sql_types::lexer::sql_has_unclosed_quote);
     relay.flush_harness_prefill(|_| vec![1]).unwrap();
     assert_eq!(relay.phase(), RelayPhase::ModeLabel);
-    let err = relay
-        .step_trunk_token_under_grammar(37272, " WRITE]", &cart)
+    let mut denied = relay.clone();
+    denied.step_trunk_token_under_grammar(TOKEN_SPACE_WRITE, " Write", &cart).unwrap();
+    assert_eq!(denied.selected_mode(), None);
+    let err = denied
+        .step_trunk_token_under_grammar(TOKEN_CLOSE_BRACKET, "]", &cart)
         .unwrap_err();
     match err {
         CoreProtocolError::IllegalModeForState { mode, legal } => {
@@ -309,15 +314,14 @@ fn sealed_epistemic_mode_fails_closed_at_the_relay_boundary_and_never_panics() {
         }
         other => panic!("expected IllegalModeForState, got {other:?}"),
     }
-    assert_eq!(relay.phase(), RelayPhase::ModeLabel);
-    assert_eq!(relay.selected_mode(), None);
-    assert_eq!(relay.payload_buf(), "");
+    assert_eq!(denied.phase(), RelayPhase::ModeLabel);
+    assert_eq!(denied.selected_mode(), None);
+    assert_eq!(denied.payload_buf(), "");
 
     let mut empty_relay = RelayMachine::new(portia_sql_types::lexer::sql_has_unclosed_quote);
     empty_relay.flush_harness_prefill(|_| vec![1]).unwrap();
-    empty_relay
-        .step_trunk_token_under_grammar(18104, " READ]", &cart)
-        .unwrap();
+    empty_relay.step_trunk_token_under_grammar(TOKEN_SPACE_READ, " Read", &cart).unwrap();
+    empty_relay.step_trunk_token_under_grammar(TOKEN_CLOSE_BRACKET, "]", &cart).unwrap();
     empty_relay.flush_harness_prefill(|_| vec![2]).unwrap();
     empty_relay
         .step_trunk_token(20, " Read one firing row.\n")
@@ -337,9 +341,8 @@ fn sealed_epistemic_mode_fails_closed_at_the_relay_boundary_and_never_panics() {
         "an empty payload span must be a typed BoundaryViolation, got {boundary_err:?}"
     );
 
-    relay
-        .step_trunk_token_under_grammar(18104, " READ]", &cart)
-        .unwrap();
+    relay.step_trunk_token_under_grammar(TOKEN_SPACE_READ, " Read", &cart).unwrap();
+    relay.step_trunk_token_under_grammar(TOKEN_CLOSE_BRACKET, "]", &cart).unwrap();
     assert_eq!(relay.selected_mode(), Some(Mode::Read));
     relay.flush_harness_prefill(|_| vec![2]).unwrap();
     relay

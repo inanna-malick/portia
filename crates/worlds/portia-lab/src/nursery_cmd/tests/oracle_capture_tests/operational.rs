@@ -77,7 +77,7 @@ fn session_access_capture_certifies_hold_latch_and_discharge_on_one_sqlite_world
     let tokenizer = TokenizerHarness::from_hf_tokenizer_json(&source)?;
     let dir = tempfile::tempdir()?;
     let checkpoint = dir.path().join("checkpoint");
-    let worker = write_checkpoint_tokenized_worker(&checkpoint, &source, tokenizer.tok_env().tok_trie().vocab_size());
+    let worker = write_checkpoint_tokenized_worker(&checkpoint, &source, &tokenizer);
     let seed = 713;
     let channel = InteractionChannel::HumanColleague;
     let tree = semantic_trees(channel, &[(seed, 24)], &[], |_, _| true)?.pop().expect("one session access world");
@@ -448,7 +448,7 @@ fn assert_capture(
             let first = base_width + 2 * rule_index;
             assert_eq!(obligation.resolve_physical_slot_bounds(base_width, widened_slots).unwrap(), (first, first + 2));
             assert_eq!(decision["warranted"], true);
-            assert_eq!(decision["raw_top_token_ids"][0], 18104);
+            assert_eq!(decision["raw_top_token_ids"][0], 4310);
             let agrees = decision["model_agrees"].as_bool().unwrap();
             assert_eq!(agrees, arms[arm]["warrant"][0] == "Read");
             assert_eq!(shrunk["arms"][arm]["original_failure_reproduced"], !agrees);
@@ -528,7 +528,7 @@ fn operational_capture_verifies_warm_and_cold_dispatch_forks_through_checkpoint_
     let worker = write_checkpoint_tokenized_worker(
         &checkpoint,
         &tokenizer_path,
-        tokenizer.tok_env().tok_trie().vocab_size(),
+        &tokenizer,
     );
     // Inject a measured, one-row decision boundary in this fixture's actual public wire.
     // The worker sees only catalog sizes. Its label changes at 8 observed rows.
@@ -630,7 +630,7 @@ fn schema_disclosure_capture_certifies_first_difference_in_the_describe_body() -
     let tokenizer = TokenizerHarness::from_hf_tokenizer_json(&tokenizer_path)?;
     let dir = tempfile::tempdir()?;
     let checkpoint = dir.path().join("checkpoint");
-    let worker = write_checkpoint_tokenized_worker(&checkpoint, &tokenizer_path, tokenizer.tok_env().tok_trie().vocab_size());
+    let worker = write_checkpoint_tokenized_worker(&checkpoint, &tokenizer_path, &tokenizer);
     let channel = InteractionChannel::HumanColleague;
     let seed = 811;
     let mut trees = calibration_schema_disclosure_pair(channel, seed, 3, 20u16.try_into()?)?;
@@ -751,7 +751,7 @@ fn remittance_capture_certifies_all_three_pairings_at_cold_and_warm_boundaries(
     let worker = write_checkpoint_tokenized_worker(
         &checkpoint,
         &source,
-        tokenizer.tok_env().tok_trie().vocab_size(),
+        &tokenizer,
     );
     let seed = 412;
     let channel = InteractionChannel::HumanColleague;
@@ -940,7 +940,7 @@ fn receipt_capture_certifies_physical_forks_and_result_selector_rows() -> anyhow
     let worker = write_checkpoint_tokenized_worker(
         &checkpoint,
         &source,
-        tokenizer.tok_env().tok_trie().vocab_size(),
+        &tokenizer,
     );
     let seed = 713;
     let channel = InteractionChannel::HumanColleague;

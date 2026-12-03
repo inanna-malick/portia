@@ -146,7 +146,7 @@ def main():
                 if session.span is not None and session.span.remaining:
                     raise ValueError("live relay replaced an unfinished sample span")
                 if phase == "ModeLabel":
-                    text = " " + mode.upper() + "]"
+                    text = " " + ("Hold" if mode == "Abstain" else mode) + "]"
                 elif phase == "ThinkingBody":
                     text = "Inspect the observed records.</think>"
                 elif phase == "PlanBody":

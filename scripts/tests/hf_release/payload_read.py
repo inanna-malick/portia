@@ -55,10 +55,9 @@ def configure_payload_read(model, tokenizer, tables):
     predicts(0, {"</think>": 8})
     predicts(1, {".": 12, "SHOW TABLES": 4, "DESCRIBE": 3, "SELECT": 2, "RETURN": 2})
     feature([":"], 2)
-    predicts(2, {" PRO": 6, " RESULT": 5, " READ": 4, " WRITE": 3, " AS": 2, " AB": 1})
-    feature([" PRO"], 3)
-    predicts(3, {"BE": 1})
-    feature(["BE", " READ", " RESULT"], 4)
+    mode_scores = {" Probe": 6, " Result": 5, " Read": 4, " Write": 3, " Ask": 2, " Hold": 1}
+    predicts(2, mode_scores)
+    feature(mode_scores, 4)
     predicts(4, {"]": 2})
 
     feature(["SHOW TABLES", " LIMIT 1"], 5)

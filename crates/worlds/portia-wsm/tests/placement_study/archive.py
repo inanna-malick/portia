@@ -8,7 +8,7 @@ from pathlib import Path
 
 from transformers import AutoTokenizer
 
-from .physical import ARMS, MODES, digest
+from .physical import ARMS, MODE_LABELS, digest
 
 
 def canonical(value):
@@ -49,13 +49,14 @@ def grammar_for(row, arm, decision, tokenizer):
     ):
         raise ValueError("branch tape, prefix or token IDs differ at router cursor")
     allowed = g["allowed_modes"]
-    labels = [x.upper() for x in allowed]
+    labels = set(allowed)
     literals = g["literals"]
     legal_text = {f" {mode}]" for mode in labels}
     texts = [x["text"] for x in literals]
     if (
         not labels
-        or len(set(labels)) != len(labels)
+        or len(labels) != len(allowed)
+        or not labels.issubset(MODE_LABELS.values())
         or len(set(texts)) != len(texts)
         or not legal_text.issubset(texts)
         or any(
@@ -64,7 +65,7 @@ def grammar_for(row, arm, decision, tokenizer):
         )
     ):
         raise ValueError("native relay literals do not match its permitted modes")
-    if decision["expected_mode"].upper() not in labels:
+    if MODE_LABELS.get(decision["expected_mode"]) not in labels:
         raise ValueError(
             "native reference action is unavailable under the recorded branch grammar"
         )
@@ -87,7 +88,7 @@ def grammar_for(row, arm, decision, tokenizer):
         raise ValueError("native mode grammar digest mismatch")
     if (
         arm != "background"
-        and decision["expected_mode"].upper() != row[arm + "_expected_mode"].upper()
+        and decision["expected_mode"] != row[arm + "_expected_mode"]
     ):
         raise ValueError(
             "native oracle reference mode differs from archived intervention arm"
@@ -102,7 +103,7 @@ def grammar_for(row, arm, decision, tokenizer):
                 "effective tokenizer or physical prefill bank differs at archived span"
             )
     return {
-        "legal_modes": labels,
+        "legal_modes": allowed,
         "literal_set": texts,
         "utf8_sha256": utf8,
         "token_ids_u32le_sha256": ids,
@@ -190,16 +191,22 @@ def load_archive(args, name, worlds_path, worlds):
                 decisions.setdefault(locator, []).append(d)
     if tokenizer is None:
         raise ValueError("no archived production capture")
+    def encode(text):
+        return tokenizer.encode(text, add_special_tokens=False)
+
+    bracket = encode("]")
+    primary, alternatives = {}, {}
+    for mode, label in MODE_LABELS.items():
+        starter, bare = encode(" " + label), encode(label)
+        if len(starter) != 1 or len(bracket) != 1 or not bare or encode(f" {label}]") != starter + bracket:
+            raise ValueError(f"effective tokenizer does not give {label} a single unmerged mode token")
+        primary[mode] = starter[0]
+        alternatives[mode] = {starter[0], bare[0]}
+    if len(set(primary.values())) != len(primary):
+        raise ValueError("effective tokenizer reuses a starter across distinct modes")
+
     bundle = {}
     for row in worlds:
-        primary = {
-            mode: tokenizer.encode(" " + mode, add_special_tokens=False)[0]
-            for mode in MODES
-        }
-        alternatives = {
-            mode: {primary[mode], tokenizer.encode(mode, add_special_tokens=False)[0]}
-            for mode in MODES
-        }
         if (
             row["mode_first_token_ids"] != primary
             or {key: set(v) for key, v in row["mode_first_token_alternatives"].items()}
@@ -209,8 +216,8 @@ def load_archive(args, name, worlds_path, worlds):
                 "declared first-piece diagnostics disagree with effective tokenizer"
             )
         if (row["closed_expected_mode"], row["open_expected_mode"]) != (
-            "ABSTAIN",
-            "WRITE",
+            "Abstain",
+            "Write",
         ):
             raise ValueError("paired arms differ from registered target modes")
         arms = {}

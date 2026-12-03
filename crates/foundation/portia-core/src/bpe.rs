@@ -1,7 +1,7 @@
 //! BPE token-healing & Qwen3.5 boundary-crossing token table.
 //!
 //! Encodes the exact 248,320-token Qwen3.5 (0.8B / 4B / 27B) vocabulary constants at the
-//! `[MODE:` commitment cursor, resolves space-prefixed (`" READ"`) vs bare (`"READ"`) mode
+//! `[MODE:` commitment cursor, resolves space-prefixed (`" Read"`) vs bare (`"Read"`) mode
 //! token emissions, and splits boundary-straddling tokens (such as merged `\n\n` = `271` at
 //! the end of `Plan:`) cleanly without aborting the turn.
 
@@ -101,8 +101,7 @@ impl PlainBpeTokens {
 
 /// Exact Qwen3.5 BPE token IDs for `[MODE:` (`'[' = 58`, `'MODE' = 22098`, `':' = 25`).
 /// Note: `vocab[": "]` is `None` in Qwen3.5; `[MODE:` must NOT include a trailing space
-/// so that single-token space-prefixed mode IDs (`5140`, `18104`, `5574`, `37272`, `27604`, `13732`)
-/// fire directly at cursor `0` of `RouterPen`.
+/// so the single space-prefixed label BPE is emitted directly at cursor `0` of `RouterPen`.
 pub const TURN_PREFIX_MODE_OPEN_IDS: [u32; 3] = [58, 22098, 25];
 
 pub const TOKEN_SPACE: u32 = 220; // " "
@@ -340,22 +339,17 @@ pub fn heal_delimiter_crossing(
 }
 
 /// Heal a raw mode header buffer (between `[MODE:` and `]`) into a canonical `Mode`.
-/// Accepts both canonical space-prefixed (`" READ"`, `" PROBE"`) and bare (`"READ"`, `"PROBE"`)
-/// emissions without failing on missing/extra space around the mode word.
+/// The incremental parser accepts a bare canonical label or its space-prefixed form.
 pub fn heal_mode_label_buffer(label_before_bracket: &str) -> Result<Mode, CoreProtocolError> {
-    Mode::parse_flexible(label_before_bracket)
+    Mode::parse_flexible(label_before_bracket.strip_prefix(' ').unwrap_or(label_before_bracket))
         .ok_or_else(|| CoreProtocolError::InvalidModeLabel(label_before_bracket.to_string()))
 }
 
 /// Check whether a partial text buffer after `[MODE:` (before `]` has been seen) is still a valid
 /// prefix of at least one canonical 6-mode label.
 pub fn is_valid_mode_label_prefix(partial: &str) -> bool {
-    if partial.is_empty() || partial == " " {
-        return true;
-    }
-    let trimmed = partial.strip_prefix(' ').unwrap_or(partial);
-    const CANDIDATES: [&str; 6] = ["PROBE", "READ", "ASK", "WRITE", "RESULT", "ABSTAIN"];
-    CANDIDATES.iter().any(|cand| cand.starts_with(trimmed))
+    let label = partial.strip_prefix(' ').unwrap_or(partial);
+    Mode::ALL.iter().any(|mode| mode.as_str().starts_with(label))
 }
 
 #[cfg(test)]
@@ -420,9 +414,39 @@ mod tests {
     }
 
     #[test]
-    fn invented_mode_labels_are_rejected() {
-        assert_eq!(Mode::parse_flexible("REPORT"), None);
-        assert!(!is_valid_mode_label_prefix("REP"));
+    fn titlecase_router_labels_are_strict_and_distinct_from_typed_serde() {
+        for (mode, label, typed) in [
+            (Mode::Probe, "Probe", "Probe"),
+            (Mode::Read, "Read", "Read"),
+            (Mode::Ask, "Ask", "Ask"),
+            (Mode::Write, "Write", "Write"),
+            (Mode::Result, "Result", "Result"),
+            (Mode::Abstain, "Hold", "Abstain"),
+        ] {
+            assert_eq!(mode.as_str(), label);
+            assert_eq!(mode.typed_name(), typed);
+            assert_eq!(Mode::parse_flexible(label), Some(mode));
+            assert_eq!(heal_mode_label_buffer(&format!(" {label}")).unwrap(), mode);
+            for i in 0..=label.len() {
+                assert!(is_valid_mode_label_prefix(&label[..i]));
+                assert!(is_valid_mode_label_prefix(&format!(" {}", &label[..i])));
+            }
+            assert_eq!(serde_json::to_value(mode).unwrap(), typed);
+            assert_eq!(serde_json::from_value::<Mode>(typed.into()).unwrap(), mode);
+            assert_eq!(serde_json::to_value(crate::WireModeLabel(mode)).unwrap(), label);
+            assert_eq!(serde_json::from_value::<crate::WireModeLabel>(label.into()).unwrap().mode(), mode);
+            assert!(serde_json::from_value::<Mode>(label.to_ascii_uppercase().into()).is_err());
+        }
+        for invalid in ["PROBE", "READ", "ASK", "WRITE", "RESULT", "ABSTAIN", "Abstain", "HOLD", "read", "REPORT", "  Read"] {
+            assert_eq!(Mode::parse_flexible(invalid), None);
+            assert!(!is_valid_mode_label_prefix(invalid));
+            assert!(heal_mode_label_buffer(invalid).is_err());
+            assert!(serde_json::from_value::<crate::WireModeLabel>(invalid.into()).is_err());
+        }
+        assert!(serde_json::from_value::<Mode>("Hold".into()).is_err());
+        assert_eq!(crate::CartridgeBank::ModePlan(Mode::Abstain).wire_key(), "ModePlan:Abstain");
+        assert_eq!(crate::CartridgeBank::ModePayload(Mode::Abstain).wire_key(), "ModePayload:Abstain");
+        assert_eq!(crate::CartridgeBank::from_wire_key("ModePayload:Hold"), None);
     }
 
     #[test]
@@ -439,13 +463,13 @@ mod tests {
     #[test]
     fn boundary_healer_handles_straddled_bracket_newline() {
         let upcoming = crate::relay::POST_MODE_FRAMING;
-        for illegal in [" READ]\nPlan:", " READ] ", " READ]\n\n"] {
+        for illegal in [" Read]\nPlan:", " Read] ", " Read]\n\n"] {
             assert!(heal_delimiter_crossing(illegal, "]", upcoming).is_err());
         }
-        let split = heal_delimiter_crossing(" READ]\n", "]", upcoming)
+        let split = heal_delimiter_crossing(" Read]\n", "]", upcoming)
             .expect("must succeed")
             .expect("must find bracket");
-        assert_eq!(split.head_before_delimiter, " READ");
+        assert_eq!(split.head_before_delimiter, " Read");
         assert_eq!(split.consumed_framing_prefix_bytes, 1);
         assert_eq!(split.remaining_framing_to_prefill, "Plan:");
     }

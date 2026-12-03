@@ -38,7 +38,7 @@ class PostTokenizer(ByteTokenizer):
 def native_capture(post):
     prompt = '<|im_start|>user\nデータ<|im_end|>\n'
     thought = '<|im_start|>assistant\n<think>\n確認\n</think>'
-    mode = '\n[MODE: ABSTAIN]'
+    mode = '\n[MODE: Hold]'
     plan = '確認'
     turn = ([('Base', thought), ('OrientTrunk', mode)] if post else [
         ('OrientTrunk', '<|im_start|>assistant\n<think>' + mode), ('ModePlan:Abstain', '\nPlan: ' + plan + '\n')])
@@ -81,7 +81,7 @@ def captured_forks(post, *, extra_refusal=False):
             span = copy.deepcopy(raw['spans'][raw_i])
             idx = len(raw['spans'])
             span['requested_bank'] = span['requested_bank'].replace('Abstain', 'Result')
-            span['text'] = span['text'].replace('ABSTAIN', 'RESULT').replace('to_user', 'result')
+            span['text'] = span['text'].replace('Hold', 'Result').replace('to_user', 'result')
             span['token_ids'] = list(span['text'].encode())
             if raw_i == dec['tape']['router']['span']:
                 current['tape']['router']['span'] = idx

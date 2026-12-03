@@ -8,8 +8,8 @@ from pathlib import Path
 
 from ._json import Field, read_json
 
+from .sql_modes import SQL_MODES
 
-SQL_MODES = ("Probe", "Read", "Ask", "Write", "Result", "Abstain")
 _U32_MAX = 0xFFFF_FFFF
 EXO_13_CHANNELS = frozenset("fork bash rewind msg_subagent msg_parent respond read rg edit commit escalate fold python".split())
 WIRE_BANK_KEYS = frozenset({

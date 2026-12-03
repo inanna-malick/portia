@@ -63,7 +63,7 @@ pub struct SqlSessionPolicyFlags {
     /// Open the database in strict read-only mode and block all `WRITE` mutations.
     #[arg(long)]
     pub read_only: bool,
-    /// Execute `[MODE: WRITE]` statements directly without out-of-context operator confirmation.
+    /// Execute `[MODE: Write]` statements directly without out-of-context operator confirmation.
     #[arg(long, conflicts_with = "read_only")]
     pub yolo: bool,
 }

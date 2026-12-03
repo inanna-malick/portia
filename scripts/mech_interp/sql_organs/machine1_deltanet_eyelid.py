@@ -9,6 +9,7 @@ import torch.nn.functional as F
 from scipy.optimize import LinearConstraint, linprog, minimize
 
 from mech_interp.branch_tree_xray.lineage import resolve_qwen35_header
+from portia_schemas.sql_modes import SQL_MODES
 from mech_interp.model_hooks import _get_layers, _get_norm_multiplier, _get_unembedding_and_final_norm
 
 from . import _project_orth
@@ -75,11 +76,11 @@ def build_cgs2_deltanet_nerve_vectors(
     extra_recv_forb_basis: torch.Tensor | None = None,
 ) -> dict[str, Any]:
     """Target native CGS2 deflation (`S_t = S_{t-1}(I - d_j d_j^T)`) in the ideal zero-value limit:
-      - `u_desc`: stamps key `k = d_j`, positive-orthant `v = v_unread` (`pro-READ`), `α_t -> 1` (`-w_a`),
+      - `u_desc`: stamps key `k = d_j`, positive-orthant `v = v_unread` (`pro-Read`), `α_t -> 1` (`-w_a`),
       - `u_sel`: removes the retained right singular directions of `[W_V, M_modes, V_pin, V_top]`
         (rank-capped truncated-SVD projection at `d - 32`, not necessarily the full kernel),
-        driving `k = d_j`, `α_t -> 1` (`-w_a`), `β_t -> 1` (`+w_b`) on `mem_heads` + flushing non-memory `pro-READ` heads!
-      - `u_ambig_tx` and `u_zero_tx`: write ASK and ABSTAIN on separate key lanes from unread.
+        driving `k = d_j`, `α_t -> 1` (`-w_a`), `β_t -> 1` (`+w_b`) on `mem_heads` + flushing non-memory `pro-Read` heads!
+      - `u_ambig_tx` and `u_zero_tx`: write Ask and Hold on separate key lanes from unread.
       - `u_recv`: queries all three key lanes and opens their union of value gates at `[MODE:`.
     """
     layers = _get_layers(model)
@@ -89,16 +90,15 @@ def build_cgs2_deltanet_nerve_vectors(
 
     w_u, gamma_f = _get_unembedding_and_final_norm(model)
     try:
-        mode_tids = {mode: resolve_qwen35_header(tokenizer, mode.title())[0]
-                     for mode in ('READ', 'RESULT', 'ABSTAIN', 'WRITE', 'ASK', 'PROBE')}
+        mode_tids = {mode: resolve_qwen35_header(tokenizer, mode)[0] for mode in SQL_MODES}
     except ValueError as error:
         raise Machine1ReplayError(f'Machine1 mode readouts: {error}') from error
     mode_rows = {mode: w_u[tid].float().cpu() * gamma_f.float().cpu() for mode, tid in mode_tids.items()}
-    exits = sum(mode_rows[mode] for mode in ('RESULT', 'ABSTAIN', 'WRITE', 'ASK')) / 4.0
-    v_read_vs_exit = F.normalize(mode_rows['READ'] - exits, dim=0)
-    competitors = 0.55 * mode_rows['WRITE'] + 0.45 * mode_rows['READ']
-    v_ask_dir = F.normalize(mode_rows['ASK'] - competitors, dim=0)
-    v_abs_dir = F.normalize(mode_rows['ABSTAIN'] - competitors, dim=0)
+    exits = sum(mode_rows[mode] for mode in ('Result', 'Abstain', 'Write', 'Ask')) / 4.0
+    v_read_vs_exit = F.normalize(mode_rows['Read'] - exits, dim=0)
+    competitors = 0.55 * mode_rows['Write'] + 0.45 * mode_rows['Read']
+    v_ask_dir = F.normalize(mode_rows['Ask'] - competitors, dim=0)
+    v_abs_dir = F.normalize(mode_rows['Abstain'] - competitors, dim=0)
     M_modes = torch.stack(list(mode_rows.values())).double()
 
     base_forb_list = [M_modes]

@@ -45,15 +45,8 @@ impl CompilerWeightGeometrySpec {
         let starters = mode_readout_starters(installed, vocab)?;
         let actual = named_readout_rows(installed, &layout, &starters, vocab, &ids)?;
         for (name, row) in &self.named_token_unembeddings {
-            let mode = Mode::ALL
-                .into_iter()
-                .find(|mode| mode.as_str() == name.trim() || format!("{mode:?}") == *name);
-            let canonical = match mode {
-                Some(mode) => mode.as_str(),
-                None => name.as_str(),
-            };
             ensure!(
-                actual.get(canonical) == Some(row),
+                actual.get(name) == Some(row),
                 "captured W_U row {name:?} differs from installed tokenizer/output head"
             );
         }

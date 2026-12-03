@@ -282,9 +282,9 @@ impl From<ObservationWireChunk> for String {
 /// Interactive widget classification shared across SQL, Rust AST, `Exo`, TUI, and JSON-RPC sessions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AskWidgetKind {
-    /// `[MODE: ASK]` conversational clarification (`<to_user>...</to_user>` -> free-text reply).
+    /// `[MODE: Ask]` conversational clarification (`<to_user>...</to_user>` -> free-text reply).
     ConversationalClarify,
-    /// Out-of-context `[MODE: WRITE]` confirmation dock showing exact SQL (`Approve | Veto | Revise(note)`).
+    /// Out-of-context `[MODE: Write]` confirmation dock showing exact SQL (`Approve | Veto | Revise(note)`).
     WriteSqlConfirm { sql: String },
 }
 

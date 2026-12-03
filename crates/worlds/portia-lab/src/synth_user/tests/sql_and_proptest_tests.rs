@@ -15,8 +15,8 @@ fn warm_synth_user_call_inherits_tool_observation_from_previous_call() {
     let script = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(script.path(), r#"import json, sys
 plans = iter(['Inspect the catalog.', 'Check inventory.'])
-samples = iter([(5140, ' PROBE]'), (901, 'SHOW TABLES;\n</sql>'),
-                (5140, ' PROBE]'), (902, 'DESCRIBE "inventory";\n</sql>')])
+samples = iter([(74636, ' Probe'), (60, ']'), (901, 'SHOW TABLES;\n</sql>'),
+                (74636, ' Probe'), (60, ']'), (902, 'DESCRIBE "inventory";\n</sql>')])
 for line in sys.stdin:
     req = json.loads(line)
     op = req['op']

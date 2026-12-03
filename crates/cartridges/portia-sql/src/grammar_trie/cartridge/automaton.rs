@@ -1,5 +1,5 @@
 //! Causal, prompt-blind (`∀prompt`-parametric) [`EpistemicSqlGrammarCartridge`] for progressive
-//! SQL catalog discovery and out-of-context `[MODE: WRITE]` confirmation ().
+//! SQL catalog discovery and out-of-context `[MODE: Write]` confirmation ().
 
 use std::collections::BTreeSet;
 
@@ -168,7 +168,7 @@ impl ResultForm<'_> {
         if vetoed {
             if !phase.commit.has_commit() {
                 return Err(reason(
-                    "WriteConfirmationVetoed: operator vetoed [MODE: WRITE]; Mode::Result is sealed",
+                    "WriteConfirmationVetoed: operator vetoed [MODE: Write]; Mode::Result is sealed",
                     CURSOR_VETO,
                 ));
             }

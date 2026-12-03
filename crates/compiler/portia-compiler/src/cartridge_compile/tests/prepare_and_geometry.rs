@@ -240,7 +240,7 @@ fn measured_sql_readouts_use_fit_competitors_and_preserve_independent_nonzero_mo
     let g = CompilerWeightGeometrySpec {
         norm_weight: vec![0., 0.],
         named_token_unembeddings: [
-            ("PROBE", vec![1., 0.]), ("READ", vec![0., 0.]), ("ASK", vec![2., 0.]),
+            ("Probe", vec![1., 0.]), ("Read", vec![0., 0.]), ("Ask", vec![2., 0.]),
             ("20", vec![0., 0.]), ("21", vec![0., 1.]), ("22", vec![1., 0.]),
         ].into_iter().map(|(key,row)| (key.into(),row)).collect(),
         ..Default::default()
@@ -268,8 +268,8 @@ fn measured_sql_readouts_use_fit_competitors_and_preserve_independent_nonzero_mo
     let measured = &source.fit_evidence.measured_readouts;
     assert_eq!(measured["payload_left"].direction(), Some([0.,-1.].as_slice()));
     assert_eq!(measured["payload_left"].contrast().unwrap().competitor_by_row,BTreeMap::from([(0,TokenId::new(21))]));
-    assert!(measured["PROBE"].direction().is_none());
-    assert_eq!(measured["READ"].direction(),Some([-1.,0.].as_slice()));
+    assert!(measured["Probe"].direction().is_none());
+    assert_eq!(measured["Read"].direction(),Some([-1.,0.].as_slice()));
     assert_eq!(serde_json::to_vec(&source).unwrap(),original);
     let mut extra: CompileCartridgeInputSpec = serde_json::from_slice(&original).unwrap();
     let mut straddled = template.clone();

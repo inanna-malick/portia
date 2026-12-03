@@ -56,7 +56,7 @@ fn causal_epistemic_schema_discovery_and_write_confirm_step_classification() {
     assert!(r0.ok);
     assert_eq!(driver.session_last_read_rows().len(), 2);
 
-    // Out-of-context `[MODE: WRITE]` suspends with `WriteSqlConfirm` when `!yolo && !read_only`:
+    // Out-of-context `[MODE: Write]` suspends with `WriteSqlConfirm` when `!yolo && !read_only`:
     let dml = "UPDATE workspace_accounts SET tier = 'PRO' WHERE account_id = 101;";
     assert_eq!(
         driver.classify_coroutine_step_effect(Mode::Write, dml),
@@ -255,7 +255,7 @@ fn direct_result_forms_preserve_discovery_rules_and_error_precedence() {
         let denied = driver.execute_turn(Mode::Result, payload, |_| unreachable!());
         assert_eq!(
             denied.error.as_deref(),
-            Some("WriteConfirmationVetoed: operator vetoed [MODE: WRITE]; Mode::Result is sealed")
+            Some("WriteConfirmationVetoed: operator vetoed [MODE: Write]; Mode::Result is sealed")
         );
     }
     let sealed = driver

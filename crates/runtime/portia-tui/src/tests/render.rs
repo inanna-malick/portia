@@ -155,8 +155,8 @@ pub(super) fn attach_sample_bpe_spans(state: &mut TwoPaneTuiState) {
         PenOwner::RouterPen,
         Some(CartridgeBank::OrientTrunk),
         CartridgeBank::OrientTrunk,
-        "READ".to_string(),
-        vec![18104],
+        " Read".to_string(),
+        vec![4310],
     );
 }
 

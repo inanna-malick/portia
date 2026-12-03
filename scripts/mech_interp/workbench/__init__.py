@@ -46,6 +46,7 @@ from mech_interp import (
 from worker_common.banks import canonical_manifest_bank, resolve_fallback_bank_key
 from portia_schemas import CartridgeManifestHeader
 from portia_schemas._json import Field, read_json_object
+from portia_schemas.sql_modes import require_mode_token_id
 from mech_interp.model_hooks import (
     _get_layers,
     _get_norm_multiplier,
@@ -60,12 +61,10 @@ from .payload import (
     render_payload_cursor_shadowing_and_silence_card,
 )
 from .ribbon import (
-    _resolve_probe_token_id,
     compute_ribbon_crossfire_and_tail_margins,
     render_ribbon_crossfire_and_post_router_gqa_card,
 )
 from .trace import (
-    MODE_TOKEN_IDS_QWEN35,
     RecordedForward,
     _resolve_base_intermediate_size,
     _select_patchscope_layers,
@@ -124,7 +123,7 @@ def cmd_xray(args: argparse.Namespace) -> None:
     render_fisher_vs_conic_diagnostics_figure(diagnostics.get("Baseline"),diagnostics.get("Comparison"),
                                               diagnostics["Candidate"],out_dir / "fig1_guard_margins.png",
                                               cv_label="Candidate",baseline_label="Baseline",comparison_label="Comparison")
-    crossfire = compute_ribbon_crossfire_and_tail_margins(candidate, meta, tensors, traj_ids, guard_split, model=model)
+    crossfire = compute_ribbon_crossfire_and_tail_margins(candidate, meta, tensors, traj_ids, guard_split, model=model, tokenizer=tokenizer)
     silence = compute_payload_and_plan_cursor_silence(candidate, meta, tensors, traj_ids, guard_split)
     shadow = probe_result_and_abstain_cursor_shadowing(model, tokenizer, candidate, target_layer=layer, capture_meta=meta)
     repeated = run_repeated_turn_deltanet_and_gqa_xray(model, tokenizer, candidate, out_dir, target_layer=layer)
@@ -136,10 +135,10 @@ def cmd_xray(args: argparse.Namespace) -> None:
     if args.trace_jsonl:
         turns = reconstruct_turn_prefixes_from_trace_jsonl(args.trace_jsonl)
         write_turn_idx = next(
-            (idx for idx, t in enumerate(turns) if idx >= 1 and "[MODE: WRITE]" in t.get("turn_text", "")),
+            (idx for idx, t in enumerate(turns) if idx >= 1 and "[MODE: Write]" in t.get("turn_text", "")),
             3,
         )
-        reason = turns[write_turn_idx]["unavailable"] if len(turns) > write_turn_idx else "Trace ends before post-SELECT WRITE turn"
+        reason = turns[write_turn_idx]["unavailable"] if len(turns) > write_turn_idx else "Trace ends before post-SELECT Write turn"
         fig2 = out_dir / "fig2_turn4_patchscopes_logit_lens_3way.png"
         if reason:
             summary["turn4_replay"] = {"status": "unavailable", "cause": reason, "turn_index": write_turn_idx}
@@ -152,13 +151,15 @@ def cmd_xray(args: argparse.Namespace) -> None:
         else:
             history = turns[write_turn_idx]["replay_spans"]
             grids = {}
+            vocab_sz = model.get_output_embeddings().weight.shape[0]
+            write_id = require_mode_token_id(tokenizer, "Write", vocab_sz)
+            read_id = require_mode_token_id(tokenizer, "Read", vocab_sz)
             for arm, manifest in [("Base W_0", None), *arms.items()]:
                 with CartridgeBankMounter(model, manifest) as mounter:
                     grids[arm] = compute_layer_by_token_patchscope_grid(
-                        model, tokenizer, history, MODE_TOKEN_IDS_QWEN35["Write"],
-                        MODE_TOKEN_IDS_QWEN35["Read"], mounter,
+                        model, tokenizer, history, write_id, read_id, mounter,
                     )
-            render_3way_patchscope_and_dla_card(grids, "WRITE", "READ", fig2)
+            render_3way_patchscope_and_dla_card(grids, "Write", "Read", fig2)
             summary["turn4_replay"] = {"status": "recorded", "turn_index": write_turn_idx, "forward_count": len(history)}
             summary["turn4_mode_logits"] = {arm: grid["mode_logits"] for arm, grid in grids.items()}
         if len(turns) > write_turn_idx and write_turn_idx >= 1:

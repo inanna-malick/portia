@@ -102,7 +102,7 @@ class CheckpointWorker:
         self.capture_width = int(text_config["hidden_size"])
         self.sampling_vocabulary = QwenSamplingVocabulary.from_tokenizer(self.tokenizer)
         controls = {}
-        for word in ["<|im_start|>", "<|im_end|>", "<tool_response>", "<think>", "</think>", " ASK]", "⚖️"]:
+        for word in ["<|im_start|>", "<|im_end|>", "<tool_response>", "<think>", "</think>", " Ask]", "⚖️"]:
             controls[word] = {"raw": raw_tokenizer.encode(word, add_special_tokens=False).ids,
                               "effective": self.encode(word),
                               "literal_split_special": self.encode(word, split=True)}

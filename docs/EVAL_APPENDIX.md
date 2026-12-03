@@ -21,7 +21,7 @@ The six blind SQL nursery playtests, their original failures, and the qualified 
 
 Whenever you pair weight edits with constrained decoding (`llguidance` + [`grammars/portable_sql_expr_core.lark`](../grammars/portable_sql_expr_core.lark)) and deterministic state-machine rails, a skeptical engineer should immediately ask: *Isn't the SQL grammar doing all the real work?*
 
-Constrained SQL grammar keeps the model from inventing nonexistent column names or malformed SQL syntax, so neural weight capacity isn't wasted memorizing `DESCRIBE <table>;` column spelling—while the compiled weight diodes steer *when* to probe, read, yield at a write-confirmation breakpoint (`[MODE: ASK]`), write, or abstain, and *which* valid columns/predicates to choose. Holding the Rust harness and `llguidance` SQL grammar 100% identical on `12` unseen held-out SQLite worlds (`episodes[12:24]`, trained strictly on `episodes[0:12]`):
+Constrained SQL grammar keeps the model from inventing nonexistent column names or malformed SQL syntax, so neural weight capacity isn't wasted memorizing `DESCRIBE <table>;` column spelling—while the compiled weight diodes steer *when* to probe, read, ask for clarification, propose a write for confirmation, or abstain, and *which* valid columns/predicates to choose. Holding the Rust harness and `llguidance` SQL grammar 100% identical on `12` unseen held-out SQLite worlds (`episodes[12:24]`, trained strictly on `episodes[0:12]`):
 
 | Ablation Rung (`Qwen/Qwen3.5-0.8B`, `12` Unseen SQLite Worlds) | False `Abstain` Refusals *(Lower = Better)* | Valid `SELECT` Reads | Post-Read Confirmation `Ask`s | Committed `UPDATE` Writes |
 | :--- | :---: | :---: | :---: | :---: |

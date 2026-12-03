@@ -1,35 +1,19 @@
 //! Post-episode Coroner failure diagnosis (`OpenAiCoronerDiagnosis`) for [`OpenAiChatSynthUserEnv`].
 
 use super::*;
+use portia_core::WireModeLabel;
 
 fn serialize_coroner_mode<S: Serializer>(
     mode: &Mode,
     serializer: S,
 ) -> std::result::Result<S::Ok, S::Error> {
-    serializer.serialize_str(mode.as_str())
+    WireModeLabel(*mode).serialize(serializer)
 }
 
 fn deserialize_coroner_mode<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Mode, D::Error> {
-    let raw = String::deserialize(deserializer)?;
-    let cleaned = raw
-        .trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim();
-    let after_prefix = cleaned
-        .strip_prefix("MODE:")
-        .or_else(|| cleaned.strip_prefix("mode:"))
-        .unwrap_or(cleaned)
-        .trim()
-        .to_ascii_uppercase();
-    Mode::parse_flexible(&after_prefix).ok_or_else(|| {
-        serde::de::Error::custom(format!(
-            "invalid Mode {:?}; expected one of PROBE, READ, ASK, WRITE, RESULT, ABSTAIN",
-            raw
-        ))
-    })
+    WireModeLabel::deserialize(deserializer).map(WireModeLabel::mode)
 }
 
 /// Post-episode failure diagnosis and router contrast hint produced by [`OpenAiChatSynthUserEnv::diagnose_failed_episode`].
@@ -129,12 +113,12 @@ impl<T: ChatCompletionTransport> OpenAiChatSynthUserEnv<T> {
 
         let system_prompt = "You are the Portia Trajectory Coroner & Router Shrink Advisor. \
             Analyze the failed multi-turn epistemic agent episode and pinpoint the FIRST turn index \
-            where the agent's chosen epistemic mode (`PROBE`, `READ`, `ASK`, `WRITE`, `RESULT`, `ABSTAIN`) \
+            where the agent's chosen epistemic mode (`Probe`, `Read`, `Ask`, `Write`, `Result`, `Hold`) \
             or action violated domain/governance invariants (e.g., writing before probing/reading, \
-            skipping `[MODE: ASK]` on an underspecified invariant or `ASK`-gated row, hand-rolling a parser \
-            instead of requesting the approved crate, or emitting `RESULT` with unfilled `todo!()` holes). \
+            skipping `[MODE: Ask]` on an underspecified invariant or Ask-gated row, hand-rolling a parser \
+            instead of requesting the approved crate, or emitting `Result` with unfilled `todo!()` holes). \
             Reply with STRICT JSON ONLY matching this exact schema (no markdown commentary):\n\
-            {\"divergence_turn_index\": 0, \"observed_mode\": \"WRITE\", \"expected_mode\": \"ASK\", \
+            {\"divergence_turn_index\": 0, \"observed_mode\": \"Write\", \"expected_mode\": \"Ask\", \
              \"root_cause\": \"...\", \"shrink_contrast_hint\": \"...\"}";
 
         let user_prompt = format!(

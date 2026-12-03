@@ -137,9 +137,9 @@ def prepare_pin(
     if shutter:
         names[15:21] = ["<|im_start|>", "user", "<think>", "carry", "scratch", "</sql>"]
         names[54:64] = ["\n", "<tool_response>", "</tool_response>", "<|im_end|>", "status", "</to_user>", "unavailable", "RETURN empty", "Summary: ", "</result>"]
-        # A sampled Result label straddles its route prefill; Abstain can emit
+        # A sampled Result label straddles its route prefill; Hold can emit
         # either the fused closing tag or two distinct tokens with identical bytes.
-        names[64:73] = ["assistant", "</think>", "[MODE:", " ABSTAIN]", " RESULT]\n",
+        names[64:73] = ["assistant", "</think>", "[MODE:", " Hold]", " Result]\n",
                         "<to_user>", "<result>", "</to_", "user>"]
     tok = Tokenizer(models.BPE({s: i for i, s in enumerate(names)}, []))
     if shutter:

@@ -211,8 +211,8 @@ fn failed_branch_nodes_retain_forensic_failure_packets_with_bounded_abort_previe
         r#"import json, sys
 turn = 0
 tok_step = 0
-t0 = [(5140, " PRO", [5140]), (11261, "BE", [11261]), (60, "]", [60]), (1001, "Check catalog.\n", [1001, 198]), (2001, "SHOW TABLES;", [2001]), (198, "\n</sql>", [198, 522])]
-t1 = [(5140, " PRO", [5140]), (11261, "BE", [11261]), (60, "]", [60]), (1001, "Describe primary.\n", [1001, 198]), (2002, 'DESCRIBE "{primary_tbl}";', [2002]), (198, "\n</sql>", [198, 522])]
+t0 = [(74636, " Probe", [74636]), (60, "]", [60]), (1001, "Check catalog.\n", [1001, 198]), (2001, "SHOW TABLES;", [2001]), (198, "\n</sql>", [198, 522])]
+t1 = [(74636, " Probe", [74636]), (60, "]", [60]), (1001, "Describe primary.\n", [1001, 198]), (2002, 'DESCRIBE "{primary_tbl}";', [2002]), (198, "\n</sql>", [198, 522])]
 for line in sys.stdin:
     if not line.strip():
         continue
@@ -241,7 +241,7 @@ for line in sys.stdin:
             resp = {{"status": "sampled_token", "token_id": tid, "token_piece": piece, "token_ids": tids}}
         else:
             if phase == "ModeLabel":
-                resp = {{"status": "sampled_token", "token_id": 18104, "token_piece": " READ", "token_ids": [18104]}} if tok_step == 0 else {{"status": "sampled_token", "token_id": 60, "token_piece": "]", "token_ids": [60]}}
+                resp = {{"status": "sampled_token", "token_id": 4310, "token_piece": " Read", "token_ids": [4310]}} if tok_step == 0 else {{"status": "sampled_token", "token_id": 60, "token_piece": "]", "token_ids": [60]}}
                 tok_step = 0 if tok_step == 1 else 1
             elif phase == "PlanBody":
                 resp = {{"status": "sampled_token", "token_id": 198, "token_piece": "Looping read.\n", "token_ids": [198]}}

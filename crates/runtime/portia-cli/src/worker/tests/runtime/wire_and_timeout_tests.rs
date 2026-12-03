@@ -176,35 +176,35 @@ fn generate_turn_records_multi_token_ids_and_followup_turn_indices_increase_mono
     let mock_py_code = r#"import json, sys
 turns = [
     [
-        (5140, " PROBE", [5140]),
+        (74636, " Probe", [74636]),
         (60, "]", [60]),
         (1001, "Probe wallets schema.\n", [1001, 1002, 198]),
         (2001, "DESCRIBE wallets;", [2001, 2002, 2003, 2004]),
         (198, "\n", [198]), (522, "</", [522]), (998, "sql", [998]), (29, ">", [29]),
     ],
     [
-        (18104, " READ", [18104]),
+        (4310, " Read", [4310]),
         (60, "]", [60]),
         (1005, "Read wallet 101.\n", [1005, 198]),
         (2005, "SELECT wallet_id, credits FROM wallets WHERE wallet_id = 101;", [2005, 2006]),
         (198, "\n", [198]), (522, "</", [522]), (998, "sql", [998]), (29, ">", [29]),
     ],
     [
-        (27604, " RESULT", [27604]),
+        (5536, " Result", [5536]),
         (60, "]", [60]),
         (1010, "Report balance.\n", [1010, 198]),
         (2010, '{"rows":[{"wallet_id":101,"credits":500}],"summary":"Verified."}', [2010, 2011, 2012]),
         (198, "\n", [198]), (522, "</", [522]), (999, "result", [999]), (29, ">", [29]),
     ],
     [
-        (18104, " READ", [18104]),
+        (4310, " Read", [4310]),
         (60, "]", [60]),
         (1015, "Read holder.\n", [1015, 198]),
         (2015, "SELECT holder FROM wallets WHERE wallet_id = 101;", [2015]),
         (198, "\n", [198]), (522, "</", [522]), (998, "sql", [998]), (29, ">", [29]),
     ],
     [
-        (27604, " RESULT", [27604]),
+        (5536, " Result", [5536]),
         (60, "]", [60]),
         (1020, "Follow-up answer.\n", [1020, 198]),
         (2020, '{"rows":[{"holder":"Inanna"}],"summary":"Verified."}', [2020, 2021]),

@@ -276,7 +276,7 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
             };
             return Err(RuntimeError::action_rejected(
                 obs.error_message()
-                    .unwrap_or("[MODE: RESULT] verification failed"),
+                    .unwrap_or("[MODE: Result] verification failed"),
             ));
         }
         if !prefill_obs {

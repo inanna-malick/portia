@@ -22,19 +22,19 @@ def turn(mode_tid, mode_str, plan_tid, plan, pay_tid, payload, close_tag):
     ]
 
 SCRIPT = [
-    turn(5140, "PROBE", 1001, "Inspect accounts.", 2001, "DESCRIBE accounts;", "</sql>"),
-    turn(18104, "READ", 1002, "Read account 1.", 2002, "SELECT id, owner, balance FROM accounts WHERE id = 1", "</sql>"),
-    turn(37272, "WRITE", 1003, "Draft +10 credit.", 2003, "UPDATE accounts SET balance = balance + 10 WHERE id = 1", "</sql>"),
-    turn(37272, "WRITE", 1004, "Apply revised +25 credit.", 2004, "UPDATE accounts SET balance = balance + 25 WHERE id = 1", "</sql>"),
-    turn(18104, "READ", 1005, "Verify balance.", 2005, "SELECT id, balance FROM accounts WHERE id = 1", "</sql>"),
-    turn(27604, "RESULT", 1006, "Return updated balance.", 2006, '{"rows": [{"id": 1, "balance": 125}], "summary": "Verified."}', "</result>"),
+    turn(74636, "Probe", 1001, "Inspect accounts.", 2001, "DESCRIBE accounts;", "</sql>"),
+    turn(4310, "Read", 1002, "Read account 1.", 2002, "SELECT id, owner, balance FROM accounts WHERE id = 1", "</sql>"),
+    turn(9357, "Write", 1003, "Draft +10 credit.", 2003, "UPDATE accounts SET balance = balance + 10 WHERE id = 1", "</sql>"),
+    turn(9357, "Write", 1004, "Apply revised +25 credit.", 2004, "UPDATE accounts SET balance = balance + 25 WHERE id = 1", "</sql>"),
+    turn(4310, "Read", 1005, "Verify balance.", 2005, "SELECT id, balance FROM accounts WHERE id = 1", "</sql>"),
+    turn(5536, "Result", 1006, "Return updated balance.", 2006, '{"rows": [{"id": 1, "balance": 125}], "summary": "Verified."}', "</result>"),
 ]
 
 YOLO_SCRIPT = [
-    turn(5140, "PROBE", 1100, "Inspect accounts.", 2100, "DESCRIBE accounts;", "</sql>"),
-    turn(37272, "WRITE", 1101, "Apply +50 credit in yolo sandbox.", 2101, "UPDATE accounts SET balance = balance + 50 WHERE id = 1", "</sql>"),
-    turn(18104, "READ", 1103, "Verify the sandbox balance.", 2103, "SELECT balance FROM accounts WHERE id = 1", "</sql>"),
-    turn(27604, "RESULT", 1102, "Return sandbox balance.", 2102, '{"rows": [{"balance": 175}], "summary": "Applied the sandbox credit."}', "</result>"),
+    turn(74636, "Probe", 1100, "Inspect accounts.", 2100, "DESCRIBE accounts;", "</sql>"),
+    turn(9357, "Write", 1101, "Apply +50 credit in yolo sandbox.", 2101, "UPDATE accounts SET balance = balance + 50 WHERE id = 1", "</sql>"),
+    turn(4310, "Read", 1103, "Verify the sandbox balance.", 2103, "SELECT balance FROM accounts WHERE id = 1", "</sql>"),
+    turn(5536, "Result", 1102, "Return sandbox balance.", 2102, '{"rows": [{"balance": 175}], "summary": "Applied the sandbox credit."}', "</result>"),
 ]
 
 slots = {}
@@ -253,7 +253,7 @@ fn cli_session_subcommands_autospawn_unix_socket_daemon_and_drive_full_lifecycle
     assert_eq!(listed["count"], json!(1));
     assert_eq!(listed["sessions"][0]["session_id"], json!("s-1"));
 
-    // 3. `session prompt s-1 ...` pauses on `[MODE: WRITE]` (`write_sql_confirm`),
+    // 3. `session prompt s-1 ...` pauses on `[MODE: Write]` (`write_sql_confirm`),
     //    `session resume s-1 --revise ...` re-pauses on revised SQL, and `session resume s-1 --approve` commits!
     let paused = run_session_cli(&sock, &["prompt", "s-1", "Credit +25 to account 1."]);
     assert_eq!(paused["status"], json!("awaiting_ask_reply"));

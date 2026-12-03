@@ -1,6 +1,6 @@
 //! Pure state machine (`ActiveAskSession`, `ActiveAskKind`, & `WriteConfirmMenuChoice`) for
-//! out-of-context `[MODE: WRITE]` SQL confirmation (`Approve` | `Veto` | `Revise(note)`) and
-//! `[MODE: ASK]` clarification.
+//! out-of-context `[MODE: Write]` SQL confirmation (`Approve` | `Veto` | `Revise(note)`) and
+//! `[MODE: Ask]` clarification.
 
 use anyhow::{bail, Result};
 use portia_core::SessionInterruptReply;

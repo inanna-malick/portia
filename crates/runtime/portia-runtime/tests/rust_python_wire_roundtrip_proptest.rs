@@ -2976,7 +2976,7 @@ fn arb_runtime_grammar_spec() -> BoxedStrategy<GrammarCartridgeSpec> {
         "required": ["cmd"]
     })));
     let literals = (
-        arb_hostile_json_string().prop_map(|s| if s.is_empty() { "PRO".into() } else { s }),
+        arb_hostile_json_string().prop_map(|s| if s.is_empty() { Mode::Probe.as_str().into() } else { s }),
         proptest::collection::vec("[a-zA-Z0-9_]{1,8}", 0..=2),
     )
         .prop_map(|(first, rest)| {

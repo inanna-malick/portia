@@ -93,7 +93,7 @@ pub fn run_subcommand(
         SessionOutcomeStatus::Completed | SessionOutcomeStatus::Abstained
     ) {
         bail!(
-            "Session exhausted max_turns ({}) without reaching terminal RESULT or ABSTAIN (status={})",
+            "Session exhausted max_turns ({}) without reaching terminal Result or Hold (status={})",
             session.max_turns,
             receipt.status
         );
@@ -212,7 +212,7 @@ fn run_subcommand_with_tui_snapshot(
         SessionOutcomeStatus::Completed | SessionOutcomeStatus::Abstained
     ) {
         bail!(
-            "Session exhausted max_turns ({}) without reaching terminal RESULT or ABSTAIN (status={})",
+            "Session exhausted max_turns ({}) without reaching terminal Result or Hold (status={})",
             session.max_turns,
             receipt.status
         );

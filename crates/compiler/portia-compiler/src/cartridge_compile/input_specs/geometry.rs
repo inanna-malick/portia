@@ -633,17 +633,9 @@ impl CompilerWeightGeometrySpec {
 
         let mut ordered_modes: Vec<(Mode, Vec<f64>)> = Vec::new();
         for mode in Mode::ALL {
-            let candidates = [
-                format!("{mode:?}"),
-                mode.as_str().to_string(),
-                format!(" {}", mode.as_str()),
-            ];
-            for key in candidates {
-                if let Some(vec) = self.named_token_unembeddings.get(&key) {
-                    ensure!(vec.len() == d, "{mode:?} unembedding dimension mismatch");
-                    ordered_modes.push((mode, vec.clone()));
-                    break;
-                }
+            if let Some(vec) = self.named_token_unembeddings.get(mode.as_str()) {
+                ensure!(vec.len() == d, "{mode:?} unembedding dimension mismatch");
+                ordered_modes.push((mode, vec.clone()));
             }
         }
         if ordered_modes.is_empty() {

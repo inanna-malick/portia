@@ -46,18 +46,18 @@ pub enum SessionSubcommand {
         #[arg(long)]
         max_turns: Option<usize>,
     },
-    /// Resume or `Esc`-cancel a session paused at a `[MODE: WRITE]` confirmation or `[MODE: ASK]` prompt (`session.resume`).
+    /// Resume or `Esc`-cancel a session paused at a `[MODE: Write]` confirmation or `[MODE: Ask]` prompt (`session.resume`).
     #[command(name = "resume")]
     Resume {
         /// Suspended session identifier (`s-1`, `s-2`, ...).
         session_id: String,
-        /// Approve `[MODE: WRITE]` SQL execution (`ALLOW`).
+        /// Approve `[MODE: Write]` SQL execution (`ALLOW`).
         #[arg(long, conflicts_with_all = ["deny", "revise", "decision"])]
         approve: bool,
-        /// Veto `[MODE: WRITE]` SQL execution (`DENY`).
+        /// Veto `[MODE: Write]` SQL execution (`DENY`).
         #[arg(long, conflicts_with_all = ["approve", "revise", "decision"])]
         deny: bool,
-        /// Request a revised `[MODE: WRITE]` statement with an operator note (`REVISE: <NOTE>`).
+        /// Request a revised `[MODE: Write]` statement with an operator note (`REVISE: <NOTE>`).
         #[arg(long, value_name = "NOTE", conflicts_with_all = ["approve", "deny", "decision"])]
         revise: Option<String>,
         /// Explicit decision string (`ALLOW` or `DENY`).

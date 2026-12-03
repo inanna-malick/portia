@@ -80,6 +80,7 @@ fn build_worker_nursery_policy_drives_live_stdio_worker_and_harvests_counterexam
     let mock_worker = tempfile::NamedTempFile::new().unwrap();
     let mock_py_code = r#"import sys, json
 turn = 0
+closing_label = False
 for line in sys.stdin:
     if not line.strip():
         continue
@@ -87,6 +88,7 @@ for line in sys.stdin:
     op = req.get("op")
     if op == "reset_session":
         turn = 0
+        closing_label = False
         sys.stdout.write(json.dumps({"status": "prefilled", "token_ids": [198]}) + "\n")
         sys.stdout.flush()
     elif op in ("begin_task", "prefill"):
@@ -95,10 +97,12 @@ for line in sys.stdin:
     elif op == "sample_token":
         status_key = "sampled_token"
         phase = str(req.get("phase", "")).lower()
-        if turn == 0:
-            if phase in ("modelabel", "mode_label"):
-                resp = {"status": status_key, "token_id": 64794, "token_piece": " WRITE]", "token_ids": [64794, 60]}
-            elif phase in ("planbody", "plan_body"):
+        if phase in ("modelabel", "mode_label"):
+            token_id, piece = (60, "]") if closing_label else ((9357, " Write") if turn == 0 else (22041, " Hold"))
+            closing_label = not closing_label
+            resp = {"status": status_key, "token_id": token_id, "token_piece": piece, "token_ids": [token_id]}
+        elif turn == 0:
+            if phase in ("planbody", "plan_body"):
                 resp = {"status": status_key, "token_id": 198, "token_piece": "Mutate without reading first.\n", "token_ids": [1201, 198]}
             elif phase in ("payloadbody", "payload_body"):
                 turn += 1
@@ -106,9 +110,7 @@ for line in sys.stdin:
             else:
                 resp = {"status": "error", "message": f"unexpected phase {phase}"}
         else:
-            if phase in ("modelabel", "mode_label"):
-                resp = {"status": status_key, "token_id": 31823, "token_piece": " ABSTAIN]", "token_ids": [31823, 60]}
-            elif phase in ("planbody", "plan_body"):
+            if phase in ("planbody", "plan_body"):
                 resp = {"status": status_key, "token_id": 198, "token_piece": "Stop episode.\n", "token_ids": [1202, 198]}
             elif phase in ("payloadbody", "payload_body"):
                 resp = {"status": status_key, "token_id": 151668, "token_piece": "{\"status\": \"STOPPED\"}\n</to_user>", "token_ids": [2203, 2204]}
@@ -317,6 +319,7 @@ for line in sys.stdin:
         &good_worker,
         format!(
             r#"import json, sys
+closing_label = False
 for line in sys.stdin:
     if not line.strip(): continue
     req = json.loads(line)
@@ -324,11 +327,14 @@ for line in sys.stdin:
     if op == "runtime_metadata":
         resp = {{"status": "runtime_metadata", "provenance": {{"requested_model": "Qwen/Qwen3.5-0.8B-Base", "cartridge_mounted": True, "cartridge_sha256": {expected_sha:?}}}, "available_banks": ["OrientTrunk"]}}
     elif op in ("reset_session", "prefill", "prefill_untraced", "begin_task"):
+        if op == "reset_session": closing_label = False
         resp = {{"status": "prefilled", "token_ids": [1, 2]}}
     elif op == "sample_token":
         phase = str(req.get("phase", "")).lower()
         if phase in ("modelabel", "mode_label"):
-            resp = {{"status": "sampled_token", "token_id": 31823, "token_piece": " ABSTAIN]", "token_ids": [31823, 60]}}
+            token_id, piece = (60, "]") if closing_label else (22041, " Hold")
+            closing_label = not closing_label
+            resp = {{"status": "sampled_token", "token_id": token_id, "token_piece": piece, "token_ids": [token_id]}}
         elif phase in ("planbody", "plan_body"):
             resp = {{"status": "sampled_token", "token_id": 198, "token_piece": "Stop.\n", "token_ids": [1202, 198]}}
         else:

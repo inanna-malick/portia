@@ -85,8 +85,8 @@ impl EpisodeObservation for MockObs {
 }
 
 /// Deterministic epistemic domain environment modelling catalog discovery, row reads,
-/// out-of-context `[MODE: WRITE]` confirmation (`Approve | Veto | Revise(note)` + `yolo`),
-/// conversational `[MODE: ASK]` clarification, and post-write verification.
+/// out-of-context `[MODE: Write]` confirmation (`Approve | Veto | Revise(note)` + `yolo`),
+/// conversational `[MODE: Ask]` clarification, and post-write verification.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct MockDomainEnv {
     #[serde(default)]
@@ -245,7 +245,7 @@ impl EpistemicDomainEnv for MockDomainEnv {
                         MockObs::err_msg(
                             id,
                             Mode::Ask,
-                            "Interactive [MODE: ASK] reply must not be empty",
+                            "Interactive [MODE: Ask] reply must not be empty",
                             serde_json::json!({"ok": false, "error": "empty reply"}),
                         )
                     } else {

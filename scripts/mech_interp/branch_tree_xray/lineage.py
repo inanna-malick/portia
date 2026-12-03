@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 from .. import branch_tree_xray as _pkg
-from .span_forward import BranchWireSpan, resolve_mode_token_ids, resolve_target_token_id
+from .span_forward import BranchWireSpan
 
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 
 from portia_schemas.nursery_report import recorded_sql_socket_envelopes, sql_socket_envelopes
+from portia_schemas.sql_modes import MODE_TOKEN_IDS_QWEN35, mode_token_piece, require_mode_header_ids
 
 
 MISSING_FAILURE_PROMPT_TOKENS_MSG = (
@@ -53,28 +54,17 @@ MODE_ROUTE_TAGS: Dict[str, Tuple[str, str]] = {
 
 PURE_FULL_GQA_ANNOTATION = "Pure Full-GQA Architecture (0 Gated-DeltaNet layers)"
 
-MODE_TOKEN_IDS_QWEN35: Dict[str, int] = {
-    "Probe": 5140,
-    "Read": 18104,
-    "Ask": 5574,
-    "Write": 37272,
-    "Result": 27604,
-    "Abstain": 13732,
-}
-
-
 def resolve_qwen35_header(tokenizer: Any, mode: str) -> List[int]:
-    """Require the exact calibration/types.rs mode pieces and portia-core/bpe.rs IDs."""
-    first, tail = {
-        'Probe': (' PRO', [(11261, 'BE')]), 'Read': (' READ', []), 'Write': (' WRITE', []),
-        'Ask': (' AS', [(42, 'K')]), 'Result': (' RESULT', []), 'Abstain': (' AB', [(759, 'ST'), (6622, 'AIN')]),
-    }[mode]
-    header = [(MODE_TOKEN_IDS_QWEN35[mode], first), *tail, (60, ']')]
-    for token_id, piece in header:
-        encoded = tokenizer.encode(piece, add_special_tokens=False)
-        if encoded != [token_id] or tokenizer.decode(encoded, skip_special_tokens=False, clean_up_tokenization_spaces=False) != piece:
-            raise ValueError(f'{mode}: expected Rust header piece {piece!r} at ID {token_id}, got {encoded}')
-    return [token_id for token_id, _ in header]
+    """Require the Rust Qwen3.5 calibration label and standalone bracket."""
+    piece = mode_token_piece(mode)
+    expected = [MODE_TOKEN_IDS_QWEN35[mode], 60]
+    try:
+        encoded = require_mode_header_ids(tokenizer, mode, len(tokenizer))
+    except ValueError as exc:
+        raise ValueError(f"{mode}: expected Rust header {piece + ']'} at IDs {expected}") from exc
+    if encoded != expected:
+        raise ValueError(f"{mode}: expected Rust header {piece + ']'} at IDs {expected}, got {encoded}")
+    return encoded
 
 
 def has_gated_deltanet_layers(model: torch.nn.Module) -> bool:
@@ -308,7 +298,7 @@ def emit_exact_turn_wire_spans(
             _pkg.BranchWireSpan(
                 "OrientTrunk",
                 "OrientTrunk",
-                f"{_pkg.POST_THINK_MODE_OPEN_FRAMING} {canon_mode.upper()}]",
+                f"{_pkg.POST_THINK_MODE_OPEN_FRAMING}{mode_token_piece(canon_mode)}]",
                 f"{pfx}orient",
             ),
             _pkg.BranchWireSpan(
@@ -331,7 +321,7 @@ def emit_exact_turn_wire_spans(
             _pkg.BranchWireSpan(
                 "OrientTrunk",
                 "OrientTrunk",
-                f"{_pkg.TURN_OPEN_PREFILL} {canon_mode.upper()}]",
+                f"{_pkg.TURN_OPEN_PREFILL}{mode_token_piece(canon_mode)}]",
                 f"{pfx}orient",
             ),
             _pkg.BranchWireSpan(

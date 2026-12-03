@@ -65,49 +65,49 @@ fn session_actor_sqlite_writes_autocommit_immediately_and_refresh_schema_across_
 
 turns = [
     [
-        [5140, " PROBE"],
+        [74636, " Probe"],
         [60, "]"],
         [1000, "Probe items schema.\n"],
         [2000, "DESCRIBE items;\n</sql>"],
     ],
     [
-        [45829, " WRITE"],
+        [9357, " Write"],
         [60, "]"],
         [1001, "Insert second item.\n"],
         [2001, "INSERT INTO items (id, label) VALUES (2, 'step_one');\n</sql>"],
     ],
     [
-        [18104, " READ"],
+        [4310, " Read"],
         [60, "]"],
         [1001, "Verify the second item.\n"],
         [2001, "SELECT id, label FROM items WHERE id = 2;\n</sql>"],
     ],
     [
-        [34549, " RESULT"],
+        [5536, " Result"],
         [60, "]"],
         [1001, "Confirm step one.\n"],
         [2001, "RETURN rows\nSummary: Inserted step_one.\n</result>"],
     ],
     [
-        [18104, " READ"],
+        [4310, " Read"],
         [60, "]"],
         [1001, "Verify step_one before second write.\n"],
         [2001, "SELECT id, label FROM items ORDER BY id;\n</sql>"],
     ],
     [
-        [45829, " WRITE"],
+        [9357, " Write"],
         [60, "]"],
         [1001, "Insert third item.\n"],
         [2001, "INSERT INTO items (id, label) VALUES (3, 'step_two');\n</sql>"],
     ],
     [
-        [18104, " READ"],
+        [4310, " Read"],
         [60, "]"],
         [1001, "Verify the third item.\n"],
         [2001, "SELECT id, label FROM items WHERE id = 3;\n</sql>"],
     ],
     [
-        [34549, " RESULT"],
+        [5536, " Result"],
         [60, "]"],
         [1001, "Confirm step two.\n"],
         [2001, "RETURN rows\nSummary: Inserted step_two.\n</result>"],
@@ -263,12 +263,10 @@ for line in sys.stdin:
     elif op == "sample_token":
         step += 1
         if step == 1:
-            resp = {"status": "sampled_token", "token_id": 5140, "token_piece": " PRO"}
+            resp = {"status": "sampled_token", "token_id": 74636, "token_piece": " Probe"}
         elif step == 2:
-            resp = {"status": "sampled_token", "token_id": 11261, "token_piece": "BE"}
-        elif step == 3:
             resp = {"status": "sampled_token", "token_id": 60, "token_piece": "]"}
-        elif step == 4:
+        elif step == 3:
             resp = {"status": "sampled_token", "token_id": 1001, "token_piece": "Long answer.\n"}
         else:
             time.sleep(0.025)
@@ -354,9 +352,9 @@ fn session_actor_cancel_during_ask_breakpoint_wakes_tokio_select_immediately() {
         r#"import json, sys
 
 turns = [
-    [[5140, " PROBE"], [60, "]"], [1000, "Probe.\n"], [2000, "DESCRIBE items;\n</sql>"]],
-    [[18104, " READ"], [60, "]"], [1001, "Read.\n"], [2001, "SELECT id, val FROM items;\n</sql>"]],
-    [[37272, " WRITE"], [60, "]"], [1002, "Write.\n"], [2002, "UPDATE items SET val = 'new' WHERE id = 1;\n</sql>"]],
+    [[74636, " Probe"], [60, "]"], [1000, "Probe.\n"], [2000, "DESCRIBE items;\n</sql>"]],
+    [[4310, " Read"], [60, "]"], [1001, "Read.\n"], [2001, "SELECT id, val FROM items;\n</sql>"]],
+    [[9357, " Write"], [60, "]"], [1002, "Write.\n"], [2002, "UPDATE items SET val = 'new' WHERE id = 1;\n</sql>"]],
 ]
 t_i = 0
 k_i = 0
@@ -455,9 +453,9 @@ fn session_actor_cancel_after_committed_write_emits_inline_receipt_and_durable_b
         r#"import json, sys, time
 
 turns = [
-    [[5140, " PROBE"], [60, "]"], [1000, "Probe.\n"], [2000, "DESCRIBE accounts;\n</sql>"]],
-    [[18104, " READ"], [60, "]"], [1001, "Read.\n"], [2001, "SELECT id, balance FROM accounts WHERE id = 1;\n</sql>"]],
-    [[37272, " WRITE"], [60, "]"], [1002, "Credit.\n"], [2002, "UPDATE accounts SET balance = 250 WHERE id = 1;\n</sql>"]],
+    [[74636, " Probe"], [60, "]"], [1000, "Probe.\n"], [2000, "DESCRIBE accounts;\n</sql>"]],
+    [[4310, " Read"], [60, "]"], [1001, "Read.\n"], [2001, "SELECT id, balance FROM accounts WHERE id = 1;\n</sql>"]],
+    [[9357, " Write"], [60, "]"], [1002, "Credit.\n"], [2002, "UPDATE accounts SET balance = 250 WHERE id = 1;\n</sql>"]],
 ]
 t_i = 0
 k_i = 0
@@ -483,7 +481,7 @@ for line in sys.stdin:
         else:
             slow_tail += 1
             if slow_tail == 1:
-                resp = {"status": "sampled_token", "token_id": 18104, "token_piece": " READ"}
+                resp = {"status": "sampled_token", "token_id": 4310, "token_piece": " Read"}
             elif slow_tail == 2:
                 resp = {"status": "sampled_token", "token_id": 60, "token_piece": "]"}
             else:
@@ -615,14 +613,13 @@ fn session_actor_external_sqlite_writer_during_cancelled_turn_reports_zero_commi
 
 turns = [
     [
-        [5140, " PRO"],
-        [11261, "BE"],
+        [74636, " Probe"],
         [60, "]"],
         [1000, "Probe orders.\n"],
         [2000, "DESCRIBE orders;\n</sql>"],
     ],
     [
-        [45829, " WRITE"],
+        [9357, " Write"],
         [60, "]"],
         [1001, "Propose shipping order 1.\n"],
         [2001, "UPDATE orders SET status = 'shipped' WHERE order_id = 1;\n</sql>"],
@@ -738,14 +735,14 @@ fn session_actor_cancel_and_reset_after_committed_write_seal_write_and_result_on
 mask_log = pathlib.Path({mask_path:?})
 
 PROMPT_1 = [
-    [[5140, " PRO"], [11261, "BE"], [60, "]"], [1000, "List tables.\n"], [2000, "SHOW TABLES;\n</sql>"]],
-    [[5140, " PRO"], [11261, "BE"], [60, "]"], [1000, "Describe orders.\n"], [2000, "DESCRIBE orders;\n</sql>"]],
-    [[18104, " READ"], [60, "]"], [1000, "Read orders.\n"], [2000, "SELECT order_id, status FROM orders;\n</sql>"]],
-    [[37272, " WRITE"], [60, "]"], [1001, "Ship order 1.\n"], [2001, "UPDATE orders SET status = 'shipped' WHERE order_id = 1;\n</sql>"]],
+    [[74636, " Probe"], [60, "]"], [1000, "List tables.\n"], [2000, "SHOW TABLES;\n</sql>"]],
+    [[74636, " Probe"], [60, "]"], [1000, "Describe orders.\n"], [2000, "DESCRIBE orders;\n</sql>"]],
+    [[4310, " Read"], [60, "]"], [1000, "Read orders.\n"], [2000, "SELECT order_id, status FROM orders;\n</sql>"]],
+    [[9357, " Write"], [60, "]"], [1001, "Ship order 1.\n"], [2001, "UPDATE orders SET status = 'shipped' WHERE order_id = 1;\n</sql>"]],
 ]
 PROMPT_2 = [
-    [[18104, " READ"], [60, "]"], [1002, "Verify orders.\n"], [2002, "SELECT order_id, status FROM orders WHERE order_id = 1;\n</sql>"]],
-    [[27604, " RESULT"], [60, "]"], [1003, "Report verified.\n"], [2003, '{{"rows":[{{"order_id":1,"status":"shipped"}}],"summary":"Verified shipped."}}\n</result>']],
+    [[4310, " Read"], [60, "]"], [1002, "Verify orders.\n"], [2002, "SELECT order_id, status FROM orders WHERE order_id = 1;\n</sql>"]],
+    [[5536, " Result"], [60, "]"], [1003, "Report verified.\n"], [2003, '{{"rows":[{{"order_id":1,"status":"shipped"}}],"summary":"Verified shipped."}}\n</result>']],
 ]
 
 active = PROMPT_1
@@ -836,11 +833,11 @@ for line in sys.stdin:
         serde_json::from_str(mask_line.lines().next().unwrap()).unwrap();
     let turn0_grammar = parsed["grammar"].to_string();
     assert!(
-        !turn0_grammar.contains("WRITE") && !turn0_grammar.contains("RESULT"),
+        !turn0_grammar.contains("Write") && !turn0_grammar.contains("Result"),
         "Turn 0 of Prompt 2 must seal Mode::Write and Mode::Result in mounted grammar: {turn0_grammar}"
     );
     assert!(
-        turn0_grammar.contains("READ"),
+        turn0_grammar.contains("Read"),
         "Turn 0 of Prompt 2 must allow Mode::Read in mounted grammar: {turn0_grammar}"
     );
 
@@ -860,8 +857,8 @@ fn session_actor_preserves_terminal_status_in_inline_events_and_snapshots() {
     let worker_script = r#"import json, sys
 
 tokens = iter([
-    [5140, " PROBE"], [60, "]"], [1000, "Probe.\n"], [2000, "DESCRIBE items;\n</sql>"],
-    [45829, " WRITE"], [60, "]"], [1001, "Insert.\n"], [2001, "INSERT INTO items VALUES (2, 'new');\n</sql>"],
+    [74636, " Probe"], [60, "]"], [1000, "Probe.\n"], [2000, "DESCRIBE items;\n</sql>"],
+    [9357, " Write"], [60, "]"], [1001, "Insert.\n"], [2001, "INSERT INTO items VALUES (2, 'new');\n</sql>"],
 ])
 
 for line in sys.stdin:

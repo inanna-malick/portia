@@ -86,14 +86,14 @@ def turn(mode_id, label, plan, payload, closer):
         (198, "\n" + closer, [198, 523]),
     ]
 
-probe = turn(5140, "PROBE", "Inspect wallets.", "DESCRIBE wallets;", "</sql>")
-read = turn(18104, "READ", "Read balance.", "SELECT credits FROM wallets WHERE wallet_id = 101;", "</sql>")
-report = turn(27604, "RESULT", "Report verified balance.", '{"rows":[{"credits":550}],"summary":"Verified."}', "</result>")
+probe = turn(74636, "Probe", "Inspect wallets.", "DESCRIBE wallets;", "</sql>")
+read = turn(4310, "Read", "Read balance.", "SELECT credits FROM wallets WHERE wallet_id = 101;", "</sql>")
+report = turn(5536, "Result", "Report verified balance.", '{"rows":[{"credits":550}],"summary":"Verified."}', "</result>")
 turns = [
-    probe, read, turn(37272, "WRITE", "Update balance.", "UPDATE wallets SET credits = 550 WHERE wallet_id = 101;", "</sql>"),
+    probe, read, turn(9357, "Write", "Update balance.", "UPDATE wallets SET credits = 550 WHERE wallet_id = 101;", "</sql>"),
     read, report,
-    turn(18104, "READ", "Read holder.", "SELECT holder FROM wallets WHERE wallet_id = 101;", "</sql>"),
-    turn(27604, "RESULT", "Report holder.", '{"rows":[{"holder":"Inanna"}],"summary":"Verified."}', "</result>"),
+    turn(4310, "Read", "Read holder.", "SELECT holder FROM wallets WHERE wallet_id = 101;", "</sql>"),
+    turn(5536, "Result", "Report holder.", '{"rows":[{"holder":"Inanna"}],"summary":"Verified."}', "</result>"),
     probe, read, report,
 ]
 tokens = iter(token for turn in turns for token in turn)

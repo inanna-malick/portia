@@ -532,7 +532,7 @@ fn six_layer_post_capture_places_retained_stages() -> Result<()> {
                     let target = if rule.contains("emit_think_close/") {
                         "</think>"
                     } else {
-                        " WRITE]"
+                        " Write]"
                     };
                     ensure!(
                         vocab[target][0] == *promote_token,

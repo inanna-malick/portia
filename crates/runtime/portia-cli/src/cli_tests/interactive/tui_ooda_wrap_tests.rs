@@ -114,14 +114,14 @@ fn tui_word_wrap_ooda_stage_rendering_and_conversational_vs_write_confirm() {
     assert_eq!(tui_state.latest_write_confirm_state(), WriteConfirmState::Ready);
 
     let formatted_repl = format_human_readable_session_events(&events);
-    assert!(formatted_repl.contains("├─ [OODA: ORIENT] Mode: READ (route: <sql>)"));
+    assert!(formatted_repl.contains("├─ [OODA: ORIENT] Mode: Read (route: <sql>)"));
     assert!(formatted_repl.contains("├─ [OODA: DECIDE] Plan: Inspect chamonix-2026 batch row"));
-    assert!(formatted_repl.contains("├─ [OODA: ACT -> sql] SQL READ:"));
+    assert!(formatted_repl.contains("├─ [OODA: ACT -> sql] SQL Read:"));
     assert!(formatted_repl.contains("├─ [OODA: OBSERVE <- DB] 1 row(s):"));
-    assert!(formatted_repl.contains("├─ [OODA: ORIENT] Mode: WRITE · Confirmed (route: <sql>)"));
-    assert!(formatted_repl.contains("├─ [OODA: ACT -> sql] SQL WRITE:"));
+    assert!(formatted_repl.contains("├─ [OODA: ORIENT] Mode: Write · Confirmed (route: <sql>)"));
+    assert!(formatted_repl.contains("├─ [OODA: ACT -> sql] SQL Write:"));
     assert!(formatted_repl.contains("├─ [OODA: OBSERVE <- DB] Applied (1 row(s) updated)"));
-    assert!(formatted_repl.contains("╰─ [OODA: RESULT -> result] Assistant:"));
+    assert!(formatted_repl.contains("╰─ [OODA: Result -> result] Assistant:"));
 
     for width in [120usize, 140usize, 180usize] {
         let plain = render_two_pane_tui_frame(&tui_state, width, 120, false);
@@ -132,8 +132,8 @@ fn tui_word_wrap_ooda_stage_rendering_and_conversational_vs_write_confirm() {
             "missing [OODA: INQUIRE] at width {width}"
         );
         assert!(
-            plain.contains("[OODA: ORIENT] Mode: READ (route: <sql>)"),
-            "missing [OODA: ORIENT] Mode: READ at width {width}"
+            plain.contains("[OODA: ORIENT] Mode: Read (route: <sql>)"),
+            "missing [OODA: ORIENT] Mode: Read at width {width}"
         );
         assert!(
             plain.contains("[OODA: DECIDE] Plan:"),
@@ -144,20 +144,20 @@ fn tui_word_wrap_ooda_stage_rendering_and_conversational_vs_write_confirm() {
             "missing plan text at width {width}"
         );
         assert!(
-            plain.contains("[OODA: ACT -> sql] SQL READ:"),
+            plain.contains("[OODA: ACT -> sql] SQL Read:"),
             "missing [OODA: ACT -> sql] at width {width}"
         );
         assert!(
-            plain.contains("[OODA: ORIENT] Mode: WRITE · Confirm Breakpoint"),
-            "missing [OODA: ORIENT] Mode: WRITE · Confirm Breakpoint at width {width}"
+            plain.contains("[OODA: ORIENT] Mode: Write · Confirm Breakpoint"),
+            "missing [OODA: ORIENT] Mode: Write · Confirm Breakpoint at width {width}"
         );
         assert!(
             plain.contains("Out-of-Context Write Confirmation (ALLOW | DENY | REVISE)"),
             "missing Out-of-Context Write Confirmation banner at width {width}"
         );
         assert!(
-            plain.contains("[OODA: RESULT -> result] Assistant:"),
-            "missing [OODA: RESULT -> result] at width {width}"
+            plain.contains("[OODA: Result -> result] Assistant:"),
+            "missing [OODA: Result -> result] at width {width}"
         );
         assert!(
             !ansi.contains("\x1b[38;5;244m"),

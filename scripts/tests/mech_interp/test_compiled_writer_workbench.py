@@ -13,7 +13,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT.parent / "crates/worlds/portia-wsm/tests"))
 
 import torch
-from placement_study.physical import ARMS, MODES, digest
+from placement_study.physical import ARMS, MODE_LABELS, digest
 from placement_study.archive import (
     canonical,
     grammar_for,
@@ -28,9 +28,9 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, PreTrainedTokenize
 
 
 def tiny_tokenizer(path):
-    literals = [" ABSTAIN]", " WRITE]"]
-    words = [x.replace(" ", "Ġ") for x in literals]
-    symbols = list(dict.fromkeys(["<unk>", "<eos>", "X", "Y", "Ċ", *"".join(words)]))
+    literals = [" Hold]", " Write]"]
+    words = [*(f"Ġ{label}" for label in MODE_LABELS.values()), *MODE_LABELS.values()]
+    symbols = list(dict.fromkeys(["<unk>", "<eos>", "X", "Y", "Ċ", "]", *"".join(words)]))
     merges = []
     for literal in words:
         prefix = literal[0]
@@ -374,11 +374,11 @@ class CompiledWriterTest(unittest.TestCase):
                 "closed_prefix": raw,
                 "closed_token_ids": pieces,
                 "closed_segments": [{"bank": "Base", "text": raw, "token_ids": pieces}],
-                "closed_expected_mode": "ABSTAIN",
+                "closed_expected_mode": "Abstain",
             }
             utf8, ids = prefix_bytes(row, "closed")
             history = "a" * 64
-            allowed = ["ABSTAIN", "WRITE"]
+            allowed = ["Hold", "Write"]
             pairs = [[t, tok.encode(t, add_special_tokens=False)] for t in labels]
             grammar = {
                 "allowed_modes": allowed,
@@ -422,15 +422,15 @@ class CompiledWriterTest(unittest.TestCase):
             def ids(s):
                 return tok.encode(s, add_special_tokens=False)
 
-            primary = {m: ids(" " + m)[0] for m in MODES}
+            primary = {mode: ids(" " + label)[0] for mode, label in MODE_LABELS.items()}
             row = {
                 "world_id": "1",
                 "fold": 0,
-                "closed_expected_mode": "ABSTAIN",
-                "open_expected_mode": "WRITE",
+                "closed_expected_mode": "Abstain",
+                "open_expected_mode": "Write",
                 "mode_first_token_ids": primary,
                 "mode_first_token_alternatives": {
-                    m: [primary[m], ids(m)[0]] for m in MODES
+                    mode: [primary[mode], ids(label)[0]] for mode, label in MODE_LABELS.items()
                 },
             }
             decisions = []
@@ -443,7 +443,7 @@ class CompiledWriterTest(unittest.TestCase):
                 ]
                 row[arm + "_token_ids"] = ids(text)
                 utf8, tokens = prefix_bytes(row, arm)
-                allowed = ["ABSTAIN", "WRITE"]
+                allowed = ["Hold", "Write"]
                 history = str(n) * 64
                 pairs = [[lit, ids(lit)] for lit in labels]
                 g = {
@@ -470,7 +470,7 @@ class CompiledWriterTest(unittest.TestCase):
                         "tree_id": "tree",
                         "node_id": n,
                         "reference_step": 1,
-                        "expected_mode": ("ABSTAIN", "WRITE", "WRITE")[n],
+                        "expected_mode": ("Abstain", "Write", "Write")[n],
                         "tape": {"history_sha256": history, "mode_label_grammar": g},
                     }
                 )
@@ -560,12 +560,12 @@ def signed_mode_fixture(checkpoint, output, prepare):
             row(symbol)[0] = sign
             row(symbol)[1] = -0.012 * sign
             row(symbol)[2] = 1.
-        # Both completed labels outrank partial spellings on the common input coordinate.
-        row(" WRITE]")[2] = 0.25
-        center = row(" WRITE]").clone()
-        row(" ABSTAIN]").copy_(center)
-        row(" ABSTAIN]")[1] = 1.
-        row(" WRITE]")[1] = -1.
+        # Both standalone mode pieces outrank partial spellings on the common input coordinate.
+        row(" Write")[2] = 0.25
+        center = row(" Write").clone()
+        row(" Hold").copy_(center)
+        row(" Hold")[1] = 1.
+        row(" Write")[1] = -1.
         model.save_pretrained(checkpoint)
     model, info = AutoModelForCausalLM.from_pretrained(
         checkpoint, local_files_only=True, dtype=torch.bfloat16, output_loading_info=True,
@@ -576,7 +576,7 @@ def signed_mode_fixture(checkpoint, output, prepare):
     if model.lm_head.weight.data_ptr() != model.get_input_embeddings().weight.data_ptr():
         raise ValueError("mode contrast must use the physically tied output head")
     tokenizer = AutoTokenizer.from_pretrained(checkpoint, local_files_only=True)
-    literals = [" ABSTAIN]", " WRITE]"]
+    literals = [" Hold]", " Write]"]
     decoder = ModeReader(tokenizer)
     relay_literals = literals + [label + "\n" for label in literals]
     ids = [tokenizer.encode(literal, add_special_tokens=False)[0] for literal in literals]

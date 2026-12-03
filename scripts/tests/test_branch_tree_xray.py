@@ -12,6 +12,8 @@ SCRIPTS_DIR = Path(__file__).resolve().parents[1]
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+from portia_schemas.sql_modes import mode_token_piece
+
 from mech_interp.branch_tree_xray import (
     ALL_XRAY_LENSES,
     load_xray_eval_source,
@@ -246,7 +248,7 @@ class TestBranchTreeXray(unittest.TestCase):
             add("ThinkingBody", bank, "🦑</thi", squid[1:] + list(b"</thi"), "PayloadPen")
             add("ThinkingBody", bank, "nk>", pen="PayloadPen")
             add("PostThinkingPrefill", "OrientTrunk", "\n\n[MODE:")
-            add("ModeLabel", "OrientTrunk", " " + mode.upper() + "]", pen="RouterPen")
+            add("ModeLabel", "OrientTrunk", mode_token_piece(mode) + "]", pen="RouterPen")
             tag = "result" if mode == "Result" else "sql"
             add("PostModePrefill", f"ModePayload:{mode}", f"\n<{tag}>\n")
             if mode == "Result":
@@ -658,24 +660,22 @@ class TestBranchTreeXray(unittest.TestCase):
             2488: " Set",
             3301: " Return",
             3936: "Change",
-            5140: " PRO",
+            74636: " Probe",
             5376: " Update",
-            5574: " AS",
+            19814: " Ask",
             8631: "\":[",
             8966: "UPDATE",
             12334: "INSERT",
-            13732: " AB",
+            22041: " Hold",
             14011: "DELETE",
-            18104: " READ",
+            4310: " Read",
             24624: " Verify",
-            27604: " RESULT",
+            5536: " Result",
             32451: " Confirm",
-            37272: " WRITE",
+            9357: " Write",
             39424: " Proceed",
             64331: "\":[{\"",
             81427: "Proceed",
-            216473: " Abst",
-            238998: "Abst",
         }
         for tid, expected_str in expected_bpe_table.items():
             self.assertEqual(tok.decode([tid]), expected_str, f"Token {tid} drifted from {expected_str!r}")
@@ -835,8 +835,8 @@ class TestBranchTreeXray(unittest.TestCase):
                 return toy_qwen, tok, mid
 
             fake_mode_ids = {k: i + 1 for i, k in enumerate(("Probe", "Read", "Ask", "Write", "Result", "Abstain"))}
-            with patch("mech_interp.branch_tree_xray.load_qwen_for_mech_interp", side_effect=_fake_loader), patch.dict(
-                "mech_interp.branch_tree_xray.MODE_TOKEN_IDS_QWEN35", fake_mode_ids, clear=True
+            with patch("mech_interp.branch_tree_xray.load_qwen_for_mech_interp", side_effect=_fake_loader), patch(
+                "mech_interp.branch_tree_xray.resolve_mode_token_ids", return_value=fake_mode_ids
             ):
                 cli_args = SimpleNamespace(
                     out_dir=str(td_p / "grouped_out"),

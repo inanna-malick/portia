@@ -211,7 +211,7 @@ class NativePhysicalChronologyTests(unittest.TestCase):
         for i in turn:
             span = raw['spans'][i]
             span['requested_bank'] = span['requested_bank'].replace('Abstain', 'Ask')
-            span['text'] = span['text'].replace('ABSTAIN', 'ASK').replace('不明', 'Who?')
+            span['text'] = span['text'].replace('Hold', 'Ask').replace('不明', 'Who?')
             span['token_ids'] = list(span['text'].encode())
         text = '<|im_start|>user\n<tool_response>Operator reply</tool_response><|im_end|>\n'
         digest = sha256(text.encode()).hexdigest()

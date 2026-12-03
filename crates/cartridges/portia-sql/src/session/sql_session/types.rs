@@ -230,7 +230,7 @@ pub struct TaskEpistemicState {
 }
 
 impl TaskEpistemicState {
-    /// Latch a terminal operator `Veto` on `[MODE: WRITE]`, sealing `Write`, `Ask`, and `Result`.
+    /// Latch a terminal operator `Veto` on `[MODE: Write]`, sealing `Write`, `Ask`, and `Result`.
     pub fn record_operator_veto(&mut self) {
         self.write_confirm = WriteConfirmState::OperatorVetoed;
     }

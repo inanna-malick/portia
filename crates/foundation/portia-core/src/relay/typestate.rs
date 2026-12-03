@@ -182,12 +182,7 @@ fn decode_mode_from_label_spans(
             return Ok(mode);
         }
     }
-    let trimmed = mode_label_text.trim().trim_end_matches(']').trim();
-    heal_mode_label_buffer(trimmed)
-        .or_else(|_| {
-            Mode::parse_flexible(&trimmed.to_ascii_uppercase())
-                .ok_or_else(|| violation(step, format!("invalid ModeLabel text {mode_label_text:?}")))
-        })
+    Err(violation(step, format!("invalid ModeLabel text {mode_label_text:?}")))
 }
 
 /// Verify the Single-Pen handoff law and complete turn-phase DFA across a recorded span trace:

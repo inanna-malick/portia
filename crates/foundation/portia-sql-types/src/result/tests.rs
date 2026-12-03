@@ -366,7 +366,7 @@ fn sql_cursor_commit_grammar_and_parser_enforce_bounds_and_safety() {
         "RETURN rows\nSummary: 1",
         "RETURN rows\nSummary: RETURN",
         "RETURN rows\nSummary: RETURN summary",
-        "RETURN rows\nSummary: [MODE: RESULT]",
+        "RETURN rows\nSummary: [MODE: Result]",
         "RETURN rows\nSummary: [\n  {\"id\": 1}\n]",
         "RETURN empty\nSummary: {raw_json:1}",
         "RETURN rows\nSummary: </result>",

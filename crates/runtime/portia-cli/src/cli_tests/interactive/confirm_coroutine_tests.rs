@@ -54,7 +54,7 @@ fn universal_write_confirmation_and_yolo_bypass_across_driver_and_tui() {
         observation: read_obs,
     });
 
-    // Conversational [MODE: ASK] yields back to prompt without write-confirm modal:
+    // Conversational [MODE: Ask] yields back to prompt without write-confirm modal:
     let ask_payload = "Which campaign in the table would you like to update?";
     assert_eq!(
         driver.classify_step_effect(Mode::Ask, ask_payload),
@@ -65,7 +65,7 @@ fn universal_write_confirmation_and_yolo_bypass_across_driver_and_tui() {
         CoroutineStepEffect::YieldToPrompt
     );
 
-    // Every [MODE: WRITE] suspends with WriteSqlConfirm when yolo == false:
+    // Every [MODE: Write] suspends with WriteSqlConfirm when yolo == false:
     let del_sql = "DELETE FROM alpine_levain_campaigns WHERE campaign_id = 201;";
     assert_eq!(
         driver.classify_step_effect(Mode::Write, del_sql),
@@ -183,8 +183,8 @@ fn boyd_ooda_coroutine_loop_effects_and_write_confirm_trace_rendering() {
     );
 
     let gui_frame = render_two_pane_tui_frame(&tui_gui, 200, 50, false);
-    assert!(gui_frame.contains("[OODA: ORIENT] Mode: WRITE · Confirm Breakpoint (route: <sql>)"));
+    assert!(gui_frame.contains("[OODA: ORIENT] Mode: Write · Confirm Breakpoint (route: <sql>)"));
     assert!(gui_frame.contains("Out-of-Context Write Confirmation (ALLOW | DENY | REVISE)"));
     assert!(gui_frame.contains("vetoed by operator"));
-    assert!(gui_frame.contains("WRITE/ASK/RESULT sealed"));
+    assert!(gui_frame.contains("Write/Ask/Result sealed"));
 }

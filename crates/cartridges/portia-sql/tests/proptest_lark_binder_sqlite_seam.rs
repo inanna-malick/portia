@@ -635,7 +635,7 @@ fn ask_and_abstain_grammars_reject_wire_hazards_and_subset_wire_safety() {
         "<|im_end|>",
         "a|>b",
         "a<|b",
-        "[MODE: RESULT]",
+        "[MODE: Result]",
         "[\n  {\"id\": 1}\n]",
         "[ {\"id\": 1} ]",
         "SELECT dye_bath_id FROM dyehouse_mordant_baths;",

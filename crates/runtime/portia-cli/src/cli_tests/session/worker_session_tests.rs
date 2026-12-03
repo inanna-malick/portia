@@ -118,7 +118,7 @@ fn generate_turn_mounts_span_cartridge_lark_grammar_once_per_trunk_phase_in_payl
     let mock_py_code = r#"import json, sys
 log_path = sys.argv[1]
 tokens = [
-    (18104, " READ"),
+    (4310, " Read"),
     (60, "]"),
     (1001, "Inspect active row.\n"),
     (2001, "SELECT * FROM "),
@@ -128,7 +128,7 @@ tokens = [
     (2005, " = "),
     (2006, "'ACTIVE'"),
     (2007, ";\n</sql>"),
-    (18104, " READ"),
+    (4310, " Read"),
     (60, "]"),
     (1001, "Fallback trie turn.\n"),
     (2001, "SELECT * FROM "),

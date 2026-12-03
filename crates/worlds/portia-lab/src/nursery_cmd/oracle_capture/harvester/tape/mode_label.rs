@@ -197,10 +197,9 @@ mod tests {
         }
         let observed = driver.legal_modes()?;
         assert!(observed.as_slice().contains(&Mode::Result));
-        let tokenizer = TokenizerHarness::synthetic_byte_bpe(
-            &[b" RESULT]".to_vec(), b"[MODE:".to_vec()],
-            b"<eos>",
-        )?;
+        let mut mode_tokens = vec![b"[MODE:".to_vec()];
+        mode_tokens.extend(Mode::ALL.map(|mode| format!(" {}", mode.as_str()).into_bytes()));
+        let tokenizer = TokenizerHarness::synthetic_byte_bpe(&mode_tokens, b"<eos>")?;
         let mut prefix_digests = Vec::new();
         for (legality, chosen, style, events) in [
             (
@@ -254,6 +253,8 @@ mod tests {
                 &tokenizer,
             )?;
             let encoded = serde_json::to_value(&witness)?;
+            assert_eq!(serde_json::to_value(Mode::Abstain)?, "Abstain");
+            assert_eq!(serde_json::to_value(WireModeLabel(Mode::Abstain))?, "Hold");
             let restored: ModeLabelGrammar = serde_json::from_value(encoded.clone())?;
             restored.verify(chosen, &history, prior(), router, cursor, &tokenizer)?;
             let public_prefix: String = prior()
@@ -278,20 +279,30 @@ mod tests {
             );
             assert_eq!(restored.literals.len(), 2 * legality.as_slice().len());
             for literal in &restored.literals {
+                let trie = tokenizer.tok_env().tok_trie();
                 assert_eq!(
-                    tokenizer.tok_env().tok_trie().decode(&literal.token_ids),
+                    trie.decode(&literal.token_ids),
                     literal.text.as_bytes()
                 );
+                let suffix = if literal.text.ends_with('\n') { b"]\n".as_slice() } else { b"]".as_slice() };
+                let label = literal.text.as_bytes().strip_suffix(suffix).unwrap();
+                let (starter, rest) = literal.token_ids.split_first().unwrap();
+                assert_eq!(trie.token(*starter), label);
+                assert_eq!(trie.decode(rest), suffix);
             }
             assert!(restored
                 .verify(chosen, &history, [&turn[2]], router, cursor, &tokenizer)
                 .is_err());
-            let mut forged = encoded;
-            forged["literals"][0]["text"] = " FORGED]".into();
-            let forged: ModeLabelGrammar = serde_json::from_value(forged)?;
-            assert!(forged
-                .verify(chosen, &history, prior(), router, cursor, &tokenizer)
-                .is_err());
+            let mut forged_literal = encoded.clone();
+            forged_literal["literals"][0]["text"] = " FORGED]".into();
+            let mut forged_token = encoded;
+            forged_token["literals"][0]["token_ids"][0] = 1_u32.into();
+            for forged in [forged_literal, forged_token] {
+                let forged: ModeLabelGrammar = serde_json::from_value(forged)?;
+                assert!(forged
+                    .verify(chosen, &history, prior(), router, cursor, &tokenizer)
+                    .is_err());
+            }
         }
         assert_ne!(prefix_digests[0], prefix_digests[1]);
         Ok(())

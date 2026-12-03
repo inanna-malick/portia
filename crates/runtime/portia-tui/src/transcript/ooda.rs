@@ -91,12 +91,12 @@ pub(super) fn build_ooda_trace_lines(
                 let (orient_txt, orient_col) = match (*mode, &step_effect) {
                     (Mode::Write, CoroutineStepEffect::SuspendForGuiChoice { .. }) => (
                         format!(
-                            "├─ [OODA: ORIENT] Mode: WRITE · Confirm Breakpoint (route: <{route_name}>)"
+                            "├─ [OODA: ORIENT] Mode: Write · Confirm Breakpoint (route: <{route_name}>)"
                         ),
                         Color::Yellow,
                     ),
                     (Mode::Ask, _) => (
-                        format!("├─ [OODA: ORIENT] Mode: ASK (route: <{route_name}>)"),
+                        format!("├─ [OODA: ORIENT] Mode: Ask (route: <{route_name}>)"),
                         Color::Cyan,
                     ),
                     (
@@ -253,7 +253,7 @@ fn render_trace_payload(
         }
         Mode::Ask => {
             out.push(TranscriptLine::wrapped(vec![MixedTextContent::new(
-                "╰─ [OODA: ASK -> to_user] Assistant:",
+                "╰─ [OODA: Ask -> to_user] Assistant:",
             )
             .color(Color::Green)
             .weight(Weight::Bold)]));
@@ -264,7 +264,7 @@ fn render_trace_payload(
         }
         Mode::Result => {
             out.push(TranscriptLine::wrapped(vec![MixedTextContent::new(
-                "╰─ [OODA: RESULT -> result] Assistant:",
+                "╰─ [OODA: Result -> result] Assistant:",
             )
             .color(Color::Green)
             .weight(Weight::Bold)]));
@@ -274,7 +274,7 @@ fn render_trace_payload(
         }
         Mode::Abstain => {
             out.push(TranscriptLine::wrapped(vec![MixedTextContent::new(
-                "╰─ [OODA: ABSTAIN -> to_user] Refusal:",
+                "╰─ [OODA: Hold -> to_user] Refusal:",
             )
             .color(Color::Red)
             .weight(Weight::Bold)]));

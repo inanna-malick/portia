@@ -1,4 +1,4 @@
-//! Conversational `[MODE: ASK]` wire payload display formatting ().
+//! Conversational `[MODE: Ask]` wire payload display formatting ().
 
 use super::AskInteractionMode;
 use serde::Deserialize;
@@ -56,7 +56,7 @@ pub fn extract_ask_interaction_mode(question: &str) -> Option<AskInteractionMode
     has_prompt.then_some(AskInteractionMode::ConversationalClarify)
 }
 
-/// Format a `[MODE: ASK]` payload for human-readable display in the TUI/REPL transcript.
+/// Format a `[MODE: Ask]` payload for human-readable display in the TUI/REPL transcript.
 #[must_use]
 pub fn format_ask_payload_for_display(payload: &str) -> String {
     let trimmed = payload.trim();
@@ -77,7 +77,7 @@ pub fn format_ask_payload_for_display(payload: &str) -> String {
     trimmed.to_string()
 }
 
-/// Format a `[MODE: ABSTAIN]` payload for human-readable display in the TUI/REPL transcript,
+/// Format a `[MODE: Hold]` payload for human-readable display in the TUI/REPL transcript,
 /// unwrapping structured `{"reason": "..."}` JSON envelopes while preserving plain prose.
 #[must_use]
 pub fn format_abstain_payload_for_display(payload: &str) -> String {

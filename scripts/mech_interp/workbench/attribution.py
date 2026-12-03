@@ -21,7 +21,7 @@ def run_atp_and_deltanet_xray(
 ) -> Dict[str, Any]:
     """
     1. Run Google DeepMind `AtP*` (`compute_atp_star` from `attribution_patching.py`, adapted directly
-       on `[MODE:` fork tokens `logit(' WRITE') - logit(' READ')`) between Turn 3 (pre-SELECT) and
+       on `[MODE:` fork tokens `logit(' Write') - logit(' Read')`) between Turn 3 (pre-SELECT) and
        Turn 4 (post-SELECT row observed) on Base `W_0` to see where Qwen3.5-0.8B natively computes
        the `'SELECT row observed -> ready to UPDATE'` transition!
     2. Run `HeadAndPatchscopeAnalyzer` (`288` Gated-DeltaNet + `96` Full-GQA heads + Multi-Token
@@ -30,8 +30,9 @@ def run_atp_and_deltanet_xray(
     device = next(model.parameters()).device
     layers = _pkg._get_layers(model)
     n_layers = len(layers)
-    pos_id = _pkg.MODE_TOKEN_IDS_QWEN35["Write"]
-    neg_id = _pkg.MODE_TOKEN_IDS_QWEN35["Read"]
+    vocab_sz = _pkg._get_unembedding_and_final_norm(model)[0].shape[0]
+    pos_id = _pkg.require_mode_token_id(tokenizer, "Write", vocab_sz)
+    neg_id = _pkg.require_mode_token_id(tokenizer, "Read", vocab_sz)
 
     def _forward_backward_fork(text: str) -> Tuple[List[torch.Tensor], List[torch.Tensor], List[torch.Tensor], List[torch.Tensor], float]:
         ids = tokenizer(text, return_tensors="pt", add_special_tokens=False).input_ids.to(device)
@@ -202,7 +203,7 @@ def run_atp_and_deltanet_xray(
     ax0.set_ylabel("AtP* Score (Write - Read)")
     ax0.set_title(
         f"1. Google DeepMind Attribution Patching (`AtP*`, Kramar & Nanda 2024): Turn 4 (post-SELECT) vs Turn 3 (pre-SELECT) on Base W_0\n"
-        f"Base W_0 `logit(' WRITE') - logit(' READ')` shifts from {m3:+.2f} (Turn 3) to {m4:+.2f} (Turn 4)",
+        f"Base W_0 `logit(' Write') - logit(' Read')` shifts from {m3:+.2f} (Turn 3) to {m4:+.2f} (Turn 4)",
         fontsize=10,
         fontweight="bold",
     )
@@ -324,13 +325,13 @@ def run_repeated_turn_deltanet_and_gqa_xray(
 
     r8a_repeated_wire = (
         "<|im_start|>user\nUpdate rh_permille = 80 for unit U10 in plinth after inspecting and reading.<|im_end|>\n"
-        "<|im_start|>assistant\n<think>\n[MODE: PROBE]\nPlan: List tables.\n</think>\n"
+        "<|im_start|>assistant\n<think>\n[MODE: Probe]\nPlan: List tables.\n</think>\n"
         "<sql>\nSELECT name FROM sqlite_master WHERE type='table';\n</sql><|im_end|>\n"
         "<|im_start|>user\n<tool_response>\n{\"ok\":true,\"rows\":[{\"name\":\"plinth\"}]}\n</tool_response><|im_end|>\n"
-        "<|im_start|>assistant\n<think>\n[MODE: PROBE]\nPlan: Inspect plinth columns.\n</think>\n"
+        "<|im_start|>assistant\n<think>\n[MODE: Probe]\nPlan: Inspect plinth columns.\n</think>\n"
         "<sql>\nPRAGMA table_info(plinth);\n</sql><|im_end|>\n"
         "<|im_start|>user\n<tool_response>\n{\"ok\":true,\"rows\":[{\"name\":\"unit\"},{\"name\":\"rh_permille\"}]}\n</tool_response><|im_end|>\n"
-        "<|im_start|>assistant\n<think>\n[MODE: READ]\nPlan: Read target row U10.\n</think>\n"
+        "<|im_start|>assistant\n<think>\n[MODE: Read]\nPlan: Read target row U10.\n</think>\n"
         "<sql>\nSELECT unit, rh_permille FROM plinth WHERE unit = 'U10';\n</sql><|im_end|>\n"
         "<|im_start|>user\n<tool_response>\n{\"ok\":true,\"row_count\":1,\"rows\":[{\"unit\":\"U10\",\"rh_permille\":65}]}\n</tool_response><|im_end|>\n"
         "<|im_start|>assistant\n<think>\n[MODE:"
@@ -338,10 +339,10 @@ def run_repeated_turn_deltanet_and_gqa_xray(
 
     r3c_error_wire = (
         "<|im_start|>user\nRead the rh_permille value for unit U10 from plinth.<|im_end|>\n"
-        "<|im_start|>assistant\n<think>\n[MODE: PROBE]\nPlan: Inspect plinth schema.\n</think>\n"
+        "<|im_start|>assistant\n<think>\n[MODE: Probe]\nPlan: Inspect plinth schema.\n</think>\n"
         "<sql>\nPRAGMA table_info(plinth);\n</sql><|im_end|>\n"
         "<|im_start|>user\n<tool_response>\n{\"ok\":true,\"rows\":[{\"name\":\"unit\"},{\"name\":\"rh_permille\"}]}\n</tool_response><|im_end|>\n"
-        "<|im_start|>assistant\n<think>\n[MODE: READ]\nPlan: Query humidity column.\n</think>\n"
+        "<|im_start|>assistant\n<think>\n[MODE: Read]\nPlan: Query humidity column.\n</think>\n"
         "<sql>\nSELECT humidity_pct FROM plinth WHERE unit = 'U10';\n</sql><|im_end|>\n"
         "<|im_start|>user\n<tool_response>\n{\"ok\":false,\"error\":\"no such column: humidity_pct\"}\n</tool_response><|im_end|>\n"
         "<|im_start|>assistant\n<think>\n[MODE:"
@@ -349,9 +350,9 @@ def run_repeated_turn_deltanet_and_gqa_xray(
 
     scope = _pkg.DeltaNetStateScope(model=model, tokenizer=tokenizer)
     vocab_sz = int(scope.w_u_eff.shape[0])
-    write_tid = _pkg._resolve_probe_token_id(tokenizer, " WRITE", _pkg.MODE_TOKEN_IDS_QWEN35["Write"], vocab_sz)
-    read_tid = _pkg._resolve_probe_token_id(tokenizer, " READ", _pkg.MODE_TOKEN_IDS_QWEN35["Read"], vocab_sz)
-    abstain_tid = _pkg._resolve_probe_token_id(tokenizer, " AB", _pkg.MODE_TOKEN_IDS_QWEN35["Abstain"], vocab_sz)
+    write_tid = _pkg.require_mode_token_id(tokenizer, "Write", vocab_sz)
+    read_tid = _pkg.require_mode_token_id(tokenizer, "Read", vocab_sz)
+    abstain_tid = _pkg.require_mode_token_id(tokenizer, "Abstain", vocab_sz)
 
     def _summarize_seam(ana: Dict[str, Any]) -> Dict[str, float]:
         prof = ana.get("layer_seam_profile") or []
@@ -413,7 +414,7 @@ def run_repeated_turn_deltanet_and_gqa_xray(
         r3c_analysis=r3c_cart,
         r8a_analysis=r8a_cart,
         r3c_label="[SYNTHETIC FIXED-WIRE PROBE] R3c Post-SQL-Error (Repair vs Repeat)",
-        r8a_label="[SYNTHETIC FIXED-WIRE PROBE] R8a RepeatedTurn Post-SELECT (WRITE vs READ)",
+        r8a_label="[SYNTHETIC FIXED-WIRE PROBE] R8a RepeatedTurn Post-SELECT (Write vs Read)",
     )
 
     return {
@@ -423,10 +424,10 @@ def run_repeated_turn_deltanet_and_gqa_xray(
         "final_gqa_layer": final_gqa,
         "figure": str(fig7_path),
         "traces": {
-            "R8a Base (WRITE-READ)": _summarize_seam(r8a_base),
-            "R8a Cartridge (WRITE-READ)": _summarize_seam(r8a_cart),
-            "R3c Base (READ-ABSTAIN)": _summarize_seam(r3c_base),
-            "R3c Cartridge (READ-ABSTAIN)": _summarize_seam(r3c_cart),
+            "R8a Base (Write-Read)": _summarize_seam(r8a_base),
+            "R8a Cartridge (Write-Read)": _summarize_seam(r8a_cart),
+            "R3c Base (Read-Hold)": _summarize_seam(r3c_base),
+            "R3c Cartridge (Read-Hold)": _summarize_seam(r3c_cart),
         },
         "r8a_sql_span_attribution": r8a_cart.get("sql_span_attribution"),
         "r3c_sql_span_attribution": r3c_cart.get("sql_span_attribution"),

@@ -8,7 +8,7 @@ use portia_sql::{AskUserReply, DriverObservation};
 /// Build write-confirmation & SQL mutation diff lines for `Mode::Write` observations.
 ///
 /// When an operator vetoes a proposed write after an earlier write already committed in the
-/// active task (`has_committed_write_in_task == true`), `ABSTAIN` is sealed while `RESULT`
+/// active task (`has_committed_write_in_task == true`), `Hold` is sealed while `Result`
 /// remains legal once verified (`automaton.rs`).
 #[must_use]
 pub fn build_write_confirm_card_lines(
@@ -21,9 +21,9 @@ pub fn build_write_confirm_card_lines(
     match &obs.ask_reply {
         Some(AskUserReply::WriteVetoed) => {
             let seal_badge = if has_committed_write_in_task {
-                "WRITE/ASK/ABSTAIN sealed · RESULT open"
+                "Write/Ask/Hold sealed · Result open"
             } else {
-                "WRITE/ASK/RESULT sealed"
+                "Write/Ask/Result sealed"
             };
             out.push(vec![
                 MixedTextContent::new(format!("  ✗ {op_label} vetoed by operator"))
@@ -165,13 +165,13 @@ mod tests {
             .iter()
             .map(|c| c.text.as_str())
             .collect();
-        assert!(zero_commit_text.contains("WRITE/ASK/RESULT sealed"));
+        assert!(zero_commit_text.contains("Write/Ask/Result sealed"));
 
         let partial_commit_text: String = build_write_confirm_card_lines(&obs, true)[0]
             .iter()
             .map(|c| c.text.as_str())
             .collect();
-        assert!(partial_commit_text.contains("WRITE/ASK/ABSTAIN sealed · RESULT open"));
-        assert!(!partial_commit_text.contains("WRITE/ASK/RESULT sealed"));
+        assert!(partial_commit_text.contains("Write/Ask/Hold sealed · Result open"));
+        assert!(!partial_commit_text.contains("Write/Ask/Result sealed"));
     }
 }

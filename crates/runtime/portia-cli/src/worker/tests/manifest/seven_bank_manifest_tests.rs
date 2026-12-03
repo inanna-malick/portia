@@ -42,21 +42,21 @@ fn seven_bank_manifest_routes_prefill_segments_and_mode_plan_with_per_mode_fallb
 log_path = sys.argv[1]
 turns = [
     [
-        (5140, " PROBE", [5140]),
+        (74636, " Probe", [74636]),
         (60, "]", [60]),
         (1001, "Inspect docs schema.\n", [1001, 198]),
         (2001, "DESCRIBE docs;", [2001]),
         (198, "\n</sql>", [198, 523]),
     ],
     [
-        (18104, " READ", [18104]),
+        (4310, " Read", [4310]),
         (60, "]", [60]),
         (1002, "Read docs rows.\n", [1002, 198]),
         (2002, "SELECT id, body FROM docs;", [2002]),
         (198, "\n</sql>", [198, 523]),
     ],
     [
-        (27604, " RESULT", [27604]),
+        (5536, " Result", [5536]),
         (60, "]", [60]),
         (1003, "Summarize docs.\n", [1003, 198]),
         (2003, '{"rows":[{"ok":true}],"summary":"Verified."}', [2003]),
@@ -139,7 +139,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
 
     assert!(user_body_prefill["text"].as_str().unwrap().contains(prompt_with_schema));
 
-    // 2. Turn 0 (`PROBE`): `ModePlan:Probe` active during `PlanBody`, swapped at `</think>` to `ModePayload:Probe`:
+    // 2. Turn 0 (`Probe`): `ModePlan:Probe` active during `PlanBody`, swapped at `</think>` to `ModePayload:Probe`:
     let plan_samples: Vec<&serde_json::Value> = logged
         .iter()
         .filter(|r| r["op"] == "sample_token" && r["phase"] == "PlanBody")
@@ -149,7 +149,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         plan_samples[0]["bank"],
         serde_json::json!("ModePlan:Probe")
     );
-    // Turns 1 (`READ`) and 2 (`RESULT`) omit `ModePlan:*` in manifest -> fall back cleanly to `Base`!
+    // Turns 1 (`Read`) and 2 (`Result`) omit `ModePlan:*` in manifest -> fall back cleanly to `Base`!
     assert_eq!(plan_samples[1]["bank"], serde_json::json!("Base"));
     assert_eq!(plan_samples[2]["bank"], serde_json::json!("Base"));
 

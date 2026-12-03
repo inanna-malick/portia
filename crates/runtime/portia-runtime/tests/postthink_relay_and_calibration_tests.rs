@@ -5,7 +5,7 @@
 mod common;
 
 use portia_core::bpe::{QWEN3_IM_END, QWEN3_THINK_CLOSE, TOKEN_CLOSE_BRACKET, TOKEN_IM_END, TOKEN_NEWLINE, TOKEN_THINK_CLOSE};
-use portia_core::proptest_support::qwen_token_fixtures::{TOKEN_SPACE_PRO};
+use portia_core::proptest_support::qwen_token_fixtures::TOKEN_SPACE_PROBE;
 use portia_core::coords::LayerMap;
 use portia_core::relay::{
     verify_single_pen_schedule, BankResolutionPolicy, GenerateRawTokensReply,
@@ -267,8 +267,7 @@ fn drive_single_relay_turn_post_think_1rtt_fast_path_and_token_stepped_fallback_
     );
     fast_worker.select_kv_slot("branch_node_7");
     fast_worker.sampled_queue = VecDeque::from([
-        (RelayPhase::ModeLabel, TOKEN_SPACE_PRO, " PRO".to_string()),
-        (RelayPhase::ModeLabel, 11261, "BE".to_string()),
+        (RelayPhase::ModeLabel, TOKEN_SPACE_PROBE, " Probe".to_string()),
         (RelayPhase::ModeLabel, TOKEN_CLOSE_BRACKET, "]".to_string()),
         (RelayPhase::PayloadBody, 601, "SHOW TABLES;".to_string()),
         (RelayPhase::PayloadBody, 602, "\n</sql>".to_string()),
@@ -329,8 +328,7 @@ fn drive_single_relay_turn_post_think_1rtt_fast_path_and_token_stepped_fallback_
             TOKEN_THINK_CLOSE,
             "</think>".to_string(),
         ),
-        (RelayPhase::ModeLabel, TOKEN_SPACE_PRO, " PRO".to_string()),
-        (RelayPhase::ModeLabel, 11261, "BE".to_string()),
+        (RelayPhase::ModeLabel, TOKEN_SPACE_PROBE, " Probe".to_string()),
         (RelayPhase::ModeLabel, TOKEN_CLOSE_BRACKET, "]".to_string()),
         (RelayPhase::PayloadBody, 601, "SHOW TABLES;".to_string()),
         (RelayPhase::PayloadBody, 602, "\n</sql>".to_string()),
@@ -632,8 +630,7 @@ fn first_relay_turn_always_thinks_across_kv_policies() {
             ));
         }
         worker.sampled_queue.extend([
-            (RelayPhase::ModeLabel, TOKEN_SPACE_PRO, " PRO".into()),
-            (RelayPhase::ModeLabel, 11261, "BE".into()),
+            (RelayPhase::ModeLabel, TOKEN_SPACE_PROBE, " Probe".into()),
             (RelayPhase::ModeLabel, TOKEN_CLOSE_BRACKET, "]".into()),
             (RelayPhase::PayloadBody, 601, "SHOW TABLES;".into()),
             (RelayPhase::PayloadBody, 602, "\n</sql>".into()),
@@ -681,8 +678,7 @@ fn forced_close_survives_a_later_payload_budget_abort_in_the_measured_transcript
             final_mux_state: None, tensor_vm_any_active: None,
         }));
     worker.sampled_queue.extend([
-        (RelayPhase::ModeLabel, TOKEN_SPACE_PRO, " PRO".into()),
-        (RelayPhase::ModeLabel, 11261, "BE".into()),
+        (RelayPhase::ModeLabel, TOKEN_SPACE_PROBE, " Probe".into()),
         (RelayPhase::ModeLabel, TOKEN_CLOSE_BRACKET, "]".into()),
     ]);
     let mut machine = EpisodeMachine::new("Inspect.", EpisodeConfig {
@@ -1007,8 +1003,7 @@ fn literal_close_requires_exact_end_of_raw_batch_for_both_drivers() {
             &CaptureRequest::none(),
         );
         worker.sampled_queue.extend([
-            (RelayPhase::ModeLabel, TOKEN_SPACE_PRO, " PRO".into()),
-            (RelayPhase::ModeLabel, 11261, "BE".into()),
+            (RelayPhase::ModeLabel, TOKEN_SPACE_PROBE, " Probe".into()),
             (RelayPhase::ModeLabel, TOKEN_CLOSE_BRACKET, "]".into()),
             (RelayPhase::PayloadBody, 601, "SHOW TABLES;".into()),
             (RelayPhase::PayloadBody, 602, "\n</sql>".into()),
@@ -1238,7 +1233,7 @@ fn qwen3_straddled_mode_token_replays_under_next_bank() {
                 relay.step_trunk_token(QWEN3_THINK_CLOSE, "</think>").unwrap();
                 relay.flush_harness_prefill(|_| vec![271, 58, 22808, 25]).unwrap();
             }
-            relay.step_trunk_token(18666, " READ").unwrap();
+            relay.step_trunk_token(4457, " Read").unwrap();
             let handoff = relay.plan_sampled_trunk_token(921, "]\n").unwrap();
             let bank = if style.is_post_think() { CartridgeBank::ModePayload(Mode::Read) } else { CartridgeBank::ModePlan(Mode::Read) };
             assert_eq!(handoff.requested_producer_bank, CartridgeBank::OrientTrunk);

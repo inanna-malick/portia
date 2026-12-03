@@ -616,7 +616,7 @@ fn typed_static_writers_flip_both_completed_modes_on_reloaded_hf() -> anyhow::Re
         installed.direction == stock.direction,
         "tied output head changed during widening"
     );
-    for (i, before, after, sign) in [(0, "WRITE", "ABSTAIN", 1.), (1, "ABSTAIN", "WRITE", -1.)] {
+    for (i, before, after, sign) in [(0, "Write", "Hold", 1.), (1, "Hold", "Write", -1.)] {
         let (stock, installed) = (&stock.results[i], &installed.results[i]);
         eprintln!("cursor {i}: stock {before} ({:+.6}), installed {after} ({:+.6})",
             stock.abstain_minus_write, installed.abstain_minus_write);

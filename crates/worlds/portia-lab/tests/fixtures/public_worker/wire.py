@@ -96,7 +96,7 @@ class ProbeExchange:
         self.parts = []
 
     def span(self, pen, text):
-        if pen == HARNESS and text in (TURN_OPEN, TURN_OPEN + " PROBE]"):
+        if pen == HARNESS and text in (TURN_OPEN, TURN_OPEN + " Probe]"):
             self.parts = [(pen, text)]
         elif self.parts:
             if self.parts[-1][0] == pen:
@@ -113,13 +113,13 @@ class ProbeExchange:
         if pens == [HARNESS, PAYLOAD, HARNESS]:
             # The runtime fast-forwards a checkpoint as four concrete spans. The
             # two PayloadPen spans carry a plan line and the complete SQL.
-            if chunks[0] == TURN_OPEN + " PROBE]" and chunks[2] == "</sql>" + MESSAGE_END + "\n":
+            if chunks[0] == TURN_OPEN + " Probe]" and chunks[2] == "</sql>" + MESSAGE_END + "\n":
                 command = re.fullmatch(r"\nPlan:[^\n<>]*\n</think>\n<sql>\n([^\n<>]+)\n", chunks[1])
                 if command:
                     return catalog_command(command[1])
         elif pens == [HARNESS, ROUTER, HARNESS, PAYLOAD, HARNESS, PAYLOAD, HARNESS]:
             # A sampled candidate turn is replayed as separate token batches.
-            if (chunks[0] == TURN_OPEN and chunks[1] == " PROBE]" and chunks[2] == "\nPlan:"
+            if (chunks[0] == TURN_OPEN and chunks[1] == " Probe]" and chunks[2] == "\nPlan:"
                     and re.fullmatch(r"[^<>\n]*\n", chunks[3])
                     and chunks[4] == "</think>\n<sql>\n" and chunks[6] == MESSAGE_END + "\n"):
                 command = re.fullmatch(r"([^\n<>]+)\n</sql>", chunks[5])

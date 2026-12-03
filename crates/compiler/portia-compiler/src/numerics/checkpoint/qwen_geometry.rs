@@ -25,7 +25,7 @@ use crate::numerics::subspace::OrthonormalSubspace;
 use crate::numerics::{effective_rmsnorm_scale, l2_norm};
 use crate::solvers::deltanet::scrub::DeltaNetGateLayer;
 use portia_core::{LayerAttentionKind, Mode, OutputHeadBinding, QueryLayout};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// Complete weight-space geometry extracted in pure Rust from a `Qwen3` or `Qwen3.5` `.safetensors` checkpoint.
@@ -86,22 +86,49 @@ impl ExtractedCompilerWeightGeometry {
 pub(crate) fn mode_readout_starters(checkpoint_dir: &Path, vocab_rows: usize) -> Result<BTreeMap<Mode, u32>, V2CompilerError> {
     // Tensor-only geometry can still be extracted for non-lexical circuits.
     // A mode-named row always comes from the actual checkpoint encoding.
-    let mut mode_starters = BTreeMap::new();
     let tokenizer_path = checkpoint_dir.join("tokenizer.json");
-    if tokenizer_path.try_exists().map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))? {
-        let tokenizer = portia_arch::bpe_encoder::HfPlainBpeEncoder::from_file(&tokenizer_path)
-            .map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))?;
-        for mode in Mode::ALL {
-            let ids = tokenizer.encode_checkpoint_wire(&format!(" {}]", mode.as_str()))
-                .map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))?;
-            let Some(&id) = ids.first() else { continue };
-            if id as usize >= vocab_rows {
-                return Err(V2CompilerError::WireIntegrity(format!("{mode:?} starter {id} exceeds the output head")));
-            }
-            mode_starters.insert(mode, id);
-        }
+    if !tokenizer_path.try_exists().map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))? {
+        return Ok(BTreeMap::new());
     }
-    Ok(mode_starters)
+    let tokenizer = portia_arch::bpe_encoder::HfPlainBpeEncoder::from_file(&tokenizer_path)
+        .map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))?;
+    checked_mode_starters(|text| {
+        let ids = tokenizer.encode_checkpoint_wire(text)
+            .map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))?;
+        if tokenizer.decode_checkpoint_wire(&ids)
+            .map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))? != text
+        {
+            return Err(V2CompilerError::WireIntegrity(format!("router text {text:?} does not round-trip")));
+        }
+        Ok(ids)
+    }, vocab_rows)
+}
+
+fn checked_mode_starters(
+    encode: impl Fn(&str) -> Result<Vec<u32>, V2CompilerError>, vocab_rows: usize,
+) -> Result<BTreeMap<Mode, u32>, V2CompilerError> {
+    let bracket = encode("]")?;
+    let [close] = bracket.as_slice() else {
+        return Err(V2CompilerError::WireIntegrity("mode closing bracket must be exactly one BPE".to_owned()));
+    };
+    if *close as usize >= vocab_rows {
+        return Err(V2CompilerError::WireIntegrity("mode closing bracket exceeds the output head".to_owned()));
+    }
+    let mut seen = BTreeSet::new();
+    Mode::ALL.into_iter().map(|mode| {
+        let label = format!(" {}", mode.as_str());
+        let ids = encode(&label)?;
+        let [id] = ids.as_slice() else {
+            return Err(V2CompilerError::WireIntegrity(format!("{mode:?} label {label:?} must be exactly one BPE")));
+        };
+        if id == close || *id as usize >= vocab_rows || !seen.insert(*id) {
+            return Err(V2CompilerError::WireIntegrity(format!("{mode:?} starter {id} is not a distinct output-head row")));
+        }
+        if encode(&format!("{label}]"))? != [*id, *close] {
+            return Err(V2CompilerError::WireIntegrity(format!("{mode:?} label merges with its closing bracket")));
+        }
+        Ok((mode, *id))
+    }).collect()
 }
 
 /// Read natural mode starters and selected token rows from the actual bound output head.
@@ -400,4 +427,33 @@ pub fn extract_compiler_weight_geometry_with_options(
         qwen_attention_layers,
         deltanet_layers,
     })
+}
+
+#[cfg(test)]
+mod mode_starter_tests {
+    use super::*;
+
+    #[test]
+    fn mode_starters_require_six_distinct_single_bpes_and_a_separate_bracket() {
+        let encode = |text: &str| -> Vec<u32> {
+            if text == "]" { return vec![1]; }
+            let (label, closed) = text.strip_suffix(']').map_or((text, false), |label| (label, true));
+            let mode = Mode::parse_flexible(label.strip_prefix(' ').unwrap()).unwrap();
+            let id = 2 + mode as u32;
+            if closed { vec![id, 1] } else { vec![id] }
+        };
+        let starters = checked_mode_starters(|text| Ok(encode(text)), 8).unwrap();
+        assert_eq!(starters.len(), 6);
+        assert_eq!(starters[&Mode::Abstain], 7);
+        let result = |bad_text, replacement: Vec<u32>| {
+            checked_mode_starters(|text| Ok(if text == bad_text { replacement.clone() } else { encode(text) }), 8)
+        };
+        assert!(result(" Probe", vec![2, 3]).is_err());
+        assert!(result(" Hold]", vec![7]).is_err());
+        assert!(result(" Ask", vec![3]).is_err());
+        assert!(result(" Write", vec![99]).is_err());
+        assert!(result("]", vec![1, 2]).is_err());
+        assert!(result("]", vec![99]).is_err());
+        assert!(result(" Result", vec![]).is_err());
+    }
 }

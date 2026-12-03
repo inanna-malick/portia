@@ -137,7 +137,7 @@ pub trait ChatCompletionTransport {
     }
 }
 
-/// Turn-local context supplied to [`SynthUserEnv::answer_ask`] when the under-test model emits `[MODE: ASK]`.
+/// Turn-local context supplied to [`SynthUserEnv::answer_ask`] when the under-test model emits `[MODE: Ask]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SynthUserTurnContext<'a, C = RustFixture> {
     pub coordinate: &'a C,
@@ -159,12 +159,12 @@ impl<C> SynthUserTurnContext<'_, C> {
 }
 
 /// Simulated-user coalgebra (`Cofree EnvResponseF`) pairing opening task generation, stateful
-/// `[MODE: ASK]` replies, and multi-wave REPL follow-up prompts (`LiveRustAstDailyDriver`).
+/// `[MODE: Ask]` replies, and multi-wave REPL follow-up prompts (`LiveRustAstDailyDriver`).
 pub trait SynthUserEnv<C = RustFixture> {
     /// Synthesize the initial user request for `coordinate` without leaking hidden Rust bodies.
     fn opening_prompt(&mut self, coordinate: &C) -> Result<String>;
 
-    /// Reply to an agent `[MODE: ASK]` question at `ctx.turn_index`.
+    /// Reply to an agent `[MODE: Ask]` question at `ctx.turn_index`.
     fn answer_ask(&mut self, ctx: &SynthUserTurnContext<'_, C>) -> Result<SessionInterruptReply>;
 
     /// Synthesize a stateful REPL Turn-2+ follow-up prompt on top of `prior_events`.

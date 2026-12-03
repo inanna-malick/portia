@@ -234,7 +234,7 @@ fn operator_veto_persists_across_reads_until_begin_new_task() {
             .ok
     );
 
-    // Explicit `VETO` on `[MODE: WRITE]` latches `OperatorVetoed`, sealing `Write`, `Ask`, `Result`
+    // Explicit `VETO` on `[MODE: Write]` latches `OperatorVetoed`, sealing `Write`, `Ask`, `Result`
     // and refusing to un-latch across subsequent `Mode::Read` calls until `begin_new_task()`:
     driver.begin_new_task();
     let veto = driver.execute_turn(

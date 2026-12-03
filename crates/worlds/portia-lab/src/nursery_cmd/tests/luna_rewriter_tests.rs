@@ -72,7 +72,7 @@ impl ChatCompletionTransport for MultilingualRewriteMock {
 
         if user_msg.contains("Return the strict JSON diagnosis object.") {
             return Ok(
-                "{\"divergence_turn_index\": 0, \"observed_mode\": \"PROBE\", \"expected_mode\": \"READ\", \"root_cause\": \"Mock worker aborted mid-payload after initial catalog probe\", \"shrink_contrast_hint\": \"Clamp payload loop on wide table cursor\"}"
+                "{\"divergence_turn_index\": 0, \"observed_mode\": \"Probe\", \"expected_mode\": \"Read\", \"root_cause\": \"Mock worker aborted mid-payload after initial catalog probe\", \"shrink_contrast_hint\": \"Clamp payload loop on wide table cursor\"}"
                     .to_string(),
             );
         }
@@ -493,6 +493,7 @@ fn procedural_tree_sweep_and_oracle_capture_integrate_luna_rewriter_and_coroner(
     std::fs::write(
         mock_worker.path(),
         r#"import json, sys
+closing_label = False
 for line in sys.stdin:
     if not line.strip():
         continue
@@ -501,11 +502,14 @@ for line in sys.stdin:
     if op == "runtime_metadata":
         resp = {"status": "runtime_metadata", "provenance": {"requested_model": "Qwen/Qwen3.5-0.8B-Base", "cartridge_mounted": False}, "available_banks": []}
     elif op in ("reset_session", "prefill", "begin_task"):
+        if op == "reset_session": closing_label = False
         resp = {"status": "prefilled", "token_ids": [tid for batch in req["token_batches"] for tid in batch] if req.get("token_batches") else [1, 2]}
     elif op == "sample_token":
         phase = str(req.get("phase", "")).lower()
         if phase in ("modelabel", "mode_label"):
-            resp = {"status": "sampled_token", "token_id": 31823, "token_piece": " ABSTAIN]", "token_ids": [31823, 60]}
+            token_id, piece = (60, "]") if closing_label else (22041, " Hold")
+            closing_label = not closing_label
+            resp = {"status": "sampled_token", "token_id": token_id, "token_piece": piece, "token_ids": [token_id]}
         elif phase in ("planbody", "plan_body"):
             resp = {"status": "sampled_token", "token_id": 198, "token_piece": "Stop immediately.\n", "token_ids": [1202, 198]}
         else:

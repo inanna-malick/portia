@@ -2,7 +2,9 @@
 use std::path::Path;
 use std::sync::OnceLock;
 
+use portia_core::{bpe::TOKEN_CLOSE_BRACKET, Mode};
 use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
 
 pub(super) fn write(checkpoint: &Path) {
     static TOKENIZER: OnceLock<Vec<u8>> = OnceLock::new();
@@ -15,8 +17,13 @@ pub(super) fn write(checkpoint: &Path) {
 
 fn build() -> Vec<u8> {
     const FIRST_ADDED: u32 = 151_643;
+    let router: BTreeMap<_, _> = Mode::ALL.into_iter()
+        .zip([77278, 4457, 20437, 9645, 5714, 22749])
+        .map(|(mode, id)| (id, format!(" {}", mode.as_str())))
+        .chain([(TOKEN_CLOSE_BRACKET, "]".to_owned())])
+        .collect();
     let vocab: Map<String, Value> = (0..FIRST_ADDED)
-        .map(|id| (format!("base_{id}"), id.into()))
+        .map(|id| (router.get(&id).cloned().unwrap_or_else(|| format!("base_{id}")), id.into()))
         .collect();
     let pieces = [
         "<|endoftext|>",
@@ -44,7 +51,7 @@ fn build() -> Vec<u8> {
         "<tool_response>",
         "</tool_response>",
     ];
-    let added: Vec<_> = pieces
+    let mut added: Vec<_> = pieces
         .iter()
         .zip(FIRST_ADDED..)
         .map(|(piece, id)| {
@@ -55,8 +62,13 @@ fn build() -> Vec<u8> {
             })
         })
         .collect();
+    added.extend(router.into_iter().map(|(id, piece)| json!({
+        "id": id, "content": piece, "special": false,
+        "single_word": false, "lstrip": false, "rstrip": false, "normalized": false,
+    })));
     serde_json::to_vec(&json!({
         "version": "1.0", "model": { "type": "BPE", "vocab": vocab, "merges": [] },
+        "decoder": {"type": "Fuse"},
         "added_tokens": added,
     }))
     .unwrap()

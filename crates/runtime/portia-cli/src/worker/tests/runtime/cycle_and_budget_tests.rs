@@ -5,7 +5,7 @@ use portia_core::Mode;
 #[test]
 fn token_budget_counts_all_sampled_phases_and_closing_token_without_continuation() {
     let mut tokens = vec![
-        serde_json::json!([27604, " RESULT"]),
+        serde_json::json!([5536, " Result"]),
         serde_json::json!([60, "]"]),
         serde_json::json!([1001, " Inspect state."]),
         serde_json::json!([198, "\n"]),

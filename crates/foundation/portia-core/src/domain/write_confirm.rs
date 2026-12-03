@@ -1,4 +1,4 @@
-//! Out-of-context `[MODE: WRITE]` operator confirmation state and reply parser (`|Type| == |ValidStates|`).
+//! Out-of-context `[MODE: Write]` operator confirmation state and reply parser (`|Type| == |ValidStates|`).
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -16,7 +16,7 @@ pub enum WriteConfirmParseError {
     InvalidDecisionLabel { raw: String },
 }
 
-/// Per-episode operator confirmation state for `[MODE: WRITE]`.
+/// Per-episode operator confirmation state for `[MODE: Write]`.
 ///
 /// Starts at [`Self::Ready`] and latches monotonically to [`Self::OperatorVetoed`] when the
 /// operator issues an explicit [`WriteConfirmReply::Veto`], sealing `Mode::Write`, `Mode::Ask`,
@@ -70,7 +70,7 @@ impl From<WriteConfirmReply> for SessionInterruptReply {
     }
 }
 
-/// Parsed operator decision on an out-of-context `[MODE: WRITE]` confirmation prompt.
+/// Parsed operator decision on an out-of-context `[MODE: Write]` confirmation prompt.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum WriteConfirmReply {
     Approve,

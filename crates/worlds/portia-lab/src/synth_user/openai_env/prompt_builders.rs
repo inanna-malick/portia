@@ -1,4 +1,4 @@
-//! Opening, `[MODE: ASK]`, and follow-up prompt builders for [`OpenAiChatSynthUserEnv`].
+//! Opening, `[MODE: Ask]`, and follow-up prompt builders for [`OpenAiChatSynthUserEnv`].
 
 use super::*;
 
@@ -81,7 +81,7 @@ impl SynthUserIntent for RustFixture {
         let spec = self.build_cleanroom_rust_hylo_spec();
         let agenda_notes = format_rust_affordance_agenda(&spec, question);
         format!(
-            "The agent asked at turn {} (`[MODE: ASK]`): {:?}\n\
+            "The agent asked at turn {} (`[MODE: Ask]`): {:?}\n\
              Answer in {} using this hidden ground-truth agenda:\n{}\n\
              Reply directly as the pair-programming partner without writing full function bodies.",
             turn, question, lang_label, agenda_notes,

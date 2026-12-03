@@ -35,10 +35,10 @@ fn worker_wire_requests_match_completed_turn_spans_byte_for_byte_across_policies
     let mock_py_code = r####"import json, sys
 log_path = sys.argv[1]
 turns = [
-    # Turn 0 (`READ` with `ModePlan:Read` mounted & multi-token `]`, `\n`, `</sql>` crossings):
+    # Turn 0 (`Read` with `ModePlan:Read` mounted & synthetic split mode and closing-tag boundaries):
     [
-        (1200, " RE", [1200]),
-        (1201, "AD", [1201]),
+        (1200, " Re", [1200]),
+        (1201, "ad", [1201]),
         (60, "]", [60]),
         (1300, " Inspect multi-token plan", [1300]),
         (198, "\n", [198]),
@@ -47,9 +47,9 @@ turns = [
         (998, "sql", [998]),
         (29, ">", [29]),
     ],
-    # Turn 1 (`WRITE` where `ModePlan:Write` is absent -> falls back to `Base` on both wire & spans):
+    # Turn 1 (`Write` where `ModePlan:Write` is absent -> falls back to `Base` on both wire & spans):
     [
-        (37272, " WRITE", [37272]),
+        (9357, " Write", [9357]),
         (60, "]", [60]),
         (1500, " Fallback plan on Base", [1500]),
         (198, "\n", [198]),
@@ -58,9 +58,9 @@ turns = [
         (998, "sql", [998]),
         (29, ">", [29]),
     ],
-    # Turn 2 (`READ` under `--cartridge none` unpatched trunk -> all phases resolve to `Base`):
+    # Turn 2 (`Read` under `--cartridge none` unpatched trunk -> all phases resolve to `Base`):
     [
-        (18104, " READ", [18104]),
+        (4310, " Read", [4310]),
         (60, "]", [60]),
         (1700, " Unpatched base trunk plan.\n", [1700, 198]),
         (1800, "SELECT id FROM docs;\n</sql>", [1800, 523]),
@@ -277,7 +277,7 @@ fn runtime_metadata_deserializes_banks_and_stdio_transport_preserves_sampled_pla
     let mock_py = r#"import json, sys
 log_path = sys.argv[1]
 steps = iter([
-    (18104, " READ", [18104]),
+    (4310, " Read", [4310]),
     (60, "]", [60]),
     (501, " Check", [501]),
     (271, "\n\n", [271]),

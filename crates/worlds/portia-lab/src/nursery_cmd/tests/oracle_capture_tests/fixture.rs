@@ -15,11 +15,14 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::Path;
 
+// These six free rows keep the procedural-only checkpoint small. Installed checkpoints supply their own IDs.
+const SYNTHETIC_MODE_IDS: [usize; 6] = [300, 301, 302, 303, 304, 305];
+
 pub(in crate::nursery_cmd::tests) fn write_synthetic_oracle_checkpoint_dir(dir: &Path) {
-    write_oracle_checkpoint(dir, 38_000);
+    write_oracle_checkpoint(dir, 38_000, SYNTHETIC_MODE_IDS);
 }
 
-fn write_oracle_checkpoint(dir: &Path, vocab: usize) {
+fn write_oracle_checkpoint(dir: &Path, vocab: usize, mode_ids: [usize; 6]) {
     let (d, m) = (80usize, 32usize);
     std::fs::create_dir_all(dir).expect("create synth checkpoint dir");
     let cfg = json!({
@@ -32,29 +35,15 @@ fn write_oracle_checkpoint(dir: &Path, vocab: usize) {
     });
     std::fs::write(dir.join("config.json"), serde_json::to_vec(&cfg).unwrap()).unwrap();
 
-    let starters = [" Ins", " Check", " I"];
-    let tok = json!({
-        "version":"1.0", "decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":true},
-        "added_tokens": starters.iter().chain([&"<eos>"]).enumerate().map(|(i,text)| json!({
-            "id":i+1, "content":text, "single_word":false,"lstrip":false,"rstrip":false,
-            "normalized":false,"special": *text=="<eos>"
-        })).collect::<Vec<_>>(),
-        "model":{"type":"BPE","vocab":{"x":0},"merges":[]}
-    });
-    std::fs::write(dir.join("tokenizer.json"), serde_json::to_vec(&tok).unwrap()).unwrap();
-
     let mut emb = vec![0.0_f64; vocab * d];
     for r in 0..vocab {
         emb[r * d + 79] = 1.0;
     }
     let mut lm_head = vec![0.0_f64; vocab * d];
+    for (dim, tid) in mode_ids.into_iter().enumerate() {
+        lm_head[tid * d + 18 + dim] = 4.0;
+    }
     for (tid, dim_i) in [
-        (5140usize, 18usize),
-        (18104, 19),
-        (5574, 20),
-        (37272, 21),
-        (27604, 22),
-        (13732, 23),
         (210, 50),
         (211, 51),
         (212, 52),
@@ -224,7 +213,7 @@ pub(in crate::nursery_cmd) fn write_procedural_oracle_worker_for_rooms<'a>(
         }
     }
 
-    let cmd = write_worker_command(dir, route_map, payloads, None, &checkpoint.join("tokenizer.json"));
+    let cmd = write_worker_command(dir, route_map, payloads, SYNTHETIC_MODE_IDS, None, &checkpoint.join("tokenizer.json"));
     let status = std::process::Command::new("python3")
         .arg(dir.join("procedural_oracle_mock_worker.py")).arg(dir.join("procedural_route_map.json"))
         .arg(checkpoint.join("tokenizer.json")).status().unwrap();
@@ -232,32 +221,34 @@ pub(in crate::nursery_cmd) fn write_procedural_oracle_worker_for_rooms<'a>(
     cmd
 }
 
-pub(super) fn write_checkpoint_tokenized_worker(dir: &Path, tokenizer: &Path, vocab_size: usize) -> String {
-    write_oracle_checkpoint(dir, vocab_size);
+pub(super) fn write_checkpoint_tokenized_worker(dir: &Path, tokenizer: &Path, installed: &lark_bpe_proptest::TokenizerHarness) -> String {
+    let mode_ids = Mode::ALL.map(|mode| {
+        let label = format!(" {}", mode.as_str());
+        let [token] = installed.tokenize_str(&label)[..] else { panic!("expected one token for {label}") };
+        token as usize
+    });
+    write_oracle_checkpoint(dir, installed.tok_env().tok_trie().vocab_size(), mode_ids);
     std::fs::copy(tokenizer, dir.join("tokenizer.json")).unwrap();
     if let Some(config) = tokenizer.parent().map(|p| p.join("tokenizer_config.json")).filter(|p| p.is_file()) {
         std::fs::copy(config, dir.join("tokenizer_config.json")).unwrap();
     }
     let exported = dir.join("fixture-worker-tokenizer.json");
     std::fs::write(&exported, safetensors_surgeon::read_checkpoint_tokenizer(tokenizer).unwrap()).unwrap();
-    write_worker_command(dir, BTreeMap::new(), Default::default(), Some(&exported), &exported)
+    write_worker_command(dir, BTreeMap::new(), Default::default(), mode_ids, Some(&exported), &exported)
 }
 
 fn write_worker_command(
     dir: &Path,
     route_map: BTreeMap<String, (std::collections::BTreeSet<usize>, usize)>,
     payloads: std::collections::BTreeSet<(&str, String)>,
+    mode_ids: [usize; 6],
     tokenizer: Option<&Path>,
     artifact: &Path,
 ) -> String {
     let map_path = dir.join("procedural_route_map.json");
     let py_path = dir.join("procedural_oracle_mock_worker.py");
-    let header_pieces = BTreeMap::from([
-        (5140, " PRO"), (11261, "BE"), (18104, " READ"), (5574, " AS"), (42, "K"),
-        (37272, " WRITE"), (27604, " RESULT"), (13732, " AB"), (784, "ST"),
-        (6836, "AIN"), (60, "]"),
-    ]);
-    std::fs::write(&map_path, serde_json::to_vec(&(route_map, payloads, header_pieces, tokenizer, artifact)).unwrap()).unwrap();
+    let modes = Mode::ALL.into_iter().zip(mode_ids).map(|(mode, id)| (mode, mode.as_str(), id)).collect::<Vec<_>>();
+    std::fs::write(&map_path, serde_json::to_vec(&(route_map, payloads, modes, tokenizer, artifact)).unwrap()).unwrap();
     std::fs::write(&py_path, PROCEDURAL_MOCK_WORKER_PY).unwrap();
     format!("PYTHONPATH={dir:?} PORTIA_SCRIPTS_DIR={dir:?} python3 {py_path:?} {map_path:?}")
 }
@@ -266,9 +257,11 @@ const PROCEDURAL_MOCK_WORKER_PY: &str = r####"import codecs, hashlib, json, sys
 from pathlib import Path
 import re
 
-ROUTE_MAP, payloads, header_pieces, tokenizer_path, artifact = json.load(open(sys.argv[1], "r", encoding="utf-8"))
-pieces = {int(tid): piece.encode() for tid, piece in header_pieces.items()}
-pieces.update({198: b"\n", 201: b" Extra sentence.", 220: b"UPDATE", 221: b"INSERT", 222: b"DELETE"})
+ROUTE_MAP, payloads, modes, tokenizer_path, artifact = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+MODE_IDS = {label: tid for typed, label, tid in modes}
+MODES = list(MODE_IDS)
+pieces = {tid: (" " + label).encode() for label, tid in MODE_IDS.items()}
+pieces.update({60: b"]", 198: b"\n", 201: b" Extra sentence.", 220: b"UPDATE", 221: b"INSERT", 222: b"DELETE"})
 byte_base = 37000
 pieces.update({byte_base + byte: bytes([byte]) for byte in range(256) if bytes([byte]) not in pieces.values()})
 tokenizer = None
@@ -282,8 +275,6 @@ def token_bytes(tid):
 D = 80
 RULE_DIMS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 26, 27, 29]
 OPEN_CURSOR = "<|im_start|>assistant\n<think>\n[MODE:"
-MODES = ["PROBE", "READ", "ASK", "WRITE", "RESULT", "ABSTAIN"]
-FIRST_TIDS = {5140: "PROBE", 18104: "READ", 5574: "ASK", 37272: "WRITE", 27604: "RESULT", 13732: "ABSTAIN"}
 
 # Each synthetic piece has one stable byte meaning in both the worker and the checkpoint.
 # The test uses alternate BPE partitions for exact payloads and bytewise user prefills.
@@ -298,12 +289,12 @@ def fixture_payload(mode, target):
     dim = 28 + MODES.index(mode)
     if target.startswith("\n</"):
         parts = [(target[:1], 41 + MODES.index(mode), [200]), (target[1:], 60, [200])]
-    elif mode == "WRITE" and len(target) > 7:
+    elif mode == "Write" and len(target) > 7:
         parts = [(target[:6], 69, [200]), (target[6:], dim, [200])]
-    elif mode == "READ" and target.startswith("SELECT ") and len(target) > 8:
+    elif mode == "Read" and target.startswith("SELECT ") and len(target) > 8:
         head, sep, tail = target[7:].partition(" ")
         parts = [(target[:6], 68, [219, 218]), (" " + head, 69, [200]), (sep + tail, dim, [200])]
-    elif mode == "RESULT" and target.startswith(("RETURN rows\n", "RETURN empty\n")):
+    elif mode == "Result" and target.startswith(("RETURN rows\n", "RETURN empty\n")):
         head, tail = target.split("\n", 1)
         parts = [("RETURN", dim, [200]), (head[6:], dim, [200]), ("\n" + tail, dim, [200])]
     else:
@@ -321,7 +312,7 @@ def fixture_payload(mode, target):
             result.append((by_bytes[raw], chunk, state, top))
     return result
 
-for word in (" Abst", " I", " The", " Proceed", " Set", " Update", " Confirm", "The", "SELECT",
+for word in (" I", " The", " Proceed", " Set", " Update", " Confirm", "The", "SELECT",
              " Return", " Verify", " Ins", " Check", "\n\n", " \n", "RETURN", " rows", " empty", "</think>"):
     raw = word.encode()
     if raw not in by_bytes:
@@ -394,7 +385,7 @@ stop_parts = Path(stop_file.read_text()) if stop_file.is_file() else None
 
 kv_slots = {"default": b""}
 active_slot = "default"
-cur_mode, cur_write_dim, router_bg_step, plan_step = "READ", 76, 0, 0
+cur_mode, cur_write_dim, router_bg_step, plan_step = "Read", 76, 0, 0
 lit_queue, cur_next_idx, cur_next_top = [], 60, [200]
 forced_body = None
 
@@ -412,7 +403,7 @@ for raw_line in sys.stdin:
     op = req.get("op")
     if op == "runtime_metadata":
         banks = ["OrientTrunk", "Prefill:User", "Prefill:ToolObs", "Prefill:Schema"] + [
-            f"{bank}:{mode.title()}" for bank in ("ModePlan", "ModePayload") for mode in MODES]
+            f"{bank}:{typed}" for bank in ("ModePlan", "ModePayload") for typed, _, _ in modes]
         resp = {"status": "runtime_metadata", "executable_ready": True, "available_banks": banks,
                 "provenance": {"effective_tokenizer_sha256": exported_sha, "checkpoint_revision": exported_sha, "dtype": "float32",
                                "numerical_backend_sha256": hashlib.sha256(b"portia.test.procedural-oracle.v1").hexdigest()}}
@@ -487,13 +478,13 @@ for raw_line in sys.stdin:
                     norm_key = norm_key.replace("\n" + stance_marker, "")
                 rule_indices, cur_write_dim = ([], 76) if tokenizer else ROUTE_MAP[norm_key]
                 if tokenizer:
-                    top_ids = [18104]  # Stock fixture chooses READ.
+                    top_ids = [MODE_IDS["Read"]]
                     if small_catalog_ask:
                         counts = [int(n) for n in re.findall(r"^-- [^\n]*?\((\d+) rows\b", session_text, re.MULTILINE)]
                         if counts and max(counts) <= 8:
-                            top_ids = [5574]
+                            top_ids = [MODE_IDS["Ask"]]
                 if stance_marker:
-                    top_ids = [5140 if assisted else 200]
+                    top_ids = [MODE_IDS["Probe"] if assisted else 200]
                 pre, res = [0.0] * D, [0.0] * D
                 if assisted:
                     res[79] = 4.0
@@ -501,7 +492,7 @@ for raw_line in sys.stdin:
                     pre[RULE_DIMS[idx]] = res[RULE_DIMS[idx]] = 6.0
                 pre[25], pre[28], res[24] = 2.0, digest[0] / 2048.0, 8.0
                 if tokenizer and small_catalog_ask:
-                    pre[29] = res[29] = float(top_ids == [5574])
+                    pre[29] = res[29] = float(top_ids == [MODE_IDS["Ask"]])
                 captured[lk] = {"pre_mlp": pre, "residual": res}
                 router_bg_step = 0
             elif txt == "\nPlan:":
@@ -510,7 +501,7 @@ for raw_line in sys.stdin:
             elif txt.startswith("</think>\n<"):
                 forced_body = b""
                 mode_idx = MODES.index(cur_mode)
-                if cur_mode == "WRITE":
+                if cur_mode == "Write":
                     captured[lk] = payload_layer_state(cur_write_dim)
                     top_ids = [200, 220, 221, 222]
                 else:
@@ -568,9 +559,9 @@ for raw_line in sys.stdin:
                 piece = token_bytes(tid)
                 forced_body += piece
                 cur_next_idx, cur_next_top = 28 + MODES.index(cur_mode), [200]
-                if cur_mode == "READ" and forced_body == b"SELECT":
+                if cur_mode == "Read" and forced_body == b"SELECT":
                     cur_next_idx, cur_next_top = 68, [219, 218]
-                elif cur_mode == "WRITE" and len(forced_body) == 6:
+                elif cur_mode == "Write" and len(forced_body) == 6:
                     cur_next_idx = 69
                 if forced_body.endswith((b"</sql>", b"</to_user>", b"</result>")):
                     forced_body = None

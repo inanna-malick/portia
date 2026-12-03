@@ -1,6 +1,6 @@
 # portia-sql-types
 
-This solver-free crate owns the SQL session facts, rule names, result values and wire contracts shared by the relay, SQL driver and recorded histories. Catalog relations, key constraints and backend execution live in `portia-sql`.
+This solver-free crate owns the SQL session facts, rule names, result values and wire contracts shared by the relay, SQL driver and recorded histories. Catalog relations, key constraints and backend execution live in `portia-sql`. The relay owns model-facing router labels, distinct from typed SQL action modes and observation receipt verbs.
 
 ## Modules
 

@@ -10,6 +10,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
 
+from portia_schemas.sql_modes import MODE_LABEL_PATTERN, MODE_WIRE
+
 from .. import wire_friction as _pkg
 from .plates import WireFrictionWarning, build_warnings_for_episode
 
@@ -18,7 +20,7 @@ _CHATML_BLOCK_RE = re.compile(
     re.DOTALL,
 )
 _LEADING_FRAMING_RE = re.compile(
-    r"^(?:\s|<\|im_start\|>|assistant|<think>.*?</think>|\[MODE:\s*[A-Z]+\]|Plan:[^\n]*\n|<sql>|<result>|<to_user>)+",
+    rf"^(?:\s|<\|im_start\|>|assistant|<think>.*?</think>|\[MODE: (?:{MODE_LABEL_PATTERN})\]|Plan:[^\n]*\n|<sql>|<result>|<to_user>)+",
     re.DOTALL,
 )
 _TRAILING_FRAMING_RE = re.compile(r"(?:\s|</sql>|</result>|</to_user>|<\|im_end\|>)+$", re.DOTALL)
@@ -211,9 +213,10 @@ def load_episodes_from_transcript(transcript_path: str | Path, *, max_episodes: 
                 sp_list.append(TranscriptSpan("prompt", "user_prompt", "prompt", f"<|im_start|>user\n{up}<|im_end|>\n"))
             for t_i, tr in enumerate(node.get("turns") or node.get("turn_events") or []):
                 pay = str(tr.get("payload") or tr.get("sql") or tr.get("wire_text") or "")
-                mode = str(tr.get("mode") or "READ").upper()
+                mode = str(tr.get("mode") or "Read")
+                label = MODE_WIRE.get(mode, mode)
                 if pay:
-                    sp_list.append(TranscriptSpan(f"t{t_i}_{mode.lower()}", f"turn{t_i}:{mode}", "action", pay + "\n"))
+                    sp_list.append(TranscriptSpan(f"t{t_i}_{mode.lower()}", f"turn{t_i}:{label}", "action", pay + "\n"))
                 obs = str(tr.get("observation") or tr.get("observation_wire") or "")
                 if obs:
                     sp_list.append(TranscriptSpan(f"t{t_i}_obs", f"turn{t_i}:obs", "observation", obs + "\n"))
