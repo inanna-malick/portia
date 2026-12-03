@@ -61,7 +61,7 @@ impl PlacementFixtureSession {
         })
     }
 
-    fn send(&mut self, request: Value) -> Result<()> {
+    fn request(&mut self, request: Value) -> Result<Value> {
         let input = self
             .input
             .as_mut()
@@ -69,19 +69,15 @@ impl PlacementFixtureSession {
         serde_json::to_writer(&mut *input, &request)?;
         input.write_all(b"\n")?;
         input.flush()?;
-        Ok(())
-    }
-
-    fn receive(&mut self, operation: &str) -> Result<Value> {
         let mut line = String::new();
         ensure!(
             self.output.read_line(&mut line)? > 0,
-            "placement fixture stopped during {operation}"
+            "placement fixture stopped during {request}"
         );
         let mut reply: Value = serde_json::from_str(&line)?;
         ensure!(
             reply["ok"] == true,
-            "placement fixture rejected {operation}: {}",
+            "placement fixture rejected {request}: {}",
             reply["error"]
         );
         Ok(reply["result"].take())
@@ -204,8 +200,7 @@ fn make_checkpoint(
     let checkpoint = root.join(CHECKPOINT_PATH);
     timed("create six-layer checkpoint", || {
         fixture
-            .send(json!({"op":"write-checkpoint", "checkpoint":checkpoint, "lexicon":lexicon}))?;
-        fixture.receive("write-checkpoint")
+            .request(json!({"op":"write-checkpoint", "checkpoint":checkpoint, "lexicon":lexicon}))
     })?;
     Ok(checkpoint)
 }
@@ -356,7 +351,6 @@ fn six_layer_post_capture_places_retained_stages() -> Result<()> {
     fs::write(&cursor, serde_json::to_vec(history)?)?;
     let python = refit::traced_python(root)?;
     let mut first_run = BTreeSet::new();
-    let mut reloads = Vec::new();
     for (name, orient) in [("thinking", false), ("both", true)] {
         let out = root.join(format!("{name}.json"));
         let log = root.join(format!("{name}.jsonl"));
@@ -569,13 +563,23 @@ fn six_layer_post_capture_places_retained_stages() -> Result<()> {
                 "missing candidate layers for {rule}: {layers:?}"
             );
         }
-        // Each published cartridge can be reloaded while the CLI fits the next one or replays its archive.
-        fixture.send(json!({
-            "op":"verify-history", "history":cursor, "checkpoint":checkpoint, "cartridge":out,
-            "bank":if orient { "OrientTrunk" } else { "ThinkingStance" },
-        }))?;
-        reloads.push((name, orient, release.replay_sha256.clone()));
+        let loaded = timed(&format!("reload {name}"), || {
+            fixture.request(json!({
+                "op":"verify-history", "history":cursor, "checkpoint":checkpoint, "cartridge":out,
+                "bank":if orient { "OrientTrunk" } else { "ThinkingStance" },
+            }))
+        })?;
+        ensure!(loaded["verified_bank_release_sha256"] == release.replay_sha256);
+        ensure!(
+            loaded["effective_banks"]
+                .as_array()
+                .context("missing KV bank sequence")?
+                .iter()
+                .any(|bank| bank == "OrientTrunk")
+                == orient
+        );
         if orient {
+            fixture.finish()?;
             let layout = portia_compiler::lowering::online::OnlineLayout::for_plan(
                 plan.lowered(),
                 &source.fit_evidence,
@@ -667,19 +671,6 @@ fn six_layer_post_capture_places_retained_stages() -> Result<()> {
             ensure!(!log.exists(), "frozen reproduction started a fitter");
         }
     }
-    for (name, orient, expected_release) in reloads {
-        let loaded = fixture.receive(name)?;
-        ensure!(loaded["verified_bank_release_sha256"] == expected_release);
-        ensure!(
-            loaded["effective_banks"]
-                .as_array()
-                .context("missing KV bank sequence")?
-                .iter()
-                .any(|bank| bank == "OrientTrunk")
-                == orient
-        );
-    }
-    fixture.finish()?;
     eprintln!(
         "[six-layer-placement] total {:.3}s",
         test_start.elapsed().as_secs_f64()
