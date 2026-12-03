@@ -32,6 +32,8 @@ The default CPU selection follows Rust libtest. Buck marks suites containing ign
 
 The `proptest_lark_binder_sqlite_seam` harness measures grammar specialization against budgets of 5 ms for strict reads and 10 ms for analytical reads. It shares an optimized SQL library with 43 other test suites. The lab unit suite uses the same SQL optimization and its own optimized grammar verifier. Its 216-node portfolio repeatedly compiles schema-specific grammars while replaying live SQL. The generator follows the lab’s dependency paths to keep one `llguidance` C ABI in its test executable. All 22 library and five executable products retain their Cargo profiles.
 
+The lab unit harness uses six libtest threads. Its portfolio test runs a 216-node evaluation, a 108-node subset and a 24-world calibration in one case. This case exceeded the bundled test runner’s ten-minute deadline. The full checkout configures that same Buck test runner with a 30-minute per-suite deadline. To set another deadline, pass seconds after Buck’s argument separator, for example `scripts/buck2/run test //crates/worlds/portia-lab:unit_tests -- --timeout 2400`. The deadline is part of the NativeLink action digest. Use the same value when comparing cache runs.
+
 ## Regenerate the graph
 
 The workspace Cargo manifests and lockfile own dependency versions and feature requests. After updating them in the ordinary Cargo workflow, configure the checkout and run the generator. It uses the pinned Cargo and Reindeer, creates its synthetic manifest in a temporary directory, and checks every selected registry package against the workspace lockfile. The generated Buck cell uses checksum-verified crate archives.

@@ -192,6 +192,9 @@ def runtime_inputs(package, target_name, kind):
         venv = read_root_config("nix", "test_venv")
         if venv:
             env["VIRTUAL_ENV"] = venv
+    if package == "portia-lab" and suite == "unit":
+        # The independent portfolio and grammar cases each verify complete SQL banks.
+        env["RUST_TEST_THREADS"] = "6"
     if package == "portia-cli" and suite == "unit":
         runner = "//build/fixtures:cli_unit_test"
         env["PORTIA_TEST_SQLITE_TEMPLATES"] = "$(location //:cli_sqlite_templates)"

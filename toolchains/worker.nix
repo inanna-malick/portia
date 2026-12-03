@@ -28,6 +28,8 @@ let
       ];
   };
   buck = pkgs.callPackage (factory + "/packages/buck2.nix") { };
+  testExecutor = pkgs.writeShellScript "portia-buck2-test-executor" (builtins.replaceStrings
+    [ "@buck2@" ] [ "${buck}/bin/buck2" ] (builtins.readFile ./test-executor.sh));
   binutils = pkgs.stdenv.cc.bintools;
   runtime = import ./test-runtime.nix { inherit pkgs; };
   nativeLibs = with pkgs; [ sqlite openssl zlib zstd ];
@@ -110,6 +112,9 @@ pkgs.writeText "portia-buckconfig" ''
   pkg_config = ${lib.getBin pkgs.pkg-config}/bin/pkg-config
   pkg_config_path = ${pcPath}
   cmake = ${pkgs.cmake}/bin/cmake
+
+  [test]
+  v2_test_executor = ${testExecutor}
   ''}
 
   [remote]
