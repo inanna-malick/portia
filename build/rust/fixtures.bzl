@@ -222,6 +222,7 @@ def runtime_inputs(package, target_name, kind):
     if package == "portia-lab" and suite == "unit":
         # The independent portfolio and grammar cases each verify complete SQL banks.
         env["RUST_TEST_THREADS"] = "6"
+        env["RAYON_NUM_THREADS"] = "4"
         env["PORTIA_LAB_SCHEMA_TEMPLATES"] = "$(location //:lab_schema_templates)"
         runner = "//build/fixtures:lab_unit_test"
     if package == "portia-cli" and suite == "unit":
