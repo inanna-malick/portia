@@ -1,5 +1,6 @@
 //! Scalar, serialized shared and true frontier equivalence on a real CPU checkpoint.
 mod capture;
+mod cohort;
 mod worlds;
 
 use crate::nursery_cmd::scenario_tree::{
@@ -138,13 +139,13 @@ impl Fixture {
         Ok(traces)
     }
 
-    fn run(
+    fn config(
         &self,
         jobs: usize,
         worker_sharing: WorkerSharing,
         sampling: ThinkingSampling,
-    ) -> Result<ProceduralTreeSweepReport> {
-        run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
+    ) -> ProceduralTreeRunConfig {
+        ProceduralTreeRunConfig {
             dialect: NurseryDialect::Sqlite,
             record_calibration_rollout: true,
             model: FAMILY.into(),
@@ -166,7 +167,7 @@ impl Fixture {
                 ..TurnDecodePolicy::WIND_TUNNEL_RAPID
             }),
             ..Default::default()
-        })
+        }
     }
 }
 
@@ -307,30 +308,38 @@ fn check_live(report: &ProceduralTreeSweepReport, traces: &[Forward], batched: b
             .frontier_batch
             .as_ref()
             .expect("missing frontier sweep receipt");
-        assert!(metrics.actual_by_operation.raw > 1 && metrics.actual_by_operation.constrained > 1);
         assert_eq!(metrics.effective_max_batch_size, 8);
-        assert!(
-            traces.iter().any(|r| r.decode_width() > 1
-                && r.lanes.iter().any(|lane| lane.op == "generate_raw_tokens")),
-            "raw thinking never executed an actual [B,1] forward"
-        );
-        assert!(
-            traces
-                .iter()
-                .any(|r| r.decode_width() > 1 && r.constrained_consumes > 1),
-            "no actual [B,1] forward consumed two constrained payload draws"
-        );
-        assert!(
-            traces
-                .iter()
-                .any(|r| r.masked_rows > 1 && r.lanes.iter().any(Lane::payload_sample)),
-            "llguidance never applied two live parser masks in a payload sample batch"
-        );
         assert!(Forward::max_width(traces) <= 8);
     } else {
         assert!(report.frontier_batch.is_none());
         assert_eq!(Forward::max_width(traces), 1);
     }
+}
+
+fn check_physical_widths(traces: &[Forward], widths: portia_runtime::FrontierBatchWidths) {
+    assert!(
+        widths.raw > 1 && widths.constrained > 1,
+        "physical widths {widths:?}"
+    );
+    assert!(
+        traces
+            .iter()
+            .any(|r| r.decode_width() > 1
+                && r.lanes.iter().any(|lane| lane.op == "generate_raw_tokens")),
+        "raw thinking never executed an actual [B,1] forward"
+    );
+    assert!(
+        traces
+            .iter()
+            .any(|r| r.decode_width() > 1 && r.constrained_consumes > 1),
+        "no actual [B,1] forward consumed two constrained payload draws"
+    );
+    assert!(
+        traces
+            .iter()
+            .any(|r| r.masked_rows > 1 && r.lanes.iter().any(Lane::payload_sample)),
+        "llguidance never applied two live parser masks in a payload sample batch"
+    );
 }
 
 fn semantic_rooms(report: &ProceduralTreeSweepReport) -> Vec<ScenarioNodeReceipt> {
@@ -370,6 +379,7 @@ fn eight_live_sql_rooms_match_scalar_shared_auto_and_frontier_on_real_hybrid_cpu
     let temp = tempfile::tempdir()?;
     let fixture = Fixture::new(temp.path())?;
     let mut greedy = None;
+    let (mut timed_auto, mut timed_explicit) = (0, 0);
     for (name, sampling) in [
         ("greedy", ThinkingSampling::GREEDY),
         (
@@ -381,8 +391,7 @@ fn eight_live_sql_rooms_match_scalar_shared_auto_and_frontier_on_real_hybrid_cpu
     ] {
         let mut scalar = None;
         for (jobs, mode) in ARMS {
-            let report = fixture
-                .run(jobs, mode, sampling)
+            let report = run_procedural_nursery_tree_sweep(&fixture.config(jobs, mode, sampling))
                 .with_context(|| format!("{name} {mode:?} with {jobs} jobs"))?;
             let traces = fixture.forward_traces()?;
             check_live(
@@ -395,6 +404,14 @@ fn eight_live_sql_rooms_match_scalar_shared_auto_and_frontier_on_real_hybrid_cpu
                 report.parent_kv
             );
             if let Some(metrics) = &report.frontier_batch {
+                let width = metrics
+                    .actual_max_batch_size
+                    .min(Forward::max_width(&traces));
+                match mode {
+                    WorkerSharing::Auto => timed_auto = timed_auto.max(width),
+                    WorkerSharing::FrontierBatch => timed_explicit = timed_explicit.max(width),
+                    _ => unreachable!("serialized worker reported frontier batching"),
+                }
                 eprintln!("[frontier-fixture] {name} {mode:?} actual forward widths {:?}, masked payload lanes {}",
                     metrics.actual_by_operation, traces.iter().map(|r| r.masked_rows).max().unwrap_or(0));
             }
@@ -412,10 +429,24 @@ fn eight_live_sql_rooms_match_scalar_shared_auto_and_frontier_on_real_hybrid_cpu
                 } else {
                     greedy = Some(generated);
                 }
+                let bank_sha = report
+                    .bank_identity
+                    .context("missing measured SQLite bank identity")?
+                    .bank_content_sha256;
+                let (fixed, widths) = cohort::run(&fixture, sampling, bank_sha)?;
+                let traces = fixture.forward_traces()?;
+                Forward::ensure_ok(&traces);
+                check_physical_widths(&traces, widths);
+                assert_eq!(fixed, rooms, "{name} deterministic frontier");
+                eprintln!(
+                    "[frontier-fixture] {name} deterministic live waves exercised {widths:?}"
+                );
                 scalar = Some((rooms, report.parent_kv));
             }
         }
     }
+    assert!(timed_auto > 1 && timed_explicit > 1,
+        "timed live schedulers never coalesced a physical batch (auto {timed_auto}, explicit {timed_explicit})");
     Ok(())
 }
 
