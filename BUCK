@@ -63,7 +63,11 @@ source_refs(
     visibility = ["PUBLIC"],
 )
 source_refs(name = "garak_eval", srcs = ["scripts/garak_lab/scoring/eval_lib.py"], visibility = ["PUBLIC"])
-source_refs(name = "sql_tokenizer_fixture", srcs = ["scripts/tests/hf_release/sql_tokenizer.py"], visibility = ["PUBLIC"])
+source_refs(
+    name = "sql_tokenizer_fixture",
+    srcs = ["scripts/tests/hf_release/sql_tokenizer.py", "scripts/tests/hf_release/placement_lexicon.py"],
+    visibility = ["PUBLIC"],
+)
 export_file(name = "frontier_sql_fixture", src = "scripts/tests/hf_release/frontier_sql.py", mode = "reference", visibility = ["PUBLIC"])
 source_refs(name = "inkling_checkpoint_fixture", srcs = ["scripts/tests/inkling/wave1/checkpoint.py"], visibility = ["PUBLIC"])
 source_refs(name = "compiled_writer_fixture", srcs = ["scripts/tests/mech_interp/test_compiled_writer_workbench.py"], visibility = ["PUBLIC"])
