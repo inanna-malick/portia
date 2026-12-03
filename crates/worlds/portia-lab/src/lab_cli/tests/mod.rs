@@ -596,25 +596,186 @@ fn archived_v2_report_renders_and_roundtrips_without_regrading() {
 }
 
 #[test]
+fn three_act_cli_representative_sql_portfolio() {
+    use crate::{
+        NURSERY_SCENARIO_BANK_SCHEMA_V4, NurseryActTier, ProceduralTreeSweepReport,
+        load_scenario_bank_json,
+    };
+    use portia_nursery::procedural_sql::{
+        ArcTemplate, BranchTaskKind, WorldPartition, XHardFlavor,
+    };
+    use std::collections::BTreeSet;
+
+    assert_three_act_cli_aliases();
+    let tmp = tempfile::tempdir().unwrap();
+    let bank_path = tmp.path().join("representative_bank.json");
+    let report_path = tmp.path().join("representative_report.json");
+    let markdown_path = tmp.path().join("representative_report.md");
+    let cal_path = tmp.path().join("representative_calibration.json");
+    let run = |args: &[&str]| {
+        let cli = LabCli::try_parse_from(
+            ["portia-lab", "nursery"]
+                .into_iter()
+                .chain(args.iter().copied()),
+        )
+        .unwrap();
+        crate::execute_lab_command(cli.command).unwrap();
+    };
+
+    // Each save verifies one three-room world. The spaced episode indices
+    // cover four genuine families, both XHard flavors and all three acts.
+    let [mut bank, main, enterprise, dungeon] = ["0", "7", "14", "21"].map(|episode| {
+        run(&[
+            "--app",
+            "sql",
+            "--episodes",
+            "1",
+            "--only-episode",
+            episode,
+            "--save-bank-json",
+            bank_path.to_str().unwrap(),
+            "--bank-only",
+        ]);
+        let verified = load_scenario_bank_json(&bank_path).unwrap();
+        assert_eq!(verified.schema_version, NURSERY_SCENARIO_BANK_SCHEMA_V4);
+        assert_eq!(verified.partition, WorldPartition::HeldOutEval);
+        assert_eq!(verified.trees.len(), 1);
+        assert_eq!(verified.trees[0].nodes.len(), 3);
+        verified
+    });
+    bank.trees.extend(
+        [main, enterprise, dungeon]
+            .into_iter()
+            .flat_map(|bank| bank.trees),
+    );
+    // Compose those already-verified world documents without re-verifying them.
+    std::fs::write(&bank_path, serde_json::to_vec(&bank).unwrap()).unwrap();
+    let report = |filter: &[&str]| -> ProceduralTreeSweepReport {
+        let mut args = vec![
+            "--load-bank-json",
+            bank_path.to_str().unwrap(),
+            "--self-check",
+            "--jobs",
+            "2",
+            "--out-json",
+            report_path.to_str().unwrap(),
+            "--out-md",
+            markdown_path.to_str().unwrap(),
+        ];
+        args.extend_from_slice(filter);
+        run(&args);
+        serde_json::from_slice(&std::fs::read(&report_path).unwrap()).unwrap()
+    };
+    let all = report(&[]);
+    assert_eq!(all.total_episodes, 4);
+    assert_eq!((all.overall.nodes, all.overall.passed), (12, 12));
+    assert_eq!(all.by_act[&NurseryActTier::EarlyGame].nodes, 3);
+    assert_eq!(all.by_act[&NurseryActTier::MainGame].nodes, 3);
+    assert_eq!(all.by_act[&NurseryActTier::XHard].nodes, 6);
+    for flavor in [
+        XHardFlavor::CursedEnterprise,
+        XHardFlavor::MechanicalDungeon,
+    ] {
+        assert_eq!(all.by_act_flavor[&flavor].nodes, 3);
+    }
+    assert!(all.by_archetype.is_empty());
+    let families = [
+        ArcTemplate::DispatchWatermark,
+        ArcTemplate::PalletReconciliation,
+        ArcTemplate::BitemporalBilling,
+        ArcTemplate::CensoredCohort,
+    ];
+    let standard = all
+        .structural_scores
+        .as_ref()
+        .unwrap()
+        .operational
+        .as_ref()
+        .unwrap()
+        .standard
+        .as_ref()
+        .unwrap();
+    assert_eq!(standard.by_family.len(), families.len());
+    let markdown = std::fs::read_to_string(&markdown_path).unwrap();
+    for label in [
+        "Early Game (`early_game`)",
+        "Main Game (`main_game`)",
+        "X-Hard (`xhard`)",
+    ] {
+        assert!(markdown.contains(label));
+    }
+    assert!(!markdown.contains("By Schema Archetype"));
+    for family in families {
+        let counts = &standard.by_family[&family];
+        for (population, expected) in [(&counts.rooms, 3), (&counts.unbroken_worlds, 1)] {
+            assert_eq!(
+                (
+                    population.passed,
+                    population.fully_observed,
+                    population.available
+                ),
+                (expected, expected, expected)
+            );
+        }
+        let row = format!(
+            "| Standard | {} | 3 / 3 (100.0%) | 3 / 3 | 1 / 1 (100.0%) | 1 / 1 | 0 |",
+            family.slug()
+        );
+        assert!(markdown.contains(&row), "missing family row {row}");
+    }
+    let inventory = &all.bank_identity.as_ref().unwrap().bank_inventory;
+    for episode in &all.episodes {
+        let family = inventory[&episode.tree_id].family.unwrap();
+        for node in &episode.nodes {
+            assert_eq!(node.schema_archetype, None);
+            assert!(
+                matches!(node.task_kind, BranchTaskKind::Operational { arc, .. } if arc == family)
+            );
+            assert!(!node.act.slug().is_empty() && !node.persona.slug().is_empty());
+        }
+    }
+
+    let xhard = report(&["--act", "xhard"]);
+    assert_eq!(xhard.total_episodes, 2);
+    assert_eq!((xhard.overall.nodes, xhard.overall.passed), (6, 6));
+    assert_eq!(
+        xhard.by_act.keys().copied().collect::<Vec<_>>(),
+        [NurseryActTier::XHard]
+    );
+
+    // The legacy count entry point reaches the same verified save path. At
+    // two independent seeds the corpus includes both physical evidence folds.
+    run(&[
+        "--build-calibration-bank",
+        "--episodes",
+        "2",
+        "--save-bank-json",
+        cal_path.to_str().unwrap(),
+        "--bank-only",
+    ]);
+    let cal = load_scenario_bank_json(&cal_path).unwrap();
+    assert_eq!(cal.partition, WorldPartition::CalibrationTrain);
+    let seeds: BTreeSet<_> = cal.trees.iter().map(|tree| tree.world.seed()).collect();
+    assert_eq!(seeds.len(), 2);
+    assert_eq!(
+        seeds
+            .iter()
+            .map(|&s| cal.partition.operational_world_fold(s) % 2)
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([0, 1])
+    );
+}
+
+#[test]
+#[ignore = "full 216-room evaluation, 108-room XHard slice, and 24-world calibration soak"]
 fn three_act_portfolio_and_24_world_calibration_bank_save_verify_and_load_end_to_end() {
     use crate::{
-        load_scenario_bank_json, parse_nursery_act_filter, NurseryActFilter, NurseryActTier,
+        load_scenario_bank_json, NurseryActTier,
         ProceduralTreeSweepReport, NURSERY_SCENARIO_BANK_SCHEMA_V4,
     };
     use portia_nursery::procedural_sql::{ArcTemplate, BranchTaskKind, WorldPartition, XHardFlavor};
 
-    for (raw, expected) in [
-        ("early", NurseryActFilter::Early),
-        ("main", NurseryActFilter::Main),
-        ("xhard", NurseryActFilter::XHard),
-        ("xhard-enterprise", NurseryActFilter::XHardEnterprise),
-        ("xhard-dungeon", NurseryActFilter::XHardDungeon),
-        ("three-act", NurseryActFilter::ThreeAct),
-        ("all-acts", NurseryActFilter::ThreeAct),
-    ] {
-        assert_eq!(parse_nursery_act_filter(Some(raw)).unwrap(), Some(expected));
-    }
-    assert!(parse_nursery_act_filter(Some("nonexistent-act")).is_err());
+    assert_three_act_cli_aliases();
 
     let tmp = tempfile::tempdir().expect("tempdir for bank roundtrip");
     let eval_report_path = tmp.path().join("eval_three_act_report.json");
@@ -752,6 +913,22 @@ fn three_act_portfolio_and_24_world_calibration_bank_save_verify_and_load_end_to
     assert_eq!(cal_bank.partition, WorldPartition::CalibrationTrain);
     assert_eq!(cal_bank.trees.iter().map(|t| t.world.seed()).collect::<std::collections::BTreeSet<_>>().len(), 24);
     crate::nursery_cmd::assert_bank_distribution(&eval_bank, &cal_bank);
+}
+
+fn assert_three_act_cli_aliases() {
+    use crate::{parse_nursery_act_filter, NurseryActFilter};
+    for (raw, expected) in [
+        ("early", NurseryActFilter::Early),
+        ("main", NurseryActFilter::Main),
+        ("xhard", NurseryActFilter::XHard),
+        ("xhard-enterprise", NurseryActFilter::XHardEnterprise),
+        ("xhard-dungeon", NurseryActFilter::XHardDungeon),
+        ("three-act", NurseryActFilter::ThreeAct),
+        ("all-acts", NurseryActFilter::ThreeAct),
+    ] {
+        assert_eq!(parse_nursery_act_filter(Some(raw)).unwrap(), Some(expected));
+    }
+    assert!(parse_nursery_act_filter(Some("nonexistent-act")).is_err());
 }
 
 #[test]

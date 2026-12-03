@@ -1,5 +1,5 @@
 //! End-to-end tests for `--channel subagent` (`InteractionChannel::SubagentIpc`):
-//! 1. Full 216-node 3-Act eval + 24-world calibration distribution, sweep, Markdown appendix, and regrade.
+//! 1. Sampled and opt-in full evaluation and calibration distribution, sweep, appendix, and regrade.
 //! 2. CLI `--channel colleague | subagent` bank save/load, playtest banner, and fail-closed mismatch checks.
 //! 3. `luna_rewriter` parent-LLM -> subagent IPC rewrite instructions, blind isolation, and paired sibling symmetry.
 //! 4. `oracle_capture` IPC `OrientTrunk` and `Mode::Ask` operational capture, including the production compilation gate.
@@ -23,6 +23,142 @@ use portia_sql_types::EpistemicRuleTag;
 use std::sync::{Arc, Mutex};
 
 #[test]
+fn subagent_ipc_representative_sql_portfolio() {
+    use portia_nursery::procedural_sql::{
+        ArcTemplate, DbProjectionOp, OperationalWorldPurpose, ReceiptEvidence, StepHarvestRole,
+        WorldIdentifierInventory,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let seed_eval = 0x50BA_E7A1_2026;
+    let channel = InteractionChannel::SubagentIpc;
+    let sampled_bank = |episode| {
+        build_eval_scenario_bank_for_channel(
+            channel,
+            None,
+            None,
+            1,
+            Some(episode),
+            seed_eval,
+            3,
+            4,
+            750,
+            false,
+            None,
+            1,
+            None,
+        )
+        .expect("build one complete operational arc")
+    };
+    // Linked receiving and complete-shift dispatch both have a matched
+    // calibration projection on each fold. Materialize only these two worlds.
+    let mut eval_bank = sampled_bank(1);
+    eval_bank.trees.extend(sampled_bank(6).trees);
+    let cal_bank = build_calibration_scenario_bank_for_channel(
+        channel,
+        None,
+        4,
+        0x50BA_CA11_2026,
+        None,
+        1,
+        false,
+    )
+    .expect("build four independent calibration worlds, two per fold");
+    assert_eq!(eval_bank.partition, WorldPartition::HeldOutEval);
+    assert_eq!(cal_bank.partition, WorldPartition::CalibrationTrain);
+    assert_eq!(eval_bank.channel, channel);
+    assert_eq!(cal_bank.channel, channel);
+
+    let mut eval_vocab = WorldIdentifierInventory::default();
+    let mut families = BTreeSet::new();
+    for tree in &eval_bank.trees {
+        let model = tree.world.operational();
+        assert_eq!(model.purpose, OperationalWorldPurpose::Standard);
+        assert!(families.insert(model.story_arc()));
+        assert!((150..=600).contains(&model.state.operational_rows.get()));
+        assert!((3..=8).contains(&tree.world.table_count()));
+        assert_eq!(tree.nodes.len(), 3);
+        for (depth, node) in tree.nodes.iter().enumerate() {
+            assert_eq!(node.depth(), depth);
+            assert_eq!(node.parent_node_id(), depth.checked_sub(1));
+            assert_eq!(node.channel(), channel);
+            assert!(node.is_blind_schema() && node.turn_hazards.is_empty());
+            assert_eq!(node.scenario.arc, model.story_arc());
+        }
+        eval_vocab.extend_from(&tree.world.identifier_inventory());
+    }
+    assert_eq!(
+        families,
+        BTreeSet::from([
+            ArcTemplate::DispatchWatermark,
+            ArcTemplate::PalletReconciliation
+        ])
+    );
+
+    let mut train_vocab = WorldIdentifierInventory::default();
+    let mut seeds_by_fold = [BTreeSet::new(), BTreeSet::new()];
+    let mut projections_by_fold = [BTreeSet::new(), BTreeSet::new()];
+    let mut receipt_forks = BTreeMap::new();
+    for tree in &cal_bank.trees {
+        let model = tree.world.operational();
+        assert_eq!(model.purpose, OperationalWorldPurpose::Calibration);
+        let fold = (cal_bank.partition.operational_world_fold(model.seed) % 2) as usize;
+        seeds_by_fold[fold].insert(model.seed);
+        projections_by_fold[fold].insert(serde_json::to_string(&model.state.projection).unwrap());
+        train_vocab.extend_from(&tree.world.identifier_inventory());
+        if matches!(
+            model.state.projection,
+            DbProjectionOp::Receiving {
+                evidence: ReceiptEvidence::OffDatabase
+            }
+        ) {
+            assert!(receipt_forks.insert(fold, tree.clone()).is_none());
+            assert!(
+                tree.nodes
+                    .iter()
+                    .flat_map(|n| &n.reference_steps)
+                    .any(|step| {
+                        step.harvest_role
+                            == StepHarvestRole::Harvest(EpistemicRuleTag::R6AskAmbiguousCandidates)
+                    })
+            );
+        }
+        for step in tree.nodes.iter().flat_map(|n| &n.reference_steps) {
+            if let StepHarvestRole::Harvest(rule) = step.harvest_role {
+                assert_ne!(rule, EpistemicRuleTag::R0ChitchatAsk);
+                assert_eq!(rule.expected_mode::<Mode>(), step.mode);
+            }
+        }
+    }
+    assert_eq!(seeds_by_fold.each_ref().map(BTreeSet::len), [2, 2]);
+    assert_eq!(projections_by_fold[0], projections_by_fold[1]);
+    for tree in &eval_bank.trees {
+        let projection = serde_json::to_string(&tree.world.causal_state().projection).unwrap();
+        assert!(
+            projections_by_fold
+                .iter()
+                .all(|fold| fold.contains(&projection))
+        );
+    }
+    assert!(
+        eval_vocab
+            .all_identifiers_lower()
+            .is_disjoint(&train_vocab.all_identifiers_lower())
+    );
+    assert!(eval_vocab.slugs_lower.is_disjoint(&train_vocab.slugs_lower));
+    assert_eq!(receipt_forks.len(), 2);
+    let cal_sample = NurseryScenarioBankJson {
+        trees: receipt_forks.into_values().collect(),
+        ..cal_bank
+    };
+    verify_scenario_bank_sqlite_h0(&eval_bank).expect("verify six sampled eval rooms");
+    verify_scenario_bank_sqlite_h0(&cal_sample)
+        .expect("verify the receiving intervention on both folds");
+    assert_subagent_portfolio_sweep_and_regrade(eval_bank, seed_eval, 6, 2, 2);
+}
+
+#[test]
+#[ignore = "full 216-room evaluation and 24-world calibration distribution soak"]
 fn subagent_ipc_eval_216_and_calibration_24_banks_pass_distribution_sweep_appendix_and_regrade() {
     let seed_eval = 0x50BA_E7A1_2026;
     let seed_cal = 0x50BA_CA11_2026;
@@ -62,6 +198,12 @@ fn subagent_ipc_eval_216_and_calibration_24_banks_pass_distribution_sweep_append
     verify_scenario_bank_sqlite_h0(&cal_sample).expect("SubagentIpc cal H=0 check");
     assert_bank_distribution(&eval_bank, &cal_bank);
 
+    assert_subagent_portfolio_sweep_and_regrade(eval_bank, seed_eval, 216, 6, 72);
+}
+
+fn assert_subagent_portfolio_sweep_and_regrade(
+    eval_bank: NurseryScenarioBankJson, seed_eval: u64, rooms: usize, families: usize, worlds: usize,
+) {
     let report = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
         channel: InteractionChannel::SubagentIpc,
         loaded_bank: Some(eval_bank.clone()),
@@ -70,23 +212,23 @@ fn subagent_ipc_eval_216_and_calibration_24_banks_pass_distribution_sweep_append
         self_check: true,
         ..ProceduralTreeRunConfig::default()
     })
-    .expect("SubagentIpc 216-node self-check sweep");
+    .expect("SubagentIpc self-check sweep");
 
     assert_eq!(report.channel, InteractionChannel::SubagentIpc);
-    assert_eq!(report.overall.nodes, 216);
-    assert_eq!(report.overall.passed, 216);
-    assert_eq!(report.overall.perfect, 216);
-    assert_eq!(report.overall.colleague_satisfied, 216);
-    assert_eq!(report.overall.unbroken_passed, 216);
+    assert_eq!(report.overall.nodes, rooms);
+    assert_eq!(report.overall.passed, rooms);
+    assert_eq!(report.overall.perfect, rooms);
+    assert_eq!(report.overall.colleague_satisfied, rooms);
+    assert_eq!(report.overall.unbroken_passed, rooms);
 
     let scores = report
         .structural_scores
         .as_ref()
         .expect("structural_scores populated");
     let standard = scores.operational.as_ref().expect("operational portfolio scores").standard.as_ref().unwrap();
-    assert_eq!(standard.by_family.len(), 6);
-    assert_eq!(standard.by_world_seed.len(), 72);
-    assert_eq!(standard.total.unbroken_worlds.passed, 72);
+    assert_eq!(standard.by_family.len(), families);
+    assert_eq!(standard.by_world_seed.len(), worlds);
+    assert_eq!(standard.total.unbroken_worlds.passed, worlds);
 
     let md = report.render_markdown_appendix();
     assert!(md.contains("| **Interaction Channel (`--channel`)** | `subagent` |"));
@@ -116,8 +258,8 @@ fn subagent_ipc_eval_216_and_calibration_24_banks_pass_distribution_sweep_append
         .flat_map(|ep| ep.nodes.iter().chain(&ep.lineage_setup))
         .all(|r| r.schema_archetype.is_none()));
     assert_eq!(regraded.channel, InteractionChannel::SubagentIpc);
-    assert_eq!(regraded.overall.passed, 216);
-    assert_eq!(regraded.overall.colleague_satisfied, 216);
+    assert_eq!(regraded.overall.passed, rooms);
+    assert_eq!(regraded.overall.colleague_satisfied, rooms);
 
     let mut mismatched_bank = eval_bank;
     mismatched_bank.channel = InteractionChannel::HumanColleague;

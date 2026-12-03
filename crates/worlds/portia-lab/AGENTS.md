@@ -85,6 +85,14 @@ nix-shell --run 'CUDA_VISIBLE_DEVICES="" cargo test --locked --offline -p portia
 nix-shell --run 'CUDA_VISIBLE_DEVICES="" cargo clippy --locked --offline -p portia-lab --all-targets -- -D warnings'
 ```
 
+The default unit suite runs two bounded SQL portfolio tests. They cover verified bank publication and loading, all three acts and both XHard flavors, scoring and Markdown, and IPC calibration fold distribution and channel-bound regrading. The full 216-room portfolios, 108-room XHard slice and 24-world calibration coverage are opt-in on swarm-01.
+
+```sh
+just buck-test //crates/worlds/portia-lab:unit_tests -- --test-arg representative_sql_portfolio
+just buck-test //crates/worlds/portia-lab:unit_tests -- --test-arg --ignored --exact lab_cli::tests::three_act_portfolio_and_24_world_calibration_bank_save_verify_and_load_end_to_end
+just buck-test //crates/worlds/portia-lab:unit_tests -- --test-arg --ignored --exact nursery_cmd::tests::subagent_channel_tests::subagent_ipc_eval_216_and_calibration_24_banks_pass_distribution_sweep_appendix_and_regrade
+```
+
 `src/nursery_cmd/tests/oracle_capture_tests/rollout_reports.rs` covers the ordinary scheduler and harvester with zero, one, multiple and duplicate reports. It checks physical process counts, evaluation transcripts and reference-tree reuse across sharing modes on a relocated CPU worker. `worker_sharing_allocates_the_requested_processes_and_private_kv_slots` also exercises the legacy worker fallback. `parallel_jobs.rs` checks serial versus parallel captures and incomplete checkpoint recovery. `oracle_capture/procedural/rollout/tests.rs` checks measured replay, typed clarifications and conflicting evidence. `tests/alternative_valid_agent_suite.rs` runs bounded public-agent controls with a local tokenizer fixture. Its explicit release cases require the configured checkpoint and sealed banks. `tests::oracle_capture_tests::frontier` exercises a real eight-room hybrid checkpoint under scalar, serialized shared and frontier execution, including seeded thinking, warm forks and independently repeated capture.
 
 The [two-world Read fixture](../../runtime/portia-cli/tests/fit_fixtures/payload.rs) drives stock Post nursery recording and harvest, then runs `portia-cli compile --compilation-mode wind-tunnel-rapid` with the installed checkpoint and a single scoped Read receiver. It fits one calibration world, verifies the preferred-versus-sampled logit margin on the other world, and reloads the published bank on the exact guard prefix. Allow about 90 seconds for this prebuilt CPU fixture. The [four-slot bank fixture](src/nursery_cmd/tests/oracle_capture_tests/phase_banks.rs) compares serial and interleaved token rankings and captured states under two physically different banks.
