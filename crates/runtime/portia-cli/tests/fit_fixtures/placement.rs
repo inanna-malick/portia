@@ -167,33 +167,55 @@ fn clipboard_worlds(
     Ok(fit.union(&guard).cloned().collect())
 }
 
-#[test]
-fn six_layer_post_capture_places_retained_stages() -> Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let output = std::env::var_os("PORTIA_PLACEMENT_PROOF_OUT").map(PathBuf::from);
-    let root = output.as_deref().unwrap_or_else(|| tmp.path());
-    fs::create_dir_all(root)?;
-    let cli = Path::new(env!("CARGO_BIN_EXE_portia-cli"));
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../..")
-        .canonicalize()?;
-    let scripts = repo.join("scripts");
-    let test_start = Instant::now();
-    let mut fixture = PlacementFixtureSession::start(stage_fixture(&scripts, cli))?;
-    // While Python imports Qwen, build and validate the independent physical worlds.
-    let bank = root.join("rooms.json");
-    let lexicon = root.join("placement-source-lexicon.json");
-    timed("write signed SQLite bank", || {
-        write_calibration_roots(&repo, "write_placement_twin_bank", &bank, Some(&lexicon))
-    })?;
-    ensure!(lexicon.is_file(), "missing fixture tokenizer lexicon");
+#[path = "placement/compact.rs"]
+mod compact;
+
+fn source_bundle(repo: &Path, operation: &str, source: &Path, target: &Path) -> Result<()> {
+    let python = std::env::var_os("PORTIA_PYTHON").unwrap_or_else(|| "python3".into());
+    let mut tool = Command::new(python);
+    tool.arg(repo.join("crates/runtime/portia-cli/tests/fit_fixtures/placement/bundle.py"))
+        .arg(operation)
+        .arg(source)
+        .arg(target);
+    command(tool)?;
+    Ok(())
+}
+
+fn make_checkpoint(
+    fixture: &mut PlacementFixtureSession,
+    root: &Path,
+    lexicon: &Path,
+) -> Result<PathBuf> {
     let checkpoint = root.join("models--Qwen--Qwen3.5-0.8B/snapshots/tiny-stage-fixture");
     timed("create six-layer checkpoint", || {
         fixture
             .request(json!({"op":"write-checkpoint", "checkpoint":checkpoint, "lexicon":lexicon}))
     })?;
-    let vocab = json_file(&checkpoint.join("stage_fixture.json"))?["token_ids"].clone();
-    let capture = root.join("capture.json");
+    Ok(checkpoint)
+}
+
+#[test]
+#[ignore = "regenerates authenticated capture from real H=0 SQLite branches and stock Qwen"]
+fn regenerate_six_layer_placement_source() -> Result<()> {
+    let asset = PathBuf::from(
+        std::env::var_os("PORTIA_PLACEMENT_WRITE_BUNDLE")
+            .context("set PORTIA_PLACEMENT_WRITE_BUNDLE to the destination zip path")?,
+    );
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let cli = Path::new(env!("CARGO_BIN_EXE_portia-cli"));
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .canonicalize()?;
+    let bank = root.join("rooms.json");
+    let lexicon = root.join("placement-source-lexicon.json");
+    let mut fixture = PlacementFixtureSession::start(stage_fixture(&repo.join("scripts"), cli))?;
+    timed("write signed SQLite bank", || {
+        write_calibration_roots(&repo, "write_placement_twin_bank", &bank, Some(&lexicon))
+    })?;
+    let checkpoint = make_checkpoint(&mut fixture, root, &lexicon)?;
+    fixture.finish()?;
+    let capture = root.join("raw.json");
     let lab = lab_executable(&repo, cli)?;
     let mut nursery = stock_nursery(&repo, &lab, &checkpoint, &bank, 4);
     nursery.arg("--oracle-capture-out").arg(&capture).args([
@@ -209,6 +231,45 @@ fn six_layer_post_capture_places_retained_stages() -> Result<()> {
     timed("capture signed RO/FK/Thinking histories", || {
         command(nursery)
     })?;
+    let projected = root.join("capture.json");
+    let projection = timed("project signed placement inputs", || {
+        compact::project(&capture, &projected, &checkpoint)
+    })?;
+    ensure!(
+        projection.projected_tapes < projection.source_tapes,
+        "projection did not remove any redundant tapes"
+    );
+    eprintln!(
+        "[six-layer-placement] projected {} of {} authenticated tapes",
+        projection.projected_tapes, projection.source_tapes
+    );
+    source_bundle(&repo, "pack", &projected, &asset)?;
+    Ok(())
+}
+
+#[test]
+fn six_layer_post_capture_places_retained_stages() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let output = std::env::var_os("PORTIA_PLACEMENT_PROOF_OUT").map(PathBuf::from);
+    let root = output.as_deref().unwrap_or_else(|| tmp.path());
+    fs::create_dir_all(root)?;
+    let cli = Path::new(env!("CARGO_BIN_EXE_portia-cli"));
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .canonicalize()?;
+    let scripts = repo.join("scripts");
+    let test_start = Instant::now();
+    let mut fixture = PlacementFixtureSession::start(stage_fixture(&scripts, cli))?;
+    // This asset only replaces stock reference acquisition. Capture binding is
+    // checked against a freshly built checkpoint; both fits and reloads run live.
+    let asset = repo.join("crates/runtime/portia-cli/tests/fit_fixtures/placement/source.zip");
+    timed("unpack captured stock RO/FK/Thinking histories", || {
+        source_bundle(&repo, "unpack", &asset, root)
+    })?;
+    let lexicon = root.join("placement-source-lexicon.json");
+    let checkpoint = make_checkpoint(&mut fixture, root, &lexicon)?;
+    let vocab = json_file(&checkpoint.join("stage_fixture.json"))?["token_ids"].clone();
+    let capture = root.join("capture.json");
     let mode = CompilationMode::WindTunnelRapid;
     let (source, plan) =
         portia_sql::recipes::read_sql_fit_capture(&capture, Some(&checkpoint), mode)?;
