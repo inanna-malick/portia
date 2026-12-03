@@ -420,7 +420,7 @@ fn tokenizer_mismatches_leave_the_prior_export_intact() {
     run_compile(&out, &flags).unwrap();
     let previous = fs::read(&out).unwrap();
     // Mutate one active step-zero ledge, text starter and sentence boundary respectively.
-    for piece in [" Abst", " Ins", " \n"] {
+    for piece in [" Hold", " Ins", " \n"] {
         let mut spec: serde_json::Value = serde_json::from_slice(TOKENIZER).unwrap();
         let vocab = spec["model"]["vocab"].as_object_mut().unwrap();
         let id = vocab.remove(piece).unwrap();
