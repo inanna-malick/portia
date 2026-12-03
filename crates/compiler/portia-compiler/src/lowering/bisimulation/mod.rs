@@ -14,10 +14,11 @@ use crate::wire::{
 use anyhow::{bail, Result};
 use coverage::{audit_entries_covered, CoveredEntry, CoveredEntrySource};
 use mode_decode::{
-    basis_is_decodable, eval_composed_tangential_push, evaluate_wire_entry_bf16,
-    match_synthetic_canonical_mode, mode_readout_bases, verify_positive_row_mode_decode,
+    basis_is_decodable, decode_mode_from_readout_basis, decode_synthetic_mode_from_tangential_delta,
+    eval_composed_tangential_push, evaluate_wire_entry_bf16, match_synthetic_canonical_mode,
+    mode_readout_bases, verify_positive_row_mode_decode,
 };
-use portia_core::{CartridgeBank, LayerIndex, MountPolicy};
+use portia_core::{CartridgeBank, LayerIndex, Mode, MountPolicy};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Raw (uncompressed) reverse-bias ceiling (`SiLU(-6.0) = -0.0148`) every off-cursor row must satisfy.
@@ -26,6 +27,17 @@ pub(crate) const RAW_NEGATIVE_GATE_CEILING: f64 = -6.0;
 pub(crate) const SAME_MODE_GATE_FLOOR: f64 = -0.15;
 pub(crate) fn same_mode_gate_ceiling(gate_target: f64) -> f64 {
     gate_target + 0.55
+}
+
+type MountedEntries<'a> = (&'a [WireSlotEntryJson], MountPolicy);
+
+struct CoMountedLeakAudit<'a> {
+    layer: LayerIndex,
+    focal: &'a WireSlotEntryJson,
+    target: MountedEntries<'a>,
+    companions: Vec<MountedEntries<'a>>,
+    hard_negatives: Vec<usize>,
+    same_mode_siblings: Vec<usize>,
 }
 
 /// Verify pure-Rust `bf16` SwiGLU forward-pass bisimulation on a [`WireCartridgeManifestJson`].
@@ -64,6 +76,7 @@ pub(crate) fn verify_with_companions(cartridge:&WireCartridgeManifestJson,captur
     if !leak_ceiling.is_finite() || leak_ceiling <= 0.0 {
         bail!("invalid bisimulation leak_ceiling {leak_ceiling}");
     }
+    let uncommanded_leak_ceiling = leak_ceiling.min(DEFAULT_SWIGLU_LEAK_CEILING);
     let d = capture.infer_hidden_dim()?;
     let base_inter = cartridge.base_intermediate_size;
     let cap = if cartridge.widened_slots == 0 {
@@ -83,6 +96,9 @@ pub(crate) fn verify_with_companions(cartridge:&WireCartridgeManifestJson,captur
 
     let orient_modes = OrientTrunkModeSets::from_obligations(obligations);
     let mode_readout_bases = mode_readout_bases(obligations)?;
+    let mut verified_mode_rows = BTreeMap::<_, BTreeSet<Mode>>::new();
+    let mut verified_sibling_writes = BTreeMap::<_, Mode>::new();
+    let mut leak_audits = Vec::new();
 
     let mut margin_assists = Vec::new();
     let mut covered:BTreeSet<CoveredEntry>=companions.iter().map(|&(policy,layer,lo,hi)|{
@@ -94,6 +110,7 @@ pub(crate) fn verify_with_companions(cartridge:&WireCartridgeManifestJson,captur
     let mut min_positive_gate_pre_silu = f64::INFINITY;
     let mut max_negative_gate_pre_silu = f64::NEG_INFINITY;
     let mut max_negative_swiglu_leak_l2 = 0.0_f64;
+    let mut max_uncommanded_leak_l2 = 0.0_f64;
     let mut min_positive_chordal_cosine = f64::INFINITY;
     let (mut decode_matches, mut decode_checked) = (0usize, 0usize);
 
@@ -157,7 +174,7 @@ pub(crate) fn verify_with_companions(cartridge:&WireCartridgeManifestJson,captur
             );
         }
 
-        let co_mounted_configs: Vec<(&[WireSlotEntryJson], MountPolicy)> = match mount_policy {
+        let co_mounted_configs: Vec<MountedEntries<'_>> = match mount_policy {
             MountPolicy::DynamicBank(_) => {
                 let static_entries = cartridge
                     .permanent_static
@@ -167,7 +184,7 @@ pub(crate) fn verify_with_companions(cartridge:&WireCartridgeManifestJson,captur
                 vec![(static_entries, MountPolicy::PermanentStatic)]
             }
             MountPolicy::PermanentStatic => {
-                let mut cfgs: Vec<(&[WireSlotEntryJson], MountPolicy)> =
+                let mut cfgs: Vec<MountedEntries<'_>> =
                     vec![(&[], MountPolicy::PermanentStatic)];
                 for (bank_key, layer_map) in &cartridge.banks {
                     if let Some(dyn_entries) = layer_map.get(&layer_idx) {
@@ -189,12 +206,6 @@ pub(crate) fn verify_with_companions(cartridge:&WireCartridgeManifestJson,captur
         )?;
 
         let all_neg_indices = orient_modes.resolve_bisim_neg_indices(spec);
-        let neg_pre = StateMatrix::from_rows(
-            "neg_pre",
-            &capture.extract_pre_mlp_rows(layer_idx, &all_neg_indices)?,
-        )?
-        .quantize_bf16();
-
         if let Some(
             crate::cartridge_compile::input_specs::ExplicitObligationOrgan::MarginAssist {
                 envelope,
@@ -202,6 +213,11 @@ pub(crate) fn verify_with_companions(cartridge:&WireCartridgeManifestJson,captur
             },
         ) = &spec.organ
         {
+            let neg_pre = StateMatrix::from_rows(
+                "neg_pre",
+                &capture.extract_pre_mlp_rows(layer_idx, &all_neg_indices)?,
+            )?
+            .quantize_bf16();
             let axis = normalize_unit_vec(&spec.v_target).ok_or_else(|| {
                 anyhow::anyhow!("empty margin-assist direction for {}", spec.obligation_id)
             })?;
@@ -313,68 +329,66 @@ pub(crate) fn verify_with_companions(cartridge:&WireCartridgeManifestJson,captur
             min_positive_chordal_cosine =
                 min_positive_chordal_cosine.min(pair_cos.min(composed_cos));
 
+            let prompt_idx = spec.positive_prompt_indices[r];
+            let is_orient = mount_policy == MountPolicy::DynamicBank(CartridgeBank::OrientTrunk);
+            let admissible_modes = if is_orient {
+                orient_modes.admissible_modes(layer_idx, prompt_idx)
+            } else {
+                BTreeSet::new()
+            };
+            let positive_response = min_gate > 0.0 && pair_cos > 0.0 && composed_cos > 0.0;
+            let previous_decode_matches = decode_matches;
             verify_positive_row_mode_decode(
                 &spec.obligation_id,
                 r,
-                min_gate > 0.0 && pair_cos > 0.0 && composed_cos > 0.0,
+                positive_response,
                 &delta_comp_tan,
                 &u_rad,
                 expected_canonical_mode,
                 decode_basis,
                 spec.expected_mode,
-                &if mount_policy == MountPolicy::DynamicBank(CartridgeBank::OrientTrunk) {
-                    orient_modes.admissible_modes(layer_idx, spec.positive_prompt_indices[r])
-                } else {
-                    BTreeSet::new()
-                },
+                &admissible_modes,
                 &mut decode_checked,
                 &mut decode_matches,
             )?;
-            if mount_policy == MountPolicy::DynamicBank(CartridgeBank::OrientTrunk)
-                && l2_norm(h_row) > 1e-9
-            {
+            if is_orient && l2_norm(h_row) > 1e-9 {
                 let h_after_dot: f64 = h_row
                     .iter()
                     .zip(&dh_comp)
                     .map(|(&h0, &dh)| h0 * (h0 + dh))
                     .sum();
-                if h_after_dot <= 0.0 {
+                if !h_after_dot.is_finite() || h_after_dot <= 0.0 {
                     bail!(
                         "Obligation {} positive row {r} composed OrientTrunk output over-rotated residual past pi/2 (h0 · h_after = {h_after_dot:.4})",
                         spec.obligation_id
                     );
                 }
             }
+            if is_orient && spec.expected_mode.is_some() && decode_matches > previous_decode_matches {
+                // The existing verifier accepts any signed mode on a multi-mode row.
+                // Keep the mode it actually decoded, not every admissible mode.
+                let decoded = if admissible_modes.len() == 1 {
+                    admissible_modes.first().copied()
+                } else if expected_canonical_mode.is_some() {
+                    decode_synthetic_mode_from_tangential_delta(&delta_comp_tan, &u_rad)
+                } else {
+                    decode_basis.and_then(|basis| {
+                        decode_mode_from_readout_basis(&delta_comp_tan, &u_rad, basis)
+                            .map(|(mode, _)| mode)
+                    })
+                };
+                if let Some(mode) = decoded.filter(|mode| admissible_modes.contains(mode)) {
+                    verified_mode_rows
+                        .entry((mount_policy, layer_idx, prompt_idx))
+                        .or_default()
+                        .insert(mode);
+                }
+            }
             positive_rows_checked += 1;
         }
 
-        for (r, &prompt_idx) in all_neg_indices.iter().enumerate().take(neg_pre.nrows()) {
-            let x_row = neg_pre.row(r);
-            let (_, max_gate, dh_neg) = evaluate_wire_entry_bf16(entry, x_row)?;
-            max_negative_gate_pre_silu = max_negative_gate_pre_silu.max(max_gate);
-            max_negative_swiglu_leak_l2 = max_negative_swiglu_leak_l2.max(l2_norm(&dh_neg));
-
-            for &(extra_entries, other_mount) in &co_mounted_configs {
-                let mut uncommanded_sum = dh_neg.clone();
-                for (entries, policy) in [(target_entries.as_slice(), mount_policy), (extra_entries, other_mount)] {
-                    for e in entries {
-                        let focal = policy == mount_policy && e.slot_lo == abs_lo && e.slot_hi == abs_hi;
-                        if focal || commanded_rows.get(&(policy, layer_idx, e.slot_lo, e.slot_hi))
-                            .is_some_and(|rows| rows.contains(&prompt_idx)) {
-                            continue;
-                        }
-                        let (_, _, delta) = evaluate_wire_entry_bf16(e, x_row)?;
-                        max_negative_swiglu_leak_l2 = max_negative_swiglu_leak_l2.max(l2_norm(&delta));
-                        for (sum, x) in uncommanded_sum.iter_mut().zip(delta) { *sum += x; }
-                    }
-                }
-                max_negative_swiglu_leak_l2 = max_negative_swiglu_leak_l2.max(l2_norm(&uncommanded_sum));
-            }
-            negative_rows_checked += 1;
-        }
-
         let same_mode_sib_indices = orient_modes.same_mode_sibling_indices(spec);
-        if !same_mode_sib_indices.is_empty() {
+        if let Some(mode) = spec.expected_mode.filter(|_| !same_mode_sib_indices.is_empty()) {
             let sib_pre = StateMatrix::from_rows(
                 "same_mode_sib_pre",
                 &capture.extract_pre_mlp_rows(layer_idx, &same_mode_sib_indices)?,
@@ -386,7 +400,6 @@ pub(crate) fn verify_with_companions(cartridge:&WireCartridgeManifestJson,captur
                 let (min_gate, max_gate, dh_sib) = evaluate_wire_entry_bf16(entry, x_sib)?;
                 if max_gate <= RAW_NEGATIVE_GATE_CEILING {
                     max_negative_gate_pre_silu = max_negative_gate_pre_silu.max(max_gate);
-                    max_negative_swiglu_leak_l2 = max_negative_swiglu_leak_l2.max(l2_norm(&dh_sib));
                     negative_rows_checked += 1;
                 } else {
                     if min_gate < SAME_MODE_GATE_FLOOR {
@@ -402,18 +415,92 @@ pub(crate) fn verify_with_companions(cartridge:&WireCartridgeManifestJson,captur
                         );
                     }
                     let tan_push = dot_f64(&dh_sib, &u_tan);
-                    if tan_push < -0.02 {
+                    if !tan_push.is_finite() || tan_push < -0.02 {
                         bail!(
                             "Obligation {} co-mounted same-mode sibling row {sib_idx} produced reverse-sign tangential cancellation ({tan_push:.4})",
                             spec.obligation_id
                         );
                     }
+                    verified_sibling_writes.insert(
+                        (mount_policy, layer_idx, abs_lo, abs_hi, sib_idx),
+                        mode,
+                    );
                 }
+            }
+        }
+        leak_audits.push(CoMountedLeakAudit {
+            layer: layer_idx,
+            focal: entry,
+            target: (target_entries.as_slice(), mount_policy),
+            companions: co_mounted_configs,
+            hard_negatives: all_neg_indices,
+            same_mode_siblings: same_mode_sib_indices,
+        });
+    }
+
+    // A sibling exemption requires both its interval audit and a positive composed
+    // output audit for the same mode on this row. Resolve after auditing every leaf.
+    for audit in leak_audits {
+        let hard_negative_count = audit.hard_negatives.len();
+        let mut rows = audit.hard_negatives;
+        rows.extend(audit.same_mode_siblings);
+        let pre = StateMatrix::from_rows(
+            "neg_pre",
+            &capture.extract_pre_mlp_rows(audit.layer, &rows)?,
+        )?
+        .quantize_bf16();
+        for (r, &prompt_idx) in rows.iter().enumerate().take(pre.nrows()) {
+            let x_row = pre.row(r);
+            let hard_negative = r < hard_negative_count;
+            let focal_delta = if hard_negative {
+                let (_, max_gate, delta) = evaluate_wire_entry_bf16(audit.focal, x_row)?;
+                max_negative_gate_pre_silu = max_negative_gate_pre_silu.max(max_gate);
+                max_uncommanded_leak_l2 = max_uncommanded_leak_l2.max(l2_norm(&delta));
+                negative_rows_checked += 1;
+                delta
+            } else {
+                vec![0.0; d]
+            };
+            for &companion in &audit.companions {
+                let mut uncommanded_sum = focal_delta.clone();
+                for (entries, policy) in [audit.target, companion] {
+                    for e in entries {
+                        let focal = policy == audit.target.1
+                            && e.slot_lo == audit.focal.slot_lo
+                            && e.slot_hi == audit.focal.slot_hi;
+                        let interval = (policy, audit.layer, e.slot_lo, e.slot_hi);
+                        if (hard_negative && focal)
+                            || commanded_rows
+                                .get(&interval)
+                                .is_some_and(|rows| rows.contains(&prompt_idx))
+                            || verified_sibling_writes
+                                .get(&(policy, audit.layer, e.slot_lo, e.slot_hi, prompt_idx))
+                                .is_some_and(|&mode| {
+                                    verified_mode_rows
+                                        .get(&(policy, audit.layer, prompt_idx))
+                                        .is_some_and(|modes| modes.len() == 1 && modes.contains(&mode))
+                                })
+                        {
+                            continue;
+                        }
+                        let (_, _, delta) = evaluate_wire_entry_bf16(e, x_row)?;
+                        max_uncommanded_leak_l2 = max_uncommanded_leak_l2.max(l2_norm(&delta));
+                        for (sum, x) in uncommanded_sum.iter_mut().zip(delta) {
+                            *sum += x;
+                        }
+                    }
+                }
+                let leak = l2_norm(&uncommanded_sum);
+                if !leak.is_finite() {
+                    bail!("non-finite co-mounted SwiGLU leakage at layer {} row {prompt_idx}", audit.layer);
+                }
+                max_uncommanded_leak_l2 = max_uncommanded_leak_l2.max(leak);
             }
         }
     }
 
     audit_entries_covered(cartridge, &covered)?;
+    max_negative_swiglu_leak_l2 = max_negative_swiglu_leak_l2.max(max_uncommanded_leak_l2);
 
     let mode_decode = ModeDecodeAudit::new(decode_checked, decode_matches)?;
     let bisim_prev = cartridge.bisimulation_receipt.as_ref();
@@ -462,6 +549,11 @@ pub(crate) fn verify_with_companions(cartridge:&WireCartridgeManifestJson,captur
                 && max_negative_gate_pre_silu <= RAW_NEGATIVE_GATE_CEILING))
         && max_negative_swiglu_leak_l2 < leak_ceiling;
 
+    if max_uncommanded_leak_l2 >= uncommanded_leak_ceiling {
+        bail!(
+            "WireCartridgeManifestJson forward bf16 SwiGLU bisimulation failed: uncommanded leakage {max_uncommanded_leak_l2} is not below {uncommanded_leak_ceiling}: {receipt:?}"
+        );
+    }
     if !bisimulation_holds || !receipt.bisimulation_holds() {
         bail!("WireCartridgeManifestJson forward bf16 SwiGLU bisimulation failed: {receipt:?}");
     }
