@@ -140,7 +140,10 @@ impl Capture {
                 self.json["activations_safetensors_sha256"],
                 actual.json["activations_safetensors_sha256"]
             );
-            assert_eq!(self.json["lowered_circuit_plan"], actual.json["lowered_circuit_plan"]);
+            assert_eq!(
+                self.json["lowered_circuit_plan"],
+                actual.json["lowered_circuit_plan"]
+            );
             assert!(
                 fs::read(&self.sidecar)? == fs::read(&actual.sidecar)?,
                 "fresh frontier sidecars differ"

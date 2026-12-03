@@ -47,7 +47,7 @@ struct Fixture {
 
 impl Fixture {
     fn new(root: &Path) -> Result<Self> {
-        let (trees, lexicon) = worlds::trees()?;
+        let (trees, lexicon, order_key) = worlds::trees()?;
         let bank = NurseryScenarioBankJson {
             schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V4.into(),
             partition: WorldPartition::CalibrationTrain,
@@ -86,7 +86,13 @@ impl Fixture {
             );
             Ok(())
         };
-        run_python(&[&checkpoint, &manifest, &tables])?;
+        run_python(&[
+            &checkpoint,
+            &manifest,
+            &tables,
+            Path::new("--order-key"),
+            Path::new(&order_key),
+        ])?;
         run_python(&[Path::new("check-banks"), &checkpoint, &manifest])?;
         let mut args = vec!["env".to_owned()];
         args.extend(CPU_ENV.iter().map(|(k, v)| format!("{k}={v}")));
@@ -173,6 +179,7 @@ struct Forward {
     error: Option<String>,
     capture_rows: usize,
     masked_rows: usize,
+    constrained_consumes: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -181,7 +188,6 @@ struct Lane {
     phase: Option<String>,
     source: Option<String>,
     destination: Option<String>,
-    grammar: bool,
 }
 
 impl Lane {
@@ -220,15 +226,19 @@ impl Forward {
 }
 
 fn check_live(report: &ProceduralTreeSweepReport, traces: &[Forward], batched: bool) {
+    let failures: Vec<_> = report
+        .retained_failures
+        .iter()
+        .map(|room| (room.episode_index, room.node_id, &room.failure))
+        .collect();
     assert_eq!(
         report.parent_kv,
         Some(ParentKvCounts {
-            cold: 4,
-            resident: 4,
+            cold: 2,
+            resident: 6,
             replayed: 0
         }),
-        "failed rooms: {:?}",
-        report.retained_failures
+        "failed rooms: {failures:?}"
     );
     let rooms: Vec<_> = report
         .episodes
@@ -241,8 +251,7 @@ fn check_live(report: &ProceduralTreeSweepReport, traces: &[Forward], batched: b
         rooms
             .iter()
             .all(|room| room.verdict.is_pass() && room.turns.len() >= 2),
-        "failed rooms: {:?}",
-        report.retained_failures
+        "failed rooms: {failures:?}"
     );
     assert!(rooms
         .iter()
@@ -272,11 +281,26 @@ fn check_live(report: &ProceduralTreeSweepReport, traces: &[Forward], batched: b
             .filter(|s| s.thinking_budget_forced)
             .all(|s| s.token_ids == [248069]));
     }
-    assert!(traces
-        .iter()
-        .any(|r| r.lanes.iter().any(|lane| lane.op == "clone_kv_slot"
-            && lane.source.is_some()
-            && lane.destination.is_some())));
+    let mut forks = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for lane in traces.iter().flat_map(|r| &r.lanes) {
+        if let ("clone_kv_slot", Some(source), Some(destination)) = (
+            lane.op.as_str(),
+            lane.source.as_deref(),
+            lane.destination.as_deref(),
+        ) {
+            if source.contains("nursery_parent.") && source != destination {
+                forks.entry(source).or_default().push(destination);
+            }
+        }
+    }
+    assert_eq!(
+        forks
+            .values()
+            .filter(|children| children.len() == 2)
+            .count(),
+        2,
+        "the two roots must each be cloned into both real children: {forks:?}"
+    );
     Forward::ensure_ok(traces);
     if batched {
         let metrics = report
@@ -291,11 +315,10 @@ fn check_live(report: &ProceduralTreeSweepReport, traces: &[Forward], batched: b
             "raw thinking never executed an actual [B,1] forward"
         );
         assert!(
-            traces.iter().any(|r| r.decode_width() > 1
-                && r.lanes
-                    .iter()
-                    .any(|lane| lane.payload_sample() && lane.grammar)),
-            "no real payload-grammar request executed an actual [B,1] forward"
+            traces
+                .iter()
+                .any(|r| r.decode_width() > 1 && r.constrained_consumes > 1),
+            "no actual [B,1] forward consumed two constrained payload draws"
         );
         assert!(
             traces
@@ -367,6 +390,10 @@ fn eight_live_sql_rooms_match_scalar_shared_auto_and_frontier_on_real_hybrid_cpu
                 &traces,
                 jobs > 1 && mode != WorkerSharing::SharedVram,
             );
+            eprintln!(
+                "[frontier-fixture] {name} {mode:?} ({jobs} jobs) verified {:?}",
+                report.parent_kv
+            );
             if let Some(metrics) = &report.frontier_batch {
                 eprintln!("[frontier-fixture] {name} {mode:?} actual forward widths {:?}, masked payload lanes {}",
                     metrics.actual_by_operation, traces.iter().map(|r| r.masked_rows).max().unwrap_or(0));
@@ -389,5 +416,12 @@ fn eight_live_sql_rooms_match_scalar_shared_auto_and_frontier_on_real_hybrid_cpu
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn eight_live_sql_rooms_capture_matches_real_hybrid_cpu() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let fixture = Fixture::new(temp.path())?;
     capture::check(&fixture, temp.path())
 }

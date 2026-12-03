@@ -9,14 +9,17 @@ SCRIPTS = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(SCRIPTS))
 
 
-def write_checkpoint(checkpoint, manifest, lexicon):
+def write_checkpoint(checkpoint, manifest, lexicon, order_key=None):
     import torch
     from transformers import Qwen3_5ForCausalLM, Qwen3_5TextConfig
     from tests.hf_release.payload_read import configure_payload_read, payload_lexemes, public_tables
     from tests.hf_release.sql_tokenizer import write_sql_tokenizer
 
     tables = public_tables(lexicon)
-    tokenizer, _ = write_sql_tokenizer(checkpoint, extra_lexemes=payload_lexemes(tables))
+    lexical = payload_lexemes(tables)
+    if order_key is not None:
+        lexical.extend([" ORDER BY", " " + order_key])
+    tokenizer, _ = write_sql_tokenizer(checkpoint, extra_lexemes=lexical)
     width, base = 24, 32
     torch.manual_seed(7319)
     config = Qwen3_5TextConfig(
@@ -55,6 +58,14 @@ def write_checkpoint(checkpoint, manifest, lexicon):
         for i, table in enumerate(tables):
             head[token(" " + table), 6] = 4 - 0.1 * i
             head[token(", " + table), 7] = 5 - 0.05 * i
+        if order_key is not None:
+            order, column, limit = map(token, (" ORDER BY", " " + order_key, " LIMIT 1"))
+            embeddings = model.get_input_embeddings().weight
+            head[order, 7] = 8
+            embeddings[order, 19] = 1
+            head[column, 19] = 8
+            embeddings[column, 20] = 1
+            head[limit, 20] = 8
     model.save_pretrained(checkpoint)
 
     def slot(probe, writer, gain):
@@ -86,10 +97,24 @@ def serve():
             widths = []
             captures = []
             masks = []
+            constrained = []
+            requests = request.get("requests", [request])
+            pending = set()
+            for row in requests:
+                if row["op"] != "consume_token":
+                    continue
+                slot = engine._kv_slots.get(row.get("kv_slot", "default"))
+                tid = row["token_id"]
+                if (slot is not None and slot.past_key_values is not None and slot.active_ll_matcher is not None
+                        and slot.active_grammar_span_key is not None and slot.active_grammar_span_key[1] == "PayloadBody"
+                        and slot.last_step_token_ids == [tid]):
+                    pending.add((id(slot.past_key_values), tid))
 
             def capture_forward(engine, rows):
                 result = real_forward(engine, rows)
                 captures.append(sum(bool(row.captures) for row in result))
+                constrained.append(sum(len(row.token_ids) == 1 and (id(row.past_key_values), row.token_ids[0]) in pending
+                                       for row in rows))
                 return result
 
             def sample_logits(engine, draws):
@@ -112,15 +137,13 @@ def serve():
                 hook.remove()
                 frontier.forward_slot_batch = real_forward
                 frontier.sample_logits = real_mask
-            requests = request.get("requests", [request])
             print(json.dumps({
                 "op": request["op"], "widths": widths,
                 "lanes": [dict(op=r["op"], phase=r.get("phase"),
-                               source=r.get("src_kv_slot"), destination=r.get("dst_kv_slot"),
-                               grammar=r.get("grammar_spec") is not None) for r in requests],
+                               source=r.get("src_kv_slot"), destination=r.get("dst_kv_slot")) for r in requests],
                 "status": response["status"], "error": response.get("message"),
-                "measured": response.get("actual_max_batch_size_by_operation"),
                 "capture_rows": max(captures, default=0), "masked_rows": max(masks, default=0),
+                "constrained_consumes": max(constrained, default=0),
             }), file=output)
             return response
 
@@ -160,4 +183,5 @@ if __name__ == "__main__":
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("manifest", type=Path)
     parser.add_argument("lexicon", type=Path)
+    parser.add_argument("--order-key")
     write_checkpoint(**vars(parser.parse_args()))

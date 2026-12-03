@@ -3,27 +3,52 @@ use portia_core::Mode;
 use portia_nursery::procedural_sql::{
     tree::{calibration_observation_pair, ScenarioBranchTree},
     CalibrationExercise, CausalTurn, EpistemicRuleTag as Rule, InteractionChannel, NodeOracleSpec,
-    NodeWorldState, ReferenceTurnStep, ResolutionLocus, ScenarioBranchNode, StepDriverEffect,
-    StepHarvestRole,
+    NodeWorldState, PredicateBoundary, PredicateMutant, ReferenceTurnStep, ResolutionLocus,
+    ScenarioBranchNode, StepDriverEffect, StepHarvestRole,
 };
 use std::collections::BTreeSet;
 
 pub(super) const SEED: u64 = 713;
 pub(super) const CHANNEL: InteractionChannel = InteractionChannel::HumanColleague;
 
-pub(super) fn trees() -> Result<([ScenarioBranchTree; 2], BTreeSet<String>)> {
-    // Use real seeded dispatch databases and the generator's two-root topology.
-    // A small exact relation in each room lets the planted reader earn a usable
-    // parent, so live children cannot silently fall back to synthetic checkpoints.
+pub(super) fn trees() -> Result<([ScenarioBranchTree; 2], BTreeSet<String>, String)> {
+    // The physical worlds are generated dispatch twins. In each one, two children
+    // start from the same completed root; one of the children has a descendant.
     let mut trees = calibration_observation_pair(CHANNEL, SEED, 0, 24.try_into()?)?;
     let mut tables = BTreeSet::new();
+    let mut order_key = None;
     for tree in &mut trees {
         tree.nodes.truncate(4);
+        tree.nodes[3].coord.parent_node_id = Some(0);
+        tree.nodes[3].coord.depth = 1;
         let mut names = tree.world.all_table_names();
         names.sort();
-        let name = names.first().context("dispatch world has no tables")?.clone();
+        let name = names
+            .first()
+            .context("dispatch world has no tables")?
+            .clone();
+        let key = tree
+            .world
+            .operational_schemas()
+            .iter()
+            .find(|schema| schema.table_name == name)
+            .and_then(portia_sql::TableSchema::primary_key_column)
+            .context("fixture event table needs a primary key")?
+            .to_owned();
+        if let Some(previous) = order_key.replace(key.clone()) {
+            assert_eq!(
+                previous, key,
+                "dispatch twins must keep one public sort key"
+            );
+        }
         tables.extend(names.iter().cloned());
-        let read = format!("SELECT * FROM {name} LIMIT 1;");
+        let read = format!("SELECT * FROM {name} ORDER BY {key} LIMIT 1;");
+        // The minimum key differs in this disposable world. A remembered row,
+        // key-1 predicate, or unbounded read cannot meet the exact relation.
+        let mutant = PredicateMutant {
+            kind: PredicateBoundary::OmittedLimit,
+            sql: format!("DELETE FROM {name} WHERE {key} = (SELECT MIN({key}) FROM {name});"),
+        };
         let describe = format!("DESCRIBE {};", names.join(", "));
         let mut disclosed = NodeWorldState::initial(&tree.world);
         disclosed.memory.catalog_discovered = true;
@@ -36,7 +61,7 @@ pub(super) fn trees() -> Result<([ScenarioBranchTree; 2], BTreeSet<String>)> {
                 disclosed.clone()
             };
             let prompt = format!(
-                "Fetch one example record for the shift handoff. {}",
+                "Fetch the event with the lowest recorded event ID for the shift handoff. {}",
                 "Please include its fields in the result. "
                     .repeat(old.node_id() + tree.episode_index)
             );
@@ -54,7 +79,7 @@ pub(super) fn trees() -> Result<([ScenarioBranchTree; 2], BTreeSet<String>)> {
                     evidence_sql: Vec::new(),
                     clarification_question: None,
                     ask_grounding: None,
-                    mutants: Vec::new(),
+                    mutants: vec![mutant.clone()],
                     bound: None,
                     read_obligation: Default::default(),
                 },
@@ -106,8 +131,13 @@ pub(super) fn trees() -> Result<([ScenarioBranchTree; 2], BTreeSet<String>)> {
                 .iter()
                 .map(ScenarioBranchNode::depth)
                 .collect::<Vec<_>>(),
-            [0, 1, 2, 0]
+            [0, 1, 2, 1]
         );
+        assert_eq!(tree.children_of(Some(0)).len(), 2);
     }
-    Ok((trees, tables))
+    Ok((
+        trees,
+        tables,
+        order_key.context("missing fixture sort key")?,
+    ))
 }
