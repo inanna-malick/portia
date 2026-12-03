@@ -95,7 +95,8 @@ _PY_TESTS = _SCRIPTS + ["//:worker_test_scripts"]
 # The fitter also locates scripts by physically walking up from the *compiler*
 # library's manifest directory when called from a CLI or lab executable.
 _FITTER_MANIFEST = "//crates/compiler/portia-compiler:cargo_manifest"
-_LAB_DATA = _PY_TESTS + ["//:example_databases", "//:nursery_banks", _LAB + ":local_fixture_files", _TOKENIZER, _FITTER_MANIFEST]
+_LAB_FIXTURES = ["//:example_databases", "//:nursery_banks", _LAB + ":local_fixture_files", _TOKENIZER, _FITTER_MANIFEST]
+_LAB_DATA = _PY_TESTS + _LAB_FIXTURES
 _CLI_TESTS = _PY_TESTS + [":local_fixture_files", _FITTER_MANIFEST]
 _CARTRIDGES = ["//:shipped_cartridges"]
 
@@ -140,7 +141,7 @@ _RUNTIME = {
     },
     "portia-garak": {"unit": ["//:garak_cartridge"], "wsm_garak_direct_rmsnorm_suite": ["//:garak_cartridge"]},
     "portia-lab": {
-        "unit": _LAB_DATA,
+        "unit": _LAB_FIXTURES + ["//:lab_worker_scripts", "//:lab_schema_templates", "//:worker_test_scripts", "//:shipped_08b_base_cartridge"],
         "alternative_valid_agent_suite": _LAB_DATA,
         "playtest_result_cursor": _LAB_DATA,
     },
@@ -182,7 +183,7 @@ def runtime_inputs(package, target_name, kind):
         deps = _SCRIPTS
     env = {}
     runner = None
-    python = "//:worker_scripts" in deps or (package == "safetensors-surgeon" and suite == "hf_qwen35")
+    python = "//:worker_scripts" in deps or "//:lab_worker_scripts" in deps or (package == "safetensors-surgeon" and suite == "hf_qwen35")
     guest = package == "portia-sandbox" and kind in ["unit", "test"]
     if python or guest or suite in _PROCESS_SUITES.get(package, []):
         env["RUST_TEST_THREADS"] = "2"
@@ -195,6 +196,8 @@ def runtime_inputs(package, target_name, kind):
     if package == "portia-lab" and suite == "unit":
         # The independent portfolio and grammar cases each verify complete SQL banks.
         env["RUST_TEST_THREADS"] = "6"
+        env["PORTIA_LAB_SCHEMA_TEMPLATES"] = "$(location //:lab_schema_templates)"
+        runner = "//build/fixtures:lab_unit_test"
     if package == "portia-cli" and suite == "unit":
         runner = "//build/fixtures:cli_unit_test"
         env["PORTIA_TEST_SQLITE_TEMPLATES"] = "$(location //:cli_sqlite_templates)"

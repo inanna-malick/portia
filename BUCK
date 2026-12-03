@@ -13,12 +13,24 @@ export_file(name = "deepswe_split", src = "scripts/inkling_lab/assets/deepswe_11
 export_file(name = "standard_nursery_bank", src = "artifacts/nursery_bank/eval_standard_216n.json", mode = "reference", visibility = ["PUBLIC"])
 export_file(name = "portable_packager", src = "scripts/package_portable_linux_bins.sh", mode = "reference", visibility = ["PUBLIC"])
 
+_WORKER_SCRIPTS = ["pyproject.toml", "uv.lock"] + glob(
+    ["scripts/**/*.py", "scripts/**/*.json", "scripts/**/*.lark"],
+    exclude = ["scripts/tests/**"],
+)
+_LAB_SCHEMA_TEMPLATES = [
+    "scripts/portia_schemas/_json.py",
+    "scripts/portia_schemas/capture_and_plan.py",
+]
+source_refs(name = "worker_scripts", srcs = _WORKER_SCRIPTS, visibility = ["PUBLIC"])
 source_refs(
-    name = "worker_scripts",
-    srcs = ["pyproject.toml", "uv.lock"] + glob(
-        ["scripts/**/*.py", "scripts/**/*.json", "scripts/**/*.lark"],
-        exclude = ["scripts/tests/**"],
-    ),
+    name = "lab_worker_scripts",
+    srcs = [path for path in _WORKER_SCRIPTS if path not in _LAB_SCHEMA_TEMPLATES],
+    visibility = ["PUBLIC"],
+)
+filegroup(
+    name = "lab_schema_templates",
+    srcs = _LAB_SCHEMA_TEMPLATES,
+    copy = True,
     visibility = ["PUBLIC"],
 )
 
@@ -36,6 +48,7 @@ filegroup(
     visibility = ["PUBLIC"],
 )
 source_refs(name = "shipped_cartridges", srcs = glob(["artifacts/portia_v3_unified_cartridge_*_base.json"]), visibility = ["PUBLIC"])
+source_refs(name = "shipped_08b_base_cartridge", srcs = ["artifacts/portia_v3_unified_cartridge_08b_base.json"], visibility = ["PUBLIC"])
 source_refs(name = "garak_cartridge", srcs = ["artifacts/garak_08b_static_cartridge.json"], visibility = ["PUBLIC"])
 source_refs(name = "nursery_banks", srcs = glob(["artifacts/nursery_bank/*.json"]), visibility = ["PUBLIC"])
 source_refs(name = "three_act_archive", srcs = glob(["docs/eval_data/three_act_220n/**"]), visibility = ["PUBLIC"])
