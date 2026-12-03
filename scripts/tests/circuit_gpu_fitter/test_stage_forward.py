@@ -32,6 +32,80 @@ def receiver(name, layer, hook, indices):
     return {"tensor": name, "layer": layer, "hook": hook, "history_indices": indices}
 
 
+class PhysicalProjectionTests(unittest.TestCase):
+    def test_switched_bf16_dot_matches_physical_mount_without_splitting_decoder_batch(self):
+        from transformers.models.qwen3.modeling_qwen3 import Qwen3MLP
+        from mech_interp.circuit_gpu_fitter.stage_forward.batch import capture_receivers_batched
+        from mech_interp.circuit_gpu_fitter.stage_forward.mount import StageBankSwitch
+
+        class Decoder(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                block = torch.nn.Module()
+                block.mlp = Qwen3MLP(Qwen3Config(hidden_size=2, intermediate_size=3))
+                self.layers = torch.nn.ModuleList([block])
+                self.shapes = []
+
+            def forward(self, input_ids, **_kwargs):
+                self.shapes.append(tuple(input_ids.shape))
+                ones = torch.ones_like(input_ids)
+                hidden = torch.stack((ones, torch.zeros_like(ones)), dim=-1).bfloat16()
+                return SimpleNamespace(last_hidden_state=self.layers[0].mlp(hidden))
+
+        model = torch.nn.Module()
+        decoder = model.base_model = Decoder().bfloat16().eval()
+        model.lm_head = torch.nn.Linear(2, 2, bias=False, dtype=torch.bfloat16).eval()
+        mlp = decoder.layers[0].mlp
+        with torch.inference_mode():
+            model.lm_head.weight.copy_(torch.eye(2))
+            # silu(8) rounds to 8 and the up value 1/8 makes the active slots exactly 1.
+            mlp.gate_proj.weight.zero_()
+            mlp.gate_proj.weight[:2, 0] = 8
+            mlp.up_proj.weight.zero_()
+            mlp.up_proj.weight[:2, 0] = 1 / 8
+            mlp.down_proj.weight.zero_()
+            mlp.down_proj.weight[0, :2] = torch.tensor([256, 1])
+
+            base, edit = "Base", "ThinkingStance"
+
+            def activate(bank):
+                mlp.gate_proj.weight[2, 0] = 8 if bank == edit else 0
+                mlp.up_proj.weight[2, 0] = 1 / 8 if bank == edit else 0
+                mlp.down_proj.weight[0, 2] = -256 if bank == edit else 0
+                return bank
+
+            switch = StageBankSwitch(activate, lambda bank: bank, {0: (2,)})
+            first = [(base, [3, 4]), (edit, [5])]
+            for timelines, expected in (
+                ([first, [(base, [6]), (edit, [7])], first], [1, 1, 1]),
+                ([first, [(edit, [6]), (base, [7])], first], [1, 256, 1]),
+            ):
+                with self.subTest(expected=expected):
+                    histories = [history(str(i), spans) for i, spans in enumerate(timelines)]
+                    reference = []
+                    for spans in timelines:
+                        for bank, ids in spans:
+                            activate(bank)
+                            out = decoder(torch.tensor([ids])).last_hidden_state
+                        reference.append(out[0, -1, 0].item())
+                    self.assertEqual(reference, expected)
+                    decoder.shapes.clear()
+                    observed, rows = [None] * len(histories), {}
+                    indices = list(range(len(histories)))
+                    contrast = {"tensor": "margin", "promote": [0], "suppress": [1]}
+                    self.assertTrue(capture_receivers_batched(
+                        model, decoder.layers, None, switch, indices, histories,
+                        {i: () for i in indices}, {i: (contrast,) for i in indices},
+                        None, 8, observed, rows,
+                    ))
+                    self.assertEqual([rows[i, "margin"].item() for i in indices], reference)
+                    self.assertEqual(decoder.shapes, [(2, 3)])  # one duplicate timeline, two physical rows
+                    self.assertEqual(
+                        [[(s["bank"], s["token_ids"]) for s in h["spans"]] for h in observed], timelines,
+                    )
+                    self.assertEqual(mlp.down_proj.weight[0].tolist(), [256, 1, 0])
+
+
 class PairedPlacementTests(unittest.TestCase):
     def test_paired_reader_uses_its_native_hook_and_cannot_average_away_a_guard_reversal(self):
         from mech_interp.circuit_gpu_fitter.stage_forward.placement import _readability
@@ -656,6 +730,7 @@ class StageForwardTests(unittest.TestCase):
 
     def test_batched_qwen35_multi_bank_capture_and_placement_match_b1(self):
         from mech_interp.circuit_gpu_fitter.stage_forward.placement import measure_probe
+        from mech_interp.circuit_gpu_fitter.stage_forward.mount import StageBankSwitch
         from mech_interp.model_hooks import CartridgeBankMounter
         from portia_schemas._json import Field
 
@@ -757,10 +832,11 @@ class StageForwardTests(unittest.TestCase):
                               "history_indices": [total_n - 1, 0, 3, 7, 0]}]
 
                 with CartridgeBankMounter(model, cart) as mounter:
-                    def activate(bank: str) -> str:
+                    def mount(bank: str) -> str:
                         mounter.mount(bank)
                         return bank
 
+                    activate = StageBankSwitch.projected(mount, lambda bank: bank, cart)
                     with mock.patch.dict(os.environ, {"PORTIA_STAGE_BATCH_SIZE": "1"}):
                         obs_b1, mat_b1 = capture_receivers(model, activate, fields, dup_histories,
                                                            logit_contrasts=contrasts)

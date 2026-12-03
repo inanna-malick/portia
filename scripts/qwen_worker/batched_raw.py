@@ -220,7 +220,6 @@ def _batched_mux_scope(
     engine: Any,
     bank_names: Sequence[str],
     flags_box: list[torch.Tensor],
-    *, physical: bool = False,
 ) -> Iterator[None]:
     """Mount `Base` and gate candidate SwiGLU bank MLP deltas per `(batch_lane, seq_pos, bank)` via `[B, T, num_banks]` bool flags."""
     if bool(getattr(engine, "_in_mux_scope", False)):
@@ -246,14 +245,9 @@ def _batched_mux_scope(
                 l_idx = int(l_str)
                 if not 0 <= l_idx < len(layers):
                     raise ValueError(f"register_mux bank {b_name!r} layer {l_idx} out of bounds")
-                if physical:
-                    from worker_common.banks import stage_qwen_mlp_slot_entries
-                    projs = stage_qwen_mlp_slot_entries(layers[l_idx].mlp, entries, torch_mod=engine.torch, cache_in_dict=True)
-                    per_layer_banks.setdefault(l_idx, []).append((b_idx, projs))
-                else:
-                    projs = engine._stage_candidate_bank_projections(layers[l_idx].mlp, entries)
-                    if projs is not None:
-                        per_layer_banks.setdefault(l_idx, []).append((b_idx, projs[0], projs[1], projs[2]))
+                projs = engine._stage_candidate_bank_projections(layers[l_idx].mlp, entries)
+                if projs is not None:
+                    per_layer_banks.setdefault(l_idx, []).append((b_idx, projs[0], projs[1], projs[2]))
 
         def _make_batched_mlp_hook(
             bank_specs: list[tuple[int, torch.Tensor, torch.Tensor, torch.Tensor]],
@@ -289,76 +283,18 @@ def _batched_mux_scope(
 
             return _hook
 
-        def physical_forward(mlp: Any, bank_specs: list[Any]) -> Any:
-            def forward(hidden: torch.Tensor) -> torch.Tensor:
-                flags = flags_box[0].to(device=hidden.device, dtype=torch.bool)
-                if hidden.ndim != 3 or tuple(flags.shape) != (*hidden.shape[:2], num_banks):
-                    raise ValueError(f"Batched mux flags shape {tuple(flags.shape)} incompatible with {tuple(hidden.shape)}")
-                if bool((flags.sum(dim=-1) > 1).any()):
-                    raise ValueError("physical bank routing requires at most one bank per position")
-                flat = hidden.reshape(-1, hidden.shape[-1])
-                gate, up = mlp.gate_proj(flat), mlp.up_proj(flat)
-                output = torch.empty_like(flat)
-                assigned = torch.zeros(flat.shape[0], device=flat.device, dtype=torch.bool)
-                for bank_index, slots in bank_specs:
-                    positions = flags[..., bank_index].reshape(-1).nonzero().flatten()
-                    if positions.numel() == 0:
-                        continue
-                    assigned[positions] = True
-                    active = flat.index_select(0, positions)
-                    active_gate, active_up = gate.index_select(0, positions), up.index_select(0, positions)
-                    for lo, hi, w_gate, w_up, _ in slots:
-                        active_gate[:, lo:hi] = F.linear(active, w_gate)
-                        active_up[:, lo:hi] = F.linear(active, w_up)
-                    down = mlp.down_proj.weight
-                    # Preserve the complete physical dot product and its single BF16
-                    # rounding, while saving only the modified reserved columns.
-                    saved = [(lo, hi, down[:, lo:hi].clone()) for lo, hi, _, _, _ in slots]
-                    try:
-                        with torch.no_grad():
-                            for lo, hi, _, _, w_down in slots:
-                                down[:, lo:hi].copy_(w_down)
-                            act = mlp.act_fn(active_gate) * active_up
-                            output.index_copy_(0, positions, F.linear(act, down, mlp.down_proj.bias))
-                    finally:
-                        try:
-                            with torch.no_grad():
-                                for lo, hi, original in saved:
-                                    down[:, lo:hi].copy_(original)
-                        except BaseException as exc:
-                            engine._worker_poisoned = True
-                            engine._worker_poison_reason = f"physical mux restoration failed: {exc}"
-                            raise RuntimeError(f"worker_poisoned: {engine._worker_poison_reason}") from exc
-                base = (~assigned).nonzero().flatten()
-                if base.numel():
-                    act = mlp.act_fn(gate.index_select(0, base)) * up.index_select(0, base)
-                    output.index_copy_(0, base, mlp.down_proj(act))
-                return output.view_as(hidden)
-            return forward
-
         for l_idx in sorted(per_layer_banks):
             mlp_mod = layers[l_idx].mlp
-            if physical:
-                had_forward = "forward" in mlp_mod.__dict__
-                original = mlp_mod.__dict__.get("forward")
-                def restore(m=mlp_mod, had=had_forward, old=original):
-                    if had:
-                        m.forward = old
-                    else:
-                        delattr(m, "forward")
-                handles.append(restore)
-                mlp_mod.forward = physical_forward(mlp_mod, per_layer_banks[l_idx])
-            else:
-                if not hasattr(mlp_mod, "register_forward_hook"):
-                    raise RuntimeError(f"Layer {l_idx} mlp does not support register_forward_hook for register_mux")
-                handles.append(mlp_mod.register_forward_hook(_make_batched_mlp_hook(per_layer_banks[l_idx])))
+            if not hasattr(mlp_mod, "register_forward_hook"):
+                raise RuntimeError(f"Layer {l_idx} mlp does not support register_forward_hook for register_mux")
+            handles.append(mlp_mod.register_forward_hook(_make_batched_mlp_hook(per_layer_banks[l_idx])))
         yield
     finally:
         engine._in_mux_scope = False
         restoration_error = None
         for h in reversed(handles):
             try:
-                h() if physical else h.remove()
+                h.remove()
             except BaseException as exc:
                 restoration_error = restoration_error or exc
         if restoration_error is not None:
