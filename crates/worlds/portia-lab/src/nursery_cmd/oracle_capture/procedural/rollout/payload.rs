@@ -140,6 +140,7 @@ impl PayloadRows {
         correction: &RolloutCorrection,
         report: &ReportTurn<'_>,
         required_byte: Option<usize>,
+        activations: &mut super::ActivationBatch,
     ) -> Result<()> {
         let bank = duty.bank();
         let body = &spans[section.clone()];
@@ -263,19 +264,14 @@ impl PayloadRows {
             let layers = std::iter::once(h.target_layer)
                 .chain(h.aux_layer)
                 .collect::<Vec<_>>();
-            let measured = replay::measure(
-                h.worker
-                    .as_deref_mut()
-                    .context("missing payload replay worker")?,
-                prefix,
-                &layers,
-            )?;
-            let row = h.push_captured_state(
-                &measured,
-                WireBankKey(bank),
+            let measurement = activations.measure(prefix, &layers);
+            let row = activations.append(
+                measurement,
+                h.active_trajectory_id,
+                bank,
                 fork.pair.preferred.get(),
                 duty.leaf_name(),
-            )?;
+            );
             self.by_row.insert(row, (duty, tape, [witness].into()));
             self.forks.insert(key, row);
         }

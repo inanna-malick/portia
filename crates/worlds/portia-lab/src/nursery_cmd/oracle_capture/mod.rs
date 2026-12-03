@@ -281,6 +281,8 @@ pub fn run_oracle_capture_harvest(
         config.luna_concurrency,
         config.blind_schema,
     )?;
+    anyhow::ensure!(config.worker_sharing != crate::WorkerSharing::FrontierBatch,
+        "frontier oracle capture requires a worker factory");
     let setup = prepare_harvest_geometry([&mut *worker], config)?;
     run_oracle_capture_harvest_with_units(
         worker,
@@ -302,7 +304,7 @@ pub(super) fn run_oracle_capture_harvest_with_units(
     branch_nodes_harvested: usize,
     output_path: &Path,
 ) -> Result<OracleCaptureHarvestReceipt> {
-    let checkpoints = checkpoint::Checkpoints::open(output_path, setup, config, units, [(0, &mut *worker)])?;
+    let checkpoints = checkpoint::Checkpoints::open(output_path, setup, config, units, &parallel::frontier::ReferenceAcquisition::Scalar, [(0, &mut *worker)])?;
     let mut shards = Vec::with_capacity(units.len());
     for (index, unit) in units.iter().enumerate() {
         shards.push(checkpoints.run(index, 0, unit, || execute_work_unit_into_shard(
@@ -318,7 +320,7 @@ pub(super) fn run_oracle_capture_harvest_with_units(
     )
     .with_wire_style(setup.wire_style)
     .with_max_thinking_tokens(config.max_thinking_tokens);
-    merge_shards_in_canonical_order(&mut harvester, shards);
+    merge_shards_in_canonical_order(&mut harvester, shards, false)?;
     let result = finalize_oracle_capture_harvest(
         harvester,
         setup,
@@ -327,6 +329,7 @@ pub(super) fn run_oracle_capture_harvest_with_units(
         train_episodes_harvested,
         branch_nodes_harvested,
         &checkpoints,
+        None,
     )?;
     checkpoints.finish()?;
     Ok(result)
@@ -391,6 +394,7 @@ fn capture_scope(
     scope
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finalize_oracle_capture_harvest(
     mut harvester: OnPolicyOracleHarvester<'_>,
     setup: &HarvestGeometrySetup,
@@ -399,9 +403,11 @@ fn finalize_oracle_capture_harvest(
     train_episodes_harvested: usize,
     branch_nodes_harvested: usize,
     checkpoints: &checkpoint::Checkpoints,
+    frontier: Option<&portia_runtime::FrontierStdioWorker>,
 ) -> Result<OracleCaptureHarvestReceipt> {
     let output_path = &checkpoints.output;
-    let rollout_rows = procedural::rollout::collect(&mut harvester, setup, units, &checkpoints.rollout_reports, &config.cartridge)?;
+    let reference_frontier_batch = frontier.map(crate::FrontierBatchReceipt::from);
+    let rollout_rows = procedural::rollout::collect(&mut harvester, setup, units, &checkpoints.rollout_reports, &config.cartridge, frontier)?;
     let total_rows = harvester.pre_rows.len();
     anyhow::ensure!(
         harvester.row_token_ids.len() == total_rows,
@@ -608,6 +614,9 @@ fn finalize_oracle_capture_harvest(
     Ok(OracleCaptureHarvestReceipt {
         reference_trees_acquired,
         reference_trees_reused,
+        reference_companion_trees_replayed: checkpoints.companion_trees_replayed(),
+        reference_frontier_batch,
+        frontier_batch: frontier.map(crate::FrontierBatchReceipt::from),
         trajectory_counts: harvester.trajectory_counts,
         diagnostic,
         rule_support: support,

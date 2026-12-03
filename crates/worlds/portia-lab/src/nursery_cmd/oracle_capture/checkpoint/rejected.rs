@@ -49,7 +49,7 @@ struct RejectedThinkingRecord<'a> {
 }
 
 impl Checkpoints {
-    pub(super) fn record_rejected_thinking(
+    pub(in crate::nursery_cmd::oracle_capture) fn record_rejected_thinking(
         &self,
         index: usize,
         worker_slot: usize,

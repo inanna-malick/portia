@@ -29,11 +29,12 @@ pub use mount_state::{
     validate_cartridge_request, MountedCartridgeState, RuntimeProvenance,
 };
 pub use pipes::{
-    SharedStdioWorkerHandle, DEFAULT_INKLING_CONTROL_RPC_TIMEOUT_SECS,
+    FrontierStdioWorker, SharedStdioWorkerHandle, DEFAULT_INKLING_CONTROL_RPC_TIMEOUT_SECS,
     DEFAULT_INKLING_SPAN_RPC_TIMEOUT_SECS, DEFAULT_WORKER_RPC_TIMEOUT_SECS, MAX_WORKER_LINE_BYTES,
 };
 pub use protocol::{
     CaptureRequest, CaptureValues, CapturedLayerState, ClonedKvSlotOutcome, ConsumeTokenOutcome,
+    FrontierBatchWidths, FrontierSlotReply, FrontierSlotRequest,
     GeneratedDeflatedSiblingsOutcome, GeneratedQwenDeflatedSiblingsOutcome,
     GeneratedRawTokensBatchOutcome, GeneratedRawTokensOutcome, GeneratedSpanOutcome,
     InactiveSlotsPagedOutcome, InspectedBf16ForwardOutcome, PrefillOutcome,
@@ -94,6 +95,7 @@ pub struct StdioQwenWorkerClient {
     broken_pipe: bool,
     worker_poisoned: bool,
     last_explicit_executable_ready: Option<bool>,
+    frontier_max_batch_size: Option<usize>,
     executable_ready: bool,
     pub provenance: RuntimeProvenance,
 }
@@ -235,6 +237,7 @@ impl StdioQwenWorkerClient {
             broken_pipe: false,
             worker_poisoned: false,
             last_explicit_executable_ready: None,
+            frontier_max_batch_size: None,
             executable_ready: false,
             provenance,
         })
@@ -366,6 +369,16 @@ impl StdioQwenWorkerClient {
 
     pub(crate) const fn last_explicit_executable_ready(&self) -> Option<bool> {
         self.last_explicit_executable_ready
+    }
+
+    /// Frontier batching is available only after a capable worker's measured handshake.
+    #[must_use]
+    pub fn frontier_max_batch_size(&self) -> Option<usize> {
+        self.provenance
+            .measured_hello
+            .as_ref()
+            .filter(|hello| hello.capabilities.contains("frontier_slot_batch"))
+            .map(|_| self.frontier_max_batch_size.unwrap_or(8))
     }
 
     pub(crate) fn mark_unhealthy_poisoned(&mut self) {

@@ -13,7 +13,7 @@ const FAMILY: &str = "Qwen/Qwen3.5-0.8B";
 
 #[test]
 fn worker_sharing_allocates_the_requested_processes_and_private_kv_slots() -> Result<()> {
-    use crate::WorkerSharing::{ProcessPerJob, SharedVram};
+    use crate::WorkerSharing::{Auto, FrontierBatch, ProcessPerJob, SharedVram};
     let dir = tempfile::tempdir()?;
     let metadata = dir.path().join("metadata.json");
     let reply = metadata.to_string_lossy().replace('\'', "'\\''");
@@ -23,10 +23,18 @@ fn worker_sharing_allocates_the_requested_processes_and_private_kv_slots() -> Re
             *) echo '{{"status":"unknown_op","op":"drop_kv_slot"}}' ;;
         esac
     done"#);
-    for (sharing, isolated_slots, processes) in [
-        (SharedVram, true, 1), (ProcessPerJob, true, LANES), (SharedVram, false, LANES),
+    for (sharing, isolated_slots, frontier_slots, processes, expected_cap) in [
+        (SharedVram, true, true, 1, None),
+        (ProcessPerJob, true, true, LANES, None),
+        (SharedVram, false, false, LANES, None),
+        (Auto, true, false, 1, None),
+        (Auto, false, false, LANES, None),
+        (Auto, true, true, 1, Some(2)),
+        (FrontierBatch, true, true, 1, Some(2)),
     ] {
-        let capabilities = if isolated_slots { vec!["isolated_kv_slots"] } else { vec![] };
+        let mut capabilities = Vec::new();
+        if isolated_slots { capabilities.push("isolated_kv_slots"); }
+        if frontier_slots { capabilities.push("frontier_slot_batch"); }
         let response = serde_json::json!({
             "status": "runtime_metadata", "executable_ready": true, "available_banks": [],
             "provenance": {"measured_hello": {
@@ -41,13 +49,14 @@ fn worker_sharing_allocates_the_requested_processes_and_private_kv_slots() -> Re
         });
         std::fs::write(&metadata, format!("{response}\n"))?;
         let command = command.clone();
-        let slots = crate::worker_pool::run_on_lab_runtime(crate::nursery_cmd::prewarm_qwen_slots(
-            LANES, sharing, None, move |_, _| {
+        let (slots, frontier) = crate::worker_pool::run_on_lab_runtime(crate::nursery_cmd::prewarm_qwen_slots(
+            LANES, sharing, Some(2), None, move |_, _| {
                 let mut worker = StdioQwenWorkerClient::spawn_shell(&command)?;
                 worker.handshake_runtime_metadata(FAMILY)?;
                 Ok(worker)
             },
         ))?;
+        assert_eq!(frontier.as_ref().map(portia_runtime::FrontierStdioWorker::effective_max_batch_size), expected_cap);
         assert_eq!(slots.len(), LANES);
         let mut pids = BTreeSet::new();
         let mut identities = BTreeSet::new();
@@ -135,8 +144,8 @@ fn four_interleaved_jobs_reproduce_serial_steered_logits_and_cached_states() -> 
     );
     let run = |jobs| -> Result<Vec<Vec<PrefillOutcome>>> {
         let command = command.clone();
-        let mut slots = crate::worker_pool::run_on_lab_runtime(
-            crate::nursery_cmd::prewarm_qwen_slots(jobs, crate::WorkerSharing::SharedVram, None, move |_, _| {
+        let (mut slots, _) = crate::worker_pool::run_on_lab_runtime(
+            crate::nursery_cmd::prewarm_qwen_slots(jobs, crate::WorkerSharing::SharedVram, None, None, move |_, _| {
                 let mut worker = StdioQwenWorkerClient::spawn_shell(&command)?;
                 worker.handshake_runtime_metadata(FAMILY)?;
                 Ok(worker)

@@ -463,11 +463,17 @@ pub(super) fn run(
     let (device,geometry) = cache::measure_geometry(&backend, args.fit_device, &layout, &installed)?;
     let imported = ImportedObservations::from_archive(&sources,&geometry)?;
     let session = Session { input, category, args, installed: &installed, substrate, selection, geometry, imported };
+    let layout = layout.with_rapid_selection(mode, &session.selection)?;
     let mut worker = StageWorker::new(&backend, &installed, &device)?;
     let (layout, acquired) = if let Some(pending) = layout.pending_placement(mode, &session.selection)? {
         let refits_precursors = !args.resolved_knobs.is_empty()
             && pending.candidates().probes.iter().any(|probe| !probe.predecessor_groups.is_empty());
-        if let Some(measured) = pending.supplied_measurements()?.filter(|_| !refits_precursors) {
+        let has_readers = pending.candidates().probes.iter().any(|probe| {
+            probe.role == portia_compiler::wire::placement::OrganRole::Readability
+        });
+        if let Some(measured) = pending.supplied_measurements()?.filter(|m| {
+            !refits_precursors && (!has_readers || m.guarded_readability)
+        }) {
             (pending.resolve(Some(&measured))?, false)
         } else {
             let measured = placement::acquire(&session, &mut worker, &layout, &pending, mode, &work)?;
@@ -512,8 +518,6 @@ fn reproduce(
 ) -> Result<()> {
     let legacy = frozen.uses_original_sql_recipe();
     let original_schedule = category.is_none() && frozen.uses_original_sql_schedule();
-    let FrozenStageFit { archive, knobs: original_knobs, placement: measurements, numerical: frozen_numerical, .. } = frozen;
-    let measured_online = measurements.is_some();
     let installed = args.installed_checkpoint.as_deref().context("missing installed stage checkpoint")?;
     let original_sql = if legacy && category.is_none() { portia_sql::recipes::recorded_stance_for_replay(input)? } else { None };
     let layout = match &original_sql {
@@ -521,6 +525,10 @@ fn reproduce(
         None => layout,
     };
     let layout = if original_schedule { layout.original_sql_schedule()? } else { layout };
+    let layout = if mode == CompilationMode::WindTunnelRapid { layout.with_frozen_rapid_semantics(&frozen) } else { layout };
+    let FrozenStageFit { archive, knobs: original_knobs, placement: measurements, numerical: frozen_numerical, .. } = frozen;
+    let measured_online = measurements.is_some();
+    let layout = layout.with_rapid_selection(mode, &archive.selection)?;
     let full = if legacy && measurements.is_none() && frozen_numerical.is_none() {
         // Early v1 packages had no scoped placement or final numerical transaction. A
         // signed sparse source may fail full-profile verification and must take its own path.
@@ -533,7 +541,7 @@ fn reproduce(
         full
     } else if let Some(pending) = layout.pending_placement(mode, &archive.selection)? {
         if let Some(measured) = &measurements {
-            placement_probe::Registration::verify_frozen(&layout, pending.candidates(), &measured.source)?;
+            placement_probe::Registration::verify_frozen(&layout, pending.candidates(), &measured.source, measured.guarded_readability)?;
         }
         let measured = match measurements {
             Some(measured) => Some(measured),

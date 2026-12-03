@@ -2,7 +2,7 @@
 //! Evaluator, Counterfactual Calibration Harvester, & `RustAstHylo` Coordinate Harness.
 
 pub use crate::synth_user::DEFAULT_CODEX_LUNA_MODEL;
-use anyhow::{bail, Result};
+use anyhow::{bail, ensure, Result};
 use portia_core::domain::BiasedScaleBand;
 
 use portia_nursery::procedural_sql::{parse_scale_band_flexible, NurseryAct, XHardFlavor};
@@ -252,40 +252,74 @@ pub use portia_wsm::category;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum WorkerSharing {
-    /// Share a model process when the worker supports isolated KV slots.
+    /// Use frontier batching for multiple jobs when the worker advertises support.
     #[default]
+    Auto,
+    /// Share a model process and serialize operations on isolated KV slots.
     SharedVram,
+    /// Require a worker with named-slot frontier batching.
+    FrontierBatch,
     /// Load a separate model process for each active job.
     ProcessPerJob,
 }
 
-/// Shared VRAM uses isolated KV slots when the worker advertises them. Independent
-/// processes use their original default slot, including the fallback for legacy workers.
+/// Physical widths reported by the frontier worker, not requested or queued lanes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrontierBatchReceipt {
+    pub effective_max_batch_size: usize,
+    pub actual_max_batch_size: usize,
+    pub actual_by_operation: portia_runtime::FrontierBatchWidths,
+}
+
+impl From<&portia_runtime::FrontierStdioWorker> for FrontierBatchReceipt {
+    fn from(worker: &portia_runtime::FrontierStdioWorker) -> Self {
+        let actual_by_operation = worker.actual_max_batch_size_by_operation();
+        Self {
+            effective_max_batch_size: worker.effective_max_batch_size(),
+            actual_max_batch_size: actual_by_operation.prefill.max(actual_by_operation.raw).max(actual_by_operation.constrained),
+            actual_by_operation,
+        }
+    }
+}
+
+type QwenSlots = Vec<(usize, portia_runtime::SharedStdioWorkerHandle)>;
+
+/// Share a capable worker; workers without isolated slots use independent processes.
 async fn prewarm_qwen_slots<F>(
     jobs: usize,
-    sharing: crate::WorkerSharing,
+    sharing: WorkerSharing,
+    max_batch_size: Option<usize>,
     trace: Option<std::path::PathBuf>,
     spawn: F,
-) -> Result<Vec<(usize, portia_runtime::SharedStdioWorkerHandle)>>
+) -> Result<(QwenSlots, Option<portia_runtime::FrontierStdioWorker>)>
 where
     F: Fn(usize, usize) -> Result<portia_runtime::StdioQwenWorkerClient> + Send + Sync + 'static,
 {
     use crate::worker_pool::{prewarm_workers, worker_slot_trace_jsonl};
-    use portia_runtime::SharedStdioWorkerHandle;
+    use portia_runtime::{FrontierStdioWorker, SharedStdioWorkerHandle};
     use std::sync::{Arc, Mutex};
 
+    ensure!(max_batch_size != Some(0), "frontier batch size must be positive");
     if jobs == 0 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
     let spawn = Arc::new(spawn);
     let mut slots = Vec::with_capacity(jobs);
-    if sharing == crate::WorkerSharing::SharedVram {
+    let mut frontier = None;
+    if sharing != WorkerSharing::ProcessPerJob {
         let first_spawn = Arc::clone(&spawn);
         let first = tokio::task::spawn_blocking(move || first_spawn(0, jobs)).await??;
         let shared = first.measured_hello().is_some_and(|hello|
             hello.capabilities.contains("isolated_kv_slots"));
         let first = Arc::new(Mutex::new(first));
-        if shared {
+        if shared && (sharing == WorkerSharing::FrontierBatch || (sharing == WorkerSharing::Auto && jobs >= 2)) {
+            frontier = FrontierStdioWorker::new(Arc::clone(&first), jobs, max_batch_size)?;
+        }
+        ensure!(sharing != WorkerSharing::FrontierBatch || frontier.is_some(),
+            "--worker-sharing frontier-batch requires a worker advertising frontier_slot_batch and isolated_kv_slots");
+        if let Some(batch) = &frontier {
+            slots.extend((0..jobs).map(|job| (job, batch.qwen_job(job))));
+        } else if shared {
             slots.extend((0..jobs).map(|job| (job, SharedStdioWorkerHandle::qwen_job(Arc::clone(&first), job))));
         } else {
             slots.push((0, SharedStdioWorkerHandle::new(first, "default")));
@@ -304,7 +338,7 @@ where
             }))?;
         }
     }
-    Ok(slots)
+    Ok((slots, frontier))
 }
 
 mod oracle_capture;

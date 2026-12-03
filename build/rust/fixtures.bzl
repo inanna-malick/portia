@@ -140,7 +140,7 @@ _PYTHON_RUNTIME = {
         "gym_partition_trace_and_bisect_proptest": _INKLING + ["//:inkling_checkpoint_fixture"],
     },
     "portia-lab": {
-        "unit": [dep for dep in _STOCK_STAGE if dep != "//:capture_schemas"] + _INKLING_MODULES + _LAB_FIXTURES + ["//:lab_schema_templates", "//:shipped_08b_base_cartridge"],
+        "unit": [dep for dep in _STOCK_STAGE if dep != "//:capture_schemas"] + _INKLING_MODULES + _LAB_FIXTURES + ["//:frontier_sql_fixture", "//:lab_schema_templates", "//:shipped_08b_base_cartridge"],
         "alternative_valid_agent_suite": _WORKER_COMMON + _LAB_FIXTURES + ["//:sql_tokenizer_fixture"],
         "playtest_result_cursor": ["//:example_databases", "//:nursery_banks"],
     },

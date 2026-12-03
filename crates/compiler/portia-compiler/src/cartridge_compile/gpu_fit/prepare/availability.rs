@@ -31,9 +31,28 @@ impl FitEvidence {
         mode: CompilationMode,
         selection: &FitSelection,
     ) -> Result<BTreeMap<usize, FitOmission>> {
+        self.uninhabited_groups_with_semantics(program, circuit, allocation, mode, selection, RapidSemantics::ScopedLeaf)
+    }
+
+    pub(crate) fn uninhabited_groups_with_semantics(
+        &self,
+        program: &FitProgram,
+        circuit: &Circuit,
+        allocation: &RegisterAllocationPlan,
+        mode: CompilationMode,
+        selection: &FitSelection,
+        rapid_semantics: RapidSemantics,
+    ) -> Result<BTreeMap<usize, FitOmission>> {
         let required_inventory=program.required_inventory(allocation);
         let sensors = super::super::operations::semantic::sensors::SensorPairs::resolve(program, self, allocation)?;
         let mut unavailable = self.sql_readout_omissions(allocation)?;
+        if mode == CompilationMode::WindTunnelRapid && rapid_semantics == RapidSemantics::ScopedLeaf {
+            for wire in &allocation.allocated_wires {
+                if let Some(reason) = self.dml_support_omission(wire)? {
+                    unavailable.insert(wire.coalesce_group_id, reason);
+                }
+            }
+        }
         let producers = super::selection::physical_producers(allocation, program)?;
         ensure!(selection.is_empty() || mode == CompilationMode::WindTunnelRapid, "operator stage selection is Rapid-only");
         // A requested real operand conflict is decidable before touching measurement files.
@@ -41,7 +60,7 @@ impl FitEvidence {
             let excluded = if selection.enable.is_empty() {
                 FitSelection::ids(&selection.disable, allocation)?
             } else {
-                let requested = selection.retained(allocation, &producers, &BTreeMap::new())?;
+                let requested = selection.retained_with_semantics(allocation, &producers, &BTreeMap::new(), rapid_semantics)?;
                 (0..producers.len()).filter(|id| !requested.contains(id)).collect()
             };
             for (group, reason) in &mut unavailable {
@@ -148,7 +167,7 @@ impl FitEvidence {
                 }
             }
         }
-        let retained = selection.retained(allocation, &producers, &unavailable)?;
+        let retained = selection.retained_with_semantics(allocation, &producers, &unavailable, rapid_semantics)?;
         if !selection.is_empty() {
             for id in 0..producers.len() {
                 if !retained.contains(&id) {

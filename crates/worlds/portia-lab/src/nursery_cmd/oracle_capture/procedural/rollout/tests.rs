@@ -963,7 +963,7 @@ fn shared_measured_rollout_reuses_only_the_physical_fork_and_preserves_distinct_
     let mut rows = Rows::default();
     rows.observe(record.clone(), 3, target, prefix, |previous| {
         assert!(previous.is_none());
-        Ok(MeasuredRow { target: 8, auxiliary: Some(5) })
+        Ok(MeasuredRow { target: 8, measurement: 5 })
     })?;
     record.report_sha256 = "e".repeat(64);
     record.transcript_sha256 = "f".repeat(64);
@@ -980,14 +980,14 @@ fn shared_measured_rollout_reuses_only_the_physical_fork_and_preserves_distinct_
     record.attempted = Mode::Probe;
     rows.observe(record.clone(), 3, target, prefix, |previous| {
         let previous = previous.context("different sampled continuation lost the measured fork")?;
-        assert_eq!((previous.target, previous.auxiliary), (8, Some(5)));
-        Ok(MeasuredRow { target: 9, auxiliary: Some(6) })
+        assert_eq!((previous.target, previous.measurement), (8, 5));
+        Ok(MeasuredRow { target: 9, measurement: 5 })
     })?;
     let mut different = prefix.to_vec();
     different[0].token_ids.push(32);
     rows.observe(record, 3, target, &different, |previous| {
         assert!(previous.is_none(), "a different consumed input reused the previous fork");
-        Ok(MeasuredRow { target: 10, auxiliary: Some(7) })
+        Ok(MeasuredRow { target: 10, measurement: 7 })
     })?;
     assert_eq!(rows.by_row.len(), 3);
     Ok(())

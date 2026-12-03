@@ -13,7 +13,7 @@ pub use portia_core::BoxedEnvError;
 pub type Result<T, E = RuntimeError> = std::result::Result<T, E>;
 
 /// Unavoidable worker-process, OS-pipe, RPC-framing, or constrained-grammar engine failure.
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, Error)]
 pub enum WorkerFatalError {
     #[error("stdio worker pipe write error: {0}")]
     PipeWrite(String),

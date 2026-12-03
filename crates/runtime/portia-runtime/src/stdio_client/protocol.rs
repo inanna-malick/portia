@@ -189,6 +189,10 @@ pub enum WorkerRequest {
         #[serde(flatten)]
         request: GenerateRawTokensBatchRequest,
     },
+    /// Coalesce independently acknowledged requests on named, resident Qwen slots.
+    FrontierSlotBatch {
+        requests: Vec<FrontierSlotRequest>,
+    },
     /// Teacher-forced real-kernel `bf16` forward layer inspection (`"op": "inspect_bf16_forward"`).
     InspectBf16Forward {
         #[serde(flatten)]
@@ -272,6 +276,30 @@ struct SlottedWorkerRequestWire<'a> {
     request: &'a WorkerRequest,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FrontierSlotRequest {
+    pub(crate) kv_slot: String,
+    #[serde(flatten)]
+    pub(crate) request: WorkerRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FrontierSlotReply {
+    pub(crate) kv_slot: String,
+    pub(crate) response: WorkerResponse,
+}
+
+/// Largest physical forward width observed for each frontier operation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrontierBatchWidths {
+    #[serde(default)]
+    pub prefill: usize,
+    #[serde(default)]
+    pub raw: usize,
+    #[serde(default)]
+    pub constrained: usize,
+}
+
 impl WorkerRequest {
     /// Serialize this request as a single JSON line (without trailing `\n`), optionally binding
     /// `"kv_slot"` for multi-session KV/DeltaNet/48-visit multiplexing on a shared trunk worker.
@@ -286,6 +314,7 @@ impl WorkerRequest {
             | Self::DropKvSlotsPrefix { .. }
             | Self::PageInactiveSlots { .. }
             | Self::GenerateRawTokensBatch { .. }
+            | Self::FrontierSlotBatch { .. }
             | Self::InspectBf16Forward { .. } => None,
             Self::GenerateSpan { spec } if spec.kv_slot.is_some() => None,
             Self::GenerateDeflatedSiblings { request } if request.explicit_kv_slot().is_some() => {
@@ -476,6 +505,11 @@ pub enum WorkerResponse {
     GeneratedRawTokensBatch {
         #[serde(flatten)]
         reply: GenerateRawTokensBatchReply,
+    },
+    FrontierSlotBatch {
+        outcomes: Vec<FrontierSlotReply>,
+        actual_max_batch_size: usize,
+        actual_max_batch_size_by_operation: FrontierBatchWidths,
     },
     #[serde(alias = "bf16_forward_inspected", alias = "inspect_bf16_forward")]
     InspectedBf16Forward {

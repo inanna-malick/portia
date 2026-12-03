@@ -175,9 +175,60 @@ impl BranchWireHistory {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::nursery_cmd) struct ResidentWorker {
-    pub(super) pool_slot: usize,
+    pub(in crate::nursery_cmd) pool_slot: usize,
     pub(super) process: u32,
     pub(super) mount_sha256: Option<String>,
+}
+
+/// A finished whole-room prefix is immutable until its last scheduled child forks it.
+#[derive(Debug)]
+pub(in crate::nursery_cmd) struct ResidentSnapshot {
+    owner: std::sync::Weak<std::sync::Mutex<portia_runtime::StdioQwenWorkerClient>>,
+    name: String,
+}
+
+impl ResidentSnapshot {
+    pub(in crate::nursery_cmd) fn save(
+        worker: &portia_runtime::SharedStdioWorkerHandle,
+        tree_index: usize,
+        node_id: usize,
+    ) -> portia_runtime::Result<Option<Self>> {
+        let name = format!("nursery_parent.{tree_index}.{node_id}");
+        let existed = Self::clone_for_residency(worker, worker.kv_slot(), &name)?;
+        Ok(existed.then(|| Self { owner: worker.downgrade_worker(), name }))
+    }
+
+    pub(in crate::nursery_cmd) fn fork(
+        &self,
+        worker: &portia_runtime::SharedStdioWorkerHandle,
+    ) -> portia_runtime::Result<bool> {
+        if !self.owner.ptr_eq(&worker.downgrade_worker()) {
+            return Ok(false);
+        }
+        Self::clone_for_residency(worker, &self.name, worker.kv_slot())
+    }
+
+    fn clone_for_residency(
+        worker: &portia_runtime::SharedStdioWorkerHandle,
+        from: &str,
+        to: &str,
+    ) -> portia_runtime::Result<bool> {
+        match worker.with_physical(|physical| physical.clone_kv_slot(from, to)) {
+            // A missing or unusable prefix falls back to the recorded span replay.
+            // A poisoned process is different: acknowledgement and commitment are unknown.
+            Err(portia_runtime::RuntimeError::SlotPoisoned { .. }) => Ok(false),
+            result => result,
+        }
+    }
+}
+
+impl Drop for ResidentSnapshot {
+    fn drop(&mut self) {
+        if let Some(owner) = self.owner.upgrade() {
+            let _ = owner.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                .drop_kv_slot(&self.name);
+        }
+    }
 }
 
 /// Inherited state passed from a parent node to each of its child branch nodes.
@@ -189,6 +240,7 @@ pub(in crate::nursery_cmd) struct NodeParentFrontier {
     pub(in crate::nursery_cmd) wire_history: BranchWireHistory,
     /// Exclusive physical worker process and pool slot that produced this room.
     pub(in crate::nursery_cmd) resident_prefix: Option<ResidentWorker>,
+    pub(in crate::nursery_cmd) resident_snapshot: Option<Arc<ResidentSnapshot>>,
     pub(in crate::nursery_cmd) ancestor_probes: Vec<String>,
     pub(in crate::nursery_cmd::scenario_tree) inherited_history: Vec<PublicRoomEvidence>,
     pub(in crate::nursery_cmd) ancestor_waves: Vec<AncestorWaveSummary>,
@@ -202,6 +254,7 @@ impl NodeParentFrontier {
             lineage: LineageContinuity::Unbroken,
             wire_history: BranchWireHistory::default(),
             resident_prefix: None,
+            resident_snapshot: None,
             ancestor_probes: Vec::new(),
             inherited_history: Vec::new(),
             ancestor_waves: Vec::new(),

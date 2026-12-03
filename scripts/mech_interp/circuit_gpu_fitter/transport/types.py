@@ -70,6 +70,7 @@ class RelationalBridgeReceipt:
     query: SwiGLUCoefficients
     guard_margins: tuple[float, float] | None
     q_gate_leak_max: float
+    q_gate_off_head_leak_max: float | None
     wv_leak_max: float
     forb_leak_max: float
     off_cursor_act_max: float

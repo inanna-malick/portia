@@ -1,8 +1,10 @@
 """Station S2 (`@scaffold`): Rank-`r` input-dependent `NoPE[rot_d:hd]` relational `Q <-> K` subspace bridge.
 
 Projects `upstream_layer = gqa_layer - 1` column/type representations into `copy_heads`'s
-`NoPE[rot_d:hd]` query/key subspaces inside `ker([W_V * gamma_in; W_Q_gate * gamma_in; v_forb_basis])` so matched
-target columns beat same-DDL decoy columns with off-cursor leakage `< 0.02`.
+`NoPE[rot_d:hd]` query/key subspaces so matched columns beat same-DDL decoys
+with off-cursor leakage `< 0.02`. Writers annihilate all value rows, the
+protected query gates and the declared forbidden basis. On row-saturated
+geometries, one Rust-declared copy head defines the protected gate rows.
 """
 from __future__ import annotations
 
@@ -336,8 +338,17 @@ def fit_relational_bridge(
             raise ValueError("invalid Rust-allocated GQA copy heads")
         copy_heads = requested_heads
     wv_scaled = wv * gamma_in.unsqueeze(0)
-    gate_scaled = (wq.reshape(num_q_h, 2 * hd, d)[:, hd:].reshape(-1, d) * gamma_in
-                   if has_interleaved_gate else wq[:0])
+    gate_by_head = (wq.reshape(num_q_h, 2 * hd, d)[:, hd:] * gamma_in
+                    if has_interleaved_gate else wq[:0].reshape(0, hd, d))
+    gate_scaled = gate_by_head.reshape(-1, d)
+    off_head_gate = None
+    if (has_interleaved_gate and num_q_h > 1 and requested_heads == copy_heads and len(copy_heads) == 1
+            and gate_scaled.shape[0] + wv_scaled.shape[0] + 2 * rank_r > d):
+        # The authored physical receiver owns one head. Keep every value row
+        # protected and leave the other gate heads as reported diagnostics.
+        (head,) = copy_heads
+        gate_scaled = gate_by_head[head]
+        off_head_gate = torch.cat((gate_by_head[:head], gate_by_head[head + 1:])).reshape(-1, d)
     constraints = [wv_scaled, gate_scaled]
     if v_forb_d is not None:
         constraints.append(v_forb_d)
@@ -352,7 +363,7 @@ def fit_relational_bridge(
 
     null_dim = int(B_null.shape[1])
     if null_dim < 2:
-        raise ValueError(f"Nullspace dimension {null_dim} < 2 after [W_V * gamma_in; W_Q_gate * gamma_in; v_forb_basis] submersion")
+        raise ValueError(f"Nullspace dimension {null_dim} < 2 after [W_V * gamma_in; protected W_Q_gate * gamma_in; v_forb_basis] submersion")
     eff_r = min(int(rank_r), len(edge_pairs), int(pass_d), null_dim // 2)
     if eff_r < rank_r:
         raise ValueError(f"physical rank {eff_r} cannot satisfy planned rank {rank_r}")
@@ -491,12 +502,14 @@ def fit_relational_bridge(
     key = _coefficients( wg_key, W_up_key, U_key)
     query = _coefficients( wg_qry, W_up_qry, U_qry)
 
-    wv_leak_max, gate_leak_max, forb_leak_max = 0.0, 0.0, 0.0
+    wv_leak_max, gate_leak_max, forb_leak_max, off_head_leak_max = 0.0, 0.0, 0.0, 0.0
     for col in torch.cat((key.down, query.down)).double():
         wv_leak_max = max(wv_leak_max, float((wv_scaled @ col).norm().item()))
         gate_leak_max = max(gate_leak_max, float((gate_scaled @ col).norm().item()))
         if v_forb_d is not None and v_forb_d.numel() > 0:
             forb_leak_max = max(forb_leak_max, float((v_forb_d @ col).norm().item()))
+        if off_head_gate is not None:
+            off_head_leak_max = max(off_head_leak_max, float((off_head_gate @ col).norm().item()))
 
     if not max(wv_leak_max, gate_leak_max, forb_leak_max) < 1e-5:
         raise ValueError(f"Nullspace leak bound violated: wv={wv_leak_max:.3e}, q_gate={gate_leak_max:.3e}, forb={forb_leak_max:.3e}")
@@ -522,6 +535,7 @@ def fit_relational_bridge(
         query=query,
         wv_leak_max=float(wv_leak_max),
         q_gate_leak_max=float(gate_leak_max),
+        q_gate_off_head_leak_max=off_head_leak_max if off_head_gate is not None else None,
         forb_leak_max=float(forb_leak_max),
         off_cursor_act_max=float(off_cursor_act_max),
         mean_matched_vs_decoy_margin_before=float(margin_before),

@@ -59,14 +59,15 @@ class _MiniMLP(nn.Module):
 
 
 class _MiniSelfAttn(nn.Module):
-    def __init__(self, *, interleaved_q_gate: bool, one_plus: bool, q_s: torch.Tensor, k_s: torch.Tensor) -> None:
+    def __init__(self, *, interleaved_q_gate: bool, one_plus: bool, q_s: torch.Tensor, k_s: torch.Tensor,
+                 d_model: int = D_MODEL, query_heads: int = NUM_Q_H, kv_heads: int = NUM_KV_H) -> None:
         super().__init__()
-        q_out = (2 * NUM_Q_H * HEAD_DIM) if interleaved_q_gate else (NUM_Q_H * HEAD_DIM)
-        self.head_dim, self.num_heads, self.num_key_value_heads = HEAD_DIM, NUM_Q_H, NUM_KV_H
-        self.q_proj = nn.Linear(D_MODEL, q_out, bias=False)
-        self.k_proj = nn.Linear(D_MODEL, NUM_KV_H * HEAD_DIM, bias=False)
-        self.v_proj = nn.Linear(D_MODEL, NUM_KV_H * HEAD_DIM, bias=False)
-        self.o_proj = nn.Linear(NUM_Q_H * HEAD_DIM, D_MODEL, bias=False)
+        q_out = (2 if interleaved_q_gate else 1) * query_heads * HEAD_DIM
+        self.head_dim, self.num_heads, self.num_key_value_heads = HEAD_DIM, query_heads, kv_heads
+        self.q_proj = nn.Linear(d_model, q_out, bias=False)
+        self.k_proj = nn.Linear(d_model, kv_heads * HEAD_DIM, bias=False)
+        self.v_proj = nn.Linear(d_model, kv_heads * HEAD_DIM, bias=False)
+        self.o_proj = nn.Linear(query_heads * HEAD_DIM, d_model, bias=False)
         self.q_norm = _MiniRMSNorm(HEAD_DIM, one_plus=one_plus, init_scale=q_s)
         self.k_norm = _MiniRMSNorm(HEAD_DIM, one_plus=one_plus, init_scale=k_s)
 
@@ -74,11 +75,12 @@ class _MiniSelfAttn(nn.Module):
 class _MiniDecoderLayer(nn.Module):
     def __init__(self, *, one_plus: bool, in_s: torch.Tensor, post_s: torch.Tensor, sa: _MiniSelfAttn | None, gen: torch.Generator) -> None:
         super().__init__()
-        self.input_layernorm = _MiniRMSNorm(D_MODEL, one_plus=one_plus, init_scale=in_s)
-        self.post_attention_layernorm = _MiniRMSNorm(D_MODEL, one_plus=one_plus, init_scale=post_s)
+        d_model = len(in_s)
+        self.input_layernorm = _MiniRMSNorm(d_model, one_plus=one_plus, init_scale=in_s)
+        self.post_attention_layernorm = _MiniRMSNorm(d_model, one_plus=one_plus, init_scale=post_s)
         if sa is not None:
             self.self_attn = sa
-        self.mlp = _MiniMLP(D_MODEL, BASE_M, gen)
+        self.mlp = _MiniMLP(d_model, BASE_M, gen)
 
 
 def _wrap_causal_lm(layers: nn.ModuleList, norm: _MiniRMSNorm, embed: nn.Embedding, lm_head: nn.Linear, cfg: object) -> nn.Module:
@@ -156,11 +158,14 @@ def _build_mini_model_and_fixture(
         lm_head.weight.copy_(lm_w)
         embed.weight.copy_(lm_w)
     model = _wrap_causal_lm(nn.ModuleList([l0, l1]), final_norm, embed, lm_head, cfg)
+    return model, *_relation_fixture(u_feat), v_forb_basis
 
+
+def _relation_fixture(u_feat: torch.Tensor, context_scale: float = 0.22):
     v_ddl_cur, v_qry_cur, v_ddl_off, v_qry_off = u_feat[0], u_feat[1], u_feat[2], u_feat[3]
     v_bg_a, v_bg_b, edge_vecs, ctx_vecs = u_feat[4], u_feat[5], u_feat[6:9], u_feat[9:15]
-    rms_s = math.sqrt(float(D_MODEL))
-    cur_amp, edge_amp, ctx_amp = 0.80 * rms_s, 0.55 * rms_s, 0.22 * rms_s
+    rms_s = math.sqrt(u_feat.shape[-1])
+    cur_amp, edge_amp, ctx_amp = 0.80 * rms_s, 0.55 * rms_s, context_scale * rms_s
 
     pairs: list[RelationalMatchPair] = []
     for i in range(6):
@@ -178,7 +183,36 @@ def _build_mini_model_and_fixture(
     X_bg = torch.stack(
         [cur_amp * (math.cos(0.3 * r) * v_bg_a + math.sin(0.3 * r) * v_bg_b) + 0.25 * edge_amp * edge_vecs[r % 3] for r in range(32)]
     )
-    return model, pairs, X_ddl_off, X_qry_off, X_bg, v_forb_basis
+    return pairs, X_ddl_off, X_qry_off, X_bg
+
+
+def _square_gate_fixture():
+    query_heads, kv_heads, d_model, head = 4, 2, 4 * HEAD_DIM, 2
+    gen = torch.Generator().manual_seed(80235)
+    gamma = 1.0 + 0.05 * torch.randn(d_model, generator=gen)
+    basis = _rand_orth(d_model, gen).T
+    value = basis[:32]
+    gate = basis.reshape(query_heads, HEAD_DIM, d_model)
+    forbidden, carriers, features = basis[48:52], basis[52:], basis[:16]
+    q_and_k = torch.cat((0.15 * features[:ROT_D], 2.4 * carriers))
+    head_scale = torch.ones(HEAD_DIM)
+    attention = _MiniSelfAttn(interleaved_q_gate=True, one_plus=True, q_s=head_scale, k_s=head_scale,
+                              d_model=d_model, query_heads=query_heads, kv_heads=kv_heads)
+    with torch.no_grad():
+        q_weight = torch.cat((q_and_k.expand(query_heads, -1, -1), gate), dim=1)
+        attention.q_proj.weight.copy_(q_weight.reshape(-1, d_model) / gamma)
+        attention.k_proj.weight.copy_(q_and_k.repeat(kv_heads, 1) / gamma)
+        attention.v_proj.weight.copy_(value / gamma)
+    layers = nn.ModuleList([
+        _MiniDecoderLayer(one_plus=True, in_s=gamma, post_s=gamma, sa=sa, gen=gen)
+        for sa in (None, attention)
+    ])
+    model = _wrap_causal_lm(layers, _MiniRMSNorm(d_model, one_plus=True, init_scale=gamma),
+                            nn.Embedding(VOCAB_SIZE, d_model), nn.Linear(d_model, VOCAB_SIZE, bias=False),
+                            SimpleNamespace(model_type="qwen3_5", partial_rotary_factor=PARTIAL_ROTARY_FACTOR))
+    fit, ddl_off, qry_off, bg = _relation_fixture(features.float(), context_scale=0.)
+    held, *_ = _relation_fixture(features.float(), context_scale=0.22)
+    return model, fit[:3], held[3:], ddl_off, qry_off, bg, forbidden.float(), head
 
 
 def _eval_entries_delta(coefficients, X: torch.Tensor) -> tuple[torch.Tensor, float]:
@@ -228,9 +262,9 @@ class RelationalBridgeTests(unittest.TestCase):
             lambda x: scale * x * (x.square().mean() + norm.eps).rsqrt(), row) for row in rows]).mean(0)
         torch.testing.assert_close(_head_norm_tangent(norm, rows, scale, norm.eps), exact)
 
-    def _assert_coefficients(self, coefficients, rank_r: int) -> torch.Tensor:
+    def _assert_coefficients(self, coefficients, rank_r: int, d_model: int = D_MODEL) -> torch.Tensor:
         for tensor in (coefficients.gate, coefficients.up, coefficients.down):
-            self.assertEqual(tensor.shape, (2 * rank_r, D_MODEL))
+            self.assertEqual(tensor.shape, (2 * rank_r, d_model))
             self.assertTrue(torch.isfinite(tensor).all())
         return coefficients.down.T.double()
 
@@ -305,6 +339,45 @@ class RelationalBridgeTests(unittest.TestCase):
         self.assertLess(receipt.off_cursor_act_max, 0.02)
         self._assert_coefficients(receipt.key, rank_r=3)
         self._assert_coefficients(receipt.query, rank_r=3)
+
+    def test_square_full_rank_interleaved_gate_protects_the_declared_head_and_all_values(self) -> None:
+        model, pairs, held, ddl_off, qry_off, bg, forbidden, head = _square_gate_fixture()
+        layer = model.model.layers[GQA_LAYER]
+        gamma = _get_norm_multiplier(layer.input_layernorm, 64, torch.device("cpu"), model=model).double()
+        gate = layer.self_attn.q_proj.weight.detach().double().reshape(4, 2 * HEAD_DIM, 64)[:, HEAD_DIM:] * gamma
+        self.assertEqual(torch.linalg.matrix_rank(gate.reshape(64, 64)).item(), 64)
+        with self.assertRaisesRegex(ValueError, "Nullspace dimension 0"):
+            fit_relational_bridge(model, GQA_LAYER, pairs, ddl_off, qry_off, bg,
+                                  v_forb_basis=forbidden, rank_r=3, requested_heads=(0, 1, 2, 3))
+        receipt = fit_relational_bridge(model, GQA_LAYER, pairs, ddl_off, qry_off, bg,
+                                        v_forb_basis=forbidden, rank_r=3, guard_pairs=held,
+                                        requested_heads=(head,))
+        self.assertEqual(receipt.copy_heads, (head,))
+        self.assertEqual(receipt.rank_r, 3)
+        wd_k = self._assert_coefficients(receipt.key, rank_r=3, d_model=64)
+        wd_q = self._assert_coefficients(receipt.query, rank_r=3, d_model=64)
+        self.assertEqual(torch.linalg.matrix_rank(wd_k).item(), 3)
+        self.assertEqual(torch.linalg.matrix_rank(wd_q).item(), 3)
+        columns = torch.cat((wd_k, wd_q), dim=1)
+        values = layer.self_attn.v_proj.weight.detach().double() * gamma
+        for rows, recorded in ((values, receipt.wv_leak_max), (gate[head], receipt.q_gate_leak_max),
+                               (forbidden.double(), receipt.forb_leak_max)):
+            leak = float((rows @ columns).norm(dim=0).max())
+            self.assertLess(leak, 1e-5)
+            self.assertAlmostEqual(leak, recorded)
+        off_head = gate[[h for h in range(4) if h != head]].reshape(-1, 64)
+        leak = float((off_head @ columns).norm(dim=0).max())
+        self.assertGreater(leak, 0.1)
+        self.assertAlmostEqual(leak, receipt.q_gate_off_head_leak_max)
+        self.assertLess(receipt.off_cursor_act_max, 0.02)
+        guard_before, guard_after = receipt.guard_margins
+        self.assertGreater(guard_after, guard_before + 1.0)
+        native = fit_relational_bridge(model, GQA_LAYER, pairs, ddl_off, qry_off, bg,
+                                       v_forb_basis=forbidden, rank_r=1, guard_pairs=held,
+                                       requested_heads=(head,))
+        self.assertEqual((native.rank_r, native.copy_heads), (1, (head,)))
+        guard_before, guard_after = native.guard_margins
+        self.assertGreater(guard_after, guard_before + 0.1)
 
     def test_fail_closed_validation_errors(self) -> None:
         model, pairs, X_ddl_off, X_qry_off, X_bg, v_forb = _build_mini_model_and_fixture(interleaved_q_gate=True)

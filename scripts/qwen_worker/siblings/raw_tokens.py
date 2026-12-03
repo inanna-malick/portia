@@ -28,10 +28,44 @@ from .mux_and_vm import (
 )
 
 
+def _raw_sampling_parameters(req):
+    max_new_tokens = int(req.get("max_new_tokens", 64))
+    if max_new_tokens < 0:
+        raise ValueError(f"max_new_tokens ({max_new_tokens}) must be >= 0")
+    temperature = float(req.get("temperature", 0.0))
+    if not math.isfinite(temperature) or temperature < 0.0:
+        raise ValueError(f"temperature ({temperature}) must be finite and >= 0.0")
+    raw_top_p = req.get("top_p")
+    top_p = None if raw_top_p is None else float(raw_top_p)
+    if top_p is not None and (not math.isfinite(top_p) or not (0.0 < top_p <= 1.0)):
+        raise ValueError(f"top_p ({top_p}) must be finite and in (0.0, 1.0]")
+    raw_min_p = req.get("min_p")
+    min_p = None if raw_min_p is None else float(raw_min_p)
+    if min_p is not None and (not math.isfinite(min_p) or not (0.0 <= min_p <= 1.0)):
+        raise ValueError(f"min_p ({min_p}) must be finite and in [0.0, 1.0]")
+
+    raw_seed = req.get("seed")
+    seed = int(raw_seed) if raw_seed is not None else 20261126
+    return max_new_tokens, temperature, top_p, min_p, seed
+
+
+class _ThinkingBodyText:
+    def __init__(self):
+        self.pieces: list[str] = []
+        self.tail = ""
+
+    def push(self, engine: Any, vocabulary: QwenSamplingVocabulary, token_id: int) -> bool:
+        # Decode exactly once, including BPEs that straddle the delimiter.
+        piece = engine._decode_phase_token("ThinkingBody", token_id)
+        self.pieces.append(piece)
+        delimiter = "</think>"
+        window = self.tail + piece
+        self.tail = window[-(len(delimiter) - 1):]
+        return token_id != vocabulary.think_close and delimiter in window
+
+
 def generate_raw_tokens_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any]:
-    """Unframed raw BPE token generation (`0` `<think>\\n[MODE:` SQL framing, `0` `.lark` mask)
-    supporting either fresh `prompt_token_ids` or incremental `prefix_slot_id` + `append_token_ids`,
-    with optional `Row A2` `BranchlessBankMuxWireSpec` (`register_mux`) and/or `TorchTensorVm` (`tensor_vm_bundle_dir`)."""
+    """Unframed BPE generation from a fresh prompt or a named KV prefix, with optional mux or tensor VM."""
     phase = req.get("phase")
     if phase not in (None, "ThinkingBody"):
         raise ValueError(f"Unsupported raw Qwen relay phase {phase!r}")
@@ -52,23 +86,7 @@ def generate_raw_tokens_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any]
         raise ValueError("generate_raw_tokens requires non-empty prompt_token_ids or prefix_slot_id")
 
     bank = req.get("bank", "Base")
-    max_new_tokens = int(req.get("max_new_tokens", 64))
-    if max_new_tokens < 0:
-        raise ValueError(f"max_new_tokens ({max_new_tokens}) must be >= 0")
-    temperature = float(req.get("temperature", 0.0))
-    if not math.isfinite(temperature) or temperature < 0.0:
-        raise ValueError(f"temperature ({temperature}) must be finite and >= 0.0")
-    raw_top_p = req.get("top_p")
-    top_p = None if raw_top_p is None else float(raw_top_p)
-    if top_p is not None and (not math.isfinite(top_p) or not (0.0 < top_p <= 1.0)):
-        raise ValueError(f"top_p ({top_p}) must be finite and in (0.0, 1.0]")
-    raw_min_p = req.get("min_p")
-    min_p = None if raw_min_p is None else float(raw_min_p)
-    if min_p is not None and (not math.isfinite(min_p) or not (0.0 <= min_p <= 1.0)):
-        raise ValueError(f"min_p ({min_p}) must be finite and in [0.0, 1.0]")
-
-    raw_seed = req.get("seed")
-    seed = int(raw_seed) if raw_seed is not None else 20261126
+    max_new_tokens, temperature, top_p, min_p, seed = _raw_sampling_parameters(req)
     stop_ids = _resolve_stop_ids(engine, req.get("stop_token_ids"))
     stop_set = frozenset(stop_ids)
     raw_mux = req.get("register_mux")
@@ -98,21 +116,10 @@ def generate_raw_tokens_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any]
     emitted: list[int] = []
     raw_stop: int | None = None
     lexical_close = False
-    thinking_pieces: list[str] = []
-    thinking_tail = ""
+    thinking_text = _ThinkingBodyText()
 
     def reached_thinking_close(token_id: int) -> bool:
-        nonlocal thinking_tail
-        if phase != "ThinkingBody":
-            return False
-        # Use the slot's incremental decoder exactly once per body token. A BPE
-        # may finish a Unicode scalar or straddle the start of the delimiter.
-        piece = engine._decode_phase_token(phase, token_id)
-        thinking_pieces.append(piece)
-        delimiter = "</think>"
-        window = thinking_tail + piece
-        thinking_tail = window[-(len(delimiter) - 1):]
-        return token_id != vocabulary.think_close and delimiter in window
+        return phase == "ThinkingBody" and thinking_text.push(engine, vocabulary, token_id)
 
     mux_ever_active = False
     vm_ever_active = False
@@ -372,7 +379,7 @@ def generate_raw_tokens_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any]
     content_ids = emitted[:-1] if raw_stop is not None and emitted else emitted
     stop_reason = {"kind": "stop_delimiter"} if lexical_close else token_or_length_stop(raw_stop)
     if phase == "ThinkingBody":
-        text = "".join(thinking_pieces)
+        text = "".join(thinking_text.pieces)
     else:
         text = engine._decode_token_ids(content_ids)
     reply: dict[str, Any] = {

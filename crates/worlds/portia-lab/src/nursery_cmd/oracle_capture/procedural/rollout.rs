@@ -26,6 +26,108 @@ use std::{
     path::{Path, PathBuf},
 };
 
+struct PendingActivation {
+    measurement: usize,
+    bank: CartridgeBank,
+    token: u32,
+    label: String,
+    trajectory: u32,
+}
+
+/// Defers imported-report activation RPCs until their replay cursors can be
+/// issued together. Logical rows remain in encounter order; duplicate router
+/// continuations point at the first measurement but retain their own labels.
+pub(super) struct ActivationBatch {
+    measurements: Vec<(Vec<EpisodeWireSpan>, Vec<usize>)>,
+    rows: Vec<PendingActivation>,
+    first_row: usize,
+}
+
+impl ActivationBatch {
+    fn new(first_row: usize) -> Self {
+        Self { measurements: Vec::new(), rows: Vec::new(), first_row }
+    }
+
+    fn measure(&mut self, spans: &[EpisodeWireSpan], layers: &[usize]) -> usize {
+        let index = self.measurements.len();
+        self.measurements.push((spans.to_vec(), layers.to_vec()));
+        index
+    }
+
+    fn append(
+        &mut self,
+        measurement: usize,
+        trajectory: u32,
+        bank: CartridgeBank,
+        token: u32,
+        label: &str,
+    ) -> usize {
+        let index = self.first_row + self.rows.len();
+        self.rows.push(PendingActivation { measurement, bank, token, label: label.to_owned(), trajectory });
+        index
+    }
+
+    fn flush(
+        self,
+        h: &mut OnPolicyOracleHarvester<'_>,
+        frontier: Option<&portia_runtime::FrontierStdioWorker>,
+    ) -> Result<()> {
+        if self.measurements.is_empty() {
+            ensure!(self.rows.is_empty(), "rollout rows exist without activation measurements");
+            return Ok(());
+        }
+        let measured = if let Some(frontier) = frontier.filter(|f| f.effective_max_batch_size() > 1) {
+            let mut all = Vec::with_capacity(self.measurements.len());
+            let limit = frontier.effective_max_batch_size();
+            for (base, chunk) in self.measurements.chunks(limit).enumerate() {
+                let start = base * limit;
+                let jobs: Vec<_> = (0..chunk.len()).map(|lane| lane + 1).collect();
+                let mut handles = frontier.qwen_cohort(&jobs)?;
+                let results = std::thread::scope(|scope| {
+                    let mut tasks = Vec::with_capacity(chunk.len());
+                    for (mut handle, (spans, layers)) in handles.drain(..).zip(chunk.iter().cloned()) {
+                        tasks.push(scope.spawn(move || replay::measure(&mut handle, &spans, &layers)));
+                    }
+                    let mut completed = Vec::with_capacity(tasks.len());
+                    let mut first_error = None;
+                    for task in tasks {
+                        match task.join() {
+                            Ok(Ok(layers)) => completed.push(layers),
+                            Ok(Err(error)) => {
+                                if first_error.is_none() { first_error = Some(error); }
+                            }
+                            Err(_) => {
+                                if first_error.is_none() { first_error = Some(anyhow::anyhow!("rollout replay lane panicked")); }
+                            }
+                        }
+                    }
+                    match first_error {
+                        Some(error) => Err(error),
+                        None => Ok(completed),
+                    }
+                })?;
+                ensure!(all.len() == start, "frontier replay batch order drifted");
+                all.extend(results);
+            }
+            all
+        } else {
+            let worker = h.worker.as_deref_mut().context("missing rollout replay worker")?;
+            self.measurements.iter().map(|(spans, layers)| replay::measure(worker, spans, layers)).collect::<Result<Vec<_>>>()?
+        };
+        ensure!(measured.len() == self.measurements.len(), "frontier replay measurement count drifted");
+        let previous_trajectory = h.active_trajectory_id;
+        for (expected_row, row) in (self.first_row..).zip(self.rows) {
+            h.active_trajectory_id = row.trajectory;
+            let layers = measured.get(row.measurement).context("missing batched rollout activation")?;
+            let actual = h.push_captured_state(layers, WireBankKey(row.bank), row.token, &row.label)?;
+            ensure!(actual == expected_row,
+                "batched rollout rows were not appended in canonical encounter order");
+        }
+        h.active_trajectory_id = previous_trajectory;
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub(in crate::nursery_cmd::oracle_capture) struct RegisteredReports {
     reports: BTreeMap<String, RegisteredReport>,
@@ -101,7 +203,7 @@ struct ObservedFork {
 #[derive(Clone, Copy)]
 struct MeasuredRow {
     target: usize,
-    auxiliary: Option<usize>,
+    measurement: usize,
 }
 
 impl Rows {
@@ -169,6 +271,7 @@ pub(in crate::nursery_cmd::oracle_capture) fn collect(
     units: &[ProceduralHarvestWorkUnit],
     reports: &RegisteredReports,
     cartridge: &portia_core::CartridgeRequestSpec,
+    frontier: Option<&portia_runtime::FrontierStdioWorker>,
 ) -> Result<Rows> {
     let mut rows = Rows::default();
     if reports.reports.is_empty() { return Ok(rows); }
@@ -207,14 +310,17 @@ pub(in crate::nursery_cmd::oracle_capture) fn collect(
     for unit in units {
         ensure!(trees.insert(unit.tree.tree_id.as_str(), unit).is_none(), "duplicate rollout world binding");
     }
+    let mut activations = ActivationBatch::new(harvester.pre_rows.len());
     for (sha, registered) in &reports.reports {
         ensure!(registered.report.cartridge_sha256 == mounted_sha, "rollout report and original worker have different acquisition manifests");
-        collect_report(harvester, setup, &trees, sha, registered, source, &mut rows)?;
+        collect_report(harvester, setup, &trees, sha, registered, source, &mut rows, &mut activations)?;
         rows.reports.insert(sha.clone(), registered.bank_sha256.clone());
     }
+    activations.flush(harvester, frontier)?;
     Ok(rows)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_report(
     harvester: &mut OnPolicyOracleHarvester<'_>,
     setup: &super::super::HarvestGeometrySetup,
@@ -223,6 +329,7 @@ fn collect_report(
     registered: &RegisteredReport,
     source: &RecordedSqlSource,
     rows: &mut Rows,
+    activations: &mut ActivationBatch,
 ) -> Result<()> {
     let report = &registered.report;
     let bank_sha256 = registered.bank_sha256.as_str();
@@ -290,7 +397,7 @@ fn collect_report(
                         .context("unbroken rollout has no measured parent")
                 })
                 .transpose()?;
-            let child = process_room(
+            let child = process_room_with_batch(
                 harvester,
                 &setup.tokenizer.harness,
                 tree,
@@ -302,6 +409,7 @@ fn collect_report(
                 bank_sha256,
                 report.decode_policy,
                 rows,
+                activations,
             )?;
             if rec.completed_with_usable_poststate == Some(true) {
                 parents.insert(rec.node_id, child);
@@ -312,6 +420,7 @@ fn collect_report(
     Ok(())
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn process_room(
     h: &mut OnPolicyOracleHarvester<'_>,
@@ -325,6 +434,30 @@ fn process_room(
     bank_sha: &str,
     decode_policy: Option<portia_runtime::TurnDecodePolicy>,
     rows: &mut Rows,
+) -> Result<Parent> {
+    let mut activations = ActivationBatch::new(h.pre_rows.len());
+    let result = process_room_with_batch(
+        h, tokenizer, tree, node, rec, parent, dir, sha, bank_sha,
+        decode_policy, rows, &mut activations,
+    )?;
+    activations.flush(h, None)?;
+    Ok(result)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_room_with_batch(
+    h: &mut OnPolicyOracleHarvester<'_>,
+    tokenizer: &lark_bpe_proptest::TokenizerHarness,
+    tree: &ScenarioBranchTree,
+    node: &ScenarioBranchNode,
+    rec: &ScenarioNodeReceipt,
+    parent: Option<&Parent>,
+    dir: &Path,
+    sha: &str,
+    bank_sha: &str,
+    decode_policy: Option<portia_runtime::TurnDecodePolicy>,
+    rows: &mut Rows,
+    activations: &mut ActivationBatch,
 ) -> Result<Parent> {
     let room = rec.rollout.as_ref().context("missing measured room")?;
     let worker = h.worker.as_ref().context("missing rollout worker")?;
@@ -425,30 +558,13 @@ fn process_room(
             rows.observe(witness, h.active_trajectory_id, target, prefix, |previous| {
                 // The matrix stores one sampled next token per row. Different
                 // continuations of the same fork reuse its measured activations.
-                let measured = if let Some(row) = previous {
-                    let state = |pre: &portia_compiler::CaptureRows, res: &portia_compiler::CaptureRows, index| -> Result<_> {
-                        Ok(portia_core::CapturedLayerState {
-                            pre_mlp: pre.row(index)?.to_vec(),
-                            residual: Some(res.row(index)?.to_vec()),
-                        })
-                    };
-                    let mut layers = portia_core::LayerMap::from([(
-                        portia_core::LayerIndex::new(h.target_layer), state(&h.pre_rows, &h.res_rows, row.target)?,
-                    )]);
-                    if let Some(aux) = h.aux_layer {
-                        let index = row.auxiliary.context("rollout fork lacks its measured auxiliary layer")?;
-                        layers.insert(portia_core::LayerIndex::new(aux), state(&h.aux_pre_rows, &h.aux_res_rows, index)?);
-                    }
-                    layers
-                } else {
-                    replay::measure(h.worker.as_deref_mut().context("missing worker")?, prefix, &layers)?
+                let measurement = match previous {
+                    Some(row) => row.measurement,
+                    None => activations.measure(prefix, &layers),
                 };
-                let auxiliary = h.aux_layer.map(|_| h.aux_pre_rows.len());
-                let row = h.push_captured_state(
-                    &measured, WireBankKey(CartridgeBank::OrientTrunk), target, "rollout router",
-                )?;
+                let row = activations.append(measurement, h.active_trajectory_id, CartridgeBank::OrientTrunk, target, "rollout router");
                 h.groups.entry(rule).or_default().push(row);
-                Ok(MeasuredRow { target: row, auxiliary })
+                Ok(MeasuredRow { target: row, measurement })
             })?;
         }
         let report = payload::ReportTurn {
@@ -466,7 +582,7 @@ fn process_room(
                 t, rec.turns.get(i + 1), &turn.payload)? {
                 rows.payload.record(h, tokenizer, &driver, duty,
                     driver.payload_grammar_spec(mode)?, &spans, turn.payload_spans.clone(), &turn.payload,
-                    &correction, &report, None)?;
+                    &correction, &report, None, activations)?;
             }
         }
         if let Some(prose::ProseCorrection { subspan, first_repeat_byte,
@@ -495,7 +611,7 @@ fn process_room(
                 }
             };
             rows.payload.record(h, tokenizer, &driver, duty, grammar, &spans, section, &observed,
-                &correction, &report, Some(first_repeat_byte))?;
+                &correction, &report, Some(first_repeat_byte), activations)?;
         }
         replay::execute(&mut driver, t, &turn.payload, ui, turn.observation, node)?;
         if i + 1 < rec.turns.len() {

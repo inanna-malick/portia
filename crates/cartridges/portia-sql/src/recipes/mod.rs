@@ -194,9 +194,20 @@ pub struct DeltaNetObservationPlan {
 pub struct RelationalEpistemicBridgePlan {
     pub enabled: bool,
     pub rank_r: usize,
+    /// Number of heads on the symbolic provenance/verification bus.
     pub copy_head_count: usize,
+    /// A native S2 head override when protecting every gate would exhaust the carrier space.
+    /// Historical plans retain the same head set as the symbolic bus.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_copy_head: Option<usize>,
     pub full_select_span_from_pos0: bool,
     pub suppress_think_verification_weight: f64,
+}
+
+impl RelationalEpistemicBridgePlan {
+    fn native_copy_heads(&self) -> Vec<usize> {
+        self.native_copy_head.map_or_else(|| (0..self.copy_head_count).collect(), |head| vec![head])
+    }
 }
 
 /// Competitive mode unembedding subtraction weights (`v_pos - ∑ w_i v_neg_i`) for one [`Mode`].
@@ -289,6 +300,10 @@ pub struct PayloadSpanDiodePlan {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rollout_corrections: bool,
     pub include_closers: bool,
+    /// New direct SQL recipes route probe statements through Read. Old plans
+    /// still reconstruct their generated Probe closer and original routing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub omit_probe_closer: bool,
     pub close_token_id: TokenId,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub write_openers: Vec<TokenId>,

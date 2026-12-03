@@ -2,6 +2,8 @@
 //! preservation (`ResetTaskState`), JSONL trace logging, and `Drop` subprocess reaping tests.
 
 mod common;
+#[path = "protocol_and_lifecycle_tests/frontier.rs"]
+mod frontier;
 
 use common::{MockDomainEnv, RecordedOp, ScriptedWorker};
 use portia_arch::model_identity::{normalize_model_identifier, resolve_worker_python_bin};

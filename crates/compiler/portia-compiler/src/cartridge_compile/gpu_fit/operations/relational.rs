@@ -131,18 +131,36 @@ pub(super) fn comounted(
     entries
 }
 
+fn projection_leak(rows: &[&[f64]], direction: &[f64]) -> f64 {
+    rows.iter()
+        .map(|row| dot_f64(row, direction).powi(2))
+        .sum::<f64>()
+        .sqrt()
+}
+
+fn max_projection_cosine(rows: &[&[f64]], direction: &[f64]) -> f64 {
+    let norm = dot_f64(direction, direction).sqrt();
+    rows.iter()
+        .filter_map(|row| {
+            let scale = dot_f64(row, row).sqrt() * norm;
+            (scale > 0.).then(|| dot_f64(row, direction).abs() / scale)
+        })
+        .fold(0., f64::max)
+}
+
 pub(in crate::cartridge_compile::gpu_fit) fn verify(
     prepared: &PreparedFit,
     k: &PlannedKernel,
     s: &FitStage,
     inputs: &BTreeMap<String, Array>,
+    coefficients: &SafeTensors<'_>,
     manifest: &WireCartridgeManifestJson,
     checkpoint: &Path,
 ) -> Result<BTreeMap<String, f64>> {
     let FitKernel::NopeRelationalBridge {
         gqa_layer,
         copy_heads,
-        ..
+        rank,
     } = &k.kernel
     else {
         anyhow::bail!("expected relational kernel")
@@ -203,7 +221,30 @@ pub(in crate::cartridge_compile::gpu_fit) fn verify(
     );
     let mut report = BTreeMap::new();
     let forb = matrix("forbidden")?;
+    ensure!(forb.iter().all(|row| row.len() == block.hidden_dim), "forbidden width differs");
+    let active_gate_only = block.num_q_heads > 1
+        && block.query_layout.head_gate_row_offset(0, block.head_dim).is_some()
+        && copy_heads.len() == 1
+        && block.num_q_heads * block.head_dim + block.w_v_proj.nrows() + 2 * rank > block.hidden_dim;
+    let values: Vec<_> = (0..block.w_v_proj.nrows()).map(|i| block.w_v_proj.row(i)).collect();
+    let mut protected_gates = Vec::new();
+    let mut off_head_gates = Vec::new();
+    for h in 0..block.num_q_heads {
+        if let Some(offset) = block.query_layout.head_gate_row_offset(h, block.head_dim) {
+            let gates = if active_gate_only && h != copy_heads[0] {
+                &mut off_head_gates
+            } else {
+                &mut protected_gates
+            };
+            gates.extend((offset..offset + block.head_dim).map(|i| block.w_q_proj.row(i)));
+        }
+    }
+    let scaled = |column: &[f64]| -> Vec<f64> {
+        column.iter().zip(&block.input_norm_scale).map(|(u, g)| u * g).collect()
+    };
     let mut max_leak: f64 = 0.;
+    let mut max_off_head_gate_bf16: f64 = 0.;
+    let mut fp32_leaks = [0.; 4];
     for r in &k.receivers {
         let (mount, lo, _) = &prepared.allocated[r.leaf()];
         let e = comounted(manifest, mount.policy(), s.layer)
@@ -216,33 +257,31 @@ pub(in crate::cartridge_compile::gpu_fit) fn verify(
                 .iter()
                 .map(|row| half::bf16::from_f32(row[j]).to_f64())
                 .collect();
-            let norm = dot_f64(&column, &column).sqrt();
-            ensure!(norm > 0., "silent relational channel");
-            let scaled: Vec<_> = column
-                .iter()
-                .zip(&block.input_norm_scale)
-                .map(|(u, g)| u * g)
-                .collect();
-            let mut protected: Vec<_> = (0..block.w_v_proj.nrows())
-                .map(|i| block.w_v_proj.row(i))
-                .collect();
-            for h in 0..block.num_q_heads {
-                if let Some(offset) = block.query_layout.head_gate_row_offset(h, block.head_dim) {
-                    protected
-                        .extend((offset..offset + block.head_dim).map(|i| block.w_q_proj.row(i)));
-                }
-            }
-            for target in protected {
-                let scale = dot_f64(target, target).sqrt() * dot_f64(&scaled, &scaled).sqrt();
-                if scale > 0. {
-                    max_leak = max_leak.max(dot_f64(target, &scaled).abs() / scale);
-                }
-            }
-            for target in &forb {
-                ensure!(target.len() == column.len(), "forbidden width differs");
-                let scale = norm * dot_f64(target, target).sqrt();
-                if scale > 0. {
-                    max_leak = max_leak.max(dot_f64(target, &column).abs() / scale);
+            ensure!(dot_f64(&column, &column) > 0., "silent relational channel");
+            let scaled = scaled(&column);
+            max_leak = max_leak.max(max_projection_cosine(&values, &scaled))
+                .max(max_projection_cosine(&protected_gates, &scaled))
+                .max(max_projection_cosine(&forb, &column));
+            max_off_head_gate_bf16 = max_off_head_gate_bf16
+                .max(max_projection_cosine(&off_head_gates, &scaled));
+        }
+        if active_gate_only {
+            let (key, channel) = match r {
+                FitReceiver::Key { channel, .. } => ("key_down", *channel),
+                FitReceiver::Query { channel, .. } => ("query_down", *channel),
+                _ => anyhow::bail!("relational endpoint changed"),
+            };
+            let down = super::publish::rows(coefficients, &s.outputs[key], 2 * rank, block.hidden_dim)?;
+            for row in &down[2 * channel..2 * channel + 2] {
+                let column: Vec<_> = row.iter().map(|&v| f64::from(v)).collect();
+                let scaled = scaled(&column);
+                for (max, leak) in fp32_leaks.iter_mut().zip([
+                    projection_leak(&values, &scaled),
+                    projection_leak(&protected_gates, &scaled),
+                    projection_leak(&forb, &column),
+                    projection_leak(&off_head_gates, &scaled),
+                ]) {
+                    *max = f64::max(*max, leak);
                 }
             }
         }
@@ -250,6 +289,20 @@ pub(in crate::cartridge_compile::gpu_fit) fn verify(
     // BF16 roundoff can rotate a unit column by a few ulps. The executable must remain submerged.
     ensure!(max_leak<=0.008,"post-BF16 relational direction leaks into V, query-output gate or forbidden geometry: {max_leak}");
     report.insert("max_protected_cosine_bf16".into(), max_leak);
+    if active_gate_only {
+        let [value, gate, forbidden, off_head] = fp32_leaks;
+        ensure!(
+            value.max(gate).max(forbidden) < 1e-5,
+            "relational direction exceeds FP32 protection: V={value:.3e}, active Q gate={gate:.3e}, forbidden={forbidden:.3e}"
+        );
+        report.extend([
+            ("wv_leak_max".into(), value),
+            ("q_gate_leak_max".into(), gate),
+            ("forb_leak_max".into(), forbidden),
+            ("q_gate_off_head_leak_max".into(), off_head),
+            ("max_off_head_gate_cosine_bf16".into(), max_off_head_gate_bf16),
+        ]);
+    }
     for (name, positive, negative, background) in [
         (
             "fit",

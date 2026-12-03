@@ -305,5 +305,24 @@ pub(crate) fn allocate_neural_registers_with_kv_groups(
             }
         },
     );
-    finalize_register_plan(summary_res?, widened_slot_capacity, kv_group_sizes_by_gqa)
+    let summary = summary_res?;
+    let none = BTreeSet::new();
+    if !summary.wires.iter().any(|w| w.wire.rapid_omitted) {
+        return finalize_register_plan(summary, widened_slot_capacity, kv_group_sizes_by_gqa, &none);
+    }
+    // Only a mixed group changes the allocation. A whole-bank disable or a singleton
+    // keeps its historical physical coordinates and group numbering.
+    let original = finalize_register_plan(summary.clone(), widened_slot_capacity, kv_group_sizes_by_gqa, &none)?;
+    let mut isolated = BTreeSet::new();
+    for group in &original.coalesced_groups {
+        if group.member_wire_indices.iter().any(|&i| !original.allocated_wires[i].wire.rapid_omitted) {
+            isolated.extend(group.member_wire_indices.iter().copied()
+                .filter(|&i| original.allocated_wires[i].wire.rapid_omitted));
+        }
+    }
+    if isolated.is_empty() {
+        Ok(original)
+    } else {
+        finalize_register_plan(summary, widened_slot_capacity, kv_group_sizes_by_gqa, &isolated)
+    }
 }

@@ -94,7 +94,7 @@ pub(in crate::recipes) fn sql_fit_program(
                 FitKernel::NopeRelationalBridge {
                     rank: 1,
                     gqa_layer: gqa,
-                    copy_heads: (0..bridge.copy_head_count).collect(),
+                    copy_heads: bridge.native_copy_heads(),
                 },
                 vec![
                     FitReceiver::Key {

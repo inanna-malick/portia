@@ -31,6 +31,31 @@ def receiver(name, layer, hook, indices):
     return {"tensor": name, "layer": layer, "hook": hook, "history_indices": indices}
 
 
+class PairedPlacementTests(unittest.TestCase):
+    def test_paired_reader_uses_its_native_hook_and_cannot_average_away_a_guard_reversal(self):
+        from mech_interp.circuit_gpu_fitter.stage_forward.placement import _readability
+
+        histories, residual, pairs = [], [], []
+        for fold, world, delta in [("fit", "f0", (2., 0.)), ("fit", "f0", (4., 0.)),
+                                   ("fit", "f1", (1., 2.)), ("guard", "g0", (4., 0.)),
+                                   ("guard", "g0", (-1., 0.))]:
+            pairs.append((len(histories), len(histories) + 1))
+            for role, row in [("positive", delta), ("negative", (0., 0.))]:
+                histories.append({"fold": fold, "world_id": world, "pack": "p", "role": role})
+                residual.append(row)
+
+        def capture(fields):
+            self.assertEqual(fields, [receiver("residual", 3, "residual_after_attention", list(range(len(histories))))])
+            return histories, {"residual": torch.tensor(residual, dtype=torch.bfloat16)}
+
+        _, observed = _readability(capture, histories, 3, pairs)
+        self.assertEqual(observed["kind"], "paired_readability")
+        self.assertAlmostEqual(observed["worlds"]["f0"]["positive_projection"], 6 / 5**0.5)
+        self.assertAlmostEqual(observed["worlds"]["g0"]["positive_projection"], -2 / 5**0.5)
+        with self.assertRaisesRegex(ValueError, "incomplete or duplicate"):
+            _readability(capture, histories, 3, pairs[:-1])
+
+
 class ShutterAnchorTests(unittest.TestCase):
     def test_first_and_last_tokens_share_a_prime_and_reads_preserve_the_continuation(self):
         from contextlib import nullcontext

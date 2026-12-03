@@ -260,6 +260,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
             target_layer,
             jobs,
             worker_sharing,
+            max_batch_size,
             out_json,
         } => {
             let rewriter =
@@ -356,6 +357,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                 target_layer,
                 jobs,
                 worker_sharing,
+                max_batch_size,
                 rewriter: harvest_rewriter,
                 luna_concurrency,
                 ..OracleCaptureHarvestConfig::default()
@@ -468,6 +470,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
             followup_waves,
             jobs,
             worker_sharing,
+            max_batch_size,
             effective_self_check,
             structural_only,
             blind_schema,
@@ -578,9 +581,11 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                 max_total_nodes: max_nodes,
                 max_turns,
                 decode_preset,
+                decode_policy_override: None,
                 thinking_budget_policy,
                 jobs,
                 worker_sharing,
+                max_batch_size,
                 self_check: effective_self_check,
                 structural_only,
                 blind_schema,

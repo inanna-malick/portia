@@ -110,9 +110,12 @@ pub struct ProceduralTreeRunConfig {
     pub max_total_nodes: usize,
     pub max_turns: usize,
     pub decode_preset: NurseryDecodePreset,
+    /// Optional complete policy for API callers measuring controlled decodes.
+    pub decode_policy_override: Option<portia_runtime::TurnDecodePolicy>,
     pub thinking_budget_policy: Option<portia_runtime::ThinkingBudgetPolicy>,
     pub jobs: usize,
     pub worker_sharing: crate::WorkerSharing,
+    pub max_batch_size: Option<usize>,
     pub self_check: bool,
     pub structural_only: bool,
     pub blind_schema: bool,
@@ -126,7 +129,7 @@ pub struct ProceduralTreeRunConfig {
 
 impl ProceduralTreeRunConfig {
     pub fn decode_policy(&self) -> portia_runtime::TurnDecodePolicy {
-        let mut policy = self.decode_preset.policy();
+        let mut policy = self.decode_policy_override.unwrap_or_else(|| self.decode_preset.policy());
         if let Some(override_policy) = self.thinking_budget_policy {
             policy.thinking_budget_policy = override_policy;
         }
@@ -164,9 +167,11 @@ impl Default for ProceduralTreeRunConfig {
             max_total_nodes: 750,
             max_turns: DEFAULT_NURSERY_NODE_MAX_TURNS,
             decode_preset: NurseryDecodePreset::default(),
+            decode_policy_override: None,
             thinking_budget_policy: None,
             jobs: 1,
             worker_sharing: crate::WorkerSharing::default(),
+            max_batch_size: None,
             self_check: false,
             structural_only: false,
             blind_schema: false,
@@ -597,6 +602,8 @@ pub struct ProceduralTreeSweepReport<N = ScenarioNodeReceipt, F = ForensicFailur
     pub elapsed_sec: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_kv: Option<ParentKvCounts>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frontier_batch: Option<crate::FrontierBatchReceipt>,
     pub total_episodes: usize,
     pub overall: BucketStats,
     #[serde(default, skip_serializing_if = "Option::is_none")]

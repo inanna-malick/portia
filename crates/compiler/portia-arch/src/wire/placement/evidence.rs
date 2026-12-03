@@ -120,7 +120,7 @@ pub struct PlacementProbe {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SensorContrast {
-    /// Projection on the same fit-whitened, signed sensor in both arms.
+    /// Projection on the same Fit-only signed sensor axis in both arms.
     pub positive_projection: f64,
     pub negative_projection: f64,
 }
@@ -141,6 +141,14 @@ pub enum PhysicalPlacementMeasurement {
         readout_sha256: String,
         worlds: BTreeMap<String, SensorContrast>,
     },
+    /// The fit direction uses registered semantic pairs at the receiver's own hook.
+    /// Each Guard world reports its weakest pair, not a mean that can hide a reversal.
+    PairedReadability {
+        readout_sha256: String,
+        worlds: BTreeMap<String, SensorContrast>,
+    },
+    /// A valid physical capture with no identifiable Fit direction at this site.
+    DegenerateReadability,
     ActuatorTransmission {
         readout_sha256: String,
         motor_executable_sha256: String,
@@ -165,9 +173,13 @@ pub struct PlacementMeasurements {
     pub source: PlacementMeasurementSource,
     pub topology: RecurrentLoopTopology,
     pub observations: Vec<PlacementObservation>,
+    /// Online placement eliminates alternatives on signed readability guards before
+    /// fitting their descendants. Historical complete studies retain their old objective.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub guarded_readability: bool,
 }
 
-/// A Rust-allocated, capacity-feasible assignment. Probe references are in authored DFS order.
+/// A Rust-allocated assignment. Probe references are in authored DFS order.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlacementAlternative {
@@ -184,6 +196,22 @@ pub struct PlacementMeasurementPlan {
 }
 
 impl PlacementObservation {
+    pub fn rejects_readability(&self, source: &PlacementMeasurementSource) -> Result<bool, String> {
+        self.scores(source)?;
+        match &self.measurement {
+            PhysicalPlacementMeasurement::Readability { worlds, .. }
+            | PhysicalPlacementMeasurement::PairedReadability { worlds, .. } => {
+                let cohort = source.cohort(&self.probe.rule)?;
+                Ok(cohort.guard_worlds.iter().any(|world| {
+                    let pair = &worlds[world];
+                    pair.positive_projection <= pair.negative_projection
+                }))
+            }
+            PhysicalPlacementMeasurement::DegenerateReadability => Ok(true),
+            PhysicalPlacementMeasurement::ActuatorTransmission { .. } => Ok(false),
+        }
+    }
+
     pub fn scores(&self, source: &PlacementMeasurementSource) -> Result<(f64, f64), String> {
         if !is_valid_sha256_hex(&self.probe.allocation_sha256)
             || self.probe.rule.trim().is_empty()
@@ -206,6 +234,9 @@ impl PlacementObservation {
                     PhysicalPlacementMeasurement::Readability {
                         readout_sha256,
                         worlds,
+                    } | PhysicalPlacementMeasurement::PairedReadability {
+                        readout_sha256,
+                        worlds,
                     } => {
                         if self.probe.role != OrganRole::Readability
                             || worlds.len() != expected
@@ -219,6 +250,8 @@ impl PlacementObservation {
                         let r = worlds.get(world).ok_or("missing sensor world")?;
                         r.positive_projection - r.negative_projection
                     }
+                    PhysicalPlacementMeasurement::DegenerateReadability if self.probe.role == OrganRole::Readability => 0.,
+                    PhysicalPlacementMeasurement::DegenerateReadability => return Err("an actuator cannot report degenerate readability".into()),
                     PhysicalPlacementMeasurement::ActuatorTransmission {
                         readout_sha256,
                         motor_executable_sha256,
@@ -288,7 +321,8 @@ impl PlacementProfileReceipt {
         Ok(())
     }
 
-    /// Use the fit fold for selection; the guard fold can independently falsify the winner.
+    /// Rank eligible sites by Fit. Online profiles require positive independent readability
+    /// before a site is eligible. Historical complete profiles keep their original scoring.
     pub fn replay_selection(&self) -> Result<(usize, f64, f64), String> {
         let m = &self.measurements;
         validate_topology(m.topology)?;
@@ -307,6 +341,11 @@ impl PlacementProfileReceipt {
         // windows happen to have equal scalar margins.
         let mut contrasts = BTreeMap::new();
         for o in &m.observations {
+            if !m.guarded_readability && matches!(o.measurement,
+                PhysicalPlacementMeasurement::PairedReadability { .. } | PhysicalPlacementMeasurement::DegenerateReadability)
+            {
+                return Err("online readability disposition requires guarded placement".into());
+            }
             if let PhysicalPlacementMeasurement::ActuatorTransmission {
                 promote_token,
                 suppress_token,
@@ -330,6 +369,13 @@ impl PlacementProfileReceipt {
             .iter()
             .map(|o| o.scores(&m.source))
             .collect::<Result<Vec<_>, _>>()?;
+        let rejected = if m.guarded_readability {
+            m.observations.iter().enumerate().filter_map(|(i, o)| {
+                o.rejects_readability(&m.source).map(|rejects| rejects.then_some(i)).transpose()
+            }).collect::<Result<BTreeSet<_>, _>>()?
+        } else {
+            BTreeSet::new()
+        };
         let observations: BTreeSet<_> = m.observations.iter().map(|o| &o.probe).collect();
         if observations.len() != scores.len() {
             return Err("duplicate physical placement probe".into());
@@ -384,6 +430,9 @@ impl PlacementProfileReceipt {
                         }
                         let Some(id) = id else { continue };
                         let o = m.observations.get(id).ok_or("placement probe index outside measurement table")?;
+                        if rejected.contains(&id) {
+                            return Err("feasible placement uses a rejected sensor".into());
+                        }
                         if o.probe.rule != leaf.rule || o.probe.role != role || o.probe.site != site {
                             return Err("placement observation belongs to a different leaf, site or physical role".into());
                         }
@@ -417,7 +466,7 @@ impl PlacementProfileReceipt {
                 best = Some((index, fit, guard, steps));
             }
         }
-        if referenced.len() != scores.len() {
+        if referenced.len() + rejected.len() != scores.len() {
             return Err("unreferenced placement measurements".into());
         }
         best.map(|(i, f, g, _)| (i, f, g))

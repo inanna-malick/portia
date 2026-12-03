@@ -136,6 +136,20 @@ fn rollout_report_siblings_reuse_reference_trees_and_merge_measured_rows() -> Re
         assert_eq!(bundle["activations_safetensors_sha256"], activation_sha);
         assert_eq!(receipt.reference_trees_acquired, expected_fresh);
         assert_eq!(receipt.reference_trees_reused, bank.trees.len() - expected_fresh);
+        if worker_sharing == WorkerSharing::FrontierBatch {
+            let width = receipt.reference_frontier_batch.context("missing frontier acquisition receipt")?;
+            assert_eq!(width.effective_max_batch_size, jobs);
+            if expected_fresh == 0 {
+                assert_eq!(width.actual_max_batch_size, 0, "sealed trees must be reused without model calls");
+            } else {
+                assert!(width.actual_by_operation.prefill > 1, "reference capture did not batch activations");
+            }
+            if (1..bank.trees.len()).contains(&expected_fresh) {
+                assert_eq!(receipt.reference_companion_trees_replayed, 1);
+            } else {
+                assert_eq!(receipt.reference_companion_trees_replayed, 0);
+            }
+        }
         let expected = inputs.iter().map(|&i| (reports[i].1.clone(), bank_sha.clone())).collect::<BTreeMap<_,_>>();
         assert_eq!(fit.physical_histories.rollout_reports, expected);
         if !inputs.is_empty() {
@@ -174,6 +188,48 @@ fn rollout_report_siblings_reuse_reference_trees_and_merge_measured_rows() -> Re
         let serial = fs::read(dir.path().join(name))?;
         assert!(!serial.is_empty() && serial == fs::read(parallel.join(name))?, "{name} differs across jobs");
     }
+    // The same model, source bank and thinking cap use a distinct reference
+    // identity for stable frontier acquisition. Report changes never rekey it.
+    let frontier = WorkerSharing::FrontierBatch;
+    let batched = run("frontier", Some(&both), &[], 2, frontier, dir.path(), 4)?;
+    let with_reports = run("frontier-rollouts", Some(&both), &[0, 1], 2, frontier, dir.path(), 0)?;
+    assert_eq!(with_reports.0, batched.0 + with_reports.1.len());
+    assert_eq!(run("frontier-reordered", Some(&both), &[1, 0, 1], 2, frontier, dir.path(), 0)?, with_reports);
+
+    let sources = fs::read_dir(dir.path().join(".portia-reference-captures"))?
+        .map(|entry| -> Result<_> {
+            let path = entry?.path();
+            let source: serde_json::Value = serde_json::from_slice(&fs::read(path.join("source.json"))?)?;
+            Ok((path, source))
+        }).collect::<Result<Vec<_>>>()?;
+    assert_eq!(sources.len(), 2, "scalar and frontier acquisitions must never share saved rows");
+    let (path, source) = sources.iter().find(|(_, source)| source["reference_acquisition"]["kind"] == "frontier_batch")
+        .context("missing bound frontier source")?;
+    assert_eq!(source["version"], 5);
+    assert_eq!(source["numerical_backend_sha256"].as_array().unwrap().len(), 1);
+    assert!(portia_core::provenance::is_valid_sha256_hex(
+        source["numerical_backend_sha256"][0].as_str().unwrap(),
+    ));
+    assert_eq!(source["reference_acquisition"]["effective_max_batch_size"], 2);
+    assert_eq!(source["reference_acquisition"]["cohorts"].as_array().unwrap().len(), 2);
+
+    // Lose one tree after a completed run. Its sealed peer participates in
+    // the same lanes again, but its original checkpoint is never replaced.
+    let missing = path.join("tree_0001");
+    let original_commit = fs::read(missing.join("complete.json"))?;
+    let peer = path.join("tree_0000");
+    let peer_commit = fs::read(peer.join("complete.json"))?;
+    let capture_path = dir.path().join("frontier.json");
+    let original_json = fs::read(&capture_path)?;
+    fs::remove_dir_all(&missing)?;
+    for lane in 0..2 {
+        let trace = crate::worker_pool::worker_slot_trace_jsonl(Some(&dir.path().join("frontier.trace.jsonl")), lane, 2).unwrap();
+        fs::remove_file(trace)?;
+    }
+    assert_eq!(run("frontier", Some(&both), &[], 2, frontier, dir.path(), 1)?, batched);
+    assert_eq!(fs::read(capture_path)?, original_json);
+    assert_eq!(fs::read(missing.join("complete.json"))?, original_commit);
+    assert_eq!(fs::read(peer.join("complete.json"))?, peer_commit);
     Ok(())
 }
 
@@ -199,7 +255,7 @@ fn assert_physical_launches(trace: &Path, jobs: usize, worker_sharing: WorkerSha
         }
     }
     let expected_processes = match worker_sharing {
-        WorkerSharing::SharedVram => 1,
+        WorkerSharing::Auto | WorkerSharing::SharedVram | WorkerSharing::FrontierBatch => 1,
         WorkerSharing::ProcessPerJob => jobs,
     };
     assert_eq!(launches, expected_processes);

@@ -164,23 +164,8 @@ class _TokenGeneration:
             self.tokenizer.encode(text, add_special_tokens=False)
         ]
         self._mount_bank(bank)
-        slot.phase = _pkg._QWEN_PHASE_LEASED  # type: ignore[attr-defined]
         try:
-            self.active_ll_matcher, self._active_grammar_span_key = None, None
-            slot.span_error = None
-            self._utf8_incremental_decoder().reset()
-            if do_reset:
-                slot.past_key_values, slot.last_logits = None, None
-                slot.mux_state = None
-                slot.mux_spec_sha256 = None
-                slot.kv_banks_sha256 = None
-                slot.poison_reason = None  # type: ignore[attr-defined]
-                slot.session_token_ids.clear()
-                if hasattr(slot, "session_token_banks"):
-                    slot.session_token_banks.clear()
-                slot.last_step_token_ids.clear()
-                slot.last_captured_layers.clear()
-                self._clear_model_rope_on_reset(slot)
+            self._begin_prefill(slot, do_reset)
             forwarded: list[int] = []
             for batch in batches:
                 ids = [int(t) for t in batch]
@@ -192,6 +177,24 @@ class _TokenGeneration:
             return forwarded
         except BaseException as exc:
             raise self._poison_slot(slot, "prefill", exc)
+
+    def _begin_prefill(self, slot: _KvSlotState, reset_kv: bool) -> None:
+        slot.phase = _pkg._QWEN_PHASE_LEASED
+        slot.active_ll_matcher, slot.active_grammar_span_key = None, None
+        slot.span_error = None
+        self._utf8_incremental_decoder().reset()
+        if reset_kv:
+            slot.past_key_values, slot.last_logits = None, None
+            slot.mux_state = None
+            slot.mux_spec_sha256 = None
+            slot.kv_banks_sha256 = None
+            slot.poison_reason = None
+            slot.session_token_ids.clear()
+            if hasattr(slot, "session_token_banks"):
+                slot.session_token_banks.clear()
+            slot.last_step_token_ids.clear()
+            slot.last_captured_layers.clear()
+            self._clear_model_rope_on_reset(slot)
 
     def _clear_model_rope_on_reset(self, slot: _KvSlotState) -> None:
         self._write_model_rope_deltas(None)
@@ -380,18 +383,50 @@ class _TokenGeneration:
         capture_residual: bool = False,
     ) -> tuple[int, str]:
         del _pen
-        if seed is not None and (type(seed) is not int or not 0 <= seed < 2**64):
-            raise ValueError("sample_token seed must be an unsigned 64-bit integer")
+        self._validate_sample_seed(seed)
         _, active_id = self._ensure_kv_slot_table()
         slot = self._current_slot()
         self._assert_slot_not_poisoned(slot, active_id)
         resolved_bank = _pkg.resolve_fallback_bank_key(bank, getattr(self, "cartridges", {}), getattr(self, "_verified_release", None))
+        self._check_sample_span(bank, phase, grammar_spec)
+        if self._sample_needs_refresh(slot, resolved_bank, capture_layers, capture_residual):
+            if capture_layers:
+                self.capture_layers_during(
+                    capture_layers, capture_residual, lambda: self.refresh_slot_last_logits(resolved_bank)
+                )
+            else:
+                self.refresh_slot_last_logits(resolved_bank)
+        self._begin_sample_span(bank, phase, grammar_spec)
+        self._mount_bank(bank)
+        logits = (
+            slot.last_logits.detach().float().clone()
+            if getattr(slot.last_logits.device, "type", "cpu") == "cuda"
+            else slot.last_logits.detach().to("cpu", dtype=self.torch.float32).clone()
+        )
+        if slot.active_ll_matcher is not None:
+            logits = self._apply_ll_bitmask(slot.active_ll_matcher, logits)
+        return self._finish_sample_token(
+            slot, phase, logits, allowed_token_ids, temperature=temperature, top_p=top_p, min_p=min_p, seed=seed
+        )
+
+    @staticmethod
+    def _validate_sample_seed(seed: int | None) -> None:
+        if seed is not None and (type(seed) is not int or not 0 <= seed < 2**64):
+            raise ValueError("sample_token seed must be an unsigned 64-bit integer")
+
+    def _check_sample_span(self, bank: Any, phase: str, grammar_spec: Any) -> tuple[str, str]:
+        slot = self._current_slot()
         bank_key = _pkg.canonical_manifest_bank(bank)
         cur_span_key = (bank_key, str(phase))
-        is_new_span = cur_span_key != slot.active_grammar_span_key
-        if not is_new_span and grammar_spec is None and slot.span_error is not None:
+        if cur_span_key == slot.active_grammar_span_key and grammar_spec is None and slot.span_error is not None:
             raise RuntimeError(slot.span_error)
-        if (
+        return cur_span_key
+
+    @staticmethod
+    def _sample_needs_refresh(
+        slot: _KvSlotState, resolved_bank: str, capture_layers: list[int] | None, capture_residual: bool
+    ) -> bool:
+        return bool(slot.session_token_ids) and (
             slot.last_logits is None
             or getattr(slot, "last_logits_bank", "Base") != resolved_bank
             or any(
@@ -399,15 +434,15 @@ class _TokenGeneration:
                 or (capture_residual and "residual" not in slot.last_captured_layers[str(layer)])
                 for layer in capture_layers or ()
             )
-        ) and slot.session_token_ids:
-            if capture_layers:
-                self.capture_layers_during(
-                    capture_layers, capture_residual, lambda: self.refresh_slot_last_logits(resolved_bank)
-                )
-            else:
-                self.refresh_slot_last_logits(resolved_bank)
+        )
+
+    def _begin_sample_span(self, bank: Any, phase: str, grammar_spec: Any) -> None:
+        slot = self._current_slot()
         if slot.last_logits is None:
             raise RuntimeError("sample_token called before any prefill")
+        cur_span_key = self._check_sample_span(bank, phase, grammar_spec)
+        bank_key = cur_span_key[0]
+        is_new_span = cur_span_key != slot.active_grammar_span_key
         slot.active_grammar_span_key = cur_span_key
         if is_new_span:
             slot.active_ll_matcher = None
@@ -418,16 +453,13 @@ class _TokenGeneration:
             self.mount_grammar_cartridge(mg)
         elif grammar_spec is not None:
             self.mount_grammar_cartridge(grammar_spec)
-        self._mount_bank(bank)
-        logits = (
-            slot.last_logits.detach().float().clone()
-            if getattr(slot.last_logits.device, "type", "cpu") == "cuda"
-            else slot.last_logits.detach().to("cpu", dtype=self.torch.float32).clone()
-        )
+
+    def _finish_sample_token(
+        self, slot: _KvSlotState, phase: str, logits: Any, allowed_token_ids: list[int] | None,
+        *, temperature: float | None, top_p: float | None, min_p: float | None, seed: int | None,
+    ) -> tuple[int, str]:
         matcher = slot.active_ll_matcher
-        if matcher is not None:
-            logits = self._apply_ll_bitmask(matcher, logits)
-        elif allowed_token_ids is not None:
+        if matcher is None and allowed_token_ids is not None:
             if not (valid_tids := [int(t) for t in allowed_token_ids if 0 <= int(t) < int(logits.shape[-1])]):
                 raise ValueError("Empty allowed token set after applying generation constraints")
             masked = logits.clone().fill_(float("-inf"))

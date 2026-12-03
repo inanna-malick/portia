@@ -149,13 +149,7 @@ impl WorkerTransport for SharedStdioWorkerHandle {
             capture_sites: eff.sites.clone(),
             capture_residual: eff.values.includes_residual(),
         };
-        let resp = {
-            let mut guard = self
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.query_stdio_worker_on_slot(Some(&self.kv_slot), &req)?
-        };
+        let resp = self.query_slot_forward(req)?;
         match resp {
             WorkerResponse::Prefilled {
                 token_ids,
@@ -192,13 +186,7 @@ impl WorkerTransport for SharedStdioWorkerHandle {
             capture_sites: Vec::new(),
             capture_residual: false,
         };
-        let resp = {
-            let mut guard = self
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.query_stdio_worker_on_slot(Some(&self.kv_slot), &req)?
-        };
+        let resp = self.query_slot_forward(req)?;
         match resp {
             WorkerResponse::Prefilled {
                 token_ids,
@@ -224,10 +212,9 @@ impl WorkerTransport for SharedStdioWorkerHandle {
         batches: &[Vec<u32>],
         kv_disposition: KvPrefillDisposition,
     ) -> Result<()> {
-        self.inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .prefill_token_batches_on_slot(Some(&self.kv_slot), bank, pen, batches, kv_disposition)
+        let request = super::super::connection::prefill_token_batch_request(bank, pen, batches, kv_disposition);
+        let response = self.query_slot_forward(request)?;
+        super::super::connection::accept_prefill_token_batches(response, batches)
     }
 
     fn sample_token(
@@ -247,13 +234,7 @@ impl WorkerTransport for SharedStdioWorkerHandle {
             allowed_token_ids,
             grammar_spec,
         };
-        let resp = {
-            let mut guard = self
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.query_stdio_worker_on_slot(Some(&self.kv_slot), &req)?
-        };
+        let resp = self.query_slot_forward(req)?;
         match resp {
             WorkerResponse::SampledToken {
                 token_id,
@@ -300,13 +281,7 @@ impl WorkerTransport for SharedStdioWorkerHandle {
             capture_sites: eff.sites.clone(),
             capture_residual: eff.values.includes_residual(),
         };
-        let resp = {
-            let mut guard = self
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.query_stdio_worker_on_slot(Some(&self.kv_slot), &req)?
-        };
+        let resp = self.query_slot_forward(req)?;
         match resp {
             WorkerResponse::ConsumedToken {
                 token_ids,

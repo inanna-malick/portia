@@ -66,6 +66,8 @@ def _sanitize_wire_provenance(engine: Any, raw_prov: dict[str, Any], hello_paylo
     out["actual_model_loaded"] = bool(out["actual_model_loaded"])
     if "effective_tokenizer_sha256" in raw_prov:
         out["effective_tokenizer_sha256"] = raw_prov["effective_tokenizer_sha256"]
+    if (numeric_sha := getattr(engine, "numerical_backend_sha256", None)) is not None:
+        out["numerical_backend_sha256"] = numeric_sha
     if raw_prov.get("bank_release") is not None:
         out["bank_release"] = raw_prov["bank_release"]
     compat = raw_prov.get("compatibility_key")
@@ -103,6 +105,10 @@ def handle_worker_request(engine: LiveQwen35Engine, req: dict[str, Any]) -> dict
             "provenance": prov,
             "available_banks": sorted(b for b in getattr(engine, "cartridges", {}).keys() if b != "Base"),
         }
+        if "frontier_slot_batch" in (hello_payload or {}).get("capabilities", ()):
+            from .frontier import recommended_width
+
+            response["frontier_max_batch_size"] = recommended_width(engine)
         if op == "runtime_metadata":
             include = req.get("include_installed_substrate", False)
             if type(include) is not bool:
@@ -122,6 +128,10 @@ def handle_worker_request(engine: LiveQwen35Engine, req: dict[str, Any]) -> dict
             expected_sha256=req.get("expected_sha256"),
             expected_recurrent_shutter_sha256=req.get("expected_recurrent_shutter_sha256"),
         )
+    if op in ("frontier_slot_batch", "generate_raw_tokens_slots_batch"):
+        from .frontier import run_frontier_batch
+
+        return run_frontier_batch(engine, req, _resolve_capture_layers)
     if op == "generate_deflated_siblings":
         return generate_deflated_siblings_qwen(engine, req)
     if op == "generate_raw_tokens":

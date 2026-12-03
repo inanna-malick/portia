@@ -1,5 +1,44 @@
 use super::*;
 
+pub(super) fn prefill_token_batch_request(
+    bank: CartridgeBank,
+    pen: PenOwner,
+    batches: &[Vec<u32>],
+    kv_disposition: KvPrefillDisposition,
+) -> WorkerRequest {
+    WorkerRequest::Prefill {
+        bank,
+        pen,
+        text: NormalizedWireChunk::from_user_prompt_envelope(""),
+        token_batches: batches.to_vec(),
+        reset_kv: kv_disposition.should_reset_kv(),
+        capture_layers: Vec::new(),
+        capture_sites: Vec::new(),
+        capture_residual: false,
+    }
+}
+
+pub(super) fn accept_prefill_token_batches(
+    response: WorkerResponse,
+    batches: &[Vec<u32>],
+) -> Result<()> {
+    match response {
+        WorkerResponse::Prefilled { token_ids, .. }
+            if token_ids.iter().eq(batches.iter().flatten()) =>
+        {
+            Ok(())
+        }
+        WorkerResponse::Prefilled { .. } => Err(WorkerFatalError::ProtocolMismatch(
+            "worker acknowledged different replay token IDs".into(),
+        )
+        .into()),
+        other => Err(WorkerFatalError::ProtocolMismatch(format!(
+            "expected Prefilled response, got {other:?}"
+        ))
+        .into()),
+    }
+}
+
 impl StdioQwenWorkerClient {
     pub(super) fn send_raw_rpc_on_slot(
         &mut self,
@@ -61,6 +100,13 @@ impl StdioQwenWorkerClient {
                 .get("executable_ready")
                 .and_then(serde_json::Value::as_bool);
         }
+        if matches!(req, WorkerRequest::RuntimeMetadata { .. }) {
+            self.frontier_max_batch_size = val
+                .get("frontier_max_batch_size")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|cap| usize::try_from(cap).ok())
+                .filter(|cap| *cap > 0);
+        }
         let response: WorkerResponse =
             serde_json::from_value(val).map_err(|e| WorkerFatalError::InvalidWireJson {
                 raw: resp_line,
@@ -118,31 +164,8 @@ impl StdioQwenWorkerClient {
         batches: &[Vec<u32>],
         kv_disposition: KvPrefillDisposition,
     ) -> Result<()> {
-        let request = WorkerRequest::Prefill {
-            bank,
-            pen,
-            text: NormalizedWireChunk::from_user_prompt_envelope(""),
-            token_batches: batches.to_vec(),
-            reset_kv: kv_disposition.should_reset_kv(),
-            capture_layers: Vec::new(),
-            capture_sites: Vec::new(),
-            capture_residual: false,
-        };
-        match self.query_stdio_worker_on_slot(slot, &request)? {
-            WorkerResponse::Prefilled { token_ids, .. }
-                if token_ids.iter().eq(batches.iter().flatten()) =>
-            {
-                Ok(())
-            }
-            WorkerResponse::Prefilled { .. } => Err(WorkerFatalError::ProtocolMismatch(
-                "worker acknowledged different replay token IDs".into(),
-            )
-            .into()),
-            other => Err(WorkerFatalError::ProtocolMismatch(format!(
-                "expected Prefilled response, got {other:?}"
-            ))
-            .into()),
-        }
+        let request = prefill_token_batch_request(bank, pen, batches, kv_disposition);
+        accept_prefill_token_batches(self.query_stdio_worker_on_slot(slot, &request)?, batches)
     }
 
     pub fn clone_kv_slot(&mut self, src_slot: &str, dst_slot: &str) -> Result<bool> {

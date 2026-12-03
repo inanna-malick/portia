@@ -1,0 +1,393 @@
+//! Scalar, serialized shared and true frontier equivalence on a real CPU checkpoint.
+mod capture;
+mod worlds;
+
+use crate::nursery_cmd::scenario_tree::{
+    run_procedural_nursery_tree_sweep, NurseryScenarioBankJson, ParentKvCounts,
+    ProceduralTreeRunConfig, ProceduralTreeSweepReport, ScenarioNodeReceipt,
+    NURSERY_SCENARIO_BANK_SCHEMA_V4,
+};
+use crate::WorkerSharing;
+use anyhow::{ensure, Context, Result};
+use portia_core::{relay::RelayPhase, CartridgeBank, CartridgeRequestSpec, Mode};
+use portia_nursery::procedural_sql::{NurseryDialect, WorldPartition};
+use portia_runtime::{EpisodeSpanKind, ThinkingSampling, TurnDecodePolicy};
+use serde::Deserialize;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+const FAMILY: &str = "Qwen/Qwen3.5-0.8B";
+const CPU_ENV: &[(&str, &str)] = &[
+    ("CUDA_VISIBLE_DEVICES", "-1"),
+    ("PORTIA_DEVICE", "cpu"),
+    ("PORTIA_DTYPE", "float32"),
+    ("OMP_NUM_THREADS", "1"),
+    ("MKL_NUM_THREADS", "1"),
+    ("TOKENIZERS_PARALLELISM", "false"),
+    ("HF_HUB_OFFLINE", "1"),
+    ("TRANSFORMERS_OFFLINE", "1"),
+];
+const ARMS: [(usize, WorkerSharing); 4] = [
+    (1, WorkerSharing::Auto),
+    (8, WorkerSharing::SharedVram),
+    (8, WorkerSharing::FrontierBatch),
+    (8, WorkerSharing::Auto),
+];
+
+struct Fixture {
+    checkpoint: PathBuf,
+    cartridge: CartridgeRequestSpec,
+    command: String,
+    traces: PathBuf,
+    bank: NurseryScenarioBankJson,
+}
+
+impl Fixture {
+    fn new(root: &Path) -> Result<Self> {
+        let (trees, lexicon) = worlds::trees()?;
+        let bank = NurseryScenarioBankJson {
+            schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V4.into(),
+            partition: WorldPartition::CalibrationTrain,
+            channel: worlds::CHANNEL,
+            seed: worlds::SEED,
+            trees: trees.into(),
+            surface: None,
+            luna_seal: None,
+            selected_prompt_surface: None,
+            rewriter_model: None,
+            canonical_intents_by_tree: Default::default(),
+        };
+        let checkpoint = root.join("models--Qwen--Qwen3.5-0.8B/snapshots/frontier-fixture");
+        let traces = checkpoint.parent().unwrap().join("forward-traces");
+        fs::create_dir_all(&traces)?;
+        let manifest = root.join("banks.json");
+        let tables = root.join("tables.json");
+        fs::write(&tables, serde_json::to_vec(&lexicon)?)?;
+        let scripts = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../scripts/tests/hf_release")
+            .canonicalize()?;
+        let entry = scripts.join("frontier_sql.py");
+        let python = std::env::var("PORTIA_PYTHON").unwrap_or_else(|_| "python3".into());
+        let run_python = |args: &[&Path]| -> Result<()> {
+            let output = Command::new(&python)
+                .arg(&entry)
+                .args(args)
+                .envs(CPU_ENV.iter().copied())
+                .output()?;
+            ensure!(
+                output.status.success(),
+                "fixture Python failed ({})\n{}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Ok(())
+        };
+        run_python(&[&checkpoint, &manifest, &tables])?;
+        run_python(&[Path::new("check-banks"), &checkpoint, &manifest])?;
+        let mut args = vec!["env".to_owned()];
+        args.extend(CPU_ENV.iter().map(|(k, v)| format!("{k}={v}")));
+        for name in ["PORTIA_SCRIPTS_DIR", "PYTHONPATH"] {
+            args.push(format!("{name}={}", scripts.display()));
+        }
+        args.extend([
+            python,
+            entry.display().to_string(),
+            "serve".into(),
+            "--model-path".into(),
+            checkpoint.display().to_string(),
+            "--model-family".into(),
+            FAMILY.into(),
+            "--cartridge-json".into(),
+            manifest.display().to_string(),
+        ]);
+        let command = shlex::try_join(args.iter().map(String::as_str))?;
+        let cartridge = CartridgeRequestSpec::ExplicitFile(manifest);
+        Ok(Self {
+            checkpoint,
+            cartridge,
+            command,
+            traces,
+            bank,
+        })
+    }
+
+    fn forward_traces(&self) -> Result<Vec<Forward>> {
+        let files = fs::read_dir(&self.traces)?.collect::<std::io::Result<Vec<_>>>()?;
+        // A capable worker should load exactly one model in each of the four allocations.
+        assert_eq!(
+            files.len(),
+            1,
+            "expected one physical model process, got {files:?}"
+        );
+        let path = files[0].path();
+        let mut traces = Vec::new();
+        for line in fs::read_to_string(&path)?.lines() {
+            traces.push(serde_json::from_str::<Forward>(line)?);
+        }
+        fs::remove_file(path)?;
+        Ok(traces)
+    }
+
+    fn run(
+        &self,
+        jobs: usize,
+        worker_sharing: WorkerSharing,
+        sampling: ThinkingSampling,
+    ) -> Result<ProceduralTreeSweepReport> {
+        run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
+            dialect: NurseryDialect::Sqlite,
+            record_calibration_rollout: true,
+            model: FAMILY.into(),
+            cartridge: self.cartridge.clone(),
+            worker_cmd: Some(self.command.clone()),
+            seed: worlds::SEED,
+            channel: worlds::CHANNEL,
+            loaded_bank: Some(self.bank.clone()),
+            episodes: 2,
+            max_turns: 8,
+            jobs,
+            worker_sharing,
+            max_batch_size: (worker_sharing == WorkerSharing::FrontierBatch).then_some(8),
+            structural_only: true,
+            decode_policy_override: Some(TurnDecodePolicy {
+                max_thinking_tokens: 3,
+                max_payload_tokens: 32,
+                thinking_sampling: sampling,
+                ..TurnDecodePolicy::WIND_TUNNEL_RAPID
+            }),
+            ..Default::default()
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct Forward {
+    op: String,
+    widths: Vec<[usize; 2]>,
+    lanes: Vec<Lane>,
+    status: String,
+    error: Option<String>,
+    capture_rows: usize,
+    masked_rows: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct Lane {
+    op: String,
+    phase: Option<String>,
+    source: Option<String>,
+    destination: Option<String>,
+    grammar: bool,
+}
+
+impl Lane {
+    fn payload_sample(&self) -> bool {
+        self.op == "sample_token" && self.phase.as_deref() == Some("PayloadBody")
+    }
+}
+
+impl Forward {
+    fn width(&self) -> usize {
+        self.widths.iter().map(|shape| shape[0]).max().unwrap_or(0)
+    }
+
+    fn decode_width(&self) -> usize {
+        self.widths
+            .iter()
+            .filter(|shape| shape[1] == 1)
+            .map(|shape| shape[0])
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn max_width(traces: &[Self]) -> usize {
+        traces.iter().map(Self::width).max().unwrap_or(0)
+    }
+
+    fn ensure_ok(traces: &[Self]) {
+        for row in traces {
+            assert_ne!(
+                row.status, "error",
+                "{} {:?}: {:?}",
+                row.op, row.lanes, row.error
+            );
+        }
+    }
+}
+
+fn check_live(report: &ProceduralTreeSweepReport, traces: &[Forward], batched: bool) {
+    assert_eq!(
+        report.parent_kv,
+        Some(ParentKvCounts {
+            cold: 4,
+            resident: 4,
+            replayed: 0
+        }),
+        "failed rooms: {:?}",
+        report.retained_failures
+    );
+    let rooms: Vec<_> = report
+        .episodes
+        .iter()
+        .flat_map(|episode| &episode.nodes)
+        .collect();
+    assert_eq!(rooms.len(), 8);
+    assert_eq!(rooms.iter().map(|room| room.depth).max(), Some(2));
+    assert!(
+        rooms
+            .iter()
+            .all(|room| room.verdict.is_pass() && room.turns.len() >= 2),
+        "failed rooms: {:?}",
+        report.retained_failures
+    );
+    assert!(rooms
+        .iter()
+        .all(|room| room.turns.iter().all(|turn| turn.thinking_budget_forced)));
+    assert!(rooms
+        .iter()
+        .filter(|room| room.depth == 0)
+        .all(|room| room
+            .turns
+            .iter()
+            .any(|turn| turn.action.mode() == Mode::Probe
+                && turn.observation.contains("CREATE TABLE"))));
+    assert!(rooms.iter().all(|room| room
+        .turns
+        .iter()
+        .any(|turn| turn.action.mode() == Mode::Read && turn.observation.contains("row)"))));
+    for room in rooms {
+        let spans = &room.rollout.as_ref().expect("recorded room").spans;
+        assert!(spans
+            .iter()
+            .any(|s| s.resolved_bank == CartridgeBank::ThinkingStance && !s.token_ids.is_empty()));
+        assert!(spans
+            .iter()
+            .any(|s| s.resolved_bank == CartridgeBank::ModePayload(Mode::Read) && s.text == " *"));
+        assert!(spans
+            .iter()
+            .filter(|s| s.thinking_budget_forced)
+            .all(|s| s.token_ids == [248069]));
+    }
+    assert!(traces
+        .iter()
+        .any(|r| r.lanes.iter().any(|lane| lane.op == "clone_kv_slot"
+            && lane.source.is_some()
+            && lane.destination.is_some())));
+    Forward::ensure_ok(traces);
+    if batched {
+        let metrics = report
+            .frontier_batch
+            .as_ref()
+            .expect("missing frontier sweep receipt");
+        assert!(metrics.actual_by_operation.raw > 1 && metrics.actual_by_operation.constrained > 1);
+        assert_eq!(metrics.effective_max_batch_size, 8);
+        assert!(
+            traces.iter().any(|r| r.decode_width() > 1
+                && r.lanes.iter().any(|lane| lane.op == "generate_raw_tokens")),
+            "raw thinking never executed an actual [B,1] forward"
+        );
+        assert!(
+            traces.iter().any(|r| r.decode_width() > 1
+                && r.lanes
+                    .iter()
+                    .any(|lane| lane.payload_sample() && lane.grammar)),
+            "no real payload-grammar request executed an actual [B,1] forward"
+        );
+        assert!(
+            traces
+                .iter()
+                .any(|r| r.masked_rows > 1 && r.lanes.iter().any(Lane::payload_sample)),
+            "llguidance never applied two live parser masks in a payload sample batch"
+        );
+        assert!(Forward::max_width(traces) <= 8);
+    } else {
+        assert!(report.frontier_batch.is_none());
+        assert_eq!(Forward::max_width(traces), 1);
+    }
+}
+
+fn semantic_rooms(report: &ProceduralTreeSweepReport) -> Vec<ScenarioNodeReceipt> {
+    report
+        .episodes
+        .iter()
+        .flat_map(|episode| &episode.nodes)
+        .map(|room| ScenarioNodeReceipt {
+            elapsed_ms: 0,
+            worker_slot: 0,
+            ..room.clone()
+        })
+        .collect()
+}
+
+fn thoughts(report: &ProceduralTreeSweepReport) -> Vec<u32> {
+    report
+        .episodes
+        .iter()
+        .flat_map(|episode| &episode.nodes)
+        .flat_map(|room| &room.rollout.as_ref().unwrap().spans)
+        .filter(|span| {
+            matches!(
+                span.kind,
+                EpisodeSpanKind::AssistantRelaySpan {
+                    phase: RelayPhase::ThinkingBody,
+                    ..
+                }
+            )
+        })
+        .flat_map(|span| span.token_ids.iter().copied())
+        .collect()
+}
+
+#[test]
+fn eight_live_sql_rooms_match_scalar_shared_auto_and_frontier_on_real_hybrid_cpu() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let fixture = Fixture::new(temp.path())?;
+    let mut greedy = None;
+    for (name, sampling) in [
+        ("greedy", ThinkingSampling::GREEDY),
+        (
+            "seeded",
+            ThinkingSampling::new(0.65, 1., 0.02)
+                .unwrap()
+                .with_seed(419),
+        ),
+    ] {
+        let mut scalar = None;
+        for (jobs, mode) in ARMS {
+            let report = fixture
+                .run(jobs, mode, sampling)
+                .with_context(|| format!("{name} {mode:?} with {jobs} jobs"))?;
+            let traces = fixture.forward_traces()?;
+            check_live(
+                &report,
+                &traces,
+                jobs > 1 && mode != WorkerSharing::SharedVram,
+            );
+            if let Some(metrics) = &report.frontier_batch {
+                eprintln!("[frontier-fixture] {name} {mode:?} actual forward widths {:?}, masked payload lanes {}",
+                    metrics.actual_by_operation, traces.iter().map(|r| r.masked_rows).max().unwrap_or(0));
+            }
+            let rooms = semantic_rooms(&report);
+            if let Some((expected_rooms, expected_kv)) = &scalar {
+                assert_eq!(&rooms, expected_rooms, "{name} {mode:?}");
+                assert_eq!(&report.parent_kv, expected_kv);
+            } else {
+                let generated = thoughts(&report);
+                if let Some(greedy) = &greedy {
+                    assert_ne!(
+                        &generated, greedy,
+                        "seeded sampling did not exercise a different draw"
+                    );
+                } else {
+                    greedy = Some(generated);
+                }
+                scalar = Some((rooms, report.parent_kv));
+            }
+        }
+    }
+    capture::check(&fixture, temp.path())
+}

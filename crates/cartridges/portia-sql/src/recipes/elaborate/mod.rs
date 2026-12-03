@@ -27,11 +27,12 @@ fn fold_parallel(parts: Vec<Circuit>) -> Result<Circuit, V2CompilerError> {
 pub struct SqlRecipeHardware {
     pub d_model: usize,
     pub gqa: Result<GroupedQueryHeads, GroupedQueryHeadError>,
+    pub head_dim: usize,
 }
 
 impl From<&portia_arch::qwen_config::QwenCheckpointConfig> for SqlRecipeHardware {
     fn from(config: &portia_arch::qwen_config::QwenCheckpointConfig) -> Self {
-        Self { d_model: config.d_model, gqa: config.grouped_query_heads() }
+        Self { d_model: config.d_model, gqa: config.grouped_query_heads(), head_dim: config.head_dim }
     }
 }
 /// Elaborate and statically verify (`circuit.capture_plan()`) the composed
@@ -83,16 +84,17 @@ pub fn elaborate_sql_scale_circuit_plan(
 
     let ribbon_bridge = shared_ribbon_bridge_plan();
     let heads = if gated_gqa {
-        Some(hardware.gqa.map_err(|error| invalid(error.to_string()))?.query_count())
+        Some(hardware.gqa.map_err(|error| invalid(error.to_string()))?)
     } else {
         None
     };
-    let gqa_habit_unblend=heads.map(|q|{let mut plan=shared_gqa_habit_unblend_plan(scale_tier);plan.max_habit_heads=plan.max_habit_heads.min(q);plan});
+    let gqa_habit_unblend=heads.map(|q|{let mut plan=shared_gqa_habit_unblend_plan(scale_tier);plan.max_habit_heads=plan.max_habit_heads.min(q.query_count());plan});
     let deltanet_observation = relay_layers
         .next_deltanet
         .map(|_| shared_deltanet_observation_plan());
-    let relational_epistemic_bridge =
-        heads.map(shared_relational_epistemic_bridge_plan);
+    let relational_epistemic_bridge = heads.map(|heads| {
+        shared_relational_epistemic_bridge_plan(heads, hardware.head_dim, d_model)
+    });
     let mut orient_router = shared_orient_router_plan();
     orient_router.margin_assists = overlay.margin_assists;
     if let Some(s)=&stance {
@@ -107,7 +109,8 @@ pub fn elaborate_sql_scale_circuit_plan(
     }
     let mut shared_induction_ledges =
         shared_abstain_induction_ledges_for_tier_and_style(scale_tier, wire_style, &tokens);
-    let payload_diodes = shared_payload_span_diode_plan(&tokens);
+    let mut payload_diodes = shared_payload_span_diode_plan(&tokens);
+    payload_diodes.omit_probe_closer = wire_style.is_post_think();
     let (plan_ledges, payload_ledges): (Vec<_>, Vec<_>) = overlay
         .step_zero_induction_ledges
         .into_iter()
@@ -185,15 +188,22 @@ pub fn shared_deltanet_observation_plan() -> DeltaNetObservationPlan {
     }
 }
 
-pub fn shared_relational_epistemic_bridge_plan(
-    query_heads: usize,
+fn shared_relational_epistemic_bridge_plan(
+    heads: GroupedQueryHeads,
+    head_dim: usize,
+    d_model: usize,
 ) -> RelationalEpistemicBridgePlan {
     // Each signed key/read direction consumes one two-slot native pair.
-    let rank_r=1;
+    let rank_r = 1;
+    let query_heads = heads.query_count();
+    let kv_heads = query_heads / heads.queries_per_kv();
+    let protected_rows = query_heads.saturating_add(kv_heads).saturating_mul(head_dim);
     RelationalEpistemicBridgePlan {
         enabled: true,
         rank_r,
         copy_head_count: query_heads,
+        native_copy_head: (query_heads > 1 && protected_rows.saturating_add(2 * rank_r) > d_model)
+            .then_some(0),
         full_select_span_from_pos0: true,
         suppress_think_verification_weight: 0.5,
     }
@@ -230,6 +240,7 @@ pub fn shared_payload_span_diode_plan(tokens: &SqlRecipeTokens) -> PayloadSpanDi
     PayloadSpanDiodePlan {
         rollout_corrections: true,
         include_closers: true,
+        omit_probe_closer: false,
         close_token_id: tokens.newlines[0],
         write_openers: tokens.write_openers.to_vec(),
         base_payload_beta: 1.45,
@@ -266,6 +277,18 @@ pub(super) fn build_sql_scale_circuit(
             context: "build_sql_scale_circuit",
             reason: "d_model must be > 0".to_string(),
         });
+    }
+    if payload_diodes.omit_probe_closer && turn_framing.plan().is_some() {
+        return Err(V2CompilerError::WireIntegrity(
+            "only direct SQL framing may omit the generated Probe closer".into(),
+        ));
+    }
+    if relational_epistemic_bridge.is_some_and(|bridge| {
+        bridge.native_copy_head.is_some_and(|head| head >= bridge.copy_head_count)
+    }) {
+        return Err(V2CompilerError::WireIntegrity(
+            "native SQL copy head falls outside the declared head set".into(),
+        ));
     }
     let theta_orient = ChordalAngleRad::try_new(SQL_ORIENT_MICROTURN_RAD)?;
     let theta_ribbon = theta_orient;
@@ -398,7 +421,7 @@ pub(super) fn build_sql_scale_circuit(
         if let Some(bridge)=relational_epistemic_bridge.filter(|b|b.enabled) {
             let gqa=relay_layers.gqa()?;
             let source=gqa.get().checked_sub(1).ok_or_else(||V2CompilerError::WireIntegrity("relational S2 requires a preceding MLP".into()))?;
-            let bus=EpistemicBus::deterministic_bus(NonZeroU64::new(2).unwrap(),GqaWindow::new(LayerIndex::new(source),gqa)?,NonEmptyHeads::try_new(0..bridge.copy_head_count)?);
+            let bus=EpistemicBus::deterministic_bus(NonZeroU64::new(2).unwrap(),GqaWindow::new(LayerIndex::new(source),gqa)?,NonEmptyHeads::try_new(bridge.native_copy_heads())?);
             // DDL identifiers acquire keys in the tool message. SELECT identifiers
             // read that same syntactic-role channel under the payload bank.
             top_branches.push(bus.stamp(EpistemicAxis::SyntacticRole,mint_det_locus(),theta_ribbon).named("schema_identifier_key")
@@ -563,7 +586,10 @@ pub(super) fn build_sql_scale_circuit(
                 ));
             }
         }
-        if mode != Mode::Result && payload_diodes.include_closers {
+        if mode == Mode::Probe && payload_diodes.include_closers && payload_diodes.omit_probe_closer {
+            // Leave the retired closer's ordinal vacant so sibling source loci stay stable.
+            mint_det_locus();
+        } else if mode != Mode::Result && payload_diodes.include_closers {
             let org = Organ::ResidualRotation {
                 layer: dst_l,
                 target_dir: Vec::new(),

@@ -250,9 +250,12 @@ pub enum LabCommands {
         target_layer: Option<usize>,
         #[arg(long, default_value_t = 1)]
         jobs: usize,
-        /// Physical model processes for SQL evaluation and oracle capture.
-        #[arg(long, value_enum, default_value = "shared-vram")]
+        /// Qwen process and KV sharing for SQL evaluation and oracle capture.
+        #[arg(long, value_enum, default_value = "auto")]
         worker_sharing: crate::WorkerSharing,
+        /// Cap simultaneous Qwen frontier lanes (default selected by the worker).
+        #[arg(long, value_parser = clap::value_parser!(std::num::NonZeroUsize))]
+        max_batch_size: Option<std::num::NonZeroUsize>,
         /// Optional directory for blind interactive turn-by-turn scenario-path playtesting (initialize without `--playtest-mode`, then step with `--playtest-mode` + `--playtest-payload`).
         #[arg(long)]
         playtest_dir: Option<PathBuf>,

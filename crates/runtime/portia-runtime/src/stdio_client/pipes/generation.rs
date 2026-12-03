@@ -224,13 +224,7 @@ impl SharedStdioWorkerHandle {
             self.slot_closed = false;
         }
         let req = WorkerRequest::GenerateRawTokens { request };
-        let resp = {
-            let mut guard = self
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.query_stdio_worker_on_slot(Some(&self.kv_slot), &req)?
-        };
+        let resp = self.query_slot_forward(req)?;
         match resp {
             WorkerResponse::GeneratedRawTokens { reply } => Ok(reply),
             other => Err(WorkerFatalError::ProtocolMismatch(format!(

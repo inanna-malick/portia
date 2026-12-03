@@ -54,6 +54,8 @@ impl Contrast {
 struct RegisteredLeaf {
     contrast: Option<Contrast>,
     cursors: BTreeSet<String>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    semantic_pairs: BTreeSet<[String; 2]>,
 }
 
 pub(super) struct Registration {
@@ -69,6 +71,8 @@ pub(super) struct ProbeRequest<'a, 'f> {
     history_indices: Vec<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     contrast: Option<Contrast>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    semantic_pairs: Vec<[usize; 2]>,
 }
 
 fn digest(value: &impl Serialize) -> Result<String> {
@@ -79,23 +83,28 @@ fn digest(value: &impl Serialize) -> Result<String> {
 
 impl Registration {
     pub(super) fn new(layout: &OnlineLayout, candidates: &PlacementMeasurementPlan) -> Result<Self> {
-        Self::register(layout, candidates, None)
+        Self::register(layout, candidates, None, true)
     }
 
     /// Frozen v1 transactions preregistered the intersection of all selected rules.
-    pub(super) fn verify_frozen(layout: &OnlineLayout, candidates: &PlacementMeasurementPlan, source: &PlacementMeasurementSource) -> Result<()> {
+    pub(super) fn verify_frozen(layout: &OnlineLayout, candidates: &PlacementMeasurementPlan, source: &PlacementMeasurementSource, guarded: bool) -> Result<()> {
         let shared = match &source.cohorts {
             PlacementCohorts::Shared(cohort) => Some(cohort),
             PlacementCohorts::PerRule { .. } => None,
         };
-        ensure!(Self::register(layout, candidates, shared)?.source == *source,
+        ensure!(Self::register(layout, candidates, shared, guarded)?.source == *source,
             "archived placement used different registered worlds or cursors");
         Ok(())
     }
 
-    fn register(layout: &OnlineLayout, candidates: &PlacementMeasurementPlan, historical_shared: Option<&PlacementCohort>) -> Result<Self> {
+    fn register(layout: &OnlineLayout, candidates: &PlacementMeasurementPlan, historical_shared: Option<&PlacementCohort>, guarded: bool) -> Result<Self> {
         let evidence = &layout.evidence;
         let histories = &evidence.physical_histories;
+        let semantic_sensors = if guarded {
+            evidence.semantic_sensor_pairs(&layout.program, &layout.allocation)?
+        } else {
+            BTreeMap::new()
+        };
         let mut folds = BTreeMap::new();
         let mut rules = BTreeMap::new();
         for probe in &candidates.probes {
@@ -171,11 +180,15 @@ impl Registration {
                 }
                 corpus.insert(world, (fold, world_cursors));
             }
+            let semantic_pairs = semantic_sensors.get(&rule).into_iter().flatten().map(|[p, n]| {
+                let digest = |i| tape_digests.get(i).cloned().context("semantic pair absent from placement tape registration");
+                Ok([digest(p)?, digest(n)?])
+            }).collect::<Result<_>>()?;
             let cohort = register_cohort(&rule, role, contrast.map(|c| (c.promote, c.suppress)),
-                &layout.checkpoint, installed, hook, &corpus).with_context(|| format!("{rule}: signed physical placement registration"))?;
+                &layout.checkpoint, installed, hook, &corpus, &semantic_pairs).with_context(|| format!("{rule}: signed physical placement registration"))?;
             rule_cohorts.insert(rule.clone(), cohort);
             let cursors = corpus.into_values().flat_map(|(_, hashes)| hashes).collect();
-            leaves.insert(rule, RegisteredLeaf { contrast, cursors });
+            leaves.insert(rule, RegisteredLeaf { contrast, cursors, semantic_pairs });
         }
         let cohorts = if let Some(historical) = historical_shared {
             let worlds_sha256 = digest(&(&folds, shared_corpus))?;
@@ -205,7 +218,9 @@ impl Registration {
             if leaf.cursors.contains(&cursor) { ordinals.entry(cursor).or_insert(ordinal); }
         }
         ensure!(ordinals.len() == leaf.cursors.len(), "{}: candidate forward omitted registered placement cursors", probe.rule);
+        let positions: BTreeMap<_, _> = ordinals.keys().enumerate().map(|(i, sha)| (sha, i)).collect();
+        let semantic_pairs = leaf.semantic_pairs.iter().map(|[p, n]| [positions[p], positions[n]]).collect();
         let history_indices = ordinals.into_values().collect();
-        Ok(ProbeRequest { schema_version: "portia-stage-placement-probe-v1", forward, probe, history_indices, contrast: leaf.contrast })
+        Ok(ProbeRequest { schema_version: "portia-stage-placement-probe-v1", forward, probe, history_indices, contrast: leaf.contrast, semantic_pairs })
     }
 }

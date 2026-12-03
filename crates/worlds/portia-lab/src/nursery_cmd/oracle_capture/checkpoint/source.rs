@@ -1,6 +1,6 @@
 //! Bind recovery to the executable, worker, checkpoint and exact materialized work units.
 use super::super::{
-    procedural::ProceduralHarvestWorkUnit, CaptureWorker, HarvestGeometrySetup, OracleCaptureHarvestConfig,
+    parallel::frontier::ReferenceAcquisition, procedural::ProceduralHarvestWorkUnit, CaptureWorker, HarvestGeometrySetup, OracleCaptureHarvestConfig,
 };
 use anyhow::Result;
 #[cfg(not(target_os = "linux"))]
@@ -27,9 +27,12 @@ pub(in crate::nursery_cmd::oracle_capture) fn checkpoint_files(path: &Path) -> R
 pub(super) struct Source {
     version: u32,
     reference_decode_policy: portia_runtime::TurnDecodePolicy,
+    reference_acquisition: ReferenceAcquisition,
     executable: String,
     workers: BTreeSet<String>,
-    // The job-to-worker schedule does not change the run digest.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    numerical_backend_sha256: BTreeSet<String>,
+    // Worker assignments are diagnostic. The measured frontier cohort order is bound above.
     #[serde(skip)]
     pub(super) worker_slots: BTreeMap<usize, String>,
     checkpoint: InstalledSubstrate,
@@ -46,6 +49,7 @@ impl Source {
         setup: &HarvestGeometrySetup,
         cfg: &OracleCaptureHarvestConfig,
         units: &[ProceduralHarvestWorkUnit],
+        reference_acquisition: &ReferenceAcquisition,
         workers: impl IntoIterator<Item = (usize, &'a mut W)>,
     ) -> Result<Self> {
         anyhow::ensure!(cfg.reference_bank_sha256.as_deref().is_none_or(portia_core::provenance::is_valid_sha256_hex),
@@ -59,6 +63,7 @@ impl Source {
             None => InstalledSubstrate::read(&setup.checkpoint_dir)?,
         };
         let mut known_invocations = true;
+        let mut numerical_backend_sha256 = BTreeSet::new();
         let mut worker_slots = BTreeMap::new();
         let mut producers = BTreeMap::<u32, String>::new();
         for (slot, lane) in workers {
@@ -67,6 +72,11 @@ impl Source {
                     std::collections::btree_map::Entry::Occupied(entry) => return Ok(entry.get().clone()),
                     std::collections::btree_map::Entry::Vacant(entry) => entry,
                 };
+                if let Some(backend) = &worker.provenance.numerical_backend_sha256 {
+                    anyhow::ensure!(portia_core::provenance::is_valid_sha256_hex(backend),
+                        "capture worker reported an invalid numerical backend digest");
+                    numerical_backend_sha256.insert(backend.clone());
+                }
                 let portable = worker.launch_command().map(|args|
                     super::worker::portable_source(args, &worker.provenance, &setup.checkpoint_dir, &checkpoint.sha256)
                 ).transpose()?.flatten();
@@ -80,8 +90,8 @@ impl Source {
             anyhow::ensure!(worker_slots.insert(slot, worker_sha).is_none(), "duplicate capture worker slot {slot}");
         }
         let workers: BTreeSet<_> = worker_slots.values().cloned().collect();
-        // Queue scheduling does not bind a particular worker to a unit. Reuse across launches
-        // requires a single identifiable producer for every physical tree.
+        // Reuse across launches requires one identifiable producer for every physical tree,
+        // regardless of scalar worker assignment or frontier lane number.
         let stable_producer = known_invocations && workers.len() == 1;
         #[cfg(target_os = "linux")]
         let executable = PathBuf::from("/proc/self/exe");
@@ -94,7 +104,8 @@ impl Source {
                 ("manifest", Some(hash_local_file_sha256(path)?.0)),
         };
         Ok(Self {
-            version: 4,
+            version: 5,
+            reference_acquisition: reference_acquisition.clone(),
             reference_decode_policy: super::super::harvester::reference_decode_policy(
                 setup.wire_style, cfg.max_plan_tokens, cfg.max_thinking_tokens,
             ),
@@ -102,6 +113,7 @@ impl Source {
             executable: hash_local_file_sha256(&executable)?.0,
             stable_producer,
             workers,
+            numerical_backend_sha256,
             worker_slots,
             checkpoint,
             bank_sha256: cfg.reference_bank_sha256.clone(),

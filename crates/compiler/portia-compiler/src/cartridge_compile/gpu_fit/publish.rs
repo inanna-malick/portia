@@ -434,6 +434,7 @@ pub fn realize_fitted_coefficients(
                 op,
                 stage,
                 &orig,
+                &archive,
                 &manifest,
                 installed.context("missing numerical checkpoint")?,
             )?;

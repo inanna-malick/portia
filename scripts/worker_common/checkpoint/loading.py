@@ -208,6 +208,7 @@ def _install_fast_qwen35_kernels_if_available() -> None:
                 if kwargs.get('cu_seqlens') is not None or kwargs.get('seq_idx') is not None:
                     raise ValueError('The PyTorch gated delta rule cannot keep packed sequences apart')
                 return torch_reference(query, *args, **kwargs)
+            gated_delta_rule._portia_numerical_dispatch = {"cuda": cuda_kernel, "default": torch_reference}
             return gated_delta_rule
 
         m.torch_recurrent_gated_delta_rule = dispatch(fused_recurrent_gated_delta_rule, m.torch_recurrent_gated_delta_rule)

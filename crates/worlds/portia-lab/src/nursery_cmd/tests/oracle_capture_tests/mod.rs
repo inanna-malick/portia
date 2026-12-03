@@ -3,6 +3,7 @@
 
 mod e2e;
 pub(super) mod fixture;
+mod frontier;
 mod operational;
 mod parallel_jobs;
 mod phase_banks;

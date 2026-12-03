@@ -370,6 +370,47 @@ impl OperationalTape {
         self.prefixes.extend(shard.prefixes);
     }
 
+    /// Reassemble independently measured rooms in canonical order, interning their
+    /// original prefixes exactly as a single recorder would within this tree.
+    pub(super) fn append_within_tree(
+        &mut self,
+        shard: Self,
+        decisions: &mut [super::evidence::OracleDecision],
+    ) -> Result<()> {
+        let spans: Vec<_> = shard.spans.iter().map(|span| self.intern_span(span)).collect::<Result<_>>()?;
+        let mut prefixes = Vec::<usize>::with_capacity(shard.prefixes.len());
+        if !shard.prefixes.is_empty() {
+            self.requires_environment_socket = shard.requires_environment_socket
+                || (!self.prefixes.is_empty() && self.requires_environment_socket);
+        }
+        for prefix in shard.prefixes {
+            let parent = prefix.parent.map(|id| prefixes[id]);
+            let span = spans[prefix.span];
+            let variants = self.prefix_ids.entry((parent, span)).or_default();
+            let id = variants.iter().find(|&&id| self.prefixes[id].observation == prefix.observation)
+                .copied().unwrap_or_else(|| {
+                    let id = self.prefixes.len();
+                    self.prefixes.push(Prefix { parent, span, ..prefix });
+                    variants.push(id);
+                    id
+                });
+            prefixes.push(id);
+        }
+        for decision in decisions {
+            if let Some(t) = &mut decision.tape {
+                t.history = prefixes[t.history];
+                t.turn = t.turn.map(|id| spans[id]);
+                t.router.span = spans[t.router.span];
+                t.payload.span = spans[t.payload.span];
+                if let Some(cursor) = &mut t.result_fork {
+                    cursor.span = spans[cursor.span];
+                }
+            }
+        }
+        self.driver_replies.extend(shard.driver_replies);
+        Ok(())
+    }
+
     /// Verify every span against the mounted checkpoint vocabulary and project byte evidence onto
     /// its actual BPE partition. Canonical retokenization would lose alternative valid partitions.
     pub(in crate::nursery_cmd) fn verify(

@@ -332,6 +332,8 @@ def fit_stage(stage: Stage, data: Mapping[str, torch.Tensor], model):
         }
         if result.guard_margins is not None:
             metrics["guard_margin_before"], metrics["guard_margin_after"] = result.guard_margins
+        if result.q_gate_off_head_leak_max is not None:
+            metrics["q_gate_off_head_leak_max"] = result.q_gate_off_head_leak_max
         for label, rows, coef in (("key", ddl_off, result.key), ("query", query_off, result.query)):
             controls = torch.cat((_indices(rows, sel.guard_negative), _indices(bg, sel.guard_background))).to(
                 torch.bfloat16

@@ -77,6 +77,10 @@ def _signed_unembedding(table, promote, suppress):
     return direction / norm
 
 
+class DegenerateSensorReadout(ValueError):
+    """The registered physical site provides no identifiable Fit direction."""
+
+
 def _sensor(fit_pos, fit_neg, pos, neg, world_ids):
     if pos.shape != neg.shape or fit_pos.shape[1] != fit_neg.shape[1] or pos.shape[1] != fit_pos.shape[1]:
         raise ValueError("paired sensor captures do not share a residual width")
@@ -88,12 +92,14 @@ def _sensor(fit_pos, fit_neg, pos, neg, world_ids):
     tol = singular.max() * torch.finfo(center.dtype).eps * max(center.shape)
     keep = singular > tol
     if not torch.any(keep):
-        raise ValueError("fit worlds have no within-class sensor variation")
+        raise DegenerateSensorReadout("fit worlds have no within-class sensor variation")
     basis = vh[keep]
     readout = ((basis @ (mean_pos - mean_neg)) / singular[keep].square()) @ basis
     norm = readout.norm()
-    if not torch.isfinite(norm) or norm <= 0:
-        raise ValueError("fit worlds have no identifiable signed sensor readout")
+    if not torch.isfinite(norm):
+        raise ValueError("nonfinite signed sensor readout")
+    if norm <= 0:
+        raise DegenerateSensorReadout("fit worlds have no identifiable signed sensor readout")
     readout = readout / norm
     positive, negative = (pos @ readout).tolist(), (neg @ readout).tolist()
     return {

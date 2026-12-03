@@ -61,6 +61,7 @@ fn infer_cancel_target_for_request(
         | WorkerRequest::PageInactiveSlots { .. }
         | WorkerRequest::DropKvSlot { .. }
         | WorkerRequest::GenerateRawTokensBatch { .. }
+        | WorkerRequest::FrontierSlotBatch { .. }
         | WorkerRequest::InspectBf16Forward { .. } => None,
         WorkerRequest::DropKvSlotsPrefix { prefix } => {
             let p = prefix.trim();

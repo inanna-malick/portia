@@ -51,6 +51,7 @@ pub use stdio_client::{
     spawn_configured_worker, spawn_configured_worker_with_resolved,
     validate_cartridge_request, CaptureRequest, CaptureValues, CapturedLayerState,
     ClonedKvSlotOutcome, ConfiguredWorkerClient, ConsumeTokenOutcome,
+    FrontierBatchWidths, FrontierSlotReply, FrontierSlotRequest, FrontierStdioWorker,
     GeneratedDeflatedSiblingsOutcome, GeneratedQwenDeflatedSiblingsOutcome,
     GeneratedRawTokensBatchOutcome, GeneratedRawTokensOutcome, GeneratedSpanOutcome,
     HttpBlobClient, HttpInklingWorkerClient,

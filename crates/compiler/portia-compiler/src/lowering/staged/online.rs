@@ -582,6 +582,14 @@ impl super::StageReplay {
     }
 }
 
+/// Historical coalescing and census are available only through a verified frozen package.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum RapidSemantics {
+    #[default]
+    ScopedLeaf,
+    FrozenCoalesced,
+}
+
 /// Resolved layout before the first live tensor pass. No unmeasured coefficients enter this step.
 #[derive(Clone)]
 pub struct OnlineLayout {
@@ -591,6 +599,7 @@ pub struct OnlineLayout {
     pub evidence: FitEvidence,
     pub placement_profile: Option<crate::ir::PlacementProfileReceipt>,
     binding: placement::Binding,
+    rapid_semantics: RapidSemantics,
     pub bank_routing: Option<BankRoutingPlan>,
     pub program: crate::cartridge_compile::gpu_fit::FitProgram,
     pub checkpoint: FitCheckpoint,
@@ -599,6 +608,14 @@ pub struct OnlineLayout {
     pub base_intermediate_size: usize,
 }
 impl OnlineLayout {
+    /// Select the contract recorded by an already verified, explicitly requested frozen archive.
+    pub fn with_frozen_rapid_semantics(mut self, frozen: &super::FrozenStageFit) -> Self {
+        self.rapid_semantics = frozen.rapid_semantics();
+        self
+    }
+
+    pub(crate) fn rapid_semantics(&self) -> RapidSemantics { self.rapid_semantics }
+
     pub fn with_fit_knobs(mut self, knobs: &crate::cartridge_compile::gpu_fit::FitKnobs) -> Result<Self, V2CompilerError> {
         self.ensure_bound()?;
         if let Some(fit) = knobs.apply(&self.circuit, &self.allocation, self.widened_slots, &self.program, &self.evidence)
@@ -649,6 +666,7 @@ impl OnlineLayout {
             evidence: evidence.clone(),
             placement_profile: profile,
             binding,
+            rapid_semantics: RapidSemantics::default(),
             bank_routing: plan.bank_routing.clone(),
             program: plan
                 .fitting

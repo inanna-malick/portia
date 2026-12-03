@@ -52,6 +52,7 @@ use crate::error::V2CompilerError;
 use portia_core::hylo::{Collapsible, Expandable, MappableFrame, PartiallyApplied};
 use portia_core::{LayerIndex, LoopSiteCoord};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::ops::{BitAnd, BitOr, Shr};
 
 /// Maximum absolute displacement of a deployed BF16 receiver coordinate on matched replay rows.
@@ -74,6 +75,8 @@ impl From<ReceiverInputBound> for f64 {
 #[derive(Debug, Clone, PartialEq)]
 pub struct WireLeaf<P = StagePlacement> {
     pub placement: P,
+    /// Derived from the Rapid selection and signed evidence. Authored plans never supply it.
+    pub(crate) rapid_omitted: bool,
     pub receiver_input_bound: ReceiverInputBound,
     pub trigger: TriggerHandle,
     pub organ: Organ,
@@ -100,7 +103,7 @@ impl<'de,P: Deserialize<'de> + From<LoopSiteCoord>> Deserialize<'de> for WireLea
         struct Raw<P> { #[serde(default)] receiver_input_bound: ReceiverInputBound, trigger: TriggerHandle, organ: Organ, leaf_name: Option<String>, placement: Option<P> }
         let raw = Raw::<P>::deserialize(d)?;
         let placement = raw.placement.unwrap_or_else(|| P::from(raw.organ.host_mlp_layer().into()));
-        Ok(Self { placement, receiver_input_bound:raw.receiver_input_bound, trigger: raw.trigger, organ: raw.organ, leaf_name: raw.leaf_name })
+        Ok(Self { placement, rapid_omitted: false, receiver_input_bound:raw.receiver_input_bound, trigger: raw.trigger, organ: raw.organ, leaf_name: raw.leaf_name })
     }
 }
 
@@ -109,6 +112,7 @@ impl WireLeaf {
     pub const fn new(trigger: TriggerHandle, organ: Organ) -> Self {
         Self {
             placement: StagePlacement::Fixed {site: LoopSiteCoord::from_layer(organ.host_mlp_layer())},
+            rapid_omitted: false,
             receiver_input_bound: ReceiverInputBound(0.),
             trigger,
             organ,
@@ -308,12 +312,23 @@ impl Circuit<LoopSiteCoord> {
         self.map_wires(&mut |w| {
             let site = w.placement;
             if site.visit.get() != 0 { return Err(placement::error("physical layer manifest cannot address a nonzero loop visit")); }
-            Ok(WireLeaf { placement: StagePlacement::Fixed {site}, receiver_input_bound:w.receiver_input_bound, trigger: w.trigger, organ: w.organ.at_layer(site.layer)?, leaf_name: w.leaf_name.clone() })
+            Ok(WireLeaf { placement: StagePlacement::Fixed {site}, rapid_omitted: w.rapid_omitted, receiver_input_bound:w.receiver_input_bound, trigger: w.trigger, organ: w.organ.at_layer(site.layer)?, leaf_name: w.leaf_name.clone() })
         })
     }
 }
 
 impl Circuit {
+    pub(crate) fn with_rapid_omissions(&self, omitted: &BTreeSet<usize>) -> Self {
+        let mut index = 0;
+        let mapped = self.map_wires(&mut |wire| {
+            let mut wire = wire.clone();
+            wire.rapid_omitted = omitted.contains(&index);
+            index += 1;
+            Ok::<_, std::convert::Infallible>(wire)
+        });
+        mapped.unwrap_or_else(|never| match never {})
+    }
+
     pub fn stance(name: impl Into<String>) -> Stance {
         Stance { name: name.into() }
     }

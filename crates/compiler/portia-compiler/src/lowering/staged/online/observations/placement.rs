@@ -18,6 +18,8 @@ struct Request {
     probe: PlacementProbe,
     history_indices: Vec<usize>,
     contrast: Option<Contrast>,
+    #[serde(default)]
+    semantic_pairs: Vec<[usize; 2]>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -25,16 +27,25 @@ struct Request {
 struct Contrast { promote: u32, suppress: u32 }
 
 /// Content registration for a single signed rule, shared by the issuer and detached verifier.
+#[allow(clippy::too_many_arguments)]
 pub fn register_cohort(
     rule: &str, role: OrganRole, contrast: Option<(u32, u32)>, checkpoint: &FitCheckpoint,
     installed: &str, hook: portia_core::LayerHookPoint,
     corpus: &BTreeMap<String, (EvidenceFold, BTreeSet<String>)>,
+    semantic_pairs: &BTreeSet<[String; 2]>,
 ) -> Result<PlacementCohort> {
     let worlds_sha256 = digest(&serde_json::to_vec(corpus)?);
     let contrast = contrast.map(|(promote, suppress)| Contrast { promote, suppress });
-    let registration_sha256 = digest(&serde_json::to_vec(&(
-        "portia.staged.placement.rule.v2", rule, role, contrast, checkpoint, installed, hook, &worlds_sha256,
-    ))?);
+    let registration_sha256 = if semantic_pairs.is_empty() {
+        digest(&serde_json::to_vec(&(
+            "portia.staged.placement.rule.v2", rule, role, contrast, checkpoint, installed, hook, &worlds_sha256,
+        ))?)
+    } else {
+        digest(&serde_json::to_vec(&(
+            "portia.staged.placement.paired-reader.v1", rule, checkpoint, installed,
+            crate::lowering::online::StageForwardHook::ResidualAfterAttention, &worlds_sha256, semantic_pairs,
+        ))?)
+    };
     let worlds = |fold| corpus.iter().filter(|(_, (f, _))| *f == fold).map(|(world, _)| world.clone()).collect();
     let cohort = PlacementCohort { registration_sha256, worlds_sha256,
         fit_worlds: worlds(EvidenceFold::Fit), guard_worlds: worlds(EvidenceFold::Guard) };
@@ -114,9 +125,24 @@ impl Request {
             }
         }
         ensure!(observed.is_empty(), "placement measured unregistered worlds");
+        let mut pairs = BTreeSet::new();
+        let mut covered = BTreeSet::new();
+        for &[p, n] in &self.semantic_pairs {
+            let history = |i| self.history_indices.get(i).and_then(|&id| f.histories.get(id))
+                .context("semantic placement pair outside registered cursor table");
+            let (positive, negative) = (history(p)?, history(n)?);
+            ensure!(self.probe.role == OrganRole::Readability
+                && positive.role == Positive && negative.role == Negative
+                && (&positive.world_id, &positive.pack, positive.fold) == (&negative.world_id, &negative.pack, negative.fold)
+                && pairs.insert([positive.cursor_sha256()?, negative.cursor_sha256()?]),
+                "invalid or duplicate semantic placement pair");
+            covered.extend([p, n]);
+        }
+        ensure!(pairs.is_empty() || covered.len() == self.history_indices.len(),
+            "semantic placement pairs do not cover all enrolled cursors");
         let physical_cohort = register_cohort(&self.probe.rule, self.probe.role,
             self.contrast.as_ref().map(|c| (c.promote, c.suppress)), &f.checkpoint,
-            f.installed_substrate_sha256.as_str(), source.hook, &corpus)?;
+            f.installed_substrate_sha256.as_str(), source.hook, &corpus, &pairs)?;
         if matches!(source.cohorts, PlacementCohorts::PerRule { .. }) {
             ensure!(physical_cohort == *cohort && cursors.windows(2).all(|w| w[0] < w[1]),
                 "physical placement cursors differ from their signed rule registration");
@@ -166,9 +192,11 @@ impl Transaction {
             && f.mount.executable_sha256() == obs.upstream_executable_sha256.as_deref()
             && f.mount.observed(f.installed_substrate_sha256.as_str(), &response.mount),
             "placement response belongs to a different physical request, checkpoint or precursor");
-        match (&obs.measurement, &issued.contrast) {
-            (PhysicalPlacementMeasurement::Readability { .. }, None) => (),
-            (PhysicalPlacementMeasurement::ActuatorTransmission { promote_token, suppress_token, .. }, Some(c))
+        match (&obs.measurement, &issued.contrast, issued.semantic_pairs.is_empty()) {
+            (PhysicalPlacementMeasurement::Readability { .. }, None, true)
+            | (PhysicalPlacementMeasurement::PairedReadability { .. }, None, false)
+            | (PhysicalPlacementMeasurement::DegenerateReadability, None, _) => (),
+            (PhysicalPlacementMeasurement::ActuatorTransmission { promote_token, suppress_token, .. }, Some(c), true)
                 if (*promote_token, *suppress_token) == (c.promote, c.suppress) => (),
             _ => anyhow::bail!("placement response changed the registered signed contrast"),
         }

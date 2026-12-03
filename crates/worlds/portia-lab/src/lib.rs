@@ -77,7 +77,7 @@ pub use nursery_cmd::{
     run_procedural_nursery_tree_sweep, save_verified_scenario_bank_json,
     validate_calibration_payload, validate_rewritten_utterance, verify_scenario_bank_sqlite_h0,
     AbortKind, AncestorWaveSummary, BucketStats, CompactNodeTranscriptTurn, ForensicFailurePacket,
-    ForensicTurnRecord, MidTurnAbortDiagnostic, NurseryActFilter, NurseryActTier, NurseryAppFilter,
+    ForensicTurnRecord, FrontierBatchReceipt, MidTurnAbortDiagnostic, NurseryActFilter, NurseryActTier, NurseryAppFilter,
     NurseryScenarioBankJson, NurserySynthMode, OracleCaptureHarvestConfig,
     OracleCaptureHarvestReceipt, OracleCaptureHarvestStatus, ProceduralTreeRunConfig, WorkerSharing,
     ProceduralTreeSweepReport, RubricGradeOutcome, ScenarioEpisodeTreeReceipt, ScenarioNodeReceipt,

@@ -14,7 +14,7 @@ pub(super) fn test_plan(family: Option<&str>, d_model: usize, aux: Option<usize>
         layer_attention_kinds: (0..=target).map(|i| if i % 4 == 3 {LayerAttentionKind::FullGqa} else {LayerAttentionKind::GatedDeltaNet}).collect(),
         tie_word_embeddings: true, passthrough_rotary_dim: 32,
     };
-    elaborate_sql_scale_circuit_plan(&test_tokenizer(), &topology, SqlRecipeHardware{d_model,gqa:portia_arch::qwen_config::GroupedQueryHeads::try_new(4,2)}, aux, target, overlay, resolve_recipe_wire_style(Some(family)))
+    elaborate_sql_scale_circuit_plan(&test_tokenizer(), &topology, SqlRecipeHardware{d_model,gqa:portia_arch::qwen_config::GroupedQueryHeads::try_new(4,2),head_dim:(d_model/8).max(1)}, aux, target, overlay, resolve_recipe_wire_style(Some(family)))
 }
 
 #[test]
@@ -449,7 +449,7 @@ fn sql_relay_targets_follow_the_supplied_attention_schedule() {
         tie_word_embeddings: true, passthrough_rotary_dim: 32,
     };
     let plan = |topo: &portia_compiler::ir::PlanTopologyWitness| elaborate_sql_scale_circuit_plan(
-        &test_tokenizer(),topo,SqlRecipeHardware{d_model:32,gqa:portia_arch::qwen_config::GroupedQueryHeads::try_new(4,2)},Some(1),5,None,portia_core::QwenTurnWireStyle::PreThinkWithPlan).unwrap();
+        &test_tokenizer(),topo,SqlRecipeHardware{d_model:32,gqa:portia_arch::qwen_config::GroupedQueryHeads::try_new(4,2),head_dim:4},Some(1),5,None,portia_core::QwenTurnWireStyle::PreThinkWithPlan).unwrap();
     use portia_arch::qwen_config::{GroupedQueryHeadError, GroupedQueryHeads};
     let incomplete = Err(GroupedQueryHeadError::Missing);
     let nonintegral = GroupedQueryHeads::try_new(5, 2);
@@ -458,7 +458,7 @@ fn sql_relay_targets_follow_the_supplied_attention_schedule() {
     assert_eq!(zero, Err(GroupedQueryHeadError::ZeroCount));
     assert_eq!(GroupedQueryHeads::try_new(4, 2).unwrap().queries_per_kv(), 2);
     let elaborate = |topo: &portia_compiler::ir::PlanTopologyWitness, gqa| {
-        elaborate_sql_scale_circuit_plan(&test_tokenizer(), topo, SqlRecipeHardware { d_model: 32, gqa },
+        elaborate_sql_scale_circuit_plan(&test_tokenizer(), topo, SqlRecipeHardware { d_model: 32, gqa, head_dim: 4 },
             Some(1), 5, None, portia_core::QwenTurnWireStyle::PreThinkWithPlan)
     };
     for gqa in [incomplete, nonintegral, zero] {
@@ -473,7 +473,92 @@ fn sql_relay_targets_follow_the_supplied_attention_schedule() {
     let dense=plan(&topo);
     assert_eq!(elaborate(&topo, incomplete).unwrap(), dense);
     assert!(dense.gqa_habit_unblend.is_none() && dense.deltanet_observation.is_none() && dense.relational_epistemic_bridge.is_none());
-    assert!(elaborate_sql_scale_circuit_plan(&test_tokenizer(),&topo,SqlRecipeHardware{d_model:32,gqa:portia_arch::qwen_config::GroupedQueryHeads::try_new(4,2)},Some(1),6,None,portia_core::QwenTurnWireStyle::PreThinkWithPlan).is_err());
+    assert!(elaborate_sql_scale_circuit_plan(&test_tokenizer(),&topo,SqlRecipeHardware{d_model:32,gqa:portia_arch::qwen_config::GroupedQueryHeads::try_new(4,2),head_dim:4},Some(1),6,None,portia_core::QwenTurnWireStyle::PreThinkWithPlan).is_err());
+}
+
+#[test]
+fn post_stance_places_multi_candidate_readers_after_full_gqa() {
+    use portia_compiler::ir::OrganRole;
+    use portia_core::{LayerAttentionKind, QwenTurnWireStyle};
+
+    let family = "Qwen/Qwen3.5-2B";
+    for (gqa_layers, physical_layers, target, expected_brake, expected_sensor) in [
+        (&[3, 7, 11, 15, 19, 23][..], 24, 22, 15, 16..=19),
+        (&[3, 7, 11, 15, 19, 23, 27, 31, 35][..], 36, 34, 27, 28..=31),
+        (&[3, 28, 31, 35][..], 36, 34, 29, 30..=31),
+    ] {
+        let seed = test_plan(Some(family), 2048, None, 5, None).unwrap();
+        let mut topology = seed.topology().clone();
+        topology.layer_attention_kinds = (0..physical_layers)
+            .map(|layer| if gqa_layers.contains(&layer) { LayerAttentionKind::FullGqa } else { LayerAttentionKind::GatedDeltaNet })
+            .collect();
+        let plan = elaborate_sql_scale_circuit_plan(
+            &test_tokenizer(), &topology,
+            SqlRecipeHardware { d_model: 2048, gqa: portia_arch::qwen_config::GroupedQueryHeads::try_new(8, 2), head_dim: 256 },
+            None, target, None, QwenTurnWireStyle::PostThinkDirect,
+        ).unwrap();
+        let stance = plan.stance.as_ref().unwrap();
+        assert_eq!(stance.brake_layer.get(), expected_brake);
+        assert_eq!(stance.sensor_band.steps(), expected_sensor);
+        assert!(stance.sensor_band.steps().count() <= 4);
+        let measured = plan.circuit.placement_measurement_requests(stance.sensor_band.topology, 256, None).unwrap();
+        for reader in ["recognize_completed_thought", "rule_evidence_reader"] {
+            let sites: BTreeSet<_> = measured.probes.iter()
+                .filter(|probe| probe.role == OrganRole::Readability && probe.rule.ends_with(reader))
+                .map(|probe| probe.site.layer.get()).collect();
+            assert_eq!(sites, expected_sensor.clone().collect());
+        }
+        let bridge = plan.relational_epistemic_bridge.as_ref().unwrap();
+        assert_eq!(bridge.copy_head_count, 8);
+        assert_eq!(bridge.native_copy_head, Some(0));
+        let s2 = plan.lowered().fitting.as_ref().unwrap().kernels.iter().find(|kernel| kernel.key == "sql_schema_nope").unwrap();
+        use portia_compiler::cartridge_compile::gpu_fit::FitKernel;
+        assert!(matches!(&s2.kernel, FitKernel::NopeRelationalBridge { copy_heads, .. } if copy_heads.as_slice() == [0]));
+        for wire in plan.circuit.leaves() {
+            let expected = match wire.leaf_name() {
+                Some("schema_identifier_key" | "select_identifier_query") => 1,
+                Some("stamp_think_verification" | "stamp_toolobs_schema_provenance" | "read_full_select_schema_epistemic_bus") => 8,
+                _ => continue,
+            };
+            let (Organ::EpistemicStamp { bus, .. } | Organ::EpistemicRead { bus, .. }) = wire.organ() else { panic!("expected epistemic bus") };
+            assert_eq!(bus.symbolic_copy_heads().len(), expected);
+        }
+        assert_eq!(serde_json::from_value::<LoweredSqlCircuitPlan>(serde_json::to_value(&plan).unwrap()).unwrap(), plan);
+    }
+}
+
+#[test]
+fn post_probe_closer_is_omitted_on_new_plans_without_renaming_existing_sources() {
+    let mode = CartridgeBank::ModePayload(Mode::Probe);
+    for (target, old_end) in [(3, 1), (5, 2)] {
+        let fresh = test_plan(Some("Qwen/Qwen3.5-0.8B"), 64, None, target, None).unwrap();
+        let stance = fresh.stance.as_ref().unwrap();
+        assert_eq!(stance.brake_layer.get(), 0);
+        assert_eq!(stance.sensor_band.steps(), 1..=old_end);
+        let new = fresh.lowered().bank_routing.as_ref().unwrap();
+        assert!(new.declared_base_passthrough_banks.contains(&mode));
+        assert!(!fresh.circuit.leaves().into_iter().any(|wire| wire.leaf_name().is_some_and(|name| name.starts_with("payload_probe_close_"))));
+
+        let mut old = serde_json::to_value(&*fresh).unwrap();
+        old["payload_diodes"].as_object_mut().unwrap().remove("omit_probe_closer");
+        let legacy = LoweredSqlCircuitPlan::new(serde_json::from_value(old.clone()).unwrap(), fresh.topology().clone()).unwrap();
+        assert!(legacy.lowered().bank_routing.as_ref().unwrap().steered_banks.contains(&mode));
+        let legacy_sources: BTreeMap<_, _> = legacy.circuit.leaves().into_iter()
+            .map(|wire| (wire.leaf_name().unwrap(), wire.trigger())).collect();
+        assert_eq!(legacy_sources.keys().filter(|name| name.starts_with("payload_probe_close_")).count(), 1);
+        for wire in fresh.circuit.leaves() {
+            assert_eq!(legacy_sources[wire.leaf_name().unwrap()], wire.trigger());
+        }
+        let legacy_labels: BTreeSet<_> = legacy.native_measurement_duties().into_iter().map(|duty| duty.scoped).collect();
+        assert!(fresh.native_measurement_duties().into_iter().all(|duty| legacy_labels.contains(&duty.scoped)));
+        assert_eq!(serde_json::to_value(&*legacy).unwrap(), old);
+        let archived = serde_json::to_value(&legacy).unwrap();
+        assert_eq!(serde_json::to_value(serde_json::from_value::<LoweredSqlCircuitPlan>(archived.clone()).unwrap()).unwrap(), archived);
+
+        let base = test_plan(Some("Qwen/Qwen3.5-0.8B-Base"), 64, None, target, None).unwrap();
+        assert!(base.lowered().bank_routing.as_ref().unwrap().steered_banks.contains(&mode));
+        assert!(base.circuit.leaves().into_iter().any(|wire| wire.leaf_name().is_some_and(|name| name.starts_with("payload_probe_close_"))));
+    }
 }
 
 #[test]

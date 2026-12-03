@@ -127,6 +127,21 @@ impl SqlStanceRecipe {
             .rev()
             .find(|&l| topology.layer_attention_kinds[l] == LayerAttentionKind::GatedDeltaNet);
         let last_reader = (first_motor - 1).min(clipboard_layer.map_or(usize::MAX, |l| l - 1));
+        let second_gqa = topology.layer_attention_kinds[..=last_reader]
+            .iter()
+            .enumerate()
+            .filter(|(_, kind)| **kind == LayerAttentionKind::FullGqa)
+            .nth(1)
+            .map(|(layer, _)| layer);
+        let brake = match second_gqa {
+            Some(layer) if style.is_post_think() && last_reader >= 6 => {
+                (last_reader - 4).max(layer + 1)
+            }
+            _ => 0,
+        };
+        if brake >= last_reader {
+            return Err(invalid("the second full GQA block leaves no downstream stance sensor site"));
+        }
         let clipboard = clipboard_layer
             .map(|layer| -> Result<_, V2CompilerError> {
                 Ok(PinIntentSpec {
@@ -140,10 +155,10 @@ impl SqlStanceRecipe {
             })
             .transpose()?;
         let recipe = Self {
-            sensor_band: band(1, last_reader)?.at_sensor(locus_id(ROUTER)),
+            sensor_band: band(brake + 1, last_reader)?.at_sensor(locus_id(ROUTER)),
             motor,
             motor_rails: Some(BTreeMap::new()),
-            brake_layer: LayerIndex::new(0),
+            brake_layer: LayerIndex::new(brake),
             thinking_close: style
                 .is_post_think()
                 .then(|| atomic(tokenizer, "</think>"))

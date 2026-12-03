@@ -403,6 +403,7 @@ impl Circuit {
             }
             Ok(WireLeaf {
                 placement: w.placement,
+                rapid_omitted: w.rapid_omitted,
                 receiver_input_bound: w.receiver_input_bound,
                 trigger: w.trigger,
                 organ: w.organ.at_layer(site.layer)?,
@@ -433,6 +434,7 @@ impl Circuit {
             let site = iter.next().ok_or_else(|| error("missing placement site"))?;
             Ok(WireLeaf {
                 placement: site,
+                rapid_omitted: w.rapid_omitted,
                 receiver_input_bound: w.receiver_input_bound,
                 trigger: w.trigger,
                 organ: w.organ.at_layer(site.layer)?,
@@ -476,6 +478,7 @@ impl Circuit {
             let physical = bound.map_wires(&mut |w| {
                 Ok::<_, V2CompilerError>(WireLeaf {
                     placement: w.placement.layer.into(),
+                    rapid_omitted: w.rapid_omitted,
                     receiver_input_bound: w.receiver_input_bound,
                     trigger: w.trigger,
                     organ: w.organ.clone(),
@@ -573,26 +576,53 @@ impl Circuit {
     }
 
     pub(crate) fn place_measured(
-        &self, m: &PlacementMeasurements, plan: PlacementMeasurementPlan, omitted_leaves: BTreeSet<usize>,
+        &self, m: &PlacementMeasurements, mut plan: PlacementMeasurementPlan, omitted_leaves: BTreeSet<usize>,
     ) -> Result<(Circuit<LoopSiteCoord>, PlacementProfileReceipt), V2CompilerError> {
         let by_probe: BTreeMap<_, _> = m.observations.iter().map(|o| (&o.probe, o)).collect();
-        if by_probe.len() != m.observations.len() || by_probe.len() != plan.probes.len() {
-            return Err(error(
-                "duplicate or incomplete physical placement measurements",
-            ));
+        if by_probe.len() != m.observations.len() {
+            return Err(error("duplicate physical placement measurement"));
         }
-        let observations = plan
-            .probes
-            .iter()
-            .map(|p| {
-                by_probe.get(p).map(|o| (**o).clone()).ok_or_else(|| {
-                    error(format!(
-                        "missing measured {} at {} under the allocated predecessor",
-                        p.rule, p.site
-                    ))
-                })
-            })
-            .collect::<Result<_, _>>()?;
+        let mut rejected = BTreeSet::new();
+        if m.guarded_readability {
+            for (i, probe) in plan.probes.iter().enumerate() {
+                if let Some(o) = by_probe.get(probe) {
+                    if o.rejects_readability(&m.source).map_err(error)? {
+                        rejected.insert(i);
+                    }
+                }
+            }
+            plan.feasible.retain(|a| a.probes.iter().flatten().all(|i| !rejected.contains(i)));
+            if plan.feasible.is_empty() {
+                let sites: BTreeSet<_> = rejected.iter().map(|&i| {
+                    let probe = &plan.probes[i];
+                    (&probe.rule, probe.site)
+                }).collect();
+                return Err(error(format!("no guard-valid placement remains after sensor rejection at {sites:?}")));
+            }
+        }
+        let mut required = rejected;
+        required.extend(plan.feasible.iter().flat_map(|a| a.probes.iter().flatten().copied()));
+        let declared: BTreeSet<_> = plan.probes.iter().collect();
+        if by_probe.keys().any(|probe| !declared.contains(probe))
+            || (!m.guarded_readability && required.len() != by_probe.len())
+        {
+            return Err(error("incomplete or unrelated physical placement measurements"));
+        }
+        let mut remap = BTreeMap::new();
+        let mut observations = Vec::new();
+        for i in required {
+            let probe = &plan.probes[i];
+            let o = by_probe.get(probe).ok_or_else(|| error(format!(
+                "missing measured {} at {} under the allocated predecessor", probe.rule, probe.site
+            )))?;
+            remap.insert(i, observations.len());
+            observations.push((**o).clone());
+        }
+        for alternative in &mut plan.feasible {
+            for probe in alternative.probes.iter_mut().flatten() {
+                *probe = remap[probe];
+            }
+        }
         let leaves = capture(self, Some(m.topology))?
             .into_iter()
             .map(|c| PlacedLeaf {
@@ -607,6 +637,7 @@ impl Circuit {
                 source: m.source.clone(),
                 topology: m.topology,
                 observations,
+                guarded_readability: m.guarded_readability,
             },
             leaves,
             feasible: plan.feasible,

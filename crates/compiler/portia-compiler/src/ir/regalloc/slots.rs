@@ -157,6 +157,7 @@ pub(super) fn finalize_register_plan(
     mut summary: SubtreeSummary,
     widened_slot_capacity: usize,
     kv_group_sizes_by_gqa: Option<&BTreeMap<usize, usize>>,
+    isolated_omissions: &BTreeSet<usize>,
 ) -> Result<RegisterAllocationPlan, V2CompilerError> {
     let mut global_labels = BTreeSet::new();
     let mut uid_meta: BTreeMap<usize, (String, MountPolicy, TriggerHandle, LayerIndex)> =
@@ -233,7 +234,7 @@ pub(super) fn finalize_register_plan(
         let inhib_key: Vec<(TriggerHandle, LayerIndex)> =
             inhibited_by.iter().map(|r| (r.trigger, r.layer)).collect();
         let key: CoalesceKey = (
-            (w.wire.required_slot_span() == 0
+            (isolated_omissions.contains(&idx) || w.wire.required_slot_span() == 0
                 || matches!(w.wire.organ(), crate::ir::Organ::MarginAssist { .. } | crate::ir::Organ::PhaseCarrier { .. }))
             .then_some(w.uid),
             predecessor_groups.iter().copied().collect(),
@@ -282,7 +283,7 @@ pub(super) fn finalize_register_plan(
 
     let mut books: BTreeMap<usize, LayerSlotBook> = BTreeMap::new();
     for g in &groups {
-        if matches!(g.mount_policy, MountPolicy::PermanentStatic) {
+        if matches!(g.mount_policy, MountPolicy::PermanentStatic) && !isolated_omissions.contains(&g.member_wire_indices[0]) {
             books.entry(g.host_mlp_layer).or_default().reserve_static(
                 g.host_mlp_layer,
                 allocated_wires[g.member_wire_indices[0]]
@@ -310,7 +311,9 @@ pub(super) fn finalize_register_plan(
             (crate::ir::Organ::DampHeadwind { .. }, MountPolicy::DynamicBank(_)) => 2,
             _ => wire.required_slot_span(),
         };
-        let (rel_lo, rel_hi) = if let Some(&(first, lo, hi)) = carrier_bank.and_then(|b| bank_references.get(&b)) {
+        let (rel_lo, rel_hi) = if isolated_omissions.contains(&g.member_wire_indices[0]) {
+            (0, 0)
+        } else if let Some(&(first, lo, hi)) = carrier_bank.and_then(|b| bank_references.get(&b)) {
             if !super::same_reference(wire.organ(), allocated_wires[first].wire.organ()) {
                 return Err(V2CompilerError::WireIntegrity(format!(
                     "incompatible homogeneous references in {}: {} and {}",

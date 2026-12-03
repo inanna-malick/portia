@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+from functools import cached_property
 import gc
 import hashlib
 import json
@@ -61,6 +62,42 @@ from .generation import _TokenGeneration
 
 class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpBankAndDeviceMixin):
     """Pure PyTorch + `llguidance` dumb-tensor & intra-layer SwiGLU weight-bank engine."""
+
+    def _worker_capabilities(self) -> tuple[str, ...]:
+        from ..frontier.cache import frontier_batch_supported
+
+        if frontier_batch_supported(self):
+            return (*_QWEN_CAPABILITIES, "frontier_slot_batch")
+        return _QWEN_CAPABILITIES
+
+    @cached_property
+    def numerical_backend_sha256(self) -> str | None:
+        from ..numerics import numerical_backend_sha256
+
+        return numerical_backend_sha256(self)
+
+    def _select_attention_implementation(self) -> None:
+        requested = os.environ.get("PORTIA_ATTN_IMPLEMENTATION", "").strip()
+        if not requested:
+            return
+        if requested not in {"eager", "sdpa", "flash_attention_2"}:
+            raise ValueError("PORTIA_ATTN_IMPLEMENTATION must be eager, sdpa, or flash_attention_2")
+        if requested == "flash_attention_2":
+            from ..frontier.cache import native_flash2_supported
+
+            if not native_flash2_supported(self.device, self.load_dtype):
+                raise ValueError(
+                    "explicit FlashAttention-2 requires native flash-attn on NVIDIA Ampere or newer "
+                    "and bfloat16 or float16"
+                )
+        # Set this only on the text model, not the unused VLM vision encoder.
+        # Select outside checkpoint download/retry handling so a broken kernel
+        # or an unsupported explicit selection remains an operator error.
+        text = _unwrap_language_model(self.model)
+        text.set_attn_implementation(requested)
+        actual = text.config._attn_implementation
+        if actual != requested:
+            raise ValueError(f"Qwen selected {actual!r} instead of requested {requested!r}")
 
     def __init__(
         self,
@@ -145,6 +182,7 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
                 raise
             self._fallback_mps_to_cpu()
             self.model.eval()
+        self._select_attention_implementation()
 
         # Verify measured model identity BEFORE mounting cartridge so family/geometry mismatches fail closed (`R2-19`):
         pre_hello, _ = compute_measured_worker_hello(
@@ -158,7 +196,7 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
             base_intermediate_size_override=self.base_intermediate_size,
             extended_intermediate_size_override=self.extended_intermediate_size,
             mounted_banks_sha256=None,
-            capabilities=_QWEN_CAPABILITIES,
+            capabilities=self._worker_capabilities(),
             allow_mismatch=bool(allow_cartridge_model_mismatch),
         )
 
@@ -192,7 +230,7 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
             extended_intermediate_size_override=self.extended_intermediate_size,
             mounted_banks_sha256=self._mounted_banks_sha256,
             verified_release=release,
-            capabilities=_QWEN_CAPABILITIES,
+            capabilities=self._worker_capabilities(),
             allow_mismatch=bool(allow_cartridge_model_mismatch),
         )
         del pre_hello
@@ -213,6 +251,7 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
             "resolved_model_path": str(resolved),
             "device": str(self.device),
             "dtype": str(self.load_dtype),
+            "attention_implementation": getattr(getattr(_unwrap_language_model(self.model), "config", None), "_attn_implementation", None),
             "measured_hello": measured_hello,
             **({"compatibility_key": compat_key} if compat_key is not None else {}),
         }
@@ -269,7 +308,7 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
             extended_intermediate_size_override=getattr(self, "extended_intermediate_size", None),
             mounted_banks_sha256=getattr(self, "_mounted_banks_sha256", None),
             verified_release=getattr(self, "_verified_release", None),
-            capabilities=_QWEN_CAPABILITIES,
+            capabilities=self._worker_capabilities(),
             allow_mismatch=bool((prov or {}).get("model_mismatch_override", True)),
         )
         if isinstance(prov, dict):
@@ -348,7 +387,7 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
                     base_intermediate_size_override=self.base_intermediate_size,
                     extended_intermediate_size_override=self.extended_intermediate_size,
                     mounted_banks_sha256=None,
-                    capabilities=_QWEN_CAPABILITIES,
+                    capabilities=self._worker_capabilities(),
                     allow_mismatch=allow_mismatch,
                 )
             release = inspect_bank_release(raw_bundle, prov.get("resolved_model_path") or prov.get("resolved_local_path"), cpath, manifest_sha, allow_mismatch=allow_mismatch, compute_dtype=self.load_dtype)
@@ -441,7 +480,7 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
                 extended_intermediate_size_override=self.extended_intermediate_size,
                 mounted_banks_sha256=self._mounted_banks_sha256,
                 verified_release=release,
-                capabilities=_QWEN_CAPABILITIES,
+                capabilities=self._worker_capabilities(),
                 allow_mismatch=allow_mismatch,
             )
             prov["measured_hello"] = hello
@@ -456,7 +495,7 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
                 prov["measured_hello"]["recurrent_shutter_sha256"] = release.recurrent_shutter_sha256
             else:
                 prov["measured_hello"].pop("recurrent_shutter_sha256", None)
-            prov["measured_hello"]["capabilities"] = sorted(_QWEN_CAPABILITIES)
+            prov["measured_hello"]["capabilities"] = sorted(self._worker_capabilities())
         self.runtime_provenance = prov
 
         return {

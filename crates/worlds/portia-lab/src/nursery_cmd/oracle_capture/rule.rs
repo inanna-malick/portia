@@ -97,6 +97,8 @@ pub struct OracleCaptureHarvestConfig {
     pub jobs: usize,
     #[serde(default)]
     pub worker_sharing: crate::WorkerSharing,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_batch_size: Option<usize>,
     #[serde(skip)]
     pub rewriter: Option<SharedRewriteTransport>,
     #[serde(default = "default_oracle_capture_luna_concurrency")]
@@ -127,6 +129,7 @@ impl Default for OracleCaptureHarvestConfig {
             widened_slots: 128,
             jobs: 1,
             worker_sharing: crate::WorkerSharing::default(),
+            max_batch_size: None,
             rewriter: None,
             luna_concurrency: default_oracle_capture_luna_concurrency(),
         }
@@ -168,6 +171,13 @@ pub struct OracleCaptureHarvestReceipt {
     pub reference_trees_acquired: usize,
     #[serde(default)]
     pub reference_trees_reused: usize,
+    /// Sealed trees repeated as batch peers of incomplete acquisitions. Their saved rows are reused.
+    #[serde(default)]
+    pub reference_companion_trees_replayed: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_frontier_batch: Option<crate::FrontierBatchReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frontier_batch: Option<crate::FrontierBatchReceipt>,
     pub branch_nodes_harvested: usize,
     #[serde(default)]
     pub trajectory_counts: BTreeMap<super::CalibrationTrajectoryVariant, usize>,

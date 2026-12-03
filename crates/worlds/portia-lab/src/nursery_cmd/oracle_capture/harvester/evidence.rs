@@ -599,8 +599,12 @@ impl DecisionEvidence {
         Ok(())
     }
 
-    pub(in crate::nursery_cmd) fn append(&mut self, mut other: Self, base: usize) {
-        self.tape.append(other.tape, &mut other.decisions);
+    pub(in crate::nursery_cmd) fn append(&mut self, mut other: Self, base: usize, within_tree: bool) -> anyhow::Result<()> {
+        if within_tree {
+            self.tape.append_within_tree(other.tape, &mut other.decisions)?;
+        } else {
+            self.tape.append(other.tape, &mut other.decisions);
+        }
         for d in &mut other.decisions {
             d.router_row += base;
             if let Some(selector) = &mut d.result_selector { selector.result_payload_row += base; }
@@ -613,6 +617,7 @@ impl DecisionEvidence {
             }
             self.candidates.entry(key).or_default().extend(arms);
         }
+        Ok(())
     }
 }
 

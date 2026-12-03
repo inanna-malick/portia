@@ -85,7 +85,47 @@ pub(crate) fn measured(
         source,
         topology,
         observations,
+        guarded_readability: false,
     }
+}
+
+#[test]
+fn rejected_early_sensor_needs_no_actuator_measurement_and_cannot_win() {
+    let t = RecurrentLoopTopology::feed_forward(4);
+    let c = wire("reader", guided(t, 0, 1, OrganRole::Readability))
+        .then(wire("motor", guided(t, 2, 3, OrganRole::ActuatorTransmission)));
+    let plan = c.placement_measurement_requests(t, 4, None).unwrap();
+    assert_eq!(plan.feasible.len(), 4);
+    let rejected: BTreeSet<_> = plan.feasible.iter().filter(|a| a.sites[0].layer.get() == 0)
+        .map(|a| plan.probes[a.probes[1].unwrap()].clone()).collect();
+    let mut study = measured(&c, t, 4, |p| if p.rule == "reader" && p.site.layer.get() == 0 { 100. } else { 2. });
+    study.guarded_readability = true;
+    study.observations.retain(|o| !rejected.contains(&o.probe));
+    for o in &mut study.observations {
+        if o.probe.rule == "reader" && o.probe.site.layer.get() == 1 {
+            let PhysicalPlacementMeasurement::Readability { worlds, .. } = &mut o.measurement else { unreachable!() };
+            worlds.get_mut("guard").unwrap().positive_projection = 1.;
+        }
+    }
+    let (_, receipt) = c.place_with_resources(&study, 4, None).unwrap();
+    assert_eq!(receipt.feasible.len(), 2);
+    assert_eq!(receipt.leaves[0].chosen.layer.get(), 1);
+    assert_eq!(receipt.leaves[1].chosen.layer.get(), 2);
+    assert_eq!(receipt.measurements.observations.len(), 4);
+    c.verify_placement(&receipt, 4, None).unwrap();
+
+    let mut removed = study.clone();
+    removed.observations.retain(|o| o.probe.rule != "reader" || o.probe.site.layer.get() != 0);
+    assert!(c.place_with_resources(&removed, 4, None).is_err(), "unmeasured is not Guard-rejected");
+    let mut neither = study.clone();
+    neither.observations.iter_mut().find(|o| o.probe.rule == "reader" && o.probe.site.layer.get() == 1)
+        .unwrap().measurement = PhysicalPlacementMeasurement::DegenerateReadability;
+    assert!(c.place_with_resources(&neither, 4, None).unwrap_err().to_string().contains("no guard-valid placement remains"));
+    let mut changed = receipt;
+    let guard = changed.measurements.observations.iter_mut().find(|o| o.probe.rule == "reader" && o.probe.site.layer.get() == 0).unwrap();
+    let PhysicalPlacementMeasurement::Readability { worlds, .. } = &mut guard.measurement else { unreachable!() };
+    worlds.get_mut("guard").unwrap().positive_projection = 1.;
+    assert!(c.verify_placement(&changed, 4, None).is_err());
 }
 
 fn guided(t: RecurrentLoopTopology, lo: usize, hi: usize, role: OrganRole) -> StagePlacement {

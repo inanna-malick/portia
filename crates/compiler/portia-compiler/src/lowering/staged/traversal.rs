@@ -18,6 +18,65 @@ fn invalid(message: impl Into<String>) -> V2CompilerError {
     V2CompilerError::WireIntegrity(message.into())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{regalloc::allocate_neural_registers, Locus, Organ};
+    use crate::numerics::sod::ChordalAngleRad;
+    use portia_core::LayerIndex;
+
+    #[derive(Default)]
+    struct ProbeDriver(Vec<(&'static str, usize)>);
+
+    impl StageDriver for ProbeDriver {
+        type Error = V2CompilerError;
+
+        fn capture(&mut self, request: &StageCaptureRequest<'_>, _: Option<&WireCartridgeManifestJson>, _: Option<&CaptureRegistry>) -> Result<StageObservation, Self::Error> {
+            self.0.push(("capture", request.stage.stage_index));
+            Err(invalid("bad driver readback"))
+        }
+
+        fn retain(&mut self, _: &CaptureStageSpec, _: StagePass, _: StageObservation) -> Result<(), Self::Error> {
+            unreachable!("the deliberate invalid capture cannot reach retention")
+        }
+
+        fn baseline(&self, _: &CaptureStageSpec) -> Result<Cow<'_, CaptureRegistry>, Self::Error> {
+            unreachable!("placement does not request deployed replay")
+        }
+
+        fn fit(&mut self, _: &[usize], _: &BTreeSet<usize>, _: Option<&WireCartridgeManifestJson>) -> Result<WireCartridgeManifestJson, Self::Error> {
+            unreachable!("the deliberate invalid capture cannot reach fitting")
+        }
+    }
+
+    #[test]
+    fn placement_checks_reader_before_mounting_it_and_does_not_demote_integrity_errors() {
+        let wire = |name: &str, layer| Locus::new().drives(Organ::ResidualRotation {
+            layer: LayerIndex::new(layer), target_dir: vec![1.], angle: ChordalAngleRad::new(0.1),
+        }).named(name);
+        for reader_layer in [0, 1] {
+            let circuit = wire("reader", reader_layer).then(wire("actuator", 2));
+            let allocation = allocate_neural_registers(&circuit, 2).unwrap();
+            let groups = BTreeSet::from([0, 1]);
+            let traversal = StageTraversal::new(&circuit, &allocation, groups.clone(),
+                WireCartridgeManifestJson::default(), None, StageResident::Stock).unwrap();
+            let mut driver = ProbeDriver::default();
+            let result = traversal.visit_placement(&mut driver, &groups, |driver, capture, mount| {
+                assert!(mount.is_none(), "the sensor cannot serve as a precursor before its probe");
+                driver.0.push(("probe", capture.stage.stage_index));
+                Ok(reader_layer == 1)
+            });
+            if reader_layer == 0 {
+                assert!(!result.unwrap());
+                assert_eq!(driver.0, [("probe", 0)]);
+            } else {
+                assert!(result.unwrap_err().to_string().contains("bad driver readback"));
+                assert_eq!(driver.0, [("probe", 0), ("capture", 0)]);
+            }
+        }
+    }
+}
+
 /// Physical base for all causal and deployed projections in this session.
 #[derive(Debug)]
 pub enum StageResident {
@@ -204,41 +263,41 @@ impl<'a> StageTraversal<'a> {
         }
     }
 
-    /// Measure receivers at their candidate sites under their fitted causal ancestors.
+    /// Measure a batch at its candidate sites before any of its writes can become
+    /// another probe's precursor. False rejects this alternative; errors abort the search.
     pub fn visit_placement<D: StageDriver>(
         &self,
         driver: &mut D,
         groups: &BTreeSet<usize>,
-        mut observe: impl FnMut(
+        observe: impl FnMut(
             &mut D,
             &StageCaptureRequest<'_>,
             Option<&WireCartridgeManifestJson>,
-        ) -> Result<(), D::Error>,
-    ) -> Result<(), D::Error> {
+        ) -> Result<bool, D::Error>,
+    ) -> Result<bool, D::Error> {
         if !groups.is_subset(&self.retained) {
             return Err(invalid("placement requested an omitted physical receiver").into());
         }
-        let stages: Vec<_> = self.stages.iter()
+        let ancestors = self.stages.iter()
             .filter(|stage| !stage.receiver_groups.is_disjoint(groups))
-            .collect();
-        let ancestors = stages.iter()
             .flat_map(|stage| &stage.predecessor_groups)
             .copied()
             .collect();
-        let fitted = self.fit_groups(driver, &ancestors, |_, _| Ok(()))?;
-        for stage in stages {
-            let projection = self.project(&fitted, &stage.predecessor_groups)?;
-            observe(driver, &self.predecessor_request(stage), projection.as_ref())?;
-        }
-        Ok(())
+        Ok(self.fit_groups(driver, &ancestors, groups, observe, |_, _| Ok(()))?.1)
     }
 
     fn fit_groups<D: StageDriver>(
         &self,
         driver: &mut D,
         groups: &BTreeSet<usize>,
+        probes: &BTreeSet<usize>,
+        mut observe: impl FnMut(
+            &mut D,
+            &StageCaptureRequest<'_>,
+            Option<&WireCartridgeManifestJson>,
+        ) -> Result<bool, D::Error>,
         mut record: impl FnMut(&CaptureStageSpec, &StageObservation) -> Result<(), V2CompilerError>,
-    ) -> Result<FittedGroups, D::Error> {
+    ) -> Result<(FittedGroups, bool), D::Error> {
         let by_index: BTreeMap<_, _> = self.stages.iter().map(|s| (s.stage_index, s)).collect();
         let mut fitted = BTreeMap::new();
         use portia_arch::wire::stage_replay::{CausalFitSchedule, PhysicalStageBatch};
@@ -277,11 +336,28 @@ impl<'a> StageTraversal<'a> {
                 needed.extend(&batch.predecessors);
             }
         }
+        let mut viable = true;
         CausalFitSchedule::new(batches)?.execute(|batch_index, batch, predecessors, groups| {
-            if groups.is_disjoint(&needed) {
+            let fit = !groups.is_disjoint(&needed);
+            let probe = !groups.is_disjoint(probes);
+            if !viable || (!fit && !probe) {
                 return Ok(());
             }
             let precursor = self.project(&fitted, predecessors)?;
+            if probe {
+                for i in batch {
+                    let stage = by_index[i];
+                    if !stage.receiver_groups.is_disjoint(probes)
+                        && !observe(driver, &self.predecessor_request(stage), precursor.as_ref())?
+                    {
+                        viable = false;
+                        return Ok(());
+                    }
+                }
+            }
+            if !fit {
+                return Ok(());
+            }
             let digest = precursor
                 .as_ref()
                 .map(WireCartridgeManifestJson::physical_executable_sha256)
@@ -332,7 +408,7 @@ impl<'a> StageTraversal<'a> {
             }
             Ok::<_, D::Error>(())
         })?;
-        Ok(fitted)
+        Ok((fitted, viable))
     }
 
     pub fn execute<D: StageDriver>(
@@ -340,7 +416,7 @@ impl<'a> StageTraversal<'a> {
         driver: &mut D,
     ) -> Result<(WireCartridgeManifestJson, StageInterferenceReport), D::Error> {
         let mut references = BTreeMap::new();
-        let fitted = self.fit_groups(driver, &self.retained, |stage, observed| {
+        let (fitted, _) = self.fit_groups(driver, &self.retained, &BTreeSet::new(), |_, _, _| Ok(true), |stage, observed| {
             let inputs = replay::receiver_inputs_digest(
                 stage, self.allocation, &observed.registry, &observed.replay,
             )?;

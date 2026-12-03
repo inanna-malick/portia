@@ -7,17 +7,54 @@ import torch
 from worker_common.banks import _clone_past_key_values
 
 from ...model_hooks import _get_layers
-from ..placement import _direction_digest, _sensor, _signed_unembedding
+from ..placement import DegenerateSensorReadout, _direction_digest, _sensor, _signed_unembedding
 from ..wire import identifier, members, sha256
 from .batch import resolve_stage_batch_size
 from .hooks import capture_receivers, forkable_text_model, observed_prefix
 
 
-def _readability(capture, histories, layer):
+def _paired_sensor(residual, histories, pairs):
+    """Match the staged semantic reader's equal-world direction and per-pair Guard."""
+    if len(set(pairs)) != len(pairs) or set().union(*map(set, pairs)) != set(range(len(histories))):
+        raise ValueError("incomplete or duplicate semantic sensor pairs")
+    residual = residual.double()
+    if not torch.isfinite(residual).all():
+        raise ValueError("nonfinite semantic sensor residual")
+    by_world = {}
+    for p, n in pairs:
+        positive, negative = histories[p], histories[n]
+        identity = (positive["fold"], positive["world_id"], positive["pack"])
+        if (positive["role"], negative["role"]) != ("positive", "negative") or identity != (
+            negative["fold"], negative["world_id"], negative["pack"]
+        ):
+            raise ValueError("semantic sensor pair crosses a role, fold, pack or world")
+        by_world.setdefault(identity, []).append(residual[p] - residual[n])
+    fit = [torch.stack(deltas).mean(0) for (fold, _, _), deltas in sorted(by_world.items()) if fold == "fit"]
+    direction = torch.stack(fit).mean(0)
+    norm = direction.norm()
+    if not torch.isfinite(norm):
+        raise ValueError("nonfinite paired sensor readout")
+    if norm <= 0:
+        return {"kind": "degenerate_readability"}
+    direction /= norm
+    worlds = {}
+    for (fold, world, _), deltas in by_world.items():
+        values = torch.stack(deltas) @ direction
+        projection = (values.min() if fold == "guard" else values.mean()).item()
+        if world in worlds or not math.isfinite(projection):
+            raise ValueError("invalid paired sensor world projection")
+        worlds[world] = {"positive_projection": projection, "negative_projection": 0.0}
+    return {"kind": "paired_readability", "readout_sha256": _direction_digest(direction), "worlds": worlds}
+
+
+def _readability(capture, histories, layer, pairs):
     ordinals = list(range(len(histories)))
-    observed, rows = capture([{"tensor": "residual", "layer": layer, "hook": "resid_post",
+    hook = "residual_after_attention" if pairs else "resid_post"
+    observed, rows = capture([{"tensor": "residual", "layer": layer, "hook": hook,
                                "history_indices": ordinals}])
     residual = rows["residual"]
+    if pairs:
+        return observed, _paired_sensor(residual, histories, pairs)
     roles = {"positive", "negative"}
     by_world = {}
     for i, history in enumerate(histories):
@@ -34,7 +71,10 @@ def _readability(capture, histories, layer):
     def paired(role):
         return torch.stack([residual[labels[role]].mean(0) for labels in by_world.values()])
 
-    return observed, _sensor(fit("positive"), fit("negative"), paired("positive"), paired("negative"), by_world)
+    try:
+        return observed, _sensor(fit("positive"), fit("negative"), paired("positive"), paired("negative"), by_world)
+    except DegenerateSensorReadout:
+        return observed, {"kind": "degenerate_readability"}
 
 
 def _unit(vector):
@@ -123,7 +163,10 @@ def measure_probe(envelope, model, activate, forward, bases, mount):
     sha256(probe.get("allocation_sha256"))
     role = probe.get("role").one_of({"readability", "actuator_transmission"})
     fields = {"schema_version", "probe", "forward", "history_indices"}
-    members(envelope, fields | ({"contrast"} if role == "actuator_transmission" else set()))
+    if role == "actuator_transmission":
+        members(envelope, fields | {"contrast"})
+    else:
+        members(envelope, fields, {"semantic_pairs"})
     groups = [i.uint() for i in probe.get("predecessor_groups").items()]
     site = probe.get("site").text()
     if groups != mount.get("groups", []) or forward["pass"] != "predecessors":
@@ -143,7 +186,11 @@ def measure_probe(envelope, model, activate, forward, bases, mount):
                                  family=forward["checkpoint"]["compatibility"]["canonical_model_family"], **kwargs)
 
     if role == "readability":
-        observed, measurement = _readability(capture, histories, int(site))
+        pairs = [tuple(i.uint(len(histories) - 1) for i in pair.items())
+                 for pair in envelope.get("semantic_pairs", []).items()]
+        if any(len(pair) != 2 for pair in pairs):
+            raise ValueError("semantic sensor requires pairs of signed cursors")
+        observed, measurement = _readability(capture, histories, int(site), pairs)
     else:
         observed, measurement = _actuator(capture, model, activate, histories, int(site), envelope.get("contrast"))
     return observed, {"probe": probe.obj(), "upstream_executable_sha256": mount.get("executable_sha256"),

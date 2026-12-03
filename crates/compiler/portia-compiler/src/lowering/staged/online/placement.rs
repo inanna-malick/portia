@@ -1,6 +1,6 @@
 //! Bind operator selection before measuring candidate sites. A provisional assignment can fit
 //! its mounted precursors; only a resolved assignment can prepare the final executable.
-use super::OnlineLayout;
+use super::{OnlineLayout, RapidSemantics};
 use crate::cartridge_compile::gpu_fit::FitSelection;
 use crate::ir::{placement::{error, CompilePlacement}, regalloc::allocate_neural_registers, Circuit};
 use crate::wire::{fitting::CompilationMode, placement::{PlacementAlternative, PlacementMeasurementPlan, PlacementMeasurements, PlacementProfileReceipt}};
@@ -47,6 +47,22 @@ pub struct OnlinePlacement<'a> {
 }
 
 impl OnlineLayout {
+    /// Apply leaf-level Rapid decisions to the authored alternatives as well as the
+    /// current physical layout. Every later reallocation sees the same leaf ordinals.
+    pub fn with_rapid_selection(mut self, mode: CompilationMode, selection: &FitSelection) -> anyhow::Result<Self> {
+        if mode != CompilationMode::WindTunnelRapid || self.rapid_semantics == RapidSemantics::FrozenCoalesced {
+            return Ok(self);
+        }
+        let omitted = self.evidence.rapid_omitted_leaves(&self.allocation, selection)?;
+        if omitted.is_empty() { return Ok(self); }
+        self.circuit = self.circuit.with_rapid_omissions(&omitted);
+        self.allocation = allocate_neural_registers(&self.circuit, self.widened_slots)?;
+        if let Binding::Pending { authored, .. } = &mut self.binding {
+            **authored = authored.with_rapid_omissions(&omitted);
+        }
+        Ok(self)
+    }
+
     /// Historic SQL captures reconstructed different organs from precisely the same recipe
     /// bytes. Reopen that declaration only for an archive made under its original contract.
     pub fn recorded_for_replay<D: crate::ir::lowered_plan::PlanDomain + serde::Serialize>(
@@ -112,7 +128,9 @@ impl OnlineLayout {
 
     pub fn pending_placement(&self, mode: CompilationMode, selection: &FitSelection) -> anyhow::Result<Option<OnlinePlacement<'_>>> {
         let Binding::Pending { authored, topology, supplied } = &self.binding else { return Ok(None) };
-        let missing = self.evidence.uninhabited_groups(&self.program, &self.circuit, &self.allocation, mode, selection)?;
+        let missing = self.evidence.uninhabited_groups_with_semantics(
+            &self.program, &self.circuit, &self.allocation, mode, selection, self.rapid_semantics,
+        )?;
         let omitted = self.allocation.allocated_wires.iter().enumerate()
             .filter_map(|(i, w)| missing.contains_key(&w.coalesce_group_id).then_some(i)).collect();
         let candidates = authored.scoped_placement_requests(*topology, self.widened_slots, None, &omitted)?;
@@ -157,11 +175,34 @@ impl OnlinePlacement<'_> {
             }
         }
         if self.candidates.probes.is_empty() { return Ok(None) }
+        // An online profile already carries the measurements that rejected unreachable
+        // descendants. Replay the sparse set against the complete authored search.
+        if m.guarded_readability {
+            let considered: BTreeSet<_> = self.candidates.probes.iter().collect();
+            let observations: Vec<_> = m.observations.iter().filter(|o| considered.contains(&o.probe)).cloned().collect();
+            if observations.is_empty() { return Ok(None); }
+            if self.candidates.probes.iter().any(|probe| m.source.cohort(&probe.rule).is_err()) {
+                return Ok(None);
+            }
+            let m = PlacementMeasurements {
+                source: m.source.restrict(&self.candidates.probes).map_err(error)?,
+                topology: m.topology, observations, guarded_readability: true,
+            };
+            let rejected = m.observations.iter().filter_map(|o| {
+                o.rejects_readability(&m.source).map(|reject| reject.then_some(&o.probe)).transpose()
+            }).collect::<Result<BTreeSet<_>, _>>().map_err(error)?;
+            if !self.candidates.feasible.iter().all(|a| {
+                a.probes.iter().flatten().all(|&i| raw.contains_key(&self.candidates.probes[i]))
+                    || a.probes.iter().flatten().any(|&i| rejected.contains(&self.candidates.probes[i]))
+            }) { return Ok(None); }
+            return Ok(Some(m));
+        }
         let Some(observations) = self.candidates.probes.iter()
             .map(|probe| raw.get(probe).map(|&observation| observation.clone()))
             .collect::<Option<Vec<_>>>() else { return Ok(None) };
         Ok(Some(PlacementMeasurements {
             source: m.source.restrict(&self.candidates.probes).map_err(error)?, topology: m.topology, observations,
+            guarded_readability: false,
         }))
     }
 
@@ -185,8 +226,11 @@ impl OnlinePlacement<'_> {
                 let (circuit, profile) = self.authored.physical_for_compile(Some(CompilePlacement::Registered {
                     source: m, candidates: self.candidates.clone(), omitted: self.omitted.clone(),
                 }))?;
-                let selected = profile.as_ref().ok_or_else(|| error("missing measured placement receipt"))?.selected;
-                self.bind(circuit.into_owned(), &self.candidates.feasible[selected], profile, Binding::Resolved)
+                let receipt = profile.as_ref().ok_or_else(|| error("missing measured placement receipt"))?;
+                let chosen = &receipt.feasible[receipt.selected];
+                let candidate = self.candidates.feasible.iter().find(|a| a.sites == chosen.sites)
+                    .ok_or_else(|| error("selected placement is outside the original alternatives"))?;
+                self.bind(circuit.into_owned(), candidate, profile, Binding::Resolved)
             }
         }
     }

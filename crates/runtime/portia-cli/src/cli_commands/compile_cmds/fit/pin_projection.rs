@@ -19,6 +19,7 @@ fn projected_layout(
 ) -> Result<Option<OnlineLayout>> {
     let Some(archive) = &s.stage_replay else { return Ok(None) };
     let Some(layout) = super::staged::layout(&s.capture, category, Some(source), s.mode)? else { return Ok(None) };
+    let layout = layout.with_rapid_selection(s.mode, &archive.selection)?;
     let Some(search) = layout.pending_placement(s.mode, &archive.selection)? else { return Ok(None) };
     // The dry-run fit can install a native predecessor before a winner exists.
     // Its original allocation must be a feasible member of this capture's search.

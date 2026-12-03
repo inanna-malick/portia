@@ -69,6 +69,7 @@ fn package(root: &Path, dir: &Path, files: &mut BTreeMap<PathBuf, String>) -> Re
 
 const ENVIRONMENT: &[&str] = &[
     "PORTIA_ALLOW_WIND_TUNNEL",
+    "PORTIA_ATTN_IMPLEMENTATION",
     "PORTIA_CARTRIDGE_JSON",
     "PORTIA_CLI_BIN",
     "PORTIA_DEVICE",
@@ -83,6 +84,7 @@ const ENVIRONMENT: &[&str] = &[
     "PORTIA_RECURRENT_SHUTTER_SHA256",
     "PORTIA_REQUIRE_CAUSAL_CONV1D",
     "CUDA_VISIBLE_DEVICES",
+    "FLASH_ATTENTION_DETERMINISTIC",
     "HF_HUB_OFFLINE",
     "TRANSFORMERS_OFFLINE",
     "PYTORCH_ENABLE_MPS_FALLBACK",
@@ -361,16 +363,18 @@ mod tests {
         }
         let checkpoint = dir.path().join("checkpoint");
         fs::create_dir(&checkpoint)?;
-        let source = |setting: &str| {
-            let launch = [
+        let source = |settings: &[&str]| {
+            let mut launch = vec![
                 "env".into(),
                 format!("PYTHONPATH={}", dir.path().display()),
                 format!("PORTIA_SCRIPTS_DIR={}", dir.path().display()),
                 "HF_HUB_OFFLINE=1".into(),
-                setting.into(),
+            ];
+            launch.extend(settings.iter().map(|setting| (*setting).to_owned()));
+            launch.extend([
                 "python3".into(),
                 dir.path().join(entry).display().to_string(),
-            ];
+            ]);
             portable_source(
                 &launch,
                 &RuntimeProvenance::default(),
@@ -390,24 +394,34 @@ mod tests {
         for bad in ["", "/nonexistent", &format!("{scripts_dir}:"), &format!("{scripts_dir}:/tmp")] {
             assert!(stock_source("", bad)?.is_none(), "{bad:?}");
         }
-        let offline = "TRANSFORMERS_OFFLINE=1";
-        let baseline = source(offline)?.context("offline stock launch must be reusable")?;
+        let offline = ["TRANSFORMERS_OFFLINE=1"];
+        let baseline = source(&offline)?.context("offline stock launch must be reusable")?;
         for hook in ["sitecustomize.py", "usercustomize.pyc", "sitecustomize.abi3.so"] {
             let startup = dir.path().join(hook);
             fs::write(&startup, b"interpreter initialization")?;
-            assert_ne!(source(offline)?.context("stock worker with startup hook")?, baseline);
+            assert_ne!(source(&offline)?.context("stock worker with startup hook")?, baseline);
             fs::remove_file(startup)?;
         }
         #[cfg(unix)]
         {
             let link = dir.path().join("qwen_worker/linked_module");
             std::os::unix::fs::symlink(dir.path().join("portia_schemas"), &link)?;
-            assert!(source(offline)?.is_none());
+            assert!(source(&offline)?.is_none());
             fs::remove_file(link)?;
         }
-        let online = source("TRANSFORMERS_OFFLINE=0")?.context("online stock launch")?;
+        let online = source(&["TRANSFORMERS_OFFLINE=0"])?.context("online stock launch")?;
         assert_ne!(baseline, online);
-        assert!(source("UNREGISTERED_VARIABLE=1")?.is_none());
+        let numerical_source = |attention, deterministic| {
+            source(&[offline[0], attention, deterministic])?
+                .context("literal numerical options must retain a reusable stock worker identity")
+        };
+        let fa2 = "PORTIA_ATTN_IMPLEMENTATION=flash_attention_2";
+        let sdpa = "PORTIA_ATTN_IMPLEMENTATION=sdpa";
+        let deterministic = "FLASH_ATTENTION_DETERMINISTIC=1";
+        let unforced = "FLASH_ATTENTION_DETERMINISTIC=0";
+        assert_ne!(numerical_source(fa2, deterministic)?, numerical_source(sdpa, deterministic)?);
+        assert_ne!(numerical_source(fa2, deterministic)?, numerical_source(fa2, unforced)?);
+        assert!(source(&["UNREGISTERED_VARIABLE=1"])?.is_none());
         for relative in [
             "portia_schemas/_json.py",
             "portia_schemas/capture_and_plan.py",
@@ -415,7 +429,7 @@ mod tests {
             let path = dir.path().join(relative);
             fs::write(&path, b"# changed schema")?;
             assert_ne!(
-                source(offline)?.context("stock worker source")?,
+                source(&offline)?.context("stock worker source")?,
                 baseline,
                 "{relative}"
             );

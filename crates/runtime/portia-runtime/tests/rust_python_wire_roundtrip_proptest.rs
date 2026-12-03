@@ -1487,6 +1487,7 @@ class RuntimeProvenanceModel(StrictBase):
     resolved_model_path: StrictStr | None = None
     device: StrictStr | None = None
     dtype: StrictStr | None = None
+    numerical_backend_sha256: StrictStr | None = None
     compatibility_key: CheckpointCompatibilityKeyModel | None = None
     measured_hello: MeasuredWorkerHelloModel | None = None
 
@@ -1511,6 +1512,8 @@ class RuntimeProvenanceModel(StrictBase):
         }
         if self.effective_tokenizer_sha256 is not None:
             out["effective_tokenizer_sha256"] = blob_store.validate_sha256_hex(self.effective_tokenizer_sha256)
+        if self.numerical_backend_sha256 is not None:
+            out["numerical_backend_sha256"] = blob_store.validate_sha256_hex(self.numerical_backend_sha256)
         if self.compatibility_key is not None:
             out["compatibility_key"] = self.compatibility_key.to_wire()
         if self.measured_hello is not None:
@@ -3462,6 +3465,7 @@ fn arb_runtime_provenance() -> BoxedStrategy<RuntimeProvenance> {
             prop::option::of("[a-zA-Z0-9._/-]{4,24}"),
             prop::option::of(Just("cpu".to_string())),
             prop::option::of(Just("torch.bfloat16".to_string())),
+            prop::option::of(arb_sha256_hex()),
             compat,
             hello,
         ),
@@ -3484,6 +3488,7 @@ fn arb_runtime_provenance() -> BoxedStrategy<RuntimeProvenance> {
                     resolved_model_path,
                     device,
                     dtype,
+                    numerical_backend_sha256,
                     compatibility_key,
                     measured_hello,
                 ),
@@ -3502,6 +3507,7 @@ fn arb_runtime_provenance() -> BoxedStrategy<RuntimeProvenance> {
                 resolved_model_path,
                 device,
                 dtype,
+                numerical_backend_sha256,
                 compatibility_key,
                 measured_hello,
             },

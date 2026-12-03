@@ -130,6 +130,7 @@ pub enum NurseryCommandMode {
         target_layer: Option<usize>,
         jobs: usize,
         worker_sharing: crate::WorkerSharing,
+        max_batch_size: Option<usize>,
         out_json: Option<PathBuf>,
     },
     Playtest {
@@ -168,6 +169,7 @@ pub enum NurseryCommandMode {
         followup_waves: usize,
         jobs: usize,
         worker_sharing: crate::WorkerSharing,
+        max_batch_size: Option<usize>,
         effective_self_check: bool,
         structural_only: bool,
         blind_schema: bool,
@@ -249,6 +251,7 @@ impl NurseryCommandMode {
             target_layer,
             jobs,
             worker_sharing,
+            max_batch_size,
             playtest_dir,
             playtest_mode,
             playtest_payload,
@@ -595,6 +598,7 @@ impl NurseryCommandMode {
                 target_layer,
                 jobs: jobs.max(1),
                 worker_sharing,
+                max_batch_size: max_batch_size.map(std::num::NonZeroUsize::get),
                 out_json,
             });
         }
@@ -677,6 +681,7 @@ impl NurseryCommandMode {
             followup_waves,
             jobs: jobs.max(1),
             worker_sharing,
+            max_batch_size: max_batch_size.map(std::num::NonZeroUsize::get),
             effective_self_check,
             structural_only,
             blind_schema,

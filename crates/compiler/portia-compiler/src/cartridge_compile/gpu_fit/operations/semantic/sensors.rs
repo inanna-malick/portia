@@ -220,6 +220,15 @@ fn observed_archive<'a>(
 }
 
 impl FitEvidence {
+    /// Placement must test the same hooks and enrolled pairs used by the executable reader.
+    pub fn semantic_sensor_pairs(
+        &self,
+        program: &FitProgram,
+        allocation: &RegisterAllocationPlan,
+    ) -> Result<BTreeMap<String, BTreeSet<[usize; 2]>>> {
+        Ok(SensorPairs::resolve(program, self, allocation)?.0)
+    }
+
     /// Calibrate a reader from the residual-after-attention hook on its allocated layer.
     /// On the deployed pass the predecessor's direction is fixed before testing its guard.
     pub fn bind_semantic_sensor_targets(

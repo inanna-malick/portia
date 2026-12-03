@@ -52,13 +52,37 @@ impl FitSelection {
         Ok(ids)
     }
 
+    #[cfg(test)]
     pub(super) fn retained(
         &self,
         a: &RegisterAllocationPlan,
         producers: &[BTreeMap<usize, BTreeSet<String>>],
         missing: &BTreeMap<usize, FitOmission>,
     ) -> Result<BTreeSet<usize>> {
-        Ok(self.resolve(a, producers, missing)?.0)
+        self.retained_with_semantics(a, producers, missing, RapidSemantics::ScopedLeaf)
+    }
+
+    pub(super) fn retained_with_semantics(
+        &self,
+        a: &RegisterAllocationPlan,
+        producers: &[BTreeMap<usize, BTreeSet<String>>],
+        missing: &BTreeMap<usize, FitOmission>,
+        rapid_semantics: RapidSemantics,
+    ) -> Result<BTreeSet<usize>> {
+        Ok(self.resolve(a, producers, missing, rapid_semantics)?.0)
+    }
+
+    fn disabled_ids(&self, a: &RegisterAllocationPlan) -> Result<BTreeSet<usize>> {
+        let ids = Self::ids(&self.disable, a)?;
+        for &id in &ids {
+            let group = &a.coalesced_groups[id];
+            ensure!(
+                self.disable.contains(group.mount_policy.wire_key())
+                    || group.member_wire_indices.iter().all(|&i| self.disable.contains(&a.allocated_wires[i].label)),
+                "scoped leaf disable requires splitting physical group {} before selection", group.group_label,
+            );
+        }
+        Ok(ids)
     }
 
     /// Reconstruct the public explanation from the same typed producer graph and
@@ -70,6 +94,16 @@ impl FitSelection {
         program: &FitProgram,
         unavailable: &BTreeMap<usize, FitOmission>,
     ) -> Result<Option<RapidSelectionReceipt>> {
+        self.publication_receipt_with_semantics(allocation, program, unavailable, RapidSemantics::ScopedLeaf)
+    }
+
+    pub(super) fn publication_receipt_with_semantics(
+        &self,
+        allocation: &RegisterAllocationPlan,
+        program: &FitProgram,
+        unavailable: &BTreeMap<usize, FitOmission>,
+        rapid_semantics: RapidSemantics,
+    ) -> Result<Option<RapidSelectionReceipt>> {
         if self.is_empty() {
             return Ok(None);
         }
@@ -80,7 +114,7 @@ impl FitSelection {
             "unknown group in physical omission census"
         );
         let producers = physical_producers(allocation, program)?;
-        let (resolved, receipt) = self.resolve(allocation, &producers, unavailable)?;
+        let (resolved, receipt) = self.resolve(allocation, &producers, unavailable, rapid_semantics)?;
         let admitted = (0..allocation.coalesced_groups.len())
             .filter(|id| !unavailable.contains_key(id))
             .collect::<BTreeSet<_>>();
@@ -96,6 +130,7 @@ impl FitSelection {
         a: &RegisterAllocationPlan,
         producers: &[BTreeMap<usize, BTreeSet<String>>],
         missing: &BTreeMap<usize, FitOmission>,
+        rapid_semantics: RapidSemantics,
     ) -> Result<(BTreeSet<usize>, RapidSelectionReceipt)> {
         let label = |id: usize| {
             a.coalesced_groups[id]
@@ -106,7 +141,10 @@ impl FitSelection {
                 .join(" + ")
         };
         let enabled = Self::ids(&self.enable, a)?;
-        let disabled = Self::ids(&self.disable, a)?;
+        let disabled = match rapid_semantics {
+            RapidSemantics::ScopedLeaf => self.disabled_ids(a)?,
+            RapidSemantics::FrozenCoalesced => Self::ids(&self.disable, a)?,
+        };
         let mut pending: Vec<_> = if enabled.is_empty() {
             (0..producers.len())
                 .filter(|id| !disabled.contains(id) && !missing.contains_key(id))

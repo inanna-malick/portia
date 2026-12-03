@@ -750,6 +750,7 @@ fn submerged_fiber_lie_coalescing_linker_collisions_staged_kleisli_and_pythagore
     let requests=placed.placement_measurement_requests(topo,geom.widened_slot_capacity,None).unwrap();
     let profile=PlacementMeasurements {
         topology:topo,
+        guarded_readability:false,
         source:PlacementMeasurementSource{checkpoint_revision:"fixture".into(),hook:portia_core::LayerHookPoint::PreMlpNormalized,
             cohorts:PlacementCohorts::Shared(PlacementCohort { registration_sha256:"a".repeat(64),worlds_sha256:"b".repeat(64),fit_worlds:vec!["fit".into()],guard_worlds:vec!["guard".into()] })},
         observations:requests.probes.into_iter().map(|probe|{

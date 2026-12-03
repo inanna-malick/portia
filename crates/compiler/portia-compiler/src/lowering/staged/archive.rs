@@ -857,6 +857,9 @@ enum DetachedStageVersion {
     V2,
     #[serde(rename = "portia-stage-evidence-v3")]
     V3,
+    /// Rapid selection splits scoped omissions before coalescing and applies the signed DML floor.
+    #[serde(rename = "portia-stage-evidence-v4")]
+    V4,
 }
 
 /// Exact replay uses the complete resolved profile. A different fit can import matching
@@ -876,7 +879,21 @@ pub struct FrozenStageFit {
 
 impl FrozenStageFit {
     pub fn uses_original_sql_recipe(&self) -> bool { self.version == DetachedStageVersion::V1 }
-    pub fn uses_original_sql_schedule(&self) -> bool { self.version != DetachedStageVersion::V3 }
+    pub fn uses_original_sql_schedule(&self) -> bool { matches!(self.version, DetachedStageVersion::V1 | DetachedStageVersion::V2) }
+
+    pub(super) fn rapid_semantics(&self) -> super::online::RapidSemantics {
+        self.version.rapid_semantics()
+    }
+}
+
+impl DetachedStageVersion {
+    fn rapid_semantics(self) -> super::online::RapidSemantics {
+        use super::online::RapidSemantics;
+        match self {
+            Self::V1 | Self::V2 | Self::V3 => RapidSemantics::FrozenCoalesced,
+            Self::V4 => RapidSemantics::ScopedLeaf,
+        }
+    }
 }
 
 pub(super) fn detached_file(root: &Path, relative: &Path) -> anyhow::Result<std::path::PathBuf> {
@@ -1006,7 +1023,7 @@ impl StageEvidenceArchive {
                 .map(|s| s.stage_index).context("unregistered detached stage")
         }).collect::<anyhow::Result<_>>()?;
         let mut receipt = DetachedStageEvidence {
-            version: DetachedStageVersion::V3, capture_sha256: file_sha(capture)?,
+            version: DetachedStageVersion::V4, capture_sha256: file_sha(capture)?,
             installed_substrate_sha256: substrate.sha256().into(), mode, fit_knobs: fit_knobs.clone(),
             stage_indices, archive: self.clone(), placement_profile: placement_profile.cloned(),
             numerical: numerical.cloned(), files: BTreeMap::new(),

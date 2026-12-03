@@ -26,9 +26,8 @@ use portia_runtime::{validate_calibration_history, CalibrationHistoryEntry, Obse
 use portia_sql::session::{format_observation_wire_chunk, DriverObservation, LiveSqlSessionDriver};
 use std::sync::Arc;
 
-/// Canonical procedural calibration shard (`1` entire `ScenarioBranchTree` in exact `0..node_count`
-/// order so sibling `SHOW TABLES -> DESCRIBE` prefixes share KV cache slots on the same worker
-/// with zero `--jobs 1` vs `--jobs N` `bf16` chunk drift).
+/// Immutable calibration checkpoint unit. Its rooms and activation rows retain the
+/// original tree order, regardless of how the scheduler assigns root lineages to lanes.
 #[derive(Clone)]
 pub(in crate::nursery_cmd) struct ProceduralHarvestWorkUnit {
     pub(in crate::nursery_cmd) tree: Arc<ScenarioBranchTree>,

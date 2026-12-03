@@ -217,7 +217,11 @@ class TestQwenHelloAndAtomicSlots(unittest.TestCase):
                 engine = LiveQwen35Engine(str(checkpoint), "none", model_family="Qwen/Qwen3.5-0.8B")
                 self.addCleanup(engine.close)
                 bare = handle_worker_request(engine, {"op": "runtime_metadata"})
-                self.assertEqual(set(bare), {"status", "executable_ready", "provenance", "available_banks"})
+                self.assertEqual(set(bare), {
+                    "status", "executable_ready", "provenance", "available_banks", "frontier_max_batch_size",
+                })
+                self.assertEqual(bare["frontier_max_batch_size"], 8)
+                self.assertRegex(bare["provenance"]["numerical_backend_sha256"], r"^[0-9a-f]{64}$")
                 self.assertEqual(bare, handle_worker_request(engine, {"op": "hello"}))
                 self.assertEqual(bare, handle_worker_request(engine, {"op": "runtime_metadata", "include_installed_substrate": False}))
                 with self.assertRaisesRegex(ValueError, "must be a boolean"):
@@ -352,10 +356,14 @@ class TestQwenHelloAndAtomicSlots(unittest.TestCase):
         q35_model = Qwen3_5ForCausalLM(q35_cfg).to(dtype=torch.bfloat16)
         eng35 = _make_mock_engine(q35_model, "0.8b-base")
         meta_resp = handle_worker_request(eng35, {"op": "runtime_metadata"})
-        self.assertEqual(set(meta_resp.keys()), {"status", "executable_ready", "provenance", "available_banks"})
+        self.assertEqual(set(meta_resp.keys()), {
+            "status", "executable_ready", "provenance", "available_banks", "frontier_max_batch_size",
+        })
+        self.assertEqual(meta_resp["frontier_max_batch_size"], 8)
         self.assertNotIn("measured_hello", meta_resp)
         self.assertTrue(meta_resp["executable_ready"])
         hello_35 = meta_resp["provenance"]["measured_hello"]
+        self.assertIn("frontier_slot_batch", hello_35["capabilities"])
         self.assertTrue(set(hello_35.keys()).issubset(_EXACT_MEASURED_HELLO_KEYS))
         self.assertEqual(len(hello_35["config_sha256"]), 64)
         self.assertEqual(len(hello_35["tokenizer_sha256"]), 64)

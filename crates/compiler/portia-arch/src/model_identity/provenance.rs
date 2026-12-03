@@ -121,6 +121,9 @@ pub struct RuntimeProvenance {
     pub resolved_model_path: Option<String>,
     pub device: Option<String>,
     pub dtype: Option<String>,
+    /// Digest of the worker's numerical implementation and effective hardware profile.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_numerical_backend_sha256")]
+    pub numerical_backend_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compatibility_key: Option<Box<CheckpointCompatibilityKey>>,
     #[serde(
@@ -138,6 +141,16 @@ fn deserialize_family_hint<'de, D: serde::Deserializer<'de>>(
 ) -> Result<Option<ModelFamily>, D::Error> {
     let raw = Option::<String>::deserialize(d)?;
     super::parse_recorded_model_family(raw.as_deref()).map_err(serde::de::Error::custom)
+}
+
+fn deserialize_numerical_backend_sha256<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<String>, D::Error> {
+    let digest = Option::<String>::deserialize(d)?;
+    if digest.as_deref().is_some_and(|value| !portia_core::provenance::is_valid_sha256_hex(value)) {
+        return Err(serde::de::Error::custom("invalid numerical backend SHA-256"));
+    }
+    Ok(digest)
 }
 
 impl RuntimeProvenance {

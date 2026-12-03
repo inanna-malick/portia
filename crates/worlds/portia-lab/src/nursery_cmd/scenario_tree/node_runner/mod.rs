@@ -20,7 +20,7 @@ pub(in crate::nursery_cmd) use self::lineage::synthesize_checkpoint_lineage;
 pub(in crate::nursery_cmd) use self::phase_observer::{with_phase_observer, PhaseObservation};
 pub(in crate::nursery_cmd) use self::lineage::{
     synthesize_checkpoint_lineage_with_style_on, apply_node_events, prepare_node_prestate, ExecutedNodeOutcome, LiveRoomRunOutcome,
-    NodeParentFrontier,
+    NodeParentFrontier, ResidentSnapshot,
 };
 pub(in crate::nursery_cmd) use self::lineage::observed_action;
 pub(in crate::nursery_cmd) use self::lineage::warm_driver_for_node;
@@ -574,6 +574,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
                 receipt_lineage
             },
             resident_prefix: if completed_with_usable_poststate && unbroken_lineage { resident_worker } else { None },
+            resident_snapshot: None,
             wire_history: next_wire,
             ancestor_probes: next_probes,
             ancestor_waves: next_ancestors,

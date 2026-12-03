@@ -3,7 +3,7 @@
 use super::bank_io::{build_act_trees_for_filter_and_channel, BankSchemaRequest};
 use super::forensics::{write_failures_jsonl, ForensicFailurePacket};
 use super::luna_rewriter::{diagnose_failed_scenario_packet, rewrite_scenario_branch_tree};
-use super::node_runner::{execute_single_scenario_node, ExecutedNodeOutcome, NodeParentFrontier};
+use super::node_runner::{execute_single_scenario_node, ExecutedNodeOutcome, NodeParentFrontier, ResidentSnapshot};
 use super::{
     ProceduralTreeRunConfig, ProceduralTreeSweepReport, ScenarioEpisodeTreeReceipt,
     ScenarioNodeReceipt,
@@ -27,6 +27,7 @@ struct ScheduledTreeEntry {
     tree: Arc<ScenarioBranchTree>,
     allowed_nodes: Option<BTreeSet<usize>>,
     canonical_intents: Arc<BTreeMap<usize, String>>,
+    parents: BTreeSet<usize>,
 }
 
 /// Children are indexed once by parent. A positive beam ranks all parents at a depth
@@ -48,7 +49,8 @@ struct ReadyNode {
 impl ReadyNode {
     fn matches_resident(&self, occupant: Option<(usize, usize)>) -> bool {
         self.parent.resident_prefix.is_some()
-            && self.parent_node_id.is_some_and(|id| occupant == Some((self.tree_index, id)))
+            && (self.parent.resident_snapshot.is_some()
+                || self.parent_node_id.is_some_and(|id| occupant == Some((self.tree_index, id))))
     }
 }
 
@@ -336,7 +338,12 @@ fn build_scheduled_trees(cfg: &ProceduralTreeRunConfig) -> Result<(Vec<Scheduled
         } else {
             (base_tree, BTreeMap::new())
         };
+        let parents = tree.nodes.iter()
+            .filter(|node| allowed_nodes.as_ref().is_none_or(|ids| ids.contains(&node.node_id())))
+            .filter_map(|node| node.parent_node_id())
+            .collect();
         scheduled.push(ScheduledTreeEntry {
+            parents,
             tree: Arc::new(tree.for_dialect(cfg.dialect)?), allowed_nodes, canonical_intents: Arc::new(canonical),
         });
     }
@@ -398,11 +405,17 @@ pub fn run_procedural_nursery_tree_sweep(
 
     let run_sweep = |progress: &super::progress::SweepProgress| {
         run_on_lab_runtime(async move {
-            let workers: Vec<_> = match spawn_resolved {
-                Some(resolved) => prewarm_qwen_slots(jobs, spawn_cfg.worker_sharing, spawn_cfg.launch_options.trace_jsonl.clone(), move |slot, total| {
-                    spawn_tree_worker_slot(&spawn_cfg, &resolved, slot, total)
-                }).await?.into_iter().map(|(slot, worker)| (slot, Some(worker))).collect(),
-                None => (0..jobs).map(|slot| (slot, None)).collect(),
+            let (workers, frontier): (Vec<_>, _) = match spawn_resolved {
+                Some(resolved) => {
+                    let (slots, frontier) = prewarm_qwen_slots(
+                        jobs, spawn_cfg.worker_sharing, spawn_cfg.max_batch_size,
+                        spawn_cfg.launch_options.trace_jsonl.clone(), move |slot, total| {
+                            spawn_tree_worker_slot(&spawn_cfg, &resolved, slot, total)
+                        },
+                    ).await?;
+                    (slots.into_iter().map(|(slot, worker)| (slot, Some(worker))).collect(), frontier)
+                }
+                None => ((0..jobs).map(|slot| (slot, None)).collect(), None),
             };
 
             // Hash a shared installed snapshot once while retaining every worker's own measured source.
@@ -467,22 +480,43 @@ pub fn run_procedural_nursery_tree_sweep(
                 workers,
                 frontiers,
                 roots,
-                move |worker, slot, work| {
+                move |worker, slot, mut work| {
                     let entry = &async_trees[work.tree_index];
                     let node = &entry.tree.nodes[work.node_id];
                     let events = &worker_slots[node.depth()];
                     events.started(slot, entry.tree.episode_index, work.node_id);
-                    let outcome = execute_single_scenario_node(
-                        &entry.tree,
-                        node,
-                        entry.canonical_intents.get(&work.node_id).cloned(),
-                        &work.parent,
-                        &database_sweep,
-                        &worker_cfg,
-                        worker.as_mut().map(|w| w as &mut dyn WorkerTransport),
-                        slot,
-                        rollout_sources.get(&slot),
-                    );
+                    let outcome = (|| {
+                        if let Some(snapshot) = work.parent.resident_snapshot.as_ref() {
+                            let forked = worker.as_ref().map(|worker| snapshot.fork(worker)).transpose()?.unwrap_or(false);
+                            let parent = Arc::make_mut(&mut work.parent);
+                            parent.resident_snapshot = None;
+                            if forked {
+                                if let Some(resident) = parent.resident_prefix.as_mut() { resident.pool_slot = slot; }
+                            } else {
+                                parent.resident_prefix = None;
+                            }
+                        }
+                        let mut outcome = execute_single_scenario_node(
+                            &entry.tree,
+                            node,
+                            entry.canonical_intents.get(&work.node_id).cloned(),
+                            &work.parent,
+                            &database_sweep,
+                            &worker_cfg,
+                            worker.as_mut().map(|w| w as &mut dyn WorkerTransport),
+                            slot,
+                            rollout_sources.get(&slot),
+                        )?;
+                        // A process-private slot can be reused in place. In the shared model, keep
+                        // a parent's immutable prefix until every child has forked it.
+                        if let Some(worker) = worker.as_ref().filter(|worker| worker.kv_slot() != "default") {
+                            if entry.parents.contains(&work.node_id) && outcome.next_frontier.resident_prefix.is_some() {
+                                outcome.next_frontier.resident_snapshot = ResidentSnapshot::save(worker, work.tree_index, work.node_id)?
+                                    .map(Arc::new);
+                            }
+                        }
+                        Ok(outcome)
+                    })();
                     events.finished(slot, outcome.as_ref().ok().map(|out| &out.receipt.verdict));
                     outcome
                 },
@@ -535,10 +569,10 @@ pub fn run_procedural_nursery_tree_sweep(
                 receipts.sort_unstable_by_key(|receipt| receipt.node_id);
             }
 
-            Ok((node_receipts_by_tree, all_failures, provenance))
+            Ok((node_receipts_by_tree, all_failures, provenance, frontier.as_ref().map(crate::FrontierBatchReceipt::from)))
         })
     };
-    let (per_tree_receipts, mut retained_failures, (worker_cart_path, worker_cart_sha256)) =
+    let (per_tree_receipts, mut retained_failures, (worker_cart_path, worker_cart_sha256), frontier_batch) =
         super::progress::observe(config.progress_file.as_deref(), run_sweep)?;
 
     let mut parent_kv = super::ParentKvCounts::default();
@@ -643,6 +677,7 @@ pub fn run_procedural_nursery_tree_sweep(
         self_check: config.self_check,
         elapsed_sec: started.elapsed().as_secs(),
         parent_kv: (!config.self_check).then_some(parent_kv),
+        frontier_batch,
         total_episodes: episodes.len(),
         by_difficulty_tier: buckets.difficulty_buckets(),
         overall: buckets.overall,

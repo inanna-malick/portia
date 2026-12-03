@@ -1,6 +1,8 @@
 //! Canonical procedural work-unit partitioning (`ProceduralHarvestWorkUnit`) and multi-worker
 //! `--jobs <N>` parallel execution + deterministic shard rebasing over [`crate::worker_pool`].
 
+pub(super) mod frontier;
+
 use portia_sql_types::EpistemicRuleTag;
 use super::harvester::OnPolicyOracleHarvester;
 use super::procedural::{
@@ -139,37 +141,44 @@ pub(super) fn execute_work_unit_into_shard(
         harvest_single_procedural_node(&mut harvester, &unit.tree, node_id)?;
     }
     harvester.reset_world_prefix_cache()?;
-    Ok(HarvesterShard {
-        evidence: harvester.evidence,
-        turn_counter: harvester.turn_counter,
-        trajectory_counts: harvester.trajectory_counts,
-        aux_pre_rows: harvester.aux_pre_rows,
-        aux_res_rows: harvester.aux_res_rows,
-        pre_rows: harvester.pre_rows,
-        res_rows: harvester.res_rows,
-        row_trajectory_ids: harvester.row_trajectory_ids,
-        groups: harvester.groups,
-        plan_positive_rows: harvester.plan_positive_rows,
-        plan_scope_rows: harvester.plan_scope_rows,
-        plan_probe_post_catalog_pos: harvester.plan_probe_post_catalog_pos,
-        plan_probe_post_catalog_neg: harvester.plan_probe_post_catalog_neg,
-        payload_groups: harvester.payload_groups,
-        payload_scope_rows: harvester.payload_scope_rows,
-        row_banks: harvester.row_banks,
-        row_token_ids: harvester.row_token_ids,
-        empty_result_fork_rows: harvester.empty_result_fork_rows,
-        nonempty_result_fork_rows: harvester.nonempty_result_fork_rows,
-        router_background_rows: harvester.router_background_rows,
-    })
+    Ok(HarvesterShard::take_from(&mut harvester))
+}
+
+impl HarvesterShard {
+    fn take_from(harvester: &mut OnPolicyOracleHarvester<'_>) -> Self {
+        Self {
+            evidence: std::mem::take(&mut harvester.evidence),
+            turn_counter: std::mem::take(&mut harvester.turn_counter),
+            trajectory_counts: std::mem::take(&mut harvester.trajectory_counts),
+            aux_pre_rows: std::mem::take(&mut harvester.aux_pre_rows),
+            aux_res_rows: std::mem::take(&mut harvester.aux_res_rows),
+            pre_rows: std::mem::take(&mut harvester.pre_rows),
+            res_rows: std::mem::take(&mut harvester.res_rows),
+            row_trajectory_ids: std::mem::take(&mut harvester.row_trajectory_ids),
+            groups: std::mem::take(&mut harvester.groups),
+            plan_positive_rows: std::mem::take(&mut harvester.plan_positive_rows),
+            plan_scope_rows: std::mem::take(&mut harvester.plan_scope_rows),
+            plan_probe_post_catalog_pos: std::mem::take(&mut harvester.plan_probe_post_catalog_pos),
+            plan_probe_post_catalog_neg: std::mem::take(&mut harvester.plan_probe_post_catalog_neg),
+            payload_groups: std::mem::take(&mut harvester.payload_groups),
+            payload_scope_rows: std::mem::take(&mut harvester.payload_scope_rows),
+            row_banks: std::mem::take(&mut harvester.row_banks),
+            row_token_ids: std::mem::take(&mut harvester.row_token_ids),
+            empty_result_fork_rows: std::mem::take(&mut harvester.empty_result_fork_rows),
+            nonempty_result_fork_rows: std::mem::take(&mut harvester.nonempty_result_fork_rows),
+            router_background_rows: std::mem::take(&mut harvester.router_background_rows),
+        }
+    }
 }
 
 pub(super) fn merge_shards_in_canonical_order(
     target: &mut OnPolicyOracleHarvester<'_>,
     shards: Vec<HarvesterShard>,
-) {
+    within_tree: bool,
+) -> Result<()> {
     for shard in shards {
         let base = target.pre_rows.len();
-        target.evidence.append(shard.evidence, base);
+        target.evidence.append(shard.evidence, base, within_tree)?;
         target.turn_counter += shard.turn_counter;
         for (variant, count) in shard.trajectory_counts {
             *target.trajectory_counts.entry(variant).or_default() += count;
@@ -241,6 +250,7 @@ pub(super) fn merge_shards_in_canonical_order(
             .router_background_rows
             .extend(shard.router_background_rows.into_iter().map(|i| base + i));
     }
+    Ok(())
 }
 
 pub fn run_oracle_capture_harvest_with_factory<F>(
@@ -273,8 +283,15 @@ where
         config.luna_concurrency,
         config.blind_schema,
     )?;
-    let worker_count = config.jobs.max(1).min(units.len().max(1));
-    if worker_count <= 1 {
+    anyhow::ensure!(config.max_batch_size != Some(0), "frontier batch size must be positive");
+    let root_count = units.iter().flat_map(|unit| &unit.tree.nodes)
+        .filter(|node| node.parent_node_id().is_none()).count();
+    let available = match config.worker_sharing {
+        crate::WorkerSharing::Auto | crate::WorkerSharing::FrontierBatch => root_count,
+        crate::WorkerSharing::SharedVram | crate::WorkerSharing::ProcessPerJob => units.len(),
+    };
+    let worker_count = config.jobs.max(1).min(available.max(1));
+    if worker_count <= 1 && config.worker_sharing != crate::WorkerSharing::FrontierBatch {
         let mut worker = spawn_worker_slot(0, 1)?;
         let setup = super::prepare_harvest_geometry([&mut worker], config)?;
         return super::run_oracle_capture_harvest_with_units(
@@ -292,37 +309,56 @@ where
     let capture_units = units.clone();
 
     let output = output_path.to_path_buf();
-    let (setup, ordered_shards, mut replay_worker, checkpoints) = run_on_lab_runtime(async move {
-        let mut workers = prewarm_qwen_slots(worker_count, cfg_snapshot.worker_sharing, trace, spawn_worker_slot)
+    let spawn_family = config.model_family.clone();
+    let spawn_measured_worker = move |slot, jobs| {
+        let mut worker = spawn_worker_slot(slot, jobs)?;
+        if worker.provenance.effective_tokenizer_sha256.is_none() {
+            worker.handshake_runtime_metadata(&spawn_family)?;
+        }
+        Ok(worker)
+    };
+    let (setup, ordered_shards, mut replay_worker, checkpoints, frontier) = run_on_lab_runtime(async move {
+        let (mut workers, frontier) = prewarm_qwen_slots(
+            worker_count, cfg_snapshot.worker_sharing, cfg_snapshot.max_batch_size, trace.clone(), spawn_measured_worker,
+        )
             .await
             .context("parallel oracle capture worker pre-warm failed")?;
         let setup = Arc::new(super::prepare_harvest_geometry(
             workers.iter_mut().map(|(_, worker)| worker),
             &cfg_snapshot,
         )?);
+        let schedule = frontier.as_ref().map(|frontier|
+            frontier::ReferenceAcquisition::frontier(&capture_units, frontier.effective_max_batch_size()))
+            .transpose()?.unwrap_or(frontier::ReferenceAcquisition::Scalar);
         let checkpoints = Arc::new(super::checkpoint::Checkpoints::open(
-            &output, &setup, &cfg_snapshot, &capture_units,
+            &output, &setup, &cfg_snapshot, &capture_units, &schedule,
             workers.iter_mut().map(|(slot, worker)| (*slot, worker)))?);
-        let worker_checkpoints = Arc::clone(&checkpoints);
-        let indexed_units: Vec<_> = capture_units.into_iter().enumerate().collect();
-        let capture_setup = Arc::clone(&setup);
-        let max_plan_tokens = cfg_snapshot.max_plan_tokens;
-        let max_thinking_tokens = cfg_snapshot.max_thinking_tokens;
-        let (shards, mut returned) =
-            run_with_prewarmed_workers(workers, indexed_units, move |worker, slot, (idx, unit)| {
-                worker_checkpoints.run(idx, slot, &unit, || execute_work_unit_into_shard(&capture_setup, worker, &unit, max_plan_tokens, max_thinking_tokens))
-                    .with_context(|| format!("parallel oracle capture unit {idx} failed"))
-            })
-            .await?;
+        let needs_replay = cfg_snapshot.shrink_failures || cfg_snapshot.stance_probe.is_some() || !cfg_snapshot.rollout_reports.is_empty();
 
-        // A requested joint replay uses one original worker. Release every other slot.
-        let replay_worker = if cfg_snapshot.shrink_failures || cfg_snapshot.stance_probe.is_some() || !cfg_snapshot.rollout_reports.is_empty() {
-            returned.pop().map(|(_, worker)| worker)
+        let (shards, replay_worker) = if let Some(frontier) = &frontier {
+            // Deterministic cohorts own the participating slot names exclusively.
+            drop(workers);
+            let shards = frontier::acquire(frontier, &schedule, &checkpoints, &setup, &capture_units,
+                &cfg_snapshot, trace.as_deref(), worker_count).await?;
+            let worker = needs_replay.then(|| frontier.qwen_job(0));
+            if let (Some(worker), Some(path)) = (&worker, worker_slot_trace_jsonl(trace.as_deref(), 0, worker_count)) {
+                worker.set_trace_jsonl(&path)?;
+            }
+            (shards, worker)
         } else {
-            None
+            let worker_checkpoints = Arc::clone(&checkpoints);
+            let indexed_units: Vec<_> = capture_units.into_iter().enumerate().collect();
+            let capture_setup = Arc::clone(&setup);
+            let max_plan_tokens = cfg_snapshot.max_plan_tokens;
+            let max_thinking_tokens = cfg_snapshot.max_thinking_tokens;
+            let (shards, mut returned) =
+                run_with_prewarmed_workers(workers, indexed_units, move |worker, slot, (idx, unit)| {
+                    worker_checkpoints.run(idx, slot, &unit, || execute_work_unit_into_shard(&capture_setup, worker, &unit, max_plan_tokens, max_thinking_tokens))
+                        .with_context(|| format!("parallel oracle capture unit {idx} failed"))
+                }).await?;
+            (shards, if needs_replay { returned.pop().map(|(_, worker)| worker) } else { None })
         };
-        drop(returned);
-        Ok((setup, shards, replay_worker, checkpoints))
+        Ok((setup, shards, replay_worker, checkpoints, frontier))
     })?;
 
     let mut combined = OnPolicyOracleHarvester::new_merge_sink(
@@ -335,7 +371,7 @@ where
     .with_wire_style(setup.wire_style)
     .with_max_thinking_tokens(config.max_thinking_tokens);
     combined.worker = replay_worker.as_mut().map(|worker| worker as &mut dyn WorkerTransport);
-    merge_shards_in_canonical_order(&mut combined, ordered_shards);
+    merge_shards_in_canonical_order(&mut combined, ordered_shards, false)?;
     let result = super::finalize_oracle_capture_harvest(
         combined,
         &setup,
@@ -344,6 +380,7 @@ where
         train_episodes_harvested,
         branch_nodes_harvested,
         &checkpoints,
+        frontier.as_ref(),
     )?;
     checkpoints.finish()?;
     Ok(result)

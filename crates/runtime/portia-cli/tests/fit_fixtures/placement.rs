@@ -113,7 +113,7 @@ fn six_layer_post_capture_places_retained_stages() -> Result<()> {
         let measured: BTreeSet<_> = profile.measurements.observations.iter().map(|r| r.probe.clone()).collect();
         ensure!(first_run.is_subset(&measured), "widening the bank selection lost a registered physical probe");
         let new: BTreeSet<_> = measured.difference(&first_run).cloned().collect();
-        ensure!(acquired == new && !new.is_empty(), "expected fresh probes for {new:?}, observed {acquired:?}");
+        ensure!(new.is_subset(&acquired) && !new.is_empty(), "expected fresh probes for {new:?}, observed {acquired:?}");
         if !orient { first_run = measured.clone(); }
         for (suffix, enabled) in [
             ("recognize_completed_thought", true), ("emit_think_close/turn_0", true), ("emit_think_close/turn_1", true),
@@ -131,14 +131,23 @@ fn six_layer_post_capture_places_retained_stages() -> Result<()> {
         for row in &profile.measurements.observations {
             let rule = row.probe.rule.as_str();
             ensure!(matches!(receipt.stages.get(rule), Some(FitDisposition::Fitted { .. })), "unfitted {rule}");
+            if row.rejects_readability(&profile.measurements.source).map_err(anyhow::Error::msg)? {
+                let chosen = profile.leaves.iter().find(|leaf| leaf.rule == rule).context("missing chosen leaf")?;
+                let alternative = &profile.feasible[profile.selected];
+                ensure!(alternative.probes.iter().flatten().all(|&id| profile.measurements.observations[id].probe != row.probe),
+                    "selected Guard-rejected {rule} at {}", chosen.chosen);
+                continue;
+            }
             match &row.measurement {
-                PhysicalPlacementMeasurement::Readability { worlds, .. } => {
+                PhysicalPlacementMeasurement::Readability { worlds, .. }
+                | PhysicalPlacementMeasurement::PairedReadability { worlds, .. } => {
                     let cohort = profile.measurements.source.cohort(rule).map_err(anyhow::Error::msg)?;
                     let floor = if rule.ends_with("read_only_read") || rule.ends_with("fk_restrict_read") { 0.1 } else { 0.0 };
                     ensure!(cohort.guard_worlds.iter().all(|w| worlds[w].positive_projection - worlds[w].negative_projection > floor),
                         "held-out {rule} readout did not separate the observed arms");
                     if rule.ends_with("recognize_completed_thought") { ensure!(worlds.contains_key(&history.world_id)); }
                 }
+                PhysicalPlacementMeasurement::DegenerateReadability => unreachable!("a degenerate sensor is rejected"),
                 PhysicalPlacementMeasurement::ActuatorTransmission { worlds, angle_rad, promote_token, .. } => {
                     ensure!(row.upstream_executable_sha256.is_some() && !row.probe.predecessor_groups.is_empty(),
                         "lost the fitted precursor for {rule}");

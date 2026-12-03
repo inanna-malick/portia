@@ -9,23 +9,25 @@ fn worker_sharing_controls_both_sql_evaluation_and_reference_capture() -> anyhow
     use crate::{NurseryCommandMode, WorkerSharing};
 
     for args in [&[][..], &["--oracle-capture-out", "capture.json"][..]] {
-        for (flags, expected) in [
-            (&[][..], WorkerSharing::SharedVram),
-            (&["--worker-sharing", "shared-vram"][..], WorkerSharing::SharedVram),
-            (&["--worker-sharing", "process-per-job"][..], WorkerSharing::ProcessPerJob),
+        for (flags, expected, batch_size) in [
+            (&[][..], WorkerSharing::Auto, None),
+            (&["--worker-sharing", "shared-vram"][..], WorkerSharing::SharedVram, None),
+            (&["--worker-sharing", "process-per-job"][..], WorkerSharing::ProcessPerJob, None),
+            (&["--worker-sharing", "frontier-batch", "--max-batch-size", "8"][..], WorkerSharing::FrontierBatch, Some(8)),
         ] {
             let cli = LabCli::try_parse_from(["portia-lab", "nursery", "--jobs", "3"]
                 .into_iter().chain(args.iter().chain(flags).copied()))?;
             match NurseryCommandMode::try_from_cli(cli.command)? {
-                NurseryCommandMode::EvalSweep { jobs, worker_sharing, .. }
-                | NurseryCommandMode::HarvestOracleCapture { jobs, worker_sharing, .. } => {
-                    assert_eq!((jobs, worker_sharing), (3, expected));
+                NurseryCommandMode::EvalSweep { jobs, worker_sharing, max_batch_size, .. }
+                | NurseryCommandMode::HarvestOracleCapture { jobs, worker_sharing, max_batch_size, .. } => {
+                    assert_eq!((jobs, worker_sharing, max_batch_size), (3, expected, batch_size));
                 }
                 mode => panic!("unexpected nursery mode {mode:?}"),
             }
         }
     }
     assert!(LabCli::try_parse_from(["portia-lab", "nursery", "--worker-sharing", "invalid"]).is_err());
+    assert!(LabCli::try_parse_from(["portia-lab", "nursery", "--max-batch-size", "0"]).is_err());
     Ok(())
 }
 

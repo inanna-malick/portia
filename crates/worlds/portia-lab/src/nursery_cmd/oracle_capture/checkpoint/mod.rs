@@ -11,7 +11,7 @@ pub(in crate::nursery_cmd) use tokenizer::{encode_span, mode_first_tokens};
 pub(super) use portia_arch::bpe_encoder::TokenizerBinding;
 pub(super) use tokenizer::CaptureTokenizer;
 use super::{
-    parallel::HarvesterShard, procedural::{rollout::RegisteredReports, ProceduralHarvestWorkUnit}, HarvestGeometrySetup,
+    parallel::{frontier::ReferenceAcquisition, HarvesterShard}, procedural::{rollout::RegisteredReports, ProceduralHarvestWorkUnit}, HarvestGeometrySetup,
     CaptureWorker, OracleCaptureHarvestConfig,
 };
 use anyhow::{ensure, Context, Result};
@@ -63,6 +63,7 @@ pub(super) struct Checkpoints {
     reusable: bool,
     trees_acquired: AtomicUsize,
     trees_reused: AtomicUsize,
+    companion_trees_replayed: AtomicUsize,
     pub(super) output: PathBuf,
     pub(super) rollout_reports: RegisteredReports,
     identity: String,
@@ -77,6 +78,7 @@ impl Checkpoints {
         setup: &HarvestGeometrySetup,
         config: &OracleCaptureHarvestConfig,
         units: &[ProceduralHarvestWorkUnit],
+        reference_acquisition: &ReferenceAcquisition,
         workers: impl IntoIterator<Item = (usize, &'a mut W)>,
     ) -> Result<Self> {
         let parts = output.with_added_extension("parts");
@@ -97,7 +99,7 @@ impl Checkpoints {
         ensure!(config.rollout_reports.iter().all(|(_, bank)| config.reference_bank_sha256.as_ref().is_none_or(|expected| expected == bank)),
             "rollout report registration differs from the opened reference bank");
         let rollout_reports = RegisteredReports::new(&config.rollout_reports)?;
-        let source = source::Source::new(setup, config, units, workers)?;
+        let source = source::Source::new(setup, config, units, reference_acquisition, workers)?;
         let identity = source::digest(&source)?;
         let reference_root = if source.stable_producer {
             output_parent(output).join(".portia-reference-captures")
@@ -148,6 +150,7 @@ impl Checkpoints {
             reusable: source.stable_producer,
             trees_acquired: AtomicUsize::new(0),
             trees_reused: AtomicUsize::new(0),
+            companion_trees_replayed: AtomicUsize::new(0),
             output: output.to_owned(),
             rollout_reports,
             identity,
@@ -164,22 +167,10 @@ impl Checkpoints {
         unit: &ProceduralHarvestWorkUnit,
         harvest: impl FnOnce() -> Result<HarvesterShard>,
     ) -> Result<HarvesterShard> {
-        let dir = self.dir.join(format!("tree_{index:04}"));
-        if dir.join("complete.json").try_exists()? {
-            let shard = self.restore(index, &dir).with_context(|| {
-                format!(
-                    "invalid completed capture tree {index} at {}",
-                    dir.display()
-                )
-            })?;
-            eprintln!(
-                "[oracle-capture] recovered tree {} of {}",
-                index + 1,
-                self.units.len()
-            );
-            self.trees_reused.fetch_add(1, Ordering::Relaxed);
+        if let Some(shard) = self.recover(index)? {
             return Ok(shard);
         }
+        let dir = self.dir.join(format!("tree_{index:04}"));
         // An uncommitted tree has no witness for any of its rows. Reacquire
         // that unit; a *committed* checksum mismatch above remains an error.
         if dir.try_exists()? {
@@ -231,6 +222,34 @@ impl Checkpoints {
             rows[0]
         );
         Ok(shard)
+    }
+
+    pub(super) fn recover(&self, index: usize) -> Result<Option<HarvesterShard>> {
+        let dir = self.dir.join(format!("tree_{index:04}"));
+        if dir.join("complete.json").try_exists()? {
+            let shard = self.restore(index, &dir).with_context(|| {
+                format!(
+                    "invalid completed capture tree {index} at {}",
+                    dir.display()
+                )
+            })?;
+            eprintln!(
+                "[oracle-capture] recovered tree {} of {}",
+                index + 1,
+                self.units.len()
+            );
+            self.trees_reused.fetch_add(1, Ordering::Relaxed);
+            return Ok(Some(shard));
+        }
+        Ok(None)
+    }
+
+    pub(super) fn record_companion_replay_count(&self, count: usize) {
+        self.companion_trees_replayed.store(count, Ordering::Relaxed);
+    }
+
+    pub(super) fn companion_trees_replayed(&self) -> usize {
+        self.companion_trees_replayed.load(Ordering::Relaxed)
     }
 
     pub(super) fn reference_tree_counts(&self) -> (usize, usize) {
@@ -345,6 +364,7 @@ mod tests {
             reusable: true,
             trees_acquired: AtomicUsize::new(0),
             trees_reused: AtomicUsize::new(0),
+            companion_trees_replayed: AtomicUsize::new(0),
             dir,
             output: output.clone(),
             identity: String::new(),

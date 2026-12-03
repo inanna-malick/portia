@@ -30,6 +30,12 @@ pub enum FitOmission {
     NoFitNegative,
     NoGuardPositive,
     NoGuardNegative,
+    InsufficientSupport {
+        fit_histories: usize,
+        fit_worlds: usize,
+        guard_histories: usize,
+        guard_worlds: usize,
+    },
     MissingMeasurements,
     DegenerateReadout,
     NoFitCompetitor,

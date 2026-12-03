@@ -41,6 +41,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+pub use frontier::FrontierStdioWorker;
+
 /// Default per-RPC timeout (`300s`, overridable via `PORTIA_WORKER_TIMEOUT_SECS`).
 pub const DEFAULT_WORKER_RPC_TIMEOUT_SECS: u64 = 300;
 /// Default Inkling control-plane RPC timeout (`900s` for `ReplayFromSnapshot` / `SpliceKvSlot` / `CloneKvSlot` / `ReloadCartridgeBundle` / `PageInactiveSlots`).
@@ -75,6 +77,7 @@ pub(super) fn effective_timeout_for_request(
         WorkerRequest::GenerateSpan { .. }
         | WorkerRequest::GenerateSpanBatch { .. }
         | WorkerRequest::GenerateRawTokensBatch { .. }
+        | WorkerRequest::FrontierSlotBatch { .. }
         | WorkerRequest::GenerateDeflatedSiblings { .. }
         | WorkerRequest::CaptureVisit48Sidecar { .. } => {
             base_timeout.max(Duration::from_secs(DEFAULT_INKLING_SPAN_RPC_TIMEOUT_SECS))
@@ -284,6 +287,7 @@ pub(super) fn spawn_stderr_drain(stderr: ChildStderr) -> Arc<Mutex<Vec<String>>>
 pub struct SharedStdioWorkerHandle {
     inner: Arc<Mutex<StdioQwenWorkerClient>>,
     job: Option<QwenJob>,
+    frontier: Option<frontier::FrontierPermit>,
     kv_slot: String,
     owned_kv_slots: BTreeSet<String>,
     default_capture: CaptureRequest,
@@ -297,6 +301,9 @@ struct QwenJob {
 
 impl Drop for SharedStdioWorkerHandle {
     fn drop(&mut self) {
+        // In a deterministic cohort peers may be waiting for this lane to
+        // leave. Release their barrier before taking the physical worker lock.
+        drop(self.frontier.take());
         self.close_slot();
     }
 }
@@ -309,6 +316,7 @@ impl SharedStdioWorkerHandle {
         Self {
             inner,
             job: None,
+            frontier: None,
             kv_slot: initial_slot,
             owned_kv_slots,
             default_capture: CaptureRequest::none(),
@@ -322,6 +330,40 @@ impl SharedStdioWorkerHandle {
         let mut handle = Self::new(inner, format!("{prefix}default"));
         handle.job = Some(QwenJob { prefix, trace: Mutex::new(StdioTrace::default()) });
         handle
+    }
+
+    #[must_use]
+    pub fn frontier_max_batch_size(&self) -> Option<usize> {
+        self.frontier.as_ref().map(|permit| permit.limit)
+    }
+
+    fn query_slot_forward(&self, request: WorkerRequest) -> Result<WorkerResponse> {
+        if let Some(permit) = &self.frontier {
+            let eligible_slot = match &request {
+                WorkerRequest::Prefill { .. }
+                | WorkerRequest::SampleToken { .. }
+                | WorkerRequest::ConsumeToken { .. } => Some(self.kv_slot.as_str()),
+                WorkerRequest::GenerateRawTokens { request }
+                    if request.register_mux.is_none() && request.tensor_vm_bundle_dir.is_none() =>
+                {
+                    let target = request.slot_id.as_deref().unwrap_or(&self.kv_slot);
+                    // Cross-slot raw clones and custom interventions remain explicit
+                    // scalar operations. Ordinary SQL thinking reuses this slot.
+                    request
+                        .prefix_slot_id
+                        .as_deref()
+                        .is_none_or(|prefix| prefix == target)
+                        .then_some(target)
+                }
+                _ => None,
+            };
+            if let Some(slot) = eligible_slot {
+                return permit.submit(slot.to_owned(), request);
+            }
+        }
+        self.with_physical(|worker| {
+            worker.query_stdio_worker_on_slot(Some(&self.kv_slot), &request)
+        })
     }
 
     /// Inspect or handshake the physical process at preflight. Episode operations use the handle.
@@ -476,5 +518,6 @@ impl SharedStdioWorkerHandle {
     }
 }
 
+mod frontier;
 mod generation;
 mod transport;

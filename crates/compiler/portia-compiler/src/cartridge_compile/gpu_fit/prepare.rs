@@ -3,6 +3,7 @@ mod availability;
 mod knobs;
 pub use knobs::{FitKnobs, LeafKnobs, OperationKnobs};
 mod selection;
+mod support;
 pub use selection::FitSelection;
 mod verification;
 use super::*;
@@ -12,6 +13,7 @@ use crate::cartridge_compile::{
 use crate::ir::lowered_plan::{bind_and_verify_activation_sidecar, PlanDomain, SidecarRowMatrices};
 use crate::ir::regalloc::allocate_neural_registers;
 use crate::ir::{LoweredCircuitPlan, Organ};
+use crate::lowering::online::RapidSemantics;
 use crate::numerics::activation_sidecar::write_f64_row_matrices_sidecar;
 use crate::wire::fitting::{CompilationMode, FitDisposition, FitOmission, WorldFolds};
 use anyhow::{bail, ensure, Context, Result};
@@ -215,14 +217,30 @@ pub fn prepare_fit_at_with_knobs<D:PlanDomain+Serialize>(source:&FitSource<'_,D>
         }
         None => circuit.physical_for_compile(crate::ir::placement::CompilePlacement::captured(source.placement, source.widened_slots, None))?,
     };
-    let schedule = physical.capture_plan()?;
     if !plan.capture_stages.is_empty() {
+        let authored_schedule = physical.with_rapid_omissions(&BTreeSet::new()).capture_plan()?;
         ensure!(
-            schedule.stages == plan.capture_stages,
+            authored_schedule.stages == plan.capture_stages,
             "capture schedule differs from resolved circuit"
         );
     }
     let allocation = allocate_neural_registers(&physical, source.widened_slots)?;
+    let selection = source.evidence.stage_replay.as_ref().map(|a| a.selection.clone()).unwrap_or_default();
+    let rapid_semantics = layout.map_or(RapidSemantics::default(), |layout| layout.rapid_semantics());
+    let scoped_rapid = mode == CompilationMode::WindTunnelRapid && rapid_semantics == RapidSemantics::ScopedLeaf;
+    let omitted = if scoped_rapid {
+        source.evidence.rapid_omitted_leaves(&allocation, &selection)?
+    } else {
+        BTreeSet::new()
+    };
+    let (physical, allocation) = if omitted.is_empty() {
+        (physical, allocation)
+    } else {
+        let physical = physical.with_rapid_omissions(&omitted);
+        let allocation = allocate_neural_registers(&physical, source.widened_slots)?;
+        (std::borrow::Cow::Owned(physical), allocation)
+    };
+    let schedule = physical.capture_plan()?;
     if let Some(receipt) = &profile {
         crate::ir::placement::verify_selected_allocation(receipt, &allocation)?;
     }
@@ -231,6 +249,13 @@ pub fn prepare_fit_at_with_knobs<D:PlanDomain+Serialize>(source:&FitSource<'_,D>
         Some(value) => (std::borrow::Cow::Borrowed(&value.circuit), value.allocation.clone(), &value.program, &value.evidence, value.circuit.capture_plan()?),
         None => (physical, allocation, program, source.evidence, schedule),
     };
+    if rapid_semantics == RapidSemantics::FrozenCoalesced {
+        let archive = evidence.stage_replay.as_ref().context("historical Rapid semantics require a frozen archive")?;
+        ensure!(mode == CompilationMode::WindTunnelRapid && active_groups.is_none()
+            && archive.frozen_executable_sha256.is_some() && !archive.fit_batches.is_empty()
+            && archive.plan_sha256 == plan_sha256 && archive.allocation_sha256 == allocation.physical_sha256()?,
+            "historical Rapid semantics require the frozen executable and original allocation");
+    }
     crate::lowering::online::margin::payload::verify_registration(evidence, &allocation)?;
     let required_inventory=program.required_inventory(&allocation);
     let mut registered_native=native_leaves.clone();
@@ -268,12 +293,11 @@ pub fn prepare_fit_at_with_knobs<D:PlanDomain+Serialize>(source:&FitSource<'_,D>
     let sensors = super::operations::semantic::sensors::SensorPairs::resolve(program, evidence, &allocation)?;
     let packs = evidence.packed()?;
     let archive_scope = evidence.stage_replay.as_ref().and_then(|archive| archive.retained_groups.as_ref());
-    let selection = evidence.stage_replay.as_ref().map(|archive|archive.selection.clone()).unwrap_or_default();
     ensure!(selection.is_empty() || mode == CompilationMode::WindTunnelRapid,"operator stage selection is Rapid-only");
-    let unavailable = if archive_scope.is_some() || !selection.is_empty() {
+    let mut unavailable = if archive_scope.is_some() || !selection.is_empty() {
         ensure!(mode == CompilationMode::WindTunnelRapid, "a sparse Rapid stage archive cannot seal a release");
         ensure!(!evidence.physical_histories.is_empty(), "sparse staged capture lacks the original physical registration");
-        let unavailable = evidence.uninhabited_groups(program, &physical, &allocation, mode, &selection)?;
+        let unavailable = evidence.uninhabited_groups_with_semantics(program, &physical, &allocation, mode, &selection, rapid_semantics)?;
         let admitted: BTreeSet<_> = (0..allocation.coalesced_groups.len()).filter(|id| !unavailable.contains_key(id)).collect();
         let full: BTreeSet<_>=(0..allocation.coalesced_groups.len()).collect();
         let retained = archive_scope.unwrap_or(&full);
@@ -287,8 +311,15 @@ pub fn prepare_fit_at_with_knobs<D:PlanDomain+Serialize>(source:&FitSource<'_,D>
         omitted
     } else if !evidence.physical_histories.payload_readouts.is_empty() || evidence.measured_readouts.values().any(|r| r.omission().is_some())
         || allocation.allocated_wires.iter().any(|w| sensors.uninhabited(&w.label, &evidence.physical_histories.tapes)) {
-        evidence.uninhabited_groups(program, &physical, &allocation, mode, &selection)?
+        evidence.uninhabited_groups_with_semantics(program, &physical, &allocation, mode, &selection, rapid_semantics)?
     } else {BTreeMap::new()};
+    if scoped_rapid && archive_scope.is_none() {
+        for wire in &allocation.allocated_wires {
+            if let Some(reason) = evidence.dml_support_omission(wire)? {
+                unavailable.insert(wire.coalesce_group_id, reason);
+            }
+        }
+    }
     if let Some(profile) = &profile {
         if !profile.omitted_leaves.is_empty() {
             ensure!(mode == CompilationMode::WindTunnelRapid && allocation.allocated_wires.iter().enumerate().all(|(i, w)|
@@ -1003,7 +1034,7 @@ pub fn prepare_fit_at_with_knobs<D:PlanDomain+Serialize>(source:&FitSource<'_,D>
         "native source requires a new independently captured routed overlay with a registered shutter replay");
     Ok(PreparedFit {
         frozen_numerical: None,
-        rapid_selection: selection.publication_receipt(&allocation, program, &unavailable)?,
+        rapid_selection: selection.publication_receipt_with_semantics(&allocation, program, &unavailable, rapid_semantics)?,
         stance_fragments: evidence.physical_histories.precommitment.values().flat_map(|domains| domains.values().cloned()).collect(),
         margin_floors: evidence.margin_floors.clone(),
         phase_carriers,
