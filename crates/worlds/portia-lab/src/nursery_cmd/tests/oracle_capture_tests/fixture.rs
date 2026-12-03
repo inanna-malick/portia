@@ -2,6 +2,7 @@
 //! dumb-tensor Python stdio worker fixture for procedural `oracle_capture` tests (`<= 350` LOC).
 
 pub(in crate::nursery_cmd) mod checkpoint_worker;
+pub(super) mod placement;
 
 use portia_sql_types::EpistemicRuleTag;
 use half::bf16;

@@ -30,35 +30,10 @@ fn write_two_dispatch_root_postthink_bank() -> anyhow::Result<()> {
 #[test]
 #[ignore = "writes the six-world placement fixture at PORTIA_POSTTHINK_SMOKE_BANK"]
 fn write_placement_twin_bank() -> anyhow::Result<()> {
-    use crate::nursery_cmd::{save_verified_scenario_bank_json, NurseryScenarioBankJson, NURSERY_SCENARIO_BANK_SCHEMA_V4};
-    use portia_nursery::procedural_sql::{CalibrationExercise, ObservationForkFamily};
-    use portia_nursery::{InteractionChannel, WorldPartition};
-    let channel = InteractionChannel::HumanColleague;
-    let trees = operational::semantic_trees(
-        channel,
-        &[(711, 24), (712, 32), (713, 40)],
-        &[(714, 24), (721, 32), (715, 40)],
-        |family, parent| match family {
-            ObservationForkFamily::SessionAccess => parent.is_some_and(|p|
-                p.scenario.calibration_exercise == Some(CalibrationExercise::ReadOnly)),
-            ObservationForkFamily::RestrictedMutation => parent.is_none(),
-            _ => false,
-        },
-    )?;
-    let bank = NurseryScenarioBankJson {
-        schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V4.into(),
-        partition: WorldPartition::CalibrationTrain,
-        channel,
-        seed: 711,
-        trees,
-        surface: None,
-        luna_seal: None,
-        selected_prompt_surface: None,
-        rewriter_model: None,
-        canonical_intents_by_tree: Default::default(),
-    };
-    save_verified_scenario_bank_json(&bank, std::path::Path::new(&std::env::var_os("PORTIA_POSTTHINK_SMOKE_BANK")
-        .ok_or_else(|| anyhow::anyhow!("missing placement fixture output"))?))
+    let path = std::env::var_os("PORTIA_POSTTHINK_SMOKE_BANK")
+        .ok_or_else(|| anyhow::anyhow!("missing placement fixture output"))?;
+    let lexicon = std::env::var_os("PORTIA_POSTTHINK_TABLE_LEXICON");
+    fixture::placement::write(std::path::Path::new(&path), lexicon.as_deref().map(std::path::Path::new))
 }
 
 fn write_postthink_smoke_bank(
