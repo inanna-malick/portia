@@ -18,4 +18,3 @@ sh_binary(
 )
 sh_binary(name = "cli_unit_test", main = "cli-unit-test", visibility = ["PUBLIC"])
 sh_binary(name = "lab_unit_test", main = "lab-unit-test", visibility = ["PUBLIC"])
-sh_binary(name = "catalog_alias_test", main = "catalog-alias-test", visibility = ["PUBLIC"])

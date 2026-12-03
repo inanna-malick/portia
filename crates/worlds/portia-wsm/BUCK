@@ -226,7 +226,9 @@ cargo_target(
     crate = "wsm_bf16_silence_and_custody_suite",
     source = "tests/wsm_bf16_silence_and_custody_suite/main.rs",
     named_deps = _deps_portia_wsm_unit_tests,
-    test_inputs = glob(["tests/wsm_bf16_silence_and_custody_suite/**/*.rs"]),
+    test_inputs = glob(["tests/wsm_bf16_silence_and_custody_suite/**/*.rs"]) + [
+        "tests/fixtures/harvest.rs",
+    ],
     companions = {"portia-wsm": ":portia-wsm-bin_workspace"},
 )
 
@@ -237,7 +239,9 @@ cargo_target(
     crate = "wsm_custody_and_reducer_suite",
     source = "tests/wsm_custody_and_reducer_suite/main.rs",
     named_deps = _deps_portia_wsm_unit_tests,
-    test_inputs = glob(["tests/wsm_custody_and_reducer_suite/**/*.rs"]),
+    test_inputs = glob(["tests/wsm_custody_and_reducer_suite/**/*.rs"]) + [
+        "tests/fixtures/bf16.rs",
+    ],
     companions = {"portia-wsm": ":portia-wsm-bin_workspace"},
 )
 
@@ -248,7 +252,10 @@ cargo_target(
     crate = "wsm_custody_real_scorer_formats_suite",
     source = "tests/wsm_custody_real_scorer_formats_suite/main.rs",
     named_deps = _deps_portia_wsm_unit_tests,
-    test_inputs = glob(["tests/wsm_custody_real_scorer_formats_suite/**/*.rs"]),
+    test_inputs = glob(["tests/wsm_custody_real_scorer_formats_suite/**/*.rs"]) + [
+        "tests/fixtures/bbh.rs",
+        "tests/fixtures/bf16.rs",
+    ],
     companions = {"portia-wsm": ":portia-wsm-bin_workspace"},
 )
 
@@ -259,7 +266,9 @@ cargo_target(
     crate = "wsm_epoch_stream_and_mux_suite",
     source = "tests/wsm_epoch_stream_and_mux_suite/main.rs",
     named_deps = _deps_portia_wsm_unit_tests,
-    test_inputs = glob(["tests/wsm_epoch_stream_and_mux_suite/**/*.rs"]),
+    test_inputs = glob(["tests/wsm_epoch_stream_and_mux_suite/**/*.rs"]) + [
+        "tests/fixtures/qwen3_tokenizer.rs",
+    ],
     companions = {"portia-wsm": ":portia-wsm-bin_workspace"},
 )
 
@@ -270,7 +279,12 @@ cargo_target(
     crate = "wsm_harvest_and_scorer_parity_suite",
     source = "tests/wsm_harvest_and_scorer_parity_suite/main.rs",
     named_deps = _deps_portia_wsm_unit_tests,
-    test_inputs = glob(["tests/wsm_harvest_and_scorer_parity_suite/**/*.rs"]),
+    test_inputs = glob(["tests/wsm_harvest_and_scorer_parity_suite/**/*.rs"]) + [
+        "tests/fixtures/bbh.rs",
+        "tests/fixtures/bf16.rs",
+        "tests/fixtures/harvest.rs",
+        "tests/fixtures/qwen3_tokenizer.rs",
+    ],
     companions = {"portia-wsm": ":portia-wsm-bin_workspace"},
 )
 
@@ -292,7 +306,10 @@ cargo_target(
     crate = "wsm_live_worker_stream_cue_and_bf16_suite",
     source = "tests/wsm_live_worker_stream_cue_and_bf16_suite/main.rs",
     named_deps = _deps_portia_wsm_unit_tests,
-    test_inputs = glob(["tests/wsm_live_worker_stream_cue_and_bf16_suite/**/*.rs"]),
+    test_inputs = glob(["tests/wsm_live_worker_stream_cue_and_bf16_suite/**/*.rs"]) + [
+        "tests/fixtures/bf16.rs",
+        "tests/fixtures/qwen3_tokenizer.rs",
+    ],
     companions = {"portia-wsm": ":portia-wsm-bin_workspace"},
 )
 
@@ -303,7 +320,11 @@ cargo_target(
     crate = "wsm_multibank_mux_and_custody_suite",
     source = "tests/wsm_multibank_mux_and_custody_suite/main.rs",
     named_deps = _deps_portia_wsm_unit_tests,
-    test_inputs = glob(["tests/wsm_multibank_mux_and_custody_suite/**/*.rs"]),
+    test_inputs = glob(["tests/wsm_multibank_mux_and_custody_suite/**/*.rs"]) + [
+        "tests/fixtures/bbh.rs",
+        "tests/fixtures/bf16.rs",
+        "tests/fixtures/qwen3_tokenizer.rs",
+    ],
     companions = {"portia-wsm": ":portia-wsm-bin_workspace"},
 )
 
@@ -314,7 +335,9 @@ cargo_target(
     crate = "wsm_mux_and_custody_suite",
     source = "tests/wsm_mux_and_custody_suite/main.rs",
     named_deps = _deps_portia_wsm_unit_tests,
-    test_inputs = glob(["tests/wsm_mux_and_custody_suite/**/*.rs"]),
+    test_inputs = glob(["tests/wsm_mux_and_custody_suite/**/*.rs"]) + [
+        "tests/fixtures/bf16.rs",
+    ],
     companions = {"portia-wsm": ":portia-wsm-bin_workspace"},
 )
 

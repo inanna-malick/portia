@@ -121,7 +121,7 @@ _PYTHON_RUNTIME = {
         "grammar_release": [],
         "live_postgres_driver_suite": [],
         "live_postgres_multi_db_suite": _CARTRIDGES,
-        "macos_and_cwd_launch_suite": [_TOKENIZER],
+        "macos_and_cwd_launch_suite": [],
         "postthink_staged": _STOCK_STAGE + _LAB_FIXTURES + [":postthink_fixtures"] + _OPERATOR_COMMANDS.values(),
         "relational_publication": _FITTER + [":relational_fixtures"],
         "rpc_breakpoint_and_cancel_suite": _CARTRIDGES,
@@ -228,9 +228,6 @@ def runtime_inputs(package, target_name, kind):
         runner = "//build/fixtures:cli_unit_test"
         env["PORTIA_TEST_SQLITE_TEMPLATES"] = "$(location //:cli_sqlite_templates)"
         env["PORTIA_CLI_BIN"] = "$(location :portia-cli-bin_workspace)"
-    if package == "portia-cli" and suite == "macos_and_cwd_launch_suite":
-        runner = "//build/fixtures:catalog_alias_test"
-        env["PORTIA_TEST_SQL_TOKENIZER"] = "$(location " + _TOKENIZER + ")"
     if package == "portia-cli" and suite == "postthink_staged":
         # Four of the five operator tests each run a full, multi-minute
         # staged transaction. Two serial batches can exceed Buck's 600 s cap.

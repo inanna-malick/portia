@@ -181,6 +181,7 @@ cargo_target(
     named_deps = _deps_dynamic_bank_mount,
     test_inputs = glob(["tests/live_postgres_multi_db_suite/**/*.rs"]) + [
         "tests/pg_support/mod.rs",
+        "tests/support/sql_rpc.rs",
     ],
     features = ["default", "tui"],
     companions = {"portia-cli": ":portia-cli-bin_workspace"},
@@ -303,6 +304,7 @@ cargo_target(
     named_deps = _deps_dynamic_bank_mount,
     test_inputs = glob(["tests/postthink_staged/**/*.rs"]) + [
         "tests/fit_fixtures/payload.rs",
+        "tests/fit_fixtures/placement.rs",
         "tests/fit_fixtures/precommitment.rs",
         "tests/fit_fixtures/refit.rs",
     ],
@@ -329,7 +331,9 @@ cargo_target(
     crate = "rpc_breakpoint_and_cancel_suite",
     source = "tests/rpc_breakpoint_and_cancel_suite.rs",
     named_deps = _deps_dynamic_bank_mount,
-    test_inputs = glob(["tests/rpc_breakpoint_and_cancel_suite/**/*.rs"]),
+    test_inputs = glob(["tests/rpc_breakpoint_and_cancel_suite/**/*.rs"]) + [
+        "tests/support/sql_rpc.rs",
+    ],
     features = ["default", "tui"],
     companions = {"portia-cli": ":portia-cli-bin_workspace"},
 )
@@ -341,7 +345,9 @@ cargo_target(
     crate = "rpc_multi_session_suite",
     source = "tests/rpc_multi_session_suite.rs",
     named_deps = _deps_dynamic_bank_mount,
-    test_inputs = glob(["tests/rpc_multi_session_suite/**/*.rs"]),
+    test_inputs = glob(["tests/rpc_multi_session_suite/**/*.rs"]) + [
+        "tests/support/sql_rpc.rs",
+    ],
     features = ["default", "tui"],
     companions = {"portia-cli": ":portia-cli-bin_workspace"},
 )
@@ -432,7 +438,9 @@ cargo_target(
     crate = "workmanlike_real_sqlite_suite",
     source = "tests/workmanlike_real_sqlite_suite.rs",
     named_deps = _deps_dynamic_bank_mount,
-    test_inputs = glob(["tests/workmanlike_real_sqlite_suite/**/*.rs"]),
+    test_inputs = glob(["tests/workmanlike_real_sqlite_suite/**/*.rs"]) + [
+        "tests/support/sql_rpc.rs",
+    ],
     features = ["default", "tui"],
     companions = {"portia-cli": ":portia-cli-bin_workspace"},
 )
