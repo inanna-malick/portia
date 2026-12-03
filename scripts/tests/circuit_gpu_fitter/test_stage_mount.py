@@ -223,7 +223,6 @@ class NativeStageMux(unittest.TestCase):
         return [a, b, c]
 
     def _stage_and_placement(self, model, switch, *, atol, rtol):
-        from mech_interp.circuit_gpu_fitter.stage_forward.batch import _resolve_bank_mux
         from mech_interp.circuit_gpu_fitter.stage_forward.hooks import capture_receivers
         from mech_interp.circuit_gpu_fitter.stage_forward.placement import measure_probe
 
@@ -279,7 +278,6 @@ class NativeStageMux(unittest.TestCase):
         for world, reference in expected["worlds"].items():
             for arm, value in reference.items():
                 self.assertAlmostEqual(metric["worlds"][world][arm], value, delta=atol + abs(value) * rtol)
-        return _resolve_bank_mux(model.model.layers, switch, ["Base", "ThinkingStance", "OrientTrunk"])
 
     def test_checked_permanent_native_replacement_and_banked_widening_share_real_batches(self):
         from mech_interp.circuit_gpu_fitter.stage_forward.mount import StageBankSwitch
@@ -288,16 +286,13 @@ class NativeStageMux(unittest.TestCase):
         before = deepcopy(model.state_dict())
         with checked_stage_mount(model, cart) as (activate, readback):
             switch = StageBankSwitch.projected(activate, lambda bank: bank, cart)
-            plan = self._stage_and_placement(model, switch, atol=1e-5, rtol=2e-5)
-            self.assertEqual(plan.mux_bank_names, ("ThinkingStance", "OrientTrunk"))
-            # Native replacement is physically present in Base and both banks.
+            self._stage_and_placement(model, switch, atol=1e-5, rtol=2e-5)
             self.assertEqual(readback, cart)
-            self.assertTrue(all(spec.base is None for spec in plan.layer_bank_specs[0]))
         for key, value in model.state_dict().items():
             self.assertTrue(torch.equal(value, before[key]), key)
 
-    def test_changed_native_slot_write_is_subtracted_and_replaced_per_position(self):
-        from mech_interp.circuit_gpu_fitter.stage_forward.batch import _stage_batched_mux_scope
+    def test_changed_native_slots_match_physical_mount_per_position(self):
+        from mech_interp.circuit_gpu_fitter.stage_forward.batch import capture_receivers_batched
         from mech_interp.circuit_gpu_fitter.stage_forward.mount import StageBankSwitch
 
         for dtype, atol, rtol in ((torch.float32, 1e-5, 2e-5), (torch.bfloat16, 0.012, 0.016)):
@@ -310,31 +305,38 @@ class NativeStageMux(unittest.TestCase):
                         return bank
 
                     switch = StageBankSwitch.projected(activate, lambda bank: bank, edited)
-                    plan = self._stage_and_placement(model, switch, atol=atol, rtol=rtol)
-                    edits = plan.layer_bank_specs[0]
-                    self.assertIsNotNone(edits[0].base)
-                    self.assertEqual(edits[0].bank.gate.shape[0], 3)  # Two occupied, one widened.
-                    self.assertEqual(edits[0].base.gate.shape[0], 2)
-                    self.assertEqual(edits[0].base.down[:, 0].count_nonzero().item(), 16)
-                    self.assertEqual(edits[0].bank.down[:, 0].count_nonzero().item(), 0)
-                    self.assertIsNone(edits[1].base)
+                    self._stage_and_placement(model, switch, atol=atol, rtol=rtol)
 
-                    # Inactive (including left-pad) coordinates get original
-                    # MLP output exactly, regardless of adjacent bank flags.
-                    mlp = model.model.layers[0].mlp
-                    hidden = model.base_model.embed_tokens(torch.tensor([[0, 0, 3, 5], [7, 11, 13, 15]]))
-                    base = mlp(hidden)
-                    activate("ThinkingStance")
-                    think = mlp(hidden)
-                    activate("OrientTrunk")
-                    orient = mlp(hidden)
-                    activate("Base")
-                    flags = torch.zeros(2, 4, 2, dtype=torch.bool)
-                    flags[0, 2:, 0] = True
-                    flags[1, :2, 1] = True
-                    with _stage_batched_mux_scope(model.model.layers, plan, [(flags, frozenset({0, 1}))]):
-                        result = mlp(hidden)
+                    layers = model.model.layers
+                    mlp = layers[0].mlp
+                    observations = []
+                    histories = self._histories()
+                    indices = list(range(len(histories)))
+                    empty = dict.fromkeys(indices, ())
+                    with mlp.register_forward_hook(
+                        lambda _module, args, out: observations.append((args[0].clone(), out.clone()))
+                    ):
+                        self.assertTrue(capture_receivers_batched(
+                            model, layers, None, switch, indices, histories, empty, empty, None, 8,
+                            [None] * len(histories), {},
+                        ))
+                    self.assertEqual(len(observations), 1)
+                    hidden, result = observations[0]
+                    # Schedules are sorted by length and deduplicated. The short
+                    # lane's final two coordinates are right padding, not edits.
+                    self.assertEqual(result.shape, (2, 5, 16))
                     self.assertEqual(result.dtype, dtype)
-                    self.assertTrue(torch.equal(result[~flags.any(dim=-1)], base[~flags.any(dim=-1)]))
-                    torch.testing.assert_close(result[flags[..., 0]], think[flags[..., 0]], atol=atol, rtol=rtol)
-                    torch.testing.assert_close(result[flags[..., 1]], orient[flags[..., 1]], atol=atol, rtol=rtol)
+                    think = torch.tensor([[True, False, False, False, False], [False, False, True, False, False]])
+                    orient = torch.tensor([[False, True, True, False, False], [False, False, False, False, False]])
+                    inactive = ~(think | orient)
+
+                    activate("ThinkingStance")
+                    self.assertTrue(torch.equal(result[think], mlp(hidden[think])))
+                    activate("OrientTrunk")
+                    self.assertTrue(torch.equal(result[orient], mlp(hidden[orient])))
+                    activate("Base")
+                    self.assertTrue(torch.equal(result[inactive], mlp(hidden[inactive])))
+
+                    # A widened-bank-only run is not the same native realization.
+                    mounter.mount_cartridge(original, "ThinkingStance")
+                    self.assertFalse(torch.allclose(result[think], mlp(hidden[think]), atol=atol, rtol=rtol))
