@@ -8,8 +8,11 @@ import torch
 from qwen_worker.siblings.common import _register_site_hook
 from worker_common.banks import _clone_past_key_values
 from ...model_hooks import _get_layers
+from .batch import capture_receivers_batched, resolve_stage_batch_size
 from .intervention import replay_history
 from ...sql_organs.operational_replay import replay_token_spans
+
+_DEFAULT_REPLAY_TOKEN_SPANS = replay_token_spans
 
 
 HOOKS = {
@@ -107,7 +110,28 @@ def capture_receivers(model, activate, inputs, histories, *, bases=None, family=
         raise ValueError("a forked KV prefix belongs to one physical history")
     rows = {}
     observed_histories = [None] * len(histories)
-    for index, history, prefix, cache in _history_forks(model, activate, histories, initial_cache):
+    can_batch = (
+        initial_cache is None
+        and replay_token_spans is _DEFAULT_REPLAY_TOKEN_SPANS
+        and forkable_text_model(model)
+    )
+    batch_size = resolve_stage_batch_size(next(model.parameters()).device) if can_batch else 0
+    batched_indices = (
+        [i for i, h in enumerate(histories) if h.get("intervention") is None]
+        if can_batch and batch_size >= 1
+        else []
+    )
+    if batched_indices:
+        if capture_receivers_batched(
+            model, layers, _hook, activate, batched_indices, histories, wanted, contrasts,
+            residual_turn, batch_size, observed_histories, rows,
+        ):
+            pending = [(i, histories[i], [], None) for i in range(len(histories)) if histories[i].get("intervention") is not None]
+        else:
+            pending = _history_forks(model, activate, histories, initial_cache)
+    else:
+        pending = _history_forks(model, activate, histories, initial_cache)
+    for index, history, prefix, cache in pending:
         replay = replay_token_spans if cache is None else partial(replay_token_spans, initial_cache=cache)
         recorded = []
         consumed = 0
