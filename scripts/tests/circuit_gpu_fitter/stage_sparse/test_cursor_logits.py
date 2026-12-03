@@ -10,6 +10,7 @@ import torch.nn.functional as F
 from transformers import Qwen3Config, Qwen3ForCausalLM
 
 from mech_interp.circuit_gpu_fitter.stage_forward.hooks import capture_receivers
+from mech_interp.circuit_gpu_fitter.stage_forward.mount import StageBankSwitch
 from mech_interp.circuit_gpu_fitter.stage_forward.placement import _actuator
 from mech_interp.sql_organs import cursor_logits
 from mech_interp.sql_organs.cursor_logits import CursorLogits, project_cursor_logits
@@ -33,6 +34,10 @@ def _history(tail):
 
 def _stock(_bank):
     return "Base"
+
+
+# Both requested phases intentionally run the unchanged stock projection.
+_STOCK_STAGE_SWITCH = StageBankSwitch.projected(_stock, _stock, None)
 
 
 @contextmanager
@@ -143,7 +148,7 @@ class CursorLogitTests(unittest.TestCase):
             with self.subTest(batch_size=batch_size), _projection_calls(53) as (projected, dense), patch(
                 "mech_interp.circuit_gpu_fitter.stage_forward.hooks.resolve_stage_batch_size", return_value=batch_size,
             ):
-                observed, tensors = capture_receivers(model, _stock, [], histories, logit_contrasts=specs)
+                observed, tensors = capture_receivers(model, _STOCK_STAGE_SWITCH, [], histories, logit_contrasts=specs)
                 self.assertEqual(projected, shapes)
                 self.assertFalse(dense)
                 self.assertEqual(observed, histories)
@@ -179,13 +184,13 @@ class CursorLogitTests(unittest.TestCase):
         model = self._model()
         histories = [_history([7]), _history([9, 10])]
         contrast = Field({"promote": 2, "suppress": 13})
-        capture = partial(capture_receivers, model, _stock)
+        capture = partial(capture_receivers, model, _STOCK_STAGE_SWITCH)
         with _projection_calls(53) as (projected, dense):
-            observed, measurement = _actuator(capture, model, _stock, histories, 0, contrast)
+            observed, measurement = _actuator(capture, model, _STOCK_STAGE_SWITCH, histories, 0, contrast)
         self.assertEqual(observed, histories)
         self.assertEqual(projected, [((2, 16), (2, 16), (2,))] * 3)
         self.assertFalse(dense)
         with patch.object(cursor_logits, "can_project_cursor_logits", return_value=False):
-            _, full = _actuator(capture, model, _stock, histories, 0, contrast)
+            _, full = _actuator(capture, model, _STOCK_STAGE_SWITCH, histories, 0, contrast)
         for key, value in full["worlds"]["one-world"].items():
             self.assertAlmostEqual(value, measurement["worlds"]["one-world"][key], places=6)
