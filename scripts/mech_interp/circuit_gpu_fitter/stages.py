@@ -276,24 +276,21 @@ def fit_stage(stage: Stage, data: Mapping[str, torch.Tensor], model):
                 "query_off",
                 "background",
                 "forbidden",
+                "ddl_residuals",
+                "query_residuals",
+                "decoy_residuals",
             },
-            {"ddl_residuals", "query_residuals", "decoy_residuals"},
         )
-        members(stage.kernel, {"kind", "rank"}, {"gqa_layer", "copy_heads"})
+        members(stage.kernel, {"kind", "rank", "gqa_layer", "copy_heads"})
         ddl, query = data["ddl_positive"], data["query_positive"]
         decoys = _csr(data["decoys"], data["decoy_offsets"])
         if ddl.ndim != 2 or ddl.shape != query.shape or len(decoys) != ddl.shape[0]:
             raise ValueError("misaligned physical relational positives and decoy groups")
-        if "gqa_layer" in stage.kernel.obj():
-            if not {"ddl_residuals","query_residuals","decoy_residuals"} <= data.keys():
-                raise ValueError("native relational placement needs observed pre-attention residuals distinct from the upstream MLP hook")
-            rk, rq = data["ddl_residuals"], data["query_residuals"]
-            if rk.shape != ddl.shape or rq.shape != query.shape or data["decoy_residuals"].shape != data["decoys"].shape:
-                raise ValueError("misaligned physical gate inputs and GQA residuals")
-            rd = _csr(data["decoy_residuals"],data["decoy_offsets"])
-            pairs=[RelationalMatchPair(d,q,de,kr,qr,dr) for d,q,de,kr,qr,dr in zip(ddl,query,decoys,rk,rq,rd)]
-        else:
-            pairs = [RelationalMatchPair(d, q, de) for d, q, de in zip(ddl, query, decoys)]
+        rk, rq = data["ddl_residuals"], data["query_residuals"]
+        if rk.shape != ddl.shape or rq.shape != query.shape or data["decoy_residuals"].shape != data["decoys"].shape:
+            raise ValueError("misaligned physical gate inputs and GQA residuals")
+        rd = _csr(data["decoy_residuals"], data["decoy_offsets"])
+        pairs = [RelationalMatchPair(*rows) for rows in zip(ddl, query, decoys, rk, rq, rd)]
         positive = _indices_by_sequence(pairs, stage.selectors.fit_positive)
         held = (
             _indices_by_sequence(pairs, stage.selectors.guard_positive)
@@ -304,7 +301,7 @@ def fit_stage(stage: Stage, data: Mapping[str, torch.Tensor], model):
         sel = stage.selectors
         result = fit_relational_bridge(
             model,
-            stage.kernel.get("gqa_layer", stage.layer).uint(),
+            stage.kernel.get("gqa_layer").uint(),
             positive,
             _indices(ddl_off, sel.fit_negative),
             _indices(query_off, sel.fit_negative),
@@ -312,7 +309,7 @@ def fit_stage(stage: Stage, data: Mapping[str, torch.Tensor], model):
             v_forb_basis=data["forbidden"],
             rank_r=stage.kernel.get("rank").uint(),
             guard_pairs=held,
-            requested_heads=tuple(v.uint() for v in stage.kernel.get("copy_heads").items()) if "copy_heads" in stage.kernel.obj() else None,
+            requested_heads=tuple(v.uint() for v in stage.kernel.get("copy_heads").items()),
         )
         out = {
             f"{side}_{role}": getattr(getattr(result, side), role)
@@ -326,12 +323,16 @@ def fit_stage(stage: Stage, data: Mapping[str, torch.Tensor], model):
                 "wv_leak_max",
                 "forb_leak_max",
                 "off_cursor_act_max",
+                "fit_max_on_write_ratio",
+                "fit_median_on_write_ratio",
                 "mean_matched_vs_decoy_margin_before",
                 "mean_matched_vs_decoy_margin_after",
             )
         }
         if result.guard_margins is not None:
             metrics["guard_margin_before"], metrics["guard_margin_after"] = result.guard_margins
+            metrics["guard_max_on_write_ratio"] = result.guard_max_on_write_ratio
+            metrics["guard_median_on_write_ratio"] = result.guard_median_on_write_ratio
         if result.q_gate_off_head_leak_max is not None:
             metrics["q_gate_off_head_leak_max"] = result.q_gate_off_head_leak_max
         for label, rows, coef in (("key", ddl_off, result.key), ("query", query_off, result.query)):

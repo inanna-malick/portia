@@ -3,12 +3,13 @@
 Projects `upstream_layer = gqa_layer - 1` column/type representations into `copy_heads`'s
 `NoPE[rot_d:hd]` query/key subspaces so matched columns beat same-DDL decoys
 with off-cursor leakage `< 0.02`. Writers annihilate all value rows, the
-protected query gates and the declared forbidden basis. On row-saturated
-geometries, one Rust-declared copy head defines the protected gate rows.
+protected query gates and the declared forbidden basis. A measured shortage
+of full-head null directions permits protection of the declared heads alone.
 """
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from typing import Any, Sequence
 
 import torch
@@ -18,6 +19,9 @@ import torch.nn.functional as F
 from mech_interp.model_hooks import _get_layers, apply_exact_rmsnorm, inspect_hf_norm_spec
 
 from .types import RelationalBridgeReceipt, RelationalMatchPair, SwiGLUCoefficients
+
+
+_MAX_ON_WRITE_RATIO = 0.18
 
 
 def _check_tensor(t: Any, ndim: int, d: int, name: str, *, min_rows: int = 0) -> torch.Tensor:
@@ -217,13 +221,67 @@ def _build_signatures(
     return T, dec_targets
 
 
-def _row_space_basis(mat: torch.Tensor | None) -> tuple[torch.Tensor, float]:
-    if mat is None or mat.numel() == 0:
-        return torch.zeros((0, int(mat.shape[1]) if mat is not None else 0), dtype=torch.float64), 0.0
-    _, S, Vh = torch.linalg.svd(mat, full_matrices=False)
+def _row_space_basis(mat: torch.Tensor) -> tuple[torch.Tensor, float]:
+    if not mat.numel():
+        return mat.double(), 0.0
+    _, S, Vh = torch.linalg.svd(mat.double(), full_matrices=False)
     s0 = float(S[0].item()) if S.numel() > 0 else 0.0
     r = int((S > 1e-10 * max(1.0, s0)).sum().item()) if s0 > 0.0 else 0
     return Vh[:r], s0
+
+
+def _protected_subspaces(fixed_bases, gate: torch.Tensor):
+    bases = [*fixed_bases, _row_space_basis(gate)]
+    scale = max(scale for _, scale in bases)
+    for basis, _ in bases:
+        if len(basis) == gate.shape[1]:
+            return basis, basis[:, :0], scale
+    rows = torch.cat([basis for basis, _ in bases])
+    if not len(rows):
+        return rows, torch.eye(gate.shape[1], dtype=gate.dtype, device=gate.device), 0.0
+    _, singular, vh = torch.linalg.svd(rows, full_matrices=rows.shape[0] < rows.shape[1])
+    rank = int((singular > 1e-9 * singular[0]).sum().item())
+    return vh[:rank], vh[rank:].T.contiguous(), scale
+
+
+@dataclass
+class _RelationalRows:
+    # Keys contain all matched rows, followed by each same-DDL decoy group.
+    keys: torch.Tensor
+    queries: torch.Tensor
+    raw_keys: torch.Tensor
+    raw_queries: torch.Tensor
+    decoy_counts: list[int]
+
+    def split_keys(self, rows):
+        return rows.split([len(self.queries), *self.decoy_counts])
+
+    @classmethod
+    def collect(cls, pairs, width, fold):
+        keys, queries, decoys, raw_keys, raw_queries, raw_decoys = [], [], [], [], [], []
+        for i, pair in enumerate(pairs):
+            for attr, group, ndim in (
+                ("x_ddl_pos", keys, 1), ("x_qry_pos", queries, 1), ("x_ddl_decoys", decoys, 2),
+                ("ddl_residual", raw_keys, 1), ("query_residual", raw_queries, 1), ("decoy_residuals", raw_decoys, 2),
+            ):
+                group.append(_check_tensor(getattr(pair, attr), ndim, width, f"{fold}[{i}].{attr}", min_rows=1))
+            if len(raw_decoys[-1]) != len(decoys[-1]):
+                raise ValueError(f"{fold}[{i}] decoy operands and raw residuals have different row counts")
+        return cls(torch.cat([torch.stack(keys), *decoys]), torch.stack(queries),
+                   torch.cat([torch.stack(raw_keys), *raw_decoys]), torch.stack(raw_queries),
+                   [len(group) for group in decoys])
+
+
+def _write_ratios(delta: torch.Tensor, residual: torch.Tensor) -> torch.Tensor:
+    write = delta.double().norm(dim=1)
+    raw = residual.double().norm(dim=1)
+    # A zero baseline admits only a zero increment. Keep every positive denominator exact.
+    return torch.where((raw == 0) & (write == 0), 0., write / raw)
+
+
+def _writes(rows: torch.Tensor, coef: SwiGLUCoefficients) -> torch.Tensor:
+    x = rows.float()
+    return (F.silu(x @ coef.gate.T) * (x @ coef.up.T)) @ coef.down
 
 
 def _coefficients(gate: torch.Tensor, up: torch.Tensor, writes: torch.Tensor) -> SwiGLUCoefficients:
@@ -295,17 +353,9 @@ def fit_relational_bridge(
         raise ValueError(f"Invalid NoPE slice rot_d={rot_d} for hd={hd}, partial_rotary_factor={rotary_factor}")
     pass_d = hd - rot_d
 
-    ddl_pos_l, qry_pos_l, decoys_l, decoy_diffs = [], [], [], []
-    for i, pair in enumerate(edge_pairs):
-        xp_d = _check_tensor(pair.x_ddl_pos, 1, d, f"edge_pairs[{i}].x_ddl_pos")
-        xp_q = _check_tensor(pair.x_qry_pos, 1, d, f"edge_pairs[{i}].x_qry_pos")
-        xd_m = _check_tensor(pair.x_ddl_decoys, 2, d, f"edge_pairs[{i}].x_ddl_decoys", min_rows=1)
-        ddl_pos_l.append(xp_d)
-        qry_pos_l.append(xp_q)
-        decoys_l.append(xd_m)
-        decoy_diffs.append(xp_d.unsqueeze(0) - xd_m)
-
-    X_ddl_pos, X_qry_pos = torch.stack(ddl_pos_l, dim=0), torch.stack(qry_pos_l, dim=0)
+    fit = _RelationalRows.collect(edge_pairs, d, "fit")
+    X_ddl_pos, *decoys_l = fit.split_keys(fit.keys)
+    X_qry_pos = fit.queries
     X_ddl_off_d = _check_tensor(X_ddl_off, 2, d, "X_ddl_off")
     X_qry_off_d = _check_tensor(X_qry_off, 2, d, "X_qry_off")
     X_bg_d = _check_tensor(X_bg, 2, d, "X_bg")
@@ -342,29 +392,19 @@ def fit_relational_bridge(
                     if has_interleaved_gate else wq[:0].reshape(0, hd, d))
     gate_scaled = gate_by_head.reshape(-1, d)
     off_head_gate = None
-    if (has_interleaved_gate and num_q_h > 1 and requested_heads == copy_heads and len(copy_heads) == 1
-            and gate_scaled.shape[0] + wv_scaled.shape[0] + 2 * rank_r > d):
-        # The authored physical receiver owns one head. Keep every value row
-        # protected and leave the other gate heads as reported diagnostics.
-        (head,) = copy_heads
-        gate_scaled = gate_by_head[head]
-        off_head_gate = torch.cat((gate_by_head[:head], gate_by_head[head + 1:])).reshape(-1, d)
-    constraints = [wv_scaled, gate_scaled]
+    fixed_bases = [_row_space_basis(wv_scaled)]
     if v_forb_d is not None:
-        constraints.append(v_forb_d)
-    bases = [_row_space_basis(constraint) for constraint in constraints if constraint.numel()]
-    forb_cat = torch.cat([basis for basis, _ in bases])
-    if int(forb_cat.shape[0]) == 0:
-        Q_forb, B_null = torch.zeros((0, d), dtype=torch.float64), torch.eye(d, dtype=torch.float64)
-    else:
-        _, S_f, Vh_f = torch.linalg.svd(forb_cat, full_matrices=True)
-        r_forb = int((S_f > 1e-9 * float(S_f[0].item())).sum().item())
-        Q_forb, B_null = Vh_f[:r_forb], Vh_f[r_forb:].T.contiguous()
-
+        fixed_bases.append(_row_space_basis(v_forb_d))
+    Q_forb, B_null, constraint_scale = _protected_subspaces(fixed_bases, gate_scaled)
+    if (B_null.shape[1] < 2 * rank_r and has_interleaved_gate
+            and requested_heads is not None and len(copy_heads) < num_q_h):
+        gate_scaled = gate_by_head[list(copy_heads)].reshape(-1, d)
+        off_head_gate = gate_by_head[[h for h in range(num_q_h) if h not in copy_heads]].reshape(-1, d)
+        Q_forb, B_null, constraint_scale = _protected_subspaces(fixed_bases, gate_scaled)
     null_dim = int(B_null.shape[1])
-    if null_dim < 2:
-        raise ValueError(f"Nullspace dimension {null_dim} < 2 after [W_V * gamma_in; protected W_Q_gate * gamma_in; v_forb_basis] submersion")
-    eff_r = min(int(rank_r), len(edge_pairs), int(pass_d), null_dim // 2)
+    if null_dim < 2 * rank_r:
+        raise ValueError(f"Nullspace dimension {null_dim} < {2 * rank_r} for planned rank {rank_r} after V, query-gate and forbidden protection")
+    eff_r = min(rank_r, len(edge_pairs), int(pass_d))
     if eff_r < rank_r:
         raise ValueError(f"physical rank {eff_r} cannot satisfy planned rank {rank_r}")
 
@@ -394,7 +434,7 @@ def fit_relational_bridge(
     P_k, _, Ph_q = torch.linalg.svd((U_ke * (S_ke * dk_inv).unsqueeze(0)).T @ (U_qe * (S_qe * dq_inv).unsqueeze(0)), full_matrices=False)
     Z_k, Z_q = Vh_ke.T @ (dk_inv.unsqueeze(1) * P_k[:, :eff_r]), Vh_qe.T @ (dq_inv.unsqueeze(1) * Ph_q.T[:, :eff_r])
 
-    wd_sc = min(1.0, 5.0 / max(1.0, *(s_max for _, s_max in bases)))
+    wd_sc = min(1.0, 5.0 / max(1.0, constraint_scale))
 
     def _lift_writers(Z: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         u = B_null @ Z
@@ -411,7 +451,7 @@ def fit_relational_bridge(
     U_qry, s_qry = _lift_writers(Z_q)
 
     X_off_key, X_off_qry = torch.cat([X_ddl_off_d, X_bg_d], dim=0), torch.cat([X_qry_off_d, X_bg_d], dim=0)
-    diff_cat = torch.cat(decoy_diffs, dim=0)
+    diff_cat = torch.cat([key - decoys for key, decoys in zip(X_ddl_pos, decoys_l)])
     wg_key, wg_qry = _fit_cursor_gate(X_ddl_pos, X_off_key, diff_cat), _fit_cursor_gate(X_qry_pos, X_off_qry, None)
 
     T_sig, decoy_targets = _build_signatures(X_ddl_pos, X_qry_pos, decoys_l, eff_r)
@@ -454,54 +494,59 @@ def fit_relational_bridge(
         kr = F.linear(x_sa, wk_f32, bk).view(-1, num_kv_h, hd)
         return _eval_norm_f32(k_norm_mod, kr, k_norm_f32, k_eps)[:, :, rot_d:hd]
 
-    def _dh(Xf: torch.Tensor, wg_d: torch.Tensor, W_u: torch.Tensor, U_d: torch.Tensor) -> torch.Tensor:
-        return torch.zeros((0, d), dtype=torch.float32) if int(Xf.shape[0]) == 0 else (F.silu(Xf @ wg_d.float()).unsqueeze(1) * (Xf @ W_u.float().T)) @ U_d.float().T
+    def _margin(rows, key_write=0., query_write=0.) -> float:
+        qn_all = _nope(rows.raw_queries.float() + query_write, True)
+        kp_all, *decoys = rows.split_keys(_nope(rows.raw_keys.float() + key_write, False))
+        total = 0.
+        for i, kd_all in enumerate(decoys):
+            p_dot = sum(float((qn_all[i, h] * kp_all[i, h // grp]).sum()) for h in copy_heads)
+            d_dots = sum((kd_all[:, h // grp, :] * qn_all[i, h]).sum(dim=-1) for h in copy_heads)
+            total += (p_dot - float(d_dots.mean())) / len(copy_heads)
+        return total / len(decoys)
 
-    def residuals(pairs):
-        return (torch.stack([p.x_ddl_pos if p.ddl_residual is None else p.ddl_residual for p in pairs]),
-                torch.stack([p.x_qry_pos if p.query_residual is None else p.query_residual for p in pairs]),
-                [p.x_ddl_decoys if p.decoy_residuals is None else p.decoy_residuals for p in pairs])
+    def _bleed(rows, coef) -> float:
+        if not len(rows):
+            return 0.
+        x = rows.float()
+        acts = F.silu(x @ coef.gate.T) * (x @ coef.up.T)
+        return max(float((acts @ coef.down).norm(dim=1).max()), float(acts.abs().max()))
 
-    def _margin(ak: float, aq: float, keys=X_ddl_pos, queries=X_qry_pos, decoys=decoys_l, raw=None) -> float:
-        rk0,rq0,rd0 = residuals(edge_pairs) if raw is None else raw
-        rq = rq0.float() + (_dh(queries.float(), wg_qry, W_up_q0 * aq, U_qry) if aq > 0.0 else 0.0)
-        rk = rk0.float() + (_dh(keys.float(), wg_key, W_up_k0 * ak, U_key) if ak > 0.0 else 0.0)
-        qn_all, kp_all = _nope(rq, True), _nope(rk, False)
-        tot = 0.0
-        for i, dec_m in enumerate(decoys):
-            xd_f = dec_m.float()
-            kd_all = _nope(rd0[i].float() + (_dh(xd_f, wg_key, W_up_k0 * ak, U_key) if ak > 0.0 else 0.0), False)
-            p_dot = sum(float((qn_all[i, h] * kp_all[i, h // grp]).sum().item()) for h in copy_heads)
-            d_dots = sum((kd_all[:, h // grp, :] * qn_all[i, h].unsqueeze(0)).sum(dim=-1) for h in copy_heads)
-            tot += (p_dot - float(d_dots.mean().item())) / float(len(copy_heads))
-        return tot / float(len(decoys))
+    def fit_budget(writes, raw, off, coef):
+        unit_ratio = float(_write_ratios(writes, raw).max())
+        if not math.isfinite(unit_ratio):
+            raise ValueError("fit ON write is non-finite or has a nonzero increment on a zero raw residual")
+        # Leave two BF16 ulps of headroom for rounding the published factors.
+        budget = _MAX_ON_WRITE_RATIO * (1. - 2 * torch.finfo(torch.bfloat16).eps)
+        cap = budget / unit_ratio if unit_ratio > 0. else 1.
+        off_at_unit = _bleed(off, coef)
+        return min(cap, 0.014 / off_at_unit) if off_at_unit > 0. else cap
 
-    def _bleed(X_od: torch.Tensor, wg_d: torch.Tensor, W_u: torch.Tensor, U_d: torch.Tensor) -> float:
-        if int(X_od.shape[0]) == 0:
-            return 0.0
-        Xf = X_od.float()
-        return max(
-            float(_dh(Xf, wg_d, W_u, U_d).norm(dim=-1).max().item()),
-            float((F.silu(Xf @ wg_d.float()).unsqueeze(1) * (Xf @ W_u.float().T)).abs().max().item()),
-        )
+    unit_key = _coefficients(wg_key, W_up_k0, U_key)
+    unit_query = _coefficients(wg_qry, W_up_q0, U_qry)
+    k0, q0 = _writes(fit.keys, unit_key), _writes(fit.queries, unit_query)
+    cap_k = fit_budget(k0, fit.raw_keys, X_off_key, unit_key)
+    cap_q = fit_budget(q0, fit.raw_queries, X_off_qry, unit_query)
+    margin_before = _margin(fit)
+    # Within the Fit trust region select the greatest signed margin gain per unit of write.
+    # Both arms and the maximum per-row perturbation scale by f.
+    fraction = max((0.125, 0.25, 0.5, 0.75, 1.0),
+                   key=lambda f: (_margin(fit, k0 * (f * cap_k), q0 * (f * cap_q)) - margin_before) / f)
+    key = _coefficients(wg_key, W_up_k0 * (fraction * cap_k), U_key)
+    query = _coefficients(wg_qry, W_up_q0 * (fraction * cap_q), U_qry)
+    off_cursor_act_max = max(_bleed(X_off_key, key), _bleed(X_off_qry, query))
 
-    margin_before = _margin(0.0, 0.0)
-    bk_u, bq_u = _bleed(X_off_key, wg_key, W_up_k0, U_key), _bleed(X_off_qry, wg_qry, W_up_q0, U_qry)
-    cap_k, cap_q = ((0.014 / bk_u) if bk_u > 1e-12 else 1e6), ((0.014 / bq_u) if bq_u > 1e-12 else 1e6)
-    rk_med, rq_med = max(1e-3, float(X_ddl_pos.norm(dim=-1).median().item())), max(1e-3, float(X_qry_pos.norm(dim=-1).median().item()))
+    def measure(fold, rows, before):
+        kw, qw = _writes(rows.keys, key), _writes(rows.queries, query)
+        ratios = torch.cat((_write_ratios(kw, rows.raw_keys), _write_ratios(qw, rows.raw_queries)))
+        maximum = float(ratios.max())
+        if not maximum <= _MAX_ON_WRITE_RATIO:
+            raise ValueError(f"{fold} ON write / raw residual ratio {maximum:.6g} exceeds {_MAX_ON_WRITE_RATIO}")
+        after = _margin(rows, kw, qw)
+        if not after > before:
+            raise ValueError(f"{fold} relational margin failed to improve: before={before:.4f}, after={after:.4f}")
+        return (before, after), maximum, float(torch.quantile(ratios, 0.5))
 
-    best_m, best_amps = -float("inf"), (min(3.0 * rk_med, cap_k), min(3.0 * rq_med, cap_q))
-    for mult in (1.5, 3.0, 6.0, 12.0, 24.0):
-        ak, aq = min(mult * rk_med, cap_k), min(mult * rq_med, cap_q)
-        if ak > 0.0 and aq > 0.0 and (mc := _margin(ak, aq)) > best_m:
-            best_m, best_amps = mc, (ak, aq)
-
-    W_up_key, W_up_qry = W_up_k0 * best_amps[0], W_up_q0 * best_amps[1]
-    margin_after = _margin(best_amps[0], best_amps[1])
-    off_cursor_act_max = max(_bleed(X_off_key, wg_key, W_up_key, U_key), _bleed(X_off_qry, wg_qry, W_up_qry, U_qry))
-    key = _coefficients( wg_key, W_up_key, U_key)
-    query = _coefficients( wg_qry, W_up_qry, U_qry)
-
+    (_, margin_after), fit_max, fit_median = measure("fit", fit, margin_before)
     wv_leak_max, gate_leak_max, forb_leak_max, off_head_leak_max = 0.0, 0.0, 0.0, 0.0
     for col in torch.cat((key.down, query.down)).double():
         wv_leak_max = max(wv_leak_max, float((wv_scaled @ col).norm().item()))
@@ -515,15 +560,10 @@ def fit_relational_bridge(
         raise ValueError(f"Nullspace leak bound violated: wv={wv_leak_max:.3e}, q_gate={gate_leak_max:.3e}, forb={forb_leak_max:.3e}")
     if not (off_cursor_act_max < 0.02):
         raise ValueError(f"Off-cursor activation bound violated: {off_cursor_act_max:.6f} >= 0.02")
-    if not (margin_after > margin_before):
-        raise ValueError(f"Relational margin failed to improve: before={margin_before:.4f}, after={margin_after:.4f}")
-
-    guard_margins = None
+    guard_margins = guard_max = guard_median = None
     if guard_pairs:
-        guard_inputs = (torch.stack([p.x_ddl_pos for p in guard_pairs]),
-                        torch.stack([p.x_qry_pos for p in guard_pairs]),
-                        [p.x_ddl_decoys for p in guard_pairs])
-        guard_margins = (_margin(0., 0., *guard_inputs, raw=residuals(guard_pairs)), _margin(*best_amps, *guard_inputs, raw=residuals(guard_pairs)))
+        guard = _RelationalRows.collect(guard_pairs, d, "guard")
+        guard_margins, guard_max, guard_median = measure("guard", guard, _margin(guard))
 
     return RelationalBridgeReceipt(
         upstream_layer=int(upstream_layer),
@@ -531,6 +571,10 @@ def fit_relational_bridge(
         rank_r=int(eff_r),
         copy_heads=copy_heads,
         guard_margins=guard_margins,
+        fit_max_on_write_ratio=fit_max,
+        fit_median_on_write_ratio=fit_median,
+        guard_max_on_write_ratio=guard_max,
+        guard_median_on_write_ratio=guard_median,
         key=key,
         query=query,
         wv_leak_max=float(wv_leak_max),

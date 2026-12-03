@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 from pathlib import Path
+from statistics import median
 import sys
 from types import SimpleNamespace
 import unittest
@@ -176,7 +178,7 @@ def _relation_fixture(u_feat: torch.Tensor, context_scale: float = 0.22):
         x_ddl_pos = cur_amp * v_ddl_cur + edge_amp * edge_vecs[c] + ctx_ddl
         x_ddl_decoys = torch.stack([cur_amp * v_ddl_cur + edge_amp * edge_vecs[a] + ctx_ddl for a in other_cs], dim=0)
         x_qry_pos = cur_amp * v_qry_cur + edge_amp * edge_vecs[c] + ctx_qry
-        pairs.append(RelationalMatchPair(x_ddl_pos=x_ddl_pos, x_qry_pos=x_qry_pos, x_ddl_decoys=x_ddl_decoys))
+        pairs.append(RelationalMatchPair(x_ddl_pos, x_qry_pos, x_ddl_decoys, x_ddl_pos, x_qry_pos, x_ddl_decoys))
 
     X_ddl_off = torch.stack([cur_amp * v_ddl_off + 0.35 * edge_amp * edge_vecs[r % 3] + ctx_amp * ctx_vecs[r % 6] for r in range(24)])
     X_qry_off = torch.stack([cur_amp * v_qry_off + 0.35 * edge_amp * edge_vecs[r % 3] + ctx_amp * ctx_vecs[(r + 2) % 6] for r in range(24)])
@@ -378,6 +380,88 @@ class RelationalBridgeTests(unittest.TestCase):
         self.assertEqual((native.rank_r, native.copy_heads), (1, (head,)))
         guard_before, guard_after = native.guard_margins
         self.assertGreater(guard_after, guard_before + 0.1)
+
+    def test_square_rank_deficient_gate_keeps_full_head_protection(self):
+        model, pairs, _, ddl_off, qry_off, bg, forbidden, head = _square_gate_fixture()
+        layer = model.model.layers[GQA_LAYER]
+        with torch.no_grad():
+            gates = layer.self_attn.q_proj.weight.reshape(4, 2 * HEAD_DIM, 64)[:, HEAD_DIM:]
+            # Six independent carrier constraints leave exactly 2r dimensions after V and the forbidden basis.
+            gates[3].copy_(gates[3, 4:10][torch.arange(HEAD_DIM) % 6])
+        gamma = _get_norm_multiplier(layer.input_layernorm, 64, torch.device("cpu"), model=model).double()
+        gates = gates.detach().double().reshape(64, 64) * gamma
+        self.assertEqual(torch.linalg.matrix_rank(gates).item(), 54)
+        fit = fit_relational_bridge(model, GQA_LAYER, pairs, ddl_off, qry_off, bg, rank_r=3,
+                                    requested_heads=(head,), v_forb_basis=forbidden)
+        self.assertIsNone(fit.q_gate_off_head_leak_max)
+        columns = torch.cat((fit.key.down, fit.query.down)).double().T
+        self.assertLess(float((gates @ columns).norm(dim=0).max()), 1e-5)
+        with self.assertRaisesRegex(ValueError, "Nullspace dimension 0"):
+            fit_relational_bridge(model, GQA_LAYER, pairs, ddl_off, qry_off, bg, rank_r=3,
+                                  requested_heads=(head,), v_forb_basis=torch.eye(64))
+
+    def test_fit_caps_each_matched_raw_residual_and_guard_cannot_retune(self):
+        model, pairs, ddl_off, qry_off, bg, forbidden = _build_mini_model_and_fixture(interleaved_q_gate=True)
+
+        def fit(rows, guard=()):
+            return fit_relational_bridge(model, GQA_LAYER, rows, ddl_off, qry_off, bg, rank_r=3,
+                                         v_forb_basis=forbidden, guard_pairs=guard)
+
+        def observed_ratios(receipt, rows):
+            ratios = []
+            for row in rows:
+                for coef, x, h in ((receipt.key, row.x_ddl_pos[None], row.ddl_residual[None]),
+                                   (receipt.query, row.x_qry_pos[None], row.query_residual[None]),
+                                   (receipt.key, row.x_ddl_decoys, row.decoy_residuals)):
+                    delta, _ = _eval_entries_delta(coef, x)
+                    ratios.extend((delta.double().norm(dim=1) / h.double().norm(dim=1)).tolist())
+            return ratios
+
+        baseline = fit(pairs)
+        self.assertIsNone(baseline.guard_max_on_write_ratio)
+        for attr in ("ddl_residual", "query_residual", "decoy_residuals"):
+            with self.subTest(attr=attr):
+                # One raw row is 50x smaller with exactly the same normalized writer operand.
+                raw = getattr(pairs[0], attr).clone()
+                if raw.ndim == 1:
+                    raw *= .02
+                else:
+                    raw[0] *= .02
+                outliers = [replace(pairs[0], **{attr: raw}), *pairs[1:]]
+                self.assertGreater(max(observed_ratios(baseline, outliers)), .18)
+                constrained = fit(outliers)
+                actual = observed_ratios(constrained, outliers)
+                self.assertLessEqual(max(actual), .18)
+                self.assertAlmostEqual(max(actual), constrained.fit_max_on_write_ratio, places=6)
+                self.assertAlmostEqual(median(actual), constrained.fit_median_on_write_ratio, places=6)
+                with self.assertRaisesRegex(ValueError, "guard ON write / raw residual ratio"):
+                    fit(pairs, outliers)
+
+        # Increasing only Guard's raw norms changes its measurement, never the published coefficients.
+        larger = [replace(p, ddl_residual=p.ddl_residual * 2, query_residual=p.query_residual * 2,
+                          decoy_residuals=p.decoy_residuals * 2) for p in pairs]
+        checked = fit(pairs, larger)
+        for side in ("key", "query"):
+            for term in ("gate", "up", "down"):
+                torch.testing.assert_close(getattr(getattr(baseline, side), term),
+                                           getattr(getattr(checked, side), term), rtol=0, atol=0)
+        actual = observed_ratios(checked, larger)
+        self.assertAlmostEqual(max(actual), checked.guard_max_on_write_ratio, places=6)
+        self.assertAlmostEqual(median(actual), checked.guard_median_on_write_ratio, places=6)
+
+    def test_zero_raw_residual_accepts_only_an_exactly_zero_write(self):
+        from mech_interp.circuit_gpu_fitter.transport.relational_bridge import _write_ratios
+
+        writes = torch.tensor([[0.], [1e-30], [2e-30]], dtype=torch.float64)
+        raw = torch.tensor([[0.], [0.], [1e-30]], dtype=torch.float64)
+        self.assertEqual(_write_ratios(writes, raw).tolist(), [0., math.inf, 2.])
+        model, pairs, ddl_off, qry_off, bg, _ = _build_mini_model_and_fixture(interleaved_q_gate=True)
+        raw_zero = replace(pairs[0], query_residual=torch.zeros_like(pairs[0].query_residual))
+        with self.assertRaisesRegex(ValueError, "zero raw residual"):
+            fit_relational_bridge(model, GQA_LAYER, [raw_zero, *pairs[1:]], ddl_off, qry_off, bg, rank_r=3)
+        with self.assertRaisesRegex(ValueError, "fit.*query_residual invalid shape"):
+            fit_relational_bridge(model, GQA_LAYER, [replace(raw_zero, query_residual=None), *pairs[1:]],
+                                  ddl_off, qry_off, bg, rank_r=3)
 
     def test_fail_closed_validation_errors(self) -> None:
         model, pairs, X_ddl_off, X_qry_off, X_bg, v_forb = _build_mini_model_and_fixture(interleaved_q_gate=True)

@@ -54,6 +54,8 @@ portia-cli compile --input-json "$capture" --installed-checkpoint "$checkpoint" 
   --compilation-mode wind-tunnel-rapid --enable OrientTrunk --out-json "$output"
 ```
 
+The NoPE relational bridge measures the full query-gate, V and forbidden row spaces in FP64. If their joint nullity is below twice the planned rank, it can restrict gate protection to the allocated copy heads while preserving V and the forbidden basis. Fit chooses the amplitude with the largest signed margin gain per unit of write. Both folds report maximum and median incremental write norms relative to the matching raw pre-attention residuals, including same-DDL decoys. A ratio above 0.18 rejects the fit. [Relational fitter](mech_interp/circuit_gpu_fitter/transport/relational_bridge.py)
+
 ## Inkling visit captures
 
 Every Exo turn and lab capture carries an explicit thinking effort. The Rust framer emits the tml_v0 system message. Standalone capture requests obtain the same bytes through `portia-cli inkling frame-effort` and validate a recorded tokenized header before replay. D1 anchors record the effort, sampling parameters and cartridge digest used for the measurement. Readers verify those records against the generation manifest. [Capture framing](inkling_lab/capture_runner/prompt.py) · [Generation verifier](inkling_lab/bundle_io/generations.py)

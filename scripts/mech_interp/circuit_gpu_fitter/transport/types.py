@@ -41,6 +41,7 @@ class RelationalMatchPair:
     - `x_ddl_pos`: `[d]` hidden state at the matching target column token inside `DESCRIBE` DDL.
     - `x_qry_pos`: `[d]` hidden state at the post-`JOIN` query cursor looking up that column.
     - `x_ddl_decoys`: `[M, d]` (`M >= 1`) hidden states of non-matching decoy columns in the *same* DDL block.
+    - A fitted pair also carries the three corresponding raw pre-attention residuals at the GQA layer.
     """
 
     x_ddl_pos: torch.Tensor
@@ -69,6 +70,10 @@ class RelationalBridgeReceipt:
     key: SwiGLUCoefficients
     query: SwiGLUCoefficients
     guard_margins: tuple[float, float] | None
+    fit_max_on_write_ratio: float
+    fit_median_on_write_ratio: float
+    guard_max_on_write_ratio: float | None
+    guard_median_on_write_ratio: float | None
     q_gate_leak_max: float
     q_gate_off_head_leak_max: float | None
     wv_leak_max: float
