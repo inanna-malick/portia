@@ -47,6 +47,11 @@ pub struct OnlinePlacement<'a> {
 }
 
 impl OnlineLayout {
+    /// Fail closed on sparse signed SQL write openers before any physical work.
+    pub fn require_sealed_dml_support(&self, mode: CompilationMode) -> anyhow::Result<()> {
+        self.evidence.require_sealed_dml_support(&self.allocation, mode)
+    }
+
     /// Apply leaf-level Rapid decisions to the authored alternatives as well as the
     /// current physical layout. Every later reallocation sees the same leaf ordinals.
     pub fn with_rapid_selection(mut self, mode: CompilationMode, selection: &FitSelection) -> anyhow::Result<Self> {

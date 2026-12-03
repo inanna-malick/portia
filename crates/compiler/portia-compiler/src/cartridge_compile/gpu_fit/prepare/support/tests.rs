@@ -73,14 +73,17 @@ fn rapid_leaf_disable_splits_only_the_omitted_member_without_more_capacity() -> 
     Ok(())
 }
 
-fn dml_wire(name: &str) -> AllocatedWireLeaf {
-    let circuit = Locus::new()
+fn dml_circuit(name: &str) -> crate::ir::Circuit {
+    Locus::new()
         .rotates_to(3.into(), vec![1., 0.], ChordalAngleRad::new(0.1))
         .named(name)
         .mounted_on(HostSpan::dynamic_bank(CartridgeBank::ModePayload(
             Mode::Write,
-        )));
-    allocate_neural_registers(&circuit, 2)
+        )))
+}
+
+fn dml_wire(name: &str) -> AllocatedWireLeaf {
+    allocate_neural_registers(&dml_circuit(name), 2)
         .unwrap()
         .allocated_wires
         .remove(0)
@@ -152,6 +155,8 @@ fn dml_requires_distinct_cursors_and_disjoint_fit_guard_worlds() -> Result<()> {
         ],
     );
     assert_eq!(supported.dml_support_omission(&update)?, None);
+    let supported_allocation = allocate_neural_registers(&dml_circuit(&update.label), 2)?;
+    supported.require_sealed_dml_support(&supported_allocation, CompilationMode::ReleaseSealed)?;
     let overlap = evidence(
         &update.label,
         &[
@@ -168,6 +173,124 @@ fn dml_requires_distinct_cursors_and_disjoint_fit_guard_worlds() -> Result<()> {
         .unwrap_err()
         .to_string()
         .contains("crosses Fit and Guard"));
+    Ok(())
+}
+
+#[test]
+fn sealed_dml_admission_uses_the_rapid_cursor_floor_without_discarding_its_sibling() -> Result<()> {
+    use EvidenceFold::{Fit, Guard};
+    let trigger = Locus::new();
+    let bank = CartridgeBank::ModePayload(Mode::Write);
+    let leaf = |name: &str, axis| {
+        trigger
+            .rotates_to(3.into(), axis, ChordalAngleRad::new(0.1))
+            .named(name)
+            .mounted_on(HostSpan::dynamic_bank(bank))
+    };
+    let circuit = leaf("payload_write_opener_1", vec![1., 0.])
+        .and(leaf("payload_write_opener_2", vec![0., 1.]))
+        .scoped("sql");
+    let allocation = allocate_neural_registers(&circuit, 2)?;
+    let [sparse, peer] = allocation.allocated_wires.as_slice() else {
+        panic!("expected two write openers");
+    };
+    assert_eq!(sparse.coalesce_group_id, peer.coalesce_group_id);
+    let threshold = [
+        (Fit, "f1", 1),
+        (Fit, "f1", 2),
+        (Fit, "f2", 3),
+        (Guard, "g1", 4),
+        (Guard, "g1", 5),
+        (Guard, "g2", 6),
+    ];
+    let mut signed = evidence(
+        &sparse.label,
+        &[
+            (Fit, "f1", 1),
+            (Fit, "f1", 1),
+            (Fit, "f2", 3),
+            (Guard, "g1", 4),
+            (Guard, "g1", 5),
+            (Guard, "g1", 6),
+        ],
+    );
+    let mut peer_evidence = evidence(&peer.label, &threshold);
+    let negative = CaptureHistory {
+        role: EvidenceRole::Negative,
+        ..peer_evidence.physical_histories.tapes[0].clone()
+    };
+    peer_evidence
+        .stages
+        .get_mut(&peer.label)
+        .unwrap()
+        .push(EvidenceRow::from_history(6, &negative));
+    peer_evidence
+        .physical_histories
+        .rows
+        .get_mut(&peer.label)
+        .unwrap()
+        .push(Some(6));
+    peer_evidence.physical_histories.tapes.push(negative);
+    let offset = signed.physical_histories.tapes.len();
+    signed.stages.append(&mut peer_evidence.stages);
+    signed.physical_histories.rows.insert(
+        peer.label.clone(),
+        peer_evidence
+            .physical_histories
+            .rows
+            .remove(&peer.label)
+            .unwrap()
+            .into_iter()
+            .map(|id| id.map(|i| i + offset))
+            .collect(),
+    );
+    signed
+        .physical_histories
+        .tapes
+        .extend(peer_evidence.physical_histories.tapes);
+
+    let mode = CompilationMode::ReleaseSealed;
+    let program = FitProgram::default();
+    let selection = FitSelection::default();
+    let err = signed
+        .uninhabited_groups(&program, &circuit, &allocation, mode, &selection)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains(&sparse.label));
+    for count in [
+        "fit_histories: 2",
+        "fit_worlds: 2",
+        "guard_histories: 3",
+        "guard_worlds: 1",
+    ] {
+        assert!(err.contains(count), "{err}");
+    }
+    let split =
+        circuit.with_rapid_omissions(&signed.rapid_omitted_leaves(&allocation, &selection)?);
+    let allocation = allocate_neural_registers(&split, 2)?;
+    let missing = signed.uninhabited_groups(
+        &program,
+        &split,
+        &allocation,
+        CompilationMode::WindTunnelRapid,
+        &selection,
+    )?;
+    let [sparse, peer] = allocation.allocated_wires.as_slice() else {
+        panic!("expected two write openers");
+    };
+    assert_eq!(
+        missing,
+        BTreeMap::from([(
+            sparse.coalesce_group_id,
+            FitOmission::InsufficientSupport {
+                fit_histories: 2,
+                fit_worlds: 2,
+                guard_histories: 3,
+                guard_worlds: 1,
+            },
+        )])
+    );
+    assert_eq!((peer.rel_slot_lo, peer.rel_slot_hi), (0, 2));
     Ok(())
 }
 

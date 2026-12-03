@@ -445,6 +445,7 @@ pub(super) fn run(
     out: &Path,
     layout: OnlineLayout,
 ) -> Result<()> {
+    layout.require_sealed_dml_support(mode)?;
     let installed = args
         .installed_checkpoint
         .as_deref()

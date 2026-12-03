@@ -130,6 +130,129 @@ fn compile(src: &Path, out: &Path, mode: &str, opts: &[&str]) -> std::process::O
 }
 
 #[test]
+fn sparse_dml_is_rejected_before_worker_geometry_and_direct_request_issuance() -> anyhow::Result<()>
+{
+    use portia_compiler::ir::HostSpan;
+    use portia_compiler::lowering::{CaptureBankSpan, CaptureHistory, online::SubstrateMount};
+    use portia_core::{CartridgeBank, Mode};
+    use std::fs;
+
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let input = capture(dir, 2, false)?;
+    let mut source: serde_json::Value = serde_json::from_slice(&fs::read(&input)?)?;
+    let mut plan: LoweredCircuitPlan =
+        serde_json::from_value(source["lowered_circuit_plan_v2"].clone())?;
+    let bank = CartridgeBank::ModePayload(Mode::Write);
+    let leaf = "payload_write_opener_76";
+    plan.circuit = Some(
+        Locus::new()
+            .rotates_to(0.into(), vec![0., 0., 1., 0.], ChordalAngleRad::new(0.07))
+            .named(leaf)
+            .mounted_on(HostSpan::dynamic_bank(bank))
+            .scoped("write"),
+    );
+    plan.placement = CircuitPlacementKind::DynamicRuntimeSpan;
+    source["lowered_circuit_plan_v2"] = serde_json::to_value(plan)?;
+    source["widened_slots"] = json!(4);
+    let mut evidence = FitEvidence::default();
+    for (i, (world, fold, token)) in [
+        ("f1", EvidenceFold::Fit, 1),
+        ("f1", EvidenceFold::Fit, 1),
+        ("f2", EvidenceFold::Fit, 2),
+        ("g1", EvidenceFold::Guard, 3),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tape = CaptureHistory {
+            world_id: world.into(),
+            pack: "numeric".into(),
+            fold,
+            role: EvidenceRole::Positive,
+            spans: vec![CaptureBankSpan {
+                requested_bank: bank,
+                bank: CartridgeBank::Base,
+                token_ids: vec![token],
+            }],
+            intervention: None,
+        };
+        evidence
+            .stages
+            .entry(leaf.into())
+            .or_default()
+            .push(EvidenceRow::from_history(i, &tape));
+        evidence
+            .physical_histories
+            .rows
+            .entry(leaf.into())
+            .or_default()
+            .push(Some(i));
+        evidence.physical_histories.tapes.push(tape);
+    }
+    // Make the online route's installed-substrate and fitter lookup inputs
+    // distinguishable from the failure that must win at DML admission.
+    let installed = dir.join("installed");
+    fs::create_dir(&installed)?;
+    fs::write(
+        installed.join("config.json"),
+        r#"{"model_type":"qwen3","intermediate_size":8,"hidden_size":4}"#,
+    )?;
+    fs::write(
+        installed.join("tokenizer.json"),
+        r#"{"model":{"type":"BPE","vocab":{"a":0},"merges":[]}}"#,
+    )?;
+    fs::copy(
+        dir.join("capture.safetensors"),
+        installed.join("model.safetensors"),
+    )?;
+    let substrate = SubstrateMount::read(&installed)?;
+    evidence.installed_substrate_sha256 = Some(substrate.sha256().into());
+    source["fit_evidence"] = serde_json::to_value(evidence)?;
+    fs::write(&input, serde_json::to_vec(&source)?)?;
+
+    for direct in [false, true] {
+        let out = dir.join(if direct {
+            "request.json"
+        } else {
+            "manifest.json"
+        });
+        let mut command = Command::new(env!("CARGO_BIN_EXE_portia-cli"));
+        command
+            .args([
+                "compile",
+                "--compilation-mode",
+                "release-sealed",
+                "--input-json",
+            ])
+            .arg(&input)
+            .arg("--out-json")
+            .arg(&out)
+            .arg("--installed-checkpoint")
+            .arg(&installed)
+            .env("PORTIA_SCRIPTS_DIR", dir.join("must-not-discover-fitter"));
+        if direct {
+            command.arg("--emit-fit-request");
+        }
+        let output = command.output()?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{stderr}");
+        for witness in [
+            "write/payload_write_opener_76",
+            "insufficient DML opener support",
+            "fit_histories: 2",
+            "fit_worlds: 2",
+            "guard_histories: 1",
+            "guard_worlds: 1",
+        ] {
+            assert!(stderr.contains(witness), "{stderr}");
+        }
+        assert!(!out.exists());
+    }
+    Ok(())
+}
+
+#[test]
 fn true_cpu_fitter_round_trip_seals_signed_native_residuals_and_rejects_crossed_worlds(
 ) -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;

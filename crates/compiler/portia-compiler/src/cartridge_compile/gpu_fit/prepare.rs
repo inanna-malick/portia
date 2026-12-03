@@ -246,6 +246,7 @@ fn prepare_verified<D: PlanDomain + Serialize>(verified: &VerifiedFitSource<'_, 
         );
     }
     let allocation = allocate_neural_registers(&physical, source.widened_slots)?;
+    source_evidence.require_sealed_dml_support(&allocation, mode)?;
     let selection = source_evidence.stage_replay.as_ref().map(|a| a.selection.clone()).unwrap_or_default();
     let rapid_semantics = layout.map_or(RapidSemantics::default(), |layout| layout.rapid_semantics());
     let scoped_rapid = mode == CompilationMode::WindTunnelRapid && rapid_semantics == RapidSemantics::ScopedLeaf;

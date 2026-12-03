@@ -44,6 +44,7 @@ impl FitEvidence {
         selection: &FitSelection,
         rapid_semantics: RapidSemantics,
     ) -> Result<BTreeMap<usize, FitOmission>> {
+        self.require_sealed_dml_support(allocation, mode)?;
         let sensors = SensorPairs::resolve(program, self, allocation)?;
         self.uninhabited_groups_with_sensors(program, circuit, allocation, mode, selection, rapid_semantics, &sensors)
     }

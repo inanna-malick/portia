@@ -6,7 +6,29 @@ use portia_core::{CartridgeBank, Mode, MountPolicy};
 #[cfg(test)]
 mod tests;
 
+const MIN_POSITIVE_CURSORS: usize = 3;
+const MIN_WORLDS: usize = 2;
+
 impl FitEvidence {
+    pub(crate) fn require_sealed_dml_support(
+        &self,
+        allocation: &RegisterAllocationPlan,
+        mode: CompilationMode,
+    ) -> Result<()> {
+        if mode != CompilationMode::ReleaseSealed {
+            return Ok(());
+        }
+        for wire in &allocation.allocated_wires {
+            if let Some(reason) = self.dml_support_omission(wire)? {
+                bail!(
+                    "sealed compilation: {} has insufficient DML opener support ({reason:?}); requires at least {MIN_POSITIVE_CURSORS} distinct positive physical cursors and {MIN_WORLDS} disjoint worlds per fold",
+                    wire.label
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn rapid_omitted_leaves(
         &self,
         allocation: &RegisterAllocationPlan,
@@ -74,15 +96,13 @@ impl FitEvidence {
             worlds[0].is_disjoint(&worlds[1]),
             "{key}: DML opener world crosses Fit and Guard folds"
         );
-        Ok(
-            (histories.iter().any(|h| h.len() < 3) || worlds.iter().any(|w| w.len() < 2)).then(
-                || FitOmission::InsufficientSupport {
-                    fit_histories: histories[0].len(),
-                    fit_worlds: worlds[0].len(),
-                    guard_histories: histories[1].len(),
-                    guard_worlds: worlds[1].len(),
-                },
-            ),
-        )
+        Ok((histories.iter().any(|h| h.len() < MIN_POSITIVE_CURSORS)
+            || worlds.iter().any(|w| w.len() < MIN_WORLDS))
+        .then(|| FitOmission::InsufficientSupport {
+            fit_histories: histories[0].len(),
+            fit_worlds: worlds[0].len(),
+            guard_histories: histories[1].len(),
+            guard_worlds: worlds[1].len(),
+        }))
     }
 }
