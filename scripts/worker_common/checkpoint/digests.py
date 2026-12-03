@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from stat import S_ISLNK
 from typing import Any
 
 from .. import checkpoint as _pkg
@@ -156,16 +157,23 @@ def _installed_substrate_names(root: Path) -> set[str]:
     return names
 
 
-def installed_substrate_stamp(root: Path) -> dict:
+def installed_substrate_stamp(root: Path, *, bind_links: bool = False) -> dict:
     """Identify the files behind the live model without reading the shard payloads."""
     names = _installed_substrate_names(root)
     names.update(
         p.relative_to(root).as_posix() for p in (root / "chat_templates").glob("*.jinja") if p.is_file()
     )
     stamps = {}
+    def identity(st):
+        return st.st_dev, st.st_ino, st.st_size, st.st_ctime_ns, st.st_mtime_ns
+
     for name in names:
-        stat = (root / name).stat()
-        stamps[name] = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_ctime_ns, stat.st_mtime_ns)
+        path = root / name
+        entry = path.lstat() if bind_links else path.stat()
+        stamp = identity(entry)
+        # Inspect an ordinary file just once. A link has both custody of
+        # its own directory entry and an independently identified target.
+        stamps[name] = (*identity(path.stat()), stamp) if bind_links and S_ISLNK(entry.st_mode) else stamp
     return stamps
 
 

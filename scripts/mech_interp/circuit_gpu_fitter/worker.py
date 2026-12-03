@@ -9,6 +9,7 @@ import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from stat import S_ISLNK
 from tempfile import NamedTemporaryFile
 
 import torch
@@ -73,7 +74,7 @@ class _LoadedCheckpoint:
     model: torch.nn.Module
 
 
-def _file_stamp(path):
+def _entry_stamp(path, *, directory=False):
     def identity(stat):
         return stat.st_dev, stat.st_ino, stat.st_size, stat.st_ctime_ns, stat.st_mtime_ns
 
@@ -81,7 +82,9 @@ def _file_stamp(path):
         link = path.lstat()
     except FileNotFoundError:
         return None
-    return identity(link), identity(path.stat())
+    symlink = S_ISLNK(link.st_mode)
+    target = identity(path.stat() if symlink else link)
+    return target[:2] if directory else target, identity(link) if symlink else None
 
 
 @dataclass(frozen=True)
@@ -92,10 +95,10 @@ class _CheckpointFiles:
 
     @staticmethod
     def inventory(root, extra):
-        files = installed_substrate_stamp(root)
-        return files, tuple(_file_stamp(p) for p in (
-            root, root / "chat_templates", *(root / name for name in sorted(files)), *extra,
-        ))
+        return (
+            _entry_stamp(root, directory=True), _entry_stamp(root / "chat_templates", directory=True),
+            installed_substrate_stamp(root, bind_links=True), tuple(_entry_stamp(path) for path in extra),
+        )
 
     @classmethod
     def bind(cls, root, extra=()):
@@ -178,7 +181,7 @@ class ResidentCheckpoint:
         return model
 
 
-def _atomic_write(path: Path, contents: bytes):
+def _atomic_write(path: Path, contents: bytes, *, before_publish=None):
     path.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(dir=path.parent, delete=False) as sink:
         temp = Path(sink.name)
@@ -187,6 +190,8 @@ def _atomic_write(path: Path, contents: bytes):
             sink.flush()
             os.fsync(sink.fileno())
             sink.close()
+            if before_publish is not None:
+                before_publish()
             os.replace(temp, path)
         finally:
             temp.unlink(missing_ok=True)
@@ -259,8 +264,11 @@ def fit_request(request_path: Path, response_path: Path, *, checkpoint_path=None
         "coefficients": {"path": path.name, "sha256": digest},
         "measurements": measurements,
     }
-    if physical:
+    def verify_source():
         models.check_files(source, "complete installed checkpoint changed during physical fitting")
-    _atomic_write(path, binary)
-    _atomic_write(response_path, json.dumps(result, allow_nan=False, sort_keys=True).encode("utf-8"))
+
+    response = json.dumps(result, allow_nan=False, sort_keys=True).encode("utf-8")
+    before_publish = verify_source if physical else None
+    _atomic_write(path, binary, before_publish=before_publish)
+    _atomic_write(response_path, response, before_publish=before_publish)
     return result

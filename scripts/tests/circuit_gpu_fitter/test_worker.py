@@ -143,6 +143,7 @@ class WorkerTest(unittest.TestCase):
         with patch.object(worker, "compute_installed_substrate_sha256",
                           wraps=worker.compute_installed_substrate_sha256) as scan:
             resident.authenticate_source(stock, digest)
+            (stock / "README.md").write_text("not opened by the checkpoint loader")
             resident.authenticate_source(stock, digest)
             resident.authenticate_source(alternate, digest)
             self.assertEqual([call.args[0] for call in scan.call_args_list], [stock, alternate])

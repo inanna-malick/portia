@@ -608,19 +608,19 @@ class StageForwardTests(unittest.TestCase):
         sidecar.unlink()
         shard = self.ckpt / "model.safetensors"
         before = shard.stat()
-        capture = stage_forward.capture_receivers
+        save_rows = stage_forward.save
 
         def mutate(*args, **kwargs):
-            observed = capture(*args, **kwargs)
+            encoded = save_rows(*args, **kwargs)
             with shard.open("r+b") as f:
                 f.seek(-1, os.SEEK_END)
                 byte = f.read(1)
                 f.seek(-1, os.SEEK_END)
                 f.write(bytes([byte[0] ^ 1]))
             os.utime(shard, ns=(before.st_atime_ns, before.st_mtime_ns))
-            return observed
+            return encoded
 
-        with mock.patch.object(stage_forward, "capture_receivers", side_effect=mutate):
+        with mock.patch.object(stage_forward, "save", side_effect=mutate):
             with self.assertRaisesRegex(ValueError, "changed during stage measurement"):
                 measure_stage(src, dest, checkpoint_path=self.ckpt, device="cpu", resident=resident)
         self.assertFalse(dest.exists())

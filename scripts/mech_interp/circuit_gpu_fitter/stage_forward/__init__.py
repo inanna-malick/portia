@@ -262,9 +262,9 @@ def measure_stage(request_path, response_path, *, checkpoint_path, device=None, 
         else:
             observed_mount = _mount_observation(mount, installed_sha,
                                                 _executable_fingerprint(readback) if readback is not None else None)
-    check_files("during stage measurement")
     result = dict(request_sha256=digest, mount=observed_mount, histories=histories,
                   bank_arithmetic=STAGE_BANK_ARITHMETIC)
+    sidecar = None
     if placement_probe:
         result.update(schema_version="portia-stage-placement-result-v1", observation=observation)
     else:
@@ -273,7 +273,13 @@ def measure_stage(request_path, response_path, *, checkpoint_path, device=None, 
         sidecar = response_path.with_name(f"{sidecar_sha}.stage.safetensors")
         if sidecar in {request_path, response_path, *basis_paths}:
             raise ValueError("receiver sidecar aliases the request or response")
-        _atomic_write(sidecar, encoded)
         result.update(schema_version="portia-stage-forward-result-v2", sidecar={"path": sidecar.name, "sha256": sidecar_sha})
-    _atomic_write(response_path, json.dumps(result, allow_nan=False).encode())
+
+    def before_publish():
+        check_files("during stage measurement")
+
+    response = json.dumps(result, allow_nan=False).encode()
+    if sidecar is not None:
+        _atomic_write(sidecar, encoded, before_publish=before_publish)
+    _atomic_write(response_path, response, before_publish=before_publish)
     return result
