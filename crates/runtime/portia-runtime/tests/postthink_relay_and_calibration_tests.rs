@@ -680,6 +680,8 @@ fn forced_close_survives_a_later_payload_budget_abort_in_the_measured_transcript
     worker.sampled_queue.extend([
         (RelayPhase::ModeLabel, TOKEN_SPACE_PROBE, " Probe".into()),
         (RelayPhase::ModeLabel, TOKEN_CLOSE_BRACKET, "]".into()),
+        // The label and bracket leave one token for the payload before the budget abort.
+        (RelayPhase::PayloadBody, 601, "SHOW TABLES;".into()),
     ]);
     let mut machine = EpisodeMachine::new("Inspect.", EpisodeConfig {
         decode_policy: portia_runtime::TurnDecodePolicy { max_thinking_tokens: 1, max_payload_tokens: 3, ..Default::default() },
