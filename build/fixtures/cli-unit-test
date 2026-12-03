@@ -1,0 +1,18 @@
+#!/bin/sh
+set -eu
+
+# std::fs::copy preserves the template's mode on the temporary database.
+# In the remote action, install writable templates at the tests' Cargo paths.
+# A local checkout already contains the two files with their original modes.
+for template in "$PORTIA_TEST_SQLITE_TEMPLATES"/examples/*.sqlite; do
+    destination=examples/${template##*/}
+    if [ ! -f "$destination" ]; then
+        mkdir -p examples
+        install -m 0600 -- "$template" "$destination"
+    fi
+done
+
+# Give the Python lab an absolute path to the companion operator executable.
+PORTIA_CLI_BIN=$(realpath -- "$PORTIA_CLI_BIN")
+export PORTIA_CLI_BIN
+exec "$@"

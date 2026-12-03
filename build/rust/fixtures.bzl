@@ -104,13 +104,13 @@ _CARTRIDGES = ["//:shipped_cartridges"]
 _RUNTIME = {
     "portia-arch": {"unit": _CARTRIDGES},
     "portia-cli": {
-        "unit": _CLI_TESTS + _CARTRIDGES + ["//:example_databases"],
+        "unit": _CLI_TESTS + _CARTRIDGES + ["//:cli_sqlite_templates", ":portia-cli-bin_workspace"],
         "dynamic_bank_mount": _CLI_TESTS,
-        "fit_publication": _CLI_TESTS,
+        "fit_publication": _CLI_TESTS + ["//crates/worlds/portia-wsm:local_fixture_files"],
         "grammar_release": _CLI_TESTS,
         "live_postgres_driver_suite": _SCRIPTS,
         "live_postgres_multi_db_suite": _SCRIPTS + _CARTRIDGES,
-        "macos_and_cwd_launch_suite": _CLI_TESTS,
+        "macos_and_cwd_launch_suite": _CLI_TESTS + [_TOKENIZER],
         "portable_linux_package_suite": ["//:portable_packager"],
         "postthink_staged": _LAB_DATA + [":local_fixture_files"] + _OPERATOR_COMMANDS.values(),
         "relational_publication": _CLI_TESTS,
@@ -134,7 +134,7 @@ _RUNTIME = {
         "workspace_tier_dag_and_hygiene_suite": ["//:hygiene_sources"],
     },
     "portia-exo-lab": {
-        "flight_microscope_e2e": _PY_TESTS,
+        "flight_microscope_e2e": _PY_TESTS + [_FITTER_MANIFEST],
         "gym_manifest_and_verifier_suite": [":guest_launch_sources"],
         "gym_partition_trace_and_bisect_proptest": _PY_TESTS,
     },
@@ -172,6 +172,7 @@ _PROCESS_SUITES = {
     "portia-nursery": ["unit", "external_transfer_suite"],
     "portia-rpc": ["proptest_rpc_stateful_coroutine_seam", "proptest_rpc_wire_and_socket_seam"],
     "portia-sql": ["proptest_lark_binder_sqlite_seam"],
+    "portia-tui": ["unit"],
 }
 
 def runtime_inputs(package, target_name, kind):
@@ -191,6 +192,13 @@ def runtime_inputs(package, target_name, kind):
         venv = read_root_config("nix", "test_venv")
         if venv:
             env["VIRTUAL_ENV"] = venv
+    if package == "portia-cli" and suite == "unit":
+        runner = "//build/fixtures:cli_unit_test"
+        env["PORTIA_TEST_SQLITE_TEMPLATES"] = "$(location //:cli_sqlite_templates)"
+        env["PORTIA_CLI_BIN"] = "$(location :portia-cli-bin_workspace)"
+    if package == "portia-cli" and suite == "macos_and_cwd_launch_suite":
+        runner = "//build/fixtures:catalog_alias_test"
+        env["PORTIA_TEST_SQL_TOKENIZER"] = "$(location " + _TOKENIZER + ")"
     if package == "portia-cli" and suite == "postthink_staged":
         # Four of the five operator tests each run a full, multi-minute
         # staged transaction. Two serial batches can exceed Buck's 600 s cap.

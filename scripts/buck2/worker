@@ -66,11 +66,12 @@ trap stop_worker EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
+# NativeLink handles systemd's SIGTERM and exits with 128 + 15.
 "$sudo" -n "$host/systemd-run" --unit="$unit" --collect --service-type=exec \
   --slice="$slice" --property="BindsTo=$scope" --property="After=$scope" \
   --property=User=nativelink --property=Group=nativelink --property=UMask=0077 \
   --property=MemoryMax=24G --property=MemorySwapMax=0 --property=CPUQuota=1600% \
-  --property=KillMode=control-group --property=LimitNOFILE=65536 \
+  --property=KillMode=control-group --property=SuccessExitStatus=143 --property=LimitNOFILE=65536 \
   --property=NoNewPrivileges=true --property=ProtectSystem=strict \
   --property=ProtectHome=true --property=PrivateTmp=true --property="ReadWritePaths=$scratch" \
   "$bundle/nativelink" "$bundle/config.json"

@@ -1,0 +1,34 @@
+#!/bin/sh
+set -eu
+
+# The CLI changes cwd before resolving "4b-base" through the Hugging Face hub.
+# Use the same synthetic 4B geometry, tokenizer and empty shard as write_snapshot.
+temp_root=$(cd -- "${TMPDIR:-/tmp}" && pwd -P)
+HF_HUB_CACHE=$(mktemp -d "$temp_root/portia-catalog.XXXXXXXX")
+export HF_HUB_CACHE
+trap 'rm -rf -- "$HF_HUB_CACHE"' EXIT
+snapshot="$HF_HUB_CACHE/models--Qwen--Qwen3.5-4B-Base/snapshots/synthetic"
+mkdir -p -- "$snapshot"
+cp -- "$PORTIA_TEST_SQL_TOKENIZER" "$snapshot/tokenizer.json"
+{
+    cat <<'JSON'
+{
+  "_name_or_path": "Qwen/Qwen3.5-4B-Base",
+  "model_type": "qwen3_5",
+  "dtype": "bfloat16",
+  "hidden_size": 2560,
+  "intermediate_size": 9216,
+  "num_attention_heads": 8,
+  "num_key_value_heads": 2,
+  "num_hidden_layers": 32,
+  "layer_types": [
+JSON
+    for block in 1 2 3 4 5 6 7 8; do
+        if [ "$block" != 1 ]; then printf ',\n'; fi
+        printf '    "linear_attention", "linear_attention", "linear_attention", "full_attention"'
+    done
+    printf '\n  ]\n}\n'
+} > "$snapshot/config.json"
+# Safetensors frames an eight-byte JSON header with its little-endian length.
+printf '\010\000\000\000\000\000\000\000{}      ' > "$snapshot/model.safetensors"
+"$@"

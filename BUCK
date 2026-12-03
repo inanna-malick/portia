@@ -29,6 +29,12 @@ source_refs(
 )
 
 source_refs(name = "example_databases", srcs = glob(["examples/*.sqlite"]), visibility = ["PUBLIC"])
+filegroup(
+    name = "cli_sqlite_templates",
+    srcs = ["examples/alpine_levain.sqlite", "examples/xhard_orbital_20tables.sqlite"],
+    copy = True,
+    visibility = ["PUBLIC"],
+)
 source_refs(name = "shipped_cartridges", srcs = glob(["artifacts/portia_v3_unified_cartridge_*_base.json"]), visibility = ["PUBLIC"])
 source_refs(name = "garak_cartridge", srcs = ["artifacts/garak_08b_static_cartridge.json"], visibility = ["PUBLIC"])
 source_refs(name = "nursery_banks", srcs = glob(["artifacts/nursery_bank/*.json"]), visibility = ["PUBLIC"])
