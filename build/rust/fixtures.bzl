@@ -159,7 +159,7 @@ _PYTHON_RUNTIME = {
         "wsm_custody_and_reducer_suite": [],
         "wsm_custody_real_scorer_formats_suite": [],
         "wsm_epoch_stream_and_mux_suite": [],
-        "wsm_harvest_and_scorer_parity_suite": [],
+        "wsm_harvest_and_scorer_parity_suite": _QWEN,
         "wsm_independent_renderer_suite": [],
         "wsm_live_worker_stream_cue_and_bf16_suite": _QWEN,
         "wsm_multibank_mux_and_custody_suite": _FITTER,
