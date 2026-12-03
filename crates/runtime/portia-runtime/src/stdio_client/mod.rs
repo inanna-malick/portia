@@ -325,9 +325,7 @@ impl StdioQwenWorkerClient {
     }
     #[must_use]
     pub fn resolve_runtime_bank(&self, preferred: CartridgeBank) -> CartridgeBank {
-        self.mounted_cartridge
-            .bank_resolution_policy()
-            .resolve(preferred)
+        self.bank_resolution_policy().resolve(preferred)
     }
     #[must_use]
     pub const fn manifest_mode_grammars(&self) -> &BTreeMap<Mode, GrammarCartridgeSpec> {

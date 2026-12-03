@@ -196,6 +196,18 @@ impl MountedCartridgeState {
         }
     }
 
+    pub(super) fn bank_resolution_policy_for_worker(
+        &self,
+        provenance: &RuntimeProvenance,
+    ) -> BankResolutionPolicy {
+        if let Self::LoadedManifest { available_banks } = self {
+            if provenance.protocol_family().is_some_and(|family| family.is_qwen3() || family.is_qwen3_5()) {
+                return BankResolutionPolicy::MeasuredManifest(available_banks.clone());
+            }
+        }
+        self.bank_resolution_policy()
+    }
+
     #[must_use]
     pub const fn widened_slots(&self, scale_default: usize) -> usize {
         match self {
@@ -212,4 +224,34 @@ pub fn validate_cartridge_request(cartridge: &CartridgeRequestSpec) -> Result<()
         load_inspected_manifest(path)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use portia_core::{Mode, ModelFamily};
+
+    #[test]
+    fn partial_qwen_manifest_records_physical_base_without_relabeling_inkling() {
+        let read = CartridgeBank::ModePayload(Mode::Read);
+        let inventory = BTreeSet::from([CartridgeBank::ThinkingStance, read]);
+        let mount = MountedCartridgeState::LoadedManifest { available_banks: inventory.clone() };
+        let for_family = |family| mount.bank_resolution_policy_for_worker(&RuntimeProvenance {
+            resolved_model_family: Some(family),
+            ..Default::default()
+        });
+        let authored = BankResolutionPolicy::ManifestMounted(inventory);
+        let inkling = for_family(ModelFamily::Inkling2Mini);
+        assert_eq!(inkling, authored);
+        for family in ["Qwen/Qwen3-4B", "Qwen/Qwen3.5-0.8B"] {
+            let qwen = for_family(ModelFamily::parse_flexible(family).unwrap());
+            for bank in [CartridgeBank::OrientTrunk, CartridgeBank::ModePayload(Mode::Probe), CartridgeBank::ModePayload(Mode::Result)] {
+                assert_eq!(qwen.resolve(bank), CartridgeBank::Base);
+                assert_eq!(authored.resolve(bank), bank);
+            }
+            for bank in [CartridgeBank::Base, CartridgeBank::ThinkingStance, read] {
+                assert_eq!(qwen.resolve(bank), bank);
+            }
+        }
+    }
 }

@@ -153,6 +153,12 @@ for line in sys.stdin:
     let mut replaced = receipt.clone();
     replaced.turns[0].plan.push('!');
     assert!(sealed.verify(&replaced, &source, &bank).is_err());
+    let mut mounted_prov = prov.clone();
+    mounted_prov.cartridge_mounted = true;
+    mounted_prov.cartridge_sha256 = Some("b".repeat(64));
+    mounted_prov.measured_hello.as_mut().unwrap().mounted_banks_sha256 = Some("c".repeat(64));
+    let mounted_source = RecordedSqlSource::measure(&mounted_prov, &installed)?;
+    check_historical_qwen_bank_aliases(&receipt, &mounted_source, &source, &sealed.spans[0], &bank)?;
     check_forced_close_reporting(&receipt, &source, &sealed, &bank)?;
     write_weight(&[3, 4])?;
     let changed = InstalledSubstrate::read(dir.path())?;
@@ -165,6 +171,56 @@ for line in sys.stdin:
     let mut foreign = prov;
     foreign.measured_hello.as_mut().unwrap().config_sha256 = "f".repeat(64);
     assert!(RecordedSqlSource::measure(&foreign, &installed).is_err());
+    Ok(())
+}
+
+fn check_historical_qwen_bank_aliases(
+    receipt: &ScenarioNodeReceipt,
+    measured: &RecordedSqlSource,
+    foreign: &RecordedSqlSource,
+    base: &EpisodeWireSpan,
+    bank: &str,
+) -> Result<()> {
+    use portia_core::{relay::{BankResolutionPolicy, RelayPhase}, Mode};
+    let orient = CartridgeBank::OrientTrunk;
+    let probe = CartridgeBank::ModePayload(Mode::Probe);
+    let read = CartridgeBank::ModePayload(Mode::Read);
+    let base_bank = CartridgeBank::Base;
+    let span = |index, phase, mode, requested, resolved, producer| EpisodeWireSpan {
+        kind: EpisodeSpanKind::AssistantRelaySpan { turn_index: 0, span_index: index, phase },
+        pen: if phase == RelayPhase::ModeLabel { PenOwner::RouterPen } else { PenOwner::PayloadPen },
+        requested_bank: requested,
+        resolved_bank: resolved,
+        producer_bank: Some(producer),
+        inferred_mode: mode,
+        ..base.clone()
+    };
+    let original = [
+        span(0, RelayPhase::ModeLabel, None, orient, orient, orient),
+        span(1, RelayPhase::PayloadBody, Some(Mode::Probe), probe, probe, probe),
+        span(2, RelayPhase::PayloadBody, Some(Mode::Read), read, read, read),
+        // An unrelated mislabeled bank cannot be accepted as a legacy alias.
+        span(3, RelayPhase::ModeLabel, None, orient, probe, probe),
+    ];
+    let seal = RecordedSqlRoom::seal(receipt, measured, original.to_vec(), bank)?;
+    let inventory = BTreeSet::from([CartridgeBank::ThinkingStance, read]);
+    let policy = BankResolutionPolicy::MeasuredManifest(inventory.clone());
+    let physical = seal.verified_replay_spans(receipt, measured, bank, &policy)?;
+    for (span, prior) in physical[..2].iter().zip(&original[..2]) {
+        assert_eq!(span.resolved_bank, base_bank);
+        assert_eq!(span.producer_bank, Some(base_bank));
+        assert_eq!(span.requested_bank, prior.requested_bank);
+        assert_eq!(span.token_ids, prior.token_ids);
+    }
+    assert_eq!(&physical[2..], &original[2..]);
+    assert_eq!(seal.spans, original);
+    assert!(matches!(seal.verified_replay_spans(
+        receipt, measured, bank, &BankResolutionPolicy::ManifestMounted(inventory),
+    )?, Cow::Borrowed(_)));
+    assert!(seal.verified_replay_spans(receipt, foreign, bank, &policy).is_err());
+    let mut tampered = seal.clone();
+    tampered.spans[0].token_ids[0] += 1;
+    assert!(tampered.verified_replay_spans(receipt, measured, bank, &policy).is_err());
     Ok(())
 }
 

@@ -6,7 +6,7 @@ impl WorkerTransport for SharedStdioWorkerHandle {
         Some(self.with_physical(|worker| worker.worker_pid()))
     }
     fn bank_resolution_policy(&self) -> BankResolutionPolicy {
-        self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).mounted_cartridge().bank_resolution_policy()
+        self.with_physical(|worker| worker.bank_resolution_policy())
     }
     fn manifest_mode_grammar(&self, mode: Mode) -> Option<GrammarCartridgeSpec> {
         self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).manifest_mode_grammars().get(&mode).cloned()

@@ -3,7 +3,7 @@ use super::super::ScenarioNodeReceipt;
 use anyhow::{ensure, Context, Result};
 use portia_arch::{model_identity::RuntimeProvenance, wire::deployment::InstalledSubstrate};
 use portia_runtime::{EpisodeSpanKind, EpisodeWireSpan, StdioQwenWorkerClient};
-use std::{collections::{BTreeMap, BTreeSet}, path::PathBuf};
+use std::{borrow::Cow, collections::{BTreeMap, BTreeSet}, path::PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -221,6 +221,49 @@ impl RecordedSqlRoom {
             "rollout transcript digest differs from its observed room, actions or wire"
         );
         Ok(())
+    }
+
+    /// Old unsealed Qwen reports could record an absent core bank by its
+    /// requested name. Verify the original transcript against the same
+    /// physical source before projecting those aliases onto effective Base.
+    pub(in crate::nursery_cmd) fn verified_replay_spans(
+        &self,
+        receipt: &ScenarioNodeReceipt,
+        source: &RecordedSqlSource,
+        bank_sha256: &str,
+        policy: &portia_core::relay::BankResolutionPolicy,
+    ) -> Result<Cow<'_, [EpisodeWireSpan]>> {
+        use portia_core::{relay::{BankResolutionPolicy, RelayPhase}, CartridgeBank};
+        self.verify(receipt, source, bank_sha256)?;
+        let BankResolutionPolicy::MeasuredManifest(available) = policy else {
+            return Ok(Cow::Borrowed(&self.spans));
+        };
+        let legacy_alias = |bank| matches!(bank, CartridgeBank::OrientTrunk | CartridgeBank::ModePayload(_))
+            && !available.contains(&bank);
+        let mut spans = Cow::Borrowed(self.spans.as_slice());
+        for (index, span) in self.spans.iter().enumerate() {
+            let EpisodeSpanKind::AssistantRelaySpan { phase, .. } = span.kind else {
+                continue;
+            };
+            let resolve_consumer = span.resolved_bank == span.requested_bank && legacy_alias(span.requested_bank);
+            let requested_producer = match phase {
+                RelayPhase::ModeLabel => Some(CartridgeBank::OrientTrunk),
+                RelayPhase::PayloadBody => span.inferred_mode.map(CartridgeBank::ModePayload),
+                _ => None,
+            };
+            let resolve_producer = requested_producer == span.producer_bank
+                && requested_producer.is_some_and(legacy_alias);
+            if resolve_consumer || resolve_producer {
+                let physical = &mut spans.to_mut()[index];
+                if resolve_consumer {
+                    physical.resolved_bank = CartridgeBank::Base;
+                }
+                if resolve_producer {
+                    physical.producer_bank = Some(CartridgeBank::Base);
+                }
+            }
+        }
+        Ok(spans)
     }
 }
 

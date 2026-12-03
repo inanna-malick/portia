@@ -334,6 +334,7 @@ fn collect_report(
     let report = &registered.report;
     let bank_sha256 = registered.bank_sha256.as_str();
     let identity = report.bank_identity.as_ref().context("missing registered rollout bank")?;
+    let bank_policy = harvester.worker.as_ref().context("missing rollout worker")?.bank_resolution_policy();
     let mut seen = BTreeSet::new();
     let mut measured_rooms = 0;
     for ep in &report.episodes {
@@ -383,7 +384,7 @@ fn collect_report(
                 .rollout
                 .as_ref()
                 .context("historical transcript lacks measured live rollout spans")?;
-            measured.verify(rec, source, bank_sha256)?;
+            let room_spans = measured.verified_replay_spans(rec, source, bank_sha256, &bank_policy)?;
             measured_rooms += 1;
             // Rescue roots and paths descending from a rescue did not inherit a completely measured on-policy prefix.
             if !rec.lineage.unbroken() {
@@ -403,6 +404,7 @@ fn collect_report(
                 tree,
                 node,
                 rec,
+                &room_spans,
                 parent,
                 dir.path(),
                 sha,
@@ -436,8 +438,9 @@ fn process_room(
     rows: &mut Rows,
 ) -> Result<Parent> {
     let mut activations = ActivationBatch::new(h.pre_rows.len());
+    let room_spans = &rec.rollout.as_ref().context("missing measured room")?.spans;
     let result = process_room_with_batch(
-        h, tokenizer, tree, node, rec, parent, dir, sha, bank_sha,
+        h, tokenizer, tree, node, rec, room_spans, parent, dir, sha, bank_sha,
         decode_policy, rows, &mut activations,
     )?;
     activations.flush(h, None)?;
@@ -451,6 +454,7 @@ fn process_room_with_batch(
     tree: &ScenarioBranchTree,
     node: &ScenarioBranchNode,
     rec: &ScenarioNodeReceipt,
+    room_spans: &[EpisodeWireSpan],
     parent: Option<&Parent>,
     dir: &Path,
     sha: &str,
@@ -500,12 +504,12 @@ fn process_room_with_batch(
     );
     let mut spans = parent.map_or_else(Vec::new, |p| p.spans.clone());
     let offset = spans.len();
-    replay::check_span_bytes(&room.spans, tokenizer, &policy)?;
-    spans.extend_from_slice(&room.spans);
+    replay::check_span_bytes(room_spans, tokenizer, &policy)?;
+    spans.extend_from_slice(room_spans);
     let mut prefill_requests = parent.map(|p| p.prefill_requests).unwrap_or_default();
     let mut idx = offset
         + replay::verify_entry(
-            &room.spans,
+            room_spans,
             node,
             &driver,
             &policy,

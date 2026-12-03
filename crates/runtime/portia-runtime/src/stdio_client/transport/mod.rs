@@ -4,7 +4,7 @@ mod generation;
 
 impl WorkerTransport for StdioQwenWorkerClient {
     fn bank_resolution_policy(&self) -> BankResolutionPolicy {
-        self.mounted_cartridge.bank_resolution_policy()
+        self.mounted_cartridge.bank_resolution_policy_for_worker(&self.provenance)
     }
     fn manifest_mode_grammar(&self, mode: Mode) -> Option<GrammarCartridgeSpec> {
         self.manifest_mode_grammars.get(&mode).cloned()

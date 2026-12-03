@@ -35,10 +35,12 @@ impl std::str::FromStr for ThinkingBudgetPolicy {
 pub enum BankResolutionPolicy {
     /// Pure protocol mode: every requested [`CartridgeBank`] is mounted as-is (`resolved == requested`).
     AllRequestedMounted,
-    /// Manifest-backed mode: optional phase-specialized banks (`PrefillSegment(_)`, `ModePlan(_)`)
+    /// Historical authored manifest policy: optional phase-specialized banks (`PrefillSegment(_)`, `ModePlan(_)`)
     /// resolve to themselves when present in the mounted set and fall back to [`CartridgeBank::Base`]
     /// when absent; core dynamic banks (`OrientTrunk`, `ModePayload(_)`, `Base`) resolve to themselves.
     ManifestMounted(BTreeSet<CartridgeBank>),
+    /// Observed unsealed worker inventory. Any physically absent bank resolves to Base.
+    MeasuredManifest(BTreeSet<CartridgeBank>),
     /// Exhaustively attested phase routing and installed substrate identity.
     Released {
         steered: BTreeSet<CartridgeBank>,
@@ -72,6 +74,8 @@ impl BankResolutionPolicy {
         match self {
             Self::AllRequestedMounted => requested,
             Self::ManifestMounted(mounted) => requested.resolve_runtime_bank(mounted),
+            Self::MeasuredManifest(mounted) if mounted.contains(&requested) => requested,
+            Self::MeasuredManifest(_) => CartridgeBank::Base,
             // The verified protocol enumerates every reachable request. An out-of-protocol
             // request is forwarded verbatim so the worker rejects it before execution.
             Self::Released { base_passthrough, .. } if base_passthrough.contains(&requested) => CartridgeBank::Base,
