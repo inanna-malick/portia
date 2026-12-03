@@ -317,7 +317,7 @@ pub(super) fn run_oracle_capture_harvest_with_units(
         setup.resolved_layer,
         setup.expected_hidden_dim,
         config.max_plan_tokens,
-    )
+    )?
     .with_wire_style(setup.wire_style)
     .with_max_thinking_tokens(config.max_thinking_tokens);
     merge_shards_in_canonical_order(&mut harvester, shards, false)?;

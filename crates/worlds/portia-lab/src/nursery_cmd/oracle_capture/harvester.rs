@@ -290,7 +290,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
         target_layer: usize,
         expected_hidden_dim: usize,
         max_plan_tokens: usize,
-    ) -> Self {
+    ) -> Result<Self> {
         let wire_style = worker.provenance().qwen_turn_wire_style();
         Self::build_internal(
             tokenizer,
@@ -309,7 +309,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
         target_layer: usize,
         expected_hidden_dim: usize,
         max_plan_tokens: usize,
-    ) -> Self {
+    ) -> Result<Self> {
         Self::build_internal(
             tokenizer,
             None,
@@ -344,11 +344,11 @@ impl<'a> OnPolicyOracleHarvester<'a> {
         target_layer: usize,
         expected_hidden_dim: usize,
         max_plan_tokens: usize,
-    ) -> Self {
+    ) -> Result<Self> {
         let aux_clean = aux_layer.filter(|&l| l != target_layer);
         let groups = EpistemicRuleTag::ALL.into_iter().map(|r| (r, Vec::new())).collect();
-        Self {
-            mode_first: super::checkpoint::mode_first_tokens(tokenizer),
+        Ok(Self {
+            mode_first: super::checkpoint::mode_first_tokens(tokenizer)?,
             tokenizer: tokenizer.clone(),
             worker,
             wire_style,
@@ -380,7 +380,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             empty_result_fork_rows: Vec::new(),
             nonempty_result_fork_rows: Vec::new(),
             router_background_rows: Vec::new(),
-        }
+        })
     }
 
     pub(super) fn push_captured_state(

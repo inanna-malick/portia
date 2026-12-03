@@ -9,6 +9,7 @@ from scripts.tests.mech_interp.fixtures.plan import as_sql_plan
 from unittest.mock import patch
 
 from safetensors.torch import save_file
+from tokenizers import Tokenizer, decoders, models
 import torch
 
 from mech_interp.circuit_gpu_fitter.fisher import (
@@ -20,14 +21,22 @@ from mech_interp.circuit_gpu_fitter.fisher import (
 )
 from mech_interp.circuit_gpu_fitter.fisher.capture import cold_capture_episodes
 from portia_schemas import CaptureMetadata
+from portia_schemas.sql_modes import SQL_MODES, mode_token_piece
 from mech_interp.circuit_gpu_fitter.fisher.router import _guarded_carry_gate, _stage_carry_deltas
 from mech_interp.sql_organs.diagnostics_and_rails import assess_rails, measure_interior_silence
 from tests.lab_bridge.test_rust_circuit_plan_seam import _synthetic_capture_bundle
 
 
+def _router_tokenizer():
+    tokenizer = Tokenizer(models.BPE(vocab={"]": 0}, merges=[]))
+    tokenizer.decoder = decoders.Fuse()
+    tokenizer.add_tokens([*(mode_token_piece(mode) for mode in SQL_MODES), " other"])
+    return tokenizer
+
+
 def _ranked_capture(meta, modes):
-    # Tiny vocabulary models independent of the checkpoint, as in these synthetic activation fixtures.
-    words = {mode: i + 1 for i, mode in enumerate(("Probe", "Read", "Ask", "Write", "Result", "Abstain"))}
+    tokenizer = _router_tokenizer()
+    words = {mode: tokenizer.token_to_id(mode_token_piece(mode)) for mode in SQL_MODES}
     meta["router_mode_first_tokens"] = {str(token): mode for mode, token in words.items()}
     for record in meta["oracle_decisions"]:
         expected = modes[record["rule"]]
@@ -38,10 +47,12 @@ def _ranked_capture(meta, modes):
         elif agrees:
             record.update(raw_top_token_ids=[words[expected]], observed_choice={"kind": "mode", "value": expected})
         else:
-            record.update(raw_top_token_ids=[42], observed_choice={"kind": "other_token", "value": 42})
+            other = tokenizer.token_to_id(" other")
+            record.update(raw_top_token_ids=[other], observed_choice={"kind": "other_token", "value": other})
     for ob in meta["obligations"]:
         if ob["bank_name"] == "OrientTrunk":
             ob["expected_mode"] = modes[ob["obligation_id"]]
+    return tokenizer
 
 
 class CompilerSeams(unittest.TestCase):
@@ -70,7 +81,7 @@ class CompilerSeams(unittest.TestCase):
         ]
         meta = dict(oracle_decisions=decisions, row_trajectory_ids=worlds, capture_row_banks=banks,
                     obligations=obligations)
-        _ranked_capture(meta, {probe: "Probe", read: "Read", write: "Write"})
+        tokenizer = _ranked_capture(meta, {probe: "Probe", read: "Read", write: "Write"})
         activations = torch.arange(len(worlds), dtype=torch.float32).view(-1, 1)
         # Raw auxiliary-layer values can differ for equal canonical target-layer vectors.
         for receipts in (decisions, [{k: v for k, v in d.items() if k != "capture_row_count"} for d in decisions]):
@@ -84,7 +95,8 @@ class CompilerSeams(unittest.TestCase):
             self.assertEqual({k: {r: v.item() for r, v in s.items()} for k, s in stages.items()},
                              {0: {read: 0., probe: 4.}, 1: {read: 8.}, 2: {write: 12.}, 3: {read: 16.}})
             self.assertEqual(compute_trajectory_pair_midpoint_gram(stages, 1, [])[1], 0)
-        selected, _, _ = OracleFitPolicy(exclude_warranted_disagreements=True).select(meta, {}, worlds, {0})
+        selected, _, _ = OracleFitPolicy(exclude_warranted_disagreements=True).select(
+            meta, {}, worlds, {0}, tokenizer=tokenizer)
         _, retained, _ = build_orient_stage_tables(selected, activations, worlds, {0})
         self.assertEqual(set(retained), {0, 2, 3})
         self.assertEqual(meta["oracle_decisions"][2]["positive_router_row"], 0)
@@ -133,7 +145,7 @@ class CompilerSeams(unittest.TestCase):
             dict(rule=rule, warranted=True, model_agrees=False, router_row=0, world_id=1,
                  trajectory_id="1"*64, positive_router_row=0)
         ], obligations=[dict(obligation_id=rule, bank_name="OrientTrunk", positive_prompt_indices=[0])])
-        _ranked_capture(source, {rule: "Probe"})
+        tokenizer = _ranked_capture(source, {rule: "Probe"})
         policy = OracleFitPolicy(min_fit_worlds_per_rule=1)
         for field, value in [("raw_top_token_ids", []), ("raw_top_token_ids", [41]),
                              ("model_agrees", None), ("model_mode", "Read"),
@@ -141,7 +153,62 @@ class CompilerSeams(unittest.TestCase):
             subject = deepcopy(source)
             subject["oracle_decisions"][0][field] = value
             with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, "ranking"):
-                policy.select(subject, {}, [1], {1})
+                policy.select(subject, {}, [1], {1}, tokenizer=tokenizer)
+
+    def test_operational_capture_router_ids_are_bound_to_the_effective_tokenizer(self):
+        from mech_interp.circuit_gpu_fitter.fisher.capture import require_compilable_capture
+
+        with tempfile.TemporaryDirectory() as tmp:
+            capture = Path(tmp) / "capture.json"
+            rule = "R1_probe_catalog_initial"
+            root_digest = hashlib.sha256(b'["calibration_train",122]').digest()
+            world = int.from_bytes(root_digest[:4], "little") | 2**31
+            receipt = dict(seed=122, root_sha256=root_digest.hex(), world_id=world, pack="journal",
+                           episode_index=0, operational_rows=4, arc="bitemporal_billing",
+                           projection_baseline={"billing": {"retained_history": False}},
+                           physical_sha256="1"*64, pair_neutral_sha256="2"*64)
+            meta = dict(operational_tape={"schema_version": 2}, calibration_worlds=[receipt],
+                        row_trajectory_ids=[world], oracle_decisions=[
+                dict(rule=rule, warranted=True, model_agrees=True, router_row=0, world_id=world,
+                     trajectory_id="1"*64, positive_router_row=0)
+            ], obligations=[dict(obligation_id=rule, bank_name="OrientTrunk", layer=0,
+                                 positive_prompt_indices=[0], negative_prompt_indices=[])])
+            tokenizer = _ranked_capture(meta, {rule: "Probe"})
+            raw = tokenizer.to_str().encode()
+            name = "effective_tokenizer.json"
+            (capture.parent / name).write_bytes(raw)
+            meta.update(effective_tokenizer=name, effective_tokenizer_sha256=hashlib.sha256(raw).hexdigest())
+            capture.write_text(json.dumps(meta))
+            loaded, _ = load_capture_bundle(capture)
+            self.assertEqual(CaptureMetadata.from_json_path(capture).row_trajectory_ids, (world,))
+            require_compilable_capture(loaded)
+            policy = OracleFitPolicy(min_fit_worlds_per_rule=1)
+            policy.select(loaded, {}, [world], {world})
+            with self.assertRaisesRegex(ValueError, "verified effective tokenizer"):
+                policy.select(meta, {}, [world], {world}, tokenizer=tokenizer)
+            table = meta["router_mode_first_tokens"]
+            probe = str(tokenizer.token_to_id(" Probe"))
+            read = str(tokenizer.token_to_id(" Read"))
+            wrong_tables = (
+                table | {probe: "Read", read: "Probe"},
+                {key: mode for key, mode in table.items() if key != probe},
+                table | {str(tokenizer.token_to_id(" other")): "Probe"},
+            )
+            for wrong in wrong_tables:
+                with self.subTest(table=wrong):
+                    capture.write_text(json.dumps(dict(meta, router_mode_first_tokens=wrong)))
+                    for load in (load_capture_bundle, CaptureMetadata.from_json_path):
+                        with self.assertRaisesRegex(ValueError, "router_mode_first_tokens"):
+                            load(capture)
+                    with self.assertRaisesRegex(ValueError, "router_mode_first_tokens"):
+                        policy.select(dict(loaded, router_mode_first_tokens=wrong), {}, [world], {world})
+            for changed in (dict(meta, effective_tokenizer_sha256="0"*64),
+                            {key: value for key, value in meta.items() if key != "effective_tokenizer"},
+                            {"router_mode_first_tokens": table}):
+                capture.write_text(json.dumps(changed))
+                for load in (load_capture_bundle, CaptureMetadata.from_json_path):
+                    with self.assertRaisesRegex(ValueError, "effective_tokenizer"):
+                        load(capture)
 
     def test_oracle_fit_counts_supported_trajectories_and_preserves_guard_and_shared_positives(self):
         worlds = [0, 0, 0, 0, 1, 0]
@@ -159,11 +226,11 @@ class CompilerSeams(unittest.TestCase):
         meta = dict(oracle_decisions=decisions, row_trajectory_ids=worlds,
                     obligations=[obligation, dict(obligation, obligation_id=other, positive_prompt_indices=[5])],
                     sibling_pairs=dict(router_rows=[[0, 5], [1, 5]], world_ids=[0, 0]))
-        _ranked_capture(meta, {rule: "Ask", other: "Write"})
+        tokenizer = _ranked_capture(meta, {rule: "Ask", other: "Write"})
         tensors = {'sibling_pairs.post_pos_mean.22': torch.eye(2), 'sibling_pairs.post_neg_mean.22': torch.zeros(2, 2)}
         policy = OracleFitPolicy(exclude_warranted_disagreements=True, min_fit_worlds_per_rule=1,
                                  min_fit_trajectories_per_rule=1)
-        selected, excluded, report = policy.select(meta, tensors, worlds, {0})
+        selected, excluded, report = policy.select(meta, tensors, worlds, {0}, tokenizer=tokenizer)
         self.assertEqual(report['rules'][rule], dict(fit_positive_rows=1, fit_worlds=1, fit_trajectories=1))
         self.assertEqual(excluded, {0})
         self.assertEqual(selected['obligations'][0]['positive_prompt_indices'], [0, 4])
@@ -174,22 +241,21 @@ class CompilerSeams(unittest.TestCase):
         for strict in (OracleFitPolicy(min_fit_worlds_per_rule=2),
                        OracleFitPolicy(exclude_warranted_disagreements=True, min_fit_trajectories_per_rule=2)):
             with self.assertRaisesRegex(ValueError, rule + ': insufficient fit support'):
-                strict.select(meta, tensors, worlds, {0})
+                strict.select(meta, tensors, worlds, {0}, tokenizer=tokenizer)
         for changed in (dict(oracle_decisions=decisions[:-1]),
                         dict(oracle_decisions=[dict(decisions[0], world_id=1), *decisions[1:]]),
                         dict(oracle_decisions=[dict(decisions[0], positive_router_row=4), *decisions[1:]]),
                         dict(capture_row_banks=['ModePayload:Read'] * len(worlds)),
                         dict(sibling_pairs=dict(router_rows=[[0, 4], [1, 5]], world_ids=[0, 0]))):
             with self.assertRaises(ValueError):
-                policy.select(meta | changed, tensors, worlds, {0})
+                policy.select(meta | changed, tensors, worlds, {0}, tokenizer=tokenizer)
         old = {key: value for key, value in meta.items() if key != 'oracle_decisions'}
         self.assertIs(OracleFitPolicy().select(old, tensors, worlds, {0})[0], old)
         with self.assertRaisesRegex(ValueError, 'oracle_decisions'):
-            policy.select(old, tensors, worlds, {0})
+            policy.select(old, tensors, worlds, {0}, tokenizer=tokenizer)
 
     def test_compiler_reports_only_fit_worlds_for_opt_in_oracle_support(self):
         with tempfile.TemporaryDirectory() as tmp:
-            capture = Path(tmp) / 'capture.json'
             data = _synthetic_capture_bundle(Path(tmp), 32, 'Qwen/Qwen3.5-2B-Base', 6144)
             # Rows following the final recorded router cursor are its prefill/plan span.
             data['row_trajectory_ids'][6:] = [1] * 6
@@ -201,10 +267,10 @@ class CompilerSeams(unittest.TestCase):
                 for ob in data['obligations'] if ob['bank_name'] == 'OrientTrunk'
                 for i in ob['positive_prompt_indices']
             ]
-            _ranked_capture(data, {ob["obligation_id"]: ob["expected_mode"] for ob in data["obligations"] if ob["bank_name"] == "OrientTrunk"})
-            capture.write_text(json.dumps(data))
+            tokenizer = _ranked_capture(data, {ob["obligation_id"]: ob["expected_mode"] for ob in data["obligations"]
+                                                if ob["bank_name"] == "OrientTrunk"})
             policy = OracleFitPolicy(min_fit_trajectories_per_rule=1, min_fit_worlds_per_rule=1)
-            _, _, result = policy.select(data, {}, data['row_trajectory_ids'], {0})
+            _, _, result = policy.select(data, {}, data['row_trajectory_ids'], {0}, tokenizer=tokenizer)
             self.assertEqual(result['rules']['R1_probe_catalog_initial'],
                              dict(fit_worlds=1, fit_trajectories=1, fit_positive_rows=1))
 

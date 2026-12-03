@@ -9,7 +9,7 @@ from typing import Any, Dict, List, NamedTuple, Optional
 import torch
 
 from mech_interp import CartridgeBankMounter
-from portia_schemas.sql_modes import resolve_mode_token_ids
+from portia_schemas.sql_modes import MODE_WIRE, resolve_mode_token_ids
 
 
 class RecordedForward(NamedTuple):
@@ -18,93 +18,164 @@ class RecordedForward(NamedTuple):
     token_ids: List[int]
 
 
+def _recorded_forward(span, bank_field):
+    if not isinstance(span, dict) or not isinstance(span.get("text"), str):
+        raise ValueError("Missing recorded consumer span text")
+    ids = span.get("token_ids")
+    if not isinstance(ids, list) or not ids or any(type(t) is not int or not 0 <= t < 2**32 for t in ids):
+        raise ValueError("Missing or invalid recorded token IDs")
+    pen = span.get("pen")
+    if pen not in ("HarnessPen", "RouterPen", "PayloadPen"):
+        raise ValueError("Missing or invalid recorded pen")
+    if pen != "HarnessPen" and span.get("phase") != "ThinkingBody" and len(ids) != 1:
+        raise ValueError("Generated span does not identify one consumed token")
+    try:
+        resolved = _pkg.canonical_manifest_bank(span.get(bank_field))
+    except ValueError as error:
+        raise ValueError("Missing or invalid recorded resolved consumer bank") from error
+    try:
+        requested = _pkg.canonical_manifest_bank(span.get("requested_bank"))
+    except ValueError as error:
+        raise ValueError("Missing or invalid recorded requested consumer bank") from error
+    if resolved not in ("Base", requested):
+        raise ValueError("Recorded requested and resolved consumer banks disagree")
+    return RecordedForward(requested, resolved, ids)
+
+
+def _recorded_mode_cursor(event, spans):
+    if not isinstance(spans, list) or any(
+        not isinstance(s, dict) or type(s.get("step_index")) is not int or s["step_index"] != i
+        or not isinstance(s.get("text"), str) for i, s in enumerate(spans)
+    ):
+        raise ValueError("Non-contiguous or malformed recorded assistant spans")
+    session = event.get("session_event")
+    mode = session.get("mode") if isinstance(session, dict) else None
+    if not isinstance(mode, str) or mode not in MODE_WIRE:
+        raise ValueError("Missing or invalid recorded SQL mode decision")
+    phases = [s.get("phase") for s in spans]
+    try:
+        cursor = phases.index("ModeLabel")
+    except ValueError as error:
+        raise ValueError("Missing recorded ModeLabel cursor") from error
+    if (cursor == 0 or phases[0] != "TurnOpenPrefill"
+            or phases[cursor - 1] not in ("TurnOpenPrefill", "PostThinkingPrefill")
+            or spans[0].get("pen") != "HarnessPen" or spans[cursor - 1].get("pen") != "HarnessPen"):
+        raise ValueError("Missing or inconsistent physical pre-label cursor")
+
+    after = cursor
+    while after < len(phases) and phases[after] == "ModeLabel":
+        span = spans[after]
+        _recorded_forward(span, "consumer_bank")
+        if span["pen"] != "RouterPen" or span.get("producer_bank") != spans[after - 1].get("consumer_bank"):
+            raise ValueError("Invalid recorded mode-decision pen or producer bank")
+        after += 1
+    label, bracket, tail = "".join(s["text"] for s in spans[cursor:after]).partition("]")
+    if "ModeLabel" in phases[after:] or not bracket or "]" in tail or label not in (MODE_WIRE[mode], " " + MODE_WIRE[mode]):
+        raise ValueError("Recorded mode decision disagrees with ModeLabel spans")
+    return mode, cursor
+
+
 def reconstruct_turn_prefixes_from_trace_jsonl(trace_jsonl_path: str | Path) -> List[Dict[str, Any]]:
-    """
-    Extract recorded worker forwards through each mode fork in the first task.
-    Keep the reconstructed text separately for the base-model attribution probe.
-    """
+    """Replay only first-task cursor histories whose Rust trace includes the decision and exact forwards."""
     lines = [
         _pkg.json.loads(line)
-        for line in _pkg.Path(trace_jsonl_path).read_text(encoding="utf-8").splitlines()
+        for line in Path(trace_jsonl_path).read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
     start = next((i for i, ev in enumerate(lines) if ev.get("event") == "task_start"), None)
     if start is None:
         return []
-    task_start = lines[start]
-    wire = f"<|im_start|>user\n{task_start['prompt']}<|im_end|>\n"
-    turns_out = []
+    turns = []
     history = []
-    unavailable = None if task_start.get("reset_model_session") is True else "Initial KV history is unknown"
+    wire = []
+    history_error = None if lines[start].get("reset_model_session") is True else "Initial KV history is unknown"
     saw_prompt = False
 
-    def append_span(span, bank_field):
-        nonlocal unavailable
-        if unavailable:
-            return
-        if not isinstance(span, dict):
-            unavailable = "Missing recorded consumer span"
-            return
-        ids = span.get("token_ids")
-        if not isinstance(ids, list) or not ids or any(type(t) is not int or t < 0 for t in ids):
-            unavailable = "Missing or invalid recorded token IDs"
-            return
-        if span.get("pen") != "HarnessPen" and len(ids) != 1:
-            unavailable = "Generated span does not identify one consumed token"
-            return
-        try:
-            resolved = _pkg.canonical_manifest_bank(span.get(bank_field))
-        except ValueError:
-            unavailable = "Missing or invalid recorded resolved consumer bank"
-            return
-        try:
-            requested = _pkg.canonical_manifest_bank(span.get("requested_bank"))
-        except ValueError:
-            unavailable = "Missing or invalid recorded requested consumer bank"
-            return
-        history.append(_pkg.RecordedForward(requested, resolved, ids))
+    def append(span, bank_field):
+        history.append(_recorded_forward(span, bank_field))
+        wire.append(span["text"])
 
     for ev in lines[start + 1:]:
         event = ev.get("event")
         if event in {"task_end", "task_start"}:
             break
-        if event == "user_prompt_prefilled":
-            prompt_spans = ev.get("spans") or []
-            saw_prompt = bool(prompt_spans)
-            for span in prompt_spans:
-                append_span(span, "resolved_bank")
+        if event == "user_prompt_prefilled" and not history_error:
+            try:
+                prompt_spans = ev.get("spans")
+                if saw_prompt or turns or not isinstance(prompt_spans, list) or not prompt_spans:
+                    raise ValueError("Missing or out-of-order user prompt prefill")
+                for i, span in enumerate(prompt_spans):
+                    append(span, "resolved_bank")
+                    kind = span.get("kind")
+                    if (not isinstance(kind, dict) or span["pen"] != "HarnessPen"
+                            or span.get("producer_bank") is not None
+                            or ("EnvironmentSocket" in kind and (i != 0 or history[-1][:2] != ("Base", "Base")))):
+                        raise ValueError("Invalid recorded user prompt or cold Base socket")
+                saw_prompt = True
+            except ValueError as error:
+                history_error = str(error)
         if event != "turn":
             continue
-        t_idx = ev.get("turn_index")
-        if t_idx != len(turns_out):
-            unavailable = "Non-contiguous recorded turns"
+        turn_index = ev.get("turn_index")
+        if type(turn_index) is not int or turn_index != len(turns):
+            history_error = history_error or "Non-contiguous recorded turns"
         if not saw_prompt:
-            unavailable = "Missing user prompt prefill token IDs and consumer banks"
-        spans = ev.get("spans") or []
-        if not spans or spans[0].get("phase") != "TurnOpenPrefill":
-            unavailable = unavailable or "Missing turn-open prefill boundary"
-        else:
-            append_span(spans[0], "consumer_bank")
-        turns_out.append({
-            "turn_index": t_idx,
-            "turn_text": ev.get("full_wire_text") or "".join(span.get("text", "") for span in spans),
-            "mode_fork_prefix": wire + "<|im_start|>assistant\n<think>\n[MODE:",
+            history_error = history_error or "Missing user prompt prefill token IDs and consumer banks"
+        spans = ev.get("spans")
+        mode, cursor, decision_error = None, None, None
+        try:
+            mode, cursor = _recorded_mode_cursor(ev, spans)
+        except ValueError as error:
+            decision_error = str(error)
+        unavailable = history_error or decision_error
+        if not unavailable:
+            try:
+                for span in spans[:cursor]:
+                    append(span, "consumer_bank")
+            except ValueError as error:
+                unavailable = str(error)
+        turns.append({
+            "turn_index": turn_index,
+            "mode": mode,
+            "decision_error": decision_error,
+            "mode_fork_prefix": None if unavailable else "".join(wire),
             "replay_spans": None if unavailable else history.copy(),
             "unavailable": unavailable,
         })
-        for i, span in enumerate(spans):
-            if span.get("step_index") != i:
-                unavailable = unavailable or "Non-contiguous recorded assistant spans"
-        for span in spans[1:]:
-            append_span(span, "consumer_bank")
-        if not spans or spans[-1].get("phase") != "TurnComplete":
-            unavailable = unavailable or "Missing completed assistant span history"
-        if ev.get("observation_span") is not None:
-            append_span(ev["observation_span"], "resolved_bank")
-        elif ev.get("observation_wire") or "observation_span" not in ev:
-            unavailable = unavailable or "Missing tool observation token IDs and consumer bank"
-        wire += (ev.get("full_wire_text") or "".join(span["text"] for span in spans)) + (ev.get("observation_wire") or "")
-    return turns_out
+        if unavailable:
+            history_error = unavailable
+            continue
+        try:
+            if spans[-1].get("phase") != "TurnComplete":
+                raise ValueError("Missing completed assistant span history")
+            for span in spans[cursor:]:
+                append(span, "consumer_bank")
+            if ev.get("observation_span") is not None:
+                append(ev["observation_span"], "resolved_bank")
+            elif ev.get("observation_wire") or "observation_span" not in ev:
+                raise ValueError("Missing tool observation token IDs and consumer bank")
+        except ValueError as error:
+            history_error = str(error)
+    return turns
+
+
+def select_recorded_write_turn(turns):
+    """Find the first measured Write. An unknown earlier decision cannot be skipped."""
+    for turn in turns:
+        if turn["decision_error"]:
+            return turn, turn["decision_error"]
+        if turn["mode"] == "Write":
+            return turn, turn["unavailable"]
+    return None, "Trace contains no recorded Write decision"
+
+
+def _exact_text_prefix(tokenizer, turn):
+    """Only feed the text-based Base attribution path if retokenization is lossless."""
+    if turn["unavailable"]:
+        return None
+    text = turn["mode_fork_prefix"]
+    ids = [tid for forward in turn["replay_spans"] for tid in forward.token_ids]
+    return text if tokenizer.encode(text, add_special_tokens=False) == ids else None
 
 
 @torch.no_grad()

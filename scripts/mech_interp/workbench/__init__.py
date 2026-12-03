@@ -66,11 +66,13 @@ from .ribbon import (
 )
 from .trace import (
     RecordedForward,
+    _exact_text_prefix,
     _resolve_base_intermediate_size,
     _select_patchscope_layers,
     compute_layer_by_token_patchscope_grid,
     reconstruct_turn_prefixes_from_trace_jsonl,
     render_3way_patchscope_and_dla_card,
+    select_recorded_write_turn,
 )
 
 
@@ -134,22 +136,19 @@ def cmd_xray(args: argparse.Namespace) -> None:
                    cursor_shadowing_probe=shadow, repeated_turn_deltanet_vs_gqa=repeated)
     if args.trace_jsonl:
         turns = reconstruct_turn_prefixes_from_trace_jsonl(args.trace_jsonl)
-        write_turn_idx = next(
-            (idx for idx, t in enumerate(turns) if idx >= 1 and "[MODE: Write]" in t.get("turn_text", "")),
-            3,
-        )
-        reason = turns[write_turn_idx]["unavailable"] if len(turns) > write_turn_idx else "Trace ends before post-SELECT Write turn"
+        write_turn, reason = select_recorded_write_turn(turns)
+        write_turn_idx = write_turn["turn_index"] if write_turn is not None else None
         fig2 = out_dir / "fig2_turn4_patchscopes_logit_lens_3way.png"
         if reason:
             summary["turn4_replay"] = {"status": "unavailable", "cause": reason, "turn_index": write_turn_idx}
             fig, ax = plt.subplots(figsize=(7, 2))
             ax.axis("off")
-            ax.text(0.5, 0.5, f"Post-SELECT replay unavailable\n{reason}", ha="center", va="center")
+            ax.text(0.5, 0.5, f"Write replay unavailable\n{reason}", ha="center", va="center")
             fig.savefig(fig2)
             plt.close(fig)
-            print(f"[mech-interp] Post-SELECT replay unavailable: {reason}")
+            print(f"[mech-interp] Write replay unavailable: {reason}")
         else:
-            history = turns[write_turn_idx]["replay_spans"]
+            history = write_turn["replay_spans"]
             grids = {}
             vocab_sz = model.get_output_embeddings().weight.shape[0]
             write_id = require_mode_token_id(tokenizer, "Write", vocab_sz)
@@ -162,22 +161,19 @@ def cmd_xray(args: argparse.Namespace) -> None:
             render_3way_patchscope_and_dla_card(grids, "Write", "Read", fig2)
             summary["turn4_replay"] = {"status": "recorded", "turn_index": write_turn_idx, "forward_count": len(history)}
             summary["turn4_mode_logits"] = {arm: grid["mode_logits"] for arm, grid in grids.items()}
-        if len(turns) > write_turn_idx and write_turn_idx >= 1:
-            summary["dormant_slots_top12"] = find_dormant_slots(model, fit_states=X_all[:512], layer_idx=layer, count=12)
-            aux_l_opt = None
-            for lk in candidate["banks"].get("OrientTrunk", {}):
-                if int(lk) < layer:
-                    aux_l_opt = int(lk)
-                    break
-            summary["atp_and_patchscopes"] = run_atp_and_deltanet_xray(
-                model,
-                tokenizer,
-                turns[write_turn_idx - 1]["mode_fork_prefix"],
-                turns[write_turn_idx]["mode_fork_prefix"],
-                out_dir,
-                aux_layer=aux_l_opt,
-                target_layer=layer,
-            )
+            if write_turn_idx >= 1:
+                summary["dormant_slots_top12"] = find_dormant_slots(model, fit_states=X_all[:512], layer_idx=layer, count=12)
+                before = _exact_text_prefix(tokenizer, turns[write_turn_idx - 1])
+                after = _exact_text_prefix(tokenizer, write_turn)
+                if before is None or after is None:
+                    summary["atp_and_patchscopes"] = {
+                        "status": "unavailable", "cause": "Base attribution needs two exactly retokenizable recorded prefixes",
+                    }
+                else:
+                    aux_l_opt = next((int(lk) for lk in candidate["banks"].get("OrientTrunk", {}) if int(lk) < layer), None)
+                    summary["atp_and_patchscopes"] = run_atp_and_deltanet_xray(
+                        model, tokenizer, before, after, out_dir, aux_layer=aux_l_opt, target_layer=layer,
+                    )
     (out_dir / "xray_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
 

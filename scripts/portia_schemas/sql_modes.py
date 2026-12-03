@@ -23,12 +23,16 @@ def mode_token_piece(mode: str) -> str:
 
 
 def _mode_header_ids(tokenizer, mode: str, vocab_len: int) -> list[int] | None:
+    def encode(text):
+        result = tokenizer.encode(text, add_special_tokens=False)
+        return getattr(result, "ids", result)
+
     piece = mode_token_piece(mode)
-    label = tokenizer.encode(piece, add_special_tokens=False)
-    bracket = tokenizer.encode("]", add_special_tokens=False)
+    label = encode(piece)
+    bracket = encode("]")
     ids = label + bracket
     if (len(label) != 1 or len(bracket) != 1 or not all(0 <= tid < vocab_len for tid in ids)
-            or tokenizer.encode(piece + "]", add_special_tokens=False) != ids
+            or encode(piece + "]") != ids
             or tokenizer.decode(label) != piece or tokenizer.decode(bracket) != "]"
             or tokenizer.decode(ids) != piece + "]"):
         return None

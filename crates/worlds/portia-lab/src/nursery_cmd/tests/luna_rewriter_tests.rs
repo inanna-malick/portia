@@ -71,10 +71,11 @@ impl ChatCompletionTransport for MultilingualRewriteMock {
         self.seen_prompts.lock().unwrap().push(user_msg.clone());
 
         if user_msg.contains("Return the strict JSON diagnosis object.") {
-            return Ok(
-                "{\"divergence_turn_index\": 0, \"observed_mode\": \"Probe\", \"expected_mode\": \"Read\", \"root_cause\": \"Mock worker aborted mid-payload after initial catalog probe\", \"shrink_contrast_hint\": \"Clamp payload loop on wide table cursor\"}"
-                    .to_string(),
-            );
+            let (_, example) = request.messages[0]
+                .content
+                .split_once("Reply with STRICT JSON ONLY:\n")
+                .expect("scenario-tree Coroner prompt must include a JSON example");
+            return Ok(example.to_owned());
         }
 
         let intent = extract_intent_from_rewrite_request(request);
@@ -545,6 +546,9 @@ for line in sys.stdin:
     .expect("failing sweep with coroner must return report");
     assert_eq!(fail_report.retained_failures.len(), 1);
     assert_eq!(fail_report.coroner_diagnoses.len(), 1);
+    let diagnosis = &fail_report.coroner_diagnoses[0];
+    assert_eq!(diagnosis.observed_mode, portia_core::Mode::Write);
+    assert_eq!(diagnosis.expected_mode, portia_core::Mode::Read);
     let pkt = &fail_report.retained_failures[0];
     assert!(pkt.canonical_intent.is_some());
     assert!(pkt.coroner_diagnosis.is_some());

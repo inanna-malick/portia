@@ -133,7 +133,7 @@ pub(super) fn execute_work_unit_into_shard(
         setup.resolved_layer,
         setup.expected_hidden_dim,
         max_plan_tokens,
-    )
+    )?
     .with_wire_style(setup.wire_style)
     .with_max_thinking_tokens(max_thinking_tokens);
     harvester.reset_world_prefix_cache()?;
@@ -367,7 +367,7 @@ where
         setup.resolved_layer,
         setup.expected_hidden_dim,
         config.max_plan_tokens,
-    )
+    )?
     .with_wire_style(setup.wire_style)
     .with_max_thinking_tokens(config.max_thinking_tokens);
     combined.worker = replay_worker.as_mut().map(|worker| worker as &mut dyn WorkerTransport);

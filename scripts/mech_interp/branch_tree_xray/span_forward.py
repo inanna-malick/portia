@@ -235,11 +235,13 @@ def resolve_target_token_id(
 
     if cursor_is_mode_fork:
         canon_m = MODE_FROM_WIRE.get(stripped, stripped)
-        if canon_m in MODE_WIRE:
-            modes_map = _pkg.resolve_mode_token_ids(tokenizer, vocab_len)
-            if canon_m not in modes_map:
-                raise ValueError(f"{canon_m}: tokenizer does not expose its exact single-token mode label")
-            return modes_map[canon_m]
+        if canon_m not in MODE_WIRE:
+            labels = ", ".join(MODE_FROM_WIRE)
+            raise ValueError(f"Invalid SQL mode {target!r}; expected {labels}, typed Abstain, or an explicit token ID")
+        modes_map = _pkg.resolve_mode_token_ids(tokenizer, vocab_len)
+        if canon_m not in modes_map:
+            raise ValueError(f"{canon_m}: tokenizer does not expose its exact single-token mode label")
+        return modes_map[canon_m]
 
     vocab = tokenizer.get_vocab() if hasattr(tokenizer, "get_vocab") else {}
     if isinstance(vocab, dict):

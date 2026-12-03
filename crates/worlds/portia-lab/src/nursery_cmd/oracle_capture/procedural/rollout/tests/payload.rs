@@ -83,9 +83,8 @@ fn committed_read_fork_measures_pre_token_state_and_restores_exact_pair_in_fit_e
     let dir = tempfile::tempdir()?;
     let mut worker = recurrent_worker(dir.path())?;
     let policy = worker.bank_resolution_policy();
-    let tokenizer = TokenizerHarness::synthetic_byte_bpe(
+    let tokenizer = crate::nursery_cmd::oracle_capture::checkpoint::synthetic_router_tokenizer(
         &[b" LIMIT 1".to_vec(), b";\n</sql>".to_vec()],
-        b"<eos>",
     )?;
     let mut driver = tree.world.open_session_driver(false, false, &[])?;
     portia_nursery::procedural_sql::apply_turn_world_events(&mut driver, node)?;
@@ -149,7 +148,7 @@ fn committed_read_fork_measures_pre_token_state_and_restores_exact_pair_in_fit_e
         spans,
     });
     let mut h =
-        OnPolicyOracleHarvester::new_with_aux_layer(&tokenizer, &mut worker, None, 2, 2, 10);
+        OnPolicyOracleHarvester::new_with_aux_layer(&tokenizer, &mut worker, None, 2, 2, 10)?;
     h.active_trajectory_id = units[0].fold.world_id;
     super::super::super::harvest_single_procedural_node(&mut h, &tree, node.node_id())?;
     let mut rows = Rows::default();

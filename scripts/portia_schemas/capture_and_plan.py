@@ -8,7 +8,7 @@ from pathlib import Path
 
 from ._json import Field, read_json
 
-from .sql_modes import SQL_MODES
+from .sql_modes import SQL_MODES, resolve_mode_token_ids
 
 _U32_MAX = 0xFFFF_FFFF
 EXO_13_CHANNELS = frozenset("fork bash rewind msg_subagent msg_parent respond read rg edit commit escalate fold python".split())
@@ -250,6 +250,8 @@ class CaptureMetadata:
         verify_calibration_worlds(data)
         root = Field(data)
         rows = root.get("obligations", None)
+        if capture_path is not None:
+            open_capture_router_modes(root, capture_path)
         context = {} if capture_path is None else dict(opened_sidecar=capture_sidecar_path(capture_path, data),
                                                        base_dir=capture_path.parent)
         return cls(root.get("model_family", None).optional_text(), root.get("checkpoint_revision", None).optional_text(),
@@ -501,15 +503,65 @@ def localized_abstain_openers(meta):
     return excluded
 
 
-def router_token_modes(root: Field) -> dict[int, str]:
+def is_operational_capture(meta) -> bool:
+    return "operational_tape" in meta or any("tape" in row for row in meta.get("oracle_decisions", ()))
+
+
+def capture_requires_router_binding(meta) -> bool:
+    return (is_operational_capture(meta) or "effective_tokenizer" in meta
+            or "effective_tokenizer_sha256" in meta)
+
+
+def _bound_capture_tokenizer_bytes(root: Field, capture: Path) -> bytes:
+    """Open the exact sibling bound by Rust's TokenizerBinding."""
+    filename = root.get("effective_tokenizer")
+    name = filename.text()
+    if not name or Path(name).name != name or name == capture.name:
+        filename.fail("expected a sibling tokenizer filename")
+    digest = root.get("effective_tokenizer_sha256")
+    expected = digest.text()
+    path = capture.with_name(name)
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise ValueError(f"{filename.path}: cannot read bound tokenizer {path}") from exc
+    if hashlib.sha256(data).hexdigest() != expected:
+        digest.fail("published effective tokenizer checksum mismatch")
+    return data
+
+
+def exact_router_token_modes(tokenizer) -> dict[int, str]:
+    vocab_size = tokenizer.get_vocab_size() if hasattr(tokenizer, "get_vocab_size") else len(tokenizer)
+    resolved = resolve_mode_token_ids(tokenizer, vocab_size, require_all=True)
+    return {token_id: mode for mode, token_id in resolved.items()}
+
+
+def open_capture_router_modes(root: Field, capture: Path) -> dict[int, str] | None:
+    """Derive the six router IDs from the same effective bytes verified at capture read."""
+    meta = root.obj()
+    if "router_mode_first_tokens" not in meta and not capture_requires_router_binding(meta):
+        return None
+    from tokenizers import Tokenizer
+
+    data = _bound_capture_tokenizer_bytes(root, capture)
+    try:
+        tokenizer = Tokenizer.from_buffer(data)
+    except Exception as exc:
+        raise ValueError(f"{root.path}.effective_tokenizer: invalid tokenizer JSON") from exc
+    return router_token_modes(root, exact_router_token_modes(tokenizer))
+
+
+def router_token_modes(root: Field, expected: dict[int, str]) -> dict[int, str]:
     table = root.get("router_mode_first_tokens")
     modes = {}
     for key, value in table.obj().items():
         if not key.isascii() or not key.isdecimal() or str(int(key)) != key or int(key) > 2**32 - 1:
             table.fail("expected decimal uint32 vocabulary token keys")
         modes[int(key)] = table.get(key).one_of(SQL_MODES)
-    if set(modes.values()) != set(SQL_MODES):
-        table.fail("router vocabulary must cover every mode")
+    if len(modes) != len(SQL_MODES) or set(modes.values()) != set(SQL_MODES):
+        table.fail("expected exactly one router token ID per typed SQL mode")
+    if modes != expected:
+        table.fail("router token IDs differ from the effective tokenizer's exact mode labels")
     return modes
 
 

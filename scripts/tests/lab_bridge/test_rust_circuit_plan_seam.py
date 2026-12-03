@@ -217,21 +217,31 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
     def test_replay_preserves_consumer_banks_and_forward_boundaries(self):
         from scripts import portia_mech_interp_workbench as wb
 
-        user = {"requested_bank": "Base", "resolved_bank": "Base", "token_ids": [1, 2], "pen": "HarnessPen"}
+        user = {"requested_bank": "Prefill:User", "resolved_bank": "Base", "token_ids": [1, 2],
+                "pen": "HarnessPen", "text": "<|im_start|>user\nabc<|im_end|>\n",
+                "kind": {"UserPromptSegment": {"turn_index": 0, "segment": "User"}}}
+        socket = dict(user, requested_bank="Base", token_ids=[11], text="recorded socket",
+                      kind={"EnvironmentSocket": {"turn_index": 0}})
         spans = [
-            ("TurnOpenPrefill", "HarnessPen", "OrientTrunk", [3, 4], "[MODE:"),
-            ("PostModePrefill", "HarnessPen", "ModePlan:Probe", [5], "Plan:"),
-            ("PayloadBody", "PayloadPen", "ModePayload:Probe", [6], "SHOW TABLES;</"),
-            ("PayloadBody", "PayloadPen", "Base", [7], "sql>"),
-            ("TurnComplete", "HarnessPen", "Base", [8], "end"),
+            ("TurnOpenPrefill", "HarnessPen", "OrientTrunk", [3, 4], "<|im_start|>assistant\n<think>\n[MODE:"),
+            ("ModeLabel", "RouterPen", "OrientTrunk", [74636], " Probe"),
+            ("ModeLabel", "RouterPen", "OrientTrunk", [60], "]"),
+            ("PostModePrefill", "HarnessPen", "ModePlan:Probe", [5], "\nPlan:"),
+            ("PlanBody", "PayloadPen", "ModePlan:Probe", [5], " Check.\n"),
+            ("PostPlanPrefill", "HarnessPen", "ModePayload:Probe", [6], "</think>\n<sql>\n"),
+            ("PayloadBody", "PayloadPen", "ModePayload:Probe", [6], "SHOW TABLES;"),
+            ("PayloadBody", "PayloadPen", "Base", [7], "\n</sql>"),
+            ("TurnComplete", "HarnessPen", "Base", [8], "<|im_end|>\n"),
         ]
         assistant = [dict(phase=phase, pen=pen, requested_bank=bank, consumer_bank="Base",
+                          producer_bank=None if pen == "HarnessPen" else "Base",
                           step_index=i, token_ids=ids, text=text)
                      for i, (phase, pen, bank, ids, text) in enumerate(spans)]
-        observation = dict(user, token_ids=[9, 10])
+        observation = dict(user, requested_bank="Prefill:ToolObs", token_ids=[9, 10], text="<tool_response>…</tool_response>",
+                           kind={"ToolObservation": {"turn_index": 0}})
         events = [{"event": "task_start", "prompt": "abc", "reset_model_session": True},
-                  {"event": "user_prompt_prefilled", "spans": [user]}]
-        events += [{"event": "turn", "turn_index": i, "spans": assistant,
+                  {"event": "user_prompt_prefilled", "spans": [socket, user]}]
+        events += [{"event": "turn", "turn_index": i, "session_event": {"mode": "Probe"}, "spans": assistant,
                     "observation_span": observation} for i in range(4)]
         with tempfile.TemporaryDirectory() as tmp:
             trace = Path(tmp) / "trace.jsonl"
@@ -239,9 +249,8 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
                 trace.write_text("\n".join(json.dumps(e) for e in events))
                 return wb.reconstruct_turn_prefixes_from_trace_jsonl(trace)[3]
             history = read()["replay_spans"]
-            expected_turn = [("OrientTrunk", [3, 4]), ("ModePlan:Probe", [5]), ("ModePayload:Probe", [6]),
-                             ("Base", [7]), ("Base", [8]), ("Base", [9, 10])]
-            expected = [("Base", [1, 2])] + expected_turn * 3 + expected_turn[:1]
+            expected_turn = [(bank, ids) for _, _, bank, ids, _ in spans] + [("Prefill:ToolObs", [9, 10])]
+            expected = [("Base", [11]), ("Prefill:User", [1, 2])] + expected_turn * 3 + expected_turn[:1]
             self.assertEqual([(f.requested_bank, f.token_ids) for f in history], expected)
             self.assertTrue(all(f.resolved_bank == "Base" for f in history))
             del assistant[3]["requested_bank"]
@@ -289,6 +298,85 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
             for _, ids, past, _ in calls:
                 self.assertEqual(past, cursor or None)
                 cursor += len(ids)
+
+    def test_write_replay_uses_the_recorded_decision_and_complete_post_think_prefix(self):
+        from mech_interp.workbench.trace import (
+            _exact_text_prefix, reconstruct_turn_prefixes_from_trace_jsonl, select_recorded_write_turn,
+        )
+
+        def prompt(kind, bank, ids, text):
+            return dict(kind={kind: {}}, requested_bank=bank, resolved_bank="Base",
+                        pen="HarnessPen", token_ids=ids, text=text)
+
+        def turn(index, mode, thought):
+            timeline = [
+                ("TurnOpenPrefill", "HarnessPen", "ThinkingStance", [101], "<|im_start|>assistant\n<think>\n"),
+                ("ThinkingBody", "PayloadPen", "ThinkingStance", [102, 103], thought),
+                ("ThinkingBody", "HarnessPen", "ThinkingStance", [248069], "</think>"),
+                ("PostThinkingPrefill", "HarnessPen", "OrientTrunk", [271, 58, 22098, 25], "\n\n[MODE:"),
+                ("ModeLabel", "RouterPen", "OrientTrunk", [{"Read": 4310, "Write": 9357}[mode]], f" {mode}"),
+                ("ModeLabel", "RouterPen", "OrientTrunk", [60], "]"),
+                ("PostPlanPrefill", "HarnessPen", f"ModePayload:{mode}", [104], "\n<sql>\n"),
+                ("PayloadBody", "PayloadPen", "Base", [105], "SELECT 1;\n</sql>"),
+                ("TurnComplete", "HarnessPen", "Base", [248046, 198], "<|im_end|>\n"),
+            ]
+            spans = [dict(phase=phase, pen=pen, requested_bank=bank, consumer_bank="Base", step_index=i,
+                          token_ids=ids, text=text, producer_bank=None if pen == "HarnessPen" else "Base")
+                     for i, (phase, pen, bank, ids, text) in enumerate(timeline)]
+            spans[2]["thinking_budget_forced"] = True
+            return dict(event="turn", turn_index=index, session_event={"mode": mode}, spans=spans,
+                        observation_span=prompt("ToolObservation", "Prefill:ToolObs", [106], " tool "))
+
+        original = [
+            {"event": "task_start", "reset_model_session": True},
+            {"event": "user_prompt_prefilled", "spans": [
+                prompt("EnvironmentSocket", "Base", [88], " socket "),
+                prompt("UserPromptSegment", "Prefill:User", [89], " user "),
+            ]},
+            turn(0, "Read", "Example [MODE: Write] is not my action. "),
+            turn(1, "Write", "Now apply the correction. "),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = Path(tmp) / "trace.jsonl"
+            def reconstruct(events):
+                trace.write_text("\n".join(json.dumps(e) for e in events))
+                return reconstruct_turn_prefixes_from_trace_jsonl(trace)
+
+            turns = reconstruct(original)
+            selected, reason = select_recorded_write_turn(turns)
+            self.assertIsNone(reason)
+            self.assertIs(selected, turns[1])
+            self.assertEqual(selected["mode"], "Write")
+            history = selected["replay_spans"]
+            self.assertEqual(history[0], ("Base", "Base", [88]))
+            self.assertEqual(history[-4:], [
+                ("ThinkingStance", "Base", [101]),
+                ("ThinkingStance", "Base", [102, 103]),
+                ("ThinkingStance", "Base", [248069]),
+                ("OrientTrunk", "Base", [271, 58, 22098, 25]),
+            ])
+            self.assertNotIn(9357, [tid for span in history for tid in span.token_ids])
+            self.assertIn("Example [MODE: Write] is not my action.", selected["mode_fork_prefix"])
+            self.assertTrue(selected["mode_fork_prefix"].endswith("Now apply the correction. </think>\n\n[MODE:"))
+            ids = [tid for span in history for tid in span.token_ids]
+            self.assertEqual(_exact_text_prefix(SimpleNamespace(encode=lambda *_a, **_k: ids), selected),
+                             selected["mode_fork_prefix"])
+            self.assertIsNone(_exact_text_prefix(SimpleNamespace(encode=lambda *_a, **_k: []), selected))
+            self.assertEqual(select_recorded_write_turn(reconstruct(original[:-1])),
+                             (None, "Trace contains no recorded Write decision"))
+
+            for mutate, expected in [
+                (lambda event: [s.update(phase="PayloadBody") for s in event["spans"][4:6]], "Missing recorded ModeLabel"),
+                (lambda event: event["spans"][3].update(token_ids=[]), "Missing or invalid recorded token IDs"),
+                (lambda event: event["session_event"].update(mode="Read"), "disagrees with ModeLabel"),
+                (lambda event: event.pop("session_event"), "Missing or invalid recorded SQL mode"),
+            ]:
+                with self.subTest(expected=expected):
+                    broken = json.loads(json.dumps(original))
+                    mutate(broken[-1])
+                    selected, reason = select_recorded_write_turn(reconstruct(broken))
+                    self.assertIn(expected, reason)
+                    self.assertIsNone(selected["replay_spans"])
 
     def test_replay_restores_weights_between_arms(self):
         from scripts.mech_interp.model_hooks import CartridgeBankMounter

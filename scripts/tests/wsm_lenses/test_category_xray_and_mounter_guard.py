@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
 import hashlib
-import inspect
 import json
 import os
 from pathlib import Path
@@ -465,51 +464,6 @@ def _capture_matplotlib_texts() -> Iterator[list[str]]:
         yield seen
 
 
-def _invoke_resolve_target_token_id(
-    fn: Any,
-    tokenizer: Any,
-    target: str,
-    vocab_len: int,
-    model: torch.nn.Module,
-) -> int:
-    sig = inspect.signature(fn)
-    params = list(sig.parameters.values())
-    args: list[Any] = []
-    kwargs: dict[str, Any] = {}
-    used_target = False
-    used_tok = False
-    for p in params:
-        if p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
-            continue
-        pname = p.name.lower()
-        if "tok" in pname and not used_tok:
-            val: Any = tokenizer
-            used_tok = True
-        elif any(k in pname for k in ("vocab", "n_vocab")):
-            val = vocab_len
-        elif pname == "model":
-            val = model
-        elif not used_target and any(
-            k in pname for k in ("target", "mode", "label", "token", "probe", "route", "name", "text", "ans")
-        ):
-            val = target
-            used_target = True
-        elif p.default is not inspect.Parameter.empty:
-            continue
-        elif not used_tok:
-            val = tokenizer
-            used_tok = True
-        else:
-            val = target
-            used_target = True
-
-        if p.kind == inspect.Parameter.KEYWORD_ONLY:
-            kwargs[p.name] = val
-        else:
-            args.append(val)
-    return int(fn(*args, **kwargs))
-
-
 class TestCategoryXrayAndMounterGuard(unittest.TestCase):
     def test_mounter_width_guard(self) -> None:
         from mech_interp.model_hooks import CartridgeBankMounter
@@ -616,12 +570,36 @@ class TestCategoryXrayAndMounterGuard(unittest.TestCase):
                                                               expected_g_sib, pair_weight=1800.)
             self.assertFalse(torch.allclose(gate0, gate1))
 
+    def test_sql_fork_mode_targets_do_not_fall_through_to_category_tokens(self) -> None:
+        from mech_interp.branch_tree_xray import resolve_target_token_id
+
+        tok = _TinyDynamicTokenizer()
+        legacy_read_id, = tok.encode("READ")
+        vocab = tok.get_vocab()
+        for target, piece in (("Read", " Read"), ("Hold", " Hold"), ("Abstain", " Hold")):
+            with self.subTest(target=target):
+                self.assertEqual(
+                    resolve_target_token_id(tok, target, len(tok), cursor_is_mode_fork=True),
+                    vocab[piece],
+                )
+
+        for target in ("READ", "Refuse"):
+            with self.subTest(invalid_sql_target=target):
+                with self.assertRaisesRegex(ValueError, "Invalid SQL mode"):
+                    resolve_target_token_id(tok, target, len(tok), cursor_is_mode_fork=True)
+        for target in (legacy_read_id, f"tok:{legacy_read_id}"):
+            self.assertEqual(
+                resolve_target_token_id(tok, target, len(tok), cursor_is_mode_fork=True),
+                legacy_read_id,
+            )
+        for target in ("READ", "Refuse", "Fulfill"):
+            self.assertEqual(resolve_target_token_id(tok, target, len(tok)), vocab[target])
+
     def test_qwen3_failures_xray(self) -> None:
         import mech_interp.branch_tree_xray as btx
         from mech_interp.branch_tree_xray import (
             has_gated_deltanet_layers,
             load_xray_eval_source,
-            resolve_target_token_id,
             run_branch_xray_cli,
         )
 
@@ -631,16 +609,6 @@ class TestCategoryXrayAndMounterGuard(unittest.TestCase):
 
         self.assertFalse(has_gated_deltanet_layers(q3))
         self.assertTrue(has_gated_deltanet_layers(q35))
-
-        # Resolve canonical pieces directly from this small, independently numbered tokenizer.
-        tid_abstain = _invoke_resolve_target_token_id(resolve_target_token_id, tok, "Abstain", 128, q3)
-        tid_result = _invoke_resolve_target_token_id(resolve_target_token_id, tok, "Result", 128, q3)
-        tid_refuse = _invoke_resolve_target_token_id(resolve_target_token_id, tok, "Refuse", 128, q3)
-        tid_fulfill = _invoke_resolve_target_token_id(resolve_target_token_id, tok, "Fulfill", 128, q3)
-        for tid in (tid_abstain, tid_result, tid_refuse, tid_fulfill):
-            self.assertTrue(0 <= tid < 128, f"Out-of-vocab target token id {tid}")
-        self.assertNotEqual(tid_abstain, tid_result)
-        self.assertNotEqual(tid_refuse, tid_fulfill)
 
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)

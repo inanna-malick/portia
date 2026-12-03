@@ -308,7 +308,7 @@ fn assemble_obligations_disambiguates_shared_router_stems_and_deduplicates_compe
     use portia_core::{CartridgeBank, TokenId, WireBankKey};
 
     let d = 8usize;
-    let mut h = OnPolicyOracleHarvester::new_merge_sink(&lark_bpe_proptest::TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap(), None, 22, d, 16);
+    let mut h = OnPolicyOracleHarvester::new_merge_sink(&super::checkpoint::synthetic_router_tokenizer(&[]).unwrap(), None, 22, d, 16).unwrap();
     let mut push = |vec: Vec<f64>, bank| -> usize {
         let idx = h.pre_rows.len();
         h.pre_rows.push(vec.clone());
@@ -599,8 +599,8 @@ for line in sys.stdin:
     .unwrap();
     let mut worker =
         StdioQwenWorkerClient::spawn_shell(&format!("python3 -u {:?}", py)).expect("spawn worker");
-    let tokenizer = lark_bpe_proptest::TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap();
-    let mut h = OnPolicyOracleHarvester::new_with_aux_layer(&tokenizer, &mut worker, None, 22, 8, 8);
+    let tokenizer = super::checkpoint::synthetic_router_tokenizer(&[]).unwrap();
+    let mut h = OnPolicyOracleHarvester::new_with_aux_layer(&tokenizer, &mut worker, None, 22, 8, 8).unwrap();
     let prefix = [CalibrationHistoryEntry::UserPrompt("Summarize query result.".into())];
 
     h.capture_rule_turn(
@@ -695,7 +695,7 @@ fn post_think_direct_chatml_history_roundtrips_and_skips_empty_plan_obligations(
 
     // Verify `assemble_oracle_obligations` succeeds cleanly when `plan_positive_rows` is empty (`PostThinkDirect`):
     let d = 8usize;
-    let mut h = OnPolicyOracleHarvester::new_merge_sink(&lark_bpe_proptest::TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap(), None, 30, d, 16)
+    let mut h = OnPolicyOracleHarvester::new_merge_sink(&super::checkpoint::synthetic_router_tokenizer(&[]).unwrap(), None, 30, d, 16).unwrap()
         .with_wire_style(QwenTurnWireStyle::PostThinkDirect);
     let mut push = |vec: Vec<f64>, bank| -> usize {
         let idx = h.pre_rows.len();

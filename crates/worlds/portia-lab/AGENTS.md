@@ -37,7 +37,7 @@ Live SQL keeps each usable parent prefix in an immutable named slot on the share
 
 ## Calibration capture and DAgger rollout import
 
-The router records the exact TitleCase mode literal, its acknowledged tokens, and the pre-label prefix digest. `Hold` is the wire spelling of typed `Mode::Abstain`. Scenario fields and bank keys such as `ModePayload:Abstain` keep the typed name, independent of the model wire.
+The router records the exact TitleCase mode literal, its acknowledged tokens, and the pre-label prefix digest. Capture requires six distinct, complete space-prefixed mode tokens and a separate closing bracket. A bare word, partial label or label-plus-bracket token is not a raw router choice. `Hold` is the wire spelling of typed `Mode::Abstain`. Scenario fields and bank keys such as `ModePayload:Abstain` keep the typed name, independent of the model wire.
 
 A fresh calibration bank uses 24 independent `WorldPartition::CalibrationTrain` worlds by default. `--build-calibration-bank --calibration-worlds N` selects an even count from 4 through 26. The same count applies to fresh reference captures. Each fold carries `INSERT`, `UPDATE`, and `DELETE` reference actions and matched permission and foreign-key interventions. All projection trees from a seed stay in its fold. The CLI regression `calibration_worlds_counts_independent_roots_only_for_generated_banks_and_captures` checks the count and loaded-bank boundaries.
 

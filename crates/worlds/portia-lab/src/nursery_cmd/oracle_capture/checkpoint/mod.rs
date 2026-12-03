@@ -8,6 +8,8 @@ pub(super) use source::checkpoint_files;
 mod tokenizer;
 pub use tokenizer::open_capture_tokenizer;
 pub(in crate::nursery_cmd) use tokenizer::{encode_span, mode_first_tokens};
+#[cfg(test)]
+pub(in crate::nursery_cmd) use tokenizer::synthetic_router_tokenizer;
 pub(super) use portia_arch::bpe_encoder::TokenizerBinding;
 pub(super) use tokenizer::CaptureTokenizer;
 use super::{

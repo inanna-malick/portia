@@ -514,16 +514,13 @@ fn measured_rollout_merges_prospective_spin_and_rejection_into_separate_router_g
     let scratch = tempfile::tempdir()?;
     let mut worker = recurrent_worker(scratch.path())?;
     let policy = worker.bank_resolution_policy();
-    let tokenizer = TokenizerHarness::synthetic_byte_bpe(
-        &[
-            b" Ins".to_vec(),
-            b"(schema".to_vec(),
-            b"(schema undisclosed)".to_vec(),
-        ],
-        b"<eos>",
-    )?;
+    let tokenizer = crate::nursery_cmd::oracle_capture::checkpoint::synthetic_router_tokenizer(&[
+        b" Ins".to_vec(),
+        b"(schema".to_vec(),
+        b"(schema undisclosed)".to_vec(),
+    ])?;
     let mut h =
-        OnPolicyOracleHarvester::new_with_aux_layer(&tokenizer, &mut worker, None, 2, 2, 10);
+        OnPolicyOracleHarvester::new_with_aux_layer(&tokenizer, &mut worker, None, 2, 2, 10)?;
     h.active_trajectory_id = unit.fold.world_id;
     let mut driver = unit.tree.world.open_session_driver(false, false, &[])?;
     portia_nursery::procedural_sql::apply_turn_world_events(&mut driver, node)?;

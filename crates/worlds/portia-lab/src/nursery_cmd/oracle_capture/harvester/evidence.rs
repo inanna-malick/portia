@@ -892,7 +892,7 @@ mod router_ranking_tests {
             let tokenizer = TokenizerHarness::from_hf_tokenizer_json(&scratch.path().join("tokenizer.json"))?;
             let mut worker = StdioQwenWorkerClient::spawn_shell(&cmd)?;
             worker.handshake_runtime_metadata("Qwen/Qwen3.5-0.8B-Base")?;
-            let mut sink = OnPolicyOracleHarvester::new_with_aux_layer(&tokenizer, &mut worker, None, 22, 80, 16);
+            let mut sink = OnPolicyOracleHarvester::new_with_aux_layer(&tokenizer, &mut worker, None, 22, 80, 16)?;
             for (tree, ids) in selected {
                 sink.reset_world_prefix_cache()?;
                 for id in ids {
@@ -1119,10 +1119,10 @@ mod router_ranking_tests {
     #[test]
     fn nonmode_winner_is_a_measured_disagreement_and_an_empty_ranking_is_unobserved() {
         use ObservedRouterChoice as Choice;
-        let harness = TokenizerHarness::synthetic_byte_bpe(&[b" Read".to_vec(), b" Result".to_vec(), b"PR".to_vec()], b"<eos>").unwrap();
-        let table = super::super::super::checkpoint::mode_first_tokens(&harness);
+        let harness = crate::nursery_cmd::oracle_capture::checkpoint::synthetic_router_tokenizer(&[b"Read".to_vec()]).unwrap();
+        let table = super::super::super::checkpoint::mode_first_tokens(&harness).unwrap();
         let read = harness.tokenize_str(" Read")[0];
-        let other = harness.tokenize_str("!")[0];
+        let other = harness.tokenize_str("Read")[0];
         let choice = Choice::from_ranking(&[other, read], &table);
         assert_eq!(choice, Choice::OtherToken(portia_core::TokenId::new(other)));
         assert_eq!(choice.agrees(Mode::Read), Some(false));

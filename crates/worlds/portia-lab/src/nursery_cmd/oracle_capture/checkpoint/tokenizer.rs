@@ -1,10 +1,11 @@
 //! The worker supplies the serialized backend it actually used. Its SHA-256 identifies both
 //! the recovery source and the immutable vocabulary used to replay a published capture.
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use lark_bpe_proptest::TokenizerHarness;
 use portia_arch::bpe_encoder::TokenizerBinding;
+use portia_core::Mode;
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
 pub(in crate::nursery_cmd::oracle_capture) struct CaptureTokenizer {
     pub(in crate::nursery_cmd::oracle_capture) bytes: Vec<u8>,
@@ -12,35 +13,48 @@ pub(in crate::nursery_cmd::oracle_capture) struct CaptureTokenizer {
     pub(in crate::nursery_cmd::oracle_capture) harness: TokenizerHarness,
 }
 
-/// Decode a mode only when the ranked token's actual bytes identify exactly one legal
-/// spelling at the mode cursor. A shared prefix (including a space by itself) gives no choice.
+/// Bind only the six complete, space-prefixed labels. A partial or no-space
+/// token is not evidence that the model chose a mode at the routing cursor.
 pub(in crate::nursery_cmd) fn mode_first_tokens(
     harness: &TokenizerHarness,
-) -> std::collections::BTreeMap<u32, portia_core::Mode> {
-    use portia_core::Mode;
+) -> Result<BTreeMap<u32, Mode>> {
     let trie = harness.tok_env().tok_trie();
-    let max_suffix_bytes = Mode::ALL
-        .iter()
-        .map(|mode| mode.as_str().len())
-        .max()
-        .expect("mode labels are nonempty")
-        + b"]\n".len();
-    (0..trie.info().vocab_size)
-        .filter_map(|id| {
-            let raw = trie.token(id);
-            let spelling = raw.strip_prefix(b" ").unwrap_or(raw);
-            if spelling.is_empty() || spelling.len() > max_suffix_bytes {
-                return None;
-            }
-            let mut matches = Mode::ALL.into_iter().filter(|mode| {
-                let label = mode.as_str().as_bytes();
-                label.starts_with(spelling)
-                    || matches!(spelling.strip_prefix(label), Some(b"]" | b"]\n"))
-            });
-            let mode = matches.next()?;
-            matches.next().is_none().then_some((id, mode))
-        })
-        .collect()
+    let [bracket] = harness.tokenize_str("]")[..] else {
+        bail!("unsupported oracle capture tokenizer: closing bracket must be exactly one BPE");
+    };
+    ensure!(
+        !trie.is_special_token(bracket) && trie.token(bracket) == b"]",
+        "unsupported oracle capture tokenizer: closing bracket must round-trip as an ordinary token"
+    );
+    let mut modes = BTreeMap::new();
+    for mode in Mode::ALL {
+        let label = format!(" {}", mode.as_str());
+        let [id] = harness.tokenize_str(&label)[..] else {
+            bail!("unsupported oracle capture tokenizer: mode label {label:?} must be exactly one BPE");
+        };
+        ensure!(
+            !trie.is_special_token(id) && trie.token(id) == label.as_bytes(),
+            "unsupported oracle capture tokenizer: mode label {label:?} must round-trip as an ordinary token"
+        );
+        ensure!(
+            harness.tokenize_str(&format!("{label}]")) == [id, bracket],
+            "unsupported oracle capture tokenizer: mode label {label:?} must be separate from the closing bracket"
+        );
+        ensure!(
+            id != bracket && modes.insert(id, mode).is_none(),
+            "unsupported oracle capture tokenizer: mode label {label:?} reuses a router token ID"
+        );
+    }
+    Ok(modes)
+}
+
+#[cfg(test)]
+pub(in crate::nursery_cmd) fn synthetic_router_tokenizer(
+    extra_tokens: &[Vec<u8>],
+) -> Result<TokenizerHarness> {
+    let mut tokens = extra_tokens.to_vec();
+    tokens.extend(Mode::ALL.map(|mode| format!(" {}", mode.as_str()).into_bytes()));
+    Ok(TokenizerHarness::synthetic_byte_bpe(&tokens, b"<eos>")?)
 }
 
 /// Mirror the worker's incremental UTF-8 decoder at each physical token boundary.
@@ -149,47 +163,55 @@ mod tests {
     }
 
     #[test]
-    fn ranks_only_unambiguous_canonical_mode_prefixes_and_framed_suffixes() -> Result<()> {
-        use portia_core::Mode;
-        let tokens: &[(&[u8], Option<Mode>)] = &[
-            (b" Ask", Some(Mode::Ask)),
-            (b" Pr", Some(Mode::Probe)),
-            (b" Hold]", Some(Mode::Abstain)),
-            (b" Result]\n", Some(Mode::Result)),
-            (b" Re", None),
-            (b" ABSTAIN", None),
-            (b" Abstain", None),
-            (b" Result]\n\n", None),
-            (b" Result!", None),
-        ];
-        let tokenizer = TokenizerHarness::synthetic_byte_bpe(
-            &tokens.iter().map(|(text, _)| text.to_vec()).collect::<Vec<_>>(),
-            b"<eos>",
+    fn ranks_only_exact_space_prefixed_router_tokens() -> Result<()> {
+        let decoys: &[&[u8]] = &[b"Read", b" Pr", b" Re", b" Hold]\n", b" ABSTAIN", b" Abstain"];
+        let tokenizer = synthetic_router_tokenizer(
+            &decoys.iter().map(|text| text.to_vec()).collect::<Vec<_>>(),
         )?;
-        let trie = tokenizer.tok_env().tok_trie();
-        let modes = mode_first_tokens(&tokenizer);
-        for &(text, expected) in tokens {
-            let id = (0..trie.info().vocab_size)
-                .find(|&id| trie.token(id) == text)
-                .context("synthetic tokenizer is missing a test token")?;
-            assert_eq!(modes.get(&id).copied(), expected, "{text:?}");
+        let modes = mode_first_tokens(&tokenizer)?;
+        assert_eq!(modes.len(), Mode::ALL.len());
+        for mode in Mode::ALL {
+            let id = tokenizer.tokenize_str(&format!(" {}", mode.as_str()))[0];
+            assert_eq!(modes.get(&id), Some(&mode));
+        }
+        for (index, text) in decoys.iter().enumerate() {
+            // Byte tokenizer IDs start with 256 bytes and EOS, then the supplied merges.
+            let id = 257 + index as u32;
+            assert_eq!(tokenizer.tok_env().tok_trie().token(id), *text);
+            assert!(!modes.contains_key(&id), "{text:?}");
         }
         assert!(!modes.contains_key(&u32::from(b' ')));
         Ok(())
     }
 
     #[test]
+    fn rejects_incomplete_and_bracket_merged_router_vocabularies() -> Result<()> {
+        let split = TokenizerHarness::synthetic_byte_bpe(
+            &Mode::ALL.into_iter().filter(|&mode| mode != Mode::Abstain)
+                .map(|mode| format!(" {}", mode.as_str()).into_bytes()).collect::<Vec<_>>(),
+            b"<eos>",
+        )?;
+        let error = mode_first_tokens(&split).unwrap_err().to_string();
+        assert!(error.contains("mode label \" Hold\" must be exactly one BPE"), "{error}");
+
+        let merged = synthetic_router_tokenizer(&[b" Hold]".to_vec()])?;
+        let error = mode_first_tokens(&merged).unwrap_err().to_string();
+        assert!(error.contains("mode label \" Hold\" must be separate from the closing bracket"), "{error}");
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires cached Qwen3 and Qwen3.5 checkpoint tokenizers"]
     fn both_checkpoint_families_bind_physical_header_and_result_readouts() -> Result<()> {
-        use portia_core::Mode;
         let mut result_ids = Vec::new();
         for (model, starters) in [
             ("Qwen/Qwen3-0.6B-Base", [77278, 4457, 20437, 9645, 5714, 22749]),
             ("Qwen/Qwen3.5-0.8B-Base", [74636, 4310, 19814, 9357, 5536, 22041]),
         ] {
-            let path = portia_compiler::find_latest_hf_snapshot(model).context("missing requested snapshot")?;
+            let path = portia_arch::bpe_encoder::resolve_tokenizer_json_for_model(model)
+                .with_context(|| format!("missing cached tokenizer for {model}"))?;
             let tokenizer = TokenizerHarness::from_hf_tokenizer_json(&path)?;
-            let modes = mode_first_tokens(&tokenizer);
+            let modes = mode_first_tokens(&tokenizer)?;
             for (mode, starter_id) in Mode::ALL.into_iter().zip(starters) {
                 let label = format!(" {}", mode.as_str());
                 let header = encode_span(&tokenizer, &format!("{label}]"))?;

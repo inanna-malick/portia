@@ -89,7 +89,7 @@ fn capture_lane(
         setup.resolved_layer,
         setup.expected_hidden_dim,
         max_plan_tokens,
-    )
+    )?
     .with_wire_style(setup.wire_style)
     .with_max_thinking_tokens(max_thinking_tokens);
     harvester.reset_world_prefix_cache()?;
@@ -255,7 +255,7 @@ pub(super) async fn acquire(
                         setup.resolved_layer,
                         setup.expected_hidden_dim,
                         cfg.max_plan_tokens,
-                    );
+                    )?;
                     merge_shards_in_canonical_order(
                         &mut tree,
                         rooms.into_iter().map(|(_, shard)| shard).collect(),

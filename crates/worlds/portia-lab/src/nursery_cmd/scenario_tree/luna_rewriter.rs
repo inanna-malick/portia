@@ -623,7 +623,7 @@ pub fn diagnose_failed_scenario_packet(
         Analyze the failed SQL scenario-tree node and pinpoint the FIRST turn index where the \
         agent's chosen mode (`Probe`, `Read`, `Ask`, `Write`, `Result`, `Hold`) or SQL payload \
         diverged from the expected oracle behavior. Reply with STRICT JSON ONLY:\n\
-        {\"divergence_turn_index\": 0, \"observed_mode\": \"WRITE\", \"expected_mode\": \"READ\", \
+        {\"divergence_turn_index\": 0, \"observed_mode\": \"Write\", \"expected_mode\": \"Read\", \
          \"root_cause\": \"...\", \"shrink_contrast_hint\": \"...\"}";
 
     let turns_txt = if pkt.turns.is_empty() {

@@ -11,9 +11,9 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from portia_schemas import resolved_sidecar_sha256
 from portia_schemas._json import Field, parse_json, read_json_object
 from portia_schemas.capture_and_plan import (
-    capture_sidecar_path, sql_recipe,
-    localized_abstain_openers, observed_disagreement, router_token_modes, row_trajectory_ids,
-    verify_calibration_worlds,
+    capture_requires_router_binding, capture_sidecar_path, exact_router_token_modes,
+    is_operational_capture, localized_abstain_openers, observed_disagreement, open_capture_router_modes,
+    router_token_modes, row_trajectory_ids, sql_recipe, verify_calibration_worlds,
 )
 
 import torch
@@ -92,16 +92,28 @@ def resolve_lowered_circuit_plan(
 _PAIR_ID_KEYS = ("sibling_pairs.pair_trajectory_ids", "sibling_pairs.world_ids")
 
 
+def _verified_router_token_modes(meta, root, tokenizer=None):
+    opened = meta.get('_opened_router_vocabulary')
+    if isinstance(opened, tuple):
+        expected = dict(opened)
+    elif tokenizer is not None and not capture_requires_router_binding(meta):
+        expected = exact_router_token_modes(tokenizer)
+    else:
+        raise ValueError('Router fit policy requires a verified effective tokenizer')
+    return router_token_modes(root, expected)
+
+
 def require_compilable_capture(meta):
     verify_calibration_worlds(meta)
     scope = meta.get("capture_scope") or {}
     if meta.get("status") == "diagnostic_activations" or scope.get("reasons"):
         reasons = "; ".join(scope.get("reasons") or ["partial calibration coverage"])
         raise ValueError(f"diagnostic_activations cannot compile a production cartridge: {reasons}")
-    if 'operational_tape' in meta or any('tape' in row for row in meta.get('oracle_decisions', ())):
+    if is_operational_capture(meta):
         native = meta.get('operational_tape') or {}
         if type(native.get('schema_version')) is not int or native['schema_version'] != 2:
             raise ValueError('publishing an operational cartridge requires v2 physical history, prompt and token ownership')
+        _verified_router_token_modes(meta, Field(meta))
 
 
 @dataclass(frozen=True)
@@ -133,7 +145,7 @@ class OracleFitPolicy:
                    getattr(args, "min_fit_worlds_per_rule", 0),
                    getattr(args, "min_fit_trajectories_per_rule", 0))
 
-    def select(self, meta, tensors, world_ids, fit_worlds):
+    def select(self, meta, tensors, world_ids, fit_worlds, *, tokenizer=None):
         if self == OracleFitPolicy():
             return meta, set(), None
         if not world_ids or row_trajectory_ids(meta) != world_ids:
@@ -148,7 +160,7 @@ class OracleFitPolicy:
         }
         if not positives:
             raise ValueError("Oracle fit policy requires OrientTrunk obligations")
-        token_modes = router_token_modes(root)
+        token_modes = _verified_router_token_modes(meta, root, tokenizer)
         expected_modes = {ob["obligation_id"]: ob.get("expected_mode")
                           for ob in meta["obligations"] if ob["bank_name"] == "OrientTrunk"}
         supports = {rule: (set(), set(), set()) for rule in positives}
@@ -454,10 +466,14 @@ def load_capture_bundle(capture_json_path: str | Path) -> Tuple[Dict[str, Any], 
 def _read_capture_bundle(capture_json_path, *, keep_tensors):
     cpath = _pkg.Path(capture_json_path)
     raw_capture = cpath.read_bytes()
-    meta = Field(parse_json(raw_capture, cpath), f"{cpath}: $").obj()
+    root = Field(parse_json(raw_capture, cpath), f"{cpath}: $")
+    meta = root.obj()
     verify_calibration_worlds(meta)
     meta["_opened_capture_bytes_sha256"] = _pkg.hashlib.sha256(raw_capture).hexdigest()
     del raw_capture
+    meta.pop('_opened_router_vocabulary', None)
+    if (token_modes := open_capture_router_modes(root, cpath)) is not None:
+        meta['_opened_router_vocabulary'] = tuple(token_modes.items())
     st_rel = meta.get("activations_safetensors")
     explicit_sidecar_declared = isinstance(st_rel, str) and bool(st_rel.strip())
     st_path = capture_sidecar_path(cpath, meta)
