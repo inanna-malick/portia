@@ -19,10 +19,11 @@ use std::{
     path::Path,
 };
 
-// The salts determine the folds. Keep the actual linked/unlinked and permission
-// interventions, but don't populate tables beyond the minimal physical witness.
-const ACCESS: [(u64, u16); 3] = [(711, 8), (712, 8), (713, 8)];
-const FOREIGN_KEY: [(u64, u16); 3] = [(714, 8), (721, 8), (715, 8)];
+// Seed salts determine the folds, but do not by themselves ensure different
+// materialized data. Use previously verified distinct populations per cohort;
+// the paired FK interventions still have equal populations within a world.
+const ACCESS: [(u64, u16); 3] = [(711, 24), (712, 32), (713, 40)];
+const FOREIGN_KEY: [(u64, u16); 3] = [(714, 24), (721, 32), (715, 40)];
 
 pub(in crate::nursery_cmd::tests::oracle_capture_tests) fn write(
     path: &Path,
