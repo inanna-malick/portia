@@ -86,7 +86,9 @@ impl Fixture {
             )]),
             ..Default::default()
         };
-        evidence.physical_histories.acquisition = Some(AcquisitionMount::stock("a".repeat(64))?);
+        let acquisition = AcquisitionMount::stock("a".repeat(64))?;
+        evidence.installed_substrate_sha256 = Some(acquisition.substrate_sha256().to_owned());
+        evidence.physical_histories.acquisition = Some(acquisition);
         let activations = [vec![20., 0., 0., 0.], vec![-64., 0., 0., 0.]];
         let residuals = [vec![0., 1., 0., 0.], vec![0., 1., 0., 0.]];
         let signed = [evidence.semantic_binding()?.unwrap()];
