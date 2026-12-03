@@ -20,7 +20,7 @@ shift
 
 # Keep a caller-specified executor timeout. Arguments after --test-arg belong
 # to the test binary and must reach it unchanged, including any --timeout.
-timeout=(--timeout 1800)
+timeout=(--timeout 5400)
 for argument in "$@"; do
     case $argument in
         --test-arg) break ;;
