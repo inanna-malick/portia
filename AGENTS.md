@@ -34,9 +34,13 @@ Portia compiles gradient-free weight edits and runs them alongside stateful toke
 - Keep each Rust source directory to at most eight sibling Rust files. Group related modules by responsibility. Follow the workspace tier DAG. Runtime substrates are solver-free, and the production CLI and world harnesses have distinct dependency boundaries.
 - Run engineering checks inside the project Nix shell. Use deterministic synthetic checkpoints for CPU integration. The operator owns real-model experiments. The [workspace hygiene suite](crates/foundation/portia-core/tests/workspace_tier_dag_and_hygiene_suite.rs) exercises the crate graph and repository layout.
 
+On a configured swarm-01 checkout, `just buck-test` runs the native Rust suites through NativeLink. Pass a package or test label for focused work. `just buck-build` builds the workspace libraries and executables. See the [Buck2 build and cache guide](docs/BUCK2_BUILD_AND_CACHE.md) for checkout setup and qualification.
+
+Cargo uses its available CPUs and honors `CARGO_BUILD_JOBS` when supplied. Keep Clippy and the Python suite as separate checks.
+
 ```sh
-nix-shell --run 'CUDA_VISIBLE_DEVICES="" CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings'
-nix-shell --run 'CUDA_VISIBLE_DEVICES="" CARGO_BUILD_JOBS=2 cargo test --workspace'
+nix-shell --run 'CUDA_VISIBLE_DEVICES="" cargo clippy --workspace --all-targets -- -D warnings'
+nix-shell --run 'CUDA_VISIBLE_DEVICES="" cargo test --workspace'
 nix-shell --run "CUDA_VISIBLE_DEVICES='' python3 -m unittest discover -s scripts -p 'test_*.py'"
 ```
 
@@ -45,7 +49,7 @@ nix-shell --run "CUDA_VISIBLE_DEVICES='' python3 -m unittest discover -s scripts
 Package the Rust executables on x86-64 Linux. The packager checks dynamic dependencies and writes both executables and their checksums to the output directory.
 
 ```sh
-nix-shell --run 'CARGO_BUILD_JOBS=2 cargo build --release -p portia-cli -p portia-lab --bins && scripts/package_portable_linux_bins.sh --src-dir "${CARGO_TARGET_DIR:-target}/release" --out-dir target/portable-linux-x86_64'
+nix-shell --run 'cargo build --release -p portia-cli -p portia-lab --bins && scripts/package_portable_linux_bins.sh --src-dir "${CARGO_TARGET_DIR:-target}/release" --out-dir target/portable-linux-x86_64'
 ```
 
 Add `--with-scripts` to build a fresh package containing `bin/{portia-cli,portia-lab}`, the matching Python modules under `scripts/`, and a checksum inventory covering both. Transfer the complete package to the GPU host. Run `sha256sum -c SHA256SUMS` in the package directory. **Run the Rust CLI or nursery and its Python worker on that same host.** They exchange per-token sample and consume messages through local pipes. Use SSH to launch the job and retrieve its receipts. For staged fitting, install matching sources in the package’s `scripts/` directory beside `bin/`, or set `PORTIA_SCRIPTS_DIR` to their location. A staged compile keeps one Python process and authenticated checkpoint resident through compatible forward and numerical fit requests. Exo Docker flights also require the verified guest-tool bundle. [Binary packager](scripts/package_portable_linux_bins.sh) · [Exo guest prerequisites](crates/worlds/portia-exo-lab/AGENTS.md)

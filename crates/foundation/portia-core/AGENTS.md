@@ -31,8 +31,8 @@ This crate owns the pure protocol and domain types shared by the worker, runtime
 ## Verification
 
 ```sh
-nix-shell --run 'CUDA_VISIBLE_DEVICES= CARGO_BUILD_JOBS=2 cargo test -p portia-core'
-nix-shell --run 'CUDA_VISIBLE_DEVICES= CARGO_BUILD_JOBS=2 cargo clippy -p portia-core --all-targets -- -D warnings'
+nix-shell --run 'CUDA_VISIBLE_DEVICES= cargo test -p portia-core'
+nix-shell --run 'CUDA_VISIBLE_DEVICES= cargo clippy -p portia-core --all-targets -- -D warnings'
 ```
 
 `tests/proptest_coords_and_wire/` exercises protocol schedules and coordinate round trips. `tests/workspace_tier_dag_and_hygiene_suite.rs` checks dependency boundaries and source layout. See [the Exo architecture decisions](../../../docs/EXO_ARCHITECTURE_DECISIONS.md) for the Inkling ISA and continuation contracts.

@@ -15,6 +15,17 @@ Configure materializes the Nix toolchain and NativeLink worker bundle, retains a
 
 ## Build and run tests
 
+In a configured checkout, these recipes start a bounded worker, run Buck under the checkout's output lease and stop the worker. Set `GROWTH_GIB` to override the default 32 GiB disk-growth reservation for either recipe.
+
+```sh
+just buck-test                              # all native Rust suites
+just buck-test //crates/runtime/portia-tui:unit_tests
+just buck-build                             # 22 libraries and five executables
+just buck-build --materializations=all --show-output //crates/runtime/portia-cli:portia-cli-bin
+```
+
+Use the wildcard build below to qualify every exposed target. A test command builds its own prerequisites, so daily test runs can go straight to `just buck-test`.
+
 The worker launcher registers with the loopback scheduler on port 50061, selects the closure-derived worker platform, runs its command, and stops the scoped unit. It prints the transient systemd unit and PID after the worker connects. The worker admits four simultaneous actions within a 24 GiB memory limit and a quota of 16 CPUs on swarm-01. Its reusable private cache has a 3 GiB eviction target. NativeLink leases each active action's inputs through cleanup, so disk admission also covers its live inputs, writable scratch and shared-cache uploads. Use `sudo journalctl -u "$UNIT"` for the worker log. The shared CAS and Action Cache use port 50051 and instance `swarm`. The Buck launcher holds the checkout's output lease and uses the pinned action PATH.
 
 ```sh

@@ -9,7 +9,7 @@ From the repository root, this checkpoint-free example writes four CalibrationFi
 ```sh
 run_dir=$(mktemp -d)
 export run_dir
-nix-shell --run 'CARGO_BUILD_JOBS=2 CUDA_VISIBLE_DEVICES= cargo run -p portia-wsm -- export-fit-bank \
+nix-shell --run 'CUDA_VISIBLE_DEVICES= cargo run -p portia-wsm -- export-fit-bank \
   --world-source quantitative --pairs 4 --seed 7 --out-json "$run_dir/twins.json"'
 jq -r '.rendered_twins[].stratum_key' "$run_dir/twins.json"
 ```
@@ -49,9 +49,9 @@ To trace a missing quantitative duty, follow the observed one-edit PASS/FAIL pai
 The quantitative boundary fixture drives a mock worker through measured PASS/FAIL acquisition and checks the fit rows. For stream and custody changes, select the corresponding integration target. [Boundary fixture](src/wsm_cli/harvest_runner/boundary.rs) · [Stream suite](tests/wsm_stream_resume_and_coverage_suite/) · [Custody suite](tests/wsm_custody_and_reducer_suite/)
 
 ```sh
-nix-shell --run 'CARGO_BUILD_JOBS=2 CUDA_VISIBLE_DEVICES= cargo test -p portia-wsm --lib quantitative_greedy_checkpoint_cover'
-nix-shell --run 'CARGO_BUILD_JOBS=2 CUDA_VISIBLE_DEVICES= cargo test -p portia-wsm --test wsm_stream_resume_and_coverage_suite'
-nix-shell --run 'CARGO_BUILD_JOBS=2 CUDA_VISIBLE_DEVICES= cargo test -p portia-wsm --test wsm_custody_and_reducer_suite'
+nix-shell --run 'CUDA_VISIBLE_DEVICES= cargo test -p portia-wsm --lib quantitative_greedy_checkpoint_cover'
+nix-shell --run 'CUDA_VISIBLE_DEVICES= cargo test -p portia-wsm --test wsm_stream_resume_and_coverage_suite'
+nix-shell --run 'CUDA_VISIBLE_DEVICES= cargo test -p portia-wsm --test wsm_custody_and_reducer_suite'
 ```
 
 The `quantitative_fresh_publishes_one_verified_stock_or_pinned_epoch` library test exercises both frozen arms, incorrect mount rejection, redaction and single-epoch custody.

@@ -70,7 +70,7 @@ Run from the repository root. The Nix shell sets `PORTIA_PYTHON` to the lock-mat
 ```sh
 nix-shell --run "CUDA_VISIBLE_DEVICES='' python3 -m unittest discover -s scripts -p 'test_*.py'"
 nix-shell --run "CUDA_VISIBLE_DEVICES='' python3 -m unittest discover -s scripts/tests/circuit_gpu_fitter -p 'test_*.py'"
-nix-shell --run "CUDA_VISIBLE_DEVICES='' CARGO_BUILD_JOBS=2 cargo test -p portia-cli --test postthink_staged"
+nix-shell --run "CUDA_VISIBLE_DEVICES='' cargo test -p portia-cli --test postthink_staged"
 ```
 
 For a release dataset, `python3 -m scripts.hf_release.export_hf_eval_dataset --help` exposes the transcript requirements. [Garak's provenance verifier](garak_lab/verify_garak_artifact_provenance.py) checks an exported checkpoint against its manifest and spot-check receipt.

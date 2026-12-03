@@ -41,14 +41,14 @@ A bound Exo span reply records the requested wire profile, effort, sampling, pol
 ## Verification
 
 ```sh
-nix-shell --run 'CUDA_VISIBLE_DEVICES="" CARGO_BUILD_JOBS=2 cargo test -p portia-runtime'
-nix-shell --run 'CUDA_VISIBLE_DEVICES="" CARGO_BUILD_JOBS=2 cargo clippy -p portia-runtime --all-targets -- -D warnings'
+nix-shell --run 'CUDA_VISIBLE_DEVICES="" cargo test -p portia-runtime'
+nix-shell --run 'CUDA_VISIBLE_DEVICES="" cargo clippy -p portia-runtime --all-targets -- -D warnings'
 ```
 
 The focused transport check injects both a local slot fault and a failed process-wide rollback.
 
 ```sh
-nix-shell --run 'CUDA_VISIBLE_DEVICES="" CARGO_BUILD_JOBS=2 cargo test -p portia-runtime --test protocol_and_lifecycle_tests stdio_first_worker_poison_reply_invalidates_direct_and_shared_slots'
+nix-shell --run 'CUDA_VISIBLE_DEVICES="" cargo test -p portia-runtime --test protocol_and_lifecycle_tests stdio_first_worker_poison_reply_invalidates_direct_and_shared_slots'
 ```
 
 Use `tests/episode_calibration_replay_tests.rs` for task boundaries and banks, `tests/postthink_relay_and_calibration_tests.rs` for thinking/stop semantics, and `tests/proptest_exo_coalgebra_and_replay/` for CPU interpreter parity. Inkling's effects and wire contracts are specified in [the Exo architecture decisions](../../../docs/EXO_ARCHITECTURE_DECISIONS.md).

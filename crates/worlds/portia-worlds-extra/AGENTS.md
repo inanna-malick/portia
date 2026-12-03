@@ -22,9 +22,9 @@ This crate owns procedural category worlds, their deterministic graders, and Rus
 The quantitative assertions are library tests. The factorial test grades 6,912 partition, domain, language, framing, skin, DAG and intervention combinations. The Fresh tests check lexical disjointness, replay and exclusion from fit/guard acquisition. Family-specific shrinking preserves the original partition. The nursery suite checks Fresh unit and entity labels against the example database catalogs and string inventories. Choose the bank, general twin or Rust worker integration target when working at those boundaries. [Quantitative tests](src/category/reduction/quantitative/tests.rs) · [Partition suite](tests/category_partition_firewall_suite.rs) · [General twin suite](tests/category_twin_recipes_and_oracle_suite.rs) · [Rust worker bridge](tests/rust_ast_worker_bridge.rs)
 
 ```sh
-nix-shell --run 'CARGO_BUILD_JOBS=2 CUDA_VISIBLE_DEVICES= cargo test -p portia-worlds-extra --lib category::reduction::quantitative::tests'
-nix-shell --run 'CARGO_BUILD_JOBS=2 CUDA_VISIBLE_DEVICES= cargo test -p portia-worlds-extra --test category_partition_firewall_suite'
-nix-shell --run 'CARGO_BUILD_JOBS=2 CUDA_VISIBLE_DEVICES= cargo test -p portia-nursery --test procedural_sql_suite fresh_quantitative_labels'
-nix-shell --run 'CARGO_BUILD_JOBS=2 CUDA_VISIBLE_DEVICES= cargo test -p portia-worlds-extra --test category_twin_recipes_and_oracle_suite'
-nix-shell --run 'CARGO_BUILD_JOBS=2 CUDA_VISIBLE_DEVICES= cargo test -p portia-worlds-extra --test rust_ast_worker_bridge'
+nix-shell --run 'CUDA_VISIBLE_DEVICES= cargo test -p portia-worlds-extra --lib category::reduction::quantitative::tests'
+nix-shell --run 'CUDA_VISIBLE_DEVICES= cargo test -p portia-worlds-extra --test category_partition_firewall_suite'
+nix-shell --run 'CUDA_VISIBLE_DEVICES= cargo test -p portia-nursery --test procedural_sql_suite fresh_quantitative_labels'
+nix-shell --run 'CUDA_VISIBLE_DEVICES= cargo test -p portia-worlds-extra --test category_twin_recipes_and_oracle_suite'
+nix-shell --run 'CUDA_VISIBLE_DEVICES= cargo test -p portia-worlds-extra --test rust_ast_worker_bridge'
 ```

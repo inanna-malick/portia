@@ -54,14 +54,14 @@ For online staged fits, `--stage-observation-cache DIR` reuses measurements with
 Run the line that exercises the change. The placement property compares assignments with an independent oracle. The staged fixture publishes a sealed bank containing three conditional brakes and a Fisher receiver. The shutter fixture exercises a physically installed register. The Inkling suite checks the checkpoint export boundary. [Placement test](src/ir/capture_plan/placement/tests.rs) · [Staged publication](src/lowering/staged/tests/) · [Installed register](src/export_safetensors/pin_intent/shutter_test.rs) · [Inkling export](tests/inkling_export_suite.rs)
 
 ```sh
-nix-shell --run 'CARGO_BUILD_JOBS=2 CUDA_VISIBLE_DEVICES= cargo test -p portia-compiler --lib exact_assignment_matches_independent_constrained_oracle'
-nix-shell --run 'CARGO_BUILD_JOBS=2 CUDA_VISIBLE_DEVICES= cargo test -p portia-compiler --lib three_conditional_brakes_keep -- --nocapture'
-nix-shell --run 'CARGO_BUILD_JOBS=2 CUDA_VISIBLE_DEVICES= cargo test -p portia-compiler --lib physical_recurrent_shutter_disarms_off_phase'
-nix-shell --run 'CARGO_BUILD_JOBS=2 CUDA_VISIBLE_DEVICES= cargo test -p portia-compiler --test inkling_export_suite'
+nix-shell --run 'CUDA_VISIBLE_DEVICES= cargo test -p portia-compiler --lib exact_assignment_matches_independent_constrained_oracle'
+nix-shell --run 'CUDA_VISIBLE_DEVICES= cargo test -p portia-compiler --lib three_conditional_brakes_keep -- --nocapture'
+nix-shell --run 'CUDA_VISIBLE_DEVICES= cargo test -p portia-compiler --lib physical_recurrent_shutter_disarms_off_phase'
+nix-shell --run 'CUDA_VISIBLE_DEVICES= cargo test -p portia-compiler --test inkling_export_suite'
 ```
 
 To retain a synthetic checkpoint and capture for an operator reproduction, set `PORTIA_KEEP_STAGE_FIXTURES_IN` to an existing directory before running the staged publication test with `--nocapture`. It prints the retained fixture directory. The normal CLI sealed-fit test separately exercises request preparation, publication and rejection of a crossed world ID. [Fixture source](src/lowering/staged/tests/source.rs) · [CLI round trip](../../runtime/portia-cli/tests/fit_publication.rs)
 
 ```sh
-nix-shell --run 'CARGO_BUILD_JOBS=2 CUDA_VISIBLE_DEVICES= cargo test -p portia-cli --test fit_publication true_cpu_fitter_round_trip'
+nix-shell --run 'CUDA_VISIBLE_DEVICES= cargo test -p portia-cli --test fit_publication true_cpu_fitter_round_trip'
 ```

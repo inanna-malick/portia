@@ -23,5 +23,5 @@ Inkling-2-Mini checkpoint surgery, D1 calibration and export planning. `portia_c
 `InklingCheckpointExportPlan::to_surgeon_widen_plan` in [src/lib.rs](src/lib.rs) passes the audited geometry and output strategy to [safetensors-surgeon](../../foundation/safetensors-surgeon/AGENTS.md). Untouched shards can be shared across installations. Checkpoint rewriting lives at that boundary.
 
 ```sh
-nix-shell --run 'CUDA_VISIBLE_DEVICES= CARGO_BUILD_JOBS=2 cargo test -p portia-compiler-inkling --test inkling_compiler_suite'
+nix-shell --run 'CUDA_VISIBLE_DEVICES= cargo test -p portia-compiler-inkling --test inkling_compiler_suite'
 ```

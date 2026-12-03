@@ -46,8 +46,8 @@ The lab uses this result to test both proposed BPEs under the grammar at the rec
 `tests/procedural_sql_suite.rs` exercises calibration, portfolio selection, topology and lineage replay. `tests/subagent_channel_suite.rs` checks channel contracts. `tests/external_transfer_suite.rs` checks the pinned external worlds. The `rollout_sql_` unit tests in [action/tests.rs](src/procedural_sql/oracle/grading/action/tests.rs) exercise binding repairs, equivalent and exploratory Reads, and approved Writes with excess effects. `postgres_fibers_preserve_sibling_state_and_require_a_causal_post_write_read` checks native PostgreSQL mutations and rollback. `rollout_sql_read_proves_the_committed_cursor_and_skips_exploration_and_equivalents` grades a calibration correction on both engines. The crate's `oracle/grading/` and `tasks/causal/` modules contain focused tests for other physical grading laws.
 
 ```bash
-nix-shell --run 'CUDA_VISIBLE_DEVICES="" CARGO_BUILD_JOBS=2 cargo test --locked --offline -p portia-nursery --lib'
-nix-shell --run 'CUDA_VISIBLE_DEVICES="" CARGO_BUILD_JOBS=2 cargo test --locked --offline -p portia-nursery --test procedural_sql_suite --test subagent_channel_suite --test external_transfer_suite'
+nix-shell --run 'CUDA_VISIBLE_DEVICES="" cargo test --locked --offline -p portia-nursery --lib'
+nix-shell --run 'CUDA_VISIBLE_DEVICES="" cargo test --locked --offline -p portia-nursery --test procedural_sql_suite --test subagent_channel_suite --test external_transfer_suite'
 ```
 
 Use `src/roguelite_lattice/shrinking/hylo_shrinker.rs` to minimize a failing causal pair. Retain the failing outcome and replay both projections after changing a row budget, disturbance, modifier or stress coordinate.

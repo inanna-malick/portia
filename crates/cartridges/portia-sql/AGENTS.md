@@ -62,7 +62,7 @@ The default `compiler-bridge` feature exposes `src/recipes/` and `src/v2_pointer
 Run these selectors in `nix-shell` from the workspace root. Use the project lockfile and an offline CPU environment.
 
 ~~~bash
-export CUDA_VISIBLE_DEVICES="" CARGO_BUILD_JOBS=2 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+export CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
 cargo test --locked --offline -p portia-sql --test proptest_lark_binder_sqlite_seam --test v2_lark_bpe_straddle_suite
 cargo test --locked --offline -p portia-sql --lib wide_
 cargo test --locked --offline -p portia-sql --test multi_dialect_write_closure_and_ledger_suite

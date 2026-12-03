@@ -65,9 +65,9 @@ For offline refits, pass the existing `--stage-archive FILE` and its matching `-
 ## Verification
 
 ```sh
-nix-shell --run 'CUDA_VISIBLE_DEVICES="" CARGO_BUILD_JOBS=2 cargo test --locked --offline -p portia-compiler --lib cartridge_compile::gpu_fit::backend::tests::hosted_geometry_and_forward_import_the_packaged_fitter_with_no_source_checkout -- --exact'
-nix-shell --run 'CUDA_VISIBLE_DEVICES="" CARGO_BUILD_JOBS=2 cargo test -p portia-cli'
-nix-shell --run 'CUDA_VISIBLE_DEVICES="" CARGO_BUILD_JOBS=2 cargo check -p portia-cli --no-default-features'
+nix-shell --run 'CUDA_VISIBLE_DEVICES="" cargo test --locked --offline -p portia-compiler --lib cartridge_compile::gpu_fit::backend::tests::hosted_geometry_and_forward_import_the_packaged_fitter_with_no_source_checkout -- --exact'
+nix-shell --run 'CUDA_VISIBLE_DEVICES="" cargo test -p portia-cli'
+nix-shell --run 'CUDA_VISIBLE_DEVICES="" cargo check -p portia-cli --no-default-features'
 ```
 
 The short compiler test imports the packaged and explicitly configured fitter from an unrelated working directory. The `postthink_staged` integration test `refit::eight_relocated_refits_reuse_physical_observations_and_keep_sparse_stage_ordinals` traces one fitter PID per traversal, one checkpoint load when forwards run and zero loads for cached, model-free rotation fits. The suite also covers generated stock Post checkpoints, staged compilation, export and verified mount. Set `PORTIA_LAB_BIN` to the built lab application and `PORTIA_LAB_TEST_BIN` to its matching library-test executable to run the procedural bank writer directly. [Public CLI refit fixture](tests/fit_fixtures/refit.rs)

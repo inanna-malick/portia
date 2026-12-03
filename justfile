@@ -48,8 +48,18 @@ heartbeat:
 # Verify resident HTTP daemon health and run 10-habitat Hippocratic KL preflight over /lab/hippocratic
 preflight *ARGS:
     curl -fsS "{{worker_url}}/health" | python3 -m json.tool
-    nix-shell --run "CARGO_BUILD_JOBS=2 cargo run --release --no-default-features -p portia-cli -- inkling hippocratic-preflight --worker-url '{{worker_url}}' {{ARGS}}"
+    nix-shell --run "cargo run --release --no-default-features -p portia-cli -- inkling hippocratic-preflight --worker-url '{{worker_url}}' {{ARGS}}"
 
 # Run containerized DeepSWE v1.1 Canary-5 suite against the resident HTTP Inkling worker
 canary5 *ARGS:
-    nix-shell --run "CARGO_BUILD_JOBS=2 cargo run --release -p portia-lab -- gym --suite canary5 --worker-url '{{worker_url}}' {{ARGS}}"
+    nix-shell --run "cargo run --release -p portia-lab -- gym --suite canary5 --worker-url '{{worker_url}}' {{ARGS}}"
+
+# Run the full native Rust test graph on swarm-01, or pass Buck test labels and flags
+[positional-arguments]
+buck-test *args='//...':
+    swarm-build --disk-growth-gib "${GROWTH_GIB:-32}" -- scripts/buck2/worker -- scripts/buck2/run test "$@"
+
+# Build the 22 libraries and five executables on swarm-01, or pass Buck build labels and flags
+[positional-arguments]
+buck-build *args='//:workspace_build':
+    swarm-build --disk-growth-gib "${GROWTH_GIB:-32}" -- scripts/buck2/worker -- scripts/buck2/run build "$@"

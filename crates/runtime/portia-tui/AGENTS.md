@@ -35,5 +35,5 @@
 ## Verification
 
 ```bash
-nix-shell --run 'CUDA_VISIBLE_DEVICES= CARGO_BUILD_JOBS=2 cargo test -p portia-tui'
+nix-shell --run 'CUDA_VISIBLE_DEVICES= cargo test -p portia-tui'
 ```

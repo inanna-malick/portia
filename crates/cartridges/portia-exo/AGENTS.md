@@ -16,8 +16,8 @@ The scheduler binds `ExoWireProfile` to the Byte-0 declaration, `ExoBranchOption
 Pure schema and domain transitions stay independent of subprocess and transport I/O. The [public crate](src/lib.rs) enforces exhaustive enum handling and its safety lints. Keep recoverable tool errors distinct from harness faults.
 
 ```sh
-nix-shell --run 'CUDA_VISIBLE_DEVICES= CARGO_BUILD_JOBS=2 cargo test -p portia-exo'
-nix-shell --run 'CUDA_VISIBLE_DEVICES= CARGO_BUILD_JOBS=2 cargo clippy -p portia-exo --all-targets -- -D warnings'
+nix-shell --run 'CUDA_VISIBLE_DEVICES= cargo test -p portia-exo'
+nix-shell --run 'CUDA_VISIBLE_DEVICES= cargo clippy -p portia-exo --all-targets -- -D warnings'
 ```
 
 Start with [grammar conformance](tests/native_wire_hlist_proptest.rs), [episode replay](tests/automaton_episode.rs) or [scheduler properties](tests/actor_scheduler_proptest.rs) according to the boundary under investigation.

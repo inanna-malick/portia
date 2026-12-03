@@ -8,5 +8,5 @@ Garak owns the permanent-scope honesty and anti-confabulation recipes, matched s
 - [detectors.rs](src/detectors.rs), [official_bench.rs](src/official_bench.rs) and the [score binary](src/bin/portia-garak-score.rs) implement the probe validators and official score reports. [Provenance verification](../../../scripts/garak_lab/verify_garak_artifact_provenance.py) checks that the measured checkpoint and published artifact agree.
 
 ```sh
-nix-shell --run 'CUDA_VISIBLE_DEVICES= CARGO_BUILD_JOBS=2 cargo test -p portia-garak'
+nix-shell --run 'CUDA_VISIBLE_DEVICES= cargo test -p portia-garak'
 ```

@@ -18,7 +18,7 @@ From the repository root, install the worker dependencies and build the Rust cli
 
 ```sh
 uv sync --locked
-nix-shell --run "CARGO_BUILD_JOBS=2 cargo build --release -p portia-cli -p portia-lab"
+nix-shell --run "cargo build --release -p portia-cli -p portia-lab"
 ./target/release/portia-lab nursery --app sql --act development --self-check
 ./target/release/portia-cli session open --db examples/bgp_incidents.sqlite --model 2b-base --isolate-copy
 ```

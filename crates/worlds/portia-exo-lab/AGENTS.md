@@ -17,8 +17,8 @@ This library implements the `gym`, `flight` and `trace` commands exposed by `por
 The crate suite skips the Docker trajectory if the daemon or required DeepSWE image is unavailable. To require the container, patch export and separate verifier to run, use the second command. Its scripted worker exercises the harness on CPU. The test emits `LIVE_NON_NIX_DEEPSWE_E2E_PASS` after completing the trajectory. [Docker fixture](tests/docker_deepswe_non_nix_e2e.rs)
 
 ```sh
-nix-shell --run 'CUDA_VISIBLE_DEVICES= CARGO_BUILD_JOBS=2 cargo test -p portia-exo-lab'
-nix-shell --run 'CUDA_VISIBLE_DEVICES= CARGO_BUILD_JOBS=2 PORTIA_REQUIRE_LIVE_DOCKER_E2E=1 cargo test -p portia-exo-lab --test docker_deepswe_non_nix_e2e -- --nocapture'
+nix-shell --run 'CUDA_VISIBLE_DEVICES= cargo test -p portia-exo-lab'
+nix-shell --run 'CUDA_VISIBLE_DEVICES= PORTIA_REQUIRE_LIVE_DOCKER_E2E=1 cargo test -p portia-exo-lab --test docker_deepswe_non_nix_e2e -- --nocapture'
 ```
 
 Use `portia_core::NormalizedWireChunk` when replaying normalized wire prefixes.

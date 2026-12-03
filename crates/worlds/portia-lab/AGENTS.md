@@ -74,9 +74,9 @@ The files under `oracle_capture/procedural/rollout/` distinguish three observati
 ## Verification
 
 ```sh
-nix-shell --run 'CUDA_VISIBLE_DEVICES="" CARGO_BUILD_JOBS=2 cargo test --locked --offline -p portia-lab --lib'
-nix-shell --run 'CUDA_VISIBLE_DEVICES="" CARGO_BUILD_JOBS=2 cargo test --locked --offline -p portia-lab --test scenario_bank_identity --test alternative_valid_agent_suite --test playtest_result_cursor'
-nix-shell --run 'CUDA_VISIBLE_DEVICES="" CARGO_BUILD_JOBS=2 cargo clippy --locked --offline -p portia-lab --all-targets -- -D warnings'
+nix-shell --run 'CUDA_VISIBLE_DEVICES="" cargo test --locked --offline -p portia-lab --lib'
+nix-shell --run 'CUDA_VISIBLE_DEVICES="" cargo test --locked --offline -p portia-lab --test scenario_bank_identity --test alternative_valid_agent_suite --test playtest_result_cursor'
+nix-shell --run 'CUDA_VISIBLE_DEVICES="" cargo clippy --locked --offline -p portia-lab --all-targets -- -D warnings'
 ```
 
 `src/nursery_cmd/tests/oracle_capture_tests/rollout_reports.rs` covers the ordinary scheduler and harvester with zero, one, multiple and duplicate reports. It checks physical process counts, evaluation transcripts and reference-tree reuse across sharing modes on a relocated CPU worker. `worker_sharing_allocates_the_requested_processes_and_private_kv_slots` also exercises the legacy worker fallback. `parallel_jobs.rs` checks serial versus parallel captures and incomplete checkpoint recovery. `oracle_capture/procedural/rollout/tests.rs` checks measured replay, typed clarifications and conflicting evidence. `tests/alternative_valid_agent_suite.rs` runs bounded public-agent controls with a local tokenizer fixture. Its explicit release cases require the configured checkpoint and sealed banks.

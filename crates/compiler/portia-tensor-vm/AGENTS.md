@@ -20,6 +20,6 @@ This crate has two consumers. A worker loads fixed token tables into a batched V
 `tests/tensor_vm_proptest_suite.rs` exercises the token tables and reference VM. The Python parity suites in `scripts/tests/tensor_vm/` invoke named fixture exporters from this Rust test target. `tests/compile_budget.rs` measures compilation with a large vocabulary. Native clipboard forward tests run through the compiler's checkpoint exporter and the generated `safetensors-surgeon/tests/hf_dark_pin.py` fixture.
 
 ```bash
-nix-shell --run 'CUDA_VISIBLE_DEVICES= CARGO_BUILD_JOBS=2 cargo test -p portia-tensor-vm --test tensor_vm_proptest_suite'
-nix-shell --run 'CUDA_VISIBLE_DEVICES= CARGO_BUILD_JOBS=2 cargo test -p portia-tensor-vm --test compile_budget'
+nix-shell --run 'CUDA_VISIBLE_DEVICES= cargo test -p portia-tensor-vm --test tensor_vm_proptest_suite'
+nix-shell --run 'CUDA_VISIBLE_DEVICES= cargo test -p portia-tensor-vm --test compile_budget'
 ```
