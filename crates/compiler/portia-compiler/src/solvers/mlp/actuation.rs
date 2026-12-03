@@ -1,15 +1,93 @@
 //! Physical BF16 SwiGLU projection and residual addition.
 use crate::{
     V2CompilerError, discovery::DownstreamSwigluBlock, solvers::conic::carrier::eval_bf16_silu,
-    wire::WireSlotEntryJson,
+    wire::{WireNativeMlpReplaceSpecJson, WireSlotEntryJson},
 };
 use half::bf16;
+use std::collections::BTreeMap;
 
 fn activation(x: &[f32], gate: impl Iterator<Item = bf16>, up: impl Iterator<Item = bf16>) -> f32 {
     fn project(x: &[f32], weights: impl Iterator<Item = bf16>) -> bf16 {
         bf16::from_f32(weights.zip(x).map(|(w, &v)| w.to_f32() * v).sum())
     }
     bf16::from_f32(eval_bf16_silu(project(x, gate)).to_f32() * project(x, up).to_f32()).to_f32()
+}
+
+type NativeSlot<'a> = (&'a [f32], &'a [f32], Vec<f32>);
+
+/// Stock and in-place native slots at one fixed host. Both intervention arms
+/// must use this same native projection, in original slot order.
+pub(crate) struct NativeMlpProjection<'a> {
+    native: &'a DownstreamSwigluBlock,
+    replacements: BTreeMap<usize, NativeSlot<'a>>,
+}
+
+impl<'a> NativeMlpProjection<'a> {
+    pub(crate) fn from_edits(
+        native: &'a DownstreamSwigluBlock,
+        edits: &'a [WireNativeMlpReplaceSpecJson],
+    ) -> Result<Self, V2CompilerError> {
+        let mut replacements = BTreeMap::new();
+        let d = native.hidden_dim;
+        let invalid = || V2CompilerError::WireIntegrity("invalid co-mounted native MLP replacement".into());
+        for edit in edits.iter().filter(|edit| edit.layer_index == native.layer_idx) {
+            let k = edit.slot_indices.len();
+            let elems = k.checked_mul(d).ok_or_else(invalid)?;
+            if k == 0
+                || [&edit.gate_rows, &edit.up_rows, &edit.down_cols]
+                    .into_iter()
+                    .any(|rows| rows.len() != elems || rows.iter().any(|v| !v.is_finite()))
+            {
+                return Err(invalid());
+            }
+            for (n, &slot) in edit.slot_indices.iter().enumerate() {
+                if slot >= native.intermediate_size {
+                    return Err(invalid());
+                }
+                let gate = &edit.gate_rows[n * d..(n + 1) * d];
+                let up = &edit.up_rows[n * d..(n + 1) * d];
+                let down = (0..d).map(|i| edit.down_cols[i * k + n]).collect();
+                if replacements.insert(slot, (gate, up, down)).is_some() {
+                    return Err(invalid());
+                }
+            }
+        }
+        Ok(Self { native, replacements })
+    }
+
+    pub(crate) fn row(&self, row: &[f64]) -> Result<MlpProjectionRow, V2CompilerError> {
+        let native = self.native;
+        if row.len() != native.hidden_dim {
+            return Err(V2CompilerError::DimensionMismatch {
+                context: "NativeMlpProjection::row",
+                expected: native.hidden_dim,
+                actual: row.len(),
+            });
+        }
+        let mut result = MlpProjectionRow::zero(row);
+        for i in 0..native.intermediate_size {
+            if let Some((gate, up, down)) = self.replacements.get(&i) {
+                let a = activation(
+                    &result.x,
+                    gate.iter().copied().map(bf16::from_f32),
+                    up.iter().copied().map(bf16::from_f32),
+                );
+                for (sum, &weight) in result.base.iter_mut().zip(down) {
+                    *sum += a * bf16::from_f32(weight).to_f32();
+                }
+            } else {
+                let a = activation(
+                    &result.x,
+                    native.w_gate.row(i).iter().copied().map(bf16::from_f64),
+                    native.w_up.row(i).iter().copied().map(bf16::from_f64),
+                );
+                for (sum, &weight) in result.base.iter_mut().zip(native.w_down_cols.row(i)) {
+                    *sum += a * bf16::from_f64(weight).to_f32();
+                }
+            }
+        }
+        Ok(result)
+    }
 }
 
 /// The native FP32 down-projection accumulator for one physical BF16 input. A widened
@@ -31,25 +109,7 @@ impl MlpProjectionRow {
         native: &DownstreamSwigluBlock,
         row: &[f64],
     ) -> Result<Self, V2CompilerError> {
-        if row.len() != native.hidden_dim {
-            return Err(V2CompilerError::DimensionMismatch {
-                context: "MlpProjectionRow::from_native",
-                expected: native.hidden_dim,
-                actual: row.len(),
-            });
-        }
-        let mut result = Self::zero(row);
-        for i in 0..native.intermediate_size {
-            let a = activation(
-                &result.x,
-                native.w_gate.row(i).iter().copied().map(bf16::from_f64),
-                native.w_up.row(i).iter().copied().map(bf16::from_f64),
-            );
-            for (sum, &weight) in result.base.iter_mut().zip(native.w_down_cols.row(i)) {
-                *sum += a * bf16::from_f64(weight).to_f32();
-            }
-        }
-        Ok(result)
+        NativeMlpProjection::from_edits(native, &[])?.row(row)
     }
 
     pub(crate) fn delta<'a>(

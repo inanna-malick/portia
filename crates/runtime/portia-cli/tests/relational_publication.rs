@@ -336,6 +336,9 @@ fn relational_publication(online: bool, cached: bool) -> Result<()> {
             "{report:?}"
         );
         assert!(report[&format!("{fold}_max_off_l2")] < 0.02);
+        let median = report[&format!("{fold}_median_on_write_ratio_bf16")];
+        let max = report[&format!("{fold}_max_on_write_ratio_bf16")];
+        assert!((0. ..=max).contains(&median) && max <= 0.18, "{report:?}");
     }
     assert!(report["max_protected_cosine_bf16"] < 0.008);
     for bank in [key_bank, query_bank] {
@@ -446,13 +449,36 @@ fn relational_publication(online: bool, cached: bool) -> Result<()> {
         .next()
         .context("missing fit")??
         .path();
-    let mut response: serde_json::Value =
+    let response: serde_json::Value =
         serde_json::from_slice(&fs::read(run_dir.join("response.json"))?)?;
     let filename = response["coefficients"]["path"]
         .as_str()
         .context("missing coefficients")?;
     let original = fs::read(run_dir.join(filename))?;
     let tensors = safetensors::SafeTensors::deserialize(&original)?;
+    let reject = |response_name: &str, coefficients: Vec<u8>, diagnostic: &str| -> Result<()> {
+        let mut response = response.clone();
+        let coefficient_name = format!("{response_name}.safetensors");
+        response["coefficients"] =
+            json!({"path":coefficient_name,"sha256":format!("{:x}",Sha256::digest(&coefficients))});
+        fs::write(run_dir.join(coefficient_name), coefficients)?;
+        let forged = run_dir.join(format!("{response_name}.json"));
+        fs::write(&forged, serde_json::to_vec(&response)?)?;
+        let rejected = root.join(format!("{response_name}-rejected.json"));
+        let output = run(&rejected)
+            .arg("--fit-request")
+            .arg(run_dir.join("request.json"))
+            .arg("--fit-response")
+            .arg(forged)
+            .output()?;
+        assert!(
+            !output.status.success() && String::from_utf8_lossy(&output.stderr).contains(diagnostic),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!rejected.exists());
+        Ok(())
+    };
     let mut views = tensors.tensors();
     let (_, target) = views
         .iter_mut()
@@ -465,26 +491,22 @@ fn relational_publication(online: bool, cached: bool) -> Result<()> {
     }
     *target =
         safetensors::tensor::TensorView::new(target.dtype(), target.shape().to_vec(), &replaced)?;
-    let bad = safetensors::tensor::serialize(views, None)?;
-    response["coefficients"] =
-        json!({"path":"corrupt.safetensors","sha256":format!("{:x}",Sha256::digest(&bad))});
-    fs::write(run_dir.join("corrupt.safetensors"), bad)?;
-    let forged = run_dir.join("forged.json");
-    fs::write(&forged, serde_json::to_vec(&response)?)?;
-    let rejected = root.join("rejected.json");
-    let output = run(&rejected)
-        .arg("--fit-request")
-        .arg(run_dir.join("request.json"))
-        .arg("--fit-response")
-        .arg(forged)
-        .output()?;
-    assert!(
-        !output.status.success()
-            && String::from_utf8_lossy(&output.stderr).contains("leaks into V"),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(!rejected.exists());
+    reject("forbidden", safetensors::tensor::serialize(views, None)?, "leaks into V")?;
+
+    // Scaling only the up weights preserves both strict down-direction checks.
+    // An independently enforced amplitude cap must still reject the response.
+    let mut views = tensors.tensors();
+    let (_, target) = views
+        .iter_mut()
+        .find(|(name, _)| name == "stage.relation.query_up")
+        .context("missing deployed query up")?;
+    assert_eq!(target.dtype(), safetensors::Dtype::F32);
+    let louder: Vec<_> = target.data().chunks_exact(4).flat_map(|b| {
+        (256. * f32::from_le_bytes(b.try_into().unwrap())).to_le_bytes()
+    }).collect();
+    *target =
+        safetensors::tensor::TensorView::new(target.dtype(), target.shape().to_vec(), &louder)?;
+    reject("oversized", safetensors::tensor::serialize(views, None)?, "relational ON write exceeds")?;
     Ok(())
 }
 
