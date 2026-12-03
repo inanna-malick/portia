@@ -110,7 +110,8 @@ def _stage_delta(base: _Triplet, bank: _Triplet) -> tuple[_Triplet, _Triplet | N
     # An all-zero gate or up row cannot emit, nor can a zero down
     # column. Common widened slots need no subtraction.
     can_emit = original.gate.any(dim=1) & original.up.any(dim=1) & original.down.any(dim=0)
-    return (bank.take(changed), original if bool(can_emit.any()) else None)
+    emitting_slots = can_emit.nonzero().flatten()
+    return bank.take(changed), original.take(emitting_slots) if emitting_slots.numel() else None
 
 
 def _same_geometry(a: _Triplet, b: _Triplet) -> bool:

@@ -314,6 +314,7 @@ class NativeStageMux(unittest.TestCase):
                     edits = plan.layer_bank_specs[0]
                     self.assertIsNotNone(edits[0].base)
                     self.assertEqual(edits[0].bank.gate.shape[0], 3)  # Two occupied, one widened.
+                    self.assertEqual(edits[0].base.gate.shape[0], 2)
                     self.assertEqual(edits[0].base.down[:, 0].count_nonzero().item(), 16)
                     self.assertEqual(edits[0].bank.down[:, 0].count_nonzero().item(), 0)
                     self.assertIsNone(edits[1].base)
