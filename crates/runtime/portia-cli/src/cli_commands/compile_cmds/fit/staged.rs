@@ -482,9 +482,14 @@ pub(super) fn run(
         let has_readers = pending.candidates().probes.iter().any(|probe| {
             probe.role == portia_compiler::wire::placement::OrganRole::Readability
         });
-        if let Some(measured) = pending.supplied_measurements()?.filter(|m| {
+        let supplied = pending.supplied_measurements()?.filter(|m| {
             !refits_precursors && (!has_readers || m.guarded_readability)
-        }) {
+        });
+        let supplied = match supplied {
+            Some(m) if pending.first_unproven_supplied_probe(&m)?.is_none() => Some(m),
+            _ => None,
+        };
+        if let Some(measured) = supplied {
             (pending.resolve(Some(&measured))?, false)
         } else {
             let measured = placement::acquire(&session, &mut worker, &layout, &pending, mode, &work)?;
@@ -558,7 +563,15 @@ fn reproduce(
         }
         let measured = match measurements {
             Some(measured) => Some(measured),
-            None => pending.supplied_measurements()?,
+            None => {
+                let supplied = pending.supplied_measurements()?;
+                if let Some(m) = &supplied {
+                    if let Some(rule) = pending.first_unproven_supplied_probe(m)? {
+                        anyhow::bail!("{rule}: supplied placement lacks a physical single-rounding witness; recapture this evidence");
+                    }
+                }
+                supplied
+            }
         };
         pending.resolve(measured.as_ref())?
     } else {

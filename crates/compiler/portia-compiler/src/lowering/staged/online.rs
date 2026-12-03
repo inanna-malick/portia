@@ -11,6 +11,7 @@ mod mount;
 pub use mount::{ObservedMount, StageMount, StagePlacement, SubstrateMount};
 mod placement;
 pub use placement::OnlinePlacement;
+pub(crate) use placement::physical_supplied_placement;
 use super::{CaptureHistory, HeadwindGuard, PinCaptureHook, ReceiverInput, StagePass};
 use crate::cartridge_compile::gpu_fit::{
     AcquisitionMount, EvidenceFold, EvidenceRole, FitCheckpoint, FitEvidence, TensorFile,

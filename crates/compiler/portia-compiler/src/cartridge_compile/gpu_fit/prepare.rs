@@ -236,7 +236,9 @@ fn prepare_verified<D: PlanDomain + Serialize>(verified: &VerifiedFitSource<'_, 
             verified.verify_layout(layout)?;
             layout.fit_binding(circuit, source.placement, plan_sha256, active_groups.is_some())?
         }
-        None => circuit.physical_for_compile(crate::ir::placement::CompilePlacement::captured(source.placement, source.widened_slots, None))?,
+        None => crate::lowering::online::physical_supplied_placement(
+            circuit, source_evidence, source.placement, source.widened_slots,
+        )?,
     };
     if !plan.capture_stages.is_empty() {
         let authored_schedule = physical.with_rapid_omissions(&BTreeSet::new()).capture_plan()?;

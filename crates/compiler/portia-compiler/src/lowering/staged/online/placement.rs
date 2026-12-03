@@ -1,11 +1,12 @@
 //! Bind operator selection before measuring candidate sites. A provisional assignment can fit
 //! its mounted precursors; only a resolved assignment can prepare the final executable.
-use super::{OnlineLayout, RapidSemantics};
-use crate::cartridge_compile::gpu_fit::FitSelection;
-use crate::ir::{placement::{error, CompilePlacement}, regalloc::allocate_neural_registers, Circuit};
-use crate::wire::{fitting::CompilationMode, placement::{PlacementAlternative, PlacementMeasurementPlan, PlacementMeasurements, PlacementProfileReceipt}};
+use super::{OnlineLayout, RapidSemantics, StageBankArithmetic};
+use crate::cartridge_compile::gpu_fit::{EvidenceFold, EvidenceRole, FitEvidence, FitSelection};
+use crate::ir::{placement::{error, CompilePlacement}, regalloc::{RegisterAllocationPlan, allocate_neural_registers}, Circuit};
+use crate::wire::{fitting::CompilationMode, placement::{OrganRole, PlacementAlternative, PlacementCohort, PlacementCohorts, PlacementMeasurementPlan, PlacementMeasurements, PlacementProbe, PlacementProfileReceipt}};
 use crate::V2CompilerError;
-use portia_core::{LoopSiteCoord, RecurrentLoopTopology};
+use portia_core::{CartridgeBank, LoopSiteCoord, MountPolicy, RecurrentLoopTopology};
+use sha2::{Digest, Sha256};
 use std::{borrow::Cow, collections::{BTreeMap, BTreeSet}};
 
 #[derive(Clone)]
@@ -106,7 +107,7 @@ impl OnlineLayout {
     /// allocation digest distinguishes their winning assignments.
     pub fn original_full_placement(&self) -> Result<Option<Self>, V2CompilerError> {
         let Binding::Pending { authored, supplied: Some(measured), .. } = &self.binding else { return Ok(None) };
-        let (circuit, profile) = authored.physical_for_compile(CompilePlacement::captured(Some(measured), self.widened_slots, None))?;
+        let (circuit, profile) = physical_supplied_placement(authored, &self.evidence, Some(measured), self.widened_slots)?;
         let mut original = self.clone();
         original.circuit = circuit.into_owned();
         original.allocation = allocate_neural_registers(&original.circuit, self.widened_slots)?;
@@ -211,6 +212,16 @@ impl OnlinePlacement<'_> {
         }))
     }
 
+    /// Unlike a verified raw stage transaction, a supplied summary does not record the
+    /// producer's bank arithmetic. Prove it was unaffected before using any of its scores.
+    pub fn first_unproven_supplied_probe(
+        &self, measurements: &PlacementMeasurements,
+    ) -> Result<Option<&str>, V2CompilerError> {
+        first_unproven_supplied_probe(
+            self.authored, &self.layout.evidence, self.layout.widened_slots, &self.candidates, measurements,
+        )
+    }
+
     pub fn candidate(&self, ordinal: usize) -> Result<OnlineLayout, V2CompilerError> {
         let candidate = self.candidates.feasible.get(ordinal).ok_or_else(|| error("unknown placement alternative"))?;
         let circuit = self.authored.bind_sites(&candidate.sites)?.into_physical()?;
@@ -254,4 +265,238 @@ impl OnlinePlacement<'_> {
         }
         Ok(OnlineLayout { circuit, allocation, placement_profile: profile, binding: binding(candidate.sites.clone()), ..layout.clone() })
     }
+}
+
+/// Validate source-supplied studies on standalone fits and older frozen full-placement
+/// packages. Verified detached raw transactions use the measured OnlinePlacement path.
+pub(crate) fn physical_supplied_placement<'a>(
+    authored: &'a Circuit, evidence: &FitEvidence, measured: Option<&PlacementMeasurements>, capacity: usize,
+) -> Result<(Cow<'a, Circuit>, Option<PlacementProfileReceipt>), V2CompilerError> {
+    let Some(measured) = measured else { return authored.physical_for_compile(None) };
+    let omitted = BTreeSet::new();
+    let candidates = authored.scoped_placement_requests(measured.topology, capacity, None, &omitted)?;
+    if let Some(rule) = first_unproven_supplied_probe(authored, evidence, capacity, &candidates, measured)? {
+        return Err(error(format!("{rule}: supplied placement lacks a physical single-rounding witness; recapture this evidence")));
+    }
+    authored.physical_for_compile(Some(CompilePlacement::Registered { source: measured, candidates, omitted }))
+}
+
+fn first_unproven_supplied_probe<'a>(
+    authored: &Circuit, evidence: &FitEvidence, capacity: usize, candidates: &'a PlacementMeasurementPlan, measurements: &PlacementMeasurements,
+) -> Result<Option<&'a str>, V2CompilerError> {
+    let observed: BTreeSet<_> = measurements.observations.iter().map(|o| &o.probe).collect();
+    let mut checked = BTreeSet::new();
+    let mut requested_by_rule = BTreeMap::new();
+    let mut shared = None;
+    for alternative in &candidates.feasible {
+        let needed: BTreeSet<_> = alternative.probes.iter().flatten().filter_map(|&index| {
+            let probe = &candidates.probes[index];
+            (!probe.predecessor_groups.is_empty() && observed.contains(probe) && checked.insert(index))
+                .then_some(probe)
+        }).collect();
+        if needed.is_empty() { continue; }
+        // Group ordinals (and coalescence) belong to the candidate that registered
+        // this probe, not the layout's provisional first placement.
+        let circuit = authored.bind_sites(&alternative.sites)?.into_physical()?;
+        let allocation = allocate_neural_registers(&circuit, capacity)?;
+        for probe in needed {
+            let installed: BTreeSet<_> = probe.predecessor_groups.iter().filter_map(|&id| {
+                let group = &allocation.coalesced_groups[id];
+                match group.mount_policy {
+                    MountPolicy::DynamicBank(bank) if group.rel_slot_lo < group.rel_slot_hi
+                        && bank != CartridgeBank::Base => Some(bank),
+                    _ => None,
+                }
+            }).collect();
+            if installed.is_empty() { continue; }
+            let requested = match &measurements.source.cohorts {
+                PlacementCohorts::Shared(cohort) => shared.get_or_insert_with(|| {
+                    shared_requested_banks(evidence, &allocation, candidates, cohort)
+                }).as_ref().and_then(|all| all.get(probe.rule.as_str())),
+                PlacementCohorts::PerRule { rule_cohorts } => {
+                    requested_by_rule.entry(probe.rule.as_str()).or_insert_with(|| {
+                        let cohort = rule_cohorts.get(&probe.rule)?;
+                        let (corpus, banks) = source_corpus(evidence, &allocation, probe, cohort)?;
+                        (corpus_digest(&corpus)? == cohort.worlds_sha256).then_some(banks)
+                    }).as_ref()
+                }
+            };
+            if !proven_single_bank(&installed, requested) {
+                return Ok(Some(probe.rule.as_str()));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn shared_requested_banks<'a>(
+    evidence: &FitEvidence, allocation: &RegisterAllocationPlan, candidates: &'a PlacementMeasurementPlan, cohort: &PlacementCohort,
+) -> Option<BTreeMap<&'a str, BTreeSet<CartridgeBank>>> {
+    let mut folds = BTreeMap::new();
+    let mut shared_corpus = BTreeMap::<String, BTreeSet<String>>::new();
+    let mut requested = BTreeMap::new();
+    for probe in &candidates.probes {
+        if requested.contains_key(probe.rule.as_str()) { continue; }
+        let (corpus, banks) = source_corpus(evidence, allocation, probe, cohort)?;
+        for (world, (fold, cursors)) in corpus {
+            folds.insert(world.clone(), fold);
+            shared_corpus.entry(world).or_default().extend(cursors);
+        }
+        requested.insert(probe.rule.as_str(), banks);
+    }
+    // Historical online studies used a union-of-cursors digest across enrolled rules.
+    (corpus_digest(&(folds, shared_corpus))? == cohort.worlds_sha256).then_some(requested)
+}
+
+type PlacementCorpus = BTreeMap<String, (EvidenceFold, BTreeSet<String>)>;
+
+fn corpus_digest(corpus: &impl serde::Serialize) -> Option<String> {
+    let mut hash = Sha256::new();
+    serde_json::to_writer(&mut hash, corpus).ok()?;
+    Some(format!("{:x}", hash.finalize()))
+}
+
+fn source_corpus(
+    evidence: &FitEvidence, allocation: &RegisterAllocationPlan, probe: &PlacementProbe, cohort: &PlacementCohort,
+) -> Option<(PlacementCorpus, BTreeSet<CartridgeBank>)> {
+    use EvidenceRole::{Negative, Positive};
+    let histories = &evidence.physical_histories;
+    let wires = &allocation.allocated_wires;
+    let wire = wires.iter().find(|w| w.label == probe.rule)?;
+    let name = if evidence.stages.contains_key(&probe.rule) { probe.rule.as_str() } else {
+        let short = wire.wire.leaf_name().unwrap_or(&probe.rule);
+        if wires.iter().filter(|w| w.wire.leaf_name() == Some(short)).count() > 1 { return None; }
+        short
+    };
+    let mut worlds = BTreeMap::new();
+    for (fold, ids) in [(EvidenceFold::Fit, &cohort.fit_worlds), (EvidenceFold::Guard, &cohort.guard_worlds)] {
+        for id in ids {
+            if worlds.insert(id.as_str(), (fold, BTreeSet::new())).is_some() { return None; }
+        }
+    }
+    if cohort.fit_worlds.is_empty() || cohort.guard_worlds.is_empty() { return None; }
+    let mut corpus = PlacementCorpus::new();
+    let mut banks = BTreeSet::new();
+    let mut add = |index, label: Option<&crate::cartridge_compile::gpu_fit::EvidenceRow>| {
+        let history: &crate::lowering::CaptureHistory = histories.tapes.get(index)?;
+        if label.is_some_and(|row| (&row.world_id, &row.pack, row.fold, row.role)
+            != (&history.world_id, &history.pack, history.fold, history.role)) { return None; }
+        if let Some((fold, roles)) = worlds.get_mut(history.world_id.as_str()) {
+            if *fold != history.fold { return None; }
+            if history.role == Positive || (history.role == Negative && probe.role == OrganRole::Readability) {
+                histories.verify_source_history(history).ok()?;
+                roles.insert(history.role);
+                corpus.entry(history.world_id.clone()).or_insert_with(|| (*fold, BTreeSet::new()))
+                    .1.insert(history.cursor_sha256().ok()?);
+                banks.extend(history.spans.iter().map(|span| span.requested_bank));
+            }
+        }
+        Some(())
+    };
+    if let Some(labels) = evidence.stages.get(name) {
+        let rows = histories.rows.get(name)?;
+        if labels.len() != rows.len() { return None; }
+        for (index, label) in rows.iter().zip(labels) {
+            if let Some(index) = index { add(*index, Some(label))?; }
+        }
+    } else {
+        for &index in histories.native_cursors.get(&probe.rule)? { add(index, None)?; }
+    }
+    let required_roles = if probe.role == OrganRole::Readability { 2 } else { 1 };
+    worlds.values().all(|(_, roles)| roles.len() == required_roles).then_some((corpus, banks))
+}
+
+fn proven_single_bank(installed: &BTreeSet<CartridgeBank>, requested: Option<&BTreeSet<CartridgeBank>>) -> bool {
+    installed.is_empty() || requested.is_some_and(|banks| !banks.is_empty() &&
+        StageBankArithmetic::for_effective_banks(banks.iter().map(|b| {
+            if installed.contains(b) { *b } else { CartridgeBank::Base }
+        })).is_none())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supplied_summary_only_proves_unaffected_arithmetic_on_a_bound_single_bank_corpus() {
+        let read = CartridgeBank::ModePayload(portia_core::Mode::Read);
+        let think = CartridgeBank::ThinkingStance;
+        assert!(proven_single_bank(&BTreeSet::new(), None));
+        assert!(!proven_single_bank(&[read].into(), None));
+        assert!(proven_single_bank(&[read].into(), Some(&[read].into())));
+        assert!(proven_single_bank(&[read].into(), Some(&[CartridgeBank::Base, think].into())));
+        assert!(!proven_single_bank(&[read].into(), Some(&[CartridgeBank::Base, read].into())));
+        assert!(!proven_single_bank(&[read, think].into(), Some(&[read, think].into())));
+    }
+
+    #[test]
+    fn capture_supplied_placement_checks_its_actual_predecessor_and_bound_cursors() -> anyhow::Result<()> {
+        use crate::ir::{HostSpan, Locus, Organ, StageBand, StagePlacement, WireLeaf};
+        use crate::lowering::{CaptureBankSpan, CaptureHistory};
+        use crate::numerics::sod::ChordalAngleRad;
+        use crate::wire::placement::{PhysicalPlacementMeasurement, PlacementMeasurementSource, PlacementObservation};
+        use portia_core::{LayerHookPoint, LayerIndex, VisitStepIndex};
+
+        let bank = CartridgeBank::ThinkingStance;
+        let topo = RecurrentLoopTopology::feed_forward(3);
+        let wire = |name| WireLeaf::new(Locus::new().into(), Organ::ResidualRotation {
+            layer: LayerIndex::new(0), target_dir: vec![1.], angle: ChordalAngleRad::new(0.2),
+        }).with_name(name);
+        let receiver = Circuit::wire(wire("reader").with_placement(StagePlacement::ProfileGuided {
+            role: OrganRole::Readability,
+            constraint: StageBand::new(topo, VisitStepIndex::new(1), VisitStepIndex::new(2)).map_err(anyhow::Error::msg)?,
+        }));
+        let authored = |span| Circuit::wire(wire("producer")).mounted_on(span) >> receiver.clone();
+        let mut evidence = FitEvidence::default();
+        for (fold, world_id) in [(EvidenceFold::Fit, "fit"), (EvidenceFold::Guard, "guard")] {
+            for role in [EvidenceRole::Positive, EvidenceRole::Negative] {
+                evidence.physical_histories.tapes.push(CaptureHistory {
+                    fold, role, world_id: world_id.into(), pack: "cohort".into(), intervention: None,
+                    spans: vec![CaptureBankSpan { requested_bank: bank, bank: CartridgeBank::Base, token_ids: vec![1] }],
+                });
+            }
+        }
+        let tapes = &mut evidence.physical_histories;
+        tapes.native_cursors.insert("reader".into(), (0..tapes.tapes.len()).collect());
+        let dynamic = authored(HostSpan::dynamic_bank(bank));
+        let plan = dynamic.placement_measurement_requests(topo, 4, None)?;
+        assert_eq!(plan.probes.len(), 2);
+        let mut cohort = PlacementCohort {
+            registration_sha256: "a".repeat(64), worlds_sha256: "f".repeat(64),
+            fit_worlds: vec!["fit".into()], guard_worlds: vec!["guard".into()],
+        };
+        let summarize = |plan: &PlacementMeasurementPlan, cohort: PlacementCohort| PlacementMeasurements {
+            source: PlacementMeasurementSource {
+                checkpoint_revision: "study".into(), hook: LayerHookPoint::ResidPost,
+                cohorts: PlacementCohorts::PerRule { rule_cohorts: [("reader".into(), cohort)].into() },
+            },
+            topology: topo, guarded_readability: true,
+            observations: plan.probes.iter().map(|probe| PlacementObservation {
+                probe: probe.clone(), upstream_executable_sha256: Some("b".repeat(64)),
+                measurement: PhysicalPlacementMeasurement::DegenerateReadability,
+            }).collect(),
+        };
+        let check = |evidence: &FitEvidence, cohort| {
+            first_unproven_supplied_probe(&dynamic, evidence, 4, &plan, &summarize(&plan, cohort))
+        };
+        assert_eq!(check(&evidence, cohort.clone())?, Some("reader"), "world names alone are not proof");
+        let allocation = allocate_neural_registers(&dynamic.bind_sites(&plan.feasible[0].sites)?.into_physical()?, 4)?;
+        let bind = |evidence: &FitEvidence, cohort: &mut PlacementCohort| {
+            let (corpus, _) = source_corpus(evidence, &allocation, &plan.probes[0], cohort).unwrap();
+            cohort.worlds_sha256 = corpus_digest(&corpus).unwrap();
+        };
+        bind(&evidence, &mut cohort);
+        assert_eq!(check(&evidence, cohort.clone())?, None, "stock source tapes project to one installed bank");
+        evidence.physical_histories.tapes[3].spans[0].requested_bank = CartridgeBank::Base;
+        assert_eq!(check(&evidence, cohort.clone())?, Some("reader"), "changed cursors must not inherit their earlier proof");
+        bind(&evidence, &mut cohort);
+        assert_eq!(check(&evidence, cohort.clone())?, Some("reader"), "a bound but switched bank still needs the raw witness");
+
+        let static_ = authored(HostSpan::new(MountPolicy::PermanentStatic));
+        let plan = static_.placement_measurement_requests(topo, 4, None)?;
+        let study = summarize(&plan, cohort);
+        assert_eq!(first_unproven_supplied_probe(&static_, &FitEvidence::default(), 4, &plan, &study)?, None);
+        Ok(())
+    }
+
 }
