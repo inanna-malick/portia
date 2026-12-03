@@ -1,5 +1,7 @@
 """Verify live SwiGLU rows for Rust-allocated stage projections during forced token replay."""
 
+from collections import defaultdict
+from collections.abc import Callable
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
@@ -42,6 +44,30 @@ class Overlay:
     executable_sha256: str
     manifest: dict
     realization: Literal["runtime"] | InstalledNative
+
+
+@dataclass(frozen=True)
+class StageBankSwitch:
+    """A verified stage switch and the physical MLP coordinates it can change."""
+
+    activate: Callable[[str], str]
+    resolve: Callable[[str], str]
+    slots_by_layer: dict[int, tuple[int, ...]]
+
+    def __call__(self, requested: str) -> str:
+        return self.activate(self.resolve(requested))
+
+    @classmethod
+    def projected(cls, activate, resolve, manifest):
+        slots = defaultdict(set)
+        if manifest is not None:
+            for layer_map in manifest.get("banks", {}).values():
+                for layer, entries in layer_map.items():
+                    for entry in entries:
+                        slots[int(layer)].update(range(entry["slot_lo"], entry["slot_hi"]))
+            for native in manifest.get("native_slot_replacements", ()):
+                slots[native["layer_index"]].update(native["slot_indices"])
+        return cls(activate, resolve, {layer: tuple(sorted(ids)) for layer, ids in slots.items()})
 
 
 def read_mount(field: Field) -> Substrate | Overlay:

@@ -18,7 +18,7 @@ from ..wire import identifier, members, sha256
 from ..worker import ResidentCheckpoint, _atomic_write
 from .hooks import HOOKS, capture_receivers
 from .intervention import load_bases, read_deflation_bases
-from .mount import (InstalledNative, Overlay, Substrate, acquisition_resolver, checked_exported_stage_mount,
+from .mount import (StageBankSwitch, InstalledNative, Overlay, Substrate, acquisition_resolver, checked_exported_stage_mount,
                     checked_stage_mount, read_mount)
 from .placement import measure_probe
 
@@ -202,8 +202,7 @@ def measure_stage(request_path, response_path, *, checkpoint_path, device=None, 
     apply_mount = checked_exported_stage_mount if native_path is not None else checked_stage_mount
     with torch.inference_mode(), apply_mount(model, manifest) as (activate, readback):
         bases = load_bases(request, model.get_input_embeddings().weight.shape[1])
-        def mounted(bank):
-            return activate(resolve(bank))
+        mounted = StageBankSwitch.projected(activate, resolve, manifest)
 
         if placement_probe:
             histories, observation = measure_probe(Field(document), model, mounted, request, bases, observed)

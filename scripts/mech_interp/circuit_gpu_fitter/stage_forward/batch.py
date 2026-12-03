@@ -11,6 +11,10 @@ import torch.nn.functional as F
 
 from qwen_worker.siblings.common import _register_site_hook
 
+from .mount import StageBankSwitch
+from ...sql_organs.cursor_logits import contrast_token_ids, project_cursor_logits
+from .suffix_replay import replay_actuator_suffix
+
 
 def resolve_stage_batch_size(device: torch.device) -> int:
     raw = os.environ.get("PORTIA_STAGE_BATCH_SIZE", "").strip()
@@ -26,10 +30,31 @@ def resolve_stage_batch_size(device: torch.device) -> int:
 
 
 @dataclass(frozen=True)
+class _Triplet:
+    gate: torch.Tensor
+    up: torch.Tensor
+    down: torch.Tensor
+
+    def take(self, slots: torch.Tensor) -> _Triplet:
+        return _Triplet(
+            self.gate.index_select(0, slots),
+            self.up.index_select(0, slots),
+            self.down.index_select(1, slots),
+        )
+
+
+@dataclass(frozen=True)
+class _SlotDelta:
+    column: int
+    bank: _Triplet
+    base: _Triplet | None
+
+
+@dataclass(frozen=True)
 class _BankRoutingPlan:
     req_to_actual: dict[str, str]
     mux_bank_names: tuple[str, ...]
-    layer_bank_specs: dict[int, list[tuple[int, torch.Tensor, torch.Tensor, torch.Tensor]]]
+    layer_bank_specs: dict[int, list[_SlotDelta]]
 
 
 @dataclass(frozen=True)
@@ -46,15 +71,101 @@ class _ScheduleGroup:
         return len(self.flat_tokens)
 
 
-def _nonzero_signature(gw: torch.Tensor, uw: torch.Tensor, dw: torch.Tensor, keep: torch.Tensor):
-    if not bool(keep.any().item()):
-        return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-    g, u, d = gw[keep].double(), uw[keep].double(), dw[:, keep].double()
-    return (
-        g.sum().item(), g.square().sum().item(),
-        u.sum().item(), u.square().sum().item(),
-        d.sum().item(), d.square().sum().item(),
+def _swiglu_triplet(block) -> _Triplet | None:
+    mlp = getattr(block, "mlp", None)
+    projections = [getattr(mlp, name, None) for name in ("gate_proj", "up_proj", "down_proj")]
+    if (getattr(getattr(mlp, "config", None), "hidden_act", None) not in ("silu", "swish")
+            or any(type(p) is not torch.nn.Linear or p.bias is not None for p in projections)):
+        return None
+    gate, up, down = (p.weight.detach() for p in projections)
+    if (gate.shape != up.shape or down.shape != gate.shape[::-1]
+            or gate.dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+            or gate.dtype != up.dtype or gate.dtype != down.dtype
+            or gate.device != up.device or gate.device != down.device):
+        return None
+    return _Triplet(gate, up, down)
+
+
+def _slot_changes(base: _Triplet, bank: _Triplet) -> torch.Tensor:
+    # Slot identity is a gate row, an up row and the matching down column.
+    # Compare stored coefficients, not aggregate moments of native rows: a
+    # replacement can preserve sums/norms or erase a formerly nonzero slot.
+    def different(x, y):
+        dtype = {2: torch.int16, 4: torch.int32, 8: torch.int64}[x.element_size()]
+        return x.contiguous().view(dtype) != y.contiguous().view(dtype)
+
+    changed = (
+        different(base.gate, bank.gate).any(dim=1)
+        | different(base.up, bank.up).any(dim=1)
+        | different(base.down, bank.down).any(dim=0)
     )
+    return changed.nonzero().flatten()
+
+
+def _stage_delta(base: _Triplet, bank: _Triplet) -> tuple[_Triplet, _Triplet | None] | None:
+    changed = _slot_changes(base, bank)
+    if not changed.numel():
+        return None
+    original = base.take(changed)
+    # An all-zero gate or up row cannot emit, nor can a zero down
+    # column. Common widened slots need no subtraction.
+    can_emit = original.gate.any(dim=1) & original.up.any(dim=1) & original.down.any(dim=0)
+    return (bank.take(changed), original if bool(can_emit.any()) else None)
+
+
+def _same_geometry(a: _Triplet, b: _Triplet) -> bool:
+    return a.gate.shape == b.gate.shape and a.gate.dtype == b.gate.dtype and a.gate.device == b.gate.device
+
+
+def _verified_bank_edits(layers, activate, actual_to_req, base_actual):
+    candidates = {}
+    for layer, ids in activate.slots_by_layer.items():
+        if not ids:
+            continue
+        whole = _swiglu_triplet(layers[layer])
+        if whole is None:
+            return None
+        slots = torch.tensor(ids, dtype=torch.long, device=whole.gate.device)
+        candidates[layer] = (slots, whole.gate.shape, whole.take(slots))
+
+    edits = defaultdict(dict)
+    for actual, req in actual_to_req.items():
+        if actual == base_actual:
+            continue
+        if activate(req) != actual:
+            raise ValueError("stage switch activated a bank different from its resolved route")
+        for layer, (slots, shape, base) in candidates.items():
+            weights = _swiglu_triplet(layers[layer])
+            if weights is None or weights.gate.shape != shape or weights.gate.dtype != base.gate.dtype:
+                return None
+            if (delta := _stage_delta(base, weights.take(slots))) is not None:
+                edits[actual][layer] = delta
+    return edits
+
+
+def _generic_bank_edits(layers, activate, actual_to_req, base_actual):
+    # Legacy/test switches have no signed slot inventory. Compare the live
+    # coefficients exactly, but snapshot only one layer at a time, regardless
+    # of model size. Do not use this repeated-switch path for verified stages.
+    edits = defaultdict(dict)
+    for layer, block in enumerate(layers):
+        if activate("Base") != base_actual:
+            return None
+        base = _swiglu_triplet(block)
+        if base is None:
+            return None
+        base = _Triplet(base.gate.clone(), base.up.clone(), base.down.clone())
+        for actual, req in actual_to_req.items():
+            if actual == base_actual:
+                continue
+            if activate(req) != actual:
+                return None
+            bank = _swiglu_triplet(block)
+            if bank is None or not _same_geometry(base, bank):
+                return None
+            if (delta := _stage_delta(base, bank)) is not None:
+                edits[actual][layer] = delta
+    return edits
 
 
 def _resolve_bank_mux(layers, activate, unique_req_banks: list[str]) -> _BankRoutingPlan | None:
@@ -62,70 +173,39 @@ def _resolve_bank_mux(layers, activate, unique_req_banks: list[str]) -> _BankRou
         only_req = unique_req_banks[0]
         return _BankRoutingPlan({only_req: activate(only_req)}, (), {})
 
+    verified = isinstance(activate, StageBankSwitch)
+    if verified:
+        req_to_actual = {req: activate.resolve(req) for req in unique_req_banks}
+    else:
+        req_to_actual = {req: activate(req) for req in unique_req_banks}
+    actual_to_req = {actual: req for req, actual in req_to_actual.items()}
+    if len(actual_to_req) == 1:
+        activate(next(iter(actual_to_req.values())))
+        return _BankRoutingPlan(req_to_actual, (), {})
+
     base_actual = activate("Base")
-    zero_masks: list[torch.Tensor] = []
-    keep_masks: list[torch.Tensor] = []
-    base_sigs: list[tuple[float, ...]] = []
-    base_shapes: list[tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]] = []
-    for block in layers:
-        mlp = block.mlp
-        gw, uw, dw = mlp.gate_proj.weight, mlp.up_proj.weight, mlp.down_proj.weight
-        zmask = (gw.count_nonzero(dim=1) == 0) & (uw.count_nonzero(dim=1) == 0) & (dw.count_nonzero(dim=0) == 0)
-        keep = ~zmask
-        zero_masks.append(zmask)
-        keep_masks.append(keep)
-        base_sigs.append(_nonzero_signature(gw, uw, dw, keep))
-        base_shapes.append((tuple(gw.shape), tuple(uw.shape), tuple(dw.shape)))
-
-    req_to_actual: dict[str, str] = {}
-    actual_to_req: dict[str, str] = {}
-    bank_deltas: dict[str, dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]]] = {base_actual: {}}
-
-    for req_bank in unique_req_banks:
-        actual = activate(req_bank)
-        req_to_actual[req_bank] = actual
-        actual_to_req.setdefault(actual, req_bank)
-        if actual in bank_deltas:
-            continue
-        layer_deltas: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
-        for l_idx, block in enumerate(layers):
-            mlp = block.mlp
-            gw, uw, dw = mlp.gate_proj.weight, mlp.up_proj.weight, mlp.down_proj.weight
-            if (tuple(gw.shape), tuple(uw.shape), tuple(dw.shape)) != base_shapes[l_idx]:
-                activate("Base")
-                return None
-            if _nonzero_signature(gw, uw, dw, keep_masks[l_idx]) != base_sigs[l_idx]:
-                activate("Base")
-                return None
-            active = zero_masks[l_idx] & (
-                (gw.count_nonzero(dim=1) != 0)
-                | (uw.count_nonzero(dim=1) != 0)
-                | (dw.count_nonzero(dim=0) != 0)
-            )
-            if bool(active.any().item()):
-                layer_deltas[l_idx] = (
-                    gw[active].detach().clone(),
-                    uw[active].detach().clone(),
-                    dw[:, active].detach().clone(),
-                )
-        bank_deltas[actual] = layer_deltas
-
-    used_actuals = list(dict.fromkeys(req_to_actual[r] for r in unique_req_banks))
-    non_empty_actuals = [a for a in used_actuals if bank_deltas.get(a)]
-    if len(used_actuals) == 1:
-        activate(actual_to_req[used_actuals[0]])
-        return _BankRoutingPlan(req_to_actual, (), {})
-    if not non_empty_actuals:
+    edits_for = _verified_bank_edits if verified else _generic_bank_edits
+    try:
+        edits = edits_for(layers, activate, actual_to_req, base_actual)
+    finally:
         activate("Base")
-        return _BankRoutingPlan(req_to_actual, (), {})
+    if edits is None:
+        return None
+    names = tuple(edits)
+    layer_specs: dict[int, list[_SlotDelta]] = defaultdict(list)
+    for column, bank in enumerate(names):
+        for layer, (replacement, base) in edits[bank].items():
+            layer_specs[layer].append(_SlotDelta(column, replacement, base))
+    return _BankRoutingPlan(req_to_actual, names, dict(layer_specs))
 
-    activate("Base")
-    mux_bank_names = tuple(non_empty_actuals)
-    layer_bank_specs: dict[int, list[tuple[int, torch.Tensor, torch.Tensor, torch.Tensor]]] = {}
-    for col, bname in enumerate(mux_bank_names):
-        for l_idx, (wg, wu, wd) in bank_deltas[bname].items():
-            layer_bank_specs.setdefault(l_idx, []).append((col, wg, wu, wd))
-    return _BankRoutingPlan(req_to_actual, mux_bank_names, layer_bank_specs)
+
+def _slot_write(hidden: torch.Tensor, triplet: _Triplet) -> torch.Tensor:
+    x = hidden.to(dtype=triplet.gate.dtype)
+    slots = F.silu(F.linear(x, triplet.gate)) * F.linear(x, triplet.up)
+    # Keep the gate/up and activation rounding of a physically mounted
+    # SwiGLU. Subtract changed-slot writes before rounding the MLP output.
+    accumulation_dtype = torch.float64 if slots.dtype == torch.float64 else torch.float32
+    return F.linear(slots.to(accumulation_dtype), triplet.down.to(accumulation_dtype))
 
 
 @contextmanager
@@ -136,7 +216,7 @@ def _stage_batched_mux_scope(layers, plan: _BankRoutingPlan, state_box: list[tup
     num_banks = len(plan.mux_bank_names)
     handles = []
     try:
-        def _make_hook(specs: list[tuple[int, torch.Tensor, torch.Tensor, torch.Tensor]]):
+        def _make_hook(specs: list[_SlotDelta]):
             def _hook(_mod, args, out):
                 if not args or not specs:
                     return out
@@ -153,25 +233,25 @@ def _stage_batched_mux_scope(layers, plan: _BankRoutingPlan, state_box: list[tup
                     or cur_flags.shape[2] != num_banks
                 ):
                     raise ValueError("batched stage mux flags disagree with MLP activation shape")
-                acc_f32: torch.Tensor | None = None
+                acc_wide: torch.Tensor | None = None
                 any_applied: torch.Tensor | None = None
-                for col, wg, wu, wd in specs:
-                    if col not in present_cols:
+                for spec in specs:
+                    if spec.column not in present_cols:
                         continue
-                    mask_b = cur_flags[:, :, col].unsqueeze(-1)
-                    x_cast = x_in.to(dtype=wg.dtype)
-                    act = F.silu(F.linear(x_cast, wg)) * F.linear(x_cast, wu)
-                    v_delta = F.linear(act, wd).float()
-                    if acc_f32 is None:
-                        acc_f32 = out_t.float()
+                    mask_b = cur_flags[:, :, spec.column].unsqueeze(-1)
+                    v_delta = _slot_write(x_in, spec.bank)
+                    if spec.base is not None:
+                        v_delta = v_delta - _slot_write(x_in, spec.base)
+                    if acc_wide is None:
+                        acc_wide = out_t.to(v_delta.dtype)
                         any_applied = mask_b
                     else:
                         assert any_applied is not None
                         any_applied = any_applied | mask_b
-                    acc_f32 = torch.where(mask_b, acc_f32 + v_delta, acc_f32)
-                if acc_f32 is None or any_applied is None:
+                    acc_wide = torch.where(mask_b, acc_wide + v_delta, acc_wide)
+                if acc_wide is None or any_applied is None:
                     return out
-                acc = torch.where(any_applied, acc_f32.to(dtype=out_t.dtype), out_t)
+                acc = torch.where(any_applied, acc_wide.to(dtype=out_t.dtype), out_t)
                 return (acc,) + out[1:] if isinstance(out, tuple) else acc
 
             return _hook
@@ -197,6 +277,8 @@ def capture_receivers_batched(
     batch_size: int,
     observed_histories: list,
     rows: dict,
+    *,
+    actuator_turns=None,
 ) -> bool:
     """Execute `indices` in right-padded `[B, T_max]` batches. Returns False only if custom `activate` requires B=1."""
     unique_req_banks: list[str] = []
@@ -215,6 +297,8 @@ def capture_receivers_batched(
 
     # Validate all requested receiver hooks upfront before mutating state.
     all_hooks = sorted({hk for idx in indices for hk in wanted[idx]})
+    if actuator_turns is not None and (all_hooks or residual_turn is not None):
+        raise ValueError("actuator suffix replay only captures contrasts")
     with ExitStack() as probe_stack:
         for layer, kind in all_hooks:
             probe_stack.callback(register_receiver_hook(layers, layer, kind, lambda _v: None).remove)
@@ -321,6 +405,31 @@ def capture_receivers_batched(
             batch_rows = torch.arange(bsz, device=device, dtype=torch.long)
             cursors_dev = torch.tensor(cursors_list, device=device, dtype=torch.long)
 
+            def run_decoder():
+                return decoder(input_ids=inp_dev, attention_mask=amask_dev, position_ids=pos_dev, use_cache=False)
+
+            logit_lanes = [b for b, item in enumerate(batch_items) if item.need_logits]
+            logit_cursors = [cursors_list[b] for b in logit_lanes]
+            token_ids = contrast_token_ids(
+                spec for b in logit_lanes for idx in batch_items[b].member_indices for spec in contrasts[idx]
+            )
+
+            def record_logits(arm, out):
+                if not logit_lanes:
+                    return
+                cursor_hidden = out.last_hidden_state[logit_lanes, logit_cursors]
+                cursor_logits = project_cursor_logits(model.lm_head, cursor_hidden, token_ids)
+                for k, b in enumerate(logit_lanes):
+                    for idx in batch_items[b].member_indices:
+                        for spec in contrasts[idx]:
+                            name = spec["tensor"]
+                            key = (idx, name) if arm is None else (idx, arm, name)
+                            rows[key] = cursor_logits.margin(k, spec)
+
+            if actuator_turns is not None:
+                replay_actuator_suffix(layers, run_decoder, cursors_list, actuator_turns, record_logits)
+                continue
+
             def store(key, value):
                 if (
                     not isinstance(value, torch.Tensor)
@@ -353,34 +462,14 @@ def capture_receivers_batched(
 
                     cleanup.enter_context(_register_site_hook(layers[turn_layer], "resid_post", turn_at_cursors))
 
-                out = decoder(
-                    input_ids=inp_dev,
-                    attention_mask=amask_dev,
-                    position_ids=pos_dev,
-                    use_cache=False,
-                )
+                out = run_decoder()
                 if residual_turn is not None and applied != 1:
                     raise ValueError("placement turn must execute once at the registered cursor")
 
             if set(latest) != set(batch_hooks):
                 raise ValueError("forward did not consume the registered bank and receiver hooks")
 
-            logit_lanes = [b for b, item in enumerate(batch_items) if item.need_logits]
-            if logit_lanes:
-                logit_cursors = [cursors_list[b] for b in logit_lanes]
-                cursor_hidden = out.last_hidden_state[logit_lanes, logit_cursors]
-                cursor_logits = model.lm_head(cursor_hidden)
-                for k, b in enumerate(logit_lanes):
-                    logits_1d = cursor_logits[k]
-                    for idx in batch_items[b].member_indices:
-                        for spec in contrasts[idx]:
-                            plus, minus = spec["promote"], spec["suppress"]
-                            if max(max(plus), max(minus)) >= logits_1d.numel():
-                                raise ValueError("contrast token outside checkpoint logits")
-                            gain = logits_1d[plus].double().mean() - logits_1d[minus].double().mean()
-                            if not gain.isfinite().item():
-                                raise ValueError("nonfinite stage logit contrast")
-                            rows[idx, spec["tensor"]] = gain.reshape(1).cpu()
+            record_logits(None, out)
 
             for b, item in enumerate(batch_items):
                 for idx in item.member_indices:

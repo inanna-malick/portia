@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from bisect import bisect_right
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from hashlib import sha256
@@ -15,6 +16,8 @@ from portia_schemas.nursery_report import recorded_sql_socket_envelopes
 from worker_common.utf8_stream import IncrementalUtf8Decoder
 
 from mech_interp.branch_tree_xray.span_forward import _mount_bank_grad_safe
+
+from .cursor_logits import can_project_cursor_logits, project_cursor_logits
 
 
 def _index(number, length, label):
@@ -648,16 +651,24 @@ def replay_tape(model, mounter, manifest, tape, *, stop=None, observe=None):
 
 @torch.no_grad()
 def replay_token_spans(model, spans, mount, observed, *, logits_at=None, initial_cache=None):
-    """Replay each span, producing logits at the requested exclusive token cursors (all by default)."""
+    """Replay spans, optionally projecting selected IDs at exclusive token cursors.
+
+    By default all spans get full logits. A set or sequence selects full-logit
+    cursors. A mapping selects only the specified vocabulary IDs at each
+    cursor, exposed as `output.cursor_logits` when the native projection applies.
+    """
     decoder = None
     if logits_at is not None and type(model).__module__.startswith("transformers.") and not model.training:
         from transformers import Qwen3ForCausalLM, Qwen3_5ForCausalLM
 
         # The stock text wrappers call this same decoder and then apply lm_head.
         # Other implementations retain their own complete forward contract.
+        hooks = torch.nn.modules.module
         if (type(model) in (Qwen3ForCausalLM, Qwen3_5ForCausalLM) and "forward" not in vars(model)
-                and not model._forward_pre_hooks and not model._forward_hooks):
+                and not model._forward_pre_hooks and not model._forward_hooks
+                and not hooks._global_forward_hooks and not hooks._global_forward_pre_hooks):
             decoder = model.base_model
+    selective = isinstance(logits_at, Mapping)
     consumed = 0
     past = initial_cache
     output = None
@@ -670,7 +681,11 @@ def replay_token_spans(model, spans, mount, observed, *, logits_at=None, initial
         actual_bank = mount(bank)
         tokens = torch.tensor([ids], dtype=torch.long, device=device)
         consumed += len(ids)
-        if decoder is not None and consumed not in logits_at:
+        requested_ids = logits_at.get(consumed) if selective else None
+        if decoder is not None and requested_ids is not None and can_project_cursor_logits(model.lm_head):
+            output = decoder(input_ids=tokens, cache=past, use_cache=True)
+            output.cursor_logits = project_cursor_logits(model.lm_head, output.last_hidden_state[:, -1], requested_ids)
+        elif decoder is not None and consumed not in logits_at:
             output = decoder(input_ids=tokens, cache=past, use_cache=True)
         else:
             output = model(input_ids=tokens, **{cache_key: past}, use_cache=True, logits_to_keep=1)

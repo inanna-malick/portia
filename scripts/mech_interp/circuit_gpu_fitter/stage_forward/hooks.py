@@ -10,6 +10,9 @@ from worker_common.banks import _clone_past_key_values
 from ...model_hooks import _get_layers
 from .batch import capture_receivers_batched, resolve_stage_batch_size
 from .intervention import replay_history
+from .mount import StageBankSwitch
+from .suffix_replay import ACTUATOR_ARMS, supports_actuator_suffix
+from ...sql_organs.cursor_logits import CursorLogits, contrast_token_ids
 from ...sql_organs.operational_replay import replay_token_spans
 
 _DEFAULT_REPLAY_TOKEN_SPANS = replay_token_spans
@@ -92,6 +95,35 @@ def _hook(layers, layer, kind, callback):
 
 
 @torch.inference_mode()
+def capture_actuator_arms(model, activate, histories, contrast, turns):
+    """Measure three controls through a single scheduled stock-prefix traversal when supported."""
+    if (not histories or not isinstance(activate, StageBankSwitch)
+            or replay_token_spans is not _DEFAULT_REPLAY_TOKEN_SPANS or not forkable_text_model(model)
+            or any(history.get("intervention") is not None for history in histories)):
+        return None
+    layers = _get_layers(model)
+    if not supports_actuator_suffix(model, layers, turns.layer):
+        return None
+    batch_size = resolve_stage_batch_size(next(model.parameters()).device)
+    if batch_size < 1:
+        return None
+
+    indices = list(range(len(histories)))
+    observed, rows = [None] * len(histories), {}
+    wanted = {index: () for index in indices}
+    contrasts = {index: (contrast,) for index in indices}
+    if not capture_receivers_batched(
+        model, layers, _hook, activate, indices, histories, wanted, contrasts, None, batch_size, observed, rows,
+        actuator_turns=turns,
+    ):
+        return None
+    return observed, {
+        arm: torch.stack([rows[index, arm, contrast["tensor"]] for index in contrast["history_indices"]])
+        for arm in ACTUATOR_ARMS
+    }
+
+
+@torch.inference_mode()
 def capture_receivers(model, activate, inputs, histories, *, bases=None, family=None, logit_contrasts=(),
                       residual_turn=None, initial_cache=None):
     """Replay each unique registered history once and collect its requested raw hook rows."""
@@ -157,15 +189,12 @@ def capture_receivers(model, activate, inputs, histories, *, bases=None, family=
             else:
                 recorded.append({"requested_bank": label["requested_bank"], "bank": bank, "token_ids": ids})
             if consumed == total_tokens:
-                for spec in contrasts[index]:
-                    logits = output.logits[0, -1]
-                    plus, minus = spec["promote"], spec["suppress"]
-                    if max(max(plus), max(minus)) >= logits.numel():
-                        raise ValueError("contrast token outside checkpoint logits")
-                    gain = logits[plus].double().mean() - logits[minus].double().mean()
-                    if not gain.isfinite().item():
-                        raise ValueError("nonfinite stage logit contrast")
-                    rows[index, spec["tensor"]] = gain.reshape(1).cpu()
+                if specs := contrasts[index]:
+                    logits = getattr(output, "cursor_logits", None)
+                    if logits is None:
+                        logits = CursorLogits(output.logits[:, -1])
+                    for spec in specs:
+                        rows[index, spec["tensor"]] = logits.margin(0, spec)
                 for key, row in latest.items():
                     if not row.numel() or not torch.isfinite(row).all().item():
                         raise ValueError(f"nonfinite or empty receiver {key}")
@@ -191,7 +220,7 @@ def capture_receivers(model, activate, inputs, histories, *, bases=None, family=
 
                 cleanup.enter_context(_register_site_hook(layers[layer], "resid_post", turn_at_cursor))
             with replay_history(layers, history, bases or {}, family) as spans:
-                logits_at = (total_tokens,) if contrasts[index] else ()
+                logits_at = {total_tokens: contrast_token_ids(contrasts[index])} if contrasts[index] else ()
                 replay(model, spans, activate, observed, logits_at=logits_at)
             if residual_turn is not None and applied != 1:
                 raise ValueError("placement turn must execute once at the registered cursor")

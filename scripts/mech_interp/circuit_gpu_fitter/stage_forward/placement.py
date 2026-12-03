@@ -1,4 +1,5 @@
 """Measure a Rust-allocated placement probe at the observed final cursor of each signed tape."""
+from functools import partial
 import hashlib
 import math
 import struct
@@ -10,7 +11,8 @@ from ...model_hooks import _get_layers
 from ..placement import DegenerateSensorReadout, _direction_digest, _sensor, _signed_unembedding
 from ..wire import identifier, members, sha256
 from .batch import resolve_stage_batch_size
-from .hooks import capture_receivers, forkable_text_model, observed_prefix
+from .hooks import capture_actuator_arms, capture_receivers, forkable_text_model, observed_prefix
+from .suffix_replay import ACTUATOR_ARMS, ActuatorTurns
 
 
 def _paired_sensor(residual, histories, pairs):
@@ -84,7 +86,7 @@ def _unit(vector):
     return vector / norm
 
 
-def _actuator(capture, model, activate, histories, layer, contrast):
+def _actuator(capture, model, activate, histories, layer, contrast, *, capture_suffix=None):
     members(contrast, {"promote", "suppress"})
     table = model.get_output_embeddings().weight
     promote, suppress = (contrast.get(side).uint(table.shape[0] - 1) for side in ("promote", "suppress"))
@@ -118,17 +120,21 @@ def _actuator(capture, model, activate, histories, layer, contrast):
             "suppress": [suppress],
             "history_indices": list(range(len(histories))),
         }
-        control = None
-        for arm in ("stock", "turn", "sham"):
-            edit = None if arm == "stock" else (layer, lambda state, sham=(arm == "sham"): rotated(state, sham))
-            replay, rows = capture([], histories, logit_contrasts=[field_all], residual_turn=edit)
-            if control is not None and control != replay:
-                raise ValueError("placement controls were measured under different banks or cursors")
-            control = replay
-            margins = rows["margin"]
+        measured = capture_suffix(field_all, ActuatorTurns(layer, rotated)) if capture_suffix is not None else None
+        if measured is None:
+            control, by_arm = None, {}
+            for arm in ACTUATOR_ARMS:
+                edit = None if arm == "stock" else (layer, lambda state, sham=(arm == "sham"): rotated(state, sham))
+                replay, rows = capture([], histories, logit_contrasts=[field_all], residual_turn=edit)
+                if control is not None and control != replay:
+                    raise ValueError("placement controls were measured under different banks or cursors")
+                control = replay
+                by_arm[arm] = rows["margin"]
+            measured = control, by_arm
+        observed, by_arm = measured
+        for arm, margins in by_arm.items():
             for i, history in enumerate(histories):
                 samples.setdefault(history["world_id"], {}).setdefault(arm + "_margin", []).append(margins[i])
-        observed = control
     else:
         field = {"tensor": "margin", "promote": [promote], "suppress": [suppress], "history_indices": [0]}
         for history in histories:
@@ -139,7 +145,7 @@ def _actuator(capture, model, activate, histories, layer, contrast):
                 tail = {**history, "spans": spans[-1:]}
             world = samples.setdefault(history["world_id"], {})
             control = None
-            for arm in ("stock", "turn", "sham"):
+            for arm in ACTUATOR_ARMS:
                 edit = None if arm == "stock" else (layer, lambda state, sham=(arm == "sham"): rotated(state, sham))
                 initial = cache if arm == "sham" else _clone_past_key_values(cache)
                 (replay,), rows = capture([], [tail], logit_contrasts=[field], residual_turn=edit, initial_cache=initial)
@@ -192,6 +198,9 @@ def measure_probe(envelope, model, activate, forward, bases, mount):
             raise ValueError("semantic sensor requires pairs of signed cursors")
         observed, measurement = _readability(capture, histories, int(site), pairs)
     else:
-        observed, measurement = _actuator(capture, model, activate, histories, int(site), envelope.get("contrast"))
+        observed, measurement = _actuator(
+            capture, model, activate, histories, int(site), envelope.get("contrast"),
+            capture_suffix=partial(capture_actuator_arms, model, activate, histories),
+        )
     return observed, {"probe": probe.obj(), "upstream_executable_sha256": mount.get("executable_sha256"),
                       "measurement": measurement}
