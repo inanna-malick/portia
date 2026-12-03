@@ -53,6 +53,14 @@ def crate_fixture_exports(package):
             name = "guest_launch_sources",
             srcs = ["src/gym_cmd/execution/task.rs", "src/lab_cli/flight_cli.rs", "src/flight_cmd/actions/fork.rs"],
         )
+    elif package == "portia-cli":
+        for suite, files in {
+            "postthink": ["precommitment.py", "resident_trace.py"],
+            "relational": ["relational.py"],
+            "semantic": ["margin.py", "semantic.py"],
+            "transport": ["transport.py"],
+        }.items():
+            source_refs(name = suite + "_fixtures", srcs = ["tests/fit_fixtures/" + file for file in files])
 
 def compile_inputs(package, target_name, kind):
     """Map original input artifacts into rustc's repository-shaped source tree."""
@@ -90,41 +98,81 @@ def compile_inputs(package, target_name, kind):
         inputs[src] = package_name() + "/" + src
     return inputs
 
-_SCRIPTS = ["//:worker_scripts"]
-_PY_TESTS = _SCRIPTS + ["//:worker_test_scripts"]
-# The fitter also locates scripts by physically walking up from the *compiler*
-# library's manifest directory when called from a CLI or lab executable.
+_WORKER_COMMON = ["//:worker_common", "//:capture_schemas"]
+_QWEN = _WORKER_COMMON + ["//:qwen_stdio", "//:qwen_worker"]
+_INKLING_MODULES = ["//:inkling_stdio", "//:inkling_worker", "//:inkling_lab"]
+_INKLING = _WORKER_COMMON + _INKLING_MODULES
+# The fitter walks up from the compiler library's manifest directory, even
+# when launched from the CLI or lab. Its physical stage imports Qwen modules.
 _FITTER_MANIFEST = "//crates/compiler/portia-compiler:cargo_manifest"
-_LAB_FIXTURES = ["//:example_databases", "//:nursery_banks", _LAB + ":local_fixture_files", _TOKENIZER, _FITTER_MANIFEST]
-_LAB_DATA = _PY_TESTS + _LAB_FIXTURES
-_CLI_TESTS = _PY_TESTS + [":local_fixture_files", _FITTER_MANIFEST]
+_FITTER = _QWEN + ["//:circuit_gpu_fitter", "//:stage_forward_modules", _FITTER_MANIFEST]
+_STOCK_STAGE = _FITTER + ["//:stage_forward_fixture", "//:sql_tokenizer_fixture"]
+_LAB_FIXTURES = ["//:example_databases", "//:nursery_banks", _LAB + ":local_fixture_files", _TOKENIZER]
 _CARTRIDGES = ["//:shipped_cartridges"]
+_ENTRYPOINTS = ["//:python_project", "//:qwen_stdio", "//:inkling_stdio"]
 
-# Keys match Cargo's test target names. A library unit harness can run tests
-# from every module compiled under cfg(test), including nested child processes.
-_RUNTIME = {
-    "portia-arch": {"unit": _CARTRIDGES},
+# Empty lists run a Python stub or a tool written into the action's own temporary
+# directory. They still need the configured interpreter and process limits.
+_PYTHON_RUNTIME = {
     "portia-cli": {
-        "unit": _CLI_TESTS + _CARTRIDGES + ["//:cli_sqlite_templates", ":portia-cli-bin_workspace"],
-        "dynamic_bank_mount": _CLI_TESTS,
-        "fit_publication": _CLI_TESTS + ["//crates/worlds/portia-wsm:local_fixture_files"],
-        "grammar_release": _CLI_TESTS,
-        "live_postgres_driver_suite": _SCRIPTS,
-        "live_postgres_multi_db_suite": _SCRIPTS + _CARTRIDGES,
-        "macos_and_cwd_launch_suite": _CLI_TESTS + [_TOKENIZER],
-        "portable_linux_package_suite": ["//:portable_packager"],
-        "postthink_staged": _LAB_DATA + [":local_fixture_files"] + _OPERATOR_COMMANDS.values(),
-        "relational_publication": _CLI_TESTS,
-        "rpc_breakpoint_and_cancel_suite": _SCRIPTS + _CARTRIDGES,
-        "rpc_multi_session_suite": _SCRIPTS + _CARTRIDGES,
-        "semantic_publication": _CLI_TESTS + [_SURGEON + ":local_fixture_files"],
-        "session_unix_socket_cli_suite": _SCRIPTS + _CARTRIDGES,
-        "transport_publication": _CLI_TESTS,
-        "workmanlike_real_sqlite_suite": _SCRIPTS + _CARTRIDGES + ["//:example_databases"],
+        "unit": _FITTER + _INKLING_MODULES + _CARTRIDGES + ["//:python_project", "//:cli_sqlite_templates", ":portia-cli-bin_workspace"],
+        "dynamic_bank_mount": _QWEN,
+        "fit_publication": _FITTER + ["//:compiled_writer_fixture", "//crates/worlds/portia-wsm:local_fixture_files"],
+        "grammar_release": [],
+        "live_postgres_driver_suite": [],
+        "live_postgres_multi_db_suite": _CARTRIDGES,
+        "macos_and_cwd_launch_suite": [_TOKENIZER],
+        "postthink_staged": _STOCK_STAGE + _LAB_FIXTURES + [":postthink_fixtures"] + _OPERATOR_COMMANDS.values(),
+        "relational_publication": _FITTER + [":relational_fixtures"],
+        "rpc_breakpoint_and_cancel_suite": _CARTRIDGES,
+        "rpc_multi_session_suite": _CARTRIDGES,
+        "semantic_publication": _FITTER + [":semantic_fixtures", _SURGEON + ":local_fixture_files"],
+        "session_unix_socket_cli_suite": _CARTRIDGES,
+        "transport_publication": _FITTER + [":transport_fixtures"],
+        "workmanlike_real_sqlite_suite": _CARTRIDGES + ["//:example_databases"],
     },
     "portia-compiler": {
-        "unit": _SCRIPTS + [":local_fixture_files", _SURGEON + ":local_fixture_files"],
-        "model_identity_suite": _SCRIPTS,
+        "unit": _FITTER + [":local_fixture_files", _SURGEON + ":local_fixture_files"],
+        "model_identity_suite": _WORKER_COMMON + ["//:garak_eval"],
+    },
+    "portia-exo-lab": {
+        "flight_microscope_e2e": _INKLING + ["//:stage_forward_modules", "//:inkling_xray", _FITTER_MANIFEST],
+        "gym_partition_trace_and_bisect_proptest": _INKLING + ["//:inkling_checkpoint_fixture"],
+    },
+    "portia-lab": {
+        "unit": [dep for dep in _STOCK_STAGE if dep != "//:capture_schemas"] + _INKLING_MODULES + _LAB_FIXTURES + ["//:lab_schema_templates", "//:shipped_08b_base_cartridge"],
+        "alternative_valid_agent_suite": _LAB_FIXTURES + ["//:sql_tokenizer_fixture"],
+        "playtest_result_cursor": ["//:example_databases", "//:nursery_banks"],
+    },
+    "portia-rpc": {"unit": _CARTRIDGES},
+    "portia-runtime": {
+        "unit": _ENTRYPOINTS,
+        "live_python_inkling_worker_seam": _INKLING,
+        "protocol_and_lifecycle_tests": _ENTRYPOINTS,
+        "rust_python_wire_roundtrip_proptest": _INKLING,
+        "wsm_qwen_python_wire_seam": _QWEN,
+    },
+    "portia-worlds-extra": {"rust_ast_worker_bridge": []},
+    "portia-wsm": {
+        "unit": [],
+        "wsm_bf16_silence_and_custody_suite": _QWEN,
+        "wsm_custody_and_reducer_suite": [],
+        "wsm_custody_real_scorer_formats_suite": [],
+        "wsm_epoch_stream_and_mux_suite": [],
+        "wsm_harvest_and_scorer_parity_suite": [],
+        "wsm_independent_renderer_suite": [],
+        "wsm_live_worker_stream_cue_and_bf16_suite": _QWEN,
+        "wsm_multibank_mux_and_custody_suite": _FITTER,
+        "wsm_mux_and_custody_suite": _QWEN,
+        "wsm_stream_resume_and_coverage_suite": [],
+    },
+    "safetensors-surgeon": {"hf_qwen35": [":local_fixture_files"]},
+}
+
+_RUNTIME = {
+    "portia-arch": {"unit": _CARTRIDGES},
+    "portia-cli": {"portable_linux_package_suite": ["//:portable_packager"]},
+    "portia-compiler": {
         "qwen35_safetensors_e2e_suite": _CARTRIDGES + ["//:three_act_archive"],
         "wsm_carrier_and_bf16_zero_suite": _CARTRIDGES,
         "wsm_lowered_plan_and_guards_suite": _CARTRIDGES,
@@ -134,34 +182,13 @@ _RUNTIME = {
         "proptest_coords_and_wire": _CARTRIDGES,
         "workspace_tier_dag_and_hygiene_suite": ["//:hygiene_sources"],
     },
-    "portia-exo-lab": {
-        "flight_microscope_e2e": _PY_TESTS + [_FITTER_MANIFEST],
-        "gym_manifest_and_verifier_suite": [":guest_launch_sources"],
-        "gym_partition_trace_and_bisect_proptest": _PY_TESTS,
-    },
+    "portia-exo-lab": {"gym_manifest_and_verifier_suite": [":guest_launch_sources"]},
     "portia-garak": {"unit": ["//:garak_cartridge"], "wsm_garak_direct_rmsnorm_suite": ["//:garak_cartridge"]},
-    "portia-lab": {
-        "unit": _LAB_FIXTURES + ["//:lab_worker_scripts", "//:lab_schema_templates", "//:worker_test_scripts", "//:shipped_08b_base_cartridge"],
-        "alternative_valid_agent_suite": _LAB_DATA,
-        "playtest_result_cursor": _LAB_DATA,
-    },
     "portia-nursery": {
         "unit": ["//:example_databases", ":local_fixture_files"],
         "procedural_sql_suite": ["//:example_databases", ":portfolio_regression"],
     },
-    "portia-rpc": {"unit": _SCRIPTS + _CARTRIDGES},
-    "portia-runtime": {
-        "unit": _PY_TESTS,
-        "live_python_inkling_worker_seam": _PY_TESTS,
-        "protocol_and_lifecycle_tests": _PY_TESTS,
-        "rust_python_wire_roundtrip_proptest": _PY_TESTS,
-        "wsm_qwen_python_wire_seam": _PY_TESTS,
-    },
-    "portia-worlds-extra": {
-        "category_partition_firewall_suite": ["//:example_databases"],
-        "rust_ast_worker_bridge": _PY_TESTS,
-    },
-    "safetensors-surgeon": {"hf_qwen35": [":local_fixture_files"]},
+    "portia-worlds-extra": {"category_partition_firewall_suite": ["//:example_databases"]},
 }
 
 # These harnesses spawn child tools or measure wall-clock performance while
@@ -178,12 +205,11 @@ _PROCESS_SUITES = {
 
 def runtime_inputs(package, target_name, kind):
     suite = target_name if kind == "test" else kind
-    deps = _RUNTIME.get(package, {}).get(suite, [])
-    if package == "portia-wsm" and kind in ["unit", "test"]:
-        deps = _SCRIPTS
+    python_suites = _PYTHON_RUNTIME.get(package, {})
+    python = suite in python_suites
+    deps = python_suites.get(suite) if python else _RUNTIME.get(package, {}).get(suite, [])
     env = {}
     runner = None
-    python = "//:worker_scripts" in deps or "//:lab_worker_scripts" in deps or (package == "safetensors-surgeon" and suite == "hf_qwen35")
     guest = package == "portia-sandbox" and kind in ["unit", "test"]
     if python or guest or suite in _PROCESS_SUITES.get(package, []):
         env["RUST_TEST_THREADS"] = "2"
@@ -212,6 +238,8 @@ def runtime_inputs(package, target_name, kind):
         runner = "//build/fixtures:python_bytecode_test"
         for variable, target in _OPERATOR_COMMANDS.items():
             env[variable] = "$(location " + target + ")"
+    if package == "safetensors-surgeon" and suite == "hf_qwen35":
+        runner = "//build/fixtures:python_bytecode_test"
     if suite == "workspace_tier_dag_and_hygiene_suite":
         runner = "//build/fixtures:offline_cargo_test"
         cargo_home = read_root_config("nix", "test_cargo_home")

@@ -13,20 +13,11 @@ export_file(name = "deepswe_split", src = "scripts/inkling_lab/assets/deepswe_11
 export_file(name = "standard_nursery_bank", src = "artifacts/nursery_bank/eval_standard_216n.json", mode = "reference", visibility = ["PUBLIC"])
 export_file(name = "portable_packager", src = "scripts/package_portable_linux_bins.sh", mode = "reference", visibility = ["PUBLIC"])
 
-_WORKER_SCRIPTS = ["pyproject.toml", "uv.lock"] + glob(
-    ["scripts/**/*.py", "scripts/**/*.json", "scripts/**/*.lark"],
-    exclude = ["scripts/tests/**"],
-)
 _LAB_SCHEMA_TEMPLATES = [
     "scripts/portia_schemas/_json.py",
     "scripts/portia_schemas/capture_and_plan.py",
 ]
-source_refs(name = "worker_scripts", srcs = _WORKER_SCRIPTS, visibility = ["PUBLIC"])
-source_refs(
-    name = "lab_worker_scripts",
-    srcs = [path for path in _WORKER_SCRIPTS if path not in _LAB_SCHEMA_TEMPLATES],
-    visibility = ["PUBLIC"],
-)
+source_refs(name = "capture_schemas", srcs = _LAB_SCHEMA_TEMPLATES, visibility = ["PUBLIC"])
 filegroup(
     name = "lab_schema_templates",
     srcs = _LAB_SCHEMA_TEMPLATES,
@@ -34,9 +25,41 @@ filegroup(
     visibility = ["PUBLIC"],
 )
 
+source_refs(name = "python_project", srcs = ["pyproject.toml", "uv.lock"], visibility = ["PUBLIC"])
+source_refs(name = "qwen_stdio", srcs = ["scripts/portia_qwen_stdio_worker.py"], visibility = ["PUBLIC"])
+source_refs(name = "inkling_stdio", srcs = ["scripts/portia_inkling_stdio_worker.py"], visibility = ["PUBLIC"])
+source_refs(name = "worker_common", srcs = glob(["scripts/worker_common/**/*.py", "scripts/portia_schemas/*.py"], exclude = _LAB_SCHEMA_TEMPLATES), visibility = ["PUBLIC"])
+source_refs(name = "qwen_worker", srcs = glob(["scripts/qwen_worker/**/*.py"]), visibility = ["PUBLIC"])
+source_refs(name = "inkling_worker", srcs = glob(["scripts/inkling_worker/**/*.py", "scripts/inkling_worker/**/*.lark"]), visibility = ["PUBLIC"])
+source_refs(name = "inkling_lab", srcs = glob(["scripts/inkling_lab/**/*.py", "scripts/inkling_lab/assets/*.json"]), visibility = ["PUBLIC"])
+source_refs(name = "circuit_gpu_fitter", srcs = glob(["scripts/mech_interp/circuit_gpu_fitter/**/*.py"]), visibility = ["PUBLIC"])
+
+# Importing stage_forward loads model hooks, operational tape readers and the
+# branch-tree package. Scope rendering and the workbench have separate entry points.
 source_refs(
-    name = "worker_test_scripts",
-    srcs = glob(["scripts/tests/**"], exclude = ["**/__pycache__/**", "**/*.pyc"]),
+    name = "stage_forward_modules",
+    srcs = glob([
+        "scripts/mech_interp/__init__.py", "scripts/mech_interp/activation_sidecar.py",
+        "scripts/mech_interp/branch_tree_xray/*.py", "scripts/mech_interp/frontier_db/*.py",
+        "scripts/mech_interp/model_hooks/*.py", "scripts/mech_interp/scopes/__init__.py",
+        "scripts/mech_interp/scopes/dark_atlas_scope.py", "scripts/mech_interp/scopes/subspace.py",
+        "scripts/mech_interp/sql_organs/__init__.py", "scripts/mech_interp/sql_organs/operational_replay.py",
+        "scripts/mech_interp/sql_organs/wire_templates.py",
+    ]),
+    visibility = ["PUBLIC"],
+)
+source_refs(name = "inkling_xray", srcs = glob(["scripts/mech_interp/inkling_xray/*.py"]), visibility = ["PUBLIC"])
+source_refs(name = "garak_eval", srcs = ["scripts/garak_lab/scoring/eval_lib.py"], visibility = ["PUBLIC"])
+source_refs(name = "sql_tokenizer_fixture", srcs = ["scripts/tests/hf_release/sql_tokenizer.py"], visibility = ["PUBLIC"])
+source_refs(name = "inkling_checkpoint_fixture", srcs = ["scripts/tests/inkling/wave1/checkpoint.py"], visibility = ["PUBLIC"])
+source_refs(name = "compiled_writer_fixture", srcs = ["scripts/tests/mech_interp/test_compiled_writer_workbench.py"], visibility = ["PUBLIC"])
+source_refs(
+    name = "stage_forward_fixture",
+    srcs = [
+        "scripts/tests/__init__.py", "scripts/tests/circuit_gpu_fitter/__init__.py",
+        "scripts/tests/circuit_gpu_fitter/test_stage_forward.py", "scripts/tests/hf_release/__init__.py",
+        "scripts/tests/hf_release/payload_read.py",
+    ],
     visibility = ["PUBLIC"],
 )
 
