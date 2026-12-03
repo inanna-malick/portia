@@ -151,7 +151,7 @@ pub(in super::super) fn realize_allocated_stances<D: crate::ir::lowered_plan::Pl
     input: &Path,
     plan: &LoweredCircuitPlan<D>,
     options: &CategoryCompileOptions,
-    capture: &mut BoundCapture,
+    capture: &mut BoundCapture<'_>,
     prepared: &PreparedFit,
     groups: &BTreeSet<usize>,
     staged_axes: &std::collections::BTreeMap<String,Vec<f64>>,

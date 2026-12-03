@@ -580,20 +580,20 @@ pub(super) fn collect_rot_obs(
     Ok(())
 }
 
-pub(super) struct BoundCapture {
+pub(super) struct BoundCapture<'a> {
     pub receipt: SidecarBindingReceipt,
-    pub matrices: SidecarRowMatrices,
+    pub matrices: std::borrow::Cow<'a, SidecarRowMatrices>,
 }
 
 pub(super) fn bind_sidecar_if_present<D>(
     input_json: &Path,
     spec: &CategoryCompileOptions,
     plan: &LoweredCircuitPlan<D>,
-) -> Result<Option<BoundCapture>> {
+) -> Result<Option<BoundCapture<'static>>> {
     bind_capture_bindings(input_json,spec,&plan.sidecar_bindings)
 }
 
-pub(super) fn bind_capture_bindings(input_json:&Path,spec:&CategoryCompileOptions,bindings:&[SidecarBindingReceipt])->Result<Option<BoundCapture>> {
+pub(super) fn bind_capture_bindings(input_json:&Path,spec:&CategoryCompileOptions,bindings:&[SidecarBindingReceipt])->Result<Option<BoundCapture<'static>>> {
     let Some(ref sc_rel) = spec.activations_safetensors else {
         anyhow::ensure!(
             bindings.is_empty()
@@ -659,7 +659,7 @@ pub(super) fn bind_capture_bindings(input_json:&Path,spec:&CategoryCompileOption
             }
         }
     }
-    Ok(Some(BoundCapture { receipt, matrices }))
+    Ok(Some(BoundCapture { receipt, matrices: std::borrow::Cow::Owned(matrices) }))
 }
 
 #[inline]

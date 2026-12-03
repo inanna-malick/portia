@@ -241,8 +241,22 @@ impl FitEvidence {
         deployed: bool,
     ) -> Result<()> {
         let selection = SensorPairs::resolve(program, self, alloc)?;
+        selection.bind_targets(&self.physical_histories, alloc, stage, registry, histories, deployed)
+    }
+}
+
+impl SensorPairs {
+    pub(crate) fn bind_targets(
+        &self,
+        source_histories: &PhysicalFitHistories,
+        alloc: &RegisterAllocationPlan,
+        stage: &CaptureStageSpec,
+        registry: &mut CaptureRegistry,
+        histories: &[InputHistories],
+        deployed: bool,
+    ) -> Result<()> {
         for w in &alloc.allocated_wires {
-            let Some(pairs) = selection.0.get(&w.label) else {
+            let Some(pairs) = self.0.get(&w.label) else {
                 continue;
             };
             if !stage.receiver_groups.contains(&w.coalesce_group_id) {
@@ -277,7 +291,7 @@ impl FitEvidence {
             let fixed = deployed
                 .then(|| registry.target_direction(&w.label, layer, &[], positive.hidden_dim()))
                 .transpose()?;
-            let fit = measure(pairs, &self.physical_histories, &rows, fixed)?;
+            let fit = measure(pairs, source_histories, &rows, fixed)?;
             registry.bind_target_direction(&w.label, layer, fit.axis)?;
         }
         Ok(())

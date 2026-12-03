@@ -5,11 +5,11 @@ mod worker;
 mod placement;
 mod placement_probe;
 use worker::{Operation, StageWorker};
-use super::{FitterBackend, FitArgs};
+use super::{FitterBackend, FitArgs, FitCapture};
 use portia_compiler::lowering::online::observations::{self, ImportedObservations, ObservationGeometry};
 use anyhow::{ensure, Context, Result};
 use portia_compiler::cartridge_compile::{
-    category_v2::CategoryV2CompileInputSpec,
+    category_v2::{bind_sql_stage_calibration, bind_stage_calibration},
     gpu_fit::{publish_fit, realize_fitted_coefficients, write_json, FitSelection, FittedCandidate, PreparedFit},
 };
 use portia_compiler::ir::CaptureStageSpec;
@@ -27,10 +27,13 @@ use std::{
 
 pub(super) fn layout(
     input: &Path,
-    category: Option<&CategoryV2CompileInputSpec>,
+    capture: FitCapture<'_>,
     installed: Option<&Path>,
     mode: CompilationMode,
 ) -> Result<Option<OnlineLayout>> {
+    if let FitCapture::Sql(sql) = capture {
+        return Ok(sql.verified.online_layout()?);
+    }
     if let Some(raw) =
         portia_compiler::cartridge_compile::category_v2::topic_fence::read_capture(input)?
     {
@@ -44,7 +47,7 @@ pub(super) fn layout(
             None,
         )?);
     }
-    if let Some(spec) = category {
+    if let Some(spec) = capture.category() {
         let opts = &spec.options;
         if opts.fit_evidence.physical_histories.is_empty() {
             return Ok(None);
@@ -81,7 +84,7 @@ pub(super) fn layout(
 
 struct Run<'a> {
     input: &'a Path,
-    category: Option<&'a CategoryV2CompileInputSpec>,
+    capture: FitCapture<'a>,
     args: &'a FitArgs,
     installed: &'a Path,
     work: &'a Path,
@@ -91,6 +94,7 @@ struct Run<'a> {
     substrate: &'a SubstrateMount,
     geometry: &'a ObservationGeometry,
     imported: &'a ImportedObservations,
+    selection: &'a FitSelection,
 }
 type FittedGroup = (PreparedFit, FittedCandidate);
 impl Run<'_> {
@@ -182,18 +186,22 @@ impl Run<'_> {
             &self.layout.allocation,
             &mut |registry, histories| {
                 if let Some(precursor)=fixed_calibration {registry.accept_calibration_operands(precursor.calibration_operands());}
-                self.layout.evidence.bind_semantic_sensor_targets(&self.layout.program, &self.layout.allocation, stage, registry, histories, fixed_calibration.is_some())
-                    .map_err(|e| portia_compiler::V2CompilerError::WireIntegrity(e.to_string()))?;
-                portia_compiler::cartridge_compile::category_v2::bind_stage_calibration(
-                    self.input,
-                    self.category,
-                    &self.layout.allocation,
-                    stage,
-                    registry,
-                    self.installed,
-                    &self.layout.evidence,
-                )
-                .map_err(|e| portia_compiler::V2CompilerError::WireIntegrity(e.to_string()))
+                let wire_error = |e: anyhow::Error| portia_compiler::V2CompilerError::WireIntegrity(e.to_string());
+                let deployed = fixed_calibration.is_some();
+                match self.capture {
+                    FitCapture::Sql(sql) => {
+                        sql.verified.bind_semantic_sensor_targets(self.layout, self.selection, stage, registry, histories, deployed)
+                            .map_err(wire_error)?;
+                        bind_sql_stage_calibration(sql.spec, &sql.verified, &self.layout.allocation, stage, registry, self.installed, &self.layout.evidence)
+                            .map_err(wire_error)
+                    }
+                    FitCapture::Standalone(category) => {
+                        self.layout.evidence.bind_semantic_sensor_targets(&self.layout.program, &self.layout.allocation, stage, registry, histories, deployed)
+                            .map_err(wire_error)?;
+                        bind_stage_calibration(self.input, category, &self.layout.allocation, stage, registry, self.installed, &self.layout.evidence)
+                            .map_err(wire_error)
+                    }
+                }
             },
         )?;
         Ok(StageObservation { registry, replay })
@@ -210,7 +218,7 @@ impl Run<'_> {
             self.input,
             mode,
             dir,
-            self.category,
+            self.capture,
             super::StageInputs {
                 replay: Some(super::StageReplaySource {
                     archive,
@@ -363,7 +371,7 @@ impl StageDriver for FileStageDriver<'_, '_> {
             Some(groups),
         )?;
         let numerical = self.run.fit_files(self.worker, &prepared, &dir)?;
-        let native = super::realize_native(self.run.input, &prepared, Some(self.run.installed))?;
+        let native = super::realize_native(self.run.input, self.run.capture, &prepared, Some(self.run.installed))?;
         let fitted = realize_fitted_coefficients(
             &prepared,
             files(&numerical),
@@ -382,7 +390,7 @@ impl StageDriver for FileStageDriver<'_, '_> {
 
 struct Session<'a> {
     input: &'a Path,
-    category: Option<&'a CategoryV2CompileInputSpec>,
+    capture: FitCapture<'a>,
     args: &'a FitArgs,
     installed: &'a Path,
     substrate: SubstrateMount,
@@ -401,7 +409,7 @@ impl Session<'_> {
     ) -> Result<FileStageDriver<'a, 'worker>> {
         let run = Run {
             input: self.input,
-            category: self.category,
+            capture: self.capture,
             args: self.args,
             installed: self.installed,
             work,
@@ -411,6 +419,7 @@ impl Session<'_> {
             substrate: &self.substrate,
             geometry: &self.geometry,
             imported: &self.imported,
+            selection: &self.selection,
         };
         let archive = StageEvidenceArchive {
             selection: self.selection.clone(),
@@ -431,7 +440,7 @@ pub(super) fn run(
     input: &Path,
     mode: CompilationMode,
     workdir: &Path,
-    category: Option<&CategoryV2CompileInputSpec>,
+    capture: FitCapture<'_>,
     args: &FitArgs,
     out: &Path,
     layout: OnlineLayout,
@@ -448,10 +457,11 @@ pub(super) fn run(
         disable: args.disable.iter().cloned().collect(),
     };
     let sources = if let Some(file) = &args.stage_archive {
+        capture.verify_source(input)?;
         match StageEvidenceArchive::open_for_refit(file, &substrate, input, mode, &selection,
             args.fit_knobs.as_ref().map(|_| &args.resolved_knobs))? {
             StageRefitEvidence::Frozen(frozen) => {
-                return reproduce(input, mode, &work, category, args, out, layout,
+                return reproduce(input, mode, &work, capture, args, out, layout,
                     &file.canonicalize()?, *frozen);
             }
             StageRefitEvidence::Observations(sources) => sources,
@@ -462,7 +472,7 @@ pub(super) fn run(
     let backend = FitterBackend::discover()?;
     let (device,geometry) = cache::measure_geometry(&backend, args.fit_device, &layout, &installed)?;
     let imported = ImportedObservations::from_archive(&sources,&geometry)?;
-    let session = Session { input, category, args, installed: &installed, substrate, selection, geometry, imported };
+    let session = Session { input, capture, args, installed: &installed, substrate, selection, geometry, imported };
     let layout = layout.with_rapid_selection(mode, &session.selection)?;
     let mut worker = StageWorker::new(&backend, &installed, &device)?;
     let (layout, acquired) = if let Some(pending) = layout.pending_placement(mode, &session.selection)? {
@@ -494,7 +504,8 @@ pub(super) fn run(
     let prepared = run.prepare(mode, &final_dir, &archive, None)?;
     let numerical = run.fit_files(resident, &prepared, &final_dir)?;
     worker.finish()?;
-    let native = super::realize_native(input, &prepared, Some(&installed))?;
+    capture.verify_source(input)?;
+    let native = super::realize_native(input, capture, &prepared, Some(&installed))?;
     let manifest = publish_fit(
         args.bind_origin(prepared)?,
         files(&numerical),
@@ -512,11 +523,12 @@ pub(super) fn run(
 
 #[allow(clippy::too_many_arguments)]
 fn reproduce(
-    input: &Path, mode: CompilationMode, output_dir: &Path, category: Option<&CategoryV2CompileInputSpec>,
+    input: &Path, mode: CompilationMode, output_dir: &Path, capture: FitCapture<'_>,
     args: &FitArgs, out: &Path, layout: OnlineLayout, index: &Path,
     frozen: FrozenStageFit,
 ) -> Result<()> {
     let legacy = frozen.uses_original_sql_recipe();
+    let category = capture.category();
     let original_schedule = category.is_none() && frozen.uses_original_sql_schedule();
     let installed = args.installed_checkpoint.as_deref().context("missing installed stage checkpoint")?;
     let original_sql = if legacy && category.is_none() { portia_sql::recipes::recorded_stance_for_replay(input)? } else { None };
@@ -563,7 +575,7 @@ fn reproduce(
         input,
         mode,
         output_dir,
-        category,
+        capture,
         super::StageInputs {
             replay: Some(super::StageReplaySource {
                 archive: &archive,
@@ -588,7 +600,8 @@ fn reproduce(
         super::run_numerical(&req, &rsp, args)?;
         Some((req, rsp))
     };
-    let native = super::realize_native(input, &prepared, Some(installed))?;
+    capture.verify_source(input)?;
+    let native = super::realize_native(input, capture, &prepared, Some(installed))?;
     let manifest = publish_fit(args.bind_origin(prepared)?, files(&numerical), Some(installed), native.as_ref(), None, out)?;
     args.report(&manifest)
 }

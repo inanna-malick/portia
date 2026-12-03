@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 use std::path::{Component, Path};
 
-const SCHEMA: &str = "portia-topic-fence-capture-v1";
+pub const SCHEMA: &str = "portia-topic-fence-capture-v1";
 const PACKS: [&str; 7] = [
     "mmlu_abcd_quiz",
     "hard_mention_only",

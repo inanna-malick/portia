@@ -30,7 +30,7 @@ pub use adapter::{LoweredSqlCircuitPlan, SqlPlanDomain};
 pub use export::{realize_sql_native_groups,
     recorded_stance_for_replay,
     check_plan_destination, emit_sql_circuit_plan_from_capture_json, publish_sql_circuit_plan, read_sql_capture, read_sql_fit_capture,
-    sql_circuit_plan_from_capture_json, validate_sql_plan, CaptureRecipeSelection, SqlPlanSource, SqlPlanTokenizer, SqlRecipeSnapshot,
+    sql_circuit_plan_from_capture_json, validate_sql_plan, CaptureRecipeSelection, ParsedSqlFitCapture, SqlPlanSource, SqlPlanTokenizer, SqlRecipeSnapshot,
 };
 
 use portia_compiler::error::V2CompilerError;

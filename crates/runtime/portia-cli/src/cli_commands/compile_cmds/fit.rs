@@ -2,6 +2,8 @@
 pub(super) mod pin_projection;
 mod staged;
 mod native_source;
+mod capture;
+use capture::{CaptureEnvelope, FitCapture, SqlFitSession};
 use anyhow::{ensure, Context, Result};
 use portia_compiler::cartridge_compile::category_v2::CategoryV2CompileInputSpec;
 use portia_compiler::cartridge_compile::gpu_fit::{
@@ -124,11 +126,14 @@ fn prepare_for_stage(
     path: &Path,
     mode: CompilationMode,
     dir: &Path,
-    category: Option<&CategoryV2CompileInputSpec>,
+    capture: FitCapture<'_>,
     stage: StageInputs<'_>,
     installed: Option<&Path>,
     knobs: &FitKnobs,
 ) -> Result<PreparedFit> {
+    if let FitCapture::Sql(sql) = capture {
+        return sql.prepare(mode, dir, stage, knobs);
+    }
     let StageInputs { replay, groups } = stage;
     if let Some(raw) =
         portia_compiler::cartridge_compile::category_v2::topic_fence::read_capture(path)?
@@ -158,7 +163,7 @@ fn prepare_for_stage(
             replay.and_then(|source| source.layout),
         );
     }
-    if let Some(spec) = category {
+    if let Some(spec) = capture.category() {
         let plan = spec.plan.lowered();
         let options = &spec.options;
         let scoped_gates = spec.validate_scoped_siblings(path)?;
@@ -247,10 +252,12 @@ fn read_fit_knobs(path: &Path, output: &Path, mode: FitMode) -> Result<FitKnobs>
     Ok(knobs)
 }
 
-fn realize_native(input:&Path,prepared:&PreparedFit,installed:Option<&Path>)->Result<Option<NativeRealization>> {
+fn realize_native(input:&Path,capture:FitCapture<'_>,prepared:&PreparedFit,installed:Option<&Path>)->Result<Option<NativeRealization>> {
     if prepared.native_groups.is_empty() {return Ok(None);}
     let installed=installed.context("native physical groups require the installed checkpoint")?;
-    let candidate=if portia_compiler::cartridge_compile::is_category_v2_compile_input(input)? {
+    let candidate=if let FitCapture::Sql(sql) = capture {
+        sql.realize_native(prepared, installed)?
+    } else if capture.category().is_some() {
         portia_compiler::cartridge_compile::category_v2::realize_native_groups(input,prepared,&prepared.native_groups,installed)?
     } else {portia_sql::recipes::realize_sql_native_groups(input,prepared,&prepared.native_groups,installed)?};
     Ok(Some(candidate))
@@ -265,8 +272,17 @@ pub(super) fn compile(input: &Path, out: &Path, args: &FitArgs, mode: FitMode, r
         parsed = FitArgs { resolved_knobs: knobs, ..args.clone() };
         &parsed
     } else { args };
+    let source = std::fs::read(input)
+        .with_context(|| format!("failed reading compile input {}", input.display()))?;
+    let envelope: CaptureEnvelope<'_> = serde_json::from_slice(&source)
+        .with_context(|| format!("failed parsing compile input JSON {}", input.display()))?;
+    let sql = envelope.sql().then(|| portia_sql::recipes::ParsedSqlFitCapture::parse(input, &source)).transpose()?;
     if read_only {
-        let spec=portia_sql::recipes::read_sql_capture(input)?;
+        let standalone;
+        let spec = if let Some(sql) = &sql { sql.spec() } else {
+            standalone = portia_sql::recipes::read_sql_capture(input)?;
+            &standalone
+        };
         ensure!(spec.obligations.as_ref().is_some_and(|obs| obs.iter().all(|ob| ob.expected_mode!=Some(portia_core::Mode::Write))), "read-only publication requires a captured SQL plan with write obligations excluded");
     }
     let dir = out
@@ -280,8 +296,7 @@ pub(super) fn compile(input: &Path, out: &Path, args: &FitArgs, mode: FitMode, r
             "fit output overwrites the source capture"
         );
     }
-    let category = if portia_compiler::cartridge_compile::is_category_v2_compile_input(input)? {
-        let source = std::fs::read(input)?;
+    let category = if envelope.category() {
         let spec: CategoryV2CompileInputSpec = serde_json::from_slice(&source)?;
         if spec
             .plan
@@ -332,21 +347,35 @@ pub(super) fn compile(input: &Path, out: &Path, args: &FitArgs, mode: FitMode, r
         None
     };
     // Source proof is reconstructed before any fit can consume the installed recurrent host.
-    let bound = native_source::install_for_overlay(input,out,category.as_ref(),args,mode)?;
+    let bound = native_source::install_for_overlay(
+        input, out, category.as_ref(), sql.as_ref().map(|source| &source.spec().fit_evidence), args, mode,
+    )?;
     let args = bound.as_ref().unwrap_or(args);
+    let sql_artifacts;
+    let sql_session;
+    let capture = if let Some(sql) = sql {
+        let (spec, plan, sidecar) = sql.authenticate(input, args.installed_checkpoint.as_deref(), mode.into())?;
+        sql_artifacts = (spec, plan);
+        sql_session = SqlFitSession::bind(input, &source, &sql_artifacts.0, &sql_artifacts.1, sidecar)?;
+        FitCapture::Sql(&sql_session)
+    } else {
+        FitCapture::Standalone(category.as_ref())
+    };
+    drop(source);
     std::fs::create_dir_all(dir)?;
     if args.emit_fit_request {
         let prepared = prepare_for_stage(
             input,
             mode.into(),
             dir,
-            category.as_ref(),
+            capture,
             StageInputs::default(),
             args.installed_checkpoint.as_deref(),
             &args.resolved_knobs,
         )?;
         prepared.check_output(out, args.installed_checkpoint.as_deref(), &[])?;
         ensure!(!prepared.request.stages.is_empty(), "native-only compilation does not issue a numerical request");
+        capture.verify_source(input)?;
         return write_json(out, &prepared.request);
     }
     let saved;
@@ -360,7 +389,7 @@ pub(super) fn compile(input: &Path, out: &Path, args: &FitArgs, mode: FitMode, r
                 r.parent()
                     .filter(|p| !p.as_os_str().is_empty())
                     .unwrap_or(Path::new(".")),
-                category.as_ref(),
+                capture,
                 StageInputs::default(),
                 args.installed_checkpoint.as_deref(),
                 &args.resolved_knobs,
@@ -380,12 +409,12 @@ pub(super) fn compile(input: &Path, out: &Path, args: &FitArgs, mode: FitMode, r
                 .prefix("run-")
                 .tempdir_in(work)?
                 .keep();
-            if let Some(layout)=staged::layout(input,category.as_ref(),args.installed_checkpoint.as_deref(),mode.into())? {
+            if let Some(layout)=staged::layout(input,capture,args.installed_checkpoint.as_deref(),mode.into())? {
                 if let Some(file) = &args.stage_archive {
                     let file = file.canonicalize()?;
                     native_source::protect(out, file.parent().context("stage archive requires a parent directory")?)?;
                 }
-                return staged::run(input,mode.into(),&saved,category.as_ref(),args,out,layout);
+                return staged::run(input,mode.into(),&saved,capture,args,out,layout);
             }
             ensure!(args.stage_archive.is_none(), "--stage-archive requires registered stage histories");
             ensure!(!selected,"--enable/--disable require registered online physical stage histories");
@@ -396,14 +425,15 @@ pub(super) fn compile(input: &Path, out: &Path, args: &FitArgs, mode: FitMode, r
                 input,
                 mode.into(),
                 &saved,
-                category.as_ref(),
+                capture,
                 StageInputs::default(),
                 args.installed_checkpoint.as_deref(),
                 &args.resolved_knobs,
             )?;
             prepared.check_output(out, args.installed_checkpoint.as_deref(), &[])?;
             if prepared.request.stages.is_empty() {
-                let native=realize_native(input,&prepared,args.installed_checkpoint.as_deref())?;
+                capture.verify_source(input)?;
+                let native=realize_native(input,capture,&prepared,args.installed_checkpoint.as_deref())?;
                 let manifest=publish_fit(args.bind_origin(prepared)?,None,args.installed_checkpoint.as_deref(),native.as_ref(),None,out)?;
                 args.report(&manifest)?;
                 return Ok(());
@@ -413,7 +443,8 @@ pub(super) fn compile(input: &Path, out: &Path, args: &FitArgs, mode: FitMode, r
             (req, rsp, prepared)
         }
     };
-    let native=realize_native(input,&prepared,args.installed_checkpoint.as_deref())?;
+    capture.verify_source(input)?;
+    let native=realize_native(input,capture,&prepared,args.installed_checkpoint.as_deref())?;
     let manifest=publish_fit(args.bind_origin(prepared)?,Some((&request,&response)),args.installed_checkpoint.as_deref(),native.as_ref(),None,out)?;
     args.report(&manifest)
 }

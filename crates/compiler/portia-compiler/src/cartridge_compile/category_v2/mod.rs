@@ -9,10 +9,11 @@
 mod controls;
 mod native_replace;
 mod physical;
+pub use physical::realize_verified_native_groups;
 pub mod stance_capture;
 pub mod topic_fence;
 pub(crate) use physical::registered_leaf;
-pub use physical::{bind_stage_calibration, realize_bound_native_groups, realize_native_groups, CategoryCircuitEvidence};
+pub use physical::{bind_sql_stage_calibration, bind_stage_calibration, realize_bound_native_groups, realize_native_groups, CategoryCircuitEvidence};
 mod scoped;
 pub use scoped::VerifiedScopedGates;
 mod slot_fit;
@@ -373,7 +374,7 @@ fn emit_widened_or_dynamic_bundle(
 
 pub type StanceGuardSummary = BTreeMap<String, BTreeMap<crate::discovery::epistemic::stance::StanceDomain, crate::discovery::epistemic::stance::StanceGuardOutcomes>>;
 
-fn resolve_stance_obligations(input_json: &Path, spec: &CategoryCompileOptions, mut capture: Option<&mut spec::BoundCapture>, obligations: &mut [CategorySlotObligationSpec]) -> Result<StanceGuardSummary> {
+fn resolve_stance_obligations(input_json: &Path, spec: &CategoryCompileOptions, mut capture: Option<&mut spec::BoundCapture<'_>>, obligations: &mut [CategorySlotObligationSpec]) -> Result<StanceGuardSummary> {
     let mut scaffold_guard_outcomes = BTreeMap::new();
     for ob in obligations {
         if let Some(stance) = &ob.contrastive_stance {
@@ -505,7 +506,7 @@ fn evaluate(input_json: &Path, raw: &str, spec: CategoryCompileOptions, plan: Pl
     });
 
     let mut capture = bind_sidecar_if_present(input_json, &spec, plan)?;
-    spec.validate_scoped_rows(capture.as_ref().map(|c| &c.matrices))?;
+    spec.validate_scoped_rows(capture.as_ref().map(|c| c.matrices.as_ref()))?;
 
     if spec.slot_obligations.iter().any(|ob| ob.contrastive_stance.is_some()) {
         anyhow::ensure!(matches!(plan.placement, CircuitPlacementKind::StaticHfSafetensors {
@@ -565,7 +566,7 @@ fn evaluate(input_json: &Path, raw: &str, spec: CategoryCompileOptions, plan: Pl
         spec.use_strict_pre_divergence_cursors,
         &spec.sibling_pairs,
     )?;
-    let sc_mats = capture.as_ref().map(|capture| &capture.matrices);
+    let sc_mats = capture.as_ref().map(|capture| capture.matrices.as_ref());
     let sc_rcpt = capture.as_ref().map(|capture| &capture.receipt);
     let geom = hydrate_top_level_geometry(
         &spec,

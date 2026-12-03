@@ -1,6 +1,8 @@
 use super::LoweredSqlCircuitPlan;
 use anyhow::{ensure, Context, Result};
+use portia_compiler::cartridge_compile::gpu_fit::VerifiedActivationSidecar;
 use portia_compiler::cartridge_compile::CompileCartridgeInputSpec;
+use portia_compiler::wire::fitting::CompilationMode;
 use std::path::Path;
 use std::{fs, io::ErrorKind};
 
@@ -47,7 +49,7 @@ pub fn recorded_stance_for_replay(path: &Path) -> Result<Option<LoweredSqlCircui
 pub fn read_sql_fit_capture(
     path: &Path,
     installed: Option<&Path>,
-    mode: portia_compiler::wire::fitting::CompilationMode,
+    mode: CompilationMode,
 ) -> Result<(CompileCartridgeInputSpec, LoweredSqlCircuitPlan)> {
     let mut plan = None;
     let mut spec = CompileCartridgeInputSpec::read_with_plan_validator(path, |raw, spec| {
@@ -57,6 +59,68 @@ pub fn read_sql_fit_capture(
         Ok(())
     })?;
     let mut plan = plan.context("missing authored SQL fit plan")?;
+    bind_sql_readouts(path, &mut spec, &mut plan, |spec, authored| {
+        spec.hydrate_fit_readouts_for(path, installed, mode, |name| authored.contains(name))
+    })?;
+    Ok((spec, plan))
+}
+
+/// Parsed source for a resident SQL compile. Native-source admission can inspect
+/// its obligations before the installed checkpoint is chosen.
+pub struct ParsedSqlFitCapture {
+    spec: CompileCartridgeInputSpec,
+    plan: LoweredSqlCircuitPlan,
+}
+
+impl ParsedSqlFitCapture {
+    /// Decode the exact JSON bytes the caller will bind to the fit.
+    pub fn parse(path: &Path, bytes: &[u8]) -> Result<Self> {
+        let spec: CompileCartridgeInputSpec =
+            serde_json::from_slice(bytes).with_context(|| format!("failed to parse {path:?}"))?;
+        let plan = (|| {
+            let raw = spec.lowered_circuit_plan.as_ref().context("missing authored SQL fit plan")?;
+            let decoded = decode_recorded_plan(raw)?;
+            validate_measured_obligations(&decoded, &spec, false)?;
+            Ok::<_, anyhow::Error>(decoded)
+        })().with_context(|| format!("invalid lowered_circuit_plan in {path:?}"))?;
+        Ok(Self { spec, plan })
+    }
+
+    pub fn spec(&self) -> &CompileCartridgeInputSpec {
+        &self.spec
+    }
+
+    /// Carry the verified tensor snapshot from readout hydration into fitting.
+    pub fn authenticate(
+        mut self,
+        path: &Path,
+        installed: Option<&Path>,
+        mode: CompilationMode,
+    ) -> Result<(CompileCartridgeInputSpec, LoweredSqlCircuitPlan, VerifiedActivationSidecar)> {
+        let [binding] = self.plan.lowered().sidecar_bindings.as_slice() else {
+            anyhow::bail!("fitting requires one raw and logically bound activation archive");
+        };
+        let sidecar = VerifiedActivationSidecar::open(path, binding)?;
+        bind_sql_readouts(path, &mut self.spec, &mut self.plan, |spec, authored| {
+            spec.hydrate_fit_readouts_with_bound_sidecar(path, installed, mode, |name| authored.contains(name), &sidecar)
+        })?;
+        // Commands keep the measured readouts and signed source metadata, while
+        // the snapshot owns the tensor archive. Do not retain a second hydrated
+        // activation/geometry copy for the lifetime of a staged compile.
+        self.spec.activations.clear();
+        self.spec.residuals = None;
+        self.spec.background_activations = None;
+        self.spec.compiler_weight_geometry = None;
+        Ok((self.spec, self.plan, sidecar))
+    }
+}
+
+fn bind_sql_readouts(
+    path: &Path,
+    spec: &mut CompileCartridgeInputSpec,
+    plan: &mut LoweredSqlCircuitPlan,
+    hydrate: impl FnOnce(&mut CompileCartridgeInputSpec, &std::collections::BTreeSet<String>) -> Result<()>,
+) -> Result<()> {
     for rule in plan.orient_router.margin_assists.keys() {
         if let Some(ob) = spec.obligations.iter().flatten().find(|ob| ob.obligation_id == rule.as_str()) {
             ensure!(
@@ -88,9 +152,8 @@ pub fn read_sql_fit_capture(
     if !spec.fit_evidence.physical_histories.is_empty() || plan.stance.as_ref().is_some_and(|s| s.motor_rails.is_some()) {
         plan.verify_motor_rails(motor_layers)?;
     }
-    spec.hydrate_fit_readouts_for(path, installed, mode, |name| authored.contains(name))?;
-    project_decision_readouts(&plan, &mut spec.fit_evidence)?;
-    Ok((spec, plan))
+    hydrate(spec, &authored)?;
+    project_decision_readouts(plan, &mut spec.fit_evidence)
 }
 
 /// A headwind twin uses one failed and one completed thought from the same world.

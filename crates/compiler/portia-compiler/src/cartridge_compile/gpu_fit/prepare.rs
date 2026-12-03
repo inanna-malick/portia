@@ -3,14 +3,16 @@ mod availability;
 mod knobs;
 pub use knobs::{FitKnobs, LeafKnobs, OperationKnobs};
 mod selection;
+mod source;
 mod support;
 pub use selection::FitSelection;
+pub use source::{VerifiedActivationSidecar, VerifiedFitSource};
 mod verification;
 use super::*;
 use crate::cartridge_compile::{
     MountTarget, PipeSlotObligationSpec, SlotRange, TensorPipeCaptureResponse,
 };
-use crate::ir::lowered_plan::{bind_and_verify_activation_sidecar, PlanDomain, SidecarRowMatrices};
+use crate::ir::lowered_plan::{PlanDomain, SidecarRowMatrices};
 use crate::ir::regalloc::allocate_neural_registers;
 use crate::ir::{LoweredCircuitPlan, Organ};
 use crate::lowering::online::RapidSemantics;
@@ -37,6 +39,12 @@ pub struct FitSource<'a, D> {
     pub placement: Option<&'a crate::wire::placement::PlacementMeasurements>,
     pub obligations: &'a [PipeSlotObligationSpec],
     pub scoped_gates: super::super::category_v2::VerifiedScopedGates,
+}
+
+impl<D> Clone for FitSource<'_, D> {
+    fn clone(&self) -> Self {
+        Self { scoped_gates: self.scoped_gates.clone(), ..*self }
+    }
 }
 
 pub(super) fn selectors(
@@ -163,57 +171,70 @@ pub fn prepare_fit_at_with_knobs<D:PlanDomain+Serialize>(source:&FitSource<'_,D>
     native_leaves:&BTreeSet<String>,active_groups:Option<&BTreeSet<usize>>,stage_directory:Option<&Path>,knobs:&FitKnobs,
     layout: Option<&crate::lowering::online::OnlineLayout>,
 )->Result<PreparedFit>{
+    validate_prepare_mode(mode, active_groups, knobs)?;
+    VerifiedFitSource::bind(source.clone())?.prepare_at(
+        mode, request_dir, native_leaves, active_groups, stage_directory, knobs, layout, None,
+    )
+}
+
+fn validate_prepare_mode(mode: CompilationMode, active_groups: Option<&BTreeSet<usize>>, knobs: &FitKnobs) -> Result<()> {
     ensure!(knobs.is_empty() || mode == CompilationMode::WindTunnelRapid, "fit knobs require WindTunnelRapid");
     ensure!(active_groups.is_none() || mode == CompilationMode::WindTunnelRapid, "a partial allocation cannot seal a release");
-    let plan = source.plan;
-    plan.validate_v2()?;
-    let topo = plan
-        .topology
-        .as_ref()
-        .context("fitting requires measured checkpoint topology")?;
-    ensure!(
-        !source.checkpoint_revision.trim().is_empty(),
-        "missing physical checkpoint revision"
-    );
-    let program = plan
-        .fitting
-        .as_ref()
-        .context("lowered circuit has no fitting program or predeclared pack inventory")?;
-    if let Some(routes) = &plan.bank_routing {
-        routes.validate()?;
-        if let Some(archive) = &source.evidence.stage_replay {
-            for history in &archive.histories {
-                history.verify_requested_banks(routes)?;
-            }
+    Ok(())
+}
+
+impl<D: PlanDomain + Serialize> VerifiedFitSource<'_, D> {
+    /// Prepare one physical batch or final release against the bound source.
+    /// Replacement replay is temporary and cannot replace the signed capture histories.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_at(&self, mode: CompilationMode, request_dir: &Path,
+        native_leaves: &BTreeSet<String>, active_groups: Option<&BTreeSet<usize>>, stage_directory: Option<&Path>, knobs: &FitKnobs,
+        layout: Option<&crate::lowering::online::OnlineLayout>, stage_replay: Option<&crate::lowering::StageEvidenceArchive>,
+    ) -> Result<PreparedFit> {
+        validate_prepare_mode(mode, active_groups, knobs)?;
+        if let Some(archive) = stage_replay {
+            let mut overlay = self.stage_evidence.borrow_mut();
+            let evidence = overlay.get_or_insert_with(|| self.source.evidence.clone());
+            evidence.stage_replay = Some(archive.clone());
+            let prepared = prepare_verified(self, evidence, mode, request_dir, native_leaves, active_groups, stage_directory, knobs, layout);
+            evidence.stage_replay = None;
+            prepared
+        } else {
+            prepare_verified(self, self.source.evidence, mode, request_dir, native_leaves, active_groups, stage_directory, knobs, layout)
         }
     }
-    let [binding] = plan.sidecar_bindings.as_slice() else {
-        bail!("fitting requires one raw and logically bound activation archive")
-    };
-    let path = source
-        .input
-        .parent()
-        .unwrap_or(Path::new("."))
-        .join(&binding.sidecar_rel_path)
-        .canonicalize()?;
-    let (_, geometry) = bind_and_verify_activation_sidecar(
-        &path,
-        Some(&binding.raw_safetensors_sha256),
-        Some(&binding.logical_capture_sha256),
-    )?;
-    source.evidence.validate_payload_readouts()?;
-    source.evidence.verify_semantic_binding(geometry.get("semantic_history_sha256").map(Vec::as_slice))?;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_verified<D: PlanDomain + Serialize>(verified: &VerifiedFitSource<'_, D>,
+    source_evidence: &FitEvidence, mode: CompilationMode, request_dir: &Path,
+    native_leaves: &BTreeSet<String>, active_groups: Option<&BTreeSet<usize>>, stage_directory: Option<&Path>, knobs: &FitKnobs,
+    layout: Option<&crate::lowering::online::OnlineLayout>,
+) -> Result<PreparedFit> {
+    let source = &verified.source;
+    let plan = source.plan;
+    let topo = plan.topology.as_ref().expect("verified fit topology");
+    let program = plan.fitting.as_ref().expect("verified fitting program");
+    if let Some(archive) = &source_evidence.stage_replay {
+        ensure!(archive.plan_sha256 == verified.plan_sha256
+            && archive.checkpoint_config_sha256 == topo.compatibility.checkpoint_config_sha256(),
+            "staged archive differs from the pinned plan or checkpoint");
+        if let Some(routes) = &plan.bank_routing {
+            for history in &archive.histories { history.verify_requested_banks(routes)?; }
+        }
+    }
+    let binding = verified.capture_binding();
+    let geometry = verified.geometry();
     let circuit = plan
         .circuit
         .as_ref()
         .or_else(|| plan.domain_spec.embedded_circuit())
         .context("tensor fitting requires the declared circuit")?;
-    let plan_sha256 = digest(&serde_json::to_vec(plan)?);
+    let plan_sha256 = &verified.plan_sha256;
     let (physical, profile) = match layout {
         Some(layout) => {
-            ensure!(layout.widened_slots == source.widened_slots && layout.checkpoint.revision == source.checkpoint_revision,
-                "stage placement budget or checkpoint differs from the capture");
-            layout.fit_binding(circuit, source.placement, &plan_sha256, active_groups.is_some())?
+            verified.verify_layout(layout)?;
+            layout.fit_binding(circuit, source.placement, plan_sha256, active_groups.is_some())?
         }
         None => circuit.physical_for_compile(crate::ir::placement::CompilePlacement::captured(source.placement, source.widened_slots, None))?,
     };
@@ -225,11 +246,11 @@ pub fn prepare_fit_at_with_knobs<D:PlanDomain+Serialize>(source:&FitSource<'_,D>
         );
     }
     let allocation = allocate_neural_registers(&physical, source.widened_slots)?;
-    let selection = source.evidence.stage_replay.as_ref().map(|a| a.selection.clone()).unwrap_or_default();
+    let selection = source_evidence.stage_replay.as_ref().map(|a| a.selection.clone()).unwrap_or_default();
     let rapid_semantics = layout.map_or(RapidSemantics::default(), |layout| layout.rapid_semantics());
     let scoped_rapid = mode == CompilationMode::WindTunnelRapid && rapid_semantics == RapidSemantics::ScopedLeaf;
     let omitted = if scoped_rapid {
-        source.evidence.rapid_omitted_leaves(&allocation, &selection)?
+        source_evidence.rapid_omitted_leaves(&allocation, &selection)?
     } else {
         BTreeSet::new()
     };
@@ -244,16 +265,16 @@ pub fn prepare_fit_at_with_knobs<D:PlanDomain+Serialize>(source:&FitSource<'_,D>
     if let Some(receipt) = &profile {
         crate::ir::placement::verify_selected_allocation(receipt, &allocation)?;
     }
-    let effective = knobs.apply(&physical, &allocation, source.widened_slots, program, source.evidence)?;
+    let effective = knobs.apply(&physical, &allocation, source.widened_slots, program, source_evidence)?;
     let (physical, allocation, program, evidence, schedule) = match &effective {
         Some(value) => (std::borrow::Cow::Borrowed(&value.circuit), value.allocation.clone(), &value.program, &value.evidence, value.circuit.capture_plan()?),
-        None => (physical, allocation, program, source.evidence, schedule),
+        None => (physical, allocation, program, source_evidence, schedule),
     };
     if rapid_semantics == RapidSemantics::FrozenCoalesced {
         let archive = evidence.stage_replay.as_ref().context("historical Rapid semantics require a frozen archive")?;
         ensure!(mode == CompilationMode::WindTunnelRapid && active_groups.is_none()
             && archive.frozen_executable_sha256.is_some() && !archive.fit_batches.is_empty()
-            && archive.plan_sha256 == plan_sha256 && archive.allocation_sha256 == allocation.physical_sha256()?,
+            && &archive.plan_sha256 == plan_sha256 && archive.allocation_sha256 == allocation.physical_sha256()?,
             "historical Rapid semantics require the frozen executable and original allocation");
     }
     crate::lowering::online::margin::payload::verify_registration(evidence, &allocation)?;
@@ -262,13 +283,8 @@ pub fn prepare_fit_at_with_knobs<D:PlanDomain+Serialize>(source:&FitSource<'_,D>
     registered_native.extend(allocation.allocated_wires.iter().filter(|w|
         crate::cartridge_compile::category_v2::registered_leaf(evidence,w)).map(|w|w.label.clone()));
     let native_leaves=&registered_native;
-    let source_dir = source
-        .input
-        .canonicalize()?
-        .parent()
-        .context("missing capture parent")?
-        .to_owned();
-    let stage_dir=stage_directory.unwrap_or(&source_dir).canonicalize()?;
+    let source_dir = verified.source_path.parent().context("missing capture parent")?;
+    let stage_dir=stage_directory.unwrap_or(source_dir).canonicalize()?;
     let mut outcomes = BTreeMap::new();
     let mut stages = Vec::new();
     let mut allocated = BTreeMap::new();
@@ -290,14 +306,20 @@ pub fn prepare_fit_at_with_knobs<D:PlanDomain+Serialize>(source:&FitSource<'_,D>
         ensure!(groups.iter().all(|&group|group < allocation.coalesced_groups.len()), "stage request names an unknown physical group");
     }
 
-    let sensors = super::operations::semantic::sensors::SensorPairs::resolve(program, evidence, &allocation)?;
+    let sensors = if effective.is_some() {
+        // Knobs are applied after source authentication. Use their exact projected
+        // inputs rather than treating a modified FitEvidence as the source corpus.
+        std::rc::Rc::new(super::operations::semantic::sensors::SensorPairs::resolve(program, evidence, &allocation)?)
+    } else {
+        verified.sensor_pairs(program, &allocation, &selection)?
+    };
     let packs = evidence.packed()?;
     let archive_scope = evidence.stage_replay.as_ref().and_then(|archive| archive.retained_groups.as_ref());
     ensure!(selection.is_empty() || mode == CompilationMode::WindTunnelRapid,"operator stage selection is Rapid-only");
     let mut unavailable = if archive_scope.is_some() || !selection.is_empty() {
         ensure!(mode == CompilationMode::WindTunnelRapid, "a sparse Rapid stage archive cannot seal a release");
         ensure!(!evidence.physical_histories.is_empty(), "sparse staged capture lacks the original physical registration");
-        let unavailable = evidence.uninhabited_groups_with_semantics(program, &physical, &allocation, mode, &selection, rapid_semantics)?;
+        let unavailable = evidence.uninhabited_groups_with_sensors(program, &physical, &allocation, mode, &selection, rapid_semantics, &sensors)?;
         let admitted: BTreeSet<_> = (0..allocation.coalesced_groups.len()).filter(|id| !unavailable.contains_key(id)).collect();
         let full: BTreeSet<_>=(0..allocation.coalesced_groups.len()).collect();
         let retained = archive_scope.unwrap_or(&full);
@@ -311,7 +333,7 @@ pub fn prepare_fit_at_with_knobs<D:PlanDomain+Serialize>(source:&FitSource<'_,D>
         omitted
     } else if !evidence.physical_histories.payload_readouts.is_empty() || evidence.measured_readouts.values().any(|r| r.omission().is_some())
         || allocation.allocated_wires.iter().any(|w| sensors.uninhabited(&w.label, &evidence.physical_histories.tapes)) {
-        evidence.uninhabited_groups_with_semantics(program, &physical, &allocation, mode, &selection, rapid_semantics)?
+        evidence.uninhabited_groups_with_sensors(program, &physical, &allocation, mode, &selection, rapid_semantics, &sensors)?
     } else {BTreeMap::new()};
     if scoped_rapid && archive_scope.is_none() {
         for wire in &allocation.allocated_wires {
@@ -370,14 +392,14 @@ pub fn prepare_fit_at_with_knobs<D:PlanDomain+Serialize>(source:&FitSource<'_,D>
         if let Some(s) = stage {
             if evidence.physical_histories.semantic_twins.contains_key(&k.key) {
                 let (matrices, histories) = super::operations::semantic::observed::operands(k,evidence,&allocation,&physical,
-                    &stage_dir,&source_dir,&plan_sha256,topo.compatibility.checkpoint_config_sha256(),&geometry)?;
+                    &stage_dir,source_dir,plan_sha256,topo.compatibility.checkpoint_config_sha256(),geometry)?;
                 semantic_history_indices.insert(k.key.clone(),histories);
                 for (name,rows) in matrices { ensure!(supplemental.insert(name,rows).is_none(),"duplicate physical semantic operand"); }
             }
             if let Some(probe)=crate::lowering::online::relational::RelationalProbe::resolve(k,&allocation,&evidence.physical_histories,archive_scope)? {
                 let archive=evidence.stage_replay.as_ref().context("joint relational forward requires a physical stage archive")?;
                 let substrate=evidence.installed_substrate_sha256.as_deref().context("relational forward lacks installed substrate witness")?;
-                probe.check_registration(k,evidence,&source_dir)?;
+                probe.check_registration(k,evidence,source_dir)?;
                 let tensors=probe.read(k,archive,&stage_dir,substrate,&allocation)?;
                 for (name,matrix) in tensors {ensure!(supplemental.insert(name,matrix).is_none(),"two numerical kernels claim the same joined operand");}
             }
@@ -474,7 +496,7 @@ pub fn prepare_fit_at_with_knobs<D:PlanDomain+Serialize>(source:&FitSource<'_,D>
                 FitDisposition::Omitted{reason}
             } else {
                 let archive=evidence.stage_replay.as_ref().context("native realization requires measured physical receiver histories")?;
-                let staged=archive.predecessor_fit_rows(&physical,&allocation,wire.coalesce_group_id,&stage_dir,&plan_sha256,topo.compatibility.checkpoint_config_sha256())?;
+                let staged=archive.predecessor_fit_rows(&physical,&allocation,wire.coalesce_group_id,&stage_dir,plan_sha256,topo.compatibility.checkpoint_config_sha256())?;
                 if matches!(wire.wire.organ(),Organ::MarginAssist{..}) {
                     if let Some(rail)=evidence.receiver_rails.get(&wire.label) {
                         let expected=crate::lowering::online::margin::NativeContrast::registered(evidence,wire)?;
@@ -619,7 +641,7 @@ pub fn prepare_fit_at_with_knobs<D:PlanDomain+Serialize>(source:&FitSource<'_,D>
                     &allocation,
                     wire.coalesce_group_id,
                     &stage_dir,
-                    &plan_sha256,
+                    plan_sha256,
                     topo.compatibility.checkpoint_config_sha256(),
                 )
             })
@@ -839,7 +861,7 @@ pub fn prepare_fit_at_with_knobs<D:PlanDomain+Serialize>(source:&FitSource<'_,D>
                 .map(|r| (r.into(), format!("{prefix}.{r}")))
                 .collect();
             for (role, values) in super::fisher_geometry::operands(
-                evidence_key, &applied_rows, evidence, &geometry, pres[0].len(),
+                evidence_key, &applied_rows, evidence, geometry, pres[0].len(),
             )? {
                 let address = format!("{prefix}.{role}");
                 supplemental.insert(address.clone(), values);
@@ -986,7 +1008,7 @@ pub fn prepare_fit_at_with_knobs<D:PlanDomain+Serialize>(source:&FitSource<'_,D>
     let request = FitRequest {
         schema_version: "portia-circuit-fit-request-v1".into(),
         compilation_mode: mode,
-        plan_sha256,
+        plan_sha256: plan_sha256.clone(),
         recurrent_shutter_request: evidence.recurrent_shutter_request.as_ref().map(|file| -> Result<TensorFile> {
             ensure!(plan.bank_routing.is_some(), "recurrent shutter requests require a dynamic bank policy");
             let path=source.input.parent().unwrap_or(Path::new(".")).join(&file.path).canonicalize()?;
@@ -996,13 +1018,13 @@ pub fn prepare_fit_at_with_knobs<D:PlanDomain+Serialize>(source:&FitSource<'_,D>
         installed_substrate_sha256: evidence.installed_substrate_sha256.clone(),
         fit_knobs_sha256: knobs.sha256()?,
         fit_knobs: knobs.clone(),
-        source_sha256: digest(&std::fs::read(source.input)?),
+        source_sha256: verified.source_sha256.clone(),
         checkpoint: FitCheckpoint {
             compatibility: topo.compatibility.clone(),
             revision: source.checkpoint_revision.to_owned(),
         },
         capture: CaptureFile {
-            path,
+            path: verified.capture_path().to_owned(),
             sha256: binding.raw_safetensors_sha256.clone(),
             logical_sha256: binding.logical_capture_sha256.clone(),
         },
@@ -1055,14 +1077,9 @@ pub fn prepare_fit_at_with_knobs<D:PlanDomain+Serialize>(source:&FitSource<'_,D>
         circuit: physical.into_owned(),
         allocation,
         stage_replay: evidence.stage_replay.clone(),
-        source_path: source.input.canonicalize()?,
+        source_path: verified.source_path.clone(),
         stage_directory:stage_dir,
-        source_directory: source
-            .input
-            .canonicalize()?
-            .parent()
-            .context("missing capture parent")?
-            .to_owned(),
+        source_directory: source_dir.to_owned(),
         installed_substrate_sha256: evidence.installed_substrate_sha256.clone(),
         base_intermediate_size: source.base_intermediate_size,
         widened_slots: source.widened_slots,

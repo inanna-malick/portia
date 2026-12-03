@@ -1,5 +1,5 @@
 //! Independent native readback for a private recurrent checkpoint used by staged collection.
-use super::{prepare_for_stage, realize_native, StageInputs, StageReplaySource};
+use super::{prepare_for_stage, realize_native, FitCapture, StageInputs, StageReplaySource};
 use anyhow::{ensure, Context, Result};
 use portia_compiler::{
     cartridge_compile::{
@@ -18,7 +18,7 @@ fn projected_layout(
     category: Option<&CategoryV2CompileInputSpec>, source: &Path,
 ) -> Result<Option<OnlineLayout>> {
     let Some(archive) = &s.stage_replay else { return Ok(None) };
-    let Some(layout) = super::staged::layout(&s.capture, category, Some(source), s.mode)? else { return Ok(None) };
+    let Some(layout) = super::staged::layout(&s.capture, FitCapture::Standalone(category), Some(source), s.mode)? else { return Ok(None) };
     let layout = layout.with_rapid_selection(s.mode, &archive.selection)?;
     let Some(search) = layout.pending_placement(s.mode, &archive.selection)? else { return Ok(None) };
     // The dry-run fit can install a native predecessor before a winner exists.
@@ -70,7 +70,7 @@ fn reopen(
             &s.capture,
             s.mode,
             dir,
-            category.as_ref(),
+            FitCapture::Standalone(category.as_ref()),
             StageInputs {
                 replay: s.stage_replay.as_ref().map(|archive| StageReplaySource {
                     archive,
@@ -82,7 +82,7 @@ fn reopen(
             Some(source),
             &s.fit_knobs,
         )?;
-        let native = realize_native(&s.capture, &prepared, Some(source))?;
+        let native = realize_native(&s.capture, FitCapture::Standalone(category.as_ref()), &prepared, Some(source))?;
         let files = s
             .numerical_files
             .as_ref()

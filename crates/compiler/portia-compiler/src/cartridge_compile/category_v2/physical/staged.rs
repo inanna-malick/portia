@@ -80,10 +80,10 @@ pub(super) fn installed_geometry<'a>(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn realize<D>(
-    source: &str,
+    source: &[u8; 32],
     plan: &LoweredCircuitPlan<D>,
     options: &CategoryCompileOptions,
-    capture: &BoundCapture,
+    capture: &BoundCapture<'_>,
     prepared: &PreparedFit,
     groups: &BTreeSet<usize>,
     installed: &Path,

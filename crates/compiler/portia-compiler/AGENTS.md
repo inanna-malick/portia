@@ -47,6 +47,8 @@ For online staged fits, `--stage-observation-cache DIR` reuses measurements with
 
 The online placement search keeps each authored site constraint and original slot ordinal. Rapid admission determines which guided leaves need measurements and which fitted predecessors are present at their cursors. Candidate allocations can prepare a partial precursor fit. The final fit binds its measured allocation to the same authored plan digest. [Online placement](src/lowering/staged/online/placement.rs)
 
+The verified fit source binds the original plan, capture bytes and activation tensor snapshot once per compilation. SQL readout hydration and scoped fit requests share that snapshot. A batch still verifies its replay, retained allocation and installed precursor independently. The sensor enrollment cache is limited to the current structural allocation, fit program and operator selection. It does not cache residuals, sensor directions or held-out checks. A fresh compilation reopens and authenticates its inputs. [Verified fit source](src/cartridge_compile/gpu_fit/prepare/source.rs)
+
 Detached evidence v4 records the Rapid contract that isolates a disabled scoped leaf and checks the signed DML support floor. Exact replay of an authenticated v1–v3 index retains its original group coalescing and support census. Importing its observations for a different fit still uses current admission and allocation. [Detached archive](src/lowering/staged/archive.rs)
 
 ## Locate a change

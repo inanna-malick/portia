@@ -1,7 +1,7 @@
 //! Bind deferred SQL readouts to the captured output head and final normalization.
 use super::sources::is_orient_trunk;
 use crate::cartridge_compile::{
-    gpu_fit::{EvidenceFold, EvidenceRow, FitEvidence, MeasuredSqlReadout},
+    gpu_fit::{EvidenceFold, EvidenceRow, FitEvidence, MeasuredSqlReadout, VerifiedActivationSidecar},
     CompileCartridgeInputSpec, CompilerWeightGeometrySpec, PipeSlotObligationSpec,
     TokenReadoutContrastSpec,
 };
@@ -73,6 +73,21 @@ impl CompileCartridgeInputSpec {
     pub fn hydrate_fit_readouts_for(
         &mut self, input: &Path, installed: Option<&Path>, mode: CompilationMode, authored: impl Fn(&str) -> bool,
     ) -> Result<()> {
+        self.hydrate_fit_readouts_inner(input, installed, mode, authored, None)
+    }
+
+    /// Hydrate the SQL readout against the same verified rows that the fitter will consume.
+    pub fn hydrate_fit_readouts_with_bound_sidecar(
+        &mut self, input: &Path, installed: Option<&Path>, mode: CompilationMode, authored: impl Fn(&str) -> bool,
+        snapshot: &VerifiedActivationSidecar,
+    ) -> Result<()> {
+        self.hydrate_fit_readouts_inner(input, installed, mode, authored, Some(snapshot))
+    }
+
+    fn hydrate_fit_readouts_inner(
+        &mut self, input: &Path, installed: Option<&Path>, mode: CompilationMode, authored: impl Fn(&str) -> bool,
+        snapshot: Option<&VerifiedActivationSidecar>,
+    ) -> Result<()> {
         self.fit_evidence.validate_payload_readouts()?;
         if self.compiler_weight_geometry.is_none() {
             ensure!(
@@ -86,7 +101,11 @@ impl CompileCartridgeInputSpec {
             );
             return Ok(());
         }
-        super::sidecar_hydration::hydrate_sql_sidecar_if_present(self, input)?;
+        if let Some(snapshot) = snapshot {
+            super::sidecar_hydration::hydrate_sql_sidecar_from_snapshot(self, input, snapshot)?;
+        } else {
+            super::sidecar_hydration::hydrate_sql_sidecar_if_present(self, input)?;
+        }
         let geometry = self
             .compiler_weight_geometry
             .as_ref()

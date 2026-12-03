@@ -1,9 +1,11 @@
 //! Calibration operands shared by offline realization and live staged capture.
 use super::super::{CategorySlotObligationSpec, CategoryV2CompileInputSpec};
 use super::*;
+use crate::cartridge_compile::gpu_fit::{FitEvidence, VerifiedFitSource};
 use crate::cartridge_compile::{CompileCartridgeInputSpec, PipeSlotObligationSpec};
-use crate::ir::lowered_plan::{SidecarBindingReceipt, SidecarRowMatrices};
+use crate::ir::lowered_plan::{PlanDomain, SidecarBindingReceipt, SidecarRowMatrices};
 use crate::ir::{regalloc::AllocatedWireLeaf, CaptureStageSpec};
+use std::borrow::Cow;
 
 pub(super) fn bind_direction(
     registry: &mut CaptureRegistry,
@@ -68,29 +70,20 @@ pub fn bind_stage_calibration(
     stage: &CaptureStageSpec,
     registry: &mut CaptureRegistry,
     installed: &Path,
-    evidence: &crate::cartridge_compile::gpu_fit::FitEvidence,
+    evidence: &FitEvidence,
 ) -> Result<()> {
-    let mut state = registry.calibration_operands();
-    let rows = allocation
-        .allocated_wires
-        .iter()
-        .filter(|leaf| stage.receiver_groups.contains(&leaf.coalesce_group_id));
-    let selected: Vec<_> = rows.collect();
-    if selected.is_empty() {
-        bail!("live calibration stage has no allocated receivers");
-    }
     let sql_owned;
-    let mut sql_obligations = None;
+    let sql_obligations;
     let sql_receipts;
-    let (options, bindings) = if let Some(category) = category {
+    let (options, bindings, sql) = if let Some(category) = category {
         (
             &category.options,
             category.plan.lowered().sidecar_bindings.as_slice(),
+            None,
         )
     } else {
-        let source: CompileCartridgeInputSpec =
-            serde_json::from_reader(std::fs::File::open(input)?)?;
-        sql_obligations = source.obligations;
+        let source = CompileCartridgeInputSpec::read_json(input)?;
+        sql_obligations = source.obligations.unwrap_or_default();
         #[derive(Deserialize)]
         struct CapturedPlan {
             #[serde(default)]
@@ -110,11 +103,85 @@ pub fn bind_stage_calibration(
             activations_safetensors_sha256: source.activations_safetensors_sha256,
             ..Default::default()
         };
-        (&sql_owned, sql_receipts.as_slice())
+        (&sql_owned, sql_receipts.as_slice(), Some(sql_obligations.as_slice()))
     };
+    let source = CalibrationSource {
+        input,
+        slots: &options.slot_obligations,
+        revision: options.checkpoint_revision.as_deref(),
+        sql_obligations: sql,
+    };
+    bind_calibration(source, allocation, stage, registry, installed, evidence, || {
+        ensure!(
+            !bindings.is_empty()
+                || options.activations_safetensors_sha256.is_some()
+                || options.activations_logical_sha256.is_some(),
+            "live physical readout requires a bound sidecar digest"
+        );
+        let archive = super::super::spec::bind_capture_bindings(input, options, bindings)?
+            .context("missing signed auxiliary row archive")?;
+        Ok(Cow::Owned(archive.matrices.into_owned()))
+    })
+}
+
+/// Calibrate a live SQL stage from the same capture and sidecar used to prepare its fits.
+pub fn bind_sql_stage_calibration<D: PlanDomain + Serialize>(
+    capture: &CompileCartridgeInputSpec,
+    verified: &VerifiedFitSource<'_, D>,
+    allocation: &RegisterAllocationPlan,
+    stage: &CaptureStageSpec,
+    registry: &mut CaptureRegistry,
+    installed: &Path,
+    evidence: &FitEvidence,
+) -> Result<()> {
+    let input = verified.input();
+    let source = CalibrationSource {
+        input,
+        slots: &capture.slot_obligations,
+        revision: capture.checkpoint_revision.as_deref(),
+        sql_obligations: Some(capture.obligations.as_deref().unwrap_or_default()),
+    };
+    bind_calibration(source, allocation, stage, registry, installed, evidence, || {
+        let (binding, matrices) = verified.verified_sidecar();
+        let relative = capture.activations_safetensors.as_deref().context("missing signed auxiliary row archive")?;
+        let base = input.parent().unwrap_or_else(|| Path::new("."));
+        let declared = Path::new(&binding.sidecar_rel_path);
+        ensure!(
+            relative == declared || base.join(relative).canonicalize()? == base.join(declared).canonicalize()?,
+            "SQL calibration sidecar differs from the bound fit archive"
+        );
+        if let Some(expected) = &capture.activations_safetensors_sha256 {
+            ensure!(expected.trim().eq_ignore_ascii_case(&binding.raw_safetensors_sha256),
+                "SQL calibration sidecar digest differs from the bound fit archive");
+        }
+        Ok(Cow::Borrowed(matrices))
+    })
+}
+
+struct CalibrationSource<'a> {
+    input: &'a Path,
+    slots: &'a [CategorySlotObligationSpec],
+    revision: Option<&'a str>,
+    sql_obligations: Option<&'a [PipeSlotObligationSpec]>,
+}
+
+fn bind_calibration<'a>(
+    source: CalibrationSource<'_>,
+    allocation: &RegisterAllocationPlan,
+    stage: &CaptureStageSpec,
+    registry: &mut CaptureRegistry,
+    installed: &Path,
+    evidence: &FitEvidence,
+    load_archive: impl FnOnce() -> Result<Cow<'a, SidecarRowMatrices>>,
+) -> Result<()> {
+    let input = source.input;
+    let mut state = registry.calibration_operands();
+    let selected: Vec<_> = allocation.allocated_wires.iter()
+        .filter(|leaf| stage.receiver_groups.contains(&leaf.coalesce_group_id)).collect();
+    ensure!(!selected.is_empty(), "live calibration stage has no allocated receivers");
     let mut declared = BTreeMap::<&str, &CategorySlotObligationSpec>::new();
-    for ob in options
-        .slot_obligations
+    for ob in source
+        .slots
         .iter()
         .filter(|o| o.physical_capture.is_some() || o.contrastive_stance.is_some())
     {
@@ -130,20 +197,7 @@ pub fn bind_stage_calibration(
             .and_then(|o| o.physical_capture.as_ref())
             .is_some_and(|ev| ev.target_direction.is_some())
     });
-    let archive = if needs_archive {
-        ensure!(
-            !bindings.is_empty()
-                || options.activations_safetensors_sha256.is_some()
-                || options.activations_logical_sha256.is_some(),
-            "live physical readout requires a bound sidecar digest"
-        );
-        Some(
-            super::super::spec::bind_capture_bindings(input, options, bindings)?
-                .context("missing signed auxiliary row archive")?,
-        )
-    } else {
-        None
-    };
+    let archive = needs_archive.then(load_archive).transpose()?;
     for leaf in selected {
         let layer = LayerIndex::new(leaf.host_mlp_layer);
         ensure!(
@@ -153,8 +207,8 @@ pub fn bind_stage_calibration(
             leaf.label
         );
         let declared_axis = declared_target(leaf.wire.organ());
-        if category.is_none() {
-            PipeSlotObligationSpec::for_allocated_leaf(sql_obligations.as_deref().unwrap_or_default(), leaf)?;
+        if let Some(obligations) = source.sql_obligations {
+            PipeSlotObligationSpec::for_allocated_leaf(obligations, leaf)?;
             if let Some(direction) = evidence.measured_sql_readout(leaf)? {
                 let row = direction.direction().with_context(|| format!("{}: selected SQL readout is unavailable", leaf.label))?;
                 state.bind_target_direction(&leaf.label, layer, row.to_vec())?;
@@ -227,7 +281,7 @@ pub fn bind_stage_calibration(
                 ensure!(evidence.physical_histories.precommitment.get(&leaf.label) == Some(&files.fragment_sha256),
                     "stance calibration differs from registered fragment identities");
                 let habit = super::super::stance_capture::precommitment::entry_habit(&leaf.label)?;
-                let revision = options.checkpoint_revision.as_deref().context("stance requires a checkpoint revision")?;
+                let revision = source.revision.context("stance requires a checkpoint revision")?;
                 let (fit, _) = stance.resolve(input.parent().unwrap_or(Path::new(".")), &Default::default(), revision, layer.get(), Some(habit))?;
                 state.bind_target_direction(&leaf.label, layer, fit.direction)?;
             }
@@ -254,7 +308,7 @@ pub fn bind_stage_calibration(
             .on_cursor_pre_mlp
             .hidden_dim();
         if let Some(archive) = &archive {
-            bind_direction(&mut state, leaf, ev, &archive.matrices, width)?;
+            bind_direction(&mut state, leaf, ev, archive, width)?;
         }
         if let Some(axis) = declared_axis {
             state.target_direction(&leaf.label, layer, axis, width)?;

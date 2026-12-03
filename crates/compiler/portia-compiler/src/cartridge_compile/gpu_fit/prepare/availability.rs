@@ -1,5 +1,6 @@
 //! Derive the inhabited subgraph from signed capture rows before collecting or fitting it.
 use super::*;
+use super::super::operations::semantic::sensors::SensorPairs;
 use crate::ir::{regalloc::RegisterAllocationPlan, Circuit};
 
 impl FitEvidence {
@@ -43,8 +44,22 @@ impl FitEvidence {
         selection: &FitSelection,
         rapid_semantics: RapidSemantics,
     ) -> Result<BTreeMap<usize, FitOmission>> {
+        let sensors = SensorPairs::resolve(program, self, allocation)?;
+        self.uninhabited_groups_with_sensors(program, circuit, allocation, mode, selection, rapid_semantics, &sensors)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::cartridge_compile::gpu_fit) fn uninhabited_groups_with_sensors(
+        &self,
+        program: &FitProgram,
+        circuit: &Circuit,
+        allocation: &RegisterAllocationPlan,
+        mode: CompilationMode,
+        selection: &FitSelection,
+        rapid_semantics: RapidSemantics,
+        sensors: &SensorPairs,
+    ) -> Result<BTreeMap<usize, FitOmission>> {
         let required_inventory=program.required_inventory(allocation);
-        let sensors = super::super::operations::semantic::sensors::SensorPairs::resolve(program, self, allocation)?;
         let mut unavailable = self.sql_readout_omissions(allocation)?;
         if mode == CompilationMode::WindTunnelRapid && rapid_semantics == RapidSemantics::ScopedLeaf {
             for wire in &allocation.allocated_wires {

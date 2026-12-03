@@ -71,7 +71,7 @@ impl CompileCartridgeInputSpec {
         Ok(spec)
     }
 
-    fn read_json(input_json: &Path) -> Result<Self> {
+    pub(in crate::cartridge_compile) fn read_json(input_json: &Path) -> Result<Self> {
         let file =
             std::fs::File::open(input_json).with_context(|| format!("failed to open {input_json:?}"))?;
         let len = file

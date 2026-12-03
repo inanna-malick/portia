@@ -67,13 +67,13 @@ impl ScopedReadout {
 }
 
 /// Witness issued after matching the signed fit rows, physical sibling cursors, and plan readout.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct VerifiedScopedGates {
     raw_sha256: Option<String>,
     stages: BTreeMap<String, VerifiedStageGate>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct VerifiedStageGate {
     layer: usize,
     target: Vec<f64>,
@@ -108,7 +108,7 @@ impl CategoryV2CompileInputSpec {
         }
         let capture = bind_sidecar_if_present(input, &self.options, self.plan.lowered())?;
         self.options
-            .validate_scoped_rows(capture.as_ref().map(|c| &c.matrices))?;
+            .validate_scoped_rows(capture.as_ref().map(|c| c.matrices.as_ref()))?;
         let physical = &self.options.fit_evidence.physical_histories;
         let binding = physical.deflation_binding()?;
         let expected = binding.as_ref().map(std::slice::from_ref);

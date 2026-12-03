@@ -5,6 +5,7 @@
 use crate::cartridge_compile::{
     BackgroundActivationsSpec, CompileCartridgeInputSpec, CompilerWeightGeometrySpec,
 };
+use crate::cartridge_compile::gpu_fit::VerifiedActivationSidecar;
 use crate::error::V2CompilerError;
 use crate::ir::{bind_and_verify_activation_sidecar, SidecarBindingReceipt};
 use crate::numerics::activation_sidecar::canonicalize_zero_f64;
@@ -71,6 +72,15 @@ pub fn hydrate_and_verify_sql_sidecar(
     input_json: &Path,
     expected_binding: Option<&SidecarBindingReceipt>,
 ) -> Result<Option<SidecarBindingReceipt>> {
+    hydrate_sidecar(spec, input_json, expected_binding, None)
+}
+
+fn hydrate_sidecar(
+    spec: &mut CompileCartridgeInputSpec,
+    input_json: &Path,
+    expected_binding: Option<&SidecarBindingReceipt>,
+    verified: Option<&VerifiedActivationSidecar>,
+) -> Result<Option<SidecarBindingReceipt>> {
     let Some(ref rel_or_abs) = spec.activations_safetensors else {
         if spec.activations_safetensors_sha256.is_some() || expected_binding.is_some() {
             bail!(
@@ -131,7 +141,10 @@ pub fn hydrate_and_verify_sql_sidecar(
         .or(spec.activations_safetensors_sha256.as_deref());
     let exp_logical = expected_binding.map(|b| b.logical_capture_sha256.as_str());
 
-    let (mut receipt, mut tensors) =
+    let (mut receipt, mut tensors) = if let Some(snapshot) = verified {
+        snapshot.verify_binding(&sidecar_path, exp_raw, exp_logical)?;
+        (snapshot.receipt().clone(), snapshot.geometry().clone())
+    } else {
         match bind_and_verify_activation_sidecar(&sidecar_path, exp_raw, exp_logical) {
             Ok(pair) => pair,
             Err(e @ V2CompilerError::SidecarBindingMismatch { .. }) => {
@@ -146,7 +159,8 @@ pub fn hydrate_and_verify_sql_sidecar(
                     )
                 });
             }
-        };
+        }
+    };
     let semantic_source=tensors.remove("semantic_history_sha256");
     spec.fit_evidence.verify_semantic_binding(semantic_source.as_deref())?;
     receipt.sidecar_rel_path = rel_or_abs.to_string_lossy().into_owned();
@@ -234,6 +248,11 @@ pub(crate) fn hydrate_sql_sidecar_if_present(
     spec: &mut CompileCartridgeInputSpec,
     input_json: &Path,
 ) -> Result<()> {
+    let expected = declared_sidecar(spec)?;
+    hydrate_and_verify_sql_sidecar(spec, input_json, expected.as_ref()).map(|_| ())
+}
+
+fn declared_sidecar(spec: &CompileCartridgeInputSpec) -> Result<Option<SidecarBindingReceipt>> {
     #[derive(serde::Deserialize)]
     struct PlanBindings {
         #[serde(default)]
@@ -241,12 +260,23 @@ pub(crate) fn hydrate_sql_sidecar_if_present(
     }
     let bindings = spec.lowered_circuit_plan.as_ref().map(|raw| serde_json::from_str::<PlanBindings>(raw.get()))
         .transpose()?.map(|plan| plan.sidecar_bindings).unwrap_or_default();
-    let expected = match bindings.as_slice() {
+    Ok(match bindings.as_slice() {
         [] => None,
-        [receipt] if spec.activations_safetensors.as_deref() == Some(Path::new(&receipt.sidecar_rel_path)) => Some(receipt),
+        [receipt] if spec.activations_safetensors.as_deref() == Some(Path::new(&receipt.sidecar_rel_path)) => Some(receipt.clone()),
         _ => bail!("capture sidecar path does not identify the SQL plan's activation receipt"),
-    };
-    hydrate_and_verify_sql_sidecar(spec, input_json, expected).map(|_| ())
+    })
+}
+
+pub(crate) fn hydrate_sql_sidecar_from_snapshot(
+    spec: &mut CompileCartridgeInputSpec,
+    input_json: &Path,
+    snapshot: &VerifiedActivationSidecar,
+) -> Result<()> {
+    let expected = declared_sidecar(spec)?.context("bound SQL readout hydration requires its authored activation receipt")?;
+    if &expected != snapshot.declared() {
+        bail!("sidecar snapshot belongs to a different SQL plan binding");
+    }
+    hydrate_sidecar(spec, input_json, Some(&expected), Some(snapshot)).map(|_| ())
 }
 
 fn ensure_row_dims(label: &str, rows: &[Vec<f64>], d: usize) -> Result<()> {

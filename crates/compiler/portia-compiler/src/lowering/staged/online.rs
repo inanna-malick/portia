@@ -641,6 +641,26 @@ impl OnlineLayout {
             return Ok(None);
         }
         plan.validate_v2().map_err(|e| bad(e.to_string()))?;
+        let plan_sha256 = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(plan).map_err(|e| bad(e.to_string()))?)
+        );
+        Self::from_validated_plan(plan, evidence, revision, base, capacity, placement, plan_sha256)
+    }
+
+    /// A capture session already authenticated the authored plan and computed its digest.
+    pub(crate) fn from_validated_plan<D: crate::ir::lowered_plan::PlanDomain + Serialize>(
+        plan: &crate::ir::LoweredCircuitPlan<D>,
+        evidence: &FitEvidence,
+        revision: &str,
+        base: usize,
+        capacity: usize,
+        placement: Option<&crate::wire::placement::PlacementMeasurements>,
+        plan_sha256: String,
+    ) -> Result<Option<Self>, V2CompilerError> {
+        if evidence.physical_histories.is_empty() || evidence.stage_replay.is_some() {
+            return Ok(None);
+        }
         let topo = plan
             .topology
             .as_ref()
@@ -673,10 +693,7 @@ impl OnlineLayout {
                 .clone()
                 .ok_or_else(|| bad("physical fit plan lacks declared program"))?,
             checkpoint,
-            plan_sha256: format!(
-                "{:x}",
-                Sha256::digest(serde_json::to_vec(plan).map_err(|e| bad(e.to_string()))?)
-            ),
+            plan_sha256,
             base_intermediate_size: base,
             widened_slots: capacity,
         }))

@@ -1,6 +1,6 @@
 //! Bind named, checksummed activation tensors to the actual circuit before physical lowering.
 mod calibration;
-pub use calibration::bind_stage_calibration;
+pub use calibration::{bind_sql_stage_calibration, bind_stage_calibration};
 use super::native_replace::hydrate_native_blocks_and_base_inter;
 use super::spec::{
     BoundCapture, NativeRealization, CategoryCompileOptions,
@@ -10,7 +10,7 @@ use crate::ir::lowered_plan::{
     CIRCUIT_PLAN_V2_SCHEMA_VERSION,
 };
 use crate::ir::{regalloc::RegisterAllocationPlan, Circuit, Organ, TriggerHandle};
-use crate::cartridge_compile::gpu_fit::PreparedFit;
+use crate::cartridge_compile::gpu_fit::{PreparedFit, VerifiedFitSource};
 use std::path::Path;
 use crate::lowering::{
     compile_circuit, AxisCapture, CaptureRegistry, LocusCapture, ModelGeometryTables,
@@ -25,6 +25,7 @@ use portia_core::{LayerIndex, MountPolicy};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
 };
 
@@ -77,7 +78,50 @@ pub fn realize_native_groups(input: &Path, prepared: &PreparedFit, group_ids: &B
 /// by the numerical frontend and the archive bound by the same signed plan.
 #[allow(clippy::too_many_arguments)]
 pub fn realize_bound_native_groups<D: Clone + crate::ir::lowered_plan::PlanDomain>(input:&Path,source:&str,plan:&LoweredCircuitPlan<D>,options:&CategoryCompileOptions,prepared:&PreparedFit,group_ids:&BTreeSet<usize>,installed:&Path)->Result<NativeRealization>{
-    ensure!(format!("{:x}",Sha256::digest(source.as_bytes()))==prepared.request.source_sha256,"native source differs from the fitting request");
+    let digest = Sha256::digest(source.as_bytes());
+    ensure!(format!("{digest:x}")==prepared.request.source_sha256,"native source differs from the fitting request");
+    realize_from_capture(input, &digest.into(), plan, options, prepared, group_ids, installed, ||
+        super::bind_sidecar_if_present(input, options, plan)?.context("missing native physical sidecar"))
+}
+
+/// Realize the selected native groups from the already authenticated compile
+/// source. The options come from the same parsed capture used to bind the fit.
+pub fn realize_verified_native_groups<D: Clone + crate::ir::lowered_plan::PlanDomain + Serialize>(
+    verified: &VerifiedFitSource<'_, D>, options: &CategoryCompileOptions, prepared: &PreparedFit,
+    group_ids: &BTreeSet<usize>, installed: &Path,
+) -> Result<NativeRealization> {
+    let digest = verified.source_sha256();
+    ensure!(digest == prepared.request.source_sha256 && verified.plan_sha256() == prepared.request.plan_sha256,
+        "native source or plan differs from the fitting request");
+    let input = verified.input();
+    let plan = verified.plan();
+    realize_from_capture(input, verified.source_sha256_bytes(), plan, options, prepared, group_ids, installed, || {
+        let receipt = verified.verified_sidecar_receipt();
+        let expected_path = options.activations_safetensors.as_deref().context("missing native physical sidecar")?;
+        let declared = Path::new(&verified.capture_binding().sidecar_rel_path);
+        let base = input.parent().unwrap_or_else(|| Path::new("."));
+        ensure!(expected_path == declared || base.join(expected_path).canonicalize()? == base.join(declared).canonicalize()?,
+            "native options name a different activation archive");
+        for (expected, actual) in [
+            (options.activations_safetensors_sha256.as_deref(), &receipt.raw_safetensors_sha256),
+            (options.activations_logical_sha256.as_deref(), &receipt.logical_capture_sha256),
+        ] {
+            ensure!(expected.is_none_or(|sha| sha.trim().eq_ignore_ascii_case(actual)),
+                "native options name a different activation digest");
+        }
+        ensure!(options.pos0_activations.is_empty() && options.positive_activations.is_empty()
+            && options.negative_activations.is_empty() && options.background_activations.is_empty()
+            && options.guard_activations.is_empty() && options.guard_negative_activations.is_empty(),
+            "mixed inline activations and `activations_safetensors` sidecar are forbidden (R2-23)");
+        Ok(BoundCapture { receipt: receipt.clone(), matrices: Cow::Borrowed(verified.geometry()) })
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn realize_from_capture<'a, D: Clone + crate::ir::lowered_plan::PlanDomain>(
+    input: &Path, digest: &[u8; 32], plan: &LoweredCircuitPlan<D>, options: &CategoryCompileOptions,
+    prepared: &PreparedFit, group_ids: &BTreeSet<usize>, installed: &Path, bind: impl FnOnce() -> Result<BoundCapture<'a>>,
+) -> Result<NativeRealization> {
     let declared_evidence = &options.fit_evidence;
     let mut effective_options;
     let options = if options.fit_evidence.margin_floors != prepared.margin_floors {
@@ -92,7 +136,7 @@ pub fn realize_bound_native_groups<D: Clone + crate::ir::lowered_plan::PlanDomai
         && options.checkpoint_revision.as_ref() == Some(&prepared.request.checkpoint.revision),
         "mixed numerical and native checkpoint identities differ");
     let model_family = Some(topology.compatibility.canonical_model_family().to_owned());
-    let mut capture = super::bind_sidecar_if_present(input, options, &plan)?.context("missing native physical sidecar")?;
+    let mut capture = bind()?;
     ensure!(capture.receipt.logical_capture_sha256 == prepared.request.capture.logical_sha256
         && capture.receipt.raw_safetensors_sha256 == prepared.request.capture.sha256,
         "native and numerical sidecar bindings differ");
@@ -144,9 +188,9 @@ pub fn realize_bound_native_groups<D: Clone + crate::ir::lowered_plan::PlanDomai
         }
     }
     let mut direct=if physical.is_empty(){None}else if let Some(archive)=&prepared.stage_replay {
-        Some(staged::realize(source,&plan,options,&capture,prepared,&physical,installed,archive)?)
+        Some(staged::realize(digest,&plan,options,&capture,prepared,&physical,installed,archive)?)
     } else {
-        Some(emit(source,&plan,options,Some(&capture),None,model_family,Some((&prepared.allocation,&physical,installed)))?)
+        Some(emit_with_source_digest(digest,&plan,options,Some(&capture),None,model_family,Some((&prepared.allocation,&physical,installed)))?)
     };
     let mut candidate = if stance.is_empty() {
         direct.take().context("missing physical realization")?
@@ -264,7 +308,19 @@ pub(super) fn emit<D>(
     source: &str,
     plan: &LoweredCircuitPlan<D>,
     options: &CategoryCompileOptions,
-    capture: Option<&BoundCapture>,
+    capture: Option<&BoundCapture<'_>>,
+    profile: Option<crate::ir::PlacementProfileReceipt>,
+    model_family: Option<String>,
+    selected: Option<(&RegisterAllocationPlan, &BTreeSet<usize>, &Path)>,
+) -> Result<NativeRealization> {
+    emit_with_source_digest(&Sha256::digest(source.as_bytes()).into(), plan, options, capture, profile, model_family, selected)
+}
+
+fn emit_with_source_digest<D>(
+    source: &[u8; 32],
+    plan: &LoweredCircuitPlan<D>,
+    options: &CategoryCompileOptions,
+    capture: Option<&BoundCapture<'_>>,
     profile: Option<crate::ir::PlacementProfileReceipt>,
     model_family: Option<String>,
     selected: Option<(&RegisterAllocationPlan, &BTreeSet<usize>, &Path)>,
@@ -533,14 +589,14 @@ pub(super) fn emit<D>(
 
 #[allow(clippy::too_many_arguments)]
 fn finish<D>(mut manifest:crate::wire::WireCartridgeManifestJson,plan:&LoweredCircuitPlan<D>,options:&CategoryCompileOptions,
-        bound:&BoundCapture,source:&str,model_family:Option<String>,placement_kind:&str,capacity:usize,realized_groups:BTreeSet<usize>) -> Result<NativeRealization>{
+        bound:&BoundCapture<'_>,source:&[u8; 32],model_family:Option<String>,placement_kind:&str,capacity:usize,realized_groups:BTreeSet<usize>) -> Result<NativeRealization>{
     manifest.checkpoint_compatibility = plan.topology.as_ref().map(|t| t.compatibility.clone());
     if let Some(header) = &mut manifest.header {
         let mut digest = Sha256::new();
         digest.update(b"portia_category_physical_capture_v1");
         digest.update(bound.receipt.logical_capture_sha256.as_bytes());
         // The exact authored file preserves named wire aliases across parses.
-        digest.update(Sha256::digest(source.as_bytes()));
+        digest.update(source);
         header.capture_sha256 = Some(format!("{:x}", digest.finalize()));
         header
             .checkpoint_revision

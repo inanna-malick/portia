@@ -89,12 +89,15 @@ pub(super) fn install_for_overlay(
     input: &Path,
     out: &Path,
     category: Option<&CategoryV2CompileInputSpec>,
+    parsed_sql: Option<&portia_compiler::cartridge_compile::gpu_fit::FitEvidence>,
     args: &FitArgs,
     mode: FitMode,
 ) -> Result<Option<FitArgs>> {
     let sql;
     let evidence = if let Some(spec) = category {
         &spec.options.fit_evidence
+    } else if let Some(evidence) = parsed_sql {
+        evidence
     } else if portia_compiler::cartridge_compile::category_v2::topic_fence::read_capture(input)?
         .is_some()
     {
