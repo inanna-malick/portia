@@ -401,6 +401,7 @@ fn cli_fingerprint_subcommand_parses_dtype_and_emits_compatibility_key_json() {
     .expect("parse portia-cli fingerprint");
     match parsed.command {
         Commands::Fingerprint {
+            stage_executable: None,
             stage_forward_checkpoint: None,
             stage_forward_native_checkpoint: None,
             stage_forward_manifest: None,

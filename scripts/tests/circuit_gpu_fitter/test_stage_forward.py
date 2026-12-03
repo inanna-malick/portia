@@ -19,7 +19,8 @@ from transformers import Qwen3Config, Qwen3ForCausalLM, Qwen3_5ForCausalLM, Qwen
 from mech_interp.circuit_gpu_fitter.stage_forward import _fingerprint, _observed_mount, _read_request, measure_stage
 from mech_interp.circuit_gpu_fitter.stage_forward.hooks import capture_receivers
 from worker_common.banks import compute_mounted_qwen_banks_sha256
-from worker_common.checkpoint import compute_framed_tokenizer_sha256, compute_rust_parity_checkpoint_config_sha256
+from worker_common.checkpoint import (compute_framed_tokenizer_sha256, compute_installed_substrate_sha256,
+                                      compute_rust_parity_checkpoint_config_sha256)
 
 
 def history(name, banks):
@@ -155,6 +156,7 @@ class StageForwardTests(unittest.TestCase):
         self.model = Qwen3ForCausalLM(config).to(dtype=torch.bfloat16).eval()
         self.model.save_pretrained(self.ckpt)
         (self.ckpt / "tokenizer.json").write_text("{}")
+        self.source_sha = compute_installed_substrate_sha256(self.ckpt)
         self.histories = [
             history("a", [("ThinkingStance", [2, 3]), ("Base", [4])]),
             history("b", [("Base", [2, 3, 4])]),
@@ -186,16 +188,10 @@ class StageForwardTests(unittest.TestCase):
                 "logit_contrasts": [{"tensor": "readout", "promote": [3, 5, 7], "suppress": [4, 6],
                                      "history_indices": [2, 0, 1, 0]}]}
 
-    def fingerprint(self, source, manifest, native):
-        # Unit tests replace only the external Rust fingerprint command. The
-        # opt-in integration below authenticates the actual checked slot bytes.
-        self.assertEqual(source, self.ckpt)
-        self.assertIsNone(native)
-        config = hashlib.sha256((source / "config.json").read_bytes()).hexdigest()
-        executable = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest() if manifest is not None else None
-        return {"source_config_sha256": config, "source_substrate_sha256": "b" * 64,
-                "checkpoint_config_sha256": config, "installed_substrate_sha256": "b" * 64,
-                "executable_sha256": executable}
+    @staticmethod
+    def executable(manifest):
+        # The opt-in integration below checks actual canonical Rust readback.
+        return hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
 
     def assert_mount(self, response, request_path, expected):
         self.assertEqual(set(response), {"schema_version", "request_sha256", "mount", "histories", "sidecar"})
@@ -290,15 +286,14 @@ class StageForwardTests(unittest.TestCase):
         self.assertEqual(seen, [(1, 1, 24), (1, 1, 24)])
 
     def test_measured_history_and_bf16_hooks_survive_pinned_local_reload(self):
-        proof = self.fingerprint(self.ckpt, self.manifest, None)
-        req = self.request(proof["installed_substrate_sha256"], proof["executable_sha256"])
+        executable = self.executable(self.manifest)
+        req = self.request(self.source_sha, executable)
         src, dest = self.root / "request.json", self.root / "result.json"
         src.write_text(json.dumps(req))
-        with mock.patch("mech_interp.circuit_gpu_fitter.stage_forward._fingerprint", side_effect=self.fingerprint):
+        with mock.patch("mech_interp.circuit_gpu_fitter.stage_forward._executable_fingerprint", side_effect=self.executable):
             result = measure_stage(src, dest, checkpoint_path=self.ckpt, device="cpu")
             self.assert_mount(result, src, {"kind": "overlay", "groups": [0],
-                                          "executable_sha256": proof["executable_sha256"],
-                                          "installed_substrate_sha256": proof["installed_substrate_sha256"]})
+                                          "executable_sha256": executable, "installed_substrate_sha256": self.source_sha})
             self.assert_observations(result)
             before = dest.read_bytes()
             req["histories"][0]["spans"][0]["bank"] = "ThinkingStance"
@@ -319,14 +314,8 @@ class StageForwardTests(unittest.TestCase):
     def test_resident_fit_and_forward_reuse_stock_and_restore_phase_edits(self):
         from mech_interp.circuit_gpu_fitter import worker
         from mech_interp.circuit_gpu_fitter.__main__ import serve_stages
-        from worker_common.checkpoint import compute_installed_substrate_sha256
-
-        source = compute_installed_substrate_sha256(self.ckpt)
-        def fingerprint(checkpoint, manifest, native):
-            return {**self.fingerprint(checkpoint, manifest, native),
-                    "source_substrate_sha256": source, "installed_substrate_sha256": source}
-
-        overlay = self.request(source, fingerprint(self.ckpt, self.manifest, None)["executable_sha256"])
+        source = self.source_sha
+        overlay = self.request(source, self.executable(self.manifest))
         stock = {**overlay, "mount": {"kind": "substrate"}}
         sidecar = self.root / "probes.safetensors"
         save_file({"ids": torch.tensor([2, 3, 4]), "offsets": torch.tensor([0, 3]),
@@ -357,10 +346,13 @@ class StageForwardTests(unittest.TestCase):
                                       "request": str(path), "response": str(response)}))
             expected.append({"request_sha256": hashlib.sha256(path.read_bytes()).hexdigest()})
         acks = io.StringIO()
-        with (mock.patch("mech_interp.circuit_gpu_fitter.stage_forward._fingerprint", side_effect=fingerprint),
+        with (mock.patch("mech_interp.circuit_gpu_fitter.stage_forward._executable_fingerprint", side_effect=self.executable) as verify,
+              mock.patch.object(worker, "compute_installed_substrate_sha256", wraps=compute_installed_substrate_sha256) as scan,
               mock.patch.object(worker, "_load_local_model", wraps=worker._load_local_model) as load):
             serve_stages(self.ckpt, "cpu", frames, acks)
             self.assertEqual(load.call_count, 1)
+            scan.assert_called_once_with(self.ckpt)
+            self.assertEqual(verify.call_count, 2)
         self.assertEqual([json.loads(line) for line in acks.getvalue().splitlines()], expected)
         def read(name):
             return json.loads((self.root / f"{name}.out").read_bytes())
@@ -370,7 +362,7 @@ class StageForwardTests(unittest.TestCase):
 
     def test_verified_acquisition_is_independent_of_the_stage_mount(self):
         src, dest = self.root / "request.json", self.root / "result.json"
-        req = self.request("b" * 64, "a" * 64)
+        req = self.request(self.source_sha, "a" * 64)
         req["mount"] = {"kind": "substrate"}
         req["histories"] = deepcopy(self.histories)
         # The real rollout switched banks on this span. Its replacement predecessor is stock.
@@ -379,16 +371,15 @@ class StageForwardTests(unittest.TestCase):
         digest = compute_mounted_qwen_banks_sha256(self.manifest["banks"], {}, torch_mod=torch, compute_dtype=torch.bfloat16)
         mounted = {"kind": "mounted", "manifest_json": raw, "manifest_sha256": hashlib.sha256(raw.encode()).hexdigest(),
                    "installed_substrate_sha256": req["installed_substrate_sha256"], "mounted_banks_sha256": digest}
-        with mock.patch("mech_interp.circuit_gpu_fitter.stage_forward._fingerprint", side_effect=self.fingerprint):
-            src.write_text(json.dumps({**req, "acquisition": mounted}))
-            result = measure_stage(src, dest, checkpoint_path=self.ckpt, device="cpu")
-        self.assert_mount(result, src, {"kind": "substrate", "installed_substrate_sha256": "b" * 64})
+        src.write_text(json.dumps({**req, "acquisition": mounted}))
+        result = measure_stage(src, dest, checkpoint_path=self.ckpt, device="cpu")
+        self.assert_mount(result, src, {"kind": "substrate", "installed_substrate_sha256": self.source_sha})
         self.assert_observations(result, switched=False)
         for origin in [
             {**mounted, "manifest_json": raw.rstrip()},
             {**mounted, "mounted_banks_sha256": "c" * 64},
             {**mounted, "installed_substrate_sha256": "c" * 64},
-            {"kind": "stock", "installed_substrate_sha256": "b" * 64},
+            {"kind": "stock", "installed_substrate_sha256": self.source_sha},
         ]:
             with self.subTest(origin=origin["kind"]):
                 src.write_text(json.dumps({**req, "acquisition": origin}))
@@ -418,22 +409,21 @@ class StageForwardTests(unittest.TestCase):
 
     def test_substrate_and_permanent_runtime_rows_keep_their_physical_mounts(self):
         src, dest = self.root / "request.json", self.root / "result.json"
-        req = self.request("b" * 64, "a" * 64)
+        req = self.request(self.source_sha, "a" * 64)
         routed = req["placement"]
         permanent = {"kind": "permanent_static"}
         static = deepcopy(self.manifest)
         static["permanent_static"] = static["banks"].pop("ThinkingStance")
-        proof = self.fingerprint(self.ckpt, static, None)
-        overlay = {**req["mount"], "manifest": static, "executable_sha256": proof["executable_sha256"]}
+        overlay = {**req["mount"], "manifest": static, "executable_sha256": self.executable(static)}
         stock = {"kind": "substrate"}
         cases = [(routed, stock), (permanent, stock), (permanent, overlay)]
         observations = []
-        with mock.patch("mech_interp.circuit_gpu_fitter.stage_forward._fingerprint", side_effect=self.fingerprint):
+        with mock.patch("mech_interp.circuit_gpu_fitter.stage_forward._executable_fingerprint", side_effect=self.executable):
             for placement, mount in cases:
                 with self.subTest(placement=placement["kind"], mount=mount["kind"]):
                     src.write_text(json.dumps({**req, "mount": mount, "placement": placement}))
                     result = measure_stage(src, dest, checkpoint_path=self.ckpt, device="cpu")
-                    expected = {"kind": mount["kind"], "installed_substrate_sha256": "b" * 64}
+                    expected = {"kind": mount["kind"], "installed_substrate_sha256": self.source_sha}
                     if mount["kind"] == "overlay":
                         expected.update(groups=mount["groups"], executable_sha256=mount["executable_sha256"])
                     self.assert_mount(result, src, expected)
@@ -469,11 +459,13 @@ class StageForwardTests(unittest.TestCase):
     def test_native_overlay_binds_the_installed_checkpoint_before_loading_it(self):
         # Native instruction semantics are verified by the source-to-export Rust
         # fingerprint. This test probes the wire discriminator and worker boundary.
-        req = self.request("b" * 64, "a" * 64)
+        req = self.request(self.source_sha, "a" * 64)
         src, dest = self.root / "request.json", self.root / "result.json"
         installed = self.root / "native"
         installed.mkdir()
         (installed / "config.json").write_text("{}")
+        (installed / "tokenizer.json").write_text("{}")
+        (installed / "model.safetensors").write_bytes(b"native fixture")
         port = lambda label, token: {"kind": "layer0_lexical", "tokens": {label: token}}
         readout = {"kind": "physical_vector", "direction": [1.] + [0.] * 15}
         slots = [{"id": f"clipboard#local:{i + 1}", "latch": port(f"open{i}", 5 + i),
@@ -496,7 +488,8 @@ class StageForwardTests(unittest.TestCase):
                     _read_request(src)
         src.write_text(json.dumps({**req, "mount": mount}))
         _, _, parsed, _ = _read_request(src)
-        checked = {**self.fingerprint(self.ckpt, manifest, None),
+        config_sha = hashlib.sha256((self.ckpt / "config.json").read_bytes()).hexdigest()
+        checked = {"source_substrate_sha256": self.source_sha, "source_config_sha256": config_sha,
                    "checkpoint_config_sha256": hashlib.sha256((installed / "config.json").read_bytes()).hexdigest(),
                    "installed_substrate_sha256": "c" * 64, "executable_sha256": "a" * 64}
         self.assertEqual(_observed_mount(checked, parsed, req["installed_substrate_sha256"], self.ckpt),
@@ -504,8 +497,9 @@ class StageForwardTests(unittest.TestCase):
                           "installed_substrate_sha256": "c" * 64})
         # A runtime fingerprint proves only the source. Reusing it for this
         # otherwise well-formed native request must fail before HF model loading.
-        wrong = {**self.fingerprint(self.ckpt, manifest, None), "executable_sha256": "a" * 64}
+        wrong = {**checked, "installed_substrate_sha256": self.source_sha, "checkpoint_config_sha256": config_sha}
         with (mock.patch("mech_interp.circuit_gpu_fitter.stage_forward._fingerprint", return_value=wrong) as measured,
+              mock.patch("mech_interp.circuit_gpu_fitter.stage_forward._executable_fingerprint", return_value="a" * 64),
               mock.patch("mech_interp.circuit_gpu_fitter.worker._load_local_model") as load):
             with self.assertRaises(ValueError):
                 measure_stage(src, dest, checkpoint_path=self.ckpt, device="cpu")
@@ -514,19 +508,51 @@ class StageForwardTests(unittest.TestCase):
         self.assertFalse(dest.exists())
 
     def test_changed_live_fingerprint_cannot_publish_observations(self):
-        proof = self.fingerprint(self.ckpt, self.manifest, None)
+        executable = self.executable(self.manifest)
         src, dest = self.root / "request.json", self.root / "result.json"
-        req = self.request(proof["source_substrate_sha256"], proof["executable_sha256"])
+        req = self.request(self.source_sha, executable)
         src.write_text(json.dumps(req))
         dest.write_bytes(b"previous measured response")
-        changed = {**proof, "executable_sha256": "f" * 64}
-        with mock.patch("mech_interp.circuit_gpu_fitter.stage_forward._fingerprint",
-                        side_effect=[proof, changed]) as verify:
+        with mock.patch("mech_interp.circuit_gpu_fitter.stage_forward._executable_fingerprint",
+                        side_effect=[executable, "f" * 64]) as verify:
             with self.assertRaisesRegex(ValueError, "mounted stage executable"):
                 measure_stage(src, dest, checkpoint_path=self.ckpt, device="cpu")
         self.assertEqual(verify.call_count, 2)
         self.assertEqual(dest.read_bytes(), b"previous measured response")
         self.assertEqual(list(self.root.glob("*.stage.safetensors")), [])
+
+    def test_mutation_after_a_warm_forward_does_not_publish_response_or_rows(self):
+        from mech_interp.circuit_gpu_fitter import stage_forward, worker
+
+        resident = worker.ResidentCheckpoint()
+        req = self.request(self.source_sha, self.executable(self.manifest))
+        req["mount"] = {"kind": "substrate"}
+        src, dest = self.root / "request.json", self.root / "result.json"
+        src.write_text(json.dumps(req))
+        warm = measure_stage(src, self.root / "warm.json", checkpoint_path=self.ckpt, device="cpu", resident=resident)
+        sidecar = self.root / warm["sidecar"]["path"]
+        sidecar.unlink()
+        shard = self.ckpt / "model.safetensors"
+        before = shard.stat()
+        capture = stage_forward.capture_receivers
+
+        def mutate(*args, **kwargs):
+            observed = capture(*args, **kwargs)
+            with shard.open("r+b") as f:
+                f.seek(-1, os.SEEK_END)
+                byte = f.read(1)
+                f.seek(-1, os.SEEK_END)
+                f.write(bytes([byte[0] ^ 1]))
+            os.utime(shard, ns=(before.st_atime_ns, before.st_mtime_ns))
+            return observed
+
+        with mock.patch.object(stage_forward, "capture_receivers", side_effect=mutate):
+            with self.assertRaisesRegex(ValueError, "changed during stage measurement"):
+                measure_stage(src, dest, checkpoint_path=self.ckpt, device="cpu", resident=resident)
+        self.assertFalse(dest.exists())
+        self.assertFalse(sidecar.exists())
+        with self.assertRaisesRegex(ValueError, "complete installed checkpoint differs"):
+            measure_stage(src, dest, checkpoint_path=self.ckpt, device="cpu", resident=resident)
 
     def test_logit_contrast_rejects_invalid_tokens_and_output_keys(self):
         req = self.request("0" * 64, "1" * 64)

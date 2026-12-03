@@ -245,7 +245,10 @@ pub enum Commands {
         stage_forward_manifest: Option<PathBuf>,
         #[arg(long,requires="stage_forward_manifest")]
         stage_forward_native_checkpoint: Option<PathBuf>,
-        #[arg(long, required_unless_present_any = ["cartridge","stage_forward_checkpoint"])]
+        /// Internal canonical digest of a stage executable, without a checkpoint attestation.
+        #[arg(long, hide = true, conflicts_with_all = ["stage_forward_checkpoint", "model", "cartridge", "model_family", "placement_evidence", "allow_cartridge_model_mismatch"])]
+        stage_executable: Option<PathBuf>,
+        #[arg(long, required_unless_present_any = ["cartridge","stage_forward_checkpoint","stage_executable"])]
         model: Option<PathBuf>,
         #[arg(long)]
         cartridge: Option<PathBuf>,

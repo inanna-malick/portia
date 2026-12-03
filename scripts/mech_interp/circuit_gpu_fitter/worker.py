@@ -17,6 +17,7 @@ from safetensors.torch import save
 from .stages import fit_stage
 from .wire import FitRequest
 from ..activation_sidecar import read_fit_inputs
+from worker_common.checkpoint.digests import compute_installed_substrate_sha256, installed_substrate_stamp
 
 
 def _verify_checkpoint_identity(checkpoint: Path | None, identity: dict):
@@ -72,11 +73,88 @@ class _LoadedCheckpoint:
     model: torch.nn.Module
 
 
+def _file_stamp(path):
+    def identity(stat):
+        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_ctime_ns, stat.st_mtime_ns
+
+    try:
+        link = path.lstat()
+    except FileNotFoundError:
+        return None
+    return identity(link), identity(path.stat())
+
+
+@dataclass(frozen=True)
+class _CheckpointFiles:
+    root: Path
+    stamp: tuple
+    extra: tuple[Path, ...]
+
+    @staticmethod
+    def inventory(root, extra):
+        files = installed_substrate_stamp(root)
+        return files, tuple(_file_stamp(p) for p in (
+            root, root / "chat_templates", *(root / name for name in sorted(files)), *extra,
+        ))
+
+    @classmethod
+    def bind(cls, root, extra=()):
+        return cls(root, cls.inventory(root, extra), extra)
+
+    def current(self):
+        return self.stamp == self.inventory(self.root, self.extra)
+
+
 class ResidentCheckpoint:
     """A serial fitter owns one physical model. Each forward scopes its overlay separately."""
 
     def __init__(self):
         self._loaded: _LoadedCheckpoint | None = None
+        self._source: tuple[str, _CheckpointFiles] | None = None
+        self._native: dict[tuple[Path, str, str], _CheckpointFiles] = {}
+
+    def check_files(self, files, message):
+        try:
+            if files.current():
+                return
+        except (OSError, ValueError):
+            pass
+        self._source = None
+        self._native.clear()
+        self._loaded = None
+        raise ValueError(message)
+
+    def authenticate_source(self, source, expected_sha):
+        """One full content proof per source root; stamps guard its resident lifetime."""
+        if source is None:
+            raise ValueError("complete installed checkpoint differs from the physical request")
+        source = Path(source).resolve(strict=True)
+        if self._source is not None and self._source[1].root == source:
+            digest, files = self._source
+            self.check_files(files, "complete installed checkpoint changed while resident")
+            if digest != expected_sha:
+                raise ValueError("complete installed checkpoint differs from the physical request")
+            return files
+        files = _CheckpointFiles.bind(source)
+        digest = compute_installed_substrate_sha256(source)
+        self.check_files(files, "complete installed checkpoint changed during authentication")
+        if digest != expected_sha:
+            raise ValueError("complete installed checkpoint differs from the physical request")
+        self._native.clear()
+        self._source = digest, files
+        return files
+
+    def authenticate_native(self, root, substrate_sha, executable_sha, pin_record, verify):
+        """Bind one independent export proof to its source, executable and installed files."""
+        key = root, substrate_sha, executable_sha
+        if (files := self._native.get(key)) is None:
+            files = _CheckpointFiles.bind(root, (root / "portia_export_receipt.json", pin_record))
+            verify()
+            self.check_files(files, "installed native checkpoint changed during authentication")
+            self._native[key] = files
+        else:
+            self.check_files(files, "installed native checkpoint changed while resident")
+        return files
 
     def acquire(self, source, identity, substrate_sha256, device, *, native_path=None):
         if self._loaded is not None:
@@ -145,15 +223,12 @@ def fit_request(request_path: Path, response_path: Path, *, checkpoint_path=None
     )
     model = None
     if physical:
-        from worker_common.checkpoint import compute_installed_substrate_sha256
-
-        if (
-            checkpoint_path is None
-            or compute_installed_substrate_sha256(checkpoint_path) != request.installed_substrate_sha256
-        ):
-            raise ValueError("complete installed checkpoint differs from the physical fit request")
         models = resident if resident is not None else ResidentCheckpoint()
-        model = models.acquire(checkpoint_path, request.checkpoint, request.installed_substrate_sha256, device)
+        source = models.authenticate_source(checkpoint_path, request.installed_substrate_sha256)
+        if response_path.is_relative_to(source.root):
+            raise ValueError("measurement output would overwrite a checkpoint")
+        model = models.acquire(source.root, request.checkpoint, request.installed_substrate_sha256, device)
+        models.check_files(source, "complete installed checkpoint changed during model load")
     coefficients, measurements = {}, {}
     with torch.no_grad(), torch.device(device):
         for stage in request.stages:
@@ -173,8 +248,6 @@ def fit_request(request_path: Path, response_path: Path, *, checkpoint_path=None
                 coefficients[name] = tensor.detach().to(device="cpu").contiguous().clone()
             measurements[stage.key] = {name: float(value) for name, value in metrics.items()}
 
-    if physical and compute_installed_substrate_sha256(checkpoint_path) != request.installed_substrate_sha256:
-        raise ValueError("complete installed checkpoint changed during physical fitting")
     binary = save(coefficients)
     digest = hashlib.sha256(binary).hexdigest()
     path = response_path.parent / f"coefficients-{digest}.safetensors"
@@ -186,6 +259,8 @@ def fit_request(request_path: Path, response_path: Path, *, checkpoint_path=None
         "coefficients": {"path": path.name, "sha256": digest},
         "measurements": measurements,
     }
+    if physical:
+        models.check_files(source, "complete installed checkpoint changed during physical fitting")
     _atomic_write(path, binary)
     _atomic_write(response_path, json.dumps(result, allow_nan=False, sort_keys=True).encode("utf-8"))
     return result

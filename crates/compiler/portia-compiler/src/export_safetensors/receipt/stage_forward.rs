@@ -15,6 +15,18 @@ pub struct StageForwardFingerprint {
     pub executable_sha256:Option<String>,
 }
 
+fn read_stage_executable(path: &Path) -> Result<(WireCartridgeManifestJson, String)> {
+    let cart: WireCartridgeManifestJson = serde_json::from_reader(std::fs::File::open(path)?)?;
+    cart.verify_compiled_circuit_integrity()?;
+    let digest = cart.physical_executable_sha256()?;
+    Ok((cart, digest))
+}
+
+/// Verify the executable alone. This does not attest a checkpoint or a native export.
+pub fn verify_stage_executable(path: &Path) -> Result<String> {
+    Ok(read_stage_executable(path)?.1)
+}
+
 /// A readback of ordinary MLP slots can be verified directly by the live worker.
 /// A native head must also survive streaming compilation from the specified W0.
 pub fn verify_stage_forward(source:&Path,manifest:Option<&Path>,native:Option<&Path>)->Result<StageForwardFingerprint>{
@@ -22,9 +34,7 @@ pub fn verify_stage_forward(source:&Path,manifest:Option<&Path>,native:Option<&P
     let mut actual=base.clone();
     let mut executable=None;
     if let Some(path)=manifest {
-        let cart:WireCartridgeManifestJson=serde_json::from_reader(std::fs::File::open(path)?)?;
-        cart.verify_compiled_circuit_integrity()?;
-        let sha=cart.physical_executable_sha256()?;
+        let (cart, sha) = read_stage_executable(path)?;
         if let Some(native)=native {
             let receipt:super::ExportSafetensorsReceipt=serde_json::from_reader(std::fs::File::open(native.join("portia_export_receipt.json"))?)?;
             ensure!(receipt.emitted_banks.iter().all(|b|matches!(b.as_str(),"permanent_static"|"vocab_patches")),"native precursor already incorporates dynamic bank payloads");

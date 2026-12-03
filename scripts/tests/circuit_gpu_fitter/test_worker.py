@@ -122,6 +122,39 @@ class WorkerTest(unittest.TestCase):
             changed["rule.1"]["fit_negative_bf16_max_write_l2"],
         )
 
+    def test_distinct_checkpoint_roots_and_native_proofs_have_separate_custody(self):
+        from mech_interp.circuit_gpu_fitter import worker
+        from shutil import copytree
+
+        stock = self.root / "stock"
+        stock.mkdir()
+        (stock / "config.json").write_text('{"intermediate_size":8}')
+        (stock / "tokenizer.json").write_text("{}")
+        (stock / "model.safetensors").write_bytes(b"weights")
+        alternate = self.root / "copy"
+        copytree(stock, alternate)
+        installed = self.root / "installed"
+        copytree(stock, installed)
+        receipt = installed / "portia_export_receipt.json"
+        receipt.write_text("{}")
+        pin = self.root / "portia_stage_pin_projection.json"
+        digest = worker.compute_installed_substrate_sha256(stock)
+        resident = worker.ResidentCheckpoint()
+        with patch.object(worker, "compute_installed_substrate_sha256",
+                          wraps=worker.compute_installed_substrate_sha256) as scan:
+            resident.authenticate_source(stock, digest)
+            resident.authenticate_source(stock, digest)
+            resident.authenticate_source(alternate, digest)
+            self.assertEqual([call.args[0] for call in scan.call_args_list], [stock, alternate])
+
+        checked = []
+        for executable in ("a", "b", "a"):
+            resident.authenticate_native(installed, digest, executable, pin, lambda: checked.append(executable))
+        self.assertEqual(checked, ["a", "b"])
+        receipt.write_text('{"replacement":true}')
+        with self.assertRaisesRegex(ValueError, "native checkpoint changed while resident"):
+            resident.authenticate_native(installed, digest, "a", pin, self.fail)
+
     def test_request_overlap_forward_refs_stale_bytes_and_missing_positive_fail_atomically(self):
         self.write()
         self.fit()

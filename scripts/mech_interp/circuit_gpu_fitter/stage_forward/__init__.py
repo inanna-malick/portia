@@ -133,20 +133,34 @@ def _projected_resolver(manifest, placement: Field):
     return lambda requested: resolve_declared_bank(requested, available, steered, projected_passthrough)
 
 
+def _rust_fingerprint(argv):
+    call = subprocess.run([str(resolve_portia_cli_binary()), "fingerprint", *argv],
+                          capture_output=True, text=True, check=False)
+    if call.returncode:
+        raise ValueError(f"physical stage fingerprint failed: {call.stderr.strip()}")
+    return json.loads(call.stdout)
+
+
+def _write_readback(directory, manifest):
+    path = Path(directory) / "readback.json"
+    path.write_text(json.dumps(manifest, allow_nan=False, separators=(",", ":")))
+    return str(path)
+
+
 def _fingerprint(checkpoint, manifest, native_path):
     # Rust is authoritative for float serde, shard selection and exported native provenance.
     with TemporaryDirectory(prefix="portia-stage-readback-") as tmp:
-        argv = [str(resolve_portia_cli_binary()), "fingerprint", "--stage-forward-checkpoint", str(checkpoint)]
+        argv = ["--stage-forward-checkpoint", str(checkpoint)]
         if manifest is not None:
-            path = Path(tmp) / "readback.json"
-            path.write_text(json.dumps(manifest, allow_nan=False, separators=(",", ":")))
-            argv.extend(("--stage-forward-manifest", str(path)))
+            argv.extend(("--stage-forward-manifest", _write_readback(tmp, manifest)))
         if native_path is not None:
             argv.extend(("--stage-forward-native-checkpoint", str(native_path)))
-        call = subprocess.run(argv, capture_output=True, text=True, check=False)
-        if call.returncode:
-            raise ValueError(f"physical stage fingerprint failed: {call.stderr.strip()}")
-        return json.loads(call.stdout)
+        return _rust_fingerprint(argv)
+
+
+def _executable_fingerprint(manifest):
+    with TemporaryDirectory(prefix="portia-stage-readback-") as tmp:
+        return sha256(Field(_rust_fingerprint(["--stage-executable", _write_readback(tmp, manifest)])))
 
 
 def _observed_mount(receipt, mount: Substrate | Overlay, source_sha: str, source: Path):
@@ -169,15 +183,18 @@ def _observed_mount(receipt, mount: Substrate | Overlay, source_sha: str, source
     if observed != expected_sha or sha256(fingerprint.get("checkpoint_config_sha256")) != installed_config_sha:
         raise ValueError("actual installed checkpoint differs from the Rust allocation")
     executable = fingerprint.get("executable_sha256")
+    return _mount_observation(mount, observed, None if executable.value is None else sha256(executable))
+
+
+def _mount_observation(mount, installed_sha, executable_sha):
     if isinstance(mount, Substrate):
-        if executable.value is not None:
+        if executable_sha is not None:
             raise ValueError("substrate observation unexpectedly reports a mounted executable")
-        return {"kind": "substrate", "installed_substrate_sha256": observed}
-    measured_sha = sha256(executable)
-    if measured_sha != mount.executable_sha256:
+        return {"kind": "substrate", "installed_substrate_sha256": installed_sha}
+    if executable_sha != mount.executable_sha256:
         raise ValueError("mounted stage executable differs from the Rust allocation")
-    return {"kind": "overlay", "groups": list(mount.groups), "executable_sha256": measured_sha,
-            "installed_substrate_sha256": observed}
+    return {"kind": "overlay", "groups": list(mount.groups), "executable_sha256": executable_sha,
+            "installed_substrate_sha256": installed_sha}
 
 
 def measure_stage(request_path, response_path, *, checkpoint_path, device=None, resident=None, placement_probe=False):
@@ -194,11 +211,40 @@ def measure_stage(request_path, response_path, *, checkpoint_path, device=None, 
     if response_path in {request_path, *basis_paths} or any(response_path.is_relative_to(p) for p in (checkpoint_path, native_path) if p):
         raise ValueError("measurement output would overwrite a request operand or checkpoint")
     expected_source = request["installed_substrate_sha256"]
-    observed = _observed_mount(_fingerprint(checkpoint_path, manifest, native_path), mount, expected_source, checkpoint_path)
     device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
     models = resident if resident is not None else ResidentCheckpoint()
-    model = models.acquire(checkpoint_path, request["checkpoint"], observed["installed_substrate_sha256"],
+    source = models.authenticate_source(checkpoint_path, expected_source)
+    pin_record = native_path.parent / "portia_stage_pin_projection.json" if native_path is not None else None
+    private_pin = pin_record is not None and pin_record.exists()
+    native_files = None
+    installed_sha = realization.installed_substrate_sha256 if native_path is not None else expected_source
+
+    def verify_export(executable):
+        return _observed_mount(_fingerprint(source.root, executable, native_path), mount, expected_source, source.root)
+
+    if private_pin:
+        # Rust reopens the private capture and fit operands. Their transitive
+        # inputs are not represented by the export directory's file inventory.
+        observed = verify_export(manifest)
+    elif manifest is not None:
+        if native_path is None and any(manifest.get(key) for key in ("pin_intents", "vocab_patches", "softcapped_swiglu")):
+            raise ValueError("stock native export required to realize recurrent or vocabulary operands")
+        observed = _mount_observation(mount, installed_sha, _executable_fingerprint(manifest))
+        if native_path is not None:
+            native_files = models.authenticate_native(
+                native_path, installed_sha, mount.executable_sha256, pin_record, lambda: verify_export(manifest),
+            )
+    else:
+        observed = _mount_observation(mount, installed_sha, None)
+
+    def check_files(moment):
+        models.check_files(source, f"complete installed checkpoint changed {moment}")
+        if native_files is not None:
+            models.check_files(native_files, f"installed native checkpoint changed {moment}")
+
+    model = models.acquire(source.root, request["checkpoint"], installed_sha,
                            device, native_path=native_path)
+    check_files("during model load")
     apply_mount = checked_exported_stage_mount if native_path is not None else checked_stage_mount
     with torch.inference_mode(), apply_mount(model, manifest) as (activate, readback):
         bases = load_bases(request, model.get_input_embeddings().weight.shape[1])
@@ -210,8 +256,12 @@ def measure_stage(request_path, response_path, *, checkpoint_path, device=None, 
             histories, rows = capture_receivers(model, mounted, request["inputs"], request["histories"], bases=bases,
                                                family=request["checkpoint"]["compatibility"]["canonical_model_family"],
                                                logit_contrasts=request.get("logit_contrasts", []))
-        installed = _fingerprint(checkpoint_path, readback, native_path)
-        observed_mount = _observed_mount(installed, mount, expected_source, checkpoint_path)
+        if private_pin:
+            observed_mount = verify_export(readback)
+        else:
+            observed_mount = _mount_observation(mount, installed_sha,
+                                                _executable_fingerprint(readback) if readback is not None else None)
+    check_files("during stage measurement")
     result = dict(request_sha256=digest, mount=observed_mount, histories=histories)
     if placement_probe:
         result.update(schema_version="portia-stage-placement-result-v1", observation=observation)

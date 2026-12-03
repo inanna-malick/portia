@@ -18,7 +18,9 @@ mod pin_intent;
 pub use pin_intent::{check_consumer_window, materialize_reference_rail_teardown, materialize_phase_carrier_preview, phase_carrier_entry, verify_phase_carrier, prepare_rail_frame,prepare_rail_capture,verify_installed_rail_producer,receiver_rail_capture_layer};
 pub mod receipt;
 pub use receipt::shutter_probe;
-pub use receipt::stage_forward::{verify_stage_forward,StageForwardFingerprint};
+pub use receipt::stage_forward::{
+    verify_stage_executable, verify_stage_forward, StageForwardFingerprint,
+};
 
 pub use receipt::{
     EmittedTensorTargetReceipt, ExportSafetensorsReceipt, PlacementExportUse, ProjectedDenseEditSpec,
