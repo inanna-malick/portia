@@ -78,30 +78,11 @@ fn fixed_tapes(fit: &FitEvidence) -> BTreeSet<usize> {
             .flat_map(|p| &p.continuation_histories),
     );
     keep.extend(h.rollout_forced_thoughts.keys());
-    keep.extend(h.payload_readouts.values().flat_map(BTreeMap::keys));
-    keep.extend(h.payload_forks.keys());
-    keep.extend(
-        h.receiver_rows
-            .values()
-            .flat_map(BTreeMap::values)
-            .flatten(),
-    );
     keep.extend(h.entry_headwinds.values().flatten().flat_map(|p| p.cursors));
     for controls in h.semantic_twins.values() {
         keep.extend(controls.pairs.iter().flat_map(|p| p.cursors));
         keep.extend(controls.ports.values().flatten());
         keep.extend(controls.sensors.values().flatten().flatten());
-    }
-    for rel in h.relational.values().flatten() {
-        keep.extend([
-            rel.key,
-            rel.query,
-            rel.key_off,
-            rel.key_background,
-            rel.query_off,
-            rel.background,
-        ]);
-        keep.extend(&rel.decoys);
     }
     keep
 }
@@ -127,17 +108,10 @@ fn remap_fit(fit: &mut FitEvidence, keep: BTreeSet<usize>) -> Result<()> {
     for tapes in h.native_cursors.values_mut() {
         index.ordinals(tapes)?;
     }
-    for tapes in h.receiver_rows.values_mut().flat_map(BTreeMap::values_mut) {
-        index.ordinals(tapes)?;
-    }
     for contrast in fit.post_think_readouts.values_mut() {
         index.set(&mut contrast.continuation_histories)?;
     }
     index.keys(&mut h.rollout_forced_thoughts)?;
-    index.keys(&mut h.payload_forks)?;
-    for readouts in h.payload_readouts.values_mut() {
-        index.keys(readouts)?;
-    }
     for pair in h.entry_headwinds.values_mut().flatten() {
         index.ordinals(&mut pair.cursors)?;
     }
@@ -151,19 +125,6 @@ fn remap_fit(fit: &mut FitEvidence, keep: BTreeSet<usize>) -> Result<()> {
         for pair in controls.sensors.values_mut().flatten() {
             index.ordinals(pair)?;
         }
-    }
-    for r in h.relational.values_mut().flatten() {
-        for ordinal in [
-            &mut r.key,
-            &mut r.query,
-            &mut r.key_off,
-            &mut r.key_background,
-            &mut r.query_off,
-            &mut r.background,
-        ] {
-            index.at(ordinal)?;
-        }
-        index.ordinals(&mut r.decoys)?;
     }
     Ok(())
 }
@@ -388,8 +349,7 @@ pub(super) fn project(source: &Path, output: &Path, checkpoint: &Path) -> Result
     let source_tapes = fit.physical_histories.tapes.len();
     let mut keep = fixed_tapes(&fit);
     let mut anchors: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
-    // In addition to semantic pairs, measured readout competitors and
-    // paired-midpoint activation operands have real ordinal bindings.
+    // Measured readout competitors keep their original activation ordinals.
     for ob in spec.obligations.iter().flatten() {
         if let Some(contrast) = &ob.readout_contrast {
             anchors
@@ -397,12 +357,6 @@ pub(super) fn project(source: &Path, output: &Path, checkpoint: &Path) -> Result
                 .or_default()
                 .extend(contrast.competitor_by_row.keys().copied());
         }
-    }
-    for (key, pairs) in &fit.paired_midpoints {
-        anchors
-            .entry(key.clone())
-            .or_default()
-            .extend(pairs.iter().map(|p| p.gate_row));
     }
     thin_stage_rows(&mut fit, &keep, &anchors)?;
     keep.extend(fit.physical_histories.rows.values().flatten().flatten());

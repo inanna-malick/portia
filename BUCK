@@ -1,5 +1,5 @@
 load("@prelude//:rules.bzl", "export_file", "filegroup")
-load("//build/rust:fixtures.bzl", "source_refs")
+load("//build/rust:fixtures.bzl", "python_unittest", "source_refs")
 load("//build/rust:production.bzl", "WORKSPACE_BUILD_OUTPUTS")
 
 filegroup(name = "workspace_build", srcs = WORKSPACE_BUILD_OUTPUTS, copy = False, visibility = ["PUBLIC"])
@@ -80,6 +80,18 @@ source_refs(
         "scripts/tests/hf_release/payload_read.py",
     ],
     visibility = ["PUBLIC"],
+)
+
+python_unittest(
+    name = "python_frontier",
+    directory = "scripts/tests/frontier",
+    deps = [":qwen_worker", ":worker_common", ":capture_schemas"],
+)
+python_unittest(
+    name = "python_stage_sparse",
+    directory = "scripts/tests/circuit_gpu_fitter/stage_sparse",
+    deps = [":circuit_gpu_fitter", ":stage_forward_modules", ":qwen_worker", ":worker_common", ":capture_schemas"],
+    package_files = ["scripts/tests/circuit_gpu_fitter/__init__.py"],
 )
 
 source_refs(name = "example_databases", srcs = glob(["examples/*.sqlite"]), visibility = ["PUBLIC"])

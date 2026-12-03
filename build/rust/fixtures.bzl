@@ -1,6 +1,7 @@
 """Source files required by first-party Cargo targets at compile time and run time."""
 
 load("@prelude//:rules.bzl", "export_file")
+load("//build/rust:defs.bzl", "cpu_sh_test")
 
 def _source_refs_impl(ctx):
     # sh_test.deps stages these source artifacts in their workspace locations.
@@ -11,6 +12,22 @@ source_refs = rule(
     impl = _source_refs_impl,
     attrs = {"srcs": attrs.list(attrs.source())},
 )
+
+def python_unittest(name, directory, deps, package_files = []):
+    source_refs(
+        name = name + "_sources",
+        srcs = ["scripts/tests/__init__.py"] + package_files + glob([directory + "/**/*.py"]),
+    )
+    cpu_sh_test(
+        name = name,
+        test = "//build/fixtures:python_bytecode_test",
+        args = [
+            read_root_config("nix", "test_python", read_root_config("nix", "python")),
+            "-m", "unittest", "discover", "-v", "-s", directory, "-t", ".",
+        ],
+        runtime_deps = [":" + name + "_sources"] + deps,
+        run_env = {"PYTHONPATH": "scripts", "HF_HUB_OFFLINE": "1"},
+    )
 
 _SQL = "//crates/cartridges/portia-sql"
 _ARCH = "//crates/compiler/portia-arch"

@@ -67,7 +67,8 @@ if "$with_scripts"; then
     scripts_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
     mkdir -- "$stage/bin" "$stage/scripts"
     for bin in "${bins[@]}"; do mv -- "$stage/$bin" "$stage/bin/"; done
-    (cd -- "$scripts_root" && git ls-files -z -- '*.py' '*.lark' '*.json' ':(exclude)tests/**' ':(exclude,glob)**/test_*.py' |
+    (cd -- "$scripts_root" && git ls-files -z -- '*.py' '*.lark' '*.json' \
+        ':(exclude)tests/**' ':(exclude,glob)**/test_*.py' ':(exclude)bench_qwen_frontier.py' |
         tar --null --files-from=- -cf -) | tar -C "$stage/scripts" -xf -
     (cd -- "$stage" && find bin scripts -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS)
 else
