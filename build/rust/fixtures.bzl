@@ -123,7 +123,7 @@ _PYTHON_RUNTIME = {
         "live_postgres_multi_db_suite": _CARTRIDGES,
         "macos_and_cwd_launch_suite": [],
         "postthink_staged": _STOCK_STAGE + _LAB_FIXTURES + [":postthink_fixtures"] + _OPERATOR_COMMANDS.values(),
-        "relational_publication": _FITTER + [":relational_fixtures"],
+        "relational_publication": _FITTER + [":relational_fixtures", "//:relational_bridge_fixture"],
         "rpc_breakpoint_and_cancel_suite": _CARTRIDGES,
         "rpc_multi_session_suite": _CARTRIDGES,
         "semantic_publication": _FITTER + [":semantic_fixtures", _SURGEON + ":local_fixture_files"],
@@ -141,7 +141,7 @@ _PYTHON_RUNTIME = {
     },
     "portia-lab": {
         "unit": [dep for dep in _STOCK_STAGE if dep != "//:capture_schemas"] + _INKLING_MODULES + _LAB_FIXTURES + ["//:lab_schema_templates", "//:shipped_08b_base_cartridge"],
-        "alternative_valid_agent_suite": _LAB_FIXTURES + ["//:sql_tokenizer_fixture"],
+        "alternative_valid_agent_suite": _WORKER_COMMON + _LAB_FIXTURES + ["//:sql_tokenizer_fixture"],
         "playtest_result_cursor": ["//:example_databases", "//:nursery_banks"],
     },
     "portia-rpc": {"unit": _CARTRIDGES},
@@ -214,6 +214,9 @@ def runtime_inputs(package, target_name, kind):
     if python or guest or suite in _PROCESS_SUITES.get(package, []):
         env["RUST_TEST_THREADS"] = "2"
         env["RAYON_NUM_THREADS"] = "2"
+    if guest and suite == "guest_framing_and_killpg_proptest":
+        # Each case runs its own concurrent guests and measures subsecond deadlines.
+        env["RUST_TEST_THREADS"] = "1"
     if python:
         env["PORTIA_PYTHON"] = read_root_config("nix", "test_python", read_root_config("nix", "python"))
         venv = read_root_config("nix", "test_venv")
@@ -230,8 +233,7 @@ def runtime_inputs(package, target_name, kind):
         env["PORTIA_TEST_SQLITE_TEMPLATES"] = "$(location //:cli_sqlite_templates)"
         env["PORTIA_CLI_BIN"] = "$(location :portia-cli-bin_workspace)"
     if package == "portia-cli" and suite == "postthink_staged":
-        # Four of the five operator tests each run a full, multi-minute
-        # staged transaction. Two serial batches can exceed Buck's 600 s cap.
+        # Run four independent staged transactions concurrently.
         env["RUST_TEST_THREADS"] = "4"
         runner = "//build/fixtures:python_bytecode_test"
         for variable, target in _OPERATOR_COMMANDS.items():

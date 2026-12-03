@@ -53,10 +53,11 @@ source_refs(name = "garak_eval", srcs = ["scripts/garak_lab/scoring/eval_lib.py"
 source_refs(name = "sql_tokenizer_fixture", srcs = ["scripts/tests/hf_release/sql_tokenizer.py"], visibility = ["PUBLIC"])
 source_refs(name = "inkling_checkpoint_fixture", srcs = ["scripts/tests/inkling/wave1/checkpoint.py"], visibility = ["PUBLIC"])
 source_refs(name = "compiled_writer_fixture", srcs = ["scripts/tests/mech_interp/test_compiled_writer_workbench.py"], visibility = ["PUBLIC"])
+_CIRCUIT_TEST_PACKAGE = ["scripts/tests/__init__.py", "scripts/tests/circuit_gpu_fitter/__init__.py"]
+source_refs(name = "relational_bridge_fixture", srcs = _CIRCUIT_TEST_PACKAGE + ["scripts/tests/circuit_gpu_fitter/test_relational_bridge.py"], visibility = ["PUBLIC"])
 source_refs(
     name = "stage_forward_fixture",
-    srcs = [
-        "scripts/tests/__init__.py", "scripts/tests/circuit_gpu_fitter/__init__.py",
+    srcs = _CIRCUIT_TEST_PACKAGE + [
         "scripts/tests/circuit_gpu_fitter/test_stage_forward.py", "scripts/tests/hf_release/__init__.py",
         "scripts/tests/hf_release/payload_read.py",
     ],
