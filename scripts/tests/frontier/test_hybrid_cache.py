@@ -7,8 +7,10 @@ from types import SimpleNamespace
 
 import torch
 from transformers import Qwen3_5ForCausalLM, Qwen3_5TextConfig
+from transformers.cache_utils import DynamicCache
 
 from qwen_worker.engine import LiveQwen35Engine
+from qwen_worker.frontier import cache as frontier_cache
 from qwen_worker.frontier.cache import (
     FrontierForward, FrontierWorkerError, forward_slot_batch, frontier_batch_supported, frontier_model_session,
 )
@@ -98,6 +100,113 @@ class TestFrontierHybridCache(unittest.TestCase):
             torch.testing.assert_close(ref, got, **(
                 {"atol": 0.004, "rtol": 0.012} if bf16 else {"atol": 6e-7, "rtol": 2e-5}
             ))
+
+    def test_singleton_returns_plain_forward_cache_without_copying_gqa_prefix(self):
+        eng = engine(torch.bfloat16)
+        for prefix, suffix in (
+            ([], [3, 5, 7]),
+            ([3, 5, 7, 11, 13], [17]),
+            ([3, 5, 7, 11, 13], [17, 19, 23]),
+        ):
+            with self.subTest(prefix_len=len(prefix), query_len=len(suffix)):
+                resident = serial(eng, None, [(BASE, prefix)])[0].cache if prefix else None
+                expected, captures = serial(
+                    eng, _clone_past_key_values(resident), [(THINK, suffix)], capture=True,
+                )
+                snapshots = tuple(t.clone() for t in resident_tensors(resident)) if prefix else ()
+                eng._mount_bank(READ)
+                saved_rope = torch.tensor([[13]])
+                eng.model.rope_deltas = saved_rope
+                row = FrontierForward(resident, None, len(prefix), suffix, [THINK] * len(suffix), [0, 1, 2], True)
+                seen = []
+
+                def check_cache(_model, _args, kw):
+                    self.assertEqual(tuple(kw["input_ids"].shape), (1, len(suffix)))
+                    self.assertIsNone(kw["attention_mask"])
+                    self.assertIsNone(kw["position_ids"])
+                    shell = kw["cache"]
+                    self.assertIs(type(shell), DynamicCache)
+                    self.assertIsNot(shell, resident)
+                    self.assertEqual(shell.get_seq_length(), len(prefix))
+                    seen.append(shell)
+                    if resident is None:
+                        return
+                    for i, (src, dst) in enumerate(zip(resident.layers, shell.layers, strict=True)):
+                        self.assertIsNot(src, dst)
+                        if hasattr(src, "keys"):
+                            self.assertIs(dst.keys, src.keys)
+                            self.assertIs(dst.values, src.values)
+                        else:
+                            for get in ("get_conv_state", "get_recurrent_state"):
+                                before, copied = getattr(resident, get)(i), getattr(shell, get)(i)
+                                self.assertTrue(same_bytes(before, copied))
+                                self.assertNotEqual(before.data_ptr(), copied.data_ptr())
+
+                handle = eng.model.register_forward_pre_hook(check_cache, with_kwargs=True)
+                try:
+                    with (patch.object(frontier_cache, "_gather_cache", side_effect=AssertionError("gathered")),
+                          patch.object(frontier_cache, "_scatter_cache", side_effect=AssertionError("scattered"))):
+                        [result] = forward_slot_batch(eng, [row])
+                finally:
+                    handle.remove()
+                self.assertEqual(len(seen), 1)
+                self.assertIs(result.past_key_values, seen[0])
+                self.assertEqual(result.batch_width, 1)
+                self.assertTrue(same_bytes(result.last_logits, expected.logits[0, -1]))
+                self.assertEqual(result.captures, captures)
+                self.assertEqual(result.rope_deltas, (None, None, None))
+                self.assertEqual(eng.active_bank, READ)
+                self.assertIs(eng.model.rope_deltas, saved_rope)
+                self.assertEqual(result.past_key_values.get_seq_length(), len(prefix) + len(suffix))
+                for actual, ref in zip(resident_tensors(result.past_key_values), resident_tensors(expected.cache), strict=True):
+                    self.assertTrue(same_bytes(actual, ref))
+                if resident is not None:
+                    for original, snapshot, updated in zip(
+                        resident_tensors(resident), snapshots, resident_tensors(result.past_key_values), strict=True,
+                    ):
+                        self.assertTrue(same_bytes(original, snapshot))
+                        self.assertNotEqual(original.untyped_storage().data_ptr(), updated.untyped_storage().data_ptr())
+
+    def test_failing_singleton_after_hf_updates_preserves_warm_resident(self):
+        eng = engine(torch.float32)
+        prefix = [3, 5, 7, 11, 13]
+        resident = serial(eng, None, [(BASE, prefix)])[0].cache
+        eng._mount_bank(READ)
+        saved_rope = torch.tensor([[13]])
+        eng.model.rope_deltas = saved_rope
+        original = tuple(resident_tensors(resident))
+        snapshots = tuple(t.clone() for t in original)
+        weights = [layer.mlp.down_proj.weight.detach().clone() for layer in eng.model.model.layers]
+        for suffix, banks in (([17], [THINK]), ([17, 19, 23], [BASE, THINK, READ])):
+            with self.subTest(query_len=len(suffix)):
+                row = FrontierForward(resident, None, len(prefix), suffix, banks, [0, 1, 2], True)
+
+                def fail_after_cache_update(_model, _args, output):
+                    self.assertIsNone(eng.model.rope_deltas)
+                    self.assertEqual(output.cache.get_seq_length(), len(prefix) + len(suffix))
+                    self.assertFalse(same_bytes(output.cache.get_conv_state(0), snapshots[0]))
+                    self.assertFalse(same_bytes(output.cache.get_recurrent_state(0), snapshots[1]))
+                    raise RuntimeError("failure after HF updated all cache layers")
+
+                handle = eng.model.register_forward_hook(fail_after_cache_update)
+                try:
+                    with self.assertRaisesRegex(RuntimeError, "after HF updated"):
+                        forward_slot_batch(eng, [row])
+                finally:
+                    handle.remove()
+                self.assertEqual(eng.active_bank, READ)
+                self.assertIs(eng.model.rope_deltas, saved_rope)
+                self.assertFalse(getattr(eng, "_worker_poisoned", False))
+                self.assertEqual(resident.get_seq_length(), len(prefix))
+                for retained, snapshot, actual in zip(original, snapshots, resident_tensors(resident), strict=True):
+                    self.assertIs(actual, retained)
+                    self.assertTrue(same_bytes(actual, snapshot))
+                for layer, weight in zip(eng.model.model.layers, weights, strict=True):
+                    self.assertNotIn("forward", layer.mlp.__dict__)
+                    self.assertFalse(layer.post_attention_layernorm._forward_hooks)
+                    self.assertTrue(same_bytes(layer.mlp.down_proj.weight, weight))
+                [retry] = forward_slot_batch(eng, [row])
+                self.assertEqual(retry.past_key_values.get_seq_length(), len(prefix) + len(suffix))
 
     def test_ragged_warm_prefill_and_decode_match_serial_hybrid(self):
         for dtype in (torch.float32, torch.bfloat16):

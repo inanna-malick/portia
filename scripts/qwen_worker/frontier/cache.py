@@ -160,6 +160,25 @@ def _install_gqa(layer: Any, key: torch.Tensor, value: torch.Tensor) -> None:
     layer.keys, layer.values = key, value
 
 
+def _singleton_cache(config: Any, resident: DynamicCache | None) -> DynamicCache:
+    """Give the forward a private cache shell without copying its full prefix."""
+    lane = DynamicCache(config=config)
+    if resident is not None:
+        for layer, kind in enumerate(config.layer_types):
+            if kind == "full_attention":
+                src = resident.layers[layer]
+                # The pinned HF DynamicLayer.update reads these tensors and
+                # rebinds keys/values to fresh torch.cat results. No writes to
+                # the borrowed prefix can reach the resident cache.
+                _install_gqa(lane.layers[layer], src.keys, src.values)
+            else:
+                # DeltaNet updates its conv and recurrent buffers in place.
+                # HF initializes and copies these fixed-size states privately.
+                lane.update_conv_state(resident.get_conv_state(layer), layer)
+                lane.update_recurrent_state(resident.get_recurrent_state(layer), layer)
+    return lane
+
+
 def _scatter_cache(
     config: Any, batch: DynamicCache, index: int, prefix_start: int, end: int,
 ) -> DynamicCache:
@@ -385,8 +404,9 @@ def forward_slot_batch(engine: Any, rows: Sequence[FrontierForward]) -> list[Fro
         validate_forward_row(engine, row)
     dev = engine.device
     inp, mask, position_ids, real, lengths, lengths_gpu = _positions(rows, dev, _resolve_pad_token_id(engine), backbone)
-    past_width = max(row.prefix_len for row in rows)
-    cache = _gather_cache(config, rows, lengths, lengths_gpu)
+    singleton = len(rows) == 1
+    cache = (_singleton_cache(config, rows[0].past_key_values) if singleton
+             else _gather_cache(config, rows, lengths, lengths_gpu))
 
     with _model_scope(engine) as cleanup:
         mount_position_banks(engine, backbone, [row.banks for row in rows], inp.shape[1], cleanup)
@@ -401,6 +421,10 @@ def forward_slot_batch(engine: Any, rows: Sequence[FrontierForward]) -> list[Fro
     if rope is not None and any(delta is not None for delta in rope):
         raise ValueError("Qwen frontier text forward unexpectedly produced multimodal RoPE deltas")
     captures = _materialize_captures(rows, captured_rows)
+    if singleton:
+        # The unpadded shell now owns every updated layer. No second copy.
+        return [FrontierForwardResult(output.cache, output.logits[0, -1].detach().clone(), rope, captures[0], 1)]
+    past_width = max(row.prefix_len for row in rows)
     return [
         FrontierForwardResult(
             _scatter_cache(config, output.cache, i, past_width - row.prefix_len, past_width + lengths[i]),
