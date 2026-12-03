@@ -1,13 +1,25 @@
 #!/bin/sh
 set -eu
 
-# The interpreter's Nix store is read-only. Child processes in this test
-# share bytecode across imports, including after changing working directory.
 temp_root=$(cd -- "${TMPDIR:-/tmp}" && pwd -P)
-PYTHONPYCACHEPREFIX=$(mktemp -d "$temp_root/portia-bytecode.XXXXXXXX")
-export PYTHONPYCACHEPREFIX
-trap 'rm -rf -- "$PYTHONPYCACHEPREFIX"' EXIT
+scratch=$(mktemp -d "$temp_root/portia-bytecode.XXXXXXXX")
+trap 'rm -rf -- "$scratch"' EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+# The retained bytecode has the prefix layout CPython expects for the exact
+# store paths. Workspace modules and additional lazy imports use private files.
+export PYTHONPYCACHEPREFIX="$scratch"
+tar -xzf "$BUCK_DEFAULT_RUNTIME_RESOURCES/build/fixtures/python_hot_bytecode" -C "$scratch"
+# The Hugging Face surgeon invokes Python with -I, which ignores PYTHON*
+# variables. CPython still honors an explicit cache prefix in isolated mode.
+export PORTIA_BYTECODE_INTERPRETER="${PORTIA_PYTHON:-python3}"
+PORTIA_PYTHON="$scratch/python"
+export PORTIA_PYTHON
+cat > "$PORTIA_PYTHON" <<'SH'
+#!/bin/sh
+exec "$PORTIA_BYTECODE_INTERPRETER" -X "pycache_prefix=$PYTHONPYCACHEPREFIX" "$@"
+SH
+chmod 0700 "$PORTIA_PYTHON"
 "$@"

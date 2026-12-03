@@ -81,5 +81,10 @@ let
     chmod +x "$out/bin/python"
     ln -s python "$out/bin/python3"
   '';
+  # An independently reproducible version of the Buck test resource. The
+  # worker already mounts this venv; the archive travels as a test input.
+  hotBytecode = pkgs.runCommand "portia-qwen-bytecode.tar.gz" { } ''
+    ${pkgs.runtimeShell} ${../build/fixtures/prepare-python-bytecode} ${commands}/bin/python "$out"
+  '';
 in
-{ inherit venv commands; }
+{ inherit venv commands hotBytecode; }

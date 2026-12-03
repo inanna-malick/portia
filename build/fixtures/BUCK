@@ -1,7 +1,21 @@
-load("@prelude//:rules.bzl", "sh_binary")
+load("@prelude//:rules.bzl", "genrule", "sh_binary")
 
 sh_binary(name = "offline_cargo_test", main = "offline-cargo-test", visibility = ["PUBLIC"])
-sh_binary(name = "python_bytecode_test", main = "python-bytecode-test", visibility = ["PUBLIC"])
+genrule(
+    name = "python_hot_bytecode",
+    srcs = ["prepare-python-bytecode"],
+    out = "qwen-bytecode.tar.gz",
+    cmd = 'sh "$SRCDIR/prepare-python-bytecode" {} "$OUT"'.format(
+        read_root_config("nix", "test_python", read_root_config("nix", "python")),
+    ),
+)
+
+sh_binary(
+    name = "python_bytecode_test",
+    main = "python-bytecode-test",
+    resources = [":python_hot_bytecode"],
+    visibility = ["PUBLIC"],
+)
 sh_binary(name = "cli_unit_test", main = "cli-unit-test", visibility = ["PUBLIC"])
 sh_binary(name = "lab_unit_test", main = "lab-unit-test", visibility = ["PUBLIC"])
 sh_binary(name = "catalog_alias_test", main = "catalog-alias-test", visibility = ["PUBLIC"])

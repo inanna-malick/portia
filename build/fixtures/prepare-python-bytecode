@@ -1,0 +1,54 @@
+#!/bin/sh
+set -eu
+
+temp_root=$(cd -- "${TMPDIR:-/tmp}" && pwd -P)
+scratch=$(mktemp -d "$temp_root/portia-bytecode.XXXXXXXX")
+trap 'rm -rf -- "$scratch"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Nix and Buck run this with the same immutable venv. Record the modules
+# reached by Portia's synthetic Qwen fixture, including transitive imports.
+unset PYTHONPATH PYTHONHOME PYTHONPYCACHEPREFIX
+export HOME="$scratch" XDG_CACHE_HOME="$scratch" HF_HOME="$scratch"
+export HF_HUB_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1
+export CUDA_VISIBLE_DEVICES="" MKL_NUM_THREADS=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+export PYTHONHASHSEED=0
+"$1" -BsP - "$2" "$scratch" <<'PY'
+import gzip
+import importlib.util
+from pathlib import Path
+import py_compile
+import sys
+import tarfile
+
+from safetensors.torch import load_file, save_file
+from transformers import Qwen3Config, Qwen3ForCausalLM, Qwen3_5ForCausalLM, Qwen3_5TextConfig
+
+output, scratch = map(Path, sys.argv[1:])
+roots = (Path(sys.prefix), Path(sys.base_prefix))
+sources = set()
+for module in tuple(sys.modules.values()):
+    filename = vars(module).get("__file__") if module is not None else None
+    if filename and filename.endswith(".py"):
+        source = Path(filename)
+        if source.is_absolute() and any(source.is_relative_to(root) for root in roots):
+            sources.add(source)
+
+# compile() embeds the immutable source path in tracebacks. Normalizing tar
+# and gzip metadata makes identical input modules produce identical bytes.
+sys.pycache_prefix = str(scratch)
+temporary = scratch / "module.pyc"
+with output.open("wb") as dest, gzip.GzipFile(filename="", mode="wb", fileobj=dest, mtime=0, compresslevel=1) as compressed:
+    with tarfile.open(fileobj=compressed, mode="w|", format=tarfile.GNU_FORMAT) as bundle:
+        for source in sorted(sources):
+            cached = Path(importlib.util.cache_from_source(str(source))).relative_to(scratch)
+            py_compile.compile(str(source), cfile=str(temporary), doraise=True,
+                               invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)
+            item = tarfile.TarInfo(cached.as_posix())
+            item.size = temporary.stat().st_size
+            item.mode = 0o644
+            with temporary.open("rb") as bytecode:
+                bundle.addfile(item, bytecode)
+PY
