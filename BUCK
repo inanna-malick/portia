@@ -49,6 +49,18 @@ source_refs(
     visibility = ["PUBLIC"],
 )
 source_refs(name = "inkling_xray", srcs = glob(["scripts/mech_interp/inkling_xray/*.py"]), visibility = ["PUBLIC"])
+# The flight CLI imports the workbench's public scopes and Fisher diagnostics
+# before dispatching flight-ekg or visit48-xray.
+source_refs(
+    name = "flight_workbench",
+    srcs = glob([
+        "scripts/portia_mech_interp_workbench.py", "scripts/mech_interp/workbench/*.py",
+        "scripts/mech_interp/circuit_gpu_fitter/__init__.py", "scripts/mech_interp/circuit_gpu_fitter/fisher/*.py",
+        "scripts/mech_interp/scopes/attribution_patching/*.py", "scripts/mech_interp/scopes/deltanet_state_scope/*.py",
+        "scripts/mech_interp/scopes/head_and_patchscope/*.py", "scripts/mech_interp/scopes/latent_scope/*.py",
+    ]),
+    visibility = ["PUBLIC"],
+)
 source_refs(name = "garak_eval", srcs = ["scripts/garak_lab/scoring/eval_lib.py"], visibility = ["PUBLIC"])
 source_refs(name = "sql_tokenizer_fixture", srcs = ["scripts/tests/hf_release/sql_tokenizer.py"], visibility = ["PUBLIC"])
 source_refs(name = "inkling_checkpoint_fixture", srcs = ["scripts/tests/inkling/wave1/checkpoint.py"], visibility = ["PUBLIC"])

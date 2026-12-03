@@ -136,7 +136,7 @@ _PYTHON_RUNTIME = {
         "model_identity_suite": _WORKER_COMMON + ["//:garak_eval"],
     },
     "portia-exo-lab": {
-        "flight_microscope_e2e": _INKLING + ["//:stage_forward_modules", "//:inkling_xray", _FITTER_MANIFEST],
+        "flight_microscope_e2e": _INKLING + ["//:stage_forward_modules", "//:inkling_xray", "//:flight_workbench", _FITTER_MANIFEST],
         "gym_partition_trace_and_bisect_proptest": _INKLING + ["//:inkling_checkpoint_fixture"],
     },
     "portia-lab": {
