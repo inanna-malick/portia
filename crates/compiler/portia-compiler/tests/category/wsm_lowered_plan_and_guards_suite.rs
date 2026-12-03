@@ -12,11 +12,12 @@
 //!   `-0.0 -> +0.0` logical SHA canonicalization, `"activations_safetensors_sha256"`, tampered
 //!   `.safetensors` byte-flip -> `SidecarBindingMismatch`, and mixed inline+sidecar JSON rejection).
 
+#[path = "../support/sidecar.rs"]
+mod sidecar;
+
 use half::bf16;
 use portia_compiler::cartridge_compile::{
-    realize_native_leaves, BackgroundActivationsSpec, CaptureStatus, CompileCartridgeInputSpec,
-    CompileSessionMutability, CompilerWeightGeometrySpec, MountTarget, PipeSlotObligationSpec,
-    QkLayerVectorsSpec, SlotRange, TargetReadoutPolicy, TokenReadoutContrastSpec,
+    CompileCartridgeInputSpec, CompilerWeightGeometrySpec, QkLayerVectorsSpec, TokenReadoutContrastSpec,
 };
 use portia_compiler::discovery::gqa_bus::EpistemicAxis;
 use portia_compiler::ir::{
@@ -30,7 +31,7 @@ use portia_compiler::numerics::dot_f64;
 use portia_compiler::numerics::sod::ChordalAngleRad;
 use portia_compiler::wire::WireCartridgeManifestJson;
 use portia_compiler::{
-    write_f64_row_matrices_sidecar, CheckpointGeometryOptions, LayerExtractionScope,
+    CheckpointGeometryOptions, LayerExtractionScope,
     V2CompilerError,
 };
 use portia_core::{
@@ -41,7 +42,7 @@ use proptest::prelude::*;
 use safetensors::tensor::{serialize_to_file, Dtype, TensorView};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 const DUMMY_CFG_SHA: &str = "1111111111111111111111111111111111111111111111111111111111111111";
 const DUMMY_TOK_SHA: &str = "2222222222222222222222222222222222222222222222222222222222222222";
@@ -223,45 +224,6 @@ fn flip_st_byte(path: &Path) {
 fn sidecar_fixture(norm_weight: Vec<f64>, ln_gamma: Vec<f64>) -> CompileCartridgeInputSpec {
     let d = norm_weight.len();
     assert!(d >= 24 && ln_gamma.len() == d);
-    let mut activations = BTreeMap::new();
-    let mut residuals = BTreeMap::new();
-    for l_idx in [18usize, 22usize] {
-        let mut rows = vec![vec![0.0; d]; 8];
-        for (idx, row) in rows.iter_mut().enumerate() {
-            row[0] = 2.1;
-            row[1] = if idx < 2 {
-                2.6 + 0.05 * (idx as f64)
-            } else {
-                -1.15
-            };
-            row[2] = if (2..4).contains(&idx) {
-                2.55 + 0.04 * (idx as f64)
-            } else {
-                -1.05 - 0.02 * (idx as f64)
-            };
-            row[3 + (idx % 5)] = 0.07 * ((idx + 1) as f64);
-        }
-        let res: Vec<Vec<f64>> = rows
-            .iter()
-            .map(|r| r.iter().map(|&v| v * 3.75).collect())
-            .collect();
-        activations.insert(LayerIndex::new(l_idx), rows);
-        residuals.insert(LayerIndex::new(l_idx), res);
-    }
-
-    let bg_rows: Vec<Vec<f64>> = (0..6)
-        .map(|i| {
-            let mut r = vec![0.0; d];
-            r[0] = 1.9;
-            r[12 + (i % 4)] = 0.35 * ((i + 1) as f64);
-            r
-        })
-        .collect();
-    let background_activations = BTreeMap::from([
-        (LayerIndex::new(18), bg_rows.clone()),
-        (LayerIndex::new(22), bg_rows),
-    ]);
-
     let mut vocab_top_k_eigvecs = vec![vec![0.0; d]; 2];
     vocab_top_k_eigvecs[0][d - 2] = 1.0;
     vocab_top_k_eigvecs[1][d - 1] = 1.0;
@@ -307,134 +269,63 @@ fn sidecar_fixture(norm_weight: Vec<f64>, ln_gamma: Vec<f64>) -> CompileCartridg
         named_token_unembeddings.insert(mode.as_str().to_owned(), v);
     }
 
-    let mk_ob = |id: &str,
-                 bank: MountPolicy,
-                 mode: Option<Mode>,
-                 layer: usize,
-                 pos: Vec<usize>,
-                 neg: Vec<usize>,
-                 contrast: Option<TokenReadoutContrastSpec>| {
-        PipeSlotObligationSpec {
-            organ: None,
-            readout_contrast: contrast,
-            obligation_id: id.to_string(),
-            mount: MountTarget::resolved(bank),
-            expected_mode: mode,
-            layer: LayerIndex::new(layer),
-            slots: SlotRange::try_new(0, 2).expect("2-slot span"),
-            positive_prompt_indices: pos,
-            negative_prompt_indices: neg,
-            background_prompt_indices: vec![4, 5, 6, 7],
-            v_target: Vec::new(),
-            theta_rad: 0.62,
-            gate_target: 3.4,
-            gate_neg_target: -8.2,
-        }
+    let obligations = vec![
+        sidecar::obligation("pre_gqa_l18", MountPolicy::PermanentStatic, None, 18, [0, 1], [2, 3], None),
+        sidecar::obligation(
+            "orient_probe_l22",
+            MountPolicy::DynamicBank(CartridgeBank::OrientTrunk),
+            Some(Mode::Probe),
+            22,
+            [0, 1],
+            [2, 3],
+            None,
+        ),
+        sidecar::obligation(
+            "payload_read_tok100",
+            MountPolicy::DynamicBank(CartridgeBank::ModePayload(Mode::Read)),
+            Some(Mode::Read),
+            22,
+            [2, 3],
+            [0, 1],
+            Some(TokenReadoutContrastSpec {
+                promote_token_ids: vec![TokenId::new(100)],
+                suppress_token_ids: vec![TokenId::new(101)],
+                competitor_by_row: BTreeMap::new(),
+                suppress_weight: 0.0,
+            }),
+        ),
+    ];
+    let geometry = CompilerWeightGeometrySpec {
+        vocab_top_k_eigvecs,
+        protected_sql_embeddings: vec![unit_vec(d, 16)],
+        norm_weight,
+        target_post_attention_layernorm_weight: vec![0.05; d],
+        mean_natural_token_norm: 0.80,
+        qk_layer_vectors,
+        deltanet_layer_weights: BTreeMap::new(),
+        named_token_unembeddings,
+        downstream_mlp_anti_echo: None,
+        rmsnorm_convention: portia_core::RmsNormWeightConvention::default(),
     };
-
-    CompileCartridgeInputSpec {
-        status: CaptureStatus::Activations,
-        fit_evidence: Default::default(),
-        slot_obligations: Vec::new(),
-        capture_scope: None,
-        placement_measurements: None,
-        sibling_pairs: None,
-        oracle_decisions: Vec::new(),
-        activations_safetensors: None,
-        activations_safetensors_sha256: None,
-        activations,
-        residuals: Some(residuals),
-        obligations: Some(vec![
-            mk_ob("pre_gqa_l18", MountPolicy::PermanentStatic, None, 18, vec![0, 1], vec![2, 3], None),
-            mk_ob(
-                "orient_probe_l22",
-                MountPolicy::DynamicBank(CartridgeBank::OrientTrunk),
-                Some(Mode::Probe),
-                22,
-                vec![0, 1],
-                vec![2, 3],
-                None,
-            ),
-            mk_ob(
-                "payload_read_tok100",
-                MountPolicy::DynamicBank(CartridgeBank::ModePayload(Mode::Read)),
-                Some(Mode::Read),
-                22,
-                vec![2, 3],
-                vec![0, 1],
-                Some(TokenReadoutContrastSpec {
-                    promote_token_ids: vec![TokenId::new(100)],
-                    suppress_token_ids: vec![TokenId::new(101)],
-                    competitor_by_row: BTreeMap::new(),
-                    suppress_weight: 0.0,
-                }),
-            ),
-        ]),
-        mode_target_vectors: None,
-        required_payload_modes: Vec::new(),
-        capture_row_banks: Vec::new(),
-        row_trajectory_ids: Vec::new(),
-        lowered_circuit_plan: None,
-        model_family: Some("Qwen/Qwen3.5-0.8B-Base".to_string()),
-        checkpoint_revision: Some("rev-2b1-sidecar".to_string()),
-        base_intermediate_size: Some(3584),
-        widened_slots: Some(32),
-        compiler_weight_geometry: Some(CompilerWeightGeometrySpec {
-            vocab_top_k_eigvecs,
-            protected_sql_embeddings: vec![unit_vec(d, 16)],
-            norm_weight,
-            target_post_attention_layernorm_weight: vec![0.05; d],
-            mean_natural_token_norm: 0.80,
-            qk_layer_vectors,
-            deltanet_layer_weights: BTreeMap::new(),
-            named_token_unembeddings,
-            downstream_mlp_anti_echo: None,
-            rmsnorm_convention: portia_core::RmsNormWeightConvention::default(),
-        }),
-        background_activations: Some(BackgroundActivationsSpec::ByLayer(background_activations)),
-        allow_synthetic_fixture_targets: false,
-    }
+    sidecar::sql_capture("rev-2b1-sidecar", obligations, geometry)
 }
 
 fn export_spec_to_pure_sidecar(
     mut spec: CompileCartridgeInputSpec,
     sidecar_path: &Path,
 ) -> (serde_json::Value, String) {
-    let mut owned_tensors: BTreeMap<String, Vec<Vec<f64>>> = BTreeMap::new();
-    for (lk, rows) in std::mem::take(&mut spec.activations) {
-        owned_tensors.insert(format!("activations.{}", lk.get()), rows);
-    }
-    if let Some(res_map) = spec.residuals.take() {
-        for (lk, rows) in res_map {
-            owned_tensors.insert(format!("residuals.{}", lk.get()), rows);
-        }
-    }
-    if let Some(bg) = spec.background_activations.take() {
-        match bg {
-            BackgroundActivationsSpec::ByLayer(map) => {
-                for (lk, rows) in map {
-                    owned_tensors.insert(format!("background_activations.{}", lk.get()), rows);
-                }
-            }
-            BackgroundActivationsSpec::Flat(rows) => {
-                owned_tensors.insert("background_activations".to_string(), rows);
-            }
-        }
-    }
-    if let Some(ref mut geom) = spec.compiler_weight_geometry {
-        for (k, v) in geom.take_safetensors_matrices() {
-            owned_tensors.insert(k, v);
-        }
-    }
-    let slice_refs: BTreeMap<String, &[Vec<f64>]> = owned_tensors
-        .iter()
-        .map(|(k, v)| (k.clone(), v.as_slice()))
-        .collect();
-    write_f64_row_matrices_sidecar(sidecar_path, &slice_refs).expect("write sidecar");
+    let geometry = spec
+        .compiler_weight_geometry
+        .as_mut()
+        .map(CompilerWeightGeometrySpec::take_safetensors_matrices)
+        .unwrap_or_default();
+    sidecar::write_sidecar(
+        &mut spec,
+        sidecar_path,
+        sidecar_path.file_name().unwrap(),
+        geometry,
+    );
     let raw_sha = format!("{:x}", Sha256::digest(std::fs::read(sidecar_path).unwrap()));
-    spec.activations_safetensors = Some(PathBuf::from(
-        sidecar_path.file_name().unwrap().to_str().unwrap(),
-    ));
     let mut json_val = serde_json::to_value(&spec).expect("serialize spec JSON");
     json_val["activations_safetensors_sha256"] = serde_json::Value::String(raw_sha.clone());
     (json_val, raw_sha)
@@ -989,12 +880,7 @@ fn direct_weight_vs_one_plus_offset_geometry_hydration_and_checkpoint_extraction
         let in_path = sub.join("input.json");
 
         std::fs::write(&in_path, serde_json::to_string(&spec_json).unwrap()).unwrap();
-        let (manifest, _) = realize_native_leaves(
-            &in_path,
-            CompileSessionMutability::ReadWrite,
-            TargetReadoutPolicy::ProductionCheckpointOnly,
-            CompileCartridgeInputSpec::reject_embedded_plan,
-        )
+        let (manifest, _) = sidecar::realize(&in_path)
         .unwrap_or_else(|e| panic!("native {conv_str} realization failed: {e:#}"));
         manifest
     };
@@ -1118,23 +1004,13 @@ fn r2_23_sidecar_binding_verifies_neg_zero_sha_tamper_byte_flip_and_rejects_mixe
     std::fs::write(&in_json, serde_json::to_string(&spec_json).unwrap()).unwrap();
 
     // Intact sidecar compiles cleanly:
-    realize_native_leaves(
-        &in_json,
-        CompileSessionMutability::ReadWrite,
-        TargetReadoutPolicy::ProductionCheckpointOnly,
-        CompileCartridgeInputSpec::reject_embedded_plan,
-    )
-    .expect("intact sidecar with matching activations_safetensors_sha256 must compile");
+    sidecar::realize(&in_json)
+        .expect("intact sidecar with matching activations_safetensors_sha256 must compile");
 
     // Flip 1 mantissa byte in sidecar.safetensors -> native realization must reject with SidecarBindingMismatch!
     flip_st_byte(&sc_file);
-    let tamper_err = realize_native_leaves(
-        &in_json,
-        CompileSessionMutability::ReadWrite,
-        TargetReadoutPolicy::ProductionCheckpointOnly,
-        CompileCartridgeInputSpec::reject_embedded_plan,
-    )
-    .expect_err("tampered sidecar must fail native realization");
+    let tamper_err = sidecar::realize(&in_json)
+        .expect_err("tampered sidecar must fail native realization");
     let matched_sidecar_err = tamper_err.chain().any(|c| {
         matches!(
             c.downcast_ref::<V2CompilerError>(),
@@ -1175,13 +1051,7 @@ fn r2_23_sidecar_binding_verifies_neg_zero_sha_tamper_byte_flip_and_rejects_mixe
 
         std::fs::write(&bad_in, serde_json::to_string(&bad_json).unwrap()).unwrap();
         assert!(
-            realize_native_leaves(
-                &bad_in,
-                CompileSessionMutability::ReadWrite,
-                TargetReadoutPolicy::ProductionCheckpointOnly,
-                CompileCartridgeInputSpec::reject_embedded_plan,
-            )
-            .is_err(),
+            sidecar::realize(&bad_in).is_err(),
             "mixed {label} + activations_safetensors JSON must fail closed"
         );
     }

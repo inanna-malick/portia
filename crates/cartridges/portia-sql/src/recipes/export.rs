@@ -35,12 +35,20 @@ pub fn read_sql_capture(path: &Path) -> Result<CompileCartridgeInputSpec> {
     CompileCartridgeInputSpec::read_with_plan_validator(path, |raw,spec| validate_measured_obligations(&decode_recorded_plan(raw)?,spec,false))
 }
 
+/// Recover the original organ declarations when reproducing a pre-registration SQL archive.
+pub fn recorded_stance_for_replay(path: &Path) -> Result<Option<LoweredSqlCircuitPlan>> {
+    #[derive(serde::Deserialize)]
+    struct Envelope { lowered_circuit_plan: Option<LoweredSqlCircuitPlan> }
+    let raw: Envelope = serde_json::from_reader(std::io::BufReader::new(fs::File::open(path)?))?;
+    Ok(raw.lowered_circuit_plan.filter(|p| p.stance.as_ref().is_some_and(|s| s.motor_rails.is_none())))
+}
+
 /// Bind checkpoint-derived SQL directions to the exact authored receiver occurrences.
 pub fn read_sql_fit_capture(
     path: &Path,
     installed: Option<&Path>,
     mode: portia_compiler::wire::fitting::CompilationMode,
-) -> Result<CompileCartridgeInputSpec> {
+) -> Result<(CompileCartridgeInputSpec, LoweredSqlCircuitPlan)> {
     let mut plan = None;
     let mut spec = CompileCartridgeInputSpec::read_with_plan_validator(path, |raw, spec| {
         let decoded = decode_recorded_plan(raw)?;
@@ -48,7 +56,7 @@ pub fn read_sql_fit_capture(
         plan = Some(decoded);
         Ok(())
     })?;
-    let plan = plan.context("missing authored SQL fit plan")?;
+    let mut plan = plan.context("missing authored SQL fit plan")?;
     for rule in plan.orient_router.margin_assists.keys() {
         if let Some(ob) = spec.obligations.iter().flatten().find(|ob| ob.obligation_id == rule.as_str()) {
             ensure!(
@@ -60,16 +68,29 @@ pub fn read_sql_fit_capture(
         }
     }
     let mut authored = std::collections::BTreeSet::new();
+    let mut motor_layers = std::collections::BTreeMap::new();
     for leaf in plan.native_measurement_duties() {
+        if leaf.rail_receiver == Some(super::SqlRailReceiver::Motor) {
+            if let Some(rail) = spec.fit_evidence.receiver_rails.get(&leaf.scoped) {
+                ensure!(rail.guard.admits(None) && spec.fit_evidence.installed_substrate_sha256.as_ref() == Some(&rail.producer.sha256),
+                    "motor rail does not attest this capture's installed producer and whole-model guard");
+                let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+                let layer = portia_compiler::export_safetensors::receiver_rail_capture_layer(dir, rail)?;
+                ensure!(motor_layers.insert(leaf.name.clone(), layer).is_none(), "ambiguous SQL motor occurrence");
+            }
+        }
         authored.insert(leaf.name);
         authored.insert(leaf.scoped);
         if let Some(super::SqlMeasurementDuty::Decision { rule }) = leaf.duty {
             authored.insert(rule.as_str().to_owned());
         }
     }
+    if !spec.fit_evidence.physical_histories.is_empty() || plan.stance.as_ref().is_some_and(|s| s.motor_rails.is_some()) {
+        plan.verify_motor_rails(motor_layers)?;
+    }
     spec.hydrate_fit_readouts_for(path, installed, mode, |name| authored.contains(name))?;
     project_decision_readouts(&plan, &mut spec.fit_evidence)?;
-    Ok(spec)
+    Ok((spec, plan))
 }
 
 /// A headwind twin uses one failed and one completed thought from the same world.
@@ -118,10 +139,7 @@ fn register_headwind_twins(
         chosen.extend(twins.into_iter().flatten());
         chosen.extend(backgrounds);
     }
-    let selected = chosen.iter().map(|&i| labels[i].clone()).collect();
-    let tapes = chosen.iter().map(|&i| ids[i]).collect();
-    evidence.stages.insert(name.into(), selected);
-    evidence.physical_histories.rows.insert(name.into(), tapes);
+    evidence.headwind_fit_rows.insert(name.into(), chosen);
     Ok(())
 }
 

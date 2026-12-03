@@ -1,21 +1,20 @@
 //! Authenticate a placement probe at its measured cursor and mounted predecessor.
-use super::{ArchivedSource, ImportedObservations, IssuedForward, ObservationGeometry, address, digest, file_digest};
-use crate::cartridge_compile::gpu_fit::{EvidenceFold, EvidenceRole};
+use super::{ArchivedSource, ImportedObservations, IssuedForward, ObservationGeometry, verified_bases, digest, file_digest};
+use crate::cartridge_compile::gpu_fit::{AcquisitionMount, EvidenceFold, EvidenceRole, FitCheckpoint};
 use crate::lowering::{CaptureHistory, online::ObservedMount};
 use crate::wire::placement::{
-    PhysicalPlacementMeasurement, PlacementMeasurementSource, PlacementObservation, PlacementProbe,
+    OrganRole, PhysicalPlacementMeasurement, PlacementCohort, PlacementCohorts,
+    PlacementMeasurementSource, PlacementObservation, PlacementProbe,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::value::RawValue;
 use std::{collections::{BTreeMap, BTreeSet}, fs, io::Write, path::{Path, PathBuf}};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Request<'a> {
+struct Request {
     schema_version: String,
-    #[serde(borrow)]
-    forward: &'a RawValue,
+    forward: IssuedForward,
     probe: PlacementProbe,
     history_indices: Vec<usize>,
     contrast: Option<Contrast>,
@@ -24,6 +23,24 @@ struct Request<'a> {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Contrast { promote: u32, suppress: u32 }
+
+/// Content registration for a single signed rule, shared by the issuer and detached verifier.
+pub fn register_cohort(
+    rule: &str, role: OrganRole, contrast: Option<(u32, u32)>, checkpoint: &FitCheckpoint,
+    installed: &str, hook: portia_core::LayerHookPoint,
+    corpus: &BTreeMap<String, (EvidenceFold, BTreeSet<String>)>,
+) -> Result<PlacementCohort> {
+    let worlds_sha256 = digest(&serde_json::to_vec(corpus)?);
+    let contrast = contrast.map(|(promote, suppress)| Contrast { promote, suppress });
+    let registration_sha256 = digest(&serde_json::to_vec(&(
+        "portia.staged.placement.rule.v2", rule, role, contrast, checkpoint, installed, hook, &worlds_sha256,
+    ))?);
+    let worlds = |fold| corpus.iter().filter(|(_, (f, _))| *f == fold).map(|(world, _)| world.clone()).collect();
+    let cohort = PlacementCohort { registration_sha256, worlds_sha256,
+        fit_worlds: worlds(EvidenceFold::Fit), guard_worlds: worlds(EvidenceFold::Guard) };
+    cohort.validate().map_err(anyhow::Error::msg)?;
+    Ok(cohort)
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -43,66 +60,135 @@ struct Transaction {
     request: String,
     response: String,
     response_sha256: String,
+    /// A later fit can issue a different envelope for the same physical probe. Keep both
+    /// registrations so detached replay can verify the observation under either selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reissued: Option<Registration>,
 }
 
-impl Request<'_> {
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Registration {
+    source: PlacementMeasurementSource,
+    request: String,
+}
+
+impl Request {
     fn key(&self, geometry: &ObservationGeometry, source: &PlacementMeasurementSource) -> Result<String> {
-        let physical = address(self.forward.get().as_bytes(), geometry)?;
-        Ok(digest(&serde_json::to_vec(&(
-            "portia.placement.observation.v1", source, physical, &self.probe,
-            &self.history_indices, &self.contrast,
-        ))?))
-    }
-}
-
-impl Transaction {
-    fn verified(&self) -> Result<(IssuedForward, PlacementObservation)> {
-        self.source.validate().map_err(anyhow::Error::msg)?;
-        let request: Request<'_> = serde_json::from_str(&self.request)?;
-        let forward: IssuedForward = serde_json::from_str(request.forward.get())?;
-        let response: Response = serde_json::from_str(&self.response)?;
-        let obs = response.observation;
-        ensure!(
-            request.schema_version == "portia-stage-placement-probe-v1"
-                && response.schema_version == "portia-stage-placement-result-v1"
-                && response.request_sha256 == digest(self.request.as_bytes())
-                && self.response_sha256 == digest(self.response.as_bytes())
-                && obs.probe == request.probe
-                && self.source.hook == portia_core::LayerHookPoint::ResidPost
-                && self.source.checkpoint_revision == forward.checkpoint.revision
-                && forward.pass == crate::lowering::StagePass::Predecessors
-                && forward.mount.has_groups(&obs.probe.predecessor_groups)
-                && forward.mount.executable_sha256() == obs.upstream_executable_sha256.as_deref()
-                && forward.mount.observed(forward.installed_substrate_sha256.as_str(), &response.mount),
-            "placement response belongs to a different physical request, checkpoint or precursor"
-        );
         use EvidenceRole::{Negative, Positive};
-        let roles = match (&obs.measurement, request.contrast) {
-            (PhysicalPlacementMeasurement::Readability { .. }, None) => BTreeSet::from([Positive, Negative]),
-            (PhysicalPlacementMeasurement::ActuatorTransmission { promote_token, suppress_token, .. }, Some(contrast))
-                if (*promote_token, *suppress_token) == (contrast.promote, contrast.suppress) => BTreeSet::from([Positive]),
-            _ => anyhow::bail!("placement response changed the registered signed contrast"),
+        let f = &self.forward;
+        verified_bases(f, geometry)?;
+        let cohort = source.cohort(&self.probe.rule).map_err(anyhow::Error::msg)?;
+        cohort.validate().map_err(anyhow::Error::msg)?;
+        ensure!(self.schema_version == "portia-stage-placement-probe-v1"
+            && source.hook == portia_core::LayerHookPoint::ResidPost
+            && source.checkpoint_revision == f.checkpoint.revision
+            && f.pass == crate::lowering::StagePass::Predecessors && f.mount.has_groups(&self.probe.predecessor_groups),
+            "placement issuance differs from its registered checkpoint, hook or predecessor");
+        let roles = match (self.probe.role, &self.contrast) {
+            (OrganRole::Readability, None) => BTreeSet::from([Positive, Negative]),
+            (OrganRole::ActuatorTransmission, Some(c)) if c.promote != c.suppress => BTreeSet::from([Positive]),
+            _ => anyhow::bail!("invalid signed contrast for the placement probe"),
         };
-        let indices = &request.history_indices;
-        ensure!(indices.len() == response.histories.len()
-            && indices.iter().collect::<BTreeSet<_>>().len() == indices.len(), "incomplete or duplicate placement cursors");
-        let banks = crate::lowering::staged::replay::installed_banks(forward.mount.manifest());
+        let banks = crate::lowering::staged::replay::installed_banks(f.mount.manifest());
+        let mut routes = BTreeMap::new();
         let mut observed = BTreeMap::<_, BTreeSet<_>>::new();
-        for (&index, history) in indices.iter().zip(&response.histories) {
-            let registered = forward.histories.get(index).context("unregistered placement cursor")?;
-            ensure!(registered.same_requested_cursor(history), "placement measurement used a different world or cursor");
-            history.verify_effective_banks(&banks)?;
-            observed.entry((history.fold, &history.world_id)).or_default().insert(history.role);
+        let mut cursors = Vec::with_capacity(self.history_indices.len());
+        let mut corpus = BTreeMap::<String, (_, BTreeSet<_>)>::new();
+        for &i in &self.history_indices {
+            let h = f.histories.get(i).context("unregistered placement cursor")?;
+            // The cursor digest includes its original effective banks, tokens, fold, role,
+            // world, pack and the complete intervention (including any deflation basis digest).
+            let cursor = h.cursor_sha256()?;
+            let (fold, entries) = corpus.entry(h.world_id.clone()).or_insert_with(|| (h.fold, BTreeSet::new()));
+            ensure!(*fold == h.fold && entries.insert(cursor.clone()), "duplicate or conflicting placement cursor");
+            cursors.push(cursor);
+            observed.entry((h.fold, &h.world_id)).or_default().insert(h.role);
+            for span in &h.spans {
+                routes.insert(span.requested_bank, banks.get(&span.requested_bank).copied().unwrap_or(portia_core::CartridgeBank::Base));
+            }
         }
-        for (fold, worlds) in [(EvidenceFold::Fit, &self.source.fit_worlds), (EvidenceFold::Guard, &self.source.guard_worlds)] {
-            ensure!(!worlds.is_empty(), "empty placement fold");
+        for (fold, worlds) in [(EvidenceFold::Fit, &cohort.fit_worlds), (EvidenceFold::Guard, &cohort.guard_worlds)] {
             for world in worlds {
                 ensure!(observed.remove(&(fold, world)).as_ref() == Some(&roles), "placement world lacks its signed cursors");
             }
         }
         ensure!(observed.is_empty(), "placement measured unregistered worlds");
+        let physical_cohort = register_cohort(&self.probe.rule, self.probe.role,
+            self.contrast.as_ref().map(|c| (c.promote, c.suppress)), &f.checkpoint,
+            f.installed_substrate_sha256.as_str(), source.hook, &corpus)?;
+        if matches!(source.cohorts, PlacementCohorts::PerRule { .. }) {
+            ensure!(physical_cohort == *cohort && cursors.windows(2).all(|w| w[0] < w[1]),
+                "physical placement cursors differ from their signed rule registration");
+        }
+        let acquisition = match &f.acquisition {
+            Some(mount) => mount.identity_sha256(),
+            None => AcquisitionMount::stock(f.installed_substrate_sha256.as_str().into())?.identity_sha256(),
+        };
+        let mount = f.mount.identity(&f.installed_substrate_sha256);
+        Ok(digest(&serde_json::to_vec(&(
+            "portia.placement.observation.v2", geometry, &f.checkpoint, &f.installed_substrate_sha256,
+            mount.physical(), acquisition, source.hook, physical_cohort, &self.probe, &self.contrast, routes, cursors,
+        ))?))
+    }
+
+    fn verify_current_bases(&self) -> Result<()> {
+        let mut seen = BTreeSet::new();
+        for &i in &self.history_indices {
+            let h = self.forward.histories.get(i).context("unregistered placement cursor")?;
+            if let Some(crate::lowering::SiblingForward::Deflated(d)) = &h.intervention {
+                if seen.insert(&d.basis_sha256) {
+                    let path = self.forward.deflation_bases.get(&d.basis_sha256).context("unbound placement deflation basis")?;
+                    ensure!(file_digest(path)? == d.basis_sha256, "current placement intervention basis changed");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Transaction {
+    fn registration(&self) -> (&str, &PlacementMeasurementSource) {
+        self.reissued.as_ref().map(|r| (r.request.as_str(), &r.source)).unwrap_or((&self.request, &self.source))
+    }
+
+    fn verified(&self) -> Result<(Request, PlacementObservation, String)> {
+        self.source.validate().map_err(anyhow::Error::msg)?;
+        let issued: Request = serde_json::from_str(&self.request)?;
+        let key = issued.key(&self.geometry, &self.source)?;
+        let f = &issued.forward;
+        let response: Response = serde_json::from_str(&self.response)?;
+        let obs = response.observation;
+        ensure!(response.schema_version == "portia-stage-placement-result-v1"
+            && response.request_sha256 == digest(self.request.as_bytes())
+            && self.response_sha256 == digest(self.response.as_bytes())
+            && obs.probe == issued.probe
+            && f.mount.executable_sha256() == obs.upstream_executable_sha256.as_deref()
+            && f.mount.observed(f.installed_substrate_sha256.as_str(), &response.mount),
+            "placement response belongs to a different physical request, checkpoint or precursor");
+        match (&obs.measurement, &issued.contrast) {
+            (PhysicalPlacementMeasurement::Readability { .. }, None) => (),
+            (PhysicalPlacementMeasurement::ActuatorTransmission { promote_token, suppress_token, .. }, Some(c))
+                if (*promote_token, *suppress_token) == (c.promote, c.suppress) => (),
+            _ => anyhow::bail!("placement response changed the registered signed contrast"),
+        }
+        ensure!(issued.history_indices.len() == response.histories.len(), "incomplete placement readback");
+        let banks = crate::lowering::staged::replay::installed_banks(f.mount.manifest());
+        for (&index, measured) in issued.history_indices.iter().zip(&response.histories) {
+            ensure!(f.histories[index].same_requested_cursor(measured), "placement used a different world or cursor");
+            measured.verify_effective_banks(&banks)?;
+        }
         obs.scores(&self.source).map_err(anyhow::Error::msg)?;
-        Ok((forward, obs))
+        match &self.reissued {
+            Some(binding) => {
+                binding.source.validate().map_err(anyhow::Error::msg)?;
+                let current: Request = serde_json::from_str(&binding.request)?;
+                ensure!(current.key(&self.geometry, &binding.source)? == key, "reissued placement has different physical inputs");
+                obs.scores(&binding.source).map_err(anyhow::Error::msg)?;
+                Ok((current, obs, key))
+            }
+            None => Ok((issued, obs, key)),
+        }
     }
 }
 
@@ -115,10 +201,9 @@ pub(in crate::lowering::staged) fn verify_member(
     plan: &str, substrate: &str,
 ) -> Result<()> {
     let tx: Transaction = serde_json::from_slice(raw)?;
-    let (forward, measured) = tx.verified()?;
-    address(serde_json::from_str::<Request<'_>>(&tx.request)?.forward.get().as_bytes(), &tx.geometry)?;
-    ensure!(&tx.source == source && &measured == expected && forward.plan_sha256.as_str() == plan
-        && forward.installed_substrate_sha256.as_str() == substrate, "detached placement differs from the selected profile or capture");
+    let (issued, measured, _) = tx.verified()?;
+    ensure!(tx.registration().1 == source && &measured == expected && issued.forward.plan_sha256.as_str() == plan
+        && issued.forward.installed_substrate_sha256.as_str() == substrate, "detached placement differs from the selected profile or capture");
     Ok(())
 }
 
@@ -127,7 +212,7 @@ pub(super) fn import_key(path: &Path, expected_sha: &str, current: &ObservationG
     ensure!(digest(&raw) == expected_sha, "detached placement transaction changed");
     let tx: Transaction = serde_json::from_slice(&raw)?;
     let geometry = ObservationGeometry { backend: current.backend.clone(), ..tx.geometry };
-    serde_json::from_str::<Request<'_>>(&tx.request)?.key(&geometry, &tx.source)
+    serde_json::from_str::<Request>(&tx.request)?.key(&geometry, &tx.source)
 }
 
 fn persist(path: &Path, raw: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -162,11 +247,8 @@ pub fn acquire(
     work: &Path, issued: &[u8], source: &PlacementMeasurementSource,
     forward: impl FnOnce() -> Result<Vec<u8>>,
 ) -> Result<PlacementObservation> {
-    let req: Request<'_> = serde_json::from_slice(issued)?;
-    let issued_forward: IssuedForward = serde_json::from_str(req.forward.get())?;
-    for (sha, path) in &issued_forward.deflation_bases {
-        ensure!(file_digest(path)? == *sha, "current placement intervention basis changed");
-    }
+    let req: Request = serde_json::from_slice(issued)?;
+    req.verify_current_bases()?;
     let key = req.key(geometry, source)?;
     let entry = cache.map(directory).transpose()?.map(|dir| dir.join(format!("{key}.json")));
     let imported = imported.placements.get(&key);
@@ -186,27 +268,37 @@ pub fn acquire(
         let response = forward()?;
         serde_json::to_vec(&Transaction {
             geometry: geometry.clone(), source: source.clone(), request: std::str::from_utf8(issued)?.into(),
-            response_sha256: digest(&response), response: String::from_utf8(response)?,
+            response_sha256: digest(&response), response: String::from_utf8(response)?, reissued: None,
         })?
     };
-    let verify = |raw: &[u8], imported: bool| -> Result<PlacementObservation> {
+    let verify = |raw: &[u8], imported: bool| -> Result<(Transaction, PlacementObservation)> {
         let tx: Transaction = serde_json::from_slice(raw)?;
-        let stored = serde_json::from_str::<Request<'_>>(&tx.request)?;
-        let normalized = if imported {
-            ObservationGeometry { backend: geometry.backend.clone(), ..tx.geometry.clone() }
-        } else { tx.geometry.clone() };
-        ensure!(normalized == *geometry && stored.key(&normalized, &tx.source)? == key,
-            "placement observation differs from its physical cache address");
-        Ok(tx.verified()?.1)
+        let (stored, observed, producing_key) = tx.verified()?;
+        let physical = if imported && tx.geometry.backend != geometry.backend {
+            let local = ObservationGeometry { backend: geometry.backend.clone(), ..tx.geometry.clone() };
+            stored.key(&local, tx.registration().1)?
+        } else {
+            producing_key
+        };
+        ensure!(physical == key, "placement observation differs from its physical cache address");
+        observed.scores(source).map_err(anyhow::Error::msg)?;
+        Ok((tx, observed))
     };
-    let observed = verify(&raw, imported.is_some())?;
+    let (mut tx, observed) = verify(&raw, imported.is_some())?;
     directory(work)?;
-    let mut destinations = vec![work.join(member(&req.probe)?)];
-    destinations.extend(entry.filter(|_| fresh));
-    for dest in destinations {
-        if let Some(previous) = persist(&dest, &raw)? {
-            ensure!(verify(&previous, imported.is_some())? == observed, "concurrent physical placement measurements disagree");
+    if let Some(entry) = entry.filter(|_| fresh) {
+        if let Some(previous) = persist(&entry, &raw)? {
+            ensure!(verify(&previous, false)?.1 == observed, "concurrent physical placement measurements disagree");
         }
+    }
+    let current = std::str::from_utf8(issued)?;
+    tx.reissued = (tx.request != current || &tx.source != source).then(|| Registration {
+        source: source.clone(), request: current.into(),
+    });
+    let archived = serde_json::to_vec(&tx)?;
+    if let Some(previous) = persist(&work.join(member(&req.probe)?), &archived)? {
+        let (prior, measured) = verify(&previous, imported.is_some())?;
+        ensure!(prior.registration().1 == source && observed == measured, "conflicting placement observation in this fit");
     }
     Ok(observed)
 }

@@ -66,8 +66,24 @@ pub(in crate::lowering::staged) fn digest(bytes: &[u8]) -> String {
 
 fn address(raw: &[u8], geometry: &ObservationGeometry) -> Result<String> {
     let req: IssuedForward = serde_json::from_slice(raw)?;
-    // These identify the issuing transaction. The worker reads the explicit physical
-    // projection, selected hooks and registered histories below.
+    let bases = verified_bases(&req, geometry)?;
+    // The forward measures unscaled positive-minus-negative logits. The requested
+    // floor belongs to the new fit and is reapplied to these same raw observations.
+    let contrasts = req.logit_contrasts.iter().map(|op| {
+        (&op.tensor, &op.contrast.promote, &op.contrast.suppress, &op.history_indices)
+    }).collect::<Vec<_>>();
+    let physical = digest(&serde_json::to_vec(&(
+        "portia.stage.observation.v3", geometry, &req.checkpoint, &req.installed_substrate_sha256,
+        req.mount.identity(&req.installed_substrate_sha256).physical(), req.pass, &req.placement,
+        &req.histories, &req.inputs, contrasts, bases,
+    ))?);
+    match &req.acquisition {
+        Some(acquisition) => Ok(digest(&serde_json::to_vec(&("portia.stage.acquisition.v1", physical, acquisition))?)),
+        None => Ok(physical),
+    }
+}
+
+fn verified_bases<'a>(req: &'a IssuedForward, geometry: &ObservationGeometry) -> Result<BTreeSet<&'a String>> {
     ensure!(
         req.schema_version == "portia-stage-forward-v2"
             && geometry.hidden_size > 0
@@ -103,39 +119,7 @@ fn address(raw: &[u8], geometry: &ObservationGeometry) -> Result<String> {
             && req.deflation_bases.values().all(|p| p.is_absolute()),
         "forward intervention bases differ from the registered histories"
     );
-    // The forward measures unscaled positive-minus-negative logits. The requested
-    // floor belongs to the new fit and is reapplied to these same raw observations.
-    let contrasts = req
-        .logit_contrasts
-        .iter()
-        .map(|op| {
-            (
-                &op.tensor,
-                &op.contrast.promote,
-                &op.contrast.suppress,
-                &op.history_indices,
-            )
-        })
-        .collect::<Vec<_>>();
-    let physical = digest(&serde_json::to_vec(&(
-        "portia.stage.observation.v3",
-        geometry,
-        req.checkpoint,
-        &req.installed_substrate_sha256,
-        req.mount
-            .identity(&req.installed_substrate_sha256)
-            .physical(),
-        req.pass,
-        req.placement,
-        &req.histories,
-        req.inputs,
-        contrasts,
-        bases,
-    ))?);
-    match req.acquisition {
-        Some(acquisition) => Ok(digest(&serde_json::to_vec(&("portia.stage.acquisition.v1", physical, acquisition))?)),
-        None => Ok(physical),
-    }
+    Ok(bases)
 }
 
 #[derive(Serialize, Deserialize)]

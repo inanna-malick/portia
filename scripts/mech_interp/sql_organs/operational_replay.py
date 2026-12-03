@@ -647,7 +647,7 @@ def replay_tape(model, mounter, manifest, tape, *, stop=None, observe=None):
 
 
 @torch.no_grad()
-def replay_token_spans(model, spans, mount, observed, *, logits_at=None):
+def replay_token_spans(model, spans, mount, observed, *, logits_at=None, initial_cache=None):
     """Replay each span, producing logits at the requested exclusive token cursors (all by default)."""
     decoder = None
     if logits_at is not None and type(model).__module__.startswith("transformers.") and not model.training:
@@ -659,7 +659,7 @@ def replay_token_spans(model, spans, mount, observed, *, logits_at=None):
                 and not model._forward_pre_hooks and not model._forward_hooks):
             decoder = model.base_model
     consumed = 0
-    past = None
+    past = initial_cache
     output = None
     device = next(model.parameters()).device
     parameters = signature(model.forward).parameters

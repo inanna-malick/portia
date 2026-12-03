@@ -54,10 +54,16 @@ pub struct SqlMeasurementLeaf {
     pub scoped: String,
     pub name: String,
     pub mount: MountPolicy,
-    pub consumes_native_rail: bool,
+    pub rail_receiver: Option<SqlRailReceiver>,
     pub duty: Option<SqlMeasurementDuty>,
     /// Source of the deferred W_U direction for the reader or a fractionated motor.
     pub decision_readout: Option<EpistemicRuleTag>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SqlRailReceiver {
+    Motor,
+    Clipboard,
 }
 
 impl SqlRecipe {
@@ -152,9 +158,15 @@ impl SqlRecipe {
             match c {
                 Circuit::Wire(w) => {
                     if let Some(name) = w.leaf_name() {
+                        use portia_compiler::ir::{OrganRole, StagePlacement};
+                        let rail_receiver = match (w.organ(), w.requested_placement()) {
+                            (Organ::MarginAssist { .. } | Organ::ResidualRotation { .. }, StagePlacement::ProfileGuided { role: OrganRole::ActuatorTransmission, .. }) => Some(SqlRailReceiver::Motor),
+                            (Organ::PinIntent { .. }, _) => Some(SqlRailReceiver::Clipboard),
+                            _ => None,
+                        };
                         let decision_readout = match declared.get(name) {
-                            Some(D::Decision { rule }) if matches!(w.organ(), Organ::MarginAssist { .. })
-                                || matches!((w.organ(), w.requested_placement()), (Organ::ResidualRotation { .. }, portia_compiler::ir::StagePlacement::ProfileGuided { role: portia_compiler::ir::OrganRole::Readability, .. })) => Some(*rule),
+                            Some(D::Decision { rule }) if rail_receiver == Some(SqlRailReceiver::Motor)
+                                || matches!((w.organ(), w.requested_placement()), (Organ::ResidualRotation { .. }, StagePlacement::ProfileGuided { role: OrganRole::Readability, .. })) => Some(*rule),
                             _ => None,
                         };
                         duties.push(SqlMeasurementLeaf {
@@ -162,7 +174,7 @@ impl SqlRecipe {
                             scoped: format!("{path}{name}"),
                             name: name.to_owned(),
                             mount,
-                            consumes_native_rail: matches!(w.organ(), Organ::MarginAssist{..}|Organ::PinIntent{..}),
+                            rail_receiver,
                             duty: declared.get(name).cloned(),
                         });
                     }

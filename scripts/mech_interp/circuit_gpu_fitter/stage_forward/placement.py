@@ -4,11 +4,12 @@ import math
 import struct
 
 import torch
+from worker_common.banks import _clone_past_key_values
 
 from ...model_hooks import _get_layers
 from ..placement import _direction_digest, _sensor, _signed_unembedding
 from ..wire import identifier, members, sha256
-from .hooks import capture_receivers
+from .hooks import capture_receivers, forkable_text_model, observed_prefix
 
 
 def _readability(capture, histories, layer):
@@ -42,7 +43,7 @@ def _unit(vector):
     return vector / norm
 
 
-def _actuator(capture, model, histories, layer, contrast):
+def _actuator(capture, model, activate, histories, layer, contrast):
     members(contrast, {"promote", "suppress"})
     table = model.get_output_embeddings().weight
     promote, suppress = (contrast.get(side).uint(table.shape[0] - 1) for side in ("promote", "suppress"))
@@ -66,21 +67,29 @@ def _actuator(capture, model, histories, layer, contrast):
             tangent = _unit(seed - seed.dot(axis) * axis - seed.dot(tangent) * tangent)
         return (math.cos(angle) * residual + math.sin(angle) * residual.norm() * tangent).to(row.dtype)
 
-    field = {"tensor": "margin", "promote": [promote], "suppress": [suppress],
-             "history_indices": list(range(len(histories)))}
-    by_world = {}
-    for i, h in enumerate(histories):
-        by_world.setdefault(h["world_id"], []).append(i)
-    worlds = {world: {} for world in by_world}
-    observed = None
-    for arm in ("stock", "turn", "sham"):
-        edit = None if arm == "stock" else (layer, lambda state: rotated(state, arm == "sham"))
-        replay, rows = capture([], logit_contrasts=[field], residual_turn=edit)
-        if observed is not None and replay != observed:
-            raise ValueError("placement controls were measured under different banks or cursors")
-        observed = replay
-        for world, indices in by_world.items():
-            worlds[world][arm + "_margin"] = rows["margin"][indices].mean().item()
+    field = {"tensor": "margin", "promote": [promote], "suppress": [suppress], "history_indices": [0]}
+    observed, samples = [], {}
+    forkable = forkable_text_model(model)
+    for history in histories:
+        tail, prefix, cache = history, [], None
+        spans = history["spans"]
+        if forkable and history.get("intervention") is None and len(spans) > 1:
+            prefix, cache = observed_prefix(model, activate, spans[:-1])
+            tail = {**history, "spans": spans[-1:]}
+        world = samples.setdefault(history["world_id"], {})
+        control = None
+        for arm in ("stock", "turn", "sham"):
+            edit = None if arm == "stock" else (layer, lambda state: rotated(state, arm == "sham"))
+            initial = cache if arm == "sham" else _clone_past_key_values(cache)
+            (replay,), rows = capture([], [tail], logit_contrasts=[field], residual_turn=edit, initial_cache=initial)
+            del initial
+            if control is not None and control != replay:
+                raise ValueError("placement controls were measured under different banks or cursors")
+            control = replay
+            world.setdefault(arm + "_margin", []).append(rows["margin"][0])
+        observed.append({**control, "spans": prefix + control["spans"]})
+    worlds = {world: {arm: torch.stack(rows).mean().item() for arm, rows in controls.items()}
+              for world, controls in samples.items()}
     return observed, {"kind": "actuator_transmission", "readout_sha256": readout,
                       "motor_executable_sha256": motor_sha, "angle_rad": angle,
                       "promote_token": promote, "suppress_token": suppress, "worlds": worlds}
@@ -108,13 +117,13 @@ def measure_probe(envelope, model, activate, forward, bases, mount):
     if not all(folds.values()) or folds["fit"] & folds["guard"]:
         raise ValueError("placement requires disjoint inhabited fit and guard worlds")
 
-    def capture(inputs, **kwargs):
-        return capture_receivers(model, activate, inputs, histories, bases=bases,
+    def capture(inputs, selected=histories, **kwargs):
+        return capture_receivers(model, activate, inputs, selected, bases=bases,
                                  family=forward["checkpoint"]["compatibility"]["canonical_model_family"], **kwargs)
 
     if role == "readability":
         observed, measurement = _readability(capture, histories, int(site))
     else:
-        observed, measurement = _actuator(capture, model, histories, int(site), envelope.get("contrast"))
+        observed, measurement = _actuator(capture, model, activate, histories, int(site), envelope.get("contrast"))
     return observed, {"probe": probe.obj(), "upstream_executable_sha256": mount.get("executable_sha256"),
                       "measurement": measurement}

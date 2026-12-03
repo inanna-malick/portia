@@ -18,6 +18,7 @@ pub(super) enum Binding {
     },
     Candidate(Vec<LoopSiteCoord>),
     Resolved(Vec<LoopSiteCoord>),
+    Frozen(Box<Circuit>),
 }
 
 impl Binding {
@@ -46,6 +47,62 @@ pub struct OnlinePlacement<'a> {
 }
 
 impl OnlineLayout {
+    /// Historic SQL captures reconstructed different organs from precisely the same recipe
+    /// bytes. Reopen that declaration only for an archive made under its original contract.
+    pub fn recorded_for_replay<D: crate::ir::lowered_plan::PlanDomain + serde::Serialize>(
+        &self, recorded: &crate::ir::LoweredCircuitPlan<D>,
+    ) -> Result<Self, V2CompilerError> {
+        let Binding::Pending { supplied, .. } = &self.binding else { return Ok(self.clone()) };
+        let original = Self::for_plan(recorded, &self.evidence, &self.checkpoint.revision,
+            self.base_intermediate_size, self.widened_slots, supplied.as_deref())?
+            .ok_or_else(|| error("missing historical stage layout"))?;
+        if original.plan_sha256 != self.plan_sha256 { return Err(error("historical SQL recipe digest changed")); }
+        Ok(original)
+    }
+
+    /// Older frozen SQL transactions fitted the original declarative sequence alone.
+    pub fn original_sql_schedule(mut self) -> Result<Self, V2CompilerError> {
+        fn restore(circuit: &mut Circuit) {
+            match circuit {
+                Circuit::Wire(_) => {}
+                Circuit::Mounted { span, inner } => { span.fit_history_banks.clear(); restore(inner); }
+                Circuit::Scoped { inner, .. } => restore(inner),
+                Circuit::Parallel(a,b) | Circuit::Seq(a,b) | Circuit::Inhibit { high:a, low:b } => { restore(a); restore(b); }
+            }
+        }
+        if let Binding::Pending { authored, topology, .. } = &mut self.binding {
+            restore(authored);
+            self.circuit = authored.first_placement(*topology, self.widened_slots)?;
+        } else {
+            restore(&mut self.circuit);
+        }
+        self.allocation = allocate_neural_registers(&self.circuit, self.widened_slots)?;
+        Ok(self)
+    }
+
+    /// Pre-bridge packages scored the full submitted profile before selecting any Rapid
+    /// groups. Later source-attested packages can have the same v1 envelope; the recorded
+    /// allocation digest distinguishes their winning assignments.
+    pub fn original_full_placement(&self) -> Result<Option<Self>, V2CompilerError> {
+        let Binding::Pending { authored, supplied: Some(measured), .. } = &self.binding else { return Ok(None) };
+        let (circuit, profile) = authored.physical_for_compile(CompilePlacement::captured(Some(measured), self.widened_slots, None))?;
+        let mut original = self.clone();
+        original.circuit = circuit.into_owned();
+        original.allocation = allocate_neural_registers(&original.circuit, self.widened_slots)?;
+        if let Some(profile) = &profile { crate::ir::placement::verify_selected_allocation(profile, &original.allocation)?; }
+        original.placement_profile = profile;
+        original.binding = Binding::Capture;
+        Ok(Some(original))
+    }
+
+    /// Preserve the baseline organs as well as the selected sites when preparation opens
+    /// the same source through its current live-fit reader. Fit knobs are applied afterward.
+    pub fn freeze_recorded_circuit(mut self) -> Result<Self, V2CompilerError> {
+        self.ensure_bound()?;
+        self.binding = Binding::Frozen(Box::new(self.circuit.clone()));
+        Ok(self)
+    }
+
     pub fn ensure_bound(&self) -> Result<(), V2CompilerError> {
         if matches!(self.binding, Binding::Pending { .. }) {
             return Err(error("online placement must be resolved before staged fitting"));
@@ -71,6 +128,7 @@ impl OnlineLayout {
         match &self.binding {
             Binding::Capture => authored.physical_for_compile(CompilePlacement::captured(measured, self.widened_slots, None)),
             Binding::Pending { .. } => Err(error("unresolved online placement")),
+            Binding::Frozen(circuit) => Ok((Cow::Owned((**circuit).clone()), self.placement_profile.clone())),
             Binding::Candidate(_) if !partial => Err(error("an unmeasured placement candidate cannot publish a cartridge")),
             Binding::Candidate(sites) | Binding::Resolved(sites) => {
                 let circuit = authored.bind_sites(sites)?.into_physical()?;
@@ -90,7 +148,7 @@ impl OnlinePlacement<'_> {
         if m.topology != self.topology || m.source.checkpoint_revision != self.layout.checkpoint.revision {
             return Err(error("supplied placement belongs to another checkpoint"));
         }
-        m.source.validate().map_err(error)?;
+        m.source.validate_rules(m.observations.iter().map(|o| o.probe.rule.as_str())).map_err(error)?;
         let mut raw = BTreeMap::new();
         for observation in &m.observations {
             observation.scores(&m.source).map_err(error)?;
@@ -99,11 +157,11 @@ impl OnlinePlacement<'_> {
             }
         }
         if self.candidates.probes.is_empty() { return Ok(None) }
-        let observations = self.candidates.probes.iter()
+        let Some(observations) = self.candidates.probes.iter()
             .map(|probe| raw.get(probe).map(|&observation| observation.clone()))
-            .collect::<Option<Vec<_>>>();
-        Ok(observations.map(|observations| PlacementMeasurements {
-            source: m.source.clone(), topology: m.topology, observations,
+            .collect::<Option<Vec<_>>>() else { return Ok(None) };
+        Ok(Some(PlacementMeasurements {
+            source: m.source.restrict(&self.candidates.probes).map_err(error)?, topology: m.topology, observations,
         }))
     }
 

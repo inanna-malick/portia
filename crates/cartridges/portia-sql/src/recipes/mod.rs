@@ -28,6 +28,7 @@ use portia_sql_types::EpistemicRuleTag;
 pub use starter_tokens::{load_sql_tokenizer, verify_sql_plan_tokenizer, SqlRecipeTokens};
 pub use adapter::{LoweredSqlCircuitPlan, SqlPlanDomain};
 pub use export::{realize_sql_native_groups,
+    recorded_stance_for_replay,
     check_plan_destination, emit_sql_circuit_plan_from_capture_json, publish_sql_circuit_plan, read_sql_capture, read_sql_fit_capture,
     sql_circuit_plan_from_capture_json, validate_sql_plan, CaptureRecipeSelection, SqlPlanSource, SqlPlanTokenizer, SqlRecipeSnapshot,
 };
@@ -38,7 +39,7 @@ use portia_compiler::numerics::sod::ChordalAngleRad;
 use portia_sql_types::EpistemicRuleTag as Rule;
 use portia_core::{CartridgeBank, LayerIndex, Mode, NonBaseCartridgeBank, TokenId};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub use portia_compiler::wire::placement::MarginAssistPlan;
 pub const SQL_ORIENT_MICROTURN_RAD: f64 = 4.0_f64.to_radians();
@@ -605,7 +606,7 @@ use readouts::{shared_gqa_habit_unblend_plan, shared_orient_router_plan, shared_
 mod elaborate;
 use elaborate::build_sql_scale_circuit;
 pub use elaborate::{
-    elaborate_sql_scale_circuit_plan, SqlRecipeHardware, SqlStanceRecipe, ClipboardPulse, SqlMeasurementDuty,SqlMeasurementLeaf, SqlObligation,
+    elaborate_sql_scale_circuit_plan, SqlRecipeHardware, SqlStanceRecipe, ClipboardPulse, SqlMeasurementDuty,SqlMeasurementLeaf, SqlObligation, SqlRailReceiver,
     shared_payload_span_diode_plan,
 };
 #[cfg(test)]

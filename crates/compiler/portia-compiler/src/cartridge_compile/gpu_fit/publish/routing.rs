@@ -2,7 +2,7 @@
 use super::super::PreparedFit;
 use anyhow::{bail, ensure, Context, Result};
 use portia_arch::wire::{
-    deployment::RapidBankProjection,
+    deployment::{PhysicalGroupRecord, RapidBankProjection},
     fitting::{CompilationMode, FitDisposition},
     stage_replay::StageInterferenceReport,
     WireCartridgeManifestJson,
@@ -31,7 +31,8 @@ impl PreparedFit {
         );
         let replay =
             measured.context("absent steered bank requires a sparse signed physical replay")?;
-        let allocation_sha256 = self.allocation.physical_sha256()?;
+        let allocation = self.allocation.physical_records(&(0..self.allocation.coalesced_groups.len()).collect())?;
+        let allocation_sha256 = PhysicalGroupRecord::allocation_sha256(&allocation)?;
         replay
             .verify(&candidate.physical_executable_sha256()?, &allocation_sha256)
             .map_err(anyhow::Error::msg)?;
@@ -41,36 +42,32 @@ impl PreparedFit {
             .copied()
             .collect();
         let mut omitted_banks: BTreeMap<CartridgeBank, BTreeMap<_, _>> = BTreeMap::new();
-        for group in &self.allocation.coalesced_groups {
-            let MountPolicy::DynamicBank(bank) = group.mount_policy else {
-                continue;
-            };
-            if !absent.contains(&bank) {
-                continue;
-            }
+        let mut recurrent = false;
+        for group in &allocation {
+            let banks = group.steered_banks()?;
+            let missing: Vec<_> = absent.intersection(&banks).copied().collect();
+            if missing.is_empty() { continue; }
             ensure!(
-                replay.omitted_groups.contains(&group.group_id),
-                "absent {bank} payload for retained physical group {}",
-                group.group_id
+                replay.omitted_groups.contains(&group.id),
+                "absent {missing:?} payload for retained physical group {}", group.id
             );
             let mut stages = BTreeMap::new();
-            for &wire in &group.member_wire_indices {
+            for &wire in &group.members {
                 let key = self
                     .wire_stage_keys
                     .get(wire)
                     .context("allocation lacks its registered stage key")?;
                 let Some(FitDisposition::Omitted { reason }) = self.outcomes.get(key) else {
                     bail!(
-                        "absent {bank} group {} requires an explicit omission for stage {key}",
-                        group.group_id
+                        "absent {missing:?} group {} requires an explicit omission for stage {key}", group.id
                     );
                 };
                 stages.insert(key.clone(), *reason);
             }
-            omitted_banks
-                .entry(bank)
-                .or_default()
-                .insert(group.group_id, stages);
+            for bank in missing {
+                recurrent |= group.mount != MountPolicy::DynamicBank(bank);
+                omitted_banks.entry(bank).or_default().insert(group.id, stages.clone());
+            }
         }
         ensure!(
             omitted_banks.keys().copied().collect::<BTreeSet<_>>() == absent,
@@ -81,6 +78,7 @@ impl PreparedFit {
             plan_sha256: self.request.plan_sha256.clone(),
             allocation_sha256,
             omitted_banks,
+            allocation: if recurrent { allocation } else { Vec::new() },
         }))
     }
 }

@@ -198,15 +198,10 @@ fn prepare_for_stage(
             replay.and_then(|source| source.layout),
         );
     }
-    let mut spec = portia_sql::recipes::read_sql_fit_capture(path, installed, mode)?;
+    let (mut spec, plan) = portia_sql::recipes::read_sql_fit_capture(path, installed, mode)?;
     if let Some(source) = replay {
         spec.fit_evidence.stage_replay = Some(source.archive.clone());
     }
-    let raw = spec
-        .lowered_circuit_plan
-        .as_ref()
-        .context("missing authored SQL plan")?;
-    let plan: portia_sql::recipes::LoweredSqlCircuitPlan = serde_json::from_str(raw.get())?;
     let native_leaves = spec
         .slot_obligations
         .iter()

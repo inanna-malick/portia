@@ -43,7 +43,11 @@ pub type AllocatedIntentRule = AllocatedWireLeaf;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AllocatedCoalescedGroup {
     pub group_id: usize,
+    /// Authored sequential predecessors required on the replayed history.
     pub predecessor_groups: BTreeSet<usize>,
+    /// Additional lower-layer writers replayed wherever their phase occurs on the tape.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub conditioning_groups: BTreeSet<usize>,
     pub group_label: String,
     pub trigger: TriggerHandle,
     pub mount_policy: MountPolicy,
@@ -53,6 +57,12 @@ pub struct AllocatedCoalescedGroup {
     pub rel_slot_hi: usize,
     pub inhibited_by: Vec<InhibitorRef>,
     pub member_wire_indices: Vec<usize>,
+}
+
+impl AllocatedCoalescedGroup {
+    pub fn fit_predecessors(&self) -> BTreeSet<usize> {
+        self.predecessor_groups.union(&self.conditioning_groups).copied().collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -71,7 +81,11 @@ impl RegisterAllocationPlan {
         &self,
         group_ids: &BTreeSet<usize>,
     ) -> Result<String, V2CompilerError> {
-        use sha2::{Digest, Sha256};
+        portia_arch::wire::deployment::PhysicalGroupRecord::allocation_sha256(&self.physical_records(group_ids)?)
+    }
+    pub(crate) fn physical_records(
+        &self, group_ids: &BTreeSet<usize>,
+    ) -> Result<Vec<portia_arch::wire::deployment::PhysicalGroupRecord>, V2CompilerError> {
         let symbols = crate::ir::IrDocument::from_allocation(self);
         let leaf_index: BTreeMap<&str, usize> = self
             .allocated_wires
@@ -79,8 +93,7 @@ impl RegisterAllocationPlan {
             .enumerate()
             .map(|(i, w)| (w.label.as_str(), i))
             .collect();
-        let mut hash = Sha256::new();
-        hash.update(b"portia.physical.allocation.v1");
+        let mut records = Vec::with_capacity(group_ids.len());
         for &id in group_ids {
             let g = self.coalesced_groups.get(id).ok_or_else(|| {
                 V2CompilerError::WireIntegrity(format!("unknown physical group {id}"))
@@ -94,20 +107,7 @@ impl RegisterAllocationPlan {
                     })
                 })
                 .collect::<Result<_, _>>()?;
-            serde_json::to_writer(
-                &mut hash,
-                &(
-                    g.group_id,
-                    &g.member_wire_indices,
-                    &g.predecessor_groups,
-                    g.mount_policy,
-                    g.host_mlp_layer,
-                    g.rel_slot_lo,
-                    g.rel_slot_hi,
-                    priorities,
-                ),
-            )
-            .map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))?;
+            let mut resources = Vec::with_capacity(g.member_wire_indices.len());
             for &i in &g.member_wire_indices {
                 let leaf = self.allocated_wires.get(i).ok_or_else(|| {
                     V2CompilerError::WireIntegrity("unallocated member leaf".into())
@@ -137,11 +137,17 @@ impl RegisterAllocationPlan {
                     _ => Ok(serde_json::Value::Null),
                 }
                 .map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))?;
-                serde_json::to_writer(&mut hash, &resource)
-                    .map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))?;
+                resources.push(serde_json::to_string(&resource).map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))?);
             }
+            let mut predecessors = g.predecessor_groups.clone();
+            predecessors.extend(g.conditioning_groups.intersection(group_ids));
+            records.push(portia_arch::wire::deployment::PhysicalGroupRecord {
+                id: g.group_id, members: g.member_wire_indices.clone(), predecessors,
+                mount: g.mount_policy, layer: g.host_mlp_layer, slots: (g.rel_slot_lo, g.rel_slot_hi),
+                inhibitors: priorities, resources,
+            });
         }
-        Ok(format!("{:x}", hash.finalize()))
+        Ok(records)
     }
 }
 

@@ -293,7 +293,7 @@ fn physical_probe(
     use sha2::{Digest, Sha256};
     let group_id = alloc.allocated_wires[leaf].coalesce_group_id;
     let group = &alloc.coalesced_groups[group_id];
-    let predecessor_groups: BTreeSet<_> = group.predecessor_groups.iter().copied()
+    let predecessor_groups: BTreeSet<_> = group.fit_predecessors().into_iter()
         .filter(|&id| !omitted.contains(&alloc.coalesced_groups[id].member_wire_indices[0]))
         .collect();
     let mut required = predecessor_groups.clone();

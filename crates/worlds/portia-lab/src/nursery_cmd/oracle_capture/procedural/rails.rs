@@ -2,7 +2,7 @@
 use anyhow::{ensure, Context, Result};
 use portia_arch::wire::{deployment::InstalledSubstrate, RailConsumerWitness};
 use portia_compiler::cartridge_compile::gpu_fit::{FitEvidence, TensorFile};
-use portia_sql::recipes::LoweredSqlCircuitPlan;
+use portia_sql::recipes::{LoweredSqlCircuitPlan, SqlRailReceiver};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -50,7 +50,7 @@ fn read(base: &Path, file: &TensorFile) -> Result<(PathBuf, Vec<u8>)> {
 pub(in crate::nursery_cmd::oracle_capture) fn attach(
     path: &Path,
     checkpoint: &Path,
-    plan: &LoweredSqlCircuitPlan,
+    plan: &mut LoweredSqlCircuitPlan,
     evidence: &mut FitEvidence,
     output: &Path,
 ) -> Result<()> {
@@ -69,15 +69,13 @@ pub(in crate::nursery_cmd::oracle_capture) fn attach(
     let substrate = InstalledSubstrate::read(checkpoint)?;
     let duties = plan.native_measurement_duties();
     let allocated = plan.circuit.capture_plan()?;
+    let mut motors = BTreeMap::new();
     for (name, binding) in spec.receivers {
         let leaf = duties
             .iter()
             .find(|l| l.scoped == name)
             .context("rail registration names an absent physical receiver")?;
-        ensure!(
-            leaf.consumes_native_rail,
-            "rail selection does not drive an authored native clipboard or margin actuator"
-        );
+        let receiver = leaf.rail_receiver.context("rail selection does not drive an authored clipboard or motor")?;
         let (w_path, raw) = read(base, &binding.witness)?;
         let w: RailConsumerWitness = serde_json::from_slice(&raw)?;
         let (_, raw) = read(base, &binding.request)?;
@@ -100,12 +98,15 @@ pub(in crate::nursery_cmd::oracle_capture) fn attach(
         );
         portia_compiler::export_safetensors::verify_installed_rail_producer(checkpoint, &w)?;
         let evidence_dir = w_path.parent().context("missing rail witness parent")?;
-        ensure!(
-            portia_compiler::export_safetensors::receiver_rail_capture_layer(evidence_dir, &w)?
-                .get() as u64
-                == layer,
+        let measured = portia_compiler::export_safetensors::receiver_rail_capture_layer(evidence_dir, &w)?;
+        ensure!(measured.get() as u64 == layer,
             "rail tensor sidecar names a different physical consumer"
         );
+        if receiver == SqlRailReceiver::Motor {
+            ensure!(w.guard.admits(None), "motor requires an undisarmed rail guard");
+            portia_compiler::export_safetensors::check_consumer_window(checkpoint, measured.get())?;
+            ensure!(motors.insert(leaf.name.clone(), measured).is_none(), "ambiguous SQL motor occurrence");
+        }
         let input = member(evidence_dir, Path::new(&w.capture_file))?;
         let target = destination.join(&w.capture_file);
         if target.exists() {
@@ -135,5 +136,6 @@ pub(in crate::nursery_cmd::oracle_capture) fn attach(
             "repeated SQL receiver rail"
         );
     }
+    plan.record_motor_rails(motors)?;
     Ok(())
 }

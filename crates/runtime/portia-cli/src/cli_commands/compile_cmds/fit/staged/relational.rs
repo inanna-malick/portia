@@ -21,17 +21,15 @@ pub(super) fn observe(
         .flat_map(|s| s.receiver_groups.iter().copied())
         .collect();
     for (ordinal, op) in run.layout.program.kernels.iter().enumerate() {
-        let Some(mut probe) = RelationalProbe::resolve(
+        let Some(probe) = RelationalProbe::resolve(
             op,
             &run.layout.allocation,
             &run.layout.evidence.physical_histories,
+            archive.retained_groups.as_ref(),
         )?
         else {
             continue;
         };
-        if let Some(retained) = &archive.retained_groups {
-            probe.retain_ancestors(retained);
-        }
         if probe.groups.is_disjoint(&groups) {
             continue;
         }

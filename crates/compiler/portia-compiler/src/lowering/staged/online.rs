@@ -382,7 +382,8 @@ fn source_rows(
             )));
         }
         let headwind = matches!(leaf.wire.organ(), Organ::DampHeadwind { .. });
-        for (label, &index) in labels.iter().zip(tapes) {
+        for (ordinal, label) in evidence.fit_rows(name, labels)? {
+            let index = tapes[ordinal];
             let wanted = match key {
                 K::HeadwindGuard(_, _, kind) => {
                     label.fold == EvidenceFold::Guard

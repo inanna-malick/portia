@@ -835,7 +835,7 @@ impl StageEvidenceArchive {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DetachedStageEvidence {
-    version: String,
+    version: DetachedStageVersion,
     capture_sha256: String,
     installed_substrate_sha256: String,
     mode: crate::wire::fitting::CompilationMode,
@@ -849,6 +849,16 @@ struct DetachedStageEvidence {
     files: BTreeMap<std::path::PathBuf, String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum DetachedStageVersion {
+    #[serde(rename = "portia-stage-evidence-v1")]
+    V1,
+    #[serde(rename = "portia-stage-evidence-v2")]
+    V2,
+    #[serde(rename = "portia-stage-evidence-v3")]
+    V3,
+}
+
 /// Exact replay uses the complete resolved profile. A different fit can import matching
 /// per-candidate observations from the same explicitly selected package.
 pub enum StageRefitEvidence {
@@ -857,10 +867,16 @@ pub enum StageRefitEvidence {
 }
 
 pub struct FrozenStageFit {
+    version: DetachedStageVersion,
     pub archive: StageEvidenceArchive,
     pub knobs: crate::cartridge_compile::gpu_fit::FitKnobs,
     pub placement: Option<crate::wire::placement::PlacementMeasurements>,
     pub numerical: Option<FrozenNumerical>,
+}
+
+impl FrozenStageFit {
+    pub fn uses_original_sql_recipe(&self) -> bool { self.version == DetachedStageVersion::V1 }
+    pub fn uses_original_sql_schedule(&self) -> bool { self.version != DetachedStageVersion::V3 }
 }
 
 pub(super) fn detached_file(root: &Path, relative: &Path) -> anyhow::Result<std::path::PathBuf> {
@@ -884,7 +900,7 @@ impl DetachedStageEvidence {
     ) -> anyhow::Result<(BTreeMap<std::path::PathBuf, String>, Vec<std::path::PathBuf>)> {
         use anyhow::{ensure, Context};
         let archive = &self.archive;
-        ensure!(self.version == "portia-stage-evidence-v1" && is_valid_sha256_hex(&self.capture_sha256)
+        ensure!(is_valid_sha256_hex(&self.capture_sha256)
             && self.installed_substrate_sha256 == substrate.sha256()
             && is_valid_sha256_hex(&archive.checkpoint_config_sha256)
             && !archive.stages.is_empty() && self.stage_indices.len() == archive.stages.len()
@@ -990,7 +1006,7 @@ impl StageEvidenceArchive {
                 .map(|s| s.stage_index).context("unregistered detached stage")
         }).collect::<anyhow::Result<_>>()?;
         let mut receipt = DetachedStageEvidence {
-            version: "portia-stage-evidence-v1".into(), capture_sha256: file_sha(capture)?,
+            version: DetachedStageVersion::V3, capture_sha256: file_sha(capture)?,
             installed_substrate_sha256: substrate.sha256().into(), mode, fit_knobs: fit_knobs.clone(),
             stage_indices, archive: self.clone(), placement_profile: placement_profile.cloned(),
             numerical: numerical.cloned(), files: BTreeMap::new(),
@@ -1038,6 +1054,7 @@ impl StageEvidenceArchive {
             let root = file.canonicalize()?;
             let root = root.parent().ok_or_else(|| invalid("numerical archive has no directory"))?;
             StageRefitEvidence::Frozen(Box::new(FrozenStageFit {
+                version: receipt.version,
                 archive: receipt.archive, knobs: receipt.fit_knobs,
                 placement: receipt.placement_profile.map(|profile| profile.measurements),
                 numerical: receipt.numerical.map(|r| FrozenNumerical::new(root, r)),

@@ -9,7 +9,9 @@ from pathlib import Path
 
 import torch
 from safetensors.torch import load
+from portia_schemas._json import Field, parse_json
 
+from .wire import members
 from .worker import _atomic_write, _load_model
 
 
@@ -29,7 +31,7 @@ def _bound(root, binding):
 
 def _reference_paths(root, value):
     if isinstance(value, dict):
-        if "path" in value and "sha256" in value:
+        if isinstance(value.get("path"), str) and isinstance(value.get("sha256"), str):
             yield (root / value["path"]).resolve()
         else:
             for entry in value.values():
@@ -155,6 +157,51 @@ def _motor(root, tensors, captured, world_ids, device, unembedding):
     }
 
 
+def _placement_cohorts(root, observed, checkpoint, probes):
+    source = Field(observed["source"])
+    if source.get("checkpoint_revision").text() != checkpoint["revision"]:
+        source.fail("placement checkpoint revision mismatch")
+    hook = source.get("hook").one_of({"resid_pre", "resid_post", "pre_mlp_normalized"})
+    rules = {probe["rule"] for probe in probes}
+    fields = {"worlds_sha256", "registration_sha256", "fit_worlds", "guard_worlds"}
+    scoped = "rule_cohorts" in source.obj()
+    members(source, {"checkpoint_revision", "hook"} | ({"rule_cohorts"} if scoped else fields))
+    registrations = observed["registration"]
+    corpora = observed["worlds"]
+    if scoped:
+        cohorts = source.get("rule_cohorts").obj()
+        if not rules or cohorts.keys() != rules or Field(registrations).obj().keys() != rules or Field(corpora).obj().keys() != rules:
+            source.fail("placement cohorts, registrations and corpora must cover exactly the requested rules")
+    else:
+        cohorts = {None: source.obj()}
+
+    folds = {}
+    sampled = {}
+    for rule, cohort in cohorts.items():
+        if scoped:
+            members(Field(cohort), fields)
+        registered = _bound(root, registrations[rule] if scoped else registrations)
+        corpus = _bound(root, corpora[rule] if scoped else corpora)
+        if _digest(registered) != cohort["registration_sha256"] or _digest(corpus) != cohort["worlds_sha256"]:
+            raise ValueError("placement registration or corpus bytes differ from the operator capture")
+        fit, guard = cohort["fit_worlds"], cohort["guard_worlds"]
+        if any(not isinstance(side, list) or not side or any(not isinstance(w, str) or not w.strip() for w in side)
+               for side in (fit, guard)) or len(set(fit + guard)) != len(fit) + len(guard):
+            raise ValueError("invalid or overlapping physical world folds")
+        required = {"schema": "portia.placement.registration.v2", "hook": hook, "checkpoint_revision": checkpoint["revision"],
+                    "checkpoint_compatibility": checkpoint["compatibility"], "worlds_sha256": cohort["worlds_sha256"]}
+        if scoped:
+            required.update(rule=rule, fit_worlds=fit, guard_worlds=guard)
+        registration = Field(parse_json(registered, f"placement registration {rule!r}")).obj()
+        if any(registration.get(key) != value for key, value in required.items()):
+            raise ValueError("registered rule, folds, hook, checkpoint or world archive differs from measurements")
+        for fold, ids in (("fit", fit), ("guard", guard)):
+            if any(folds.setdefault(world, fold) != fold for world in ids):
+                raise ValueError("a placement world crosses folds between rules")
+        sampled[rule] = (fit, set(fit + guard))
+    return sampled if scoped else dict.fromkeys(rules, sampled[None])
+
+
 def measure_placement(
     request_path: Path,
     response_path: Path,
@@ -172,8 +219,8 @@ def measure_placement(
             "measurement output already exists; choose a fresh destination"
         )
     req_raw = request_path.read_bytes()
-    req = json.loads(req_raw)
-    observed = json.loads(capture_path.read_bytes())
+    req = parse_json(req_raw, request_path)
+    observed = parse_json(capture_path.read_bytes(), capture_path)
     protected = {
         request_path.resolve(),
         capture_path.resolve(),
@@ -211,47 +258,13 @@ def measure_placement(
         return result
     if observed["schema_version"] != "portia-placement-capture-v1":
         raise ValueError("unknown physical placement capture schema")
-    source = observed["source"]
-    if source["checkpoint_revision"] != req["checkpoint"]["revision"]:
-        raise ValueError("placement checkpoint revision mismatch")
-    for field in ("worlds_sha256", "registration_sha256"):
-        _hash_string(source[field])
-    fit, guard = source["fit_worlds"], source["guard_worlds"]
-    worlds = fit + guard
-    if (
-        not fit
-        or not guard
-        or len(set(worlds)) != len(worlds)
-        or any(not isinstance(w, str) or not w.strip() for w in worlds)
-    ):
-        raise ValueError("invalid or overlapping physical world folds")
-    root = Path(capture_path).parent
-    registered = _bound(root, observed["registration"])
-    if (
-        _digest(registered) != source["registration_sha256"]
-        or _digest(_bound(root, observed["worlds"])) != source["worlds_sha256"]
-    ):
-        raise ValueError(
-            "placement registration or corpus bytes differ from the operator capture"
-        )
-    registration = json.loads(registered)
-    if (
-        registration["schema"] != "portia.placement.registration.v2"
-        or registration["hook"] != source["hook"]
-        or registration["checkpoint_compatibility"]
-        != req["checkpoint"]["compatibility"]
-        or registration["checkpoint_revision"] != source["checkpoint_revision"]
-        or registration["worlds_sha256"] != source["worlds_sha256"]
-    ):
-        raise ValueError(
-            "registered hook, checkpoint or world archive differs from measurements"
-        )
+    root = capture_path.parent
+    probes = req["candidates"]["probes"]
+    cohorts = _placement_cohorts(root, observed, req["checkpoint"], probes)
     tensors = load(_bound(root, observed["sidecar"]))
     observations = []
     unembedding = None
-    for probe, sample in zip(
-        req["candidates"]["probes"], observed["probes"], strict=True
-    ):
+    for probe, sample in zip(probes, observed["probes"], strict=True):
         if sample["probe"] != probe:
             raise ValueError(
                 "captured measurement differs from its allocated site, role or predecessors"
@@ -263,7 +276,8 @@ def measure_placement(
             _digest(_bound(root, upstream)) if upstream is not None else None
         )
         ids = sample["world_ids"]
-        if len(ids) != len(worlds) or set(ids) != set(worlds):
+        fit, worlds = cohorts[probe["rule"]]
+        if len(ids) != len(worlds) or set(ids) != worlds:
             raise ValueError("physical rows do not match registered world IDs")
         data = sample["measurement"]
         if probe["role"] == "readability" and data["kind"] == "readability":
@@ -294,7 +308,7 @@ def measure_placement(
             }
         )
     result = {
-        "source": source,
+        "source": observed["source"],
         "topology": req["topology"],
         "observations": observations,
     }

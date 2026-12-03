@@ -16,14 +16,15 @@ use portia_sql::{
     parse_single_write_target_table, validate_completed_sql_against_schemas, DbTarget,
     SqlScalar, SqlxMultiDbBackend,
 };
-use serde_json::{json, Value};
+use serde_json::json;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 use sqlx::{Connection as _, Executor as _};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+#[path = "support/sql_rpc.rs"]
+mod sql_rpc;
+use sql_rpc::SqlRpcClient;
+use std::process::Command;
 use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
@@ -96,69 +97,6 @@ for line in sys.stdin:
     sys.stdout.flush()
 "#;
 
-struct RpcHarness {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
-    next_id: u64,
-}
-
-impl RpcHarness {
-    fn spawn(worker_py: &Path) -> Self {
-        let cart_08b = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .ancestors().nth(3)
-            .unwrap()
-            .join("artifacts/portia_v3_unified_cartridge_08b_base.json");
-        let worker_cmd = format!("python3 {} {}", worker_py.display(), cart_08b.display());
-        let mut child = Command::new(env!("CARGO_BIN_EXE_portia-cli"))
-            .args([
-                "rpc",
-                "--stdio",
-                "--default-model",
-                "0.8b-base",
-                "--worker-cmd",
-                &worker_cmd,
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn portia-cli rpc --stdio");
-        let mut h = Self {
-            stdin: child.stdin.take().unwrap(),
-            stdout: BufReader::new(child.stdout.take().unwrap()),
-            child,
-            next_id: 1,
-        };
-        assert_eq!(h.call_ok("ping", json!({}))["pong"], json!(true));
-        h
-    }
-
-    fn call_ok(&mut self, method: &str, params: Value) -> Value {
-        let id = self.next_id;
-        self.next_id += 1;
-        writeln!(
-            self.stdin,
-            "{}",
-            json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
-        )
-        .unwrap();
-        self.stdin.flush().unwrap();
-        let mut line = String::new();
-        assert!(self.stdout.read_line(&mut line).unwrap() > 0, "EOF on {method}");
-        let resp: Value = serde_json::from_str(line.trim()).unwrap();
-        assert!(resp.get("error").is_none(), "JSON-RPC error on {method}: {resp}");
-        resp["result"].clone()
-    }
-}
-
-impl Drop for RpcHarness {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
 fn tool_response_wires(raw_ctx: &str) -> Vec<&str> {
     raw_ctx
         .match_indices(ObservationWireChunk::OPEN)
@@ -214,7 +152,8 @@ fn big_2500_rows_32kb_utf8_and_8kb_blob_stay_bounded_in_rpc_context_window() {
             .unwrap();
     }
 
-    let mut rpc = RpcHarness::spawn(&worker_py);
+    let mut rpc = SqlRpcClient::spawn(&worker_py, "python3", &[]);
+    assert_eq!(rpc.call_ok("ping", json!({}))["pong"], json!(true));
     let opened = rpc.call_ok("session.open", json!({ "db": db_path.display().to_string() }));
     let sid = opened["session_id"].as_str().unwrap().to_string();
     let done = rpc.call_ok(
@@ -326,7 +265,8 @@ fn reserved_words_hyphen_space_untyped_views_without_rowid_empty_db_and_wal_busy
         .unwrap();
     assert!(inspect_empty.status.success());
 
-    let mut rpc = RpcHarness::spawn(&worker_py);
+    let mut rpc = SqlRpcClient::spawn(&worker_py, "python3", &[]);
+    assert_eq!(rpc.call_ok("ping", json!({}))["pong"], json!(true));
     let g_open = rpc.call_ok("session.open", json!({ "db": gnarly_db.display().to_string(), "yolo": true }));
     let g_res = rpc.call_ok("session.prompt", json!({ "session_id": g_open["session_id"], "prompt": "RUN_GNARLY_SCHEMA" }));
     assert_eq!(g_res["status"], json!("completed"));

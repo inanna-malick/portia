@@ -532,6 +532,29 @@ fn bounded_placement_follows_scoped_twin_readers_and_bank_specific_motors() {
             assert_eq!(measured.iter().filter(|d|d.duty.as_ref()==Some(&duty) && d.mount==portia_core::MountPolicy::DynamicBank(CartridgeBank::ThinkingStance)).count(),usize::from(post_think));
         }
         let stance = plan.stance.as_ref().unwrap();
+        assert!(plan.circuit.leaves().into_iter().filter(|w| w.leaf_name().is_some_and(|name| name.contains("/turn_")))
+            .all(|w| matches!(w.organ(), Organ::ResidualRotation { .. })));
+        if post_think {
+            let mut registered = plan.clone();
+            let motor = "emit_think_close/turn_1";
+            let layer = LayerIndex::new(plan.target_layer);
+            registered.record_motor_rails([(motor.to_owned(), layer)].into()).unwrap();
+            let fractional: Vec<_> = registered.circuit.leaves().into_iter().filter(|w| matches!(w.organ(), Organ::MarginAssist { .. })).collect();
+            assert_eq!(fractional.len(), 1);
+            assert_eq!(fractional[0].leaf_name(), Some(motor));
+            let measured = registered.circuit.placement_measurement_requests(stance.sensor_band.topology, 256, None).unwrap();
+            let sites: BTreeSet<_> = measured.probes.iter().filter(|p| p.rule.ends_with(motor)).map(|p| p.site.layer).collect();
+            assert_eq!(sites, [layer].into());
+            assert!(registered.record_motor_rails([(motor.to_owned(), LayerIndex::new(0))].into()).is_err());
+
+            let mut old = serde_json::to_value(plan).unwrap();
+            old["domain_spec"]["stance"].as_object_mut().unwrap().remove("motor_rails");
+            let mut historical: LoweredSqlCircuitPlan = serde_json::from_value(old.clone()).unwrap();
+            assert!(historical.circuit.leaves().iter().any(|w| matches!(w.organ(), Organ::MarginAssist { .. })));
+            historical.verify_motor_rails(Default::default()).unwrap();
+            assert_eq!(historical.circuit, plan.circuit);
+            assert_eq!(serde_json::to_value(historical).unwrap(), old);
+        }
         let card = stance.clipboard.as_ref().unwrap();
         assert!(matches!(card.span_close,portia_arch::wire::PulseDriver::SemanticTwinDiode{..}));
         assert_eq!(card.slots.len(),2);

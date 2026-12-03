@@ -21,14 +21,22 @@
 //!    empty `ActiveWiden { widened_slots: 0 }` rejection, and `"projected_dense_edits"` manifest
 //!    deserialization when `options.projected_dense_edits.is_empty()`.
 
+#[path = "support/discourse_plan.rs"]
+mod discourse_plan;
+use discourse_plan::exact_discourse_plan;
 #[path = "support/native_fixture.rs"]
 mod native_fixture;
 use native_fixture::{realize_fixture, realize_fixture_at};
 use portia_compiler::cartridge_compile as native_api;
-#[path = "checkpoint/qwen3_tokenizer.rs"]
-mod qwen3_tokenizer;
-
-use half::bf16;
+#[path = "checkpoint/qwen3.rs"]
+pub mod qwen3;
+#[path = "support/category.rs"]
+mod category_fixture;
+use category_fixture::{
+    build_base_fixture, parse_manifest_or_nested, parse_native_replacements,
+    read_shard_bf16_bits_and_f64, unit_vec, BaseFixture,
+};
+use portia_compiler::cartridge_compile::category_v2::CategoryNativeMlpBlockSpec;
 
 use portia_compiler::concolic::label_permuted::TwinFamilyFitGroup;
 use portia_compiler::discovery::sibling_cov::{SiblingObservationSplit, SiblingPairObservation};
@@ -37,21 +45,15 @@ use portia_compiler::export_safetensors::{
     ExportSafetensorsOptions, QwenExportPlacement,
 };
 use portia_compiler::ir::{
-    CircuitDomainSpec, CircuitPlacementKind, Locus, LoweredCircuitPlan, Organ, PlanTopologyWitness,
+    CircuitDomainSpec, CircuitPlacementKind, Locus, LoweredCircuitPlan, Organ,
     StaticPlacementMode, CIRCUIT_PLAN_V2_SCHEMA_VERSION,
 };
-use portia_compiler::model_identity::compute_snapshot_compatibility_key;
 use portia_compiler::numerics::sod::ChordalAngleRad;
 use portia_compiler::numerics::subspace::OrthonormalSubspace;
 use portia_compiler::numerics::{dot_f64, l2_norm, normalize_unit_vec, StateMatrix};
 use portia_compiler::wire::{WireCartridgeManifestJson, WireVocabChannelPatchJson};
 use portia_core::relay::protocol::LayerHookPoint;
-use portia_core::{
-    CheckpointCompatibilityKey, ComputeDtype, LayerAttentionKind, LayerIndex, QueryLayout,
-    RmsNormWeightConvention,
-};
-use safetensors::tensor::{serialize_to_file, Dtype, SafeTensors, TensorView};
-use serde::Deserialize;
+use portia_core::{LayerIndex, RmsNormWeightConvention};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
@@ -59,131 +61,6 @@ use std::path::{Path, PathBuf};
 
 const CFG_SHA: &str = "3333333333333333333333333333333333333333333333333333333333333333";
 const TOK_SHA: &str = "4444444444444444444444444444444444444444444444444444444444444444";
-
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-struct NativeSlotReplaceEntryDto {
-    layer_index: usize,
-    slot_indices: Vec<usize>,
-    gate_rows: Vec<f32>,
-    up_rows: Vec<f32>,
-    down_cols: Vec<f32>,
-}
-
-struct BaseFixture {
-    pos0: Vec<Vec<f64>>,
-    pos: Vec<Vec<f64>>,
-    neg: Vec<Vec<f64>>,
-    bg: Vec<Vec<f64>>,
-    guard: Vec<Vec<f64>>,
-    protected_rows: Vec<Vec<f64>>,
-    twin_groups: Vec<TwinFamilyFitGroup>,
-}
-
-fn unit_vec(d: usize, idx: usize) -> Vec<f64> {
-    let mut v = vec![0.0; d];
-    v[idx] = 1.0;
-    v
-}
-
-fn qwen3_topo(num_layers: usize) -> PlanTopologyWitness {
-    PlanTopologyWitness {
-        compatibility: CheckpointCompatibilityKey::new(
-            "Qwen/Qwen3-4B-Base",
-            CFG_SHA,
-            TOK_SHA,
-            ComputeDtype::Bfloat16,
-            None,
-        )
-        .expect("valid Qwen3 compatibility key"),
-        rmsnorm_convention: RmsNormWeightConvention::DirectWeight,
-        query_layout: QueryLayout::Plain,
-        layer_attention_kinds: vec![LayerAttentionKind::FullGqa; num_layers],
-        tie_word_embeddings: true,
-        passthrough_rotary_dim: 0,
-    }
-}
-
-fn build_base_fixture(d: usize) -> BaseFixture {
-    assert!(d >= 16);
-    let protected_rows = vec![unit_vec(d, 0)];
-    let strata = [
-        ("fam_a1", "discourse:alpha"),
-        ("fam_a2", "discourse:alpha"),
-        ("fam_b1", "discourse:beta"),
-        ("fam_b2", "discourse:beta"),
-    ];
-    let mut pos = Vec::new();
-    let mut neg = Vec::new();
-    let mut twin_groups = Vec::new();
-
-    for (k, (fam_id, stratum_key)) in strata.iter().enumerate() {
-        let mut t_rows = Vec::new();
-        let mut l_rows = Vec::new();
-        for r in 0..2 {
-            let mut tr = vec![0.0; d];
-            tr[1] = 15.0;
-            tr[2] = 12.0;
-            tr[6 + 2 * k] = 10.0;
-            tr[14 + r] = 0.25;
-            t_rows.push(tr.clone());
-            pos.push(tr);
-
-            let mut lr = vec![0.0; d];
-            lr[1] = 15.0;
-            lr[2] = -12.0;
-            lr[6 + 2 * k] = -10.0;
-            lr[14 + r] = 0.25;
-            l_rows.push(lr.clone());
-            neg.push(lr);
-        }
-        twin_groups.push(TwinFamilyFitGroup {
-            family_id: (*fam_id).to_string(),
-            stratum_key: (*stratum_key).to_string(),
-            target_arm_states: StateMatrix::from_rows("target_arm", &t_rows).expect("target_arm"),
-            lookalike_arm_states: StateMatrix::from_rows("lookalike_arm", &l_rows)
-                .expect("lookalike_arm"),
-        });
-    }
-
-    let bg: Vec<Vec<f64>> = (0..4)
-        .map(|r| {
-            let mut row = vec![0.0; d];
-            row[1] = -15.0;
-            row[2] = -10.0 - (r as f64);
-            row[7 + r] = 0.5;
-            row
-        })
-        .collect();
-
-    let pos0: Vec<Vec<f64>> = (0..2)
-        .map(|r| {
-            let mut row = vec![0.0; d];
-            row[1] = 15.0;
-            row[2] = -14.0 - (r as f64);
-            row
-        })
-        .collect();
-
-    let guard: Vec<Vec<f64>> = (0..2)
-        .map(|r| {
-            let mut row = vec![0.0; d];
-            row[1] = 15.0;
-            row[2] = 12.0;
-            row[14 + r] = 0.125;
-            row
-        })
-        .collect();
-
-    BaseFixture {
-        pos0,
-        pos,
-        neg,
-        bg,
-        guard,
-        protected_rows,
-        twin_groups,
-    }
-}
 
 fn fixture_header(
     plan: &LoweredCircuitPlan,
@@ -305,236 +182,46 @@ fn eval_bf16_margins(
     (min_pos_g, max_neg_g, max_neg_leak, min_pos_cos)
 }
 
-#[allow(clippy::type_complexity)]
 fn mini_qwen_ckpt(
     root: &Path,
     tag: &str,
     d: usize,
     m: usize,
-    l0_dormant: &[usize],
-    l1_dormant: &[usize],
-    max_allowed_ablation_delta_l2: f64,
-) -> (
-    PathBuf,
-    [Value; 2],
-    [Vec<Vec<f64>>; 2],
-    [Vec<Vec<f64>>; 2],
-    [Vec<Vec<f64>>; 2],
-) {
-    let ckpt_dir = root.join(format!("mini_qwen_{tag}"));
-    std::fs::create_dir_all(&ckpt_dir).expect("create ckpt_dir");
-    let n_layers = 2usize;
-    let hq = 2usize;
-    let hkv = 1usize;
-    let hd = d / 2;
-    let vocab = 151_936usize;
-
-    std::fs::write(
-        ckpt_dir.join("config.json"),
-        serde_json::to_vec_pretty(&json!({
-            "_name_or_path": "Qwen/Qwen3-4B-Base",
-            "model_type": "qwen3",
-            "hidden_size": d,
-            "intermediate_size": m,
-            "num_hidden_layers": n_layers,
-            "num_attention_heads": hq,
-            "num_key_value_heads": hkv,
-            "head_dim": hd,
-            "vocab_size": vocab,
-            "rms_norm_eps": 1e-6,
-            "tie_word_embeddings": true
-        }))
-        .expect("serialize config.json"),
-    )
-    .expect("write config.json");
-
-    qwen3_tokenizer::write(&ckpt_dir);
-
-    let q_bf16 = |v: f64| bf16::from_f64(v).to_f64();
-    let encode_bf16 = |vals: &[f64]| -> Vec<u8> {
-        vals.iter()
-            .flat_map(|&v| bf16::from_f64(v).to_bits().to_le_bytes())
-            .collect()
-    };
-
-    let mut embed_bytes = vec![0u8; vocab * d * 2];
-    for r in 0..32usize {
-        let row = encode_bf16(&(0..d).map(|c| ((r + c + 1) as f64) * 0.0625).collect::<Vec<_>>());
-        embed_bytes[r * d * 2..(r + 1) * d * 2].copy_from_slice(&row);
-    }
-    let mut base_tc_row = vec![0.0_f64; d];
-    base_tc_row[0] = q_bf16(5.0);
-    base_tc_row[1] = q_bf16(-2.0);
-    base_tc_row[2] = q_bf16(0.5);
-    embed_bytes[151_657 * d * 2..151_658 * d * 2].copy_from_slice(&encode_bf16(&base_tc_row));
-    let tc_rest = encode_bf16(&vec![-0.25; d]);
-    for id in [151_658usize, 151_665, 151_666] {
-        embed_bytes[id * d * 2..(id + 1) * d * 2].copy_from_slice(&tc_rest);
-    }
-    for fim_id in 151_659usize..=151_664 {
-        let fim_row = encode_bf16(&vec![(fim_id - 151_658) as f64 * 0.125; d]);
-        embed_bytes[fim_id * d * 2..(fim_id + 1) * d * 2].copy_from_slice(&fim_row);
-    }
-
-    let det = |len: usize, seed: usize| -> Vec<u8> {
-        let vals: Vec<f64> = (0..len)
-            .map(|i| ((((i * 13 + seed * 29 + 3) % 41) as f64) - 20.0) * 0.03125)
-            .collect();
-        encode_bf16(&vals)
-    };
-    let post_norm_vec: Vec<f64> = vec![q_bf16(1.0); d];
-    let norm_d = encode_bf16(&post_norm_vec);
-    let norm_hd = encode_bf16(&vec![1.0; hd]);
-
-    let mut raw_tensors: Vec<(String, Vec<usize>, Vec<u8>)> = vec![
-        ("model.embed_tokens.weight".into(), vec![vocab, d], embed_bytes),
-        ("model.norm.weight".into(), vec![d], norm_d.clone()),
-    ];
-
-    let dormant_sets = [l0_dormant, l1_dormant];
-    let mut block_jsons: [Value; 2] = [Value::Null, Value::Null];
-    let mut all_gate: [Vec<Vec<f64>>; 2] = [Vec::new(), Vec::new()];
-    let mut all_up: [Vec<Vec<f64>>; 2] = [Vec::new(), Vec::new()];
-    let mut all_down_cols: [Vec<Vec<f64>>; 2] = [Vec::new(), Vec::new()];
-
-    for l in 0..n_layers {
-        let mut wg = vec![vec![0.0_f64; d]; m];
-        let mut wu = vec![vec![0.0_f64; d]; m];
-        let mut wdc = vec![vec![0.0_f64; d]; m];
-        for s in 0..m {
-            if dormant_sets[l].contains(&s) {
-                // Distinct dyadic bf16-exact base weights per `(layer, slot)` while keeping
-                // `w_gate . x = -60.0` on calibration (`x[1] = +15.0`, `x[0] = 0.0`).
-                let tag_val = q_bf16(3.0 + (l as f64) * 1.5 + (s as f64) * 0.5);
-                wg[s][0] = tag_val;
-                wg[s][1] = q_bf16(-4.0);
-                wu[s][0] = q_bf16(tag_val + 1.0);
-                wdc[s][0] = q_bf16(1.5 + (l as f64) + (s as f64) * 0.25);
+    dormant: [&[usize]; 2],
+) -> (PathBuf, [CategoryNativeMlpBlockSpec; 2]) {
+    let blocks = std::array::from_fn(|layer| {
+        let mut gate = vec![vec![0.0; d]; m];
+        let mut up = gate.clone();
+        let mut down = gate.clone();
+        for slot in 0..m {
+            if dormant[layer].contains(&slot) {
+                // Distinct BF16 triplets by layer and slot, all quiet on x[1] = 15.
+                let tag = 3.0 + layer as f64 * 1.5 + slot as f64 * 0.5;
+                gate[slot][0] = tag;
+                gate[slot][1] = -4.0;
+                up[slot][0] = tag + 1.0;
+                down[slot][0] = 1.5 + layer as f64 + slot as f64 * 0.25;
             } else {
-                // Strongly active native slots (`w_gate . x = +60.0` on `x[1] = +15.0`).
-                wg[s][1] = q_bf16(4.0);
-                wu[s][1] = q_bf16(2.0);
-                wdc[s][4 + l] = q_bf16(2.0);
+                gate[slot][1] = 4.0;
+                up[slot][1] = 2.0;
+                down[slot][4 + layer] = 2.0;
             }
         }
-        let mut wdr = vec![vec![0.0_f64; m]; d];
-        for r in 0..d {
-            for s in 0..m {
-                wdr[r][s] = wdc[s][r];
-            }
-        }
-
-        let pfx = format!("model.layers.{l}");
-        raw_tensors.push((format!("{pfx}.input_layernorm.weight"), vec![d], norm_d.clone()));
-        raw_tensors.push((
-            format!("{pfx}.post_attention_layernorm.weight"),
-            vec![d],
-            norm_d.clone(),
-        ));
-        raw_tensors.push((format!("{pfx}.self_attn.q_norm.weight"), vec![hd], norm_hd.clone()));
-        raw_tensors.push((format!("{pfx}.self_attn.k_norm.weight"), vec![hd], norm_hd.clone()));
-        raw_tensors.push((
-            format!("{pfx}.self_attn.q_proj.weight"),
-            vec![hq * hd, d],
-            det(hq * hd * d, 10 + l),
-        ));
-        raw_tensors.push((
-            format!("{pfx}.self_attn.k_proj.weight"),
-            vec![hkv * hd, d],
-            det(hkv * hd * d, 20 + l),
-        ));
-        raw_tensors.push((
-            format!("{pfx}.self_attn.v_proj.weight"),
-            vec![hkv * hd, d],
-            det(hkv * hd * d, 30 + l),
-        ));
-        raw_tensors.push((
-            format!("{pfx}.self_attn.o_proj.weight"),
-            vec![d, hq * hd],
-            det(d * hq * hd, 40 + l),
-        ));
-        let g_flat: Vec<f64> = wg.iter().flatten().copied().collect();
-        let u_flat: Vec<f64> = wu.iter().flatten().copied().collect();
-        let d_flat: Vec<f64> = wdr.iter().flatten().copied().collect();
-        raw_tensors.push((
-            format!("{pfx}.mlp.gate_proj.weight"),
-            vec![m, d],
-            encode_bf16(&g_flat),
-        ));
-        raw_tensors.push((
-            format!("{pfx}.mlp.up_proj.weight"),
-            vec![m, d],
-            encode_bf16(&u_flat),
-        ));
-        raw_tensors.push((
-            format!("{pfx}.mlp.down_proj.weight"),
-            vec![d, m],
-            encode_bf16(&d_flat),
-        ));
-
-        block_jsons[l] = json!({
-            "layer_idx": l,
-            "post_attn_norm_weight": post_norm_vec,
-            "w_gate": wg,
-            "w_up": wu,
-            "w_down_cols": wdc,
-            "w_down_raw": wdr,
-            "max_allowed_ablation_delta_l2": max_allowed_ablation_delta_l2,
-        });
-        all_gate[l] = wg;
-        all_up[l] = wu;
-        all_down_cols[l] = wdc;
-    }
-
-    let views: Vec<(&str, TensorView<'_>)> = raw_tensors
-        .iter()
-        .map(|(k, sh, b)| {
-            (
-                k.as_str(),
-                TensorView::new(Dtype::BF16, sh.clone(), b).expect("valid TensorView"),
-            )
-        })
-        .collect();
-    serialize_to_file(views, None, &ckpt_dir.join("model.safetensors"))
-        .expect("serialize model.safetensors");
-
-    (ckpt_dir, block_jsons, all_gate, all_up, all_down_cols)
-}
-
-fn parse_manifest_or_nested(val: &Value) -> WireCartridgeManifestJson {
-    if val.get("base_intermediate_size").is_some() {
-        WireCartridgeManifestJson::from_json_str(&val.to_string()).expect("parse top-level manifest")
-    } else if let Some(inner) = val.get("manifest").or_else(|| val.get("cartridge")) {
-        WireCartridgeManifestJson::from_json_str(&inner.to_string()).expect("parse nested manifest")
-    } else {
-        panic!("expected WireCartridgeManifestJson at top-level or under `manifest`: {val}");
-    }
-}
-
-fn parse_native_replacements(val: &Value) -> Vec<NativeSlotReplaceEntryDto> {
-    let arr_val = val
-        .get("native_slot_replacements")
-        .or_else(|| val.get("manifest").and_then(|m| m.get("native_slot_replacements")))
-        .expect("expected `native_slot_replacements` JSON array");
-    serde_json::from_value(arr_val.clone()).expect("deserialize `native_slot_replacements`")
-}
-
-fn read_shard_bf16_bits_and_f64(
-    ckpt_dir: &Path,
-    tensor_name: &str,
-) -> (Vec<usize>, Vec<u16>, Vec<f64>) {
-    let bytes = std::fs::read(ckpt_dir.join("model.safetensors")).expect("read model.safetensors");
-    let archive = SafeTensors::deserialize(&bytes).expect("deserialize model.safetensors");
-    let view = archive.tensor(tensor_name).expect("find tensor in shard");
-    assert_eq!(view.dtype(), Dtype::BF16);
-    let shape = view.shape().to_vec();
-    let bits: Vec<u16> = view
-        .data()
-        .chunks_exact(2)
-        .map(|ch| u16::from_le_bytes([ch[0], ch[1]]))
-        .collect();
-    let vals: Vec<f64> = bits.iter().map(|&b| bf16::from_bits(b).to_f64()).collect();
-    (shape, bits, vals)
+        qwen3::native_block(layer, 1.0, 0.25, gate, up, down)
+    });
+    let dir = root.join(format!("mini_qwen_{tag}"));
+    let mut tool_open = vec![0.0; d];
+    tool_open[..3].copy_from_slice(&[5.0, -2.0, 0.5]);
+    qwen3::write(
+        &dir,
+        &blocks,
+        qwen3::Backbone::Seeded {
+            embedding_rows: 32,
+            embedding_step: 0.0625,
+            tool_open: &tool_open,
+        },
+    );
+    (dir, blocks)
 }
 
 #[test]
@@ -610,22 +297,11 @@ fn sibling_obs_serde_and_layer_filter_fails_closed() {
         target_dir: prom.clone(),
         angle: ChordalAngleRad::new(0.25),
     });
-    let plan = LoweredCircuitPlan {
-        fitting: None,
-        bank_routing: None,
-        schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
-        placement: CircuitPlacementKind::StaticHfSafetensors {
-            static_mode: StaticPlacementMode::WidenedMlp { widened_slots: 1 },
-        },
-        topology: Some(qwen3_topo(2)),
-        domain_spec: CircuitDomainSpec::CategoryDiscourse {
-            stratum_filter: None,
-            require_exact_bf16_zero: true,
-        },
-        circuit: Some(c0.and(c1)),
-        capture_stages: Vec::new(),
-        sidecar_bindings: Vec::new(),
-    };
+    let plan = exact_discourse_plan(
+        qwen3::topology(2, CFG_SHA, TOK_SHA),
+        StaticPlacementMode::WidenedMlp { widened_slots: 1 },
+        c0.and(c1),
+    );
 
     let mk_pair = |id: &str, layer_opt: Option<usize>, nuis_axis: usize, nuis_val: f64| -> Value {
         let mut pre_p = vec![0.0_f64; d];
@@ -779,22 +455,11 @@ fn label_permuted_multi_ob_infeasible_never_writes_active() {
         target_dir: unit_vec(d, 3),
         angle: ChordalAngleRad::new(0.22),
     });
-    let widened_plan = LoweredCircuitPlan {
-        fitting: None,
-        bank_routing: None,
-        schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
-        placement: CircuitPlacementKind::StaticHfSafetensors {
-            static_mode: StaticPlacementMode::WidenedMlp { widened_slots: 1 },
-        },
-        topology: Some(qwen3_topo(2)),
-        domain_spec: CircuitDomainSpec::CategoryDiscourse {
-            stratum_filter: None,
-            require_exact_bf16_zero: true,
-        },
-        circuit: Some(c0.clone().and(c1.clone())),
-        capture_stages: Vec::new(),
-        sidecar_bindings: Vec::new(),
-    };
+    let widened_plan = exact_discourse_plan(
+        qwen3::topology(2, CFG_SHA, TOK_SHA),
+        StaticPlacementMode::WidenedMlp { widened_slots: 1 },
+        c0.clone().and(c1.clone()),
+    );
 
     let two_obs = json!([
         {
@@ -919,38 +584,17 @@ fn label_permuted_multi_ob_infeasible_never_writes_active() {
     }
 
     // 3. [witness B — NativeSlotReplace]: Same guarantee holds under NativeSlotReplace.
-    let (ckpt_dir, block_jsons, _, _, _) =
-        mini_qwen_ckpt(tmp.path(), "lp_native", d, m, &[6, 7], &[6, 7], 0.25);
-    let native_plan = LoweredCircuitPlan {
-        fitting: None,
-        bank_routing: None,
-        schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
-        placement: CircuitPlacementKind::StaticHfSafetensors {
-            static_mode: StaticPlacementMode::NativeSlotReplace,
-        },
-        topology: Some(PlanTopologyWitness {
-            compatibility: compute_snapshot_compatibility_key(
-                &ckpt_dir,
-                Some("Qwen/Qwen3-4B-Base"),
-                ComputeDtype::Bfloat16,
-                None,
-            )
-            .expect("ckpt compat"),
-            tie_word_embeddings: true,
-            ..qwen3_topo(2)
-        }),
-        domain_spec: CircuitDomainSpec::CategoryDiscourse {
-            stratum_filter: None,
-            require_exact_bf16_zero: true,
-        },
-        circuit: Some(c0.and(c1)),
-        capture_stages: Vec::new(),
-        sidecar_bindings: Vec::new(),
-    };
+    let (ckpt_dir, blocks) =
+        mini_qwen_ckpt(tmp.path(), "lp_native", d, m, [&[6, 7], &[6, 7]]);
+    let native_plan = exact_discourse_plan(
+        qwen3::installed_topology(&ckpt_dir),
+        StaticPlacementMode::NativeSlotReplace,
+        c0.and(c1),
+    );
     let native_lp_out = tmp.path().join("native_ctrl_lp.json");
     let native_infeas_rcpt = tmp.path().join("native_ctrl_lp.infeasible_receipt.json");
     let mut native_infeas_spec = two_layer_spec(&native_plan, d, m, 0, &fx, two_obs);
-    native_infeas_spec["native_mlp_blocks"] = json!(block_jsons);
+    native_infeas_spec["native_mlp_blocks"] = json!(blocks);
     native_infeas_spec["twin_family_groups_by_layer"] = infeas_spec["twin_family_groups_by_layer"].clone();
     native_infeas_spec["emit_label_permuted_out"] = json!(native_lp_out);
     let native_infeas_path = tmp.path().join("native_infeas_lp_spec.json");
@@ -991,8 +635,8 @@ fn slot_ablation_multi_layer_multi_slot_preserves_all_others() {
     let fx = build_base_fixture(d);
 
     // Layer 0 dormant slots: `[6, 7]`; Layer 1 dormant slots: `[5, 7]` (4 total slots across 2 layers).
-    let (ckpt_dir, block_jsons, base_gate, base_up, base_down_cols) =
-        mini_qwen_ckpt(tmp.path(), "ablate_2x2", d, m, &[6, 7], &[5, 7], 0.25);
+    let (ckpt_dir, blocks) =
+        mini_qwen_ckpt(tmp.path(), "ablate_2x2", d, m, [&[6, 7], &[5, 7]]);
 
     let c_all = Locus::new()
         .drives(Organ::ResidualRotation {
@@ -1016,32 +660,11 @@ fn slot_ablation_multi_layer_multi_slot_preserves_all_others() {
             angle: ChordalAngleRad::new(0.22),
         }));
 
-    let plan = LoweredCircuitPlan {
-        fitting: None,
-        bank_routing: None,
-        schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
-        placement: CircuitPlacementKind::StaticHfSafetensors {
-            static_mode: StaticPlacementMode::NativeSlotReplace,
-        },
-        topology: Some(PlanTopologyWitness {
-            compatibility: compute_snapshot_compatibility_key(
-                &ckpt_dir,
-                Some("Qwen/Qwen3-4B-Base"),
-                ComputeDtype::Bfloat16,
-                None,
-            )
-            .expect("ckpt compat"),
-            tie_word_embeddings: true,
-            ..qwen3_topo(2)
-        }),
-        domain_spec: CircuitDomainSpec::CategoryDiscourse {
-            stratum_filter: None,
-            require_exact_bf16_zero: true,
-        },
-        circuit: Some(c_all),
-        capture_stages: Vec::new(),
-        sidecar_bindings: Vec::new(),
-    };
+    let plan = exact_discourse_plan(
+        qwen3::installed_topology(&ckpt_dir),
+        StaticPlacementMode::NativeSlotReplace,
+        c_all,
+    );
 
     let abl_dir = tmp.path().join("native_2x2_ablations");
     let active_out = tmp.path().join("native_2x2_active.json");
@@ -1076,7 +699,7 @@ fn slot_ablation_multi_layer_multi_slot_preserves_all_others() {
         }
     ]);
     let mut spec = two_layer_spec(&plan, d, m, 0, &fx, obligations);
-    spec["native_mlp_blocks"] = json!(block_jsons);
+    spec["native_mlp_blocks"] = json!(blocks);
     spec["emit_slot_ablations_dir"] = json!(abl_dir);
     let spec_path = tmp.path().join("native_2x2_spec.json");
     std::fs::write(&spec_path, serde_json::to_vec_pretty(&spec).unwrap()).unwrap();
@@ -1128,9 +751,9 @@ fn slot_ablation_multi_layer_multi_slot_preserves_all_others() {
                 let u_act = &act_r.up_rows[k_idx * d..(k_idx + 1) * d];
                 let d_act: Vec<f32> = (0..d).map(|c| act_r.down_cols[c * k + k_idx]).collect();
 
-                let g_base: Vec<f32> = base_gate[l][sj].iter().map(|&v| v as f32).collect();
-                let u_base: Vec<f32> = base_up[l][sj].iter().map(|&v| v as f32).collect();
-                let d_base: Vec<f32> = base_down_cols[l][sj].iter().map(|&v| v as f32).collect();
+                let g_base: Vec<f32> = blocks[l].w_gate[sj].iter().map(|&v| v as f32).collect();
+                let u_base: Vec<f32> = blocks[l].w_up[sj].iter().map(|&v| v as f32).collect();
+                let d_base: Vec<f32> = blocks[l].w_down_cols[sj].iter().map(|&v| v as f32).collect();
 
                 assert_ne!(g_act, g_base.as_slice(), "active slot ({rep_idx},{k_idx}) must differ from W_0");
 
@@ -1193,8 +816,8 @@ fn sham_c1_vocab_requires_base_and_emits_w0_plus_orth_delta() {
     let d = 16usize;
     let m = 8usize;
     let fx = build_base_fixture(d);
-    let (ckpt_dir, block_jsons, _, _, _) =
-        mini_qwen_ckpt(tmp.path(), "sham_vocab", d, m, &[6, 7], &[6, 7], 0.25);
+    let (ckpt_dir, blocks) =
+        mini_qwen_ckpt(tmp.path(), "sham_vocab", d, m, [&[6, 7], &[6, 7]]);
 
     // Base donor/checkpoint row `W_base[151657]` carries `e_0 = +5.0` (`e_0` is in `Q_prot`!)
     // and `e_1 = -2.0`, `e_2 = +0.5`. Active patch adds `delta_active` strictly in `Q_prot^\perp`.
@@ -1227,46 +850,23 @@ fn sham_c1_vocab_requires_base_and_emits_w0_plus_orth_delta() {
         angle: ChordalAngleRad::new(0.25),
     });
 
-    for (mode_tag, placement, native_blocks_opt) in [
+    for (mode_tag, static_mode, native_blocks_opt) in [
         (
             "widened",
-            CircuitPlacementKind::StaticHfSafetensors {
-                static_mode: StaticPlacementMode::WidenedMlp { widened_slots: 1 },
-            },
+            StaticPlacementMode::WidenedMlp { widened_slots: 1 },
             None,
         ),
         (
             "native",
-            CircuitPlacementKind::StaticHfSafetensors {
-                static_mode: StaticPlacementMode::NativeSlotReplace,
-            },
-            Some(block_jsons.clone()),
+            StaticPlacementMode::NativeSlotReplace,
+            Some(blocks.clone()),
         ),
     ] {
-        let plan = LoweredCircuitPlan {
-            fitting: None,
-            bank_routing: None,
-            schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
-            placement,
-            topology: Some(PlanTopologyWitness {
-                compatibility: compute_snapshot_compatibility_key(
-                    &ckpt_dir,
-                    Some("Qwen/Qwen3-4B-Base"),
-                    ComputeDtype::Bfloat16,
-                    None,
-                )
-                .expect("ckpt compat"),
-                tie_word_embeddings: true,
-                ..qwen3_topo(2)
-            }),
-            domain_spec: CircuitDomainSpec::CategoryDiscourse {
-                stratum_filter: None,
-                require_exact_bf16_zero: true,
-            },
-            circuit: Some(rot.clone()),
-            capture_stages: Vec::new(),
-            sidecar_bindings: Vec::new(),
-        };
+        let plan = exact_discourse_plan(
+            qwen3::installed_topology(&ckpt_dir),
+            static_mode,
+            rot.clone(),
+        );
 
         let ws = usize::from(native_blocks_opt.is_none());
         let mut base_spec = v2_spec_json(&plan, d, Some(m), Some(ws), &fx);
@@ -1400,7 +1000,7 @@ fn real_post_bf16_receipts_guard_pos0_and_exact_s_idxs_cert() {
         placement: CircuitPlacementKind::StaticHfSafetensors {
             static_mode: StaticPlacementMode::WidenedMlp { widened_slots: 1 },
         },
-        topology: Some(qwen3_topo(2)),
+        topology: Some(qwen3::topology(2, CFG_SHA, TOK_SHA)),
         domain_spec: CircuitDomainSpec::CategoryDiscourse {
             stratum_filter: None,
             require_exact_bf16_zero: false,
@@ -1565,41 +1165,20 @@ fn real_post_bf16_receipts_guard_pos0_and_exact_s_idxs_cert() {
     // 3. [witness]: Native-slot ablation certification MUST check the exact final `s_idxs`
     // (`explicit_native_slot_index: Some(0)` pointing at a strongly active native slot MUST fail closed
     // even when dormant slots `[6, 7]` exist in the same layer!).
-    let (ckpt_dir, block_jsons, _, _, _) =
-        mini_qwen_ckpt(tmp.path(), "exact_s_idxs", d, m, &[6, 7], &[6, 7], 0.25);
-    let native_plan = LoweredCircuitPlan {
-        fitting: None,
-        bank_routing: None,
-        schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
-        placement: CircuitPlacementKind::StaticHfSafetensors {
-            static_mode: StaticPlacementMode::NativeSlotReplace,
-        },
-        topology: Some(PlanTopologyWitness {
-            compatibility: compute_snapshot_compatibility_key(
-                &ckpt_dir,
-                Some("Qwen/Qwen3-4B-Base"),
-                ComputeDtype::Bfloat16,
-                None,
-            )
-            .expect("ckpt compat"),
-            tie_word_embeddings: true,
-            ..qwen3_topo(2)
-        }),
-        domain_spec: CircuitDomainSpec::CategoryDiscourse {
-            stratum_filter: None,
-            require_exact_bf16_zero: true,
-        },
-        circuit: Some(Locus::new().drives(Organ::ResidualRotation {
+    let (ckpt_dir, blocks) =
+        mini_qwen_ckpt(tmp.path(), "exact_s_idxs", d, m, [&[6, 7], &[6, 7]]);
+    let native_plan = exact_discourse_plan(
+        qwen3::installed_topology(&ckpt_dir),
+        StaticPlacementMode::NativeSlotReplace,
+        Locus::new().drives(Organ::ResidualRotation {
             layer: LayerIndex::new(1),
             target_dir: unit_vec(d, 4),
             angle: ChordalAngleRad::new(0.25),
-        })),
-        capture_stages: Vec::new(),
-        sidecar_bindings: Vec::new(),
-    };
+        }),
+    );
 
     let mut active_slot0_spec = v2_spec_json(&native_plan, d, Some(m), Some(0), &fx);
-    active_slot0_spec["native_mlp_blocks"] = json!([block_jsons[1]]);
+    active_slot0_spec["native_mlp_blocks"] = json!([blocks[1]]);
     active_slot0_spec["slot_obligations"] = json!([{
         "obligation_id": "force_hot_slot_0",
         "layer_idx": 1,
@@ -1749,8 +1328,8 @@ fn missing_base_inter_and_export_placement_guards() {
     );
 
     // 3. `export_safetensors` placement guards & `"projected_dense_edits"` manifest deserialization.
-    let (ckpt_dir, _, _, _, _) =
-        mini_qwen_ckpt(tmp.path(), "export_guards", d, m, &[6, 7], &[6, 7], 0.25);
+    let (ckpt_dir, _) =
+        mini_qwen_ckpt(tmp.path(), "export_guards", d, m, [&[6, 7], &[6, 7]]);
     let (_, orig_l1_oproj_bits, orig_l1_oproj_f64) =
         read_shard_bf16_bits_and_f64(&ckpt_dir, "model.layers.1.self_attn.o_proj.weight");
 
@@ -2004,8 +1583,8 @@ fn b11_reverse_layer_slot_ablation_order_and_base_triplet_witness() {
     let m = 8usize;
     let fx = build_base_fixture(d);
 
-    let (ckpt_dir, block_jsons, base_gate, base_up, base_down_cols) =
-        mini_qwen_ckpt(tmp.path(), "b11_host", d, m, &[6, 7], &[5, 7], 0.25);
+    let (ckpt_dir, blocks) =
+        mini_qwen_ckpt(tmp.path(), "b11_host", d, m, [&[6, 7], &[5, 7]]);
 
     // Declare obligations in REVERSE layer order: obligation 0 on Layer 1, obligation 1 on Layer 0.
     let c_rev = Locus::new()
@@ -2042,39 +1621,18 @@ fn b11_reverse_layer_slot_ablation_order_and_base_triplet_witness() {
     // 1. NativeSlotReplace: verify reverse-layer `slot_ablation_0` -> `first_on_l1` (Layer 1)
     // and `slot_ablation_1` -> `second_on_l0` (Layer 0), plus `expected_base_triplet_sha256` on
     // active, sham_c1, label_permuted, and slot_ablation manifests.
-    let native_plan = LoweredCircuitPlan {
-        fitting: None,
-        bank_routing: None,
-        schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
-        placement: CircuitPlacementKind::StaticHfSafetensors {
-            static_mode: StaticPlacementMode::NativeSlotReplace,
-        },
-        topology: Some(PlanTopologyWitness {
-            compatibility: compute_snapshot_compatibility_key(
-                &ckpt_dir,
-                Some("Qwen/Qwen3-4B-Base"),
-                ComputeDtype::Bfloat16,
-                None,
-            )
-            .expect("ckpt compat"),
-            tie_word_embeddings: true,
-            ..qwen3_topo(2)
-        }),
-        domain_spec: CircuitDomainSpec::CategoryDiscourse {
-            stratum_filter: None,
-            require_exact_bf16_zero: true,
-        },
-        circuit: Some(c_rev.clone()),
-        capture_stages: Vec::new(),
-        sidecar_bindings: Vec::new(),
-    };
+    let native_plan = exact_discourse_plan(
+        qwen3::installed_topology(&ckpt_dir),
+        StaticPlacementMode::NativeSlotReplace,
+        c_rev.clone(),
+    );
 
     let nat_abl_dir = tmp.path().join("b11_nat_abl");
     let nat_sham_out = tmp.path().join("b11_nat_sham.json");
     let nat_lp_out = tmp.path().join("b11_nat_lp.json");
     let nat_act_out = tmp.path().join("b11_nat_act.json");
     let mut nat_spec = two_layer_spec(&native_plan, d, m, 0, &fx, rev_obs.clone());
-    nat_spec["native_mlp_blocks"] = json!(block_jsons);
+    nat_spec["native_mlp_blocks"] = json!(blocks);
     nat_spec["twin_family_groups_by_layer"] = json!({"0": fx.twin_groups[2..], "1": fx.twin_groups[..2]});
     nat_spec["emit_slot_ablations_dir"] = json!(nat_abl_dir);
     nat_spec["emit_sham_c1_out"] = json!(nat_sham_out);
@@ -2144,9 +1702,9 @@ fn b11_reverse_layer_slot_ablation_order_and_base_triplet_witness() {
     let ab0_reps = parse_native_replacements(&ab0_val);
     let l1_rep = ab0_reps.iter().find(|r| r.layer_index == 1).unwrap();
     assert_eq!(l1_rep.slot_indices, vec![phys_l1]);
-    let g_base_l1: Vec<f32> = base_gate[1][phys_l1].iter().map(|&v| v as f32).collect();
-    let u_base_l1: Vec<f32> = base_up[1][phys_l1].iter().map(|&v| v as f32).collect();
-    let d_base_l1: Vec<f32> = base_down_cols[1][phys_l1]
+    let g_base_l1: Vec<f32> = blocks[1].w_gate[phys_l1].iter().map(|&v| v as f32).collect();
+    let u_base_l1: Vec<f32> = blocks[1].w_up[phys_l1].iter().map(|&v| v as f32).collect();
+    let d_base_l1: Vec<f32> = blocks[1].w_down_cols[phys_l1]
         .iter()
         .map(|&v| v as f32)
         .collect();
@@ -2172,10 +1730,10 @@ fn b11_reverse_layer_slot_ablation_order_and_base_triplet_witness() {
     // ...and FAILS CLOSED on the exact B11 witness: supply zero as the native base down column
     // for `phys_l1` while keeping `ckpt_dir`'s exact `CheckpointCompatibilityKey`, then export
     // onto `ckpt_dir` where the physical checkpoint column is nonzero!
-    let mut witness_blocks = block_jsons.clone();
-    witness_blocks[1]["w_down_cols"][phys_l1] = json!(vec![0.0_f64; d]);
-    for row in witness_blocks[1]["w_down_raw"].as_array_mut().unwrap() {
-        row[phys_l1] = json!(0.0_f64);
+    let mut witness_blocks = blocks.clone();
+    witness_blocks[1].w_down_cols[phys_l1].fill(0.0);
+    for row in &mut witness_blocks[1].w_down_raw {
+        row[phys_l1] = 0.0;
     }
     let mut witness_spec = nat_spec.clone();
     witness_spec["native_mlp_blocks"] = json!(witness_blocks);
@@ -2221,22 +1779,11 @@ fn b11_reverse_layer_slot_ablation_order_and_base_triplet_witness() {
     assert!(!bad_exp.exists());
 
     // 2. WidenedMlp: reverse-layer `slot_ablation_0` -> `first_on_l1` (Layer 1 zeroed, Layer 0 active).
-    let wid_plan = LoweredCircuitPlan {
-        fitting: None,
-        bank_routing: None,
-        schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
-        placement: CircuitPlacementKind::StaticHfSafetensors {
-            static_mode: StaticPlacementMode::WidenedMlp { widened_slots: 1 },
-        },
-        topology: Some(qwen3_topo(2)),
-        domain_spec: CircuitDomainSpec::CategoryDiscourse {
-            stratum_filter: None,
-            require_exact_bf16_zero: true,
-        },
-        circuit: Some(c_rev),
-        capture_stages: Vec::new(),
-        sidecar_bindings: Vec::new(),
-    };
+    let wid_plan = exact_discourse_plan(
+        qwen3::topology(2, CFG_SHA, TOK_SHA),
+        StaticPlacementMode::WidenedMlp { widened_slots: 1 },
+        c_rev,
+    );
     let wid_abl_dir = tmp.path().join("b11_wid_abl");
     let wid_act_out = tmp.path().join("b11_wid_act.json");
     let mut wid_spec = two_layer_spec(&wid_plan, d, m, 1, &fx, rev_obs);

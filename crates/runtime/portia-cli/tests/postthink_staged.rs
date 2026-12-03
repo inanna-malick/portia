@@ -1,4 +1,4 @@
-//! Two-layer CPU installation gate on generated Qwen weights and real procedural SQL histories.
+//! CPU installation gates on generated Qwen weights and real procedural SQL histories.
 use anyhow::{ensure, Context, Result};
 use portia_compiler::{
     cartridge_compile::gpu_fit::{
@@ -62,7 +62,8 @@ fn command(mut cmd: Command) -> Result<Vec<u8>> {
     let result = run_cpu(&mut cmd)?;
     ensure!(
         result.status.success(),
-        "{cmd:?}\n{}",
+        "{cmd:?}\n{}\n{}",
+        String::from_utf8_lossy(&result.stdout),
         String::from_utf8_lossy(&result.stderr)
     );
     Ok(result.stdout)
@@ -517,7 +518,11 @@ fn write_calibration_roots(repo: &Path, bank_writer: &str, bank: &Path, lexicon:
     if let Some(path) = lexicon {
         generate.env("PORTIA_POSTTHINK_TABLE_LEXICON", path);
     }
-    command(generate)?;
+    let report = command(generate)?;
+    ensure!(
+        String::from_utf8_lossy(&report).contains("test result: ok. 1 passed;") && bank.is_file(),
+        "lab fixture writer {bank_writer} did not produce the calibration bank"
+    );
     Ok(())
 }
 
@@ -549,18 +554,14 @@ fn live_nursery(repo: &Path, lab: &Path, checkpoint: &Path, cartridge: &Path, ta
             "--target-layer",
         ])
         .arg(target_layer.to_string())
-        .args([
-            "--jobs",
-            "1",
-            "--worker-cmd",
-        ])
+        .arg("--worker-cmd")
         .arg(worker);
     cmd
 }
 
 fn stock_nursery(repo: &Path, lab: &Path, checkpoint: &Path, bank: &Path, target_layer: usize) -> Command {
     let mut cmd = live_nursery(repo, lab, checkpoint, Path::new("none"), target_layer);
-    cmd.arg("--load-bank-json").arg(bank).args(["--episodes", "2"]);
+    cmd.arg("--load-bank-json").arg(bank);
     cmd
 }
 

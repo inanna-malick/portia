@@ -13,6 +13,10 @@ pub struct SqlStanceRecipe {
     pub sensor_band: StageBand,
     pub brake_layer: LayerIndex,
     pub motor: MarginAssistPlan,
+    /// Physical pre-MLP rail layer for each proportional motor occurrence. Older
+    /// recipes omitted this declaration and are reconstructed with their original IR.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::recipes) motor_rails: Option<BTreeMap<String, LayerIndex>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking_close: Option<TokenId>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -138,6 +142,7 @@ impl SqlStanceRecipe {
         let recipe = Self {
             sensor_band: band(1, last_reader)?.at_sensor(locus_id(ROUTER)),
             motor,
+            motor_rails: Some(BTreeMap::new()),
             brake_layer: LayerIndex::new(0),
             thinking_close: style
                 .is_post_think()
@@ -224,6 +229,15 @@ impl SqlStanceRecipe {
         self.reader(ROUTER, "rule_evidence_reader")
     }
 
+    pub(super) fn decision_span(&self) -> HostSpan {
+        let mut span = HostSpan::orient_trunk();
+        if self.motor_rails.is_some() {
+            span.fit_history_banks.insert(CartridgeBank::OrientTrunk);
+            if self.thinking_close.is_some() { span.fit_history_banks.insert(CartridgeBank::ThinkingStance); }
+        }
+        span
+    }
+
     pub(super) fn thinking(&self) -> Result<Option<Circuit>, V2CompilerError> {
         let Some(_close) = self.thinking_close else {
             return Ok(None);
@@ -242,19 +256,19 @@ impl SqlStanceRecipe {
             .with_name(name),
         );
         let reader = self.reader(THINKING + 2, "recognize_completed_thought");
-        use portia_compiler::cartridge_compile::input_specs::margin_assist::{
-            adiabatic_rotation_chain, margin_assist_chain,
+        use portia_compiler::cartridge_compile::input_specs::margin_assist::{microturn_chain, MicroturnActuation};
+        let stock = BTreeMap::new();
+        let actuation = match &self.motor_rails {
+            Some(receivers) => MicroturnActuation::Registered(receivers),
+            None if self.clipboard.is_none() => MicroturnActuation::Registered(&stock),
+            None => MicroturnActuation::Proportional,
         };
-        let chain = if self.clipboard.is_some() {
-            margin_assist_chain
-        } else {
-            adiabatic_rotation_chain
-        };
-        let handoff = chain(
+        let handoff = microturn_chain(
             self.motor,
             portia_arch::ir_id::ConsecutiveGroupId::sql_recipe(NonZeroU64::new(THINKING).unwrap()),
             locus(THINKING + 3),
             "emit_think_close",
+            actuation,
         )?;
         let exit = Circuit::stance("thinking_exit")
             .release(brake(THINKING, "release_runaway_thought"))
@@ -286,7 +300,7 @@ impl SqlStanceRecipe {
         for (id, name) in [(READ_ONLY, "read_only"), (FK_RESTRICT, "fk_restrict")] {
             for (offset, command) in ["latch", "discharge", "read"].into_iter().enumerate() {
                 let span = if offset == 2 {
-                    HostSpan::orient_trunk()
+                    self.decision_span()
                 } else {
                     HostSpan::prefill_segment(PrefillSegmentKind::ToolObs)
                 };

@@ -62,15 +62,10 @@ pub(super) fn layout(
             opts.placement_measurements.as_ref(),
         )?);
     }
-    let spec = portia_sql::recipes::read_sql_fit_capture(input, installed, mode)?;
+    let (spec, plan) = portia_sql::recipes::read_sql_fit_capture(input, installed, mode)?;
     if spec.fit_evidence.physical_histories.is_empty() {
         return Ok(None);
     }
-    let raw = spec
-        .lowered_circuit_plan
-        .as_ref()
-        .context("missing SQL lowered circuit")?;
-    let plan: portia_sql::recipes::LoweredSqlCircuitPlan = serde_json::from_str(raw.get())?;
     Ok(OnlineLayout::for_plan(
         plan.lowered(),
         &spec.fit_evidence,
@@ -515,13 +510,30 @@ fn reproduce(
     args: &FitArgs, out: &Path, layout: OnlineLayout, index: &Path,
     frozen: FrozenStageFit,
 ) -> Result<()> {
-    let FrozenStageFit { archive, knobs: original_knobs, placement: measurements, numerical: frozen_numerical } = frozen;
+    let legacy = frozen.uses_original_sql_recipe();
+    let original_schedule = category.is_none() && frozen.uses_original_sql_schedule();
+    let FrozenStageFit { archive, knobs: original_knobs, placement: measurements, numerical: frozen_numerical, .. } = frozen;
     let measured_online = measurements.is_some();
     let installed = args.installed_checkpoint.as_deref().context("missing installed stage checkpoint")?;
-    let layout = if let Some(pending) = layout.pending_placement(mode, &archive.selection)? {
+    let original_sql = if legacy && category.is_none() { portia_sql::recipes::recorded_stance_for_replay(input)? } else { None };
+    let layout = match &original_sql {
+        Some(plan) => layout.recorded_for_replay(plan.lowered())?,
+        None => layout,
+    };
+    let layout = if original_schedule { layout.original_sql_schedule()? } else { layout };
+    let full = if legacy && measurements.is_none() && frozen_numerical.is_none() {
+        // Early v1 packages had no scoped placement or final numerical transaction. A
+        // signed sparse source may fail full-profile verification and must take its own path.
+        match layout.original_full_placement().ok().flatten() {
+            Some(full) if full.clone().with_fit_knobs(&original_knobs)?.allocation.physical_sha256()? == archive.allocation_sha256 => Some(full),
+            _ => None,
+        }
+    } else { None };
+    let layout = if let Some(full) = full {
+        full
+    } else if let Some(pending) = layout.pending_placement(mode, &archive.selection)? {
         if let Some(measured) = &measurements {
-            let registration = placement_probe::Registration::new(&layout, pending.candidates())?;
-            ensure!(measured.source == registration.source, "archived placement used different registered worlds or cursors");
+            placement_probe::Registration::verify_frozen(&layout, pending.candidates(), &measured.source)?;
         }
         let measured = match measurements {
             Some(measured) => Some(measured),
@@ -532,7 +544,9 @@ fn reproduce(
         ensure!(layout.placement_profile.as_ref().map(|p| &p.measurements) == measurements.as_ref()
             || measurements.is_none(), "archived placement differs from the source capture");
         layout
-    }.with_fit_knobs(&original_knobs)?;
+    };
+    let layout = if original_schedule { layout.freeze_recorded_circuit()? } else { layout };
+    let layout = layout.with_fit_knobs(&original_knobs)?;
     ensure!(archive.plan_sha256 == layout.plan_sha256 && archive.allocation_sha256 == layout.allocation.physical_sha256()?
         && archive.checkpoint_config_sha256 == layout.checkpoint.compatibility.checkpoint_config_sha256(),
         "frozen stage evidence does not belong to the supplied capture plan, allocation and checkpoint");

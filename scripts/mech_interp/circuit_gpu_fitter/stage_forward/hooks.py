@@ -1,10 +1,12 @@
 """Observe the declared receiver at the last consumed token of a history."""
 from contextlib import ExitStack
 from collections import defaultdict
+from functools import partial
 
 import torch
 
 from qwen_worker.siblings.common import _register_site_hook
+from worker_common.banks import _clone_past_key_values
 from ...model_hooks import _get_layers
 from .intervention import replay_history
 from ...sql_organs.operational_replay import replay_token_spans
@@ -14,6 +16,54 @@ HOOKS = {
     "pre_mlp_normalized", "residual_after_attention", "recurrent_input_after_layer_norm",
     "resid_pre", "resid_post",
 }
+
+
+def forkable_text_model(model):
+    from transformers import Qwen3ForCausalLM, Qwen3_5ForCausalLM
+
+    global_hooks = torch.nn.modules.module
+    return (type(model) in (Qwen3ForCausalLM, Qwen3_5ForCausalLM) and not model.training
+            and not global_hooks._global_forward_hooks and not global_hooks._global_forward_pre_hooks
+            and not any(m._forward_hooks or m._forward_pre_hooks or "forward" in vars(m) for m in model.modules()))
+
+
+def observed_prefix(model, activate, spans):
+    recorded = []
+
+    def observed(label, bank, tokens, _output):
+        recorded.append({"requested_bank": label["requested_bank"], "bank": bank, "token_ids": tokens[0].tolist()})
+
+    receipt = replay_token_spans(model, ((s, s["requested_bank"], s["token_ids"]) for s in spans),
+                                activate, observed, logits_at=())
+    return recorded, receipt.cache
+
+
+def _history_forks(model, activate, histories, initial_cache):
+    """Keep one verified same-world prefix resident for its sibling cursors at a single mount."""
+    if len(histories) < 2 or not forkable_text_model(model):
+        for i, history in enumerate(histories):
+            yield i, history, [], initial_cache
+        return
+    groups = defaultdict(list)
+    for i, history in enumerate(histories):
+        key = i
+        spans = history["spans"]
+        if (history.get("intervention") is None and len(spans) > 1 and {"world_id", "fold", "pack"} <= history.keys()
+                and all(a["requested_bank"] != b["requested_bank"] for a, b in zip(spans, spans[1:]))):
+            spans = tuple((s["requested_bank"], s["bank"], tuple(s["token_ids"])) for s in spans[:-1])
+            key = (history["world_id"], history["fold"], history["pack"], spans)
+        groups[key].append(i)
+    for indices in groups.values():
+        if len(indices) == 1:
+            i, = indices
+            yield i, histories[i], [], None
+            continue
+        prefix, cache = observed_prefix(model, activate, histories[indices[0]]["spans"][:-1])
+        for i in indices:
+            history = histories[i]
+            tail = {**history, "spans": history["spans"][-1:]}
+            yield i, tail, prefix, cache if i == indices[-1] else _clone_past_key_values(cache)
+        del cache
 
 
 def _hook(layers, layer, kind, callback):
@@ -40,7 +90,7 @@ def _hook(layers, layer, kind, callback):
 
 @torch.inference_mode()
 def capture_receivers(model, activate, inputs, histories, *, bases=None, family=None, logit_contrasts=(),
-                      residual_turn=None):
+                      residual_turn=None, initial_cache=None):
     """Replay each unique registered history once and collect its requested raw hook rows."""
     wanted = defaultdict(set)
     for field in inputs:
@@ -53,9 +103,12 @@ def capture_receivers(model, activate, inputs, histories, *, bases=None, family=
     if set(wanted) | set(contrasts) != set(range(len(histories))):
         raise ValueError("every registered history must be referenced by a stage output")
     layers = _get_layers(model)
+    if initial_cache is not None and len(histories) != 1:
+        raise ValueError("a forked KV prefix belongs to one physical history")
     rows = {}
-    observed_histories = []
-    for index, history in enumerate(histories):
+    observed_histories = [None] * len(histories)
+    for index, history, prefix, cache in _history_forks(model, activate, histories, initial_cache):
+        replay = replay_token_spans if cache is None else partial(replay_token_spans, initial_cache=cache)
         recorded = []
         consumed = 0
         total_tokens = sum(len(span["token_ids"]) for span in history["spans"])
@@ -115,10 +168,11 @@ def capture_receivers(model, activate, inputs, histories, *, bases=None, family=
                 cleanup.enter_context(_register_site_hook(layers[layer], "resid_post", turn_at_cursor))
             with replay_history(layers, history, bases or {}, family) as spans:
                 logits_at = (total_tokens,) if contrasts[index] else ()
-                replay_token_spans(model, spans, activate, observed, logits_at=logits_at)
+                replay(model, spans, activate, observed, logits_at=logits_at)
             if residual_turn is not None and applied != 1:
                 raise ValueError("placement turn must execute once at the registered cursor")
-        observed_histories.append({**history, "spans": recorded})
+        observed_histories[index] = {**history, "spans": prefix + recorded}
+        del cache, replay
     matrices = {
         field["tensor"]: torch.stack([rows[i, (field["layer"], field["hook"])] for i in field["history_indices"]])
         for field in inputs
