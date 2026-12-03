@@ -120,7 +120,7 @@ pub fn bind_stage_calibration(
         );
         let archive = super::super::spec::bind_capture_bindings(input, options, bindings)?
             .context("missing signed auxiliary row archive")?;
-        Ok(Cow::Owned(archive.matrices.into_owned()))
+        Ok(archive.matrices)
     })
 }
 
