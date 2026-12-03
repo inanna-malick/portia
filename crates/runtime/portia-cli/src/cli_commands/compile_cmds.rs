@@ -364,7 +364,7 @@ pub fn export_safetensors_subcommand(
         },
         ..Default::default()
     };
-    let receipt = export_safetensors::export_cartridge_to_safetensors_dir_with_options(
+    let receipt = export_safetensors::export_cartridge_to_safetensors_dir_with_receipt(
         checkpoint_dir,
         &cart_path,
         out_dir,
@@ -372,7 +372,7 @@ pub fn export_safetensors_subcommand(
         copy_unmodified_shards,
         &options,
     )?;
-    println!("{}", serde_json::to_string_pretty(&receipt)?);
+    println!("{}", serde_json::to_string_pretty(&receipt.patch_receipt)?);
     Ok(())
 }
 

@@ -40,11 +40,11 @@ def _decode_siblings(engine: Any, plan: _SiblingPlan) -> _LaneObservations:
             with _pkg.torch.no_grad():
                 pre_out = engine.model(
                     input_ids=_pkg.torch.tensor([shared_prefix_ids], dtype=_pkg.torch.long, device=plan.dev),
-                    past_key_values=None,
+                    cache=None,
                     use_cache=True,
                     logits_to_keep=1,
                 )
-            shared_prefix_pkv = pre_out.past_key_values
+            shared_prefix_pkv = pre_out.cache
             shared_prefix_rope = engine._read_model_rope_deltas()
 
         engine._mount_bank(plan.decode_bank)
@@ -187,11 +187,11 @@ def _decode_siblings(engine: Any, plan: _SiblingPlan) -> _LaneObservations:
                 with _pkg.torch.no_grad():
                     out0 = engine.model(
                         input_ids=_pkg.torch.tensor([[last_prompt_tid]], dtype=_pkg.torch.long, device=plan.dev),
-                        past_key_values=pkv_k,
+                        cache=pkv_k,
                         use_cache=True,
                         logits_to_keep=1,
                     )
-                    pkv_k = out0.past_key_values
+                    pkv_k = out0.cache
                     logits_k = out0.logits[0, -1].detach().float().clone()
                     lane_prompt_end_state[idx] = last_captured_vec[-1]
                     if plan.capture_layers:
@@ -218,11 +218,11 @@ def _decode_siblings(engine: Any, plan: _SiblingPlan) -> _LaneObservations:
                             cap_sink_a.clear()
                             out_s = engine.model(
                                 input_ids=_pkg.torch.tensor([[nxt_tid]], dtype=_pkg.torch.long, device=plan.dev),
-                                past_key_values=pkv_k,
+                                cache=pkv_k,
                                 use_cache=True,
                                 logits_to_keep=1,
                             )
-                            pkv_k = out_s.past_key_values
+                            pkv_k = out_s.cache
                             logits_k = out_s.logits[0, -1].detach().float().clone()
                             lane_consumed_states[idx].append(last_captured_vec[-1])
                             if plan.capture_layers:
@@ -362,11 +362,11 @@ def _decode_siblings(engine: Any, plan: _SiblingPlan) -> _LaneObservations:
                             cap_sink_b.clear()
                             out_b = engine.model(
                                 input_ids=inp_b,
-                                past_key_values=batched_pkv,
+                                cache=batched_pkv,
                                 use_cache=True,
                                 logits_to_keep=1,
                             )
-                            batched_pkv = out_b.past_key_values
+                            batched_pkv = out_b.cache
                             rows_cap = cap_batch_box[-1]
                             for new_i, idx in enumerate(active_lanes):
                                 lane_cur_logits[idx] = out_b.logits[new_i, -1].detach().float().clone()
@@ -423,11 +423,11 @@ def _decode_siblings(engine: Any, plan: _SiblingPlan) -> _LaneObservations:
                                     cap_sink_s.clear()
                                     out_s = engine.model(
                                         input_ids=_pkg.torch.tensor([[nxt_tid]], dtype=_pkg.torch.long, device=plan.dev),
-                                        past_key_values=pkv_k,
+                                        cache=pkv_k,
                                         use_cache=True,
                                         logits_to_keep=1,
                                     )
-                                    pkv_k = out_s.past_key_values
+                                    pkv_k = out_s.cache
                                     logits_k = out_s.logits[0, -1].detach().float().clone()
                                     lane_consumed_states[idx].append(cap_single_box[-1])
                                     if plan.capture_layers:

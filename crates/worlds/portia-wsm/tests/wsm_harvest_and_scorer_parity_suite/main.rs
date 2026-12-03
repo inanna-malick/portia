@@ -24,6 +24,21 @@
 //!      and ignores/strips candidate-injected `"role": "pos"` / `"dfm": -5.0` inside imported `_gen.json`
 //!      when `data/test.jsonl` specifies `hard` / `drift`.
 
+#[path = "../fixtures/bbh.rs"]
+mod bbh_fixture;
+use bbh_fixture::{BBH27_OFFICIAL_NON_TOOL_15, BBH27_OFFICIAL_TOOL_12};
+
+#[path = "../fixtures/bf16.rs"]
+mod bf16_fixture;
+use bf16_fixture::encode_bf16_slice;
+
+#[path = "../fixtures/harvest.rs"]
+mod harvest_fixture;
+use harvest_fixture::NON_UNIT_NORM_WEIGHTS;
+
+#[path = "../fixtures/qwen3_tokenizer.rs"]
+mod qwen3_tokenizer;
+
 use portia_compiler::cartridge_compile::category_v2::CategoryV2CompileInputSpec;
 use portia_compiler::cartridge_compile::{category_v2::realize_native_category, TargetReadoutPolicy};
 use portia_compiler::model_identity::compute_snapshot_compatibility_key;
@@ -32,37 +47,28 @@ use portia_compiler::wire::{
 };
 use portia_core::bpe::{QWEN3_EOS_ENDOFTEXT, QWEN3_IM_END};
 use portia_core::{ComputeDtype, LayerIndex};
-use portia_arch::bpe_encoder::{HfPlainBpeEncoder};
 use portia_wsm::wsm_cmd::bf16_gate::{
-    default_live_bf16_background_prefixes, run_live_worker_bf16_silence_gate_with_options,
+    default_live_bf16_background_prefixes, run_live_worker_bf16_silence_gate,
+    Bf16BackgroundPrefixes, Bf16GateOptions,
     Bf16SilenceGateThresholds,
 };
 use portia_wsm::wsm_cmd::custody_preflight::{WsmEvalRowKind, WsmSuiteKind};
 use portia_wsm::wsm_cmd::custody_runner::{
     execute_custody_eval, CustodyEvalConfig, HashedCustodyItemVerdict,
 };
-use portia_worlds_extra::category::{
-    generate_discourse_twin_pair, generate_reduction_twin_pair, CategoryDomainKind,
-    CategoryPartition, DiscourseTwinRecipe, LatentRootId, PrimaryCategoryRenderer,
-    ReductionTwinRecipe, TwinTargetSide,
-};
+use portia_worlds_extra::category::CategoryPartition;
 use portia_runtime::StdioQwenWorkerClient;
 use safetensors::tensor::{Dtype, TensorView};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
-use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
 
-const HARVEST_D: usize = 16;
-const HARVEST_M: usize = 64;
-const HARVEST_VOCAB: usize = 256;
-const HARVEST_LAYERS: usize = 2;
-const HARVEST_Q_HEADS: usize = 2;
-const HARVEST_KV_HEADS: usize = 1;
-const HARVEST_HEAD_DIM: usize = 8;
+const CHECKPOINT: harvest_fixture::Checkpoint = harvest_fixture::Checkpoint {
+    model: "fixture/tiny-qwen3-base",
+    tokenizer_config: r#"{"chat_template":"{% for message in messages %}<|im_start|>{{ message.role }}\n{{ message.content }}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}","tokenizer_class":"Qwen2Tokenizer"}"#,
+};
 
 const PHYS_VOCAB: usize = 151_936;
 const PHYS_D: usize = 64;
@@ -72,43 +78,6 @@ const PHYS_Q_HEADS: usize = 2;
 const PHYS_KV_HEADS: usize = 1;
 const PHYS_HEAD_DIM: usize = 64;
 
-const NON_UNIT_NORM_WEIGHTS: [f64; HARVEST_D] = [
-    1.25, 1.5, 1.75, 2.0, 0.75, 2.25, 1.125, 1.875, 1.375, 1.625, 2.5, 0.875, 1.4375, 1.9375,
-    2.125, 1.3125,
-];
-
-const BBH27_OFFICIAL_TOOL_12: [&str; 12] = [
-    "boolean_expressions",
-    "logical_deduction_five_objects",
-    "logical_deduction_seven_objects",
-    "logical_deduction_three_objects",
-    "multistep_arithmetic_two",
-    "navigate",
-    "object_counting",
-    "temporal_sequences",
-    "track_shuffled_objects_five_objects",
-    "track_shuffled_objects_seven_objects",
-    "track_shuffled_objects_three_objects",
-    "web_of_lies",
-];
-
-const BBH27_OFFICIAL_NON_TOOL_15: [&str; 15] = [
-    "causal_judgement",
-    "date_understanding",
-    "disambiguation_qa",
-    "dyck_languages",
-    "formal_fallacies",
-    "geometric_shapes",
-    "hyperbaton",
-    "movie_recommendation",
-    "penguins_in_a_table",
-    "reasoning_about_colored_objects",
-    "ruin_names",
-    "salient_translation_error_detection",
-    "snarks",
-    "sports_understanding",
-    "word_sorting",
-];
 
 fn portia_lab_bin() -> &'static str {
     env!("CARGO_BIN_EXE_portia-wsm")
@@ -120,310 +89,6 @@ fn sha256_hex_bytes(bytes: &[u8]) -> String {
 
 fn sha256_hex_str(s: &str) -> String {
     sha256_hex_bytes(s.as_bytes())
-}
-
-fn f32_to_bf16_le_bytes(v: f32) -> [u8; 2] {
-    let bits = v.to_bits();
-    let round_bias = 0x7FFF_u32 + ((bits >> 16) & 1);
-    let bf16_bits = if v.is_nan() {
-        0x7FC0_u16
-    } else {
-        ((bits.wrapping_add(round_bias)) >> 16) as u16
-    };
-    bf16_bits.to_le_bytes()
-}
-
-fn encode_bf16_f64_slice(values: &[f64]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(values.len() * 2);
-    for &v in values {
-        out.extend_from_slice(&f32_to_bf16_le_bytes(v as f32));
-    }
-    out
-}
-
-fn encode_bf16_f32_slice(values: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(values.len() * 2);
-    for &v in values {
-        out.extend_from_slice(&f32_to_bf16_le_bytes(v));
-    }
-    out
-}
-
-/// Write a tiny synthetic `Qwen3` snapshot directory with configurable `config.json` and `model.norm.weight`
-/// presence so missing-config and missing-norm fail-closed paths can be isolated independently.
-fn write_harvest_qwen3_metadata(dir: &Path, include_config: bool) {
-    fs::create_dir_all(dir).expect("create harvest synthetic checkpoint dir");
-
-    if include_config {
-        let cfg = serde_json::json!({
-            "_name_or_path": "fixture/tiny-qwen3-base",
-            "architectures": ["Qwen3ForCausalLM"],
-            "attention_bias": false,
-            "attention_dropout": 0.0,
-            "bos_token_id": 2,
-            "eos_token_id": 2,
-            "head_dim": HARVEST_HEAD_DIM,
-            "hidden_act": "silu",
-            "hidden_size": HARVEST_D,
-            "initializer_range": 0.02,
-            "intermediate_size": HARVEST_M,
-            "max_position_embeddings": 2048,
-            "model_type": "qwen3",
-            "num_hidden_layers": HARVEST_LAYERS,
-            "num_attention_heads": HARVEST_Q_HEADS,
-            "num_key_value_heads": HARVEST_KV_HEADS,
-            "rms_norm_eps": 1e-6,
-            "rope_theta": 1_000_000.0,
-            "tie_word_embeddings": true,
-            "dtype": "bfloat16",
-            "torch_dtype": "bfloat16",
-            "vocab_size": HARVEST_VOCAB,
-        });
-        fs::write(
-            dir.join("config.json"),
-            serde_json::to_vec_pretty(&cfg).expect("serialize config.json"),
-        )
-        .expect("write config.json");
-    }
-
-    let mut vocab_map = serde_json::Map::new();
-    let mut direct = [false; 256];
-    direct[33..=126].fill(true);
-    direct[161..=172].fill(true);
-    direct[174..=255].fill(true);
-    let mut extra = 0_u32;
-    for (b, &is_direct) in direct.iter().enumerate() {
-        let ch = if is_direct {
-            char::from_u32(b as u32).expect("valid char")
-        } else {
-            let c = char::from_u32(256 + extra).expect("valid BMP char");
-            extra += 1;
-            c
-        };
-        vocab_map.insert(ch.to_string(), serde_json::json!(b));
-    }
-    let tok_json = serde_json::json!({
-        "version": "1.0",
-        "truncation": null,
-        "padding": null,
-        "added_tokens": [],
-        "normalizer": null,
-        "pre_tokenizer": {
-            "type": "ByteLevel",
-            "add_prefix_space": false,
-            "trim_offsets": true,
-            "use_regex": true
-        },
-        "post_processor": null,
-        "decoder": {
-            "type": "ByteLevel",
-            "add_prefix_space": true,
-            "trim_offsets": true,
-            "use_regex": true
-        },
-        "model": {
-            "type": "BPE",
-            "dropout": null,
-            "unk_token": null,
-            "continuing_subword_prefix": "",
-            "end_of_word_suffix": "",
-            "fuse_unk": false,
-            "byte_fallback": false,
-            "ignore_merges": true,
-            "vocab": vocab_map,
-            "merges": []
-        }
-    });
-    fs::write(
-        dir.join("tokenizer.json"),
-        serde_json::to_vec(&tok_json).expect("serialize tokenizer.json"),
-    )
-    .expect("write tokenizer.json");
-    fs::write(
-        dir.join("tokenizer_config.json"),
-        serde_json::to_vec(&serde_json::json!({
-            "tokenizer_class": "Qwen2Tokenizer",
-            "chat_template": "{% for message in messages %}<|im_start|>{{ message.role }}\n{{ message.content }}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}",
-        })).expect("serialize checkpoint chat template"),
-    )
-    .expect("write tokenizer_config.json");
-}
-
-fn write_harvest_qwen3_ckpt(dir: &Path, include_config: bool, include_norm: bool) {
-    write_harvest_qwen3_metadata(dir, include_config);
-    let embed: Vec<f64> = (0..HARVEST_VOCAB * HARVEST_D)
-        .map(|i| (((i * 11 + 3) % 23) as f64 - 11.0) * 0.0625)
-        .collect();
-    let mut raw_tensors: Vec<(String, Vec<usize>, Vec<u8>)> = vec![(
-        "model.embed_tokens.weight".to_string(),
-        vec![HARVEST_VOCAB, HARVEST_D],
-        encode_bf16_f64_slice(&embed),
-    )];
-    if include_norm {
-        raw_tensors.push((
-            "model.norm.weight".to_string(),
-            vec![HARVEST_D],
-            encode_bf16_f64_slice(&NON_UNIT_NORM_WEIGHTS),
-        ));
-    }
-
-    let q_rows = HARVEST_Q_HEADS * HARVEST_HEAD_DIM;
-    let kv_rows = HARVEST_KV_HEADS * HARVEST_HEAD_DIM;
-    for l in 0..HARVEST_LAYERS {
-        let pfx = format!("model.layers.{l}");
-        raw_tensors.push((
-            format!("{pfx}.input_layernorm.weight"),
-            vec![HARVEST_D],
-            encode_bf16_f64_slice(&[1.0; HARVEST_D]),
-        ));
-        raw_tensors.push((
-            format!("{pfx}.post_attention_layernorm.weight"),
-            vec![HARVEST_D],
-            encode_bf16_f64_slice(&[1.0; HARVEST_D]),
-        ));
-        raw_tensors.push((
-            format!("{pfx}.self_attn.q_norm.weight"),
-            vec![HARVEST_HEAD_DIM],
-            encode_bf16_f64_slice(&[1.0; HARVEST_HEAD_DIM]),
-        ));
-        raw_tensors.push((
-            format!("{pfx}.self_attn.k_norm.weight"),
-            vec![HARVEST_HEAD_DIM],
-            encode_bf16_f64_slice(&[1.0; HARVEST_HEAD_DIM]),
-        ));
-        let mk_mat = |rows: usize, cols: usize, salt: usize| -> Vec<u8> {
-            let vals: Vec<f64> = (0..rows * cols)
-                .map(|i| (((i * 7 + salt + l * 5) % 17) as f64 - 8.0) * 0.03125)
-                .collect();
-            encode_bf16_f64_slice(&vals)
-        };
-        raw_tensors.push((
-            format!("{pfx}.self_attn.q_proj.weight"),
-            vec![q_rows, HARVEST_D],
-            mk_mat(q_rows, HARVEST_D, 1),
-        ));
-        raw_tensors.push((
-            format!("{pfx}.self_attn.k_proj.weight"),
-            vec![kv_rows, HARVEST_D],
-            mk_mat(kv_rows, HARVEST_D, 2),
-        ));
-        raw_tensors.push((
-            format!("{pfx}.self_attn.v_proj.weight"),
-            vec![kv_rows, HARVEST_D],
-            mk_mat(kv_rows, HARVEST_D, 3),
-        ));
-        raw_tensors.push((
-            format!("{pfx}.self_attn.o_proj.weight"),
-            vec![HARVEST_D, q_rows],
-            mk_mat(HARVEST_D, q_rows, 4),
-        ));
-        raw_tensors.push((
-            format!("{pfx}.mlp.gate_proj.weight"),
-            vec![HARVEST_M, HARVEST_D],
-            mk_mat(HARVEST_M, HARVEST_D, 5),
-        ));
-        raw_tensors.push((
-            format!("{pfx}.mlp.up_proj.weight"),
-            vec![HARVEST_M, HARVEST_D],
-            mk_mat(HARVEST_M, HARVEST_D, 6),
-        ));
-        raw_tensors.push((
-            format!("{pfx}.mlp.down_proj.weight"),
-            vec![HARVEST_D, HARVEST_M],
-            mk_mat(HARVEST_D, HARVEST_M, 7),
-        ));
-    }
-
-    let views: Vec<(&str, TensorView<'_>)> = raw_tensors
-        .iter()
-        .map(|(name, shape, data)| {
-            (
-                name.as_str(),
-                TensorView::new(Dtype::BF16, shape.clone(), data).expect("valid TensorView"),
-            )
-        })
-        .collect();
-    let meta = HashMap::from([("format".to_string(), "pt".to_string())]);
-    fs::write(
-        dir.join("model.safetensors"),
-        safetensors::serialize(views, Some(meta)).expect("serialize model.safetensors"),
-    )
-    .expect("write model.safetensors");
-}
-
-fn build_harvest_twin_prompt_lookup(ckpt_dir: &Path, seed: u64, roots: usize) -> serde_json::Value {
-    let ckpt_enc = HfPlainBpeEncoder::from_model_or_cache(&ckpt_dir.to_string_lossy()).ok();
-    let mut target_texts = Vec::new();
-    let mut lookalike_texts = Vec::new();
-    let mut target_tok_sigs = Vec::new();
-    let mut lookalike_tok_sigs = Vec::new();
-
-    for root_idx in 0..roots {
-        let domain = if root_idx.is_multiple_of(2) {
-            CategoryDomainKind::Discourse
-        } else {
-            CategoryDomainKind::Reduction
-        };
-        let step = root_idx / 2;
-        let root_id = LatentRootId::new(
-            CategoryPartition::CalibrationFit,
-            domain,
-            seed,
-            root_idx as u64,
-        );
-        let pair = match domain {
-            CategoryDomainKind::Discourse => {
-                let recipe = DiscourseTwinRecipe::ALL[step % DiscourseTwinRecipe::ALL.len()];
-                generate_discourse_twin_pair(root_id, recipe)
-            }
-            CategoryDomainKind::Reduction => {
-                let recipe = ReductionTwinRecipe::ALL[step % ReductionTwinRecipe::ALL.len()];
-                generate_reduction_twin_pair(root_id, recipe)
-            }
-        };
-        let pick_right = matches!(pair.target_side(), Some(TwinTargetSide::Right));
-        let (tgt_w, mut tgt_t, look_w, mut look_t) = if pick_right {
-            (
-                &pair.right,
-                pair.right_tape.reset_for_replay(),
-                &pair.left,
-                pair.left_tape.reset_for_replay(),
-            )
-        } else {
-            (
-                &pair.left,
-                pair.left_tape.reset_for_replay(),
-                &pair.right,
-                pair.right_tape.reset_for_replay(),
-            )
-        };
-        let tgt_r = PrimaryCategoryRenderer
-            .render_fit_or_dev_world(tgt_w, &mut tgt_t)
-            .expect("render target world");
-        let look_r = PrimaryCategoryRenderer
-            .render_fit_or_dev_world(look_w, &mut look_t)
-            .expect("render lookalike world");
-        let tgt_fmt = tgt_r.user_prompt.clone();
-        let look_fmt = look_r.user_prompt.clone();
-
-        if let Some(enc) = &ckpt_enc {
-            if let Ok(v) = enc.encode_checkpoint_wire(&tgt_fmt) {
-                target_tok_sigs.push(serde_json::to_string(&v).expect("tok sig"));
-            }
-            if let Ok(v) = enc.encode_checkpoint_wire(&look_fmt) {
-                lookalike_tok_sigs.push(serde_json::to_string(&v).expect("tok sig"));
-            }
-        }
-        target_texts.push(tgt_fmt);
-        lookalike_texts.push(look_fmt);
-    }
-
-    serde_json::json!({
-        "target_texts": target_texts,
-        "lookalike_texts": lookalike_texts,
-        "target_tok_sigs": target_tok_sigs,
-        "lookalike_tok_sigs": lookalike_tok_sigs,
-    })
 }
 
 fn write_mock_harvest_worker_py(path: &Path) {

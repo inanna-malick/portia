@@ -9,7 +9,9 @@ from pathlib import Path
 
 import torch
 from safetensors.torch import load
+from portia_schemas._json import Field, parse_json
 
+from .wire import members
 from .worker import _atomic_write, _load_model
 
 
@@ -29,7 +31,7 @@ def _bound(root, binding):
 
 def _reference_paths(root, value):
     if isinstance(value, dict):
-        if "path" in value and "sha256" in value:
+        if isinstance(value.get("path"), str) and isinstance(value.get("sha256"), str):
             yield (root / value["path"]).resolve()
         else:
             for entry in value.values():
@@ -61,10 +63,23 @@ def _hash_string(value):
     return value
 
 
-def _sensor(pos, neg, fit_index, world_ids):
-    if pos.shape != neg.shape:
+def _direction_digest(direction):
+    return _digest(direction.cpu().numpy().astype("<f8").tobytes())
+
+
+def _signed_unembedding(table, promote, suppress):
+    if promote == suppress or any(type(i) is not int or not 0 <= i < table.shape[0] for i in (promote, suppress)):
+        raise ValueError("invalid signed token contrast on the installed checkpoint")
+    direction = table[promote].detach().double() - table[suppress].detach().double()
+    norm = direction.norm()
+    if not torch.isfinite(norm) or norm <= 0:
+        raise ValueError("physical unembedding contrast is degenerate")
+    return direction / norm
+
+
+def _sensor(fit_pos, fit_neg, pos, neg, world_ids):
+    if pos.shape != neg.shape or fit_pos.shape[1] != fit_neg.shape[1] or pos.shape[1] != fit_pos.shape[1]:
         raise ValueError("paired sensor captures do not share a residual width")
-    fit_pos, fit_neg = pos[fit_index], neg[fit_index]
     mean_pos, mean_neg = fit_pos.mean(0), fit_neg.mean(0)
     center = torch.cat((fit_pos - mean_pos, fit_neg - mean_neg))
     # The pseudoinverse of the fit-only within-class covariance acts in its measured row span.
@@ -83,7 +98,7 @@ def _sensor(pos, neg, fit_index, world_ids):
     positive, negative = (pos @ readout).tolist(), (neg @ readout).tolist()
     return {
         "kind": "readability",
-        "readout_sha256": _digest(readout.cpu().numpy().astype("<f8").tobytes()),
+        "readout_sha256": _direction_digest(readout),
         "worlds": {
             w: {"positive_projection": p, "negative_projection": n}
             for w, p, n in zip(world_ids, positive, negative, strict=True)
@@ -94,12 +109,11 @@ def _sensor(pos, neg, fit_index, world_ids):
 def _motor(root, tensors, captured, world_ids, device, unembedding):
     angle = captured["angle_rad"]
     promote, suppress = captured["promote_token"], captured["suppress_token"]
-    if (
-        not math.isclose(angle, math.radians(4), rel_tol=0, abs_tol=1e-8)
-        or any(type(i) is not int or i < 0 for i in (promote, suppress))
-        or promote == suppress
-    ):
-        raise ValueError("invalid physical actuator angle or signed token contrast")
+    if not math.isclose(angle, math.radians(4), rel_tol=0, abs_tol=1e-8):
+        raise ValueError("invalid physical actuator angle")
+    readout_sha = _direction_digest(_signed_unembedding(unembedding, promote, suppress))
+    if readout_sha != captured["readout_sha256"]:
+        raise ValueError("compiled actuator targets a different signed checkpoint readout")
     outputs = {}
     artifacts = set()
     cursors = None
@@ -128,24 +142,7 @@ def _motor(root, tensors, captured, world_ids, device, unembedding):
             raise ValueError(
                 "captured logits differ from the installed word table width"
             )
-        if max(promote, suppress) >= logits.shape[1]:
-            raise ValueError("signed output token exceeds the checkpoint logits")
         outputs[arm + "_margin"] = (logits[:, promote] - logits[:, suppress]).tolist()
-    if max(promote, suppress) >= unembedding.shape[0]:
-        raise ValueError(
-            "registered contrast lies outside the measured checkpoint word table"
-        )
-    direction = (
-        unembedding[promote].detach().double() - unembedding[suppress].detach().double()
-    )
-    norm = direction.norm()
-    if not torch.isfinite(norm) or norm <= 0:
-        raise ValueError("physical unembedding contrast is degenerate")
-    readout_sha = _digest((direction / norm).cpu().numpy().astype("<f8").tobytes())
-    if readout_sha != captured["readout_sha256"]:
-        raise ValueError(
-            "compiled actuator targets a different signed checkpoint readout"
-        )
     return {
         "kind": "actuator_transmission",
         "angle_rad": angle,
@@ -158,6 +155,51 @@ def _motor(root, tensors, captured, world_ids, device, unembedding):
             for i, world in enumerate(world_ids)
         },
     }
+
+
+def _placement_cohorts(root, observed, checkpoint, probes):
+    source = Field(observed["source"])
+    if source.get("checkpoint_revision").text() != checkpoint["revision"]:
+        source.fail("placement checkpoint revision mismatch")
+    hook = source.get("hook").one_of({"resid_pre", "resid_post", "pre_mlp_normalized"})
+    rules = {probe["rule"] for probe in probes}
+    fields = {"worlds_sha256", "registration_sha256", "fit_worlds", "guard_worlds"}
+    scoped = "rule_cohorts" in source.obj()
+    members(source, {"checkpoint_revision", "hook"} | ({"rule_cohorts"} if scoped else fields))
+    registrations = observed["registration"]
+    corpora = observed["worlds"]
+    if scoped:
+        cohorts = source.get("rule_cohorts").obj()
+        if not rules or cohorts.keys() != rules or Field(registrations).obj().keys() != rules or Field(corpora).obj().keys() != rules:
+            source.fail("placement cohorts, registrations and corpora must cover exactly the requested rules")
+    else:
+        cohorts = {None: source.obj()}
+
+    folds = {}
+    sampled = {}
+    for rule, cohort in cohorts.items():
+        if scoped:
+            members(Field(cohort), fields)
+        registered = _bound(root, registrations[rule] if scoped else registrations)
+        corpus = _bound(root, corpora[rule] if scoped else corpora)
+        if _digest(registered) != cohort["registration_sha256"] or _digest(corpus) != cohort["worlds_sha256"]:
+            raise ValueError("placement registration or corpus bytes differ from the operator capture")
+        fit, guard = cohort["fit_worlds"], cohort["guard_worlds"]
+        if any(not isinstance(side, list) or not side or any(not isinstance(w, str) or not w.strip() for w in side)
+               for side in (fit, guard)) or len(set(fit + guard)) != len(fit) + len(guard):
+            raise ValueError("invalid or overlapping physical world folds")
+        required = {"schema": "portia.placement.registration.v2", "hook": hook, "checkpoint_revision": checkpoint["revision"],
+                    "checkpoint_compatibility": checkpoint["compatibility"], "worlds_sha256": cohort["worlds_sha256"]}
+        if scoped:
+            required.update(rule=rule, fit_worlds=fit, guard_worlds=guard)
+        registration = Field(parse_json(registered, f"placement registration {rule!r}")).obj()
+        if any(registration.get(key) != value for key, value in required.items()):
+            raise ValueError("registered rule, folds, hook, checkpoint or world archive differs from measurements")
+        for fold, ids in (("fit", fit), ("guard", guard)):
+            if any(folds.setdefault(world, fold) != fold for world in ids):
+                raise ValueError("a placement world crosses folds between rules")
+        sampled[rule] = (fit, set(fit + guard))
+    return sampled if scoped else dict.fromkeys(rules, sampled[None])
 
 
 def measure_placement(
@@ -177,8 +219,8 @@ def measure_placement(
             "measurement output already exists; choose a fresh destination"
         )
     req_raw = request_path.read_bytes()
-    req = json.loads(req_raw)
-    observed = json.loads(capture_path.read_bytes())
+    req = parse_json(req_raw, request_path)
+    observed = parse_json(capture_path.read_bytes(), capture_path)
     protected = {
         request_path.resolve(),
         capture_path.resolve(),
@@ -216,47 +258,13 @@ def measure_placement(
         return result
     if observed["schema_version"] != "portia-placement-capture-v1":
         raise ValueError("unknown physical placement capture schema")
-    source = observed["source"]
-    if source["checkpoint_revision"] != req["checkpoint"]["revision"]:
-        raise ValueError("placement checkpoint revision mismatch")
-    for field in ("worlds_sha256", "registration_sha256"):
-        _hash_string(source[field])
-    fit, guard = source["fit_worlds"], source["guard_worlds"]
-    worlds = fit + guard
-    if (
-        not fit
-        or not guard
-        or len(set(worlds)) != len(worlds)
-        or any(not isinstance(w, str) or not w.strip() for w in worlds)
-    ):
-        raise ValueError("invalid or overlapping physical world folds")
-    root = Path(capture_path).parent
-    registered = _bound(root, observed["registration"])
-    if (
-        _digest(registered) != source["registration_sha256"]
-        or _digest(_bound(root, observed["worlds"])) != source["worlds_sha256"]
-    ):
-        raise ValueError(
-            "placement registration or corpus bytes differ from the operator capture"
-        )
-    registration = json.loads(registered)
-    if (
-        registration["schema"] != "portia.placement.registration.v2"
-        or registration["hook"] != source["hook"]
-        or registration["checkpoint_compatibility"]
-        != req["checkpoint"]["compatibility"]
-        or registration["checkpoint_revision"] != source["checkpoint_revision"]
-        or registration["worlds_sha256"] != source["worlds_sha256"]
-    ):
-        raise ValueError(
-            "registered hook, checkpoint or world archive differs from measurements"
-        )
+    root = capture_path.parent
+    probes = req["candidates"]["probes"]
+    cohorts = _placement_cohorts(root, observed, req["checkpoint"], probes)
     tensors = load(_bound(root, observed["sidecar"]))
     observations = []
     unembedding = None
-    for probe, sample in zip(
-        req["candidates"]["probes"], observed["probes"], strict=True
-    ):
+    for probe, sample in zip(probes, observed["probes"], strict=True):
         if sample["probe"] != probe:
             raise ValueError(
                 "captured measurement differs from its allocated site, role or predecessors"
@@ -268,7 +276,8 @@ def measure_placement(
             _digest(_bound(root, upstream)) if upstream is not None else None
         )
         ids = sample["world_ids"]
-        if len(ids) != len(worlds) or set(ids) != set(worlds):
+        fit, worlds = cohorts[probe["rule"]]
+        if len(ids) != len(worlds) or set(ids) != worlds:
             raise ValueError("physical rows do not match registered world IDs")
         data = sample["measurement"]
         if probe["role"] == "readability" and data["kind"] == "readability":
@@ -277,7 +286,8 @@ def measure_placement(
                 for key in ("positive", "negative")
             )
             index = {world: i for i, world in enumerate(ids)}
-            measured = _sensor(pos, neg, [index[w] for w in fit], ids)
+            fit_indices = [index[w] for w in fit]
+            measured = _sensor(pos[fit_indices], neg[fit_indices], pos, neg, ids)
         elif (
             probe["role"] == "actuator_transmission"
             and data["kind"] == "actuator_transmission"
@@ -298,7 +308,7 @@ def measure_placement(
             }
         )
     result = {
-        "source": source,
+        "source": observed["source"],
         "topology": req["topology"],
         "observations": observations,
     }

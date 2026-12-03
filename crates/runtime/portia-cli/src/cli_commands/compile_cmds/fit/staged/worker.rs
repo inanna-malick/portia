@@ -11,6 +11,7 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 #[serde(rename_all = "snake_case")]
 pub(super) enum Operation {
     StageForward,
+    PlacementProbe,
     Fit,
 }
 

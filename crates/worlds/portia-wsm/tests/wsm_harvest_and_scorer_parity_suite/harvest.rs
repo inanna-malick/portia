@@ -4,7 +4,7 @@ use super::*;
 fn test_a_wsm_harvest_fp16_compat_missing_ckpt_norm_kdiv1_guard_and_sentinel_preservation() {
     let tmp = tempfile::tempdir().expect("create harvest test tempdir");
     let ckpt_dir = tmp.path().join("snap_full_valid");
-    write_harvest_qwen3_ckpt(&ckpt_dir, true, true);
+    CHECKPOINT.write(&ckpt_dir, Some(&NON_UNIT_NORM_WEIGHTS));
 
     let mock_py = tmp.path().join("mock_harvest_worker.py");
     write_mock_harvest_worker_py(&mock_py);
@@ -13,7 +13,9 @@ fn test_a_wsm_harvest_fp16_compat_missing_ckpt_norm_kdiv1_guard_and_sentinel_pre
     let lookup_path = tmp.path().join("twin_lookup.json");
     fs::write(
         &lookup_path,
-        serde_json::to_vec(&build_harvest_twin_prompt_lookup(&ckpt_dir, seed, 4))
+        serde_json::to_vec(&harvest_fixture::twin_prompt_lookup(
+            &ckpt_dir, seed, 4, &[CategoryPartition::CalibrationFit], None,
+        ))
             .expect("serialize twin lookup"),
     )
     .expect("write twin_lookup.json");
@@ -175,9 +177,10 @@ fn test_a_wsm_harvest_fp16_compat_missing_ckpt_norm_kdiv1_guard_and_sentinel_pre
     // `(a)(2)` `[witness]` Missing `model.norm.weight` OR missing snapshot `config.json` (even when
     // `measured_hello` is populated!) MUST fail closed rather than substituting `1.0`s or `"0".repeat(64)`:
     let ckpt_missing_norm = tmp.path().join("snap_missing_norm");
-    write_harvest_qwen3_ckpt(&ckpt_missing_norm, true, false);
+    CHECKPOINT.write(&ckpt_missing_norm, None);
     let ckpt_missing_cfg = tmp.path().join("snap_missing_config");
-    write_harvest_qwen3_ckpt(&ckpt_missing_cfg, false, true);
+    CHECKPOINT.write(&ckpt_missing_cfg, Some(&NON_UNIT_NORM_WEIGHTS));
+    fs::remove_file(ckpt_missing_cfg.join("config.json")).unwrap();
 
     for (bad_label, bad_ckpt, hello_dt) in [
         ("missing_norm_weight", &ckpt_missing_norm, ""),

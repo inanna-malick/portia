@@ -40,13 +40,15 @@ To trace a missing quantitative duty, follow the observed one-edit PASS/FAIL pai
 | Command | Implementation and output |
 | --- | --- |
 | `stream` | The executor generates alternating endpoints, grades worker output and persists epochs, anchors and resume state. A quantitative stream defaults to Dev. `--world-source quantitative --partition fresh` evaluates the four reserved domains with the quantitative renderer. Add `--cartridge FILE` to attest one fixed artifact or omit it for stock. Fresh stamps its inventory, renderer and loaded weight digest and permits one epoch per run directory. `--watch-cartridge` selects a reloadable Dev stream. `--independent-renderer` belongs to category worlds. [Worker driver](src/wsm_cli/epoch_executor.rs) · [Epoch records and validation](src/category/stream_epochs/) |
-| `cue-falsifier` and `bf16-gate` | The cue experiment compares paired continuation onsets. The BF16 gate reports silence and restored inputs per mounted bank and can compare physical checkpoint arms. Token eligibility comes from the effective tokenizer and stop profile. [Cue aggregation](src/wsm_cmd/cue_falsifier.rs) · [BF16 gate](src/wsm_cmd/bf16_gate/) · [Prompt](src/wsm_cli/prompt.rs) · [Bank selection](src/wsm_cmd/register_mux.rs) |
+| `cue-falsifier` and `bf16-gate` | The cue experiment compares paired continuation onsets. The BF16 gate accepts explicit or tokenizer-sampled prefixes and reports silence and restored inputs per mounted bank. Its options select precision qualification and physical checkpoint arms. Token eligibility comes from the effective tokenizer and stop profile. [Cue aggregation](src/wsm_cmd/cue_falsifier.rs) · [BF16 gate](src/wsm_cmd/bf16_gate/) · [Prompt](src/wsm_cli/prompt.rs) · [Bank selection](src/wsm_cmd/register_mux.rs) |
 | `custody-eval` | Preflight checks checkpoint, repository and vault identities. The runner owns arm claims, attestations and scoring. Use a temporary vault and synthetic rows for development. [Preflight](src/wsm_cmd/custody_preflight/) · [Custody runner](src/wsm_cmd/custody_runner/) |
 | `compile-tensor-vm` | Dispatches the token-table compiler and writes the VM bundle. [CLI adapter](src/wsm_cli/tensor_vm_and_custody.rs) · [Tensor VM owner](../../compiler/portia-tensor-vm/AGENTS.md) |
 
 ## Focused CPU checks
 
 The quantitative boundary fixture drives a mock worker through measured PASS/FAIL acquisition and checks the fit rows. For stream and custody changes, select the corresponding integration target. [Boundary fixture](src/wsm_cli/harvest_runner/boundary.rs) · [Stream suite](tests/wsm_stream_resume_and_coverage_suite/) · [Custody suite](tests/wsm_custody_and_reducer_suite/)
+
+The WSM integration suites share a small harvest checkpoint, paired prompt lookup and dense Qwen3 tokenizer. Each suite declares its own model family, norm, added tokens and ordinary vocabulary overrides. [Shared fixtures](tests/fixtures/)
 
 ```sh
 nix-shell --run 'CARGO_BUILD_JOBS=2 CUDA_VISIBLE_DEVICES= cargo test -p portia-wsm --lib quantitative_greedy_checkpoint_cover'

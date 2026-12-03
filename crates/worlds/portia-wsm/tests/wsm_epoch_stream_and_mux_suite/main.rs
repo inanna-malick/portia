@@ -12,6 +12,9 @@
 //! 4. `wsm_cmd::bf16_gate::run_bf16_physical_gate` (synthetic Qwen3 `bf16` `.safetensors` checkpoints
 //!    across `stock`, `zero_widen`, silent `active`, optional `sham`, and fail-closed missing-dir `Err`).
 
+#[path = "../fixtures/qwen3_tokenizer.rs"]
+mod qwen3_tokenizer;
+
 use anyhow::Result;
 use half::bf16;
 use portia_compiler::export_safetensors::{
@@ -43,7 +46,6 @@ use safetensors::tensor::{serialize_to_file, Dtype, TensorView};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 

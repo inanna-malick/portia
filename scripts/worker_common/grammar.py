@@ -503,6 +503,11 @@ class GrammarCache:
             if hasattr(llguidance, "LLParserLimits")
             else None
         )
+        prefix = "// llguidance-slice: "
+        if prefix in lark:
+            slices = [line[len(prefix):] for line in lark.splitlines() if line.startswith(prefix)]
+            if slices:
+                ll_tok = ll_tok.with_slices(ll_tok.general_slices() + slices)
         proto = (
             llguidance.LLMatcher(ll_tok, lark, log_level=0, limits=limits)
             if limits is not None

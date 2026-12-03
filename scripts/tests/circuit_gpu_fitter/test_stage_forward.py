@@ -631,23 +631,27 @@ class StageForwardTests(unittest.TestCase):
         self.assert_observations(result)
 
 
-def write_sql_checkpoint(path, tokenizer_snapshot=None, *, clipboard_host=False, separable_router=False,
+_PLACEMENT_ACCESS_TRAILER = "-- session_access: READ_ONLY (writes disabled)"
+_SQL_OBSERVATION_TOKENS = ("_name", "posted_movements", "-- session_tx: committed", "(APPLIED)", "pk:", "CREATE TABLE")
+
+
+def write_sql_checkpoint(path, tokenizer_snapshot=None, *, clipboard_host=False, separable_router=False, hybrid_placement=False,
                          payload_read_tables=None):
     """Construct the tiny stock PostThinkDirect checkpoint used by the CLI/harvest integration tests."""
     from tests.hf_release.sql_tokenizer import MODE_LABELS, SQL_OBSERVATIONS, USER_ROLE, write_sql_tokenizer
 
     path = Path(path)
-    extra_lexemes = ()
+    separable_router = separable_router or hybrid_placement
+    extra_lexemes = (_PLACEMENT_ACCESS_TRAILER, *_SQL_OBSERVATION_TOKENS, "_units \n") if hybrid_placement else ()
     if payload_read_tables is not None:
         from tests.hf_release.payload_read import configure_payload_read, payload_lexemes
         if tokenizer_snapshot is not None or separable_router:
             raise ValueError("the payload read fixture requires its generated tokenizer and untied output head")
         extra_lexemes = payload_lexemes(payload_read_tables)
     tokenizer, ids = write_sql_tokenizer(path, tokenizer_snapshot, extra_lexemes=extra_lexemes)
-    hidden = 32
-    layers = ["full_attention"] * 3
-    if clipboard_host:
-        layers.append("linear_attention")
+    hidden = 48 if hybrid_placement else 32
+    layers = (["full_attention", *(["linear_attention"] * 4), "full_attention"]
+              if hybrid_placement else ["full_attention"] * 3 + ["linear_attention"] * clipboard_host)
     cfg = Qwen3_5TextConfig(
         vocab_size=248320, hidden_size=hidden, intermediate_size=64, num_hidden_layers=len(layers),
         num_attention_heads=4, num_key_value_heads=2, head_dim=8,
@@ -663,6 +667,8 @@ def write_sql_checkpoint(path, tokenizer_snapshot=None, *, clipboard_host=False,
         configure_payload_read(model, tokenizer, payload_read_tables)
     elif separable_router:
         configure_sql_verb_attention(model, tokenizer, MODE_LABELS)
+        if hybrid_placement:
+            configure_placement_thoughts(model, tokenizer)
     else:
         with torch.no_grad():
             for p in model.parameters():
@@ -778,6 +784,171 @@ def configure_sql_verb_attention(model, tokenizer, modes):
         # SQL mode alternatives still have exactly equal raw stock scores at their cursor.
         close, = encode("</think>")
         emb[close, 0] = 6
+
+
+@torch.no_grad()
+def configure_placement_thoughts(model, tokenizer):
+    """Carry tool disclosures to the mode cursor and close the native thought after observing SQL."""
+    words = (" I", " Check", " Verify", " Return", "</think>")
+    emb = model.get_input_embeddings().weight
+    think, check, verify, more, close = range(22, 27)
+    for coordinate, word in zip(range(22, 27), words, strict=True):
+        token, = tokenizer.encode(word, add_special_tokens=False)
+        emb[token, 0] = 1
+        emb[token, coordinate] = 2
+    # Retrieve the preceding public SQL verb at thought cursors as at the mode colon.
+    attention = model.model.layers[0].self_attn
+    attention.q_proj.weight[7, 21:26] = 1
+    # Resolve which SQL verb has been observed without leaving tiny weights on
+    # earlier verbs for the Fit covariance to amplify at the decision cursor.
+    attention.q_norm.weight[7] = 24
+    attention.k_norm.weight[7] = 12
+    # A second KV head reads only the public database's access and row-count trailers.
+    # Its orthogonal query component keeps the softmax sensitive to how frequently
+    # each observation occurs across independent histories, including within a class.
+    attention.q_proj.weight[2 * 16 + 5, 0] = 234
+    attention.q_proj.weight[2 * 16 + 7, 1] = 1
+    attention.k_proj.weight[8 + 6, 0] = 1
+    for index, (spelling, coordinate) in enumerate([
+        (_PLACEMENT_ACCESS_TRAILER, 10), (" row)", 11), ("0 rows)", 18),
+    ]):
+        token, = tokenizer.encode(spelling, add_special_tokens=False)
+        if token not in tokenizer.encode(f"\n(1 row)\n{spelling}\n</tool_response>", add_special_tokens=False):
+            raise ValueError(f"missing physical SQL observation token for {spelling!r}")
+        emb[token, coordinate] = 1
+        attention.k_proj.weight[8 + 7, coordinate] = 4
+        attention.v_proj.weight[8 + index, coordinate] = 3
+        attention.o_proj.weight[27 + index, 2 * 8 + index] = 1
+    # At the decision colon another query reads ordinary decimal digits. The
+    # current access and row evidence keeps its sign as the public IDs vary.
+    for number in range(10):
+        token, = tokenizer.encode(str(number), add_special_tokens=False)
+        emb[token, 40] = 1
+        emb[token, 41] = (number - 4.5) / 9
+    attention.q_proj.weight[3 * 16 + 4, 1] = 1
+    attention.k_proj.weight[8 + 4, 40] = 1
+    attention.q_norm.weight[4] = 6
+    attention.k_norm.weight[4] = 3
+    attention.v_proj.weight[8 + 3, 41] = 1
+    attention.o_proj.weight[5, 3 * 8 + 3] = 0.7
+    attention.q_proj.weight[3 * 16 + 8 + 3, 0] = -12
+    attention.q_proj.weight[3 * 16 + 8 + 3, 1] = 16
+    # A new signed lookup's row count clears the previous access disclosure. A subsequent
+    # READ_ONLY trailer sets it again. Query this native DeltaNet head at the
+    # router colon, where earlier read-only arms can still be in the same KV.
+    lookup = model.model.layers[1].linear_attn
+    lookup.conv1d.weight[:, 0, -1] = 1
+    lookup.dt_bias.fill_(-12)
+    lookup.in_proj_qkv.weight[0, 1] = 1
+    lookup.in_proj_qkv.weight[lookup.key_dim, [10, 11, 18]] = 4
+    lookup.in_proj_qkv.weight[2 * lookup.key_dim, 10] = 2
+    lookup.in_proj_b.weight[0, 0] = 12
+    lookup.in_proj_a.weight[0, 2] = 160
+    lookup.norm.weight[0] = 1
+    lookup.in_proj_z.weight[0, 1] = 1
+    lookup.in_proj_z.weight[0, 5] = 1
+    lookup.in_proj_z.weight[0, 27:30] = 0.125
+    lookup.out_proj.weight[30, 0] = 1
+    # The next DeltaNet block keeps the current SQL result columns and trailers
+    # for the subsequent mode router. A ChatML user opener resets its memory.
+    headers = model.model.layers[2].linear_attn
+    headers.conv1d.weight[:, 0, -1] = 1
+    headers.dt_bias.fill_(-12)
+    address = headers.head_k_dim
+    value = 2 * headers.head_v_dim
+    headers.in_proj_a.weight[2, 2] = 160
+    headers.in_proj_b.weight[2, 0] = 12
+    for index, spelling in enumerate((*_SQL_OBSERVATION_TOKENS, " row)", "_units \n")):
+        token, = tokenizer.encode(spelling, add_special_tokens=False)
+        marker = 32 + index
+        if index in (0, 1, 7) and token not in tokenizer.encode("linehaul_site | linehaul_name \nreceipt | posted_movements \nreceipt | depot_units \n"):
+            raise ValueError(f"actual observation header split {spelling!r}")
+        emb[token, marker] = 1
+        headers.in_proj_qkv.weight[address + index, 1] = 2
+        headers.in_proj_qkv.weight[headers.key_dim + address + index, marker] = 4
+        headers.in_proj_qkv.weight[2 * headers.key_dim + value + index, marker] = 2
+        headers.norm.weight[index] = 1
+        headers.in_proj_z.weight[value + index, 1] = 2
+        headers.out_proj.weight[40 + index, value + index] = 1
+    # Both task and tool prefill use the ChatML user role. A real tool response
+    # clears the fresh operator turn before the mode router reads it.
+    response, = tokenizer.encode("<tool_response>", add_special_tokens=False)
+    emb[response, 46] = 1 / 64
+    headers.in_proj_qkv.weight[0, 1] = 1
+    headers.in_proj_qkv.weight[headers.key_dim, 0] = 4
+    headers.in_proj_qkv.weight[2 * headers.key_dim, 2] = 2
+    headers.in_proj_a.weight[0, 46] = 8192
+    headers.in_proj_b.weight[0, 0] = -12
+    headers.in_proj_b.weight[0, 2] = 36
+    headers.in_proj_z.weight[0, 7:10] = 0.3
+    headers.out_proj.weight[4, 0] = 2
+    # Decode a pending name change or empty lookup independently from a
+    # nonempty posted-movement result. A new session or transaction clears both.
+    address = lookup.head_k_dim
+    lookup.in_proj_qkv.weight[address, 1] = 1
+    lookup.in_proj_qkv.weight[lookup.key_dim + address, 0] = 4
+    for head, destination, set_markers, clear_markers in [
+        (2, 31, [32, 18], [2, 10, 34, 35, 36, 37]),
+        (3, 19, [33], [2, 18, 34, 35, 36, 37]),
+    ]:
+        value = head * lookup.head_v_dim
+        lookup.in_proj_qkv.weight[2 * lookup.key_dim + value, set_markers] = 2
+        lookup.in_proj_a.weight[head, clear_markers] = 160
+        lookup.in_proj_b.weight[head, 0] = -12
+        lookup.in_proj_b.weight[head, set_markers] = 36
+        lookup.in_proj_z.weight[value, 9] = 0.3
+        lookup.in_proj_z.weight[value, 5] = 1
+        lookup.in_proj_z.weight[value, 27:30] = 0.015
+        lookup.out_proj.weight[destination, value] = 2
+    # Carry the public access limit into the router after a SELECT. The same
+    # trailer on a schema or catalog response has the opposite signed evidence.
+    access = model.model.layers[2].mlp
+    access.gate_proj.weight[0, 30] = 1
+    access.up_proj.weight[0, 9] = 1
+    access.up_proj.weight[0, [7, 8]] = -1
+    access.down_proj.weight[35, 0] = 0.04
+    # Distinguish the current receipt row from a post-commit verification of it.
+    receipt = model.model.layers[3].mlp
+    receipt.gate_proj.weight[0, 47] = 0.15
+    receipt.gate_proj.weight[0, 42] = -2
+    receipt.up_proj.weight[0, 47] = 0.2
+    receipt.down_proj.weight[18, 0] = 3
+    # Read a displayed, nonempty posted-movement result independently of its
+    # numerical quantity and the state retained by the earlier sensor.
+    receipt.gate_proj.weight[1, 41] = 0.2
+    receipt.up_proj.weight[1, 46] = 0.2
+    receipt.down_proj.weight[38, 1] = 3
+    # Give the candidate MLP inputs enough gain for the regularized Fisher gate
+    # to separate held-out thought cursors at this tiny hidden width.
+    for block in model.model.layers[1:-1]:
+        block.post_attention_layernorm.weight.fill_(3)
+    # The final router reads the current disclosure. Earlier readers retain
+    # cumulative access and row counts from the whole session.
+    model.model.layers[4].post_attention_layernorm.weight[27:30] = -1
+    # Two native layer-zero channels share the continuation write at a runaway cursor.
+    brake = model.model.layers[0].mlp
+    brake.gate_proj.weight[:2, more] = 1
+    brake.up_proj.weight[:2, more] = 1
+    brake.down_proj.weight[more, :2] = 0.5
+    # The final block advances the thought by one BPE at a time. The token after
+    # " Verify" depends on the cached user, SHOW TABLES, DESCRIBE, or SELECT verb.
+    mlp = model.model.layers[-1].mlp
+    for channel, (current, target, evidence) in enumerate([
+        (21, think, [21]), (think, check, [think]), (check, verify, [check]),
+        (verify, more, [6]), (verify, close, [7, 8, 9]),
+    ]):
+        mlp.gate_proj.weight[channel, current] = 1
+        mlp.up_proj.weight[channel, evidence] = 1
+        mlp.down_proj.weight[target, channel] = 12
+    # Use a small stock residual scale per channel. RMSNorm keeps the Q/K
+    # and MLP inputs at unit RMS. Compensate the tied word readout at the end.
+    scale = 1 / 32
+    emb.mul_(scale)
+    for block in model.model.layers:
+        projection = block.self_attn.o_proj if hasattr(block, "self_attn") else block.linear_attn.out_proj
+        projection.weight.mul_(scale)
+        block.mlp.down_proj.weight.mul_(scale)
+    model.model.norm.weight.fill_(1 / scale - 1)
 
 
 def verify_worker_history(checkpoint, cartridge, history_path, required_bank="ThinkingStance", payload_fork=None):
@@ -929,6 +1100,7 @@ if __name__ == "__main__":
         parser = ArgumentParser()
         parser.add_argument("--write-checkpoint", type=Path, required=True)
         parser.add_argument("--tokenizer-snapshot", type=Path)
+        parser.add_argument("--hybrid-placement", action="store_true")
         parser.add_argument("--clipboard-host", action="store_true")
         parser.add_argument("--separable-router", action="store_true")
         parser.add_argument("--payload-read-fork", action="store_true")
@@ -942,7 +1114,7 @@ if __name__ == "__main__":
             tables = public_tables(options.bank_lexicon)
         print(json.dumps(write_sql_checkpoint(options.write_checkpoint, options.tokenizer_snapshot,
                                               clipboard_host=options.clipboard_host, separable_router=options.separable_router,
-                                              payload_read_tables=tables), sort_keys=True))
+                                              hybrid_placement=options.hybrid_placement, payload_read_tables=tables), sort_keys=True))
     elif "--verify-export" in sys.argv:
         from argparse import ArgumentParser
         parser = ArgumentParser()

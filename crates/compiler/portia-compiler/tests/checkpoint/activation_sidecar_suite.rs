@@ -1,15 +1,16 @@
 //! `.safetensors` Activation Sidecar round-trip bit-exactness,
 //! multi-dtype (`F64` / `F32` / `BF16` / `F16`) `mmap` decoding, and fail-closed validation suite.
 
+#[path = "../support/sidecar.rs"]
+mod sidecar;
+
 use half::{bf16, f16};
 use portia_compiler::cartridge_compile::{
-    realize_native_leaves, BackgroundActivationsSpec, CaptureStatus,
     CompileCartridgeInputSpec, CompileSessionMutability, CompilerWeightGeometrySpec,
-    ExplicitObligationOrgan, MountTarget, PipeSlotObligationSpec, QkLayerVectorsSpec,
-    SlotRange, TargetReadoutPolicy,
+    QkLayerVectorsSpec, TargetReadoutPolicy,
 };
 use portia_compiler::{read_activation_sidecar, write_f64_row_matrices_sidecar};
-use portia_core::{LayerIndex, Mode};
+use portia_core::{CartridgeBank, LayerIndex, Mode, MountPolicy};
 use safetensors::tensor::{serialize_to_file, Dtype, TensorView};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -22,41 +23,6 @@ fn unit_vec(d: usize, idx: usize) -> Vec<f64> {
 
 fn build_sql_spec_fixture() -> CompileCartridgeInputSpec {
     let d = 32usize;
-    let mut activations = BTreeMap::new();
-    let mut residuals = BTreeMap::new();
-    for l_idx in [18usize, 22usize] {
-        let mut rows = vec![vec![0.0; d]; 8];
-        for (idx, row) in rows.iter_mut().enumerate() {
-            row[0] = 2.1;
-            row[1] = if idx < 2 { 2.6 + 0.05 * (idx as f64) } else { -1.15 };
-            row[2] = if (2..4).contains(&idx) {
-                2.55 + 0.04 * (idx as f64)
-            } else {
-                -1.05 - 0.02 * (idx as f64)
-            };
-            row[3 + (idx % 5)] = 0.07 * ((idx + 1) as f64);
-        }
-        let res: Vec<Vec<f64>> = rows
-            .iter()
-            .map(|r| r.iter().map(|&v| v * 3.75).collect())
-            .collect();
-        activations.insert(LayerIndex::new(l_idx), rows);
-        residuals.insert(LayerIndex::new(l_idx), res);
-    }
-
-    let bg_rows: Vec<Vec<f64>> = (0..6)
-        .map(|i| {
-            let mut r = vec![0.0; d];
-            r[0] = 1.9;
-            r[12 + (i % 4)] = 0.35 * ((i + 1) as f64);
-            r
-        })
-        .collect();
-    let background_activations = BTreeMap::from([
-        (LayerIndex::new(18), bg_rows.clone()),
-        (LayerIndex::new(22), bg_rows),
-    ]);
-
     let mut vocab_top_k_eigvecs = vec![vec![0.0; 2]; d];
     vocab_top_k_eigvecs[28][0] = 1.0;
     vocab_top_k_eigvecs[29][1] = 1.0;
@@ -75,68 +41,27 @@ fn build_sql_spec_fixture() -> CompileCartridgeInputSpec {
         (Mode::Ask.as_str().to_owned(), unit_vec(d, 11)),
     ]);
 
-    let mk_ob = |id: &str, bank: &str, mode: Option<Mode>, layer: usize, pos: Vec<usize>, neg: Vec<usize>, organ: Option<ExplicitObligationOrgan>| {
-        PipeSlotObligationSpec {
-            organ,
-            readout_contrast: None,
-            obligation_id: id.to_string(),
-            mount: MountTarget::parse(bank).expect("known bank"),
-            expected_mode: mode,
-            layer: portia_core::LayerIndex::new(layer),
-            slots: SlotRange::try_new(0, 2).expect("legal span"),
-            positive_prompt_indices: pos,
-            negative_prompt_indices: neg,
-            background_prompt_indices: vec![4, 5, 6, 7],
-            v_target: Vec::new(),
-            theta_rad: 0.62,
-            gate_target: 3.4,
-            gate_neg_target: -8.2,
-        }
+    let orient = MountPolicy::DynamicBank(CartridgeBank::OrientTrunk);
+    let obligations = vec![
+        sidecar::obligation("pre_gqa_l18", MountPolicy::PermanentStatic, None, 18, [0, 1], [2, 3], None),
+        sidecar::obligation("orient_read_l22", orient, Some(Mode::Read), 22, [0, 1], [2, 3], None),
+        sidecar::obligation("orient_ask_l22", orient, Some(Mode::Ask), 22, [2, 3], [0, 1], None),
+    ];
+    let geometry = CompilerWeightGeometrySpec {
+        vocab_top_k_eigvecs,
+        protected_sql_embeddings: vec![unit_vec(d, 2), unit_vec(d, 3)],
+        norm_weight: (0..d).map(|idx| 0.04 * ((idx % 5) as f64)).collect(),
+        target_post_attention_layernorm_weight: (0..d)
+            .map(|idx| 0.03 * ((idx % 7) as f64))
+            .collect(),
+        mean_natural_token_norm: 0.75,
+        qk_layer_vectors,
+        deltanet_layer_weights: BTreeMap::new(),
+        named_token_unembeddings,
+        downstream_mlp_anti_echo: None,
+        rmsnorm_convention: portia_core::RmsNormWeightConvention::default(),
     };
-
-    CompileCartridgeInputSpec {
-        status: CaptureStatus::Activations,
-        fit_evidence: Default::default(),
-        slot_obligations: Vec::new(),
-        capture_scope: None,
-        placement_measurements: None,
-        sibling_pairs: None,
-        oracle_decisions: Vec::new(),
-        activations_safetensors: None,
-        activations_safetensors_sha256: None,
-        activations,
-        residuals: Some(residuals),
-        obligations: Some(vec![
-            mk_ob("pre_gqa_l18", "UnifiedStatic", None, 18, vec![0, 1], vec![2, 3], None),
-            mk_ob("orient_read_l22", "OrientTrunk", Some(Mode::Read), 22, vec![0, 1], vec![2, 3], None),
-            mk_ob("orient_ask_l22", "OrientTrunk", Some(Mode::Ask), 22, vec![2, 3], vec![0, 1], None),
-        ]),
-        mode_target_vectors: None,
-        required_payload_modes: Vec::new(),
-        capture_row_banks: Vec::new(),
-        row_trajectory_ids: Vec::new(),
-        lowered_circuit_plan: None,
-        model_family: Some("Qwen/Qwen3.5-0.8B-Base".to_string()),
-        checkpoint_revision: Some("rev-wave8-sidecar".to_string()),
-        base_intermediate_size: Some(3584),
-        widened_slots: Some(32),
-        compiler_weight_geometry: Some(CompilerWeightGeometrySpec {
-            vocab_top_k_eigvecs,
-            protected_sql_embeddings: vec![unit_vec(d, 2), unit_vec(d, 3)],
-            norm_weight: (0..d).map(|idx| 0.04 * ((idx % 5) as f64)).collect(),
-            target_post_attention_layernorm_weight: (0..d)
-                .map(|idx| 0.03 * ((idx % 7) as f64))
-                .collect(),
-            mean_natural_token_norm: 0.75,
-            qk_layer_vectors,
-            deltanet_layer_weights: BTreeMap::new(),
-            named_token_unembeddings,
-            downstream_mlp_anti_echo: None,
-            rmsnorm_convention: portia_core::RmsNormWeightConvention::default(),
-        }),
-        background_activations: Some(BackgroundActivationsSpec::ByLayer(background_activations)),
-        allow_synthetic_fixture_targets: false,
-    }
+    sidecar::sql_capture("rev-wave8-sidecar", obligations, geometry)
 }
 
 #[test]
@@ -151,35 +76,13 @@ fn sql_safetensors_sidecar_relative_path_matches_inline_manifest_bit_for_bit() {
     // (`serde_json` without `float_roundtrip` can shift non-dyadic base-10 literals by 1 ULP on text parse).
     let parsed_inline_spec: CompileCartridgeInputSpec = serde_json::from_str(&raw_inline_json).unwrap();
 
-    let (manifest_inline, prov_inline) = realize_native_leaves(
-        &inline_in,
-        CompileSessionMutability::ReadWrite,
-        TargetReadoutPolicy::ProductionCheckpointOnly,
-        CompileCartridgeInputSpec::reject_embedded_plan,
-    )
-    .expect("inline SQL capture should compile cleanly");
+    let (manifest_inline, prov_inline) = sidecar::realize(&inline_in)
+        .expect("inline SQL capture should compile cleanly");
 
     let sidecar_rel = "sub/cap_08b.json.activations.safetensors";
     let sidecar_abs = dir.path().join(sidecar_rel);
-    let mut matrices: BTreeMap<String, &[Vec<f64>]> = BTreeMap::new();
-    for (layer, rows) in &parsed_inline_spec.activations {
-        matrices.insert(format!("activations.{}", layer.get()), rows.as_slice());
-    }
-    for (layer, rows) in parsed_inline_spec.residuals.as_ref().unwrap() {
-        matrices.insert(format!("residuals.{}", layer.get()), rows.as_slice());
-    }
-    if let Some(BackgroundActivationsSpec::ByLayer(bg_map)) = &parsed_inline_spec.background_activations {
-        for (layer, rows) in bg_map {
-            matrices.insert(format!("background_activations.{}", layer.get()), rows.as_slice());
-        }
-    }
-    write_f64_row_matrices_sidecar(&sidecar_abs, &matrices).unwrap();
-
     let mut sidecar_spec = parsed_inline_spec;
-    sidecar_spec.activations_safetensors = Some(PathBuf::from(sidecar_rel));
-    sidecar_spec.activations.clear();
-    sidecar_spec.residuals = None;
-    sidecar_spec.background_activations = None;
+    sidecar::write_sidecar(&mut sidecar_spec, &sidecar_abs, sidecar_rel, BTreeMap::new());
 
     let sidecar_json = serde_json::to_string(&sidecar_spec).unwrap();
     assert!(!sidecar_json.contains("\"activations\":"), "empty inline activations must be omitted");
@@ -190,13 +93,8 @@ fn sql_safetensors_sidecar_relative_path_matches_inline_manifest_bit_for_bit() {
 
     std::fs::write(&sidecar_in, &sidecar_json).unwrap();
 
-    let (manifest_sidecar, prov_sidecar) = realize_native_leaves(
-        &sidecar_in,
-        CompileSessionMutability::ReadWrite,
-        TargetReadoutPolicy::ProductionCheckpointOnly,
-        CompileCartridgeInputSpec::reject_embedded_plan,
-    )
-    .expect("sidecar SQL capture should compile cleanly");
+    let (manifest_sidecar, prov_sidecar) = sidecar::realize(&sidecar_in)
+        .expect("sidecar SQL capture should compile cleanly");
 
     assert_eq!(
         manifest_inline.header.as_ref().unwrap().capture_sha256,
@@ -216,12 +114,7 @@ fn sql_safetensors_sidecar_relative_path_matches_inline_manifest_bit_for_bit() {
     let neg_in = dir.path().join("neg_zero_inline.json");
 
     std::fs::write(&neg_in, &neg_inline_json).unwrap();
-    let manifest_neg_zero = realize_native_leaves(
-        &neg_in,
-        CompileSessionMutability::ReadWrite,
-        TargetReadoutPolicy::ProductionCheckpointOnly,
-        CompileCartridgeInputSpec::reject_embedded_plan,
-    )
+    let manifest_neg_zero = sidecar::realize(&neg_in)
     .map(|(manifest, _)| manifest)
         .expect("inline -0.0 capture must compile cleanly");
     assert_eq!(
@@ -253,15 +146,9 @@ fn sql_safetensors_sidecar_relative_path_matches_inline_manifest_bit_for_bit() {
     let full_inline_raw = serde_json::to_string(&geom_sidecar_spec).unwrap();
     std::fs::write(&full_inline_in, &full_inline_raw).unwrap();
     let parsed_full: CompileCartridgeInputSpec = serde_json::from_str(&full_inline_raw).unwrap();
-    let (manifest_full_inline, _) = realize_native_leaves(
-        &full_inline_in,
-        CompileSessionMutability::ReadWrite,
-        TargetReadoutPolicy::ProductionCheckpointOnly,
-        CompileCartridgeInputSpec::reject_embedded_plan,
-    )
-    .unwrap();
+    let (manifest_full_inline, _) = sidecar::realize(&full_inline_in).unwrap();
 
-    let mut slim_spec = parsed_full.clone();
+    let mut slim_spec = parsed_full;
     let geom_owned = slim_spec
         .compiler_weight_geometry
         .as_mut()
@@ -272,27 +159,7 @@ fn sql_safetensors_sidecar_relative_path_matches_inline_manifest_bit_for_bit() {
 
     let unified_sc_rel = "unified_act_and_geom.safetensors";
     let unified_sc_abs = dir.path().join(unified_sc_rel);
-    let mut unified_mats: BTreeMap<String, &[Vec<f64>]> = BTreeMap::new();
-    for (layer, rows) in &parsed_full.activations {
-        unified_mats.insert(format!("activations.{}", layer.get()), rows.as_slice());
-    }
-    for (layer, rows) in parsed_full.residuals.as_ref().unwrap() {
-        unified_mats.insert(format!("residuals.{}", layer.get()), rows.as_slice());
-    }
-    if let Some(BackgroundActivationsSpec::ByLayer(ref bg_map)) = parsed_full.background_activations {
-        for (layer, rows) in bg_map {
-            unified_mats.insert(format!("background_activations.{}", layer.get()), rows.as_slice());
-        }
-    }
-    for (k, rows) in &geom_owned {
-        unified_mats.insert(k.clone(), rows.as_slice());
-    }
-    write_f64_row_matrices_sidecar(&unified_sc_abs, &unified_mats).unwrap();
-
-    slim_spec.activations_safetensors = Some(PathBuf::from(unified_sc_rel));
-    slim_spec.activations.clear();
-    slim_spec.residuals = None;
-    slim_spec.background_activations = None;
+    sidecar::write_sidecar(&mut slim_spec, &unified_sc_abs, unified_sc_rel, geom_owned);
     let slim_json = serde_json::to_string(&slim_spec).unwrap();
     assert!(!slim_json.contains("\"w_gate\":"));
     assert!(!slim_json.contains("\"vocab_top_k_eigvecs\":"));
@@ -300,13 +167,8 @@ fn sql_safetensors_sidecar_relative_path_matches_inline_manifest_bit_for_bit() {
     let slim_in = dir.path().join("unified_slim_in.json");
 
     std::fs::write(&slim_in, &slim_json).unwrap();
-    let (manifest_unified, _) = realize_native_leaves(
-        &slim_in,
-        CompileSessionMutability::ReadWrite,
-        TargetReadoutPolicy::ProductionCheckpointOnly,
-        CompileCartridgeInputSpec::reject_embedded_plan,
-    )
-    .expect("unified activation + geometry sidecar must compile cleanly");
+    let (manifest_unified, _) = sidecar::realize(&slim_in)
+        .expect("unified activation + geometry sidecar must compile cleanly");
     assert_eq!(
         manifest_full_inline.header.as_ref().unwrap().capture_sha256,
         manifest_unified.header.as_ref().unwrap().capture_sha256
@@ -379,13 +241,7 @@ fn sidecar_reader_decodes_f64_f32_bf16_f16_and_fails_closed_on_corrupt_inputs() 
     missing_spec.activations.clear();
     let missing_in = dir.path().join("missing_sc.json");
     std::fs::write(&missing_in, serde_json::to_string(&missing_spec).unwrap()).unwrap();
-    assert!(realize_native_leaves(
-        &missing_in,
-        CompileSessionMutability::ReadWrite,
-        TargetReadoutPolicy::ProductionCheckpointOnly,
-        CompileCartridgeInputSpec::reject_embedded_plan,
-    )
-    .is_err());
+    assert!(sidecar::realize(&missing_in).is_err());
 
     let mis_sc = dir.path().join("mismatch.safetensors");
     let good_l22 = build_sql_spec_fixture().activations[&LayerIndex::new(22)].clone();
@@ -404,13 +260,7 @@ fn sidecar_reader_decodes_f64_f32_bf16_f16_and_fails_closed_on_corrupt_inputs() 
     mis_spec.residuals = None;
     let mis_in = dir.path().join("mis_in.json");
     std::fs::write(&mis_in, serde_json::to_string(&mis_spec).unwrap()).unwrap();
-    assert!(realize_native_leaves(
-        &mis_in,
-        CompileSessionMutability::ReadWrite,
-        TargetReadoutPolicy::ProductionCheckpointOnly,
-        CompileCartridgeInputSpec::reject_embedded_plan,
-    )
-    .is_err());
+    assert!(sidecar::realize(&mis_in).is_err());
 }
 
 /// Run against an unchanged nursery JSON and its adjacent production sidecar.
@@ -524,13 +374,7 @@ fn verified_router_lanes_compile_and_bind_both_signs_to_raw_source_rows() {
     write(&matrices);
     let (binding, canonical) = hydrate(&meta).unwrap();
     std::fs::write(&capture, serde_json::to_vec(&meta).unwrap()).unwrap();
-    let (manifest, _) = realize_native_leaves(
-        &capture,
-        CompileSessionMutability::ReadWrite,
-        TargetReadoutPolicy::ProductionCheckpointOnly,
-        CompileCartridgeInputSpec::reject_embedded_plan,
-    )
-    .unwrap();
+    let (manifest, _) = sidecar::realize(&capture).unwrap();
     assert!(!manifest.banks.is_empty());
 
     for (pointer, value) in [

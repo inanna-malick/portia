@@ -2,7 +2,7 @@ use crate::tokenizer::{is_eos_token, is_ordinary_payload_token};
 use crate::*;
 use llguidance::{
     api::{GrammarInit, TopLevelGrammar},
-    earley::{lexerspec::LexerSpec, Grammar},
+    earley::{lexerspec::LexerSpec, Grammar, SlicedBiasComputer},
     Logger, ParserFactory, TokenParser,
 };
 use std::{
@@ -160,7 +160,14 @@ impl GrammarVerifier {
                     TopLevelGrammar::from_json_schema(schema_value.clone())
                 }
             };
-            let mut factory = ParserFactory::new_simple(harness.tok_env()).map_err(invalid)?;
+            let mut slices = SlicedBiasComputer::general_slices();
+            if let GrammarUnderTest::Lark(source) = &grammar {
+                slices.extend(source.lines().filter_map(|line| {
+                    line.strip_prefix("// llguidance-slice: ").map(str::to_owned)
+                }));
+            }
+            let mut factory = ParserFactory::new(harness.tok_env(), Default::default(), &slices)
+                .map_err(invalid)?;
             factory.quiet();
             *factory.limits_mut() = limits;
             let (grammar_ir, lexer) = GrammarInit::Serialized(top_level)

@@ -5,13 +5,14 @@
 
 use portia_sql::backend::SqlQueryBudget;
 use portia_sql::{DbTarget, SqlxMultiDbBackend};
-use serde_json::{json, Value};
+use serde_json::json;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 use sqlx::{Connection as _, Executor as _};
 use std::collections::BTreeSet;
-use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+#[path = "support/sql_rpc.rs"]
+mod sql_rpc;
+use sql_rpc::SqlRpcClient;
+use std::path::PathBuf;
 
 const MOCK_MULTI_WORKER_PY: &str = r#"import json, os, pathlib, sys
 
@@ -118,63 +119,6 @@ for line in sys.stdin:
     sys.stdout.flush()
 "#;
 
-struct LiveMultiRpcClient {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
-    next_id: u64,
-}
-
-impl LiveMultiRpcClient {
-    fn spawn(worker_script: &Path, pid_log: &Path) -> Self {
-        let cart_08b = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .ancestors().nth(3)
-            .unwrap()
-            .join("artifacts/portia_v3_unified_cartridge_08b_base.json");
-        let worker_cmd = format!("python3 -u {} {}", worker_script.display(), cart_08b.display());
-        let mut child = Command::new(env!("CARGO_BIN_EXE_portia-cli"))
-            .args(["rpc", "--stdio", "--default-model", "0.8b-base", "--worker-cmd", &worker_cmd])
-            .env("MOCK_WORKER_PID_LOG", pid_log)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("failed to spawn portia-cli rpc --stdio");
-        Self {
-            stdin: child.stdin.take().unwrap(),
-            stdout: BufReader::new(child.stdout.take().unwrap()),
-            child,
-            next_id: 1,
-        }
-    }
-
-    fn request_jsonl(&mut self, method: &str, params: Value) -> Value {
-        let id = self.next_id;
-        self.next_id += 1;
-        let msg = serde_json::to_string(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })).unwrap();
-        writeln!(self.stdin, "{msg}").unwrap();
-        self.stdin.flush().unwrap();
-        let mut line = String::new();
-        assert!(self.stdout.read_line(&mut line).unwrap() > 0, "EOF on {method}");
-        let parsed: Value = serde_json::from_str(line.trim()).unwrap();
-        assert_eq!(parsed["id"], json!(id));
-        parsed
-    }
-
-    fn call_ok(&mut self, method: &str, params: Value) -> Value {
-        let resp = self.request_jsonl(method, params);
-        assert!(resp.get("error").is_none(), "JSON-RPC error on {method}: {resp}");
-        resp["result"].clone()
-    }
-}
-
-impl Drop for LiveMultiRpcClient {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
 #[test]
 fn rpc_stdio_server_manages_concurrent_sessions_autocommit_wal_backup_and_forensics() {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -220,9 +164,9 @@ fn rpc_stdio_server_manages_concurrent_sessions_autocommit_wal_backup_and_forens
     assert!(std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0) > 0);
 
     let pid_log = temp_dir.path().join("worker_pids.log");
-    let mut client = LiveMultiRpcClient::spawn(&worker_script, &pid_log);
+    let mut client = SqlRpcClient::spawn(&worker_script, "python3 -u", &[("MOCK_WORKER_PID_LOG", &pid_log)]);
     assert_eq!(client.call_ok("ping", json!({})), json!({ "pong": true }));
-    assert_eq!(client.request_jsonl("session.nonexistent", json!({}))["error"]["code"], json!(-32601));
+    assert_eq!(client.call("session.nonexistent", json!({})).unwrap_err().0, -32601);
 
     let s1 = client.call_ok(
         "session.open",

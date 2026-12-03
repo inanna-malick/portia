@@ -13,8 +13,7 @@ use portia_core::CartridgeBank;
 use serde::{Deserialize, Serialize};
 
 pub use live_worker_gate::{
-    run_live_worker_bf16_silence_gate, run_live_worker_bf16_silence_gate_with_exported_checkpoint,
-    run_live_worker_bf16_silence_gate_with_options, Bf16BackgroundPrefixes,
+    run_live_worker_bf16_silence_gate, Bf16BackgroundPrefixes, Bf16GateOptions,
 };
 pub use physical_gate::run_bf16_physical_gate;
 

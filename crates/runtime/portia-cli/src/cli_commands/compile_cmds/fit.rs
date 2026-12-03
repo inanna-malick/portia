@@ -111,6 +111,7 @@ impl FitArgs {
 struct StageReplaySource<'a> {
     archive: &'a StageEvidenceArchive,
     directory: &'a Path,
+    layout: Option<&'a portia_compiler::lowering::online::OnlineLayout>,
 }
 
 #[derive(Default)]
@@ -154,6 +155,7 @@ fn prepare_for_stage(
             groups,
             replay.map(|source| source.directory),
             knobs,
+            replay.and_then(|source| source.layout),
         );
     }
     if let Some(spec) = category {
@@ -193,17 +195,13 @@ fn prepare_for_stage(
             groups,
             replay.map(|source| source.directory),
             knobs,
+            replay.and_then(|source| source.layout),
         );
     }
-    let mut spec = portia_sql::recipes::read_sql_fit_capture(path, installed, mode)?;
+    let (mut spec, plan) = portia_sql::recipes::read_sql_fit_capture(path, installed, mode)?;
     if let Some(source) = replay {
         spec.fit_evidence.stage_replay = Some(source.archive.clone());
     }
-    let raw = spec
-        .lowered_circuit_plan
-        .as_ref()
-        .context("missing authored SQL plan")?;
-    let plan: portia_sql::recipes::LoweredSqlCircuitPlan = serde_json::from_str(raw.get())?;
     let native_leaves = spec
         .slot_obligations
         .iter()
@@ -235,6 +233,7 @@ fn prepare_for_stage(
         groups,
         replay.map(|source| source.directory),
         knobs,
+        replay.and_then(|source| source.layout),
     )
 }
 
@@ -385,11 +384,8 @@ pub(super) fn compile(input: &Path, out: &Path, args: &FitArgs, mode: FitMode, r
                 if let Some(file) = &args.stage_archive {
                     let file = file.canonicalize()?;
                     native_source::protect(out, file.parent().context("stage archive requires a parent directory")?)?;
-                    if args.fit_knobs.is_none() && !selected {
-                        return staged::reproduce(input, mode.into(), &saved, category.as_ref(), args, out, layout, &file);
-                    }
                 }
-                return staged::run(input,mode.into(),&saved,category.as_ref(),args,out,layout.with_fit_knobs(&args.resolved_knobs)?);
+                return staged::run(input,mode.into(),&saved,category.as_ref(),args,out,layout);
             }
             ensure!(args.stage_archive.is_none(), "--stage-archive requires registered stage histories");
             ensure!(!selected,"--enable/--disable require registered online physical stage histories");

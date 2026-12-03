@@ -35,12 +35,20 @@ pub fn read_sql_capture(path: &Path) -> Result<CompileCartridgeInputSpec> {
     CompileCartridgeInputSpec::read_with_plan_validator(path, |raw,spec| validate_measured_obligations(&decode_recorded_plan(raw)?,spec,false))
 }
 
+/// Recover the original organ declarations when reproducing a pre-registration SQL archive.
+pub fn recorded_stance_for_replay(path: &Path) -> Result<Option<LoweredSqlCircuitPlan>> {
+    #[derive(serde::Deserialize)]
+    struct Envelope { lowered_circuit_plan: Option<LoweredSqlCircuitPlan> }
+    let raw: Envelope = serde_json::from_reader(std::io::BufReader::new(fs::File::open(path)?))?;
+    Ok(raw.lowered_circuit_plan.filter(|p| p.stance.as_ref().is_some_and(|s| s.motor_rails.is_none())))
+}
+
 /// Bind checkpoint-derived SQL directions to the exact authored receiver occurrences.
 pub fn read_sql_fit_capture(
     path: &Path,
     installed: Option<&Path>,
     mode: portia_compiler::wire::fitting::CompilationMode,
-) -> Result<CompileCartridgeInputSpec> {
+) -> Result<(CompileCartridgeInputSpec, LoweredSqlCircuitPlan)> {
     let mut plan = None;
     let mut spec = CompileCartridgeInputSpec::read_with_plan_validator(path, |raw, spec| {
         let decoded = decode_recorded_plan(raw)?;
@@ -48,7 +56,7 @@ pub fn read_sql_fit_capture(
         plan = Some(decoded);
         Ok(())
     })?;
-    let plan = plan.context("missing authored SQL fit plan")?;
+    let mut plan = plan.context("missing authored SQL fit plan")?;
     for rule in plan.orient_router.margin_assists.keys() {
         if let Some(ob) = spec.obligations.iter().flatten().find(|ob| ob.obligation_id == rule.as_str()) {
             ensure!(
@@ -60,16 +68,79 @@ pub fn read_sql_fit_capture(
         }
     }
     let mut authored = std::collections::BTreeSet::new();
+    let mut motor_layers = std::collections::BTreeMap::new();
     for leaf in plan.native_measurement_duties() {
+        if leaf.rail_receiver == Some(super::SqlRailReceiver::Motor) {
+            if let Some(rail) = spec.fit_evidence.receiver_rails.get(&leaf.scoped) {
+                ensure!(rail.guard.admits(None) && spec.fit_evidence.installed_substrate_sha256.as_ref() == Some(&rail.producer.sha256),
+                    "motor rail does not attest this capture's installed producer and whole-model guard");
+                let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+                let layer = portia_compiler::export_safetensors::receiver_rail_capture_layer(dir, rail)?;
+                ensure!(motor_layers.insert(leaf.name.clone(), layer).is_none(), "ambiguous SQL motor occurrence");
+            }
+        }
         authored.insert(leaf.name);
         authored.insert(leaf.scoped);
         if let Some(super::SqlMeasurementDuty::Decision { rule }) = leaf.duty {
             authored.insert(rule.as_str().to_owned());
         }
     }
+    if !spec.fit_evidence.physical_histories.is_empty() || plan.stance.as_ref().is_some_and(|s| s.motor_rails.is_some()) {
+        plan.verify_motor_rails(motor_layers)?;
+    }
     spec.hydrate_fit_readouts_for(path, installed, mode, |name| authored.contains(name))?;
     project_decision_readouts(&plan, &mut spec.fit_evidence)?;
-    Ok(spec)
+    Ok((spec, plan))
+}
+
+/// A headwind twin uses one failed and one completed thought from the same world.
+/// Its off-cursor controls come from independent worlds, including on older captures
+/// which registered every interior token of both twins as a possible control.
+fn register_headwind_twins(
+    name: &str,
+    evidence: &mut portia_compiler::cartridge_compile::gpu_fit::FitEvidence,
+) -> Result<()> {
+    use portia_compiler::cartridge_compile::gpu_fit::{EvidenceFold, EvidenceRole};
+    use std::collections::BTreeMap;
+    let Some(ids) = evidence.physical_histories.rows.get(name) else { return Ok(()) };
+    let labels = evidence.stages.get(name).context("missing SQL headwind row registration")?;
+    ensure!(labels.len() == ids.len(), "SQL headwind row and tape counts disagree");
+    let mut worlds = BTreeMap::new();
+    for (i, (label, id)) in labels.iter().zip(ids).enumerate() {
+        let (fold, pack, rows) = worlds.entry(&label.world_id)
+            .or_insert_with(|| (label.fold, &label.pack, BTreeMap::new()));
+        ensure!(*fold == label.fold && *pack == &label.pack, "SQL headwind world crosses folds or packs");
+        let Some(id) = id else { continue };
+        let tape = evidence.physical_histories.tapes.get(*id).context("unknown SQL headwind tape")?;
+        ensure!(label.world_id == tape.world_id && label.pack == tape.pack && label.fold == tape.fold
+            && label.role == tape.role, "SQL headwind tape disagrees with its registered row");
+        evidence.physical_histories.verify_source_history(tape)?;
+        rows.entry(label.role).or_insert(i);
+    }
+    use EvidenceRole::{Background, Negative, Positive};
+    let mut chosen = Vec::new();
+    for fold in [EvidenceFold::Fit, EvidenceFold::Guard] {
+        let members = worlds.iter().filter(|(_, (f, _, _))| *f == fold).map(|(world, (_, _, rows))| (world, rows));
+        let paired = |rows: &BTreeMap<_, _>| rows.contains_key(&Positive) && rows.contains_key(&Negative);
+        let control = members.clone().filter(|(_, r)| r.contains_key(&Background))
+            .min_by_key(|(_, r)| paired(r)).map(|(world, _)| world);
+        let mut twins = Vec::new();
+        let mut backgrounds = Vec::new();
+        for (world, rows) in members {
+            if paired(rows) && Some(world) != control {
+                twins.push([rows[&Positive], rows[&Negative]]);
+            } else if let Some(&bg) = rows.get(&Background) {
+                backgrounds.push(bg);
+            }
+        }
+        // Preserve the registered receiver order on captures that already had valid twins.
+        twins.sort_unstable();
+        backgrounds.sort_unstable();
+        chosen.extend(twins.into_iter().flatten());
+        chosen.extend(backgrounds);
+    }
+    evidence.headwind_fit_rows.insert(name.into(), chosen);
+    Ok(())
 }
 
 pub(super) fn project_decision_readouts(
@@ -112,6 +183,9 @@ pub(super) fn project_decision_readouts(
                 "PostThink close token or polarity differs from {}",
                 leaf.scoped
             );
+            if polarity == PostThinkPolarity::ContinuationOverClose {
+                register_headwind_twins(&leaf.scoped, evidence)?;
+            }
             post.insert(leaf.scoped);
         }
     }

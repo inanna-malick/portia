@@ -479,15 +479,16 @@ fn finalize_oracle_capture_harvest(
     } else {
         Vec::new()
     };
-    let mut fit_evidence=procedural::fit_evidence(units, &harvester, &assembled.obligations, &setup.plan, &sibling_pairs, rejected, &rollout_rows)?;
+    let mut plan = setup.plan.clone();
+    let mut fit_evidence=procedural::fit_evidence(units, &harvester, &assembled.obligations, &plan, &sibling_pairs, rejected, &rollout_rows)?;
     if let Some(path)=&config.receiver_rails {
-        procedural::rails::attach(path,&setup.checkpoint_dir,&setup.plan,&mut fit_evidence,output_path)?;
+        procedural::rails::attach(path,&setup.checkpoint_dir,&mut plan,&mut fit_evidence,output_path)?;
     }
-    procedural::operands::bind(&setup.plan, &mut fit_evidence, &geom_matrices, output_path)?;
+    procedural::operands::bind(&plan, &mut fit_evidence, &geom_matrices, output_path)?;
     let mut slot_obligations=Vec::new();
     if let Some(registration)=&config.precommitment_files {
         portia_compiler::cartridge_compile::category_v2::stance_capture::precommitment::attach(
-            registration,output_path.parent().unwrap_or(Path::new(".")),&setup.plan.circuit,setup.checkpoint_revision.as_deref().context("missing checkpoint identity for thought-entry whitening")?,
+            registration,output_path.parent().unwrap_or(Path::new(".")),&plan.circuit,setup.checkpoint_revision.as_deref().context("missing checkpoint identity for thought-entry whitening")?,
             &mut fit_evidence,&mut slot_obligations)?;
     }
     let semantic_digest = fit_evidence.semantic_binding()?.map(|sha|vec![sha]);
@@ -544,7 +545,6 @@ fn finalize_oracle_capture_harvest(
             *room_counts_by_depth.entry(unit.tree.nodes[*id].depth()).or_default() += 1;
         }
     }
-    let mut plan = setup.plan.clone();
     plan.bind_capture_sidecar(portia_compiler::ir::SidecarBindingReceipt {
         sidecar_rel_path: sidecar_file_name.clone(),
         raw_safetensors_sha256: sidecar_digest.clone(),

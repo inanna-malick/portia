@@ -322,6 +322,24 @@ pub struct RolloutRowSource {
 }
 
 impl FitEvidence {
+    /// Only these original row ordinals participate in a paired headwind fit. The
+    /// signed stage and tape tables are always retained in full for sidecar verification.
+    pub(crate) fn fit_rows<'a>(
+        &'a self, key: &str, rows: &'a [EvidenceRow],
+    ) -> Result<impl Iterator<Item = (usize, &'a EvidenceRow)> + 'a, crate::V2CompilerError> {
+        let selected = self.headwind_fit_rows.get(key);
+        let mut seen = BTreeSet::new();
+        if selected.is_some_and(|ids| ids.iter().any(|&i| i >= rows.len() || !seen.insert(i))) {
+            return Err(crate::V2CompilerError::WireIntegrity(format!(
+                "{key}: invalid headwind fit row selection"
+            )));
+        }
+        Ok((0..selected.map_or(rows.len(), Vec::len)).map(move |j| {
+            let i = selected.map_or(j, |ids| ids[j]);
+            (i, &rows[i])
+        }))
+    }
+
     /// Seal source lineage, row roles, operand file and per-scope rails before making the SQL capture visible.
     pub fn semantic_binding(&self) -> Result<Option<Vec<f64>>, serde_json::Error> {
         use sha2::{Digest, Sha256};
@@ -453,6 +471,9 @@ impl MeasuredSqlReadout {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FitEvidence {
+    /// Derived from registered world, fold and cursor roles, and never deserialized.
+    #[serde(skip)]
+    pub headwind_fit_rows: BTreeMap<String, Vec<usize>>,
     /// Derived from verified W_U rows, never accepted as a submitted omission.
     #[serde(skip)]
     pub measured_readouts: BTreeMap<String, MeasuredSqlReadout>,
@@ -577,6 +598,7 @@ pub struct FitResponse {
 }
 
 pub struct PreparedFit {
+    pub(crate) frozen_numerical: Option<crate::lowering::FrozenNumerical>,
     pub(super) rapid_selection: Option<crate::wire::fitting::RapidSelectionReceipt>,
     pub(super) stance_fragments: BTreeSet<String>,
     pub(crate) margin_floors: BTreeMap<String, f64>,
@@ -592,6 +614,8 @@ pub struct PreparedFit {
     pub(super) active_groups: Option<BTreeSet<usize>>,
     pub(super) receiver_rails: BTreeMap<String, portia_arch::wire::RailConsumerWitness>,
     pub(super) operation_rows: BTreeMap<String, Vec<EvidenceRow>>,
+    /// Original registration matched to the actual predecessor history, by Fisher input ordinal.
+    pub(super) fisher_histories: BTreeMap<String, Vec<Option<usize>>>,
     pub(super) semantic_history_indices: BTreeMap<String, Vec<usize>>,
     pub native_groups:BTreeSet<usize>,
     pub(crate) partial:bool,

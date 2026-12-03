@@ -142,12 +142,31 @@ pub(super) fn render_compact_markdown_table(
     out
 }
 
+pub(super) enum TraceQuery<'a> {
+    Status,
+    Tree { task: &'a str },
+    Flares { rut_cos_threshold: f64, clause_attn_floor: f64 },
+    Phenomena,
+    Html { out_html: &'a Path, task: Option<&'a str> },
+    Sql { query: &'a str, max_rows: usize },
+}
+
 pub(super) fn run_python_duckdb_bridge(
     sources: &TraceDataSources,
-    mode: &str,
-    arg1: &str,
-    arg2: &str,
+    query: TraceQuery<'_>,
 ) -> Result<String, TraceCliError> {
+    let max_columns = if matches!(query, TraceQuery::Status) { 8 } else { 7 };
+    let (mode, arg1, arg2) = match query {
+        TraceQuery::Status => ("status", String::new(), String::new()),
+        TraceQuery::Tree { task } => ("tree", task.to_owned(), String::new()),
+        TraceQuery::Flares { rut_cos_threshold, clause_attn_floor } =>
+            ("flares", rut_cos_threshold.to_string(), clause_attn_floor.to_string()),
+        TraceQuery::Phenomena => ("phenomena", String::new(), String::new()),
+        TraceQuery::Html { out_html, task } =>
+            ("html", out_html.to_string_lossy().into_owned(), task.unwrap_or_default().to_owned()),
+        TraceQuery::Sql { query, max_rows } =>
+            ("sql", query.to_owned(), max_rows.max(1).to_string()),
+    };
     let mut command = trace_query_command()?;
     let python_bin = command.get_program().to_string_lossy().into_owned();
 
@@ -169,8 +188,8 @@ pub(super) fn run_python_duckdb_bridge(
             &opt_str(&sources.attn_spans_parquet),
             &opt_str(&sources.sqlite_db),
             &jsonl_arg,
-            arg1,
-            arg2,
+            &arg1,
+            &arg2,
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -190,6 +209,5 @@ pub(super) fn run_python_duckdb_bridge(
 
     let stdout_txt = String::from_utf8_lossy(&out.stdout);
     let payload: PythonBridgeTablePayload = serde_json::from_str(stdout_txt.trim())?;
-    let max_columns = if mode == "status" { 8 } else { 7 };
     Ok(render_compact_markdown_table(&payload, max_columns))
 }

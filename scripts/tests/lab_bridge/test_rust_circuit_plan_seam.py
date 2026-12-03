@@ -265,13 +265,13 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
                 self.lm_head = torch.nn.Linear(2, 12)
                 self.rope_deltas = 999
 
-            def forward(self, input_ids, past_key_values, use_cache, logits_to_keep):
-                calls.append((mount.mount.call_args.args[0], input_ids.tolist()[0], past_key_values,
+            def forward(self, input_ids, cache, use_cache, logits_to_keep):
+                calls.append((mount.mount.call_args.args[0], input_ids.tolist()[0], cache,
                               self.rope_deltas))
                 self.rope_deltas = 1
                 hidden = self.layers[0](input_ids.unsqueeze(-1).float().expand(-1, -1, 2))
-                end = (past_key_values or 0) + input_ids.shape[1]
-                return SimpleNamespace(logits=self.lm_head(hidden), past_key_values=end)
+                end = (cache or 0) + input_ids.shape[1]
+                return SimpleNamespace(logits=self.lm_head(hidden), cache=end)
 
         model = Decoder()
         tokenizer = SimpleNamespace(decode=lambda ids: str(ids[0]))

@@ -124,18 +124,6 @@ pub(in crate::gym_cmd) fn is_evicted_subagent_slot_error(
         || msg.contains("kv_slot") && msg.contains("not found")
 }
 
-#[allow(dead_code)]
-fn encode_plain_gym(
-    bpe_encoder: &dyn PlainBpeEncoder,
-    text: &str,
-) -> Result<InklingPlainBpeTokens, GymError> {
-    bpe_encoder.encode_plain(text).map_err(|err| {
-        GymError::ExoHarness(portia_exo::HarnessInternalError::Tokenizer {
-            detail: err.to_string(),
-        })
-    })
-}
-
 /// Strictly grade a `t - 1` counterfactual sibling turn as `passed` ONLY when it executes a
 /// verification-bearing opcode (`Commit`, explicit-verification `Bash`/`Python`, `Rewind`, or
 /// `Respond` — NEVER a plain `Read`, `Rg`, `Edit`, `Fold`, or exploratory `Bash`/`Python` command)

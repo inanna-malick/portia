@@ -109,44 +109,6 @@ pub fn export_zero_widen_checkpoint_with_family(
     Ok(export_receipt)
 }
 
-/// Stream-patch `checkpoint_dir` into `out_dir` with `< 12 MiB` bounded working memory.
-pub fn export_cartridge_to_safetensors_dir(
-    checkpoint_dir: &Path,
-    cartridge_json: &Path,
-    out_dir: &Path,
-    include_banks: &[String],
-    copy_unmodified_shards: bool,
-) -> Result<PatchReceipt> {
-    export_cartridge_to_safetensors_dir_with_options(
-        checkpoint_dir,
-        cartridge_json,
-        out_dir,
-        include_banks,
-        copy_unmodified_shards,
-        &ExportSafetensorsOptions::default(),
-    )
-}
-
-/// Stream-patch `checkpoint_dir` into `out_dir` with explicit [`ExportSafetensorsOptions`].
-pub fn export_cartridge_to_safetensors_dir_with_options(
-    checkpoint_dir: &Path,
-    cartridge_json: &Path,
-    out_dir: &Path,
-    include_banks: &[String],
-    copy_unmodified_shards: bool,
-    options: &ExportSafetensorsOptions,
-) -> Result<PatchReceipt> {
-    export_cartridge_to_safetensors_dir_with_receipt(
-        checkpoint_dir,
-        cartridge_json,
-        out_dir,
-        include_banks,
-        copy_unmodified_shards,
-        options,
-    )
-    .map(|r| r.patch_receipt)
-}
-
 fn load_partial_checkpoint_sconv_and_queries(
     checkpoint_dir: &Path,
     hidden_size: usize,

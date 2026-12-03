@@ -32,29 +32,42 @@ pub struct MarginAssistProfile {
     pub physical: BTreeMap<LoopSiteCoord, MarginAssistSite>,
 }
 
-/// The exported recipe and physical file compiler share this exact stage tree.
-pub fn margin_assist_chain(
+/// A legacy proportional chain owns its complete measured profile. For staged SQL,
+/// each proportional receiver must occupy the layer of its own signed rail trace.
+pub enum MicroturnActuation<'a> {
+    Proportional,
+    Registered(&'a BTreeMap<String, LayerIndex>),
+}
+
+pub fn microturn_chain(
     plan: MarginAssistPlan,
     group: ConsecutiveGroupId,
     trigger: Locus,
     name: &str,
+    actuation: MicroturnActuation<'_>,
 ) -> Result<Circuit, V2CompilerError> {
-    microturn_chain(plan, group, trigger, name, true)
-}
-
-/// At a checkpoint without a homogeneous rail, the same measured actuator stages
-/// may steer a residual directly. These leaves carry no proportional-margin claim.
-pub fn adiabatic_rotation_chain(plan: MarginAssistPlan, group: ConsecutiveGroupId, trigger: Locus, name: &str) -> Result<Circuit, V2CompilerError> {
-    microturn_chain(plan, group, trigger, name, false)
-}
-
-fn microturn_chain(plan: MarginAssistPlan, group: ConsecutiveGroupId, trigger: Locus, name: &str, proportional: bool) -> Result<Circuit, V2CompilerError> {
+    use crate::ir::placement::error;
     plan.validate().map_err(crate::ir::placement::error)?;
+    let mut band = plan.band;
+    let mut sequence_start = None;
+    if let MicroturnActuation::Registered(receivers) = &actuation {
+        for offset in 0..plan.turns {
+            let Some(layer) = receivers.get(&format!("{name}/turn_{offset}")) else { continue };
+            let first = layer.get().checked_sub(usize::from(offset))
+                .ok_or_else(|| error("rail receiver precedes its scheduled turn"))?;
+            let last = first.checked_add(usize::from(plan.turns) - 1)
+                .ok_or_else(|| error("rail receiver outside the actuator schedule"))?;
+            if band.topology.loop_layers != 0 || !plan.band.steps().contains(&first)
+                || !plan.band.steps().contains(&last) || sequence_start.replace(first).is_some_and(|old| old != first) {
+                return Err(error("registered motor layers do not form a consecutive turn sequence within the authored band"));
+            }
+            band = crate::ir::StageBand::new(band.topology, portia_core::VisitStepIndex::new(first), portia_core::VisitStepIndex::new(last)).map_err(error)?;
+            band.sensor_anchor = plan.band.sensor_anchor;
+        }
+    }
     let mut stages = Vec::new();
     for offset in 0..plan.turns {
-        let band = plan
-            .band
-            .in_sequence(ConsecutiveStep {
+        let constraint = band.in_sequence(ConsecutiveStep {
                 group,
                 offset,
                 length: plan.turns,
@@ -62,7 +75,9 @@ fn microturn_chain(plan: MarginAssistPlan, group: ConsecutiveGroupId, trigger: L
             .map_err(crate::ir::placement::error)?;
         let angle = ChordalAngleRad::try_new(plan.angle_rad)?;
         let layer = LayerIndex::new(0);
-        let placeholder = if proportional {
+        let occurrence = format!("{name}/turn_{offset}");
+        let placeholder = if matches!(&actuation, MicroturnActuation::Proportional)
+            || matches!(&actuation, MicroturnActuation::Registered(receivers) if receivers.contains_key(&occurrence)) {
             Organ::MarginAssist { layer, target_dir: Vec::new(), angle }
         } else {
             Organ::ResidualRotation { layer, target_dir: Vec::new(), angle }
@@ -70,9 +85,9 @@ fn microturn_chain(plan: MarginAssistPlan, group: ConsecutiveGroupId, trigger: L
         let w = WireLeaf::new(trigger.into(), placeholder)
             .with_placement(StagePlacement::ProfileGuided {
                 role: OrganRole::ActuatorTransmission,
-                constraint: band,
+                constraint,
             })
-            .with_name(format!("{name}/turn_{offset}"));
+            .with_name(occurrence);
         stages.push(Circuit::wire(w));
     }
     stages
@@ -107,7 +122,7 @@ pub(crate) fn expand(
             "obligation and microturn angles disagree"
         );
         let group = NonZeroU64::new(idx as u64 + 1).context("exhausted stance groups")?;
-        let c = margin_assist_chain(profile.plan, pipe_sequence(group), Locus::new(), &ob.obligation_id)?
+        let c = microturn_chain(profile.plan, pipe_sequence(group), Locus::new(), &ob.obligation_id, MicroturnActuation::Proportional)?
             .mounted_on(HostSpan::orient_trunk());
         for leaf in c.capture_plan()?.candidates {
             ensure!(
@@ -199,11 +214,12 @@ mod tests {
             turns: 2,
             angle_rad: 4.0_f64.to_radians(),
         };
-        let circuit = margin_assist_chain(
+        let circuit = microturn_chain(
             plan,
             pipe_sequence(NonZeroU64::new(1).unwrap()),
             Locus::new(),
             "conditional_mutation",
+            MicroturnActuation::Proportional,
         )
         .unwrap()
         .mounted_on(HostSpan::orient_trunk());

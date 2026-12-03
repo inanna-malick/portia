@@ -1,5 +1,7 @@
 //! Cache uncalibrated physical forward results. A refit verifies the original worker
 //! transaction and applies its own stage calibration, allocation, and release checks.
+#[path = "observations/placement.rs"]
+pub mod placement;
 use super::margin::NativeContrast;
 use super::mount::StageSha256;
 use super::{
@@ -58,14 +60,30 @@ pub(in crate::lowering::staged) struct ContrastOperand {
     pub(in crate::lowering::staged) history_indices: Vec<usize>,
 }
 
-fn digest(bytes: &[u8]) -> String {
+pub(in crate::lowering::staged) fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
 fn address(raw: &[u8], geometry: &ObservationGeometry) -> Result<String> {
     let req: IssuedForward = serde_json::from_slice(raw)?;
-    // These identify the issuing transaction. The worker reads the explicit physical
-    // projection, selected hooks and registered histories below.
+    let bases = verified_bases(&req, geometry)?;
+    // The forward measures unscaled positive-minus-negative logits. The requested
+    // floor belongs to the new fit and is reapplied to these same raw observations.
+    let contrasts = req.logit_contrasts.iter().map(|op| {
+        (&op.tensor, &op.contrast.promote, &op.contrast.suppress, &op.history_indices)
+    }).collect::<Vec<_>>();
+    let physical = digest(&serde_json::to_vec(&(
+        "portia.stage.observation.v3", geometry, &req.checkpoint, &req.installed_substrate_sha256,
+        req.mount.identity(&req.installed_substrate_sha256).physical(), req.pass, &req.placement,
+        &req.histories, &req.inputs, contrasts, bases,
+    ))?);
+    match &req.acquisition {
+        Some(acquisition) => Ok(digest(&serde_json::to_vec(&("portia.stage.acquisition.v1", physical, acquisition))?)),
+        None => Ok(physical),
+    }
+}
+
+fn verified_bases<'a>(req: &'a IssuedForward, geometry: &ObservationGeometry) -> Result<BTreeSet<&'a String>> {
     ensure!(
         req.schema_version == "portia-stage-forward-v2"
             && geometry.hidden_size > 0
@@ -101,39 +119,7 @@ fn address(raw: &[u8], geometry: &ObservationGeometry) -> Result<String> {
             && req.deflation_bases.values().all(|p| p.is_absolute()),
         "forward intervention bases differ from the registered histories"
     );
-    // The forward measures unscaled positive-minus-negative logits. The requested
-    // floor belongs to the new fit and is reapplied to these same raw observations.
-    let contrasts = req
-        .logit_contrasts
-        .iter()
-        .map(|op| {
-            (
-                &op.tensor,
-                &op.contrast.promote,
-                &op.contrast.suppress,
-                &op.history_indices,
-            )
-        })
-        .collect::<Vec<_>>();
-    let physical = digest(&serde_json::to_vec(&(
-        "portia.stage.observation.v3",
-        geometry,
-        req.checkpoint,
-        &req.installed_substrate_sha256,
-        req.mount
-            .identity(&req.installed_substrate_sha256)
-            .physical(),
-        req.pass,
-        req.placement,
-        &req.histories,
-        req.inputs,
-        contrasts,
-        bases,
-    ))?);
-    match req.acquisition {
-        Some(acquisition) => Ok(digest(&serde_json::to_vec(&("portia.stage.acquisition.v1", physical, acquisition))?)),
-        None => Ok(physical),
-    }
+    Ok(bases)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -335,25 +321,39 @@ fn receive(
 pub struct ImportedObservations {
     current: ObservationGeometry,
     entries: BTreeMap<String, ImportedObservation>,
+    placements: BTreeMap<String, ArchivedObservation>,
 }
 
 /// A stage directory and its immutable receipt identity from the detached package inventory.
 #[derive(Clone, Debug)]
 pub struct ArchivedObservation {
-    directory: PathBuf,
+    source: ArchivedSource,
     receipt_sha256: String,
+}
+
+#[derive(Clone, Debug)]
+enum ArchivedSource {
+    Forward(PathBuf),
+    Placement(PathBuf),
 }
 
 impl ArchivedObservation {
     pub(in crate::lowering::staged) fn new(directory: PathBuf, receipt_sha256: String) -> Self {
         Self {
-            directory,
+            source: ArchivedSource::Forward(directory),
             receipt_sha256,
         }
     }
 
+    pub(in crate::lowering::staged) fn placement(file: PathBuf, receipt_sha256: String) -> Self {
+        Self { source: ArchivedSource::Placement(file), receipt_sha256 }
+    }
+
     pub fn directory(&self) -> &Path {
-        &self.directory
+        match &self.source {
+            ArchivedSource::Forward(dir) => dir,
+            ArchivedSource::Placement(file) => file.parent().expect("verified placement member"),
+        }
     }
 }
 
@@ -368,7 +368,13 @@ impl ImportedObservations {
         current: &ObservationGeometry,
     ) -> Result<Self> {
         let mut entries = BTreeMap::<String, ImportedObservation>::new();
+        let mut placements = BTreeMap::new();
         for source in sources {
+            if let ArchivedSource::Placement(file) = &source.source {
+                let key = placement::import_key(file, &source.receipt_sha256, current)?;
+                ensure!(placements.insert(key, source.clone()).is_none(), "duplicate detached placement probe");
+                continue;
+            }
             let directory = source.directory();
             let original = fs::read(local_file(directory, Path::new("observed-request.json"))?)?;
             let raw = fs::read(local_file(directory, Path::new("observation.json"))?)?;
@@ -407,6 +413,7 @@ impl ImportedObservations {
         Ok(Self {
             current: current.clone(),
             entries,
+            placements,
         })
     }
 

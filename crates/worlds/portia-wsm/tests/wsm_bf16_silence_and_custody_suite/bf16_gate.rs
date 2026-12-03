@@ -120,7 +120,7 @@ for line in sys.stdin:
 fn test_b_wsm_bf16_gate_native_emulated_and_missing_dtype_qualification() {
     let tmp = tempfile::tempdir().expect("create bf16-gate tempdir");
     let mock_py = tmp.path().join("mock_bf16_worker.py");
-    write_synthetic_qwen3_checkpoint_metadata(&tmp.path().join("stock"));
+    CHECKPOINT.write_metadata(&tmp.path().join("stock"));
     write_mock_bf16_gate_worker_py(&mock_py);
 
     let silent_cart = WireCartridgeManifestJson {
@@ -165,13 +165,13 @@ fn test_b_wsm_bf16_gate_native_emulated_and_missing_dtype_qualification() {
     // `[control]` Hardware-native BF16 (`compute_dtype = "bfloat16"`, `native_bf16_supported = true`)
     // passes with `qualification_tier == "qualified_bf16"`.
     let mut w_native = spawn_mode("native_bf16");
-    let rep_native = run_live_worker_bf16_silence_gate_with_options(
+    let rep_native = run_live_worker_bf16_silence_gate(
         &mut w_native,
         &cart_path,
         &[0],
-        &prefixes,
+        Bf16BackgroundPrefixes::Explicit(&prefixes),
         &thresholds,
-        false,
+        Bf16GateOptions::default(),
     )
     .expect("native bf16 gate");
     assert!(rep_native.gate_holds);
@@ -182,13 +182,13 @@ fn test_b_wsm_bf16_gate_native_emulated_and_missing_dtype_qualification() {
     // WITHOUT `--allow-fp16-dev` fails closed (`gate_holds == false`, `"unqualified_emulated_bf16"`),
     // both via library API and CLI subprocess!
     let mut w_emu_strict = spawn_mode("emulated_bf16");
-    let rep_emu_strict = run_live_worker_bf16_silence_gate_with_options(
+    let rep_emu_strict = run_live_worker_bf16_silence_gate(
         &mut w_emu_strict,
         &cart_path,
         &[0],
-        &prefixes,
+        Bf16BackgroundPrefixes::Explicit(&prefixes),
         &thresholds,
-        false,
+        Bf16GateOptions::default(),
     )
     .expect("emulated bf16 strict gate report");
     assert!(
@@ -276,13 +276,13 @@ fn test_b_wsm_bf16_gate_native_emulated_and_missing_dtype_qualification() {
     // even when `allow_fp16_dev == true`!
     for allow_dev in [false, true] {
         let mut w_missing = spawn_mode("missing_dtype");
-        let rep_missing = run_live_worker_bf16_silence_gate_with_options(
+        let rep_missing = run_live_worker_bf16_silence_gate(
             &mut w_missing,
             &cart_path,
             &[0],
-            &prefixes,
+            Bf16BackgroundPrefixes::Explicit(&prefixes),
             &thresholds,
-            allow_dev,
+            Bf16GateOptions { allow_fp16_dev: allow_dev, ..Default::default() },
         )
         .expect("missing dtype gate report");
         assert!(
@@ -300,13 +300,13 @@ fn test_b_wsm_bf16_gate_native_emulated_and_missing_dtype_qualification() {
     // closed (`Err`), never silently falling back to top-k logits!
     let mut w_corrupt = spawn_mode("corrupt_sidecar");
     assert!(
-        run_live_worker_bf16_silence_gate_with_options(
+        run_live_worker_bf16_silence_gate(
             &mut w_corrupt,
             &cart_path,
             &[0],
-            &prefixes,
+            Bf16BackgroundPrefixes::Explicit(&prefixes),
             &thresholds,
-            false,
+            Bf16GateOptions::default(),
         )
         .is_err(),
         "corrupt BF16 logits sidecar must return Err rather than falling back to top-k logits"

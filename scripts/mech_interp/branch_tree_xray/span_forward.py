@@ -362,7 +362,7 @@ def _run_token_sliced_mlp_fallback(
     output_hidden_states: bool = False,
     logits_to_keep: Optional[int] = None,
 ) -> Any:
-    """Fallback for toy test models whose `forward()` returns `past_key_values=None`."""
+    """Fallback for toy test models whose `forward()` returns `cache=None`."""
     if not manifest or len(token_spans) <= 1:
         if manifest and token_spans:
             _pkg._mount_bank_grad_safe(mounter, manifest, token_spans[-1][0], None)
@@ -535,14 +535,14 @@ class _IncrementalSpanScheduledModelProxy:
                 active_b = _pkg._mount_bank_grad_safe(self._mounter, self._manifest, req_b, active_b)
                 out_s = self._model(
                     input_ids=input_ids[:, offset : offset + seg_len],
-                    past_key_values=past,
+                    cache=past,
                     use_cache=True,
                     output_hidden_states=output_hidden_states,
                 )
-                if seg_i == 0 and len(spans_use) > 1 and getattr(out_s, "past_key_values", None) is None:
+                if seg_i == 0 and len(spans_use) > 1 and getattr(out_s, "cache", None) is None:
                     fallback_needed = True
                     break
-                past = out_s.past_key_values
+                past = out_s.cache
                 if output_hidden_states and getattr(out_s, "hidden_states", None) is not None:
                     hs_chunks.append(tuple(h.detach() for h in out_s.hidden_states))
                 logits_chunks.append(out_s.logits.detach())
@@ -595,4 +595,4 @@ class _IncrementalSpanScheduledModelProxy:
             else None
         )
         full_logits = _pkg.torch.cat(logits_chunks, dim=1)
-        return _pkg.SimpleNamespace(logits=full_logits, hidden_states=full_hs, past_key_values=past)
+        return _pkg.SimpleNamespace(logits=full_logits, hidden_states=full_hs, cache=past)

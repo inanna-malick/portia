@@ -34,8 +34,7 @@ pub use trace_deck::{
     cleanup_episode_staging_bundle_dir, compute_k_div_first_diff, detect_turn_first_unforced_locus,
     episode_staging_bundle_dir, extract_jj_milestones_from_turns,
     finalize_and_merge_staged_episode_d1_bundle, load_turn_records_from_jsonl_file,
-    mine_visit41_siblings_at_turn, mine_visit41_siblings_at_turn_with_arm,
-    mine_visit41_siblings_at_turn_with_options, mine_visit41_siblings_at_turn_with_vault,
+    mine_visit41_siblings_at_turn, SiblingDiscovery, SiblingMiningRequest,
     persist_deflation_basis_safetensors, read_deflation_basis_safetensors, visit41_site_coord,
     write_episode_anchors_parquet, ExoEpisodeRow, GymTraceDeck, JjBisectOutcome, JjMilestoneNode,
     MinedSiblingRollout, RecordedVcsCoordinate, SiblingMiningReceipt, Visit41WhiteningSpec,
@@ -57,7 +56,7 @@ use portia_compiler::model_identity::WorkerLaunchOptions;
 use portia_compiler::numerics::hf_cache::find_latest_hf_snapshot;
 use portia_core::coords::VisitStepIndex;
 use portia_core::exo::{
-    CartridgeRequestSpec, D1ExperimentArm, ExoAnchorKind, InklingPlainBpeTokens, ReplaySuffixSpan,
+    CartridgeRequestSpec, D1ExperimentArm, ExoAnchorKind, ReplaySuffixSpan,
     SnapshotId, WorkerEndpointSpec,
 };
 use portia_core::relay::protocol::inkling_exo_isa::InklingDiscoveryArm;

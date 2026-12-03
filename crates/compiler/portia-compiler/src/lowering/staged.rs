@@ -10,7 +10,7 @@ use crate::ir::regalloc::{
 use crate::ir::{Circuit, EpistemicBus, Organ};
 mod archive;
 pub use archive::{
-    ArchivedReceiverRows, ArchivedStage, ArchivedStagePass, FrozenFitBatch, StageEvidenceArchive, StagedFitRow,
+    ArchivedReceiverRows, ArchivedStage, ArchivedStagePass, FrozenFitBatch, FrozenNumerical, FrozenStageFit, StageEvidenceArchive, StageRefitEvidence, StagedFitRow,
     StagedFitRows, StagedNativeRow,
 };
 mod calibration;
@@ -20,6 +20,7 @@ mod native;
 pub mod online;
 pub use native::{HeadwindGuard, PinCaptureHook, PinCapturePort, PinReceiver};
 mod replay;
+pub(crate) use replay::PhysicalCursor;
 mod traversal;
 mod verify;
 use crate::ir::CaptureStageSpec;
@@ -143,7 +144,9 @@ pub(super) fn verify_compiled_placement(
 ) -> Result<(), V2CompilerError> {
     crate::ir::placement::verify_selected_allocation(receipt, plan)?;
     for g in &plan.coalesced_groups {
-        let partial = project_stage_manifest(manifest, plan, &g.predecessor_groups)?;
+        let mut predecessors = g.fit_predecessors();
+        predecessors.retain(|&id| !receipt.omitted_leaves.contains(&plan.coalesced_groups[id].member_wire_indices[0]));
+        let partial = project_stage_manifest(manifest, plan, &predecessors)?;
         let sha = partial
             .as_ref()
             .map(|p| p.physical_executable_sha256())
@@ -197,7 +200,7 @@ where
         .map(|(&ly, g)| (ly, g.kv_group_size()))
         .collect();
     let (physical, receipt) =
-        circuit.physical_for_compile(measurements, geom.widened_slot_capacity, Some(&kv_groups))?;
+        circuit.physical_for_compile(crate::ir::placement::CompilePlacement::captured(measurements, geom.widened_slot_capacity, Some(&kv_groups)))?;
     let circuit = physical.as_ref();
     let allocation = allocate_neural_registers_with_kv_groups(
         circuit,

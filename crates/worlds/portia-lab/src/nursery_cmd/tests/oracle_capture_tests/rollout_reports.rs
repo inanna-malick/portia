@@ -15,8 +15,25 @@ use std::{collections::{BTreeMap, BTreeSet}, fs, path::Path, process::Command};
 
 #[test]
 fn rollout_report_siblings_reuse_reference_trees_and_merge_measured_rows() -> Result<()> {
-    let dir = tempfile::tempdir()?;
     let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts").canonicalize()?;
+    // Isolate inherited worker settings from other tests while exercising the real launcher.
+    if std::env::var_os("PORTIA_TEST_REFERENCE_TREE_CHILD").is_none() {
+        let name = concat!(module_path!(), "::rollout_report_siblings_reuse_reference_trees_and_merge_measured_rows")
+            .split_once("::").unwrap().1;
+        let child = Command::new(std::env::current_exe()?)
+            .args(["--exact", name, "--nocapture"])
+            .env("PORTIA_TEST_REFERENCE_TREE_CHILD", "1")
+            .env("PORTIA_HOME", scripts.parent().unwrap()).env_remove("PORTIA_WORKER_SCRIPT")
+            .env_remove("PORTIA_SCRIPTS_DIR").env_remove("PYTHONPATH")
+            .env("PORTIA_PYTHON", portia_compiler::model_identity::resolve_default_worker_python(Some(&scripts.join("portia_qwen_stdio_worker.py"))))
+            .env("CUDA_VISIBLE_DEVICES", "").env("HF_HUB_OFFLINE", "1").env("TRANSFORMERS_OFFLINE", "1")
+            .env("OMP_NUM_THREADS", "1").env("MKL_NUM_THREADS", "1")
+            .output()?;
+        ensure!(child.status.success() && String::from_utf8_lossy(&child.stdout).contains("1 passed;"),
+            "isolated reference-tree capture: {}\n{}", String::from_utf8_lossy(&child.stdout), String::from_utf8_lossy(&child.stderr));
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
     let checkpoint = dir.path().join("models--Qwen--Qwen3.5-0.8B/snapshots/tiny-stage-fixture");
     let python = std::env::var_os("PORTIA_PYTHON").unwrap_or_else(|| "python3".into());
     let made = Command::new(&python)
@@ -43,12 +60,12 @@ fn rollout_report_siblings_reuse_reference_trees_and_merge_measured_rows() -> Re
             .arg(&relocated_scripts).status()?;
         ensure!(copy.success(), "copy worker package {name}");
     }
-    let worker_at = |scripts: &Path| format!(
-        "PORTIA_SCRIPTS_DIR={0} PYTHONPATH={0} CUDA_VISIBLE_DEVICES='' HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 {1} -u {2} --model-path {3} --model-family {family} --cartridge-json none",
-        quoted(scripts), quoted(Path::new(&python)), quoted(&scripts.join("portia_qwen_stdio_worker.py")), quoted(&checkpoint)
-    );
-    let worker = worker_at(&scripts);
-    let relocated_worker = worker_at(&relocated_scripts);
+    let worker_at = |scripts: &Path, variables: &[&str]| {
+        let assignments = variables.iter().map(|name| format!("{name}={}", quoted(scripts))).collect::<Vec<_>>().join(" ");
+        format!("{assignments} {} {} --model-path {} --cartridge-json none --model-family {family}",
+            quoted(Path::new(&python)), quoted(&scripts.join("portia_qwen_stdio_worker.py")), quoted(&checkpoint))
+    };
+    let worker = worker_at(&scripts, &["PYTHONPATH"]);
     let launch = WorkerLaunchOptions { model_family: Some(family.into()), ..Default::default() };
     let bank_file = dir.path().join("calibration.json");
     write_postthink_smoke_bank_at(&bank_file, Some(ArcTemplate::DispatchWatermark), 2)?;
@@ -97,7 +114,7 @@ fn rollout_report_siblings_reuse_reference_trees_and_merge_measured_rows() -> Re
         channel: bank.channel, seed: bank.seed, episodes: 2, jobs: 1, target_layer: Some(1),
         ..Default::default()
     };
-    let run = |name: &str, inputs: &[usize], jobs: usize, worker_sharing: WorkerSharing, output: &Path, expected_fresh: usize| -> Result<_> {
+    let run = |name: &str, mounted_worker: Option<&str>, inputs: &[usize], jobs: usize, worker_sharing: WorkerSharing, output: &Path, expected_fresh: usize| -> Result<_> {
         let capture = output.join(format!("{name}.json"));
         let trace = output.join(format!("{name}.trace.jsonl"));
         let launch = WorkerLaunchOptions { trace_jsonl: Some(trace.clone()), ..launch.clone() };
@@ -108,9 +125,8 @@ fn rollout_report_siblings_reuse_reference_trees_and_merge_measured_rows() -> Re
             max_thinking_tokens: (!inputs.is_empty()).then_some(512),
             ..config.clone()
         };
-        let mounted_worker = if inputs.is_empty() { &worker } else { &relocated_worker };
         let receipt = run_oracle_capture_harvest_configured(
-            model, &CartridgeRequestSpec::UnpatchedBase, Some(mounted_worker), &launch, &config, &capture,
+            model, &CartridgeRequestSpec::UnpatchedBase, mounted_worker, &launch, &config, &capture,
         )?;
         assert_physical_launches(&trace, jobs, worker_sharing)?;
         let bundle: serde_json::Value = serde_json::from_slice(&fs::read(&capture)?)?;
@@ -137,20 +153,23 @@ fn rollout_report_siblings_reuse_reference_trees_and_merge_measured_rows() -> Re
     // Independent processes publish the reference trees. Shared workers in the relocated
     // package subsequently attach those trees and acquire only new rollout evidence.
     use WorkerSharing::{ProcessPerJob, SharedVram};
-    let base = run("base", &[], 2, ProcessPerJob, dir.path(), 4)?;
+    let only_scripts = worker_at(&relocated_scripts, &["PORTIA_SCRIPTS_DIR"]);
+    let only_pythonpath = worker_at(&relocated_scripts, &["PYTHONPATH"]);
+    let both = worker_at(&relocated_scripts, &["PORTIA_SCRIPTS_DIR", "PYTHONPATH"]);
+    let base = run("base", None, &[], 2, ProcessPerJob, dir.path(), 4)?;
     assert!(base.1.is_empty());
-    let one = run("one", &[0], 1, SharedVram, dir.path(), 0)?;
-    let two = run("two", &[0, 1], 1, SharedVram, dir.path(), 0)?;
+    let one = run("one", Some(&only_scripts), &[0], 1, SharedVram, dir.path(), 0)?;
+    let two = run("two", Some(&only_pythonpath), &[0, 1], 1, SharedVram, dir.path(), 0)?;
     assert_eq!(one.0, base.0 + one.1.len());
     assert_eq!(two.0, base.0 + two.1.len());
     assert!(base.0 < one.0 && one.0 < two.0);
     assert_ne!(base.2, one.2);
     assert_ne!(one.2, two.2);
-    assert_eq!(run("duplicate-reversed", &[1, 0, 1], 2, SharedVram, dir.path(), 0)?, two);
+    assert_eq!(run("duplicate-reversed", Some(&both), &[1, 0, 1], 2, SharedVram, dir.path(), 0)?, two);
 
     let parallel = dir.path().join("parallel");
     fs::create_dir(&parallel)?;
-    assert_eq!(run("two", &[0, 1], 4, SharedVram, &parallel, 4)?, two);
+    assert_eq!(run("two", Some(&both), &[0, 1], 4, SharedVram, &parallel, 4)?, two);
     for name in ["two.json", "effective_tokenizer.json", "two.json.activations.safetensors"] {
         let serial = fs::read(dir.path().join(name))?;
         assert!(!serial.is_empty() && serial == fs::read(parallel.join(name))?, "{name} differs across jobs");

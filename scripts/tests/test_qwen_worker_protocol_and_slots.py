@@ -87,7 +87,7 @@ class QwenWorkerProtocolAndSlotsTests(unittest.TestCase):
             def __init__(self) -> None:
                 self.model = type("Inner", (), {"layers": [MockLayer(0), MockLayer(1), MockLayer(2)]})()
 
-            def __call__(self, input_ids: torch.Tensor, past_key_values: object = None, use_cache: bool = True, logits_to_keep: int = 1) -> object:
+            def __call__(self, input_ids: torch.Tensor, cache: object = None, use_cache: bool = True, logits_to_keep: int = 1) -> object:
                 seq_len = int(input_ids.shape[1])
                 for idx, lyr in enumerate(self.model.layers):
                     lyr.post_attention_layernorm(torch.full((1, seq_len, 4), float(idx + 1), dtype=torch.float32))
@@ -97,7 +97,7 @@ class QwenWorkerProtocolAndSlotsTests(unittest.TestCase):
                 logits[0, 0, 7] = 12.0
                 logits[0, 0, 19] = 9.0
                 logits[0, 0, 3] = 4.0
-                return type("Out", (), {"past_key_values": {"ok": True}, "logits": logits})()
+                return type("Out", (), {"cache": {"ok": True}, "logits": logits})()
 
         class MockTok:
             _map = {7: b" PRO", 19: b" READ", 3: b" ASK"}
@@ -300,19 +300,19 @@ class QwenWorkerProtocolAndSlotsTests(unittest.TestCase):
             def __call__(
                 self,
                 input_ids: torch.Tensor,
-                past_key_values: object = None,
+                cache: object = None,
                 use_cache: bool = True,
                 logits_to_keep: int = 1,
             ) -> object:
                 ids = [int(t) for t in input_ids[0].tolist()]
-                prior = list(past_key_values["history"]) if isinstance(past_key_values, dict) else []
+                prior = list(cache["history"]) if isinstance(cache, dict) else []
                 merged = prior + ids
                 self.forward_log.append((ids, prior))
                 logits = torch.full((1, 1, 16), -8.0, dtype=torch.float32)
                 # Dominant token depends on slot history so cross-slot KV bleed would flip sampled token!
                 favored = 5 if (merged and merged[0] == 1) else 9
                 logits[0, 0, favored] = 20.0
-                return type("Out", (), {"past_key_values": {"history": merged} if use_cache else None, "logits": logits})()
+                return type("Out", (), {"cache": {"history": merged} if use_cache else None, "logits": logits})()
 
         class ByteMapTok:
             _map = {
@@ -402,11 +402,11 @@ class QwenWorkerProtocolAndSlotsTests(unittest.TestCase):
                 self.rope_deltas: object = "stale_rope"
                 self.model = type("Inner", (), {"layers": [], "rope_deltas": "stale_inner_rope"})()
 
-            def __call__(self, input_ids: torch.Tensor, past_key_values: object = None, use_cache: bool = True, logits_to_keep: int = 1) -> object:
+            def __call__(self, input_ids: torch.Tensor, cache: object = None, use_cache: bool = True, logits_to_keep: int = 1) -> object:
                 ids = [int(t) for t in input_ids[0].tolist()]
                 logits = torch.full((1, 1, 256), -5.0, dtype=torch.float32)
                 logits[0, 0, ord("A")] = 15.0
-                return type("Out", (), {"past_key_values": {"ids": ids}, "logits": logits})()
+                return type("Out", (), {"cache": {"ids": ids}, "logits": logits})()
 
         byte_tok = type(
             "ByteTok",
@@ -842,7 +842,7 @@ class QwenWorkerProtocolAndSlotsTests(unittest.TestCase):
             def __call__(
                 self,
                 input_ids: torch.Tensor,
-                past_key_values: object = None,
+                cache: object = None,
                 use_cache: bool = True,
                 logits_to_keep: int = 1,
             ) -> object:
@@ -854,13 +854,13 @@ class QwenWorkerProtocolAndSlotsTests(unittest.TestCase):
                     self.fail_next = False
                     raise RuntimeError("injected qwen forward fault")
                 ids = [int(t) for t in input_ids[0].tolist()]
-                prior = list(past_key_values["history"]) if isinstance(past_key_values, dict) else []
+                prior = list(cache["history"]) if isinstance(cache, dict) else []
                 logits = torch.full((1, 1, 24), -4.0, dtype=torch.float32)
                 logits[0, 0, 7] = 10.0
                 return type(
                     "Out",
                     (),
-                    {"past_key_values": {"history": prior + ids} if use_cache else None, "logits": logits},
+                    {"cache": {"history": prior + ids} if use_cache else None, "logits": logits},
                 )()
 
         class SimpleTok:

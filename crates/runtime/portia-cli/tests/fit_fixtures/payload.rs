@@ -123,14 +123,8 @@ fn two_live_stock_read_forks_fit_and_reload_the_warranted_payload_receiver() -> 
         .join("../../..")
         .canonicalize()?;
     let scripts = repo.join("scripts");
-    let python = || {
-        let mut cmd =
-            Command::new(std::env::var_os("PORTIA_PYTHON").unwrap_or_else(|| "python3".into()));
-        cmd.env("PYTHONPATH", &scripts)
-            .arg(scripts.join("tests/circuit_gpu_fitter/test_stage_forward.py"));
-        cmd
-    };
     let cli = Path::new(env!("CARGO_BIN_EXE_portia-cli"));
+    let python = || stage_fixture(&scripts, cli);
     let lab = lab_executable(&repo, cli)?;
     let bank_path = dir.join("rooms.json");
     let lexicon = dir.join("public-table-names.json");
@@ -150,7 +144,7 @@ fn two_live_stock_read_forks_fit_and_reload_the_warranted_payload_receiver() -> 
         .arg("--bank-lexicon")
         .arg(&lexicon);
     command(cmd)?;
-    let nursery = || stock_nursery(&repo, &lab, &checkpoint, &bank_path);
+    let nursery = || stock_nursery(&repo, &lab, &checkpoint, &bank_path, 1);
     let mut reports = BTreeMap::new();
     let mut harvest = nursery();
     for tree in bank["trees"]
@@ -375,7 +369,7 @@ fn postgres_episode(repo: &Path, lab: &Path, checkpoint: &Path, candidate: &Path
     let report_path = dir.join("postgres-episode.json");
     let trace_path = dir.join("postgres-worker.jsonl");
     fs::File::create(&trace_path)?;
-    let mut live = live_nursery(repo, lab, checkpoint, candidate);
+    let mut live = live_nursery(repo, lab, checkpoint, candidate, 1);
     live.env("PORTIA_CLI_BIN", env!("CARGO_BIN_EXE_portia-cli"))
         .env("PORTIA_ALLOW_WIND_TUNNEL", "1")
         .args(["--dialect", "postgres", "--episodes", "1", "--seed", "17", "--only-node", "0",

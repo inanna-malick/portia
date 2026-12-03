@@ -72,14 +72,13 @@ pub(crate) fn verify_with_companions(cartridge:&WireCartridgeManifestJson,captur
         cartridge.widened_slots
     };
 
-    let mut union_pos_by_mount_layer: BTreeMap<(MountPolicy, LayerIndex), BTreeSet<usize>> =
-        BTreeMap::new();
+    let mut commanded_rows = BTreeMap::new();
     for spec in obligations {
-        let mp = spec.mount.policy();
-        union_pos_by_mount_layer
-            .entry((mp, spec.layer))
-            .or_default()
-            .extend(spec.positive_prompt_indices.iter().copied());
+        let (lo, hi) = spec.resolve_physical_slot_bounds(base_inter, cap)?;
+        commanded_rows.insert(
+            (spec.mount.policy(), spec.layer, lo, hi),
+            spec.positive_prompt_indices.iter().copied().collect::<BTreeSet<_>>(),
+        );
     }
 
     let orient_modes = OrientTrunkModeSets::from_obligations(obligations);
@@ -158,40 +157,21 @@ pub(crate) fn verify_with_companions(cartridge:&WireCartridgeManifestJson,captur
             );
         }
 
-        let co_mounted_configs: Vec<(&[WireSlotEntryJson], BTreeSet<usize>)> = match mount_policy {
+        let co_mounted_configs: Vec<(&[WireSlotEntryJson], MountPolicy)> = match mount_policy {
             MountPolicy::DynamicBank(_) => {
                 let static_entries = cartridge
                     .permanent_static
                     .get(&layer_idx)
                     .map(Vec::as_slice)
                     .unwrap_or(&[]);
-                let mut u_pos = union_pos_by_mount_layer
-                    .get(&(mount_policy, layer_idx))
-                    .cloned()
-                    .unwrap_or_default();
-                if let Some(s_pos) =
-                    union_pos_by_mount_layer.get(&(MountPolicy::PermanentStatic, layer_idx))
-                {
-                    u_pos.extend(s_pos.iter().copied());
-                }
-                vec![(static_entries, u_pos)]
+                vec![(static_entries, MountPolicy::PermanentStatic)]
             }
             MountPolicy::PermanentStatic => {
-                let base_pos = union_pos_by_mount_layer
-                    .get(&(MountPolicy::PermanentStatic, layer_idx))
-                    .cloned()
-                    .unwrap_or_default();
-                let mut cfgs: Vec<(&[WireSlotEntryJson], BTreeSet<usize>)> =
-                    vec![(&[], base_pos.clone())];
+                let mut cfgs: Vec<(&[WireSlotEntryJson], MountPolicy)> =
+                    vec![(&[], MountPolicy::PermanentStatic)];
                 for (bank_key, layer_map) in &cartridge.banks {
                     if let Some(dyn_entries) = layer_map.get(&layer_idx) {
-                        let mut u_pos = base_pos.clone();
-                        if let Some(b_pos) = union_pos_by_mount_layer
-                            .get(&(MountPolicy::DynamicBank(bank_key.bank()), layer_idx))
-                        {
-                            u_pos.extend(b_pos.iter().copied());
-                        }
-                        cfgs.push((dyn_entries.as_slice(), u_pos));
+                        cfgs.push((dyn_entries.as_slice(), MountPolicy::DynamicBank(bank_key.bank())));
                     }
                 }
                 cfgs
@@ -374,18 +354,21 @@ pub(crate) fn verify_with_companions(cartridge:&WireCartridgeManifestJson,captur
             max_negative_gate_pre_silu = max_negative_gate_pre_silu.max(max_gate);
             max_negative_swiglu_leak_l2 = max_negative_swiglu_leak_l2.max(l2_norm(&dh_neg));
 
-            for (extra_entries, u_pos) in &co_mounted_configs {
-                if !u_pos.contains(&prompt_idx) {
-                    let mut dh_comp_neg = vec![0.0_f64; d];
-                    for e in target_entries.iter().chain(extra_entries.iter()) {
-                        let (_, _, dh_e) = evaluate_wire_entry_bf16(e, x_row)?;
-                        for c in 0..d {
-                            dh_comp_neg[c] += dh_e[c];
+            for &(extra_entries, other_mount) in &co_mounted_configs {
+                let mut uncommanded_sum = dh_neg.clone();
+                for (entries, policy) in [(target_entries.as_slice(), mount_policy), (extra_entries, other_mount)] {
+                    for e in entries {
+                        let focal = policy == mount_policy && e.slot_lo == abs_lo && e.slot_hi == abs_hi;
+                        if focal || commanded_rows.get(&(policy, layer_idx, e.slot_lo, e.slot_hi))
+                            .is_some_and(|rows| rows.contains(&prompt_idx)) {
+                            continue;
                         }
+                        let (_, _, delta) = evaluate_wire_entry_bf16(e, x_row)?;
+                        max_negative_swiglu_leak_l2 = max_negative_swiglu_leak_l2.max(l2_norm(&delta));
+                        for (sum, x) in uncommanded_sum.iter_mut().zip(delta) { *sum += x; }
                     }
-                    max_negative_swiglu_leak_l2 =
-                        max_negative_swiglu_leak_l2.max(l2_norm(&dh_comp_neg));
                 }
+                max_negative_swiglu_leak_l2 = max_negative_swiglu_leak_l2.max(l2_norm(&uncommanded_sum));
             }
             negative_rows_checked += 1;
         }

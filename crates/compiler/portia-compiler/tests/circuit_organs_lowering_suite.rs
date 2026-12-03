@@ -746,12 +746,12 @@ fn submerged_fiber_lie_coalescing_linker_collisions_staged_kleisli_and_pythagore
     })).then(l2.drives(Organ::ResidualRotation {
         layer: LayerIndex::new(22), target_dir: basis_vec(d, 131, 1.0), angle: ChordalAngleRad::new(0.25),
     }).named("leaf_b")).scoped("pkg");
-    use portia_compiler::wire::placement::{PlacementMeasurements, PlacementMeasurementSource, PlacementObservation, PhysicalPlacementMeasurement, MotorContrast};
+    use portia_compiler::wire::placement::{PlacementCohort, PlacementCohorts, PlacementMeasurements, PlacementMeasurementSource, PlacementObservation, PhysicalPlacementMeasurement, MotorContrast};
     let requests=placed.placement_measurement_requests(topo,geom.widened_slot_capacity,None).unwrap();
     let profile=PlacementMeasurements {
         topology:topo,
         source:PlacementMeasurementSource{checkpoint_revision:"fixture".into(),hook:portia_core::LayerHookPoint::PreMlpNormalized,
-            registration_sha256:"a".repeat(64),worlds_sha256:"b".repeat(64),fit_worlds:vec!["fit".into()],guard_worlds:vec!["guard".into()]},
+            cohorts:PlacementCohorts::Shared(PlacementCohort { registration_sha256:"a".repeat(64),worlds_sha256:"b".repeat(64),fit_worlds:vec!["fit".into()],guard_worlds:vec!["guard".into()] })},
         observations:requests.probes.into_iter().map(|probe|{
             let response=MotorContrast{stock_margin:0.,sham_margin:0.,turn_margin:(probe.site.layer.get()-8) as f64};
             PlacementObservation{probe,upstream_executable_sha256:None,
@@ -1475,8 +1475,9 @@ fn replay_verifies_cross_phase_predecessors_priority_and_prior_token_residency()
     use std::collections::BTreeSet;
     let pre = CartridgeBank::PrefillSegment(PrefillSegmentKind::Schema);
     let route = CartridgeBank::OrientTrunk;
+    let conditional = CartridgeBank::ThinkingStance;
     let d = 24;
-    let loci: Vec<_> = (0..4).map(|_| Locus::new()).collect();
+    let loci: Vec<_> = (0..5).map(|_| Locus::new()).collect();
     let l = |i: usize, layer, name: &str, span| {
         loci[i]
             .drives(Organ::ResidualRotation {
@@ -1487,14 +1488,17 @@ fn replay_verifies_cross_phase_predecessors_priority_and_prior_token_residency()
             .named(name)
             .mounted_on(span)
     };
+    let mut receiver = HostSpan::dynamic_bank(route);
+    receiver.fit_history_banks.insert(conditional);
     let circuit = l(1, 3, "priority", HostSpan::dynamic_bank(route))
         .inhibits(l(0, 1, "schema", HostSpan::dynamic_bank(pre)).then(l(
             2,
             3,
             "route",
-            HostSpan::dynamic_bank(route),
+            receiver,
         )))
-        .and(l(3, 7, "permanent", HostSpan::permanent_static()));
+        .and(l(3, 7, "permanent", HostSpan::permanent_static()))
+        .and(l(4, 2, "optional_bank", HostSpan::dynamic_bank(conditional)));
     let alloc = allocate_neural_registers(&circuit, 16).unwrap();
     let id = |name: &str| {
         alloc
@@ -1562,12 +1566,17 @@ fn replay_verifies_cross_phase_predecessors_priority_and_prior_token_residency()
         .unwrap();
     assert_eq!(
         route_receipt.predecessor_groups,
-        BTreeSet::from([id("schema")])
+        BTreeSet::from([id("schema"), id("optional_bank")])
     );
     assert_eq!(
         route_receipt.deployed_groups,
-        BTreeSet::from([id("schema"), id("permanent")])
+        BTreeSet::from([id("schema"), id("optional_bank"), id("permanent")])
     );
+    let selected = BTreeSet::from([id("schema"), id("priority"), id("route")]);
+    let subset = circuit.capture_plan_for_groups(Some(&selected)).unwrap();
+    let stage = subset.stages.iter().find(|s| s.receiver_groups.contains(&id("route"))).unwrap();
+    assert_eq!(stage.stage_index, route_receipt.stage_index);
+    assert_eq!(stage.predecessor_groups, BTreeSet::from([id("schema")]));
     for (bad, expected) in [
         (1, "omits a predecessor"),
         (2, "wrong receiver bank"),

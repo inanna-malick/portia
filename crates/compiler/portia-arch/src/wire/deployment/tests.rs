@@ -485,6 +485,7 @@ fn rapid_diagnostic_projects_only_registered_whole_bank_omissions() {
     });
     let projection = RapidBankProjection {
         plan_sha256: receipt.plan_sha256.clone(), allocation_sha256: allocation, declared: declared.clone(),
+        allocation: Vec::new(),
         omitted_banks: BTreeMap::from([(missing, BTreeMap::from([(1, BTreeMap::from([(stage.clone(), reason)]))]))]),
     };
     let effective = projection.effective_routing().unwrap();
@@ -518,7 +519,36 @@ fn rapid_diagnostic_projects_only_registered_whole_bank_omissions() {
     assert_ne!(release.replay_sha256, original.replay_sha256);
     assert_eq!(release.resolve(missing).unwrap(), CartridgeBank::Base);
     let decoded = WireCartridgeManifestJson::from_json_str(&cart.to_json_compact().unwrap()).unwrap();
-    assert_eq!(decoded.bank_release.unwrap().rapid_projection, Some(projection));
+    assert_eq!(decoded.bank_release.unwrap().rapid_projection.as_ref(), Some(&projection));
+
+    let user = CartridgeBank::PrefillSegment(PrefillSegmentKind::User);
+    let mut shared = projection;
+    shared.declared.declared_base_passthrough_banks.remove(&user);
+    shared.declared.steered_banks.insert(user);
+    shared.omitted_banks.insert(user, shared.omitted_banks[&missing].clone());
+    assert!(shared.effective_routing().is_err());
+    let driver = serde_json::json!({"kind":"layer0_lexical","tokens":{"x":1}});
+    let phases = BTreeMap::from([(missing,recurrent::ShutterRole::WriteRead), (user,recurrent::ShutterRole::ClearOnly)]);
+    let clipboard = serde_json::json!({"layer":2,"rail_init":"token0_swi_glu","span_close":driver,"slots":[{
+        "id":ClipboardSlotId::new_local(), "phase_roles":phases, "latch":driver, "discharge":driver, "read":driver,
+        "readout":{"kind":"physical_vector","direction":[1.]}
+    }]});
+    let record = |id, mount, resource: String| PhysicalGroupRecord {
+        id, members: vec![id], predecessors: Default::default(), mount, layer:2,
+        slots:(0,0), inhibitors:Vec::new(), resources:vec![resource],
+    };
+    shared.allocation = vec![
+        record(0, portia_core::MountPolicy::DynamicBank(CartridgeBank::ThinkingStance), "null".into()),
+        record(1, portia_core::MountPolicy::PermanentStatic, clipboard.to_string()),
+    ];
+    shared.allocation_sha256 = PhysicalGroupRecord::allocation_sha256(&shared.allocation).unwrap();
+    assert_eq!(shared.effective_routing().unwrap(), effective);
+    let mut unrelated = shared.clone();
+    let stages = unrelated.omitted_banks[&user][&1].clone();
+    unrelated.omitted_banks.get_mut(&user).unwrap().insert(0, stages);
+    assert!(unrelated.effective_routing().is_err());
+    shared.allocation[1].resources[0] = "null".into();
+    assert!(shared.effective_routing().is_err());
 }
 
 #[test]

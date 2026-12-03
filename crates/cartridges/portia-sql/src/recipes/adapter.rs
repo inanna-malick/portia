@@ -3,7 +3,8 @@ use super::{SqlRecipe, TurnFramingRecipe};
 use portia_arch::wire::deployment::{BankProtocol,BankRoutingPlan};
 use super::elaborate::sql_fit_program;
 use portia_core::{CartridgeBank,MountPolicy};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use portia_core::LayerIndex;
 use portia_compiler::ir::lowered_plan::PlanDomain;
 use portia_compiler::ir::{
     Circuit, CircuitPlacementKind, LoweredCircuitPlan, PlanTopologyWitness,
@@ -121,6 +122,41 @@ impl LoweredSqlCircuitPlan {
 
     pub fn sidecar_bindings(&self) -> &[SidecarBindingReceipt] {
         &self.0.sidecar_bindings
+    }
+
+    /// Bind each registered actuator to its measured pre-MLP host before publishing the capture.
+    pub fn record_motor_rails(&mut self, motors: BTreeMap<String, LayerIndex>) -> Result<(), V2CompilerError> {
+        let SqlPlanDomain::Sql(recipe) = &mut self.0.domain_spec;
+        let Some(stance) = &mut recipe.stance else {
+            return if motors.is_empty() { Ok(()) } else {
+                Err(V2CompilerError::WireIntegrity("receiver rails supplied for an absent SQL stance".into()))
+            };
+        };
+        let mut bound = stance.clone();
+        bound.motor_rails = Some(motors);
+        let (circuit, _) = super::build_sql_scale_circuit(
+            recipe.scale_tier, &recipe.turn_framing, recipe.d_model, recipe.aux_layer, recipe.target_layer,
+            &recipe.orient_router.margin_assists, Some(&bound), recipe.relay_layers.unwrap_or(super::SqlRelayLayers {next_gqa: None, next_deltanet: None}),
+            &recipe.ribbon_bridge, recipe.gqa_habit_unblend.as_ref(), recipe.deltanet_observation.as_ref(),
+            recipe.relational_epistemic_bridge.as_ref(), &recipe.shared_induction_ledges, &recipe.payload_diodes,
+        )?;
+        recipe.circuit = circuit;
+        *stance = bound;
+        Ok(())
+    }
+
+    pub(super) fn verify_motor_rails(&mut self, measured: BTreeMap<String, LayerIndex>) -> Result<(), V2CompilerError> {
+        if let Some(recorded) = self.stance.as_ref().and_then(|s| s.motor_rails.as_ref()) {
+            return if recorded == &measured { Ok(()) } else {
+                Err(V2CompilerError::WireIntegrity("SQL motor layers differ from their registered physical receivers".into()))
+            };
+        }
+        // The capture digest includes the historical recipe. Keep that wire body
+        // verbatim, while its staged fit uses the physically inhabited organ types.
+        self.record_motor_rails(measured)?;
+        let SqlPlanDomain::Sql(recipe) = &mut self.0.domain_spec;
+        if let Some(stance) = &mut recipe.stance { stance.motor_rails = None; }
+        Ok(())
     }
 
     pub fn bind_capture_sidecar(&mut self, receipt: SidecarBindingReceipt) -> Result<(), V2CompilerError> {

@@ -1,135 +1,33 @@
 use super::*;
 
-/// Rewind `sandbox` to `pre_turn_jj_op_id` AND roll `worker` KV cache back to
-/// `(pre_turn_snapshot_id, prefix_unchanged_tokens)` (`ΔPrefix == 0`) before **every** sibling in
-/// `0..k_siblings`, sample `Visit-41` QR-deflated rollouts with carrier-spike whitening, evaluate
-/// via `evaluate_sibling` (passing `&mut JjSandbox<P>` + parsed `Option<ExoToolCall>` + `Option<ExoToolOutcome>`),
-/// and compute both `k_div = first_diff(Pass, Fail)` and [`FirstUnforcedLocus`] (`Spec 02 §3.2`, `§5.1`).
-#[allow(clippy::too_many_arguments)]
-pub async fn mine_visit41_siblings_at_turn_with_options<P, W, F>(
-    sandbox: &mut JjSandbox<P>,
-    worker: &mut W,
-    state_at_t_minus_1: &ExoEpisodeState,
-    turn_id: TurnId,
-    pre_turn_jj_op_id: &str,
-    pre_turn_snapshot_id: &SnapshotId,
-    prefix_unchanged_tokens: usize,
-    baseline_fail_tokens: &[u32],
-    k_siblings: usize,
-    base_seed: u64,
-    whitening: &Visit41WhiteningSpec,
-    tokenizer_harness: Option<&TokenizerHarness>,
-    evaluate_sibling: F,
-) -> Result<SiblingMiningReceipt, GymError>
-where
-    P: GuestExecPort,
-    W: WorkerTransport + ?Sized,
-    F: AsyncFnMut(
-        &mut JjSandbox<P>,
-        usize,
-        ExoChannel,
-        Option<ExoToolCall>,
-        String,
-        Option<ExoToolOutcome>,
-    ) -> Result<bool, GymError>,
-{
-    mine_visit41_siblings_at_turn_with_vault(
-        sandbox,
-        worker,
-        state_at_t_minus_1,
-        turn_id,
-        pre_turn_jj_op_id,
-        pre_turn_snapshot_id,
-        prefix_unchanged_tokens,
-        baseline_fail_tokens,
-        k_siblings,
-        base_seed,
-        whitening,
-        tokenizer_harness,
-        None,
-        evaluate_sibling,
-    )
-    .await
+/// The sequential fallback implements the deflated arm only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SiblingDiscovery {
+    Require(InklingDiscoveryArm),
+    AllowDeflatedFallback,
 }
 
-/// Variant of [`mine_visit41_siblings_at_turn_with_options`] optionally persisting cumulative
-/// `Visit-41` deflation bases to `<vault_dir>/deflation_specs/<spec_sha16>.safetensors` (`D1`).
-#[allow(clippy::too_many_arguments)]
-pub async fn mine_visit41_siblings_at_turn_with_vault<P, W, F>(
-    sandbox: &mut JjSandbox<P>,
-    worker: &mut W,
-    state_at_t_minus_1: &ExoEpisodeState,
-    turn_id: TurnId,
-    pre_turn_jj_op_id: &str,
-    pre_turn_snapshot_id: &SnapshotId,
-    prefix_unchanged_tokens: usize,
-    baseline_fail_tokens: &[u32],
-    k_siblings: usize,
-    base_seed: u64,
-    whitening: &Visit41WhiteningSpec,
-    tokenizer_harness: Option<&TokenizerHarness>,
-    deflation_vault_dir: Option<&Path>,
-    evaluate_sibling: F,
-) -> Result<SiblingMiningReceipt, GymError>
-where
-    P: GuestExecPort,
-    W: WorkerTransport + ?Sized,
-    F: AsyncFnMut(
-        &mut JjSandbox<P>,
-        usize,
-        ExoChannel,
-        Option<ExoToolCall>,
-        String,
-        Option<ExoToolOutcome>,
-    ) -> Result<bool, GymError>,
-{
-    mine_visit41_siblings_at_turn_with_arm(
-        sandbox,
-        worker,
-        state_at_t_minus_1,
-        turn_id,
-        pre_turn_jj_op_id,
-        pre_turn_snapshot_id,
-        prefix_unchanged_tokens,
-        baseline_fail_tokens,
-        Vec::new(),
-        k_siblings,
-        base_seed,
-        InklingDiscoveryArm::Deflated,
-        false,
-        whitening,
-        tokenizer_harness,
-        deflation_vault_dir,
-        evaluate_sibling,
-    )
-    .await
+pub struct SiblingMiningRequest<'a> {
+    pub state_at_t_minus_1: &'a ExoEpisodeState,
+    pub turn_id: TurnId,
+    pub pre_turn_jj_op_id: &'a str,
+    pub pre_turn_snapshot_id: &'a SnapshotId,
+    pub prefix_unchanged_tokens: usize,
+    pub baseline_fail_tokens: &'a [u32],
+    pub baseline_turn_spans: Vec<ReplaySuffixSpan>,
+    pub k_siblings: usize,
+    pub base_seed: u64,
+    pub discovery: SiblingDiscovery,
+    pub whitening: &'a Visit41WhiteningSpec,
+    pub tokenizer_harness: Option<&'a TokenizerHarness>,
+    pub deflation_vault_dir: Option<&'a Path>,
 }
 
-/// Full Stage-A discovery arm (`deflated | random | sham_deflate`) sibling miner (`B1`, `B2`):
-/// - Matches `base_turn.capture_sites` to all `site_visits` of `deflation_vault_dir`'s existing
-///   `states.safetensors` (e.g. all `48` visits of a flight vault!),
-/// - Sends `baseline_turn_spans` so the worker measures exact physical `[n_sites, D]`
-///   `k_div_pre_cursor` (`k_div - 1`) and `k_div_post_cursor` (`k_div`) on both siblings and baseline,
-/// - Fails closed on `WorkerFatalError::UnknownOp` when `fail_closed_on_unknown_op` is `true`
-///   (and explicitly marks `deflation_unavailable_fallback = true` otherwise).
-#[allow(clippy::too_many_arguments)]
-pub async fn mine_visit41_siblings_at_turn_with_arm<P, W, F>(
+/// Restore the same sandbox and token prefix for each sibling, then grade its first divergent turn.
+pub async fn mine_visit41_siblings_at_turn<P, W, F>(
     sandbox: &mut JjSandbox<P>,
     worker: &mut W,
-    state_at_t_minus_1: &ExoEpisodeState,
-    turn_id: TurnId,
-    pre_turn_jj_op_id: &str,
-    pre_turn_snapshot_id: &SnapshotId,
-    prefix_unchanged_tokens: usize,
-    baseline_fail_tokens: &[u32],
-    baseline_turn_spans: Vec<ReplaySuffixSpan>,
-    k_siblings: usize,
-    base_seed: u64,
-    discovery_arm: InklingDiscoveryArm,
-    fail_closed_on_unknown_op: bool,
-    whitening: &Visit41WhiteningSpec,
-    tokenizer_harness: Option<&TokenizerHarness>,
-    deflation_vault_dir: Option<&Path>,
+    request: SiblingMiningRequest<'_>,
     mut evaluate_sibling: F,
 ) -> Result<SiblingMiningReceipt, GymError>
 where
@@ -144,6 +42,15 @@ where
         Option<ExoToolOutcome>,
     ) -> Result<bool, GymError>,
 {
+    let SiblingMiningRequest {
+        state_at_t_minus_1, turn_id, pre_turn_jj_op_id, pre_turn_snapshot_id,
+        prefix_unchanged_tokens, baseline_fail_tokens, baseline_turn_spans,
+        k_siblings, base_seed, discovery, whitening, tokenizer_harness, deflation_vault_dir,
+    } = request;
+    let discovery_arm = match discovery {
+        SiblingDiscovery::Require(arm) => arm,
+        SiblingDiscovery::AllowDeflatedFallback => InklingDiscoveryArm::Deflated,
+    };
     if k_siblings == 0 {
         return Ok(SiblingMiningReceipt {
             baseline_capture_provenance: None,
@@ -314,8 +221,7 @@ where
         match worker.generate_deflated_siblings(deflated_req) {
             Ok(reply) => Some(reply),
             Err(err)
-                if !fail_closed_on_unknown_op
-                    && discovery_arm == InklingDiscoveryArm::Deflated
+                if discovery == SiblingDiscovery::AllowDeflatedFallback
                     && err
                         .downcast_ref::<WorkerFatalError>()
                         .is_some_and(|wfe| matches!(wfe, WorkerFatalError::UnknownOp { .. })) =>
@@ -330,7 +236,7 @@ where
                 return Err(other_err.into());
             }
         }
-    } else if fail_closed_on_unknown_op {
+    } else if matches!(discovery, SiblingDiscovery::Require(_)) {
         if let Some(ref tmp_out) = requested_basis_out {
             let _ = std::fs::remove_file(tmp_out);
         }

@@ -478,7 +478,7 @@ fn evaluate(input_json: &Path, raw: &str, spec: CategoryCompileOptions, plan: Pl
         Some(receipt)
     } else {
         if let Some(circuit) = &bound_plan.circuit {
-            if let std::borrow::Cow::Owned(bound) = circuit.physical_for_compile(None, 0, None)?.0 {
+            if let std::borrow::Cow::Owned(bound) = circuit.physical_for_compile(None)?.0 {
                 bound_plan.circuit = Some(bound);
             }
         }

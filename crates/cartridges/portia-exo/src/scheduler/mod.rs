@@ -8,8 +8,7 @@ pub mod engine;
 
 pub use boot::{
     boot_cached_clone_child, boot_doorway_fresh_child, boot_root_actor_slot,
-    build_cross_role_reprefill_spans, build_subagent_charter, build_subagent_charter_for_fork,
-    build_subagent_charter_with_bpe, count_turn_records_in_tree, estimate_charter_tokens,
+    build_cross_role_reprefill_spans, build_subagent_charter, count_turn_records_in_tree, estimate_charter_tokens,
     extract_clause_token_spans, find_overlapping_owned_path, max_next_turn_id_in_tree,
     resolve_fold_pin_cache, validate_disjoint_fork_leases,
     validate_disjoint_grouped_sibling_leases, validate_disjoint_sibling_leases,

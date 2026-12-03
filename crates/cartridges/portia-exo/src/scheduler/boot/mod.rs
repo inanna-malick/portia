@@ -379,19 +379,15 @@ pub fn build_cross_role_reprefill_spans(
     coalesced
 }
 
-fn exact_bpe_len(text: &str, encoder: Option<&dyn PlainBpeEncoder>) -> usize {
-    match encoder {
-        Some(enc) => enc
-            .encode_plain(&normalize_exo_wire_body(text))
-            .map_or_else(|_| estimate_charter_tokens(text), |t| t.len()),
-        None => estimate_charter_tokens(text),
-    }
+fn exact_bpe_len(text: &str, encoder: &dyn PlainBpeEncoder) -> usize {
+    encoder.encode_plain(&normalize_exo_wire_body(text))
+        .map_or_else(|_| estimate_charter_tokens(text), |tokens| tokens.len())
 }
 
 fn truncate_to_exact_bpe_budget(
     raw: &str,
     max_tokens: usize,
-    encoder: Option<&dyn PlainBpeEncoder>,
+    encoder: &dyn PlainBpeEncoder,
 ) -> (String, usize) {
     let target = max_tokens.max(16);
     let safe_full = normalize_exo_wire_body(raw);
@@ -449,7 +445,7 @@ pub use leases::{
 };
 mod charter;
 pub use charter::{
-    build_subagent_charter, build_subagent_charter_for_fork, build_subagent_charter_with_bpe,
+     build_subagent_charter,
     BuiltSubagentCharter, DoorwayCharter,
 };
 mod slots;
