@@ -217,6 +217,9 @@ def runtime_inputs(package, target_name, kind):
     if guest and suite == "guest_framing_and_killpg_proptest":
         # Each case runs its own concurrent guests and measures subsecond deadlines.
         env["RUST_TEST_THREADS"] = "1"
+    if package == "portia-sql" and suite == "proptest_lark_binder_sqlite_seam":
+        # Keep sibling cases from competing with the wall-clock specialization check.
+        env["RUST_TEST_THREADS"] = "1"
     if python:
         env["PORTIA_PYTHON"] = read_root_config("nix", "test_python", read_root_config("nix", "python"))
         venv = read_root_config("nix", "test_venv")
