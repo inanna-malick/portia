@@ -15,23 +15,33 @@ Configure materializes the Nix toolchain and NativeLink worker bundle, retains a
 
 ## Build and run tests
 
-In a configured checkout, these recipes start a bounded worker, run Buck under the checkout's output lease and stop the worker. Set `GROWTH_GIB` to override the default 32 GiB disk-growth reservation for either recipe.
+In a configured checkout, pass the affected targets to `just buck-test`. Buck builds their prerequisites and runs them under the checkout's output lease. Set `GROWTH_GIB` to override the default 32 GiB disk-growth reservation.
+
+| Change | Targets to pass to `just buck-test` |
+| --- | --- |
+| Mode wire and relay budget | `//crates/foundation/portia-core:proptest_coords_and_wire //crates/runtime/portia-runtime:postthink_relay_and_calibration_tests` |
+| Frontier KV, masking, or batch scheduling in Python | `//:python_frontier` |
+| Sparse projections and stage replay in Python | `//:python_stage_sparse` |
+| Compiler checkpoint readouts | `//crates/compiler/portia-compiler:qwen35_safetensors_e2e_suite` |
+| SQL grammar and binder behavior | `//crates/cartridges/portia-sql:proptest_lark_binder_sqlite_seam` |
+| Workspace dependencies or source layout | `//crates/foundation/portia-core:workspace_tier_dag_and_hygiene_suite` |
+
+Run Python discovery in the affected package. For example, use `python3 -m unittest discover -s scripts/tests/tensor_vm -t scripts` for tensor VM work or substitute `scripts/tests/garak` for Garak. Run `python3 -m unittest scripts.tests.test_package_boundaries` for import or package changes. Use the project Nix shell.
 
 ```sh
-just buck-test                              # all native Rust suites
 just buck-test //crates/runtime/portia-tui:unit_tests
 just buck-build                             # 22 libraries and five executables
 just buck-build --materializations=all --show-output //crates/runtime/portia-cli:portia-cli-bin
 ```
 
-Use the wildcard build below to qualify every exposed target. A test command builds its own prerequisites, so daily test runs can go straight to `just buck-test`.
+For full qualification, run `just buck-test //...` once on settled inputs, then build the workspace products. An unqualified `just buck-test` also selects every suite.
 
 The worker launcher registers with the loopback scheduler on port 50061, selects the closure-derived worker platform, runs its command, and stops the scoped unit (or execs directly without lock contention when persistent `portia-buck-worker.service` is active for the matching platform). It prints the transient systemd unit and PID after a scoped worker connects. The full worker admits 10 simultaneous actions within a 64 GiB memory limit and a quota of 28 CPUs on swarm-01. Its reusable private cache has an 8 GiB eviction target. NativeLink leases each active action's inputs through cleanup, so disk admission also covers its live inputs, writable scratch and shared-cache uploads. Use `sudo journalctl -u "$UNIT"` for the worker log. The shared CAS and Action Cache use port 50051 and instance `swarm`. The Buck launcher holds the checkout's output lease and uses the pinned action PATH.
 
 ```sh
 swarm-build --disk-growth-gib "$GROWTH_GIB" -- scripts/buck2/worker -- bash -ec '
-  scripts/buck2/run build //...
   scripts/buck2/run test --print-passing-details //...
+  scripts/buck2/run build //:workspace_build
 '
 ```
 

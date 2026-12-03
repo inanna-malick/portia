@@ -34,9 +34,9 @@ Portia compiles gradient-free weight edits and runs them alongside stateful toke
 - Keep each Rust source directory to at most eight sibling Rust files. Group related modules by responsibility. Follow the workspace tier DAG. Runtime substrates are solver-free, and the production CLI and world harnesses have distinct dependency boundaries.
 - Run engineering checks inside the project Nix shell. Use deterministic synthetic checkpoints for CPU integration. The operator owns real-model experiments. The [workspace hygiene suite](crates/foundation/portia-core/tests/workspace_tier_dag_and_hygiene_suite.rs) exercises the crate graph and repository layout.
 
-On a configured swarm-01 checkout, `just buck-test` runs the native Rust suites through NativeLink. Pass a package or test label for focused work. `just buck-build` builds the workspace libraries and executables. See the [Buck2 build and cache guide](docs/BUCK2_BUILD_AND_CACHE.md) for checkout setup and qualification.
+On a configured swarm-01 checkout, run `just buck-test` with the targets covering your change. Select Python modules by package. For full qualification, run `just buck-test //...` followed by `just buck-build //:workspace_build`. [Subsystem test commands and checkout setup](docs/BUCK2_BUILD_AND_CACHE.md#build-and-run-tests)
 
-Cargo uses its available CPUs and honors `CARGO_BUILD_JOBS` when supplied. Keep Clippy and the Python suite as separate checks.
+Cargo uses its available CPUs and honors `CARGO_BUILD_JOBS` when supplied. The full-workspace Cargo and Python checks run separately.
 
 ```sh
 nix-shell --run 'CUDA_VISIBLE_DEVICES="" cargo clippy --workspace --all-targets -- -D warnings'
