@@ -1,5 +1,5 @@
 //! Authenticate a placement probe at its measured cursor and mounted predecessor.
-use super::{ArchivedSource, ImportedObservations, IssuedForward, ObservationGeometry, verified_bases, digest, file_digest};
+use super::{ArchivedSource, ImportedObservations, IssuedForward, ObservationGeometry, StageBankArithmetic, arithmetic_address, verified_bases, digest, file_digest};
 use crate::cartridge_compile::gpu_fit::{AcquisitionMount, EvidenceFold, EvidenceRole, FitCheckpoint};
 use crate::lowering::{CaptureHistory, online::ObservedMount};
 use crate::wire::placement::{
@@ -58,6 +58,8 @@ pub fn register_cohort(
 struct Response {
     schema_version: String,
     request_sha256: String,
+    #[serde(default)]
+    bank_arithmetic: Option<StageBankArithmetic>,
     mount: ObservedMount,
     histories: Vec<CaptureHistory>,
     observation: PlacementObservation,
@@ -152,10 +154,12 @@ impl Request {
             None => AcquisitionMount::stock(f.installed_substrate_sha256.as_str().into())?.identity_sha256(),
         };
         let mount = f.mount.identity(&f.installed_substrate_sha256);
-        Ok(digest(&serde_json::to_vec(&(
+        let arithmetic = StageBankArithmetic::for_effective_banks(routes.values().copied());
+        let physical = digest(&serde_json::to_vec(&(
             "portia.placement.observation.v2", geometry, &f.checkpoint, &f.installed_substrate_sha256,
             mount.physical(), acquisition, source.hook, physical_cohort, &self.probe, &self.contrast, routes, cursors,
-        ))?))
+        ))?);
+        arithmetic_address(physical, arithmetic)
     }
 
     fn verify_current_bases(&self) -> Result<()> {
@@ -206,6 +210,10 @@ impl Transaction {
             ensure!(f.histories[index].same_requested_cursor(measured), "placement used a different world or cursor");
             measured.verify_effective_banks(&banks)?;
         }
+        StageBankArithmetic::verify(
+            StageBankArithmetic::for_effective_banks(response.histories.iter().flat_map(|h| h.spans.iter().map(|s| s.bank))),
+            response.bank_arithmetic,
+        )?;
         obs.scores(&self.source).map_err(anyhow::Error::msg)?;
         match &self.reissued {
             Some(binding) => {
@@ -239,6 +247,7 @@ pub(super) fn import_key(path: &Path, expected_sha: &str, current: &ObservationG
     let raw = fs::read(path)?;
     ensure!(digest(&raw) == expected_sha, "detached placement transaction changed");
     let tx: Transaction = serde_json::from_slice(&raw)?;
+    tx.verified()?;
     let geometry = ObservationGeometry { backend: current.backend.clone(), ..tx.geometry };
     serde_json::from_str::<Request>(&tx.request)?.key(&geometry, &tx.source)
 }
@@ -329,4 +338,91 @@ pub fn acquire(
         ensure!(prior.registration().1 == source && observed == measured, "conflicting placement observation in this fit");
     }
     Ok(observed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::tests::{geometry, mixed_issue};
+    use crate::wire::placement::MotorContrast;
+    use serde_json::{Value, json};
+
+    #[test]
+    fn mixed_bank_placement_evidence_requires_the_witness_on_cache_import_and_frozen_replay() -> Result<()> {
+        let g = geometry(&digest(b"config"), &digest(b"tokenizer"))?;
+        let substrate = digest(b"weights");
+        let (mut forward, mounted) = mixed_issue(&g, &substrate)?;
+        let mut guard = forward["histories"][0].clone();
+        guard["world_id"] = json!("b");
+        guard["fold"] = json!("guard");
+        forward["histories"].as_array_mut().unwrap().push(guard);
+        let source = PlacementMeasurementSource {
+            checkpoint_revision: "fixture".into(),
+            hook: portia_core::LayerHookPoint::ResidPost,
+            cohorts: PlacementCohorts::Shared(PlacementCohort {
+                registration_sha256: digest(b"registration"), worlds_sha256: digest(b"worlds"),
+                fit_worlds: vec!["a".into()], guard_worlds: vec!["b".into()],
+            }),
+        };
+        let probe = PlacementProbe {
+            rule: "motor".into(), site: portia_core::LayerIndex::new(0).into(),
+            role: OrganRole::ActuatorTransmission, allocation_sha256: digest(b"probe allocation"),
+            predecessor_groups: BTreeSet::from([0]),
+        };
+        let contrast = MotorContrast { stock_margin: 2., turn_margin: 3., sham_margin: 2. };
+        let expected = PlacementObservation {
+            probe,
+            upstream_executable_sha256: mounted["executable_sha256"].as_str().map(str::to_owned),
+            measurement: PhysicalPlacementMeasurement::ActuatorTransmission {
+                readout_sha256: digest(b"axis"), motor_executable_sha256: digest(b"turn"),
+                angle_rad: 4.0_f64.to_radians(), promote_token: 1, suppress_token: 2,
+                worlds: BTreeMap::from([("a".into(), contrast.clone()), ("b".into(), contrast)]),
+            },
+        };
+        let req = json!({
+            "schema_version":"portia-stage-placement-probe-v1", "forward":forward, "probe":expected.probe,
+            "history_indices":[0,1], "contrast":{"promote":1,"suppress":2},
+        });
+        let issued = serde_json::to_string(&req)?;
+        let decoded: Request = serde_json::from_str(&issued)?;
+        let key = decoded.key(&g, &source)?;
+        let plan = decoded.forward.plan_sha256.as_str();
+        let mut histories = forward["histories"].clone();
+        for row in histories.as_array_mut().unwrap() {
+            row["spans"][1]["bank"] = row["spans"][1]["requested_bank"].clone();
+        }
+        let mut response = json!({
+            "schema_version":"portia-stage-placement-result-v1", "request_sha256":digest(issued.as_bytes()),
+            "mount":mounted, "histories":histories, "observation":expected,
+        });
+        let transaction = |value: &Value| -> Result<Vec<u8>> {
+            let response = serde_json::to_string(value)?;
+            Ok(serde_json::to_vec(&Transaction {
+                geometry: g.clone(), source: source.clone(), request: issued.clone(),
+                response_sha256: digest(response.as_bytes()), response, reissued: None,
+            })?)
+        };
+        let temp = tempfile::tempdir()?;
+        let cache = temp.path().join("cache");
+        fs::create_dir(&cache)?;
+        let file = directory(&cache)?.join(format!("{key}.json"));
+        let local = ObservationGeometry { backend: "fixture CPU B".into(), ..g.clone() };
+        let local_key = decoded.key(&local, &source)?;
+        let stale = transaction(&response)?;
+        fs::write(&file, &stale)?;
+        let rejection = "lacks the physical single-rounding witness";
+        assert!(verify_member(&stale, &expected, &source, plan, &substrate).unwrap_err().to_string().contains(rejection));
+        assert!(import_key(&file, &digest(&stale), &local).unwrap_err().to_string().contains(rejection));
+        let no_imports = ImportedObservations::from_archive(&[], &g)?;
+        assert!(acquire(Some(&cache), &no_imports, &g, temp.path(), issued.as_bytes(), &source,
+            || unreachable!("cache hit should be verified before any remeasurement"),
+        ).unwrap_err().to_string().contains(rejection));
+
+        response["bank_arithmetic"] = json!(StageBankArithmetic::PhysicalSingleRoundingV1);
+        let verified = transaction(&response)?;
+        fs::write(&file, &verified)?;
+        verify_member(&verified, &expected, &source, plan, &substrate)?;
+        assert_eq!(import_key(&file, &digest(&verified), &local)?, local_key);
+        Ok(())
+    }
 }

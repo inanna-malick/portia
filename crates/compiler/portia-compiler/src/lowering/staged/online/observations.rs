@@ -5,7 +5,7 @@ pub mod placement;
 use super::margin::NativeContrast;
 use super::mount::StageSha256;
 use super::{
-    CaptureHistory, FitCheckpoint, ForwardOperand, StageForwardRequest, StageForwardResponse,
+    CaptureHistory, FitCheckpoint, ForwardOperand, StageBankArithmetic, StageForwardRequest, StageForwardResponse,
     StageMount, StagePass, StagePlacement,
 };
 use crate::ir::PlanTopologyWitness;
@@ -64,6 +64,13 @@ pub(in crate::lowering::staged) fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+fn arithmetic_address(physical: String, arithmetic: Option<StageBankArithmetic>) -> Result<String> {
+    match arithmetic {
+        Some(arithmetic) => Ok(digest(&serde_json::to_vec(&("portia.stage.bank_arithmetic.v1", arithmetic, physical))?)),
+        None => Ok(physical),
+    }
+}
+
 fn address(raw: &[u8], geometry: &ObservationGeometry) -> Result<String> {
     let req: IssuedForward = serde_json::from_slice(raw)?;
     let bases = verified_bases(&req, geometry)?;
@@ -77,10 +84,11 @@ fn address(raw: &[u8], geometry: &ObservationGeometry) -> Result<String> {
         req.mount.identity(&req.installed_substrate_sha256).physical(), req.pass, &req.placement,
         &req.histories, &req.inputs, contrasts, bases,
     ))?);
-    match &req.acquisition {
-        Some(acquisition) => Ok(digest(&serde_json::to_vec(&("portia.stage.acquisition.v1", physical, acquisition))?)),
-        None => Ok(physical),
-    }
+    let physical = match &req.acquisition {
+        Some(acquisition) => digest(&serde_json::to_vec(&("portia.stage.acquisition.v1", physical, acquisition))?),
+        None => physical,
+    };
+    arithmetic_address(physical, StageBankArithmetic::for_projection(&req.mount, &req.histories))
 }
 
 fn verified_bases<'a>(req: &'a IssuedForward, geometry: &ObservationGeometry) -> Result<BTreeSet<&'a String>> {
@@ -180,6 +188,7 @@ fn open_receipt(
     let response_raw = read("response.json")?;
     let response: StageForwardResponse = serde_json::from_slice(&response_raw)?;
     let source: IssuedForward = serde_json::from_slice(&original)?;
+    StageBankArithmetic::verify(StageBankArithmetic::for_projection(&source.mount, &source.histories), response.bank_arithmetic)?;
     ensure!(
         digest(&original) == receipt.request_sha256
             && digest(&response_raw) == receipt.response_sha256
@@ -247,6 +256,7 @@ pub(in crate::lowering::staged) fn observed_mount_matches<
     let (_, original) = open_receipt(directory, issued)?;
     Ok(original.mount == response.mount
         && original.histories == response.histories
+        && original.bank_arithmetic == response.bank_arithmetic
         && original.sidecar == response.sidecar
         && original.request_sha256 == response.request_sha256
         && original.schema_version == response.schema_version)
@@ -382,12 +392,9 @@ impl ImportedObservations {
                 digest(&raw) == source.receipt_sha256,
                 "observation differs from its detached package inventory"
             );
-            let receipt: ObservationReceipt = serde_json::from_slice(&raw)?;
-            ensure!(
-                receipt.request_sha256 == digest(&original)
-                    && receipt.physical_sha256 == address(&original, &receipt.geometry)?,
-                "archived observation is not bound to its producer"
-            );
+            // Verify the original worker response before letting any host-local
+            // geometry participate in address derivation.
+            let (receipt, _) = open_receipt(directory, &original)?;
             // Omit the host comparison only for explicit archive reuse. Actual dtype,
             // topology, substrate, mount, hooks, and rows must still match the current fit.
             let source_as_local = ObservationGeometry {
@@ -537,7 +544,7 @@ fn measure(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use portia_core::{
         CheckpointCompatibilityKey, ComputeDtype, LayerAttentionKind, LayerIndex, QueryLayout,
@@ -545,7 +552,7 @@ mod tests {
     };
     use serde_json::{Value, json};
 
-    fn geometry(config: &str, tokenizer: &str) -> Result<ObservationGeometry> {
+    pub(super) fn geometry(config: &str, tokenizer: &str) -> Result<ObservationGeometry> {
         Ok(ObservationGeometry {
             topology: PlanTopologyWitness {
                 compatibility: CheckpointCompatibilityKey::new(
@@ -635,6 +642,64 @@ mod tests {
             steered_banks,
         };
         Ok((allocation, manifest, routing))
+    }
+
+    pub(super) fn mixed_issue(g: &ObservationGeometry, substrate: &str) -> Result<(Value, Value)> {
+        let (allocation, manifest, routing) = shared_carrier()?;
+        let bank = portia_core::CartridgeBank::ModePayload(portia_core::Mode::Read);
+        let mount = StageMount::from_projection(&allocation, &BTreeSet::from([0]), Some(&manifest), |_| unreachable!())?;
+        let installed = StageSha256::try_from(substrate.to_owned())?;
+        let mut fixture = issued(g, substrate);
+        fixture["mount"] = serde_json::to_value(&mount)?;
+        fixture["placement"] = json!({"kind":"routed", "bank_routing_plan":routing});
+        fixture["histories"][0]["spans"] = json!([
+            {"requested_bank":"Base", "bank":"Base", "token_ids":[4]},
+            {"requested_bank":bank, "bank":"Base", "token_ids":[7]}
+        ]);
+        Ok((fixture, serde_json::to_value(mount.identity(&installed))?))
+    }
+
+    #[test]
+    fn mixed_bank_receiver_evidence_cannot_be_addressed_on_another_backend_without_its_proof() -> Result<()> {
+        let g = geometry(&digest(b"config"), &digest(b"tokenizer"))?;
+        let (fixture, mounted) = mixed_issue(&g, &digest(b"weights"))?;
+        let issue = serde_json::to_vec(&fixture)?;
+        let sha = digest(&issue);
+        let key = address(&issue, &g)?;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path();
+        fs::write(path.join("observed-request.json"), &issue)?;
+        let mut histories = fixture["histories"].clone();
+        histories[0]["spans"][1]["bank"] = histories[0]["spans"][1]["requested_bank"].clone();
+        let response = |arithmetic| json!({
+            "schema_version":"portia-stage-forward-result-v2", "request_sha256":sha,
+            "mount":mounted, "histories":histories, "bank_arithmetic":arithmetic,
+            "sidecar":{"path":"rows.safetensors", "sha256":digest(b"sidecar")}
+        });
+        let write = |response: Value| -> Result<ArchivedObservation> {
+            let raw = serde_json::to_vec(&response)?;
+            fs::write(path.join("response.json"), &raw)?;
+            // Even a file presented at the current address cannot claim old arithmetic.
+            let receipt = serde_json::to_vec(&ObservationReceipt {
+                geometry: g.clone(), physical_sha256: key.clone(), request_sha256: sha.clone(),
+                response_sha256: digest(&raw), tensor_sha256: digest(b"sidecar"),
+            })?;
+            fs::write(path.join("observation.json"), &receipt)?;
+            Ok(ArchivedObservation::new(path.to_owned(), digest(&receipt)))
+        };
+        let local = ObservationGeometry { backend: "fixture CPU B".into(), ..g.clone() };
+        let mut stale = response(Value::Null);
+        stale.as_object_mut().unwrap().remove("bank_arithmetic");
+        let archived = write(stale)?;
+        let rejection = "lacks the physical single-rounding witness";
+        assert!(open_receipt(path, &issue).err().unwrap().to_string().contains(rejection));
+        assert!(ImportedObservations::from_archive(&[archived], &local).err().unwrap().to_string().contains(rejection));
+
+        let current = write(response(json!(StageBankArithmetic::PhysicalSingleRoundingV1)))?;
+        assert!(open_receipt(path, &issue).is_ok());
+        let imported = ImportedObservations::from_archive(&[current], &local)?;
+        assert!(imported.entries.contains_key(&address(&issue, &local)?));
+        Ok(())
     }
 
     #[test]

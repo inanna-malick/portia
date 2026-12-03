@@ -572,6 +572,7 @@ impl RelationalProbe {
                     == Path::new(path.file_name().context("no joined tensor name")?),
             "joint observed response or physical tensor archive was substituted"
         );
+        super::StageBankArithmetic::verify(super::StageBankArithmetic::for_projection(&req.mount, &req.histories), rsp.bank_arithmetic)?;
         let (_, tensors) = crate::ir::bind_and_verify_activation_sidecar(
             &path,
             Some(&binding.raw_safetensors_sha256),
@@ -660,6 +661,7 @@ pub(in crate::lowering::staged) fn archived_forward_files(
     }
     let banks = super::super::replay::installed_banks(issued.mount.manifest());
     for row in &response.histories { row.verify_effective_banks(&banks)?; }
+    super::StageBankArithmetic::verify(super::StageBankArithmetic::for_projection(&issued.mount, &issued.histories), response.bank_arithmetic)?;
     if let Some(joint) = joint {
         ensure!(format!("{:x}", Sha256::digest(&raw)) == joint.request_sha256
             && joint.installed_substrate_sha256 == substrate.sha256()

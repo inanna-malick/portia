@@ -16,6 +16,7 @@ from worker_common.checkpoint.cli_binary import resolve_portia_cli_binary
 
 from ..wire import identifier, members, sha256
 from ..worker import ResidentCheckpoint, _atomic_write
+from .batch import STAGE_BANK_ARITHMETIC
 from .hooks import HOOKS, capture_receivers
 from .intervention import load_bases, read_deflation_bases
 from .mount import (StageBankSwitch, InstalledNative, Overlay, Substrate, acquisition_resolver, checked_exported_stage_mount,
@@ -262,7 +263,8 @@ def measure_stage(request_path, response_path, *, checkpoint_path, device=None, 
             observed_mount = _mount_observation(mount, installed_sha,
                                                 _executable_fingerprint(readback) if readback is not None else None)
     check_files("during stage measurement")
-    result = dict(request_sha256=digest, mount=observed_mount, histories=histories)
+    result = dict(request_sha256=digest, mount=observed_mount, histories=histories,
+                  bank_arithmetic=STAGE_BANK_ARITHMETIC)
     if placement_probe:
         result.update(schema_version="portia-stage-placement-result-v1", observation=observation)
     else:

@@ -19,7 +19,7 @@ use crate::error::V2CompilerError;
 use crate::ir::{regalloc::RegisterAllocationPlan, CaptureStageSpec, Organ, TriggerHandle};
 use crate::wire::WireCartridgeManifestJson;
 use portia_arch::wire::deployment::BankRoutingPlan;
-use portia_core::LayerIndex;
+use portia_core::{CartridgeBank, LayerIndex};
 use serde::{Deserialize, Serialize};
 use std::{collections::{BTreeMap, BTreeSet}, path::PathBuf};
 
@@ -70,9 +70,41 @@ pub struct StageForwardRequest<'a> {
 pub struct StageForwardResponse {
     pub schema_version: String,
     pub request_sha256: String,
+    #[serde(default)]
+    pub bank_arithmetic: Option<StageBankArithmetic>,
     pub mount: ObservedMount,
     pub histories: Vec<CaptureHistory>,
     pub sidecar: TensorFile,
+}
+
+/// Arithmetic observed by the Qwen stage producer, separate from backend/device identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StageBankArithmetic {
+    PhysicalSingleRoundingV1,
+}
+
+impl StageBankArithmetic {
+    pub(super) fn for_effective_banks(mut banks: impl Iterator<Item = CartridgeBank>) -> Option<Self> {
+        let first = banks.next()?;
+        banks.any(|bank| bank != first).then_some(Self::PhysicalSingleRoundingV1)
+    }
+
+    pub(super) fn for_projection<M: std::borrow::Borrow<WireCartridgeManifestJson>>(
+        mount: &StageMount<M>, histories: &[CaptureHistory],
+    ) -> Option<Self> {
+        let installed = super::replay::installed_banks(mount.manifest());
+        Self::for_effective_banks(histories.iter().flat_map(|history| &history.spans).map(|span| {
+            installed.get(&span.requested_bank).copied().unwrap_or(CartridgeBank::Base)
+        }))
+    }
+
+    pub(super) fn verify(required: Option<Self>, observed: Option<Self>) -> Result<(), V2CompilerError> {
+        if required.is_some() && required != observed {
+            return Err(bad("mixed-bank observation lacks the physical single-rounding witness; recapture this evidence"));
+        }
+        Ok(())
+    }
 }
 
 fn bad(s: impl Into<String>) -> V2CompilerError {
@@ -463,6 +495,7 @@ impl StageForwardRequest<'_> {
         for observed in &response.histories {
             observed.verify_effective_banks(&installed_banks)?;
         }
+        StageBankArithmetic::verify(StageBankArithmetic::for_projection(&self.mount, &self.histories), response.bank_arithmetic)?;
         if !response
             .sidecar
             .path
