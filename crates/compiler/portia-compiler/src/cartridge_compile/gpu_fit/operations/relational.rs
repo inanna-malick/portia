@@ -12,9 +12,9 @@ use crate::wire::fitting::CompilationMode;
 use crate::wire::{WireCartridgeManifestJson, WireSlotEntryJson};
 use anyhow::{ensure, Context, Result};
 use faer::Mat;
-use portia_core::{MountPolicy, WireBankKey};
+use portia_core::{ComputeDtype, MountPolicy, WireBankKey};
 use safetensors::SafeTensors;
-use std::{collections::{BTreeMap, BTreeSet}, path::Path};
+use std::{borrow::Cow, collections::{BTreeMap, BTreeSet}, path::Path};
 
 pub(in crate::cartridge_compile::gpu_fit) fn install(
     prepared: &PreparedFit,
@@ -151,6 +151,22 @@ fn max_projection_cosine(rows: &[&[f64]], direction: &[f64]) -> f64 {
             (scale > 0.).then(|| dot_f64(row, direction).abs() / scale)
         })
         .fold(0., f64::max)
+}
+
+fn resident_weight(v: f64, dtype: ComputeDtype) -> f64 {
+    match dtype {
+        ComputeDtype::Bfloat16 => half::bf16::from_f64(v).to_f64(),
+        ComputeDtype::Float16 => half::f16::from_f64(v).to_f64(),
+        ComputeDtype::Float32 => f64::from(v as f32),
+    }
+}
+
+fn resident_row(row: &[f64], dtype: ComputeDtype) -> Cow<'_, [f64]> {
+    if row.iter().all(|&v| resident_weight(v, dtype) == v) {
+        Cow::Borrowed(row)
+    } else {
+        Cow::Owned(row.iter().map(|&v| resident_weight(v, dtype)).collect())
+    }
 }
 
 // Match the fitter's rank calculation: normalize each constraint block separately before
@@ -309,14 +325,27 @@ pub(in crate::cartridge_compile::gpu_fit) fn verify(
     let mut report = BTreeMap::new();
     let forb = matrix("forbidden")?;
     ensure!(forb.iter().all(|row| row.len() == block.hidden_dim), "forbidden width differs");
-    let scaled = |row: &[f64]| -> Vec<f64> {
-        row.iter().zip(&block.input_norm_scale).map(|(u, g)| u * g).collect()
-    };
-    let values: Vec<_> = (0..block.w_v_proj.nrows()).map(|i| block.w_v_proj.row(i)).collect();
-    let gates: Vec<_> = (0..block.num_q_heads).filter_map(|h| {
-        let offset = block.query_layout.head_gate_row_offset(h, block.head_dim)?;
-        Some((offset..offset + block.head_dim).map(|i| block.w_q_proj.row(i)).collect::<Vec<_>>())
+    // The numerical fitter loads its parameters into request compute precision
+    // before extracting the blocks. Qwen's effective RMSNorm gain is FP32.
+    let dtype = prepared.request.checkpoint.compatibility.compute_dtype();
+    let norm = block.rmsnorm_convention;
+    let gain: Vec<_> = block.input_norm_scale.iter().map(|&v| {
+        let raw = resident_weight(norm.raw_from_effective_gain(v), dtype);
+        f64::from(norm.effective_gain(raw) as f32)
     }).collect();
+    let scaled = |row: &[f64]| -> Vec<f64> {
+        row.iter().zip(&gain).map(|(u, g)| u * g).collect()
+    };
+    let values: Vec<_> = (0..block.w_v_proj.nrows())
+        .map(|i| resident_row(block.w_v_proj.row(i), dtype)).collect();
+    let values: Vec<_> = values.iter().map(Cow::as_ref).collect();
+    let gate_weights: Vec<_> = (0..block.num_q_heads).filter_map(|h| {
+        let offset = block.query_layout.head_gate_row_offset(h, block.head_dim)?;
+        Some((offset..offset + block.head_dim)
+            .map(|i| resident_row(block.w_q_proj.row(i), dtype)).collect::<Vec<_>>())
+    }).collect();
+    let gates: Vec<_> = gate_weights.iter()
+        .map(|rows| rows.iter().map(Cow::as_ref).collect::<Vec<_>>()).collect();
     let all_gates: Vec<_> = gates.iter().flatten().copied().collect();
     let scaled_values: Vec<_> = values.iter().map(|row| scaled(row)).collect();
     let scaled_values: Vec<_> = scaled_values.iter().map(Vec::as_slice).collect();
