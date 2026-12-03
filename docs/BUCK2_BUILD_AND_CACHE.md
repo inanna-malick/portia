@@ -26,7 +26,7 @@ just buck-build --materializations=all --show-output //crates/runtime/portia-cli
 
 Use the wildcard build below to qualify every exposed target. A test command builds its own prerequisites, so daily test runs can go straight to `just buck-test`.
 
-The worker launcher registers with the loopback scheduler on port 50061, selects the closure-derived worker platform, runs its command, and stops the scoped unit. It prints the transient systemd unit and PID after the worker connects. The worker admits four simultaneous actions within a 24 GiB memory limit and a quota of 16 CPUs on swarm-01. Its reusable private cache has a 3 GiB eviction target. NativeLink leases each active action's inputs through cleanup, so disk admission also covers its live inputs, writable scratch and shared-cache uploads. Use `sudo journalctl -u "$UNIT"` for the worker log. The shared CAS and Action Cache use port 50051 and instance `swarm`. The Buck launcher holds the checkout's output lease and uses the pinned action PATH.
+The worker launcher registers with the loopback scheduler on port 50061, selects the closure-derived worker platform, runs its command, and stops the scoped unit. It prints the transient systemd unit and PID after the worker connects. The full worker admits six simultaneous actions within a 24 GiB memory limit and a quota of 16 CPUs on swarm-01. Its reusable private cache has a 3 GiB eviction target. NativeLink leases each active action's inputs through cleanup, so disk admission also covers its live inputs, writable scratch and shared-cache uploads. Use `sudo journalctl -u "$UNIT"` for the worker log. The shared CAS and Action Cache use port 50051 and instance `swarm`. The Buck launcher holds the checkout's output lease and uses the pinned action PATH.
 
 ```sh
 swarm-build --disk-growth-gib "$GROWTH_GIB" -- scripts/buck2/worker -- bash -ec '
@@ -81,6 +81,8 @@ scripts/buck2/run test --print-passing-details //crates/foundation/safetensors-s
 The initial worker executed 241 build actions and one test command. Rust reported one passing case and 26 filtered out. After daemon bootstrap, the first test command took 70.970 seconds. A second checkout took 1.578 seconds with 241 build AC hits and one test AC hit. Daemon bootstrap took 2.627 seconds and 0.519 seconds respectively. The matching test action digest in the original slice was `67c111565f1e061924c95226989b6d45e103efd33a8ace3e1c8b094b0a5b2574:247`.
 
 ## Diagnose a slow run
+
+On swarm-01, four timed TUI rebuilds each executed the same 38 remote commands, including 19 Rust links, with fresh action keys. Six slots averaged 167.47 seconds and four averaged 192.96 seconds. Both comparison pairs favored six, including the pair with warm worker inputs. The six-slot worker peaked at 7.13 GiB. A separate comparison of 12 Rust suites fell from 32.09 to 27.19 seconds with six slots under the same caps.
 
 For a loose bound on command overhead, run several small actions with distinct output paths. In a matched eight-action benchmark, consolidating the offline Cargo sources into one immutable Nix directory cut the sandbox's read-only store mounts from 843 to 190. Both benchmark runs used four worker slots, and all eight actions ran remotely on each worker version. Batch wall time fell from 15.838 to 1.488 seconds, and median remote command time fell from 7.455 to 0.523 seconds. Larger workspace actions also need input leases. The Exo lab library alone staged 2.48 GiB of distinct file contents.
 

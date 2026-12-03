@@ -56,7 +56,7 @@ let
     inherit lib toolchainClosure;
     pkgs = if probe then pkgs else pkgs // { inherit (runtime) bubblewrap; };
     name = "portia-s1";
-    maxInflightTasks = 4;
+    maxInflightTasks = if probe then 4 else 6;
     memoryMax = "24G";
   };
   # A Portia link can stage over 2.4 GiB. Lease the active trees until cleanup
