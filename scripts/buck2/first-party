@@ -270,6 +270,24 @@ class Workspace:
             raise ValueError("SQL grammar timing library is shared with a Cargo production context")
         self.targets[sql] = replace(self.targets[sql], opt_level="2")
 
+        # The real stdio guest serializes large replies in the sandbox library,
+        # not in its binary entry point. Optimize only the timing suite's guest.
+        def guest_timing_variant(key, **changes):
+            variant = replace(self.targets[key], **changes)
+            variant_key = variant.key()
+            self.targets.setdefault(variant_key, variant)
+            self.names.setdefault(variant_key, self.names[key] + "_guest_timing")
+            return variant_key
+
+        timing_key = roots["portia-sandbox", "guest_framing_and_killpg_proptest"]
+        harness = self.targets[timing_key]
+        companions = dict(harness.companions)
+        guest_key = companions["portia-exo-guest"]
+        deps = dict(self.targets[guest_key].dependencies)
+        deps["portia_sandbox"] = guest_timing_variant(deps["portia_sandbox"], opt_level="2")
+        companions["portia-exo-guest"] = guest_timing_variant(guest_key, dependencies=tuple(deps.items()))
+        self.targets[timing_key] = replace(harness, companions=tuple(companions.items()))
+
         # llguidance has an unmangled C ABI. Keep one crate identity throughout
         # this test executable, including its paths through the compiler and Exo.
         # Only libraries between that dependency and the lab unit need variants.

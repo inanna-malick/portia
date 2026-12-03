@@ -114,6 +114,16 @@ cargo_target(
     named_deps = _deps_portia_sandbox_workspace,
 )
 
+cargo_target(
+    package = _package,
+    name = "portia-sandbox_workspace_guest_timing",
+    kind = "lib",
+    crate = "portia_sandbox",
+    source = "src/lib.rs",
+    named_deps = _deps_portia_sandbox_workspace,
+    opt_level = "2",
+)
+
 _deps_bash_python_patch_export_tests = {
     "flate2": "third_party//:flate2",
     "futures": "third_party//:futures",
@@ -161,7 +171,7 @@ cargo_target(
     source = "tests/guest_framing_and_killpg_proptest.rs",
     named_deps = _deps_bash_python_patch_export_tests,
     test_inputs = glob(["tests/guest_framing_and_killpg_proptest/**/*.rs"]),
-    companions = {"portia-exo-guest": ":portia-exo-guest_workspace"},
+    companions = {"portia-exo-guest": ":portia-exo-guest_workspace_guest_timing"},
 )
 
 cargo_target(
@@ -290,6 +300,42 @@ cargo_target(
     crate = "portia_exo_guest",
     source = "src/bin/portia_exo_guest.rs",
     named_deps = _deps_portia_exo_guest_workspace_build,
+)
+
+_deps_portia_exo_guest_workspace_guest_timing = {
+    "flate2": "third_party//:flate2",
+    "futures": "third_party//:futures",
+    "gix": "third_party//:gix",
+    "grep_regex": "third_party//:grep-regex",
+    "grep_searcher": "third_party//:grep-searcher",
+    "hex": "third_party//:hex",
+    "ignore": "third_party//:ignore",
+    "jj_lib": "third_party//:jj-lib",
+    "nix": "third_party//:nix",
+    "pollster": "third_party//:pollster",
+    "portia_core": "//crates/foundation/portia-core:portia-core_workspace",
+    "portia_sandbox": ":portia-sandbox_workspace_guest_timing",
+    "serde": "third_party//:serde",
+    "serde_json": "third_party//:serde_json",
+    "sha2": "third_party//:sha2",
+    "similar": "third_party//:similar",
+    "tar": "third_party//:tar",
+    "tempfile": "third_party//:tempfile",
+    "thiserror": "third_party//:thiserror",
+    "tokio": "third_party//:tokio",
+    "tree_sitter": "third_party//:tree-sitter",
+    "tree_sitter_python": "third_party//:tree-sitter-python",
+    "tree_sitter_rust": "third_party//:tree-sitter-rust",
+    "walkdir": "third_party//:walkdir",
+}
+
+cargo_target(
+    package = _package,
+    name = "portia-exo-guest_workspace_guest_timing",
+    kind = "bin",
+    crate = "portia_exo_guest",
+    source = "src/bin/portia_exo_guest.rs",
+    named_deps = _deps_portia_exo_guest_workspace_guest_timing,
 )
 
 cargo_target(
