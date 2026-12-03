@@ -413,7 +413,11 @@ fn ordinary_compile_defaults_to_sealing_and_protects_capture_files() -> anyhow::
 #[test]
 fn rapid_rejects_an_archive_that_omits_a_physically_replayable_independent_group(
 ) -> anyhow::Result<()> {
-    use portia_compiler::cartridge_compile::gpu_fit::PhysicalFitHistories;
+    use anyhow::Context;
+    use portia_compiler::cartridge_compile::category_v2::CategoryV2CompileInputSpec;
+    use portia_compiler::cartridge_compile::gpu_fit::{
+        FitSelection, FitSource, PhysicalFitHistories, prepare_fit,
+    };
     use portia_compiler::lowering::{CaptureBankSpan, CaptureHistory, StageEvidenceArchive};
     use portia_core::CartridgeBank;
 
@@ -440,14 +444,63 @@ fn rapid_rejects_an_archive_that_omits_a_physically_replayable_independent_group
         .collect();
     evidence.physical_histories =
         PhysicalFitHistories::from_stages(BTreeMap::from([("observed".into(), logical)]));
+    source["fit_evidence"] = serde_json::to_value(&evidence)?;
+    std::fs::write(&path, serde_json::to_vec(&source)?)?;
+
+    // Use the same capture reader and fit preparation as the CLI to bind the archive.
+    let mode = CompilationMode::WindTunnelRapid;
+    let spec: CategoryV2CompileInputSpec = serde_json::from_value(source.clone())?;
+    let plan = spec.plan.lowered();
+    let options = &spec.options;
+    let prepared = prepare_fit(
+        &FitSource {
+            input: &path,
+            plan,
+            evidence: &options.fit_evidence,
+            checkpoint_revision: options
+                .checkpoint_revision
+                .as_deref()
+                .context("fixture revision")?,
+            base_intermediate_size: options.base_intermediate_size.context("fixture width")?,
+            widened_slots: options.placement_capacity(&plan.placement)?,
+            placement: options.placement_measurements.as_ref(),
+            obligations: &[],
+            scoped_gates: spec.validate_scoped_siblings(&path)?,
+        },
+        mode,
+        tmp.path(),
+    )?;
+    let unavailable = options.fit_evidence.uninhabited_groups(
+        plan.fitting.as_ref().context("fixture fitting program")?,
+        &prepared.circuit,
+        &prepared.allocation,
+        mode,
+        &FitSelection::default(),
+    )?;
+    let mut retained: BTreeSet<_> = (0..prepared.allocation.coalesced_groups.len())
+        .filter(|id| !unavailable.contains_key(id))
+        .collect();
+    let observed = prepared
+        .allocation
+        .allocated_wires
+        .iter()
+        .find(|wire| wire.label == "observed")
+        .context("fixture observed receiver")?;
+    assert!(retained.remove(&observed.coalesce_group_id));
+
     evidence.stage_replay = Some(StageEvidenceArchive {
         selection: Default::default(),
         fit_batches: Vec::new(),
         frozen_executable_sha256: None,
-        retained_groups: Some(BTreeSet::new()),
-        plan_sha256: "1".repeat(64),
-        checkpoint_config_sha256: "2".repeat(64),
-        allocation_sha256: "3".repeat(64),
+        retained_groups: Some(retained),
+        plan_sha256: prepared.request.plan_sha256.clone(),
+        checkpoint_config_sha256: prepared
+            .request
+            .checkpoint
+            .compatibility
+            .checkpoint_config_sha256()
+            .into(),
+        allocation_sha256: prepared.allocation.physical_sha256()?,
         histories: vec![],
         stages: vec![],
     });
