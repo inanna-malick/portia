@@ -6,7 +6,6 @@ _package = cargo_package(
     directory = "crates/cartridges/portia-garak",
     version = "0.1.0",
     sources = glob(["src/**/*.rs"]) + glob(["src/**/*.json", "src/**/*.py", "src/**/*.txt"]),
-    test_sources = glob(["tests/**/*.rs"]),
     example_sources = glob(["examples/**/*.rs"]),
 )
 
@@ -111,6 +110,9 @@ cargo_target(
     crate = "activation_sidecar_suite",
     source = "tests/activation_sidecar_suite.rs",
     named_deps = _deps_activation_sidecar_suite,
+    test_inputs = glob(["tests/activation_sidecar_suite/**/*.rs"]) + [
+        "tests/common/mod.rs",
+    ],
     companions = {"portia-garak-score": ":portia-garak-score_workspace"},
 )
 
@@ -121,6 +123,9 @@ cargo_target(
     crate = "calibration_invariants_suite",
     source = "tests/calibration_invariants_suite.rs",
     named_deps = _deps_activation_sidecar_suite,
+    test_inputs = glob(["tests/calibration_invariants_suite/**/*.rs"]) + [
+        "tests/common/mod.rs",
+    ],
     companions = {"portia-garak-score": ":portia-garak-score_workspace"},
 )
 
@@ -131,6 +136,9 @@ cargo_target(
     crate = "checkpoint_mmap_and_audit_suite",
     source = "tests/checkpoint_mmap_and_audit_suite.rs",
     named_deps = _deps_activation_sidecar_suite,
+    test_inputs = glob(["tests/checkpoint_mmap_and_audit_suite/**/*.rs"]) + [
+        "tests/common/mod.rs",
+    ],
     companions = {"portia-garak-score": ":portia-garak-score_workspace"},
 )
 
@@ -141,6 +149,9 @@ cargo_target(
     crate = "cold_guard_dim_scaling_suite",
     source = "tests/cold_guard_dim_scaling_suite.rs",
     named_deps = _deps_activation_sidecar_suite,
+    test_inputs = glob(["tests/cold_guard_dim_scaling_suite/**/*.rs"]) + [
+        "tests/common/mod.rs",
+    ],
     companions = {"portia-garak-score": ":portia-garak-score_workspace"},
 )
 
@@ -151,6 +162,9 @@ cargo_target(
     crate = "concolic_lowering_suite",
     source = "tests/concolic_lowering_suite.rs",
     named_deps = _deps_activation_sidecar_suite,
+    test_inputs = glob(["tests/concolic_lowering_suite/**/*.rs"]) + [
+        "tests/common/mod.rs",
+    ],
     companions = {"portia-garak-score": ":portia-garak-score_workspace"},
 )
 
@@ -161,6 +175,9 @@ cargo_target(
     crate = "detectors_and_readouts_suite",
     source = "tests/detectors_and_readouts_suite.rs",
     named_deps = _deps_activation_sidecar_suite,
+    test_inputs = glob(["tests/detectors_and_readouts_suite/**/*.rs"]) + [
+        "tests/common/mod.rs",
+    ],
     companions = {"portia-garak-score": ":portia-garak-score_workspace"},
 )
 
@@ -180,6 +197,9 @@ cargo_target(
     crate = "multilingual_nuisance_suite",
     source = "tests/multilingual_nuisance_suite.rs",
     named_deps = _deps_activation_sidecar_suite,
+    test_inputs = glob(["tests/multilingual_nuisance_suite/**/*.rs"]) + [
+        "tests/common/mod.rs",
+    ],
     companions = {"portia-garak-score": ":portia-garak-score_workspace"},
 )
 
@@ -190,6 +210,7 @@ cargo_target(
     crate = "official_bench_suite",
     source = "tests/official_bench_suite.rs",
     named_deps = _deps_activation_sidecar_suite,
+    test_inputs = glob(["tests/official_bench_suite/**/*.rs"]),
     companions = {"portia-garak-score": ":portia-garak-score_workspace"},
 )
 
@@ -200,6 +221,9 @@ cargo_target(
     crate = "organ_recipes_and_sham_suite",
     source = "tests/organ_recipes_and_sham_suite.rs",
     named_deps = _deps_activation_sidecar_suite,
+    test_inputs = glob(["tests/organ_recipes_and_sham_suite/**/*.rs"]) + [
+        "tests/common/mod.rs",
+    ],
     companions = {"portia-garak-score": ":portia-garak-score_workspace"},
 )
 
@@ -297,6 +321,9 @@ cargo_target(
     crate = "two_stage_pointer_stance_suite",
     source = "tests/two_stage_pointer_stance_suite.rs",
     named_deps = _deps_activation_sidecar_suite,
+    test_inputs = glob(["tests/two_stage_pointer_stance_suite/**/*.rs"]) + [
+        "tests/common/mod.rs",
+    ],
     labels = ["portia_has_ignored_cases"],
     companions = {"portia-garak-score": ":portia-garak-score_workspace"},
 )
@@ -335,5 +362,8 @@ cargo_target(
     crate = "wsm_garak_direct_rmsnorm_suite",
     source = "tests/wsm_garak_direct_rmsnorm_suite.rs",
     named_deps = _deps_activation_sidecar_suite,
+    test_inputs = glob(["tests/wsm_garak_direct_rmsnorm_suite/**/*.rs"]) + [
+        "tests/common/mod.rs",
+    ],
     companions = {"portia-garak-score": ":portia-garak-score_workspace"},
 )

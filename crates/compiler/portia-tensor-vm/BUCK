@@ -6,7 +6,6 @@ _package = cargo_package(
     directory = "crates/compiler/portia-tensor-vm",
     version = "0.1.0",
     sources = glob(["src/**/*.rs"]) + glob(["src/**/*.json", "src/**/*.py", "src/**/*.txt"]),
-    test_sources = glob(["tests/**/*.rs"]),
     example_sources = glob(["examples/**/*.rs"]),
 )
 
@@ -51,6 +50,7 @@ cargo_target(
     crate = "compile_budget",
     source = "tests/compile_budget.rs",
     named_deps = _deps_compile_budget,
+    test_inputs = glob(["tests/compile_budget/**/*.rs"]),
 )
 
 cargo_target(
@@ -60,6 +60,12 @@ cargo_target(
     crate = "tensor_vm_proptest_suite",
     source = "tests/tensor_vm_proptest_suite.rs",
     named_deps = _deps_compile_budget,
+    test_inputs = glob(["tests/tensor_vm_proptest_suite/**/*.rs"]) + [
+        "tests/suite/arithmetic.rs",
+        "tests/suite/counters.rs",
+        "tests/suite/prompt_latch.rs",
+        "tests/suite/symbolic.rs",
+    ],
 )
 
 _deps_unit_tests = {

@@ -6,7 +6,6 @@ _package = cargo_package(
     directory = "crates/worlds/portia-worlds-extra",
     version = "0.1.0",
     sources = glob(["src/**/*.rs"]) + glob(["src/**/*.json", "src/**/*.py", "src/**/*.txt"]),
-    test_sources = glob(["tests/**/*.rs"]),
     example_sources = glob(["examples/**/*.rs"]),
 )
 
@@ -91,6 +90,7 @@ cargo_target(
     crate = "category_discourse_markers_and_stages_suite",
     source = "tests/category_discourse_markers_and_stages_suite.rs",
     named_deps = _deps_category_discourse_markers_and_stages_suite,
+    test_inputs = glob(["tests/category_discourse_markers_and_stages_suite/**/*.rs"]),
 )
 
 cargo_target(
@@ -100,6 +100,7 @@ cargo_target(
     crate = "category_oracle_and_renderer_suite",
     source = "tests/category_oracle_and_renderer_suite.rs",
     named_deps = _deps_category_discourse_markers_and_stages_suite,
+    test_inputs = glob(["tests/category_oracle_and_renderer_suite/**/*.rs"]),
 )
 
 cargo_target(
@@ -109,6 +110,9 @@ cargo_target(
     crate = "category_partition_firewall_suite",
     source = "tests/category_partition_firewall_suite.rs",
     named_deps = _deps_category_discourse_markers_and_stages_suite,
+    test_inputs = glob(["tests/category_partition_firewall_suite/**/*.rs"]) + [
+        "tests/support/stop_profile.rs",
+    ],
 )
 
 cargo_target(
@@ -118,6 +122,7 @@ cargo_target(
     crate = "category_twin_recipes_and_oracle_suite",
     source = "tests/category_twin_recipes_and_oracle_suite.rs",
     named_deps = _deps_category_discourse_markers_and_stages_suite,
+    test_inputs = glob(["tests/category_twin_recipes_and_oracle_suite/**/*.rs"]),
 )
 
 cargo_target(
@@ -127,6 +132,9 @@ cargo_target(
     crate = "category_worlds_proptest",
     source = "tests/category_worlds_proptest.rs",
     named_deps = _deps_category_discourse_markers_and_stages_suite,
+    test_inputs = glob(["tests/category_worlds_proptest/**/*.rs"]) + [
+        "tests/support/stop_profile.rs",
+    ],
 )
 
 cargo_target(
@@ -136,6 +144,7 @@ cargo_target(
     crate = "proptest_transcript_stepper_and_oracle_seam",
     source = "tests/proptest_transcript_stepper_and_oracle_seam.rs",
     named_deps = _deps_category_discourse_markers_and_stages_suite,
+    test_inputs = glob(["tests/proptest_transcript_stepper_and_oracle_seam/**/*.rs"]),
 )
 
 cargo_target(
@@ -145,6 +154,7 @@ cargo_target(
     crate = "rust_ast_worker_bridge",
     source = "tests/rust_ast_worker_bridge.rs",
     named_deps = _deps_category_discourse_markers_and_stages_suite,
+    test_inputs = glob(["tests/rust_ast_worker_bridge/**/*.rs"]),
 )
 
 _deps_unit_tests = {

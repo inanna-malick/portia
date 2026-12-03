@@ -6,7 +6,6 @@ _package = cargo_package(
     directory = "crates/compiler/portia-compiler",
     version = "0.1.0",
     sources = glob(["src/**/*.rs"]) + glob(["src/**/*.json", "src/**/*.py", "src/**/*.txt"]),
-    test_sources = glob(["tests/**/*.rs"]),
     example_sources = glob(["examples/**/*.rs"]),
 )
 
@@ -175,6 +174,7 @@ cargo_target(
     crate = "activation_sidecar_suite",
     source = "tests/checkpoint/activation_sidecar_suite.rs",
     named_deps = _deps_activation_sidecar_suite,
+    test_inputs = glob(["tests/checkpoint/activation_sidecar_suite/**/*.rs"]),
     labels = ["portia_has_ignored_cases"],
 )
 
@@ -185,6 +185,7 @@ cargo_target(
     crate = "circuit_organs_lowering_suite",
     source = "tests/circuit_organs_lowering_suite.rs",
     named_deps = _deps_activation_sidecar_suite,
+    test_inputs = glob(["tests/circuit_organs_lowering_suite/**/*.rs"]),
 )
 
 cargo_target(
@@ -194,6 +195,10 @@ cargo_target(
     crate = "control_purity_and_receipts_suite",
     source = "tests/control_purity_and_receipts_suite.rs",
     named_deps = _deps_activation_sidecar_suite,
+    test_inputs = glob(["tests/control_purity_and_receipts_suite/**/*.rs"]) + [
+        "tests/checkpoint/qwen3_tokenizer.rs",
+        "tests/support/native_fixture.rs",
+    ],
 )
 
 cargo_target(
@@ -203,6 +208,10 @@ cargo_target(
     crate = "disjoint_guard_and_controls_suite",
     source = "tests/disjoint_guard_and_controls_suite.rs",
     named_deps = _deps_activation_sidecar_suite,
+    test_inputs = glob(["tests/disjoint_guard_and_controls_suite/**/*.rs"]) + [
+        "tests/checkpoint/qwen3_tokenizer.rs",
+        "tests/support/native_fixture.rs",
+    ],
 )
 
 cargo_target(
@@ -221,6 +230,7 @@ cargo_target(
     crate = "inkling_export_suite",
     source = "tests/inkling_export_suite.rs",
     named_deps = _deps_activation_sidecar_suite,
+    test_inputs = glob(["tests/inkling_export_suite/**/*.rs"]),
 )
 
 cargo_target(
@@ -230,6 +240,7 @@ cargo_target(
     crate = "model_identity_suite",
     source = "tests/checkpoint/model_identity_suite.rs",
     named_deps = _deps_activation_sidecar_suite,
+    test_inputs = glob(["tests/checkpoint/model_identity_suite/**/*.rs"]),
 )
 
 cargo_target(
@@ -239,6 +250,7 @@ cargo_target(
     crate = "phase_mmu_suite",
     source = "tests/phase_mmu_suite.rs",
     named_deps = _deps_activation_sidecar_suite,
+    test_inputs = glob(["tests/phase_mmu_suite/**/*.rs"]),
 )
 
 cargo_target(
@@ -248,6 +260,7 @@ cargo_target(
     crate = "pointer_isa_invariants_suite",
     source = "tests/invariants/pointer_isa_invariants_suite.rs",
     named_deps = _deps_activation_sidecar_suite,
+    test_inputs = glob(["tests/invariants/pointer_isa_invariants_suite/**/*.rs"]),
 )
 
 cargo_target(
@@ -257,6 +270,9 @@ cargo_target(
     crate = "qwen35_safetensors_e2e_suite",
     source = "tests/checkpoint/qwen35_safetensors_e2e_suite.rs",
     named_deps = _deps_activation_sidecar_suite,
+    test_inputs = glob(["tests/checkpoint/qwen35_safetensors_e2e_suite/**/*.rs"]) + [
+        "tests/checkpoint/qwen3_tokenizer.rs",
+    ],
     labels = ["portia_has_ignored_cases"],
 )
 
@@ -267,6 +283,7 @@ cargo_target(
     crate = "scale_aware_diode_suite",
     source = "tests/invariants/scale_aware_diode_suite.rs",
     named_deps = _deps_activation_sidecar_suite,
+    test_inputs = glob(["tests/invariants/scale_aware_diode_suite/**/*.rs"]),
 )
 
 cargo_target(
@@ -276,6 +293,7 @@ cargo_target(
     crate = "sparse_conic_bisimulation_suite",
     source = "tests/invariants/sparse_conic_bisimulation_suite.rs",
     named_deps = _deps_activation_sidecar_suite,
+    test_inputs = glob(["tests/invariants/sparse_conic_bisimulation_suite/**/*.rs"]),
 )
 
 cargo_target(
@@ -285,6 +303,10 @@ cargo_target(
     crate = "strict_cursors_and_native_replace_suite",
     source = "tests/invariants/strict_cursors_and_native_replace_suite.rs",
     named_deps = _deps_activation_sidecar_suite,
+    test_inputs = glob(["tests/invariants/strict_cursors_and_native_replace_suite/**/*.rs"]) + [
+        "tests/checkpoint/qwen3_tokenizer.rs",
+        "tests/support/native_fixture.rs",
+    ],
 )
 
 cargo_target(
@@ -294,6 +316,7 @@ cargo_target(
     crate = "type_witness_and_acceptance_suite",
     source = "tests/invariants/type_witness_and_acceptance_suite.rs",
     named_deps = _deps_activation_sidecar_suite,
+    test_inputs = glob(["tests/invariants/type_witness_and_acceptance_suite/**/*.rs"]),
 )
 
 _deps_unit_tests = {
@@ -337,6 +360,7 @@ cargo_target(
     crate = "wsm_carrier_and_bf16_zero_suite",
     source = "tests/category/wsm_carrier_and_bf16_zero_suite.rs",
     named_deps = _deps_activation_sidecar_suite,
+    test_inputs = glob(["tests/category/wsm_carrier_and_bf16_zero_suite/**/*.rs"]),
 )
 
 cargo_target(
@@ -346,6 +370,7 @@ cargo_target(
     crate = "wsm_controls_and_sibling_cov_suite",
     source = "tests/category/wsm_controls_and_sibling_cov_suite.rs",
     named_deps = _deps_activation_sidecar_suite,
+    test_inputs = glob(["tests/category/wsm_controls_and_sibling_cov_suite/**/*.rs"]),
 )
 
 cargo_target(
@@ -355,6 +380,10 @@ cargo_target(
     crate = "wsm_e2e_category_compile_and_export_suite",
     source = "tests/category/wsm_e2e_category_compile_and_export_suite.rs",
     named_deps = _deps_activation_sidecar_suite,
+    test_inputs = glob(["tests/category/wsm_e2e_category_compile_and_export_suite/**/*.rs"]) + [
+        "tests/checkpoint/qwen3_tokenizer.rs",
+        "tests/support/native_fixture.rs",
+    ],
 )
 
 cargo_target(
@@ -364,4 +393,5 @@ cargo_target(
     crate = "wsm_lowered_plan_and_guards_suite",
     source = "tests/category/wsm_lowered_plan_and_guards_suite.rs",
     named_deps = _deps_activation_sidecar_suite,
+    test_inputs = glob(["tests/category/wsm_lowered_plan_and_guards_suite/**/*.rs"]),
 )

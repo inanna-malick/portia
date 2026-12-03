@@ -6,7 +6,6 @@ _package = cargo_package(
     directory = "crates/foundation/portia-sql-types",
     version = "0.1.0",
     sources = glob(["src/**/*.rs"]) + glob(["src/**/*.json", "src/**/*.py", "src/**/*.txt"]),
-    test_sources = glob(["tests/**/*.rs"]),
     example_sources = glob(["examples/**/*.rs"]),
 )
 

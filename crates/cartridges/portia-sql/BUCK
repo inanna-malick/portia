@@ -6,7 +6,6 @@ _package = cargo_package(
     directory = "crates/cartridges/portia-sql",
     version = "0.1.0",
     sources = glob(["src/**/*.rs"]) + glob(["src/**/*.json", "src/**/*.py", "src/**/*.txt"]),
-    test_sources = glob(["tests/**/*.rs"]),
     example_sources = glob(["examples/**/*.rs"]),
 )
 
@@ -199,6 +198,7 @@ cargo_target(
     crate = "cleanroom_sql_suite",
     source = "tests/cleanroom_sql_suite.rs",
     named_deps = _deps_cleanroom_sql_suite,
+    test_inputs = glob(["tests/cleanroom_sql_suite/**/*.rs"]),
     features = ["compiler-bridge", "default"],
 )
 
@@ -209,6 +209,7 @@ cargo_target(
     crate = "multi_dialect_seams_proptest",
     source = "tests/multi_dialect_seams_proptest.rs",
     named_deps = _deps_cleanroom_sql_suite,
+    test_inputs = glob(["tests/multi_dialect_seams_proptest/**/*.rs"]),
     features = ["compiler-bridge", "default"],
     labels = ["portia_has_ignored_cases"],
 )
@@ -220,6 +221,7 @@ cargo_target(
     crate = "multi_dialect_write_closure_and_ledger_suite",
     source = "tests/multi_dialect_write_closure_and_ledger_suite.rs",
     named_deps = _deps_cleanroom_sql_suite,
+    test_inputs = glob(["tests/multi_dialect_write_closure_and_ledger_suite/**/*.rs"]),
     features = ["compiler-bridge", "default"],
     labels = ["portia_live_docker_probe"],
 )
@@ -231,6 +233,7 @@ cargo_target(
     crate = "proptest_episode_sql_seam",
     source = "tests/proptest_episode_sql_seam.rs",
     named_deps = _deps_cleanroom_sql_suite,
+    test_inputs = glob(["tests/proptest_episode_sql_seam/**/*.rs"]),
     features = ["compiler-bridge", "default"],
 )
 
@@ -241,6 +244,7 @@ cargo_target(
     crate = "proptest_lark_binder_sqlite_seam",
     source = "tests/proptest_lark_binder_sqlite_seam.rs",
     named_deps = _deps_cleanroom_sql_suite,
+    test_inputs = glob(["tests/proptest_lark_binder_sqlite_seam/**/*.rs"]),
     features = ["compiler-bridge", "default"],
 )
 
@@ -294,6 +298,7 @@ cargo_target(
     crate = "v2_lark_bpe_straddle_suite",
     source = "tests/v2_lark_bpe_straddle_suite.rs",
     named_deps = _deps_cleanroom_sql_suite,
+    test_inputs = glob(["tests/v2_lark_bpe_straddle_suite/**/*.rs"]),
     features = ["compiler-bridge", "default"],
 )
 
@@ -304,5 +309,6 @@ cargo_target(
     crate = "v2_pointer_asid_suite",
     source = "tests/v2_pointer_asid_suite.rs",
     named_deps = _deps_cleanroom_sql_suite,
+    test_inputs = glob(["tests/v2_pointer_asid_suite/**/*.rs"]),
     features = ["compiler-bridge", "default"],
 )

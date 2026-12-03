@@ -6,7 +6,6 @@ _package = cargo_package(
     directory = "crates/runtime/portia-sandbox",
     version = "0.1.0",
     sources = glob(["src/**/*.rs"]) + glob(["src/**/*.json", "src/**/*.py", "src/**/*.txt"]),
-    test_sources = glob(["tests/**/*.rs"]),
     example_sources = glob(["examples/**/*.rs"]),
 )
 
@@ -150,6 +149,7 @@ cargo_target(
     crate = "bash_python_patch_export_tests",
     source = "tests/bash_python_patch_export_tests.rs",
     named_deps = _deps_bash_python_patch_export_tests,
+    test_inputs = glob(["tests/bash_python_patch_export_tests/**/*.rs"]),
     companions = {"portia-exo-guest": ":portia-exo-guest_workspace"},
 )
 
@@ -160,6 +160,7 @@ cargo_target(
     crate = "guest_framing_and_killpg_proptest",
     source = "tests/guest_framing_and_killpg_proptest.rs",
     named_deps = _deps_bash_python_patch_export_tests,
+    test_inputs = glob(["tests/guest_framing_and_killpg_proptest/**/*.rs"]),
     companions = {"portia-exo-guest": ":portia-exo-guest_workspace"},
 )
 
@@ -170,6 +171,7 @@ cargo_target(
     crate = "jj_oplog_and_dirty_timeout_proptest",
     source = "tests/jj_oplog_and_dirty_timeout_proptest.rs",
     named_deps = _deps_bash_python_patch_export_tests,
+    test_inputs = glob(["tests/jj_oplog_and_dirty_timeout_proptest/**/*.rs"]),
     companions = {"portia-exo-guest": ":portia-exo-guest_workspace"},
 )
 
@@ -297,6 +299,7 @@ cargo_target(
     crate = "standalone_vcs_and_guest_cli_tests",
     source = "tests/standalone_vcs_and_guest_cli_tests.rs",
     named_deps = _deps_bash_python_patch_export_tests,
+    test_inputs = glob(["tests/standalone_vcs_and_guest_cli_tests/**/*.rs"]),
     companions = {"portia-exo-guest": ":portia-exo-guest_workspace"},
 )
 
@@ -343,5 +346,6 @@ cargo_target(
     crate = "workspace_observations",
     source = "tests/workspace_observations.rs",
     named_deps = _deps_bash_python_patch_export_tests,
+    test_inputs = glob(["tests/workspace_observations/**/*.rs"]),
     companions = {"portia-exo-guest": ":portia-exo-guest_workspace"},
 )

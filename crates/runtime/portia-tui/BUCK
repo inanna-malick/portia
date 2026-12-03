@@ -6,7 +6,6 @@ _package = cargo_package(
     directory = "crates/runtime/portia-tui",
     version = "0.1.0",
     sources = glob(["src/**/*.rs"]) + glob(["src/**/*.json", "src/**/*.py", "src/**/*.txt"]),
-    test_sources = glob(["tests/**/*.rs"]),
     example_sources = glob(["examples/**/*.rs"]),
 )
 
@@ -125,6 +124,7 @@ cargo_target(
     crate = "proptest_composer_and_ansi_sanitization",
     source = "tests/proptest_composer_and_ansi_sanitization.rs",
     named_deps = _deps_proptest_composer_and_ansi_sanitization,
+    test_inputs = glob(["tests/proptest_composer_and_ansi_sanitization/**/*.rs"]),
 )
 
 _deps_unit_tests = {

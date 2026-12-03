@@ -6,7 +6,6 @@ _package = cargo_package(
     directory = "crates/foundation/portia-core",
     version = "0.1.0",
     sources = glob(["src/**/*.rs"]) + glob(["src/**/*.json", "src/**/*.py", "src/**/*.txt"]),
-    test_sources = glob(["tests/**/*.rs"]),
     example_sources = glob(["examples/**/*.rs"]),
 )
 
@@ -98,6 +97,7 @@ cargo_target(
     crate = "proptest_coords_and_wire",
     source = "tests/proptest_coords_and_wire/main.rs",
     named_deps = _deps_doctests,
+    test_inputs = glob(["tests/proptest_coords_and_wire/**/*.rs"]),
     features = ["default", "proptest-support"],
 )
 
@@ -130,6 +130,7 @@ cargo_target(
     crate = "workspace_tier_dag_and_hygiene_suite",
     source = "tests/workspace_tier_dag_and_hygiene_suite.rs",
     named_deps = _deps_doctests,
+    test_inputs = glob(["tests/workspace_tier_dag_and_hygiene_suite/**/*.rs"]),
     features = ["default", "proptest-support"],
     runtime_deps = [
         "//crates/foundation/lark-bpe-proptest:hygiene_sources",

@@ -6,7 +6,6 @@ _package = cargo_package(
     directory = "crates/worlds/portia-exo-lab",
     version = "0.1.0",
     sources = glob(["src/**/*.rs"]) + glob(["src/**/*.json", "src/**/*.py", "src/**/*.txt"]),
-    test_sources = glob(["tests/**/*.rs"]),
     example_sources = glob(["examples/**/*.rs"]),
 )
 
@@ -159,6 +158,7 @@ cargo_target(
     crate = "docker_deepswe_non_nix_e2e",
     source = "tests/docker_deepswe_non_nix_e2e.rs",
     named_deps = _deps_docker_deepswe_non_nix_e2e,
+    test_inputs = glob(["tests/docker_deepswe_non_nix_e2e/**/*.rs"]),
     labels = ["portia_live_docker_probe"],
 )
 
@@ -169,6 +169,7 @@ cargo_target(
     crate = "flight_microscope_e2e",
     source = "tests/flight_microscope_e2e.rs",
     named_deps = _deps_docker_deepswe_non_nix_e2e,
+    test_inputs = glob(["tests/flight_microscope_e2e/**/*.rs"]),
 )
 
 cargo_target(
@@ -178,6 +179,7 @@ cargo_target(
     crate = "gym_manifest_and_verifier_suite",
     source = "tests/gym_manifest_and_verifier_suite.rs",
     named_deps = _deps_docker_deepswe_non_nix_e2e,
+    test_inputs = glob(["tests/gym_manifest_and_verifier_suite/**/*.rs"]),
 )
 
 cargo_target(
@@ -187,6 +189,7 @@ cargo_target(
     crate = "gym_partition_trace_and_bisect_proptest",
     source = "tests/gym_partition_trace_and_bisect_proptest.rs",
     named_deps = _deps_docker_deepswe_non_nix_e2e,
+    test_inputs = glob(["tests/gym_partition_trace_and_bisect_proptest/**/*.rs"]),
 )
 
 _deps_unit_tests = {

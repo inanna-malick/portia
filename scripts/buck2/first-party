@@ -3,6 +3,7 @@
 
 import argparse
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 import configparser
 from dataclasses import dataclass, replace
 from functools import cache
@@ -10,6 +11,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -17,6 +19,97 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 TRIPLE = "x86_64-unknown-linux-gnu"
 SQL_TIMING_TEST = "proptest_lark_binder_sqlite_seam"
+
+# Walk the compiler's token trees, including the arguments of unavailable
+# external macros such as proptest!. option_env! records evaluated path
+# expressions in dep-info without opening an inactive cfg branch's file.
+INCLUDE_PROBE = r"""
+#![recursion_limit = "8192"]
+macro_rules! rust_path { ($p:expr $(,)?) => { option_env!(concat!("PORTIA_RUST_INPUT:", $p)) }; }
+macro_rules! data_path { ($p:expr $(,)?) => { option_env!(concat!("PORTIA_DATA_INPUT:", $p)) }; }
+macro_rules! visit {
+    () => {};
+    (include ! $p:tt $($tail:tt)*) => { const _: Option<&str> = rust_path! $p; visit!{$($tail)*} };
+    (include_bytes ! $p:tt $($tail:tt)*) => { const _: Option<&str> = data_path! $p; visit!{$($tail)*} };
+    (include_str ! $p:tt $($tail:tt)*) => { const _: Option<&str> = data_path! $p; visit!{$($tail)*} };
+    (($($inner:tt)*) $($tail:tt)*) => { visit!{$($inner)*} visit!{$($tail)*} };
+    ([$($inner:tt)*] $($tail:tt)*) => { visit!{$($inner)*} visit!{$($tail)*} };
+    ({$($inner:tt)*} $($tail:tt)*) => { visit!{$($inner)*} visit!{$($tail)*} };
+    ($_:tt $($tail:tt)*) => { visit!{$($tail)*} };
+}
+"""
+
+
+def integration_inputs(unit, package, tools):
+    directory = Path(package["manifest_path"]).parent
+    root = directory / unit.source
+    if not re.search(r"\b(?:mod|include(?:_str|_bytes)?)\b", root.read_text()):
+        return ()
+
+    # Ask the pinned parser for Cargo's active module and include paths. This
+    # emits only Make dependencies to stdout. The extern crates have not been
+    # built during regeneration, so their names and macros cannot resolve.
+    command = [tools["rustc"], "--edition", unit.edition, "--test",
+               "--crate-name", unit.cargo_name.replace("-", "_"), "-Zno-analysis",
+               "--emit=dep-info=-", "--error-format=json"]
+    for feature in unit.features:
+        command.extend(["--cfg", "feature=" + json.dumps(feature)])
+    env = dict(os.environ, RUSTC_BOOTSTRAP="1", CARGO_MANIFEST_DIR=str(directory),
+               CARGO_PKG_NAME=unit.package, CARGO_CRATE_NAME=unit.cargo_name.replace("-", "_"),
+               CARGO_PKG_VERSION=package["version"], CARGO=tools["cargo"])
+    for part, value in zip(("MAJOR", "MINOR", "PATCH"), package["version"].split(".")):
+        env["CARGO_PKG_VERSION_" + part] = value
+    for binary, _ in unit.companions:
+        env["CARGO_BIN_EXE_" + binary] = binary
+    def module_files(source):
+        scan = subprocess.run([*command, source.name], cwd=source.parent, env=env, capture_output=True, text=True)
+        # A missing source, malformed module or failed include must still fail
+        # regeneration. Only name resolution depends on the omitted externs.
+        unresolved = {"E0405", "E0408", "E0422", "E0425", "E0432", "E0433"}
+        for line in scan.stderr.splitlines() if scan.returncode else ():
+            diagnostic = json.loads(line)
+            if diagnostic.get("level") != "error":
+                continue
+            code = (diagnostic.get("code") or {}).get("code")
+            if code in unresolved or diagnostic["message"].startswith((
+                "cannot find macro ", "cannot find attribute ", "cannot find derive macro ",
+                "aborting due to ",
+            )):
+                continue
+            raise ValueError(f"{source}: {diagnostic['message']}")
+        # With dep-info on stdout, rustc emits one empty Make rule per input.
+        files = {(source.parent / line[:-1].replace("\\ ", " ")).resolve() for line in scan.stdout.splitlines()
+                 if line.endswith(":") and not line.startswith("# env-dep:")}
+        if source not in files:
+            raise ValueError(f"rustc did not enumerate {source}: {scan.stderr[:500]}")
+        return files
+
+    files = module_files(root)
+    pending = [p for p in files if p.suffix == ".rs"]
+    seen = set()
+    while pending:
+        source = pending.pop()
+        if source in seen:
+            continue
+        seen.add(source)
+        contents = source.read_text()
+        if not re.search(r"\binclude(?:_str|_bytes)?\s*!", contents):
+            continue
+        probe = INCLUDE_PROBE + "\nvisit! {\n" + contents + "\n}\n"
+        result = subprocess.run([*command, "-"], cwd=source.parent, env=env, input=probe,
+                                capture_output=True, text=True, check=True)
+        for kind, name in re.findall(r"^# env-dep:PORTIA_(RUST|DATA)_INPUT:(.+)$", result.stdout, re.M):
+            path = (source.parent / name).resolve()
+            if not path.is_file():
+                continue
+            if kind == "RUST":
+                pending.append(path)
+                if path not in files and re.search(r"\bmod\s+", path.read_text()):
+                    children = module_files(path)
+                    pending.extend(p for p in children if p.suffix == ".rs")
+                    files.update(children)
+            files.add(path)
+    return tuple(sorted(str(p.relative_to(ROOT)) for p in files - {root}))
 
 
 def run_cargo(tools, *args, unit_graph=False, offline=False):
@@ -76,6 +169,7 @@ class Workspace:
         self.names = {}
         self.contexts = defaultdict(set)
         self.production_roots = set()
+        self.test_inputs = {}
         self.direct_versions = defaultdict(set)
         nodes = {n["id"]: n for n in metadata["resolve"]["nodes"]}
         for index in self.members:
@@ -256,7 +350,6 @@ class Workspace:
             f"    directory = {json.dumps(directory)},",
             f'    version = {json.dumps(info["version"])},',
             '    sources = glob(["src/**/*.rs"]) + glob(["src/**/*.json", "src/**/*.py", "src/**/*.txt"]),',
-            '    test_sources = glob(["tests/**/*.rs"]),',
             '    example_sources = glob(["examples/**/*.rs"]),',
             ")",
         ]
@@ -280,6 +373,25 @@ class Workspace:
                           f"    name = {json.dumps(name)},", f"    kind = {json.dumps(unit.kind)},",
                           f'    crate = {json.dumps(unit.cargo_name.replace("-", "_"))},',
                           f"    source = {json.dumps(unit.source)},", f"    named_deps = {dep_groups[deps]},"])
+            if unit.kind == "test":
+                # Cargo's tests/NAME/main.rs and NAME.rs with a NAME/ module
+                # directory own their subtrees. New modules there need no regeneration.
+                root = Path(unit.source)
+                owned = root.parent if root == Path("tests", unit.cargo_name, "main.rs") else root.with_suffix("")
+                pattern = json.dumps(owned.as_posix() + "/**/*.rs")
+                declaration = "    test_inputs = glob([" + pattern + "])"
+                extras = []
+                for path in map(Path, self.test_inputs[unit]):
+                    if not path.is_relative_to(directory):
+                        extras.append("//" + path.as_posix())
+                    elif not (path.suffix == ".rs" and path.is_relative_to(Path(directory) / owned)):
+                        extras.append(path.relative_to(directory).as_posix())
+                if extras:
+                    lines.append(declaration + " + [")
+                    lines.extend(f"        {json.dumps(path)}," for path in extras)
+                    lines.append("    ],")
+                else:
+                    lines.append(declaration + ",")
             if unit.features:
                 lines.append(f"    features = {json.dumps(unit.features)},")
             if unit.kind in {"bin", "bin_unit"} and unit.cargo_name != unit.cargo_name.replace("_", "-"):
@@ -328,6 +440,11 @@ def main():
     workspace.collect(run_cargo(tools, "test", "--workspace", unit_graph=True, offline=args.offline), "workspace")
     workspace.finalize_names()
     workspace.apply_test_profiles()
+    suites = [u for u in workspace.targets.values() if u.kind == "test"]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        def discover(unit):
+            return unit, integration_inputs(unit, workspace.by_name[unit.package], tools)
+        workspace.test_inputs = dict(pool.map(discover, suites))
     generated = {
         ROOT / workspace.directory(name) / "BUCK": workspace.render(name)
         for name in sorted(workspace.by_name)

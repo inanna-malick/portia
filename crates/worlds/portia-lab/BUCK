@@ -6,7 +6,6 @@ _package = cargo_package(
     directory = "crates/worlds/portia-lab",
     version = "0.1.0",
     sources = glob(["src/**/*.rs"]) + glob(["src/**/*.json", "src/**/*.py", "src/**/*.txt"]),
-    test_sources = glob(["tests/**/*.rs"]),
     example_sources = glob(["examples/**/*.rs"]),
 )
 
@@ -129,6 +128,7 @@ cargo_target(
     crate = "alternative_valid_agent_suite",
     source = "tests/alternative_valid_agent_suite.rs",
     named_deps = _deps_alternative_valid_agent_suite,
+    test_inputs = glob(["tests/alternative_valid_agent_suite/**/*.rs"]),
     labels = ["portia_has_ignored_cases"],
     companions = {"portia-lab": ":portia-lab-bin_workspace"},
 )
@@ -140,6 +140,7 @@ cargo_target(
     crate = "playtest_result_cursor",
     source = "tests/playtest_result_cursor.rs",
     named_deps = _deps_alternative_valid_agent_suite,
+    test_inputs = glob(["tests/playtest_result_cursor/**/*.rs"]),
     companions = {"portia-lab": ":portia-lab-bin_workspace"},
 )
 
@@ -209,6 +210,7 @@ cargo_target(
     crate = "scenario_bank_identity",
     source = "tests/scenario_bank_identity.rs",
     named_deps = _deps_alternative_valid_agent_suite,
+    test_inputs = glob(["tests/scenario_bank_identity/**/*.rs"]),
     companions = {"portia-lab": ":portia-lab-bin_workspace"},
 )
 

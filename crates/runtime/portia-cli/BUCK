@@ -6,7 +6,6 @@ _package = cargo_package(
     directory = "crates/runtime/portia-cli",
     version = "0.1.0",
     sources = glob(["src/**/*.rs"]) + glob(["src/**/*.json", "src/**/*.py", "src/**/*.txt"]),
-    test_sources = glob(["tests/**/*.rs"]),
     example_sources = glob(["examples/**/*.rs"]),
 )
 
@@ -118,6 +117,9 @@ cargo_target(
     crate = "dynamic_bank_mount",
     source = "tests/dynamic_bank_mount.rs",
     named_deps = _deps_dynamic_bank_mount,
+    test_inputs = glob(["tests/dynamic_bank_mount/**/*.rs"]) + [
+        "//crates/compiler/portia-arch/tests/support/recurrent_origin.rs",
+    ],
     features = ["default", "tui"],
     companions = {"portia-cli": ":portia-cli-bin_workspace"},
 )
@@ -139,6 +141,7 @@ cargo_target(
     crate = "fit_publication",
     source = "tests/fit_publication.rs",
     named_deps = _deps_dynamic_bank_mount,
+    test_inputs = glob(["tests/fit_publication/**/*.rs"]),
     features = ["default", "tui"],
     companions = {"portia-cli": ":portia-cli-bin_workspace"},
 )
@@ -150,6 +153,7 @@ cargo_target(
     crate = "grammar_release",
     source = "tests/grammar_release.rs",
     named_deps = _deps_dynamic_bank_mount,
+    test_inputs = glob(["tests/grammar_release/**/*.rs"]),
     features = ["default", "tui"],
     companions = {"portia-cli": ":portia-cli-bin_workspace"},
 )
@@ -161,6 +165,9 @@ cargo_target(
     crate = "live_postgres_driver_suite",
     source = "tests/live_postgres_driver_suite.rs",
     named_deps = _deps_dynamic_bank_mount,
+    test_inputs = glob(["tests/live_postgres_driver_suite/**/*.rs"]) + [
+        "tests/pg_support/mod.rs",
+    ],
     features = ["default", "tui"],
     companions = {"portia-cli": ":portia-cli-bin_workspace"},
 )
@@ -172,6 +179,9 @@ cargo_target(
     crate = "live_postgres_multi_db_suite",
     source = "tests/live_postgres_multi_db_suite.rs",
     named_deps = _deps_dynamic_bank_mount,
+    test_inputs = glob(["tests/live_postgres_multi_db_suite/**/*.rs"]) + [
+        "tests/pg_support/mod.rs",
+    ],
     features = ["default", "tui"],
     companions = {"portia-cli": ":portia-cli-bin_workspace"},
 )
@@ -183,6 +193,9 @@ cargo_target(
     crate = "macos_and_cwd_launch_suite",
     source = "tests/macos_and_cwd_launch_suite.rs",
     named_deps = _deps_dynamic_bank_mount,
+    test_inputs = glob(["tests/macos_and_cwd_launch_suite/**/*.rs"]) + [
+        "//crates/cartridges/portia-sql/tests/fixtures/sql_recipe_tokenizer.json",
+    ],
     features = ["default", "tui"],
     companions = {"portia-cli": ":portia-cli-bin_workspace"},
 )
@@ -194,6 +207,7 @@ cargo_target(
     crate = "portable_linux_package_suite",
     source = "tests/portable_linux_package_suite.rs",
     named_deps = _deps_dynamic_bank_mount,
+    test_inputs = glob(["tests/portable_linux_package_suite/**/*.rs"]),
     features = ["default", "tui"],
     companions = {"portia-cli": ":portia-cli-bin_workspace"},
 )
@@ -287,6 +301,11 @@ cargo_target(
     crate = "postthink_staged",
     source = "tests/postthink_staged.rs",
     named_deps = _deps_dynamic_bank_mount,
+    test_inputs = glob(["tests/postthink_staged/**/*.rs"]) + [
+        "tests/fit_fixtures/payload.rs",
+        "tests/fit_fixtures/precommitment.rs",
+        "tests/fit_fixtures/refit.rs",
+    ],
     features = ["default", "tui"],
     companions = {"portia-cli": ":portia-cli-bin_workspace"},
 )
@@ -298,6 +317,7 @@ cargo_target(
     crate = "relational_publication",
     source = "tests/relational_publication.rs",
     named_deps = _deps_dynamic_bank_mount,
+    test_inputs = glob(["tests/relational_publication/**/*.rs"]),
     features = ["default", "tui"],
     companions = {"portia-cli": ":portia-cli-bin_workspace"},
 )
@@ -309,6 +329,7 @@ cargo_target(
     crate = "rpc_breakpoint_and_cancel_suite",
     source = "tests/rpc_breakpoint_and_cancel_suite.rs",
     named_deps = _deps_dynamic_bank_mount,
+    test_inputs = glob(["tests/rpc_breakpoint_and_cancel_suite/**/*.rs"]),
     features = ["default", "tui"],
     companions = {"portia-cli": ":portia-cli-bin_workspace"},
 )
@@ -320,6 +341,7 @@ cargo_target(
     crate = "rpc_multi_session_suite",
     source = "tests/rpc_multi_session_suite.rs",
     named_deps = _deps_dynamic_bank_mount,
+    test_inputs = glob(["tests/rpc_multi_session_suite/**/*.rs"]),
     features = ["default", "tui"],
     companions = {"portia-cli": ":portia-cli-bin_workspace"},
 )
@@ -331,6 +353,10 @@ cargo_target(
     crate = "semantic_publication",
     source = "tests/semantic_publication.rs",
     named_deps = _deps_dynamic_bank_mount,
+    test_inputs = glob(["tests/semantic_publication/**/*.rs"]) + [
+        "tests/fit_fixtures/margin.rs",
+        "tests/fit_fixtures/mixed.rs",
+    ],
     features = ["default", "tui"],
     companions = {"portia-cli": ":portia-cli-bin_workspace"},
 )
@@ -342,6 +368,7 @@ cargo_target(
     crate = "session_unix_socket_cli_suite",
     source = "tests/session_unix_socket_cli_suite.rs",
     named_deps = _deps_dynamic_bank_mount,
+    test_inputs = glob(["tests/session_unix_socket_cli_suite/**/*.rs"]),
     features = ["default", "tui"],
     companions = {"portia-cli": ":portia-cli-bin_workspace"},
 )
@@ -353,6 +380,7 @@ cargo_target(
     crate = "transport_publication",
     source = "tests/transport_publication.rs",
     named_deps = _deps_dynamic_bank_mount,
+    test_inputs = glob(["tests/transport_publication/**/*.rs"]),
     features = ["default", "tui"],
     companions = {"portia-cli": ":portia-cli-bin_workspace"},
 )
@@ -404,6 +432,7 @@ cargo_target(
     crate = "workmanlike_real_sqlite_suite",
     source = "tests/workmanlike_real_sqlite_suite.rs",
     named_deps = _deps_dynamic_bank_mount,
+    test_inputs = glob(["tests/workmanlike_real_sqlite_suite/**/*.rs"]),
     features = ["default", "tui"],
     companions = {"portia-cli": ":portia-cli-bin_workspace"},
 )

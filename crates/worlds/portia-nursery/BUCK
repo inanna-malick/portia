@@ -6,7 +6,6 @@ _package = cargo_package(
     directory = "crates/worlds/portia-nursery",
     version = "0.1.0",
     sources = glob(["src/**/*.rs"]) + glob(["src/**/*.json", "src/**/*.py", "src/**/*.txt"]),
-    test_sources = glob(["tests/**/*.rs"]),
     example_sources = glob(["examples/**/*.rs"]),
 )
 
@@ -150,6 +149,7 @@ cargo_target(
     crate = "external_transfer_suite",
     source = "tests/external_transfer_suite.rs",
     named_deps = _deps_external_transfer_suite,
+    test_inputs = glob(["tests/external_transfer_suite/**/*.rs"]),
 )
 
 cargo_target(
@@ -159,6 +159,13 @@ cargo_target(
     crate = "procedural_sql_suite",
     source = "tests/procedural_sql_suite.rs",
     named_deps = _deps_external_transfer_suite,
+    test_inputs = glob(["tests/procedural_sql_suite/**/*.rs"]) + [
+        "tests/procedural_sql/calibration.rs",
+        "tests/procedural_sql/pacing.rs",
+        "tests/procedural_sql/portfolio.rs",
+        "tests/procedural_sql/room_lineages.rs",
+        "tests/procedural_sql/world_topology.rs",
+    ],
 )
 
 cargo_target(
@@ -168,6 +175,7 @@ cargo_target(
     crate = "subagent_channel_suite",
     source = "tests/subagent_channel_suite.rs",
     named_deps = _deps_external_transfer_suite,
+    test_inputs = glob(["tests/subagent_channel_suite/**/*.rs"]),
 )
 
 _deps_unit_tests = {
@@ -213,6 +221,7 @@ cargo_target(
     crate = "v2_pointer_dual_span_proptest",
     source = "tests/v2_pointer_dual_span_proptest.rs",
     named_deps = _deps_external_transfer_suite,
+    test_inputs = glob(["tests/v2_pointer_dual_span_proptest/**/*.rs"]),
 )
 
 cargo_target(
@@ -222,4 +231,7 @@ cargo_target(
     crate = "wsm_oracle_and_recipe_plumbing_suite",
     source = "tests/wsm_oracle_and_recipe_plumbing_suite.rs",
     named_deps = _deps_external_transfer_suite,
+    test_inputs = glob(["tests/wsm_oracle_and_recipe_plumbing_suite/**/*.rs"]) + [
+        "tests/wsm_oracle_and_recipe_plumbing/reduction_twins.rs",
+    ],
 )

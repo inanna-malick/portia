@@ -6,7 +6,6 @@ _package = cargo_package(
     directory = "crates/runtime/portia-rpc",
     version = "0.1.0",
     sources = glob(["src/**/*.rs"]) + glob(["src/**/*.json", "src/**/*.py", "src/**/*.txt"]),
-    test_sources = glob(["tests/**/*.rs"]),
     example_sources = glob(["examples/**/*.rs"]),
 )
 
@@ -95,6 +94,7 @@ cargo_target(
     crate = "proptest_rpc_stateful_coroutine_seam",
     source = "tests/proptest_rpc_stateful_coroutine_seam.rs",
     named_deps = _deps_proptest_rpc_stateful_coroutine_seam,
+    test_inputs = glob(["tests/proptest_rpc_stateful_coroutine_seam/**/*.rs"]),
 )
 
 cargo_target(
@@ -104,6 +104,7 @@ cargo_target(
     crate = "proptest_rpc_wire_and_socket_seam",
     source = "tests/proptest_rpc_wire_and_socket_seam.rs",
     named_deps = _deps_proptest_rpc_stateful_coroutine_seam,
+    test_inputs = glob(["tests/proptest_rpc_wire_and_socket_seam/**/*.rs"]),
 )
 
 _deps_unit_tests = {

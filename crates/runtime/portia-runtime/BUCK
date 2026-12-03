@@ -6,7 +6,6 @@ _package = cargo_package(
     directory = "crates/runtime/portia-runtime",
     version = "0.1.0",
     sources = glob(["src/**/*.rs"]) + glob(["src/**/*.json", "src/**/*.py", "src/**/*.txt"]),
-    test_sources = glob(["tests/**/*.rs"]),
     example_sources = glob(["examples/**/*.rs"]),
 )
 
@@ -100,6 +99,10 @@ cargo_target(
     crate = "episode_calibration_replay_tests",
     source = "tests/episode_calibration_replay_tests.rs",
     named_deps = _deps_episode_calibration_replay_tests,
+    test_inputs = glob(["tests/episode_calibration_replay_tests/**/*.rs"]) + [
+        "tests/common/mod.rs",
+        "tests/common/worker.rs",
+    ],
 )
 
 cargo_target(
@@ -109,6 +112,7 @@ cargo_target(
     crate = "live_python_inkling_worker_seam",
     source = "tests/live_python_inkling_worker_seam.rs",
     named_deps = _deps_episode_calibration_replay_tests,
+    test_inputs = glob(["tests/live_python_inkling_worker_seam/**/*.rs"]),
     labels = ["portia_live_docker_probe"],
 )
 
@@ -119,6 +123,10 @@ cargo_target(
     crate = "postthink_relay_and_calibration_tests",
     source = "tests/postthink_relay_and_calibration_tests.rs",
     named_deps = _deps_episode_calibration_replay_tests,
+    test_inputs = glob(["tests/postthink_relay_and_calibration_tests/**/*.rs"]) + [
+        "tests/common/mod.rs",
+        "tests/common/worker.rs",
+    ],
 )
 
 cargo_target(
@@ -128,6 +136,10 @@ cargo_target(
     crate = "proptest_exo_coalgebra_and_replay",
     source = "tests/proptest_exo_coalgebra_and_replay/main.rs",
     named_deps = _deps_episode_calibration_replay_tests,
+    test_inputs = glob(["tests/proptest_exo_coalgebra_and_replay/**/*.rs"]) + [
+        "tests/common/mod.rs",
+        "tests/common/worker.rs",
+    ],
 )
 
 cargo_target(
@@ -137,6 +149,10 @@ cargo_target(
     crate = "proptest_relay_wire_replay_seam",
     source = "tests/proptest_relay_wire_replay_seam.rs",
     named_deps = _deps_episode_calibration_replay_tests,
+    test_inputs = glob(["tests/proptest_relay_wire_replay_seam/**/*.rs"]) + [
+        "tests/common/mod.rs",
+        "tests/common/worker.rs",
+    ],
 )
 
 cargo_target(
@@ -146,6 +162,10 @@ cargo_target(
     crate = "protocol_and_lifecycle_tests",
     source = "tests/protocol_and_lifecycle_tests.rs",
     named_deps = _deps_episode_calibration_replay_tests,
+    test_inputs = glob(["tests/protocol_and_lifecycle_tests/**/*.rs"]) + [
+        "tests/common/mod.rs",
+        "tests/common/worker.rs",
+    ],
 )
 
 cargo_target(
@@ -155,6 +175,7 @@ cargo_target(
     crate = "rust_python_wire_roundtrip_proptest",
     source = "tests/rust_python_wire_roundtrip_proptest.rs",
     named_deps = _deps_episode_calibration_replay_tests,
+    test_inputs = glob(["tests/rust_python_wire_roundtrip_proptest/**/*.rs"]),
 )
 
 _deps_unit_tests = {
@@ -195,4 +216,5 @@ cargo_target(
     crate = "wsm_qwen_python_wire_seam",
     source = "tests/wsm_qwen_python_wire_seam.rs",
     named_deps = _deps_episode_calibration_replay_tests,
+    test_inputs = glob(["tests/wsm_qwen_python_wire_seam/**/*.rs"]),
 )

@@ -6,7 +6,6 @@ _package = cargo_package(
     directory = "crates/compiler/portia-compiler-inkling",
     version = "0.1.0",
     sources = glob(["src/**/*.rs"]) + glob(["src/**/*.json", "src/**/*.py", "src/**/*.txt"]),
-    test_sources = glob(["tests/**/*.rs"]),
     example_sources = glob(["examples/**/*.rs"]),
 )
 
@@ -119,6 +118,7 @@ cargo_target(
     crate = "inkling_compiler_suite",
     source = "tests/inkling_compiler_suite.rs",
     named_deps = _deps_inkling_compiler_suite,
+    test_inputs = glob(["tests/inkling_compiler_suite/**/*.rs"]),
 )
 
 _deps_unit_tests = {

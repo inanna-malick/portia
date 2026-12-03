@@ -6,7 +6,6 @@ _package = cargo_package(
     directory = "crates/foundation/safetensors-surgeon",
     version = "0.1.0",
     sources = glob(["src/**/*.rs"]) + glob(["src/**/*.json", "src/**/*.py", "src/**/*.txt"]),
-    test_sources = glob(["tests/**/*.rs"]),
     example_sources = glob(["examples/**/*.rs"]),
 )
 
@@ -50,6 +49,7 @@ cargo_target(
     crate = "checkpoints",
     source = "tests/checkpoints.rs",
     named_deps = _deps_checkpoints,
+    test_inputs = glob(["tests/checkpoints/**/*.rs"]),
 )
 
 cargo_target(
@@ -68,6 +68,7 @@ cargo_target(
     crate = "hf_qwen35",
     source = "tests/hf_qwen35.rs",
     named_deps = _deps_checkpoints,
+    test_inputs = glob(["tests/hf_qwen35/**/*.rs"]),
 )
 
 cargo_target(
@@ -77,6 +78,7 @@ cargo_target(
     crate = "hybrid",
     source = "tests/hybrid.rs",
     named_deps = _deps_checkpoints,
+    test_inputs = glob(["tests/hybrid/**/*.rs"]),
 )
 
 cargo_target(
@@ -86,6 +88,7 @@ cargo_target(
     crate = "inkling",
     source = "tests/inkling.rs",
     named_deps = _deps_checkpoints,
+    test_inputs = glob(["tests/inkling/**/*.rs"]),
 )
 
 cargo_target(
@@ -95,6 +98,7 @@ cargo_target(
     crate = "memory",
     source = "tests/memory.rs",
     named_deps = _deps_checkpoints,
+    test_inputs = glob(["tests/memory/**/*.rs"]),
 )
 
 cargo_target(
@@ -104,6 +108,7 @@ cargo_target(
     crate = "operations",
     source = "tests/operations.rs",
     named_deps = _deps_checkpoints,
+    test_inputs = glob(["tests/operations/**/*.rs"]),
 )
 
 _deps_unit_tests = {
