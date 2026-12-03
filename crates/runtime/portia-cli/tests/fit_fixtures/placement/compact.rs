@@ -269,6 +269,79 @@ fn thin_native_cursors(h: &mut PhysicalFitHistories, keep: &mut BTreeSet<usize>)
     Ok(())
 }
 
+/// Exact placed receivers and the real predecessor/control roles inherited
+/// by these clipboard and thinking obligations. This is intentionally a
+/// test fixture inventory, not a generalized selection strategy.
+const MEASURED: &[&str] = &[
+    "rule_evidence_reader",
+    "shared_orient_router/R8a_write_target_row/turn_0",
+    "shared_orient_router/R8a_write_target_row/turn_1",
+    "sql_obligation_memory/fk_restrict_read",
+    "sql_obligation_memory/read_only_read",
+    "thinking_exit/emit_think_close/turn_0",
+    "thinking_exit/emit_think_close/turn_1",
+    "thinking_exit/recognize_completed_thought",
+    "thinking_exit/release_runaway_thought",
+];
+const CLIPBOARD_CONTROL: &[&str] = &[
+    "sql_obligation_memory/fk_restrict_discharge",
+    "sql_obligation_memory/fk_restrict_latch",
+    "sql_obligation_memory/read_only_discharge",
+    "sql_obligation_memory/read_only_latch",
+    "sql_obligation_memory/task_boundary_discharge",
+];
+
+fn scoped_to_fixture(name: &str) -> bool {
+    let Some((_, suffix)) = name.split_once('/') else {
+        return false;
+    };
+    MEASURED.contains(&suffix) || CLIPBOARD_CONTROL.contains(&suffix)
+}
+
+fn limit_to_placement(fit: &mut FitEvidence, document: &mut Value) -> Result<()> {
+    for duty in MEASURED.iter().chain(CLIPBOARD_CONTROL) {
+        let registered =
+            |name: &String| name.split_once('/').is_some_and(|(_, tail)| tail == *duty);
+        ensure!(
+            fit.stages.keys().any(registered) && fit.physical_histories.rows.keys().any(registered),
+            "compact fixture source lost an enrolled placement/control role: {duty}"
+        );
+    }
+    ensure!(
+        fit.physical_histories.semantic_twins.len() == 2,
+        "fixture expected two real clipboard control families"
+    );
+    ensure!(
+        fit.physical_histories.payload_readouts.is_empty()
+            && fit.physical_histories.payload_forks.is_empty()
+            && fit.physical_histories.relational.is_empty()
+            && fit.physical_histories.receiver_rows.is_empty()
+            && fit.phase_carriers.is_empty()
+            && fit.receiver_rails.is_empty()
+            && fit.paired_midpoints.is_empty(),
+        "placement-only projection cannot silently discard additional measured producers"
+    );
+    // Keep the raw row matrices, operational receipts, and complete semantic
+    // controls. Only remove unrelated stage supervision and its corresponding
+    // explicitly registered SQL obligations from this new fixture source.
+    fit.stages.retain(|name, _| scoped_to_fixture(name));
+    fit.physical_histories
+        .rows
+        .retain(|name, _| scoped_to_fixture(name));
+    fit.physical_histories
+        .native_cursors
+        .retain(|name, _| scoped_to_fixture(name));
+    let obligations = document["obligations"]
+        .as_array_mut()
+        .context("missing SQL obligations")?;
+    obligations.retain(|ob| ob["obligation_id"].as_str() == Some("R8a_write_target_row"));
+    ensure!(
+        obligations.len() == 1,
+        "fixture must retain the signed Write actuator obligation"
+    );
+    Ok(())
+}
+
 /// Work on a freshly acquired fixture only. The sibling destination preserves
 /// the recorded tokenizer and operand paths and cannot overwrite the source.
 pub(super) fn project(source: &Path, output: &Path, checkpoint: &Path) -> Result<Projection> {
@@ -311,6 +384,7 @@ pub(super) fn project(source: &Path, output: &Path, checkpoint: &Path) -> Result
         matrices.get("deflation_history_sha256") == original_deflation.as_ref(),
         "source deflation history differs from its captured seal"
     );
+    limit_to_placement(&mut fit, &mut document)?;
     let source_tapes = fit.physical_histories.tapes.len();
     let mut keep = fixed_tapes(&fit);
     let mut anchors: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();

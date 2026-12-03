@@ -1,11 +1,11 @@
-"""Deterministically transport a previously measured placement input, not a fit result.
+"""Transport the genuine, authenticated stock input for six-layer placement.
 
-The normal Rust SQL adapter verifies the extracted capture against a fresh
-checkpoint, its effective tokenizer, the activation sidecar and the semantic
-history/operand binding. The archive never rewrites those inputs.
+The Rust SQL adapter verifies the source and the reconstructed stock checkpoint
+as usual. The archive contains no fits, acquired probes, or placement results.
 """
 
 import argparse
+from hashlib import sha256
 import json
 import re
 from pathlib import Path
@@ -14,6 +14,16 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 CAPTURE = "capture.json"
 LEXICON = "placement-source-lexicon.json"
+CHECKPOINT = Path("models--Qwen--Qwen3.5-0.8B/snapshots/tiny-stage-fixture")
+CHECKPOINT_FILES = (
+    "chat_template.jinja",
+    "config.json",
+    "generation_config.json",
+    "model.safetensors",
+    "stage_fixture.json",
+    "tokenizer_config.json",
+)
+CHECKPOINT_TOKENIZER_DIGEST = "checkpoint/tokenizer.sha256"
 
 
 def members(capture):
@@ -32,27 +42,52 @@ def members(capture):
     return ordered
 
 
-def pack(capture, archive):
+def checkpoint_tokenizer(effective):
+    # The checkpoint writer persists this same tokenizer with two-space JSON
+    # formatting. Verify exact bytes at pack time and the full digest on load.
+    return json.dumps(json.loads(effective), ensure_ascii=False, indent=2).encode()
+
+
+def write_member(archive, name, data):
+    entry = ZipInfo(name, (1980, 1, 1, 0, 0, 0))
+    entry.create_system = 3
+    entry.external_attr = 0o100644 << 16
+    archive.writestr(entry, data, ZIP_DEFLATED, compresslevel=9)
+
+
+def pack(capture, archive, checkpoint):
     body = capture.read_bytes()
     parts = members(body)
+    expected = (checkpoint / "tokenizer.json").read_bytes()
+    if checkpoint_tokenizer(capture.with_name(parts[2]).read_bytes()) != expected:
+        raise ValueError("serialized effective tokenizer did not reproduce the exact checkpoint bytes")
     with ZipFile(archive, "w") as out:
         for part in parts:
             data = body if part == CAPTURE else capture.with_name(part).read_bytes()
-            entry = ZipInfo(part, (1980, 1, 1, 0, 0, 0))
-            entry.create_system = 3
-            entry.external_attr = 0o100644 << 16
-            out.writestr(entry, data, ZIP_DEFLATED, compresslevel=9)
+            write_member(out, part, data)
+        for name in CHECKPOINT_FILES:
+            write_member(out, f"checkpoint/{name}", (checkpoint / name).read_bytes())
+        write_member(out, CHECKPOINT_TOKENIZER_DIGEST, sha256(expected).hexdigest().encode())
 
 
 def unpack(archive, target):
     with ZipFile(archive) as source:
         body = source.read(CAPTURE)
         parts = members(body)
-        if len(parts) != len(source.namelist()) or set(parts) != set(source.namelist()):
+        exact_members = (*parts, *[f"checkpoint/{name}" for name in CHECKPOINT_FILES], CHECKPOINT_TOKENIZER_DIGEST)
+        if len(exact_members) != len(source.namelist()) or set(exact_members) != set(source.namelist()):
             raise ValueError("archive does not contain precisely its declared source files")
+        tokenizer = checkpoint_tokenizer(source.read(parts[2]))
+        if sha256(tokenizer).hexdigest().encode() != source.read(CHECKPOINT_TOKENIZER_DIGEST):
+            raise ValueError("reconstructed checkpoint tokenizer digest differs")
         for part in parts:
             data = body if part == CAPTURE else source.read(part)
             (target / part).write_bytes(data)
+        checkpoint = target / CHECKPOINT
+        checkpoint.mkdir(parents=True, exist_ok=True)
+        for name in CHECKPOINT_FILES:
+            (checkpoint / name).write_bytes(source.read(f"checkpoint/{name}"))
+        (checkpoint / "tokenizer.json").write_bytes(tokenizer)
 
 
 def main():
@@ -60,9 +95,12 @@ def main():
     parser.add_argument("operation", choices=("pack", "unpack"))
     parser.add_argument("source", type=Path)
     parser.add_argument("target", type=Path)
+    parser.add_argument("--checkpoint", type=Path)
     args = parser.parse_args()
     if args.operation == "pack":
-        pack(args.source, args.target)
+        if args.checkpoint is None:
+            parser.error("pack requires --checkpoint")
+        pack(args.source, args.target, args.checkpoint)
     else:
         unpack(args.source, args.target)
 

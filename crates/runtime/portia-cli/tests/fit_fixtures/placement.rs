@@ -170,13 +170,24 @@ fn clipboard_worlds(
 #[path = "placement/compact.rs"]
 mod compact;
 
-fn source_bundle(repo: &Path, operation: &str, source: &Path, target: &Path) -> Result<()> {
+const CHECKPOINT_PATH: &str = "models--Qwen--Qwen3.5-0.8B/snapshots/tiny-stage-fixture";
+
+fn source_bundle(
+    repo: &Path,
+    operation: &str,
+    source: &Path,
+    target: &Path,
+    checkpoint: Option<&Path>,
+) -> Result<()> {
     let python = std::env::var_os("PORTIA_PYTHON").unwrap_or_else(|| "python3".into());
     let mut tool = Command::new(python);
     tool.arg(repo.join("crates/runtime/portia-cli/tests/fit_fixtures/placement/bundle.py"))
         .arg(operation)
         .arg(source)
         .arg(target);
+    if let Some(checkpoint) = checkpoint {
+        tool.arg("--checkpoint").arg(checkpoint);
+    }
     command(tool)?;
     Ok(())
 }
@@ -186,7 +197,7 @@ fn make_checkpoint(
     root: &Path,
     lexicon: &Path,
 ) -> Result<PathBuf> {
-    let checkpoint = root.join("models--Qwen--Qwen3.5-0.8B/snapshots/tiny-stage-fixture");
+    let checkpoint = root.join(CHECKPOINT_PATH);
     timed("create six-layer checkpoint", || {
         fixture
             .request(json!({"op":"write-checkpoint", "checkpoint":checkpoint, "lexicon":lexicon}))
@@ -243,7 +254,7 @@ fn regenerate_six_layer_placement_source() -> Result<()> {
         "[six-layer-placement] projected {} of {} authenticated tapes",
         projection.projected_tapes, projection.source_tapes
     );
-    source_bundle(&repo, "pack", &projected, &asset)?;
+    source_bundle(&repo, "pack", &projected, &asset, Some(&checkpoint))?;
     Ok(())
 }
 
@@ -260,14 +271,14 @@ fn six_layer_post_capture_places_retained_stages() -> Result<()> {
     let scripts = repo.join("scripts");
     let test_start = Instant::now();
     let mut fixture = PlacementFixtureSession::start(stage_fixture(&scripts, cli))?;
-    // This asset only replaces stock reference acquisition. Capture binding is
-    // checked against a freshly built checkpoint; both fits and reloads run live.
+    // The archive contains only stock acquisition inputs. Both fits and
+    // reloads run live against the independently authenticated checkpoint.
     let asset = repo.join("crates/runtime/portia-cli/tests/fit_fixtures/placement/source.zip");
-    timed("unpack captured stock RO/FK/Thinking histories", || {
-        source_bundle(&repo, "unpack", &asset, root)
-    })?;
-    let lexicon = root.join("placement-source-lexicon.json");
-    let checkpoint = make_checkpoint(&mut fixture, root, &lexicon)?;
+    timed(
+        "unpack stock checkpoint and signed RO/FK/Thinking histories",
+        || source_bundle(&repo, "unpack", &asset, root, None),
+    )?;
+    let checkpoint = root.join(CHECKPOINT_PATH);
     let vocab = json_file(&checkpoint.join("stage_fixture.json"))?["token_ids"].clone();
     let capture = root.join("capture.json");
     let mode = CompilationMode::WindTunnelRapid;
