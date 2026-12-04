@@ -10,7 +10,7 @@ use portia_compiler::lowering::online::observations::{self, ImportedObservations
 use anyhow::{ensure, Context, Result};
 use portia_compiler::cartridge_compile::{
     category_v2::{bind_sql_stage_calibration, bind_stage_calibration},
-    gpu_fit::{publish_fit, realize_fitted_coefficients, write_json, FitSelection, FittedCandidate, PreparedFit},
+    gpu_fit::{publish_fit_for_outputs, realize_fitted_coefficients, write_json, FitSelection, FittedCandidate, PreparedFit},
 };
 use portia_compiler::ir::CaptureStageSpec;
 use portia_compiler::lowering::{
@@ -460,7 +460,7 @@ pub(super) fn run(
     let sources = if let Some(file) = &args.stage_archive {
         capture.verify_source(input)?;
         match StageEvidenceArchive::open_for_refit(file, &substrate, input, mode, &selection,
-            args.fit_knobs.as_ref().map(|_| &args.resolved_knobs))? {
+            args.fit_knobs.as_ref().map(|_| &args.resolved_knobs), args.scorecard_out_json.as_deref())? {
             StageRefitEvidence::Frozen(frozen) => {
                 return reproduce(input, mode, &work, capture, args, out, layout,
                     &file.canonicalize()?, *frozen);
@@ -512,19 +512,20 @@ pub(super) fn run(
     worker.finish()?;
     capture.verify_source(input)?;
     let native = super::realize_native(input, capture, &prepared, Some(&installed))?;
-    let manifest = publish_fit(
+    let groups = super::super::scorecard::groups(args, &prepared)?;
+    let (manifest, metrics) = publish_fit_for_outputs(
         args.bind_origin(prepared)?,
         files(&numerical),
         Some(&installed),
         native.as_ref(),
         Some(&report),
-        out,
+        out, args.scorecard_out_json.as_deref(),
     )?;
     let placement = layout.placement_profile.as_ref();
     let final_fit = placement.and_then(|_| manifest.compilation.as_ref()?.numerical.as_ref());
     archive.write_detached(&work, &work.join("stage-evidence"), run.stages, run.substrate, input,
         mode, &args.resolved_knobs, placement.filter(|_| acquired), final_fit)?;
-    args.report(&manifest)
+    args.report(&manifest, groups, metrics)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -616,6 +617,7 @@ fn reproduce(
     };
     capture.verify_source(input)?;
     let native = super::realize_native(input, capture, &prepared, Some(installed))?;
-    let manifest = publish_fit(args.bind_origin(prepared)?, files(&numerical), Some(installed), native.as_ref(), None, out)?;
-    args.report(&manifest)
+    let groups = super::super::scorecard::groups(args, &prepared)?;
+    let (manifest, metrics) = publish_fit_for_outputs(args.bind_origin(prepared)?, files(&numerical), Some(installed), native.as_ref(), None, out, args.scorecard_out_json.as_deref())?;
+    args.report(&manifest, groups, metrics)
 }

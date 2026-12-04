@@ -11,7 +11,7 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
-fn destination(path: &Path) -> Result<PathBuf> {
+pub(super) fn destination(path: &Path) -> Result<PathBuf> {
     let name = path.file_name().context("missing publication filename")?;
     let dir = path
         .parent()

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-`scripts/portia_remote_luna_eval.py` — Ergonomic 1-Command Multi-Scale (`0.8B / 2B / 4B`)
+`scripts/wsm_cavalry/remote_luna_eval.py` — Ergonomic 1-Command Multi-Scale (`0.8B / 2B / 4B`)
 Remote-GPU `ScenarioBranchTree` Runner with Local Authenticated `codex` Loopback Bridge.
 
 Why this exists:
@@ -12,7 +12,7 @@ Why this exists:
     `unbroken` KV continuity!).
 
 Usage:
-  python3 scripts/portia_remote_luna_eval.py \\
+  python3 scripts/wsm_cavalry/remote_luna_eval.py \\
     --ssh "-i ~/.ssh/id_ed25519 -p 22107 root@194.68.245.6" \\
     --remote-out-dir /workspace/results/round5a \\
     --local-out-dir scratch/autoresearch/round5a \\
@@ -347,12 +347,12 @@ def main() -> None:
     print(f"[luna-bridge] Synced all evaluation receipts & X-ray .pngs -> {local_root}", flush=True)
 
     # Fail-fast index of all completed scales into `<local_out_dir>/frontier.sqlite` (zero silent swallows):
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from mech_interp.frontier_db import index_eval_report_into_db
 
     db_out = Path(args.frontier_db) if args.frontier_db else (local_root / "frontier.sqlite")
     round_name = args.round_tag or (local_root.parent.name if local_root.name == "eval" else local_root.name)
-    repo_root = Path(__file__).resolve().parents[1]
+    repo_root = Path(__file__).resolve().parents[2]
     local_bank = (
         (local_root / fresh_bank_basename)
         if fresh_bank_basename is not None

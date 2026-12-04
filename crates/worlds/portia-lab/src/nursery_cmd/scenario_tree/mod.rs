@@ -46,6 +46,7 @@ pub use self::playtest::{
     PlaytestInitConfig, PlaytestPayload,
 };
 pub use self::scheduler::run_procedural_nursery_tree_sweep;
+pub(crate) use self::scheduler::run_procedural_nursery_tree_sweep_with_trace_preflight;
 
 use crate::nursery_cmd::NurseryActFilter;
 use crate::synth_user::OpenAiCoronerDiagnosis;
@@ -111,6 +112,7 @@ pub struct ProceduralTreeRunConfig {
     pub branch_factor: usize,
     pub max_depth: usize,
     pub beam_width: Option<usize>,
+    pub canary_gate_mode: super::canary_gate::CanaryGateMode,
     pub max_total_nodes: usize,
     pub max_turns: usize,
     pub decode_preset: NurseryDecodePreset,
@@ -168,6 +170,7 @@ impl Default for ProceduralTreeRunConfig {
             branch_factor: 3,
             max_depth: DEFAULT_NURSERY_TREE_DEPTH,
             beam_width: None,
+            canary_gate_mode: Default::default(),
             max_total_nodes: 750,
             max_turns: DEFAULT_NURSERY_NODE_MAX_TURNS,
             decode_preset: NurseryDecodePreset::default(),
@@ -280,8 +283,7 @@ pub struct BucketStats {
 impl BucketStats {
     fn record_receipt(&mut self, rec: &ScenarioNodeReceipt, happy: bool) {
         self.record_verdict_with_colleague(&rec.verdict, happy, rec.lineage);
-        let forced = rec.turns.iter().filter(|turn| turn.thinking_budget_forced).count()
-            + usize::from(rec.unfinished_thinking_budget_forced);
+        let forced = super::canary_gate::thinking_budget_forced_turns(rec);
         if forced > 0 {
             *self.thinking_budget_forced_turns_by_verdict.entry(rec.verdict.tier_slug().into()).or_default() += forced;
         }
@@ -563,6 +565,8 @@ pub struct SourceTreeShape {
 pub struct ProceduralTreeSweepReport<N = ScenarioNodeReceipt, F = ForensicFailurePacket> {
     #[serde(default)]
     pub schema_version: ReportSchemaVersion,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canary_gate: Option<super::canary_gate::CanaryGateReceipt>,
     /// Archived reports were evaluated on SQLite.
     #[serde(default)]
     pub dialect: NurseryDialect,

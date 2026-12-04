@@ -634,3 +634,10 @@ pub struct PreparedFit {
     pub(super) wire_stage_keys: Vec<String>,
     pub capture: crate::cartridge_compile::TensorPipeCaptureResponse,
 }
+
+impl PreparedFit {
+    /// Logical receipt key for each allocated wire in allocation order.
+    pub fn wire_stage_keys(&self) -> &[String] {
+        &self.wire_stage_keys
+    }
+}

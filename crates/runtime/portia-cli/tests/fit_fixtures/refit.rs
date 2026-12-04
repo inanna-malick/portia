@@ -250,7 +250,10 @@ fn eight_relocated_refits_reuse_physical_observations_and_keep_sparse_stage_ordi
         } else {
             cmd.env("PORTIA_TEST_WORKER_THREADS", "2");
         }
-        command(cmd)?;
+        let scorecard = scorecard_compile(cmd, &output)?;
+        ensure!(scorecard["omitted_groups"] == 2 && scorecard["fitted_groups"] == 2);
+        ensure!(scorecard["stages"].as_object().context("stages")?.values().any(|row|
+            row["numerical_measurements"].as_object().is_some_and(|metrics| !metrics.is_empty())));
         let published = json_file(&output)?;
         ensure!(
             published["compilation"].get("rapid_selection").is_none(),

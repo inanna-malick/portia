@@ -513,6 +513,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
         NurseryCommandMode::EvalSweep {
             dialect,
             record_calibration_rollout,
+            canary_gate_mode,
             save_subagent_twin_json,
             surface, save_surface_twin_json,
             difficulty_tiers,
@@ -614,9 +615,11 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
 
             if (load_bank_json.is_none() && surface.is_some()) || save_bank_json.is_some() {
                 let source = active_eval_bank.take().context("missing evaluation bank for requested surface")?;
+                // A canary sweep authors live prose only when the scheduler releases its rooms.
+                let bank_rewriter = rewriter.as_ref().filter(|_| matches!(canary_gate_mode, crate::nursery_cmd::CanaryGateMode::Disabled));
                 active_eval_bank = Some(prepare_eval_arms(source, surface, save_bank_json.as_deref().map(|path| (path, dialect)),
                     save_subagent_twin_json.as_deref(), save_surface_twin_json.as_deref(),
-                    rewriter.as_ref(), luna_concurrency)?);
+                    bank_rewriter, luna_concurrency)?);
             }
 
             if let Some(ref bank) = active_eval_bank {
@@ -630,6 +633,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
             let build_sql_tree_cfg = || ProceduralTreeRunConfig {
                 dialect,
                 record_calibration_rollout,
+                canary_gate_mode,
                 difficulty_tiers: difficulty_tiers.clone(),
                 model: model.clone(),
                 cartridge: cartridge.clone(),
@@ -667,7 +671,44 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
             };
 
             let run_sql = || -> Result<crate::nursery_cmd::ProceduralTreeSweepReport> {
-                let mut rep = run_procedural_nursery_tree_sweep(&build_sql_tree_cfg())?;
+                use crate::nursery_cmd::canary_gate::CanaryGateMode;
+                use crate::nursery_cmd::scenario_tree::run_procedural_nursery_tree_sweep_with_trace_preflight;
+                use crate::worker_pool::worker_slot_trace_jsonl;
+                use super::nursery_mode::check_canary_artifact_paths;
+
+                let config = build_sql_tree_cfg();
+                let mut rep = if canary_gate_mode == CanaryGateMode::Disabled
+                    || launch_options.trace_jsonl.is_none()
+                {
+                    run_procedural_nursery_tree_sweep(&config)?
+                } else {
+                    run_procedural_nursery_tree_sweep_with_trace_preflight(
+                        &config,
+                        |jobs, cartridge_path| {
+                            let traces: Vec<_> = (0..jobs)
+                                .filter_map(|slot| {
+                                    worker_slot_trace_jsonl(launch_options.trace_jsonl.as_deref(), slot, jobs)
+                                })
+                                .collect();
+                            let mut outputs = vec![
+                                ("--out-json", out_json.as_deref()),
+                                ("--out-md", out_md.as_deref()),
+                                ("--failures-jsonl", failures_jsonl.as_deref()),
+                                ("--spec-defects-jsonl", spec_defects_jsonl.as_deref()),
+                                ("--progress-file", progress_file.as_deref()),
+                            ];
+                            outputs.extend(traces.iter().map(|trace| ("--trace-jsonl", Some(trace.as_path()))));
+                            check_canary_artifact_paths(
+                                &outputs,
+                                &[
+                                    ("--load-bank-json", load_bank_json.as_deref()),
+                                    ("--canary-bank-json", canary_bank_json.as_deref()),
+                                    ("--cartridge", cartridge_path),
+                                ],
+                            )
+                        },
+                    )?
+                };
                 rep.source_bank_sha256 = source_bank_sha256.clone();
                 if let Some(path) = &spec_defects_jsonl { rep.write_spec_defects_jsonl(path)?; }
                 if let Some(ref md_path) = out_md {
@@ -679,8 +720,14 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                 Ok(rep)
             };
 
+            let mut canary_gate = None;
             let json_txt = match app_filter {
-                NurseryAppFilter::Sql => run_sql()?.to_json_pretty()?,
+                NurseryAppFilter::Sql => {
+                    let report = run_sql()?;
+                    let json = report.to_json_pretty()?;
+                    canary_gate = report.canary_gate;
+                    json
+                }
                 NurseryAppFilter::RustAstHylo => {
                     let rust_cfg = RustAstSweepRunConfig {
                         episodes,
@@ -739,6 +786,14 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                 std::fs::write(path, &json_txt)?;
             }
             println!("{json_txt}");
+            if let Some(gate) = canary_gate.filter(|gate| !gate.passed) {
+                bail!(
+                    "canary gate failed: {}/{} rooms passed, {} forced thinking closes",
+                    gate.passed_rooms,
+                    gate.scored_rooms,
+                    gate.forced_close_turns,
+                );
+            }
             progress_file
         }
     };

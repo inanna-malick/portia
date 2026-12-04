@@ -174,9 +174,16 @@ impl PreparedFit {
             ensure!(!target.starts_with(preview.canonicalize()?), "output overwrites the physical phase preview");
             protected.push(self.source_directory.join(&carrier.measurement.rail.capture_file));
         }
+        use std::os::unix::fs::MetadataExt;
+        let destination_inode = target.metadata().ok().map(|m| (m.dev(), m.ino()));
         for path in protected {
+            let source = path.canonicalize()?;
+            let same_inode = if let Some(inode) = destination_inode {
+                let m = source.metadata()?;
+                inode == (m.dev(), m.ino())
+            } else { false };
             ensure!(
-                target != path.canonicalize()?,
+                target != source && !same_inode,
                 "output overwrites measured input {}",
                 path.display()
             );
@@ -188,6 +195,7 @@ impl PreparedFit {
 /// Constructed together once all three input digests have been verified.
 struct VerifiedNumericalFit {
     receipt: NumericalFitTransaction,
+    measurements: FitMeasurements,
     request: PathBuf,
     response: PathBuf,
     coefficients: PathBuf,
@@ -480,6 +488,7 @@ pub fn realize_fitted_coefficients(
         interference,
         numerical: Some(VerifiedNumericalFit {
             receipt: numerical,
+            measurements: response.measurements,
             request: request_file.to_owned(),
             response: response_file.to_owned(),
             coefficients: coeff_path,
@@ -519,10 +528,55 @@ pub(in crate::cartridge_compile) fn join_observations(native:Option<crate::wire:
 }
 
 pub fn publish_fit(prepared:PreparedFit, files:Option<(&Path,&Path)>, installed:Option<&Path>, native:Option<&crate::cartridge_compile::category_v2::NativeRealization>, staged:Option<&crate::lowering::StageInterferenceReport>, output:&Path)->Result<WireCartridgeManifestJson>{
+    Ok(publish_fit_for_outputs(prepared, files, installed, native, staged, output, None)?.0)
+}
+
+pub type FitMeasurements = BTreeMap<String, BTreeMap<String, f64>>;
+
+/// Validate both publication destinations against the verified numerical transaction before publishing.
+pub fn publish_fit_for_outputs(
+    prepared: PreparedFit, files: Option<(&Path, &Path)>, installed: Option<&Path>,
+    native: Option<&crate::cartridge_compile::category_v2::NativeRealization>,
+    staged: Option<&crate::lowering::StageInterferenceReport>, output: &Path, scorecard: Option<&Path>,
+) -> Result<(WireCartridgeManifestJson, FitMeasurements)> {
     ensure!(!prepared.partial,"cannot publish a partial executable");
-    let FittedCandidate{mut manifest, measurements,numerical,interference,..}=realize_fitted_coefficients(&prepared,files,installed,native)?;
+    let FittedCandidate{mut manifest, measurements,mut numerical,interference,..}=realize_fitted_coefficients(&prepared,files,installed,native)?;
     let inputs = numerical.as_ref().map(VerifiedNumericalFit::inputs);
-    prepared.check_output(output, installed, inputs.as_ref().map_or(&[], |paths| paths.as_slice()))?;
+    for destination in std::iter::once(output).chain(scorecard) {
+        prepared.check_output(destination, installed, inputs.as_ref().map_or(&[], |paths| paths.as_slice()))?;
+    }
+    if let Some(card) = scorecard {
+        // Native controls and copied rail captures can be published next to the manifest.
+        // Include fresh paths as well as existing files before any member is written.
+        let reject_collision = |other: &Path| -> Result<()> {
+            let card_path = native::destination(card)?;
+            let other_path = native::destination(other)?;
+            ensure!(card_path != other_path, "scorecard destination collides with {}", other.display());
+            if card.try_exists()? && other.try_exists()? {
+                use std::os::unix::fs::MetadataExt;
+                let a = card.metadata()?;
+                let b = other.metadata()?;
+                ensure!((a.dev(), a.ino()) != (b.dev(), b.ino()), "scorecard destination aliases {}", other.display());
+            }
+            Ok(())
+        };
+        reject_collision(output)?;
+        for control in native.into_iter().flat_map(|native| &native.controls) {
+            reject_collision(&control.path)?;
+            if let Some(path) = &control.superseded_path { reject_collision(path)?; }
+        }
+        for pin in &manifest.pin_intents {
+            if let crate::wire::RailInitPolicy::FittedSemantic(fit) = &pin.rail_init {
+                if let Some(rail) = &fit.rail {
+                    reject_collision(&prepared.source_directory.join(&rail.capture_file))?;
+                    reject_collision(&output.with_file_name(&rail.capture_file))?;
+                }
+            }
+        }
+    }
+    let worker_measurements = if scorecard.is_some() {
+        numerical.as_mut().map(|n| std::mem::take(&mut n.measurements)).unwrap_or_default()
+    } else { FitMeasurements::new() };
     let request=&prepared.request;
     let identity=&request.checkpoint.compatibility;
     let executable_sha256 = manifest.physical_executable_sha256()?;
@@ -608,5 +662,5 @@ pub fn publish_fit(prepared:PreparedFit, files:Option<(&Path,&Path)>, installed:
     manifest.verify_compiled_circuit_integrity()?;
     super::operations::semantic::publish_sidecars(&manifest, &prepared.source_directory,output)?;
     if let Some(native)=native {native.publish_verified(output,&manifest)?;} else {write_json(output,&manifest)?;}
-    Ok(manifest)
+    Ok((manifest, worker_measurements))
 }

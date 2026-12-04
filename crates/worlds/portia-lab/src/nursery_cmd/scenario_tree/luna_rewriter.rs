@@ -34,6 +34,7 @@ pub struct SharedRewriteTransport {
     model_label: String,
     seal_luna: bool,
     factory: Arc<dyn Fn() -> Box<dyn ChatCompletionTransport + Send> + Send + Sync>,
+    commissions: Option<Arc<Mutex<BTreeMap<String, String>>>>,
 }
 
 impl PartialEq for SharedRewriteTransport {
@@ -62,6 +63,7 @@ impl SharedRewriteTransport {
         Self {
             model_label: label,
             seal_luna: false,
+            commissions: None,
             factory: Arc::new(move || {
                 let cloned = shared
                     .lock()
@@ -94,6 +96,14 @@ impl SharedRewriteTransport {
                 let label = transport.effective_model_label().to_string();
                 Ok(Some(Self::new(transport, label)))
             }
+        }
+    }
+
+    /// Share issued public commissions across sequential preparation phases of one sweep.
+    pub(crate) fn with_commission_cache(&self) -> Self {
+        Self {
+            commissions: Some(Arc::new(Mutex::new(BTreeMap::new()))),
+            ..self.clone()
         }
     }
 
@@ -531,7 +541,10 @@ pub(super) fn rewrite_scenario_trees(
     }
     for groups in levels.into_values() {
         let mut jobs = Vec::with_capacity(groups.len());
-        for recipients in groups.into_values() {
+        for (prefix, recipients) in groups {
+            let cached = rewriter.commissions.as_ref().and_then(|commissions| {
+                commissions.lock().expect("commission cache lock").get(&prefix).cloned()
+            });
             let (t, n) = recipients[0];
             let tree = &trees[t].0;
             let node = &tree.nodes[n];
@@ -539,24 +552,27 @@ pub(super) fn rewrite_scenario_trees(
             let prompts = ancestors.iter().map(|anc| anc.user_prompt.clone()).collect::<Vec<_>>();
             let stale = stale_literals(ancestors.iter().map(|anc| &anc.prompt_contract),
                 &node.prompt_contract, canonical_prompt_source(node));
-            jobs.push((recipients, Arc::clone(&worlds[t]), node.clone(), prompts, stale));
+            jobs.push((prefix, recipients, cached, Arc::clone(&worlds[t]), node.clone(), prompts, stale));
         }
         let rewritten: Vec<_> = run_on_lab_runtime(async {
             stream::iter(jobs)
-                .map(|(recipients, world, node, prompts, stale)| {
+                .map(|(prefix, recipients, cached, world, node, prompts, stale)| {
                     let rw = rewriter.clone();
                     async move {
+                        if let Some(natural) = cached {
+                            return Ok((prefix, recipients, natural));
+                        }
                         tokio::task::spawn_blocking(move || {
                             let natural = rewrite_with_ancestor_constraints(
                                 rw.spawn_instance().as_mut(), rw.model_label(), &world, &node, &prompts, &stale,
                             )?;
-                            Ok::<_, anyhow::Error>((recipients, natural))
+                            Ok::<_, anyhow::Error>((prefix, recipients, natural))
                         }).await.context("luna_rewriter blocking task panicked")?
                     }
                 })
                 .buffered(concurrency.max(1)).try_collect().await
         })?;
-        for (recipients, natural) in rewritten {
+        for (prefix, recipients, natural) in rewritten {
             for (t, n) in recipients {
                 let (tree, canonical) = &mut trees[t];
                 let node = &tree.nodes[n];
@@ -567,6 +583,9 @@ pub(super) fn rewrite_scenario_trees(
                 validate_rewritten_utterance(&tree.world, node, &natural)?;
                 reject_ancestor_bleed(&stale, &natural)?;
                 canonical.insert(node.node_id(), std::mem::replace(&mut tree.nodes[n].user_prompt, natural.clone()));
+            }
+            if let Some(commissions) = &rewriter.commissions {
+                commissions.lock().expect("commission cache lock").insert(prefix, natural);
             }
         }
     }
@@ -677,6 +696,78 @@ mod ancestor_literal_tests {
             assert!(reject_ancestor_bleed(&stale, &format!("Count entries above {forbidden}. ")).is_err());
             assert!(reject_ancestor_bleed(&stale, &format!("Count entries between {allowed} and 5.")).is_ok());
         }
+    }
+
+    #[test]
+    fn phased_rewrites_reuse_original_commissions_and_validate_each_recipient() -> Result<()> {
+        use portia_nursery::procedural_sql::{BranchTreeConfig, InteractionChannel, WorldPartition};
+
+        const ROOT_UTTERANCE: &str = "Could you help me with the opening request?";
+        const CHILD_UTTERANCE: &str = "Could you help me with the follow-up request?";
+        #[derive(Clone, Default)]
+        struct RecordingRewriter(Arc<Mutex<Vec<String>>>);
+        impl ChatCompletionTransport for RecordingRewriter {
+            fn complete_chat(&mut self, req: &ChatCompletionRequest) -> Result<String> {
+                let prompt = &req.messages.last().unwrap().content;
+                self.0.lock().unwrap().push(prompt.clone());
+                let utterance = if prompt.contains("Continue the discussion.") {
+                    assert!(prompt.contains(ROOT_UTTERANCE), "{prompt}");
+                    CHILD_UTTERANCE
+                } else {
+                    assert!(prompt.contains("Open the discussion."), "{prompt}");
+                    ROOT_UTTERANCE
+                };
+                Ok(json!({"utterance": utterance}).to_string())
+            }
+        }
+
+        let mut tree = BranchTreeConfig {
+            partition: WorldPartition::HeldOutEval,
+            channel: InteractionChannel::HumanColleague,
+            scale_band: None,
+            episode_index: 0,
+            seed: 0x51A6_1E77,
+            branch_factor: 3,
+            max_depth: 2,
+            max_total_nodes: 16,
+            blind_schema: false,
+        }
+        .materialize();
+        let child = tree.nodes.iter().find(|node| node.depth() == 1).unwrap().node_id();
+        let root = tree.nodes[child].parent_node_id().unwrap();
+        for (id, canonical) in [(root, "Open the discussion."), (child, "Continue the discussion.")] {
+            let node = &mut tree.nodes[id];
+            node.public_commission_source = None;
+            node.canonical_spec = None;
+            node.prompt_contract = PromptContract::default();
+            node.user_prompt = canonical.into();
+        }
+        let rewriter = RecordingRewriter::default();
+        let requests = Arc::clone(&rewriter.0);
+        let transport = SharedRewriteTransport::new(rewriter, "mock").with_commission_cache();
+        let roots_only = BTreeSet::from([root]);
+        let full = BTreeSet::from([root, child]);
+        let (phase_one, _) = rewrite_scenario_branch_tree(&tree, Some(&roots_only), &transport, 1)?;
+        assert_eq!(requests.lock().unwrap().len(), 1);
+
+        // Prepare the same public prefix again from the original canonical tree.
+        // The exact phase-one prompt must become the child request's history.
+        let (continuation, canonical) = rewrite_scenario_branch_tree(&tree, Some(&full), &transport, 1)?;
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        assert_eq!(phase_one.nodes[root].user_prompt, ROOT_UTTERANCE);
+        assert_eq!(continuation.nodes[root].user_prompt, ROOT_UTTERANCE);
+        assert_eq!(continuation.nodes[child].user_prompt, CHILD_UTTERANCE);
+        assert_eq!(canonical[&root], "Open the discussion.");
+
+        let (matched_arm, _) = rewrite_scenario_branch_tree(&tree, Some(&full), &transport, 1)?;
+        assert_eq!(matched_arm.nodes[child].user_prompt, CHILD_UTTERANCE);
+        assert_eq!(requests.lock().unwrap().len(), 2);
+
+        // A memo hit is not a validation bypass for another physical recipient.
+        tree.nodes[child].prompt_contract.required_literals = vec![SqlLiteralToken::int(987654)];
+        assert!(rewrite_scenario_branch_tree(&tree, Some(&full), &transport, 1).is_err());
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        Ok(())
     }
 
     #[test]

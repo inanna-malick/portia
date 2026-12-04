@@ -20,7 +20,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-fn prospective(path: &Path) -> Result<PathBuf> {
+pub(super) fn prospective(path: &Path) -> Result<PathBuf> {
     let path = std::path::absolute(path)?;
     let mut missing = Vec::new();
     let mut parent = path.as_path();
@@ -226,6 +226,8 @@ fn install(
             fit_response: response,
             installed_checkpoint: Some(source.clone()),
             fit_device: args.fit_device,
+            // The inner publisher protects the outer report against its authenticated inputs.
+            scorecard_out_json: args.scorecard_out_json.clone(),
             invocation: FitInvocation::RebuildingNativeSource,
             ..Default::default()
         },

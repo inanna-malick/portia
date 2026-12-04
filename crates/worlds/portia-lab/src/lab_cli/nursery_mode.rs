@@ -1,4 +1,5 @@
 use super::*;
+use crate::nursery_cmd::canary_gate::{CanaryGateMode, CanaryThresholds, CANARY_ROOM_COUNT};
 use anyhow::Context;
 use portia_nursery::procedural_sql::RowShrinkPolicy;
 use std::num::{NonZeroU16, NonZeroUsize};
@@ -55,6 +56,52 @@ pub(crate) fn verify_shrink_paths(inputs: &[&Path], outputs: &[(&str, &Path)]) -
             "{flag} conflicts with a shrink input or output: {}", output.display()
         );
         protected_paths.push(dest);
+    }
+    Ok(())
+}
+
+fn existing_file_identity(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let file = path.metadata().ok()?;
+        Some((file.dev(), file.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+pub(super) fn check_canary_artifact_paths(
+    outputs: &[(&str, Option<&Path>)],
+    inputs: &[(&str, Option<&Path>)],
+) -> Result<()> {
+    let resolve = |entries: &[(&str, Option<&Path>)]| {
+        entries
+            .iter()
+            .filter_map(|&(flag, path)| {
+                path.map(|path| {
+                    let dest = output_destination(path)
+                        .with_context(|| format!("could not resolve {flag} {}", path.display()))?;
+                    let identity = existing_file_identity(&dest);
+                    Ok((flag.to_owned(), dest, identity))
+                })
+            })
+            .collect::<Result<Vec<_>>>()
+    };
+    let outputs = resolve(outputs)?;
+    let inputs = resolve(inputs)?;
+    for (index, (flag, dest, identity)) in outputs.iter().enumerate() {
+        for (other_flag, other, other_identity) in outputs[..index].iter().chain(&inputs) {
+            ensure!(
+                !(files_overlap(dest, other) || identity.is_some() && identity == other_identity),
+                "canary artifacts require separate paths: {flag} conflicts with {other_flag} ({} and {})",
+                dest.display(),
+                other.display()
+            );
+        }
     }
     Ok(())
 }
@@ -180,6 +227,7 @@ pub enum NurseryCommandMode {
     EvalSweep {
         dialect: NurseryDialect,
         record_calibration_rollout: bool,
+        canary_gate_mode: CanaryGateMode,
         difficulty_tiers: Vec<EvalDifficultyTier>,
         save_subagent_twin_json: Option<PathBuf>,
         surface: Option<crate::nursery_cmd::ScenarioPromptSurface>,
@@ -250,6 +298,10 @@ impl NurseryCommandMode {
             canary_bank_json,
             canary_trees,
             canary_offset,
+            canary_gate,
+            canary_before_full,
+            canary_min_pass,
+            canary_max_forced_closes,
             self_check,
             structural_only,
             seed,
@@ -369,6 +421,48 @@ impl NurseryCommandMode {
                 },
                 max_evals: max_shrink_evals,
             });
+        }
+        let canary_gate_mode = if canary_gate || canary_before_full {
+            ensure!(app_filter == NurseryAppFilter::Sql,
+                "--canary-gate and --canary-before-full require --app sql");
+            ensure!(
+                beam_width.is_none_or(|width| width == 0),
+                "--beam-width would prune rooms selected by the canary gate"
+            );
+            let defaults = CanaryThresholds::default();
+            let thresholds = CanaryThresholds {
+                min_passed_rooms: canary_min_pass.unwrap_or(defaults.min_passed_rooms),
+                max_forced_close_turns: canary_max_forced_closes
+                    .unwrap_or(defaults.max_forced_close_turns),
+            };
+            ensure!(
+                thresholds.min_passed_rooms <= CANARY_ROOM_COUNT,
+                "--canary-min-pass must be in 0..={CANARY_ROOM_COUNT}"
+            );
+            if canary_gate {
+                CanaryGateMode::GateOnly(thresholds)
+            } else {
+                CanaryGateMode::BeforeFullSweep(thresholds)
+            }
+        } else {
+            CanaryGateMode::Disabled
+        };
+        if canary_gate_mode != CanaryGateMode::Disabled {
+            check_canary_artifact_paths(
+                &[
+                    ("--out-json", out_json.as_deref()),
+                    ("--out-md", out_md.as_deref()),
+                    ("--failures-jsonl", failures_jsonl.as_deref()),
+                    ("--spec-defects-jsonl", spec_defects_jsonl.as_deref()),
+                    ("--trace-jsonl", trace_jsonl.as_deref()),
+                    ("--progress-file", progress_file.as_deref()),
+                ],
+                &[
+                    ("--load-bank-json", load_bank_json.as_deref()),
+                    ("--canary-bank-json", canary_bank_json.as_deref()),
+                    ("--cartridge", cartridge.as_deref()),
+                ],
+            )?;
         }
         if dialect.is_some() {
             ensure!(app_filter != NurseryAppFilter::RustAstHylo, "--dialect applies to the SQL nursery");
@@ -758,6 +852,7 @@ impl NurseryCommandMode {
         Ok(Self::EvalSweep {
             dialect: dialect.unwrap_or_default(),
             record_calibration_rollout,
+            canary_gate_mode,
             save_subagent_twin_json,
             surface, save_surface_twin_json,
             difficulty_tiers: difficulty_tier,

@@ -301,6 +301,14 @@ impl From<&portia_runtime::FrontierStdioWorker> for FrontierBatchReceipt {
 pub(crate) mod worker_slots;
 pub(crate) use worker_slots::prewarm_qwen_slots;
 
+pub(crate) mod canary_gate;
+pub use canary_gate::{
+    classify_canary_regime, evaluate_canary_gate, select_stratified_canary_slice, CanaryGateMode,
+    CanaryGateReceipt, CanaryRegime, CanaryRegimeSummary, CanarySlicePlan, CanaryTarget,
+    CanaryThresholds,
+    CANARY_ROOM_COUNT,
+};
+
 pub(crate) mod oracle_capture;
 pub mod scenario_tree;
 #[cfg(test)]

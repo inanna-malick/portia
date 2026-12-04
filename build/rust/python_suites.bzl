@@ -36,6 +36,10 @@ PYTHON_SUITES = {
         files = ["scripts/tests/garak/six_organ_test_support.py", "artifacts/garak_splits_bundle.json", "artifacts/garak_public_spotchecks_08b.json"],
         bins = _CLI + ["PORTIA_GARAK_SCORE_BIN"],
     ),
+    "gpu_sync": dict(
+        modules = ["gpu_sync/test_*.py"], deps = [":wheelhouse_overlay"],
+        files = ["uv.lock", "scripts/package_portable_linux_bins.sh"],
+    ),
     "hf_release": dict(modules = ["hf_release/test_*.py"], deps = [":hf_release_modules"]),
     "inkling": dict(
         modules = ["inkling/**/test_*.py"], exclude = ["inkling/test_visit48_and_stdio.py"],

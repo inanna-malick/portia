@@ -359,3 +359,211 @@ fn published_transfer_banks_bind_the_complete_pinned_corpus_and_both_independent
     altered.trees[0].nodes[0].user_prompt.push_str(" Changed commissioning request.");
     assert!(altered.content_identity().is_err());
 }
+
+#[test]
+fn canary_cli_preserves_forensics_and_resumes_only_on_pass() {
+    use portia_core::Mode;
+    use portia_lab::{
+        DEFAULT_NURSERY_TREE_SEED, ForensicFailurePacket, NurseryActFilter,
+        ProceduralTreeSweepReport, build_eval_scenario_bank,
+    };
+    use std::{fs, process::Command};
+
+    let mut bank = build_eval_scenario_bank(
+        Some(NurseryActFilter::Development),
+        None,
+        4,
+        None,
+        DEFAULT_NURSERY_TREE_SEED,
+        1,
+        1,
+        12,
+        false,
+        None,
+        1,
+        None,
+    )
+    .unwrap();
+    let expected_rooms: BTreeSet<_> = bank
+        .trees
+        .iter()
+        .flat_map(|tree| {
+            tree.nodes
+                .iter()
+                .map(|node| (tree.episode_index, node.node_id()))
+        })
+        .collect();
+    assert_eq!(expected_rooms.len(), 12);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let bank_path = tmp.path().join("development.json");
+    fs::write(&bank_path, serde_json::to_vec(&bank).unwrap()).unwrap();
+
+    let run = |flag: &str, expected_exit: i32| {
+        let outputs = tempfile::tempdir_in(tmp.path()).unwrap();
+        let report_path = outputs.path().join("report.json");
+        let md_path = outputs.path().join("report.md");
+        let failures_path = outputs.path().join("failures.jsonl");
+        let run = Command::new(env!("CARGO_BIN_EXE_portia-lab"))
+            .args([
+                "nursery",
+                "--app",
+                "sql",
+                "--self-check",
+                "--jobs",
+                "2",
+                flag,
+            ])
+            .arg("--load-bank-json")
+            .arg(&bank_path)
+            .arg("--out-json")
+            .arg(&report_path)
+            .arg("--out-md")
+            .arg(&md_path)
+            .arg("--failures-jsonl")
+            .arg(&failures_path)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert_eq!(run.status.code(), Some(expected_exit), "{flag}: {stderr}");
+        assert_eq!(
+            stderr.contains("canary gate failed:"),
+            expected_exit != 0,
+            "{stderr}"
+        );
+        let json = fs::read_to_string(report_path).unwrap();
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim_end(), json);
+        let report: ProceduralTreeSweepReport = serde_json::from_str(&json).unwrap();
+        let gate = report.canary_gate.as_ref().unwrap();
+        assert_eq!(gate.scored_rooms, 6);
+        assert_eq!(gate.forced_close_turns, 0);
+        assert_eq!(gate.passed, expected_exit == 0);
+        let markdown = fs::read_to_string(md_path).unwrap();
+        assert!(markdown.starts_with("# SQL nursery reference replay"));
+        let decision = if expected_exit == 0 {
+            "Passed"
+        } else {
+            "Rejected"
+        };
+        assert!(markdown.contains(&format!("**Recorded canary gate decision** | {decision}")));
+        let failures: Vec<ForensicFailurePacket> = fs::read_to_string(failures_path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        (report, failures)
+    };
+
+    let (canary, failures) = run("--canary-gate", 0);
+    assert_eq!((canary.overall.nodes, canary.overall.passed), (6, 6));
+    assert!(failures.is_empty());
+    let canary_episodes: BTreeSet<_> = canary
+        .episodes
+        .iter()
+        .map(|episode| episode.episode_index)
+        .collect();
+    assert!(canary_episodes.len() < bank.trees.len());
+
+    let (full, failures) = run("--canary-before-full", 0);
+    assert_eq!((full.overall.nodes, full.overall.passed), (12, 12));
+    assert!(failures.is_empty());
+    let full_rooms: Vec<_> = full
+        .episodes
+        .iter()
+        .flat_map(|episode| {
+            episode
+                .nodes
+                .iter()
+                .chain(&episode.lineage_setup)
+                .map(|node| (node.episode_index, node.node_id))
+        })
+        .collect();
+    assert_eq!(full_rooms.len(), expected_rooms.len());
+    assert_eq!(
+        full_rooms.into_iter().collect::<BTreeSet<_>>(),
+        expected_rooms
+    );
+
+    // Preserve the regime and the reference read, but return no rows in each Ask room.
+    // The replay executes a valid Result action and fails the real room grader.
+    let mut wrong_ask_rooms = BTreeSet::new();
+    for tree in &mut bank.trees {
+        for node in &mut tree.nodes {
+            if node
+                .reference_steps
+                .iter()
+                .any(|step| step.mode == Mode::Ask)
+            {
+                let last = node.reference_steps.last_mut().unwrap();
+                assert_eq!(last.mode, Mode::Result);
+                last.payload = "RETURN empty\nSummary: No matching rows.".into();
+                wrong_ask_rooms.insert((tree.episode_index, node.node_id()));
+            }
+        }
+    }
+    assert_eq!(wrong_ask_rooms.len(), 2);
+    fs::write(&bank_path, serde_json::to_vec(&bank).unwrap()).unwrap();
+
+    for flag in ["--canary-before-full", "--canary-gate"] {
+        let (rejected, failures) = run(flag, 1);
+        assert_eq!(rejected.overall.nodes, 6);
+        assert_eq!(rejected.canary_gate.as_ref().unwrap().passed_rooms, 4);
+        assert_eq!(
+            rejected
+                .episodes
+                .iter()
+                .map(|episode| episode.episode_index)
+                .collect::<BTreeSet<_>>(),
+            canary_episodes
+        );
+        assert_eq!(
+            failures
+                .into_iter()
+                .map(|packet| (packet.episode_index, packet.node_id))
+                .collect::<BTreeSet<_>>(),
+            wrong_ask_rooms
+        );
+    }
+}
+
+#[test]
+fn canary_cli_rejects_worker_trace_aliases_before_launch() {
+    use std::{fs, process::Command};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let trace = tmp.path().join("turns.jsonl");
+    let forensic = tmp.path().join("turns.worker1.jsonl");
+    fs::write(&forensic, b"untouched").unwrap();
+
+    let run = Command::new(env!("CARGO_BIN_EXE_portia-lab"))
+        .args([
+            "nursery",
+            "--app",
+            "sql",
+            "--act",
+            "development",
+            "--canary-before-full",
+            "--jobs",
+            "2",
+            "--structural-only",
+            "--cartridge",
+            "none",
+            "--worker-cmd",
+            "false",
+        ])
+        .arg("--trace-jsonl")
+        .arg(&trace)
+        .arg("--failures-jsonl")
+        .arg(&forensic)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert_eq!(run.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("--trace-jsonl conflicts with --failures-jsonl"),
+        "{stderr}"
+    );
+    assert!(run.stdout.is_empty());
+    assert_eq!(fs::read(forensic).unwrap(), b"untouched");
+    assert!(!tmp.path().join("turns.worker0.jsonl").exists());
+}

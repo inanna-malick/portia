@@ -1057,8 +1057,20 @@ impl StageEvidenceArchive {
         capture: &Path, mode: crate::wire::fitting::CompilationMode,
         selection: &crate::cartridge_compile::gpu_fit::FitSelection,
         knobs: Option<&crate::cartridge_compile::gpu_fit::FitKnobs>,
+        additional_output: Option<&Path>,
     ) -> anyhow::Result<StageRefitEvidence> {
         let (receipt, observations) = DetachedStageEvidence::read(file, substrate)?;
+        if let Some(output) = additional_output.filter(|path| path.exists()) {
+            use std::os::unix::fs::MetadataExt;
+            let dest = output.metadata()?;
+            let index = file.canonicalize()?;
+            let directory = index.parent().ok_or_else(|| invalid("archive needs a parent"))?;
+            for relative in receipt.files.keys() {
+                let member = directory.join(relative).metadata()?;
+                anyhow::ensure!((member.dev(), member.ino()) != (dest.dev(), dest.ino()),
+                    "scorecard destination aliases detached archive member {}", relative.display());
+            }
+        }
         let same_capture = receipt.mode == mode && receipt.capture_sha256 == file_sha(capture)?;
         let frozen = if selection.is_empty() && knobs.is_none() {
             anyhow::ensure!(same_capture, "frozen stage reproduction requires the original capture and compilation mode");

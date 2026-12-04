@@ -611,7 +611,7 @@ pub(super) fn overlay(
         &json!({"lowered_circuit_plan_v2":plan,"fit_evidence":evidence,"checkpoint_revision":"installed","base_intermediate_size":stock.base_intermediate_size,"widened_slots":64,"activations_safetensors":"overlay_predecessor.safetensors"}),
     )?;
     let out = root.join("released.json");
-    let compile = |existing: Option<&Path>, input: &Path, out: &Path| -> Result<Output> {
+    let compile_with_scorecard = |existing: Option<&Path>, input: &Path, out: &Path, scorecard: Option<&Path>| -> Result<Output> {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_portia-cli"));
         cmd.args(["compile", "--input-json"])
             .arg(input)
@@ -629,8 +629,20 @@ pub(super) fn overlay(
         if let Some(path) = existing {
             cmd.arg("--installed-checkpoint").arg(path);
         }
+        if let Some(path) = scorecard {
+            cmd.arg("--scorecard-out-json").arg(path);
+        }
         Ok(cmd.output()?)
     };
+    let original_response: serde_json::Value = serde_json::from_slice(&fs::read(run_dir.join("response.json"))?)?;
+    let coefficients = run_dir.join(original_response["coefficients"]["path"].as_str().context("original coefficient path")?);
+    let original_bytes = fs::read(&coefficients)?;
+    let collision = compile_with_scorecard(None, &input, &out, Some(&coefficients))?;
+    ensure!(!collision.status.success() && collision.stdout.is_empty()
+        && String::from_utf8_lossy(&collision.stderr).contains("overwrites measured input"),
+        "{}", String::from_utf8_lossy(&collision.stderr));
+    ensure!(!out.exists() && fs::read(&coefficients)? == original_bytes);
+    let compile = |existing: Option<&Path>, input: &Path, out: &Path| compile_with_scorecard(existing, input, out, None);
     let wrong = compile(Some(original), &input, &out)?;
     ensure!(
         !wrong.status.success()

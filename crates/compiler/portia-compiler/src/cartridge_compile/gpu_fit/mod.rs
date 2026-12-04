@@ -24,7 +24,7 @@ pub use prepare::{VerifiedActivationSidecar, VerifiedFitSource};
 mod publish;
 pub(super) use publish::join_observations;
 pub use operations::semantic::precursor::{check_pin_projection, materialize_pin_precursor, CheckedPinProjection, PinProjectionSource, PinProjectionRecord, PIN_PROJECTION_RECORD};
-pub use publish::{publish_fit, realize_fitted_coefficients, write_json, FittedCandidate};
+pub use publish::{publish_fit, publish_fit_for_outputs, FitMeasurements, realize_fitted_coefficients, write_json, FittedCandidate};
 
 mod operands;
 mod operations;

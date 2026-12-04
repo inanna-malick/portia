@@ -7,7 +7,7 @@ use capture::{CaptureEnvelope, FitCapture, SqlFitSession};
 use anyhow::{ensure, Context, Result};
 use portia_compiler::cartridge_compile::category_v2::CategoryV2CompileInputSpec;
 use portia_compiler::cartridge_compile::gpu_fit::{
-    prepare_fit_at_with_knobs, FitterBackend, FitKnobs, publish_fit, write_json, FitSource, PreparedFit,
+    prepare_fit_at_with_knobs, FitterBackend, FitKnobs, publish_fit_for_outputs, FitMeasurements, write_json, FitSource, PreparedFit,
 };
 use portia_compiler::wire::fitting::CompilationMode;
 use std::collections::BTreeSet;
@@ -89,6 +89,9 @@ pub struct FitArgs {
     /// Reopen a detached stage-evidence manifest. Fit overrides reuse matching original forwards.
     #[arg(long, requires_all=["installed_checkpoint","compilation_mode"], conflicts_with_all=["fit_request","fit_response","emit_fit_request"])]
     pub stage_archive: Option<PathBuf>,
+    /// Publish a per-stage scorecard alongside the compilation receipt.
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["emit_circuit_plan", "emit_placement_request", "emit_fit_request", "emit_rail_capture_request", "emit_rail_frame_request"])]
+    pub scorecard_out_json: Option<PathBuf>,
     /// Device for the synchronous numerical fit.
     #[arg(long, value_enum)]
     pub fit_device: Option<FitDevice>,
@@ -101,8 +104,12 @@ impl FitArgs {
         }
         Ok(fit)
     }
-    fn report(&self,manifest:&portia_compiler::wire::WireCartridgeManifestJson)->Result<()>{
+    fn report(&self, manifest: &portia_compiler::wire::WireCartridgeManifestJson,
+        groups: super::scorecard::StageGroups, numerical: FitMeasurements) -> Result<()> {
         if !matches!(self.invocation, FitInvocation::RebuildingNativeSource) {
+            if let Some(path) = &self.scorecard_out_json {
+                super::scorecard::publish(path, manifest, groups, &numerical)?;
+            }
             println!("{}", serde_json::to_string(&manifest.compilation)?);
         }
         Ok(())
@@ -264,6 +271,24 @@ fn realize_native(input:&Path,capture:FitCapture<'_>,prepared:&PreparedFit,insta
 }
 
 pub(super) fn compile(input: &Path, out: &Path, args: &FitArgs, mode: FitMode, read_only: bool) -> Result<()> {
+    let work_directory = out.with_file_name(format!("{}.fit", out.file_name().context("output needs a filename")?.to_string_lossy()));
+    if let Some(path) = &args.scorecard_out_json {
+        let dest = native_source::prospective(path).context("checking scorecard destination")?;
+        for protected in [Some(input), Some(out), Some(work_directory.as_path()), args.fit_knobs.as_deref(), args.fit_request.as_deref(),
+            args.fit_response.as_deref(), args.installed_checkpoint.as_deref(), args.stage_observation_cache.as_deref(),
+            args.stage_archive.as_deref()].into_iter().flatten() {
+            let target = native_source::prospective(protected)?;
+            let aliases = if dest.is_file() && target.is_file() {
+                use std::os::unix::fs::MetadataExt;
+                let a = dest.metadata()?;
+                let b = target.metadata()?;
+                (a.dev(), a.ino()) == (b.dev(), b.ino())
+            } else { false };
+            ensure!(!dest.starts_with(&target) && !target.starts_with(&dest) && !aliases,
+                "scorecard destination aliases a compile artifact: {}", protected.display());
+        }
+        ensure!(!dest.is_dir(), "scorecard destination is a directory");
+    }
     let selected = !args.enable.is_empty() || !args.disable.is_empty();
     ensure!(!selected || CompilationMode::from(mode)==CompilationMode::WindTunnelRapid, "operator stage selection is Rapid-only");
     let parsed;
@@ -339,7 +364,7 @@ pub(super) fn compile(input: &Path, out: &Path, args: &FitArgs, mode: FitMode, r
             }
             std::fs::create_dir_all(dir)?;
             write_json(out, &manifest)?;
-            args.report(&manifest)?;
+            args.report(&manifest, Default::default(), Default::default())?;
             return Ok(());
         }
         Some(spec)
@@ -398,12 +423,7 @@ pub(super) fn compile(input: &Path, out: &Path, args: &FitArgs, mode: FitMode, r
         (Some(_), None) | (None, Some(_)) => anyhow::bail!("offline fitting requires both the archived request and response"),
         (None, None) => {
             // Retain request/response/tensors beside the executable for independent operator replay.
-            let work = dir.join(format!(
-                "{}.fit",
-                out.file_name()
-                    .context("output needs a filename")?
-                    .to_string_lossy()
-            ));
+            let work = work_directory;
             std::fs::create_dir_all(&work)?;
             saved = tempfile::Builder::new()
                 .prefix("run-")
@@ -434,8 +454,9 @@ pub(super) fn compile(input: &Path, out: &Path, args: &FitArgs, mode: FitMode, r
             if prepared.request.stages.is_empty() {
                 capture.verify_source(input)?;
                 let native=realize_native(input,capture,&prepared,args.installed_checkpoint.as_deref())?;
-                let manifest=publish_fit(args.bind_origin(prepared)?,None,args.installed_checkpoint.as_deref(),native.as_ref(),None,out)?;
-                args.report(&manifest)?;
+                let groups = super::scorecard::groups(args, &prepared)?;
+                let (manifest, metrics)=publish_fit_for_outputs(args.bind_origin(prepared)?,None,args.installed_checkpoint.as_deref(),native.as_ref(),None,out,args.scorecard_out_json.as_deref())?;
+                args.report(&manifest, groups, metrics)?;
                 return Ok(());
             }
             write_json(&req, &prepared.request)?;
@@ -445,8 +466,9 @@ pub(super) fn compile(input: &Path, out: &Path, args: &FitArgs, mode: FitMode, r
     };
     capture.verify_source(input)?;
     let native=realize_native(input,capture,&prepared,args.installed_checkpoint.as_deref())?;
-    let manifest=publish_fit(args.bind_origin(prepared)?,Some((&request,&response)),args.installed_checkpoint.as_deref(),native.as_ref(),None,out)?;
-    args.report(&manifest)
+    let groups = super::scorecard::groups(args, &prepared)?;
+    let (manifest, metrics)=publish_fit_for_outputs(args.bind_origin(prepared)?,Some((&request,&response)),args.installed_checkpoint.as_deref(),native.as_ref(),None,out,args.scorecard_out_json.as_deref())?;
+    args.report(&manifest, groups, metrics)
 }
 
 fn run_numerical(req: &Path, rsp: &Path, args: &FitArgs) -> Result<()> {

@@ -318,3 +318,147 @@ fn host_library_path_cannot_make_a_nonstandard_dependency_portable() {
     );
     assert!(!cwd.join(OUT).exists());
 }
+
+fn git_fixture(cwd: &Path, args: &[&str]) {
+    success(
+        Command::new("git")
+            .current_dir(cwd)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(args)
+            .output()
+            .unwrap(),
+    );
+}
+
+#[test]
+fn scripts_only_stages_scripts_and_grammars_with_zero_elfs_and_atomic_exchange() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path();
+    let repo = cwd.join("repo");
+    fs::create_dir(&repo).unwrap();
+    git_fixture(&repo, &["init", "--template="]);
+    let included = [
+        "scripts/worker.py",
+        "scripts/qwen_worker/mod.py",
+        "scripts/qwen_worker/odd\nname.json",
+        "grammars/portable_sql_expr_core.lark",
+    ];
+    let excluded = [
+        "scripts/tests/fixture.json",
+        "scripts/test_top.py",
+        "scripts/qwen_worker/test_nested.py",
+        "scripts/qwen_worker/tests/fixture.json",
+        "scripts/qwen_worker/__pycache__/embedded.py",
+        "scripts/bench_qwen_frontier.py",
+        "scripts/tracked.pyc",
+        "grammars/not_grammar.json",
+    ];
+    for file in included.iter().chain(excluded.iter()) {
+        let path = repo.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, b"fixture\n").unwrap();
+    }
+    git_fixture(&repo, &["add", "."]);
+    for file in ["scripts/untracked.pyc", "scripts/untracked.py"] {
+        fs::write(repo.join(file), b"untracked").unwrap();
+    }
+    let scripts = |mut command: Command| {
+        command.args(["--repo-root", "repo", "--scripts-only"]);
+        command
+    };
+    let pack = || scripts(package(cwd, "absent-dir")).output().unwrap();
+    let out = cwd.join(OUT);
+    success(pack());
+    let verify = || {
+        let mut top = fs::read_dir(&out)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        top.sort_unstable();
+        assert_eq!(top, ["SHA256SUMS", "grammars", "scripts"]);
+        for file in included {
+            let data = fs::read(out.join(file)).unwrap();
+            assert!(!data.starts_with(b"\x7fELF"));
+        }
+        for file in excluded
+            .into_iter()
+            .chain(["scripts/untracked.pyc", "scripts/untracked.py"])
+        {
+            assert!(!out.join(file).exists(), "{file}");
+        }
+        let checks = success(
+            Command::new("sha256sum")
+                .current_dir(&out)
+                .args(["--check", "SHA256SUMS"])
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(checks.lines().count(), included.len(), "{checks}");
+        fs::read(out.join("SHA256SUMS")).unwrap()
+    };
+    let first = verify();
+
+    let disguised_elf = "scripts/qwen_worker/odd\nelf.py";
+    fs::write(repo.join(disguised_elf), b"\x7fELF\0").unwrap();
+    git_fixture(&repo, &["add", "--", disguised_elf]);
+    rejected(pack(), "ELF content in tracked runtime file");
+    assert_eq!(verify(), first);
+    git_fixture(&repo, &["rm", "-f", "--", disguised_elf]);
+
+    let conflict = scripts(package(cwd, "absent-dir"))
+        .arg("--with-scripts")
+        .output()
+        .unwrap();
+    assert_eq!(conflict.status.code(), Some(2));
+
+    if exchange_available() {
+        let inode = fs::metadata(&out).unwrap().ino();
+        success(pack());
+        assert_ne!(fs::metadata(&out).unwrap().ino(), inode);
+        assert_eq!(verify(), first);
+        assert!(!fs::read_dir(cwd).unwrap().any(|entry| entry
+            .unwrap()
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(b".package.")));
+
+        fs::write(repo.join(included[0]), b"updated\n").unwrap();
+        let add_notes = r#"if [[ ${!#} == */-portable ]]; then
+            echo 'keep me' > "${!#}/scripts/.late"
+        fi"#;
+        let output = scripts(package_with_mv(cwd, "absent-dir", add_notes))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        success(output);
+        let displaced = fs::read_dir(cwd)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|entry| entry.join("scripts/.late").exists())
+            .expect("late nested file must survive exchange");
+        assert!(stderr.contains(&format!(
+            "Warning: leftover files preserved in {}",
+            displaced.display()
+        )));
+        assert_eq!(
+            fs::read(displaced.join("scripts/.late")).unwrap(),
+            b"keep me\n"
+        );
+        assert!(!displaced.join("grammars").exists());
+        assert!(!displaced.join("SHA256SUMS").exists());
+        assert_eq!(fs::read(out.join(included[0])).unwrap(), b"updated\n");
+        assert_ne!(verify(), first);
+    }
+
+    for name in ["portia-cli", "portia-lab", "bin", ".notes"] {
+        fs::write(out.join(name), b"do not replace").unwrap();
+        rejected(pack(), "Unrelated package entry");
+        assert_eq!(fs::read(out.join(name)).unwrap(), b"do not replace");
+        fs::remove_file(out.join(name)).unwrap();
+    }
+    fs::remove_dir_all(out.join("grammars")).unwrap();
+    symlink(repo.join("grammars"), out.join("grammars")).unwrap();
+    rejected(pack(), "Not a package directory");
+    assert!(out.join("grammars").is_symlink());
+}

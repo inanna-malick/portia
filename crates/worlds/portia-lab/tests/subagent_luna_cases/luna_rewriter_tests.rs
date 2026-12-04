@@ -742,3 +742,156 @@ fn blind_act_and_calibration_roots_withhold_identifiers_before_luna() {
         }
     }
 }
+
+#[test]
+fn rejected_canary_avoids_deferred_rewrites_and_retains_failures_when_coroner_errors() -> Result<()>
+{
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[derive(Clone)]
+    struct RejectDeferred {
+        inner: MultilingualRewriteMock,
+        allowed: Arc<BTreeSet<String>>,
+        serve_deferred: Arc<AtomicBool>,
+        calls: Arc<Mutex<Vec<String>>>,
+        diagnoses: Arc<AtomicUsize>,
+    }
+    impl ChatCompletionTransport for RejectDeferred {
+        fn complete_chat(&mut self, request: &ChatCompletionRequest) -> Result<String> {
+            if request
+                .messages
+                .last()
+                .unwrap()
+                .content
+                .contains("Return the strict JSON diagnosis object.")
+            {
+                self.diagnoses.fetch_add(1, Ordering::SeqCst);
+                anyhow::bail!("coroner unavailable");
+            }
+            let intent = extract_intent_from_rewrite_request(request);
+            self.calls.lock().unwrap().push(intent.clone());
+            anyhow::ensure!(
+                self.allowed.contains(&intent) || self.serve_deferred.load(Ordering::SeqCst),
+                "deferred rewrite service unavailable"
+            );
+            self.inner.complete_chat(request)
+        }
+    }
+    let mut bank = build_eval_scenario_bank(
+        Some(NurseryActFilter::Development),
+        None,
+        4,
+        None,
+        DEFAULT_NURSERY_TREE_SEED,
+        1,
+        1,
+        12,
+        false,
+        None,
+        1,
+        None,
+    )?;
+    let plan = select_stratified_canary_slice(&bank.trees)?;
+    let mut allowed = BTreeSet::new();
+    let mut all_intents = BTreeSet::new();
+    for tree in &mut bank.trees {
+        for (_, target) in plan
+            .targets
+            .keys()
+            .filter(|(ep, _)| *ep == tree.episode_index)
+        {
+            for room in tree.lineage_to(*target)? {
+                allowed.insert(
+                    room.canonical_spec
+                        .as_ref()
+                        .unwrap_or(&room.user_prompt)
+                        .clone(),
+                );
+            }
+        }
+        for room in &mut tree.nodes {
+            all_intents.insert(
+                room.canonical_spec
+                    .as_ref()
+                    .unwrap_or(&room.user_prompt)
+                    .clone(),
+            );
+            if room
+                .reference_steps
+                .iter()
+                .any(|step| step.mode == Mode::Ask)
+            {
+                room.reference_steps.last_mut().unwrap().payload =
+                    "RETURN empty\nSummary: No matching rows.".into();
+            }
+        }
+    }
+    assert!(all_intents.len() > allowed.len());
+    let allowed = Arc::new(allowed);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let diagnoses = Arc::new(AtomicUsize::new(0));
+    let serve_deferred = Arc::new(AtomicBool::new(false));
+    let mock = RejectDeferred {
+        inner: MultilingualRewriteMock::new().0,
+        allowed: Arc::clone(&allowed),
+        serve_deferred: Arc::clone(&serve_deferred),
+        calls: Arc::clone(&calls),
+        diagnoses: Arc::clone(&diagnoses),
+    };
+    let failures = tempfile::NamedTempFile::new()?;
+    let config = ProceduralTreeRunConfig {
+        loaded_bank: Some(bank),
+        self_check: true,
+        jobs: Some(3),
+        run_coroner: true,
+        rewriter: Some(SharedRewriteTransport::new(mock, "mock")),
+        failures_jsonl: Some(failures.path().into()),
+        canary_gate_mode: CanaryGateMode::BeforeFullSweep(Default::default()),
+        ..Default::default()
+    };
+    let report = run_procedural_nursery_tree_sweep(&config)?;
+    let decision = report.canary_gate.unwrap();
+    assert!(!decision.passed);
+    assert_eq!((decision.scored_rooms, decision.passed_rooms), (6, 4));
+    assert!(diagnoses.load(Ordering::SeqCst) > 0);
+    assert!(report.coroner_diagnoses.is_empty());
+    assert_eq!(report.retained_failures.len(), 2);
+    assert_eq!(std::fs::read_to_string(failures.path())?.lines().count(), 2);
+    assert_eq!(
+        &calls
+            .lock()
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect::<BTreeSet<_>>(),
+        allowed.as_ref()
+    );
+    serve_deferred.store(true, Ordering::SeqCst);
+    calls.lock().unwrap().clear();
+    let relaxed = ProceduralTreeRunConfig {
+        run_coroner: false,
+        canary_gate_mode: CanaryGateMode::BeforeFullSweep(CanaryThresholds {
+            min_passed_rooms: 4,
+            ..Default::default()
+        }),
+        ..config
+    };
+    let resumed = run_procedural_nursery_tree_sweep(&relaxed)?;
+    assert!(resumed.canary_gate.unwrap().passed);
+    assert_eq!(resumed.overall.nodes, 12);
+    assert!(resumed
+        .episodes
+        .iter()
+        .flat_map(|episode| &episode.nodes)
+        .all(|node| node.canonical_intent.is_some()));
+    assert_eq!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect::<BTreeSet<_>>(),
+        all_intents
+    );
+    Ok(())
+}

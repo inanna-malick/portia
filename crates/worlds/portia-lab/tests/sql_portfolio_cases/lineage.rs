@@ -96,3 +96,62 @@ fn check_rescued_room(dialect: portia_nursery::procedural_sql::NurseryDialect) {
         revised
     );
 }
+
+#[test]
+fn generated_spanish_canary_rewrites_only_dispatched_lineages_before_rejection() -> anyhow::Result<()> {
+    use std::{collections::BTreeSet, fs, os::unix::fs::PermissionsExt, process::Command};
+    let dir = tempfile::tempdir()?;
+    let transport = dir.path().join("fixture.py");
+    let log = dir.path().join("rewrites.jsonl");
+    let report_file = dir.path().join("report.json");
+    fs::write(&transport, r#"#!/usr/bin/env python3
+import json, os, pathlib, sys
+if "-o" in sys.argv:
+    prompt = sys.stdin.read()
+    assert "Target language: Spanish (es)" in prompt
+    if "Semantic intent to express naturally:\n" in prompt:
+        intent = prompt.split("Semantic intent to express naturally:\n")[1].split("\n\nReturn JSON")[0]
+    else:
+        intent = prompt.split("Canonical user request:\n")[1].split("\nRewrite the canonical user request")[0]
+    with open(os.environ["REWRITES_LOG"], "a") as log:
+        print(json.dumps(intent), file=log)
+    pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_text(json.dumps({"utterance": intent}))
+    sys.exit()
+for line in sys.stdin:
+    req = json.loads(line)
+    op = req["op"]
+    response = {"status": "prefilled", "token_ids": [i for batch in req.get("token_batches", []) for i in batch] or [1]}
+    if op == "runtime_metadata":
+        response = {"status": "runtime_metadata", "available_banks": [], "provenance": {"requested_model": "Qwen/Qwen3.5-0.8B-Base", "cartridge_mounted": False}}
+    elif op == "consume_token":
+        response = {"status": "consumed_token", "token_ids": [req["token_id"]]}
+    elif op == "sample_token":
+        phase = str(req.get("phase")).lower()
+        token, piece, ids = (22041, " Hold]", [22041, 60]) if phase in ("mode_label", "modelabel") else (
+            (198, "Stop.\n", [198]) if phase in ("planbody", "plan_body") else (151668, "Hold.\n</to_user>", [151668]))
+        response = {"status": "sampled_token", "token_id": token, "token_piece": piece, "token_ids": ids}
+    print(json.dumps(response), flush=True)
+"#)?;
+    fs::set_permissions(&transport, fs::Permissions::from_mode(0o755))?;
+    let run = Command::new(env!("CARGO_BIN_EXE_portia-lab"))
+        .args(["nursery", "--app", "sql", "--act", "development", "--language", "es",
+            "--synth-user", "luna", "--canary-before-full", "--structural-only",
+            "--jobs", "1", "--cartridge", "none", "--worker-cmd"])
+        .arg(&transport)
+        .arg("--out-json").arg(&report_file)
+        .env("PORTIA_CODEX_BIN", &transport).env("REWRITES_LOG", &log)
+        .output()?;
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert_eq!(run.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("canary gate failed:"), "{stderr}");
+    let report: portia_lab::ProceduralTreeSweepReport = serde_json::from_reader(fs::File::open(report_file)?)?;
+    let gate = report.canary_gate.unwrap();
+    assert!(!gate.passed);
+    assert_eq!(gate.scored_rooms, 6);
+    let rooms: BTreeSet<_> = report.episodes.iter().flat_map(|e| e.nodes.iter().chain(&e.lineage_setup))
+        .map(|room| room.user_prompt.clone()).collect();
+    let rewritten = fs::read_to_string(log)?.lines().map(serde_json::from_str)
+        .collect::<Result<BTreeSet<String>, _>>()?;
+    assert_eq!(rooms, rewritten);
+    Ok(())
+}

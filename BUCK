@@ -38,6 +38,7 @@ source_refs(
     srcs = ["scripts/portia_qwen_http_worker.py"] + glob(_QWEN_HTTP_MODULES + _HTTP_COMMON),
     visibility = ["PUBLIC"],
 )
+source_refs(name = "wheelhouse_overlay", srcs = ["scripts/gpu_wheelhouse_overlay.py"], visibility = ["PUBLIC"])
 source_refs(name = "qwen_stdio", srcs = ["scripts/portia_qwen_stdio_worker.py"], visibility = ["PUBLIC"])
 source_refs(name = "inkling_stdio", srcs = ["scripts/portia_inkling_stdio_worker.py"], visibility = ["PUBLIC"])
 source_refs(name = "worker_common", srcs = glob(["scripts/worker_common/**/*.py", "scripts/portia_schemas/*.py"], exclude = _CAPTURE_SCHEMAS + _HTTP_COMMON), visibility = ["PUBLIC"])

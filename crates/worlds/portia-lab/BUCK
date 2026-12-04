@@ -373,6 +373,7 @@ cargo_target(
     features = ["test-support"],
     labels = ["portia_has_ignored_cases"],
     opt_level = "2",
+    companions = {"portia-lab": ":portia-lab-bin_workspace"},
 )
 
 cargo_target(

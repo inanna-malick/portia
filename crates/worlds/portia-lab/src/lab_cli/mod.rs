@@ -160,6 +160,26 @@ pub enum LabCommands {
         /// Rotation stratum offset (`0..`) when selecting canary trees from `--canary-bank-json`.
         #[arg(long, default_value_t = 0)]
         canary_offset: usize,
+        /// Score six stratified SQL canary rooms and execute their required ancestors.
+        #[arg(long, group = "canary_execution", conflicts_with_all = [
+            "only_episode", "only_node", "save_bank_json", "bank_only",
+            "build_calibration_bank", "oracle_capture_out", "from_report_json",
+            "playtest_dir", "record_calibration_rollout", "shrink_failures_from",
+        ])]
+        canary_gate: bool,
+        /// Run the SQL canary first, continuing the sweep only if it passes.
+        #[arg(long, group = "canary_execution", conflicts_with_all = [
+            "only_episode", "only_node", "save_bank_json", "bank_only",
+            "build_calibration_bank", "oracle_capture_out", "from_report_json",
+            "playtest_dir", "record_calibration_rollout", "shrink_failures_from",
+        ])]
+        canary_before_full: bool,
+        /// Minimum passing canary rooms out of six (default 6).
+        #[arg(long, value_name = "N", requires = "canary_execution")]
+        canary_min_pass: Option<usize>,
+        /// Maximum forced thinking closes among the six canary rooms (default 0).
+        #[arg(long, value_name = "N", requires = "canary_execution")]
+        canary_max_forced_closes: Option<usize>,
         #[arg(long)]
         self_check: bool,
         /// Grade client-visible sessions with deterministic structural checks during worker sweeps (`0` Codex/Luna credentials required on headless GPU hosts; upgrade locally via `PORTIA_JUDGE_UNGRADED=1 --from-report-json`).

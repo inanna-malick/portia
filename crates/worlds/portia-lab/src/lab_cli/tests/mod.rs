@@ -749,3 +749,202 @@ fn nursery_cli_rejects_conflicting_worker_url_and_process_per_job() {
         assert!(error.to_string().contains(expected), "{error}");
     }
 }
+
+#[test]
+fn canary_cli_flags_are_exclusive_sql_sweep_options() {
+    use clap::error::ErrorKind::{ArgumentConflict, MissingRequiredArgument};
+
+    let parse = |args: &[&str]| {
+        LabCli::try_parse_from(
+            ["portia-lab", "nursery"]
+                .into_iter()
+                .chain(args.iter().copied()),
+        )
+    };
+
+    assert_eq!(
+        parse(&["--canary-gate", "--canary-before-full"])
+            .unwrap_err()
+            .kind(),
+        ArgumentConflict
+    );
+    assert_eq!(
+        parse(&["--canary-min-pass", "3"]).unwrap_err().kind(),
+        MissingRequiredArgument
+    );
+    assert_eq!(
+        parse(&["--canary-max-forced-closes", "2"])
+            .unwrap_err()
+            .kind(),
+        MissingRequiredArgument
+    );
+    for flag in ["--canary-gate", "--canary-before-full"] {
+        for conflicts in [
+            &["--only-episode", "0"][..],
+            &["--only-node", "0"],
+            &["--save-bank-json", "bank.json"],
+            &["--bank-only"],
+            &["--build-calibration-bank"],
+            &["--oracle-capture-out", "capture.json"],
+            &["--from-report-json", "report.json"],
+            &["--playtest-dir", "playtest"],
+            &[
+                "--record-calibration-rollout",
+                "--load-bank-json",
+                "bank.json",
+                "--out-json",
+                "out.json",
+            ],
+            &[
+                "--shrink-failures-from",
+                "report.json",
+                "--load-bank-json",
+                "bank.json",
+                "--out-bank-json",
+                "twins.json",
+            ],
+        ] {
+            let args: Vec<_> = [flag]
+                .into_iter()
+                .chain(conflicts.iter().copied())
+                .collect();
+            assert_eq!(
+                parse(&args).unwrap_err().kind(),
+                ArgumentConflict,
+                "{args:?}"
+            );
+        }
+
+        for (args, message) in [
+            ([flag, "--app", "rust-ast"], "require --app sql"),
+            ([flag, "--app", "all"], "require --app sql"),
+            ([flag, "--beam-width", "1"], "--beam-width would prune"),
+        ] {
+            let cli = parse(&args).unwrap();
+            let err = crate::NurseryCommandMode::try_from_cli(cli.command).unwrap_err();
+            assert!(err.to_string().contains(message), "{err:#}");
+        }
+    }
+}
+
+#[test]
+fn canary_cli_thresholds_are_validated_and_default_to_strict() -> anyhow::Result<()> {
+    use crate::NurseryCommandMode;
+    use crate::nursery_cmd::canary_gate::{CanaryGateMode, CanaryThresholds};
+
+    let mode = |args: &[&str]| -> anyhow::Result<CanaryGateMode> {
+        let cli = LabCli::try_parse_from(
+            ["portia-lab", "nursery"]
+                .into_iter()
+                .chain(args.iter().copied()),
+        )?;
+        let NurseryCommandMode::EvalSweep {
+            canary_gate_mode, ..
+        } = NurseryCommandMode::try_from_cli(cli.command)?
+        else {
+            panic!("expected SQL evaluation sweep")
+        };
+        Ok(canary_gate_mode)
+    };
+
+    let strict = CanaryThresholds {
+        min_passed_rooms: 6,
+        max_forced_close_turns: 0,
+    };
+    assert_eq!(mode(&[])?, CanaryGateMode::Disabled);
+    assert_eq!(
+        mode(&["--canary-gate", "--beam-width", "0"])?,
+        CanaryGateMode::GateOnly(strict)
+    );
+    assert_eq!(
+        mode(&["--canary-before-full"])?,
+        CanaryGateMode::BeforeFullSweep(strict)
+    );
+    assert_eq!(
+        mode(&[
+            "--canary-before-full",
+            "--canary-min-pass",
+            "0",
+            "--canary-max-forced-closes",
+            "2"
+        ])?,
+        CanaryGateMode::BeforeFullSweep(CanaryThresholds {
+            min_passed_rooms: 0,
+            max_forced_close_turns: 2
+        })
+    );
+    assert!(
+        mode(&["--canary-gate", "--canary-min-pass", "7"])
+            .unwrap_err()
+            .to_string()
+            .contains("--canary-min-pass must be in 0..=6")
+    );
+    Ok(())
+}
+
+#[test]
+fn canary_artifact_paths_reject_collisions_before_writing() -> anyhow::Result<()> {
+    use crate::NurseryCommandMode;
+
+    let parse = |args: &[&str]| -> anyhow::Result<NurseryCommandMode> {
+        let cli = LabCli::try_parse_from(
+            ["portia-lab", "nursery"]
+                .into_iter()
+                .chain(args.iter().copied()),
+        )?;
+        NurseryCommandMode::try_from_cli(cli.command)
+    };
+
+    let tmp = tempfile::tempdir()?;
+    let pending = tmp.path().join("create-on-run");
+    let report = pending.join("report.json");
+    let aliased = pending.join("../create-on-run/report.json");
+    let report = report.to_str().unwrap();
+    let aliased = aliased.to_str().unwrap();
+    for md in [report, aliased] {
+        let err = parse(&["--canary-gate", "--out-json", report, "--out-md", md]).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("--out-md conflicts with --out-json"),
+            "{err:#}"
+        );
+    }
+    assert!(!pending.exists());
+
+    // Ordinary nursery modes keep their existing output path handling.
+    parse(&["--out-json", report, "--out-md", aliased])?;
+
+    #[cfg(unix)]
+    {
+        use std::fs;
+
+        let source = tmp.path().join("source.json");
+        let linked = tmp.path().join("failures.jsonl");
+        fs::write(&source, b"unaltered input")?;
+        fs::hard_link(&source, &linked)?;
+        let source_path = source.to_str().unwrap();
+        let linked_path = linked.to_str().unwrap();
+        for other_flag in ["--load-bank-json", "--trace-jsonl"] {
+            let err = parse(&[
+                "--canary-before-full",
+                "--failures-jsonl",
+                linked_path,
+                other_flag,
+                source_path,
+            ])
+            .unwrap_err();
+            let message = err.to_string();
+            assert!(
+                message.contains("canary artifacts require separate paths"),
+                "{err:#}"
+            );
+            assert!(
+                message.contains("--failures-jsonl") && message.contains(other_flag),
+                "{err:#}"
+            );
+        }
+        assert_eq!(fs::read(&source)?, b"unaltered input");
+        assert_eq!(fs::read(&linked)?, b"unaltered input");
+    }
+    Ok(())
+}

@@ -307,6 +307,14 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
                 .map_or_else(|| "unbounded".to_string(), |bw| bw.to_string())
         );
         let _ = writeln!(out, "| **Worker Pool (`--jobs`)** | `{}` |", self.jobs);
+        if let Some(gate) = &self.canary_gate {
+            let decision = if gate.passed { "Passed" } else { "Rejected" };
+            let _ = writeln!(
+                out,
+                "| **Recorded canary gate decision** | {decision} ({}/{} rooms passed, {} forced thinking closes) |",
+                gate.passed_rooms, gate.scored_rooms, gate.forced_close_turns,
+            );
+        }
         let _ = writeln!(out, "| **Wall-Clock Elapsed** | `{} s` |", self.elapsed_sec);
         let _ = writeln!(out);
 

@@ -259,13 +259,33 @@ fn true_cpu_fitter_round_trip_seals_signed_native_residuals_and_rejects_crossed_
     let dir = tmp.path();
     let input = capture(dir, 12, false)?;
     let out = dir.join("manifest.json");
-    let run = compile(&input, &out, "release-sealed", &[]);
+    let scorecard_path = dir.join("sealed-scorecard.json");
+    let run = compile(&input, &out, "release-sealed", &["--scorecard-out-json", scorecard_path.to_str().unwrap()]);
     assert!(
         run.status.success(),
         "{}",
         String::from_utf8_lossy(&run.stderr)
     );
     let manifest = WireCartridgeManifestJson::from_json_str(&std::fs::read_to_string(&out)?)?;
+    let transaction = std::fs::read_dir(dir.join("manifest.json.fit"))?.next().unwrap()?.path();
+    let request = transaction.join("request.json");
+    let response = transaction.join("response.json");
+    let fit: serde_json::Value = serde_json::from_slice(&std::fs::read(&response)?)?;
+    let coefficients = transaction.join(fit["coefficients"]["path"].as_str().unwrap());
+    let alias = dir.join("coefficient-alias.json");
+    std::fs::hard_link(&coefficients, &alias)?;
+    let original = std::fs::read(&coefficients)?;
+    let second = dir.join("second-manifest.json");
+    for protected in [&coefficients, &alias] {
+        let rejected = compile(&input, &second, "release-sealed", &[
+            "--fit-request", request.to_str().unwrap(), "--fit-response", response.to_str().unwrap(),
+            "--scorecard-out-json", protected.to_str().unwrap(),
+        ]);
+        let stderr = String::from_utf8_lossy(&rejected.stderr);
+        assert!(!rejected.status.success() && stderr.contains("overwrites measured input"), "{stderr}");
+        assert!(!second.exists() && rejected.stdout.is_empty());
+        assert_eq!(std::fs::read(&coefficients)?, original);
+    }
     for slot in manifest.permanent_static.values().flatten() {
         for coefficient in slot
             .w_gate
@@ -286,6 +306,18 @@ fn true_cpu_fitter_round_trip_seals_signed_native_residuals_and_rejects_crossed_
     assert_eq!(receipt.worlds().fit.len(), 12);
     assert_eq!(receipt.worlds().guard.len(), 12);
     let bounds = &receipt.measurements["observed"];
+    let card: serde_json::Value = serde_json::from_slice(&std::fs::read(scorecard_path)?)?;
+    let observed = &card["stages"]["observed"];
+    assert_eq!(card["compilation_mode"], "release_sealed");
+    assert_eq!(observed["fit_worlds"], 12);
+    assert_eq!(observed["guard_worlds"], 12);
+    for bound in ["guard_lower_signed_write", "guard_owned_lower_signed_write", "guard_upper_off_l2",
+        "guard_uncommanded_upper_off_l2", "guard_max_background_l2", "guard_uncommanded_max_background_l2"] {
+        assert_eq!(observed[bound].as_f64(), Some(bounds[bound]));
+    }
+    assert_eq!(card["bf16_bisimulation"]["bisimulation_holds"], true);
+    assert_eq!(card["bf16_bisimulation"]["min_positive_chordal_cosine"].as_f64(),
+        manifest.bisimulation_receipt.as_ref().map(|r| r.min_positive_chordal_cosine));
     for role in ["on", "off"] {
         assert_eq!(bounds[&format!("guard_{role}_worlds")], 12.0);
         assert!(

@@ -69,6 +69,73 @@ fn command(mut cmd: Command) -> Result<Vec<u8>> {
     Ok(result.stdout)
 }
 
+/// Exercise the public report contract while an existing fixture pays for the compile.
+fn scorecard_compile(mut cmd: Command, output: &Path) -> Result<Value> {
+    let path = output.with_extension("scorecard.json");
+    let result = run_cpu(cmd.arg("--scorecard-out-json").arg(&path))?;
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    ensure!(result.status.success(), "{cmd:?}\n{stderr}");
+    ensure!(stderr.contains("stage\tdisposition\tfit worlds\tguard worlds\tgroup"));
+    let manifest = json_file(output)?;
+    let stdout = std::str::from_utf8(&result.stdout)?;
+    ensure!(stdout.lines().count() == 1 && stdout.ends_with('\n'));
+    let receipt: Value = serde_json::from_str(stdout)?;
+    ensure!(receipt == manifest["compilation"]);
+    let card = json_file(&path)?;
+    ensure!(card["schema_version"] == "portia-compile-scorecard-v1");
+    ensure!(card["compilation_mode"] == receipt["mode"]);
+    for key in ["plan_sha256", "capture_sha256", "executable_sha256", "fit_knobs_sha256"] {
+        ensure!(card[key] == receipt[key], "identity field {key}");
+    }
+    let stages = receipt["stages"].as_object().context("missing logical stages")?;
+    ensure!(card["declared_stages"] == stages.len());
+    for (name, disposition) in stages {
+        let row = &card["stages"][name];
+        ensure!(row["disposition"] == disposition["status"]);
+        if let Some(measured) = receipt["measurements"].get(name) {
+            ensure!(&row["physical_measurements"] == measured);
+            for metric in ["fit_margin_before", "fit_margin_after", "guard_margin_before", "guard_margin_after",
+                "guard_lower_signed_write", "guard_owned_lower_signed_write", "guard_upper_off_l2",
+                "guard_uncommanded_upper_off_l2", "guard_max_background_l2", "guard_uncommanded_max_background_l2"] {
+                ensure!(row[metric] == measured[metric], "{name}/{metric}");
+            }
+        }
+        if disposition["status"] == "fitted" {
+            for fold in ["fit", "guard"] {
+                ensure!(row[format!("{fold}_worlds")] == disposition["worlds"][fold].as_array().context("fold worlds")?.len());
+            }
+        }
+    }
+    let proof = &receipt["interference"];
+    ensure!(card["allocated_groups"] == proof["allocated_groups"]);
+    let omitted = proof["omitted_groups"].as_array().map_or(0, Vec::len);
+    ensure!(card["omitted_groups"] == omitted);
+    ensure!(card["fitted_groups"] == proof["allocated_groups"].as_u64().context("group count")? - omitted as u64);
+    for physical in proof["stages"].as_array().context("physical stages")? {
+        for group in physical["receiver_groups"].as_array().context("receivers")? {
+            let rows = card["stages"].as_object().context("logical rows")?;
+            ensure!(rows.values().any(|row| {
+                let batch = &row["physical_stages"][physical["stage_index"].to_string()];
+                batch["receiver_groups"].as_array().is_some_and(|groups| groups.contains(group))
+                    && batch["max_bf16_input_delta"] == physical["max_bf16_input_delta"]
+                    && batch["receiver_bound"] == physical["receiver_bound"]
+            }));
+        }
+    }
+    if let Some(bf16) = manifest.get("bisimulation_receipt") {
+        let summary = &card["bf16_bisimulation"];
+        for key in ["bisimulation_holds", "total_leaves_verified", "positive_rows_checked", "negative_rows_checked",
+            "min_positive_gate_pre_silu", "max_negative_gate_pre_silu", "min_positive_chordal_cosine",
+            "max_negative_swiglu_leak_l2", "leak_ceiling", "post_bf16_forbidden_leak_tan", "post_bf16_forbidden_leak_rad"] {
+            ensure!(summary[key] == bf16[key], "bf16 {key}");
+        }
+        for key in ["decoded_mode_matches", "mode_decode_checked"] {
+            ensure!(summary["mode_decode"][key] == bf16[key]);
+        }
+    } else { ensure!(card["bf16_bisimulation"].is_null()); }
+    Ok(card)
+}
+
 fn write_plan(capture: &Path, dir: &Path) -> Result<(PathBuf, CaptureHistory)> {
     let source = portia_sql::recipes::read_sql_capture(capture)?;
     let original: portia_sql::recipes::LoweredSqlCircuitPlan = serde_json::from_str(
@@ -631,7 +698,7 @@ fn postthink_stock_harvest_to_two_fits_and_verified_runtime() -> Result<()> {
         !output.exists() && !dir.join("two-stage.json.fit").exists(),
         "use a fresh PostThink smoke output directory"
     );
-    command(rapid(cli, &input, &checkpoint, &output))?;
+    scorecard_compile(rapid(cli, &input, &checkpoint, &output), &output)?;
     let manifest = WireCartridgeManifestJson::from_json_str(&fs::read_to_string(&output)?)?;
     let receipt = manifest
         .compilation
@@ -911,5 +978,41 @@ fn unmodified_postthink_sql_harvest_exports_and_loads_fitted_router() -> Result<
         hf["stock_mode_margin"],
         hf["installed_mode_margin"]
     );
+    Ok(())
+}
+
+#[test]
+fn scorecard_rejects_compile_artifact_aliases_before_fitting() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("capture");
+    let output = dir.path().join("manifest.json");
+    let checkpoint = dir.path().join("checkpoint");
+    fs::create_dir(&checkpoint)?;
+    fs::write(&input, b"untouched")?;
+    let link = dir.path().join("input-link");
+    fs::hard_link(&input, &link)?;
+    let cache = dir.path().join("new-cache");
+    let knobs = dir.path().join("fit-knobs");
+    let archive = dir.path().join("evidence/index");
+    fs::create_dir(archive.parent().unwrap())?;
+    fs::write(&archive, b"detached index")?;
+    fs::write(&knobs, b"operator knobs")?;
+    let symlink = dir.path().join("linked-knobs");
+    std::os::unix::fs::symlink(&knobs, &symlink)?;
+    let cli = Path::new(env!("CARGO_BIN_EXE_portia-cli"));
+    for candidate in [input.clone(), link, symlink, knobs.clone(), archive.clone(), output.clone(),
+        checkpoint.clone(), checkpoint.join("nested/result"), cache.clone(), cache.join("result"),
+        dir.path().join("manifest.json.fit"), dir.path().join("manifest.json.fit/run/response.json")] {
+        let result = rapid(cli, &input, &checkpoint, &output)
+            .arg("--fit-knobs").arg(&knobs)
+            .arg("--stage-archive").arg(&archive)
+            .arg("--stage-observation-cache").arg(&cache)
+            .arg("--scorecard-out-json").arg(candidate).output()?;
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        ensure!(!result.status.success() && stderr.contains("scorecard destination"), "{stderr}");
+        ensure!(result.stdout.is_empty());
+    }
+    ensure!(fs::read(&input)? == b"untouched" && !output.exists() && !cache.exists());
+    ensure!(fs::read(&knobs)? == b"operator knobs" && fs::read(&archive)? == b"detached index");
     Ok(())
 }

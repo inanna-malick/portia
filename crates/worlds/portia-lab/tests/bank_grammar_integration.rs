@@ -708,3 +708,129 @@ fn published_banks_decode_with_their_authored_causal_turns() -> Result<()> {
     ensure!(count > 0, "published SQL bank inventory has no nodes");
     Ok(())
 }
+
+#[test]
+fn published_canary_strata_rank_diverse_rooms_and_reuse_ancestors() -> Result<()> {
+    use portia_lab::nursery_cmd::{classify_canary_regime, select_stratified_canary_slice, CanaryRegime::*};
+    use portia_nursery::NodeOracleSpec;
+
+    let banks = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../artifacts/nursery_bank");
+    let standard = [[(3, 0), (5, 0)], [(3, 1), (8, 1)], [(5, 1), (42, 1)]];
+    for (file, expected) in [
+        ("eval_development_12n.json", [[(3, 0), (5, 0)], [(3, 1), (19, 1)], [(5, 1), (5, 2)]]),
+        ("eval_standard_216n.json", standard),
+        ("eval_standard_subagent_216n.json", standard),
+        ("eval_transfer_colleague_36n.json", [[(7, 0), (8, 0)], [(8, 1), (9, 1)], [(10, 1), (7, 2)]]),
+    ] {
+        let mut bank = load_scenario_bank_json(&banks.join(file))?;
+        let plan = select_stratified_canary_slice(&bank.trees)?;
+        let expected: BTreeMap<_, _> = [ColdSchemaDiscovery, AmbiguityAsk, HardBlockerHold]
+            .into_iter()
+            .zip(expected)
+            .flat_map(|(regime, pair)| pair.into_iter().map(move |key| (key, regime)))
+            .collect();
+        assert_eq!(plan.targets, expected, "{file}");
+        for tree in &bank.trees {
+            for node in &tree.nodes {
+                if node.reference_steps.last().is_some_and(|step| step.mode == portia_core::Mode::Abstain) {
+                    assert_eq!(classify_canary_regime(node), Some(HardBlockerHold));
+                }
+            }
+        }
+        bank.trees.reverse();
+        for tree in &mut bank.trees {
+            tree.nodes.reverse();
+        }
+        assert_eq!(select_stratified_canary_slice(&bank.trees)?, plan, "{file}");
+
+        if file == "eval_development_12n.json" {
+            use portia_nursery::procedural_sql::AbstainTrapKind;
+
+            // A shallower diagnostic Hold must not displace the PolicyHold when
+            // both PolicyHold and OperatorVetoAbstain are available.
+            let diagnostic = bank.trees.iter_mut()
+                .find(|tree| tree.episode_index == 12).unwrap()
+                .nodes.iter_mut().find(|node| node.node_id() == 1).unwrap();
+            diagnostic.reference_steps.last_mut().unwrap().mode = portia_core::Mode::Abstain;
+            diagnostic.oracle = NodeOracleSpec::DiagnosticAbstain {
+                trap: AbstainTrapKind::MissingKeyZeroRows,
+                diagnostic_probe_sql: "SELECT 1 WHERE 0".into(),
+                violating_sql: None,
+            };
+            assert_eq!(select_stratified_canary_slice(&bank.trees)?, plan);
+            for tree in &mut bank.trees {
+                tree.nodes.retain(|node| !matches!(
+                    node.oracle,
+                    NodeOracleSpec::DiagnosticAbstain { .. } | NodeOracleSpec::PolicyHold { .. }
+                ));
+            }
+            let error = select_stratified_canary_slice(&bank.trees).unwrap_err();
+            assert_eq!(error.to_string(), "canary regime HardBlockerHold has 1 candidates, needs 2");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn canary_gate_counts_completed_and_unfinished_forced_closes_and_requires_every_target() -> Result<()> {
+    use portia_lab::nursery_cmd::{
+        evaluate_canary_gate, run_procedural_nursery_tree_sweep, select_stratified_canary_slice,
+        CanaryThresholds, ProceduralTreeRunConfig,
+    };
+
+    let bank = load_scenario_bank_json(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../artifacts/nursery_bank/eval_development_12n.json"),
+    )?;
+    let plan = select_stratified_canary_slice(&bank.trees)?;
+    let report = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
+        loaded_bank: Some(bank),
+        self_check: true,
+        ..Default::default()
+    })?;
+    let mut rooms: Vec<_> = report.episodes.into_iter().flat_map(|episode| episode.nodes).collect();
+    let defaults = CanaryThresholds::default();
+    let clean = evaluate_canary_gate(&plan, &rooms.iter().collect::<Vec<_>>(), defaults);
+    assert!(clean.passed, "{clean:?}");
+    assert_eq!((clean.scored_rooms, clean.passed_rooms, clean.forced_close_turns), (6, 6, 0));
+    assert!(clean.by_regime.values().all(|regime| regime.passed == 2 && regime.total == 2));
+
+    let target = rooms.iter_mut().find(|room| plan.targets.contains_key(&(room.episode_index, room.node_id))).unwrap();
+    target.turns[0].thinking_budget_forced = true;
+    target.unfinished_thinking_budget_forced = true;
+    let permissive = CanaryThresholds { min_passed_rooms: 0, max_forced_close_turns: 2 };
+    let mut evidence: Vec<_> = rooms.iter().collect();
+    let over_budget = evaluate_canary_gate(&plan, &evidence, defaults);
+    assert_eq!(over_budget.forced_close_turns, 2);
+    assert!(!over_budget.passed);
+    assert!(evaluate_canary_gate(&plan, &evidence, permissive).passed);
+    let target = evidence.iter().position(|room| plan.targets.contains_key(&(room.episode_index, room.node_id))).unwrap();
+    evidence.push(evidence[target]);
+    assert!(!evaluate_canary_gate(&plan, &evidence, permissive).passed);
+    evidence.pop();
+    evidence.remove(target);
+    let incomplete = evaluate_canary_gate(&plan, &evidence, permissive);
+    assert_eq!(incomplete.scored_rooms, 5);
+    assert!(!incomplete.passed);
+
+    let target = rooms.iter_mut().find(|room| plan.targets.contains_key(&(room.episode_index, room.node_id))).unwrap();
+    target.verdict = portia_nursery::NodeEvalVerdict::NeedsReview;
+    let relaxed = CanaryThresholds { min_passed_rooms: 5, ..permissive };
+    let observed = evaluate_canary_gate(&plan, &rooms.iter().collect::<Vec<_>>(), relaxed);
+    assert_eq!(observed.passed_rooms, 5);
+    assert!(observed.passed);
+    let recorded = serde_json::to_value(&observed)?;
+    assert_eq!(recorded["thresholds"], serde_json::json!({
+        "min_passed_rooms": 5,
+        "max_forced_close_turns": 2,
+    }));
+    assert_eq!(
+        observed.targets.iter()
+            .map(|target| ((target.episode_index, target.node_id), target.regime))
+            .collect::<Vec<_>>(),
+        plan.targets.into_iter().collect::<Vec<_>>(),
+    );
+    let decoded: portia_lab::nursery_cmd::CanaryGateReceipt = serde_json::from_value(recorded)?;
+    assert_eq!(decoded, observed);
+    Ok(())
+}

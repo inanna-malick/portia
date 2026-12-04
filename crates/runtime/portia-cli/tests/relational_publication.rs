@@ -316,7 +316,8 @@ fn relational_publication(online: bool, cached: bool) -> Result<()> {
         verify_selected_bus_publication(&warm_path, plan.circuit.as_ref().context("registered bus")?)?;
         command.arg("--stage-observation-cache").arg(&cache);
     }
-    let output = command.args(["--fit-device", "cpu"]).output()?;
+    let scorecard_path = root.join("scorecard.json");
+    let output = command.args(["--fit-device", "cpu", "--scorecard-out-json"]).arg(&scorecard_path).output()?;
     assert!(
         output.status.success(),
         "{}",
@@ -330,6 +331,24 @@ fn relational_publication(online: bool, cached: bool) -> Result<()> {
         .measurements["relation"];
     assert_eq!(report["fit_worlds"], 6.0);
     assert_eq!(report["guard_worlds"], 3.0);
+    let scorecard: serde_json::Value = serde_json::from_slice(&fs::read(scorecard_path)?)?;
+    let relation = &scorecard["stages"]["relation"];
+    let receivers = relation["receiver_groups"].as_object().context("joint physical receivers")?;
+    assert_eq!(receivers.len(), 6);
+    if online {
+        let physical = manifest.compilation.as_ref().and_then(|r| r.interference.as_ref()).context("measured fit stages")?;
+        for id in receivers.values() {
+            let id = id.as_u64().context("group ID")? as usize;
+            let stage = physical.stages.iter().find(|s| s.receiver_groups.contains(&id)).context("measured receiver")?;
+            let measurement = &relation["physical_stages"][stage.stage_index.to_string()];
+            assert_eq!(measurement["max_bf16_input_delta"].as_f64(), Some(stage.max_bf16_input_delta));
+            assert_eq!(measurement["receiver_bound"].as_f64(), Some(stage.receiver_bound));
+            assert!(measurement["receiver_groups"].as_array().unwrap().contains(&json!(id)));
+        }
+    }
+    for metric in ["fit_margin_before", "fit_margin_after", "guard_margin_before", "guard_margin_after"] {
+        assert_eq!(relation[metric].as_f64(), Some(report[metric]));
+    }
     for fold in ["fit", "guard"] {
         assert!(
             report[&format!("{fold}_margin_after")] > report[&format!("{fold}_margin_before")],
@@ -389,8 +408,22 @@ fn relational_publication(online: bool, cached: bool) -> Result<()> {
         let response: serde_json::Value = serde_json::from_slice(&fs::read(joint.join("response.json"))?)?;
         let tensor = response["sidecar"]["path"].as_str().context("missing joint response tensor")?;
         let published = root.join("replayed.json");
-        let replay = run(&published).args(["--fit-device", "cpu", "--stage-archive"]).arg(&index).output()?;
+        if cached {
+            let member = joint.join("observation.json");
+            let before = fs::read(&member)?;
+            let rejected = run(&published).args(["--fit-device", "cpu", "--stage-archive"]).arg(&index)
+                .arg("--scorecard-out-json").arg(&member).output()?;
+            assert!(!rejected.status.success());
+            assert!(String::from_utf8_lossy(&rejected.stderr).contains("aliases detached archive member"));
+            assert_eq!(fs::read(member)?, before);
+            assert!(!published.exists());
+        }
+        let replay_card = moved.join("scorecard.json");
+        let replay = run(&published).args(["--fit-device", "cpu", "--stage-archive"]).arg(&index)
+            .arg("--scorecard-out-json").arg(&replay_card).output()?;
         assert!(replay.status.success(), "{}", String::from_utf8_lossy(&replay.stderr));
+        let replay_scorecard: serde_json::Value = serde_json::from_slice(&fs::read(&replay_card)?)?;
+        assert_eq!(replay_scorecard["stages"]["relation"]["physical_measurements"], relation["physical_measurements"]);
         let rebuilt = WireCartridgeManifestJson::from_json_str(&fs::read_to_string(published)?)?;
         assert_eq!(manifest.physical_executable_sha256()?, rebuilt.physical_executable_sha256()?);
         for name in ["request.json", "response.json", "observation.json", "observed-request.json", tensor] {

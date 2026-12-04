@@ -1,6 +1,7 @@
 //! Builder, provenance fingerprint, and plain `JSON-RPC 2.0` session server subcommands.
 
 mod placement;
+mod scorecard;
 mod fit;
 pub use fit::pin_projection::verify_stage_forward;
 
