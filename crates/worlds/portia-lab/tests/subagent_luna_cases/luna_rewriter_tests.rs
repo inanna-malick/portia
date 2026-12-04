@@ -537,6 +537,7 @@ for line in sys.stdin:
         max_depth: 1,
         jobs: 1,
         self_check: false,
+        structural_only: true,
         rewriter: Some(SharedRewriteTransport::new(mock_fail, "gpt-5.3-codex-spark")),
         luna_concurrency: 2,
         run_coroner: true,

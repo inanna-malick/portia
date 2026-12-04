@@ -201,6 +201,7 @@ for line in sys.stdin:
         max_depth: 1,
         jobs: 1,
         self_check: false,
+        structural_only: true,
         ..ProceduralTreeRunConfig::default()
     });
     assert!(
@@ -253,6 +254,7 @@ for line in sys.stdin:
         max_depth: 1,
         jobs: 1,
         self_check: false,
+        structural_only: true,
         ..ProceduralTreeRunConfig::default()
     })
     .expect("matching CustomShellStdio digest must succeed");
@@ -347,6 +349,7 @@ for line in sys.stdin:
     let report = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
         cartridge: portia_core::CartridgeRequestSpec::UnpatchedBase,
         self_check: false,
+        structural_only: true,
         worker_cmd: Some(format!("python3 {:?}", worker_py)),
         only_episode: Some(0),
         only_node: Some(0),
