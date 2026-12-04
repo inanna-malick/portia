@@ -8,7 +8,7 @@ use portia_sql_types::EpistemicRuleTag;
 use half::bf16;
 use portia_core::Mode;
 use portia_nursery::procedural_sql::{
-    replay_lineage_on_live_driver,
+    replay_reference_capture_prefixes,
     ScenarioBranchNode, ScenarioBranchTree, StepHarvestRole,
 };
 use serde_json::json;
@@ -156,7 +156,7 @@ fn classify_dml_verb_dim(payload: &str) -> usize {
 }
 
 /// Build a mock stdio worker command backed by an exact `(normalized_prefix_wire -> (rule_idx, write_verb_dim))`
-/// table derived directly from `portia_nursery::procedural_sql::replay_lineage_on_live_driver`.
+/// table derived directly from `portia_nursery::procedural_sql::replay_reference_capture_prefixes`.
 pub(in crate::nursery_cmd::tests) fn write_procedural_oracle_worker_for_trees(
     dir: &Path,
     checkpoint: &Path,
@@ -176,7 +176,7 @@ pub(in crate::nursery_cmd) fn write_procedural_oracle_worker_for_rooms<'a>(
     let mut payloads = std::collections::BTreeSet::new();
 
     for (tree, node) in rooms {
-        let receipt = replay_lineage_on_live_driver(tree, node.node_id())
+        let prefixes = replay_reference_capture_prefixes(tree, node.node_id())
             .expect("procedural calibration lineage must replay");
         let harvested_payloads: Vec<(EpistemicRuleTag, &str)> = node
             .reference_steps
@@ -186,8 +186,8 @@ pub(in crate::nursery_cmd) fn write_procedural_oracle_worker_for_rooms<'a>(
                 _ => None,
             })
             .collect();
-        let tail_start = receipt.harvested_prefixes.len() - harvested_payloads.len();
-        for ((rule_a, prefix_wire, _), (rule_b, payload)) in receipt.harvested_prefixes[tail_start..]
+        let tail_start = prefixes.len() - harvested_payloads.len();
+        for ((rule_a, prefix_wire, _), (rule_b, payload)) in prefixes[tail_start..]
             .iter()
             .zip(harvested_payloads)
         {

@@ -492,18 +492,13 @@ fn harvest_trajectory(
     variant: CalibrationTrajectoryVariant,
     steps: &[ReferenceTurnStep],
 ) -> Result<()> {
-    use crate::nursery_cmd::scenario_tree::node_runner::{
-        changes_session_access, node_write_policy, warm_driver_for_node,
-    };
-    use portia_nursery::procedural_sql::ObservationForkFamily;
-    // Both arms of the permission isobar start at the socket. In regular
-    // reference rooms only an access change ends the previous KV session.
-    let starts_session = |node: &ScenarioBranchNode| changes_session_access(tree, node)
-        || node.scenario.observation_fork.is_some_and(|f| f.family == ObservationForkFamily::SessionAccess);
-    let session_start = if starts_session(target) {
+    use crate::nursery_cmd::scenario_tree::node_runner::{node_write_policy, warm_driver_for_node};
+    use portia_nursery::procedural_sql::starts_reference_capture_session;
+
+    let session_start = if starts_reference_capture_session(tree, target) {
         ancestors.len()
     } else {
-        ancestors.iter().rposition(|node| starts_session(node)).unwrap_or(0)
+        ancestors.iter().rposition(|node| starts_reference_capture_session(tree, node)).unwrap_or(0)
     };
     let opening = ancestors.get(session_start).copied().unwrap_or(target);
     let backend = portia_nursery::procedural_sql::open_node_pre_state_backend(&tree.world, opening)?;

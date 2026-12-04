@@ -348,15 +348,58 @@ pub fn replay_lineage_on_database(tree: &ScenarioBranchTree, node_id: usize, see
     replay_lineage_checking_target_steps_on(tree, node_id, seed, |_, _, _| Ok(()))
 }
 
+/// Permission contrast arms must start at their own socket, even when an
+/// arm agrees with its scenario parent. Ordinary live evaluation does not
+/// isolate such same-access children.
+pub fn starts_reference_capture_session(tree: &ScenarioBranchTree, node: &ScenarioBranchNode) -> bool {
+    node.parent_node_id().is_none_or(|id| tree.nodes[id].session.access_mode != node.session.access_mode)
+        || node.scenario.observation_fork.is_some_and(|fork| {
+            fork.family == super::ObservationForkFamily::SessionAccess
+        })
+}
+
+/// Reconstruct the model-visible reference session for acquisition fixtures.
+/// The opening room's database and discovery come from its declared entering
+/// state, and only turns since that opening are present in the prefix.
+pub fn replay_reference_capture_prefixes(
+    tree: &ScenarioBranchTree, node_id: usize,
+) -> Result<Vec<(EpistemicRuleTag, String, Option<ReadPurpose>)>> {
+    let lineage = tree.lineage_to(node_id)?;
+    let start = lineage.iter().rposition(|node| starts_reference_capture_session(tree, node))
+        .context("reference capture lacks a session opening")?;
+    Ok(replay_reference_lineage(
+        tree, node_id, &lineage[start..], |node| open_node_pre_state_backend(&tree.world, node),
+        |_, _, _| Ok(()),
+    )?.harvested_prefixes)
+}
+
 fn replay_on_target(
     tree: &ScenarioBranchTree, node_id: usize, target: DbTarget,
+    check: impl FnMut(
+        &mut portia_sql::session::LiveSqlSessionDriver,
+        usize,
+        &ReferenceTurnStep,
+    ) -> Result<()>,
+) -> Result<LineageReplayReceipt> {
+    replay_reference_lineage(tree, node_id, &tree.lineage_to(node_id)?, |node| {
+        // The private fork retains the writes produced by trusted ancestor replay.
+        let backend = SqlxMultiDbBackend::open(target.clone())?;
+        apply_turn_world_events_to_backend(&backend, node)?;
+        Ok(backend)
+    }, check)
+}
+
+fn replay_reference_lineage(
+    tree: &ScenarioBranchTree,
+    node_id: usize,
+    lineage: &[&ScenarioBranchNode],
+    open: impl Fn(&ScenarioBranchNode) -> Result<SqlxMultiDbBackend>,
     mut check: impl FnMut(
         &mut portia_sql::session::LiveSqlSessionDriver,
         usize,
         &ReferenceTurnStep,
     ) -> Result<()>,
 ) -> Result<LineageReplayReceipt> {
-    let lineage = tree.lineage_to(node_id)?;
     let mut current = None::<portia_sql::session::LiveSqlSessionDriver>;
     let mut wire = String::new();
     let mut harvested_prefixes = Vec::new();
@@ -372,12 +415,9 @@ fn replay_on_target(
             } else {
                 SessionWritePolicy::ConfirmWrites
             };
-            // The private fork retains the writes produced by trusted ancestor replay.
-            let backend = SqlxMultiDbBackend::open(target.clone())?;
-            apply_turn_world_events_to_backend(&backend, node)?;
-            let mut driver = portia_sql::session::LiveSqlSessionDriver::from_backend(backend, policy)?;
+            let mut driver = portia_sql::session::LiveSqlSessionDriver::from_backend(open(node)?, policy)?;
             driver.set_interaction_channel(tree.channel);
-            if wave_idx > 0 {
+            if node.depth() > 0 {
                 let memory = &node.transition.entering.memory;
                 if memory.catalog_discovered {
                     let probe = driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!());
