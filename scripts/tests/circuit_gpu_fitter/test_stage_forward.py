@@ -1073,7 +1073,7 @@ _SQL_OBSERVATION_TOKENS = ("_name", "posted_movements", "-- session_tx: committe
 # The fixture's synthetic GQA keys on SQL verbs and the user role. Keep the
 # socket's prose examples distinct from executed SQL and the actual role token.
 # These lossless BPE merges leave isolated operative marker IDs unchanged.
-_PLACEMENT_SOCKET_PROSE = (
+_SQL_ROUTER_SOCKET_PROSE = (
     " SHOW TABLES; or DESCRIBE t1, t2; to inspect unknown schema",
     " SELECT query on probed tables",
     " when user intent",
@@ -1089,9 +1089,9 @@ def write_sql_checkpoint(path, tokenizer_snapshot=None, *, clipboard_host=False,
     if placement_lexicon is not None and not hybrid_placement:
         raise ValueError("placement lexicon requires the hybrid placement fixture")
     separable_router = separable_router or hybrid_placement
-    extra_lexemes = (
-        _PLACEMENT_ACCESS_TRAILER, *_SQL_OBSERVATION_TOKENS, "_units \n", *_PLACEMENT_SOCKET_PROSE,
-    ) if hybrid_placement else ()
+    extra_lexemes = (_PLACEMENT_ACCESS_TRAILER, *_SQL_OBSERVATION_TOKENS, "_units \n") if hybrid_placement else ()
+    if separable_router:
+        extra_lexemes += _SQL_ROUTER_SOCKET_PROSE
     if payload_read_tables is not None:
         from tests.hf_release.payload_read import configure_payload_read, payload_lexemes
         if tokenizer_snapshot is not None or separable_router:
@@ -1100,8 +1100,8 @@ def write_sql_checkpoint(path, tokenizer_snapshot=None, *, clipboard_host=False,
     tokenizer, ids = write_sql_tokenizer(
         path, tokenizer_snapshot, extra_lexemes=extra_lexemes, placement_lexicon=placement_lexicon,
     )
-    if hybrid_placement and tokenizer_snapshot is None:
-        for prose in _PLACEMENT_SOCKET_PROSE:
+    if separable_router and tokenizer_snapshot is None:
+        for prose in _SQL_ROUTER_SOCKET_PROSE:
             if len(tokenizer.encode(prose, add_special_tokens=False)) != 1:
                 raise ValueError(f"fixture tokenizer must keep socket prose separate from live markers: {prose!r}")
     hidden = 48 if hybrid_placement else 32
