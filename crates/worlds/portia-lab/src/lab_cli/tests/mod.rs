@@ -9,6 +9,22 @@ fn worker_sharing_controls_both_sql_evaluation_and_reference_capture() -> anyhow
     use crate::{NurseryCommandMode, WorkerSharing};
 
     for args in [&[][..], &["--oracle-capture-out", "capture.json"][..]] {
+        for (sharing_arg, expected_sharing) in [
+            ("auto", WorkerSharing::Auto),
+            ("frontier-batch", WorkerSharing::FrontierBatch),
+        ] {
+            for (flags, expected_jobs) in [(&[][..], None), (&["--jobs", "1"][..], Some(1))] {
+                let cli = LabCli::try_parse_from(["portia-lab", "nursery", "--worker-sharing", sharing_arg]
+                    .into_iter().chain(args.iter().chain(flags).copied()))?;
+                match NurseryCommandMode::try_from_cli(cli.command)? {
+                    NurseryCommandMode::EvalSweep { jobs, worker_sharing, .. }
+                    | NurseryCommandMode::HarvestOracleCapture { jobs, worker_sharing, .. } => {
+                        assert_eq!((jobs, worker_sharing), (expected_jobs, expected_sharing));
+                    }
+                    mode => panic!("unexpected nursery mode {mode:?}"),
+                }
+            }
+        }
         for (flags, expected, batch_size) in [
             (&[][..], WorkerSharing::Auto, None),
             (&["--worker-sharing", "shared-vram"][..], WorkerSharing::SharedVram, None),
@@ -20,7 +36,7 @@ fn worker_sharing_controls_both_sql_evaluation_and_reference_capture() -> anyhow
             match NurseryCommandMode::try_from_cli(cli.command)? {
                 NurseryCommandMode::EvalSweep { jobs, worker_sharing, max_batch_size, .. }
                 | NurseryCommandMode::HarvestOracleCapture { jobs, worker_sharing, max_batch_size, .. } => {
-                    assert_eq!((jobs, worker_sharing, max_batch_size), (3, expected, batch_size));
+                    assert_eq!((jobs, worker_sharing, max_batch_size), (Some(3), expected, batch_size));
                 }
                 mode => panic!("unexpected nursery mode {mode:?}"),
             }
@@ -28,6 +44,7 @@ fn worker_sharing_controls_both_sql_evaluation_and_reference_capture() -> anyhow
     }
     assert!(LabCli::try_parse_from(["portia-lab", "nursery", "--worker-sharing", "invalid"]).is_err());
     assert!(LabCli::try_parse_from(["portia-lab", "nursery", "--max-batch-size", "0"]).is_err());
+    assert!(LabCli::try_parse_from(["portia-lab", "nursery", "--jobs", "0"]).is_err());
     Ok(())
 }
 
@@ -238,7 +255,7 @@ fn cli_nursery_is_the_single_unified_subcommand_and_parses_branching_scale_band_
     assert!(out_json.is_none());
     assert!(oracle_capture_out.is_none());
     assert!(target_layer.is_none());
-    assert_eq!(jobs, 1);
+    assert_eq!(jobs, None);
 
     // 2. `--self-check`, `--scale-band sweet-spot`, `--seed`, `--only-episode`, `--only-node`:
     let replay_cli = LabCli::try_parse_from([
@@ -294,7 +311,7 @@ fn cli_nursery_is_the_single_unified_subcommand_and_parses_branching_scale_band_
     assert_eq!(branch_factor, Some(3));
     assert_eq!(user_turns, Some(4));
     assert!(blind_schema);
-    assert_eq!(jobs, 4);
+    assert_eq!(jobs.map(std::num::NonZeroUsize::get), Some(4));
     assert_eq!(
         failures_jsonl.as_deref(),
         Some(Path::new("/tmp/nursery_failures.jsonl"))
@@ -357,7 +374,7 @@ fn cli_nursery_is_the_single_unified_subcommand_and_parses_branching_scale_band_
     assert_eq!(user_turns, Some(6));
     assert_eq!(max_nodes, 600);
     assert_eq!(luna_concurrency, 12);
-    assert_eq!(jobs, 3);
+    assert_eq!(jobs.map(std::num::NonZeroUsize::get), Some(3));
     assert!(coroner);
 }
 

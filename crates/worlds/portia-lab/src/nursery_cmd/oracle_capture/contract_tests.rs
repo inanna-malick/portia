@@ -87,7 +87,7 @@ fn capture_protocol_rejects_conflicts_beyond_the_first_worker_even_if_styles_mat
 #[test]
 fn oracle_rule_enum_wire_serde_is_bijective_over_all_rules() {
     assert_eq!(EpistemicRuleTag::ALL.len(), 21);
-    assert_eq!(OracleCaptureHarvestConfig::default().jobs, 1);
+    assert_eq!(OracleCaptureHarvestConfig::default().jobs, None);
     assert_eq!(
         OracleCaptureHarvestConfig::default().seed,
         DEFAULT_ORACLE_CAPTURE_SEED
@@ -301,7 +301,9 @@ fn starter_readout_uses_checkpoint_tokens_and_rejects_multi_token_starters() {
 fn assemble_obligations_disambiguates_shared_router_stems_and_deduplicates_competitor_by_row() {
     use super::harvester::OnPolicyOracleHarvester;
     use super::obligations::assemble_oracle_obligations;
+    use super::procedural::rollout::Rows;
     use portia_compiler::cartridge_compile::SlotRange;
+    use portia_compiler::lowering::CaptureBankSpan;
     use portia_core::bpe::TOKEN_NEWLINE;
     use portia_core::{CartridgeBank, TokenId, WireBankKey};
 
@@ -338,7 +340,7 @@ fn assemble_obligations_disambiguates_shared_router_stems_and_deduplicates_compe
         h.groups.get_mut(&rule).unwrap().push(idx);
     }
 
-    // ModePayload(Read) CloseTag[0] with duplicate activation_key rows (`p0` == `p1_dup`):
+    // ModePayload(Read) CloseTag[0] with two measurements of the same cursor:
     let pay_pos = vec![0.0, 2.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0];
     let p0 = push(pay_pos.clone(), CartridgeBank::ModePayload(Mode::Read));
     let p_guard = push(pay_pos.clone(), CartridgeBank::ModePayload(Mode::Read));
@@ -358,7 +360,7 @@ fn assemble_obligations_disambiguates_shared_router_stems_and_deduplicates_compe
             (p1_dup, 777),
         ]);
 
-    // ModePlan(Read) close with duplicate activation_key rows (`m0` == `m1_dup`):
+    // ModePlan(Read) close with two measurements of the same cursor:
     let plan_pos = vec![0.0, 0.0, 4.0, 5.0, 0.0, 0.0, 0.0, 0.0];
     let m0 = push(plan_pos.clone(), CartridgeBank::ModePlan(Mode::Read));
     let m_guard = push(plan_pos.clone(), CartridgeBank::ModePlan(Mode::Read));
@@ -377,9 +379,25 @@ fn assemble_obligations_disambiguates_shared_router_stems_and_deduplicates_compe
     h.row_trajectory_ids[m_guard] = 1;
     h.router_background_rows.extend([p0, p1_dup, p_guard]);
 
+    let mut rollouts = Rows::default();
+    for (rows, bank, rule) in [
+        ([r_canon_shared, r_warm_shared], CartridgeBank::OrientTrunk, EpistemicRuleTag::R3bReadOnFollowupPrompt),
+        ([p0, p1_dup], CartridgeBank::ModePayload(Mode::Read), EpistemicRuleTag::R3bReadOnFollowupPrompt),
+        ([m0, m1_dup], CartridgeBank::ModePlan(Mode::Read), EpistemicRuleTag::R3bReadOnFollowupPrompt),
+    ] {
+        for row in rows {
+            synthetic_cursor_source(&mut rollouts, row, "synthetic", 0, rule, vec![CaptureBankSpan {
+                requested_bank: bank,
+                bank,
+                token_ids: vec![0],
+            }]);
+        }
+    }
+
     let tokenizer = lark_bpe_proptest::TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap();
     let assembled = assemble_oracle_obligations(
         &h,
+        &rollouts,
         portia_nursery::InteractionChannel::HumanColleague,
         22,
         32,
@@ -440,6 +458,128 @@ fn assemble_obligations_disambiguates_shared_router_stems_and_deduplicates_compe
     assert_eq!(pay_ob.slots, SlotRange::pair(32 + 42));
     assert_eq!(plan_ob.slots, SlotRange::pair(32 + 42));
 
+}
+
+fn synthetic_cursor_source(
+    rollouts: &mut super::procedural::rollout::Rows,
+    row: usize,
+    tree_id: &str,
+    node_id: usize,
+    warranted: EpistemicRuleTag,
+    spans: Vec<portia_compiler::lowering::CaptureBankSpan>,
+) {
+    use portia_compiler::cartridge_compile::gpu_fit::{RolloutRowSource, SqlRolloutGate};
+
+    let report = format!("{:064x}", row + 1);
+    let bank = "a".repeat(64);
+    rollouts.reports.insert(report.clone(), bank.clone());
+    rollouts.by_row.insert(row, (RolloutRowSource {
+        report_sha256: report,
+        bank_sha256: bank,
+        transcript_sha256: format!("{:064x}", row + 20),
+        additional_report_transcripts: Default::default(),
+        pre_action_sqlite_sha256: "b".repeat(64),
+        tree_id: tree_id.into(),
+        node_id,
+        turn_index: 0,
+        gate: SqlRolloutGate::SettledRead,
+        attempted: Mode::Read,
+        warranted,
+    }, spans));
+}
+
+#[test]
+fn authenticated_cursor_selects_earliest_measurement_without_discarding_signed_sources() -> anyhow::Result<()> {
+    use super::harvester::OnPolicyOracleHarvester;
+    use super::obligations::assemble_oracle_obligations;
+    use super::procedural::{build_procedural_work_units, fit_evidence, rollout::Rows};
+    use portia_compiler::cartridge_compile::gpu_fit::EvidenceRole;
+    use portia_compiler::lowering::CaptureBankSpan;
+    use portia_core::{CartridgeBank as Bank, QwenTurnWireStyle, WireBankKey};
+    use portia_nursery::procedural_sql::{calibration_corpus_for_channel, InteractionChannel};
+
+    let channel = InteractionChannel::HumanColleague;
+    let trees = calibration_corpus_for_channel(channel, None, 2, DEFAULT_ORACLE_CAPTURE_SEED, None);
+    let (units, _, _) =
+        build_procedural_work_units(channel, None, 2, 0, Some(&trees), None, 1, false)?;
+    let first = &units[0];
+    let other = units.iter()
+        .find(|unit| unit.fold.world_id != first.fold.world_id)
+        .expect("two independent calibration worlds");
+    let tokenizer = super::checkpoint::synthetic_router_tokenizer(&[])?;
+    let mut harvester = OnPolicyOracleHarvester::new_merge_sink(&tokenizer, None, 22, 2, 16)?;
+    let mut rollouts = Rows::default();
+    let rule = EpistemicRuleTag::R3bReadOnFollowupPrompt;
+    let prefix = |early_token, requested, effective| vec![
+        CaptureBankSpan {
+            requested_bank: requested,
+            bank: effective,
+            token_ids: vec![early_token],
+        },
+        CaptureBankSpan {
+            requested_bank: Bank::OrientTrunk,
+            bank: Bank::OrientTrunk,
+            token_ids: vec![85],
+        },
+    ];
+    let base = prefix(65, Bank::ThinkingStance, Bank::Base);
+    let cases = [
+        (first, Bank::OrientTrunk, base.clone(), 1.0),
+        (first, Bank::OrientTrunk, base.clone(), f64::from_bits(1.0f64.to_bits() + 1)),
+        (first, Bank::OrientTrunk, prefix(66, Bank::ThinkingStance, Bank::Base), 1.0),
+        (first, Bank::OrientTrunk, prefix(65, Bank::ThinkingStance, Bank::ThinkingStance), 1.0),
+        (first, Bank::OrientTrunk, prefix(65, Bank::Base, Bank::Base), 1.0),
+        (other, Bank::OrientTrunk, base.clone(), 1.0),
+        (first, Bank::ModePayload(Mode::Read), base, 1.0),
+    ];
+    let physical_row_count = cases.len() + EpistemicRuleTag::ALL.len() - 1;
+    for (row, (unit, readout, spans, value)) in cases.into_iter().enumerate() {
+        harvester.pre_rows.push(vec![value, 0.0]);
+        harvester.res_rows.push(vec![value, 2.0]);
+        harvester.row_trajectory_ids.push(unit.fold.world_id);
+        harvester.row_banks.push(WireBankKey(readout));
+        harvester.row_token_ids.push(82);
+        synthetic_cursor_source(&mut rollouts, row, &unit.tree.tree_id, unit.node_ids[0], rule, spans);
+    }
+    // Reversed registration keeps the representative tied to physical capture order.
+    harvester.groups.get_mut(&rule).unwrap().extend([6, 5, 4, 3, 2, 1, 0]);
+    for other_rule in EpistemicRuleTag::ALL.into_iter().filter(|&other| other != rule) {
+        let row = harvester.pre_rows.len();
+        harvester.pre_rows.push(vec![row as f64, 3.0]);
+        harvester.res_rows.push(vec![row as f64, 4.0]);
+        harvester.row_trajectory_ids.push(first.fold.world_id);
+        harvester.row_banks.push(WireBankKey(Bank::OrientTrunk));
+        harvester.row_token_ids.push(82);
+        harvester.groups.get_mut(&other_rule).unwrap().push(row);
+    }
+
+    let plan = test_plan("Qwen/Qwen3.5-4B-Base", 22, QwenTurnWireStyle::PreThinkWithPlan);
+    let assembled = assemble_oracle_obligations(&harvester, &rollouts, channel, 22, 32, 128, &plan, &tokenizer)?;
+    let expected = [0, 2, 3, 4, 5, 6];
+    let obligation = assembled.obligations.iter().find(|ob| ob.obligation_id == rule.as_str()).unwrap();
+    assert_eq!(obligation.positive_prompt_indices, expected);
+    assert_eq!(assembled.positive_router_rows[&1], 0);
+    assert_ne!(harvester.pre_rows.row(0)?.to_vec(), harvester.pre_rows.row(1)?.to_vec());
+    assert_ne!(harvester.res_rows.row(0)?.to_vec(), harvester.res_rows.row(1)?.to_vec());
+    assert_eq!(harvester.pre_rows.len(), physical_row_count);
+    assert_eq!(harvester.res_rows.len(), physical_row_count);
+
+    let evidence = fit_evidence(&units, &harvester, &assembled.obligations, &plan, &Default::default(), Vec::new(), &rollouts)?;
+    let positives = evidence.stages[rule.as_str()].iter()
+        .filter(|row| row.role == EvidenceRole::Positive)
+        .map(|row| row.row)
+        .collect::<Vec<_>>();
+    assert_eq!(positives, expected);
+    let signed = [evidence.semantic_binding()?.unwrap()];
+    evidence.verify_semantic_binding(Some(&signed))?;
+    assert_ne!(rollouts.by_row[&0].0.report_sha256, rollouts.by_row[&1].0.report_sha256);
+    for row in [0, 1] {
+        assert_eq!(evidence.physical_histories.rollout_rows[&row], rollouts.by_row[&row].0);
+        let mut tampered = evidence.clone();
+        tampered.physical_histories.rollout_rows.remove(&row);
+        assert!(tampered.verify_semantic_binding(Some(&signed)).is_err());
+    }
+    Ok(())
 }
 
 #[test]
@@ -628,6 +768,7 @@ fn post_think_direct_chatml_history_roundtrips_and_skips_empty_plan_obligations(
     let tokenizer = lark_bpe_proptest::TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap();
     let assembled = assemble_oracle_obligations(
         &h,
+        &Default::default(),
         portia_nursery::InteractionChannel::HumanColleague,
         30,
         32,

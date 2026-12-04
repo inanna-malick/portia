@@ -10,7 +10,7 @@ fn missing_legacy_dialect_and_realization_regrade_as_sqlite() -> Result<()> {
         Some(NurseryActFilter::Development), None, 1, Some(12), 7, 1, 3, 3, false, None, 1, None,
     )?;
     let original = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
-        only_node: Some(0), loaded_bank: Some(bank.clone()), self_check: true, jobs: 1, ..Default::default()
+        only_node: Some(0), loaded_bank: Some(bank.clone()), self_check: true, jobs: Some(1), ..Default::default()
     })?;
     let mut archive = serde_json::to_value(&original)?;
     let fields = archive.as_object_mut().context("missing JSON report")?;

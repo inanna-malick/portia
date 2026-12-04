@@ -25,28 +25,40 @@ pub struct AssembledOracleObligations {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct WorldActivation {
+struct FitCursor {
     world: u32,
-    class: usize,
+    readout: CartridgeBank,
+    history: HistoryIdentity,
 }
 
-struct ActivationClasses<'a> {
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum HistoryIdentity {
+    Measured(usize),
+    UnattachedRow(usize),
+}
+
+struct FitCursors<'a> {
     worlds: &'a [u32],
-    ranks: Vec<usize>,
+    readouts: &'a [portia_core::WireBankKey],
+    histories: Vec<Option<usize>>,
 }
 
-impl ActivationClasses<'_> {
-    fn key(&self, row: usize) -> WorldActivation {
-        WorldActivation { world: self.worlds[row], class: self.ranks[row] }
+impl FitCursors<'_> {
+    fn key(&self, row: usize) -> FitCursor {
+        FitCursor {
+            world: self.worlds[row],
+            readout: self.readouts[row].0,
+            history: self.histories[row].map_or(HistoryIdentity::UnattachedRow(row), HistoryIdentity::Measured),
+        }
     }
 
     fn distinct_rows(&self, indices: impl Iterator<Item = usize>) -> Vec<usize> {
         self.distinct_suppression_rows(indices, &BTreeSet::new())
     }
 
-    fn distinct_suppression_rows(&self, indices: impl Iterator<Item = usize>, positives: &BTreeSet<WorldActivation>) -> Vec<usize> {
+    fn distinct_suppression_rows(&self, indices: impl Iterator<Item = usize>, positives: &BTreeSet<FitCursor>) -> Vec<usize> {
         let mut seen = BTreeSet::new();
-        indices.filter(|&row| {
+        indices.collect::<BTreeSet<_>>().into_iter().filter(|&row| {
             let key = self.key(row);
             !positives.contains(&key) && seen.insert(key)
         }).collect()
@@ -72,8 +84,10 @@ pub(in crate::nursery_cmd) fn negative_router_indices<K>(
     cursors.values().filter_map(|(row, modes)| (!modes.contains(&mode)).then_some(*row)).collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn assemble_oracle_obligations(
     harvester: &OnPolicyOracleHarvester<'_>,
+    rollouts: &super::procedural::rollout::Rows,
     channel: InteractionChannel,
     resolved_layer: usize,
     base_intermediate_size: usize,
@@ -81,8 +95,15 @@ pub fn assemble_oracle_obligations(
     plan: &LoweredSqlCircuitPlan,
     tokenizer: &TokenizerHarness,
 ) -> Result<AssembledOracleObligations> {
-    anyhow::ensure!(harvester.pre_rows.len() == harvester.row_trajectory_ids.len(), "activation rows require aligned physical world IDs");
-    let classes = ActivationClasses { worlds: &harvester.row_trajectory_ids, ranks: harvester.pre_rows.lexical_row_classes()? };
+    let count = harvester.pre_rows.len();
+    anyhow::ensure!(count == harvester.row_trajectory_ids.len() && count == harvester.row_banks.len(),
+        "fit rows require aligned physical worlds and readout banks");
+    let classes = FitCursors {
+        worlds: &harvester.row_trajectory_ids,
+        readouts: &harvester.row_banks,
+        histories: harvester.evidence.tape.fit_cursor_ids(&harvester.evidence.decisions,
+            rollouts.by_row.iter().map(|(&row, (_, spans))| (row, spans.as_slice())), count)?,
+    };
     let targets = &plan.harvest_targets;
     let router_rules = EpistemicRuleTag::ALL;
     let payload_slot_base = 2 * router_rules.len();
@@ -303,7 +324,7 @@ pub(in crate::nursery_cmd) fn resolve_starter_contrast(
 #[allow(clippy::too_many_arguments)]
 fn append_mode_plan_obligations(
     harvester: &OnPolicyOracleHarvester<'_>,
-    classes: &ActivationClasses<'_>,
+    classes: &FitCursors<'_>,
     resolved_layer: usize,
     base_intermediate_size: usize,
     widened_slots: usize,

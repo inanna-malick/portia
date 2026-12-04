@@ -1,7 +1,10 @@
 use portia_core::provenance::{
     ComputeDtype, MeasuredWorkerHello, QueryLayout, RmsNormWeightConvention,
 };
-use portia_core::relay::{RelayPhase, protocol::GenerateRawTokensRequest};
+use portia_core::relay::{
+    RelayPhase,
+    protocol::{GenerateRawTokensRequest, RawKvPersistence},
+};
 use portia_core::{
     CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, LayerIndex, Mode,
     NormalizedWireChunk, PenOwner,
@@ -27,10 +30,11 @@ def run(req):
             str(layer): {"pre_mlp": [0.5]} for layer in req.get("capture_layers", [])
         })
     if op == "generate_raw_tokens":
-        assert req["prefix_slot_id"] == req["kv_slot"], req
         assert req["seed"] == 37 and req["bank"] == "ThinkingStance", req
+        ephemeral = req.get("kv_persistence") == "discard_ephemeral"
+        seq_len = int("prefix_slot_id" in req) if ephemeral else 2 + len(req.get("append_token_ids", []))
         return dict(status="generated_raw_tokens", emitted_token_ids=[42], text="think",
-                    stop_reason=dict(kind="length_cap_censored"), seq_len_after=2)
+                    stop_reason=dict(kind="length_cap_censored"), seq_len_after=seq_len)
     if op == "sample_token":
         assert req["phase"] == "PayloadBody" and req["grammar_spec"]["kind"] == "lark_grammar", req
         return dict(status="sampled_token", token_id=43, token_piece="x")
@@ -203,6 +207,145 @@ fn frontier_capability_controls_effective_width_and_scalar_lane() {
 }
 
 #[test]
+fn frontier_cohort_width_is_independent_of_initial_live_jobs() {
+    let (dir, capable) = fixture("", true);
+    let frontier = FrontierStdioWorker::new(capable, 2, None).unwrap().unwrap();
+    let jobs = (0..12).rev().collect::<Vec<_>>();
+    let cohort = frontier.qwen_cohort(&jobs).unwrap();
+    std::thread::scope(|scope| {
+        for mut worker in cohort {
+            scope.spawn(move || {
+                assert_eq!(prefill(&mut worker, "ok").unwrap().token_ids, [41]);
+            });
+        }
+    });
+    let requests = wire(&dir);
+    let batches: Vec<_> = requests
+        .iter()
+        .filter(|request| request["op"] == "frontier_slot_batch")
+        .collect();
+    assert_eq!(batches.len(), 1);
+    let lanes = batches[0]["requests"].as_array().unwrap();
+    assert_eq!(lanes.len(), 12);
+    for (job, lane) in lanes.iter().enumerate() {
+        assert_eq!(lane["kv_slot"], format!("nursery.{job}.default"));
+    }
+    assert_eq!(frontier.effective_max_batch_size(), 16);
+    assert_eq!(frontier.actual_max_batch_size(), 12);
+}
+
+#[test]
+fn frontier_raw_commit_and_ephemeral_reads_share_a_batch_from_private_slots() {
+    let (dir, capable) = fixture("", true);
+    let frontier = FrontierStdioWorker::new(capable, 2, None).unwrap().unwrap();
+    let jobs = frontier.qwen_cohort(&[11, 2]).unwrap();
+    std::thread::scope(|scope| {
+        for (mut worker, persistence) in jobs.into_iter().zip([
+            RawKvPersistence::CommitSlot,
+            RawKvPersistence::DiscardEphemeral,
+        ]) {
+            scope.spawn(move || {
+                worker.select_kv_slot("pre_turn");
+                prefill(&mut worker, "snapshot").unwrap();
+                worker.select_kv_slot("default");
+                prefill(&mut worker, "active").unwrap();
+                let reply = worker
+                    .generate_raw_tokens(GenerateRawTokensRequest {
+                        phase: Some(RelayPhase::ThinkingBody),
+                        slot_id: Some("default".into()),
+                        prefix_slot_id: Some(match persistence {
+                            RawKvPersistence::CommitSlot => "pre_turn".into(),
+                            RawKvPersistence::DiscardEphemeral => "default".into(),
+                        }),
+                        append_token_ids: vec![71],
+                        seed: Some(37),
+                        bank: CartridgeBank::ThinkingStance,
+                        kv_persistence: persistence,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                assert_eq!(reply.emitted_token_ids, [42]);
+                assert_eq!(
+                    reply.seq_len_after,
+                    match persistence {
+                        RawKvPersistence::CommitSlot => 3,
+                        RawKvPersistence::DiscardEphemeral => 1,
+                    }
+                );
+            });
+        }
+    });
+    let requests = wire(&dir);
+    assert!(
+        requests
+            .iter()
+            .all(|request| request["op"] != "generate_raw_tokens"),
+        "raw generation must not use scalar RPCs"
+    );
+    let raw_batches = requests
+        .iter()
+        .filter(|req| {
+            req["op"] == "frontier_slot_batch" && req["requests"][0]["op"] == "generate_raw_tokens"
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(raw_batches.len(), 1);
+    let lanes = raw_batches[0]["requests"].as_array().unwrap();
+    assert_eq!(lanes.len(), 2);
+    assert_eq!(lanes[0]["kv_slot"], "nursery.2.default");
+    assert_eq!(lanes[0]["prefix_slot_id"], "nursery.2.default");
+    assert_eq!(lanes[0]["kv_persistence"], "discard_ephemeral");
+    assert_eq!(lanes[1]["kv_slot"], "nursery.11.default");
+    assert_eq!(lanes[1]["prefix_slot_id"], "nursery.11.pre_turn");
+    assert!(lanes[1].get("kv_persistence").is_none());
+    for lane in lanes {
+        assert_eq!(lane["slot_id"], lane["kv_slot"]);
+        assert_eq!(lane["append_token_ids"], serde_json::json!([71]));
+    }
+    assert_eq!(frontier.actual_max_batch_size_by_operation().raw, 2);
+}
+
+#[test]
+fn frontier_raw_keeps_non_frontier_interventions_on_scalar_stdio() {
+    let (dir, capable) = fixture("", true);
+    let frontier = FrontierStdioWorker::new(capable, 2, None).unwrap().unwrap();
+    let mut worker = frontier.qwen_job(0);
+    let reply = worker
+        .generate_raw_tokens(GenerateRawTokensRequest {
+            slot_id: Some("ephemeral_only".into()),
+            prompt_token_ids: vec![71],
+            seed: Some(37),
+            bank: CartridgeBank::ThinkingStance,
+            kv_persistence: RawKvPersistence::DiscardEphemeral,
+            tensor_vm_bundle_dir: Some("custom_bundle".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(reply.seq_len_after, 0);
+    drop(worker);
+    let requests = wire(&dir);
+    assert!(
+        requests
+            .iter()
+            .all(|req| req["op"] != "frontier_slot_batch")
+    );
+    let raw = requests
+        .iter()
+        .find(|req| req["op"] == "generate_raw_tokens")
+        .unwrap();
+    assert!(raw.get("kv_slot").is_none());
+    assert_eq!(raw["slot_id"], "nursery.0.ephemeral_only");
+    assert_eq!(raw["kv_persistence"], "discard_ephemeral");
+    assert_eq!(raw["tensor_vm_bundle_dir"], "custom_bundle");
+    let dropped: Vec<_> = requests
+        .iter()
+        .filter(|req| req["op"] == "drop_kv_slot")
+        .map(|req| req["kv_slot"].as_str().unwrap())
+        .collect();
+    assert_eq!(dropped, ["nursery.0.default"]);
+    assert_eq!(frontier.actual_max_batch_size(), 0);
+}
+
+#[test]
 fn frontier_cohort_orders_lanes_and_settles_a_slot_fault_without_losing_peers() {
     let (dir, capable) = fixture("", true);
     let frontier = FrontierStdioWorker::new(capable, 4, Some(2))
@@ -264,6 +407,11 @@ fn frontier_cohort_orders_lanes_and_settles_a_slot_fault_without_losing_peers() 
         let lanes = batch["requests"].as_array().unwrap();
         assert_eq!(lanes.len(), 2);
         assert_eq!(lanes[0]["kv_slot"], "nursery.2.cal_aux");
+        if op == "generate_raw_tokens" {
+            for lane in lanes {
+                assert_eq!(lane["prefix_slot_id"], lane["kv_slot"]);
+            }
+        }
         assert_eq!(lanes[1]["kv_slot"], "nursery.11.cal_aux");
         assert!(lanes.iter().all(|lane| lane["op"] == op));
     }
@@ -276,7 +424,10 @@ fn frontier_cohort_orders_lanes_and_settles_a_slot_fault_without_losing_peers() 
 #[test]
 fn frontier_live_job_can_flush_while_a_registered_peer_is_still_off_worker() {
     let (dir, capable) = fixture("", true);
-    let frontier = FrontierStdioWorker::new(capable, 2, None).unwrap().unwrap();
+    let frontier = FrontierStdioWorker::new(capable, 2, Some(usize::MAX))
+        .unwrap()
+        .unwrap();
+    assert_eq!(frontier.effective_max_batch_size(), usize::MAX);
     let mut ready = frontier.qwen_job(0);
     let idle = frontier.qwen_job(1);
     let (tx, rx) = std::sync::mpsc::channel();

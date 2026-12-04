@@ -96,10 +96,10 @@ impl Connection<'_> {
             Self::Http(_) => true,
         }
     }
-    pub(super) fn mark_unhealthy_poisoned(&mut self) {
+    pub(super) fn mark_unhealthy_poisoned(&mut self, frontier_transport_lost: bool) {
         match self {
             Self::Stdio(w) => w.mark_unhealthy_poisoned(),
-            Self::Http(w) => w.mark_unhealthy_poisoned(),
+            Self::Http(w) => w.mark_unhealthy_poisoned(frontier_transport_lost),
         }
     }
 }
@@ -253,6 +253,11 @@ impl PhysicalQwenWorker {
     pub fn drop_kv_slot(&self, slot: &str) -> Result<bool> {
         match self.connection() {
             Connection::Stdio(mut w) => w.drop_kv_slot(slot),
+            // Peers share the mount epoch but own different UUID namespaces.
+            Connection::Http(w) if w.can_cleanup_after_frontier_transport_loss(slot)
+                && slot.starts_with(&self.qualify("")) => {
+                w.drop_slot_after_frontier_transport_loss(slot)
+            }
             Connection::Http(w) => drop_slot(slot, |req| w.send_raw_rpc_on_slot(None, req)),
         }
     }

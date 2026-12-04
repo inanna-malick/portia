@@ -113,7 +113,7 @@ pub struct ProceduralTreeRunConfig {
     /// Optional complete policy for API callers measuring controlled decodes.
     pub decode_policy_override: Option<portia_runtime::TurnDecodePolicy>,
     pub thinking_budget_policy: Option<portia_runtime::ThinkingBudgetPolicy>,
-    pub jobs: usize,
+    pub jobs: Option<usize>,
     pub worker_sharing: crate::WorkerSharing,
     pub max_batch_size: Option<usize>,
     pub self_check: bool,
@@ -169,7 +169,7 @@ impl Default for ProceduralTreeRunConfig {
             decode_preset: NurseryDecodePreset::default(),
             decode_policy_override: None,
             thinking_budget_policy: None,
-            jobs: 1,
+            jobs: None,
             worker_sharing: crate::WorkerSharing::default(),
             max_batch_size: None,
             self_check: false,

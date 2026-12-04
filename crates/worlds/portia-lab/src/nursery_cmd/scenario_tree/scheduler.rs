@@ -389,8 +389,10 @@ pub fn run_procedural_nursery_tree_sweep(
         .map(|e| e.tree.max_depth)
         .max()
         .unwrap_or(1);
-    let total_upper_bound: usize = scheduled_trees.iter().map(|e| e.tree.nodes.len()).sum();
-    let jobs = config.jobs.max(1).min(total_upper_bound.max(1));
+    let total_upper_bound: usize = scheduled_trees.iter()
+        .map(|entry| entry.allowed_nodes.as_ref().map_or(entry.tree.nodes.len(), BTreeSet::len))
+        .sum();
+    anyhow::ensure!(config.jobs != Some(0), "worker count must be positive");
 
     let resolved_cartridge = if config.self_check || scheduled_trees.is_empty() {
         None
@@ -424,16 +426,20 @@ pub fn run_procedural_nursery_tree_sweep(
             let (mut workers, frontier): (Vec<_>, _) = match spawn_resolved {
                 Some(resolved) => {
                     let (slots, frontier) = prewarm_qwen_slots(
-                        jobs, spawn_cfg.worker_sharing, spawn_cfg.max_batch_size,
+                        spawn_cfg.jobs, total_upper_bound, spawn_cfg.worker_sharing, spawn_cfg.max_batch_size,
                         spawn_cfg.launch_options.trace_jsonl.clone(), move |slot, total| {
                             spawn_tree_worker_slot(&spawn_cfg, &resolved, slot, total)
                         },
                     ).await?;
                     (slots.into_iter().map(|(slot, worker)| (slot, Some(worker))).collect(), frontier)
                 }
-                None => ((0..jobs).map(|slot| (slot, None)).collect(), None),
+                None => {
+                    let jobs = spawn_cfg.jobs.unwrap_or(1).min(total_upper_bound);
+                    ((0..jobs).map(|slot| (slot, None)).collect(), None)
+                }
             };
 
+            let jobs = workers.len();
             // Hash a shared installed snapshot once while retaining every worker's own measured source.
             let mut rollout_sources = BTreeMap::new();
             if exec_cfg.record_calibration_rollout {
@@ -585,10 +591,10 @@ pub fn run_procedural_nursery_tree_sweep(
                 receipts.sort_unstable_by_key(|receipt| receipt.node_id);
             }
 
-            Ok((node_receipts_by_tree, all_failures, provenance, frontier.as_ref().map(crate::FrontierBatchReceipt::from)))
+            Ok((node_receipts_by_tree, all_failures, provenance, jobs, frontier.as_ref().map(crate::FrontierBatchReceipt::from)))
         })
     };
-    let (per_tree_receipts, mut retained_failures, (worker_cart_path, worker_cart_sha256), frontier_batch) =
+    let (per_tree_receipts, mut retained_failures, (worker_cart_path, worker_cart_sha256), jobs, frontier_batch) =
         super::progress::observe(config.progress_file.as_deref(), run_sweep)?;
 
     let mut parent_kv = super::ParentKvCounts::default();
@@ -860,12 +866,12 @@ mod tests {
             max_depth: 3,
             branch_factor: 2,
             beam_width: Some(1),
-            jobs: 1,
+            jobs: Some(1),
             ..Default::default()
         };
         let serial = run_procedural_nursery_tree_sweep(&config).unwrap();
         let parallel =
-            run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig { jobs: 3, ..config })
+            run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig { jobs: Some(3), ..config })
                 .unwrap();
         assert_eq!(parallel.episodes.len(), serial.episodes.len());
         for (left, right) in serial.episodes.iter().zip(&parallel.episodes) {

@@ -32,7 +32,12 @@ pub(in crate::nursery_cmd::oracle_capture) enum ReferenceAcquisition {
 }
 
 impl ReferenceAcquisition {
-    pub(super) fn frontier(units: &[ProceduralHarvestWorkUnit], width: usize) -> Result<Self> {
+    pub(super) fn frontier(
+        units: &[ProceduralHarvestWorkUnit],
+        live_lanes: usize,
+        effective_max_batch_size: usize,
+    ) -> Result<Self> {
+        let width = live_lanes.min(effective_max_batch_size);
         ensure!(width > 0, "frontier capture cohort width must be positive");
         let mut lanes = Vec::new();
         for (tree, unit) in units.iter().enumerate() {
@@ -52,7 +57,7 @@ impl ReferenceAcquisition {
             );
         }
         Ok(Self::FrontierBatch {
-            effective_max_batch_size: width,
+            effective_max_batch_size,
             cohorts: lanes.chunks(width).map(<[_]>::to_vec).collect(),
         })
     }

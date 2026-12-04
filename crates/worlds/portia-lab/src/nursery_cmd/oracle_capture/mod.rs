@@ -442,6 +442,7 @@ fn finalize_oracle_capture_harvest(
     );
     let assembled = assemble_oracle_obligations(
         &harvester,
+        &rollout_rows,
         config.channel,
         setup.resolved_layer,
         setup.base_intermediate_size,

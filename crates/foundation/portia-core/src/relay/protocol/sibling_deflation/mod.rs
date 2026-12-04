@@ -656,7 +656,7 @@ mod generation;
 pub use generation::{
     Bf16LayerForwardInspection, GenerateRawTokensBatchReply, GenerateRawTokensBatchRequest,
     GenerateRawTokensReply, GenerateRawTokensRequest, InspectBf16ForwardReply, InspectBf16ForwardRequest,
-    TopTokenLogit,
+    RawKvPersistence, TopTokenLogit,
 };
 #[cfg(test)]
 mod tests;

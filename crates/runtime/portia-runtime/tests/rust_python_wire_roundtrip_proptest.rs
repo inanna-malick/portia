@@ -3194,6 +3194,7 @@ fn arb_worker_request() -> BoxedStrategy<WorkerRequest> {
                 stop_token_ids: vec![151_645],
                 bank: CartridgeBank::Base,
                 register_mux: None,
+                kv_persistence: Default::default(),
                 tensor_vm_bundle_dir: None,
             },
         }

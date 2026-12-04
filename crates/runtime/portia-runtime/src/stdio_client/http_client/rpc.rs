@@ -5,11 +5,12 @@ use super::http_policy::{
     is_transient_http_status, lock_unpoisoned, run_http_future, send_cancel_best_effort_async,
     send_cancel_slots_best_effort_async, HttpAttemptError,
 };
-use super::{HttpInklingWorkerClient, HttpWorkerSharedCore};
+use super::{HttpInklingWorkerClient, HttpWorkerSharedCore, WorkerRetirement};
 use crate::error::{Result, WorkerFatalError};
 use crate::stdio_client::pipes::effective_timeout_for_request;
 use crate::stdio_client::protocol::{WorkerRequest, WorkerResponse};
 use backon::Retryable;
+use portia_core::RawKvPersistence;
 use portia_core::relay::protocol::DeflatedSiblingsWireRequest;
 use std::time::Instant;
 use uuid::Uuid;
@@ -25,6 +26,11 @@ fn is_daemon_json_error_body(raw: &str) -> bool {
 enum HttpCancelTarget {
     ExactSlots(Vec<String>),
     Prefix(String),
+}
+
+fn preserves_raw_target(request: &WorkerRequest) -> bool {
+    matches!(request, WorkerRequest::GenerateRawTokens { request }
+        if request.kv_persistence == RawKvPersistence::DiscardEphemeral)
 }
 
 async fn send_http_cancel_target_async(
@@ -64,7 +70,11 @@ fn infer_cancel_target_for_request(
         | WorkerRequest::GenerateRawTokensBatch { .. }
         | WorkerRequest::InspectBf16Forward { .. } => None,
         WorkerRequest::FrontierSlotBatch { requests } => {
-            let slots: Vec<_> = requests.iter().map(|lane| lane.kv_slot.clone()).collect();
+            let slots: Vec<_> = requests
+                .iter()
+                .filter(|lane| !preserves_raw_target(&lane.request))
+                .map(|lane| lane.kv_slot.clone())
+                .collect();
             (!slots.is_empty()).then_some(HttpCancelTarget::ExactSlots(slots))
         }
         WorkerRequest::DropKvSlotsPrefix { prefix } => {
@@ -102,6 +112,9 @@ fn infer_cancel_target_for_request(
             }
             Some(HttpCancelTarget::ExactSlots(slots))
         }
+        // Slot cancellation drops committed state, even when the operation
+        // that timed out never intended to publish to that slot.
+        WorkerRequest::GenerateRawTokens { .. } if preserves_raw_target(req) => None,
         WorkerRequest::GenerateRawTokens { request } => single(
             request
                 .slot_id
@@ -144,17 +157,21 @@ fn infer_cancel_target_for_request(
 
 impl HttpWorkerSharedCore {
     pub(super) fn record_poison(&self, message: &str) -> WorkerFatalError {
-        let reason = self.poisoned_reason.get_or_init(|| message.to_owned());
+        self.retire(WorkerRetirement::Poisoned(message.to_owned()))
+    }
+
+    pub(super) fn retire(&self, retirement: WorkerRetirement) -> WorkerFatalError {
+        let reason = self.poisoned_reason.get_or_init(|| retirement);
         self.heartbeat_cancel.cancel();
         WorkerFatalError::WorkerPoisoned {
-            message: reason.clone(),
+            message: reason.reason().to_owned(),
         }
     }
 
     fn check_worker_health(&self) -> std::result::Result<(), WorkerFatalError> {
         match self.poisoned_reason.get() {
-            Some(message) => Err(WorkerFatalError::WorkerPoisoned {
-                message: message.clone(),
+            Some(retirement) => Err(WorkerFatalError::WorkerPoisoned {
+                message: retirement.reason().to_owned(),
             }),
             None => Ok(()),
         }
@@ -162,6 +179,39 @@ impl HttpWorkerSharedCore {
 }
 
 impl HttpInklingWorkerClient {
+    // Cleanup deliberately ignores an episode deadline and local inference
+    // retirement. The daemon still checks the original mount guard.
+    pub(super) fn send_close_slot_request(
+        &self,
+        slot: &str,
+        req: &WorkerRequest,
+    ) -> Result<reqwest::Response> {
+        let body = req.to_wire_json_with_slot(Some(slot))?;
+        let id = Uuid::new_v4().to_string();
+        let request = self.mount_guard()
+            .apply(self.core.blob_client.reqwest_client().post(self.endpoint_url()))
+            .header("Content-Type", "application/json")
+            .header("Idempotency-Key", &id)
+            .header("X-Portia-Request-Id", &id)
+            .timeout(std::time::Duration::from_secs(2))
+            .body(body);
+        run_http_future(async move {
+            request.send().await.map_err(|err| WorkerFatalError::HttpTransport(err.to_string()).into())
+        })
+    }
+
+    pub(in crate::stdio_client) fn drop_slot_after_frontier_transport_loss(&self, slot: &str) -> Result<bool> {
+        super::super::pipes::drop_slot(slot, |req| {
+            let response = self.send_close_slot_request(slot, req)?;
+            let status = response.status().as_u16();
+            let body = run_http_future(async move {
+                response.text().await
+                    .map_err(|err| WorkerFatalError::HttpTransport(err.to_string()).into())
+            })?;
+            self.parse_http_worker_response(&body, status)
+        })
+    }
+
     /// Direct generation owns its writable destinations, including per-request slot overrides.
     pub(super) fn track_generation_slots(&mut self, req: &WorkerRequest) {
         if let Some(HttpCancelTarget::ExactSlots(slots)) =

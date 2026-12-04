@@ -135,7 +135,7 @@ fn procedural_nursery_self_check_grades_complete_arcs_and_replays_the_requested_
         episodes: 4,
         branch_factor: 3,
         max_depth: 3,
-        jobs: 3,
+        jobs: Some(3),
         ..ProceduralTreeRunConfig::default()
     })
     .expect("procedural nursery --self-check");
@@ -174,7 +174,7 @@ fn procedural_nursery_self_check_grades_complete_arcs_and_replays_the_requested_
         only_node: Some(leaf_nid),
         branch_factor: 3,
         max_depth: 3,
-        jobs: 2,
+        jobs: Some(2),
         ..ProceduralTreeRunConfig::default()
     })
     .expect("single-node lineage replay");

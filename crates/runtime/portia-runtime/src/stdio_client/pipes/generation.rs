@@ -1,4 +1,5 @@
 use super::*;
+use portia_core::RawKvPersistence;
 
 impl SharedStdioWorkerHandle {
     pub(super) fn rpc_generate_span(
@@ -208,7 +209,10 @@ impl SharedStdioWorkerHandle {
         }
         if let Some(slot) = request.slot_id.as_mut() {
             *slot = self.physical_slot(slot);
-            self.owned_kv_slots.insert(slot.clone());
+        }
+        if request.kv_persistence == RawKvPersistence::CommitSlot {
+            let target = request.slot_id.as_ref().unwrap_or(&self.kv_slot);
+            self.owned_kv_slots.insert(target.clone());
             self.slot_closed = false;
         }
         let req = WorkerRequest::GenerateRawTokens { request };

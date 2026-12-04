@@ -348,12 +348,19 @@ impl SharedStdioWorkerHandle {
                     if request.register_mux.is_none() && request.tensor_vm_bundle_dir.is_none() =>
                 {
                     let target = request.slot_id.as_deref().unwrap_or(&self.kv_slot);
-                    // Cross-slot raw clones and custom interventions remain explicit
-                    // scalar operations. Ordinary SQL thinking reuses this slot.
                     request
                         .prefix_slot_id
                         .as_deref()
-                        .is_none_or(|prefix| prefix == target)
+                        .is_none_or(|prefix| {
+                            // A job has one outstanding request and peers cannot address
+                            // its private slots. The snapshot is read-only during its turn.
+                            prefix == target
+                                || (target == self.kv_slot
+                                    && self
+                                        .job_prefix
+                                        .as_ref()
+                                        .is_some_and(|job_prefix| prefix.starts_with(job_prefix)))
+                        })
                         .then_some(target)
                 }
                 _ => None,

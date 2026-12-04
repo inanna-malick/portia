@@ -51,7 +51,7 @@ fn sakila_regrade_preserves_native_trigger_times_and_published_rooms() -> Result
         .context("missing pinned Sakila tree")?;
     let report = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
         dialect: NurseryDialect::Postgres, loaded_bank: Some(bank.clone()),
-        only_episode: Some(tree.episode_index), self_check: true, jobs: 1, ..Default::default()
+        only_episode: Some(tree.episode_index), self_check: true, jobs: Some(1), ..Default::default()
     })?;
     let root = &report.episodes[0].nodes[0];
     let origin = root.trigger_clock.context("missing recorded Sakila origin")?;
@@ -145,7 +145,7 @@ fn postgres_report_regrades_on_its_original_realization() -> Result<()> {
     )?;
     let report = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
         dialect: NurseryDialect::Postgres, loaded_bank: Some(bank.clone()),
-        self_check: true, jobs: 1, ..Default::default()
+        self_check: true, jobs: Some(1), ..Default::default()
     })?;
     let mut swapped = report.clone();
     swapped.dialect = NurseryDialect::Sqlite;

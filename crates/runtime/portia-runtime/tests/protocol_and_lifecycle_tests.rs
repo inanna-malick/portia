@@ -1103,9 +1103,18 @@ fn http_inkling_worker_client_falls_back_v1_rpc_to_rpc_resolves_banks_and_drops_
     final_slot.generate_raw_tokens(portia_core::relay::protocol::GenerateRawTokensRequest {
         slot_id: Some("default".into()), prompt_token_ids: vec![1], ..Default::default()
     }).unwrap();
+    let mut read_only = base_client.fork_kv_slot("read-only-slot");
+    for slot_id in ["default", "read-only-output"] {
+        read_only.generate_raw_tokens(portia_core::relay::protocol::GenerateRawTokensRequest {
+            slot_id: Some(slot_id.into()), prefix_slot_id: Some("peer-parent".into()),
+            kv_persistence: portia_core::RawKvPersistence::DiscardEphemeral,
+            ..Default::default()
+        }).unwrap();
+    }
     let first_close = seen_paths_and_ops.lock().unwrap().len();
     drop(base_client);
     drop(final_slot);
+    drop(read_only);
     let recorded = seen_paths_and_ops.lock().unwrap();
     let cleanup: Vec<_> = recorded[first_close..].iter()
         .map(|(_, req)| (req["op"].as_str().unwrap(), req["kv_slot"].as_str().unwrap()))
@@ -1115,6 +1124,7 @@ fn http_inkling_worker_client_falls_back_v1_rpc_to_rpc_resolves_banks_and_drops_
         ("reset_session", "default"),
         ("drop_kv_slot", "explicit-child"),
         ("drop_kv_slot", "last-named-slot"),
+        ("drop_kv_slot", "read-only-slot"),
     ]);
     drop(recorded);
 
@@ -2646,7 +2656,197 @@ mod http_cas_and_resilience_suite {
         assert!(matches!(error, portia_runtime::RuntimeError::WorkerFatal(portia_runtime::WorkerFatalError::Timeout(_))));
         assert!(!warm.lock().unwrap().contains("child"));
         assert!(base.clone_kv_slot("parent", "child").unwrap());
+        let error = child.generate_raw_tokens(portia_core::relay::protocol::GenerateRawTokensRequest {
+            prefix_slot_id: Some("parent".into()),
+            kv_persistence: portia_core::RawKvPersistence::DiscardEphemeral,
+            ..Default::default()
+        }).unwrap_err();
+        assert!(matches!(error, portia_runtime::RuntimeError::WorkerFatal(portia_runtime::WorkerFatalError::Timeout(_))));
+        assert!(warm.lock().unwrap().contains("child"));
         assert!(base.clone_kv_slot("sibling", "next").unwrap());
+    }
+
+    #[test]
+    fn http_frontier_timeout_releases_owned_slots_after_handle_close() {
+        assert_http_frontier_transport_loss_releases_owned_slots(false);
+    }
+
+    #[test]
+    fn http_frontier_cancellation_releases_owned_slots_after_handle_close() {
+        assert_http_frontier_transport_loss_releases_owned_slots(true);
+    }
+
+    fn assert_http_frontier_transport_loss_releases_owned_slots(cancel_after_admission: bool) {
+        use portia_core::provenance::{
+            ComputeDtype, MeasuredWorkerHello, QueryLayout, RmsNormWeightConvention,
+        };
+        use portia_core::relay::GenerateRawTokensRequest;
+        use portia_core::RawKvPersistence;
+        use portia_runtime::{FrontierStdioWorker, PhysicalQwenWorker, RuntimeError, WorkerFatalError};
+        const MODEL: &str = "Qwen/Qwen3-0.6B-Base";
+        let hello = MeasuredWorkerHello {
+            canonical_model_family: MODEL.into(),
+            config_sha256: "11".repeat(32),
+            tokenizer_sha256: "22".repeat(32),
+            compute_dtype: ComputeDtype::Bfloat16,
+            rmsnorm_convention: RmsNormWeightConvention::DirectWeight,
+            rms_norm_eps: 1e-6,
+            query_layout: QueryLayout::Plain,
+            tie_word_embeddings: true,
+            hidden_size: 1024,
+            intermediate_size: 3072,
+            num_hidden_layers: 28,
+            num_attention_heads: 16,
+            num_key_value_heads: 8,
+            head_dim: 128,
+            vocab_size: 151_936,
+            resident_pin_sha256: None,
+            recurrent_shutter_sha256: None,
+            mounted_banks_sha256: None,
+            eos_token_ids: Vec::new(),
+            capabilities: BTreeSet::from(["frontier_slot_batch".into()]),
+        };
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2).enable_all().build().unwrap();
+        let listener = rt.block_on(TokioTcpListener::bind("127.0.0.1:0")).unwrap();
+        let url = format!("http://{}/rpc", listener.local_addr().unwrap());
+        let warm = Arc::new(Mutex::new(BTreeSet::new()));
+        let server_warm = Arc::clone(&warm);
+        let (saw_batch, batch_received) = std::sync::mpsc::channel();
+        rt.spawn(async move {
+            let mut epoch = 73;
+            let mut withheld_reply = None;
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let Some(req) = read_one_http_request(&mut stream).await.unwrap() else { continue };
+                let row: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let op = row["op"].as_str().unwrap_or("");
+                let mut status = 200;
+                let reply = if op == "runtime_metadata" {
+                    serde_json::json!({
+                        "status": "runtime_metadata", "mount_epoch": epoch, "worker_pid": 321,
+                        "executable_ready": true, "frontier_max_batch_size": 2,
+                        "provenance": {"measured_hello": hello}
+                    })
+                } else if req.headers.get("x-portia-mount-epoch") != Some(&epoch.to_string())
+                    || req.headers.get("x-portia-bank-release").map(String::as_str) != Some("unreleased")
+                {
+                    status = 409;
+                    serde_json::json!({"status": "error", "error_kind": "stale_mount_epoch", "message": "stale"})
+                } else if req.path == "/cancel-slots" {
+                    for slot in row["slot_ids"].as_array().unwrap() {
+                        server_warm.lock().unwrap().remove(slot.as_str().unwrap());
+                    }
+                    drop(withheld_reply.take());
+                    serde_json::json!({"status": "ok"})
+                } else if op == "frontier_slot_batch" {
+                    saw_batch.send(row).unwrap();
+                    withheld_reply = Some(stream);
+                    continue;
+                } else if op == "clone_kv_slot" {
+                    let src = row["src_kv_slot"].as_str().unwrap();
+                    let dst = row["dst_kv_slot"].as_str().unwrap();
+                    let mut warm = server_warm.lock().unwrap();
+                    let existed = warm.contains(src);
+                    if existed { warm.insert(dst.into()); }
+                    serde_json::json!({"status": "kv_slot_cloned", "src_kv_slot": src,
+                        "dst_kv_slot": dst, "existed": existed, "seq_len": usize::from(existed)})
+                } else if op == "drop_kv_slot" {
+                    let slot = row["kv_slot"].as_str().unwrap();
+                    let existed = server_warm.lock().unwrap().remove(slot);
+                    serde_json::json!({"status": "kv_slot_dropped", "kv_slot": slot, "existed": existed})
+                } else if op == "reload_cartridge_bundle" && server_warm.lock().unwrap().is_empty() {
+                    epoch += 1;
+                    serde_json::json!({"status": "runtime_metadata", "mount_epoch": epoch})
+                } else {
+                    status = 409;
+                    serde_json::json!({"status": "error", "message": "busy"})
+                };
+                write_http_response(&mut stream, status, if status == 200 { "OK" } else { "Conflict" },
+                    "application/json", &serde_json::to_vec(&reply).unwrap()).await;
+            }
+        });
+
+        let connect = || {
+            let mut client = HttpInklingWorkerClient::new_unhandshaken(
+                &url, MountedCartridgeState::UnpatchedBaseTrunk, BTreeMap::new(),
+                RuntimeProvenance::default(),
+            ).unwrap();
+            client.handshake_runtime_metadata(MODEL).unwrap();
+            client
+        };
+        let mut old = connect();
+        let cancellation = CancellationToken::new();
+        if cancel_after_admission {
+            old.set_cancellation_token(cancellation.clone());
+        } else {
+            old.set_rpc_timeout(Duration::from_secs(2));
+        }
+        let physical = PhysicalQwenWorker::from(old);
+        let frontier = FrontierStdioWorker::new(physical.clone(), 2, None).unwrap().unwrap();
+        let mut lanes = frontier.qwen_cohort(&[0, 1]).unwrap();
+        let peer = SharedStdioWorkerHandle::qwen_job(connect(), 1);
+        let stale = frontier.qwen_job(2);
+        let committed = lanes[0].kv_slot().to_owned();
+        let discarded = lanes[1].kv_slot().to_owned();
+        let parent = lanes[1].snapshot_slot("nursery_parent.0.0");
+        warm.lock().unwrap().extend([committed.clone(), discarded.clone(), peer.kv_slot().into()]);
+        assert!(lanes[1].clone_kv_slot("default", "pre_turn").unwrap());
+        let source = discarded.strip_suffix("default").unwrap().to_owned() + "pre_turn";
+        assert!(physical.clone_kv_slot(&discarded, &parent).unwrap());
+
+        let batch = std::thread::scope(|scope| {
+            for (lane, kv_persistence) in lanes.iter_mut().zip([
+                RawKvPersistence::CommitSlot, RawKvPersistence::DiscardEphemeral,
+            ]) {
+                scope.spawn(move || {
+                    assert!(matches!(
+                        lane.generate_raw_tokens(GenerateRawTokensRequest {
+                            prefix_slot_id: Some(match kv_persistence {
+                                RawKvPersistence::CommitSlot => "default",
+                                RawKvPersistence::DiscardEphemeral => "pre_turn",
+                            }.into()),
+                            kv_persistence,
+                            ..Default::default()
+                        }),
+                        Err(RuntimeError::WorkerFatal(WorkerFatalError::WorkerPoisoned { .. }))
+                    ));
+                });
+            }
+            let batch = batch_received.recv_timeout(Duration::from_secs(5));
+            if cancel_after_admission {
+                cancellation.cancel();
+            }
+            batch.expect("frontier batch was admitted")
+        });
+        assert_eq!(batch["requests"][1]["prefix_slot_id"], source);
+        assert_eq!(batch["requests"][1]["kv_slot"], discarded);
+        assert_eq!(batch["requests"][1]["kv_persistence"], "discard_ephemeral");
+        assert_eq!(*warm.lock().unwrap(), BTreeSet::from([
+            source, discarded, parent.clone(), peer.kv_slot().to_owned(),
+        ]));
+        assert!(!lanes[0].is_worker_healthy());
+        assert!(matches!(lanes[0].reset_session(),
+            Err(RuntimeError::WorkerFatal(WorkerFatalError::WorkerPoisoned { .. }))));
+        assert!(matches!(physical.drop_kv_slot(peer.kv_slot()),
+            Err(RuntimeError::WorkerFatal(WorkerFatalError::WorkerPoisoned { .. }))));
+        drop(lanes);
+        assert!(physical.drop_kv_slot(&parent).unwrap());
+        assert_eq!(*warm.lock().unwrap(), BTreeSet::from([peer.kv_slot().to_owned()]));
+        drop(peer);
+
+        let remounted_epoch: u64 = rt.block_on(async {
+            reqwest::Client::new().post(&url)
+                .header("X-Portia-Mount-Epoch", "73")
+                .header("X-Portia-Bank-Release", "unreleased")
+                .json(&serde_json::json!({"op": "reload_cartridge_bundle", "cartridge_blob_sha256": null}))
+                .send().await.unwrap().error_for_status().unwrap()
+                .json::<serde_json::Value>().await.unwrap()["mount_epoch"].as_u64().unwrap()
+        });
+        assert_eq!(connect().mount_epoch(), Some(remounted_epoch));
+        let reused = stale.kv_slot().to_owned();
+        warm.lock().unwrap().insert(reused.clone());
+        drop(stale);
+        assert!(warm.lock().unwrap().contains(&reused));
     }
 
     #[test]
@@ -3320,6 +3520,7 @@ fn qwen_deflated_siblings_preserves_whitener_ref_r2_19_measured_hello_and_post_a
             stop_token_ids: vec![151_645],
             bank: CartridgeBank::Base,
             register_mux: None,
+            kv_persistence: Default::default(),
             tensor_vm_bundle_dir: None,
         })
         .expect("generate_raw_tokens");

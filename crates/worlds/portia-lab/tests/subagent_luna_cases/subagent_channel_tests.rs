@@ -209,7 +209,7 @@ fn assert_subagent_portfolio_sweep_and_regrade(
         channel: InteractionChannel::SubagentIpc,
         loaded_bank: Some(eval_bank.clone()),
         seed: seed_eval,
-        jobs: 4,
+        jobs: Some(4),
         self_check: true,
         ..ProceduralTreeRunConfig::default()
     })
@@ -660,7 +660,7 @@ fn subagent_ipc_oracle_capture_harvest_records_warranted_rules_and_ask_payload()
         target_layer: Some(22),
         max_plan_tokens: 32,
         widened_slots: 128,
-        jobs: 1,
+        jobs: Some(1),
         ..OracleCaptureHarvestConfig::default()
     };
     let trees = build_calibration_scenario_bank_for_channel(

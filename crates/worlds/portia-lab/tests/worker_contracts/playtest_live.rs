@@ -84,7 +84,7 @@ fn pending_spec_objection_preserves_real_sqlite_and_answer_for_child_and_offline
     let run = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
         loaded_bank: Some(bank.clone()),
         structural_only: true,
-        jobs: 1,
+        jobs: Some(1),
         cartridge,
         worker_endpoint: portia_core::WorkerEndpointSpec::CustomShellStdio(format!("python3 -u {}", worker.display())),
         ..Default::default()

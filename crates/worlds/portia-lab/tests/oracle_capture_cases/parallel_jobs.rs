@@ -120,7 +120,7 @@ fn rejected_thinking_persists_only_the_bound_worker_attempt() -> anyhow::Result<
         episodes: 1,
         seed,
         target_layer: Some(22),
-        jobs: 1,
+        jobs: Some(1),
         ..Default::default()
     };
     let output = tmp.path().join("capture.json");
@@ -246,7 +246,7 @@ fn parallel_jobs_3_produces_byte_identical_operational_capture_as_jobs_1() {
         target_layer: Some(22),
         max_plan_tokens: 32,
         widened_slots: 128,
-        jobs: 1,
+        jobs: Some(1),
         ..OracleCaptureHarvestConfig::default()
     };
     let receipt_j1 = interrupt_and_resume(&worker_dir, &cmd, &cfg_j1, &out_j1)
@@ -271,7 +271,7 @@ fn parallel_jobs_3_produces_byte_identical_operational_capture_as_jobs_1() {
     fs::write(&log, "").unwrap();
 
     let cfg_j3 = OracleCaptureHarvestConfig {
-        jobs: 3,
+        jobs: Some(3),
         ..cfg_j1.clone()
     };
     let spawned_j3 = Arc::new(AtomicUsize::new(0));

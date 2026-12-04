@@ -336,3 +336,37 @@ class QwenHttpTests(unittest.TestCase):
                 self.assertIsNotNone(fingerprint)
                 self.assertEqual(actual.resident_prefix_sha256(None), fingerprint)
                 self.assertTrue(torch.equal(actual.last_logits, expected.last_logits))
+
+    def test_mixed_raw_frontier_preserves_http_snapshot_and_discarded_slots(self):
+        self.prefill("snapshot")
+        lanes = [f"target/{i}" for i in range(8)]
+        self.rpc("frontier_slot_batch", requests=[
+            {"op": "prefill", "kv_slot": lane, "token_batches": [[24]]} for lane in lanes
+        ])
+        slots = self.engine._kv_slots
+        before = {lane: slots[lane].resident_prefix_sha256(None) for lane in ["snapshot", *lanes]}
+        self.assertNotIn(None, before.values())
+        rows = [
+            {"op": "generate_raw_tokens", "kv_slot": lane, "prefix_slot_id": "snapshot",
+             "append_token_ids": [24], "max_new_tokens": 3, "temperature": 0,
+             "allowed_vocab_bounds": [26, 27], "phase": "ThinkingBody",
+             **({"kv_persistence": "discard_ephemeral"} if i % 2 else {})}
+            for i, lane in enumerate(lanes)
+        ]
+        code, error = self.guarded("/rpc", {"op": "frontier_slot_batch", "requests": rows},
+                                   headers={"X-Portia-Mount-Epoch": str(self.epoch - 1)})
+        self.assertEqual((code, error.get("error_kind")), (409, "stale_mount_epoch"))
+        self.assertEqual({lane: slots[lane].resident_prefix_sha256(None) for lane in before}, before)
+
+        batch = self.rpc("frontier_slot_batch", requests=rows)
+        self.assertEqual(batch["actual_max_batch_size_by_operation"]["raw"], 8)
+        self.assertEqual(slots["snapshot"].resident_prefix_sha256(None), before["snapshot"])
+        for i, (lane, outcome) in enumerate(zip(lanes, batch["outcomes"], strict=True)):
+            self.assertEqual(outcome["kv_slot"], lane)
+            response = outcome["response"]
+            self.assertEqual(response["emitted_token_ids"], [26, 26, 26])
+            self.assertEqual(response["seq_len_after"], 1 if i % 2 else 5)
+            if i % 2:
+                self.assertEqual(slots[lane].resident_prefix_sha256(None), before[lane])
+            else:
+                self.assertEqual(slots[lane].session_token_ids, [26, 24, 26, 26, 26])

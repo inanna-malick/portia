@@ -4,8 +4,8 @@
 Run inside the project Python environment, for example:
   python scripts/bench_qwen_frontier.py --model-path /path/to/checkpoint --tokens 32
 Set PORTIA_DEVICE=cpu and PORTIA_DTYPE=float32 for a miniature CPU fixture.
-The JSON receipt compares 16 equal fresh prefixes decoded serially and together;
-model loading, warmup and prefix prefill are excluded from both timings.
+The JSON receipt compares 16 equal fresh prefixes at widths 1, 8, and 16.
+Each measurement times decode after model loading, warmup, and prefix prefill.
 """
 from __future__ import annotations
 
@@ -90,7 +90,7 @@ def main():
         prefill(engine, names, prefix)
         run(engine, names, 2, 16)  # warm kernels and allocator outside measurements
         results = []
-        for width in (1, 16):
+        for width in (1, 8, 16):
             prefill(engine, names, prefix)
             results.append(run(engine, names, args.tokens, width))
         receipt = {"model_path": args.model_path, "device": str(engine.device),

@@ -204,7 +204,7 @@ pub(super) fn play_script(
         self_check: false,
         structural_only: true,
         worker_endpoint: portia_core::WorkerEndpointSpec::CustomShellStdio(format!("python3 -u {}", worker.display())),
-        jobs: 1,
+        jobs: Some(1),
         ..Default::default()
     })
     .unwrap();
@@ -691,7 +691,7 @@ fn deferred_receiving_ask_preserves_the_real_answer_and_conditional_child_on_reg
         let worker = write_scripted_worker(scratch.path(), &actor, 2, None, None);
         let raw = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
             loaded_bank: Some(bank.clone()), cartridge: journal_cartridge(scratch.path()),
-            structural_only: true, jobs: 1, worker_endpoint: portia_core::WorkerEndpointSpec::CustomShellStdio(format!("python3 -u {}", worker.display())), ..Default::default()
+            structural_only: true, jobs: Some(1), worker_endpoint: portia_core::WorkerEndpointSpec::CustomShellStdio(format!("python3 -u {}", worker.display())), ..Default::default()
         }).unwrap();
         assert!(raw.episodes[0].nodes.iter().all(|room|
             room.wire_style == Some(portia_core::QwenTurnWireStyle::PreThinkWithPlan)));

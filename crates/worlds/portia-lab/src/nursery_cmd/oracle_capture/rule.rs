@@ -21,10 +21,6 @@ pub const MAX_ORACLE_TRAIN_EPISODES: usize = 26;
 /// Default deterministic seed for procedural `CalibrationTrain` scenario-tree harvesting.
 pub const DEFAULT_ORACLE_CAPTURE_SEED: u64 = 0xCA11_B000_2026_1116;
 
-const fn default_oracle_capture_jobs() -> usize {
-    1
-}
-
 const fn default_oracle_capture_luna_concurrency() -> usize {
     8
 }
@@ -93,8 +89,8 @@ pub struct OracleCaptureHarvestConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_thinking_tokens: Option<usize>,
     pub widened_slots: usize,
-    #[serde(default = "default_oracle_capture_jobs")]
-    pub jobs: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jobs: Option<usize>,
     #[serde(default)]
     pub worker_endpoint: portia_core::WorkerEndpointSpec,
     #[serde(default)]
@@ -129,7 +125,7 @@ impl Default for OracleCaptureHarvestConfig {
             max_plan_tokens: 160,
             max_thinking_tokens: None,
             widened_slots: 128,
-            jobs: 1,
+            jobs: None,
             worker_endpoint: Default::default(),
             worker_sharing: crate::WorkerSharing::default(),
             max_batch_size: None,

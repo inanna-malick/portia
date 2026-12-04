@@ -27,6 +27,13 @@ class SlotProjection:
     rows: ProjectionRows
 
 
+@dataclass(frozen=True)
+class StaticBankRouting:
+    """Host route IDs for an activation shape shared by repeated forwards."""
+
+    ids: torch.Tensor
+
+
 class ProjectionRestoreError(RuntimeError):
     """A switched projection or its forward could not be restored."""
 
@@ -51,25 +58,48 @@ def _switch(weight, dim, slots, value, cleanup, on_error):
         weight.index_copy_(dim, slots, value)
 
 
+def _position_groups(routes, banks):
+    base = torch.ones_like(routes, dtype=torch.bool)
+    groups = []
+    for column, slots in banks:
+        selected = routes == column
+        positions = selected.nonzero().flatten()
+        if positions.numel():
+            groups.append((positions, slots))
+            base &= ~selected
+    return groups, base.nonzero().flatten()
+
+
 def _routed_forward(mlp, original, banks, routing, on_error):
+    if isinstance(routing, StaticBankRouting):
+        shape = routing.ids.shape
+        groups, base = _position_groups(routing.ids.reshape(-1), banks)
+        device = mlp.gate_proj.weight.device
+        static_groups = [(pos.to(device), slots) for pos, slots in groups]
+        static_base = base.to(device)
+
+        def route(_hidden_states):
+            return shape, static_groups, static_base
+    else:
+        def route(hidden_states):
+            ids, present = routing()
+            active = [(column, slots) for column, slots in banks if column in present]
+            if not active:
+                return None, (), None
+            routes = ids.reshape(-1).to(device=hidden_states.device)
+            groups, base = _position_groups(routes, active)
+            return ids.shape, groups, base
+
     def forward(hidden_states):
-        ids, present = routing()
-        active = [(column, slots) for column, slots in banks if column in present]
-        if not active:
+        shape, groups, base = route(hidden_states)
+        if shape is None:
             return original(hidden_states)
-        if hidden_states.ndim != 3 or ids.shape != hidden_states.shape[:2]:
+        if hidden_states.ndim != 3 or shape != hidden_states.shape[:2]:
             raise ValueError("physical bank routes disagree with MLP activation shape")
         flat = hidden_states.reshape(-1, hidden_states.shape[-1])
-        routes = ids.reshape(-1).to(device=flat.device)
         output = torch.empty_like(flat)
-        base = torch.ones_like(routes, dtype=torch.bool)
         with torch.no_grad():
-            for column, slots in active:
-                selected = routes == column
-                positions = selected.nonzero().flatten()
-                if not positions.numel():
-                    continue
-                base &= ~selected
+            for positions, slots in groups:
                 # Run all three original projections with their full reduction axes.
                 # Adding writes to an already-rounded Base dot is a different operation.
                 with ExitStack() as cleanup:
@@ -78,9 +108,8 @@ def _routed_forward(mlp, original, banks, routing, on_error):
                         _switch(mlp.up_proj.weight, 0, spec.slots, spec.rows.up, cleanup, on_error)
                         _switch(mlp.down_proj.weight, 1, spec.slots, spec.rows.down, cleanup, on_error)
                     output.index_copy_(0, positions, original(flat.index_select(0, positions)))
-            positions = base.nonzero().flatten()
-            if positions.numel():
-                output.index_copy_(0, positions, original(flat.index_select(0, positions)))
+            if base.numel():
+                output.index_copy_(0, base, original(flat.index_select(0, base)))
         return output.view_as(hidden_states)
 
     return forward
@@ -90,8 +119,9 @@ def _routed_forward(mlp, original, banks, routing, on_error):
 def physical_bank_projections(layers, bank_specs, routing, *, on_restore_error=None):
     """Route position groups through original MLPs. Outside an edit, use mounted Base.
 
-    bank_specs maps a layer to (route ID, slot projections) pairs. routing()
-    returns a [B,T] integer tensor and the route IDs present in that forward.
+    bank_specs maps a layer to (route ID, slot projections) pairs. Pass
+    StaticBankRouting for a fixed [B,T] route tensor on CPU. For changing
+    routes, routing() returns a [B,T] integer tensor and the route IDs present.
     Call only with serialized inference on supported SwiGLU projections.
     """
     with ExitStack() as cleanup:

@@ -519,6 +519,7 @@ fn measured_rollout_merges_prospective_spin_and_rejection_into_separate_router_g
     );
     let assembled = assemble_oracle_obligations(
         &h,
+        &rows,
         unit.tree.channel,
         2,
         128,

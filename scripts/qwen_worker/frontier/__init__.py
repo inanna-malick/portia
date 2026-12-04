@@ -6,12 +6,15 @@ from typing import Any
 
 from worker_common.banks import _normalize_kv_slot_id
 
+from ..kv_slot import PoisonedKvSlotError, _KvSlotState
+from ..siblings.raw_tokens import commits_raw_kv
+from .cache import resident_raw_cache
 from .cache import (
     FrontierForward, FrontierWorkerError, forward_slot_batch, frontier_batch_supported, frontier_model_session,
 )
 from .masking import sample_logits
-from .raw_sampling import RawDraw, draw_raw_tokens
-from .requests import SampleLogits, consume, prefill, raw, sample
+from .raw_sampling import draw_raw_tokens
+from .requests import RawSpan, SampleLogits, consume, prefill, raw, sample
 
 
 _OPERATIONS = {
@@ -43,27 +46,30 @@ class _Lane:
     id: str
     operation: str
     work: Any
+    ephemeral: bool
     next_value: Any = None
     response: dict | None = None
 
 
-def _request_steps(engine, req, operation, capture_layers, slot_id, peer_ids):
+def _request_steps(engine, req, operation, capture_layers, slot_id, writers):
     if operation not in _OPERATIONS:
         raise ValueError(f"unsupported frontier slot operation {operation!r}")
     if req.get("slot_id") and _normalize_kv_slot_id(req["slot_id"]) != slot_id:
         raise ValueError("frontier request slot_id does not match kv_slot")
     if operation == "generate_raw_tokens" and req.get("prefix_slot_id"):
         src = _normalize_kv_slot_id(req["prefix_slot_id"])
-        if src != slot_id and src in peer_ids:
+        if src != slot_id and src in writers:
             raise ValueError("a frontier lane cannot clone another lane undergoing the same batch")
+    if operation == "generate_raw_tokens":
+        slots, _ = engine._ensure_kv_slot_table()
+        target = slots.get(slot_id)
+        return (yield from raw(engine, target if target is not None else _KvSlotState(), req, slot_id, slot_id in writers))
     runner, _ = _OPERATIONS[operation]
     slot = engine._current_slot()
     layers, residual = capture_layers(req)
     plan_fork = operation == "sample_token" and req.get("phase") == "PlanBody"
     top_k = int(req.get("top_k_competitors", 4 if plan_fork else 2))
     response = yield from runner(engine, slot, req, layers, residual)
-    if operation == "generate_raw_tokens":
-        return response
     if top_ids := engine.top_competitor_token_ids(top_k):
         response["top_token_ids"] = top_ids
     if layers:
@@ -90,12 +96,17 @@ def _poison_worker(engine, exc):
 def _poison_lane(engine, lane, exc):
     if isinstance(exc, FrontierWorkerError) or getattr(engine, "_worker_poisoned", False):
         _poison_worker(engine, exc)
-    err = engine._poison_slot(engine._current_slot(), lane.operation, exc)
+    if lane.ephemeral:
+        err = PoisonedKvSlotError(lane.id, f"{lane.operation} failed: {exc}")
+    else:
+        engine.select_kv_slot(lane.id)
+        err = engine._poison_slot(engine._current_slot(), lane.operation, exc)
     lane.response = {"status": "error", "error_kind": "slot_poisoned", "kv_slot": lane.id, "message": str(err)}
 
 
 def _advance(engine, lane):
-    engine.select_kv_slot(lane.id)
+    if lane.operation != "generate_raw_tokens":
+        engine.select_kv_slot(lane.id)
     try:
         value, lane.next_value = lane.next_value, None
         return lane.work.send(value)
@@ -114,11 +125,42 @@ def _resolve_draws(engine, draws, predict, waiting):
         values = [exc] * len(draws)
     for (lane, _), value in zip(draws, values, strict=True):
         if isinstance(value, Exception):
-            engine.select_kv_slot(lane.id)
             _poison_lane(engine, lane, value)
         else:
             lane.next_value = value
             waiting.append(lane)
+
+
+def _run_raw_spans(engine, spans):
+    responses = [None] * len(spans)
+    active = [i for i, span in enumerate(spans) if not span.finished]
+    width = len(spans) if any(s.row.token_ids for s in spans) else 0
+    with engine.torch.no_grad(), resident_raw_cache(engine, spans) as (logits, forward):
+        while active:
+            sampled = draw_raw_tokens(engine, [spans[i].draw for i in active], logits[active])
+            tokens = [None] * len(spans)
+            for i, tid in zip(active, sampled, strict=True):
+                span = spans[i]
+                try:
+                    if isinstance(tid, Exception):
+                        raise tid
+                    if span.accept(engine, tid):
+                        tokens[i] = tid
+                except Exception as exc:
+                    span.commit = False
+                    responses[i] = exc
+            if any(tid is not None for tid in tokens):
+                logits = forward(tokens)
+                width = len(spans)
+            active = [i for i in active if responses[i] is None and not spans[i].finished]
+        for i, span in enumerate(spans):
+            if responses[i] is None:
+                try:
+                    responses[i] = span.response(engine)
+                except Exception as exc:
+                    span.commit = False
+                    responses[i] = exc
+    return width, responses
 
 
 def _run_stages(engine, lanes):
@@ -127,14 +169,14 @@ def _run_stages(engine, lanes):
     while waiting:
         forwards: list[tuple[_Lane, FrontierForward]] = []
         draws: list[tuple[_Lane, SampleLogits]] = []
-        raw_draws: list[tuple[_Lane, RawDraw]] = []
+        raw_draws: list[tuple[_Lane, RawSpan]] = []
         for lane in waiting:
             action = _advance(engine, lane)
             if isinstance(action, FrontierForward):
                 forwards.append((lane, action))
             elif isinstance(action, SampleLogits):
                 draws.append((lane, action))
-            elif isinstance(action, RawDraw):
+            elif isinstance(action, RawSpan):
                 raw_draws.append((lane, action))
         waiting = []
         if forwards:
@@ -144,7 +186,6 @@ def _run_stages(engine, lanes):
                 if isinstance(exc, FrontierWorkerError) or getattr(engine, "_worker_poisoned", False):
                     _poison_worker(engine, exc)
                 for lane, _ in forwards:
-                    engine.select_kv_slot(lane.id)
                     _poison_lane(engine, lane, exc)
             else:
                 for (lane, _), result in zip(forwards, results, strict=True):
@@ -153,7 +194,18 @@ def _run_stages(engine, lanes):
                     lane.next_value = result
                     waiting.append(lane)
         _resolve_draws(engine, draws, sample_logits, waiting)
-        _resolve_draws(engine, raw_draws, draw_raw_tokens, waiting)
+        if raw_draws:
+            try:
+                width, replies = _run_raw_spans(engine, [span for _, span in raw_draws])
+                widths["raw"] = max(widths["raw"], width)
+            except Exception as exc:
+                replies = [exc] * len(raw_draws)
+            for (lane, _), reply in zip(raw_draws, replies, strict=True):
+                if isinstance(reply, Exception):
+                    _poison_lane(engine, lane, reply)
+                else:
+                    lane.next_value = reply
+                    waiting.append(lane)
     return widths
 
 
@@ -168,19 +220,27 @@ def run_frontier_batch(engine, req, capture_layers):
     ids = set(slot_ids)
     if len(ids) != len(slot_ids):
         raise ValueError("frontier_slot_batch requires distinct kv_slot values")
+    writers = set()
     lanes = []
-    for row, slot_id in zip(requests, slot_ids, strict=True):
-        op = "generate_raw_tokens" if raw_only else row.get("op")
-        if not isinstance(op, str):
-            op = ""
-        lanes.append(_Lane(slot_id, op, _request_steps(engine, row, op, capture_layers, slot_id, ids)))
-
     _, previous = engine._ensure_kv_slot_table()
     try:
+        for row, slot_id in zip(requests, slot_ids, strict=True):
+            op = "generate_raw_tokens" if raw_only else row.get("op")
+            if not isinstance(op, str):
+                op = ""
+            work = _request_steps(engine, row, op, capture_layers, slot_id, writers)
+            lane = _Lane(slot_id, op, work, False)
+            lanes.append(lane)
+            try:
+                lane.ephemeral = op == "generate_raw_tokens" and not commits_raw_kv(row)
+            except ValueError as exc:
+                _poison_lane(engine, lane, exc)
+            if not lane.ephemeral:
+                writers.add(slot_id)
         with frontier_model_session(engine):
-            widths = _run_stages(engine, lanes)
+            widths = _run_stages(engine, [lane for lane in lanes if lane.response is None])
     finally:
-        if not getattr(engine, "_worker_poisoned", False):
+        if not getattr(engine, "_worker_poisoned", False) and previous != engine._active_kv_slot_id:
             engine.select_kv_slot(previous)
     return {
         "status": "frontier_slot_batch",

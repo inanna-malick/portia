@@ -19,6 +19,7 @@ pub use sibling_deflation::{
     PreDivergenceCursor, PreDivergenceCursorSource, QwenDeflatedSiblingsReply,
     QwenDeflatedSiblingsRequest, QwenDeflationArm, QwenInterventionSiteSpec,
     QwenPairwiseCursorRecord, QwenSiblingLaneOutput, QwenSiblingTurnSpec, GenerationStopReason,
+    RawKvPersistence,
     ReloadCartridgeReply, ReloadCartridgeRequest, SiblingDivergenceVerdict, SiblingPairVerdictKind,
     TopTokenLogit, WhitenerArtifactRef, MAX_QWEN_DEFLATION_STEM_SPAN,
 };

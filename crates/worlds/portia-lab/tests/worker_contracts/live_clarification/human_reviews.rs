@@ -114,7 +114,7 @@ fn explicit_human_reviews_regrade_only_the_matching_question_and_bounded_answers
             loaded_bank: Some(load_scenario_bank_json(&dir.join("bank.json"))?),
             cartridge: journal_cartridge(dir),
             structural_only: true,
-            jobs: 1,
+            jobs: Some(1),
             worker_endpoint: portia_core::WorkerEndpointSpec::CustomShellStdio(format!("python3 -u {}", worker.display())),
             ..Default::default()
         })?;

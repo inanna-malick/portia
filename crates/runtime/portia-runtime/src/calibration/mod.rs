@@ -27,7 +27,8 @@ use forced::resolve_forced_payload_tokens;
 use plan::step_calibration_plan;
 use portia_core::bpe::QwenThinkingTokens;
 use portia_core::relay::{
-    GenerateRawTokensRequest, QwenTurnWireStyle, RelayPhase, POST_MODE_FRAMING, POST_THINK_MODE_OPEN_FRAMING,
+    GenerateRawTokensRequest, QwenTurnWireStyle, RawKvPersistence, RelayPhase, POST_MODE_FRAMING,
+    POST_THINK_MODE_OPEN_FRAMING,
     POST_THINK_TURN_OPEN_PREFILL, TURN_CLOSE_SUFFIX, TURN_OPEN_PREFILL,
 };
 use portia_core::{
@@ -591,6 +592,7 @@ fn step_post_think_body<W: WorkerTransport + ?Sized>(
                 stop_token_ids: thinking_tokens.stop_ids(),
                 bank: thinking_bank,
                 register_mux: None,
+                kv_persistence: RawKvPersistence::CommitSlot,
                 tensor_vm_bundle_dir: None,
             };
             let raw_think = if max_plan_tokens == 0 {

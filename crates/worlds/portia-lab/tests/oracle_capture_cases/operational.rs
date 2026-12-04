@@ -92,7 +92,7 @@ fn session_access_capture_authenticates_both_cold_sockets_on_one_sqlite_world() 
         assert!(CaptureTrajectory::new(&tree,&forged,CalibrationTrajectoryVariant::CanonicalPrimary,1).is_err());
     }
     let config = OracleCaptureHarvestConfig {
-        episodes:1,seed,channel,checkpoint_dir:Some(checkpoint),jobs:1,target_layer:Some(22),max_plan_tokens:16,
+        episodes:1,seed,channel,checkpoint_dir:Some(checkpoint),jobs:Some(1),target_layer:Some(22),max_plan_tokens:16,
         load_bank_trees:Some(vec![tree]), ..Default::default()
     };
     let output=dir.path().join("capture.json");
@@ -189,7 +189,7 @@ fn postthink_access_and_fk_publish_scoped_semantic_controls() -> anyhow::Result<
     let trees = semantic_trees(channel, &[(seed, 24)], &[(seed + 1, 24)], |_, _| true)?;
     let config = OracleCaptureHarvestConfig {
         episodes: 1, seed, channel, model_family: family.into(), checkpoint_dir: Some(checkpoint),
-        jobs: 1, target_layer: Some(3), max_plan_tokens: 16, load_bank_trees: Some(trees),
+        jobs: Some(1), target_layer: Some(3), max_plan_tokens: 16, load_bank_trees: Some(trees),
         ..Default::default()
     };
     let output = dir.path().join("postthink.json");
@@ -589,7 +589,7 @@ fn operational_capture_verifies_warm_and_cold_dispatch_forks_through_checkpoint_
                 channel,
                 load_bank_trees: Some(trees.to_vec()),
                 checkpoint_dir: Some(checkpoint.clone()),
-                jobs,
+                jobs: Some(jobs),
                 shrink_failures: true,
                 target_layer: Some(22),
                 max_plan_tokens: 16,
@@ -653,7 +653,7 @@ fn schema_disclosure_capture_certifies_first_difference_in_the_describe_body() -
     let mut trees = calibration_schema_disclosure_pair(channel, seed, 3, 20u16.try_into()?)?;
     for tree in &mut trees { omit_access_forks(tree); }
     let config = OracleCaptureHarvestConfig {
-        episodes: 2, seed, channel, checkpoint_dir: Some(checkpoint), jobs: 1,
+        episodes: 2, seed, channel, checkpoint_dir: Some(checkpoint), jobs: Some(1),
         load_bank_trees: Some(trees.to_vec()), target_layer: Some(22), max_plan_tokens: 16,
         ..Default::default()
     };
@@ -779,7 +779,7 @@ fn remittance_capture_certifies_all_three_pairings_at_cold_and_warm_boundaries(
         seed,
         channel,
         checkpoint_dir: Some(checkpoint),
-        jobs: 1,
+        jobs: Some(1),
         shrink_failures: true,
         load_bank_trees: Some(trees.to_vec()),
         target_layer: Some(22),
@@ -981,7 +981,7 @@ fn receipt_capture_certifies_physical_forks_and_result_selector_rows() -> anyhow
         episodes: trees.len(),
         seed,
         channel,
-        jobs: 2,
+        jobs: Some(2),
         shrink_failures: true,
         checkpoint_dir: Some(checkpoint),
         load_bank_trees: Some(trees.clone()),

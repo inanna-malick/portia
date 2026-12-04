@@ -50,7 +50,7 @@ fn worker_sharing_allocates_the_requested_processes_and_private_kv_slots() -> Re
         std::fs::write(&metadata, format!("{response}\n"))?;
         let command = command.clone();
         let (slots, frontier) = portia_lab::test_support::run_on_lab_runtime(portia_lab::test_support::prewarm_qwen_slots(
-            LANES, sharing, Some(2), None, move |_, _| {
+            Some(LANES), LANES, sharing, Some(2), None, move |_, _| {
                 let mut worker = StdioQwenWorkerClient::spawn_shell(&command)?;
                 worker.handshake_runtime_metadata(FAMILY)?;
                 Ok(worker.into())
@@ -145,7 +145,7 @@ fn four_interleaved_jobs_reproduce_serial_steered_logits_and_cached_states() -> 
     let run = |jobs| -> Result<Vec<Vec<PrefillOutcome>>> {
         let command = command.clone();
         let (mut slots, _) = portia_lab::test_support::run_on_lab_runtime(
-            portia_lab::test_support::prewarm_qwen_slots(jobs, portia_lab::WorkerSharing::SharedVram, None, None, move |_, _| {
+            portia_lab::test_support::prewarm_qwen_slots(Some(jobs), jobs, portia_lab::WorkerSharing::SharedVram, None, None, move |_, _| {
                 let mut worker = StdioQwenWorkerClient::spawn_shell(&command)?;
                 worker.handshake_runtime_metadata(FAMILY)?;
                 Ok(worker.into())

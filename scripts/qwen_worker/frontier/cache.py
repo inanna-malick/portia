@@ -8,7 +8,7 @@ from functools import cache
 from typing import Any
 
 import torch
-from transformers.cache_utils import DynamicCache
+from transformers.cache_utils import DynamicCache, DynamicLayer
 
 from worker_common.checkpoint import unwrap_text_backbone
 
@@ -83,6 +83,43 @@ def frontier_batch_supported(engine: Any) -> bool:
         and (getattr(config, "rope_parameters", None) or {}).get("rope_type", "default") == "default"
     )
 
+
+class _SpanColumns:
+    """A logical prefix view over geometrically growing private token storage."""
+
+    def __init__(self, prefix, limit):
+        self.columns = prefix
+        self.storage = None
+        self.limit = limit
+
+    def append(self, new):
+        length = 0 if self.columns is None else self.columns.shape[-2]
+        end = length + new.shape[-2]
+        if self.storage is None or end > self.storage.shape[-2]:
+            # Reserve a short first block even for an 8192-step request. Once
+            # it fills, doubling the total width amortizes warm-prefix copies.
+            capacity = min(self.limit, max(end, length + 16 if self.storage is None else 2 * length))
+            self.storage = new.new_empty((*new.shape[:-2], capacity, new.shape[-1]))
+            if length:
+                self.storage[..., :length, :].copy_(self.columns)
+        self.storage[..., length:end, :].copy_(new)
+        self.columns = self.storage[..., :end, :]
+        return self.columns
+
+
+class _SpanAttentionLayer(DynamicLayer):
+    def __init__(self, layer, limit):
+        super().__init__()
+        self.key_columns = _SpanColumns(layer.keys, limit)
+        self.value_columns = _SpanColumns(layer.values, limit)
+        if layer.is_initialized:
+            _install_gqa(self, layer.keys, layer.values)
+
+    def update(self, key_states, value_states, *args, **kwargs):
+        _install_gqa(self, self.key_columns.append(key_states), self.value_columns.append(value_states))
+        return self.keys, self.values
+
+
 class _RaggedHybridCache(DynamicCache):
     """A forward-local DynamicCache. The resident caches never own pad positions."""
 
@@ -91,6 +128,27 @@ class _RaggedHybridCache(DynamicCache):
         self._lane_lengths = lane_lengths
         self._query_width = max(lengths)
         self._ragged = any(n != self._query_width for n in lengths)
+
+        self._frozen_rows = {}
+
+    def freeze_inactive_rows(self, lengths):
+        if all(lengths):
+            return
+        stopped = torch.tensor([i for i, n in enumerate(lengths) if not n], device=self._lane_lengths.device)
+        # Both fused kernels can write into their input buffers. Capture the
+        # pre-forward bytes, including signed zeroes, before either kernel runs.
+        for i, layer in enumerate(self.layers):
+            if hasattr(layer, "conv_states") and (conv := self.get_conv_state(i)) is not None:
+                recurrent = self.get_recurrent_state(i)
+                self._frozen_rows[i] = (stopped, conv.index_select(0, stopped), recurrent.index_select(0, stopped))
+
+    def update_recurrent_state(self, recurrent_states, layer_idx, state_idx=0, **kwargs):
+        state = super().update_recurrent_state(recurrent_states, layer_idx, state_idx, **kwargs)
+        if saved := self._frozen_rows.pop(layer_idx, None):
+            stopped, conv, recurrent = saved
+            self.get_conv_state(layer_idx, state_idx).index_copy_(0, stopped, conv)
+            state.index_copy_(0, stopped, recurrent)
+        return state
 
     def update_conv_state(
         self, conv_states: torch.Tensor, layer_idx: int, state_idx: int = 0, **kwargs: Any
@@ -197,10 +255,12 @@ def _scatter_cache(
     return lane
 
 
-def validate_forward_row(engine: Any, row: FrontierForward) -> None:
+def validate_forward_row(engine: Any, row: FrontierForward, *, allow_empty_query=False) -> None:
     """Check a resident before submission so a bad lane cannot fail its peers."""
-    config = unwrap_text_backbone(engine.model).config
-    if not row.token_ids or len(row.token_ids) != len(row.banks):
+    backbone = unwrap_text_backbone(engine.model)
+    config = backbone.config
+    weight = backbone.embed_tokens.weight
+    if (not row.token_ids and not allow_empty_query) or len(row.token_ids) != len(row.banks):
         raise ValueError("each Qwen frontier row needs a nonempty token stream and one bank per token")
     if row.rope_deltas is not None and any(delta is not None for delta in row.rope_deltas):
         raise ValueError("Qwen frontier batches accept text RoPE, not multimodal RoPE deltas")
@@ -224,15 +284,19 @@ def validate_forward_row(engine: Any, row: FrontierForward) -> None:
             layer = cache.layers[i]
             k, v = getattr(layer, "keys", None), getattr(layer, "values", None)
             shape = (1, config.num_key_value_heads, row.prefix_len, config.head_dim)
-            if k is None or v is None or k.shape != shape or v.shape != shape:
+            if any(not isinstance(t, torch.Tensor) or t.shape != shape or t.device != weight.device
+                   or t.dtype != weight.dtype or t.layout != torch.strided for t in (k, v)):
                 raise ValueError(f"Qwen frontier layer {i} KV does not match the logical prefix")
         else:
             conv, recurrent = cache.get_conv_state(i), cache.get_recurrent_state(i)
             conv_dim = 2 * config.linear_key_head_dim * config.linear_num_key_heads + (
                 config.linear_value_head_dim * config.linear_num_value_heads
             )
-            if (conv is None or conv.shape != (1, conv_dim, config.linear_conv_kernel_dim)
-                    or recurrent is None or recurrent.shape != (
+            if (not isinstance(conv, torch.Tensor) or conv.dtype != weight.dtype or conv.device != weight.device
+                    or conv.layout != torch.strided or conv.shape != (1, conv_dim, config.linear_conv_kernel_dim)
+                    or not isinstance(recurrent, torch.Tensor) or recurrent.device != weight.device
+                    or recurrent.dtype != torch.float32 or recurrent.layout != torch.strided
+                    or recurrent.shape != (
                         1, config.linear_num_value_heads, config.linear_key_head_dim, config.linear_value_head_dim
                     )):
                 raise ValueError(f"Qwen frontier layer {i} is missing single-lane DeltaNet state")
@@ -326,6 +390,18 @@ def _positions(rows: Sequence[FrontierForward], device: Any, pad_id: int, backbo
     return token_ids, mask, position_ids, real, lengths, lengths_gpu
 
 
+def _delta_hooks(backbone, mask, cleanup):
+    def no_delta_on_padding(_module, _args, out):
+        # Input zeroing alone leaves sigmoid(beta) and softplus(dt) nonzero.
+        # Set beta and the log-decay g to exactly zero on physical padding.
+        return out.masked_fill(~mask[..., None], float("-inf"))
+
+    for layer, kind in zip(backbone.layers, backbone.config.layer_types, strict=True):
+        if kind == "linear_attention":
+            for proj in (layer.linear_attn.in_proj_a, layer.linear_attn.in_proj_b):
+                cleanup.callback(proj.register_forward_hook(no_delta_on_padding).remove)
+
+
 def _ragged_hooks(
     backbone: Any, real: torch.Tensor | None, lengths: tuple[int, ...], lengths_gpu: torch.Tensor,
     cleanup: ExitStack,
@@ -333,15 +409,7 @@ def _ragged_hooks(
     if real is None or all(n == real.shape[1] for n in lengths):
         return
 
-    def no_delta_on_padding(_module, _args, out):
-        # Input zeroing alone leaves sigmoid(beta) and softplus(dt) nonzero.
-        # Set beta and the log-decay g to exactly zero on physical padding.
-        return out.masked_fill(~real[..., None], float("-inf"))
-
-    for layer, kind in zip(backbone.layers, backbone.config.layer_types, strict=True):
-        if kind == "linear_attention":
-            for proj in (layer.linear_attn.in_proj_a, layer.linear_attn.in_proj_b):
-                cleanup.callback(proj.register_forward_hook(no_delta_on_padding).remove)
+    _delta_hooks(backbone, real, cleanup)
 
     lane_ids = torch.arange(len(lengths), device=real.device)
     tips = lengths_gpu - 1
@@ -432,3 +500,115 @@ def forward_slot_batch(engine: Any, rows: Sequence[FrontierForward]) -> list[Fro
         )
         for i, row in enumerate(rows)
     ]
+
+
+@contextmanager
+def resident_raw_cache(engine, spans):
+    """Gather once, then keep the hybrid cache private through preparation and decode."""
+    rows = [span.row for span in spans]
+    backbone = unwrap_text_backbone(engine.model)
+    config = backbone.config
+    device = engine.device
+    pad = _resolve_pad_token_id(engine)
+    lengths = tuple(len(r.token_ids) for r in rows)
+    prefix = torch.tensor([r.prefix_len for r in rows], device=device)
+    past = max(r.prefix_len for r in rows)
+    width = max(lengths)
+    size = len(rows)
+    n = torch.tensor(lengths, device=device)
+    cache = (_singleton_cache(config, rows[0].past_key_values) if size == 1
+             else _gather_cache(config, rows, lengths, n))
+    with _model_scope(engine) as cleanup:
+        switch = mount_position_banks(engine, backbone, [r.banks for r in rows], width, cleanup,
+                                      decode_banks=[span.bank for span in spans])
+        if width:
+            inp, mask, pos, real, _, _ = _positions(rows, device, pad, backbone)
+            with ExitStack() as prep_hooks:
+                _ragged_hooks(backbone, real, lengths, n, prep_hooks)
+                if size > 1:
+                    cache.freeze_inactive_rows(lengths)
+                prep = engine.model(input_ids=inp, attention_mask=mask, position_ids=pos,
+                                    cache=cache, use_cache=True, logits_to_keep=1)
+            for i, span in enumerate(spans):
+                if lengths[i]:
+                    span.slot.last_logits = prep.logits[i, -1]
+                    span.slot.last_captured_layers = {}
+            if min(lengths) != width:
+                # Shift each completed prompt to the right once. Subsequent
+                # consuming steps always append at its contiguous right edge.
+                cols = torch.arange(past + width, device=device)[None, :] - (width - n[:, None])
+                for layer, kind in zip(cache.layers, config.layer_types, strict=True):
+                    if kind == "full_attention":
+                        for name in ("keys", "values"):
+                            t = getattr(layer, name)
+                            ix = cols.clamp_min(0)[:, None, :, None].expand_as(t)
+                            setattr(layer, name, t.gather(2, ix))
+        if switch:
+            switch()
+        logits = torch.stack([span.slot.last_logits for span in spans])
+        start = [past + width - row.prefix_len - length for row, length in zip(rows, lengths, strict=True)]
+        pos = (prefix + n)[:, None]
+        cols = torch.arange(past + width, device=device)
+        valid = cols[None, :] >= past + width - pos
+        limit = past + width + max(span.budget for span in spans)
+        valid_columns = _SpanColumns(valid.unsqueeze(-1), limit)
+        for i, kind in enumerate(config.layer_types):
+            if kind == "full_attention":
+                cache.layers[i] = _SpanAttentionLayer(cache.layers[i], limit)
+        if size > 1:
+            real_step = torch.ones((size, 1), device=device, dtype=torch.bool)
+            _delta_hooks(backbone, real_step, cleanup)
+        consumed = [0] * size
+
+        def forward(tokens):
+            nonlocal logits
+            active = [tid is not None for tid in tokens]
+            inp = torch.tensor([[pad if tid is None else tid] for tid in tokens], device=device)
+            live = torch.tensor(active, device=device)[:, None]
+            if size > 1:
+                real_step.copy_(live)
+                cache._ragged = not all(active)
+                cache._lane_lengths = live[:, 0].long()
+                cache._query_width = 1
+            valid = valid_columns.append(live.unsqueeze(-1)).squeeze(-1)
+            backend = config._attn_implementation
+            full = valid if backend == "flash_attention_2" else valid[:, None, None, :]
+            if backend == "eager":
+                dtype = backbone.embed_tokens.weight.dtype
+                full = torch.zeros_like(full, dtype=dtype).masked_fill_(~full, torch.finfo(dtype).min)
+            masks = {"full_attention": full, "linear_attention": None if all(active) else live}
+            if size > 1:
+                cache.freeze_inactive_rows(active)
+            out = engine.model(input_ids=inp, attention_mask=masks, position_ids=pos.masked_fill(~live, 0),
+                               cache=cache, use_cache=True, logits_to_keep=1)
+            logits = torch.where(live, out.logits[:, -1], logits)
+            pos.add_(live)
+            for i, tid in enumerate(tokens):
+                if tid is not None:
+                    consumed[i] += 1
+                    spans[i].slot.record_tokens([tid], spans[i].bank)
+            return logits
+
+        yield logits, forward
+        rope = engine._read_model_rope_deltas()
+        if rope is not None and any(delta is not None for delta in rope):
+            raise ValueError("Qwen frontier text forward unexpectedly produced multimodal RoPE deltas")
+        for i, span in enumerate(spans):
+            if span.commit:
+                slot = span.slot
+                private_singleton = size == 1 and (width or consumed[i] or not span.forked)
+                if private_singleton:
+                    # The next ordinary scalar append must use HF's unbounded
+                    # DynamicLayer, even if this request exhausted its budget.
+                    for j, layer in enumerate(cache.layers):
+                        if isinstance(layer, _SpanAttentionLayer):
+                            cache.layers[j] = DynamicLayer()
+                            _install_gqa(cache.layers[j], layer.keys, layer.values)
+                    slot.past_key_values = cache
+                else:
+                    slot.past_key_values = _scatter_cache(config, cache, i, start[i], past + width + consumed[i])
+                slot.last_logits = logits[i].detach().clone()
+                slot.last_logits_bank = span.bank
+                slot.rope_deltas = rope
+                if consumed[i]:
+                    slot.last_captured_layers = {}

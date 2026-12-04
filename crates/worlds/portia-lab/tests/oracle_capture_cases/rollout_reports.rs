@@ -88,7 +88,7 @@ fn rollout_report_siblings_reuse_reference_trees_and_merge_measured_rows() -> Re
             only_node: Some(0),
             max_total_nodes: 1,
             max_turns: 1,
-            jobs: 1,
+            jobs: Some(1),
             decode_preset: NurseryDecodePreset::WindTunnelRapid,
             structural_only: true,
             ..Default::default()
@@ -111,7 +111,7 @@ fn rollout_report_siblings_reuse_reference_trees_and_merge_measured_rows() -> Re
     let config = OracleCaptureHarvestConfig {
         model_family: family.into(), checkpoint_dir: Some(checkpoint.clone()),
         reference_bank_sha256: Some(bank_sha.clone()), load_bank_trees: Some(trees),
-        channel: bank.channel, seed: bank.seed, episodes: 2, jobs: 1, target_layer: Some(1),
+        channel: bank.channel, seed: bank.seed, episodes: 2, jobs: Some(1), target_layer: Some(1),
         ..Default::default()
     };
     let run = |name: &str, mounted_worker: Option<&str>, inputs: &[usize], jobs: usize, worker_sharing: WorkerSharing, output: &Path, expected_fresh: usize| -> Result<_> {
@@ -121,7 +121,7 @@ fn rollout_report_siblings_reuse_reference_trees_and_merge_measured_rows() -> Re
         let config = OracleCaptureHarvestConfig {
             rollout_reports: inputs.iter().map(|&i| (reports[i].0.clone(), bank_sha.clone())).collect(),
             worker_endpoint: portia_core::WorkerEndpointSpec::try_from_cli(None, mounted_worker)?,
-            jobs, worker_sharing,
+            jobs: Some(jobs), worker_sharing,
             // A sibling can explicitly request the cap used by the default reference capture.
             max_thinking_tokens: (!inputs.is_empty()).then_some(512),
             ..config.clone()
@@ -139,7 +139,7 @@ fn rollout_report_siblings_reuse_reference_trees_and_merge_measured_rows() -> Re
         assert_eq!(receipt.reference_trees_reused, bank.trees.len() - expected_fresh);
         if worker_sharing == WorkerSharing::FrontierBatch {
             let width = receipt.reference_frontier_batch.context("missing frontier acquisition receipt")?;
-            assert_eq!(width.effective_max_batch_size, jobs);
+            assert_eq!(width.effective_max_batch_size, 8);
             if expected_fresh == 0 {
                 assert_eq!(width.actual_max_batch_size, 0, "sealed trees must be reused without model calls");
             } else {
@@ -211,8 +211,11 @@ fn rollout_report_siblings_reuse_reference_trees_and_merge_measured_rows() -> Re
     assert!(portia_core::provenance::is_valid_sha256_hex(
         source["numerical_backend_sha256"][0].as_str().unwrap(),
     ));
-    assert_eq!(source["reference_acquisition"]["effective_max_batch_size"], 2);
-    assert_eq!(source["reference_acquisition"]["cohorts"].as_array().unwrap().len(), 2);
+    let acquisition = &source["reference_acquisition"];
+    assert_eq!(acquisition["effective_max_batch_size"], 8);
+    let cohort_widths: Vec<_> = acquisition["cohorts"].as_array().unwrap().iter()
+        .map(|cohort| cohort.as_array().unwrap().len()).collect();
+    assert_eq!(cohort_widths, [2, 2]);
 
     // Lose one tree after a completed run. Its sealed peer participates in
     // the same lanes again, but its original checkpoint is never replaced.
@@ -287,7 +290,7 @@ fn check_shared_eval(
             loaded_bank: Some(bank.clone()),
             load_bank_path: Some(bank_path.to_owned()),
             only_node: Some(0),
-            jobs,
+            jobs: Some(jobs),
             worker_sharing,
             max_turns: 1,
             decode_preset: NurseryDecodePreset::WindTunnelRapid,

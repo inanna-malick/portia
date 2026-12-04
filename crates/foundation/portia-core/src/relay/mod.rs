@@ -159,7 +159,7 @@ pub use protocol::{
     LayerHookPoint, PostDivergenceBranchSpan, PreDivergenceCursor, PreDivergenceCursorSource,
     QwenChatMlProtocol, QwenDeflatedSiblingsReply, QwenDeflatedSiblingsRequest, QwenDeflationArm,
     QwenInterventionSiteSpec, QwenPairwiseCursorRecord, QwenSiblingLaneOutput, QwenSiblingTurnSpec,
-    GenerationStopReason, RelayDispatchStyle, SiblingDivergenceVerdict, SiblingPairVerdictKind,
+    GenerationStopReason, RawKvPersistence, RelayDispatchStyle, SiblingDivergenceVerdict, SiblingPairVerdictKind,
     TopTokenLogit, WhitenerArtifactRef, WireProtocol, MAX_QWEN_DEFLATION_STEM_SPAN,
 };
 pub use scanners::{

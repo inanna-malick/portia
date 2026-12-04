@@ -72,7 +72,7 @@ fn sibling_writes_preserve_the_parent_sqlite_and_regrade_uses_the_observed_check
         canonical_intents_by_tree: Default::default(),
     };
     let mut report = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
-        loaded_bank: Some(bank.clone()), self_check: true, structural_only: true, jobs: 1, ..Default::default()
+        loaded_bank: Some(bank.clone()), self_check: true, structural_only: true, jobs: Some(1), ..Default::default()
     }).unwrap();
     for observed in [failed.receipt, rescued.receipt] {
         let slot = report.episodes[0].nodes.iter_mut().find(|rec| rec.node_id == observed.node_id).unwrap();

@@ -199,7 +199,7 @@ for line in sys.stdin:
         only_node: Some(0),
         branch_factor: 1,
         max_depth: 1,
-        jobs: 1,
+        jobs: Some(1),
         self_check: false,
         structural_only: true,
         ..ProceduralTreeRunConfig::default()
@@ -252,7 +252,7 @@ for line in sys.stdin:
         only_node: Some(0),
         branch_factor: 1,
         max_depth: 1,
-        jobs: 1,
+        jobs: Some(1),
         self_check: false,
         structural_only: true,
         ..ProceduralTreeRunConfig::default()
@@ -355,7 +355,7 @@ for line in sys.stdin:
         only_node: Some(0),
         branch_factor: 1,
         max_depth: 1,
-        jobs: 1,
+        jobs: Some(1),
         failures_jsonl: Some(jsonl_path.clone()),
         ..ProceduralTreeRunConfig::default()
     })

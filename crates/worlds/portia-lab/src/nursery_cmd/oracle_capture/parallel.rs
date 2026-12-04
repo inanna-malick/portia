@@ -9,7 +9,7 @@ use super::procedural::{
     build_procedural_work_units, harvest_single_procedural_node, ProceduralHarvestWorkUnit,
 };
 use super::{OracleCaptureHarvestConfig, OracleCaptureHarvestReceipt};
-use crate::nursery_cmd::prewarm_qwen_slots;
+use crate::nursery_cmd::{prewarm_qwen_slots, worker_slots::wants_frontier};
 use crate::worker_pool::{run_on_lab_runtime, run_with_prewarmed_workers, worker_slot_trace_jsonl};
 use anyhow::{Context, Result};
 use portia_compiler::model_identity::{normalize_model_identifier, WorkerLaunchOptions};
@@ -290,8 +290,9 @@ where
         crate::WorkerSharing::Auto | crate::WorkerSharing::FrontierBatch => root_count,
         crate::WorkerSharing::SharedVram | crate::WorkerSharing::ProcessPerJob => units.len(),
     };
-    let worker_count = config.jobs.max(1).min(available.max(1));
-    if worker_count <= 1 && config.worker_sharing != crate::WorkerSharing::FrontierBatch {
+    anyhow::ensure!(config.jobs != Some(0), "worker count must be positive");
+    let worker_count = config.jobs.unwrap_or(1).min(available.max(1));
+    if worker_count <= 1 && !wants_frontier(config.worker_sharing, config.jobs, available) {
         let physical = spawn_worker_slot(0, 1)?;
         let mut worker = if physical.is_http() {
             let lane = SharedStdioWorkerHandle::qwen_job(physical, 0);
@@ -324,16 +325,17 @@ where
     };
     let (setup, ordered_shards, mut replay_worker, checkpoints, frontier) = run_on_lab_runtime(async move {
         let (mut workers, frontier) = prewarm_qwen_slots(
-            worker_count, cfg_snapshot.worker_sharing, cfg_snapshot.max_batch_size, trace.clone(), spawn_measured_worker,
+            cfg_snapshot.jobs, available.max(1), cfg_snapshot.worker_sharing, cfg_snapshot.max_batch_size, trace.clone(), spawn_measured_worker,
         )
             .await
             .context("parallel oracle capture worker pre-warm failed")?;
+        let worker_count = workers.len();
         let setup = Arc::new(super::prepare_harvest_geometry(
             workers.iter_mut().map(|(_, worker)| worker),
             &cfg_snapshot,
         )?);
         let schedule = frontier.as_ref().map(|frontier|
-            frontier::ReferenceAcquisition::frontier(&capture_units, frontier.effective_max_batch_size()))
+            frontier::ReferenceAcquisition::frontier(&capture_units, worker_count, frontier.effective_max_batch_size()))
             .transpose()?.unwrap_or(frontier::ReferenceAcquisition::Scalar);
         let checkpoints = Arc::new(super::checkpoint::Checkpoints::open(
             &output, &setup, &cfg_snapshot, &capture_units, &schedule,

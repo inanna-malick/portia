@@ -539,6 +539,7 @@ fn batched_raw_tokens_and_cross_family_falcon_scale_row_a2_custody_parity() {
                 stop_token_ids: vec![FALCON_EOS_TOKEN_ID],
                 bank: CartridgeBank::Base,
                 register_mux: Some(mux_spec.clone()),
+                kv_persistence: Default::default(),
                 tensor_vm_bundle_dir: None,
             })
             .expect("single-item generate_raw_tokens");

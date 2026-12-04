@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, HashMap};
 mod mode_label;
 mod observation;
 mod stage;
+mod cursor;
 mod native;
 mod thinking;
 pub(in crate::nursery_cmd::oracle_capture) use thinking::{verify_display, EntryDuty,ThoughtLineage};

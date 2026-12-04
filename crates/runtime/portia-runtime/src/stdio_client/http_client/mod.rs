@@ -143,8 +143,22 @@ pub fn normalize_worker_rpc_endpoints(raw_url: &str) -> Result<(String, Option<S
     }
 }
 
+enum WorkerRetirement {
+    Poisoned(String),
+    FrontierTransportLost,
+}
+
+impl WorkerRetirement {
+    fn reason(&self) -> &str {
+        match self {
+            Self::Poisoned(message) => message,
+            Self::FrontierTransportLost => "frontier transport failed before commitment was acknowledged",
+        }
+    }
+}
+
 struct HttpWorkerSharedCore {
-    poisoned_reason: std::sync::OnceLock<String>,
+    poisoned_reason: std::sync::OnceLock<WorkerRetirement>,
     blob_client: HttpBlobClient,
     active_endpoint: Mutex<String>,
     fallback_endpoint: Option<String>,
@@ -552,32 +566,34 @@ impl HttpInklingWorkerClient {
             }
         }
         if self.core.poisoned_reason.get().is_some() {
+            for slot in slots {
+                if self.can_cleanup_after_frontier_transport_loss(&slot) {
+                    let _ = self.drop_slot_after_frontier_transport_loss(&slot);
+                }
+            }
             return;
         }
         slots.remove("default");
         if dirty_default {
             slots.insert("default".into());
         }
-        let guard = self.mount_guard();
         for slot in slots {
             let request = if slot == "default" {
                 WorkerRequest::ResetSession
             } else {
                 WorkerRequest::DropKvSlot { kv_slot: slot.clone() }
             };
-            if let Ok(body) = request.to_wire_json_with_slot(Some(&slot)) {
-                let id = Uuid::new_v4().to_string();
-                let request = guard.apply(self.core.blob_client.reqwest_client().post(self.endpoint_url()))
-                    .header("Content-Type", "application/json")
-                    .header("Idempotency-Key", &id)
-                    .header("X-Portia-Request-Id", &id)
-                    .timeout(Duration::from_secs(2)).body(body);
-                let _ = run_http_future(async move {
-                    let _ = request.send().await;
-                    Ok(())
-                });
-            }
+            let _ = self.send_close_slot_request(&slot, &request);
         }
+    }
+
+    pub(super) fn can_cleanup_after_frontier_transport_loss(&self, slot: &str) -> bool {
+        // Only reclaim explicit names on the measured mount. The default
+        // slot is shared and a later mount may have reused any old name.
+        self.mount_epoch.is_some()
+            && self.provenance.measured_hello.is_some()
+            && matches!(self.core.poisoned_reason.get(), Some(WorkerRetirement::FrontierTransportLost))
+            && !matches!(slot.trim(), "" | "default")
     }
 
     fn mount_guard(&self) -> http_policy::MountGuard<'_> {
@@ -606,8 +622,12 @@ impl HttpInklingWorkerClient {
         self.is_executable_ready()
     }
 
-    pub(crate) fn mark_unhealthy_poisoned(&self) {
-        self.core.record_poison("fatal physical worker protocol violation");
+    pub(crate) fn mark_unhealthy_poisoned(&self, frontier_transport_lost: bool) {
+        if frontier_transport_lost {
+            self.core.retire(WorkerRetirement::FrontierTransportLost);
+        } else {
+            self.core.record_poison("fatal physical worker protocol violation");
+        }
     }
 
     pub fn effective_tokenizer_json(&self) -> Result<Vec<u8>> {

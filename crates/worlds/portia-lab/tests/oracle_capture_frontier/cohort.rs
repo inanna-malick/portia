@@ -45,6 +45,10 @@ pub(super) fn run(
     let frontier = FrontierStdioWorker::new(Arc::clone(&physical), 8, Some(8))?
         .context("measured Qwen worker did not negotiate frontier batching")?;
 
+    if sampling == ThinkingSampling::GREEDY {
+        super::mixed_raw::check(&physical, &frontier)?;
+    }
+
     run_on_lab_runtime(async move {
         let mut completed = BTreeMap::<(usize, usize), NodeParentFrontier>::new();
         let mut receipts = Vec::new();

@@ -8,7 +8,8 @@ use crate::wire::EpisodeWireSpan;
 use portia_core::bpe::QwenThinkingTokens;
 use portia_core::coords::{LayerMap, SiteMap};
 use portia_core::relay::{
-    CompletedRelayTurn, GenerateRawTokensRequest, PenSpanRecord, QwenTurnWireStyle, RelayMachine, RelayPhase,
+    CompletedRelayTurn, GenerateRawTokensRequest, PenSpanRecord, QwenTurnWireStyle, RawKvPersistence,
+    RelayMachine, RelayPhase,
     RelayStreamEvent,
 };
 use portia_core::{
@@ -185,6 +186,7 @@ pub(super) fn record_relay_turn<W: WorkerTransport + ?Sized, G: PayloadGrammarAu
                     stop_token_ids: thinking_tokens.stop_ids(),
                     bank: thinking_bank,
                     register_mux: None,
+                    kv_persistence: RawKvPersistence::CommitSlot,
                     tensor_vm_bundle_dir: None,
                 };
                 match worker.generate_raw_tokens(raw_req) {

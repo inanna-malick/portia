@@ -799,6 +799,7 @@ fn test_2_live_generate_raw_tokens_and_inspect_bf16_forward_roundtrip() {
             stop_token_ids: Vec::new(),
             bank: CartridgeBank::Base,
             register_mux: None,
+            kv_persistence: Default::default(),
             tensor_vm_bundle_dir: None,
         })
         .expect("generate_raw_tokens with empty stop_token_ids");
@@ -828,6 +829,7 @@ fn test_2_live_generate_raw_tokens_and_inspect_bf16_forward_roundtrip() {
                 stop_token_ids: explicit_stops.clone(),
                 bank: CartridgeBank::Base,
                 register_mux: None,
+                kv_persistence: Default::default(),
                 tensor_vm_bundle_dir: None,
             })
             .unwrap_or_else(|e| panic!("generate_raw_tokens stop case {prompt_tok} failed: {e:#}"));
@@ -865,6 +867,7 @@ fn test_2_live_generate_raw_tokens_and_inspect_bf16_forward_roundtrip() {
             stop_token_ids: explicit_stops.clone(),
             bank: CartridgeBank::Base,
             register_mux: None,
+            kv_persistence: Default::default(),
             tensor_vm_bundle_dir: None,
         })
         .expect("generate_raw_tokens from prefix_slot_id");
@@ -884,6 +887,7 @@ fn test_2_live_generate_raw_tokens_and_inspect_bf16_forward_roundtrip() {
             stop_token_ids: explicit_stops,
             bank: CartridgeBank::Base,
             register_mux: None,
+            kv_persistence: Default::default(),
             tensor_vm_bundle_dir: None,
         })
         .expect("generate_raw_tokens full prompt reference");
@@ -1298,6 +1302,7 @@ fn test_4_live_failed_clone_kv_slot_preserves_prepopulated_dst_atomically() {
             stop_token_ids: stops.clone(),
             bank: CartridgeBank::Base,
             register_mux: None,
+            kv_persistence: Default::default(),
             tensor_vm_bundle_dir: None,
         })
         .expect("baseline continuation from pre-populated dst_slot");
@@ -1355,6 +1360,7 @@ fn test_4_live_failed_clone_kv_slot_preserves_prepopulated_dst_atomically() {
             stop_token_ids: stops,
             bank: CartridgeBank::Base,
             register_mux: None,
+            kv_persistence: Default::default(),
             tensor_vm_bundle_dir: None,
         })
         .expect("dst_slot must remain intact and usable after failed clone");

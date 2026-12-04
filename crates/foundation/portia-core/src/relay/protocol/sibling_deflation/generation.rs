@@ -1,5 +1,22 @@
 use super::*;
 
+/// Whether a raw generation span publishes its final KV and logits to the target slot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RawKvPersistence {
+    /// Keep the entire acknowledged span available to subsequent in-turn continuations.
+    #[default]
+    CommitSlot,
+    /// Return the generation result without changing the caller's committed slot state.
+    DiscardEphemeral,
+}
+
+impl RawKvPersistence {
+    fn is_commit_slot(&self) -> bool {
+        *self == Self::CommitSlot
+    }
+}
+
 /// Raw unframed Qwen generation request (`"op": "generate_raw_tokens"` — zero `<think>\n[MODE:` framing,
 /// zero `.lark` grammar mask). Supports either fresh `prompt_token_ids` or incremental `prefix_slot_id` + `append_token_ids`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -16,6 +33,8 @@ pub struct GenerateRawTokensRequest {
     pub prefix_slot_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub append_token_ids: Vec<u32>,
+    #[serde(default, skip_serializing_if = "RawKvPersistence::is_commit_slot")]
+    pub kv_persistence: RawKvPersistence,
     pub max_new_tokens: usize,
     #[serde(default)]
     pub temperature: f64,
@@ -43,6 +62,7 @@ impl Default for GenerateRawTokensRequest {
             prompt_token_ids: Vec::new(),
             prefix_slot_id: None,
             append_token_ids: Vec::new(),
+            kv_persistence: RawKvPersistence::CommitSlot,
             max_new_tokens: 1,
             temperature: 0.0,
             top_p: 1.0,

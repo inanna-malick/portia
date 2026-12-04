@@ -97,6 +97,7 @@ fn generate_single_prepared_prompt_on_worker(
                 stop_token_ids: stop_token_ids.to_vec(),
                 bank: CartridgeBank::Base,
                 register_mux: mux_spec.cloned(),
+                kv_persistence: Default::default(),
                 tensor_vm_bundle_dir: tensor_vm_bundle_dir.map(Path::to_path_buf),
             },
         }
@@ -135,6 +136,7 @@ fn generate_single_prepared_prompt_on_worker(
                 stop_token_ids: stop_token_ids.to_vec(),
                 bank: CartridgeBank::Base,
                 register_mux: mux_spec.cloned(),
+                kv_persistence: Default::default(),
                 tensor_vm_bundle_dir: tensor_vm_bundle_dir.map(Path::to_path_buf),
             },
         }

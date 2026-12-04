@@ -168,6 +168,33 @@ fn supplied_sibling_cursors_require_the_emitted_lcp_suffix_and_sidecar_order() {
 }
 
 #[test]
+fn raw_kv_persistence_defaults_to_commit_and_roundtrips_ephemeral() {
+    let mut request = GenerateRawTokensRequest {
+        prefix_slot_id: Some("active".into()),
+        append_token_ids: vec![71],
+        ..Default::default()
+    };
+    let commit = serde_json::to_value(&request).unwrap();
+    assert!(commit.get("kv_persistence").is_none());
+    assert_eq!(
+        serde_json::from_value::<GenerateRawTokensRequest>(commit)
+            .unwrap()
+            .kv_persistence,
+        RawKvPersistence::CommitSlot
+    );
+    request.kv_persistence = RawKvPersistence::DiscardEphemeral;
+    let ephemeral = serde_json::to_value(&request).unwrap();
+    assert_eq!(ephemeral["kv_persistence"], "discard_ephemeral");
+    assert_eq!(
+        serde_json::from_value::<GenerateRawTokensRequest>(ephemeral.clone()).unwrap(),
+        request
+    );
+    let mut invalid = ephemeral;
+    invalid["kv_persistence"] = serde_json::json!("discard_slot");
+    assert!(serde_json::from_value::<GenerateRawTokensRequest>(invalid).is_err());
+}
+
+#[test]
 fn raw_tokens_and_bf16_forward_inspection_validation_and_serde() {
     assert_eq!(GenerateRawTokensRequest::default().tensor_vm_bundle_dir, None);
     let mut bad = GenerateRawTokensRequest {
@@ -184,6 +211,7 @@ fn raw_tokens_and_bf16_forward_inspection_validation_and_serde() {
         stop_token_ids: vec![QWEN3_IM_END],
         bank: CartridgeBank::Base,
         register_mux: None,
+        kv_persistence: Default::default(),
         tensor_vm_bundle_dir: None,
     };
     assert!(bad.validate().is_err());

@@ -117,9 +117,10 @@ impl Daemon {
             if digest == previous {
                 assert_eq!(epoch, previous_epoch);
             } else {
-                assert!(
-                    epoch > previous_epoch,
-                    "mount did not advance from {previous_epoch}"
+                assert_eq!(
+                    epoch,
+                    previous_epoch + 1,
+                    "mount must advance exactly once from {previous_epoch}"
                 );
             }
         }

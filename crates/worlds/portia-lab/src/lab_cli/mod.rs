@@ -251,8 +251,9 @@ pub enum LabCommands {
         shrink_failures: bool,
         #[arg(long)]
         target_layer: Option<usize>,
-        #[arg(long, default_value_t = 1)]
-        jobs: usize,
+        /// Live lanes. Frontier batching defaults to the worker’s advertised width.
+        #[arg(long)]
+        jobs: Option<std::num::NonZeroUsize>,
         /// Qwen process and KV sharing for SQL evaluation and oracle capture.
         #[arg(long, value_enum, default_value = "auto")]
         worker_sharing: crate::WorkerSharing,

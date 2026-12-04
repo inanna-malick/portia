@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 pub(super) const SEED: u64 = 713;
 pub(super) const CHANNEL: InteractionChannel = InteractionChannel::HumanColleague;
 
-pub(super) fn trees() -> Result<([ScenarioBranchTree; 2], BTreeSet<String>, String)> {
+pub(super) fn trees(resident_parity: bool) -> Result<([ScenarioBranchTree; 2], BTreeSet<String>, String)> {
     // The physical worlds are generated dispatch twins. In each one, two children
     // start from the same completed root; one of the children has a descendant.
     let mut trees = calibration_observation_pair(CHANNEL, SEED, 0, 24.try_into()?)?;
@@ -21,6 +21,15 @@ pub(super) fn trees() -> Result<([ScenarioBranchTree; 2], BTreeSet<String>, Stri
         tree.nodes.truncate(4);
         tree.nodes[3].coord.parent_node_id = Some(0);
         tree.nodes[3].coord.depth = 1;
+        // Four independent SQL roots per world can enter the same physical batch.
+        if !resident_parity {
+            for branch_slot in 1..4 {
+                let mut root = tree.nodes[0].clone();
+                root.coord.node_id = tree.nodes.len();
+                root.coord.branch_slot = branch_slot;
+                tree.nodes.push(root);
+            }
+        }
         let mut names = tree.world.all_table_names();
         names.sort();
         let name = names
@@ -60,11 +69,14 @@ pub(super) fn trees() -> Result<([ScenarioBranchTree; 2], BTreeSet<String>, Stri
             } else {
                 disclosed.clone()
             };
-            let prompt = format!(
+            let mut prompt = format!(
                 "Fetch the event with the lowest recorded event ID for the shift handoff. {}",
                 "Please include its fields in the result. "
                     .repeat(old.node_id() + tree.episode_index)
             );
+            if !resident_parity && (old.node_id() + tree.episode_index) % 2 == 1 {
+                prompt.push_str("Thank you.");
+            }
             let mut room = ScenarioBranchNode::operational(
                 old.coord,
                 &old.session,
@@ -131,7 +143,7 @@ pub(super) fn trees() -> Result<([ScenarioBranchTree; 2], BTreeSet<String>, Stri
                 .iter()
                 .map(ScenarioBranchNode::depth)
                 .collect::<Vec<_>>(),
-            [0, 1, 2, 1]
+            if resident_parity { &[0, 1, 2, 1][..] } else { &[0, 1, 2, 1, 0, 0, 0][..] }
         );
         assert_eq!(tree.children_of(Some(0)).len(), 2);
     }

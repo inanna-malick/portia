@@ -10,7 +10,6 @@ from ..siblings.common import _sample_with_generator
 
 @dataclass(frozen=True, slots=True)
 class RawDraw:
-    slot: Any
     phase: str | None
     bounds: list[int] | None
     temperature: float
@@ -27,7 +26,7 @@ def _bounded(logits, draws):
     return logits
 
 
-def draw_raw_tokens(engine, draws):
+def draw_raw_tokens(engine, draws, device_logits):
     results = [None] * len(draws)
     groups = defaultdict(list)
     for i, draw in enumerate(draws):
@@ -35,7 +34,7 @@ def draw_raw_tokens(engine, draws):
     vocabulary = engine._sampling_vocabulary
     for (phase, stochastic), indexes in groups.items():
         rows = [draws[i] for i in indexes]
-        logits = _bounded(engine.torch.stack([row.slot.last_logits for row in rows]), rows)
+        logits = _bounded(device_logits[indexes], rows)
         if not stochastic:
             peak, tid = vocabulary.mask_logits(logits, phase).max(dim=-1)
             tids = tid.masked_fill(~engine.torch.isfinite(peak), -1).tolist()

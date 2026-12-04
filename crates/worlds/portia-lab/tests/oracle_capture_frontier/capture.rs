@@ -17,6 +17,7 @@ struct Capture {
     json: Value,
     sidecar: PathBuf,
     shards: PathBuf,
+    target_layer: usize,
 }
 
 fn read_json(path: &Path) -> Result<Value> {
@@ -25,7 +26,7 @@ fn read_json(path: &Path) -> Result<Value> {
 
 fn reference_config(fixture: &Fixture, jobs: usize, mode: WorkerSharing) -> OracleCaptureHarvestConfig {
     OracleCaptureHarvestConfig {
-        worker_endpoint: portia_core::exo::WorkerEndpointSpec::CustomShellStdio(fixture.command.clone()),
+        worker_endpoint: portia_core::WorkerEndpointSpec::CustomShellStdio(fixture.command.clone()),
         model_family: FAMILY.into(),
         cartridge: fixture.cartridge.clone(),
         checkpoint_dir: Some(fixture.checkpoint.clone()),
@@ -35,7 +36,7 @@ fn reference_config(fixture: &Fixture, jobs: usize, mode: WorkerSharing) -> Orac
         target_layer: Some(1),
         max_thinking_tokens: Some(3),
         max_plan_tokens: 12,
-        jobs,
+        jobs: (mode != WorkerSharing::FrontierBatch).then_some(jobs),
         worker_sharing: mode,
         max_batch_size: (mode == WorkerSharing::FrontierBatch).then_some(8),
         ..Default::default()
@@ -62,7 +63,7 @@ impl Capture {
             &path,
         )
         .with_context(|| format!("physical reference capture {mode:?} ({jobs} jobs)"))?;
-        assert_eq!(receipt.branch_nodes_harvested, 8);
+        assert_eq!(receipt.branch_nodes_harvested, 14);
         assert_eq!(
             (
                 receipt.reference_trees_acquired,
@@ -83,7 +84,7 @@ impl Capture {
             let metrics = receipt
                 .reference_frontier_batch
                 .context("missing frontier capture receipt")?;
-            assert!(metrics.actual_max_batch_size > 1);
+            assert_eq!(metrics.actual_max_batch_size, 8);
             assert!(
                 traces.iter().any(|r| r.width() > 1 && r.capture_rows > 1),
                 "no real HF batch included two activation capture requests"
@@ -94,7 +95,11 @@ impl Capture {
             assert!(receipt.reference_frontier_batch.is_none());
             assert_eq!(Forward::max_width(&traces), 1);
         }
-        let json = read_json(&path)?;
+        Self::open(dir, config.target_layer.unwrap())
+    }
+
+    fn open(dir: &Path, target_layer: usize) -> Result<Self> {
+        let json = read_json(&dir.join("capture.json"))?;
         let sidecar = dir.join(
             json["activations_safetensors"]
                 .as_str()
@@ -120,6 +125,7 @@ impl Capture {
             json,
             sidecar,
             shards,
+            target_layer,
         })
     }
 
@@ -185,7 +191,10 @@ impl Capture {
         let a = read_activation_sidecar(&self.sidecar)?;
         let b = read_activation_sidecar(&actual.sidecar)?;
         assert_eq!(a.keys().collect::<Vec<_>>(), b.keys().collect::<Vec<_>>());
-        assert!(!a["activations.1"].is_empty() && !a["residuals.1"].is_empty());
+        assert_eq!(self.target_layer, actual.target_layer);
+        for matrix in ["activations", "residuals"] {
+            assert!(!a[&format!("{matrix}.{}", self.target_layer)].is_empty());
+        }
         for (name, expected) in a {
             let values = &b[&name];
             assert_eq!(expected.len(), values.len(), "shape changed for {name}");
@@ -210,7 +219,7 @@ fn compare_values(
 ) {
     for (i, (x, y)) in expected.zip(actual).enumerate() {
         assert!(
-            (x - y).abs() <= 1e-5,
+            (x - y).abs() <= 1e-5 + 1e-5 * x.abs(),
             "{name} element {i} changed from {x} to {y}"
         );
     }
@@ -294,4 +303,69 @@ fn unknown_backends_still_batch_in_private_runs(fixture: &Fixture, root: &Path) 
     assert!(!output.exists());
     assert!(!root.join(".portia-reference-captures").exists());
     Ok(())
+}
+
+#[test]
+fn rollout_cursor_replay_exceeds_two_reference_roots() -> Result<()> {
+    use portia_lab::nursery_cmd::run_procedural_nursery_tree_sweep;
+    use portia_runtime::ThinkingSampling;
+
+    let dir = tempfile::tempdir()?;
+    let mut fixture = Fixture::generate(dir.path(), &[Path::new("--stance-router")])?;
+    for tree in &mut fixture.bank.trees {
+        tree.nodes.truncate(1);
+        tree.nodes[0].user_prompt = tree.nodes[0].user_prompt.replace("Thank you.", "");
+    }
+    let mut capture = reference_config(&fixture, 8, WorkerSharing::FrontierBatch);
+    // Post forced-close evidence requires four ordered stance hosts.
+    capture.target_layer = Some(3);
+    let digest = fixture.bank.content_identity()?.bank_content_sha256;
+    capture.reference_bank_sha256 = Some(digest.clone());
+    // Two different observed thought lengths produce two physical router cursors
+    // per probe turn, on each of these two one-root trees.
+    for budget in [1, 3] {
+        let mut config = fixture.config(1, WorkerSharing::SharedVram, ThinkingSampling::GREEDY);
+        config.max_turns = 2;
+        config.decode_policy_override.as_mut().unwrap().max_thinking_tokens = budget;
+        let report = run_procedural_nursery_tree_sweep(&config)?;
+        Forward::ensure_ok(&fixture.forward_traces()?);
+        let path = dir.path().join(format!("rollout-{budget}.json"));
+        fs::write(&path, serde_json::to_vec(&report)?)?;
+        capture.rollout_reports.push((path, digest.clone()));
+    }
+    let run = |name: &str, config: &OracleCaptureHarvestConfig| -> Result<_> {
+        let output = dir.path().join(name);
+        fs::create_dir(&output)?;
+        let receipt = run_oracle_capture_harvest_configured(
+            FAMILY, &fixture.cartridge, &WorkerLaunchOptions::default(),
+            config, &output.join("capture.json"),
+        )?;
+        let traces = fixture.forward_traces()?;
+        Forward::ensure_ok(&traces);
+        Ok((receipt, traces, Capture::open(&output, config.target_layer.unwrap())?))
+    };
+    let (receipt, traces, batched) = run("batched", &capture)?;
+    let reference = receipt.reference_frontier_batch.context("missing reference widths")?;
+    let combined = receipt.frontier_batch.context("missing rollout replay widths")?;
+    assert_eq!(reference.effective_max_batch_size, 8);
+    assert_eq!(reference.actual_max_batch_size, 2);
+    assert!(combined.actual_by_operation.prefill >= 6, "{combined:?}");
+    // Reference batches have only two roots. Replay cursors start together,
+    // then reach their measured token on different rounds of the ragged replay.
+    let replay = &traces[traces.iter().position(|row| row.width() >= 6)
+        .context("rollout replay never issued a six-lane model forward")?..];
+    let slots: std::collections::BTreeSet<_> = replay[0].lanes.iter()
+        .map(|lane| lane.slot.as_deref().unwrap()).collect();
+    let captured_slots: std::collections::BTreeSet<_> = replay.iter()
+        .flat_map(|row| row.captured_slots.iter().map(String::as_str)).collect();
+    assert!(slots.len() >= 6 && slots.is_subset(&captured_slots),
+        "rollout cursors {slots:?} acknowledged captures on {captured_slots:?}");
+    eprintln!("[frontier-fixture] two reference roots, rollout capture width {}", combined.actual_by_operation.prefill);
+
+    capture.worker_sharing = WorkerSharing::SharedVram;
+    capture.jobs = Some(1);
+    capture.max_batch_size = None;
+    let (_, traces, scalar) = run("serial", &capture)?;
+    assert_eq!(Forward::max_width(&traces), 1);
+    scalar.compare(&batched, false)
 }

@@ -1,6 +1,7 @@
 //! Scalar, serialized shared and true frontier equivalence on a real CPU checkpoint.
 mod capture;
 mod cohort;
+mod mixed_raw;
 mod resident;
 mod worlds;
 
@@ -33,7 +34,7 @@ const CPU_ENV: &[(&str, &str)] = &[
     ("TRANSFORMERS_OFFLINE", "1"),
 ];
 const ARMS: [(usize, WorkerSharing); 4] = [
-    (1, WorkerSharing::Auto),
+    (1, WorkerSharing::SharedVram),
     (8, WorkerSharing::SharedVram),
     (8, WorkerSharing::FrontierBatch),
     (8, WorkerSharing::Auto),
@@ -53,7 +54,8 @@ impl Fixture {
     }
 
     fn generate(root: &Path, fixture_options: &[&Path]) -> Result<Self> {
-        let (trees, lexicon, order_key) = worlds::trees()?;
+        let resident_parity = fixture_options.contains(&Path::new("--resident-parity"));
+        let (trees, lexicon, order_key) = worlds::trees(resident_parity)?;
         let bank = NurseryScenarioBankJson {
             schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V4.into(),
             partition: WorldPartition::CalibrationTrain,
@@ -154,13 +156,13 @@ impl Fixture {
             record_calibration_rollout: true,
             model: FAMILY.into(),
             cartridge: self.cartridge.clone(),
-            worker_endpoint: portia_core::exo::WorkerEndpointSpec::CustomShellStdio(self.command.clone()),
+            worker_endpoint: portia_core::WorkerEndpointSpec::CustomShellStdio(self.command.clone()),
             seed: worlds::SEED,
             channel: worlds::CHANNEL,
             loaded_bank: Some(self.bank.clone()),
             episodes: 2,
             max_turns: 8,
-            jobs,
+            jobs: (worker_sharing == WorkerSharing::SharedVram || jobs == 1).then_some(jobs),
             worker_sharing,
             max_batch_size: (worker_sharing == WorkerSharing::FrontierBatch).then_some(8),
             structural_only: true,
@@ -183,6 +185,7 @@ struct Forward {
     status: String,
     error: Option<String>,
     capture_rows: usize,
+    captured_slots: Vec<String>,
     masked_rows: usize,
     constrained_consumes: usize,
 }
@@ -193,6 +196,9 @@ struct Lane {
     phase: Option<String>,
     source: Option<String>,
     destination: Option<String>,
+    slot: Option<String>,
+    prefix: Option<String>,
+    persistence: String,
 }
 
 impl Lane {
@@ -239,7 +245,7 @@ fn check_live(report: &ProceduralTreeSweepReport, traces: &[Forward], batched: b
     assert_eq!(
         report.parent_kv,
         Some(ParentKvCounts {
-            cold: 2,
+            cold: 8,
             resident: 6,
             replayed: 0
         }),
@@ -250,7 +256,7 @@ fn check_live(report: &ProceduralTreeSweepReport, traces: &[Forward], batched: b
         .iter()
         .flat_map(|episode| &episode.nodes)
         .collect();
-    assert_eq!(rooms.len(), 8);
+    assert_eq!(rooms.len(), 14);
     assert_eq!(rooms.iter().map(|room| room.depth).max(), Some(2));
     assert!(
         rooms
@@ -258,9 +264,11 @@ fn check_live(report: &ProceduralTreeSweepReport, traces: &[Forward], batched: b
             .all(|room| room.verdict.is_pass() && room.turns.len() >= 2),
         "failed rooms: {failures:?}"
     );
-    assert!(rooms
-        .iter()
-        .all(|room| room.turns.iter().all(|turn| turn.thinking_budget_forced)));
+    let budget_flags: std::collections::BTreeSet<_> = rooms.iter()
+        .filter(|room| room.depth == 0)
+        .map(|room| room.turns[0].thinking_budget_forced)
+        .collect();
+    assert_eq!(budget_flags, [false, true].into_iter().collect());
     assert!(rooms
         .iter()
         .filter(|room| room.depth == 0)
@@ -313,6 +321,11 @@ fn check_live(report: &ProceduralTreeSweepReport, traces: &[Forward], batched: b
             .as_ref()
             .expect("missing frontier sweep receipt");
         assert_eq!(metrics.effective_max_batch_size, 8);
+        assert_eq!(report.jobs, 8);
+        let active_slots = traces.iter().flat_map(|row| &row.lanes)
+            .filter(|lane| lane.op == "generate_raw_tokens")
+            .filter_map(|lane| lane.slot.as_deref()).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(active_slots.len(), 8, "raw thinking must reach all eight live slots");
         assert!(Forward::max_width(traces) <= 8);
     } else {
         assert!(report.frontier_batch.is_none());
@@ -322,7 +335,7 @@ fn check_live(report: &ProceduralTreeSweepReport, traces: &[Forward], batched: b
 
 fn check_physical_widths(traces: &[Forward], widths: portia_runtime::FrontierBatchWidths) {
     assert!(
-        widths.raw > 1 && widths.constrained > 1,
+        widths.raw == 8 && widths.constrained > 1,
         "physical widths {widths:?}"
     );
     assert!(
@@ -395,6 +408,12 @@ fn eight_live_sql_rooms_match_scalar_shared_auto_and_frontier_on_real_hybrid_cpu
     ] {
         let mut scalar = None;
         for (jobs, mode) in ARMS {
+            // Exercise both scalar launch policies without repeating the 14-room sweep.
+            let (jobs, mode) = if name == "seeded" && jobs == 8 && mode == WorkerSharing::SharedVram {
+                (1, WorkerSharing::Auto)
+            } else {
+                (jobs, mode)
+            };
             let report = run_procedural_nursery_tree_sweep(&fixture.config(jobs, mode, sampling))
                 .with_context(|| format!("{name} {mode:?} with {jobs} jobs"))?;
             let traces = fixture.forward_traces()?;
@@ -441,6 +460,16 @@ fn eight_live_sql_rooms_match_scalar_shared_auto_and_frontier_on_real_hybrid_cpu
                 let traces = fixture.forward_traces()?;
                 Forward::ensure_ok(&traces);
                 check_physical_widths(&traces, widths);
+                if sampling == ThinkingSampling::GREEDY {
+                    let mixed = traces.iter().any(|row| {
+                        row.decode_width() == 2 && row.lanes.len() == 2
+                            && row.lanes.iter().all(|lane| lane.op == "generate_raw_tokens"
+                                && lane.prefix.as_deref().is_some_and(|slot| slot.ends_with(".pre_turn"))
+                                && lane.slot.as_deref().is_some_and(|slot| slot.ends_with(".default")))
+                            && row.lanes[0].persistence != row.lanes[1].persistence
+                    });
+                    assert!(mixed, "the mixed-persistence snapshot read never reached a 2-lane HF decode");
+                }
                 assert_eq!(fixed, rooms, "{name} deterministic frontier");
                 eprintln!(
                     "[frontier-fixture] {name} deterministic live waves exercised {widths:?}"

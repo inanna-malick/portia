@@ -31,6 +31,7 @@ struct BatchWorker {
 impl FrontierStdioWorker {
     /// Start coalescing only if the measured worker advertises the frontier ABI.
     /// The worker-recommended cap is used unless the caller requests a cap.
+    /// The initial job count does not constrain independent calibration cohorts.
     pub fn new(
         inner: impl Into<PhysicalQwenWorker>,
         active_jobs: usize,
@@ -52,9 +53,7 @@ impl FrontierStdioWorker {
         };
         let worker = Arc::new(BatchWorker {
             inner,
-            limit: requested_max_batch_size
-                .unwrap_or(recommended)
-                .min(active_jobs),
+            limit: requested_max_batch_size.unwrap_or(recommended),
             hidden_size,
             widths: Mutex::default(),
         });
@@ -62,11 +61,12 @@ impl FrontierStdioWorker {
         let dispatch = Arc::clone(&worker);
         std::thread::Builder::new()
             .name("portia-frontier-live".into())
-            .spawn(move || run_live(&dispatch, &rx))?;
+            .spawn(move || run_live(dispatch.limit, &rx, |pending| dispatch.dispatch(pending)))?;
         Ok(Some(Self { worker, live }))
     }
 
     /// A live handle uses a bounded gather window, with immediate all-ready flush.
+    /// Job identifiers must be unique across concurrent live and cohort handles.
     pub fn qwen_job(&self, job: usize) -> SharedStdioWorkerHandle {
         let _ = self.live.send(Command::Started(job));
         self.handle(job, &self.live)
@@ -181,16 +181,16 @@ fn receive(command: Command, active: &mut BTreeSet<usize>, pending: &mut Vec<Sub
     }
 }
 
-fn run_live(worker: &BatchWorker, rx: &mpsc::Receiver<Command>) {
+fn run_live(limit: usize, rx: &mpsc::Receiver<Command>, mut dispatch: impl FnMut(Vec<Submission>)) {
     let mut active = BTreeSet::new();
     while let Ok(first) = rx.recv() {
-        let mut pending = Vec::with_capacity(worker.limit);
+        let mut pending = Vec::new();
         receive(first, &mut active, &mut pending);
         let Some(first) = pending.first() else {
             continue;
         };
         let deadline = first.submitted + LIVE_WINDOW;
-        while pending.len() < worker.limit {
+        while pending.len() < limit {
             // Take work already queued even when the previous forward used up the
             // entire window. Do not sleep once every registered job has arrived.
             let next = rx.try_recv().ok().or_else(|| {
@@ -202,7 +202,7 @@ fn run_live(worker: &BatchWorker, rx: &mpsc::Receiver<Command>) {
             let Some(next) = next else { break };
             receive(next, &mut active, &mut pending);
         }
-        worker.dispatch(pending);
+        dispatch(pending);
     }
 }
 
@@ -311,7 +311,10 @@ impl BatchWorker {
             Err(err) => {
                 // An envelope-level fault leaves commitment unknown. In
                 // particular, never feed UnknownOp into the raw-thinking retry.
-                worker.mark_unhealthy_poisoned();
+                worker.mark_unhealthy_poisoned(matches!(
+                    err,
+                    RuntimeError::WorkerFatal(WorkerFatalError::Timeout(_) | WorkerFatalError::HttpTransport(_))
+                ));
                 let fatal = match err {
                     RuntimeError::WorkerFatal(err @ WorkerFatalError::WorkerPoisoned { .. }) => err,
                     other => WorkerFatalError::WorkerPoisoned {
@@ -409,5 +412,66 @@ fn settle(response: WorkerResponse) -> Result<WorkerResponse> {
             Err(WorkerFatalError::RemoteWorkerError { message }.into())
         }
         reply => Ok(reply),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eight_ready_live_snapshot_requests_dispatch_before_the_deadline() {
+        let (tx, rx) = mpsc::channel();
+        let (dispatched, observed) = mpsc::channel();
+        let (reply, _) = mpsc::channel();
+        // Keep the gather deadline out of reach. The only valid dispatch trigger
+        // while the command channel remains open is the eight-job ready barrier.
+        let submitted = Instant::now() + Duration::from_secs(60);
+        for job in 0..8 {
+            tx.send(Command::Started(job)).unwrap();
+        }
+        for job in 0..8 {
+            let active = format!("nursery.{job}.default");
+            tx.send(Command::Request(Box::new(Submission {
+                job,
+                submitted,
+                lane: FrontierSlotRequest {
+                    kv_slot: active.clone(),
+                    request: WorkerRequest::GenerateRawTokens {
+                        request: portia_core::relay::GenerateRawTokensRequest {
+                            slot_id: Some(active),
+                            prefix_slot_id: Some(format!("nursery.{job}.pre_turn")),
+                            append_token_ids: vec![71],
+                            ..Default::default()
+                        },
+                    },
+                },
+                reply: reply.clone(),
+            })))
+            .unwrap();
+        }
+        let runner = std::thread::spawn(move || {
+            run_live(16, &rx, |pending| {
+                dispatched.send(pending).unwrap();
+            });
+        });
+        let batch = observed.recv_timeout(Duration::from_secs(5));
+        drop(tx);
+        runner.join().unwrap();
+        let batch = batch.unwrap();
+        assert_eq!(batch.len(), 8);
+        for (job, item) in batch.into_iter().enumerate() {
+            assert_eq!(item.job, job);
+            assert_eq!(item.lane.kv_slot, format!("nursery.{job}.default"));
+            let WorkerRequest::GenerateRawTokens { request } = item.lane.request else {
+                panic!("expected raw generation");
+            };
+            assert_eq!(request.slot_id.as_deref(), Some(item.lane.kv_slot.as_str()));
+            assert_eq!(
+                request.prefix_slot_id,
+                Some(format!("nursery.{job}.pre_turn"))
+            );
+            assert_eq!(request.append_token_ids, [71]);
+        }
     }
 }
