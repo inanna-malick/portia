@@ -81,7 +81,7 @@ fn measured_terminal_prose_separates_verified_clarification_from_unsupported_rep
         portia_sql::DbTarget::SqliteFile(post),
         node_runner::node_write_policy(node),
     )?;
-    node_runner::warm_driver_for_node(&mut driver, node, &[])?;
+    node_runner::warm_driver_for_node(&mut driver, node, &mut Vec::new())?;
     driver.set_interaction_channel(unit.tree.channel);
     let tokenizer = TokenizerHarness::synthetic_byte_bpe(&[b"\n-".to_vec()], b"<eos>")?;
     let policy = BankResolutionPolicy::UnpatchedBaseTrunk;
@@ -248,7 +248,7 @@ fn shortened_result_and_abstain_require_the_correct_local_sql_witness() -> Resul
                 portia_sql::DbTarget::SqliteFile(after),
                 node_runner::node_write_policy(node),
             )?;
-            node_runner::warm_driver_for_node(&mut driver, node, &[])?;
+            node_runner::warm_driver_for_node(&mut driver, node, &mut Vec::new())?;
             let mut earlier = Vec::new();
             for step in &node.reference_steps[..node.reference_steps.len() - 1] {
                 let sql = if step.mode == Mode::Read && !matches_request {

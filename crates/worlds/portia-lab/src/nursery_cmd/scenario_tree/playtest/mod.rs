@@ -115,7 +115,7 @@ fn open_rehydrated_driver_and_cycles<'tree>(
     pre_sqlite_path: &Path,
     sqlite_path: &Path,
     node: &ScenarioBranchNode,
-    ancestor_probes: &[String],
+    ancestor_probes: &mut Vec<String>,
     inherited_write_ledger: Option<&SessionDbWriteLedger>,
     inherited_history: &[portia_nursery::procedural_sql::PublicRoomEvidence],
     prior_turns: &[RecordedPlaytestTurn],
@@ -350,7 +350,7 @@ pub fn init_playtest_session(playtest_dir: &Path, cfg: PlaytestInitConfig<'_>) -
         )
     })?;
 
-    let state = PlaytestSessionState {
+    let mut state = PlaytestSessionState {
         tree,
         path_node_ids,
         room_cursor: 0,
@@ -369,7 +369,7 @@ pub fn init_playtest_session(playtest_dir: &Path, cfg: PlaytestInitConfig<'_>) -
         &pre_sqlite_path,
         &sqlite_path,
         root_node,
-        &state.ancestor_probes,
+        &mut state.ancestor_probes,
         state.inherited_write_ledger.as_ref(),
         &state.inherited_history,
         &[], &[],
@@ -459,7 +459,7 @@ pub fn step_playtest_session_with_options<'a>(
         &pre_sqlite_path,
         &sqlite_path,
         &node,
-        &state.ancestor_probes,
+        &mut state.ancestor_probes,
         state.inherited_write_ledger.as_ref(),
         &state.inherited_history,
         &state.room_turns, state.ask_reviews.get(&nid).map(Vec::as_slice).unwrap_or_default(),
@@ -675,7 +675,7 @@ pub fn step_playtest_session_with_options<'a>(
             &pre_sqlite_path,
             &sqlite_path,
             next_node,
-            &state.ancestor_probes,
+            &mut state.ancestor_probes,
             state.inherited_write_ledger.as_ref(),
             &state.inherited_history,
             &[], &[],
@@ -733,7 +733,7 @@ fn playtest_restores_the_original_suspension_after_the_ask_becomes_recognized() 
     let active = dir.path().join("active.sqlite");
     write_node_pre_state_sqlite_file(&tree.world, node, &pre)?;
     let restore = |turns: &[RecordedPlaytestTurn], archived: &[_]| open_rehydrated_driver_and_cycles(
-        &tree, &pre, &active, node, &[], None, &replay.inherited_history, turns, archived);
+        &tree, &pre, &active, node, &mut Vec::new(), None, &replay.inherited_history, turns, archived);
     for deferred in [false, true] {
         let (mut driver, _, _) = restore(&prefix_turns, &[])?;
         assert_eq!(assess_causal_ask_with_ancestry(&tree.world, driver.backend(), node, &replay.inherited_history,

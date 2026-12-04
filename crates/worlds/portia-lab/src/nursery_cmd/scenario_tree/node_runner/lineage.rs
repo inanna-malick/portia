@@ -544,7 +544,7 @@ pub(in crate::nursery_cmd) fn synthesize_checkpoint_lineage_with_style_on(
             frontier.ancestor_probes.clear();
             frontier.write_ledger = None;
         }
-        warm_driver_for_node(&mut temp_driver, anc_node, &frontier.ancestor_probes)?;
+        warm_driver_for_node(&mut temp_driver, anc_node, &mut frontier.ancestor_probes)?;
         if let Some(ledger) = frontier.write_ledger.as_deref() {
             temp_driver.restore_write_ledger(ledger.clone())?;
         }
@@ -620,51 +620,32 @@ pub(in crate::nursery_cmd) fn node_write_policy(node: &ScenarioBranchNode) -> po
     }
 }
 
-/// Replay same-session ancestor probes or materialize the node's declared entering discovery.
+/// Initialize the driver's discovery without emitting wire spans. Persist the
+/// exact setup probes in the same collection as later successful live probes,
+/// so a warm successor can restore both sources in order.
 pub(in crate::nursery_cmd) fn warm_driver_for_node(
     driver: &mut LiveSqlSessionDriver,
     node: &ScenarioBranchNode,
-    ancestor_probes: &[String],
+    probes: &mut Vec<String>,
 ) -> Result<()> {
-    if !ancestor_probes.is_empty() {
-        for probe_sql in ancestor_probes {
-            let obs = driver.execute_turn(Mode::Probe, probe_sql, |_| {
-                Ok(portia_core::SessionInterruptReply::ApproveWrite)
-            });
-            if !obs.ok {
-                bail!(
-                    "ancestor probe replay failed on {probe_sql:?}: {:?}",
-                    obs.error
-                );
-            }
+    if probes.is_empty() && node.depth() > 0 {
+        let memory = &node.transition.entering.memory;
+        if memory.catalog_discovered {
+            probes.push("SHOW TABLES;".to_owned());
         }
-        driver.begin_new_task();
-    } else if node.depth() > 0 {
-        if node.transition.entering.memory.catalog_discovered {
-            let obs = driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| {
-                Ok(portia_core::SessionInterruptReply::ApproveWrite)
-            });
-            if !obs.ok {
-                bail!(
-                    "entering-memory SHOW TABLES warm-up failed on node {}: {:?}",
-                    node.node_id(),
-                    obs.error
-                );
-            }
+        probes.extend(memory.probed_tables.iter().map(|table| {
+            format!("DESCRIBE \"{}\";", table.replace('"', "\"\""))
+        }));
+    }
+    for sql in probes.iter() {
+        let obs = driver.execute_turn(Mode::Probe, sql, |_| {
+            Ok(portia_core::SessionInterruptReply::ApproveWrite)
+        });
+        if !obs.ok {
+            bail!("discovery replay failed on node {} for {sql:?}: {:?}", node.node_id(), obs.error);
         }
-        for tbl in &node.transition.entering.memory.probed_tables {
-            let desc = format!("DESCRIBE \"{}\";", tbl.replace('"', "\"\""));
-            let obs = driver.execute_turn(Mode::Probe, &desc, |_| {
-                Ok(portia_core::SessionInterruptReply::ApproveWrite)
-            });
-            if !obs.ok {
-                bail!(
-                    "entering-memory {desc:?} warm-up failed on node {}: {:?}",
-                    node.node_id(),
-                    obs.error
-                );
-            }
-        }
+    }
+    if !probes.is_empty() || node.depth() > 0 {
         driver.begin_new_task();
     }
     Ok(())
@@ -767,6 +748,40 @@ mod tests {
         ) -> portia_runtime::Result<ConsumeTokenOutcome> {
             Err(WorkerFatalError::UnexpectedEof(String::new()).into())
         }
+    }
+
+    #[test]
+    fn access_reset_discovery_and_successful_probes_persist_to_the_warm_child() -> anyhow::Result<()> {
+        use super::warm_driver_for_node;
+        use portia_core::SessionWritePolicy;
+        use portia_sql::{session::LiveSqlSessionDriver, TableName};
+
+        let tree = &build_act_eval_suite(NurseryAct::EarlyGame, 5, 42, None)[0];
+        let mut reset = tree.nodes.iter().find(|node| node.depth() > 0).unwrap().clone();
+        reset.transition.entering.memory.catalog_discovered = true;
+        reset.transition.entering.memory.probed_tables = ["items_a".to_owned()].into();
+        let mut child = reset.clone();
+        child.transition.entering.memory = Default::default();
+        let driver = || LiveSqlSessionDriver::from_setup_sql(
+            "CREATE TABLE items_a(id INTEGER); CREATE TABLE items_b(id INTEGER);",
+            SessionWritePolicy::ReadOnly,
+        );
+        let mut probes = Vec::new();
+        let mut entered = driver()?;
+        warm_driver_for_node(&mut entered, &reset, &mut probes)?;
+        assert_eq!(probes, ["SHOW TABLES;", "DESCRIBE \"items_a\";"]);
+        let describe_b = "DESCRIBE items_b;";
+        let observation = entered.execute_turn(Mode::Probe, describe_b, |_| unreachable!());
+        assert!(observation.ok);
+        probes.push(describe_b.to_owned());
+
+        let mut resumed = driver()?;
+        warm_driver_for_node(&mut resumed, &child, &mut probes)?;
+        assert_eq!(resumed.probed_table_names(), [
+            TableName::new("items_a"), TableName::new("items_b"),
+        ].into());
+        assert_eq!(probes, ["SHOW TABLES;", "DESCRIBE \"items_a\";", describe_b]);
+        Ok(())
     }
 
     #[test]

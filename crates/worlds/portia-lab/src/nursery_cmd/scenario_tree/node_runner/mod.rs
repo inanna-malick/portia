@@ -289,7 +289,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
     };
     let child = pre.fork()?;
 
-    let (effective_parent_wire, effective_parent_probes, write_ledger) = if cold_access_entry {
+    let (effective_parent_wire, mut next_probes, write_ledger) = if cold_access_entry {
         (BranchWireHistory::default(), Vec::new(), None)
     } else {
         (inherited.wire_history, inherited.ancestor_probes, inherited.write_ledger)
@@ -299,7 +299,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         child.target(),
         node_write_policy(node),
     )?;
-    warm_driver_for_node(&mut driver, node, &effective_parent_probes)?;
+    warm_driver_for_node(&mut driver, node, &mut next_probes)?;
     if let Some(ledger) = write_ledger {
         driver.restore_write_ledger((*ledger).clone())?;
     }
@@ -494,7 +494,6 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         )?);
     }
 
-    let mut next_probes = effective_parent_probes;
     let mut committed_sql = Vec::new();
     for action in &observed_steps {
         if let ObservedTurnStep::Probe { sql } = action {

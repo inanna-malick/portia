@@ -492,7 +492,7 @@ fn process_room_with_batch(
         scenario_tree::node_runner::node_write_policy(node),
     )?;
     let mut probes = warm_parent.map_or_else(Vec::new, |p| p.probes.clone());
-    scenario_tree::node_runner::warm_driver_for_node(&mut driver, node, &probes)?;
+    scenario_tree::node_runner::warm_driver_for_node(&mut driver, node, &mut probes)?;
     if let Some(p) = warm_parent {
         driver.restore_write_ledger(p.ledger.clone())?;
     }

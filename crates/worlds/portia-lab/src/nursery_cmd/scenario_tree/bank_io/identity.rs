@@ -408,7 +408,7 @@ impl ScenarioBankIdentity {
                 if cold && !report.self_check && !rec.turns.is_empty()
                     && (report.dialect == NurseryDialect::Postgres || rec.parent_node_id.is_some()) {
                     ensure!(rec.kv_entry == Some(crate::nursery_cmd::scenario_tree::ParentKvEntry::Cold)
-                        && (rec.sql_socket_span.is_some() || rec.rollout.is_some()), "live cold entry lacks its socket");
+                        && rec.sql_socket_span.is_some(), "live cold entry lacks its socket");
                 }
                 if let Some(span) = &rec.sql_socket_span {
                     let socket = portia_sql_types::SqlSessionSocket {
@@ -486,6 +486,65 @@ mod tests {
             trees: vec![tree],
         };
         assert_eq!(bank.inventory().unwrap()[&id].disturbances, state.disturbances);
+    }
+
+    #[test]
+    fn regrade_cold_postgres_root_requires_lean_socket_even_with_rollout() -> Result<()> {
+        use crate::nursery_cmd::{
+            build_eval_scenario_bank, run_procedural_nursery_tree_sweep, ProceduralTreeRunConfig,
+        };
+        use crate::nursery_cmd::scenario_tree::{ParentKvEntry, RecordedSqlRoom};
+        use portia_core::{CartridgeBank, PenOwner};
+        use portia_runtime::{EpisodeSpanKind, EpisodeWireSpan};
+        use portia_sql_types::SqlSessionSocket;
+
+        let bank = build_eval_scenario_bank(None, None, 1, None, 17, 1, 1, 1, false, None, 1, None)?;
+        let mut report = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
+            loaded_bank: Some(bank.clone()),
+            only_node: Some(0),
+            self_check: true,
+            ..Default::default()
+        })?;
+        // Exercise authentication directly. The reference steps provide a nonempty
+        // receipt, and the PostgreSQL identity is computed without starting a server.
+        let (identity, realization) = bank.execution_identity(NurseryDialect::Postgres)?;
+        report.dialect = NurseryDialect::Postgres;
+        report.realization_sha256 = Some(realization);
+        report.self_check = false;
+        let socket = SqlSessionSocket {
+            dialect: report.dialect.sql_dialect(),
+            access: bank.trees[0].nodes[0].session.access_mode,
+            caller: report.channel,
+        };
+        let root = &mut report.episodes[0].nodes[0];
+        assert!(!root.turns.is_empty());
+        root.trigger_clock = Some(RoomClock::for_turn(root.node_id)?);
+        root.kv_entry = Some(ParentKvEntry::Cold);
+        assert!(root.sql_socket_span.is_none());
+        root.rollout = Some(RecordedSqlRoom {
+            provenance_sha256: "a".repeat(64),
+            spans: Vec::new(),
+            transcript_sha256: "b".repeat(64),
+        });
+        let error = identity.verify_report(&report, &bank).unwrap_err();
+        assert!(error.to_string().contains("live cold entry lacks its socket"), "{error}");
+
+        let root = &mut report.episodes[0].nodes[0];
+        root.rollout = None;
+        root.sql_socket_span = Some(EpisodeWireSpan {
+            thinking_budget_forced: false,
+            kind: EpisodeSpanKind::EnvironmentSocket { turn_index: 0, socket },
+            pen: PenOwner::HarnessPen,
+            requested_bank: CartridgeBank::Base,
+            resolved_bank: CartridgeBank::Base,
+            producer_bank: None,
+            inferred_mode: None,
+            text: socket.system_envelope(),
+            token_ids: vec![42],
+            captured_layers: Default::default(),
+            captured_sites: Default::default(),
+        });
+        identity.verify_report(&report, &bank)
     }
 
     #[test]

@@ -504,7 +504,7 @@ fn harvest_trajectory(
     let backend = portia_nursery::procedural_sql::open_node_pre_state_backend(&tree.world, opening)?;
     let mut driver = LiveSqlSessionDriver::from_backend(backend, node_write_policy(opening))?;
     driver.set_interaction_channel(tree.channel);
-    warm_driver_for_node(&mut driver, opening, &[])?;
+    warm_driver_for_node(&mut driver, opening, &mut Vec::new())?;
     let mut history = Vec::new();
 
     let wire_style = harvester.wire_style;
