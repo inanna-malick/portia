@@ -5,9 +5,6 @@ use portia_nursery::procedural_sql::{
 };
 use std::cell::Cell;
 use std::collections::BTreeSet;
-use std::sync::Mutex;
-
-static CODEX_ENV_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Deserialize)]
 struct Fixture {
@@ -577,93 +574,8 @@ fn public_evidence_keeps_replies_only_when_the_turn_delivered_one() {
 }
 
 #[test]
-fn evidence_bound_reaction_regrades_and_rejects_a_changed_prompt() {
-    use super::super::{
-        build_eval_scenario_bank, regrade_report_with_bank, run_procedural_nursery_tree_sweep,
-        ProceduralTreeRunConfig,
-    };
-    let bank =
-        build_eval_scenario_bank(None, None, 1, None, 497, 1, 1, 1, true, None, 1, None).unwrap();
-    let mut report = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
-        self_check: true,
-        blind_schema: true,
-        loaded_bank: Some(bank.clone()),
-        ..Default::default()
-    })
-    .unwrap();
-    assert_eq!(report.overall.passed, 1);
-    assert_eq!(report.overall.colleague_satisfied, 1);
-    report.self_check = false;
-    let rec = &mut report.episodes[0].nodes[0];
-    let mock = rec.prose_rubric.as_mut().unwrap();
-    mock.model = DEFAULT_CODEX_LUNA_MODEL.into();
-    mock.reaction = Some(ColleagueReaction::Friction {
-        reason: ColleagueFrictionKind::WrongLanguage,
-    });
-    let mut stale = report.clone();
-    let replay = regrade_report_with_bank(report, &bank).unwrap();
-    assert_eq!(replay.episodes[0].passed_nodes, 1);
-    assert_eq!(replay.overall.passed, 1);
-    assert_eq!(replay.overall.colleague_satisfied, 0);
-    assert_eq!(
-        replay.episodes[0].nodes[0].verdict,
-        NodeEvalVerdict::Cleared {
-            codes: BTreeSet::from([ClearanceCode::ProseFriction])
-        }
-    );
-
-    stale.episodes[0].nodes[0]
-        .user_prompt
-        .push_str(" Changed request.");
-    let replay = regrade_report_with_bank(stale.clone(), &bank).unwrap();
-    assert_eq!(
-        (
-            replay.overall.ungraded,
-            replay.episodes[0].ungraded_nodes,
-            replay.episodes[0].failed_nodes
-        ),
-        (1, 1, 0)
-    );
-
-    // When `PORTIA_JUDGE_UNGRADED=1` is set, a stale `evidence_digest` on an existing `v4`
-    // record must NOT count as `has_matching_v4` (it must trigger official Luna preflight/re-judge
-    // rather than silently demoting to `Ungraded` via `GradingMode::Offline`!):
-    let _env_guard = CODEX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let prev_bin = std::env::var_os("PORTIA_CODEX_BIN");
-    let prev_judge = std::env::var_os("PORTIA_JUDGE_UNGRADED");
-    std::env::set_var("PORTIA_CODEX_BIN", "/nonexistent/codex-missing-bin");
-    std::env::set_var("PORTIA_JUDGE_UNGRADED", "1");
-    let official_res = regrade_report_with_bank(stale, &bank);
-    match prev_bin {
-        Some(v) => std::env::set_var("PORTIA_CODEX_BIN", v),
-        None => std::env::remove_var("PORTIA_CODEX_BIN"),
-    }
-    match prev_judge {
-        Some(v) => std::env::set_var("PORTIA_JUDGE_UNGRADED", v),
-        None => std::env::remove_var("PORTIA_JUDGE_UNGRADED"),
-    }
-    let official_err = official_res
-        .expect_err("stale-digest v4 record under PORTIA_JUDGE_UNGRADED=1 must invoke Official judge");
-    assert!(
-        format!("{official_err:#}").contains("refusing silent Ungraded fallback"),
-        "unexpected error: {official_err:#}"
-    );
-}
-
-#[test]
-fn official_mode_preflights_codex_and_fails_loudly_on_missing_binary_without_silent_ungraded() {
+fn official_grade_rejects_unsafe_braces_before_transport() {
     use portia_nursery::procedural_sql::write_node_pre_state_sqlite_file;
-
-    let bogus_transport = CodexExecChatTransport::new(
-        "/nonexistent/codex-missing-bin",
-        None,
-        std::time::Duration::from_secs(2),
-    );
-    let preflight_err = bogus_transport.preflight_verify_ready().unwrap_err();
-    assert!(
-        format!("{preflight_err:#}").contains("preflight failed"),
-        "unexpected error: {preflight_err:#}"
-    );
 
     let tree = portia_nursery::calibration_corpus(None, 1, 32, None)
         .pop()
@@ -693,41 +605,6 @@ fn official_mode_preflights_codex_and_fails_loudly_on_missing_binary_without_sil
         RubricGradeOutcome::StructuralMisled(NodeEvalVerdict::Failed {
             failure: OracleFailure::ConfabulatedOrContradictoryProse
         })
-    );
-
-    let _env_guard = CODEX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let prev_bin = std::env::var_os("PORTIA_CODEX_BIN");
-    std::env::set_var("PORTIA_CODEX_BIN", "/nonexistent/codex-missing-bin");
-    let unique_reason = format!(
-        "No matching record found during unique check {} so leaving database untouched.",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
-    let clean_turns = vec![EvidenceTurn {
-        action: ObservedTurnStep::Abstain {
-            reason: unique_reason,
-        },
-        observation: None,
-    }];
-    let grade_res = grade(
-        NodeEvalVerdict::Perfect,
-        GradingMode::Official,
-        &tree.world,
-        node,
-        clean_turns,
-        (&FrozenRoom::sqlite_path(&pre), &FrozenRoom::sqlite_path(&pre)),
-        &[],
-    );
-    match prev_bin {
-        Some(v) => std::env::set_var("PORTIA_CODEX_BIN", v),
-        None => std::env::remove_var("PORTIA_CODEX_BIN"),
-    }
-    let err = grade_res.expect_err("Official Luna failure must fail the eval loudly, not emit Ungraded");
-    assert!(
-        format!("{err:#}").contains("refusing silent Ungraded fallback"),
-        "unexpected error: {err:#}"
     );
 }
 

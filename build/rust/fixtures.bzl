@@ -262,7 +262,7 @@ _PROCESS_SUITES = {
     "portia-cli": ["portable_linux_package_suite"],
     "portia-exo": ["actor_scheduler_proptest", "dom_fold_shadow_proptest"],
     "portia-exo-lab": ["gym_manifest_and_verifier_suite"],
-    "portia-lab": ["bank_grammar_integration"],
+    "portia-lab": ["playtest_result_cursor"],
     "portia-nursery": ["unit", "external_transfer_suite"],
     "portia-rpc": ["proptest_rpc_stateful_coroutine_seam", "proptest_rpc_wire_and_socket_seam"],
     "portia-sql": ["proptest_lark_binder_sqlite_seam"],
@@ -291,13 +291,16 @@ def runtime_inputs(package, target_name, kind):
         venv = read_root_config("nix", "test_venv")
         if venv:
             env["VIRTUAL_ENV"] = venv
-    if package == "portia-lab" and suite == "unit":
-        # These in-process SQLite and grammar tests share the worker's CPUs.
+    if package == "portia-lab" and suite in [
+        "unit", "bank_grammar_integration", "oracle_capture_frontier", "oracle_capture_integration",
+        "sql_portfolio_integration", "subagent_luna_portfolio", "synth_user_transport",
+    ]:
+        # Keep the lab unit harness's original libtest and Rayon settings across the split.
         env["RUST_TEST_THREADS"] = "6"
         env["RAYON_NUM_THREADS"] = "4"
-    if package == "portia-lab" and suite in ["bank_grammar_integration", "sql_portfolio_integration", "subagent_luna_portfolio"]:
-        # The independent portfolio and grammar cases each verify complete SQL banks.
-        env["RAYON_NUM_THREADS"] = "4"
+    if package == "portia-lab" and suite == "unit":
+        # A broken in-process grading guard must never reach an authenticated judge.
+        env["PORTIA_CODEX_BIN"] = "/dev/null/codex"
     if package == "portia-cli" and suite == "unit":
         runner = "//build/fixtures:cli_unit_test"
         env["PORTIA_TEST_SQLITE_TEMPLATES"] = "$(location //:cli_sqlite_templates)"

@@ -3,6 +3,9 @@
 use super::*;
 use portia_core::domain::BiasedScaleBand;
 use portia_sql_types::EpistemicRuleTag;
+use portia_worlds_extra::rust_ast::offline_sweep::{
+    resolve_counterexample_expected_mode, NURSERY_ALLOWED_MODES,
+};
 use portia_worlds_extra::rust_ast::spec::RustAstFailure;
 use proptest::prelude::*;
 

@@ -590,3 +590,160 @@ fn a_cited_mean_requires_runtimes_observed_before_the_question() {
     assert_ne!(ask["action"]["resolution"], "operator_clarified");
     assert!(ask["observation"].as_str().unwrap().contains("NUDGED:"));
 }
+
+fn rubric_regrade_fixture(dir: &Path) -> (PathBuf, portia_lab::ProceduralTreeSweepReport) {
+    use portia_lab::{
+        build_eval_scenario_bank, run_procedural_nursery_tree_sweep, save_verified_scenario_bank_json,
+        ProceduralTreeRunConfig,
+    };
+    let bank =
+        build_eval_scenario_bank(None, None, 1, None, 497, 1, 1, 1, true, None, 1, None).unwrap();
+    let mut report = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
+        self_check: true,
+        blind_schema: true,
+        loaded_bank: Some(bank.clone()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(report.overall.passed, 1);
+    assert_eq!(report.overall.colleague_satisfied, 1);
+    report.self_check = false;
+    let path = dir.join("bank.json");
+    save_verified_scenario_bank_json(&bank, &path).unwrap();
+    (path, report)
+}
+
+fn official_regrade(
+    report: &Path,
+    bank: &Path,
+    out: &Path,
+    cache: &Path,
+    codex: &Path,
+) -> Command {
+    let mut cmd = command();
+    cmd.arg("--from-report-json")
+        .arg(report)
+        .arg("--load-bank-json")
+        .arg(bank)
+        .arg("--out-json")
+        .arg(out)
+        .env("PORTIA_JUDGE_UNGRADED", "1")
+        .env("XDG_CACHE_HOME", cache)
+        .env("PORTIA_CODEX_BIN", codex);
+    cmd
+}
+
+fn assert_official_regrade_refuses_fallback(report: &Path, bank: &Path, dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fake = dir.join("codex-fixture");
+    std::fs::write(
+        &fake,
+        r#"#!/bin/sh
+set -eu
+case "$1" in
+    login)
+        [ "$#" -eq 2 ] && [ "$2" = status ] || exit 2
+        printf 'login status\n' >> "$PORTIA_TEST_CODEX_CALLS"
+        ;;
+    exec)
+        printf 'exec\n' >> "$PORTIA_TEST_CODEX_CALLS"
+        cat >/dev/null
+        printf 'fixture judge rejected evaluation\n' >&2
+        exit 37
+        ;;
+    *) exit 2 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let calls = dir.join("codex-calls");
+    let out = dir.join("official-out.json");
+    let cache = dir.join("official-cache");
+    let command = official_regrade(report, bank, &out, &cache, &fake)
+        .env("PORTIA_TEST_CODEX_CALLS", &calls)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&command.stderr);
+    assert!(!command.status.success(), "{stderr}");
+    assert!(stderr.contains("refusing silent Ungraded fallback"), "{stderr}");
+    assert!(stderr.contains("fixture judge rejected evaluation"), "{stderr}");
+    let calls = std::fs::read_to_string(calls).unwrap();
+    let mut calls = calls.lines();
+    assert_eq!(calls.next(), Some("login status"));
+    assert_eq!(calls.next(), Some("exec"));
+    assert!(calls.all(|call| call == "exec"));
+    assert!(!out.exists(), "failed official judge wrote a report");
+}
+
+#[test]
+fn evidence_bound_reaction_regrades_and_rejects_a_changed_prompt() {
+    use portia_lab::{write_json_atomic_persist, ProceduralTreeSweepReport, DEFAULT_CODEX_LUNA_MODEL};
+    use portia_nursery::procedural_sql::{
+        ClearanceCode, ColleagueFrictionKind, ColleagueReaction, NodeEvalVerdict,
+    };
+    use std::collections::BTreeSet;
+
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
+    let (bank, mut original) = rubric_regrade_fixture(dir);
+    let mock = original.episodes[0].nodes[0].prose_rubric.as_mut().unwrap();
+    mock.model = DEFAULT_CODEX_LUNA_MODEL.into();
+    mock.reaction = Some(ColleagueReaction::Friction {
+        reason: ColleagueFrictionKind::WrongLanguage,
+    });
+    let report = dir.join("recorded.json");
+    let out = dir.join("offline-out.json");
+    let cache = dir.join("offline-cache");
+    write_json_atomic_persist(&report, &original).unwrap();
+    let replay: ProceduralTreeSweepReport =
+        serde_json::from_value(offline_regrade(&report, &bank, &out, &cache, None)).unwrap();
+    assert_eq!(replay.episodes[0].passed_nodes, 1);
+    assert_eq!(replay.overall.passed, 1);
+    assert_eq!(replay.overall.colleague_satisfied, 0);
+    assert_eq!(
+        replay.episodes[0].nodes[0].verdict,
+        NodeEvalVerdict::Cleared {
+            codes: BTreeSet::from([ClearanceCode::ProseFriction])
+        }
+    );
+
+    original.episodes[0].nodes[0].user_prompt.push_str(" Changed request.");
+    write_json_atomic_persist(&report, &original).unwrap();
+    let replay: ProceduralTreeSweepReport =
+        serde_json::from_value(offline_regrade(&report, &bank, &out, &cache, None)).unwrap();
+    assert_eq!(
+        (replay.overall.ungraded, replay.episodes[0].ungraded_nodes, replay.episodes[0].failed_nodes),
+        (1, 1, 0)
+    );
+
+    // A stale v4 digest cannot stand in for an official reaction to changed evidence.
+    assert_official_regrade_refuses_fallback(&report, &bank, dir);
+}
+
+#[test]
+fn official_mode_preflights_codex_and_fails_loudly_on_missing_binary_without_silent_ungraded() {
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
+    let (bank, mut original) = rubric_regrade_fixture(dir);
+    original.episodes[0].nodes[0].prose_rubric = None;
+    let report = dir.join("recorded.json");
+    portia_lab::write_json_atomic_persist(&report, &original).unwrap();
+    let out = dir.join("missing-out.json");
+    let command = official_regrade(
+        &report,
+        &bank,
+        &out,
+        &dir.join("missing-cache"),
+        &dir.join("nonexistent-codex"),
+    )
+    .output()
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&command.stderr);
+    assert!(!command.status.success(), "{stderr}");
+    assert!(stderr.contains("preflight failed"), "{stderr}");
+    assert!(!out.exists(), "failed preflight wrote a report");
+
+    assert_official_regrade_refuses_fallback(&report, &bank, dir);
+}
