@@ -4,6 +4,16 @@ use crate::nursery_cmd::scenario_tree::bank_io::BankSchemaRequest;
 use crate::nursery_cmd::scenario_tree::twinned_bank::{finish_eval_bank, project_loaded_surface};
 use crate::nursery_cmd::ScenarioPromptSurface;
 
+#[derive(serde::Deserialize)]
+struct ShrinkSourceHeader {
+    #[serde(default)]
+    schema_version: crate::nursery_cmd::scenario_tree::ReportSchemaVersion,
+    #[serde(default)]
+    dialect: NurseryDialect,
+    #[serde(default)]
+    prompt_surface: Option<crate::nursery_cmd::StoredPromptSurface>,
+}
+
 fn prepare_eval_arms(
     source: NurseryScenarioBankJson,
     surface: Option<ScenarioPromptSurface>, primary: Option<(&std::path::Path, NurseryDialect)>, ipc: Option<&std::path::Path>, surface_twin: Option<&std::path::Path>,
@@ -80,6 +90,66 @@ fn load_verified_channel_bank(
 
 pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
     let progress_file = match mode {
+        NurseryCommandMode::ShrinkFailures {
+            mut config,
+            report_path,
+            source_bank_path,
+            out_bank_path,
+            out_report_path,
+            out_json,
+            dialect_override,
+            prompt_surface,
+            row_policy,
+            max_evals,
+        } => {
+            let header: ShrinkSourceHeader = (|| -> Result<_> {
+                let file = std::fs::File::open(&report_path)?;
+                Ok(serde_json::from_reader(std::io::BufReader::new(file))?)
+            })().with_context(|| format!("reading shrink source report {}", report_path.display()))?;
+            use crate::nursery_cmd::scenario_tree::ReportSchemaVersion;
+            ensure!(header.schema_version == ReportSchemaVersion::V3,
+                "--shrink-failures-from requires a v3 SQL report");
+            ensure!(dialect_override.is_none_or(|requested| requested == header.dialect),
+                "requested SQL dialect differs from the recorded {} report", header.dialect);
+            ensure!(prompt_surface.is_none() || prompt_surface == header.prompt_surface,
+                "requested prompt surface differs from recorded report");
+            config.dialect = header.dialect;
+            config.loaded_bank = load_verified_channel_bank(Some(&source_bank_path), config.channel, header.prompt_surface)?;
+            config.load_bank_path = Some(source_bank_path);
+
+            // The runner protects its own destinations. Check the CLI-only receipt too,
+            // before the runner can publish a bank, report, or trace.
+            if let Some(path) = out_json.as_deref() {
+                if let Some(cartridge_path) = portia_runtime::find_worker_cartridge_path(
+                    &config.model,
+                    &config.cartridge,
+                    &config.launch_options,
+                )? {
+                    verify_shrink_paths(&[&cartridge_path], &[("--out-json", path)])?;
+                }
+            }
+            let report = crate::nursery_cmd::shrink_failures(
+                &config, &report_path, &out_bank_path, out_report_path.as_deref(), row_policy, max_evals.get(),
+            )?;
+            let summary = serde_json::json!({
+                "status": "NURSERY_SHRINK_COMPLETED",
+                "source_report_sha256": report.source_report_sha256,
+                "source_bank_sha256": report.source_bank_sha256,
+                "issued_bank_sha256": report.issued_bank_sha256,
+                "out_bank_sha256": report.out_bank_sha256,
+                "prompt_surface": report.prompt_surface,
+                "source_max_turns": report.source_max_turns,
+                "max_turns": report.max_turns,
+                "target_count": report.outcomes.len(),
+                "out_bank_path": report.out_bank_sha256.as_ref().map(|_| &out_bank_path),
+                "out_shrink_report_path": out_report_path,
+            });
+            if let Some(path) = out_json {
+                write_json_atomic_persist(&path, &summary)?;
+            }
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+            None
+        }
         NurseryCommandMode::RenderReport {
             dialect,
             progress_file,

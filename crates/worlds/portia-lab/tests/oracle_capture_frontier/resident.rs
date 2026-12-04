@@ -404,6 +404,37 @@ fn resident_http_qwen_hot_swaps_cartridges_with_single_checkpoint_load_and_stdio
                 jobs,
             };
             let result = (arm.evaluate()?, arm.harvest()?);
+            if let (Some(daemon), "stock") = (&daemon, name) {
+                // Replay one actual stock failure and identify the physical worker that graded it.
+                let trace = arm.directory.join("shrink.jsonl");
+                let pairs = arm.directory.join("pairs.json");
+                let output = Command::new(env!("CARGO_BIN_EXE_portia-lab"))
+                    .args(["nursery", "--app", "sql", "--structural-only", "--model"])
+                    .arg(&fixture.checkpoint)
+                    .args(["--model-family", FAMILY, "--cartridge", "none", "--worker-url"])
+                    .arg(&daemon.url)
+                    .arg("--load-bank-json").arg(root.join("bank.json"))
+                    .arg("--shrink-failures-from").arg(arm.directory.join("eval.json"))
+                    .arg("--only-episode").arg(fixture.bank.trees[0].episode_index.to_string())
+                    .args(["--only-node", "0", "--max-shrink-evals", "1"])
+                    .arg("--out-bank-json").arg(arm.directory.join("twins.json"))
+                    .arg("--out-shrink-report-json").arg(&pairs)
+                    .arg("--trace-jsonl").arg(&trace)
+                    .envs(CPU_ENV.iter().copied())
+                    .env("PORTIA_SCRIPTS_DIR", scripts())
+                    .output()?;
+                ensure!(output.status.success(), "shrink failed: {}", String::from_utf8_lossy(&output.stderr));
+                let report = read(&pairs)?;
+                let targets = report["outcomes"].as_array().context("shrink outcomes")?;
+                assert_eq!(targets.len(), 1, "{report}");
+                assert_eq!(targets[0]["eval_count"], 1, "{report}");
+                assert_eq!(targets[0]["trace"][0]["grade"], "fail", "{report}");
+                let events: Vec<Value> = fs::read_to_string(trace)?.lines()
+                    .map(serde_json::from_str).collect::<serde_json::Result<_>>()?;
+                assert!(events.iter().any(|e| e["event"] == "worker_slot_ready"
+                    && e["worker_pid"] == daemon.child.id()));
+                daemon.check_health(None)?;
+            }
             if let Some(baseline) = expected.get(i) {
                 assert_eq!(&result, baseline, "{transport} {name}");
             } else {

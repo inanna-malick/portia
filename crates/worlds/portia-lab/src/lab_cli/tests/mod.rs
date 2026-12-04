@@ -4,6 +4,8 @@ use portia_core::domain::BiasedScaleBand;
 use portia_worlds_extra::rust_ast::rust_driver::{parse_domain_flexible, parse_scenario_language_flexible};
 use std::path::Path;
 
+mod shrink;
+
 #[test]
 fn worker_sharing_controls_both_sql_evaluation_and_reference_capture() -> anyhow::Result<()> {
     use crate::{NurseryCommandMode, WorkerSharing};

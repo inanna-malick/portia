@@ -65,6 +65,18 @@ pub fn regrade_report_with_bank(
     regrade_report(report, bank, None)
 }
 
+pub(super) fn projected_report_bank(
+    report: &super::ProceduralTreeSweepReport,
+    bank: &NurseryScenarioBankJson,
+) -> Result<Option<NurseryScenarioBankJson>> {
+    if let Some(digest) = &report.source_bank_sha256 {
+        ensure!(&bank.content_identity()?.bank_content_sha256 == digest, "report source bank SHA-256 differs from the supplied bank");
+        let surface = report.bank_identity.as_ref().and_then(|id| id.bank_surface).context("derived report lacks its issued language and flavor")?;
+        Ok(Some(super::twinned_bank::project_loaded_surface(bank, surface)?
+            .context("source bank already has the reported surface")?))
+    } else { Ok(None) }
+}
+
 pub(crate) fn regrade_report(
     mut report: super::ProceduralTreeSweepReport,
     bank: &NurseryScenarioBankJson,
@@ -80,15 +92,15 @@ pub(crate) fn regrade_report(
         report.channel.cli_slug(),
         bank.channel.cli_slug()
     );
-    let identity = report.bank_identity.as_ref().context("archived report has no bank binding and is read-only")?;
-    let projected = if let Some(digest) = &report.source_bank_sha256 {
-        ensure!(&bank.content_identity()?.bank_content_sha256 == digest, "report source bank SHA-256 differs from the supplied bank");
-        let surface = identity.bank_surface.context("derived report lacks its issued language and flavor")?;
-        Some(super::twinned_bank::project_loaded_surface(bank, surface)?
-            .context("source bank already has the reported surface")?)
-    } else { None };
+    ensure!(report.bank_identity.is_some(), "archived report has no bank binding and is read-only");
+    let projected = projected_report_bank(&report, bank)?;
     let bank = projected.as_ref().unwrap_or(bank);
+    let identity = bank.content_identity()?;
     identity.verify_report(&report, bank)?;
+    ensure!(
+        bank.partition != portia_nursery::WorldPartition::CalibrationTrain,
+        "calibration bank cannot regrade an evaluation report"
+    );
     let mut human_reviews = human_reviews_path
         .map(|path| HumanReviews::load(path, &identity.bank_content_sha256, report.dialect))
         .transpose()?.unwrap_or_default();

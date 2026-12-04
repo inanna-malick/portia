@@ -11,6 +11,10 @@ pub mod playtest;
 pub use node_runner::rollout::{RecordedSqlRoom, RecordedSqlSource};
 mod progress;
 mod scheduler;
+mod shrink;
+pub use shrink::{shrink_failures, BoundaryTwinShrinkReport, CandidateEvaluation, CandidateGrade, ShrinkTargetOutcome, ShrinkTargetReport};
+#[cfg(any(test, feature = "test-support"))]
+pub use shrink::shrink_failures_with_worker;
 mod scoreboard;
 pub(crate) mod twinned_bank;
 pub(crate) mod regrade;
@@ -577,6 +581,9 @@ pub struct ProceduralTreeSweepReport<N = ScenarioNodeReceipt, F = ForensicFailur
     /// Measured rollouts record the effective limits. Archived and reference-only reports may omit them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decode_policy: Option<portia_runtime::TurnDecodePolicy>,
+    /// Configured per-room cap before widening for the source schema.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turns: Option<usize>,
     pub model_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cartridge_path: Option<String>,

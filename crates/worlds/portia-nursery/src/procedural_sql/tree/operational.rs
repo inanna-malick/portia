@@ -313,7 +313,7 @@ fn materialize_tree(world: ProceduralSqlWorld, channel: InteractionChannel, epis
     };
     let mut tree = ScenarioBranchTree {
         tree_id,
-        episode_index, channel, act: NurseryAct::MainGame, schema_archetype: SchemaArchetype::default(),
+        episode_index, source_episode_index: None, channel, act: NurseryAct::MainGame, schema_archetype: SchemaArchetype::default(),
         world, branch_factor, max_depth: 3, nodes,
     };
     super::calibration::append_operational_training_branches(&mut tree, training_language)?;

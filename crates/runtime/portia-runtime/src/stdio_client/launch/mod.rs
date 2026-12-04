@@ -33,7 +33,7 @@ use assets::{
     resolve_worker_cartridge_path_from_spec,
 };
 pub use assets::{
-    resolve_default_cartridge_label, resolve_default_cartridge_label_for_model,
+    find_worker_cartridge_path, resolve_default_cartridge_label, resolve_default_cartridge_label_for_model,
     resolve_default_worker_argv, resolve_default_worker_command,
     resolve_explicit_cartridge_against_roots,
 };

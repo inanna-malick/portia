@@ -126,3 +126,5 @@ mod portfolio;
 mod room_lineages;
 #[path = "procedural_sql/world_topology.rs"]
 mod world_topology;
+#[path = "procedural_sql_suite/value_tree.rs"]
+mod value_tree;

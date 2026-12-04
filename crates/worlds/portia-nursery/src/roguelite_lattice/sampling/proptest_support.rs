@@ -81,8 +81,12 @@ pub fn seeded_test_runner(seed: u64) -> TestRunner {
 
 /// Draw one value from a constructive (rejection-free) `proptest` [`Strategy`] using `runner`.
 pub fn draw_strategy<S: Strategy>(runner: &mut TestRunner, strategy: S) -> S::Value {
+    draw_value_tree(runner, strategy).current()
+}
+
+/// Draw a live tree, retaining its native shrink state.
+pub fn draw_value_tree<S: Strategy>(runner: &mut TestRunner, strategy: S) -> S::Tree {
     strategy
         .new_tree(runner)
         .expect("constructive proptest combinator cannot reject")
-        .current()
 }

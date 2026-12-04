@@ -31,7 +31,7 @@ pub struct ExecutedNodeOutcome {
     pub next_frontier: NodeParentFrontier,
 }
 
-pub(super) fn effective_node_turn_budget(configured_max_turns: usize, table_count: usize) -> usize {
+pub(in crate::nursery_cmd::scenario_tree) fn effective_node_turn_budget(configured_max_turns: usize, table_count: usize) -> usize {
     configured_max_turns.max(1).max(table_count + 12)
 }
 

@@ -8,7 +8,7 @@ pub mod schema;
 pub mod tasks;
 pub mod tree;
 
-pub use schema::{PhysicalLexiconPack, ExternalTransferCase, ExternalTransferFixture, OperationalSqlWorld, OperationalWorldPurpose, ScenarioControl, CausalWorldState, OperationalDisturbances, OperationalAnswerModifier, DbProjectionOp, DispatchFrontier, ReceiptEvidence, RemittanceAllocation, StatementRecipientStorage};
+pub use schema::{PhysicalLexiconPack, ExternalTransferCase, ExternalTransferFixture, OperationalSqlWorld, OperationalWorldPurpose, ScenarioControl, ShrinkCoordinate, CausalWorldState, OperationalDisturbances, OperationalAnswerModifier, DbProjectionOp, DispatchFrontier, ReceiptEvidence, RemittanceAllocation, StatementRecipientStorage};
 pub use tasks::{AlgebraicBoundLaw, ArcTemplate, AskGrounding, AskObservedFact, DisclosedColumnConflict, BoundValue, BoundWitness, CalibrationExercise, CausalTurn, ObservationFork, ObservationForkFamily, ReadObligation, ThresholdComparison, PredicateBoundary, PredicateMutant, ResolutionLocus, SharpBoundSpec, StoryBeat};
 
 use proptest::prelude::*;
@@ -34,10 +34,10 @@ pub use prompts::{
     validate_terminal_prose_contract, validate_terminal_prose_wire_safety, AbstainReason,
     EnglishPromptOpening, SubagentBriefStyle,
 };
-pub use crate::roguelite_lattice::sampling::proptest_support::{draw_strategy, seeded_test_runner};
+pub use crate::roguelite_lattice::sampling::proptest_support::{draw_value_tree, draw_strategy, seeded_test_runner};
 pub use tasks::{AddressForm, ActorChannelCard, DiagnosticReadStyle, FloorRelic, ModifierCard, PersonaCard,
     SchemaVisibility, SessionAccessMode, SessionEnvelope, TurnHazardCard, UserActorProfile};
-pub use tree::{EvalDifficultyTier,
+pub use tree::{ScenarioTreeValueTree, RowShrinkPolicy, CausalStateValueTree, EvalDifficultyTier,
     NurseryAct, SchemaArchetype, XHardFlavor};
 pub use schema::{qi, sql_str, FrozenRoom, NurseryDatabaseSweep, NurseryDialect, ProceduralSqlWorld, RoomClock, RoomDatabase};
 pub use tasks::{
@@ -70,35 +70,44 @@ pub fn arb_procedural_sql_world(partition: WorldPartition) -> impl Strategy<Valu
 
 /// `proptest` strategy generating multi-turn [`ScenarioBranchTree`]s within `partition` across
 /// scale bands (`None`, `TacticalSweetSpot`, `DeepDungeon`).
-pub fn arb_scenario_branch_tree(
+pub fn arb_scenario_branch_tree(partition: WorldPartition) -> ScenarioBranchTreeStrategy {
+    ScenarioBranchTreeStrategy { partition }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ScenarioBranchTreeStrategy {
     partition: WorldPartition,
-) -> impl Strategy<Value = ScenarioBranchTree> {
-    let band_strat = prop_oneof![
-        Just(None),
-        Just(Some(BiasedScaleBand::TacticalSweetSpot)),
-        Just(Some(BiasedScaleBand::DeepDungeon)),
-    ];
-    (
-        band_strat,
-        0usize..64,
-        any::<u64>(),
-        1usize..=3,
-        1usize..=2,
-        any::<bool>(),
-    )
-        .prop_map(
-            move |(scale_band, episode_index, seed, branch_factor, max_depth, blind_schema)| {
-                BranchTreeConfig {
-                    partition,
-                    channel: InteractionChannel::HumanColleague,
-                    scale_band,
-                    episode_index,
-                    seed,
-                    branch_factor,
-                    max_depth,
-                    max_total_nodes: 9,
-                    blind_schema,
-                }.materialize()
-            },
-        )
+}
+
+impl Strategy for ScenarioBranchTreeStrategy {
+    type Tree = ScenarioTreeValueTree;
+    type Value = ScenarioBranchTree;
+
+    fn new_tree(
+        &self,
+        runner: &mut proptest::test_runner::TestRunner,
+    ) -> proptest::strategy::NewTree<Self> {
+        let partition = self.partition;
+        let band_strat = prop_oneof![
+            Just(None),
+            Just(Some(BiasedScaleBand::TacticalSweetSpot)),
+            Just(Some(BiasedScaleBand::DeepDungeon)),
+        ];
+        let (scale_band, episode_index, seed, branch_factor, max_depth, blind_schema) = draw_strategy(
+            runner,
+            (band_strat, 0usize..64, any::<u64>(), 1usize..=3, 1usize..=2, any::<bool>()),
+        );
+        let tree = BranchTreeConfig {
+            partition,
+            channel: InteractionChannel::HumanColleague,
+            scale_band,
+            episode_index,
+            seed,
+            branch_factor,
+            max_depth,
+            max_total_nodes: 9,
+            blind_schema,
+        }.materialize();
+        Ok(ScenarioTreeValueTree::sampled(tree))
+    }
 }

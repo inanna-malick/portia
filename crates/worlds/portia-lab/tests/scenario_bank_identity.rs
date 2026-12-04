@@ -432,3 +432,6 @@ fn normal_sweeps_keep_requested_limits_and_report_the_complete_source_shape() {
     assert_eq!(archived["max_depth"], 2);
     assert!(archived.get("source_tree_shape").is_none());
 }
+
+#[path = "scenario_bank_identity/shrink.rs"]
+mod shrink;

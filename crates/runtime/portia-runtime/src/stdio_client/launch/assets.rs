@@ -140,6 +140,20 @@ pub(super) fn is_local_inkling_checkpoint_dir(path: &Path) -> bool {
         })
 }
 
+/// Locate an installed worker cartridge using the same overrides and asset roots as launch.
+pub fn find_worker_cartridge_path(
+    model: &str,
+    request: &CartridgeRequestSpec,
+    options: &WorkerLaunchOptions,
+) -> Result<Option<PathBuf>> {
+    match resolve_worker_cartridge_path_from_spec(
+        &candidate_asset_roots(), model, &resolve_effective_cartridge_request_spec(request), options,
+    ) {
+        Err(RuntimeError::ModelIdentity(ModelIdentityError::MissingCartridge { .. })) => Ok(None),
+        found => found,
+    }
+}
+
 pub(super) fn resolve_worker_cartridge_path_from_spec(
     roots: &[PathBuf],
     model: &str,

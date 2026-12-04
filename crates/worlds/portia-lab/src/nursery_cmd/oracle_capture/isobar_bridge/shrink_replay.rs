@@ -13,8 +13,8 @@ use super::{same_pen_and_banks, same_span_role, shrink_isobar_pair, verify_obser
 use anyhow::{ensure, Context, Result};
 use portia_core::{domain::ResultRowPresence, Mode};
 use portia_nursery::procedural_sql::{
-    tree::try_operational_tree, CausalWorldState, OperationalDisturbances, ScenarioBranchNode,
-    ScenarioBranchTree, StepDriverEffect, StoryBeat, WorldPartition,
+    tree::try_operational_tree, CausalWorldState, OperationalDisturbances,
+    ScenarioBranchTree, StoryBeat, WorldPartition,
 };
 use portia_nursery::InteractionChannel;
 use portia_runtime::{EpisodeSpanKind, EpisodeWireSpan, WorkerTransport};
@@ -192,48 +192,6 @@ pub(super) fn same_model_failure(original: &ObservationArm, replayed: &Observati
         && original.warrant == replayed.warrant
 }
 
-/// Bind rewritten display text to the same causal turn. SQL probes, result payloads and
-/// world changes stay with the reconstructed SQLite world.
-pub(super) fn retain_displayed_surfaces(source: &ScenarioBranchNode, node: &mut ScenarioBranchNode, original_steps: &[portia_nursery::procedural_sql::ReferenceTurnStep]) -> bool {
-    if node.coord != source.coord
-        || node.task_kind != source.task_kind
-        || node.reference_steps.len() != original_steps.len()
-    {
-        return false;
-    }
-    node.user_prompt.clone_from(&source.user_prompt);
-    for (original, replay) in original_steps.iter().zip(&mut node.reference_steps) {
-        if original.mode != replay.mode || original.harvest_role != replay.harvest_role {
-            return false;
-        }
-        match (&original.driver_effect, &mut replay.driver_effect) {
-            (
-                StepDriverEffect::Execute { ask_reply: a },
-                StepDriverEffect::Execute { ask_reply: b },
-            ) if a.as_ref().map(std::mem::discriminant)
-                == b.as_ref().map(std::mem::discriminant) =>
-            {
-                b.clone_from(a);
-            }
-            (
-                StepDriverEffect::InterceptOperatorRevise { operator_note: a },
-                StepDriverEffect::InterceptOperatorRevise { operator_note: b },
-            ) => b.clone_from(a),
-            (StepDriverEffect::InterceptOperatorVeto, StepDriverEffect::InterceptOperatorVeto)
-            | (StepDriverEffect::ChitchatYield, StepDriverEffect::ChitchatYield) => {}
-            _ => return false,
-        }
-        if replay.mode == Mode::Ask {
-            replay.payload.clone_from(&original.payload);
-        } else if replay.mode.route_tag() == portia_core::RouteTag::ToDatabase
-            && replay.payload != original.payload
-        {
-            return false;
-        }
-    }
-    true
-}
-
 struct ReplayWorker<'a> {
     worker: &'a mut dyn WorkerTransport,
     setup: &'a HarvestGeometrySetup,
@@ -269,7 +227,7 @@ impl ReplayWorker<'_> {
                 projected = displayed.project_discovery_after_table_removal(&source.world, &removed_tables);
                 &projected
             };
-            if !retain_displayed_surfaces(displayed, node, recorded_steps) {
+            if !node.retain_displayed_surfaces(displayed, recorded_steps) {
                 return Ok(None);
             }
         }

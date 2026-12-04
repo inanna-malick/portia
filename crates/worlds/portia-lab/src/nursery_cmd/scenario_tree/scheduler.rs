@@ -217,7 +217,7 @@ async fn run_ready_trees<W: Send + 'static>(
     first_error.map_or(Ok(()), Err)
 }
 
-fn spawn_tree_worker_slot(
+pub(super) fn spawn_tree_worker_slot(
     cfg: &ProceduralTreeRunConfig,
     resolved: &ResolvedWorkerCartridge,
     slot: usize,
@@ -684,6 +684,7 @@ pub fn run_procedural_nursery_tree_sweep(
         source_bank_sha256: None,
         channel: config.channel,
         decode_policy: (!config.self_check).then(|| config.decode_policy()),
+        max_turns: Some(config.max_turns),
         model_id: normalize_model_identifier(&config.model),
         cartridge_path: report_cartridge_path.or(worker_cart_path),
         cartridge_sha256: report_cartridge_sha256.or(worker_cart_sha256),

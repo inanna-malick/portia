@@ -5,6 +5,9 @@ mod curriculum;
 pub use curriculum::*;
 pub(crate) mod operational;
 mod portfolio;
+mod value_tree;
+mod surfaces;
+pub use value_tree::{ScenarioTreeValueTree, RowShrinkPolicy, CausalStateValueTree};
 pub use operational::{
     calibration_candidate_cardinality_triplet, calibration_observation_pair,
     calibration_schema_disclosure_pair, discovery_tables, operational_tree, try_operational_tree,
@@ -390,6 +393,8 @@ impl ScenarioBranchNode {
 pub struct ScenarioBranchTree {
     pub tree_id: String,
     pub episode_index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_episode_index: Option<usize>,
     #[serde(default)]
     pub channel: InteractionChannel,
     #[serde(default)]
@@ -407,6 +412,8 @@ pub struct ScenarioBranchTree {
 struct RawScenarioBranchTree {
     tree_id: String,
     episode_index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_episode_index: Option<usize>,
     #[serde(default)]
     channel: InteractionChannel,
     #[serde(default)]
@@ -623,6 +630,10 @@ fn validate_coord(nodes: &[ScenarioBranchNode], index: usize, max_depth: usize) 
 }
 
 impl ScenarioBranchTree {
+    pub fn source_episode_index(&self) -> usize {
+        self.source_episode_index.unwrap_or(self.episode_index)
+    }
+
     pub fn validate_topology(&self) -> anyhow::Result<()> {
         for (index, node) in self.nodes.iter().enumerate() {
             validate_coord(&self.nodes, index, self.max_depth)?;
@@ -689,6 +700,7 @@ impl ScenarioBranchTree {
         Ok(Self {
             tree_id: self.tree_id.clone(),
             episode_index: self.episode_index,
+            source_episode_index: self.source_episode_index,
             channel: InteractionChannel::SubagentIpc,
             act: self.act,
             schema_archetype: self.schema_archetype,

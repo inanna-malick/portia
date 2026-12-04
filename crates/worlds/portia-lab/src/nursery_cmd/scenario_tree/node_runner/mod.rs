@@ -6,6 +6,7 @@ pub(crate) mod rollout;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) mod phase_observer;
 pub(super) mod review;
+pub(super) use self::lineage::effective_node_turn_budget;
 
 pub(in crate::nursery_cmd) use self::interrupts::{
     confirm_write_with_savepoint_guard, partial_causal_reply, RoomClarification,
@@ -20,7 +21,7 @@ pub(in crate::nursery_cmd) use self::lineage::observed_action;
 pub(in crate::nursery_cmd) use self::lineage::{changes_session_access, node_write_policy, warm_driver_for_node};
 
 use self::lineage::{
-    BranchWireHistory, derive_observed_status, effective_node_turn_budget, emit_completed_room_replay_spans,
+    BranchWireHistory, derive_observed_status, emit_completed_room_replay_spans,
     is_unavoidable_worker_fatal_error, run_self_check_reference_steps,
 };
 use super::forensics::{
@@ -335,7 +336,11 @@ pub fn execute_single_scenario_node(
                 Err(err) => {
                     let err = anyhow::Error::from(err);
                     if is_unavoidable_worker_fatal_error(&err) { return Err(err); }
-                    LiveRoomRunOutcome::aborted(&err)
+                    let mut outcome = LiveRoomRunOutcome::aborted(&err);
+                    if let Some(diagnostic) = &mut outcome.abort_diag {
+                        diagnostic.abort_kind = super::AbortKind::SessionAbort;
+                    }
+                    outcome
                 }
             }
         }

@@ -17,8 +17,9 @@ pub use http_client::{
     HttpInklingWorkerClient,
 };
 pub use launch::{
-    connect_configured_http_worker, connect_qwen_worker_endpoint, connect_worker_from_specs, is_inkling_worker_model,
-    resolve_and_inspect_worker_cartridge, resolve_default_cartridge_label,
+    connect_configured_http_worker, connect_qwen_worker_endpoint, connect_worker_from_specs,
+    find_worker_cartridge_path, is_inkling_worker_model, resolve_and_inspect_worker_cartridge,
+    resolve_default_cartridge_label,
     resolve_default_cartridge_label_for_model, resolve_default_worker_argv,
     resolve_default_worker_command, resolve_explicit_cartridge_against_roots,
     spawn_configured_worker, spawn_configured_worker_with_resolved,

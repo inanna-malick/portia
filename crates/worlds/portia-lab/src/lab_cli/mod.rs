@@ -229,6 +229,30 @@ pub enum LabCommands {
         /// Optional existing `ProceduralTreeSweepReport` JSON to render directly into `--out-md` without re-running workers.
         #[arg(long)]
         from_report_json: Option<PathBuf>,
+        /// Rerun failed SQL rooms from this report and isolate passing/failing boundary twins.
+        #[arg(long, value_name = "PATH", requires_all = ["load_bank_json", "out_bank_json"],
+            conflicts_with_all = ["bank_only", "build_calibration_bank", "oracle_capture_out",
+                "playtest_dir", "playtest_mode", "playtest_payload", "from_report_json",
+                "record_calibration_rollout", "target_layer", "self_check",
+                "save_bank_json", "save_surface_twin_json", "save_subagent_twin_json",
+                "language", "flavor", "canary_bank_json", "out_md", "failures_jsonl", "spec_defects_jsonl",
+                "blind_schema", "rust_sandbox_docker", "act", "difficulty_tier", "scale_band",
+                "seed", "episodes", "branch_factor", "beam_width", "user_turns", "followup_waves",
+                "max_nodes", "progress_file", "coroner", "openai_model", "luna_concurrency",
+                "canary_trees", "canary_offset"])]
+        shrink_failures_from: Option<PathBuf>,
+        /// Publish the authenticated v4 bank of isolated boundary twins.
+        #[arg(long, value_name = "PATH", requires = "shrink_failures_from")]
+        out_bank_json: Option<PathBuf>,
+        /// Save the per-room shrink outcomes and candidate evaluation traces.
+        #[arg(long, value_name = "PATH", requires = "shrink_failures_from")]
+        out_shrink_report_json: Option<PathBuf>,
+        /// Shrink operational row counts as well as disturbance bits.
+        #[arg(long, requires = "shrink_failures_from")]
+        shrink_rows: bool,
+        /// Maximum live worker evaluations per failing room.
+        #[arg(long, value_name = "N", default_value = "24", requires = "shrink_failures_from")]
+        max_shrink_evals: std::num::NonZeroUsize,
         /// Apply explicit human judgments to their exact evidence during an offline bank-bound replay.
         #[arg(long, value_name = "PATH", requires_all = ["from_report_json", "load_bank_json"])]
         human_reviews_json: Option<PathBuf>,
@@ -384,6 +408,7 @@ pub enum LabCommands {
 }
 
 mod nursery_mode;
+pub(crate) use nursery_mode::verify_shrink_paths;
 pub use nursery_mode::{NurseryCommandMode, PlaytestCommand};
 mod nursery_run;
 pub use nursery_run::execute_nursery_command_mode;

@@ -10,6 +10,7 @@ pub use partition::{
 };
 pub use portia_core::domain::{BiasedScaleBand, CollisionLocus, CombatStrategyClass, NeedleDepth};
 pub use procedural_sql::{
+    draw_value_tree, ScenarioTreeValueTree, RowShrinkPolicy, CausalStateValueTree, ShrinkCoordinate,
     arb_procedural_sql_world, arb_scenario_branch_tree, arb_world_partition, build_act_eval_suite, build_act_eval_suite_excluding_domains,
     build_act_eval_suite_excluding_domains_for_channel, build_act_eval_suite_for_channel,
     build_three_act_eval_portfolio,

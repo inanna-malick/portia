@@ -154,9 +154,9 @@ pub(super) fn public_treatment(tree: &ScenarioBranchTree) -> Option<usize> {
         return None;
     }
     let (size, index) = match world.purpose {
-        OperationalWorldPurpose::Standard => (12, tree.episode_index / ArcTemplate::REPORTED.len()),
+        OperationalWorldPurpose::Standard => (12, tree.source_episode_index() / ArcTemplate::REPORTED.len()),
         // Each dataset's Catalog A/B, Timing A/B, Edit A/B share a treatment.
-        OperationalWorldPurpose::Transfer => (6, tree.episode_index / 2),
+        OperationalWorldPurpose::Transfer => (6, tree.source_episode_index() / 2),
         _ => return None,
     };
     let mut treatments: Vec<usize> = (0..size).collect();
@@ -807,7 +807,7 @@ pub(super) fn seal_luna_bank(
 }
 
 impl LunaSeal {
-    pub(super) fn verify(&self, bank: &NurseryScenarioBankJson) -> Result<()> {
+    fn verified_receipts(&self, bank: &NurseryScenarioBankJson) -> Result<BTreeSet<String>> {
         ensure!(
             self.protocol == PROTOCOL
                 && bank.rewriter_model.as_deref() == Some(DEFAULT_CODEX_LUNA_MODEL)
@@ -867,6 +867,22 @@ impl LunaSeal {
                 used.insert(receipt.clone());
             }
         }
+        Ok(used)
+    }
+
+    pub(super) fn for_bank(&self, bank: &NurseryScenarioBankJson) -> Result<Self> {
+        let used = self.verified_receipts(bank)?;
+        let accepted: BTreeMap<_, _> = used.into_iter().map(|id| {
+            let batch = self.accepted[&id].clone();
+            (id, batch)
+        }).collect();
+        let referenced: BTreeSet<_> = accepted.values().collect();
+        let batches = referenced.into_iter().map(|hash| (hash.clone(), self.batches[hash].clone())).collect();
+        Ok(Self { protocol: self.protocol.clone(), accepted, batches })
+    }
+
+    pub(super) fn verify(&self, bank: &NurseryScenarioBankJson) -> Result<()> {
+        let used = self.verified_receipts(bank)?;
         ensure!(
             used.iter().eq(self.accepted.keys())
                 && self.batches.keys().collect::<BTreeSet<_>>() == self.accepted.values().collect(),
@@ -1019,6 +1035,22 @@ mod tests {
             );
             assert_eq!(published, bank.content_identity()?);
             crate::verify_scenario_bank_sqlite_h0(&bank)?;
+
+            let mut arm = tree;
+            arm.nodes.truncate(1);
+            arm.source_episode_index = Some(arm.source_episode_index());
+            let source_index = arm.episode_index;
+            arm.episode_index = 1;
+            arm.tree_id.push_str("__arm");
+            let subset = super::super::boundary_twin_bank(&bank, vec![(source_index, arm)])?;
+            let saved = serde_json::to_vec(&subset)?;
+            let loaded: NurseryScenarioBankJson = serde_json::from_slice(&saved)?;
+            let seal = loaded.luna_seal.as_ref().unwrap();
+            assert_eq!(seal.accepted.len(), 1);
+            assert_eq!(seal.batches.len(), 1);
+            assert_eq!(loaded.trees[0].nodes[0].user_prompt, bank.trees[0].nodes[0].user_prompt);
+            assert_eq!(loaded.content_identity()?.bank_inventory[&loaded.trees[0].tree_id].source_episode_index,
+                Some(source_index));
         }
         bank.trees[0].nodes[0].user_prompt.push_str(" fabricated");
         assert!(bank.content_identity().is_err());

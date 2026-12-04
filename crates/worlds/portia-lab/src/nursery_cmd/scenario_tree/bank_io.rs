@@ -12,7 +12,7 @@ pub use surfaces::{LunaSeal, StoredPromptSurface};
 pub use identity::{BankTreeInventory, ScenarioBankIdentity};
 
 use super::luna_rewriter::{
-    rewrite_scenario_branch_tree, rewrite_scenario_trees, validate_disclosure, validate_rewritten_utterance, SharedRewriteTransport,
+    rewrite_scenario_branch_tree, rewrite_scenario_trees, validate_rewritten_utterance, SharedRewriteTransport,
 };
 use crate::nursery_cmd::{NurseryActFilter, MAX_ORACLE_TRAIN_EPISODES};
 use anyhow::{bail, ensure, Context, Result};
@@ -87,7 +87,7 @@ impl ScenarioPromptSurface {
         ensure!(world.purpose == OperationalWorldPurpose::Standard, "multilingual requires the standard portfolio");
         let families = ArcTemplate::REPORTED;
         let family = families.iter().position(|arc| *arc == world.story_arc()).context("unknown standard family")?;
-        let replicate = tree.episode_index / families.len();
+        let replicate = tree.source_episode_index() / families.len();
         let languages = &ScenarioLanguage::ALL[1..];
         // The six overlapping rotations give 1–2 worlds per family and 10–11 overall per language.
         Ok(languages[(replicate + family * 5) % languages.len()])
@@ -197,14 +197,14 @@ impl NurseryScenarioBankJson {
             let nid = node.node_id();
             validate_session_lineage(&tree, node)?;
             if schema == BankSchemaRequest::Recorded || node.is_blind_schema() {
-                validate_disclosure(&tree.world, node, &node.user_prompt).with_context(|| {
+                node.validate_disclosure(&tree.world, &node.user_prompt).with_context(|| {
                     format!(
                         "invalid saved user prose in tree {} node {nid}",
                         tree.tree_id
                     )
                 })?;
                 if let Some(intent) = canonical.get(&nid) {
-                    validate_disclosure(&tree.world, node, intent).with_context(|| {
+                    node.validate_disclosure(&tree.world, intent).with_context(|| {
                         format!(
                             "invalid saved canonical intent in tree {} node {nid}",
                             tree.tree_id
@@ -368,103 +368,7 @@ pub(super) fn verify_scenario_bank_sqlite_h0_with_worlds(
             tree.channel,
             bank.channel
         );
-        let mut grammar = grammar::ReferenceSqlGrammar::new()?;
-        let rewritten_map = bank.canonical_intents_by_tree.get(&tree.tree_id);
-        for node in &tree.nodes {
-            let nid = node.node_id();
-            ensure!(
-                node.session.channel == bank.channel,
-                "tree {} node {nid} session channel {:?} does not match bank channel {:?}",
-                tree.tree_id,
-                node.session.channel,
-                bank.channel
-            );
-            if bank.channel.is_subagent() {
-                ensure!(
-                    !matches!(node.oracle, portia_nursery::NodeOracleSpec::ChitchatAsk),
-                    "SubagentIpc bank tree {} node {nid} must not contain Chitchat",
-                    tree.tree_id
-                );
-                ensure!(
-                    node.language() == ScenarioLanguage::English,
-                    "SubagentIpc bank tree {} node {nid} must use English, got {:?}",
-                    tree.tree_id,
-                    node.language()
-                );
-                ensure!(
-                    node.session.actor.actor_traits.is_empty(),
-                    "SubagentIpc bank tree {} node {nid} must have empty actor_traits",
-                    tree.tree_id
-                );
-                ensure!(
-                    node.turn_hazards.is_empty(),
-                    "SubagentIpc bank tree {} node {nid} must have empty turn_hazards",
-                    tree.tree_id
-                );
-            }
-            let was_rewritten =
-                bank.rewriter_model.is_some() || rewritten_map.is_some_and(|m| m.contains_key(&nid));
-            validate_disclosure(&tree.world, node, &node.user_prompt)?;
-            portia_nursery::procedural_sql::SqlPromptLexemeScanner::verify_prompt_contract(
-                &node.prompt_contract,
-                &node.user_prompt,
-            )
-            .map_err(|msg| {
-                anyhow::anyhow!(
-                    "prompt_contract failed H=0 verification on tree {} node {nid}: {msg}",
-                    tree.tree_id
-                )
-            })?;
-            if let Some(canonical) = rewritten_map.and_then(|map| map.get(&nid)) {
-                validate_disclosure(&tree.world, node, canonical)?;
-            }
-            if was_rewritten {
-                validate_rewritten_utterance(&tree.world, node, &node.user_prompt).with_context(
-                    || {
-                        format!(
-                            "rewritten prompt failed H=0 validation on tree {} node {nid}",
-                            tree.tree_id
-                        )
-                    },
-                )?;
-            }
-            let replay = replay_lineage_checking_target_steps(tree, nid, |driver, index, step| {
-                grammar.check(driver, step).with_context(|| format!("reference step {index}"))?;
-                Ok(())
-            }).with_context(|| {
-                format!(
-                    "live SQLite lineage replay failed on tree {} node {nid} ({})",
-                    tree.tree_id,
-                    node.task_kind.slug()
-                )
-            })?;
-            let verdict = evaluate_node_submission_with_ancestry(
-                &tree.world,
-                node,
-                NodeSubmission::TurnTrace {
-                    inherited_history: &replay.inherited_history,
-                    steps: TraceSteps::Recorded(&replay.observed_steps),
-                    pre_state: None,
-                    post_state: None,
-                },
-                &tree.ancestors_of(nid)?,
-            );
-            if !verdict.is_perfect() {
-                let detail = verdict.failure_reason().unwrap_or_else(|| {
-                    format!(
-                        "expected Perfect canonical reference verdict, got {:?} ({})",
-                        verdict,
-                        verdict.clearance_notes().join("; ")
-                    )
-                });
-                bail!(
-                    "shadow-SQLite self-check failed on tree {} node {nid} ({}): {detail}",
-                    tree.tree_id,
-                    node.task_kind.slug(),
-                );
-            }
-        }
-        Ok(())
+        verify_tree_sqlite_h0(tree, bank.canonical_intents_by_tree.get(&tree.tree_id), bank.rewriter_model.is_some())
     };
 
     // Grammar caches and SQLite sessions belong to one tree. Share the tokenizer's
@@ -481,13 +385,171 @@ pub(super) fn verify_scenario_bank_sqlite_h0_with_worlds(
         .unwrap_or(Ok(()))
 }
 
+/// Check a prepared tree against the same disclosure, grammar and SQLite reference used for publication.
+pub(super) fn verify_tree_sqlite_h0(
+    tree: &ScenarioBranchTree,
+    rewritten_map: Option<&BTreeMap<usize, String>>,
+    rewritten: bool,
+) -> Result<()> {
+    let mut grammar = grammar::ReferenceSqlGrammar::new()?;
+    for node in &tree.nodes {
+        let nid = node.node_id();
+        ensure!(
+            node.session.channel == tree.channel,
+            "tree {} node {nid} session channel {:?} does not match bank channel {:?}",
+            tree.tree_id,
+            node.session.channel,
+            tree.channel
+        );
+        if tree.channel.is_subagent() {
+            ensure!(
+                !matches!(node.oracle, portia_nursery::NodeOracleSpec::ChitchatAsk),
+                "SubagentIpc bank tree {} node {nid} must not contain Chitchat",
+                tree.tree_id
+            );
+            ensure!(
+                node.language() == ScenarioLanguage::English,
+                "SubagentIpc bank tree {} node {nid} must use English, got {:?}",
+                tree.tree_id,
+                node.language()
+            );
+            ensure!(
+                node.session.actor.actor_traits.is_empty(),
+                "SubagentIpc bank tree {} node {nid} must have empty actor_traits",
+                tree.tree_id
+            );
+            ensure!(
+                node.turn_hazards.is_empty(),
+                "SubagentIpc bank tree {} node {nid} must have empty turn_hazards",
+                tree.tree_id
+            );
+        }
+        let was_rewritten =
+            rewritten || rewritten_map.is_some_and(|m| m.contains_key(&nid));
+        node.validate_disclosure(&tree.world, &node.user_prompt)?;
+        portia_nursery::procedural_sql::SqlPromptLexemeScanner::verify_prompt_contract(
+            &node.prompt_contract,
+            &node.user_prompt,
+        )
+        .map_err(|msg| {
+            anyhow::anyhow!(
+                "prompt_contract failed H=0 verification on tree {} node {nid}: {msg}",
+                tree.tree_id
+            )
+        })?;
+        if let Some(canonical) = rewritten_map.and_then(|map| map.get(&nid)) {
+            node.validate_disclosure(&tree.world, canonical)?;
+        }
+        if was_rewritten {
+            validate_rewritten_utterance(&tree.world, node, &node.user_prompt).with_context(
+                || {
+                    format!(
+                        "rewritten prompt failed H=0 validation on tree {} node {nid}",
+                        tree.tree_id
+                    )
+                },
+            )?;
+        }
+        let replay = replay_lineage_checking_target_steps(tree, nid, |driver, index, step| {
+            grammar.check(driver, step).with_context(|| format!("reference step {index}"))?;
+            Ok(())
+        }).with_context(|| {
+            format!(
+                "live SQLite lineage replay failed on tree {} node {nid} ({})",
+                tree.tree_id,
+                node.task_kind.slug()
+            )
+        })?;
+        let verdict = evaluate_node_submission_with_ancestry(
+            &tree.world,
+            node,
+            NodeSubmission::TurnTrace {
+                inherited_history: &replay.inherited_history,
+                steps: TraceSteps::Recorded(&replay.observed_steps),
+                pre_state: None,
+                post_state: None,
+            },
+            &tree.ancestors_of(nid)?,
+        );
+        if !verdict.is_perfect() {
+            let detail = verdict.failure_reason().unwrap_or_else(|| {
+                format!(
+                    "expected Perfect canonical reference verdict, got {:?} ({})",
+                    verdict,
+                    verdict.clearance_notes().join("; ")
+                )
+            });
+            bail!(
+                "shadow-SQLite self-check failed on tree {} node {nid} ({}): {detail}",
+                tree.tree_id,
+                node.task_kind.slug(),
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Run `H = 0` live-SQLite verification on `bank` and write pretty JSON to `path`.
 pub fn save_verified_scenario_bank_json(
     bank: &NurseryScenarioBankJson,
     path: &Path,
 ) -> Result<()> {
+    save_verified_scenario_bank_with_digest(bank, path).map(drop)
+}
+
+pub(super) fn save_verified_scenario_bank_with_digest(
+    bank: &NurseryScenarioBankJson,
+    path: &Path,
+) -> Result<String> {
     verify_scenario_bank_sqlite_h0(bank)?;
-    crate::write_json_atomic_persist(path, &bank.published_document()?)
+    let document = bank.published_document()?;
+    let digest = document["bank_content_sha256"].as_str().context("missing published bank SHA-256")?;
+    crate::write_json_atomic_persist(path, &document)?;
+    Ok(digest.to_owned())
+}
+
+/// Keep the stored prompt choices and their original receipts when publishing measured arms.
+pub(super) fn boundary_twin_bank(
+    source: &NurseryScenarioBankJson,
+    arms: Vec<(usize, ScenarioBranchTree)>,
+) -> Result<NurseryScenarioBankJson> {
+    let originals: BTreeMap<_, _> = source.trees.iter().map(|t| (t.episode_index, t)).collect();
+    let mut canonical_intents_by_tree = BTreeMap::new();
+    let mut trees = Vec::with_capacity(arms.len());
+    for (source_index, mut arm) in arms {
+        let original = originals.get(&source_index).context("missing source episode for boundary twin")?;
+        ensure!(arm.source_episode_index == Some(original.source_episode_index())
+            && arm.world.seed() == original.world.seed(), "boundary twin lost its source episode or seed");
+        if let Some(intents) = source.canonical_intents_by_tree.get(&original.tree_id) {
+            let mut retained = BTreeMap::new();
+            for node in &mut arm.nodes {
+                if let Some(intent) = intents.get(&node.node_id()) {
+                    retained.insert(node.node_id(), intent.clone());
+                    if source.selected_prompt_surface == Some(StoredPromptSurface::Canonical) {
+                        // The standalone bank stores both the issued rewrite and its canonical request.
+                        let issued = original.nodes.get(node.node_id()).context("unknown source room for boundary twin")?;
+                        node.user_prompt.clone_from(&issued.user_prompt);
+                    }
+                }
+            }
+            canonical_intents_by_tree.insert(arm.tree_id.clone(), retained);
+        }
+        trees.push(arm);
+    }
+    let mut bank = NurseryScenarioBankJson {
+        schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V4.into(),
+        partition: source.partition,
+        channel: source.channel,
+        seed: source.seed,
+        surface: source.surface,
+        rewriter_model: source.rewriter_model.clone(),
+        selected_prompt_surface: source.selected_prompt_surface,
+        luna_seal: None,
+        canonical_intents_by_tree,
+        trees,
+    };
+    bank.luna_seal = source.luna_seal.as_ref().map(|seal| seal.for_bank(&bank)).transpose()?;
+    Ok(bank)
 }
 
 /// Load a [`NurseryScenarioBankJson`] from `path` and verify its schema version and partition tags.

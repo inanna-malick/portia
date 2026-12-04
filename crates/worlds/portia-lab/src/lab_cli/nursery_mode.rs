@@ -1,8 +1,23 @@
 use super::*;
 use anyhow::Context;
+use portia_nursery::procedural_sql::RowShrinkPolicy;
+use std::num::{NonZeroU16, NonZeroUsize};
+use std::path::Path;
 
 fn files_overlap(left: &std::path::Path, right: &std::path::Path) -> bool {
     left.starts_with(right) || right.starts_with(left)
+}
+
+fn shrink_paths_overlap(left: &std::path::Path, right: &std::path::Path) -> bool {
+    if files_overlap(left, right) {
+        return true;
+    }
+    #[cfg(unix)]
+    if let (Ok(left), Ok(right)) = (left.metadata(), right.metadata()) {
+        use std::os::unix::fs::MetadataExt;
+        return (left.dev(), left.ino()) == (right.dev(), right.ino());
+    }
+    false
 }
 
 fn output_destination(path: &std::path::Path) -> Result<PathBuf> {
@@ -29,6 +44,19 @@ fn output_destination(path: &std::path::Path) -> Result<PathBuf> {
         }
     }
     Ok(dest)
+}
+
+pub(crate) fn verify_shrink_paths(inputs: &[&Path], outputs: &[(&str, &Path)]) -> Result<()> {
+    let mut protected_paths = inputs.iter().map(|path| output_destination(path)).collect::<Result<Vec<_>>>()?;
+    for &(flag, output) in outputs {
+        let dest = output_destination(output)?;
+        ensure!(
+            protected_paths.iter().all(|path| !shrink_paths_overlap(path, &dest)),
+            "{flag} conflicts with a shrink input or output: {}", output.display()
+        );
+        protected_paths.push(dest);
+    }
+    Ok(())
 }
 
 /// Parsed sub-mode for interactive `portia-lab nursery --playtest-dir <DIR>` sessions.
@@ -62,7 +90,7 @@ pub enum PlaytestCommand {
 }
 
 /// Exhaustive CLI dispatch mode for `portia-lab nursery`, validating mutually-exclusive flags
-/// (`--from-report-json`, `--bank-only`, `--oracle-capture-out`, `--playtest-dir`) fail-closed at
+/// (`--from-report-json`, `--shrink-failures-from`, `--bank-only`, `--oracle-capture-out`, `--playtest-dir`) fail-closed at
 /// the CLI door before opening files or spawning workers.
 #[derive(Debug, Clone)]
 pub enum NurseryCommandMode {
@@ -76,6 +104,18 @@ pub enum NurseryCommandMode {
         prompt_surface: Option<crate::nursery_cmd::StoredPromptSurface>,
         out_json: Option<PathBuf>,
         out_md: Option<PathBuf>,
+    },
+    ShrinkFailures {
+        config: Box<ProceduralTreeRunConfig>,
+        report_path: PathBuf,
+        source_bank_path: PathBuf,
+        out_bank_path: PathBuf,
+        out_report_path: Option<PathBuf>,
+        out_json: Option<PathBuf>,
+        dialect_override: Option<NurseryDialect>,
+        prompt_surface: Option<crate::nursery_cmd::StoredPromptSurface>,
+        row_policy: RowShrinkPolicy,
+        max_evals: NonZeroUsize,
     },
     BuildBankOnly {
         dialect: NurseryDialect,
@@ -240,6 +280,11 @@ impl NurseryCommandMode {
             out_md,
             progress_file,
             from_report_json,
+            shrink_failures_from,
+            out_bank_json,
+            out_shrink_report_json,
+            shrink_rows,
+            max_shrink_evals,
             human_reviews_json,
             oracle_capture_out,
             calibration_thinking_tokens,
@@ -274,6 +319,57 @@ impl NurseryCommandMode {
         let explicit_act = parse_nursery_act_filter(act.as_deref())?;
         let parsed_channel: InteractionChannel = channel.parse()?;
         let app_filter: NurseryAppFilter = app.parse()?;
+        if let Some(report_path) = shrink_failures_from {
+            ensure!(app_filter == NurseryAppFilter::Sql, "--shrink-failures-from requires --app sql");
+            ensure!(synth_user.parse::<NurserySynthMode>()? == NurserySynthMode::Deterministic,
+                "--shrink-failures-from requires live workers and --synth-user deterministic to replay stored prompts");
+            ensure!(jobs.is_none_or(|count| count.get() == 1), "--shrink-failures-from uses a single worker; --jobs must be 1");
+
+            let source_bank_path = load_bank_json.context("--shrink-failures-from requires --load-bank-json")?;
+            let out_bank_path = out_bank_json.context("--shrink-failures-from requires --out-bank-json")?;
+            let inputs = [
+                Some(report_path.as_path()), Some(source_bank_path.as_path()),
+                cartridge.as_deref(), Some(Path::new(&model)).filter(|path| path.exists()),
+            ].into_iter().flatten().collect::<Vec<_>>();
+            let outputs = [
+                ("--out-bank-json", Some(out_bank_path.as_path())),
+                ("--out-shrink-report-json", out_shrink_report_json.as_deref()),
+                ("--out-json", out_json.as_deref()),
+                ("--trace-jsonl", trace_jsonl.as_deref()),
+            ].into_iter().filter_map(|(flag, path)| path.map(|path| (flag, path))).collect::<Vec<_>>();
+            verify_shrink_paths(&inputs, &outputs)?;
+            return Ok(Self::ShrinkFailures {
+                config: Box::new(ProceduralTreeRunConfig {
+                    channel: parsed_channel,
+                    only_episode,
+                    only_node,
+                    structural_only,
+                    model: normalize_model_identifier(&model),
+                    cartridge: CartridgeRequestSpec::from_optional_cli_path(cartridge.as_deref()),
+                    worker_endpoint,
+                    launch_options: WorkerLaunchOptions { model_family, allow_cartridge_model_mismatch, trace_jsonl },
+                    max_turns: max_turns.max(1),
+                    decode_preset,
+                    thinking_budget_policy,
+                    worker_sharing,
+                    max_batch_size: max_batch_size.map(NonZeroUsize::get),
+                    ..ProceduralTreeRunConfig::default()
+                }),
+                report_path,
+                source_bank_path,
+                out_bank_path,
+                out_report_path: out_shrink_report_json,
+                out_json,
+                dialect_override: dialect,
+                prompt_surface,
+                row_policy: if shrink_rows {
+                    RowShrinkPolicy::BinarySearchToFloor { floor: NonZeroU16::MIN }
+                } else {
+                    RowShrinkPolicy::PreserveRows
+                },
+                max_evals: max_shrink_evals,
+            });
+        }
         if dialect.is_some() {
             ensure!(app_filter != NurseryAppFilter::RustAstHylo, "--dialect applies to the SQL nursery");
         }

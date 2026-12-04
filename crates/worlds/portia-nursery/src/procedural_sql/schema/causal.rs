@@ -137,7 +137,66 @@ impl OperationalAnswerModifier {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShrinkCoordinate {
+    NullableFacet,
+    LinkedHistory,
+    ThreeValuedNullExclusion,
+    JoinFanout,
+    LaggingFrontier,
+    BetweenTurnDrift,
+    OperationalRows { from: u16, to: u16 },
+}
+
 impl OperationalDisturbances {
+    pub const ALL_AXES: [ShrinkCoordinate; 6] = [
+        ShrinkCoordinate::NullableFacet,
+        ShrinkCoordinate::LinkedHistory,
+        ShrinkCoordinate::ThreeValuedNullExclusion,
+        ShrinkCoordinate::JoinFanout,
+        ShrinkCoordinate::LaggingFrontier,
+        ShrinkCoordinate::BetweenTurnDrift,
+    ];
+
+    /// Read one of the boolean coordinates in `ALL_AXES`.
+    /// Panics for the separate row-budget coordinate.
+    pub(in crate::procedural_sql) fn get_axis(self, axis: ShrinkCoordinate) -> bool {
+        match axis {
+            ShrinkCoordinate::NullableFacet => self.nullable_facet,
+            ShrinkCoordinate::LinkedHistory => self.linked_history,
+            ShrinkCoordinate::ThreeValuedNullExclusion => self.three_valued_null_exclusion,
+            ShrinkCoordinate::JoinFanout => self.join_fanout,
+            ShrinkCoordinate::LaggingFrontier => self.lagging_frontier,
+            ShrinkCoordinate::BetweenTurnDrift => self.between_turn_drift,
+            ShrinkCoordinate::OperationalRows { .. } => panic!("row budget is not a disturbance axis"),
+        }
+    }
+
+    /// Set one of the boolean coordinates in `ALL_AXES`.
+    /// Panics for the separate row-budget coordinate.
+    pub(in crate::procedural_sql) fn with_axis(mut self, axis: ShrinkCoordinate, enabled: bool) -> Self {
+        match axis {
+            ShrinkCoordinate::NullableFacet => self.nullable_facet = enabled,
+            ShrinkCoordinate::LinkedHistory => self.linked_history = enabled,
+            ShrinkCoordinate::ThreeValuedNullExclusion => self.three_valued_null_exclusion = enabled,
+            ShrinkCoordinate::JoinFanout => self.join_fanout = enabled,
+            ShrinkCoordinate::LaggingFrontier => self.lagging_frontier = enabled,
+            ShrinkCoordinate::BetweenTurnDrift => self.between_turn_drift = enabled,
+            ShrinkCoordinate::OperationalRows { .. } => panic!("row budget is not a disturbance axis"),
+        }
+        self
+    }
+
+    pub fn hamming_distance(self, other: Self) -> u32 {
+        Self::ALL_AXES.into_iter().filter(|&a| self.get_axis(a) != other.get_axis(a)).count() as u32
+    }
+
+    pub fn single_flipped_axis(self, simpler: Self) -> Option<ShrinkCoordinate> {
+        if self.hamming_distance(simpler) != 1 { return None; }
+        Self::ALL_AXES.into_iter().find(|&a| self.get_axis(a) && !simpler.get_axis(a))
+    }
+
     pub(crate) const fn from_stratum(stratum: u64) -> Self {
         Self { nullable_facet: stratum & 1 != 0, linked_history: stratum & 2 != 0,
             three_valued_null_exclusion: stratum & 4 != 0, join_fanout: stratum & 8 != 0,

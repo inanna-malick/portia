@@ -44,7 +44,7 @@ pub use stdio_client::{
     derive_worker_origin_url, hash_local_file_sha256, is_http_worker_url, is_inkling_worker_model,
     is_remote_http_worker_url, is_remote_worker_target,
     normalize_worker_rpc_endpoints,
-    resolve_and_inspect_worker_cartridge, resolve_cartridge_request_spec_with_env,
+    find_worker_cartridge_path, resolve_and_inspect_worker_cartridge, resolve_cartridge_request_spec_with_env,
     resolve_default_cartridge_label, resolve_default_cartridge_label_for_model,
     resolve_default_worker_argv, resolve_default_worker_command,
     resolve_effective_cartridge_request_spec, resolve_explicit_cartridge_against_roots,

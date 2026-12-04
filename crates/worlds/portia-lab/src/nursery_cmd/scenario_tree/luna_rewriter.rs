@@ -194,52 +194,11 @@ pub fn validate_rewritten_utterance(
     SqlPromptLexemeScanner::verify_prompt_contract(&node.prompt_contract, trimmed)
         .map_err(|msg| anyhow::anyhow!("{msg}: {trimmed:?}"))?;
 
-    validate_disclosure(world, node, trimmed)
+    node.validate_disclosure(world, trimmed)
 }
 
 fn canonical_prompt_source(node: &ScenarioBranchNode) -> &str {
     node.canonical_spec.as_deref().unwrap_or(&node.user_prompt)
-}
-
-pub(super) fn validate_disclosure(
-    world: &ProceduralSqlWorld,
-    node: &ScenarioBranchNode,
-    trimmed: &str,
-) -> Result<()> {
-    if node.is_blind_schema() {
-        let inv = world.identifier_inventory();
-        let all_idents = inv.all_identifiers_lower();
-        let disclosed = BTreeSet::new();
-        let leaked =
-            SqlPromptLexemeScanner::find_undisclosed_blind_identifiers(trimmed, &all_idents, &disclosed);
-        if let Some(first) = leaked.first() {
-            bail!(
-                "blind_schema utterance leaked raw SQL identifier {first:?}: {trimmed:?}"
-            );
-        }
-        let low_prose = trimmed.to_lowercase();
-        for spaced_col in inv.columns_lower.iter().filter(|c| c.contains(' ')) {
-            if low_prose.contains(&format!("\"{spaced_col}\""))
-                || low_prose.contains(&format!("`{spaced_col}`"))
-            {
-                bail!(
-                    "blind_schema utterance leaked raw SQL column identifier {spaced_col:?}: {trimmed:?}"
-                );
-            }
-        }
-    }
-
-    if !node.prompt_contract.forbidden_literals.is_empty() {
-        let forbidden_only = PromptContract {
-            required_identifiers: Vec::new(),
-            required_literals: Vec::new(),
-            forbidden_literals: node.prompt_contract.forbidden_literals.clone(),
-            target_cardinality: node.prompt_contract.target_cardinality,
-        };
-        SqlPromptLexemeScanner::verify_prompt_contract(&forbidden_only, trimmed)
-            .map_err(|msg| anyhow::anyhow!("{msg} on {}", node.task_kind.slug()))?;
-    }
-    Ok(())
 }
 
 fn build_subagent_rewrite_messages(
@@ -275,7 +234,7 @@ fn build_subagent_rewrite_messages(
         let filtered: Vec<String> = ancestor_prompts
             .iter()
             .enumerate()
-            .filter(|(_, p)| validate_disclosure(world, node, p).is_ok())
+            .filter(|(_, p)| node.validate_disclosure(world, p).is_ok())
             .map(|(i, p)| format!("  Prior parent delegation {}: {:?}", i + 1, p))
             .collect();
         if filtered.is_empty() {
@@ -351,7 +310,7 @@ fn build_rewrite_messages(
         let filtered: Vec<String> = ancestor_prompts
             .iter()
             .enumerate()
-            .filter(|(_, p)| validate_disclosure(world, node, p).is_ok())
+            .filter(|(_, p)| node.validate_disclosure(world, p).is_ok())
             .map(|(i, p)| format!("  Prior user turn {}: {:?}", i + 1, p))
             .collect();
         if filtered.is_empty() {
@@ -476,7 +435,7 @@ fn rewrite_with_ancestor_constraints(
     ancestor_prompts: &[String],
     stale: &BTreeSet<SqlLiteralToken>,
 ) -> Result<String> {
-    validate_disclosure(world, node, canonical_prompt_source(node))
+    node.validate_disclosure(world, canonical_prompt_source(node))
         .context("invalid canonical intent for rewrite")?;
     let mut messages = build_rewrite_messages(world, node, ancestor_prompts);
     let schema = utterance_output_schema();
@@ -604,7 +563,7 @@ pub(super) fn rewrite_scenario_trees(
                 let ancestors = tree.ancestors_of(node.node_id())?;
                 let stale = stale_literals(ancestors.iter().map(|anc| &anc.prompt_contract),
                     &node.prompt_contract, canonical_prompt_source(node));
-                validate_disclosure(&tree.world, node, canonical_prompt_source(node))?;
+                node.validate_disclosure(&tree.world, canonical_prompt_source(node))?;
                 validate_rewritten_utterance(&tree.world, node, &natural)?;
                 reject_ancestor_bleed(&stale, &natural)?;
                 canonical.insert(node.node_id(), std::mem::replace(&mut tree.nodes[n].user_prompt, natural.clone()));

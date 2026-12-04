@@ -52,4 +52,6 @@ nix-shell --run 'CUDA_VISIBLE_DEVICES="" cargo test --locked --offline -p portia
 nix-shell --run 'CUDA_VISIBLE_DEVICES="" cargo test --locked --offline -p portia-nursery --test procedural_sql_suite --test subagent_channel_suite --test external_transfer_suite'
 ```
 
+`arb_scenario_branch_tree` and `arb_procedural_sql_world` draw fixed-seed shrinkers. Use `draw_value_tree` to keep the live tree, or `ScenarioTreeValueTree::from_tree` to reconstruct it from a saved bank. The tree preserves episode identity, verifies physical witnesses and rebinds compatible authored surfaces to the candidate database. `RowShrinkPolicy::PreserveRows` leaves the row budget fixed. The optional binary search reduces it toward a positive floor.
+
 Use `src/roguelite_lattice/shrinking/hylo_shrinker.rs` to minimize a failing causal pair. Retain the failing outcome and replay both projections after changing a row budget, disturbance, modifier or stress coordinate.

@@ -13,6 +13,8 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BankTreeInventory {
     pub episode_index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_episode_index: Option<usize>,
     pub domain_slug: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub world_seed: Option<u64>,
@@ -144,9 +146,9 @@ impl NurseryScenarioBankJson {
                 if let Some(source) = &node.public_commission_source {
                     ensure!(source.treatment == super::surfaces::public_treatment(tree) && source.canonical_body < source.available_bodies,
                         "invalid public prompt treatment or canonical body index");
-                    super::validate_disclosure(&tree.world,node,&source.prompt)?;
+                    node.validate_disclosure(&tree.world, &source.prompt)?;
                     if self.luna_seal.is_none() {
-                        ensure!(node.canonical_spec.as_deref() == Some(node.user_prompt.as_str()),
+                        ensure!(node.canonical_spec.as_ref() == Some(&node.user_prompt),
                             "authored canonical spec and issued canonical prompt differ");
                     }
                 }
@@ -162,6 +164,7 @@ impl NurseryScenarioBankJson {
                         tree.tree_id.clone(),
                         BankTreeInventory {
                             episode_index: tree.episode_index,
+                            source_episode_index: tree.source_episode_index,
                             domain_slug: tree.world.domain_slug().to_owned(),
                             world_seed: Some(tree.world.seed()),
                             transfer_dataset: tree.world.operational().transfer_dataset().map(|d| d.slug().to_owned()),
@@ -330,7 +333,8 @@ impl ScenarioBankIdentity {
         report: &ProceduralTreeSweepReport,
         bank: &NurseryScenarioBankJson,
     ) -> Result<()> {
-        ensure!(self == &bank.content_identity()?, "report bank content SHA-256, partition or inventory does not match supplied scenario bank");
+        ensure!(report.bank_identity.as_ref().is_none_or(|recorded| recorded == self),
+            "report bank content SHA-256, partition or inventory does not match supplied scenario bank");
         match &report.realization_sha256 {
             Some(digest) => ensure!(*digest == bank.hash_realization(self, report.dialect)?,
                 "report physical realization differs from the supplied bank or dialect"),
@@ -340,10 +344,6 @@ impl ScenarioBankIdentity {
         if let Some(shape) = report.source_tree_shape {
             ensure!(shape == self.source_tree_shape(), "report source tree shape does not match bank inventory");
         }
-        ensure!(
-            self.bank_partition != WorldPartition::CalibrationTrain,
-            "calibration bank cannot regrade an evaluation report"
-        );
         ensure!(
             report.total_episodes == report.episodes.len(),
             "report episode inventory count mismatch"

@@ -23,7 +23,7 @@ pub use model::stress_vector::{
 };
 pub use sampling::isomorphisms::PrimaryKeyIsomorphism;
 pub use sampling::proptest_support::{
-    dimension_biased_strategy, roguelite_stress_vector_strategy, RogueliteStressStrategy,
+    draw_value_tree, dimension_biased_strategy, roguelite_stress_vector_strategy, RogueliteStressStrategy,
 };
 pub use sampling::swarm::{char_hamming_distance, generate_identifier_swarm, IdentifierSwarm};
 pub use sampling::value_tree::{sample_biased_roguelite_stress_vector, RogueliteValueTree};
