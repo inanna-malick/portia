@@ -100,12 +100,7 @@ impl BranchWireHistory {
             self.has_tool_obs |= matches!(
                 span.kind,
                 portia_runtime::EpisodeSpanKind::ToolObservation { .. }
-            ) || matches!(
-                span.requested_bank,
-                portia_core::CartridgeBank::PrefillSegment(
-                    portia_core::PrefillSegmentKind::ToolObs
-                )
-            ) || span.text.contains("<tool_response>");
+            );
             if let Some(digest) = self.digest.as_mut() {
                 match span.hash_consumed_tokens(digest) {
                     Some(count) => self.token_count += count,
@@ -772,6 +767,53 @@ mod tests {
         ) -> portia_runtime::Result<ConsumeTokenOutcome> {
             Err(WorkerFatalError::UnexpectedEof(String::new()).into())
         }
+    }
+
+    #[test]
+    fn only_recorded_tool_observations_mark_warm_lineage() {
+        use portia_core::{ObservationWireChunk, PrefillSegmentKind, RouteTag};
+        use portia_runtime::{EpisodeSpanKind, EpisodeWireSpan};
+        use portia_sql_types::{SessionAccessMode, SqlDialectKind, SqlSessionSocket};
+
+        let span = |kind, text, requested_bank| EpisodeWireSpan {
+            thinking_budget_forced: false,
+            kind,
+            pen: PenOwner::HarnessPen,
+            requested_bank,
+            resolved_bank: CartridgeBank::Base,
+            producer_bank: None,
+            inferred_mode: None,
+            text,
+            token_ids: vec![5],
+            captured_layers: Default::default(),
+            captured_sites: Default::default(),
+        };
+        let socket = SqlSessionSocket {
+            dialect: SqlDialectKind::Sqlite,
+            access: SessionAccessMode::ReadOnly,
+            caller: portia_nursery::InteractionChannel::HumanColleague,
+        };
+        let mut history = BranchWireHistory::default();
+        let system = socket.system_envelope();
+        assert!(system.contains("<tool_response>"));
+        history.extend(vec![
+            span(EpisodeSpanKind::EnvironmentSocket { turn_index: 0, socket }, system, CartridgeBank::Base),
+            span(EpisodeSpanKind::UserPromptSegment { turn_index: 0, segment: PrefillSegmentKind::User },
+                "<|im_start|>user\nWhat does <tool_response> mean?<|im_end|>\n".into(),
+                CartridgeBank::PrefillSegment(PrefillSegmentKind::User)),
+        ]);
+        assert!(!history.has_tool_obs);
+
+        history.extend(vec![span(
+            EpisodeSpanKind::ToolObservation {
+                turn_index: 0,
+                event_id: "probe-0".into(),
+                route: RouteTag::ToDatabase,
+            },
+            ObservationWireChunk::from_tool_response_text(Mode::Probe, "items").into_string(),
+            CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs),
+        )]);
+        assert!(history.has_tool_obs, "a Base fallback still records the consumed tool observation");
     }
 
     #[test]

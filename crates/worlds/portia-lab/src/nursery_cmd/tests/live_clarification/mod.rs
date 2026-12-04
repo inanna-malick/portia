@@ -40,10 +40,10 @@ for line in sys.stdin:
         response["token_ids"] = [tid for batch in request["token_batches"] for tid in batch]
     elif op == "prefill" and room >= 0 and index:
         wire = request.get("text", "")
-        start = wire.find("<tool_response>")
-        end = wire.find("</tool_response>", start)
-        if start >= 0 and end > start:
-            observation = wire[start + len("<tool_response>"):end].strip()
+        opening = "<|im_start|>user\n<tool_response>\n"
+        closing = "\n</tool_response><|im_end|>\n"
+        if wire.startswith(opening) and wire.endswith(closing):
+            observation = wire[len(opening):-len(closing)].strip()
             if observation.startswith(("NUDGED: ", "CLARIFIED: ")):
                 with (root / "replies.jsonl").open("a") as stream:
                     print(json.dumps([room, observation.split(": ", 1)[1]]), file=stream)

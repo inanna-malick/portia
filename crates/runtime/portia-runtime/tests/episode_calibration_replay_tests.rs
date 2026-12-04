@@ -988,7 +988,7 @@ fn calibration_harvester_four_span_replay_and_stdio_8mib_safety_contracts() {
         "    layers = {str(l): {\"pre_mlp\": [1.0, 2.0]} for l in cap}\n",
         "    if op in (\"reset_session\", \"reset_task_state\"): resp = {\"status\": \"prefilled\", \"token_ids\": []}\n",
         "    elif op == \"prefill\":\n",
-        "        assert \"<tool_response>\" not in req.get(\"text\", \"\") or not cap, \"leaked capture on tool_response!\"\n",
+        "        assert not req.get(\"text\", \"\").startswith(\"<|im_start|>user\\n<tool_response>\\n\") or not cap, \"leaked capture on tool_response!\"\n",
         "        resp = {\"status\": \"prefilled\", \"token_ids\": [10], \"captured_layers\": layers, \"top_token_ids\": [50, 51]}\n",
         "    elif op == \"consume_token\": resp = {\"status\": \"consumed_token\", \"token_ids\": [req[\"token_id\"]], \"captured_layers\": layers, \"top_token_ids\": [50, 51]}\n",
         "    else: resp = {\"status\": \"sampled_token\", \"token_id\": 50, \"token_piece\": \"x\", \"token_ids\": [50], \"top_token_ids\": [50, 51]}\n",

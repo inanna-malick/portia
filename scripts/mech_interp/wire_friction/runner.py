@@ -56,6 +56,11 @@ class TranscriptEpisode:
     metadata: Dict[str, Any] = field(default_factory=dict)
 
 
+def _is_tool_response_body(body: str) -> bool:
+    body = body.strip()
+    return body.startswith("<tool_response>") and body.endswith("</tool_response>")
+
+
 def _normalize_span_kind(raw_kind: str, text: str = "") -> str:
     k = str(raw_kind or "").strip().lower()
     if k in ("prompt", "user", "user_prompt", "goal", "question", "task"):
@@ -68,7 +73,10 @@ def _normalize_span_kind(raw_kind: str, text: str = "") -> str:
         return "action"
     if k in ("context", "system", "tool_decl", "tools", "framing", "ancestor"):
         return "context"
-    return "observation" if "<tool_response>" in text else "context"
+    block = _CHATML_BLOCK_RE.fullmatch(text)
+    if block:
+        return "observation" if block.group("role") == "user" and _is_tool_response_body(block.group("body")) else "context"
+    return "observation" if _is_tool_response_body(text) else "context"
 
 
 def _segment_chatml_wire_into_spans(wire_text: str, ep_prefix: str = "ep0") -> List[TranscriptSpan]:
@@ -83,7 +91,7 @@ def _segment_chatml_wire_into_spans(wire_text: str, ep_prefix: str = "ep0") -> L
         if role == "system":
             spans.append(TranscriptSpan(f"{ep_prefix}_sys", "system_header", "context", full_chunk))
         elif role == "user":
-            if "<tool_response>" in body:
+            if _is_tool_response_body(body):
                 spans.append(TranscriptSpan(f"{ep_prefix}_obs{obs_idx}", f"tool_obs_{obs_idx}", "observation", full_chunk))
                 obs_idx += 1
             elif not any(s.kind == "prompt" for s in spans):

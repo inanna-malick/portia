@@ -169,7 +169,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
             r["op"] == "prefill"
                 && r["text"]
                     .as_str()
-                    .is_some_and(|s| s.contains("<tool_response>"))
+                    .is_some_and(|s| portia_core::ObservationWireChunk::extract_tool_response_body(s).is_ok())
         })
         .expect("expected <tool_response> observation prefill");
     assert_eq!(

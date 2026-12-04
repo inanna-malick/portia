@@ -219,7 +219,8 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         .iter()
         .filter(|r| {
             let t = r["text"].as_str().unwrap();
-            t.starts_with("<|im_start|>user\n") && !t.contains("<tool_response>")
+            t.starts_with("<|im_start|>user\n")
+                && portia_core::ObservationWireChunk::extract_tool_response_body(t).is_err()
         })
         .collect();
     assert_eq!(user_prompt_reqs.len(), 4);

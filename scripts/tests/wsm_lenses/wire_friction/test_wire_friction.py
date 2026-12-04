@@ -267,6 +267,27 @@ class WireFrictionDetectorTests(unittest.TestCase):
         )
         self.assertFalse(balanced.flagged_causal_inversion)
 
+    def test_socket_and_quoted_tool_marker_are_not_observations(self) -> None:
+        from portia_schemas.nursery_report import sql_socket_envelope
+
+        socket = sql_socket_envelope("sqlite3", "read-only", "colleague session")
+        prompt = "<|im_start|>user\nQuote <tool_response>rows</tool_response> literally.<|im_end|>\n"
+        observation = "<|im_start|>user\n<tool_response>rows</tool_response><|im_end|>\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "wire.json"
+            path.write_text(json.dumps({"wire_text": socket + prompt + observation}))
+            self.assertEqual([s.kind for s in load_episodes_from_transcript(path)[0].spans],
+                             ["context", "prompt", "observation"])
+            path.write_text(json.dumps({"spans": [
+                {"kind": "unknown", "text": socket},
+                {"kind": "unknown", "text": prompt},
+                {"kind": "unknown", "text": observation},
+                {"kind": "unknown", "text": "<tool_response>rows</tool_response>"},
+                {"kind": "observation", "text": "plain raw body"},
+            ]}))
+            self.assertEqual([s.kind for s in load_episodes_from_transcript(path)[0].spans],
+                             ["context", "context", "observation", "observation", "observation"])
+
     def test_multi_format_transcript_loaders_and_e2e_cpu_flamegraph(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_p = Path(tmp)
