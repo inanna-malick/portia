@@ -1,4 +1,4 @@
-//! Test-only capture at the native runtime's pre-sampling grammar boundary.
+//! Scoped observation at the native runtime's pre-sampling grammar boundary.
 
 use portia_core::relay::TypedTurnAction;
 use portia_core::{
@@ -12,7 +12,7 @@ use serde::Serialize;
 use std::{cell::RefCell, collections::BTreeMap};
 
 #[derive(Debug, Serialize)]
-pub(in crate::nursery_cmd) struct PhaseObservation {
+pub struct PhaseObservation {
     pub node_id: usize,
     pub turn_index: usize,
     pub ui_turn_index: usize,
@@ -71,7 +71,7 @@ thread_local! {
     static CAPTURE: RefCell<Option<Capture>> = const { RefCell::new(None) };
 }
 
-pub(in crate::nursery_cmd) fn with_phase_observer<T>(
+pub fn with_phase_observer<T>(
     run: impl FnOnce() -> T,
 ) -> (T, Vec<PhaseObservation>) {
     // Keep nested fixtures independent and restore the calling scope even on panic.
@@ -177,6 +177,7 @@ impl EpistemicDomainEnv for ObservedDriver<'_> {
     }
 }
 
+#[cfg(test)]
 #[test]
 fn nested_fixtures_capture_only_their_own_native_grammar() {
     let file = tempfile::NamedTempFile::new().unwrap();
@@ -202,7 +203,7 @@ fn nested_fixtures_capture_only_their_own_native_grammar() {
         );
         inner_rows
     });
-    let check = |rows: &[super::PhaseObservation], node, turn, ui_turn| {
+    let check = |rows: &[PhaseObservation], node, turn, ui_turn| {
         let [row] = rows else {
             panic!("expected a single captured turn")
         };

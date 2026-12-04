@@ -91,3 +91,7 @@ pub use synth_user::{
     AutoOpenAiTransport, CodexExecChatTransport, DeterministicStewardUserEnv,
     OpenAiChatSynthUserEnv,
 };
+
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub mod test_support;

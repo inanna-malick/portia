@@ -1,23 +1,17 @@
 //! Per-node snapshot isolation, parent KV replay, live and reference execution, and grading.
 
-mod interrupts;
-mod lineage;
-pub(super) mod rollout;
-#[cfg(test)]
-mod phase_observer;
+pub(crate) mod interrupts;
+pub(crate) mod lineage;
+pub(crate) mod rollout;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod phase_observer;
 pub(super) mod review;
 
 pub(in crate::nursery_cmd) use self::interrupts::{
     confirm_write_with_savepoint_guard, partial_causal_reply, RoomClarification,
 };
 #[cfg(test)]
-pub(in crate::nursery_cmd) use self::interrupts::{
-    localized_premature_ask_nudge,
-};
-#[cfg(test)]
 pub(in crate::nursery_cmd) use self::lineage::synthesize_checkpoint_lineage;
-#[cfg(test)]
-pub(in crate::nursery_cmd) use self::phase_observer::{with_phase_observer, PhaseObservation};
 pub(in crate::nursery_cmd) use self::lineage::{
     synthesize_checkpoint_lineage_with_style_on, apply_node_events, prepare_node_prestate, ExecutedNodeOutcome, LiveRoomRunOutcome,
     NodeParentFrontier, ResidentSnapshot,
@@ -92,13 +86,13 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
     let mut model_abort_err: Option<anyhow::Error> = None;
 
     loop {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         let poll_driver = &mut phase_observer::ObservedDriver(&mut *driver);
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-support")))]
         let poll_driver = &mut *driver;
         let yielded = match machine.poll_step_with(poll_driver, worker, None, |ev| match ev {
             EpisodeStreamEvent::TurnStarted { turn_index: _turn, ui_turn_index: _ui_turn } => {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 phase_observer::turn_started(node.coord.node_id, _turn, _ui_turn);
                 tracker.clear_for_new_turn();
             }
@@ -228,7 +222,7 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(in crate::nursery_cmd) fn execute_single_scenario_node(
+pub fn execute_single_scenario_node(
     tree: &ScenarioBranchTree,
     node: &ScenarioBranchNode,
     canonical_intent: Option<String>,

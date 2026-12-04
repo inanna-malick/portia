@@ -4204,6 +4204,7 @@ dependencies = [
  "portia-core",
  "portia-exo",
  "portia-exo-lab",
+ "portia-lab",
  "portia-nursery",
  "portia-runtime",
  "portia-sql",

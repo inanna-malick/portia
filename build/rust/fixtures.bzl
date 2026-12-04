@@ -22,7 +22,7 @@ _LAB = "//crates/worlds/portia-lab"
 _TOKENIZER = _SQL + ":sql_recipe_tokenizer"
 _OPERATOR_COMMANDS = {
     "PORTIA_LAB_BIN": _LAB + ":portia-lab-bin",
-    "PORTIA_LAB_TEST_BIN": _LAB + ":unit_tests_binary",
+    "PORTIA_LAB_TEST_BIN": _LAB + ":oracle_capture_integration_binary",
     "PORTIA_WSM_BIN": "//crates/worlds/portia-wsm:portia-wsm-bin",
 }
 
@@ -57,7 +57,9 @@ def python_unittests():
         cpu_sh_test(
             name = name,
             test = "//build/fixtures:python_bytecode_test",
-            args = [python, "-m", "unittest", "-v"] + [src[len("scripts/"):-3].replace("/", ".") for src in modules],
+            args = [python, "$(location //build/fixtures:python_unittest_driver)"] + [
+                src[len("scripts/"):-3].replace("/", ".") for src in modules
+            ] + ["--"],
             runtime_deps = [":" + name + "_sources"] + spec.get("deps", []),
             run_env = {"PYTHONPATH": "scripts", "HF_HUB_OFFLINE": "1", "PATH": ":".join(suite_path)} | env | spec.get("env", {}),
         )
@@ -95,6 +97,8 @@ def crate_fixture_exports(package):
             name = "portfolio_regression",
             srcs = ["tests/procedural_sql/portfolio.rs", "tests/procedural_sql/portfolio.proptest-regressions"],
         )
+    elif package == "portia-lab":
+        source_refs(name = "oracle_phase_bank_builder", srcs = ["tests/fixtures/oracle_capture/phase_banks.py"])
     elif package == "portia-exo-lab":
         source_refs(
             name = "guest_launch_sources",
@@ -137,7 +141,6 @@ def compile_inputs(package, target_name, kind):
         elif package == "portia-lab":
             local += [
                 "src/nursery_cmd/scenario_tree/rubric/multilingual.json",
-                "src/nursery_cmd/tests/oracle_capture_tests/fixture/checkpoint_worker.py",
                 "tests/fixtures/archived_luna_report_v2.json",
             ]
         elif package == "portia-nursery":
@@ -192,9 +195,14 @@ _PYTHON_RUNTIME = {
         "gym_partition_trace_and_bisect_proptest": _INKLING + ["//:inkling_checkpoint_fixture"],
     },
     "portia-lab": {
-        "unit": [dep for dep in _STOCK_STAGE if dep != "//:capture_schemas"] + _INKLING_MODULES + _LAB_FIXTURES + ["//:frontier_sql_fixture", "//:lab_schema_templates", "//:shipped_08b_base_cartridge"],
         "alternative_valid_agent_suite": _WORKER_COMMON + _LAB_FIXTURES + ["//:sql_tokenizer_fixture"],
-        "playtest_result_cursor": ["//:example_databases", "//:nursery_banks"],
+        "oracle_capture_frontier": _QWEN + ["//:frontier_sql_fixture"],
+        "oracle_capture_integration": _STOCK_STAGE + [":oracle_phase_bank_builder", _TOKENIZER, "//:shipped_08b_base_cartridge"],
+        "sql_portfolio_integration": [
+            "//:transfer_colleague_bank", "//:inkling_stdio", "//:inkling_trace_queries", _FITTER_MANIFEST,
+        ],
+        "subagent_luna_portfolio": ["//:subagent_luna_banks"],
+        "synth_user_transport": [],
     },
     "portia-rpc": {"unit": _CARTRIDGES},
     "portia-runtime": {
@@ -236,6 +244,11 @@ _RUNTIME = {
     },
     "portia-exo-lab": {"gym_manifest_and_verifier_suite": [":guest_launch_sources"]},
     "portia-garak": {"unit": ["//:garak_cartridge"], "wsm_garak_direct_rmsnorm_suite": ["//:garak_cartridge"]},
+    "portia-lab": {
+        "bank_grammar_integration": ["//:nursery_banks"],
+        "playtest_result_cursor": ["//:example_databases", "//:nursery_banks"],
+        "unit": ["//:example_databases", "//:worker_fingerprint_fixture", _TOKENIZER],
+    },
     "portia-nursery": {
         "unit": ["//:example_databases", ":local_fixture_files"],
         "procedural_sql_suite": ["//:example_databases", ":portfolio_regression"],
@@ -249,6 +262,7 @@ _PROCESS_SUITES = {
     "portia-cli": ["portable_linux_package_suite"],
     "portia-exo": ["actor_scheduler_proptest", "dom_fold_shadow_proptest"],
     "portia-exo-lab": ["gym_manifest_and_verifier_suite"],
+    "portia-lab": ["bank_grammar_integration"],
     "portia-nursery": ["unit", "external_transfer_suite"],
     "portia-rpc": ["proptest_rpc_stateful_coroutine_seam", "proptest_rpc_wire_and_socket_seam"],
     "portia-sql": ["proptest_lark_binder_sqlite_seam"],
@@ -277,12 +291,9 @@ def runtime_inputs(package, target_name, kind):
         venv = read_root_config("nix", "test_venv")
         if venv:
             env["VIRTUAL_ENV"] = venv
-    if package == "portia-lab" and suite == "unit":
+    if package == "portia-lab" and suite in ["bank_grammar_integration", "sql_portfolio_integration", "subagent_luna_portfolio"]:
         # The independent portfolio and grammar cases each verify complete SQL banks.
-        env["RUST_TEST_THREADS"] = "6"
         env["RAYON_NUM_THREADS"] = "4"
-        env["PORTIA_LAB_SCHEMA_TEMPLATES"] = "$(location //:lab_schema_templates)"
-        runner = "//build/fixtures:lab_unit_test"
     if package == "portia-cli" and suite == "unit":
         runner = "//build/fixtures:cli_unit_test"
         env["PORTIA_TEST_SQLITE_TEMPLATES"] = "$(location //:cli_sqlite_templates)"

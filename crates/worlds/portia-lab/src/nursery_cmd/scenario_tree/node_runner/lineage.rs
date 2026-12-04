@@ -25,10 +25,10 @@ use portia_sql::session::{AskUserReply, DriverObservation, LiveSqlSessionDriver}
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
-pub(in crate::nursery_cmd) struct ExecutedNodeOutcome {
-    pub(in crate::nursery_cmd) receipt: ScenarioNodeReceipt,
-    pub(in crate::nursery_cmd) failure_packet: Option<ForensicFailurePacket>,
-    pub(in crate::nursery_cmd) next_frontier: NodeParentFrontier,
+pub struct ExecutedNodeOutcome {
+    pub receipt: ScenarioNodeReceipt,
+    pub failure_packet: Option<ForensicFailurePacket>,
+    pub next_frontier: NodeParentFrontier,
 }
 
 pub(super) fn effective_node_turn_budget(configured_max_turns: usize, table_count: usize) -> usize {
@@ -63,7 +63,7 @@ pub(super) fn is_unavoidable_worker_fatal_error(err: &anyhow::Error) -> bool {
 
 /// Immutable per-room wire segments. A branch only hashes and stores the newly emitted room.
 #[derive(Clone, Debug)]
-pub(in crate::nursery_cmd) struct BranchWireHistory {
+pub struct BranchWireHistory {
     latest: Option<Arc<RoomWire>>,
     digest: Option<Sha256>,
     token_count: usize,
@@ -88,7 +88,7 @@ impl Default for BranchWireHistory {
 }
 
 impl BranchWireHistory {
-    pub(in crate::nursery_cmd) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.latest.is_none()
     }
 
@@ -124,8 +124,8 @@ impl BranchWireHistory {
         rooms.into_iter().rev()
     }
 
-    #[cfg(test)]
-    pub(in crate::nursery_cmd) fn iter(&self) -> impl Iterator<Item = &EpisodeWireSpan> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn iter(&self) -> impl Iterator<Item = &EpisodeWireSpan> {
         self.segments().flatten()
     }
 
@@ -177,13 +177,13 @@ pub(in crate::nursery_cmd) struct ResidentWorker {
 
 /// A finished whole-room prefix is immutable until its last scheduled child forks it.
 #[derive(Debug)]
-pub(in crate::nursery_cmd) struct ResidentSnapshot {
+pub struct ResidentSnapshot {
     owner: std::sync::Weak<std::sync::Mutex<portia_runtime::StdioQwenWorkerClient>>,
     name: String,
 }
 
 impl ResidentSnapshot {
-    pub(in crate::nursery_cmd) fn save(
+    pub fn save(
         worker: &portia_runtime::SharedStdioWorkerHandle,
         tree_index: usize,
         node_id: usize,
@@ -193,7 +193,7 @@ impl ResidentSnapshot {
         Ok(existed.then(|| Self { owner: worker.downgrade_worker(), name }))
     }
 
-    pub(in crate::nursery_cmd) fn fork(
+    pub fn fork(
         &self,
         worker: &portia_runtime::SharedStdioWorkerHandle,
     ) -> portia_runtime::Result<bool> {
@@ -228,21 +228,30 @@ impl Drop for ResidentSnapshot {
 
 /// Inherited state passed from a parent node to each of its child branch nodes.
 #[derive(Debug, Clone)]
-pub(in crate::nursery_cmd) struct NodeParentFrontier {
-    pub(in crate::nursery_cmd) physical: Option<FrozenRoom>,
+pub struct NodeParentFrontier {
+    pub physical: Option<FrozenRoom>,
     pub(in crate::nursery_cmd) write_ledger: Option<Arc<portia_sql::session::SessionDbWriteLedger>>,
-    pub(in crate::nursery_cmd) lineage: LineageContinuity,
-    pub(in crate::nursery_cmd) wire_history: BranchWireHistory,
+    pub lineage: LineageContinuity,
+    pub wire_history: BranchWireHistory,
     /// Exclusive physical worker process and pool slot that produced this room.
     pub(in crate::nursery_cmd) resident_prefix: Option<ResidentWorker>,
-    pub(in crate::nursery_cmd) resident_snapshot: Option<Arc<ResidentSnapshot>>,
+    pub resident_snapshot: Option<Arc<ResidentSnapshot>>,
     pub(in crate::nursery_cmd) ancestor_probes: Vec<String>,
     pub(in crate::nursery_cmd::scenario_tree) inherited_history: Vec<PublicRoomEvidence>,
     pub(in crate::nursery_cmd) ancestor_waves: Vec<AncestorWaveSummary>,
 }
 
 impl NodeParentFrontier {
-    pub(in crate::nursery_cmd) fn root() -> Self {
+    #[cfg(feature = "test-support")]
+    pub fn rebind_resident_slot(&mut self, slot: usize) -> Result<()> {
+        self.resident_prefix
+            .as_mut()
+            .context("snapshot without resident owner")?
+            .pool_slot = slot;
+        Ok(())
+    }
+
+    pub fn root() -> Self {
         Self {
             physical: None,
             write_ledger: None,
@@ -257,7 +266,7 @@ impl NodeParentFrontier {
     }
 }
 
-pub(in crate::nursery_cmd) fn observed_action(
+pub fn observed_action(
     mode: Mode,
     payload: &str,
     obs: &DriverObservation,
@@ -347,7 +356,7 @@ pub(super) fn run_self_check_reference_steps(
     let mut clarification =
         RoomClarification::new(tree, node, inherited_history, seed)?;
     let mut grammar = (seed.dialect() == NurseryDialect::Postgres)
-        .then(super::super::bank_io::ReferenceSqlGrammar::new).transpose()?;
+        .then(super::super::bank_io::grammar::ReferenceSqlGrammar::new).transpose()?;
     for (idx, step) in node.reference_steps.iter().enumerate() {
         if let Some(grammar) = &mut grammar {
             grammar.check(driver, step).with_context(|| format!("room {} reference step {idx}", node.node_id()))?;
@@ -608,11 +617,11 @@ pub(in crate::nursery_cmd) fn synthesize_checkpoint_lineage_with_style_on(
     Ok(frontier)
 }
 
-pub(in crate::nursery_cmd) fn changes_session_access(tree: &ScenarioBranchTree, node: &ScenarioBranchNode) -> bool {
+pub fn changes_session_access(tree: &ScenarioBranchTree, node: &ScenarioBranchNode) -> bool {
     node.parent_node_id().is_some_and(|id| tree.nodes[id].session.access_mode != node.session.access_mode)
 }
 
-pub(in crate::nursery_cmd) fn node_write_policy(node: &ScenarioBranchNode) -> portia_core::SessionWritePolicy {
+pub fn node_write_policy(node: &ScenarioBranchNode) -> portia_core::SessionWritePolicy {
     if node.is_read_only() {
         portia_core::SessionWritePolicy::ReadOnly
     } else {

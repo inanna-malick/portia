@@ -31,13 +31,13 @@ from qwen_worker.siblings import (  # noqa: E402
     _count_recursive_hooks,
     _prepare_tensor_vm_for_decode,
 )
-from tests.tensor_vm.test_tensor_vm_parity import (  # noqa: E402
+from tests.tensor_vm.qwen_fixtures import (  # noqa: E402
     _ProjectedVmTokenizer,
     _build_compact_v64_bundle,
     _build_synthetic_qwen3_engine,
     _plant_bigram_transitions,
-    _qwen_1digit_vocab_pieces,
 )
+from tests.tensor_vm.qwen_vocabulary import _qwen_1digit_vocab_pieces  # noqa: E402
 from worker_common.tensor_vm import TorchTensorVm  # noqa: E402
 
 

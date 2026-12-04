@@ -1,8 +1,8 @@
 //! Lattice-verified pure-SQL `1C` SQLite execution helpers, out-of-context operator
 //! veto/revise breakpoint envelopes, and [`OnPolicyOracleHarvester`] recorder.
 
-pub(in crate::nursery_cmd) mod evidence;
-pub(in crate::nursery_cmd) mod tape;
+pub(crate) mod evidence;
+pub(crate) mod tape;
 use evidence::{DecisionEvidence, TeacherDecision};
 use portia_sql_types::EpistemicRuleTag;
 use portia_compiler::CaptureRows;
@@ -25,7 +25,7 @@ use portia_sql::session::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) fn reference_decode_policy(
+pub fn reference_decode_policy(
     style: QwenTurnWireStyle,
     max_plan_tokens: usize,
     max_thinking_tokens: Option<usize>,
@@ -227,49 +227,49 @@ pub(in crate::nursery_cmd) fn parse_chatml_history_entries(
     Ok(entries)
 }
 
-pub(super) struct RecordedRoom {
+pub struct RecordedRoom {
     pub(super) history: Vec<CalibrationHistoryEntry>,
-    pub(super) evidence: portia_nursery::procedural_sql::PublicRoomEvidence,
+    pub evidence: portia_nursery::procedural_sql::PublicRoomEvidence,
     pub(super) tool_receipts: tape::HistoryObservations,
 }
 
-pub(in crate::nursery_cmd) struct OnPolicyOracleHarvester<'a> {
+pub struct OnPolicyOracleHarvester<'a> {
     pub(super) tokenizer: lark_bpe_proptest::TokenizerHarness,
     pub(super) mode_first: BTreeMap<u32, Mode>,
     pub(in crate::nursery_cmd) worker: Option<&'a mut dyn WorkerTransport>,
-    pub(in crate::nursery_cmd) wire_style: QwenTurnWireStyle,
+    pub wire_style: QwenTurnWireStyle,
     pub(in crate::nursery_cmd) prefix_cache: CalibrationPrefixSlotCache,
-    pub(super) evidence: DecisionEvidence,
-    pub(super) canonical_room_history: BTreeMap<usize, RecordedRoom>,
+    pub evidence: DecisionEvidence,
+    pub canonical_room_history: BTreeMap<usize, RecordedRoom>,
     pub(in crate::nursery_cmd) aux_layer: Option<usize>,
     pub(in crate::nursery_cmd) target_layer: usize,
     pub(in crate::nursery_cmd) expected_hidden_dim: usize,
     pub(in crate::nursery_cmd) max_plan_tokens: usize,
     max_thinking_tokens: Option<usize>,
-    pub(in crate::nursery_cmd) active_trajectory_id: u32,
+    pub active_trajectory_id: u32,
     pub(super) trajectory_counts: BTreeMap<super::CalibrationTrajectoryVariant, usize>,
     pub(in crate::nursery_cmd) turn_counter: usize,
     pub(in crate::nursery_cmd) aux_pre_rows: CaptureRows,
     pub(in crate::nursery_cmd) aux_res_rows: CaptureRows,
-    pub(in crate::nursery_cmd) pre_rows: CaptureRows,
-    pub(in crate::nursery_cmd) res_rows: CaptureRows,
-    pub(in crate::nursery_cmd) row_trajectory_ids: Vec<u32>,
-    pub(in crate::nursery_cmd) groups: BTreeMap<EpistemicRuleTag, Vec<usize>>,
+    pub pre_rows: CaptureRows,
+    pub res_rows: CaptureRows,
+    pub row_trajectory_ids: Vec<u32>,
+    pub groups: BTreeMap<EpistemicRuleTag, Vec<usize>>,
     pub(in crate::nursery_cmd) plan_positive_rows: BTreeMap<Mode, Vec<(usize, Option<u32>)>>,
     pub(in crate::nursery_cmd) plan_scope_rows: BTreeMap<Mode, BTreeSet<usize>>,
     pub(in crate::nursery_cmd) plan_probe_post_catalog_pos: Vec<usize>,
     pub(in crate::nursery_cmd) plan_probe_post_catalog_neg: Vec<usize>,
     pub(in crate::nursery_cmd) payload_groups: BTreeMap<(Mode, CaptureBoundary, u32), Vec<(usize, u32)>>,
     pub(in crate::nursery_cmd) payload_scope_rows: BTreeMap<Mode, BTreeSet<usize>>,
-    pub(in crate::nursery_cmd) row_banks: Vec<WireBankKey>,
-    pub(in crate::nursery_cmd) row_token_ids: Vec<u32>,
-    pub(in crate::nursery_cmd) empty_result_fork_rows: Vec<usize>,
-    pub(in crate::nursery_cmd) nonempty_result_fork_rows: Vec<usize>,
+    pub row_banks: Vec<WireBankKey>,
+    pub row_token_ids: Vec<u32>,
+    pub empty_result_fork_rows: Vec<usize>,
+    pub nonempty_result_fork_rows: Vec<usize>,
     pub(in crate::nursery_cmd) router_background_rows: Vec<usize>,
 }
 
 impl<'a> OnPolicyOracleHarvester<'a> {
-    pub(in crate::nursery_cmd) fn new_with_aux_layer(
+    pub fn new_with_aux_layer(
         tokenizer: &lark_bpe_proptest::TokenizerHarness,
         worker: &'a mut dyn WorkerTransport,
         aux_layer: Option<usize>,
@@ -403,12 +403,22 @@ impl<'a> OnPolicyOracleHarvester<'a> {
         Ok(idx)
     }
 
-    pub(in crate::nursery_cmd) fn reset_world_prefix_cache(&mut self) -> Result<()> {
+    pub fn reset_world_prefix_cache(&mut self) -> Result<()> {
         self.canonical_room_history.clear();
         let Some(w) = self.worker.as_deref_mut() else {
             return Ok(());
         };
         Ok(self.prefix_cache.reset_world_cache(w)?)
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn capture_unattached_rule_turn(
+        &mut self,
+        history: &[CalibrationHistoryEntry],
+        rule: EpistemicRuleTag,
+        payload: &str,
+    ) -> Result<CalibrationHistoryEntry> {
+        self.capture_rule_turn(history, rule, payload, None)
     }
 
     pub(in crate::nursery_cmd) fn capture_rule_turn(

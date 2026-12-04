@@ -44,7 +44,7 @@ pub(super) struct ActivationBatch {
 }
 
 impl ActivationBatch {
-    fn new(first_row: usize) -> Self {
+    pub(super) fn new(first_row: usize) -> Self {
         Self { measurements: Vec::new(), rows: Vec::new(), first_row }
     }
 
@@ -129,17 +129,17 @@ impl ActivationBatch {
 }
 
 #[derive(Default)]
-pub(in crate::nursery_cmd::oracle_capture) struct RegisteredReports {
-    reports: BTreeMap<String, RegisteredReport>,
+pub struct RegisteredReports {
+    pub reports: BTreeMap<String, RegisteredReport>,
 }
 
-struct RegisteredReport {
+pub struct RegisteredReport {
     bank_sha256: String,
-    report: ProceduralTreeSweepReport,
+    pub report: ProceduralTreeSweepReport,
 }
 
 impl RegisteredReports {
-    pub(in crate::nursery_cmd::oracle_capture) fn new(inputs: &[(PathBuf, String)]) -> Result<Self> {
+    pub fn new(inputs: &[(PathBuf, String)]) -> Result<Self> {
         let mut registered = Self::default();
         let mut paths = BTreeSet::new();
         for (path, bank) in inputs {
@@ -182,14 +182,14 @@ pub(super) struct RolloutCorrection {
 }
 
 #[derive(Default)]
-pub(in crate::nursery_cmd::oracle_capture) struct Rows {
+pub struct Rows {
     /// Exact prefix through the last sampled token, before the harness supplied its closer.
     pub(in crate::nursery_cmd::oracle_capture) forced_thoughts: BTreeMap<(u32, Vec<CaptureBankSpan>), BTreeSet<String>>,
     pub(super) acquisition: Option<AcquisitionMount>,
     pub(in crate::nursery_cmd::oracle_capture) payload: payload::PayloadRows,
     pub(super) prose: prose::Rows,
-    pub(super) by_row: BTreeMap<usize, (RolloutRowSource, Vec<CaptureBankSpan>)>,
-    pub(super) reports: BTreeMap<String, String>,
+    pub by_row: BTreeMap<usize, (RolloutRowSource, Vec<CaptureBankSpan>)>,
+    pub reports: BTreeMap<String, String>,
     forks: BTreeMap<[u8; 32], ObservedFork>,
 }
 
@@ -256,7 +256,7 @@ impl Rows {
     }
 }
 
-struct Parent {
+pub struct Parent {
     db: PathBuf,
     probes: Vec<String>,
     ledger: portia_sql::SessionDbWriteLedger,
@@ -421,9 +421,9 @@ fn collect_report(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[allow(clippy::too_many_arguments)]
-fn process_room(
+pub fn process_room(
     h: &mut OnPolicyOracleHarvester<'_>,
     tokenizer: &lark_bpe_proptest::TokenizerHarness,
     tree: &ScenarioBranchTree,

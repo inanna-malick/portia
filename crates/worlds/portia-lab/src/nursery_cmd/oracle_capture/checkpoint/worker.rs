@@ -359,7 +359,7 @@ mod tests {
         ] {
             let path = dir.path().join(relative);
             fs::create_dir_all(path.parent().unwrap())?;
-            fs::copy(scripts.join(relative), path)?;
+            fs::write(path, fs::read(scripts.join(relative))?)?;
         }
         let checkpoint = dir.path().join("checkpoint");
         fs::create_dir(&checkpoint)?;
@@ -433,7 +433,7 @@ mod tests {
                 baseline,
                 "{relative}"
             );
-            fs::copy(scripts.join(relative), path)?;
+            fs::write(path, fs::read(scripts.join(relative))?)?;
         }
         Ok(())
     }

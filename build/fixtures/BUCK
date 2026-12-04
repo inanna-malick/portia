@@ -1,6 +1,8 @@
-load("@prelude//:rules.bzl", "genrule", "sh_binary")
+load("@prelude//:rules.bzl", "export_file", "genrule", "sh_binary")
 
 sh_binary(name = "offline_cargo_test", main = "offline-cargo-test", visibility = ["PUBLIC"])
+export_file(name = "python_unittest_driver", src = "python-unittest.py", mode = "reference", visibility = ["PUBLIC"])
+
 genrule(
     name = "python_hot_bytecode",
     srcs = ["prepare-python-bytecode"],
@@ -17,4 +19,3 @@ sh_binary(
     visibility = ["PUBLIC"],
 )
 sh_binary(name = "cli_unit_test", main = "cli-unit-test", visibility = ["PUBLIC"])
-sh_binary(name = "lab_unit_test", main = "lab-unit-test", visibility = ["PUBLIC"])

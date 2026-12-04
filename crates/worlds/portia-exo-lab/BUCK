@@ -205,7 +205,6 @@ _deps_unit_tests = {
     "portia_compiler": "//crates/compiler/portia-compiler:portia-compiler_workspace",
     "portia_core": "//crates/foundation/portia-core:portia-core_workspace",
     "portia_exo": "//crates/cartridges/portia-exo:portia-exo_workspace",
-    "portia_lab": "//crates/worlds/portia-lab:portia-lab_workspace",
     "portia_runtime": "//crates/runtime/portia-runtime:portia-runtime_workspace",
     "proptest": "third_party//:proptest",
     "reqwest": "third_party//:reqwest",

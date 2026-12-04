@@ -9,7 +9,7 @@ use portia_nursery::procedural_sql::{
 };
 use portia_sql::session::{DriverObservation, LiveSqlSessionDriver};
 
-pub(in crate::nursery_cmd) const fn localized_premature_ask_nudge(
+pub const fn localized_premature_ask_nudge(
     lang: ScenarioLanguage,
 ) -> &'static str {
     match lang {
@@ -147,7 +147,7 @@ fn proposed_write_targets_expected_table_and_rows(
 
 /// Compare the initial, revised and proposed effects on independent forks of the room prestate.
 /// A committed write settles the policy before any new proposal reaches this check.
-pub(in crate::nursery_cmd) fn confirm_write_with_savepoint_guard(
+pub fn confirm_write_with_savepoint_guard(
     conn: &portia_sql::SqlxMultiDbBackend,
     pre: &FrozenRoom,
     node: &ScenarioBranchNode,

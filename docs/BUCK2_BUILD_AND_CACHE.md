@@ -22,17 +22,30 @@ In a configured checkout, pass the affected targets to `just buck-test`. Buck bu
 | Mode wire and relay budget | `//crates/foundation/portia-core:proptest_coords_and_wire //crates/runtime/portia-runtime:postthink_relay_and_calibration_tests` |
 | Frontier KV, masking, or batch scheduling in Python | `//:python_frontier` |
 | Sparse projections and stage replay in Python | `//:python_stage_sparse` |
+| Tensor-VM parity, batched decode, or fastpath in Python | `//:python_tensor_vm_parity`, `//:python_tensor_vm_batched_raw`, or `//:python_tensor_vm_fastpath` |
+| Tensor-VM IFEval simulation or WSM artifact publication | `//:python_tensor_vm` or `//:python_tensor_vm_wsm` |
 | Compiler checkpoint readouts | `//crates/compiler/portia-compiler:qwen35_safetensors_e2e_suite` |
 | SQL grammar and binder behavior | `//crates/cartridges/portia-sql:proptest_lark_binder_sqlite_seam` |
+| Lab oracle capture or frontier batching | `//crates/worlds/portia-lab:oracle_capture_integration` or `//crates/worlds/portia-lab:oracle_capture_frontier` |
+| Lab subagent IPC, SQL portfolio/regrading, or mounted bank grammar | `//crates/worlds/portia-lab:subagent_luna_portfolio`, `//crates/worlds/portia-lab:sql_portfolio_integration`, or `//crates/worlds/portia-lab:bank_grammar_integration` |
 | Workspace dependencies or source layout | `//crates/foundation/portia-core:workspace_tier_dag_and_hygiene_suite` |
 
-Use `just buck-test //:python_tensor_vm` or `just buck-test //:python_garak` for a single package. Run `just buck-python` for every Python suite and `just buck-test //:python_package_boundaries` for package or ownership changes. Each suite runs its selected modules once and receives the sources, fixtures and prebuilt Rust executables it uses. The [Python suite table](../build/rust/python_suites.bzl) lists the labels and inputs.
+Run `just buck-python` for every Python suite and `just buck-test //:python_package_boundaries` for package or ownership changes. Each suite runs its selected modules once and receives the sources, fixtures and prebuilt Rust executables it uses. The [Python suite table](../build/rust/python_suites.bzl) lists the labels and inputs.
 
 ```sh
 just buck-test //crates/runtime/portia-tui:unit_tests
 just buck-build                             # 22 libraries and five executables
 just buck-build --materializations=all --show-output //crates/runtime/portia-cli:portia-cli-bin
 ```
+
+For case-level iteration, pass one suite label and a case-name substring. Add `--exact` when using the full Rust test path or Python unittest ID. The test still runs on the worker under the deferred materializer, so there is no need to fetch a test binary with `buck2 build --show-output`.
+
+```sh
+just buck-case //crates/foundation/safetensors-surgeon:operations streaming_failure_cleans_stage --exact
+just buck-case //:python_package_boundaries tests.test_package_boundaries.PackageBoundaryTests.test_buck_python_suites_partition_all_test_modules --exact
+```
+
+Check the printed executed count. Rust libtest can report success with zero matches. The Python runner rejects a filter that matches no cases in the selected suite.
 
 For full qualification, run `just buck-test //...` once on settled inputs, then build the workspace products. An unqualified `just buck-test` selects every Rust and Python suite.
 
@@ -53,15 +66,13 @@ The default CPU selection follows Rust libtest. Buck marks suites containing ign
 
 `//build/fixtures:python_hot_bytecode` compiles the Qwen fixture's imported Python modules with the pinned interpreter. NativeLink caches the 29.3 MB compressed archive. PostThink and the Hugging Face checkpoint test unpack it under `TMPDIR` for each uncached test action. Their Python children can write additional bytecode there, including when invoked with `-I`. The runner removes the directory on exit. The worker's Nix expression also exposes the independently reproducible archive as `test-runtime.nix`'s `python.hotBytecode` output.
 
-The `proptest_lark_binder_sqlite_seam` harness measures grammar specialization against budgets of 5 ms for strict reads and 10 ms for analytical reads. It shares an optimized SQL library with 43 other test suites. The lab unit suite uses the same SQL optimization and its own optimized grammar verifier. Its 216-node portfolio repeatedly compiles schema-specific grammars while replaying live SQL. The generator follows the lab’s dependency paths to keep one `llguidance` C ABI in its test executable. All 22 library and five executable products retain their Cargo profiles.
+The `proptest_lark_binder_sqlite_seam` harness measures grammar specialization against budgets of 5 ms for strict reads and 10 ms for analytical reads. It shares an optimized SQL library with other test suites. The lab test harnesses use the same SQL optimization and an optimized grammar verifier. The generator follows the lab’s dependency paths to keep one `llguidance` C ABI in each test executable. All 22 library and five executable products retain their Cargo profiles.
 
-The lab unit harness runs six libtest threads and shares four Rayon workers for H=0 verification of independent SQL scenario trees. On swarm-01, verifying a four-world calibration bank with 14 trees and 304 nodes took 101.49 seconds with one worker, 71.22 with two and 48.53 with four. All three runs produced the same bank digest and ordered node inventory. Four workers peaked at 1,018 MiB of process memory.
-
-The default lab portfolio tests exercise a 12-room evaluation, its six-room XHard subset, two calibration worlds and a separate six-room IPC run with regrading. Together they took 53.88 seconds on the project worker. The original 216-node evaluation, 108-node subset and 24-world calibration remain available through the [lab's explicit soak commands](../crates/worlds/portia-lab/AGENTS.md#verification).
+The lab unit harness exercises in-process checks. Its worker-backed capture, SQL portfolio, subagent IPC and mounted grammar suites have separate targets, which lets NativeLink schedule them independently. The original 216-node evaluation, 108-node subset and 24-world calibration remain available through the [lab's explicit soak commands](../crates/worlds/portia-lab/AGENTS.md#verification).
 
 The bundled test executor takes one deadline for all suites in an invocation. The project defaults to 90 minutes (5400 seconds), below the NativeLink worker's 7200-second maximum.
 
-To override the default, pass the executor timeout after Buck's argument separator and before any `--test-arg`, for example `scripts/buck2/run test //crates/worlds/portia-lab:unit_tests -- --timeout 2400`. Options passed with `--test-arg` still go to the Rust harness. Changing the effective deadline rekeys NativeLink test actions without changing compiler outputs. Use the same deadline when comparing cache runs.
+To override the default, pass the executor timeout after Buck's argument separator and before any `--test-arg`, for example `scripts/buck2/run test //crates/worlds/portia-lab:unit_tests -- --timeout 2400`. Options passed with `--test-arg` go to the suite's test runner. Changing the effective deadline rekeys NativeLink test actions without changing compiler outputs. Use the same deadline when comparing cache runs.
 
 ## Regenerate the graph
 
@@ -74,7 +85,7 @@ swarm-command scripts/buck2/dependencies --offline --check
 swarm-command scripts/buck2/first-party --offline --check
 ```
 
-The first-party generator reads Cargo's native workspace build and test unit graphs. Both resolve the same registry compilation units at this revision. The short crate labels preserve their individual first-party feature boundaries and use those workspace-resolved registry dependencies. Libraries glob their crate's `src/**/*.rs`. An integration harness gets its entry point, its own module directory and the additional files the pinned Rust compiler discovers. Regenerate after changing shared module or include paths. Cross-package files need an exported source in `build/rust/fixtures.bzl`. For Python runtime inputs, assign the importing suite its fixture groups in the same file and run that suite on the worker.
+The first-party generator reads Cargo's native workspace build and test unit graphs. Both resolve the same registry compilation units at this revision. The short crate labels preserve their individual first-party feature boundaries and use those workspace-resolved registry dependencies. Library and binary source globs exclude `src/**/tests.rs` and Rust files under `src/**/tests/` unless the pinned compiler finds a production use. Unit harnesses receive the full source tree. Integration harnesses receive their entry point, their own module directory and the additional files the compiler discovers. Regenerate after changing shared module or include paths. Cross-package files need an exported source in `build/rust/fixtures.bzl`. For Python runtime inputs, assign the importing suite its fixture groups in the same file and run that suite on the worker.
 
 Cargo continues to use the project Nix shell and its own target directory. Run the repository's two layout gates in that shell with `cargo test --locked -p portia-core --test workspace_tier_dag_and_hygiene_suite` and `python3 -m unittest scripts.tests.test_package_boundaries`.
 

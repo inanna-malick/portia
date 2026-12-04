@@ -16,14 +16,12 @@ pub(in crate::nursery_cmd) use self::harvester::{
     execute_verified_driver_step, validate_alternating_chatml_roles, validate_terminal_prose,
 };
 
-mod checkpoint;
+pub(crate) mod checkpoint;
 pub use checkpoint::open_capture_tokenizer;
 #[cfg(test)]
 mod contract_tests;
-#[cfg(test)]
-pub(in crate::nursery_cmd) use contract_tests::signed_wire_capture::{run_signed_wire_capture, signed_attendance_tree, signed_greeting};
-pub(in crate::nursery_cmd) mod isobar_bridge;
-pub(in crate::nursery_cmd) mod harvester;
+pub(crate) mod isobar_bridge;
+pub(crate) mod harvester;
 pub(crate) mod obligations;
 pub(crate) mod parallel;
 pub(crate) mod procedural;
@@ -58,12 +56,12 @@ pub(crate) fn activation_sidecar_name(output_path: &Path) -> Result<String> {
     Ok(format!("{name}.activations.safetensors"))
 }
 
-pub(super) struct HarvestGeometrySetup {
+pub struct HarvestGeometrySetup {
     pub(super) model_family: String,
     pub(super) wire_style: portia_core::QwenTurnWireStyle,
     thinking_tokens: portia_core::bpe::QwenThinkingTokens,
     pub(super) checkpoint_revision: Option<String>,
-    pub(super) checkpoint_dir: PathBuf,
+    pub checkpoint_dir: PathBuf,
     rollout_acquisition: Option<(portia_arch::wire::deployment::InstalledSubstrate,
         BTreeMap<u32, super::scenario_tree::RecordedSqlSource>)>,
     tokenizer: checkpoint::CaptureTokenizer,
@@ -76,7 +74,7 @@ pub(super) struct HarvestGeometrySetup {
 
 /// Identity and tokenizer export belong to the physical producer. All model execution
 /// goes through the slot-scoped WorkerTransport, including joint replay after acquisition.
-pub(super) trait CaptureWorker: WorkerTransport {
+pub trait CaptureWorker: WorkerTransport {
     fn with_physical<R>(&mut self, f: impl FnOnce(&mut StdioQwenWorkerClient) -> R) -> R;
 }
 
@@ -128,7 +126,7 @@ fn resolve_checkpoint_dir(
 
 /// A legacy custom worker can omit its protocol identity. Keep the caller's hint on the
 /// same provenance object used by capture, replay and thinking-token selection.
-fn bind_capture_protocols<'a>(
+pub fn bind_capture_protocols<'a>(
     configured: &str,
     workers: impl IntoIterator<Item = &'a mut RuntimeProvenance>,
 ) -> Result<()> {
@@ -156,7 +154,7 @@ fn bind_capture_protocols<'a>(
     Ok(())
 }
 
-pub(super) fn prepare_harvest_geometry<'a, W: CaptureWorker + 'a>(
+pub fn prepare_harvest_geometry<'a, W: CaptureWorker + 'a>(
     workers: impl IntoIterator<Item = &'a mut W>,
     config: &OracleCaptureHarvestConfig,
 ) -> Result<HarvestGeometrySetup> {
@@ -295,7 +293,7 @@ pub fn run_oracle_capture_harvest(
     )
 }
 
-pub(super) fn run_oracle_capture_harvest_with_units(
+pub fn run_oracle_capture_harvest_with_units(
     worker: &mut impl CaptureWorker,
     setup: &HarvestGeometrySetup,
     config: &OracleCaptureHarvestConfig,

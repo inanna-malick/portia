@@ -220,8 +220,8 @@ pub(crate) fn finish_eval_bank(
     Ok(bank)
 }
 
-#[cfg(test)]
-pub(crate) fn save_twinned_eval_banks(
+#[cfg(any(test, feature = "test-support"))]
+pub fn save_twinned_eval_banks(
     (human, ipc): (Vec<ScenarioBranchTree>, Vec<ScenarioBranchTree>),
     seed: u64,
     rewriter: Option<&SharedRewriteTransport>,

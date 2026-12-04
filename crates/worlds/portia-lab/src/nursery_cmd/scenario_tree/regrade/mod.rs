@@ -20,7 +20,7 @@ use std::path::Path;
 
 const REGRADE_RUBRIC_CONCURRENCY: usize = 8;
 
-fn apply_commits(pre: &FrozenRoom, turns: &[EvidenceTurn]) -> Result<FrozenRoom> {
+pub fn apply_commits(pre: &FrozenRoom, turns: &[EvidenceTurn]) -> Result<FrozenRoom> {
     use portia_sql::{bind_sql_for_dialect, BoundSqlStatement};
     let mut writes = turns
         .iter()

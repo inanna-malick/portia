@@ -14,8 +14,8 @@ use portia_nursery::procedural_sql::InteractionChannel;
 use portia_runtime::CaptureBoundary;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) struct AssembledOracleObligations {
-    pub(super) obligations: Vec<PipeSlotObligationSpec>,
+pub struct AssembledOracleObligations {
+    pub obligations: Vec<PipeSlotObligationSpec>,
     pub(super) rule_positive_counts: BTreeMap<EpistemicRuleTag, usize>,
     pub(super) payload_positive_counts: BTreeMap<String, usize>,
     pub(super) distinct_router_positives: usize,
@@ -72,7 +72,7 @@ pub(in crate::nursery_cmd) fn negative_router_indices<K>(
     cursors.values().filter_map(|(row, modes)| (!modes.contains(&mode)).then_some(*row)).collect()
 }
 
-pub(super) fn assemble_oracle_obligations(
+pub fn assemble_oracle_obligations(
     harvester: &OnPolicyOracleHarvester<'_>,
     channel: InteractionChannel,
     resolved_layer: usize,

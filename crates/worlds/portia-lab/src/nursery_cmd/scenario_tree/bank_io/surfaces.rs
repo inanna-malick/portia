@@ -192,7 +192,7 @@ pub(in crate::nursery_cmd::scenario_tree) fn public_prefixes(
     Ok(prefixes)
 }
 
-fn check_public_prefixes(trees: &[ScenarioBranchTree]) -> Result<()> {
+pub fn check_public_prefixes(trees: &[ScenarioBranchTree]) -> Result<()> {
     let mut seen = BTreeMap::<String, String>::new();
     for tree in trees {
         let prefixes = public_prefixes(tree, None)?;
@@ -236,7 +236,7 @@ fn digest(value: &impl Serialize) -> Result<String> {
 
 /// Choose register from the public session opening. Matched physical worlds with the
 /// same opening keep the same persona, including when the evidence later diverges.
-pub(in crate::nursery_cmd::scenario_tree) fn author_personas(
+pub fn author_personas(
     trees: &mut [ScenarioBranchTree],
 ) -> Result<()> {
     for tree in trees {
@@ -935,16 +935,6 @@ mod tests {
                 &serde_json::json!({"answers":answers}),
             )?)
         }
-    }
-
-    #[test]
-    fn small_calibration_luna_banks_have_eligible_edits_for_every_public_prefix() -> Result<()> {
-        let mut trees = calibration_corpus_for_channel(InteractionChannel::HumanColleague, None, 6,
-            crate::nursery_cmd::DEFAULT_ORACLE_CAPTURE_SEED, None);
-        author_personas(&mut trees)?;
-        // Four worlds are the prefix of six. Validate public commissioning options
-        // from every arm before the first network request would be issued.
-        check_public_prefixes(&trees)
     }
 
     #[test]

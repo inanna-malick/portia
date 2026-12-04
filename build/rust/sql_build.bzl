@@ -27,12 +27,12 @@ _sql_grammar = rule(
     },
 )
 
-def sql_build_script():
+def sql_build_script(sources):
     rust_binary(
         name = "sql_build_script",
         crate = "build_script_build",
         crate_root = "build.rs",
-        srcs = ["build.rs"] + glob(["src/**/*.rs"]),
+        srcs = ["build.rs"] + [path for path in sources if path.endswith(".rs")],
         edition = "2021",
         deps = [
             "third_party//:llguidance-build",

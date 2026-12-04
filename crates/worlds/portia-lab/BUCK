@@ -87,6 +87,49 @@ cargo_target(
     crate = "portia_lab",
     source = "src/lib.rs",
     named_deps = _deps_portia_lab_workspace,
+    features = ["test-support"],
+)
+
+_deps_portia_lab_workspace_lab_grammar = {
+    "anyhow": "third_party//:anyhow",
+    "clap": "third_party//:clap",
+    "futures": "third_party//:futures",
+    "half": "third_party//:half",
+    "lark_bpe_proptest": "//crates/foundation/lark-bpe-proptest:lark-bpe-proptest_lab_grammar",
+    "portia_arch": "//crates/compiler/portia-arch:portia-arch_workspace",
+    "portia_compiler": "//crates/compiler/portia-compiler:portia-compiler_workspace_lab_grammar",
+    "portia_core": "//crates/foundation/portia-core:portia-core_workspace",
+    "portia_exo": "//crates/cartridges/portia-exo:portia-exo_workspace_lab_grammar",
+    "portia_exo_lab": "//crates/worlds/portia-exo-lab:portia-exo-lab_workspace_lab_grammar",
+    "portia_nursery": "//crates/worlds/portia-nursery:portia-nursery_workspace_lab_grammar",
+    "portia_runtime": "//crates/runtime/portia-runtime:portia-runtime_workspace",
+    "portia_sql": "//crates/cartridges/portia-sql:portia-sql_workspace_lab_grammar",
+    "portia_sql_types": "//crates/foundation/portia-sql-types:portia-sql-types_workspace",
+    "portia_worlds_extra": "//crates/worlds/portia-worlds-extra:portia-worlds-extra_workspace",
+    "portia_wsm": "//crates/worlds/portia-wsm:portia-wsm_workspace_lab_grammar",
+    "proptest": "third_party//:proptest",
+    "reqwest": "third_party//:reqwest",
+    "safetensors": "third_party//:safetensors",
+    "safetensors_surgeon": "//crates/foundation/safetensors-surgeon:safetensors-surgeon",
+    "serde": "third_party//:serde",
+    "serde_json": "third_party//:serde_json",
+    "sha2": "third_party//:sha2",
+    "shlex": "third_party//:shlex",
+    "sqlparser": "third_party//:sqlparser",
+    "tempfile": "third_party//:tempfile",
+    "tokenizers": "third_party//:tokenizers",
+    "tokio": "third_party//:tokio",
+}
+
+cargo_target(
+    package = _package,
+    name = "portia-lab_workspace_lab_grammar",
+    kind = "lib",
+    crate = "portia_lab",
+    source = "src/lib.rs",
+    named_deps = _deps_portia_lab_workspace_lab_grammar,
+    features = ["test-support"],
+    opt_level = "2",
 )
 
 _deps_alternative_valid_agent_suite = {
@@ -129,8 +172,102 @@ cargo_target(
     source = "tests/alternative_valid_agent_suite.rs",
     named_deps = _deps_alternative_valid_agent_suite,
     test_inputs = glob(["tests/alternative_valid_agent_suite/**/*.rs"]),
+    features = ["test-support"],
     labels = ["portia_has_ignored_cases"],
     companions = {"portia-lab": ":portia-lab-bin_workspace"},
+)
+
+_deps_bank_grammar_integration = {
+    "anyhow": "third_party//:anyhow",
+    "clap": "third_party//:clap",
+    "futures": "third_party//:futures",
+    "half": "third_party//:half",
+    "lark_bpe_proptest": "//crates/foundation/lark-bpe-proptest:lark-bpe-proptest_lab_grammar",
+    "portia_arch": "//crates/compiler/portia-arch:portia-arch_workspace",
+    "portia_compiler": "//crates/compiler/portia-compiler:portia-compiler_workspace_lab_grammar",
+    "portia_core": "//crates/foundation/portia-core:portia-core_workspace",
+    "portia_exo": "//crates/cartridges/portia-exo:portia-exo_workspace_lab_grammar",
+    "portia_exo_lab": "//crates/worlds/portia-exo-lab:portia-exo-lab_workspace_lab_grammar",
+    "portia_lab": ":portia-lab_workspace_lab_grammar",
+    "portia_nursery": "//crates/worlds/portia-nursery:portia-nursery_workspace_lab_grammar",
+    "portia_runtime": "//crates/runtime/portia-runtime:portia-runtime_workspace",
+    "portia_sql": "//crates/cartridges/portia-sql:portia-sql_workspace_lab_grammar",
+    "portia_sql_types": "//crates/foundation/portia-sql-types:portia-sql-types_workspace",
+    "portia_worlds_extra": "//crates/worlds/portia-worlds-extra:portia-worlds-extra_workspace",
+    "portia_wsm": "//crates/worlds/portia-wsm:portia-wsm_workspace_lab_grammar",
+    "proptest": "third_party//:proptest",
+    "reqwest": "third_party//:reqwest",
+    "safetensors": "third_party//:safetensors",
+    "safetensors_surgeon": "//crates/foundation/safetensors-surgeon:safetensors-surgeon",
+    "serde": "third_party//:serde",
+    "serde_json": "third_party//:serde_json",
+    "sha2": "third_party//:sha2",
+    "shlex": "third_party//:shlex",
+    "sqlparser": "third_party//:sqlparser",
+    "tempfile": "third_party//:tempfile",
+    "tokenizers": "third_party//:tokenizers",
+    "tokio": "third_party//:tokio",
+}
+
+cargo_target(
+    package = _package,
+    name = "bank_grammar_integration",
+    kind = "test",
+    crate = "bank_grammar_integration",
+    source = "tests/bank_grammar_integration.rs",
+    named_deps = _deps_bank_grammar_integration,
+    test_inputs = glob(["tests/bank_grammar_integration/**/*.rs"]),
+    features = ["test-support"],
+    labels = ["portia_has_ignored_cases"],
+    opt_level = "2",
+)
+
+cargo_target(
+    package = _package,
+    name = "oracle_capture_frontier",
+    kind = "test",
+    crate = "oracle_capture_frontier",
+    source = "tests/oracle_capture_frontier.rs",
+    named_deps = _deps_bank_grammar_integration,
+    test_inputs = glob(["tests/oracle_capture_frontier/**/*.rs"]),
+    features = ["test-support"],
+    opt_level = "2",
+)
+
+cargo_target(
+    package = _package,
+    name = "oracle_capture_integration",
+    kind = "test",
+    crate = "oracle_capture_integration",
+    source = "tests/oracle_capture_integration.rs",
+    named_deps = _deps_bank_grammar_integration,
+    test_inputs = glob(["tests/oracle_capture_integration/**/*.rs"]) + [
+        "tests/fixtures/oracle_capture/checkpoint_worker.py",
+        "tests/fixtures/oracle_capture/checkpoint_worker.rs",
+        "tests/fixtures/oracle_capture/mod.rs",
+        "tests/fixtures/oracle_capture/placement.rs",
+        "tests/fixtures/oracle_capture/tokenized.rs",
+        "tests/oracle_capture_cases/bank_writers.rs",
+        "tests/oracle_capture_cases/e2e.rs",
+        "tests/oracle_capture_cases/operational.rs",
+        "tests/oracle_capture_cases/parallel_jobs.rs",
+        "tests/oracle_capture_cases/phase_banks.rs",
+        "tests/oracle_capture_cases/rollout_reports.rs",
+        "tests/oracle_capture_cases/signed_wire.rs",
+        "tests/worker_contracts/contract_live.rs",
+        "tests/worker_contracts/contract_live/signed_wire_capture.rs",
+        "tests/worker_contracts/live_clarification/human_reviews.rs",
+        "tests/worker_contracts/live_clarification/mod.rs",
+        "tests/worker_contracts/node_rollout.rs",
+        "tests/worker_contracts/playtest_live.rs",
+        "tests/worker_contracts/rollout_live.rs",
+        "tests/worker_contracts/rollout_live/payload.rs",
+        "tests/worker_contracts/router_ranking.rs",
+        "tests/worker_contracts/worker_and_cli.rs",
+    ],
+    features = ["test-support"],
+    labels = ["portia_has_ignored_cases"],
+    opt_level = "2",
 )
 
 cargo_target(
@@ -141,6 +278,7 @@ cargo_target(
     source = "tests/playtest_result_cursor.rs",
     named_deps = _deps_alternative_valid_agent_suite,
     test_inputs = glob(["tests/playtest_result_cursor/**/*.rs"]),
+    features = ["test-support"],
     companions = {"portia-lab": ":portia-lab-bin_workspace"},
 )
 
@@ -192,6 +330,7 @@ cargo_target(
     crate = "portia_lab",
     source = "src/main.rs",
     named_deps = _deps_alternative_valid_agent_suite,
+    features = ["test-support"],
 )
 
 cargo_target(
@@ -201,6 +340,7 @@ cargo_target(
     crate = "portia_lab",
     source = "src/main.rs",
     named_deps = _deps_alternative_valid_agent_suite,
+    features = ["test-support"],
 )
 
 cargo_target(
@@ -211,39 +351,59 @@ cargo_target(
     source = "tests/scenario_bank_identity.rs",
     named_deps = _deps_alternative_valid_agent_suite,
     test_inputs = glob(["tests/scenario_bank_identity/**/*.rs"]),
+    features = ["test-support"],
     companions = {"portia-lab": ":portia-lab-bin_workspace"},
 )
 
-_deps_unit_tests = {
-    "anyhow": "third_party//:anyhow",
-    "clap": "third_party//:clap",
-    "futures": "third_party//:futures",
-    "half": "third_party//:half",
-    "lark_bpe_proptest": "//crates/foundation/lark-bpe-proptest:lark-bpe-proptest_lab_grammar",
-    "portia_arch": "//crates/compiler/portia-arch:portia-arch_workspace",
-    "portia_compiler": "//crates/compiler/portia-compiler:portia-compiler_workspace_lab_grammar",
-    "portia_core": "//crates/foundation/portia-core:portia-core_workspace",
-    "portia_exo": "//crates/cartridges/portia-exo:portia-exo_workspace_lab_grammar",
-    "portia_exo_lab": "//crates/worlds/portia-exo-lab:portia-exo-lab_workspace_lab_grammar",
-    "portia_nursery": "//crates/worlds/portia-nursery:portia-nursery_workspace_lab_grammar",
-    "portia_runtime": "//crates/runtime/portia-runtime:portia-runtime_workspace",
-    "portia_sql": "//crates/cartridges/portia-sql:portia-sql_workspace_lab_grammar",
-    "portia_sql_types": "//crates/foundation/portia-sql-types:portia-sql-types_workspace",
-    "portia_worlds_extra": "//crates/worlds/portia-worlds-extra:portia-worlds-extra_workspace",
-    "portia_wsm": "//crates/worlds/portia-wsm:portia-wsm_workspace_lab_grammar",
-    "proptest": "third_party//:proptest",
-    "reqwest": "third_party//:reqwest",
-    "safetensors": "third_party//:safetensors",
-    "safetensors_surgeon": "//crates/foundation/safetensors-surgeon:safetensors-surgeon",
-    "serde": "third_party//:serde",
-    "serde_json": "third_party//:serde_json",
-    "sha2": "third_party//:sha2",
-    "shlex": "third_party//:shlex",
-    "sqlparser": "third_party//:sqlparser",
-    "tempfile": "third_party//:tempfile",
-    "tokenizers": "third_party//:tokenizers",
-    "tokio": "third_party//:tokio",
-}
+cargo_target(
+    package = _package,
+    name = "sql_portfolio_integration",
+    kind = "test",
+    crate = "sql_portfolio_integration",
+    source = "tests/sql_portfolio_integration.rs",
+    named_deps = _deps_bank_grammar_integration,
+    test_inputs = glob(["tests/sql_portfolio_integration/**/*.rs"]) + [
+        "tests/fixtures/bank_distribution.rs",
+        "tests/sql_portfolio_cases/cli.rs",
+        "tests/sql_portfolio_cases/lineage.rs",
+        "tests/sql_portfolio_cases/postgres.rs",
+        "tests/sql_portfolio_cases/trace.rs",
+    ],
+    features = ["test-support"],
+    labels = ["portia_has_ignored_cases"],
+    opt_level = "2",
+)
+
+cargo_target(
+    package = _package,
+    name = "subagent_luna_portfolio",
+    kind = "test",
+    crate = "subagent_luna_portfolio",
+    source = "tests/subagent_luna_portfolio.rs",
+    named_deps = _deps_bank_grammar_integration,
+    test_inputs = glob(["tests/subagent_luna_portfolio/**/*.rs"]) + [
+        "tests/fixtures/bank_distribution.rs",
+        "tests/fixtures/oracle_capture/mod.rs",
+        "tests/subagent_luna_cases/bank_distribution_tests.rs",
+        "tests/subagent_luna_cases/luna_rewriter_tests.rs",
+        "tests/subagent_luna_cases/subagent_channel_tests.rs",
+    ],
+    features = ["test-support"],
+    labels = ["portia_has_ignored_cases"],
+    opt_level = "2",
+)
+
+cargo_target(
+    package = _package,
+    name = "synth_user_transport",
+    kind = "test",
+    crate = "synth_user_transport",
+    source = "tests/synth_user_transport/main.rs",
+    named_deps = _deps_bank_grammar_integration,
+    test_inputs = glob(["tests/synth_user_transport/**/*.rs"]),
+    features = ["test-support"],
+    opt_level = "2",
+)
 
 cargo_target(
     package = _package,
@@ -251,7 +411,8 @@ cargo_target(
     kind = "unit",
     crate = "portia_lab",
     source = "src/lib.rs",
-    named_deps = _deps_unit_tests,
+    named_deps = _deps_bank_grammar_integration,
+    features = ["test-support"],
     labels = ["portia_has_ignored_cases"],
     opt_level = "2",
 )

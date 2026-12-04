@@ -48,8 +48,8 @@ pub(in crate::nursery_cmd) fn mode_first_tokens(
     Ok(modes)
 }
 
-#[cfg(test)]
-pub(in crate::nursery_cmd) fn synthetic_router_tokenizer(
+#[cfg(any(test, feature = "test-support"))]
+pub fn synthetic_router_tokenizer(
     extra_tokens: &[Vec<u8>],
 ) -> Result<TokenizerHarness> {
     let mut tokens = extra_tokens.to_vec();

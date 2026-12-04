@@ -719,35 +719,6 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
-    #[test]
-    fn postgres_self_check_completes_the_development_controls_and_external_portfolios() -> Result<()> {
-        use crate::{execute_lab_command, LabCli};
-        use clap::Parser;
-        let tmp = tempfile::tempdir()?;
-        let path = tmp.path().join("sweep.json");
-        for (act, worlds) in [("development", 4), ("controls", 5), ("transfer", 12)] {
-            let cli = LabCli::try_parse_from(["portia-lab", "nursery", "--app", "sql", "--dialect", "postgres",
-                "--self-check", "--act", act, "--jobs", "2", "--out-json", path.to_str().unwrap()])?;
-            execute_lab_command(cli.command)?;
-            let report: ProceduralTreeSweepReport = serde_json::from_slice(&std::fs::read(&path)?)?;
-            assert_eq!(report.dialect, NurseryDialect::Postgres);
-            assert_eq!(report.episodes.len(), worlds);
-            let inventory = &report.bank_identity.as_ref().context("missing bank inventory")?.bank_inventory;
-            let expected: usize = inventory.values().map(|tree| tree.nodes.len()).sum();
-            assert!(expected > 0);
-            assert_eq!(report.overall.nodes, expected);
-            assert_eq!(report.overall.passed, expected, "{act}: {:?}", report.retained_failures.first());
-            assert_eq!(report.overall.ungraded, 0);
-            assert!(report.episodes.iter().flat_map(|episode| &episode.nodes).all(|node| node.lineage.unbroken()));
-            if act == "transfer" {
-                assert_eq!(expected, 36);
-                let datasets: BTreeSet<_> = inventory.values().filter_map(|tree| tree.transfer_dataset.as_deref()).collect();
-                assert_eq!(datasets, BTreeSet::from(["chinook", "sakila"]));
-            }
-        }
-        Ok(())
-    }
-
     fn frontier(parents: &[Option<usize>], width: Option<usize>) -> TreeFrontier {
         let mut children = BTreeMap::<_, Vec<_>>::new();
         for (node, parent) in parents.iter().enumerate() {

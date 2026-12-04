@@ -2,11 +2,10 @@
 //! construction (`--act`), and `H = 0` live-SQLite verification (`replay_lineage_on_live_driver` +
 //! `evaluate_node_submission`) for `--save-bank-json` / `--load-bank-json`.
 
-mod grammar;
-pub(super) use grammar::ReferenceSqlGrammar;
+pub(crate) mod grammar;
 mod identity;
 mod register;
-mod surfaces;
+pub(crate) mod surfaces;
 pub(super) use surfaces::author_personas as apply_bank_personas;
 pub(super) use surfaces::public_prefixes;
 pub use surfaces::{LunaSeal, StoredPromptSurface};
@@ -32,18 +31,21 @@ use tokenizers::utils::parallelism::MaybeParallelSlice;
 /// Current published bank format, including the bound partition and coordinate inventory.
 pub const NURSERY_SCENARIO_BANK_SCHEMA_V4: &str = "portia-nursery-bank-v4";
 
-/// Bank-bound consumers replay the stored actor and reference trajectory. An interactive
-/// playtest can derive a new session because it persists the complete tree it will replay.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BankSchemaRequest {
-    Recorded,
-    RequireBlind,
-    DeriveBlindPlaytest,
-}
+pub(crate) use schema_request::BankSchemaRequest;
+pub(crate) mod schema_request {
+    /// Bank-bound consumers replay the stored actor and reference trajectory. An interactive
+    /// playtest can derive a new session because it persists the complete tree it will replay.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum BankSchemaRequest {
+        Recorded,
+        RequireBlind,
+        DeriveBlindPlaytest,
+    }
 
-impl BankSchemaRequest {
-    pub(crate) fn for_bound_tree(blind_schema: bool) -> Self {
-        if blind_schema { Self::RequireBlind } else { Self::Recorded }
+    impl BankSchemaRequest {
+        pub(crate) fn for_bound_tree(blind_schema: bool) -> Self {
+            if blind_schema { Self::RequireBlind } else { Self::Recorded }
+        }
     }
 }
 
@@ -766,3 +768,24 @@ pub fn build_eval_scenario_bank_for_channel(
 }
 
 pub use super::regrade::regrade_report_with_bank;
+
+#[cfg(feature = "test-support")]
+pub(crate) mod test_support {
+    use super::{BankSchemaRequest, NurseryScenarioBankJson, SharedRewriteTransport};
+    use anyhow::Result;
+    use portia_nursery::ScenarioBranchTree;
+    use std::{collections::{BTreeMap, BTreeSet}, path::Path};
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_bank_tree(
+        bank: &NurseryScenarioBankJson,
+        tree: ScenarioBranchTree,
+        selected: Option<&BTreeSet<usize>>,
+        schema: BankSchemaRequest,
+        rewriter: Option<&SharedRewriteTransport>,
+        concurrency: usize,
+        bank_path: Option<&Path>,
+    ) -> Result<(ScenarioBranchTree, BTreeMap<usize, String>)> {
+        bank.prepare_tree(tree, selected, schema, rewriter, concurrency, bank_path)
+    }
+}

@@ -1,12 +1,7 @@
 //! Unit and property tests for `synth_user` (`<= 350` LOC per file, pure `portia-lab` crate graph).
 
 pub(super) use super::*;
-pub(super) use portia_runtime::SessionOutcomeStatus;
-pub(super) use portia_worlds_extra::rust_ast::rust_driver::LiveRustAstDailyDriver;
-pub(super) use portia_worlds_extra::rust_ast::spec::{
-    arb_rust_fixture, render_sealed_witness_and_approved_crate_block, HyloCartridgeLevel,
-    HyloCartridgePhase, RustHyloPipelineStage, RustTodoHoleSpec,
-};
+pub(super) use portia_worlds_extra::rust_ast::spec::arb_rust_fixture;
 pub(super) use std::collections::VecDeque;
 
 #[derive(Debug, Default)]
@@ -44,6 +39,4 @@ impl ChatCompletionTransport for MockRecordingChatTransport {
 }
 
 mod codex_and_luna_tests;
-mod rust_ast_episode_tests;
 mod sql_and_proptest_tests;
-mod transport_and_followup_tests;

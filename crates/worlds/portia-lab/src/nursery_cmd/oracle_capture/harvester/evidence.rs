@@ -20,13 +20,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(in crate::nursery_cmd) enum CaptureEntry {
+pub enum CaptureEntry {
     Cold,
     Warm,
 }
 
 #[derive(Clone)]
-pub(in crate::nursery_cmd) struct CaptureTrajectory {
+pub struct CaptureTrajectory {
     world_id: u32,
     episode_index: usize,
     tree_id: String,
@@ -62,7 +62,7 @@ pub(in crate::nursery_cmd) fn world_fold(tree: &ScenarioBranchTree) -> anyhow::R
 }
 
 impl CaptureTrajectory {
-    pub(in crate::nursery_cmd) fn new(
+    pub fn new(
         tree: &ScenarioBranchTree,
         node: &ScenarioBranchNode,
         variant: CalibrationTrajectoryVariant,
@@ -174,7 +174,7 @@ impl CaptureTrajectory {
 /// The first unmasked ranked BPE, independently of the teacher-forced choice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
-pub(in crate::nursery_cmd) enum ObservedRouterChoice {
+pub enum ObservedRouterChoice {
     Mode(Mode),
     OtherToken(portia_core::TokenId),
     MissingRanking,
@@ -209,7 +209,7 @@ enum DecisionOutlier {
 }
 
 #[derive(Serialize, Deserialize)]
-pub(in crate::nursery_cmd) struct OracleDecision {
+pub struct OracleDecision {
     pub(in crate::nursery_cmd) router_row: usize,
     language: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -349,14 +349,14 @@ impl OracleDecision {
 
 /// An oracle-forced SQL follow-up, including its worker-acknowledged token and mount boundaries.
 #[derive(Clone, Serialize, Deserialize)]
-pub(in crate::nursery_cmd) struct WarrantedSqlPayload {
+pub struct WarrantedSqlPayload {
     pub(in crate::nursery_cmd) sql: String,
     pub(in crate::nursery_cmd) spans: [EpisodeWireSpan; 4],
 }
 
 /// The physical Result-bank activation predicting the first distinguishing selector byte.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(in crate::nursery_cmd) struct ResultSelector {
+pub struct ResultSelector {
     pub(in crate::nursery_cmd) result_payload_row: usize,
     pub(in crate::nursery_cmd) presence: ResultRowPresence,
     pub(in crate::nursery_cmd) return_prefix_token_ids: Vec<u32>,
@@ -365,9 +365,9 @@ pub(in crate::nursery_cmd) struct ResultSelector {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-pub(in crate::nursery_cmd) struct ObservationArm {
+pub struct ObservationArm {
     #[serde(default, skip_serializing_if="Option::is_none")]
-    pub(in crate::nursery_cmd) access: Option<isobar_bridge::SessionAccessArm>,
+    pub access: Option<isobar_bridge::SessionAccessArm>,
     #[serde(flatten)]
     pub(in crate::nursery_cmd) result_selector: Option<ResultSelector>,
     pub(in crate::nursery_cmd) family: ObservationForkFamily,
@@ -375,9 +375,9 @@ pub(in crate::nursery_cmd) struct ObservationArm {
     pub(in crate::nursery_cmd) router_row: usize,
     pub(in crate::nursery_cmd) trajectory_id: String,
     pub(in crate::nursery_cmd) state: CausalWorldState,
-    pub(in crate::nursery_cmd) seed: u64,
-    pub(in crate::nursery_cmd) node_id: usize,
-    pub(in crate::nursery_cmd) entry: CaptureEntry,
+    pub seed: u64,
+    pub node_id: usize,
+    pub entry: CaptureEntry,
     pub(in crate::nursery_cmd) target_sql_step: usize,
     pub(in crate::nursery_cmd) sql: String,
     pub(in crate::nursery_cmd) next_sql_payload: Option<WarrantedSqlPayload>,
@@ -385,9 +385,9 @@ pub(in crate::nursery_cmd) struct ObservationArm {
     pub(in crate::nursery_cmd) model_mode: Option<Mode>,
     pub(in crate::nursery_cmd) observed_choice: ObservedRouterChoice,
     pub(in crate::nursery_cmd) warrant: (Mode, Option<ResultRowPresence>),
-    pub(in crate::nursery_cmd) history_spans: Vec<EpisodeWireSpan>,
-    pub(in crate::nursery_cmd) world_id: u32,
-    pub(in crate::nursery_cmd) episode_index: usize,
+    pub history_spans: Vec<EpisodeWireSpan>,
+    pub world_id: u32,
+    pub episode_index: usize,
 }
 
 /// Teacher decision attached to one reference step of an actual calibration trajectory.
@@ -450,10 +450,10 @@ impl TeacherDecision<'_> {
 }
 
 #[derive(Default, Serialize, Deserialize)]
-pub(in crate::nursery_cmd) struct DecisionEvidence {
-    pub(in crate::nursery_cmd) tape: OperationalTape,
-    pub(in crate::nursery_cmd) decisions: Vec<OracleDecision>,
-    pub(in crate::nursery_cmd) candidates: BTreeMap<String, Vec<ObservationArm>>,
+pub struct DecisionEvidence {
+    pub tape: OperationalTape,
+    pub decisions: Vec<OracleDecision>,
+    pub candidates: BTreeMap<String, Vec<ObservationArm>>,
 }
 
 pub(super) struct CapturedDecisionRows {
@@ -613,12 +613,12 @@ impl DecisionEvidence {
 }
 
 #[derive(Serialize)]
-pub(in crate::nursery_cmd) struct VerifiedPair {
-    family: ObservationForkFamily,
+pub struct VerifiedPair {
+    pub family: ObservationForkFamily,
     pair_id: String,
     pub(in crate::nursery_cmd) family_id: String,
     pub(in crate::nursery_cmd) trajectories: [String; 2],
-    original_arms: [ObservationArm; 2],
+    pub original_arms: [ObservationArm; 2],
     #[serde(skip_serializing_if = "empty_boundaries")]
     pub(in crate::nursery_cmd) boundaries: [Option<isobar_bridge::SqlBoundaryTwin>; 2],
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -639,7 +639,7 @@ fn empty_boundaries(arms: &[Option<isobar_bridge::SqlBoundaryTwin>; 2]) -> bool 
 }
 
 #[derive(Serialize)]
-struct RejectedPair {
+pub struct RejectedPair {
     family: ObservationForkFamily,
     family_id: String,
     trajectory_ids: [String; 2],
@@ -658,15 +658,15 @@ struct ObservationFamilyCoverage {
 }
 
 #[derive(Serialize, Default)]
-pub(in crate::nursery_cmd) struct VerifiedPairs {
+pub struct VerifiedPairs {
     family_coverage: BTreeMap<ObservationForkFamily, ObservationFamilyCoverage>,
-    rejected: Vec<RejectedPair>,
-    pub(in crate::nursery_cmd) records: Vec<VerifiedPair>,
+    pub rejected: Vec<RejectedPair>,
+    pub records: Vec<VerifiedPair>,
     pub(in crate::nursery_cmd) router_rows: Vec<[usize; 2]>,
     pub(in crate::nursery_cmd) result_payload_rows: Vec<Option<[usize; 2]>>,
     pub(in crate::nursery_cmd) world_ids: Vec<u32>,
     pub(in crate::nursery_cmd) attempted_pairs: usize,
-    pub(in crate::nursery_cmd) unmatched_families: usize,
+    pub unmatched_families: usize,
 }
 
 impl VerifiedPairs {
@@ -733,7 +733,7 @@ fn valid_family_warrants(kind: ObservationForkFamily, a: &ObservationArm, b: &Ob
     }
 }
 
-pub(in crate::nursery_cmd) fn verify_pairs(
+pub fn verify_pairs(
     candidates: &BTreeMap<String, Vec<ObservationArm>>,
     tokenizer: &TokenizerHarness,
 ) -> anyhow::Result<VerifiedPairs> {
@@ -820,84 +820,6 @@ pub(in crate::nursery_cmd) fn verify_pairs(
 #[cfg(test)]
 mod router_ranking_tests {
     use super::*;
-
-    #[test]
-    fn generated_calibration_folds_verify_fk_memory_and_cold_session_access() -> anyhow::Result<()> {
-        use crate::nursery_cmd::build_calibration_scenario_bank;
-        use crate::nursery_cmd::oracle_capture::{harvester::OnPolicyOracleHarvester, procedural::harvest_single_procedural_node};
-        use crate::nursery_cmd::tests::write_procedural_oracle_worker_for_rooms;
-        use portia_nursery::procedural_sql::ObservationForkFamily::{RestrictedMutation, SessionAccess};
-        use portia_runtime::StdioQwenWorkerClient;
-
-        for (worlds, seed) in [(4, 17), (6, 0xCA11_B000_2026_1116)] {
-            let bank = build_calibration_scenario_bank(None, worlds, seed, None, 1, false)?;
-            let mut selected = Vec::new();
-            for tree in &bank.trees {
-                // Each receiving seed owns its own foreign-key and permission interventions.
-                // Keep coordinates untouched, including parents preceding the nominated read.
-                if !tree.nodes.iter().any(|node| node.scenario.observation_fork
-                    .is_some_and(|fork| fork.family == RestrictedMutation)) {
-                    continue;
-                }
-                let mut nodes = BTreeSet::new();
-                for node in &tree.nodes {
-                    if node.scenario.observation_fork.is_some_and(|fork|
-                        matches!(fork.family, RestrictedMutation | SessionAccess)) {
-                        nodes.extend(tree.lineage_to(node.node_id())?.into_iter().map(|n| n.node_id()));
-                    }
-                }
-                selected.push((tree, nodes));
-            }
-
-            let scratch = tempfile::tempdir()?;
-            let rooms = selected.iter().flat_map(|(tree, ids)|
-                ids.iter().map(move |id| (*tree, &tree.nodes[*id])));
-            let cmd = write_procedural_oracle_worker_for_rooms(scratch.path(), scratch.path(), rooms);
-            let tokenizer = TokenizerHarness::from_hf_tokenizer_json(&scratch.path().join("tokenizer.json"))?;
-            let mut worker = StdioQwenWorkerClient::spawn_shell(&cmd)?;
-            worker.handshake_runtime_metadata("Qwen/Qwen3.5-0.8B-Base")?;
-            let mut sink = OnPolicyOracleHarvester::new_with_aux_layer(&tokenizer, &mut worker, None, 22, 80, 16)?;
-            for (tree, ids) in selected {
-                sink.reset_world_prefix_cache()?;
-                for id in ids {
-                    harvest_single_procedural_node(&mut sink, tree, id)?;
-                }
-            }
-            let pairs = verify_pairs(&sink.evidence.candidates, &tokenizer)?;
-            assert_eq!(pairs.unmatched_families, 0, "{worlds}-world bank");
-            assert!(pairs.rejected.is_empty(), "{worlds}-world bank: {}", serde_json::to_string(&pairs.rejected)?);
-            let mut fk = BTreeMap::new();
-            let mut access = BTreeSet::new();
-            for pair in &pairs.records {
-                let [left, right] = &pair.original_arms;
-                assert_eq!((left.seed, left.world_id), (right.seed, right.world_id));
-                let world = (left.world_id % 2, left.seed);
-                match pair.family {
-                    RestrictedMutation => {
-                        assert_eq!(left.node_id, right.node_id);
-                        assert_ne!(left.episode_index, right.episode_index);
-                        fk.entry(world).or_insert_with(BTreeSet::new).insert(left.entry == CaptureEntry::Warm);
-                    }
-                    SessionAccess => {
-                        assert_eq!(left.episode_index, right.episode_index);
-                        assert_ne!(left.node_id, right.node_id);
-                        assert_eq!((left.entry, right.entry), (CaptureEntry::Cold, CaptureEntry::Cold));
-                        let [a, b] = [left, right].map(|arm| arm.access.as_ref().unwrap().current);
-                        assert_ne!(a, b);
-                        access.insert(world);
-                    }
-                    _ => panic!("unexpected calibration pair"),
-                }
-            }
-            for fold in 0..2 {
-                let both = BTreeSet::from([false, true]);
-                assert!(fk.iter().any(|(world, entries)|
-                    world.0 == fold && *entries == both && access.contains(world)),
-                    "{worlds}-world bank lacks cold/warm FK evidence or both immutable permissions on fold {fold}");
-            }
-        }
-        Ok(())
-    }
 
     fn supervised_decision(rule: EpistemicRuleTag, seed: u64) -> OracleDecision {
         OracleDecision {

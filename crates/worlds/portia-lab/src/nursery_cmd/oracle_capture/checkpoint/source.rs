@@ -18,8 +18,8 @@ pub(super) fn digest(value: &impl Serialize) -> Result<String> {
     Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(value)?)))
 }
 
-#[cfg(test)]
-pub(in crate::nursery_cmd::oracle_capture) fn checkpoint_files(path: &Path) -> Result<BTreeMap<String, String>> {
+#[cfg(any(test, feature = "test-support"))]
+pub fn checkpoint_files(path: &Path) -> Result<BTreeMap<String, String>> {
     Ok(InstalledSubstrate::read(path)?.files)
 }
 

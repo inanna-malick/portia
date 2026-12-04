@@ -55,7 +55,7 @@ class PackageBoundaryTests(unittest.TestCase):
     def test_tensor_vm_and_qwen_package_layout(self):
         for package in ('qwen_worker/engine', 'qwen_worker/siblings/deflated'):
             self.assertTrue((SCRIPTS / package / '__init__.py').is_file(), package)
-        for package, count in [('qwen_worker/siblings', 5), ('worker_common/tensor_vm', 7), ('tests/tensor_vm', 5)]:
+        for package, count in [('qwen_worker/siblings', 5), ('worker_common/tensor_vm', 7), ('tests/tensor_vm', 8)]:
             self.assertEqual(len(list((SCRIPTS / package).glob('*.py'))), count, package)
 
     def test_sub1k_source_budgets(self):

@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license-file.workspace = true
 
+[features]
+test-support = []
+
 [dependencies]
 portia-sql-types.workspace = true
 anyhow.workspace = true
@@ -35,4 +38,29 @@ tokenizers.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+portia-lab = { path = ".", features = ["test-support"] }
 shlex.workspace = true
+
+[[test]]
+name = "oracle_capture_integration"
+path = "tests/oracle_capture_integration.rs"
+
+[[test]]
+name = "oracle_capture_frontier"
+path = "tests/oracle_capture_frontier.rs"
+
+[[test]]
+name = "subagent_luna_portfolio"
+path = "tests/subagent_luna_portfolio.rs"
+
+[[test]]
+name = "sql_portfolio_integration"
+path = "tests/sql_portfolio_integration.rs"
+
+[[test]]
+name = "bank_grammar_integration"
+path = "tests/bank_grammar_integration.rs"
+
+[[test]]
+name = "synth_user_transport"
+path = "tests/synth_user_transport/main.rs"

@@ -36,7 +36,7 @@ from qwen_worker.siblings import (  # noqa: E402
     _prepare_tensor_vm_for_decode,
     _step_tensor_vm_token,
 )
-from tests.tensor_vm.test_tensor_vm_parity import _qwen_1digit_vocab_pieces  # noqa: E402
+from tests.tensor_vm.qwen_vocabulary import _qwen_1digit_vocab_pieces  # noqa: E402
 from worker_common.tensor_vm import (  # noqa: E402
     TorchTensorVm,
     _borrow1000,

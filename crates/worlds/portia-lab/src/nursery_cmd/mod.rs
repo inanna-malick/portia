@@ -2,7 +2,7 @@
 //! Evaluator, Counterfactual Calibration Harvester, & `RustAstHylo` Coordinate Harness.
 
 pub use crate::synth_user::DEFAULT_CODEX_LUNA_MODEL;
-use anyhow::{bail, ensure, Result};
+use anyhow::{bail, Result};
 use portia_core::domain::BiasedScaleBand;
 
 use portia_nursery::procedural_sql::{parse_scale_band_flexible, NurseryAct, XHardFlavor};
@@ -241,7 +241,14 @@ pub fn build_rust_sweep_fixtures(partition: WorldPartition, episodes: usize) -> 
         })
         .collect()
 }
-pub use self::oracle_capture::*;
+pub(crate) use self::oracle_capture::activation_sidecar_name;
+pub use self::oracle_capture::{
+    is_compiled_structural_payload_boundary, open_capture_tokenizer, run_oracle_capture_harvest,
+    run_oracle_capture_harvest_configured, run_oracle_capture_harvest_with_factory,
+    validate_calibration_payload, CalibrationTrajectoryVariant, OracleCaptureHarvestConfig,
+    OracleCaptureHarvestReceipt, OracleCaptureHarvestStatus, RuleSupport, ValidatedCalibrationPayload,
+    DEFAULT_ORACLE_CAPTURE_SEED, MAX_ORACLE_TRAIN_EPISODES,
+};
 pub use self::scenario_tree::*;
 use portia_nursery::WorldPartition;
 use portia_worlds_extra::rust_ast::spec::{RustDomain, RustFixture, ScenarioLanguage};
@@ -282,68 +289,10 @@ impl From<&portia_runtime::FrontierStdioWorker> for FrontierBatchReceipt {
     }
 }
 
-type QwenSlots = Vec<(usize, portia_runtime::SharedStdioWorkerHandle)>;
+pub(crate) mod worker_slots;
+pub(crate) use worker_slots::prewarm_qwen_slots;
 
-/// Share a capable worker; workers without isolated slots use independent processes.
-async fn prewarm_qwen_slots<F>(
-    jobs: usize,
-    sharing: WorkerSharing,
-    max_batch_size: Option<usize>,
-    trace: Option<std::path::PathBuf>,
-    spawn: F,
-) -> Result<(QwenSlots, Option<portia_runtime::FrontierStdioWorker>)>
-where
-    F: Fn(usize, usize) -> Result<portia_runtime::StdioQwenWorkerClient> + Send + Sync + 'static,
-{
-    use crate::worker_pool::{prewarm_workers, worker_slot_trace_jsonl};
-    use portia_runtime::{FrontierStdioWorker, SharedStdioWorkerHandle};
-    use std::sync::{Arc, Mutex};
-
-    ensure!(max_batch_size != Some(0), "frontier batch size must be positive");
-    if jobs == 0 {
-        return Ok((Vec::new(), None));
-    }
-    let spawn = Arc::new(spawn);
-    let mut slots = Vec::with_capacity(jobs);
-    let mut frontier = None;
-    if sharing != WorkerSharing::ProcessPerJob {
-        let first_spawn = Arc::clone(&spawn);
-        let first = tokio::task::spawn_blocking(move || first_spawn(0, jobs)).await??;
-        let shared = first.measured_hello().is_some_and(|hello|
-            hello.capabilities.contains("isolated_kv_slots"));
-        let first = Arc::new(Mutex::new(first));
-        if shared && (sharing == WorkerSharing::FrontierBatch || (sharing == WorkerSharing::Auto && jobs >= 2)) {
-            frontier = FrontierStdioWorker::new(Arc::clone(&first), jobs, max_batch_size)?;
-        }
-        ensure!(sharing != WorkerSharing::FrontierBatch || frontier.is_some(),
-            "--worker-sharing frontier-batch requires a worker advertising frontier_slot_batch and isolated_kv_slots");
-        if let Some(batch) = &frontier {
-            slots.extend((0..jobs).map(|job| (job, batch.qwen_job(job))));
-        } else if shared {
-            slots.extend((0..jobs).map(|job| (job, SharedStdioWorkerHandle::qwen_job(Arc::clone(&first), job))));
-        } else {
-            slots.push((0, SharedStdioWorkerHandle::new(first, "default")));
-        }
-    }
-    let allocated = slots.len();
-    for (offset, worker) in prewarm_workers(jobs - allocated, move |offset, _| spawn(allocated + offset, jobs)).await? {
-        slots.push((allocated + offset, SharedStdioWorkerHandle::new(Arc::new(Mutex::new(worker)), "default")));
-    }
-    for (job, slot) in &slots {
-        if let Some(path) = worker_slot_trace_jsonl(trace.as_deref(), *job, jobs) {
-            slot.set_trace_jsonl(&path)?;
-            slot.trace_record(serde_json::json!({
-                "event": "worker_slot_ready", "kv_slot": slot.kv_slot(),
-                "worker_pid": slot.with_physical(|worker| worker.worker_pid()),
-            }))?;
-        }
-    }
-    Ok((slots, frontier))
-}
-
-mod oracle_capture;
+pub(crate) mod oracle_capture;
 pub mod scenario_tree;
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-pub(crate) use tests::bank_distribution::assert_bank_distribution;

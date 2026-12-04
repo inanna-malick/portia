@@ -4,7 +4,7 @@
 mod outlier;
 pub(super) mod operands;
 pub(super) mod rails;
-pub(super) mod rollout;
+pub(crate) mod rollout;
 mod semantic;
 pub(super) mod stance;
 
@@ -29,15 +29,15 @@ use std::sync::Arc;
 /// Immutable calibration checkpoint unit. Its rooms and activation rows retain the
 /// original tree order, regardless of how the scheduler assigns root lineages to lanes.
 #[derive(Clone)]
-pub(in crate::nursery_cmd) struct ProceduralHarvestWorkUnit {
-    pub(in crate::nursery_cmd) tree: Arc<ScenarioBranchTree>,
-    pub(in crate::nursery_cmd) node_ids: Vec<usize>,
-    pub(super) fold: CalibrationWorldFingerprint,
+pub struct ProceduralHarvestWorkUnit {
+    pub tree: Arc<ScenarioBranchTree>,
+    pub node_ids: Vec<usize>,
+    pub fold: CalibrationWorldFingerprint,
 }
 
 #[derive(Clone, serde::Serialize)]
-pub(super) struct CalibrationWorldFingerprint {
-    pub(super) world_id: u32,
+pub struct CalibrationWorldFingerprint {
+    pub world_id: u32,
     pack: portia_nursery::procedural_sql::PhysicalLexiconPack,
     seed: u64,
     episode_index: usize,
@@ -50,7 +50,7 @@ pub(super) struct CalibrationWorldFingerprint {
 }
 
 /// Freeze the same native room identity across all its OODA turns and paired branches.
-pub(super) fn fit_evidence(units: &[ProceduralHarvestWorkUnit], harvester: &super::OnPolicyOracleHarvester<'_>,
+pub fn fit_evidence(units: &[ProceduralHarvestWorkUnit], harvester: &super::OnPolicyOracleHarvester<'_>,
     obligations: &[portia_compiler::cartridge_compile::PipeSlotObligationSpec],
     plan: &portia_sql::recipes::LoweredSqlCircuitPlan,
     pairs: &super::evidence::VerifiedPairs,
@@ -183,7 +183,7 @@ pub(in crate::nursery_cmd) fn calibration_world_count(trees: &[ScenarioBranchTre
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(in crate::nursery_cmd) fn build_procedural_work_units(
+pub fn build_procedural_work_units(
     channel: InteractionChannel,
     scale_band: Option<BiasedScaleBand>,
     episodes: usize,
@@ -351,7 +351,7 @@ pub enum CalibrationTrajectoryVariant {
     CanonicalPrimary,
 }
 
-pub(super) fn harvest_single_procedural_node(
+pub fn harvest_single_procedural_node(
     harvester: &mut OnPolicyOracleHarvester<'_>,
     tree: &ScenarioBranchTree,
     node_id: usize,

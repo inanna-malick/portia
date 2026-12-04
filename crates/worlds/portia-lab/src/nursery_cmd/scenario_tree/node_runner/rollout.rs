@@ -267,5 +267,63 @@ impl RecordedSqlRoom {
     }
 }
 
+#[cfg(feature = "test-support")]
+pub(crate) mod test_support {
+    use super::{RecordedSqlRoom, RecordedSqlSource};
+    use crate::nursery_cmd::scenario_tree::{BucketStats, ScenarioNodeReceipt, StratifiedBucketAccumulator};
+    use anyhow::{Context, Result};
+    use portia_arch::{model_identity::RuntimeProvenance, wire::deployment::InstalledSubstrate};
+    use portia_core::{relay::BankResolutionPolicy, QwenTurnWireStyle};
+    use portia_runtime::{EpisodeWireSpan, StdioQwenWorkerClient};
+    use std::{borrow::Cow, collections::BTreeMap, path::PathBuf};
+
+    pub fn acquire_rollout_source(
+        worker: &mut StdioQwenWorkerClient,
+        local: &mut BTreeMap<PathBuf, InstalledSubstrate>,
+    ) -> Result<(RecordedSqlSource, InstalledSubstrate)> {
+        RecordedSqlSource::acquire(worker, local)
+    }
+
+    pub fn verify_rollout_source(
+        source: &RecordedSqlSource, worker: &RuntimeProvenance, installed: &InstalledSubstrate,
+    ) -> Result<()> {
+        source.verify_current_worker(worker, installed)
+    }
+
+    pub fn rollout_source_identity(source: &RecordedSqlSource) -> (&str, QwenTurnWireStyle, u32) {
+        (&source.sha256, source.wire_style, source.think_close)
+    }
+
+    pub fn post_think_rollout_source(source: &RecordedSqlSource) -> RecordedSqlSource {
+        RecordedSqlSource { wire_style: QwenTurnWireStyle::PostThinkDirect, ..source.clone() }
+    }
+
+    pub fn legacy_rollout_room(receipt: &ScenarioNodeReceipt, source: &RecordedSqlSource,
+        sealed: &RecordedSqlRoom, bank: &str,
+    ) -> Result<RecordedSqlRoom> {
+        let mut legacy = sealed.clone();
+        legacy.provenance_sha256 = source.legacy_local_sha256.clone().context("expected local rollout")?;
+        legacy.transcript_sha256 = RecordedSqlRoom::transcript(
+            receipt, source, &legacy.provenance_sha256, &legacy.spans, bank,
+        )?;
+        Ok(legacy)
+    }
+
+    pub fn replay_spans<'a>(seal: &'a RecordedSqlRoom, receipt: &ScenarioNodeReceipt,
+        source: &RecordedSqlSource, bank: &str, policy: &BankResolutionPolicy,
+    ) -> Result<Cow<'a, [EpisodeWireSpan]>> {
+        seal.verified_replay_spans(receipt, source, bank, policy)
+    }
+
+    pub fn thinking_budget_counts<'a>(receipts: impl IntoIterator<Item = &'a ScenarioNodeReceipt>)
+        -> (BucketStats, BTreeMap<usize, BucketStats>) {
+        let mut counts = StratifiedBucketAccumulator::default();
+        for receipt in receipts {
+            counts.record(receipt);
+        }
+        (counts.overall, counts.by_depth)
+    }
+}
+
 #[cfg(test)]
 mod tests;

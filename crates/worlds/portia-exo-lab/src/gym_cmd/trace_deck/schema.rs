@@ -55,22 +55,25 @@ pub(super) async fn migrate_turns(pool: &SqlitePool) -> Result<(), GymError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sqlx::{Connection, SqliteConnection};
 
     #[tokio::test]
     async fn migrate_old_deck_and_record_native_abort_without_opcode() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("trace.sqlite");
         let stream = dir.path().join("turns.jsonl");
-        let deck = GymTraceDeck::open(None, Some(&db)).await.unwrap();
-        let pool = deck.sqlite_pool().unwrap();
+        let mut conn = SqliteConnection::connect_with(
+            &SqliteConnectOptions::new().filename(&db).create_if_missing(true),
+        ).await.unwrap();
+        sqlx::query("CREATE TABLE exo_episodes (episode_id TEXT PRIMARY KEY NOT NULL, task_id TEXT NOT NULL, model TEXT NOT NULL, suite TEXT NOT NULL, base_git_rev TEXT NOT NULL, base_seed INTEGER NOT NULL, started_unix_ms INTEGER NOT NULL, turns_executed INTEGER NOT NULL DEFAULT 0, final_posture TEXT, reward REAL, verdict TEXT)")
+            .execute(&mut conn).await.unwrap();
         sqlx::query("INSERT INTO exo_episodes(episode_id, task_id, model, suite, base_git_rev, base_seed, started_unix_ms) VALUES ('ep', 'task', 'model', 'suite', 'rev', 1, 0)")
-            .execute(pool).await.unwrap();
-        sqlx::query("DROP TABLE exo_turns").execute(pool).await.unwrap();
+            .execute(&mut conn).await.unwrap();
         sqlx::query("CREATE TABLE exo_turns (episode_id TEXT, global_step INTEGER, actor_id TEXT NOT NULL, turn_id INTEGER, role_stance TEXT, channel TEXT NOT NULL, rng_seed TEXT, PRIMARY KEY (episode_id,global_step))")
-            .execute(pool).await.unwrap();
+            .execute(&mut conn).await.unwrap();
         sqlx::query("INSERT INTO exo_turns VALUES ('ep',1,'root',0,'coordinator','rg','1')")
-            .execute(pool).await.unwrap();
-        pool.close().await;
+            .execute(&mut conn).await.unwrap();
+        conn.close().await.unwrap();
 
         let deck = GymTraceDeck::open(Some(&stream), Some(&db)).await.unwrap();
         let attempt = portia_exo::scheduler::AbortedActorTurn {

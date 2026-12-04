@@ -1,6 +1,16 @@
 //! Certify the observation that first separates two recorded calibration histories.
 mod access;
 pub(in crate::nursery_cmd) use access::{SessionAccessArm, verify_session_access};
+#[cfg(feature = "test-support")]
+pub fn check_session_access(
+    tokenizer: &lark_bpe_proptest::TokenizerHarness,
+    left: &super::harvester::evidence::ObservationArm,
+    right: &super::harvester::evidence::ObservationArm,
+) -> anyhow::Result<()> {
+    verify_session_access(tokenizer, left, right)
+        .map(drop)
+        .map_err(|rejection| anyhow::anyhow!("{rejection:?}"))
+}
 mod physical_size;
 mod shrink_replay;
 pub(in crate::nursery_cmd) use shrink_replay::{shrink_captured_pairs, take_boundary_matrices, ShrunkPairWitness, SqlBoundaryTwin};

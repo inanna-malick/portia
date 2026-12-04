@@ -13,25 +13,37 @@ export_file(name = "deepswe_split", src = "scripts/inkling_lab/assets/deepswe_11
 export_file(name = "standard_nursery_bank", src = "artifacts/nursery_bank/eval_standard_216n.json", mode = "reference", visibility = ["PUBLIC"])
 export_file(name = "portable_packager", src = "scripts/package_portable_linux_bins.sh", mode = "reference", visibility = ["PUBLIC"])
 
-_LAB_SCHEMA_TEMPLATES = [
+_CAPTURE_SCHEMAS = [
     "scripts/portia_schemas/_json.py",
     "scripts/portia_schemas/capture_and_plan.py",
 ]
-source_refs(name = "capture_schemas", srcs = _LAB_SCHEMA_TEMPLATES, visibility = ["PUBLIC"])
-filegroup(
-    name = "lab_schema_templates",
-    srcs = _LAB_SCHEMA_TEMPLATES,
-    copy = True,
+source_refs(name = "capture_schemas", srcs = _CAPTURE_SCHEMAS, visibility = ["PUBLIC"])
+source_refs(
+    name = "worker_fingerprint_fixture",
+    srcs = _CAPTURE_SCHEMAS + [
+        "scripts/portia_qwen_stdio_worker.py",
+        "scripts/qwen_worker/__init__.py",
+        "scripts/worker_common/banks.py",
+        "scripts/worker_common/tensor_vm/__init__.py",
+    ],
     visibility = ["PUBLIC"],
 )
 
 source_refs(name = "python_project", srcs = ["pyproject.toml", "uv.lock"], visibility = ["PUBLIC"])
 source_refs(name = "qwen_stdio", srcs = ["scripts/portia_qwen_stdio_worker.py"], visibility = ["PUBLIC"])
 source_refs(name = "inkling_stdio", srcs = ["scripts/portia_inkling_stdio_worker.py"], visibility = ["PUBLIC"])
-source_refs(name = "worker_common", srcs = glob(["scripts/worker_common/**/*.py", "scripts/portia_schemas/*.py"], exclude = _LAB_SCHEMA_TEMPLATES), visibility = ["PUBLIC"])
+source_refs(name = "worker_common", srcs = glob(["scripts/worker_common/**/*.py", "scripts/portia_schemas/*.py"], exclude = _CAPTURE_SCHEMAS), visibility = ["PUBLIC"])
 source_refs(name = "qwen_worker", srcs = glob(["scripts/qwen_worker/**/*.py"]), visibility = ["PUBLIC"])
 source_refs(name = "inkling_worker", srcs = glob(["scripts/inkling_worker/**/*.py", "scripts/inkling_worker/**/*.lark"]), visibility = ["PUBLIC"])
 source_refs(name = "inkling_lab", srcs = glob(["scripts/inkling_lab/**/*.py", "scripts/inkling_lab/assets/*.json"]), visibility = ["PUBLIC"])
+source_refs(
+    name = "inkling_trace_queries",
+    srcs = ["scripts/inkling_lab/trace_queries.py"] + glob([
+        "scripts/inkling_lab/trace_queries/*.py",
+        "scripts/inkling_lab/bundle_io/*.py",
+    ]),
+    visibility = ["PUBLIC"],
+)
 source_refs(name = "circuit_gpu_fitter", srcs = glob(["scripts/mech_interp/circuit_gpu_fitter/**/*.py"]), visibility = ["PUBLIC"])
 
 # Importing stage_forward loads model hooks, operational tape readers and the
@@ -68,7 +80,17 @@ source_refs(
     srcs = ["scripts/tests/hf_release/sql_tokenizer.py", "scripts/tests/hf_release/placement_lexicon.py"],
     visibility = ["PUBLIC"],
 )
-export_file(name = "frontier_sql_fixture", src = "scripts/tests/hf_release/frontier_sql.py", mode = "reference", visibility = ["PUBLIC"])
+source_refs(
+    name = "frontier_sql_fixture",
+    srcs = [
+        "scripts/tests/__init__.py",
+        "scripts/tests/hf_release/__init__.py",
+        "scripts/tests/hf_release/frontier_sql.py",
+        "scripts/tests/hf_release/payload_read.py",
+        "scripts/tests/hf_release/sql_tokenizer.py",
+    ],
+    visibility = ["PUBLIC"],
+)
 source_refs(name = "inkling_checkpoint_fixture", srcs = ["scripts/tests/inkling/wave1/checkpoint.py"], visibility = ["PUBLIC"])
 source_refs(name = "compiled_writer_fixture", srcs = ["scripts/tests/mech_interp/test_compiled_writer_workbench.py"], visibility = ["PUBLIC"])
 _CIRCUIT_TEST_PACKAGE = ["scripts/tests/__init__.py", "scripts/tests/circuit_gpu_fitter/__init__.py"]
@@ -103,6 +125,22 @@ source_refs(name = "shipped_cartridges", srcs = glob(["artifacts/portia_v3_unifi
 source_refs(name = "shipped_08b_base_cartridge", srcs = ["artifacts/portia_v3_unified_cartridge_08b_base.json"], visibility = ["PUBLIC"])
 source_refs(name = "garak_cartridge", srcs = ["artifacts/garak_08b_static_cartridge.json"], visibility = ["PUBLIC"])
 source_refs(name = "nursery_banks", srcs = glob(["artifacts/nursery_bank/*.json"]), visibility = ["PUBLIC"])
+source_refs(
+    name = "transfer_colleague_bank",
+    srcs = ["artifacts/nursery_bank/eval_transfer_colleague_36n.json"],
+    visibility = ["PUBLIC"],
+)
+source_refs(
+    name = "subagent_luna_banks",
+    srcs = [
+        "artifacts/nursery_bank/calibration_operational_24w_colleague.json",
+        "artifacts/nursery_bank/calibration_operational_24w_subagent.json",
+        "artifacts/nursery_bank/eval_multilingual_colleague_216n.json",
+        "artifacts/nursery_bank/eval_standard_216n.json",
+        "artifacts/nursery_bank/eval_standard_subagent_216n.json",
+    ],
+    visibility = ["PUBLIC"],
+)
 source_refs(name = "three_act_archive", srcs = glob(["docs/eval_data/three_act_220n/**"]), visibility = ["PUBLIC"])
 
 # The hygiene suite walks the real upstream workspace and resolves documentation

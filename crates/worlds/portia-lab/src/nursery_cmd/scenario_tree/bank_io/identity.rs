@@ -457,8 +457,6 @@ impl ScenarioBankIdentity {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{execute_lab_command, LabCli};
-    use clap::Parser;
 
     #[test]
     fn bank_and_clustered_report_preserve_active_disturbances() {
@@ -545,48 +543,5 @@ mod tests {
             captured_sites: Default::default(),
         });
         identity.verify_report(&report, &bank)
-    }
-
-    #[test]
-    #[ignore = "operator conformance across every published SQL bank"]
-    fn published_banks_decode_with_their_authored_causal_turns() -> Result<()> {
-        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../artifacts/nursery_bank");
-        let mut count = 0;
-        for entry in std::fs::read_dir(directory)? {
-            let path = entry?.path();
-            if path.extension().is_none_or(|extension| extension != "json") { continue; }
-            // The loader authenticates the original serialized material and its typed round trip.
-            let bank = super::super::load_scenario_bank_json(&path)?;
-            for tree in &bank.trees {
-                for node in &tree.nodes {
-                    assert_eq!(node.scenario.arc, tree.world.operational().story_arc());
-                    count += 1;
-                }
-            }
-        }
-        ensure!(count > 0, "published SQL bank inventory has no nodes");
-        Ok(())
-    }
-
-    #[test]
-    fn published_transfer_banks_bind_the_complete_pinned_corpus_and_both_independent_datasets() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("transfer.json");
-        let cli = LabCli::try_parse_from(["portia-lab", "nursery", "--act", "transfer", "--seed", "3",
-            "--bank-only", "--save-bank-json", path.to_str().unwrap()]).unwrap();
-        execute_lab_command(cli.command).unwrap();
-        let bank = super::super::load_scenario_bank_json(&path).unwrap();
-        let id = bank.content_identity().unwrap();
-        assert_eq!(bank.seed, 0);
-        assert_eq!(id.bank_inventory.len(), 12);
-        assert_eq!(id.bank_inventory.values().map(|t| t.nodes.len()).sum::<usize>(), 36);
-        let sources = id.bank_inventory.values().map(|t| (t.world_seed.unwrap(), t.transfer_dataset.as_deref().unwrap())).collect::<BTreeSet<_>>();
-        assert_eq!(sources.len(), 2);
-        let mut incomplete = bank.clone();
-        incomplete.trees.pop();
-        assert!(incomplete.content_identity().is_err());
-        let mut altered = bank;
-        altered.trees[0].nodes[0].user_prompt.push_str(" Changed commissioning request.");
-        assert!(altered.content_identity().is_err());
     }
 }

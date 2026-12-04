@@ -12,7 +12,7 @@ use portia_sql_types::{SessionAccessMode, SqlSessionSocket};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
-pub(in crate::nursery_cmd) struct SessionAccessArm {
+pub struct SessionAccessArm {
     pub parent: usize,
     pub current: SessionAccessMode,
     pub prompt: String,

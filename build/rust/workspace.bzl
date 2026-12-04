@@ -7,24 +7,31 @@ load(":doctest.bzl", "cpu_rust_doctest")
 load(":fixtures.bzl", "compile_inputs", "crate_fixture_exports", "runtime_inputs")
 load(":sql_build.bzl", "sql_build_script")
 
-def cargo_package(name, directory, version, sources, example_sources):
+_IN_CRATE_TEST_PATTERNS = ["src/**/tests.rs", "src/**/tests/**/*.rs"]
+
+def cargo_package(name, directory, version, sources, example_sources, production_test_files = []):
     cargo_manifest()
     crate_fixture_exports(name)
     env = cargo_env(name, version)
+    # first-party checks the pinned non-test cfgs for any Rust files under
+    # test-shaped paths that a production target actually needs.
+    test_only = set(glob(_IN_CRATE_TEST_PATTERNS, exclude = production_test_files))
+    production_sources = [path for path in sources if path not in test_only]
     if name == "portia-sql":
-        sql_build_script()
+        sql_build_script(production_sources)
         env["OUT_DIR"] = "$(location :sql_out_dir)"
     return struct(
         name = name,
         directory = directory,
         env = env,
         sources = sources,
+        production_sources = production_sources,
         example_sources = example_sources,
     )
 
 def cargo_target(package, name, kind, crate, source, named_deps, features = [], companions = {}, runtime_deps = [], labels = [], opt_level = "0", edition = "2021", binary_name = None, test_inputs = []):
     env = dict(package.env)
-    sources = package.sources
+    sources = package.sources if kind in ["unit", "bin_unit", "doctest"] else package.production_sources
     if kind == "example":
         sources = sources + package.example_sources
     elif kind == "unit" and package.name == "portia-sql":

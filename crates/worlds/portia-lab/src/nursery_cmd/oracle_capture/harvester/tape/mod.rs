@@ -114,7 +114,7 @@ struct Prefix {
 }
 
 #[derive(Serialize, Deserialize)]
-pub(in crate::nursery_cmd) struct OperationalTape {
+pub struct OperationalTape {
     schema_version: u8,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     requires_environment_socket: bool,
@@ -413,7 +413,7 @@ impl OperationalTape {
 
     /// Verify every span against the mounted checkpoint vocabulary and project byte evidence onto
     /// its actual BPE partition. Canonical retokenization would lose alternative valid partitions.
-    pub(in crate::nursery_cmd) fn verify(
+    pub fn verify(
         &mut self,
         decisions: &mut [super::evidence::OracleDecision],
         tokenizer: &TokenizerHarness,

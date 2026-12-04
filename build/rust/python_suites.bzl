@@ -9,6 +9,9 @@ _SQL_TOKENIZER = "//crates/cartridges/portia-sql:sql_recipe_tokenizer"
 _PLAN = ["scripts/tests/mech_interp/fixtures/plan.py"]
 _RUST_PLAN = _PLAN + ["scripts/tests/lab_bridge/test_rust_circuit_plan_seam.py"]
 _CLI = ["PORTIA_CLI_BIN"]
+_TENSOR_VM = ["PORTIA_TENSOR_VM_TEST_BIN"]
+_TENSOR_VM_VOCAB = ["scripts/tests/tensor_vm/qwen_vocabulary.py"]
+_TENSOR_VM_QWEN_FIXTURES = _TENSOR_VM_VOCAB + ["scripts/tests/tensor_vm/qwen_fixtures.py"]
 
 PYTHON_SUITES = {
     "archive": dict(modules = ["test_three_act_220n_archive.py"], deps = [":three_act_archive", ":shipped_cartridges"]),
@@ -78,7 +81,33 @@ PYTHON_SUITES = {
         modules = ["reproduction/test_*.py"], deps = [":hf_release_modules"], files = ["notebooks/reproduce_evals.ipynb"],
     ),
     "stage_sparse": dict(modules = ["circuit_gpu_fitter/stage_sparse/test_*.py"], deps = _FIT),
-    "tensor_vm": dict(modules = ["tensor_vm/test_*.py"], deps = _QWEN, bins = ["PORTIA_TENSOR_VM_TEST_BIN", "PORTIA_WSM_BIN"]),
+    "tensor_vm": dict(
+        modules = ["tensor_vm/test_*.py"],
+        exclude = [
+            "tensor_vm/test_batched_raw_tokens.py",
+            "tensor_vm/test_tensor_vm_fastpath.py",
+            "tensor_vm/test_tensor_vm_parity.py",
+            "tensor_vm/test_tensor_vm_wsm_seam.py",
+        ],
+        deps = _QWEN,
+        bins = _TENSOR_VM,
+    ),
+    "tensor_vm_batched_raw": dict(
+        modules = ["tensor_vm/test_batched_raw_tokens.py"], deps = _QWEN,
+        files = _TENSOR_VM_QWEN_FIXTURES, bins = _TENSOR_VM,
+    ),
+    "tensor_vm_fastpath": dict(
+        modules = ["tensor_vm/test_tensor_vm_fastpath.py"], deps = _QWEN,
+        files = _TENSOR_VM_VOCAB, bins = _TENSOR_VM,
+    ),
+    "tensor_vm_parity": dict(
+        modules = ["tensor_vm/test_tensor_vm_parity.py"], deps = _QWEN,
+        files = _TENSOR_VM_QWEN_FIXTURES, bins = _TENSOR_VM,
+    ),
+    "tensor_vm_wsm": dict(
+        modules = ["tensor_vm/test_tensor_vm_wsm_seam.py"],
+        files = _TENSOR_VM_VOCAB, bins = _TENSOR_VM + ["PORTIA_WSM_BIN"],
+    ),
     "wsm_deflation": dict(
         modules = ["wsm_deflation/test_*.py"], deps = _FIT + [
             ":qwen_stdio", ":inkling_worker", ":stage_forward_fixture", ":sql_tokenizer_fixture", _SQL_TOKENIZER,

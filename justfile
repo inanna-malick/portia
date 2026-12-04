@@ -59,6 +59,11 @@ canary5 *ARGS:
 buck-test *args='//...':
     swarm-build --disk-growth-gib "${GROWTH_GIB:-32}" -- scripts/buck2/worker -- scripts/buck2/run test "$@"
 
+# Run a filtered Rust or Python suite on the worker without downloading its test binary
+[positional-arguments]
+buck-case target filter *args:
+    just buck-test --print-passing-details "$1" -- --test-arg "${@:2}"
+
 # Run every Python unittest suite on the project worker
 buck-python:
     just buck-test //:python

@@ -497,13 +497,15 @@ fn lab_executable(repo: &Path, cli: &Path) -> Result<PathBuf> {
 }
 
 fn write_calibration_roots(repo: &Path, bank_writer: &str, bank: &Path, lexicon: Option<&Path>) -> Result<()> {
-    // A prebuilt lab libtest runs the same bank writer without taking Cargo's
-    // build lock inside the timed operator proof.
+    // Run the bank writer without taking Cargo's build lock inside the timed proof
+    // when Buck has already built the lab integration harness.
     let mut generate = match std::env::var_os("PORTIA_LAB_TEST_BIN") {
         Some(path) => Command::new(path),
         None => {
             let mut cargo = Command::new("cargo");
-            cargo.args(["test", "-p", "portia-lab", "--jobs", "2", "--lib", "--"]);
+            cargo.args([
+                "test", "-p", "portia-lab", "--jobs", "2", "--test", "oracle_capture_integration", "--",
+            ]);
             cargo
         }
     };
@@ -513,7 +515,7 @@ fn write_calibration_roots(repo: &Path, bank_writer: &str, bank: &Path, lexicon:
         .args([
             "--ignored",
             "--exact",
-            &format!("nursery_cmd::tests::oracle_capture_tests::{bank_writer}"),
+            &format!("bank_writers::{bank_writer}"),
         ]);
     if let Some(path) = lexicon {
         generate.env("PORTIA_POSTTHINK_TABLE_LEXICON", path);

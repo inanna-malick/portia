@@ -19,6 +19,10 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 TRIPLE = "x86_64-unknown-linux-gnu"
 SQL_TIMING_TEST = "proptest_lark_binder_sqlite_seam"
+LAB_INTEGRATION_SUITES = {
+    "bank_grammar_integration", "oracle_capture_frontier", "oracle_capture_integration",
+    "sql_portfolio_integration", "subagent_luna_portfolio", "synth_user_transport",
+}
 
 # Walk the compiler's token trees, including the arguments of unavailable
 # external macros such as proptest!. option_env! records evaluated path
@@ -40,18 +44,23 @@ macro_rules! visit {
 """
 
 
-def integration_inputs(unit, package, tools):
+def source_inputs(unit, package, tools):
     directory = Path(package["manifest_path"]).parent
     root = directory / unit.source
-    if not re.search(r"\b(?:mod|include(?:_str|_bytes)?)\b", root.read_text()):
+    integration = unit.kind == "test"
+    if integration and not re.search(r"\b(?:mod|include(?:_str|_bytes)?)\b", root.read_text()):
         return ()
 
     # Ask the pinned parser for Cargo's active module and include paths. This
     # emits only Make dependencies to stdout. The extern crates have not been
     # built during regeneration, so their names and macros cannot resolve.
-    command = [tools["rustc"], "--edition", unit.edition, "--test",
+    command = [tools["rustc"], "--edition", unit.edition, "--target", TRIPLE,
                "--crate-name", unit.cargo_name.replace("-", "_"), "-Zno-analysis",
                "--emit=dep-info=-", "--error-format=json"]
+    if integration:
+        command.append("--test")
+    else:
+        command.extend(["--crate-type", "lib" if unit.kind == "lib" else "bin"])
     for feature in unit.features:
         command.extend(["--cfg", "feature=" + json.dumps(feature)])
     env = dict(os.environ, RUSTC_BOOTSTRAP="1", CARGO_MANIFEST_DIR=str(directory),
@@ -61,16 +70,24 @@ def integration_inputs(unit, package, tools):
         env["CARGO_PKG_VERSION_" + part] = value
     for binary, _ in unit.companions:
         env["CARGO_BIN_EXE_" + binary] = binary
+    if unit.kind in {"bin", "example"}:
+        env["CARGO_BIN_NAME"] = unit.cargo_name
+    if unit.package == "portia-sql":
+        # The native build rule, not this parser probe, populates OUT_DIR.
+        env.pop("OUT_DIR", None)
+
     def module_files(source):
         scan = subprocess.run([*command, source.name], cwd=source.parent, env=env, capture_output=True, text=True)
         # A missing source, malformed module or failed include must still fail
         # regeneration. Only name resolution depends on the omitted externs.
-        unresolved = {"E0405", "E0408", "E0422", "E0425", "E0432", "E0433"}
+        unresolved = {"E0405", "E0408", "E0422", "E0425", "E0432", "E0433", "E0531"}
         for line in scan.stderr.splitlines() if scan.returncode else ():
             diagnostic = json.loads(line)
             if diagnostic.get("level") != "error":
                 continue
             code = (diagnostic.get("code") or {}).get("code")
+            if unit.package == "portia-sql" and diagnostic["message"] == "environment variable `OUT_DIR` not defined at compile time":
+                continue
             if code in unresolved or diagnostic["message"].startswith((
                 "cannot find macro ", "cannot find attribute ", "cannot find derive macro ",
                 "aborting due to ",
@@ -85,6 +102,10 @@ def integration_inputs(unit, package, tools):
         return files
 
     files = module_files(root)
+    if not integration:
+        # rustc already excluded inactive cfg branches. The token probe below
+        # is only for the integration harnesses' includes inside proptest!.
+        return tuple(sorted(str(p.relative_to(ROOT)) for p in files - {root}))
     pending = [p for p in files if p.suffix == ".rs"]
     seen = set()
     while pending:
@@ -170,6 +191,7 @@ class Workspace:
         self.contexts = defaultdict(set)
         self.production_roots = set()
         self.test_inputs = {}
+        self.production_test_files = defaultdict(set)
         self.direct_versions = defaultdict(set)
         nodes = {n["id"]: n for n in metadata["resolve"]["nodes"]}
         for index in self.members:
@@ -197,7 +219,7 @@ class Workspace:
             raw_kind = target["kind"][0]
             kind = {("lib", "test"): "unit", ("lib", "doctest"): "doctest",
                     ("bin", "test"): "bin_unit"}.get((raw_kind, unit["mode"]), raw_kind)
-            deps = []
+            deps = {}
             companions = []
             for edge in unit["dependencies"]:
                 child = units[edge["index"]]
@@ -214,13 +236,17 @@ class Workspace:
                 if child_kind == "bin":
                     companions.append((child["target"]["name"], reference))
                 else:
-                    deps.append((edge["extern_crate_name"], reference))
+                    alias = edge["extern_crate_name"]
+                    # A library and the same dev self-dependency can both
+                    # contribute an identical extern edge to a test root.
+                    if deps.setdefault(alias, reference) != reference:
+                        raise ValueError(f"{package['name']} {target['name']}: conflicting dependency units for {alias}")
             root = Path(package["manifest_path"]).parent
             compiled = Target(
                 package["name"], kind, target["name"],
                 Path(target["src_path"]).relative_to(root).as_posix(), target["edition"],
                 tuple(sorted(unit["features"])), unit["profile"]["opt_level"],
-                tuple(sorted(deps)), tuple(sorted(companions)),
+                tuple(sorted(deps.items())), tuple(sorted(companions)),
             )
             key = compiled.key()
             self.targets[key] = compiled
@@ -263,6 +289,19 @@ class Workspace:
 
     def apply_test_profiles(self):
         roots = {(unit.package, self.names[key]): key for key, unit in self.targets.items()}
+        # The Exo unit harness does not exercise the lab CLI. Keep the dev edge
+        # on the integration harnesses, and preserve it here if a unit adds a use.
+        exo = roots["portia-exo-lab", "unit_tests"]
+        exo_unit = self.targets[exo]
+        metadata_deps = self.by_name[exo_unit.package]["dependencies"]
+        lab_deps = [dep for dep in metadata_deps if (dep["rename"] or dep["name"]) == "portia-lab"]
+        if lab_deps and all(dep["kind"] == "dev" for dep in lab_deps):
+            sources = (ROOT / self.directory(exo_unit.package) / "src").rglob("*.rs")
+            if not any(re.search(r"\bportia_lab\b", file.read_text()) for file in sources):
+                self.targets[exo] = replace(exo_unit, dependencies=tuple(
+                    (alias, dep) for alias, dep in exo_unit.dependencies if alias != "portia_lab"
+                ))
+
         # The SQL timing and lab harnesses exercise the same specialization.
         timing = self.targets[roots["portia-sql", SQL_TIMING_TEST]]
         sql = dict(timing.dependencies)["portia_sql"]
@@ -288,10 +327,11 @@ class Workspace:
         companions["portia-exo-guest"] = guest_timing_variant(guest_key, dependencies=tuple(deps.items()))
         self.targets[timing_key] = replace(harness, companions=tuple(companions.items()))
 
-        # llguidance has an unmangled C ABI. Keep one crate identity throughout
-        # this test executable, including its paths through the compiler and Exo.
-        # Only libraries between that dependency and the lab unit need variants.
-        lab = roots["portia-lab", "unit_tests"]
+        # llguidance has an unmangled C ABI. Give the lab's harnesses one shared
+        # optimized grammar closure, including paths through the compiler and Exo.
+        # Keep the Cargo profiles on the production paths.
+        lab_tests = {key for (package, name), key in roots.items()
+                     if package == "portia-lab" and name in LAB_INTEGRATION_SUITES | {"unit_tests"}}
 
         @cache
         def specialize(key):
@@ -301,17 +341,19 @@ class Workspace:
             deps = tuple((alias, specialize(dep)) for alias, dep in unit.dependencies)
             if deps == unit.dependencies:
                 return key
-            profile = "2" if key == lab or unit.package == "lark-bpe-proptest" else unit.opt_level
+            optimized_library = unit.kind == "lib" and unit.package in {"lark-bpe-proptest", "portia-lab"}
+            profile = "2" if key in lab_tests or optimized_library else unit.opt_level
             variant = replace(unit, dependencies=deps, opt_level=profile)
-            if key == lab:
-                self.targets[lab] = variant
-                return lab
+            if key in lab_tests:
+                self.targets[key] = variant
+                return key
             variant_key = variant.key()
             self.targets[variant_key] = variant
             self.names[variant_key] = self.names[key] + "_lab_grammar"
             return variant_key
 
-        specialize(lab)
+        for key in sorted(lab_tests):
+            specialize(key)
 
     def label(self, reference, owner):
         if reference.startswith("third_party//:"):
@@ -347,6 +389,8 @@ class Workspace:
             return []
         directory = ROOT / self.directory(unit.package)
         sources = (directory / "src").rglob("*.rs") if unit.kind == "unit" else [directory / unit.source]
+        if unit.package == "portia-lab" and unit.cargo_name in LAB_INTEGRATION_SUITES:
+            sources += [ROOT / path for path in self.test_inputs[unit] if Path(path).suffix == ".rs"]
         labels = set()
         for path in sources:
             source = path.read_text()
@@ -369,8 +413,10 @@ class Workspace:
             f'    version = {json.dumps(info["version"])},',
             '    sources = glob(["src/**/*.rs"]) + glob(["src/**/*.json", "src/**/*.py", "src/**/*.txt"]),',
             '    example_sources = glob(["examples/**/*.rs"]),',
-            ")",
         ]
+        if self.production_test_files[package]:
+            lines.append("    production_test_files = " + json.dumps(sorted(self.production_test_files[package])) + ",")
+        lines.append(")")
         pkg_targets = {self.names[k]: u for k, u in self.targets.items() if u.package == package}
         if package == "portia-tui":
             opt_levels = {u.opt_level for u in pkg_targets.values() if u.kind == "lib"}
@@ -423,8 +469,15 @@ class Workspace:
                 lines.append("    opt_level = _library_opt_level,")
             elif unit.opt_level != "0":
                 lines.append(f"    opt_level = {json.dumps(unit.opt_level)},")
-            if unit.companions:
-                pairs = {binary: self.label(k, package) for binary, k in unit.companions}
+            pairs = {binary: self.label(k, package) for binary, k in unit.companions}
+            if package == "portia-lab" and name in LAB_INTEGRATION_SUITES and "portia-lab" in pairs:
+                # Cargo makes its binary available to every integration harness.
+                # Only stage it when that harness actually asks for the executable.
+                source_paths = [Path(directory) / unit.source, *map(Path, self.test_inputs[unit])]
+                if not any("CARGO_BIN_EXE_portia-lab" in (ROOT / path).read_text()
+                           for path in source_paths if path.suffix == ".rs"):
+                    del pairs["portia-lab"]
+            if pairs:
                 lines.append(f"    companions = {json.dumps(pairs)},")
             if name == "workspace_tier_dag_and_hygiene_suite":
                 lines.append("    runtime_deps = [")
@@ -438,6 +491,11 @@ class Workspace:
 def has_doctest(path):
     text = path.read_text()
     return any(line.lstrip().startswith(("/// ```", "//! ```")) for line in text.splitlines())
+
+
+def test_path(path):
+    return (path.suffix == ".rs" and path.parts[0] == "src"
+            and (path.name == "tests.rs" or "tests" in path.parts[1:-1]))
 
 
 def main():
@@ -458,11 +516,27 @@ def main():
     workspace.collect(run_cargo(tools, "test", "--workspace", unit_graph=True, offline=args.offline), "workspace")
     workspace.finalize_names()
     workspace.apply_test_profiles()
-    suites = [u for u in workspace.targets.values() if u.kind == "test"]
+    units = [u for u in workspace.targets.values() if u.kind == "test"]
+    # Profiles and dependency variants can share one source/cfg discovery.
+    production = {(u.package, u.kind, u.cargo_name, u.source, u.edition, u.features): u
+                  for u in workspace.targets.values() if u.kind in {"lib", "bin", "example"}}
+    packages_with_test_paths = set()
+    for package in {u.package for u in production.values()}:
+        directory = ROOT / workspace.directory(package)
+        if any(test_path(path.relative_to(directory)) for path in (directory / "src").rglob("*.rs")):
+            packages_with_test_paths.add(package)
+    units.extend(u for u in production.values() if u.package in packages_with_test_paths)
     with ThreadPoolExecutor(max_workers=4) as pool:
         def discover(unit):
-            return unit, integration_inputs(unit, workspace.by_name[unit.package], tools)
-        workspace.test_inputs = dict(pool.map(discover, suites))
+            return unit, source_inputs(unit, workspace.by_name[unit.package], tools)
+        for unit, inputs in pool.map(discover, units):
+            if unit.kind == "test":
+                workspace.test_inputs[unit] = inputs
+                continue
+            directory = Path(workspace.directory(unit.package))
+            files = [Path(unit.source), *(Path(path).relative_to(directory) for path in inputs
+                                          if Path(path).is_relative_to(directory))]
+            workspace.production_test_files[unit.package].update(path.as_posix() for path in files if test_path(path))
     generated = {
         ROOT / workspace.directory(name) / "BUCK": workspace.render(name)
         for name in sorted(workspace.by_name)
