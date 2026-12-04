@@ -75,11 +75,10 @@ def _sample_with_generator(
         if tid < 0:
             raise RuntimeError("no finite legal Qwen token")
         return tid
-    vec = logits_1d.detach().to(device="cpu", dtype=torch.float32)
-    scaled = vec / temp
+    scaled = logits_1d.detach().to(dtype=torch.float32) / temp
     if min_p is not None and float(min_p) > 0.0:
         mp = float(min_p)
-        thresh = float(scaled.max().item()) + math.log(mp)
+        thresh = scaled.max(dim=-1, keepdim=True).values + math.log(mp)
         scaled = torch.where(scaled < thresh, torch.full_like(scaled, float("-inf")), scaled)
     if top_p is not None and 0.0 < float(top_p) < 1.0:
         sorted_logits, sorted_indices = torch.sort(scaled, descending=True)
@@ -88,13 +87,15 @@ def _sample_with_generator(
         cutoff = cumprobs > float(top_p)
         cutoff[..., 1:] = cutoff[..., :-1].clone()
         cutoff[..., 0] = False
-        sorted_logits = torch.where(cutoff, torch.full_like(sorted_logits, float("-inf")), sorted_logits)
-        probs_final = torch.softmax(sorted_logits, dim=-1)
+        k_keep = max(1, int((~cutoff).sum().item()))
+        probs_final = torch.softmax(sorted_logits[:k_keep], dim=-1).to(device="cpu")
+        if not torch.isfinite(probs_final).all() or float(probs_final.sum().item()) <= 0.0:
+            return sample_next_token(logits_1d.detach().to(device="cpu", dtype=torch.float32), temperature=0.0, empty_error="no finite legal Qwen token")
         pick = int(torch.multinomial(probs_final, num_samples=1, generator=generator).item())
         return int(sorted_indices[pick].item())
-    probs = torch.softmax(scaled, dim=-1)
+    probs = torch.softmax(scaled, dim=-1).to(device="cpu")
     if not torch.isfinite(probs).all() or float(probs.sum().item()) <= 0.0:
-        return sample_next_token(vec, temperature=0.0, empty_error="no finite legal Qwen token")
+        return sample_next_token(logits_1d.detach().to(device="cpu", dtype=torch.float32), temperature=0.0, empty_error="no finite legal Qwen token")
     return int(torch.multinomial(probs, num_samples=1, generator=generator).item())
 
 

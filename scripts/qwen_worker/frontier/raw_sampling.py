@@ -42,9 +42,9 @@ def draw_raw_tokens(engine, draws):
             for i, token_id in zip(indexes, tids, strict=True):
                 results[i] = token_id if token_id >= 0 else RuntimeError("no finite legal Qwen token")
             continue
-        # The scalar raw protocol draws from CPU generators. Transfer all rows
-        # together, preserving that RNG and its existing filtering and ties.
-        for i, logits_row, row in zip(indexes, logits.cpu(), rows, strict=True):
+        # Keep full-vocab top-p sort/softmax on device and transfer only the
+        # surviving nucleus slice inside _sample_with_generator for CPU RNG parity.
+        for i, logits_row, row in zip(indexes, logits, rows, strict=True):
             try:
                 results[i] = _sample_with_generator(
                     logits_row, vocabulary=vocabulary, phase=row.phase, temperature=row.temperature, top_p=row.top_p,
