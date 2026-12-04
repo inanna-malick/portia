@@ -3,6 +3,7 @@
 use super::super::super::scoped_rules::inherit_parameter;
 use super::super::{
     analytical::joins::{Chain, Prefix, RequiredAlias, ScopedDeclarations, Sources},
+    analytical::MAX_JOIN_HOPS,
     mealy_heads::emit_subquery_heads,
     CompiledReadRelationSpec, SubqueryBudget,
 };
@@ -78,6 +79,7 @@ pub(in super::super) fn emit(
             let source = format!("{name}source_{kind}");
             let first = Sources {
                 bare: true,
+                aliased: false,
                 other: None,
             };
             Chain {
@@ -86,7 +88,7 @@ pub(in super::super) fn emit(
                 alias: RequiredAlias::None,
                 constraint: &constraint,
                 cross: false,
-                max: 3,
+                max: MAX_JOIN_HOPS,
             }
             .emit_scoped(
                 out,
@@ -115,10 +117,10 @@ pub(in super::super) fn emit(
                 next = options;
             }
             // The first local table can always be redeclared. Only the
-            // three subsequent joins may need to reclaim an enclosing name.
+            // subsequent joins may need to reclaim an enclosing name.
             // Avoid exploring the power set of a deeply nested outer frame.
             let next =
-                outer_shadow_entries(out, &format!("{name}{kind}"), &next, relations.len(), 3);
+                outer_shadow_entries(out, &format!("{name}{kind}"), &next, relations.len(), MAX_JOIN_HOPS);
             let _ = writeln!(
                 out,
                 "{name}subq_from_{kind}::_: K_FROM {next}::_ %if le(_, 0xffffffffffffffff)"

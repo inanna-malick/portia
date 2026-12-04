@@ -100,13 +100,14 @@ pub(super) fn inherit_parameter(
     // Native Lark rejects a parameter on schema-independent leaves. Propagate
     // it from guarded columns and nested-query terminals to their callers.
     let mut inputs = BTreeMap::<&str, Vec<&str>>::new();
+    let mut budget_rules = BTreeSet::new();
     let mut rule = "";
     for line in template.lines() {
-        let body = if let Some((name, rhs)) = line
-            .split_once(':')
-            .filter(|(name, _)| name.starts_with(prefix))
-        {
-            rule = name.trim_end();
+        let body = if let Some((name, parameter, rhs)) = header(line).filter(|(name, _, _)| name.starts_with(prefix)) {
+            rule = name;
+            if !parameter.is_empty() {
+                budget_rules.insert(name);
+            }
             rhs
         } else {
             line
@@ -122,6 +123,7 @@ pub(super) fn inherit_parameter(
         .flatten()
         .copied()
         .filter(|name| leaf(name))
+        .chain(budget_rules.iter().copied())
         .collect();
     loop {
         let previous = inherited.len();
@@ -134,19 +136,34 @@ pub(super) fn inherit_parameter(
             break;
         }
     }
+    let mut frame_entries = BTreeSet::new();
     for line in template.lines() {
-        let (name, body) = line.split_once(':').unwrap_or(("", line));
-        let name = name.trim_end();
-        // llguidance's native one-use shortcut cannot inline a production
-        // called with a constant parameter. Keep its actual frame entry points.
+        let (name, parameter, body) = header(line).unwrap_or(("", "", line));
         let entry = entry(name);
-        if entry {
-            let _ = write!(out, "{name}::_: ( ");
-        }
-        atoms(if entry { body } else { line }, |word, is_atom| {
-            out.push_str(word);
-            if is_atom && inherited.contains(word) {
+        if !name.is_empty() {
+            out.push_str(name);
+            if entry || !parameter.is_empty() || inherited.contains(name) {
                 out.push_str("::_");
+            }
+            out.push(':');
+        }
+        if entry {
+            out.push_str(" ( ");
+        }
+        let mut offset = 0;
+        atoms(body, |word, is_atom| {
+            offset += word.len();
+            out.push_str(word);
+            if is_atom && inherited.contains(word) && !body[offset..].starts_with("::") {
+                if parameter.is_empty() {
+                    out.push_str("::_");
+                } else {
+                    // The atom gets the original physical frame; a nested SQL
+                    // expression inside the atom starts its own operator budget.
+                    out.push_str(prefix);
+                    out.push_str("_budget_frame::bit_and(0xfc0fffffffffffff)");
+                    frame_entries.insert(word);
+                }
             }
         });
         if entry {
@@ -154,10 +171,15 @@ pub(super) fn inherit_parameter(
         }
         out.push('\n');
     }
+    for target in frame_entries {
+        // Keep the changed argument off the recursive placeholder in llguidance.
+        out.push_str(&format!("{target}{prefix}_budget_frame::_: {target}::_ %if le(_, 0xffffffffffffffff)\n"));
+    }
+
 }
 
-/// The wide Read entry mounts one root. Avoid interning and shipping copied
-/// expression families which that particular schema and root never call.
+/// A mounted Read selects one root. Only intern the expression families
+/// reachable from that root for the disclosed schema.
 pub(super) fn reachable_rules(grammar: &str) -> String {
     use std::collections::{HashMap, HashSet};
     let mut definitions = HashMap::<&str, Vec<&str>>::new();

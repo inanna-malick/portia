@@ -179,3 +179,141 @@ fn postgres_report_regrades_on_its_original_realization() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn postgres_multi_table_grammars_fit_worker_symbol_and_byte_budgets() -> Result<()> {
+    use anyhow::bail;
+    use lark_bpe_proptest::{worker_parser_limits, GrammarUnderTest, GrammarVerifier, TokenizerHarness};
+    use portia_core::{GrammarCartridgeSpec, Mode, SessionWritePolicy};
+    use portia_nursery::{
+        procedural_sql::{
+            CausalWorldState, DbProjectionOp, ExternalTransferCase, ExternalTransferFixture,
+            OperationalWorldPurpose, ProceduralSqlWorld,
+        },
+        WorldPartition,
+    };
+    use portia_sql::{
+        grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier},
+        session::LiveSqlSessionDriver,
+        SqlDialectKind,
+    };
+    use std::num::NonZeroU16;
+
+    const MAX_GRAMMAR_SOURCE_BYTES: usize = 3_000_000;
+
+    let mut billing_state = CausalWorldState {
+        disturbances: Default::default(),
+        projection: DbProjectionOp::Billing { retained_history: true },
+        operational_rows: NonZeroU16::new(160).unwrap(),
+    };
+    billing_state.disturbances.join_fanout = true;
+    let billing = ProceduralSqlWorld::try_from_causal(WorldPartition::HeldOutEval, 77, billing_state)?;
+    let transfer_world = |fixture: ExternalTransferFixture| -> Result<ProceduralSqlWorld> {
+        ProceduralSqlWorld::for_purpose(
+            OperationalWorldPurpose::Transfer,
+            fixture.seed(),
+            CausalWorldState {
+                disturbances: Default::default(),
+                projection: DbProjectionOp::Transfer {
+                    fixture,
+                    case: ExternalTransferCase::TimingA,
+                },
+                operational_rows: NonZeroU16::new(fixture.rows()).context("nonempty transfer rows")?,
+            },
+        )
+    };
+    let chinook = transfer_world(ExternalTransferFixture::Chinook)?;
+    let sakila = transfer_world(ExternalTransferFixture::Sakila)?;
+
+    let tokenizer = TokenizerHarness::synthetic_byte_bpe(
+        &[b"SELECT ".to_vec(), b" FROM ".to_vec(), b" JOIN ".to_vec(), b" ON ".to_vec(), b" WHERE ".to_vec()],
+        b"<eos>",
+    )?;
+    let (_, read_close) = portia_core::relay::format_assistant_turn_payload_framing("", Mode::Read, "", "");
+    let (_, write_close) = portia_core::relay::format_assistant_turn_payload_framing("", Mode::Write, "", "");
+    let sweep = NurseryDatabaseSweep::start(NurseryDialect::Postgres)?;
+
+    for (label, expected_tables, world, sample_read, sample_write) in [
+        (
+            "billing",
+            6usize,
+            &billing,
+            None,
+            None,
+        ),
+        (
+            "chinook",
+            9usize,
+            &chinook,
+            Some(r#"SELECT "Invoice"."InvoiceId" FROM "Invoice" JOIN "InvoiceLine" ON "Invoice"."InvoiceId" = "InvoiceLine"."InvoiceId";"#),
+            Some(r#"UPDATE "Album" SET "Title" = 'Audioslave' WHERE "AlbumId" = 1;"#),
+        ),
+        (
+            "sakila",
+            15usize,
+            &sakila,
+            Some("SELECT film.film_id FROM film JOIN film_actor ON film.film_id = film_actor.film_id WHERE film_actor.actor_id = 1;"),
+            Some("UPDATE actor SET first_name = 'SUE' WHERE actor_id = 1;"),
+        ),
+    ] {
+        let seed = sweep.world(world)?;
+        let room = seed.fork()?;
+        let mut driver = LiveSqlSessionDriver::open(room.target(), SessionWritePolicy::ConfirmWrites)?;
+        driver.mark_all_tables_probed()?;
+        let (_, schemas) = driver.inspect_epistemic_schema_state()?;
+        ensure!(
+            schemas.len() == expected_tables,
+            "{label} expected {expected_tables} disclosed Postgres tables, got {}",
+            schemas.len()
+        );
+        let strict_read = specialize_portable_lark_for_schemas_with_tier(
+            &schemas,
+            &format!("start: select_stmt {:?}", format!(";{read_close}")),
+            Mode::Read,
+            SqlDialectKind::Postgres,
+            &[],
+            None,
+            ReadGrammarTier::StrictContextFree,
+        );
+        for (tier, spec, sample, close) in [
+            ("mounted_read", driver.payload_grammar_spec(Mode::Read)?, sample_read, read_close.as_str()),
+            ("strict_read", strict_read, sample_read, read_close.as_str()),
+            ("mounted_write", driver.payload_grammar_spec(Mode::Write)?, sample_write, write_close.as_str()),
+        ] {
+            let GrammarCartridgeSpec::LarkGrammar(source) = spec else {
+                bail!("{label} {tier} did not produce a Lark grammar");
+            };
+            ensure!(
+                source.len() < MAX_GRAMMAR_SOURCE_BYTES,
+                "{label} {tier} grammar exceeded budget: {} >= {MAX_GRAMMAR_SOURCE_BYTES} B",
+                source.len()
+            );
+            eprintln!("postgres_grammar_budget label={label} tables={} tier={tier} source_bytes={}", schemas.len(), source.len());
+            let verifier = GrammarVerifier::with_limits(
+                tokenizer.clone(),
+                GrammarUnderTest::Lark(source.as_ref().clone()),
+                worker_parser_limits(),
+            )
+            .with_context(|| format!("{label} {tier} failed llguidance construction"))?;
+            let probe_sql = match sample {
+                Some(sql) => sql.to_owned(),
+                None if tier == "mounted_write" => {
+                    let table = &schemas[0].table_name;
+                    let col = &schemas[0].columns[0].name;
+                    format!("DELETE FROM {table} WHERE {col} IS NULL;")
+                }
+                None => {
+                    let table = &schemas[0].table_name;
+                    let col = &schemas[0].columns[0].name;
+                    format!("SELECT {table}.{col} FROM {table};")
+                }
+            };
+            let framed = format!("{probe_sql}{close}");
+            let verdict = verifier
+                .verify_str_with_item_ceiling(&framed, worker_parser_limits().step_max_items)
+                .with_context(|| format!("{label} {tier} verify {probe_sql}"))?;
+            ensure!(verdict.is_accepted(), "{label} {tier} rejected {probe_sql}: {verdict:?}");
+        }
+    }
+    Ok(())
+}

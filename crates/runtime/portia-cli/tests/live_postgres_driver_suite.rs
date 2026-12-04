@@ -210,15 +210,22 @@ fn live_postgres_17_driver_cascade_mixed_case_identifiers_and_cte_shadow() {
         |_| unreachable!(),
     );
     assert!(write_lower.ok, "{:?}", write_lower.error);
-    let verify_cte_shadow = direct_pg.execute_turn(
+    let shadow = direct_pg.execute_turn(
         portia_core::Mode::Read,
         "WITH items AS (SELECT id, lower_label FROM items) SELECT lower_label FROM items WHERE id = 1;",
         |_| unreachable!(),
     );
-    assert!(verify_cte_shadow.ok, "{:?}", verify_cte_shadow.error);
-    assert_eq!(verify_cte_shadow.rows, vec![vec![json!("lower-b")]]);
+    assert!(!shadow.ok);
+    assert!(shadow.error.as_deref().is_some_and(|error| error.contains("shadows physical table")), "{shadow:?}");
+    let verify_cte = direct_pg.execute_turn(
+        portia_core::Mode::Read,
+        "WITH selected_items AS (SELECT id, lower_label FROM items) SELECT lower_label FROM selected_items WHERE id = 1;",
+        |_| unreachable!(),
+    );
+    assert!(verify_cte.ok, "{:?}", verify_cte.error);
+    assert_eq!(verify_cte.rows, vec![vec![json!("lower-b")]]);
     assert_eq!(
-        verify_cte_shadow.operation,
+        verify_cte.operation,
         Some(portia_cli::driver::ObservationOperation::SqlRead(
             portia_cli::driver::ReadPurpose::Verification,
         ))

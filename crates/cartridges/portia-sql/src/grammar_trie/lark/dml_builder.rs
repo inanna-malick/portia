@@ -19,7 +19,8 @@ use super::numeric_exprs::{
     is_postgres_strict_boolean, partition_columns_by_homonym,
 };
 use super::select_scoping::{
-    emit_expr_family, emit_select_scoping_rules, EpochReadScope, ScopedColumnTyping,
+    emit_bounded_predicate, emit_expr_family, emit_select_scoping_rules, EpochReadScope,
+    ScopedColumnTyping,
 };
 use crate::backend::SqlDialectKind;
 use crate::grammar_trie::sealed_mode_empty_payload_spec;
@@ -540,7 +541,9 @@ fn emit_per_table_write_dml_rules(
 ) {
     let default = if dialect == SqlDialectKind::Sqlite { "" } else { " | K_DEFAULT" };
     let numeric = if dialect == SqlDialectKind::Postgres {
-        out.push_str(r#"insert_pg_num_atom: NUMERIC_LITERAL | K_NULL | insert_func_call | "(" insert_pg_num_val ")" | CAST_OPEN insert_arg1 K_AS PG_INSERT_NUM_CAST ")"
+        out.push_str(r#"insert_pg_num_leaf: NUMERIC_LITERAL | K_NULL | insert_func_call | CAST_OPEN insert_arg1 K_AS PG_INSERT_NUM_CAST ")"
+insert_pg_num_inside: insert_pg_num_leaf | "(" ADD_OP? insert_pg_num_leaf ( ARITH_OP insert_pg_num_leaf )* ")"
+insert_pg_num_atom: insert_pg_num_leaf | "(" ADD_OP? insert_pg_num_inside ( ARITH_OP insert_pg_num_inside )* ")"
 insert_pg_num_val: ADD_OP? insert_pg_num_atom ( ARITH_OP insert_pg_num_atom )*
 "#);
         "insert_pg_num_val"
@@ -612,7 +615,12 @@ insert_pg_num_val: ADD_OP? insert_pg_num_atom ( ARITH_OP insert_pg_num_atom )*
         ""
     };
     if analytical {
-        out.push_str("insert_select::_: select_single_ordered | analytical_select | anal_body_stmt %if bit_set(0)\n");
+        // An INSERT source can declare its own CTE only when the write has no leading WITH.
+        out.push_str(concat!(
+            "insert_select::_: select_single_ordered | analytical_without_with",
+            " | anal_with_query %if bit_set(0)",
+            " | WITH_HEAD anal_first_cte anal_with_query %if bit_clear(0)\n",
+        ));
         let mut cte_targets: Vec<_> = updatable_indices
             .iter()
             .map(|i| format!("cte_update_t{i}"))
@@ -625,7 +633,7 @@ insert_pg_num_val: ADD_OP? insert_pg_num_atom ( ARITH_OP insert_pg_num_atom )*
         cte_targets.extend((0..dml_specs.len()).map(|i| format!("cte_delete_t{i}")));
         let _ = writeln!(
             out,
-            "cte_write_stmt: WITH_HEAD anal_first_cte ( \",\" anal_cte ){{0,2}} ( {} )",
+            "cte_write_stmt: WITH_HEAD anal_first_cte ( {} )",
             cte_targets.join(" | ")
         );
     }
@@ -698,7 +706,15 @@ insert_pg_num_val: ADD_OP? insert_pg_num_atom ( ARITH_OP insert_pg_num_atom )*
 
         if analytical {
             // A CTE reference may supply derived names only inside its enclosing WITH.
-            let _ = writeln!(out, "{wp}cte_pred: {wp}cte_term ( BOOL_LOGIC_OP {wp}cte_term )*\n{wp}cte_term: {wp}expr | K_NOT? EXISTS_OPEN anal_body_stmt \")\" | {wp}expr IN_OP anal_body_stmt \")\" | {wp}expr cmp_op \"(\" anal_body_stmt \")\" | \"(\" {wp}cte_pred \")\"");
+            let bool_column = if dml_typing.bool_col_ref_rhs.is_some() {
+                format!(" | {wp}bool_col_ref")
+            } else {
+                String::new()
+            };
+            let _ = writeln!(out, r#"{wp}cte_atom: {wp}cmp_expr | {wp}cte_test
+{wp}cte_operand: {wp}add_expr{bool_column}
+{wp}cte_test: EXISTS_OPEN anal_body_stmt ")" | {wp}cte_operand IN_OP anal_body_stmt ")" | {wp}cte_operand cmp_op "(" anal_body_stmt ")""#);
+            emit_bounded_predicate(out, &format!("{wp}cte_pred"), &format!("{wp}cte_atom"), &format!("{wp}cmp_test | {wp}cte_test"));
             let _ = writeln!(
                 out,
                 "cte_delete_t{i}: K_DELETE K_FROM {tbl}{target_alias} K_WHERE {wp}cte_pred"
@@ -751,7 +767,7 @@ insert_pg_num_val: ADD_OP? insert_pg_num_atom ( ARITH_OP insert_pg_num_atom )*
                 if let Some((ref bool_term_name, ref bool_term_def)) = part.bool_term {
                     let _ = writeln!(
                         out,
-                        "{wp}bool_assign_expr\t: K_NOT? ( K_TRUE | K_FALSE | K_NULL | {wp}bool_cmp_expr | \"(\" {wp}bool_assign_expr \")\" | CAST_OPEN {wp}arg1_value K_AS \"BOOLEAN\"i \")\" | coalesce_open {wp}arg1_bool ( \",\" {wp}arg1_bool )+ \")\" )"
+                        "{wp}bool_assign_expr: K_NOT? ( {wp}bool_assign_atom | \"(\" K_NOT? {wp}bool_assign_atom \")\" )\n{wp}bool_assign_atom: K_TRUE | K_FALSE | K_NULL | {wp}bool_cmp_expr | CAST_OPEN {wp}arg1_value K_AS \"BOOLEAN\"i \")\" | coalesce_open {wp}arg1_bool ( \",\" {wp}arg1_bool )+ \")\""
                     );
                     assign_branches.push(format!("{bool_term_name} \"=\" {wp}bool_assign_expr"));
                     terminal_defs.push(bool_term_def.clone());
@@ -1076,7 +1092,7 @@ pub(in crate::grammar_trie) fn assemble_specialized_portable_lark(
     let lark = if compact_parser {
         out.push_str(PORTABLE_SQL_EXPR_CORE_LARK_GRAMMAR);
         out.push_str(&catalog);
-        if wide_read {
+        if mode == Mode::Read {
             out = super::scoped_rules::reachable_rules(&out);
         }
         super::scoped_rules::share_relation_scopes(&out)

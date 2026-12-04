@@ -636,7 +636,7 @@ fn nested_physical_qualifiers_respect_correlation_and_alias_hiding() {
         ("SELECT freight_bins.id FROM shipments AS freight_bins;", true),
         ("SELECT ABS(freight_bins.shipments_only) FROM shipments AS freight_bins;", true),
         ("SELECT freight_bins.freight_bins_only FROM shipments AS freight_bins;", false),
-        ("WITH freight_bins AS (SELECT id FROM shipments) SELECT freight_bins.id FROM freight_bins;", true),
+        ("WITH freight_bins AS (SELECT id FROM shipments) SELECT freight_bins.id FROM freight_bins;", false),
         ("WITH readings AS (SELECT id FROM shipments) SELECT freight_bins.id FROM readings;", false),
         ("WITH ranks AS (SELECT shipments_only AS value_key,CASE WHEN shipments_only>0 THEN 1 ELSE NULL END AS priority FROM shipments WHERE shipments_only>0) SELECT value_key,priority FROM ranks;", true),
         ("WITH ranks AS (SELECT shipments_only AS value_key,CASE WHEN shipments_only>0 THEN 1 ELSE NULL END AS priority FROM dispatches WHERE dispatches_only>0) SELECT value_key,priority FROM ranks;", false),
@@ -652,6 +652,32 @@ fn analytical_join_hops_are_bounded_per_select_scope() {
     use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
     use std::fmt::Write;
 
+    let schemas = (0..=6)
+        .map(|idx| TableSchema::new(format!("t{idx}"), vec![col_pk("id", "INTEGER")]))
+        .collect::<Vec<_>>();
+    let verifier = build_sql_verifier(specialize_portable_lark_for_schemas_with_tier(
+        &schemas,
+        "start: select_stmt \";\"",
+        Mode::Read,
+        SqlDialectKind::Sqlite,
+        &[],
+        None,
+        ReadGrammarTier::AnalyticalWithCteAndAliases,
+    ));
+    let mut from = String::from("FROM t0");
+    for count in 1..=6 {
+        write!(from, " JOIN t{count} ON t0.id=t{count}.id").unwrap();
+        let sql = format!("SELECT t0.id {from};");
+        let verdict = verifier.verify_string_greedy(&sql).unwrap();
+        assert_eq!(verdict.is_accepted(), count <= 4, "{sql}: {verdict:?}");
+    }
+}
+
+#[test]
+fn analytical_self_joins_are_bounded_per_select_scope() {
+    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
+    use std::fmt::Write;
+
     let schemas = fermentation_schema();
     let verifier = build_sql_verifier(specialize_portable_lark_for_schemas_with_tier(
         &schemas,
@@ -663,23 +689,21 @@ fn analytical_join_hops_are_bounded_per_select_scope() {
         ReadGrammarTier::AnalyticalWithCteAndAliases,
     ));
     let mut from = String::from("FROM t AS x");
-    for count in 1..=7 {
+    for count in 1..=3 {
         write!(from, " JOIN t AS j{count} ON 1=1").unwrap();
-        if !matches!(count, 1 | 6 | 7) {
-            continue;
-        }
         for stmt in [
             format!("SELECT x.record_id {from};"),
             format!("SELECT COUNT(*) {from};"),
             format!("WITH q(k) AS (SELECT x.record_id {from}) SELECT q.k FROM q;"),
             format!("SELECT x.record_id FROM t AS x WHERE EXISTS (SELECT j1.record_id {from});"),
         ] {
-            assert!(
+            assert_eq!(
                 crate::bind_sql_for_dialect(&stmt, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(),
+                count == 1,
                 "{stmt}"
             );
             let verdict = verifier.verify_string_greedy(&stmt).unwrap();
-            assert_eq!(verdict.is_accepted(), count <= 6, "{stmt}: {verdict:?}");
+            assert_eq!(verdict.is_accepted(), count == 1, "{stmt}: {verdict:?}");
         }
     }
 }
@@ -728,8 +752,8 @@ fn material_join_sources_reject_repeated_physical_names() {
                 ("WITH q(k) AS (SELECT COUNT(*) FROM t JOIN t ON 1=1) SELECT q.k FROM q;", false),
                 ("WITH q(k) AS (SELECT COUNT(*) FROM t JOIN u ON 1=1 JOIN t ON 1=1) SELECT q.k FROM q;", false),
                 ("WITH q(k) AS (SELECT COUNT(*) FROM t JOIN t AS a ON 1=1) SELECT q.k FROM q;", true),
-                ("WITH t AS (SELECT id FROM u) SELECT t.id FROM t;", true),
-                ("WITH t AS (SELECT id FROM u) SELECT * FROM t JOIN u ON 1=1;", true),
+                ("WITH t AS (SELECT id FROM u) SELECT t.id FROM t;", false),
+                ("WITH t AS (SELECT id FROM u) SELECT * FROM t JOIN u ON 1=1;", false),
             ]);
         }
         for (sql, valid) in cases {
@@ -737,12 +761,11 @@ fn material_join_sources_reject_repeated_physical_names() {
             if valid {
                 assert!(bound.is_ok(), "{sql}: {bound:?}");
             } else {
+                let error = bound.unwrap_err().to_string();
                 assert!(
-                    bound
-                        .unwrap_err()
-                        .to_string()
-                        .contains("Duplicate correlation name"),
-                    "{sql}"
+                    error.contains("Duplicate correlation name")
+                        || error.contains("shadows physical table"),
+                    "{sql}: {error}"
                 );
             }
             let verdict = verifier
@@ -791,7 +814,7 @@ fn pair_specific_using_hops_declare_each_extra_relation_once() {
 }
 
 #[test]
-fn unread_join_frames_keep_distinct_names_and_existing_long_paths() {
+fn unread_join_frames_keep_distinct_names_within_join_cap() {
     use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
     let dialect = SqlDialectKind::Sqlite;
     let schemas: Vec<_> = ["ra", "rb", "rc", "u", "v", "w"]
@@ -815,9 +838,11 @@ fn unread_join_frames_keep_distinct_names_and_existing_long_paths() {
         ("SELECT * FROM u JOIN u ON 1=1;",false),
         ("SELECT id FROM u JOIN u USING (id);",false),
         ("SELECT * FROM ra JOIN rb ON 1=1;",false),
-        ("SELECT * FROM ra JOIN rb ON 1=1 JOIN rc ON 1=1 JOIN u ON 1=1 JOIN v ON 1=1 JOIN w ON 1=1;",true),
-        ("SELECT id FROM ra JOIN rb USING (id) JOIN rc USING (id) JOIN u USING (id) JOIN v USING (id) JOIN w USING (id);",true),
-        ("SELECT id FROM ra JOIN rb USING (id) JOIN rc USING (id) JOIN u USING (id) JOIN v USING (id) JOIN v USING (id);",false),
+        ("SELECT * FROM ra JOIN rb ON 1=1 JOIN rc ON 1=1 JOIN u ON 1=1 JOIN v ON 1=1;",true),
+        ("SELECT * FROM ra JOIN rb ON 1=1 JOIN rc ON 1=1 JOIN u ON 1=1 JOIN v ON 1=1 JOIN w ON 1=1;",false),
+        ("SELECT id FROM ra JOIN rb USING (id) JOIN rc USING (id) JOIN u USING (id) JOIN v USING (id);",true),
+        ("SELECT id FROM ra JOIN rb USING (id) JOIN rc USING (id) JOIN u USING (id) JOIN v USING (id) JOIN w USING (id);",false),
+        ("SELECT id FROM ra JOIN rb USING (id) JOIN rc USING (id) JOIN u USING (id) JOIN u USING (id);",false),
     ] {
         let verdict = verifier.verify_string_greedy(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
         assert_eq!(verdict.is_accepted(),valid,"{sql}: {verdict:?}");
@@ -825,7 +850,7 @@ fn unread_join_frames_keep_distinct_names_and_existing_long_paths() {
 }
 
 #[test]
-fn closed_self_aliases_leave_the_bare_table_name_available_once() {
+fn closed_self_aliases_consume_both_physical_table_occurrences() {
     use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
     use crate::schema::{ForeignKeyDeleteRule, ForeignKeyEdge};
     let dialect = SqlDialectKind::Sqlite;
@@ -856,7 +881,7 @@ fn closed_self_aliases_leave_the_bare_table_name_available_once() {
         ReadGrammarTier::StrictContextFree,
     );
     let verifier = build_sql_verifier(spec);
-    let root = "SELECT * FROM emp AS self_a JOIN emp AS self_b ON 1=1 JOIN emp ON 1=1";
+    let root = "SELECT * FROM emp AS self_a JOIN emp AS self_b ON 1=1";
     for (tail, valid) in [
         (";", true),
         (" JOIN emp ON 1=1;", false),
@@ -923,13 +948,13 @@ fn select_scoping_word_boundaries_dml_aggregates_and_required_text_pk() {
             "SELECT a.t1_only_num FROM t1 a JOIN t1 b ON a.id = b.id;".into(),
             "SELECT a.id FROM t1 a JOIN t2 b ON a.id=b.id UNION ALL SELECT id FROM t2;".into(),
             "SELECT e.* FROM t1 AS e;".into(),
-            "SELECT id FROM t1 UNION ALL SELECT id FROM t2 UNION ALL SELECT id FROM t1;".into(),
             "SELECT id FROM t1 UNION ALL SELECT id FROM t2;".into(),
             "SELECT id FROM t1 WHERE id = 9223372036854775807;".into(),
             "SELECT id FROM t1 WHERE id = -9223372036854775808;".into(),
         ],
         must_reject: vec![
-            // Cap compound_operator to at most 1 set operator:
+            // At most one set operator.
+            "SELECT id FROM t1 UNION ALL SELECT id FROM t2 UNION ALL SELECT id FROM t1;".into(),
             // Mandatory ON / USING on JOIN (0 comma cross-joins, 0 CROSS/NATURAL/unconstrained JOIN):
             "SELECT t1.id, t2.t2_only_txt FROM t1, t2 WHERE t1.id = t2.id;".into(),
             "SELECT t1.id, t2.t2_only_txt FROM t1 CROSS JOIN t2;".into(),
@@ -1185,6 +1210,8 @@ fn using_pair_scoping_ungrouped_agg_ban_kleene_bounds_and_postgres_boolean_hold(
             "SELECT label, COUNT(*) FROM accounts GROUP BY label;".into(),
             // SQLite still allows numeric boolean comparison:
             "SELECT label FROM accounts WHERE active = 1;".into(),
+            "SELECT label FROM accounts WHERE acct_id = 1 AND acct_id = 2 AND acct_id = 3 AND acct_id = 4 AND acct_id = 5 AND acct_id = 6 AND acct_id = 7 AND acct_id = 8 AND acct_id = 9;".into(),
+            "SELECT label, label, label, label, label, label, label, label, label, label FROM accounts;".into(),
         ],
         must_reject: vec![
             // Arbitrary unshared USING columns rejected across 2-table and 3-table joins:
@@ -1197,9 +1224,9 @@ fn using_pair_scoping_ungrouped_agg_ban_kleene_bounds_and_postgres_boolean_hold(
             "SELECT COALESCE(label, 'x'), SUM(acct_id) FROM accounts;".into(),
             "SELECT acct_id, SUM(delta) FROM accounts JOIN events USING (acct_id);".into(),
             "SELECT label FROM accounts WHERE acct_id IN (SELECT acct_id, COUNT(*) FROM events);".into(),
-            // Runaway Kleene AND (>6 ANDs) and projection (>16 columns) loops rejected:
-            "SELECT label FROM accounts WHERE acct_id = 1 AND acct_id = 2 AND acct_id = 3 AND acct_id = 4 AND acct_id = 5 AND acct_id = 6 AND acct_id = 7 AND acct_id = 8;".into(),
-            "SELECT label, label, label, label, label, label, label, label, label, label, label, label, label, label, label, label, label, label FROM accounts;".into(),
+            // At most eight AND operators and ten projection entries.
+            "SELECT label FROM accounts WHERE acct_id = 1 AND acct_id = 2 AND acct_id = 3 AND acct_id = 4 AND acct_id = 5 AND acct_id = 6 AND acct_id = 7 AND acct_id = 8 AND acct_id = 9 AND acct_id = 10;".into(),
+            "SELECT label, label, label, label, label, label, label, label, label, label, label FROM accounts;".into(),
         ],
         max_step_micros_budget: 250_000,
     };

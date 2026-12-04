@@ -445,7 +445,9 @@ fn grounded_decision_labels_must_track_both_threshold_outcomes() {
     let scope = format!("FROM {deploy} d LEFT JOIN {lease} l ON l.{key}=d.{key} LEFT JOIN {jobs} j ON j.{lease_id}=l.{lease_id} WHERE d.{tag}='{}'", b.scope);
     // The public jobs solver uses separate branches for a disproved target,
     // a finished cohort, and an unresolved target. It never selects the teacher predicate.
-    let actual = format!("SELECT CASE WHEN TOTAL(CASE WHEN j.{end} IS NOT NULL THEN j.{end}-j.{start} WHEN j.{job_id} IS NOT NULL THEN MAX(0,d.{clock}-j.{start}) ELSE 0 END) > 120*COUNT(j.{job_id}) THEN 'no' WHEN COUNT(j.{job_id})=COUNT(j.{end}) THEN 'yes' ELSE 'undetermined' END AS meets_target {scope}");
+    let elapsed = format!("CASE WHEN j.{end} IS NOT NULL THEN j.{end}-j.{start} WHEN j.{job_id} IS NOT NULL THEN MAX(0,d.{clock}-j.{start}) ELSE 0 END");
+    let actual = format!("WITH job_times AS (SELECT {elapsed} AS elapsed, j.{job_id} AS run_id, j.{end} AS finished {scope})
+        SELECT CASE WHEN TOTAL(elapsed) > 120*COUNT(run_id) THEN 'no' WHEN COUNT(run_id)=COUNT(finished) THEN 'yes' ELSE 'undetermined' END AS meets_target FROM job_times");
     expect(&tree, 2, true, &[&actual], true);
     let localized = actual.replace("'no'", "'non'").replace("'yes'", "'oui'");
     expect(&tree, 2, true, &[&localized], true);

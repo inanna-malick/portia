@@ -6,7 +6,8 @@ use std::fmt::Write;
 #[derive(Clone, Copy)]
 pub(in super::super) struct Sources<'a> {
     pub bare: bool,
-    /// Derived relations, aliased physical tables or noncatalog CTE names.
+    pub aliased: bool,
+    /// Derived relations or noncatalog CTE names.
     pub other: Option<&'a str>,
 }
 
@@ -35,6 +36,14 @@ pub(in super::super) struct ScopedDeclarations<'a> {
     pub first: Option<&'a str>,
     pub later: Option<&'a str>,
     pub inherit_outer: bool,
+    pub exhausted: Option<usize>,
+}
+
+impl ScopedDeclarations<'_> {
+    fn tracks_occurrences(self, n: usize) -> bool {
+        // Inherited USING sources reserve the high four bits for clause grades.
+        3 * n <= if self.inherit_outer { 60 } else { 64 }
+    }
 }
 
 /// The first unread relation can appear after an initial run of read
@@ -54,14 +63,14 @@ impl Prefix<'_> {
         match self.first_unread {
             Some(first) if first == position => "UNREAD_JOIN_TBL_IDENT",
             Some(first) if position < first => "READ_JOIN_TBL_IDENT",
-            _ => "table_name",
+            Some(_) | None => "table_name",
         }
     }
 
     fn permits(self, position: usize, relation: &CompiledReadRelationSpec) -> bool {
         match self.first_unread {
             Some(first) if position <= first => relation.allowed_single == (position == first),
-            _ => true,
+            Some(_) | None => true,
         }
     }
 }
@@ -127,6 +136,15 @@ impl Chain<'_> {
         ending: Option<&str>,
         declarations: ScopedDeclarations<'_>,
     ) {
+        let tracked = self.later.aliased && declarations.tracks_occurrences(relations.len());
+        let first_word = |i: usize, bare: bool| {
+            let visible = u64::from(bare) << i;
+            let once = if tracked { 1u64 << (relations.len() + i) } else { 0 };
+            let bits = visible | once;
+            if declarations.inherit_outer {
+                if bits == 0 { "_".into() } else { format!("bit_or({bits:#x})") }
+            } else { format!("{bits:#x}") }
+        };
         let bounded = relations.len() <= u64::BITS as usize;
         let mut initial = Vec::new();
         let bare_tag = if self.alias == RequiredAlias::None {
@@ -147,6 +165,13 @@ impl Chain<'_> {
             next
         };
         for next in tail(false) {
+            if self.first.aliased {
+                let alias = if declarations.first.is_some() { "aw_alias" } else { "anal_alias" };
+                for (i, rel) in relations.iter().enumerate().filter(|(_, rel)| prefix.permits(0, rel)) {
+                    let word = if i < 64 { first_word(i, false) } else { arg.to_owned() };
+                    initial.push(format!("{} {alias} {next}::{word}", rel.tbl_term_name));
+                }
+            }
             if let Some(other) = self.first.other {
                 initial.push(format!("( {other} ) {next}::{arg}"));
             }
@@ -172,11 +197,7 @@ impl Chain<'_> {
                         .enumerate()
                         .filter(|(_, rel)| prefix.permits(0, rel))
                     {
-                        let mask = if declarations.inherit_outer {
-                            format!("set_bit({index})")
-                        } else {
-                            format!("{:#x}", 1u64 << index)
-                        };
+                        let mask = first_word(index, true);
                         initial.push(format!("{} {next}::{mask}", rel.tbl_term_name));
                     }
                 } else {
@@ -216,7 +237,7 @@ impl Chain<'_> {
                 false,
                 prefix,
                 ending,
-                declarations.later,
+                declarations,
             );
             if self.alias == RequiredAlias::Anywhere
                 || (self.alias == RequiredAlias::Second && hop == 1)
@@ -229,7 +250,7 @@ impl Chain<'_> {
                     true,
                     prefix,
                     ending,
-                    declarations.later,
+                    declarations,
                 );
             }
         }
@@ -245,8 +266,9 @@ impl Chain<'_> {
         needs_alias: bool,
         prefix: Prefix<'_>,
         ending: Option<&str>,
-        declared_alias: Option<&str>,
+        declarations: ScopedDeclarations<'_>,
     ) {
+        let tracked = self.later.aliased && declarations.tracks_occurrences(relations.len());
         let constraint = if hop <= prefix.leading {
             prefix.constraint
         } else {
@@ -261,12 +283,36 @@ impl Chain<'_> {
             let body = format!("{name}{tag}_{mode}_{hop}");
             modes.push(format!("{op} {body}::_"));
             let mut arms = Vec::new();
-            let other = if needs_alias && self.alias == RequiredAlias::Second && ending.is_none() {
-                Some("anal_aliased_rel")
-            } else {
-                self.later.other
-            };
-            if let Some(other) = other {
+            let later_other = if needs_alias && self.alias == RequiredAlias::Second {
+                None
+            } else { self.later.other };
+            if self.later.aliased {
+                let next = if hop < self.max { Some(format!("{name}_more_{hop}")) } else { ending.map(str::to_owned) };
+                let scoped = if ending.is_some() && tracked {
+                    next.as_ref().map(|n| after_source(out, &format!("{body}_alias"), tail, n))
+                } else { None };
+                let alias = if declarations.later.is_some() { "aw_alias" } else { "anal_alias" };
+                for (i, rel) in relations.iter().enumerate().filter(|(_, rel)| prefix.permits(hop, rel)) {
+                    let source = format!("{} {alias}", rel.tbl_term_name);
+                    if tracked && next.is_none() {
+                        let twice = 2 * relations.len() + i;
+                        arms.push(format!("( {source} {tail} ) %if bit_clear({twice})"));
+                    } else if tracked {
+                        for (guard, update) in occurrence_updates(relations.len(), i, false) {
+                            let after = if let Some(rule) = &scoped { format!("{rule}::{update}") } else {
+                                let more = next.as_ref().map(|n| format!(" {n}::{update}")).unwrap_or_default();
+                                format!("{tail}{more}")
+                            };
+                            arms.push(format!("( {source} {after} ) %if {guard}"));
+                        }
+                    } else {
+                        let condition = constraint_arg(tail, "_", ending);
+                        let more = next.as_ref().map(|n| format!(" {n}::_")).unwrap_or_default();
+                        arms.push(format!("( {source} {condition}{more} ) %if le(_, 0xffffffffffffffff)"));
+                    }
+                }
+            }
+            if let Some(other) = later_other {
                 let more = if hop < self.max {
                     format!(" {name}_more_{hop}::_")
                 } else {
@@ -277,7 +323,7 @@ impl Chain<'_> {
                     "( ( {other} ) {tail}{more} ) %if le(_, 0xffffffffffffffff)"
                 ));
             }
-            if let Some(source) = declared_alias {
+            if let Some(source) = declarations.later {
                 let next = if hop < self.max {
                     format!("{name}_more_{hop}")
                 } else {
@@ -310,10 +356,21 @@ impl Chain<'_> {
                     for (index, rel) in relations
                         .iter()
                         .enumerate()
-                        .filter(|(_, rel)| prefix.permits(hop, rel))
+                        .filter(|(i, rel)| Some(*i) != declarations.exhausted && prefix.permits(hop, rel))
                     {
                         let tbl = &rel.tbl_term_name;
-                        if let Some(after) = &scoped {
+                        if tracked && successor.is_none() {
+                            let twice = 2 * relations.len() + index;
+                            arms.push(format!("( {tbl} {tail} ) %if and(bit_clear({index}), bit_clear({twice}))"));
+                        } else if tracked {
+                            for (guard, update) in occurrence_updates(relations.len(), index, true) {
+                                let after = if let Some(rule) = &scoped { format!("{rule}::{update}") } else {
+                                    let more = successor.as_ref().map(|n| format!("{n}::{update}")).unwrap_or_default();
+                                    format!("{tail}{more}")
+                                };
+                                arms.push(format!("( {tbl} {after} ) %if {guard}"));
+                            }
+                        } else if let Some(after) = &scoped {
                             arms.push(format!(
                                 "( {tbl} {after}::set_bit({index}) ) %if bit_clear({index})"
                             ));
@@ -340,21 +397,22 @@ impl Chain<'_> {
         // Once every bare table has been used, even the next JOIN keyword is
         // impossible. Mask it here so the parser never reaches a dead row.
         let guard = if self.later.other.is_some()
-            || declared_alias.is_some()
+            || (self.later.aliased && !tracked)
+            || declarations.later.is_some()
             || relations.len() > u64::BITS as usize
         {
             "le(_, 0xffffffffffffffff)".to_owned()
-        } else if prefix.first_unread.is_some_and(|first| hop <= first) {
+        } else if tracked || declarations.exhausted.is_some() || prefix.first_unread.is_some_and(|first| hop <= first) {
             let alternatives: Vec<_> = relations
                 .iter()
                 .enumerate()
-                .filter(|(_, rel)| prefix.permits(hop, rel))
-                .map(|(i, _)| format!("bit_clear({i})"))
+                .filter(|(i, rel)| Some(*i) != declarations.exhausted && prefix.permits(hop, rel))
+                .map(|(i, _)| if tracked { format!("bit_clear({})", 2 * relations.len() + i) } else { format!("bit_clear({i})") })
                 .collect();
             alternatives
                 .into_iter()
                 .reduce(|left, right| format!("or({left}, {right})"))
-                .expect("nonempty read partition")
+                .unwrap_or_else(|| "ne(_, _)".into())
         } else {
             let full = u64::MAX >> (u64::BITS as usize - relations.len());
             format!("ne(_, {full:#x})")
@@ -365,6 +423,24 @@ impl Chain<'_> {
             modes.join(" | ")
         );
     }
+}
+
+/// Visible qualifiers occupy the low bits. The next two fields record the
+/// first and second physical occurrence independently of the exposed name.
+pub(super) fn occurrence_updates(n: usize, i: usize, bare: bool) -> [(String, String); 2] {
+    let once = n + i;
+    let twice = 2 * n + i;
+    [once, twice].map(|bit| {
+        let mut guard = if bit == once { format!("bit_clear({once})") } else {
+            format!("and(bit_set({once}), bit_clear({twice}))")
+        };
+        let mut mask = 1u64 << bit;
+        if bare {
+            guard = format!("and(bit_clear({i}), {guard})");
+            mask |= 1u64 << i;
+        }
+        (guard, format!("bit_or({mask:#x})"))
+    })
 }
 
 /// Update the word once when the source is consumed. ON and the remaining
@@ -404,6 +480,12 @@ pub(in super::super) enum CatalogHops<'a> {
     },
 }
 
+/// A leading self-join binds both aliases and exhausts this physical relation.
+pub(in super::super) struct ClosedSelfPair {
+    pub(in super::super) source: String,
+    pub(in super::super) relation_index: usize,
+}
+
 impl CatalogHops<'_> {
     pub(in super::super) fn emit(
         &self,
@@ -411,7 +493,7 @@ impl CatalogHops<'_> {
         name: &str,
         relations: &[CompiledReadRelationSpec],
         aliases: bool,
-        closed: Option<(&str, bool)>,
+        closed: Option<&ClosedSelfPair>,
     ) -> Vec<String> {
         self.emit_with_ending(out, name, relations, aliases, closed, None)
     }
@@ -422,7 +504,7 @@ impl CatalogHops<'_> {
         name: &str,
         relations: &[CompiledReadRelationSpec],
         aliases: bool,
-        closed: Option<(&str, bool)>,
+        closed: Option<&ClosedSelfPair>,
         ending: Option<&str>,
     ) -> Vec<String> {
         self.emit_scoped(out, name, relations, aliases, closed, ending, ScopedDeclarations::default())
@@ -435,7 +517,7 @@ impl CatalogHops<'_> {
         name: &str,
         relations: &[CompiledReadRelationSpec],
         aliases: bool,
-        closed: Option<(&str, bool)>,
+        closed: Option<&ClosedSelfPair>,
         ending: Option<&str>,
         declarations: ScopedDeclarations<'_>,
     ) -> Vec<String> {
@@ -444,27 +526,30 @@ impl CatalogHops<'_> {
         let read = relations.iter().filter(|r| !r.allowed_single).count();
         let later = Sources {
             bare: true,
-            other: aliases.then_some("anal_aliased_rel"),
+            aliased: aliases,
+            other: None,
         };
         let first = match closed {
-            Some((source, _)) => Sources {
+            Some(pair) => Sources {
                 bare: false,
-                other: Some(source),
+                aliased: false,
+                other: Some(&pair.source),
             },
             None => later,
         };
+        let closed_unread = closed.map(|pair| relations[pair.relation_index].allowed_single);
         let mut names = Vec::new();
         let last = if require_unread { 3 } else { 0 };
         for pos in 0..=last {
             if require_unread
-                && (closed.is_some_and(|(_, unread)| unread != (pos == 0))
-                    || read + usize::from(closed.is_some()) < pos)
+                && (closed_unread.is_some_and(|unread| unread != (pos == 0)) || read < pos)
             {
                 continue;
             }
             let mut emit = |required: usize, max: usize, leading: usize, lead: &str, tail: &str| {
-                let max = if later.other.is_none() {
-                    max.min(relations.len() - usize::from(first.bare))
+                let max = max.min(super::MAX_JOIN_HOPS - usize::from(closed.is_some()));
+                let max = if !later.aliased && later.other.is_none() {
+                    max.min(relations.len() - usize::from(first.bare || closed.is_some()))
                 } else {
                     max
                 };
@@ -486,12 +571,21 @@ impl CatalogHops<'_> {
                     leading,
                     constraint: lead,
                 };
-                chain.emit_scoped(out, &rule, relations, prefix, ending, declarations);
+                chain.emit_scoped(
+                    out,
+                    &rule,
+                    relations,
+                    prefix,
+                    ending,
+                    ScopedDeclarations {
+                        exhausted: closed.map(|pair| pair.relation_index),
+                        ..declarations
+                    },
+                );
                 names.push(rule);
             };
             let max = match pos {
-                0 if closed.is_some() => 2,
-                0 => 3,
+                0 => super::MAX_JOIN_HOPS,
                 n => n + 2,
             };
             match *self {
@@ -508,9 +602,9 @@ impl CatalogHops<'_> {
                     ordinary,
                     composite,
                 } => {
-                    emit(2, 3, 1, using, ordinary);
-                    if !composite {
-                        emit(3, 3, 2, using, ordinary);
+                    let max_leading = if composite { 1 } else { max - 1 };
+                    for leading in 1..=max_leading {
+                        emit(leading + 1, max, leading, using, ordinary);
                     }
                 }
             }

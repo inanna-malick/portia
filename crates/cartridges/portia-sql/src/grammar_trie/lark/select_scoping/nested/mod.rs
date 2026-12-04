@@ -30,7 +30,7 @@ pub(super) fn emit(
                     .tbl_term_name
                     .clone(),
             ));
-        } else if mask.count_ones() <= 4
+        } else if mask.count_ones() as usize <= super::analytical::MAX_JOIN_HOPS + 1
             && (!has_unread
                 || relations
                     .iter()
@@ -59,21 +59,25 @@ pub(super) fn emit(
             (mask.count_ones() > 1).then_some((name, exact, mask))
         })
         .collect();
+    let mut choices = SourceChoices::new(&sources);
     // A computed field over a larger catalog has no outer FROM witness yet.
     // Keep each qualified pair and bare spelling as a candidate. The binder
     // chooses its nearest owner after it has seen both FROM clauses.
     if relations.len() > MAX_EXACT_PROJECTION_RELATIONS {
         emit_values(out, relations, Columns::Catalog, dialect, schemas);
-        let frames: Vec<_> = sources.iter().map(|(_, source)| source.as_str()).collect();
+        let frames: Vec<_> = sources.iter().map(|(mask, _)| *mask).collect();
         for budget in SubqueryBudget::ALL {
             let depth = budget.prefix();
             let tail = format!(
-                "K_FROM ( {} ) nested_{depth}tail_catalog",
-                source_choices(&frames, depth)
+                "K_FROM {} nested_{depth}tail_catalog",
+                choices.emit(out, &frames, depth)
             );
             let _ = writeln!(out, "nested_{depth}scalar_catalog: K_SELECT SELECT_MODIFIER? nested_scalar_item_catalog col_alias_opt {tail}");
             let _ = writeln!(out, "nested_{depth}exists_catalog: K_SELECT SELECT_MODIFIER? nested_exists_items_catalog {tail}");
         }
+    }
+    for mask in 1..limit {
+        let _ = writeln!(out, "ns_head_{mask}: nested_scalar_item_{mask} col_alias_opt K_FROM\nne_head_{mask}: nested_exists_items_{mask} K_FROM");
     }
     for budget in SubqueryBudget::ALL {
         let depth = budget.prefix();
@@ -81,29 +85,29 @@ pub(super) fn emit(
             let mut scalar = Vec::new();
             let mut exists = Vec::new();
             let mut cte = Vec::new();
-            let mut by_visibility = BTreeMap::<u8, Vec<&str>>::new();
-            for (inner, source) in &sources {
-                by_visibility.entry(inner | outer).or_default().push(source);
+            let mut by_visibility = BTreeMap::<u8, Vec<u8>>::new();
+            for (inner, _) in &sources {
+                by_visibility.entry(inner | outer).or_default().push(*inner);
             }
             for (visible, frames) in by_visibility {
                 // Keep the physical source witness beside its continuation. A
                 // separate rule for every (outer, visible, depth) would exhaust
                 // the native symbol table on the six-relation billing schema.
                 let tail = format!(
-                    "K_FROM ( {} ) nested_{depth}tail_{visible}",
-                    source_choices(&frames, depth)
+                    "{} nested_{depth}tail_{visible}",
+                    choices.emit(out, &frames, depth)
                 );
-                scalar.push(format!("nested_scalar_item_{visible} col_alias_opt {tail}"));
-                exists.push(format!("nested_exists_items_{visible} {tail}"));
+                scalar.push(format!("ns_head_{visible} {tail}"));
+                exists.push(format!("ne_head_{visible} {tail}"));
                 if outer == 0 && budget == SubqueryBudget::Full {
-                    cte.push(format!("( nested_field_{visible} | nested_scalar_item_{visible} OUTPUT_ALIAS ) {tail}"));
+                    cte.push(format!("( nested_field_{visible} | nested_scalar_item_{visible} OUTPUT_ALIAS ) K_FROM {tail}"));
                 }
             }
             append_shadowed_projections(
                 out,
                 &mut scalar,
                 outer,
-                &sources,
+                &mut choices,
                 &shadowed,
                 dialect,
                 budget,
@@ -131,20 +135,44 @@ pub(super) fn emit(
     }
 }
 
-// Source names are owned by this emitter. Only a material JOIN has an ON
-// predicate whose remaining call depth differs between the three entries.
-fn source_choices(sources: &[&str], depth: &str) -> String {
-    sources
-        .iter()
-        .map(|name| {
-            if name.starts_with("pn_from_") {
-                format!("{depth}{name}")
-            } else {
-                (*name).to_owned()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" | ")
+/// An inner FROM can choose any concrete mask in the witness set. Left and
+/// right subranges recur in many outer frames. Intern just these unions; the
+/// caller retains its concrete projection, visible mask, depth and return.
+struct SourceChoices<'a> {
+    names: BTreeMap<u8, &'a str>,
+    unions: BTreeMap<(&'static str, u64), usize>,
+}
+
+impl<'a> SourceChoices<'a> {
+    fn new(sources: &'a [(u8, String)]) -> Self {
+        Self {
+            names: sources.iter().map(|(mask, name)| (*mask, name.as_str())).collect(),
+            unions: BTreeMap::new(),
+        }
+    }
+
+    fn emit(&mut self, out: &mut String, frames: &[u8], depth: &'static str) -> String {
+        let first = frames[0];
+        let last = *frames.last().expect("nonempty nested source witnesses");
+        if first == last {
+            let name = self.names[&first];
+            return if first.count_ones() == 1 { name.into() } else { format!("{depth}{name}") };
+        }
+        let set = frames.iter().fold(0, |set, mask| set | (1u64 << *mask));
+        let key = (depth, set);
+        if let Some(id) = self.unions.get(&key) {
+            return format!("nq_src_{id}");
+        }
+        let split_bit = 1 << (first ^ last).ilog2();
+        let split = frames.partition_point(|mask| mask & split_bit == 0);
+        let left = self.emit(out, &frames[..split], depth);
+        let right = self.emit(out, &frames[split..], depth);
+        let id = self.unions.len();
+        self.unions.insert(key, id);
+        let rule = format!("nq_src_{id}");
+        let _ = writeln!(out, "{rule}: {left} | {right}");
+        rule
+    }
 }
 
 // The ordinary visibility rules already cover unique bare and qualified
@@ -155,16 +183,16 @@ fn append_shadowed_projections(
     out: &mut String,
     scalar: &mut Vec<String>,
     outer: u8,
-    sources: &[(u8, String)],
+    choices: &mut SourceChoices<'_>,
     columns: &[(&str, u8, u8)],
     dialect: SqlDialectKind,
     budget: SubqueryBudget,
 ) {
     let depth = budget.prefix();
-    let mut groups = BTreeMap::<BTreeMap<u8, Vec<&str>>, Vec<&str>>::new();
+    let mut groups = BTreeMap::<BTreeMap<u8, Vec<u8>>, Vec<&str>>::new();
     for &(name, exact, owners) in columns {
         let mut frames = BTreeMap::new();
-        for (inner, source) in sources {
+        for &inner in choices.names.keys() {
             if inner & exact != 0
                 && (inner & owners).count_ones() == 1
                 && outer & owners & !inner != 0
@@ -172,7 +200,7 @@ fn append_shadowed_projections(
                 frames
                     .entry(outer | inner)
                     .or_insert_with(Vec::new)
-                    .push(source.as_str());
+                    .push(inner);
             }
         }
         if !frames.is_empty() {
@@ -189,8 +217,8 @@ fn append_shadowed_projections(
                 .into_iter()
                 .map(|(visible, sources)| {
                     format!(
-                        "( {} ) nested_{depth}tail_{visible}",
-                        source_choices(&sources, depth)
+                        "{} nested_{depth}tail_{visible}",
+                        choices.emit(out, &sources, depth)
                     )
                 })
                 .collect();
@@ -355,28 +383,30 @@ fn emit_values(
     let any_allowed = relations.iter().any(|r| r.allowed_single);
     for budget in SubqueryBudget::ALL {
         let depth = budget.prefix();
-        let expression = budget.predicate();
         let mut alternatives = conditions.clone();
         if budget != SubqueryBudget::NoCalls {
             alternatives.extend(scalar_tests.iter().cloned());
         }
-        let predicate = format!("nested_{depth}pred_{suffix}");
-        alternatives.push(format!("\"(\" {predicate} \")\""));
+        let predicate = format!("nb_{depth}{suffix}");
         alternatives.push(format!("EXISTS_OPEN nested_{depth}exists_{suffix} \")\""));
         alternatives.push(format!("{field} IN_OP nested_{depth}scalar_{suffix} \")\""));
         // A single visible relation has a complete typed expression with this
         // same remaining call budget. Recursing into a SELECT cannot reset it.
+        let mut scalar_cmp = None;
         for (index, relation) in relations.iter().enumerate() {
             if mask == 1 << index && (!any_allowed || relation.allowed_single) {
-                alternatives.push(format!("s{index}_sc_{expression}"));
+                alternatives.push(format!("s{index}_sc_{depth}cmp_test"));
+                scalar_cmp = Some(format!("s{index}_sc_{depth}cmp_expr"));
             }
         }
         let condition = format!("nested_{depth}condition_{suffix}");
-        let _ = writeln!(out, "{condition}: {}", alternatives.join(" | "));
-        let _ = writeln!(
-            out,
-            "{predicate}: K_NOT? {condition} ( BOOL_LOGIC_OP K_NOT? {condition} ){{0,4}}"
-        );
+        let _ = writeln!(out, "{condition}_test: {}", alternatives.join(" | "));
+        let comparison = scalar_cmp.as_ref().map(|_| format!("{condition}_test"));
+        let atom = scalar_cmp.map_or_else(|| format!("{condition}_test"), |cmp| format!("{condition}_test | {cmp}"));
+        let _ = writeln!(out, "{condition}: {atom}");
+        // Distinct speculative frames may read the same WHERE prefix. Keep
+        // their typed leaves and their return production in the rule identity.
+        super::expr_family::emit_nested_predicate(out, &predicate, &condition, comparison.as_deref());
         let _ = writeln!(out, "nested_{depth}tail_{suffix}: ( K_WHERE {predicate} )? nested_order_{suffix}? subq_limit_opt");
     }
 }

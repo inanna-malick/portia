@@ -1,6 +1,6 @@
 //! `SELECT`, `FROM`, and `JOIN` clause scope/alias/column binder (`bound_sql::select_binder`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use sqlparser::ast::{
     Expr, GroupByExpr, JoinConstraint, JoinOperator, Select, SelectItem, TableAlias, TableFactor,
@@ -92,11 +92,34 @@ impl<'a> QueryBinder<'a> {
         in_scope: &mut ColumnFrame<'a>,
         acc: &mut QueryScopeAcc,
     ) -> Result<(), SqlBindError> {
+        self.bind_from_item(twj, env, in_scope, acc, None)
+    }
+
+    fn bind_from_item(
+        &mut self,
+        twj: &TableWithJoins,
+        env: ScopeEnv<'a, '_>,
+        in_scope: &mut ColumnFrame<'a>,
+        acc: &mut QueryScopeAcc,
+        mut physical_occurrences: Option<&mut BTreeMap<TableName, usize>>,
+    ) -> Result<(), SqlBindError> {
         let start = in_scope.relations.len();
-        self.bind_table_factor(&twj.relation, env, in_scope, acc)?;
+        self.bind_table_factor(
+            &twj.relation,
+            env,
+            in_scope,
+            acc,
+            physical_occurrences.as_deref_mut(),
+        )?;
         for join in &twj.joins {
             let right_start = in_scope.relations.len();
-            self.bind_table_factor(&join.relation, env, in_scope, acc)?;
+            self.bind_table_factor(
+                &join.relation,
+                env,
+                in_scope,
+                acc,
+                physical_occurrences.as_deref_mut(),
+            )?;
             let mut combined = vec![in_scope.clone()];
             combined.extend_from_slice(env.outer_scope);
             let sub_env = ScopeEnv {
@@ -157,12 +180,13 @@ impl<'a> QueryBinder<'a> {
         Ok(())
     }
 
-    pub(super) fn bind_table_factor(
+    fn bind_table_factor(
         &mut self,
         tf: &TableFactor,
         env: ScopeEnv<'a, '_>,
         in_scope: &mut ColumnFrame<'a>,
         acc: &mut QueryScopeAcc,
+        physical_occurrences: Option<&mut BTreeMap<TableName, usize>>,
     ) -> Result<(), SqlBindError> {
         let dialect = self.dialect;
         let anon = move || TableName::for_dialect("", dialect);
@@ -217,6 +241,17 @@ impl<'a> QueryBinder<'a> {
                             "Unknown table `{resolved_tbl}`"
                         )));
                     };
+                    // Only SELECT source frames bound against disclosed schemas carry this count.
+                    // A resolved catalog view is a named source too, while a CTE was handled above.
+                    if let Some(occurrences) = physical_occurrences.filter(|_| args.is_none()) {
+                        let count = occurrences.entry(resolved_tbl.clone()).or_default();
+                        *count += 1;
+                        if *count > 2 {
+                            return Err(SqlBindError::Schema(format!(
+                                "Table `{resolved_tbl}` is joined more than twice in a single SELECT scope (at most one self-join is permitted)"
+                            )));
+                        }
+                    }
                     let physical = BoundRelationCols::Physical(sc);
                     let rel_cols = if explicit_cols.is_some() {
                         derived_columns(explicit_cols, Some(sc.columns.len()), physical.outputs(dialect), alias, dialect)?
@@ -250,12 +285,12 @@ impl<'a> QueryBinder<'a> {
             }
             TableFactor::NestedJoin {
                 table_with_joins, ..
-            } => self.bind_table_with_joins(table_with_joins, env, in_scope, acc),
+            } => self.bind_from_item(table_with_joins, env, in_scope, acc, physical_occurrences),
             TableFactor::Pivot { table, alias, .. }
             | TableFactor::Unpivot { table, alias, .. }
             | TableFactor::MatchRecognize { table, alias, .. } => {
                 let (scope_key_opt, _) = self.resolve_alias_and_explicit_cols(alias, None)?;
-                self.bind_table_factor(table, env, in_scope, acc)?;
+                self.bind_table_factor(table, env, in_scope, acc, physical_occurrences)?;
                 in_scope.relations.push((
                     scope_key_opt.unwrap_or_else(anon),
                     BoundRelationCols::OpaqueDerived,
@@ -279,8 +314,9 @@ impl<'a> QueryBinder<'a> {
         acc: &mut QueryScopeAcc,
     ) -> Result<SelectBoundScope<'a>, SqlBindError> {
         let mut in_scope = ColumnFrame::default();
+        let mut physical_occurrences = BTreeMap::new();
         for twj in &select.from {
-            self.bind_table_with_joins(twj, env, &mut in_scope, acc)?;
+            self.bind_from_item(twj, env, &mut in_scope, acc, Some(&mut physical_occurrences))?;
         }
         let mut combined_scope = vec![in_scope];
         combined_scope.extend_from_slice(env.outer_scope);

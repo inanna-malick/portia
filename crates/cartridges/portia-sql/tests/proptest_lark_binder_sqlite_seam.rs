@@ -82,6 +82,14 @@ fn analytical_verifier_with_harness(
     tier: portia_sql::ReadGrammarTier,
     harness: TokenizerHarness,
 ) -> GrammarVerifier {
+    GrammarVerifier::new(harness, analytical_read_lark(schemas, dialect, tier)).unwrap()
+}
+
+fn analytical_read_lark(
+    schemas: &[TableSchema],
+    dialect: SqlDialectKind,
+    tier: portia_sql::ReadGrammarTier,
+) -> GrammarUnderTest {
     let GrammarCartridgeSpec::LarkGrammar(lark) =
         portia_sql::specialize_portable_lark_for_schemas_with_tier(
             schemas,
@@ -95,11 +103,13 @@ fn analytical_verifier_with_harness(
     else {
         panic!("expected read grammar");
     };
-    GrammarVerifier::new(harness, GrammarUnderTest::Lark(Arc::unwrap_or_clone(lark))).unwrap()
+    GrammarUnderTest::Lark(Arc::unwrap_or_clone(lark))
 }
 
 #[path = "proptest_lark_binder_sqlite_seam/analytical.rs"]
 mod analytical;
+#[path = "proptest_lark_binder_sqlite_seam/antipattern_bounds.rs"]
+mod antipattern_bounds;
 
 #[test]
 fn analytical_ctes_cannot_read_beyond_the_probed_snapshot() {

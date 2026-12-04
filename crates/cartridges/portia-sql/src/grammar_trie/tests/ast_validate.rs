@@ -20,7 +20,7 @@ fn validate_completed_sql_uses_sqlparser_ast_across_dml_joins_ctes_and_literals(
         "UPDATE bgp_incidents SET lifecycle_state = 'WHERE SET x = 1', mitigation_rule = 'FROM other_table WHERE bad_col = 2' WHERE incident_id = 501;",
         "WITH recent_bgp AS (SELECT incident_id, pop_code FROM bgp_incidents WHERE lifecycle_state = 'ACTIVE') SELECT * FROM recent_bgp;",
         "WITH base_pops AS (SELECT facility_id, pop_code FROM pop_facilities), fwd AS (SELECT * FROM base_pops) SELECT * FROM fwd;",
-        "WITH pop_facilities AS (SELECT facility_id, pop_code FROM main.pop_facilities) SELECT * FROM pop_facilities;",
+        "WITH selected_pops AS (SELECT facility_id, pop_code FROM main.pop_facilities) SELECT * FROM selected_pops;",
         "SHOW TABLES;",
         "DESCRIBE bgp_incidents;",
         "DESCRIBE bgp_incidents; DESCRIBE pop_facilities;",
@@ -71,7 +71,11 @@ fn validate_completed_sql_uses_sqlparser_ast_across_dml_joins_ctes_and_literals(
     for (invalid_sql, expected_substr) in [
         (
             "WITH pop_facilities AS (SELECT facility_id, pop_code FROM pop_facilities) SELECT * FROM pop_facilities;",
-            "Circular non-recursive CTE reference: pop_facilities",
+            "shadows physical table",
+        ),
+        (
+            "WITH pop_facilities AS (SELECT facility_id, pop_code FROM main.pop_facilities) SELECT * FROM pop_facilities;",
+            "shadows physical table",
         ),
         (
             "UPDATE bgp_incidents SET hallucinated_col = 'SET WHERE' WHERE incident_id = 501;",

@@ -33,6 +33,141 @@ fn sample_schemas() -> Vec<TableSchema> {
 }
 
 #[test]
+fn arithmetic_budget_counts_connected_binary_operators_in_read_and_write() {
+    let schemas = sample_schemas();
+    let allowed = "((1 + 2) * -(3 - 4)) % 5";
+    let excess = "((1 + 2 - 3) * -(4 - 5)) % 6";
+    for dialect in SqlDialectKind::ALL {
+        for catalog in [Some(schemas.as_slice()), None] {
+            for sql in [
+                format!("SELECT {allowed}, {allowed}"),
+                format!("SELECT id FROM orders WHERE {allowed} = {allowed}"),
+                format!("SELECT id FROM orders WHERE id IN ({allowed}, {allowed})"),
+                format!("SELECT (SELECT {allowed}) + 1 + 2 + 3 + 4"),
+                format!("WITH c AS (SELECT {allowed} AS total) SELECT total FROM c"),
+                format!("SELECT id FROM orders GROUP BY id HAVING SUM(amount) + 1 + 2 + 3 + 4 > {allowed}"),
+                format!("INSERT INTO orders (id, customer_id, amount) VALUES (1, {allowed}, {allowed})"),
+                format!("UPDATE orders SET amount = {allowed} WHERE id = {allowed}"),
+                format!("DELETE FROM orders WHERE id = {allowed}"),
+                "SELECT ('a' || 'b' || 'c') || ('d' || 'e')".into(),
+            ] {
+                bind_sql_for_dialect(&sql, dialect, catalog)
+                    .unwrap_or_else(|error| panic!("{dialect:?}: {sql}: {error}"));
+            }
+            for sql in [
+                format!("SELECT {excess}"),
+                "SELECT ((((1 + 2) + 3) + 4) + 5) + 6".into(),
+                format!("SELECT (SELECT {excess})"),
+                format!("WITH c AS (SELECT {excess} AS total) SELECT total FROM c"),
+                "SELECT id FROM orders GROUP BY id HAVING SUM(amount) + 1 + 2 + 3 + 4 + 5 > 0".into(),
+                format!("INSERT INTO orders (id, customer_id, amount) VALUES (1, 2, {excess})"),
+                format!("UPDATE orders SET amount = {excess} WHERE id = 1"),
+                format!("DELETE FROM orders WHERE id = {excess}"),
+                "SELECT ('a' || 'b' || 'c') || ('d' || 'e' || 'f')".into(),
+            ] {
+                let error = bind_sql_for_dialect(&sql, dialect, catalog).unwrap_err();
+                assert!(
+                    matches!(error, SqlBindError::Schema(ref detail) if detail.contains("at most 4 binary arithmetic or concatenation operators")),
+                    "{dialect:?}: {sql}: {error}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn scalar_group_limits_follow_paths_without_counting_sql_delimiters() {
+    let schemas = sample_schemas();
+    for dialect in SqlDialectKind::ALL {
+        let bind = |sql| bind_sql_for_dialect(sql, dialect, Some(&schemas));
+        for sql in [
+            "SELECT ((amount)) FROM orders",
+            "SELECT ((amount)) + -((customer_id)) FROM orders",
+            "SELECT ((amount)) FROM orders UNION ALL SELECT ((customer_id)) FROM orders",
+            "SELECT ((ABS(((amount))))) FROM orders",
+            "SELECT (((SELECT ((amount)) FROM orders LIMIT 1)))",
+            "SELECT id FROM orders WHERE (((((amount)) = ((customer_id)))))",
+        ] {
+            bind(sql).unwrap_or_else(|error| panic!("{dialect:?}: {sql}: {error}"));
+        }
+        for sql in [
+            "SELECT (((amount))) FROM orders",
+            "SELECT (1 + -((amount))) FROM orders",
+            "SELECT ((amount)) FROM orders UNION ALL SELECT (((customer_id))) FROM orders",
+            "SELECT ABS((((amount)))) FROM orders",
+            "SELECT (SELECT (((amount))) FROM orders LIMIT 1)",
+        ] {
+            let error = bind(sql).unwrap_err();
+            assert!(
+                matches!(error, SqlBindError::Schema(ref detail) if detail.contains("at most 2 nested grouping parentheses")),
+                "{dialect:?}: {sql}: {error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn parsed_read_and_sql_share_expression_validation_and_provenance() {
+    use sqlparser::{ast::Statement, parser::Parser};
+
+    let schemas = sample_schemas();
+    for dialect in SqlDialectKind::ALL {
+        for (sql, valid) in [
+            ("WITH c AS (SELECT ((amount)) AS n FROM orders), d AS (SELECT n FROM c) SELECT n FROM d", true),
+            ("WITH c AS (SELECT (((amount))) AS n FROM orders) SELECT n FROM c", false),
+            ("SELECT amount + 1 + 2 + 3 + 4 + 5 FROM orders", false),
+        ] {
+            let parsed = Parser::parse_sql(dialect.sqlparser_dialect(), sql).unwrap();
+            let [Statement::Query(query)] = parsed.as_slice() else {
+                panic!("expected a query for {sql}");
+            };
+            for catalog in [Some(schemas.as_slice()), None] {
+                let ast = super::bind_query_ast(query, dialect, catalog).map(BoundSqlStatement::Read);
+                let text = bind_sql_for_dialect(sql, dialect, catalog);
+                assert_eq!(ast, text, "{dialect:?}: {sql}");
+                assert_eq!(ast.is_ok(), valid, "{dialect:?}: {sql}: {ast:?}");
+                if let Ok(BoundSqlStatement::Read(bound)) = ast {
+                    assert_eq!(
+                        bound.referenced_tables,
+                        BTreeSet::from([TableName::for_dialect("orders", dialect)])
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn write_cte_budget_is_shared_by_all_queries_in_the_statement() {
+    let schemas = sample_schemas();
+    for dialect in SqlDialectKind::ALL {
+        for catalog in [Some(schemas.as_slice()), None] {
+            for sql in [
+                "WITH c AS (SELECT 1 AS n) UPDATE orders SET amount=1 WHERE id IN (SELECT n FROM c)",
+                "WITH c AS (SELECT 1 AS n) DELETE FROM orders WHERE id IN (SELECT n FROM c)",
+                "INSERT INTO orders (id, customer_id, amount) WITH c AS (SELECT 1 AS n) SELECT n,2,3 FROM c",
+            ] {
+                bind_sql_for_dialect(sql, dialect, catalog)
+                    .unwrap_or_else(|error| panic!("{dialect:?}: {sql}: {error}"));
+            }
+            for sql in [
+                "WITH c AS (SELECT 1 AS n), d AS (SELECT n FROM c) UPDATE orders SET amount=1 WHERE id IN (SELECT n FROM d)",
+                "WITH c AS (SELECT 1 AS n), d AS (SELECT n FROM c) DELETE FROM orders WHERE id IN (SELECT n FROM d)",
+                "INSERT INTO orders (id, customer_id, amount) WITH c AS (SELECT 1 AS n), d AS (SELECT n FROM c) SELECT n,2,3 FROM d",
+                "WITH c AS (SELECT 1 AS n) INSERT INTO orders (id, customer_id, amount) WITH d AS (SELECT n FROM c) SELECT n,2,3 FROM d",
+                "WITH c AS (SELECT 1 AS n) UPDATE orders SET amount=1 WHERE EXISTS (WITH d AS (SELECT n FROM c) SELECT n FROM d)",
+            ] {
+                let error = bind_sql_for_dialect(sql, dialect, catalog).unwrap_err();
+                assert!(
+                    matches!(error, SqlBindError::Schema(ref detail) if detail.contains("permits at most 1 CTE")),
+                    "{dialect:?}: {sql}: {error}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn qualifier_diagnostic_uses_visible_aliases_and_only_disclosed_owners() {
     let ddl = "CREATE TABLE orders(id INTEGER, qty INTEGER);                CREATE TABLE receipts(order_id INTEGER);                CREATE TABLE stock(qty INTEGER);                CREATE TABLE private_inventory(qty INTEGER);";
     let mut driver = crate::session::LiveSqlSessionDriver::from_setup_sql(
@@ -578,5 +713,94 @@ fn insert_binds_every_required_catalog_key_before_requesting_consent() {
         "INSERT INTO automatic(label) VALUES ('a')",
     ] {
         assert!(bind(sql).is_ok(), "{sql}");
+    }
+}
+
+#[test]
+fn physical_source_multiplicity_and_cte_names_follow_select_scope() {
+    let events = TableSchema::new(
+        "events",
+        vec![ColumnSchema::new(
+            "acct_id",
+            crate::schema::CanonicalSqlType::Integer,
+            crate::schema::ColumnConstraint::NotNull,
+        )],
+    );
+    for width in [2, 15, 25, 70] {
+        let mut schemas = vec![
+            events.clone(),
+            TableSchema::new("accounts", events.columns.clone()),
+        ];
+        schemas
+            .extend((2..width).map(|i| TableSchema::new(format!("t{i}"), events.columns.clone())));
+        for dialect in SqlDialectKind::ALL {
+            let pair = "SELECT e1.acct_id FROM events e1 JOIN events e2 ON e1.acct_id=e2.acct_id";
+            for (sql, accept) in [
+                (pair.to_owned(), true),
+                (
+                    format!("{pair} JOIN accounts a ON a.acct_id=e2.acct_id"),
+                    true,
+                ),
+                (
+                    format!(
+                        "{pair} WHERE EXISTS (SELECT 1 FROM events e3 WHERE e3.acct_id=e2.acct_id)"
+                    ),
+                    true,
+                ),
+                (
+                    format!("{pair} JOIN events e3 ON e3.acct_id=e2.acct_id"),
+                    false,
+                ),
+                (
+                    "SELECT * FROM events JOIN events e2 ON 1=1 JOIN events e3 ON 1=1".into(),
+                    false,
+                ),
+                (format!("WITH q AS ({pair}) SELECT * FROM q"), true),
+                (
+                    format!("WITH q AS ({pair} JOIN events e3 ON 1=1) SELECT * FROM q"),
+                    false,
+                ),
+                (
+                    format!("SELECT * FROM accounts WHERE EXISTS ({pair})"),
+                    true,
+                ),
+                (
+                    format!("SELECT * FROM accounts WHERE EXISTS ({pair} JOIN events e3 ON 1=1)"),
+                    false,
+                ),
+                (
+                    "WITH events AS (SELECT acct_id FROM accounts) SELECT * FROM events".into(),
+                    false,
+                ),
+                (
+                    "WITH summary AS (SELECT acct_id FROM accounts) SELECT * FROM summary".into(),
+                    true,
+                ),
+            ] {
+                let result = bind_sql_for_dialect(&sql, dialect, Some(&schemas));
+                if accept {
+                    result.unwrap_or_else(|err| panic!("{width} {dialect}: {sql}: {err}"));
+                } else {
+                    let error = result.unwrap_err();
+                    let expected = if sql.starts_with("WITH events") {
+                        "shadows physical table"
+                    } else {
+                        "more than twice"
+                    };
+                    assert!(
+                        matches!(error, SqlBindError::Schema(ref detail) if detail.contains(expected)),
+                        "{width} {dialect}: {sql}: {error}"
+                    );
+                }
+            }
+            if matches!(dialect, SqlDialectKind::Postgres | SqlDialectKind::Sqlite) {
+                let sql = "WITH EVENTS AS (SELECT acct_id FROM accounts) SELECT * FROM EVENTS";
+                let error = bind_sql_for_dialect(sql, dialect, Some(&schemas)).unwrap_err();
+                assert!(
+                    matches!(error, SqlBindError::Schema(ref detail) if detail.contains("shadows physical table")),
+                    "{width} {dialect}: {sql}: {error}"
+                );
+            }
+        }
     }
 }

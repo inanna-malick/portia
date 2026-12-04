@@ -90,21 +90,37 @@ pub(crate) fn literal_end(bytes: &[u8], start: usize) -> usize {
     i
 }
 
+/// Find the first quote, slash or comment marker between two Lark literals.
+fn next_delimiter(bytes: &[u8]) -> Option<usize> {
+    const LOW_BITS: u64 = u64::from_le_bytes([1; 8]);
+    const HIGH_BITS: u64 = u64::from_le_bytes([0x80; 8]);
+    const QUOTES: u64 = u64::from_le_bytes([b'"'; 8]);
+    const SLASHES: u64 = u64::from_le_bytes([b'/'; 8]);
+
+    let (words, tail) = bytes.as_chunks::<8>();
+    for (index, chunk) in words.iter().enumerate() {
+        let word = u64::from_le_bytes(*chunk);
+        // '"' and '#' differ only in their low bit. Each matching lane
+        // becomes zero in one of these two words.
+        let quote_or_comment = (word & !LOW_BITS) ^ QUOTES;
+        let slash = word ^ SLASHES;
+        // Subtraction sets the high bit of the first zero byte. A borrow can
+        // also mark later lanes. Little-endian order makes the first hit exact.
+        let zero_lanes = |value: u64| value.wrapping_sub(LOW_BITS) & !value & HIGH_BITS;
+        let hits = zero_lanes(quote_or_comment) | zero_lanes(slash);
+        if hits != 0 {
+            return Some(index * 8 + hits.trailing_zeros() as usize / 8);
+        }
+    }
+    tail.iter()
+        .position(|b| matches!(b, b'"' | b'/' | b'#'))
+        .map(|offset| words.len() * 8 + offset)
+}
+
 fn intern_literals<'a>(line: &'a str, prefix: &str, lexemes: &mut Lexemes<'a>, out: &mut String) {
     let bytes = line.as_bytes();
     let mut cursor = 0;
-    // Most generated parser productions contain only quoted punctuation. A
-    // single-byte search handles those lines and leaves escaped regexes and
-    // comments to the general scanner.
-    let has_regex_or_comment = bytes.contains(&b'/') || bytes.contains(&b'#');
-    loop {
-        let tail = &bytes[cursor..];
-        let next = if has_regex_or_comment {
-            memchr::memchr3(b'"', b'/', b'#', tail)
-        } else {
-            memchr::memchr(b'"', tail)
-        };
-        let Some(relative) = next else { break };
+    while let Some(relative) = next_delimiter(&bytes[cursor..]) {
         let start = cursor + relative;
         if bytes[start] == b'#' || bytes[start..].starts_with(b"//") {
             break;
@@ -169,5 +185,27 @@ pub(crate) fn append(grammar: &str, prefix: &str, out: &mut String) {
             out,
             "{name}: {terminal}\n{terminal}: /[ \\n]{{0,4}}/ {word}"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next_delimiter;
+
+    #[test]
+    fn first_delimiter_matches_a_byte_scan_across_word_boundaries() {
+        let mut input = [b'x'; 18];
+        for offset in 0..input.len() - 1 {
+            for byte in 0..=u8::MAX {
+                input[offset] = byte;
+                input[offset + 1] = b'#';
+                for len in [offset, offset + 1, offset + 2, input.len()] {
+                    let slice = &input[..len];
+                    let expected = slice.iter().position(|b| matches!(b, b'"' | b'/' | b'#'));
+                    assert_eq!(next_delimiter(slice), expected);
+                }
+            }
+            input[offset..=offset + 1].fill(b'x');
+        }
     }
 }

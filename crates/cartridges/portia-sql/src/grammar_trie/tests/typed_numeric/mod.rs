@@ -292,15 +292,18 @@ fn analytical_correlation_and_ctes_survive_wildcard_discovery() {
         ("SELECT p.id FROM parent p WHERE NOT EXISTS (SELECT 1 FROM junction WHERE pid = p.id);", true),
         ("WITH cte AS (SELECT p.id FROM parent p) SELECT cte.id FROM cte;", true),
         ("WITH cte AS (SELECT p.id FROM parent p) SELECT * FROM cte;", true),
+        ("WITH q AS (SELECT id FROM junction), r AS (SELECT id FROM q) SELECT r.* FROM r;", true),
+        ("WITH q AS (SELECT id FROM junction), r AS (SELECT id FROM q), s AS (SELECT id FROM r) SELECT s.* FROM s;", true),
+        ("WITH numbered(number) AS (SELECT id FROM junction) SELECT numbered.* FROM numbered;", true),
         ("WITH cte AS (SELECT id FROM parent) SELECT p.* FROM junction p;", true),
         ("WITH cte AS (SELECT id FROM junction) SELECT p.* FROM parent p;", false),
-        ("WITH parent AS (SELECT id FROM junction) SELECT * FROM parent;", true),
-        ("WITH PARENT AS (SELECT id FROM junction) SELECT * FROM parent;", true),
-        ("WITH parent(number) AS (SELECT id FROM junction) SELECT * FROM parent;", true),
+        ("WITH parent AS (SELECT id FROM junction) SELECT * FROM parent;", false),
+        ("WITH PARENT AS (SELECT id FROM junction) SELECT * FROM parent;", false),
+        ("WITH parent(number) AS (SELECT id FROM junction) SELECT * FROM parent;", false),
         ("WITH PaReNt AS (SELECT id FROM junction) SELECT * FROM parent;", false),
-        ("WITH parent AS (SELECT j.id FROM junction j) SELECT parent.* FROM parent;", true),
-        ("WITH q AS (SELECT id FROM junction), parent AS (SELECT id FROM q) SELECT * FROM parent;", true),
-        ("WITH q AS (SELECT id FROM junction), r AS (SELECT id FROM q), parent AS (SELECT id FROM r) SELECT parent.* FROM parent;", true),
+        ("WITH parent AS (SELECT j.id FROM junction j) SELECT parent.* FROM parent;", false),
+        ("WITH q AS (SELECT id FROM junction), parent AS (SELECT id FROM q) SELECT * FROM parent;", false),
+        ("WITH q AS (SELECT id FROM junction), r AS (SELECT id FROM q), parent AS (SELECT id FROM r) SELECT parent.* FROM parent;", false),
         ("WITH other AS (SELECT id FROM junction) SELECT * FROM parent;", false),
         ("WITH cte AS (SELECT id FROM junction) SELECT * FROM PaReNt;", false),
         ("WITH cte AS (SELECT p.* FROM parent p) SELECT id FROM cte;", false),
@@ -455,7 +458,7 @@ fn check_wide_projections(tokenizer: TokenizerHarness, shapes: &[(usize, usize, 
             for (case, sql) in [
                 ("NOT EXISTS / USING", "SELECT p.val_0_0 FROM tab_0 p WHERE NOT EXISTS (SELECT 1 FROM tab_1 j JOIN tab_1 k USING (val_1_0) WHERE j.val_1_0 = p.val_0_0);"),
                 ("scalar IN", "SELECT p.val_0_0 FROM tab_0 p WHERE (p.val_0_0 + 0) IN (SELECT (j.val_1_0) FROM tab_1 j WHERE j.val_1_0 = p.val_0_0);"),
-                ("shadowing CTE", "WITH tab_0 AS (SELECT val_1_0 FROM tab_1) SELECT tab_0.* FROM tab_0;"),
+                ("non-shadowing wildcard CTE", "WITH summary AS (SELECT val_1_0 FROM tab_1) SELECT summary.* FROM summary;"),
                 ("declared CTE column", "WITH q AS (SELECT val_1_0 AS fresh FROM tab_1) SELECT q.fresh FROM q;"),
             ] {
                 let verdict = verifier.verify_str_with_item_ceiling(sql, ITEM_CEILING)
@@ -465,6 +468,9 @@ fn check_wide_projections(tokenizer: TokenizerHarness, shapes: &[(usize, usize, 
                 };
                 eprintln!("{tables}x{columns} post-wildcard {case}: peak {max_step_items} items");
             }
+            let shadowing = "WITH tab_0 AS (SELECT val_1_0 FROM tab_1) SELECT tab_0.* FROM tab_0;";
+            let verdict = verifier.verify_str_with_item_ceiling(shadowing, ITEM_CEILING).unwrap();
+            assert!(!verdict.is_accepted(), "{tables}x{columns} {shadowing}: {verdict:?}");
         }
     }
 }

@@ -2,7 +2,10 @@
 
 use std::{collections::HashMap, ops::ControlFlow, ptr};
 
-use sqlparser::ast::{Expr, Function, FunctionArguments, ObjectName, Query, Visit, Visitor};
+use sqlparser::ast::{
+    BinaryOperator, Expr, Function, FunctionArguments, ObjectName, Query, SetExpr, Statement,
+    UnaryOperator, Value, Visit, Visitor, With,
+};
 
 use crate::schema::{normalize_sql_type_name, CanonicalSqlType};
 use crate::{SqlDialectKind, TableName};
@@ -15,6 +18,198 @@ pub(super) use super::scope_cols::{
     schema_has_column_ident, BoundRelationCols, ColScopeCheck, ScopeEnv,
 };
 use super::{QualifiedTableRef, SqlBindError};
+
+const MAX_ARITH_BIN_OPS: usize = 4;
+const MAX_SCALAR_GROUP_DEPTH: usize = 2;
+const MAX_CASE_BRANCHES: usize = 4;
+const MAX_WRITE_CTES: usize = 1;
+
+#[derive(Default)]
+struct ExprShape {
+    binary_ops: usize,
+    scalar_depth: Option<usize>,
+}
+
+#[derive(Default)]
+enum StatementBudget {
+    #[default]
+    Read,
+    CompoundRead,
+    Write { ctes: usize },
+}
+
+#[derive(Default)]
+struct ExpressionBudget {
+    children: Vec<ExprShape>,
+    scalar_depth_exceeded: bool,
+    inside_case: bool,
+    statement: StatementBudget,
+}
+
+impl Visitor for ExpressionBudget {
+    type Break = SqlBindError;
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
+        if let StatementBudget::Write { ctes } = &mut self.statement {
+            if let Err(err) = count_write_ctes(ctes, query.with.as_ref()) {
+                return ControlFlow::Break(err);
+            }
+        } else if let SetExpr::SetOperation { left, right, .. } = query.body.as_ref() {
+            // The visitor enters each parenthesized query and subquery separately.
+            // An unparenthesized chain has a SetOperation directly on one of its arms.
+            if matches!(self.statement, StatementBudget::CompoundRead)
+                || [left, right]
+                    .into_iter()
+                    .any(|arm| matches!(arm.as_ref(), SetExpr::SetOperation { .. }))
+            {
+                return ControlFlow::Break(SqlBindError::Schema(
+                    "A read statement permits at most one set operator".into(),
+                ));
+            }
+            self.statement = StatementBudget::CompoundRead;
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+        if let Expr::Case { conditions, .. } = expr {
+            if self.inside_case {
+                return ControlFlow::Break(SqlBindError::Schema(
+                    "Nested CASE expressions are not supported".into(),
+                ));
+            }
+            if conditions.len() > MAX_CASE_BRANCHES {
+                return ControlFlow::Break(SqlBindError::Schema(format!(
+                    "A CASE expression permits at most {MAX_CASE_BRANCHES} WHEN branches"
+                )));
+            }
+            self.inside_case = true;
+        }
+        self.children.push(ExprShape::default());
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+        if matches!(expr, Expr::Case { .. }) {
+            self.inside_case = false;
+        }
+        // Only arithmetic and transparent wrappers combine the child budgets.
+        // Other forms are expression boundaries, including calls and subqueries.
+        let children = self.children.pop().expect("every visited expression has a frame");
+        let shape = match expr {
+            Expr::BinaryOp {
+                op: BinaryOperator::Plus
+                    | BinaryOperator::Minus
+                    | BinaryOperator::Multiply
+                    | BinaryOperator::Divide
+                    | BinaryOperator::Modulo
+                    | BinaryOperator::StringConcat
+                    | BinaryOperator::MyIntegerDivide
+                    | BinaryOperator::PGExp,
+                ..
+            } => ExprShape {
+                binary_ops: children.binary_ops + 1,
+                scalar_depth: Some(children.scalar_depth.unwrap_or(0)),
+            },
+            Expr::Nested(_) => ExprShape {
+                binary_ops: children.binary_ops,
+                scalar_depth: children.scalar_depth.map(|depth| depth + 1),
+            },
+            Expr::UnaryOp { op, .. } => ExprShape {
+                binary_ops: children.binary_ops,
+                scalar_depth: (*op != UnaryOperator::Not).then_some(children.scalar_depth.unwrap_or(0)),
+            },
+            _ => ExprShape {
+                binary_ops: 0,
+                scalar_depth: (!is_syntactic_predicate(expr)).then_some(0),
+            },
+        };
+        if shape.binary_ops > MAX_ARITH_BIN_OPS {
+            return ControlFlow::Break(SqlBindError::Schema(format!(
+                "A single expression permits at most {MAX_ARITH_BIN_OPS} binary arithmetic or concatenation operators"
+            )));
+        }
+        // Report over-budget arithmetic first even if grouping also exceeds its limit.
+        self.scalar_depth_exceeded |= shape
+            .scalar_depth
+            .is_some_and(|depth| depth > MAX_SCALAR_GROUP_DEPTH);
+        if let Some(parent) = self.children.last_mut() {
+            parent.binary_ops += shape.binary_ops;
+            parent.scalar_depth = parent.scalar_depth.max(shape.scalar_depth);
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+fn is_syntactic_predicate(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::BinaryOp {
+            op: BinaryOperator::And | BinaryOperator::Or | BinaryOperator::Xor
+                | BinaryOperator::Eq | BinaryOperator::NotEq | BinaryOperator::Lt
+                | BinaryOperator::LtEq | BinaryOperator::Gt | BinaryOperator::GtEq
+                | BinaryOperator::Spaceship,
+            ..
+        } | Expr::Value(Value::Boolean(_))
+            | Expr::IsFalse(_) | Expr::IsNotFalse(_) | Expr::IsTrue(_) | Expr::IsNotTrue(_)
+            | Expr::IsNull(_) | Expr::IsNotNull(_) | Expr::IsUnknown(_) | Expr::IsNotUnknown(_)
+            | Expr::IsDistinctFrom(..) | Expr::IsNotDistinctFrom(..)
+            | Expr::InList { .. } | Expr::InSubquery { .. } | Expr::InUnnest { .. }
+            | Expr::Between { .. } | Expr::Like { .. } | Expr::ILike { .. }
+            | Expr::SimilarTo { .. } | Expr::RLike { .. } | Expr::AnyOp { .. }
+            | Expr::AllOp { .. } | Expr::Exists { .. }
+    )
+}
+
+fn count_write_ctes(count: &mut usize, with: Option<&With>) -> Result<(), SqlBindError> {
+    if let Some(with) = with {
+        *count += with.cte_tables.len();
+        if *count > MAX_WRITE_CTES {
+            return Err(SqlBindError::Schema(format!(
+                "A write statement permits at most {MAX_WRITE_CTES} CTE"
+            )));
+        }
+    }
+    Ok(())
+}
+
+impl ExpressionBudget {
+    fn visit(&mut self, ast: &impl Visit) -> Result<(), SqlBindError> {
+        match ast.visit(self) {
+            ControlFlow::Continue(()) => Ok(()),
+            ControlFlow::Break(err) => Err(err),
+        }
+    }
+
+    fn finish(self) -> Result<(), SqlBindError> {
+        if self.scalar_depth_exceeded {
+            return Err(SqlBindError::Schema(format!(
+                "A scalar expression permits at most {MAX_SCALAR_GROUP_DEPTH} nested grouping parentheses"
+            )));
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn validate_read_bounds(query: &Query) -> Result<(), SqlBindError> {
+    let mut budget = ExpressionBudget::default();
+    budget.visit(query)?;
+    budget.finish()
+}
+
+pub(super) fn validate_write_bounds(with: &Option<With>, stmt: &Statement) -> Result<(), SqlBindError> {
+    // The leading WITH is detached by the parser. WITH clauses inside INSERT
+    // sources or any other subqueries are counted as their Query nodes are visited.
+    let mut ctes = 0;
+    count_write_ctes(&mut ctes, with.as_ref())?;
+    let mut budget = ExpressionBudget {
+        statement: StatementBudget::Write { ctes },
+        ..ExpressionBudget::default()
+    };
+    budget.visit(with)?;
+    budget.visit(stmt)?;
+    budget.finish()
+}
 
 struct SinglePassExprBinder<'a, 'b, 'c> {
     binder: &'c mut QueryBinder<'a>,

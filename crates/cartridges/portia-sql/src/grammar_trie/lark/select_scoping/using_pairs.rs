@@ -8,9 +8,10 @@ use crate::schema::TableSchema;
 
 use crate::backend::SqlDialectKind;
 
+use super::analytical::MAX_JOIN_HOPS;
 use super::super::numeric_exprs::SelectExprColumnPartition;
 use super::expr_family::{emit_full_scoped_select_exprs, extend_typing_with_using_terms};
-use super::mealy_heads::{emit_from_tails_ord_and_core, emit_post_handoff_mealy_tails};
+use super::mealy_heads::{emit_from_tails_ord_and_core, emit_post_handoff_mealy_tails, OrderedEnd};
 use super::{
     AllSharedUsingSpec, CompiledReadRelationSpec, DiscoveredUsingCol, DiscoveredUsingPair,
     ScopedColumnTyping, SubqueryBudget,
@@ -61,7 +62,7 @@ fn shared_pivot_endpoints(
     }
 }
 
-/// The third or fourth relation can extend the coalesced key only if it
+/// An additional relation can extend the coalesced key only if it
 /// supplies the entire singleton key. A noncolliding relation joins on ON.
 fn pair_extras<'a>(
     pair: &'a DiscoveredUsingPair,
@@ -81,7 +82,7 @@ fn pair_extras<'a>(
 }
 
 /// The USING endpoints are distinct and each extra bare table differs from
-/// both. Keep the first extra's actual index through the optional fourth source.
+/// both. Carry each consumed extra through the remaining optional hops.
 fn emit_pair_sources(
     out: &mut String,
     name: &str,
@@ -103,19 +104,26 @@ fn emit_pair_sources(
         })
         .collect();
     let tail = format!("{name}_tail");
+    // A pair and three distinct extras fit the four-hop frame. Larger
+    // catalogs without a native table mask retain their index-based tail.
+    let masked = extra.len() > 2 && relations.len() <= u64::BITS as usize;
     if extra.len() > 1 {
-        let alternatives: Vec<_> = extra
-            .iter()
-            .map(|(i, hop)| format!("( {hop} ) %if ne(_, {i})"))
-            .collect();
-        let _ = writeln!(
-            out,
-            "{tail}::_: {tail}_hop::_? %if le(_, 0xffffffffffffffff)\n{tail}_hop::_: {}",
-            alternatives.join(" | ")
-        );
+        let arms = |next: Option<&str>| extra.iter().map(|(i, hop)| {
+            if masked {
+                let more = next.map(|n| format!(" {n}::set_bit({i})")).unwrap_or_default();
+                format!("( {hop}{more} ) %if bit_clear({i})")
+            } else { format!("( {hop} ) %if ne(_, {i})") }
+        }).collect::<Vec<_>>().join(" | ");
+        let last = format!("{tail}_last");
+        if masked {
+            let _ = writeln!(out, "{last}::_: {last}_hop::_? %if le(_, 0xffffffffffffffff)\n{last}_hop::_: {}", arms(None));
+        }
+        let _ = writeln!(out, "{tail}::_: {tail}_hop::_? %if le(_, 0xffffffffffffffff)\n{tail}_hop::_: {}", arms(masked.then_some(last.as_str())));
     }
     let continuation = |index: usize| {
-        if extra.len() > 1 {
+        if masked {
+            format!(" {tail}::{:#x}", 1u64 << index)
+        } else if extra.len() > 1 {
             format!(" {tail}::{index}")
         } else {
             String::new()
@@ -251,7 +259,14 @@ pub(super) fn emit_scoped_pair_sources(
     };
     let mut last_arms = vec![format!("{ending}::_")];
     if extra.len() > 1 {
-        last_arms.extend(emit_hops(out, "fourth", ending, false));
+        let fourth = if extra.len() > 2 {
+            let next = format!("{name}_fourth_done");
+            let mut arms = vec![format!("{ending}::_")];
+            arms.extend(emit_hops(out, "fifth", ending, false));
+            rule(out, &next, arms);
+            next
+        } else { ending.to_owned() };
+        last_arms.extend(emit_hops(out, "fourth", &fourth, false));
     }
     rule(out, &last, last_arms);
     let mut after = emit_hops(out, "third", &last, scope.need_unread);
@@ -288,6 +303,7 @@ pub(super) fn emit_subquery_join_clause(
         use super::analytical::joins::{Chain, RequiredAlias, Sources};
         let bare = Sources {
             bare: true,
+            aliased: false,
             other: None,
         };
         let named = format!("{sub}bare_joined");
@@ -297,7 +313,7 @@ pub(super) fn emit_subquery_join_clause(
             alias: RequiredAlias::None,
             constraint: &constraint,
             cross: false,
-            max: 3,
+            max: MAX_JOIN_HOPS,
         }
         .emit(out, &named, rel_specs);
         vec!["table_or_subquery".to_owned(), named]
@@ -308,10 +324,11 @@ pub(super) fn emit_subquery_join_clause(
         use super::analytical::joins::{Chain, RequiredAlias, Sources};
         let bare = Sources {
             bare: true,
+            aliased: false,
             other: None,
         };
         let count = if shared.cols.len() == 1 {
-            (rel_specs.len() - 1).min(3)
+            (rel_specs.len() - 1).min(MAX_JOIN_HOPS)
         } else {
             1
         };
@@ -323,7 +340,7 @@ pub(super) fn emit_subquery_join_clause(
                 alias: RequiredAlias::None,
                 constraint: &constraint,
                 cross: false,
-                max: 3,
+                max: MAX_JOIN_HOPS,
             }
             .emit_with_prefix(out, &name, rel_specs, prefix_len, &shared.using_clause);
             branches.push(name);
@@ -407,6 +424,7 @@ fn emit_using_tails(out: &mut String, p: &str, source: Option<&str>) {
         &format!("{p}agg_ordering_term"),
         &format!("{p}ordering_term"),
         false,
+        OrderedEnd::OrderOrCompound,
     );
 }
 
@@ -427,6 +445,7 @@ const HEAD_ENTRIES: [&str; 5] = [
 fn emit_post_exprs(out: &mut String, p: &str, post: &ScopedColumnTyping, compact: bool) {
     let mut template = String::new();
     emit_full_scoped_select_exprs(&mut template, p, &format!("{p}sc_"), post, r#""*""#, false);
+    super::emit_bounded_predicates(&mut template, &format!("{p}sc_"), post);
     emit_using_tails(&mut template, p, None);
     // Nested query frames only inherit actual physical relation bits.
     if compact {
@@ -516,7 +535,7 @@ impl SharedPost {
         Self {
             empty: ScopedColumnTyping {
                 dialect,
-                physical_scope: Some(super::PhysicalScope::WideFrame),
+                physical_scope: Some(super::PhysicalScope::WideFrame(width)),
                 num_col_ref_rhs: None,
                 non_num_col_ref_rhs: None,
                 text_col_ref_rhs: None,
@@ -573,6 +592,7 @@ impl SharedPost {
             let prefix = format!("ucp{shape}_");
             let leaves = format!("{prefix}key_");
             let mut typing = base.clone();
+            typing.physical_scope = Some(super::PhysicalScope::UsingGroup);
             for (kind, (field, label)) in [
                 (&mut typing.num_col_ref_rhs, "num"),
                 (&mut typing.non_num_col_ref_rhs, "other"),
@@ -1219,6 +1239,7 @@ pub(super) fn emit_shared_using_pair_rules(
                     };
                     let bare = Sources {
                         bare: true,
+                        aliased: false,
                         other: None,
                     };
 
@@ -1228,10 +1249,10 @@ pub(super) fn emit_shared_using_pair_rules(
                         alias: RequiredAlias::None,
                         constraint: shape.after_on,
                         cross: false,
-                        max: 3,
+                        max: MAX_JOIN_HOPS,
                     };
                     let count = if shared.cols.len() == 1 {
-                        (rel_specs.len() - 1).min(3)
+                        (rel_specs.len() - 1).min(MAX_JOIN_HOPS)
                     } else {
                         1
                     };

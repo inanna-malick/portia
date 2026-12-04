@@ -280,6 +280,7 @@ pub(super) fn emit_typed_expr_rules(
 
     emit_scoped_expr_family(out, "", &top_typing, true, true);
     emit_scoped_expr_family(out, "sc_", &top_typing, true, false);
+    super::select_scoping::emit_bounded_predicates(out, "sc_", &top_typing);
     emit_agg_expr_rules(out, "", "sc_", &top_typing);
 
     let has_arith_col =
@@ -305,7 +306,6 @@ pub(super) fn emit_typed_expr_rules(
     }
     subq_grp_parts.push("subq_sc_func");
     subq_grp_parts.push("CAST_OPEN sc_arg1_value K_AS type_name \")\"");
-    subq_grp_parts.push("\"(\" subq_sc_grp \")\"");
 
     emit_subquery_comparison(out, "subq_cmp", subq_bool_head, "subq_add", "subq_expr");
     emit_subquery_comparison(
@@ -323,13 +323,16 @@ pub(super) fn emit_typed_expr_rules(
             "subq_atom\t: literal_value | function_call{str_piece}{col_piece} | \"(\" subq_flat_expr \")\" | CAST_OPEN arg1_value K_AS type_name \")\"\n",
             "subq_sc_flat_atom : literal_value | subq_sc_func{col_piece} | CAST_OPEN sc_arg1_value K_AS type_name \")\"\n",
             "subq_sc_atom\t: literal_value | subq_sc_func{col_piece} | \"(\" subq_sc_flat_expr \")\" | CAST_OPEN sc_arg1_value K_AS type_name \")\"\n",
-            "subq_sc_grp\t: {grp_rhs}"
+            "subq_sc_grp\t: subq_sc_grp_leaf | \"(\" subq_sc_grp_leaf \")\" | \"(\" \"(\" subq_sc_grp_leaf \")\" \")\"\nsubq_sc_grp_leaf: {grp_rhs}"
         ),
         subq_sc_func = subq_sc_func_rhs,
         str_piece = subq_str_func_piece,
         col_piece = subq_col_piece,
         grp_rhs = subq_grp_parts.join(" | "),
     );
+    for scope in ["subq_", "subq_sc_"] {
+        super::select_scoping::emit_bounded_predicate(out, &format!("{scope}expr"), &format!("{scope}cmp"), &format!("{scope}cmp_test"));
+    }
 }
 
 pub(super) fn emit_subquery_comparison(
@@ -339,5 +342,5 @@ pub(super) fn emit_subquery_comparison(
     value: &str,
     list_item: &str,
 ) {
-    let _ = writeln!(out, "{rule}: {bool_head}{value} ( cmp_op {value} | IS_PRED | LIKE_OP {value} | BETWEEN_OP {value} K_AND {value} | IN_OP {list_item} ( \",\" {list_item} )* \")\" )?");
+    let _ = writeln!(out, "{rule}: {bool_head}{value} {rule}_tail?\n{rule}_test: {bool_head}{value} {rule}_tail | K_TRUE | K_FALSE\n{rule}_tail: cmp_op {value} | IS_PRED | LIKE_OP {value} | BETWEEN_OP {value} K_AND {value} | IN_OP {list_item} ( \",\" {list_item} )* \")\"");
 }

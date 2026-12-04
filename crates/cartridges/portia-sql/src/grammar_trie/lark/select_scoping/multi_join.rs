@@ -16,7 +16,7 @@ use super::super::numeric_exprs::{
     column_homonym_key, partition_columns_by_homonym, SelectExprColumnPartition,
 };
 use super::expr_family::{emit_agg_expr_rules, emit_expr_family};
-use super::mealy_heads::{emit_from_tails_ord_and_core, emit_integrated_join_mealy_select};
+use super::mealy_heads::{emit_from_tails_ord_and_core, emit_integrated_join_mealy_select, OrderedEnd};
 use super::using_pairs::emit_shared_using_pair_rules;
 use super::{
     AllSchemasUsing, CompiledReadRelationSpec, DiscoveredUsingPair, QualifiedColumnRules,
@@ -315,9 +315,9 @@ pub(super) fn emit_homonym_qualified_join_rules(
 
     let typed_shared = match all_schemas_using {
         Some(AllSchemasUsing::TypedShared(s)) => Some(s),
-        _ => None,
+        Some(AllSchemasUsing::EmptySchemaFallback(_)) | None => None,
     };
-    use super::analytical::joins::CatalogHops;
+    use super::analytical::joins::{CatalogHops, ClosedSelfPair};
     let ordinary = "jn_join_constraint";
     if multi_table_available && !wide_read {
         join_clause_branches.extend(CatalogHops::Ordinary(ordinary).emit(
@@ -344,10 +344,14 @@ pub(super) fn emit_homonym_qualified_join_rules(
             join_clause_branches.push(pair.clone());
         }
         if multi_table_available {
-            let closed = Some((pair.as_str(), rel.allowed_single));
+            let closed = ClosedSelfPair {
+                source: pair,
+                relation_index: index,
+            };
             let name = format!("jn_self_source_{index}");
-            join_clause_branches
-                .extend(CatalogHops::Ordinary(ordinary).emit(out, &name, rel_specs, false, closed));
+            join_clause_branches.extend(CatalogHops::Ordinary(ordinary).emit(
+                out, &name, rel_specs, false, Some(&closed),
+            ));
         }
     }
 
@@ -368,7 +372,9 @@ pub(super) fn emit_homonym_qualified_join_rules(
         Some(AllSchemasUsing::EmptySchemaFallback(u_clause)) if discovered_pairs.is_empty() => {
             format!("K_ON jn_sc_expr | {u_clause}")
         }
-        _ => "K_ON jn_sc_expr".to_string(),
+        Some(AllSchemasUsing::EmptySchemaFallback(_) | AllSchemasUsing::TypedShared(_)) | None => {
+            "K_ON jn_sc_expr".to_string()
+        }
     };
 
     if !wide_read {
@@ -406,6 +412,7 @@ pub(super) fn emit_homonym_qualified_join_rules(
             "jn_agg_ordering_term",
             "jn_ordering_term",
             false,
+            OrderedEnd::OrderOrCompound,
         );
         None
     };
@@ -445,7 +452,15 @@ pub(super) fn emit_homonym_qualified_join_rules(
             format!("( {physical} | aj_from_{kind}{suffix} )")
         };
         let existing = if bounded {
-            let plain = if ending == "ord" { "pn_ordered" } else { "pn_core" };
+            // CTEs share the ordered physical projection. Only a root SELECT
+            // can spend the statement's compound tail on this physical arm.
+            let plain = if ending == "core" {
+                "pn_core"
+            } else if analytical_aliases {
+                "pn_ordered | pn_core compound_tail"
+            } else {
+                "pn_ordered"
+            };
             let other = format!("{name}_unqualified");
             let _ = writeln!(out, "{name}: {plain} | {other}");
             other

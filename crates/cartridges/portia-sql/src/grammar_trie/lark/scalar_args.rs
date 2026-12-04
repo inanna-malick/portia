@@ -19,7 +19,7 @@ pub(super) fn emit_scalar_args(
     allow_aggregate: bool,
     allow_dialect_calls: bool,
 ) {
-    let projection = if scope == "sc_" || (scope.ends_with("_sc_") && typing.physical_scope == Some(super::select_scoping::PhysicalScope::WideFrame)) { Projection::Scoped } else { Projection::None };
+    let projection = if scope == "sc_" || (scope.ends_with("_sc_") && matches!(typing.physical_scope, Some(super::select_scoping::PhysicalScope::WideFrame(_)))) { Projection::Scoped } else { Projection::None };
     emit_args(out, scope, typing, allow_aggregate, allow_dialect_calls, 1, projection);
 }
 
@@ -69,10 +69,6 @@ fn emit_args(
             let operand = if strict { "num" } else { "value" };
             measures.push(format!("count_open ( \"*\" | K_DISTINCT? {scalar}value ) \")\" | agg_open K_DISTINCT? {scalar}{operand} \")\""));
         }
-        let mut dates = String::from("pg_temporal_literal");
-        if typing.non_num_col_ref_rhs.is_some() {
-            let _ = write!(dates, " | {scope}non_num_col_ref");
-        }
         if depth == 0 {
             let _ = writeln!(out, "{arg}text: {text_leaf}");
         }
@@ -112,18 +108,26 @@ fn emit_args(
             }
             if allow_dialect_calls {
                 let date_input = if strict { "date" } else { "value" };
-                let _ = write!(dates, " | temporal_prefix {inner}{date_input} temporal_end");
                 measures.push(format!("temporal_prefix {inner}{date_input} temporal_end | json_open {inner}{generic} \",\" json_key \")\""));
             }
-            dates.push_str(&format!(
-                " | CAST_OPEN {inner}value K_AS PG_TEMPORAL_CAST \")\""
-            ));
         }
-        let _ = writeln!(
-            out,
-            "{arg}date: {dates} | \"(\" {arg}date \")\" | {arg}date_case"
-        );
-        let _ = writeln!(out, "{arg}num: ADD_OP? {arg}num_atom ( arg_arith_op {arg}num_atom )*\n{arg}num_atom: {} | \"(\" {arg}num \")\" | {arg}num_case", measures.join(" | "));
+        // Only PostgreSQL has a separate typed temporal operand. SQLite and
+        // MySQL temporal functions consume the ordinary value at the same depth.
+        if strict {
+            let mut dates = String::from("pg_temporal_literal");
+            if typing.non_num_col_ref_rhs.is_some() {
+                let _ = write!(dates, " | {scope}non_num_col_ref");
+            }
+            if depth > 0 {
+                let inner = format!("{scope}arg{}_", depth - 1);
+                if allow_dialect_calls {
+                    let _ = write!(dates, " | temporal_prefix {inner}date temporal_end");
+                }
+                let _ = write!(dates, " | CAST_OPEN {inner}value K_AS PG_TEMPORAL_CAST \")\"");
+            }
+            let _ = writeln!(out, "{arg}date_leaf: {dates} | {arg}date_case\n{arg}date: {arg}date_leaf | \"(\" {arg}date_leaf \")\" | \"(\" \"(\" {arg}date_leaf \")\" \")\"");
+        }
+        let _ = writeln!(out, "{arg}num: ADD_OP? {arg}num_atom ( arg_arith_op {arg}num_atom )*\n{arg}num_leaf: {} | {arg}num_case\n{arg}num_inside: {arg}num_leaf | \"(\" ADD_OP? {arg}num_leaf ( arg_arith_op {arg}num_leaf )* \")\"\n{arg}num_atom: {arg}num_leaf | \"(\" ADD_OP? {arg}num_inside ( arg_arith_op {arg}num_inside )* \")\"", measures.join(" | "));
         let mut values = measures;
         let budget = SubqueryBudget::for_remaining_calls(depth);
         let query_prefix = budget.prefix();
@@ -149,7 +153,7 @@ fn emit_args(
             } else {
                 String::new()
             };
-            let _ = writeln!(out, "{arg}bool: K_NOT? ( K_TRUE | K_FALSE | K_NULL | {scope}bool_col_ref ( ( \"=\" | \"!=\" | \"<>\" ) {arg}bool | IS_PRED )? | \"(\" {arg}bool \")\"{calls} )");
+            let _ = writeln!(out, "{arg}bool: K_NOT? ( {arg}bool_leaf | \"(\" {arg}bool_leaf \")\" | \"(\" \"(\" {arg}bool_leaf \")\" \")\" )\n{arg}bool_leaf: ( K_TRUE | K_FALSE | K_NULL | {scope}bool_col_ref ( ( \"=\" | \"!=\" | \"<>\" ) {arg}bool | IS_PRED )?{calls} )");
         }
         if strict && depth > 0 {
             let inner = format!("{scope}arg{}_", depth - 1);
@@ -168,7 +172,7 @@ fn emit_args(
             .collect::<Vec<_>>()
             .join(" | ");
         if max_depth == 2 {
-            values.push(query_atoms);
+            values.push(query_atoms.clone());
         }
         let nonliteral = values[1..].join(" | ");
         // At a punctuation boundary the tokenizer speculates through several operators and
@@ -180,26 +184,16 @@ fn emit_args(
         } else {
             format!("( arg_arith_op {arg}atom )*")
         };
-        let predicate = format!("K_NOT? {arg}arith {arg}cmp_tail?");
-        let (conjunctions, disjunctions) = if depth == 2 && projection {
-            // The physical field cursor often holds all candidate FROM frames.
-            // Delay the second and third boolean operators until the first is read.
-            for (name, term) in [
-                ("conjunction", format!("K_AND {predicate}")),
-                ("disjunction", format!("K_OR {arg}and")),
-            ] {
-                let _ = writeln!(out, "{arg}{name}: {term}\n{arg}{name}s: ( {arg}{name} ( {arg}{name} {arg}{name}? )? )?");
-            }
-            (format!("{arg}conjunctions"), format!("{arg}disjunctions"))
-        } else {
-            (
-                format!("( K_AND {predicate} ){{0,3}}"),
-                format!("( K_OR {arg}and ){{0,3}}"),
-            )
-        };
-        let value_tail = format!("{arithmetic_tail} {arg}cmp_tail? {conjunctions} {disjunctions}");
+        let value_tail = format!("{arithmetic_tail} {arg}cmp_tail? {arg}value_after");
         let mut comparison = format!("cmp_op {arg}arith");
-        let mut parenthesized = format!(r#""(" {arg}value ")""#);
+        let number_tail = if physical_numbers { " | PHYSICAL_ARITH_NUMBER" } else { "" };
+        for (suffix, operand) in [("flat", "leaf"), ("inside", "inside_atom")] {
+            let _ = writeln!(out, "{arg}{suffix}: ADD_OP? {arg}{operand} ( arg_arith_op {arg}{operand}{number_tail} )*");
+        }
+        let fused_flat = if physical_numbers { format!(r#" | PHYSICAL_PAREN_NUMBER ( arg_arith_op {arg}leaf | PHYSICAL_ARITH_NUMBER )* ")""#) } else { String::new() };
+        let _ = writeln!(out, r#"{arg}leaf: {atoms} | {arg}value_case
+{arg}inside_atom: {arg}leaf | "(" {arg}flat ")"{fused_flat}"#);
+        let mut parenthesized = format!(r#""(" {arg}inside ")""#);
         // The catalog projection competes with table-scoped CTE fields until
         // FROM. Both must consume a comparison and its right operand on the
         // same lexical boundaries for a singleton source to remain possible.
@@ -209,20 +203,21 @@ fn emit_args(
         if physical_numbers {
             let _ = write!(
                 parenthesized,
-                r#" | PHYSICAL_PAREN_NUMBER {value_tail} ")""#
+                r#" | PHYSICAL_PAREN_NUMBER ( arg_arith_op {arg}inside_atom | PHYSICAL_ARITH_NUMBER )* ")""#
             );
         }
-        // Share the NOT/sign transition across speculative FROM frames. The
-        // explicit optional keeps the unsigned operand visible during prefix factoring.
-        let value_prefix = if physical_sqlite {
-            "physical_unary_prefix?"
-        } else {
-            "K_NOT? ADD_OP?"
-        };
-        let _ = writeln!(out, "{arg}value: {value_prefix} {arg}atom {value_tail}\n{arg}and: {predicate} {conjunctions}");
-        let _ = writeln!(out, "{arg}cmp_tail: {comparison} | IS_PRED | BETWEEN_OP {arg}arith K_AND {arg}arith | LIKE_OP {arg}arith ( K_ESCAPE {arg}arith )? | IN_OP ( {scalar} | {arg}value ( \",\" {arg}value )* ) \")\"\n{arg}arith: ADD_OP? {arg}atom {arithmetic_tail}\n{arg}atom: {atoms} | {parenthesized} | {arg}value_case");
+        let predicate = format!("{arg}arith {arg}cmp_tail?");
+        let test = format!("{arg}arith {arg}cmp_tail | K_TRUE | K_FALSE | {query_atoms}");
+        super::select_scoping::emit_scoped_predicate(out, &format!("{arg}value"), &predicate, &test, typing);
+        let _ = writeln!(out, "{arg}cmp_tail: {comparison} | IS_PRED | BETWEEN_OP {arg}arith K_AND {arg}arith | LIKE_OP {arg}arith ( K_ESCAPE {arg}arith )? | IN_OP ( {scalar} | {arg}value ( \",\" {arg}value )* ) \")\"\n{arg}arith: ADD_OP? {arg}atom {arithmetic_tail}\n{arg}atom: {arg}leaf | {parenthesized}");
         if projection && (max_depth == 1 || depth == max_depth) {
-            let _ = writeln!(out, "{arg}projection: K_NOT? ADD_OP? ( {nonliteral} | \"(\" {arg}projection \")\" | {arg}value_case ) {value_tail}");
+            let unary = if physical_sqlite { "physical_unary_prefix?" } else { "K_NOT? ADD_OP?" };
+            let _ = writeln!(out, r#"{arg}proj_leaf: {nonliteral} | {arg}value_case
+{arg}proj_inside: {arg}proj_leaf | "(" ADD_OP? {arg}proj_leaf ( arg_arith_op {arg}leaf{number_tail} )* ")"
+{arg}proj_paren: "(" ADD_OP? {arg}proj_inside ( arg_arith_op {arg}inside_atom{number_tail} )* ")"
+{arg}proj_atom: {arg}proj_leaf | {arg}proj_paren
+{arg}proj_group: "(" ( K_NOT? ADD_OP? {arg}proj_atom {arithmetic_tail} {arg}cmp_tail? {arg}value_group_connect | ( K_NOT ADD_OP? {arg}proj_atom {arithmetic_tail} {arg}cmp_tail? | ADD_OP? {arg}proj_atom {arithmetic_tail} {arg}cmp_tail ) ")" {arg}value_after )
+{arg}projection: {unary} {arg}proj_atom {value_tail} | K_NOT? {arg}proj_group"#);
             if mode == Projection::Catalog && depth == max_depth {
                 // A direct field is consumed by the owner-tracking list. A
                 // computed field may use disclosed columns across several sources.
@@ -236,8 +231,8 @@ fn emit_args(
                 // Consuming a leading column commits to an operator here.
                 // Parentheses and unary signs without additional operands are
                 // also valid computed expressions and use the catalog binder.
-                let nonempty = format!("arg_arith_op {arg}atom {value_tail} | {arg}cmp_tail {conjunctions} {disjunctions} | {arg}conjunction ( {arg}conjunction {arg}conjunction? )? {disjunctions} | {arg}disjunction ( {arg}disjunction {arg}disjunction? )?");
-                let _ = writeln!(out, "{arg}computed: K_NOT? ADD_OP? ( {complex} | \"(\" {arg}projection \")\" | {arg}value_case ) {value_tail} | ( {columns} ) ( {nonempty} ) | ( K_NOT ADD_OP? | ADD_OP ) ( {columns} ) {value_tail}");
+                let nonempty = format!("arg_arith_op {arg}atom {value_tail} | {arg}cmp_tail {arg}value_after | K_AND {arg}value_and | K_OR {arg}value_or");
+                let _ = writeln!(out, "{arg}computed: K_NOT? ADD_OP? ( {complex} | {arg}proj_paren | {arg}value_case ) {value_tail} | K_NOT? {arg}proj_group | ( {columns} ) ( {nonempty} ) | ( K_NOT ADD_OP? | ADD_OP ) ( {columns} ) {value_tail}");
             }
             super::select_scoping::emit_window(
                 out,
@@ -247,7 +242,8 @@ fn emit_args(
                 &format!("{arg}arith"),
             );
         }
-        for result in ["num", "date", "value"] {
+        let case_types: &[&str] = if strict { &["num", "date", "value"] } else { &["num", "value"] };
+        for result in case_types {
             let _ = writeln!(out, "{arg}{result}_case: K_CASE ( WHEN_HEAD | {arg}value K_WHEN ) {arg}value K_THEN {arg}{result} ( K_WHEN {arg}value K_THEN {arg}{result} )* ( K_ELSE {arg}{result} )? K_END");
         }
     }
@@ -262,7 +258,8 @@ pub(super) fn dialect_aggregates(dialect: SqlDialectKind, value: &str, text: &st
     }
 }
 
-pub(super) fn emit_aggregate_args(out: &mut String, scope: &str, scalar: &str, dialect: SqlDialectKind) {
+pub(super) fn emit_aggregate_args(out: &mut String, scope: &str, scalar: &str, typing: &ScopedColumnTyping) {
+    let dialect = typing.dialect;
     let strict = dialect == SqlDialectKind::Postgres;
     for depth in 0..=1 {
         let arg = format!("{scope}d{depth}_agg_");
@@ -279,9 +276,27 @@ pub(super) fn emit_aggregate_args(out: &mut String, scope: &str, scalar: &str, d
             };
             let _ = write!(core, " | NUM_FUNC1_OPEN {inner}measure \")\" | ROUND_OPEN {inner}measure ( \",\" {scalar}arg0_num )? \")\" | CAST_OPEN {inner}inner K_AS {cast} \")\" | NULLIF_OPEN {inner}inner \",\" {inner}arg \")\" | coalesce_open {inner}inner ( \",\" {inner}arg )+ \")\"");
         }
-        let _ = writeln!(out, "{arg}core: {core} | \"(\" {arg}measure \")\" | K_CASE WHEN_HEAD {arg}predicate K_THEN {arg}number ( K_WHEN {arg}predicate K_THEN {arg}number )* ( K_ELSE {arg}number )? K_END");
-        let comparison = format!("K_NOT? {arg}arg ( cmp_op {arg}arg | IS_PRED | BETWEEN_OP {arg}arg K_AND {arg}arg )?");
-        let _ = writeln!(out, "{arg}predicate: {arg}and ( K_OR {arg}and ){{0,2}}\n{arg}and: {comparison} ( K_AND {comparison} ){{0,3}}");
-        let _ = writeln!(out, "{arg}measure: ADD_OP? ( NUMERIC_LITERAL arg_arith_op )? {arg}core ( arg_arith_op {arg}num_atom )*\n{arg}num_atom: {arg}core | pg_non_bool_literal | \"(\" {arg}number \")\"\n{arg}number: {arg}num_atom ( arg_arith_op {arg}num_atom )*\n{arg}inner: {arg}measure ( cmp_op {arg}arg | IS_PRED | BETWEEN_OP {arg}arg K_AND {arg}arg )?\n{arg}arg: ADD_OP? {arg}atom ( arg_arith_op {arg}atom )*\n{arg}atom: literal_value | {arg}core | \"(\" {arg}arg \")\"");
+        let _ = writeln!(out, "{arg}core_leaf: {core} | K_CASE WHEN_HEAD {arg}predicate K_THEN {arg}number ( K_WHEN {arg}predicate K_THEN {arg}number )* ( K_ELSE {arg}number )? K_END");
+        let _ = writeln!(out, "{arg}cmp_tail: cmp_op {arg}arg | IS_PRED | BETWEEN_OP {arg}arg K_AND {arg}arg");
+        let comparison = format!("{arg}arg {arg}cmp_tail?");
+        let test = format!("{arg}arg {arg}cmp_tail | K_TRUE | K_FALSE");
+        super::select_scoping::emit_scoped_predicate(out, &format!("{arg}predicate"), &comparison, &test, typing);
+        for (level, inner) in [("flat_", None), ("inside_", Some("flat_")), ("", Some("inside_"))] {
+            let r = format!("{arg}{level}");
+            let (measure_group, number_group, arg_group) = inner.map_or_else(
+                || (String::new(), String::new(), String::new()),
+                |previous| {
+                    let inner = format!("{arg}{previous}");
+                    (format!(r#" | "(" {inner}measure ")""#), format!(r#" | "(" {inner}number ")""#), format!(r#" | "(" {inner}arg ")""#))
+                },
+            );
+            let _ = writeln!(out, r#"{r}core: {arg}core_leaf{measure_group}
+{r}measure: ADD_OP? ( NUMERIC_LITERAL arg_arith_op )? {r}core ( arg_arith_op {r}num_atom )*
+{r}num_atom: {r}core | pg_non_bool_literal{number_group}
+{r}number: {r}num_atom ( arg_arith_op {r}num_atom )*
+{r}arg: ADD_OP? {r}atom ( arg_arith_op {r}atom )*
+{r}atom: literal_value | {r}core{arg_group}"#);
+        }
+        let _ = writeln!(out, "{arg}inner: {arg}measure ( cmp_op {arg}arg | IS_PRED | BETWEEN_OP {arg}arg K_AND {arg}arg )?");
     }
 }

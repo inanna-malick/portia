@@ -210,6 +210,12 @@ pub(super) fn emit_wildcard_gated_mealy_select(
     let _ = writeln!(out, "{p}mm_{cap}\t: {from_grp_nt}");
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum OrderedEnd {
+    OrderOrCompound,
+    OrderOnly,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_from_tails_ord_and_core(
     out: &mut String,
@@ -223,8 +229,13 @@ pub(super) fn emit_from_tails_ord_and_core(
     agg_ord_nt: &str,
     any_ord_nt: &str,
     emit_wild_req_where: bool,
+    ending: OrderedEnd,
 ) {
     let source = from_target_rhs.map(|target| format!("K_FROM {target} ")).unwrap_or_default();
+    let compound = match ending {
+        OrderedEnd::OrderOrCompound => " | compound_tail",
+        OrderedEnd::OrderOnly => "",
+    };
     emit_bounded_comma_tail(out, &format!("{p}gt"), grp_term_nt, 5);
     emit_bounded_comma_tail(out, &format!("{p}osc"), sc_ord_nt, 4);
     emit_bounded_comma_tail(out, &format!("{p}oag"), agg_ord_nt, 4);
@@ -234,12 +245,13 @@ pub(super) fn emit_from_tails_ord_and_core(
         out,
         concat!(
             "{p}grp_clause\t: K_GROUP K_BY {grp} {p}gt_1 ( K_HAVING {hav} )?\n",
-            "{p}end_sc\t: ( K_ORDER K_BY {osc} {p}osc_1 )? limit_tail? | compound_tail\n",
-            "{p}end_agg\t: ( K_ORDER K_BY {oag} {p}oag_1 )? limit_tail? | compound_tail\n",
+            "{p}end_sc\t: ( K_ORDER K_BY {osc} {p}osc_1 )? limit_tail?{compound}\n",
+            "{p}end_agg\t: ( K_ORDER K_BY {oag} {p}oag_1 )? limit_tail?{compound}\n",
             "{p}order_or_limit\t: ( K_ORDER K_BY {oan} {p}oan_1 )? limit_tail?\n",
-            "{p}end_any\t: {p}order_or_limit | compound_tail\n",
+            "{p}end_any\t: {p}order_or_limit{compound}\n",
             "{p}f_sc_ord\t: {source}( K_WHERE {whr} )? ( {p}grp_clause {p}end_any | {p}end_sc )\n",
             "{p}f_agg_ord\t: {source}( K_WHERE {whr} )? ( {p}grp_clause {p}end_any | ( K_HAVING {ahav} )? {p}end_agg )\n",
+            "{p}f_grp_plain\t: {source}( K_WHERE {whr} )? {p}grp_clause {p}order_or_limit\n",
             "{p}f_grp_ord\t: {source}( K_WHERE {whr} )? {p}grp_clause {p}end_any\n",
             "{p}f_sc_core\t: {source}( K_WHERE {whr} )? {p}grp_clause?\n",
             "{p}f_agg_core\t: {source}( K_WHERE {whr} )? ( {p}grp_clause | ( K_HAVING {ahav} )? )\n",
@@ -254,6 +266,7 @@ pub(super) fn emit_from_tails_ord_and_core(
         osc = sc_ord_nt,
         oag = agg_ord_nt,
         oan = any_ord_nt,
+        compound = compound,
     );
     if emit_wild_req_where {
         let _ = writeln!(
@@ -288,6 +301,7 @@ pub(super) fn emit_fallback_select_rules(out: &mut String) {
         "agg_ordering_term",
         "ordering_term",
         false,
+        OrderedEnd::OrderOrCompound,
     );
     emit_single_head_mealy_select(
         out,

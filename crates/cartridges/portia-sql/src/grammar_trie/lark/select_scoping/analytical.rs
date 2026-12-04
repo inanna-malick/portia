@@ -9,7 +9,7 @@ use super::expr_family::{emit_full_scoped_select_exprs, emit_scoped_expr_family}
 use super::mealy_heads::{emit_bounded_comma_tail, emit_single_head_mealy_select, emit_wildcard_gated_mealy_select};
 use super::{CompiledReadRelationSpec, ScopedColumnTyping, SqlDialectKind, TableSchema, MAX_SELECT_PROJECTION_COLS};
 
-const MAX_JOIN_HOPS: usize = 6;
+pub(super) const MAX_JOIN_HOPS: usize = 4;
 fn qualified_wildcard(wide: bool) -> &'static str {
     if wide { r#"( qualifier_dot "*" | AW_CATALOG_STAR )"# } else { r#"qualifier_dot "*""# }
 }
@@ -23,6 +23,22 @@ fn emit_marked_projection(out: &mut String, prefix: &str, ordinary: &str, marker
         let _ = writeln!(out, "{prefix}_{i}: {marker} {tail}_{i} | {ordinary} \",\" {prefix}_{}", i + 1);
     }
     let _ = writeln!(out, "{prefix}_{MAX_SELECT_PROJECTION_COLS}: {marker}");
+}
+
+/// After the first item of the opposite class, the remaining positions accept either class.
+fn emit_independent_projection(out: &mut String, rule: &str, item: &str, neutral: &str) {
+    let any = format!("( {item} | {neutral} )");
+    let tail = format!("{rule}_both");
+    emit_bounded_comma_tail(out, &tail, &any, MAX_SELECT_PROJECTION_COLS - 2);
+    let _ = writeln!(out, "{rule}: {item} {rule}_i1 | {neutral} {rule}_n1");
+    for (state, same, opposite) in [("i", item, neutral), ("n", neutral, item)] {
+        for count in 1..MAX_SELECT_PROJECTION_COLS - 1 {
+            let next = count + 1;
+            let _ = writeln!(out, "{rule}_{state}{count}: \",\" ( {opposite} {tail}_{count} | {same} {rule}_{state}{next} )");
+        }
+        let last = MAX_SELECT_PROJECTION_COLS - 1;
+        let _ = writeln!(out, "{rule}_{state}{last}: \",\" {opposite}");
+    }
 }
 
 pub(super) fn emit_grouped_field(out: &mut String, prefix: &str, family: &str) {
@@ -157,7 +173,8 @@ fn emit_aliased_physical_join(
         } else {
             let base = joins::Sources {
                 bare: true,
-                other: Some("anal_aliased_rel"),
+                aliased: true,
+                other: None,
             };
             joins::Chain {
                 first: base,
@@ -186,10 +203,7 @@ fn emit_aliased_physical_join(
 {scope}_independent: K_SELECT SELECT_MODIFIER? ( {scope}_sc_independent {scope}_from_sc | {scope}_agg_independent {scope}_from_agg )"#
         );
         for (class, item) in [("sc", "sc_res_col"), ("agg", "agg_res_col")] {
-            let _ = writeln!(
-                out,
-                r#"{scope}_{class}_independent: ( {scope}_neutral ( "," {scope}_neutral )* "," {expr}_{item} | {expr}_{item} ( "," {expr}_{item} )* "," {scope}_neutral ) ( "," ( {expr}_{item} | {scope}_neutral ) )*"#
-            );
+            emit_independent_projection(out, &format!("{scope}_{class}_independent"), &format!("{expr}_{item}"), &format!("{scope}_neutral"));
         }
         emit_single_head_mealy_select(
             out,
@@ -302,16 +316,14 @@ pub(super) fn emit_analytical_select(
         } else if !scoped_catalog && join_columns.is_some() {
             // The unaliased JOIN family requires qualification for column homonyms,
             // throughout the calculation, ON predicate, grouping and sort keys.
-            // This family also occurs inside compound arms. Its end may take the
-            // original single strict compound, independent of the outer arm count.
             let grouped_source = if wide_read && distinct_joins {
-                "( jn_f_grp_ord | jn_f_grp_core compound_operator select_core limit_tail? | aj_from_grp )"
+                "( jn_f_grp_plain | aj_from_grp )"
             } else if wide_read {
-                "( jn_f_grp_ord | jn_f_grp_core compound_operator select_core limit_tail? )"
+                "jn_f_grp_plain"
             } else if distinct_joins {
-                "( jn_f_grp_core ( jn_order_or_limit | compound_operator select_core limit_tail? ) | aj_from_grp )"
+                "( jn_f_grp_core jn_order_or_limit | aj_from_grp )"
             } else {
-                "jn_f_grp_core ( jn_order_or_limit | compound_operator select_core limit_tail? )"
+                "jn_f_grp_core jn_order_or_limit"
             };
             emit_grouped_calculation(out, "join_group_calc", "jn_", grouped_source);
             " | join_group_calc_stmt"
@@ -325,32 +337,34 @@ pub(super) fn emit_analytical_select(
     }
     let projection = if has_catalog_columns { " | catalog_projection_stmt" } else { "" };
     let alias = if scoped_catalog { " | catalog_named_alias_stmt" } else { "" };
-    let _ = writeln!(out, "anal_non_core: anal_base_stmt | anal_base_independent | anal_derived_stmt | anal_derived_independent{projection}{alias}");
+    let _ = writeln!(out, "anal_flat_non_core: anal_base_stmt | anal_base_independent{projection}{alias}\nanal_non_core: anal_flat_non_core | anal_derived_stmt | anal_derived_independent");
     // INSERT…SELECT mounts the analytical entry directly, without the root JOIN head.
     let dml_join = if has_catalog_columns && distinct_joins && integrated_join_head { " | aj_stmt" } else { "" };
-    let _ = writeln!(out, "analytical_select: anal_standalone | anal_non_core | anal_compound{dml_join}");
+    let _ = writeln!(out, "analytical_without_with: anal_scalar_row | anal_non_core | anal_nested_compound | anal_compound{dml_join}\nanalytical_select: analytical_without_with | WITH_HEAD anal_with_body");
     out.push_str(concat!(
         "anal_standalone: anal_scalar_row | WITH_HEAD anal_with_body\n",
         // The ordered root already parses the strict first arm. Its final
         // FROM state decides between ORDER/LIMIT and this compound suffix.
-        "analytical_root_select: anal_standalone | anal_non_core anal_compound_suffix?\n",
+        "analytical_root_select: anal_standalone | anal_nested_compound | anal_non_core anal_compound_suffix?\n",
+        "anal_nested_compound: anal_derived_compound_stmt | anal_derived_compound_independent\n",
         "anal_plain_stmt: anal_non_core | select_core\n",
         "anal_compound: anal_plain_stmt anal_compound_suffix\n",
-        "anal_compound_suffix: ( COMPOUND_OP anal_plain_stmt ){1,3}\n",
-        "anal_derived_rel: \"(\" (anal_plain_stmt | anal_compound) \")\" anal_alias?\n",
-        "anal_scalar_row: K_SELECT anal_scalar_item ( \",\" anal_scalar_item )*\n",
-        "anal_scalar_item: scalar_subquery ( arg_arith_op ( scalar_subquery | literal_value ) )* col_alias_opt\n",
+        "anal_flat_source_stmt: anal_flat_non_core | select_core\n",
+        "anal_flat_compound: anal_flat_source_stmt anal_compound_suffix\n",
+        "anal_compound_suffix: COMPOUND_OP ( anal_flat_non_core | select_core limit_tail? )\n",
+        "anal_derived_rel: \"(\" anal_flat_source_stmt \")\" anal_alias?\nanal_derived_compound_rel: \"(\" anal_flat_compound \")\" anal_alias?\n",
+        "anal_scalar_row: K_SELECT anal_scalar_item ( \",\" anal_scalar_item ){0,9}\n",
+        "anal_scalar_item: scalar_subquery ( arg_arith_op ( scalar_subquery | literal_value ) ){0,4} col_alias_opt\n",
         "CROSS_JOIN: /[ \\n]{1,4}(?:CROSS[ \\n]{1,4}JOIN|cross[ \\n]{1,4}join)[ \\n]{1,4}/\n",
         "anal_aliased_rel: table_name anal_alias\n",
-        "CTE_NAME: IDENTIFIER & /[a-z_][a-z_0-9]*|[A-Z_][A-Z_0-9]*/\n",
-        "anal_cte_cols: \"(\" any_name ( \",\" any_name )* \")\"\n",
+        "CTE_NAME: ( IDENTIFIER & /[a-z_][a-z_0-9]*|[A-Z_][A-Z_0-9]*/ ) & ~SCHEMA_TABLE_IDENT\n",
+        "anal_cte_cols: \"(\" any_name ( \",\" any_name ){0,9} \")\"\n",
         "anal_first_cte: CTE_NAME anal_first_cte_body\n",
         "anal_cte: CTE_NAME anal_cte_body\n",
         "anal_cte_body: ( CTE_AS_OPEN anal_def_stmt | anal_cte_cols CTE_AS_OPEN anal_body_stmt ) \")\"\n",
         "anal_alias: K_AS IDENTIFIER | IMPLICIT_ALIAS\n",
         "anal_base_rel: table_name anal_alias?\n",
         "anal_body_rel: (table_name | CTE_NAME) anal_alias?\n",
-        "ANAL_OPEN_CTE: CTE_NAME & ~SCHEMA_TABLE_IDENT\n",
         "anal_first_scalar: physical_col | ( physical_sc_select_value | literal_value ) K_AS any_name\n",
         "anal_first_aggregate: physical_agg_proj_expr K_AS any_name\n",
         "anal_def_scalar: anal_col | ( anal_sc_select_value | literal_value ) K_AS any_name\n",
@@ -364,6 +378,8 @@ pub(super) fn emit_analytical_select(
     let cte_source = if wide_read { "aw_ctesingle_where_only" } else { "anal_body_rel ( K_WHERE anal_sc_expr )?" };
     let _ = writeln!(out, r#"anal_cte_scalar: K_SELECT SELECT_MODIFIER? ( anal_col | count_open ( "*" | K_DISTINCT? anal_col ) ")" | agg_open K_DISTINCT? anal_col ")" ) col_alias_opt K_FROM {cte_source}"#);
     let (physical_first, named_first) = if scoped_catalog && relations.len() >= 2 {
+        // Both physical CTE heads may sort and limit their results. Only
+        // the outer WITH query has a compound continuation.
         (" | nested_cte | pn_cte", "( anal_named_stmt | pn_ordered )")
     } else if scoped_catalog {
         (" | nested_cte", "anal_named_stmt")
@@ -374,9 +390,6 @@ pub(super) fn emit_analytical_select(
     if has_catalog_columns {
         out.push_str(concat!(
             "anal_inner_head: K_SELECT SELECT_MODIFIER?\n",
-            "anal_inner_pred: anal_inner_term ( BOOL_LOGIC_OP anal_inner_term )*\n",
-            "anal_inner_term: K_NOT? ( anal_inner_cmp | EXISTS_OPEN anal_inner_exists \")\" | \"(\" anal_inner_pred \")\" )\n",
-
             "anal_inner_group: K_GROUP K_BY anal_inner_value ( \",\" anal_inner_value )*\n",
             "anal_inner_value_key: anal_inner_value SORT_DIR?\n",
             "anal_inner_agg_key: anal_inner_agg SORT_DIR?\n",
@@ -385,12 +398,13 @@ pub(super) fn emit_analytical_select(
             "anal_inner_order: K_ORDER K_BY anal_inner_key ( \",\" anal_inner_key )*\n",
             "anal_inner_key: anal_inner_value_key | anal_inner_agg_key\n",
         ));
+        super::emit_bounded_predicate(out, "anal_inner_pred", r#"anal_inner_cmp | EXISTS_OPEN anal_inner_exists ")""#, r#"anal_inner_value anal_inner_cmp_tail | EXISTS_OPEN anal_inner_exists ")" | K_TRUE | K_FALSE"#);
         let _ = writeln!(out, r#"anal_inner_item: anal_inner_value | "*" | {}"#, qualified_wildcard(fused));
         if !wide_read {
-        let inner = joins::Sources { bare: true, other: Some("anal_aliased_rel | anal_derived_rel") };
+        let inner = joins::Sources { bare: true, aliased: true, other: None };
         joins::Chain { first: inner, later: inner, alias: joins::RequiredAlias::Second, constraint: "( K_ON anal_inner_pred | anal_using )", cross: false, max: MAX_JOIN_HOPS }
             .emit(out, "anal_inner_joined", relations);
-        out.push_str("anal_inner_source: anal_aliased_rel | anal_derived_rel | anal_inner_joined\n");
+        out.push_str("anal_inner_source: anal_aliased_rel | anal_inner_joined\n");
         }
         let aggregates = super::super::scalar_args::dialect_aggregates(dialect, "anal_inner_value", "anal_inner_value");
         let _ = writeln!(out, r#"anal_inner_agg: count_open ( "*" | K_DISTINCT? anal_inner_value ) ")" | agg_open K_DISTINCT? anal_inner_value ")"{aggregates} | coalesce_open anal_inner_agg ( "," ( literal_value | anal_inner_agg ) )+ ")""#);
@@ -407,7 +421,7 @@ pub(super) fn emit_analytical_select(
             let _ = writeln!(out, "{scope}_scalar: anal_inner_head ( anal_inner_value col_alias_opt {scope}_from ( anal_inner_group anal_inner_order? | anal_inner_value_order )? | anal_inner_agg col_alias_opt {scope}_from ( anal_inner_group anal_inner_order? | anal_inner_agg_order )? | anal_inner_group_agg col_alias_opt {scope}_from anal_inner_group anal_inner_order? ) limit_tail?");
             let _ = writeln!(out, "{scope}_exists: anal_inner_head anal_inner_item ( \",\" anal_inner_item ){{0,5}} {scope}_from");
         }
-        out.push_str("anal_inner_cmp: anal_inner_value ( cmp_op anal_inner_value | IS_PRED | LIKE_OP anal_inner_value | BETWEEN_OP anal_inner_value K_AND anal_inner_value | IN_OP ( anal_inner_scalar | anal_inner_value ( \",\" anal_inner_value )* ) \")\" )?\n");
+        out.push_str("anal_inner_cmp: anal_inner_value anal_inner_cmp_tail?\nanal_inner_cmp_tail: cmp_op anal_inner_value | IS_PRED | LIKE_OP anal_inner_value | BETWEEN_OP anal_inner_value K_AND anal_inner_value | IN_OP ( anal_inner_scalar | anal_inner_value ( \",\" anal_inner_value )* ) \")\"\n");
     }
     let keywords = sqlparser::keywords::RESERVED_FOR_TABLE_ALIAS
         .iter()
@@ -419,45 +433,17 @@ pub(super) fn emit_analytical_select(
         "IMPLICIT_ALIAS: /[ \\n]/ (IDENTIFIER & ~/(?i-u:{keywords})/)"
     );
     let wildcard_seen = relations.iter().any(|rel| rel.unscoped_wildcard_seen);
-    let mut with_bodies = vec!["anal_first_cte ( \",\" anal_cte ){0,2} anal_body_stmt".to_owned()];
     if scoped_catalog {
-        named::emit(out, relations, &mut with_bodies);
+        named::emit(out, relations);
     }
-    if wildcard_seen {
-        let mut seen_names = Vec::new();
-        let case = if dialect == SqlDialectKind::MySql { "-u" } else { "i-u" };
-        let _ = writeln!(out, "anal_shadow_projection: K_SELECT SELECT_MODIFIER? anal_sc_res_col ( \",\" anal_sc_res_col ){{0,{}}} K_FROM", MAX_SELECT_PROJECTION_COLS - 1);
-        for (ordinal, rel) in relations.iter().enumerate().filter(|(_, rel)| rel.unscoped_wildcard_seen) {
-            let index = rel.schema_idx;
-            let name = schemas[index].table_name.as_str();
-            if name.is_empty() || !name.bytes().all(|ch| ch.is_ascii_alphanumeric() || ch == b'_')
-                || crate::TableName::from_value_and_quote_style(name, None, dialect) != crate::TableName::for_dialect(name, dialect)
-            {
-                continue;
-            }
-            seen_names.push(name);
-            let ident = format!("SHADOW_CTE_{index}");
-            let _ = writeln!(out, "{ident}: CTE_NAME & /(?{case}:{name})/");
-            let first = format!("{ident} anal_first_cte_body");
-            let later = format!("{ident} anal_cte_body");
-            let _ = writeln!(out, "anal_declares_{index}: {first} ( \",\" anal_cte ){{0,2}} | anal_first_cte \",\" ( {later} ( \",\" anal_cte )? | anal_cte \",\" {later} )");
-            let ending = if wide_read {
-                format!("( {ident} | {} ) ( aw_end::{:#x} | aw_shadow_alias_end )", rel.tbl_term_name, 1u64 << ordinal)
-            } else {
-                format!("({ident} | {}) anal_alias? anal_body_end", rel.tbl_term_name)
-            };
-            with_bodies.push(format!("anal_declares_{index} anal_shadow_projection {ending}"));
-        }
-        out.push_str("ANAL_UNSEEN_NAME: CTE_NAME");
-        if !seen_names.is_empty() {
-            let _ = write!(out, " & ~/(?{case}:{})/", seen_names.join("|"));
-        }
-        out.push('\n');
+    out.push_str("anal_with_body: anal_first_cte ( \",\" anal_cte ){0,2} anal_with_query\nanal_with_query: anal_with_arm ( COMPOUND_OP anal_with_arm )?\nanal_with_arm: anal_body_stmt | anal_body_independent\n");
+    if !wide_read {
+        out.push_str("anal_derived_hops: anal_first_joined_1::0\n");
     }
-    let _ = writeln!(out, "anal_with_body: {}", with_bodies.join(" | "));
     for (scope, relation) in [
         ("base", "anal_aliased_rel"),
         ("derived", "anal_derived_rel"),
+        ("derived_compound", "anal_derived_compound_rel"),
         ("body", "anal_body_rel"),
         ("first", "anal_base_rel"),
         ("named", "anal_base_rel"),
@@ -482,47 +468,40 @@ pub(super) fn emit_analytical_select(
         let order = format!("K_ORDER K_BY {order_key} ( \",\" {order_key} )*");
         if !wide_read { let _ = writeln!(out, "{prefix}end: ({order} limit_tail? | limit_tail)?"); }
         let post_join = format!("{filter} ({group})? {prefix}end | {group} {prefix}end | {order} limit_tail? | limit_tail");
-        // An alias shadows its physical table name. Only bare catalog names
-        // consume occupancy bits; open CTE names are resolved by the binder.
-        let joined_source = format!("{prefix}joined");
-        let multiple = scope != "base";
-        if multiple && !wide_read {
-            let catalog_or_cte = matches!(scope, "body" | "def");
-            let first = joins::Sources {
-                bare: scope != "derived",
-                other: Some(match scope {
-                    "derived" => "anal_derived_rel",
-                    _ if catalog_or_cte => "anal_aliased_rel | ANAL_OPEN_CTE anal_alias?",
-                    _ => "anal_aliased_rel",
-                }),
-            };
-            let later = joins::Sources {
+        // CTE sources consume no physical occurrence in this SELECT frame.
+        let joined_source = match scope {
+            "body" | "def" => "anal_body_joined",
+            "named" => "anal_named_joined",
+            _ => "anal_first_joined",
+        };
+        if matches!(scope, "body" | "named" | "first") && !wide_read {
+            let physical = joins::Sources {
                 bare: true,
-                other: Some(match scope {
-                    "derived" => "anal_aliased_rel | anal_derived_rel",
-                    _ if catalog_or_cte => "anal_aliased_rel | ANAL_OPEN_CTE anal_alias?",
-                    _ => "anal_aliased_rel",
-                }),
+                aliased: true,
+                other: (scope == "body").then_some("CTE_NAME anal_alias?"),
             };
             joins::Chain {
-                first,
-                later,
+                first: physical,
+                later: physical,
                 alias: joins::RequiredAlias::None,
                 constraint: &format!("( K_ON {predicate}{using} )"),
                 cross: true,
                 max: MAX_JOIN_HOPS,
             }
-            .emit(out, &joined_source, relations);
+            .emit(out, joined_source, relations);
         }
-        let source = if multiple {
-            format!("( {relation} | {joined_source} )")
-        } else {
-            relation.to_owned()
+        let multiple = scope != "base";
+        let source = match scope {
+            "base" => relation.to_owned(),
+            // The derived source occupies no physical-table bits. Resume at the
+            // same first physical hop, keeping the compound entitlement in its caller.
+            "derived" | "derived_compound" => format!("{relation} anal_derived_hops?"),
+            _ => format!("( {relation} | {joined_source} )"),
         };
         let wide_source = match scope {
             "base" => "alias",
             "first" | "named" => "phys",
-            "derived" => "derived",
+            "derived" | "derived_compound" => scope,
             _ => "body",
         };
         if wide_read {
@@ -557,7 +536,7 @@ pub(super) fn emit_analytical_select(
         } else {
             ("anal_sc_res_col", "anal_agg_res_col", "anal_res_col")
         };
-        if matches!(scope, "base" | "body" | "derived") {
+        if matches!(scope, "base" | "body" | "derived" | "derived_compound") {
             // A literal or scalar subquery is independent of the outer row. The
             // first row-dependent item determines whether an ungrouped aggregate is legal.
             let source = if scope == "base" {
@@ -565,18 +544,20 @@ pub(super) fn emit_analytical_select(
             } else {
                 &source
             };
-            let _ = writeln!(
-                out,
-                "{prefix}neutral: ( literal_value | {family}_sc_query_scalar ) col_alias_opt"
-            );
+            // These lists end before FROM. All three open analytical scopes
+            // use identical scalar, aggregate and neutral fields.
+            let fields = if scope == "base" { "anal_base_" } else { "anal_body_" };
+            if matches!(scope, "body" | "base") {
+                let _ = writeln!(out, "{fields}neutral: ( literal_value | {family}_sc_query_scalar ) col_alias_opt");
+                for (class, item) in [("sc", scalar), ("agg", aggregate)] {
+                    emit_independent_projection(out, &format!("{fields}{class}_independent"), item, &format!("{fields}neutral"));
+                }
+            }
             if wide_read {
                 let source = if scope == "base" { "one" } else { wide_source };
-                let _ = writeln!(out, "{prefix}independent: K_SELECT SELECT_MODIFIER? ( {prefix}sc_independent K_FROM aw_{source}_s | {prefix}agg_independent K_FROM aw_{source}_a )");
+                let _ = writeln!(out, "{prefix}independent: K_SELECT SELECT_MODIFIER? ( {fields}sc_independent K_FROM aw_{source}_s | {fields}agg_independent K_FROM aw_{source}_a )");
             } else {
-                let _ = writeln!(out, "{prefix}independent: K_SELECT SELECT_MODIFIER? ( {prefix}sc_independent K_FROM {source} {prefix}tail | {prefix}agg_independent K_FROM {source} ({filter})? ( {group} | K_HAVING {family}_agg_having_expr )? {prefix}end )");
-            }
-            for (class, item) in [("sc", scalar), ("agg", aggregate)] {
-                let _ = writeln!(out, "{prefix}{class}_independent: ( {prefix}neutral ( \",\" {prefix}neutral )* \",\" {item} | {item} ( \",\" {item} )* \",\" {prefix}neutral ) ( \",\" ( {item} | {prefix}neutral ) )*");
+                let _ = writeln!(out, "{prefix}independent: K_SELECT SELECT_MODIFIER? ( {fields}sc_independent K_FROM {source} {prefix}tail | {fields}agg_independent K_FROM {source} ({filter})? ( {group} | K_HAVING {family}_agg_having_expr )? {prefix}end )");
             }
         }
         if matches!(scope, "base" | "body") && wildcard_seen {
@@ -586,7 +567,7 @@ pub(super) fn emit_analytical_select(
                 .map(|rel| rel.tbl_term_name.as_str())
                 .collect::<Vec<_>>();
             if scope == "body" {
-                unseen.push("ANAL_UNSEEN_NAME");
+                unseen.push("CTE_NAME");
             }
             if wide_read {
                 let _ = write!(out, "{prefix}wild_from: K_FROM aw_{wide_source}_wild");

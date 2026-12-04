@@ -123,17 +123,16 @@ fn missing_column_hints_are_quoted_and_bounded() {
     assert!(error.contains("Unknown column"), "{error}");
     let (_, hint) = error.split_once("; available: ").unwrap();
     assert_eq!(hint, r#""q"."a""b""#);
-    let error = bind_sql_for_dialect(
-        "WITH events AS (SELECT ev_id FROM events) SELECT * FROM events;",
-        SqlDialectKind::Sqlite,
-        Some(&schemas),
-    )
-    .unwrap_err()
-    .to_string();
-    assert!(
-        error.contains("events -> events; rename the CTE"),
-        "{error}"
-    );
+    let self_referential = "WITH events AS (SELECT ev_id FROM events) SELECT * FROM events;";
+    for (catalog, expected) in [
+        (Some(schemas.as_slice()), "CTE `events` shadows physical table"),
+        (None, "Circular non-recursive CTE reference: events -> events"),
+    ] {
+        let error = bind_sql_for_dialect(self_referential, SqlDialectKind::Sqlite, catalog)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(expected), "{error}");
+    }
 }
 
 #[test]
@@ -468,7 +467,7 @@ fn analytical_read_strict_pg_operand_positions() {
     }
     let long_case = format!(
         "CASE {} ELSE FALSE END",
-        "WHEN a.is_active THEN TRUE ".repeat(32)
+        "WHEN a.is_active AND a.score > 0 THEN TRUE ".repeat(3)
     );
     let err = bind_sql_for_dialect(
         &format!("SELECT SUM({long_case}) FROM accounts a;"),
@@ -477,6 +476,7 @@ fn analytical_read_strict_pg_operand_positions() {
     )
     .unwrap_err()
     .to_string();
+    assert!(err.contains("SUM requires a non-BOOLEAN operand"), "{err}");
     let excerpt = err.split('`').nth(1).unwrap();
     assert!(
         excerpt.ends_with('…') && excerpt.chars().count() <= 120,
@@ -643,10 +643,20 @@ fn analytical_read_join_frames_and_cte_shadowing() {
             if dialect == SqlDialectKind::Sqlite { sqlite.query_readonly(sql, SqlQueryBudget::default(), None).unwrap(); }
         }
     }
-    for (sql, ok) in [("WITH accounts AS (SELECT a.acct_id FROM accounts a) SELECT acct_id FROM accounts;", false), ("WITH accounts AS (SELECT a.acct_id FROM main.accounts a) SELECT acct_id FROM accounts;", true)] {
-        assert_eq!(bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(), ok, "{sql}");
-        assert_eq!(sqlite.query_readonly(sql, SqlQueryBudget::default(), None).is_ok(), ok, "{sql}");
+    let unqualified = "WITH accounts AS (SELECT a.acct_id FROM accounts a) SELECT acct_id FROM accounts;";
+    let qualified = "WITH accounts AS (SELECT a.acct_id FROM main.accounts a) SELECT acct_id FROM accounts;";
+    for sql in [unqualified, qualified] {
+        let error = bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)).unwrap_err();
+        assert!(error.to_string().contains("shadows physical table"), "{sql}: {error}");
     }
+    let non_shadowing = "WITH chosen AS (SELECT a.acct_id FROM accounts a) SELECT acct_id FROM chosen;";
+    bind_sql_for_dialect(non_shadowing, SqlDialectKind::Sqlite, Some(&schemas)).unwrap();
+    sqlite.query_readonly(non_shadowing, SqlQueryBudget::default(), None).unwrap();
+
+    assert!(bind_sql_for_dialect(unqualified, SqlDialectKind::Sqlite, None).is_err());
+    bind_sql_for_dialect(qualified, SqlDialectKind::Sqlite, None).unwrap();
+    assert!(sqlite.query_readonly(unqualified, SqlQueryBudget::default(), None).is_err());
+    sqlite.query_readonly(qualified, SqlQueryBudget::default(), None).unwrap();
 }
 
 #[test]

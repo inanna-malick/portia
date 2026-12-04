@@ -1,5 +1,5 @@
 //! Prompt-blind (`∀prompt`) context-free `SELECT` / `JOIN` column scoping, single-head
-//! Mealy projection-list DFA (`Scalar ⊥ Aggregate`, max 12 columns), pair- and chain-scoped
+//! Mealy projection-list DFA (`Scalar ⊥ Aggregate`, max 10 columns), pair- and chain-scoped
 //! `JOIN ... USING (...)` across arbitrary probed relation counts and subqueries, lazy
 //! right-recursive `AND`/`OR`/`GROUP BY`/`ORDER BY` bounds, and Postgres `Boolean` type safety.
 
@@ -27,7 +27,7 @@ use epoch_anti_replay::CompiledReadRelationSpec;
 pub(crate) use epoch_anti_replay::EpochReadScope;
 pub(super) use epoch_anti_replay::QualifiedColumnRules;
 pub(super) use expr_family::{
-    emit_agg_expr_rules, emit_expr_family, emit_scoped_expr_family, emit_window,
+    emit_agg_expr_rules, emit_bounded_predicate, emit_bounded_predicates, emit_scoped_predicate, emit_expr_family, emit_scoped_expr_family, emit_window,
 };
 
 /// Speculate physical FROM membership only while the catalog fits six bits.
@@ -35,7 +35,7 @@ pub(super) const MAX_SCOPED_QUALIFIER_RELATIONS: usize = 6;
 /// Above this size the physical SELECT list shares computed fields across JOIN frames.
 pub(super) const MAX_EXACT_PROJECTION_RELATIONS: usize = 4;
 pub(super) const MAX_PRE_FROM_PER_TABLE_SELECT_RELATIONS: usize = 4;
-pub(super) const MAX_SELECT_PROJECTION_COLS: usize = 12;
+pub(super) const MAX_SELECT_PROJECTION_COLS: usize = 10;
 const MAX_USING_PAIRS: usize = 36;
 const MAX_USING_GROUPS: usize = 8;
 const MAX_USING_UNDECLARED_RELATIONS: usize = 16;
@@ -57,10 +57,12 @@ pub(super) struct ScopedColumnTyping {
 /// After physical FROM resolution, the parser may inherit the selected frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PhysicalScope {
+    /// A shared USING projection inherits the coalesced-key group before FROM.
+    UsingGroup,
     Visible(u8),
-    JoinedFrame,
+    JoinedFrame { occupied: u64 },
     /// Wide catalog: the native argument holds only visible physical names.
-    WideFrame,
+    WideFrame(usize),
     /// A five- or six-table computed projection has not consumed its outer
     /// FROM. Its correlated names are candidates for the completed SQL binder.
     DisclosedCatalog,
@@ -114,14 +116,14 @@ impl ScopedColumnTyping {
             Some(PhysicalScope::Visible(mask)) => {
                 format!("( {ordinary} | nested_{depth}{kind}_{mask} )")
             }
-            Some(PhysicalScope::JoinedFrame) => {
+            Some(PhysicalScope::JoinedFrame { .. }) => {
                 format!("( {ordinary} | pne_nested_{depth}{kind} )")
             }
-            Some(PhysicalScope::WideFrame) => format!("pne_nested_{depth}{kind}"),
+            Some(PhysicalScope::WideFrame(_)) => format!("pne_nested_{depth}{kind}"),
             Some(PhysicalScope::DisclosedCatalog) => {
                 format!("( {ordinary} | nested_{depth}{kind}_catalog )")
             }
-            None => ordinary.to_owned(),
+            None | Some(PhysicalScope::UsingGroup) => ordinary.to_owned(),
         }
     }
 
@@ -592,8 +594,8 @@ pub(super) fn emit_select_scoping_rules(
         }
     );
     out.push_str("limit_tail\t: K_LIMIT NUMERIC_LITERAL ( K_OFFSET NUMERIC_LITERAL )?\n");
-    let suffix = if analytical_root { " | anal_compound_suffix" } else { "" };
-    let _ = writeln!(out, "compound_tail\t: compound_operator select_core limit_tail?{suffix}");
+    let suffix = if analytical_root { "anal_compound_suffix" } else { "compound_operator select_core limit_tail?" };
+    let _ = writeln!(out, "compound_tail\t: {suffix}");
     if rel_specs.len() == 1 && !any_self_fk {
         out.push_str("select_core\t: select_single_core\n");
         single_table::emit_single_table_select_rules(out, &rel_specs, dialect, false, scoped_read, wide_read);

@@ -237,8 +237,13 @@ impl<'a> QueryBinder<'a> {
                     "Duplicate CTE name `{name}` in WITH list"
                 )));
             }
-            if self.schemas.is_some() {
+            if let Some(schemas) = self.schemas {
                 ensure_ident_not_unquoted_reserved(&cte.alias.name, self.dialect, "WITH CTE")?;
+                if find_table_schema(schemas, &name, self.dialect).is_some() {
+                    return Err(SqlBindError::Schema(format!(
+                        "CTE `{name}` shadows physical table; rename the CTE to a distinct identifier"
+                    )));
+                }
                 for column in &cte.alias.columns {
                     ensure_ident_not_unquoted_reserved(
                         column,
@@ -473,12 +478,14 @@ impl<'a> QueryBinder<'a> {
     }
 }
 
-/// Bind a parsed [`sqlparser::ast::Query`] in a single pass under `dialect` and optional `schemas`.
+/// Validate the structure of a parsed [`sqlparser::ast::Query`] and bind it under
+/// `dialect` and optional `schemas`.
 pub fn bind_query_ast(
     query: &Query,
     dialect: SqlDialectKind,
     schemas: Option<&[TableSchema]>,
 ) -> Result<BoundReadQuery, SqlBindError> {
+    super::expr_binder::validate_read_bounds(query)?;
     let mut binder = QueryBinder::new(dialect, schemas);
     let empty_ctes = BTreeMap::new();
     let root_acc = binder.bind_query_scoped(

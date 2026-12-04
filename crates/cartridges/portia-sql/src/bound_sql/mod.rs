@@ -32,7 +32,7 @@ pub use types::{
 };
 
 use dml_binder::{bind_delete_ast, bind_insert_ast, bind_update_ast};
-use expr_binder::{find_table_schema, is_reserved_unquoted_for_dialect};
+use expr_binder::{find_table_schema, is_reserved_unquoted_for_dialect, validate_write_bounds};
 
 fn tokenize_non_ws(dialect: &dyn Dialect, sql: &str) -> Result<Vec<Token>, String> {
     Tokenizer::new(dialect, sql)
@@ -278,6 +278,13 @@ pub fn inspect_sql_for_dialect(
         .map_err(|e| SqlBindError::Syntax(e.to_string()))?;
     if stmts.len() != 1 {
         return Err(SqlBindError::StatementCount(stmts.len()));
+    }
+
+    if matches!(
+        &stmts[0],
+        Statement::Insert(_) | Statement::Update { .. } | Statement::Delete(_)
+    ) {
+        validate_write_bounds(&with, &stmts[0])?;
     }
 
     match &mut stmts[0] {

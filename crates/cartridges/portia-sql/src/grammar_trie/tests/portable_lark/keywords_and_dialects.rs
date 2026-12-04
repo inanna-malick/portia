@@ -289,20 +289,20 @@ fn mixed_case_coexistence_mysql_exact_case_alias_shadowing_and_cte_lexical_scope
     );
 
     for dialect in SqlDialectKind::ALL {
-        let unqualified = "WITH users AS (SELECT id FROM users) SELECT id FROM users;";
-        let physical_read = match dialect {
-            SqlDialectKind::Sqlite => {
-                assert!(validate_completed_sql_against_schemas_for_dialect(
-                    dialect, unqualified, &users_schema,
-                )
-                .unwrap_err()
-                .contains("Circular non-recursive CTE reference: users"));
-                "WITH users AS (SELECT id FROM main.users) SELECT id FROM users;"
-            }
-            SqlDialectKind::Postgres | SqlDialectKind::MySql => unqualified,
-        };
-        validate_completed_sql_against_schemas_for_dialect(dialect, physical_read, &users_schema)
-            .unwrap();
+        for sql in [
+            "WITH users AS (SELECT id FROM users) SELECT id FROM users;",
+            "WITH users AS (SELECT id FROM main.users) SELECT id FROM users;",
+        ] {
+            let error = validate_completed_sql_against_schemas_for_dialect(dialect, sql, &users_schema)
+                .unwrap_err();
+            assert!(error.contains("shadows physical table"), "{dialect}: {sql}: {error}");
+        }
+        validate_completed_sql_against_schemas_for_dialect(
+            dialect,
+            "WITH cte_users AS (SELECT id FROM users) SELECT id FROM cte_users;",
+            &users_schema,
+        )
+        .unwrap();
 
         for bad_sql in [
             "SELECT users.id FROM users AS u;",

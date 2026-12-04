@@ -6,7 +6,7 @@ mod projection;
 
 use super::super::{
     expr_family::emit_full_scoped_select_exprs,
-    mealy_heads::{emit_capped_projection, emit_from_tails_ord_and_core},
+    mealy_heads::{emit_capped_projection, emit_from_tails_ord_and_core, OrderedEnd},
     AllSchemasUsing, CompiledReadRelationSpec, DiscoveredUsingPair, PhysicalScope,
     ScopedColumnTyping, SubqueryBudget, MAX_EXACT_PROJECTION_RELATIONS, MAX_SCOPED_QUALIFIER_RELATIONS,
 };
@@ -69,6 +69,7 @@ struct UsingEdge<'a> {
 
 pub(super) struct Sources<'a> {
     pub frames: BTreeMap<Frame, Vec<String>>,
+    on_frames: BTreeSet<Frame>,
     pub keys: BTreeMap<&'a str, u64>,
 }
 
@@ -126,6 +127,7 @@ impl<'a> Sources<'a> {
             })
             .collect();
         let mut frames = BTreeMap::new();
+        let mut on_frames = BTreeSet::new();
         for (idx, rel) in relations.iter().enumerate() {
             let table = TableIdx::new(idx);
             frames.insert(
@@ -142,6 +144,7 @@ impl<'a> Sources<'a> {
                     merged: 0,
                     self_table: Some(table),
                 };
+                on_frames.insert(frame);
                 let (a, b) = self_aliases(dialect);
                 let t = &rel.tbl_term_name;
                 frames.insert(
@@ -153,8 +156,7 @@ impl<'a> Sources<'a> {
                 );
             }
         }
-        // The existing plain SELECT accepts a base and up to three JOIN hops.
-        for count in 1..4 {
+        for count in 1..=super::super::analytical::MAX_JOIN_HOPS as u32 {
             let prefixes: Vec<_> = frames
                 .keys()
                 .copied()
@@ -189,6 +191,7 @@ impl<'a> Sources<'a> {
                         relation.tbl_term_name
                     );
                     let constraint = format!("{prefix} K_ON pn_pred_{}", next.suffix());
+                    on_frames.insert(next);
                     frames.entry(next).or_default().push(constraint);
                     if let Some(AllSchemasUsing::EmptySchemaFallback(clause)) = shared {
                         frames
@@ -216,7 +219,7 @@ impl<'a> Sources<'a> {
                 }
             }
         }
-        Self { frames, keys }
+        Self { frames, on_frames, keys }
     }
 
     fn emit_sources(&self, out: &mut String, relations: &[CompiledReadRelationSpec], budget: SubqueryBudget) {
@@ -280,7 +283,7 @@ impl Sources<'_> {
             .filter(|f| f.count() >= 2 || analytical && f.eligible(relations))
             .collect();
         if shared_post {
-            emit_post(out, &frames, &operands, dialect);
+            emit_post(out, &frames, &operands, dialect, analytical);
         }
         if relations.len() > MAX_EXACT_PROJECTION_RELATIONS {
             projection::catalog::emit(out, self, &operands, relations, dialect, analytical);
@@ -351,7 +354,8 @@ impl Sources<'_> {
             } else {
                 emit_full_scoped_select_exprs(out, &prefix, &scalar, typing, &wildcard, false);
             }
-            if !shared_post {
+            if !shared_post && self.on_frames.contains(frame) {
+                super::super::emit_bounded_predicates(out, &scalar, typing);
                 for budget in SubqueryBudget::ALL {
                     let depth = budget.prefix();
                     let predicate = budget.predicate();
@@ -390,6 +394,11 @@ impl Sources<'_> {
                     &format!("{prefix}agg_ordering_term"),
                     &format!("{prefix}ordering_term"),
                     false,
+                    if analytical {
+                        OrderedEnd::OrderOnly
+                    } else {
+                        OrderedEnd::OrderOrCompound
+                    },
                 );
             }
             let grouped_field = analytical.then(|| {
@@ -516,6 +525,7 @@ fn emit_post(
     scopes: &[Frame],
     operands: &[projection::Operand],
     dialect: SqlDialectKind,
+    analytical: bool,
 ) {
     let mut leaf = |kind: &str, slot: usize| {
         let arms: Vec<_> = operands.iter().filter_map(|op| op.post_arm(slot)).collect();
@@ -528,7 +538,7 @@ fn emit_post(
     };
     let typing = ScopedColumnTyping {
         dialect,
-        physical_scope: Some(PhysicalScope::JoinedFrame),
+        physical_scope: Some(PhysicalScope::JoinedFrame { occupied: scopes.iter().fold(0, |bits, frame| bits | frame.requirements()) }),
         num_col_ref_rhs: leaf("num", 0),
         non_num_col_ref_rhs: leaf("other", 1),
         text_col_ref_rhs: leaf("text", 2),
@@ -549,7 +559,12 @@ fn emit_post(
             let _ = writeln!(out, "pne_nested_{depth}{kind}::_: {}", arms.join(" | "));
         }
     }
-    emit_inherited_exprs(out, "pne_", &typing, false);
+    let ending = if analytical {
+        OrderedEnd::OrderOnly
+    } else {
+        OrderedEnd::OrderOrCompound
+    };
+    emit_inherited_exprs(out, "pne_", &typing, false, ending);
     for frame in scopes {
         let id = frame.requirements();
         let suffix = frame.suffix();
@@ -561,14 +576,21 @@ fn emit_post(
     }
 }
 
-pub(super) fn emit_inherited_exprs(out: &mut String, p: &str, typing: &ScopedColumnTyping, wildcard_seen: bool) {
+pub(super) fn emit_inherited_exprs(
+    out: &mut String,
+    p: &str,
+    typing: &ScopedColumnTyping,
+    wildcard_seen: bool,
+    ending: OrderedEnd,
+) {
     let mut template = String::new();
     emit_full_scoped_select_exprs(&mut template, p, &format!("{p}sc_"), typing, r#""*""#, false);
+    super::super::emit_bounded_predicates(&mut template, &format!("{p}sc_"), typing);
     emit_from_tails_ord_and_core(
         &mut template, p, None,
         &format!("{p}sc_expr"), &format!("{p}sc_proj_expr"), &format!("{p}having_expr"),
         &format!("{p}agg_having_expr"), &format!("{p}sc_ordering_term"),
-        &format!("{p}agg_ordering_term"), &format!("{p}ordering_term"), wildcard_seen,
+        &format!("{p}agg_ordering_term"), &format!("{p}ordering_term"), wildcard_seen, ending,
     );
     super::super::super::scoped_rules::inherit_parameter(
         out, &template, p,
