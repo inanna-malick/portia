@@ -153,7 +153,7 @@ turns = [
         (1004, "Splice bgp_noc_step_01 using approved domain helper.\n", [1004, 198]),
         (
             2004,
-            "bgp_noc_step_01 => approved_portia_lab::eval_domain_step(input_metric, guard_clause, 0usize)",
+            "bgp_noc_step_01 => approved_crate::eval_domain_step(input_metric, guard_clause, 0usize)",
             [2004],
         ),
         (198, "\n</sql>", [198, 522]),
@@ -215,7 +215,12 @@ with open(log_path, "w", encoding="utf-8") as log_f:
     )
     .expect("5-turn synth-user coding-agent episode should complete and pass rustc --test");
 
-    assert_eq!(receipt.summary.status, SessionOutcomeStatus::Completed);
+    assert_eq!(
+        receipt.summary.status,
+        SessionOutcomeStatus::Completed,
+        "last Rust AST turn: {:?}",
+        rust_env.last_turn_outcome(),
+    );
     assert_eq!(receipt.summary.turns_executed, 5);
     assert_eq!(receipt.summary.writes_committed, 1);
     assert_eq!(
