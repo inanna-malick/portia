@@ -28,6 +28,7 @@ cargo_target(
     crate = "portia_numerics",
     source = "src/lib.rs",
     named_deps = _deps_portia_numerics,
+    opt_level = "2",
 )
 
 _deps_portia_numerics_for_portia_cli = {
@@ -49,6 +50,7 @@ cargo_target(
     crate = "portia_numerics",
     source = "src/lib.rs",
     named_deps = _deps_portia_numerics_for_portia_cli,
+    opt_level = "2",
 )
 
 _deps_portia_numerics_workspace = {
@@ -70,6 +72,7 @@ cargo_target(
     crate = "portia_numerics",
     source = "src/lib.rs",
     named_deps = _deps_portia_numerics_workspace,
+    opt_level = "2",
 )
 
 _deps_unit_tests = {
@@ -92,4 +95,5 @@ cargo_target(
     crate = "portia_numerics",
     source = "src/lib.rs",
     named_deps = _deps_unit_tests,
+    opt_level = "2",
 )

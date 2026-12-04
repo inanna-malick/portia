@@ -27,6 +27,7 @@ cargo_target(
     crate = "safetensors_surgeon",
     source = "src/lib.rs",
     named_deps = _deps_safetensors_surgeon,
+    opt_level = "2",
 )
 
 _deps_checkpoints = {
@@ -50,6 +51,7 @@ cargo_target(
     source = "tests/checkpoints.rs",
     named_deps = _deps_checkpoints,
     test_inputs = glob(["tests/checkpoints/**/*.rs"]),
+    opt_level = "2",
 )
 
 cargo_target(
@@ -59,6 +61,7 @@ cargo_target(
     crate = "safetensors_surgeon",
     source = "src/lib.rs",
     named_deps = _deps_checkpoints,
+    opt_level = "2",
 )
 
 cargo_target(
@@ -69,6 +72,7 @@ cargo_target(
     source = "tests/hf_qwen35.rs",
     named_deps = _deps_checkpoints,
     test_inputs = glob(["tests/hf_qwen35/**/*.rs"]),
+    opt_level = "2",
 )
 
 cargo_target(
@@ -79,6 +83,7 @@ cargo_target(
     source = "tests/hybrid.rs",
     named_deps = _deps_checkpoints,
     test_inputs = glob(["tests/hybrid/**/*.rs"]),
+    opt_level = "2",
 )
 
 cargo_target(
@@ -89,6 +94,7 @@ cargo_target(
     source = "tests/inkling.rs",
     named_deps = _deps_checkpoints,
     test_inputs = glob(["tests/inkling/**/*.rs"]),
+    opt_level = "2",
 )
 
 cargo_target(
@@ -99,6 +105,7 @@ cargo_target(
     source = "tests/memory.rs",
     named_deps = _deps_checkpoints,
     test_inputs = glob(["tests/memory/**/*.rs"]),
+    opt_level = "2",
 )
 
 cargo_target(
@@ -109,6 +116,7 @@ cargo_target(
     source = "tests/operations.rs",
     named_deps = _deps_checkpoints,
     test_inputs = glob(["tests/operations/**/*.rs"]),
+    opt_level = "2",
 )
 
 _deps_unit_tests = {
@@ -130,4 +138,5 @@ cargo_target(
     crate = "safetensors_surgeon",
     source = "src/lib.rs",
     named_deps = _deps_unit_tests,
+    opt_level = "2",
 )

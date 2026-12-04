@@ -128,3 +128,15 @@ opt-level = 2
 
 [profile.dev.package.toktrie]
 opt-level = 2
+
+[profile.dev.package.safetensors-surgeon]
+opt-level = 2
+
+[profile.dev.package.portia-numerics]
+opt-level = 2
+
+[profile.dev.package.portia-tensor-vm]
+opt-level = 2
+
+[profile.dev.package.portia-wsm]
+opt-level = 2

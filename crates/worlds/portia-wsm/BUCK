@@ -36,6 +36,7 @@ cargo_target(
     crate = "portia_wsm",
     source = "src/lib.rs",
     named_deps = _deps_portia_wsm,
+    opt_level = "2",
 )
 
 _deps_portia_wsm_workspace = {
@@ -65,6 +66,7 @@ cargo_target(
     crate = "portia_wsm",
     source = "src/lib.rs",
     named_deps = _deps_portia_wsm_workspace,
+    opt_level = "2",
 )
 
 _deps_portia_wsm_workspace_lab_grammar = {
@@ -94,6 +96,7 @@ cargo_target(
     crate = "portia_wsm",
     source = "src/lib.rs",
     named_deps = _deps_portia_wsm_workspace_lab_grammar,
+    opt_level = "2",
 )
 
 _deps_portia_wsm_bin = {
@@ -124,6 +127,7 @@ cargo_target(
     crate = "portia_wsm",
     source = "src/main.rs",
     named_deps = _deps_portia_wsm_bin,
+    opt_level = "2",
 )
 
 _deps_portia_wsm_bin_workspace = {
@@ -154,6 +158,7 @@ cargo_target(
     crate = "portia_wsm",
     source = "src/main.rs",
     named_deps = _deps_portia_wsm_bin_workspace,
+    opt_level = "2",
 )
 
 _deps_portia_wsm_unit_tests = {
@@ -186,6 +191,7 @@ cargo_target(
     crate = "portia_wsm",
     source = "src/main.rs",
     named_deps = _deps_portia_wsm_unit_tests,
+    opt_level = "2",
 )
 
 _deps_unit_tests = {
@@ -217,6 +223,7 @@ cargo_target(
     crate = "portia_wsm",
     source = "src/lib.rs",
     named_deps = _deps_unit_tests,
+    opt_level = "2",
 )
 
 cargo_target(
@@ -229,6 +236,7 @@ cargo_target(
     test_inputs = glob(["tests/wsm_bf16_silence_and_custody_suite/**/*.rs"]) + [
         "tests/fixtures/harvest.rs",
     ],
+    opt_level = "2",
     companions = {"portia-wsm": ":portia-wsm-bin_workspace"},
 )
 
@@ -242,6 +250,7 @@ cargo_target(
     test_inputs = glob(["tests/wsm_custody_and_reducer_suite/**/*.rs"]) + [
         "tests/fixtures/bf16.rs",
     ],
+    opt_level = "2",
     companions = {"portia-wsm": ":portia-wsm-bin_workspace"},
 )
 
@@ -256,6 +265,7 @@ cargo_target(
         "tests/fixtures/bbh.rs",
         "tests/fixtures/bf16.rs",
     ],
+    opt_level = "2",
     companions = {"portia-wsm": ":portia-wsm-bin_workspace"},
 )
 
@@ -269,6 +279,7 @@ cargo_target(
     test_inputs = glob(["tests/wsm_epoch_stream_and_mux_suite/**/*.rs"]) + [
         "tests/fixtures/qwen3_tokenizer.rs",
     ],
+    opt_level = "2",
     companions = {"portia-wsm": ":portia-wsm-bin_workspace"},
 )
 
@@ -285,6 +296,7 @@ cargo_target(
         "tests/fixtures/harvest.rs",
         "tests/fixtures/qwen3_tokenizer.rs",
     ],
+    opt_level = "2",
     companions = {"portia-wsm": ":portia-wsm-bin_workspace"},
 )
 
@@ -296,6 +308,7 @@ cargo_target(
     source = "tests/wsm_independent_renderer_suite/main.rs",
     named_deps = _deps_portia_wsm_unit_tests,
     test_inputs = glob(["tests/wsm_independent_renderer_suite/**/*.rs"]),
+    opt_level = "2",
     companions = {"portia-wsm": ":portia-wsm-bin_workspace"},
 )
 
@@ -310,6 +323,7 @@ cargo_target(
         "tests/fixtures/bf16.rs",
         "tests/fixtures/qwen3_tokenizer.rs",
     ],
+    opt_level = "2",
     companions = {"portia-wsm": ":portia-wsm-bin_workspace"},
 )
 
@@ -325,6 +339,7 @@ cargo_target(
         "tests/fixtures/bf16.rs",
         "tests/fixtures/qwen3_tokenizer.rs",
     ],
+    opt_level = "2",
     companions = {"portia-wsm": ":portia-wsm-bin_workspace"},
 )
 
@@ -338,6 +353,7 @@ cargo_target(
     test_inputs = glob(["tests/wsm_mux_and_custody_suite/**/*.rs"]) + [
         "tests/fixtures/bf16.rs",
     ],
+    opt_level = "2",
     companions = {"portia-wsm": ":portia-wsm-bin_workspace"},
 )
 
@@ -349,5 +365,6 @@ cargo_target(
     source = "tests/wsm_stream_resume_and_coverage_suite/main.rs",
     named_deps = _deps_portia_wsm_unit_tests,
     test_inputs = glob(["tests/wsm_stream_resume_and_coverage_suite/**/*.rs"]),
+    opt_level = "2",
     companions = {"portia-wsm": ":portia-wsm-bin_workspace"},
 )
