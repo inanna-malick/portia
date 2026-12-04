@@ -374,7 +374,7 @@ fn epoch_anti_replay_post_commit_abstain_repeat_ask_and_result_cardinality_commu
 
     let mut driver = LiveSqlSessionDriver::open(
         crate::DbTarget::SqliteFile(tmp.path().into()),
-        portia_core::SessionWritePolicy::ConfirmWrites,
+        portia_core::SessionWritePolicy::YoloWrites,
     ).unwrap();
     let harness = TokenizerHarness::synthetic_byte_bpe(
         &[b"SELECT ".to_vec(), b" FROM ".to_vec(), b" WHERE ".to_vec()],
@@ -481,7 +481,7 @@ fn epoch_anti_replay_post_commit_abstain_repeat_ask_and_result_cardinality_commu
     let w_ok = driver.execute_turn(
         Mode::Write,
         "UPDATE items SET label = 'gamma' WHERE id = 1;",
-        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
+        |_| unreachable!(),
     );
     assert!(w_ok.ok && w_ok.rows_affected == 1);
     assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));

@@ -676,13 +676,18 @@ fn bounded_placement_follows_scoped_twin_readers_and_bank_specific_motors() {
         let card = stance.clipboard.as_ref().unwrap();
         assert!(matches!(card.span_close,portia_arch::wire::PulseDriver::SemanticTwinDiode{..}));
         assert_eq!(card.slots.len(), 1);
+        let clipboard_leaf = measured.iter().find(|leaf| leaf.duty == Some(SqlMeasurementDuty::PersistentClipboard)).unwrap();
+        let mut document = portia_compiler::ir::IrDocument::new();
+        document.serialize_circuit_json(&plan.circuit).unwrap();
+        let published_slot = document.published_id(card.slots[0].id).unwrap();
         let clipboard_receivers = |require_all| {
             use portia_compiler::cartridge_compile::gpu_fit::{FitKernel, FitReceiver};
             let fit = elaborate::sql_fit_program(plan, require_all).unwrap();
             let mut kernels = fit.kernels.into_iter().filter(|k| matches!(k.kernel, FitKernel::SemanticDarkControl { .. }));
             let kernel = kernels.next().expect("the FK clipboard needs a physical controller");
             assert!(kernels.next().is_none());
-            assert!(matches!(kernel.receivers.as_slice(), [FitReceiver::Clipboard { leaf, .. }] if leaf == "obligation_clipboard"));
+            assert!(matches!(kernel.receivers.as_slice(), [FitReceiver::Clipboard { leaf, slot }]
+                if *leaf == clipboard_leaf.scoped && *slot == published_slot));
             kernel.receivers
         };
         assert_eq!(clipboard_receivers(true), clipboard_receivers(false));
