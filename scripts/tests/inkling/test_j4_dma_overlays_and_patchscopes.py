@@ -9,7 +9,6 @@
 """
 from __future__ import annotations
 
-import ast
 from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -783,59 +782,6 @@ class InklingJ4DmaOverlaysAndPatchscopesTests(unittest.TestCase):
                     engine.resolve_slot_sidecar_bank(slot_id=reset_slot_id, req={}),
                     engine.sidecar_bank,
                 )
-
-        # 5. Architectural boundary guards: `0` upward `qwen_worker` imports, `0` `Python -> cargo build`
-        #    reverse-DAG subprocesses in production scripts, & `<= 8` `.py` files per directory!
-        for prod_py in [
-            *SCRIPTS_DIR.glob("*.py"),
-            *(p for pkg in ("worker_common", "inkling_worker", "inkling_lab", "qwen_worker", "garak_lab") for p in (SCRIPTS_DIR / pkg).rglob("*.py")),
-        ]:
-            src_txt = prod_py.read_text(encoding="utf-8")
-            tree_prod = ast.parse(src_txt, filename=str(prod_py))
-            for node in ast.walk(tree_prod):
-                if isinstance(node, ast.List) and len(node.elts) >= 2:
-                    lit_strs = [
-                        elt.value
-                        for elt in node.elts[:2]
-                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
-                    ]
-                    self.assertNotEqual(
-                        lit_strs,
-                        ["cargo", "build"],
-                        f"Forbidden reverse-DAG `cargo build` subprocess in {prod_py}",
-                    )
-        for root_pkg in ("worker_common", "inkling_worker"):
-            for py_file in (SCRIPTS_DIR / root_pkg).rglob("*.py"):
-                tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-                for node in ast.walk(tree):
-                    if isinstance(node, ast.Import):
-                        for alias in node.names:
-                            self.assertFalse(
-                                alias.name == "qwen_worker" or alias.name.startswith("qwen_worker."),
-                                f"Forbidden upward import {alias.name!r} in {py_file}",
-                            )
-                    elif isinstance(node, ast.ImportFrom) and node.module:
-                        self.assertFalse(
-                            node.module == "qwen_worker" or node.module.startswith("qwen_worker."),
-                            f"Forbidden upward import from {node.module!r} in {py_file}",
-                        )
-
-        j4_scoped_dirs = [
-            SCRIPTS_DIR,
-            *[
-                p
-                for pkg in ("worker_common", "inkling_worker", "qwen_worker", "garak_lab", "inkling_lab", "tests")
-                for p in [SCRIPTS_DIR / pkg, *(SCRIPTS_DIR / pkg).rglob("*")]
-                if p.is_dir() and p.name != "__pycache__"
-            ],
-        ]
-        for dpath in j4_scoped_dirs:
-            py_files = [f.name for f in dpath.glob("*.py")]
-            self.assertLessEqual(
-                len(py_files),
-                8,
-                f"Directory {dpath.relative_to(SCRIPTS_DIR)} has {len(py_files)} > 8 .py files: {sorted(py_files)}",
-            )
 
     def test_p1_5_cross_role_clone_overlays_lru_eviction_pin_release_and_p2_3a_visit48_banks(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -1,7 +1,9 @@
 """Source files required by first-party Cargo targets at compile time and run time."""
 
-load("@prelude//:rules.bzl", "export_file")
+load("@prelude//:rules.bzl", "export_file", "filegroup")
 load("//build/rust:defs.bzl", "cpu_sh_test")
+load(":production.bzl", "WORKSPACE_BUILD_OUTPUTS")
+load(":python_suites.bzl", "PYTHON_SUITES")
 
 def _source_refs_impl(ctx):
     # sh_test.deps stages these source artifacts in their workspace locations.
@@ -13,22 +15,6 @@ source_refs = rule(
     attrs = {"srcs": attrs.list(attrs.source())},
 )
 
-def python_unittest(name, directory, deps, package_files = []):
-    source_refs(
-        name = name + "_sources",
-        srcs = ["scripts/tests/__init__.py"] + package_files + glob([directory + "/**/*.py"]),
-    )
-    cpu_sh_test(
-        name = name,
-        test = "//build/fixtures:python_bytecode_test",
-        args = [
-            read_root_config("nix", "test_python", read_root_config("nix", "python")),
-            "-m", "unittest", "discover", "-v", "-s", directory, "-t", ".",
-        ],
-        runtime_deps = [":" + name + "_sources"] + deps,
-        run_env = {"PYTHONPATH": "scripts", "HF_HUB_OFFLINE": "1"},
-    )
-
 _SQL = "//crates/cartridges/portia-sql"
 _ARCH = "//crates/compiler/portia-arch"
 _SURGEON = "//crates/foundation/safetensors-surgeon"
@@ -39,6 +25,43 @@ _OPERATOR_COMMANDS = {
     "PORTIA_LAB_TEST_BIN": _LAB + ":unit_tests_binary",
     "PORTIA_WSM_BIN": "//crates/worlds/portia-wsm:portia-wsm-bin",
 }
+
+_PYTHON_BINARIES = _OPERATOR_COMMANDS | {
+    "PORTIA_CLI_BIN": WORKSPACE_BUILD_OUTPUTS["portia-cli"],
+    "PORTIA_GARAK_SCORE_BIN": WORKSPACE_BUILD_OUTPUTS["portia-garak-score"],
+    "PORTIA_TENSOR_VM_TEST_BIN": "//crates/compiler/portia-tensor-vm:tensor_vm_proptest_suite_binary",
+}
+
+def python_unittests():
+    prefix = "scripts/tests/"
+    python = read_root_config("nix", "test_python", read_root_config("nix", "python"))
+    cargo_dir = read_root_config("nix", "cargo", "").rsplit("/", 1)[0]
+    path = [p for p in read_root_config("nix", "action_path", "").split(":") if p != cargo_dir]
+    for suite, spec in PYTHON_SUITES.items():
+        name = "python_" + suite
+        modules = glob([prefix + p for p in spec["modules"]], exclude = [prefix + p for p in spec.get("exclude", [])])
+        if not modules:
+            fail("empty Python suite: " + name)
+        sources = modules + glob(spec.get("files", []))
+        # Preserve package startup code for both selected modules and imported test helpers.
+        packages = {}
+        for src in sources:
+            parts = src.split("/")
+            for depth in range(2, len(parts)):
+                packages["/".join(parts[:depth]) + "/__init__.py"] = True
+        source_refs(name = name + "_sources", srcs = sorted(set(sources + glob(packages.keys()))))
+        env = {key: "$(location " + _PYTHON_BINARIES[key] + ")" for key in spec.get("bins", [])}
+        suite_path = path
+        if suite == "wsm_notebooks" and read_root_config("nix", "zstd_bin"):
+            suite_path = path + [read_root_config("nix", "zstd_bin")]
+        cpu_sh_test(
+            name = name,
+            test = "//build/fixtures:python_bytecode_test",
+            args = [python, "-m", "unittest", "-v"] + [src[len("scripts/"):-3].replace("/", ".") for src in modules],
+            runtime_deps = [":" + name + "_sources"] + spec.get("deps", []),
+            run_env = {"PYTHONPATH": "scripts", "HF_HUB_OFFLINE": "1", "PATH": ":".join(suite_path)} | env | spec.get("env", {}),
+        )
+    filegroup(name = "python", srcs = [], tests = [":python_" + suite for suite in PYTHON_SUITES])
 
 def crate_fixture_exports(package):
     source_refs(
@@ -56,7 +79,14 @@ def crate_fixture_exports(package):
     )
     if package == "portia-arch":
         export_file(name = "recurrent_origin_source", src = "tests/support/recurrent_origin.rs", mode = "reference", visibility = ["PUBLIC"])
+    elif package == "portia-compiler":
+        source_refs(name = "topic_fence_readouts", srcs = ["src/cartridge_compile/category_v2/topic_fence_readouts.txt"], visibility = ["PUBLIC"])
+    elif package == "portia-core":
+        export_file(name = "tml_v0_source", src = "src/exo/tml_v0.rs", mode = "reference", visibility = ["PUBLIC"])
+    elif package == "portia-wsm":
+        source_refs(name = "placement_study_fixtures", srcs = glob(["tests/placement_study/*.py", "tests/placement_study/registered_pilot.json"]), visibility = ["PUBLIC"])
     elif package == "portia-sql":
+        source_refs(name = "recipe_sources", srcs = glob(["src/recipes/*.rs"]), visibility = ["PUBLIC"])
         export_file(name = "sql_recipe_tokenizer", src = "tests/fixtures/sql_recipe_tokenizer.json", mode = "reference", visibility = ["PUBLIC"])
     elif package == "portia-nursery":
         # Proptest locates the persisted regression using file!() and requires
@@ -202,7 +232,7 @@ _RUNTIME = {
     "portia-compiler-inkling": {"inkling_compiler_suite": _CARTRIDGES},
     "portia-core": {
         "proptest_coords_and_wire": _CARTRIDGES,
-        "workspace_tier_dag_and_hygiene_suite": ["//:hygiene_sources"],
+        "workspace_tier_dag_and_hygiene_suite": ["//:hygiene_sources", "//build/rust:python_suite_definitions"],
     },
     "portia-exo-lab": {"gym_manifest_and_verifier_suite": [":guest_launch_sources"]},
     "portia-garak": {"unit": ["//:garak_cartridge"], "wsm_garak_direct_rmsnorm_suite": ["//:garak_cartridge"]},

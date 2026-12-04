@@ -9,7 +9,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 import time
@@ -25,6 +24,7 @@ SCRIPTS_DIR = REPO_ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+from tests.tensor_vm import export_parity_fixtures  # noqa: E402
 from qwen_worker.batched_raw import (  # noqa: E402
     _VM_STATE_ATTRS,
     _apply_tensor_vm_to_logits_batch,
@@ -135,24 +135,7 @@ class TestTensorVmFastPathParityAndThroughput(unittest.TestCase):
         base = Path(cls._tmp_dir.name)
         cls._arith_dir = base / "parity_fixtures"
         cls._ifeval_dir = base / "ifeval_fixtures"
-        subprocess.run(
-            [
-                "cargo", "test", "--quiet", "-p", "portia-tensor-vm",
-                "--test", "tensor_vm_proptest_suite", "export_parity_fixtures_when_env_set", "--", "--exact",
-            ],
-            cwd=str(REPO_ROOT),
-            env=dict(os.environ, PORTIA_EXPORT_TENSOR_VM_PARITY_DIR=str(cls._arith_dir)),
-            check=True,
-        )
-        subprocess.run(
-            [
-                "cargo", "test", "--quiet", "-p", "portia-tensor-vm",
-                "--test", "tensor_vm_proptest_suite", "export_ifeval_latch_parity_fixtures_when_env_set", "--", "--exact",
-            ],
-            cwd=str(REPO_ROOT),
-            env=dict(os.environ, PORTIA_EXPORT_IFEVAL_LATCH_PARITY_DIR=str(cls._ifeval_dir)),
-            check=True,
-        )
+        export_parity_fixtures(arithmetic=cls._arith_dir, ifeval=cls._ifeval_dir)
         pieces = _qwen_1digit_vocab_pieces()
         cls._piece_to_id = {p: i for i, (p, _) in enumerate(pieces)}
         cls._max_piece_len = max(len(p) for p, _ in pieces)

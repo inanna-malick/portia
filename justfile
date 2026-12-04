@@ -54,10 +54,14 @@ preflight *ARGS:
 canary5 *ARGS:
     nix-shell --run "cargo run --release -p portia-lab -- gym --suite canary5 --worker-url '{{worker_url}}' {{ARGS}}"
 
-# Run the full native Rust test graph on swarm-01, or pass Buck test labels and flags
+# Run the Rust and Python test graph on swarm-01, or pass Buck test labels and flags
 [positional-arguments]
 buck-test *args='//...':
     swarm-build --disk-growth-gib "${GROWTH_GIB:-32}" -- scripts/buck2/worker -- scripts/buck2/run test "$@"
+
+# Run every Python unittest suite on the project worker
+buck-python:
+    just buck-test //:python
 
 # Build the 22 libraries and five executables on swarm-01, or pass Buck build labels and flags
 [positional-arguments]

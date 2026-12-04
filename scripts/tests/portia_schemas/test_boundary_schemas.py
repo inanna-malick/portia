@@ -1,6 +1,7 @@
 """Cross-language seam tests: Rust emits the plan and the full live nursery receipt."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -18,6 +19,7 @@ from scripts.worker_common.checkpoint.cli_binary import try_resolve_portia_cli_b
 ROOT = Path(__file__).resolve().parents[3]
 
 CLI = try_resolve_portia_cli_binary() or ROOT / "target/debug/portia-cli"
+LAB = Path(os.environ.get("PORTIA_LAB_BIN") or CLI.with_name("portia-lab"))
 
 
 def report_with(verdict):
@@ -155,11 +157,11 @@ class NurseryTests(unittest.TestCase):
         self.assertEqual(turns[0], RecordedTurn("probe", "", "SHOW TABLES;"))
         self.assertEqual([turn.sql_or_payload for turn in turns], [step["payload"] for step in node["reference_steps"]])
 
-    @unittest.skipUnless(CLI.with_name("portia-lab").is_file(), "optional companion portia-lab binary not built")
+    @unittest.skipUnless(os.environ.get("PORTIA_LAB_BIN") or LAB.is_file(), "optional companion portia-lab binary not built")
     def test_live_rust_report(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "report.json"
-            subprocess.run([CLI.with_name("portia-lab"), "nursery", "--self-check", "--episodes", "1", "--branch-factor",
+            subprocess.run([LAB, "nursery", "--self-check", "--episodes", "1", "--branch-factor",
                             "2", "--followup-waves", "1", "--out-json", path], check=True, capture_output=True)
             report = NurseryReport.from_json_path(path)
             nodes = [node for ep in report.episodes for node in ep.nodes]

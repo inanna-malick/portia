@@ -5,9 +5,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-import os
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 from typing import Any
@@ -22,6 +20,7 @@ SCRIPTS_DIR = REPO_ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+from tests.tensor_vm import export_parity_fixtures  # noqa: E402
 from qwen_worker.batched_raw import (  # noqa: E402
     _VM_STATE_ATTRS,
     _apply_tensor_vm_to_logits_batch,
@@ -148,46 +147,7 @@ class TestBatchedRawTokens(unittest.TestCase):
         cls._arith_export_dir = base / "arith_fixtures"
         cls._ifeval_export_dir = base / "ifeval_fixtures"
 
-        env_arith = dict(os.environ, PORTIA_EXPORT_TENSOR_VM_PARITY_DIR=str(cls._arith_export_dir))
-        subprocess.run(
-            [
-                "cargo",
-                "test",
-                "--quiet",
-                "-p",
-                "portia-tensor-vm",
-                "--test",
-                "tensor_vm_proptest_suite",
-                "export_parity_fixtures_when_env_set",
-                "--",
-                "--exact",
-            ],
-            cwd=str(REPO_ROOT),
-            env=env_arith,
-            check=True,
-        )
-
-        env_ifeval = dict(
-            os.environ,
-            PORTIA_EXPORT_IFEVAL_LATCH_PARITY_DIR=str(cls._ifeval_export_dir),
-        )
-        subprocess.run(
-            [
-                "cargo",
-                "test",
-                "--quiet",
-                "-p",
-                "portia-tensor-vm",
-                "--test",
-                "tensor_vm_proptest_suite",
-                "export_ifeval_latch_parity_fixtures_when_env_set",
-                "--",
-                "--exact",
-            ],
-            cwd=str(REPO_ROOT),
-            env=env_ifeval,
-            check=True,
-        )
+        export_parity_fixtures(arithmetic=cls._arith_export_dir, ifeval=cls._ifeval_export_dir)
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -925,30 +885,6 @@ class TestBatchedRawTokens(unittest.TestCase):
             ):
                 with self.assertRaises(ValueError):
                     handle_worker_request(eng, bad_req)
-
-    def test_7_j4_directory_file_count_hygiene(self) -> None:
-        """Verify `<= 8` `.py` files per directory across all `scripts/` packages (`test_j4` hygiene)."""
-        scoped_dirs = [
-            SCRIPTS_DIR,
-            *[
-                p
-                for pkg in ("worker_common", "inkling_worker", "qwen_worker", "garak_lab", "inkling_lab", "tests")
-                for p in [SCRIPTS_DIR / pkg, *(SCRIPTS_DIR / pkg).rglob("*")]
-                if p.is_dir() and p.name != "__pycache__"
-            ],
-        ]
-        for dpath in scoped_dirs:
-            py_files = [f.name for f in dpath.glob("*.py")]
-            self.assertLessEqual(
-                len(py_files),
-                8,
-                f"Directory {dpath.relative_to(SCRIPTS_DIR)} has {len(py_files)} > 8 .py files: {sorted(py_files)}",
-            )
-        self.assertTrue((SCRIPTS_DIR / "qwen_worker" / "engine" / "__init__.py").is_file())
-        self.assertEqual(len(list((SCRIPTS_DIR / "qwen_worker" / "siblings").glob("*.py"))), 5)
-        self.assertTrue((SCRIPTS_DIR / "qwen_worker" / "siblings" / "deflated" / "__init__.py").is_file())
-        self.assertEqual(len(list((SCRIPTS_DIR / "worker_common" / "tensor_vm").glob("*.py"))), 7)
-        self.assertEqual(len(list((SCRIPTS_DIR / "tests" / "tensor_vm").glob("*.py"))), 5)
 
 
 if __name__ == "__main__":

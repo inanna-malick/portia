@@ -728,16 +728,6 @@ class TestDarkAtlasScope(unittest.TestCase):
         with self.assertRaises(ValueError):
             decode_vector_against_rotated_atlas(torch.randn(8), {}, None, None)
 
-        # 4. Enforce `<= 8` `.py` files per directory across `mech_interp` and `tests/wsm_lenses`:
-        for rel_dir in ("", "mech_interp", "mech_interp/scopes", "mech_interp/inkling_xray", "tests/wsm_lenses"):
-            dpath = SCRIPTS_DIR / rel_dir if rel_dir else SCRIPTS_DIR
-            py_files = [f.name for f in dpath.glob("*.py")]
-            self.assertLessEqual(
-                len(py_files),
-                8,
-                f"Directory {rel_dir or '.'} has {len(py_files)} > 8 .py files: {sorted(py_files)}",
-            )
-
 
 class F:
     @staticmethod

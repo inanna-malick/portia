@@ -1,1 +1,3 @@
-# Cargo-compatible Rust and libtest macros live in this package.
+load(":fixtures.bzl", "source_refs")
+
+source_refs(name = "python_suite_definitions", srcs = ["python_suites.bzl"], visibility = ["PUBLIC"])

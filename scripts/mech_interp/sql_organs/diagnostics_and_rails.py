@@ -16,7 +16,6 @@ from mech_interp import CartridgeBankMounter
 from mech_interp.circuit_gpu_fitter.fisher import _unwrap_sql_circuit_plan, verify_deployed_bf16_bank_guard
 from mech_interp.circuit_gpu_fitter.fisher.capture import verify_sql_plan_selection
 from mech_interp.circuit_gpu_fitter.fisher.router import project_auxiliary_rows
-from mech_interp.workbench.payload import compute_payload_and_plan_cursor_silence
 from portia_schemas._json import read_json_object
 from portia_schemas.capture_and_plan import resolved_sidecar_sha256
 from worker_common.checkpoint.cli_binary import resolve_portia_cli_binary
@@ -108,6 +107,8 @@ def freeze_plan(source, capture, meta, path):
 
 
 def measure_interior_silence(manifest, meta, tensors, world_ids, guard, fork, fork_rows, *, plan=None):
+    from mech_interp.workbench.payload import compute_payload_and_plan_cursor_silence
+
     bank = 'ModePayload:Result'
     others = dict(manifest['banks'])
     result_layers = others.pop(bank, {})

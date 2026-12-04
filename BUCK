@@ -1,5 +1,5 @@
 load("@prelude//:rules.bzl", "export_file", "filegroup")
-load("//build/rust:fixtures.bzl", "python_unittest", "source_refs")
+load("//build/rust:fixtures.bzl", "python_unittests", "source_refs")
 load("//build/rust:production.bzl", "WORKSPACE_BUILD_OUTPUTS")
 
 filegroup(name = "workspace_build", srcs = WORKSPACE_BUILD_OUTPUTS, copy = False, visibility = ["PUBLIC"])
@@ -82,17 +82,15 @@ source_refs(
     visibility = ["PUBLIC"],
 )
 
-python_unittest(
-    name = "python_frontier",
-    directory = "scripts/tests/frontier",
-    deps = [":qwen_worker", ":worker_common", ":capture_schemas"],
-)
-python_unittest(
-    name = "python_stage_sparse",
-    directory = "scripts/tests/circuit_gpu_fitter/stage_sparse",
-    deps = [":circuit_gpu_fitter", ":stage_forward_modules", ":qwen_worker", ":worker_common", ":capture_schemas"],
-    package_files = ["scripts/tests/circuit_gpu_fitter/__init__.py"],
-)
+source_refs(name = "python_tree", srcs = glob(["scripts/**/*.py", "scripts/inkling_worker/*.lark"]))
+source_refs(name = "model_hooks", srcs = glob(["scripts/mech_interp/__init__.py", "scripts/mech_interp/model_hooks/*.py"]))
+source_refs(name = "garak_modules", srcs = glob(["scripts/garak_lab/**/*.py", "scripts/portia_garak_official_bench.py", "scripts/portia_six_organ_gpu_lab.py"]))
+source_refs(name = "hf_release_modules", srcs = glob(["scripts/hf_release/**/*.py"]))
+source_refs(name = "sql_organ_modules", srcs = glob(["scripts/mech_interp/sql_organs/**/*.py"]))
+source_refs(name = "lens_modules", srcs = glob(["scripts/mech_interp/topic_fence/**/*.py", "scripts/mech_interp/wire_friction/**/*.py"]))
+source_refs(name = "cavalry_modules", srcs = glob(["scripts/wsm_cavalry/**/*.py"]))
+
+python_unittests()
 
 source_refs(name = "example_databases", srcs = glob(["examples/*.sqlite"]), visibility = ["PUBLIC"])
 filegroup(

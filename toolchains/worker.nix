@@ -102,6 +102,7 @@ pkgs.writeText "portia-buckconfig" ''
   test_lib_path = ${runtime.libraryPath}
   test_cargo_home = ${runtime.cargoHome}
   static_tools = ${runtime.staticTools}/bin
+  zstd_bin = ${lib.getBin pkgs.zstd}/bin
   pg_bin = ${lib.getBin pkgs.postgresql_17}/bin
   git = ${lib.getExe pkgs.git}
   jj = ${lib.getExe pkgs.jujutsu}

@@ -26,7 +26,7 @@ In a configured checkout, pass the affected targets to `just buck-test`. Buck bu
 | SQL grammar and binder behavior | `//crates/cartridges/portia-sql:proptest_lark_binder_sqlite_seam` |
 | Workspace dependencies or source layout | `//crates/foundation/portia-core:workspace_tier_dag_and_hygiene_suite` |
 
-Run Python discovery in the affected package. For example, use `python3 -m unittest discover -s scripts/tests/tensor_vm -t scripts` for tensor VM work or substitute `scripts/tests/garak` for Garak. Run `python3 -m unittest scripts.tests.test_package_boundaries` for import or package changes. Use the project Nix shell.
+Use `just buck-test //:python_tensor_vm` or `just buck-test //:python_garak` for a single package. Run `just buck-python` for every Python suite and `just buck-test //:python_package_boundaries` for package or ownership changes. Each suite runs its selected modules once and receives the sources, fixtures and prebuilt Rust executables it uses. The [Python suite table](../build/rust/python_suites.bzl) lists the labels and inputs.
 
 ```sh
 just buck-test //crates/runtime/portia-tui:unit_tests
@@ -34,7 +34,7 @@ just buck-build                             # 22 libraries and five executables
 just buck-build --materializations=all --show-output //crates/runtime/portia-cli:portia-cli-bin
 ```
 
-For full qualification, run `just buck-test //...` once on settled inputs, then build the workspace products. An unqualified `just buck-test` also selects every suite.
+For full qualification, run `just buck-test //...` once on settled inputs, then build the workspace products. An unqualified `just buck-test` selects every Rust and Python suite.
 
 The worker launcher registers with the loopback scheduler on port 50061, selects the closure-derived worker platform, runs its command, and stops the scoped unit (or execs directly without lock contention when persistent `portia-buck-worker.service` is active for the matching platform). It prints the transient systemd unit and PID after a scoped worker connects. The full worker admits 10 simultaneous actions within a 64 GiB memory limit and a quota of 28 CPUs on swarm-01. Its reusable private cache has an 8 GiB eviction target. NativeLink leases each active action's inputs through cleanup, so disk admission also covers its live inputs, writable scratch and shared-cache uploads. Use `sudo journalctl -u "$UNIT"` for the worker log. The shared CAS and Action Cache use port 50051 and instance `swarm`. The Buck launcher holds the checkout's output lease and uses the pinned action PATH.
 
@@ -48,8 +48,6 @@ swarm-build --disk-growth-gib "$GROWTH_GIB" -- scripts/buck2/worker -- bash -ec 
 The default deferred materializer leaves remote products in the shared CAS so that each checkout can build and test the entire graph without downloading every harness. The target `//:workspace_build` groups the 22 library archives and five executables from `cargo build --workspace` into one directory with their Cargo filenames. To obtain a single executable, use `scripts/buck2/run build --materializations=all --show-output //crates/runtime/portia-cli:portia-cli-bin` in the same admitted environment. Use the same switches on `//:workspace_build` to obtain the directory. Linked project binaries and test harnesses use zlib-compressed debug sections.
 
 For local diagnosis, run `scripts/buck2/run build --local-only -c remote.enabled=false LABEL` inside the admitted scope. Use the on-demand worker for test-cache qualification. CPU tests run with CUDA hidden and one OpenMP and MKL thread. The worker receives the declared inputs in a private action directory.
-
-Run `scripts/buck2/run test //:python_frontier //:python_stage_sparse` for named-slot hybrid decoding and sparse stage projections with the pinned Python runtime.
 
 The default CPU selection follows Rust libtest. Buck marks suites containing ignored cases with `portia_has_ignored_cases` and suites with optional live Docker cases with `portia_live_docker_probe`. The runtime, SQL and Exo lab suites keep their native availability checks. The full worker supplies PostgreSQL, the Python environment resolved from `uv.lock`, the offline Cargo registry and the guest tools used by workspace tests. Process-heavy suites use two libtest and Rayon threads. The CLI's `postthink_staged` harness uses four libtest threads for its independently running long cases. The 27-case SQL `proptest_lark_binder_sqlite_seam` harness and sandbox `guest_framing_and_killpg_proptest` harness each use one libtest thread, while retaining their internal concurrency and latency assertions. The sandbox harness runs the real guest with an opt-level 2 test-only sandbox library; the deployable guest follows its Cargo profile.
 

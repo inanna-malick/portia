@@ -23,6 +23,7 @@ SCRIPTS_DIR = REPO_ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+from tests.tensor_vm import export_parity_fixtures  # noqa: E402
 from qwen_worker.engine import LiveQwen35Engine  # noqa: E402
 from qwen_worker.protocol import handle_worker_request  # noqa: E402
 from qwen_worker.siblings import _acquire_tensor_vm, _count_recursive_hooks  # noqa: E402
@@ -333,25 +334,7 @@ class TestTensorVmParityAndCompliance(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls._parity_tmp = tempfile.TemporaryDirectory()
         cls._export_dir = Path(cls._parity_tmp.name) / "parity_fixtures"
-        env = dict(os.environ)
-        env["PORTIA_EXPORT_TENSOR_VM_PARITY_DIR"] = str(cls._export_dir)
-        subprocess.run(
-            [
-                "cargo",
-                "test",
-                "--quiet",
-                "-p",
-                "portia-tensor-vm",
-                "--test",
-                "tensor_vm_proptest_suite",
-                "export_parity_fixtures_when_env_set",
-                "--",
-                "--exact",
-            ],
-            cwd=str(REPO_ROOT),
-            env=env,
-            check=True,
-        )
+        export_parity_fixtures(arithmetic=cls._export_dir)
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -397,6 +380,26 @@ class TestTensorVmParityAndCompliance(unittest.TestCase):
                                 self.fail(
                                     f"Forbidden host-sync attribute `.{node.attr}` inside {py_path.name}:{top_node.name}.{method.name}"
                                 )
+
+    def test_wsm_compiler_publishes_the_tables_used_for_python_parity(self) -> None:
+        from tokenizers import Tokenizer, models
+
+        reference = self._export_dir / "arith_exact__qwen_1digit" / "manifest.json"
+        manifest = json.loads(reference.read_text())
+        pieces = _qwen_1digit_vocab_pieces()
+        tokenizer = Tokenizer(models.WordLevel({piece: i for i, (piece, _) in enumerate(pieces)}))
+        tokenizer.add_special_tokens([piece for piece, special in pieces if special])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tokenizer.save(str(root / "tokenizer.json"))
+            config = root / "config.json"
+            config.write_text(json.dumps(manifest["config"]))
+            binary = os.environ.get("PORTIA_WSM_BIN")
+            command = [binary] if binary else ["cargo", "run", "--quiet", "-p", "portia-wsm", "--"]
+            subprocess.run([*command, "compile-tensor-vm", "--tokenizer-json", root / "tokenizer.json",
+                            "--config-json", config, "--out-bundle-dir", root / "bundle"], check=True, cwd=REPO_ROOT)
+            tables = (root / "bundle/tables.safetensors").read_bytes()
+            self.assertEqual(hashlib.sha256(tables).hexdigest(), manifest["tables_safetensors_sha256"])
 
     def test_batched_b8_bit_exact_parity_across_modes_and_tokenizers(self) -> None:
         assert self._export_dir is not None

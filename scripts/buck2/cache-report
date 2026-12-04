@@ -95,6 +95,8 @@ def main():
     gate = parser.add_mutually_exclusive_group()
     gate.add_argument("--require-all-hits", action="store_true",
                         help="require an independent build and test replay from NativeLink")
+    gate.add_argument("--require-test-hits", action="store_true",
+                        help="require every test to hit NativeLink, including on a warm daemon")
     gate.add_argument("--expect-misses-within", type=argparse.FileType(encoding="utf-8"),
                       metavar="CQUERY", help="check leaf re-executions against saved cquery rdeps")
     args = parser.parse_args()
@@ -111,6 +113,7 @@ def main():
         unexpected = counts.keys() - {"inline", "deferred", "action_cache"}
         if unexpected or not counts.get("action_cache"):
             sys.exit("expected remote Action Cache hits for all executable build actions")
+    if args.require_all_hits or args.require_test_hits:
         if any(test["execution"] != "action_cache" for test in report["test_runs"]):
             sys.exit("expected a remote Action Cache hit for every test run")
     if cone:

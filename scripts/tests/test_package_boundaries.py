@@ -1,6 +1,8 @@
 """Structural budgets and patchable public namespaces for worker and lab packages."""
-from collections import OrderedDict
+import ast
+from collections import OrderedDict, defaultdict
 from pathlib import Path
+import runpy
 import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -18,6 +20,44 @@ class Intercepted(Exception):
 
 
 class PackageBoundaryTests(unittest.TestCase):
+    def test_buck_python_suites_partition_all_test_modules(self):
+        tests = SCRIPTS / 'tests'
+        suites = runpy.run_path(str(SCRIPTS.parent / 'build/rust/python_suites.bzl'))['PYTHON_SUITES']
+        owners = defaultdict(list)
+        for name, spec in suites.items():
+            modules = {path for pattern in spec['modules'] for path in tests.glob(pattern)}
+            excluded = {path for pattern in spec.get('exclude', []) for path in tests.glob(pattern)}
+            self.assertTrue(modules - excluded, name)
+            for path in sorted(modules - excluded):
+                owners[path.relative_to(tests)].append(name)
+        discovered = sorted(SCRIPTS.rglob('test_*.py'))
+        self.assertEqual([p for p in discovered if not p.is_relative_to(tests)], [])
+        expected = {path.relative_to(tests) for path in discovered}
+        self.assertEqual(expected, set(owners))
+        self.assertEqual({p: names for p, names in owners.items() if len(names) != 1}, {})
+
+    def test_worker_import_and_subprocess_boundaries(self):
+        packages = ('worker_common', 'inkling_worker', 'inkling_lab', 'qwen_worker', 'garak_lab')
+        paths = list(SCRIPTS.glob('*.py'))
+        for package in packages:
+            paths.extend((SCRIPTS / package).rglob('*.py'))
+        for path in sorted(paths):
+            for node in ast.walk(ast.parse(path.read_bytes(), filename=str(path))):
+                if isinstance(node, ast.List):
+                    self.assertNotEqual([x.value for x in node.elts[:2] if isinstance(x, ast.Constant)],
+                                        ['cargo', 'build'], str(path))
+                if path.relative_to(SCRIPTS).parts[0] in ('worker_common', 'inkling_worker'):
+                    names = ([a.name for a in node.names] if isinstance(node, ast.Import)
+                             else [node.module] if isinstance(node, ast.ImportFrom) and node.module else [])
+                    for name in names:
+                        self.assertNotEqual(name.split('.')[0], 'qwen_worker', str(path))
+
+    def test_tensor_vm_and_qwen_package_layout(self):
+        for package in ('qwen_worker/engine', 'qwen_worker/siblings/deflated'):
+            self.assertTrue((SCRIPTS / package / '__init__.py').is_file(), package)
+        for package, count in [('qwen_worker/siblings', 5), ('worker_common/tensor_vm', 7), ('tests/tensor_vm', 5)]:
+            self.assertEqual(len(list((SCRIPTS / package).glob('*.py'))), count, package)
+
     def test_sub1k_source_budgets(self):
         split_packages = (
             'inkling_worker/sidecar_banks', 'inkling_worker/visit48_capture',

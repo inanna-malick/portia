@@ -6,10 +6,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from .verify_garak_artifact_provenance import verify_garak_artifact_provenance
+from garak_lab.verify_garak_artifact_provenance import verify_garak_artifact_provenance
 
 
-ARTIFACTS = Path(__file__).resolve().parents[2] / 'artifacts'
+ARTIFACTS = Path(__file__).resolve().parents[3] / 'artifacts'
 ARCHIVED_RECEIPT_SHA256 = 'cdb7e87be91fb19c94f6ec45028fffb8df4b0c40e20272a97efd3dc3672fe156'
 ARCHIVED_CARTRIDGE_SHA256 = '1778920d5c1ddc2041ad180f1a4744bf5871c0144268f8d02002fef8f39ee1e7'
 

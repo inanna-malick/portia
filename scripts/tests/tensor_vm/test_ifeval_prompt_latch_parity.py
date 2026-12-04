@@ -3,9 +3,7 @@ from __future__ import annotations
 
 import ast
 import json
-import os
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 from unittest.mock import patch
@@ -18,6 +16,7 @@ SCRIPTS_DIR = REPO_ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+from tests.tensor_vm import export_parity_fixtures  # noqa: E402
 from worker_common.tensor_vm import TorchTensorVm  # noqa: E402
 
 TENSOR_VM_INIT_PY = SCRIPTS_DIR / "worker_common" / "tensor_vm" / "__init__.py"
@@ -57,25 +56,7 @@ class TestIfevalPromptLatchParity(unittest.TestCase):
     def test_batched_b8_ifeval_prompt_latch_bit_exact_parity_and_silent_lane(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             export_dir = Path(tmp) / "ifeval_parity_fixtures"
-            env = dict(os.environ)
-            env["PORTIA_EXPORT_IFEVAL_LATCH_PARITY_DIR"] = str(export_dir)
-            subprocess.run(
-                [
-                    "cargo",
-                    "test",
-                    "--quiet",
-                    "-p",
-                    "portia-tensor-vm",
-                    "--test",
-                    "tensor_vm_proptest_suite",
-                    "export_ifeval_latch_parity_fixtures_when_env_set",
-                    "--",
-                    "--exact",
-                ],
-                cwd=str(REPO_ROOT),
-                env=env,
-                check=True,
-            )
+            export_parity_fixtures(ifeval=export_dir)
 
             cases = json.loads(
                 (export_dir / "ifeval_parity_cases.json").read_text(encoding="utf-8")

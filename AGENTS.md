@@ -34,7 +34,7 @@ Portia compiles gradient-free weight edits and runs them alongside stateful toke
 - Keep each Rust source directory to at most eight sibling Rust files. Group related modules by responsibility. Follow the workspace tier DAG. Runtime substrates are solver-free, and the production CLI and world harnesses have distinct dependency boundaries.
 - Run engineering checks inside the project Nix shell. Use deterministic synthetic checkpoints for CPU integration. The operator owns real-model experiments. The [workspace hygiene suite](crates/foundation/portia-core/tests/workspace_tier_dag_and_hygiene_suite.rs) exercises the crate graph and repository layout.
 
-On a configured swarm-01 checkout, run `just buck-test` with the targets covering your change. Select Python modules by package. For full qualification, run `just buck-test //...` followed by `just buck-build //:workspace_build`. [Subsystem test commands and checkout setup](docs/BUCK2_BUILD_AND_CACHE.md#build-and-run-tests)
+On a configured swarm-01 checkout, run `just buck-test` with the targets covering your change. Select a Python suite by label, for example `just buck-test //:python_frontier`. Use `just buck-python` for all Python suites. For full qualification, run `just buck-test` for Rust and Python, followed by `just buck-build //:workspace_build`. [Subsystem test commands and checkout setup](docs/BUCK2_BUILD_AND_CACHE.md#build-and-run-tests)
 
 Cargo uses its available CPUs and honors `CARGO_BUILD_JOBS` when supplied. The full-workspace Cargo and Python checks run separately.
 
