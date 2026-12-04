@@ -198,13 +198,18 @@ def _install_fast_qwen35_kernels_if_available() -> None:
         return
     try:
         from fla.ops.gated_delta_rule import chunk_gated_delta_rule, fused_recurrent_gated_delta_rule
-        from inspect import unwrap
+        from inspect import Parameter, signature, unwrap
 
         def dispatch(cuda_kernel, fallback):
             torch_reference = unwrap(fallback)
+            cuda_params = frozenset(
+                name for name, param in signature(cuda_kernel).parameters.items()
+                if param.kind not in (Parameter.VAR_POSITIONAL, Parameter.VAR_KEYWORD)
+            )
             def gated_delta_rule(query, *args, **kwargs):
                 if query.is_cuda:
-                    return cuda_kernel(query, *args, **kwargs)
+                    filtered = {k: v for k, v in kwargs.items() if k in cuda_params} if cuda_params else kwargs
+                    return cuda_kernel(query, *args, **filtered)
                 if kwargs.get('cu_seqlens') is not None or kwargs.get('seq_idx') is not None:
                     raise ValueError('The PyTorch gated delta rule cannot keep packed sequences apart')
                 return torch_reference(query, *args, **kwargs)
