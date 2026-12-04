@@ -40,8 +40,8 @@ PYTHON_SUITES = {
         files = ["scripts/tests/inkling/fixtures.py", "deploy/inkling_worker/verify_env.py"], bins = _CLI,
     ),
     "inkling_xray": dict(
-        modules = ["inkling/test_visit48_and_stdio.py"], deps = _WORKBENCH + [
-            ":inkling_worker", ":inkling_lab", ":inkling_stdio", ":inkling_xray",
+        modules = ["inkling/test_visit48_and_stdio.py"], deps = _INKLING + [
+            ":inkling_stdio", ":inkling_xray", ":stage_forward_modules", ":flight_workbench",
         ],
         files = ["scripts/tests/inkling/fixtures.py"], bins = _CLI,
     ),
@@ -70,7 +70,8 @@ PYTHON_SUITES = {
         bins = _CLI + ["PORTIA_LAB_BIN"],
     ),
     "qwen_worker": dict(
-        modules = ["test_qwen_worker_*.py"], deps = _QWEN + [":qwen_stdio", ":shipped_cartridges", ":garak_cartridge"],
+        modules = ["test_qwen_worker_*.py"], deps = _QWEN + [":qwen_stdio"],
+        files = ["artifacts/*cartridge*.json"],
         bins = _CLI,
     ),
     "reproduction": dict(
