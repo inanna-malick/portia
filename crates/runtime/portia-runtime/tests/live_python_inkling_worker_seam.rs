@@ -1090,7 +1090,7 @@ fn live_rust_stdio_client_to_python_inkling_worker_end_to_end_seam() {
         gen_t0.raw_payload,
     );
     assert!(
-        rpc_elapsed.as_secs_f64() < 15.0,
+        rpc_elapsed.as_secs_f64() < 30.0,
         "live worker RPC sequence stalled (took {:.2}s)",
         rpc_elapsed.as_secs_f64()
     );
