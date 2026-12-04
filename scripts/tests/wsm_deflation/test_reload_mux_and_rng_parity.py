@@ -156,6 +156,33 @@ def _build_planted_qwen3_model(vocab_size: int = 64, d_model: int = 32, base_m: 
 
 
 class TestReloadMuxAndRngParity(unittest.TestCase):
+    def test_reload_rejects_overflow_in_dormant_bank_without_advancing_epoch(self) -> None:
+        engine = _build_engine(_build_planted_qwen3_model())
+        handle_worker_request(engine, {"op": "prefill", "token_batches": [[2, 3]]})
+        slot = engine._current_slot()
+        provenance = engine.runtime_provenance
+        logits = slot.last_logits
+        projection = engine.model.model.layers[0].mlp.gate_proj
+
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "overflow.json"
+            digest = _write_manifest(path, {
+                "model_id": "Qwen/Qwen3-0.6B-Base",
+                "base_intermediate_size": 64,
+                "widened_slots": 3,
+                "banks": {"OrientTrunk": {"0": [_planted_slot(64, out_coord=2, down_scale=1e100)]}},
+            })
+            with self.assertRaisesRegex(ValueError, "w_down contains non-finite values"):
+                engine.reload_cartridge(path, expected_sha256=digest, reset_slots=True)
+
+        self.assertIs(engine.runtime_provenance, provenance)
+        self.assertIs(engine._current_slot(), slot)
+        self.assertIs(slot.last_logits, logits)
+        self.assertEqual(slot.session_token_ids, [2, 3])
+        self.assertIs(engine.model.model.layers[0].mlp.gate_proj, projection)
+        self.assertEqual(engine.active_bank, "Base")
+        self.assertFalse(engine._worker_poisoned)
+
     def test_reload_cartridge_pid_sha_width_stale_logits_and_unmount(self) -> None:
         torch.manual_seed(11)
         model = _build_planted_qwen3_model()

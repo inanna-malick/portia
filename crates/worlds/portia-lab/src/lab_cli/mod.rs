@@ -191,6 +191,9 @@ pub enum LabCommands {
         cartridge: Option<PathBuf>,
         #[arg(long)]
         worker_cmd: Option<String>,
+        /// Connect SQL execution and capture to a resident Qwen worker.
+        #[arg(long)]
+        worker_url: Option<String>,
         #[arg(long)]
         openai_model: Option<String>,
         /// Set thinking and payload limits for live SQL rooms. Release uses 8192/2048, wind-tunnel-rapid uses 1024/512.

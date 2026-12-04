@@ -16,13 +16,10 @@ impl SharedStdioWorkerHandle {
             spec.capture_residual = eff.values.includes_residual();
         }
         let resp = {
-            let mut guard = self
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut guard = self.inner.connection();
             prepare_remote_safe_turn_spec(&mut spec, guard.is_remote())?;
             let req = WorkerRequest::GenerateSpan { spec };
-            guard.query_stdio_worker_on_slot(Some(&self.kv_slot), &req)?
+            guard.query(Some(&self.kv_slot), &req)?
         };
         match resp {
             WorkerResponse::GeneratedSpan { output } => Ok(output),
@@ -71,10 +68,7 @@ impl SharedStdioWorkerHandle {
             }
         }
         let resp = {
-            let mut guard = self
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut guard = self.inner.connection();
             let is_remote = guard.is_remote();
             for spec in &mut specs {
                 prepare_remote_safe_turn_spec(spec, is_remote)?;
@@ -149,15 +143,12 @@ impl SharedStdioWorkerHandle {
             request.base_turn.capture_residual = self.default_capture.values.includes_residual();
         }
         let resp = {
-            let mut guard = self
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut guard = self.inner.connection();
             prepare_remote_safe_deflated_siblings_request(&mut request, guard.is_remote())?;
             let req = WorkerRequest::GenerateDeflatedSiblings {
                 request: DeflatedSiblingsWireRequest::Inkling(request.clone()),
             };
-            guard.query_stdio_worker_on_slot(Some(&self.kv_slot), &req)?
+            guard.query(Some(&self.kv_slot), &req)?
         };
         match resp {
             WorkerResponse::GeneratedDeflatedSiblings {
@@ -190,11 +181,8 @@ impl SharedStdioWorkerHandle {
             request: DeflatedSiblingsWireRequest::Qwen(request.clone()),
         };
         let resp = {
-            let mut guard = self
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.query_stdio_worker_on_slot(Some(&self.kv_slot), &req)?
+            let mut guard = self.inner.connection();
+            guard.query(Some(&self.kv_slot), &req)?
         };
         match resp {
             WorkerResponse::GeneratedDeflatedSiblings {
@@ -243,11 +231,8 @@ impl SharedStdioWorkerHandle {
             request: request.clone(),
         };
         let resp = {
-            let mut guard = self
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.query_stdio_worker_on_slot(None, &req)?
+            let mut guard = self.inner.connection();
+            guard.query(None, &req)?
         };
         match resp {
             WorkerResponse::GeneratedRawTokensBatch { reply } => {
@@ -268,11 +253,8 @@ impl SharedStdioWorkerHandle {
         request.validate()?;
         let req = WorkerRequest::InspectBf16Forward { request };
         let resp = {
-            let mut guard = self
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.query_stdio_worker_on_slot(None, &req)?
+            let mut guard = self.inner.connection();
+            guard.query(None, &req)?
         };
         match resp {
             WorkerResponse::InspectedBf16Forward { reply } => Ok(reply),

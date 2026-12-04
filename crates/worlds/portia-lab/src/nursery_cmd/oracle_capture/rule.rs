@@ -96,6 +96,8 @@ pub struct OracleCaptureHarvestConfig {
     #[serde(default = "default_oracle_capture_jobs")]
     pub jobs: usize,
     #[serde(default)]
+    pub worker_endpoint: portia_core::WorkerEndpointSpec,
+    #[serde(default)]
     pub worker_sharing: crate::WorkerSharing,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_batch_size: Option<usize>,
@@ -128,6 +130,7 @@ impl Default for OracleCaptureHarvestConfig {
             max_thinking_tokens: None,
             widened_slots: 128,
             jobs: 1,
+            worker_endpoint: Default::default(),
             worker_sharing: crate::WorkerSharing::default(),
             max_batch_size: None,
             rewriter: None,

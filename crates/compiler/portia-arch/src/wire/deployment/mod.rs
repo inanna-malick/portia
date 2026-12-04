@@ -2,6 +2,7 @@
 mod rapid;
 pub use rapid::{PhysicalGroupRecord, RapidBankProjection};
 pub mod recurrent;
+mod shard_cache;
 mod substrate;
 #[cfg(test)]
 mod tests;
@@ -12,6 +13,7 @@ use portia_core::{CartridgeBank, ExoRoleStance, Mode, PrefillSegmentKind};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
+pub use shard_cache::{verify_resident_shard_stamps, with_resident_shard_cache};
 pub use substrate::InstalledSubstrate;
 
 fn invalid(e: impl std::fmt::Display) -> V2CompilerError {

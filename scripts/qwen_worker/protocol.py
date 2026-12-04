@@ -1,6 +1,7 @@
-"""JSON-over-stdio request dispatch for `LiveQwen35Engine`."""
+"""Transport-independent JSON request dispatch for `LiveQwen35Engine`."""
 from __future__ import annotations
 
+import os
 from typing import Any
 
 from .batched_raw import generate_raw_tokens_batch_qwen
@@ -64,6 +65,7 @@ def _sanitize_wire_provenance(engine: Any, raw_prov: dict[str, Any], hello_paylo
     out["model_mismatch_override"] = bool(out["model_mismatch_override"])
     out["cartridge_mounted"] = bool(out["cartridge_mounted"])
     out["actual_model_loaded"] = bool(out["actual_model_loaded"])
+    out["checkpoint_load_count"] = getattr(engine, "checkpoint_load_count", raw_prov.get("checkpoint_load_count", 1))
     if "effective_tokenizer_sha256" in raw_prov:
         out["effective_tokenizer_sha256"] = raw_prov["effective_tokenizer_sha256"]
     if (numeric_sha := getattr(engine, "numerical_backend_sha256", None)) is not None:
@@ -101,6 +103,7 @@ def handle_worker_request(engine: LiveQwen35Engine, req: dict[str, Any]) -> dict
         exec_ready = bool(not getattr(engine, "_worker_poisoned", False) and prov.get("actual_model_loaded", True))
         response = {
             "status": "runtime_metadata",
+            "worker_pid": os.getpid(),
             "executable_ready": exec_ready,
             "provenance": prov,
             "available_banks": sorted(b for b in getattr(engine, "cartridges", {}).keys() if b != "Base"),
@@ -166,6 +169,8 @@ def handle_worker_request(engine: LiveQwen35Engine, req: dict[str, Any]) -> dict
             "reprefilled": False,
             "seq_len": 0,
         }
+    if op == "drop_kv_slots_prefix":
+        return {"status": "dropped_kv_slots", "dropped_slots": engine.drop_kv_slots_prefix(req.get("prefix", ""))}
     if op == "drop_kv_slot":
         drop_fn = getattr(engine, "drop_kv_slot", None)
         existed = bool(drop_fn(slot_id)) if callable(drop_fn) else False

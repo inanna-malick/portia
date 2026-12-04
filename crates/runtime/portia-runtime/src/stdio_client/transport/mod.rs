@@ -73,23 +73,7 @@ impl WorkerTransport for StdioQwenWorkerClient {
         active_kv_slots: Vec<KvSlotId>,
     ) -> Result<InactiveSlotsPagedOutcome> {
         let req = WorkerRequest::PageInactiveSlots { active_kv_slots };
-        match self.send_raw_rpc_on_slot(None, &req)? {
-            WorkerResponse::InactiveSlotsPaged {
-                paged_to_cpu_slots,
-                resident_gpu_slots,
-            } => Ok(InactiveSlotsPagedOutcome {
-                paged_to_cpu_slots,
-                resident_gpu_slots,
-            }),
-            WorkerResponse::UnknownOp { .. } => Ok(InactiveSlotsPagedOutcome::default()),
-            WorkerResponse::Error { message, .. } => {
-                Err(WorkerFatalError::RemoteWorkerError { message }.into())
-            }
-            other => Err(WorkerFatalError::ProtocolMismatch(format!(
-                "unexpected response to page_inactive_slots: {other:?}"
-            ))
-            .into()),
-        }
+        pipes::accept_page(self.send_raw_rpc_on_slot(None, &req)?)
     }
 
     fn prefill(

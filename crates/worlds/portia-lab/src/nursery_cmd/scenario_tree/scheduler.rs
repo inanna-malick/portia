@@ -14,8 +14,8 @@ use anyhow::{ensure, Context, Result};
 use portia_compiler::model_identity::{normalize_model_identifier, WorkerLaunchOptions};
 use portia_nursery::procedural_sql::{BranchTreeConfig, NurseryDatabaseSweep, NurseryDialect, ScenarioBranchTree, WorldPartition};
 use portia_runtime::{
-    resolve_and_inspect_worker_cartridge, spawn_configured_worker_with_resolved,
-    ResolvedWorkerCartridge, StdioQwenWorkerClient, WorkerTransport,
+    resolve_and_inspect_worker_cartridge, connect_qwen_worker_endpoint,
+    ResolvedWorkerCartridge, PhysicalQwenWorker, WorkerTransport,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Write};
@@ -222,7 +222,7 @@ fn spawn_tree_worker_slot(
     resolved: &ResolvedWorkerCartridge,
     slot: usize,
     total_jobs: usize,
-) -> Result<StdioQwenWorkerClient> {
+) -> Result<PhysicalQwenWorker> {
     let model = normalize_model_identifier(&cfg.model);
     let slot_opts = WorkerLaunchOptions {
         model_family: cfg.launch_options.model_family.clone(),
@@ -233,12 +233,10 @@ fn spawn_tree_worker_slot(
             total_jobs,
         ),
     };
-    spawn_configured_worker_with_resolved(
+    connect_qwen_worker_endpoint(
         &model,
         resolved,
-        cfg.worker_cmd.as_deref(),
-        &resolved.display_label,
-        false,
+        &cfg.worker_endpoint,
         &slot_opts,
     )
     .context("failed spawning scenario-tree worker slot")
@@ -378,6 +376,7 @@ fn is_selected(cfg: &ProceduralTreeRunConfig, id: usize, tier: portia_nursery::E
 pub fn run_procedural_nursery_tree_sweep(
     config: &ProceduralTreeRunConfig,
 ) -> Result<ProceduralTreeSweepReport> {
+    config.worker_sharing.validate_endpoint(&config.worker_endpoint)?;
     let started = Instant::now();
     super::rubric::preflight_verify_official_sweep_judge(
         config.self_check,
@@ -422,7 +421,7 @@ pub fn run_procedural_nursery_tree_sweep(
 
     let run_sweep = |progress: &super::progress::SweepProgress| {
         run_on_lab_runtime(async move {
-            let (workers, frontier): (Vec<_>, _) = match spawn_resolved {
+            let (mut workers, frontier): (Vec<_>, _) = match spawn_resolved {
                 Some(resolved) => {
                     let (slots, frontier) = prewarm_qwen_slots(
                         jobs, spawn_cfg.worker_sharing, spawn_cfg.max_batch_size,
@@ -440,17 +439,17 @@ pub fn run_procedural_nursery_tree_sweep(
             if exec_cfg.record_calibration_rollout {
                 let mut checkpoints = BTreeMap::new();
                 let mut processes = BTreeMap::<u32, super::RecordedSqlSource>::new();
-                for (slot, lane) in &workers {
-                    let lane = lane.as_ref().context("missing live rollout worker")?;
-                    let source = lane.with_physical(|worker| -> Result<_> {
-                        let entry = match processes.entry(worker.worker_pid()) {
-                            std::collections::btree_map::Entry::Occupied(entry) => return Ok(entry.get().clone()),
-                            std::collections::btree_map::Entry::Vacant(entry) => entry,
-                        };
-                        let (source, _) = super::RecordedSqlSource::acquire(worker, &mut checkpoints)?;
-                        Ok(entry.insert(source).clone())
-                    })?;
-                    rollout_sources.insert(*slot, source);
+                for (slot, lane) in &mut workers {
+                    let lane = lane.as_mut().context("missing live rollout worker")?;
+                    let pid = lane.worker_pid().context("rollout worker lacks physical PID")?;
+                    let source = match processes.entry(pid) {
+                        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            let (source, _) = super::RecordedSqlSource::acquire(lane, &mut checkpoints)?;
+                            entry.insert(source)
+                        }
+                    };
+                    rollout_sources.insert(*slot, source.clone());
                 }
             }
             let provenance = workers

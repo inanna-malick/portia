@@ -6,38 +6,9 @@ use crate::stdio_client::mount_state::{MountedCartridgeState, RuntimeProvenance}
 use crate::stdio_client::protocol::{WorkerRequest, WorkerResponse};
 use portia_arch::model_identity::verify_measured_worker_hello;
 use portia_arch::model_identity::{normalize_model_identifier, resolve_model_family};
-use portia_core::{CartridgeBank, CartridgeRequestSpec};
-use std::collections::BTreeSet;
 use std::path::Path;
 
 impl HttpInklingWorkerClient {
-    pub fn load_manifest_from_cartridge_path(
-        &mut self,
-        cartridge_path: Option<&Path>,
-    ) -> Result<()> {
-        let Some(cartridge_path) = cartridge_path else {
-            self.mounted_cartridge = MountedCartridgeState::UnpatchedBaseTrunk;
-            self.manifest_mode_grammars.clear();
-            return Ok(());
-        };
-        let resolved =
-            crate::stdio_client::launch::resolve_explicit_cartridge_against_roots(cartridge_path);
-        let inspected = crate::stdio_client::pipes::load_inspected_manifest(&resolved)?;
-        self.mounted_cartridge = MountedCartridgeState::from_inspected(&inspected);
-        self.manifest_mode_grammars = match inspected {
-            portia_arch::model_identity::InspectedCartridge::UnpatchedBase { .. } => {
-                Default::default()
-            }
-            portia_arch::model_identity::InspectedCartridge::Layer { manifest, .. } => {
-                manifest.mode_grammars
-            }
-            portia_arch::model_identity::InspectedCartridge::Site { manifest, .. } => {
-                manifest.mode_grammars
-            }
-        };
-        Ok(())
-    }
-
     #[must_use]
     pub fn is_executable_ready(&self) -> bool {
         self.executable_ready && self.core.poisoned_reason.get().is_none()
@@ -71,10 +42,26 @@ impl HttpInklingWorkerClient {
     fn apply_handshake_metadata(
         &mut self,
         requested_model: &str,
-        mut provenance: RuntimeProvenance,
-        available_banks: BTreeSet<CartridgeBank>,
-        executable_ready: bool,
+        reply: WorkerResponse,
     ) -> Result<()> {
+        let WorkerResponse::RuntimeMetadata {
+            mut provenance, available_banks, executable_ready,
+            frontier_max_batch_size, worker_pid, mount_epoch, ..
+        } = reply else {
+            return Err(WorkerLaunchError::HandshakeProtocolMismatch {
+                detail: format!("{reply:?}")
+            }.into());
+        };
+        if self.mount_epoch.is_some() && self.mount_epoch != mount_epoch {
+            return Err(RuntimeError::StaleMountEpoch {
+                message: format!("handshake changed from {:?} to {mount_epoch:?}", self.mount_epoch)
+            });
+        }
+        if self.worker_pid.is_some() && self.worker_pid != worker_pid {
+            return Err(WorkerLaunchError::MeasuredHelloMismatch {
+                detail: "runtime metadata came from another resident process".into(),
+            }.into());
+        }
         if self.provenance.cartridge_sha256.is_some()
             && provenance.cartridge_sha256.is_some()
             && provenance.cartridge_sha256 != self.provenance.cartridge_sha256
@@ -93,66 +80,20 @@ impl HttpInklingWorkerClient {
         self.mounted_cartridge = self
             .mounted_cartridge
             .observe(&provenance, available_banks)?;
+        self.mount_epoch = mount_epoch;
+        self.worker_pid = worker_pid;
+        self.frontier_max_batch_size = frontier_max_batch_size;
         self.executable_ready = executable_ready;
+        self.remote_cartridge_path.clone_from(&provenance.cartridge_path);
         self.provenance = provenance;
         Ok(())
     }
 
     pub fn handshake_runtime_metadata(&mut self, requested_model: &str) -> Result<()> {
-        match self.query_http_worker_on_slot(None, &WorkerRequest::RuntimeMetadata { include_installed_substrate: false })? {
-            WorkerResponse::RuntimeMetadata {
-                provenance,
-                available_banks,
-                executable_ready,
-                ..
-            } => self.apply_handshake_metadata(
-                requested_model,
-                provenance,
-                available_banks,
-                executable_ready,
-            ),
-            other => Err(WorkerLaunchError::HandshakeProtocolMismatch {
-                detail: format!("{other:?}"),
-            }
-            .into()),
-        }
-    }
-
-    pub fn try_handshake_runtime_metadata(&mut self, requested_model: &str) -> Result<bool> {
-        match self.send_raw_rpc_on_slot(None, &WorkerRequest::RuntimeMetadata { include_installed_substrate: false }) {
-            Ok(WorkerResponse::RuntimeMetadata {
-                provenance,
-                available_banks,
-                executable_ready,
-                ..
-            }) => {
-                self.apply_handshake_metadata(
-                    requested_model,
-                    provenance,
-                    available_banks,
-                    executable_ready,
-                )?;
-                Ok(true)
-            }
-            Err(err @ RuntimeError::WorkerFatal(WorkerFatalError::WorkerPoisoned { .. })) => {
-                Err(err)
-            }
-            Ok(_) | Err(_) => Ok(false),
-        }
-    }
-
-    /// Hot-swap or unmount (`cartridge_blob_sha256: None`) the active sidecar cartridge bundle on
-    /// the resident HTTP worker and apply its refreshed `RuntimeMetadata`.
-    pub fn reload_cartridge_bundle(
-        &mut self,
-        requested_model: &str,
-        cartridge_blob_sha256: Option<String>,
-    ) -> Result<()> {
-        self.reload_checked(
-            requested_model,
-            cartridge_blob_sha256,
-            &MountedCartridgeState::ShellWorkerAllBanks,
-        )
+        let reply = self.query_http_worker_on_slot(None, &WorkerRequest::RuntimeMetadata {
+            include_installed_substrate: false,
+        })?;
+        self.apply_handshake_metadata(requested_model, reply)
     }
 
     fn reload_checked(
@@ -169,14 +110,31 @@ impl HttpInklingWorkerClient {
                 mut provenance,
                 available_banks,
                 executable_ready,
+                frontier_max_batch_size, worker_pid, mount_epoch,
                 ..
             } => {
                 let observed = (|| -> Result<MountedCartridgeState> {
+                    if let Some(previous) = self.mount_epoch {
+                        if mount_epoch.is_none() || previous.checked_add(1) != mount_epoch {
+                            return Err(WorkerFatalError::ProtocolMismatch(format!(
+                                "reload from mount epoch {previous} returned {mount_epoch:?}"
+                            )).into());
+                        }
+                    }
                     if (provenance.measured_hello.is_some() || provenance.bank_release.is_some()) && !executable_ready {
                         return Err(WorkerLaunchError::MeasuredHelloMismatch { detail: "HTTP worker reported executable_ready=false".into() }.into());
                     }
                     self.verify_measured_hello_if_present(requested_model, &provenance)?;
                     if let Some(previous) = &self.provenance.measured_hello {
+                        if provenance.measured_hello.as_ref().is_none_or(|hello|
+                            hello.config_sha256 != previous.config_sha256 ||
+                            hello.tokenizer_sha256 != previous.tokenizer_sha256 ||
+                            hello.canonical_model_family != previous.canonical_model_family)
+                            || self.worker_pid.is_some() && self.worker_pid != worker_pid {
+                            return Err(WorkerLaunchError::MeasuredHelloMismatch {
+                                detail: "bank reload changed the resident checkpoint or process".into()
+                            }.into());
+                        }
                         let resident = provenance.measured_hello.as_ref()
                             .and_then(|hello| hello.resident_pin_sha256.as_ref());
                         if previous.resident_pin_sha256.as_ref() != resident {
@@ -194,12 +152,22 @@ impl HttpInklingWorkerClient {
                         }
                         return MountedCartridgeState::UnpatchedBaseTrunk.observe(&provenance, available_banks);
                     }
+                    if let MountedCartridgeState::LoadedManifest { available_banks: expected } = expected_mount {
+                        if provenance.measured_hello.is_some() && expected != &available_banks {
+                            return Err(WorkerFatalError::ProtocolMismatch("reloaded bank inventory differs from manifest".into()).into());
+                        }
+                    }
                     expected_mount.observe(&provenance, available_banks)
                 })().inspect_err(|err| { self.core.record_poison(&err.to_string()); })?;
                 self.mounted_cartridge = observed;
                 self.manifest_mode_grammars.clear();
                 provenance.requested_model = requested_model.to_owned();
+                self.default_dirty.store(false, std::sync::atomic::Ordering::Relaxed);
+                self.mount_epoch = mount_epoch;
+                self.worker_pid = worker_pid;
+                self.frontier_max_batch_size = frontier_max_batch_size;
                 self.executable_ready = executable_ready;
+                self.remote_cartridge_path.clone_from(&provenance.cartridge_path);
                 self.provenance = provenance;
                 Ok(())
             }
@@ -218,64 +186,33 @@ impl HttpInklingWorkerClient {
         }
     }
 
-    /// Synchronize a resolved [`CartridgeRequestSpec`] against the remote HTTP worker's mounted
-    /// `RuntimeProvenance`, sending `ReloadCartridgeBundle(None)` on
-    /// [`CartridgeRequestSpec::UnpatchedBase`] strictly when a global cartridge is currently
-    /// mounted (`cartridge_mounted || cartridge_sha256.is_some()`, preserving warm episode KV slots
-    /// across `flight resume/fork/deflate/xray` and `--jobs N` sweeps when already unmounted), and
-    /// uploading via `/blobs/{sha256}` + `ReloadCartridgeBundle(Some(sha))` on
-    /// [`CartridgeRequestSpec::ExplicitFile`] digest mismatches.
-    pub fn sync_cartridge_spec_over_http(
+    pub(in crate::stdio_client) fn sync_resolved_cartridge(
         &mut self,
-        requested_model: &str,
-        spec: &CartridgeRequestSpec,
+        model: &str,
+        resolved: &crate::stdio_client::launch::ResolvedWorkerCartridge,
     ) -> Result<()> {
-        match spec {
-            CartridgeRequestSpec::UnpatchedBase => {
-                if self.provenance.cartridge_mounted || self.provenance.cartridge_sha256.is_some() {
-                    self.reload_cartridge_bundle(requested_model, None)?;
+        let expected = resolved.mounted_cartridge_state();
+        if self.provenance.cartridge_sha256 != resolved.expected_sha256
+            || self.provenance.cartridge_mounted != resolved.expected_mounted
+        {
+            if let Some(path) = &resolved.resolved_path {
+                let uploaded = self.ensure_blob_uploaded(path)?;
+                if Some(&uploaded) != resolved.expected_sha256.as_ref() {
+                    return Err(WorkerLaunchError::CartridgeChangedDuringHandshake.into());
                 }
-                self.load_manifest_from_cartridge_path(None)?;
-                Ok(())
             }
-            CartridgeRequestSpec::ExplicitFile(cartridge_path) => {
-                let resolved =
-                    crate::stdio_client::launch::resolve_explicit_cartridge_against_roots(
-                        cartridge_path,
-                    );
-                let inspected = crate::stdio_client::pipes::load_inspected_manifest(&resolved)?;
-                let expected_mount = MountedCartridgeState::from_inspected(&inspected);
-                let local_sha = inspected
-                    .provenance()
-                    .cartridge_sha256
-                    .as_ref()
-                    .ok_or(WorkerLaunchError::CartridgeChangedDuringHandshake)?;
-                if self.provenance.cartridge_sha256.as_ref() == Some(local_sha) {
-                    if self.provenance.bank_release.as_deref() != inspected.bank_release() {
-                        return Err(WorkerLaunchError::CartridgeChangedDuringHandshake.into());
-                    }
-                    self.mounted_cartridge = expected_mount;
-                } else {
-                    let uploaded_sha = self.ensure_blob_uploaded(&resolved)?;
-                    if uploaded_sha != *local_sha {
-                        return Err(WorkerLaunchError::CartridgeChangedDuringHandshake.into());
-                    }
-                    self.reload_checked(requested_model, Some(uploaded_sha), &expected_mount)?;
-                }
-                self.manifest_mode_grammars = match inspected {
-                    portia_arch::model_identity::InspectedCartridge::UnpatchedBase { .. } => {
-                        Default::default()
-                    }
-                    portia_arch::model_identity::InspectedCartridge::Layer { manifest, .. } => {
-                        manifest.mode_grammars
-                    }
-                    portia_arch::model_identity::InspectedCartridge::Site { manifest, .. } => {
-                        manifest.mode_grammars
-                    }
-                };
-                Ok(())
-            }
-            CartridgeRequestSpec::AutoDefaultForModel => Ok(()),
+            self.reload_checked(model, resolved.expected_sha256.clone(), &expected)?;
         }
+        if self.provenance.cartridge_sha256 != resolved.expected_sha256
+            || self.provenance.cartridge_mounted != resolved.expected_mounted
+            || self.provenance.bank_release.as_deref() != resolved.inspected.bank_release()
+            || (self.provenance.measured_hello.is_some() && self.mounted_cartridge != expected)
+        {
+            return Err(WorkerLaunchError::CartridgeChangedDuringHandshake.into());
+        }
+        self.mounted_cartridge = expected;
+        self.manifest_mode_grammars.clone_from(&resolved.mode_grammars);
+        self.provenance.cartridge_path = resolved.report_cartridge_path();
+        Ok(())
     }
 }

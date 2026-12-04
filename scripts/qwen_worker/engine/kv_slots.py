@@ -379,6 +379,31 @@ class _KvSlotLifecycle:
             return True
         return False
 
+    def drop_kv_slots_prefix(self, raw_prefix: str) -> list[str]:
+        if not isinstance(raw_prefix, str) or not (prefix := raw_prefix.strip()):
+            raise ValueError("drop_kv_slots_prefix requires a non-empty prefix")
+        slots, _ = self._ensure_kv_slot_table()
+        return [key for key in sorted(slots) if key.startswith(prefix) and self.drop_kv_slot(key)]
+
+    def _reset_cartridge_kv(self, reset_slots: bool) -> None:
+        self._write_model_rope_deltas(None)
+        if reset_slots:
+            self._kv_slots = {"default": _KvSlotState()}
+            self._active_kv_slot_id = "default"
+            return
+        # The stdio diagnostics can explicitly replay their histories in a new bank epoch.
+        slots, _ = self._ensure_kv_slot_table()
+        for slot in slots.values():
+            slot.past_key_values = None
+            slot.rope_deltas = None
+            slot.last_logits = None
+            slot.last_logits_bank = "Uninitialized"
+            slot.mux_state = None
+            slot.mux_spec_sha256 = None
+            slot.kv_banks_sha256 = None
+            slot.active_ll_matcher = None
+            slot.active_grammar_span_key = None
+
     def _release_accelerator_cache(self) -> None:
         gc.collect()
         torch_mod = getattr(self, "torch", None)

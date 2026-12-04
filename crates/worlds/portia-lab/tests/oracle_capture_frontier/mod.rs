@@ -1,6 +1,7 @@
 //! Scalar, serialized shared and true frontier equivalence on a real CPU checkpoint.
 mod capture;
 mod cohort;
+mod resident;
 mod worlds;
 
 use portia_lab::nursery_cmd::scenario_tree::{
@@ -48,6 +49,10 @@ struct Fixture {
 
 impl Fixture {
     fn new(root: &Path) -> Result<Self> {
+        Self::generate(root, &[])
+    }
+
+    fn generate(root: &Path, fixture_options: &[&Path]) -> Result<Self> {
         let (trees, lexicon, order_key) = worlds::trees()?;
         let bank = NurseryScenarioBankJson {
             schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V4.into(),
@@ -87,13 +92,12 @@ impl Fixture {
             );
             Ok(())
         };
-        run_python(&[
-            &checkpoint,
-            &manifest,
-            &tables,
-            Path::new("--order-key"),
-            Path::new(&order_key),
-        ])?;
+        let mut arguments = vec![
+            checkpoint.as_path(), manifest.as_path(), tables.as_path(),
+            Path::new("--order-key"), Path::new(&order_key),
+        ];
+        arguments.extend_from_slice(fixture_options);
+        run_python(&arguments)?;
         run_python(&[Path::new("check-banks"), &checkpoint, &manifest])?;
         let mut args = vec!["env".to_owned()];
         args.extend(CPU_ENV.iter().map(|(k, v)| format!("{k}={v}")));
@@ -150,7 +154,7 @@ impl Fixture {
             record_calibration_rollout: true,
             model: FAMILY.into(),
             cartridge: self.cartridge.clone(),
-            worker_cmd: Some(self.command.clone()),
+            worker_endpoint: portia_core::exo::WorkerEndpointSpec::CustomShellStdio(self.command.clone()),
             seed: worlds::SEED,
             channel: worlds::CHANNEL,
             loaded_bank: Some(self.bank.clone()),

@@ -3,7 +3,6 @@ use super::super::{
     parallel::frontier::ReferenceAcquisition, procedural::ProceduralHarvestWorkUnit, CaptureWorker, HarvestGeometrySetup, OracleCaptureHarvestConfig,
 };
 use anyhow::Result;
-#[cfg(not(target_os = "linux"))]
 use anyhow::Context;
 use portia_arch::wire::deployment::InstalledSubstrate;
 use portia_runtime::hash_local_file_sha256;
@@ -58,7 +57,7 @@ impl Source {
             .iter()
             .map(|u| digest(&(u.tree.as_ref(), &u.node_ids, &u.fold)))
             .collect::<Result<_>>()?;
-        let checkpoint = match &setup.rollout_acquisition {
+        let checkpoint = match &setup.physical_acquisition {
             Some((installed, _)) => installed.clone(),
             None => InstalledSubstrate::read(&setup.checkpoint_dir)?,
         };
@@ -67,26 +66,28 @@ impl Source {
         let mut worker_slots = BTreeMap::new();
         let mut producers = BTreeMap::<u32, String>::new();
         for (slot, lane) in workers {
-            let worker_sha = lane.with_physical(|worker| -> Result<String> {
-                let entry = match producers.entry(worker.worker_pid()) {
-                    std::collections::btree_map::Entry::Occupied(entry) => return Ok(entry.get().clone()),
-                    std::collections::btree_map::Entry::Vacant(entry) => entry,
-                };
-                if let Some(backend) = &worker.provenance.numerical_backend_sha256 {
-                    anyhow::ensure!(portia_core::provenance::is_valid_sha256_hex(backend),
-                        "capture worker reported an invalid numerical backend digest");
-                    numerical_backend_sha256.insert(backend.clone());
+            let pid = lane.worker_pid().context("capture worker lacks physical PID")?;
+            let worker_sha = match producers.entry(pid) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.get().clone(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let provenance = lane.provenance();
+                    if let Some(backend) = &provenance.numerical_backend_sha256 {
+                        anyhow::ensure!(portia_core::provenance::is_valid_sha256_hex(backend),
+                            "capture worker reported an invalid numerical backend digest");
+                        numerical_backend_sha256.insert(backend.clone());
+                    }
+                    let command = lane.launch_command();
+                    let portable = command.as_deref().map(|args|
+                        super::worker::portable_source(args, &provenance, &setup.checkpoint_dir, &checkpoint.sha256)
+                    ).transpose()?.flatten();
+                    all_workers_identified &= portable.is_some() && provenance.numerical_backend_sha256.is_some();
+                    let sha = match portable {
+                        Some(sha) => sha,
+                        None => digest(&(command, &provenance))?,
+                    };
+                    entry.insert(sha).clone()
                 }
-                let portable = worker.launch_command().map(|args|
-                    super::worker::portable_source(args, &worker.provenance, &setup.checkpoint_dir, &checkpoint.sha256)
-                ).transpose()?.flatten();
-                all_workers_identified &= portable.is_some() && worker.provenance.numerical_backend_sha256.is_some();
-                let sha = match portable {
-                    Some(sha) => sha,
-                    None => digest(&(worker.launch_command(), &worker.provenance))?,
-                };
-                Ok(entry.insert(sha).clone())
-            })?;
+            };
             anyhow::ensure!(worker_slots.insert(slot, worker_sha).is_none(), "duplicate capture worker slot {slot}");
         }
         let workers: BTreeSet<_> = worker_slots.values().cloned().collect();

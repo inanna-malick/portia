@@ -137,6 +137,8 @@ class _EngineSession:
         self._mount_bank("Base")
 
     def close(self) -> None:
+        if (verifier := getattr(self, "_fingerprint_verifier", None)) is not None:
+            verifier.close()
         slots, _ = self._ensure_kv_slot_table()
         for slot in slots.values():
             slot.past_key_values, slot.last_logits, slot.active_ll_matcher = None, None, None

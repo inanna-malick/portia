@@ -15,8 +15,8 @@ use anyhow::{Context, Result};
 use portia_compiler::model_identity::{normalize_model_identifier, WorkerLaunchOptions};
 use portia_core::{CartridgeRequestSpec, Mode, WireBankKey};
 use portia_runtime::{
-    resolve_and_inspect_worker_cartridge, spawn_configured_worker_with_resolved, CaptureBoundary,
-    StdioQwenWorkerClient, WorkerTransport,
+    resolve_and_inspect_worker_cartridge, connect_qwen_worker_endpoint, CaptureBoundary,
+    PhysicalQwenWorker, SharedStdioWorkerHandle, StdioQwenWorkerClient, WorkerTransport,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -261,7 +261,7 @@ pub fn run_oracle_capture_harvest_with_factory<F>(
 where
     F: Fn(usize, usize) -> Result<StdioQwenWorkerClient> + Send + Sync + 'static,
 {
-    run_harvest_with_pool(config, output_path, None, spawn_worker_slot)
+    run_harvest_with_pool(config, output_path, None, move |slot, jobs| spawn_worker_slot(slot, jobs).map(Into::into))
 }
 
 fn run_harvest_with_pool<F>(
@@ -271,7 +271,7 @@ fn run_harvest_with_pool<F>(
     spawn_worker_slot: F,
 ) -> Result<OracleCaptureHarvestReceipt>
 where
-    F: Fn(usize, usize) -> Result<StdioQwenWorkerClient> + Send + Sync + 'static,
+    F: Fn(usize, usize) -> Result<PhysicalQwenWorker> + Send + Sync + 'static,
 {
     let (units, train_episodes_harvested, branch_nodes_harvested) = build_procedural_work_units(
         config.channel,
@@ -292,7 +292,14 @@ where
     };
     let worker_count = config.jobs.max(1).min(available.max(1));
     if worker_count <= 1 && config.worker_sharing != crate::WorkerSharing::FrontierBatch {
-        let mut worker = spawn_worker_slot(0, 1)?;
+        let physical = spawn_worker_slot(0, 1)?;
+        let mut worker = if physical.is_http() {
+            let lane = SharedStdioWorkerHandle::qwen_job(physical, 0);
+            if let Some(path) = trace.as_deref() { lane.set_trace_jsonl(path)?; }
+            lane
+        } else {
+            SharedStdioWorkerHandle::new(physical, "default")
+        };
         let setup = super::prepare_harvest_geometry([&mut worker], config)?;
         return super::run_oracle_capture_harvest_with_units(
             &mut worker,
@@ -311,10 +318,8 @@ where
     let output = output_path.to_path_buf();
     let spawn_family = config.model_family.clone();
     let spawn_measured_worker = move |slot, jobs| {
-        let mut worker = spawn_worker_slot(slot, jobs)?;
-        if worker.provenance.effective_tokenizer_sha256.is_none() {
-            worker.handshake_runtime_metadata(&spawn_family)?;
-        }
+        let worker = spawn_worker_slot(slot, jobs)?;
+        worker.capture_provenance(&spawn_family)?;
         Ok(worker)
     };
     let (setup, ordered_shards, mut replay_worker, checkpoints, frontier) = run_on_lab_runtime(async move {
@@ -389,11 +394,11 @@ where
 pub fn run_oracle_capture_harvest_configured(
     model: &str,
     cartridge: &CartridgeRequestSpec,
-    worker_cmd: Option<&str>,
     launch_options: &WorkerLaunchOptions,
     config: &OracleCaptureHarvestConfig,
     output_path: &Path,
 ) -> Result<OracleCaptureHarvestReceipt> {
+    config.worker_sharing.validate_endpoint(&config.worker_endpoint)?;
     let normalized_model = normalize_model_identifier(model);
     let resolved = Arc::new(resolve_and_inspect_worker_cartridge(
         &normalized_model,
@@ -403,7 +408,7 @@ pub fn run_oracle_capture_harvest_configured(
     let report_cart_path = resolved.report_cartridge_path();
     let report_cart_sha = resolved.expected_sha256.clone();
     let model_owned = normalized_model;
-    let worker_cmd_owned = worker_cmd.map(ToOwned::to_owned);
+    let worker_endpoint = config.worker_endpoint.clone();
     let launch_opts = launch_options.clone();
     let resolved_for_spawn = Arc::clone(&resolved);
 
@@ -417,12 +422,10 @@ pub fn run_oracle_capture_harvest_configured(
             allow_cartridge_model_mismatch: launch_opts.allow_cartridge_model_mismatch,
             trace_jsonl: worker_slot_trace_jsonl(launch_opts.trace_jsonl.as_deref(), slot, jobs),
         };
-        Ok(spawn_configured_worker_with_resolved(
+        Ok(connect_qwen_worker_endpoint(
             &model_owned,
             &resolved_for_spawn,
-            worker_cmd_owned.as_deref(),
-            &resolved_for_spawn.display_label,
-            false,
+            &worker_endpoint,
             &slot_opts,
         )?)
     })?;

@@ -193,7 +193,7 @@ for line in sys.stdin:
     let mismatch_err = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
         model: "Qwen/Qwen3.5-0.8B-Base".to_string(),
         cartridge: CartridgeRequestSpec::AutoDefaultForModel,
-        worker_cmd: Some(format!("python3 -u {:?}", bad_worker)),
+        worker_endpoint: portia_core::WorkerEndpointSpec::CustomShellStdio(format!("python3 -u {:?}", bad_worker)),
         episodes: 1,
         only_episode: Some(0),
         only_node: Some(0),
@@ -246,7 +246,7 @@ for line in sys.stdin:
     let report = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
         model: "Qwen/Qwen3.5-0.8B-Base".to_string(),
         cartridge: CartridgeRequestSpec::AutoDefaultForModel,
-        worker_cmd: Some(format!("python3 -u {:?}", good_worker)),
+        worker_endpoint: portia_core::WorkerEndpointSpec::CustomShellStdio(format!("python3 -u {:?}", good_worker)),
         episodes: 1,
         only_episode: Some(0),
         only_node: Some(0),
@@ -350,7 +350,7 @@ for line in sys.stdin:
         cartridge: portia_core::CartridgeRequestSpec::UnpatchedBase,
         self_check: false,
         structural_only: true,
-        worker_cmd: Some(format!("python3 {:?}", worker_py)),
+        worker_endpoint: portia_core::WorkerEndpointSpec::CustomShellStdio(format!("python3 {:?}", worker_py)),
         only_episode: Some(0),
         only_node: Some(0),
         branch_factor: 1,

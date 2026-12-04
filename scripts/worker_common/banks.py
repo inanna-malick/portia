@@ -605,38 +605,50 @@ def visit_to_cache_idx(
     return n_layers + (visit_step - pass0_end)
 
 
-def widen_qwen_mlp_projections(
-    layers: Any,
-    base_m: int,
-    added_slots: int,
-    *,
-    torch_mod: Any,
-) -> int:
-    """Widen `Qwen3.5` `SwiGLU` `(gate_proj, up_proj, down_proj)` across `layers` to `base_m + added_slots`,
-    zero-initializing appended slots while preserving `[:base_m]` base weights."""
-    cur_m = int(layers[0].mlp.gate_proj.weight.shape[0])
-    if cur_m >= base_m + added_slots:
-        return cur_m
+def _resize_qwen_mlp_layer(mlp: Any, base_m: int, width: int, torch_mod: Any) -> None:
+    cur_m, d_model = mlp.gate_proj.weight.shape
+    if cur_m == width:
+        return
     nn = torch_mod.nn
-    m_ext = base_m + added_slots
-    with torch_mod.no_grad():
-        for block in layers:
-            blk_mlp = block.mlp
-            gw, uw, dw = blk_mlp.gate_proj.weight, blk_mlp.up_proj.weight, blk_mlp.down_proj.weight
-            d_model, dtype, dev = int(gw.shape[1]), gw.dtype, gw.device
-            ng = nn.Linear(d_model, m_ext, bias=False, device=dev, dtype=dtype)
-            nu = nn.Linear(d_model, m_ext, bias=False, device=dev, dtype=dtype)
-            nd = nn.Linear(m_ext, d_model, bias=False, device=dev, dtype=dtype)
-            ng.weight.zero_()
-            nu.weight.zero_()
-            nd.weight.zero_()
-            ng.weight[:base_m].copy_(gw.detach()[:base_m])
-            nu.weight[:base_m].copy_(uw.detach()[:base_m])
-            nd.weight[:, :base_m].copy_(dw.detach()[:, :base_m])
-            if hasattr(blk_mlp, "intermediate_size"):
-                blk_mlp.intermediate_size = m_ext
-            blk_mlp.gate_proj, blk_mlp.up_proj, blk_mlp.down_proj = ng, nu, nd
-    return m_ext
+    replacements = []
+    for proj, old_shape, new_shape, base_rows, base_cols in (
+        (mlp.gate_proj, (cur_m, d_model), (width, d_model), base_m, d_model),
+        (mlp.up_proj, (cur_m, d_model), (width, d_model), base_m, d_model),
+        (mlp.down_proj, (d_model, cur_m), (d_model, width), d_model, base_m),
+    ):
+        if proj.bias is not None or proj.weight.shape != old_shape or cur_m < base_m:
+            raise ValueError("Cartridge geometry requires bias-free Qwen MLP projections covering the base width")
+        weight = proj.weight
+        # Meta construction avoids allocating or randomly initializing a temporary matrix.
+        rows, cols = new_shape
+        linear = nn.Linear(cols, rows, bias=False, device="meta", dtype=weight.dtype)
+        with torch_mod.no_grad():
+            resized = weight.new_zeros(new_shape)
+            resized[:base_rows, :base_cols].copy_(weight[:base_rows, :base_cols])
+        linear.weight = nn.Parameter(resized, requires_grad=weight.requires_grad)
+        linear.train(proj.training)
+        replacements.append(linear)
+    # Publish all three projections together, and release old storage before resizing another layer.
+    mlp.gate_proj, mlp.up_proj, mlp.down_proj = replacements
+    if hasattr(mlp, "intermediate_size"):
+        mlp.intermediate_size = width
+
+
+def resize_qwen_mlp_projections(layers: Any, base_m: int, width: int, *, torch_mod: Any) -> None:
+    """Resize Qwen SwiGLU one layer at a time, copying base weights and discarding old tails."""
+    if width < base_m:
+        raise ValueError("Qwen MLP width cannot be smaller than its base width")
+    for layer in layers:
+        _resize_qwen_mlp_layer(layer.mlp, base_m, width, torch_mod)
+
+
+def widen_qwen_mlp_projections(layers: Any, base_m: int, added_slots: int, *, torch_mod: Any) -> int:
+    """Grow Qwen SwiGLU to at least the requested width without changing already-wide layers."""
+    width = base_m + added_slots
+    cur_m = int(layers[0].mlp.gate_proj.weight.shape[0])
+    pending = (layer for layer in layers if int(layer.mlp.gate_proj.weight.shape[0]) < width)
+    resize_qwen_mlp_projections(pending, base_m, width, torch_mod=torch_mod)
+    return max(cur_m, width)
 
 
 def copy_qwen_mlp_slot_entries(
@@ -675,6 +687,21 @@ def copy_qwen_mlp_slot_entries(
         mlp.down_proj.weight[:, lo:hi].copy_(resolved["w_down"])
 
 
+def stage_qwen_mlp_coefficient(
+    value: Any, name: str, *, dtype: Any, device: Any, torch_mod: Any, expected_shape=None,
+) -> Any:
+    """Cast through the wire's f32 representation and reject overflow in the compute dtype."""
+    if isinstance(value, torch_mod.Tensor):
+        tensor = value.detach().to(dtype=dtype, device=device).contiguous()
+    else:
+        tensor = torch_mod.tensor(value, dtype=torch_mod.float32, device="cpu").to(dtype=dtype).to(device=device)
+    if expected_shape is not None and tuple(tensor.shape) != expected_shape:
+        raise ValueError(f"Staged {name} shape {tuple(tensor.shape)} != expected {expected_shape}")
+    if not bool(torch_mod.isfinite(tensor).all().item()):
+        raise ValueError(f"Staged {name} contains non-finite values in {dtype}")
+    return tensor
+
+
 def stage_qwen_mlp_slot_entries(
     mlp: Any,
     slot_entries: Any,
@@ -695,24 +722,9 @@ def stage_qwen_mlp_slot_entries(
         span = hi - lo
         resolved: dict[str, Any] = {}
         for k, exp_shape in (("w_gate", (span, d_model)), ("w_up", (span, d_model)), ("w_down", (d_model, span))):
-            v = s[k]
-            if isinstance(v, torch_mod.Tensor):
-                t = (
-                    v.detach().to(device=dev, dtype=dtype).contiguous()
-                    if (v.device != dev or v.dtype != dtype or not v.is_contiguous())
-                    else v
-                )
-            else:
-                t = (
-                    torch_mod.tensor(v, dtype=torch_mod.float32, device="cpu")
-                    .to(dtype=dtype)
-                    .to(device=dev)
-                    .contiguous()
-                )
-            if tuple(t.shape) != exp_shape:
-                raise ValueError(f"Staged {k} shape {tuple(t.shape)} != expected {exp_shape}")
-            if not bool(torch_mod.isfinite(t).all().item()):
-                raise ValueError(f"Staged {k} contains non-finite values")
+            t = stage_qwen_mlp_coefficient(
+                s[k], k, dtype=dtype, device=dev, torch_mod=torch_mod, expected_shape=exp_shape,
+            )
             if cache_in_dict:
                 s[k] = t
             resolved[k] = t
@@ -788,11 +800,8 @@ def compute_mounted_qwen_banks_sha256(
                 hasher.update(lo.to_bytes(4, "little", signed=False))
                 hasher.update(hi.to_bytes(4, "little", signed=False))
                 for wname in ("w_gate", "w_up", "w_down"):
-                    v = ent[wname]
-                    t = (
-                        v.detach().to(device="cpu", dtype=dt)
-                        if isinstance(v, torch_mod.Tensor)
-                        else torch_mod.tensor(v, dtype=torch_mod.float32, device="cpu").to(dtype=dt)
+                    t = stage_qwen_mlp_coefficient(
+                        ent[wname], wname, dtype=dt, device="cpu", torch_mod=torch_mod,
                     )
                     # Canonicalize IEEE-754f32 view for numpy byte stability across torch versions:
                     tf = t.to(dtype=torch_mod.float32).contiguous()

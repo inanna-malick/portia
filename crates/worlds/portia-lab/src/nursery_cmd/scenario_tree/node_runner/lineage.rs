@@ -178,7 +178,7 @@ pub(in crate::nursery_cmd) struct ResidentWorker {
 /// A finished whole-room prefix is immutable until its last scheduled child forks it.
 #[derive(Debug)]
 pub struct ResidentSnapshot {
-    owner: std::sync::Weak<std::sync::Mutex<portia_runtime::StdioQwenWorkerClient>>,
+    owner: portia_runtime::PhysicalQwenWorker,
     name: String,
 }
 
@@ -188,16 +188,16 @@ impl ResidentSnapshot {
         tree_index: usize,
         node_id: usize,
     ) -> portia_runtime::Result<Option<Self>> {
-        let name = format!("nursery_parent.{tree_index}.{node_id}");
+        let name = worker.snapshot_slot(&format!("nursery_parent.{tree_index}.{node_id}"));
         let existed = Self::clone_for_residency(worker, worker.kv_slot(), &name)?;
-        Ok(existed.then(|| Self { owner: worker.downgrade_worker(), name }))
+        Ok(existed.then(|| Self { owner: worker.physical().clone(), name }))
     }
 
     pub fn fork(
         &self,
         worker: &portia_runtime::SharedStdioWorkerHandle,
     ) -> portia_runtime::Result<bool> {
-        if !self.owner.ptr_eq(&worker.downgrade_worker()) {
+        if !self.owner.same_connection(worker.physical()) {
             return Ok(false);
         }
         Self::clone_for_residency(worker, &self.name, worker.kv_slot())
@@ -208,7 +208,7 @@ impl ResidentSnapshot {
         from: &str,
         to: &str,
     ) -> portia_runtime::Result<bool> {
-        match worker.with_physical(|physical| physical.clone_kv_slot(from, to)) {
+        match worker.physical().clone_kv_slot(from, to) {
             // A missing or unusable prefix falls back to the recorded span replay.
             // A poisoned process is different: acknowledgement and commitment are unknown.
             Err(portia_runtime::RuntimeError::SlotPoisoned { .. }) => Ok(false),
@@ -219,10 +219,7 @@ impl ResidentSnapshot {
 
 impl Drop for ResidentSnapshot {
     fn drop(&mut self) {
-        if let Some(owner) = self.owner.upgrade() {
-            let _ = owner.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-                .drop_kv_slot(&self.name);
-        }
+        let _ = self.owner.drop_kv_slot(&self.name);
     }
 }
 

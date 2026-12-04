@@ -53,7 +53,7 @@ fn worker_sharing_allocates_the_requested_processes_and_private_kv_slots() -> Re
             LANES, sharing, Some(2), None, move |_, _| {
                 let mut worker = StdioQwenWorkerClient::spawn_shell(&command)?;
                 worker.handshake_runtime_metadata(FAMILY)?;
-                Ok(worker)
+                Ok(worker.into())
             },
         ))?;
         assert_eq!(frontier.as_ref().map(portia_runtime::FrontierStdioWorker::effective_max_batch_size), expected_cap);
@@ -61,7 +61,7 @@ fn worker_sharing_allocates_the_requested_processes_and_private_kv_slots() -> Re
         let mut pids = BTreeSet::new();
         let mut identities = BTreeSet::new();
         for (job, slot) in &slots {
-            let pid = slot.with_physical(|worker| worker.worker_pid());
+            let pid = slot.physical().worker_pid();
             pids.insert(pid);
             let name = if processes == 1 { format!("nursery.{job}.default") } else { "default".to_owned() };
             assert_eq!(slot.kv_slot(), name);
@@ -148,7 +148,7 @@ fn four_interleaved_jobs_reproduce_serial_steered_logits_and_cached_states() -> 
             portia_lab::test_support::prewarm_qwen_slots(jobs, portia_lab::WorkerSharing::SharedVram, None, None, move |_, _| {
                 let mut worker = StdioQwenWorkerClient::spawn_shell(&command)?;
                 worker.handshake_runtime_metadata(FAMILY)?;
-                Ok(worker)
+                Ok(worker.into())
             }),
         )?;
         assert_eq!(slots.len(), jobs);

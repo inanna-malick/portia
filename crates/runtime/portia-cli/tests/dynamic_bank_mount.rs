@@ -213,21 +213,25 @@ fn mock_mount(recurrent: bool) {
     }
     // The stub supplies tiny geometry and token pairs. Both candidate verifications run
     // the built fingerprint CLI through the production Python admission function.
+    // The resident verifier must return the identical attestation to one-shot fingerprint.
     let script = r#"
 import sys, json, hashlib, os
 from pathlib import Path
 from types import SimpleNamespace
-from worker_common.checkpoint.verified_banks import inspect_bank_release
+from worker_common.checkpoint.verified_banks import ResidentFingerprintVerifier, inspect_bank_release
 from worker_common import compute_framed_tokenizer_sha256
 from worker_common.banks import bind_replay_prefix, token_pair_wire_bytes
 from qwen_worker.protocol import handle_worker_request
 model, first = Path(sys.argv[1]), Path(sys.argv[2])
 engine = SimpleNamespace()
+verifier = ResidentFingerprintVerifier()
 def digest(data): return hashlib.sha256(data).hexdigest()
 def load(path):
     data = path.read_bytes()
     raw = json.loads(data)
-    release = inspect_bank_release(raw, model, path, digest(data), compute_dtype='bfloat16')
+    standalone = inspect_bank_release(raw, model, path, digest(data), compute_dtype='bfloat16')
+    release = inspect_bank_release(raw, model, path, digest(data), compute_dtype='bfloat16', verifier=verifier)
+    assert release == standalone
     assert release.resolve('ModePayload:Read', raw['banks']) == 'Base'
     assert release.resolve('ThinkingStance', raw['banks']) == 'ThinkingStance'
     engine.cartridges = raw['banks']
@@ -259,6 +263,7 @@ for line in sys.stdin:
             mounted_banks_sha256='c'*64 if stale and not release.recurrent_shutter_sha256 else release.replay_sha256)
     else: reply=handle_worker_request(engine,req)
     print(json.dumps(reply),flush=True)
+verifier.close()
 "#;
     let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts");
     let mut cmd = Command::new("python3");

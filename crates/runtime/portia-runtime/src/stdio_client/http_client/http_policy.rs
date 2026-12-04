@@ -254,10 +254,28 @@ pub(super) fn build_subpath_url(origin_url: &str, segments: &[&str]) -> Result<S
     Ok(url.to_string())
 }
 
+/// Identity observed by this handle, held fixed across retries and cancellation.
+#[derive(Clone, Copy)]
+pub(super) struct MountGuard<'a> {
+    pub release: &'a str,
+    pub epoch: Option<u64>,
+}
+
+impl MountGuard<'_> {
+    pub fn apply(self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        let request = request.header("X-Portia-Bank-Release", self.release);
+        match self.epoch {
+            Some(epoch) => request.header("X-Portia-Mount-Epoch", epoch),
+            None => request,
+        }
+    }
+}
+
 pub(super) async fn send_cancel_best_effort_async(
     client: &reqwest::Client,
     origin_url: &str,
     slot_or_prefix: &str,
+    guard: MountGuard<'_>,
 ) {
     let trimmed = slot_or_prefix.trim();
     if trimmed.is_empty() {
@@ -267,8 +285,7 @@ pub(super) async fn send_cancel_best_effort_async(
         return;
     };
     let req_id = Uuid::new_v4().to_string();
-    let _ = client
-        .post(&cancel_url)
+    let _ = guard.apply(client.post(&cancel_url))
         .header("Content-Type", "application/json")
         .header("Idempotency-Key", &req_id)
         .header("X-Portia-Request-Id", &req_id)
@@ -282,6 +299,7 @@ pub(super) async fn send_cancel_slots_best_effort_async(
     client: &reqwest::Client,
     origin_url: &str,
     slot_ids: &[String],
+    guard: MountGuard<'_>,
 ) {
     let clean: Vec<&str> = slot_ids
         .iter()
@@ -298,8 +316,7 @@ pub(super) async fn send_cancel_slots_best_effort_async(
         return;
     };
     let req_id = Uuid::new_v4().to_string();
-    let _ = client
-        .post(&cancel_url)
+    let _ = guard.apply(client.post(&cancel_url))
         .header("Content-Type", "application/json")
         .header("Idempotency-Key", &req_id)
         .header("X-Portia-Request-Id", &req_id)

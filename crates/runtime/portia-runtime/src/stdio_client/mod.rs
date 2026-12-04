@@ -17,7 +17,7 @@ pub use http_client::{
     HttpInklingWorkerClient,
 };
 pub use launch::{
-    connect_configured_http_worker, connect_worker_from_specs, is_inkling_worker_model,
+    connect_configured_http_worker, connect_qwen_worker_endpoint, connect_worker_from_specs, is_inkling_worker_model,
     resolve_and_inspect_worker_cartridge, resolve_default_cartridge_label,
     resolve_default_cartridge_label_for_model, resolve_default_worker_argv,
     resolve_default_worker_command, resolve_explicit_cartridge_against_roots,
@@ -29,7 +29,7 @@ pub use mount_state::{
     validate_cartridge_request, MountedCartridgeState, RuntimeProvenance,
 };
 pub use pipes::{
-    FrontierStdioWorker, SharedStdioWorkerHandle, DEFAULT_INKLING_CONTROL_RPC_TIMEOUT_SECS,
+    FrontierStdioWorker, PhysicalQwenWorker, WeakPhysicalQwenWorker, SharedStdioWorkerHandle, DEFAULT_INKLING_CONTROL_RPC_TIMEOUT_SECS,
     DEFAULT_INKLING_SPAN_RPC_TIMEOUT_SECS, DEFAULT_WORKER_RPC_TIMEOUT_SECS, MAX_WORKER_LINE_BYTES,
 };
 pub use protocol::{

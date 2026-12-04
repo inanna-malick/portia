@@ -707,3 +707,26 @@ fn calibration_rollout_record_and_import_require_distinct_live_train_operations(
     assert!(lower(&["--record-calibration-rollout", "--load-bank-json", "train.json", "--out-json", "train.json"]).is_err());
     assert!(lower(&["--rollout-report", "same", "--oracle-capture-out", "same", "--load-bank-json", "train.json"]).is_err());
 }
+
+#[test]
+fn nursery_cli_rejects_conflicting_worker_url_and_process_per_job() {
+    use crate::NurseryCommandMode;
+
+    for flag in ["--worker-url", "--worker-cmd"] {
+        for blank in ["", "   "] {
+            let cli = LabCli::try_parse_from(["portia-lab", "nursery", flag, blank]).unwrap();
+            let error = NurseryCommandMode::try_from_cli(cli.command).unwrap_err();
+            assert_eq!(error.to_string(), format!("{flag} requires a nonblank value"));
+        }
+    }
+    for (flag, value, expected) in [
+        ("--worker-cmd", "python3 worker.py", "conflicting worker flags"),
+        ("--worker-sharing", "process-per-job", "process-per-job"),
+    ] {
+        let cli = LabCli::try_parse_from([
+            "portia-lab", "nursery", "--worker-url", "http://127.0.0.1:9000", flag, value,
+        ]).unwrap();
+        let error = NurseryCommandMode::try_from_cli(cli.command).unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+}

@@ -550,6 +550,44 @@ class QwenWorkerMpsAndBitmaskTests(unittest.TestCase):
         self.assertEqual(startup.load_dtype, torch.float32)
         self.assertEqual(startup.model.layers[0].mlp.gate_proj.weight.dtype, torch.float32)
 
+    def test_resize_qwen_mlp_roundtrip_keeps_base_geometry_and_rng(self) -> None:
+        import torch
+        from worker_common.banks import resize_qwen_mlp_projections, widen_qwen_mlp_projections
+
+        layer = torch.nn.Module()
+        layer.mlp = mlp = torch.nn.Module()
+        mlp.intermediate_size = 6
+        mlp.gate_proj = torch.nn.Linear(4, 6, bias=False)
+        mlp.up_proj = torch.nn.Linear(4, 6, bias=False)
+        mlp.down_proj = torch.nn.Linear(6, 4, bias=False)
+        mlp.eval().requires_grad_(False)
+        names = ("gate_proj", "up_proj", "down_proj")
+        original = [getattr(mlp, name).weight.detach().clone() for name in names]
+        inputs = torch.randn(3, 4)
+        def output():
+            return mlp.down_proj(torch.nn.functional.silu(mlp.gate_proj(inputs)) * mlp.up_proj(inputs))
+
+        expected = output()
+        rng = torch.get_rng_state()
+        self.assertEqual(widen_qwen_mlp_projections([layer], 6, 3, torch_mod=torch), 9)
+        with torch.no_grad():
+            mlp.gate_proj.weight[6:].fill_(1)
+            mlp.up_proj.weight[6:].fill_(2)
+            mlp.down_proj.weight[:, 6:].fill_(3)
+        self.assertEqual(widen_qwen_mlp_projections([layer], 6, 1, torch_mod=torch), 9)
+        self.assertTrue(torch.all(mlp.down_proj.weight[:, 6:] == 3))
+
+        resize_qwen_mlp_projections([layer], 6, 6, torch_mod=torch)
+        self.assertEqual(mlp.intermediate_size, 6)
+        for name, stock in zip(names, original, strict=True):
+            projection = getattr(mlp, name)
+            self.assertEqual(projection.weight.stride(), stock.stride())
+            self.assertTrue(torch.equal(projection.weight, stock))
+            self.assertFalse(projection.weight.requires_grad)
+            self.assertFalse(projection.training)
+        self.assertTrue(torch.equal(output(), expected))
+        self.assertTrue(torch.equal(torch.get_rng_state(), rng))
+
     def test_startup_widening_resumes_after_first_layer_was_installed(self) -> None:
         import torch
         from worker_common.banks import widen_qwen_mlp_projections

@@ -97,69 +97,16 @@ impl WorkerTransport for HttpInklingWorkerClient {
         dst_role_bank: Option<CartridgeBank>,
         reprefill_spans: Vec<ReplaySuffixSpan>,
     ) -> Result<ClonedKvSlotOutcome> {
-        let src_trimmed = src_slot.trim();
-        let dst_trimmed = dst_slot.trim();
-        if dst_trimmed.is_empty() {
-            return Err(RuntimeError::invalid_transition(
-                "clone_kv_slot requires a non-empty dst_slot",
-            ));
+        let outcome = crate::stdio_client::pipes::clone_slot(
+            src_slot, dst_slot, dst_role_bank, reprefill_spans,
+            |request| self.send_raw_rpc_on_slot(None, request),
+        )?;
+        if outcome.existed {
+            self.owned_kv_slots.insert(outcome.dst_kv_slot.clone());
+            lock_unpoisoned(&self.core.active_slots_registry).insert(outcome.dst_kv_slot.clone());
+            self.slot_closed = false;
         }
-        let resolved_src = if src_trimmed.is_empty() {
-            "default".to_string()
-        } else {
-            src_trimmed.to_string()
-        };
-        let req = WorkerRequest::CloneKvSlot {
-            src_kv_slot: resolved_src.clone(),
-            dst_kv_slot: dst_trimmed.to_string(),
-            dst_role_bank,
-            reprefill_spans,
-        };
-        match self.send_raw_rpc_on_slot(None, &req)? {
-            WorkerResponse::KvSlotCloned {
-                src_kv_slot,
-                dst_kv_slot,
-                existed,
-                reprefilled,
-                seq_len,
-                prefix_sha256,
-            } => {
-                if src_kv_slot.trim() != resolved_src || dst_kv_slot.trim() != dst_trimmed {
-                    return Err(WorkerFatalError::ProtocolMismatch(format!(
-                        "clone_kv_slot echoed mismatched slot IDs: requested ({resolved_src:?} -> {dst_trimmed:?}), got ({src_kv_slot:?} -> {dst_kv_slot:?})"
-                    ))
-                    .into());
-                }
-                if existed {
-                    self.owned_kv_slots.insert(dst_kv_slot.clone());
-                    lock_unpoisoned(&self.core.active_slots_registry).insert(dst_kv_slot.clone());
-                    self.slot_closed = false;
-                }
-                Ok(ClonedKvSlotOutcome {
-                    src_kv_slot,
-                    dst_kv_slot,
-                    existed,
-                    reprefilled,
-                    seq_len,
-                    prefix_sha256,
-                })
-            }
-            WorkerResponse::UnknownOp { .. } => Ok(ClonedKvSlotOutcome {
-                src_kv_slot: resolved_src,
-                dst_kv_slot: dst_trimmed.to_string(),
-                existed: false,
-                reprefilled: false,
-                seq_len: 0,
-                prefix_sha256: None,
-            }),
-            WorkerResponse::Error { message, .. } => {
-                Err(WorkerFatalError::RemoteWorkerError { message }.into())
-            }
-            other => Err(WorkerFatalError::ProtocolMismatch(format!(
-                "unexpected response to clone_kv_slot: {other:?}"
-            ))
-            .into()),
-        }
+        Ok(outcome)
     }
 
     fn drop_kv_slot(&mut self, kv_slot: &str) -> Result<bool> {
@@ -174,17 +121,7 @@ impl WorkerTransport for HttpInklingWorkerClient {
         if self.active_kv_slot.as_deref() == Some(target) {
             self.active_kv_slot = None;
         }
-        let req = WorkerRequest::DropKvSlot {
-            kv_slot: target.to_string(),
-        };
-        match self.send_raw_rpc_on_slot(None, &req)? {
-            WorkerResponse::KvSlotDropped { existed, .. } => Ok(existed),
-            WorkerResponse::UnknownOp { .. } | WorkerResponse::Error { .. } => Ok(false),
-            other => Err(WorkerFatalError::ProtocolMismatch(format!(
-                "unexpected response to drop_kv_slot: {other:?}"
-            ))
-            .into()),
-        }
+        crate::stdio_client::pipes::drop_slot(target, |req| self.send_raw_rpc_on_slot(None, req))
     }
 
     fn drop_kv_slots_prefix(&mut self, prefix: &str) -> Result<Vec<String>> {
@@ -255,23 +192,7 @@ impl WorkerTransport for HttpInklingWorkerClient {
         active_kv_slots: Vec<KvSlotId>,
     ) -> Result<InactiveSlotsPagedOutcome> {
         let req = WorkerRequest::PageInactiveSlots { active_kv_slots };
-        match self.send_raw_rpc_on_slot(None, &req)? {
-            WorkerResponse::InactiveSlotsPaged {
-                paged_to_cpu_slots,
-                resident_gpu_slots,
-            } => Ok(InactiveSlotsPagedOutcome {
-                paged_to_cpu_slots,
-                resident_gpu_slots,
-            }),
-            WorkerResponse::UnknownOp { .. } => Ok(InactiveSlotsPagedOutcome::default()),
-            WorkerResponse::Error { message, .. } => {
-                Err(WorkerFatalError::RemoteWorkerError { message }.into())
-            }
-            other => Err(WorkerFatalError::ProtocolMismatch(format!(
-                "unexpected response to page_inactive_slots: {other:?}"
-            ))
-            .into()),
-        }
+        crate::stdio_client::pipes::accept_page(self.send_raw_rpc_on_slot(None, &req)?)
     }
 
     fn prefill(
@@ -483,6 +404,7 @@ impl WorkerTransport for HttpInklingWorkerClient {
         let anchor_kinds = spec.capture_anchor_kinds.clone();
         let requested_states_out = self.prepare_http_turn_spec(&mut spec)?;
         let req = WorkerRequest::GenerateSpan { spec };
+        self.track_generation_slots(&req);
         let slot = self.active_kv_slot.clone();
         match self.query_http_worker_on_slot(slot.as_deref(), &req)? {
             WorkerResponse::GeneratedSpan { mut output } => {
@@ -601,6 +523,7 @@ impl WorkerTransport for HttpInklingWorkerClient {
     ) -> Result<GeneratedRawTokensOutcome> {
         request.validate()?;
         let req = WorkerRequest::GenerateRawTokens { request };
+        self.track_generation_slots(&req);
         let slot = self.active_kv_slot.clone();
         match self.query_http_worker_on_slot(slot.as_deref(), &req)? {
             WorkerResponse::GeneratedRawTokens { reply } => Ok(reply),

@@ -9,7 +9,7 @@ SCRIPTS = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(SCRIPTS))
 
 
-def write_checkpoint(checkpoint, manifest, lexicon, order_key=None):
+def write_checkpoint(checkpoint, manifest, lexicon, order_key=None, resident_parity=False):
     import torch
     from transformers import Qwen3_5ForCausalLM, Qwen3_5TextConfig
     from tests.hf_release.payload_read import configure_payload_read, payload_lexemes, public_tables
@@ -17,6 +17,8 @@ def write_checkpoint(checkpoint, manifest, lexicon, order_key=None):
 
     tables = public_tables(lexicon)
     lexical = payload_lexemes(tables)
+    aggregate_tails = [f" COUNT(*) FROM {table};\n</sql>" for table in tables] if resident_parity else []
+    lexical.extend(aggregate_tails)
     if order_key is not None:
         lexical.extend([" ORDER BY", " " + order_key])
     tokenizer, _ = write_sql_tokenizer(checkpoint, extra_lexemes=lexical)
@@ -66,6 +68,14 @@ def write_checkpoint(checkpoint, manifest, lexicon, order_key=None):
             head[column, 19] = 8
             embeddings[column, 20] = 1
             head[limit, 20] = 8
+        if resident_parity:
+            # The native thought closer needs no free-body KV forward. Live
+            # schedules can now compare full physical receipts across transports.
+            head[token("</think>"), 1] = 20
+            # Finish the stock COUNT route; the mounted Read overlay selects *.
+            # Both arms submit SQL to the same evaluator and reach a verdict.
+            for i, tail in enumerate(aggregate_tails):
+                head[token(tail), 8] = 3 - 0.05 * i
     model.save_pretrained(checkpoint)
 
     def slot(probe, writer, gain):
@@ -184,4 +194,5 @@ if __name__ == "__main__":
     parser.add_argument("manifest", type=Path)
     parser.add_argument("lexicon", type=Path)
     parser.add_argument("--order-key")
+    parser.add_argument("--resident-parity", action="store_true")
     write_checkpoint(**vars(parser.parse_args()))

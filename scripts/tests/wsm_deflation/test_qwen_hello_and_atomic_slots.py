@@ -218,8 +218,10 @@ class TestQwenHelloAndAtomicSlots(unittest.TestCase):
                 self.addCleanup(engine.close)
                 bare = handle_worker_request(engine, {"op": "runtime_metadata"})
                 self.assertEqual(set(bare), {
-                    "status", "executable_ready", "provenance", "available_banks", "frontier_max_batch_size",
+                    "status", "worker_pid", "executable_ready", "provenance", "available_banks", "frontier_max_batch_size",
                 })
+                self.assertEqual(bare["worker_pid"], os.getpid())
+                self.assertEqual(bare["provenance"]["checkpoint_load_count"], 1)
                 self.assertEqual(bare["frontier_max_batch_size"], 8)
                 self.assertRegex(bare["provenance"]["numerical_backend_sha256"], r"^[0-9a-f]{64}$")
                 self.assertEqual(bare, handle_worker_request(engine, {"op": "hello"}))
@@ -357,8 +359,9 @@ class TestQwenHelloAndAtomicSlots(unittest.TestCase):
         eng35 = _make_mock_engine(q35_model, "0.8b-base")
         meta_resp = handle_worker_request(eng35, {"op": "runtime_metadata"})
         self.assertEqual(set(meta_resp.keys()), {
-            "status", "executable_ready", "provenance", "available_banks", "frontier_max_batch_size",
+            "status", "worker_pid", "executable_ready", "provenance", "available_banks", "frontier_max_batch_size",
         })
+        self.assertEqual(meta_resp["worker_pid"], os.getpid())
         self.assertEqual(meta_resp["frontier_max_batch_size"], 8)
         self.assertNotIn("measured_hello", meta_resp)
         self.assertTrue(meta_resp["executable_ready"])

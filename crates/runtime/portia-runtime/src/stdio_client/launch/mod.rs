@@ -42,6 +42,6 @@ use cartridge::resolve_and_inspect_worker_cartridge_with_roots;
 pub use cartridge::{resolve_and_inspect_worker_cartridge, ResolvedWorkerCartridge};
 mod connect;
 pub use connect::{
-    connect_configured_http_worker, connect_worker_from_specs, is_inkling_worker_model,
+    connect_configured_http_worker, connect_qwen_worker_endpoint, connect_worker_from_specs, is_inkling_worker_model,
     spawn_configured_worker, spawn_configured_worker_with_resolved,
 };

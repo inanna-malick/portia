@@ -594,6 +594,44 @@ fn fingerprint_with_evidence(
     Ok(FingerprintReceipt::Snapshot(key))
 }
 
+/// Keep the ordinary fingerprint verifier and its independently measured shard hashes
+/// resident on a private parent-child stream. The request can supply paths, never digests
+/// for installed weights.
+pub fn fingerprint_worker(model: &Path, dtype: &str) -> Result<()> {
+    use portia_compiler::wire::deployment::{verify_resident_shard_stamps, with_resident_shard_cache};
+    use std::io::{self, BufRead, Write};
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Request {
+        cartridge: PathBuf,
+        proof: Option<(PathBuf, String)>,
+    }
+
+    anyhow::ensure!(model.is_dir(), "fingerprint worker requires an installed checkpoint");
+    parse_fingerprint_dtype(dtype)?;
+    let mut output = io::stdout().lock();
+    with_resident_shard_cache(|| {
+        for line in io::stdin().lock().lines() {
+            let line = line?;
+            let reply = (|| -> Result<FingerprintReceipt> {
+                let req: Request = serde_json::from_str(&line)?;
+                verify_resident_shard_stamps()?;
+                let receipt = fingerprint_with_evidence(
+                    Some(model), Some(&req.cartridge), dtype, None, false,
+                    req.proof.as_ref().map(|(path, sha)| (path.as_path(), sha.as_str())),
+                );
+                verify_resident_shard_stamps()?;
+                receipt
+            })().map_err(|err| format!("{err:#}"));
+            serde_json::to_writer(&mut output, &reply)?;
+            writeln!(output)?;
+            output.flush()?;
+        }
+        Ok(())
+    })
+}
+
 pub fn fingerprint_subcommand(
     model: Option<&Path>,
     cartridge: Option<&Path>,

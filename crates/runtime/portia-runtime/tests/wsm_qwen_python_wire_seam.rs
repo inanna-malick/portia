@@ -755,6 +755,7 @@ fn test_1_live_qwen3_runtime_metadata_and_measured_worker_hello_r2_19() {
             available_banks,
             executable_ready,
             installed_substrate: None,
+            ..
         } => {
             assert!(executable_ready, "explicit RuntimeMetadata must keep executable_ready == true");
             assert!(available_banks.is_empty());

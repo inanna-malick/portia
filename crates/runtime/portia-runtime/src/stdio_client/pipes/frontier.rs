@@ -1,7 +1,7 @@
 //! Each room waits for one acknowledgement at a time. Only the dispatcher writes
 //! a frontier envelope, and it keeps the ordinary stdio lock through the reply.
 
-use super::{MAX_WORKER_LINE_BYTES, SharedStdioWorkerHandle, StdioQwenWorkerClient};
+use super::{MAX_WORKER_LINE_BYTES, SharedStdioWorkerHandle, PhysicalQwenWorker};
 use crate::error::{Result, RuntimeError, WorkerFatalError};
 use crate::stdio_client::protocol::{
     FrontierBatchWidths, FrontierSlotReply, FrontierSlotRequest, WorkerErrorKind, WorkerRequest,
@@ -22,7 +22,7 @@ pub struct FrontierStdioWorker {
 }
 
 struct BatchWorker {
-    inner: Arc<Mutex<StdioQwenWorkerClient>>,
+    inner: PhysicalQwenWorker,
     limit: usize,
     hidden_size: usize,
     widths: Mutex<FrontierBatchWidths>,
@@ -32,7 +32,7 @@ impl FrontierStdioWorker {
     /// Start coalescing only if the measured worker advertises the frontier ABI.
     /// The worker-recommended cap is used unless the caller requests a cap.
     pub fn new(
-        inner: Arc<Mutex<StdioQwenWorkerClient>>,
+        inner: impl Into<PhysicalQwenWorker>,
         active_jobs: usize,
         requested_max_batch_size: Option<usize>,
     ) -> Result<Option<Self>> {
@@ -41,17 +41,12 @@ impl FrontierStdioWorker {
                 "frontier batching requires positive jobs and batch size",
             ));
         }
+        let inner = inner.into();
         let (recommended, hidden_size) = {
-            let physical = inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(recommended) = physical.frontier_max_batch_size() else {
+            let Some(recommended) = inner.frontier_max_batch_size() else {
                 return Ok(None);
             };
-            let hello = physical
-                .provenance
-                .measured_hello
-                .as_ref()
+            let hello = inner.provenance().measured_hello
                 .expect("capability requires measured hello");
             (recommended, hello.hidden_size)
         };
@@ -97,7 +92,7 @@ impl FrontierStdioWorker {
     }
 
     fn handle(&self, job: usize, tx: &mpsc::Sender<Command>) -> SharedStdioWorkerHandle {
-        let mut handle = SharedStdioWorkerHandle::qwen_job(Arc::clone(&self.worker.inner), job);
+        let mut handle = SharedStdioWorkerHandle::qwen_job(self.worker.inner.clone(), job);
         handle.frontier = Some(FrontierPermit {
             job,
             limit: self.worker.limit,
@@ -291,12 +286,9 @@ impl BatchWorker {
                 (lane, named_reply)
             })
             .unzip();
-        let mut worker = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut worker = self.inner.connection();
         let result = worker
-            .query_stdio_worker_on_slot(None, &WorkerRequest::FrontierSlotBatch { requests })
+            .query(None, &WorkerRequest::FrontierSlotBatch { requests })
             .and_then(|response| {
                 self.validate_reply(
                     response,
@@ -308,6 +300,12 @@ impl BatchWorker {
             Ok(outcomes) => {
                 for ((_, _, reply), outcome) in pending.into_iter().zip(outcomes) {
                     let _ = reply.send(settle(outcome.response));
+                }
+            }
+            Err(RuntimeError::StaleMountEpoch { message }) => {
+                // The daemon rejected the entire envelope before admitting any lane.
+                for (_, _, reply) in pending {
+                    let _ = reply.send(Err(RuntimeError::StaleMountEpoch { message: message.clone() }));
                 }
             }
             Err(err) => {
@@ -403,6 +401,10 @@ fn settle(response: WorkerResponse) -> Result<WorkerResponse> {
             message,
             error_kind: Some(WorkerErrorKind::SlotPoisoned),
         } => Err(RuntimeError::SlotPoisoned { message }),
+        WorkerResponse::Error {
+            message,
+            error_kind: Some(WorkerErrorKind::StaleMountEpoch),
+        } => Err(RuntimeError::StaleMountEpoch { message }),
         WorkerResponse::Error { message, .. } => {
             Err(WorkerFatalError::RemoteWorkerError { message }.into())
         }

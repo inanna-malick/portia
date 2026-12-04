@@ -90,7 +90,7 @@ pub struct ProceduralTreeRunConfig {
     pub record_calibration_rollout: bool,
     pub model: String,
     pub cartridge: CartridgeRequestSpec,
-    pub worker_cmd: Option<String>,
+    pub worker_endpoint: portia_core::WorkerEndpointSpec,
     pub launch_options: WorkerLaunchOptions,
     pub seed: u64,
     pub channel: InteractionChannel,
@@ -144,7 +144,7 @@ impl Default for ProceduralTreeRunConfig {
             record_calibration_rollout: false,
             model: "Qwen/Qwen3.5-0.8B-Base".to_string(),
             cartridge: CartridgeRequestSpec::AutoDefaultForModel,
-            worker_cmd: None,
+            worker_endpoint: Default::default(),
             launch_options: WorkerLaunchOptions {
                 model_family: None,
                 allow_cartridge_model_mismatch: false,

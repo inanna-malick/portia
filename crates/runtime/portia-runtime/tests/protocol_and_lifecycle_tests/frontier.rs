@@ -58,6 +58,11 @@ for line in sys.stdin:
         if fault == "rollback":
             outcomes[-1]["response"] = dict(status="error", error_kind="worker_poisoned",
                                             message="mux rollback failed")
+        elif fault == "stale_envelope":
+            reply = dict(status="error", error_kind="stale_mount_epoch", message="mount changed")
+        elif fault == "stale_lanes":
+            for row in outcomes:
+                row["response"] = dict(status="error", error_kind="stale_mount_epoch", message="mount changed")
         elif fault == "wrong_slot":
             outcomes[-1]["kv_slot"] = "wrong_slot"
         elif fault == "unknown":
@@ -326,5 +331,26 @@ fn frontier_bad_batch_acknowledgement_retires_every_lane_without_a_scalar_retry(
         let requests = wire(&dir);
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[1]["op"], "frontier_slot_batch");
+    }
+}
+
+#[test]
+fn frontier_stale_mount_rejects_each_lane_and_preserves_worker_health() {
+    for fault in ["stale_envelope", "stale_lanes"] {
+        let (dir, physical) = fixture(fault, true);
+        let frontier = FrontierStdioWorker::new(physical, 2, None).unwrap().unwrap();
+        let jobs = frontier.qwen_cohort(&[0, 1]).unwrap();
+        std::thread::scope(|scope| {
+            for mut job in jobs {
+                scope.spawn(move || {
+                    assert!(matches!(prefill(&mut job, "ok"),
+                        Err(RuntimeError::StaleMountEpoch { message }) if message == "mount changed"));
+                    assert!(job.is_worker_healthy());
+                });
+            }
+        });
+        let requests = wire(&dir);
+        assert_eq!(requests.iter().filter(|req| req["op"] == "frontier_slot_batch").count(), 1);
+        assert!(requests.iter().all(|req| req["op"] != "prefill"));
     }
 }

@@ -1,6 +1,5 @@
 //! Batch settlement and sibling generation.
 
-use super::super::http_policy::lock_unpoisoned;
 use super::super::{persist_inline_basis, HttpInklingWorkerClient};
 use crate::error::{Result, WorkerFatalError};
 use crate::stdio_client::protocol::{
@@ -42,16 +41,12 @@ impl HttpInklingWorkerClient {
                 || default_slot.to_string(),
                 |k| k.as_str().trim().to_string(),
             );
-            if !sid.is_empty() {
-                self.owned_kv_slots.insert(sid.clone());
-                lock_unpoisoned(&self.core.active_slots_registry).insert(sid.clone());
-                self.slot_closed = false;
-            }
             slot_ids.push(sid);
             let kinds = spec.capture_anchor_kinds.clone();
             requested_states_outs.push((self.prepare_http_turn_spec(spec)?, kinds));
         }
         let req = WorkerRequest::GenerateSpanBatch { specs };
+        self.track_generation_slots(&req);
         let slot = self.active_kv_slot.clone();
         match self.send_raw_rpc_on_slot(slot.as_deref(), &req)? {
             WorkerResponse::GeneratedSpanBatch { mut outputs } => {
@@ -128,14 +123,6 @@ impl HttpInklingWorkerClient {
         mut request: ExoDeflatedSiblingsRequest,
     ) -> Result<GeneratedDeflatedSiblingsOutcome> {
         request.validate()?;
-        for sid in &request.target_kv_slots {
-            let clean = sid.as_str().trim();
-            if !clean.is_empty() {
-                self.owned_kv_slots.insert(clean.to_string());
-                lock_unpoisoned(&self.core.active_slots_registry).insert(clean.to_string());
-                self.slot_closed = false;
-            }
-        }
         if request.base_turn.capture_sites.is_empty() && !self.default_capture.sites.is_empty() {
             request.base_turn.capture_sites = self.default_capture.sites.clone();
             request.base_turn.capture_residual = self.default_capture.values.includes_residual();
@@ -152,6 +139,7 @@ impl HttpInklingWorkerClient {
         let req = WorkerRequest::GenerateDeflatedSiblings {
             request: DeflatedSiblingsWireRequest::Inkling(request.clone()),
         };
+        self.track_generation_slots(&req);
         let slot = self.active_kv_slot.clone();
         match self.query_http_worker_on_slot(slot.as_deref(), &req)? {
             WorkerResponse::GeneratedDeflatedSiblings {
@@ -246,6 +234,7 @@ impl HttpInklingWorkerClient {
         let req = WorkerRequest::GenerateDeflatedSiblings {
             request: DeflatedSiblingsWireRequest::Qwen(request.clone()),
         };
+        self.track_generation_slots(&req);
         let slot = self.active_kv_slot.clone();
         match self.query_http_worker_on_slot(slot.as_deref(), &req)? {
             WorkerResponse::GeneratedDeflatedSiblings {

@@ -40,7 +40,7 @@ pub use error::{
     WorkerFatalError, WorkerLaunchError,
 };
 pub use stdio_client::{
-    build_http_worker_reqwest_client, connect_configured_http_worker, connect_worker_from_specs,
+    build_http_worker_reqwest_client, connect_configured_http_worker, connect_qwen_worker_endpoint, connect_worker_from_specs,
     derive_worker_origin_url, hash_local_file_sha256, is_http_worker_url, is_inkling_worker_model,
     is_remote_http_worker_url, is_remote_worker_target,
     normalize_worker_rpc_endpoints,
@@ -51,7 +51,7 @@ pub use stdio_client::{
     spawn_configured_worker, spawn_configured_worker_with_resolved,
     validate_cartridge_request, CaptureRequest, CaptureValues, CapturedLayerState,
     ClonedKvSlotOutcome, ConfiguredWorkerClient, ConsumeTokenOutcome,
-    FrontierBatchWidths, FrontierSlotReply, FrontierSlotRequest, FrontierStdioWorker,
+    FrontierBatchWidths, FrontierSlotReply, FrontierSlotRequest, FrontierStdioWorker, PhysicalQwenWorker, WeakPhysicalQwenWorker,
     GeneratedDeflatedSiblingsOutcome, GeneratedQwenDeflatedSiblingsOutcome,
     GeneratedRawTokensBatchOutcome, GeneratedRawTokensOutcome, GeneratedSpanOutcome,
     HttpBlobClient, HttpInklingWorkerClient,

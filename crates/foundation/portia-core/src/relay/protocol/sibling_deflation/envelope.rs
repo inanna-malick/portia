@@ -201,7 +201,7 @@ impl BranchlessBankMuxWireSpec {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReloadCartridgeRequest {
     /// Path to the new `WireCartridgeManifestJson` file, or `None` to unmount to stock `Base`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub cartridge_path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_sha256: Option<String>,

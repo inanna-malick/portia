@@ -232,6 +232,7 @@ cargo_target(
     test_inputs = glob(["tests/oracle_capture_frontier/**/*.rs"]),
     features = ["test-support"],
     opt_level = "2",
+    companions = {"portia-lab": ":portia-lab-bin_workspace"},
 )
 
 cargo_target(

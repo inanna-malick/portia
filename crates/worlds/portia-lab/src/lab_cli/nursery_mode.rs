@@ -125,7 +125,7 @@ pub enum NurseryCommandMode {
         luna_concurrency: usize,
         model: String,
         cartridge: CartridgeRequestSpec,
-        worker_cmd: Option<String>,
+        worker_endpoint: WorkerEndpointSpec,
         launch_options: WorkerLaunchOptions,
         target_layer: Option<usize>,
         jobs: usize,
@@ -179,7 +179,7 @@ pub enum NurseryCommandMode {
         coroner: bool,
         model: String,
         cartridge: CartridgeRequestSpec,
-        worker_cmd: Option<String>,
+        worker_endpoint: WorkerEndpointSpec,
         launch_options: Box<WorkerLaunchOptions>,
         failures_jsonl: Option<PathBuf>,
         spec_defects_jsonl: Option<PathBuf>,
@@ -224,6 +224,7 @@ impl NurseryCommandMode {
             trace_jsonl,
             cartridge,
             worker_cmd,
+            worker_url,
             openai_model,
             max_turns,
             decode_preset,
@@ -262,6 +263,11 @@ impl NurseryCommandMode {
             bail!("expected `portia-lab nursery` command");
         };
 
+        for (flag, value) in [("--worker-url", &worker_url), ("--worker-cmd", &worker_cmd)] {
+            ensure!(value.as_deref().is_none_or(|value| !value.trim().is_empty()), "{flag} requires a nonblank value");
+        }
+        let worker_endpoint = WorkerEndpointSpec::try_from_cli(worker_url.as_deref(), worker_cmd.as_deref())?;
+        worker_sharing.validate_endpoint(&worker_endpoint)?;
         ensure!(prompt_surface.is_none() || (load_bank_json.is_some() && matches!(synth_user.as_str(), "deterministic" | "oracle")),
             "--prompt-surface uses the stored bank and requires deterministic or oracle replay");
         ensure!(prompt_surface.is_none() || playtest_mode.is_none(), "--prompt-surface is chosen when a playtest starts");
@@ -593,7 +599,7 @@ impl NurseryCommandMode {
                 luna_concurrency: luna_concurrency.max(1),
                 model: normalized_model,
                 cartridge: cartridge_spec,
-                worker_cmd,
+                worker_endpoint,
                 launch_options,
                 target_layer,
                 jobs: jobs.max(1),
@@ -640,6 +646,8 @@ impl NurseryCommandMode {
             });
         }
 
+        ensure!(!worker_endpoint.is_http() || effective_self_check || app_filter == NurseryAppFilter::Sql,
+            "--worker-url requires --app sql for live nursery evaluation");
         if parsed_channel.is_subagent() && app_filter == NurseryAppFilter::RustAstHylo {
             bail!("--channel subagent applies to procedural SQL scenario trees (--app sql)");
         }
@@ -691,7 +699,7 @@ impl NurseryCommandMode {
             coroner,
             model: normalized_model,
             cartridge: cartridge_spec,
-            worker_cmd,
+            worker_endpoint,
             launch_options: Box::new(launch_options),
             failures_jsonl,
             spec_defects_jsonl,

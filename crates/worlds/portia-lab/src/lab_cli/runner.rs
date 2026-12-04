@@ -173,7 +173,7 @@ pub(crate) fn run_rust_ast_nursery_sweep_value(
     cfg: &RustAstSweepRunConfig,
     model: &str,
     cartridge: &CartridgeRequestSpec,
-    worker_cmd: Option<&str>,
+    worker_endpoint: &portia_core::WorkerEndpointSpec,
     launch_options: &WorkerLaunchOptions,
 ) -> Result<serde_json::Value> {
     let coords = build_rust_ast_coords(cfg.episodes, cfg.only_episode);
@@ -188,7 +188,11 @@ pub(crate) fn run_rust_ast_nursery_sweep_value(
     let mut worker = spawn_configured_worker_with_resolved(
         model,
         &resolved,
-        worker_cmd,
+        match worker_endpoint {
+            portia_core::WorkerEndpointSpec::ManagedLocalStdio => None,
+            portia_core::WorkerEndpointSpec::CustomShellStdio(cmd) => Some(cmd),
+            portia_core::WorkerEndpointSpec::ResidentHttp(_) => anyhow::bail!("--worker-url requires a SQL nursery worker"),
+        },
         &resolved.display_label,
         false,
         launch_options,

@@ -263,11 +263,20 @@ pub enum WorkerSharing {
     #[default]
     Auto,
     /// Share a model process and serialize operations on isolated KV slots.
+    #[value(alias = "shared-slots")]
     SharedVram,
     /// Require a worker with named-slot frontier batching.
     FrontierBatch,
     /// Load a separate model process for each active job.
     ProcessPerJob,
+}
+
+impl WorkerSharing {
+    pub(crate) fn validate_endpoint(self, endpoint: &portia_core::WorkerEndpointSpec) -> anyhow::Result<()> {
+        anyhow::ensure!(!endpoint.is_http() || self != Self::ProcessPerJob,
+            "--worker-sharing process-per-job cannot use a resident --worker-url");
+        Ok(())
+    }
 }
 
 /// Physical widths reported by the frontier worker, not requested or queued lanes.

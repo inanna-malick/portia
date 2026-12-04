@@ -1312,13 +1312,23 @@ class ReqCaptureVisit48Sidecar(StrictBase):
 
 class ReqReloadCartridgeBundle(StrictBase):
     op: Literal["reload_cartridge_bundle"]
-    cartridge_blob_sha256: StrictStr | None = None
+    cartridge_blob_sha256: StrictStr | None
 
     def to_wire(self) -> dict[str, Any]:
-        out: dict[str, Any] = {"op": "reload_cartridge_bundle"}
+        out: dict[str, Any] = {"op": "reload_cartridge_bundle", "cartridge_blob_sha256": None}
         if self.cartridge_blob_sha256 is not None:
             out["cartridge_blob_sha256"] = blob_store.validate_sha256_hex(self.cartridge_blob_sha256)
         return out
+
+
+class ReqReloadCartridge(StrictBase):
+    op: Literal["reload_cartridge"]
+    cartridge_path: StrictStr | None
+    expected_sha256: StrictStr | None = None
+    expected_recurrent_shutter_sha256: StrictStr | None = None
+
+    def to_wire(self) -> dict[str, Any]:
+        return self.model_dump(exclude_unset=True)
 
 
 class ReqCloneKvSlot(StrictBase):
@@ -1389,6 +1399,7 @@ WorkerRequestAdapter = TypeAdapter(
             ReqSpliceKvSlot,
             ReqCaptureVisit48Sidecar,
             ReqReloadCartridgeBundle,
+            ReqReloadCartridge,
             ReqCloneKvSlot,
             ReqDropKvSlot,
             ReqDropKvSlotsPrefix,
@@ -1814,6 +1825,9 @@ class RespRuntimeMetadata(StrictBase):
     available_banks: list[StrictStr] = Field(default_factory=list)
     executable_ready: StrictBool = False
     installed_substrate: dict[str, Any] | None = None
+    mount_epoch: StrictInt | None = None
+    worker_pid: StrictInt | None = None
+    frontier_max_batch_size: StrictInt | None = None
 
     def to_wire(self) -> dict[str, Any]:
         banks_out = sorted(
@@ -1827,6 +1841,12 @@ class RespRuntimeMetadata(StrictBase):
             out["available_banks"] = banks_out
         if self.executable_ready:
             out["executable_ready"] = True
+        if self.mount_epoch is not None:
+            out["mount_epoch"] = self.mount_epoch
+        if self.worker_pid is not None:
+            out["worker_pid"] = self.worker_pid
+        if self.frontier_max_batch_size is not None:
+            out["frontier_max_batch_size"] = self.frontier_max_batch_size
         if self.installed_substrate is not None:
             out["installed_substrate"] = self.installed_substrate
         return out
@@ -2338,7 +2358,7 @@ class RespInactiveSlotsPaged(StrictBase):
 class RespError(StrictBase):
     status: Literal["error"]
     message: StrictStr
-    error_kind: Literal["request_error", "slot_poisoned", "worker_poisoned", "other"] | None = None
+    error_kind: Literal["request_error", "slot_poisoned", "stale_mount_epoch", "worker_poisoned", "other"] | None = None
 
     def to_wire(self) -> dict[str, Any]:
         out = {"status": "error", "message": str(self.message)}
@@ -3271,6 +3291,15 @@ fn arb_worker_request() -> BoxedStrategy<WorkerRequest> {
             },
         );
 
+    let reload_path = proptest::option::of(arb_sha256_hex()).prop_map(|digest| {
+        WorkerRequest::ReloadCartridge {
+            request: portia_core::relay::protocol::ReloadCartridgeRequest {
+                cartridge_path: digest.as_ref().map(std::path::PathBuf::from),
+                expected_sha256: digest,
+                expected_recurrent_shutter_sha256: None,
+            },
+        }
+    });
     let reload = prop::option::of(arb_sha256_hex()).prop_map(|cartridge_blob_sha256| {
         WorkerRequest::ReloadCartridgeBundle {
             cartridge_blob_sha256,
@@ -3362,6 +3391,7 @@ fn arb_worker_request() -> BoxedStrategy<WorkerRequest> {
         splice,
         visit48,
         reload,
+        reload_path,
         clone_plain,
         clone_with_role,
         drop_slot,
@@ -3523,14 +3553,20 @@ fn arb_worker_response() -> BoxedStrategy<WorkerResponse> {
             0..=5,
         ),
         any::<bool>(),
+        proptest::option::of(1u32..1_000_000),
+        proptest::option::of(1usize..256),
+        proptest::option::of(any::<u64>()),
     )
         .prop_map(
-            |(provenance, available_banks, executable_ready): (_, BTreeSet<CartridgeBank>, bool)| {
+            |(provenance, available_banks, executable_ready, worker_pid, frontier_max_batch_size, mount_epoch)| {
                 WorkerResponse::RuntimeMetadata {
                     provenance,
                     available_banks,
                     executable_ready,
                     installed_substrate: None,
+                    worker_pid,
+                    mount_epoch,
+                    frontier_max_batch_size,
                 }
             },
         );
@@ -3859,6 +3895,7 @@ fn arb_worker_response() -> BoxedStrategy<WorkerResponse> {
         });
     let error_kind = proptest::option::of(prop_oneof![
         Just(portia_runtime::WorkerErrorKind::RequestError),
+        Just(portia_runtime::WorkerErrorKind::StaleMountEpoch),
         Just(portia_runtime::WorkerErrorKind::SlotPoisoned),
         Just(portia_runtime::WorkerErrorKind::WorkerPoisoned),
         Just(portia_runtime::WorkerErrorKind::Other),

@@ -72,6 +72,11 @@ PYTHON_SUITES = {
         files = _RUST_PLAN + ["artifacts/nursery_bank/eval_development_12n.json"],
         bins = _CLI + ["PORTIA_LAB_BIN"],
     ),
+    "qwen_http": dict(
+        modules = ["qwen_http/test_*.py"],
+        deps = _QWEN + [":qwen_http", ":sql_tokenizer_fixture", "//crates/worlds/portia-lab:oracle_phase_bank_builder"],
+        files = ["artifacts/*cartridge*.json"],
+    ),
     "qwen_worker": dict(
         modules = ["test_qwen_worker_*.py"], deps = _QWEN + [":qwen_stdio"],
         files = ["artifacts/*cartridge*.json"],

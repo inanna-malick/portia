@@ -51,7 +51,7 @@ portia-cli compile --input-json capture.json --installed-checkpoint "$snapshot" 
   --compilation-mode wind-tunnel-rapid --fit-request request.json --fit-response response.json --out-json candidate.json
 ```
 
-For certified static export, supply one `--include-bank` argument per measured nonempty named bank. This command applies to a measured ThinkingStance-only cartridge. For a placement-confirmed export, also supply `--placement-evidence FILE --placement-evidence-sha256 SHA`. Dynamic `fingerprint` checks checkpoint and bank-release identity. [Bank-set verification](../../compiler/portia-compiler/src/export_safetensors/qwen/certified.rs)
+For certified static export, supply one `--include-bank` argument per measured nonempty named bank. This command applies to a measured ThinkingStance-only cartridge. For a placement-confirmed export, also supply `--placement-evidence FILE --placement-evidence-sha256 SHA`. Dynamic `fingerprint` checks checkpoint and bank-release identity. A resident Qwen worker invokes the same verifier on its private fingerprint stream and reuses authenticated shard hashes while their file identities remain unchanged. [Bank-set verification](../../compiler/portia-compiler/src/export_safetensors/qwen/certified.rs)
 
 ```sh
 portia-cli export-safetensors --checkpoint-dir "$snapshot" --cartridge-json thinking-only.json \

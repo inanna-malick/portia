@@ -2,7 +2,7 @@
 use super::super::ScenarioNodeReceipt;
 use anyhow::{ensure, Context, Result};
 use portia_arch::{model_identity::RuntimeProvenance, wire::deployment::InstalledSubstrate};
-use portia_runtime::{EpisodeSpanKind, EpisodeWireSpan, StdioQwenWorkerClient};
+use portia_runtime::{EpisodeSpanKind, EpisodeWireSpan};
 use std::{borrow::Cow, collections::{BTreeMap, BTreeSet}, path::PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -26,12 +26,17 @@ pub struct RecordedSqlSource {
 impl RecordedSqlSource {
     /// The path reported by an SSH worker names a directory on that worker's host.
     /// Local slots share one file inventory; remote slots return the same native descriptor.
-    pub(in crate::nursery_cmd) fn acquire(worker: &mut StdioQwenWorkerClient,
+    pub(in crate::nursery_cmd) fn acquire(worker: &mut impl crate::nursery_cmd::oracle_capture::CaptureWorker,
         local: &mut BTreeMap<PathBuf, InstalledSubstrate>) -> Result<(Self, InstalledSubstrate)> {
+        let provenance = worker.provenance();
+        if worker.is_http() {
+            // Export verifies chunk offsets, length and SHA-256 against this physical producer.
+            worker.effective_tokenizer_json()?;
+        }
         let installed = if worker.is_remote() {
             worker.measured_installed_substrate().context("remote rollout requires the original worker's installed checkpoint fingerprint")?
         } else {
-            let path = worker.provenance.resolved_model_path.as_deref().context("rollout worker lacks an installed checkpoint path")?;
+            let path = provenance.resolved_model_path.as_deref().context("rollout worker lacks an installed checkpoint path")?;
             let path = std::fs::canonicalize(path).with_context(|| format!("opening local rollout checkpoint {path}"))?;
             match local.entry(path) {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.get().clone(),
@@ -41,7 +46,7 @@ impl RecordedSqlSource {
                 }
             }
         };
-        let source = Self::measure_at(&worker.provenance, &installed, worker.is_remote())?;
+        let source = Self::measure_at(&provenance, &installed, worker.is_remote())?;
         Ok((source, installed))
     }
 

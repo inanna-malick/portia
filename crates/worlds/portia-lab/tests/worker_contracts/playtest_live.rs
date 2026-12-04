@@ -86,7 +86,7 @@ fn pending_spec_objection_preserves_real_sqlite_and_answer_for_child_and_offline
         structural_only: true,
         jobs: 1,
         cartridge,
-        worker_cmd: Some(format!("python3 -u {}", worker.display())),
+        worker_endpoint: portia_core::WorkerEndpointSpec::CustomShellStdio(format!("python3 -u {}", worker.display())),
         ..Default::default()
     })
     .unwrap();

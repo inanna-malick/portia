@@ -30,7 +30,7 @@ use portia_core::{GrammarCartridgeSpec, Mode};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
@@ -246,6 +246,11 @@ pub struct HttpInklingWorkerClient {
     manifest_mode_grammars: BTreeMap<Mode, GrammarCartridgeSpec>,
     mounted_cartridge: MountedCartridgeState,
     slot_closed: bool,
+    default_dirty: AtomicBool,
+    remote_cartridge_path: Option<String>,
+    mount_epoch: Option<u64>,
+    worker_pid: Option<u32>,
+    frontier_max_batch_size: Option<usize>,
     executable_ready: bool,
     pub provenance: RuntimeProvenance,
 }
@@ -310,6 +315,11 @@ impl HttpInklingWorkerClient {
             manifest_mode_grammars,
             mounted_cartridge,
             slot_closed: false,
+            default_dirty: AtomicBool::new(false),
+            remote_cartridge_path: None,
+            mount_epoch: None,
+            worker_pid: None,
+            frontier_max_batch_size: None,
             executable_ready: false,
             provenance,
         })
@@ -340,6 +350,11 @@ impl HttpInklingWorkerClient {
             manifest_mode_grammars: self.manifest_mode_grammars.clone(),
             mounted_cartridge: self.mounted_cartridge.clone(),
             slot_closed: false,
+            default_dirty: AtomicBool::new(false),
+            remote_cartridge_path: self.remote_cartridge_path.clone(),
+            mount_epoch: self.mount_epoch,
+            worker_pid: self.worker_pid,
+            frontier_max_batch_size: self.frontier_max_batch_size,
             executable_ready: self.executable_ready,
             provenance: self.provenance.clone(),
         }
@@ -435,7 +450,7 @@ impl HttpInklingWorkerClient {
             local_path,
             Some(&self.cancel_token),
             self.episode_deadline,
-            self.active_kv_slot.as_deref(),
+            self.active_kv_slot.as_deref().map(|slot| (slot, self.mount_guard())),
         )
     }
 
@@ -452,7 +467,7 @@ impl HttpInklingWorkerClient {
             delete_remote,
             Some(&self.cancel_token),
             self.episode_deadline,
-            self.active_kv_slot.as_deref(),
+            self.active_kv_slot.as_deref().map(|slot| (slot, self.mount_guard())),
         )
     }
 
@@ -469,7 +484,7 @@ impl HttpInklingWorkerClient {
         let client = self.core.blob_client.reqwest_client().clone();
         let origin = self.core.blob_client.origin_url().to_string();
         let _ = run_http_future(async move {
-            send_cancel_slots_best_effort_async(&client, &origin, &targets).await;
+            send_cancel_slots_best_effort_async(&client, &origin, &targets, self.mount_guard()).await;
             Ok(())
         });
     }
@@ -483,7 +498,7 @@ impl HttpInklingWorkerClient {
             return;
         }
         let _ = run_http_future(async move {
-            send_cancel_best_effort_async(&client, &origin, &target).await;
+            send_cancel_best_effort_async(&client, &origin, &target, self.mount_guard()).await;
             Ok(())
         });
     }
@@ -524,47 +539,101 @@ impl HttpInklingWorkerClient {
     }
 
     pub fn close_slot(&mut self) {
-        if !self.slot_closed {
-            self.slot_closed = true;
-            let slots: Vec<String> = std::mem::take(&mut self.owned_kv_slots)
-                .into_iter()
-                .collect();
-            {
-                let mut reg = lock_unpoisoned(&self.core.active_slots_registry);
-                for s in &slots {
-                    reg.remove(s);
-                }
-            }
-            if Arc::strong_count(&self.core) > 1
-                && !self.cancel_token.is_cancelled()
-                && self.core.poisoned_reason.get().is_none()
-            {
-                let client = self.core.blob_client.reqwest_client().clone();
-                let url = self.endpoint_url();
-                for s in slots {
-                    if s != "default" {
-                        let req = WorkerRequest::DropKvSlot { kv_slot: s };
-                        if let Ok(body_json) = req.to_wire_json_with_slot(None) {
-                            let c = client.clone();
-                            let u = url.clone();
-                            let rid = Uuid::new_v4().to_string();
-                            let _ = run_http_future(async move {
-                                let _ = c
-                                    .post(&u)
-                                    .header("Content-Type", "application/json")
-                                    .header("Idempotency-Key", &rid)
-                                    .header("X-Portia-Request-Id", &rid)
-                                    .timeout(Duration::from_secs(2))
-                                    .body(body_json)
-                                    .send()
-                                    .await;
-                                Ok(())
-                            });
-                        }
-                    }
-                }
+        let dirty_default = self.default_dirty.swap(false, Ordering::Relaxed);
+        if self.slot_closed && !dirty_default {
+            return;
+        }
+        self.slot_closed = true;
+        let mut slots = std::mem::take(&mut self.owned_kv_slots);
+        {
+            let mut registry = lock_unpoisoned(&self.core.active_slots_registry);
+            for slot in &slots {
+                registry.remove(slot);
             }
         }
+        if self.core.poisoned_reason.get().is_some() {
+            return;
+        }
+        slots.remove("default");
+        if dirty_default {
+            slots.insert("default".into());
+        }
+        let guard = self.mount_guard();
+        for slot in slots {
+            let request = if slot == "default" {
+                WorkerRequest::ResetSession
+            } else {
+                WorkerRequest::DropKvSlot { kv_slot: slot.clone() }
+            };
+            if let Ok(body) = request.to_wire_json_with_slot(Some(&slot)) {
+                let id = Uuid::new_v4().to_string();
+                let request = guard.apply(self.core.blob_client.reqwest_client().post(self.endpoint_url()))
+                    .header("Content-Type", "application/json")
+                    .header("Idempotency-Key", &id)
+                    .header("X-Portia-Request-Id", &id)
+                    .timeout(Duration::from_secs(2)).body(body);
+                let _ = run_http_future(async move {
+                    let _ = request.send().await;
+                    Ok(())
+                });
+            }
+        }
+    }
+
+    fn mount_guard(&self) -> http_policy::MountGuard<'_> {
+        http_policy::MountGuard {
+            release: self.provenance.bank_release.as_ref()
+                .map_or("unreleased", |r| r.replay_sha256.as_str()),
+            epoch: self.mount_epoch,
+        }
+    }
+
+    pub const fn mount_epoch(&self) -> Option<u64> {
+        self.mount_epoch
+    }
+
+    pub const fn worker_pid(&self) -> Option<u32> {
+        self.worker_pid
+    }
+
+    pub fn frontier_max_batch_size(&self) -> Option<usize> {
+        self.provenance.measured_hello.as_ref()
+            .filter(|hello| hello.capabilities.contains("frontier_slot_batch"))
+            .map(|_| self.frontier_max_batch_size.filter(|cap| *cap > 0).unwrap_or(8))
+    }
+
+    pub fn is_healthy(&self) -> bool {
+        self.is_executable_ready()
+    }
+
+    pub(crate) fn mark_unhealthy_poisoned(&self) {
+        self.core.record_poison("fatal physical worker protocol violation");
+    }
+
+    pub fn effective_tokenizer_json(&self) -> Result<Vec<u8>> {
+        super::session_ops::collect_tokenizer(self.provenance.effective_tokenizer_sha256.clone(),
+            |req| self.query_http_worker_on_slot(None, req))
+    }
+
+    pub fn measured_installed_substrate(&self) -> Result<portia_arch::wire::deployment::InstalledSubstrate> {
+        let reply = self.query_http_worker_on_slot(None, &WorkerRequest::RuntimeMetadata {
+            include_installed_substrate: true,
+        })?;
+        if let crate::stdio_client::protocol::WorkerResponse::RuntimeMetadata { mount_epoch, worker_pid, .. } = &reply {
+            if self.mount_epoch.is_some() && self.mount_epoch != *mount_epoch {
+                return Err(crate::RuntimeError::StaleMountEpoch {
+                    message: format!("substrate measurement returned epoch {mount_epoch:?} for handle {:?}", self.mount_epoch),
+                });
+            }
+            if self.worker_pid.is_some() && self.worker_pid != *worker_pid {
+                return Err(WorkerLaunchError::MeasuredHelloMismatch {
+                    detail: "substrate measurement came from a different resident process".into(),
+                }.into());
+            }
+        }
+        let mut expected = self.provenance.clone();
+        expected.cartridge_path.clone_from(&self.remote_cartridge_path);
+        super::session_ops::validate_substrate(reply, &expected, &self.mounted_cartridge, self.is_executable_ready())
     }
 
     fn effective_capture<'a>(&'a self, explicit: &'a CaptureRequest) -> &'a CaptureRequest {

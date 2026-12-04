@@ -1,10 +1,9 @@
 //! Full content identity of the native checkpoint beneath a phase-switched cartridge.
-use super::{hash_record, invalid, recurrent::RecurrentHost};
+use super::{hash_record, invalid, recurrent::RecurrentHost, shard_cache::hash_checkpoint_file};
 use crate::error::V2CompilerError;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::path::Path;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -78,12 +77,8 @@ impl InstalledSubstrate {
                 files.insert(name, digest.clone());
                 continue;
             }
-            let path = dir.join(&name);
-            let mut input =
-                File::open(&path).map_err(|e| invalid(format!("{}: {e}", path.display())))?;
-            let mut hash = Sha256::new();
-            std::io::copy(&mut input, &mut hash).map_err(invalid)?;
-            files.insert(name, format!("{:x}", hash.finalize()));
+            let digest = hash_checkpoint_file(&dir.join(&name), name.ends_with(".safetensors"))?;
+            files.insert(name, digest);
         }
         let config_bytes = std::fs::read(dir.join("config.json")).map_err(invalid)?;
         if format!("{:x}", Sha256::digest(&config_bytes)) != files["config.json"] {

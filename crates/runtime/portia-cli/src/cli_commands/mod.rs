@@ -267,6 +267,14 @@ pub enum Commands {
         #[arg(long, requires = "placement_evidence")]
         placement_evidence_sha256: Option<String>,
     },
+    /// Internal fingerprint stream owned by one local inference worker.
+    #[command(name = "fingerprint-worker", hide = true)]
+    FingerprintWorker {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long, default_value = "bfloat16")]
+        dtype: String,
+    },
     /// Serve stateful multi-session newline-delimited `JSON-RPC 2.0` over `--stdio` or `--unix-socket <PATH>`.
     #[command(name = "rpc")]
     Rpc {

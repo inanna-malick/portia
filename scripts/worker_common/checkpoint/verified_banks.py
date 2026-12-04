@@ -14,6 +14,51 @@ from worker_common.banks import (compute_mounted_qwen_banks_sha256, requires_pla
 from .cli_binary import resolve_portia_cli_binary
 
 
+class ResidentFingerprintVerifier:
+    """One local Rust verifier over its private parent-child stream."""
+
+    def __init__(self):
+        self._process = None
+        self._command = None
+
+    def fingerprint(self, binary, checkpoint, dtype, cartridge, proof):
+        command = (str(binary), "fingerprint-worker", "--model", str(checkpoint), "--dtype", dtype)
+        if self._command != command:
+            self.close()
+            self._process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            self._command = command
+        process = self._process
+        try:
+            process.stdin.write(json.dumps({"cartridge": str(cartridge), "proof": proof}) + "\n")
+            process.stdin.flush()
+            line = process.stdout.readline()
+            if not line:
+                raise RuntimeError("resident Rust fingerprint stream closed unexpectedly")
+            reply = json.loads(line)
+        except (OSError, ValueError, RuntimeError):
+            self.close()
+            raise
+        if "Err" in reply:
+            raise ValueError(f"Rust bank release verification failed: {reply['Err']}")
+        return reply["Ok"]
+
+    def close(self):
+        process, self._process = self._process, None
+        self._command = None
+        if process is None:
+            return
+        try:
+            process.stdin.close()
+        except OSError:
+            pass
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+        process.stdout.close()
+
+
 @dataclass(frozen=True, slots=True)
 class VerifiedBankRelease:
     manifest: dict
@@ -57,9 +102,10 @@ def require_recurrent_release(raw, checkpoint, model_config=None):
     return host
 
 
-def inspect_bank_release(raw, checkpoint, path, manifest_sha, *, inkling=False, allow_mismatch=False, compute_dtype=None):
+def inspect_bank_release(raw, checkpoint, path, manifest_sha, *, inkling=False, allow_mismatch=False, compute_dtype=None, verifier=None):
     return _inspect_bank_release(raw, checkpoint, path, manifest_sha, inkling=inkling, allow_mismatch=allow_mismatch,
-                                 compute_dtype=compute_dtype, allow_rapid=os.environ.get("PORTIA_ALLOW_WIND_TUNNEL") == "1")
+                                 compute_dtype=compute_dtype, allow_rapid=os.environ.get("PORTIA_ALLOW_WIND_TUNNEL") == "1",
+                                 verifier=verifier)
 
 
 def inspect_recorded_qwen_banks(raw, checkpoint, path, manifest_sha, mounted_sha, compute_dtype, text_config):
@@ -83,7 +129,7 @@ def inspect_recorded_qwen_banks(raw, checkpoint, path, manifest_sha, mounted_sha
     return lambda requested: resolve_fallback_bank_key(requested, available, release)
 
 
-def _inspect_bank_release(raw, checkpoint, path, manifest_sha, *, inkling, allow_mismatch, compute_dtype, allow_rapid):
+def _inspect_bank_release(raw, checkpoint, path, manifest_sha, *, inkling, allow_mismatch, compute_dtype, allow_rapid, verifier=None):
     host = require_recurrent_release(raw, checkpoint)
     if raw is None:
         return None
@@ -116,21 +162,26 @@ def _inspect_bank_release(raw, checkpoint, path, manifest_sha, *, inkling, allow
     opened = Path(path).read_bytes()
     if hashlib.sha256(opened).hexdigest() != manifest_sha or json.loads(opened) != raw:
         raise ValueError("In-memory bank coefficients differ from opened manifest")
-    args = [
-        str(resolve_portia_cli_binary()), "fingerprint", "--model", str(checkpoint),
-        "--cartridge", str(path), "--dtype", release["compute_dtype"],
-    ]
+    proof = None
     proof_sha = None
     if measured and not rapid:
         evidence = os.environ.get("PORTIA_PLACEMENT_EVIDENCE_PATH")
         proof_sha = os.environ.get("PORTIA_PLACEMENT_EVIDENCE_SHA256")
         if not evidence or not proof_sha:
             raise ValueError("Measured bank placement requires the operator-pinned physical confirmation")
-        args.extend(("--placement-evidence", evidence, "--placement-evidence-sha256", proof_sha))
-    result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
-    if result.returncode:
-        raise ValueError(f"Rust bank release verification failed: {result.stderr.strip()}")
-    fingerprint = json.loads(result.stdout)
+        proof = (evidence, proof_sha)
+    binary = resolve_portia_cli_binary()
+    if verifier is not None:
+        fingerprint = verifier.fingerprint(binary, checkpoint, release["compute_dtype"], path, proof)
+    else:
+        args = [str(binary), "fingerprint", "--model", str(checkpoint),
+                "--cartridge", str(path), "--dtype", release["compute_dtype"]]
+        if proof is not None:
+            args.extend(("--placement-evidence", proof[0], "--placement-evidence-sha256", proof[1]))
+        result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+        if result.returncode:
+            raise ValueError(f"Rust bank release verification failed: {result.stderr.strip()}")
+        fingerprint = json.loads(result.stdout)
     replay = release.get("replay_sha256")
     if (not isinstance(replay, str) or len(replay) != 64 or fingerprint.get("bank_release_sha256") != replay
             or fingerprint["provenance"].get("cartridge_sha256") != manifest_sha):

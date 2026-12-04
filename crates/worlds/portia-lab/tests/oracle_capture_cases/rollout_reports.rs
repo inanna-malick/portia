@@ -79,7 +79,7 @@ fn rollout_report_siblings_reuse_reference_trees_and_merge_measured_rows() -> Re
             record_calibration_rollout: true,
             model: model.into(),
             cartridge: CartridgeRequestSpec::UnpatchedBase,
-            worker_cmd: Some(worker.clone()),
+            worker_endpoint: portia_core::WorkerEndpointSpec::CustomShellStdio(worker.clone()),
             launch_options: launch.clone(),
             channel: bank.channel,
             loaded_bank: Some(bank.clone()),
@@ -120,13 +120,14 @@ fn rollout_report_siblings_reuse_reference_trees_and_merge_measured_rows() -> Re
         let launch = WorkerLaunchOptions { trace_jsonl: Some(trace.clone()), ..launch.clone() };
         let config = OracleCaptureHarvestConfig {
             rollout_reports: inputs.iter().map(|&i| (reports[i].0.clone(), bank_sha.clone())).collect(),
+            worker_endpoint: portia_core::WorkerEndpointSpec::try_from_cli(None, mounted_worker)?,
             jobs, worker_sharing,
             // A sibling can explicitly request the cap used by the default reference capture.
             max_thinking_tokens: (!inputs.is_empty()).then_some(512),
             ..config.clone()
         };
         let receipt = run_oracle_capture_harvest_configured(
-            model, &CartridgeRequestSpec::UnpatchedBase, mounted_worker, &launch, &config, &capture,
+            model, &CartridgeRequestSpec::UnpatchedBase, &launch, &config, &capture,
         )?;
         assert_physical_launches(&trace, jobs, worker_sharing)?;
         let bundle: serde_json::Value = serde_json::from_slice(&fs::read(&capture)?)?;
@@ -280,7 +281,7 @@ fn check_shared_eval(
             record_calibration_rollout: true,
             model: model.into(),
             cartridge: CartridgeRequestSpec::UnpatchedBase,
-            worker_cmd: Some(worker.into()),
+            worker_endpoint: portia_core::WorkerEndpointSpec::CustomShellStdio(worker.into()),
             launch_options: WorkerLaunchOptions { trace_jsonl: Some(trace.clone()), ..launch.clone() },
             channel: bank.channel,
             loaded_bank: Some(bank.clone()),

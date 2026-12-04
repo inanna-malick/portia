@@ -6,7 +6,7 @@ Rust issues the circuit, physical allocation, stage request and publication deci
 
 | Responsibility | Entry point |
 | --- | --- |
-| Qwen stdio protocol, slot state and bank switching | [portia_qwen_stdio_worker.py](portia_qwen_stdio_worker.py), [qwen_worker](qwen_worker/), [MLP banks](qwen_worker/mlp_banks.py) |
+| Qwen stdio and resident HTTP, slot state and bank switching | [stdio entrypoint](portia_qwen_stdio_worker.py), [HTTP entrypoint](portia_qwen_http_worker.py), [HTTP daemon](qwen_worker/http_daemon/), [MLP banks](qwen_worker/mlp_banks.py) |
 | Shared checkpoint vocabulary, stop reasons, sampling, BPE admission and UTF-8 buffering | [worker_common](worker_common/), [grammar.py](worker_common/grammar.py), [utf8_stream.py](worker_common/utf8_stream.py) |
 | Inkling `tml_v0` protocol, constrained Markdown, per-slot overlays, batching and snapshot restore | [portia_inkling_stdio_worker.py](portia_inkling_stdio_worker.py), [inkling_worker](inkling_worker/), [Markdown grammar](inkling_worker/markdown_doc.lark), [KV snapshots](inkling_worker/kv_snapshots.py) |
 | Inkling experiment bundles, trace queries and patch evaluation | [inkling_lab](inkling_lab/), [bundle I/O](inkling_lab/bundle_io/), [Rust flight and gym](../crates/worlds/portia-exo-lab/AGENTS.md) |
@@ -35,6 +35,10 @@ and the bound FlashAttention-2 functions. [Physical forward](qwen_worker/frontie
 In `ThinkingBody`, the Qwen raw worker stops on the BPE that completes a spelled-out `</think>`. Its `stop_delimiter` reply includes the consumed BPEs and their decoded text. The nursery requests the native close as a separate `stop_token` for the runtime to consume. [Raw generation](qwen_worker/siblings/raw_tokens.py)
 
 Run the Rust process and its Python stdio worker together on the machine that hosts the model. Transfer [the packaged Rust binaries](package_portable_linux_bins.sh), matching Python sources and artifacts before launching a remote job. Sampling and consuming tokens use local pipes on that host.
+
+For resident Qwen, start `portia_qwen_http_worker.py --model-path MODEL --http-port 18881` on the model host and connect the nursery with `--worker-url`. The HTTP worker loads the checkpoint once and mounts content-addressed cartridge manifests between runs. A switch requires idle inference and no warm non-default slot. It starts a fresh default slot and unmount restores the original MLP projection geometry so stock forwards keep the cold model’s numerical path. HTTP health reports the worker PID and successful checkpoint load count. [Qwen HTTP dispatch](qwen_worker/http_daemon/) · [Wire operations](qwen_worker/protocol.py)
+
+Stateful HTTP RPCs, reloads and cancellation carry `X-Portia-Mount-Epoch` and `X-Portia-Bank-Release` from the current handshake. Each daemon starts with a randomized epoch and advances it on every successful mount or unmount. An exact retry with the same idempotency key, body and prior guard replays the most recent switch receipt. Stateful keyed replies share a 32 MiB byte cache. Compact retry identities survive reply eviction for ten minutes, so a duplicate receives its retained reply or a replay error without repeating the action. Admission limits the device queue to 64 requests with eight separate cancellation reservations. A blob PUT streams up to 256 MiB under the configured store quota. JSON RPC bodies are limited to 16 MiB. Stale guards receive HTTP 409. Idle drain permits slot cleanup and a lease heartbeat can resume work while warm slots remain. The wall deadline closes admission and lets accepted work finish before the engine closes.
 
 ## Harvest, fit and reopen a measured stage
 

@@ -153,37 +153,8 @@ impl StdioQwenWorkerClient {
 
     /// Fetch the loaded worker tokenizer without exceeding the stdio frame limit.
     pub fn effective_tokenizer_json(&mut self) -> Result<Vec<u8>> {
-        use crate::error::WorkerFatalError::ProtocolMismatch;
-        use sha2::{Digest, Sha256};
-        const CHUNK: usize = 512 * 1024;
-        const MAX_BYTES: usize = 128 * 1024 * 1024;
-        let expected = self.provenance.effective_tokenizer_sha256.clone().ok_or_else(|| {
-            ProtocolMismatch("capture worker did not identify its effective tokenizer".into())
-        })?;
-        let mut bytes = Vec::new();
-        let mut length = None;
-        loop {
-            let offset = bytes.len();
-            let reply = self.query_stdio_worker(&WorkerRequest::EffectiveTokenizerChunk { offset })?;
-            let WorkerResponse::EffectiveTokenizerChunk { total_bytes, hex } = reply else {
-                return Err(ProtocolMismatch("expected an effective_tokenizer_chunk response".into()).into());
-            };
-            if !(1..=MAX_BYTES).contains(&total_bytes) || offset >= total_bytes
-                || length.replace(total_bytes).is_some_and(|last| last != total_bytes)
-                || hex.len() != 2 * CHUNK.min(total_bytes - offset)
-            {
-                return Err(ProtocolMismatch(format!("invalid effective tokenizer chunk at byte {offset}")).into());
-            }
-            bytes.extend(hex::decode(hex).map_err(|e| ProtocolMismatch(format!("invalid tokenizer chunk hex: {e}")))?);
-            if bytes.len() == total_bytes {
-                break;
-            }
-        }
-        let actual = format!("{:x}", Sha256::digest(&bytes));
-        if actual != expected {
-            return Err(ProtocolMismatch(format!("effective tokenizer SHA-256 mismatch: worker announced {expected}, received {actual}")).into());
-        }
-        Ok(bytes)
+        let expected = self.provenance.effective_tokenizer_sha256.clone();
+        collect_tokenizer(expected, |req| self.query_stdio_worker(req))
     }
 
     pub fn handshake_runtime_metadata(&mut self, requested_model: &str) -> Result<()> {
@@ -209,49 +180,10 @@ impl StdioQwenWorkerClient {
     /// Ask the resident worker for the content identity of the checkpoint it loaded. This is
     /// an opt-in full shard measurement and does not advance the active KV slot.
     pub fn measured_installed_substrate(&mut self) -> Result<InstalledSubstrate> {
-        let mismatch = |detail: &str| WorkerLaunchError::MeasuredHelloMismatch {
-            detail: detail.into(),
-        };
         let reply = self.query_stdio_worker(&WorkerRequest::RuntimeMetadata {
             include_installed_substrate: true,
         })?;
-        let WorkerResponse::RuntimeMetadata {
-            mut provenance,
-            available_banks,
-            executable_ready: true,
-            installed_substrate: Some(installed),
-        } = reply else {
-            return Err(mismatch("capture requires an executable worker with an installed substrate receipt").into());
-        };
-        // Handshake normalizes this one caller-side label, which can be a remote launch alias.
-        provenance.requested_model.clone_from(&self.provenance.requested_model);
-        let inventory_matches = match &self.mounted_cartridge {
-            MountedCartridgeState::UnpatchedBaseTrunk => available_banks.is_empty(),
-            MountedCartridgeState::LoadedManifest { available_banks: expected } => &available_banks == expected,
-            MountedCartridgeState::Released(release) => {
-                available_banks == release.routing.steered_banks && installed == release.installed_substrate
-            }
-            MountedCartridgeState::ShellWorkerAllBanks => false,
-        };
-        if !self.executable_ready || !provenance.actual_model_loaded
-            || provenance.model_mismatch_override || provenance != self.provenance || !inventory_matches
-        {
-            return Err(mismatch("capture worker identity or bank inventory differs from its measured handshake").into());
-        }
-        let hello = provenance.measured_hello.as_ref()
-            .ok_or_else(|| mismatch("capture worker lacks measured hello"))?;
-        let valid_sha = portia_core::provenance::is_valid_sha256_hex;
-        if !provenance.effective_tokenizer_sha256.as_deref().is_some_and(valid_sha)
-            || (provenance.cartridge_mounted && (!provenance.cartridge_sha256.as_deref().is_some_and(valid_sha)
-                || !hello.mounted_banks_sha256.as_deref().is_some_and(valid_sha)))
-            || installed.files.get("config.json") != Some(&hello.config_sha256)
-            || installed.worker_tokenizer_sha256 != hello.tokenizer_sha256
-            || installed.base_intermediate_size != hello.intermediate_size
-        {
-            return Err(mismatch("installed substrate differs from the loaded checkpoint, tokenizer or cartridge").into());
-        }
-        installed.validate().map_err(|e| mismatch(&e.to_string()))?;
-        Ok(installed)
+        validate_substrate(reply, &self.provenance, &self.mounted_cartridge, self.executable_ready)
     }
 
     pub fn load_manifest_from_cartridge_path(&mut self, cartridge_path: Option<&Path>) -> Result<()> {
@@ -408,4 +340,91 @@ impl StdioQwenWorkerClient {
             on_event,
         )
     }
+}
+
+
+pub(super) fn collect_tokenizer(
+    expected: Option<String>,
+    mut query: impl FnMut(&WorkerRequest) -> Result<WorkerResponse>,
+) -> Result<Vec<u8>> {
+    use crate::error::WorkerFatalError::ProtocolMismatch;
+    use sha2::{Digest, Sha256};
+    const CHUNK: usize = 512 * 1024;
+    const MAX_BYTES: usize = 128 * 1024 * 1024;
+    let expected = expected.ok_or_else(|| {
+        ProtocolMismatch("capture worker did not identify its effective tokenizer".into())
+    })?;
+    let mut bytes = Vec::new();
+    let mut length = None;
+    loop {
+        let offset = bytes.len();
+        let reply = query(&WorkerRequest::EffectiveTokenizerChunk { offset })?;
+        let WorkerResponse::EffectiveTokenizerChunk { total_bytes, hex } = reply else {
+            return Err(ProtocolMismatch("expected an effective_tokenizer_chunk response".into()).into());
+        };
+        if !(1..=MAX_BYTES).contains(&total_bytes) || offset >= total_bytes
+            || length.replace(total_bytes).is_some_and(|last| last != total_bytes)
+            || hex.len() != 2 * CHUNK.min(total_bytes - offset)
+        {
+            return Err(ProtocolMismatch(format!("invalid effective tokenizer chunk at byte {offset}")).into());
+        }
+        bytes.extend(hex::decode(hex).map_err(|e| ProtocolMismatch(format!("invalid tokenizer chunk hex: {e}")))?);
+        if bytes.len() == total_bytes {
+            break;
+        }
+    }
+    let actual = format!("{:x}", Sha256::digest(&bytes));
+    if actual != expected {
+        return Err(ProtocolMismatch(format!("effective tokenizer SHA-256 mismatch: worker announced {expected}, received {actual}")).into());
+    }
+    Ok(bytes)
+}
+
+pub(super) fn validate_substrate(
+    reply: WorkerResponse,
+    expected: &RuntimeProvenance,
+    mounted: &MountedCartridgeState,
+    ready: bool,
+) -> Result<InstalledSubstrate> {
+    let mismatch = |detail: &str| WorkerLaunchError::MeasuredHelloMismatch {
+        detail: detail.into(),
+    };
+    let WorkerResponse::RuntimeMetadata {
+        mut provenance,
+        available_banks,
+        executable_ready: true,
+        installed_substrate: Some(installed),
+        ..
+    } = reply else {
+        return Err(mismatch("capture requires an executable worker with an installed substrate receipt").into());
+    };
+    // Handshake normalizes this one caller-side label, which can be a remote launch alias.
+    provenance.requested_model.clone_from(&expected.requested_model);
+    let inventory_matches = match mounted {
+        MountedCartridgeState::UnpatchedBaseTrunk => available_banks.is_empty(),
+        MountedCartridgeState::LoadedManifest { available_banks: expected } => &available_banks == expected,
+        MountedCartridgeState::Released(release) => {
+            available_banks == release.routing.steered_banks && installed == release.installed_substrate
+        }
+        MountedCartridgeState::ShellWorkerAllBanks => false,
+    };
+    if !ready || !provenance.actual_model_loaded
+        || provenance.model_mismatch_override || &provenance != expected || !inventory_matches
+    {
+        return Err(mismatch("capture worker identity or bank inventory differs from its measured handshake").into());
+    }
+    let hello = provenance.measured_hello.as_ref()
+        .ok_or_else(|| mismatch("capture worker lacks measured hello"))?;
+    let valid_sha = portia_core::provenance::is_valid_sha256_hex;
+    if !provenance.effective_tokenizer_sha256.as_deref().is_some_and(valid_sha)
+        || (provenance.cartridge_mounted && (!provenance.cartridge_sha256.as_deref().is_some_and(valid_sha)
+            || !hello.mounted_banks_sha256.as_deref().is_some_and(valid_sha)))
+        || installed.files.get("config.json") != Some(&hello.config_sha256)
+        || installed.worker_tokenizer_sha256 != hello.tokenizer_sha256
+        || installed.base_intermediate_size != hello.intermediate_size
+    {
+        return Err(mismatch("installed substrate differs from the loaded checkpoint, tokenizer or cartridge").into());
+    }
+    installed.validate().map_err(|e| mismatch(&e.to_string()))?;
+    Ok(installed)
 }

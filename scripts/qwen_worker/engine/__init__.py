@@ -9,8 +9,11 @@ import json
 import os
 from pathlib import Path
 from typing import Any
+from weakref import finalize
 
-from worker_common.checkpoint.verified_banks import inspect_bank_release, require_recurrent_release
+from worker_common.checkpoint.verified_banks import (
+    ResidentFingerprintVerifier, inspect_bank_release, require_recurrent_release,
+)
 from worker_common.checkpoint.digests import compute_installed_substrate, installed_substrate_stamp
 from worker_common.banks import (
     _GPT2_UNICODE_TO_BYTE,
@@ -105,6 +108,8 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
         cartridge_json: str | None = None,
         *,
         model_family: str | None = None,
+        device: str | None = None,
+        resident_fingerprint: bool = False,
         allow_cartridge_model_mismatch: bool = False,
     ) -> None:
         os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
@@ -123,7 +128,8 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
         raw_bundle = json.loads(cartridge_bytes) if cartridge_bytes is not None else None
         artifact_family = cartridge_family(raw_bundle) if raw_bundle is not None else None
 
-        env_dev = os.environ.get("PORTIA_DEVICE", "").strip().lower()
+        self.model_family = model_family
+        env_dev = (device or os.environ.get("PORTIA_DEVICE", "")).strip().lower()
         use_cuda = bool(getattr(torch, "cuda", None) and torch.cuda.is_available()) and env_dev not in ("cpu", "mps")
         use_mps = (env_dev == "mps" or (not use_cuda and env_dev != "cpu")) and bool(
             getattr(torch.backends, "mps", None) and torch.backends.mps.is_available()
@@ -134,6 +140,7 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
         previous_root = Path(resolved).resolve()
         # A first HF download can materialize the snapshot during loading.
         previous_stamp = self._snapshot_stamp(previous_root) if previous_root.is_dir() else None
+        self.checkpoint_load_count = 0
         self.tokenizer, self.model, loaded_revision, resolved = _load_checkpoint_local_first(
             requested_model=requested_model,
             resolved_model=resolved,
@@ -144,6 +151,7 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
             auto_tokenizer_cls=AutoTokenizer,
             auto_model_cls=AutoModelForCausalLM,
         )
+        self.checkpoint_load_count += 1
         self._substrate_root = Path(resolved).resolve()
         self._substrate_stamp = self._snapshot_stamp(self._substrate_root)
         if (previous_root == self._substrate_root and previous_stamp is not None
@@ -161,6 +169,10 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
         self._worker_poisoned = False
         self._worker_poison_reason: str | None = None
         self._mounted_banks_sha256: str | None = None
+        self._verified_release = None
+        self._fingerprint_verifier = ResidentFingerprintVerifier() if resident_fingerprint else None
+        if self._fingerprint_verifier is not None:
+            finalize(self, self._fingerprint_verifier.close)
         self._kv_slots: dict[str, _KvSlotState] = {"default": _KvSlotState()}
         self._active_kv_slot_id: str = "default"
         self._cached_ll_bitmasks = None
@@ -201,9 +213,20 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
         )
 
         release = None
-        require_recurrent_release(raw_bundle, resolved, getattr(getattr(self, "model", None), "config", None))
+        checkpoint = self._substrate_root
+        require_recurrent_release(raw_bundle, checkpoint, getattr(self.model, "config", None))
         if raw_bundle is not None:
-            release = inspect_bank_release(raw_bundle, resolved, cpath, hashlib.sha256(cartridge_bytes).hexdigest(), allow_mismatch=allow_cartridge_model_mismatch, compute_dtype=self.load_dtype)
+            if self._fingerprint_verifier is not None and raw_bundle.get("bank_release") is not None:
+                if self._substrate_stamp is None or installed_substrate_stamp(checkpoint) != self._substrate_stamp:
+                    raise ValueError("checkpoint files differ from the loaded substrate")
+            release = inspect_bank_release(
+                raw_bundle, checkpoint, cpath, hashlib.sha256(cartridge_bytes).hexdigest(),
+                allow_mismatch=allow_cartridge_model_mismatch, compute_dtype=self.load_dtype,
+                verifier=self._fingerprint_verifier,
+            )
+            if self._fingerprint_verifier is not None and release is not None:
+                if installed_substrate_stamp(checkpoint) != self._substrate_stamp:
+                    raise ValueError("checkpoint files changed during cartridge validation")
             validate_bundle_tensors(
                 raw_bundle,
                 d_model=self.d_model,
@@ -246,6 +269,7 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
             "cartridge_mounted": bool(release or self.cartridges or self.permanent_static_layers),
             "bank_release": raw_bundle["bank_release"] if release else None,
             "actual_model_loaded": True,
+            "checkpoint_load_count": self.checkpoint_load_count,
             "checkpoint_revision": loaded_revision,
             "effective_tokenizer_sha256": hashlib.sha256(self.effective_tokenizer_bytes).hexdigest(),
             "resolved_model_path": str(resolved),
@@ -323,193 +347,117 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
         *,
         expected_sha256: str | None = None,
         expected_recurrent_shutter_sha256: str | None = None,
+        reset_slots: bool = False,
     ) -> dict[str, Any]:
-        """Hot-reload or unmount SwiGLU cartridge banks in-place (`0` model reload, `os.getpid()` unchanged)."""
+        """Validate a new overlay before modifying the resident model or its slots."""
         if getattr(self, "_worker_poisoned", False):
-            raise RuntimeError(
-                f"worker_poisoned: {getattr(self, '_worker_poison_reason', 'unrecoverable bank mount failure')}"
-            )
-
-        exp_sha: str | None = None
-        if expected_sha256 is not None and str(expected_sha256).strip():
-            cand_sha = str(expected_sha256).strip().lower()
-            if len(cand_sha) != 64 or any(c not in "0123456789abcdef" for c in cand_sha):
-                raise ValueError(f"expected_sha256 ({expected_sha256!r}) must be a 64-char hex digest")
+            raise RuntimeError(f"worker_poisoned: {self._worker_poison_reason}")
+        if expected_sha256 is not None:
+            if not isinstance(expected_sha256, str):
+                raise ValueError("expected_sha256 must be a 64-char hex digest")
+            expected_sha256 = expected_sha256.strip().lower()
+            if len(expected_sha256) != 64 or any(c not in "0123456789abcdef" for c in expected_sha256):
+                raise ValueError("expected_sha256 must be a 64-char hex digest")
             if cartridge_path is None:
                 raise ValueError("expected_sha256 cannot be verified when unmounting cartridge")
-            exp_sha = cand_sha
 
-        prov = self.runtime_provenance if isinstance(getattr(self, "runtime_provenance", None), dict) else {}
+        prov = dict(self.runtime_provenance)
         allow_mismatch = bool(prov.get("model_mismatch_override", False))
+        resolved_path = (getattr(self, "_substrate_root", None)
+                         or prov.get("resolved_model_path") or prov.get("resolved_local_path"))
+        config = getattr(self.model, "config", None)
+        stamp = getattr(self, "_substrate_stamp", None)
+        if stamp is not None and stamp != installed_substrate_stamp(self._substrate_root):
+            raise ValueError("checkpoint files differ from the loaded substrate")
 
-        cpath: Path | None = None
-        manifest_sha: str | None = None
-        artifact_family: str | None = None
-        raw_bundle: dict[str, Any] | None = None
-
-        release = None
-        if expected_recurrent_shutter_sha256 is not None and cartridge_path is None:
-            raise ValueError("A recurrent shutter expectation requires its bank release")
+        cpath, manifest_sha, artifact_family, raw_bundle, release = None, None, None, None, None
+        new_carts, new_perm, new_grams, new_mods = {}, {}, {}, set()
+        width = self.base_intermediate_size
         if cartridge_path is not None:
-            cpath = resolve_cartridge_file(Path(cartridge_path))
+            cpath = resolve_cartridge_file(Path(cartridge_path)).resolve()
             raw_bytes = cpath.read_bytes()
             manifest_sha = hashlib.sha256(raw_bytes).hexdigest()
-            if exp_sha is not None and manifest_sha != exp_sha:
-                raise ValueError(
-                    f"Cartridge manifest SHA-256 mismatch: expected {exp_sha}, got {manifest_sha}"
-                )
-            parsed = json.loads(raw_bytes)
-            if not isinstance(parsed, dict):
+            if expected_sha256 is not None and manifest_sha != expected_sha256:
+                raise ValueError(f"Cartridge manifest SHA-256 mismatch: expected {expected_sha256}, got {manifest_sha}")
+            raw_bundle = json.loads(raw_bytes)
+            if not isinstance(raw_bundle, dict):
                 raise ValueError("Cartridge manifest must be a JSON object")
-            raw_bundle = parsed
-            hdr = raw_bundle.get("header") if isinstance(raw_bundle.get("header"), dict) else {}
-            manifest_base_m = raw_bundle.get("base_intermediate_size", hdr.get("base_intermediate_size"))
-            if (
-                isinstance(manifest_base_m, bool)
-                or not isinstance(manifest_base_m, int)
-                or manifest_base_m != int(self.base_intermediate_size)
-            ):
-                raise ValueError(
-                    f"Cartridge base_intermediate_size ({manifest_base_m!r}) != engine.base_intermediate_size ({self.base_intermediate_size})"
-                )
-            if "base_intermediate_size" in hdr and hdr["base_intermediate_size"] != int(self.base_intermediate_size):
-                raise ValueError("Cartridge header.base_intermediate_size != engine.base_intermediate_size")
+            header = raw_bundle.get("header")
+            header = header if isinstance(header, dict) else {}
+            manifest_width = raw_bundle.get("base_intermediate_size", header.get("base_intermediate_size"))
+            if any(type(m) is not int or m != width for m in (manifest_width, header.get("base_intermediate_size", width))):
+                raise ValueError(f"Cartridge base_intermediate_size ({manifest_width!r}) != engine.base_intermediate_size ({width})")
             artifact_family = cartridge_family(raw_bundle)
-            if getattr(self.model, "config", None) is not None:
-                compute_measured_worker_hello(
-                    model=self.model,
-                    tokenizer=getattr(self, "tokenizer", None),
-                    resolved_model_path=prov.get("resolved_model_path") or prov.get("resolved_local_path"),
-                    requested_model=str(prov.get("requested_model") or getattr(self, "requested_model", "") or ""),
-                    explicit_model_family=getattr(self, "model_family", None),
-                    cartridge_model_family=artifact_family,
-                    load_dtype=getattr(self, "load_dtype", None),
-                    base_intermediate_size_override=self.base_intermediate_size,
-                    extended_intermediate_size_override=self.extended_intermediate_size,
-                    mounted_banks_sha256=None,
-                    capabilities=self._worker_capabilities(),
-                    allow_mismatch=allow_mismatch,
-                )
-            release = inspect_bank_release(raw_bundle, prov.get("resolved_model_path") or prov.get("resolved_local_path"), cpath, manifest_sha, allow_mismatch=allow_mismatch, compute_dtype=self.load_dtype)
-            if expected_recurrent_shutter_sha256 is not None and (
-                release is None or expected_recurrent_shutter_sha256 != release.recurrent_shutter_sha256
-            ):
-                raise ValueError("Loaded shutter differs from the requested recurrent release")
+            require_recurrent_release(raw_bundle, resolved_path, config)
+            release = inspect_bank_release(raw_bundle, resolved_path, cpath, manifest_sha,
+                                           allow_mismatch=allow_mismatch, compute_dtype=self.load_dtype,
+                                           verifier=getattr(self, "_fingerprint_verifier", None))
+            if release is not None and getattr(self, "checkpoint_load_count", 0) and stamp is None:
+                raise ValueError("Cannot verify release against the loaded substrate")
             new_carts, new_perm, new_grams, new_mods, max_hi = self._stage_validated_bundle_maps(raw_bundle, release)
-            if max_hi > self.extended_intermediate_size:
-                added = max(int(raw_bundle.get("widened_slots", 128)), max_hi - self.base_intermediate_size)
-                self._widen_mlp_layers(self.base_intermediate_size, added)
+            if max_hi > width:
+                width += max(int(raw_bundle.get("widened_slots", 128)), max_hi - width)
         else:
-            require_recurrent_release(None, prov.get("resolved_model_path") or prov.get("resolved_local_path"), getattr(getattr(self, "model", None), "config", None))
-            new_carts, new_perm, new_grams, new_mods = {}, {}, {}, set()
+            require_recurrent_release(None, resolved_path, config)
+        shutter_sha = release.recurrent_shutter_sha256 if release else None
+        if expected_recurrent_shutter_sha256 is not None and expected_recurrent_shutter_sha256 != shutter_sha:
+            raise ValueError("Loaded shutter differs from the requested recurrent release")
 
-        prev_carts = getattr(self, "cartridges", {})
-        prev_perm = getattr(self, "permanent_static_layers", {})
-        prev_grams = getattr(self, "manifest_mode_grammars", {})
-        prev_mods = set(getattr(self, "modified_layers", set()) or set())
-        prev_release = getattr(self, "_verified_release", None)
-        prev_sha = getattr(self, "_mounted_banks_sha256", None)
-        prev_bank = getattr(self, "active_bank", "Base")
-
-        self._verified_release = release
-        self.cartridges = new_carts
-        self.permanent_static_layers = new_perm
-        self.manifest_mode_grammars = new_grams
-        self.modified_layers = prev_mods | new_mods
-        self.active_bank = "Uninitialized"
-        try:
-            self._mount_bank("Base")
-        except BaseException:
-            if not getattr(self, "_worker_poisoned", False):
-                self._verified_release = prev_release
-                self.cartridges = prev_carts
-                self.permanent_static_layers = prev_perm
-                self.manifest_mode_grammars = prev_grams
-                self.modified_layers = prev_mods
-                self._mounted_banks_sha256 = prev_sha
-                self.active_bank = "Uninitialized"
-                try:
-                    self._mount_bank(prev_bank if prev_bank not in ("Uninitialized", "Poisoned") else "Base")
-                except BaseException:
-                    pass
-            raise
-        self.modified_layers = new_mods
-
-        self._mounted_banks_sha256 = compute_mounted_qwen_banks_sha256(
-            self.cartridges,
-            self.permanent_static_layers,
-            torch_mod=self.torch,
-            compute_dtype=getattr(self, "load_dtype", None),
+        mounted_sha = release.replay_sha256 if release else compute_mounted_qwen_banks_sha256(
+            new_carts, new_perm, torch_mod=self.torch, compute_dtype=self.load_dtype,
         )
-
-        if release is not None:
-            self._mounted_banks_sha256 = release.replay_sha256
-
-        slots, _ = self._ensure_kv_slot_table()
-        self._write_model_rope_deltas(None)
-        for slot in slots.values():
-            slot.past_key_values = None
-            slot.rope_deltas = None
-            slot.last_logits = None
-            slot.last_logits_bank = "Uninitialized"
-            slot.mux_state = None
-            slot.mux_spec_sha256 = None
-            slot.kv_banks_sha256 = None
-            slot.active_ll_matcher = None
-            slot.active_grammar_span_key = None
-
-        available_banks = sorted(b for b in self.cartridges.keys() if b != "Base" and self.cartridges[b])
-        has_perm = any(bool(v) for v in self.permanent_static_layers.values())
-        mounted = bool(release or available_banks or has_perm)
-        prov["bank_release"] = raw_bundle["bank_release"] if release else None
-
-        prov["cartridge_model_family"] = artifact_family
-        prov["cartridge_sha256"] = manifest_sha
-        prov["cartridge_path"] = str(cpath.resolve()) if cpath is not None else None
-        prov["cartridge_mounted"] = mounted
-        if getattr(self.model, "config", None) is not None:
+        if config is not None:
             hello, compat = compute_measured_worker_hello(
                 model=self.model,
-                tokenizer=getattr(self, "tokenizer", None),
-                resolved_model_path=prov.get("resolved_model_path") or prov.get("resolved_local_path"),
-                requested_model=str(prov.get("requested_model") or getattr(self, "requested_model", "") or ""),
+                tokenizer=self.tokenizer,
+                resolved_model_path=resolved_path,
+                requested_model=str(prov.get("requested_model") or getattr(self, "requested_model", "")),
                 explicit_model_family=getattr(self, "model_family", None),
                 cartridge_model_family=artifact_family,
-                load_dtype=getattr(self, "load_dtype", None),
+                load_dtype=self.load_dtype,
                 base_intermediate_size_override=self.base_intermediate_size,
-                extended_intermediate_size_override=self.extended_intermediate_size,
-                mounted_banks_sha256=self._mounted_banks_sha256,
+                extended_intermediate_size_override=width,
+                mounted_banks_sha256=mounted_sha,
                 verified_release=release,
                 capabilities=self._worker_capabilities(),
                 allow_mismatch=allow_mismatch,
             )
-            prov["measured_hello"] = hello
+            prov.update(measured_hello=hello, resolved_model_family=hello["canonical_model_family"])
             if compat is not None:
                 prov["compatibility_key"] = compat
+            else:
+                prov.pop("compatibility_key", None)
         elif isinstance(prov.get("measured_hello"), dict):
-            if self._mounted_banks_sha256 is not None:
-                prov["measured_hello"]["mounted_banks_sha256"] = self._mounted_banks_sha256
-            else:
-                prov["measured_hello"].pop("mounted_banks_sha256", None)
-            if release is not None and release.recurrent_shutter_sha256 is not None:
-                prov["measured_hello"]["recurrent_shutter_sha256"] = release.recurrent_shutter_sha256
-            else:
-                prov["measured_hello"].pop("recurrent_shutter_sha256", None)
-            prov["measured_hello"]["capabilities"] = sorted(self._worker_capabilities())
-        self.runtime_provenance = prov
+            hello = dict(prov["measured_hello"], capabilities=sorted(self._worker_capabilities()))
+            for name, value in (("mounted_banks_sha256", mounted_sha), ("recurrent_shutter_sha256", shutter_sha)):
+                if value is None:
+                    hello.pop(name, None)
+                else:
+                    hello[name] = value
+            prov["measured_hello"] = hello
+        if stamp is not None and stamp != installed_substrate_stamp(self._substrate_root):
+            raise ValueError("checkpoint files changed during cartridge validation")
 
+        available_banks = sorted(b for b in new_carts if b != "Base" and new_carts[b])
+        has_perm = any(bool(v) for v in new_perm.values())
+        mounted = bool(release or available_banks or has_perm)
+        prov.update(cartridge_model_family=artifact_family, cartridge_sha256=manifest_sha,
+                    cartridge_path=str(cpath) if cpath is not None else None, cartridge_mounted=mounted,
+                    bank_release=raw_bundle["bank_release"] if release else None)
+        self._replace_cartridge(new_carts, new_perm, new_grams, new_mods, release, width)
+        self._mounted_banks_sha256 = mounted_sha
+        self._reset_cartridge_kv(reset_slots)
+        self.runtime_provenance = prov
         return {
             "status": "reloaded_cartridge",
-            "worker_pid": int(os.getpid()),
+            "worker_pid": os.getpid(),
             "cartridge_mounted": mounted,
             "cartridge_sha256": manifest_sha,
-            "mounted_banks_sha256": self._mounted_banks_sha256,
-            "recurrent_shutter_sha256": release.recurrent_shutter_sha256 if release else None,
+            "mounted_banks_sha256": mounted_sha,
+            "recurrent_shutter_sha256": shutter_sha,
             "available_banks": available_banks,
             "has_permanent_static": has_perm,
         }
-
-
 
 
 QwenStdioWorker = LiveQwen35Engine

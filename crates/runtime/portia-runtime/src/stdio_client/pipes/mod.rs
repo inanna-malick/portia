@@ -41,6 +41,9 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+mod physical;
+pub use physical::{PhysicalQwenWorker, WeakPhysicalQwenWorker};
+pub(super) use physical::{accept_page, clone_slot, drop_prefix, drop_slot};
 pub use frontier::FrontierStdioWorker;
 
 /// Default per-RPC timeout (`300s`, overridable via `PORTIA_WORKER_TIMEOUT_SECS`).
@@ -285,18 +288,14 @@ pub(super) fn spawn_stderr_drain(stderr: ChildStderr) -> Arc<Mutex<Vec<String>>>
 
 /// Multi-session handle multiplexing isolated `kv_slot` caches over one shared [`StdioQwenWorkerClient`].
 pub struct SharedStdioWorkerHandle {
-    inner: Arc<Mutex<StdioQwenWorkerClient>>,
-    job: Option<QwenJob>,
+    inner: PhysicalQwenWorker,
+    trace: Mutex<StdioTrace>,
+    job_prefix: Option<String>,
     frontier: Option<frontier::FrontierPermit>,
     kv_slot: String,
     owned_kv_slots: BTreeSet<String>,
     default_capture: CaptureRequest,
     slot_closed: bool,
-}
-
-struct QwenJob {
-    prefix: String,
-    trace: Mutex<StdioTrace>,
 }
 
 impl Drop for SharedStdioWorkerHandle {
@@ -309,13 +308,14 @@ impl Drop for SharedStdioWorkerHandle {
 }
 
 impl SharedStdioWorkerHandle {
-    pub fn new(inner: Arc<Mutex<StdioQwenWorkerClient>>, kv_slot: impl Into<String>) -> Self {
+    pub fn new(inner: impl Into<PhysicalQwenWorker>, kv_slot: impl Into<String>) -> Self {
         let initial_slot = kv_slot.into();
         let mut owned_kv_slots = BTreeSet::new();
         owned_kv_slots.insert(initial_slot.clone());
         Self {
-            inner,
-            job: None,
+            inner: inner.into(),
+            trace: Mutex::default(),
+            job_prefix: None,
             frontier: None,
             kv_slot: initial_slot,
             owned_kv_slots,
@@ -325,10 +325,11 @@ impl SharedStdioWorkerHandle {
     }
 
     /// Give a Qwen job a private main slot and namespace every auxiliary calibration slot.
-    pub fn qwen_job(inner: Arc<Mutex<StdioQwenWorkerClient>>, job: usize) -> Self {
-        let prefix = format!("nursery.{job}.");
+    pub fn qwen_job(inner: impl Into<PhysicalQwenWorker>, job: usize) -> Self {
+        let inner = inner.into();
+        let prefix = inner.qualify(&format!("nursery.{job}."));
         let mut handle = Self::new(inner, format!("{prefix}default"));
-        handle.job = Some(QwenJob { prefix, trace: Mutex::new(StdioTrace::default()) });
+        handle.job_prefix = Some(prefix);
         handle
     }
 
@@ -361,22 +362,18 @@ impl SharedStdioWorkerHandle {
                 return permit.submit(slot.to_owned(), request);
             }
         }
-        self.with_physical(|worker| {
-            worker.query_stdio_worker_on_slot(Some(&self.kv_slot), &request)
-        })
+        self.inner.connection().query(Some(&self.kv_slot), &request)
     }
 
-    /// Inspect or handshake the physical process at preflight. Episode operations use the handle.
-    pub fn with_physical<R>(&self, inspect: impl FnOnce(&mut StdioQwenWorkerClient) -> R) -> R {
-        let mut worker = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        inspect(&mut worker)
-    }
+    pub fn physical(&self) -> &PhysicalQwenWorker { &self.inner }
+
+    pub fn snapshot_slot(&self, name: &str) -> String { self.inner.qualify(name) }
 
     fn physical_slot(&self, slot: &str) -> String {
         let slot = slot.trim();
         let slot = if slot.is_empty() { "default" } else { slot };
-        match &self.job {
-            Some(job) if !slot.starts_with(&job.prefix) => format!("{}{slot}", job.prefix),
+        match &self.job_prefix {
+            Some(prefix) if !slot.starts_with(prefix) => format!("{prefix}{slot}"),
             _ => slot.to_owned(),
         }
     }
@@ -387,25 +384,12 @@ impl SharedStdioWorkerHandle {
     }
     #[must_use]
     pub fn shared_session_count(&self) -> usize {
-        Arc::strong_count(&self.inner)
+        self.inner.downgrade().strong_count()
     }
-    #[must_use]
-    pub fn downgrade_worker(&self) -> std::sync::Weak<Mutex<StdioQwenWorkerClient>> {
-        Arc::downgrade(&self.inner)
-    }
-    #[must_use]
-    pub fn mounted_cartridge(&self) -> MountedCartridgeState {
-        self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).mounted_cartridge().clone()
-    }
-    pub fn provenance(&self) -> RuntimeProvenance {
-        self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).provenance.clone()
-    }
-    pub fn is_worker_healthy(&self) -> bool {
-        self.inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_healthy()
-    }
+    pub fn downgrade_worker(&self) -> WeakPhysicalQwenWorker { self.inner.downgrade() }
+    pub fn mounted_cartridge(&self) -> MountedCartridgeState { self.inner.mounted_cartridge() }
+    pub fn provenance(&self) -> RuntimeProvenance { self.inner.provenance() }
+    pub fn is_worker_healthy(&self) -> bool { self.inner.is_healthy() }
     pub fn set_default_capture(&mut self, capture: CaptureRequest) {
         self.default_capture = capture;
     }
@@ -438,8 +422,7 @@ impl SharedStdioWorkerHandle {
         }
         let src = self.physical_slot(src_slot);
         let dst = self.physical_slot(dst_slot);
-        let outcome = self.with_physical(|worker|
-            worker.clone_kv_slot_with_role(&src, &dst, dst_role_bank, reprefill_spans))?;
+        let outcome = self.inner.clone_kv_slot_with_role(&src, &dst, dst_role_bank, reprefill_spans)?;
         if outcome.existed {
             self.owned_kv_slots.insert(outcome.dst_kv_slot.clone());
             self.slot_closed = false;
@@ -493,10 +476,12 @@ impl SharedStdioWorkerHandle {
     }
 
     fn with_trace<R>(&self, f: impl FnOnce(&mut StdioTrace) -> R) -> R {
-        match &self.job {
-            Some(job) => f(&mut job.trace.lock().unwrap_or_else(std::sync::PoisonError::into_inner)),
-            None => self.with_physical(|worker| f(&mut worker.trace)),
+        if self.job_prefix.is_none() {
+            if let physical::Connection::Stdio(mut worker) = self.inner.connection() {
+                return f(&mut worker.trace);
+            }
         }
+        f(&mut self.trace.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
     }
 
     pub fn close_slot(&mut self) {
@@ -505,13 +490,9 @@ impl SharedStdioWorkerHandle {
             let slots_to_drop: Vec<String> = std::mem::take(&mut self.owned_kv_slots)
                 .into_iter()
                 .collect();
-            if Arc::strong_count(&self.inner) > 1 && !slots_to_drop.is_empty() {
-                let mut guard = self
-                    .inner
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                for s in slots_to_drop {
-                    let _ = guard.drop_kv_slot(&s);
+            if self.inner.is_http() || self.shared_session_count() > 1 {
+                for slot in slots_to_drop {
+                    let _ = self.inner.drop_kv_slot(&slot);
                 }
             }
         }

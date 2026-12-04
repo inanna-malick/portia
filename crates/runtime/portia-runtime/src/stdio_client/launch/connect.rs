@@ -82,6 +82,18 @@ pub fn connect_configured_http_worker(
     read_only: bool,
     options: &WorkerLaunchOptions,
 ) -> Result<HttpInklingWorkerClient> {
+    let resolved = resolve_and_inspect_worker_cartridge(model, cartridge, options)?;
+    connect_http_with_resolved(model, &resolved, raw_url, cartridge_label, read_only, options)
+}
+
+fn connect_http_with_resolved(
+    model: &str,
+    resolved: &ResolvedWorkerCartridge,
+    raw_url: &str,
+    cartridge_label: &str,
+    read_only: bool,
+    options: &WorkerLaunchOptions,
+) -> Result<HttpInklingWorkerClient> {
     eprintln!(
         "[portia-cli] status=connecting_http_worker model={} url={} cartridge={} read_only={}",
         model.trim(),
@@ -90,6 +102,8 @@ pub fn connect_configured_http_worker(
         read_only
     );
     let startup_provenance = RuntimeProvenance {
+        resolved_model_family: resolved.provenance().resolved_model_family.clone(),
+        compatibility_key: resolved.provenance().compatibility_key.clone(),
         requested_model: model.to_string(),
         model_mismatch_override: options.allow_cartridge_model_mismatch,
         ..Default::default()
@@ -124,26 +138,24 @@ pub fn connect_configured_http_worker(
         if let Some(path) = &options.trace_jsonl {
             client.set_trace_jsonl(path)?;
         }
-        if is_inkling {
-            client.handshake_runtime_metadata(model)?;
-        } else {
-            let _ = client.try_handshake_runtime_metadata(model)?;
-        }
-        let effective_spec = resolve_effective_cartridge_request_spec(cartridge);
-        match &effective_spec {
-            CartridgeRequestSpec::UnpatchedBase => {
-                client
-                    .sync_cartridge_spec_over_http(model, &CartridgeRequestSpec::UnpatchedBase)?;
+        client.handshake_runtime_metadata(model)?;
+        let require_qwen_identity = |client: &HttpInklingWorkerClient| -> Result<()> {
+            if !is_inkling && (!client.is_executable_ready()
+                || !client.provenance.actual_model_loaded
+                || client.provenance.measured_hello.is_none()
+                || client.mount_epoch().is_none()
+                || client.worker_pid().is_none_or(|pid| pid == 0)
+                || (client.provenance.model_mismatch_override && !options.allow_cartridge_model_mismatch))
+            {
+                return Err(crate::error::WorkerLaunchError::MeasuredHelloMismatch {
+                    detail: "resident Qwen requires an executable, measured checkpoint with a worker PID and mount epoch".into()
+                }.into());
             }
-            CartridgeRequestSpec::ExplicitFile(_) => {
-                client.sync_cartridge_spec_over_http(model, &effective_spec)?;
-            }
-            CartridgeRequestSpec::AutoDefaultForModel if is_inkling => {
-                client
-                    .sync_cartridge_spec_over_http(model, &CartridgeRequestSpec::UnpatchedBase)?;
-            }
-            CartridgeRequestSpec::AutoDefaultForModel => {}
-        }
+            Ok(())
+        };
+        require_qwen_identity(&client)?;
+        client.sync_resolved_cartridge(model, resolved)?;
+        require_qwen_identity(&client)?;
         client.trace_record(serde_json::json!({"event": "worker_ready"}))?;
         Ok(client)
     })();
@@ -323,4 +335,24 @@ pub fn spawn_configured_worker(
         read_only,
         options,
     )
+}
+
+
+/// Open one physical Qwen worker with the exact cartridge inspected during preflight.
+pub fn connect_qwen_worker_endpoint(
+    model: &str,
+    resolved: &ResolvedWorkerCartridge,
+    endpoint: &WorkerEndpointSpec,
+    options: &WorkerLaunchOptions,
+) -> Result<crate::stdio_client::pipes::PhysicalQwenWorker> {
+    use crate::stdio_client::pipes::PhysicalQwenWorker;
+    let cmd = match endpoint {
+        WorkerEndpointSpec::ResidentHttp(url) => return connect_http_with_resolved(
+            model, resolved, url, &resolved.display_label, false, options
+        ).map(PhysicalQwenWorker::from),
+        WorkerEndpointSpec::ManagedLocalStdio => None,
+        WorkerEndpointSpec::CustomShellStdio(cmd) => Some(cmd.as_str()),
+    };
+    spawn_configured_worker_with_resolved(model, resolved, cmd, &resolved.display_label, false, options)
+        .map(PhysicalQwenWorker::from)
 }

@@ -274,7 +274,7 @@ pub(in crate::nursery_cmd::oracle_capture) fn collect(
 ) -> Result<Rows> {
     let mut rows = Rows::default();
     if reports.reports.is_empty() { return Ok(rows); }
-    let (installed, sources) = setup.rollout_acquisition.as_ref().context("missing original worker checkpoint registration")?;
+    let (installed, sources) = setup.physical_acquisition.as_ref().context("missing original worker checkpoint registration")?;
     let worker = harvester
         .worker
         .as_ref()

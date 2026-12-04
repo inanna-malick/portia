@@ -25,6 +25,7 @@ fn read_json(path: &Path) -> Result<Value> {
 
 fn reference_config(fixture: &Fixture, jobs: usize, mode: WorkerSharing) -> OracleCaptureHarvestConfig {
     OracleCaptureHarvestConfig {
+        worker_endpoint: portia_core::exo::WorkerEndpointSpec::CustomShellStdio(fixture.command.clone()),
         model_family: FAMILY.into(),
         cartridge: fixture.cartridge.clone(),
         checkpoint_dir: Some(fixture.checkpoint.clone()),
@@ -52,7 +53,6 @@ impl Capture {
         let receipt = run_oracle_capture_harvest_configured(
             FAMILY,
             &fixture.cartridge,
-            Some(&fixture.command),
             &WorkerLaunchOptions {
                 model_family: None,
                 allow_cartridge_model_mismatch: false,

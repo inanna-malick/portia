@@ -528,7 +528,7 @@ for line in sys.stdin:
     let (mock_fail, _) = MultilingualRewriteMock::new();
     let fail_report = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
         cartridge: portia_core::CartridgeRequestSpec::UnpatchedBase,
-        worker_cmd: Some(format!("python3 -u {:?}", mock_worker.path())),
+        worker_endpoint: portia_core::WorkerEndpointSpec::CustomShellStdio(format!("python3 -u {:?}", mock_worker.path())),
         seed: 0x77EE_FA11,
         episodes: 1,
         only_episode: Some(0),

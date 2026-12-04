@@ -11,8 +11,10 @@ from worker_common.banks import (
     compute_mounted_qwen_banks_sha256,
     copy_qwen_mlp_slot_entries,
     resolve_fallback_bank_key,
+    resize_qwen_mlp_projections,
     restore_qwen_mlp_tail_slices,
     snapshot_qwen_mlp_tail_slices,
+    stage_qwen_mlp_coefficient,
     stage_qwen_mlp_slot_entries,
     validate_mlp_bundle_tensors,
     validate_mlp_slot_ownership,
@@ -118,6 +120,43 @@ class _MlpBankAndDeviceMixin:
             self._fallback_mps_to_cpu()
             self._widen_mlp_layers_once(base_m, added_slots)
 
+    def _resize_cartridge_projections(self, width: int) -> None:
+        base = self.base_intermediate_size
+        # Zero tails alone leave a different GEMM geometry, even for Base.
+        resize_qwen_mlp_projections(unwrap_text_backbone(self.model).layers, base, width, torch_mod=self.torch)
+        self.reserved_slots, self.extended_intermediate_size = width - base, width
+
+    def _replace_cartridge(self, carts, permanent, grammars, layers, release, width) -> None:
+        old_width = self.extended_intermediate_size
+        old_bank = self.active_bank
+        old_release = getattr(self, "_verified_release", None)
+        old_maps = self.cartridges, self.permanent_static_layers, self.manifest_mode_grammars, self.modified_layers
+        try:
+            if width != old_width:
+                self._resize_cartridge_projections(width)
+            self.cartridges, self.permanent_static_layers, self.manifest_mode_grammars = carts, permanent, grammars
+            self.modified_layers = layers | old_maps[3]
+            self._verified_release = release
+            self.active_bank = "Uninitialized"
+            self._mount_bank("Base")
+        except BaseException as exc:
+            self.cartridges, self.permanent_static_layers, self.manifest_mode_grammars, self.modified_layers = old_maps
+            self._verified_release = old_release
+            if not getattr(self, "_worker_poisoned", False):
+                try:
+                    if width != old_width:
+                        self._resize_cartridge_projections(old_width)
+                        self.active_bank = "Uninitialized"
+                        self._mount_bank("Base" if old_bank == "Uninitialized" else old_bank)
+                    self.active_bank = old_bank
+                except BaseException as restore_exc:
+                    self._worker_poisoned = True
+                    self._worker_poison_reason = f"cartridge mount failed ({exc}) and rollback failed ({restore_exc})"
+                    self.active_bank = "Poisoned"
+                    raise RuntimeError(f"worker_poisoned: {self._worker_poison_reason}") from restore_exc
+            raise
+        self.modified_layers = layers
+
     def _stage_validated_bundle_maps(
         self, raw_bundle: dict[str, Any], verified_release=None
     ) -> tuple[
@@ -150,6 +189,14 @@ class _MlpBankAndDeviceMixin:
         for target_map, lkey, slot_data in layer_items:
             new_mod_layers.add(int(lkey))
             entries = list(slot_data if isinstance(slot_data, list) else [slot_data])
+            # Released overlays use the verified replay digest rather than the legacy
+            # coefficient hash. Check the same cast here before adopting their maps.
+            if verified_release is not None:
+                for entry in entries:
+                    for name in ("w_gate", "w_up", "w_down"):
+                        stage_qwen_mlp_coefficient(
+                            entry[name], name, dtype=self.load_dtype, device="cpu", torch_mod=self.torch,
+                        )
             target_map.setdefault(str(int(lkey)), []).extend(entries)
             max_hi = max([max_hi] + [int(e["slot_hi"]) for e in entries if isinstance(e, dict) and "slot_hi" in e])
         mode_grammars = raw_bundle.get("mode_grammars")

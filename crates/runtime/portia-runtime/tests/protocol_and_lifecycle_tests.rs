@@ -60,6 +60,17 @@ fn worker_request_and_response_serde_roundtrip_multi_layer_capture_and_aliases()
     assert!(min_val.get("capture_layers").is_none());
     assert!(min_val.get("capture_residual").is_none());
 
+    for (operation, target) in [
+        ("reload_cartridge", "cartridge_path"),
+        ("reload_cartridge_bundle", "cartridge_blob_sha256"),
+    ] {
+        let missing = serde_json::json!({"op": operation});
+        assert!(serde_json::from_value::<WorkerRequest>(missing).is_err());
+        let unmount = serde_json::json!({"op": operation, target: null});
+        let request: WorkerRequest = serde_json::from_value(unmount.clone()).unwrap();
+        assert_eq!(serde_json::to_value(request).unwrap(), unmount);
+    }
+
     // Legacy `begin_task` wire alias deserializes cleanly to `WorkerRequest::ResetTaskState`:
     let legacy_begin: WorkerRequest =
         serde_json::from_str(r#"{"op":"begin_task"}"#).expect("begin_task alias");
@@ -977,6 +988,10 @@ fn http_inkling_worker_client_falls_back_v1_rpc_to_rpc_resolves_banks_and_drops_
                     },
                     "available_banks": []
                 }),
+                "generate_raw_tokens" => serde_json::json!({
+                    "status": "raw_tokens_generated", "emitted_token_ids": [42],
+                    "stop_reason": {"kind": "stop_token", "token_id": 42}
+                }),
                 "begin_task" => serde_json::json!({
                     "status": "error", "message": "rollback fault", "error_kind": "worker_poisoned"
                 }),
@@ -1000,6 +1015,24 @@ fn http_inkling_worker_client_falls_back_v1_rpc_to_rpc_resolves_banks_and_drops_
             let _ = stream.write_all(http_resp.as_bytes());
         }
     });
+
+    // Two runs can attach to the same resident daemon with identical scheduler job IDs.
+    let open_lane = || {
+        let worker = HttpInklingWorkerClient::new_unhandshaken(
+            &format!("http://{addr}/rpc"), MountedCartridgeState::UnpatchedBaseTrunk,
+            Default::default(), Default::default(),
+        ).unwrap();
+        portia_runtime::SharedStdioWorkerHandle::qwen_job(portia_runtime::PhysicalQwenWorker::from(worker), 0)
+    };
+    let (left, right) = (open_lane(), open_lane());
+    let slots = [left.kv_slot().to_owned(), right.kv_slot().to_owned()];
+    assert_ne!(slots[0], slots[1]);
+    assert_ne!(left.snapshot_slot("parent"), right.snapshot_slot("parent"));
+    drop((left, right));
+    for slot in slots {
+        assert_eq!(seen_paths_and_ops.lock().unwrap().iter().filter(|(_, req)|
+            req["op"] == "drop_kv_slot" && req["kv_slot"] == slot).count(), 1);
+    }
 
     // 1. Explicit `/v1/rpc` URL automatically falls back to `/rpc` on HTTP 404; direct handshake
     //    resolves `RuntimeMetadata.available_banks`, while `connect_configured_http_worker` with
@@ -1029,7 +1062,7 @@ fn http_inkling_worker_client_falls_back_v1_rpc_to_rpc_resolves_banks_and_drops_
         allow_cartridge_model_mismatch: false,
         trace_jsonl: None,
     };
-    let base_client: HttpInklingWorkerClient = connect_configured_http_worker(
+    let mut base_client: HttpInklingWorkerClient = connect_configured_http_worker(
         "thinkingmachines/Inkling-2-Mini",
         &portia_core::CartridgeRequestSpec::AutoDefaultForModel,
         &format!("http://{addr}/v1/rpc"),
@@ -1058,7 +1091,32 @@ fn http_inkling_worker_client_falls_back_v1_rpc_to_rpc_resolves_banks_and_drops_
             .expect("forked http prefill");
         assert_eq!(out.token_ids, vec![11, 22]);
     }
-    let _ = base_client.active_kv_slot();
+    let mut final_slot = base_client.fork_kv_slot("last-named-slot");
+    final_slot.generate_raw_tokens(portia_core::relay::protocol::GenerateRawTokensRequest {
+        slot_id: Some("explicit-child".into()), prefix_slot_id: Some("peer-parent".into()),
+        ..Default::default()
+    }).unwrap();
+    base_client.generate_raw_tokens(portia_core::relay::protocol::GenerateRawTokensRequest {
+        slot_id: Some("base-explicit-child".into()), prefix_slot_id: Some("peer-parent".into()),
+        ..Default::default()
+    }).unwrap();
+    final_slot.generate_raw_tokens(portia_core::relay::protocol::GenerateRawTokensRequest {
+        slot_id: Some("default".into()), prompt_token_ids: vec![1], ..Default::default()
+    }).unwrap();
+    let first_close = seen_paths_and_ops.lock().unwrap().len();
+    drop(base_client);
+    drop(final_slot);
+    let recorded = seen_paths_and_ops.lock().unwrap();
+    let cleanup: Vec<_> = recorded[first_close..].iter()
+        .map(|(_, req)| (req["op"].as_str().unwrap(), req["kv_slot"].as_str().unwrap()))
+        .collect();
+    assert_eq!(cleanup, [
+        ("drop_kv_slot", "base-explicit-child"),
+        ("reset_session", "default"),
+        ("drop_kv_slot", "explicit-child"),
+        ("drop_kv_slot", "last-named-slot"),
+    ]);
+    drop(recorded);
 
     // 3. Fail-closed `RuntimeMetadata` handshake error on `inkling` workers:
     fail_metadata.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -2543,6 +2601,55 @@ mod http_cas_and_resilience_suite {
     }
 
     #[test]
+    fn raw_prefix_timeout_cancels_only_the_output_and_allows_sibling_recovery() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let listener = rt.block_on(TokioTcpListener::bind("127.0.0.1:0")).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let warm = Arc::new(Mutex::new(BTreeSet::from([
+            "parent".to_owned(), "child".to_owned(), "sibling".to_owned(),
+        ])));
+        let server_slots = Arc::clone(&warm);
+        rt.spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let Some(req) = read_one_http_request(&mut stream).await.unwrap() else { continue };
+                let row: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let reply = if req.path == "/cancel-slots" {
+                    for slot in row["slot_ids"].as_array().unwrap() {
+                        server_slots.lock().unwrap().remove(slot.as_str().unwrap());
+                    }
+                    serde_json::json!({"status": "ok"})
+                } else if row["op"] == "clone_kv_slot" {
+                    let src = row["src_kv_slot"].as_str().unwrap();
+                    let dst = row["dst_kv_slot"].as_str().unwrap();
+                    let mut slots = server_slots.lock().unwrap();
+                    let existed = slots.contains(src);
+                    if existed {
+                        slots.insert(dst.to_owned());
+                    }
+                    serde_json::json!({"status": "kv_slot_cloned", "src_kv_slot": src, "dst_kv_slot": dst,
+                        "existed": existed, "reprefilled": false, "seq_len": 1})
+                } else {
+                    serde_json::json!({"status": "kv_slot_dropped", "kv_slot": row["kv_slot"], "existed": true})
+                };
+                write_http_response(&mut stream, 200, "OK", "application/json", &serde_json::to_vec(&reply).unwrap()).await;
+            }
+        });
+
+        let mut base = HttpInklingWorkerClient::new_unhandshaken(
+            &format!("http://{addr}/rpc"), MountedCartridgeState::UnpatchedBaseTrunk,
+            BTreeMap::new(), RuntimeProvenance::default(),
+        ).unwrap();
+        let mut child = base.fork_kv_slot("child").with_episode_deadline(Some(Instant::now()));
+        let error = child.generate_raw_tokens(portia_core::relay::protocol::GenerateRawTokensRequest {
+            prefix_slot_id: Some("parent".into()), ..Default::default()
+        }).unwrap_err();
+        assert!(matches!(error, portia_runtime::RuntimeError::WorkerFatal(portia_runtime::WorkerFatalError::Timeout(_))));
+        assert!(!warm.lock().unwrap().contains("child"));
+        assert!(base.clone_kv_slot("parent", "child").unwrap());
+        assert!(base.clone_kv_slot("sibling", "next").unwrap());
+    }
+
+    #[test]
     fn http_reload_cartridge_bundle_autosyncs_mismatched_sha_and_unmounts_none() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let cart_path = tmp.path().join("hot_swap_cartridge.json");
@@ -2553,9 +2660,10 @@ mod http_cas_and_resilience_suite {
             "model_id": "thinkingmachines/Inkling-2-Mini",
             "base_intermediate_size": 32,
             "widened_slots": 2,
+            "mode_grammars": {"Probe": GrammarCartridgeSpec::Unconstrained},
             "banks": {
                 "OrientTrunk": {
-                    "12@1": [{
+                    "17@2": [{
                         "slot_lo": 32,
                         "slot_hi": 34,
                         "w_gate": [vec![0.2f64; 64], vec![-0.2f64; 64]],
@@ -2589,6 +2697,8 @@ mod http_cas_and_resilience_suite {
             Arc::new(Mutex::new(BTreeMap::new()));
         let reload_calls: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
 
+        let stale_requests = Arc::new(Mutex::new(Vec::new()));
+        let guarded_requests = Arc::clone(&stale_requests);
         let srv_sha = Arc::clone(&server_cart_sha);
         let srv_blobs = Arc::clone(&uploaded_blobs);
         let srv_reloads = Arc::clone(&reload_calls);
@@ -2601,6 +2711,7 @@ mod http_cas_and_resilience_suite {
                 let cur_sha = Arc::clone(&srv_sha);
                 let blobs = Arc::clone(&srv_blobs);
                 let reloads = Arc::clone(&srv_reloads);
+                let guarded_requests = Arc::clone(&guarded_requests);
                 tokio::spawn(async move {
                     let Ok(Some(req)) = read_one_http_request(&mut stream).await else {
                         return;
@@ -2636,12 +2747,25 @@ mod http_cas_and_resilience_suite {
 
                     let val: serde_json::Value =
                         serde_json::from_slice(&req.body).expect("rpc json");
-                    let op = val["op"].as_str().expect("op");
+                    let op = val["op"].as_str().unwrap_or(&req.path);
+                    let epoch_header = req.headers.get("x-portia-mount-epoch").cloned();
+                    if matches!(op, "reset_session" | "drop_kv_slot" | "/cancel/obsolete" | "/cancel-slots") {
+                        guarded_requests.lock().unwrap().push((
+                            op.to_owned(), epoch_header.clone(), req.headers.get("x-portia-bank-release").cloned(),
+                        ));
+                    }
+                    let epoch = reloads.lock().unwrap().len() as u64;
+                    if op != "runtime_metadata" && req.headers.get("x-portia-mount-epoch") != Some(&epoch.to_string()) {
+                        write_http_response(&mut stream, 409, "Conflict", "application/json",
+                            br#"{"status":"error","message":"epoch changed","error_kind":"stale_mount_epoch"}"#).await;
+                        return;
+                    }
                     let resp = match op {
                         "runtime_metadata" => {
                             let active = cur_sha.lock().unwrap().clone();
                             serde_json::json!({
                                 "status": "runtime_metadata",
+                                "mount_epoch": epoch,
                                 "provenance": {
                                     "requested_model": "thinkingmachines/Inkling-2-Mini",
                                     "cartridge_mounted": active.is_some(),
@@ -2665,6 +2789,7 @@ mod http_cas_and_resilience_suite {
                             *cur_sha.lock().unwrap() = req_blob.clone();
                             serde_json::json!({
                                 "status": "runtime_metadata",
+                                "mount_epoch": epoch + 1,
                                 "provenance": {
                                     "requested_model": "thinkingmachines/Inkling-2-Mini",
                                     "cartridge_mounted": req_blob.is_some(),
@@ -2703,6 +2828,8 @@ mod http_cas_and_resilience_suite {
             Some(local_sha.as_str())
         );
         assert!(synced.provenance().cartridge_mounted);
+        assert_eq!(synced.manifest_mode_grammar(Mode::Probe), Some(GrammarCartridgeSpec::Unconstrained));
+        assert!(synced.mounted_cartridge().has_manifest_bank(CartridgeBank::OrientTrunk));
         assert_eq!(reload_calls.lock().unwrap().len(), 1);
 
         // 2. Reconnecting with the SAME cartridge hits matching SHA -> 0 extra reload calls!
@@ -2767,6 +2894,20 @@ mod http_cas_and_resilience_suite {
             &[Some(local_sha.clone()), None, Some(local_sha), None]
         );
 
+        assert_eq!(synced.mount_epoch(), Some(1));
+        assert_eq!(unmounted.mount_epoch(), Some(2));
+        assert_eq!(remounted.mount_epoch(), Some(3));
+        let mut old_slot = synced.fork_kv_slot("obsolete");
+        let stale = old_slot.reset_session();
+        assert!(matches!(stale, Err(portia_runtime::RuntimeError::StaleMountEpoch { .. })));
+        old_slot.cancel_remote_slot_or_prefix("obsolete");
+        old_slot.cancel_remote_slots(&["obsolete".into()]);
+        drop(old_slot);
+        let guarded_requests = stale_requests.lock().unwrap().clone();
+        let expected: Vec<_> = ["reset_session", "/cancel/obsolete", "/cancel-slots", "drop_kv_slot"]
+            .map(|op| (op.to_owned(), Some("1".into()), Some("unreleased".into())))
+            .into_iter().collect();
+        assert_eq!(guarded_requests, expected);
         rt.shutdown_background();
     }
 
@@ -2944,55 +3085,7 @@ mod http_cas_and_resilience_suite {
                 .expect("inkling shorthand valid")
         );
 
-        // Verify `"17@2"` `InspectedCartridge::Site` manifests populate BOTH `available_banks`
-        // AND `manifest_mode_grammars` (instead of dropping them to empty maps/sets):
-        let site_dir = tempfile::tempdir().expect("tempdir");
-        let site_manifest_path = site_dir.path().join("site_17at2_with_grammar.json");
-        std::fs::write(
-            &site_manifest_path,
-            serde_json::json!({
-                "model_id": "thinkingmachines/Inkling-2-Mini",
-                "base_intermediate_size": 4,
-                "widened_slots": 2,
-                "mode_grammars": {
-                    "Probe": portia_core::GrammarCartridgeSpec::Unconstrained
-                },
-                "banks": {
-                    "OrientTrunk": {
-                        "17@2": [{
-                            "slot_lo": 4,
-                            "slot_hi": 5,
-                            "w_gate": [[1.0, 0.0, 0.0, 0.0]],
-                            "w_up": [[0.0, 1.0, 0.0, 0.0]],
-                            "w_down": [[0.0], [0.0], [1.0], [0.0]]
-                        }]
-                    }
-                }
-            })
-            .to_string(),
-        )
-        .expect("write site manifest");
-        let mut dummy_http = portia_runtime::HttpInklingWorkerClient::new_unhandshaken(
-            "http://127.0.0.1:18880/rpc",
-            portia_runtime::MountedCartridgeState::UnpatchedBaseTrunk,
-            std::collections::BTreeMap::new(),
-            portia_runtime::RuntimeProvenance::default(),
-        )
-        .expect("dummy http client");
-        dummy_http
-            .load_manifest_from_cartridge_path(Some(&site_manifest_path))
-            .expect("load 17@2 site manifest");
-        assert_eq!(
-            dummy_http.mounted_cartridge(),
-            &portia_runtime::MountedCartridgeState::LoadedManifest {
-                available_banks: BTreeSet::from([portia_core::CartridgeBank::OrientTrunk]),
-            }
-        );
-        assert!(
-            portia_runtime::WorkerTransport::manifest_mode_grammar(&dummy_http, Mode::Probe)
-                .is_some(),
-            "17@2 InspectedCartridge::Site must preserve mode_grammars instead of dropping to empty"
-        );
+
     }
 }
 

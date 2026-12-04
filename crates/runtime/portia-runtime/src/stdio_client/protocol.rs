@@ -240,7 +240,7 @@ pub enum WorkerRequest {
     /// Hot-swap or unmount (`cartridge_blob_sha256: None`) the active sidecar cartridge manifest
     /// from the worker's content-addressable `/blobs/{sha256}` store.
     ReloadCartridgeBundle {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(deserialize_with = "Option::deserialize")]
         cartridge_blob_sha256: Option<String>,
     },
     /// In-place warm cartridge reload (`"op": "reload_cartridge"`) on a live Qwen stdio worker,
@@ -403,6 +403,7 @@ mod available_banks_wire_serde {
 pub enum WorkerErrorKind {
     RequestError,
     SlotPoisoned,
+    StaleMountEpoch,
     WorkerPoisoned,
     #[serde(other)]
     Other,
@@ -427,6 +428,12 @@ pub enum WorkerResponse {
         provenance: RuntimeProvenance,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         installed_substrate: Option<portia_arch::wire::deployment::InstalledSubstrate>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worker_pid: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mount_epoch: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frontier_max_batch_size: Option<usize>,
         #[serde(
             default,
             skip_serializing_if = "BTreeSet::is_empty",
@@ -594,7 +601,7 @@ impl WorkerResponse {
         };
         match error_kind {
             Some(WorkerErrorKind::WorkerPoisoned) => Some(message),
-            Some(WorkerErrorKind::RequestError | WorkerErrorKind::SlotPoisoned | WorkerErrorKind::Other) => None,
+            Some(WorkerErrorKind::RequestError | WorkerErrorKind::SlotPoisoned | WorkerErrorKind::StaleMountEpoch | WorkerErrorKind::Other) => None,
             None => {
                 // Legacy peers included these diagnostics in plain or wrapped exception messages.
                 let mut words = message.split(|c: char| !c.is_alphanumeric() && c != '_');

@@ -98,7 +98,7 @@ def crate_fixture_exports(package):
             srcs = ["tests/procedural_sql/portfolio.rs", "tests/procedural_sql/portfolio.proptest-regressions"],
         )
     elif package == "portia-lab":
-        source_refs(name = "oracle_phase_bank_builder", srcs = ["tests/fixtures/oracle_capture/phase_banks.py"])
+        source_refs(name = "oracle_phase_bank_builder", srcs = ["tests/fixtures/oracle_capture/phase_banks.py"], visibility = ["PUBLIC"])
     elif package == "portia-exo-lab":
         source_refs(
             name = "guest_launch_sources",
@@ -196,7 +196,7 @@ _PYTHON_RUNTIME = {
     },
     "portia-lab": {
         "alternative_valid_agent_suite": _WORKER_COMMON + _LAB_FIXTURES + ["//:sql_tokenizer_fixture"],
-        "oracle_capture_frontier": _QWEN + ["//:frontier_sql_fixture"],
+        "oracle_capture_frontier": _QWEN + ["//:qwen_http", "//:frontier_sql_fixture"],
         "oracle_capture_integration": _STOCK_STAGE + [":oracle_phase_bank_builder", _TOKENIZER, "//:shipped_08b_base_cartridge"],
         "sql_portfolio_integration": [
             "//:transfer_colleague_bank", "//:inkling_stdio", "//:inkling_trace_queries", _FITTER_MANIFEST,

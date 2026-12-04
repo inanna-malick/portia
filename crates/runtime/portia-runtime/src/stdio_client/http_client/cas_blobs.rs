@@ -148,7 +148,7 @@ impl HttpBlobClient {
         local_path: &Path,
         cancel_token: Option<&CancellationToken>,
         episode_deadline: Option<Instant>,
-        cancel_target: Option<&str>,
+        cancel_target: Option<(&str, super::http_policy::MountGuard<'_>)>,
     ) -> Result<String> {
         let (sha256, file_len) = self.compute_cached_file_sha256(local_path)?;
         if lock_unpoisoned(&self.inner.confirmed_remote_blobs).contains(&sha256) {
@@ -161,15 +161,14 @@ impl HttpBlobClient {
         let origin = self.inner.origin_url.clone();
         let req_id = Uuid::new_v4().to_string();
         let cancel_tok = cancel_token.cloned().unwrap_or_default();
-        let target_owned = cancel_target.map(str::to_owned);
 
         let overall_timeout =
             match clamp_timeout_to_deadline(DEFAULT_BLOB_XFER_TIMEOUT, episode_deadline) {
                 Ok(d) => d,
                 Err(zero) => {
-                    if let Some(ref target) = target_owned {
+                    if let Some((target, guard)) = cancel_target {
                         run_http_future(async move {
-                            send_cancel_best_effort_async(&client, &origin, target).await;
+                            send_cancel_best_effort_async(&client, &origin, target, guard).await;
                             Ok(())
                         })?;
                     }
@@ -268,8 +267,8 @@ impl HttpBlobClient {
             tokio::select! {
                 biased;
                 () = cancel_tok.cancelled() => {
-                    if let Some(ref target) = target_owned {
-                        send_cancel_best_effort_async(&client, &origin, target).await;
+                    if let Some((target, guard)) = cancel_target {
+                        send_cancel_best_effort_async(&client, &origin, target, guard).await;
                     }
                     Err(HttpAttemptError::Cancelled.into_runtime_error())
                 }
@@ -278,15 +277,15 @@ impl HttpBlobClient {
                         Ok(Ok(())) => Ok(()),
                         Ok(Err(err)) => {
                             if matches!(err, HttpAttemptError::Timeout(_) | HttpAttemptError::Cancelled) {
-                                if let Some(ref target) = target_owned {
-                                    send_cancel_best_effort_async(&client, &origin, target).await;
+                                if let Some((target, guard)) = cancel_target {
+                                    send_cancel_best_effort_async(&client, &origin, target, guard).await;
                                 }
                             }
                             Err(err.into_runtime_error())
                         }
                         Err(_) => {
-                            if let Some(ref target) = target_owned {
-                                send_cancel_best_effort_async(&client, &origin, target).await;
+                            if let Some((target, guard)) = cancel_target {
+                                send_cancel_best_effort_async(&client, &origin, target, guard).await;
                             }
                             Err(WorkerFatalError::Timeout(overall_timeout).into())
                         }
@@ -321,7 +320,7 @@ impl HttpBlobClient {
         _delete_remote: bool,
         cancel_token: Option<&CancellationToken>,
         episode_deadline: Option<Instant>,
-        cancel_target: Option<&str>,
+        cancel_target: Option<(&str, super::http_policy::MountGuard<'_>)>,
     ) -> Result<()> {
         let normalized_sha = sha256.trim().to_ascii_lowercase();
         let url = self.blob_url(&normalized_sha)?;
@@ -338,15 +337,14 @@ impl HttpBlobClient {
         let origin = self.inner.origin_url.clone();
         let req_id = Uuid::new_v4().to_string();
         let cancel_tok = cancel_token.cloned().unwrap_or_default();
-        let target_owned = cancel_target.map(str::to_owned);
 
         let overall_timeout =
             match clamp_timeout_to_deadline(DEFAULT_BLOB_XFER_TIMEOUT, episode_deadline) {
                 Ok(d) => d,
                 Err(zero) => {
-                    if let Some(ref target) = target_owned {
+                    if let Some((target, guard)) = cancel_target {
                         run_http_future(async move {
-                            send_cancel_best_effort_async(&client, &origin, target).await;
+                            send_cancel_best_effort_async(&client, &origin, target, guard).await;
                             Ok(())
                         })?;
                     }
@@ -447,8 +445,8 @@ impl HttpBlobClient {
             tokio::select! {
                 biased;
                 () = cancel_tok.cancelled() => {
-                    if let Some(ref target) = target_owned {
-                        send_cancel_best_effort_async(&client, &origin, target).await;
+                    if let Some((target, guard)) = cancel_target {
+                        send_cancel_best_effort_async(&client, &origin, target, guard).await;
                     }
                     return Err(HttpAttemptError::Cancelled.into_runtime_error());
                 }
@@ -457,15 +455,15 @@ impl HttpBlobClient {
                         Ok(Ok(())) => {}
                         Ok(Err(err)) => {
                             if matches!(err, HttpAttemptError::Timeout(_) | HttpAttemptError::Cancelled) {
-                                if let Some(ref target) = target_owned {
-                                    send_cancel_best_effort_async(&client, &origin, target).await;
+                                if let Some((target, guard)) = cancel_target {
+                                    send_cancel_best_effort_async(&client, &origin, target, guard).await;
                                 }
                             }
                             return Err(err.into_runtime_error());
                         }
                         Err(_) => {
-                            if let Some(ref target) = target_owned {
-                                send_cancel_best_effort_async(&client, &origin, target).await;
+                            if let Some((target, guard)) = cancel_target {
+                                send_cancel_best_effort_async(&client, &origin, target, guard).await;
                             }
                             return Err(WorkerFatalError::Timeout(overall_timeout).into());
                         }

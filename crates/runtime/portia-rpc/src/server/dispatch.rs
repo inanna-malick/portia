@@ -13,11 +13,11 @@ use crate::types::{
 };
 use anyhow::Result;
 use portia_core::{SessionResumeAction, SessionWritePolicy};
-use portia_runtime::StdioQwenWorkerClient;
+use portia_runtime::WeakPhysicalQwenWorker;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
-use std::sync::{Arc, Mutex, TryLockError, Weak};
+use std::sync::{Arc, Mutex, TryLockError};
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -149,7 +149,7 @@ impl RpcMethodCall {
 pub(super) struct SessionSlotEntry {
     pub(super) session: Arc<Mutex<ManagedSqlSession>>,
     pub(super) cached_summary: Arc<Mutex<Value>>,
-    pub(super) worker_weak: Weak<Mutex<StdioQwenWorkerClient>>,
+    pub(super) worker_weak: WeakPhysicalQwenWorker,
 }
 
 impl SessionSlotEntry {

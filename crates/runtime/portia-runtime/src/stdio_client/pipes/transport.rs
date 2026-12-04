@@ -1,35 +1,28 @@
 use super::*;
-use crate::error::RuntimeError;
 
 impl WorkerTransport for SharedStdioWorkerHandle {
     fn worker_pid(&self) -> Option<u32> {
-        Some(self.with_physical(|worker| worker.worker_pid()))
+        self.inner.worker_pid()
     }
     fn bank_resolution_policy(&self) -> BankResolutionPolicy {
-        self.with_physical(|worker| worker.bank_resolution_policy())
+        self.inner.bank_resolution_policy()
     }
     fn manifest_mode_grammar(&self, mode: Mode) -> Option<GrammarCartridgeSpec> {
-        self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).manifest_mode_grammars().get(&mode).cloned()
+        self.inner.manifest_mode_grammar(mode)
     }
     fn provenance(&self) -> RuntimeProvenance {
         SharedStdioWorkerHandle::provenance(self)
     }
 
     fn reset_session(&mut self) -> Result<()> {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = self.inner.connection();
         let _ =
-            guard.query_stdio_worker_on_slot(Some(&self.kv_slot), &WorkerRequest::ResetSession)?;
+            guard.query(Some(&self.kv_slot), &WorkerRequest::ResetSession)?;
         Ok(())
     }
 
     fn reset_task_state(&mut self) -> Result<()> {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = self.inner.connection();
         match guard.send_raw_rpc_on_slot(Some(&self.kv_slot), &WorkerRequest::ResetTaskState)? {
             WorkerResponse::Prefilled { .. } | WorkerResponse::UnknownOp { .. } => Ok(()),
             WorkerResponse::Error { message, .. } => {
@@ -71,7 +64,7 @@ impl WorkerTransport for SharedStdioWorkerHandle {
 
     fn drop_kv_slot(&mut self, kv_slot: &str) -> Result<bool> {
         let target = self.physical_slot(kv_slot);
-        let dropped = self.with_physical(|worker| worker.drop_kv_slot(&target))?;
+        let dropped = self.inner.drop_kv_slot(&target)?;
         self.owned_kv_slots.remove(&target);
         if self.owned_kv_slots.is_empty() {
             self.slot_closed = true;
@@ -92,26 +85,18 @@ impl WorkerTransport for SharedStdioWorkerHandle {
             .filter(|s| s.starts_with(trimmed))
             .cloned()
             .collect();
-        for s in &matching_owned {
-            self.owned_kv_slots.remove(s);
-        }
-        if self.owned_kv_slots.is_empty() {
-            self.slot_closed = true;
-        }
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut dropped = guard.drop_kv_slots_prefix(trimmed)?;
+        let mut dropped = self.inner.drop_kv_slots_prefix(trimmed)?;
         if dropped.is_empty() {
-            for s in matching_owned {
-                match guard.drop_kv_slot(&s) {
-                    Ok(true) => dropped.push(s),
-                    Err(err @ RuntimeError::WorkerFatal(WorkerFatalError::WorkerPoisoned { .. })) => return Err(err),
-                    Ok(false) | Err(_) => {}
+            for slot in &matching_owned {
+                if self.inner.drop_kv_slot(slot)? {
+                    dropped.push(slot.clone());
                 }
             }
         }
+        for slot in matching_owned {
+            self.owned_kv_slots.remove(&slot);
+        }
+        self.slot_closed = self.owned_kv_slots.is_empty();
         Ok(dropped)
     }
 
@@ -119,11 +104,8 @@ impl WorkerTransport for SharedStdioWorkerHandle {
         &mut self,
         active_kv_slots: Vec<KvSlotId>,
     ) -> Result<InactiveSlotsPagedOutcome> {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        WorkerTransport::page_inactive_slots(&mut *guard, active_kv_slots)
+        let mut guard = self.inner.connection();
+        accept_page(guard.send_raw_rpc_on_slot(None, &WorkerRequest::PageInactiveSlots { active_kv_slots })?)
     }
 
     fn prefill(
@@ -398,11 +380,8 @@ impl WorkerTransport for SharedStdioWorkerHandle {
             save_post_replay_snapshot,
         };
         let resp = {
-            let mut guard = self
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.query_stdio_worker_on_slot(Some(&self.kv_slot), &req)?
+            let mut guard = self.inner.connection();
+            guard.query(Some(&self.kv_slot), &req)?
         };
         match resp {
             WorkerResponse::ReplayedFromSnapshot {
@@ -433,17 +412,14 @@ impl WorkerTransport for SharedStdioWorkerHandle {
             .validate("SharedStdioWorkerHandle::replay_deflated_turn")
             .map_err(|e| WorkerFatalError::ProtocolMismatch(e.to_string()))?;
         let resp = {
-            let mut guard = self
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut guard = self.inner.connection();
             prepare_remote_safe_deflated_intervention(&mut intervention, guard.is_remote())?;
             let req = WorkerRequest::ReplayDeflatedTurn {
                 spans,
                 intervention,
                 save_post_turn_snapshot,
             };
-            guard.query_stdio_worker_on_slot(Some(&self.kv_slot), &req)?
+            guard.query(Some(&self.kv_slot), &req)?
         };
         match resp {
             WorkerResponse::ReplayedDeflatedTurn { seq_len_after } => {
@@ -468,11 +444,8 @@ impl WorkerTransport for SharedStdioWorkerHandle {
             save_post_splice_snapshot,
         };
         let resp = {
-            let mut guard = self
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.query_stdio_worker_on_slot(Some(&self.kv_slot), &req)?
+            let mut guard = self.inner.connection();
+            guard.query(Some(&self.kv_slot), &req)?
         };
         match resp {
             WorkerResponse::KvSlotSpliced {
@@ -504,11 +477,8 @@ impl WorkerTransport for SharedStdioWorkerHandle {
             top_k_coda_logits,
         };
         let resp = {
-            let mut guard = self
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.query_stdio_worker_on_slot(Some(&self.kv_slot), &req)?
+            let mut guard = self.inner.connection();
+            guard.query(Some(&self.kv_slot), &req)?
         };
         match resp {
             WorkerResponse::CapturedVisit48Sidecar {

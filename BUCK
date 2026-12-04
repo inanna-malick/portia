@@ -30,11 +30,19 @@ source_refs(
 )
 
 source_refs(name = "python_project", srcs = ["pyproject.toml", "uv.lock"], visibility = ["PUBLIC"])
+_QWEN_HTTP_MODULES = ["scripts/qwen_worker/http_daemon/**/*.py"]
+_HTTP_COMMON = ["scripts/worker_common/http_common/**/*.py"]
+
+source_refs(
+    name = "qwen_http",
+    srcs = ["scripts/portia_qwen_http_worker.py"] + glob(_QWEN_HTTP_MODULES + _HTTP_COMMON),
+    visibility = ["PUBLIC"],
+)
 source_refs(name = "qwen_stdio", srcs = ["scripts/portia_qwen_stdio_worker.py"], visibility = ["PUBLIC"])
 source_refs(name = "inkling_stdio", srcs = ["scripts/portia_inkling_stdio_worker.py"], visibility = ["PUBLIC"])
-source_refs(name = "worker_common", srcs = glob(["scripts/worker_common/**/*.py", "scripts/portia_schemas/*.py"], exclude = _CAPTURE_SCHEMAS), visibility = ["PUBLIC"])
-source_refs(name = "qwen_worker", srcs = glob(["scripts/qwen_worker/**/*.py"]), visibility = ["PUBLIC"])
-source_refs(name = "inkling_worker", srcs = glob(["scripts/inkling_worker/**/*.py", "scripts/inkling_worker/**/*.lark"]), visibility = ["PUBLIC"])
+source_refs(name = "worker_common", srcs = glob(["scripts/worker_common/**/*.py", "scripts/portia_schemas/*.py"], exclude = _CAPTURE_SCHEMAS + _HTTP_COMMON), visibility = ["PUBLIC"])
+source_refs(name = "qwen_worker", srcs = glob(["scripts/qwen_worker/**/*.py"], exclude = _QWEN_HTTP_MODULES), visibility = ["PUBLIC"])
+source_refs(name = "inkling_worker", srcs = glob(["scripts/inkling_worker/**/*.py", "scripts/inkling_worker/**/*.lark"] + _HTTP_COMMON), visibility = ["PUBLIC"])
 source_refs(name = "inkling_lab", srcs = glob(["scripts/inkling_lab/**/*.py", "scripts/inkling_lab/assets/*.json"]), visibility = ["PUBLIC"])
 source_refs(
     name = "inkling_trace_queries",

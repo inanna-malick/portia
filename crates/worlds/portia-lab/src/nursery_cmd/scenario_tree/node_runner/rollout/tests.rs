@@ -9,7 +9,7 @@ fn calibration_rollout_rejects_heldout_and_unobserved_sources_before_worker_laun
         record_calibration_rollout: true,
         loaded_bank: Some(heldout),
         structural_only: true,
-        worker_cmd: Some("unreachable-recording-worker".into()),
+        worker_endpoint: portia_core::WorkerEndpointSpec::CustomShellStdio("unreachable-recording-worker".into()),
         ..Default::default()
     };
     let err = run_procedural_nursery_tree_sweep(&cfg)

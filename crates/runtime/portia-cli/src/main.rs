@@ -89,6 +89,9 @@ fn main() -> Result<()> {
             allow_cartridge_model_mismatch,
         ),
         Commands::VerifySchedule { schedule_json } => verify_schedule_subcommand(&schedule_json),
+        Commands::FingerprintWorker { model, dtype } => {
+            portia_cli::cli_commands::compile_cmds::fingerprint_worker(&model, &dtype)
+        }
         Commands::Fingerprint { stage_executable: Some(manifest), .. } => {
             let digest = portia_compiler::export_safetensors::verify_stage_executable(&manifest)?;
             println!("{}", serde_json::to_string(&digest)?);

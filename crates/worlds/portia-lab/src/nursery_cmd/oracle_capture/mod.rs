@@ -46,6 +46,7 @@ use portia_compiler::{
     QwenCheckpointConfig,
 };
 use portia_core::{Mode, ModelFamily};
+use portia_arch::wire::deployment::InstalledSubstrate;
 use portia_runtime::{SharedStdioWorkerHandle, StdioQwenWorkerClient, WorkerTransport};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -62,7 +63,7 @@ pub struct HarvestGeometrySetup {
     thinking_tokens: portia_core::bpe::QwenThinkingTokens,
     pub(super) checkpoint_revision: Option<String>,
     pub checkpoint_dir: PathBuf,
-    rollout_acquisition: Option<(portia_arch::wire::deployment::InstalledSubstrate,
+    physical_acquisition: Option<(portia_arch::wire::deployment::InstalledSubstrate,
         BTreeMap<u32, super::scenario_tree::RecordedSqlSource>)>,
     tokenizer: checkpoint::CaptureTokenizer,
     plan: portia_sql::recipes::LoweredSqlCircuitPlan,
@@ -75,19 +76,41 @@ pub struct HarvestGeometrySetup {
 /// Identity and tokenizer export belong to the physical producer. All model execution
 /// goes through the slot-scoped WorkerTransport, including joint replay after acquisition.
 pub trait CaptureWorker: WorkerTransport {
-    fn with_physical<R>(&mut self, f: impl FnOnce(&mut StdioQwenWorkerClient) -> R) -> R;
+    fn capture_provenance(&mut self, model: &str) -> portia_runtime::Result<RuntimeProvenance>;
+    fn bind_requested_model(&mut self, model: &str);
+    fn effective_tokenizer_json(&mut self) -> portia_runtime::Result<Vec<u8>>;
+    fn measured_installed_substrate(&mut self) -> portia_runtime::Result<InstalledSubstrate>;
+    fn is_remote(&self) -> bool;
+    fn is_http(&self) -> bool { false }
+    fn launch_command(&self) -> Option<Vec<String>>;
 }
 
 impl CaptureWorker for StdioQwenWorkerClient {
-    fn with_physical<R>(&mut self, f: impl FnOnce(&mut StdioQwenWorkerClient) -> R) -> R {
-        f(self)
+    fn capture_provenance(&mut self, model: &str) -> portia_runtime::Result<RuntimeProvenance> {
+        if self.provenance.effective_tokenizer_sha256.is_none() {
+            self.handshake_runtime_metadata(model)?;
+        }
+        Ok(self.provenance.clone())
     }
+
+    fn bind_requested_model(&mut self, model: &str) { self.provenance.requested_model = model.to_owned(); }
+    fn effective_tokenizer_json(&mut self) -> portia_runtime::Result<Vec<u8>> { Self::effective_tokenizer_json(self) }
+    fn measured_installed_substrate(&mut self) -> portia_runtime::Result<InstalledSubstrate> { Self::measured_installed_substrate(self) }
+    fn is_remote(&self) -> bool { Self::is_remote(self) }
+    fn launch_command(&self) -> Option<Vec<String>> { Self::launch_command(self).map(<[_]>::to_vec) }
 }
 
 impl CaptureWorker for SharedStdioWorkerHandle {
-    fn with_physical<R>(&mut self, f: impl FnOnce(&mut StdioQwenWorkerClient) -> R) -> R {
-        SharedStdioWorkerHandle::with_physical(self, f)
+    fn capture_provenance(&mut self, model: &str) -> portia_runtime::Result<RuntimeProvenance> {
+        self.physical().capture_provenance(model)
     }
+
+    fn bind_requested_model(&mut self, model: &str) { self.physical().bind_requested_model(model); }
+    fn effective_tokenizer_json(&mut self) -> portia_runtime::Result<Vec<u8>> { self.physical().effective_tokenizer_json() }
+    fn measured_installed_substrate(&mut self) -> portia_runtime::Result<InstalledSubstrate> { self.physical().measured_installed_substrate() }
+    fn is_remote(&self) -> bool { self.physical().is_remote() }
+    fn is_http(&self) -> bool { self.physical().is_http() }
+    fn launch_command(&self) -> Option<Vec<String>> { self.physical().launch_command() }
 }
 
 fn resolve_checkpoint_dir(
@@ -159,15 +182,11 @@ pub fn prepare_harvest_geometry<'a, W: CaptureWorker + 'a>(
     config: &OracleCaptureHarvestConfig,
 ) -> Result<HarvestGeometrySetup> {
     let mut workers: Vec<_> = workers.into_iter().collect();
-    let mut sources = workers.iter_mut().map(|lane| lane.with_physical(|worker| {
-        if worker.provenance.effective_tokenizer_sha256.is_none() {
-            worker.handshake_runtime_metadata(&config.model_family)?;
-        }
-        Ok::<_, portia_runtime::RuntimeError>(worker.provenance.clone())
-    })).collect::<Result<Vec<_>, _>>()?;
+    let mut sources = workers.iter_mut().map(|lane| lane.capture_provenance(&config.model_family))
+        .collect::<Result<Vec<_>, _>>()?;
     bind_capture_protocols(&config.model_family, &mut sources)?;
     for (lane, source) in workers.iter_mut().zip(&sources) {
-        lane.with_physical(|worker| worker.provenance.clone_from(source));
+        lane.bind_requested_model(&source.requested_model);
     }
     let (worker, peers) = sources.split_first().context("oracle capture requires a worker")?;
     let digest = worker.effective_tokenizer_sha256.clone()
@@ -183,23 +202,32 @@ pub fn prepare_harvest_geometry<'a, W: CaptureWorker + 'a>(
     let wire_style = worker.qwen_turn_wire_style();
     let checkpoint_revision = worker.checkpoint_revision.clone();
     let checkpoint_dir = resolve_checkpoint_dir(worker, config, &model_family)?;
-    let rollout_acquisition = if config.rollout_reports.is_empty() { None } else {
-        use portia_arch::wire::deployment::InstalledSubstrate;
+    // Named lanes can share one resident PID. Authenticate each producer once against
+    // the exact local shards used for topology and capture publication.
+    let with_rollouts = !config.rollout_reports.is_empty();
+    let mut producers = BTreeMap::new();
+    for lane in &mut workers {
+        if with_rollouts || lane.is_http() {
+            let pid = lane.worker_pid().context("capture worker lacks physical PID")?;
+            producers.entry(pid).or_insert(&mut **lane);
+        }
+    }
+    let physical_acquisition = if producers.is_empty() { None } else {
         let path = checkpoint_dir.canonicalize()?;
         let target = InstalledSubstrate::read(&path)?;
         let mut checkpoints = BTreeMap::from([(path, target.clone())]);
-        let mut processes = BTreeMap::new();
-        for lane in &mut workers {
-            lane.with_physical(|worker| -> Result<()> {
-                if let std::collections::btree_map::Entry::Vacant(entry) = processes.entry(worker.worker_pid()) {
-                    let (source, actual) = super::scenario_tree::RecordedSqlSource::acquire(worker, &mut checkpoints)?;
-                    ensure!(actual == target, "capture checkpoint shards differ from the installed weights on original rollout worker {}", worker.worker_pid());
-                    entry.insert(source);
-                }
-                Ok(())
-            })?;
+        let mut sources = BTreeMap::new();
+        for (pid, lane) in producers {
+            let actual = if with_rollouts {
+                let (source, actual) = super::scenario_tree::RecordedSqlSource::acquire(lane, &mut checkpoints)?;
+                sources.insert(pid, source);
+                actual
+            } else {
+                lane.measured_installed_substrate()?
+            };
+            ensure!(actual == target, "capture checkpoint shards differ from the installed weights on worker {pid}");
         }
-        Some((target, processes))
+        Some((target, sources))
     };
     let qwen_cfg = QwenCheckpointConfig::from_checkpoint_dir(&checkpoint_dir)
         .with_context(|| format!("failed reading Qwen checkpoint config from {checkpoint_dir:?}"))?;
@@ -210,7 +238,7 @@ pub fn prepare_harvest_geometry<'a, W: CaptureWorker + 'a>(
         bail!("checkpoint config returned hidden_dim == 0 at {checkpoint_dir:?}");
     }
     let tokenizer = checkpoint::CaptureTokenizer::from_export(
-        workers[0].with_physical(StdioQwenWorkerClient::effective_tokenizer_json)?, digest, &checkpoint_dir,
+        workers[0].effective_tokenizer_json()?, digest, &checkpoint_dir,
     )?;
     let compute_dtype = |provenance: &RuntimeProvenance| -> Result<portia_core::ComputeDtype> {
         provenance.dtype.as_deref().map(portia_core::ComputeDtype::parse_canonical).transpose()?
@@ -248,7 +276,7 @@ pub fn prepare_harvest_geometry<'a, W: CaptureWorker + 'a>(
     ).context("elaborating SQL circuit plan from the worker tokenizer and checkpoint topology")?;
     Ok(HarvestGeometrySetup {
         thinking_tokens: portia_core::bpe::QwenThinkingTokens::for_family(worker.protocol_family().as_ref()),
-        rollout_acquisition,
+        physical_acquisition,
         aux_layer: plan.aux_layer,
         plan,
         tokenizer,
@@ -555,9 +583,9 @@ fn finalize_oracle_capture_harvest(
         logical_capture_sha256,
     })?;
     let tokenizer = setup.tokenizer.publish(output_path)?;
-    if plan.lowered().bank_routing.is_some() || setup.rollout_acquisition.is_some() {
+    if plan.lowered().bank_routing.is_some() || setup.physical_acquisition.is_some() {
         let published = portia_arch::wire::deployment::InstalledSubstrate::read(&setup.checkpoint_dir)?;
-        ensure!(setup.rollout_acquisition.as_ref().is_none_or(|(acquired, _)| *acquired == published),
+        ensure!(setup.physical_acquisition.as_ref().is_none_or(|(acquired, _)| *acquired == published),
             "checkpoint weights changed between the original acquisition and capture publication");
         fit_evidence.installed_substrate_sha256 = Some(published.sha256);
     }

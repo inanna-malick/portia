@@ -122,6 +122,9 @@ impl StdioQwenWorkerClient {
         if let WorkerResponse::Error { error_kind: Some(WorkerErrorKind::SlotPoisoned), message } = response {
             return Err(RuntimeError::SlotPoisoned { message });
         }
+        if let WorkerResponse::Error { error_kind: Some(WorkerErrorKind::StaleMountEpoch), message } = response {
+            return Err(RuntimeError::StaleMountEpoch { message });
+        }
         if let WorkerResponse::ThinkingBudgetAborted { phase, budget, slot_id } = response {
             return Err(RuntimeError::ThinkingBudgetAborted { phase, budget, slot_id });
         }
@@ -180,64 +183,7 @@ impl StdioQwenWorkerClient {
         dst_role_bank: Option<CartridgeBank>,
         reprefill_spans: Vec<ReplaySuffixSpan>,
     ) -> Result<ClonedKvSlotOutcome> {
-        let src_trimmed = src_slot.trim();
-        let dst_trimmed = dst_slot.trim();
-        if dst_trimmed.is_empty() {
-            return Err(RuntimeError::invalid_transition(
-                "clone_kv_slot requires a non-empty dst_slot",
-            ));
-        }
-        let resolved_src = if src_trimmed.is_empty() {
-            "default".to_string()
-        } else {
-            src_trimmed.to_string()
-        };
-        let req = WorkerRequest::CloneKvSlot {
-            src_kv_slot: resolved_src.clone(),
-            dst_kv_slot: dst_trimmed.to_string(),
-            dst_role_bank,
-            reprefill_spans,
-        };
-        match self.send_raw_rpc_on_slot(None, &req)? {
-            WorkerResponse::KvSlotCloned {
-                src_kv_slot,
-                dst_kv_slot,
-                existed,
-                reprefilled,
-                seq_len,
-                prefix_sha256,
-            } => {
-                if src_kv_slot.trim() != resolved_src || dst_kv_slot.trim() != dst_trimmed {
-                    return Err(WorkerFatalError::ProtocolMismatch(format!(
-                        "clone_kv_slot echoed mismatched slot IDs: requested ({resolved_src:?} -> {dst_trimmed:?}), got ({src_kv_slot:?} -> {dst_kv_slot:?})"
-                    ))
-                    .into());
-                }
-                Ok(ClonedKvSlotOutcome {
-                    src_kv_slot,
-                    dst_kv_slot,
-                    existed,
-                    reprefilled,
-                    seq_len,
-                    prefix_sha256,
-                })
-            }
-            WorkerResponse::UnknownOp { .. } => Ok(ClonedKvSlotOutcome {
-                src_kv_slot: resolved_src,
-                dst_kv_slot: dst_trimmed.to_string(),
-                existed: false,
-                reprefilled: false,
-                seq_len: 0,
-                prefix_sha256: None,
-            }),
-            WorkerResponse::Error { message, .. } => {
-                Err(WorkerFatalError::RemoteWorkerError { message }.into())
-            }
-            other => Err(WorkerFatalError::ProtocolMismatch(format!(
-                "unexpected response to clone_kv_slot: {other:?}"
-            ))
-            .into()),
-        }
+        pipes::clone_slot(src_slot, dst_slot, dst_role_bank, reprefill_spans, |req| self.send_raw_rpc_on_slot(None, req))
     }
 
     #[must_use]
@@ -291,17 +237,7 @@ impl StdioQwenWorkerClient {
         if !self.is_healthy() {
             return Ok(false);
         }
-        let req = WorkerRequest::DropKvSlot {
-            kv_slot: target.to_string(),
-        };
-        match self.send_raw_rpc_on_slot(None, &req)? {
-            WorkerResponse::KvSlotDropped { existed, .. } => Ok(existed),
-            WorkerResponse::UnknownOp { .. } | WorkerResponse::Error { .. } => Ok(false),
-            other => Err(WorkerFatalError::ProtocolMismatch(format!(
-                "unexpected response to drop_kv_slot: {other:?}"
-            ))
-            .into()),
-        }
+        pipes::drop_slot(target, |req| self.send_raw_rpc_on_slot(None, req))
     }
 
     pub fn drop_kv_slots_prefix(&mut self, prefix: &str) -> Result<Vec<String>> {
@@ -319,17 +255,7 @@ impl StdioQwenWorkerClient {
         if !self.is_healthy() {
             return Ok(Vec::new());
         }
-        let req = WorkerRequest::DropKvSlotsPrefix {
-            prefix: trimmed.to_string(),
-        };
-        match self.send_raw_rpc_on_slot(None, &req)? {
-            WorkerResponse::DroppedKvSlots { dropped_slots } => Ok(dropped_slots),
-            WorkerResponse::UnknownOp { .. } | WorkerResponse::Error { .. } => Ok(Vec::new()),
-            other => Err(WorkerFatalError::ProtocolMismatch(format!(
-                "unexpected response to drop_kv_slots_prefix: {other:?}"
-            ))
-            .into()),
-        }
+        pipes::drop_prefix(trimmed, |req| self.send_raw_rpc_on_slot(None, req))
     }
 
     pub(super) fn effective_capture<'a>(

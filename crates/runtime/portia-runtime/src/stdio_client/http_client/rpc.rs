@@ -31,13 +31,14 @@ async fn send_http_cancel_target_async(
     client: &reqwest::Client,
     origin_url: &str,
     target: &HttpCancelTarget,
+    guard: super::http_policy::MountGuard<'_>,
 ) {
     match target {
         HttpCancelTarget::ExactSlots(slots) => {
-            send_cancel_slots_best_effort_async(client, origin_url, slots).await;
+            send_cancel_slots_best_effort_async(client, origin_url, slots, guard).await;
         }
         HttpCancelTarget::Prefix(prefix) => {
-            send_cancel_best_effort_async(client, origin_url, prefix).await;
+            send_cancel_best_effort_async(client, origin_url, prefix, guard).await;
         }
     }
 }
@@ -61,8 +62,11 @@ fn infer_cancel_target_for_request(
         | WorkerRequest::PageInactiveSlots { .. }
         | WorkerRequest::DropKvSlot { .. }
         | WorkerRequest::GenerateRawTokensBatch { .. }
-        | WorkerRequest::FrontierSlotBatch { .. }
         | WorkerRequest::InspectBf16Forward { .. } => None,
+        WorkerRequest::FrontierSlotBatch { requests } => {
+            let slots: Vec<_> = requests.iter().map(|lane| lane.kv_slot.clone()).collect();
+            (!slots.is_empty()).then_some(HttpCancelTarget::ExactSlots(slots))
+        }
         WorkerRequest::DropKvSlotsPrefix { prefix } => {
             let p = prefix.trim();
             (!p.is_empty()).then(|| HttpCancelTarget::Prefix(p.to_owned()))
@@ -102,7 +106,6 @@ fn infer_cancel_target_for_request(
             request
                 .slot_id
                 .as_deref()
-                .or(request.prefix_slot_id.as_deref())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
@@ -159,6 +162,20 @@ impl HttpWorkerSharedCore {
 }
 
 impl HttpInklingWorkerClient {
+    /// Direct generation owns its writable destinations, including per-request slot overrides.
+    pub(super) fn track_generation_slots(&mut self, req: &WorkerRequest) {
+        if let Some(HttpCancelTarget::ExactSlots(slots)) =
+            infer_cancel_target_for_request(self.active_kv_slot.as_deref(), req)
+        {
+            let mut registry = lock_unpoisoned(&self.core.active_slots_registry);
+            for slot in slots {
+                registry.insert(slot.clone());
+                self.owned_kv_slots.insert(slot);
+            }
+            self.slot_closed = false;
+        }
+    }
+
     fn parse_http_worker_response(
         &self,
         body_str: &str,
@@ -184,6 +201,11 @@ impl HttpInklingWorkerClient {
             .and_then(WorkerResponse::poisoned_reason)
         {
             return Err(self.core.record_poison(message).into());
+        }
+        if http_status == 409 {
+            if let Ok(WorkerResponse::Error { error_kind: Some(crate::WorkerErrorKind::StaleMountEpoch), message }) = response {
+                return Err(crate::RuntimeError::StaleMountEpoch { message });
+            }
         }
         if let Ok(WorkerResponse::Error { error_kind: Some(crate::WorkerErrorKind::SlotPoisoned), message }) = response {
             return Err(crate::RuntimeError::SlotPoisoned { message });
@@ -211,7 +233,7 @@ impl HttpInklingWorkerClient {
         })
     }
 
-    pub(super) fn send_raw_rpc_on_slot(
+    pub(in crate::stdio_client) fn send_raw_rpc_on_slot(
         &self,
         kv_slot: Option<&str>,
         req: &WorkerRequest,
@@ -221,10 +243,15 @@ impl HttpInklingWorkerClient {
         let base_timeout =
             effective_timeout_for_request(self.rpc_timeout, self.rpc_timeout_explicit, req);
         let episode_deadline = self.episode_deadline;
-        let release = self.provenance.bank_release.as_ref().map_or("unreleased", |r| r.replay_sha256.as_str()).to_owned();
+        let guard = self.mount_guard();
         let cancel_tok = self.cancel_token.clone();
         let cancel_target = infer_cancel_target_for_request(kv_slot, req);
 
+        if matches!(&cancel_target, Some(HttpCancelTarget::ExactSlots(slots)) if slots.iter().any(|slot| slot == "default"))
+            && !matches!(req, WorkerRequest::ResetSession)
+        {
+            self.default_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         let client = self.core.blob_client.reqwest_client().clone();
         let origin_url = self.core.blob_client.origin_url().to_string();
         let primary_url = lock_unpoisoned(&self.core.active_endpoint).clone();
@@ -236,7 +263,7 @@ impl HttpInklingWorkerClient {
             Err(zero) => {
                 if let Some(ref target) = cancel_target {
                     run_http_future(async move {
-                        send_http_cancel_target_async(&client, &origin_url, target).await;
+                        send_http_cancel_target_async(&client, &origin_url, target, guard).await;
                         Ok(())
                     })?;
                 }
@@ -250,7 +277,6 @@ impl HttpInklingWorkerClient {
                 let c = client.clone();
                 let tok = cancel_tok.clone();
                 let core = &core;
-                let release = &release;
                 async move {
                     (|| {
                         let c_inner = c.clone();
@@ -267,10 +293,8 @@ impl HttpInklingWorkerClient {
                                 clamp_timeout_to_deadline(base_timeout, episode_deadline)
                                     .map_err(HttpAttemptError::Timeout)?;
 
-                            let resp = c_inner
-                                .post(&u_inner)
+                            let resp = guard.apply(c_inner.post(&u_inner))
                                 .header("Content-Type", "application/json")
-                                .header("X-Portia-Bank-Release", release.as_str())
                                 .header("Idempotency-Key", &rid_inner)
                                 .header("X-Portia-Request-Id", &rid_inner)
                                 .timeout(attempt_to)
@@ -329,7 +353,7 @@ impl HttpInklingWorkerClient {
                 biased;
                 () = cancel_tok.cancelled() => {
                     if let Some(ref target) = cancel_target {
-                        send_http_cancel_target_async(&client, &origin_url, target).await;
+                        send_http_cancel_target_async(&client, &origin_url, target, guard).await;
                     }
                     Err(HttpAttemptError::Cancelled.into_runtime_error())
                 }
@@ -339,14 +363,14 @@ impl HttpInklingWorkerClient {
                         Ok(Err(err)) => {
                             if matches!(err, HttpAttemptError::Timeout(_) | HttpAttemptError::Cancelled) {
                                 if let Some(ref target) = cancel_target {
-                                    send_http_cancel_target_async(&client, &origin_url, target).await;
+                                    send_http_cancel_target_async(&client, &origin_url, target, guard).await;
                                 }
                             }
                             Err(err.into_runtime_error())
                         }
                         Err(_) => {
                             if let Some(ref target) = cancel_target {
-                                send_http_cancel_target_async(&client, &origin_url, target).await;
+                                send_http_cancel_target_async(&client, &origin_url, target, guard).await;
                             }
                             Err(WorkerFatalError::Timeout(overall_timeout).into())
                         }
@@ -361,7 +385,7 @@ impl HttpInklingWorkerClient {
         self.parse_http_worker_response(&resp_text, status)
     }
 
-    pub fn query_http_worker_on_slot(
+    pub(in crate::stdio_client) fn query_http_worker_on_slot(
         &self,
         kv_slot: Option<&str>,
         req: &WorkerRequest,

@@ -255,7 +255,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
             luna_concurrency,
             model,
             cartridge,
-            worker_cmd,
+            worker_endpoint,
             launch_options,
             target_layer,
             jobs,
@@ -345,6 +345,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                     .map(String::from)
                     .unwrap_or_else(|| model.clone()),
                 cartridge: cartridge.clone(),
+                worker_endpoint,
                 checkpoint_dir: std::path::Path::new(&model)
                     .is_dir()
                     .then(|| PathBuf::from(&model)),
@@ -365,7 +366,6 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
             let receipt = run_oracle_capture_harvest_configured(
                 &model,
                 &cartridge,
-                worker_cmd.as_deref(),
                 &launch_options,
                 &harvest_cfg,
                 &oracle_capture_out,
@@ -480,7 +480,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
             coroner,
             model,
             cartridge,
-            worker_cmd,
+            worker_endpoint,
             launch_options,
             failures_jsonl,
             spec_defects_jsonl,
@@ -563,7 +563,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                 difficulty_tiers: difficulty_tiers.clone(),
                 model: model.clone(),
                 cartridge: cartridge.clone(),
-                worker_cmd: worker_cmd.clone(),
+                worker_endpoint: worker_endpoint.clone(),
                 launch_options: launch_options.as_ref().clone(),
                 seed: eval_seed,
                 channel,
@@ -627,7 +627,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                         &rust_cfg,
                         &model,
                         &cartridge,
-                        worker_cmd.as_deref(),
+                        &worker_endpoint,
                         &launch_options,
                     )?;
                     serde_json::to_string_pretty(&val)?
@@ -649,7 +649,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                         &rust_cfg,
                         &model,
                         &cartridge,
-                        worker_cmd.as_deref(),
+                        &worker_endpoint,
                         &launch_options,
                     )?;
                     serde_json::to_string_pretty(&CombinedNurseryAllReport {
