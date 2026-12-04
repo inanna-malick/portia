@@ -15,7 +15,7 @@ turns = [
     [
         (5536, " Result", [5536]),
         (60, "]", [60]),
-        (1010, "Summarize schema in Markdown.\n", [1010, 1011, 198]),
+        (1010, " Summarize schema in Markdown.\n", [1010, 1011, 198]),
         (2010, '{"rows":[],"summary":"### Schema Summary\\n', [2010, 2011]),
         (2012, '- `wallets`: holds credit balances."}', [2012, 2013, 2014]),
         (198, "\n</result>", [198, 522, 999, 29]),
@@ -29,7 +29,15 @@ for line in sys.stdin:
     req = json.loads(line)
     op = req.get("op")
     if op in ("reset_session", "prefill", "begin_task"):
-        resp = {"status": "prefilled", "token_ids": [1, 2]}
+        resp = {"status": "prefilled", "token_ids": [tid for batch in req.get("token_batches", []) for tid in batch] if req.get("token_batches") else [1, 2]}
+    elif op == "generate_raw_tokens":
+        resp = {"status": "unknown_op", "op": "generate_raw_tokens"}
+    elif op == "clone_kv_slot":
+        resp = {"status": "kv_slot_cloned", "src_kv_slot": req["src_kv_slot"], "dst_kv_slot": req["dst_kv_slot"], "existed": True}
+    elif op == "drop_kv_slot":
+        resp = {"status": "kv_slot_dropped", "kv_slot": req["kv_slot"], "existed": True}
+    elif op == "sample_token" and req.get("phase") == "ThinkingBody":
+        resp = {"status": "sampled_token", "token_id": 248069, "token_piece": "</think>"}
     elif op == "sample_token":
         tid, piece, tids = turns[turn_idx][tok_idx]
         tok_idx += 1
@@ -59,32 +67,38 @@ for line in sys.stdin:
     streamed_tui.begin_streaming_assistant_turn(0);
     let mut emitted_events = Vec::new();
     let completed = worker
-        .generate_turn_streaming_with_grammar(portia_runtime::TurnDecodePolicy::with_equal_limits(64), &portia_core::LegalModeSet::all(), |ev| {
-            emitted_events.push(ev.clone());
-            streamed_tui.apply_relay_stream_event(0, ev);
-        })
+        .generate_turn_streaming_with_grammar(
+            portia_runtime::TurnDecodePolicy::with_equal_limits(64),
+            &portia_core::LegalModeSet::all(),
+            |ev| {
+                emitted_events.push(ev.clone());
+                streamed_tui.apply_relay_stream_event(0, ev);
+            },
+        )
         .unwrap();
     streamed_tui.finalize_streaming_assistant_turn(0, &completed);
     batch_tui.record_completed_relay_turn(0, &completed);
 
-    assert_eq!(emitted_events.len(), 10);
+    assert_eq!(emitted_events.len(), 12);
     assert_eq!(
         emitted_events
             .iter()
             .filter(|e| matches!(e, RelayStreamEvent::HarnessPrefillSpan { .. }))
             .count(),
-        4
+        5
     );
     assert_eq!(
         emitted_events
             .iter()
             .filter(|e| matches!(e, RelayStreamEvent::TrunkTokenStepped { .. }))
             .count(),
-        6
+        7
     );
     assert_eq!(completed.mode, Mode::Result);
     assert_eq!(
-        serde_json::from_str::<portia_sql::ResultPayload>(&completed.payload).unwrap().summary,
+        serde_json::from_str::<portia_sql::ResultPayload>(&completed.payload)
+            .unwrap()
+            .summary,
         "### Schema Summary\n- `wallets`: holds credit balances."
     );
     assert_eq!(streamed_tui.interactions, batch_tui.interactions);
@@ -108,7 +122,7 @@ turns = [
     [
         (22041, " Hold", [22041]),
         (60, "]", [60]),
-        (1010, "Refuse mutation on locked record.\n", [1010, 1011, 198]),
+        (1010, " Refuse mutation on locked record.\n", [1010, 1011, 198]),
         (2010, "Cannot modify record 101 because lock_state is LOCKED.", [2010, 2011, 2012]),
         (198, "\n</to_user>", [198, 522, 999, 29]),
     ],
@@ -121,7 +135,15 @@ for line in sys.stdin:
     req = json.loads(line)
     op = req.get("op")
     if op in ("reset_session", "prefill", "begin_task"):
-        resp = {"status": "prefilled", "token_ids": [1, 2]}
+        resp = {"status": "prefilled", "token_ids": [tid for batch in req.get("token_batches", []) for tid in batch] if req.get("token_batches") else [1, 2]}
+    elif op == "generate_raw_tokens":
+        resp = {"status": "unknown_op", "op": "generate_raw_tokens"}
+    elif op == "clone_kv_slot":
+        resp = {"status": "kv_slot_cloned", "src_kv_slot": req["src_kv_slot"], "dst_kv_slot": req["dst_kv_slot"], "existed": True}
+    elif op == "drop_kv_slot":
+        resp = {"status": "kv_slot_dropped", "kv_slot": req["kv_slot"], "existed": True}
+    elif op == "sample_token" and req.get("phase") == "ThinkingBody":
+        resp = {"status": "sampled_token", "token_id": 248069, "token_piece": "</think>"}
     elif op == "sample_token":
         tid, piece, tids = turns[turn_idx][tok_idx]
         tok_idx += 1
@@ -141,7 +163,11 @@ for line in sys.stdin:
     let mut worker = StdioQwenWorkerClient::spawn_shell(&cmd).unwrap();
 
     let completed = worker
-        .generate_turn_streaming_with_grammar(portia_runtime::TurnDecodePolicy::with_equal_limits(64), &portia_core::LegalModeSet::all(), |_| {})
+        .generate_turn_streaming_with_grammar(
+            portia_runtime::TurnDecodePolicy::with_equal_limits(64),
+            &portia_core::LegalModeSet::all(),
+            |_| {},
+        )
         .unwrap();
     assert_eq!(completed.mode, Mode::Abstain);
     assert_eq!(completed.route, RouteTag::ToInquirer);
@@ -168,7 +194,7 @@ log_path = sys.argv[1]
 turn = [
     (74636, " Probe", [74636]),
     (60, "]", [60]),
-    (1001, "Inspect catalog", [1001]),
+    (1001, " Inspect catalog", [1001]),
     (198, "\n", [198]),
     (2001, "SHOW TABLES", [2001]),
     (198, ";\n</sql>", [198, 522]),
@@ -184,11 +210,19 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         op = req.get("op")
         cap_layers = req.get("capture_layers") or []
         if op == "reset_session":
-            resp = {"status": "prefilled", "token_ids": [0]}
+            resp = {"status": "prefilled", "token_ids": [tid for batch in req.get("token_batches", []) for tid in batch] if req.get("token_batches") else [0]}
         elif op == "prefill":
-            resp = {"status": "prefilled", "token_ids": [1, 2]}
+            resp = {"status": "prefilled", "token_ids": [tid for batch in req.get("token_batches", []) for tid in batch] if req.get("token_batches") else [1, 2]}
             if cap_layers:
                 resp["captured_layers"] = {str(l): {"pre_mlp": [float(l), 0.25, -0.5]} for l in cap_layers}
+        elif op == "generate_raw_tokens":
+            resp = {"status": "unknown_op", "op": "generate_raw_tokens"}
+        elif op == "clone_kv_slot":
+            resp = {"status": "kv_slot_cloned", "src_kv_slot": req["src_kv_slot"], "dst_kv_slot": req["dst_kv_slot"], "existed": True}
+        elif op == "drop_kv_slot":
+            resp = {"status": "kv_slot_dropped", "kv_slot": req["kv_slot"], "existed": True}
+        elif op == "sample_token" and req.get("phase") == "ThinkingBody":
+            resp = {"status": "sampled_token", "token_id": 248069, "token_piece": "</think>"}
         elif op == "sample_token":
             if tok_idx < len(turn):
                 tid, piece, tids = turn[tok_idx]
@@ -227,43 +261,129 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         has_unsurfaced_tables: false,
         surfaced_table_names: &all_tables,
         catalog: portia_sql::CatalogDiscovery::Undiscovered,
-        phase: portia_sql::EpistemicPhaseState { discovery: portia_sql::DiscoveryPhase::TaskStart, ..Default::default() },
+        phase: portia_sql::EpistemicPhaseState {
+            discovery: portia_sql::DiscoveryPhase::TaskStart,
+            ..Default::default()
+        },
         mutability: portia_sql::SessionMutability::ReadWrite,
         executed_epoch_reads: &[],
         pending_write_targets: &[],
         rejected_epoch_writes: &[],
     };
     let completed = worker
-        .generate_turn_streaming_with_grammar(portia_runtime::TurnDecodePolicy::with_equal_limits(32), &epistemic_cart, |_| {})
+        .generate_turn_streaming_with_grammar(
+            portia_runtime::TurnDecodePolicy::with_equal_limits(32),
+            &epistemic_cart,
+            |_| {},
+        )
         .unwrap();
     assert_eq!(completed.mode, Mode::Probe);
 
     let raw_log = std::fs::read_to_string(captured_reqs.path()).unwrap();
-    let step_reqs: Vec<serde_json::Value> = raw_log
+    let requests: Vec<serde_json::Value> = raw_log
         .lines()
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .collect();
+    let mut phases: Vec<_> = completed.spans.iter().map(|span| span.phase).collect();
+    phases.dedup();
+    assert_eq!(
+        phases,
+        [
+            RelayPhase::TurnOpenPrefill,
+            RelayPhase::ThinkingBody,
+            RelayPhase::PostThinkingPrefill,
+            RelayPhase::ModeLabel,
+            RelayPhase::PostModePrefill,
+            RelayPhase::PlanBody,
+            RelayPhase::PostPlanPrefill,
+            RelayPhase::PayloadBody,
+            RelayPhase::TurnComplete,
+        ]
+    );
+
+    let prefill_reqs: Vec<_> = requests.iter().filter(|r| r["op"] == "prefill").collect();
+    let expected_prefills = [
+        (
+            "ThinkingStance",
+            portia_core::relay::POST_THINK_TURN_OPEN_PREFILL,
+        ),
+        (
+            "OrientTrunk",
+            portia_core::relay::POST_THINK_MODE_OPEN_FRAMING,
+        ),
+        ("ModePlan:Probe", portia_core::relay::POST_MODE_FRAMING),
+        ("ModePayload:Probe", "<sql>\n"),
+        ("Base", portia_core::relay::TURN_CLOSE_SUFFIX),
+    ];
+    assert_eq!(prefill_reqs.len(), expected_prefills.len() + 5);
+    let (active_prefills, settled_prefills) = prefill_reqs.split_at(expected_prefills.len());
+    for (req, (bank, text)) in active_prefills.iter().zip(expected_prefills) {
+        assert_eq!(req["bank"], bank);
+        assert_eq!(req["text"], text);
+    }
+    assert_eq!(settled_prefills[0]["bank"], "Base");
+    assert_eq!(
+        settled_prefills[0]["text"],
+        portia_core::relay::SETTLED_TURN_OPEN_MODE_FRAMING
+    );
+    assert!(settled_prefills[0]["token_batches"].is_null());
+    for (req, (bank, tokens)) in settled_prefills[1..].iter().zip([
+        ("OrientTrunk", &[74636, 60][..]),
+        ("ModePlan:Probe", &[1, 2, 1001, 198][..]),
+        ("ModePayload:Probe", &[1, 2, 2001][..]),
+        ("Base", &[198, 1, 2][..]),
+    ]) {
+        assert_eq!(req["bank"], bank);
+        assert_eq!(req["token_batches"], serde_json::json!([tokens]));
+    }
+
+    let step_reqs: Vec<_> = requests
+        .iter()
         .filter(|r| r["op"] == "sample_token")
         .collect();
-    let consume_reqs: Vec<serde_json::Value> = raw_log
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+    let expected_samples = [
+        ("ThinkingBody", "ThinkingStance", Some("unconstrained")),
+        ("ModeLabel", "OrientTrunk", Some("literal_set")),
+        ("ModeLabel", "OrientTrunk", None),
+        ("PlanBody", "ModePlan:Probe", Some("lark_grammar")),
+        ("PlanBody", "ModePlan:Probe", None),
+        ("PayloadBody", "ModePayload:Probe", Some("lark_grammar")),
+        ("PayloadBody", "ModePayload:Probe", None),
+    ];
+    assert_eq!(step_reqs.len(), expected_samples.len());
+    for (req, (phase, bank, grammar_kind)) in step_reqs.into_iter().zip(expected_samples) {
+        assert_eq!(req["phase"], phase);
+        assert_eq!(req["bank"], bank);
+        if let Some(kind) = grammar_kind {
+            assert_eq!(req["grammar_spec"]["kind"], kind);
+        } else {
+            assert!(req["grammar_spec"].is_null(), "{req}");
+        }
+        assert_eq!(
+            req["thinking_sampling"].is_object(),
+            phase == "ThinkingBody"
+        );
+    }
+
+    let consume_reqs: Vec<_> = requests
+        .iter()
         .filter(|r| r["op"] == "consume_token")
         .collect();
-    assert_eq!(step_reqs.len(), 6);
-    assert_eq!(consume_reqs.len(), 6);
-    assert_eq!(
-        consume_reqs[4]["bank"],
-        serde_json::json!("ModePayload:Probe")
-    );
-    assert_eq!(consume_reqs[5]["bank"], serde_json::json!("Base"));
-    assert!(step_reqs[0]["grammar_spec"].is_object());
-    assert!(step_reqs[1]["grammar_spec"].is_null());
-    assert!(step_reqs[2]["grammar_spec"].is_object());
-    assert!(step_reqs[3]["grammar_spec"].is_null());
-    assert!(step_reqs[4]["grammar_spec"].is_object());
-    assert!(step_reqs[5]["grammar_spec"].is_null());
+    let expected_consumes = [
+        (248069, "ThinkingStance"),
+        (74636, "OrientTrunk"),
+        (60, "OrientTrunk"),
+        (1001, "ModePlan:Probe"),
+        (198, "ModePlan:Probe"),
+        (2001, "ModePayload:Probe"),
+        (198, "Base"),
+    ];
+    assert_eq!(consume_reqs.len(), expected_consumes.len());
+    for (req, (token_id, bank)) in consume_reqs.into_iter().zip(expected_consumes) {
+        assert_eq!(req["token_id"], token_id);
+        assert_eq!(req["bank"], bank);
+    }
 
     worker.set_capture_layer(Some(22));
     let layer = portia_core::LayerIndex(22);
@@ -272,18 +392,31 @@ with open(log_path, "w", encoding="utf-8") as log_f:
             CartridgeBank::OrientTrunk,
             PenOwner::HarnessPen,
             portia_core::NormalizedWireChunk::normalize(
-                "<|im_start|>assistant\n<think>\n[MODE:", None,
+                portia_core::relay::POST_THINK_MODE_OPEN_FRAMING,
+                None,
             ),
             portia_core::KvPrefillDisposition::AppendIntraTurnKv,
             &CaptureRequest::none(),
         )
         .unwrap();
     assert_eq!(prefill.captured_layers[&layer].pre_mlp, [22.0, 0.25, -0.5]);
-    let sampled = worker.sample_token(
-        CartridgeBank::OrientTrunk, PenOwner::RouterPen, RelayPhase::ModeLabel, None, None, None,
-    ).unwrap();
-    let consumed = worker.consume_token(
-        CartridgeBank::OrientTrunk, PenOwner::RouterPen, sampled.token_id, &CaptureRequest::none(),
-    ).unwrap();
+    let sampled = worker
+        .sample_token(
+            CartridgeBank::OrientTrunk,
+            PenOwner::RouterPen,
+            RelayPhase::ModeLabel,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    let consumed = worker
+        .consume_token(
+            CartridgeBank::OrientTrunk,
+            PenOwner::RouterPen,
+            sampled.token_id,
+            &CaptureRequest::none(),
+        )
+        .unwrap();
     assert_eq!(consumed.captured_layers[&layer].pre_mlp, [22.0, 0.75, 1.25]);
 }

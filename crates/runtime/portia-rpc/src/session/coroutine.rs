@@ -112,6 +112,7 @@ impl ManagedSqlSession {
             machine: EpisodeMachine::new(user_prompt, config),
             db_version_before,
             recorded_span_cursor: 0,
+            settled_span_cursor: 0,
             task_mounted_banks: Vec::new(),
         };
         self.task_count += 1;

@@ -56,8 +56,6 @@ class Slot:
         self.target_finishes_turn = False
         self.teacher_header = deque()
         self.teacher_payload = deque()
-        self.last_sampler_mask = None
-        self.require_boundary = False
 
 
 class CheckpointWorker:
@@ -187,7 +185,6 @@ class CheckpointWorker:
             scores = self.shape_logits
         scores = self.sampling_vocabulary.mask_logits(scores, phase=req.get("phase"))
         sampler_mask = np.packbits(torch.isfinite(scores).numpy(), bitorder="little").tobytes()
-        slot.last_sampler_mask = sampler_mask
         event.update(sampler_mask_sha256=store_blob(self.root / "sampler_masks", ".bin", sampler_mask),
                      sampler_admitted_count=int.from_bytes(sampler_mask, "little").bit_count(),
                      sampler_chosen_allowed=bool(sampler_mask[tid // 8] & (1 << (tid % 8))),
@@ -216,7 +213,7 @@ class CheckpointWorker:
         if phase == "PlanBody":
             return self.encode(" " + turn["plan"].strip() + "\n"), False
         if phase == "ThinkingBody":
-            return self.encode(turn["plan"]) + self.encode("</think>"), False
+            return self.encode(turn["thinking"]) + self.encode("</think>"), False
         if phase != "PayloadBody":
             raise ValueError(f"unexpected sample phase {phase}")
         body, close = turn["payload"], "\n" + turn["close"]
@@ -235,10 +232,7 @@ class CheckpointWorker:
         key = (req["bank"], req["phase"])
         if slot.last_sample:
             raise ValueError("sample before prior token acknowledgment")
-        if slot.require_boundary and slot.span == key and req.get("grammar_spec") is None:
-            raise ValueError("continued prior grammar after a healed protocol boundary")
         if slot.span != key or req.get("grammar_spec") is not None:
-            slot.require_boundary = False
             slot.span = key
             self.mount(slot, req)
             ids, slot.target_finishes_turn = self.target(req)
@@ -274,16 +268,7 @@ class CheckpointWorker:
                 event["sample_bank"] = slot.span[0]
                 event["consume_kind"] = "sample_ack"
                 if consumed != event["sampled_id"]:
-                    original = self.bytes_for([event["sampled_id"]])
-                    healed = self.bytes_for([consumed])
-                    # This fixture proposes only the explicit public decision. Its supported
-                    # ID substitution is the relay's PlanBody double-newline boundary repair.
-                    if not (phase == "PlanBody" and original == b"\n\n" and healed == b"\n"):
-                        raise ValueError(f"sample/consume substitution {event['sampled_id']} -> {consumed} in {phase}")
-                    if not (slot.last_sampler_mask[consumed // 8] & (1 << (consumed % 8))):
-                        raise ValueError("healed newline was outside the pre-sample mask")
-                    event["consume_kind"] = "healed_plan_newline"
-                    slot.require_boundary = True
+                    raise ValueError(f"sample/consume substitution {event['sampled_id']} -> {consumed} in {phase}")
                 if completed:
                     self.turn_index += 1
             else:

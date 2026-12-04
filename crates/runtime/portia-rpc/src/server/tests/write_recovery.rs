@@ -21,7 +21,7 @@ fn post_approve_generation_and_reset_failures_preserve_committed_write_in_next_c
         format!(
             r#"import json, pathlib, sys
 def turn(m_tid, m_str, p_tid, plan, y_tid, pay, tag):
-    return [(m_tid, f" {{m_str}}", [m_tid]), (60, "]", [60]), (p_tid, f"{{plan}}\n", [p_tid, 198]), (y_tid, pay, [y_tid]), (198, f"\n{{tag}}", [198, 523])]
+    return [(m_tid, f" {{m_str}}", [m_tid]), (60, "]", [60]), (p_tid, f" {{plan}}\n", [p_tid, 198]), (y_tid, pay, [y_tid]), (198, f"\n{{tag}}", [198, 523])]
 
 SCRIPT = [
     turn(74636, "Probe", 100, "Probe ledger.", 200, "DESCRIBE ledger;", "</sql>"),
@@ -47,14 +47,20 @@ for line in sys.stdin:
     elif op == "begin_task":
         t_idx = k_idx = 0
         fail_next_sample = False
-        resp = {{"status": "prefilled", "token_ids": []}}
+        resp = {{"status": "prefilled", "token_ids": [tid for batch in req.get("token_batches", []) for tid in batch] if req.get("token_batches") else []}}
     elif op == "prefill":
         pathlib.Path({prefill_log:?}).open("a").write(json.dumps([text, req["reset_kv"]]) + "\n")
         if "fail before SQL" in text:
             fail_next_sample = True
         if "<tool_response>\nUPDATE 1 (APPLIED)\n</tool_response>" in text:
             fail_next_sample = True
-        resp = {{"status": "prefilled", "token_ids": [1, 2]}}
+        resp = {{"status": "prefilled", "token_ids": [tid for batch in req.get("token_batches", []) for tid in batch] if req.get("token_batches") else [1, 2]}}
+    elif op == "generate_raw_tokens":
+        resp = {{"status": "unknown_op", "op": "generate_raw_tokens"}}
+    elif op == "clone_kv_slot":
+        resp = {{"status": "kv_slot_cloned", "src_kv_slot": req["src_kv_slot"], "dst_kv_slot": req["dst_kv_slot"], "existed": True}}
+    elif op == "sample_token" and req.get("phase") == "ThinkingBody":
+        resp = {{"status": "sampled_token", "token_id": 248069, "token_piece": "</think>"}}
     elif op == "sample_token":
         if fail_next_sample:
             resp = {{"status": "error", "message": "synthetic post-approve generation crash"}}
@@ -69,7 +75,7 @@ for line in sys.stdin:
     elif op == "drop_kv_slot":
         resp = {{"status": "kv_slot_dropped", "kv_slot": req.get("kv_slot", "default"), "existed": True}}
     else:
-        resp = {{"status": "prefilled", "token_ids": []}}
+        resp = {{"status": "prefilled", "token_ids": [tid for batch in req.get("token_batches", []) for tid in batch] if req.get("token_batches") else []}}
     print(json.dumps(resp), flush=True)
 "#,
         ),
@@ -220,7 +226,7 @@ def turn(mode_tid, mode_str, plan, payload, close_tag):
     return [
         (mode_tid, f" {{mode_str}}", [mode_tid]),
         (60, "]", [60]),
-        (1001, f"{{plan}}\n", [1001, 198]),
+        (1001, f" {{plan}}\n", [1001, 198]),
         (2001, payload, [2001]),
         (198, f"\n{{close_tag}}", [198, 523]),
     ]
@@ -274,9 +280,15 @@ for line in sys.stdin:
     elif op in ("reset_session", "begin_task"):
         t_idx = 0
         tok_idx = 0
-        resp = {{"status": "prefilled", "token_ids": []}}
+        resp = {{"status": "prefilled", "token_ids": [tid for batch in req.get("token_batches", []) for tid in batch] if req.get("token_batches") else []}}
     elif op == "prefill":
-        resp = {{"status": "prefilled", "token_ids": [11, 12]}}
+        resp = {{"status": "prefilled", "token_ids": [tid for batch in req.get("token_batches", []) for tid in batch] if req.get("token_batches") else [11, 12]}}
+    elif op == "generate_raw_tokens":
+        resp = {{"status": "unknown_op", "op": "generate_raw_tokens"}}
+    elif op == "clone_kv_slot":
+        resp = {{"status": "kv_slot_cloned", "src_kv_slot": req["src_kv_slot"], "dst_kv_slot": req["dst_kv_slot"], "existed": True}}
+    elif op == "sample_token" and req.get("phase") == "ThinkingBody":
+        resp = {{"status": "sampled_token", "token_id": 248069, "token_piece": "</think>"}}
     elif op == "sample_token":
         if req.get("phase") in ("ModeLabel", "mode_label") and req.get("grammar_spec") is not None:
             mask_log.open("a").write(json.dumps({{"turn": t_idx, "grammar": req.get("grammar_spec")}}) + "\n")

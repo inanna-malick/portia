@@ -1,10 +1,11 @@
 """Run a public-state test policy over the production Portia stdio worker protocol."""
 import argparse
+import copy
 import json
 import os
 from pathlib import Path
 import sys
-from wire import PAYLOAD, PublicSession, canonical, digest, evidence_key, store
+from wire import HARNESS, MESSAGE_END, PAYLOAD, PublicSession, canonical, digest, evidence_key, store
 
 
 # The test worker serializes the bytes it actually displayed. The matched
@@ -30,7 +31,7 @@ def restore(session, pen, batches, archive, checkpoint):
         text = checkpoint.decode(tokens)
         session.track_public_ids(pen, tokens)
         session.prefill(pen, text, replayed=True)
-        if pen != PAYLOAD or not text.endswith(">"):
+        if session.settling or pen != HARNESS or not text.endswith(MESSAGE_END + "\n"):
             continue
         pointer = archive / (session.prefix_hash.hexdigest() + ".receipt")
         if pointer.exists():
@@ -76,13 +77,34 @@ def main():
     for line in sys.stdin:
         req = json.loads(line)
         op = req["op"]
-        slot = req.get("kv_slot", "")
+        slot = req.get("kv_slot") or "default"
         session = sessions.setdefault(slot, PublicSession())
         if req.get("reset_kv"):
             session = sessions[slot] = PublicSession()
         reply = {"status": "prefilled", "token_ids": []}
         if op == "runtime_metadata":
             reply = {"status": "runtime_metadata", "provenance": {"requested_model": MODEL, "cartridge_mounted": False, "actual_model_loaded": False, "device": "cpu"}, "available_banks": []}
+        elif op == "clone_kv_slot":
+            src = req.get("src_kv_slot") or "default"
+            dst = req["dst_kv_slot"]
+            if src in sessions and src != dst:
+                if "__pre_turn_" in src:
+                    # Roll back delivered tokens. The public decision and its
+                    # pending observation still belong to this executing room.
+                    sessions[dst].settling = True
+                    sessions[dst].prefix_hash = sessions[src].prefix_hash.copy()
+                    sessions[dst].probe = copy.deepcopy(sessions[src].probe)
+                else:
+                    source = sessions[src]
+                    cloned = PublicSession()
+                    for key, value in vars(source).items():
+                        setattr(cloned, key, value.copy() if key == "prefix_hash" else copy.deepcopy(value))
+                    sessions[dst] = cloned
+            reply = {"status": "kv_slot_cloned", "existed": src in sessions,
+                     "src_kv_slot": src, "dst_kv_slot": dst}
+        elif op == "drop_kv_slot":
+            reply = {"status": "kv_slot_dropped", "kv_slot": slot,
+                     "existed": sessions.pop(slot, None) is not None}
         elif op == "reset_session":
             sessions[slot] = PublicSession()
         elif op in ("begin_task", "reset_task_state"):
@@ -91,6 +113,10 @@ def main():
             batches = req["token_batches"]
             restore(session, req["pen"], batches, history, checkpoint)
             reply["token_ids"] = [x for batch in batches for x in batch]
+            if session.settling and req["pen"] == HARNESS and checkpoint.decode(reply["token_ids"]).endswith(MESSAGE_END + "\n"):
+                if session.completed is not None:
+                    store_room(session, history)
+                session.settling = False
         elif op in ("prefill", "prefill_untraced"):
             text = req.get("text", "")
             session.prefill(req["pen"], text)
@@ -176,7 +202,6 @@ def main():
                                   "accepting": span.matcher.is_accepting()}
                     journal.write(json.dumps(receipt, ensure_ascii=False) + "\n")
                     if mode in ("Abstain", "Result"):
-                        store_room(session, history)
                         session.completed = session.snapshot()
                     session.choice = None
                 session.span = None

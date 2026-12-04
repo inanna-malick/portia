@@ -203,6 +203,7 @@ fn postthink_cold_and_warm_openers_match_live_sync_async_and_tape() {
                     for (id, piece) in header {
                         worker.samples.push_back((id, piece.to_owned(), vec![]));
                     }
+                    worker.samples.extend([(701, " Check.".into(), vec![]), (198, "\n".into(), vec![])]);
                     worker.samples.push_back((700, format!("{payload}\n</sql>"), vec![]));
                 }
                 worker
@@ -241,7 +242,7 @@ fn postthink_cold_and_warm_openers_match_live_sync_async_and_tape() {
                 |_, _| async { unreachable!() }, None,
             )).unwrap();
             let (span_env, span_receipt) = drive_episode_replay(
-                initial.clone(), &sync, Some(&family), |env, req| env.exec_step(req),
+                initial.clone(), &sync, &worker().provenance, |env, req| env.exec_step(req),
                 |_, _| unreachable!(),
             ).unwrap();
             assert_eq!(span_env, sync_env);
@@ -256,9 +257,10 @@ fn postthink_cold_and_warm_openers_match_live_sync_async_and_tape() {
 
 #[test]
 fn soft_post_budget_preserves_the_last_sample_and_one_harness_consume_in_all_drivers() {
-    use portia_core::bpe::TOKEN_THINK_CLOSE;
+    use portia_core::bpe::QwenThinkingTokens;
     use portia_core::relay::{GenerateRawTokensReply, GenerationStopReason};
-    let family: portia_core::ModelFamily = "Qwen/Qwen3.5-4B".parse().unwrap();
+    let family: portia_core::ModelFamily = "research/custom-qwen".parse().unwrap();
+    let controls = QwenThinkingTokens { think_close: 990, im_start: 991, im_end: 992, endoftext: 993 };
     let policy = BankResolutionPolicy::UnpatchedBaseTrunk;
     let prompt = "Inspect accounts.";
     for budget in [0, 1, 3] {
@@ -271,6 +273,7 @@ fn soft_post_budget_preserves_the_last_sample_and_one_harness_consume_in_all_dri
         let make_worker = |raw| {
             let mut worker = ScriptedWorker::new(policy.clone());
             worker.provenance.resolved_model_family = Some(family.clone());
+            worker.provenance.qwen_thinking_tokens = Some(controls);
             if raw && budget > 0 {
                 worker.raw_reply = Some(GenerateRawTokensReply {
                     emitted_token_ids: ids.clone(), text: "x".repeat(budget),
@@ -283,7 +286,8 @@ fn soft_post_budget_preserves_the_last_sample_and_one_harness_consume_in_all_dri
             for (id, text) in super::common::mode_tokens(Mode::Probe) {
                 worker.samples.push_back((id, text.into(), vec![]));
             }
-            worker.samples.push_back((700, "SHOW TABLES;\n</sql>".into(), vec![]));
+            worker.samples.extend([(701, " Check.".into(), vec![]), (198, "\n".into(), vec![])]);
+                    worker.samples.push_back((700, "SHOW TABLES;\n</sql>".into(), vec![]));
             worker
         };
         let env = QwenCoalgebraEnv::from(&MockDomainEnv::default()).prepare_for_session(config.reset_policy);
@@ -308,11 +312,15 @@ fn soft_post_budget_preserves_the_last_sample_and_one_harness_consume_in_all_dri
             assert!(close.thinking_budget_forced);
             assert_eq!((close.pen, close.producer_bank, close.requested_bank, close.resolved_bank),
                 (PenOwner::HarnessPen, None, CartridgeBank::ThinkingStance, CartridgeBank::Base));
-            assert_eq!(close.token_ids, [TOKEN_THINK_CLOSE]);
-            let replay = |spans: &[_]| drive_episode_replay(init.clone(), spans, Some(&family),
+            assert_eq!(close.token_ids, [controls.think_close]);
+            let replay = |spans: &[_]| drive_episode_replay(init.clone(), spans, &make_worker(raw).provenance,
                 |env, req| env.exec_step(req), |_, _| unreachable!());
             assert_eq!(replay(&spans).unwrap().0, sync.0);
             let mut tampered = spans.clone();
+            let forced = tampered.iter_mut().find(|s| s.thinking_budget_forced).unwrap();
+            forced.token_ids[0] = portia_core::bpe::TOKEN_THINK_CLOSE;
+            assert!(replay(&tampered).is_err());
+            let mut tampered = spans;
             tampered.iter_mut().find(|s| s.thinking_budget_forced).unwrap().thinking_budget_forced = false;
             assert!(replay(&tampered).is_err());
         }
@@ -359,7 +367,8 @@ fn postthink_raw_batch_replays_exact_ids_and_enforces_the_thinking_budget() {
         for (id, piece) in super::common::mode_tokens(Mode::Probe) {
             worker.samples.push_back((id, piece.to_owned(), vec![]));
         }
-        worker.samples.push_back((700, "SHOW TABLES;\n</sql>".into(), vec![]));
+        worker.samples.extend([(701, " Check.".into(), vec![]), (198, "\n".into(), vec![])]);
+                    worker.samples.push_back((700, "SHOW TABLES;\n</sql>".into(), vec![]));
         let (_, receipt, wire) = drive_episode_with_worker(
             &mut live_env, &mut worker, prompt, config.clone(), None, |_, _| unreachable!(), |_| {},
         ).unwrap();
@@ -374,10 +383,10 @@ fn postthink_raw_batch_replays_exact_ids_and_enforces_the_thinking_budget() {
                 env.clone(), build_initial_qwen_prefill(prompt, config.reset_policy, &policy),
                 config, policy.clone(),
             ).unwrap();
-            drive_episode_replay(initial, spans, Some(&family), |env, req| env.exec_step(req), |_, _| unreachable!())
+            drive_episode_replay(initial, spans, &worker.provenance, |env, req| env.exec_step(req), |_, _| unreachable!())
         };
         assert_eq!(receipt.provenance, worker.provenance);
-        // A span tape carries the checkpoint family for the relay, while the live runner
+        // Span replay reads the checkpoint controls from provenance, while the live runner
         // adds its worker handshake to the summary after the shared episode completes.
         let replay_receipt = portia_runtime::SessionSummaryReceipt {
             provenance: RuntimeProvenance::default(),
@@ -555,7 +564,7 @@ proptest! {
         let (span_env, span_receipt) = drive_episode_replay(
             initial_step,
             &sync_spans,
-            sync_receipt.provenance.protocol_family().as_ref(),
+            &sync_receipt.provenance,
             |env, req| env.exec_step(req),
             |_, _| {
                 let r = if replay_ask_count == 0 {

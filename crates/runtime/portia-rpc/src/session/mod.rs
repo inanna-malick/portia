@@ -210,7 +210,7 @@ impl ManagedSqlSession {
             "yolo": self.driver.is_yolo(),
             "shared_worker_sessions": self.worker.shared_session_count(),
             "state": self.state.status(),
-            "total_tokens_in_kv": self.ledger.total_context_tokens,
+            "total_tokens_in_kv": self.ledger.settled_token_count,
             "task_count": self.task_count,
             "db_version": self.driver.db_version(),
         })

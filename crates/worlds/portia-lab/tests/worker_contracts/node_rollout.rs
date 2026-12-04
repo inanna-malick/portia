@@ -104,7 +104,7 @@ for line in sys.stdin:
         captured_sites: Default::default(),
     };
     let bank = "a".repeat(64);
-    let sealed = RecordedSqlRoom::seal(&receipt, &source, vec![input], &bank)?;
+    let sealed = RecordedSqlRoom::seal(&receipt, &source, vec![input.clone()], vec![input], &bank)?;
     assert!(sealed.verify(&receipt, &source, &"b".repeat(64)).is_err());
     sealed.verify(&receipt, &source, &bank)?;
     sealed.verify(&receipt, &remote, &bank)?;
@@ -117,6 +117,9 @@ for line in sys.stdin:
     let mut different = sealed.clone();
     different.spans[0].token_ids[0] += 1;
     assert!(different.verify(&receipt, &source, &bank).is_err());
+    let mut tampered_settled = sealed.clone();
+    tampered_settled.settled_spans[0].token_ids[0] += 1;
+    assert!(tampered_settled.verify(&receipt, &source, &bank).is_err());
     let mut replaced = receipt.clone();
     replaced.turns[0].plan.push('!');
     assert!(sealed.verify(&replaced, &source, &bank).is_err());
@@ -169,7 +172,7 @@ fn check_historical_qwen_bank_aliases(
         // An unrelated mislabeled bank cannot be accepted as a legacy alias.
         span(3, RelayPhase::ModeLabel, None, orient, probe, probe),
     ];
-    let seal = RecordedSqlRoom::seal(receipt, measured, original.to_vec(), bank)?;
+    let seal = RecordedSqlRoom::seal(receipt, measured, original.to_vec(), Vec::new(), bank)?;
     let inventory = BTreeSet::from([CartridgeBank::ThinkingStance, read]);
     let policy = BankResolutionPolicy::MeasuredManifest(inventory.clone());
     let physical = replay_spans(&seal, receipt, measured, bank, &policy)?;
@@ -215,7 +218,7 @@ fn check_forced_close_reporting(
         ..historical.spans[0].clone()
     };
     let spans = vec![forced(receipt.depth), forced(receipt.depth + receipt.turns.len())];
-    let seal = RecordedSqlRoom::seal(&receipt, &source, spans.clone(), bank)?;
+    let seal = RecordedSqlRoom::seal(&receipt, &source, spans.clone(), Vec::new(), bank)?;
     seal.verify(&receipt, &source, bank)?;
 
     receipt.verdict = NodeEvalVerdict::Failed { failure: portia_nursery::procedural_sql::OracleFailure::Aborted("payload cap".into()) };
@@ -229,16 +232,16 @@ fn check_forced_close_reporting(
     assert_eq!(overall.thinking_budget_forced_turns_by_verdict.values().sum::<usize>(), 3);
 
     receipt.depth = 2;
-    assert!(RecordedSqlRoom::seal(&receipt, &source, spans.clone(), bank).is_err());
+    assert!(RecordedSqlRoom::seal(&receipt, &source, spans.clone(), Vec::new(), bank).is_err());
     receipt.unfinished_thinking_budget_forced = true;
     receipt.turns[0].thinking_budget_forced = false;
-    assert!(RecordedSqlRoom::seal(&receipt, &source, spans.clone(), bank).is_err());
+    assert!(RecordedSqlRoom::seal(&receipt, &source, spans.clone(), Vec::new(), bank).is_err());
     receipt.turns[0].thinking_budget_forced = true;
     let mut corrupt = spans.clone();
     corrupt[0].token_ids = vec![rollout_source_identity(&source).2 + 1];
-    assert!(RecordedSqlRoom::seal(&receipt, &source, corrupt, bank).is_err());
+    assert!(RecordedSqlRoom::seal(&receipt, &source, corrupt, Vec::new(), bank).is_err());
     let mut corrupt = spans;
     corrupt[0].pen = PenOwner::PayloadPen;
-    assert!(RecordedSqlRoom::seal(&receipt, &source, corrupt, bank).is_err());
+    assert!(RecordedSqlRoom::seal(&receipt, &source, corrupt, Vec::new(), bank).is_err());
     Ok(())
 }

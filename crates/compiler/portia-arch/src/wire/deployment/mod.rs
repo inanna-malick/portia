@@ -30,7 +30,6 @@ fn hash_record(domain: &[u8], value: &impl Serialize) -> Result<String, V2Compil
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BankProtocol {
-    QwenPreThinkWithPlan,
     QwenPostThinkDirect,
     InklingExo,
 }
@@ -41,10 +40,7 @@ impl BankProtocol {
         match family {
             ModelFamily::Inkling2Mini => Some(Self::InklingExo),
             ModelFamily::Qwen3 { .. } | ModelFamily::Qwen3_5 { .. } => {
-                Some(match family.default_qwen_wire_style() {
-                    portia_core::QwenTurnWireStyle::PreThinkWithPlan => Self::QwenPreThinkWithPlan,
-                    portia_core::QwenTurnWireStyle::PostThinkDirect => Self::QwenPostThinkDirect,
-                })
+                Some(Self::QwenPostThinkDirect)
             }
             ModelFamily::CustomRepo(_) => None,
         }
@@ -59,7 +55,7 @@ impl BankProtocol {
                 set.extend(ExoChannel::ALL.map(B::ExoPayload));
                 set.extend(ExoChannel::ALL.map(B::ExoPlan));
             }
-            Self::QwenPreThinkWithPlan | Self::QwenPostThinkDirect => {
+            Self::QwenPostThinkDirect => {
                 set.extend(
                     [
                         PrefillSegmentKind::User,
@@ -69,11 +65,8 @@ impl BankProtocol {
                     .map(B::PrefillSegment),
                 );
                 set.extend(Mode::ALL.map(B::ModePayload));
-                if self == Self::QwenPreThinkWithPlan {
-                    set.extend(Mode::ALL.map(B::ModePlan));
-                } else {
-                    set.insert(B::ThinkingStance);
-                }
+                set.extend(Mode::ALL.map(B::ModePlan));
+                set.insert(B::ThinkingStance);
             }
         }
         set

@@ -7,7 +7,7 @@ fn resolve_default_worker_command_supports_08b_4b_and_27b_models_and_cartridge_o
     let cmd_08b_base = resolve_default_worker_command("0.8b-base", None).unwrap();
     assert!(cmd_08b_base.contains("portia_qwen_stdio_worker.py"));
     assert!(cmd_08b_base.contains("--model-path Qwen/Qwen3.5-0.8B-Base"));
-    assert!(cmd_08b_base.contains("portia_v3_unified_cartridge_08b_base.json"));
+    assert!(cmd_08b_base.contains("--cartridge-json none"));
     assert!(resolve_default_worker_command("0.8b", None)
         .unwrap_err()
         .downcast_ref::<model_identity::ModelIdentityError>()

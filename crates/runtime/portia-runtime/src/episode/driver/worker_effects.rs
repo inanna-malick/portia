@@ -14,12 +14,10 @@ pub(super) fn execute_worker_prefill<W: WorkerTransport + ?Sized>(
             SessionResetPolicy::PreserveWarmSessionKv => worker.reset_task_state()?,
         }
     }
-    let model_family = if is_task_open {
-        worker.provenance().protocol_family()
-            .filter(|family| family.is_qwen3() || family.is_qwen3_5())
-    } else {
-        None
-    };
+    let provenance = is_task_open.then(|| worker.provenance());
+    let model_family = provenance.as_ref().and_then(|p| p.protocol_family())
+        .filter(|family| family.is_qwen3() || family.is_qwen3_5());
+    let qwen_thinking_tokens = provenance.and_then(|p| p.qwen_thinking_tokens);
     if req.token_batches.is_empty() {
         let out = worker.prefill(
             req.resolved_bank,
@@ -30,6 +28,7 @@ pub(super) fn execute_worker_prefill<W: WorkerTransport + ?Sized>(
         )?;
         Ok(PrefillReply {
             model_family,
+            qwen_thinking_tokens,
             token_ids: out.token_ids,
             captured_layers: out.captured_layers,
             captured_sites: out.captured_sites,
@@ -44,6 +43,7 @@ pub(super) fn execute_worker_prefill<W: WorkerTransport + ?Sized>(
         let token_ids = req.token_batches.iter().flatten().copied().collect();
         Ok(PrefillReply {
             model_family,
+            qwen_thinking_tokens,
             token_ids,
             captured_layers: BTreeMap::new(),
             captured_sites: BTreeMap::new(),

@@ -60,9 +60,12 @@ fn rust_ast_hole_grammar_cartridge_and_active_span_cartridge_constrain_payload_b
     let mut relay = RelayMachine::new(portia_sql_types::lexer::sql_has_unclosed_quote);
     assert_eq!(
         relay.active_span_cartridge(&cartridge),
-        SpanCartridge::unconstrained(CartridgeBank::OrientTrunk)
+        SpanCartridge::unconstrained(CartridgeBank::Base)
     );
     relay.flush_harness_prefill(|_| vec![1]).unwrap();
+    assert_eq!(relay.phase(), RelayPhase::ThinkingBody);
+    relay.force_thinking_close().unwrap();
+    relay.flush_harness_prefill(|_| vec![4]).unwrap();
     assert_eq!(relay.phase(), RelayPhase::ModeLabel);
     assert_eq!(
         relay.active_span_cartridge(&cartridge),

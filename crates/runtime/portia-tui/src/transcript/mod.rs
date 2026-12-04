@@ -56,6 +56,17 @@ impl TranscriptLine {
     }
 }
 
+fn append_thinking_lines(out: &mut Vec<TranscriptLine>, heading: &str, thinking: &str) {
+    let sanitized = portia_rpc::sanitize_terminal_text(thinking);
+    for (index, line) in sanitized.trim().lines().enumerate() {
+        let prefix = if index == 0 { heading } else { "    " };
+        out.push(TranscriptLine::wrapped(vec![
+            MixedTextContent::new(prefix).color(Color::Grey),
+            MixedTextContent::new(line).color(Color::Grey).italic(),
+        ]));
+    }
+}
+
 pub(super) fn normalize_plan_text(plan: &str) -> String {
     let cleaned = portia_rpc::sanitize_terminal_text(&strip_wire_route_tags(plan));
     if cleaned.trim().is_empty() {

@@ -1,8 +1,8 @@
 use super::*;
 use lark_bpe_proptest::TokenizerHarness;
-use portia_core::relay::{BankResolutionPolicy, QwenTurnWireStyle, TypedTurnAction};
+use portia_core::relay::{BankResolutionPolicy, TypedTurnAction};
 use portia_core::{CartridgeBank, KvPrefillDisposition};
-use portia_runtime::{emit_replay_spans_for_episode_with_style, SessionEvent};
+use portia_runtime::{emit_replay_spans_for_episode, SessionEvent};
 use portia_sql::{session::LiveSqlSessionDriver, SqlxMultiDbBackend};
 
 const LOOKUP: &str = "SELECT qty FROM inventory WHERE id = 6;";
@@ -13,7 +13,7 @@ fn replay(
     disclose: bool,
     sql: &str,
 ) -> Vec<EpisodeWireSpan> {
-    replay_at_size(tokenizer, swap, disclose, sql, 12, QwenTurnWireStyle::PreThinkWithPlan)
+    replay_at_size(tokenizer, swap, disclose, sql, 12)
 }
 
 fn replay_at_size(
@@ -22,7 +22,6 @@ fn replay_at_size(
     disclose: bool,
     sql: &str,
     rows: u16,
-    style: QwenTurnWireStyle,
 ) -> Vec<EpisodeWireSpan> {
     let backend = SqlxMultiDbBackend::open_in_memory().unwrap();
     backend
@@ -58,6 +57,7 @@ fn replay_at_size(
         SessionEvent {
             mode,
             route: mode.route_tag(),
+            thinking: String::new(),
             plan: String::from("Check the current state."),
             payload: payload.into(),
             action: TypedTurnAction::parse_for_mode(mode, payload).unwrap(),
@@ -66,13 +66,12 @@ fn replay_at_size(
         }
     })
     .collect();
-    let mut spans = emit_replay_spans_for_episode_with_style(
+    let mut spans = emit_replay_spans_for_episode(
         0,
         "How many are left on line six?",
         KvPrefillDisposition::ResetSessionKv,
         &events,
         &BankResolutionPolicy::AllRequestedMounted,
-        style,
     )
     .unwrap();
     for span in &mut spans {
@@ -115,8 +114,8 @@ fn exercise(tokenizer: &TokenizerHarness) {
         "different target SQL"
     );
     let mut bank_leak = right.clone();
-    bank_leak[1].resolved_bank = CartridgeBank::Base;
-    assert!(matches!(verify(&bank_leak), Err(super::ForkRejection::PriorSpanDiffers { span: 1 })));
+    bank_leak[2].resolved_bank = CartridgeBank::Base;
+    assert!(matches!(verify(&bank_leak), Err(super::ForkRejection::PriorSpanDiffers { span: 2 })));
     let mut token_leak = right.clone();
     token_leak[0].token_ids.pop();
     assert!(verify(&token_leak).is_err());
@@ -134,14 +133,14 @@ fn exercise(tokenizer: &TokenizerHarness) {
     });
     assert_eq!(digest(&private_change), digest(&left[target]));
     assert_ne!(digest(&left[target]), digest(&right[target]));
-    assert_ne!(digest(&bank_leak[1]), digest(&right[1]));
+    assert_ne!(digest(&bank_leak[2]), digest(&right[2]));
     let mut late = left.clone();
     late.extend_from_slice(&right[target..]);
     assert!(verify(&late).is_err());
     let mut partial = [left.clone(), right.clone()];
     for history in &mut partial {
         // Remove SHOW TABLES and its response from BOTH tapes.
-        history.drain(1..6);
+        history.drain(1..7);
     }
     assert!(verify_observation_fork(
         tokenizer,
@@ -177,18 +176,18 @@ fn database_replay_rejects_earlier_differences_in_words_tokens_banks_or_query() 
 }
 
 #[test]
-fn observation_fork_rejects_an_identical_prior_thought_with_a_different_close_owner() {
+fn observation_fork_rejects_a_different_prior_plan_producer() {
     let tokenizer = TokenizerHarness::synthetic_byte_bpe(&[b"</think>".to_vec()], b"<eos>").unwrap();
-    let replay = |swap| replay_at_size(&tokenizer, swap, false, LOOKUP, 12, QwenTurnWireStyle::PostThinkDirect);
+    let replay = |swap| replay_at_size(&tokenizer, swap, false, LOOKUP, 12);
     let left = replay(false);
     let mut right = replay(true);
     let target = left.len() - 1;
     let warrants = [(Mode::Ask, None), (Mode::Write, None)];
     assert!(verify_observation_fork(&tokenizer, &left, &right, target, warrants).is_ok());
-    let thought = right.iter().position(|s| s.requested_bank == CartridgeBank::ThinkingStance).unwrap();
-    right[thought].thinking_budget_forced = true;
+    let plan = right.iter().position(|s| matches!(s.requested_bank, CartridgeBank::ModePlan(_))).unwrap();
+    right[plan].producer_bank = Some(CartridgeBank::Base);
     assert!(matches!(verify_observation_fork(&tokenizer, &left, &right, target, warrants),
-        Err(ForkRejection::PriorSpanDiffers { span }) if span == thought));
+        Err(ForkRejection::PriorSpanDiffers { span }) if span == plan));
 }
 
 #[test]
@@ -264,7 +263,7 @@ fn joint_shrinker_replays_both_arms_and_requires_the_original_failure_and_warran
             assert_eq!(count, candidates[1].operational_rows.get());
             visited.push(count);
             Ok(Some([false, true].map(|swap| {
-                let trace = replay_at_size(&tokenizer, swap, swap && count == 6, LOOKUP, count, QwenTurnWireStyle::PreThinkWithPlan);
+                let trace = replay_at_size(&tokenizer, swap, swap && count == 6, LOOKUP, count);
                 (trace, swap && count != 7, count)
             })))
         },
@@ -348,7 +347,7 @@ fn shrink_replay_requires_original_tape_and_keeps_the_identified_model_failure()
             operational_rows: NonZeroU16::new(rows).unwrap(),
         },
         warrant: (Mode::Result, Some(ResultRowPresence::NonEmpty)),
-        history_spans: replay_at_size(&tokenizer, alternative, false, LOOKUP, rows, QwenTurnWireStyle::PreThinkWithPlan),
+        history_spans: replay_at_size(&tokenizer, alternative, false, LOOKUP, rows),
     };
     let source = build(12, false);
     assert!(shrink_replay::retained(&source, &build(12, false)));

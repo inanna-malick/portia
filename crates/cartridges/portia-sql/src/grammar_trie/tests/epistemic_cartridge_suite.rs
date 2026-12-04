@@ -661,8 +661,10 @@ fn sqlite_lark_specialization_compiles_and_legal_mode_set_mounts_in_relay() {
     let mut relay = RelayMachine::new(portia_sql_types::lexer::sql_has_unclosed_quote);
     assert_eq!(
         relay.active_span_cartridge(&grammar),
-        SpanCartridge::unconstrained(CartridgeBank::OrientTrunk)
+        SpanCartridge::unconstrained(CartridgeBank::Base)
     );
+    relay.flush_harness_prefill(|_| vec![1]).unwrap();
+    relay.force_thinking_close().unwrap();
     relay.flush_harness_prefill(|_| vec![1]).unwrap();
     assert_eq!(relay.phase(), RelayPhase::ModeLabel);
     verify_mode_label_span(relay.active_span_cartridge(&grammar), &Mode::ALL);
@@ -900,6 +902,8 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
     }
 
     let mut relay = RelayMachine::new(portia_sql_types::lexer::sql_has_unclosed_quote);
+    relay.flush_harness_prefill(|_| vec![1]).unwrap();
+    relay.force_thinking_close().unwrap();
     relay.flush_harness_prefill(|_| vec![1]).unwrap();
     verify_mode_label_span(
         relay.active_span_cartridge(&unprobed_unknown_catalog),

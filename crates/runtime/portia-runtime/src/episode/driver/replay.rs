@@ -172,7 +172,7 @@ fn demand_mismatch(kind: &str, field: &str, turn: usize, index: usize) -> Runtim
 pub fn drive_episode_replay<P, Obs, EnvState>(
     initial: EpisodeStep<P, Obs, EnvState>,
     recorded_spans: &[EpisodeWireSpan],
-    recorded_model_family: Option<&portia_core::ModelFamily>,
+    provenance: &crate::stdio_client::RuntimeProvenance,
     mut exec_fn: impl FnMut(EnvState, &ExecActionDemand<P>) -> Result<(EnvState, Obs)>,
     mut ask_handler: impl FnMut(&AskWidgetKind, &str) -> Result<SessionInterruptReply>,
 ) -> std::result::Result<(EnvState, SessionSummaryReceipt), RuntimeError>
@@ -217,8 +217,11 @@ where
                         span_cursor - 1
                     )));
                 }
+                let opening = span_cursor == 1 && cont.turn_cont.is_none();
                 let reply = PrefillReply {
-                    model_family: recorded_model_family.filter(|_| span_cursor == 1 && cont.turn_cont.is_none()).cloned(),
+                    model_family: opening.then(|| provenance.protocol_family()).flatten()
+                        .filter(|family| family.is_qwen3() || family.is_qwen3_5()),
+                    qwen_thinking_tokens: provenance.qwen_thinking_tokens.filter(|_| opening),
                     token_ids: rec.token_ids.clone(),
                     captured_layers: rec.captured_layers.clone(),
                     captured_sites: rec.captured_sites.clone(),

@@ -32,11 +32,11 @@ if cart_path and cart_path.lower() != "none":
     resolved_cart, mounted = str(p.resolve()), True
 
 SCRIPT_TURNS = [
-    [(74636, " Probe", [74636]), (60, "]", [60]), (1001, "Inspect schema.\n", [1001, 198]),
+    [(74636, " Probe", [74636]), (60, "]", [60]), (1001, " Inspect schema.\n", [1001, 198]),
      (2001, "DESCRIBE items;", [2001]), (198, "\n</sql>", [198, 523])],
-    [(4310, " Read", [4310]), (60, "]", [60]), (1002, "Read items.\n", [1002, 198]),
+    [(4310, " Read", [4310]), (60, "]", [60]), (1002, " Read items.\n", [1002, 198]),
      (2002, "SELECT id, name FROM items ORDER BY id", [2002]), (198, "\n</sql>", [198, 523])],
-    [(5536, " Result", [5536]), (60, "]", [60]), (1003, "Return summary.\n", [1003, 198]),
+    [(5536, " Result", [5536]), (60, "]", [60]), (1003, " Return summary.\n", [1003, 198]),
      (2003, '{"rows": [{"count": 1, "first": "hydrofoil"}], "summary": "Verified."}', [2003]), (198, "\n</result>", [198, 523])],
 ]
 turn_idx = tok_idx = 0
@@ -56,9 +56,17 @@ for line in sys.stdin:
         }}
     elif op in ("reset_session", "begin_task"):
         turn_idx = tok_idx = 0
-        resp = {"status": "prefilled", "token_ids": []}
+        resp = {"status": "prefilled", "token_ids": [tid for batch in req.get("token_batches", []) for tid in batch] if req.get("token_batches") else []}
     elif op == "prefill":
-        resp = {"status": "prefilled", "token_ids": [11, 12]}
+        resp = {"status": "prefilled", "token_ids": [tid for batch in req.get("token_batches", []) for tid in batch] if req.get("token_batches") else [11, 12]}
+    elif op == "generate_raw_tokens":
+        resp = {"status": "unknown_op", "op": "generate_raw_tokens"}
+    elif op == "clone_kv_slot":
+        resp = {"status": "kv_slot_cloned", "src_kv_slot": req["src_kv_slot"], "dst_kv_slot": req["dst_kv_slot"], "existed": True}
+    elif op == "drop_kv_slot":
+        resp = {"status": "kv_slot_dropped", "kv_slot": req["kv_slot"], "existed": True}
+    elif op == "sample_token" and req.get("phase") == "ThinkingBody":
+        resp = {"status": "sampled_token", "token_id": 248069, "token_piece": "</think>"}
     elif op == "sample_token":
         tid, piece, tids = SCRIPT_TURNS[turn_idx][tok_idx]
         tok_idx += 1
@@ -425,9 +433,10 @@ fn out_of_repo_cwd_and_fresh_clone_uv_sync_keep_rpc_stdout_pure_and_use_newly_sy
     assert!(String::from_utf8_lossy(&rpc_out.stderr).contains("NOISY_UV_STDOUT_BANNER"));
 
     // 2. Delete `.venv/bin/python` + `sentinel` and verify `portia-cli run` from `unrelated_cwd`
-    //    auto-discovers default cartridge + worker script AND runs `uv sync` BEFORE resolving `python_bin`!
+    //    auto-discovers the worker script without mounting the frozen Base cartridge.
     std::fs::remove_file(&synced_venv_py).unwrap();
     std::fs::remove_file(&sentinel).unwrap();
+    let run_trace = sandbox.path().join("run.jsonl");
     let run_out = Command::new(&installed_exe)
         .args([
             "run",
@@ -437,6 +446,8 @@ fn out_of_repo_cwd_and_fresh_clone_uv_sync_keep_rpc_stdout_pure_and_use_newly_sy
             "0.8b-base",
             "--prompt",
             "Count items.",
+            "--trace-jsonl",
+            run_trace.to_str().unwrap(),
         ])
         .current_dir(&unrelated_cwd)
         .env("PATH", &path_with_fake_uv)
@@ -457,6 +468,15 @@ fn out_of_repo_cwd_and_fresh_clone_uv_sync_keep_rpc_stdout_pure_and_use_newly_sy
         "FIRST_BOOT_VENV_USED"
     );
     assert!(String::from_utf8_lossy(&run_out.stdout).contains("hydrofoil"));
+    let trace = std::fs::read_to_string(run_trace).unwrap();
+    let trace: Vec<Value> = trace.lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let end = trace.iter().find(|record| record["event"] == "task_end").unwrap();
+    assert_eq!(end["receipt"]["provenance"]["cartridge_mounted"], false);
+    assert!(trace.iter().any(|record| record["event"] == "turn"
+        && record["settled_spans"].as_array().is_some_and(|spans| spans.len() == 5)));
+
 }
 
 #[test]

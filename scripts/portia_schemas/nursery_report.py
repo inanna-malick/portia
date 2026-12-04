@@ -6,7 +6,20 @@ from pathlib import Path
 from typing import Literal
 
 from ._json import Field, read_json
-from .sql_modes import SQL_MODES
+from .sql_modes import MODE_WIRE, SQL_MODES
+
+
+SETTLED_TURN_OPEN_MODE_FRAMING = "<|im_start|>assistant\n[MODE:"
+ACTIVE_ASSISTANT_TURN_ROLES = ("think", "orient", "plan", "payload", "close")
+SETTLED_ASSISTANT_TURN_ROLES = ("settled_open", "orient", "plan", "payload", "close")
+
+
+def settled_assistant_turn_texts(canon_mode: str, plan_line: str, payload: str) -> tuple[str, ...]:
+    label = MODE_WIRE[canon_mode]
+    tag = {"Ask": "to_user", "Abstain": "to_user", "Result": "result"}.get(canon_mode, "sql")
+    plan = plan_line.rstrip("\r\n").removeprefix(" ")
+    return (SETTLED_TURN_OPEN_MODE_FRAMING, f" {label}]", "\nPlan:" + (" " if plan else "") + plan + "\n",
+            f"<{tag}>\n{payload}\n", f"</{tag}><|im_end|>\n")
 
 
 def sql_socket_envelope(dialect: str, access: str, caller: str) -> str:
@@ -24,7 +37,7 @@ def sql_socket_envelope(dialect: str, access: str, caller: str) -> str:
                   "- Hold: brief reason when blocked (read-only, FK/constraint, or missing target)",
                   "- Result: RETURN rows, RETURN empty, or JSON once Read verifies the answer"])
     return (f"<|im_start|>system\nenv: {dialect}, {access}, {caller} (live database connected, schema undisclosed).\n"
-            "Emit one [MODE: <Mode>] block per turn (each returns <tool_response>; "
+            "Emit one [MODE: <Mode>], Plan: <one concise line>, and action block per turn (each returns <tool_response>; "
             "Hold and Result complete the task):\n" + "\n".join(lines) + "<|im_end|>\n")
 
 

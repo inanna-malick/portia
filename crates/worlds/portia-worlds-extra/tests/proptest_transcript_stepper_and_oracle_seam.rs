@@ -7,10 +7,60 @@ use portia_runtime::{
     validate_alternating_chatml_roles, BoxedEnvError, EpisodeObservation, ObservationWireChunk,
 };
 use portia_worlds_extra::rust_ast::offline_sweep::{
-    format_completed_assistant_turn_chunk, format_observation_wire_or_ok, NurseryTranscriptStepper,
-    FALLBACK_ERROR_OBSERVATION_WIRE, TURN_OPEN_SUFFIX,
+    format_observation_wire_or_ok, NurseryTranscriptStepper, FALLBACK_ERROR_OBSERVATION_WIRE,
 };
 use proptest::prelude::*;
+
+const ACTIVE_OPEN: &str = "<|im_start|>assistant\n<think>\n";
+const EXPECTED_FALLBACK: &str =
+    "<|im_start|>user\n<tool_response>\n{\"status\":\"ERROR\",\"error\":\"failed to serialize DriverObservation\"}\n</tool_response><|im_end|>\n";
+
+fn model_worker_turn(
+    resident: &mut String,
+    pending_user_wire: &str,
+    active_prefix: &str,
+    mode: Mode,
+    plan: &str,
+    payload: &str,
+) {
+    let pre_turn = active_prefix
+        .strip_suffix(ACTIVE_OPEN)
+        .expect("decision must open an active thought");
+    validate_alternating_chatml_roles(pre_turn).expect("history before thinking must alternate");
+    let (ancestry, delta) = pre_turn
+        .split_at_checked(resident.len())
+        .expect("worker cursor must align to a UTF-8 boundary");
+    assert_eq!(ancestry, resident.as_str());
+    assert_eq!(
+        delta, pending_user_wire,
+        "only the pending user envelope is new"
+    );
+    resident.push_str(delta);
+
+    // The worker drops the active thinking prefix and keeps only Decide + Act
+    // on commit. Model the wire independently of the stepper's formatter.
+    let (label, route) = match mode {
+        Mode::Probe => ("Probe", "sql"),
+        Mode::Read => ("Read", "sql"),
+        Mode::Write => ("Write", "sql"),
+        Mode::Ask => ("Ask", "to_user"),
+        Mode::Abstain => ("Hold", "to_user"),
+        Mode::Result => ("Result", "result"),
+    };
+    // Generated plans are already single-line. Preserve their recorded
+    // spaces, inserting the prefix space only when it is absent.
+    let (spacing, plan) = match plan {
+        "" | " " => ("", ""),
+        _ if plan.starts_with(' ') => ("", plan),
+        _ => (" ", plan),
+    };
+    use std::fmt::Write as _;
+    writeln!(
+        resident,
+        "<|im_start|>assistant\n[MODE: {label}]\nPlan:{spacing}{plan}\n<{route}>\n{payload}\n</{route}><|im_end|>"
+    )
+    .unwrap();
+}
 
 #[derive(Clone, Debug)]
 struct TestEpisodeObs {
@@ -96,6 +146,7 @@ fn arb_non_terminal_mode() -> impl Strategy<Value = Mode> {
 
 #[test]
 fn fallback_error_observation_wire_fails_closed_and_preserves_alternating_chatml() {
+    assert_eq!(FALLBACK_ERROR_OBSERVATION_WIRE, EXPECTED_FALLBACK);
     assert!(FALLBACK_ERROR_OBSERVATION_WIRE.contains("\"status\":\"ERROR\""));
     assert!(!FALLBACK_ERROR_OBSERVATION_WIRE.contains("\"status\":\"OK\""));
     let broken = TestEpisodeObs {
@@ -141,39 +192,20 @@ proptest! {
         validate_alternating_chatml_roles(&initial_user_wire)
             .expect("initial user block must validate");
 
+        let mut pending_user_wire = initial_user_wire.clone();
         let mut stepper = NurseryTranscriptStepper::new(initial_user_wire);
-        let mut simulated_prefilled_bytes = 0usize;
         let mut reconstructed_worker_kv = String::new();
 
         for (turn_idx, (mode, plan, payload, obs_cell, ok, force_wire_err)) in steps.iter().enumerate() {
             let (prompt_prefix, decided_mode, decided_plan, decided_payload) = stepper
                 .step_decision(turn_idx, &mut |_idx: usize, prefix: &str, _legal: &[Mode]| {
-                    let without_open = prefix
-                        .strip_suffix(TURN_OPEN_SUFFIX)
-                        .expect("step_decision prompt_prefix must end with TURN_OPEN_SUFFIX");
-                    validate_alternating_chatml_roles(without_open)
-                        .expect("prefix before TURN_OPEN_SUFFIX must have alternating ChatML roles");
-                    let delta = without_open
-                        .get(simulated_prefilled_bytes..)
-                        .expect("incremental worker delta must align on a valid UTF-8 boundary");
-                    if turn_idx > 0 {
-                        assert!(
-                            delta.starts_with("<|im_start|>user\n<tool_response>\n"),
-                            "turn {turn_idx} delta truncated <tool_response> header: {delta:?}"
-                        );
-                    }
-                    reconstructed_worker_kv.push_str(delta);
-                    reconstructed_worker_kv.push_str(TURN_OPEN_SUFFIX);
-                    let assistant_chunk =
-                        format_completed_assistant_turn_chunk(*mode, plan, payload);
-                    reconstructed_worker_kv.push_str(&assistant_chunk);
-                    simulated_prefilled_bytes =
-                        without_open.len() + TURN_OPEN_SUFFIX.len() + assistant_chunk.len();
+                    model_worker_turn(&mut reconstructed_worker_kv, &pending_user_wire,
+                        prefix, *mode, plan, payload);
                     (*mode, plan.clone(), payload.clone())
                 })
                 .expect("step_decision must succeed");
 
-            prop_assert!(prompt_prefix.ends_with(TURN_OPEN_SUFFIX));
+            prop_assert!(prompt_prefix.ends_with(ACTIVE_OPEN));
             let obs = TestEpisodeObs {
                 event_id: format!("ev_{turn_idx}"),
                 mode: decided_mode,
@@ -181,7 +213,10 @@ proptest! {
                 ok: *ok,
                 force_wire_err: *force_wire_err,
             };
-            let expected_obs_wire = format_observation_wire_or_ok(&obs);
+            pending_user_wire = match obs.format_wire_chunk() {
+                Ok(wire) => wire.as_ref().to_owned(),
+                Err(_) => EXPECTED_FALLBACK.to_owned(),
+            };
             stepper.append_assistant_and_observation(
                 decided_mode,
                 &decided_plan,
@@ -189,10 +224,8 @@ proptest! {
                 &obs,
             );
 
-            prop_assert_eq!(
-                stepper.transcript.len(),
-                simulated_prefilled_bytes + expected_obs_wire.len()
-            );
+            prop_assert_eq!(&stepper.transcript,
+                &format!("{reconstructed_worker_kv}{pending_user_wire}"));
             validate_alternating_chatml_roles(&stepper.transcript)
                 .expect("transcript after assistant + observation must have alternating ChatML roles");
         }
@@ -201,18 +234,8 @@ proptest! {
         let term_turn = steps.len();
         let (_prefix, mode, plan, payload) = stepper
             .step_decision(term_turn, &mut |_idx: usize, prefix: &str, _legal: &[Mode]| {
-                let without_open = prefix.strip_suffix(TURN_OPEN_SUFFIX).unwrap();
-                validate_alternating_chatml_roles(without_open).unwrap();
-                let delta = without_open
-                    .get(simulated_prefilled_bytes..)
-                    .expect("terminal turn delta must slice cleanly on UTF-8 boundary");
-                reconstructed_worker_kv.push_str(delta);
-                reconstructed_worker_kv.push_str(TURN_OPEN_SUFFIX);
-                reconstructed_worker_kv.push_str(&format_completed_assistant_turn_chunk(
-                    term_mode,
-                    &terminal_plan,
-                    &terminal_payload,
-                ));
+                model_worker_turn(&mut reconstructed_worker_kv, &pending_user_wire,
+                    prefix, term_mode, &terminal_plan, &terminal_payload);
                 (term_mode, terminal_plan.clone(), terminal_payload.clone())
             })
             .unwrap();

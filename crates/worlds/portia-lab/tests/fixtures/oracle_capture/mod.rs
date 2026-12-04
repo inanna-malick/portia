@@ -129,9 +129,9 @@ fn normalize_plan_lines_in_wire(wire: &str) -> String {
     while let Some(pos) = rest.find("]\nPlan:") {
         out.push_str(&rest[..pos + "]\nPlan:".len()]);
         let after = &rest[pos + "]\nPlan:".len()..];
-        if let Some(end_think) = after.find("\n</think>\n") {
-            out.push_str("\n</think>\n");
-            rest = &after[end_think + "\n</think>\n".len()..];
+        if let Some(end_think) = after.find('\n') {
+            out.push('\n');
+            rest = &after[end_think + 1..];
         } else {
             out.push_str(after);
             return out;
@@ -255,7 +255,8 @@ def token_bytes(tid):
 
 D = 80
 RULE_DIMS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 26, 27, 29]
-OPEN_CURSOR = "<|im_start|>assistant\n<think>\n[MODE:"
+THINK_OPEN = "<|im_start|>assistant\n<think>\n"
+OPEN_CURSOR = "</think>\n\n[MODE:"
 
 # Each synthetic piece has one stable byte meaning in both the worker and the checkpoint.
 # The test uses alternate BPE partitions for exact payloads and bytewise user prefills.
@@ -337,12 +338,12 @@ def normalize_plan_lines(wire):
             break
         out.append(rest[:pos + 7])
         after = rest[pos + 7:]
-        end_t = after.find("\n</think>\n")
+        end_t = after.find("\n")
         if end_t < 0:
             out.append(after)
             break
-        out.append("\n</think>\n")
-        rest = after[end_t + 10:]
+        out.append("\n")
+        rest = after[end_t + 1:]
     return "".join(out)
 
 def unit_vec(idx, scale=1.0):
@@ -385,6 +386,10 @@ for raw_line in sys.stdin:
     if op == "runtime_metadata":
         banks = ["OrientTrunk", "Prefill:User", "Prefill:ToolObs", "Prefill:Schema"] + [
             f"{bank}:{typed}" for bank in ("ModePlan", "ModePayload") for typed, _, _ in modes]
+        # The stance trial uses this fixture with stock weights in both arms.
+        # Other procedural callers still exercise measured non-Base banks.
+        if stance_marker is not None:
+            banks = []
         resp = {"status": "runtime_metadata", "executable_ready": True, "available_banks": banks,
                 "provenance": {"effective_tokenizer_sha256": exported_sha, "checkpoint_revision": exported_sha, "dtype": "float32",
                                "numerical_backend_sha256": hashlib.sha256(b"portia.test.procedural-oracle.v1").hexdigest()}}
@@ -430,22 +435,39 @@ for raw_line in sys.stdin:
         kv_slots[active_slot] += piece * len(tokens)
         resp = {"status": "generated_raw_tokens", "text": (piece * len(tokens)).decode(),
                 "emitted_token_ids": tokens, "stop_reason": {"kind": "length_cap_censored"}}
+    elif op == "generate_raw_tokens":
+        # Split the lexical close so this fixture also exercises ordinary BPE delimiters.
+        body = " I</think>"
+        ids = ([tid for ch in body for tid in tokenizer.tokenize_str(ch, parse_special=True)]
+               if tokenizer else [by_bytes[bytes([b])] for b in body.encode()])
+        ids = ids[:req["max_new_tokens"]]
+        raw = b"".join(token_bytes(tid) for tid in ids)
+        kv_slots[active_slot] += raw
+        reason = "stop_delimiter" if raw.endswith(b"</think>") else "length_cap_censored"
+        resp = {"status":"generated_raw_tokens","emitted_token_ids":ids,"text":raw.decode(),
+                "stop_reason":{"kind":reason}}
     elif op == "prefill":
         if req.get("reset_kv"):
             kv_slots[active_slot] = b""
         txt = req.get("text", "")
         if req.get("token_batches"):
             tids = [tid for batch in req["token_batches"] for tid in batch]
-            txt = b"".join(token_bytes(tid) for tid in tids).decode()
+            raw = b"".join(token_bytes(tid) for tid in tids)
+            txt = raw.decode(errors="surrogateescape")
         else:
-            tids = tokenizer.tokenize_str(txt, parse_special=True) if tokenizer else [by_bytes[bytes([byte])] for byte in txt.encode()]
-        kv_slots[active_slot] += txt.encode()
-        session_text = kv_slots[active_slot].decode()
+            raw = txt.encode()
+            tids = tokenizer.tokenize_str(txt, parse_special=True) if tokenizer else [by_bytes[bytes([byte])] for byte in raw]
+        kv_slots[active_slot] += raw
+        session_text = kv_slots[active_slot].decode(errors="surrogateescape")
         cap_layers = req.get("capture_layers") or []
         captured, top_ids = {}, []
         if cap_layers:
             lk = str(cap_layers[0])
-            if session_text.endswith(OPEN_CURSOR):
+            if session_text.endswith(THINK_OPEN):
+                state = payload_layer_state(60)
+                state["residual"][79] = 4.0 if stance_marker and stance_marker in session_text else 0.0
+                captured[lk] = state
+            elif session_text.endswith(OPEN_CURSOR):
                 digest = hashlib.sha256(kv_slots[active_slot]).digest()
                 if record_routers:
                     if stop_parts and any(stop_parts.glob("run_*/tree_0000")):
@@ -453,7 +475,7 @@ for raw_line in sys.stdin:
                         sys.exit("fixture interrupted after first committed tree")
                     with router_log.open("a", encoding="ascii") as log:
                         print(digest.hex(), file=log)
-                norm_key = normalize_plan_lines(session_text[:-len(OPEN_CURSOR)])
+                norm_key = normalize_plan_lines(session_text.rsplit(THINK_OPEN, 1)[0])
                 assisted = stance_marker and stance_marker in norm_key
                 if assisted:
                     norm_key = norm_key.replace("\n" + stance_marker, "")
@@ -465,7 +487,10 @@ for raw_line in sys.stdin:
                         if counts and max(counts) <= 8:
                             top_ids = [MODE_IDS["Ask"]]
                 if stance_marker:
-                    top_ids = [MODE_IDS["Probe"] if assisted else 200]
+                    # A stock miss must be a legal sampled decision, not an
+                    # unrelated top-logit ID that falls back to the first mode.
+                    top_ids = [MODE_IDS["Probe" if assisted else "Ask"]]
+                preferred_mode = next((label for label, tid in MODE_IDS.items() if tid in top_ids), "Hold")
                 pre, res = [0.0] * D, [0.0] * D
                 if assisted:
                     res[79] = 4.0
@@ -479,7 +504,7 @@ for raw_line in sys.stdin:
             elif txt == "\nPlan:":
                 plan_step = 0
                 captured[lk], top_ids = payload_layer_state(65), [200]
-            elif txt.startswith("</think>\n<"):
+            elif txt in ("<sql>\n", "<to_user>\n", "<result>\n"):
                 forced_body = b""
                 mode_idx = MODES.index(cur_mode)
                 if cur_mode == "Write":
@@ -490,7 +515,18 @@ for raw_line in sys.stdin:
         resp = {"status": "prefilled", "token_ids": tids, "captured_layers": captured, "top_token_ids": top_ids}
     elif op == "sample_token":
         phase = req.get("phase")
-        if phase == "PlanBody":
+        if phase == "ModeLabel":
+            grammar = req.get("grammar_spec")
+            if grammar:
+                labels = grammar["spec"]
+                preferred = f" {preferred_mode}]"
+                label = preferred if preferred in labels else labels[0].rstrip("\n")
+                mode_queue = (list(tokenizer.tokenize_str(label, parse_special=True)) if tokenizer
+                              else [MODE_IDS[label[1:-1]], by_bytes[b"]"]])
+            tid = mode_queue.pop(0)
+            piece = token_bytes(tid).decode()
+            resp = {"status":"sampled_token", "token_id":tid, "token_piece":piece, "token_ids":[tid], "top_token_ids":[tid]}
+        elif phase == "PlanBody":
             if tokenizer:
                 text = [" Check", ".", "\n"][min(plan_step, 2)]
                 tid, = tokenizer.tokenize_str(text, parse_special=True)

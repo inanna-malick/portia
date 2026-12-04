@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import Counter
 from contextlib import ExitStack
 from copy import copy
+from itertools import groupby
 from types import SimpleNamespace
 from typing import NamedTuple
 import unittest
@@ -315,6 +316,103 @@ class FrontierWireTests(unittest.TestCase):
         for old, new in zip(before.tensors, after.tensors, strict=True):
             self.assertEqual(old[1:3], new[1:3])
             self.assertTrue(same_bytes(old[3], new[3]))
+
+    def test_bf16_two_turn_fold_matches_cold_settled_replay(self):
+        for dense in (False, True):
+            with self.subTest(dense=dense):
+                self.check_two_turn_fold(dense)
+
+    def check_two_turn_fold(self, dense):
+        eng = engine(torch.bfloat16, dense=dense, vocab_size=272)
+        orient, plan = "OrientTrunk", "ModePlan:Read"
+        eng.cartridges[orient] = eng.cartridges[THINK]
+        eng.cartridges[plan] = eng.cartridges[READ]
+        live, cold = "active", "cold"
+        opener = "<|im_start|>assistant\n[MODE:"
+        # Only the settled opener is tokenized. All other IDs came from the wire.
+        eng.tokenizer = SimpleNamespace(encode=lambda text, **_: {opener: [4, 5]}[text])
+        pieces = {
+            14: " Read", 15: "]", 16: "]\n", 17: "Plan:", 18: "\n", 19: " Inspect",
+            20: " rows.", 21: "<sql>", 22: "\n", 23: "SELECT 1;", 24: "SELECT 2;",
+            25: "\n</sql>", 26: "<|im_end|>", 198: "\n", 271: "\n\n",
+        }
+        forwards = []
+
+        def observe(model, args, kwargs):
+            forwards.append((eng.active_bank, kwargs["input_ids"].tolist()))
+
+        hook = eng.model.register_forward_pre_hook(observe, with_kwargs=True)
+        self.addCleanup(hook.remove)
+
+        def prefill(slot, bank, batches):
+            resp = handle_worker_request(eng, {
+                "op": "prefill", "kv_slot": slot, "bank": bank, "token_batches": batches,
+            })
+            self.assertEqual(resp["token_ids"], [t for batch in batches for t in batch])
+            return resp["token_ids"]
+
+        def clone(src, dst):
+            receipt = handle_worker_request(eng, {
+                "op": "clone_kv_slot", "src_kv_slot": src, "dst_kv_slot": dst,
+            })
+            self.assertTrue(receipt["existed"])
+            self.assertFalse(receipt["reprefilled"])
+            return receipt
+
+        history = [(BASE, prefill(live, BASE, [[7, 8]]))]
+        for turn in (0, 1):
+            snap = f"{live}.__pre_turn_{turn}"
+            clone(live, snap)
+            saved = eng._kv_slots[snap]
+            prefill(live, THINK, [[9, 10], [11 + turn, 12]])
+            prefill(live, orient, [[271, 13]])  # "\n\n[MODE:"
+            # First turn straddles "]\n", second carries "]" separately.
+            # Both retain the completing "\n</sql>" token on Base.
+            tail = []
+            for bank, batches in (
+                (orient, [[14]] if turn == 0 else [[14], [15]]),
+                (plan, [[16, 17] if turn == 0 else [18, 17], [19, 20, 198]]),
+                (READ, [[21, 22], [23 + turn]]),
+                (BASE, [[25], [26, 198]]),
+            ):
+                tail.append((bank, prefill(live, bank, batches)))
+            decoded_tail = "".join(pieces[tid] for _, ids in tail for tid in ids)
+            self.assertEqual(decoded_tail, f" Read]\nPlan: Inspect rows.\n<sql>\nSELECT {turn + 1};\n</sql><|im_end|>\n")
+            self.assertGreater(len(eng._kv_slots[live].session_token_ids), len(saved.session_token_ids))
+            clone(snap, live)
+            self.assertEqual(eng._kv_slots[live].session_token_ids, saved.session_token_ids)
+            self.assertTrue(handle_worker_request(eng, {"op": "drop_kv_slot", "kv_slot": snap})["existed"])
+            self.assertNotIn(snap, eng._kv_slots)
+            self.assertIsNone(saved.past_key_values)
+            self.assertIsNone(saved.last_logits)
+            acknowledged = handle_worker_request(eng, {"op": "prefill", "kv_slot": live, "bank": BASE, "text": opener})
+            history.append((BASE, acknowledged["token_ids"]))
+            for bank, ids in tail:
+                history.append((bank, prefill(live, bank, [ids])))
+            history.append((BASE, prefill(live, BASE, [[27 + turn]])))  # tool observation
+        history.append((THINK, prefill(live, THINK, [[9, 10]])))  # next active opener
+
+        prefill(cold, THINK, [[31]])
+        handle_worker_request(eng, {"op": "reset_session", "kv_slot": cold})
+        forwards.clear()
+        for bank, group in groupby(history, key=lambda span: span[0]):
+            prefill(cold, bank, [ids for _, ids in group])
+        self.assertEqual(forwards, [(bank, [ids]) for bank, ids in history])
+        expected_ids = [t for _, ids in history for t in ids]
+        expected_banks = [bank for bank, ids in history for _ in ids]
+        for slot_id in (live, cold):
+            slot = eng._kv_slots[slot_id]
+            self.assertEqual(slot.session_token_ids, expected_ids)
+            self.assertEqual(slot.session_token_banks, expected_banks)
+            self.assertEqual(slot.last_logits.dtype, torch.bfloat16)
+        digest = clone(live, live)["prefix_sha256"]
+        self.assertIsNotNone(digest)
+        self.assertEqual(clone(cold, cold)["prefix_sha256"], digest)
+        a, b = eng._kv_slots[live], eng._kv_slots[cold]
+        self.assertTrue(same_bytes(a.last_logits, b.last_logits))
+        for left, right in zip(resident_tensors(a.past_key_values), resident_tensors(b.past_key_values), strict=True):
+            self.assertTrue(same_bytes(left, right))
+
 
     def test_greedy_raw_batched_caps_and_ordered_prefill_spans(self):
         eng = _engine()

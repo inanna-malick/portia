@@ -38,28 +38,28 @@ turns = [
     [
         (74636, " Probe", [74636]),
         (60, "]", [60]),
-        (1001, "Probe schema before reporting.\n", [1001, 198]),
+        (1001, " Probe schema before reporting.\n", [1001, 198]),
         (2001, "DESCRIBE docs;", [2001]),
         (198, "\n</sql>", [198, 523]),
     ],
     [
         (4310, " Read", [4310]),
         (60, "]", [60]),
-        (1002, "Read docs rows.\n", [1002, 198]),
+        (1002, " Read docs rows.\n", [1002, 198]),
         (2002, "SELECT id, body FROM docs;", [2002]),
         (198, "\n</sql>", [198, 523]),
     ],
     [
         (5536, " Result", [5536]),
         (60, "]", [60]),
-        (1003, "Answer verbatim prompt question.\n", [1003, 198]),
+        (1003, " Answer verbatim prompt question.\n", [1003, 198]),
         (2003, '{"rows":[{"ok":true}],"summary":"Verified."}', [2003]),
         (198, "\n</result>", [198, 523]),
     ],
     [
         (5536, " Result", [5536]),
         (60, "]", [60]),
-        (1004, "Emit manifest-constrained JSON.\n", [1004, 198]),
+        (1004, " Emit manifest-constrained JSON.\n", [1004, 198]),
         (2004, '{"rows":[{"ok":true}],"summary":"Verified."}', [2004]),
         (198, "\n</result>", [198, 523]),
     ],
@@ -75,7 +75,15 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         log_f.flush()
         op = req.get("op")
         if op in ("reset_session", "prefill", "begin_task"):
-            resp = {"status": "prefilled", "token_ids": [1, 2]}
+            resp = {"status": "prefilled", "token_ids": [tid for batch in req.get("token_batches", []) for tid in batch] if req.get("token_batches") else [1, 2]}
+        elif op == "generate_raw_tokens":
+            resp = {"status": "unknown_op", "op": "generate_raw_tokens"}
+        elif op == "clone_kv_slot":
+            resp = {"status": "kv_slot_cloned", "src_kv_slot": req["src_kv_slot"], "dst_kv_slot": req["dst_kv_slot"], "existed": True}
+        elif op == "drop_kv_slot":
+            resp = {"status": "kv_slot_dropped", "kv_slot": req["kv_slot"], "existed": True}
+        elif op == "sample_token" and req.get("phase") == "ThinkingBody":
+            resp = {"status": "sampled_token", "token_id": 248069, "token_piece": "</think>"}
         elif op == "sample_token":
             tid, piece, tids = turns[turn_idx][tok_idx]
             tok_idx += 1

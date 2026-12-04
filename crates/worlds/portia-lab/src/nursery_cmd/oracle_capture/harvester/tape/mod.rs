@@ -14,7 +14,7 @@ mod stage;
 mod cursor;
 mod native;
 mod thinking;
-pub(in crate::nursery_cmd::oracle_capture) use thinking::{verify_display, EntryDuty,ThoughtLineage};
+pub(in crate::nursery_cmd::oracle_capture) use thinking::verify_display;
 pub(in crate::nursery_cmd::oracle_capture) use native::NativeCursorSet;
 pub(in crate::nursery_cmd) mod sql;
 pub(in crate::nursery_cmd) use observation::ToolReceipt;
@@ -38,7 +38,7 @@ pub(in crate::nursery_cmd) struct DecisionTape {
     history_sha256: String,
     entry_prompt_sha256: String,
     entry_prompt_turn: usize,
-    turn: [usize; 4],
+    turn: [usize; 5],
     router: Cursor,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mode_label_grammar: Option<mode_label::ModeLabelGrammar>,
@@ -100,7 +100,7 @@ impl AcceptedTerminal {
 struct CapturePositions {
     router_background_count: usize,
     plan_tokens: Option<[usize; 2]>,
-    // Relative to the start of the body, continuing into the fourth span on a split close.
+    // Relative to the start of the body, continuing into the fifth span on a split close.
     payload_offsets: Vec<usize>,
 }
 
@@ -201,7 +201,12 @@ impl OperationalTape {
                 }
                 EpisodeSpanKind::AssistantCollapsedSpan {
                     collapsed_index: 0, ..
-                } => actor_turns += 1,
+                } => {
+                    ensure!(span.requested_bank == portia_core::CartridgeBank::Base
+                        && span.text == portia_core::relay::SETTLED_TURN_OPEN_MODE_FRAMING,
+                        "history contains an unsettled assistant opener");
+                    actor_turns += 1;
+                }
                 _ => {}
             }
             let receipt = if let EpisodeSpanKind::ToolObservation { turn_index, .. } = span.kind {
@@ -256,29 +261,29 @@ impl OperationalTape {
             trajectory.entry_prompt_turn
         );
         let history_sha256 = history_digest(&trajectory.trajectory_id, reference_step, self.prefixes[history].digest);
-        let mut turn = [0; 4];
+        let mut turn = [0; 5];
         for (dst, span) in turn.iter_mut().zip(&capture.spans) {
             *dst = self.intern_span(span)?;
         }
-        let router = usize::from(capture.wire_style.is_post_think());
+        let router = 1;
         let token = capture.spans[router]
             .token_ids
             .len()
             .checked_sub(capture.router_background.len() + 1)
             .context("router has no observed decision token")?;
         let payload = SpanRange {
-            span: turn[2],
+            span: turn[3],
             bytes: [capture.payload_bytes.start, capture.payload_bytes.end],
             tokens: [capture.payload_tokens.start, capture.payload_tokens.end],
         };
-        let body = capture.spans[2]
+        let body = capture.spans[3]
             .text
             .get(capture.payload_bytes.clone())
             .context("invalid recorded payload byte range")?;
         let mode_label_grammar = mode_label::ModeLabelGrammar::measure(
             legal_modes, capture.oracle_mode, &history_sha256,
             capture.history_spans.iter().chain(&capture.spans[..router]),
-            &capture.spans[router], token, tokenizer,
+            [&capture.spans[router], &capture.spans[2]], token, tokenizer,
         )?;
         Ok(DecisionTape {
             mode_label_grammar: Some(mode_label_grammar),
@@ -412,6 +417,55 @@ impl OperationalTape {
         Ok(())
     }
 
+    /// A single BPE carrying the complete mode and newline is consumed on ModePlan.
+    /// Keep the empty OrientTrunk slot in the settled history to preserve its five roles.
+    fn empty_settled_orientations(&self, tokenizer: &TokenizerHarness) -> Result<std::collections::HashSet<usize>> {
+        use portia_core::{CartridgeBank, PenOwner};
+        let mut verified = std::collections::HashSet::new();
+        if self.spans.iter().all(|s| !s.token_ids.is_empty()) {
+            return Ok(verified);
+        }
+        let trie = tokenizer.tok_env().tok_trie();
+        for prefix in &self.prefixes {
+            let Some(header) = prefix.parent.and_then(|i| self.prefixes.get(i)) else { continue };
+            let span = self.spans.get(header.span).context("missing history span")?;
+            if !span.token_ids.is_empty() {
+                continue;
+            }
+            let opener = header.parent.and_then(|i| self.prefixes.get(i))
+                .and_then(|p| self.spans.get(p.span)).context("missing settled opener")?;
+            let plan = self.spans.get(prefix.span).context("missing settled plan")?;
+            let EpisodeSpanKind::AssistantCollapsedSpan { turn_index, collapsed_index: 1 } = span.kind else {
+                anyhow::bail!("empty history span outside settled orientation");
+            };
+            let collapsed = |collapsed_index| EpisodeSpanKind::AssistantCollapsedSpan { turn_index, collapsed_index };
+            let mode = plan.inferred_mode.context("missing mode on settled plan")?;
+            let expected_label = format!(" {}]\n", mode.as_str());
+            let first = plan.token_ids.first().copied().context("missing plan label BPE")?;
+            ensure!(
+                span.text.is_empty()
+                    && span.pen == PenOwner::RouterPen
+                    && span.requested_bank == CartridgeBank::OrientTrunk
+                    && matches!(span.resolved_bank, CartridgeBank::OrientTrunk | CartridgeBank::Base)
+                    && span.producer_bank == Some(span.resolved_bank)
+                    && span.inferred_mode.is_none()
+                    && !span.thinking_budget_forced
+                    && opener.kind == collapsed(0)
+                    && opener.requested_bank == CartridgeBank::Base
+                    && opener.pen == PenOwner::HarnessPen
+                    && opener.text == portia_core::relay::SETTLED_TURN_OPEN_MODE_FRAMING
+                    && plan.kind == collapsed(2)
+                    && plan.requested_bank == CartridgeBank::ModePlan(mode)
+                    && plan.pen == PenOwner::PayloadPen
+                    && (first as usize) < trie.vocab_size()
+                    && trie.decode(&[first]) == expected_label.as_bytes(),
+                "empty settled orientation lacks its single mode-and-newline token"
+            );
+            verified.insert(header.span);
+        }
+        Ok(verified)
+    }
+
     /// Verify every span against the mounted checkpoint vocabulary and project byte evidence onto
     /// its actual BPE partition. Canonical retokenization would lose alternative valid partitions.
     pub fn verify(
@@ -426,13 +480,14 @@ impl OperationalTape {
             [id] => Some(*id),
             _ => None,
         };
+        let empty_headers = self.empty_settled_orientations(tokenizer)?;
         let mut offsets = Vec::with_capacity(self.spans.len());
         let mut widths = vec![None; trie.vocab_size()];
         self.span_digests.clear();
         self.tool_closer_ends.clear();
         for (index, span) in self.spans.iter().enumerate() {
             ensure!(
-                !span.token_ids.is_empty()
+                (!span.token_ids.is_empty() || empty_headers.contains(&index))
                     && span
                         .token_ids
                         .iter()
@@ -521,15 +576,22 @@ impl OperationalTape {
                     history.push(self.spans.get(prefix.span).context("missing captured history span")?);
                     next = prefix.parent;
                 }
-                let router = t.turn.iter().position(|&i| i == t.router.span).context("router does not belong to the recorded turn")?;
-                ensure!(router == usize::from(d.post_think.is_some()), "router disagrees with captured framing");
-                for &i in &t.turn[..router] {
-                    ensure!(i < self.spans.len(), "missing turn span before router");
+                use portia_core::CartridgeBank::{Base, ModePayload, ModePlan, OrientTrunk, ThinkingStance};
+                for (index, (id, bank)) in t.turn.iter().zip([
+                    ThinkingStance, OrientTrunk, ModePlan(d.expected_mode), ModePayload(d.expected_mode), Base,
+                ]).enumerate() {
+                    let span = self.spans.get(*id).context("missing active turn span")?;
+                    ensure!(!span.token_ids.is_empty() && span.requested_bank == bank && matches!(span.kind,
+                        EpisodeSpanKind::AssistantCollapsedSpan { collapsed_index, .. } if collapsed_index == index),
+                        "unexpected bank or span index on active turn at {index}");
                 }
+                let router = 1;
+                ensure!(t.router.span == t.turn[router] && t.payload.span == t.turn[3],
+                    "router or payload cursor belongs to a different span");
                 let prefix = history.into_iter().rev().chain(t.turn[..router].iter().map(|&i| &self.spans[i]));
                 t.mode_label_grammar.as_ref().context("decision lacks its pre-action ModeLabel grammar")?
                     .verify(d.expected_mode, &t.history_sha256, prefix,
-                        self.spans.get(t.router.span).context("missing router span")?, t.router.token, tokenizer)?;
+                        [&self.spans[t.router.span], &self.spans[t.turn[2]]], t.router.token, tokenizer)?;
                 if let Some(choice)=&d.completed_choice{t.mode_label_grammar.as_ref().context("missing observed choice grammar")?.verify_observed(choice,tokenizer)?;}
                 t.check_capture_rows(
                     &self.spans,
@@ -578,7 +640,7 @@ impl OperationalTape {
 impl DecisionTape {
     pub(super) fn result_fork_offset(capture: &CalibrationTurnCapture, tokenizer: &TokenizerHarness) -> Result<Option<usize>> {
         if capture.oracle_mode != Mode::Result { return Ok(None) }
-        let span = &capture.spans[2];
+        let span = &capture.spans[3];
         let body = span.text.get(capture.payload_bytes.clone()).context("invalid Result body bytes")?;
         let Some(byte) = portia_sql::ResultPayload::selector_byte(body) else { return Ok(None) };
         let ids = span.token_ids.get(capture.payload_tokens.clone()).context("invalid Result body tokens")?;
@@ -648,7 +710,7 @@ mod shard_metadata_tests {
     fn restored_selector_must_still_cover_the_original_branch_byte() -> Result<()> {
         let recorded = json!({
             "history": 0, "history_sha256": "h", "entry_prompt_sha256": "p",
-            "entry_prompt_turn": 0, "turn": [1, 2, 3, 4], "router": {"span": 1, "token": 1},
+            "entry_prompt_turn": 0, "turn": [0, 1, 2, 3, 4], "router": {"span": 1, "token": 1},
             "payload": {"span": 3, "bytes": [0, 11], "tokens": [0, 2]},
             "result_fork": {"span": 3, "token": 1}, "sql": null,
             "capture_positions": {"router_background_count": 1, "plan_tokens": null, "payload_offsets": [1]},
@@ -659,6 +721,38 @@ mod shard_metadata_tests {
         restored.verify_result_selector(Mode::Result, "RETURN rows", &[0, 6, 11])?;
         restored.result_fork.as_mut().unwrap().token = 0;
         assert!(restored.verify_result_selector(Mode::Result, "RETURN rows", &[0, 6, 11]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn empty_settled_orientation_requires_the_whole_mode_and_newline_in_one_plan_bpe() -> Result<()> {
+        let tokenizer = TokenizerHarness::synthetic_byte_bpe(&[b" Read]\n".to_vec()], b"<eos>")?;
+        let policy = portia_core::relay::BankResolutionPolicy::AllRequestedMounted;
+        let mut spans = portia_runtime::emit_settled_replay_spans_for_turn(2, Mode::Read, "Check.", "SELECT 1;", &policy);
+        let label = std::mem::take(&mut spans[1].text);
+        spans[2].text.insert_str(0, &label);
+        let mut active = portia_runtime::emit_active_replay_spans_for_turn(2, Mode::Read, ".", "Check.", "SELECT 1;", &policy);
+        active[1].text = portia_core::relay::POST_THINK_MODE_OPEN_FRAMING.into();
+        active[2].text.clone_from(&spans[2].text);
+        for span in &mut active {
+            span.token_ids = tokenizer.tokenize_str(&span.text);
+        }
+        let cursor = active[1].token_ids.len() - 1;
+        mode_label::ModeLabelGrammar::measure(
+            &portia_core::LegalModeSet::new([Mode::Read]), Mode::Read, "history",
+            [&active[0]], [&active[1], &active[2]], cursor, &tokenizer,
+        )?;
+        let mut tape = OperationalTape::default();
+        for (i, mut span) in spans.into_iter().enumerate() {
+            span.token_ids = tokenizer.tokenize_str(&span.text);
+            let span = tape.intern_span(&span)?;
+            tape.prefixes.push(Prefix { parent: i.checked_sub(1), span, observation: None, digest: [0; 32] });
+        }
+        tape.verify(&mut [], &tokenizer, &[])?;
+        let plan = &mut tape.spans[2];
+        let prefix = tokenizer.tokenize_str(" Read]");
+        plan.token_ids.splice(..1, prefix.into_iter().chain(tokenizer.tokenize_str("\n")));
+        assert!(tape.verify(&mut [], &tokenizer, &[]).is_err());
         Ok(())
     }
 

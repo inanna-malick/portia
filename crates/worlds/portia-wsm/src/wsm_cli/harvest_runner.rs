@@ -38,7 +38,8 @@ use portia_core::relay::protocol::sibling_deflation::{
     SiblingPairVerdictKind,
 };
 use portia_core::{
-    CartridgeBank, LayerIndex, MountPolicy, NormalizedWireChunk, PenOwner,
+    CartridgeBank, LayerIndex, ModelFamily, MountPolicy, NormalizedWireChunk, PenOwner,
+    QwenTuningVariant,
 };
 use portia_runtime::{StdioQwenWorkerClient, WorkerRequest, WorkerResponse};
 use portia_worlds_extra::category::reduction::quantitative::{generate_quantitative_twin, MagnitudeProfile};
@@ -78,6 +79,15 @@ struct HarvestRows {
     root_records: Vec<WsmHarvestRootRecord>,
     zero_pass_roots: Vec<WsmHarvestRootRecord>,
     twin_fallback_candidates: Vec<TwinPair>,
+}
+
+fn measures_thinking_entry(family: &ModelFamily) -> bool {
+    match family {
+        ModelFamily::Qwen3 { variant, .. } | ModelFamily::Qwen3_5 { variant, .. } => {
+            *variant == QwenTuningVariant::Instruct
+        }
+        ModelFamily::Inkling2Mini | ModelFamily::CustomRepo(_) => false,
+    }
 }
 
 pub(super) struct WsmHarvestConfig<'a> {
@@ -178,9 +188,9 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
     let tmp_sc_dir = tempfile::tempdir().context("failed creating harvest sidecar tempdir")?;
 
     let measured_family = worker.measured_hello().map(|h| h.canonical_model_family.as_str());
-    let family = portia_core::ModelFamily::parse_flexible(measured_family.unwrap_or(&resolved_family)).ok();
+    let family = ModelFamily::parse_flexible(measured_family.unwrap_or(&resolved_family)).ok();
     let capture = HarvestCapture {
-        post_think: family.is_some_and(|f| f.default_qwen_wire_style().is_post_think()),
+        post_think: family.as_ref().is_some_and(measures_thinking_entry),
         prompt_style: CheckpointChatTemplateStyle::from_profile(&stop_tokens, measured_family.or(Some(&resolved_family)))?,
         stop_tokens: &stop_tokens,
         inspect_layer,

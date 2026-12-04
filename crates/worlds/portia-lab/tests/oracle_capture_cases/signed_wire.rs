@@ -439,7 +439,7 @@ fn release_wire_baseline() -> Result<()> {
                 "base",
                 "Qwen/Qwen3.5-0.8B-Base",
                 &base,
-                QwenTurnWireStyle::PreThinkWithPlan,
+                QwenTurnWireStyle::PostThinkDirect,
             ),
             (
                 "post",

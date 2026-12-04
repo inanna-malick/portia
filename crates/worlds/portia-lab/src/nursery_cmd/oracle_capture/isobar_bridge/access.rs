@@ -49,7 +49,7 @@ fn entry(arm: &ObservationArm, tokenizer: &TokenizerHarness) -> Result<SqlSessio
         return Err(UnsupportedTeacher);
     }
     let suffix = &history[2..];
-    if !suffix.len().is_multiple_of(5) || suffix.len() / 5 != arm.target_sql_step + 1 {
+    if !suffix.len().is_multiple_of(6) || suffix.len() / 6 != arm.target_sql_step + 1 {
         return Err(InvalidSqlFrame);
     }
     Ok(*socket)
@@ -92,14 +92,14 @@ pub(in crate::nursery_cmd) fn verify_session_access(
     }
     let target = left.target_sql_step;
     for (step, (x, y)) in l[2..]
-        .chunks_exact(5)
-        .zip(r[2..].chunks_exact(5))
+        .chunks_exact(6)
+        .zip(r[2..].chunks_exact(6))
         .enumerate()
     {
         if !x.iter().zip(y).all(|(a, b)| same_span_role(a, b))
-            || data_body(&x[4], a.current).ok_or(NonSingleAxis)? != data_body(&y[4], b.current).ok_or(NonSingleAxis)?
+            || data_body(&x[5], a.current).ok_or(NonSingleAxis)? != data_body(&y[5], b.current).ok_or(NonSingleAxis)?
             || !matches!(
-                x[4].kind,
+                x[5].kind,
                 EpisodeSpanKind::ToolObservation {
                     route: portia_core::RouteTag::ToDatabase,
                     ..
@@ -108,12 +108,12 @@ pub(in crate::nursery_cmd) fn verify_session_access(
         {
             return Err(NonSingleAxis);
         }
-        let query = |g: &[EpisodeWireSpan]| recorded_sql(g.first_chunk::<4>()?);
+        let query = |g: &[EpisodeWireSpan]| recorded_sql(g.first_chunk::<5>()?);
         let sql = query(x).ok_or(InvalidSqlFrame)?;
-        if !matches!(x[2].inferred_mode, Some(Mode::Probe | Mode::Read))
+        if !matches!(x[3].inferred_mode, Some(Mode::Probe | Mode::Read))
             || Some(&sql) != query(y).as_ref()
             || (step == target
-                && (x[2].inferred_mode != Some(Mode::Read) || sql != left.sql.trim()))
+                && (x[3].inferred_mode != Some(Mode::Read) || sql != left.sql.trim()))
         {
             return Err(InvalidSqlFrame);
         }

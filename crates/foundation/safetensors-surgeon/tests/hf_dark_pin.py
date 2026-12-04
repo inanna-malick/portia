@@ -141,6 +141,7 @@ def prepare_pin(
         # either the fused closing tag or two distinct tokens with identical bytes.
         names[64:73] = ["assistant", "</think>", "[MODE:", " Hold]", " Result]\n",
                         "<to_user>", "<result>", "</to_", "user>"]
+        names[73:75] = ["Plan:", " Summary."]
     tok = Tokenizer(models.BPE({s: i for i, s in enumerate(names)}, []))
     if shutter:
         from tokenizers import AddedToken, decoders
@@ -148,7 +149,7 @@ def prepare_pin(
         tok.add_special_tokens([AddedToken(s, normalized=False, special=True) for s in
                                 ("<|im_start|>", "<|im_end|>")])
         tok.add_tokens([AddedToken(s, normalized=False) for s in
-                        ["user", "<think>", *names[54:57], *names[58:73]]])
+                        ["user", "<think>", *names[54:57], *names[58:75]]])
     tok.save(str(base / "tokenizer.json"))
     directions = [
         (embed[a].float() - embed[b].float()).tolist() for a, b in [(10, 11), (12, 13)]

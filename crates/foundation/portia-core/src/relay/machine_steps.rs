@@ -39,14 +39,14 @@ impl RelayMachine<QwenChatMlProtocol> {
         if self.state.phase != RelayPhase::ThinkingBody {
             return Err(CoreProtocolError::BoundaryViolation("thinking consume outside ThinkingBody".into()));
         }
-        let mut candidate = self.state.plan_buf.clone();
+        let mut candidate = self.state.thinking_buf.clone();
         candidate.push_str(&text);
         if let Some(body) = self.state.thinking_tokens.checked_body(&candidate, &ids)? {
-            self.state.plan_buf = body.to_owned();
+            self.state.thinking_buf = body.to_owned();
             self.state.pending_harness_prefill = POST_THINK_MODE_OPEN_FRAMING.to_owned();
             self.state.phase = RelayPhase::PostThinkingPrefill;
         } else {
-            self.state.plan_buf = candidate;
+            self.state.thinking_buf = candidate;
         }
         let bank = self.resolve_bank(CartridgeBank::ThinkingStance);
         self.state.full_wire_text.push_str(&text);
@@ -92,7 +92,7 @@ impl RelayMachine<QwenChatMlProtocol> {
             )));
         }
         let span_text = format!("{text_before_close}{close_piece}");
-        let mut candidate = self.state.plan_buf.clone();
+        let mut candidate = self.state.thinking_buf.clone();
         candidate.push_str(&span_text);
         let Some(_) = tokens.checked_emitted_body(&candidate, &token_ids)?
         else {
@@ -122,21 +122,12 @@ impl RelayMachine<QwenChatMlProtocol> {
                 }
             }
             let style = self.state.wire_style;
-            let framing = if style.is_post_think() {
-                format!("\n{}\n", mode.route_tag().open_tag())
-            } else {
-                POST_MODE_FRAMING.to_owned()
-            };
-            let split = heal_delimiter_crossing(&candidate, "]", &framing)?
+            let split = heal_delimiter_crossing(&candidate, "]", POST_MODE_FRAMING)?
                 .expect("candidate contains closing bracket");
             self.state.selected_mode = Some(mode);
             self.state.mode_buf = split.head_before_delimiter;
             self.state.pending_harness_prefill = split.remaining_framing_to_prefill;
-            self.state.phase = if style.is_post_think() {
-                RelayPhase::PostPlanPrefill
-            } else {
-                RelayPhase::PostModePrefill
-            };
+            self.state.phase = RelayPhase::PostModePrefill;
             self.resolve_bank(style.mode_label_consumer(mode, token_piece))
         } else {
             if !is_valid_mode_label_prefix(&candidate) {
@@ -170,7 +161,7 @@ impl RelayMachine<QwenChatMlProtocol> {
             .selected_mode
             .expect("selected_mode must be set in PlanBody");
         let bank = self.resolve_bank(CartridgeBank::ModePlan(mode));
-        let upcoming_framing = format!("</think>\n{}\n", mode.route_tag().open_tag());
+        let upcoming_framing = format!("{}\n", mode.route_tag().open_tag());
 
         let mut candidate = self.state.plan_buf.clone();
         candidate.push_str(token_piece);
@@ -310,6 +301,7 @@ impl RelayMachine<QwenChatMlProtocol> {
         Ok(CompletedRelayTurn {
             mode,
             route: mode.route_tag(),
+            thinking: self.state.thinking_buf,
             plan: self.state.plan_buf,
             payload: self.state.payload_buf,
             action,

@@ -109,7 +109,6 @@ pub(super) fn record_native_origins(
     let mut events = super::semantic::DecisionEvents::new();
     let close = plan.stance.as_ref().and_then(|s| s.thinking_close);
     let mut entry = BTreeMap::new();
-    let lineage=super::super::harvester::tape::ThoughtLineage::new(&decisions.decisions);
     let operations = plan
         .lowered()
         .fitting
@@ -146,17 +145,12 @@ pub(super) fn record_native_origins(
             }
         };
         if let Some(close) = close {
-            use super::super::harvester::tape::EntryDuty;
-            for obs in decisions.tape.entry_observations(decision, &lineage, close)? {
-                let kind = match obs.duty {
-                    EntryDuty::Cold => SqlMeasurementDuty::ColdUninspectedHeadwind,
-                    EntryDuty::Warm => SqlMeasurementDuty::WarmPriorThoughtHeadwind,
-                };
-                if let Some(leaf) = duties.iter().find(|l| l.duty.as_ref() == Some(&kind)) {
+            for obs in decisions.tape.entry_observations(decision, close)? {
+                if let Some(leaf) = duties.iter().find(|l| l.duty == Some(SqlMeasurementDuty::ColdUninspectedHeadwind)) {
                     let id = intern(obs.role,obs.spans)?;
                     let group = entry.entry(leaf.scoped.clone()).or_insert_with(BTreeMap::new)
                         .entry(*world).or_insert_with(BTreeMap::new)
-                        .entry((obs.expected,obs.prior,obs.ordinal)).or_insert_with(BTreeMap::new);
+                        .entry((obs.expected,obs.ordinal)).or_insert_with(BTreeMap::new);
                     group.entry(obs.role).or_insert_with(BTreeSet::new).insert(id);
                 }
             }
@@ -240,56 +234,108 @@ pub(super) fn record_native_origins(
             let hash=digest(&tape)?;
             let id=*known.entry(hash).or_insert_with(||{let id=physical.tapes.len();physical.tapes.push(tape);id});
             entry.entry(duty.scoped.clone()).or_default().entry(world).or_default()
-                .entry((portia_core::Mode::Probe,None,0)).or_default().entry(EvidenceRole::Positive).or_default().insert(id);
+                .entry((portia_core::Mode::Probe,0)).or_default().entry(EvidenceRole::Positive).or_default().insert(id);
         }
     }
-    use portia_compiler::cartridge_compile::gpu_fit::{EvidenceRole::*,SemanticTwin};
     for duty in &duties {
-        if matches!(duty.duty,Some(SqlMeasurementDuty::ColdUninspectedHeadwind | SqlMeasurementDuty::WarmPriorThoughtHeadwind)) {
+        if matches!(duty.duty,Some(SqlMeasurementDuty::ColdUninspectedHeadwind)) {
             entry.entry(duty.scoped.clone()).or_default();
         }
     }
     for (duty, worlds) in entry {
-        let mut trials = Vec::new();
-        let mut rows = Vec::new();
-        let mut populated = BTreeSet::new();
-        let mut support=BTreeMap::from([(EvidenceFold::Fit,portia_compiler::cartridge_compile::gpu_fit::EntryHeadwindSupport::default()),
-            (EvidenceFold::Guard,Default::default())]);
-        for (world,conditions) in worlds {
-            let counts=support.get_mut(&super::CalibrationWorldFingerprint::evidence_fold(world)).context("unregistered fold")?;
-            counts.failed_worlds+=usize::from(conditions.values().any(|arms|arms.contains_key(&Positive)));
-            counts.passed_worlds+=usize::from(conditions.values().any(|arms|arms.contains_key(&Negative)));
-            // Give each independent world a preregistered prediction ordinal. A
-            // warm copy that continues for four tokens is also a copy at zero;
-            // choosing the first match would collapse every world onto the opener.
-            let preferred=((world / 2) % 4) as usize;
-            let paired = conditions.iter().filter_map(|(site, arms)| {
-                arms.get(&Positive)?.iter().find_map(|&failed| {
-                    let pass = arms.get(&Negative)?.iter().copied().find(|&id| physical.tapes[id].spans != physical.tapes[failed].spans)?;
-                    Some((site, failed, pass))
-                })
-            }).min_by_key(|(site,_,_)|(site.2 + 4 - preferred) % 4);
-            if let Some((site,failed,passed)) = paired {
-                counts.matched_worlds+=1;
-                *counts.matched_by_prediction_ordinal.entry(site.2).or_default()+=1;
-                // One independent world contributes one matched failure/recovery pair.
-                let source = format!("{:x}",Sha256::digest(serde_json::to_vec(&(&duty,site,&physical.tapes[failed],&physical.tapes[passed]))?));
-                populated.insert((physical.tapes[failed].fold,Positive));
-                rows.extend([failed,passed]);
-                trials.push(SemanticTwin {source,cursors:[failed,passed]});
-            } else if let Some(id) = conditions.values().filter_map(|arms|arms.get(&Background)).flatten().next().copied() {
-                counts.disjoint_background_worlds+=1;
-                populated.insert((physical.tapes[id].fold,Background));
-                rows.push(id);
-            }
-        }
-        physical.entry_headwind_support.insert(duty.clone(),support);
-        if [EvidenceFold::Fit,EvidenceFold::Guard].into_iter().all(|fold|[Positive,Background].into_iter().all(|role|populated.contains(&(fold,role)))) {
-            physical.native_cursors.insert(duty.clone(), rows);
-            physical.entry_headwinds.insert(duty,trials);
-        }
+        enroll_cold_entry(physical, duty, worlds)?;
     }
     super::semantic::register(plan,physical,twins,&events)
+}
+
+type EntrySites = BTreeMap<(portia_core::Mode, usize), BTreeMap<EvidenceRole, BTreeSet<usize>>>;
+
+fn enroll_cold_entry(
+    physical: &mut portia_compiler::cartridge_compile::gpu_fit::PhysicalFitHistories,
+    duty: String,
+    worlds: BTreeMap<u32, EntrySites>,
+) -> Result<()> {
+    use portia_compiler::cartridge_compile::gpu_fit::{
+        EvidenceFold, EvidenceRole::*, SemanticTwin,
+    };
+    use sha2::{Digest, Sha256};
+    let mut trials = Vec::new();
+    let mut rows = Vec::new();
+    let mut populated = BTreeSet::new();
+    let mut support = BTreeMap::from([
+        (
+            EvidenceFold::Fit,
+            portia_compiler::cartridge_compile::gpu_fit::EntryHeadwindSupport::default(),
+        ),
+        (EvidenceFold::Guard, Default::default()),
+    ]);
+    for (world, conditions) in worlds {
+        let counts = support
+            .get_mut(&super::CalibrationWorldFingerprint::evidence_fold(world))
+            .context("unregistered fold")?;
+        counts.failed_worlds +=
+            usize::from(conditions.values().any(|arms| arms.contains_key(&Positive)));
+        counts.passed_worlds +=
+            usize::from(conditions.values().any(|arms| arms.contains_key(&Negative)));
+        let paired = conditions.iter().find_map(|(site, arms)| {
+            arms.get(&Positive)?.iter().find_map(|&failed| {
+                let pass = arms
+                    .get(&Negative)?
+                    .iter()
+                    .copied()
+                    .find(|&id| physical.tapes[id].spans != physical.tapes[failed].spans)?;
+                Some((site, failed, pass))
+            })
+        });
+        if let Some((site, failed, passed)) = paired {
+            counts.matched_worlds += 1;
+            *counts
+                .matched_by_prediction_ordinal
+                .entry(site.1)
+                .or_default() += 1;
+            // One independent world contributes one matched failure/recovery pair.
+            let source = format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(&(
+                    &duty,
+                    site,
+                    &physical.tapes[failed],
+                    &physical.tapes[passed]
+                ))?)
+            );
+            populated.insert((physical.tapes[failed].fold, Positive));
+            rows.extend([failed, passed]);
+            trials.push(SemanticTwin {
+                source,
+                cursors: [failed, passed],
+            });
+        } else if let Some(id) = conditions
+            .values()
+            .filter_map(|arms| arms.get(&Background))
+            .flatten()
+            .next()
+            .copied()
+        {
+            counts.disjoint_background_worlds += 1;
+            populated.insert((physical.tapes[id].fold, Background));
+            rows.push(id);
+        }
+    }
+    physical
+        .entry_headwind_support
+        .insert(duty.clone(), support);
+    if [EvidenceFold::Fit, EvidenceFold::Guard]
+        .into_iter()
+        .all(|fold| {
+            [Positive, Background]
+                .into_iter()
+                .all(|role| populated.contains(&(fold, role)))
+        })
+    {
+        physical.native_cursors.insert(duty.clone(), rows);
+        physical.entry_headwinds.insert(duty, trials);
+    }
+    Ok(())
 }
 
 pub(in crate::nursery_cmd::oracle_capture) fn bind(
@@ -470,4 +516,84 @@ pub(in crate::nursery_cmd::oracle_capture) fn bind(
         evidence.operands = Some(publish(&tensors, output)?);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod cold_entry_tests {
+    use super::*;
+    use portia_compiler::{
+        cartridge_compile::gpu_fit::{EvidenceFold, EvidenceRole::*, PhysicalFitHistories},
+        lowering::{CaptureBankSpan, CaptureHistory},
+    };
+    use portia_core::{CartridgeBank, Mode, PrefillSegmentKind};
+
+    #[test]
+    fn cold_entry_enrolls_matched_ordinal_zero_and_disjoint_background_in_both_folds() -> Result<()>
+    {
+        let mut physical = PhysicalFitHistories::default();
+        let mut worlds = BTreeMap::<u32, EntrySites>::new();
+        let duty = "thinking_entry/cold_uninspected_headwind";
+        for (world, role, prompt) in [
+            (0, Positive, 71),
+            (0, Negative, 72),
+            (1, Positive, 81),
+            (1, Negative, 82),
+            (2, Background, 91),
+            (3, Background, 92),
+        ] {
+            let fold = super::super::CalibrationWorldFingerprint::evidence_fold(world);
+            let id = physical.tapes.len();
+            physical.tapes.push(CaptureHistory {
+                world_id: world.to_string(),
+                pack: "fixture".into(),
+                fold,
+                role,
+                intervention: None,
+                spans: vec![
+                    CaptureBankSpan {
+                        requested_bank: CartridgeBank::PrefillSegment(PrefillSegmentKind::User),
+                        bank: CartridgeBank::Base,
+                        token_ids: vec![prompt],
+                    },
+                    CaptureBankSpan {
+                        requested_bank: CartridgeBank::ThinkingStance,
+                        bank: CartridgeBank::Base,
+                        token_ids: vec![90],
+                    },
+                ],
+            });
+            worlds
+                .entry(world)
+                .or_default()
+                .entry((Mode::Probe, 0))
+                .or_default()
+                .entry(role)
+                .or_default()
+                .insert(id);
+        }
+        enroll_cold_entry(&mut physical, duty.to_owned(), worlds)?;
+        let cursors = &physical.native_cursors[duty];
+        assert_eq!(physical.entry_headwinds[duty].len(), 2);
+        for fold in [EvidenceFold::Fit, EvidenceFold::Guard] {
+            let support = &physical.entry_headwind_support[duty][&fold];
+            assert_eq!(
+                support.matched_by_prediction_ordinal,
+                BTreeMap::from([(0, 1)])
+            );
+            assert_eq!(support.disjoint_background_worlds, 1);
+            for role in [Positive, Background] {
+                assert_eq!(
+                    cursors
+                        .iter()
+                        .filter(|&&id| {
+                            let tape = &physical.tapes[id];
+                            tape.role == role && tape.fold == fold
+                        })
+                        .count(),
+                    1
+                );
+            }
+        }
+        Ok(())
+    }
 }

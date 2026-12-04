@@ -5,7 +5,7 @@ use super::sql_highlight::{
     build_write_confirm_card_lines, format_clean_result_blocks, format_user_prose_blocks,
     highlight_sql_mixed_lines, strip_wire_route_tags,
 };
-use super::{normalize_plan_text, TranscriptLine};
+use super::{append_thinking_lines, normalize_plan_text, TranscriptLine};
 use crate::app::chrome::db_basename;
 use crate::state::{InteractionItem, TwoPaneTuiState};
 use iocraft::prelude::{Color, MixedTextContent, Weight};
@@ -100,12 +100,18 @@ pub(super) fn build_clean_workspace_lines(
                 out.push(TranscriptLine::blank());
             }
             InteractionItem::AssistantTurn {
+                turn_index,
                 mode,
+                thinking,
                 plan,
                 payload,
                 result,
                 ..
             } => {
+                append_thinking_lines(&mut out, "  Thinking: ", thinking);
+                if state.undecided_turn == Some(*turn_index) {
+                    continue;
+                }
                 let (pill, pill_color) = mode_pill(*mode);
                 let normalized_plan = normalize_plan_text(plan);
                 out.push(TranscriptLine::wrapped(vec![
@@ -208,10 +214,12 @@ fn render_workspace_observation(
     } else if matches!(observation.mode, Mode::Read | Mode::Probe) {
         match portia_rpc::observation_read_completeness(observation) {
             portia_core::ReadCompleteness::AbortedBeforeFirstRow { reason } => {
-                out.push(TranscriptLine::wrapped(vec![MixedTextContent::new(format!(
-                    "  ✗ Query aborted before row 0 ({}) — table emptiness NOT verified",
-                    portia_rpc::format_first_row_abort_reason(&reason)
-                ))
+                out.push(TranscriptLine::wrapped(vec![MixedTextContent::new(
+                    format!(
+                        "  ✗ Query aborted before row 0 ({}) — table emptiness NOT verified",
+                        portia_rpc::format_first_row_abort_reason(&reason)
+                    ),
+                )
                 .color(Color::Red)
                 .weight(Weight::Bold)]));
             }

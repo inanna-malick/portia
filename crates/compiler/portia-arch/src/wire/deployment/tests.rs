@@ -11,6 +11,33 @@ use std::fs;
 use std::path::Path;
 use tempfile::tempdir;
 
+#[test]
+fn qwen_routing_reaches_thinking_and_all_mode_banks_regardless_of_tuning() {
+    for family in [
+        "Qwen/Qwen3-4B",
+        "Qwen/Qwen3-4B-Base",
+        "Qwen/Qwen3.5-4B",
+        "Qwen/Qwen3.5-4B-Base",
+    ] {
+        let family = portia_core::ModelFamily::parse_flexible(family).unwrap();
+        let protocol = BankProtocol::for_family(&family).unwrap();
+        assert_eq!(protocol, BankProtocol::QwenPostThinkDirect);
+        let expected: BTreeSet<_> = [
+            CartridgeBank::Base,
+            CartridgeBank::ThinkingStance,
+            CartridgeBank::OrientTrunk,
+            CartridgeBank::PrefillSegment(PrefillSegmentKind::User),
+            CartridgeBank::PrefillSegment(PrefillSegmentKind::Schema),
+            CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs),
+        ]
+        .into_iter()
+        .chain(Mode::ALL.map(CartridgeBank::ModePlan))
+        .chain(Mode::ALL.map(CartridgeBank::ModePayload))
+        .collect();
+        assert_eq!(protocol.reachable_banks(), expected);
+    }
+}
+
 fn native_checkpoint(dir: &Path) {
     use safetensors::tensor::{serialize_to_file, Dtype, TensorView};
     fs::write(
@@ -129,8 +156,12 @@ fn archive_routes_are_exhaustive_content_bound_and_round_trip() {
             .unwrap(),
         CartridgeBank::Base
     );
+    assert_eq!(
+        release.resolve(CartridgeBank::ModePlan(Mode::Read)).unwrap(),
+        CartridgeBank::Base
+    );
     assert!(release
-        .resolve(CartridgeBank::ModePlan(Mode::Read))
+        .resolve(CartridgeBank::ExoRole(portia_core::ExoRoleStance::Coordinator))
         .is_err());
     let json = cart.to_json_compact().unwrap();
     assert_eq!(

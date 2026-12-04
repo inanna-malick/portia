@@ -320,9 +320,9 @@ class WireFrictionDetectorTests(unittest.TestCase):
                     "item_id": "sql_1",
                     "wire_text": (
                         "<|im_start|>user\nCount incidents<|im_end|>\n"
-                        "<|im_start|>assistant\n<think>\n[MODE: Read]\nPlan: query\n</think>\n<sql>\nSELECT id FROM incidents\n</sql><|im_end|>\n"
+                        "<|im_start|>assistant\n[MODE: Read]\nPlan: query\n<sql>\nSELECT id FROM incidents\n</sql><|im_end|>\n"
                         "<|im_start|>user\n<tool_response>\nid\n101\n</tool_response><|im_end|>\n"
-                        "<|im_start|>assistant\n<think>\n[MODE: Result]\nPlan: done\n</think>\n<result>\nRETURN\n</result><|im_end|>\n"
+                        "<|im_start|>assistant\n[MODE: Result]\nPlan: done\n<result>\nRETURN\n</result><|im_end|>\n"
                     ),
                 }) + "\n",
                 encoding="utf-8",

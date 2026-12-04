@@ -17,7 +17,6 @@ fn single_token_payload_records(
         tok,
         policy,
         index,
-        QwenTurnWireStyle::PreThinkWithPlan,
         mode,
         body,
     ) {
@@ -106,6 +105,7 @@ fn committed_read_fork_measures_pre_token_state_and_restores_exact_pair_in_fit_e
         let i = turns.len();
         let observation = portia_sql::session::format_observation_wire_chunk(&obs)?.into_string();
         turns.push(CompactNodeTranscriptTurn {
+            thinking: ".".into(),
             thinking_budget_forced: false,
             plan: "Check.".into(),
             operator_reply: None,
@@ -141,11 +141,12 @@ fn committed_read_fork_measures_pre_token_state_and_restores_exact_pair_in_fit_e
     )?
     .receipt;
     receipt.kv_entry = Some(scenario_tree::ParentKvEntry::Cold);
-    receipt.wire_style = Some(QwenTurnWireStyle::PreThinkWithPlan);
+    receipt.wire_style = Some(QwenTurnWireStyle::PostThinkDirect);
     receipt.turns_executed = turns.len();
     receipt.turns = turns;
     receipt.rollout = Some(RecordedSqlRoom {
         provenance_sha256: "1".repeat(64),
+        settled_spans: settled_fixture(&spans, &receipt.turns, &tokenizer, &policy)?,
         transcript_sha256: "3".repeat(64),
         spans,
     });
@@ -175,7 +176,7 @@ fn committed_read_fork_measures_pre_token_state_and_restores_exact_pair_in_fit_e
     let plan = test_plan(
         "Qwen/Qwen3.5-0.8B-Base",
         23,
-        QwenTurnWireStyle::PreThinkWithPlan,
+        QwenTurnWireStyle::PostThinkDirect,
     );
     let evidence = fit_evidence(
         &units,

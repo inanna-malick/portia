@@ -80,7 +80,7 @@ impl SqlSessionSocket {
 impl SessionAffordanceTemplate {
     fn system_envelope(&self) -> String {
         let mut wire = format!(
-            "<|im_start|>system\nenv: {}.\nEmit one [MODE: <Mode>] block per turn (each returns <tool_response>; Hold and Result complete the task):",
+            "<|im_start|>system\nenv: {}.\nEmit one [MODE: <Mode>], Plan: <one concise line>, and action block per turn (each returns <tool_response>; Hold and Result complete the task):",
             self.env_descriptor
         );
         for spec in &self.modes {
@@ -126,7 +126,7 @@ mod tests {
                     );
                     assert_eq!(wire.matches("[MODE: <Mode>]").count(), 1);
                     assert_eq!(wire.lines().nth(2).unwrap(),
-                        "Emit one [MODE: <Mode>] block per turn (each returns <tool_response>; Hold and Result complete the task):"
+                        "Emit one [MODE: <Mode>], Plan: <one concise line>, and action block per turn (each returns <tool_response>; Hold and Result complete the task):"
                     );
                     assert_eq!(wire.contains("\n- Write:"), writable);
                     assert_eq!(

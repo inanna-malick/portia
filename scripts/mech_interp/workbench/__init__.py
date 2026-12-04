@@ -66,7 +66,6 @@ from .ribbon import (
 )
 from .trace import (
     RecordedForward,
-    _exact_text_prefix,
     _resolve_base_intermediate_size,
     _select_patchscope_layers,
     compute_layer_by_token_patchscope_grid,
@@ -163,14 +162,15 @@ def cmd_xray(args: argparse.Namespace) -> None:
             summary["turn4_mode_logits"] = {arm: grid["mode_logits"] for arm, grid in grids.items()}
             if write_turn_idx >= 1:
                 summary["dormant_slots_top12"] = find_dormant_slots(model, fit_states=X_all[:512], layer_idx=layer, count=12)
-                before = _exact_text_prefix(tokenizer, turns[write_turn_idx - 1])
-                after = _exact_text_prefix(tokenizer, write_turn)
-                if before is None or after is None:
+                previous = turns[write_turn_idx - 1]["replay_spans"]
+                if previous is None:
                     summary["atp_and_patchscopes"] = {
-                        "status": "unavailable", "cause": "Base attribution needs two exactly retokenizable recorded prefixes",
+                        "status": "unavailable", "cause": "Base attribution needs two recorded prefixes",
                     }
                 else:
                     aux_l_opt = next((int(lk) for lk in candidate["banks"].get("OrientTrunk", {}) if int(lk) < layer), None)
+                    before, after = ([tid for forward in prefix for tid in forward.token_ids]
+                                     for prefix in (previous, history))
                     summary["atp_and_patchscopes"] = run_atp_and_deltanet_xray(
                         model, tokenizer, before, after, out_dir, aux_layer=aux_l_opt, target_layer=layer,
                     )

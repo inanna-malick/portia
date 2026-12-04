@@ -1,3 +1,4 @@
+use super::sql_and_proptest::{spawn_scripted_turn_worker, FIXTURE_THINKING};
 use super::*;
 use portia_worlds_extra::rust_ast::offline_sweep::{
     build_oracle_nursery_policy_for_coordinate, execute_rust_ast_hylo_nursery_episode,
@@ -122,90 +123,54 @@ fn openai_synth_user_drives_5_turn_rust_ast_episode_with_real_rustc_verification
 
     let mock_worker = tempfile::NamedTempFile::new().expect("temp mock worker");
     let captured_reqs = tempfile::NamedTempFile::new().expect("temp worker log");
-    let mock_py_code = r####"import json, sys
-log_path = sys.argv[1]
-turns = [
+    let mock_py_code = r####"[
     [
-        (74636, " Probe", [74636]),
-        (60, "]", [60]),
-        (1001, "Inspect Rust AST outline first.\n", [1001, 198]),
-        (2001, "inspect rust ast outline", [2001]),
-        (198, "\n</sql>", [198, 522]),
+        (74636, " Probe"),
+        (60, "]"),
+        (1001, " Inspect Rust AST outline first.\n"),
+        (2001, "inspect rust ast outline"),
+        (93001, "\n</sql>"),
     ],
     [
-        (19814, " Ask", [19814]),
-        (60, "]", [60]),
-        (1002, "Clarify underflow invariant and request ipnet crate.\n", [1002, 198]),
+        (19814, " Ask"),
+        (60, "]"),
+        (1002, " Clarify underflow invariant and request ipnet crate.\n"),
         (
             2002,
             "Please clarify the underflow invariant and confirm if crate ipnet is approved [Options: Saturate at 0 and approve ipnet | Hand-roll custom parser]",
-            [2002],
         ),
-        (198, "\n</to_user>", [198, 523]),
+        (93002, "\n</to_user>"),
     ],
     [
-        (4310, " Read", [4310]),
-        (60, "]", [60]),
-        (1003, "Read bgp_noc_step_01 hole signature.\n", [1003, 198]),
-        (2003, "fn bgp_noc_step_01", [2003]),
-        (198, "\n</sql>", [198, 522]),
+        (4310, " Read"),
+        (60, "]"),
+        (1003, " Read bgp_noc_step_01 hole signature.\n"),
+        (2003, "fn bgp_noc_step_01"),
+        (93001, "\n</sql>"),
     ],
     [
-        (9357, " Write", [9357]),
-        (60, "]", [60]),
-        (1004, "Splice bgp_noc_step_01 using approved domain helper.\n", [1004, 198]),
+        (9357, " Write"),
+        (60, "]"),
+        (1004, " Splice bgp_noc_step_01 using approved domain helper.\n"),
         (
             2004,
             "bgp_noc_step_01 => approved_crate::eval_domain_step(input_metric, guard_clause, 0usize)",
-            [2004],
         ),
-        (198, "\n</sql>", [198, 522]),
+        (93001, "\n</sql>"),
     ],
     [
-        (5536, " Result", [5536]),
-        (60, "]", [60]),
-        (1005, "Report rustc-verified completion.\n", [1005, 198]),
+        (5536, " Result"),
+        (60, "]"),
+        (1005, " Report rustc-verified completion.\n"),
         (
             2005,
             '{"rows":[{"module":"bgp_route_dampener","status":"SPLICED_AND_RUSTC_VERIFIED"}],"summary":"Verified Rust AST splice."}',
-            [2005],
         ),
-        (198, "\n</result>", [198, 523]),
+        (93003, "\n</result>"),
     ],
-]
-turn_idx = 0
-tok_idx = 0
-with open(log_path, "w", encoding="utf-8") as log_f:
-    for line in sys.stdin:
-        if not line.strip():
-            continue
-        req = json.loads(line)
-        log_f.write(json.dumps(req) + "\n")
-        log_f.flush()
-        op = req.get("op")
-        if op in ("reset_session", "prefill", "begin_task"):
-            resp = {"status": "prefilled", "token_ids": [1, 2]}
-        elif op == "sample_token":
-            tid, piece, tids = turns[turn_idx][tok_idx]
-            tok_idx += 1
-            if tok_idx >= len(turns[turn_idx]):
-                turn_idx += 1
-                tok_idx = 0
-            resp = {"status": "sampled_token", "token_id": tid, "token_piece": piece, "token_ids": tids}
-        elif op == "consume_token":
-            resp = {"status": "consumed_token", "token_ids": [int(req["token_id"])]}
-        else:
-            resp = {"status": "unknown_op", "op": str(op)}
-        sys.stdout.write(json.dumps(resp) + "\n")
-        sys.stdout.flush()
-"####;
-    std::fs::write(mock_worker.path(), mock_py_code).expect("write mock worker script");
-    let cmd = format!(
-        "python3 {:?} {:?}",
-        mock_worker.path(),
-        captured_reqs.path()
-    );
-    let mut worker = StdioQwenWorkerClient::spawn_shell(&cmd).expect("spawn mock worker");
+]"####;
+    let mut worker =
+        spawn_scripted_turn_worker(mock_worker.path(), captured_reqs.path(), mock_py_code);
 
     let receipt = run_synth_user_epistemic_episode(
         &mut rust_env,
@@ -225,6 +190,10 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         rust_env.last_turn_outcome(),
     );
     assert_eq!(receipt.summary.turns_executed, 5);
+    assert!(receipt
+        .events
+        .iter()
+        .all(|event| event.thinking == FIXTURE_THINKING));
     assert_eq!(receipt.summary.writes_committed, 1);
     assert_eq!(
         receipt.events.iter().map(|e| e.mode).collect::<Vec<_>>(),
@@ -345,7 +314,10 @@ fn fault_injected_rust_ast_trajectory_harvests_crate_and_scaffold_counterexample
     assert!(!receipt.harvested_counterexamples.is_empty());
     let cx = &receipt.harvested_counterexamples[0];
     assert!(cx.prompt_prefix.starts_with("<|im_start|>user\n"));
-    assert!(cx
+    let settled_history = cx
         .prompt_prefix
-        .ends_with("<|im_start|>assistant\n<think>\n[MODE:"));
+        .strip_suffix(portia_core::relay::POST_THINK_TURN_OPEN_PREFILL)
+        .expect("fault prefix should end at the active thinking cursor");
+    assert!(settled_history.contains(portia_core::relay::SETTLED_TURN_OPEN_MODE_FRAMING));
+    assert!(!settled_history.contains("<think>"));
 }

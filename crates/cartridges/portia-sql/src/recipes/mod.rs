@@ -419,19 +419,10 @@ impl ScaleTierOverlay {
     }
 }
 
-/// Resolve the canonical [`portia_core::QwenTurnWireStyle`] from `model_family`
-/// (`PostThinkDirect` on post-trained `Qwen3` / `Qwen3.5` `Instruct` checkpoints;
-/// `PreThinkWithPlan` on `-Base` or unknown checkpoints).
+/// SQL checkpoints share the same thinking, routing and plan protocol.
 #[must_use]
-pub fn resolve_recipe_wire_style(model_family: Option<&str>) -> portia_core::QwenTurnWireStyle {
-    if let Some(raw) = model_family.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Ok(fam) = portia_core::ModelFamily::parse_flexible(raw) {
-            if !matches!(fam, portia_core::ModelFamily::CustomRepo(_)) {
-                return fam.default_qwen_wire_style();
-            }
-        }
-    }
-    portia_core::QwenTurnWireStyle::PreThinkWithPlan
+pub fn resolve_recipe_wire_style(_model_family: Option<&str>) -> portia_core::QwenTurnWireStyle {
+    portia_core::QwenTurnWireStyle::PostThinkDirect
 }
 
 /// Circuit obligations that require a generated Plan span.
@@ -445,19 +436,17 @@ pub struct PlanSpanRecipe {
     pub readonly_plan_step0_diode: Option<ResultArrayOpenDiodeSpec>,
 }
 
-/// The direct wire has no generated Plan cursor on which to seat an obligation.
+/// SQL circuit obligations at the generated plan cursor.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TurnFramingRecipe {
-    PreThinkWithPlan(PlanSpanRecipe),
-    PostThinkDirect {},
+    PostThinkDirect(PlanSpanRecipe),
 }
 
 impl TurnFramingRecipe {
-    pub fn plan(&self) -> Option<&PlanSpanRecipe> {
+    pub fn plan(&self) -> &PlanSpanRecipe {
         match self {
-            Self::PreThinkWithPlan(plan) => Some(plan),
-            Self::PostThinkDirect {} => None,
+            Self::PostThinkDirect(plan) => plan,
         }
     }
 }

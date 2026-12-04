@@ -32,7 +32,7 @@ const MOCK_GNARLY_WORKER_PY: &str = r#"import json, sys
 
 def turn(mode_tid, mode_str, plan_tid, plan, pay_tid, payload, close_tag):
     return [(mode_tid, f" {mode_str}", [mode_tid]), (60, "]", [60]),
-            (plan_tid, f"{plan}\n", [plan_tid, 198]), (pay_tid, payload, [pay_tid]),
+            (plan_tid, f" {plan}\n", [plan_tid, 198]), (pay_tid, payload, [pay_tid]),
             (198, f"\n{close_tag}", [198, 523])]
 
 SCRIPTS = {
@@ -80,9 +80,17 @@ for line in sys.stdin:
         resp = {"status": "runtime_metadata", "provenance": {"cartridge_mounted": True, "cartridge_sha256": csha}}
     elif op in ("reset_session", "begin_task"):
         t_idx, k_idx = 0, 0
-        resp = {"status": "prefilled", "token_ids": []}
+        resp = {"status": "prefilled", "token_ids": [tid for batch in req.get("token_batches", []) for tid in batch] if req.get("token_batches") else []}
     elif op == "prefill":
-        resp = {"status": "prefilled", "token_ids": [11, 12]}
+        resp = {"status": "prefilled", "token_ids": [tid for batch in req.get("token_batches", []) for tid in batch] if req.get("token_batches") else [11, 12]}
+    elif op == "generate_raw_tokens":
+        resp = {"status": "unknown_op", "op": "generate_raw_tokens"}
+    elif op == "clone_kv_slot":
+        resp = {"status": "kv_slot_cloned", "src_kv_slot": req["src_kv_slot"], "dst_kv_slot": req["dst_kv_slot"], "existed": True}
+    elif op == "drop_kv_slot":
+        resp = {"status": "kv_slot_dropped", "kv_slot": req["kv_slot"], "existed": True}
+    elif op == "sample_token" and req.get("phase") == "ThinkingBody":
+        resp = {"status": "sampled_token", "token_id": 248069, "token_piece": "</think>"}
     elif op == "sample_token":
         tid, piece, tids = active[t_idx][k_idx]
         k_idx += 1

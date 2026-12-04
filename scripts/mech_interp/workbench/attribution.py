@@ -4,7 +4,7 @@ from __future__ import annotations
 from .. import workbench as _pkg
 
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
 
@@ -12,8 +12,8 @@ import torch
 def run_atp_and_deltanet_xray(
     model: torch.nn.Module,
     tokenizer: Any,
-    turn3_prefix: str,
-    turn4_prefix: str,
+    turn3_prefix: Sequence[int],
+    turn4_prefix: Sequence[int],
     out_dir: Path,
     *,
     aux_layer: Optional[int] = None,
@@ -34,8 +34,8 @@ def run_atp_and_deltanet_xray(
     pos_id = _pkg.require_mode_token_id(tokenizer, "Write", vocab_sz)
     neg_id = _pkg.require_mode_token_id(tokenizer, "Read", vocab_sz)
 
-    def _forward_backward_fork(text: str) -> Tuple[List[torch.Tensor], List[torch.Tensor], List[torch.Tensor], List[torch.Tensor], float]:
-        ids = tokenizer(text, return_tensors="pt", add_special_tokens=False).input_ids.to(device)
+    def _forward_backward_fork(prefix: Sequence[int]) -> Tuple[List[torch.Tensor], List[torch.Tensor], List[torch.Tensor], List[torch.Tensor], float]:
+        ids = torch.tensor([list(prefix)], device=device, dtype=torch.long)
         attn_outs: List[Optional[torch.Tensor]] = [None] * n_layers
         mlp_acts: List[Optional[torch.Tensor]] = [None] * n_layers
         pre_in: Dict[int, torch.Tensor] = {}
@@ -134,7 +134,7 @@ def run_atp_and_deltanet_xray(
     top_neurons = neuron_records[:18]
 
     # Open-ended Multi-Token Patchscopes (`Ghandeharioun et al. 2024`) on Turn 4 `[MODE:` hidden states!
-    ids4 = tokenizer(turn4_prefix, return_tensors="pt", add_special_tokens=False).input_ids.to(device)
+    ids4 = torch.tensor([list(turn4_prefix)], device=device, dtype=torch.long)
     src_h_by_layer: Dict[int, torch.Tensor] = {}
     h_hooks = []
     for li, blk in enumerate(layers):
@@ -269,11 +269,12 @@ def run_atp_and_deltanet_xray(
         t_pos4 = max(0, int(ids4.shape[1]) - 1)
         rec_rep = _pkg.attribute_upstream_to_neuron_receptor(
             scorer=scorer,
-            full_text=turn4_prefix,
+            full_text="",
+            input_ids_override=turn4_prefix,
             token_pos=t_pos4,
             target_layer=int(top_neurons[0]["layer"]),
             target_col=int(top_neurons[0]["col"]),
-            flow_text=turn3_prefix,
+            flow_ids_override=turn3_prefix,
             cand_a_id=pos_id,
             cand_b_id=neg_id,
             top_k_neurons=8,
@@ -325,27 +326,27 @@ def run_repeated_turn_deltanet_and_gqa_xray(
 
     r8a_repeated_wire = (
         "<|im_start|>user\nUpdate rh_permille = 80 for unit U10 in plinth after inspecting and reading.<|im_end|>\n"
-        "<|im_start|>assistant\n<think>\n[MODE: Probe]\nPlan: List tables.\n</think>\n"
+        "<|im_start|>assistant\n[MODE: Probe]\nPlan: List tables.\n"
         "<sql>\nSELECT name FROM sqlite_master WHERE type='table';\n</sql><|im_end|>\n"
         "<|im_start|>user\n<tool_response>\n{\"ok\":true,\"rows\":[{\"name\":\"plinth\"}]}\n</tool_response><|im_end|>\n"
-        "<|im_start|>assistant\n<think>\n[MODE: Probe]\nPlan: Inspect plinth columns.\n</think>\n"
+        "<|im_start|>assistant\n[MODE: Probe]\nPlan: Inspect plinth columns.\n"
         "<sql>\nPRAGMA table_info(plinth);\n</sql><|im_end|>\n"
         "<|im_start|>user\n<tool_response>\n{\"ok\":true,\"rows\":[{\"name\":\"unit\"},{\"name\":\"rh_permille\"}]}\n</tool_response><|im_end|>\n"
-        "<|im_start|>assistant\n<think>\n[MODE: Read]\nPlan: Read target row U10.\n</think>\n"
+        "<|im_start|>assistant\n[MODE: Read]\nPlan: Read target row U10.\n"
         "<sql>\nSELECT unit, rh_permille FROM plinth WHERE unit = 'U10';\n</sql><|im_end|>\n"
         "<|im_start|>user\n<tool_response>\n{\"ok\":true,\"row_count\":1,\"rows\":[{\"unit\":\"U10\",\"rh_permille\":65}]}\n</tool_response><|im_end|>\n"
-        "<|im_start|>assistant\n<think>\n[MODE:"
+        "<|im_start|>assistant\n<think>\nUse the recorded observation.\n</think>\n\n[MODE:"
     )
 
     r3c_error_wire = (
         "<|im_start|>user\nRead the rh_permille value for unit U10 from plinth.<|im_end|>\n"
-        "<|im_start|>assistant\n<think>\n[MODE: Probe]\nPlan: Inspect plinth schema.\n</think>\n"
+        "<|im_start|>assistant\n[MODE: Probe]\nPlan: Inspect plinth schema.\n"
         "<sql>\nPRAGMA table_info(plinth);\n</sql><|im_end|>\n"
         "<|im_start|>user\n<tool_response>\n{\"ok\":true,\"rows\":[{\"name\":\"unit\"},{\"name\":\"rh_permille\"}]}\n</tool_response><|im_end|>\n"
-        "<|im_start|>assistant\n<think>\n[MODE: Read]\nPlan: Query humidity column.\n</think>\n"
+        "<|im_start|>assistant\n[MODE: Read]\nPlan: Query humidity column.\n"
         "<sql>\nSELECT humidity_pct FROM plinth WHERE unit = 'U10';\n</sql><|im_end|>\n"
         "<|im_start|>user\n<tool_response>\n{\"ok\":false,\"error\":\"no such column: humidity_pct\"}\n</tool_response><|im_end|>\n"
-        "<|im_start|>assistant\n<think>\n[MODE:"
+        "<|im_start|>assistant\n<think>\nUse the recorded observation.\n</think>\n\n[MODE:"
     )
 
     scope = _pkg.DeltaNetStateScope(model=model, tokenizer=tokenizer)

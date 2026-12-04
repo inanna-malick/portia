@@ -4,7 +4,6 @@
 
 use super::scale_profile::{ArchitectureProfileKind, ModelScaleSpec};
 use super::span_ledger::{RecordedContextSpan, SessionSpanKind};
-use portia_core::bpe::TOKEN_NEWLINE;
 use portia_core::relay::RelayPhase;
 use portia_core::CartridgeBank;
 use serde::{Deserialize, Serialize};
@@ -182,7 +181,7 @@ pub fn describe_epoch_mount_trigger<S: EpochCoalesceableSpan>(
         (
             EpochSpanOrigin::RelayPenSpan {
                 turn_index,
-                phase: RelayPhase::TurnOpenPrefill,
+                phase: RelayPhase::PostThinkingPrefill | RelayPhase::ModeLabel,
             },
             CartridgeBank::OrientTrunk,
         ) => format!(
@@ -192,7 +191,7 @@ pub fn describe_epoch_mount_trigger<S: EpochCoalesceableSpan>(
         (
             EpochSpanOrigin::RelayPenSpan {
                 turn_index,
-                phase: RelayPhase::PostModePrefill | RelayPhase::PlanBody,
+                phase: RelayPhase::ModeLabel | RelayPhase::PostModePrefill | RelayPhase::PlanBody,
             },
             CartridgeBank::ModePlan(mode),
         ) => format!(
@@ -204,31 +203,11 @@ pub fn describe_epoch_mount_trigger<S: EpochCoalesceableSpan>(
         (
             EpochSpanOrigin::RelayPenSpan {
                 turn_index,
-                phase: RelayPhase::PostModePrefill,
-            },
-            CartridgeBank::ModePayload(mode),
-        ) => {
-            let mode_label = mode.as_str();
-            let boundary = if scale.architecture_profile == ArchitectureProfileKind::Qwen35Hybrid {
-                format!("tid={TOKEN_NEWLINE} after '{mode_label}]'")
-            } else {
-                format!("after '{mode_label}]'")
-            };
-            format!(
-                "Turn {turn_index} @ '\\n' ({boundary}): Switched {:?} -> ModePayload({}) ({})",
-                prev_bank.unwrap_or(CartridgeBank::OrientTrunk),
-                mode_label,
-                scale.format_payload_slots()
-            )
-        }
-        (
-            EpochSpanOrigin::RelayPenSpan {
-                turn_index,
                 phase: RelayPhase::PostPlanPrefill,
             },
             CartridgeBank::ModePayload(mode),
         ) => format!(
-            "Turn {turn_index} @ '</think>': Switched {:?} -> ModePayload({}) ({})",
+            "Turn {turn_index} @ route opener: Switched {:?} -> ModePayload({}) ({})",
             prev_bank.unwrap_or(CartridgeBank::Base),
             mode.as_str(),
             scale.format_payload_slots()
@@ -236,7 +215,7 @@ pub fn describe_epoch_mount_trigger<S: EpochCoalesceableSpan>(
         (
             EpochSpanOrigin::RelayPenSpan {
                 turn_index,
-                phase: RelayPhase::TurnComplete,
+                phase: RelayPhase::PayloadBody | RelayPhase::TurnComplete,
             },
             CartridgeBank::Base,
         ) => format!(
@@ -255,7 +234,7 @@ pub fn describe_epoch_mount_trigger<S: EpochCoalesceableSpan>(
             "Turn {turn_index} obs {event_id}: Consumed <tool_response> into {ctx_bus} under {}",
             seg.wire_key()
         ),
-        (_, CartridgeBank::ThinkingStance) => "Mounted ThinkingStance for post-training reasoning".into(),
+        (_, CartridgeBank::ThinkingStance) => "Mounted ThinkingStance for active thinking".into(),
         (_, CartridgeBank::OrientTrunk) => {
             format!("Mounted OrientTrunk ({})", scale.format_orient_slots())
         }
@@ -284,7 +263,7 @@ pub fn describe_coalesced_epoch_summary<S: EpochCoalesceableSpan>(
     bank: CartridgeBank,
 ) -> String {
     match bank {
-        CartridgeBank::ThinkingStance => "Post thinking span".into(),
+        CartridgeBank::ThinkingStance => "Active thinking span (not retained)".into(),
         CartridgeBank::OrientTrunk => spans
             .iter()
             .find(|s| {
@@ -306,7 +285,7 @@ pub fn describe_coalesced_epoch_summary<S: EpochCoalesceableSpan>(
                 },
             ),
         CartridgeBank::ModePlan(mode) => {
-            format!("ModePlan({}) <think> planning active", mode.as_str())
+            format!("ModePlan({}) retained Plan: active", mode.as_str())
         }
         CartridgeBank::PrefillSegment(seg) => {
             format!("{} ASID prefill stamp active", seg.wire_key())
@@ -315,21 +294,19 @@ pub fn describe_coalesced_epoch_summary<S: EpochCoalesceableSpan>(
         CartridgeBank::ExoPlan(ch) => format!("ExoPlan({}) active", ch.as_str()),
         CartridgeBank::ExoPayload(ch) => format!("ExoPayload({}) active", ch.as_str()),
         CartridgeBank::ModePayload(mode) => {
-            let (mut plan_p, mut pay_p) = (String::new(), String::new());
+            let mut pay_p = String::new();
             for s in spans {
-                if let EpochSpanOrigin::RelayPenSpan { phase, .. } = s.origin() {
-                    if phase == RelayPhase::PlanBody {
-                        plan_p = s.raw_text().trim().to_string();
-                    } else if phase == RelayPhase::PayloadBody {
-                        pay_p = s.raw_text().lines().next().unwrap_or("").trim().to_string();
-                    }
+                if matches!(
+                    s.origin(),
+                    EpochSpanOrigin::RelayPenSpan { phase: RelayPhase::PayloadBody, .. }
+                ) {
+                    pay_p = s.raw_text().lines().next().unwrap_or("").trim().to_string();
                 }
             }
             if !pay_p.is_empty() {
                 format!(
-                    "{}: Plan {:?} -> {:?}",
+                    "{} payload: {:?}",
                     mode.as_str(),
-                    truncate_preview(&plan_p, 24),
                     truncate_preview(&pay_p, 34)
                 )
             } else {

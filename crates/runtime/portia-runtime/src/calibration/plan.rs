@@ -80,17 +80,30 @@ pub(super) fn step_calibration_plan<W: WorkerTransport + ?Sized>(
     capture: &CaptureRequest,
     mut prev_layers: LayerMap<CapturedLayerState>,
     mut prev_top_ids: Vec<u32>,
-    span1_tids: &mut Vec<u32>,
+    plan_ids: &mut Vec<u32>,
 ) -> Result<PlanCalibrationOutcome> {
-    let post_plan = format!("</think>\n{}\n", mode.route_tag().open_tag());
+    let post_plan = format!("{}\n", mode.route_tag().open_tag());
     match plan_mode {
         CalibrationPlanMode::TeacherForced {
             plan_line,
             plan_tokens,
+            ..
         } => {
+            let consumed_text: String = plan_tokens.iter().map(|(_, piece)| piece.as_str()).collect();
+            let Some((line, _)) = consumed_text.split_once('\n') else {
+                return Err(portia_core::CoreProtocolError::BoundaryViolation("forced plan lacks closing newline".into()).into());
+            };
+            let final_piece = plan_tokens.last().expect("newline requires a token").1.as_str();
+            let split = heal_delimiter_crossing(final_piece, "\n", &post_plan)?;
+            let Some(split) = split.filter(|_| !consumed_text[..consumed_text.len()-final_piece.len()].contains('\n')) else {
+                return Err(portia_core::CoreProtocolError::BoundaryViolation("forced plan closes before final token".into()).into());
+            };
+            if line.trim().is_empty() || line.trim() != plan_line.trim() {
+                return Err(portia_core::CoreProtocolError::BoundaryViolation("forced plan tokens disagree with declared line".into()).into());
+            }
             let mut plan_rows = Vec::with_capacity(plan_tokens.len());
             for (step_index, (tid, piece)) in plan_tokens.into_iter().enumerate() {
-                let is_close = piece == "\n";
+                let is_close = piece.split_once('\n').is_some_and(|(head, _)| head.trim().is_empty());
                 let comp = select_competitor_token_id(&prev_top_ids, tid, tid);
                 plan_rows.push(CapturedPlanStepRow {
                     step_index,
@@ -103,15 +116,16 @@ pub(super) fn step_calibration_plan<W: WorkerTransport + ?Sized>(
                     preceding_layers: prev_layers,
                 });
                 let out = worker.consume_token(plan_res, PenOwner::PayloadPen, tid, capture)?;
+                super::verify_consumed_id(tid, &out.token_ids)?;
                 prev_layers = out.captured_layers;
                 prev_top_ids = out.top_token_ids;
-                span1_tids.push(tid);
+                plan_ids.push(tid);
             }
             Ok(PlanCalibrationOutcome {
                 generated_plan_line: plan_line.trim().to_string(),
-                consumed_text: plan_rows.iter().map(|row| row.token_piece.as_str()).collect(),
+                consumed_text,
                 plan_rows,
-                remaining_post_plan_framing: post_plan,
+                remaining_post_plan_framing: split.remaining_framing_to_prefill,
                 last_layers: prev_layers,
                 last_top_ids: prev_top_ids,
             })
@@ -156,10 +170,11 @@ pub(super) fn step_calibration_plan<W: WorkerTransport + ?Sized>(
                         preceding_layers: prev_layers,
                     });
                     let out = worker.consume_token(plan_res, PenOwner::PayloadPen, consume_id, capture)?;
+                    super::verify_consumed_id(consume_id, &out.token_ids)?;
                     prev_layers = out.captured_layers;
                     prev_top_ids = out.top_token_ids;
                     remaining_post_plan_framing = split.remaining_framing_to_prefill.clone();
-                    span1_tids.push(consume_id);
+                    plan_ids.push(consume_id);
                     consumed_text.push_str(consumed_piece);
                     terminated_with_newline = true;
                     break;
@@ -186,9 +201,10 @@ pub(super) fn step_calibration_plan<W: WorkerTransport + ?Sized>(
                         newline_id,
                         capture,
                     )?;
+                    super::verify_consumed_id(newline_id, &out.token_ids)?;
                     prev_layers = out.captured_layers;
                     prev_top_ids = out.top_token_ids;
-                    span1_tids.push(newline_id);
+                    plan_ids.push(newline_id);
                     consumed_text.push('\n');
                     terminated_with_newline = true;
                     break;
@@ -210,10 +226,11 @@ pub(super) fn step_calibration_plan<W: WorkerTransport + ?Sized>(
                         preceding_layers: prev_layers,
                     });
                     let out = worker.consume_token(plan_res, PenOwner::PayloadPen, consume_id, capture)?;
+                    super::verify_consumed_id(consume_id, &out.token_ids)?;
                     prev_layers = out.captured_layers;
                     prev_top_ids = out.top_token_ids;
                     remaining_post_plan_framing = split.remaining_framing_to_prefill;
-                    span1_tids.push(consume_id);
+                    plan_ids.push(consume_id);
                     terminated_with_newline = true;
                     break;
                 }
@@ -238,9 +255,10 @@ pub(super) fn step_calibration_plan<W: WorkerTransport + ?Sized>(
                     sampled.token_id,
                     capture,
                 )?;
+                super::verify_consumed_id(sampled.token_id, &out.token_ids)?;
                 prev_layers = out.captured_layers;
                 prev_top_ids = out.top_token_ids;
-                span1_tids.push(sampled.token_id);
+                plan_ids.push(sampled.token_id);
             }
 
             let trimmed = consumed_text.split('\n').next().unwrap_or_default().trim().to_owned();
@@ -250,9 +268,10 @@ pub(super) fn step_calibration_plan<W: WorkerTransport + ?Sized>(
             if !terminated_with_newline {
                 let out =
                     worker.consume_token(plan_res, PenOwner::PayloadPen, newline_id, capture)?;
+                super::verify_consumed_id(newline_id, &out.token_ids)?;
                 prev_layers = out.captured_layers;
                 prev_top_ids = out.top_token_ids;
-                span1_tids.push(newline_id);
+                plan_ids.push(newline_id);
                 consumed_text.push('\n');
             }
             Ok(PlanCalibrationOutcome {

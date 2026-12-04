@@ -17,19 +17,50 @@ root = Path(__file__).parent
 manifest = root / "test-cartridge.json"
 rooms = json.loads((root / "rooms.json").read_text())
 room = -1
+slots = {}
+index = 0
 for line in sys.stdin:
     request = json.loads(line)
     op = request["op"]
+    slot = request.get("kv_slot") or "default"
+    tokens = slots.setdefault(slot, [])
     response = {"status": "prefilled", "token_ids": [4]}
     if op == "runtime_metadata":
         provenance = {"requested_model": "Qwen/Qwen3.5-0.8B-Base", "cartridge_mounted": manifest.exists()}
         if manifest.exists():
             provenance["cartridge_sha256"] = hashlib.sha256(manifest.read_bytes()).hexdigest()
-        response = {"status": "runtime_metadata", "provenance": provenance,
+        if (root / "measure-prefix").exists():
+            provenance["measured_hello"] = dict(canonical_model_family=provenance["requested_model"],
+                config_sha256="a"*64, tokenizer_sha256="b"*64, compute_dtype="bfloat16",
+                rmsnorm_convention="one_plus_offset", rms_norm_eps=1e-6, query_layout="interleaved_output_gate",
+                tie_word_embeddings=True, hidden_size=4, intermediate_size=4, num_hidden_layers=1,
+                num_attention_heads=1, num_key_value_heads=1, head_dim=4, vocab_size=248077,
+                capabilities=["resident_prefix_sha256"])
+        response = {"status": "runtime_metadata", "provenance": provenance, "executable_ready": True,
                     "available_banks": list(json.loads(manifest.read_text())["banks"]) if manifest.exists() else []}
+    elif op == "clone_kv_slot":
+        src, dst = request["src_kv_slot"], request["dst_kv_slot"]
+        content = slots.get(src)
+        if content is not None:
+            slots[dst] = content.copy()
+        pairs = "".join(f"{bank}\t{tid}\n" for bank, tid in (content or []))
+        response = dict(status="kv_slot_cloned", src_kv_slot=src, dst_kv_slot=dst,
+                        existed=content is not None, seq_len=len(content or []),
+                        prefix_sha256=hashlib.sha256(pairs.encode()).hexdigest())
+    elif op == "drop_kv_slot":
+        response = dict(status="kv_slot_dropped", kv_slot=slot, existed=slots.pop(slot, None) is not None)
+    elif op == "generate_raw_tokens":
+        response = dict(status="unknown_op", op=op)
     elif op == "reset_session":
+        if room >= 0:
+            (root / f"committed-{room}.json").write_text(json.dumps(tokens))
+        tokens.clear()
         room += 1
         index = 0
+    elif op in ("begin_task", "reset_task_state"):
+        if index:
+            room += 1
+            index = 0
     elif op == "sample_token":
         token, piece, ids = rooms[room][index]
         index += 1
@@ -53,6 +84,10 @@ for line in sys.stdin:
             response["token_ids"] = [5000 + zlib.crc32(request.get("text", "").encode()) % 50000]
         with (root / "replay.jsonl").open("a") as journal:
             print(json.dumps([room, request.get("bank"), response["token_ids"], batches, request.get("text", "")]), file=journal)
+    if op in ("prefill", "prefill_untraced", "consume_token"):
+        if request.get("reset_kv"):
+            tokens.clear()
+        tokens.extend((request["bank"], tid) for tid in response["token_ids"])
     print(json.dumps(response), flush=True)
 "#;
 
@@ -98,8 +133,9 @@ fn write_worker_rooms(
             let mut tokens = vec![];
             let mut turn = |mode: Mode, payload: &str| {
                 tokens.extend([
+                    json!([248069, "</think>", [248069]]),
                     json!([1, format!(" {}]", mode.as_str()), [1, 60]]),
-                    json!([2, "Check the evidence.\n", [2, 198]]),
+                    json!([2, " Check the evidence.\n", [2, 198]]),
                     json!([
                         3,
                         format!("{}\n{}", payload, mode.route_tag().close_tag()),
@@ -152,7 +188,7 @@ pub(super) fn journal_cartridge(dir: &std::path::Path) -> portia_core::Cartridge
 
 pub(super) fn assert_parent_kv_replay(dir: &std::path::Path, answer: &str) -> String {
     let journal = std::fs::read_to_string(dir.join("replay.jsonl")).unwrap();
-    let mut committed = Vec::new();
+    let committed: Vec<(String, u32)> = serde_json::from_slice(&std::fs::read(dir.join("committed-1.json")).unwrap()).unwrap();
     let mut replayed = Vec::new();
     let mut reply_span = None;
     for line in journal.lines() {
@@ -162,9 +198,8 @@ pub(super) fn assert_parent_kv_replay(dir: &std::path::Path, answer: &str) -> St
             reply_span = Some((bank.clone(), ids[0]));
         }
         let entries = ids.into_iter().map(|id| (bank.clone(), id));
-        if room < 2 && !batches {
-            committed.extend(entries);
-        } else if room == 2 && batches {
+        if room == 2 && !batches { break; }
+        if room == 2 && batches {
             replayed.extend(entries);
         }
     }
@@ -240,7 +275,7 @@ fn access_boundary_resets_worker_and_rebuilds_entering_state_without_disrupting_
         execute_single_scenario_node, NodeParentFrontier,
     };
     use portia_nursery::procedural_sql::{query_wire_relation, NurseryDatabaseSweep};
-    use portia_runtime::{EpisodeSpanKind, StdioQwenWorkerClient};
+    use portia_runtime::{wire::SETTLED_ASSISTANT_TURN_SPAN_COUNT, EpisodeSpanKind, StdioQwenWorkerClient};
 
     let channel = portia_nursery::InteractionChannel::HumanColleague;
     let mut trees = semantic_trees(channel, &[(713, 24)], &[], |_, _| true)?;
@@ -254,7 +289,13 @@ fn access_boundary_resets_worker_and_rebuilds_entering_state_without_disrupting_
         let cold = *siblings.iter().find(|node| node.is_read_only() != parent_node.is_read_only()).unwrap();
         let warm = *siblings.iter().find(|node| node.is_read_only() == parent_node.is_read_only()).unwrap();
         let scratch = tempfile::tempdir()?;
-        let cmd = write_worker_rooms(scratch.path(), &[parent_node, cold, warm], None, None);
+        let cmd = write_worker_rooms(scratch.path(), &[parent_node, warm, cold, warm], None, None);
+        let script = scratch.path().join("rooms.json");
+        let mut rooms: Vec<Vec<Value>> = serde_json::from_slice(&std::fs::read(&script)?)?;
+        let private_thought = "private fixture hypothesis";
+        rooms[0].insert(0, json!([7000, private_thought, [7000]]));
+        std::fs::write(script, serde_json::to_vec(&rooms)?)?;
+        std::fs::write(scratch.path().join("measure-prefix"), "")?;
         let mut worker = StdioQwenWorkerClient::spawn_shell(&format!("python3 -u {}", cmd.display()))?;
         worker.handshake_runtime_metadata("Qwen/Qwen3.5-0.8B-Base")?;
         // Enable the scripted worker's journal after the unpatched handshake.
@@ -263,8 +304,29 @@ fn access_boundary_resets_worker_and_rebuilds_entering_state_without_disrupting_
         let mut run = |node, parent| execute_single_scenario_node(
             &tree, node, None, parent, &sweep, &cfg, Some(&mut worker), 0, None,
         );
-        let mut parent = run(parent_node, &root)?.next_frontier;
+        let outcome = run(parent_node, &root)?;
+        assert_eq!(outcome.receipt.turns[0].thinking, private_thought);
+        let mut parent = outcome.next_frontier;
         assert!(parent.lineage.unbroken());
+        let settled: Vec<_> = parent.wire_history.iter().filter_map(|span| {
+            match span.kind {
+                EpisodeSpanKind::AssistantCollapsedSpan { collapsed_index, .. } => {
+                    Some((collapsed_index, span.text.as_str()))
+                }
+                EpisodeSpanKind::AssistantRelaySpan { .. } => {
+                    panic!("parent KV history retained an active relay span")
+                }
+                _ => None,
+            }
+        }).collect();
+        assert!(!settled.is_empty());
+        assert_eq!(settled.len() % SETTLED_ASSISTANT_TURN_SPAN_COUNT, 0);
+        for turn in settled.chunks_exact(SETTLED_ASSISTANT_TURN_SPAN_COUNT) {
+            assert_eq!(turn.iter().map(|(index, _)| *index).collect::<Vec<_>>(), [0, 1, 2, 3, 4]);
+            assert_eq!(turn[0].1, portia_core::relay::SETTLED_TURN_OPEN_MODE_FRAMING);
+            assert!(turn.iter().all(|(_, text)| !text.contains("<think>")
+                && !text.contains("</think>") && !text.contains(private_thought)));
+        }
 
         // Mark only the physical parent snapshot. A cold child's declared
         // entering database excludes this independent, undisclosed change.
@@ -274,6 +336,9 @@ fn access_boundary_resets_worker_and_rebuilds_entering_state_without_disrupting_
         drop(db);
         parent.physical = Some(marked.freeze()?);
 
+        let resident = run(warm, &parent)?;
+        assert_eq!(resident.receipt.kv_entry, Some(ParentKvEntry::Resident));
+        assert!(resident.receipt.verdict.is_pass(), "{:?}", resident.receipt.verdict);
         let isolated = run(cold, &parent)?;
         let continued = run(warm, &parent)?;
         for outcome in [&isolated, &continued] {
@@ -295,13 +360,13 @@ fn access_boundary_resets_worker_and_rebuilds_entering_state_without_disrupting_
         let journal = std::fs::read_to_string(scratch.path().join("replay.jsonl"))?;
         let journal: Vec<(usize, String, Vec<u32>, bool, String)> =
             journal.lines().map(serde_json::from_str).collect::<Result<_, _>>()?;
-        let mut fresh = journal.iter().filter(|(room, ..)| *room == 1);
+        let mut fresh = journal.iter().filter(|(room, ..)| *room == 2);
         let first = fresh.next().expect("cold child consumed the opening socket");
         assert!(!first.3);
         assert_eq!(first.4, opening.text);
         assert_eq!(first.2, opening.token_ids);
-        assert!(fresh.all(|entry| !entry.3));
-        assert!(journal.iter().any(|entry| entry.0 == 2 && entry.3),
+        // Fold batches start only after the child opens its own socket.
+        assert!(journal.iter().any(|entry| entry.0 == 3 && entry.3),
             "same-access sibling replays the parent after the cold sibling used the worker");
         tested += 1;
     }
@@ -694,7 +759,7 @@ fn deferred_receiving_ask_preserves_the_real_answer_and_conditional_child_on_reg
             structural_only: true, jobs: Some(1), worker_endpoint: portia_core::WorkerEndpointSpec::CustomShellStdio(format!("python3 -u {}", worker.display())), ..Default::default()
         }).unwrap();
         assert!(raw.episodes[0].nodes.iter().all(|room|
-            room.wire_style == Some(portia_core::QwenTurnWireStyle::PreThinkWithPlan)));
+            room.wire_style == Some(portia_core::QwenTurnWireStyle::PostThinkDirect)));
         let journal = assert_parent_kv_replay(scratch.path(), &actual);
         let replies = std::fs::read_to_string(scratch.path().join("replies.jsonl")).unwrap();
         assert!(replies.lines().filter_map(|line| serde_json::from_str::<(usize,String)>(line).ok())

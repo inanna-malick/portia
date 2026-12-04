@@ -36,7 +36,7 @@ impl ModeLabelGrammar {
         expected_mode: Mode,
         history_sha256: &str,
         prior: impl IntoIterator<Item = &'a EpisodeWireSpan>,
-        router: &EpisodeWireSpan,
+        [router, plan]: [&EpisodeWireSpan; 2],
         cursor: usize,
         tokenizer: &TokenizerHarness,
     ) -> Result<Self> {
@@ -99,11 +99,22 @@ impl ModeLabelGrammar {
             trie.decode(&router.token_ids[leading_ids.len()..]) == suffix,
             "router continuation differs from acknowledged tokens"
         );
+        // The closing BPE may straddle the newline before Plan:. The relay
+        // consumes that entire token in ModePlan and leaves earlier IDs in OrientTrunk.
+        let mut label = suffix.to_vec();
+        if !label.ends_with(b"]") {
+            let id = plan.token_ids.first().copied().context("missing straddling mode BPE")?;
+            ensure!((id as usize) < trie.vocab_size(), "unknown straddling mode BPE");
+            let piece = trie.decode(&[id]);
+            ensure!(piece.ends_with(b"]\n") && plan.text.as_bytes().starts_with(&piece),
+                "mode continuation is not the recorded first plan BPE");
+            label.extend_from_slice(&piece);
+        }
         ensure!(
             literals
                 .iter()
-                .any(|literal| literal.text.as_bytes() == suffix)
-                && suffix.strip_suffix(b"\n").unwrap_or(suffix)
+                .any(|literal| literal.text.as_bytes() == label)
+                && label.strip_suffix(b"\n").unwrap_or(&label)
                     == format!(" {}]", expected_mode.as_str()).as_bytes(),
             "acknowledged label is outside the captured grammar for the forced mode"
         );
@@ -147,7 +158,7 @@ impl ModeLabelGrammar {
         expected_mode: Mode,
         history_sha256: &str,
         prior: impl IntoIterator<Item = &'a EpisodeWireSpan>,
-        router: &EpisodeWireSpan,
+        [router, plan]: [&EpisodeWireSpan; 2],
         cursor: usize,
         tokenizer: &TokenizerHarness,
     ) -> Result<()> {
@@ -156,7 +167,7 @@ impl ModeLabelGrammar {
             "captured ModeLabel grammar is empty"
         );
         let legal = LegalModeSet::new(self.allowed_modes.iter().map(|mode| mode.mode()));
-        ensure!(*self == Self::measure(&legal, expected_mode, history_sha256, prior, router, cursor, tokenizer)?,
+        ensure!(*self == Self::measure(&legal, expected_mode, history_sha256, prior, [router, plan], cursor, tokenizer)?,
             "ModeLabel grammar witness differs from its tape, public prefix, or effective token IDs");
         Ok(())
     }
@@ -165,7 +176,7 @@ impl ModeLabelGrammar {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use portia_core::relay::{BankResolutionPolicy, QwenTurnWireStyle};
+    use portia_core::relay::BankResolutionPolicy;
     use portia_core::SessionWritePolicy;
     use portia_sql::session::LiveSqlSessionDriver;
 
@@ -189,6 +200,7 @@ mod tests {
                 mode,
                 route: mode.route_tag(),
                 payload: sql.into(),
+                thinking: String::new(),
                 plan: "Check.".into(),
                 action: portia_core::relay::TypedTurnAction::parse_for_mode(mode, sql)?,
                 observation,
@@ -201,40 +213,37 @@ mod tests {
         mode_tokens.extend(Mode::ALL.map(|mode| format!(" {}", mode.as_str()).into_bytes()));
         let tokenizer = TokenizerHarness::synthetic_byte_bpe(&mode_tokens, b"<eos>")?;
         let mut prefix_digests = Vec::new();
-        for (legality, chosen, style, events) in [
+        for (legality, chosen, events) in [
             (
                 &cold,
                 Mode::Probe,
-                QwenTurnWireStyle::PreThinkWithPlan,
                 &events[..0],
             ),
             (
                 &observed,
                 Mode::Result,
-                QwenTurnWireStyle::PostThinkDirect,
                 events.as_slice(),
             ),
         ] {
-            let mut history_spans = portia_runtime::emit_replay_spans_for_episode_with_style(
+            let mut history_spans = portia_runtime::emit_replay_spans_for_episode(
                 0,
                 "List the receipt IDs.",
                 portia_core::KvPrefillDisposition::ResetSessionKv,
                 events,
                 &BankResolutionPolicy::default(),
-                style,
             )?;
-            let mut turn = portia_runtime::emit_replay_spans_for_turn_with_style(
+            let mut turn = portia_runtime::emit_active_replay_spans_for_turn(
                 events.len(),
                 chosen,
+                "",
                 "Check.",
                 "",
                 &BankResolutionPolicy::default(),
-                style,
             );
             for span in history_spans.iter_mut().chain(&mut turn) {
                 span.token_ids = tokenizer.tokenize_str(&span.text);
             }
-            let r = usize::from(style.is_post_think());
+            let r = 1;
             let router = &turn[r];
             let cursor = router
                 .token_ids
@@ -248,7 +257,7 @@ mod tests {
                 chosen,
                 &history,
                 prior(),
-                router,
+                [router, &turn[2]],
                 cursor,
                 &tokenizer,
             )?;
@@ -256,7 +265,7 @@ mod tests {
             assert_eq!(serde_json::to_value(Mode::Abstain)?, "Abstain");
             assert_eq!(serde_json::to_value(WireModeLabel(Mode::Abstain))?, "Hold");
             let restored: ModeLabelGrammar = serde_json::from_value(encoded.clone())?;
-            restored.verify(chosen, &history, prior(), router, cursor, &tokenizer)?;
+            restored.verify(chosen, &history, prior(), [router, &turn[2]], cursor, &tokenizer)?;
             let public_prefix: String = prior()
                 .map(|span| span.text.as_str())
                 .chain([router.text.split_once("[MODE:").unwrap().0, "[MODE:"])
@@ -291,7 +300,7 @@ mod tests {
                 assert_eq!(trie.decode(rest), suffix);
             }
             assert!(restored
-                .verify(chosen, &history, [&turn[2]], router, cursor, &tokenizer)
+                .verify(chosen, &history, [&turn[2]], [router, &turn[2]], cursor, &tokenizer)
                 .is_err());
             let mut forged_literal = encoded.clone();
             forged_literal["literals"][0]["text"] = " FORGED]".into();
@@ -300,7 +309,7 @@ mod tests {
             for forged in [forged_literal, forged_token] {
                 let forged: ModeLabelGrammar = serde_json::from_value(forged)?;
                 assert!(forged
-                    .verify(chosen, &history, prior(), router, cursor, &tokenizer)
+                    .verify(chosen, &history, prior(), [router, &turn[2]], cursor, &tokenizer)
                     .is_err());
             }
         }

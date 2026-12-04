@@ -46,6 +46,7 @@ where
     ExecFut: Future<Output = std::result::Result<(EnvState, Obs), RuntimeError>>,
     AskFut: Future<Output = std::result::Result<SessionInterruptReply, RuntimeError>>,
 {
+    let mut snapshot = super::super::steps::PreTurnSnapshot::new(worker);
     let mut cur = initial;
     loop {
         match cur {
@@ -57,8 +58,13 @@ where
                         EpisodeSpanKind::EnvironmentSocket { .. }
                             | EpisodeSpanKind::UserPromptSegment { .. }
                     );
+                if matches!(cont.span_kind, EpisodeSpanKind::AssistantRelaySpan {
+                    phase: RelayPhase::TurnOpenPrefill, ..
+                }) && P::DISPATCH_STYLE == portia_core::relay::protocol::RelayDispatchStyle::TokenSteppedRelay {
+                    snapshot.begin(cont.ledger.ui_turn_index()?)?;
+                }
                 let reply = execute_worker_prefill(
-                    worker,
+                    snapshot.worker(),
                     &req,
                     is_task_open,
                     cont.ledger.config.reset_policy,
@@ -75,20 +81,27 @@ where
                     };
                     t.0.push(effect);
                 }
-                cur = cont.resume(reply)?;
+                let ui_turn_idx = cont.ledger.ui_turn_index()?;
+                let mut recorded = None;
+                cur = cont.resume_with_turn_records(reply, |turn| {
+                    recorded = P::mode_as_qwen_mode(turn.mode).map(|mode| (mode, turn.spans.clone()));
+                })?;
+                if let Some((mode, records)) = recorded {
+                    snapshot.settle(ui_turn_idx, mode, &records, None)?;
+                }
             }
             EpisodeStep::SampleToken { req, cont } => {
                 let grammar_spec = match (&req.grammar_spec, req.requested_bank) {
                     (Some(GrammarCartridgeSpec::Unconstrained), CartridgeBank::ModePayload(m)) => {
                         Some(
-                            worker
+                            snapshot.worker()
                                 .manifest_mode_grammar(m)
                                 .unwrap_or(GrammarCartridgeSpec::Unconstrained),
                         )
                     }
                     (other, _) => other.clone(),
                 };
-                let out = worker.sample_token(
+                let out = snapshot.worker().sample_token(
                     req.resolved_bank,
                     req.pen,
                     req.phase,
@@ -107,7 +120,7 @@ where
                 cur = cont.resume(reply)?;
             }
             EpisodeStep::ConsumeToken { req, cont } => {
-                let out = worker.consume_token(
+                let out = snapshot.worker().consume_token(
                     req.resolved_bank,
                     req.pen,
                     req.token_id,
@@ -124,14 +137,14 @@ where
                 cur = cont.resume(reply)?;
             }
             EpisodeStep::GenerateSpan { req, cont } => {
-                let reply = execute_worker_generate_span(worker, &req, &cont.ledger.config.capture)?;
+                let reply = execute_worker_generate_span(snapshot.worker(), &req, &cont.ledger.config.capture)?;
                 if let Some(t) = tape.as_deref_mut() {
                     t.record_generate_span(&req, reply.clone());
                 }
                 cur = cont.resume(reply)?;
             }
             EpisodeStep::ReplayFromSnapshot { req, cont } => {
-                let out = worker.replay_from_snapshot_with_sha(
+                let out = snapshot.worker().replay_from_snapshot_with_sha(
                     req.snapshot_id,
                     req.prefix_unchanged_tokens,
                     req.expected_prefix_sha256,
@@ -150,7 +163,7 @@ where
                 cur = cont.resume(reply)?;
             }
             EpisodeStep::SpliceKvSlot { req, cont } => {
-                let out = worker.splice_kv_slot(
+                let out = snapshot.worker().splice_kv_slot(
                     req.splice,
                     req.replacement_spans,
                     req.save_post_splice_snapshot,

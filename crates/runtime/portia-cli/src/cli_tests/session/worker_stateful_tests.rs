@@ -82,7 +82,7 @@ fn check_stateful_worker(with_tui: bool) {
 def turn(mode_id, label, plan, payload, closer):
     return [
         (mode_id, " " + label, [mode_id]), (60, "]", [60]),
-        (1001, plan + "\n", [1001, 198]), (2001, payload, [2001]),
+        (1001, " " + plan + "\n", [1001, 198]), (2001, payload, [2001]),
         (198, "\n" + closer, [198, 523]),
     ]
 
@@ -103,7 +103,15 @@ for line in sys.stdin:
     with open(sys.argv[1], "a") as log:
         log.write(json.dumps(req) + "\n")
     if op in ("reset_session", "begin_task", "prefill"):
-        resp = {"status": "prefilled", "token_ids": [1, 2]}
+        resp = {"status": "prefilled", "token_ids": [tid for batch in req.get("token_batches", []) for tid in batch] if req.get("token_batches") else [1, 2]}
+    elif op == "generate_raw_tokens":
+        resp = {"status": "unknown_op", "op": "generate_raw_tokens"}
+    elif op == "clone_kv_slot":
+        resp = {"status": "kv_slot_cloned", "src_kv_slot": req["src_kv_slot"], "dst_kv_slot": req["dst_kv_slot"], "existed": True}
+    elif op == "drop_kv_slot":
+        resp = {"status": "kv_slot_dropped", "kv_slot": req["kv_slot"], "existed": True}
+    elif op == "sample_token" and req.get("phase") == "ThinkingBody":
+        resp = {"status": "sampled_token", "token_id": 248069, "token_piece": "</think>"}
     elif op == "sample_token":
         tid, piece, tids = next(tokens)
         resp = {"status": "sampled_token", "token_id": tid, "token_piece": piece, "token_ids": tids}

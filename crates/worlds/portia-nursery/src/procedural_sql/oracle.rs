@@ -493,7 +493,7 @@ fn execute_reference_step_on_driver(
     step: &ReferenceTurnStep,
 ) -> Result<(EvidenceTurn, Option<ReadPurpose>)> {
     let plan_line = step.grounded_plan_line();
-    let asst_turn: String = portia_runtime::emit_replay_spans_for_turn(
+    let asst_turn: String = portia_runtime::emit_settled_replay_spans_for_turn(
         0,
         step.mode,
         &plan_line,

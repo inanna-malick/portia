@@ -22,12 +22,12 @@ READ = "ModePayload:Read"
 BASE = "Base"
 
 
-def engine(dtype, device="cpu"):
+def engine(dtype, device="cpu", *, dense=False, vocab_size=64):
     with torch.random.fork_rng():
         torch.manual_seed(1234)
         cfg = Qwen3_5TextConfig(
-            vocab_size=64, hidden_size=16, intermediate_size=32,
-            num_hidden_layers=3, layer_types=["linear_attention", "full_attention", "linear_attention"],
+            vocab_size=vocab_size, hidden_size=16, intermediate_size=32,
+            num_hidden_layers=3, layer_types=["full_attention"] * 3 if dense else ["linear_attention", "full_attention", "linear_attention"],
             num_attention_heads=2, num_key_value_heads=1, head_dim=8,
             linear_num_key_heads=2, linear_num_value_heads=2, linear_key_head_dim=8,
             linear_value_head_dim=8, linear_conv_kernel_dim=4,

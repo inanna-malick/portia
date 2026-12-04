@@ -271,6 +271,9 @@ fn check_live(report: &ProceduralTreeSweepReport, traces: &[Forward], batched: b
     assert_eq!(budget_flags, [false, true].into_iter().collect());
     assert!(rooms
         .iter()
+        .all(|room| room.turns.iter().all(|turn| turn.plan == "Check")));
+    assert!(rooms
+        .iter()
         .filter(|room| room.depth == 0)
         .all(|room| room
             .turns
@@ -282,7 +285,14 @@ fn check_live(report: &ProceduralTreeSweepReport, traces: &[Forward], batched: b
         .iter()
         .any(|turn| turn.action.mode() == Mode::Read && turn.observation.contains("row)"))));
     for room in rooms {
-        let spans = &room.rollout.as_ref().expect("recorded room").spans;
+        let rollout = room.rollout.as_ref().expect("recorded room");
+        let settled_openers: Vec<_> = rollout.settled_spans.iter().filter(|span|
+            matches!(span.kind, portia_runtime::EpisodeSpanKind::AssistantCollapsedSpan { collapsed_index: 0, .. })
+        ).collect();
+        assert_eq!(settled_openers.len(), room.turns.len());
+        assert!(settled_openers.iter().all(|span| span.requested_bank == CartridgeBank::Base
+            && span.text == portia_core::relay::SETTLED_TURN_OPEN_MODE_FRAMING && !span.token_ids.is_empty()));
+        let spans = &rollout.spans;
         assert!(spans
             .iter()
             .any(|s| s.resolved_bank == CartridgeBank::ThinkingStance && !s.token_ids.is_empty()));

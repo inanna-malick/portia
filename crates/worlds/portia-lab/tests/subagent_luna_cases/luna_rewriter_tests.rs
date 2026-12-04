@@ -502,9 +502,15 @@ for line in sys.stdin:
     op = req.get("op")
     if op == "runtime_metadata":
         resp = {"status": "runtime_metadata", "provenance": {"requested_model": "Qwen/Qwen3.5-0.8B-Base", "cartridge_mounted": False}, "available_banks": []}
-    elif op in ("reset_session", "prefill", "begin_task"):
+    elif op in ("reset_session", "prefill", "prefill_untraced", "begin_task"):
         if op == "reset_session": closing_label = False
         resp = {"status": "prefilled", "token_ids": [tid for batch in req["token_batches"] for tid in batch] if req.get("token_batches") else [1, 2]}
+    elif op == "clone_kv_slot":
+        resp = {"status": "kv_slot_cloned", "src_kv_slot": req["src_kv_slot"], "dst_kv_slot": req["dst_kv_slot"], "existed": True}
+    elif op == "drop_kv_slot":
+        resp = {"status": "kv_slot_dropped", "kv_slot": req["kv_slot"], "existed": True}
+    elif op == "sample_token" and req.get("phase") == "ThinkingBody":
+        resp = {"status": "sampled_token", "token_id": 248069, "token_piece": "</think>", "token_ids": [248069]}
     elif op == "sample_token":
         phase = str(req.get("phase", "")).lower()
         if phase in ("modelabel", "mode_label"):

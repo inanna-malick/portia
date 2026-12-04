@@ -5,34 +5,20 @@ use super::{recorded_prefill_ids, CalibrationHistoryEntry, CalibrationPrefixSlot
 use crate::error::{CalibrationError, Result};
 use crate::stdio_client::WorkerTransport;
 use crate::wire::{
-    emit_replay_spans_for_turn_with_style, partition_task_prompt_prefill_spans,
+    emit_settled_replay_spans_for_turn, partition_task_prompt_prefill_spans,
     replay_wire_spans_into_worker, EpisodeSpanKind, EpisodeWireSpan,
 };
-use portia_core::relay::QwenTurnWireStyle;
 use portia_core::{CartridgeBank, KvPrefillDisposition, PenOwner, PrefillSegmentKind};
 
 pub(super) fn prefill_history<W: WorkerTransport + ?Sized>(
     worker: &mut W,
     mut cache: Option<&mut CalibrationPrefixSlotCache>,
     history: &[CalibrationHistoryEntry],
-    wire_style: QwenTurnWireStyle,
 ) -> Result<Vec<EpisodeWireSpan>> {
     super::validate_calibration_history(history)?;
     let policy = worker.bank_resolution_policy();
-    for (index, entry) in history.iter().enumerate() {
-        if let CalibrationHistoryEntry::RecordedAssistantTurn {
-            wire_style: recorded,
-            spans,
-        } = entry
-        {
-            if *recorded != wire_style {
-                return Err(CalibrationError::HistoryWireStyleMismatch {
-                    index,
-                    recorded: *recorded,
-                    requested: wire_style,
-                }
-                .into());
-            }
+    for entry in history {
+        if let CalibrationHistoryEntry::RecordedAssistantTurn { spans } = entry {
             crate::wire::validate_replay_banks(&policy, spans.as_slice())?;
         }
     }
@@ -90,8 +76,8 @@ pub(super) fn prefill_history<W: WorkerTransport + ?Sized>(
                 plan,
                 payload,
             } => {
-                let spans = emit_replay_spans_for_turn_with_style(
-                    turn_index, *mode, plan, payload, &policy, wire_style,
+                let spans = emit_settled_replay_spans_for_turn(
+                    turn_index, *mode, plan, payload, &policy,
                 );
                 for mut span in spans {
                     let outcome = worker.prefill_untraced(
@@ -105,9 +91,21 @@ pub(super) fn prefill_history<W: WorkerTransport + ?Sized>(
                     disposition = KvPrefillDisposition::AppendIntraTurnKv;
                 }
             }
-            CalibrationHistoryEntry::RecordedAssistantTurn { spans, .. } => {
-                replay_wire_spans_into_worker(worker, spans.as_slice(), disposition)?;
-                for (collapsed_index, mut span) in spans.iter().cloned().enumerate() {
+            CalibrationHistoryEntry::RecordedAssistantTurn { spans } => {
+                let mut recorded = spans.as_ref().clone();
+                let open = &mut recorded[0];
+                if open.token_ids.is_empty() {
+                    let ack = worker.prefill_untraced(
+                        open.resolved_bank, open.pen, open.to_wire_chunk(), disposition,
+                    )?;
+                    open.token_ids = recorded_prefill_ids(ack.token_ids)?;
+                } else {
+                    replay_wire_spans_into_worker(worker, std::slice::from_ref(open), disposition)?;
+                }
+                replay_wire_spans_into_worker(
+                    worker, &recorded[1..], KvPrefillDisposition::AppendIntraTurnKv,
+                )?;
+                for (collapsed_index, mut span) in recorded.into_iter().enumerate() {
                     span.kind = EpisodeSpanKind::AssistantCollapsedSpan {
                         turn_index,
                         collapsed_index,
@@ -118,8 +116,7 @@ pub(super) fn prefill_history<W: WorkerTransport + ?Sized>(
                 }
             }
             CalibrationHistoryEntry::ToolObs(observation) => {
-                // The previous assistant's fourth span can be detached Base. Its
-                // payload span retains the mode even on an unpatched worker.
+                // The settled tail records the route even on an unpatched worker.
                 let mode = tape
                     .iter()
                     .rev()

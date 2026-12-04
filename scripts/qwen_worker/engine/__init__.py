@@ -258,8 +258,18 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
         )
         del pre_hello
         resolved_family = measured_hello["canonical_model_family"]
-        self.effective_tokenizer_bytes = self.tokenizer.backend_tokenizer.to_str().encode("utf-8")
+        backend = self.tokenizer.backend_tokenizer
+        self.effective_tokenizer_bytes = backend.to_str().encode("utf-8")
+        controls = {name: backend.token_to_id(piece) for name, piece in (
+            ("think_close", "</think>"), ("im_end", "<|im_end|>"),
+            ("endoftext", "<|endoftext|>"), ("im_start", "<|im_start|>"),
+        )}
+        if controls["endoftext"] is None and all(controls[key] is not None for key in ("think_close", "im_end", "im_start")):
+            controls["endoftext"] = self.tokenizer.eos_token_id
+        if any(row is not None and not 0 <= row < measured_hello["vocab_size"] for row in controls.values()):
+            raise ValueError("Qwen ChatML control token lies outside the loaded checkpoint vocabulary")
         self.runtime_provenance = {
+            **({"qwen_thinking_tokens": controls} if all(row is not None for row in controls.values()) else {}),
             "requested_model": requested_model,
             "resolved_model_family": resolved_family,
             "cartridge_model_family": artifact_family,

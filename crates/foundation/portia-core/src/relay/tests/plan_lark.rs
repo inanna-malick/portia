@@ -1,7 +1,11 @@
 //! `llguidance` + `toktrie` BPE verification for [`super::PLAN_BODY_SINGLE_LINE_LARK`]
 //! across English, Russian Cyrillic, Japanese Kana/Kanji, and Chinese plans (`<= 350` LOC).
 
-use super::PLAN_BODY_SINGLE_LINE_LARK;
+use super::{
+    advance_to_mode, BankResolutionPolicy, GrammarCartridgeSpec, RelayMachine, RelayPhase,
+    UnconstrainedGrammarCartridge, PLAN_BODY_SINGLE_LINE_LARK,
+};
+use crate::{CartridgeBank, Mode};
 use lark_bpe_proptest::{GrammarAuditSuite, GrammarUnderTest, GrammarVerifier, TokenizerHarness};
 
 #[test]
@@ -16,10 +20,27 @@ fn plan_body_single_line_lark_accepts_unicode_scripts_and_rejects_whitespace_onl
     ];
     let tokenizer = TokenizerHarness::synthetic_byte_bpe(&merges, b"<|im_end|>")
         .expect("build synthetic byte+UTF8 BPE tokenizer");
-    let verifier = GrammarVerifier::new(
-        tokenizer,
-        GrammarUnderTest::Lark(PLAN_BODY_SINGLE_LINE_LARK.to_string()),
-    )
+    let mut relay = RelayMachine::with_bank_resolution(
+        BankResolutionPolicy::AllRequestedMounted,
+        portia_sql_types::lexer::sql_has_unclosed_quote,
+    );
+    relay.flush_harness_prefill(|_| vec![1]).unwrap();
+    advance_to_mode(&mut relay);
+    relay.step_trunk_token(50, " Read]\n").unwrap();
+    assert_eq!(relay.phase(), RelayPhase::PostModePrefill);
+    let header = relay.flush_harness_prefill(|text| {
+        assert_eq!(text, "Plan:");
+        vec![80, 108, 97, 110, 58]
+    }).unwrap().unwrap();
+    assert_eq!(header.consumer_bank, CartridgeBank::ModePlan(Mode::Read));
+    assert_eq!(relay.phase(), RelayPhase::PlanBody);
+    let mounted = relay.active_span_cartridge(&UnconstrainedGrammarCartridge);
+    assert_eq!(mounted, super::SpanCartridge::new(
+        CartridgeBank::ModePlan(Mode::Read),
+        GrammarCartridgeSpec::lark(PLAN_BODY_SINGLE_LINE_LARK),
+    ));
+    let lark = mounted.grammar.to_llguidance_lark().unwrap().into_owned();
+    let verifier = GrammarVerifier::new(tokenizer, GrammarUnderTest::Lark(lark))
     .expect("compile PLAN_BODY_SINGLE_LINE_LARK in llguidance");
 
     let suite = GrammarAuditSuite {

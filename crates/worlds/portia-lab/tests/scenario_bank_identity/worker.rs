@@ -21,6 +21,7 @@ pub(super) enum TransportFault {
 
 pub(super) struct ScriptedWorker {
     tokens: VecDeque<(RelayPhase, u32, String)>,
+    slots: std::collections::BTreeSet<String>,
     pub(super) fault: TransportFault,
 }
 
@@ -32,6 +33,7 @@ impl ScriptedWorker {
     ) -> anyhow::Result<Self> {
         let mut worker = Self {
             tokens: VecDeque::new(),
+            slots: std::collections::BTreeSet::from(["default".to_owned()]),
             fault: TransportFault::None,
         };
         let lineage = tree.lineage_to(target)?;
@@ -54,18 +56,20 @@ impl ScriptedWorker {
                 } else {
                     &step.payload
                 };
-                worker.push_turn(step.mode, payload);
+                worker.push_turn(step.mode, &step.grounded_plan_line(), payload);
             }
         }
         Ok(worker)
     }
 
-    fn push_turn(&mut self, mode: Mode, payload: &str) {
-        use RelayPhase::{ModeLabel, PayloadBody};
+    fn push_turn(&mut self, mode: Mode, plan: &str, payload: &str) {
+        use RelayPhase::{ModeLabel, PayloadBody, PlanBody};
         let label = format!(" {}", mode.as_str());
         self.tokens.extend([
             (ModeLabel, 3000, label),
             (ModeLabel, TOKEN_CLOSE_BRACKET, "]".into()),
+            (PlanBody, 3500, format!(" {plan}")),
+            (PlanBody, TOKEN_NEWLINE, "\n".into()),
             (PayloadBody, 4001, payload.to_owned()),
             (PayloadBody, TOKEN_NEWLINE, "\n".into()),
             (PayloadBody, 5001, mode.route_tag().close_tag().into()),
@@ -92,14 +96,26 @@ impl WorkerTransport for ScriptedWorker {
         Ok(())
     }
 
+    fn clone_kv_slot(&mut self, src: &str, dst: &str) -> Result<bool> {
+        let existed = self.slots.contains(src);
+        if existed {
+            self.slots.insert(dst.to_owned());
+        }
+        Ok(existed)
+    }
+
+    fn drop_kv_slot(&mut self, slot: &str) -> Result<bool> {
+        Ok(self.slots.remove(slot))
+    }
+
     fn prefill_token_batches(
         &mut self,
         _: CartridgeBank,
         _: PenOwner,
         _: &[Vec<u32>],
-        _: KvPrefillDisposition,
+        disp: KvPrefillDisposition,
     ) -> Result<()> {
-        if self.fault == TransportFault::TargetRestore {
+        if self.fault == TransportFault::TargetRestore && disp == KvPrefillDisposition::ResetSessionKv {
             return Err(portia_runtime::RuntimeError::SlotPoisoned {
                 message: "scripted restore failure".into(),
             });

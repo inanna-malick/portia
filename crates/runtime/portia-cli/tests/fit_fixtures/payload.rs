@@ -81,8 +81,15 @@ fn check_fork(
             && reference.starts_with(&common)
             && common.len() == witness.payload_byte_offset
     );
-    let ids: Vec<_> = spans[..pivot]
-        .iter()
+    let settled: Vec<EpisodeWireSpan> = serde_json::from_value(room["rollout"]["settled_spans"].clone())?;
+    let settled_end = settled.iter().position(|s| matches!(s.kind,
+        EpisodeSpanKind::AssistantCollapsedSpan { turn_index, collapsed_index: 0 }
+        if turn_index == witness.turn_index)).context("missing settled fork turn")?;
+    let active_start = spans.iter().position(|s| matches!(s.kind,
+        EpisodeSpanKind::AssistantRelaySpan { turn_index, span_index: 0, .. }
+        if turn_index == witness.turn_index)).context("missing active fork turn")?;
+    let ids: Vec<_> = settled[..settled_end].iter()
+        .chain(&spans[active_start..pivot])
         .flat_map(|s| {
             s.token_ids
                 .iter()

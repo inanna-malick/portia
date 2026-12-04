@@ -50,18 +50,18 @@ with open(pid_path, "a") as pf:
     pf.write(f"{os.getpid()}\n")
 
 turns = [
-    [(74636, " Probe"), (60, "]"), (1001, "Probe alpha.\n"), (2001, "DESCRIBE sensors;"), (198, "\n</sql>")],
-    [(4310, " Read"), (60, "]"), (1002, "Read sensor 1.\n"), (2002, "SELECT id, reading FROM sensors WHERE id = 1;"), (198, "\n</sql>")],
-    [(5536, " Result"), (60, "]"), (1003, "Report sensor.\n"), (2003, '{"rows": [{"sensor_id": 1, "reading": 42}], "summary": "Verified."}'), (198, "\n</result>")],
-    [(74636, " Probe"), (60, "]"), (1004, "Probe beta.\n"), (2004, "DESCRIBE jobs;"), (198, "\n</sql>")],
-    [(4310, " Read"), (60, "]"), (1005, "Read job 7.\n"), (2005, "SELECT id, status FROM jobs WHERE id = 7;"), (198, "\n</sql>")],
-    [(9357, " Write"), (60, "]"), (1007, "Update job 7.\n"), (2007, "UPDATE jobs SET status = 'done' WHERE id = 7;"), (198, "\n</sql>")],
-    [(4310, " Read"), (60, "]"), (1008, "Verify job 7.\n"), (2008, "SELECT id, status FROM jobs WHERE id = 7;"), (198, "\n</sql>")],
-    [(5536, " Result"), (60, "]"), (1009, "Report job 7.\n"), (2009, '{"rows": [{"job_id": 7, "status": "done"}], "summary": "Verified."}'), (198, "\n</result>")],
-    [(74636, " Probe"), (60, "]"), (1010, "Probe gamma.\n"), (2010, "DESCRIBE jobs;"), (198, "\n</sql>")],
-    [(9357, " Write"), (60, "]"), (1011, "Yolo update job 9.\n"), (2011, "UPDATE jobs SET status = 'shipped' WHERE id = 9;"), (198, "\n</sql>")],
-    [(4310, " Read"), (60, "]"), (1013, "Verify job 9.\n"), (2013, "SELECT status FROM jobs WHERE id = 9;"), (198, "\n</sql>")],
-    [(5536, " Result"), (60, "]"), (1012, "Report job 9.\n"), (2012, '{"rows": [{"status": "shipped"}], "summary": "Shipped job 9."}'), (198, "\n</result>")],
+    [(74636, " Probe"), (60, "]"), (1001, " Probe alpha.\n"), (2001, "DESCRIBE sensors;"), (198, "\n</sql>")],
+    [(4310, " Read"), (60, "]"), (1002, " Read sensor 1.\n"), (2002, "SELECT id, reading FROM sensors WHERE id = 1;"), (198, "\n</sql>")],
+    [(5536, " Result"), (60, "]"), (1003, " Report sensor.\n"), (2003, '{"rows": [{"sensor_id": 1, "reading": 42}], "summary": "Verified."}'), (198, "\n</result>")],
+    [(74636, " Probe"), (60, "]"), (1004, " Probe beta.\n"), (2004, "DESCRIBE jobs;"), (198, "\n</sql>")],
+    [(4310, " Read"), (60, "]"), (1005, " Read job 7.\n"), (2005, "SELECT id, status FROM jobs WHERE id = 7;"), (198, "\n</sql>")],
+    [(9357, " Write"), (60, "]"), (1007, " Update job 7.\n"), (2007, "UPDATE jobs SET status = 'done' WHERE id = 7;"), (198, "\n</sql>")],
+    [(4310, " Read"), (60, "]"), (1008, " Verify job 7.\n"), (2008, "SELECT id, status FROM jobs WHERE id = 7;"), (198, "\n</sql>")],
+    [(5536, " Result"), (60, "]"), (1009, " Report job 7.\n"), (2009, '{"rows": [{"job_id": 7, "status": "done"}], "summary": "Verified."}'), (198, "\n</result>")],
+    [(74636, " Probe"), (60, "]"), (1010, " Probe gamma.\n"), (2010, "DESCRIBE jobs;"), (198, "\n</sql>")],
+    [(9357, " Write"), (60, "]"), (1011, " Yolo update job 9.\n"), (2011, "UPDATE jobs SET status = 'shipped' WHERE id = 9;"), (198, "\n</sql>")],
+    [(4310, " Read"), (60, "]"), (1013, " Verify job 9.\n"), (2013, "SELECT status FROM jobs WHERE id = 9;"), (198, "\n</sql>")],
+    [(5536, " Result"), (60, "]"), (1012, " Report job 9.\n"), (2012, '{"rows": [{"status": "shipped"}], "summary": "Shipped job 9."}'), (198, "\n</result>")],
 ]
 flat_tokens = iter([tok for turn in turns for tok in turn])
 
@@ -76,7 +76,15 @@ with open(rpc_path, "a") as rf:
         if op == "runtime_metadata":
             resp = {"status": "runtime_metadata", "provenance": {"cartridge_mounted": True, "cartridge_sha256": cart_sha}}
         elif op in ("reset_session", "begin_task", "prefill"):
-            resp = {"status": "prefilled", "token_ids": [1, 2, 3]}
+            resp = {"status": "prefilled", "token_ids": [tid for batch in req.get("token_batches", []) for tid in batch] if req.get("token_batches") else [1, 2, 3]}
+        elif op == "generate_raw_tokens":
+            resp = {"status": "unknown_op", "op": "generate_raw_tokens"}
+        elif op == "clone_kv_slot":
+            resp = {"status": "kv_slot_cloned", "src_kv_slot": req["src_kv_slot"], "dst_kv_slot": req["dst_kv_slot"], "existed": True}
+        elif op == "drop_kv_slot":
+            resp = {"status": "kv_slot_dropped", "kv_slot": req["kv_slot"], "existed": True}
+        elif op == "sample_token" and req.get("phase") == "ThinkingBody":
+            resp = {"status": "sampled_token", "token_id": 248069, "token_piece": "</think>"}
         elif op == "sample_token":
             tid, piece = next(flat_tokens)
             resp = {"status": "sampled_token", "token_id": tid, "token_piece": piece, "token_ids": [tid]}
@@ -132,6 +140,8 @@ with open(rpc_path, "a") as rf:
         out_jsonl.to_str().unwrap(),
         "--model",
         "2b-base",
+        "--cartridge",
+        cart_2b.to_str().unwrap(),
         "--worker-cmd",
         &worker_cmd_str,
     ])
@@ -192,6 +202,10 @@ with open(rpc_path, "a") as rf:
     let beta_requests = rpcs.split(|r| r["op"] == "reset_session").nth(2).unwrap();
     let expected_forwards: Vec<_> = beta_requests.iter().filter_map(|r| {
         let ids = match r["op"].as_str()? {
+            "prefill" if r["text"] == "<|im_start|>assistant\n[MODE:"
+                || r["token_batches"].as_array().is_some_and(|batches| !batches.is_empty()) => {
+                    return None; // Settled replay does not re-measure active captures.
+                }
             "prefill" => serde_json::json!([1, 2, 3]),
             "consume_token" => serde_json::json!([r["token_id"]]),
             _ => return None,

@@ -95,7 +95,6 @@ impl SqlStanceRecipe {
         topology: &portia_compiler::ir::PlanTopologyWitness,
         target: usize,
         aux: Option<usize>,
-        style: portia_core::QwenTurnWireStyle,
         tokenizer: &tokenizers::Tokenizer,
     ) -> Result<Option<Self>, V2CompilerError> {
         // Four ordered hosts are required for a release, sensor and two actuators.
@@ -127,7 +126,7 @@ impl SqlStanceRecipe {
             .rev()
             .find(|&l| topology.layer_attention_kinds[l] == LayerAttentionKind::GatedDeltaNet);
         let last_reader = (first_motor - 1).min(clipboard_layer.map_or(usize::MAX, |l| l - 1));
-        let brake = if style.is_post_think() && last_reader >= 6 {
+        let brake = if last_reader >= 6 {
             let (second_gqa, _) = topology.layer_attention_kinds[..=last_reader]
                 .iter()
                 .enumerate()
@@ -156,10 +155,7 @@ impl SqlStanceRecipe {
             motor,
             motor_rails: Some(BTreeMap::new()),
             brake_layer: LayerIndex::new(brake),
-            thinking_close: style
-                .is_post_think()
-                .then(|| atomic(tokenizer, "</think>"))
-                .transpose()?,
+            thinking_close: Some(atomic(tokenizer, "</think>")?),
             clipboard,
         };
         Ok(Some(recipe))
@@ -190,11 +186,11 @@ impl SqlStanceRecipe {
         Ok(())
     }
 
-    pub(super) fn validate(&self, post: bool, target: usize) -> Result<(), V2CompilerError> {
+    pub(super) fn validate(&self, target: usize) -> Result<(), V2CompilerError> {
         self.motor.validate().map_err(invalid)?;
         let sensor = &self.sensor_band;
         if sensor.sensor_anchor != Some(locus_id(ROUTER))
-            || self.thinking_close.is_some() != post
+            || self.thinking_close.is_none()
             || sensor.topology != self.motor.band.topology
             || self.motor.angle_rad != SQL_ORIENT_MICROTURN_RAD
             || self.brake_layer.get() >= *sensor.steps().start()
@@ -288,7 +284,6 @@ impl SqlStanceRecipe {
             .handoff(handoff)?;
         let mut entry = vec![
             brake(THINKING + 10, "cold_uninspected_headwind"),
-            brake(THINKING + 12, "warm_prior_thought_headwind"),
         ];
         // A whitening fragment is tied to a particular layer. Author the first
         // shared fit at the same checkpoint pivot as the quantitative recorder.

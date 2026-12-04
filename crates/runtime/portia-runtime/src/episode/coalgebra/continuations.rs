@@ -9,11 +9,31 @@ impl<
     type Step = EpisodeStep<P, Obs, EnvState>;
     type Error = RuntimeError;
 
-    fn resume(mut self, reply: PrefillReply) -> Result<Self::Step, Self::Error> {
-        if let Some(family) = &reply.model_family {
+    fn resume(self, reply: PrefillReply) -> Result<Self::Step, Self::Error> {
+        self.resume_with_turn_records(reply, |_| {})
+    }
+}
+
+impl<P, Obs, EnvState> EpisodePrefillCont<P, Obs, EnvState>
+where
+    P: WireProtocol,
+    Obs: EpisodeObservation<P>,
+    EnvState: EpisodeEnvCoalgebra<P, Observation = Obs>,
+{
+    /// Expose the verified turn's records to the live interpreter before the
+    /// next episode step consumes it (including terminal conversational asks).
+    pub(in crate::episode) fn resume_with_turn_records(
+        mut self,
+        reply: PrefillReply,
+        completed: impl FnOnce(&CompletedRelayTurn<P>),
+    ) -> Result<EpisodeStep<P, Obs, EnvState>, RuntimeError> {
+        if reply.model_family.is_some() || reply.qwen_thinking_tokens.is_some() {
             if self.turn_cont.is_some() || !self.ledger.spans.is_empty() {
                 return Err(RuntimeError::invalid_transition("checkpoint identity outside first task prefill"));
             }
+            self.ledger.qwen_thinking_tokens = reply.qwen_thinking_tokens;
+        }
+        if let Some(family) = &reply.model_family {
             if let Some(expected) = &self.ledger.config.model_family {
                 if expected != family {
                     return Err(RuntimeError::invalid_transition(format!(
@@ -45,6 +65,9 @@ impl<
                     captured_layers,
                     captured_sites,
                 });
+                if let TurnCoalgebraStep::Complete(turn) = &next_turn_step {
+                    completed(turn);
+                }
                 lift_turn_step(self.env_state, self.ledger, next_turn_step)
             }
             None => {
@@ -114,8 +137,8 @@ impl<
     fn resume(mut self, reply: ConsumeTokenReply) -> Result<Self::Step, Self::Error> {
         let ui_turn_idx = self.ledger.ui_turn_index()?;
         if let Some(span) = P::last_recorded_span(&self.turn_cont.state).cloned() {
-            if span.thinking_budget_forced && reply.token_ids != span.token_ids {
-                return Err(RuntimeError::invalid_transition("worker did not acknowledge the native forced thinking closer"));
+            if reply.token_ids != span.token_ids {
+                return Err(RuntimeError::invalid_transition("worker acknowledged different token IDs for the planned consume"));
             }
             let requested_bank =
                 P::last_requested_consume_bank(&self.turn_cont.state).unwrap_or(span.consumer_bank);
@@ -376,6 +399,7 @@ impl<
         ledger.events.push(SessionEvent {
             mode: completed.mode,
             route: completed.route,
+            thinking: completed.thinking,
             plan: completed.plan,
             payload: completed.payload,
             action: resolved_action,

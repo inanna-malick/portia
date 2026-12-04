@@ -339,23 +339,18 @@ fn append_mode_plan_obligations(
     let mut next_plan_slot_by_mode: BTreeMap<Mode, usize> = BTreeMap::new();
 
     let span = plan.turn_framing.plan();
-    let plan_ledges = span.iter().flat_map(|span| &span.step_zero_induction_ledges);
+    let plan_ledges = &span.step_zero_induction_ledges;
     for ledge in plan.shared_induction_ledges.iter().chain(plan_ledges) {
         payload_tokens.insert(ledge.promote_token_id.get());
         payload_tokens.extend(ledge.suppress_token_ids.iter().map(|t| t.get()));
     }
     for diode in plan.payload_diodes.result_array_open_diode.iter()
-        .chain(span.and_then(|s| s.readonly_plan_step0_diode.as_ref()))
+        .chain(span.readonly_plan_step0_diode.as_ref())
     {
         payload_tokens.insert(diode.promote_token_id.get());
         payload_tokens.extend(diode.suppress_token_ids.iter().map(|t| t.get()));
     }
     payload_tokens.insert(plan.payload_diodes.close_token_id.get());
-    let Some(span) = span else {
-        anyhow::ensure!(harvester.plan_positive_rows.is_empty() && harvester.plan_scope_rows.values().all(BTreeSet::is_empty),
-            "post-think capture contains measured ModePlan rows");
-        return Ok(());
-    };
     let targets = &plan.harvest_targets;
     let newline_id = span.sentence_period_diode.promote_token_id.get();
     for starter in &span.step_zero_obligation_diodes {

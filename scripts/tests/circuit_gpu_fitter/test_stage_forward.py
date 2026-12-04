@@ -248,7 +248,8 @@ class StageForwardTests(unittest.TestCase):
         measured = compute_rust_parity_checkpoint_config_sha256(self.ckpt)
         routing = {"protocol": "qwen_post_think_direct", "steered_banks": ["ThinkingStance"],
                    "declared_base_passthrough_banks": ["Base", "OrientTrunk", "Prefill:User", "Prefill:Schema",
-                       "Prefill:ToolObs", *[f"ModePayload:{s}" for s in ("Probe","Read","Write","Ask","Result","Abstain")]]}
+                       "Prefill:ToolObs", *[f"Mode{phase}:{mode}" for phase in ("Plan", "Payload")
+                                           for mode in ("Probe", "Read", "Write", "Ask", "Result", "Abstain")]]}
         return {"schema_version": "portia-stage-forward-v2", "pass": "deployed", "stage_index": 0,
                 "plan_sha256": "d" * 64, "allocation_sha256": "a" * 64, "checkpoint_config_sha256": measured,
                 "installed_substrate_sha256": installed,
@@ -1051,7 +1052,12 @@ class StageForwardTests(unittest.TestCase):
         self.assertEqual(cursor["token_ids"], [271, 58, 22098, 25])
         from tests.hf_release.sql_tokenizer import MODE_LABELS
         self.assertEqual(constrained("OrientTrunk", "RouterPen", "ModeLabel", {"LiteralSet": MODE_LABELS}, "]"), " Probe]")
-        request("prefill", bank="ModePayload:Probe", text="\n<sql>\n")
+        frame = request("prefill", bank="ModePlan:Probe", text="\nPlan:")
+        self.assertEqual(engine.tokenizer.decode(frame["token_ids"]), "\nPlan:")
+        self.assertEqual(constrained("ModePlan:Probe", "PayloadPen", "PlanBody",
+                                     {"LarkGrammar": r"start: / [^\r\n]*[^ \t\r\n][^\r\n]{2,}\n/"}, "\n"),
+                         " Proceed.\n")
+        request("prefill", bank="ModePayload:Probe", text="<sql>\n")
         self.assertEqual(constrained("ModePayload:Probe", "PayloadPen", "PayloadBody",
                                      {"LarkGrammar": 'start: "SHOW TABLES;"'}, ";"), "SHOW TABLES;")
 
@@ -1066,6 +1072,10 @@ class StageForwardTests(unittest.TestCase):
         self.assert_mount(result, src, {"kind": "overlay", "groups": [0], "executable_sha256": proof["executable_sha256"],
                                       "installed_substrate_sha256": proof["installed_substrate_sha256"]})
         self.assert_observations(result)
+
+
+_PLAN_FRAME = "Plan:"
+_PLAN_BODY = " Proceed."
 
 
 _PLACEMENT_ACCESS_TRAILER = "-- session_access: READ_ONLY (writes disabled)"
@@ -1098,7 +1108,8 @@ def write_sql_checkpoint(path, tokenizer_snapshot=None, *, clipboard_host=False,
             raise ValueError("the payload read fixture requires its generated tokenizer and untied output head")
         extra_lexemes = payload_lexemes(payload_read_tables)
     tokenizer, ids = write_sql_tokenizer(
-        path, tokenizer_snapshot, extra_lexemes=extra_lexemes, placement_lexicon=placement_lexicon,
+        path, tokenizer_snapshot, extra_lexemes=(*extra_lexemes, _PLAN_FRAME, _PLAN_BODY),
+        placement_lexicon=placement_lexicon,
     )
     if separable_router and tokenizer_snapshot is None:
         for prose in _SQL_ROUTER_SOCKET_PROSE:
@@ -1172,6 +1183,7 @@ def write_sql_checkpoint(path, tokenizer_snapshot=None, *, clipboard_host=False,
             for mode, marker in [(" Probe]", USER_ROLE), (" Read]", "CREATE TABLE"), (" Result]", " rows)"),
                                  (" Ask]", "0 rows)"), (" Write]", "SELECT"), (" Hold]", "DESCRIBE")]:
                 model.lm_head.weight[ids[mode][0], 14 + markers.index(marker)] = 4.
+    configure_fixture_plan(model, tokenizer)
     model.save_pretrained(path)
     record = {
         "family": "Qwen/Qwen3.5-0.8B", "revision": "tiny-stage-fixture",
@@ -1193,6 +1205,36 @@ def write_sql_checkpoint(path, tokenizer_snapshot=None, *, clipboard_host=False,
         del record["stage_transport"]
     (path / "stage_fixture.json").write_text(json.dumps(record, indent=2) + "\n")
     return record
+
+
+@torch.no_grad()
+def configure_fixture_plan(model, tokenizer):
+    """Give the local synthetic checkpoint a grammar-admissible Plan transition."""
+    encode = lambda text: tokenizer.encode(text, add_special_tokens=False)
+    frame_ids, body_ids = encode(_PLAN_FRAME), encode(_PLAN_BODY)
+    if len(frame_ids) != 1 or len(body_ids) != 1:
+        # A supplied tokenizer is used unchanged for independent thought-entry probes.
+        return
+    frame, = frame_ids
+    body, = body_ids
+    newline, = encode("\n")
+    emb = model.get_input_embeddings().weight
+    head = model.get_output_embeddings().weight
+    if head.data_ptr() != emb.data_ptr():
+        emb[frame, 24], emb[body, 25] = 2, 2
+        head[body, 24], head[newline, 25] = 16, 16
+        return
+    # Reuse passive delimiter columns without changing existing token
+    # embeddings. Flipping the semicolon axis after the body suppresses
+    # repetition while the newline axis drives completion.
+    scale = float(emb[0, 0])
+    emb[frame, 20] = -2 * scale
+    emb[body, 20], emb[body, 21] = -2 * scale, scale
+    mlp = model.model.layers[-1].mlp
+    channel = 5
+    mlp.gate_proj.weight[channel, 20] = -1
+    mlp.up_proj.weight[channel, 21] = 1
+    mlp.down_proj.weight[20:22, channel] = 32 * scale
 
 
 def configure_sql_verb_attention(model, tokenizer, modes):

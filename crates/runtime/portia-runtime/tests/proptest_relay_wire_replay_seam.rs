@@ -8,7 +8,7 @@
 mod common;
 
 use common::{mode_tokens, RecordedOp, ScriptedWorker};
-use portia_core::bpe::{TOKEN_DOUBLE_NEWLINE, TOKEN_NEWLINE};
+use portia_core::bpe::{TOKEN_DOUBLE_NEWLINE, TOKEN_NEWLINE, TOKEN_THINK_CLOSE};
 use portia_core::relay::{
     BankResolutionPolicy, RelayMachine, RelayPhase, UnconstrainedGrammarCartridge,
 };
@@ -76,6 +76,8 @@ fn drive_relay_with_chunking(
     let policy = BankResolutionPolicy::AllRequestedMounted;
     let mut m = RelayMachine::with_bank_resolution(policy, portia_sql_types::lexer::sql_has_unclosed_quote);
     let _ = m.flush_harness_prefill(|t| vec![t.len() as u32]).unwrap();
+    m.step_trunk_token(TOKEN_THINK_CLOSE, "</think>").unwrap();
+    m.flush_harness_prefill(|t| vec![t.len() as u32]).unwrap();
     for (tid, piece) in mode_tokens(mode) {
         m.step_trunk_token_under_grammar(tid, piece, &UnconstrainedGrammarCartridge).unwrap();
     }
@@ -185,7 +187,7 @@ proptest! {
         prop_assert_eq!(&coarse.action, &fine.action);
         prop_assert_eq!(&coarse.full_wire_text, &fine.full_wire_text);
 
-        // 2. Single-turn 4-span replay byte-exactness + JSON-RPC serde round-trip invariance!
+        // 2. Single-turn active replay byte-exactness + JSON-RPC serde round-trip invariance!
         let policy = BankResolutionPolicy::AllRequestedMounted;
         let turn_spans = emit_replay_spans_for_completed_turn(0, &fine, &policy).unwrap();
         let mut truncated = fine.clone();
@@ -205,6 +207,7 @@ proptest! {
         let mut events = vec![SessionEvent {
             mode: fine.mode,
             route: fine.route,
+            thinking: fine.thinking.clone(),
             plan: fine.plan.clone(),
             payload: fine.payload.clone(),
             action: fine.action.clone(),
@@ -230,6 +233,7 @@ proptest! {
             events.push(SessionEvent {
                 mode: t2.mode,
                 route: t2.route,
+                thinking: t2.thinking,
                 plan: t2.plan,
                 payload: t2.payload,
                 action: t2.action,
@@ -287,7 +291,7 @@ proptest! {
             use portia_runtime::wire::{emit_replay_spans_for_episode_with_policy, FinalAskReplayPolicy};
             let room_spans = emit_replay_spans_for_episode_with_policy(0, &prompt,
                 KvPrefillDisposition::ResetSessionKv, prefix_events, &policy,
-                FinalAskReplayPolicy::OmitCompletedRoomReply).unwrap();
+                FinalAskReplayPolicy::OmitCompletedRoomReply, None).unwrap();
             let expected_len = prefix_ep_spans.len() - usize::from(fine.mode == Mode::Ask);
             prop_assert_eq!(&room_spans[..], &prefix_ep_spans[..expected_len]);
             let history = [
@@ -305,7 +309,7 @@ proptest! {
                 1,
                 &history,
                 common::calibration_header(Mode::Result),
-                CalibrationPlanMode::TeacherForced {
+                CalibrationPlanMode::TeacherForced { thinking: String::new(), thinking_tokens: vec![],
                     plan_line: "Finish.".to_string(),
                     plan_tokens: vec![(3001, " Finish.".to_string()), (TOKEN_NEWLINE, "\n".to_string())],
                 },

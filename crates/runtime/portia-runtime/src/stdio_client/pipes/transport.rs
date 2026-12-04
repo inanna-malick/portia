@@ -1,3 +1,4 @@
+use crate::stdio_client::connection::{accept_prefill, accept_prefill_token_batches, prefill_token_batch_request};
 use super::*;
 
 impl WorkerTransport for SharedStdioWorkerHandle {
@@ -132,23 +133,7 @@ impl WorkerTransport for SharedStdioWorkerHandle {
             capture_residual: eff.values.includes_residual(),
         };
         let resp = self.query_slot_forward(req)?;
-        match resp {
-            WorkerResponse::Prefilled {
-                token_ids,
-                captured_layers,
-                captured_sites,
-                top_token_ids,
-            } => Ok(PrefillOutcome {
-                token_ids,
-                captured_layers,
-                captured_sites,
-                top_token_ids,
-            }),
-            other => Err(WorkerFatalError::ProtocolMismatch(format!(
-                "expected Prefilled response, got {other:?}"
-            ))
-            .into()),
-        }
+        accept_prefill(resp)
     }
 
     fn prefill_untraced(
@@ -187,16 +172,16 @@ impl WorkerTransport for SharedStdioWorkerHandle {
         }
     }
 
-    fn prefill_token_batches(
+    fn prefill_token_batches_with_capture(
         &mut self,
         bank: CartridgeBank,
         pen: PenOwner,
         batches: &[Vec<u32>],
         kv_disposition: KvPrefillDisposition,
-    ) -> Result<()> {
-        let request = super::super::connection::prefill_token_batch_request(bank, pen, batches, kv_disposition);
-        let response = self.query_slot_forward(request)?;
-        super::super::connection::accept_prefill_token_batches(response, batches)
+        capture: &CaptureRequest,
+    ) -> Result<PrefillOutcome> {
+        let request = prefill_token_batch_request(bank, pen, batches, kv_disposition, capture);
+        accept_prefill_token_batches(self.query_slot_forward(request)?, batches)
     }
 
     fn sample_token(

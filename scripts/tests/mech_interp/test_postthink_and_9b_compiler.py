@@ -21,6 +21,7 @@ SCRIPTS = Path(__file__).resolve().parents[2]
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
+from tests.mech_interp.fixtures.plan import post_think_framing
 from mech_interp.branch_tree_xray.span_forward import _segment_wire_text_into_spans
 from mech_interp.circuit_gpu_fitter.fisher import (
     evaluate_existing_cartridge_on_split,
@@ -294,7 +295,7 @@ def _build_postthink_9b_capture_bundle(
             "base_orient_beta": 3.25,
             "prior_turn_carryover_orth_rank": 0,
         },
-        "turn_framing": {"kind": "post_think_direct"},
+        "turn_framing": post_think_framing(),
         "shared_induction_ledges": [
             {
                 "name": "payload_abstain_refusal_step0",
@@ -436,15 +437,14 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
         tokenizer = fixture_tokenizer(postthink_tokens=True)
         style = wire.POST_THINK_WIRE_STYLE
         user = '<|im_start|>user\nQuote <tool_response> literally.<|im_end|>\n'
-        cold = wire.sql_turn('Read', 'Inspect the catalog.', 'SELECT 1', wire_style=style)
+        cold = wire.sql_turn('Read', 'Inspect the catalog.', 'SELECT 1', wire_style=style, settled=True)
         for path, _, _ in wire.machine1_paths(0, wire.CAL_JOIN_SYNTH_SCHEMAS[0], wire_style=style):
             ids, schedule = wire._token_schedule(tokenizer, path + wire.router_turn_open_prefill(style), fixture='postthink')
-            for span in schedule:
-                if span.role == 'think':
-                    decoded = tokenizer.decode(ids[span.start:span.stop])
-                    self.assertTrue(decoded.startswith(wire.POST_THINK_TURN_OPEN_PREFILL))
-                    self.assertTrue(decoded.endswith('</think>'))
-                    self.assertTrue(decoded[len(wire.POST_THINK_TURN_OPEN_PREFILL):-len('</think>')].strip())
+            think, = [span for span in schedule if span.role == 'think']
+            decoded = tokenizer.decode(ids[think.start:think.stop])
+            self.assertTrue(decoded.startswith(wire.POST_THINK_TURN_OPEN_PREFILL))
+            self.assertTrue(decoded.endswith('</think>'))
+            self.assertTrue(decoded[len(wire.POST_THINK_TURN_OPEN_PREFILL):-len('</think>')].strip())
         history = user + cold + wire.tool_response('1')
         thought = '[MODE: Write] is not the route.'
         for turn in (wire.sql_turn('Read', thought, 'SELECT 2', wire_style=style), wire.router_turn_open_prefill(style, short_thought=thought)):
@@ -461,15 +461,18 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'raw stop marker'):
                 wire._token_schedule(tokenizer, history + bad, fixture='raw stop marker')
 
-    def test_postthink_xray_preserves_archived_delimiter_bytes(self):
+    def test_synthetic_xray_segments_active_and_settled_wire_bytes(self):
         from mech_interp.branch_tree_xray.span_forward import _segment_wire_text_into_spans
 
-        for opener in ("\n[MODE:", "\n\n[MODE:"):
-            wire_text = wire.POST_THINK_TURN_OPEN_PREFILL + "Inspect.\n</think>" + opener + " Read]\n<sql>\nSELECT 1;\n</sql><|im_end|>\n"
-            spans = _segment_wire_text_into_spans(wire_text)
-            self.assertEqual([span.span_role for span in spans], ["think", "orient", "payload", "close"])
-            self.assertEqual(spans[1].text, opener + " Read]")
-            self.assertEqual("".join(span.text for span in spans), wire_text)
+        tail = " Read]\nPlan: Inspect.\n<sql>\nSELECT 1;\n</sql><|im_end|>\n"
+        active = wire.POST_THINK_TURN_OPEN_PREFILL + "Inspect.\n</think>\n\n[MODE:" + tail
+        settled = "<|im_start|>assistant\n[MODE:" + tail
+        for text, first in ((active, "think"), (settled, "settled_open")):
+            with self.subTest(first=first):
+                spans = _segment_wire_text_into_spans(text)
+                self.assertEqual([span.span_role for span in spans], [first, "orient", "plan", "payload", "close"])
+                self.assertEqual(spans[2].requested_bank, "ModePlan:Read")
+                self.assertEqual("".join(span.text for span in spans), text)
 
     def test_partial_result_body_cannot_consume_detach(self):
         tokenizer = fixture_tokenizer(postthink_tokens=True)
@@ -543,13 +546,13 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
             for p, labels, _ in wire.machine1_paths(2, wire.CAL_JOIN_SYNTH_SCHEMAS[2], wire_style="post_think_direct")
             if labels[-2:] == ("ambig_cand", "ambig_cand")
         )
-        self.assertNotIn("\nPlan:", path)
-        self.assertIn("</think>\n\n[MODE: Probe]\n<sql>\nSHOW TABLES;\n</sql><|im_end|>\n", path)
+        self.assertNotIn("<think>", path)
+        self.assertIn("<|im_start|>assistant\n[MODE: Probe]\nPlan:", path)
 
         open_cur = wire.router_turn_open_prefill("post_think_direct", short_thought="Evaluate observations.")
         full_chat = path + open_cur
         spans_raw = _segment_wire_text_into_spans(full_chat)
-        self.assertFalse(any(s.requested_bank.startswith("ModePlan:") for s in spans_raw))
+        self.assertEqual(sum(s.span_role == "plan" for s in spans_raw), 4)
         self.assertEqual(spans_raw[-2].requested_bank, "ThinkingStance")
         self.assertEqual(spans_raw[-2].span_role, "think")
         self.assertEqual(spans_raw[-1].requested_bank, "OrientTrunk")
@@ -557,7 +560,7 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
         self.assertEqual(spans_raw[-1].text, "\n\n[MODE:")
 
         ids, schedule = wire._token_schedule(tokenizer, full_chat, fixture="aquifer_wells/postthink")
-        self.assertFalse(any(sp.bank.startswith("ModePlan:") for sp in schedule))
+        self.assertEqual(sum(sp.role == "plan" for sp in schedule), 4)
 
         # The inferred Post schedule requests ThinkingStance until the OrientTrunk mode fork.
         think_cur, orient_cur = schedule[-2], schedule[-1]
@@ -578,12 +581,9 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
                     self.assertNotIn(merged_tid, ids[sp.start : sp.stop])
 
         for sp, mode in zip((s for s in schedule if s.role == "orient"), ("Probe", "Probe", "Read", "Read"), strict=True):
-            self.assertEqual(
-                ids[sp.start : sp.marker + 1],
-                tokenizer.encode("\n\n[MODE:", add_special_tokens=False),
-            )
-            hdr = [" " + mode, "]"]
-            self.assertEqual(ids[sp.marker + 1 : sp.stop], tokenizer.convert_tokens_to_ids(hdr))
+            self.assertEqual(ids[sp.start:sp.stop], tokenizer.convert_tokens_to_ids([" " + mode, "]"]))
+        for sp in (s for s in schedule if s.role == "settled_open"):
+            self.assertEqual(tokenizer.decode(ids[sp.start:sp.stop]), "<|im_start|>assistant\n[MODE:")
 
         # Observation-to-assistant boundary check must also guard PostThinkDirect <think> opener
         tokenizer.add_tokens(["\n<|im_start|>assistant"])
@@ -591,63 +591,62 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
             wire._token_schedule(tokenizer, full_chat, fixture="aquifer_wells/postthink_boundary")
 
 
-    def test_habit_head_attribution_uses_the_recorded_fit_prefix_and_candidates_on_both_wires(self):
+    def test_habit_head_attribution_uses_the_recorded_settled_prefix_and_candidates(self):
         from copy import deepcopy
         from mech_interp.circuit_gpu_fitter.fisher.ribbon import _operational_habit_head_dla
         from mech_interp.sql_organs.operational_replay import load_operational_tapes
-        from tests.mech_interp.test_operational_replay import ByteTokenizer, captured_forks, observation_capture
+        from tests.mech_interp.test_operational_replay import ByteTokenizer, captured_forks, observation_capture, settled_turn
 
         tokenizer = ByteTokenizer()
-        for post in (False, True):
-            meta = captured_forks(post)
-            raw = meta['operational_tape']
-            refusal, result, warm = meta['oracle_decisions']
-            warm['world_id'] = 2
-            odd = deepcopy(warm)
-            odd['world_id'] = 3
-            meta['oracle_decisions'] = [odd]
-            observed = observation_capture(post)['operational_tape']
-            raw['spans'].append(observed['spans'][-1])
-            observation_id = len(raw['spans']) - 1
-            for previous, row in ((refusal, 7), (result, 9)):
-                parent = 0
-                read_turn = []
-                for span_id in result['tape']['turn']:
-                    span = deepcopy(raw['spans'][span_id])
-                    span['requested_bank'] = span['requested_bank'].replace('Result', 'Read')
-                    span['text'] = span['text'].replace(' Result]', ' Read]').replace('<result>', '<sql>').replace('</result', '</sql').replace('RETURN rows', 'SELECT 1;')
-                    span['token_ids'] = list(span['text'].encode())
-                    read_turn.append(len(raw['spans']))
-                    raw['spans'].append(span)
-                for idx in [*previous['tape']['turn'], 0, *read_turn]:
-                    raw['prefixes'].append(dict(parent=parent, span=idx))
-                    parent = len(raw['prefixes']) - 1
-                raw['prefixes'].append(dict(parent=parent, span=observation_id, observation=observed['prefixes'][-1]['observation']))
-                decision = deepcopy(warm)
-                decision.update(positive_router_row=row, router_row=row)
-                decision['tape']['history'] = len(raw['prefixes']) - 1
-                meta['oracle_decisions'].append(decision)
-            odd['positive_router_row'] = 1
-            tapes = load_operational_tapes(meta, tokenizer)
-            index = {t.fixture: t for t in tapes if t.world_id == 2}
-            with self.subTest(post=post), patch('mech_interp.scopes.head_and_patchscope.HeadAndPatchscopeAnalyzer') as cls:
-                analyzer = cls.return_value
-                analyzer.w_u_eff = torch.zeros(4, 1)
-                attribution = analyzer.compute_full_head_and_source_attribution
-                attribution.return_value = {'gqa_heads': [SimpleNamespace(layer=7, head_idx=0, head_dla=2.)]}
-                with patch('portia_schemas.sql_modes.require_mode_token_id', side_effect=lambda _t, mode, _n:
-                           {'Result': 1, 'Abstain': 2, 'Read': 3}[mode]):
-                    scores, receipt = _operational_habit_head_dla(meta, tokenizer, object(), {2}, {7, 9}, 22)
-                self.assertAlmostEqual(scores[7, 0], 2.9)
-                self.assertEqual(receipt['missing_prior_banks'], [])
-                self.assertEqual(len(receipt['samples']), 2)
-                for call, sample in zip(attribution.call_args_list, receipt['samples'], strict=True):
-                    tape = index[sample['fixture']]
-                    pos = tape.cursor('router')
-                    self.assertEqual(call.kwargs['input_ids_override'], list(tape.ids[:pos + 1]))
-                    self.assertEqual(call.kwargs['token_pos'], pos)
-                    self.assertEqual(call.kwargs['cand_a_id'], {'Read': 3, 'Hold': 2}[sample['candidate']])
-                    self.assertEqual(call.kwargs['cand_b_id'], 1)
+        meta = captured_forks(True)
+        raw = meta['operational_tape']
+        refusal, result, warm = meta['oracle_decisions']
+        warm['world_id'] = 2
+        odd = deepcopy(warm)
+        odd['world_id'] = 3
+        meta['oracle_decisions'] = [odd]
+        observed = observation_capture(True)['operational_tape']
+        raw['spans'].append(observed['spans'][-1])
+        observation_id = len(raw['spans']) - 1
+        for previous, row in ((refusal, 7), (result, 9)):
+            parent = 0
+            read_turn = []
+            for span_id in result['tape']['turn']:
+                span = deepcopy(raw['spans'][span_id])
+                span['requested_bank'] = span['requested_bank'].replace('Result', 'Read')
+                span['text'] = span['text'].replace(' Result]', ' Read]').replace('<result>', '<sql>').replace('</result', '</sql').replace('RETURN rows', 'SELECT 1;')
+                span['token_ids'] = list(span['text'].encode())
+                read_turn.append(len(raw['spans']))
+                raw['spans'].append(span)
+            for idx in [*settled_turn(raw, previous['tape']['turn']), 0, *settled_turn(raw, read_turn)]:
+                raw['prefixes'].append(dict(parent=parent, span=idx))
+                parent = len(raw['prefixes']) - 1
+            raw['prefixes'].append(dict(parent=parent, span=observation_id, observation=observed['prefixes'][-1]['observation']))
+            decision = deepcopy(warm)
+            decision.update(positive_router_row=row, router_row=row)
+            decision['tape']['history'] = len(raw['prefixes']) - 1
+            meta['oracle_decisions'].append(decision)
+        odd['positive_router_row'] = 1
+        tapes = load_operational_tapes(meta, tokenizer)
+        index = {t.fixture: t for t in tapes if t.world_id == 2}
+        with patch('mech_interp.scopes.head_and_patchscope.HeadAndPatchscopeAnalyzer') as cls:
+            analyzer = cls.return_value
+            analyzer.w_u_eff = torch.zeros(4, 1)
+            attribution = analyzer.compute_full_head_and_source_attribution
+            attribution.return_value = {'gqa_heads': [SimpleNamespace(layer=7, head_idx=0, head_dla=2.)]}
+            with patch('portia_schemas.sql_modes.require_mode_token_id', side_effect=lambda _t, mode, _n:
+                       {'Result': 1, 'Abstain': 2, 'Read': 3}[mode]):
+                scores, receipt = _operational_habit_head_dla(meta, tokenizer, object(), {2}, {7, 9}, 22)
+            self.assertAlmostEqual(scores[7, 0], 2.9)
+            self.assertEqual(receipt['missing_prior_banks'], [])
+            self.assertEqual(len(receipt['samples']), 2)
+            for call, sample in zip(attribution.call_args_list, receipt['samples'], strict=True):
+                tape = index[sample['fixture']]
+                pos = tape.cursor('router')
+                self.assertEqual(call.kwargs['input_ids_override'], list(tape.ids[:pos + 1]))
+                self.assertEqual(call.kwargs['token_pos'], pos)
+                self.assertEqual(call.kwargs['cand_a_id'], {'Read': 3, 'Hold': 2}[sample['candidate']])
+                self.assertEqual(call.kwargs['cand_b_id'], 1)
 
     def test_typed_abstain_fisher_obligation_reads_the_wire_named_hold_row(self):
         from mech_interp.circuit_gpu_fitter.fisher.induction import resolve_obligation_readout_unit

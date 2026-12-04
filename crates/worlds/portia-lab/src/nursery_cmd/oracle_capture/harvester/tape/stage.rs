@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 #[derive(Clone, Copy)]
 pub(super) struct RowPosition {
-    /// Index into this decision's four measured spans.
+    /// Index into this decision's five measured spans.
     pub turn: usize,
     pub label: usize,
     pub consumed: usize,
@@ -29,11 +29,14 @@ impl DecisionTape {
             .token
             .checked_add(1)
             .context("invalid router index")?;
-        let mut result = vec![RowPosition {
-            turn: router,
-            label: first,
-            consumed: first,
-        }];
+        let router_span = spans.get(self.router.span).context("missing router span")?;
+        let prediction = if first == router_span.token_ids.len() {
+            // ModePlan's first BPE contains the entire label and closing newline.
+            RowPosition { turn: 2, label: 0, consumed: 0 }
+        } else {
+            RowPosition { turn: router, label: first, consumed: first }
+        };
+        let mut result = vec![prediction];
         for i in first
             ..first
                 .checked_add(pos.router_background_count)
@@ -50,25 +53,25 @@ impl DecisionTape {
                 lo <= hi
                     && hi
                         <= spans
-                            .get(self.turn[1])
+                            .get(self.turn[2])
                             .context("missing plan span")?
                             .token_ids
                             .len(),
                 "plan rows outside span"
             );
             result.extend((lo..hi).map(|i| RowPosition {
-                turn: 1,
+                turn: 2,
                 label: i,
                 consumed: i,
             }));
         }
         let body_len = spans
-            .get(self.turn[2])
+            .get(self.turn[3])
             .context("missing payload span")?
             .token_ids
             .len();
         ensure!(
-            self.payload.span == self.turn[2],
+            self.payload.span == self.turn[3],
             "payload outside its turn"
         );
         for off in &pos.payload_offsets {
@@ -76,9 +79,9 @@ impl DecisionTape {
                 .checked_add(*off)
                 .context("payload extent overflow")?;
             let (turn, label) = if i < body_len {
-                (2, i)
+                (3, i)
             } else {
-                (3, i - body_len)
+                (4, i - body_len)
             };
             result.push(RowPosition {
                 turn,
@@ -211,13 +214,13 @@ mod tests {
         let tape: OperationalTape = serde_json::from_value(json!({
             "schema_version":2,"spans":[span(&[10,11],"Base","Base"),span(&[12],"Prefill:ToolObs","Base"),
                  span(&[13,14,15],"OrientTrunk","OrientTrunk"),span(&[16,17],"ModePlan:Read","ModePlan:Read"),
-                 span(&[18,19],"ModePayload:Read","ModePayload:Read"),span(&[20,21],"Base","Base")],
+                 span(&[18,19],"ModePayload:Read","ModePayload:Read"),span(&[20,21],"Base","Base"),span(&[9],"ThinkingStance","Base")],
             "prefixes":[{"span":0,"parent":null},{"span":1,"parent":0}],
             "driver_replies":{}
         }))?;
-        let decision: DecisionTape = serde_json::from_value(json!({
+        let mut decision: DecisionTape = serde_json::from_value(json!({
             "history":1,"history_sha256":"fixture","entry_prompt_sha256":"fixture","entry_prompt_turn":0,
-            "turn":[2,3,4,5],"router":{"span":2,"token":0},
+            "turn":[6,2,3,4,5],"router":{"span":2,"token":0},
             "payload":{"span":4,"bytes":[0,2],"tokens":[0,2]},"result_fork":null,"sql":null,
             "capture_positions":{"router_background_count":2,"plan_tokens":[0,2],"payload_offsets":[0,1,2,3]},
             "driver_reply":null
@@ -246,7 +249,7 @@ mod tests {
                     .iter()
                     .flat_map(|s| s.token_ids.iter().copied())
                     .collect::<Vec<_>>(),
-                (10..=last).collect::<Vec<_>>()
+                [10,11,12,9].into_iter().chain(13..=last).collect::<Vec<_>>()
             );
             assert_eq!(
                 spans.last().unwrap().bank,
@@ -259,6 +262,13 @@ mod tests {
                 }
             );
         }
+        decision.router.token = 2;
+        decision.capture_positions.router_background_count = 0;
+        decision.check_capture_rows(&tape.spans, &[16, 16, 17, 18, 19, 20, 21])?;
+        let prediction = decision.row_positions(&tape.spans)?[0];
+        let prefix = tape.consumed_prefix(&decision, prediction)?;
+        assert_eq!(prefix.last().unwrap().requested_bank, CartridgeBank::OrientTrunk);
+        assert_eq!(prefix.last().unwrap().token_ids, [13, 14, 15]);
         Ok(())
     }
 }

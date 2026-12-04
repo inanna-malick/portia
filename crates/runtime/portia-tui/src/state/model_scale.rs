@@ -15,7 +15,7 @@ pub fn format_cartridge_bank_badge_for_scale(
             "Base [Un-Steered W_0 · {} · 0 Active Slots]",
             scale.format_base_trunk_descriptor(false)
         ),
-        CartridgeBank::ThinkingStance => "ThinkingStance [Post thinking]".into(),
+        CartridgeBank::ThinkingStance => "ThinkingStance [Active thinking]".into(),
         CartridgeBank::OrientTrunk if scale.hidden_dim == 0 => {
             format!("OrientTrunk [{}]", scale.format_orient_slots())
         }
@@ -25,7 +25,7 @@ pub fn format_cartridge_bank_badge_for_scale(
             scale.hidden_dim
         ),
         CartridgeBank::ModePlan(mode) => format!(
-            "ModePlan({}) [{} · Pointer-ISA <think> Planning Cartridge]",
+            "ModePlan({}) [{} · Pointer-ISA Plan Cartridge]",
             mode.as_str(),
             scale.format_payload_slots()
         ),

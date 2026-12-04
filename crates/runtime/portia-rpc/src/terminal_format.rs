@@ -282,24 +282,29 @@ pub fn format_human_readable_session_events(events: &[SessionEvent<DriverObserva
             .open_tag()
             .trim_matches(|c| c == '<' || c == '>');
         let clean_payload = sanitize_terminal_text(&ev.payload);
+        let clean_thinking = sanitize_terminal_text(ev.thinking.trim());
+        for (line_index, line) in clean_thinking.lines().enumerate() {
+            let prefix = if line_index == 0 { "├─ [OODA: ORIENT] Thinking: " } else { "│    " };
+            lines.push(format!("{prefix}{line}"));
+        }
         let ask_mode_opt = ev.ask_widget.clone().or_else(|| {
             (ev.mode == Mode::Ask).then_some(AskInteractionMode::ConversationalClarify)
         });
         match &ask_mode_opt {
             Some(AskInteractionMode::ConversationalClarify) if ev.mode == Mode::Ask => {
                 lines.push(format!(
-                    "├─ [OODA: ORIENT] Mode: Ask · Chitchat (route: <{route_name}>)"
+                    "├─ [OODA: DECIDE] Mode: Ask · Chitchat (route: <{route_name}>)"
                 ));
             }
             Some(AskInteractionMode::WriteSqlConfirm { .. }) => {
                 lines.push(format!(
-                    "├─ [OODA: ORIENT] Mode: {} · Confirmed (route: <{route_name}>)",
+                    "├─ [OODA: DECIDE] Mode: {} · Confirmed (route: <{route_name}>)",
                     ev.mode.as_str()
                 ));
             }
             Some(AskInteractionMode::ConversationalClarify) | None => {
                 lines.push(format!(
-                    "├─ [OODA: ORIENT] Mode: {} (route: <{route_name}>)",
+                    "├─ [OODA: DECIDE] Mode: {} (route: <{route_name}>)",
                     ev.mode.as_str()
                 ));
             }
@@ -474,6 +479,7 @@ mod tests {
         let ev = SessionEvent {
             mode: Mode::Abstain,
             route: Mode::Abstain.route_tag(),
+            thinking: String::new(),
             plan: "Refuse blocked delete.".to_string(),
             payload: reason.to_string(),
             action: TypedTurnAction::parse_for_mode(Mode::Abstain, reason).unwrap(),

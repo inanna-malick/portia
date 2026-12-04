@@ -14,7 +14,7 @@ impl WireProtocol for InklingExoIsaProtocol {
     fn begin_turn_coalgebra(
         bank_resolution: BankResolutionPolicy,
         spec: &Self::TurnSpec,
-        _family: Option<&crate::ModelFamily>,
+        _thinking_tokens: Option<crate::bpe::QwenThinkingTokens>,
         _syntax: (),
     ) -> TurnCoalgebraStep<Self> {
         let resolved_spec = ExoIsaTurnRequestSpec {

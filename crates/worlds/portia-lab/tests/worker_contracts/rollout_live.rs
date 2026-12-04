@@ -2,7 +2,7 @@
 use anyhow::{Context, Result};
 use lark_bpe_proptest::TokenizerHarness;
 use portia_compiler::cartridge_compile::gpu_fit::{EvidenceRole, SqlRolloutGate};
-use portia_core::relay::{BankResolutionPolicy, RelayPhase, TURN_CLOSE_SUFFIX, TURN_OPEN_PREFILL};
+use portia_core::relay::{BankResolutionPolicy, RelayPhase, TURN_CLOSE_SUFFIX, POST_THINK_TURN_OPEN_PREFILL};
 use portia_core::{CartridgeBank, KvPrefillDisposition, Mode, PenOwner, QwenTurnWireStyle};
 use portia_lab::nursery_cmd::scenario_tree::{
     self, CompactNodeTranscriptTurn, ProceduralTreeRunConfig, RecordedSqlRoom, ReportSchemaVersion,
@@ -24,21 +24,19 @@ fn recorded_turn(
     tokenizer: &TokenizerHarness,
     policy: &BankResolutionPolicy,
     index: usize,
-    style: QwenTurnWireStyle,
     mode: Mode,
     payload: &str,
 ) -> Vec<EpisodeWireSpan> {
     use RelayPhase::*;
     let route = mode.route_tag();
     let mut schedule = Vec::new();
-    if style.is_post_think() {
-        schedule.extend([
+    schedule.extend([
             (
                 TurnOpenPrefill,
                 PenOwner::HarnessPen,
                 CartridgeBank::ThinkingStance,
                 None,
-                style.turn_open_prefill().into(),
+                POST_THINK_TURN_OPEN_PREFILL.into(),
             ),
             (
                 ThinkingBody,
@@ -54,16 +52,7 @@ fn recorded_turn(
                 None,
                 portia_core::relay::POST_THINK_MODE_OPEN_FRAMING.into(),
             ),
-        ]);
-    } else {
-        schedule.push((
-            TurnOpenPrefill,
-            PenOwner::HarnessPen,
-            CartridgeBank::OrientTrunk,
-            None,
-            TURN_OPEN_PREFILL.into(),
-        ));
-    }
+    ]);
     schedule.push((
         ModeLabel,
         PenOwner::RouterPen,
@@ -71,8 +60,7 @@ fn recorded_turn(
         Some(CartridgeBank::OrientTrunk),
         format!(" {}]", mode.as_str()),
     ));
-    if !style.is_post_think() {
-        schedule.extend([
+    schedule.extend([
             (
                 PostModePrefill,
                 PenOwner::HarnessPen,
@@ -87,20 +75,14 @@ fn recorded_turn(
                 Some(CartridgeBank::ModePlan(mode)),
                 " Check.\n".into(),
             ),
-        ]);
-    }
-    let after = if style.is_post_think() {
-        "\n"
-    } else {
-        "</think>\n"
-    };
+    ]);
     schedule.extend([
         (
             PostPlanPrefill,
             PenOwner::HarnessPen,
             CartridgeBank::ModePayload(mode),
             None,
-            format!("{after}{}\n", route.open_tag()),
+            format!("{}\n", route.open_tag()),
         ),
         (
             PayloadBody,
@@ -154,6 +136,31 @@ fn recorded_turn(
             },
         )
         .collect()
+}
+
+fn settled_fixture(spans: &[EpisodeWireSpan], turns: &[CompactNodeTranscriptTurn], tokenizer: &TokenizerHarness,
+    policy: &BankResolutionPolicy) -> Result<Vec<EpisodeWireSpan>> {
+    let mut settled = Vec::new();
+    let mut records = Vec::new();
+    for span in spans {
+        if let EpisodeSpanKind::AssistantRelaySpan { turn_index, span_index, phase } = span.kind {
+            records.push(portia_core::relay::PenSpanRecord {
+                thinking_budget_forced: span.thinking_budget_forced,
+                step_index: span_index, phase, pen: span.pen, producer_bank: span.producer_bank,
+                consumer_bank: span.resolved_bank, text: span.text.clone(), token_ids: span.token_ids.clone(),
+            });
+            if phase == RelayPhase::TurnComplete {
+                let mut folded = portia_runtime::fold_settled_turn_from_recorded_spans(
+                    turn_index, turns[turn_index].action.mode(), &records, policy)?;
+                folded[0].token_ids = tokenizer.tokenize_str(&folded[0].text);
+                settled.extend(folded);
+                records.clear();
+            }
+        } else {
+            settled.push(span.clone());
+        }
+    }
+    Ok(settled)
 }
 
 fn recorded_observation(
@@ -240,32 +247,53 @@ fn recurrent_worker(dir: &Path) -> Result<portia_runtime::StdioQwenWorkerClient>
     std::fs::write(
         &source,
         r#"import json, sys
-state=0
-plan_pos=0
-slots={}
+slots={"default":0}
+pending={}
 for line in sys.stdin:
     q=json.loads(line)
     op=q["op"]
+    slot=q.get("kv_slot") or "default"
     if op=="clone_kv_slot":
         src=q.get("src_kv_slot") or "default"
         dst=q.get("dst_kv_slot") or "default"
-        if src=="default": slots[dst]=state
-        if dst=="default": state=slots[src]
-        reply={"status":"kv_slot_cloned","src_kv_slot":src,"dst_kv_slot":dst,"existed":True}
+        existed=src in slots
+        if existed:
+            slots[dst]=slots[src]
+            pending[dst]=pending.get(src,"")
+        reply={"status":"kv_slot_cloned","src_kv_slot":src,"dst_kv_slot":dst,"existed":existed}
     elif op in ("drop_kv_slot","reset_session"):
-        if op=="reset_session": state=0
-        reply={"status":"kv_slot_dropped","kv_slot":q.get("kv_slot") or "default","existed":True} if op=="drop_kv_slot" else {"status":"prefilled","token_ids":[]}
+        pending.pop(slot,None)
+        if op=="reset_session":
+            slots[slot]=0
+            reply={"status":"prefilled","token_ids":[]}
+        else:
+            existed=slots.pop(slot,None) is not None
+            reply={"status":"kv_slot_dropped","kv_slot":slot,"existed":existed}
+    elif op=="generate_raw_tokens":
+        text=".</think>"
+        ids=list(text.encode())
+        for t in ids: slots[slot]=(257*slots[slot]+t+1)%65521
+        reply=dict(status="generated_raw_tokens", emitted_token_ids=ids, text=text,
+                   stop_reason={"kind":"stop_delimiter"})
     elif op=="sample_token":
-        assert q["phase"]=="PlanBody",q
-        piece=" Check.\n"[plan_pos]
-        plan_pos=(plan_pos+1)%8
+        grammar=q.get("grammar_spec")
+        if q["phase"]=="ModeLabel":
+            if grammar:
+                assert grammar["kind"]=="literal_set",q
+                labels=[s for s in grammar["spec"] if s.endswith("]")]
+                pending[slot]=labels[slots[slot]%len(labels)]
+        else:
+            assert q["phase"]=="PlanBody",q
+            if grammar: pending[slot]=" Check.\n"
+        piece=pending[slot][0]
+        pending[slot]=pending[slot][1:]
         reply={"status":"sampled_token","token_id":ord(piece),"token_piece":piece,"top_token_ids":[ord(piece)]}
     else:
         assert op in ("prefill","prefill_untraced","consume_token"),q
-        if q.get("reset_kv"): state=0
-        if q.get("text")=="\nPlan:": plan_pos=0
+        if q.get("reset_kv"): slots[slot]=0
         ids=[q["token_id"]] if op=="consume_token" else ([t for b in q.get("token_batches",[]) for t in b] or list(q["text"].encode()))
-        for t in ids: state=(257*state+t+1)%65521
+        for t in ids: slots[slot]=(257*slots[slot]+t+1)%65521
+        state=slots[slot]
         layers={str(l):{"pre_mlp":[state/65521,1],"residual":[state/65521,2]} for l in q.get("capture_layers",[])}
         reply={"status":"consumed_token" if op=="consume_token" else "prefilled","token_ids":ids,"captured_layers":layers,"top_token_ids":[80]}
     print(json.dumps(reply),flush=True)
@@ -316,6 +344,7 @@ fn measured_rollout_merges_prospective_spin_and_rejection_into_separate_router_g
     let mut worker = recurrent_worker(scratch.path())?;
     let policy = worker.bank_resolution_policy();
     let tokenizer = synthetic_router_tokenizer(&[
+        b"\n\n[MODE:".to_vec(),
         b" Ins".to_vec(),
         b"schema".to_vec(),
         b"schema undisclosed".to_vec(),
@@ -346,20 +375,27 @@ fn measured_rollout_merges_prospective_spin_and_rejection_into_separate_router_g
         let wire = portia_sql::session::format_observation_wire_chunk(&obs)?.into_string();
         let action = observed_action(mode, sql, &obs);
         turns.push(CompactNodeTranscriptTurn {
+            thinking: ".".into(),
             thinking_budget_forced: false,
             plan: "Check.".into(),
             operator_reply: None,
             action,
             observation: wire.clone(),
         });
-        spans.extend(recorded_turn(
+        let mut active = recorded_turn(
             &tokenizer,
             &policy,
             index,
-            QwenTurnWireStyle::PreThinkWithPlan,
             mode,
             sql,
-        ));
+        );
+        let router_open = active.iter_mut().find(|s| matches!(s.kind,
+            EpisodeSpanKind::AssistantRelaySpan { phase: RelayPhase::PostThinkingPrefill, .. })).unwrap();
+        let mut split_ids = tokenizer.tokenize_str("\n");
+        split_ids.extend(tokenizer.tokenize_str("\n[MODE:"));
+        assert_ne!(split_ids, tokenizer.tokenize_str(&router_open.text));
+        router_open.token_ids = split_ids;
+        spans.extend(active);
         let observation = recorded_observation(
             &tokenizer,
             &policy,
@@ -413,11 +449,12 @@ fn measured_rollout_merges_prospective_spin_and_rejection_into_separate_router_g
         "counterexample must serve a genuine, complete but insufficient cursor"
     );
     receipt.kv_entry = Some(scenario_tree::ParentKvEntry::Cold);
-    receipt.wire_style = Some(QwenTurnWireStyle::PreThinkWithPlan);
+    receipt.wire_style = Some(QwenTurnWireStyle::PostThinkDirect);
     receipt.turns = turns;
     receipt.turns_executed = receipt.turns.len();
     receipt.rollout = Some(RecordedSqlRoom {
         provenance_sha256: "a".repeat(64),
+        settled_spans: settled_fixture(&spans, &receipt.turns, &tokenizer, &policy)?,
         transcript_sha256: "b".repeat(64),
         spans,
     });
@@ -501,7 +538,20 @@ fn measured_rollout_merges_prospective_spin_and_rejection_into_separate_router_g
             (SqlRolloutGate::SettledRead, Rule::R4ResultReadonlyAnswer)
         ]
     );
-    for (&row, (_, spans)) in &rows.by_row {
+    let room = receipt.rollout.as_ref().unwrap();
+    for (&row, (source, spans)) in &rows.by_row {
+        let current = source.turn_index;
+        let history = room.settled_spans.iter().take_while(|s| !matches!(s.kind,
+            EpisodeSpanKind::AssistantCollapsedSpan { turn_index, .. } if turn_index == current));
+        let thinking = room.spans.iter().skip_while(|s| !matches!(s.kind,
+            EpisodeSpanKind::AssistantRelaySpan { turn_index, .. } if turn_index == current))
+            .take_while(|s| !matches!(s.kind,
+                EpisodeSpanKind::AssistantRelaySpan { phase: RelayPhase::ModeLabel, .. }));
+        let expected = history.chain(thinking).flat_map(|s|
+            s.token_ids.iter().map(move |&id| (s.requested_bank, s.resolved_bank, id)));
+        let imported = spans.iter().flat_map(|s|
+            s.token_ids.iter().map(move |&id| (s.requested_bank, s.bank, id)));
+        assert!(expected.eq(imported), "router row {row} replayed a different prefix at turn {current}");
         assert!(spans[0].token_ids.starts_with(&recorded_socket_ids));
         let state = spans
             .iter()
@@ -511,7 +561,7 @@ fn measured_rollout_merges_prospective_spin_and_rejection_into_separate_router_g
         assert_eq!(h.pre_rows.row(row)?.to_vec(), [state, 1.]);
         assert_eq!(h.res_rows.row(row)?.to_vec(), [state, 2.]);
     }
-    let style = QwenTurnWireStyle::PreThinkWithPlan;
+    let style = QwenTurnWireStyle::PostThinkDirect;
     let plan = test_plan(
         "Qwen/Qwen3.5-0.8B-Base",
         23,

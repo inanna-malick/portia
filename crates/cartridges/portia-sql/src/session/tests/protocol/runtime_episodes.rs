@@ -20,16 +20,19 @@ use std::collections::{BTreeMap, VecDeque};
 
 struct ScriptedSqlWorker {
     samples: VecDeque<(u32, String)>,
+    slots: BTreeMap<String, Vec<u32>>,
 }
 
 impl ScriptedSqlWorker {
     fn new() -> Self {
         Self {
             samples: VecDeque::new(),
+            slots: BTreeMap::from([("default".into(), Vec::new())]),
         }
     }
 
     fn push_turn(&mut self, mode: Mode, plan: &str, payload: &str) {
+        self.samples.push_back((portia_core::bpe::QwenThinkingTokens::QWEN35.think_close, "</think>".into()));
         self.samples.push_back((qwen35_mode_token_id(mode), format!(" {}", mode.as_str())));
         self.samples.push_back((TOKEN_CLOSE_BRACKET, "]".to_string()));
         self.samples.push_back((3001, format!(" {}", plan.trim())));
@@ -51,7 +54,20 @@ impl WorkerTransport for ScriptedSqlWorker {
     fn provenance(&self) -> RuntimeProvenance {
         RuntimeProvenance::default()
     }
+    fn clone_kv_slot(&mut self, src: &str, dst: &str) -> portia_runtime::Result<bool> {
+        let Some(prefix) = self.slots.get(src).cloned() else { return Ok(false) };
+        self.slots.insert(dst.to_owned(), prefix);
+        Ok(true)
+    }
+    fn drop_kv_slot(&mut self, slot: &str) -> portia_runtime::Result<bool> {
+        Ok(self.slots.remove(slot).is_some())
+    }
+    fn prefill_token_batches(&mut self, _: CartridgeBank, _: PenOwner, batches: &[Vec<u32>], _: KvPrefillDisposition) -> portia_runtime::Result<()> {
+        self.slots.get_mut("default").unwrap().extend(batches.iter().flatten().copied());
+        Ok(())
+    }
     fn reset_session(&mut self) -> portia_runtime::Result<()> {
+        self.slots.get_mut("default").unwrap().clear();
         Ok(())
     }
     fn reset_task_state(&mut self) -> portia_runtime::Result<()> {
@@ -66,8 +82,10 @@ impl WorkerTransport for ScriptedSqlWorker {
         _capture: &CaptureRequest,
     ) -> portia_runtime::Result<PrefillOutcome> {
         let tids: Vec<u32> = chunk.as_str().bytes().take(8).map(u32::from).collect();
+        let tids = if tids.is_empty() { vec![1] } else { tids };
+        self.slots.get_mut("default").unwrap().extend_from_slice(&tids);
         Ok(PrefillOutcome {
-            token_ids: if tids.is_empty() { vec![1] } else { tids },
+            token_ids: tids,
             captured_layers: LayerMap::new(),
             top_token_ids: vec![1],
             ..PrefillOutcome::default()
@@ -102,6 +120,7 @@ impl WorkerTransport for ScriptedSqlWorker {
         token_id: u32,
         _capture: &CaptureRequest,
     ) -> portia_runtime::Result<ConsumeTokenOutcome> {
+        self.slots.get_mut("default").unwrap().push(token_id);
         Ok(ConsumeTokenOutcome {
             token_ids: vec![token_id],
             captured_layers: LayerMap::new(),
@@ -435,6 +454,7 @@ fn only_a_successfully_yielded_ask_can_be_a_chat_continuation() {
     let event = portia_runtime::SessionEvent::<DriverObservation> {
         mode: Mode::Ask,
         route: Mode::Ask.route_tag(),
+        thinking: String::new(),
         plan: "Clarify.".into(),
         payload: "Which account?".into(),
         action: portia_core::relay::TypedTurnAction::AskUser {
@@ -453,11 +473,11 @@ fn only_a_successfully_yielded_ask_can_be_a_chat_continuation() {
     use portia_runtime::wire::{emit_replay_spans_for_episode_with_policy, FinalAskReplayPolicy};
     for policy in [FinalAskReplayPolicy::FollowObservation, FinalAskReplayPolicy::OmitCompletedRoomReply] {
         let err = emit_replay_spans_for_episode_with_policy(3, "Help", KvPrefillDisposition::ResetSessionKv,
-            std::slice::from_ref(&mismatched), &BankResolutionPolicy::UnpatchedBaseTrunk, policy).unwrap_err();
+            std::slice::from_ref(&mismatched), &BankResolutionPolicy::UnpatchedBaseTrunk, policy, None).unwrap_err();
         assert!(err.to_string().contains("observation mode mismatch at UI turn 3"));
         let encode = |base, events: &[portia_runtime::SessionEvent<DriverObservation>]| {
             emit_replay_spans_for_episode_with_policy(base, "Help", KvPrefillDisposition::ResetSessionKv,
-                events, &BankResolutionPolicy::UnpatchedBaseTrunk, policy)
+                events, &BankResolutionPolicy::UnpatchedBaseTrunk, policy, None)
         };
         let mut clarified = replayed.clone();
         clarified.observation = clarified_ask();
@@ -475,7 +495,7 @@ fn only_a_successfully_yielded_ask_can_be_a_chat_continuation() {
         }
         for (mode, payload) in [(Mode::Result, r#"{"rows":[],"summary":"done"}"#), (Mode::Abstain, "No evidence.")] {
             let terminal = portia_runtime::SessionEvent {
-                mode, route: mode.route_tag(), plan: "Finish.".into(), payload: payload.into(),
+                mode, route: mode.route_tag(), thinking: String::new(), plan: "Finish.".into(), payload: payload.into(),
                 action: portia_core::relay::TypedTurnAction::parse_for_mode(mode, payload).unwrap(),
                 observation: DriverObservation::ok_terminal("final", mode, 0, Default::default(), None, Default::default()),
                 ask_widget: None,
@@ -812,20 +832,19 @@ fn episode_machine_handles_write_confirm_revise_fk_error_prefill_and_post_write_
 
     let result = machine.events().last().unwrap().observation.resolved_result.as_ref().unwrap();
     assert_eq!(serde_json::to_value(&result.rows).unwrap(), serde_json::json!([{"id": 1, "balance": 650}]));
-    let replay_spans = portia_runtime::wire::emit_replay_spans_for_episode_with_policy_and_style(
+    let replay_spans = portia_runtime::wire::emit_replay_spans_for_episode_with_policy(
         0,
         "Update vault 1 balance to 650.",
         KvPrefillDisposition::ResetSessionKv,
         machine.events(),
         &BankResolutionPolicy::UnpatchedBaseTrunk,
         portia_runtime::wire::FinalAskReplayPolicy::FollowObservation,
-        portia_core::QwenTurnWireStyle::PreThinkWithPlan,
         Some(driver.session_socket()),
     )
     .unwrap();
-    // Cold SQL socket and user prompt, nine groups of four assistant spans, and eight tool replies.
-    assert_eq!(replay_spans.len(), 2 + 9 * 4 + 8);
+    // Cold SQL socket and user prompt, nine groups of five assistant spans, and eight tool replies.
+    assert_eq!(replay_spans.len(), 2 + 9 * 5 + 8);
     let replay_wire: String = replay_spans.iter().map(|s| s.text.as_str()).collect();
-    let live_wire: String = machine.spans().iter().map(|s| s.text.as_str()).collect();
+    let live_wire: String = machine.settled_spans().iter().map(|s| s.text.as_str()).collect();
     assert_eq!(replay_wire, live_wire);
 }

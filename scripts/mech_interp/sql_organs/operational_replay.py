@@ -12,7 +12,11 @@ import re
 
 import torch
 
-from portia_schemas.nursery_report import recorded_sql_socket_envelope
+from portia_schemas.nursery_report import (
+    ACTIVE_ASSISTANT_TURN_ROLES, SETTLED_ASSISTANT_TURN_ROLES, SETTLED_TURN_OPEN_MODE_FRAMING,
+    recorded_sql_socket_envelope,
+)
+from portia_schemas.sql_modes import MODE_WIRE
 from worker_common.utf8_stream import IncrementalUtf8Decoder
 
 from mech_interp.branch_tree_xray.span_forward import _mount_bank_grad_safe
@@ -84,7 +88,7 @@ class OperationalTape:
     @property
     def body_start(self):
         payload = self.decision['tape']['payload']
-        return self.spans[self.history_size + 2].start + payload['tokens'][0]
+        return self.spans[self.history_size + 3].start + payload['tokens'][0]
 
 
 def _span_role(raw):
@@ -101,7 +105,11 @@ def _span_role(raw):
     if type(index) is not int:
         raise ValueError(f'invalid assistant span index {index!r}')
     bank = raw['requested_bank']
-    if bank == 'OrientTrunk' and index in (0, 1):
+    if (index == 0 and bank == 'Base' and raw['pen'] == 'HarnessPen'
+            and raw['text'] == SETTLED_TURN_OPEN_MODE_FRAMING and raw['resolved_bank'] == 'Base'
+            and raw.get('producer_bank') is None and raw.get('inferred_mode') is None):
+        return 'settled_open'
+    if bank == 'OrientTrunk' and index == 1:
         return 'orient'
     if index == 0 and bank in ('ThinkingStance', 'Base'):
         resolved = raw.get('resolved_bank')
@@ -109,11 +117,11 @@ def _span_role(raw):
                 or raw.get('pen') != 'PayloadPen' or raw.get('inferred_mode') is not None):
             raise ValueError('Post thinking span contradicts its recorded request, producer or resolved bank')
         return 'think'
-    if index == 1 and bank.startswith('ModePlan:'):
+    if index == 2 and bank.startswith('ModePlan:'):
         return 'plan'
-    if index == 2 and bank.startswith('ModePayload:'):
+    if index == 3 and bank.startswith('ModePayload:'):
         return 'payload'
-    if index == 3 and bank == 'Base':
+    if index == 4 and bank == 'Base':
         return 'close'
     raise ValueError(f'invalid assistant span index {index} for {bank}')
 
@@ -134,11 +142,15 @@ def _decode_spans(raw_spans, tokenizer):
     decoded = []
     for index, raw in enumerate(raw_spans):
         ids, text = tuple(raw['token_ids']), raw['text']
-        if not ids or any(type(i) is not int or i < 0 or i >= len(tokenizer) for i in ids):
+        role = _span_role(raw)
+        bank, resolved = raw['requested_bank'], raw['resolved_bank']
+        forced = raw.get('thinking_budget_forced', False)
+        empty_orient = (role == 'orient' and text == '' and raw['pen'] == 'RouterPen'
+                        and resolved in (bank, 'Base') and raw.get('producer_bank') == resolved
+                        and raw.get('inferred_mode') is None and forced is False)
+        if (not ids and not empty_orient) or any(type(i) is not int or i < 0 or i >= len(tokenizer) for i in ids):
             raise ValueError(f'span {index} has missing or invalid worker token IDs')
         parts = [piece(i) for i in ids]
-        role = _span_role(raw)
-        forced = raw.get('thinking_budget_forced', False)
         native_close = role == 'think' and ids[-1] == added.get('</think>')
         if type(forced) is not bool or forced and (not native_close or raw['requested_bank'] != 'ThinkingStance'):
             raise ValueError(f'span {index} invalid forced Post thinking close')
@@ -167,7 +179,7 @@ def _decode_spans(raw_spans, tokenizer):
                 raise ValueError(f'span {index}: socket provenance or bytes differ from its typed environment')
         span = ReplaySpan(index, raw['requested_bank'], role, text, 0, len(ids), None, tuple(edges), raw['resolved_bank'], forced)
         marker = None
-        if role == 'orient':
+        if role == 'orient' and '[MODE:' in text:
             colon = text.encode().rindex(b'[MODE:') + len(b'[MODE:') - 1
             marker = span.token_at_byte(colon)
         elif role == 'tool_obs':
@@ -258,7 +270,7 @@ def _verify_thought(tape, span, thought, version):
     opener, close = '<|im_start|>assistant\n<think>\n', '</think>'
     ids = tape.ids[span.start:span.stop]
     if (thought['text'] != span.text or tuple(thought['token_ids']) != ids
-            or span.text != opener + tape.decision['generated_plan_line'] + close):
+            or not span.text.startswith(opener) or not span.text.endswith(close)):
         raise ValueError(f'{tape.fixture}: framed post-think trace disagrees with worker span')
     emission, forced = thought['model_emission'], thought['teacher_forced']
     if type(forced) is not bool or forced != (emission is None):
@@ -289,16 +301,26 @@ def _verify_thought(tape, span, thought, version):
         raise ValueError(f'{tape.fixture}: budget-forced Post closer disagrees with the measured emission')
 
 
+def _fully_straddled_label(plan):
+    if plan.role != 'plan' or len(plan.byte_edges) < 2:
+        return False
+    mode = MODE_WIRE.get(plan.bank.removeprefix('ModePlan:'))
+    label = f' {mode}]\n'
+    return (mode is not None and plan.text.startswith(label + 'Plan:')
+            and plan.byte_edges[1] == len(label))
+
+
 def _verify_native_chronology(raw, decoded, paths, decisions):
     # Replayed histories can re-intern an earlier physical span at another absolute turn index.
     # Give equal worker spans a shared identity while preserving speaker, route, bank, bytes and BPE.
     intern, identities = {}, []
-    for source, (span, tokens) in zip(raw['spans'], decoded, strict=True):
+    for index, (source, (span, tokens)) in enumerate(zip(raw['spans'], decoded, strict=True)):
         kind, = source['kind']
         fields = {k: v for k, v in source['kind'][kind].items() if k != 'turn_index'}
         identity = (kind, json.dumps(fields, sort_keys=True, separators=(',', ':')),
-                    span.bank, source['resolved_bank'], source['pen'], span.text, tokens, span.thinking_budget_forced)
-        identities.append(intern.setdefault(identity, len(intern)))
+                    span.bank, source['resolved_bank'], source['pen'], source.get('producer_bank'),
+                    source.get('inferred_mode'), span.text, tokens, span.thinking_budget_forced)
+        identities.append(intern.setdefault(identity, index))
 
     has_socket = raw.get('requires_environment_socket', False) or any(span.role == 'socket' for span, _ in decoded)
     trajectory_steps, trajectory_worlds, entry_sources, histories = {}, {}, {}, []
@@ -330,10 +352,11 @@ def _verify_native_chronology(raw, decoded, paths, decisions):
             prompt_end = i
             turns = []
             while i < len(ids) and roles[i] != 'user_prompt':
-                schedule = roles[i:i+4]
-                if schedule not in (['orient', 'plan', 'payload', 'close'], ['think', 'orient', 'payload', 'close']):
+                if tuple(roles[i:i+5]) != SETTLED_ASSISTANT_TURN_ROLES:
                     raise ValueError(f'row {row}: truncated or misordered historical worker turn')
-                i += 4
+                if not decoded[ids[i+1]][1] and not _fully_straddled_label(decoded[ids[i+2]][0]):
+                    raise ValueError(f'row {row}: empty settled OrientTrunk lacks a fully straddled mode-label token')
+                i += 5
                 end = i
                 reply = None
                 if i < len(ids) and roles[i] == 'tool_obs':
@@ -354,6 +377,8 @@ def _verify_native_chronology(raw, decoded, paths, decisions):
             raise ValueError(f'row {row}: physical history disagrees with room entry or reference step')
         signature = tuple(identities[x] for x in ids)
         turn_sig = tuple(identities[_index(x, len(decoded), 'current worker turn')] for x in record['turn'])
+        if tuple(decoded[sid][0].role for sid in turn_sig) != ACTIVE_ASSISTANT_TURN_ROLES:
+            raise ValueError(f'row {row}: invalid active worker turn')
         receipt = record.get('driver_reply')
         if receipt is not None and not isinstance(receipt, dict):
             raise ValueError(f'row {row}: invalid driver action receipt')
@@ -371,7 +396,16 @@ def _verify_native_chronology(raw, decoded, paths, decisions):
     def agrees(recorded, signature, turn):
         stop, reply = turn
         expected, signed_reply = recorded
-        if len(expected) != stop or expected != signature[:stop]:
+        if (len(expected) != stop or expected[:-5] != signature[:stop-5]
+                or expected[-3:] != signature[stop-3:stop]):
+            return False
+        active, active_ids = decoded[expected[-4]]
+        settled, settled_ids = decoded[signature[stop-4]]
+        if (active.text != '\n\n[MODE:' + settled.text
+                or active_ids[len(active_ids)-len(settled_ids):] != settled_ids
+                or active.resolved_bank != settled.resolved_bank
+                or raw['spans'][active.id].get('producer_bank') != raw['spans'][settled.id].get('producer_bank')
+                or raw['spans'][settled.id]['pen'] != 'RouterPen'):
             return False
         if signed_reply is None:
             return reply is None or 'driver_replies' not in raw
@@ -399,19 +433,21 @@ def _verify_capture_positions(tape, meta):
     router = tape.cursor('router') + 1
     orient = next(s for s in tape.spans[tape.history_size:] if s.role == 'orient')
     backgrounds = positions['router_background_count']
-    if type(backgrounds) is not int or not 0 <= backgrounds <= orient.stop - router or router >= orient.stop:
+    plan_span = tape.spans[tape.history_size + 2]
+    if (type(backgrounds) is not int or not 0 <= backgrounds <= orient.stop - router
+            or router == orient.stop and not _fully_straddled_label(plan_span)):
         raise ValueError(f'{tape.fixture}: router capture rows exceed the mode span')
     cursors = [router, *range(router, router + backgrounds)]
     banks = ['OrientTrunk'] * len(cursors)
     plan = positions['plan_tokens']
     if plan is not None:
-        span = tape.spans[tape.history_size + 1]
+        span = plan_span
         lo, hi = plan
         if span.role != 'plan' or not 0 <= lo < hi <= span.stop - span.start:
             raise ValueError(f'{tape.fixture}: plan capture rows exceed the ModePlan span')
         cursors.extend(range(span.start + lo, span.start + hi))
         banks.extend([span.bank] * (hi - lo))
-    payload = tape.spans[tape.history_size + 2]
+    payload = tape.spans[tape.history_size + 3]
     offsets = positions['payload_offsets']
     if any(type(offset) is not int or not 0 <= offset < len(tape.ids) - tape.body_start for offset in offsets):
         raise ValueError(f'{tape.fixture}: payload capture rows exceed the worker turn')
@@ -435,7 +471,7 @@ def _selector_from_tape(spans, tape, router_row):
     ids = span['token_ids']
     start, end = body['tokens']
     index = fork['token']
-    if (fork['span'] != body['span'] or fork['span'] != tape['turn'][2]
+    if (fork['span'] != body['span'] or fork['span'] != tape['turn'][3]
             or type(index) is not int or not 0 <= start <= index < end <= len(ids)):
         raise ValueError('Result selector lies outside its physical body')
     positions = tape['capture_positions']
@@ -513,7 +549,7 @@ def load_operational_tapes(meta, tokenizer):
         paths.append(prior + ((span_id, receipt),))
 
     decisions = meta['oracle_decisions']
-    if (version == 2 or raw.get('requires_environment_socket') or any(s.role == 'socket' for s, _ in decoded)
+    if (version == 2 or raw.get('requires_environment_socket') or any(s.role == 'socket' or not ids for s, ids in decoded)
             or 'capture_scope' in meta or any('capture_positions' in d['tape'] for d in decisions)):
         _verify_native_chronology(raw, decoded, paths, decisions)
     tapes = []
@@ -540,8 +576,8 @@ def load_operational_tapes(meta, tokenizer):
                 raise ValueError('entry prompt bytes or turn disagree with the recorded physical task')
         history_size = len(path)
         turn = record['turn']
-        if len(turn) != 4:
-            raise ValueError('operational decision must preserve the four worker turn spans')
+        if len(turn) != 5:
+            raise ValueError('operational decision must preserve the five worker turn spans')
         path += tuple((_index(idx, len(decoded), 'decision turn span'), None) for idx in turn)
         ids, spans, observations = [], [], {}
         for index, (span_id, observation) in enumerate(path):
@@ -555,17 +591,20 @@ def load_operational_tapes(meta, tokenizer):
         tape = OperationalTape(decision, tuple(ids), tuple(spans), history_size, observations)
         current = spans[history_size:]
         thought = decision['post_think']
-        roles = ['think', 'orient', 'payload', 'close'] if thought is not None else ['orient', 'plan', 'payload', 'close']
-        if [s.role for s in current] != roles or current[2].bank != f"ModePayload:{decision['expected_mode']}":
+        mode = decision['expected_mode']
+        if (tuple(s.role for s in current) != ACTIVE_ASSISTANT_TURN_ROLES or thought is None
+                or current[2].bank != f'ModePlan:{mode}' or current[3].bank != f'ModePayload:{mode}'):
             raise ValueError(f'{tape.fixture}: turn schedule disagrees with decision framing')
-        if thought is not None:
-            _verify_thought(tape, current[0], thought, version)
-        elif current[1].text.removeprefix('\nPlan:').strip() != decision['generated_plan_line'].strip():
-            raise ValueError(f'{tape.fixture}: generated plan disagrees with worker span')
+        _verify_thought(tape, current[0], thought, version)
+        prefix = f'\n\n[MODE: {MODE_WIRE[mode]}]\nPlan:'
+        header = current[1].text + current[2].text
+        if (not header.startswith(prefix)
+                or header[len(prefix):].split('\n', 1)[0].strip(_RUST_WHITE_SPACE) != decision['generated_plan_line']):
+            raise ValueError(f'{tape.fixture}: generated plan or mode disagrees with worker span')
         if tape.cursor('router') != next(s.marker for s in current if s.role == 'orient'):
             raise ValueError(f'{tape.fixture}: wrong recorded router fork')
         body = record['payload']
-        span = current[2]
+        span = current[3]
         lo, hi = body['tokens']
         if body['span'] != span.id or not 0 <= lo < hi <= len(span.byte_edges) - 1 or list(span.byte_edges[i] for i in (lo, hi)) != body['bytes']:
             raise ValueError(f'{tape.fixture}: payload byte and token boundaries disagree')
@@ -614,6 +653,8 @@ def replay_tape(model, mounter, manifest, tape, *, stop=None, observe=None):
     def selected_spans():
         for span in tape.spans:
             upto = min(span.stop, end)
+            if span.role == 'orient' and span.start == span.stop:
+                continue  # Validated settled placeholder, not a KV forward or mount.
             yield span, span.bank, tape.ids[span.start:upto]
             if upto == end:
                 return

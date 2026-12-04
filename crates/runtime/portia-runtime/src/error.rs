@@ -158,12 +158,6 @@ pub enum CalibrationError {
     MissingPrefillIds,
     #[error("invalid recorded calibration turn at history index {index}: {detail}")]
     InvalidRecordedTurn { index: usize, detail: &'static str },
-    #[error("recorded calibration turn at history index {index} uses {recorded:?}, requested {requested:?}")]
-    HistoryWireStyleMismatch {
-        index: usize,
-        recorded: portia_core::relay::QwenTurnWireStyle,
-        requested: portia_core::relay::QwenTurnWireStyle,
-    },
     #[error("{0}")]
     BpeBoundary(#[from] CoreProtocolError),
 }

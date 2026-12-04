@@ -1,6 +1,7 @@
 //! Forensic context-window inspection (`session.inspect`) for `ManagedSqlSession`.
 
 use super::epochs::coalesce_span_epochs;
+use super::span_ledger::SessionSpanKind;
 use crate::session::ManagedSqlSession;
 use crate::types::{pen_owner_wire_str, SessionRunState};
 use anyhow::Result;
@@ -34,10 +35,8 @@ impl ManagedSqlSession {
             })
             .collect();
 
-        let mut concatenated_raw_context = String::new();
         let mut spans_out = Vec::with_capacity(self.ledger.spans.len());
         for span in &self.ledger.spans {
-            concatenated_raw_context.push_str(&span.raw_text);
             let mut obj = serde_json::Map::new();
             obj.insert("span_index".into(), json!(span.global_span_index));
             obj.insert("pen_owner".into(), json!(pen_owner_wire_str(span.pen)));
@@ -58,6 +57,9 @@ impl ManagedSqlSession {
                     json!(span.captured_norms),
                 );
             }
+            if let SessionSpanKind::RelayPenSpan { phase, .. } = span.kind {
+                obj.insert("phase".into(), json!(phase));
+            }
             obj.insert("raw_text".into(), json!(span.raw_text));
             spans_out.push(Value::Object(obj));
         }
@@ -72,7 +74,8 @@ impl ManagedSqlSession {
         Ok(json!({
             "session_id": self.session_id,
             "label": self.label,
-            "total_tokens_in_kv": self.ledger.total_context_tokens,
+            "total_tokens_in_kv": self.ledger.settled_token_count,
+            "total_tokens_in_trace": self.ledger.total_context_tokens,
             "cartridge_switch_count": self.ledger.cartridge_switch_count,
             "task_count": self.task_count,
             "current_state": self.state.slug(),
@@ -88,7 +91,7 @@ impl ManagedSqlSession {
             },
             "cartridge_epochs": epochs,
             "spans": spans_out,
-            "concatenated_raw_context": concatenated_raw_context,
+            "concatenated_raw_context": self.ledger.settled_context,
             "sqlite_state": {
                 "dialect": self.driver.dialect().as_str(),
                 "db_path": self.driver.backend().source_db_display(),

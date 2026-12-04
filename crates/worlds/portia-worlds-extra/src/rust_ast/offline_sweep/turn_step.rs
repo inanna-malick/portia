@@ -8,8 +8,8 @@ use portia_core::{CartridgeBank, LegalModeSet, Mode, PenOwner};
 use portia_runtime::EpisodeObservation;
 use portia_runtime::StdioQwenWorkerClient;
 
-/// Canonical normalized assistant turn opening suffix (`<|im_start|>assistant\n<think>\n[MODE:`).
-pub const TURN_OPEN_SUFFIX: &str = "<|im_start|>assistant\n<think>\n[MODE:";
+/// Prefix presented while the next turn is thinking.
+pub const TURN_OPEN_SUFFIX: &str = portia_core::relay::POST_THINK_TURN_OPEN_PREFILL;
 
 /// Fallback error wire chunk emitted if a `DriverObservation` cannot be serialized (never forges `"status":"OK"`).
 pub const FALLBACK_ERROR_OBSERVATION_WIRE: &str =
@@ -103,8 +103,7 @@ impl TurnDecisionSource for WorkerTurnDecisionSource<'_> {
                 &completed.plan,
                 &completed.payload,
             )
-            .len()
-            + TURN_OPEN_SUFFIX.len();
+            .len();
         Ok((completed.mode, completed.plan, completed.payload))
     }
 }
@@ -130,7 +129,7 @@ impl NurseryTranscriptStepper {
         }
     }
 
-    /// Build the `<|im_start|>assistant\n<think>\n[MODE:` cursor prefix for `turn_index` and
+    /// Build the active thinking cursor prefix for `turn_index` and
     /// query `source` against [`NURSERY_ALLOWED_MODES`].
     pub fn step_decision<S: TurnDecisionSource + ?Sized>(
         &mut self,
@@ -144,9 +143,8 @@ impl NurseryTranscriptStepper {
         Ok((prompt_prefix, mode, plan, payload))
     }
 
-    /// Append the completed assistant wire chunk (`<|im_start|>assistant\n<think>\n[MODE: MODE]\nPlan:...\n</think>\n...<|im_end|>\n`).
+    /// Keep the settled action in multi-turn history.
     pub fn append_assistant_turn(&mut self, mode: Mode, plan: &str, payload: &str) {
-        self.transcript.push_str(TURN_OPEN_SUFFIX);
         self.transcript
             .push_str(&format_completed_assistant_turn_chunk(mode, plan, payload));
     }
@@ -177,21 +175,11 @@ pub fn format_observation_wire_or_ok(obs: &impl EpisodeObservation) -> String {
         .unwrap_or_else(|_| FALLBACK_ERROR_OBSERVATION_WIRE.to_string())
 }
 
-/// Format the completed assistant turn wire chunk appended after `[MODE:`.
+/// Format the settled action using the same boundaries as the recurrent worker.
 #[must_use]
 pub fn format_completed_assistant_turn_chunk(mode: Mode, plan: &str, payload: &str) -> String {
-    let route = mode.route_tag();
-    let clean_plan = plan.trim();
-    let plan_sep = if clean_plan.is_empty() { "" } else { " " };
-    format!(
-        " {}]\nPlan:{}{}\n</think>\n{}\n{}\n{}<|im_end|>\n",
-        mode.as_str(),
-        plan_sep,
-        clean_plan,
-        route.open_tag(),
-        payload.trim(),
-        route.close_tag(),
-    )
+    let turn = portia_core::relay::format_settled_assistant_turn_spec(mode, plan, payload);
+    [turn.settled_open, turn.mode_label, turn.plan_span, turn.payload_span, turn.close_span].concat()
 }
 
 /// Append one [`HarvestedCounterexampleState`] per diagnosis in `turn_diags`.
@@ -231,7 +219,7 @@ pub fn harvest_turn_counterexamples(
 }
 
 /// Map a [`RustAstFailure`] to the oracle [`Mode`] that the agent should have emitted
-/// at the divergence cursor (`<|im_start|>assistant\n<think>\n[MODE:`).
+/// at the divergence cursor.
 #[must_use]
 pub fn expected_mode_for_wipeout_diagnosis(diagnosis: &RustAstFailure) -> Mode {
     match diagnosis {

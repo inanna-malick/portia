@@ -227,11 +227,23 @@ pub trait WorkerTransport {
     /// Replay one model forward per inner batch, bypassing tokenization and capture.
     fn prefill_token_batches(
         &mut self,
+        bank: CartridgeBank,
+        pen: PenOwner,
+        batches: &[Vec<u32>],
+        kv_disposition: KvPrefillDisposition,
+    ) -> Result<()> {
+        self.prefill_token_batches_with_capture(bank, pen, batches, kv_disposition, &CaptureRequest::none())
+            .map(|_| ())
+    }
+    /// Replay acknowledged IDs batch-for-batch, capturing the final forwarded token.
+    fn prefill_token_batches_with_capture(
+        &mut self,
         _bank: CartridgeBank,
         _pen: PenOwner,
         _batches: &[Vec<u32>],
         _kv_disposition: KvPrefillDisposition,
-    ) -> Result<()> {
+        _capture: &CaptureRequest,
+    ) -> Result<PrefillOutcome> {
         Err(WorkerFatalError::UnsupportedTokenBatchReplay.into())
     }
     fn sample_token(

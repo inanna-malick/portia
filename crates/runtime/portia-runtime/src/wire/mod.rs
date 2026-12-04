@@ -1,20 +1,20 @@
 //! Canonical normalized user prompt envelopes, physical SQL session sockets,
-//! `ObservationWireChunk`, ChatML sanitization, annotated wire spans, and exact 4-span replay.
+//! `ObservationWireChunk`, ChatML sanitization, annotated wire spans, and exact five-span replay.
 
 mod replay;
 mod sanitize;
 mod spans;
 
 pub use replay::{
-    emit_replay_spans_for_completed_turn, emit_replay_spans_for_completed_turn_with_style,
+    emit_active_replay_spans_for_turn, emit_settled_replay_spans_for_turn, emit_replay_spans_for_completed_turn,
+    fold_settled_turn_from_recorded_spans, ACTIVE_ASSISTANT_TURN_SPAN_COUNT, SETTLED_ASSISTANT_TURN_SPAN_COUNT,
     emit_replay_spans_for_episode, emit_replay_spans_for_episode_with_policy,
-    emit_replay_spans_for_episode_with_policy_and_style, emit_replay_spans_for_episode_with_style,
-    emit_replay_spans_for_turn, emit_replay_spans_for_turn_with_style, fast_forward_turn_in_env,
+    fast_forward_turn_in_env,
     replay_wire_spans_into_worker, FinalAskReplayPolicy,
 };
 pub use sanitize::{escape_json_angle_brackets_for_wire, sanitize_user_prompt_for_chatml};
 pub use spans::{EpisodeSpanKind, EpisodeWireSpan};
-pub(crate) use replay::{fold_recorded_turn, validate_replay_banks};
+pub(crate) use replay::{fold_recorded_turn, validate_replay_banks, AssistantTurnView};
 
 use crate::error::Result;
 pub use portia_core::ObservationWireChunk;

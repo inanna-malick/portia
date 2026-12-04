@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import torch
 
 from mech_interp.circuit_gpu_fitter.fisher.capture import localized_abstain_openers
-from portia_schemas.nursery_report import sql_socket_envelope
+from portia_schemas.nursery_report import SETTLED_TURN_OPEN_MODE_FRAMING, sql_socket_envelope
 from mech_interp.sql_organs.operational_replay import _BYTE_ALPHABET, load_operational_tapes, replay_tape
 
 
@@ -39,11 +39,10 @@ class PostTokenizer(ByteTokenizer):
 def native_capture(post):
     prompt = '<|im_start|>user\nデータ<|im_end|>\n'
     thought = '<|im_start|>assistant\n<think>\n確認\n</think>'
-    mode = '\n[MODE: Hold]'
-    plan = '確認'
-    turn = ([('Base', thought), ('OrientTrunk', mode)] if post else [
-        ('OrientTrunk', '<|im_start|>assistant\n<think>' + mode), ('ModePlan:Abstain', '\nPlan: ' + plan + '\n')])
-    opener = ('' if post else '</think>') + '\n<to_user>\n'
+    mode = '\n\n[MODE: Hold]'
+    plan = '理由を示す。'
+    turn = [('Base', thought), ('OrientTrunk', mode), ('ModePlan:Abstain', '\nPlan: ' + plan + '\n')]
+    opener = '<to_user>\n'
     body = '不明'
     turn += [('ModePayload:Abstain', opener + body + '\n</to_user'), ('Base', '><|im_end|>\n')]
     spans = [dict(kind={'UserPromptSegment': {'turn_index': 0, 'segment': 'User'}}, requested_bank='Prefill:User',
@@ -51,20 +50,38 @@ def native_capture(post):
     for i, (bank, text) in enumerate(turn):
         spans.append(dict(kind={'AssistantCollapsedSpan': dict(collapsed_index=i, turn_index=0)}, requested_bank=bank,
                           resolved_bank='Base', pen='HarnessPen', text=text, token_ids=list(text.encode())))
-    if post:
-        spans[1].update(pen='PayloadPen', producer_bank='Base')
+    spans[1].update(pen='PayloadPen', producer_bank='Base')
     bod = [len(opener.encode()), len((opener + body).encode())]
-    mode_span = 2 if post else 1
+    mode_span = 2
     fork = dict(span=mode_span, token=spans[mode_span]['text'].encode().index(b'[MODE:') + 5)
     decision = dict(world_id=0, trajectory_id='a', reference_step=0, router_row=0, capture_row_count=4,
-                    expected_mode='Abstain', warranted=True, entry='cold', language='ja', generated_plan_line=plan + '\n' if post else plan,
+                    expected_mode='Abstain', warranted=True, entry='cold', language='ja', generated_plan_line=plan,
                     post_think=dict(token_ids=list(thought.encode()), text=thought, teacher_forced=False,
-                                    model_emission=dict(token_ids=list(plan.encode()), text=plan)) if post else None,
-                    tape=dict(history=0, turn=[1, 2, 3, 4], router=fork, result_fork=None,
-                              payload=dict(span=3, bytes=bod.copy(), tokens=bod.copy())))
+                                    model_emission=dict(token_ids=list('確認'.encode()), text='確認')),
+                    tape=dict(history=0, turn=[1, 2, 3, 4, 5], router=fork, result_fork=None,
+                              payload=dict(span=4, bytes=bod.copy(), tokens=bod.copy())))
     banks = (['OrientTrunk', 'OrientTrunk'] if post else ['OrientTrunk', 'ModePlan:Abstain'])
     return dict(operational_tape=dict(schema_version=1, prefixes=[dict(parent=None, span=0)], spans=spans),
                 oracle_decisions=[decision], capture_row_banks=banks + ['ModePayload:Abstain'] * 2)
+
+
+def settled_turn(raw, turn_ids):
+    from copy import deepcopy
+    settled = []
+    for index, sid in enumerate(turn_ids[:2]):
+        span = deepcopy(raw['spans'][sid])
+        if index == 0:
+            span.update(text=SETTLED_TURN_OPEN_MODE_FRAMING, requested_bank='Base', resolved_bank='Base',
+                        pen='HarnessPen', producer_bank=None, thinking_budget_forced=False)
+            span['token_ids'] = list(span['text'].encode())
+        else:
+            prefix = '\n\n[MODE:'
+            span['text'] = span['text'].removeprefix(prefix)
+            span['token_ids'] = span['token_ids'][len(prefix):]
+            span['pen'] = 'RouterPen'
+        settled.append(len(raw['spans']))
+        raw['spans'].append(span)
+    return settled + turn_ids[2:]
 
 
 def captured_forks(post, *, extra_refusal=False):
@@ -97,7 +114,7 @@ def captured_forks(post, *, extra_refusal=False):
             current['tape']['turn'].append(idx)
         if entry == 'warm':
             # An actual preceding completed turn in the bytes of this inherited test decision.
-            for span_id in dec['tape']['turn']:
+            for span_id in settled_turn(raw, dec['tape']['turn']):
                 raw['prefixes'].append(dict(parent=len(raw['prefixes']) - 1, span=span_id))
             raw['prefixes'].append(dict(parent=len(raw['prefixes']) - 1, span=0))
             current['tape']['history'] = len(raw['prefixes']) - 1
@@ -115,7 +132,7 @@ def captured_forks(post, *, extra_refusal=False):
             data['oracle_decisions'].append(decision)
         sid = len(raw['spans'])
         raw['spans'].append(span)
-        decision['tape']['turn'][2] = sid
+        decision['tape']['turn'][3] = sid
         anchor = decision['tape']['payload']
         lo = anchor['tokens'][0]
         anchor.update(span=sid, tokens=[lo, lo + len(word)], bytes=[lo, lo + len(word)])
@@ -150,7 +167,6 @@ class OperationalReplayTests(unittest.TestCase):
         span = meta['operational_tape']['spans'][1]
         span.update(text=text, token_ids=ids, requested_bank='ThinkingStance', thinking_budget_forced=True)
         dec = meta['oracle_decisions'][0]
-        dec['generated_plan_line'] = ''
         thought = dec['post_think']
         thought.update(token_ids=ids, text=text)
         emission = thought['model_emission']
@@ -166,7 +182,6 @@ class OperationalReplayTests(unittest.TestCase):
         # A completed scalar retains the original physical BPE offsets in its byte map.
         ids = [*opener.encode(), 0xC3, 0xA9, 259]
         span.update(text=opener + 'é</think>', token_ids=ids)
-        dec['generated_plan_line'] = 'é'
         thought.update(text=span['text'], token_ids=ids)
         emission.update(text='é', token_ids=[0xC3, 0xA9], span_tokens=[len(opener), len(opener) + 2])
         tape, = load_operational_tapes(meta, PostTokenizer())
@@ -296,7 +311,7 @@ class OperationalReplayTests(unittest.TestCase):
                 if change == 'token':
                     raw['spans'][1]['token_ids'][0] = ord('Z')
                 if change == 'bank':
-                    raw['spans'][3]['requested_bank'] = 'ModePayload:Ask'
+                    raw['spans'][4]['requested_bank'] = 'ModePayload:Ask'
                 if change == 'prefix':
                     raw['prefixes'][0]['parent'] = 0
                 if change == 'bounds':
@@ -355,7 +370,7 @@ class OperationalReplayTests(unittest.TestCase):
                 thought['model_emission']['span_tokens'] = [0, 1]
             else:
                 decision['generated_plan_line'] = 'different'
-            with self.subTest(change=change), self.assertRaisesRegex(ValueError, 'thought|post-think'):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, 'thought|post-think|generated plan'):
                 load_operational_tapes(meta, ByteTokenizer())
 
     def test_production_cannot_drop_native_v2_anchors(self):
@@ -407,9 +422,8 @@ class OperationalReplayTests(unittest.TestCase):
                 first.update(tree_id='sql', language='ja')
                 first['tape']['driver_reply'] = {'terminal': {'abstain': {
                     'payload_sha256': sha256('不明'.encode()).hexdigest()}}}
-                if post:
-                    lo = len('<|im_start|>assistant\n<think>\n'.encode())
-                    first['post_think']['model_emission']['span_tokens'] = [lo, lo + len('確認'.encode())]
+                lo = len('<|im_start|>assistant\n<think>\n'.encode())
+                first['post_think']['model_emission']['span_tokens'] = [lo, lo + len('確認'.encode())]
                 first['tape']['capture_positions'] = dict(router_background_count=int(post),
                                                           plan_tokens=None if post else [0, 1], payload_offsets=[0, 1])
                 def span(kind, text):
@@ -425,7 +439,7 @@ class OperationalReplayTests(unittest.TestCase):
                 warm = deepcopy(first)
                 warm.update(entry='warm', trajectory_id='warm', router_row=4)
                 meta['oracle_decisions'].append(warm)
-                path = [socket, 0, *first['tape']['turn'], notice]
+                path = [socket, 0, *settled_turn(raw, first['tape']['turn']), notice]
                 raw['prefixes'] = [dict(span=sid, parent=i-1 if i else None) for i, sid in enumerate(path)]
                 meta.update(capture_row_token_ids=[32, 32 if post else 10, *'不'.encode()[:2]] * 2,
                             row_trajectory_ids=[0] * 8, capture_row_banks=meta['capture_row_banks'] * 2)
@@ -447,16 +461,76 @@ class OperationalReplayTests(unittest.TestCase):
                 self.assertEqual(a.spans[0].role, 'socket')
                 self.assertEqual([s.role for s in b.spans].count('socket'), 1)
                 self.assertIn('Again', b.spans[b.history_size - 1].text)
+                # A second valid encoding of the same mode bytes cannot replace the signed active IDs.
+                class MergedLabelTokenizer(ByteTokenizer):
+                    special = {**ByteTokenizer.special, ' Hold': 259}
+
+                    def __len__(self):
+                        return 260
+
+                historical_label = raw['spans'][path[3]]
+                original_ids = historical_label['token_ids']
+                historical_label['token_ids'] = [259, ord(']')]
+                sign()
+                with self.assertRaisesRegex(ValueError, 'physical ancestor'):
+                    load_operational_tapes(meta, MergedLabelTokenizer())
+                historical_label['token_ids'] = original_ids
                 raw['spans'][socket]['requested_bank'] = 'Prefill:User'
                 sign()
                 with self.assertRaisesRegex(ValueError, 'socket provenance'):
                     load_operational_tapes(meta, ByteTokenizer())
+
                 raw['spans'][socket]['requested_bank'] = 'Base'
                 raw['spans'][socket]['text'] = raw['spans'][socket]['text'].replace('- Write:', '- Read:')
                 raw['spans'][socket]['token_ids'] = list(raw['spans'][socket]['text'].encode())
                 sign()
                 with self.assertRaisesRegex(ValueError, 'socket provenance'):
                     load_operational_tapes(meta, ByteTokenizer())
+
+                if not post:
+                    continue
+                # One ModeLabel token also carries the leading Plan newline.
+                # The settled OrientTrunk span then has no physical forward.
+                restore = sql_socket_envelope('sqlite3', 'read-write', 'colleague session')
+                raw['spans'][socket].update(text=restore, token_ids=list(restore.encode()), requested_bank='Base')
+                label = ' Hold]\n'
+                class FullyStraddledTokenizer(ByteTokenizer):
+                    special = {**ByteTokenizer.special, label: 259}
+
+                    def __len__(self):
+                        return 260
+
+                active_orient = raw['spans'][first['tape']['turn'][1]]
+                active_orient.update(text='\n\n[MODE:', token_ids=list(b'\n\n[MODE:'), producer_bank='Base')
+                historical_label.update(text='', token_ids=[], producer_bank='Base')
+                plan = raw['spans'][first['tape']['turn'][2]]
+                plan.update(text=label + plan['text'][1:], token_ids=[259, *plan['token_ids'][1:]])
+                for decision in (first, warm):
+                    decision['capture_row_count'] = 3
+                    decision['tape']['capture_positions']['router_background_count'] = 0
+                warm['router_row'] = 3
+                meta.update(capture_row_banks=['OrientTrunk', 'ModePayload:Abstain', 'ModePayload:Abstain'] * 2,
+                            capture_row_token_ids=[259, *'不'.encode()[:2]] * 2, row_trajectory_ids=[0] * 6)
+                sign()
+                tokenizer = FullyStraddledTokenizer()
+                a, b = load_operational_tapes(meta, tokenizer)
+                self.assertEqual(a.ids[a.cursor('router'):a.cursor('router') + 2], (ord(':'), 259))
+                self.assertEqual(b.ids[b.cursor('router'):b.cursor('router') + 2], (ord(':'), 259))
+                self.assertEqual(b.spans[3].start, b.spans[3].stop)
+
+                class Model(torch.nn.Linear):
+                    def forward(self, input_ids, past_key_values, use_cache, logits_to_keep):
+                        return SimpleNamespace(past_key_values=(past_key_values or ()) + tuple(input_ids[0].tolist()))
+
+                seen = []
+                receipt = replay_tape(Model(1, 1), SimpleNamespace(mount=lambda _: None), None, b,
+                                      observe=lambda span, _: seen.append(span))
+                self.assertEqual(receipt.past_key_values, b.ids)
+                self.assertEqual(seen, [s for s in b.spans if s.start != s.stop])
+                plan['token_ids'][:1] = list(label.encode())
+                sign()
+                with self.assertRaisesRegex(ValueError, 'straddled'):
+                    load_operational_tapes(meta, tokenizer)
 
     def test_replay_remounts_recorded_requests_with_contiguous_kv(self):
         class Model(torch.nn.Module):
@@ -478,7 +552,7 @@ class OperationalReplayTests(unittest.TestCase):
             with self.subTest(thinking_bank=active):
                 model, mounts = Model(), []
                 banks = {'ModePayload:Abstain': {}, 'OrientTrunk': {}}
-                expected = ['Base', 'OrientTrunk', 'ModePayload:Abstain']
+                expected = ['Base', 'OrientTrunk', 'Base', 'ModePayload:Abstain']
                 if active:
                     banks['ThinkingStance'] = {}
                     expected.insert(1, 'ThinkingStance')

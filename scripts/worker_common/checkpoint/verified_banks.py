@@ -152,8 +152,8 @@ def _inspect_bank_release(raw, checkpoint, path, manifest_sha, *, inkling, allow
         raise ValueError("Wind-tunnel mounting requires an explicit diagnostic worker")
     if str(compute_dtype).removeprefix("torch.") != release.get("compute_dtype"):
         raise ValueError("Released coefficients require the recorded compute dtype")
-    protocols = {"inkling_exo"} if inkling else {"qwen_post_think_direct", "qwen_pre_think_with_plan"}
-    if release.get("protocol") not in protocols:
+    protocol = "inkling_exo" if inkling else "qwen_post_think_direct"
+    if release.get("protocol") != protocol:
         raise ValueError("Dynamic bank release uses another worker protocol")
     if not checkpoint or not Path(checkpoint).is_dir() or path is None:
         raise ValueError("Dynamic bank release requires an installed checkpoint and original manifest file")

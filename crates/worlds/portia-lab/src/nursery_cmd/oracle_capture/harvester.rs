@@ -26,21 +26,17 @@ use portia_sql::session::{
 use std::collections::{BTreeMap, BTreeSet};
 
 pub fn reference_decode_policy(
-    style: QwenTurnWireStyle,
+    _style: QwenTurnWireStyle,
     max_plan_tokens: usize,
     max_thinking_tokens: Option<usize>,
 ) -> portia_runtime::TurnDecodePolicy {
     let payload_limit = max_plan_tokens.max(1);
-    let mut policy = portia_runtime::TurnDecodePolicy {
+    portia_runtime::TurnDecodePolicy {
         max_payload_tokens: payload_limit,
-        max_thinking_tokens: payload_limit,
+        max_thinking_tokens: max_thinking_tokens.unwrap_or(512),
+        thinking_budget_policy: portia_runtime::ThinkingBudgetPolicy::ForceCloseAtBudget,
         ..Default::default()
-    };
-    if style.is_post_think() {
-        policy.max_thinking_tokens = max_thinking_tokens.unwrap_or(512);
-        policy.thinking_budget_policy = portia_runtime::ThinkingBudgetPolicy::ForceCloseAtBudget;
     }
-    policy
 }
 
 
@@ -181,28 +177,11 @@ pub(in crate::nursery_cmd) fn parse_chatml_history_entries(
             } else {
                 entries.push(CalibrationHistoryEntry::UserPrompt(user_body.to_string()));
             }
-        } else if let Some(think_and_rest) =
-            raw_block.strip_prefix("<|im_start|>assistant\n<think>\n")
-        {
-            let (mode_str, plan, after_think) = if let Some((thinking, mode_and_payload)) =
-                think_and_rest.split_once("</think>\n\n[MODE: ")
-            {
-                let (mode_str, after_mode) = mode_and_payload.split_once("]\n").ok_or_else(|| {
-                    anyhow::anyhow!("malformed PostThinkDirect mode header in calibration history")
-                })?;
-                (mode_str, thinking.to_string(), after_mode)
-            } else if let Some(asst_body) = think_and_rest.strip_prefix("[MODE: ") {
-                let (mode_str, after_mode) = asst_body
-                    .split_once("]\nPlan:")
-                    .ok_or_else(|| anyhow::anyhow!("malformed assistant header in calibration history"))?;
-                let (plan_raw, after_think) = after_mode
-                    .split_once("\n</think>\n")
-                    .ok_or_else(|| anyhow::anyhow!("missing `</think>` in calibration history"))?;
-                let plan = plan_raw.strip_prefix(' ').unwrap_or(plan_raw).to_string();
-                (mode_str, plan, after_think)
-            } else {
-                bail!("malformed assistant `<think>` block in calibration history: {raw_block:?}");
-            };
+        } else if let Some(body) = raw_block.strip_prefix("<|im_start|>assistant\n[MODE: ") {
+            let (mode_str, after_mode) = body.split_once("]\nPlan:")
+                .context("missing settled mode and plan header")?;
+            let (plan, after_think) = after_mode.split_once('\n').context("unterminated settled plan")?;
+            let plan = plan.trim().to_string();
             let mode = Mode::ALL
                 .into_iter()
                 .find(|m| m.as_str() == mode_str)
@@ -299,7 +278,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
         Self::build_internal(
             tokenizer,
             None,
-            QwenTurnWireStyle::PreThinkWithPlan,
+            QwenTurnWireStyle::PostThinkDirect,
             aux_layer,
             target_layer,
             expected_hidden_dim,
@@ -446,11 +425,11 @@ impl<'a> OnPolicyOracleHarvester<'a> {
         };
         let header = super::checkpoint::encode_span(&self.tokenizer, &format!(" {}]", oracle_mode.as_str()))?;
         let mut turn_tokens = portia_runtime::CalibrationTurnTokens::new(oracle_mode, header, *newline_id)?;
-        if let Some(teacher)=source.filter(|_|self.wire_style.is_post_think()) {
+        if let Some(teacher)=source {
             turn_tokens=turn_tokens.observe_post_mode(teacher.legal_modes.clone());
         }
-        let (_, close) = portia_core::relay::format_assistant_turn_payload_framing_with_style(
-            "", oracle_mode, "", self.wire_style,
+        let (_, close) = portia_core::relay::format_assistant_turn_payload_framing(
+            "", oracle_mode, "", "",
         );
         let forced_payload = ForcedPayloadSpec {
             body_tokens: super::checkpoint::encode_span(&self.tokenizer, payload_body)?,
@@ -485,7 +464,9 @@ impl<'a> OnPolicyOracleHarvester<'a> {
         let decision_tok_id = turn_cap
             .router_background
             .first()
-            .context("worker did not return a forced router token")?.token_id;
+            .map(|step| step.token_id)
+            .or_else(|| turn_cap.spans[2].token_ids.first().copied())
+            .context("worker did not return a forced router token")?;
         let row_idx = self.push_captured_state(
             &turn_cap.router_decision_layers,
             WireBankKey(CartridgeBank::OrientTrunk),
@@ -585,7 +566,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
                     if Some(row.position) == result_fork_pos {
                         anyhow::ensure!(row.boundary == CaptureBoundary::Field && selector.is_none(), "Result selector must identify one physical field row");
                         let start = turn_cap.payload_tokens.start;
-                        let tokens = &turn_cap.spans[2].token_ids;
+                        let tokens = &turn_cap.spans[3].token_ids;
                         anyhow::ensure!(tokens.get(start + row.position) == Some(&row.target_token_id),
                             "Result activation label differs from the consumed fork token");
                         selector = Some(evidence::ResultSelector {

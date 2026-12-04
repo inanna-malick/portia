@@ -127,12 +127,7 @@ pub(crate) fn check_starter_texts(
     plan: &LoweredSqlCircuitPlan,
     tokenizer: &Tokenizer,
 ) -> Result<()> {
-    for spec in plan
-        .turn_framing
-        .plan()
-        .into_iter()
-        .flat_map(|recipe| &recipe.step_zero_obligation_diodes)
-    {
+    for spec in &plan.turn_framing.plan().step_zero_obligation_diodes {
         let promote = starter(tokenizer, &spec.promote_starter)?;
         for suppress in &spec.suppress_starters {
             ensure!(
@@ -163,10 +158,7 @@ pub(super) fn verify_sql_plan_readouts(plan: &LoweredSqlCircuitPlan, tokenizer: 
             Ok(())
         };
     for ledge in plan.shared_induction_ledges.iter().chain(
-        plan.turn_framing
-            .plan()
-            .into_iter()
-            .flat_map(|recipe| &recipe.step_zero_induction_ledges),
+        &plan.turn_framing.plan().step_zero_induction_ledges,
     ) {
         match ledge.name.as_str() {
             "plan_abstain_refusal_step0" => verify_contrast(
@@ -195,7 +187,8 @@ pub(super) fn verify_sql_plan_readouts(plan: &LoweredSqlCircuitPlan, tokenizer: 
             }
         }
     }
-    if let Some(recipe) = plan.turn_framing.plan() {
+    {
+        let recipe = plan.turn_framing.plan();
         if let Some(spec) = &recipe.readonly_plan_step0_diode {
             verify_contrast(
                 "readonly_plan_step0_diode",

@@ -335,6 +335,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                     node.replay_tape
                         .0
                         .push(RecordedEffectReply::Prefill(PrefillReply {
+                            qwen_thinking_tokens: None,
                             model_family: None,
                             token_ids: obs_toks,
                             captured_layers: BTreeMap::new(),

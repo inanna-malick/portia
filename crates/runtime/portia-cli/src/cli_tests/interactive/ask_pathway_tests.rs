@@ -73,6 +73,7 @@ fn chitchat_ask_and_universal_write_confirmation_render_cleanly_in_tui_and_repl(
             turn_index: 0,
             mode: Mode::Ask,
             route: Mode::Ask.route_tag(),
+            thinking: String::new(),
             plan: "Respond conversationally to greeting.".to_string(),
             payload: "Hi there! How can I help you today?".to_string(),
             result: None,
@@ -80,7 +81,7 @@ fn chitchat_ask_and_universal_write_confirmation_render_cleanly_in_tui_and_repl(
         });
 
     let chitchat_frame = render_two_pane_tui_frame(&chitchat_tui, 160, 45, false);
-    assert!(chitchat_frame.contains("[OODA: ORIENT] Mode: Ask (route: <to_user>)"));
+    assert!(chitchat_frame.contains("[OODA: DECIDE] Mode: Ask (route: <to_user>)"));
     assert!(chitchat_frame.contains("╰─ [OODA: Ask -> to_user] Assistant:"));
     assert!(chitchat_frame.contains("Hi there! How can I help you today?"));
 
@@ -94,7 +95,7 @@ fn chitchat_ask_and_universal_write_confirmation_render_cleanly_in_tui_and_repl(
         0,
     )];
     let chitchat_repl = format_human_readable_session_events(&chitchat_ev);
-    assert!(chitchat_repl.contains("├─ [OODA: ORIENT] Mode: Ask · Chitchat (route: <to_user>)"));
+    assert!(chitchat_repl.contains("├─ [OODA: DECIDE] Mode: Ask · Chitchat (route: <to_user>)"));
     assert!(chitchat_repl.contains("╰─ [OODA: CHITCHAT -> to_user] Assistant:"));
     assert!(chitchat_repl.contains("     Hi there! How can I help you today?"));
 
@@ -114,7 +115,7 @@ fn chitchat_ask_and_universal_write_confirmation_render_cleanly_in_tui_and_repl(
             .to_string(),
     });
     let write_repl = format_human_readable_session_events(&[write_ev]);
-    assert!(write_repl.contains("├─ [OODA: ORIENT] Mode: Write · Confirmed (route: <sql>)"));
+    assert!(write_repl.contains("├─ [OODA: DECIDE] Mode: Write · Confirmed (route: <sql>)"));
     assert!(write_repl.contains("├─ [OODA: ACT -> sql] SQL Write:"));
     assert!(write_repl.contains("├─ [OODA: OBSERVE <- DB] Applied (1 row(s) updated)"));
 

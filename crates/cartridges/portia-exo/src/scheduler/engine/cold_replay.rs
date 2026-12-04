@@ -26,6 +26,7 @@ pub(super) fn initial_replay_tape_for_episode(
         .collect();
     let mut tape = EpisodeReplayTape::new();
     tape.0.push(RecordedEffectReply::Prefill(PrefillReply {
+        qwen_thinking_tokens: None,
         model_family: None,
         token_ids: boot_tokens,
         captured_layers: BTreeMap::new(),

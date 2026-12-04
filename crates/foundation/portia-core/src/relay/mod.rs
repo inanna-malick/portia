@@ -1,16 +1,10 @@
-//! `HarnessPen (H=0) -> RouterPen -> PayloadPen` deterministic relay state machine.
+//! Unified Qwen ChatML relay with a single pen across nine phases.
 //!
-//! Enforces Single-Pen handoff invariants across every assistant turn:
-//! - `[MODE:` is prefilled by `HarnessPen` (`H = 0`) under `CartridgeBank::OrientTrunk`.
-//! - `RouterPen` emits one canonical mode token (`" Read"`, `" Probe"`, etc.) and `"]"` (`tid = 60`),
-//!   all consumed under `CartridgeBank::OrientTrunk`.
-//! - At the newline `"\n"` (`tid = 198`) after `"]"`, `HarnessPen` fast-forwards `"\nPlan:"` under
-//!   `CartridgeBank::Base` and `PayloadPen` emits the single-line `Plan:` body up to `"\n"`
-//!   (healing merged `"\n\n"` = `271` via [`crate::bpe::heal_delimiter_crossing`]).
-//! - `HarnessPen` fast-forwards the selected route opener after `</think>\n` under
-//!   `CartridgeBank::ModePayload(selected_mode)`, and `PayloadPen` emits the SQL / question / JSON
-//!   body until the closing route tag (`"</sql>"`, `"</to_user>"`, or `"</result>"` outside SQL/JSON literals),
-//!   detaching back to `CartridgeBank::Base` before `HarnessPen` seals `<|im_end|>\n`.
+//! Orient opens the turn and samples thinking under ThinkingStance, then prefills
+//! the mode frame under OrientTrunk. Decide samples the mode label and the selected
+//! ModePlan bank owns the plan frame and its single-line body. Act prefills the
+//! route opener and samples the payload under ModePayload. The closing payload
+//! token returns consumption to Base, and the harness seals the message.
 
 mod machine;
 mod machine_steps;
@@ -23,7 +17,7 @@ mod wire_spec;
 #[cfg(test)]
 mod tests;
 
-pub const TURN_OPEN_PREFILL: &str = "<|im_start|>assistant\n<think>\n[MODE:";
+pub const SETTLED_TURN_OPEN_MODE_FRAMING: &str = "<|im_start|>assistant\n[MODE:";
 pub const POST_THINK_TURN_OPEN_PREFILL: &str = "<|im_start|>assistant\n<think>\n";
 pub const POST_THINK_MODE_OPEN_FRAMING: &str = "\n\n[MODE:";
 pub const POST_MODE_FRAMING: &str = "\nPlan:";
@@ -34,119 +28,88 @@ pub const PLAN_BODY_SINGLE_LINE_LARK: &str = "start: / [^\\r\\n]*[^ \\t\\r\\n][^
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QwenTurnWireStyle {
-    /// Base pretrain framing (`Qwen/*-Base`):
-    /// `<|im_start|>assistant\n<think>\n[MODE: <M>]\nPlan: <1-line>\n</think>\n<{sql|to_user|result}>\n...`
     #[default]
-    PreThinkWithPlan,
-    /// Post-trained reasoning framing (`Qwen/Qwen3.5-{0.8B,2B,4B,9B,27B}`, `Qwen/Qwen3-*` Instruct):
-    /// `<|im_start|>assistant\n<think>\n<thinking>...</think>\n\n[MODE: <M>]\n<{sql|to_user|result}>\n...`
     PostThinkDirect,
 }
 
 impl QwenTurnWireStyle {
     #[inline]
     #[must_use]
-    pub const fn is_pre_think(&self) -> bool {
-        matches!(self, Self::PreThinkWithPlan)
-    }
-
-    #[inline]
-    #[must_use]
     pub const fn is_post_think(self) -> bool {
-        matches!(self, Self::PostThinkDirect)
+        true
     }
 
     #[must_use]
     pub fn mode_label_consumer(self, mode: crate::Mode, piece: &str) -> crate::CartridgeBank {
         if piece.split_once(']').is_some_and(|(_, tail)| !tail.is_empty()) {
-            match self {
-                Self::PreThinkWithPlan => crate::CartridgeBank::ModePlan(mode),
-                Self::PostThinkDirect => crate::CartridgeBank::ModePayload(mode),
-            }
+            crate::CartridgeBank::ModePlan(mode)
         } else {
             crate::CartridgeBank::OrientTrunk
-        }
-    }
-
-    #[must_use]
-    pub fn synthetic_plan(self, plan: &str) -> std::borrow::Cow<'_, str> {
-        match self {
-            Self::PostThinkDirect if !plan.is_empty() && !plan.ends_with('\n') => format!("{plan}\n").into(),
-            Self::PreThinkWithPlan | Self::PostThinkDirect => plan.into(),
         }
     }
 
     #[inline]
     #[must_use]
     pub const fn turn_open_prefill(self) -> &'static str {
-        match self {
-            Self::PreThinkWithPlan => TURN_OPEN_PREFILL,
-            Self::PostThinkDirect => POST_THINK_TURN_OPEN_PREFILL,
-        }
+        POST_THINK_TURN_OPEN_PREFILL
     }
 
     pub fn from_turn_open_prefill(text: &str) -> Option<Self> {
-        match text {
-            POST_THINK_TURN_OPEN_PREFILL => {
-                Some(Self::PostThinkDirect)
-            }
-            TURN_OPEN_PREFILL => Some(Self::PreThinkWithPlan),
-            _ => None,
-        }
+        (text == POST_THINK_TURN_OPEN_PREFILL).then_some(Self::PostThinkDirect)
     }
 }
 
-/// Format the canonical assistant turn prefix up to the payload body (`<{sql|to_user|result}>\n`) and
-/// the canonical closing tag (`\n</{sql|to_user|result}>` or `</{sql|to_user|result}>`) using the exact same
-/// `TURN_OPEN_PREFILL`, `POST_MODE_FRAMING`, and `RouteTag` delimiters as [`RelayMachine`].
+fn format_plan_span(plan_line: &str) -> String {
+    let plan = plan_line.trim_end_matches(['\r', '\n']);
+    let clean_plan = plan.strip_prefix(' ').unwrap_or(plan);
+    let sep = if clean_plan.is_empty() { "" } else { " " };
+    format!("{POST_MODE_FRAMING}{sep}{clean_plan}\n")
+}
+
+/// Format the active assistant turn up to the payload body, plus its closing route tag.
 #[must_use]
 pub fn format_assistant_turn_payload_framing(
     prefix_wire: &str,
     mode: crate::Mode,
+    thinking: &str,
     plan_line: &str,
 ) -> (String, String) {
-    format_assistant_turn_payload_framing_with_style(
-        prefix_wire,
-        mode,
-        plan_line,
-        QwenTurnWireStyle::PreThinkWithPlan,
-    )
-}
-
-/// Format the canonical assistant turn prefix up to `<{sql|to_user|result}>\n` under `wire_style`.
-#[must_use]
-pub fn format_assistant_turn_payload_framing_with_style(
-    prefix_wire: &str,
-    mode: crate::Mode,
-    plan_or_thinking: &str,
-    wire_style: QwenTurnWireStyle,
-) -> (String, String) {
     let route = mode.route_tag();
-    let payload_prefix = match wire_style {
-        QwenTurnWireStyle::PreThinkWithPlan => {
-            let clean_plan = plan_or_thinking.trim_end_matches(['\r', '\n']);
-            let plan_with_leading_space = if clean_plan.starts_with(' ') {
-                clean_plan.to_string()
-            } else {
-                format!(" {clean_plan}")
-            };
-            format!(
-                "{prefix_wire}{TURN_OPEN_PREFILL} {}]{POST_MODE_FRAMING}{plan_with_leading_space}\n</think>\n{}\n",
-                mode.as_str(),
-                route.open_tag(),
-            )
-        }
-        QwenTurnWireStyle::PostThinkDirect => {
-            let think_body = wire_style.synthetic_plan(plan_or_thinking);
-            format!(
-                "{prefix_wire}{POST_THINK_TURN_OPEN_PREFILL}{think_body}</think>{POST_THINK_MODE_OPEN_FRAMING} {}]\n{}\n",
-                mode.as_str(),
-                route.open_tag(),
-            )
-        }
-    };
+    let plan_span = format_plan_span(plan_line);
+    let payload_prefix = format!(
+        "{prefix_wire}{POST_THINK_TURN_OPEN_PREFILL}{thinking}</think>{POST_THINK_MODE_OPEN_FRAMING} {}]{plan_span}{}\n",
+        mode.as_str(),
+        route.open_tag(),
+    );
     let closing_tag = format!("\n{}", route.close_tag());
     (payload_prefix, closing_tag)
+}
+
+/// The settled wire replaces the active thinking opener and body with a mode opener.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettledAssistantTurnSpec {
+    pub settled_open: String,
+    pub mode_label: String,
+    pub plan_span: String,
+    pub payload_span: String,
+    pub close_span: String,
+}
+
+/// Format the settled turn for reference capture. Live replay keeps recorded tail tokens.
+#[must_use]
+pub fn format_settled_assistant_turn_spec(
+    mode: crate::Mode,
+    plan_line: &str,
+    payload: &str,
+) -> SettledAssistantTurnSpec {
+    let route = mode.route_tag();
+    SettledAssistantTurnSpec {
+        settled_open: SETTLED_TURN_OPEN_MODE_FRAMING.to_owned(),
+        mode_label: format!(" {}]", mode.as_str()),
+        plan_span: format_plan_span(plan_line),
+        payload_span: format!("{}\n{payload}\n", route.open_tag()),
+        close_span: format!("{}{TURN_CLOSE_SUFFIX}", route.close_tag()),
+    }
 }
 
 pub use machine::RelayMachine;

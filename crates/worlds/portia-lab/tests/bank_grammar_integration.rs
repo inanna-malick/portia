@@ -96,7 +96,7 @@ fn sakila_post_from_masks_an_unjoined_qualifier_on_the_full_disclosure() -> Resu
     );
     let source = "SELECT film.film_id FROM film JOIN film_actor ON ";
     let joined = "film.film_id=film_actor.film_id";
-    let (_, close) = portia_core::relay::format_assistant_turn_payload_framing("", Mode::Read, "");
+    let (_, close) = portia_core::relay::format_assistant_turn_payload_framing("", Mode::Read, "", "");
     for (tier, spec) in [("strict", strict), ("mounted", driver.payload_grammar_spec(Mode::Read)?)] {
         let GrammarCartridgeSpec::LarkGrammar(lark) = spec else { bail!("missing Read grammar") };
         let verifier = GrammarVerifier::with_limits(
@@ -224,7 +224,7 @@ fn check_checkpoint_reference_cases(
                         ));
                     }
                     let (_, close) = portia_core::relay::format_assistant_turn_payload_framing(
-                        "", step.mode, "",
+                        "", step.mode, "", "",
                     );
                     let body = format!("{}{close}", step.payload);
                     for (tier, spec, generation_us, repeated_lookup_us) in tiers {
@@ -490,7 +490,7 @@ fn fully_disclosed_six_relation_billing_accepts_the_archived_nested_read() -> Re
         std::fs::write(dir.join(format!("{sha}.lark")), source.as_bytes())?;
     }
     let (_, closing) =
-        portia_core::relay::format_assistant_turn_payload_framing("", Mode::Read, "");
+        portia_core::relay::format_assistant_turn_payload_framing("", Mode::Read, "", "");
     let mut verifiers = ReferenceSqlGrammar::with_tokenizer(tokenizer);
     let construction = Instant::now();
     let verifier = verifiers.verifier(source)?;
@@ -560,7 +560,7 @@ fn fully_disclosed_six_relation_billing_accepts_the_overflow_commission() -> Res
         ensure!(step.mode == portia_core::Mode::Read);
         let (_, schemas) = driver.inspect_epistemic_schema_state()?;
         ensure!(schemas.len() == 6);
-        let (_, close) = portia_core::relay::format_assistant_turn_payload_framing("", step.mode, "");
+        let (_, close) = portia_core::relay::format_assistant_turn_payload_framing("", step.mode, "", "");
         let body = format!("{}{close}", step.payload);
         let GrammarCartridgeSpec::LarkGrammar(source) = driver.payload_grammar_spec(step.mode)? else {
             bail!("expected mounted billing Read grammar");

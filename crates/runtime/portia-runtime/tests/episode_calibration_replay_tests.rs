@@ -1,10 +1,10 @@
-//! Consolidated `EpisodeMachine`, `TurnCycleDetector`, 4-span replay, calibration harvester,
-//! prompt/wire seam, and `8 MiB` stdio safety suite (`<= 650` LOC).
+//! Consolidated `EpisodeMachine`, `TurnCycleDetector`, settled replay, calibration harvester,
+//! prompt/wire seam, and `8 MiB` stdio safety suite.
 
 mod common;
 
 #[test]
-fn recorded_calibration_style_mismatch_precedes_reset_and_cache_restore() {
+fn recorded_calibration_validates_history_before_reset_and_cache_restore_across_families() {
     use portia_runtime::{drive_calibration_turn_with_prefix_cache, CalibrationPrefixSlotCache};
     let base = "Qwen/Qwen3.5-4B-Base";
     let instruct = "Qwen/Qwen3.5-4B";
@@ -13,7 +13,7 @@ fn recorded_calibration_style_mismatch_precedes_reset_and_cache_restore() {
         worker.provenance.resolved_model_family = Some(source.parse().unwrap());
         let capture = |worker: &mut ScriptedWorker, cache: Option<&mut CalibrationPrefixSlotCache>, history: &[CalibrationHistoryEntry]| {
             drive_calibration_turn_with_prefix_cache(worker, cache, history.len() / 2, history, common::calibration_header(Mode::Probe),
-                CalibrationPlanMode::TeacherForced { plan_line: " Inspect.".into(), plan_tokens: vec![(801, " Inspect.".into()), (TOKEN_NEWLINE, "\n".into())] },
+                CalibrationPlanMode::TeacherForced { thinking: String::new(), thinking_tokens: vec![], plan_line: " Inspect.".into(), plan_tokens: vec![(801, " Inspect.".into()), (TOKEN_NEWLINE, "\n".into())] },
                 ForcedPayloadSpec { body_tokens: vec![(601, "SHOW TABLES;".into())], close_tag_tokens: vec![(602, "\n</sql>".into())] },
                 &CaptureRequest::none())
         };
@@ -28,15 +28,15 @@ fn recorded_calibration_style_mismatch_precedes_reset_and_cache_restore() {
         worker.ops.clear();
         worker.active_kv_slot = "untouched".into();
         let slots = worker.slot_step_counters.clone();
-        let corruptions: &[fn(&mut [portia_runtime::EpisodeWireSpan; 4])] = &[
+        let corruptions: &[fn(&mut [portia_runtime::EpisodeWireSpan; 5])] = &[
             |spans| spans.swap(0, 1),
             |spans| spans[1].requested_bank = CartridgeBank::ModePlan(Mode::Write),
             |spans| { spans[1].resolved_bank = CartridgeBank::OrientTrunk; spans[1].producer_bank = Some(CartridgeBank::OrientTrunk); },
             |spans| spans[2].text.clear(),
             |spans| spans[2].token_ids.clear(),
             |spans| spans[0].text.replace_range(..1, "!"),
-            |spans| spans[3].text.push(' '),
-            |spans| { spans[2].text.push_str("<|im_"); spans[3].text.insert_str(0, "end|>\n"); },
+            |spans| spans[4].text.push(' '),
+            |spans| { spans[3].text.push_str("<|im_"); spans[4].text.insert_str(0, "end|>\n"); },
         ];
         for corrupt in corruptions {
             let mut malformed = history.clone();
@@ -49,15 +49,9 @@ fn recorded_calibration_style_mismatch_precedes_reset_and_cache_restore() {
             assert_eq!(cache.len(), 1);
         }
         worker.provenance.resolved_model_family = Some(target.parse().unwrap());
-        for cache in [None, Some(&mut cache)] {
-            let err = capture(&mut worker, cache, &history).unwrap_err();
-            assert!(matches!(err, portia_runtime::RuntimeError::Calibration(
-                portia_runtime::CalibrationError::HistoryWireStyleMismatch { index: 1, recorded, requested }
-            ) if recorded != requested));
-            assert!(worker.ops.is_empty());
-            assert_eq!(worker.active_kv_slot, "untouched");
-            assert_eq!(worker.slot_step_counters, slots);
-        }
+        let cross_family = capture(&mut worker, None, &history).unwrap();
+        assert_eq!(cross_family.oracle_mode, Mode::Probe);
+        assert!(cross_family.history_spans.iter().all(|span| !span.token_ids.is_empty()));
     }
 }
 
@@ -71,7 +65,7 @@ fn warm_capture_history_replays_exact_ids_and_distinguishes_equal_text_cache_key
     let mut cache = CalibrationPrefixSlotCache::new();
     let obs = CalibrationHistoryEntry::ToolObs(ObservationWireChunk::from_tool_response_json(Mode::Probe, "{}"));
     let prefix = vec![CalibrationHistoryEntry::UserPrompt("Inspect".into()), CalibrationHistoryEntry::AssistantTurn {
-        mode: Mode::Probe, plan: "\n".into(), payload: "SHOW TABLES;".into(),
+        mode: Mode::Probe, plan: "List tables.".into(), payload: "SHOW TABLES;".into(),
     }, obs.clone()];
     let capture = |worker: &mut ScriptedWorker, cache: &mut CalibrationPrefixSlotCache, history: &[CalibrationHistoryEntry], plan_mode| {
         drive_calibration_turn_with_prefix_cache(worker, Some(cache), history.len() / 2, history, common::calibration_header(Mode::Probe), plan_mode,
@@ -81,10 +75,10 @@ fn warm_capture_history_replays_exact_ids_and_distinguishes_equal_text_cache_key
 
     let mut branches = Vec::new();
     let mut first_tape = None;
-    for close_id in [TOKEN_THINK_CLOSE, 991] {
-        worker.samples.extend([(TOKEN_NEWLINE, "\n".into(), vec![]), (close_id, "</think>".into(), vec![])]);
+    for plan_id in [801, 991] {
+        worker.samples.extend([(TOKEN_NEWLINE, "\n".into(), vec![]), (TOKEN_THINK_CLOSE, "</think>".into(), vec![]), (plan_id, " Verify.".into(), vec![]), (TOKEN_NEWLINE, "\n".into(), vec![])]);
         let turn = capture(&mut worker, &mut cache, &prefix, CalibrationPlanMode::OnPolicy { decode_policy: portia_runtime::TurnDecodePolicy::with_equal_limits(2) });
-        assert_eq!(turn.spans[0].token_ids, [100, TOKEN_NEWLINE, TOKEN_NEWLINE, close_id]);
+        assert_eq!(turn.spans[0].token_ids, [100, TOKEN_NEWLINE, TOKEN_NEWLINE, TOKEN_THINK_CLOSE]);
         let thought = turn.post_think.as_ref().unwrap();
         assert!(!thought.teacher_forced);
         assert_eq!(thought.token_ids, turn.spans[0].token_ids);
@@ -98,7 +92,7 @@ fn warm_capture_history_replays_exact_ids_and_distinguishes_equal_text_cache_key
         } else {
             first_tape = Some(turn.history_spans.clone());
         }
-        let expected: Vec<_> = turn.spans.iter().map(|span| (span.resolved_bank, span.token_ids.clone())).collect();
+        let expected: Vec<_> = turn.settled_tail_spans.iter().map(|span| (span.resolved_bank, span.token_ids.clone())).collect();
         let mut history = prefix.clone();
         let text = turn.full_turn_wire.clone();
         history.extend([turn.into_history_entry(), obs.clone()]);
@@ -107,14 +101,14 @@ fn warm_capture_history_replays_exact_ids_and_distinguishes_equal_text_cache_key
     assert_eq!(branches[0].0, branches[1].0);
     for (_, history, expected) in &branches {
         worker.ops.clear();
-        let followup = CalibrationPlanMode::TeacherForced { plan_line: "verify".into(), plan_tokens: vec![] };
+        let followup = CalibrationPlanMode::TeacherForced { thinking: String::new(), thinking_tokens: vec![], plan_line: "verify".into(), plan_tokens: vec![(801, " verify".into()), (TOKEN_NEWLINE, "\n".into())] };
         let turn = capture(&mut worker, &mut cache, history, followup);
         let cached_prefix = first_tape.as_ref().unwrap();
         assert_eq!(&turn.history_spans[..cached_prefix.len()], cached_prefix);
         let suffix = &turn.history_spans[cached_prefix.len()..];
-        let recorded: Vec<_> = suffix[..4].iter().map(|span| (span.resolved_bank, span.token_ids.clone())).collect();
+        let recorded: Vec<_> = suffix[1..5].iter().map(|span| (span.resolved_bank, span.token_ids.clone())).collect();
         assert_eq!(&recorded, expected);
-        assert!(matches!(suffix[4].kind, EpisodeSpanKind::ToolObservation { .. }));
+        assert!(matches!(suffix[5].kind, EpisodeSpanKind::ToolObservation { .. }));
         assert!(turn.post_think.unwrap().teacher_forced);
         let replayed: Vec<_> = worker.ops.iter().filter_map(|op| {
             if let RecordedOp::ReplayBatches { bank, batches, .. } = op { Some(batches.iter().map(|ids| (*bank, ids.clone()))) } else { None }
@@ -138,13 +132,13 @@ use portia_core::{
 use portia_runtime::{
     allocate_unique_json_column_keys, drive_episode_with_worker,
     drive_teacher_forced_or_on_policy_capture_turn, emit_replay_spans_for_episode,
-    emit_replay_spans_for_turn, fast_forward_turn_in_env, format_user_prompt_envelope,
+    emit_settled_replay_spans_for_turn, fast_forward_turn_in_env, format_user_prompt_envelope,
     partition_user_prompt_prefill_spans, replay_wire_spans_into_worker, truncate_wire_cell_value,
     validate_alternating_chatml_roles, validate_calibration_history, AskChitchatPolicy,
     AskWidgetKind, CalibrationHistoryEntry, CalibrationPlanMode, CaptureBoundary, CaptureRequest,
     EpisodeConfig, EpisodeMachine, EpisodeSpanKind, EpisodeYield, ForcedPayloadSpec,
     ObservationWireChunk, RunCompletionState, SessionOutcomeStatus, SessionResetPolicy,
-    SessionRunError, StdioQwenWorkerClient, MAX_WORKER_LINE_BYTES,
+    SessionRunError, StdioQwenWorkerClient, WorkerTransport, MAX_WORKER_LINE_BYTES,
 };
 use proptest::prelude::*;
 use std::collections::BTreeSet;
@@ -197,7 +191,7 @@ fn nonapproved_write_witness_cannot_publish_a_commit() {
     let sql = "UPDATE accounts SET v = 1;";
     let widget = AskWidgetKind::WriteSqlConfirm { sql: sql.into() };
     let turn: CompletedRelayTurn = CompletedRelayTurn {
-        mode: Mode::Write, route: Mode::Write.route_tag(), plan: "Update.".into(), payload: sql.into(),
+        mode: Mode::Write, route: Mode::Write.route_tag(), thinking: String::new(), plan: "Update.".into(), payload: sql.into(),
         action: TypedTurnAction::parse_for_mode(Mode::Write, sql).unwrap(), full_wire_text: String::new(), spans: vec![],
     };
     let env = MockDomainEnv::default();
@@ -577,7 +571,7 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(48))]
 
     #[test]
-    fn prop_poll_resume_coroutine_matches_batch_driver_and_four_span_replay(
+    fn prop_poll_resume_coroutine_matches_batch_driver_and_settled_replay(
         policy in arb_bank_policy(),
         yolo_mode in any::<bool>(),
         operator_approves in any::<bool>(),
@@ -650,29 +644,25 @@ proptest! {
             machine.events(),
             &policy,
         ).expect("replay spans");
-        let live_text: String = machine.spans().iter().map(|s| s.text.as_str()).collect();
-        let recorded = machine.turn_replay_spans(&policy)?;
-        let replay_text: String = replay.iter().map(|s| match s.kind {
-            EpisodeSpanKind::AssistantCollapsedSpan { turn_index, collapsed_index } =>
-                recorded[turn_index][collapsed_index].text.as_str(),
-            _ => s.text.as_str(),
-        }).collect();
-        prop_assert_eq!(&live_text, &replay_text);
+        let replay_text: String = replay.iter().map(|span| span.text.as_str()).collect();
+        prop_assert!(!replay_text.contains("<think>"));
+        prop_assert_eq!(&w_batch.slots, &w_coro.slots);
         validate_alternating_chatml_roles(&format!("{replay_text}<|im_start|>user\ndone<|im_end|>\n"))?;
     }
 
     #[test]
-    fn prop_four_span_turn_replay_and_calibration_boundaries_hold_for_all_modes(
+    fn prop_five_span_turn_replay_and_calibration_boundaries_hold_for_all_modes(
         mode in arb_mode(),
         policy in arb_bank_policy(),
         plan in "[A-Za-z0-9_ ,.=]{4,32}",
         body in "[A-Za-z0-9_ ,.=]{4,32}",
     ) {
-        let spans = emit_replay_spans_for_turn(0, mode, &plan, &body, &policy);
-        prop_assert_eq!(spans[0].requested_bank, CartridgeBank::OrientTrunk);
-        prop_assert_eq!(spans[1].requested_bank, CartridgeBank::ModePlan(mode));
-        prop_assert_eq!(spans[2].requested_bank, CartridgeBank::ModePayload(mode));
-        prop_assert_eq!(spans[3].requested_bank, CartridgeBank::Base);
+        let spans = emit_settled_replay_spans_for_turn(0, mode, &plan, &body, &policy);
+        prop_assert_eq!(spans[0].requested_bank, CartridgeBank::Base);
+        prop_assert_eq!(spans[1].requested_bank, CartridgeBank::OrientTrunk);
+        prop_assert_eq!(spans[2].requested_bank, CartridgeBank::ModePlan(mode));
+        prop_assert_eq!(spans[3].requested_bank, CartridgeBank::ModePayload(mode));
+        prop_assert_eq!(spans[4].requested_bank, CartridgeBank::Base);
         for s in &spans {
             prop_assert_eq!(s.resolved_bank, policy.resolve(s.requested_bank));
         }
@@ -684,7 +674,7 @@ proptest! {
             0,
             &history,
             common::calibration_header(mode),
-            CalibrationPlanMode::TeacherForced {
+            CalibrationPlanMode::TeacherForced { thinking: String::new(), thinking_tokens: vec![],
                 plan_line: plan.clone(),
                 plan_tokens: vec![(3001, format!(" {}", plan.trim())), (TOKEN_NEWLINE, "\n".into())],
             },
@@ -804,10 +794,13 @@ fn write_confirm_cycle_detector_double_newline_and_wire_seam_regressions() {
     // 3. Preserve the sampled double-newline token across live stdio pipe:
     let py_script = r#"python3 -u -c '
 import json, sys
-samples = [(74636," Probe"),(60,"]"),(3001," Check."),(271,"\n\n"),(4001,"SHOW TABLES;"),(198,"\n"),(5001,"</sql>"),(5536," Result"),(60,"]"),(3002," Done."),(271,"\n\n"),(4002,"{\"rows\":[],\"summary\":\"ok\"}"),(198,"\n"),(5002,"</result>")]
+samples = [(248069,"</think>"),(74636," Probe"),(60,"]"),(3001," Check."),(271,"\n\n"),(4001,"SHOW TABLES;"),(198,"\n"),(5001,"</sql>"),(248069,"</think>"),(5536," Result"),(60,"]"),(3002," Done."),(271,"\n\n"),(4002,"{\"rows\":[],\"summary\":\"ok\"}"),(198,"\n"),(5002,"</result>")]
 for raw in sys.stdin:
     req = json.loads(raw); op = req["op"]
-    if op in ("reset_session", "prefill"): print(json.dumps({"status":"prefilled","token_ids":[1]}))
+    if op in ("reset_session", "prefill"): print(json.dumps({"status":"prefilled","token_ids":sum(req.get("token_batches", []), []) or [1]}))
+    elif op == "generate_raw_tokens": print(json.dumps({"status":"unknown_op","op":"generate_raw_tokens"}))
+    elif op == "clone_kv_slot": print(json.dumps({"status":"kv_slot_cloned","src_kv_slot":req["src_kv_slot"],"dst_kv_slot":req["dst_kv_slot"],"existed":True,"seq_len":0}))
+    elif op == "drop_kv_slot": print(json.dumps({"status":"kv_slot_dropped","kv_slot":req["kv_slot"],"existed":True}))
     elif op == "sample_token": tid, p = samples.pop(0); print(json.dumps({"status":"sampled_token","token_id":tid,"token_piece":p,"token_ids":[tid]}))
     elif op == "consume_token": assert req["token_id"] == tid; print(json.dumps({"status":"consumed_token","token_ids":[req["token_id"]]}))
 '"#;
@@ -836,7 +829,7 @@ for raw in sys.stdin:
     .map(|p| serde_json::from_str::<NormalizedWireChunk>(&serde_json::to_string(&p.chunk).unwrap()).unwrap().into_inner())
     .collect();
     assert_eq!(rebuilt, format_user_prompt_envelope(prompt));
-    let sql_chunk = "</think>\n<sql>\nSELECT '<tool_response>\n{\"b\": 1}\n</tool_response>';\n";
+    let sql_chunk = "<sql>\nSELECT '<tool_response>\n{\"b\": 1}\n</tool_response>';\n";
     assert_eq!(normalize_wire_chunk(sql_chunk, Some(Mode::Read)), sql_chunk);
     let ask_prose = "{Context}: 24\" rack — proceed?\n</to_user>";
     assert!(has_completed_close_tag_outside_literals(ask_prose, Mode::Ask, portia_sql_types::lexer::sql_has_unclosed_quote));
@@ -845,6 +838,8 @@ for raw in sys.stdin:
 
     let mut m = RelayMachine::with_bank_resolution(BankResolutionPolicy::AllRequestedMounted, portia_sql_types::lexer::sql_has_unclosed_quote);
     let _ = m.flush_harness_prefill(|t| vec![t.len() as u32]).unwrap();
+    m.step_trunk_token(portia_core::bpe::TOKEN_THINK_CLOSE, "</think>").unwrap();
+    m.flush_harness_prefill(|t| vec![t.len() as u32]).unwrap();
     for (tid, p) in common::mode_tokens(Mode::Ask) {
         m.step_trunk_token_under_grammar(tid, p, &UnconstrainedGrammarCartridge).unwrap();
     }
@@ -860,9 +855,10 @@ for raw in sys.stdin:
 }
 
 #[test]
-fn calibration_harvester_four_span_replay_and_stdio_8mib_safety_contracts() {
+fn calibration_harvester_settled_replay_and_stdio_8mib_safety_contracts() {
     // 1. On-policy and teacher-forced calibration capture + history validation:
     let mut worker = ScriptedWorker::new(BankResolutionPolicy::AllRequestedMounted);
+    worker.samples.push_back((portia_core::bpe::TOKEN_THINK_CLOSE, "</think>".into(), vec![]));
     worker.samples.push_back((3101, " Query row 7 safely.".into(), vec![3101, 3102]));
     worker.samples.push_back((TOKEN_DOUBLE_NEWLINE, "\n\n".into(), vec![TOKEN_DOUBLE_NEWLINE, TOKEN_NEWLINE]));
     let prompt = "Read row 7 from accounts.";
@@ -894,7 +890,7 @@ fn calibration_harvester_four_span_replay_and_stdio_8mib_safety_contracts() {
         0,
         &history,
         common::calibration_header(Mode::Probe),
-        CalibrationPlanMode::TeacherForced {
+        CalibrationPlanMode::TeacherForced { thinking: String::new(), thinking_tokens: vec![],
             plan_line: "Inspect tables.".into(),
             plan_tokens: vec![(3201, " Inspect tables.".into()), (TOKEN_NEWLINE, "\n".into())],
         },
@@ -903,7 +899,7 @@ fn calibration_harvester_four_span_replay_and_stdio_8mib_safety_contracts() {
     ).expect("teacher-forced capture");
     assert_eq!(
         wire_cap.full_turn_wire,
-        format!("{}<|im_start|>assistant\n<think>\n[MODE: Probe]\nPlan: Inspect tables.\n</think>\n<sql>\nSHOW TABLES;\n</sql><|im_end|>\n", format_user_prompt_envelope(prompt))
+        format!("{}<|im_start|>assistant\n<think>\n</think>\n\n[MODE: Probe]\nPlan: Inspect tables.\n<sql>\nSHOW TABLES;\n</sql><|im_end|>\n", format_user_prompt_envelope(prompt))
     );
 
     // 2. Unmounted PrefillSegment -> Base collapse & straddled close-tag replay:
@@ -930,7 +926,7 @@ fn calibration_harvester_four_span_replay_and_stdio_8mib_safety_contracts() {
     let mut exact_worker = ScriptedWorker::new(policy.clone());
     replay_wire_spans_into_worker(&mut exact_worker, &live_spans, KvPrefillDisposition::ResetSessionKv).unwrap();
     let replay_spans = emit_replay_spans_for_episode(0, "Inspect accounts.", KvPrefillDisposition::ResetSessionKv, &events, &policy).unwrap();
-    assert_eq!(replay_spans.len(), 15);
+    assert_eq!(replay_spans.len(), 18);
     let prefills = |spans: &[portia_runtime::EpisodeWireSpan]| {
         spans.iter().filter(|span| matches!(span.kind,
             EpisodeSpanKind::UserPromptSegment { .. } | EpisodeSpanKind::ToolObservation { .. }))
@@ -938,19 +934,14 @@ fn calibration_harvester_four_span_replay_and_stdio_8mib_safety_contracts() {
             .collect::<Vec<_>>()
     };
     assert_eq!(prefills(&replay_spans), prefills(&live_spans));
-    use portia_core::relay::QwenTurnWireStyle::{PostThinkDirect, PreThinkWithPlan};
-    for style in [PreThinkWithPlan, PostThinkDirect] {
-        let plan = "Fast-forward.\n";
-        let (event, ff_spans) = fast_forward_turn_in_env(
-            &mut MockDomainEnv::default(), 0, Mode::Probe, plan, "SHOW TABLES;", None, &policy, style,
-        ).unwrap();
-        let emitted = portia_runtime::emit_replay_spans_for_turn_with_style(
-            0, event.mode, &event.plan, &event.payload, &policy, style,
-        );
-        assert_eq!(&ff_spans[..4], &emitted);
-        assert_eq!(event.plan.ends_with('\n'), style == PostThinkDirect);
-        validate_alternating_chatml_roles(&format!("{}{}", format_user_prompt_envelope("Check."), ff_spans.iter().map(|s| s.text.as_str()).collect::<String>())).unwrap();
-    }
+    let plan = "Fast-forward.";
+    let (event, ff_spans) = fast_forward_turn_in_env(
+        &mut MockDomainEnv::default(), 0, Mode::Probe, plan, "SHOW TABLES;", None, &policy,
+    ).unwrap();
+    let emitted = emit_settled_replay_spans_for_turn(0, event.mode, &event.plan, &event.payload, &policy);
+    assert_eq!(&ff_spans[..5], &emitted);
+    assert!(event.thinking.is_empty());
+    validate_alternating_chatml_roles(&format!("{}{}", format_user_prompt_envelope("Check."), ff_spans.iter().map(|s| s.text.as_str()).collect::<String>())).unwrap();
 
     // 3. Stdio 8 MiB line cap, crash stderr tail, timeout, wire helpers, & untraced `<tool_response>` history guard:
     assert_eq!(MAX_WORKER_LINE_BYTES, 8 * 1024 * 1024);
@@ -1006,7 +997,7 @@ fn calibration_harvester_four_span_replay_and_stdio_8mib_safety_contracts() {
         1,
         &multi_turn_hist,
         common::calibration_header(Mode::Read),
-        CalibrationPlanMode::TeacherForced {
+        CalibrationPlanMode::TeacherForced { thinking: String::new(), thinking_tokens: vec![],
             plan_line: "Read t.".into(),
             plan_tokens: vec![(301, " Read t.".into()), (TOKEN_NEWLINE, "\n".into())],
         },
@@ -1113,4 +1104,323 @@ fn sql_task_prefix_matches_live_coalgebra_and_fails_closed_on_mismatched_tape() 
             .to_string()
             .contains("prefill demand mismatch"));
     }
+}
+
+fn queue_two_turn_samples(worker: &mut ScriptedWorker) {
+    use portia_core::bpe::TOKEN_THINK_CLOSE;
+
+    worker.samples.extend([
+        (711, "Private reasoning.".into(), vec![]),
+        (TOKEN_THINK_CLOSE, "</think>".into(), vec![]),
+        (common::mode_tokens(Mode::Probe)[0].0, " Probe".into(), vec![]),
+        (921, "]\n".into(), vec![]),
+        (713, " Inspect.".into(), vec![]),
+        (TOKEN_DOUBLE_NEWLINE, "\n\n".into(), vec![]),
+        (714, "SHOW TABLES;".into(), vec![]),
+        (715, "\n</s".into(), vec![]),
+        (716, "ql>".into(), vec![]),
+    ]);
+    worker.push_turn(Mode::Read, "Read a row.", "SELECT id FROM accounts;", false);
+    worker.samples.pop_back().unwrap();
+    worker.samples.pop_back().unwrap();
+    worker.samples.push_back((717, "\n</sql>".into(), vec![]));
+}
+
+#[test]
+fn two_live_turns_fold_to_verbatim_banked_batches() {
+
+    for policy in [BankResolutionPolicy::AllRequestedMounted, BankResolutionPolicy::UnpatchedBaseTrunk] {
+        let mut worker = ScriptedWorker::new(policy.clone());
+        worker.select_kv_slot("room");
+        queue_two_turn_samples(&mut worker);
+        let mut machine = EpisodeMachine::new("Inspect accounts.", EpisodeConfig {
+            max_turns: 2,
+            capture: CaptureRequest::pre_mlp([22]),
+            ..Default::default()
+        });
+        machine.poll_step(&mut MockDomainEnv::default(), &mut worker).unwrap();
+
+        assert_eq!(machine.events().len(), 2);
+        assert_eq!(machine.events()[0].thinking, "Private reasoning.");
+        assert_eq!(machine.events()[0].plan, "Inspect.");
+        let settled = machine.settled_spans();
+        assert_eq!(worker.created_snapshots, 2);
+        assert!(machine.spans().iter().any(|span| !span.captured_layers.is_empty()));
+        assert!(settled.iter().all(|span| span.captured_layers.is_empty() && span.captured_sites.is_empty()));
+        assert!(settled.iter().all(|span| !span.token_ids.is_empty()));
+        let recorded_turn_tokens: Vec<_> = machine.spans().iter().filter(|span| matches!(span.kind,
+            EpisodeSpanKind::AssistantRelaySpan { phase: RelayPhase::ModeLabel | RelayPhase::PostModePrefill
+                | RelayPhase::PlanBody | RelayPhase::PostPlanPrefill | RelayPhase::PayloadBody | RelayPhase::TurnComplete, .. }
+        )).flat_map(|span| span.token_ids.iter().map(|id| (span.resolved_bank, *id))).collect();
+        let settled_tail_tokens: Vec<_> = settled.iter().filter(|span| matches!(span.kind,
+            EpisodeSpanKind::AssistantCollapsedSpan { collapsed_index: 1..=4, .. }
+        )).flat_map(|span| span.token_ids.iter().map(|id| (span.resolved_bank, *id))).collect();
+        assert_eq!(settled_tail_tokens, recorded_turn_tokens);
+        assert_eq!(settled.iter().filter(|span| span.text == "<|im_start|>assistant\n[MODE:").count(), 2);
+        assert!(!settled.iter().any(|span| span.text.contains("<think>") || span.text.contains("Private reasoning.")));
+        for (tid, requested) in [
+            (921, CartridgeBank::ModePlan(Mode::Probe)),
+            (TOKEN_DOUBLE_NEWLINE, CartridgeBank::ModePlan(Mode::Probe)),
+            (715, CartridgeBank::ModePayload(Mode::Probe)),
+            (716, CartridgeBank::Base),
+            (717, CartridgeBank::Base),
+        ] {
+            let live = machine.spans().iter().find(|span| span.token_ids == [tid]).unwrap();
+            let retained = settled.iter().find(|span| span.token_ids.contains(&tid)).unwrap();
+            assert_eq!(live.requested_bank, requested);
+            assert_eq!(live.resolved_bank, retained.resolved_bank);
+            assert!(retained.text.contains(&live.text));
+            assert!(matches!(live.kind, EpisodeSpanKind::AssistantRelaySpan { .. }));
+        }
+
+        let expected: Vec<_> = settled.iter().map(|span| (span.resolved_bank, span.token_ids.clone())).collect();
+        assert_eq!(worker.slots["room"], expected);
+        assert_eq!(worker.slots.keys().map(String::as_str).collect::<Vec<_>>(), ["default", "room"]);
+        let mut cold = ScriptedWorker::new(policy);
+        replay_wire_spans_into_worker(&mut cold, settled, KvPrefillDisposition::ResetSessionKv).unwrap();
+        assert_eq!(cold.slots["default"], expected);
+        assert!(cold.ops.iter().all(|op| matches!(op, RecordedOp::ReplayBatches { .. })));
+    }
+}
+
+#[test]
+fn pre_turn_snapshot_is_dropped_on_ask_error_budget_and_mid_turn_cancel() {
+    use portia_runtime::EpisodeStreamEvent;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let policy = BankResolutionPolicy::AllRequestedMounted;
+
+    let mut worker = ScriptedWorker::new(policy.clone());
+    worker.push_turn(Mode::Ask, "Clarify.", "Which account?", false);
+    let mut machine = EpisodeMachine::new("Inspect.", EpisodeConfig {
+        ask_chitchat_policy: AskChitchatPolicy::AlwaysSuspendAsk,
+        ..Default::default()
+    });
+    assert!(matches!(machine.poll_step(&mut MockDomainEnv::default(), &mut worker).unwrap(), EpisodeYield::AwaitingAsk { .. }));
+    assert_eq!(worker.slots.len(), 1);
+    assert_eq!(worker.created_snapshots, 1);
+    assert!(machine.settled_spans().iter().any(|span| span.text.contains("Which account?")));
+
+    for outcome in ["worker error", "budget", "cancel"] {
+        let mut worker = ScriptedWorker::new(policy.clone());
+        worker.push_turn(Mode::Probe, "Inspect.", "SHOW TABLES;", false);
+        if outcome == "worker error" {
+            worker.samples.truncate(1);
+        }
+        let mut machine = EpisodeMachine::new("Inspect.", EpisodeConfig {
+            decode_policy: if outcome == "budget" { portia_runtime::TurnDecodePolicy::with_equal_limits(2) } else { Default::default() },
+            ..Default::default()
+        });
+        let cancelled = AtomicBool::new(false);
+        let err = machine.poll_step_with(&mut MockDomainEnv::default(), &mut worker, Some(&cancelled), |event| {
+            if outcome == "cancel" && matches!(event, EpisodeStreamEvent::RelayEvent { .. }) {
+                cancelled.store(true, Ordering::Relaxed);
+            }
+        }).unwrap_err();
+        match outcome {
+            "worker error" => assert!(err.to_string().contains("ran out of queued tokens")),
+            "budget" => assert!(matches!(err.downcast_ref::<SessionRunError>(), Some(SessionRunError::TokenBudgetExceeded { .. }))),
+            "cancel" => assert!(matches!(err.downcast_ref::<SessionRunError>(), Some(SessionRunError::Cancelled { .. }))),
+            _ => unreachable!(),
+        }
+        assert_eq!(worker.slots.len(), 1, "{outcome}");
+        assert_eq!(worker.created_snapshots, 1, "{outcome}");
+        let settled = machine.settled_spans();
+        let expected: Vec<_> = settled.iter().map(|span| (span.resolved_bank, span.token_ids.clone())).collect();
+        assert_eq!(worker.slots["default"], expected, "{outcome}");
+        assert!(settled.iter().all(|span| matches!(span.kind, EpisodeSpanKind::UserPromptSegment { .. })), "{outcome}");
+    }
+
+    for during_replay in [false, true] {
+        let cancelled = std::sync::Arc::new(AtomicBool::new(false));
+        let mut worker = ScriptedWorker::new(policy.clone());
+        let caller_slot = "room.__pre_turn_0";
+        let caller_state = vec![(CartridgeBank::Base, vec![90210])];
+        worker.select_kv_slot(caller_slot);
+        worker.slots.insert(caller_slot.into(), caller_state.clone());
+        worker.select_kv_slot("room");
+        worker.push_turn(Mode::Write, "Update.", "UPDATE accounts SET balance = 1;", false);
+        let generated_tokens = worker.samples.len();
+        if during_replay {
+            worker.cancel_during_replay = Some(cancelled.clone());
+        }
+        let mut env = MockDomainEnv { catalog_probed: true, yolo: true, ..Default::default() };
+        let mut machine = EpisodeMachine::new("Update accounts.", EpisodeConfig {
+            reset_policy: SessionResetPolicy::ResetKvPreserveDbSession,
+            max_turns: 1,
+            ..Default::default()
+        });
+        let err = machine.poll_step_with(&mut env, &mut worker, Some(&cancelled), |event| {
+            match event {
+                EpisodeStreamEvent::TurnGenerated { .. } if !during_replay => cancelled.store(true, Ordering::SeqCst),
+                EpisodeStreamEvent::TurnSettled { .. } => panic!("cancelled Write settled"),
+                _ => {}
+            }
+        }).unwrap_err();
+        assert!(matches!(err.downcast_ref::<SessionRunError>(),
+            Some(SessionRunError::Cancelled { tokens_generated, .. }) if *tokens_generated == generated_tokens), "{err}");
+        assert_eq!(worker.ops.iter().any(|op| matches!(op, RecordedOp::ReplayBatches { .. })), during_replay);
+        assert_eq!(env.next_seq, 0);
+        assert!(machine.events().is_empty());
+        let EpisodeYield::Finished { receipt } = machine.poll_step(&mut env, &mut worker).unwrap() else {
+            panic!("cancelled episode resumed");
+        };
+        assert_eq!(receipt.status, SessionOutcomeStatus::FailedNoChanges);
+        assert_eq!((receipt.turns_executed, receipt.writes_attempted), (0, 0));
+        let settled = machine.settled_spans();
+        assert!(settled.iter().all(|span| matches!(span.kind, EpisodeSpanKind::UserPromptSegment { .. })));
+        let prefix: Vec<_> = settled.iter().map(|s| (s.resolved_bank, s.token_ids.clone())).collect();
+        assert_eq!(worker.slots["room"], prefix);
+        assert_eq!(worker.slots[caller_slot], caller_state);
+        assert_eq!(worker.slots.len(), 3);
+        assert_eq!(worker.created_snapshots, 1);
+    }
+
+    let cancelled = std::sync::Arc::new(AtomicBool::new(false));
+    let mut worker = ScriptedWorker::new(policy);
+    worker.push_turn(Mode::Probe, "Inspect.", "SHOW TABLES;", false);
+    worker.cancel_during_replay = Some(cancelled.clone());
+    let err = portia_runtime::drive_single_relay_turn(
+        &mut worker, 0, Default::default(), &UnconstrainedGrammarCartridge,
+        &CaptureRequest::none(), Some(&cancelled), |_| {},
+    ).unwrap_err();
+    assert!(matches!(err.downcast_ref::<SessionRunError>(), Some(SessionRunError::Cancelled { .. })));
+    assert_eq!(worker.slots.len(), 1);
+    assert!(worker.slots["default"].is_empty());
+}
+
+fn physical_two_turn_fold(cache: &str) {
+    use portia_core::relay::POST_THINK_TURN_OPEN_PREFILL;
+    use portia_runtime::MountedCartridgeState;
+
+    let scripts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts");
+    let dir = tempfile::tempdir().unwrap();
+    let mut script = ScriptedWorker::new(BankResolutionPolicy::AllRequestedMounted);
+    queue_two_turn_samples(&mut script);
+    let args = [
+        scripts
+            .join("tests/frontier/episode_bf16_worker.py")
+            .display()
+            .to_string(),
+        cache.to_owned(),
+        serde_json::to_string(&script.samples).unwrap(),
+        dir.path().display().to_string(),
+    ];
+    let mut worker = StdioQwenWorkerClient::spawn_argv(
+        &std::env::var("PORTIA_PYTHON").unwrap_or_else(|_| "python3".into()),
+        &args,
+        MountedCartridgeState::LoadedManifest {
+            available_banks: BTreeSet::from([
+                CartridgeBank::ThinkingStance,
+                CartridgeBank::OrientTrunk,
+                CartridgeBank::ModePlan(Mode::Probe),
+                CartridgeBank::ModePayload(Mode::Probe),
+                CartridgeBank::ModePlan(Mode::Read),
+                CartridgeBank::ModePayload(Mode::Read),
+            ]),
+        },
+        Default::default(),
+        Default::default(),
+    )
+    .unwrap();
+    worker.select_kv_slot("live");
+    let mut machine = EpisodeMachine::new(
+        "Inspect accounts.",
+        EpisodeConfig {
+            max_turns: 2,
+            capture: CaptureRequest::pre_mlp([1]),
+            ..Default::default()
+        },
+    );
+    machine
+        .poll_step(&mut MockDomainEnv::default(), &mut worker)
+        .unwrap_or_else(|err| panic!("{err}: {:?}", worker.stderr_tail()));
+    assert_eq!(machine.events().len(), 2);
+    let opener = |worker: &mut StdioQwenWorkerClient| {
+        worker
+            .prefill_untraced(
+                CartridgeBank::ThinkingStance,
+                PenOwner::HarnessPen,
+                NormalizedWireChunk::normalize(POST_THINK_TURN_OPEN_PREFILL, None),
+                KvPrefillDisposition::AppendIntraTurnKv,
+            )
+            .unwrap_or_else(|err| panic!("{err}: {:?}", worker.stderr_tail()))
+            .token_ids
+    };
+    let next_opener = opener(&mut worker);
+    let interturn_opener = &machine
+        .spans()
+        .iter()
+        .find(|span| {
+            matches!(
+                span.kind,
+                EpisodeSpanKind::AssistantRelaySpan {
+                    turn_index: 1,
+                    phase: RelayPhase::TurnOpenPrefill,
+                    ..
+                }
+            )
+        })
+        .unwrap()
+        .token_ids;
+    let settled = machine.settled_spans();
+    let first_obs = settled
+        .iter()
+        .position(|span| {
+            matches!(
+                span.kind,
+                EpisodeSpanKind::ToolObservation { turn_index: 0, .. }
+            )
+        })
+        .unwrap();
+    for (id, bank) in [
+        (921, CartridgeBank::ModePlan(Mode::Probe)),
+        (TOKEN_DOUBLE_NEWLINE, CartridgeBank::ModePlan(Mode::Probe)),
+        (715, CartridgeBank::ModePayload(Mode::Probe)),
+        (716, CartridgeBank::Base),
+        (717, CartridgeBank::Base),
+    ] {
+        assert!(settled
+            .iter()
+            .any(|span| span.resolved_bank == bank && span.token_ids.contains(&id)));
+    }
+    for (slot, spans, opener_ids) in [
+        ("cold_first", &settled[..=first_obs], interturn_opener),
+        ("cold", settled, &next_opener),
+    ] {
+        worker.select_kv_slot(slot);
+        worker
+            .prefill_token_batches(
+                CartridgeBank::Base,
+                PenOwner::HarnessPen,
+                &[vec![51]],
+                KvPrefillDisposition::ResetSessionKv,
+            )
+            .unwrap();
+        replay_wire_spans_into_worker(&mut worker, spans, KvPrefillDisposition::ResetSessionKv)
+            .unwrap();
+        assert_eq!(opener(&mut worker), *opener_ids);
+        let physical: Vec<(CartridgeBank, Vec<u32>)> = serde_json::from_slice(
+            &std::fs::read(dir.path().join(format!("{slot}.json"))).unwrap(),
+        )
+        .unwrap();
+        let expected: Vec<_> = spans
+            .iter()
+            .map(|s| (s.resolved_bank, s.token_ids.clone()))
+            .chain(std::iter::once((
+                CartridgeBank::ThinkingStance,
+                opener_ids.clone(),
+            )))
+            .collect();
+        assert_eq!(physical, expected);
+    }
+}
+
+#[test]
+fn bf16_two_turn_fold_matches_cold_replay_dense() {
+    physical_two_turn_fold("dense");
+}
+
+#[test]
+fn bf16_two_turn_fold_matches_cold_replay_hybrid() {
+    physical_two_turn_fold("hybrid");
 }

@@ -1,7 +1,8 @@
-//! Intra-Phase 1-Token Kronecker Cursor Diodes for the 7-Bank Phase-Multiplexed `ASID` MMU.
+//! Intra-Phase 1-Token Kronecker Cursor Diodes for the 9-Bank Phase-Multiplexed `ASID` MMU.
 //!
-//! Host phase switching (`Prefill:Schema`, `Prefill:User`, `Prefill:ToolObs`, `ModePlan:<Mode>`,
-//! `ModePayload:<Mode>`) guarantees **zero cross-phase firing** because inactive banks are physically
+//! Host phase switching (`Prefill:Schema`, `Prefill:User`, `Prefill:ToolObs`, `ThinkingStance`,
+//! `OrientTrunk`, `ModePlan:<Mode>`, `ModePayload:<Mode>`) guarantees **zero cross-phase firing**
+//! because inactive banks are physically
 //! unmounted from `[base_M .. base_M + 2)`. Within an active mounted phase bank, however, a read
 //! selector (`W_Q` rotation + distractor head gate closing) or write tag should fire **only** on its
 //! syntactic cursor token (e.g., `FOREIGN KEY (c_` inside `<schema>`, `.c_` inside `ModePayload:Read`,
@@ -33,12 +34,14 @@ pub struct IntraPhaseCursorCapture {
     pub off_cursor_pre_mlp: StateMatrix,
 }
 
-/// Complete intra-phase cursor calibration bundle for the 7-bank / 2-slot Phase-Multiplexed MMU.
+/// Complete intra-phase cursor calibration bundle for the 9-bank / 2-slot Phase-Multiplexed MMU.
 #[derive(Debug, Clone)]
 pub struct SevenBankCursorCaptures {
     pub schema_fk_write: IntraPhaseCursorCapture,
     pub user_claim_write: IntraPhaseCursorCapture,
     pub tool_obs_value_write: IntraPhaseCursorCapture,
+    pub thinking_scratch_write: IntraPhaseCursorCapture,
+    pub orient_scratch_write: IntraPhaseCursorCapture,
     pub plan_read_scratch_write: IntraPhaseCursorCapture,
     pub plan_read_schema_query: IntraPhaseCursorCapture,
     pub payload_read_schema_query: IntraPhaseCursorCapture,
@@ -143,10 +146,10 @@ pub fn compile_intra_phase_cursor_slot(
     })
 }
 
-/// Compile the complete 7-Bank / 2-Slot Phase-Multiplexed 4-Color `ASID` MMU using intra-phase
+/// Compile the complete 9-Bank / 2-Slot Phase-Multiplexed 4-Color `ASID` MMU using intra-phase
 /// Kronecker cursor diodes (`0` cross-phase firing via host bank unmounting + `< 1e-3` intra-phase
 /// background leak on SQL syntax & `\n` tokens). The emitted receipt claims no mode decode
-/// (`0 / 0`, not `7 / 7`): `bisimulation_holds` covers gate margins, leak, and the measured push.
+/// (`0 / 0`, not `9 / 9`): `bisimulation_holds` covers gate margins, leak, and the measured push.
 #[allow(clippy::too_many_arguments)]
 pub fn compile_cursor_gated_seven_bank_phase_mmu(
     cfg: &PhaseMmuCompileConfig,
@@ -174,6 +177,7 @@ pub fn compile_cursor_gated_seven_bank_phase_mmu(
         &q_sub,
     )?;
 
+    let mut verified_slots = 0;
     let mut pos_rows = 0usize;
     let mut neg_rows = 0usize;
     let mut min_gp = f64::INFINITY;
@@ -197,6 +201,7 @@ pub fn compile_cursor_gated_seven_bank_phase_mmu(
             None,
             solver_cfg,
         )?;
+        verified_slots += 1;
         pos_rows += cap.on_cursor_pre_mlp.nrows();
         neg_rows += cap.off_cursor_pre_mlp.nrows();
         min_gp = min_gp.min(out.min_pos_gate_bf16);
@@ -254,6 +259,29 @@ pub fn compile_cursor_gated_seven_bank_phase_mmu(
             ws,
         )?],
     )?;
+    for (bank, name, capture) in [
+        (
+            CartridgeBank::ThinkingStance,
+            "thinking_w",
+            &captures.thinking_scratch_write,
+        ),
+        (
+            CartridgeBank::OrientTrunk,
+            "orient_w",
+            &captures.orient_scratch_write,
+        ),
+    ] {
+        insert(
+            bank,
+            vec![mk(
+                name,
+                0,
+                capture,
+                &w[PhaseMmuSegment::EphemeralScratchpad as usize],
+                ws,
+            )?],
+        )?;
+    }
     insert(
         CartridgeBank::ModePlan(Mode::Read),
         vec![
@@ -309,7 +337,7 @@ pub fn compile_cursor_gated_seven_bank_phase_mmu(
     let d = cursor_ref_h.len();
     let leak_ceiling = 0.25 * (d as f64 / 1024.0).sqrt().min(2.0);
     let receipt = WireBisimulationReceipt {
-        total_leaves_verified: 9,
+        total_leaves_verified: verified_slots,
         positive_rows_checked: pos_rows,
         negative_rows_checked: neg_rows,
         min_positive_gate_pre_silu: min_gp,

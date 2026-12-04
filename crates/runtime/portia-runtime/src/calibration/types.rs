@@ -3,10 +3,10 @@
 
 use crate::error::{CalibrationError, Result};
 use crate::stdio_client::CapturedLayerState;
-use crate::wire::{emit_replay_spans_for_turn_with_style, EpisodeSpanKind, EpisodeWireSpan, ObservationWireChunk};
+use crate::wire::{emit_settled_replay_spans_for_turn, EpisodeSpanKind, EpisodeWireSpan, ObservationWireChunk};
 use portia_core::coords::LayerMap;
 use portia_core::{CartridgeBank, Mode};
-use portia_core::relay::{BankResolutionPolicy, QwenTurnWireStyle, POST_MODE_FRAMING, POST_THINK_TURN_OPEN_PREFILL, TURN_CLOSE_SUFFIX};
+use portia_core::relay::{BankResolutionPolicy, QwenTurnWireStyle, POST_MODE_FRAMING, SETTLED_TURN_OPEN_MODE_FRAMING, TURN_CLOSE_SUFFIX};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -93,8 +93,7 @@ pub enum CalibrationHistoryEntry {
         payload: String,
     },
     RecordedAssistantTurn {
-        wire_style: QwenTurnWireStyle,
-        spans: std::sync::Arc<[EpisodeWireSpan; 4]>,
+        spans: std::sync::Arc<[EpisodeWireSpan; 5]>,
     },
     ToolObs(ObservationWireChunk),
 }
@@ -109,12 +108,12 @@ impl CalibrationHistoryEntry {
     }
 }
 
-fn validate_recorded_turn(index: usize, style: QwenTurnWireStyle, spans: &[EpisodeWireSpan; 4]) -> Result<()> {
+fn validate_recorded_turn(index: usize, spans: &[EpisodeWireSpan; 5]) -> Result<()> {
     let invalid = |detail| CalibrationError::InvalidRecordedTurn { index, detail };
-    let CartridgeBank::ModePayload(mode) = spans[2].requested_bank else {
-        return Err(invalid("expected ModePayload at span 2").into());
+    let CartridgeBank::ModePayload(mode) = spans[3].requested_bank else {
+        return Err(invalid("expected ModePayload at span 3").into());
     };
-    let template = emit_replay_spans_for_turn_with_style(0, mode, "", "", &BankResolutionPolicy::AllRequestedMounted, style);
+    let template = emit_settled_replay_spans_for_turn(0, mode, "", "", &BankResolutionPolicy::AllRequestedMounted);
     for (position, (span, expected)) in spans.iter().zip(&template).enumerate() {
         if !matches!(span.kind, EpisodeSpanKind::AssistantCollapsedSpan { collapsed_index, .. } if collapsed_index == position)
             || span.requested_bank != expected.requested_bank || span.pen != expected.pen
@@ -122,30 +121,23 @@ fn validate_recorded_turn(index: usize, style: QwenTurnWireStyle, spans: &[Episo
         {
             return Err(invalid("unexpected collapsed span order, bank, mode or pen").into());
         }
-        if span.text.is_empty() {
+        if span.text.is_empty() && position != 1 {
             return Err(invalid("empty recorded span").into());
         }
-        if span.token_ids.is_empty() {
+        if position != 0 && span.token_ids.is_empty() && !(position == 1 && span.text.is_empty()) {
             return Err(CalibrationError::MissingPrefillIds.into());
         }
     }
     // The final router token may include the newline after ']'. Its complete bytes
     // and token ID then belong to the following bank, including the bracket.
-    let header_index = usize::from(style.is_post_think());
-    let expected_header = &template[header_index].text;
-    let header = &spans[header_index].text;
-    let next = &spans[header_index + 1].text;
-    let joined_header_ok = expected_header.strip_prefix(header).is_some_and(|remainder| {
-        let framing = if style.is_post_think() { "\n" } else { POST_MODE_FRAMING };
-        next.strip_prefix(remainder).is_some_and(|tail| tail.starts_with(framing))
-            && (remainder.is_empty() || remainder.ends_with(']') && !remainder.contains('['))
-    });
-    let valid_open = joined_header_ok && (!style.is_post_think()
-        || spans[0].text.strip_prefix(POST_THINK_TURN_OPEN_PREFILL)
-            .is_some_and(|thinking| matches!(portia_core::bpe::exact_thinking_body(thinking), Ok(Some(_)))));
+    let header_and_plan = format!("{}{}", spans[1].text, spans[2].text);
+    let valid_open = spans[0].resolved_bank == CartridgeBank::Base
+        && spans[0].text == SETTLED_TURN_OPEN_MODE_FRAMING
+        && template[1].text.starts_with(&spans[1].text)
+        && header_and_plan.starts_with(&format!("{}{POST_MODE_FRAMING}", template[1].text));
     let wire: String = spans.iter().map(|span| span.text.as_str()).collect();
     let body = wire.strip_prefix("<|im_start|>assistant\n").and_then(|rest| rest.strip_suffix(TURN_CLOSE_SUFFIX));
-    if !valid_open || !spans[3].text.ends_with(TURN_CLOSE_SUFFIX) || !body.is_some_and(|body| {
+    if !valid_open || !spans[4].text.ends_with(TURN_CLOSE_SUFFIX) || !body.is_some_and(|body| {
         body.ends_with(mode.route_tag().close_tag()) && !body.contains("<|im_start|>") && !body.contains("<|im_end|>")
     }) {
         return Err(invalid("malformed assistant turn or ChatML boundary").into());
@@ -183,8 +175,8 @@ pub fn validate_calibration_history(history: &[CalibrationHistoryEntry]) -> Resu
             }
             _ => {}
         }
-        if let CalibrationHistoryEntry::RecordedAssistantTurn { spans, wire_style } = entry {
-            validate_recorded_turn(idx, *wire_style, spans)?;
+        if let CalibrationHistoryEntry::RecordedAssistantTurn { spans } = entry {
+            validate_recorded_turn(idx, spans)?;
         }
         let is_user = entry.is_user_role();
         if idx > 0 && is_user == prev_user {
@@ -287,7 +279,7 @@ impl CalibrationTurnTokens {
 
     pub fn new(mode: Mode, tokens: Vec<(u32, String)>, newline_id: u32) -> Result<Self> {
         let wire: String = tokens.iter().map(|(_, s)| s.as_str()).collect();
-        if wire != format!(" {}]", mode.as_str()) {
+        if wire.strip_suffix('\n').unwrap_or(&wire) != format!(" {}]", mode.as_str()) || (wire.ends_with('\n') && !tokens.last().is_some_and(|(_, piece)| piece.ends_with("]\n"))) {
             return Err(CalibrationError::ModeHeaderMismatch { mode, wire }.into());
         }
         Ok(Self { mode, tokens, newline_id, competing_modes:None })
@@ -301,6 +293,8 @@ pub enum CalibrationPlanMode {
         decode_policy: crate::TurnDecodePolicy,
     },
     TeacherForced {
+        thinking: String,
+        thinking_tokens: Vec<(u32, String)>,
         plan_line: String,
         plan_tokens: Vec<(u32, String)>,
     },
@@ -360,7 +354,7 @@ pub enum CalibrationThinkingClose {
 
 /// Exact framed thinking span consumed on a post-think worker before the mode decision.
 /// The open frame and closing delimiter stay with the body because a BPE token may cross
-/// a text boundary. The unframed inner text is available as `generated_plan_line`.
+/// a text boundary. The trace retains the physical thought bytes separately from the plan line.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CalibrationThinkingTrace {
     /// Older captures lack a physical witness for the origin of the delimiter.
@@ -418,25 +412,28 @@ pub struct CalibrationTurnCapture {
     pub router_background: Vec<RouterBackgroundStep>,
     pub plan_rows: Vec<CapturedPlanStepRow>,
     pub payload_rows: Vec<CapturedPayloadBoundaryRow>,
-    /// Worker-consumed body within the third collapsed span; excludes both route tags.
+    /// Worker-consumed body within the fourth collapsed span; excludes both route tags.
     pub payload_tokens: std::ops::Range<usize>,
-    /// First generated plan token inside the ModePlan span; absent in post-think framing.
+    /// First generated plan token inside the ModePlan span.
     pub plan_token_start: Option<usize>,
     pub payload_bytes: std::ops::Range<usize>,
     pub full_turn_wire: String,
-    pub spans: [EpisodeWireSpan; 4],
+    pub spans: [EpisodeWireSpan; 5],
+    pub settled_tail_spans: [EpisodeWireSpan; 4],
 }
 
 impl CalibrationTurnCapture {
     #[must_use]
     pub fn into_history_entry(self) -> CalibrationHistoryEntry {
-        let mut spans = self.spans;
+        let [open, ..] = emit_settled_replay_spans_for_turn(0, self.oracle_mode, "", "", &BankResolutionPolicy::AllRequestedMounted);
+        let [label, plan, payload, close] = self.settled_tail_spans;
+        let mut spans = [open, label, plan, payload, close];
         for (collapsed_index, span) in spans.iter_mut().enumerate() {
             span.kind = crate::wire::EpisodeSpanKind::AssistantCollapsedSpan { turn_index: 0, collapsed_index };
             span.captured_layers.clear();
             span.captured_sites.clear();
         }
-        CalibrationHistoryEntry::RecordedAssistantTurn { wire_style: self.wire_style, spans: spans.into() }
+        CalibrationHistoryEntry::RecordedAssistantTurn { spans: spans.into() }
     }
 }
 

@@ -86,7 +86,7 @@ fn physical_qualifiers_follow_the_visible_from_frame_under_qwen_masks() {
 fn fifth_disclosure_keeps_direct_owners_and_binds_arithmetic_before_execution() {
     let missing = "SELECT SUM(t1.v*t3.v) FROM t1 JOIN t2 ON t1.id=t2.id;";
     let late_join = "SELECT SUM(t1.v*t3.v) FROM t1 JOIN t2 ON t1.id=t2.id JOIN t3 ON t2.id=t3.id;";
-    let (_, closing) = portia_core::relay::format_assistant_turn_payload_framing("", Mode::Read, "");
+    let (_, closing) = portia_core::relay::format_assistant_turn_payload_framing("", Mode::Read, "", "");
 
     for count in [4, 5] {
         let ddl = (1..=count)
@@ -177,7 +177,7 @@ fn fifth_disclosure_defers_projected_correlation_ownership_to_the_binder() {
     driver.mark_all_tables_probed().unwrap();
     let (_, schemas) = driver.inspect_epistemic_schema_state().unwrap();
     let source = extract_lark(driver.payload_grammar_spec(Mode::Read).unwrap());
-    let (_, close) = portia_core::relay::format_assistant_turn_payload_framing("", Mode::Read, "");
+    let (_, close) = portia_core::relay::format_assistant_turn_payload_framing("", Mode::Read, "", "");
     let cases = [
         ("outer_value", Some(14)),
         ("t1.outer_value", Some(14)),

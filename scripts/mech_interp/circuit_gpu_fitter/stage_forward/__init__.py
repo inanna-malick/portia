@@ -119,7 +119,7 @@ def _projected_resolver(manifest, placement: Field):
     members(placement, {"kind", "bank_routing_plan"})
     route = placement.get("bank_routing_plan")
     members(route, {"protocol", "steered_banks", "declared_base_passthrough_banks"})
-    route.get("protocol").one_of({"qwen_pre_think_with_plan", "qwen_post_think_direct"})
+    route.get("protocol").one_of({"qwen_post_think_direct"})
     def banks(key):
         entries = [canonical_manifest_bank(item.text()) for item in route.get(key).items()]
         if len(set(entries)) != len(entries):

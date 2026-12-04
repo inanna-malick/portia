@@ -7,8 +7,8 @@ use super::{
 use crate::trace::tokens::{estimate_token_count, extract_control_token_badges};
 use portia_core::relay::{CompletedRelayTurn, PenSpanRecord, RelayStreamEvent, TypedTurnAction};
 use portia_core::{CartridgeBank, Mode, PenOwner, RouteTag};
-use portia_sql::ResultPayload;
 use portia_sql::DriverObservation;
+use portia_sql::ResultPayload;
 
 fn extract_result_payload(turn: &CompletedRelayTurn) -> Option<ResultPayload> {
     match &turn.action {
@@ -91,14 +91,7 @@ impl TwoPaneTuiState {
             } else {
                 ContextSpanKind::UserPromptEnvelope { turn_index }
             };
-            self.push_context_span(
-                kind,
-                PenOwner::HarnessPen,
-                None,
-                bank,
-                seg_text,
-                token_ids,
-            );
+            self.push_context_span(kind, PenOwner::HarnessPen, None, bank, seg_text, token_ids);
         }
     }
 
@@ -119,11 +112,16 @@ impl TwoPaneTuiState {
     }
 
     pub fn record_completed_relay_turn(&mut self, turn_index: usize, turn: &CompletedRelayTurn) {
-        let single_pen_ok = portia_core::relay::verify_single_pen_schedule(&turn.spans, portia_sql_types::lexer::sql_has_unclosed_quote).is_ok();
+        let single_pen_ok = portia_core::relay::verify_single_pen_schedule(
+            &turn.spans,
+            portia_sql_types::lexer::sql_has_unclosed_quote,
+        )
+        .is_ok();
         self.interactions.push(InteractionItem::AssistantTurn {
             turn_index,
             mode: turn.mode,
             route: turn.route,
+            thinking: turn.thinking.clone(),
             plan: turn.plan.clone(),
             payload: turn.payload.clone(),
             result: extract_result_payload(turn),
@@ -135,10 +133,12 @@ impl TwoPaneTuiState {
     }
 
     pub fn begin_streaming_assistant_turn(&mut self, turn_index: usize) {
+        self.undecided_turn = Some(turn_index);
         self.interactions.push(InteractionItem::AssistantTurn {
             turn_index,
             mode: Mode::Read,
             route: RouteTag::ToDatabase,
+            thinking: String::new(),
             plan: String::new(),
             payload: String::new(),
             result: None,
@@ -156,14 +156,19 @@ impl TwoPaneTuiState {
             RelayStreamEvent::TrunkTokenStepped {
                 selected_mode,
                 span,
+                thinking_so_far,
                 plan_so_far,
                 payload_so_far,
                 ..
             } => {
                 self.record_pen_span_record(turn_index, span.step_index, span);
+                if selected_mode.is_some() && self.undecided_turn == Some(turn_index) {
+                    self.undecided_turn = None;
+                }
                 if let Some(InteractionItem::AssistantTurn {
                     mode,
                     route,
+                    thinking,
                     plan,
                     payload,
                     ..
@@ -180,6 +185,7 @@ impl TwoPaneTuiState {
                         *mode = *m;
                         *route = m.route_tag();
                     }
+                    *thinking = thinking_so_far.clone();
                     *plan = plan_so_far.trim().to_string();
                     *payload = payload_so_far.trim().to_string();
                 }
@@ -194,12 +200,20 @@ impl TwoPaneTuiState {
         turn_index: usize,
         turn: &CompletedRelayTurn,
     ) {
-        let single_pen_ok = portia_core::relay::verify_single_pen_schedule(&turn.spans, portia_sql_types::lexer::sql_has_unclosed_quote).is_ok();
+        if self.undecided_turn == Some(turn_index) {
+            self.undecided_turn = None;
+        }
+        let single_pen_ok = portia_core::relay::verify_single_pen_schedule(
+            &turn.spans,
+            portia_sql_types::lexer::sql_has_unclosed_quote,
+        )
+        .is_ok();
         let verification = PenScheduleVerification::from_check(single_pen_ok);
         let parsed_result = extract_result_payload(turn);
         if let Some(InteractionItem::AssistantTurn {
             mode,
             route,
+            thinking,
             plan,
             payload,
             result,
@@ -216,6 +230,7 @@ impl TwoPaneTuiState {
         }) {
             *mode = turn.mode;
             *route = turn.route;
+            *thinking = turn.thinking.clone();
             *plan = turn.plan.clone();
             *payload = turn.payload.clone();
             *result = parsed_result;
@@ -225,6 +240,7 @@ impl TwoPaneTuiState {
                 turn_index,
                 mode: turn.mode,
                 route: turn.route,
+                thinking: turn.thinking.clone(),
                 plan: turn.plan.clone(),
                 payload: turn.payload.clone(),
                 result: parsed_result,

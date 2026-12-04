@@ -19,6 +19,8 @@ use std::collections::BTreeMap;
 pub struct SessionEvent<Obs, P: WireProtocol = QwenChatMlProtocol> {
     pub mode: P::ModeId,
     pub route: P::Route,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub thinking: String,
     pub plan: String,
     pub payload: String,
     pub action: P::Action,

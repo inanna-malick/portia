@@ -214,6 +214,18 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
         self.assertTrue(torch.allclose(g_other, torch.full((8,), 1.05)))
 
 
+    @staticmethod
+    def _settled_trace_fixture(turn_index, mode, groups):
+        banks = ("Base", "OrientTrunk", f"ModePlan:{mode}", f"ModePayload:{mode}", "Base")
+        pens = ("HarnessPen", "RouterPen", "PayloadPen", "PayloadPen", "HarnessPen")
+        return [
+            dict(kind={"AssistantCollapsedSpan": dict(turn_index=turn_index, collapsed_index=i)},
+                 pen=pen, requested_bank=bank, resolved_bank="Base",
+                 text="".join(s["text"] for s in spans) if i else "<|im_start|>assistant\n[MODE:",
+                 token_ids=[tid for span in spans for tid in span["token_ids"]] if i else [111, 112])
+            for i, (bank, pen, spans) in enumerate(zip(banks, pens, ([], *groups), strict=True))
+        ]
+
     def test_replay_preserves_consumer_banks_and_forward_boundaries(self):
         from scripts import portia_mech_interp_workbench as wb
 
@@ -223,12 +235,14 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
         socket = dict(user, requested_bank="Base", token_ids=[11], text="recorded socket",
                       kind={"EnvironmentSocket": {"turn_index": 0}})
         spans = [
-            ("TurnOpenPrefill", "HarnessPen", "OrientTrunk", [3, 4], "<|im_start|>assistant\n<think>\n[MODE:"),
+            ("TurnOpenPrefill", "HarnessPen", "ThinkingStance", [3, 4], "<|im_start|>assistant\n<think>\n"),
+            ("ThinkingBody", "PayloadPen", "ThinkingStance", [25, 26], "Find the schema.</think>"),
+            ("PostThinkingPrefill", "HarnessPen", "OrientTrunk", [27], "\n\n[MODE:"),
             ("ModeLabel", "RouterPen", "OrientTrunk", [74636], " Probe"),
             ("ModeLabel", "RouterPen", "OrientTrunk", [60], "]"),
             ("PostModePrefill", "HarnessPen", "ModePlan:Probe", [5], "\nPlan:"),
             ("PlanBody", "PayloadPen", "ModePlan:Probe", [5], " Check.\n"),
-            ("PostPlanPrefill", "HarnessPen", "ModePayload:Probe", [6], "</think>\n<sql>\n"),
+            ("PostPlanPrefill", "HarnessPen", "ModePayload:Probe", [6], "<sql>\n"),
             ("PayloadBody", "PayloadPen", "ModePayload:Probe", [6], "SHOW TABLES;"),
             ("PayloadBody", "PayloadPen", "Base", [7], "\n</sql>"),
             ("TurnComplete", "HarnessPen", "Base", [8], "<|im_end|>\n"),
@@ -241,7 +255,9 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
                            kind={"ToolObservation": {"turn_index": 0}})
         events = [{"event": "task_start", "prompt": "abc", "reset_model_session": True},
                   {"event": "user_prompt_prefilled", "spans": [socket, user]}]
+        groups = [assistant[3:5], assistant[5:7], assistant[7:9], assistant[9:]]
         events += [{"event": "turn", "turn_index": i, "session_event": {"mode": "Probe"}, "spans": assistant,
+                    "settled_spans": self._settled_trace_fixture(i, "Probe", groups),
                     "observation_span": observation} for i in range(4)]
         with tempfile.TemporaryDirectory() as tmp:
             trace = Path(tmp) / "trace.jsonl"
@@ -249,11 +265,13 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
                 trace.write_text("\n".join(json.dumps(e) for e in events))
                 return wb.reconstruct_turn_prefixes_from_trace_jsonl(trace)[3]
             history = read()["replay_spans"]
-            expected_turn = [(bank, ids) for _, _, bank, ids, _ in spans] + [("Prefill:ToolObs", [9, 10])]
-            expected = [("Base", [11]), ("Prefill:User", [1, 2])] + expected_turn * 3 + expected_turn[:1]
+            expected_turn = [(s["requested_bank"], s["token_ids"]) for s in events[2]["settled_spans"]]
+            expected_turn += [("Prefill:ToolObs", [9, 10])]
+            active = [(bank, ids) for _, _, bank, ids, _ in spans[:3]]
+            expected = [("Base", [11]), ("Prefill:User", [1, 2])] + expected_turn * 3 + active
             self.assertEqual([(f.requested_bank, f.token_ids) for f in history], expected)
             self.assertTrue(all(f.resolved_bank == "Base" for f in history))
-            del assistant[3]["requested_bank"]
+            del assistant[6]["requested_bank"]
             self.assertIn("requested consumer bank", read()["unavailable"])
             del events[1]
             self.assertIn("user prompt", read()["unavailable"])
@@ -301,7 +319,7 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
 
     def test_write_replay_uses_the_recorded_decision_and_complete_post_think_prefix(self):
         from mech_interp.workbench.trace import (
-            _exact_text_prefix, reconstruct_turn_prefixes_from_trace_jsonl, select_recorded_write_turn,
+            reconstruct_turn_prefixes_from_trace_jsonl, select_recorded_write_turn,
         )
 
         def prompt(kind, bank, ids, text):
@@ -315,17 +333,21 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
                 ("ThinkingBody", "HarnessPen", "ThinkingStance", [248069], "</think>"),
                 ("PostThinkingPrefill", "HarnessPen", "OrientTrunk", [271, 58, 22098, 25], "\n\n[MODE:"),
                 ("ModeLabel", "RouterPen", "OrientTrunk", [{"Read": 4310, "Write": 9357}[mode]], f" {mode}"),
-                ("ModeLabel", "RouterPen", "OrientTrunk", [60], "]"),
-                ("PostPlanPrefill", "HarnessPen", f"ModePayload:{mode}", [104], "\n<sql>\n"),
-                ("PayloadBody", "PayloadPen", "Base", [105], "SELECT 1;\n</sql>"),
+                ("ModeLabel", "RouterPen", f"ModePlan:{mode}", [1010], "]\n"),
+                ("PostModePrefill", "HarnessPen", f"ModePlan:{mode}", [1011], "Plan:"),
+                ("PlanBody", "PayloadPen", f"ModePlan:{mode}", [1012], " Apply the correction.\n"),
+                ("PostPlanPrefill", "HarnessPen", f"ModePayload:{mode}", [104], "<sql>\n"),
+                ("PayloadBody", "PayloadPen", f"ModePayload:{mode}", [105], "SELECT 1;"),
+                ("PayloadBody", "PayloadPen", "Base", [107], "\n</sql>"),
                 ("TurnComplete", "HarnessPen", "Base", [248046, 198], "<|im_end|>\n"),
             ]
             spans = [dict(phase=phase, pen=pen, requested_bank=bank, consumer_bank="Base", step_index=i,
                           token_ids=ids, text=text, producer_bank=None if pen == "HarnessPen" else "Base")
                      for i, (phase, pen, bank, ids, text) in enumerate(timeline)]
             spans[2]["thinking_budget_forced"] = True
+            groups = [spans[4:5], spans[5:8], spans[8:10], spans[10:]]
             return dict(event="turn", turn_index=index, session_event={"mode": mode}, spans=spans,
-                        observation_span=prompt("ToolObservation", "Prefill:ToolObs", [106], " tool "))
+                        settled_spans=self._settled_trace_fixture(index, mode, groups), observation_span=prompt("ToolObservation", "Prefill:ToolObs", [106], " tool "))
 
         original = [
             {"event": "task_start", "reset_model_session": True},
@@ -356,12 +378,17 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
                 ("OrientTrunk", "Base", [271, 58, 22098, 25]),
             ])
             self.assertNotIn(9357, [tid for span in history for tid in span.token_ids])
-            self.assertIn("Example [MODE: Write] is not my action.", selected["mode_fork_prefix"])
+            self.assertNotIn("Example [MODE: Write] is not my action.", selected["mode_fork_prefix"])
             self.assertTrue(selected["mode_fork_prefix"].endswith("Now apply the correction. </think>\n\n[MODE:"))
-            ids = [tid for span in history for tid in span.token_ids]
-            self.assertEqual(_exact_text_prefix(SimpleNamespace(encode=lambda *_a, **_k: ids), selected),
-                             selected["mode_fork_prefix"])
-            self.assertIsNone(_exact_text_prefix(SimpleNamespace(encode=lambda *_a, **_k: []), selected))
+            self.assertIn(("ModePlan:Read", "Base", [1010, 1011, 1012]), history)
+            self.assertEqual(selected["mode_fork_prefix"].count("<think>"), 1)
+            broken = json.loads(json.dumps(original))
+            broken[2]["settled_spans"][2]["token_ids"][0] = 198
+            invalid = reconstruct(broken)
+            self.assertIsNone(invalid[0]["unavailable"])
+            self.assertIn("settled assistant tail differs", invalid[1]["unavailable"])
+            del broken[2]["settled_spans"]
+            self.assertIn("Missing five recorded settled assistant spans", reconstruct(broken)[1]["unavailable"])
             self.assertEqual(select_recorded_write_turn(reconstruct(original[:-1])),
                              (None, "Trace contains no recorded Write decision"))
 

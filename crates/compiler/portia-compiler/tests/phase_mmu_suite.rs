@@ -1,4 +1,4 @@
-//! Integration & invariant suite for `portia_compiler::phase_mmu` (`7` deterministic host-phase
+//! Integration & invariant suite for `portia_compiler::phase_mmu` (`9` deterministic host-phase
 //! banks time-multiplexed into `2` physical SwiGLU slots with 4-color `ASID` isolation).
 
 use portia_compiler::discovery::gqa_bus::GqaPointerLayer;
@@ -6,7 +6,8 @@ use portia_compiler::numerics::subspace::OrthonormalSubspace;
 use portia_compiler::numerics::{dot_f64, rms_norm_slice, StateMatrix};
 use portia_compiler::phase_mmu::{
     compile_cursor_gated_seven_bank_phase_mmu, compile_seven_bank_phase_asid_mmu,
-    IntraPhaseCursorCapture, PhaseMmuCompileConfig, PhaseMmuSegment, SevenBankCursorCaptures,
+    IntraPhaseCursorCapture, JointKvPhaseMmuCodebook, PhaseMmuCompileConfig, PhaseMmuSegment,
+    SevenBankCursorCaptures,
 };
 use portia_compiler::solvers::V2SolverConfig;
 use portia_compiler::wire::WireCartridgeManifestJson;
@@ -47,8 +48,49 @@ fn build_two_kv_group_gqa(d: usize) -> GqaPointerLayer {
     }
 }
 
+fn assert_phase_bank_selectors(
+    manifest: &WireCartridgeManifestJson,
+    cfg: &PhaseMmuCompileConfig,
+    codebook: &JointKvPhaseMmuCodebook,
+) {
+    use PhaseMmuSegment::*;
+    let write = |seg: PhaseMmuSegment| codebook.write_key_tags[seg as usize].as_slice();
+    let read = |seg: PhaseMmuSegment| codebook.read_query_selectors[seg as usize].as_slice();
+    let scratch = write(EphemeralScratchpad);
+    let expected = [
+        (CartridgeBank::PrefillSegment(PrefillSegmentKind::Schema), vec![write(AuthoritativeSchema)]),
+        (CartridgeBank::PrefillSegment(PrefillSegmentKind::User), vec![write(UserPresupposition)]),
+        (CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs), vec![write(VerifiedObservation)]),
+        (CartridgeBank::ThinkingStance, vec![scratch]),
+        (CartridgeBank::OrientTrunk, vec![scratch]),
+        (CartridgeBank::ModePlan(Mode::Read), vec![scratch, read(AuthoritativeSchema)]),
+        (CartridgeBank::ModePayload(Mode::Read), vec![read(AuthoritativeSchema)]),
+        (CartridgeBank::ModePlan(Mode::Result), vec![scratch, read(VerifiedObservation)]),
+        (CartridgeBank::ModePayload(Mode::Result), vec![read(VerifiedObservation)]),
+    ];
+    assert_eq!(manifest.widened_slots, 2);
+    assert_eq!(manifest.banks.len(), expected.len());
+    let layer = portia_core::LayerIndex::new(cfg.upstream_mlp_layer);
+    for (bank, directions) in expected {
+        let layers = &manifest.banks[&WireBankKey(bank)];
+        assert_eq!(layers.len(), 1, "{bank:?}");
+        let entries = &layers[&layer];
+        assert_eq!(entries.len(), 1, "{bank:?}");
+        let entry = &entries[0];
+        assert_eq!(entry.slot_lo, cfg.base_intermediate_size, "{bank:?}");
+        assert_eq!(entry.slot_hi, entry.slot_lo + directions.len(), "{bank:?}");
+        assert!(entry.w_down.iter().all(|row| row.len() == directions.len()), "{bank:?}");
+        for (slot, direction) in directions.into_iter().enumerate() {
+            let actual: Vec<_> = entry.w_down.iter().map(|row| f64::from(row[slot])).collect();
+            let cosine = dot_f64(&actual, direction)
+                / (dot_f64(&actual, &actual) * dot_f64(direction, direction)).sqrt();
+            assert!(cosine > 0.999, "{bank:?} slot {slot} must target its segment, got {cosine}");
+        }
+    }
+}
+
 #[test]
-fn seven_phase_banks_time_multiplex_into_two_slots_and_verify_v1_wire_integrity() {
+fn nine_phase_banks_time_multiplex_into_two_slots_and_verify_v1_wire_integrity() {
     let (d, head_dim) = (128usize, 32usize);
     let mut wu_rows = vec![vec![0.0; d]; 16];
     for i in 0..16 {
@@ -94,26 +136,10 @@ fn seven_phase_banks_time_multiplex_into_two_slots_and_verify_v1_wire_integrity(
         12.0,
         BTreeMap::new(),
     )
-    .expect("7-bank phase MMU must compile cleanly");
+    .expect("9-bank phase MMU must compile cleanly");
 
-    // 1. All 7 phase banks share ONLY 2 physical SwiGLU slots (`3584..3586`)!
-    assert_eq!(manifest.widened_slots, 2);
-    assert_eq!(manifest.banks.len(), 7);
-    for expected_bank in [
-        CartridgeBank::PrefillSegment(PrefillSegmentKind::Schema),
-        CartridgeBank::PrefillSegment(PrefillSegmentKind::User),
-        CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs),
-        CartridgeBank::ModePlan(Mode::Read),
-        CartridgeBank::ModePlan(Mode::Result),
-        CartridgeBank::ModePayload(Mode::Read),
-        CartridgeBank::ModePayload(Mode::Result),
-    ] {
-        assert!(
-            manifest.banks.contains_key(&WireBankKey(expected_bank)),
-            "missing bank {}",
-            expected_bank.wire_key()
-        );
-    }
+    // 1. All 9 phase banks share ONLY 2 physical SwiGLU slots (`3584..3586`)!
+    assert_phase_bank_selectors(&manifest, &cfg, &codebook);
 
     // 2. Machine-zero submerged leakage (`ker(W_V) ∩ ker(W_U_top)`) & pairwise 4-color orthogonality:
     assert!(
@@ -133,7 +159,7 @@ fn seven_phase_banks_time_multiplex_into_two_slots_and_verify_v1_wire_integrity(
 
     let json = serde_json::to_string(&manifest).unwrap();
     let verified = WireCartridgeManifestJson::from_json_str(&json)
-        .expect("WireCartridgeManifestJson::verify_schema_integrity must accept all 7 phase banks");
+        .expect("WireCartridgeManifestJson::verify_schema_integrity must accept all 9 phase banks");
     assert_eq!(verified.widened_slots, 2);
 
     // 4. Verify `ModePayload:Result` (`VerifiedObservation` reader) prefers `<tool_response>` over
@@ -218,7 +244,7 @@ fn seven_phase_banks_time_multiplex_into_two_slots_and_verify_v1_wire_integrity(
 }
 
 #[test]
-fn cursor_gated_seven_bank_phase_mmu_preserves_non_cursor_syntax_tokens() {
+fn cursor_gated_nine_bank_phase_mmu_preserves_non_cursor_syntax_tokens() {
     let d = 128usize;
     let gqa = build_two_kv_group_gqa(d);
 
@@ -248,6 +274,8 @@ fn cursor_gated_seven_bank_phase_mmu_preserves_non_cursor_syntax_tokens() {
         schema_fk_write: mk_cap(2),
         user_claim_write: mk_cap(3),
         tool_obs_value_write: mk_cap(4),
+        thinking_scratch_write: mk_cap(11),
+        orient_scratch_write: mk_cap(12),
         plan_read_scratch_write: mk_cap(5),
         plan_read_schema_query: mk_cap(6),
         payload_read_schema_query: mk_cap(7),
@@ -279,13 +307,13 @@ fn cursor_gated_seven_bank_phase_mmu_preserves_non_cursor_syntax_tokens() {
         &V2SolverConfig::default(),
         BTreeMap::new(),
     )
-    .expect("cursor-gated 7-bank phase MMU must solve cleanly in Clarabel");
+    .expect("cursor-gated 9-bank phase MMU must solve cleanly in Clarabel");
 
-    assert_eq!(manifest.widened_slots, 2);
-    assert_eq!(manifest.banks.len(), 7);
+    assert_phase_bank_selectors(&manifest, &cfg, &codebook);
     assert!(codebook.max_submerged_leakage < 1e-12);
     let receipt = manifest.bisimulation_receipt.as_ref().unwrap();
     assert!(receipt.bisimulation_holds());
+    assert_eq!(receipt.total_leaves_verified, 11);
     assert!(receipt.min_positive_gate_pre_silu >= 2.8);
     assert!(receipt.max_negative_gate_pre_silu <= -7.99);
     // Honesty contract: this path performs no mode decode, so no decode may be claimed, and the

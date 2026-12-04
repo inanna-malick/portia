@@ -9,6 +9,7 @@ from typing import Any, Dict, List, NamedTuple, Optional
 import torch
 
 from mech_interp import CartridgeBankMounter
+from portia_schemas.nursery_report import SETTLED_TURN_OPEN_MODE_FRAMING
 from portia_schemas.sql_modes import MODE_WIRE, resolve_mode_token_ids
 
 
@@ -22,12 +23,14 @@ def _recorded_forward(span, bank_field):
     if not isinstance(span, dict) or not isinstance(span.get("text"), str):
         raise ValueError("Missing recorded consumer span text")
     ids = span.get("token_ids")
-    if not isinstance(ids, list) or not ids or any(type(t) is not int or not 0 <= t < 2**32 for t in ids):
+    collapsed = "AssistantCollapsedSpan" in span.get("kind", {})
+    if (not isinstance(ids, list) or any(type(t) is not int or not 0 <= t < 2**32 for t in ids)
+            or (not ids and (not collapsed or span["text"]))):
         raise ValueError("Missing or invalid recorded token IDs")
     pen = span.get("pen")
     if pen not in ("HarnessPen", "RouterPen", "PayloadPen"):
         raise ValueError("Missing or invalid recorded pen")
-    if pen != "HarnessPen" and span.get("phase") != "ThinkingBody" and len(ids) != 1:
+    if not collapsed and pen != "HarnessPen" and span.get("phase") != "ThinkingBody" and len(ids) != 1:
         raise ValueError("Generated span does not identify one consumed token")
     try:
         resolved = _pkg.canonical_manifest_bank(span.get(bank_field))
@@ -57,8 +60,8 @@ def _recorded_mode_cursor(event, spans):
         cursor = phases.index("ModeLabel")
     except ValueError as error:
         raise ValueError("Missing recorded ModeLabel cursor") from error
-    if (cursor == 0 or phases[0] != "TurnOpenPrefill"
-            or phases[cursor - 1] not in ("TurnOpenPrefill", "PostThinkingPrefill")
+    if (cursor < 3 or phases[0] != "TurnOpenPrefill" or phases[cursor - 1] != "PostThinkingPrefill"
+            or any(phase != "ThinkingBody" for phase in phases[1:cursor - 1])
             or spans[0].get("pen") != "HarnessPen" or spans[cursor - 1].get("pen") != "HarnessPen"):
         raise ValueError("Missing or inconsistent physical pre-label cursor")
 
@@ -73,6 +76,31 @@ def _recorded_mode_cursor(event, spans):
     if "ModeLabel" in phases[after:] or not bracket or "]" in tail or label not in (MODE_WIRE[mode], " " + MODE_WIRE[mode]):
         raise ValueError("Recorded mode decision disagrees with ModeLabel spans")
     return mode, cursor
+
+
+def _recorded_settled_turn(event, mode, active_tail):
+    settled = event.get("settled_spans")
+    if not isinstance(settled, list) or len(settled) != 5:
+        raise ValueError("Missing five recorded settled assistant spans")
+    banks = ("Base", "OrientTrunk", f"ModePlan:{mode}", f"ModePayload:{mode}", "Base")
+    pens = ("HarnessPen", "RouterPen", "PayloadPen", "PayloadPen", "HarnessPen")
+    for i, (span, bank, pen) in enumerate(zip(settled, banks, pens, strict=True)):
+        if (not isinstance(span, dict) or span.get("kind") != {
+            "AssistantCollapsedSpan": {"turn_index": event["turn_index"], "collapsed_index": i},
+        } or span.get("requested_bank") != bank or span.get("pen") != pen):
+            raise ValueError("Invalid recorded settled assistant schedule")
+    if (settled[0].get("text") != SETTLED_TURN_OPEN_MODE_FRAMING or not settled[0].get("token_ids")
+            or active_tail[-1].get("phase") != "TurnComplete"):
+        raise ValueError("Missing settled opener or completed assistant span history")
+    # Comparing the flattened physical tokens also checks the healed boundary without manufacturing a BPE split.
+    def token_banks(spans, bank_field):
+        return [(f.requested_bank, f.resolved_bank, tid)
+                for span in spans for f in (_recorded_forward(span, bank_field),) for tid in f.token_ids]
+
+    if (token_banks(settled[1:], "resolved_bank") != token_banks(active_tail, "consumer_bank")
+            or "".join(s["text"] for s in settled[1:]) != "".join(s["text"] for s in active_tail)):
+        raise ValueError("Recorded settled assistant tail differs from acknowledged active tokens")
+    return settled
 
 
 def reconstruct_turn_prefixes_from_trace_jsonl(trace_jsonl_path: str | Path) -> List[Dict[str, Any]]:
@@ -92,7 +120,9 @@ def reconstruct_turn_prefixes_from_trace_jsonl(trace_jsonl_path: str | Path) -> 
     saw_prompt = False
 
     def append(span, bank_field):
-        history.append(_recorded_forward(span, bank_field))
+        forward = _recorded_forward(span, bank_field)
+        if forward.token_ids:
+            history.append(forward)
         wire.append(span["text"])
 
     for ev in lines[start + 1:]:
@@ -128,28 +158,26 @@ def reconstruct_turn_prefixes_from_trace_jsonl(trace_jsonl_path: str | Path) -> 
         except ValueError as error:
             decision_error = str(error)
         unavailable = history_error or decision_error
+        fork = None
         if not unavailable:
             try:
-                for span in spans[:cursor]:
-                    append(span, "consumer_bank")
+                fork = [_recorded_forward(span, "consumer_bank") for span in spans[:cursor]]
             except ValueError as error:
                 unavailable = str(error)
         turns.append({
             "turn_index": turn_index,
             "mode": mode,
             "decision_error": decision_error,
-            "mode_fork_prefix": None if unavailable else "".join(wire),
-            "replay_spans": None if unavailable else history.copy(),
+            "mode_fork_prefix": None if unavailable else "".join([*wire, *(s["text"] for s in spans[:cursor])]),
+            "replay_spans": None if unavailable else history + fork,
             "unavailable": unavailable,
         })
         if unavailable:
             history_error = unavailable
             continue
         try:
-            if spans[-1].get("phase") != "TurnComplete":
-                raise ValueError("Missing completed assistant span history")
-            for span in spans[cursor:]:
-                append(span, "consumer_bank")
+            for span in _recorded_settled_turn(ev, mode, spans[cursor:]):
+                append(span, "resolved_bank")
             if ev.get("observation_span") is not None:
                 append(ev["observation_span"], "resolved_bank")
             elif ev.get("observation_wire") or "observation_span" not in ev:
@@ -167,15 +195,6 @@ def select_recorded_write_turn(turns):
         if turn["mode"] == "Write":
             return turn, turn["unavailable"]
     return None, "Trace contains no recorded Write decision"
-
-
-def _exact_text_prefix(tokenizer, turn):
-    """Only feed the text-based Base attribution path if retokenization is lossless."""
-    if turn["unavailable"]:
-        return None
-    text = turn["mode_fork_prefix"]
-    ids = [tid for forward in turn["replay_spans"] for tid in forward.token_ids]
-    return text if tokenizer.encode(text, add_special_tokens=False) == ids else None
 
 
 @torch.no_grad()

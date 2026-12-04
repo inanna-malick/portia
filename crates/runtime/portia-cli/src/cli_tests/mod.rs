@@ -19,7 +19,7 @@ pub(super) fn spawn_test_stdio_worker_for_turns(
     for (mode, plan, payload) in turns {
         let mode_tid = 100;
         let mode_piece = format!(" {}", mode.as_str());
-        let plan_piece = format!("{}\n", plan.trim());
+        let plan_piece = format!(" {}\n", plan.trim());
         let close_tag = mode.route_tag().close_tag();
         let payload_piece = format!("{}\n{}", payload.trim(), close_tag);
         py_turns.push(serde_json::json!([
@@ -41,7 +41,15 @@ for line in sys.stdin:
     req = json.loads(line)
     op = req.get("op")
     if op in ("reset_session", "prefill"):
-        resp = {{"status": "prefilled", "token_ids": [1, 2]}}
+        resp = {{"status": "prefilled", "token_ids": [tid for batch in req.get("token_batches", []) for tid in batch] if req.get("token_batches") else [1, 2]}}
+    elif op == "generate_raw_tokens":
+        resp = {{"status": "unknown_op", "op": "generate_raw_tokens"}}
+    elif op == "clone_kv_slot":
+        resp = {{"status": "kv_slot_cloned", "src_kv_slot": req["src_kv_slot"], "dst_kv_slot": req["dst_kv_slot"], "existed": True}}
+    elif op == "drop_kv_slot":
+        resp = {{"status": "kv_slot_dropped", "kv_slot": req["kv_slot"], "existed": True}}
+    elif op == "sample_token" and req.get("phase") == "ThinkingBody":
+        resp = {{"status": "sampled_token", "token_id": 248069, "token_piece": "</think>"}}
     elif op == "sample_token":
         if turn_idx >= len(turns):
             resp = {{"status": "error", "message": "exhausted test worker turns"}}
@@ -154,6 +162,7 @@ pub(super) fn make_test_session_event(
     SessionEvent {
         mode,
         route: mode.route_tag(),
+        thinking: String::new(),
         plan: "test plan".to_string(),
         payload: payload.to_string(),
         action,

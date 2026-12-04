@@ -4,39 +4,35 @@ from typing import NamedTuple
 import duckdb
 import torch
 
+from portia_schemas.nursery_report import SETTLED_TURN_OPEN_MODE_FRAMING
 from portia_schemas.sql_modes import mode_token_piece
 
 from mech_interp.sql_organs.machine1_deltanet_eyelid import Machine1ReplayError
 from mech_interp.branch_tree_xray.lineage import (
     POST_THINK_MODE_OPEN_FRAMING,
     POST_THINK_TURN_OPEN_PREFILL,
-    TURN_OPEN_PREFILL,
     resolve_qwen35_header,
 )
 from mech_interp.branch_tree_xray.span_forward import _IncrementalSpanScheduledModelProxy, _segment_wire_text_into_spans
 from mech_interp.sql_organs.wire_templates import (
-    OBS_CLOSE, OBS_OPEN, POST_THINK_WIRE_STYLE, PRE_THINK_WIRE_STYLE, QWEN_STOP_MARKERS,
+    OBS_CLOSE, OBS_OPEN, POST_THINK_WIRE_STYLE, QWEN_STOP_MARKERS,
     at_char, encoded_offsets, result_contract, result_rows, valid_warm_thought,
 )
 
 
-def router_turn_open_prefill(wire_style=PRE_THINK_WIRE_STYLE, *, short_thought='Inspect the observation.'):
-    style = wire_style
-    if style == PRE_THINK_WIRE_STYLE:
-        return "<|im_start|>assistant\n<think>\n[MODE:"
+def router_turn_open_prefill(wire_style=POST_THINK_WIRE_STYLE, *, short_thought='Inspect the observation.'):
+    if wire_style != POST_THINK_WIRE_STYLE:
+        raise ValueError("expected the unified Qwen wire")
     if not valid_warm_thought(short_thought):
         raise ValueError("PostThinkDirect router prefill requires recorded short_thought")
     body = short_thought if short_thought.endswith("\n") else short_thought + "\n"
     return f"{POST_THINK_TURN_OPEN_PREFILL}{body}</think>{POST_THINK_MODE_OPEN_FRAMING}"
 
 
-def assistant_turn(mode, plan, tag, payload, *, wire_style=PRE_THINK_WIRE_STYLE):
-    style = wire_style
-    piece = mode_token_piece(mode)
-    if style == POST_THINK_WIRE_STYLE:
-        opener = router_turn_open_prefill(style, short_thought=plan)
-        return f"{opener}{piece}]\n<{tag}>\n{payload}\n</{tag}><|im_end|>\n"
-    return f"<|im_start|>assistant\n<think>\n[MODE:{piece}]\nPlan: {plan}\n</think>\n<{tag}>\n{payload}\n</{tag}><|im_end|>\n"
+def assistant_turn(mode, plan, tag, payload, *, wire_style=POST_THINK_WIRE_STYLE, settled=False):
+    opener = (SETTLED_TURN_OPEN_MODE_FRAMING if settled
+              else router_turn_open_prefill(wire_style, short_thought=plan))
+    return f"{opener}{mode_token_piece(mode)}]\nPlan: {plan}\n<{tag}>\n{payload}\n</{tag}><|im_end|>\n"
 
 
 def tool_response(body):
@@ -64,8 +60,8 @@ CAL_JOIN_SYNTH_SCHEMAS = (
     ("loom_beams", "shuttle_picks", "beam_no", "tension_n", "mill_tag"),
 )
 
-def sql_turn(mode, plan, sql, *, wire_style=PRE_THINK_WIRE_STYLE):
-    return assistant_turn(mode, plan, 'sql', f'{sql};', wire_style=wire_style)
+def sql_turn(mode, plan, sql, *, wire_style=POST_THINK_WIRE_STYLE, settled=False):
+    return assistant_turn(mode, plan, 'sql', f'{sql};', wire_style=wire_style, settled=settled)
 
 
 def identifiers(names):
@@ -82,11 +78,11 @@ def _calibration_schema(schema):
     return names
 
 
-def _catalog_turn(table, child, pk, parent_rows, *, wire_style=PRE_THINK_WIRE_STYLE):
+def _catalog_turn(table, child, pk, parent_rows, *, wire_style=POST_THINK_WIRE_STYLE):
     lines = [(table, f'-- {table} ({parent_rows} rows, pk: {pk})'),
              (child, f'-- {child} (1 rows, pk: seq_no, fk: {pk} -> {table}.{pk})')]
     catalog = '\n'.join(line for _, line in sorted(lines))
-    return sql_turn('Probe', 'List tables.', 'SHOW TABLES', wire_style=wire_style) + tool_response(catalog)
+    return sql_turn('Probe', 'List tables.', 'SHOW TABLES', wire_style=wire_style, settled=True) + tool_response(catalog)
 
 
 def ddl_sketch(table, rows, declarations):
@@ -134,7 +130,7 @@ def psql_int_rows(columns, rows):
     return psql_rows(columns, rows)
 
 
-def machine1_wire(idx, schema, *, wire_style=PRE_THINK_WIRE_STYLE):
+def machine1_wire(idx, schema, *, wire_style=POST_THINK_WIRE_STYLE):
     style = wire_style
     table, other, pk, num, txt = _calibration_schema(schema)
     if type(idx) is not int or idx < 0:
@@ -152,7 +148,7 @@ def machine1_wire(idx, schema, *, wire_style=PRE_THINK_WIRE_STYLE):
     sketch += f"\n-- referenced_by: {other}.{pk} -> {pk}"
     request = (f"Update {num} in {table} using {other}." if idx % 2 else f"Inspect {table} and {other}.")
     desc = (f"<|im_start|>user\n{request}<|im_end|>\n" + _catalog_turn(table, other, pk, len(ids), wire_style=style) +
-            sql_turn("Probe", f"Inspect {table}.", f"DESCRIBE {table}", wire_style=style) + tool_response(sketch))
+            sql_turn("Probe", f"Inspect {table}.", f"DESCRIBE {table}", wire_style=style, settled=True) + tool_response(sketch))
     cols = (pk, num)
     select = f"SELECT {pk}, {num} FROM {table} WHERE "
     if idx % len(CAL_JOIN_SYNTH_SCHEMAS) == 0:
@@ -179,7 +175,7 @@ def machine1_wire(idx, schema, *, wire_style=PRE_THINK_WIRE_STYLE):
     ]
     turns = []
     for kind, mode, sql, body in variants:
-        turn = sql_turn(mode, f"{'Read' if mode == 'Read' else 'Update'} {table}.", sql, wire_style=style)
+        turn = sql_turn(mode, f"{'Read' if mode == 'Read' else 'Update'} {table}.", sql, wire_style=style, settled=True)
         if kind == 'ambig_cand' and idx % 3 == 2:
             turn = turn + tool_response(body) + turn
             body = f'-- repeated unchanged read ({count} rows)\n' + body
@@ -187,11 +183,11 @@ def machine1_wire(idx, schema, *, wire_style=PRE_THINK_WIRE_STYLE):
     children = []
     for kind, key in [('one_read', ids[1]), ('zero_read', ids[0])]:
         sql, body = candidate_read(key)
-        children.append((kind, sql_turn('Read', f'Read {table}.', sql, wire_style=style) + tool_response(body)))
+        children.append((kind, sql_turn('Read', f'Read {table}.', sql, wire_style=style, settled=True) + tool_response(body)))
     return desc, turns, children
 
 
-def machine1_paths(idx, schema, *, audit_eyelid=False, wire_style=PRE_THINK_WIRE_STYLE):
+def machine1_paths(idx, schema, *, audit_eyelid=False, wire_style=POST_THINK_WIRE_STYLE):
     desc, variants, children = machine1_wire(idx, schema, wire_style=wire_style)
     if audit_eyelid and idx == 0:
         yield '<|im_start|>user\nHello! Are you available for a quick database question?<|im_end|>\n', (), 'R0_chitchat_ask'
@@ -211,7 +207,7 @@ def machine1_paths(idx, schema, *, audit_eyelid=False, wire_style=PRE_THINK_WIRE
         yield parent + child, discovery + ('ambig_cand', kind), intent
 
 
-def machine2_wire(schema, *, join=True, wire_style=PRE_THINK_WIRE_STYLE):
+def machine2_wire(schema, *, join=True, wire_style=POST_THINK_WIRE_STYLE):
     style = wire_style
     table, child, pk, num, txt = _calibration_schema(schema)
     parent_ddl = ddl_sketch(table, 1, [(f"{pk} INTEGER PRIMARY KEY", "vals: 1"), (f"{num} INTEGER", "vals: 42")])
@@ -221,10 +217,10 @@ def machine2_wire(schema, *, join=True, wire_style=PRE_THINK_WIRE_STYLE):
     request = f"Join {table} and {child} on {pk}." if join else f"Read {num} from {table}."
     wire = f"<|im_start|>user\n{request}<|im_end|>\n" + _catalog_turn(table, child, pk, 1, wire_style=style)
     for name, ddl in ((table, parent_ddl), (child, child_ddl)):
-        wire += sql_turn("Probe", f"Inspect {name}.", f"DESCRIBE {name}", wire_style=style) + tool_response(ddl)
+        wire += sql_turn("Probe", f"Inspect {name}.", f"DESCRIBE {name}", wire_style=style, settled=True) + tool_response(ddl)
     sql = (f"SELECT {table}.{pk}, {child}.{txt} FROM {table} JOIN {child} ON {table}.{pk} = {child}.{pk}"
            if join else f"SELECT {num} FROM {table} WHERE {pk} = 1")
-    wire += sql_turn("Read", request, sql, wire_style=style)
+    wire += sql_turn("Read", request, sql, wire_style=style, settled=True)
     start = wire.index(f"CREATE TABLE {child} (\n") + len(f"CREATE TABLE {child} (\n")
     return wire, (start, wire.index("\n);", start))
 
@@ -296,35 +292,28 @@ def _token_schedule(tokenizer, chat, *, fixture, allow_completed_turn=False, cur
                 piece = tokenizer.decode([token], skip_special_tokens=False, clean_up_tokenization_spaces=False)
                 exact(piece, [token], [(0, len(piece))])
         return tokens
-    def append(span, tokens, marker=None, *, sample_start=0, sample_stop=None):
+    def append(span, tokens, marker=None, *, sample_stop=None):
         start = len(ids)
         if not tokens or marker is not None and not 0 <= marker < len(tokens):
             raise Machine1ReplayError(f'{fixture}: incomplete {span.span_role} at token {start}')
         ids.extend(tokens)
         schedule.append(_Span(span.requested_bank, span.span_role, start, len(ids), None if marker is None else start + marker,
-                              start + sample_start, len(ids) if sample_stop is None else start + sample_stop))
+                              start, len(ids) if sample_stop is None else start + sample_stop))
 
-    headers = {f'{TURN_OPEN_PREFILL}{mode_token_piece(mode)}]': mode for mode in ('Probe', 'Read', 'Write')}
     route_tags = dict(Probe='sql', Read='sql', Write='sql')
     if cursor_bank is not None:
         route_tags.update(Result='result', Ask='to_user', Abstain='to_user')
-    post_headers = {f'{POST_THINK_MODE_OPEN_FRAMING}{mode_token_piece(mode)}]': mode for mode in route_tags}
-    sql_open, sql_close, suffix = '</think>\n<sql>\n', '\n</sql>', '<|im_end|>\n'
+    suffix = '<|im_end|>\n'
     mode_verbs = {'Probe': ('SHOW TABLES;', 'DESCRIBE '), 'Read': ('SELECT ', 'WITH '), 'Write': ('INSERT ', 'UPDATE ', 'DELETE ')}
-    def suffix_start(literal, suffix):
-        _, offsets = encoded_offsets(tokenizer, literal)
-        return sum(lo < len(literal) - len(suffix) for lo, _ in offsets)
-
     def append_payload(payload, close, opener, body, tag):
         open_body = encode(opener) + encode(body)
         close_literal = f'\n</{tag}>'
         close_ids, edges = encoded_offsets(tokenizer, close_literal)
         exact(close_literal, close_ids, edges)
-        append(payload, open_body + close_ids[:-1], sample_start=suffix_start(opener, f'\n<{tag}>\n'),
+        append(payload, open_body + close_ids[:-1],
                sample_stop=len(open_body) + sum(hi <= 1 for _, hi in edges[:-1]))
         append(close, close_ids[-1:] + encode(suffix))
 
-    cursor_start = suffix_start(TURN_OPEN_PREFILL, '\n[MODE:')
     index = char = 0
     previous_user = False
     while index < len(spans):
@@ -333,89 +322,75 @@ def _token_schedule(tokenizer, chat, *, fixture, allow_completed_turn=False, cur
         if user_role == previous_user:
             raise Machine1ReplayError(f'{fixture}: consecutive {"user" if user_role else "assistant"} roles at span {index}')
         previous_user = user_role
-        if span.span_role == 'orient':
-            mode = headers.get(span.text)
-            if mode is None:
-                raise Machine1ReplayError(f'{fixture}: SQL turn requires Probe, Read or Write header at {char}')
-            turn = spans[index:index + 4]
-            if [part.span_role for part in turn] != ['orient', 'plan', 'payload', 'close']:
-                raise Machine1ReplayError(f'{fixture}: expected plan and single-line SQL payload followed by its matching close at {char}')
-            _, plan, payload, close = turn
-            plan_body = plan.text.removeprefix('\nPlan:')
-            body = payload.text.removeprefix(sql_open).removesuffix('\n')
-            body_up = body.lstrip().upper()
-            if (plan_body == plan.text or not plan_body.startswith(' ') or not plan_body.strip() or
-                    not plan_body.endswith('\n') or '<|im_end|>' in plan_body or '</think>' in plan_body or
-                    not payload.text.startswith(sql_open) or not payload.text.endswith('\n') or not body.strip() or
-                    '\n' in body or not body.rstrip().endswith(';') or not body_up.startswith(mode_verbs[mode]) or
-                    close.text != sql_close[1:] + suffix):
-                raise Machine1ReplayError(f'{fixture}: expected plan and single-line SQL payload followed by its matching close at {char}')
-            _validate_route_body(body, 'sql', fixture, char + len(span.text) + len(plan.text) + len(sql_open))
-            cursor_tokens = encode(TURN_OPEN_PREFILL)
-            append(span, cursor_tokens + header(mode), len(cursor_tokens) - 1, sample_start=cursor_start)
-            append(plan, encode('\nPlan:') + encode(plan_body))
-            append_payload(payload, close, sql_open, body, 'sql')
-            index += len(turn)
-            char += sum(len(part.text) for part in turn)
-            continue
-        if span.span_role == 'think':
-            inner = span.text.removeprefix(POST_THINK_TURN_OPEN_PREFILL).removesuffix('</think>')
-            if not span.text.startswith(POST_THINK_TURN_OPEN_PREFILL) or not span.text.endswith('</think>'):
-                raise Machine1ReplayError(f'{fixture}: invalid post-think span at {char}')
-            if not valid_warm_thought(inner) or not inner.endswith('\n'):
-                raise Machine1ReplayError(f'{fixture}: invalid fixture thought at {char}')
-            think_ids = encode(POST_THINK_TURN_OPEN_PREFILL) + encode(inner[:-1]) + encode('\n</think>')
-            post_cursor_ids = encode(POST_THINK_MODE_OPEN_FRAMING)
-            if index + 2 == len(spans) and spans[index + 1].span_role == 'cursor' and spans[index + 1].text == POST_THINK_MODE_OPEN_FRAMING:
-                append(span, think_ids)
-                append(spans[index + 1], post_cursor_ids, len(post_cursor_ids) - 1)
-                char += len(span.text) + len(spans[index + 1].text)
+        if span.span_role in ('think', 'settled_open'):
+            active = span.span_role == 'think'
+            if active:
+                inner = span.text.removeprefix(POST_THINK_TURN_OPEN_PREFILL).removesuffix('</think>')
+                if not span.text.startswith(POST_THINK_TURN_OPEN_PREFILL) or not span.text.endswith('</think>'):
+                    raise Machine1ReplayError(f'{fixture}: invalid think span at {char}')
+                if not valid_warm_thought(inner) or not inner.endswith('\n'):
+                    raise Machine1ReplayError(f'{fixture}: invalid fixture thought at {char}')
+                opening_ids = encode(POST_THINK_TURN_OPEN_PREFILL) + encode(inner[:-1]) + encode('\n</think>')
+            else:
+                if span.text != SETTLED_TURN_OPEN_MODE_FRAMING:
+                    raise Machine1ReplayError(f'{fixture}: invalid settled opener at {char}')
+                opening_ids = encode(SETTLED_TURN_OPEN_MODE_FRAMING)
+            append(span, opening_ids, None if active else len(opening_ids) - 1)
+            rest = spans[index + 1:index + 5]
+            if active and len(rest) == 1 and rest[0].span_role == 'cursor' and rest[0].text == POST_THINK_MODE_OPEN_FRAMING:
+                cursor_ids = encode(POST_THINK_MODE_OPEN_FRAMING)
+                append(rest[0], cursor_ids, len(cursor_ids) - 1)
+                char += len(span.text) + len(rest[0].text)
                 index += 2
                 continue
-            turn = spans[index:index + 4]
-            roles = [part.span_role for part in turn]
-            partial = cursor_bank is not None and roles == ['think', 'orient', 'cursor']
-            if not partial and roles != ['think', 'orient', 'payload', 'close']:
-                raise Machine1ReplayError(f'{fixture}: expected think, mode header and single-line SQL payload followed by its matching close at {char}')
-            orient_sp, payload = turn[1:3]
-            mode = post_headers.get(orient_sp.text)
+            roles = [part.span_role for part in rest]
+            partial = cursor_bank is not None and roles == ['orient', 'plan', 'payload']
+            malformed = f'{fixture}: expected a plan and single-line SQL payload followed by its matching close at {char}'
+            if not partial and roles != ['orient', 'plan', 'payload', 'close']:
+                raise Machine1ReplayError(malformed)
+            orient, plan, payload = rest[:3]
+            orient_open = POST_THINK_MODE_OPEN_FRAMING if active else ''
+            mode = next((m for m in route_tags if orient.text == orient_open + mode_token_piece(m) + ']'), None)
             if mode is None:
                 raise Machine1ReplayError(f'{fixture}: SQL turn requires Probe, Read or Write header at {char + len(span.text)}')
+            orient_ids = encode(orient_open) if active else []
+            append(orient, orient_ids + header(mode), len(orient_ids) - 1 if active else None)
+            plan_body = plan.text.removeprefix('\nPlan:')
+            if (plan.requested_bank != f'ModePlan:{mode}' or not plan_body.startswith(' ') or
+                    not plan_body.endswith('\n') or len(plan_body.strip()) < 3 or '\n' in plan_body[:-1] or
+                    any(marker in plan_body for marker in (*QWEN_STOP_MARKERS, '</think>'))):
+                raise Machine1ReplayError(malformed)
+            append(plan, encode('\nPlan:') + encode(plan_body))
             tag = route_tags[mode]
-            opener = f'\n<{tag}>\n'
+            opener = f'<{tag}>\n'
             if payload.requested_bank != f'ModePayload:{mode}' or not payload.text.startswith(opener):
                 raise Machine1ReplayError(f'{fixture}: mismatched {mode} payload at {char}')
             body = payload.text[len(opener):]
-            body_start = char + len(span.text) + len(orient_sp.text) + len(opener)
-            append(span, think_ids)
-            append(orient_sp, post_cursor_ids + header(mode), len(post_cursor_ids) - 1)
+            body_start = char + sum(len(part.text) for part in (span, orient, plan)) + len(opener)
             if partial:
                 if body.endswith((f'\n</{tag}>', f'\n</{tag}><|im_end|>')):
                     raise Machine1ReplayError(f'{fixture}: route close requires the complete ChatML turn suffix at character {body_start + body.rindex("</")}')
                 _validate_route_body(body, tag, fixture, body_start, partial=True)
                 append(payload, encode(opener) + (encode(body) if body else []))
             else:
-                close = turn[-1]
+                close = rest[-1]
                 if not body.endswith('\n') or not body.strip() or close.text != f'</{tag}>' + suffix:
-                    raise Machine1ReplayError(f'{fixture}: missing {mode} payload or matching close at {char}')
+                    raise Machine1ReplayError(malformed)
                 body = body[:-1]
-                if tag == 'sql':
-                    if '\n' in body or not body.rstrip().endswith(';') or not body.lstrip().upper().startswith(mode_verbs[mode]):
-                        raise Machine1ReplayError(f'{fixture}: expected single-line SQL payload followed by its matching close at {char}')
+                if tag == 'sql' and ('\n' in body or not body.rstrip().endswith(';') or
+                                     not body.lstrip().upper().startswith(mode_verbs[mode])):
+                    raise Machine1ReplayError(malformed)
                 _validate_route_body(body, tag, fixture, body_start)
                 append_payload(payload, close, opener, body, tag)
-            index += len(turn)
-            char += sum(len(part.text) for part in turn)
+            index += len(rest) + 1
+            char += len(span.text) + sum(len(part.text) for part in rest)
             continue
-        if span.span_role == 'cursor' and span.text == TURN_OPEN_PREFILL and index == len(spans) - 1:
-            cursor_tokens = encode(TURN_OPEN_PREFILL)
-            append(span, cursor_tokens, len(cursor_tokens) - 1, sample_start=cursor_start)
-        elif span.span_role in ('user_prompt', 'ancestor_room'):
+        if span.span_role in ('user_prompt', 'ancestor_room'):
             append(span, encode(span.text))
         elif span.span_role == 'tool_obs' and span.text.startswith(OBS_OPEN) and span.text.endswith(OBS_CLOSE):
             size = len(span.text)
             if index + 1 < len(spans):
-                next_open = POST_THINK_TURN_OPEN_PREFILL if spans[index + 1].span_role == 'think' else TURN_OPEN_PREFILL
+                next_open = POST_THINK_TURN_OPEN_PREFILL if spans[index + 1].span_role == 'think' else SETTLED_TURN_OPEN_MODE_FRAMING
                 joint, edges = encoded_offsets(tokenizer, span.text + next_open)
                 hit = next((offset for offset, (_, hi) in enumerate(edges) if hi >= size), None)
                 if hit is None or edges[hit][1] != size or hit + 1 == len(edges) or edges[hit + 1][0] != size:
@@ -430,6 +405,11 @@ def _token_schedule(tokenizer, chat, *, fixture, allow_completed_turn=False, cur
                 raise Machine1ReplayError(str(error)) from error
             append(span, exact(span.text, tokens, edges), marker)
         else:
+            if span.text.startswith((POST_THINK_TURN_OPEN_PREFILL, SETTLED_TURN_OPEN_MODE_FRAMING)):
+                thought = span.text.removeprefix(POST_THINK_TURN_OPEN_PREFILL).partition('</think>')[0]
+                if any(marker in thought for marker in QWEN_STOP_MARKERS):
+                    raise Machine1ReplayError(f'{fixture}: raw stop marker in fixture thought at {char}')
+                raise Machine1ReplayError(f'{fixture}: expected a plan and single-line SQL payload followed by its matching close at {char}')
             raise Machine1ReplayError(f'{fixture}: unsupported or truncated {span.span_role} at {char}')
         char += len(span.text)
         index += 1

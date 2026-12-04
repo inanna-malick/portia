@@ -297,6 +297,8 @@ fn sealed_epistemic_mode_fails_closed_at_the_relay_boundary_and_never_panics() {
 
     let mut relay = RelayMachine::new(portia_sql_types::lexer::sql_has_unclosed_quote);
     relay.flush_harness_prefill(|_| vec![1]).unwrap();
+    relay.force_thinking_close().unwrap();
+    relay.flush_harness_prefill(|_| vec![1]).unwrap();
     assert_eq!(relay.phase(), RelayPhase::ModeLabel);
     let mut denied = relay.clone();
     denied.step_trunk_token_under_grammar(TOKEN_SPACE_WRITE, " Write", &cart).unwrap();
@@ -319,6 +321,8 @@ fn sealed_epistemic_mode_fails_closed_at_the_relay_boundary_and_never_panics() {
     assert_eq!(denied.payload_buf(), "");
 
     let mut empty_relay = RelayMachine::new(portia_sql_types::lexer::sql_has_unclosed_quote);
+    empty_relay.flush_harness_prefill(|_| vec![1]).unwrap();
+    empty_relay.force_thinking_close().unwrap();
     empty_relay.flush_harness_prefill(|_| vec![1]).unwrap();
     empty_relay.step_trunk_token_under_grammar(TOKEN_SPACE_READ, " Read", &cart).unwrap();
     empty_relay.step_trunk_token_under_grammar(TOKEN_CLOSE_BRACKET, "]", &cart).unwrap();

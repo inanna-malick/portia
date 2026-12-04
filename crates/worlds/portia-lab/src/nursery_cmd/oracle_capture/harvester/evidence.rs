@@ -269,9 +269,6 @@ impl OracleDecision {
     pub(super) fn measurement_turn(&self) -> Option<&DecisionTape> {
         self.warranted.then_some(self.tape.as_ref()).flatten()
     }
-    pub(super) fn same_physical_tree(&self, other:&Self)->bool {
-        self.world_id==other.world_id && self.episode_index==other.episode_index && self.tree_id==other.tree_id
-    }
     pub(super) fn primary_warranted(&self)->bool {self.warranted && self.variant == CalibrationTrajectoryVariant::CanonicalPrimary}
     pub(in crate::nursery_cmd::oracle_capture) fn verified_primary_rows(&self) -> Option<std::ops::Range<usize>> {
         self.primary_warranted().then(|| self.router_row..self.router_row + self.capture_row_count)
@@ -351,7 +348,7 @@ impl OracleDecision {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct WarrantedSqlPayload {
     pub(in crate::nursery_cmd) sql: String,
-    pub(in crate::nursery_cmd) spans: [EpisodeWireSpan; 4],
+    pub(in crate::nursery_cmd) spans: [EpisodeWireSpan; 5],
 }
 
 /// The physical Result-bank activation predicting the first distinguishing selector byte.
@@ -853,10 +850,9 @@ mod router_ranking_tests {
     }
 
     #[test]
-    fn early_thought_grades_bind_to_the_immediate_ancestor_and_actual_next_token() -> anyhow::Result<()> {
-        use crate::nursery_cmd::oracle_capture::harvester::tape::{EntryDuty,ThoughtLineage};
+    fn cold_entry_headwind_uses_first_prediction_and_closed_background() -> anyhow::Result<()> {
         use portia_compiler::cartridge_compile::gpu_fit::EvidenceRole;
-        use portia_core::{CartridgeBank,PrefillSegmentKind,TokenId,domain::epistemic::Visibility};
+        use portia_core::{PrefillSegmentKind,TokenId,domain::epistemic::Visibility};
         use portia_runtime::{CalibrationThoughtEmission,CalibrationThinkingTrace,EpisodeSpanKind as K};
         use serde_json::json;
         let open=TokenId::new(99);
@@ -864,11 +860,22 @@ mod router_ranking_tests {
         let thought=|turn_index|K::AssistantCollapsedSpan{turn_index,collapsed_index:0};
         let span=|kind:K,bank:&str,ids:&[u32]|json!({"kind":kind,"pen":"HarnessPen","requested_bank":bank,"resolved_bank":"Base","token_ids":ids,"text":"fixture"});
         let ids=[10,21,22,23,24,25,99]; let other=[10,21,22,28,24,25,99];
+        let mut spans = vec![
+            span(user, "Prefill:User", &[1, 2]),
+            span(thought(0), "ThinkingStance", &ids),
+            span(thought(1), "ThinkingStance", &other),
+            span(thought(0), "ThinkingStance", &[10, 21, 22]),
+        ];
+        let mut prefixes = vec![json!({"span":0,"parent":null})];
+        for (index, bank) in ["Base","OrientTrunk","ModePlan:Probe","ModePayload:Probe","Base"].into_iter().enumerate() {
+            prefixes.push(json!({"span":spans.len(),"parent":index}));
+            spans.push(span(K::AssistantCollapsedSpan {turn_index:0,collapsed_index:index}, bank, &[30 + index as u32]));
+        }
+        prefixes.push(json!({"span":spans.len(),"parent":5}));
+        spans.push(span(K::ToolObservation {turn_index:0,event_id:"probe".into(),route:portia_core::RouteTag::ToDatabase}, "Prefill:ToolObs", &[36]));
         let tape:OperationalTape=serde_json::from_value(json!({
-            "schema_version":2,"spans":[span(user.clone(),"Prefill:User",&[1,2]),span(thought(0),"ThinkingStance",&ids),
-                span(user.clone(),"Prefill:User",&[3]),span(thought(1),"ThinkingStance",&other),span(user,"Prefill:User",&[8]),span(thought(0),"ThinkingStance",&[10,21,22])],
-            "prefixes":[{"span":0,"parent":null},{"span":1,"parent":0},{"span":2,"parent":1},{"span":4,"parent":null}],
-            "driver_replies":{}}))?;
+            "schema_version":2,"spans":spans,"prefixes":prefixes,"driver_replies":{}
+        }))?;
         let decision=|cold:bool,hist,observed:ObservedRouterChoice|->anyhow::Result<OracleDecision>{
             let rule=if cold{EpistemicRuleTag::R1ProbeCatalogInitial}else{EpistemicRuleTag::R3bReadOnFollowupPrompt};
             let mut d=supervised_decision(rule,713);
@@ -876,49 +883,40 @@ mod router_ranking_tests {
             d.observed_choice=ObservedRouterChoice::OtherToken(TokenId::new(100));
             d.completed_choice=observed.mode().map(|mode|portia_runtime::CalibrationModeChoice{mode,legal:portia_core::LegalModeSet::all(),token_ids:vec![50]});
             d.epistemic=Some(portia_sql::SqlDecisionEvidence{rule,visibility:if cold{Visibility::Uninspected}else{Visibility::EvidenceObserved},outlier:None}.epistemic_reading());
-            let i=if cold{1}else{3};
-            d.tape=Some(serde_json::from_value(json!({"history":hist,"history_sha256":"fixture","entry_prompt_sha256":"fixture","entry_prompt_turn":0,"turn":[i,0,0,0],"router":{"span":0,"token":0},"payload":{"span":0,"bytes":[0,0],"tokens":[0,0]},"capture_positions":{"router_background_count":0,"plan_tokens":null,"payload_offsets":[]}}))?);
+            let i=if cold{1}else{2};
+            d.tape=Some(serde_json::from_value(json!({"history":hist,"history_sha256":"fixture","entry_prompt_sha256":"fixture","entry_prompt_turn":0,"turn":[i,0,0,0,0],"router":{"span":0,"token":0},"payload":{"span":0,"bytes":[0,0],"tokens":[0,0]},"capture_positions":{"router_background_count":0,"plan_tokens":null,"payload_offsets":[]}}))?);
             let tokens=if cold{ids}else{other};
             d.post_think=Some(CalibrationThinkingTrace{close:None,teacher_forced:false,token_ids:tokens.to_vec(),model_emission:Some(CalibrationThoughtEmission{stop_reason:None,span_tokens:Some([1,7]),text:String::new(),token_ids:tokens[1..].to_vec()}),text:"fixture".into()});
             Ok(d)
         };
-        let prior=decision(true,0,ObservedRouterChoice::Mode(Mode::Probe))?;
-        let lineage=ThoughtLineage::new(std::slice::from_ref(&prior));
         for (choice,roles) in [(Mode::Abstain,vec![EvidenceRole::Positive]),(Mode::Probe,vec![EvidenceRole::Negative]),(Mode::Result,vec![])] {
             let d=decision(true,0,ObservedRouterChoice::Mode(choice))?;
-            let rows=tape.entry_observations(&d,&lineage,open)?;
-            assert_eq!(rows.iter().filter(|r|r.duty==EntryDuty::Cold).map(|r|r.role).collect::<Vec<_>>(),roles);
+            let rows=tape.entry_observations(&d,open)?;
+            assert_eq!(rows.iter().map(|r|r.role).collect::<Vec<_>>(),roles);
             assert!(rows.iter().all(|r|r.spans.last().unwrap().token_ids==[10]));
         }
         let mut cap=decision(true,0,ObservedRouterChoice::MissingRanking)?;
         let mut t=serde_json::to_value(cap.tape.take())?;
-        t["turn"][0]=serde_json::json!(5);
+        t["turn"][0]=serde_json::json!(3);
         cap.tape=Some(serde_json::from_value(t)?);
         let trace=cap.post_think.as_mut().unwrap();
         trace.token_ids=vec![10,21,22];
         let em=trace.model_emission.as_mut().unwrap();
         em.token_ids=vec![21,22];em.span_tokens=Some([1,3]);
         em.stop_reason=Some(portia_core::relay::GenerationStopReason::LengthCapCensored);
-        let censored=tape.entry_observations(&cap,&lineage,open)?;
+        let censored=tape.entry_observations(&cap,open)?;
         assert_eq!(censored.len(),1);
-        assert_eq!((censored[0].duty,censored[0].role),(EntryDuty::Cold,EvidenceRole::Positive));
+        assert_eq!(censored[0].role,EvidenceRole::Positive);
         assert_eq!(censored[0].spans.last().unwrap().token_ids,[10]);
-        let warm=decision(false,2,ObservedRouterChoice::Mode(Mode::Probe))?;
-        let rows=tape.entry_observations(&warm,&lineage,open)?;
-        assert_eq!(rows.iter().map(|r|r.ordinal).collect::<Vec<_>>(),[0,1]); // third sampled token diverges
-        assert!(rows.iter().all(|r|r.duty==EntryDuty::Warm && r.role==EvidenceRole::Positive && r.spans.last().unwrap().requested_bank==CartridgeBank::ThinkingStance));
-        assert_eq!(rows[1].spans.last().unwrap().token_ids,[10,21]);
-        let healthy=decision(false,2,ObservedRouterChoice::Mode(Mode::Read))?;
-        assert_eq!(tape.entry_observations(&healthy,&lineage,open)?.iter().filter(|r|r.duty==EntryDuty::Warm && r.role==EvidenceRole::Negative).count(),4);
-        let side_branch=decision(true,3,ObservedRouterChoice::Mode(Mode::Probe))?;
-        let foreign=ThoughtLineage::new(std::slice::from_ref(&side_branch));
-        assert!(tape.entry_observations(&warm,&foreign,open)?.is_empty());
-        let mut same_public_tokens=decision(true,0,ObservedRouterChoice::Mode(Mode::Probe))?;
-        same_public_tokens.world_id=warm.world_id.wrapping_add(1);
-        let foreign_world=ThoughtLineage::new(std::slice::from_ref(&same_public_tokens));
-        assert!(tape.entry_observations(&warm,&foreign_world,open)?.is_empty());
-        let unknown=decision(false,2,ObservedRouterChoice::MissingRanking)?;
-        assert!(tape.entry_observations(&unknown,&lineage,open)?.is_empty());
+        let warm=decision(false,6,ObservedRouterChoice::Mode(Mode::Probe))?;
+        assert!(tape.entry_observations(&warm,open)?.is_empty());
+        let healthy=decision(false,6,ObservedRouterChoice::Mode(Mode::Read))?;
+        let background=tape.entry_observations(&healthy,open)?;
+        assert_eq!(background.len(), 1);
+        assert_eq!((background[0].ordinal,background[0].role),(0,EvidenceRole::Background));
+        assert_eq!(background[0].spans.last().unwrap().token_ids,[10]);
+        let unknown=decision(false,6,ObservedRouterChoice::MissingRanking)?;
+        assert!(tape.entry_observations(&unknown,open)?.is_empty());
         Ok(())
     }
 

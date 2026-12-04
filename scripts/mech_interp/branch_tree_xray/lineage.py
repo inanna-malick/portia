@@ -8,7 +8,13 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 
-from portia_schemas.nursery_report import recorded_sql_socket_envelope, sql_socket_envelope
+from portia_schemas.nursery_report import (
+    SETTLED_ASSISTANT_TURN_ROLES,
+    SETTLED_TURN_OPEN_MODE_FRAMING,
+    recorded_sql_socket_envelope,
+    settled_assistant_turn_texts,
+    sql_socket_envelope,
+)
 from portia_schemas.sql_modes import MODE_TOKEN_IDS_QWEN35, mode_token_piece, require_mode_header_ids
 
 
@@ -39,7 +45,6 @@ def parse_requested_lenses(raw: str) -> List[str]:
         raise ValueError(f"Unknown X-ray lenses {unknown!r}; valid={_pkg.ALL_XRAY_LENSES} or 'all'")
     return items or ["overview"]
 
-TURN_OPEN_PREFILL = "<|im_start|>assistant\n<think>\n[MODE:"
 POST_THINK_TURN_OPEN_PREFILL = "<|im_start|>assistant\n<think>\n"
 POST_THINK_MODE_OPEN_FRAMING = "\n\n[MODE:"
 
@@ -83,45 +88,7 @@ def _is_terminal_yield_turn(canon_mode: str, action: Dict[str, Any], is_last_tur
 
 
 class MissingTurnFraming(ValueError):
-    """The recorded history cannot distinguish the two SQL relay schedules."""
-
-
-def _witnessed_wire_style(episode, chain):
-    pre, post = "pre_think_with_plan", "post_think_direct"
-    styles = set()
-    for record in [episode, *chain]:
-        explicit = record.get("wire_style")
-        if explicit is not None:
-            if explicit not in (pre, post):
-                raise ValueError(f"Invalid recorded QwenTurnWireStyle {explicit!r}")
-            styles.add(explicit)
-        for container in [record, record.get("rollout") or {}, *record.get("turns", ())]:
-            for span in container.get("spans", ()):
-                if not span.get("token_ids"):
-                    continue
-                kind = span.get("kind", {})
-                relay = kind.get("AssistantRelaySpan", {}) if isinstance(kind, dict) else {}
-                phase = relay.get("phase", span.get("phase"))
-                if phase in ("ThinkingBody", "PostThinkingPrefill"):
-                    styles.add(post)
-                if phase in ("PlanBody", "PostPlanPrefill"):
-                    styles.add(pre)
-                bank = span.get("requested_bank")
-                if bank == "ThinkingStance":
-                    styles.add(post)
-                if isinstance(bank, str) and bank.startswith("ModePlan:"):
-                    styles.add(pre)
-                collapsed = kind.get("AssistantCollapsedSpan", {}) if isinstance(kind, dict) else {}
-                if collapsed.get("collapsed_index") == 0:
-                    if bank in ("Base", "ThinkingStance"):
-                        styles.add(post)
-                    elif bank == "OrientTrunk":
-                        styles.add(pre)
-    if len(styles) > 1:
-        raise ValueError("conflicting turn framing in recorded wire_style and assistant spans")
-    if not styles:
-        raise MissingTurnFraming("SQL X-ray unavailable: history lacks a recorded wire_style or distinguishing assistant token spans")
-    return styles.pop()
+    """The selected SQL fork has no usable physical history."""
 
 
 def _normalize_access_label(raw_access: Optional[str]) -> Optional[str]:
@@ -162,8 +129,110 @@ def _format_task_user_envelope(user_prompt: str) -> str:
     return f"<|im_start|>user\n{user_prompt}<|im_end|>\n"
 
 
-def _rollout_prefix(chain, fork_index, wire_style, socket_span):
-    """Walk each executing room once and stop before the requested router action."""
+def _recorded_span(raw, role, phase):
+    ids = raw["token_ids"]
+    requested, resolved = raw["requested_bank"], raw["resolved_bank"]
+    if (not isinstance(ids, list) or any(type(t) is not int or not 0 <= t < 2**32 for t in ids)
+            or not isinstance(raw["text"], str) or (raw["text"] and not ids)
+            or not isinstance(requested, str) or resolved not in (requested, "Base")):
+        raise ValueError("invalid token IDs, bytes or bank in recorded SQL rollout")
+    return BranchWireSpan(requested, resolved, raw["text"], role, tuple(ids), phase)
+
+
+def _settled_room_prefix(room, count, *, ancestor, socket_span):
+    """Read the per-room settled prefix, including any replies to committed turns."""
+    recorded = room["rollout"].get("settled_spans")
+    if not recorded:
+        raise MissingTurnFraming("exact SQL X-ray unavailable: missing settled rollout spans")
+    base = room["depth"]
+    prefix = "ancestor_room" if ancestor else "current"
+    spans = []
+    turn, step = base, 0
+    entered = False
+    saw_socket = False
+    for i, raw in enumerate(recorded):
+        kind, = raw["kind"]
+        fields = raw["kind"][kind]
+        bank, pen = raw["requested_bank"], raw["pen"]
+        if kind == "EnvironmentSocket":
+            if (i != 0 or socket_span is None or raw["kind"] != socket_span["kind"] or pen != "HarnessPen"
+                    or _recorded_span(raw, "env_socket", kind) != _recorded_span(socket_span, "env_socket", kind)):
+                raise ValueError("unexpected environment socket in settled SQL history")
+            saw_socket = True
+            role = "env_socket"
+        elif kind == "UserPromptSegment":
+            if (fields["turn_index"] != base or turn != base or step or pen != "HarnessPen"
+                    or bank not in ("Base", "Prefill:" + fields["segment"])):
+                raise ValueError("out-of-order recorded room entry")
+            entered = True
+            role = "ancestor_room" if ancestor else "user_prompt"
+        elif kind == "ToolObservation":
+            if (not entered or turn == base or step or fields["turn_index"] != turn - 1
+                    or pen != "HarnessPen" or bank not in ("Base", "Prefill:ToolObs")):
+                raise ValueError("tool observation lacks its settled turn")
+            compact = room["turns"][turn - base - 1]["action"]
+            if compact["mode"].lower() in ("result", "abstain"):
+                raise ValueError("terminal SQL action cannot issue a physical tool observation")
+            role = prefix + ":tool_obs"
+        elif kind == "AssistantCollapsedSpan":
+            if turn == base + count and not ancestor:
+                break
+            if (not entered or turn >= base + count or fields["turn_index"] != turn
+                    or fields["collapsed_index"] != step):
+                raise ValueError("noncontiguous settled SQL turn")
+            mode, _ = _pkg._extract_turn_mode_and_payload(room["turns"][turn - base]["action"])
+            expected_bank = ("Base", "OrientTrunk", f"ModePlan:{mode}", f"ModePayload:{mode}", "Base")[step]
+            if (bank != expected_bank or pen != ("HarnessPen", "RouterPen", "PayloadPen", "PayloadPen", "HarnessPen")[step]
+                    or (step == 0 and raw["text"] != SETTLED_TURN_OPEN_MODE_FRAMING)):
+                raise ValueError("invalid settled SQL bank, pen or opening")
+            role = prefix + ":" + SETTLED_ASSISTANT_TURN_ROLES[step]
+            step += 1
+            if step == len(SETTLED_ASSISTANT_TURN_ROLES):
+                turn += 1
+                step = 0
+        else:
+            raise ValueError(f"unsupported settled SQL rollout span {kind!r}")
+        spans.append(_recorded_span(raw, role, kind))
+    if not entered or (socket_span is not None and not saw_socket) or turn != base + count or step:
+        raise ValueError("incomplete settled SQL history")
+    return spans
+
+
+def _active_mode_fork(room, fork_index):
+    """Use only the selected turn's active Orient prefix, not previous live thinking."""
+    turn = room["depth"] + fork_index
+    spans = []
+    phases = []
+    for raw in room["rollout"]["spans"]:
+        relay = raw["kind"].get("AssistantRelaySpan", {})
+        if relay.get("turn_index") != turn:
+            continue
+        phase = relay["phase"]
+        if relay["span_index"] != len(spans):
+            raise ValueError("noncontiguous active SQL relay span")
+        if phase == "ModeLabel":
+            if (len(phases) < 3 or phases[-1] != "PostThinkingPrefill"
+                    or not spans[-1].token_ids or not raw["token_ids"]):
+                raise ValueError("recorded router lacks a physical pre-label cursor")
+            spans[-1] = spans[-1]._replace(span_role="mode_fork_cursor")
+            return spans
+        if phase == "TurnOpenPrefill":
+            valid = not phases and raw["text"] == POST_THINK_TURN_OPEN_PREFILL
+        elif phase == "ThinkingBody":
+            valid = bool(phases) and phases[-1] in ("TurnOpenPrefill", "ThinkingBody")
+        elif phase == "PostThinkingPrefill":
+            valid = bool(phases) and phases[-1] == "ThinkingBody" and raw["text"] == POST_THINK_MODE_OPEN_FRAMING
+        else:
+            valid = False
+        bank = "OrientTrunk" if phase == "PostThinkingPrefill" else "ThinkingStance"
+        if not valid or raw["requested_bank"] != bank:
+            raise ValueError("invalid active SQL mode-fork chronology or bank")
+        phases.append(phase)
+        spans.append(_recorded_span(raw, "current:orient" if phase == "PostThinkingPrefill" else "current:think", phase))
+    raise MissingTurnFraming("exact SQL X-ray unavailable: no sampled ModeLabel at the selected turn")
+
+
+def _rollout_prefix(chain, fork_index, socket_span):
     def measured_entry(room):
         return (room.get("lineage") == "unbroken"
                 or (room.get("lineage") in ("conditional_after_rejected_ask", "conditional_after_ancestor_verdict")
@@ -172,107 +241,23 @@ def _rollout_prefix(chain, fork_index, wire_style, socket_span):
         raise MissingTurnFraming("exact SQL X-ray unavailable: inherited rollout prefix was rescued or not recorded")
     spans = []
     for depth, room in enumerate(chain):
-        measured = room["rollout"]["spans"]
-        turn_base = room["depth"]
-        if not measured or room.get("depth") != chain[0].get("depth", 0) + depth:
+        if room["depth"] != chain[0]["depth"] + depth:
             raise MissingTurnFraming("exact SQL X-ray unavailable: missing physical room ancestry")
-        if ((depth == 0 and room.get("kv_entry") not in (None, "cold"))
-                or (depth != 0 and room.get("kv_entry") not in (None, "resident", "replayed"))):
+        valid_entries = (None, "cold") if depth == 0 else (None, "resident", "replayed")
+        if room.get("kv_entry") not in valid_entries:
             raise MissingTurnFraming("exact SQL X-ray unavailable: physical KV entry disagrees with room ancestry")
-        pos = 0
-        if depth == 0:
-            if socket_span is None or measured[0] != socket_span:
-                raise ValueError("cold rollout lacks its recorded environment socket")
-            pos = 1
-        if pos >= len(measured) or "UserPromptSegment" not in measured[pos]["kind"]:
-            raise ValueError("recorded room lacks its user entry")
         ancestor = depth < len(chain) - 1
         if ancestor and room.get("completed_with_usable_poststate") is False:
             raise MissingTurnFraming("exact SQL X-ray unavailable: ancestor has no usable physical poststate")
-        previous_turn = None
-        next_step = 0
-        for i, span in enumerate(measured):
-            kind, = span["kind"]
-            fields = span["kind"][kind]
-            ids = span["token_ids"]
-            req, actual = span["requested_bank"], span["resolved_bank"]
-            if (not isinstance(ids, list) or any(type(t) is not int or not 0 <= t < 2**32 for t in ids)
-                    or not isinstance(span["text"], str) or (span["text"] and not ids)
-                    or not isinstance(req, str) or actual not in (req, "Base")):
-                raise ValueError("invalid token IDs, bytes or bank in recorded SQL rollout")
-            if kind == "EnvironmentSocket":
-                if i != 0 or depth != 0:
-                    raise ValueError("unexpected environment socket in a warm SQL history")
-                role = "env_socket"
-            elif kind == "UserPromptSegment":
-                if (fields["turn_index"] != turn_base or previous_turn is not None or span["pen"] != "HarnessPen"
-                        or req not in ("Base", "Prefill:" + fields["segment"])):
-                    raise ValueError("out-of-order recorded room entry")
-                role = "ancestor_room" if ancestor else "user_prompt"
-            elif kind == "ToolObservation":
-                if (previous_turn is None or fields["turn_index"] != previous_turn
-                        or span["pen"] != "HarnessPen" or req not in ("Base", "Prefill:ToolObs")):
-                    raise ValueError("tool observation lacks its recorded turn")
-                compact = room["turns"][previous_turn - turn_base]["action"]
-                if compact["mode"].lower() in ("result", "abstain"):
-                    raise ValueError("terminal SQL action cannot issue a physical tool observation")
-                role = "tool_obs"
-            elif kind == "AssistantRelaySpan":
-                turn, step, phase = fields["turn_index"], fields["span_index"], fields["phase"]
-                if type(turn) is not int or type(step) is not int:
-                    raise ValueError("invalid recorded relay coordinates")
-                if turn != previous_turn:
-                    if turn != (turn_base if previous_turn is None else previous_turn + 1):
-                        raise ValueError("noncontiguous recorded SQL turn")
-                    previous_turn, next_step = turn, 0
-                if step != next_step:
-                    raise ValueError("noncontiguous recorded relay span")
-                next_step += 1
-                if phase == "ThinkingBody" or (phase == "TurnOpenPrefill" and wire_style == "post_think_direct"):
-                    if req not in ("ThinkingStance", "Base"):
-                        raise ValueError("unexpected Post thinking request in recorded SQL rollout")
-                elif phase in ("PostThinkingPrefill", "TurnOpenPrefill") and req != "OrientTrunk":
-                    raise ValueError("invalid router prefill bank in recorded SQL rollout")
-                if not ancestor and turn - turn_base == fork_index and phase == "ModeLabel":
-                    expected = "PostThinkingPrefill" if wire_style == "post_think_direct" else "TurnOpenPrefill"
-                    previous = measured[i - 1]
-                    if (previous["kind"].get("AssistantRelaySpan", {}).get("phase") != expected
-                            or previous["requested_bank"] != "OrientTrunk" or not previous["token_ids"]
-                            or not previous["text"].endswith("[MODE:") or not ids):
-                        raise ValueError("recorded router lacks a physical pre-label cursor")
-                    spans[-1] = spans[-1]._replace(span_role="mode_fork_cursor")
-                    return spans
-                role = {
-                    "TurnOpenPrefill": "think" if wire_style == "post_think_direct" else "orient",
-                    "ThinkingBody": "think", "PostThinkingPrefill": "orient", "ModeLabel": "orient",
-                    "PostModePrefill": "plan" if wire_style == "pre_think_with_plan" else "payload",
-                    "PlanBody": "plan", "PostPlanPrefill": "payload", "PayloadBody": "payload",
-                    "TurnComplete": "close",
-                }[phase]
-            else:
-                raise ValueError(f"unsupported recorded SQL rollout span {kind!r}")
-            if role not in ("env_socket", "user_prompt", "ancestor_room"):
-                role = ("ancestor_room:" if ancestor else "current:") + role
-            spans.append(BranchWireSpan(req, actual, span["text"], role, tuple(ids),
-                                        fields["phase"] if kind == "AssistantRelaySpan" else kind))
-    raise MissingTurnFraming("exact SQL X-ray unavailable: no sampled ModeLabel at the selected turn")
+        if depth == 0 and socket_span is None:
+            raise ValueError("cold rollout lacks its recorded environment socket")
+        count = len(room["turns"]) if ancestor else fork_index
+        spans.extend(_settled_room_prefix(room, count, ancestor=ancestor, socket_span=socket_span if depth == 0 else None))
+    spans.extend(_active_mode_fork(chain[-1], fork_index))
+    return spans
 
 
-def _lean_thinking_bank(turn):
-    banks = set()
-    for span in turn.get("spans", ()):
-        kind = span.get("kind") or {}
-        if (span.get("token_ids") and (
-                kind.get("AssistantCollapsedSpan", {}).get("collapsed_index") == 0
-                or kind.get("AssistantRelaySpan", {}).get("phase") in ("ThinkingBody", "TurnOpenPrefill"))):
-            if span.get("requested_bank") in ("Base", "ThinkingStance"):
-                banks.add(span["requested_bank"])
-    if len(banks) > 1:
-        raise ValueError("contradictory historical Post thinking banks")
-    return next(iter(banks), "ThinkingStance")
-
-
-def emit_exact_turn_wire_spans(
+def emit_settled_turn_wire_spans(
     canon_mode: str,
     plan: str,
     payload: str,
@@ -280,78 +265,15 @@ def emit_exact_turn_wire_spans(
     *,
     include_observation: bool,
     role_prefix: str = "",
-    wire_style: str,
-    thinking_bank: str = "ThinkingStance",
 ) -> List[BranchWireSpan]:
-    """Mirror `crates/runtime/portia-runtime/src/wire/replay.rs:emit_replay_spans_for_turn_with_style` byte-for-byte."""
-    open_tag, close_tag = _pkg.MODE_ROUTE_TAGS[canon_mode]
-    pfx = f"{role_prefix}:" if role_prefix else ""
-    if wire_style == "post_think_direct":
-        spans = [
-            _pkg.BranchWireSpan(
-                thinking_bank,
-                thinking_bank,
-                f"{_pkg.POST_THINK_TURN_OPEN_PREFILL}{plan}</think>",
-                f"{pfx}think",
-            ),
-            _pkg.BranchWireSpan(
-                "OrientTrunk",
-                "OrientTrunk",
-                f"{_pkg.POST_THINK_MODE_OPEN_FRAMING}{mode_token_piece(canon_mode)}]",
-                f"{pfx}orient",
-            ),
-            _pkg.BranchWireSpan(
-                f"ModePayload:{canon_mode}",
-                f"ModePayload:{canon_mode}",
-                f"\n{open_tag}\n{payload}\n",
-                f"{pfx}payload",
-            ),
-            _pkg.BranchWireSpan(
-                "Base",
-                "Base",
-                f"{close_tag}<|im_end|>\n",
-                f"{pfx}close",
-            ),
-        ]
-    else:
-        clean_plan = plan.rstrip("\r\n")
-        plan_sep = "" if not clean_plan else " "
-        spans = [
-            _pkg.BranchWireSpan(
-                "OrientTrunk",
-                "OrientTrunk",
-                f"{_pkg.TURN_OPEN_PREFILL}{mode_token_piece(canon_mode)}]",
-                f"{pfx}orient",
-            ),
-            _pkg.BranchWireSpan(
-                f"ModePlan:{canon_mode}",
-                f"ModePlan:{canon_mode}",
-                f"\nPlan:{plan_sep}{clean_plan}\n",
-                f"{pfx}plan",
-            ),
-            _pkg.BranchWireSpan(
-                f"ModePayload:{canon_mode}",
-                f"ModePayload:{canon_mode}",
-                f"</think>\n{open_tag}\n{payload}\n",
-                f"{pfx}payload",
-            ),
-            _pkg.BranchWireSpan(
-                "Base",
-                "Base",
-                f"{close_tag}<|im_end|>\n",
-                f"{pfx}close",
-            ),
-        ]
+    """Render compact history when no acknowledged assistant token IDs are available."""
+    prefix = f"{role_prefix}:" if role_prefix else ""
+    texts = settled_assistant_turn_texts(canon_mode, plan, payload)
+    banks = ("Base", "OrientTrunk", f"ModePlan:{canon_mode}", f"ModePayload:{canon_mode}", "Base")
+    spans = [_pkg.BranchWireSpan(bank, bank, text, prefix + role)
+             for bank, text, role in zip(banks, texts, SETTLED_ASSISTANT_TURN_ROLES, strict=True)]
     if include_observation and observation:
-        obs_role = f"{pfx}{canon_mode.lower()}_obs"
-        spans.append(
-            _pkg.BranchWireSpan(
-                "Prefill:ToolObs",
-                "Prefill:ToolObs",
-                observation,
-                obs_role,
-            )
-        )
+        spans.append(_pkg.BranchWireSpan("Prefill:ToolObs", "Prefill:ToolObs", observation, prefix + canon_mode.lower() + "_obs"))
     return spans
 
 
@@ -455,7 +377,9 @@ def reconstruct_node_lineage_spans(
             "spans": spans_cat,
             "full_wire_text": wire_txt or f"<token_ids:{len(tok_tuple) + len(emit_prefix)}>",
         }
-    wire_style = _witnessed_wire_style(episode, chain)
+    wire_style = "post_think_direct"
+    if any(record.get("wire_style", wire_style) != wire_style for record in (episode, *chain)):
+        raise ValueError("invalid recorded SQL wire style")
     spans: List[BranchWireSpan] = []
     root = chain[0]
     socket_span = _recorded_socket_span(root)
@@ -497,7 +421,7 @@ def reconstruct_node_lineage_spans(
             "spans": spans, "full_wire_text": "".join(s.text for s in spans),
         }
     if target_node.get("rollout") is not None:
-        return result(_rollout_prefix(chain, fork_idx, wire_style, socket_span), "recorded_rollout")
+        return result(_rollout_prefix(chain, fork_idx, socket_span), "recorded_rollout")
     if len(chain) > 1 and any(room.get("lineage") != "unbroken" for room in chain):
         raise MissingTurnFraming("SQL X-ray unavailable: rescued room lacks its consumed ancestral BPE history")
     if len(chain) == 1 and not switched and target_node.get("inherited_history"):
@@ -505,7 +429,12 @@ def reconstruct_node_lineage_spans(
 
     # 1. Ancestor rooms:
     if target_node.get("lineage") == "unbroken" and len(chain) > 1:
-        for anc_i, anc in enumerate(chain[:-1]):
+        for anc in chain[:-1]:
+            if anc.get("rollout") is not None:
+                anchored_socket = socket_span if anc is root else None
+                inherited = _settled_room_prefix(anc, len(anc["turns"]), ancestor=True, socket_span=anchored_socket)
+                spans.extend(inherited[int(anchored_socket is not None):])
+                continue
             anc_env = _format_task_user_envelope(anc["user_prompt"])
             spans.append(
                 _pkg.BranchWireSpan(
@@ -521,15 +450,13 @@ def reconstruct_node_lineage_spans(
                 m_c, pay = _pkg._extract_turn_mode_and_payload(act)
                 inc_obs = not _pkg._is_terminal_yield_turn(m_c, act, t_i + 1 == len(anc_turns))
                 spans.extend(
-                    _pkg.emit_exact_turn_wire_spans(
+                    _pkg.emit_settled_turn_wire_spans(
                         m_c,
                         t_rec.get("plan", ""),
                         pay,
                         t_rec.get("observation", ""),
                         include_observation=inc_obs,
                         role_prefix="ancestor_room",
-                        wire_style=wire_style,
-                        thinking_bank=_lean_thinking_bank(t_rec),
                     )
                 )
     # 2. Current node user prompt + turns up to `fork_turn_idx`:
@@ -547,47 +474,24 @@ def reconstruct_node_lineage_spans(
         act = t_rec["action"]
         m_c, pay = _pkg._extract_turn_mode_and_payload(act)
         spans.extend(
-            _pkg.emit_exact_turn_wire_spans(
+            _pkg.emit_settled_turn_wire_spans(
                 m_c,
                 t_rec.get("plan", ""),
                 pay,
                 t_rec.get("observation", ""),
-                include_observation=True,
+                include_observation=not _pkg._is_terminal_yield_turn(m_c, act, t_i + 1 == len(cur_turns)),
                 role_prefix="current",
-                wire_style=wire_style,
-                thinking_bank=_lean_thinking_bank(t_rec),
             )
         )
 
-    # Stop right on `[MODE:` (`OrientTrunk` readout cursor under `wire_style`):
-    if wire_style == "post_think_direct":
-        fork_plan = cur_turns[fork_idx].get("plan", "") if fork_idx < len(cur_turns) else ""
-        bank = _lean_thinking_bank(cur_turns[fork_idx] if fork_idx < len(cur_turns) else {})
-        spans.append(
-            _pkg.BranchWireSpan(
-                bank,
-                bank,
-                f"{_pkg.POST_THINK_TURN_OPEN_PREFILL}{fork_plan}</think>",
-                "current:think",
-            )
-        )
-        spans.append(
-            _pkg.BranchWireSpan(
-                "OrientTrunk",
-                "OrientTrunk",
-                _pkg.POST_THINK_MODE_OPEN_FRAMING,
-                "mode_fork_cursor",
-            )
-        )
-    else:
-        spans.append(
-            _pkg.BranchWireSpan(
-                "OrientTrunk",
-                "OrientTrunk",
-                _pkg.TURN_OPEN_PREFILL,
-                "mode_fork_cursor",
-            )
-        )
+    fork = cur_turns[fork_idx] if fork_idx < len(cur_turns) else {}
+    spans.append(_pkg.BranchWireSpan(
+        "ThinkingStance", "ThinkingStance",
+        f"{POST_THINK_TURN_OPEN_PREFILL}{fork.get('thinking', '')}</think>", "current:think",
+    ))
+    spans.append(_pkg.BranchWireSpan(
+        "OrientTrunk", "OrientTrunk", POST_THINK_MODE_OPEN_FRAMING, "mode_fork_cursor",
+    ))
 
     return result(spans, "inferred_from_compact_turns")
 

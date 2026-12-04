@@ -76,7 +76,7 @@ pub trait WireProtocol: Clone + fmt::Debug + PartialEq + Eq + 'static {
     fn begin_turn_coalgebra(
         bank_resolution: BankResolutionPolicy,
         spec: &Self::TurnSpec,
-        family: Option<&crate::ModelFamily>,
+        thinking_tokens: Option<crate::bpe::QwenThinkingTokens>,
         syntax: Self::PayloadSyntax,
     ) -> TurnCoalgebraStep<Self>;
 

@@ -79,6 +79,7 @@ pub(super) fn verify_entry(
 }
 
 pub(super) struct Turn<'a> {
+    pub settled: [EpisodeWireSpan; 5],
     pub payload: String,
     pub fork: usize,
     pub plan_spans: Option<std::ops::Range<usize>>,
@@ -126,17 +127,8 @@ pub(super) fn verify_turn<'a>(
         records.push(record);
         idx += 1;
     }
-    portia_core::relay::verify_single_pen_schedule(
-        &records,
-        portia_sql_types::lexer::sql_has_unclosed_quote,
-    )?;
-    ensure!(
-        records
-            .last()
-            .is_some_and(|s| s.phase == RelayPhase::TurnComplete),
-        "incomplete recorded turn"
-    );
     let mode = turn.action.mode();
+    let settled = portia_runtime::fold_settled_turn_from_recorded_spans(turn_index, mode, &records, policy)?;
     let closing_payload = records
         .iter()
         .rposition(|r| r.phase == RelayPhase::PayloadBody)
@@ -202,45 +194,27 @@ pub(super) fn verify_turn<'a>(
         "recorded action differs from sampled mode"
     );
     let before: String = records[..fork].iter().map(|r| r.text.as_str()).collect();
-    let after_think = match style {
-        portia_core::QwenTurnWireStyle::PreThinkWithPlan => {
-            ensure!(
-                before == style.turn_open_prefill(),
-                "invalid historical router opener"
-            );
-            let plan = rest
-                .strip_prefix(portia_core::relay::POST_MODE_FRAMING)
-                .context("missing historical Plan frame")?;
-            plan.strip_prefix(' ')
-                .unwrap_or(plan)
-                .strip_prefix(&turn.plan)
-                .and_then(|p| p.strip_prefix("\n</think>\n"))
-                .context("recorded plan differs from sampled PlanBody")?
-        }
-        portia_core::QwenTurnWireStyle::PostThinkDirect => {
-            let thinking = before
-                .strip_prefix(style.turn_open_prefill())
-                .and_then(|p| p.strip_suffix(portia_core::relay::POST_THINK_MODE_OPEN_FRAMING))
-                .context("invalid historical PostThinkDirect frame")?;
-            ensure!(
-                portia_core::bpe::exact_thinking_body(thinking)? == Some(&turn.plan),
-                "recorded thought differs from sampled ThinkingBody"
-            );
-            rest.strip_prefix('\n')
-                .context("missing post-think route framing")?
-        }
-    };
+    let thought = before
+        .strip_prefix(style.turn_open_prefill())
+        .and_then(|text| text.strip_suffix(portia_core::relay::POST_THINK_MODE_OPEN_FRAMING))
+        .context("invalid historical thinking frame")?;
+    ensure!(portia_core::bpe::exact_thinking_body(thought)? == Some(turn.thinking.as_str()),
+        "recorded thought differs from sampled ThinkingBody");
+    let plan_wire: String = records.iter().filter(|r| r.phase == RelayPhase::PlanBody)
+        .map(|r| r.text.as_str()).collect();
     let route = mode.route_tag();
-    let body = after_think
-        .strip_prefix(route.open_tag())
-        .and_then(|p| p.strip_prefix('\n'))
-        .and_then(|p| p.strip_suffix(portia_core::relay::TURN_CLOSE_SUFFIX))
-        .and_then(|p| {
-            route
-                .accepted_close_tags()
-                .iter()
-                .find_map(|tag| p.strip_suffix(tag))
-        })
+    let route_open = format!("{}\n", route.open_tag());
+    let healed = portia_core::bpe::heal_delimiter_crossing(&plan_wire, "\n", &route_open)?
+        .context("missing plan terminator")?;
+    ensure!(healed.head_before_delimiter.strip_prefix(' ').unwrap_or(&healed.head_before_delimiter) == turn.plan,
+        "recorded plan differs from sampled PlanBody");
+    let payload_wire = rest.strip_prefix(portia_core::relay::POST_MODE_FRAMING)
+        .and_then(|r| r.strip_prefix(&plan_wire))
+        .and_then(|r| r.strip_prefix(&healed.remaining_framing_to_prefill))
+        .and_then(|r| r.strip_suffix(portia_core::relay::TURN_CLOSE_SUFFIX))
+        .context("recorded turn differs from plan or route framing")?;
+    let body = route.accepted_close_tags().iter()
+        .find_map(|tag| payload_wire.strip_suffix(tag))
         .context("recorded payload differs from route")?;
     let payload = body.strip_suffix('\n').unwrap_or(body).to_owned();
     let observation = spans.get(idx).filter(
@@ -260,6 +234,7 @@ pub(super) fn verify_turn<'a>(
         idx += 1;
     }
     Ok(Turn {
+        settled,
         payload,
         fork: start + fork,
         plan_spans: records.iter().position(|s| s.phase == RelayPhase::PlanBody).map(|first| {
@@ -270,6 +245,27 @@ pub(super) fn verify_turn<'a>(
         next: idx,
         observation,
     })
+}
+
+/// Only the deterministic opener is newly acknowledged during folding. Each
+/// later collapsed span must contain exactly the tokens consumed on the active turn.
+pub(super) fn verify_settled(
+    turn: &Turn<'_>,
+    settled: &[EpisodeWireSpan],
+    tokenizer: &lark_bpe_proptest::TokenizerHarness,
+) -> Result<usize> {
+    let mut expected = turn.settled.clone();
+    let open = settled.first().context("missing settled room turn")?;
+    let trie = tokenizer.tok_env().tok_trie();
+    ensure!(!open.token_ids.is_empty() && open.token_ids.iter().all(|&id| (id as usize) < trie.vocab_size())
+        && trie.decode(&open.token_ids) == expected[0].text.as_bytes(),
+        "settled opener differs from the worker tokenizer");
+    expected[0].token_ids.clone_from(&open.token_ids);
+    ensure!(settled.starts_with(&expected), "settled tail differs from active token or bank evidence");
+    if let Some(observation) = turn.observation {
+        ensure!(settled.get(expected.len()) == Some(observation), "settled tool observation differs from acquisition");
+    }
+    Ok(expected.len() + usize::from(turn.observation.is_some()))
 }
 
 pub(super) fn execute(
@@ -354,9 +350,9 @@ pub(super) fn measure<W: WorkerTransport + ?Sized>(
     )?;
     let capture = CaptureRequest::pre_mlp_and_residual(layers.to_vec());
     // A sampled BPE can contain only part of a UTF-8 scalar. Replay its ID
-    // directly; only harness-prefilled bytes have an independent text encoding.
+    // directly. Replay harness frames as their original measured forward batch.
     let (tokens, captured) = if last.pen == PenOwner::HarnessPen {
-        let row = worker.prefill(last.resolved_bank, last.pen, last.to_wire_chunk(),
+        let row = worker.prefill_token_batches_with_capture(last.resolved_bank, last.pen, std::slice::from_ref(&last.token_ids),
             KvPrefillDisposition::AppendIntraTurnKv, &capture)?;
         (row.token_ids, row.captured_layers)
     } else {

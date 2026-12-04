@@ -37,7 +37,7 @@ pub enum EpisodeSpanKind {
 }
 
 /// Canonical annotated wire span recorded by [`crate::episode::EpisodeMachine`] and
-/// emitted by [`super::emit_replay_spans_for_turn`] so live turns, RPC forensics, TUI
+/// emitted by [`super::emit_active_replay_spans_for_turn`] so live turns, RPC forensics, TUI
 /// context views, and `beam_tree` KV/DeltaNet child replay share identical bank boundaries.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EpisodeWireSpan {

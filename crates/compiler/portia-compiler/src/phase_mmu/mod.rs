@@ -95,7 +95,7 @@ pub struct JointKvPhaseMmuCodebook {
     pub max_submerged_leakage: f64,
 }
 
-/// Configuration for compiling a complete 7-bank Phase-Multiplexed 4-Color `ASID` MMU into 2 slots.
+/// Configuration for compiling a complete 9-bank Phase-Multiplexed 4-Color `ASID` MMU into 2 slots.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PhaseMmuCompileConfig {
     pub model_id: String,

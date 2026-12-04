@@ -77,7 +77,15 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         log_f.flush()
         op = req.get("op")
         if op in ("reset_session", "prefill", "begin_task"):
-            resp = {"status": "prefilled", "token_ids": [1, 2]}
+            resp = {"status": "prefilled", "token_ids": [tid for batch in req.get("token_batches", []) for tid in batch] if req.get("token_batches") else [1, 2]}
+        elif op == "generate_raw_tokens":
+            resp = {"status": "unknown_op", "op": "generate_raw_tokens"}
+        elif op == "clone_kv_slot":
+            resp = {"status": "kv_slot_cloned", "src_kv_slot": req["src_kv_slot"], "dst_kv_slot": req["dst_kv_slot"], "existed": True}
+        elif op == "drop_kv_slot":
+            resp = {"status": "kv_slot_dropped", "kv_slot": req["kv_slot"], "existed": True}
+        elif op == "sample_token" and req.get("phase") == "ThinkingBody":
+            resp = {"status": "sampled_token", "token_id": 248069, "token_piece": "</think>"}
         elif op == "sample_token":
             tid, piece, tids = turns[turn_idx][tok_idx]
             tok_idx += 1
@@ -108,20 +116,20 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         .unwrap();
     verify_single_pen_schedule(&turn0.spans, portia_sql_types::lexer::sql_has_unclosed_quote).unwrap();
     assert_eq!(
-        turn0.spans[4].phase,
+        turn0.spans[6].phase,
         portia_core::relay::RelayPhase::PostModePrefill
     );
     assert_eq!(
-        turn0.spans[4].consumer_bank,
+        turn0.spans[6].consumer_bank,
         CartridgeBank::ModePlan(Mode::Read),
         "PostModePrefill must record resolved ModePlan(Read) when mounted"
     );
     assert_eq!(
-        turn0.spans[5].phase,
+        turn0.spans[7].phase,
         portia_core::relay::RelayPhase::PlanBody
     );
     assert_eq!(
-        turn0.spans[5].producer_bank,
+        turn0.spans[7].producer_bank,
         Some(CartridgeBank::ModePlan(Mode::Read)),
         "PlanBody must record resolved ModePlan(Read) when mounted"
     );
@@ -131,20 +139,20 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         .unwrap();
     verify_single_pen_schedule(&turn1.spans, portia_sql_types::lexer::sql_has_unclosed_quote).unwrap();
     assert_eq!(
-        turn1.spans[3].phase,
+        turn1.spans[5].phase,
         portia_core::relay::RelayPhase::PostModePrefill
     );
     assert_eq!(
-        turn1.spans[3].consumer_bank,
+        turn1.spans[5].consumer_bank,
         CartridgeBank::Base,
         "PostModePrefill must fall back to Base when ModePlan(Write) is absent"
     );
     assert_eq!(
-        turn1.spans[4].phase,
+        turn1.spans[6].phase,
         portia_core::relay::RelayPhase::PlanBody
     );
     assert_eq!(
-        turn1.spans[4].producer_bank,
+        turn1.spans[6].producer_bank,
         Some(CartridgeBank::Base),
         "PlanBody must fall back to Base when ModePlan(Write) is absent"
     );
@@ -174,11 +182,16 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
+    let active_requests: Vec<_> = logged.iter().filter(|request| {
+        matches!(request["op"].as_str(), Some("prefill" | "sample_token" | "consume_token"))
+            && request["token_batches"].as_array().is_none_or(Vec::is_empty)
+            && request["text"] != "<|im_start|>assistant\n[MODE:"
+    }).collect();
     let mut req_cursor = 0usize;
     for (t_idx, turn) in [&turn0, &turn1, &turn2].iter().enumerate() {
         for span in &turn.spans {
             if span.pen == PenOwner::HarnessPen {
-                let req = &logged[req_cursor];
+                let req = active_requests[req_cursor];
                 req_cursor += 1;
                 assert_eq!(req["op"], serde_json::json!("prefill"), "turn {t_idx} span {span:?}");
                 assert_eq!(
@@ -188,8 +201,8 @@ with open(log_path, "w", encoding="utf-8") as log_f:
                 );
                 assert_eq!(req["text"], serde_json::json!(span.text));
             } else {
-                let sample_req = &logged[req_cursor];
-                let consume_req = &logged[req_cursor + 1];
+                let sample_req = active_requests[req_cursor];
+                let consume_req = active_requests[req_cursor + 1];
                 req_cursor += 2;
                 assert_eq!(sample_req["op"], serde_json::json!("sample_token"));
                 assert_eq!(
@@ -206,7 +219,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
             }
         }
     }
-    assert_eq!(req_cursor, logged.len(), "every wire request must be accounted for by spans");
+    assert_eq!(req_cursor, active_requests.len(), "every wire request must be accounted for by spans");
 }
 
 #[test]
@@ -293,14 +306,22 @@ with open(log_path, "w") as lf:
         lf.flush()
         op = req["op"]
         if op == "prefill":
-            resp = {"status": "prefilled", "token_ids": [10, 11]}
+            resp = {"status": "prefilled", "token_ids": [tid for batch in req.get("token_batches", []) for tid in batch] if req.get("token_batches") else [10, 11]}
+        elif op == "generate_raw_tokens":
+            resp = {"status": "unknown_op", "op": "generate_raw_tokens"}
+        elif op == "clone_kv_slot":
+            resp = {"status": "kv_slot_cloned", "src_kv_slot": req["src_kv_slot"], "dst_kv_slot": req["dst_kv_slot"], "existed": True}
+        elif op == "drop_kv_slot":
+            resp = {"status": "kv_slot_dropped", "kv_slot": req["kv_slot"], "existed": True}
+        elif op == "sample_token" and req.get("phase") == "ThinkingBody":
+            resp = {"status": "sampled_token", "token_id": 248069, "token_piece": "</think>"}
         elif op == "sample_token":
             tid, piece, tids = next(steps)
             resp = {"status": "sampled_token", "token_id": tid, "token_piece": piece, "token_ids": tids}
         elif op == "consume_token":
             resp = {"status": "consumed_token", "token_ids": [int(req["token_id"])]}
         else:
-            resp = {"status": "prefilled", "token_ids": []}
+            resp = {"status": "prefilled", "token_ids": [tid for batch in req.get("token_batches", []) for tid in batch] if req.get("token_batches") else []}
         print(json.dumps(resp), flush=True)
 "#;
     std::fs::write(mock_worker.path(), mock_py).unwrap();

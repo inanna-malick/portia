@@ -31,7 +31,15 @@ with open(sys.argv[1], 'w') as log:
         log.write(json.dumps(req) + '\n')
         log.flush()
         if req['op'] == 'prefill':
-            response = {'status': 'prefilled', 'token_ids': [1] * 40}
+            response = {'status': 'prefilled', 'token_ids': [tid for batch in req.get("token_batches", []) for tid in batch] if req.get("token_batches") else [1] * 40}
+        elif req['op'] == "generate_raw_tokens":
+            response = {"status": "unknown_op", "op": "generate_raw_tokens"}
+        elif req['op'] == "clone_kv_slot":
+            response = {"status": "kv_slot_cloned", "src_kv_slot": req["src_kv_slot"], "dst_kv_slot": req["dst_kv_slot"], "existed": True}
+        elif req['op'] == "drop_kv_slot":
+            response = {"status": "kv_slot_dropped", "kv_slot": req["kv_slot"], "existed": True}
+        elif req['op'] == 'sample_token' and req.get("phase") == "ThinkingBody":
+            response = {"status": "sampled_token", "token_id": 248069, "token_piece": "</think>"}
         elif req['op'] == 'sample_token':
             tid, piece = next(tokens)
             response = {'status': 'sampled_token', 'token_id': tid, 'token_piece': piece, 'token_ids': [tid]}
@@ -63,14 +71,14 @@ with open(sys.argv[1], 'w') as log:
                 .iter()
                 .filter(|r| r["op"] == "sample_token")
                 .count(),
-            budget
+            budget + 1
         );
         assert_eq!(
             requests
                 .iter()
                 .filter(|r| r["op"] == "consume_token")
                 .count(),
-            budget
+            budget + 1
         );
         if let Some(phase) = expected_phase {
             let error = outcome.unwrap_err();
@@ -86,7 +94,7 @@ with open(sys.argv[1], 'w') as log:
             };
             assert_eq!((*tokens_generated, *token_budget), (budget, budget));
             assert_eq!(phase_at_exhaustion, phase);
-            assert!(partial_text.starts_with("<|im_start|>assistant\n<think>\n[MODE:"));
+            assert!(partial_text.starts_with("<|im_start|>assistant\n<think>\n</think>\n\n[MODE:"));
             assert!(!partial_text.ends_with("\"}\n</result>"));
             if budget == 512 {
                 assert!(partial_text.contains("Plan: Inspect state.\n"));
@@ -165,7 +173,7 @@ fn session_cycle_keeps_commits_and_records_unexecuted_duplicate() {
                         format!(" {}", mode.as_str())
                     ]),
                     serde_json::json!([60, "]"]),
-                    serde_json::json!([1001, "Inspect state.\n"]),
+                    serde_json::json!([1001, " Inspect state.\n"]),
                     serde_json::json!([2001, sql]),
                     serde_json::json!([198, "\n</sql>"]),
                 ]
@@ -180,7 +188,15 @@ import json, sys
 for line in sys.stdin:
     req = json.loads(line)
     if req['op'] in ('reset_session', 'prefill', 'begin_task'):
-        res = {'status':'prefilled', 'token_ids':[1]}
+        res = {'status':'prefilled', 'token_ids':[tid for batch in req.get("token_batches", []) for tid in batch] if req.get("token_batches") else [1]}
+    elif req['op'] == "generate_raw_tokens":
+        res = {"status": "unknown_op", "op": "generate_raw_tokens"}
+    elif req['op'] == "clone_kv_slot":
+        res = {"status": "kv_slot_cloned", "src_kv_slot": req["src_kv_slot"], "dst_kv_slot": req["dst_kv_slot"], "existed": True}
+    elif req['op'] == "drop_kv_slot":
+        res = {"status": "kv_slot_dropped", "kv_slot": req["kv_slot"], "existed": True}
+    elif req['op'] == 'sample_token' and req.get("phase") == "ThinkingBody":
+        res = {"status": "sampled_token", "token_id": 248069, "token_piece": "</think>"}
     elif req['op'] == 'sample_token':
         tid, piece = next(tokens)
         res = {'status':'sampled_token', 'token_id':tid, 'token_piece':piece, 'token_ids':[tid]}

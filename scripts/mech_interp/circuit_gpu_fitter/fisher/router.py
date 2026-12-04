@@ -5,7 +5,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
 from portia_schemas._json import Field
-from portia_schemas.capture_and_plan import capture_sidecar_path, turn_framing
+from portia_schemas.capture_and_plan import capture_sidecar_path
 
 from .. import fisher as _pkg
 from .capture import cold_capture_episodes, require_compilable_capture

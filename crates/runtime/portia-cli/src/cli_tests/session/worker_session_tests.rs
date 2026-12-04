@@ -120,7 +120,7 @@ log_path = sys.argv[1]
 tokens = [
     (4310, " Read"),
     (60, "]"),
-    (1001, "Inspect active row.\n"),
+    (1001, " Inspect active row.\n"),
     (2001, "SELECT * FROM "),
     (2002, "bgp_incidents"),
     (2003, " WHERE "),
@@ -130,7 +130,7 @@ tokens = [
     (2007, ";\n</sql>"),
     (4310, " Read"),
     (60, "]"),
-    (1001, "Fallback trie turn.\n"),
+    (1001, " Fallback trie turn.\n"),
     (2001, "SELECT * FROM "),
     (2002, "bgp_incidents"),
     (2007, ";\n</sql>")
@@ -145,7 +145,15 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         log_f.flush()
         op = req.get("op")
         if op in ("reset_session", "prefill"):
-            resp = {"status": "prefilled", "token_ids": [1, 2]}
+            resp = {"status": "prefilled", "token_ids": [tid for batch in req.get("token_batches", []) for tid in batch] if req.get("token_batches") else [1, 2]}
+        elif op == "generate_raw_tokens":
+            resp = {"status": "unknown_op", "op": "generate_raw_tokens"}
+        elif op == "clone_kv_slot":
+            resp = {"status": "kv_slot_cloned", "src_kv_slot": req["src_kv_slot"], "dst_kv_slot": req["dst_kv_slot"], "existed": True}
+        elif op == "drop_kv_slot":
+            resp = {"status": "kv_slot_dropped", "kv_slot": req["kv_slot"], "existed": True}
+        elif op == "sample_token" and req.get("phase") == "ThinkingBody":
+            resp = {"status": "sampled_token", "token_id": 248069, "token_piece": "</think>"}
         elif op == "sample_token":
             tid, piece = tokens[idx]
             idx += 1

@@ -66,6 +66,8 @@ def _sanitize_wire_provenance(engine: Any, raw_prov: dict[str, Any], hello_paylo
     out["cartridge_mounted"] = bool(out["cartridge_mounted"])
     out["actual_model_loaded"] = bool(out["actual_model_loaded"])
     out["checkpoint_load_count"] = getattr(engine, "checkpoint_load_count", raw_prov.get("checkpoint_load_count", 1))
+    if "qwen_thinking_tokens" in raw_prov:
+        out["qwen_thinking_tokens"] = raw_prov["qwen_thinking_tokens"]
     if "effective_tokenizer_sha256" in raw_prov:
         out["effective_tokenizer_sha256"] = raw_prov["effective_tokenizer_sha256"]
     if (numeric_sha := getattr(engine, "numerical_backend_sha256", None)) is not None:

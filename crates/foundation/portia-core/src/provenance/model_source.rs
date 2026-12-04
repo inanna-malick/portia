@@ -181,30 +181,24 @@ impl ModelFamily {
         matches!(self, Self::Qwen3_5 { .. })
     }
 
-    /// Canonical [`crate::QwenTurnWireStyle`] for this model family (`PostThinkDirect` on
-    /// post-trained `Qwen3` / `Qwen3.5` `Instruct` checkpoints; `PreThinkWithPlan` on `-Base`).
+    #[must_use]
+    pub const fn is_qwen_base(&self) -> bool {
+        matches!(
+            self,
+            Self::Qwen3 {
+                variant: QwenTuningVariant::Base,
+                ..
+            } | Self::Qwen3_5 {
+                variant: QwenTuningVariant::Base,
+                ..
+            }
+        )
+    }
+
+    /// Canonical Qwen ChatML framing, independent of checkpoint tuning.
     #[must_use]
     pub const fn default_qwen_wire_style(&self) -> crate::QwenTurnWireStyle {
-        match self {
-            Self::Qwen3 {
-                variant: QwenTuningVariant::Instruct,
-                ..
-            }
-            | Self::Qwen3_5 {
-                variant: QwenTuningVariant::Instruct,
-                ..
-            } => crate::QwenTurnWireStyle::PostThinkDirect,
-            Self::Qwen3 {
-                variant: QwenTuningVariant::Base,
-                ..
-            }
-            | Self::Qwen3_5 {
-                variant: QwenTuningVariant::Base,
-                ..
-            }
-            | Self::Inkling2Mini
-            | Self::CustomRepo(_) => crate::QwenTurnWireStyle::PreThinkWithPlan,
-        }
+        crate::QwenTurnWireStyle::PostThinkDirect
     }
 
     #[must_use]
@@ -235,9 +229,9 @@ impl ModelFamily {
             return None;
         };
         match (scale, variant, lookup) {
-            (B0_8, Base, _) => Some("portia_v3_unified_cartridge_08b_base.json"),
-            (B2, Base, _) => Some("portia_v3_unified_cartridge_2b_base.json"),
-            (B4, Base, _) => Some("portia_v3_unified_cartridge_4b_base.json"),
+            (B0_8, Base, IncludeUserInstalled) => Some("portia_v3_unified_cartridge_08b_base.json"),
+            (B2, Base, IncludeUserInstalled) => Some("portia_v3_unified_cartridge_2b_base.json"),
+            (B4, Base, IncludeUserInstalled) => Some("portia_v3_unified_cartridge_4b_base.json"),
             (B9, Base, IncludeUserInstalled) => Some("portia_v3_unified_cartridge_9b_base.json"),
             (B0_8, Instruct, IncludeUserInstalled) => Some("portia_v3_unified_cartridge_08b.json"),
             (B2, Instruct, IncludeUserInstalled) => Some("portia_v3_unified_cartridge_2b.json"),

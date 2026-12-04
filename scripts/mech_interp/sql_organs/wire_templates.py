@@ -3,7 +3,6 @@ import re
 
 
 
-PRE_THINK_WIRE_STYLE = "pre_think_with_plan"
 POST_THINK_WIRE_STYLE = "post_think_direct"
 QWEN_STOP_MARKERS = ('<|im_start|>', '<|im_end|>', '<|endoftext|>')
 

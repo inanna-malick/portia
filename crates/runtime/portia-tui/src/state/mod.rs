@@ -32,9 +32,12 @@ pub enum ContextSpanKind {
         turn_index: usize,
     },
     /// Initial `<|im_start|>user\n...<|im_end|>\n` prefill.
-    UserPromptEnvelope { turn_index: usize },
+    UserPromptEnvelope {
+        turn_index: usize,
+    },
     /// Researcher turn sub-span (`TurnOpenPrefill`, `ModeLabel`, `PostModePrefill`,
-    /// `PlanBody`, `PostPlanPrefill`, `PayloadBody`, `TurnComplete`).
+    /// `ThinkingBody`, `PostThinkingPrefill`, `PlanBody`, `PostPlanPrefill`,
+    /// `PayloadBody`, `TurnComplete`).
     RelayPenSpan {
         turn_index: usize,
         span_index: usize,
@@ -77,6 +80,7 @@ pub enum InteractionItem {
         turn_index: usize,
         mode: Mode,
         route: RouteTag,
+        thinking: String,
         plan: String,
         payload: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -113,6 +117,8 @@ pub struct TuiSessionSnapshot {
     pub session_preview_rows: Vec<Vec<serde_json::Value>>,
     #[serde(default)]
     pub is_streaming: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) undecided_turn: Option<usize>,
 }
 
 /// The latest session frame together with the operator's local presentation preferences.
@@ -252,6 +258,7 @@ impl TwoPaneTuiState {
     pub fn reset_conversation_context(&mut self) {
         self.display_feedback = None;
         self.interactions.clear();
+        self.undecided_turn = None;
         self.session_preview_rows.clear();
         self.reset_kv_window_tracking();
         self.left_viewport = PaneScrollViewport::new_follow_tail();
@@ -286,15 +293,19 @@ impl TwoPaneTuiState {
     /// Roll back an incomplete/cancelled/errored streaming turn and synchronize KV span tracking.
     pub fn rollback_streaming_turn(&mut self) {
         self.is_streaming = false;
+        self.undecided_turn = None;
         while let Some(InteractionItem::AssistantTurn {
             single_pen_verified,
+            thinking,
             plan,
             payload,
             ..
         }) = self.interactions.last()
         {
             let is_incomplete = *single_pen_verified == PenScheduleVerification::Pending
-                || ((plan.trim().is_empty() || plan == "streaming...") && payload.trim().is_empty());
+                || (thinking.trim().is_empty()
+                    && (plan.trim().is_empty() || plan == "streaming...")
+                    && payload.trim().is_empty());
             if is_incomplete {
                 self.interactions.pop();
             } else {

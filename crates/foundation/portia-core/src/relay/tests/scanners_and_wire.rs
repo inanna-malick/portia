@@ -43,12 +43,12 @@ fn sql_and_json_scanners_and_wire_normalizer_handle_quoted_literals_and_tags() {
         "\nPlan:"
     );
     assert_eq!(
-        normalize_wire_chunk("</think>\n<sql>\n", Some(Mode::Probe)),
-        "</think>\n<sql>\n"
+        normalize_wire_chunk("<sql>\n", Some(Mode::Probe)),
+        "<sql>\n"
     );
     assert_eq!(
-        normalize_wire_chunk("</think>\n<to_user>\n", Some(Mode::Abstain)),
-        "</think>\n<to_user>\n"
+        normalize_wire_chunk("<to_user>\n", Some(Mode::Abstain)),
+        "<to_user>\n"
     );
     assert_eq!(
         normalize_wire_chunk("\n<|im_end|>\n", Some(Mode::Read)),
@@ -136,7 +136,7 @@ fn normalized_wire_chunk_preserves_user_prompt_envelopes_and_canonical_wire_stri
         user_prompt_with_quoted_tr
     );
 
-    let canonical_turn = "<|im_start|>assistant\n<think>\n[MODE: Read]\nPlan: x\n</think>\n<sql>\nSELECT 1;\n</sql><|im_end|>\n";
+    let canonical_turn = "<|im_start|>assistant\n<think>\nCheck evidence.\n</think>\n\n[MODE: Read]\nPlan: Inspect records.\n<sql>\nSELECT 1;\n</sql><|im_end|>\n";
     let canonical_json = serde_json::to_string(canonical_turn).unwrap();
     let deserialized: NormalizedWireChunk = serde_json::from_str(&canonical_json).unwrap();
     assert_eq!(deserialized.as_str(), canonical_turn);
@@ -148,7 +148,7 @@ fn normalized_wire_chunk_preserves_user_prompt_envelopes_and_canonical_wire_stri
     for raw in [
         "\nPlan: ",
         "\n<|im_end|>\n",
-        "<|im_start|>assistant\n<think>\n[MODE: Ask]\nPlan: ask\n</think>\n<to_user>\nProceed?\n</to_user><|im_end|>\n",
+        "<|im_start|>assistant\n<think>\nCheck evidence.\n</think>\n\n[MODE: Ask]\nPlan: Ask for the record.\n<to_user>\nProceed?\n</to_user><|im_end|>\n",
         "<|im_start|>user\n<tool_response>\n{\"z\": 9, \"a\": 1}\n</tool_response><|im_end|>\n",
     ] {
         let encoded = serde_json::to_string(raw).unwrap();
@@ -161,6 +161,7 @@ fn normalized_wire_chunk_preserves_user_prompt_envelopes_and_canonical_wire_stri
 fn plan_sampled_trunk_token_tracks_two_phase_banks_across_split_close_tags_and_utf8_literals() {
     let mut relay = RelayMachine::new(portia_sql_types::lexer::sql_has_unclosed_quote);
     relay.flush_harness_prefill(|_| vec![1, 2, 3]).unwrap();
+    super::advance_to_mode(&mut relay);
 
     let p_probe = relay.plan_sampled_trunk_token(TOKEN_SPACE_PROBE, " Probe").unwrap();
     assert_eq!(p_probe.producer_bank, CartridgeBank::OrientTrunk);
@@ -198,6 +199,7 @@ fn plan_sampled_trunk_token_tracks_two_phase_banks_across_split_close_tags_and_u
 
     let mut read_relay = RelayMachine::new(portia_sql_types::lexer::sql_has_unclosed_quote);
     read_relay.flush_harness_prefill(|_| vec![1]).unwrap();
+    super::advance_to_mode(&mut read_relay);
     let m_read = read_relay
         .plan_sampled_trunk_token(TOKEN_SPACE_READ, " Read")
         .unwrap();

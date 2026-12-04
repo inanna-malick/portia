@@ -18,7 +18,7 @@ use portia_nursery::procedural_sql::{
     StepHarvestRole, WriteResolution,
 };
 use portia_runtime::wire::{
-    emit_replay_spans_for_episode_with_policy_and_style, FinalAskReplayPolicy,
+    emit_replay_spans_for_episode_with_policy, FinalAskReplayPolicy,
 };
 use portia_runtime::{EpisodeWireSpan, SessionEvent};
 use portia_sql::session::{AskUserReply, DriverObservation, LiveSqlSessionDriver};
@@ -41,6 +41,7 @@ pub(in crate::nursery_cmd) struct LiveRoomRunOutcome {
     pub(super) events: Vec<SessionEvent<DriverObservation>>,
     pub(super) awaiting_clarification: bool,
     pub(super) abort_diag: Option<MidTurnAbortDiagnostic>,
+    pub(super) settled_live_spans: Vec<EpisodeWireSpan>,
     pub(super) live_spans: Vec<EpisodeWireSpan>,
 }
 
@@ -51,6 +52,7 @@ impl LiveRoomRunOutcome {
             ask_reviews: Vec::new(), events: Vec::new(),
             awaiting_clarification: false,
             abort_diag: Some(build_abort_diagnostic(err, &InFlightTurnTracker::default())),
+            settled_live_spans: Vec::new(),
             live_spans: Vec::new(),
         }
     }
@@ -432,6 +434,7 @@ pub(super) fn run_self_check_reference_steps(
         events.push(SessionEvent {
             mode: step.mode,
             route: step.mode.route_tag(),
+            thinking: String::new(),
             plan,
             payload: step.payload.clone(),
             action,
@@ -440,7 +443,7 @@ pub(super) fn run_self_check_reference_steps(
         });
     }
 
-    Ok(LiveRoomRunOutcome { events, operator_replies, awaiting_clarification, ask_reviews: clarification.reviews, abort_diag: None, live_spans: Vec::new() })
+    Ok(LiveRoomRunOutcome { events, operator_replies, awaiting_clarification, ask_reviews: clarification.reviews, abort_diag: None, settled_live_spans: Vec::new(), live_spans: Vec::new() })
 }
 
 pub(super) fn emit_completed_room_replay_spans(
@@ -450,16 +453,14 @@ pub(super) fn emit_completed_room_replay_spans(
     disp: KvPrefillDisposition,
     events: &[SessionEvent<DriverObservation>],
     bank_policy: &BankResolutionPolicy,
-    wire_style: portia_core::QwenTurnWireStyle,
 ) -> Result<Vec<EpisodeWireSpan>> {
-    Ok(emit_replay_spans_for_episode_with_policy_and_style(
+    Ok(emit_replay_spans_for_episode_with_policy(
         wave_index,
         user_prompt,
         disp,
         events,
         bank_policy,
         FinalAskReplayPolicy::OmitCompletedRoomReply,
-        wire_style,
         Some(sql),
     )?)
 }
@@ -474,11 +475,10 @@ pub(in crate::nursery_cmd) fn synthesize_checkpoint_lineage(
     target_nid: usize,
     bank_policy: &BankResolutionPolicy,
 ) -> Result<NodeParentFrontier> {
-    synthesize_checkpoint_lineage_with_style_on(
+    synthesize_checkpoint_lineage_on(
         tree,
         target_nid,
         bank_policy,
-        portia_core::QwenTurnWireStyle::PreThinkWithPlan,
         &NurseryDatabaseSweep::start(Default::default())?,
     )
 }
@@ -517,11 +517,10 @@ pub(in crate::nursery_cmd) fn prepare_node_prestate(
     room.freeze()
 }
 
-pub(in crate::nursery_cmd) fn synthesize_checkpoint_lineage_with_style_on(
+pub(in crate::nursery_cmd) fn synthesize_checkpoint_lineage_on(
     tree: &ScenarioBranchTree,
     target_nid: usize,
     bank_policy: &BankResolutionPolicy,
-    wire_style: portia_core::QwenTurnWireStyle,
     sweep: &NurseryDatabaseSweep,
 ) -> Result<NodeParentFrontier> {
     let lineage = tree.lineage_to(target_nid)?;
@@ -554,17 +553,12 @@ pub(in crate::nursery_cmd) fn synthesize_checkpoint_lineage_with_style_on(
         if let Some(ledger) = frontier.write_ledger.as_deref() {
             temp_driver.restore_write_ledger(ledger.clone())?;
         }
-        let LiveRoomRunOutcome { events: mut anc_events, .. } = run_self_check_reference_steps(
+        let LiveRoomRunOutcome { events: anc_events, .. } = run_self_check_reference_steps(
             tree,
             &mut temp_driver,
             anc_node,
             &frontier.inherited_history, &seed, Default::default(),
         )?;
-        if wire_style.is_post_think() {
-            for ev in &mut anc_events {
-                ev.plan = wire_style.synthetic_plan(&ev.plan).into_owned();
-            }
-        }
         for ev in &anc_events {
             if ev.mode == Mode::Probe && ev.observation.ok {
                 frontier.ancestor_probes.push(ev.payload.clone());
@@ -582,7 +576,6 @@ pub(in crate::nursery_cmd) fn synthesize_checkpoint_lineage_with_style_on(
             disp,
             &anc_events,
             bank_policy,
-            wire_style,
         )?;
         frontier.wire_history.extend(spans);
         let turns = anc_events

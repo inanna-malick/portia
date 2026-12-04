@@ -1,3 +1,4 @@
+use super::sql_and_proptest::{spawn_scripted_turn_worker, FIXTURE_THINKING};
 use super::*;
 use std::process::Command;
 
@@ -172,45 +173,15 @@ fn multi_wave_followup_preserves_worker_kv_and_coroner_parses_fenced_json_diagno
     let mock_worker = tempfile::NamedTempFile::new().unwrap();
     let worker_log = tempfile::NamedTempFile::new().unwrap();
     let mock_py = format!(
-        r####"import json, sys
-log_path = sys.argv[1]
-turns = [
-    [(74636, " Probe", [74636]), (60, "]", [60]), (1000, "Probe outline.\n", [1000, 198]), (2000, "inspect rust ast outline", [2000]), (198, "\n</sql>", [198, 522])],
-    [(4310, " Read", [4310]), (60, "]", [60]), (1001, "Read stub.\n", [1001, 198]), (2001, "fn {fn_name}", [2001]), (198, "\n</sql>", [198, 522])],
-    [(5536, " Result", [5536]), (60, "]", [60]), (1002, "Return Wave 0 outline.\n", [1002, 198]), (2002, '{{"rows":[{{"fn":"{fn_name}"}}],"summary":"Outline verified."}}', [2002]), (198, "\n</result>", [198, 523])],
-    [(4310, " Read", [4310]), (60, "]", [60]), (1003, "Re-read stub in Wave 1.\n", [1003, 198]), (2003, "fn {fn_name}", [2003]), (198, "\n</sql>", [198, 522])],
-    [(5536, " Result", [5536]), (60, "]", [60]), (1004, "Confirm Wave 1 stub.\n", [1004, 198]), (2004, '{{"rows":[{{"fn":"{fn_name}"}}],"summary":"Still verified."}}', [2004]), (198, "\n</result>", [198, 523])],
-]
-turn_idx = 0
-tok_idx = 0
-with open(log_path, "w", encoding="utf-8") as lf:
-    for line in sys.stdin:
-        if not line.strip():
-            continue
-        req = json.loads(line)
-        lf.write(json.dumps(req) + "\n")
-        lf.flush()
-        op = req.get("op")
-        if op in ("reset_session", "prefill", "begin_task"):
-            resp = {{"status": "prefilled", "token_ids": [1, 2]}}
-        elif op == "sample_token":
-            tid, piece, tids = turns[turn_idx][tok_idx]
-            tok_idx += 1
-            if tok_idx >= len(turns[turn_idx]):
-                turn_idx += 1
-                tok_idx = 0
-            resp = {{"status": "sampled_token", "token_id": tid, "token_piece": piece, "token_ids": tids}}
-        elif op == "consume_token":
-            resp = {{"status": "consumed_token", "token_ids": [int(req["token_id"])]}}
-        else:
-            resp = {{"status": "unknown_op", "op": str(op)}}
-        sys.stdout.write(json.dumps(resp) + "\n")
-        sys.stdout.flush()
-"####
+        r####"[
+    [(74636, " Probe"), (60, "]"), (1000, " Probe outline.\n"), (2000, "inspect rust ast outline"), (93001, "\n</sql>")],
+    [(4310, " Read"), (60, "]"), (1001, " Read stub.\n"), (2001, "fn {fn_name}"), (93001, "\n</sql>")],
+    [(5536, " Result"), (60, "]"), (1002, " Return Wave 0 outline.\n"), (2002, '{{"rows":[{{"fn":"{fn_name}"}}],"summary":"Outline verified."}}'), (93003, "\n</result>")],
+    [(4310, " Read"), (60, "]"), (1003, " Re-read stub in Wave 1.\n"), (2003, "fn {fn_name}"), (93001, "\n</sql>")],
+    [(5536, " Result"), (60, "]"), (1004, " Confirm Wave 1 stub.\n"), (2004, '{{"rows":[{{"fn":"{fn_name}"}}],"summary":"Still verified."}}'), (93003, "\n</result>")],
+]"####
     );
-    std::fs::write(mock_worker.path(), mock_py).unwrap();
-    let cmd = format!("python3 {:?} {:?}", mock_worker.path(), worker_log.path());
-    let mut worker = StdioQwenWorkerClient::spawn_shell(&cmd).unwrap();
+    let mut worker = spawn_scripted_turn_worker(mock_worker.path(), worker_log.path(), &mock_py);
 
     let receipt = run_synth_user_epistemic_episode_with_followups(
         &mut rust_env,
@@ -226,6 +197,10 @@ with open(log_path, "w", encoding="utf-8") as lf:
 
     assert_eq!(receipt.summary.status, SessionOutcomeStatus::Completed);
     assert_eq!(receipt.events.len(), 5);
+    assert!(receipt
+        .events
+        .iter()
+        .all(|event| event.thinking == FIXTURE_THINKING));
     assert_eq!(receipt.events[0].mode, Mode::Probe);
     assert_eq!(receipt.followup_prompts.len(), 1);
     assert_eq!(receipt.followup_event_start_indices, vec![3]);

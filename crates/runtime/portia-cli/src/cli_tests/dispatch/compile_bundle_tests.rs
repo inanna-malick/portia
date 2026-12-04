@@ -70,8 +70,7 @@ fn compile_standalone_sql_plans_from_catalog() {
             serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
         assert_eq!(json["domain_spec"]["d_model"], dim);
         assert_eq!(json["domain_spec"]["target_layer"], layer);
-        let framing = if model == "Qwen/Qwen3.5-0.8B" { "post_think_direct" } else { "pre_think_with_plan" };
-        assert_eq!(json["domain_spec"]["turn_framing"]["kind"], framing);
+        assert_eq!(json["domain_spec"]["turn_framing"]["kind"], "post_think_direct");
         let abstain = json["domain_spec"]["shared_induction_ledges"]
             .as_array()
             .unwrap()

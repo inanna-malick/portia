@@ -565,7 +565,7 @@ fn shared_stdio_worker_handle_multiplexes_kv_slots_and_resolves_venv_and_9b_cart
     std::fs::write(
         &worker_py,
         format!(
-            "import json, pathlib, sys\nlog_p = pathlib.Path({:?})\nslots = {{}}\nfor line in sys.stdin:\n    if not line.strip(): continue\n    req = json.loads(line)\n    with log_p.open('a') as f: f.write(json.dumps(req) + '\\n')\n    slot, op = req.get('kv_slot') or 'default', req.get('op')\n    if op == 'drop_kv_slot':\n        resp = {{'status':'kv_slot_dropped','kv_slot':slot,'existed':slots.pop(slot, None) is not None}}\n    elif op == 'reset_session':\n        slots[slot] = []; resp = {{'status':'prefilled','token_ids':[]}}\n    elif op == 'prefill' and 'token_batches' in req:\n        resp = {{'status':'prefilled', 'token_ids':[tid for batch in req['token_batches'] for tid in batch]}}\n    elif op == 'prefill':\n        tid = 100 + len(slots.setdefault(slot, [])); slots[slot].append(tid)\n        layers = {{'22':{{'pre_mlp':[float(tid)]}}}} if req.get('capture_layers') else {{}}\n        resp = {{'status':'prefilled','token_ids':[tid],'captured_layers':layers}}\n    else:\n        resp = {{'status':'prefilled','token_ids':[]}}\n    print(json.dumps(resp), flush=True)\n",
+            "import json, pathlib, sys\nlog_p = pathlib.Path({:?})\nslots = {{}}\nfor line in sys.stdin:\n    if not line.strip(): continue\n    req = json.loads(line)\n    with log_p.open('a') as f: f.write(json.dumps(req) + '\\n')\n    slot, op = req.get('kv_slot') or 'default', req.get('op')\n    if op == 'drop_kv_slot':\n        resp = {{'status':'kv_slot_dropped','kv_slot':slot,'existed':slots.pop(slot, None) is not None}}\n    elif op == 'reset_session':\n        slots[slot] = []; resp = {{'status':'prefilled','token_ids':[]}}\n    elif op == 'prefill' and 'token_batches' in req:\n        ids = [tid for batch in req['token_batches'] for tid in batch]\n        layers = {{str(l):{{'pre_mlp':[float(ids[-1])]}} for l in req.get('capture_layers', [])}}\n        resp = {{'status':'prefilled', 'token_ids':ids, 'captured_layers':layers, 'top_token_ids':[17]}}\n    elif op == 'prefill':\n        tid = 100 + len(slots.setdefault(slot, [])); slots[slot].append(tid)\n        layers = {{'22':{{'pre_mlp':[float(tid)]}}}} if req.get('capture_layers') else {{}}\n        resp = {{'status':'prefilled','token_ids':[tid],'captured_layers':layers}}\n    else:\n        resp = {{'status':'prefilled','token_ids':[]}}\n    print(json.dumps(resp), flush=True)\n",
             log_file.display().to_string()
         ),
     ).unwrap();
@@ -622,6 +622,13 @@ fn shared_stdio_worker_handle_multiplexes_kv_slots_and_resolves_venv_and_9b_cart
     s1.prefill_token_batches(
         CartridgeBank::Base, PenOwner::PayloadPen, &batches, KvPrefillDisposition::AppendIntraTurnKv,
     ).unwrap();
+    let captured = s1.prefill_token_batches_with_capture(
+        CartridgeBank::Base, PenOwner::HarnessPen, &batches,
+        KvPrefillDisposition::AppendIntraTurnKv, &CaptureRequest::pre_mlp([9]),
+    ).unwrap();
+    assert_eq!(captured.token_ids, [31, 42, 19]);
+    assert_eq!(captured.captured_layers[&LayerIndex(9)].pre_mlp, [19.0]);
+    assert_eq!(captured.top_token_ids, [17]);
     drop(s1);
     assert_eq!(s2.shared_session_count(), 1);
     drop(s2);
@@ -629,7 +636,9 @@ fn shared_stdio_worker_handle_multiplexes_kv_slots_and_resolves_venv_and_9b_cart
     let logged: Vec<serde_json::Value> = std::fs::read_to_string(&log_file)
         .unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     let replay: Vec<_> = logged.iter().filter(|req| req.get("token_batches").is_some()).collect();
-    assert_eq!(replay.len(), 2);
+    assert_eq!(replay.len(), 3);
+    assert_eq!(replay[2]["capture_layers"], serde_json::json!([9]));
+    assert_eq!(replay[2]["token_batches"], serde_json::json!(batches));
     for (req, slot, reset) in [(replay[0], "direct-replay", true), (replay[1], "s-1", false)] {
         assert_eq!(req["token_batches"], serde_json::json!(batches));
         assert_eq!(req["kv_slot"], slot);
@@ -3230,6 +3239,7 @@ mod http_cas_and_resilience_suite {
         let completed = CompletedRelayTurn::<QwenChatMlProtocol> {
             mode: Mode::Probe,
             route: RouteTag::ToDatabase,
+            thinking: String::new(),
             plan: "inspect tables.".to_string(),
             payload: "SHOW TABLES;".to_string(),
             action: TypedTurnAction::ProbeSchema {

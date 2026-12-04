@@ -207,6 +207,7 @@ _PYTHON_RUNTIME = {
     "portia-rpc": {"unit": _CARTRIDGES},
     "portia-runtime": {
         "unit": _ENTRYPOINTS,
+        "episode_calibration_replay_tests": _QWEN + ["//:episode_bf16_fixture"],
         "live_python_inkling_worker_seam": _INKLING,
         "protocol_and_lifecycle_tests": _ENTRYPOINTS,
         "rust_python_wire_roundtrip_proptest": _INKLING,
@@ -277,7 +278,8 @@ def runtime_inputs(package, target_name, kind):
     env = {}
     runner = None
     guest = package == "portia-sandbox" and kind in ["unit", "test"]
-    if python or guest or suite in _PROCESS_SUITES.get(package, []):
+    # Preserve this existing episode suite's libtest and Rayon concurrency.
+    if (python and suite != "episode_calibration_replay_tests") or guest or suite in _PROCESS_SUITES.get(package, []):
         env["RUST_TEST_THREADS"] = "2"
         env["RAYON_NUM_THREADS"] = "2"
     if guest and suite == "guest_framing_and_killpg_proptest":

@@ -1,7 +1,7 @@
 use crate::transcript::sql_highlight::highlight_sql_mixed_lines;
 use crate::{
-    coalesce_cartridge_epochs, summarize_loaded_cartridge_rack, ContextSpanKind, InteractionItem,
-    PenScheduleVerification, TwoPaneTuiState,
+    coalesce_cartridge_epochs, render_two_pane_tui_frame, summarize_loaded_cartridge_rack,
+    ContextSpanKind, InteractionItem, PenScheduleVerification, SidebarMode, TwoPaneTuiState,
 };
 use portia_core::bpe::TOKEN_IM_START;
 use portia_core::relay::{
@@ -35,31 +35,74 @@ fn streaming_turn_starts_pending_transitions_on_finalize_and_rollback_clears_kv_
         other => panic!("expected AssistantTurn, got {other:?}"),
     }
 
+    state.apply_relay_stream_event(
+        0,
+        &RelayStreamEvent::TrunkTokenStepped {
+            phase_after: RelayPhase::ThinkingBody,
+            selected_mode: None,
+            piece: "Transient deliberation".to_string(),
+            span: PenSpanRecord {
+                thinking_budget_forced: false,
+                step_index: 0,
+                phase: RelayPhase::ThinkingBody,
+                pen: PenOwner::PayloadPen,
+                producer_bank: Some(CartridgeBank::ThinkingStance),
+                consumer_bank: CartridgeBank::ThinkingStance,
+                text: "Transient deliberation".to_string(),
+                token_ids: vec![123],
+            },
+            thinking_so_far: "Transient deliberation".to_string(),
+            plan_so_far: String::new(),
+            payload_so_far: String::new(),
+        },
+    );
+    assert!(matches!(
+        state.interactions.last(),
+        Some(InteractionItem::AssistantTurn { thinking, plan, .. })
+            if thinking == "Transient deliberation" && plan.is_empty()
+    ));
+    let frame = render_two_pane_tui_frame(&state, 132, 44, false);
+    assert!(frame.contains("Transient deliberation"), "{frame}");
+    assert!(!frame.contains("[Read]"), "{frame}");
+    state.sidebar_mode = SidebarMode::RawTokenTrace;
+    let frame = render_two_pane_tui_frame(&state, 132, 44, false);
+    assert!(!frame.contains("[OODA: DECIDE]"), "{frame}");
+    state.sidebar_mode = SidebarMode::Hidden;
+
     let partial_span = PenSpanRecord {
         thinking_budget_forced: false,
-        step_index: 0,
-        phase: RelayPhase::ModeLabel,
-        pen: PenOwner::RouterPen,
-        producer_bank: Some(CartridgeBank::OrientTrunk),
-        consumer_bank: CartridgeBank::OrientTrunk,
-        text: " Read]".to_string(),
-        token_ids: vec![4310, 60],
+        step_index: 1,
+        phase: RelayPhase::PlanBody,
+        pen: PenOwner::PayloadPen,
+        producer_bank: Some(CartridgeBank::ModePlan(Mode::Read)),
+        consumer_bank: CartridgeBank::ModePlan(Mode::Read),
+        text: " Partial plan".to_string(),
+        token_ids: vec![456],
     };
     state.apply_relay_stream_event(
         0,
         &RelayStreamEvent::TrunkTokenStepped {
-            phase_after: RelayPhase::PostModePrefill,
+            phase_after: RelayPhase::PlanBody,
             selected_mode: Some(Mode::Read),
-            piece: " Read]".to_string(),
+            piece: " Partial plan".to_string(),
             span: partial_span.clone(),
+            thinking_so_far: "Transient deliberation".to_string(),
             plan_so_far: "Partial plan".to_string(),
-            payload_so_far: "SELECT 1".to_string(),
+            payload_so_far: String::new(),
         },
     );
-    assert!(state.context_spans.iter().any(|s| matches!(
-        s.kind,
-        ContextSpanKind::RelayPenSpan { turn_index: 0, .. }
-    )));
+    assert!(state
+        .context_spans
+        .iter()
+        .any(|s| matches!(s.kind, ContextSpanKind::RelayPenSpan { turn_index: 0, .. })));
+
+    assert!(matches!(
+        state.interactions.last(),
+        Some(InteractionItem::AssistantTurn { thinking, plan, .. })
+            if thinking == "Transient deliberation" && plan == "Partial plan"
+    ));
+    let frame = render_two_pane_tui_frame(&state, 132, 44, false);
+    assert!(frame.contains("[Read] Plan: Partial plan"), "{frame}");
 
     state.rollback_streaming_turn();
     assert!(!state.is_streaming);
@@ -74,6 +117,7 @@ fn streaming_turn_starts_pending_transitions_on_finalize_and_rollback_clears_kv_
     let invalid_completed = CompletedRelayTurn {
         mode: Mode::Read,
         route: Mode::Read.route_tag(),
+        thinking: String::new(),
         plan: "Plan".to_string(),
         payload: "SELECT 1;".to_string(),
         action: TypedTurnAction::ReadQuery {
@@ -98,13 +142,33 @@ fn streaming_turn_starts_pending_transitions_on_finalize_and_rollback_clears_kv_
             phase: RelayPhase::TurnOpenPrefill,
             pen: PenOwner::HarnessPen,
             producer_bank: None,
-            consumer_bank: CartridgeBank::OrientTrunk,
-            text: "<|im_start|>assistant\n<think>\n[MODE:".to_string(),
+            consumer_bank: CartridgeBank::ThinkingStance,
+            text: "<|im_start|>assistant\n<think>\n".to_string(),
             token_ids: vec![1],
         },
         PenSpanRecord {
             thinking_budget_forced: false,
             step_index: 1,
+            phase: RelayPhase::ThinkingBody,
+            pen: PenOwner::PayloadPen,
+            producer_bank: Some(CartridgeBank::ThinkingStance),
+            consumer_bank: CartridgeBank::ThinkingStance,
+            text: "Transient reasoning</think>".to_string(),
+            token_ids: vec![123, portia_core::bpe::TOKEN_THINK_CLOSE],
+        },
+        PenSpanRecord {
+            thinking_budget_forced: false,
+            step_index: 2,
+            phase: RelayPhase::PostThinkingPrefill,
+            pen: PenOwner::HarnessPen,
+            producer_bank: None,
+            consumer_bank: CartridgeBank::OrientTrunk,
+            text: "\n\n[MODE:".to_string(),
+            token_ids: vec![900],
+        },
+        PenSpanRecord {
+            thinking_budget_forced: false,
+            step_index: 3,
             phase: RelayPhase::ModeLabel,
             pen: PenOwner::RouterPen,
             producer_bank: Some(CartridgeBank::OrientTrunk),
@@ -114,7 +178,7 @@ fn streaming_turn_starts_pending_transitions_on_finalize_and_rollback_clears_kv_
         },
         PenSpanRecord {
             thinking_budget_forced: false,
-            step_index: 2,
+            step_index: 4,
             phase: RelayPhase::PostModePrefill,
             pen: PenOwner::HarnessPen,
             producer_bank: None,
@@ -124,7 +188,7 @@ fn streaming_turn_starts_pending_transitions_on_finalize_and_rollback_clears_kv_
         },
         PenSpanRecord {
             thinking_budget_forced: false,
-            step_index: 3,
+            step_index: 5,
             phase: RelayPhase::PlanBody,
             pen: PenOwner::PayloadPen,
             producer_bank: Some(CartridgeBank::Base),
@@ -134,17 +198,17 @@ fn streaming_turn_starts_pending_transitions_on_finalize_and_rollback_clears_kv_
         },
         PenSpanRecord {
             thinking_budget_forced: false,
-            step_index: 4,
+            step_index: 6,
             phase: RelayPhase::PostPlanPrefill,
             pen: PenOwner::HarnessPen,
             producer_bank: None,
             consumer_bank: CartridgeBank::ModePayload(Mode::Read),
-            text: "</think>\n<sql>\n".to_string(),
+            text: "<sql>\n".to_string(),
             token_ids: vec![5],
         },
         PenSpanRecord {
             thinking_budget_forced: false,
-            step_index: 5,
+            step_index: 7,
             phase: RelayPhase::PayloadBody,
             pen: PenOwner::PayloadPen,
             producer_bank: Some(CartridgeBank::ModePayload(Mode::Read)),
@@ -154,7 +218,7 @@ fn streaming_turn_starts_pending_transitions_on_finalize_and_rollback_clears_kv_
         },
         PenSpanRecord {
             thinking_budget_forced: false,
-            step_index: 6,
+            step_index: 8,
             phase: RelayPhase::PayloadBody,
             pen: PenOwner::PayloadPen,
             producer_bank: Some(CartridgeBank::ModePayload(Mode::Read)),
@@ -164,7 +228,7 @@ fn streaming_turn_starts_pending_transitions_on_finalize_and_rollback_clears_kv_
         },
         PenSpanRecord {
             thinking_budget_forced: false,
-            step_index: 7,
+            step_index: 9,
             phase: RelayPhase::TurnComplete,
             pen: PenOwner::HarnessPen,
             producer_bank: None,
@@ -177,6 +241,7 @@ fn streaming_turn_starts_pending_transitions_on_finalize_and_rollback_clears_kv_
     let valid_completed = CompletedRelayTurn {
         mode: Mode::Read,
         route: Mode::Read.route_tag(),
+        thinking: "Transient reasoning".to_string(),
         plan: "Read.".to_string(),
         payload: "SELECT 1;".to_string(),
         action: TypedTurnAction::ReadQuery {

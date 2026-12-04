@@ -324,6 +324,23 @@ fn six_layer_post_capture_places_retained_stages() -> Result<()> {
                 .all(|w| matches!(w.organ(), Organ::ResidualRotation { .. }))
     );
     let physical = &source.fit_evidence.physical_histories;
+    let cold = plan
+        .native_measurement_duties()
+        .into_iter()
+        .find(|leaf| leaf.duty == Some(portia_sql::recipes::SqlMeasurementDuty::ColdUninspectedHeadwind))
+        .context("six-layer plan lacks the cold thinking-entry duty")?;
+    let support = physical.entry_headwind_support.get(&cold.scoped)
+        .context("missing cold entry support")?;
+    for (fold, backgrounds) in [(EvidenceFold::Fit, 4), (EvidenceFold::Guard, 2)] {
+        let counts = support.get(&fold).context("missing cold entry fold")?;
+        ensure!(
+            (counts.failed_worlds, counts.passed_worlds, counts.matched_worlds) == (backgrounds, 0, 0),
+            "{fold:?} cold entry failure, pass and matched world counts"
+        );
+        ensure!(counts.disjoint_background_worlds == backgrounds, "{fold:?} cold control count");
+    }
+    ensure!(!physical.entry_headwinds.contains_key(&cold.scoped));
+    ensure!(!physical.native_cursors.contains_key(&cold.scoped));
     let tape_tokens = physical
         .tapes
         .iter()

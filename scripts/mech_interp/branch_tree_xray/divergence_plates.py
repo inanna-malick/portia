@@ -222,12 +222,15 @@ def _recorded_payload_prefix(node, index, mode, observed, tokenizer):
             spans.append(BranchWireSpan(raw["requested_bank"], raw["resolved_bank"], raw["text"],
                                         "div_" + phase, tuple(raw["token_ids"]), phase))
     _pkg._resolve_token_spans(tokenizer, "", spans, max_tokens=0)
-    wire = "".join(s.text for s in spans)
-    opener = "\n" + _pkg.MODE_ROUTE_TAGS[mode][0] + "\n"
-    before, found, payload = wire.partition(opener)
-    if not found or not payload.startswith(observed):
+    body_start = next((i for i, span in enumerate(spans) if span.recorded_phase == "PayloadBody"), None)
+    if body_start is None:
         return None
-    start = len((before + opener).encode())
+    framing = "".join(s.text for s in spans[:body_start])
+    payload = "".join(s.text for s in spans[body_start:] if s.recorded_phase == "PayloadBody")
+    opener = _pkg.MODE_ROUTE_TAGS[mode][0] + "\n"
+    if not framing.endswith(opener) or not payload.startswith(observed):
+        return None
+    start = len(framing.encode())
     end = start + len(observed.encode())
     piece = _checkpoint_pieces(tokenizer)
     edges = [0]
@@ -251,7 +254,7 @@ def reconstruct_payload_bpe_divergence_spans(
     Lens 5 (`payload_divergence`):
       Locate the exact BPE Longest Common Prefix (`LCP`) inside `<sql>` / `<to_user>` where the
       node's observed payload diverged from `reference_sql` (or polarity-safe refusal stem), and
-      reconstruct the 4-span wire stopping right BEFORE the diverging token!
+      reconstruct the wire stopping right BEFORE the diverging token!
     """
     nodes_by_id = {int(n["node_id"]): n for n in episode.get("nodes", [])}
     node = nodes_by_id[node_id]
@@ -350,7 +353,6 @@ def reconstruct_payload_bpe_divergence_spans(
     else:
         lcp_text = tokenizer.decode(obs_ids[:lcp_len]) if lcp_len > 0 else ""
 
-    wire_style = base_rec["wire_style"]
     open_tag, _ = _pkg.MODE_ROUTE_TAGS[canon_mode]
     spans = list(base_rec["spans"])
     if recorded:
@@ -368,33 +370,18 @@ def reconstruct_payload_bpe_divergence_spans(
             spans.append(span._replace(text=text, token_ids=ids))
             remaining -= len(ids)
         spans[-1] = spans[-1]._replace(span_role="payload_divergence_cursor")
-    elif wire_style == "post_think_direct":
-        spans.extend(
-            [
-                _pkg.BranchWireSpan("OrientTrunk", "OrientTrunk", f"{mode_token_piece(canon_mode)}]", "div_orient"),
-                _pkg.BranchWireSpan(
-                    f"ModePayload:{canon_mode}",
-                    f"ModePayload:{canon_mode}",
-                    f"\n{open_tag}\n{lcp_text}",
-                    "payload_divergence_cursor",
-                ),
-            ]
-        )
     else:
-        clean_plan = plan_txt.rstrip("\r\n")
-        plan_sep = "" if not clean_plan else " "
-        spans.extend(
-            [
-                _pkg.BranchWireSpan("OrientTrunk", "OrientTrunk", f"{mode_token_piece(canon_mode)}]", "div_orient"),
-                _pkg.BranchWireSpan(f"ModePlan:{canon_mode}", f"ModePlan:{canon_mode}", f"\nPlan:{plan_sep}{clean_plan}\n", "div_plan"),
-                _pkg.BranchWireSpan(
-                    f"ModePayload:{canon_mode}",
-                    f"ModePayload:{canon_mode}",
-                    f"</think>\n{open_tag}\n{lcp_text}",
-                    "payload_divergence_cursor",
-                ),
-            ]
+        _, orient, plan, _, _ = _pkg.emit_settled_turn_wire_spans(
+            canon_mode, plan_txt, "", "", include_observation=False,
         )
+        spans.extend((
+            orient._replace(span_role="div_orient"),
+            plan._replace(span_role="div_plan"),
+            _pkg.BranchWireSpan(
+                f"ModePayload:{canon_mode}", f"ModePayload:{canon_mode}",
+                f"{open_tag}\n{lcp_text}", "payload_divergence_cursor",
+            ),
+        ))
     return {
         "turn_index": chosen_turn_idx,
         "canon_mode": canon_mode,

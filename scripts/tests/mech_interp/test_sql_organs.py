@@ -10,7 +10,7 @@ import sys
 import tempfile
 import unittest
 
-from scripts.tests.mech_interp.fixtures.plan import as_sql_plan
+from scripts.tests.mech_interp.fixtures.plan import as_sql_plan, post_think_framing
 from unittest.mock import patch
 
 import torch
@@ -303,12 +303,23 @@ class WireTests(unittest.TestCase):
             merged = tokenizer.convert_tokens_to_ids(piece)
             self.assertIn(merged, tokenizer.encode(path, add_special_tokens=False))
             for span in schedule:
-                if span.role in ('orient', 'plan', 'payload', 'close'):
+                if span.role in ('settled_open', 'orient', 'plan', 'payload', 'close'):
                     self.assertNotIn(merged, ids[span.start:span.stop])
-        for span, mode in zip((span for span in schedule if span.role == 'orient'), ('Probe', 'Probe', 'Read', 'Read'), strict=True):
-            self.assertEqual(ids[span.start:span.marker + 1], tokenizer.encode(wire.TURN_OPEN_PREFILL, add_special_tokens=False))
-            header = [mode_token_piece(mode), ']']
-            self.assertEqual(ids[span.marker + 1:span.stop], tokenizer.convert_tokens_to_ids(header))
+        assistant = [span for span in schedule if span.role not in ('user_prompt', 'tool_obs')]
+        self.assertEqual(len(assistant), 20)
+        for n, mode in enumerate(('Probe', 'Probe', 'Read', 'Read')):
+            opening, orient, plan, payload, close = assistant[5*n:5*n + 5]
+            self.assertEqual([span.role for span in (opening, orient, plan, payload, close)],
+                             ['settled_open', 'orient', 'plan', 'payload', 'close'])
+            self.assertEqual(ids[opening.start:opening.marker + 1],
+                             tokenizer.encode(wire.SETTLED_TURN_OPEN_MODE_FRAMING, add_special_tokens=False))
+            self.assertEqual(opening.marker + 1, orient.start)
+            self.assertEqual(ids[orient.start:orient.stop], tokenizer.convert_tokens_to_ids([mode_token_piece(mode), ']']))
+            self.assertEqual(opening.bank, 'Base')
+            self.assertEqual(orient.bank, 'OrientTrunk')
+            self.assertEqual(plan.bank, f'ModePlan:{mode}')
+            self.assertEqual(payload.bank, f'ModePayload:{mode}')
+            self.assertEqual(close.bank, 'Base')
         owners = [span.bank for span in schedule for _ in ids[span.start:span.stop]]
         close_ids = tokenizer.convert_tokens_to_ids(pieces)
         matches = [index for index in range(len(ids)) if ids[index:index + 3] == close_ids]
@@ -318,6 +329,26 @@ class WireTests(unittest.TestCase):
         for span in (span for span in schedule if span.role == 'plan'):
             self.assertEqual(ids[span.start - 1:span.start + 1], tokenizer.convert_tokens_to_ids([']', '\nPlan:']))
             self.assertEqual(owners[span.start - 1:span.start + 1], ['OrientTrunk', span.bank])
+
+        # Swapping only the opener must leave the sampled mode and the three tail
+        # spans token-identical, including the deliberately straddled SQL closer.
+        prompt = '<|im_start|>user\nRead one row.<|im_end|>\n'
+        tails = []
+        for settled in (False, True):
+            turn = wire.sql_turn('Read', 'Read one row.', 'SELECT 1', settled=settled)
+            turn_ids, turn_spans = wire._token_schedule(tokenizer, prompt + turn, fixture='active/settled',
+                                                         allow_completed_turn=True)
+            opening, orient, plan, payload, close = turn_spans[1:]
+            if settled:
+                self.assertEqual(opening.role, 'settled_open')
+                label_start = orient.start
+            else:
+                self.assertEqual(opening.role, 'think')
+                self.assertEqual(opening.bank, 'ThinkingStance')
+                label_start = orient.marker + 1
+            tails.append([(orient.bank, turn_ids[label_start:orient.stop]),
+                          *((span.bank, turn_ids[span.start:span.stop]) for span in (plan, payload, close))])
+        self.assertEqual(*tails)
 
     def test_observation_boundary_and_standalone_parent_prefix(self):
         tokenizer = fixture_tokenizer()
@@ -491,7 +522,7 @@ class WireTests(unittest.TestCase):
         raw_spans, decisions = [], []
         for world, token in enumerate(targets):
             raw_spans.append(dict(token_ids=[8, token, 5, 6, 4]))
-            tape = dict(turn=[None, None, world, None], result_fork=dict(span=world, token=1),
+            tape = dict(turn=[None, None, None, world, None], result_fork=dict(span=world, token=1),
                         payload=dict(span=world, tokens=[1, 5]),
                         capture_positions=dict(plan_tokens=[2, 3], router_background_count=1, payload_offsets=[0, 3]))
             decision = observed_result(world, 5*world, 5, 5*world + 3, token, [], ('non_empty', 'empty')[world])
@@ -563,7 +594,7 @@ class GateTests(unittest.TestCase):
         readout = dict(name='payload_abstain_refusal_step0', promote_token_id=16928, suppress_token_ids=[0])
         model = SimpleNamespace(get_output_embeddings=lambda: SimpleNamespace(weight=torch.empty(16929, 1)))
         tokenizer = SimpleNamespace(decode=lambda *args, **kwargs: 'Cannot', encode=lambda *args, **kwargs: [16928])
-        plan = dict(shared_induction_ledges=[readout], turn_framing={"kind": "post_think_direct"})
+        plan = dict(shared_induction_ledges=[readout], turn_framing=post_think_framing())
         self.assertEqual(rails.calibration_audit(plan, tokenizer, dict(obligations=[]), model)[0], readout)
         for invalid in ([], -1, [-1], [16929], [1.0], [True], ['2']):
             with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, 'Abstain'):
@@ -789,7 +820,7 @@ class GateTests(unittest.TestCase):
     def test_fresh_plan_freezes_new_recipe_only_on_compatible_capture(self):
         digest = 'ab' * 32
         recipe = dict(scale_tier='mid2b', d_model=2048, target_layer=22, aux_layer=15,
-                      turn_framing={'kind': 'post_think_direct'}, ribbon_bridge={'wires': []})
+                      turn_framing=post_think_framing(), ribbon_bridge={'wires': []})
         original = as_sql_plan(recipe)
         binding = dict(sidecar_rel_path='rows.st', raw_safetensors_sha256=digest, logical_capture_sha256='34' * 32)
         fresh = as_sql_plan(dict(recipe, ribbon_bridge={'wires': ['new']}), sidecar_bindings=[binding])

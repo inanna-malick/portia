@@ -444,6 +444,8 @@ pub struct PrefillReply {
     /// Checkpoint identity measured at the first task prefill, retained for deterministic replay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_family: Option<crate::ModelFamily>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qwen_thinking_tokens: Option<crate::bpe::QwenThinkingTokens>,
     pub token_ids: Vec<u32>,
     #[serde(
         default,

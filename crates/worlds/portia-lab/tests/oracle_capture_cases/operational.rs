@@ -312,7 +312,7 @@ fn assert_receipted_fork(tokenizer: &TokenizerHarness, fork: &Value, arms: &Valu
     assert_eq!(fork["first_differing_token"], offset + first);
     assert_ne!(arms[0]["warrant"], arms[1]["warrant"]);
     assert_eq!(arms[0]["sql"], arms[1]["sql"]);
-    let target: String = tapes[0][span - 4..span]
+    let target: String = tapes[0][span - 5..span]
         .iter()
         .map(|s| s.text.as_str())
         .collect();
@@ -672,7 +672,7 @@ fn schema_disclosure_capture_certifies_first_difference_in_the_describe_body() -
         assert_eq!(arm["target_sql_step"], 1);
         assert_eq!(arm["entry"], "cold");
         let payload = &arm["next_sql_payload"];
-        let spans: [EpisodeWireSpan; 4] = serde_json::from_value(payload["spans"].clone()).unwrap();
+        let spans: [EpisodeWireSpan; 5] = serde_json::from_value(payload["spans"].clone()).unwrap();
         let wire: String = spans.iter().map(|s| s.text.as_str()).collect();
         assert!(wire.contains(payload["sql"].as_str().unwrap()));
         for span in spans {
@@ -733,7 +733,7 @@ fn assert_strict_remittance_arm(
 
     let [original_spans, smaller_spans] = [original, reduced].map(|arm| {
         let history = arm["history_spans"].as_array().unwrap();
-        &history[history.len() - 5..] // four assistant spans plus target tool observation
+        &history[history.len() - 6..] // five assistant spans plus target tool observation
     });
     let wire = |spans: &[Value]| spans.iter().map(remittance_wire).collect::<anyhow::Result<Vec<_>>>();
     assert_eq!(wire(original_spans)?, wire(smaller_spans)?);
@@ -844,8 +844,8 @@ fn remittance_capture_certifies_all_three_pairings_at_cold_and_warm_boundaries(
             let payload = &arm["next_sql_payload"];
             if next.mode == Mode::Read {
                 assert_eq!(payload["sql"], next.payload);
-                let spans: [EpisodeWireSpan; 4] = serde_json::from_value(payload["spans"].clone())?;
-                assert_eq!(spans[2].inferred_mode, Some(Mode::Read));
+                let spans: [EpisodeWireSpan; 5] = serde_json::from_value(payload["spans"].clone())?;
+                assert_eq!(spans[3].inferred_mode, Some(Mode::Read));
                 let mut wire = String::new();
                 for span in spans {
                     assert_eq!(

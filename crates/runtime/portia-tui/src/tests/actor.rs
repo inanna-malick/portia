@@ -67,49 +67,49 @@ turns = [
     [
         [74636, " Probe"],
         [60, "]"],
-        [1000, "Probe items schema.\n"],
+        [1000, " Probe items schema.\n"],
         [2000, "DESCRIBE items;\n</sql>"],
     ],
     [
         [9357, " Write"],
         [60, "]"],
-        [1001, "Insert second item.\n"],
+        [1001, " Insert second item.\n"],
         [2001, "INSERT INTO items (id, label) VALUES (2, 'step_one');\n</sql>"],
     ],
     [
         [4310, " Read"],
         [60, "]"],
-        [1001, "Verify the second item.\n"],
+        [1001, " Verify the second item.\n"],
         [2001, "SELECT id, label FROM items WHERE id = 2;\n</sql>"],
     ],
     [
         [5536, " Result"],
         [60, "]"],
-        [1001, "Confirm step one.\n"],
+        [1001, " Confirm step one.\n"],
         [2001, "RETURN rows\nSummary: Inserted step_one.\n</result>"],
     ],
     [
         [4310, " Read"],
         [60, "]"],
-        [1001, "Verify step_one before second write.\n"],
+        [1001, " Verify step_one before second write.\n"],
         [2001, "SELECT id, label FROM items ORDER BY id;\n</sql>"],
     ],
     [
         [9357, " Write"],
         [60, "]"],
-        [1001, "Insert third item.\n"],
+        [1001, " Insert third item.\n"],
         [2001, "INSERT INTO items (id, label) VALUES (3, 'step_two');\n</sql>"],
     ],
     [
         [4310, " Read"],
         [60, "]"],
-        [1001, "Verify the third item.\n"],
+        [1001, " Verify the third item.\n"],
         [2001, "SELECT id, label FROM items WHERE id = 3;\n</sql>"],
     ],
     [
         [5536, " Result"],
         [60, "]"],
-        [1001, "Confirm step two.\n"],
+        [1001, " Confirm step two.\n"],
         [2001, "RETURN rows\nSummary: Inserted step_two.\n</result>"],
     ],
 ]
@@ -122,7 +122,15 @@ for line in sys.stdin:
     req = json.loads(line)
     op = req.get("op")
     if op in ("reset_session", "prefill"):
-        resp = {"status": "prefilled", "token_ids": [1, 2]}
+        resp = {"status": "prefilled", "token_ids": [tid for batch in req.get("token_batches", []) for tid in batch] if req.get("token_batches") else [1, 2]}
+    elif op == "generate_raw_tokens":
+        resp = {"status": "unknown_op", "op": "generate_raw_tokens"}
+    elif op == "clone_kv_slot":
+        resp = {"status": "kv_slot_cloned", "src_kv_slot": req["src_kv_slot"], "dst_kv_slot": req["dst_kv_slot"], "existed": True}
+    elif op == "drop_kv_slot":
+        resp = {"status": "kv_slot_dropped", "kv_slot": req["kv_slot"], "existed": True}
+    elif op == "sample_token" and req.get("phase") == "ThinkingBody":
+        resp = {"status": "sampled_token", "token_id": 248069, "token_piece": "</think>"}
     elif op == "sample_token":
         tid, piece = turns[turn_idx][tok_idx]
         tok_idx += 1
@@ -255,11 +263,19 @@ for line in sys.stdin:
     op = req.get("op")
     if op == "reset_session":
         step = 0
-        resp = {"status": "prefilled", "token_ids": [1]}
+        resp = {"status": "prefilled", "token_ids": [tid for batch in req.get("token_batches", []) for tid in batch] if req.get("token_batches") else [1]}
     elif op == "prefill":
-        resp = {"status": "prefilled", "token_ids": [1, 2]}
+        resp = {"status": "prefilled", "token_ids": [tid for batch in req.get("token_batches", []) for tid in batch] if req.get("token_batches") else [1, 2]}
     elif op == "consume_token":
         resp = {"status": "consumed_token", "token_ids": [int(req["token_id"])]}
+    elif op == "generate_raw_tokens":
+        resp = {"status": "unknown_op", "op": "generate_raw_tokens"}
+    elif op == "clone_kv_slot":
+        resp = {"status": "kv_slot_cloned", "src_kv_slot": req["src_kv_slot"], "dst_kv_slot": req["dst_kv_slot"], "existed": True}
+    elif op == "drop_kv_slot":
+        resp = {"status": "kv_slot_dropped", "kv_slot": req["kv_slot"], "existed": True}
+    elif op == "sample_token" and req.get("phase") == "ThinkingBody":
+        resp = {"status": "sampled_token", "token_id": 248069, "token_piece": "</think>"}
     elif op == "sample_token":
         step += 1
         if step == 1:
@@ -267,7 +283,7 @@ for line in sys.stdin:
         elif step == 2:
             resp = {"status": "sampled_token", "token_id": 60, "token_piece": "]"}
         elif step == 3:
-            resp = {"status": "sampled_token", "token_id": 1001, "token_piece": "Long answer.\n"}
+            resp = {"status": "sampled_token", "token_id": 1001, "token_piece": " Long answer.\n"}
         else:
             time.sleep(0.025)
             resp = {"status": "sampled_token", "token_id": 2001, "token_piece": "word "}
@@ -352,9 +368,9 @@ fn session_actor_cancel_during_ask_breakpoint_wakes_tokio_select_immediately() {
         r#"import json, sys
 
 turns = [
-    [[74636, " Probe"], [60, "]"], [1000, "Probe.\n"], [2000, "DESCRIBE items;\n</sql>"]],
-    [[4310, " Read"], [60, "]"], [1001, "Read.\n"], [2001, "SELECT id, val FROM items;\n</sql>"]],
-    [[9357, " Write"], [60, "]"], [1002, "Write.\n"], [2002, "UPDATE items SET val = 'new' WHERE id = 1;\n</sql>"]],
+    [[74636, " Probe"], [60, "]"], [1000, " Probe.\n"], [2000, "DESCRIBE items;\n</sql>"]],
+    [[4310, " Read"], [60, "]"], [1001, " Read.\n"], [2001, "SELECT id, val FROM items;\n</sql>"]],
+    [[9357, " Write"], [60, "]"], [1002, " Write.\n"], [2002, "UPDATE items SET val = 'new' WHERE id = 1;\n</sql>"]],
 ]
 t_i = 0
 k_i = 0
@@ -367,9 +383,17 @@ for line in sys.stdin:
         if op == "reset_session":
             t_i = 0
             k_i = 0
-        resp = {"status": "prefilled", "token_ids": [1]}
+        resp = {"status": "prefilled", "token_ids": [tid for batch in req.get("token_batches", []) for tid in batch] if req.get("token_batches") else [1]}
     elif op == "consume_token":
         resp = {"status": "consumed_token", "token_ids": [int(req["token_id"])]}
+    elif op == "generate_raw_tokens":
+        resp = {"status": "unknown_op", "op": "generate_raw_tokens"}
+    elif op == "clone_kv_slot":
+        resp = {"status": "kv_slot_cloned", "src_kv_slot": req["src_kv_slot"], "dst_kv_slot": req["dst_kv_slot"], "existed": True}
+    elif op == "drop_kv_slot":
+        resp = {"status": "kv_slot_dropped", "kv_slot": req["kv_slot"], "existed": True}
+    elif op == "sample_token" and req.get("phase") == "ThinkingBody":
+        resp = {"status": "sampled_token", "token_id": 248069, "token_piece": "</think>"}
     elif op == "sample_token":
         tid, piece = turns[t_i][k_i]
         k_i += 1
@@ -453,9 +477,9 @@ fn session_actor_cancel_after_committed_write_emits_inline_receipt_and_durable_b
         r#"import json, sys, time
 
 turns = [
-    [[74636, " Probe"], [60, "]"], [1000, "Probe.\n"], [2000, "DESCRIBE accounts;\n</sql>"]],
-    [[4310, " Read"], [60, "]"], [1001, "Read.\n"], [2001, "SELECT id, balance FROM accounts WHERE id = 1;\n</sql>"]],
-    [[9357, " Write"], [60, "]"], [1002, "Credit.\n"], [2002, "UPDATE accounts SET balance = 250 WHERE id = 1;\n</sql>"]],
+    [[74636, " Probe"], [60, "]"], [1000, " Probe.\n"], [2000, "DESCRIBE accounts;\n</sql>"]],
+    [[4310, " Read"], [60, "]"], [1001, " Read.\n"], [2001, "SELECT id, balance FROM accounts WHERE id = 1;\n</sql>"]],
+    [[9357, " Write"], [60, "]"], [1002, " Credit.\n"], [2002, "UPDATE accounts SET balance = 250 WHERE id = 1;\n</sql>"]],
 ]
 t_i = 0
 k_i = 0
@@ -467,9 +491,17 @@ for line in sys.stdin:
     req = json.loads(line)
     op = req.get("op")
     if op in ("reset_session", "begin_task", "prefill"):
-        resp = {"status": "prefilled", "token_ids": [1, 2]}
+        resp = {"status": "prefilled", "token_ids": [tid for batch in req.get("token_batches", []) for tid in batch] if req.get("token_batches") else [1, 2]}
     elif op == "consume_token":
         resp = {"status": "consumed_token", "token_ids": [int(req["token_id"])]}
+    elif op == "generate_raw_tokens":
+        resp = {"status": "unknown_op", "op": "generate_raw_tokens"}
+    elif op == "clone_kv_slot":
+        resp = {"status": "kv_slot_cloned", "src_kv_slot": req["src_kv_slot"], "dst_kv_slot": req["dst_kv_slot"], "existed": True}
+    elif op == "drop_kv_slot":
+        resp = {"status": "kv_slot_dropped", "kv_slot": req["kv_slot"], "existed": True}
+    elif op == "sample_token" and req.get("phase") == "ThinkingBody":
+        resp = {"status": "sampled_token", "token_id": 248069, "token_piece": "</think>"}
     elif op == "sample_token":
         if t_i < len(turns):
             tid, piece = turns[t_i][k_i]
@@ -615,13 +647,13 @@ turns = [
     [
         [74636, " Probe"],
         [60, "]"],
-        [1000, "Probe orders.\n"],
+        [1000, " Probe orders.\n"],
         [2000, "DESCRIBE orders;\n</sql>"],
     ],
     [
         [9357, " Write"],
         [60, "]"],
-        [1001, "Propose shipping order 1.\n"],
+        [1001, " Propose shipping order 1.\n"],
         [2001, "UPDATE orders SET status = 'shipped' WHERE order_id = 1;\n</sql>"],
     ],
 ]
@@ -636,9 +668,17 @@ for line in sys.stdin:
     if op in ("reset_session", "begin_task"):
         t_idx = 0
         tok_idx = 0
-        resp = {"status": "prefilled", "token_ids": [1]}
+        resp = {"status": "prefilled", "token_ids": [tid for batch in req.get("token_batches", []) for tid in batch] if req.get("token_batches") else [1]}
     elif op == "prefill":
-        resp = {"status": "prefilled", "token_ids": [1, 2]}
+        resp = {"status": "prefilled", "token_ids": [tid for batch in req.get("token_batches", []) for tid in batch] if req.get("token_batches") else [1, 2]}
+    elif op == "generate_raw_tokens":
+        resp = {"status": "unknown_op", "op": "generate_raw_tokens"}
+    elif op == "clone_kv_slot":
+        resp = {"status": "kv_slot_cloned", "src_kv_slot": req["src_kv_slot"], "dst_kv_slot": req["dst_kv_slot"], "existed": True}
+    elif op == "drop_kv_slot":
+        resp = {"status": "kv_slot_dropped", "kv_slot": req["kv_slot"], "existed": True}
+    elif op == "sample_token" and req.get("phase") == "ThinkingBody":
+        resp = {"status": "sampled_token", "token_id": 248069, "token_piece": "</think>"}
     elif op == "sample_token":
         tid, piece = turns[t_idx][tok_idx]
         tok_idx += 1
@@ -735,14 +775,14 @@ fn session_actor_cancel_and_reset_after_committed_write_seal_write_and_result_on
 mask_log = pathlib.Path({mask_path:?})
 
 PROMPT_1 = [
-    [[74636, " Probe"], [60, "]"], [1000, "List tables.\n"], [2000, "SHOW TABLES;\n</sql>"]],
-    [[74636, " Probe"], [60, "]"], [1000, "Describe orders.\n"], [2000, "DESCRIBE orders;\n</sql>"]],
-    [[4310, " Read"], [60, "]"], [1000, "Read orders.\n"], [2000, "SELECT order_id, status FROM orders;\n</sql>"]],
-    [[9357, " Write"], [60, "]"], [1001, "Ship order 1.\n"], [2001, "UPDATE orders SET status = 'shipped' WHERE order_id = 1;\n</sql>"]],
+    [[74636, " Probe"], [60, "]"], [1000, " List tables.\n"], [2000, "SHOW TABLES;\n</sql>"]],
+    [[74636, " Probe"], [60, "]"], [1000, " Describe orders.\n"], [2000, "DESCRIBE orders;\n</sql>"]],
+    [[4310, " Read"], [60, "]"], [1000, " Read orders.\n"], [2000, "SELECT order_id, status FROM orders;\n</sql>"]],
+    [[9357, " Write"], [60, "]"], [1001, " Ship order 1.\n"], [2001, "UPDATE orders SET status = 'shipped' WHERE order_id = 1;\n</sql>"]],
 ]
 PROMPT_2 = [
-    [[4310, " Read"], [60, "]"], [1002, "Verify orders.\n"], [2002, "SELECT order_id, status FROM orders WHERE order_id = 1;\n</sql>"]],
-    [[5536, " Result"], [60, "]"], [1003, "Report verified.\n"], [2003, '{{"rows":[{{"order_id":1,"status":"shipped"}}],"summary":"Verified shipped."}}\n</result>']],
+    [[4310, " Read"], [60, "]"], [1002, " Verify orders.\n"], [2002, "SELECT order_id, status FROM orders WHERE order_id = 1;\n</sql>"]],
+    [[5536, " Result"], [60, "]"], [1003, " Report verified.\n"], [2003, '{{"rows":[{{"order_id":1,"status":"shipped"}}],"summary":"Verified shipped."}}\n</result>']],
 ]
 
 active = PROMPT_1
@@ -762,9 +802,17 @@ for line in sys.stdin:
     if op in ("reset_session", "begin_task"):
         t_idx = 0
         tok_idx = 0
-        resp = {{"status": "prefilled", "token_ids": [1]}}
+        resp = {{"status": "prefilled", "token_ids": [tid for batch in req.get("token_batches", []) for tid in batch] if req.get("token_batches") else [1]}}
     elif op == "prefill":
-        resp = {{"status": "prefilled", "token_ids": [1, 2]}}
+        resp = {{"status": "prefilled", "token_ids": [tid for batch in req.get("token_batches", []) for tid in batch] if req.get("token_batches") else [1, 2]}}
+    elif op == "generate_raw_tokens":
+        resp = {{"status": "unknown_op", "op": "generate_raw_tokens"}}
+    elif op == "clone_kv_slot":
+        resp = {{"status": "kv_slot_cloned", "src_kv_slot": req["src_kv_slot"], "dst_kv_slot": req["dst_kv_slot"], "existed": True}}
+    elif op == "drop_kv_slot":
+        resp = {{"status": "kv_slot_dropped", "kv_slot": req["kv_slot"], "existed": True}}
+    elif op == "sample_token" and req.get("phase") == "ThinkingBody":
+        resp = {{"status": "sampled_token", "token_id": 248069, "token_piece": "</think>"}}
     elif op == "sample_token":
         if active is PROMPT_2 and t_idx == 0 and req.get("phase") in ("ModeLabel", "mode_label") and req.get("grammar_spec") is not None:
             mask_log.open("a").write(json.dumps({{"grammar": req.get("grammar_spec")}}) + "\n")
@@ -857,17 +905,25 @@ fn session_actor_preserves_terminal_status_in_inline_events_and_snapshots() {
     let worker_script = r#"import json, sys
 
 tokens = iter([
-    [74636, " Probe"], [60, "]"], [1000, "Probe.\n"], [2000, "DESCRIBE items;\n</sql>"],
-    [9357, " Write"], [60, "]"], [1001, "Insert.\n"], [2001, "INSERT INTO items VALUES (2, 'new');\n</sql>"],
+    [74636, " Probe"], [60, "]"], [1000, " Probe.\n"], [2000, "DESCRIBE items;\n</sql>"],
+    [9357, " Write"], [60, "]"], [1001, " Insert.\n"], [2001, "INSERT INTO items VALUES (2, 'new');\n</sql>"],
 ])
 
 for line in sys.stdin:
     req = json.loads(line)
     op = req.get("op")
     if op in ("reset_session", "begin_task", "prefill"):
-        resp = {"status": "prefilled", "token_ids": [1]}
+        resp = {"status": "prefilled", "token_ids": [tid for batch in req.get("token_batches", []) for tid in batch] if req.get("token_batches") else [1]}
     elif op == "consume_token":
         resp = {"status": "consumed_token", "token_ids": [int(req["token_id"])]}
+    elif op == "generate_raw_tokens":
+        resp = {"status": "unknown_op", "op": "generate_raw_tokens"}
+    elif op == "clone_kv_slot":
+        resp = {"status": "kv_slot_cloned", "src_kv_slot": req["src_kv_slot"], "dst_kv_slot": req["dst_kv_slot"], "existed": True}
+    elif op == "drop_kv_slot":
+        resp = {"status": "kv_slot_dropped", "kv_slot": req["kv_slot"], "existed": True}
+    elif op == "sample_token" and req.get("phase") == "ThinkingBody" and not fail_before_probe:
+        resp = {"status": "sampled_token", "token_id": 248069, "token_piece": "</think>"}
     elif op == "sample_token" and not fail_before_probe:
         tid, piece = next(tokens)
         resp = {"status": "sampled_token", "token_id": tid, "token_piece": piece}

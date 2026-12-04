@@ -114,11 +114,11 @@ fn tui_word_wrap_ooda_stage_rendering_and_conversational_vs_write_confirm() {
     assert_eq!(tui_state.latest_write_confirm_state(), WriteConfirmState::Ready);
 
     let formatted_repl = format_human_readable_session_events(&events);
-    assert!(formatted_repl.contains("├─ [OODA: ORIENT] Mode: Read (route: <sql>)"));
+    assert!(formatted_repl.contains("├─ [OODA: DECIDE] Mode: Read (route: <sql>)"));
     assert!(formatted_repl.contains("├─ [OODA: DECIDE] Plan: Inspect chamonix-2026 batch row"));
     assert!(formatted_repl.contains("├─ [OODA: ACT -> sql] SQL Read:"));
     assert!(formatted_repl.contains("├─ [OODA: OBSERVE <- DB] 1 row(s):"));
-    assert!(formatted_repl.contains("├─ [OODA: ORIENT] Mode: Write · Confirmed (route: <sql>)"));
+    assert!(formatted_repl.contains("├─ [OODA: DECIDE] Mode: Write · Confirmed (route: <sql>)"));
     assert!(formatted_repl.contains("├─ [OODA: ACT -> sql] SQL Write:"));
     assert!(formatted_repl.contains("├─ [OODA: OBSERVE <- DB] Applied (1 row(s) updated)"));
     assert!(formatted_repl.contains("╰─ [OODA: Result -> result] Assistant:"));
@@ -132,8 +132,8 @@ fn tui_word_wrap_ooda_stage_rendering_and_conversational_vs_write_confirm() {
             "missing [OODA: INQUIRE] at width {width}"
         );
         assert!(
-            plain.contains("[OODA: ORIENT] Mode: Read (route: <sql>)"),
-            "missing [OODA: ORIENT] Mode: Read at width {width}"
+            plain.contains("[OODA: DECIDE] Mode: Read (route: <sql>)"),
+            "missing [OODA: DECIDE] Mode: Read at width {width}"
         );
         assert!(
             plain.contains("[OODA: DECIDE] Plan:"),
@@ -148,8 +148,8 @@ fn tui_word_wrap_ooda_stage_rendering_and_conversational_vs_write_confirm() {
             "missing [OODA: ACT -> sql] at width {width}"
         );
         assert!(
-            plain.contains("[OODA: ORIENT] Mode: Write · Confirm Breakpoint"),
-            "missing [OODA: ORIENT] Mode: Write · Confirm Breakpoint at width {width}"
+            plain.contains("[OODA: DECIDE] Mode: Write · Confirm Breakpoint"),
+            "missing [OODA: DECIDE] Mode: Write · Confirm Breakpoint at width {width}"
         );
         assert!(
             plain.contains("Out-of-Context Write Confirmation (ALLOW | DENY | REVISE)"),

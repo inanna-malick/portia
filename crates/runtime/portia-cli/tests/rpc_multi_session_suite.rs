@@ -23,7 +23,7 @@ if PID_LOG:
 
 def turn(mode_tid, mode_str, plan_tid, plan, pay_tid, payload, close_tag):
     return [(mode_tid, f" {mode_str}", [mode_tid]), (60, "]", [60]),
-            (plan_tid, f"{plan}\n", [plan_tid, 198]), (pay_tid, payload, [pay_tid]),
+            (plan_tid, f" {plan}\n", [plan_tid, 198]), (pay_tid, payload, [pay_tid]),
             (198, f"\n{close_tag}", [198, 523])]
 
 WALLETS_ASK_TASK = [
@@ -90,15 +90,25 @@ for line in sys.stdin:
         st["turn_idx"] = st["tok_idx"] = 0
         if op == "reset_session":
             st["tids"] = []
-        resp = {"status": "prefilled", "token_ids": []}
+        resp = {"status": "prefilled", "token_ids": [tid for batch in req.get("token_batches", []) for tid in batch] if req.get("token_batches") else []}
     elif op == "prefill":
         if req.get("reset_kv"):
             st["tids"] = []
-        batch = [slot_base + 1, slot_base + 2, slot_base + 3]
+        batch = [tid for row in req.get("token_batches", []) for tid in row]
+        if not batch:
+            batch = [slot_base + 1, slot_base + 2, slot_base + 3]
         st["tids"].extend(batch)
         resp = {"status": "prefilled", "token_ids": batch}
         if cap_layers:
             resp["captured_layers"] = {str(l): {"pre_mlp": [3.0, 4.0]} for l in cap_layers}
+    elif op == "generate_raw_tokens":
+        resp = {"status": "unknown_op", "op": "generate_raw_tokens"}
+    elif op == "clone_kv_slot":
+        src, dst = req["src_kv_slot"], req["dst_kv_slot"]
+        slot_state(dst)["tids"] = slot_state(src)["tids"].copy()
+        resp = {"status": "kv_slot_cloned", "src_kv_slot": src, "dst_kv_slot": dst, "existed": True}
+    elif op == "sample_token" and req.get("phase") == "ThinkingBody":
+        resp = {"status": "sampled_token", "token_id": 248069, "token_piece": "</think>"}
     elif op == "sample_token":
         script = st["script"]
         t_i, k_i = st["turn_idx"], st["tok_idx"]

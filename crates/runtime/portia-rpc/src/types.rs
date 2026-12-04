@@ -73,6 +73,7 @@ pub struct PendingOodaTask {
     pub machine: EpisodeMachine<DriverObservation>,
     pub db_version_before: u64,
     pub recorded_span_cursor: usize,
+    pub settled_span_cursor: usize,
     pub task_mounted_banks: Vec<String>,
 }
 
@@ -275,6 +276,8 @@ pub struct SessionTurnTraceEntry {
     pub turn_index: usize,
     pub mode: WireModeLabel,
     pub route: WireRouteOpenTag,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub thinking: String,
     pub plan: String,
     pub payload: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -311,6 +314,7 @@ impl SessionTurnTraceEntry {
             turn_index,
             mode: WireModeLabel(ev.mode),
             route: WireRouteOpenTag(ev.route),
+            thinking: ev.thinking.clone(),
             plan: ev.plan.trim().to_string(),
             payload: ev.payload.trim().to_string(),
             result: match &ev.action {

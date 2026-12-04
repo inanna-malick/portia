@@ -108,6 +108,7 @@ where
                         tui.finalize_streaming_assistant_turn(ui_turn_index, completed);
                         on_tui_frame(tui);
                     }
+                    EpisodeStreamEvent::TurnSettled { .. } => {}
                     EpisodeStreamEvent::TurnExecuted {
                         ui_turn_index,
                         event,

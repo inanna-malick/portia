@@ -209,7 +209,8 @@ def _sql_recipe(
             "mode_readout_mixes": {},
         },
         "turn_framing": {
-            "kind": "pre_think_with_plan",
+            "kind": "post_think_direct",
+            "readonly_plan_step0_diode": None,
             "step_zero_induction_ledges": [],
             "step_zero_obligation_diodes": [],
             "sentence_period_diode": {

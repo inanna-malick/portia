@@ -457,22 +457,7 @@ pub fn sql_circuit_plan_from_capture_json(
     if let Some(width) = geometry_width {
         ensure!(width == d_model, "capture width {width} disagrees with checkpoint width {d_model}");
     }
-    let family = checkpoint.topology.compatibility.canonical_model_family();
-    let mut style = super::resolve_recipe_wire_style(Some(family));
-    if !spec.capture_row_banks.is_empty()
-        && !spec
-            .capture_row_banks
-            .iter()
-            .any(|b| matches!(b.0, portia_core::CartridgeBank::ModePlan(_)))
-    {
-        style = portia_core::QwenTurnWireStyle::PostThinkDirect;
-    }
-    if let Some(old) = &recorded_plan {
-        style = match old.turn_framing {
-            super::TurnFramingRecipe::PreThinkWithPlan(_) => portia_core::QwenTurnWireStyle::PreThinkWithPlan,
-            super::TurnFramingRecipe::PostThinkDirect {} => portia_core::QwenTurnWireStyle::PostThinkDirect,
-        };
-    }
+    let style = portia_core::QwenTurnWireStyle::PostThinkDirect;
     let effective = captured_tokenizer.as_ref().and_then(|source| source.captured.as_deref()).unwrap_or(&checkpoint.tokenizer);
     let mut plan = super::elaborate_sql_scale_circuit_plan(
         effective,

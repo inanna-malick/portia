@@ -117,19 +117,37 @@ if "-o" in sys.argv:
         print(json.dumps(intent), file=log)
     pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_text(json.dumps({"utterance": intent}))
     sys.exit()
+closing_label = False
 for line in sys.stdin:
     req = json.loads(line)
     op = req["op"]
-    response = {"status": "prefilled", "token_ids": [i for batch in req.get("token_batches", []) for i in batch] or [1]}
-    if op == "runtime_metadata":
+    if op == "reset_session":
+        closing_label = False
+        response = {"status": "prefilled", "token_ids": [1]}
+    elif op in ("prefill", "prefill_untraced", "begin_task"):
+        response = {"status": "prefilled", "token_ids": [i for batch in req.get("token_batches", []) for i in batch] or [1]}
+    elif op == "runtime_metadata":
         response = {"status": "runtime_metadata", "available_banks": [], "provenance": {"requested_model": "Qwen/Qwen3.5-0.8B-Base", "cartridge_mounted": False}}
+    elif op == "clone_kv_slot":
+        response = {"status": "kv_slot_cloned", "src_kv_slot": req["src_kv_slot"], "dst_kv_slot": req["dst_kv_slot"], "existed": True}
+    elif op == "drop_kv_slot":
+        response = {"status": "kv_slot_dropped", "kv_slot": req["kv_slot"], "existed": True}
     elif op == "consume_token":
         response = {"status": "consumed_token", "token_ids": [req["token_id"]]}
     elif op == "sample_token":
         phase = str(req.get("phase")).lower()
-        token, piece, ids = (22041, " Hold]", [22041, 60]) if phase in ("mode_label", "modelabel") else (
-            (198, "Stop.\n", [198]) if phase in ("planbody", "plan_body") else (151668, "Hold.\n</to_user>", [151668]))
-        response = {"status": "sampled_token", "token_id": token, "token_piece": piece, "token_ids": ids}
+        if phase == "thinkingbody":
+            token, piece = 248069, "</think>"
+        elif phase in ("mode_label", "modelabel"):
+            token, piece = (60, "]") if closing_label else (22041, " Hold")
+            closing_label = not closing_label
+        elif phase in ("planbody", "plan_body"):
+            token, piece = 198, " Stop.\n"
+        else:
+            token, piece = 151668, "Hold.\n</to_user>"
+        response = {"status": "sampled_token", "token_id": token, "token_piece": piece, "token_ids": [token]}
+    else:
+        response = {"status": "unknown_op", "op": str(op)}
     print(json.dumps(response), flush=True)
 "#)?;
     fs::set_permissions(&transport, fs::Permissions::from_mode(0o755))?;

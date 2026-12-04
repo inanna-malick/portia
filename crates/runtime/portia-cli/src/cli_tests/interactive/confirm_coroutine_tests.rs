@@ -44,6 +44,7 @@ fn universal_write_confirmation_and_yolo_bypass_across_driver_and_tui() {
         turn_index: 0,
         mode: Mode::Read,
         route: Mode::Read.route_tag(),
+        thinking: String::new(),
         plan: "Read all rows in alpine_levain_campaigns.".to_string(),
         payload: "SELECT * FROM alpine_levain_campaigns;".to_string(),
         result: None,
@@ -168,6 +169,7 @@ fn boyd_ooda_coroutine_loop_effects_and_write_confirm_trace_rendering() {
         turn_index: 0,
         mode: Mode::Write,
         route: Mode::Write.route_tag(),
+        thinking: String::new(),
         plan: "Update campaign 102 altitude_m to 2600.".to_string(),
         payload: upd_sql.to_string(),
         result: None,
@@ -187,7 +189,7 @@ fn boyd_ooda_coroutine_loop_effects_and_write_confirm_trace_rendering() {
     );
 
     let gui_frame = render_two_pane_tui_frame(&tui_gui, 200, 50, false);
-    assert!(gui_frame.contains("[OODA: ORIENT] Mode: Write · Confirm Breakpoint (route: <sql>)"));
+    assert!(gui_frame.contains("[OODA: DECIDE] Mode: Write · Confirm Breakpoint (route: <sql>)"));
     assert!(gui_frame.contains("Out-of-Context Write Confirmation (ALLOW | DENY | REVISE)"));
     assert!(gui_frame.contains("vetoed by operator"));
     assert!(gui_frame.contains("Write/Ask/Result sealed"));

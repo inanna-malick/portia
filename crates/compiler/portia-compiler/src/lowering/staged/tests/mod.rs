@@ -18,7 +18,7 @@ use std::{collections::BTreeSet, fs};
 const BANK: CartridgeBank = CartridgeBank::ThinkingStance;
 const NAMES: [&str; 4] = [
     "cold_uninspected_headwind",
-    "warm_prior_thought_headwind",
+    "distractor_carryover_headwind",
     "release_runaway_thought",
     "fisher",
 ];

@@ -24,7 +24,7 @@ pub fn build_right_context_window_lines(
                 .color(Color::Magenta)
                 .weight(Weight::Bold),
             MixedTextContent::new(format!(
-                "({}) | Tokens: {} | Swaps: {}",
+                "({}) | Trace tokens: {} | Swaps: {}",
                 scale.format_architecture_summary(),
                 state.total_context_tokens,
                 state.cartridge_switch_count

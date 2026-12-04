@@ -547,6 +547,7 @@ impl InklingExoIsaProtocol {
         Ok(CompletedRelayTurn {
             mode: output.channel,
             route: output.channel,
+            thinking: output.orient_thinking_md,
             plan: combined_plan,
             payload: output.raw_payload.clone(),
             action: ExoIsaTurnAction {

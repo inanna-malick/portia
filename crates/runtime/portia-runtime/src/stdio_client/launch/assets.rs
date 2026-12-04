@@ -154,6 +154,18 @@ pub fn find_worker_cartridge_path(
     }
 }
 
+// The three byte-frozen Base artifacts are provenance inputs, not automatic mounts.
+fn auto_sql_cartridge_lookup(family: &ModelFamily) -> SqlCartridgeLookup {
+    use portia_core::{QwenScaleBand, QwenTuningVariant};
+    match family {
+        ModelFamily::Qwen3_5 {
+            scale: QwenScaleBand::B0_8 | QwenScaleBand::B2 | QwenScaleBand::B4,
+            variant: QwenTuningVariant::Base,
+        } => SqlCartridgeLookup::ShippedOnly,
+        _ => SqlCartridgeLookup::IncludeUserInstalled,
+    }
+}
+
 pub(super) fn resolve_worker_cartridge_path_from_spec(
     roots: &[PathBuf],
     model: &str,
@@ -184,7 +196,7 @@ pub(super) fn resolve_worker_cartridge_path_from_spec(
         }
         CartridgeRequestSpec::AutoDefaultForModel => {
             if let Some(filename) = family.as_ref().and_then(|f| {
-                f.default_sql_cartridge_filename(SqlCartridgeLookup::IncludeUserInstalled)
+                f.default_sql_cartridge_filename(auto_sql_cartridge_lookup(f))
             }) {
                 if let Some(found) = roots.iter()
                     .map(|root| root.join("artifacts").join(filename))
@@ -193,7 +205,8 @@ pub(super) fn resolve_worker_cartridge_path_from_spec(
                     return Ok(Some(found));
                 }
             }
-            if is_inkling_model_identifier(&normalized_model)
+            if family.as_ref().is_some_and(|f| auto_sql_cartridge_lookup(f) == SqlCartridgeLookup::ShippedOnly)
+                || is_inkling_model_identifier(&normalized_model)
                 || family.as_ref().is_some_and(ModelFamily::is_inkling)
                 || is_local_inkling_checkpoint_dir(Path::new(&normalized_model))
             {
@@ -226,10 +239,11 @@ pub fn resolve_default_cartridge_label_for_model(model: &str, cartridge: &Cartri
     let normalized = normalize_model_identifier(model);
     let family = resolve_model_family(&normalized, None).ok().flatten();
     if let Some(default_file) = family.as_ref().and_then(|f| {
-        f.default_sql_cartridge_filename(SqlCartridgeLookup::IncludeUserInstalled)
+        f.default_sql_cartridge_filename(auto_sql_cartridge_lookup(f))
     }) {
         format!("{default_file} (default)")
-    } else if is_inkling_model_identifier(&normalized)
+    } else if family.as_ref().is_some_and(|f| auto_sql_cartridge_lookup(f) == SqlCartridgeLookup::ShippedOnly)
+        || is_inkling_model_identifier(&normalized)
         || family.as_ref().is_some_and(ModelFamily::is_inkling)
     {
         "none (Base W_0, default)".to_string()

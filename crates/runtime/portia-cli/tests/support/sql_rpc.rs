@@ -24,6 +24,8 @@ impl SqlRpcClient {
                 "--stdio",
                 "--default-model",
                 "0.8b-base",
+                "--default-cartridge",
+                cart_08b.to_str().unwrap(),
                 "--worker-cmd",
                 &worker_cmd,
             ])

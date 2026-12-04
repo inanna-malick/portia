@@ -383,8 +383,7 @@ mod tests {
             let mut spans = valid.clone();
             match mutate {
                 0 => {
-                    spans[i].text = portia_core::QwenTurnWireStyle::PreThinkWithPlan
-                        .turn_open_prefill()
+                    spans[i].text = portia_core::relay::SETTLED_TURN_OPEN_MODE_FRAMING
                         .to_owned()
                 }
                 1 => {

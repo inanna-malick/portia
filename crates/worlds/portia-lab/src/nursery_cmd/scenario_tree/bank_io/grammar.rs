@@ -48,7 +48,7 @@ impl ReferenceSqlGrammar {
         step: &ReferenceTurnStep,
     ) -> Result<()> {
         let (_, closing) =
-            portia_core::relay::format_assistant_turn_payload_framing("", step.mode, "");
+            portia_core::relay::format_assistant_turn_payload_framing("", step.mode, "", "");
         let body = format!("{}{closing}", step.payload);
         let GrammarCartridgeSpec::LarkGrammar(source) = driver.payload_grammar_spec(step.mode)? else {
             bail!("expected a mounted {:?} grammar", step.mode);

@@ -5,7 +5,7 @@ use super::sql_highlight::{
     build_write_confirm_card_lines, format_clean_result_blocks, format_user_prose_blocks,
     strip_wire_route_tags,
 };
-use super::{normalize_plan_text, TranscriptLine};
+use super::{append_thinking_lines, normalize_plan_text, TranscriptLine};
 use crate::state::{InteractionItem, TwoPaneTuiState};
 use iocraft::prelude::{Color, MixedTextContent, Weight};
 use portia_core::Mode;
@@ -78,11 +78,16 @@ pub(super) fn build_ooda_trace_lines(
             InteractionItem::AssistantTurn {
                 turn_index,
                 mode,
+                thinking,
                 plan,
                 payload,
                 result,
                 ..
             } => {
+                append_thinking_lines(&mut out, "├─ [OODA: ORIENT] Thinking: ", thinking);
+                if state.undecided_turn == Some(*turn_index) {
+                    continue;
+                }
                 let route_name = mode
                     .route_tag()
                     .open_tag()
@@ -91,12 +96,12 @@ pub(super) fn build_ooda_trace_lines(
                 let (orient_txt, orient_col) = match (*mode, &step_effect) {
                     (Mode::Write, CoroutineStepEffect::SuspendForGuiChoice { .. }) => (
                         format!(
-                            "├─ [OODA: ORIENT] Mode: Write · Confirm Breakpoint (route: <{route_name}>)"
+                            "├─ [OODA: DECIDE] Mode: Write · Confirm Breakpoint (route: <{route_name}>)"
                         ),
                         Color::Yellow,
                     ),
                     (Mode::Ask, _) => (
-                        format!("├─ [OODA: ORIENT] Mode: Ask (route: <{route_name}>)"),
+                        format!("├─ [OODA: DECIDE] Mode: Ask (route: <{route_name}>)"),
                         Color::Cyan,
                     ),
                     (
@@ -106,7 +111,7 @@ pub(super) fn build_ooda_trace_lines(
                         | CoroutineStepEffect::SuspendForGuiChoice { .. },
                     ) => (
                         format!(
-                            "├─ [OODA: ORIENT] Mode: {} (route: <{route_name}>)",
+                            "├─ [OODA: DECIDE] Mode: {} (route: <{route_name}>)",
                             mode.as_str()
                         ),
                         Color::Magenta,

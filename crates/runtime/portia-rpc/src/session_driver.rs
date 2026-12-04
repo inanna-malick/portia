@@ -6,7 +6,7 @@ use portia_core::relay::{CompletedRelayTurn, RelayStreamEvent};
 use portia_core::{CartridgeBank, SessionInterruptReply};
 use portia_runtime::{
     attach_session_error, emit_session_outcome_stderr, summarize_session_outcome, AskWidgetKind,
-    EpisodeConfig, EpisodeMachine, EpisodeStreamEvent, EpisodeYield, EpistemicDomainEnv,
+    EpisodeConfig, EpisodeMachine, EpisodeStreamEvent, EpisodeWireSpan, EpisodeYield, EpistemicDomainEnv,
     RunCompletionState, SessionRunError, SessionSummaryReceipt, StdioQwenWorkerClient,
     WarmKvSessionState,
 };
@@ -61,6 +61,7 @@ fn format_diagnostic_trace<E: EpistemicDomainEnv<Observation = DriverObservation
     err: &anyhow::Error,
     pending_generated: Option<CompletedRelayTurn>,
     partial_turn: &[RelayStreamEvent],
+    settled_spans: &[EpisodeWireSpan],
 ) -> serde_json::Value {
     let legal_modes = env.legal_modes().ok();
     let run_err = err
@@ -75,8 +76,10 @@ fn format_diagnostic_trace<E: EpistemicDomainEnv<Observation = DriverObservation
                 |e| serde_json::to_value(e).unwrap_or_default(),
             ),
             "legal_modes": legal_modes,
+            "settled_spans": settled_spans,
             "generated_turn": {
                 "mode": gen_turn.mode,
+                "thinking": gen_turn.thinking,
                 "plan": gen_turn.plan,
                 "payload": gen_turn.payload,
                 "action": gen_turn.action,
@@ -111,6 +114,7 @@ struct TurnTrace<'a> {
     db_version: u64,
     partial: Vec<RelayStreamEvent>,
     generated: Option<CompletedRelayTurn>,
+    settled_spans: Vec<EpisodeWireSpan>,
     requested_banks: Vec<CartridgeBank>,
     records: Vec<Result<serde_json::Value>>,
 }
@@ -132,6 +136,7 @@ impl TurnTrace<'_> {
                 self.active_turn = *turn_index;
                 self.partial.clear();
                 self.generated = None;
+                self.settled_spans.clear();
             }
             EpisodeStreamEvent::RelayEvent { event, .. } => self.partial.push((*event).clone()),
             EpisodeStreamEvent::TurnGenerated {
@@ -153,6 +158,9 @@ impl TurnTrace<'_> {
                 self.requested_banks = spans.iter().map(|span| span.requested_bank).collect();
                 self.generated = Some((*completed).clone());
             }
+            EpisodeStreamEvent::TurnSettled { settled_spans, .. } => {
+                self.settled_spans.extend_from_slice(settled_spans);
+            }
             EpisodeStreamEvent::TurnExecuted {
                 turn_index,
                 event,
@@ -167,6 +175,7 @@ impl TurnTrace<'_> {
                         event,
                         turn,
                         &self.requested_banks,
+                        &self.settled_spans,
                         *observation_span,
                     ));
                 }
@@ -238,6 +247,7 @@ pub fn drive_sql_session<E: EpistemicDomainEnv<Observation = DriverObservation> 
         db_version: initial_db_version,
         partial: Vec::new(),
         generated: None,
+        settled_spans: Vec::new(),
         requested_banks: Vec::new(),
         records: Vec::new(),
     };
@@ -278,6 +288,7 @@ pub fn drive_sql_session<E: EpistemicDomainEnv<Observation = DriverObservation> 
                         &error,
                         trace.generated.take(),
                         &trace.partial,
+                        &trace.settled_spans,
                     );
                     return with_cleanup(
                         Err(error),

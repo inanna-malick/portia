@@ -138,6 +138,7 @@ impl<P: WireProtocol, T: CoalgebraDomainEnv<P>> EpisodeEnvCoalgebra<P> for T {
 #[derive(Debug, Clone)]
 pub struct EpisodeLedger<P: WireProtocol = QwenChatMlProtocol, Obs = ()> {
     pub config: EpisodeConfig,
+    pub qwen_thinking_tokens: Option<portia_core::bpe::QwenThinkingTokens>,
     pub kv_has_tool_obs: bool,
     pub bank_resolution: BankResolutionPolicy,
     pub turn_index: usize,
@@ -164,6 +165,7 @@ impl<P: WireProtocol, Obs> EpisodeLedger<P, Obs> {
         bank_resolution: BankResolutionPolicy,
     ) -> Self {
         Self {
+            qwen_thinking_tokens: None,
             kv_has_tool_obs: config.initial_kv_has_tool_obs(),
             config,
             bank_resolution,
@@ -179,7 +181,8 @@ impl<P: WireProtocol, Obs> EpisodeLedger<P, Obs> {
 
 impl<P: WireProtocol, Obs: PartialEq> PartialEq for EpisodeLedger<P, Obs> {
     fn eq(&self, other: &Self) -> bool {
-        self.bank_resolution == other.bank_resolution
+        self.qwen_thinking_tokens == other.qwen_thinking_tokens
+            && self.bank_resolution == other.bank_resolution
             && self.kv_has_tool_obs == other.kv_has_tool_obs
             && self.turn_index == other.turn_index
             && self.turn_tokens_generated == other.turn_tokens_generated

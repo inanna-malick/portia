@@ -95,17 +95,17 @@ fn recorded_manifest_aliases_match_and_unknown_labels_require_the_mismatch_overr
 }
 
 #[test]
-fn cartridge_lookup_distinguishes_bundled_files_from_installable_names() {
+fn archive_filenames_are_available_only_for_user_installs() {
     use portia_core::{ModelFamily, SqlCartridgeLookup::{IncludeUserInstalled, ShippedOnly}};
-    for (family, filename, shipped) in [
-        ("08b-base", "08b_base", true), ("2b-base", "2b_base", true),
-        ("4b-base", "4b_base", true), ("9b-base", "9b_base", false),
-        ("08b", "08b", false), ("2b", "2b", false), ("4b", "4b", false), ("9b", "9b", false),
+    for (family, filename) in [
+        ("08b-base", "08b_base"), ("2b-base", "2b_base"),
+        ("4b-base", "4b_base"), ("9b-base", "9b_base"),
+        ("08b", "08b"), ("2b", "2b"), ("4b", "4b"), ("9b", "9b"),
     ] {
         let family: ModelFamily = family.parse().unwrap();
         let filename = format!("portia_v3_unified_cartridge_{filename}.json");
         assert_eq!(family.default_sql_cartridge_filename(IncludeUserInstalled), Some(filename.as_str()));
-        assert_eq!(family.default_sql_cartridge_filename(ShippedOnly), shipped.then_some(filename.as_str()));
+        assert_eq!(family.default_sql_cartridge_filename(ShippedOnly), None);
     }
     for family in ["27b", "qwen3-4b", "inkling", "acme/LocalCheckpoint"] {
         let family: ModelFamily = family.parse().unwrap();

@@ -431,7 +431,10 @@ proptest! {
         // Drive pure TurnCoalgebraStep<QwenChatMlProtocol> and count grammar mounts per phase.
         let mut step = QwenChatMlProtocol::begin_turn_coalgebra(policy.clone(), &spec, None, portia_sql_types::lexer::sql_has_unclosed_quote);
         let mut grammar_mounts_by_phase: BTreeMap<String, usize> = BTreeMap::new();
-        let mut sample_queue = Vec::new();
+        let mut sample_queue = vec![
+            (99, "Consider the available evidence.\n".to_string()),
+            (portia_core::bpe::TOKEN_THINK_CLOSE, "</think>".to_string()),
+        ];
         sample_queue.push((100, format!(" {}", mode.as_str())));
         sample_queue.push((TOKEN_CLOSE_BRACKET, "]".to_string()));
         sample_queue.push((3001, " Verify schema".to_string()));
@@ -451,6 +454,7 @@ proptest! {
                 TurnCoalgebraStep::Prefill { req, cont } => {
                     let tids: Vec<u32> = req.chunk.as_str().bytes().take(4).map(u32::from).collect();
                     step = cont.resume(PrefillReply {
+                        qwen_thinking_tokens: None,
                         model_family: None,
                         token_ids: tids,
                         captured_layers: BTreeMap::new(),
@@ -482,6 +486,7 @@ proptest! {
         };
 
         // Grammar must be mounted ONCE on ModeLabel, ONCE on PlanBody, ONCE on PayloadBody!
+        prop_assert_eq!(grammar_mounts_by_phase.get("ThinkingBody"), Some(&1));
         prop_assert_eq!(grammar_mounts_by_phase.get("ModeLabel"), Some(&1));
         prop_assert_eq!(grammar_mounts_by_phase.get("PlanBody"), Some(&1));
         prop_assert_eq!(grammar_mounts_by_phase.get("PayloadBody"), Some(&1));
@@ -508,6 +513,8 @@ proptest! {
             norm.as_str().bytes().take(4).map(u32::from).collect()
         }).expect("machine complete");
 
+        prop_assert_eq!(coalgebra_completed.thinking.as_str(), "Consider the available evidence.\n");
+        prop_assert_eq!(coalgebra_completed.plan.as_str(), "Verify schema carefully.");
         prop_assert_eq!(coalgebra_completed, imperative_completed);
         prop_assert!(
             INKLING_UNPADDED_VOCAB_SIZE > INKLING_NATURAL_VOCAB_LIMIT as usize

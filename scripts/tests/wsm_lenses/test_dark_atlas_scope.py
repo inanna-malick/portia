@@ -386,7 +386,7 @@ class TestDarkAtlasScope(unittest.TestCase):
                 {
                     "episode_index": 0,
                     "tree_id": "eval_atlas_test_000",
-                    "wire_style": "pre_think_with_plan",
+                    "wire_style": "post_think_direct",
                     "nodes": [
                         {
                             "node_id": 0,
@@ -398,6 +398,7 @@ class TestDarkAtlasScope(unittest.TestCase):
                             "user_prompt": "Show items.",
                             "turns": [
                                 {
+                                    "thinking": "I need the schema.\n",
                                     "plan": "Probe.",
                                     "action": {"mode": "probe", "sql": "SHOW TABLES;"},
                                     "observation": obs_ok,
@@ -420,6 +421,7 @@ class TestDarkAtlasScope(unittest.TestCase):
                             "inherited_history": [{"request": "Show items.", "turns": []}],
                             "turns": [
                                 {
+                                    "thinking": "The update is valid.\n",
                                     "plan": "Write.",
                                     "action": {"mode": "write", "sql": "UPDATE t SET x=1;", "resolution": "committed"},
                                     "observation": obs_ok,
@@ -444,6 +446,7 @@ class TestDarkAtlasScope(unittest.TestCase):
                             "inherited_history": [{"request": "Show items.", "turns": []}],
                             "turns": [
                                 {
+                                    "thinking": "No matching row was found.\n",
                                     "plan": "Return empty.",
                                     "action": {"mode": "result", "payload": {"rows": [], "summary": "None"}},
                                     "observation": obs_ok,
@@ -472,7 +475,9 @@ class TestDarkAtlasScope(unittest.TestCase):
         # Extract effective W_U of toy_qwen and the real L03 (Full-GQA) pre-MLP Fail-minus-Pass contrast
         # projected strictly into Omega_dark(top-8) so L03.SLOT#00 genuinely misfires on n=2 vs n=1!
         from mech_interp.branch_tree_xray import _capture_cursor_pre_mlp_states, reconstruct_node_lineage_spans
-        from mech_interp.model_hooks import _get_norm_multiplier, _get_unembedding_and_final_norm
+        from mech_interp.model_hooks import (
+            _get_norm_eps, _get_norm_multiplier, _get_unembedding_and_final_norm, apply_exact_rmsnorm,
+        )
 
         w_u_toy, fn_toy = _get_unembedding_and_final_norm(toy_qwen)
         ep0 = report["episodes"][0]
@@ -490,13 +495,25 @@ class TestDarkAtlasScope(unittest.TestCase):
             final_norm_weight=fn_toy,
         )
         dark_dir_slot = dark_dir_slot / torch.linalg.norm(dark_dir_slot)
-        if float(torch.dot(dark_dir_slot, h_fail_init[3].to(dtype=torch.float64)).item()) < 0.0:
-            dark_dir_slot = -dark_dir_slot
-        gamma_l3 = _get_norm_multiplier(
-            toy_qwen.model.layers[3].post_attention_layernorm, 32, torch.device("cpu"), model=toy_qwen
-        ).to(dtype=torch.float64)
-        wg_misfire = (24.0 * dark_dir_slot / gamma_l3.clamp(min=0.05)).tolist()
-        wu_misfire = wg_misfire
+        norm = toy_qwen.model.layers[3].post_attention_layernorm
+        gamma_l3 = _get_norm_multiplier(norm, 32, torch.device("cpu"), model=toy_qwen)
+        eps = _get_norm_eps(norm, model=toy_qwen)
+        gate = 24.0 * dark_dir_slot / gamma_l3.clamp(min=0.05)
+        x_pass = apply_exact_rmsnorm(h_pass_init[3], gamma_l3, eps).double()
+        x_fail = apply_exact_rmsnorm(h_fail_init[3], gamma_l3, eps).double()
+
+        def activation_delta(row):
+            g_pass, g_fail = row @ x_pass, row @ x_fail
+            return (torch.nn.functional.silu(g_fail) * g_fail -
+                    torch.nn.functional.silu(g_pass) * g_pass).item()
+
+        # Choose the gate polarity that gives a substantial activation difference,
+        # then direct the up row so the failure has the greater signed activation.
+        gate = max((gate, -gate), key=lambda row: abs(activation_delta(row)))
+        delta = activation_delta(gate)
+        self.assertNotEqual(delta, 0.0)
+        wg_misfire = gate.tolist()
+        wu_misfire = (gate if delta > 0 else -gate).tolist()
 
         # Make L03.SLOT#00 push strongly NEGATIVE on (pos_tok_id=6 - neg_tok_id=5), i.e., toward neg_tok_id=5!
         fake_mode_ids = {k: i + 1 for i, k in enumerate(("Probe", "Read", "Ask", "Write", "Result", "Abstain"))}

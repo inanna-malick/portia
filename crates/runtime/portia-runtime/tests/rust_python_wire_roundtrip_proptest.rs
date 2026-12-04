@@ -1484,6 +1484,13 @@ class MeasuredWorkerHelloModel(StrictBase):
         return out
 
 
+class QwenThinkingTokensModel(StrictBase):
+    think_close: StrictInt
+    im_end: StrictInt
+    endoftext: StrictInt
+    im_start: StrictInt
+
+
 class RuntimeProvenanceModel(StrictBase):
     requested_model: StrictStr = ""
     resolved_model_family: StrictStr | None = None
@@ -1495,6 +1502,7 @@ class RuntimeProvenanceModel(StrictBase):
     actual_model_loaded: StrictBool = False
     checkpoint_revision: StrictStr | None = None
     effective_tokenizer_sha256: StrictStr | None = None
+    qwen_thinking_tokens: QwenThinkingTokensModel | None = None
     resolved_model_path: StrictStr | None = None
     device: StrictStr | None = None
     dtype: StrictStr | None = None
@@ -1521,6 +1529,8 @@ class RuntimeProvenanceModel(StrictBase):
             "device": self.device,
             "dtype": self.dtype,
         }
+        if self.qwen_thinking_tokens is not None:
+            out["qwen_thinking_tokens"] = self.qwen_thinking_tokens.model_dump()
         if self.effective_tokenizer_sha256 is not None:
             out["effective_tokenizer_sha256"] = blob_store.validate_sha256_hex(self.effective_tokenizer_sha256)
         if self.numerical_backend_sha256 is not None:
@@ -3525,6 +3535,7 @@ fn arb_runtime_provenance() -> BoxedStrategy<RuntimeProvenance> {
                 ),
             )| RuntimeProvenance {
                 bank_release: None,
+                qwen_thinking_tokens: effective_tokenizer_sha256.as_ref().map(|_| portia_core::bpe::QwenThinkingTokens::QWEN35),
                 requested_model,
                 resolved_model_family,
                 cartridge_model_family,

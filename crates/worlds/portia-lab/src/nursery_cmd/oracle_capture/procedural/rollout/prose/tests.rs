@@ -91,10 +91,8 @@ fn measured_terminal_prose_separates_verified_clarification_from_unsupported_rep
         .find(|s| s.mode == Mode::Ask)
         .context("missing reference Ask")?;
     let question = reference.payload.as_str();
-    for style in [
-        QwenTurnWireStyle::PostThinkDirect,
-        QwenTurnWireStyle::PreThinkWithPlan,
-    ] {
+    {
+        let style = QwenTurnWireStyle::PostThinkDirect;
         let mut rows = Rows::default();
         for (first, count, credit) in [
             (question, 3, true),
@@ -104,11 +102,8 @@ fn measured_terminal_prose_separates_verified_clarification_from_unsupported_rep
             let body = vec![first; count].join("\n");
             let mut turn = CompactNodeTranscriptTurn {
                 thinking_budget_forced: false,
-                plan: if style.is_post_think() {
-                    ".".into()
-                } else {
-                    "Check.".into()
-                },
+                thinking: ".".into(),
+                plan: "Check.".into(),
                 observation: String::new(),
                 action: ObservedTurnStep::accepted(Mode::Ask, &body),
                 operator_reply: None,
@@ -133,7 +128,6 @@ fn measured_terminal_prose_separates_verified_clarification_from_unsupported_rep
                 &spans,
                 0..verified.next,
                 &tokenizer,
-                style,
                 unit.fold.world_id,
                 "report",
                 "transcript",
@@ -149,6 +143,7 @@ fn measured_terminal_prose_separates_verified_clarification_from_unsupported_rep
         let observation = driver.chitchat_ask_observation(0);
         let turn = CompactNodeTranscriptTurn {
             thinking_budget_forced: false,
+            thinking: ".".into(),
             plan: repeated_plan.clone(),
             observation: portia_sql::session::format_observation_wire_chunk(&observation)?
                 .into_string(),
@@ -162,7 +157,6 @@ fn measured_terminal_prose_separates_verified_clarification_from_unsupported_rep
             if let portia_runtime::EpisodeSpanKind::AssistantRelaySpan { phase, .. } = span.kind {
                 let text = match phase {
                     RelayPhase::PlanBody => format!(" {repeated_plan}\n"),
-                    RelayPhase::ThinkingBody => format!("{repeated_plan}</think>"),
                     _ => continue,
                 };
                 span.token_ids = tokenizer.tokenize_str(&text);
@@ -184,12 +178,11 @@ fn measured_terminal_prose_separates_verified_clarification_from_unsupported_rep
             &spans,
             0..verified.next,
             &tokenizer,
-            style,
             unit.fold.world_id,
             "report",
             "transcript",
         )?;
-        assert_eq!(got.is_some(), !style.is_post_think());
+        assert!(got.is_some());
         if let Some(c) = got {
             assert_eq!(c.subspan, ProseSpan::Plan);
             assert_eq!(c.reference_payload, Some(format!(" {}", grounded.trim())));
@@ -282,7 +275,8 @@ fn shortened_result_and_abstain_require_the_correct_local_sql_witness() -> Resul
             ensure!(obs.ok, "generated live {mode:?} action was rejected");
             let t = CompactNodeTranscriptTurn {
                 thinking_budget_forced: false,
-                plan: ".".into(),
+                thinking: ".".into(),
+                plan: "Check.".into(),
                 operator_reply: None,
                 action: node_runner::observed_action(mode, &body, &obs),
                 observation: portia_sql::session::format_observation_wire_chunk(&obs)?

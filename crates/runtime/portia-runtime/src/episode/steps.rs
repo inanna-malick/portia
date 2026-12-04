@@ -8,7 +8,7 @@ use super::relay_driver::record_relay_turn;
 use super::types::{EpisodeStreamEvent, EpisodeYield, SessionResetPolicy};
 use super::{EpisodeMachine, EpisodePhase};
 use crate::env::{
-    AskChitchatPolicy, AskWidgetKind, CachedTurnGrammar, EpistemicDomainEnv, EpisodeObservation,
+    AskChitchatPolicy, AskWidgetKind, CachedTurnGrammar, EpisodeObservation, EpistemicDomainEnv,
     TurnStepDisposition,
 };
 use crate::error::{Result, RuntimeError};
@@ -17,6 +17,143 @@ use crate::wire::{partition_task_prompt_prefill_spans, EpisodeSpanKind, EpisodeW
 use portia_core::relay::protocol::QwenChatMlProtocol;
 use portia_core::{CartridgeBank, KvPrefillDisposition, Mode, PenOwner, PrefillSegmentKind};
 use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Owns the isolated recurrent state until a complete settled turn is resident.
+pub(super) struct PreTurnSnapshot<'a, W: WorkerTransport + ?Sized> {
+    worker: &'a mut W,
+    slots: Option<(String, String)>,
+}
+
+impl<'a, W: WorkerTransport + ?Sized> PreTurnSnapshot<'a, W> {
+    pub(super) fn new(worker: &'a mut W) -> Self {
+        Self {
+            worker,
+            slots: None,
+        }
+    }
+
+    pub(super) fn worker(&mut self) -> &mut W {
+        self.worker
+    }
+
+    pub(super) fn begin(&mut self, turn_index: usize) -> Result<()> {
+        if self.slots.is_some() {
+            return Err(RuntimeError::invalid_transition(
+                "previous turn snapshot is still armed",
+            ));
+        }
+        let active = self.worker.active_kv_slot_id().to_owned();
+        let snapshot = format!("{active}.__pre_turn_{turn_index}_{}", uuid::Uuid::new_v4());
+        let cloned = self.worker.clone_kv_slot(&active, &snapshot).inspect_err(|_| {
+            // A lost acknowledgment can leave the worker holding a completed clone.
+            let _ = self.worker.drop_kv_slot(&snapshot);
+        })?;
+        if !cloned {
+            return Err(RuntimeError::invalid_transition(format!(
+                "cannot snapshot absent KV slot {active}"
+            )));
+        }
+        self.slots = Some((active, snapshot));
+        Ok(())
+    }
+
+    fn restore(&mut self) -> Result<()> {
+        let (active, snapshot) = self
+            .slots
+            .as_ref()
+            .ok_or_else(|| RuntimeError::invalid_transition("missing pre-turn snapshot"))?;
+        let restored = match self.worker.clone_kv_slot(snapshot, active) {
+            Err(RuntimeError::SlotPoisoned { .. }) if self.worker.active_kv_slot_id() == active => {
+                // The physical worker refuses to overwrite a poisoned destination.
+                // Reset only this active slot; the pre-turn clone owns independent tensors.
+                self.worker.reset_session()?;
+                self.worker.clone_kv_slot(snapshot, active)?
+            }
+            outcome => outcome?,
+        };
+        if !restored {
+            return Err(RuntimeError::invalid_transition(format!(
+                "cannot restore absent KV snapshot {snapshot}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn release(&mut self) -> Result<()> {
+        if let Some((_, snapshot)) = &self.slots {
+            if !self.worker.drop_kv_slot(snapshot)? {
+                return Err(RuntimeError::invalid_transition(format!(
+                    "cannot release absent KV snapshot {snapshot}"
+                )));
+            }
+            self.slots = None;
+        }
+        Ok(())
+    }
+
+    pub(super) fn rollback(&mut self) -> Result<()> {
+        if self.slots.is_some() {
+            self.restore()?;
+            self.release()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_cancelled(
+        &mut self,
+        cancellation: Option<(&AtomicBool, usize)>,
+    ) -> Result<()> {
+        if let Some((_, tokens_generated)) = cancellation.filter(|(flag, _)| flag.load(Ordering::SeqCst)) {
+            self.rollback()?;
+            return Err(SessionRunError::Cancelled {
+                tokens_generated,
+                phase_at_cancel: "TurnComplete".into(),
+            }.into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn settle(
+        &mut self,
+        turn_index: usize,
+        mode: Mode,
+        records: &[portia_core::relay::PenSpanRecord],
+        cancellation: Option<(&AtomicBool, usize)>,
+    ) -> Result<[EpisodeWireSpan; 5]> {
+        let policy = self.worker.bank_resolution_policy();
+        let mut settled =
+            crate::wire::fold_settled_turn_from_recorded_spans(turn_index, mode, records, &policy)?;
+        self.restore()?;
+        let append = KvPrefillDisposition::AppendIntraTurnKv;
+        settled[0].token_ids = self
+            .worker
+            .prefill_untraced(
+                CartridgeBank::Base,
+                PenOwner::HarnessPen,
+                settled[0].to_wire_chunk(),
+                append,
+            )?
+            .token_ids;
+        if settled[0].token_ids.is_empty() {
+            return Err(RuntimeError::invalid_transition(
+                "settled turn opener lacks acknowledged token IDs",
+            ));
+        }
+        crate::wire::replay_wire_spans_into_worker(self.worker, &settled[1..], append)?;
+        self.check_cancelled(cancellation)?;
+        self.release()?;
+        Ok(settled)
+    }
+}
+
+impl<W: WorkerTransport + ?Sized> Drop for PreTurnSnapshot<'_, W> {
+    fn drop(&mut self) {
+        if self.slots.is_some() {
+            let _ = self.restore();
+            let _ = self.release();
+        }
+    }
+}
 
 impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
     pub(super) fn prefill_task_open<E, W>(
@@ -67,7 +204,7 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
                 seg.kv_disposition,
                 &self.config.capture,
             )?;
-            self.spans.push(EpisodeWireSpan {
+            self.record_shared_prefill(EpisodeWireSpan {
                 thinking_budget_forced: false,
                 kind,
                 pen: PenOwner::HarnessPen,
@@ -79,7 +216,7 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
                 token_ids: out.token_ids,
                 captured_layers: out.captured_layers,
                 captured_sites: out.captured_sites,
-            });
+            })?;
         }
         on_event(EpisodeStreamEvent::UserPromptPrefilled {
             ui_turn_index: self.config.base_ui_turn_index,
@@ -116,13 +253,13 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
             ui_turn_index: ui_turn_idx,
         });
         let grammar = CachedTurnGrammar::new(env)?;
-        let wire_style = worker.provenance().qwen_turn_wire_style();
+        let mut snapshot = PreTurnSnapshot::new(worker);
+        snapshot.begin(ui_turn_idx)?;
         let first_relay_span = self.spans.len();
-        let completed = match record_relay_turn(
-            worker,
+        let (completed, tokens_generated) = match record_relay_turn(
+            snapshot.worker(),
             ui_turn_idx,
             self.config.decode_policy,
-            wire_style,
             &grammar,
             &self.config.capture,
             cancel_requested,
@@ -140,6 +277,7 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
                 self.phase = EpisodePhase::Finished {
                     completion: RunCompletionState::Errored,
                 };
+                snapshot.rollback()?;
                 return Err(err);
             }
         };
@@ -149,6 +287,8 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
             completed: &completed,
             spans: &self.spans[first_relay_span..],
         });
+        let cancellation = cancel_requested.map(|flag| (flag, tokens_generated));
+        snapshot.check_cancelled(cancellation)?;
         if let Err(cycle_err) = self.cycles.observe(
             completed.mode,
             &completed.payload,
@@ -159,9 +299,19 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
             self.phase = EpisodePhase::Finished {
                 completion: RunCompletionState::Errored,
             };
+            snapshot.rollback()?;
             return Err(cycle_err.into());
         }
 
+        let settled = snapshot.settle(ui_turn_idx, completed.mode, &completed.spans, cancellation)?;
+        let settled_start = self.settled_spans.len();
+        self.settled_spans.extend(settled);
+        on_event(EpisodeStreamEvent::TurnSettled {
+            turn_index: turn_idx,
+            ui_turn_index: ui_turn_idx,
+            settled_spans: &self.settled_spans[settled_start..],
+        });
+        drop(snapshot);
         let disp = env.classify_step_disposition(completed.mode, &completed.payload);
         let suspend_widget = match (&disp, self.config.ask_chitchat_policy) {
             (TurnStepDisposition::SuspendForAsk { widget, .. }, _) => Some(widget.clone()),
@@ -248,6 +398,7 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
         self.events.push(SessionEvent {
             mode: completed.mode,
             route: completed.route,
+            thinking: completed.thinking,
             plan: completed.plan,
             payload: completed.payload,
             action: resolved_action,
@@ -307,7 +458,7 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
             KvPrefillDisposition::AppendIntraTurnKv,
             &self.config.capture,
         )?;
-        self.spans.push(EpisodeWireSpan {
+        self.record_shared_prefill(EpisodeWireSpan {
             thinking_budget_forced: false,
             kind: EpisodeSpanKind::ToolObservation {
                 turn_index: ui_turn_index,
@@ -323,7 +474,7 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
             token_ids: out.token_ids,
             captured_layers: out.captured_layers,
             captured_sites: out.captured_sites,
-        });
+        })?;
         self.kv_has_tool_obs = true;
         Ok(())
     }

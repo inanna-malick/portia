@@ -175,6 +175,9 @@ def attribute_upstream_to_neuron_receptor(
     cand_b_id: Optional[int] = None,
     top_k_neurons: int = 25,
     raw_token_cache: Optional[Dict[Tuple[int, int, int], Tuple[List[str], List[str]]]] = None,
+    *,
+    input_ids_override: Optional[Sequence[int]] = None,
+    flow_ids_override: Optional[Sequence[int]] = None,
 ) -> ReceptorAttributionReport:
     """
     Exact 2-Hop Upstream Receptor Attribution (`attribute_upstream_to_neuron_receptor`):
@@ -189,12 +192,14 @@ def attribute_upstream_to_neuron_receptor(
     aid = int(cand_a_id) if cand_a_id is not None else scorer.wait_tok_id
     bid = int(cand_b_id) if cand_b_id is not None else scorer.think_end_tok_id
 
-    enc = scorer.tokenizer(
-        full_text, return_tensors="pt", add_special_tokens=False
-    ).to(scorer.device)
-    seq_len = int(enc.input_ids.shape[1])
-    t = max(0, min(int(token_pos), seq_len - 1))
-    ids_trunc = enc.input_ids[:, : t + 1]
+    def ids_for(text, recorded):
+        if recorded is not None:
+            return torch.tensor([list(recorded)], device=scorer.device, dtype=torch.long)
+        return scorer.tokenizer(text, return_tensors="pt", add_special_tokens=False).to(scorer.device).input_ids
+
+    ids = ids_for(full_text, input_ids_override)
+    t = max(0, min(int(token_pos), ids.shape[1] - 1))
+    ids_trunc = ids[:, : t + 1]
 
     max_hook_layer = (
         max(1, min(int(target_layer), scorer.n_layers - 1))
@@ -336,16 +341,12 @@ def attribute_upstream_to_neuron_receptor(
 
     # Optional flow baseline activations for differential receptor attribution
     flow_mlp_post_norm: Dict[int, torch.Tensor] = {}
-    if flow_text is not None:
-        enc_f = scorer.tokenizer(
-            flow_text, return_tensors="pt", add_special_tokens=False
-        ).to(scorer.device)
-        tf = (
-            max(0, min(int(flow_token_pos), int(enc_f.input_ids.shape[1]) - 1))
-            if flow_token_pos is not None
-            else int(enc_f.input_ids.shape[1]) - 1
-        )
-        ids_f = enc_f.input_ids[:, : tf + 1]
+    if flow_text is not None or flow_ids_override is not None:
+        flow_ids = ids_for(flow_text, flow_ids_override)
+        tf = flow_ids.shape[1] - 1
+        if flow_token_pos is not None:
+            tf = max(0, min(int(flow_token_pos), tf))
+        ids_f = flow_ids[:, : tf + 1]
         h_f_list = []
         try:
             for l_idx in range(L):

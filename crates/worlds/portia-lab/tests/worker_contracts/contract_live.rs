@@ -35,7 +35,12 @@ for line in sys.stdin:
     elif op in ("prefill", "prefill_untraced"):
         if req.get("text") == "\nPlan:":
             plan_step = 0
-        resp = {"status": "prefilled", "token_ids": [1, 2], "captured_layers": captured, "top_token_ids": [200]}
+        ids = [i for batch in req.get("token_batches", []) for i in batch] if req.get("token_batches") else list(req.get("text", "").encode())
+        resp = {"status": "prefilled", "token_ids": ids, "captured_layers": captured, "top_token_ids": [200]}
+    elif op == "generate_raw_tokens":
+        text = ".</think>"
+        resp = dict(status="generated_raw_tokens", emitted_token_ids=list(text.encode()), text=text,
+                    stop_reason={"kind":"stop_delimiter"})
     elif op == "sample_token":
         phase = req.get("phase")
         if phase == "PlanBody":

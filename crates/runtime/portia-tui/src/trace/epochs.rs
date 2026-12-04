@@ -6,7 +6,7 @@ use portia_core::CartridgeBank;
 use portia_rpc::{coalesce_span_epochs, EpochCoalesceableSpan, EpochSpanOrigin};
 use serde::{Deserialize, Serialize};
 
-/// A contiguous epoch of tokens in the KV/DeltaNet/SWA context window consumed under a single
+/// A contiguous epoch of active-trace tokens consumed under a single
 /// mounted [`CartridgeBank`].
 pub type CartridgeEpoch = portia_rpc::CoalescedCartridgeEpoch<AnnotatedContextSpan>;
 
@@ -163,14 +163,8 @@ pub fn summarize_loaded_cartridge_rack(state: &TwoPaneTuiState) -> Vec<LoadedCar
                     scale.widened_intermediate_size()
                 )
             },
-            mechanism: if scale.architecture_profile
-                == portia_rpc::ArchitectureProfileKind::Qwen35Hybrid
-            {
-                "Mounted at the newline token (tid=198), then detached at the payload delimiter"
-                    .to_string()
-            } else {
-                "Mounted for the generated payload".to_string()
-            },
+            mechanism: "Mounted at the route opener, then detached at the payload delimiter"
+                .to_string(),
             is_currently_mounted: matches!(
                 last,
                 Some(

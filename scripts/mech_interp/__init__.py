@@ -19,7 +19,7 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "run_causal_path_patching": (".scopes.attribution_patching", "run_causal_path_patching"),
     "BranchWireSpan": (".branch_tree_xray", "BranchWireSpan"),
     "discover_differential_branch_pairs": (".branch_tree_xray", "discover_differential_branch_pairs"),
-    "emit_exact_turn_wire_spans": (".branch_tree_xray", "emit_exact_turn_wire_spans"),
+    "emit_settled_turn_wire_spans": (".branch_tree_xray", "emit_settled_turn_wire_spans"),
     "reconstruct_node_lineage_spans": (".branch_tree_xray", "reconstruct_node_lineage_spans"),
     "render_sibling_branch_xray_card": (".branch_tree_xray", "render_sibling_branch_xray_card"),
     "run_branch_xray_cli": (".branch_tree_xray", "run_branch_xray_cli"),

@@ -178,35 +178,35 @@ turns = [
     [
         (74636, " Probe", [74636]),
         (60, "]", [60]),
-        (1001, "Probe wallets schema.\n", [1001, 1002, 198]),
+        (1001, " Probe wallets schema.\n", [1001, 1002, 198]),
         (2001, "DESCRIBE wallets;", [2001, 2002, 2003, 2004]),
         (198, "\n", [198]), (522, "</", [522]), (998, "sql", [998]), (29, ">", [29]),
     ],
     [
         (4310, " Read", [4310]),
         (60, "]", [60]),
-        (1005, "Read wallet 101.\n", [1005, 198]),
+        (1005, " Read wallet 101.\n", [1005, 198]),
         (2005, "SELECT wallet_id, credits FROM wallets WHERE wallet_id = 101;", [2005, 2006]),
         (198, "\n", [198]), (522, "</", [522]), (998, "sql", [998]), (29, ">", [29]),
     ],
     [
         (5536, " Result", [5536]),
         (60, "]", [60]),
-        (1010, "Report balance.\n", [1010, 198]),
+        (1010, " Report balance.\n", [1010, 198]),
         (2010, '{"rows":[{"wallet_id":101,"credits":500}],"summary":"Verified."}', [2010, 2011, 2012]),
         (198, "\n", [198]), (522, "</", [522]), (999, "result", [999]), (29, ">", [29]),
     ],
     [
         (4310, " Read", [4310]),
         (60, "]", [60]),
-        (1015, "Read holder.\n", [1015, 198]),
+        (1015, " Read holder.\n", [1015, 198]),
         (2015, "SELECT holder FROM wallets WHERE wallet_id = 101;", [2015]),
         (198, "\n", [198]), (522, "</", [522]), (998, "sql", [998]), (29, ">", [29]),
     ],
     [
         (5536, " Result", [5536]),
         (60, "]", [60]),
-        (1020, "Follow-up answer.\n", [1020, 198]),
+        (1020, " Follow-up answer.\n", [1020, 198]),
         (2020, '{"rows":[{"holder":"Inanna"}],"summary":"Verified."}', [2020, 2021]),
         (198, "\n", [198]), (522, "</", [522]), (999, "result", [999]), (29, ">", [29]),
     ],
@@ -219,7 +219,15 @@ for line in sys.stdin:
     req = json.loads(line)
     op = req.get("op")
     if op in ("reset_session", "prefill", "begin_task"):
-        resp = {"status": "prefilled", "token_ids": [1, 2]}
+        resp = {"status": "prefilled", "token_ids": [tid for batch in req.get("token_batches", []) for tid in batch] if req.get("token_batches") else [1, 2]}
+    elif op == "generate_raw_tokens":
+        resp = {"status": "unknown_op", "op": "generate_raw_tokens"}
+    elif op == "clone_kv_slot":
+        resp = {"status": "kv_slot_cloned", "src_kv_slot": req["src_kv_slot"], "dst_kv_slot": req["dst_kv_slot"], "existed": True}
+    elif op == "drop_kv_slot":
+        resp = {"status": "kv_slot_dropped", "kv_slot": req["kv_slot"], "existed": True}
+    elif op == "sample_token" and req.get("phase") == "ThinkingBody":
+        resp = {"status": "sampled_token", "token_id": 248069, "token_piece": "</think>"}
     elif op == "sample_token":
         tid, piece, tids = turns[turn_idx][tok_idx]
         tok_idx += 1

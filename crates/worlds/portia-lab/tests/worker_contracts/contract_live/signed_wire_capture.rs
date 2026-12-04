@@ -397,11 +397,7 @@ fn publish_signed_capture(measured: bool) -> Result<()> {
         let timeout_override = std::env::var("PORTIA_WORKER_TIMEOUT_SECS")
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok().filter(|&v| v > 0));
-        let inner_rpc_timeout = timeout_override.unwrap_or(if label == "post" {
-            portia_runtime::DEFAULT_INKLING_CONTROL_RPC_TIMEOUT_SECS
-        } else {
-            portia_runtime::DEFAULT_WORKER_RPC_TIMEOUT_SECS
-        });
+        let inner_rpc_timeout = timeout_override.unwrap_or(portia_runtime::DEFAULT_INKLING_CONTROL_RPC_TIMEOUT_SECS);
         let reference_decode_policy = portia_lab::test_support::reference_decode_policy(
             worker.provenance.qwen_turn_wire_style(), cfg.max_plan_tokens, cfg.max_thinking_tokens,
         );
@@ -413,7 +409,7 @@ fn publish_signed_capture(measured: bool) -> Result<()> {
             "inner_generation_token_limit": reference_decode_policy.max_thinking_tokens,
             "reference_decode_policy": reference_decode_policy,
             "inner_rpc_timeout_secs": inner_rpc_timeout, "episode_index": tree.episode_index,
-            "generation_phase": if label == "post" { "ThinkingBody" } else { "PlanBody" },
+            "generation_phases": ["ThinkingBody", "PlanBody"],
             "checkpoint_geometry": "measured", "model_choice_measured": measured,
             "capture_values": if measured { "measured" } else { "synthetic_fixture_only" },
             "runtime_provenance": worker.provenance,
@@ -486,7 +482,7 @@ fn publish_signed_capture(measured: bool) -> Result<()> {
                         .skip(1)
                         .all(|s| !s.text.contains("<|im_start|>system\n"))
             );
-            if label == "post" {
+            {
                 let turn = &d["tape"]["turn"];
                 let thought = &spans[turn[0].as_u64().context("missing thought span")? as usize];
                 let router = &spans[turn[1].as_u64().context("missing router span")? as usize];

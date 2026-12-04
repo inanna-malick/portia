@@ -1,8 +1,8 @@
 use super::*;
 
-/// Compile the complete 7-bank Phase-Multiplexed 4-Color `ASID` MMU (`Prefill:Schema`,
-/// `Prefill:User`, `Prefill:ToolObs`, `ModePlan:Read`, `ModePayload:Read`, `ModePlan:Result`,
-/// `ModePayload:Result`) time-multiplexed into **just 2 physical SwiGLU slots (`widened_slots = 2`)**!
+/// Compile the complete 9-bank Phase-Multiplexed 4-Color `ASID` MMU (`Prefill:Schema`,
+/// `Prefill:User`, `Prefill:ToolObs`, `ThinkingStance`, `OrientTrunk`, `ModePlan:Read`,
+/// `ModePayload:Read`, `ModePlan:Result`, `ModePayload:Result`) time-multiplexed into **just 2 physical SwiGLU slots (`widened_slots = 2`)**!
 pub fn compile_seven_bank_phase_asid_mmu(
     cfg: &PhaseMmuCompileConfig,
     gqa: &GqaPointerLayer,
@@ -148,6 +148,17 @@ where
             vec![mk_slot(
                 0,
                 &codebook.write_key_tags[seg_id as usize],
+                cfg.write_impulse_scale,
+            )?],
+        )?;
+    }
+
+    for bank in [CartridgeBank::ThinkingStance, CartridgeBank::OrientTrunk] {
+        insert_bank(
+            bank,
+            vec![mk_slot(
+                0,
+                &codebook.write_key_tags[PhaseMmuSegment::EphemeralScratchpad as usize],
                 cfg.write_impulse_scale,
             )?],
         )?;

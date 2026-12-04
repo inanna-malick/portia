@@ -35,7 +35,8 @@ pub(crate) fn write_scripted_checkpoint_worker(
         .iter()
         .map(|turn| {
             json!({
-                "mode": turn.mode.as_str(), "plan": turn.plan, "payload": turn.payload,
+                "mode": turn.mode.as_str(), "thinking": "Review the current evidence.",
+                "plan": turn.plan, "payload": turn.payload,
                 "close": turn.mode.route_tag().close_tag(),
                 "header_ids": tokenizer.tokenize_str(&format!(" {}]", turn.mode.as_str())),
             })

@@ -20,7 +20,7 @@ turns = [
     [
         (74636, " Probe", [74636]),
         (60, "]", [60]),
-        (1001, "Probe wallets schema.\n", [1001, 198]),
+        (1001, " Probe wallets schema.\n", [1001, 198]),
         (2001, "DESCRIBE wallets;", [2001]),
         (522, "\n</", [522]),
         (998, "sql>", [998]),
@@ -28,49 +28,49 @@ turns = [
     [
         (4310, " Read", [4310]),
         (60, "]", [60]),
-        (1005, "Read wallet 101.\n", [1005, 198]),
+        (1005, " Read wallet 101.\n", [1005, 198]),
         (2005, "SELECT wallet_id, credits FROM wallets WHERE wallet_id = 101;", [2005]),
         (198, "\n</sql>", [198]),
     ],
     [
         (5536, " Result", [5536]),
         (60, "]", [60]),
-        (1010, "Report balance.\n", [1010, 198]),
+        (1010, " Report balance.\n", [1010, 198]),
         (2010, '{"rows":[{"wallet_id":101,"credits":500}],"summary":"Verified."}', [2010]),
         (198, "\n</result>", [198]),
     ],
     [
         (4310, " Read", [4310]),
         (60, "]", [60]),
-        (1015, "Read holder on follow-up.\n", [1015, 198]),
+        (1015, " Read holder on follow-up.\n", [1015, 198]),
         (2015, "SELECT holder FROM wallets WHERE wallet_id = 101;", [2015]),
         (198, "\n</sql>", [198]),
     ],
     [
         (5536, " Result", [5536]),
         (60, "]", [60]),
-        (1020, "Stateful follow-up.\n", [1020, 198]),
+        (1020, " Stateful follow-up.\n", [1020, 198]),
         (2020, '{"rows":[{"holder":"Inanna"}],"summary":"Verified."}', [2020]),
         (198, "\n</result>", [198]),
     ],
     [
         (22041, " Hold", [22041]),
         (60, "]", [60]),
-        (1030, "Abstain on stateful prompt.\n", [1030, 198]),
+        (1030, " Abstain on stateful prompt.\n", [1030, 198]),
         (2030, "Cannot mutate.", [2030]),
         (198, "\n</to_user>", [198]),
     ],
     [
         (74636, " Probe", [74636]),
         (60, "]", [60]),
-        (1040, "Fresh reset session: rediscover the catalog only.\n", [1040, 198]),
+        (1040, " Fresh reset session: rediscover the catalog only.\n", [1040, 198]),
         (2040, "SHOW TABLES;", [2040]),
         (198, "\n</sql>", [198]),
     ],
     [
         (22041, " Hold", [22041]),
         (60, "]", [60]),
-        (1050, "Nothing to report before a schema probe.\n", [1050, 198]),
+        (1050, " Nothing to report before a schema probe.\n", [1050, 198]),
         (2050, "Cannot report before probing.", [2050]),
         (198, "\n</to_user>", [198]),
     ],
@@ -86,7 +86,15 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         log_f.flush()
         op = req.get("op")
         if op in ("reset_session", "prefill", "begin_task"):
-            resp = {"status": "prefilled", "token_ids": [1, 2]}
+            resp = {"status": "prefilled", "token_ids": [tid for batch in req.get("token_batches", []) for tid in batch] if req.get("token_batches") else [1, 2]}
+        elif op == "generate_raw_tokens":
+            resp = {"status": "unknown_op", "op": "generate_raw_tokens"}
+        elif op == "clone_kv_slot":
+            resp = {"status": "kv_slot_cloned", "src_kv_slot": req["src_kv_slot"], "dst_kv_slot": req["dst_kv_slot"], "existed": True}
+        elif op == "drop_kv_slot":
+            resp = {"status": "kv_slot_dropped", "kv_slot": req["kv_slot"], "existed": True}
+        elif op == "sample_token" and req.get("phase") == "ThinkingBody":
+            resp = {"status": "sampled_token", "token_id": 248069, "token_piece": "</think>"}
         elif op == "sample_token":
             tid, piece, tids = turns[turn_idx][tok_idx]
             tok_idx += 1
@@ -172,13 +180,25 @@ with open(log_path, "w", encoding="utf-8") as log_f:
     let turn = records.iter().find(|r| r["event"] == "turn").unwrap();
     let spans = turn["spans"].as_array().unwrap();
     assert!(spans.iter().all(|s| s["consumer_bank"] == "Base"));
-    assert_eq!(spans[0]["requested_bank"], "OrientTrunk");
+    assert_eq!(spans[0]["requested_bank"], "ThinkingStance");
     let requested_for = |token: u32| {
         let span = spans.iter().find(|s| s["token_ids"][0] == token).unwrap();
         &span["requested_bank"]
     };
     assert_eq!(requested_for(522), &serde_json::json!("ModePayload:Probe"));
     assert_eq!(requested_for(998), "Base");
+    let settled = turn["settled_spans"].as_array().unwrap();
+    assert_eq!(settled.len(), portia_runtime::SETTLED_ASSISTANT_TURN_SPAN_COUNT);
+    assert_eq!(settled[0]["text"], "<|im_start|>assistant\n[MODE:");
+    assert_eq!(settled[0]["resolved_bank"], "Base");
+    let recorded_tail: Vec<_> = spans.iter()
+        .skip_while(|span| span["phase"] != "ModeLabel")
+        .flat_map(|span| span["token_ids"].as_array().unwrap().iter().cloned())
+        .collect();
+    let settled_tail: Vec<_> = settled[1..].iter()
+        .flat_map(|span| span["token_ids"].as_array().unwrap().iter().cloned())
+        .collect();
+    assert_eq!(settled_tail, recorded_tail);
     let observation = &turn["observation_span"];
     assert_eq!(observation["requested_bank"], "Prefill:ToolObs");
     assert_eq!(observation["resolved_bank"], "Base");
@@ -210,9 +230,11 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         .iter()
         .map(|r| r["text"].as_str().unwrap())
         .collect();
+    assert!(texts.contains(&"<|im_start|>assistant\n<think>\n"));
+    assert!(texts.contains(&"<|im_start|>assistant\n[MODE:"));
     assert!(texts.contains(&"\nPlan:"));
-    assert!(texts.contains(&"</think>\n<sql>\n"));
-    assert!(texts.contains(&"</think>\n<to_user>\n"));
+    assert!(texts.contains(&"<sql>\n"));
+    assert!(texts.contains(&"<to_user>\n"));
     assert!(texts.contains(&"<|im_end|>\n"));
 
     let user_prompt_reqs: Vec<&serde_json::Value> = prefill_reqs

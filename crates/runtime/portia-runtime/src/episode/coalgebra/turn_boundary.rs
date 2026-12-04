@@ -78,6 +78,7 @@ fn finish_completed_turn<
             ledger.events.push(SessionEvent {
                 mode: completed.mode,
                 route: completed.route,
+                thinking: completed.thinking,
                 plan: completed.plan,
                 payload: completed.payload,
                 action: completed.action,
@@ -231,6 +232,14 @@ pub(super) fn open_next_turn_or_complete<
     }
     ledger.turn_tokens_generated = Default::default();
     let spec = env_state.next_turn_spec(&ledger)?;
-    let turn_step = P::begin_turn_coalgebra(ledger.bank_resolution.clone(), &spec, ledger.config.model_family.as_ref(), P::bind_data_syntax(portia_sql_types::lexer::sql_has_unclosed_quote));
+    let thinking_tokens = ledger.qwen_thinking_tokens.unwrap_or_else(|| {
+        portia_core::bpe::QwenThinkingTokens::for_family(ledger.config.model_family.as_ref())
+    });
+    let turn_step = P::begin_turn_coalgebra(
+        ledger.bank_resolution.clone(),
+        &spec,
+        Some(thinking_tokens),
+        P::bind_data_syntax(portia_sql_types::lexer::sql_has_unclosed_quote),
+    );
     lift_turn_step(env_state, ledger, turn_step)
 }

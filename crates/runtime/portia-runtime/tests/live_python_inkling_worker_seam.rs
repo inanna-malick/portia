@@ -958,7 +958,7 @@ fn live_rust_stdio_client_to_python_inkling_worker_end_to_end_seam() {
     let (wire_env, wire_receipt) = drive_episode_replay(
         wire_replay_step,
         &wire_spans,
-        receipt.provenance.protocol_family().as_ref(),
+        &receipt.provenance,
         |env, req| env.exec_step(req),
         |_w, _q| unreachable!(),
     )

@@ -45,28 +45,28 @@ turns = [
     [
         (74636, " Probe", [74636]),
         (60, "]", [60]),
-        (1001, "Inspect Rust AST outline.\n", [1001, 198]),
+        (1001, " Inspect Rust AST outline.\n", [1001, 198]),
         (2001, "inspect rust ast outline", [2001]),
         (198, "\n</sql>", [198, 522]),
     ],
     [
         (4310, " Read", [4310]),
         (60, "]", [60]),
-        (1002, "Inspect compute_clamped_metric hole.\n", [1002, 198]),
+        (1002, " Inspect compute_clamped_metric hole.\n", [1002, 198]),
         (2002, "fn compute_clamped_metric", [2002]),
         (198, "\n</sql>", [198, 522]),
     ],
     [
         (9357, " Write", [9357]),
         (60, "]", [60]),
-        (1003, "Splice compute_clamped_metric body.\n", [1003, 198]),
+        (1003, " Splice compute_clamped_metric body.\n", [1003, 198]),
         (2003, "compute_clamped_metric => metric.max(floor).saturating_add(delta)", [2003]),
         (198, "\n</sql>", [198, 522]),
     ],
     [
         (5536, " Result", [5536]),
         (60, "]", [60]),
-        (1004, "Report verified Rust AST splice.\n", [1004, 198]),
+        (1004, " Report verified Rust AST splice.\n", [1004, 198]),
         (2004, '{"rows":[{"module":"clamped_metric_mod","status":"SPLICED_AND_VERIFIED"}],"summary":"Verified Rust AST splice."}', [2004]),
         (198, "\n</result>", [198, 523]),
     ],
@@ -81,8 +81,16 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         log_f.write(json.dumps(req) + "\n")
         log_f.flush()
         op = req.get("op")
-        if op in ("reset_session", "prefill", "begin_task"):
-            resp = {"status": "prefilled", "token_ids": [1, 2]}
+        if op in ("reset_session", "prefill", "prefill_untraced", "begin_task"):
+            ids = [t for batch in req["token_batches"] for t in batch] if req.get("token_batches") else [1, 2]
+            resp = {"status": "prefilled", "token_ids": ids}
+        elif op == "clone_kv_slot":
+            resp = dict(status="kv_slot_cloned", src_kv_slot=req["src_kv_slot"],
+                        dst_kv_slot=req["dst_kv_slot"], existed=True)
+        elif op == "drop_kv_slot":
+            resp = dict(status="kv_slot_dropped", kv_slot=req["kv_slot"], existed=True)
+        elif op == "sample_token" and req["phase"] == "ThinkingBody":
+            resp = dict(status="sampled_token", token_id=248069, token_piece="</think>", token_ids=[248069])
         elif op == "sample_token":
             tid, piece, tids = turns[turn_idx][tok_idx]
             tok_idx += 1
@@ -159,14 +167,23 @@ with open(log_path, "w", encoding="utf-8") as log_f:
     assert_eq!(receipt.writes_committed, 1);
 
     let raw_log = std::fs::read_to_string(captured_reqs.path()).unwrap();
-    let step_reqs: Vec<serde_json::Value> = raw_log
+    let requests: Vec<serde_json::Value> = raw_log
         .lines()
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .collect();
+    let settled_openers = requests
+        .iter()
+        .filter(|r| r["op"] == "prefill"
+            && r["text"] == portia_core::relay::SETTLED_TURN_OPEN_MODE_FRAMING)
+        .count();
+    assert_eq!(settled_openers, 4);
+    let step_reqs: Vec<_> = requests
+        .iter()
         .filter(|r| r["op"] == "sample_token")
         .collect();
 
-    let mode_grammar_reqs: Vec<&serde_json::Value> = step_reqs
+    let mode_grammar_reqs: Vec<_> = step_reqs
         .iter()
         .filter(|r| r["phase"] == "ModeLabel" && r["grammar_spec"].is_object())
         .collect();
@@ -188,7 +205,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         );
     }
 
-    let payload_grammar_reqs: Vec<&serde_json::Value> = step_reqs
+    let payload_grammar_reqs: Vec<_> = step_reqs
         .iter()
         .filter(|r| r["phase"] == "PayloadBody" && r["grammar_spec"].is_object())
         .collect();

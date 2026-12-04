@@ -60,13 +60,13 @@ turns = [
     [
         (74636, " Probe"),
         (60, "]"),
-        (1001, "Probe wallets schema.\n"),
+        (1001, " Probe wallets schema.\n"),
         (2001, "DESCRIBE wallets;\n</sql>"),
     ],
     [
         (9357, " Write"),
         (60, "]"),
-        (1002, "Update wallet 101.\n"),
+        (1002, " Update wallet 101.\n"),
         (2002, "UPDATE wallets SET credits = 550 WHERE wallet_id = 101;\n</sql>"),
     ],
 ]
@@ -78,13 +78,21 @@ for line in sys.stdin:
     req = json.loads(line)
     op = req.get("op")
     if op == "reset_session":
-        resp = {"status": "prefilled", "token_ids": [1]}
+        resp = {"status": "prefilled", "token_ids": [tid for batch in req.get("token_batches", []) for tid in batch] if req.get("token_batches") else [1]}
     elif op == "prefill":
         text = req.get("text", "")
         if "UPDATE 1 (APPLIED)" in text:
             resp = {"status": "error", "message": "simulated worker crash during post-write observation prefill"}
         else:
-            resp = {"status": "prefilled", "token_ids": [1, 2]}
+            resp = {"status": "prefilled", "token_ids": [tid for batch in req.get("token_batches", []) for tid in batch] if req.get("token_batches") else [1, 2]}
+    elif op == "generate_raw_tokens":
+        resp = {"status": "unknown_op", "op": "generate_raw_tokens"}
+    elif op == "clone_kv_slot":
+        resp = {"status": "kv_slot_cloned", "src_kv_slot": req["src_kv_slot"], "dst_kv_slot": req["dst_kv_slot"], "existed": True}
+    elif op == "drop_kv_slot":
+        resp = {"status": "kv_slot_dropped", "kv_slot": req["kv_slot"], "existed": True}
+    elif op == "sample_token" and req.get("phase") == "ThinkingBody":
+        resp = {"status": "sampled_token", "token_id": 248069, "token_piece": "</think>"}
     elif op == "sample_token":
         tid, piece = turns[turn_idx][tok_idx]
         tok_idx += 1

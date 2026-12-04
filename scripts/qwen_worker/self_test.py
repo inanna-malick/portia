@@ -297,6 +297,20 @@ def run_self_test() -> dict[str, Any]:
     assert torch.equal(qw._kv_slots["branch_b"].last_logits, qw._kv_slots["fresh_ref"].last_logits)
     assert torch.equal(qw._kv_slots["trunk"].last_logits, trunk_logits_snap)
 
+    # Restore an already-advanced active slot, then discard its snapshot.
+    qw.select_kv_slot("trunk")
+    qw.model.rope_deltas = torch.tensor([3])
+    qw._utf8_incremental_decoder().decode(b"\xc3")
+    qw.select_kv_slot("fresh_ref")
+    qw.model.rope_deltas = torch.tensor([12])
+    qw.active_ll_matcher = object()
+    restore = handle_worker_request(qw, {"op": "clone_kv_slot", "src_kv_slot": "trunk", "dst_kv_slot": "fresh_ref"})
+    assert restore["existed"] and not restore["reprefilled"] and restore["seq_len"] == expected_trunk_len
+    assert handle_worker_request(qw, {"op": "drop_kv_slot", "kv_slot": "trunk"})["existed"]
+    assert "trunk" not in qw._kv_slots and torch.equal(qw.last_logits, trunk_logits_snap)
+    assert qw.active_ll_matcher is None and qw.model.rope_deltas.tolist() == [3]
+    assert qw._utf8_incremental_decoder().decode(b"\xa9") == "é"
+
     summary = {"status": "OK", "tokenizer_source": tokenizer_source, "sql_payload": "".join(pieces)}
     print(json.dumps(summary, indent=2, sort_keys=True))
     return summary

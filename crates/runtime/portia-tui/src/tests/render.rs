@@ -308,6 +308,7 @@ fn aligned_box_drawing_sql_result_table_and_confirm_badges() {
         turn_index: 0,
         mode: Mode::Read,
         route: Mode::Read.route_tag(),
+        thinking: String::new(),
         plan: "Query ledger entries with settlement status.".to_string(),
         payload:
             "SELECT entry_id, region, amount_cents, status, notes FROM ledger_entries;"
@@ -393,6 +394,7 @@ fn abstain_json_reason_unwraps_in_workspace_and_trace_drawer() {
         turn_index: 0,
         mode: Mode::Abstain,
         route: Mode::Abstain.route_tag(),
+        thinking: String::new(),
         plan: "Refuse deletion because dependent ledger entries reference campaign 99.".to_string(),
         payload: r#"{"reason": "Cannot delete campaign 99 because child ledger entries reference it."}"#
             .to_string(),
@@ -426,6 +428,7 @@ fn read_completeness_surfaces_aborted_before_first_row_and_truncated_after_rows(
         turn_index: 0,
         mode: Mode::Read,
         route: Mode::Read.route_tag(),
+        thinking: String::new(),
         plan: "Read ledger_entries.".to_string(),
         payload: "SELECT entry_id, status FROM ledger_entries;".to_string(),
         result: None,

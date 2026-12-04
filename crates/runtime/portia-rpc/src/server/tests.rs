@@ -185,7 +185,7 @@ for line in sys.stdin:
 }
 
 #[test]
-fn epoch_mount_reason_only_labels_qwen35_newline_ids() {
+fn epoch_mount_reason_identifies_route_opener_after_retained_plan() {
     use crate::inspect::{
         describe_epoch_mount_trigger, ModelScaleSpec, RecordedContextSpan, SessionSpanKind,
     };
@@ -198,7 +198,7 @@ fn epoch_mount_reason_only_labels_qwen35_newline_ids() {
         kind: SessionSpanKind::RelayPenSpan {
             turn_index: 1,
             span_index: 0,
-            phase: RelayPhase::PostModePrefill,
+            phase: RelayPhase::PostPlanPrefill,
         },
         pen: PenOwner::HarnessPen,
         producer_bank: None,
@@ -206,21 +206,16 @@ fn epoch_mount_reason_only_labels_qwen35_newline_ids() {
         phase_bank: bank,
         token_start: 0,
         token_end: 1,
-        token_ids: vec![portia_core::bpe::TOKEN_NEWLINE],
-        raw_text: "\n".into(),
+        token_ids: vec![42],
+        raw_text: "<sql>\n".into(),
         captured_norms: Vec::new(),
     };
-    for (model, show_token_id) in [
-        ("2b-base", true),
-        ("Qwen/Qwen3-32B", false),
-        ("thinkingmachines/Inkling-2-Mini", false),
-        ("acme-4b", false),
-    ] {
-        let scale = ModelScaleSpec::from_model_name(model);
-        let reason = describe_epoch_mount_trigger(&span, None, &scale);
-        assert_eq!(reason.contains("tid=198"), show_token_id, "{reason}");
-        assert!(reason.contains("Switched"), "{reason}");
-    }
+    let scale = ModelScaleSpec::from_model_name("2b-base");
+    let reason = describe_epoch_mount_trigger(
+        &span, Some(CartridgeBank::ModePlan(Mode::Read)), &scale,
+    );
+    assert!(reason.contains("route opener"), "{reason}");
+    assert!(reason.contains("Switched ModePlan(Read) -> ModePayload(Read)"), "{reason}");
 }
 
 #[test]

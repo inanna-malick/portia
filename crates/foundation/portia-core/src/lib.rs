@@ -95,7 +95,8 @@ pub use provenance::{
     RmsNormWeightConvention, SqlCartridgeLookup,
 };
 pub use relay::{
-    ThinkingBudgetPolicy,
+    format_assistant_turn_payload_framing, format_settled_assistant_turn_spec,
+    SettledAssistantTurnSpec, ThinkingBudgetPolicy,
     partition_qwen_sibling_tokens, Bf16LayerForwardInspection, DeflatedSiblingsWireReply,
     DeflatedSiblingsWireRequest, EmptyLiteralSet, ExoIsaTurnAction, ExoIsaTurnOutput,
     ExoIsaTurnRequestSpec, GenerateRawTokensBatchReply, GenerateRawTokensBatchRequest,

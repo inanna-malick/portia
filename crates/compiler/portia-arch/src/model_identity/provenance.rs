@@ -118,6 +118,9 @@ pub struct RuntimeProvenance {
     /// SHA-256 of the loaded HF backend tokenizer's exact serialized UTF-8 bytes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effective_tokenizer_sha256: Option<String>,
+    /// Physical ChatML controls from the loaded backend tokenizer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub qwen_thinking_tokens: Option<portia_core::bpe::QwenThinkingTokens>,
     pub resolved_model_path: Option<String>,
     pub device: Option<String>,
     pub dtype: Option<String>,
@@ -192,10 +195,18 @@ impl RuntimeProvenance {
             .find(|family| !matches!(family, ModelFamily::CustomRepo(_)))
     }
 
+    /// Legacy worker reports select controls through their catalog family.
     #[must_use]
-    pub fn qwen_turn_wire_style(&self) -> portia_core::QwenTurnWireStyle {
-        self.protocol_family()
-            .map_or_else(Default::default, |family| family.default_qwen_wire_style())
+    pub fn qwen_thinking_tokens(&self) -> portia_core::bpe::QwenThinkingTokens {
+        self.qwen_thinking_tokens.unwrap_or_else(|| {
+            portia_core::bpe::QwenThinkingTokens::for_family(self.protocol_family().as_ref())
+        })
+    }
+
+    /// The Qwen wire is independent of the resolved checkpoint tuning.
+    #[must_use]
+    pub const fn qwen_turn_wire_style(&self) -> portia_core::QwenTurnWireStyle {
+        portia_core::QwenTurnWireStyle::PostThinkDirect
     }
 }
 

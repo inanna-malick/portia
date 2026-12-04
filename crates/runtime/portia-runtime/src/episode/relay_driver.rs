@@ -5,12 +5,10 @@ use super::cycle::SessionRunError;
 use crate::error::{Result, RuntimeError, WorkerFatalError};
 use crate::stdio_client::{CaptureRequest, CapturedLayerState, WorkerTransport};
 use crate::wire::EpisodeWireSpan;
-use portia_core::bpe::QwenThinkingTokens;
 use portia_core::coords::{LayerMap, SiteMap};
 use portia_core::relay::{
-    CompletedRelayTurn, GenerateRawTokensRequest, PenSpanRecord, QwenTurnWireStyle, RawKvPersistence,
-    RelayMachine, RelayPhase,
-    RelayStreamEvent,
+    CompletedRelayTurn, GenerateRawTokensRequest, PenSpanRecord, QwenTurnWireStyle,
+    RawKvPersistence, RelayMachine, RelayPhase, RelayStreamEvent,
 };
 use portia_core::{
     CartridgeBank, CoreProtocolError, GrammarCartridgeSpec, KvPrefillDisposition,
@@ -19,8 +17,7 @@ use portia_core::{
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Drive a single assistant turn through [`RelayMachine`]'s two-phase `Sample -> Plan -> Consume`
-/// loop over any [`WorkerTransport`], auto-selecting [`QwenTurnWireStyle`] from
-/// `worker.provenance().qwen_turn_wire_style()`.
+/// loop over any worker transport.
 pub fn drive_single_relay_turn<W, G>(
     worker: &mut W,
     turn_index: usize,
@@ -34,55 +31,42 @@ where
     W: WorkerTransport + ?Sized,
     G: PayloadGrammarAutomaton + ?Sized,
 {
-    let wire_style = worker.provenance().qwen_turn_wire_style();
-    drive_single_relay_turn_with_style(
-        worker,
+    let mut spans = Vec::new();
+    let mut snapshot = super::steps::PreTurnSnapshot::new(worker);
+    snapshot.begin(turn_index)?;
+    let (turn, tokens_generated) = match record_relay_turn(
+        snapshot.worker(),
         turn_index,
         decode_policy,
-        wire_style,
         grammar,
         capture,
         cancel_requested,
+        &mut spans,
         on_event,
-    )
-}
-
-/// Drive a single assistant turn under an explicit [`QwenTurnWireStyle`], using the 1-RTT
-/// `generate_raw_tokens` fast path on uncaptured `ThinkingBody` spans and falling back seamlessly
-/// to token-stepped `sample_token` + `consume_token` when `UnknownOp` is returned.
-#[allow(clippy::too_many_arguments)]
-pub fn drive_single_relay_turn_with_style<W, G>(
-    worker: &mut W,
-    turn_index: usize,
-    decode_policy: super::TurnDecodePolicy,
-    wire_style: QwenTurnWireStyle,
-    grammar: &G,
-    capture: &CaptureRequest,
-    cancel_requested: Option<&AtomicBool>,
-    on_event: impl FnMut(&RelayStreamEvent),
-) -> Result<(CompletedRelayTurn, Vec<EpisodeWireSpan>)>
-where
-    W: WorkerTransport + ?Sized,
-    G: PayloadGrammarAutomaton + ?Sized,
-{
-    let mut spans = Vec::new();
-    let turn = record_relay_turn(worker, turn_index, decode_policy, wire_style, grammar, capture,
-        cancel_requested, &mut spans, on_event)?;
+    ) {
+        Ok(turn) => turn,
+        Err(err) => {
+            snapshot.rollback()?;
+            return Err(err);
+        }
+    };
+    let cancellation = cancel_requested.map(|flag| (flag, tokens_generated));
+    snapshot.check_cancelled(cancellation)?;
+    snapshot.settle(turn_index, turn.mode, &turn.spans, cancellation)?;
     Ok((turn, spans))
 }
 
 /// Append each acknowledged span as it happens, including the prefix of an interrupted turn.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn record_relay_turn<W: WorkerTransport + ?Sized, G: PayloadGrammarAutomaton + ?Sized>(
-    worker: &mut W, turn_index: usize, decode_policy: super::TurnDecodePolicy, wire_style: QwenTurnWireStyle,
+    worker: &mut W, turn_index: usize, decode_policy: super::TurnDecodePolicy,
     grammar: &G, capture: &CaptureRequest, cancel_requested: Option<&AtomicBool>,
     spans: &mut Vec<EpisodeWireSpan>, mut on_event: impl FnMut(&RelayStreamEvent),
-) -> Result<CompletedRelayTurn> {
-    let family = worker.provenance().protocol_family();
-    let thinking_tokens = QwenThinkingTokens::for_family(family.as_ref());
+) -> Result<(CompletedRelayTurn, usize)> {
+    let thinking_tokens = worker.provenance().qwen_thinking_tokens();
     let mut relay = RelayMachine::for_qwen_turn(
         worker.bank_resolution_policy(),
-        wire_style,
+        QwenTurnWireStyle::PostThinkDirect,
         thinking_tokens, portia_sql_types::lexer::sql_has_unclosed_quote
     );
     let mut counts = super::TurnTokenCounts::default();
@@ -247,6 +231,7 @@ pub(super) fn record_relay_turn<W: WorkerTransport + ?Sized, G: PayloadGrammarAu
                             selected_mode: relay.selected_mode(),
                             piece: span.text.clone(),
                             span,
+                            thinking_so_far: relay.thinking_buf().to_owned(),
                             plan_so_far: relay.plan_buf().to_owned(),
                             payload_so_far: relay.payload_buf().to_owned(),
                         });
@@ -309,6 +294,7 @@ pub(super) fn record_relay_turn<W: WorkerTransport + ?Sized, G: PayloadGrammarAu
                 selected_mode: relay.selected_mode(),
                 piece,
                 span: planned.span,
+                thinking_so_far: relay.thinking_buf().to_owned(),
                 plan_so_far: relay.plan_buf().to_string(),
                 payload_so_far: relay.payload_buf().to_string(),
             });
@@ -347,5 +333,5 @@ pub(super) fn record_relay_turn<W: WorkerTransport + ?Sized, G: PayloadGrammarAu
         record(&close_span, selected_mode, CartridgeBank::Base, close_capture, close_sites);
         on_event(&RelayStreamEvent::HarnessPrefillSpan { span: close_span });
     }
-    Ok(completed)
+    Ok((completed, counts.total()))
 }

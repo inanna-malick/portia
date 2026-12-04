@@ -1,4 +1,4 @@
-//! Homogeneous DC-Carrier Constant-On SwiGLU Slots for the 7-Bank Phase-Multiplexed MMU,
+//! Homogeneous DC-Carrier Constant-On SwiGLU Slots for the 9-Bank Phase-Multiplexed MMU,
 //! with opt-in Universal Conic Carrier (`pos = 0` safe, `0` mean fallback) and `-100` exact-zero
 //! `bf16` reverse-bias (`ExactBf16ZeroConfig`) compilation.
 

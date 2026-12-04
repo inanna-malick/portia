@@ -1,5 +1,5 @@
 //! One checkpoint-bound SQL recipe in the shared lowered-plan envelope.
-use super::{SqlRecipe, TurnFramingRecipe};
+use super::SqlRecipe;
 use portia_arch::wire::deployment::{BankProtocol,BankRoutingPlan};
 use super::elaborate::sql_fit_program;
 use portia_core::{CartridgeBank,MountPolicy};
@@ -91,10 +91,7 @@ fn sql_bank_routing(recipe:&SqlRecipe) -> BankRoutingPlan {
     }
     let mut steered_banks=BTreeSet::new();
     collect(&recipe.circuit,MountPolicy::PermanentStatic,&mut steered_banks);
-    let protocol=match recipe.turn_framing {
-        TurnFramingRecipe::PostThinkDirect{}=>BankProtocol::QwenPostThinkDirect,
-        TurnFramingRecipe::PreThinkWithPlan(_)=>BankProtocol::QwenPreThinkWithPlan,
-    };
+    let protocol = BankProtocol::QwenPostThinkDirect;
     let declared_base_passthrough_banks=protocol.reachable_banks().difference(&steered_banks).copied().collect();
     BankRoutingPlan{protocol,steered_banks,declared_base_passthrough_banks}
 }

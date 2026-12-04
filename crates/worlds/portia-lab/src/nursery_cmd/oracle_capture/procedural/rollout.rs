@@ -260,7 +260,7 @@ pub struct Parent {
     db: PathBuf,
     probes: Vec<String>,
     ledger: portia_sql::SessionDbWriteLedger,
-    spans: Vec<EpisodeWireSpan>,
+    settled_spans: Vec<EpisodeWireSpan>,
     history: Vec<PublicRoomEvidence>,
 }
 
@@ -466,7 +466,7 @@ fn process_room_with_batch(
     let worker = h.worker.as_ref().context("missing rollout worker")?;
     let policy = worker.bank_resolution_policy();
     let thinking = thinking::ThinkingWindow {
-        tokens: portia_core::bpe::QwenThinkingTokens::for_family(worker.provenance().protocol_family().as_ref()),
+        tokens: worker.provenance().qwen_thinking_tokens(),
         policy: decode_policy,
     };
     ensure!(
@@ -502,27 +502,31 @@ fn process_room_with_batch(
         rec.inherited_history == history,
         "rollout inherited evidence differs from physical ancestry"
     );
-    let mut spans = warm_parent.map_or_else(Vec::new, |p| p.spans.clone());
-    let offset = spans.len();
+    let mut spans = warm_parent.map_or_else(Vec::new, |p| p.settled_spans.clone());
     replay::check_span_bytes(room_spans, tokenizer, &policy)?;
-    spans.extend_from_slice(room_spans);
-    let mut idx = offset
-        + replay::verify_entry(
-            room_spans,
-            node,
-            &driver,
-            &policy,
-            cold,
-        )?;
+    let entry = replay::verify_entry(room_spans, node, &driver, &policy, cold)?;
+    let mut settled = room.settled_spans.as_slice();
+    ensure!(settled.starts_with(&room_spans[..entry]), "settled rollout entry differs from acquisition");
+    spans.extend_from_slice(&settled[..entry]);
+    settled = &settled[entry..];
+    let mut active = &room_spans[entry..];
     let mut earlier = Vec::new();
     for (i, t) in rec.turns.iter().enumerate() {
         let ui = node
             .depth()
             .checked_add(i)
             .context("rollout turn index overflow")?;
+        let idx = spans.len();
+        let count = active.iter().take_while(|s| matches!(s.kind,
+            portia_runtime::EpisodeSpanKind::AssistantRelaySpan { turn_index, .. }
+            | portia_runtime::EpisodeSpanKind::ToolObservation { turn_index, .. } if turn_index == ui)).count();
+        spans.extend_from_slice(&active[..count]);
+        active = &active[count..];
         let turn = replay::verify_turn(
             &spans, idx, ui, t, h.wire_style, &policy,
         )?;
+        let consumed = replay::verify_settled(&turn, settled, tokenizer)?;
+        ensure!(turn.next == spans.len(), "unexpected active span after tool observation");
         rows.observe_thinking(h.active_trajectory_id, sha, &spans[..turn.next], idx, ui, thinking)?;
         let mode = t.action.mode();
         ensure!(
@@ -590,7 +594,7 @@ fn process_room_with_batch(
         if let Some(prose::ProseCorrection { subspan, first_repeat_byte,
             reference_payload: Some(reference_payload), property }) = prose::observe(
                 &mut rows.prose, tree, node, &driver, &pre, &history, &earlier, t, &turn.payload,
-                &spans, idx..turn.next, tokenizer, h.wire_style, h.active_trajectory_id,
+                &spans, idx..turn.next, tokenizer, h.active_trajectory_id,
                 sha, &room.transcript_sha256,
             )?
         {
@@ -598,7 +602,7 @@ fn process_room_with_batch(
             let (duty, section, grammar, observed) = match subspan {
                 prose::ProseSpan::Plan => (
                     PayloadCorrectionDuty::PlanClose(mode),
-                    turn.plan_spans.clone().context("prose teacher nominated a missing Base plan")?,
+                    turn.plan_spans.clone().context("prose teacher nominated a missing plan")?,
                     portia_core::GrammarCartridgeSpec::lark(portia_core::relay::PLAN_BODY_SINGLE_LINE_LARK),
                     format!(" {}", t.plan),
                 ),
@@ -629,17 +633,23 @@ fn process_room_with_batch(
             t.action.clone(),
             &t.observation,
         ));
-        idx = turn.next;
+        spans.truncate(idx);
+        spans.extend_from_slice(&settled[..consumed]);
+        settled = &settled[consumed..];
     }
+    ensure!(settled.is_empty(), "unexpected spans after settled turns");
     // An interrupted final turn may leave a raw suffix. It cannot enter another room's training prefix.
     if rec.completed_with_usable_poststate == Some(true) {
         ensure!(
-            idx == spans.len(),
+            active.is_empty(),
             "unexpected bytes after completed rollout"
         );
-    } else if idx < spans.len() {
+    } else if !active.is_empty() {
+        let idx = spans.len();
+        spans.extend_from_slice(active);
         let ui = node.depth().checked_add(rec.turns.len()).context("partial rollout turn overflow")?;
         rows.observe_thinking(h.active_trajectory_id, sha, &spans, idx, ui, thinking)?;
+        spans.truncate(idx);
     }
     history.push(PublicRoomEvidence {
         request: node.user_prompt.clone(),
@@ -649,7 +659,7 @@ fn process_room_with_batch(
         db,
         probes,
         ledger: driver.write_ledger().clone(),
-        spans,
+        settled_spans: spans,
         history,
     })
 }

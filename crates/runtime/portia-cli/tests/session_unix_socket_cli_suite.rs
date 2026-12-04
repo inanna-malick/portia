@@ -14,9 +14,11 @@ const MOCK_UNIX_SESSION_WORKER_PY: &str = r#"import json, sys
 
 def turn(mode_tid, mode_str, plan_tid, plan, pay_tid, payload, close_tag):
     return [
+        (3110, "Weigh the database evidence.", [3110]),
+        (248069, "</think>", [248069]),
         (mode_tid, f" {mode_str}", [mode_tid]),
         (60, "]", [60]),
-        (plan_tid, f"{plan}\n", [plan_tid, 198]),
+        (plan_tid, f" {plan}\n", [plan_tid, 198]),
         (pay_tid, payload, [pay_tid]),
         (198, f"\n{close_tag}", [198, 523]),
     ]
@@ -41,7 +43,7 @@ slots = {}
 
 def get_slot(sid):
     if sid not in slots:
-        slots[sid] = {"script": SCRIPT, "t_idx": 0, "k_idx": 0}
+        slots[sid] = {"script": SCRIPT, "t_idx": 0, "k_idx": 0, "tokens": []}
     return slots[sid]
 
 for line in sys.stdin:
@@ -68,11 +70,24 @@ for line in sys.stdin:
     cap_layers = req.get("capture_layers") or []
     if op in ("reset_session", "begin_task"):
         st["t_idx"] = st["k_idx"] = 0
-        resp = {"status": "prefilled", "token_ids": []}
+        st["tokens"].clear()
+        resp = {"status": "prefilled", "token_ids": [tid for batch in req.get("token_batches", []) for tid in batch] if req.get("token_batches") else []}
     elif op == "prefill":
-        resp = {"status": "prefilled", "token_ids": [21, 22]}
+        resp = {"status": "prefilled", "token_ids": [tid for batch in req.get("token_batches", []) for tid in batch] if req.get("token_batches") else [21, 22]}
+        if req.get("reset_kv"):
+            st["tokens"].clear()
+        if req["text"] == "<|im_start|>assistant\n[MODE:":
+            assert 3110 not in st["tokens"], "settled opener must follow rollback"
+        st["tokens"].extend(resp["token_ids"])
         if cap_layers:
             resp["captured_layers"] = {str(l): {"pre_mlp": [6.0, 8.0]} for l in cap_layers}
+    elif op == "generate_raw_tokens":
+        resp = {"status": "unknown_op", "op": "generate_raw_tokens"}
+    elif op == "clone_kv_slot":
+        src, dst = req["src_kv_slot"], req["dst_kv_slot"]
+        # Sampling script position advances independently from the simulated KV.
+        get_slot(dst)["tokens"] = get_slot(src)["tokens"].copy()
+        resp = {"status": "kv_slot_cloned", "src_kv_slot": src, "dst_kv_slot": dst, "existed": True}
     elif op == "sample_token":
         sc = st["script"]
         tid, piece, tids = sc[st["t_idx"]][st["k_idx"]]
@@ -81,6 +96,7 @@ for line in sys.stdin:
             st["t_idx"], st["k_idx"] = st["t_idx"] + 1, 0
         resp = {"status": "sampled_token", "token_id": tid, "token_piece": piece, "token_ids": tids}
     elif op == "consume_token":
+        st["tokens"].append(req["token_id"])
         resp = {"status": "consumed_token", "token_ids": [int(req["token_id"])]}
         if cap_layers:
             resp["captured_layers"] = {str(l): {"pre_mlp": [6.0, 8.0]} for l in cap_layers}
@@ -193,10 +209,8 @@ fn cli_session_subcommands_autospawn_unix_socket_daemon_and_drive_full_lifecycle
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .subsec_nanos();
-    let sock = std::path::PathBuf::from(format!(
-        "/tmp/prt-e2e-{}-{nanos}.sock",
-        std::process::id()
-    ));
+    let sock =
+        std::path::PathBuf::from(format!("/tmp/prt-e2e-{}-{nanos}.sock", std::process::id()));
     assert!(
         sock.as_os_str().as_encoded_bytes().len() <= 60,
         "test socket path must stay well under Darwin 103-byte SUN_LEN ceiling"
@@ -206,7 +220,8 @@ fn cli_session_subcommands_autospawn_unix_socket_daemon_and_drive_full_lifecycle
     let worker_py = td.path().join("mock_unix_worker.py");
     std::fs::write(&worker_py, MOCK_UNIX_SESSION_WORKER_PY).unwrap();
     let cart_08b = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors().nth(3)
+        .ancestors()
+        .nth(3)
         .unwrap()
         .join("artifacts/portia_v3_unified_cartridge_08b_base.json");
     let worker_cmd = format!("python3 {} {}", worker_py.display(), cart_08b.display());
@@ -220,7 +235,10 @@ fn cli_session_subcommands_autospawn_unix_socket_daemon_and_drive_full_lifecycle
         )
         .unwrap();
 
-    assert!(!sock.exists(), "socket must not exist before `session open`");
+    assert!(
+        !sock.exists(),
+        "socket must not exist before `session open`"
+    );
 
     // 1. `session open` auto-spawns detached `portia-cli rpc --unix-socket <sock>` and opens `s-1`!
     let catalog_id = "Qwen/Qwen3.5-0.8B-Base";
@@ -236,13 +254,18 @@ fn cli_session_subcommands_autospawn_unix_socket_daemon_and_drive_full_lifecycle
             "unix-accounts",
             "--model",
             "0.8b-base",
+            "--cartridge",
+            cart_08b.to_str().unwrap(),
             "--capture-layer",
             "22",
             "--worker-cmd",
             &worker_cmd,
         ],
     );
-    assert!(sock.exists(), "daemon socket must exist after `session open`");
+    assert!(
+        sock.exists(),
+        "daemon socket must exist after `session open`"
+    );
     assert_eq!(opened["session_id"], json!("s-1"));
     assert_eq!(opened["model"], catalog_id);
     assert_eq!(opened["label"], json!("unix-accounts"));
@@ -265,10 +288,18 @@ fn cli_session_subcommands_autospawn_unix_socket_daemon_and_drive_full_lifecycle
 
     let revised_pause = run_session_cli(
         &sock,
-        &["resume", "s-1", "--revise", "Use +25 instead of +10 on account 1"],
+        &[
+            "resume",
+            "s-1",
+            "--revise",
+            "Use +25 instead of +10 on account 1",
+        ],
     );
     assert_eq!(revised_pause["status"], json!("awaiting_ask_reply"));
-    assert_eq!(revised_pause["breakpoint"]["widget"], json!("write_sql_confirm"));
+    assert_eq!(
+        revised_pause["breakpoint"]["widget"],
+        json!("write_sql_confirm")
+    );
     assert_eq!(
         revised_pause["breakpoint"]["sql"],
         json!("UPDATE accounts SET balance = balance + 25 WHERE id = 1")
@@ -295,7 +326,11 @@ fn cli_session_subcommands_autospawn_unix_socket_daemon_and_drive_full_lifecycle
     //    plus `--isolate-copy --yolo` sandbox execution without confirmation pause:
     let queried = run_session_cli(
         &sock,
-        &["query", "s-1", "SELECT id, owner, balance FROM accounts WHERE id = 1"],
+        &[
+            "query",
+            "s-1",
+            "SELECT id, owner, balance FROM accounts WHERE id = 1",
+        ],
     );
     assert_eq!(queried["session_id"], json!("s-1"));
     assert_eq!(queried["columns"], json!(["id", "owner", "balance"]));
@@ -303,10 +338,20 @@ fn cli_session_subcommands_autospawn_unix_socket_daemon_and_drive_full_lifecycle
     assert_eq!(queried["rows"], json!([[1, "Inanna", 125]]));
 
     let mutating_out = Command::new(env!("CARGO_BIN_EXE_portia-cli"))
-        .args(["session", "--socket", sock.to_str().unwrap(), "query", "s-1", "DELETE FROM accounts"])
+        .args([
+            "session",
+            "--socket",
+            sock.to_str().unwrap(),
+            "query",
+            "s-1",
+            "DELETE FROM accounts",
+        ])
         .output()
         .expect("invoke mutating session query");
-    assert!(!mutating_out.status.success(), "session query must reject mutating SQL");
+    assert!(
+        !mutating_out.status.success(),
+        "session query must reject mutating SQL"
+    );
 
     let s2_open = run_session_cli(
         &sock,
@@ -314,6 +359,8 @@ fn cli_session_subcommands_autospawn_unix_socket_daemon_and_drive_full_lifecycle
             "open",
             "--db",
             &db_path.display().to_string(),
+            "--cartridge",
+            cart_08b.to_str().unwrap(),
             "--isolate-copy",
             "--yolo",
             "--caller",
@@ -333,14 +380,24 @@ fn cli_session_subcommands_autospawn_unix_socket_daemon_and_drive_full_lifecycle
             dialect: portia_sql_types::SqlDialectKind::Sqlite,
             access: portia_sql_types::SessionAccessMode::ReadWrite,
             caller: portia_sql_types::InteractionChannel::SubagentIpc,
-        }.system_envelope()
+        }
+        .system_envelope()
     );
-    let s2_q = run_session_cli(&sock, &["query", "s-2", "SELECT balance FROM accounts WHERE id = 1"]);
+    let s2_q = run_session_cli(
+        &sock,
+        &["query", "s-2", "SELECT balance FROM accounts WHERE id = 1"],
+    );
     assert_eq!(s2_q["rows"], json!([[175]]));
-    assert_eq!(run_session_cli(&sock, &["close", "s-2"])["status"], json!("closed"));
+    assert_eq!(
+        run_session_cli(&sock, &["close", "s-2"])["status"],
+        json!("closed")
+    );
 
     // Original database remains at 125 after `--isolate-copy --yolo` sandbox closes:
-    let orig_after_s2 = run_session_cli(&sock, &["query", "s-1", "SELECT balance FROM accounts WHERE id = 1"]);
+    let orig_after_s2 = run_session_cli(
+        &sock,
+        &["query", "s-1", "SELECT balance FROM accounts WHERE id = 1"],
+    );
     assert_eq!(orig_after_s2["rows"], json!([[125]]));
 
     // 5. `session inspect s-1 --tokens --norms`, `session reset s-1`, `session close s-1`, `session shutdown-daemon`.
@@ -352,11 +409,30 @@ fn cli_session_subcommands_autospawn_unix_socket_daemon_and_drive_full_lifecycle
             dialect: portia_sql_types::SqlDialectKind::Sqlite,
             access: portia_sql_types::SessionAccessMode::ReadWrite,
             caller: portia_sql_types::InteractionChannel::HumanColleague,
-        }.system_envelope()
+        }
+        .system_envelope()
     );
     let context = inspected["concatenated_raw_context"].as_str().unwrap();
     assert_eq!(context.matches("<|im_start|>system\n").count(), 1);
-    assert_eq!(inspected["spans"][0]["captured_pre_mlp_l2_norms"], json!([10.0]));
+    assert!(!context.contains("<|im_start|>assistant\n<think>"));
+    assert!(!context.contains("Weigh the database evidence."));
+    assert!(context.contains("\nPlan: Inspect accounts.\n"));
+    let active_spans = inspected["spans"].as_array().unwrap();
+    assert!(active_spans
+        .iter()
+        .any(|span| span["phase"] == "ThinkingBody"
+            && span["raw_text"] == "Weigh the database evidence."));
+    let active_tokens: u64 = active_spans
+        .iter()
+        .map(|span| span["token_count"].as_u64().unwrap())
+        .sum();
+    assert_eq!(inspected["total_tokens_in_trace"], json!(active_tokens));
+    let settled_tokens = inspected["total_tokens_in_kv"].as_u64().unwrap();
+    assert!(settled_tokens > 0 && settled_tokens < active_tokens);
+    assert_eq!(
+        inspected["spans"][0]["captured_pre_mlp_l2_norms"],
+        json!([10.0])
+    );
     assert!(inspected["spans"][0]["token_ids"].as_array().is_some());
 
     let reset = run_session_cli(&sock, &["reset", "s-1"]);
@@ -374,5 +450,8 @@ fn cli_session_subcommands_autospawn_unix_socket_daemon_and_drive_full_lifecycle
     while sock.exists() && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    assert!(!sock.exists(), "Unix socket must be unlinked after `shutdown-daemon`");
+    assert!(
+        !sock.exists(),
+        "Unix socket must be unlinked after `shutdown-daemon`"
+    );
 }

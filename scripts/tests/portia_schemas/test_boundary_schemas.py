@@ -10,10 +10,11 @@ import unittest
 
 from scripts.portia_schemas import (
     CaptureMetadata, CartridgeManifestHeader, LoweredCircuitPlan, NurseryReport, RecordedTurn,
+    settled_assistant_turn_texts,
 )
 
 
-from scripts.tests.mech_interp.fixtures.plan import as_sql_plan
+from scripts.tests.mech_interp.fixtures.plan import as_sql_plan, post_think_framing
 from scripts.worker_common.checkpoint.cli_binary import try_resolve_portia_cli_binary
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -75,6 +76,15 @@ class SqlModeWireTests(unittest.TestCase):
 
 
 class NurseryTests(unittest.TestCase):
+    def test_settled_envelope_matches_rust_plan_and_route_bytes(self):
+        for mode, label, tag in (("Probe", "Probe", "sql"), ("Read", "Read", "sql"), ("Write", "Write", "sql"),
+                                 ("Ask", "Ask", "to_user"), ("Abstain", "Hold", "to_user"), ("Result", "Result", "result")):
+            with self.subTest(mode=mode):
+                self.assertEqual(settled_assistant_turn_texts(mode, "  Inspect.\r\n", "検査"), (
+                    "<|im_start|>assistant\n[MODE:", f" {label}]", "\nPlan:  Inspect.\n",
+                    f"<{tag}>\n検査\n", f"</{tag}><|im_end|>\n"))
+        self.assertEqual(settled_assistant_turn_texts("Read", " \n", "")[2], "\nPlan:\n")
+
     def test_outcomes_preserve_grade_rubric_and_lineage(self):
         for wire, kind, passed, failure in (
             ("perfect", "perfect", True, None),
@@ -321,7 +331,7 @@ class CompilerBoundaryTests(unittest.TestCase):
         diode = {"promote_token_id": 0, "suppress_token_ids": [0xFFFF_FFFF], "suppress_weight": 1.0,
                  "base_amp": 2, "fork_token_offset": 0, "min_span_tokens": 2}
         plan = {"target_layer": 22,
-                "turn_framing": {"kind": "post_think_direct"},
+                "turn_framing": post_think_framing(),
                 "payload_diodes": {"close_token_id": 7, "include_closers": True, "base_payload_beta": 0.5, "result_array_open_diode": diode}}
         self.assertEqual(LoweredCircuitPlan.from_dict(as_sql_plan(plan)).payload_diodes.result_array_open_diode.suppress_token_ids,
                          (0xFFFF_FFFF,))
@@ -337,13 +347,13 @@ class CompilerBoundaryTests(unittest.TestCase):
                 ):
                     LoweredCircuitPlan.from_dict(as_sql_plan(plan))
 
-    def test_postthink_framing_rejects_foreign_plan_fields(self):
+    def test_postthink_framing_requires_plan_fields(self):
         plan = {"target_layer": 0,
-                "turn_framing": {"kind": "post_think_direct"},
+                "turn_framing": post_think_framing(),
                 "payload_diodes": {"close_token_id": 9, "include_closers": False, "base_payload_beta": 1}}
         self.assertIsNone(LoweredCircuitPlan.from_dict(as_sql_plan(plan)).lookup_diode_or_ledge("readonly_plan_step0_diode"))
-        plan["turn_framing"]["step_zero_induction_ledges"] = []
-        with self.assertRaisesRegex(ValueError, "post_think_direct cannot contain"):
+        del plan["turn_framing"]["step_zero_induction_ledges"]
+        with self.assertRaisesRegex(ValueError, "step_zero_induction_ledges"):
             LoweredCircuitPlan.from_dict(as_sql_plan(plan))
 
     def test_manifest_bank_keys_match_canonical_worker_spellings(self):

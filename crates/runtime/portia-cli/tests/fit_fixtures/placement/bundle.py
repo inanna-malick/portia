@@ -48,6 +48,17 @@ def checkpoint_tokenizer(effective):
     return json.dumps(json.loads(effective), ensure_ascii=False, indent=2).encode()
 
 
+def verify_sampled_plan(capture, effective):
+    vocab = json.loads(effective)["model"]["vocab"]
+    plans = [span for span in json.loads(capture)["operational_tape"]["spans"]
+             if span["requested_bank"].startswith("ModePlan:")]
+    if not plans:
+        raise ValueError("placement acquisition lacks the checkpoint's sampled plan")
+    expected = [vocab["Ċ"], vocab["Plan:"], vocab["ĠProceed."], vocab["Ċ"]]
+    if any(span["text"] != "\nPlan: Proceed.\n" or span["token_ids"] != expected for span in plans):
+        raise ValueError("sampled placement plan lost its physical leading-space token")
+
+
 def write_member(archive, name, data):
     entry = ZipInfo(name, (1980, 1, 1, 0, 0, 0))
     entry.create_system = 3
@@ -59,7 +70,9 @@ def pack(capture, archive, checkpoint):
     body = capture.read_bytes()
     parts = members(body)
     expected = (checkpoint / "tokenizer.json").read_bytes()
-    if checkpoint_tokenizer(capture.with_name(parts[2]).read_bytes()) != expected:
+    effective = capture.with_name(parts[2]).read_bytes()
+    verify_sampled_plan(body, effective)
+    if checkpoint_tokenizer(effective) != expected:
         raise ValueError("serialized effective tokenizer did not reproduce the exact checkpoint bytes")
     with ZipFile(archive, "w") as out:
         for part in parts:
@@ -77,7 +90,9 @@ def unpack(archive, target):
         exact_members = (*parts, *[f"checkpoint/{name}" for name in CHECKPOINT_FILES], CHECKPOINT_TOKENIZER_DIGEST)
         if len(exact_members) != len(source.namelist()) or set(exact_members) != set(source.namelist()):
             raise ValueError("archive does not contain precisely its declared source files")
-        tokenizer = checkpoint_tokenizer(source.read(parts[2]))
+        effective = source.read(parts[2])
+        verify_sampled_plan(body, effective)
+        tokenizer = checkpoint_tokenizer(effective)
         if sha256(tokenizer).hexdigest().encode() != source.read(CHECKPOINT_TOKENIZER_DIGEST):
             raise ValueError("reconstructed checkpoint tokenizer digest differs")
         for part in parts:

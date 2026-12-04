@@ -677,6 +677,14 @@ pub(super) fn overlay(
         replay.probes.len() == bank.routing.protocol.reachable_banks().len(),
         "not all bank phases were measured"
     );
+    let read_plan = CartridgeBank::ModePlan(Mode::Read);
+    ensure!(
+        bank.routing.declared_base_passthrough_banks.contains(&read_plan)
+            && replay.probes.iter().any(|p| {
+                p.bank == read_plan && p.slot == installed_slot && p.driver.is_none()
+            }),
+        "the reachable Read plan must be measured with the native shutter disarmed"
+    );
     ensure!(
         published
             .compilation
@@ -751,7 +759,8 @@ pub(super) fn overlay(
         .as_array_mut()
         .unwrap()
         .last_mut()
-        .unwrap()["requested_bank"] = json!(CartridgeBank::ModePlan(Mode::Read));
+        .unwrap()["requested_bank"] =
+        json!(CartridgeBank::ExoPlan(portia_core::exo::ExoChannel::Read));
     reject(unreachable, "outside the registered protocol")?;
 
     for change_token in [true, false] {

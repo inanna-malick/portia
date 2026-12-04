@@ -256,6 +256,17 @@ impl WorkerTransport for ConfiguredWorkerClient {
         self.transport_mut().prefill_token_batches(bank, pen, batches, kv_disposition)
     }
 
+    fn prefill_token_batches_with_capture(
+        &mut self,
+        bank: CartridgeBank,
+        pen: PenOwner,
+        batches: &[Vec<u32>],
+        kv_disposition: KvPrefillDisposition,
+        capture: &CaptureRequest,
+    ) -> Result<PrefillOutcome> {
+        self.transport_mut().prefill_token_batches_with_capture(bank, pen, batches, kv_disposition, capture)
+    }
+
     fn sample_token(
         &mut self,
         bank: CartridgeBank,

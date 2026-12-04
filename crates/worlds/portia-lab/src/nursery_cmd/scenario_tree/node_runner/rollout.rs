@@ -98,7 +98,7 @@ impl RecordedSqlSource {
             sha256,
             wire_style: worker.qwen_turn_wire_style(),
             legacy_local_sha256,
-            think_close: portia_core::bpe::QwenThinkingTokens::for_family(worker.protocol_family().as_ref()).think_close,
+            think_close: worker.qwen_thinking_tokens().think_close,
         })
     }
 }
@@ -132,7 +132,10 @@ pub(super) fn forced_turn_offsets(spans: &[EpisodeWireSpan], depth: usize, compl
 #[serde(deny_unknown_fields)]
 pub struct RecordedSqlRoom {
     pub provenance_sha256: String,
+    /// Chronological worker acknowledgements, including in-flight thinking on an aborted turn.
     pub spans: Vec<EpisodeWireSpan>,
+    /// Room-local committed KV history, with private thinking folded out.
+    pub settled_spans: Vec<EpisodeWireSpan>,
     pub transcript_sha256: String,
 }
 
@@ -142,6 +145,7 @@ impl RecordedSqlRoom {
         source: &RecordedSqlSource,
         provenance_sha256: &str,
         spans: &[EpisodeWireSpan],
+        settled_spans: &[EpisodeWireSpan],
         bank_sha256: &str,
     ) -> Result<String> {
         ensure!(receipt.sql_socket_span.is_none(), "rollout room contains competing lean socket evidence");
@@ -162,7 +166,7 @@ impl RecordedSqlRoom {
             "rollout public turns lack a consumed wire"
         );
         ensure!(
-            spans.iter().all(|s| s.captured_layers.is_empty()
+            spans.iter().chain(settled_spans).all(|s| s.captured_layers.is_empty()
                 && s.captured_sites.is_empty()
                 && (s.text.is_empty() || !s.token_ids.is_empty())),
             "rollout spans require acknowledged token IDs and no activation overrides"
@@ -175,7 +179,7 @@ impl RecordedSqlRoom {
             && spans.iter().filter(|s| s.thinking_budget_forced).all(|s| s.token_ids == [source.think_close])),
             "forced thinking close differs from the measured Post worker");
         digest(
-            b"portia.sql_rollout_room.v1\0",
+            b"portia.sql_rollout_room.v2\0",
             &(
                 bank_sha256,
                 provenance_sha256,
@@ -192,7 +196,7 @@ impl RecordedSqlRoom {
                 receipt.completed_with_usable_poststate,
                 receipt.turns_executed,
                 &receipt.turns,
-                spans,
+                (spans, settled_spans),
             ),
         )
     }
@@ -201,12 +205,14 @@ impl RecordedSqlRoom {
         receipt: &ScenarioNodeReceipt,
         source: &RecordedSqlSource,
         spans: Vec<EpisodeWireSpan>,
+        settled_spans: Vec<EpisodeWireSpan>,
         bank_sha256: &str,
     ) -> Result<Self> {
-        let transcript_sha256 = Self::transcript(receipt, source, &source.sha256, &spans, bank_sha256)?;
+        let transcript_sha256 = Self::transcript(receipt, source, &source.sha256, &spans, &settled_spans, bank_sha256)?;
         Ok(Self {
             provenance_sha256: source.sha256.clone(),
             spans,
+            settled_spans,
             transcript_sha256,
         })
     }
@@ -222,7 +228,7 @@ impl RecordedSqlRoom {
             "rollout measured source differs from replay worker"
         );
         ensure!(
-            self.transcript_sha256 == Self::transcript(receipt, source, &self.provenance_sha256, &self.spans, bank_sha256)?,
+            self.transcript_sha256 == Self::transcript(receipt, source, &self.provenance_sha256, &self.spans, &self.settled_spans, bank_sha256)?,
             "rollout transcript digest differs from its observed room, actions or wire"
         );
         Ok(())
@@ -309,7 +315,7 @@ pub(crate) mod test_support {
         let mut legacy = sealed.clone();
         legacy.provenance_sha256 = source.legacy_local_sha256.clone().context("expected local rollout")?;
         legacy.transcript_sha256 = RecordedSqlRoom::transcript(
-            receipt, source, &legacy.provenance_sha256, &legacy.spans, bank,
+            receipt, source, &legacy.provenance_sha256, &legacy.spans, &legacy.settled_spans, bank,
         )?;
         Ok(legacy)
     }

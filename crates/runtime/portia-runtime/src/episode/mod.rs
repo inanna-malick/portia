@@ -25,7 +25,7 @@ pub use driver::{
     drive_episode_async, drive_episode_replay, drive_episode_sync, replay_episode_from_tape,
     EpisodeReplayTape, RecordedEffectReply,
 };
-pub use relay_driver::{drive_single_relay_turn, drive_single_relay_turn_with_style};
+pub use relay_driver::drive_single_relay_turn;
 pub use types::{
     EpisodeConfig, EpisodeRunOutput, EpisodeStreamEvent, EpisodeYield, SessionResetPolicy, WarmKvSessionState,
     DEFAULT_MAX_TOKENS_PER_TURN,
@@ -38,9 +38,9 @@ use crate::calibration::{
 use crate::env::{AskWidgetKind, EpistemicDomainEnv, EpisodeObservation};
 use crate::error::{BoxedEnvError, Result, RuntimeError};
 use crate::stdio_client::{CaptureRequest, WorkerTransport};
-use crate::wire::{emit_replay_spans_for_turn_with_style, EpisodeSpanKind, EpisodeWireSpan};
+use crate::wire::{AssistantTurnView, EpisodeSpanKind, EpisodeWireSpan};
 use portia_core::relay::protocol::{QwenChatMlProtocol, WireProtocol};
-use portia_core::relay::{BankResolutionPolicy, CompletedRelayTurn, QwenTurnWireStyle, RelayPhase};
+use portia_core::relay::{BankResolutionPolicy, CompletedRelayTurn};
 use portia_core::{Mode, SessionInterruptReply};
 use std::sync::atomic::AtomicBool;
 
@@ -105,6 +105,7 @@ pub struct EpisodeMachine<Obs, P: WireProtocol = QwenChatMlProtocol> {
     cycles: TurnCycleDetector,
     events: Vec<SessionEvent<Obs, P>>,
     spans: Vec<EpisodeWireSpan>,
+    settled_spans: Vec<EpisodeWireSpan>,
     state_version_before: Option<u64>,
 }
 
@@ -120,6 +121,7 @@ impl<Obs: EpisodeObservation<P>, P: WireProtocol> EpisodeMachine<Obs, P> {
             cycles: TurnCycleDetector::default(),
             events: Vec::new(),
             spans: Vec::new(),
+            settled_spans: Vec::new(),
             state_version_before: None,
         }
     }
@@ -131,6 +133,27 @@ impl<Obs: EpisodeObservation<P>, P: WireProtocol> EpisodeMachine<Obs, P> {
     #[must_use]
     pub fn spans(&self) -> &[EpisodeWireSpan] {
         &self.spans
+    }
+
+    #[must_use]
+    pub fn settled_spans(&self) -> &[EpisodeWireSpan] {
+        &self.settled_spans
+    }
+
+    fn record_shared_prefill(&mut self, span: EpisodeWireSpan) -> Result<()> {
+        if !span.text.is_empty() && span.token_ids.is_empty() {
+            return Err(RuntimeError::invalid_transition("nonempty prefill lacks acknowledged token IDs"));
+        }
+        self.settled_spans.push(EpisodeWireSpan {
+            captured_layers: Default::default(),
+            captured_sites: Default::default(),
+            text: span.text.clone(),
+            token_ids: span.token_ids.clone(),
+            kind: span.kind.clone(),
+            ..span
+        });
+        self.spans.push(span);
+        Ok(())
     }
 
     pub fn kv_has_tool_obs(&self) -> bool {
@@ -236,7 +259,9 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
                         });
                     }
                     if let Some(yielded) =
-                        self.step_one_turn(env, worker, turn_idx, cancel_requested, &mut on_event)?
+                        self.step_one_turn(env, worker, turn_idx, cancel_requested, &mut on_event).inspect_err(|_| {
+                            self.phase = EpisodePhase::Finished { completion: RunCompletionState::Errored };
+                        })?
                     {
                         return Ok(yielded);
                     }
@@ -336,6 +361,7 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
         self.events.push(SessionEvent {
             mode: completed.mode,
             route: completed.route,
+            thinking: completed.thinking,
             plan: completed.plan,
             payload: completed.payload,
             action: completed.action,
@@ -406,6 +432,7 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
         self.events.push(SessionEvent {
             mode: completed.mode,
             route: completed.route,
+            thinking: completed.thinking,
             plan: completed.plan,
             payload: completed.payload,
             action: completed.action,
@@ -445,37 +472,12 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
     pub fn turn_replay_spans(
         &self,
         bank_policy: &BankResolutionPolicy,
-    ) -> Result<Vec<[EpisodeWireSpan; 4]>> {
-        let wire_style = self
-            .spans
-            .iter()
-            .find(|span| matches!(span.kind, EpisodeSpanKind::AssistantRelaySpan {
-                    phase: RelayPhase::TurnOpenPrefill,
-                    ..
-                }))
-            .and_then(|span| QwenTurnWireStyle::from_turn_open_prefill(&span.text))
-            .unwrap_or_default();
-        self.turn_replay_spans_with_style(bank_policy, wire_style)
-    }
-
-    pub fn turn_replay_spans_with_style(
-        &self,
-        bank_policy: &BankResolutionPolicy,
-        wire_style: QwenTurnWireStyle,
-    ) -> Result<Vec<[EpisodeWireSpan; 4]>> {
+    ) -> Result<Vec<[EpisodeWireSpan; 5]>> {
         self.events
             .iter()
             .enumerate()
             .map(|(idx, ev)| {
                 let turn_index = checked_ui_turn_index(self.config.base_ui_turn_index, idx)?;
-                let mut replay = emit_replay_spans_for_turn_with_style(
-                    turn_index,
-                    ev.mode,
-                    &ev.plan,
-                    &ev.payload,
-                    bank_policy,
-                    wire_style,
-                );
                 let records = self.spans.iter().filter_map(|span| {
                     if let EpisodeSpanKind::AssistantRelaySpan { turn_index: index, phase, span_index } = span.kind {
                         (index == turn_index).then(|| portia_core::relay::PenSpanRecord {
@@ -487,8 +489,7 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
                         None
                     }
                 }).collect::<Vec<_>>();
-                crate::wire::fold_recorded_turn(&mut replay, wire_style, &records)?;
-                Ok(replay)
+                crate::wire::fold_recorded_turn(AssistantTurnView::Active, turn_index, ev.mode, &records, bank_policy)
             })
             .collect()
     }

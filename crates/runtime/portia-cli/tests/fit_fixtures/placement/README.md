@@ -21,6 +21,10 @@ leading-space token followed by the closing bracket. Source tapes retain
 the bytes consumed by the relay. The typed abstention mode remains
 `Abstain` and its router label is `Hold`.
 
+The checkpoint emits ` Proceed.` as one token under the single-line plan
+grammar. Packing and unpacking verify its recorded ID after the `Plan:`
+frame against the effective tokenizer in the capture.
+
 To regenerate, run the ignored Rust integration test
 `placement::regenerate_six_layer_placement_source` in `postthink_staged`
 with `PORTIA_PLACEMENT_WRITE_BUNDLE` set to an absolute destination ZIP path.

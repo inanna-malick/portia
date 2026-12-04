@@ -59,6 +59,9 @@ pub struct ScriptedWorker {
     pub step_counter: usize,
     pub active_kv_slot: String,
     pub slot_step_counters: BTreeMap<String, usize>,
+    pub created_snapshots: usize,
+    pub cancel_during_replay: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pub slots: BTreeMap<String, Vec<(CartridgeBank, Vec<u32>)>>,
     pub provenance: RuntimeProvenance,
     pub manifest_grammars: BTreeMap<Mode, GrammarCartridgeSpec>,
 }
@@ -73,6 +76,9 @@ impl ScriptedWorker {
             step_counter: 0,
             active_kv_slot: "default".to_string(),
             slot_step_counters: BTreeMap::from([("default".to_string(), 0)]),
+            created_snapshots: 0,
+            cancel_during_replay: None,
+            slots: BTreeMap::from([("default".to_string(), Vec::new())]),
             provenance: RuntimeProvenance {
                 requested_model: "mock-qwen3.5".to_string(),
                 ..RuntimeProvenance::default()
@@ -88,6 +94,10 @@ impl ScriptedWorker {
         payload: &str,
         use_double_newline_271: bool,
     ) {
+        let close = portia_core::bpe::QwenThinkingTokens::for_family(
+            self.provenance.resolved_model_family.as_ref(),
+        ).think_close;
+        self.samples.push_back((close, "</think>".into(), vec![close]));
         for (tid, piece) in mode_tokens(mode) {
             self.samples
                 .push_back((tid, piece.to_string(), vec![tid, 999]));
@@ -157,9 +167,13 @@ pub fn mode_tokens(mode: Mode) -> [(u32, &'static str); 2] {
 impl WorkerTransport for ScriptedWorker {
     fn generate_raw_tokens(&mut self, request: GenerateRawTokensRequest) -> Result<GenerateRawTokensReply> {
         request.validate()?;
-        self.raw_reply.take().ok_or_else(|| WorkerFatalError::UnknownOp {
+        let reply = self.raw_reply.take().ok_or_else(|| WorkerFatalError::UnknownOp {
             op: "generate_raw_tokens".to_owned(),
-        }.into())
+        })?;
+        self.slots.entry(self.active_kv_slot.clone()).or_default().extend(
+            reply.emitted_token_ids.iter().map(|id| (request.bank, vec![*id]))
+        );
+        Ok(reply)
     }
 
     fn bank_resolution_policy(&self) -> BankResolutionPolicy {
@@ -176,6 +190,8 @@ impl WorkerTransport for ScriptedWorker {
 
     fn reset_session(&mut self) -> Result<()> {
         self.ops.push(RecordedOp::ResetSession);
+        self.slots.insert(self.active_kv_slot.clone(), Vec::new());
+        self.slot_step_counters.insert(self.active_kv_slot.clone(), 0);
         Ok(())
     }
 
@@ -184,11 +200,16 @@ impl WorkerTransport for ScriptedWorker {
         Ok(())
     }
 
+    fn active_kv_slot_id(&self) -> &str {
+        &self.active_kv_slot
+    }
+
     fn select_kv_slot(&mut self, kv_slot: &str) {
         let trimmed = kv_slot.trim();
         let slot_id = if trimmed.is_empty() { "default" } else { trimmed };
         self.active_kv_slot = slot_id.to_string();
         self.slot_step_counters.entry(slot_id.to_string()).or_insert(0);
+        self.slots.entry(slot_id.to_string()).or_default();
     }
 
     fn clone_kv_slot(&mut self, src_slot: &str, dst_slot: &str) -> Result<bool> {
@@ -205,9 +226,12 @@ impl WorkerTransport for ScriptedWorker {
         }
         if let Some(&src_steps) = self.slot_step_counters.get(src_id) {
             self.slot_step_counters.insert(dst_trimmed.to_string(), src_steps);
+            self.created_snapshots += usize::from(dst_trimmed.contains(".__pre_turn_"));
+            self.slots.insert(dst_trimmed.to_string(), self.slots[src_id].clone());
             Ok(true)
         } else {
             self.slot_step_counters.insert(dst_trimmed.to_string(), 0);
+            self.slots.insert(dst_trimmed.to_string(), Vec::new());
             Ok(false)
         }
     }
@@ -215,6 +239,7 @@ impl WorkerTransport for ScriptedWorker {
     fn drop_kv_slot(&mut self, kv_slot: &str) -> Result<bool> {
         let trimmed = kv_slot.trim();
         let slot_id = if trimmed.is_empty() { "default" } else { trimmed };
+        self.slots.remove(slot_id);
         let removed = self.slot_step_counters.remove(slot_id);
         if self.active_kv_slot == slot_id {
             self.active_kv_slot = "default".to_string();
@@ -233,7 +258,7 @@ impl WorkerTransport for ScriptedWorker {
         let text = chunk.into_inner();
         let tids: Vec<u32> = match text.as_str() {
             portia_core::relay::POST_THINK_TURN_OPEN_PREFILL => vec![100, TOKEN_NEWLINE],
-            _ => text.bytes().take(8).map(u32::from).collect(),
+            _ => text.bytes().map(u32::from).collect(),
         };
         self.ops.push(RecordedOp::Prefill {
             bank,
@@ -243,9 +268,12 @@ impl WorkerTransport for ScriptedWorker {
             capture_layers: capture.layers.clone(),
             capture_residual: capture.values.includes_residual(),
         });
+        let tids = if tids.is_empty() { vec![1] } else { tids };
+        if kv_disposition.should_reset_kv() { self.slots.entry(self.active_kv_slot.clone()).or_default().clear(); }
+        self.slots.entry(self.active_kv_slot.clone()).or_default().push((bank, tids.clone()));
         let captured_layers = self.make_captures(capture, 11);
         Ok(PrefillOutcome {
-            token_ids: if tids.is_empty() { vec![1] } else { tids },
+            token_ids: tids,
             captured_layers,
             top_token_ids: vec![777, 888],
             ..PrefillOutcome::default()
@@ -259,6 +287,12 @@ impl WorkerTransport for ScriptedWorker {
         batches: &[Vec<u32>],
         disposition: KvPrefillDisposition,
     ) -> Result<()> {
+        let resident = self.slots.entry(self.active_kv_slot.clone()).or_default();
+        if disposition.should_reset_kv() { resident.clear(); }
+        resident.extend(batches.iter().map(|batch| (bank, batch.clone())));
+        if let Some(flag) = self.cancel_during_replay.take() {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         self.ops.push(RecordedOp::ReplayBatches {
             bank,
             pen,
@@ -337,6 +371,7 @@ impl WorkerTransport for ScriptedWorker {
             capture_layers: capture.layers.clone(),
             capture_residual: capture.values.includes_residual(),
         });
+        self.slots.entry(self.active_kv_slot.clone()).or_default().push((bank, vec![token_id]));
         let captured_layers = self.make_captures(capture, token_id);
         Ok(ConsumeTokenOutcome {
             token_ids: vec![token_id],

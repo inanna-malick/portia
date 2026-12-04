@@ -389,9 +389,9 @@ class XRayTelemetryV3Tests(unittest.TestCase):
         scope = DeltaNetStateScope(self.vlm, self.tok)
         wire = (
             "<|im_start|>user\nFix column query.<|im_end|>\n"
-            "<|im_start|>assistant\n<sql>\nSELECT bad FROM t;\n</sql><|im_end|>\n"
+            "<|im_start|>assistant\n[MODE: Read]\nPlan: Query the column.\n<sql>\nSELECT bad FROM t;\n</sql><|im_end|>\n"
             "<|im_start|>user\n<tool_response>\n{\"ok\":false,\"error\":\"no such column\"}\n</tool_response><|im_end|>\n"
-            "<|im_start|>assistant\n<think>\n[MODE:"
+            "<|im_start|>assistant\n<think>\nInspect the query error.\n</think>\n\n[MODE:"
         )
         res_a = scope.analyze_trajectory(
             wire,

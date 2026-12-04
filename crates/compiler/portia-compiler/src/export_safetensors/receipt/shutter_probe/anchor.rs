@@ -46,7 +46,6 @@ fn terminal_spans(
     vocab: usize,
 ) -> Result<TerminalTrial> {
     let style = match protocol {
-        BankProtocol::QwenPreThinkWithPlan => QwenTurnWireStyle::PreThinkWithPlan,
         BankProtocol::QwenPostThinkDirect => QwenTurnWireStyle::PostThinkDirect,
         BankProtocol::InklingExo => anyhow::bail!("SQL terminal replay requires a Qwen relay"),
     };

@@ -290,6 +290,21 @@ mod tests {
     };
 
     #[test]
+    fn quantitative_thinking_entry_tracks_qwen_instruct_tuning() {
+        for (identity, thinking_entry) in [
+            ("Qwen/Qwen3.5-0.8B-Base", false),
+            ("Qwen/Qwen3.5-0.8B", true),
+            ("Qwen/Qwen3-4B-Base", false),
+            ("Qwen/Qwen3-4B", true),
+            (ModelFamily::INKLING_2_MINI_ID, false),
+            ("example/custom-checkpoint", false),
+        ] {
+            let family = ModelFamily::parse_flexible(identity).unwrap();
+            assert_eq!(measures_thinking_entry(&family), thinking_entry, "{identity}");
+        }
+    }
+
+    #[test]
     fn quantitative_greedy_checkpoint_cover_keeps_records_and_prompt_end_rows_on_their_measured_sides(
     ) {
         let stop_tokens = crate::wsm_cli::tests::qwen_stops(64);

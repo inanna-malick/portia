@@ -88,9 +88,19 @@ for line in sys.stdin:
         closing_label = False
         sys.stdout.write(json.dumps({"status": "prefilled", "token_ids": [198]}) + "\n")
         sys.stdout.flush()
-    elif op in ("begin_task", "prefill"):
-        sys.stdout.write(json.dumps({"status": "prefilled", "token_ids": [256, 257]}) + "\n")
+    elif op in ("begin_task", "prefill", "prefill_untraced"):
+        ids = [t for batch in req["token_batches"] for t in batch] if req.get("token_batches") else [256, 257]
+        sys.stdout.write(json.dumps({"status": "prefilled", "token_ids": ids}) + "\n")
         sys.stdout.flush()
+    elif op == "clone_kv_slot":
+        resp = {"status": "kv_slot_cloned", "src_kv_slot": req["src_kv_slot"], "dst_kv_slot": req["dst_kv_slot"], "existed": True}
+        print(json.dumps(resp), flush=True)
+    elif op == "drop_kv_slot":
+        resp = {"status": "kv_slot_dropped", "kv_slot": req["kv_slot"], "existed": True}
+        print(json.dumps(resp), flush=True)
+    elif op == "sample_token" and req.get("phase") == "ThinkingBody":
+        resp = {"status": "sampled_token", "token_id": 248069, "token_piece": "</think>", "token_ids": [248069]}
+        print(json.dumps(resp), flush=True)
     elif op == "sample_token":
         status_key = "sampled_token"
         phase = str(req.get("phase", "")).lower()
@@ -153,7 +163,7 @@ fn broken_worker_propagates_rpc_error_instead_of_forging_abstain_turn() {
 }
 
 #[test]
-fn auto_default_cartridge_resolves_shipped_manifest_and_enforces_custom_shell_digest_handshake() {
+fn base_auto_is_unmounted_and_explicit_cartridge_enforces_custom_shell_digest_handshake() {
     use portia_lab::nursery_cmd::{run_procedural_nursery_tree_sweep, ProceduralTreeRunConfig};
     use portia_compiler::model_identity::WorkerLaunchOptions;
     use portia_core::CartridgeRequestSpec;
@@ -165,16 +175,11 @@ fn auto_default_cartridge_resolves_shipped_manifest_and_enforces_custom_shell_di
         &WorkerLaunchOptions::default(),
     )
     .expect("resolve shipped 0.8B base cartridge");
-    assert!(
-        resolved.expected_mounted,
-        "AutoDefaultForModel for 0.8B-Base must resolve shipped cartridge, never `none`"
-    );
-    let expected_sha = resolved
-        .expected_sha256
-        .clone()
-        .expect("shipped cartridge sha256");
-
+    assert!(!resolved.expected_mounted);
     let tmp = tempfile::tempdir().unwrap();
+    let cartridge = crate::live_clarification::journal_cartridge(tmp.path());
+    let explicit = resolve_and_inspect_worker_cartridge("Qwen/Qwen3.5-0.8B-Base", &cartridge, &WorkerLaunchOptions::default()).unwrap();
+    let expected_sha = explicit.expected_sha256.unwrap();
     let bad_worker = tmp.path().join("bad_unmounted_worker.py");
     std::fs::write(
         &bad_worker,
@@ -192,7 +197,7 @@ for line in sys.stdin:
     .unwrap();
     let mismatch_err = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
         model: "Qwen/Qwen3.5-0.8B-Base".to_string(),
-        cartridge: CartridgeRequestSpec::AutoDefaultForModel,
+        cartridge: cartridge.clone(),
         worker_endpoint: portia_core::WorkerEndpointSpec::CustomShellStdio(format!("python3 -u {:?}", bad_worker)),
         episodes: 1,
         only_episode: Some(0),
@@ -206,7 +211,7 @@ for line in sys.stdin:
     });
     assert!(
         mismatch_err.is_err(),
-        "AutoDefaultForModel must reject CustomShellStdio worker with unmounted/mismatched cartridge"
+        "explicit cartridge must reject CustomShellStdio worker with unmounted/mismatched cartridge"
     );
 
     let good_worker = tmp.path().join("good_mounted_worker.py");
@@ -220,10 +225,16 @@ for line in sys.stdin:
     req = json.loads(line)
     op = req.get("op")
     if op == "runtime_metadata":
-        resp = {{"status": "runtime_metadata", "provenance": {{"requested_model": "Qwen/Qwen3.5-0.8B-Base", "cartridge_mounted": True, "cartridge_sha256": {expected_sha:?}}}, "available_banks": ["OrientTrunk"]}}
+        resp = {{"status": "runtime_metadata", "provenance": {{"requested_model": "Qwen/Qwen3.5-0.8B-Base", "cartridge_mounted": True, "cartridge_sha256": {expected_sha:?}}}, "available_banks": ["OrientTrunk", "ModePayload:Ask", "Prefill:ToolObs"]}}
     elif op in ("reset_session", "prefill", "prefill_untraced", "begin_task"):
         if op == "reset_session": closing_label = False
-        resp = {{"status": "prefilled", "token_ids": [1, 2]}}
+        resp = {{"status": "prefilled", "token_ids": [x for batch in req["token_batches"] for x in batch] if req.get("token_batches") else [1, 2]}}
+    elif op == "clone_kv_slot":
+        resp = {{"status": "kv_slot_cloned", "src_kv_slot": req["src_kv_slot"], "dst_kv_slot": req["dst_kv_slot"], "existed": True}}
+    elif op == "drop_kv_slot":
+        resp = {{"status": "kv_slot_dropped", "kv_slot": req["kv_slot"], "existed": True}}
+    elif op == "sample_token" and req.get("phase") == "ThinkingBody":
+        resp = {{"status": "sampled_token", "token_id": 248069, "token_piece": "</think>", "token_ids": [248069]}}
     elif op == "sample_token":
         phase = str(req.get("phase", "")).lower()
         if phase in ("modelabel", "mode_label"):
@@ -245,7 +256,7 @@ for line in sys.stdin:
     .unwrap();
     let report = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
         model: "Qwen/Qwen3.5-0.8B-Base".to_string(),
-        cartridge: CartridgeRequestSpec::AutoDefaultForModel,
+        cartridge: cartridge.clone(),
         worker_endpoint: portia_core::WorkerEndpointSpec::CustomShellStdio(format!("python3 -u {:?}", good_worker)),
         episodes: 1,
         only_episode: Some(0),
@@ -263,8 +274,8 @@ for line in sys.stdin:
         report
             .cartridge_path
             .as_deref()
-            .is_some_and(|p| p.ends_with("portia_v3_unified_cartridge_08b_base.json")),
-        "expected shipped cartridge path on report, got {:?}",
+            .is_some_and(|p| p.ends_with("test-cartridge.json")),
+        "expected explicit cartridge path on report, got {:?}",
         report.cartridge_path
     );
 }
@@ -311,8 +322,14 @@ for line in sys.stdin:
     elif op == "reset_session":
         turn = 0; tok_step = 0
         resp = {{"status": "prefilled", "token_ids": [1]}}
-    elif op in ("prefill", "begin_task"):
+    elif op in ("prefill", "prefill_untraced", "begin_task"):
         resp = {{"status": "prefilled", "token_ids": [tid for batch in req["token_batches"] for tid in batch] if req.get("token_batches") else [1, 2]}}
+    elif op == "clone_kv_slot":
+        resp = {{"status": "kv_slot_cloned", "src_kv_slot": req["src_kv_slot"], "dst_kv_slot": req["dst_kv_slot"], "existed": True}}
+    elif op == "drop_kv_slot":
+        resp = {{"status": "kv_slot_dropped", "kv_slot": req["kv_slot"], "existed": True}}
+    elif op == "sample_token" and req.get("phase") == "ThinkingBody":
+        resp = {{"status": "sampled_token", "token_id": 248069, "token_piece": "</think>", "token_ids": [248069]}}
     elif op == "sample_token":
         phase = req.get("phase")
         if turn == 0:

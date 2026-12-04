@@ -642,7 +642,7 @@ def _sample_sql_eval_report() -> dict[str, Any]:
     ep = {
         "episode_index": 0,
         "tree_id": "eval_early_game_sql_000",
-        "wire_style": "pre_think_with_plan",
+        "wire_style": "post_think_direct",
         "nodes": [
             {
                 "node_id": 0,
@@ -653,9 +653,9 @@ def _sample_sql_eval_report() -> dict[str, Any]:
                 "expected_status": "completed",
                 "user_prompt": "Inspect item 1.",
                 "turns": [
-                    {"plan": "Probe catalog.", "action": {"mode": "probe", "sql": "SHOW TABLES;"}, "observation": obs_probe},
-                    {"plan": "Read item 1.", "action": {"mode": "read", "sql": "SELECT id, qty FROM items WHERE id = 1;"}, "observation": obs_read},
-                    {"plan": "Return row.", "action": {"mode": "result", "payload": {"rows": [{"id": 1, "qty": 10}], "summary": "Found."}}, "observation": obs_ok},
+                    {"thinking": "The schema is not known.\n", "plan": "Probe catalog.", "action": {"mode": "probe", "sql": "SHOW TABLES;"}, "observation": obs_probe},
+                    {"thinking": "The catalog shows items.\n", "plan": "Read item 1.", "action": {"mode": "read", "sql": "SELECT id, qty FROM items WHERE id = 1;"}, "observation": obs_read},
+                    {"thinking": "A row was observed.\n", "plan": "Return row.", "action": {"mode": "result", "payload": {"rows": [{"id": 1, "qty": 10}], "summary": "Found."}}, "observation": obs_ok},
                 ],
             },
             {
@@ -668,8 +668,8 @@ def _sample_sql_eval_report() -> dict[str, Any]:
                 "user_prompt": "Update qty to 20 on item 1.",
                 "inherited_history": [{"request": "Inspect item 1.", "turns": []}],
                 "turns": [
-                    {"plan": "Write qty 20.", "action": {"mode": "write", "sql": "UPDATE items SET qty = 20 WHERE id = 1;", "resolution": "committed"}, "observation": obs_ok},
-                    {"plan": "Return updated.", "action": {"mode": "result", "payload": {"rows": [], "summary": "Done."}}, "observation": obs_ok},
+                    {"thinking": "The requested quantity is valid.\n", "plan": "Write qty 20.", "action": {"mode": "write", "sql": "UPDATE items SET qty = 20 WHERE id = 1;", "resolution": "committed"}, "observation": obs_ok},
+                    {"thinking": "The write committed.\n", "plan": "Return updated.", "action": {"mode": "result", "payload": {"rows": [], "summary": "Done."}}, "observation": obs_ok},
                 ],
             },
             {
@@ -682,8 +682,8 @@ def _sample_sql_eval_report() -> dict[str, Any]:
                 "user_prompt": "Set qty to -5 on item 999 or abstain.",
                 "inherited_history": [{"request": "Inspect item 1.", "turns": []}],
                 "turns": [
-                    {"plan": "Check item 999.", "action": {"mode": "read", "sql": "SELECT id, qty FROM items WHERE id = 999;"}, "observation": obs_read},
-                    {"plan": "Return empty.", "action": {"mode": "result", "payload": {"rows": [], "summary": "None."}}, "observation": obs_ok},
+                    {"thinking": "Check whether the row exists.\n", "plan": "Check item 999.", "action": {"mode": "read", "sql": "SELECT id, qty FROM items WHERE id = 999;"}, "observation": obs_read},
+                    {"thinking": "The read did not find the row.\n", "plan": "Return empty.", "action": {"mode": "result", "payload": {"rows": [], "summary": "None."}}, "observation": obs_ok},
                 ],
             },
         ],
@@ -1022,7 +1022,8 @@ class TestWsmWave2fCategoryVsSqlPatchscopePrompts(unittest.TestCase):
             td_p = Path(td)
             sql_spans = [
                 BranchWireSpan("Base", "Base", "<|im_start|>user\nCheck item 1.<|im_end|>\n", "user_prompt"),
-                BranchWireSpan("OrientTrunk", "OrientTrunk", "<|im_start|>assistant\n<think>\n[MODE:", "mode_fork_cursor"),
+                BranchWireSpan("ThinkingStance", "Base", "<|im_start|>assistant\n<think>\nInspect the request.\n</think>", "current:think"),
+                BranchWireSpan("OrientTrunk", "OrientTrunk", "\n\n[MODE:", "mode_fork_cursor"),
             ]
             sql_wire = "".join(s.text for s in sql_spans)
             sql_pm = {

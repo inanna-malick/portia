@@ -10,6 +10,15 @@ mod proptests;
 mod scanners_and_wire;
 mod schedule_and_bounds;
 
+fn advance_to_mode(relay: &mut RelayMachine) {
+    relay.step_trunk_token(11, "Review the available evidence.\n").unwrap();
+    relay
+        .step_trunk_token(crate::bpe::TOKEN_THINK_CLOSE, "</think>")
+        .unwrap();
+    relay.flush_harness_prefill(|_| vec![271, 58, 22098, 25]).unwrap();
+    assert_eq!(relay.phase(), RelayPhase::ModeLabel);
+}
+
 #[test]
 fn stored_lark_reuses_the_source_buffer_and_preserves_its_wire_format() {
     let source = String::from("start: \"SELECT\"");
@@ -31,13 +40,14 @@ fn stored_lark_reuses_the_source_buffer_and_preserves_its_wire_format() {
 fn relay_machine_consumes_close_bracket_under_orient_and_switches_on_newline() {
     let mut relay = RelayMachine::new(portia_sql_types::lexer::sql_has_unclosed_quote);
     assert_eq!(relay.active_pen(), PenOwner::HarnessPen);
-    assert_eq!(relay.active_cartridge_bank(), CartridgeBank::OrientTrunk);
+    assert_eq!(relay.active_requested_cartridge_bank(), CartridgeBank::ThinkingStance);
 
     let open_span = relay
         .flush_harness_prefill(|s| vec![1; s.len()])
         .unwrap()
         .unwrap();
-    assert_eq!(open_span.consumer_bank, CartridgeBank::OrientTrunk);
+    assert_eq!(open_span.consumer_bank, relay.resolve_bank(CartridgeBank::ThinkingStance));
+    advance_to_mode(&mut relay);
     assert_eq!(relay.phase(), RelayPhase::ModeLabel);
     assert_eq!(relay.active_pen(), PenOwner::RouterPen);
 
@@ -65,7 +75,8 @@ fn relay_machine_consumes_close_bracket_under_orient_and_switches_on_newline() {
         .flush_harness_prefill(|s| vec![2; s.len()])
         .unwrap()
         .unwrap();
-    assert_eq!(post_plan.text, "</think>\n<sql>\n");
+    assert_eq!(post_plan.text, "<sql>\n");
+    assert_eq!(relay.thinking_buf(), "Review the available evidence.\n");
 
     relay
         .step_trunk_token(900, "SELECT '</sql>' FROM t")
@@ -93,6 +104,10 @@ fn typestate_single_pen_turn_enforces_phase_order_and_parses_typed_action() {
     let completed = TurnAtOpenPrefill::new()
         .harness_open(|_| vec![58, 22098, 25])
         .unwrap()
+        .thinking_body("Evaluate the evidence.\n")
+        .unwrap()
+        .harness_mode_open(|_| vec![271, 58, 22098, 25])
+        .unwrap()
         .router_select(Mode::Result)
         .unwrap()
         .harness_plan_header(|_| vec![198, 19860, 25])
@@ -109,11 +124,12 @@ fn typestate_single_pen_turn_enforces_phase_order_and_parses_typed_action() {
         .unwrap();
 
     assert_eq!(completed.mode, Mode::Result);
+    assert_eq!(completed.thinking, "Evaluate the evidence.\n");
     assert_eq!(completed.route, RouteTag::Result);
     assert_eq!(completed.plan, "Report the verified balance.");
     assert!(completed
         .full_wire_text
-        .contains("\nPlan: Report the verified balance.\n</think>\n<result>\n"));
+        .contains("\nPlan: Report the verified balance.\n<result>\n"));
     assert!(completed
         .full_wire_text
         .ends_with("\n</result><|im_end|>\n"));
@@ -124,6 +140,10 @@ fn typestate_single_pen_turn_enforces_phase_order_and_parses_typed_action() {
 
     let bad_result = TurnAtOpenPrefill::new()
         .harness_open(|_| vec![58, 22098, 25])
+        .unwrap()
+        .thinking_body("Evaluate the evidence.\n")
+        .unwrap()
+        .harness_mode_open(|_| vec![271, 58, 22098, 25])
         .unwrap()
         .router_select(Mode::Result)
         .unwrap()
@@ -154,6 +174,10 @@ fn typestate_single_pen_turn_enforces_phase_order_and_parses_typed_action() {
     // cursor-based Mode::Result commit with an odd double-quote in summary prose must detach cleanly at `</result>`.
     let cursor_commit = TurnAtOpenPrefill::new()
         .harness_open(|_| vec![58, 22098, 25])
+        .unwrap()
+        .thinking_body("Evaluate the evidence.\n")
+        .unwrap()
+        .harness_mode_open(|_| vec![271, 58, 22098, 25])
         .unwrap()
         .router_select(Mode::Result)
         .unwrap()
@@ -196,11 +220,12 @@ fn typestate_single_pen_turn_enforces_phase_order_and_parses_typed_action() {
     assert!(!hostile_chunk.as_str().contains("<|im_end|>'"));
 
 
-    assert_eq!(TURN_OPEN_PREFILL, "<|im_start|>assistant\n<think>\n[MODE:");
+    assert_eq!(POST_THINK_TURN_OPEN_PREFILL, "<|im_start|>assistant\n<think>\n");
     let mut wire_relay = RelayMachine::new(portia_sql_types::lexer::sql_has_unclosed_quote);
     wire_relay
-        .flush_harness_prefill(|_| vec![248045, 74455, 198, 248068, 198, 58, 22098, 25])
+        .flush_harness_prefill(|_| vec![248045, 74455, 198, 248068, 198])
         .unwrap();
+    advance_to_mode(&mut wire_relay);
     wire_relay.step_trunk_token(TOKEN_SPACE_READ, " Read").unwrap();
     wire_relay.step_trunk_token(TOKEN_CLOSE_BRACKET, "]").unwrap();
     wire_relay
@@ -210,7 +235,7 @@ fn typestate_single_pen_turn_enforces_phase_order_and_parses_typed_action() {
         .step_trunk_token(1000, " Read bgp_incidents row.\n")
         .unwrap();
     wire_relay
-        .flush_harness_prefill(|_| vec![248069, 198, 248058, 198])
+        .flush_harness_prefill(|_| vec![248058, 198])
         .unwrap();
     wire_relay
         .step_trunk_token(
@@ -302,11 +327,12 @@ fn active_span_cartridge_mounts_universal_three_phase_grammars_and_lowers_to_lar
     assert_eq!(relay.phase(), RelayPhase::TurnOpenPrefill);
     assert_eq!(
         relay.active_span_cartridge(&mock),
-        SpanCartridge::unconstrained(CartridgeBank::OrientTrunk)
+        SpanCartridge::unconstrained(relay.resolve_bank(CartridgeBank::ThinkingStance))
     );
 
     relay.flush_harness_prefill(|_| vec![1]).unwrap();
-    assert_eq!(relay.phase(), RelayPhase::ModeLabel);
+    assert_eq!(relay.phase(), RelayPhase::ThinkingBody);
+    advance_to_mode(&mut relay);
     let mode_cart = relay.active_span_cartridge(&mock);
     assert_eq!(
         mode_cart,
@@ -383,5 +409,38 @@ fn active_span_cartridge_mounts_universal_three_phase_grammars_and_lowers_to_lar
     assert_eq!(
         relay.active_span_cartridge(&mock),
         SpanCartridge::unconstrained(CartridgeBank::Base)
+    );
+}
+
+#[test]
+fn active_and_settled_formatters_keep_plan_separate_from_thinking() {
+    let thinking = "Investigate the join.\nCheck keys.\r\n";
+    let (active, close) = format_assistant_turn_payload_framing(
+        "previous wire\n",
+        Mode::Read,
+        thinking,
+        " Inspect candidate rows.\r\n",
+    );
+    assert_eq!(
+        active,
+        "previous wire\n<|im_start|>assistant\n<think>\nInvestigate the join.\nCheck keys.\r\n</think>\n\n[MODE: Read]\nPlan: Inspect candidate rows.\n<sql>\n"
+    );
+    assert_eq!(close, "\n</sql>");
+
+    let settled = format_settled_assistant_turn_spec(
+        Mode::Read,
+        " Inspect candidate rows.\r\n",
+        "SELECT 1;",
+    );
+    assert_eq!(settled, SettledAssistantTurnSpec {
+        settled_open: "<|im_start|>assistant\n[MODE:".into(),
+        mode_label: " Read]".into(),
+        plan_span: "\nPlan: Inspect candidate rows.\n".into(),
+        payload_span: "<sql>\nSELECT 1;\n".into(),
+        close_span: "</sql><|im_end|>\n".into(),
+    });
+    assert_eq!(
+        format_settled_assistant_turn_spec(Mode::Read, "", "SELECT 1;").plan_span,
+        "\nPlan:\n"
     );
 }

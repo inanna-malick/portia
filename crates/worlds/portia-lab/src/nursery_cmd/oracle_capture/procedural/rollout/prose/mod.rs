@@ -219,7 +219,6 @@ pub(super) fn observe(
     spans: &[EpisodeWireSpan],
     range: std::ops::Range<usize>,
     tokenizer: &lark_bpe_proptest::TokenizerHarness,
-    style: portia_core::QwenTurnWireStyle,
     world: u32,
     report: &str,
     transcript: &str,
@@ -270,36 +269,34 @@ pub(super) fn observe(
         }
         return Ok(Some(candidate));
     }
-    // The Base grammar is single-line. A repeated entire grounded sentence can establish an
+    // The plan grammar is single-line. A repeated entire grounded sentence can establish an
     // earlier newline ONLY when the independently accepted action really follows this plan.
-    if !style.is_post_think() {
-        for reference in node.reference_steps.iter().filter(|r| r.mode == mode) {
-            let plan = reference.grounded_plan_line();
-            let clean = plan.trim();
-            if clean.is_empty() || !portia_runtime::calibration::plan_ended_complete_sentence(clean)
-            {
-                continue;
-            }
-            let Some(tail) = t.plan.strip_prefix(clean) else {
-                continue;
-            };
-            if tail.is_empty() || !tail.starts_with(' ') {
-                continue;
-            }
-            let mut extra = tail;
-            let mut copies = 0;
-            while let Some(rest) = extra.strip_prefix(' ').and_then(|s| s.strip_prefix(clean)) {
-                copies += 1;
-                extra = rest;
-            }
-            if copies >= 2 && extra.is_empty() && teacher.settles(t, body)? {
-                return Ok(Some(ProseCorrection {
-                    subspan: ProseSpan::Plan,
-                    first_repeat_byte: 1 + clean.len(),
-                    reference_payload: Some(format!(" {clean}")),
-                    property: "grounded_plan_close",
-                }));
-            }
+    for reference in node.reference_steps.iter().filter(|r| r.mode == mode) {
+        let plan = reference.grounded_plan_line();
+        let clean = plan.trim();
+        if clean.is_empty() || !portia_runtime::calibration::plan_ended_complete_sentence(clean)
+        {
+            continue;
+        }
+        let Some(tail) = t.plan.strip_prefix(clean) else {
+            continue;
+        };
+        if tail.is_empty() || !tail.starts_with(' ') {
+            continue;
+        }
+        let mut extra = tail;
+        let mut copies = 0;
+        while let Some(rest) = extra.strip_prefix(' ').and_then(|s| s.strip_prefix(clean)) {
+            copies += 1;
+            extra = rest;
+        }
+        if copies >= 2 && extra.is_empty() && teacher.settles(t, body)? {
+            return Ok(Some(ProseCorrection {
+                subspan: ProseSpan::Plan,
+                first_repeat_byte: 1 + clean.len(),
+                reference_payload: Some(format!(" {clean}")),
+                property: "grounded_plan_close",
+            }));
         }
     }
     Ok(None)

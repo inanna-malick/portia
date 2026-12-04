@@ -4,7 +4,7 @@ use crate::nursery_cmd::scenario_tree::{
 };
 use lark_bpe_proptest::TokenizerHarness;
 use portia_compiler::cartridge_compile::gpu_fit::SqlRolloutGate;
-use portia_core::relay::{BankResolutionPolicy, RelayPhase, TURN_CLOSE_SUFFIX, TURN_OPEN_PREFILL};
+use portia_core::relay::{BankResolutionPolicy, RelayPhase, TURN_CLOSE_SUFFIX};
 use portia_core::{KvPrefillDisposition, PenOwner, QwenTurnWireStyle};
 use portia_runtime::EpisodeSpanKind;
 
@@ -19,39 +19,29 @@ pub(super) fn recorded_turn(
     use RelayPhase::*;
     let route = mode.route_tag();
     let mut schedule = Vec::new();
-    if style.is_post_think() {
-        schedule.extend([
-            (
-                TurnOpenPrefill,
-                PenOwner::HarnessPen,
-                CartridgeBank::ThinkingStance,
-                None,
-                style.turn_open_prefill().into(),
-            ),
-            (
-                ThinkingBody,
-                PenOwner::PayloadPen,
-                CartridgeBank::ThinkingStance,
-                Some(CartridgeBank::ThinkingStance),
-                ".</think>".into(),
-            ),
-            (
-                PostThinkingPrefill,
-                PenOwner::HarnessPen,
-                CartridgeBank::OrientTrunk,
-                None,
-                portia_core::relay::POST_THINK_MODE_OPEN_FRAMING.into(),
-            ),
-        ]);
-    } else {
-        schedule.push((
+    schedule.extend([
+        (
             TurnOpenPrefill,
+            PenOwner::HarnessPen,
+            CartridgeBank::ThinkingStance,
+            None,
+            style.turn_open_prefill().into(),
+        ),
+        (
+            ThinkingBody,
+            PenOwner::PayloadPen,
+            CartridgeBank::ThinkingStance,
+            Some(CartridgeBank::ThinkingStance),
+            ".</think>".into(),
+        ),
+        (
+            PostThinkingPrefill,
             PenOwner::HarnessPen,
             CartridgeBank::OrientTrunk,
             None,
-            TURN_OPEN_PREFILL.into(),
-        ));
-    }
+            portia_core::relay::POST_THINK_MODE_OPEN_FRAMING.into(),
+        ),
+    ]);
     schedule.push((
         ModeLabel,
         PenOwner::RouterPen,
@@ -59,36 +49,29 @@ pub(super) fn recorded_turn(
         Some(CartridgeBank::OrientTrunk),
         format!(" {}]", mode.as_str()),
     ));
-    if !style.is_post_think() {
-        schedule.extend([
-            (
-                PostModePrefill,
-                PenOwner::HarnessPen,
-                CartridgeBank::ModePlan(mode),
-                None,
-                "\nPlan:".into(),
-            ),
-            (
-                PlanBody,
-                PenOwner::PayloadPen,
-                CartridgeBank::ModePlan(mode),
-                Some(CartridgeBank::ModePlan(mode)),
-                " Check.\n".into(),
-            ),
-        ]);
-    }
-    let after = if style.is_post_think() {
-        "\n"
-    } else {
-        "</think>\n"
-    };
+    schedule.extend([
+        (
+            PostModePrefill,
+            PenOwner::HarnessPen,
+            CartridgeBank::ModePlan(mode),
+            None,
+            "\nPlan:".into(),
+        ),
+        (
+            PlanBody,
+            PenOwner::PayloadPen,
+            CartridgeBank::ModePlan(mode),
+            Some(CartridgeBank::ModePlan(mode)),
+            " Check.\n".into(),
+        ),
+    ]);
     schedule.extend([
         (
             PostPlanPrefill,
             PenOwner::HarnessPen,
             CartridgeBank::ModePayload(mode),
             None,
-            format!("{after}{}\n", route.open_tag()),
+            format!("{}\n", route.open_tag()),
         ),
         (
             PayloadBody,
@@ -152,7 +135,8 @@ fn measured_rollout_reopens_exact_stock_post_thinking_and_multitoken_close() -> 
     let mut spans = recorded_turn(&tok, &policy, 0, style, Mode::Probe, "SHOW TABLES;");
     let receipt = CompactNodeTranscriptTurn {
         thinking_budget_forced: false,
-        plan: ".".into(),
+        thinking: ".".into(),
+        plan: "Check.".into(),
         operator_reply: None,
         action: ObservedTurnStep::Probe {
             sql: "SHOW TABLES;".into(),
@@ -167,6 +151,63 @@ fn measured_rollout_reopens_exact_stock_post_thinking_and_multitoken_close() -> 
     assert_eq!(spans[last_body].text, ">");
     spans[last_body].requested_bank = CartridgeBank::ModePayload(Mode::Probe);
     assert!(replay::verify_turn(&spans, 0, 0, &receipt, style, &policy).is_err());
+    Ok(())
+}
+
+#[test]
+fn settled_rollout_verifies_the_observed_271_and_noncanonical_close_segmentation() -> Result<()> {
+    let mut merges: Vec<_> = (0..14).map(|i| format!("padding{i}").into_bytes()).collect();
+    merges.extend([b"\n\n".to_vec(), b"</sql>".to_vec(), b"]\n".to_vec()]);
+    let tokenizer = TokenizerHarness::synthetic_byte_bpe(&merges, b"<eos>")?;
+    let policy = BankResolutionPolicy::AllRequestedMounted;
+    let style = QwenTurnWireStyle::PostThinkDirect;
+    let sql = "SELECT 1;";
+    let mut active = recorded_turn(&tokenizer, &policy, 2, style, Mode::Read, sql);
+    // The router consumes the mode word, then a single ]\n BPE on the plan bank.
+    let mode_label = active.iter().position(|s| s.pen == PenOwner::RouterPen).unwrap();
+    active[mode_label].text = " Read".into();
+    active[mode_label].token_ids = tokenizer.tokenize_str(" Read");
+    let mut close = active[mode_label].clone();
+    close.text = "]\n".into();
+    close.token_ids = tokenizer.tokenize_str("]\n");
+    assert_eq!(close.token_ids.len(), 1);
+    close.requested_bank = CartridgeBank::ModePlan(Mode::Read);
+    close.resolved_bank = policy.resolve(close.requested_bank);
+    active.insert(mode_label + 1, close);
+    let framing = &mut active[mode_label + 2];
+    framing.text = "Plan:".into();
+    framing.token_ids = tokenizer.tokenize_str("Plan:");
+    for (i, span) in active.iter_mut().enumerate() {
+        if let EpisodeSpanKind::AssistantRelaySpan { span_index, .. } = &mut span.kind {
+            *span_index = i;
+        }
+    }
+    let plan = active.iter_mut().find(|s| s.text == " Check.\n").unwrap();
+    plan.text.push('\n');
+    plan.token_ids = tokenizer.tokenize_str(&plan.text);
+    assert_eq!(plan.token_ids.last(), Some(&271));
+    let receipt = CompactNodeTranscriptTurn {
+        thinking: ".".into(),
+        thinking_budget_forced: false,
+        plan: "Check.".into(),
+        operator_reply: None,
+        action: ObservedTurnStep::Read { sql: sql.into() },
+        observation: String::new(),
+    };
+    replay::check_span_bytes(&active, &tokenizer, &policy)?;
+    let turn = replay::verify_turn(&active, 0, 2, &receipt, style, &policy)?;
+    let mut settled = turn.settled.clone();
+    settled[0].token_ids = tokenizer.tokenize_str(&settled[0].text);
+    assert_eq!(replay::verify_settled(&turn, &settled, &tokenizer)?, 5);
+    assert!(settled[2].token_ids.ends_with(&[271]));
+    assert!(settled[3].text.ends_with("</sql"));
+    assert!(settled[4].text.starts_with('>'));
+    let mut reencoded = settled.clone();
+    reencoded[2].token_ids.pop();
+    reencoded[2].token_ids.extend([10, 10]);
+    assert!(replay::verify_settled(&turn, &reencoded, &tokenizer).is_err());
+    settled[4].requested_bank = CartridgeBank::ModePayload(Mode::Read);
+    assert!(replay::verify_settled(&turn, &settled, &tokenizer).is_err());
     Ok(())
 }
 
@@ -195,7 +236,8 @@ fn measured_rollout_preserves_partial_final_and_nudged_ask_latches() -> Result<(
         assert!(obs.ok);
         let mut turn = CompactNodeTranscriptTurn {
             thinking_budget_forced: false,
-            plan: ".".into(),
+            thinking: ".".into(),
+            plan: "Check.".into(),
             action: node_runner::observed_action(Mode::Ask, question, &obs),
             observation: format_observation_wire_chunk(&obs)?.into_string(),
             operator_reply: Some(reply.clone()),
@@ -222,7 +264,8 @@ fn measured_rollout_preserves_partial_final_and_nudged_ask_latches() -> Result<(
     let obs = live.execute_turn(Mode::Ask, question, |_| Ok(nudge.clone()));
     let turn = CompactNodeTranscriptTurn {
         thinking_budget_forced: false,
-        plan: ".".into(),
+        thinking: ".".into(),
+        plan: "Check.".into(),
         action: node_runner::observed_action(Mode::Ask, question, &obs),
         observation: format_observation_wire_chunk(&obs)?.into_string(),
         operator_reply: Some(nudge),
@@ -274,7 +317,8 @@ fn measured_rollout_preserves_tool_observation_origin_when_resolved_to_base() ->
     let mut spans = recorded_turn(&tokenizer, &policy, 0, style, mode, sql);
     let receipt = CompactNodeTranscriptTurn {
         thinking_budget_forced: false,
-        plan: ".".into(),
+        thinking: ".".into(),
+        plan: "Check.".into(),
         operator_reply: None,
         action: ObservedTurnStep::Probe { sql: sql.into() },
         observation: portia_core::ObservationWireChunk::from_tool_response_text(mode, "items")
@@ -496,7 +540,8 @@ fn measured_rollout_keeps_split_utf8_payload_tokens_on_their_sampled_records() -
     let receipt = CompactNodeTranscriptTurn {
         thinking_budget_forced: false,
         action: ObservedTurnStep::Read { sql: sql.into() },
-        plan: ".".into(),
+        thinking: ".".into(),
+        plan: "Check.".into(),
         observation: String::new(),
         operator_reply: None,
     };

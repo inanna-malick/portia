@@ -150,7 +150,7 @@ def sql_recipe(data: object) -> dict:
                 field.fail("expected a canonical SHA-256 digest")
     if (policy := root.get("bank_routing", None)).value is not None:
         style = domain.get("turn_framing").get("kind").text()
-        protocol = policy.get("protocol").one_of(("qwen_pre_think_with_plan", "qwen_post_think_direct"))
+        protocol = policy.get("protocol").one_of(("qwen_post_think_direct",))
         if protocol != f"qwen_{style}":
             policy.fail("routing protocol and turn framing disagree")
         fields = ("steered_banks", "declared_base_passthrough_banks")
@@ -365,31 +365,22 @@ def turn_framing(plan: object) -> dict:
         root.get("payload_diodes").get("readonly_plan_step0_diode").fail("unexpected payload field")
     node = root.get("turn_framing")
     fields = node.obj()
-    kind = node.get("kind").one_of(("pre_think_with_plan", "post_think_direct"))
-    if kind == "post_think_direct":
-        if fields.keys() != {"kind"}:
-            node.fail("post_think_direct cannot contain plan-stage fields")
-    else:
-        node.get("step_zero_induction_ledges").items()
-        node.get("step_zero_obligation_diodes").items()
-        SentencePeriodDiode._read(node.get("sentence_period_diode"))
+    node.get("kind").one_of(("post_think_direct",))
+    node.get("step_zero_induction_ledges").items()
+    node.get("step_zero_obligation_diodes").items()
+    SentencePeriodDiode._read(node.get("sentence_period_diode"))
     return fields
 
 
 @dataclass(frozen=True)
 class PostThinkDirect:
-    pass
-
-
-@dataclass(frozen=True)
-class PreThinkWithPlan:
     sentence_period_diode: SentencePeriodDiode
     step_zero_induction_ledges: tuple[InductionLedge, ...]
     step_zero_obligation_diodes: tuple[ObligationDiode, ...]
     readonly_plan_step0_diode: PayloadDiode | None
 
     @classmethod
-    def _read(cls, node: Field) -> PreThinkWithPlan:
+    def _read(cls, node: Field) -> PostThinkDirect:
         return cls(SentencePeriodDiode._read(node.get("sentence_period_diode")),
                    tuple(InductionLedge._read(item) for item in node.get("step_zero_induction_ledges").items()),
                    tuple(ObligationDiode._read(item) for item in node.get("step_zero_obligation_diodes").items()),
@@ -402,14 +393,13 @@ class LoweredCircuitPlan:
     aux_layer: int | None
     payload_diodes: PayloadDiodes
     shared_induction_ledges: tuple[InductionLedge, ...]
-    turn_framing: PreThinkWithPlan | PostThinkDirect
+    turn_framing: PostThinkDirect
 
     @classmethod
     def from_dict(cls, data: object) -> LoweredCircuitPlan:
         root = Field(sql_recipe(data), "$.domain_spec")
-        framing = turn_framing(root.obj())
-        recipe = (PreThinkWithPlan._read(root.get("turn_framing"))
-                  if framing["kind"] == "pre_think_with_plan" else PostThinkDirect())
+        turn_framing(root.obj())
+        recipe = PostThinkDirect._read(root.get("turn_framing"))
         aux = root.get("aux_layer", None)
         return cls(root.get("target_layer").uint(), None if aux.value is None else aux.uint(),
                    PayloadDiodes._read(root.get("payload_diodes")),
@@ -428,14 +418,12 @@ class LoweredCircuitPlan:
             if ledge.name == name:
                 return ledge
         framing = self.turn_framing
-        if isinstance(framing, PreThinkWithPlan):
-            if name == "readonly_plan_step0_diode":
-                return framing.readonly_plan_step0_diode
-            for ledge in framing.step_zero_induction_ledges:
-                if ledge.name == name:
-                    return ledge
-            return next((item for item in framing.step_zero_obligation_diodes if item.obligation_id == name), None)
-        return None
+        if name == "readonly_plan_step0_diode":
+            return framing.readonly_plan_step0_diode
+        for ledge in framing.step_zero_induction_ledges:
+            if ledge.name == name:
+                return ledge
+        return next((item for item in framing.step_zero_obligation_diodes if item.obligation_id == name), None)
 
 
 @dataclass(frozen=True)

@@ -5,6 +5,7 @@ pub(super) fn prefill_token_batch_request(
     pen: PenOwner,
     batches: &[Vec<u32>],
     kv_disposition: KvPrefillDisposition,
+    capture: &CaptureRequest,
 ) -> WorkerRequest {
     WorkerRequest::Prefill {
         bank,
@@ -12,31 +13,35 @@ pub(super) fn prefill_token_batch_request(
         text: NormalizedWireChunk::from_user_prompt_envelope(""),
         token_batches: batches.to_vec(),
         reset_kv: kv_disposition.should_reset_kv(),
-        capture_layers: Vec::new(),
-        capture_sites: Vec::new(),
-        capture_residual: false,
+        capture_layers: capture.layers.clone(),
+        capture_sites: capture.sites.clone(),
+        capture_residual: capture.values.includes_residual(),
+    }
+}
+
+pub(super) fn accept_prefill(response: WorkerResponse) -> Result<PrefillOutcome> {
+    match response {
+        WorkerResponse::Prefilled { token_ids, captured_layers, captured_sites, top_token_ids } => {
+            Ok(PrefillOutcome { token_ids, captured_layers, captured_sites, top_token_ids })
+        }
+        other => Err(WorkerFatalError::ProtocolMismatch(format!(
+            "expected Prefilled response, got {other:?}"
+        ))
+        .into()),
     }
 }
 
 pub(super) fn accept_prefill_token_batches(
     response: WorkerResponse,
     batches: &[Vec<u32>],
-) -> Result<()> {
-    match response {
-        WorkerResponse::Prefilled { token_ids, .. }
-            if token_ids.iter().eq(batches.iter().flatten()) =>
-        {
-            Ok(())
-        }
-        WorkerResponse::Prefilled { .. } => Err(WorkerFatalError::ProtocolMismatch(
+) -> Result<PrefillOutcome> {
+    let outcome = accept_prefill(response)?;
+    if !outcome.token_ids.iter().eq(batches.iter().flatten()) {
+        return Err(WorkerFatalError::ProtocolMismatch(
             "worker acknowledged different replay token IDs".into(),
-        )
-        .into()),
-        other => Err(WorkerFatalError::ProtocolMismatch(format!(
-            "expected Prefilled response, got {other:?}"
-        ))
-        .into()),
+        ).into());
     }
+    Ok(outcome)
 }
 
 impl StdioQwenWorkerClient {
@@ -157,18 +162,6 @@ impl StdioQwenWorkerClient {
     pub fn query_stdio_worker(&mut self, req: &WorkerRequest) -> Result<WorkerResponse> {
         let slot = self.active_kv_slot.clone();
         self.query_stdio_worker_on_slot(slot.as_deref(), req)
-    }
-
-    pub(super) fn prefill_token_batches_on_slot(
-        &mut self,
-        slot: Option<&str>,
-        bank: CartridgeBank,
-        pen: PenOwner,
-        batches: &[Vec<u32>],
-        kv_disposition: KvPrefillDisposition,
-    ) -> Result<()> {
-        let request = prefill_token_batch_request(bank, pen, batches, kv_disposition);
-        accept_prefill_token_batches(self.query_stdio_worker_on_slot(slot, &request)?, batches)
     }
 
     pub fn clone_kv_slot(&mut self, src_slot: &str, dst_slot: &str) -> Result<bool> {

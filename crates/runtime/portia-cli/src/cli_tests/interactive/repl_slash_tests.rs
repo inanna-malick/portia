@@ -93,15 +93,15 @@ fn slash_commands_and_init_time_multiscale_session_preserve_hidden_default_and_t
     );
     assert_eq!(
         resolve_default_cartridge_label_for_model("0.8b-base", &portia_core::CartridgeRequestSpec::AutoDefaultForModel),
-        "portia_v3_unified_cartridge_08b_base.json (default)"
+        "none (Base W_0, default)"
     );
     assert_eq!(
         resolve_default_cartridge_label_for_model("2b-base", &portia_core::CartridgeRequestSpec::AutoDefaultForModel),
-        "portia_v3_unified_cartridge_2b_base.json (default)"
+        "none (Base W_0, default)"
     );
     assert_eq!(
         resolve_default_cartridge_label_for_model("Qwen/Qwen3.5-4B-Base", &portia_core::CartridgeRequestSpec::AutoDefaultForModel),
-        "portia_v3_unified_cartridge_4b_base.json (default)"
+        "none (Base W_0, default)"
     );
     assert_eq!(
         resolve_default_cartridge_label_for_model("9b-base", &portia_core::CartridgeRequestSpec::AutoDefaultForModel),

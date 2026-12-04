@@ -13,7 +13,7 @@ PROTECTED = tuple(sorted({
     "-- session_access: READ_ONLY (writes disabled)", "-- session_tx: committed", "(APPLIED)",
     "_name", "_units \n", "posted_movements", "pk:", " row)", "0 rows)",
     "user", " user", "system", "assistant", " SHOW TABLES", " DESCRIBE", " SELECT",
-    " I", " Check", " Verify", " Return", "\n", "\n\n", ";", "[MODE:",
+    " I", " Check", " Verify", " Return", "\n", "\n\n", ";", "[MODE:", "Plan:", " Proceed.",
     "<|im_start|>", "<|im_end|>", "<think>", "</think>", "<tool_call>", "</tool_call>",
     "<tool_response>", "</tool_response>", "<sql>", "</sql>", "<to_user>", "</to_user>", "<result>", "</result>",
 }, key=lambda text: (-len(text), text)))

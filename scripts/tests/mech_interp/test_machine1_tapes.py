@@ -8,7 +8,7 @@ import torch
 from mech_interp.sql_organs.operational_replay import OperationalTape, ReplaySpan
 
 
-def router_tapes(post, worlds):
+def router_tapes(steered_thought, worlds):
     """Distinct signed guard coordinates sharing canonical capture rows."""
     tapes = []
     span_ids = {}
@@ -17,12 +17,14 @@ def router_tapes(post, worlds):
         span_id = span_ids.setdefault(key, len(span_ids))
         return span_id, role, bank, list(tokens), marker, receipt
 
-    def turn(mode):
-        before = ([span('think', 'Base', [51, 52])] if post else [])
-        before.append(span('orient', 'OrientTrunk', [8, 9, 10 + ['Ask', 'Read', 'Result', 'Probe', 'Abstain'].index(mode)], 1))
-        if not post:
-            before.append(span('plan', 'ModePlan:' + mode, [14]))
-        return before + [span('payload', 'ModePayload:' + mode, [61]), span('close', 'Base', [19])]
+    def turn(mode, *, settled=True):
+        opening = (span('settled_open', 'Base', [53, 54]) if settled else
+                   span('think', 'ThinkingStance' if steered_thought else 'Base', [51, 52]))
+        mode_token = 10 + ['Ask', 'Read', 'Result', 'Probe', 'Abstain'].index(mode)
+        orient = ([mode_token, 21] if settled else [8, 9, mode_token, 21])
+        return [opening, span('orient', 'OrientTrunk', orient, None if settled else 1),
+                span('plan', 'ModePlan:' + mode, [14]), span('payload', 'ModePayload:' + mode, [61]),
+                span('close', 'Base', [19])]
 
     def observation(token, kind, rows=0):
         return span('tool_obs', 'Prefill:ToolObs', [token, 90, 91], 1,
@@ -30,7 +32,7 @@ def router_tapes(post, worlds):
 
     def tape(world, trajectory, step, mode, rule, history):
         ids, spans, observations = [], [], {}
-        current = turn(mode)
+        current = turn(mode, settled=False)
         if mode == 'Result':
             count = history[-1][-1]['visible_rows']
             current[-2] = span('payload', 'ModePayload:Result', [62, 63 + count])
@@ -90,8 +92,8 @@ class NativePublicationReplay(unittest.TestCase):
     def setUp(self):
         self.plan = dict(target_layer=0, orient_router=dict(min_guard_margin=1.5))
 
-    def fixture(self, post=False):
-        tapes = router_tapes(post, worlds=(0, 1, 3))
+    def fixture(self, steered_thought=False):
+        tapes = router_tapes(steered_thought, worlds=(0, 1, 3))
         rows = [t.world_id for t in tapes]
         first = {}
         for t in tapes:
@@ -122,8 +124,8 @@ class NativePublicationReplay(unittest.TestCase):
         return rails
 
     def test_signed_physical_candidates_on_both_schedules(self):
-        for post in (False, True):
-            manifest, obligations, guard, rows, decisions = self.fixture(post)
+        for steered_thought in (False, True):
+            manifest, obligations, guard, rows, decisions = self.fixture(steered_thought)
             rails = self.replay(manifest, obligations, guard, rows, decisions)
             self.assertEqual(rails['failures'], [])
             report = rails['deployed_held_out_router']
@@ -200,23 +202,29 @@ class NativePublicationReplay(unittest.TestCase):
 class NativePhysicalChronologyTests(unittest.TestCase):
     def fixture(self, post):
         from hashlib import sha256
-        from tests.mech_interp.test_operational_replay import native_capture
+        from tests.mech_interp.test_operational_replay import native_capture, settled_turn
         meta = native_capture(post)
         raw = meta['operational_tape']
         raw['driver_replies'] = {}
         first = meta['oracle_decisions'][0]
         first.update(tree_id='tree', expected_mode='Ask')
         turn = first['tape']['turn']
-        terminal = deepcopy([raw['spans'][i] for i in turn])
+        terminal = deepcopy(first)
+        terminal_spans = deepcopy([raw['spans'][i] for i in turn])
         for i in turn:
             span = raw['spans'][i]
             span['requested_bank'] = span['requested_bank'].replace('Abstain', 'Ask')
-            span['text'] = span['text'].replace('Hold', 'Ask').replace('不明', 'Who?')
+            span['text'] = (span['text'].replace('Hold', 'Ask').replace('不明', 'Who?')
+                            .replace('理由を示す。', 'RETURN evidence.'))
             span['token_ids'] = list(span['text'].encode())
         text = '<|im_start|>user\n<tool_response>Operator reply</tool_response><|im_end|>\n'
         digest = sha256(text.encode()).hexdigest()
         reply = dict(kind='ask', visible_rows=0, rows_affected=1, wire_sha256=digest)
         raw['driver_replies'][digest] = text
+        ask_payload = first['tape']['payload']
+        ask_stop = ask_payload['tokens'][0] + len('Who?'.encode())
+        ask_payload['tokens'][1] = ask_payload['bytes'][1] = ask_stop
+        first.update(generated_plan_line='RETURN evidence.')
         first['tape'].update(capture_positions={}, driver_reply=reply)
 
         def intern(span):
@@ -230,16 +238,20 @@ class NativePhysicalChronologyTests(unittest.TestCase):
         obs = intern(dict(kind={'ToolObservation': dict(turn_index=0, event_id='', route='ToInquirer')},
                           requested_bank='Prefill:ToolObs', resolved_bank='Base', pen='HarnessPen',
                           text=text, token_ids=list(text.encode())))
+        historical_turn = settled_turn(raw, turn)
         for n in (0, 1):  # Reference step 1 ran in the driver without producing an activation row.
-            for i in turn:
+            for i in historical_turn:
                 cloned = deepcopy(raw['spans'][i])
                 cloned['kind']['AssistantCollapsedSpan']['turn_index'] = 20 + n
                 push(intern(cloned))
             history = push(obs, deepcopy(reply))
-        later = deepcopy(first)
+        later = terminal
         later.update(reference_step=2, router_row=8, expected_mode='Abstain')
-        later['tape'].update(history=history, turn=[intern(s) for s in terminal], driver_reply=None)
-        for i in later['tape']['turn']:
+        terminal_ids = [intern(s) for s in terminal_spans]
+        later['tape'].update(history=history, turn=terminal_ids, driver_reply=None, capture_positions={})
+        later['tape']['router']['span'] = terminal_ids[1]
+        later['tape']['payload']['span'] = terminal_ids[3]
+        for i in settled_turn(raw, later['tape']['turn']):
             push(i)
         warm = deepcopy(later)
         warm.update(trajectory_id='followup', entry='warm', reference_step=0, router_row=12)
@@ -286,6 +298,7 @@ class NativePhysicalChronologyTests(unittest.TestCase):
         for post in (False, True):
             for change, error in [('empty', 'nonempty'), ('gap', 'reference step'), ('actor', 'contradicts physical'),
                                   ('digest', 'contradicts physical'), ('typed_reply', 'contradicts physical'),
+                                  ('same_bytes_other_bpe', 'contradicts physical'),
                                   ('dropped', 'missing physical reply'),
                                   ('world', 'physical ancestor'), ('root', 'room entry'), ('positions', 'capture_positions')]:
                 with self.subTest(post=post, change=change):
@@ -300,9 +313,13 @@ class NativePhysicalChronologyTests(unittest.TestCase):
                         span = raw['spans'][raw['prefixes'][3]['span']]
                         span['text'] += '!'
                         span['token_ids'] = list(span['text'].encode())
+                    elif change == 'same_bytes_other_bpe':
+                        plan = raw['spans'][raw['prefixes'][3]['span']]
+                        head, tail = plan['text'].split('RETURN')
+                        plan['token_ids'] = [*head.encode(), 256, *tail.encode()]
                     elif change == 'dropped':
                         # Link the second turn directly to its predecessor's close, skipping the actual reply.
-                        raw['prefixes'][6]['parent'] = 4
+                        raw['prefixes'][7]['parent'] = 5
                     elif change == 'digest':
                         first['tape']['driver_reply']['wire_sha256'] = '0' * 64
                     elif change == 'typed_reply':

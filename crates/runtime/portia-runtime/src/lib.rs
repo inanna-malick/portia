@@ -23,7 +23,7 @@ pub use env::{
 };
 pub use episode::{
     attach_session_error, drive_episode_async, drive_episode_replay, drive_episode_sync,
-    drive_episode_with_worker, drive_single_relay_turn, drive_single_relay_turn_with_style,
+    drive_episode_with_worker, drive_single_relay_turn,
     emit_session_outcome_stderr, replay_episode_from_tape, summarize_session_outcome,
     ThinkingBudgetPolicy, ThinkingSampling, TurnDecodePolicy, CycleModePolicy, EpisodeConfig, EpisodeEnvCoalgebra, EpisodeExecCont, EpisodeLedger,
     EpisodeMachine, EpisodeReplayTape, EpisodeRunOutput, EpisodeSpliceCont, EpisodeStep,
@@ -63,9 +63,9 @@ pub use stdio_client::{
 };
 pub use wire::{
     allocate_unique_json_column_keys, build_initial_prompt,
-    emit_replay_spans_for_completed_turn, emit_replay_spans_for_completed_turn_with_style,
-    emit_replay_spans_for_episode, emit_replay_spans_for_episode_with_style,
-    emit_replay_spans_for_turn, emit_replay_spans_for_turn_with_style,
+    emit_active_replay_spans_for_turn, emit_settled_replay_spans_for_turn, emit_replay_spans_for_completed_turn,
+    fold_settled_turn_from_recorded_spans, ACTIVE_ASSISTANT_TURN_SPAN_COUNT, SETTLED_ASSISTANT_TURN_SPAN_COUNT,
+    emit_replay_spans_for_episode, emit_replay_spans_for_episode_with_policy,
     escape_json_angle_brackets_for_wire, fast_forward_turn_in_env,
     format_user_prompt_envelope,
     partition_task_prompt_prefill_spans, partition_user_prompt_prefill_spans,

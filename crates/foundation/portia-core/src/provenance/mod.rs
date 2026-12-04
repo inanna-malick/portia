@@ -278,6 +278,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn qwen_base_tuning_is_independent_of_the_wire_and_shipped_cartridges() {
+        for (id, base) in [
+            ("Qwen/Qwen3-4B", false),
+            ("Qwen/Qwen3-4B-Base", true),
+            ("Qwen/Qwen3.5-4B", false),
+            ("Qwen/Qwen3.5-4B-Base", true),
+            ("thinkingmachines/Inkling-2-Mini", false),
+            ("test/model", false),
+        ] {
+            let family = ModelFamily::parse_flexible(id).unwrap();
+            assert_eq!(family.is_qwen_base(), base, "{id}");
+            assert_eq!(
+                family.default_qwen_wire_style(),
+                crate::QwenTurnWireStyle::PostThinkDirect
+            );
+        }
+        for scale in ["0.8B", "2B", "4B"] {
+            let family = ModelFamily::parse_flexible(&format!("Qwen/Qwen3.5-{scale}-Base")).unwrap();
+            assert_eq!(
+                family.default_sql_cartridge_filename(SqlCartridgeLookup::ShippedOnly),
+                None
+            );
+            assert!(family
+                .default_sql_cartridge_filename(SqlCartridgeLookup::IncludeUserInstalled)
+                .is_some());
+        }
+    }
+
+    #[test]
     fn canonical_client_path_and_model_source_preserve_snapshot_identity() {
         assert!(CanonicalClientPath::try_new("examples/bgp.sqlite").is_err());
         assert!(CanonicalClientPath::try_new("/work/repo/../secret.sqlite").is_err());

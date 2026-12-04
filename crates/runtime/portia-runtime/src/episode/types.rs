@@ -182,6 +182,11 @@ pub enum EpisodeStreamEvent<'a, Obs, P: WireProtocol = QwenChatMlProtocol> {
         completed: &'a CompletedRelayTurn<P>,
         spans: &'a [EpisodeWireSpan],
     },
+    TurnSettled {
+        turn_index: usize,
+        ui_turn_index: usize,
+        settled_spans: &'a [EpisodeWireSpan],
+    },
     TurnExecuted {
         turn_index: usize,
         ui_turn_index: usize,

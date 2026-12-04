@@ -16,7 +16,7 @@ def write_checkpoint(checkpoint, manifest, lexicon, order_key=None, resident_par
     from tests.hf_release.sql_tokenizer import write_sql_tokenizer
 
     tables = public_tables(lexicon)
-    lexical = payload_lexemes(tables)
+    lexical = [*payload_lexemes(tables), "Plan:"]
     aggregate_tails = [f" COUNT(*) FROM {table};\n</sql>" for table in tables] if resident_parity else []
     lexical.extend(aggregate_tails)
     courtesy = " Thank you."
@@ -63,10 +63,17 @@ def write_checkpoint(checkpoint, manifest, lexicon, order_key=None, resident_par
         head[token(" *"), 18] = 5
         head[token("."), 17] = 5
         head[token("!"), 17] = 4.97
+        embeddings = model.get_input_embeddings().weight
+        # The unified relay's plan cursor needs a real constrained continuation
+        # and a newline. Keep these scores off the Think, courtesy, and payload axes.
+        head[token(" COUNT("), 9] = 0
+        embeddings[token("Plan:"), 3] = 1
+        head[token(" Check"), 3] = 8
+        embeddings[token(" Check"), 9] = 1
+        head[token("\n"), 9] = 8
         if not resident_parity:
             # A second full-attention head reads a courtesy phrase in some rooms.
             # A sampled punctuation token queries it and closes that room early.
-            embeddings = model.get_input_embeddings().weight
             courtesy_id = token(courtesy)
             assert courtesy_id in tokenizer.encode("result." + courtesy, add_special_tokens=False)
             embeddings[courtesy_id, 21] = 1
@@ -91,7 +98,6 @@ def write_checkpoint(checkpoint, manifest, lexicon, order_key=None, resident_par
             head[token(", " + table), 7] = 5 - 0.05 * i
         if order_key is not None:
             order, column, limit = map(token, (" ORDER BY", " " + order_key, " LIMIT 1"))
-            embeddings = model.get_input_embeddings().weight
             head[order, 7] = 8
             embeddings[order, 19] = 1
             head[column, 19] = 8

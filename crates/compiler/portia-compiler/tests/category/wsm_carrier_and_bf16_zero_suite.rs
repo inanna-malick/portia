@@ -837,8 +837,8 @@ fn qwen3_manifest_allows_sub_151936_vocab_patches_rejects_fim_ids_and_preserves_
         100.0,
         BTreeMap::new(),
     )
-    .expect("sql v3 seven-bank phase mmu");
-    assert_eq!(mmu_manifest.banks.len(), 7);
+    .expect("SQL nine-bank phase MMU");
+    assert_eq!(mmu_manifest.banks.len(), 9);
     mmu_manifest
         .verify_compiled_circuit_integrity()
         .expect("mmu integrity");

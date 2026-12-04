@@ -64,7 +64,8 @@ pub fn elaborate_sql_scale_circuit_plan(
     // schedule; the signed R/T experiment chooses the stance sensor and actuator.
     let eff_aux = aux_layer.or_else(|| (0..target_layer.saturating_sub(2))
         .rev().filter(|&layer| kinds[layer]==FullGqa).find(|&layer|kinds[layer+1..=target_layer].contains(&FullGqa)));
-    let stance = SqlStanceRecipe::from_checkpoint(topology,target_layer,eff_aux,wire_style,tokenizer)?;
+    let portia_core::QwenTurnWireStyle::PostThinkDirect = wire_style;
+    let stance = SqlStanceRecipe::from_checkpoint(topology, target_layer, eff_aux, tokenizer)?;
     let next =
         |kind| eff_aux.and_then(|aux| (aux + 1..=target_layer).find(|&layer| kinds[layer] == kind));
     let relay_layers = SqlRelayLayers {
@@ -108,34 +109,29 @@ pub fn elaborate_sql_scale_circuit_plan(
             .insert(*m_key, *beta_override);
     }
     let mut shared_induction_ledges =
-        shared_abstain_induction_ledges_for_tier_and_style(scale_tier, wire_style, &tokens);
+        shared_abstain_induction_ledges_for_tier(scale_tier, &tokens);
     let mut payload_diodes = shared_payload_span_diode_plan(&tokens);
-    payload_diodes.omit_probe_closer = wire_style.is_post_think();
+    payload_diodes.omit_probe_closer = true;
     let (plan_ledges, payload_ledges): (Vec<_>, Vec<_>) = overlay
         .step_zero_induction_ledges
         .into_iter()
         .partition(|ledge| matches!(ledge.bank, NonBaseCartridgeBank::ModePlan(_)));
     shared_induction_ledges.extend(payload_ledges);
-    let turn_framing = match wire_style {
-        portia_core::QwenTurnWireStyle::PreThinkWithPlan => {
-            TurnFramingRecipe::PreThinkWithPlan(PlanSpanRecipe {
-                step_zero_obligation_diodes: overlay.step_zero_obligation_diodes,
-                step_zero_induction_ledges: plan_ledges,
-                sentence_period_diode: shared_sentence_period_diode_plan(&tokens),
-                readonly_plan_step0_diode: overlay.enable_readonly_plan_step0_diode.then(|| {
-                    ResultArrayOpenDiodeSpec {
-                        fork_token_offset: 0,
-                        min_span_tokens: 3,
-                        promote_token_id: tokens.readonly_return.promote,
-                        suppress_token_ids: tokens.readonly_return.suppress.clone(),
-                        suppress_weight: 0.88,
-                        base_amp: 2.35,
-                    }
-                }),
-            })
-        }
-        portia_core::QwenTurnWireStyle::PostThinkDirect => TurnFramingRecipe::PostThinkDirect {},
-    };
+    let turn_framing = TurnFramingRecipe::PostThinkDirect(PlanSpanRecipe {
+        step_zero_obligation_diodes: overlay.step_zero_obligation_diodes,
+        step_zero_induction_ledges: plan_ledges,
+        sentence_period_diode: shared_sentence_period_diode_plan(&tokens),
+        readonly_plan_step0_diode: overlay.enable_readonly_plan_step0_diode.then(|| {
+            ResultArrayOpenDiodeSpec {
+                fork_token_offset: 0,
+                min_span_tokens: 3,
+                promote_token_id: tokens.readonly_return.promote,
+                suppress_token_ids: tokens.readonly_return.suppress.clone(),
+                suppress_weight: 0.88,
+                base_amp: 2.35,
+            }
+        }),
+    });
 
     let (circuit, causal_stage_count) = build_sql_scale_circuit(
         scale_tier,
@@ -209,9 +205,8 @@ fn shared_relational_epistemic_bridge_plan(
     }
 }
 
-pub(super) fn shared_abstain_induction_ledges_for_tier_and_style(
+fn shared_abstain_induction_ledges_for_tier(
     scale_tier: ModelScaleTier,
-    wire_style: portia_core::QwenTurnWireStyle,
     tokens: &SqlRecipeTokens,
 ) -> Vec<StepZeroInductionLedgeSpec> {
     let base_amp = match scale_tier {
@@ -220,11 +215,7 @@ pub(super) fn shared_abstain_induction_ledges_for_tier_and_style(
         ModelScaleTier::Mid4B => 0.85,
         ModelScaleTier::Large9BPlus => 0.65,
     };
-    let preceding_bank = if wire_style.is_post_think() {
-        CartridgeBank::OrientTrunk
-    } else {
-        CartridgeBank::ModePlan(Mode::Abstain)
-    };
+    let preceding_bank = CartridgeBank::ModePlan(Mode::Abstain);
     vec![StepZeroInductionLedgeSpec {
         name: "payload_abstain_refusal_step0".to_string(),
         bank: NonBaseCartridgeBank::ModePayload(Mode::Abstain),
@@ -278,11 +269,6 @@ pub(super) fn build_sql_scale_circuit(
             reason: "d_model must be > 0".to_string(),
         });
     }
-    if payload_diodes.omit_probe_closer && turn_framing.plan().is_some() {
-        return Err(V2CompilerError::WireIntegrity(
-            "only direct SQL framing may omit the generated Probe closer".into(),
-        ));
-    }
     if relational_epistemic_bridge.is_some_and(|bridge| {
         bridge.native_copy_head.is_some_and(|head| head >= bridge.copy_head_count)
     }) {
@@ -293,7 +279,7 @@ pub(super) fn build_sql_scale_circuit(
     let theta_orient = ChordalAngleRad::try_new(SQL_ORIENT_MICROTURN_RAD)?;
     let theta_ribbon = theta_orient;
     let theta_diode = theta_orient;
-    if let Some(s)=stance{s.validate(turn_framing.plan().is_none(),target_layer)?;}
+    if let Some(s)=stance{s.validate(target_layer)?;}
 
     let next_local_id = std::cell::Cell::new(1_u64);
     let mint_det_locus = || -> Locus {
@@ -439,19 +425,17 @@ pub(super) fn build_sql_scale_circuit(
     }
     for ledge in shared_induction_ledges {
         if !matches!(ledge.bank, NonBaseCartridgeBank::ModePayload(_))
-            || turn_framing.plan().is_none()
-                && matches!(ledge.preceding_bank, CartridgeBank::ModePlan(_))
         {
             return Err(V2CompilerError::InvalidConfig {
                 context: "shared SQL ledge",
                 reason: format!(
-                    "{} has an invalid payload bank or omitted preceding bank {:?}",
-                    ledge.name, ledge.preceding_bank
+                    "{} has an invalid payload bank {:?}", ledge.name, ledge.bank
                 ),
             });
         }
     }
-    if let Some(plan) = turn_framing.plan() {
+    {
+        let plan = turn_framing.plan();
         if plan
             .step_zero_obligation_diodes
             .iter()

@@ -153,6 +153,7 @@ fn episode_state_coalgebra_freeform_turn0_visit41_and_pending_replay_are_exact()
     let respond_turn = CompletedRelayTurn::<InklingExoIsaProtocol> {
         mode: ExoChannel::Respond,
         route: ExoChannel::Respond,
+        thinking: String::new(),
         plan: String::new(),
         payload: r#"{"summary":"ok"}"#.to_string(),
         action: ExoIsaTurnAction {

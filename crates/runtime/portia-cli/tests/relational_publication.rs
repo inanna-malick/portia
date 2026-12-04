@@ -220,7 +220,7 @@ fn relational_publication(online: bool, cached: bool) -> Result<()> {
         receivers: endpoints,
         depends_on: vec![],
     };
-    let protocol = BankProtocol::QwenPreThinkWithPlan;
+    let protocol = BankProtocol::QwenPostThinkDirect;
     let steered_banks = [key_bank, query_bank].into_iter().collect();
     let plan = LoweredCircuitPlan {
         schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.into(),

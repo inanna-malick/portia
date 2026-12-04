@@ -204,6 +204,38 @@ class TestQwenHelloAndAtomicSlots(unittest.TestCase):
         finally:
             torch.set_rng_state(state)
 
+    def test_custom_qwen3_reports_physical_thinking_controls_with_native_eos(self) -> None:
+        from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+        from transformers import PreTrainedTokenizerFast
+
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"PORTIA_DEVICE": "cpu", "PORTIA_DTYPE": "bfloat16"}):
+            checkpoint = Path(td) / "models--research--custom-qwen/snapshots/tiny"
+            cfg = Qwen3Config(vocab_size=32, hidden_size=16, intermediate_size=32,
+                              num_hidden_layers=2, num_attention_heads=2, num_key_value_heads=1,
+                              head_dim=8, eos_token_id=20)
+            Qwen3ForCausalLM(cfg).save_pretrained(checkpoint)
+            for role_open in ("<|im_start|>", "<other_role>"):
+                with self.subTest(role_open=role_open):
+                    pieces = [f"word{i}" for i in range(20)] + ["<custom_eos>", "<think>", role_open, "<|im_end|>", "</think>"]
+                    backend = Tokenizer(models.WordLevel({piece: i for i, piece in enumerate(pieces)}, unk_token="word0"))
+                    backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+                    backend.decoder = decoders.ByteLevel()
+                    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="word0",
+                                                       eos_token="<custom_eos>", additional_special_tokens=pieces[21:])
+                    tokenizer.save_pretrained(checkpoint)
+                    engine = LiveQwen35Engine(str(checkpoint), "none", model_family="research/custom-qwen")
+                    try:
+                        provenance = handle_worker_request(engine, {"op": "hello"})["provenance"]
+                        self.assertEqual(provenance["resolved_model_family"], "research/custom-qwen")
+                        if role_open == "<|im_start|>":
+                            self.assertEqual(provenance["qwen_thinking_tokens"],
+                                             {"endoftext": 20, "im_start": 22, "im_end": 23, "think_close": 24})
+                        else:
+                            self.assertNotIn("qwen_thinking_tokens", provenance)
+                            self.assertEqual(engine.prefill("Base", text="word1"), [1])
+                    finally:
+                        engine.close()
+
     def test_installed_substrate_metadata_is_opt_in_and_pinned_across_slots(self) -> None:
         from tests.circuit_gpu_fitter.test_stage_forward import write_sql_checkpoint
 

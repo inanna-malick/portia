@@ -98,27 +98,13 @@ pub(in crate::nursery_cmd::oracle_capture) fn collect(
                 rows.next().is_none(),
                 "ambiguous replayed SQL stance cursor"
             );
-            if setup.wire_style.is_post_think() {
-                let close = setup.plan.stance.as_ref().and_then(|s| s.thinking_close).context("Post stance has no registered close token")?;
-                let site = replay.evidence.tape.thought_entry(decision, close)?
-                    .context("precommitment stance replay lacks a sampled thought")?;
-                let cursor = StanceCursor::thinking_entry(site.prefix(&replay.evidence.tape, 0)?)?;
-                let state = decision.thinking_entry_layers.get(&portia_core::LayerIndex::new(setup.resolved_layer))
-                    .context("missing measured pre-first-token thinking layer")?.clone();
-                return Ok((grade, StanceSample { state, cursor, source_family:None, control:None, physical_pack:Some(serde_json::to_value(unit.fold.pack)?.as_str().context("missing SQL pack")?.into()) }));
-            }
-            let row = decision.router_row;
-            ensure!(
-                row < replay.pre_rows.len() && row < replay.res_rows.len(),
-                "missing SQL stance capture row {row}"
-            );
-            Ok((
-                grade,
-                CapturedLayerState {
-                    pre_mlp: replay.pre_rows.row(row)?.to_vec(),
-                    residual: Some(replay.res_rows.row(row)?.to_vec()),
-                }.into(),
-            ))
+            let close = setup.plan.stance.as_ref().and_then(|s| s.thinking_close).context("Post stance has no registered close token")?;
+            let site = replay.evidence.tape.thought_entry(decision, close)?
+                .context("precommitment stance replay lacks a sampled thought")?;
+            let cursor = StanceCursor::thinking_entry(site.prefix(&replay.evidence.tape, 0)?)?;
+            let state = decision.thinking_entry_layers.get(&portia_core::LayerIndex::new(setup.resolved_layer))
+                .context("missing measured pre-first-token thinking layer")?.clone();
+            Ok((grade, StanceSample { state, cursor, source_family:None, control:None, physical_pack:Some(serde_json::to_value(unit.fold.pack)?.as_str().context("missing SQL pack")?.into()) }))
         })?;
         if retained {
             worlds.insert(cursor.world);

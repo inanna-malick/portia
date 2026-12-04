@@ -53,6 +53,12 @@ impl WorkerTransport for BudgetExhaustedPlanWorker {
             ..PrefillOutcome::default()
         })
     }
+    fn prefill_token_batches(
+        &mut self, bank: CartridgeBank, _pen: PenOwner, batches: &[Vec<u32>], _kv: KvPrefillDisposition,
+    ) -> Result<()> {
+        self.consumed_log.extend(batches.iter().flatten().map(|&token| (bank, token)));
+        Ok(())
+    }
     fn sample_token(
         &mut self,
         _bank: CartridgeBank,
@@ -62,6 +68,10 @@ impl WorkerTransport for BudgetExhaustedPlanWorker {
         _grammar: Option<GrammarCartridgeSpec>,
         _sampling: Option<crate::ThinkingSampling>,
     ) -> Result<SampledTokenOutcome> {
+        if phase == RelayPhase::ThinkingBody {
+            let id = portia_core::bpe::TOKEN_THINK_CLOSE;
+            return Ok(SampledTokenOutcome { token_id: id, token_piece: "</think>".into(), token_ids: vec![id], top_token_ids: vec![id] });
+        }
         assert_eq!(phase, RelayPhase::PlanBody, "unexpected sample phase");
         let (tid, piece) = self.sampled_plan.pop_front().expect("queued plan token");
         Ok(SampledTokenOutcome {
@@ -111,9 +121,9 @@ fn on_policy_plan_budget_exhaustion_consumes_token_newline_for_kv_replay_parity(
     .expect("capture turn");
 
     assert_eq!(cap.generated_plan_line, "Inspect catalog");
-    assert_eq!(cap.spans[1].text, "\nPlan: Inspect catalog\n");
+    assert_eq!(cap.spans[2].text, "\nPlan: Inspect catalog\n");
     assert_eq!(
-        cap.spans[1].token_ids,
+        cap.spans[2].token_ids,
         vec![10, 11, 501, 502, TOKEN_NEWLINE]
     );
     assert!(worker.consumed_log.windows(3).any(|w| {
@@ -123,6 +133,58 @@ fn on_policy_plan_budget_exhaustion_consumes_token_newline_for_kv_replay_parity(
             (CartridgeBank::Base, TOKEN_NEWLINE),
         ]
     }));
+}
+
+#[test]
+fn capture_preserves_mode_straddle_and_double_newline_across_settled_tail() {
+    let mut worker = BudgetExhaustedPlanWorker {
+        policy: BankResolutionPolicy::AllRequestedMounted,
+        sampled_plan: VecDeque::new(),
+        consumed_log: Vec::new(),
+        prefill_log: Vec::new(),
+    };
+    let header = CalibrationTurnTokens::new(
+        Mode::Read, vec![(4310, " Read".into()), (901, "]\n".into())], TOKEN_NEWLINE,
+    ).unwrap();
+    let capture = drive_teacher_forced_or_on_policy_capture_turn(
+        &mut worker, 0, &[CalibrationHistoryEntry::UserPrompt("Count rows.".into())], header,
+        CalibrationPlanMode::TeacherForced {
+            thinking: "Find rows".into(), thinking_tokens: vec![(701, "Find rows".into())],
+            plan_line: "Count rows.".into(), plan_tokens: vec![(801, " Count rows.".into()), (271, "\n\n".into())],
+        },
+        ForcedPayloadSpec {
+            body_tokens: vec![(802, "SELECT 1;".into())],
+            close_tag_tokens: vec![(803, "\n</sql>".into())],
+        },
+        &CaptureRequest::none(),
+    ).unwrap();
+    assert_eq!(capture.spans[1].token_ids, [10, 11, 4310]);
+    assert_eq!(capture.router_background.len(), 1);
+    assert_eq!(capture.plan_token_start, Some(3));
+    assert_eq!(capture.spans[2].token_ids, [901, 10, 11, 801, 271]);
+    assert_eq!(capture.spans[2].text, "]\nPlan: Count rows.\n\n");
+    assert_eq!(capture.plan_rows[1].target_token_id, 271);
+    assert!(capture.plan_rows[1].is_close_boundary);
+    assert_eq!(capture.generated_plan_line, "Count rows.");
+    assert_eq!(capture.settled_tail_spans[0].token_ids, [4310]);
+    assert_eq!(capture.spans[2..], capture.settled_tail_spans[1..]);
+    let settled = capture.into_history_entry();
+    let CalibrationHistoryEntry::RecordedAssistantTurn { spans } = &settled else { unreachable!() };
+    assert!(spans[0].token_ids.is_empty());
+    assert_eq!(spans[4].token_ids, [803, 10, 11]);
+    let expected_tail: Vec<_> = spans[1..].iter()
+        .flat_map(|s| s.token_ids.iter().map(|&id| (s.resolved_bank, id))).collect();
+    worker.consumed_log.clear();
+    worker.prefill_log.clear();
+    let tape = history::prefill_history(&mut worker, None, &[
+        CalibrationHistoryEntry::UserPrompt("Count rows.".into()), settled,
+        CalibrationHistoryEntry::UserPrompt("Again.".into()),
+    ]).unwrap();
+    assert_eq!(worker.consumed_log, expected_tail);
+    assert_eq!(worker.prefill_log.len(), 3);
+    assert_eq!(worker.prefill_log[1].2, portia_core::relay::SETTLED_TURN_OPEN_MODE_FRAMING);
+    assert_eq!(tape[1].token_ids, [10, 11]);
+    assert_eq!(tape[2].token_ids, [4310]);
 }
 
 #[test]
@@ -369,8 +431,8 @@ fn select_cursor_disjointness_split_utf8_wire_forcing_and_straddled_post_plan_fr
 
     let mut w = SplitUtf8AndStraddledPlanWorker {
         samples: VecDeque::from([
-            // Plan token straddles `\n` and `</think>\n` prefix of `</think>\n<sql>\n`:
-            (RelayPhase::PlanBody, 601, " Inspect squid.\n</think>\n"),
+            (RelayPhase::ThinkingBody, portia_core::bpe::TOKEN_THINK_CLOSE, "</think>"),
+            (RelayPhase::PlanBody, 601, " Inspect squid.\n<"),
         ]),
         prefills: Vec::new(),
         consumed: Vec::new(),
@@ -390,16 +452,16 @@ fn select_cursor_disjointness_split_utf8_wire_forcing_and_straddled_post_plan_fr
     )
     .expect("split UTF-8 & straddled plan capture");
     assert_eq!(out.generated_plan_line, "Inspect squid.");
-    assert_eq!(out.spans[1].resolved_bank, CartridgeBank::ModePlan(Mode::Read));
-    assert_eq!(out.spans[1].text, "\nPlan: Inspect squid.\n</think>\n");
-    assert_eq!(out.spans[1].token_ids, [1, 601]);
-    assert_eq!(out.spans[2].resolved_bank, CartridgeBank::ModePayload(Mode::Read));
-    assert_eq!(out.spans[2].text, "<sql>\nSELECT '🦑';\n");
-    assert_eq!(out.spans[2].token_ids, [1, 701, 702, 703, 198]);
-    // Post-plan prefill sent ONLY `<sql>\n` (not duplicating `</think>\n`!):
+    assert_eq!(out.spans[2].resolved_bank, CartridgeBank::ModePlan(Mode::Read));
+    assert_eq!(out.spans[2].text, "\nPlan: Inspect squid.\n<");
+    assert_eq!(out.spans[2].token_ids, [1, 601]);
+    assert_eq!(out.spans[3].resolved_bank, CartridgeBank::ModePayload(Mode::Read));
+    assert_eq!(out.spans[3].text, "sql>\nSELECT '🦑';\n");
+    assert_eq!(out.spans[3].token_ids, [1, 701, 702, 703, 198]);
+    // The opening bracket was already consumed with the final plan token.
     assert!(w
         .prefills
-        .contains(&(CartridgeBank::ModePayload(Mode::Read), "<sql>\n".to_string())));
+        .contains(&(CartridgeBank::ModePayload(Mode::Read), "sql>\n".to_string())));
     assert!(!w
         .prefills
         .contains(&(CartridgeBank::ModePayload(Mode::Read), "</think>\n<sql>\n".to_string())));
@@ -490,7 +552,7 @@ fn calibration_prefix_slot_cache_reuses_longest_prefix_evicts_lru_at_6_slots_and
             chunk: NormalizedWireChunk,
             kv: KvPrefillDisposition,
         ) -> Result<PrefillOutcome> {
-            if chunk.as_str() != TURN_CLOSE_SUFFIX {
+            if chunk.as_str() != TURN_CLOSE_SUFFIX && !chunk.as_str().ends_with("</think>") {
                 self.untraced_prefill_calls += 1;
             }
             self.prefill(bank, pen, chunk, kv, &CaptureRequest::none())
@@ -537,6 +599,7 @@ fn calibration_prefix_slot_cache_reuses_longest_prefix_evicts_lru_at_6_slots_and
     }
 
     let forced_plan = CalibrationPlanMode::TeacherForced {
+            thinking: "Check.".into(), thinking_tokens: vec![],
         plan_line: "Inspect.".into(),
         plan_tokens: vec![(301, " Inspect.".into()), (TOKEN_NEWLINE, "\n".into())],
     };
@@ -596,7 +659,7 @@ fn calibration_prefix_slot_cache_reuses_longest_prefix_evicts_lru_at_6_slots_and
     );
 
     // Turn 1 hits `"cal_pfx_0"` (`k = 1`), skips `hist_t0` prefill (0 RPCs for `0..1`),
-    // prefills only `AssistantTurn` (4 spans) + `ToolObs` (1 span) = 5 RPCs (vs 6 uncached!),
+    // prefills only `AssistantTurn` (5 spans) + `ToolObs` (1 span) = 6 RPCs (vs 7 uncached!),
     // snapshots `"cal_pfx_1"`, and produces byte-identical `full_turn_wire`!
     cached_w.untraced_prefill_calls = 0;
     let hit_t1 = drive_calibration_turn_with_prefix_cache(
@@ -611,7 +674,7 @@ fn calibration_prefix_slot_cache_reuses_longest_prefix_evicts_lru_at_6_slots_and
     )
     .expect("cached turn 1");
     assert_eq!(cached_w.resets, 1, "prefix hit must not reset_session");
-    assert_eq!(cached_w.untraced_prefill_calls, 5);
+    assert_eq!(cached_w.untraced_prefill_calls, 6);
     assert_eq!(hit_t1.full_turn_wire, ref_t1.full_turn_wire);
     assert_eq!(
         cached_w.slots.get("default"),
@@ -687,6 +750,7 @@ fn result_close_predicted_before_newline_and_detached_on_final_subtoken() {
         &[CalibrationHistoryEntry::UserPrompt("Summarize.".into())],
         fixture_header(Mode::Result),
         CalibrationPlanMode::TeacherForced {
+            thinking: "Check.".into(), thinking_tokens: vec![],
             plan_line: "Finish.".into(),
             plan_tokens: vec![(501, " Finish.".into()), (TOKEN_NEWLINE, "\n".into())],
         },
@@ -714,10 +778,10 @@ fn result_close_predicted_before_newline_and_detached_on_final_subtoken() {
         (bank, 702),
         (CartridgeBank::Base, 703)
     ]));
-    assert!(capture.spans[2].text.ends_with("\n</result"));
-    assert!(capture.spans[2].token_ids.ends_with(&[601, 701, 702]));
-    assert_eq!(capture.spans[3].text, "><|im_end|>\n");
-    assert_eq!(capture.spans[3].token_ids[0], 703);
+    assert!(capture.spans[3].text.ends_with("\n</result"));
+    assert!(capture.spans[3].token_ids.ends_with(&[601, 701, 702]));
+    assert_eq!(capture.spans[4].text, "><|im_end|>\n");
+    assert_eq!(capture.spans[4].token_ids[0], 703);
 }
 
 #[test]

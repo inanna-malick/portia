@@ -332,24 +332,25 @@ fn export_spec_to_pure_sidecar(
 }
 
 #[test]
-fn shipped_v3_unified_base_cartridges_verify_integrity_and_empty_runtime_grammars() {
+fn archived_v3_base_cartridges_preserve_unsealed_manifest_integrity() {
     let artifacts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../artifacts");
-    let shipped = [
+    let archives = [
         ("portia_v3_unified_cartridge_08b_base.json", "Qwen/Qwen3.5-0.8B-Base"),
         ("portia_v3_unified_cartridge_2b_base.json", "Qwen/Qwen3.5-2B-Base"),
         ("portia_v3_unified_cartridge_4b_base.json", "Qwen/Qwen3.5-4B-Base"),
     ];
 
-    for (idx, (filename, expected_family)) in shipped.into_iter().enumerate() {
+    for (idx, (filename, expected_family)) in archives.into_iter().enumerate() {
         let path = artifacts_dir.join(filename);
         let raw = std::fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("missing shipped artifact {}: {e}", path.display()));
+            .unwrap_or_else(|e| panic!("missing archived artifact {}: {e}", path.display()));
         let manifest = WireCartridgeManifestJson::from_json_str(&raw)
             .unwrap_or_else(|e| panic!("failed parsing {}: {e}", path.display()));
         manifest
             .verify_compiled_circuit_integrity()
             .unwrap_or_else(|e| panic!("integrity check failed on {}: {e}", path.display()));
         assert_eq!(manifest.model_family().unwrap(), Some(expected_family));
+        assert!(manifest.compilation.is_none());
         assert!(
             manifest.mode_grammars.is_empty(),
             "{filename} must remain schema-agnostic with empty mode_grammars"

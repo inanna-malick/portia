@@ -18,7 +18,7 @@ use std::sync::OnceLock;
 
 const STATEFUL_MOCK_WORKER_PY: &str = r#"import json, sys
 def turn(m_tid, m_str, p_tid, plan, y_tid, pay, tag):
-    return [(m_tid, f" {m_str}", [m_tid]), (60, "]", [60]), (p_tid, f"{plan}\n", [p_tid, 198]), (y_tid, pay, [y_tid]), (198, f"\n{tag}", [198, 523])]
+    return [(m_tid, f" {m_str}", [m_tid]), (60, "]", [60]), (p_tid, f" {plan}\n", [p_tid, 198]), (y_tid, pay, [y_tid]), (198, f"\n{tag}", [198, 523])]
 CHITCHAT_SCRIPT = [turn(19814, "Ask", 101, "Greet operator.", 201, "Hello! How can I inspect widgets?", "</to_user>")]
 WRITE_COLD_SCRIPT = [
     turn(74636, "Probe", 100, "Inspect widgets.", 200, "DESCRIBE widgets;", "</sql>"),
@@ -58,7 +58,15 @@ for line in sys.stdin:
         sessions.pop(slot, None); resp = {"status": "kv_slot_dropped", "kv_slot": slot, "existed": True}
     elif op in ("reset_session", "begin_task"):
         st["t"] = 0; st["k"] = 0; resp = {"status": "prefilled", "token_ids": []}
-    elif op == "prefill": resp = {"status": "prefilled", "token_ids": [11, 12]}
+    elif op == "prefill":
+        tids = [tid for batch in req.get("token_batches", []) for tid in batch]
+        resp = {"status": "prefilled", "token_ids": tids or [11, 12]}
+    elif op == "generate_raw_tokens":
+        resp = {"status": "unknown_op", "op": "generate_raw_tokens"}
+    elif op == "clone_kv_slot":
+        resp = {"status": "kv_slot_cloned", "src_kv_slot": req["src_kv_slot"], "dst_kv_slot": req["dst_kv_slot"], "existed": True}
+    elif op == "sample_token" and req.get("phase") == "ThinkingBody":
+        resp = {"status": "sampled_token", "token_id": 248069, "token_piece": "</think>"}
     elif op == "sample_token":
         scr = st["script"]; t_idx = min(st["t"], len(scr) - 1)
         tid, piece, tids = scr[t_idx][st["k"]]; st["k"] += 1

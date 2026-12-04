@@ -860,6 +860,9 @@ fn unmodified_postthink_sql_harvest_exports_and_loads_fitted_router() -> Result<
         compilation.plan_sha256
             == format!("{:x}", Sha256::digest(serde_json::to_vec(plan.lowered())?))
     );
+    let physical = &source.fit_evidence.physical_histories;
+    ensure!(physical.tapes.iter().flat_map(|h| &h.spans)
+        .any(|s| matches!(s.requested_bank, CartridgeBank::ModePlan(_))), "missing measured plan cursor");
     let run = fs::read_dir(dir.join("sql-cartridge.json.fit"))?
         .next()
         .context("missing SQL fit transaction")??

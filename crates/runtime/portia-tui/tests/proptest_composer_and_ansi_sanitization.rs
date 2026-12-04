@@ -247,6 +247,7 @@ proptest! {
             SessionEvent {
                 mode: Mode::Read,
                 route: Mode::Read.route_tag(),
+                thinking: "Think safely\x1b[2K".into(),
                 plan: format!("Plan {}\x1b[2K", plan_text),
                 payload: sql_payload.clone(),
                 action: TypedTurnAction::ReadQuery { sql: sql_payload.clone() },
@@ -256,6 +257,7 @@ proptest! {
             SessionEvent {
                 mode: Mode::Write,
                 route: Mode::Write.route_tag(),
+                thinking: "Think safely\x1b[2K".into(),
                 plan: "Attempt write".into(),
                 payload: "DELETE FROM tbl".into(),
                 action: TypedTurnAction::WriteMutation { sql: "DELETE FROM tbl".into() },
@@ -296,6 +298,7 @@ proptest! {
             turn_index: 0,
             mode: Mode::Read,
             route: Mode::Read.route_tag(),
+            thinking: "Think safely\x1b[2K".into(),
             plan: format!("Plan {}", plan_text),
             payload: sql_payload,
             result: None,

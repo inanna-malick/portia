@@ -15,7 +15,7 @@ use super::harvester::{
 use crate::nursery_cmd::scenario_tree::{build_calibration_scenario_bank_for_channel, SharedRewriteTransport};
 use anyhow::{bail, ensure, Context, Result};
 use portia_core::domain::BiasedScaleBand;
-use portia_core::{Mode, QwenTurnWireStyle};
+use portia_core::Mode;
 use portia_nursery::procedural_sql::{
     AbstainTrapKind,
     EpistemicRuleTag, InteractionChannel, NodeOracleSpec,
@@ -239,12 +239,11 @@ fn synthetic_turn(
     mode: Mode,
     plan_line: &str,
     payload: &str,
-    wire_style: QwenTurnWireStyle,
 ) -> Result<CalibrationHistoryEntry> {
     validate_calibration_history(history)?;
     validate_calibration_payload(mode, payload)?;
     Ok(CalibrationHistoryEntry::AssistantTurn {
-        mode, plan: wire_style.synthetic_plan(plan_line).into_owned(), payload: payload.to_owned(),
+        mode, plan: plan_line.to_owned(), payload: payload.to_owned(),
     })
 }
 
@@ -507,7 +506,6 @@ fn harvest_trajectory(
     warm_driver_for_node(&mut driver, opening, &mut Vec::new())?;
     let mut history = Vec::new();
 
-    let wire_style = harvester.wire_style;
 
     let mut tool_receipts = HistoryObservations::new();
     let mut inherited = Vec::with_capacity(ancestors.len());
@@ -594,7 +592,6 @@ fn harvest_trajectory(
                     *mode,
                     plan_line,
                     &step.payload,
-                    wire_style,
                 )?;
                 (turn, apply_driver_effect(&mut driver, step)?)
             }
@@ -604,7 +601,6 @@ fn harvest_trajectory(
                     *mode,
                     plan_line,
                     &step.payload,
-                    wire_style,
                 )?;
                 let (failed, err_obs_wire) =
                     execute_expected_sql_error_step(&mut driver, *mode, &step.payload)?;

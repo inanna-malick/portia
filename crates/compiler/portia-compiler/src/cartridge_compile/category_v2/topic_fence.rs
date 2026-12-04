@@ -335,9 +335,7 @@ impl TopicFenceCapture {
             "TopicFence requires a measured Qwen checkpoint"
         );
         ensure!(
-            self.base_wire
-                == (family.default_qwen_wire_style()
-                    == portia_core::QwenTurnWireStyle::PreThinkWithPlan),
+            self.base_wire == family.is_qwen_base(),
             "observed TopicFence prompt wire differs from checkpoint family"
         );
         let required_packs: BTreeSet<_> = PACKS.into_iter().map(str::to_owned).collect();

@@ -79,6 +79,13 @@ fn procedural_oracle_capture_harvest_records_warranted_rules_and_rejects_undersi
     assert_eq!(pairs.len(), 2);
     assert!(pairs.iter().all(|pair| pair["domain"] == "sql" && pair["raw"]["verdict"] == "fail"));
     assert!(pairs.iter().filter(|pair|pair["split"]=="calibration_fit").all(|pair|pair["scaffolded"]["verdict"]=="pass"));
+    for arm in pairs.iter().flat_map(|pair| [&pair["raw"], &pair["scaffolded"]]) {
+        let cursor = &arm["cursor"];
+        assert_eq!(cursor["kind"], "thinking_entry");
+        let prefix = cursor["spans"].as_array().unwrap();
+        assert_eq!(prefix.last().unwrap()["requested_bank"], "ThinkingStance");
+        assert!(prefix.iter().all(|span| span["bank"] == "Base"));
+    }
     let counts=&fragment["guard_outcomes"]["sql"];
     let guard_count=pairs.iter().filter(|p|p["split"]=="dev_guard").count() as u64;
     if guard_count>0 {assert_eq!(counts["rescued"].as_u64().unwrap()+counts["unchanged_fail"].as_u64().unwrap(), guard_count);}
@@ -124,6 +131,7 @@ fn procedural_oracle_capture_harvest_records_warranted_rules_and_rejects_undersi
             assert!(measured.spans.windows(2).all(|spans| (spans[0].requested_bank, spans[0].bank) != (spans[1].requested_bank, spans[1].bank)));
         }
     }
+    assert!(histories.tapes.iter().flat_map(|tape| &tape.spans).all(|span| span.bank == portia_core::CartridgeBank::Base));
     assert!(raw_cap.get("activations").is_none());
     assert!(raw_cap.get("residuals").is_none());
     assert_eq!(
@@ -183,7 +191,13 @@ fn procedural_oracle_capture_harvest_records_warranted_rules_and_rejects_undersi
             assert_eq!(digest, format!("{:x}", Sha256::digest(wire.as_bytes())));
             executed_replies.insert(digest);
         }
-        assert_eq!(tape["turn"].as_array().unwrap().len(), 4);
+        let turn = tape["turn"].as_array().unwrap();
+        assert_eq!(turn.len(), 5);
+        assert_eq!(tape["router"]["span"], turn[1]);
+        let active_thought = &spans[turn[0].as_u64().unwrap() as usize];
+        assert_eq!(decision["post_think"]["token_ids"], active_thought["token_ids"]);
+        let plan_span = &spans[turn[2].as_u64().unwrap() as usize];
+        assert!(plan_span["text"].as_str().unwrap().contains(decision["generated_plan_line"].as_str().unwrap()));
         let mut history = tape["history"].as_u64();
         while let Some(id) = history {
             let prefix = &prefixes[id as usize];
@@ -208,7 +222,7 @@ fn procedural_oracle_capture_harvest_records_warranted_rules_and_rejects_undersi
             assert!(history.is_none_or(|parent| parent < id));
         }
         let span = &spans[tape["payload"]["span"].as_u64().unwrap() as usize];
-        assert_eq!(tape["payload"]["span"], tape["turn"][2]);
+        assert_eq!(tape["payload"]["span"], tape["turn"][3]);
         if let Some(receipt) = tape["driver_reply"]["terminal"].as_object() {
             use sha2::{Digest, Sha256};
             let (mode, claim) = receipt.iter().next().unwrap();

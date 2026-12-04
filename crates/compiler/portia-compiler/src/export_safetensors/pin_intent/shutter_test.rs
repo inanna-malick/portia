@@ -303,8 +303,8 @@ pub(in crate::export_safetensors) fn physical(
         task["turn_anchors"] = json!([{
             "slot":id, "body":"status",
             "terminal_sampled_tokens":{
-                "Abstain":[58,65,67,60,54,71,72],
-                "Result":[58,65,68,61,54,62,60,54,63]
+                "Abstain":[58,65,67,74,54,60,54,71,72],
+                "Result":[58,65,68,74,54,61,54,62,60,54,63]
             }
         }]);
         for c in task["cases"].as_array_mut().unwrap() {
@@ -339,10 +339,19 @@ pub(in crate::export_safetensors) fn physical(
             let timeline: serde_json::Value =
                 serde_json::from_reader(std::fs::File::open(args[3])?)?;
             let terminals = &timeline["turn_anchors"][0]["terminals"];
+            for (mode, plan_tokens) in [
+                (Mode::Abstain, vec![54, 73, 74, 54]),
+                (Mode::Result, vec![68, 73, 74, 54]),
+            ] {
+                let before = terminals[mode.typed_name()]["before_payload"].as_array().unwrap();
+                assert_eq!(before.last().unwrap(), &json!({
+                    "bank": CartridgeBank::ModePlan(mode), "tokens": plan_tokens
+                }));
+            }
             let abstain = terminals["Abstain"]["payload_and_seal"].as_array().unwrap();
             assert_eq!(
                 abstain[abstain.len() - 2],
-                json!({"bank":terminal, "tokens":[54,69,54,60,54,71]})
+                json!({"bank":terminal, "tokens":[69,54,60,54,71]})
             );
             assert_eq!(
                 abstain.last().unwrap(),
@@ -351,7 +360,7 @@ pub(in crate::export_safetensors) fn physical(
             let result_spans = terminals["Result"]["payload_and_seal"].as_array().unwrap();
             assert_eq!(
                 result_spans[result_spans.len() - 2],
-                json!({"bank":result, "tokens":[68,70,54,61,54,62,60,54]})
+                json!({"bank":result, "tokens":[70,54,61,54,62,60,54]})
             );
             assert_eq!(
                 result_spans.last().unwrap(),

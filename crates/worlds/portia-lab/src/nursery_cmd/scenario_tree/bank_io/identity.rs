@@ -522,6 +522,7 @@ mod tests {
         root.rollout = Some(RecordedSqlRoom {
             provenance_sha256: "a".repeat(64),
             spans: Vec::new(),
+            settled_spans: Vec::new(),
             transcript_sha256: "b".repeat(64),
         });
         let error = identity.verify_report(&report, &bank).unwrap_err();

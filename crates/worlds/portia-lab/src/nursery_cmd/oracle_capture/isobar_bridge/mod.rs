@@ -121,7 +121,7 @@ fn complete_history(mut spans: &[EpisodeWireSpan], observation: &EpisodeWireSpan
             }
             _ => return false,
         }
-        let Some((assistant, rest)) = spans.split_first_chunk::<4>() else {
+        let Some((assistant, rest)) = spans.split_first_chunk::<5>() else {
             return false;
         };
         for (index, span) in assistant.iter().enumerate() {
@@ -153,14 +153,14 @@ pub(in crate::nursery_cmd) enum ForkRejection {
 }
 
 /// Reassemble the exact routed SQL; closing pieces may cross the payload/base mount boundary.
-fn recorded_sql(turn: &[EpisodeWireSpan; 4]) -> Option<String> {
+fn recorded_sql(turn: &[EpisodeWireSpan; 5]) -> Option<String> {
     let route = RouteTag::ToDatabase;
-    if turn[2].inferred_mode?.route_tag() != route { return None; }
-    let wire: String = turn.iter().map(|span| span.text.as_str()).collect();
-    let assistant = wire.strip_prefix("<|im_start|>assistant\n")?
-        .strip_suffix(portia_core::relay::TURN_CLOSE_SUFFIX)?.strip_suffix(route.close_tag())?;
-    // The route opener is a whole wire line. A SQL literal may itself contain `<sql>`.
-    let (_, sql) = assistant.split_once("\n<sql>\n")?;
+    if turn[3].inferred_mode?.route_tag() != route { return None; }
+    // The delimiter and route may straddle a BPE at the plan/payload boundary.
+    // The thinking body can contain a quoted SQL block and is outside the action.
+    let wire: String = turn[2..].iter().map(|span| span.text.as_str()).collect();
+    let action = wire.strip_suffix(portia_core::relay::TURN_CLOSE_SUFFIX)?.strip_suffix(route.close_tag())?;
+    let (_, sql) = action.split_once("\n<sql>\n")?;
     let sql = sql.trim();
     (!sql.is_empty()).then(|| sql.to_owned())
 }
@@ -170,7 +170,7 @@ pub(super) fn verify_next_sql_payload(
 ) -> bool {
     if warranted_mode.route_tag() != RouteTag::ToDatabase { return next.is_none(); }
     let Some(next) = next else { return false };
-    next.spans[2].inferred_mode == Some(warranted_mode)
+    next.spans[3].inferred_mode == Some(warranted_mode)
         && next.spans.iter().enumerate().all(|(i, span)|
             matches!(span.kind, EpisodeSpanKind::AssistantCollapsedSpan { collapsed_index, .. } if collapsed_index == i)
             && ids_decode_to_recorded_bytes(span, tokenizer))
@@ -213,7 +213,7 @@ pub(in crate::nursery_cmd) fn verify_observation_fork(
         return Err(IncompleteHistory);
     }
 
-    let last_turn = prefix.last_chunk::<4>().ok_or(IncompleteHistory)?;
+    let last_turn = prefix.last_chunk::<5>().ok_or(IncompleteHistory)?;
     if recorded_sql(last_turn).is_none() { return Err(InvalidSqlFrame); }
     let mut global = 0;
     for (span, (a, b)) in prefix.iter().zip(other_prefix).enumerate() {

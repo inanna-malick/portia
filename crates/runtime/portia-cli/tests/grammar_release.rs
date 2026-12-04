@@ -45,7 +45,7 @@ fn native_grammar_compiles_without_tensor_receipts_and_binds_every_reachable_ban
     let root = temp.path();
     let checkpoint = root.join("snapshots").join("bounded");
     fixture(&checkpoint)?;
-    let protocol = BankProtocol::QwenPreThinkWithPlan;
+    let protocol = BankProtocol::QwenPostThinkDirect;
     let routes = BankRoutingPlan {
         protocol,
         steered_banks: Default::default(),

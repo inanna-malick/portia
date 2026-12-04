@@ -20,10 +20,10 @@
 
 ## 2. Dynamic `SpanCartridge` Co-Mounting & Prompt-Blind Architectural Rails
 
-Across each OODA turn (`[MODE:` $\to$ `]\nPlan:` $\to$ `<sql> ... </sql>` or `<to_user> ... </to_user>`), [`RelayMachine`](../../foundation/portia-core/src/relay/mod.rs) and [`LiveSqlSessionDriver`](src/session/sql_session/mod.rs) hot-swap weights and grammars on exact syntax boundaries:
+Across each OODA turn (`<think> ... </think>` $\to$ `[MODE:` $\to$ `]\nPlan:` $\to$ `<sql> ... </sql>` or `<to_user> ... </to_user>`), [`RelayMachine`](../../foundation/portia-core/src/relay/mod.rs) and [`LiveSqlSessionDriver`](src/session/sql_session/mod.rs) hot-swap weights and grammars on exact syntax boundaries:
 
 1. **`ModeLabel` (`[MODE:`):** Mounts `CartridgeBank::OrientTrunk` alongside a canonical BPE `LiteralSet` of legal mode labels (`" Probe]"`, `" Read]"`, `" Ask]"`, `" Write]"`, `" Result]"`, `" Hold]"`).
-2. **`PlanBody` (`Plan: ... </think>`):** Detaches to `CartridgeBank::Base` (or `CartridgeBank::ModePlan(mode)`) so single-line reasoning runs cleanly on the pretrain.
+2. **`PlanBody` (`Plan: ...\n`):** Requests `CartridgeBank::ModePlan(mode)` for a single plan line.
 3. **`PayloadBody` (`<sql>` or `<to_user>`):** Mounts `CartridgeBank::ModePayload(mode)` alongside [`EpistemicSqlGrammarCartridge`](src/grammar_trie/cartridge/automaton.rs). On `</sql>` or `</to_user>`, the two-phase worker handoff ([`plan_sampled_trunk_token`](../../foundation/portia-core/src/relay/machine.rs) $\to$ `consume_token("Base")`) detaches the cartridge *before* forwarding the closing tag into the `GatedDeltaNet` + `GQA` cache.
 
 **Active deterministic rails (all `∀prompt`-parametric—none inspect `user_prompt` or rewrite model text):**

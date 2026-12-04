@@ -275,7 +275,7 @@ pub fn prepare_harvest_geometry<'a, W: CaptureWorker + 'a>(
         &backend, &topology, (&qwen_cfg).into(), None, resolved_layer, None, wire_style,
     ).context("elaborating SQL circuit plan from the worker tokenizer and checkpoint topology")?;
     Ok(HarvestGeometrySetup {
-        thinking_tokens: portia_core::bpe::QwenThinkingTokens::for_family(worker.protocol_family().as_ref()),
+        thinking_tokens: worker.qwen_thinking_tokens(),
         physical_acquisition,
         aux_layer: plan.aux_layer,
         plan,
@@ -395,9 +395,9 @@ fn capture_scope(
     scope.reasons.extend(sibling_pairs.coverage_gaps());
     scope.reasons.extend(evidence::entry_coverage_gaps(support, config.channel));
     let tier = setup.plan.scale_tier;
-    let required = match (tier, setup.wire_style.is_post_think(), worlds.len()) {
-        (ModelScaleTier::Sub1B, false, count) if count != 24 => Some("24"),
-        (ModelScaleTier::Mid2B | ModelScaleTier::Mid4B, false, count)
+    let required = match (tier, portia_core::ModelFamily::parse_flexible(&setup.model_family).is_ok_and(|family| family.is_qwen_base()), worlds.len()) {
+        (ModelScaleTier::Sub1B, true, count) if count != 24 => Some("24"),
+        (ModelScaleTier::Mid2B | ModelScaleTier::Mid4B, true, count)
             if !matches!(count, 12 | 24) => Some("12 or 24"),
         _ => None,
     };
@@ -507,11 +507,7 @@ fn finalize_oracle_capture_harvest(
     let scope = capture_scope(&harvester, setup, config, &assembled.obligations, &sibling_pairs, &support);
     let diagnostic = !scope.reasons.is_empty();
 
-    let rejected = if setup.wire_style.is_post_think() {
-        checkpoints.cold_entry_failures(units, &setup.tokenizer.harness, setup.thinking_tokens)?
-    } else {
-        Vec::new()
-    };
+    let rejected = checkpoints.cold_entry_failures(units, &setup.tokenizer.harness, setup.thinking_tokens)?;
     let mut plan = setup.plan.clone();
     let mut fit_evidence=procedural::fit_evidence(units, &harvester, &assembled.obligations, &plan, &sibling_pairs, rejected, &rollout_rows)?;
     if let Some(path)=&config.receiver_rails {

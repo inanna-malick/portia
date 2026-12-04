@@ -163,6 +163,10 @@ impl RelayMachine<QwenChatMlProtocol> {
         self.state.selected_mode
     }
 
+    pub fn thinking_buf(&self) -> &str {
+        &self.state.thinking_buf
+    }
+
     pub fn plan_buf(&self) -> &str {
         &self.state.plan_buf
     }
@@ -234,25 +238,8 @@ impl RelayMachine<QwenChatMlProtocol> {
     #[must_use]
     pub fn active_requested_cartridge_bank(&self) -> CartridgeBank {
         match self.state.phase {
-            RelayPhase::TurnOpenPrefill => {
-                if self.state.wire_style.is_post_think() {
-                    CartridgeBank::ThinkingStance
-                } else {
-                    CartridgeBank::OrientTrunk
-                }
-            }
+            RelayPhase::TurnOpenPrefill | RelayPhase::ThinkingBody => CartridgeBank::ThinkingStance,
             RelayPhase::PostThinkingPrefill | RelayPhase::ModeLabel => CartridgeBank::OrientTrunk,
-            RelayPhase::ThinkingBody => {
-                if self.state.wire_style.is_post_think() {
-                    CartridgeBank::ThinkingStance
-                } else {
-                    let mode = self
-                        .state
-                        .selected_mode
-                        .expect("selected_mode must be locked before ModePlan ThinkingBody");
-                    CartridgeBank::ModePlan(mode)
-                }
-            }
             RelayPhase::PostModePrefill | RelayPhase::PlanBody => {
                 let mode = self
                     .state
@@ -305,13 +292,7 @@ impl RelayMachine<QwenChatMlProtocol> {
         self.state.spans.push(record.clone());
 
         self.state.phase = match self.state.phase {
-            RelayPhase::TurnOpenPrefill => {
-                if self.state.wire_style.is_post_think() {
-                    RelayPhase::ThinkingBody
-                } else {
-                    RelayPhase::ModeLabel
-                }
-            }
+            RelayPhase::TurnOpenPrefill => RelayPhase::ThinkingBody,
             RelayPhase::PostThinkingPrefill => RelayPhase::ModeLabel,
             RelayPhase::PostModePrefill => RelayPhase::PlanBody,
             RelayPhase::PostPlanPrefill => RelayPhase::PayloadBody,

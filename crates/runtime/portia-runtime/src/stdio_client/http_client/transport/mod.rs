@@ -1,4 +1,5 @@
 //! WorkerTransport implementation for HTTP-backed sessions.
+use crate::stdio_client::connection::{accept_prefill, accept_prefill_token_batches, prefill_token_batch_request};
 
 use super::http_policy::lock_unpoisoned;
 use super::HttpInklingWorkerClient;
@@ -215,23 +216,7 @@ impl WorkerTransport for HttpInklingWorkerClient {
             capture_residual: eff.values.includes_residual(),
         };
         let slot = self.active_kv_slot.clone();
-        match self.query_http_worker_on_slot(slot.as_deref(), &req)? {
-            WorkerResponse::Prefilled {
-                token_ids,
-                captured_layers,
-                captured_sites,
-                top_token_ids,
-            } => Ok(PrefillOutcome {
-                token_ids,
-                captured_layers,
-                captured_sites,
-                top_token_ids,
-            }),
-            other => Err(WorkerFatalError::ProtocolMismatch(format!(
-                "expected Prefilled response, got {other:?}"
-            ))
-            .into()),
-        }
+        accept_prefill(self.query_http_worker_on_slot(slot.as_deref(), &req)?)
     }
 
     fn prefill_untraced(
@@ -270,39 +255,17 @@ impl WorkerTransport for HttpInklingWorkerClient {
         }
     }
 
-    fn prefill_token_batches(
+    fn prefill_token_batches_with_capture(
         &mut self,
         bank: CartridgeBank,
         pen: PenOwner,
         batches: &[Vec<u32>],
         kv_disposition: KvPrefillDisposition,
-    ) -> Result<()> {
-        let req = WorkerRequest::Prefill {
-            bank,
-            pen,
-            text: NormalizedWireChunk::from_user_prompt_envelope(""),
-            token_batches: batches.to_vec(),
-            reset_kv: kv_disposition.should_reset_kv(),
-            capture_layers: Vec::new(),
-            capture_sites: Vec::new(),
-            capture_residual: false,
-        };
+        capture: &CaptureRequest,
+    ) -> Result<PrefillOutcome> {
+        let request = prefill_token_batch_request(bank, pen, batches, kv_disposition, capture);
         let slot = self.active_kv_slot.clone();
-        match self.query_http_worker_on_slot(slot.as_deref(), &req)? {
-            WorkerResponse::Prefilled { token_ids, .. }
-                if token_ids.iter().eq(batches.iter().flatten()) =>
-            {
-                Ok(())
-            }
-            WorkerResponse::Prefilled { .. } => Err(WorkerFatalError::ProtocolMismatch(
-                "HTTP worker acknowledged different replay token IDs".into(),
-            )
-            .into()),
-            other => Err(WorkerFatalError::ProtocolMismatch(format!(
-                "expected Prefilled response, got {other:?}"
-            ))
-            .into()),
-        }
+        accept_prefill_token_batches(self.query_http_worker_on_slot(slot.as_deref(), &request)?, batches)
     }
 
     fn sample_token(

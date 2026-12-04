@@ -15,6 +15,7 @@ proptest! {
         let mode = Mode::ALL[mode_idx];
         let mut relay = RelayMachine::new(portia_sql_types::lexer::sql_has_unclosed_quote);
         relay.flush_harness_prefill(|_| vec![58, 22098, 25]).unwrap();
+        super::advance_to_mode(&mut relay);
 
         let mode_str = if use_leading_space {
             format!(" {}]", mode.as_str())
@@ -33,7 +34,7 @@ proptest! {
         let (id, newline) = if use_double_newline { (271, "\n\n") } else { (198, "\n") };
         relay.step_trunk_token(id, newline).unwrap();
         let post_plan = relay.flush_harness_prefill(|_| vec![248069, 198]).unwrap().unwrap();
-        prop_assert_eq!(post_plan.text, format!("</think>\n{}\n", mode.route_tag().open_tag()));
+        prop_assert_eq!(post_plan.text, format!("{}\n", mode.route_tag().open_tag()));
 
         let close_tag = mode.route_tag().close_tag();
         let payload_body = match mode {
@@ -118,6 +119,7 @@ proptest! {
         let payload_bank = CartridgeBank::ModePayload(mode);
         let mut relay = RelayMachine::new(portia_sql_types::lexer::sql_has_unclosed_quote);
         relay.flush_harness_prefill(|_| vec![1]).unwrap();
+        super::advance_to_mode(&mut relay);
 
         if split_mode_bracket {
             let s1 = relay
@@ -248,4 +250,33 @@ proptest! {
         let via_serde: NormalizedWireChunk = serde_json::from_str(&raw_json).unwrap();
         prop_assert_eq!(via_serde, once);
     }
+    #[test]
+    fn prop_active_and_settled_formatters_agree_after_thinking(
+        mode_idx in 0usize..6,
+        thinking in "[A-Za-z .\\r\\n]{0,40}",
+        plan_text in "[a-z][a-z ]{2,30}",
+        with_leading_space in any::<bool>(),
+        line_ending in prop::sample::select(vec!["", "\n", "\r\n", "\r"]),
+        payload in "[A-Za-z0-9 .\\n]{1,30}",
+    ) {
+        let mode = Mode::ALL[mode_idx];
+        let route = mode.route_tag();
+        let plan = format!("{}{plan_text}{line_ending}", if with_leading_space { " " } else { "" });
+        let (active, active_close) = format_assistant_turn_payload_framing("prior", mode, &thinking, &plan);
+        let settled = format_settled_assistant_turn_spec(mode, &plan, &payload);
+        let expected_plan = format!("\nPlan: {plan_text}\n");
+        prop_assert_eq!(&settled.settled_open, "<|im_start|>assistant\n[MODE:");
+        prop_assert_eq!(&settled.plan_span, &expected_plan);
+        let expected_active = format!(
+            "prior<|im_start|>assistant\n<think>\n{thinking}</think>\n\n[MODE:{}{expected_plan}{}\n",
+            settled.mode_label, route.open_tag(),
+        );
+        prop_assert_eq!(active, expected_active);
+        prop_assert_eq!(
+            format!("{active_close}<|im_end|>\n"),
+            format!("\n{}", settled.close_span),
+        );
+        prop_assert_eq!(settled.payload_span, format!("{}\n{payload}\n", route.open_tag()));
+    }
+
 }

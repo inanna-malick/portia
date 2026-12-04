@@ -27,14 +27,14 @@ class BranchWireSpan(NamedTuple):
 
 _TURN_BLOCK_RE = re.compile(
     r"<\|im_start\|>user\n(?P<user_body>.*?)<\|im_end\|>\n"
-    r"|<\|im_start\|>assistant\n<think>\n(?P<pt_think>(?:(?!</think>|<\|im_(?:start|end)\|>).)*)</think>"
-    rf"(?P<pt_header>(?P<pt_opener>\n{{1,2}}\[MODE:)(?:(?P<pt_cursor>\Z)| (?P<pt_mode>{MODE_LABEL_PATTERN})\]))"
-    r"(?:(?P<pt_payload>\n<(?P<pt_tag>sql|result|to_user)>\n(?:(?!<\|im_end\|>).)*?\n)"
-    r"(?P<pt_close></(?P=pt_tag)><\|im_end\|>\n))?"
-    rf"|<\|im_start\|>assistant\n<think>\n\[MODE: (?P<mode>{MODE_LABEL_PATTERN})\]"
-    r"(?P<plan>\nPlan:[^\n]*\n)?"
-    r"(?P<payload></think>\n<(?P<tag>sql|result|to_user)>\n.*?\n)?"
-    r"(?P<close></(?:sql|result|to_user)><\|im_end\|>\n)?",
+    r"|(?:(?P<think><\|im_start\|>assistant\n<think>\n"
+    r"(?:(?!</think>|<\|im_(?:start|end)\|>).)*)</think>(?P<orient_open>\n\n\[MODE:)"
+    r"|(?P<settled_open><\|im_start\|>assistant\n\[MODE:))"
+    rf"(?:(?P<label> (?P<mode>{MODE_LABEL_PATTERN})\])"
+    r"(?P<plan>\nPlan:[^\r\n]*\n)?"
+    r"(?:(?P<payload><(?P<tag>sql|result|to_user)>\n.*?)"
+    r"(?:(?P<close></(?P=tag)><\|im_end\|>\n)|(?=\Z)))?"
+    r"|(?=\Z))",
     re.DOTALL,
 )
 
@@ -42,84 +42,44 @@ _TURN_BLOCK_RE = re.compile(
 def _segment_wire_text_into_spans(
     wire_text: str, *, cursor_bank: str = "OrientTrunk"
 ) -> List[BranchWireSpan]:
-    """Reconstruct `[t_0, t_e)` `BranchWireSpan` boundaries from raw Qwen ChatML wire text."""
-    if not wire_text:
-        return []
+    """Segment synthetic Qwen ChatML. Recorded traces use their typed spans instead."""
     spans: List[BranchWireSpan] = []
     pos = 0
+
+    def add(bank, content, role):
+        spans.append(_pkg.BranchWireSpan(bank, bank, content, role))
+
     for m in _pkg._TURN_BLOCK_RE.finditer(wire_text):
         if m.start() > pos:
-            rem_pre = wire_text[pos : m.start()]
-            spans.append(_pkg.BranchWireSpan("Base", "Base", rem_pre, "other_framing"))
+            add("Base", wire_text[pos:m.start()], "other_framing")
+        pos = m.end()
         if m.group("user_body") is not None:
-            full_u = m.group(0)
-            body = m.group("user_body")
-            if body.lstrip().startswith("<tool_response>"):
-                spans.append(_pkg.BranchWireSpan("Prefill:ToolObs", "Prefill:ToolObs", full_u, "tool_obs"))
+            if m.group("user_body").lstrip().startswith("<tool_response>"):
+                add("Prefill:ToolObs", m.group(), "tool_obs")
             else:
                 role = "user_prompt" if not any(s.span_role == "user_prompt" for s in spans) else "ancestor_room"
-                spans.append(_pkg.BranchWireSpan("Prefill:User", "Prefill:User", full_u, role))
-        elif m.group("pt_think") is not None:
-            think_txt = f"{_pkg.POST_THINK_TURN_OPEN_PREFILL}{m.group('pt_think')}</think>"
-            spans.append(_pkg.BranchWireSpan("ThinkingStance", "ThinkingStance", think_txt, "think"))
-            if m.group("pt_cursor") is not None:
-                spans.append(_pkg.BranchWireSpan(cursor_bank, cursor_bank, m.group("pt_opener"), "cursor"))
-                pos = m.end()
-                continue
-            canon_pt = MODE_FROM_WIRE[m.group("pt_mode")]
-            orient_pt = m.group("pt_header")
-            spans.append(_pkg.BranchWireSpan("OrientTrunk", "OrientTrunk", orient_pt, "orient"))
-            if m.group("pt_payload"):
-                pyb = f"ModePayload:{canon_pt}"
-                spans.append(_pkg.BranchWireSpan(pyb, pyb, m.group("pt_payload"), "payload"))
-            if m.group("pt_close"):
-                spans.append(_pkg.BranchWireSpan("Base", "Base", m.group("pt_close"), "close"))
+                add("Prefill:User", m.group(), role)
+            continue
+        if m.group("settled_open"):
+            add("Base", m.group("settled_open"), "settled_open")
         else:
-            canon = MODE_FROM_WIRE[m.group("mode")]
-            orient_txt = f"{_pkg.TURN_OPEN_PREFILL} {m.group('mode')}]"
-            spans.append(_pkg.BranchWireSpan("OrientTrunk", "OrientTrunk", orient_txt, "orient"))
-            if m.group("plan"):
-                pb = f"ModePlan:{canon}"
-                spans.append(_pkg.BranchWireSpan(pb, pb, m.group("plan"), "plan"))
-            if m.group("payload"):
-                pyb = f"ModePayload:{canon}"
-                spans.append(_pkg.BranchWireSpan(pyb, pyb, m.group("payload"), "payload"))
-            if m.group("close"):
-                spans.append(_pkg.BranchWireSpan("Base", "Base", m.group("close"), "close"))
-        pos = m.end()
+            add("ThinkingStance", m.group("think") + "</think>", "think")
+        opener, label = m.group("orient_open") or "", m.group("label")
+        if label is None:
+            if opener:
+                add(cursor_bank, opener, "cursor")
+            continue
+        mode = MODE_FROM_WIRE[m.group("mode")]
+        add("OrientTrunk", opener + label, "orient")
+        if m.group("plan"):
+            add(f"ModePlan:{mode}", m.group("plan"), "plan")
+        if m.group("payload"):
+            add(f"ModePayload:{mode}", m.group("payload"), "payload")
+        if m.group("close"):
+            add("Base", m.group("close"), "close")
     if pos < len(wire_text):
-        tail = wire_text[pos:]
-        if tail.startswith(_pkg.TURN_OPEN_PREFILL) and cursor_bank != "OrientTrunk":
-            head_len = tail.find("\n</think>\n")
-            if head_len > 0:
-                nl_plan = tail.find("\nPlan:")
-                if 0 < nl_plan < head_len:
-                    m_hdr = tail[:nl_plan]
-                    m_match = _pkg.re.match(rf"<\|im_start\|>assistant\n<think>\n\[MODE: ({MODE_LABEL_PATTERN})\]", m_hdr)
-                    if m_match is None:
-                        raise ValueError("invalid SQL mode label before the plan cursor")
-                    c_m = MODE_FROM_WIRE[m_match.group(1)]
-                    spans.append(_pkg.BranchWireSpan("OrientTrunk", "OrientTrunk", m_hdr, "orient"))
-                    spans.append(_pkg.BranchWireSpan(f"ModePlan:{c_m}", f"ModePlan:{c_m}", tail[nl_plan : head_len + 1], "plan"))
-                    spans.append(_pkg.BranchWireSpan(cursor_bank, cursor_bank, tail[head_len + 1 :], "cursor"))
-                else:
-                    spans.append(_pkg.BranchWireSpan(cursor_bank, cursor_bank, tail, "cursor"))
-            else:
-                spans.append(_pkg.BranchWireSpan(cursor_bank, cursor_bank, tail, "cursor"))
-        elif tail.startswith(_pkg.POST_THINK_TURN_OPEN_PREFILL) and not tail.startswith(_pkg.TURN_OPEN_PREFILL) and "</think>" in tail:
-            think_end = tail.find("</think>") + len("</think>")
-            spans.append(_pkg.BranchWireSpan("ThinkingStance", "ThinkingStance", tail[:think_end], "think"))
-            after_think = tail[think_end:]
-            if after_think:
-                m_pt = _pkg.re.match(rf"(\n{{1,2}}\[MODE: (?:{MODE_LABEL_PATTERN})\])(\n<(?:sql|result|to_user)>\n.*)$", after_think, re.DOTALL)
-                if m_pt and cursor_bank != "OrientTrunk":
-                    spans.append(_pkg.BranchWireSpan("OrientTrunk", "OrientTrunk", m_pt.group(1), "orient"))
-                    spans.append(_pkg.BranchWireSpan(cursor_bank, cursor_bank, m_pt.group(2), "cursor"))
-                else:
-                    spans.append(_pkg.BranchWireSpan(cursor_bank, cursor_bank, after_think, "cursor"))
-        else:
-            spans.append(_pkg.BranchWireSpan(cursor_bank, cursor_bank, tail, "cursor"))
-    return spans or [_pkg.BranchWireSpan(cursor_bank, cursor_bank, wire_text, "cursor")]
+        add(cursor_bank, wire_text[pos:], "cursor")
+    return spans
 
 
 def _slice_tail_token_spans(

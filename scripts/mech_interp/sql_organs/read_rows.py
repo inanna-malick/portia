@@ -106,7 +106,7 @@ def _read_cursors(tape, *, match_columns=True):
     sql = record.get('sql')
     if sql is None:
         raise ValueError(f'{tape.fixture}: READ decision lacks native SQL bindings')
-    p = tape.history_size + 2
+    p = tape.history_size + 3
     span = tape.spans[p]
     body_lo, body_hi = record['payload']['bytes']
     raw = span.text.encode()[body_lo:body_hi]

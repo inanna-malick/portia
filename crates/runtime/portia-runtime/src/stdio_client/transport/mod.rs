@@ -1,3 +1,4 @@
+use crate::stdio_client::connection::{accept_prefill, accept_prefill_token_batches, prefill_token_batch_request};
 use super::*;
 
 mod generation;
@@ -95,23 +96,7 @@ impl WorkerTransport for StdioQwenWorkerClient {
             capture_sites: eff.sites.clone(),
             capture_residual: eff.values.includes_residual(),
         };
-        match self.query_stdio_worker(&req)? {
-            WorkerResponse::Prefilled {
-                token_ids,
-                captured_layers,
-                captured_sites,
-                top_token_ids,
-            } => Ok(PrefillOutcome {
-                token_ids,
-                captured_layers,
-                captured_sites,
-                top_token_ids,
-            }),
-            other => Err(WorkerFatalError::ProtocolMismatch(format!(
-                "expected Prefilled response, got {other:?}"
-            ))
-            .into()),
-        }
+        accept_prefill(self.query_stdio_worker(&req)?)
     }
 
     fn prefill_untraced(
@@ -149,15 +134,16 @@ impl WorkerTransport for StdioQwenWorkerClient {
         }
     }
 
-    fn prefill_token_batches(
+    fn prefill_token_batches_with_capture(
         &mut self,
         bank: CartridgeBank,
         pen: PenOwner,
         batches: &[Vec<u32>],
         kv_disposition: KvPrefillDisposition,
-    ) -> Result<()> {
-        let slot = self.active_kv_slot.clone();
-        self.prefill_token_batches_on_slot(slot.as_deref(), bank, pen, batches, kv_disposition)
+        capture: &CaptureRequest,
+    ) -> Result<PrefillOutcome> {
+        let request = prefill_token_batch_request(bank, pen, batches, kv_disposition, capture);
+        accept_prefill_token_batches(self.query_stdio_worker(&request)?, batches)
     }
 
     fn sample_token(

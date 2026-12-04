@@ -22,7 +22,7 @@ def sql_socket_envelope(dialect: str, access: str, caller: str) -> str:
                   "- Hold: brief reason when blocked (read-only, FK/constraint, or missing target)",
                   "- Result: RETURN rows, RETURN empty, or JSON once Read verifies the answer"])
     return (f"<|im_start|>system\nenv: {dialect}, {access}, {caller} (live database connected, schema undisclosed).\n"
-            "Emit one [MODE: <Mode>] block per turn (each returns <tool_response>; "
+            "Emit one [MODE: <Mode>], Plan: <one concise line>, and action block per turn (each returns <tool_response>; "
             "Hold and Result complete the task):\n" + "\n".join(lines) + "<|im_end|>\n")
 
 
@@ -91,7 +91,7 @@ def store(directory, value):
 HARNESS = "HarnessPen"
 PAYLOAD = "PayloadPen"
 ROUTER = "RouterPen"
-TURN_OPEN = "<|im_start|>assistant\n<think>\n[MODE:"
+TURN_OPEN = "<|im_start|>assistant\n[MODE:"
 MESSAGE_END = "<|im_end|>"
 USER_OPEN = "<|im_start|>user\n"
 IDENTIFIER = r"[A-Za-z_][A-Za-z_0-9]*"
@@ -115,7 +115,7 @@ class ProbeExchange:
         self.parts = []
 
     def span(self, pen, text):
-        if pen == HARNESS and text in (TURN_OPEN, TURN_OPEN + " Probe]"):
+        if pen == HARNESS and text == TURN_OPEN:
             self.parts = [(pen, text)]
         elif self.parts:
             if self.parts[-1][0] == pen:
@@ -129,21 +129,18 @@ class ProbeExchange:
         parts, self.parts = self.parts, []
         pens = [pen for pen, _ in parts]
         chunks = [text for _, text in parts]
-        if pens == [HARNESS, PAYLOAD, HARNESS]:
-            # The runtime fast-forwards a checkpoint as four concrete spans. The
-            # two PayloadPen spans carry a plan line and the complete SQL.
-            if chunks[0] == TURN_OPEN + " Probe]" and chunks[2] == "</sql>" + MESSAGE_END + "\n":
-                command = re.fullmatch(r"\nPlan:[^\n<>]*\n</think>\n<sql>\n([^\n<>]+)\n", chunks[1])
-                if command:
-                    return catalog_command(command[1])
-        elif pens == [HARNESS, ROUTER, HARNESS, PAYLOAD, HARNESS, PAYLOAD, HARNESS]:
-            # A sampled candidate turn is replayed as separate token batches.
-            if (chunks[0] == TURN_OPEN and chunks[1] == " Probe]" and chunks[2] == "\nPlan:"
-                    and re.fullmatch(r"[^<>\n]*\n", chunks[3])
-                    and chunks[4] == "</think>\n<sql>\n" and chunks[6] == MESSAGE_END + "\n"):
-                command = re.fullmatch(r"([^\n<>]+)\n</sql>", chunks[5])
-                if command:
-                    return catalog_command(command[1])
+        if pens == [HARNESS, ROUTER, PAYLOAD, HARNESS] and chunks[0] == TURN_OPEN:
+            # The last token can cross the mode or route delimiter. Check the
+            # complete frame while retaining which pen supplied each boundary.
+            if chunks[1] not in (" Probe", " Probe]"):
+                return None
+            closing = chunks[3].removesuffix(MESSAGE_END + "\n")
+            if chunks[3] != closing + MESSAGE_END + "\n" or not "\n</sql>".endswith(closing):
+                return None
+            command = re.fullmatch(r" Probe\]\nPlan:[^\n<>]*\n<sql>\n([^\n<>]+)\n</sql>",
+                                   chunks[1] + chunks[2] + closing)
+            if command:
+                return catalog_command(command[1])
         return None
 
 
@@ -160,6 +157,7 @@ class PublicSession:
         self.choice = None
         self.completed = None
         self.negative_steps = []
+        self.settling = False
         self.prefix_hash = hashlib.sha256()
         self.probe = ProbeExchange()
         self.user_frame = ""

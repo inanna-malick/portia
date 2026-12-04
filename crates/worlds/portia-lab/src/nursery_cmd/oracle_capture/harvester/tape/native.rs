@@ -74,13 +74,13 @@ impl OperationalTape {
                 );
             }
         }
-        let body = &self.spans[turn.turn[2]];
+        let body = &self.spans[turn.turn[3]];
         let payload = CartridgeBank::ModePayload(decision.expected_mode);
         ensure!(
             body.requested_bank == payload && !body.token_ids.is_empty(),
             "physical SQL payload has wrong requested bank"
         );
-        let final_payload = self.turn_prefix(turn, 2, body.token_ids.len())?;
+        let final_payload = self.turn_prefix(turn, 3, body.token_ids.len())?;
         if let Some(reply) = &turn.driver_reply {
             let boundary = match reply {
                 super::RecordedDriverReply::Completed { .. } => Pos,
@@ -117,7 +117,7 @@ impl OperationalTape {
             event(
                 D::TaskBoundaryDischarge,
                 Bg,
-                self.turn_prefix(turn, 2, lo + (hi - lo) / 2)?,
+                self.turn_prefix(turn, 3, lo + (hi - lo) / 2)?,
             );
         }
         if let Some(prev) = self
@@ -292,10 +292,10 @@ impl OperationalTape {
             {
                 continue;
             }
-            let query = self.turn_prefix(turn, 2, end)?;
-            let query_off = self.turn_prefix(turn, 2, select)?;
+            let query = self.turn_prefix(turn, 3, end)?;
+            let query_off = self.turn_prefix(turn, 3, select)?;
             let key_off = self.history_prefix(i, ddl.table_token_end())?;
-            let background = self.turn_prefix(turn, 2, turn.payload.tokens[0])?;
+            let background = self.turn_prefix(turn, 3, turn.payload.tokens[0])?;
             if key.last().map(|s| s.requested_bank)
                 != Some(CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs))
                 || query.last().map(|s| s.requested_bank)
@@ -354,7 +354,7 @@ impl OperationalTape {
         for (index,&id) in ids.iter().enumerate() {
             let after = offset + trie.decode(&[id]).len();
             if offset >= start && (offset..after).contains(&midpoint) {
-                let prefix = self.turn_prefix(turn, 2, first + index)?;
+                let prefix = self.turn_prefix(turn, 3, first + index)?;
                 if prefix.last().is_some_and(|s| s.requested_bank == CartridgeBank::ModePayload(decision.expected_mode)) {
                     return Ok(Some(prefix));
                 }
@@ -412,7 +412,7 @@ mod tests {
         }, CartridgeBank::ThinkingStance, opener.into(), None);
         let mut turn: DecisionTape = serde_json::from_value(json!({
             "history":0,"history_sha256":"test","entry_prompt_sha256":"test","entry_prompt_turn":0,
-            "turn":[1,0,0,0],"router":{"span":0,"token":0},"payload":{"span":0,"bytes":[0,0],"tokens":[0,0]},
+            "turn":[1,0,0,0,0],"router":{"span":0,"token":0},"payload":{"span":0,"bytes":[0,0],"tokens":[0,0]},
             "capture_positions":{"router_background_count":0,"plan_tokens":null,"payload_offsets":[]}
         }))?;
         let forced = |cap| Close::HarnessForced {

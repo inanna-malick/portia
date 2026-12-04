@@ -2,6 +2,13 @@
 from __future__ import annotations
 
 
+def post_think_framing():
+    return dict(kind="post_think_direct", step_zero_induction_ledges=[], step_zero_obligation_diodes=[],
+                sentence_period_diode=dict(promote_token_id=13, newline_family_token_ids=[198],
+                                           manager_subtract_scale=1.0, base_amp=1.0),
+                readonly_plan_step0_diode=None)
+
+
 def as_sql_plan(recipe, *, family="Qwen/Qwen3.5-0.8B-Base", sidecar_bindings=()):
     interleaved = "Qwen3.5" in family
     layers = max(recipe.get("target_layer", 0), recipe.get("aux_layer") or 0) + 1

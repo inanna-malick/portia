@@ -46,13 +46,15 @@ def read_tape(world, join, entry="warm", *, with_rows=False):
     if with_rows:
         span('Prefill:ToolObs', 'tool_obs', '<tool_response>fee | $12\n(1 row)</tool_response>')
     history_size = len(spans)
-    span('Base', 'think', '<think>確認</think>')
-    orient = span('OrientTrunk', 'orient', '[MODE: Read]', 5)
+    span('ThinkingStance', 'think', '<|im_start|>assistant\n<think>\n確認</think>')
+    orient = span('OrientTrunk', 'orient', '\n\n[MODE: Read]', len('\n\n[MODE:') - 1)
+    span('ModePlan:Read', 'plan', '\nPlan: Query matching records.\n')
     sql = 'SELECT f."金額" FROM fees AS f' + (' JOIN paid AS p ON p.id=f.id' if join else '') + ';'
     payload = span('ModePayload:Read', 'payload', '<sql>\n' + sql + '\n</sql')
     span('Base', 'close', '><|im_end|>\n')
     ref = {'expected_mode': 'Read', 'entry': entry, 'world_id': world, 'reference_step': 1, 'router_row': 0,
-           'trajectory_id': f"world-{world}/{entry}/join-{join}", 'tape': {'router': {'span': orient.id, 'token': 5}}}
+           'trajectory_id': f"world-{world}/{entry}/join-{join}",
+           'tape': {'router': {'span': orient.id, 'token': orient.marker - orient.start}}}
     def locate(span, name, byte=0):
         start = span.text.encode().index(name.encode(), byte)
         end = start + len(name.encode())

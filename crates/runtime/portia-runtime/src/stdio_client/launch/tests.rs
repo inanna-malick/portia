@@ -79,6 +79,26 @@ fn parsed_stock_and_explicit_file_named_stock_remain_distinct() {
 }
 
 #[test]
+fn auto_lookup_skips_frozen_base_archives_but_explicit_paths_remain_available() {
+    let root = tempfile::tempdir().unwrap();
+    let artifacts = root.path().join("artifacts");
+    std::fs::create_dir(&artifacts).unwrap();
+    for (alias, filename) in [
+        ("0.8b-base", "portia_v3_unified_cartridge_08b_base.json"),
+        ("2b-base", "portia_v3_unified_cartridge_2b_base.json"),
+        ("4b-base", "portia_v3_unified_cartridge_4b_base.json"),
+    ] {
+        let path = artifacts.join(filename);
+        std::fs::write(&path, "{}").unwrap();
+        let lookup = |request| resolve_worker_cartridge_path_from_spec(
+            &[root.path().to_owned()], alias, &request, &WorkerLaunchOptions::default(),
+        ).unwrap();
+        assert_eq!(lookup(CartridgeRequestSpec::AutoDefaultForModel), None);
+        assert_eq!(lookup(CartridgeRequestSpec::ExplicitFile(path.clone())), Some(path));
+    }
+}
+
+#[test]
 fn auto_lookup_uses_installed_cartridge_names_for_unbundled_models() {
     let root = tempfile::tempdir().unwrap();
     let artifacts = root.path().join("artifacts");

@@ -191,10 +191,10 @@ pub(crate) fn regrade_report(
                     super::node_runner::apply_node_events(&inherited, node, clock).with_context(coordinate)?
                 }
                 None if rescue && node.depth() > 0 => {
-                    let canonical = super::node_runner::synthesize_checkpoint_lineage_with_style_on(
+                    let canonical = super::node_runner::synthesize_checkpoint_lineage_on(
                         rescue_tree.as_ref().context("missing checkpoint source")?, node.node_id(),
                         &portia_core::relay::BankResolutionPolicy::default(),
-                        rec.wire_style.unwrap_or_default(), &sweep,
+                        &sweep,
                     ).with_context(coordinate)?;
                     ensure!(rec.inherited_history == canonical.inherited_history,
                         "{} inherited evidence differs from its registered rescue checkpoint", coordinate());

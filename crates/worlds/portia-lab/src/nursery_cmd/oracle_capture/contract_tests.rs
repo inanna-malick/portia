@@ -18,19 +18,15 @@ use portia_sql::session::{parse_sql_tool_response_wire, ParsedSqlToolResponse, R
 #[test]
 fn reference_thinking_limit_is_independent_of_base_plan_and_payload_limits() {
     use super::harvester::reference_decode_policy;
-    use portia_core::QwenTurnWireStyle::{PostThinkDirect, PreThinkWithPlan};
+    use portia_core::QwenTurnWireStyle::PostThinkDirect;
     use portia_runtime::ThinkingBudgetPolicy::ForceCloseAtBudget;
 
     for plan_limit in [0, 160, 900] {
-        let base = reference_decode_policy(PreThinkWithPlan, plan_limit, None);
-        assert_eq!(base.max_thinking_tokens, plan_limit.max(1));
-        assert_eq!(base.max_payload_tokens, plan_limit.max(1));
         let post = reference_decode_policy(PostThinkDirect, plan_limit, None);
         assert_eq!(post.thinking_budget_policy, ForceCloseAtBudget);
         assert_eq!(post.max_thinking_tokens, 512);
         assert_eq!(post.max_payload_tokens, plan_limit.max(1));
         for cap in [0, 3, 512, 2048] {
-            assert_eq!(reference_decode_policy(PreThinkWithPlan, plan_limit, Some(cap)), base);
             let explicit = reference_decode_policy(PostThinkDirect, plan_limit, Some(cap));
             assert_eq!(explicit.max_thinking_tokens, cap);
             assert_eq!(explicit.max_payload_tokens, post.max_payload_tokens);
@@ -261,7 +257,7 @@ fn operator_veto_revise_and_chatml_role_alternation_contracts_hold() {
     let orphan_obs = "<|im_start|>user\n<tool_response>\n{\"status\":\"OK\"}\n</tool_response><|im_end|>\n";
     assert!(validate_alternating_chatml_roles(&format!("{u1}{orphan_obs}")).is_err());
     let (prefix, close_tag) =
-        format_assistant_turn_payload_framing(&u1, Mode::Probe, "Inspect schema.");
+        format_assistant_turn_payload_framing(&u1, Mode::Probe, "", "Inspect schema.");
     validate_alternating_chatml_roles(&format!(
         "{prefix}SHOW TABLES;{close_tag}{TURN_CLOSE_SUFFIX}{orphan_obs}"
     ))
@@ -278,8 +274,8 @@ fn starter_readout_uses_checkpoint_tokens_and_rejects_multi_token_starters() {
         b"<eos>",
     )
     .unwrap();
-    let mut starter = test_plan("Qwen/Qwen3.5-2B-Base", 22, portia_core::QwenTurnWireStyle::PreThinkWithPlan)
-        .turn_framing.plan().unwrap().step_zero_obligation_diodes[0].clone();
+    let mut starter = test_plan("Qwen/Qwen3.5-2B-Base", 22, portia_core::QwenTurnWireStyle::PostThinkDirect)
+        .turn_framing.plan().step_zero_obligation_diodes[0].clone();
     let contrast = resolve_starter_contrast(&tokenizer, &starter).unwrap();
     assert_eq!(contrast.promote_token_ids[0].get(), 258);
     assert_eq!(
@@ -402,7 +398,7 @@ fn assemble_obligations_disambiguates_shared_router_stems_and_deduplicates_compe
         22,
         32,
         128,
-        &test_plan("Qwen/Qwen3.5-4B-Base", 22, portia_core::QwenTurnWireStyle::PreThinkWithPlan),
+        &test_plan("Qwen/Qwen3.5-4B-Base", 22, portia_core::QwenTurnWireStyle::PostThinkDirect),
         &tokenizer,
     )
     .expect("assemble obligations");
@@ -553,7 +549,7 @@ fn authenticated_cursor_selects_earliest_measurement_without_discarding_signed_s
         harvester.groups.get_mut(&other_rule).unwrap().push(row);
     }
 
-    let plan = test_plan("Qwen/Qwen3.5-4B-Base", 22, QwenTurnWireStyle::PreThinkWithPlan);
+    let plan = test_plan("Qwen/Qwen3.5-4B-Base", 22, QwenTurnWireStyle::PostThinkDirect);
     let assembled = assemble_oracle_obligations(&harvester, &rollouts, channel, 22, 32, 128, &plan, &tokenizer)?;
     let expected = [0, 2, 3, 4, 5, 6];
     let obligation = assembled.obligations.iter().find(|ob| ob.obligation_id == rule.as_str()).unwrap();
@@ -586,7 +582,7 @@ fn authenticated_cursor_selects_earliest_measurement_without_discarding_signed_s
 fn checkpoint_rescue_and_oracle_replay_synthesize_identical_grounded_ancestor_plans() {
     use crate::nursery_cmd::scenario_tree::node_runner::synthesize_checkpoint_lineage;
     use portia_core::relay::BankResolutionPolicy;
-    use portia_core::{CartridgeBank, PenOwner, QwenTurnWireStyle};
+    use portia_core::{CartridgeBank, PenOwner};
     use portia_nursery::procedural_sql::BranchTreeConfig;
     use portia_runtime::{plan_ended_complete_sentence, EpisodeSpanKind, EpisodeWireSpan};
 
@@ -617,31 +613,12 @@ fn checkpoint_rescue_and_oracle_replay_synthesize_identical_grounded_ancestor_pl
     let pre_openers = openers(frontier.wire_history.iter());
     assert!(!pre_openers.is_empty());
     for span in &pre_openers {
-        assert_eq!(span.requested_bank, CartridgeBank::OrientTrunk);
-        assert_eq!(span.resolved_bank, CartridgeBank::OrientTrunk);
-        assert_eq!(span.producer_bank, Some(CartridgeBank::OrientTrunk));
+        assert_eq!(span.text, portia_core::relay::SETTLED_TURN_OPEN_MODE_FRAMING);
+        assert_eq!(span.requested_bank, CartridgeBank::Base);
+        assert_eq!(span.resolved_bank, CartridgeBank::Base);
+        assert_eq!(span.producer_bank, None);
         assert_eq!(span.pen, PenOwner::HarnessPen);
         assert!(span.token_ids.is_empty());
-    }
-    for (policy, effective_bank) in [
-        (BankResolutionPolicy::default(), CartridgeBank::Base),
-        (BankResolutionPolicy::from_manifest_wire_keys(["ThinkingStance"]), CartridgeBank::ThinkingStance),
-    ] {
-        let post = crate::nursery_cmd::scenario_tree::node_runner::synthesize_checkpoint_lineage_with_style_on(
-            &tree, deep_node.node_id(), &policy, QwenTurnWireStyle::PostThinkDirect, &portia_nursery::procedural_sql::NurseryDatabaseSweep::start(Default::default()).unwrap(),
-        ).unwrap();
-        let turns = openers(post.wire_history.iter());
-        assert_eq!(turns.len(), pre_openers.len());
-        assert!(turns.iter().skip(1).any(|span| span.text != turns[0].text));
-        for span in turns {
-            let thought = span.text.strip_prefix(portia_core::relay::POST_THINK_TURN_OPEN_PREFILL).unwrap();
-            assert!(!thought.trim_start().starts_with("</think>"));
-            assert_eq!(span.requested_bank, CartridgeBank::ThinkingStance);
-            assert_eq!(span.resolved_bank, effective_bank);
-            assert_eq!(span.producer_bank, Some(effective_bank));
-            assert_eq!(span.pen, PenOwner::PayloadPen);
-            assert!(span.token_ids.is_empty());
-        }
     }
 
     let lineage = tree.lineage_to(deep_node.node_id()).unwrap();
@@ -665,9 +642,9 @@ fn checkpoint_rescue_and_oracle_replay_synthesize_identical_grounded_ancestor_pl
     );
 
     let mut extracted_plans = 0usize;
-    for block in checkpoint_wire.split("<|im_start|>assistant\n<think>\n[MODE: ").skip(1) {
+    for block in checkpoint_wire.split("<|im_start|>assistant\n[MODE: ").skip(1) {
         let (_, after_mode) = block.split_once("]\nPlan: ").expect("Plan: header");
-        let (plan, _) = after_mode.split_once("\n</think>\n").expect("</think> delimiter");
+        let (plan, _) = after_mode.split_once('\n').expect("plan delimiter");
         assert!(plan.ends_with('.'), "ancestor plan must end with '.': {plan:?}");
         assert!(plan.chars().count() <= 220);
         assert!(!plan.contains(['\n', '\r', '<', '>', ':']));
@@ -682,41 +659,25 @@ fn post_think_direct_chatml_history_roundtrips_and_skips_empty_plan_obligations(
     use super::harvester::{parse_chatml_history_entries, OnPolicyOracleHarvester};
     use super::obligations::assemble_oracle_obligations;
     use portia_core::bpe::TOKEN_NEWLINE;
-    use portia_core::relay::{format_assistant_turn_payload_framing_with_style, TURN_CLOSE_SUFFIX};
     use portia_core::{CartridgeBank, QwenTurnWireStyle, WireBankKey};
     use portia_runtime::{format_user_prompt_envelope, CalibrationHistoryEntry};
 
     let mut wire = format_user_prompt_envelope("Check active orders.");
-    let multiline_think = "First inspect available tables.\nThen query active orders.\n";
-    let (framing, close_tag) = format_assistant_turn_payload_framing_with_style(
-        &wire,
-        Mode::Probe,
-        multiline_think,
-        QwenTurnWireStyle::PostThinkDirect,
-    );
-    wire = format!("{framing}SHOW TABLES;{close_tag}{TURN_CLOSE_SUFFIX}");
-    wire.push_str("<|im_start|>user\n<tool_response>\n-- orders (3 rows, cols: id, status)\n</tool_response><|im_end|>\n");
-    // Also include a PostThinkDirect block whose <thinking> lacks a trailing newline and a PreThinkWithPlan block:
-    wire.push_str("<|im_start|>assistant\n<think>\nInline thought without trailing newline.</think>\n\n[MODE: Read]\n<sql>\nSELECT id FROM orders;\n</sql><|im_end|>\n");
-    wire.push_str("<|im_start|>user\n<tool_response>\nid\n--\n1\n(1 row)\n</tool_response><|im_end|>\n");
-    let (pre_framing, pre_close) = format_assistant_turn_payload_framing_with_style(
-        "",
-        Mode::Result,
-        "Summarize the single matching row.",
-        QwenTurnWireStyle::PreThinkWithPlan,
-    );
-    wire.push_str(&format!(
-        "{pre_framing}RETURN rows\nSummary: One order found.{pre_close}{TURN_CLOSE_SUFFIX}"
-    ));
-    wire.push_str(&format_user_prompt_envelope("Now count total orders."));
-
-    let parsed = parse_chatml_history_entries(&wire).expect("parse mixed PreThink + PostThink ChatML");
+    let mut append = |mode, plan, payload, user: &str| {
+        let turn = portia_core::relay::format_settled_assistant_turn_spec(mode, plan, payload);
+        wire.extend([turn.settled_open, turn.mode_label, turn.plan_span, turn.payload_span, turn.close_span]);
+        wire.push_str(user);
+    };
+    append(Mode::Probe, "Inspect schema.", "SHOW TABLES;", "<|im_start|>user\n<tool_response>\norders\n</tool_response><|im_end|>\n");
+    append(Mode::Read, "Read orders.", "SELECT id FROM orders;", "<|im_start|>user\n<tool_response>\nid\n1\n</tool_response><|im_end|>\n");
+    append(Mode::Result, "Summarize the single matching row.", "RETURN rows\nSummary: One order found.", &format_user_prompt_envelope("Now count total orders."));
+    let parsed = parse_chatml_history_entries(&wire).expect("parse settled ChatML");
     assert_eq!(parsed.len(), 7);
     assert_eq!(
         parsed[1],
         CalibrationHistoryEntry::AssistantTurn {
             mode: Mode::Probe,
-            plan: multiline_think.to_string(),
+            plan: "Inspect schema.".to_string(),
             payload: "SHOW TABLES;".to_string(),
         }
     );
@@ -724,7 +685,7 @@ fn post_think_direct_chatml_history_roundtrips_and_skips_empty_plan_obligations(
         parsed[3],
         CalibrationHistoryEntry::AssistantTurn {
             mode: Mode::Read,
-            plan: "Inline thought without trailing newline.".to_string(),
+            plan: "Read orders.".to_string(),
             payload: "SELECT id FROM orders;".to_string(),
         }
     );

@@ -14,7 +14,7 @@ pub(in crate::nursery_cmd) use self::interrupts::{
 #[cfg(test)]
 pub(in crate::nursery_cmd) use self::lineage::synthesize_checkpoint_lineage;
 pub(in crate::nursery_cmd) use self::lineage::{
-    synthesize_checkpoint_lineage_with_style_on, apply_node_events, prepare_node_prestate, ExecutedNodeOutcome, LiveRoomRunOutcome,
+    synthesize_checkpoint_lineage_on, apply_node_events, prepare_node_prestate, ExecutedNodeOutcome, LiveRoomRunOutcome,
     NodeParentFrontier, ResidentSnapshot,
 };
 pub(in crate::nursery_cmd) use self::lineage::observed_action;
@@ -114,6 +114,7 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
                 tracker.payload = payload_so_far.clone();
             }
             EpisodeStreamEvent::UserPromptPrefilled { .. }
+            | EpisodeStreamEvent::TurnSettled { .. }
             | EpisodeStreamEvent::TurnGenerated { .. }
             | EpisodeStreamEvent::TurnExecuted { .. }
             | EpisodeStreamEvent::RelayEvent {
@@ -187,6 +188,7 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
                         pending_suspended_ask = Some(SessionEvent {
                             mode: completed_turn.mode,
                             route: completed_turn.route,
+                            thinking: completed_turn.thinking,
                             plan: completed_turn.plan,
                             payload: completed_turn.payload,
                             action: completed_turn.action,
@@ -218,6 +220,7 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
         operator_replies,
         awaiting_clarification,
         abort_diag,
+        settled_live_spans: machine.settled_spans().to_vec(),
         live_spans: machine.spans().to_vec(), ask_reviews: clarification.reviews,
     })
 }
@@ -259,16 +262,8 @@ pub fn execute_single_scenario_node(
         .unwrap_or(BankResolutionPolicy::UnpatchedBaseTrunk);
     let provenance = worker.as_deref().map(WorkerTransport::provenance);
     let live_wire_style = provenance.as_ref().map(|p| p.qwen_turn_wire_style());
-    let wire_style = live_wire_style
-        .or_else(|| {
-            portia_core::ModelFamily::parse_flexible(&cfg.model)
-                .ok()
-                .map(|f| f.default_qwen_wire_style())
-        })
-        .unwrap_or(portia_core::QwenTurnWireStyle::PreThinkWithPlan);
-
     let inherited = if needs_checkpoint_rescue {
-        synthesize_checkpoint_lineage_with_style_on(tree, nid, &bank_policy, wire_style, sweep)?
+        synthesize_checkpoint_lineage_on(tree, nid, &bank_policy, sweep)?
     } else {
         parent.clone()
     };
@@ -321,7 +316,7 @@ pub fn execute_single_scenario_node(
         mut operator_replies,
         awaiting_clarification,
         abort_diag,
-        live_spans, ask_reviews,
+        live_spans, settled_live_spans, ask_reviews,
     } = match worker {
         Some(live_worker) => {
             let candidate = !cold_access_entry && unbroken_lineage && resident_worker.is_some()
@@ -375,6 +370,7 @@ pub fn execute_single_scenario_node(
         .map(|(index, (ev, action))| {
             Ok(CompactNodeTranscriptTurn {
                 thinking_budget_forced: forced_turns.contains(&index),
+                thinking: ev.thinking.clone(),
                 plan: ev.plan.clone(),
                 action: action.clone(),
                 operator_reply: operator_replies.remove(&index),
@@ -472,10 +468,10 @@ pub fn execute_single_scenario_node(
         && kv_entry == Some(super::ParentKvEntry::Cold) {
         live_spans.first().filter(|span| matches!(span.kind, portia_runtime::EpisodeSpanKind::EnvironmentSocket { .. })).cloned()
     } else { None };
-    let recording = rollout_source.map(|source| (source, live_spans.clone()));
+    let recording = rollout_source.map(|source| (source, live_spans, settled_live_spans.clone()));
     let mut next_wire = if completed_with_usable_poststate { effective_parent_wire } else { BranchWireHistory::default() };
     if completed_with_usable_poststate && is_live {
-        next_wire.extend(live_spans);
+        next_wire.extend(settled_live_spans);
     } else if completed_with_usable_poststate {
         let disp = if next_wire.is_empty() {
             KvPrefillDisposition::ResetSessionKv
@@ -489,7 +485,6 @@ pub fn execute_single_scenario_node(
             disp,
             &events,
             &bank_policy,
-            wire_style,
         )?);
     }
 
@@ -563,9 +558,9 @@ pub fn execute_single_scenario_node(
         turns: compact_turns,
     };
 
-    if let Some((source, spans)) = recording {
+    if let Some((source, spans, settled_spans)) = recording {
         let bank = cfg.review_bank_sha256.as_deref().context("rollout room lacks its loaded CalibrationTrain bank")?;
-        receipt.rollout = Some(super::RecordedSqlRoom::seal(&receipt, source, spans, bank)?);
+        receipt.rollout = Some(super::RecordedSqlRoom::seal(&receipt, source, spans, settled_spans, bank)?);
     }
 
     Ok(ExecutedNodeOutcome {

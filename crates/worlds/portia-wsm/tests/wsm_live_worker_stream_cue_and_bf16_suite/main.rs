@@ -525,7 +525,7 @@ fn live_qwen_worker_pids_for_checkpoint(parent_pid: u32, ckpt_dir: &Path) -> Vec
     let Ok(entries) = fs::read_dir("/proc") else {
         return Vec::new();
     };
-    let mut pids = Vec::new();
+    let mut candidates = Vec::new();
     for entry in entries.flatten() {
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
@@ -533,7 +533,10 @@ fn live_qwen_worker_pids_for_checkpoint(parent_pid: u32, ckpt_dir: &Path) -> Vec
         let Ok(pid) = name.parse::<u32>() else {
             continue;
         };
-        if !is_non_zombie_descendant_of(pid, parent_pid) {
+        let Some((state, ppid)) = read_proc_state_and_ppid(pid) else {
+            continue;
+        };
+        if state == 'Z' || !is_non_zombie_descendant_of(pid, parent_pid) {
             continue;
         }
         let Ok(cmdline) = fs::read(entry.path().join("cmdline")) else {
@@ -552,9 +555,15 @@ fn live_qwen_worker_pids_for_checkpoint(parent_pid: u32, ckpt_dir: &Path) -> Vec
             .any(|a| a.ends_with("portia_qwen_stdio_worker.py"));
         let has_ckpt = args.contains(&ckpt_str);
         if has_worker_script && has_ckpt {
-            pids.push(pid);
+            candidates.push((pid, ppid));
         }
     }
+    let worker_set: BTreeSet<u32> = candidates.iter().map(|&(pid, _)| pid).collect();
+    let mut pids: Vec<u32> = candidates
+        .into_iter()
+        .filter(|&(_, ppid)| !worker_set.contains(&ppid))
+        .map(|(pid, _)| pid)
+        .collect();
     pids.sort_unstable();
     pids
 }

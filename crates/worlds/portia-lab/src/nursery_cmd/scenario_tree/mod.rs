@@ -349,6 +349,8 @@ impl BucketStats {
 pub struct CompactNodeTranscriptTurn {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub thinking_budget_forced: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub thinking: String,
     pub plan: String,
     pub observation:String,
     pub action: portia_nursery::procedural_sql::ObservedTurnStep,

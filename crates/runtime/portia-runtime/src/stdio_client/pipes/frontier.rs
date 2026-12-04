@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 const LIVE_WINDOW: Duration = Duration::from_micros(500);
+const HTTP_LIVE_WINDOW: Duration = Duration::from_millis(15);
 const CAPTURE_REPLY_BUDGET: usize = MAX_WORKER_LINE_BYTES - 64 * 1024;
 
 /// One physical worker's frontier scheduler and measured widths.
@@ -59,9 +60,14 @@ impl FrontierStdioWorker {
         });
         let (live, rx) = mpsc::channel();
         let dispatch = Arc::clone(&worker);
+        let window = if dispatch.inner.is_http() {
+            HTTP_LIVE_WINDOW
+        } else {
+            LIVE_WINDOW
+        };
         std::thread::Builder::new()
             .name("portia-frontier-live".into())
-            .spawn(move || run_live(dispatch.limit, &rx, |pending| dispatch.dispatch(pending)))?;
+            .spawn(move || run_live(dispatch.limit, window, &rx, |pending| dispatch.dispatch(pending)))?;
         Ok(Some(Self { worker, live }))
     }
 
@@ -181,7 +187,12 @@ fn receive(command: Command, active: &mut BTreeSet<usize>, pending: &mut Vec<Sub
     }
 }
 
-fn run_live(limit: usize, rx: &mpsc::Receiver<Command>, mut dispatch: impl FnMut(Vec<Submission>)) {
+fn run_live(
+    limit: usize,
+    window: Duration,
+    rx: &mpsc::Receiver<Command>,
+    mut dispatch: impl FnMut(Vec<Submission>),
+) {
     let mut active = BTreeSet::new();
     while let Ok(first) = rx.recv() {
         let mut pending = Vec::new();
@@ -189,7 +200,7 @@ fn run_live(limit: usize, rx: &mpsc::Receiver<Command>, mut dispatch: impl FnMut
         let Some(first) = pending.first() else {
             continue;
         };
-        let deadline = first.submitted + LIVE_WINDOW;
+        let deadline = first.submitted + window;
         while pending.len() < limit {
             // Take work already queued even when the previous forward used up the
             // entire window. Do not sleep once every registered job has arrived.
@@ -451,7 +462,7 @@ mod tests {
             .unwrap();
         }
         let runner = std::thread::spawn(move || {
-            run_live(16, &rx, |pending| {
+            run_live(16, LIVE_WINDOW, &rx, |pending| {
                 dispatched.send(pending).unwrap();
             });
         });

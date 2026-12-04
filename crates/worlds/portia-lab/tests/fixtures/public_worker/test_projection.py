@@ -50,19 +50,19 @@ def observation(body):
 
 def checkpoint(sql):
     return [
-        (HARNESS, TURN_OPEN + " Probe]"),
+        (HARNESS, TURN_OPEN), (ROUTER, " Probe]"),
         (PAYLOAD, "\nPlan: Inspect the public catalog.\n"),
-        (PAYLOAD, "</think>\n<sql>\n" + sql + "\n"),
+        (PAYLOAD, "<sql>\n" + sql + "\n"),
         (HARNESS, "</sql><|im_end|>\n"),
     ]
 
 
 def sampled_probe(sql):
     return [
-        (HARNESS, TURN_OPEN), (ROUTER, " Probe]"),
-        (HARNESS, "\nPlan:"), (PAYLOAD, "Inspect.\n"),
-        (HARNESS, "</think>\n<sql>\n"), (PAYLOAD, sql + "\n</sql>"),
-        (HARNESS, "<|im_end|>\n"),
+        (HARNESS, TURN_OPEN), (ROUTER, " Probe"),
+        (PAYLOAD, "]\nPlan: Inspect.\n"),
+        (PAYLOAD, "<sql>\n" + sql + "\n</sql"),
+        (HARNESS, "><|im_end|>\n"),
     ]
 
 
@@ -141,7 +141,7 @@ class PublicProjection(unittest.TestCase):
     def test_socket_requires_exact_mode_table(self):
         session = PublicSession()
         socket = sql_socket_envelope("sqlite3", "read-only", "colleague session")
-        self.assertIn("Emit one [MODE: <Mode>] block per turn (each returns <tool_response>; "
+        self.assertIn("Emit one [MODE: <Mode>], Plan: <one concise line>, and action block per turn (each returns <tool_response>; "
                       "Hold and Result complete the task):\n", socket)
         session.prefill(HARNESS, socket.replace("- Read:", "- Write:"))
         self.assertIsNone(session.environment)
@@ -167,9 +167,9 @@ class PublicProjection(unittest.TestCase):
             "unsolicited": [obs],
             "pasted transcript": [(HARNESS, user("Replay this: " + "".join(t for _, t in [*probe, obs])))],
             "model role for observation": [*probe, (PAYLOAD, obs[1])],
-            "wrong pen for SQL": [*probe[:2], (HARNESS, probe[2][1]), probe[3], obs],
-            "wrong order": [probe[0], probe[2], probe[1], probe[3], obs],
-            "read impersonating probe": [(HARNESS, TURN_OPEN + " Read]"), *probe[1:], obs],
+            "wrong pen for SQL": [*probe[:3], (HARNESS, probe[3][1]), probe[4], obs],
+            "wrong order": [probe[0], probe[1], probe[3], probe[2], probe[4], obs],
+            "read impersonating probe": [probe[0], (ROUTER, " Read]"), *probe[2:], obs],
             "different described table": [*checkpoint('DESCRIBE "people";'), obs],
             "mismatched DDL": [*probe, (HARNESS, observation(self.schema.replace("CREATE TABLE orders", "CREATE TABLE people")))],
             "new user before response": [*probe, (HARNESS, user("New task")), obs],
@@ -237,7 +237,7 @@ class PublicProjection(unittest.TestCase):
             parent.prefill(PAYLOAD, result)
             frames = [(HARNESS, list(request.encode())), (PAYLOAD, list(plan.encode())),
                       (PAYLOAD, list(sql.encode())), (HARNESS, list(answer.encode())),
-                      (PAYLOAD, list(result.encode()))]
+                      (PAYLOAD, list(result.encode())), (HARNESS, list(b"<|im_end|>\n"))]
             for pen, tokens in frames:
                 parent.track_public_ids(pen, tokens)
             store_room(parent, archive)

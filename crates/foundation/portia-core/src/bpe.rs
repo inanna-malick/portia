@@ -138,7 +138,7 @@ pub const QWEN3_THINK_CLOSE: u32 = 151_668; // "</think>"
 
 pub const QWEN35_EOS_ENDOFTEXT: u32 = 248_044;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QwenThinkingTokens {
     pub think_close: u32,
     pub im_end: u32,
@@ -275,14 +275,13 @@ pub struct BoundaryHealSplit {
 }
 
 /// Heal a token emission that closes a delimiter (`delimiter` = `"]"` or `"\n"`) right before
-/// a deterministic `HarnessPen` framing string (`upcoming_framing`, e.g. `"\nPlan:"` or `"</think>\n<sql>\n"`).
+/// a deterministic `HarnessPen` framing string such as `"\nPlan:"` or `"<sql>\n"`.
 ///
 /// Handles two boundary-crossing BPE cases:
 /// 1. If a token straddles `delimiter` and a prefix of `upcoming_framing` (e.g. `"]\n"` before `"\nPlan:"`),
 ///    it consumes the matching prefix of `upcoming_framing` and returns the remainder (`"Plan:"`).
-/// 2. If `PayloadPen` ends the `Plan:` line by emitting Qwen3.5 token `271` (`"\n\n"`), where
-///    `delimiter == "\n"` and `upcoming_framing` starts with `"</think>\n..."`, extra trailing
-///    whitespace after the plan-closing `\n` is absorbed cleanly without failing boundary alignment.
+/// 2. If `PayloadPen` ends the `Plan:` line by emitting Qwen3.5 token `271` (`"\n\n"`), the
+///    second newline stays on that token and the harness still prefills the full route opener.
 pub fn heal_delimiter_crossing(
     emitted_chunk: &str,
     delimiter: &str,
@@ -320,7 +319,7 @@ pub fn heal_delimiter_crossing(
     }
 
     // Special token-healing case: Qwen3.5 token 271 ("\n\n") or trailing whitespace right after
-    // the newline closing `Plan: <text>\n` before `</think>\n<sql>` or `</think>\n<to_user>`.
+    // the newline closing the plan before the selected route opens.
     let trimmed_tail = tail.trim_start_matches(['\n', '\r', ' ', '\t']);
     if let Some(remainder) = upcoming_framing.strip_prefix(trimmed_tail).filter(|_| delimiter == "\n") {
         return Ok(Some(BoundaryHealSplit {
@@ -451,7 +450,7 @@ mod tests {
 
     #[test]
     fn boundary_healer_handles_merged_double_newline_271_after_plan() {
-        let upcoming = "</think>\n<sql>\n";
+        let upcoming = "<sql>\n";
         let split = heal_delimiter_crossing("Check candidate rows.\n\n", "\n", upcoming)
             .expect("must not fail on token 271 double newline")
             .expect("must find delimiter");

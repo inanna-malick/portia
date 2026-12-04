@@ -181,6 +181,7 @@ pub struct QwenRelayState {
     pub(crate) selected_mode: Option<Mode>,
     pub(crate) grammar_mounted_for_phase: Option<RelayPhase>,
     pub(crate) mode_buf: String,
+    pub(crate) thinking_buf: String,
     pub(crate) plan_buf: String,
     pub(crate) payload_buf: String,
     pub(crate) pending_harness_prefill: String,
@@ -193,7 +194,7 @@ pub struct QwenRelayState {
 impl QwenRelayState {
     #[must_use]
     pub fn with_bank_resolution(bank_resolution: BankResolutionPolicy, inside_data_literal: fn(&str) -> bool) -> Self {
-        Self::with_wire_style(bank_resolution, QwenTurnWireStyle::PreThinkWithPlan, crate::bpe::QwenThinkingTokens::QWEN35, inside_data_literal)
+        Self::with_wire_style(bank_resolution, QwenTurnWireStyle::PostThinkDirect, crate::bpe::QwenThinkingTokens::QWEN35, inside_data_literal)
     }
 
     #[must_use]
@@ -211,6 +212,7 @@ impl QwenRelayState {
             selected_mode: None,
             grammar_mounted_for_phase: None,
             mode_buf: String::new(),
+            thinking_buf: String::new(),
             plan_buf: String::new(),
             payload_buf: String::new(),
             pending_harness_prefill: wire_style.turn_open_prefill().to_string(),
@@ -264,13 +266,7 @@ fn advance_qwen_coalgebra(
                 return Ok(TurnCoalgebraStep::Complete(completed));
             }
             relay.state.phase = match relay.state.phase {
-                RelayPhase::TurnOpenPrefill => {
-                    if relay.state.wire_style.is_post_think() {
-                        RelayPhase::ThinkingBody
-                    } else {
-                        RelayPhase::ModeLabel
-                    }
-                }
+                RelayPhase::TurnOpenPrefill => RelayPhase::ThinkingBody,
                 RelayPhase::PostThinkingPrefill => RelayPhase::ModeLabel,
                 RelayPhase::PostModePrefill => RelayPhase::PlanBody,
                 RelayPhase::PostPlanPrefill => RelayPhase::PayloadBody,
@@ -310,7 +306,7 @@ fn advance_qwen_coalgebra(
     }
 }
 
-/// Default `Qwen3.5` ChatML `[MODE: <M>]\nPlan: ...\n</think>\n<{sql|to_user|result}>` protocol.
+/// Qwen ChatML protocol with thinking before the mode, one plan line, and a routed payload.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct QwenChatMlProtocol;
 
@@ -330,13 +326,13 @@ impl WireProtocol for QwenChatMlProtocol {
     fn begin_turn_coalgebra(
         bank_resolution: BankResolutionPolicy,
         spec: &Self::TurnSpec,
-        family: Option<&crate::ModelFamily>,
+        thinking_tokens: Option<crate::bpe::QwenThinkingTokens>,
         inside_data_literal: fn(&str) -> bool,
     ) -> TurnCoalgebraStep<Self> {
         let mut relay = RelayMachine::for_qwen_turn(
             bank_resolution,
-            spec.wire_style(family),
-            crate::bpe::QwenThinkingTokens::for_family(family), inside_data_literal,
+            spec.wire_style(None),
+            thinking_tokens.unwrap_or(crate::bpe::QwenThinkingTokens::QWEN35), inside_data_literal,
         );
         relay.state.legal_modes = Some(spec.legal_modes.as_slice().to_vec());
         build_harness_prefill_step(relay, spec.clone())

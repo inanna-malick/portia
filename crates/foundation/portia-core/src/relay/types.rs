@@ -115,14 +115,13 @@ pub struct BankMount {
 /// Exhaustive phase state of a single assistant turn inside [`super::RelayMachine`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RelayPhase {
-    /// `PayloadPen` decoding `<think>...</think>` (`QwenTurnWireStyle::PostThinkDirect` under `Base`)
+    /// `PayloadPen` decoding `<think>...</think>` (`QwenTurnWireStyle::PostThinkDirect` under `ThinkingStance`)
     /// or `<|content_thinking|>...` (`InklingExoIsaProtocol` under `ExoRole` / `OrientTrunk`).
     ThinkingBody,
     /// `HarnessPen` prefilling `\n\n[MODE:` after `</think>` (`PostThinkDirect` under `OrientTrunk`)
     /// or closing `<|end_message|>` after retained thinking (`InklingExoIsaProtocol`).
     PostThinkingPrefill,
-    /// Waiting for `HarnessPen` to prefill `<|im_start|>assistant\n<think>\n[MODE:` (`PreThinkWithPlan`),
-    /// `<|im_start|>assistant\n<think>\n` (`PostThinkDirect`), or `Inkling` turn-open envelope.
+    /// Harness-owned Qwen thinking opener or Inkling turn-open envelope.
     TurnOpenPrefill,
     /// `RouterPen` is emitting the mode label / `1–2` `tml_v0` header tokens under `CartridgeBank::OrientTrunk`.
     ModeLabel,
@@ -131,7 +130,7 @@ pub enum RelayPhase {
     PostModePrefill,
     /// `PayloadPen` is generating the single-line `Plan:` text up to `\n` under `CartridgeBank::ModePlan(mode)` (falling back to `Base` when absent).
     PlanBody,
-    /// `Plan:` newline reached; `HarnessPen` fast-forwards the selected route opener after `</think>\n` under `ModePayload(mode)`.
+    /// `Plan:` newline reached; `HarnessPen` fast-forwards `{route_open}\n` immediately after the plan newline under `ModePayload(mode)`.
     PostPlanPrefill,
     /// `PayloadPen` is generating the SQL/ASK/JSON/tool payload up to the closing tag / `TOK_END_MESSAGE (200_010)`.
     PayloadBody,
@@ -181,15 +180,7 @@ impl PenSpanRecord {
     #[must_use]
     pub fn requested_consumer_bank(&self, turn_mode: Mode, style: super::QwenTurnWireStyle, inside_data_literal: fn(&str) -> bool) -> CartridgeBank {
         match self.phase {
-            RelayPhase::TurnOpenPrefill => {
-                if super::QwenTurnWireStyle::from_turn_open_prefill(&self.text)
-                    == Some(super::QwenTurnWireStyle::PostThinkDirect)
-                {
-                    CartridgeBank::ThinkingStance
-                } else {
-                    CartridgeBank::OrientTrunk
-                }
-            }
+            RelayPhase::TurnOpenPrefill => CartridgeBank::ThinkingStance,
             RelayPhase::PostThinkingPrefill => CartridgeBank::OrientTrunk,
             RelayPhase::ModeLabel => style.mode_label_consumer(turn_mode, &self.text),
             RelayPhase::ThinkingBody => CartridgeBank::ThinkingStance,
@@ -367,15 +358,17 @@ impl TypedTurnAction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RelayStreamEvent {
     /// Deterministic `H = 0` `HarnessPen` prefill chunk consumed (`[MODE:`, `\nPlan:`,
-    /// `</think>\n<sql>\n` / `</think>\n<to_user>\n`, or `<|im_end|>\n`).
+    /// the selected route opener, or `<|im_end|>\n`).
     HarnessPrefillSpan { span: PenSpanRecord },
     /// Single token (or healed piece) stepped by `RouterPen` (`ModeLabel`) or `PayloadPen`
-    /// (`PlanBody` / `PayloadBody`).
+    /// (`ThinkingBody`, `PlanBody`, or `PayloadBody`).
     TrunkTokenStepped {
         phase_after: RelayPhase,
         selected_mode: Option<Mode>,
         piece: String,
         span: PenSpanRecord,
+        #[serde(default)]
+        thinking_so_far: String,
         plan_so_far: String,
         payload_so_far: String,
     },
@@ -392,6 +385,8 @@ pub struct CompletedRelayTurn<
 > {
     pub mode: P::ModeId,
     pub route: P::Route,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub thinking: String,
     pub plan: String,
     pub payload: String,
     pub action: P::Action,

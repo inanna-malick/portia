@@ -1,5 +1,6 @@
 use super::spawn_test_stdio_worker_for_turns;
 use crate::*;
+use portia_core::relay::RelayPhase;
 use portia_core::{CartridgeBank, Mode};
 
 #[test]
@@ -59,8 +60,11 @@ fn two_pane_tui_renders_interaction_and_annotated_context_window_with_cartridge_
         s.cartridge_transition
             == Some((
                 CartridgeBank::PrefillSegment(portia_core::PrefillSegmentKind::User),
-                CartridgeBank::OrientTrunk,
+                CartridgeBank::ThinkingStance,
             ))
+    }));
+    assert!(tui_state.context_spans.iter().any(|s| {
+        s.cartridge_transition == Some((CartridgeBank::ThinkingStance, CartridgeBank::OrientTrunk))
     }));
     assert!(tui_state.context_spans.iter().any(|s| {
         s.cartridge_transition
@@ -74,17 +78,26 @@ fn two_pane_tui_renders_interaction_and_annotated_context_window_with_cartridge_
             == Some((CartridgeBank::ModePayload(Mode::Read), CartridgeBank::Base))
     }));
 
-    let frame = render_two_pane_tui_frame(&tui_state, 180, 160, false);
+    // Start at the opening epochs rather than following the most recent turn.
+    tui_state.right_viewport = crate::tui::PaneScrollViewport {
+        follow_tail: false,
+        top_offset: 0,
+    };
+    let frame = render_two_pane_tui_frame(&tui_state, 180, 240, false);
     assert!(frame.contains("PANE 1: INTERACTION & SQLITE ENGINE"));
     assert!(frame.contains("PANE 2: CONTEXT WINDOW & CARTRIDGE BOUNDARIES"));
     assert!(frame.contains("──[>> LOADED Base W_0"));
     assert!(frame.contains("──[>> SWAPPED Base ──> Prefill:User"));
-    assert!(frame.contains("──[>> SWAPPED PrefillSegment(User) ──> OrientTrunk"));
+    assert!(frame.contains("──[>> SWAPPED PrefillSegment(User) ──> ThinkingStance"));
+    assert!(frame.contains("──[>> SWAPPED ThinkingStance ──> OrientTrunk"));
     assert!(frame.contains("──[>> SWAPPED ModePlan(Read) ──> ModePayload(Read)"));
     assert!(frame.contains("──[<< DETACHED ModePayload(Read) ──> Base W_0"));
     assert!(frame.contains("──[>> SWAPPED ModePlan(Write) ──> ModePayload(Write)"));
     // These annotations must come from the scripted worker's actual tokens.
-    assert!(frame.contains("RouterPen: first recorded token 100"), "{frame}");
+    assert!(
+        frame.contains("RouterPen: first recorded token 100"),
+        "{frame}"
+    );
     assert!(frame.contains("«60 ]»"), "{frame}");
 
     let epochs = coalesce_cartridge_epochs(&tui_state.context_spans);
@@ -94,16 +107,47 @@ fn two_pane_tui_renders_interaction_and_annotated_context_window_with_cartridge_
         epochs[1].bank,
         CartridgeBank::PrefillSegment(portia_core::PrefillSegmentKind::User)
     );
-    assert_eq!(epochs[2].bank, CartridgeBank::OrientTrunk);
-    assert_eq!(epochs[3].bank, CartridgeBank::ModePlan(Mode::Probe));
-    assert_eq!(epochs[4].bank, CartridgeBank::ModePayload(Mode::Probe));
-    assert_eq!(epochs[5].bank, CartridgeBank::Base);
+    assert_eq!(epochs[2].bank, CartridgeBank::ThinkingStance);
+    assert_eq!(epochs[3].bank, CartridgeBank::OrientTrunk);
+    assert_eq!(epochs[4].bank, CartridgeBank::ModePlan(Mode::Probe));
+    assert_eq!(epochs[5].bank, CartridgeBank::ModePayload(Mode::Probe));
+    assert_eq!(epochs[6].bank, CartridgeBank::Base);
+
+    let mut first_turn_phases: Vec<_> = tui_state
+        .context_spans
+        .iter()
+        .filter_map(|span| match span.kind {
+            crate::tui::ContextSpanKind::RelayPenSpan {
+                turn_index: 0,
+                phase,
+                ..
+            } => Some(phase),
+            _ => None,
+        })
+        .collect();
+    first_turn_phases.dedup();
+    assert_eq!(
+        first_turn_phases,
+        [
+            RelayPhase::TurnOpenPrefill,
+            RelayPhase::ThinkingBody,
+            RelayPhase::PostThinkingPrefill,
+            RelayPhase::ModeLabel,
+            RelayPhase::PostModePrefill,
+            RelayPhase::PlanBody,
+            RelayPhase::PostPlanPrefill,
+            RelayPhase::PayloadBody,
+            RelayPhase::TurnComplete,
+        ]
+    );
 
     let rack = summarize_loaded_cartridge_rack(&tui_state);
-    assert_eq!(rack.len(), 3);
+    assert_eq!(rack.len(), 4);
     assert!(rack[0].is_currently_mounted);
     assert_eq!(rack[1].mount_count, 5);
     assert_eq!(rack[2].mount_count, 10);
+    assert_eq!(rack[3].bank_name, "ThinkingStance");
+    assert_eq!(rack[3].mount_count, 5);
 }
 
 #[test]

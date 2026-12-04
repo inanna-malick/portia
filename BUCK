@@ -100,6 +100,14 @@ source_refs(
     ],
     visibility = ["PUBLIC"],
 )
+source_refs(
+    name = "episode_bf16_fixture",
+    srcs = [
+        "scripts/tests/frontier/episode_bf16_worker.py",
+        "scripts/tests/frontier/test_hybrid_cache.py",
+    ],
+    visibility = ["PUBLIC"],
+)
 source_refs(name = "inkling_checkpoint_fixture", srcs = ["scripts/tests/inkling/wave1/checkpoint.py"], visibility = ["PUBLIC"])
 source_refs(name = "compiled_writer_fixture", srcs = ["scripts/tests/mech_interp/test_compiled_writer_workbench.py"], visibility = ["PUBLIC"])
 _CIRCUIT_TEST_PACKAGE = ["scripts/tests/__init__.py", "scripts/tests/circuit_gpu_fitter/__init__.py"]

@@ -7,7 +7,7 @@ use portia_core::relay::RelayPhase;
 use portia_core::{CartridgeBank, PenOwner, RouteTag};
 use portia_runtime::{EpisodeSpanKind, EpisodeWireSpan};
 
-/// Semantic role of a recorded wire span in a session's live KV/DeltaNet context window.
+/// Semantic role of a span in the active execution trace.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionSpanKind {
     EnvironmentSocket {
@@ -64,6 +64,8 @@ pub struct SessionContextLedger {
     pub cartridge_label: String,
     pub spans: Vec<RecordedContextSpan>,
     pub total_context_tokens: usize,
+    pub settled_context: String,
+    pub settled_token_count: usize,
     pub cartridge_switch_count: usize,
     pub last_mounted_bank: Option<CartridgeBank>,
     pub next_turn_index: usize,
@@ -80,6 +82,8 @@ impl SessionContextLedger {
             cartridge_label: cartridge_label.into(),
             spans: Vec::new(),
             total_context_tokens: 0,
+            settled_context: String::new(),
+            settled_token_count: 0,
             cartridge_switch_count: 0,
             last_mounted_bank: None,
             next_turn_index: 0,
@@ -89,6 +93,8 @@ impl SessionContextLedger {
     pub fn clear_kv_tracking(&mut self) {
         self.spans.clear();
         self.total_context_tokens = 0;
+        self.settled_context.clear();
+        self.settled_token_count = 0;
         self.cartridge_switch_count = 0;
         self.last_mounted_bank = None;
         self.next_turn_index = 0;
@@ -228,18 +234,31 @@ impl ManagedSqlSession {
             );
         }
         task.recorded_span_cursor = spans.len();
+
+        let settled = task.machine.settled_spans();
+        for span in &settled[task.settled_span_cursor..] {
+            self.ledger.settled_context.push_str(&span.text);
+            self.ledger.settled_token_count += span.token_ids.len();
+        }
+        task.settled_span_cursor = settled.len();
     }
 }
 
-/// Build a shell trace without discarding unmatched spans or requested banks.
+/// Build a shell trace with the active relay schedule and the committed, acknowledged KV tail.
 pub fn make_turn_trace_json(
     turn_index: usize,
     state_before: u64,
     event: &portia_runtime::SessionEvent<portia_sql::DriverObservation>,
     gen_turn: portia_core::relay::CompletedRelayTurn,
     requested_banks: &[portia_core::CartridgeBank],
+    settled_spans: &[EpisodeWireSpan],
     observation_span: Option<&portia_runtime::EpisodeWireSpan>,
 ) -> anyhow::Result<serde_json::Value> {
+    anyhow::ensure!(
+        settled_spans.len() == portia_runtime::SETTLED_ASSISTANT_TURN_SPAN_COUNT
+            && settled_spans.iter().all(|span| span.text.is_empty() || !span.token_ids.is_empty()),
+        "executed turn {turn_index} has no complete acknowledged settled history"
+    );
     let spans = trace_spans(&gen_turn.spans, requested_banks)?;
     Ok(serde_json::json!({
         "event": "turn",
@@ -248,6 +267,7 @@ pub fn make_turn_trace_json(
         "session_event": event,
         "full_wire_text": gen_turn.full_wire_text,
         "spans": spans,
+        "settled_spans": settled_spans,
         "observation_wire": observation_span.map(|s| &s.text),
         "observation_span": observation_span,
     }))
