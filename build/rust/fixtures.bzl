@@ -291,6 +291,10 @@ def runtime_inputs(package, target_name, kind):
         venv = read_root_config("nix", "test_venv")
         if venv:
             env["VIRTUAL_ENV"] = venv
+    if package == "portia-lab" and suite == "unit":
+        # These in-process SQLite and grammar tests share the worker's CPUs.
+        env["RUST_TEST_THREADS"] = "6"
+        env["RAYON_NUM_THREADS"] = "4"
     if package == "portia-lab" and suite in ["bank_grammar_integration", "sql_portfolio_integration", "subagent_luna_portfolio"]:
         # The independent portfolio and grammar cases each verify complete SQL banks.
         env["RAYON_NUM_THREADS"] = "4"
