@@ -33,16 +33,21 @@ pub use pipes::{
     FrontierStdioWorker, PhysicalQwenWorker, WeakPhysicalQwenWorker, SharedStdioWorkerHandle, DEFAULT_INKLING_CONTROL_RPC_TIMEOUT_SECS,
     DEFAULT_INKLING_SPAN_RPC_TIMEOUT_SECS, DEFAULT_WORKER_RPC_TIMEOUT_SECS, MAX_WORKER_LINE_BYTES,
 };
+#[doc(hidden)]
+pub use protocol::FrontierActiveToken;
 pub use protocol::{
-    CaptureRequest, CaptureValues, CapturedLayerState, ClonedKvSlotOutcome, ConsumeTokenOutcome,
-    FrontierBatchWidths, FrontierSlotReply, FrontierSlotRequest,
+    with_frontier_active, CaptureRequest, CaptureValues, CapturedLayerState, ClonedKvSlotOutcome,
+    ConsumeTokenOutcome, FrontierBatchWidths, FrontierSlotReply, FrontierSlotRequest,
     GeneratedDeflatedSiblingsOutcome, GeneratedQwenDeflatedSiblingsOutcome,
     GeneratedRawTokensBatchOutcome, GeneratedRawTokensOutcome, GeneratedSpanOutcome,
     InactiveSlotsPagedOutcome, InspectedBf16ForwardOutcome, PrefillOutcome,
     ReplayedDeflatedTurnOutcome, ReplayedSnapshotOutcome, SampledTokenOutcome,
-    SpanBatchMemberOutcome, SplicedKvSlotOutcome, Visit48SidecarOutcome, WorkerErrorKind, WorkerRequest,
-    WorkerResponse, WorkerTransport,
+    SpanBatchMemberOutcome, SplicedKvSlotOutcome, Visit48SidecarOutcome, WorkerErrorKind,
+    WorkerRequest, WorkerResponse, WorkerTransport,
 };
+
+#[cfg(test)]
+pub(in crate::stdio_client) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 use crate::error::{Result, RuntimeError, WorkerLaunchError};
 use pipes::{

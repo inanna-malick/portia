@@ -8,12 +8,39 @@ use crate::stdio_client::protocol::{
     WorkerResponse,
 };
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 const LIVE_WINDOW: Duration = Duration::from_micros(500);
-const HTTP_LIVE_WINDOW: Duration = Duration::from_millis(15);
+const HTTP_LOOPBACK_LIVE_WINDOW: Duration = Duration::from_micros(1_500);
+const HTTP_REMOTE_LIVE_WINDOW: Duration = Duration::from_millis(15);
 const CAPTURE_REPLY_BUDGET: usize = MAX_WORKER_LINE_BYTES - 64 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LiveGatherTransport {
+    Stdio,
+    LoopbackHttp,
+    RemoteHttp,
+}
+
+impl LiveGatherTransport {
+    pub(super) fn from_http_endpoint_url(endpoint_url: &str) -> Self {
+        if crate::stdio_client::is_remote_worker_target(None, Some(endpoint_url)) {
+            Self::RemoteHttp
+        } else {
+            Self::LoopbackHttp
+        }
+    }
+
+    const fn gather_window(self) -> Duration {
+        match self {
+            Self::Stdio => LIVE_WINDOW,
+            Self::LoopbackHttp => HTTP_LOOPBACK_LIVE_WINDOW,
+            Self::RemoteHttp => HTTP_REMOTE_LIVE_WINDOW,
+        }
+    }
+}
 
 /// One physical worker's frontier scheduler and measured widths.
 #[derive(Clone)]
@@ -60,22 +87,18 @@ impl FrontierStdioWorker {
         });
         let (live, rx) = mpsc::channel();
         let dispatch = Arc::clone(&worker);
-        let window = if dispatch.inner.is_http() {
-            HTTP_LIVE_WINDOW
-        } else {
-            LIVE_WINDOW
-        };
+        let window = dispatch.inner.live_gather_transport().gather_window();
         std::thread::Builder::new()
             .name("portia-frontier-live".into())
             .spawn(move || run_live(dispatch.limit, window, &rx, |pending| dispatch.dispatch(pending)))?;
         Ok(Some(Self { worker, live }))
     }
 
-    /// A live handle uses a bounded gather window, with immediate all-ready flush.
+    /// A live handle uses a bounded gather window and scopes expected-peer tracking to
+    /// actively decoding spans, flushing immediately once all active spans arrive.
     /// Job identifiers must be unique across concurrent live and cohort handles.
     pub fn qwen_job(&self, job: usize) -> SharedStdioWorkerHandle {
-        let _ = self.live.send(Command::Started(job));
-        self.handle(job, &self.live)
+        self.handle(job, PermitMode::live(), &self.live)
     }
 
     /// Deterministic calibration rounds wait for one eligible request or completion
@@ -94,14 +117,23 @@ impl FrontierStdioWorker {
         std::thread::Builder::new()
             .name("portia-frontier-cohort".into())
             .spawn(move || run_cohort(&dispatch, &rx, active))?;
-        Ok(jobs.iter().map(|&job| self.handle(job, &tx)).collect())
+        Ok(jobs
+            .iter()
+            .map(|&job| self.handle(job, PermitMode::Cohort, &tx))
+            .collect())
     }
 
-    fn handle(&self, job: usize, tx: &mpsc::Sender<Command>) -> SharedStdioWorkerHandle {
+    fn handle(
+        &self,
+        job: usize,
+        mode: PermitMode,
+        tx: &mpsc::Sender<Command>,
+    ) -> SharedStdioWorkerHandle {
         let mut handle = SharedStdioWorkerHandle::qwen_job(self.worker.inner.clone(), job);
         handle.frontier = Some(FrontierPermit {
             job,
             limit: self.worker.limit,
+            mode,
             tx: tx.clone(),
         });
         handle
@@ -128,13 +160,92 @@ impl FrontierStdioWorker {
     }
 }
 
+enum PermitMode {
+    Cohort,
+    Live {
+        active_depth: AtomicUsize,
+        parked_depth: AtomicUsize,
+    },
+}
+
+impl PermitMode {
+    const fn live() -> Self {
+        Self::Live {
+            active_depth: AtomicUsize::new(0),
+            parked_depth: AtomicUsize::new(0),
+        }
+    }
+}
+
 pub(super) struct FrontierPermit {
     job: usize,
     pub(super) limit: usize,
+    mode: PermitMode,
     tx: mpsc::Sender<Command>,
 }
 
+pub(super) struct ParkedFrontierGuard<'a>(&'a FrontierPermit);
+
+impl Drop for ParkedFrontierGuard<'_> {
+    fn drop(&mut self) {
+        match &self.0.mode {
+            PermitMode::Cohort => {}
+            PermitMode::Live {
+                active_depth,
+                parked_depth,
+            } => {
+                let prev = parked_depth.fetch_sub(1, Ordering::AcqRel);
+                if prev == 1 && active_depth.load(Ordering::Acquire) > 0 {
+                    let _ = self.0.tx.send(Command::Active(self.0.job));
+                }
+            }
+        }
+    }
+}
+
 impl FrontierPermit {
+    pub(super) fn set_active(&self, active: bool) {
+        match &self.mode {
+            PermitMode::Cohort => {}
+            PermitMode::Live {
+                active_depth,
+                parked_depth,
+            } => {
+                if active {
+                    let prev = active_depth.fetch_add(1, Ordering::AcqRel);
+                    if prev == 0 && parked_depth.load(Ordering::Acquire) == 0 {
+                        let _ = self.tx.send(Command::Active(self.job));
+                    }
+                } else {
+                    let prev = active_depth
+                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |d| {
+                            Some(d.saturating_sub(1))
+                        })
+                        .unwrap_or(0);
+                    if prev == 1 && parked_depth.load(Ordering::Acquire) == 0 {
+                        let _ = self.tx.send(Command::Parked(self.job));
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn park(&self) -> ParkedFrontierGuard<'_> {
+        match &self.mode {
+            PermitMode::Cohort => {}
+            PermitMode::Live {
+                active_depth,
+                parked_depth,
+            } => {
+                let prev = parked_depth.fetch_add(1, Ordering::AcqRel);
+                if prev == 0 && active_depth.load(Ordering::Acquire) > 0 {
+                    let _ = self.tx.send(Command::Parked(self.job));
+                }
+            }
+        }
+        ParkedFrontierGuard(self)
+    }
+
     pub(super) fn submit(&self, kv_slot: String, request: WorkerRequest) -> Result<WorkerResponse> {
         let (reply, rx) = mpsc::channel();
         self.tx
@@ -163,7 +274,8 @@ fn dispatcher_disconnected() -> RuntimeError {
 }
 
 enum Command {
-    Started(usize),
+    Active(usize),
+    Parked(usize),
     Finished(usize),
     Request(Box<Submission>),
 }
@@ -175,15 +287,23 @@ struct Submission {
     reply: mpsc::Sender<Result<WorkerResponse>>,
 }
 
-fn receive(command: Command, active: &mut BTreeSet<usize>, pending: &mut Vec<Submission>) {
+fn receive(
+    command: Command,
+    active: &mut BTreeSet<usize>,
+    pending: &mut Vec<Submission>,
+    pending_jobs: &mut BTreeSet<usize>,
+) {
     match command {
-        Command::Started(job) => {
+        Command::Active(job) => {
             active.insert(job);
         }
-        Command::Finished(job) => {
+        Command::Parked(job) | Command::Finished(job) => {
             active.remove(&job);
         }
-        Command::Request(request) => pending.push(*request),
+        Command::Request(request) => {
+            pending_jobs.insert(request.job);
+            pending.push(*request);
+        }
     }
 }
 
@@ -196,22 +316,25 @@ fn run_live(
     let mut active = BTreeSet::new();
     while let Ok(first) = rx.recv() {
         let mut pending = Vec::new();
-        receive(first, &mut active, &mut pending);
+        let mut pending_jobs = BTreeSet::new();
+        receive(first, &mut active, &mut pending, &mut pending_jobs);
         let Some(first) = pending.first() else {
             continue;
         };
         let deadline = first.submitted + window;
         while pending.len() < limit {
-            // Take work already queued even when the previous forward used up the
-            // entire window. Do not sleep once every registered job has arrived.
+            // Drain already-queued commands first. Sleep inside the gather window only
+            // while at least one actively decoding span has not yet submitted its step.
             let next = rx.try_recv().ok().or_else(|| {
-                (pending.len() < active.len())
+                active
+                    .iter()
+                    .any(|job| !pending_jobs.contains(job))
                     .then(|| deadline.checked_duration_since(Instant::now()))
                     .flatten()
                     .and_then(|remaining| rx.recv_timeout(remaining).ok())
             });
             let Some(next) = next else { break };
-            receive(next, &mut active, &mut pending);
+            receive(next, &mut active, &mut pending, &mut pending_jobs);
         }
         dispatch(pending);
     }
@@ -220,9 +343,10 @@ fn run_live(
 fn run_cohort(worker: &BatchWorker, rx: &mpsc::Receiver<Command>, mut active: BTreeSet<usize>) {
     while !active.is_empty() {
         let mut pending = Vec::with_capacity(active.len());
+        let mut pending_jobs = BTreeSet::new();
         while pending.len() < active.len() {
             let Ok(next) = rx.recv() else { return };
-            receive(next, &mut active, &mut pending);
+            receive(next, &mut active, &mut pending, &mut pending_jobs);
         }
         pending.sort_unstable_by_key(|lane| lane.job);
         worker.dispatch(pending);
@@ -439,7 +563,7 @@ mod tests {
         // while the command channel remains open is the eight-job ready barrier.
         let submitted = Instant::now() + Duration::from_secs(60);
         for job in 0..8 {
-            tx.send(Command::Started(job)).unwrap();
+            tx.send(Command::Active(job)).unwrap();
         }
         for job in 0..8 {
             let active = format!("nursery.{job}.default");
@@ -484,5 +608,141 @@ mod tests {
             );
             assert_eq!(request.append_token_ids, [71]);
         }
+    }
+
+    #[test]
+    fn parked_and_idle_lanes_never_stall_active_peers_and_parking_wakes_gather() {
+        let (tx, rx) = mpsc::channel();
+        let (dispatched, observed) = mpsc::channel();
+        let (reply, _) = mpsc::channel();
+        // Keep the gather deadline 60s away so any stall on idle/parked lanes fails.
+        let submitted = Instant::now() + Duration::from_secs(60);
+        // 4 lanes enter active spans while jobs 4..12 remain idle in the worker pool.
+        for job in 0..4 {
+            tx.send(Command::Active(job)).unwrap();
+        }
+        let runner = std::thread::spawn(move || {
+            run_live(16, Duration::from_secs(60), &rx, |pending| {
+                dispatched.send(pending.into_iter().map(|s| s.job).collect::<Vec<_>>()).unwrap();
+            });
+        });
+
+        let submit = |tx: &mpsc::Sender<Command>, job: usize| {
+            let active = format!("nursery.{job}.default");
+            tx.send(Command::Request(Box::new(Submission {
+                job,
+                submitted,
+                lane: FrontierSlotRequest {
+                    kv_slot: active,
+                    request: WorkerRequest::ConsumeToken {
+                        bank: portia_core::CartridgeBank::Base,
+                        pen: portia_core::PenOwner::PayloadPen,
+                        token_id: 43,
+                        capture_layers: Vec::new(),
+                        capture_sites: Vec::new(),
+                        capture_residual: false,
+                    },
+                },
+                reply: reply.clone(),
+            })))
+            .unwrap();
+        };
+
+        // Jobs 0, 1, 2 submit token steps while Job 3 enters scalar `clone_kv_slot` / SQLite (`Parked`).
+        for job in 0..3 {
+            submit(&tx, job);
+        }
+        assert!(observed.recv_timeout(Duration::from_millis(20)).is_err());
+        tx.send(Command::Parked(3)).unwrap();
+        assert_eq!(observed.recv_timeout(Duration::from_secs(1)).unwrap(), vec![0, 1, 2]);
+
+        // Subsequent token steps from Jobs 0, 1, 2 flush immediately without waiting for parked Job 3.
+        for job in 0..3 {
+            submit(&tx, job);
+        }
+        assert_eq!(observed.recv_timeout(Duration::from_secs(1)).unwrap(), vec![0, 1, 2]);
+
+        drop(tx);
+        runner.join().unwrap();
+    }
+
+    struct RemoteWorkerEnvGuard(Option<String>);
+
+    impl RemoteWorkerEnvGuard {
+        fn set(val: Option<&str>) -> Self {
+            let prev = std::env::var("PORTIA_REMOTE_WORKER").ok();
+            match val {
+                Some(v) => std::env::set_var("PORTIA_REMOTE_WORKER", v),
+                None => std::env::remove_var("PORTIA_REMOTE_WORKER"),
+            }
+            Self(prev)
+        }
+    }
+
+    impl Drop for RemoteWorkerEnvGuard {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => std::env::set_var("PORTIA_REMOTE_WORKER", v),
+                None => std::env::remove_var("PORTIA_REMOTE_WORKER"),
+            }
+        }
+    }
+
+    #[test]
+    fn live_gather_transport_classifies_stdio_loopback_remote_and_tunneled_http() {
+        assert_eq!(
+            LiveGatherTransport::Stdio.gather_window(),
+            Duration::from_micros(500)
+        );
+        assert_eq!(
+            LiveGatherTransport::LoopbackHttp.gather_window(),
+            Duration::from_micros(1_500)
+        );
+        assert_eq!(
+            LiveGatherTransport::RemoteHttp.gather_window(),
+            Duration::from_millis(15)
+        );
+
+        let _lock = crate::stdio_client::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        {
+            let _env = RemoteWorkerEnvGuard::set(None);
+            assert_eq!(
+                LiveGatherTransport::from_http_endpoint_url("http://127.0.0.1:18880/rpc"),
+                LiveGatherTransport::LoopbackHttp
+            );
+            assert_eq!(
+                LiveGatherTransport::from_http_endpoint_url("http://localhost:18880/rpc"),
+                LiveGatherTransport::LoopbackHttp
+            );
+            assert_eq!(
+                LiveGatherTransport::from_http_endpoint_url("http://10.24.0.9:18880/rpc"),
+                LiveGatherTransport::RemoteHttp
+            );
+        }
+        {
+            let _env = RemoteWorkerEnvGuard::set(Some("1"));
+            let tunneled =
+                LiveGatherTransport::from_http_endpoint_url("http://127.0.0.1:18880/rpc");
+            assert_eq!(tunneled, LiveGatherTransport::RemoteHttp);
+            assert_eq!(tunneled.gather_window(), Duration::from_millis(15));
+        }
+
+        // Verify PhysicalQwenWorker::live_gather_transport classifies Stdio via &self.0
+        // without acquiring the Stdio Mutex.
+        let stdio = Arc::new(Mutex::new(
+            crate::StdioQwenWorkerClient::spawn_shell("cat").unwrap(),
+        ));
+        let physical = PhysicalQwenWorker::from(Arc::clone(&stdio));
+        let _held_stdio_lock = stdio.lock().unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            tx.send(physical.live_gather_transport()).unwrap();
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            LiveGatherTransport::Stdio
+        );
     }
 }

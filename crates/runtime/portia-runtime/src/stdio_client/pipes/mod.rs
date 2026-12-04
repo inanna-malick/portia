@@ -6,7 +6,7 @@ use super::mount_state::{
     MountedCartridgeState, RuntimeProvenance,
 };
 use super::protocol::{
-    CaptureRequest, ClonedKvSlotOutcome, ConsumeTokenOutcome,
+    CaptureRequest, ClonedKvSlotOutcome, ConsumeTokenOutcome, FrontierActiveToken,
     GeneratedDeflatedSiblingsOutcome, GeneratedQwenDeflatedSiblingsOutcome,
     GeneratedRawTokensBatchOutcome, GeneratedRawTokensOutcome, GeneratedSpanOutcome,
     InactiveSlotsPagedOutcome, InspectedBf16ForwardOutcome, PrefillOutcome,
@@ -338,6 +338,16 @@ impl SharedStdioWorkerHandle {
         self.frontier.as_ref().map(|permit| permit.limit)
     }
 
+    pub(crate) fn set_frontier_active(&mut self, active: bool) {
+        if let Some(permit) = &self.frontier {
+            permit.set_active(active);
+        }
+    }
+
+    fn park_frontier(&self) -> Option<frontier::ParkedFrontierGuard<'_>> {
+        self.frontier.as_ref().map(frontier::FrontierPermit::park)
+    }
+
     fn query_slot_forward(&self, request: WorkerRequest) -> Result<WorkerResponse> {
         if let Some(permit) = &self.frontier {
             let eligible_slot = match &request {
@@ -369,6 +379,7 @@ impl SharedStdioWorkerHandle {
                 return permit.submit(slot.to_owned(), request);
             }
         }
+        let _parked = self.park_frontier();
         self.inner.connection().query(Some(&self.kv_slot), &request)
     }
 
@@ -429,7 +440,10 @@ impl SharedStdioWorkerHandle {
         }
         let src = self.physical_slot(src_slot);
         let dst = self.physical_slot(dst_slot);
-        let outcome = self.inner.clone_kv_slot_with_role(&src, &dst, dst_role_bank, reprefill_spans)?;
+        let outcome = {
+            let _parked = self.park_frontier();
+            self.inner.clone_kv_slot_with_role(&src, &dst, dst_role_bank, reprefill_spans)?
+        };
         if outcome.existed {
             self.owned_kv_slots.insert(outcome.dst_kv_slot.clone());
             self.slot_closed = false;
@@ -498,6 +512,7 @@ impl SharedStdioWorkerHandle {
                 .into_iter()
                 .collect();
             if self.inner.is_http() || self.shared_session_count() > 1 {
+                let _parked = self.park_frontier();
                 for slot in slots_to_drop {
                     let _ = self.inner.drop_kv_slot(&slot);
                 }

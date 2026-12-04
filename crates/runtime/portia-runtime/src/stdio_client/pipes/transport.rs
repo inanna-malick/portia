@@ -15,7 +15,12 @@ impl WorkerTransport for SharedStdioWorkerHandle {
         SharedStdioWorkerHandle::provenance(self)
     }
 
+    fn set_frontier_active(&mut self, active: bool, _seal: FrontierActiveToken) {
+        Self::set_frontier_active(self, active);
+    }
+
     fn reset_session(&mut self) -> Result<()> {
+        let _parked = self.park_frontier();
         let mut guard = self.inner.connection();
         let _ =
             guard.query(Some(&self.kv_slot), &WorkerRequest::ResetSession)?;
@@ -23,6 +28,7 @@ impl WorkerTransport for SharedStdioWorkerHandle {
     }
 
     fn reset_task_state(&mut self) -> Result<()> {
+        let _parked = self.park_frontier();
         let mut guard = self.inner.connection();
         match guard.send_raw_rpc_on_slot(Some(&self.kv_slot), &WorkerRequest::ResetTaskState)? {
             WorkerResponse::Prefilled { .. } | WorkerResponse::UnknownOp { .. } => Ok(()),
@@ -65,7 +71,10 @@ impl WorkerTransport for SharedStdioWorkerHandle {
 
     fn drop_kv_slot(&mut self, kv_slot: &str) -> Result<bool> {
         let target = self.physical_slot(kv_slot);
-        let dropped = self.inner.drop_kv_slot(&target)?;
+        let dropped = {
+            let _parked = self.park_frontier();
+            self.inner.drop_kv_slot(&target)?
+        };
         self.owned_kv_slots.remove(&target);
         if self.owned_kv_slots.is_empty() {
             self.slot_closed = true;
@@ -86,14 +95,18 @@ impl WorkerTransport for SharedStdioWorkerHandle {
             .filter(|s| s.starts_with(trimmed))
             .cloned()
             .collect();
-        let mut dropped = self.inner.drop_kv_slots_prefix(trimmed)?;
-        if dropped.is_empty() {
-            for slot in &matching_owned {
-                if self.inner.drop_kv_slot(slot)? {
-                    dropped.push(slot.clone());
+        let dropped = {
+            let _parked = self.park_frontier();
+            let mut dropped = self.inner.drop_kv_slots_prefix(trimmed)?;
+            if dropped.is_empty() {
+                for slot in &matching_owned {
+                    if self.inner.drop_kv_slot(slot)? {
+                        dropped.push(slot.clone());
+                    }
                 }
             }
-        }
+            dropped
+        };
         for slot in matching_owned {
             self.owned_kv_slots.remove(&slot);
         }
@@ -105,6 +118,7 @@ impl WorkerTransport for SharedStdioWorkerHandle {
         &mut self,
         active_kv_slots: Vec<KvSlotId>,
     ) -> Result<InactiveSlotsPagedOutcome> {
+        let _parked = self.park_frontier();
         let mut guard = self.inner.connection();
         accept_page(guard.send_raw_rpc_on_slot(None, &WorkerRequest::PageInactiveSlots { active_kv_slots })?)
     }

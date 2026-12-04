@@ -11,7 +11,7 @@ use crate::stdio_client::protocol::{
     GeneratedRawTokensOutcome, GeneratedSpanOutcome, InactiveSlotsPagedOutcome,
     InspectedBf16ForwardOutcome, PrefillOutcome, ReplayedDeflatedTurnOutcome,
     ReplayedSnapshotOutcome, SampledTokenOutcome, SpanBatchMemberOutcome, SplicedKvSlotOutcome,
-    Visit48SidecarOutcome, WorkerTransport,
+    FrontierActiveToken, Visit48SidecarOutcome, WorkerTransport,
 };
 use crate::stdio_client::StdioQwenWorkerClient;
 use portia_core::coords::VisitStepIndex;
@@ -196,6 +196,10 @@ impl WorkerTransport for ConfiguredWorkerClient {
 
     fn drop_kv_slots_prefix(&mut self, prefix: &str) -> Result<Vec<String>> {
         self.transport_mut().drop_kv_slots_prefix(prefix)
+    }
+
+    fn set_frontier_active(&mut self, active: bool, seal: FrontierActiveToken) {
+        self.transport_mut().set_frontier_active(active, seal);
     }
 
     fn set_episode_deadline(&mut self, deadline: Option<Instant>) {

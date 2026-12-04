@@ -190,6 +190,10 @@ pub trait WorkerTransport {
     fn drop_kv_slots_prefix(&mut self, _prefix: &str) -> Result<Vec<String>> {
         Ok(Vec::new())
     }
+    /// Internal sealed hook used by [`with_frontier_active`] to mark this lane as actively
+    /// stepping frontier model forwards (`true`) or parked in host/scalar work (`false`).
+    #[doc(hidden)]
+    fn set_frontier_active(&mut self, _active: bool, _seal: FrontierActiveToken) {}
     /// Set or clear an episode-level deadline clamping per-RPC timeouts on transports that support it.
     fn set_episode_deadline(&mut self, _deadline: Option<std::time::Instant>) {}
     /// Bind an async cancellation token to abort in-flight HTTP RPCs and fire `/cancel-slots`.
@@ -438,4 +442,26 @@ pub trait WorkerTransport {
         }
         .into())
     }
+}
+
+/// Crate-sealed witness ensuring external callers enter active frontier spans exclusively via
+/// [`with_frontier_active`] rather than un-guarded boolean toggles.
+#[doc(hidden)]
+pub struct FrontierActiveToken(pub(crate) ());
+
+/// Scope live frontier batch participation strictly to an active model-forward sequence,
+/// automatically parking the lane on normal return, error, or panic.
+pub fn with_frontier_active<W: WorkerTransport + ?Sized, R>(
+    worker: &mut W,
+    f: impl FnOnce(&mut W) -> R,
+) -> R {
+    struct ActiveScope<'a, W: WorkerTransport + ?Sized>(&'a mut W);
+    impl<W: WorkerTransport + ?Sized> Drop for ActiveScope<'_, W> {
+        fn drop(&mut self) {
+            self.0.set_frontier_active(false, FrontierActiveToken(()));
+        }
+    }
+    worker.set_frontier_active(true, FrontierActiveToken(()));
+    let scope = ActiveScope(worker);
+    f(scope.0)
 }

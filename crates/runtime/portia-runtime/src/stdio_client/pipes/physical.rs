@@ -128,6 +128,15 @@ impl PhysicalQwenWorker {
     pub fn is_http(&self) -> bool {
         matches!(&self.0, Backend::Http { .. })
     }
+    pub(super) fn live_gather_transport(&self) -> super::frontier::LiveGatherTransport {
+        match &self.0 {
+            Backend::Stdio(_) => super::frontier::LiveGatherTransport::Stdio,
+            Backend::Http { worker, .. } => {
+                let w = worker.read().unwrap_or_else(PoisonError::into_inner);
+                super::frontier::LiveGatherTransport::from_http_endpoint_url(&w.endpoint_url())
+            }
+        }
+    }
     pub(super) fn qualify(&self, name: &str) -> String {
         match &self.0 {
             Backend::Http { namespace, .. } => format!("{namespace}.{name}"),

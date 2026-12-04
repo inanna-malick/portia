@@ -368,30 +368,32 @@ pub fn replay_wire_spans_into_worker<W: WorkerTransport + ?Sized>(
     let mut disp = initial_disposition;
     let policy = worker.bank_resolution_policy();
     validate_replay_banks(&policy, spans)?;
-    let mut remaining = spans;
-    while let Some((span, rest)) = remaining.split_first() {
-        if span.token_ids.is_empty() && span.text.is_empty() {
-            remaining = rest;
-            continue;
+    crate::stdio_client::with_frontier_active(worker, |worker| {
+        let mut remaining = spans;
+        while let Some((span, rest)) = remaining.split_first() {
+            if span.token_ids.is_empty() && span.text.is_empty() {
+                remaining = rest;
+                continue;
+            }
+            let bank = policy.resolve(span.requested_bank);
+            if span.token_ids.is_empty() {
+                worker.prefill_untraced(bank, span.pen, span.to_wire_chunk(), disp)?;
+                remaining = rest;
+            } else {
+                let count = 1 + rest.iter().take_while(|next| {
+                    !next.token_ids.is_empty()
+                        && next.pen == span.pen
+                        && policy.resolve(next.requested_bank) == bank
+                }).count();
+                let (run, tail) = remaining.split_at(count);
+                let batches = run.iter().map(|s| s.token_ids.clone()).collect::<Vec<_>>();
+                worker.prefill_token_batches(bank, span.pen, &batches, disp)?;
+                remaining = tail;
+            }
+            disp = KvPrefillDisposition::AppendIntraTurnKv;
         }
-        let bank = policy.resolve(span.requested_bank);
-        if span.token_ids.is_empty() {
-            worker.prefill_untraced(bank, span.pen, span.to_wire_chunk(), disp)?;
-            remaining = rest;
-        } else {
-            let count = 1 + rest.iter().take_while(|next| {
-                !next.token_ids.is_empty()
-                    && next.pen == span.pen
-                    && policy.resolve(next.requested_bank) == bank
-            }).count();
-            let (run, tail) = remaining.split_at(count);
-            let batches = run.iter().map(|s| s.token_ids.clone()).collect::<Vec<_>>();
-            worker.prefill_token_batches(bank, span.pen, &batches, disp)?;
-            remaining = tail;
-        }
-        disp = KvPrefillDisposition::AppendIntraTurnKv;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 pub(crate) fn validate_replay_banks(policy: &BankResolutionPolicy, spans: &[EpisodeWireSpan]) -> Result<()> {

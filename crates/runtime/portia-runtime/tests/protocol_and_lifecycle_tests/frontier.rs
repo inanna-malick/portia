@@ -10,8 +10,9 @@ use portia_core::{
     NormalizedWireChunk, PenOwner,
 };
 use portia_runtime::{
-    CaptureRequest, FrontierBatchWidths, FrontierStdioWorker, MountedCartridgeState, RuntimeError,
-    SharedStdioWorkerHandle, StdioQwenWorkerClient, WorkerFatalError, WorkerTransport,
+    with_frontier_active, CaptureRequest, FrontierBatchWidths, FrontierStdioWorker,
+    MountedCartridgeState, RuntimeError, SharedStdioWorkerHandle, StdioQwenWorkerClient,
+    WorkerFatalError, WorkerTransport,
 };
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
@@ -73,6 +74,12 @@ for line in sys.stdin:
             reply = dict(status="unknown_op", op="frontier_slot_batch")
     elif op in ("begin_task", "reset_session"):
         reply = dict(status="prefilled", token_ids=[])
+    elif op == "clone_kv_slot":
+        if fault == "slow_clone":
+            import time
+            time.sleep(0.05)
+        reply = dict(status="kv_slot_cloned", src_kv_slot=req["src_kv_slot"],
+                     dst_kv_slot=req["dst_kv_slot"], existed=True, reprefilled=False, seq_len=2)
     elif op == "drop_kv_slot":
         reply = dict(status="kv_slot_dropped", kv_slot=req["kv_slot"], existed=True)
     else:
@@ -429,16 +436,27 @@ fn frontier_live_job_can_flush_while_a_registered_peer_is_still_off_worker() {
         .unwrap();
     assert_eq!(frontier.effective_max_batch_size(), usize::MAX);
     let mut ready = frontier.qwen_job(0);
-    let idle = frontier.qwen_job(1);
+    let mut idle = frontier.qwen_job(1);
+    let (idle_active_tx, idle_active_rx) = std::sync::mpsc::channel();
+    let (release_idle_tx, release_idle_rx) = std::sync::mpsc::channel::<()>();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
         scope.spawn(move || {
-            tx.send(prefill(&mut ready, "ok").map(|out| out.token_ids))
-                .unwrap();
+            with_frontier_active(&mut idle, |_idle| {
+                idle_active_tx.send(()).unwrap();
+                let _ = release_idle_rx.recv();
+            });
+        });
+        idle_active_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        scope.spawn(move || {
+            tx.send(with_frontier_active(&mut ready, |ready| {
+                prefill(ready, "ok").map(|out| out.token_ids)
+            }))
+            .unwrap();
         });
         let first = rx.recv_timeout(Duration::from_secs(5));
-        // Drop even on timeout so a broken gather loop cannot deadlock the test.
-        drop(idle);
+        // Release `idle`'s active guard even on timeout so a broken gather loop cannot deadlock `scope`.
+        drop(release_idle_tx);
         assert_eq!(first.unwrap().unwrap(), [41]);
     });
     let requests = wire(&dir);
@@ -504,4 +522,56 @@ fn frontier_stale_mount_rejects_each_lane_and_preserves_worker_health() {
         assert_eq!(requests.iter().filter(|req| req["op"] == "frontier_slot_batch").count(), 1);
         assert!(requests.iter().all(|req| req["op"] != "prefill"));
     }
+}
+
+#[test]
+fn frontier_scalar_clone_kv_slot_and_idle_pool_slots_do_not_stall_active_token_steps() {
+    let (dir, capable) = fixture("slow_clone", true);
+    let frontier = FrontierStdioWorker::new(capable, 4, Some(4))
+        .unwrap()
+        .unwrap();
+    let mut a = frontier.qwen_job(0);
+    let mut b = frontier.qwen_job(1);
+    let mut cloner = frontier.qwen_job(2);
+    let _idle_pool = frontier.qwen_job(3);
+
+    std::thread::scope(|scope| {
+        let (clone_entered_tx, clone_entered_rx) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            with_frontier_active(&mut cloner, |cloner| {
+                clone_entered_tx.send(()).unwrap();
+                assert!(cloner.clone_kv_slot("default", "snap").unwrap());
+            });
+        });
+        clone_entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let barrier_b = Arc::clone(&barrier);
+        scope.spawn(move || {
+            with_frontier_active(&mut a, |a| {
+                barrier.wait();
+                for _ in 0..4 {
+                    payload(a);
+                }
+            });
+        });
+        scope.spawn(move || {
+            with_frontier_active(&mut b, |b| {
+                barrier_b.wait();
+                for _ in 0..4 {
+                    payload(b);
+                }
+            });
+        });
+    });
+
+    let requests = wire(&dir);
+    assert!(
+        requests.iter().any(|req| req["op"] == "clone_kv_slot"),
+        "expected scalar clone_kv_slot request on wire"
+    );
+    assert!(
+        frontier.actual_max_batch_size_by_operation().constrained >= 1
+            && requests.iter().any(|req| req["op"] == "frontier_slot_batch"),
+        "expected constrained steps to dispatch through frontier_slot_batch without stalling on idle/cloning lanes"
+    );
 }

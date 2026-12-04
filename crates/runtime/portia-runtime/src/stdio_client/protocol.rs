@@ -3,13 +3,15 @@
 //! `CaptureVisit48Sidecar` / `PageInactiveSlots` extensions, and `WorkerTransport` trait.
 
 mod transport;
+#[doc(hidden)]
+pub use transport::FrontierActiveToken;
 pub use transport::{
-    ClonedKvSlotOutcome, ConsumeTokenOutcome, GeneratedDeflatedSiblingsOutcome,
-    GeneratedQwenDeflatedSiblingsOutcome, GeneratedRawTokensBatchOutcome,
-    GeneratedRawTokensOutcome, GeneratedSpanOutcome, InactiveSlotsPagedOutcome,
-    InspectedBf16ForwardOutcome, PrefillOutcome, ReplayedDeflatedTurnOutcome,
-    ReplayedSnapshotOutcome, SampledTokenOutcome, SpanBatchMemberOutcome, SplicedKvSlotOutcome,
-    Visit48SidecarOutcome, WorkerTransport,
+    with_frontier_active, ClonedKvSlotOutcome, ConsumeTokenOutcome,
+    GeneratedDeflatedSiblingsOutcome, GeneratedQwenDeflatedSiblingsOutcome,
+    GeneratedRawTokensBatchOutcome, GeneratedRawTokensOutcome, GeneratedSpanOutcome,
+    InactiveSlotsPagedOutcome, InspectedBf16ForwardOutcome, PrefillOutcome,
+    ReplayedDeflatedTurnOutcome, ReplayedSnapshotOutcome, SampledTokenOutcome,
+    SpanBatchMemberOutcome, SplicedKvSlotOutcome, Visit48SidecarOutcome, WorkerTransport,
 };
 
 pub use super::mount_state::RuntimeProvenance;

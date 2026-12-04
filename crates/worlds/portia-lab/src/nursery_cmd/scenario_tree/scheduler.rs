@@ -1018,4 +1018,154 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn fast_branching_tree_completes_depths_one_and_two_before_blocked_root_with_byte_deterministic_report() {
+        let base = ProceduralTreeRunConfig {
+            self_check: true,
+            episodes: 2,
+            max_depth: 3,
+            branch_factor: 2,
+            jobs: Some(1),
+            ..Default::default()
+        };
+        let serial_report = run_procedural_nursery_tree_sweep(&base).unwrap();
+
+        let entries = build_scheduled_trees(&base).unwrap().trees;
+        let mut frontiers: Vec<_> = entries
+            .iter()
+            .map(|entry| TreeFrontier::new(entry, None))
+            .collect();
+        let roots = frontiers
+            .iter_mut()
+            .enumerate()
+            .flat_map(|(i, f)| f.roots(i))
+            .collect();
+        let (release, gate) = mpsc::channel();
+        let gate = std::sync::Mutex::new(gate);
+        let fast_leaf_target = entries[1]
+            .tree
+            .nodes
+            .iter()
+            .filter(|n| n.depth() == 2)
+            .count();
+        let fast_leaves_seen = std::sync::atomic::AtomicUsize::new(0);
+        let database_sweep = NurseryDatabaseSweep::start(base.dialect).unwrap();
+        let mut completion_order = Vec::new();
+        let mut receipts_by_tree: Vec<Vec<ScenarioNodeReceipt>> = vec![Vec::new(); entries.len()];
+
+        run_on_lab_runtime(run_ready_trees(
+            vec![(0, ()), (1, ()), (2, ())],
+            frontiers,
+            roots,
+            None,
+            || Ok(()),
+            move |_, slot, work| {
+                if work.tree_index == 0 && work.node_id == 0 {
+                    gate.lock().unwrap().recv_timeout(Duration::from_secs(10))?;
+                }
+                let tree = &entries[work.tree_index].tree;
+                let node = &tree.nodes[work.node_id];
+                let outcome = execute_single_scenario_node(
+                    tree,
+                    node,
+                    None,
+                    &work.parent,
+                    &database_sweep,
+                    &base,
+                    None,
+                    slot,
+                    None,
+                )?;
+                if work.tree_index == 1 && node.depth() == 2 {
+                    let prev = fast_leaves_seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if prev + 1 == fast_leaf_target {
+                        release.send(())?;
+                    }
+                }
+                Ok(outcome)
+            },
+            |tree, receipt, _, _| {
+                completion_order.push((tree, receipt.depth, receipt.node_id));
+                receipts_by_tree[tree].push(receipt);
+                Ok(())
+            },
+        ))
+        .unwrap();
+
+        let slow_root_pos = completion_order
+            .iter()
+            .position(|&(tree, depth, id)| tree == 0 && depth == 0 && id == 0)
+            .expect("slow root completed");
+        let fast_d2_positions: Vec<_> = completion_order
+            .iter()
+            .enumerate()
+            .filter_map(|(pos, &(tree, depth, _))| (tree == 1 && depth == 2).then_some(pos))
+            .collect();
+        assert_eq!(fast_d2_positions.len(), fast_leaf_target);
+        assert!(
+            fast_d2_positions.iter().all(|&pos| pos < slow_root_pos),
+            "all depth=2 leaves of fast tree must finish before blocked sibling root: {completion_order:?}"
+        );
+
+        for receipts in &mut receipts_by_tree {
+            receipts.sort_unstable_by_key(|r| r.node_id);
+        }
+        for (serial_ep, mut streamed_nodes) in serial_report.episodes.iter().zip(receipts_by_tree) {
+            assert_eq!(serial_ep.nodes.len(), streamed_nodes.len());
+            for (s, p) in serial_ep.nodes.iter().zip(&mut streamed_nodes) {
+                p.elapsed_ms = s.elapsed_ms;
+                p.worker_slot = s.worker_slot;
+            }
+            assert_eq!(
+                serde_json::to_string(&serial_ep.nodes).unwrap(),
+                serde_json::to_string(&streamed_nodes).unwrap(),
+            );
+        }
+    }
+
+    #[test]
+    fn canary_before_full_runs_six_canary_rooms_then_streams_remaining_forest_with_deterministic_receipts() {
+        use crate::nursery_cmd::canary_gate::CanaryThresholds;
+        use crate::nursery_cmd::NurseryActFilter;
+
+        let serial_cfg = ProceduralTreeRunConfig {
+            self_check: true,
+            act_filter: Some(NurseryActFilter::Development),
+            canary_gate_mode: CanaryGateMode::BeforeFullSweep(CanaryThresholds::default()),
+            jobs: Some(1),
+            ..Default::default()
+        };
+        let parallel_cfg = ProceduralTreeRunConfig {
+            jobs: Some(4),
+            ..serial_cfg.clone()
+        };
+        let mut serial = run_procedural_nursery_tree_sweep(&serial_cfg).unwrap();
+        let mut parallel = run_procedural_nursery_tree_sweep(&parallel_cfg).unwrap();
+        assert_eq!(serial.canary_gate.as_ref().map(|g| g.passed), Some(true));
+        assert_eq!(serial.canary_gate, parallel.canary_gate);
+
+        serial.elapsed_sec = 0;
+        parallel.elapsed_sec = 0;
+        serial.jobs = 0;
+        parallel.jobs = 0;
+        for (s_ep, p_ep) in serial.episodes.iter_mut().zip(&mut parallel.episodes) {
+            for (s_n, p_n) in s_ep.nodes.iter_mut().zip(&mut p_ep.nodes) {
+                s_n.elapsed_ms = 0;
+                p_n.elapsed_ms = 0;
+                s_n.worker_slot = 0;
+                p_n.worker_slot = 0;
+            }
+            for (s_n, p_n) in s_ep.lineage_setup.iter_mut().zip(&mut p_ep.lineage_setup) {
+                s_n.elapsed_ms = 0;
+                p_n.elapsed_ms = 0;
+                s_n.worker_slot = 0;
+                p_n.worker_slot = 0;
+            }
+        }
+        assert_eq!(
+            serde_json::to_string(&serial).unwrap(),
+            serde_json::to_string(&parallel).unwrap(),
+        );
+    }
 }

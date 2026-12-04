@@ -61,6 +61,26 @@ where
 pub(super) fn record_relay_turn<W: WorkerTransport + ?Sized, G: PayloadGrammarAutomaton + ?Sized>(
     worker: &mut W, turn_index: usize, decode_policy: super::TurnDecodePolicy,
     grammar: &G, capture: &CaptureRequest, cancel_requested: Option<&AtomicBool>,
+    spans: &mut Vec<EpisodeWireSpan>, on_event: impl FnMut(&RelayStreamEvent),
+) -> Result<(CompletedRelayTurn, usize)> {
+    crate::stdio_client::with_frontier_active(worker, |worker| {
+        record_relay_turn_active(
+            worker,
+            turn_index,
+            decode_policy,
+            grammar,
+            capture,
+            cancel_requested,
+            spans,
+            on_event,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_relay_turn_active<W: WorkerTransport + ?Sized, G: PayloadGrammarAutomaton + ?Sized>(
+    worker: &mut W, turn_index: usize, decode_policy: super::TurnDecodePolicy,
+    grammar: &G, capture: &CaptureRequest, cancel_requested: Option<&AtomicBool>,
     spans: &mut Vec<EpisodeWireSpan>, mut on_event: impl FnMut(&RelayStreamEvent),
 ) -> Result<(CompletedRelayTurn, usize)> {
     let thinking_tokens = worker.provenance().qwen_thinking_tokens();

@@ -125,21 +125,22 @@ impl<'a, W: WorkerTransport + ?Sized> PreTurnSnapshot<'a, W> {
             crate::wire::fold_settled_turn_from_recorded_spans(turn_index, mode, records, &policy)?;
         self.restore()?;
         let append = KvPrefillDisposition::AppendIntraTurnKv;
-        settled[0].token_ids = self
-            .worker
-            .prefill_untraced(
-                CartridgeBank::Base,
-                PenOwner::HarnessPen,
-                settled[0].to_wire_chunk(),
-                append,
-            )?
-            .token_ids;
-        if settled[0].token_ids.is_empty() {
-            return Err(RuntimeError::invalid_transition(
-                "settled turn opener lacks acknowledged token IDs",
-            ));
-        }
-        crate::wire::replay_wire_spans_into_worker(self.worker, &settled[1..], append)?;
+        crate::stdio_client::with_frontier_active(self.worker, |worker| -> Result<()> {
+            settled[0].token_ids = worker
+                .prefill_untraced(
+                    CartridgeBank::Base,
+                    PenOwner::HarnessPen,
+                    settled[0].to_wire_chunk(),
+                    append,
+                )?
+                .token_ids;
+            if settled[0].token_ids.is_empty() {
+                return Err(RuntimeError::invalid_transition(
+                    "settled turn opener lacks acknowledged token IDs",
+                ));
+            }
+            crate::wire::replay_wire_spans_into_worker(worker, &settled[1..], append)
+        })?;
         self.check_cancelled(cancellation)?;
         self.release()?;
         Ok(settled)
@@ -195,29 +196,32 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
             socket,
         );
         let span_start = self.spans.len();
-        for seg in planned {
-            let kind = seg.kind(self.config.base_ui_turn_index);
-            let out = worker.prefill(
-                seg.resolved_bank,
-                PenOwner::HarnessPen,
-                seg.chunk,
-                seg.kv_disposition,
-                &self.config.capture,
-            )?;
-            self.record_shared_prefill(EpisodeWireSpan {
-                thinking_budget_forced: false,
-                kind,
-                pen: PenOwner::HarnessPen,
-                requested_bank: seg.requested_bank,
-                resolved_bank: seg.resolved_bank,
-                producer_bank: None,
-                inferred_mode: None,
-                text: seg.text,
-                token_ids: out.token_ids,
-                captured_layers: out.captured_layers,
-                captured_sites: out.captured_sites,
-            })?;
-        }
+        crate::stdio_client::with_frontier_active(worker, |worker| -> Result<()> {
+            for seg in planned {
+                let kind = seg.kind(self.config.base_ui_turn_index);
+                let out = worker.prefill(
+                    seg.resolved_bank,
+                    PenOwner::HarnessPen,
+                    seg.chunk,
+                    seg.kv_disposition,
+                    &self.config.capture,
+                )?;
+                self.record_shared_prefill(EpisodeWireSpan {
+                    thinking_budget_forced: false,
+                    kind,
+                    pen: PenOwner::HarnessPen,
+                    requested_bank: seg.requested_bank,
+                    resolved_bank: seg.resolved_bank,
+                    producer_bank: None,
+                    inferred_mode: None,
+                    text: seg.text,
+                    token_ids: out.token_ids,
+                    captured_layers: out.captured_layers,
+                    captured_sites: out.captured_sites,
+                })?;
+            }
+            Ok(())
+        })?;
         on_event(EpisodeStreamEvent::UserPromptPrefilled {
             ui_turn_index: self.config.base_ui_turn_index,
             spans: &self.spans[span_start..],
@@ -451,13 +455,15 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
         let text = obs_chunk.as_str().to_string();
         let req = CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs);
         let res = worker.bank_resolution_policy().resolve(req);
-        let out = worker.prefill(
-            res,
-            PenOwner::HarnessPen,
-            obs_chunk.into_normalized(),
-            KvPrefillDisposition::AppendIntraTurnKv,
-            &self.config.capture,
-        )?;
+        let out = crate::stdio_client::with_frontier_active(worker, |worker| {
+            worker.prefill(
+                res,
+                PenOwner::HarnessPen,
+                obs_chunk.into_normalized(),
+                KvPrefillDisposition::AppendIntraTurnKv,
+                &self.config.capture,
+            )
+        })?;
         self.record_shared_prefill(EpisodeWireSpan {
             thinking_budget_forced: false,
             kind: EpisodeSpanKind::ToolObservation {

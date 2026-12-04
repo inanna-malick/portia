@@ -49,8 +49,8 @@ pub use stdio_client::{
     resolve_default_worker_argv, resolve_default_worker_command,
     resolve_effective_cartridge_request_spec, resolve_explicit_cartridge_against_roots,
     spawn_configured_worker, spawn_configured_worker_with_resolved,
-    validate_cartridge_request, CaptureRequest, CaptureValues, CapturedLayerState,
-    ClonedKvSlotOutcome, ConfiguredWorkerClient, ConsumeTokenOutcome,
+    validate_cartridge_request, with_frontier_active, CaptureRequest, CaptureValues,
+    CapturedLayerState, ClonedKvSlotOutcome, ConfiguredWorkerClient, ConsumeTokenOutcome,
     FrontierBatchWidths, FrontierSlotReply, FrontierSlotRequest, FrontierStdioWorker, PhysicalQwenWorker, WeakPhysicalQwenWorker,
     GeneratedDeflatedSiblingsOutcome, GeneratedQwenDeflatedSiblingsOutcome,
     GeneratedRawTokensBatchOutcome, GeneratedRawTokensOutcome, GeneratedSpanOutcome,
@@ -61,6 +61,8 @@ pub use stdio_client::{
     WorkerErrorKind, WorkerRequest, WorkerResponse, WorkerTransport, DEFAULT_INKLING_CONTROL_RPC_TIMEOUT_SECS,
     DEFAULT_INKLING_SPAN_RPC_TIMEOUT_SECS, DEFAULT_WORKER_RPC_TIMEOUT_SECS, MAX_WORKER_LINE_BYTES,
 };
+#[doc(hidden)]
+pub use stdio_client::FrontierActiveToken;
 pub use wire::{
     allocate_unique_json_column_keys, build_initial_prompt,
     emit_active_replay_spans_for_turn, emit_settled_replay_spans_for_turn, emit_replay_spans_for_completed_turn,

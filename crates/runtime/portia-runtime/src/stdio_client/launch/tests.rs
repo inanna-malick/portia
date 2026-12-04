@@ -6,7 +6,7 @@ use std::io::{BufRead, Read, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 
-static ENV_LOCK: Mutex<()> = Mutex::new(());
+use crate::stdio_client::TEST_ENV_LOCK as ENV_LOCK;
 
 struct EnvVarGuard {
     key: &'static str,
