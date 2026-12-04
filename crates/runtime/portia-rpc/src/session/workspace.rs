@@ -154,8 +154,10 @@ pub fn open_rpc_session_driver_with_policy(
             }
         }
     }
-    LiveSqlSessionDriver::open_connection(&safe_db, isolate_copy, policy)
-        .map_err(|e| scrub_secret_from_error(e, raw_db))
+    let mut driver = LiveSqlSessionDriver::open_connection(&safe_db, isolate_copy, policy)
+        .map_err(|e| scrub_secret_from_error(e, raw_db))?;
+    driver.set_current_date(portia_sql_types::IsoDate::today_utc());
+    Ok(driver)
 }
 
 pub fn open_rpc_session_driver(

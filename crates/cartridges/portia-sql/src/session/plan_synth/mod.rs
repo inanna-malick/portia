@@ -354,7 +354,7 @@ fn finalize_plan_sentence(raw: &str, rule: EpistemicRuleTag) -> String {
     let mut prev_space = true;
     for ch in body.chars() {
         let mapped = if ch.is_whitespace()
-            || matches!(ch, '<' | '>' | '.' | '!' | '?' | '。' | '！' | '？' | ':' | ';')
+            || matches!(ch, '<' | '>' | '.' | '!' | '?' | '。' | '！' | '？' | ':' | ';' | '`')
         {
             ' '
         } else if ch.is_control() {
@@ -421,8 +421,21 @@ mod tests {
         );
         assert!(plan.ends_with('.'), "plan must end with '.': {plan:?}");
         assert!(
-            !plan.contains(['\n', '\r', '<', '>', ':']),
+            !plan.contains(['\n', '\r', '<', '>', ':', '`']),
             "plan contains forbidden framing/truncation character: {plan:?}"
+        );
+        let tokenizer = lark_bpe_proptest::TokenizerHarness::synthetic_byte_bpe(&[], b"<|im_end|>").unwrap();
+        let verifier = lark_bpe_proptest::GrammarVerifier::new(
+            tokenizer,
+            lark_bpe_proptest::GrammarUnderTest::Lark(
+                portia_core::relay::PLAN_BODY_SINGLE_LINE_LARK.to_string(),
+            ),
+        )
+        .unwrap();
+        let framed = format!(" {plan}\n");
+        assert!(
+            verifier.verify_string_greedy(&framed).unwrap().is_accepted(),
+            "synthesized plan rejected by PLAN_BODY_SINGLE_LINE_LARK: {framed:?}"
         );
         assert!(
             !plan[..plan.len() - 1].contains(['.', '!', '?', '。', '！', '？']),

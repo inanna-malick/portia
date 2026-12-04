@@ -7,23 +7,42 @@ import tempfile
 import struct
 
 
-def sql_socket_envelope(dialect: str, access: str, caller: str) -> str:
+def _valid_iso_date(raw: object) -> bool:
+    if not isinstance(raw, str) or len(raw) != 10 or raw[4] != "-" or raw[7] != "-":
+        return False
+    y_s, m_s, d_s = raw[:4], raw[5:7], raw[8:10]
+    if not (y_s.isascii() and y_s.isdigit() and m_s.isascii() and m_s.isdigit() and d_s.isascii() and d_s.isdigit()):
+        return False
+    y, m, d = int(y_s), int(m_s), int(d_s)
+    if not (1 <= m <= 12):
+        return False
+    leap = (y % 4 == 0 and y % 100 != 0) or (y % 400 == 0)
+    max_day = 31 if m in (1, 3, 5, 7, 8, 10, 12) else (30 if m in (4, 6, 9, 11) else (29 if leap else 28))
+    return 1 <= d <= max_day
+
+
+def sql_socket_envelope(dialect: str, access: str, caller: str, current_date: str | None = None) -> str:
     """Render the canonical socket for one physical SQL connection."""
     if dialect not in ("sqlite3", "postgres", "mysql") or access not in ("read-only", "read-write") or caller not in (
         "colleague session", "subagent IPC"
     ):
         raise ValueError("invalid physical SQL socket")
+    if current_date is not None and not _valid_iso_date(current_date):
+        raise ValueError("invalid physical SQL socket date")
+    date_clause = f", date: {current_date}" if current_date is not None else ""
     writable = access == "read-write"
     read = "SELECT query on probed tables" + (" (also to verify a committed Write)" if writable else "")
     lines = ["- Probe: SHOW TABLES; or DESCRIBE t1, t2; to inspect unknown schema", f"- Read: {read}"]
     if writable:
         lines.append("- Write: INSERT, UPDATE, or DELETE on probed tables when read-write")
-    lines.extend(["- Ask: one concise question when user intent or target is ambiguous",
-                  "- Hold: brief reason when blocked (read-only, FK/constraint, or missing target)",
-                  "- Result: RETURN rows, RETURN empty, or JSON once Read verifies the answer"])
-    return (f"<|im_start|>system\nenv: {dialect}, {access}, {caller} (live database connected, schema undisclosed).\n"
-            "Emit one [MODE: <Mode>], Plan: <one concise line>, and action block per turn (each returns <tool_response>; "
-            "Hold and Result complete the task):\n" + "\n".join(lines) + "<|im_end|>\n")
+    lines.extend([
+        "- Ask: one concise question to the caller when intent, column choice, or scope is ambiguous",
+        "- Hold: refuse only when blocked by read-only access, FK/CHECK constraint, or operator veto",
+        "- Result: RETURN rows, RETURN empty (when Read returns 0 matching rows), or JSON once Read verifies the answer",
+    ])
+    return (f"<|im_start|>system\nenv: {dialect}, {access}, {caller}{date_clause} (live database connected, schema undisclosed).\n"
+            "Emit one [MODE: <Mode>], Plan: <concise English intent>, and action block per turn:\n"
+            + "\n".join(lines) + "<|im_end|>\n")
 
 
 def canonical(value):
@@ -209,10 +228,18 @@ class PublicSession:
     def prefill(self, pen, text, *, replayed=False):
         if pen == HARNESS and text.startswith("<|im_start|>system\n"):
             self.environment = None
-            socket = re.match(r"<\|im_start\|>system\nenv: (sqlite3|postgres|mysql), "
-                              r"(read-write|read-only), (colleague session|subagent IPC) ", text)
-            if socket and text == sql_socket_envelope(*socket.groups()):
-                self.environment = {"dialect": socket[1], "access": socket[2], "caller": socket[3]}
+            socket = re.match(
+                r"<\|im_start\|>system\nenv: (sqlite3|postgres|mysql), "
+                r"(read-write|read-only), (colleague session|subagent IPC)"
+                r"(?:, date: ([0-9]{4}-[0-9]{2}-[0-9]{2}))? ",
+                text,
+            )
+            if (socket and (socket[4] is None or _valid_iso_date(socket[4]))
+                    and text == sql_socket_envelope(*socket.groups())):
+                env = {"dialect": socket[1], "access": socket[2], "caller": socket[3]}
+                if socket[4] is not None:
+                    env["current_date"] = socket[4]
+                self.environment = env
             return
         if pen != HARNESS or not (text.startswith(USER_OPEN) or self.user_frame):
             self.user_frame = ""

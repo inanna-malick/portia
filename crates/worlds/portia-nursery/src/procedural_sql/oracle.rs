@@ -417,6 +417,7 @@ fn replay_reference_lineage(
             };
             let mut driver = portia_sql::session::LiveSqlSessionDriver::from_backend(open(node)?, policy)?;
             driver.set_interaction_channel(tree.channel);
+            driver.set_current_date(tree.world.session_date());
             if node.depth() > 0 {
                 let memory = &node.transition.entering.memory;
                 if memory.catalog_discovered {

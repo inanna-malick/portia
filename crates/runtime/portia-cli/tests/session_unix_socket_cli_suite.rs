@@ -374,14 +374,20 @@ fn cli_session_subcommands_autospawn_unix_socket_daemon_and_drive_full_lifecycle
     assert_eq!(s2_yolo_done["status"], json!("completed"));
     assert_eq!(s2_yolo_done["writes_committed"], json!(1));
     let ipc = run_session_cli(&sock, &["inspect", "s-2"]);
+    let (ipc_socket, ipc_rest) = portia_sql_types::SqlSessionSocket::strip_system_envelope(
+        ipc["spans"][0]["raw_text"].as_str().unwrap(),
+    )
+    .expect("valid IPC session socket");
+    assert_eq!(ipc_rest, "");
+    assert!(ipc_socket.current_date.is_some());
     assert_eq!(
-        ipc["spans"][0]["raw_text"],
+        ipc_socket,
         portia_sql_types::SqlSessionSocket {
             dialect: portia_sql_types::SqlDialectKind::Sqlite,
             access: portia_sql_types::SessionAccessMode::ReadWrite,
             caller: portia_sql_types::InteractionChannel::SubagentIpc,
+            current_date: ipc_socket.current_date,
         }
-        .system_envelope()
     );
     let s2_q = run_session_cli(
         &sock,
@@ -403,14 +409,20 @@ fn cli_session_subcommands_autospawn_unix_socket_daemon_and_drive_full_lifecycle
     // 5. `session inspect s-1 --tokens --norms`, `session reset s-1`, `session close s-1`, `session shutdown-daemon`.
     let inspected = run_session_cli(&sock, &["inspect", "s-1", "--tokens", "--norms"]);
     assert_eq!(inspected["session_id"], json!("s-1"));
+    let (s1_socket, s1_rest) = portia_sql_types::SqlSessionSocket::strip_system_envelope(
+        inspected["spans"][0]["raw_text"].as_str().unwrap(),
+    )
+    .expect("valid colleague session socket");
+    assert_eq!(s1_rest, "");
+    assert!(s1_socket.current_date.is_some());
     assert_eq!(
-        inspected["spans"][0]["raw_text"],
+        s1_socket,
         portia_sql_types::SqlSessionSocket {
             dialect: portia_sql_types::SqlDialectKind::Sqlite,
             access: portia_sql_types::SessionAccessMode::ReadWrite,
             caller: portia_sql_types::InteractionChannel::HumanColleague,
+            current_date: s1_socket.current_date,
         }
-        .system_envelope()
     );
     let context = inspected["concatenated_raw_context"].as_str().unwrap();
     assert_eq!(context.matches("<|im_start|>system\n").count(), 1);

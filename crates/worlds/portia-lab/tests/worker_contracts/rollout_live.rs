@@ -357,6 +357,7 @@ fn measured_rollout_merges_prospective_spin_and_rejection_into_separate_router_g
         node_write_policy(node),
     )?;
     driver.set_interaction_channel(unit.tree.channel);
+    driver.set_current_date(unit.tree.world.session_date());
     let mut spans = recorded_entry(&tokenizer, &policy, node, &driver);
     let socket = &mut spans[0];
     let split = socket.text.find(" undisclosed)").context("missing socket descriptor")?;

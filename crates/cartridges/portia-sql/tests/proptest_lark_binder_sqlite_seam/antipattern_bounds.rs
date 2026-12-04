@@ -267,6 +267,120 @@ fn antipattern_2_compound_set_ops_cap_at_single_tail() {
 }
 
 #[test]
+fn outer_select_blocks_unprobed_free_identifiers_and_admits_shared_physical_columns() {
+    use portia_sql::schema::{ForeignKeyDeleteRule, ForeignKeyEdge};
+
+    let subscribers = TableSchema::new(
+        "hosting_subscribers",
+        vec![
+            ColumnSchema::new("subscriber_key", CanonicalSqlType::Integer, ColumnConstraint::PrimaryKey),
+            ColumnSchema::new("tenant_name", CanonicalSqlType::Text, ColumnConstraint::NotNull),
+        ],
+    );
+    let mut invoices = TableSchema::new(
+        "usage_invoices",
+        vec![
+            ColumnSchema::new("invoice_key", CanonicalSqlType::Integer, ColumnConstraint::PrimaryKey),
+            ColumnSchema::new("subscriber_key", CanonicalSqlType::Integer, ColumnConstraint::NotNull),
+            ColumnSchema::new("meter_blocks", CanonicalSqlType::Integer, ColumnConstraint::NotNull),
+            ColumnSchema::new("invoiced_cents", CanonicalSqlType::Integer, ColumnConstraint::NotNull),
+        ],
+    );
+    invoices.foreign_keys.push(ForeignKeyEdge {
+        constraint_id: None,
+        column_order: 0,
+        child_table: "usage_invoices".into(),
+        child_fk_column: "subscriber_key".into(),
+        parent_table: "hosting_subscribers".into(),
+        parent_pk_column: "subscriber_key".into(),
+        on_delete: ForeignKeyDeleteRule::Restrict,
+    });
+    let mut postings = TableSchema::new(
+        "usage_invoice_postings",
+        vec![
+            ColumnSchema::new("posting_id", CanonicalSqlType::Integer, ColumnConstraint::PrimaryKey),
+            ColumnSchema::new("invoice_key", CanonicalSqlType::Integer, ColumnConstraint::NotNull),
+            ColumnSchema::new("posting_exception_reason", CanonicalSqlType::Text, ColumnConstraint::Nullable),
+        ],
+    );
+    postings.foreign_keys.push(ForeignKeyEdge {
+        constraint_id: None,
+        column_order: 0,
+        child_table: "usage_invoice_postings".into(),
+        child_fk_column: "invoice_key".into(),
+        parent_table: "usage_invoices".into(),
+        parent_pk_column: "invoice_key".into(),
+        on_delete: ForeignKeyDeleteRule::Restrict,
+    });
+
+    // 1. Only `hosting_subscribers` probed: unprobed `invoice_key` / `_invoice_key` must be
+    // masked before `FROM` rather than surviving through `anal_derived*` and forcing `FROM (`.
+    let single_verifier = GrammarVerifier::with_limits(
+        byte_tokens(),
+        analytical_read_lark(std::slice::from_ref(&subscribers), SqlDialectKind::Sqlite, AnalyticalWithCteAndAliases),
+        worker_parser_limits(),
+    )
+    .unwrap();
+    check(&single_verifier, "SELECT subscriber_key, tenant_name FROM hosting_subscribers;", true);
+    for bad_prefix in [
+        "SELECT invoice_key FROM (SELECT subscriber_key FROM hosting_subscribers);",
+        "SELECT _invoice_key FROM (SELECT subscriber_key FROM hosting_subscribers);",
+        "SELECT u.invoice_key FROM (SELECT subscriber_key FROM hosting_subscribers) u;",
+    ] {
+        let from_offset = bad_prefix.find("FROM ").unwrap();
+        let verdict = single_verifier
+            .verify_str_with_item_ceiling(bad_prefix, worker_parser_limits().step_max_items)
+            .unwrap();
+        let TraceVerdict::MaskRejectedAtStep { step_index, .. } = verdict else {
+            panic!("expected pre-FROM rejection for {bad_prefix}, got {verdict:?}");
+        };
+        assert!(
+            step_index <= from_offset,
+            "unprobed column survived into FROM at byte {step_index} (FROM at {from_offset}) for {bad_prefix}"
+        );
+    }
+
+    // 2. Shared physical column `invoice_key` across `usage_invoices` + `usage_invoice_postings`
+    // across bounded (3, 6) and wide (8) disclosed catalogs:
+    for width in [3, 6, 8] {
+        let mut catalog = vec![subscribers.clone(), invoices.clone(), postings.clone()];
+        for idx in catalog.len()..width {
+            catalog.push(TableSchema::new(
+                format!("aux_rel_{idx}"),
+                vec![ColumnSchema::new(format!("aux_id_{idx}"), CanonicalSqlType::Integer, ColumnConstraint::PrimaryKey)],
+            ));
+        }
+        let verifier = GrammarVerifier::with_limits(
+            byte_tokens(),
+            analytical_read_lark(&catalog, SqlDialectKind::Sqlite, AnalyticalWithCteAndAliases),
+            worker_parser_limits(),
+        )
+        .unwrap();
+        for legal in [
+            "SELECT invoice_key, meter_blocks, invoiced_cents FROM usage_invoices;",
+            "SELECT invoice_key, meter_blocks, invoiced_cents FROM usage_invoices u;",
+            "SELECT invoice_key, meter_blocks, invoiced_cents, posting_exception_reason FROM usage_invoices JOIN usage_invoice_postings USING (invoice_key);",
+            "SELECT invoice_key, u.meter_blocks, p.posting_exception_reason FROM usage_invoices u JOIN usage_invoice_postings p USING (invoice_key);",
+        ] {
+            check(&verifier, legal, true);
+        }
+        for rejected in [
+            "SELECT _invoice_key FROM (SELECT invoice_key FROM usage_invoices);",
+            "SELECT unprobed_col FROM (SELECT invoice_key FROM usage_invoices);",
+        ] {
+            let from_offset = rejected.find("FROM ").unwrap();
+            let verdict = verifier
+                .verify_str_with_item_ceiling(rejected, worker_parser_limits().step_max_items)
+                .unwrap();
+            let TraceVerdict::MaskRejectedAtStep { step_index, .. } = verdict else {
+                panic!("width={width}: expected pre-FROM rejection for {rejected}, got {verdict:?}");
+            };
+            assert!(step_index <= from_offset, "width={width}: {rejected} survived to {step_index}");
+        }
+    }
+}
+
+#[test]
 fn antipattern_1_derived_table_stratification_accepts_single_flat_and_rejects_all_cycles() {
     for width in [2, 6, 15] {
         let verifier = byte_verifier(&schemas_at(width), Mode::Read);

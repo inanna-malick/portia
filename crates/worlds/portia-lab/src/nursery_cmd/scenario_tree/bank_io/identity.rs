@@ -415,6 +415,7 @@ impl ScenarioBankIdentity {
                         dialect: report.dialect.sql_dialect(),
                         access: expected.session.access_mode,
                         caller: report.channel,
+                        current_date: material.world.session_date(),
                     };
                     ensure!((cold || rec.lineage == super::super::LineageContinuity::CheckpointRescued)
                         && rec.kv_entry == Some(super::super::ParentKvEntry::Cold)
@@ -513,6 +514,7 @@ mod tests {
             dialect: report.dialect.sql_dialect(),
             access: bank.trees[0].nodes[0].session.access_mode,
             caller: report.channel,
+            current_date: bank.trees[0].world.session_date(),
         };
         let root = &mut report.episodes[0].nodes[0];
         assert!(!root.turns.is_empty());

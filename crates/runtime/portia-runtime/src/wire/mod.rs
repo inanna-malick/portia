@@ -179,11 +179,7 @@ mod task_prompt_tests {
         for caller in InteractionChannel::ALL {
             for dialect in SqlDialectKind::ALL {
                 for access in [ReadWrite, ReadOnly] {
-                    let socket = SqlSessionSocket {
-                        caller,
-                        dialect,
-                        access,
-                    };
+                    let socket = SqlSessionSocket::new(dialect, access, caller);
                     let prompt = "<schema>t(x)</schema> Write it.";
                     let cold = partition_task_prompt_prefill_spans(
                         prompt,

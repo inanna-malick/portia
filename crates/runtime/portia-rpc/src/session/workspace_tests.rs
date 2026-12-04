@@ -100,4 +100,23 @@ fn open_rpc_session_driver_rejects_missing_local_sqlite_file_without_creating_em
     let mem_drv = open_rpc_session_driver(":memory:", false, DbAccessMode::ReadOnly)
         .expect(":memory: target must open cleanly");
     assert_eq!(mem_drv.dialect().as_str(), "sqlite");
+    assert!(
+        mem_drv.current_date().is_some(),
+        "live RPC session driver must stamp UTC IsoDate on open"
+    );
+}
+
+#[test]
+fn open_rpc_session_driver_scrubs_secrets_from_open_connection_errors() {
+    let td = tempfile::tempdir().unwrap();
+    let missing = td.path().join("missing_for_isolate.sqlite");
+    let raw_url = format!("sqlite://{}?%70assword=s3cr%40t", missing.display());
+    let err = match open_rpc_session_driver(&raw_url, true, DbAccessMode::ReadOnly) {
+        Ok(_) => panic!("expected isolated copy of missing SQLite file to fail"),
+        Err(e) => e,
+    };
+    let msg = format!("{err:#}");
+    for forbidden in ["s3cr@t", "s3cr%40t"] {
+        assert!(!msg.contains(forbidden), "leaked {forbidden:?} in {msg:?}");
+    }
 }

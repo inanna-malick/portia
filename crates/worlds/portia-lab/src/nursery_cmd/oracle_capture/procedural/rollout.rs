@@ -497,6 +497,7 @@ fn process_room_with_batch(
         driver.restore_write_ledger(p.ledger.clone())?;
     }
     driver.set_interaction_channel(tree.channel);
+    driver.set_current_date(tree.world.session_date());
     let mut history = parent.map_or_else(Vec::new, |p| p.history.clone());
     ensure!(
         rec.inherited_history == history,

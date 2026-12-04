@@ -173,11 +173,11 @@ fn postthink_cold_and_warm_openers_match_live_sync_async_and_tape() {
 
     let policy = BankResolutionPolicy::AllRequestedMounted;
     let prompt = "Inspect accounts.";
-    let socket = SqlSessionSocket {
-        dialect: SqlDialectKind::Sqlite,
-        access: SessionAccessMode::ReadOnly,
-        caller: InteractionChannel::SubagentIpc,
-    };
+    let socket = SqlSessionSocket::new(
+        SqlDialectKind::Sqlite,
+        SessionAccessMode::ReadOnly,
+        InteractionChannel::SubagentIpc,
+    );
     for (model, close_id) in [
         ("Qwen/Qwen3.5-4B", TOKEN_THINK_CLOSE),
         ("Qwen/Qwen3-4B", QWEN3_THINK_CLOSE),

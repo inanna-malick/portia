@@ -90,6 +90,7 @@ fn committed_read_fork_measures_pre_token_state_and_restores_exact_pair_in_fit_e
         node_write_policy(node),
     )?;
     driver.set_interaction_channel(tree.channel);
+    driver.set_current_date(tree.world.session_date());
     let mut spans = recorded_entry(&tokenizer, &policy, node, &driver);
     let mut turns = Vec::new();
     for step in &node.reference_steps {

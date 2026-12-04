@@ -26,6 +26,24 @@ pub fn sql_str(raw: &str) -> String {
 }
 
 impl ProceduralSqlWorld {
+    /// Canonical session date (`2026-11-03`) for procedural operational SQL worlds.
+    pub const PROCEDURAL_SESSION_DATE: portia_sql_types::IsoDate =
+        match portia_sql_types::IsoDate::new(2026, 11, 3) {
+            Some(date) => date,
+            None => unreachable!(),
+        };
+
+    /// Session reference date disclosed on `SqlSessionSocket` (`Some(2026-11-03)` for procedural
+    /// operational worlds; `None` for historical external transfer snapshots like Chinook/Sakila).
+    #[must_use]
+    pub fn session_date(&self) -> Option<portia_sql_types::IsoDate> {
+        if self.operational().transfer_dataset().is_some() {
+            None
+        } else {
+            Some(Self::PROCEDURAL_SESSION_DATE)
+        }
+    }
+
     /// Open a fresh in-memory `SqlxMultiDbBackend` populated with [`Self::setup_sql`].
     pub fn open_in_memory(&self) -> Result<SqlxMultiDbBackend> {
         let conn = SqlxMultiDbBackend::open_in_memory().context("open in-memory SQLite")?;
@@ -61,8 +79,10 @@ impl ProceduralSqlWorld {
             }
             setup.push('\n');
         }
-        LiveSqlSessionDriver::from_setup_sql(&setup, policy)
-            .context("open LiveSqlSessionDriver on ProceduralSqlWorld")
+        let mut driver = LiveSqlSessionDriver::from_setup_sql(&setup, policy)
+            .context("open LiveSqlSessionDriver on ProceduralSqlWorld")?;
+        driver.set_current_date(self.session_date());
+        Ok(driver)
     }
 
     /// Open an undiscovered `LiveSqlSessionDriver` on this world with optional `additional_dml`,

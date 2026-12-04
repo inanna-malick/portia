@@ -294,6 +294,7 @@ pub fn execute_single_scenario_node(
         driver.restore_write_ledger((*ledger).clone())?;
     }
     driver.set_interaction_channel(tree.channel);
+    driver.set_current_date(tree.world.session_date());
 
     let grading_mode = super::rubric::GradingMode::sweep(cfg.self_check, cfg.structural_only);
     let ask_context = review::AskReviewContext { official: matches!(grading_mode, super::rubric::GradingMode::Official),

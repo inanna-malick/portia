@@ -108,7 +108,7 @@ def _sql_socket_bytes(socket: Dict[str, Any]) -> str:
     callers = {"subagent_ipc": "subagent IPC", "subagent-ipc": "subagent IPC", "subagent ipc": "subagent IPC",
                "subagent": "subagent IPC", "ipc": "subagent IPC", "human_colleague": "colleague session",
                "human-colleague": "colleague session", "colleague": "colleague session", "colleague session": "colleague session"}
-    return sql_socket_envelope(dialect, access, callers.get(caller_raw, caller_raw))
+    return sql_socket_envelope(dialect, access, callers.get(caller_raw, caller_raw), socket.get("current_date"))
 
 
 def _recorded_socket_span(room: dict) -> dict | None:
@@ -390,7 +390,8 @@ def reconstruct_node_lineage_spans(
         recorded = fields.get("socket") if isinstance(fields, dict) else None
         text = socket_span.get("text")
         ids = socket_span.get("token_ids")
-        if (not isinstance(recorded, dict) or set(recorded) != {"dialect", "caller", "access"}
+        if (not isinstance(recorded, dict)
+                or not ({"dialect", "caller", "access"} <= set(recorded) <= {"dialect", "caller", "access", "current_date"})
                 or fields.get("turn_index") != 0 or socket_span.get("pen") != "HarnessPen"
                 or socket_span.get("requested_bank") != "Base" or socket_span.get("resolved_bank") != "Base"
                 or socket_span.get("producer_bank") is not None or socket_span.get("inferred_mode") is not None

@@ -544,6 +544,7 @@ pub(in crate::nursery_cmd) fn synthesize_checkpoint_lineage_on(
         let replay = pre.fork()?;
         let mut temp_driver = LiveSqlSessionDriver::open(replay.target(), node_write_policy(anc_node))?;
         temp_driver.set_interaction_channel(tree.channel);
+        temp_driver.set_current_date(tree.world.session_date());
         if cold {
             frontier.wire_history = BranchWireHistory::default();
             frontier.ancestor_probes.clear();
@@ -802,14 +803,14 @@ mod tests {
             captured_layers: Default::default(),
             captured_sites: Default::default(),
         };
-        let socket = SqlSessionSocket {
-            dialect: SqlDialectKind::Sqlite,
-            access: SessionAccessMode::ReadOnly,
-            caller: portia_nursery::InteractionChannel::HumanColleague,
-        };
+        let socket = SqlSessionSocket::new(
+            SqlDialectKind::Sqlite,
+            SessionAccessMode::ReadOnly,
+            portia_nursery::InteractionChannel::HumanColleague,
+        );
         let mut history = BranchWireHistory::default();
         let system = socket.system_envelope();
-        assert!(system.contains("<tool_response>"));
+        assert!(system.contains("Plan: <concise English intent>"));
         history.extend(vec![
             span(EpisodeSpanKind::EnvironmentSocket { turn_index: 0, socket }, system, CartridgeBank::Base),
             span(EpisodeSpanKind::UserPromptSegment { turn_index: 0, segment: PrefillSegmentKind::User },

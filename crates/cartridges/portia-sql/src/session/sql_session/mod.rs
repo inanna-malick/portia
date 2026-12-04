@@ -105,6 +105,7 @@ fn interrupt_during_final_stream_poll_cancels_eof_and_truncated_read() {
 /// Schema-agnostic multi-database session driver (`SQLite` + `PostgreSQL` + `MySQL`).
 pub struct LiveSqlSessionDriver {
     caller: portia_sql_types::InteractionChannel,
+    current_date: Option<portia_sql_types::IsoDate>,
     pub(super) backend: SqlxMultiDbBackend,
     pub(super) oneshot_interrupt: Arc<AtomicBool>,
     pub(super) db_version: u64,
@@ -140,6 +141,15 @@ impl LiveSqlSessionDriver {
         self.caller = caller;
     }
 
+    pub fn set_current_date(&mut self, current_date: Option<portia_sql_types::IsoDate>) {
+        self.current_date = current_date;
+    }
+
+    #[must_use]
+    pub const fn current_date(&self) -> Option<portia_sql_types::IsoDate> {
+        self.current_date
+    }
+
     #[must_use]
     pub fn session_socket(&self) -> portia_sql_types::SqlSessionSocket {
         use portia_sql_types::SessionAccessMode::{ReadOnly, ReadWrite};
@@ -151,6 +161,7 @@ impl LiveSqlSessionDriver {
                 ReadWrite
             },
             caller: self.caller,
+            current_date: self.current_date,
         }
     }
 
@@ -225,6 +236,7 @@ impl LiveSqlSessionDriver {
         Ok(Self {
             backend,
             caller: Default::default(),
+            current_date: None,
             oneshot_interrupt: Arc::new(AtomicBool::new(false)),
             db_version: 0,
             last_sqlite_data_version,

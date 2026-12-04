@@ -36,8 +36,12 @@ impl SqlSessionSocket {
             InteractionChannel::HumanColleague => "colleague session",
             InteractionChannel::SubagentIpc => "subagent IPC",
         };
+        let date_clause = match self.current_date {
+            Some(date) => format!(", date: {date}"),
+            None => String::new(),
+        };
         let env_descriptor = format!(
-            "{dialect}, {}, {caller} (live database connected, schema undisclosed)",
+            "{dialect}, {}, {caller}{date_clause} (live database connected, schema undisclosed)",
             self.access.wire_label()
         );
         let modes = self
@@ -51,12 +55,14 @@ impl SqlSessionSocket {
                         "SELECT query on probed tables (also to verify a committed Write)"
                     }
                     Mode::Write => "INSERT, UPDATE, or DELETE on probed tables when read-write",
-                    Mode::Ask => "one concise question when user intent or target is ambiguous",
+                    Mode::Ask => {
+                        "one concise question to the caller when intent, column choice, or scope is ambiguous"
+                    }
                     Mode::Abstain => {
-                        "brief reason when blocked (read-only, FK/constraint, or missing target)"
+                        "refuse only when blocked by read-only access, FK/CHECK constraint, or operator veto"
                     }
                     Mode::Result => {
-                        "RETURN rows, RETURN empty, or JSON once Read verifies the answer"
+                        "RETURN rows, RETURN empty (when Read returns 0 matching rows), or JSON once Read verifies the answer"
                     }
                 };
                 ModeAffordanceSpec {
@@ -80,7 +86,7 @@ impl SqlSessionSocket {
 impl SessionAffordanceTemplate {
     fn system_envelope(&self) -> String {
         let mut wire = format!(
-            "<|im_start|>system\nenv: {}.\nEmit one [MODE: <Mode>], Plan: <one concise line>, and action block per turn (each returns <tool_response>; Hold and Result complete the task):",
+            "<|im_start|>system\nenv: {}.\nEmit one [MODE: <Mode>], Plan: <concise English intent>, and action block per turn:",
             self.env_descriptor
         );
         for spec in &self.modes {
@@ -97,58 +103,90 @@ impl SessionAffordanceTemplate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::IsoDate;
+
+    #[test]
+    fn iso_date_validates_calendar_bounds_and_unix_epochs() {
+        assert_eq!(IsoDate::from_unix_seconds(0), IsoDate::new(1970, 1, 1));
+        assert_eq!(
+            IsoDate::from_unix_seconds(1_767_225_600),
+            IsoDate::new(2026, 1, 1)
+        );
+        assert_eq!("2024-02-29".parse::<IsoDate>().ok(), IsoDate::new(2024, 2, 29));
+        for bad in ["2026-02-29", "2026-13-01", "2026-00-10", "2026-11-31", "2026-1-03", "+026-11-03"] {
+            assert!(bad.parse::<IsoDate>().is_err(), "accepted invalid date {bad:?}");
+        }
+        assert!(IsoDate::today_utc().is_some());
+    }
 
     #[test]
     fn sql_socket_lists_the_loaded_modes_and_authenticates_every_byte() {
+        let sample_date = IsoDate::new(2026, 11, 3).unwrap();
         for dialect in SqlDialectKind::ALL {
             for caller in InteractionChannel::ALL {
                 for access in [SessionAccessMode::ReadOnly, SessionAccessMode::ReadWrite] {
-                    let socket = SqlSessionSocket {
-                        dialect,
-                        access,
-                        caller,
-                    };
-                    let table = socket.affordance_template();
-                    let wire = socket.system_envelope();
-                    let writable = !access.is_read_only();
-                    assert_eq!(table.modes.len(), if writable { 6 } else { 5 });
-                    let labels: Vec<_> =
-                        table.modes.iter().map(|spec| spec.mode.as_str()).collect();
-                    let expected: &[&str] = if writable {
-                        &["Probe", "Read", "Write", "Ask", "Hold", "Result"]
-                    } else {
-                        &["Probe", "Read", "Ask", "Hold", "Result"]
-                    };
-                    assert_eq!(labels, expected);
-                    assert_eq!(
-                        table.modes.iter().any(|spec| spec.mode == Mode::Write),
-                        writable
-                    );
-                    assert_eq!(wire.matches("[MODE: <Mode>]").count(), 1);
-                    assert_eq!(wire.lines().nth(2).unwrap(),
-                        "Emit one [MODE: <Mode>], Plan: <one concise line>, and action block per turn (each returns <tool_response>; Hold and Result complete the task):"
-                    );
-                    assert_eq!(wire.contains("\n- Write:"), writable);
-                    assert_eq!(
-                        wire.contains(" (also to verify a committed Write)"),
-                        writable
-                    );
-                    let tail = "<|im_start|>user\n雪\n<|im_end|>\n";
-                    assert_eq!(
-                        SqlSessionSocket::strip_system_envelope(&(wire.clone() + tail)),
-                        Some((socket, tail))
-                    );
-                    for forged in [
-                        wire.replace("unknown schema", "known schema"),
-                        wire.replace("- Hold:", "- Abstain:"),
-                        wire.replace("each returns", "Read returns"),
-                        wire.replace("<|im_end|>\n", "\n<|im_end|>\n"),
-                        format!(
-                            "{}<|im_end|>\n",
-                            wire.lines().take(2).collect::<Vec<_>>().join("\n")
-                        ),
-                    ] {
-                        assert_eq!(SqlSessionSocket::strip_system_envelope(&forged), None);
+                    for current_date in [None, Some(sample_date)] {
+                        let socket = SqlSessionSocket {
+                            dialect,
+                            access,
+                            caller,
+                            current_date,
+                        };
+                        let table = socket.affordance_template();
+                        let wire = socket.system_envelope();
+                        let writable = !access.is_read_only();
+                        assert_eq!(table.modes.len(), if writable { 6 } else { 5 });
+                        let labels: Vec<_> =
+                            table.modes.iter().map(|spec| spec.mode.as_str()).collect();
+                        let expected: &[&str] = if writable {
+                            &["Probe", "Read", "Write", "Ask", "Hold", "Result"]
+                        } else {
+                            &["Probe", "Read", "Ask", "Hold", "Result"]
+                        };
+                        assert_eq!(labels, expected);
+                        assert_eq!(
+                            table.modes.iter().any(|spec| spec.mode == Mode::Write),
+                            writable
+                        );
+                        assert_eq!(
+                            wire.contains(", date: 2026-11-03 (live database connected"),
+                            current_date.is_some()
+                        );
+                        assert!(!wire.contains("missing target"));
+                        assert!(!wire.contains("Hold and Result complete the task"));
+                        assert_eq!(wire.matches("[MODE: <Mode>]").count(), 1);
+                        assert_eq!(
+                            wire.lines().nth(2).unwrap(),
+                            "Emit one [MODE: <Mode>], Plan: <concise English intent>, and action block per turn:"
+                        );
+                        assert_eq!(wire.contains("\n- Write:"), writable);
+                        assert_eq!(
+                            wire.contains(" (also to verify a committed Write)"),
+                            writable
+                        );
+                        let json = serde_json::to_value(socket).unwrap();
+                        assert_eq!(json.get("current_date").is_some(), current_date.is_some());
+                        assert_eq!(serde_json::from_value::<SqlSessionSocket>(json).unwrap(), socket);
+                        let tail = "<|im_start|>user\n雪\n<|im_end|>\n";
+                        assert_eq!(
+                            SqlSessionSocket::strip_system_envelope(&(wire.clone() + tail)),
+                            Some((socket, tail))
+                        );
+                        for forged in [
+                            wire.replace("unknown schema", "known schema"),
+                            wire.replace("- Hold:", "- Abstain:"),
+                            wire.replace("concise English intent", "one concise line"),
+                            wire.replace("2026-11-03", "2026-02-29"),
+                            wire.replace("<|im_end|>\n", "\n<|im_end|>\n"),
+                            format!(
+                                "{}<|im_end|>\n",
+                                wire.lines().take(2).collect::<Vec<_>>().join("\n")
+                            ),
+                        ] {
+                            if forged != wire {
+                                assert_eq!(SqlSessionSocket::strip_system_envelope(&forged), None);
+                            }
+                        }
                     }
                 }
             }

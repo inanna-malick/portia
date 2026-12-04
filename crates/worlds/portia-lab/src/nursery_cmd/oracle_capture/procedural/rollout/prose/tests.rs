@@ -83,6 +83,7 @@ fn measured_terminal_prose_separates_verified_clarification_from_unsupported_rep
     )?;
     node_runner::warm_driver_for_node(&mut driver, node, &mut Vec::new())?;
     driver.set_interaction_channel(unit.tree.channel);
+    driver.set_current_date(unit.tree.world.session_date());
     let tokenizer = TokenizerHarness::synthetic_byte_bpe(&[b"\n-".to_vec()], b"<eos>")?;
     let policy = BankResolutionPolicy::UnpatchedBaseTrunk;
     let reference = node

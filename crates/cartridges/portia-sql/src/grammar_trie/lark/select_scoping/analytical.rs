@@ -450,7 +450,7 @@ pub(super) fn emit_analytical_select(
         ("def", "anal_body_rel"),
     ] {
         let prefix = format!("anal_{scope}_");
-        let family = if matches!(scope, "base" | "named") {
+        let family = if matches!(scope, "base" | "named" | "derived" | "derived_compound") {
             "physical"
         } else {
             "anal"
@@ -458,11 +458,12 @@ pub(super) fn emit_analytical_select(
         let predicate = format!("{family}_sc_expr");
         let using = if has_catalog_columns { " | anal_using" } else { "" };
         let filter = format!("K_WHERE {predicate}");
-        let (group_key, order_key) = if scope == "base" {
-            ("physical_group_key", "physical_order_key")
-        } else {
-            ("anal_sc_proj_expr", "anal_ordering_term")
-        };
+        let (group_key, order_key) =
+            if matches!(scope, "base" | "derived" | "derived_compound") {
+                ("physical_group_key", "physical_order_key")
+            } else {
+                ("anal_sc_proj_expr", "anal_ordering_term")
+            };
         let group =
             format!("K_GROUP K_BY {group_key} ( \",\" {group_key} )* ( K_HAVING {family}_expr )?");
         let order = format!("K_ORDER K_BY {order_key} ( \",\" {order_key} )*");
@@ -527,7 +528,7 @@ pub(super) fn emit_analytical_select(
                 "anal_def_aggregate",
                 "( anal_def_scalar | anal_def_aggregate )",
             )
-        } else if matches!(scope, "base" | "named") {
+        } else if matches!(scope, "base" | "named" | "derived" | "derived_compound") {
             (
                 "physical_sc_res_col",
                 "physical_agg_res_col",
@@ -544,9 +545,13 @@ pub(super) fn emit_analytical_select(
             } else {
                 &source
             };
-            // These lists end before FROM. All three open analytical scopes
-            // use identical scalar, aggregate and neutral fields.
-            let fields = if scope == "base" { "anal_base_" } else { "anal_body_" };
+            // These lists end before FROM. Outer base and derived scopes stay
+            // bound to physical catalog columns; only CTE bodies open `anal_`.
+            let fields = if matches!(scope, "base" | "derived" | "derived_compound") {
+                "anal_base_"
+            } else {
+                "anal_body_"
+            };
             if matches!(scope, "body" | "base") {
                 let _ = writeln!(out, "{fields}neutral: ( literal_value | {family}_sc_query_scalar ) col_alias_opt");
                 for (class, item) in [("sc", scalar), ("agg", aggregate)] {

@@ -125,7 +125,9 @@ AW_PROJECTED_FIELD: SCHEMA_TABLE_IDENT /[ \n]?\.[ \n]?/ ( IDENTIFIER | QUOTED_ID
         let (ending, constraint) = match key {
             "joined" => ("ar", "wide_anal_repeat_on"),
             "distinct" => ("at", "wide_anal_join_on"),
-            "alias" | "bare" | "phys" | "one" => ("ap", "wide_anal_phys_on"),
+            "alias" | "bare" | "phys" | "one" | "derived" | "derived_compound" => {
+                ("ap", "wide_anal_phys_on")
+            }
             "inner" => ("wi", "wide_anal_inner_on"),
             _ => ("aw", "wide_anal_on"),
         };
@@ -513,9 +515,9 @@ fn emit_compact_hops(out: &mut String, relations: &[CompiledReadRelationSpec]) {
     let _ = writeln!(out, "aw_join_op::_: ( JOIN_OP aw_next_source::set_bit({WITH_ON}) ) %if {all} | ( CROSS_JOIN aw_next_source::clear_bit({WITH_ON}) ) %if ne([{SOURCE_BIT}:{NEED_ALIAS}], 3)");
     let _ = writeln!(out, "aw_after_alias::_: aw_after::clear_bit({NEED_ALIAS}) %if {all}\naw_after::_: ( aw_join_check::_ aw_resume::_ ) %if bit_set({WITH_ON}) | aw_resume::_ %if bit_clear({WITH_ON})");
     let styles = [
-        ("aw", format!("and(gt([{SOURCE_BIT}:{NEED_ALIAS}], 0), lt([{SOURCE_BIT}:{NEED_ALIAS}], 3))")),
+        ("aw", format!("eq([{SOURCE_BIT}:{NEED_ALIAS}], 1)")),
         ("wi", format!("eq([{SOURCE_BIT}:{NEED_ALIAS}], 3)")),
-        ("ap", format!("and(eq([{SOURCE_BIT}:{NEED_ALIAS}], 0), bit_clear({NEED_JOIN}))")),
+        ("ap", format!("or(eq([{SOURCE_BIT}:{NEED_ALIAS}], 2), and(eq([{SOURCE_BIT}:{NEED_ALIAS}], 0), bit_clear({NEED_JOIN})))")),
         ("at", distinct),
         ("ar", format!("and(eq([{SOURCE_BIT}:{NEED_ALIAS}], 0), and(bit_set({NEED_JOIN}), ge([{END_BIT}:{SOURCE_BIT}], 3)))")),
     ];

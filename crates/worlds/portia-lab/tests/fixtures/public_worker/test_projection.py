@@ -141,8 +141,13 @@ class PublicProjection(unittest.TestCase):
     def test_socket_requires_exact_mode_table(self):
         session = PublicSession()
         socket = sql_socket_envelope("sqlite3", "read-only", "colleague session")
-        self.assertIn("Emit one [MODE: <Mode>], Plan: <one concise line>, and action block per turn (each returns <tool_response>; "
-                      "Hold and Result complete the task):\n", socket)
+        self.assertIn("Emit one [MODE: <Mode>], Plan: <concise English intent>, and action block per turn:\n", socket)
+        dated = sql_socket_envelope("sqlite3", "read-write", "colleague session", "2026-11-03")
+        session.prefill(HARNESS, dated)
+        self.assertEqual(session.environment["current_date"], "2026-11-03")
+        for forged_date in ("2026-02-29", "2026-13-01", "٢٠٢٦-١١-٠٣"):
+            session.prefill(HARNESS, dated.replace("2026-11-03", forged_date))
+            self.assertIsNone(session.environment)
         session.prefill(HARNESS, socket.replace("- Read:", "- Write:"))
         self.assertIsNone(session.environment)
         session.prefill(HARNESS, socket)

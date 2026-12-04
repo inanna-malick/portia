@@ -582,11 +582,11 @@ mod tests {
     fn calibration_history_stays_within_one_sql_socket() {
         use portia_sql_types::{InteractionChannel, SessionAccessMode, SqlDialectKind, SqlSessionSocket};
 
-        let socket = SqlSessionSocket {
-            caller: InteractionChannel::HumanColleague,
-            dialect: SqlDialectKind::Sqlite,
-            access: SessionAccessMode::ReadWrite,
-        };
+        let socket = SqlSessionSocket::new(
+            SqlDialectKind::Sqlite,
+            SessionAccessMode::ReadWrite,
+            InteractionChannel::HumanColleague,
+        );
         let prompt = |socket| CalibrationHistoryEntry::SqlUserPrompt {
             prompt: "Inspect accounts.".into(),
             socket,

@@ -1028,11 +1028,11 @@ fn sql_task_prefix_matches_live_coalgebra_and_fails_closed_on_mismatched_tape() 
         drive_episode_sync, replay_episode_from_tape, EpisodeReplayTape, EpisodeStep,
         EpistemicDomainEnv,
     };
-    let socket = SqlSessionSocket {
-        dialect: SqlDialectKind::Sqlite,
-        access: SessionAccessMode::ReadOnly,
-        caller: InteractionChannel::SubagentIpc,
-    };
+    let socket = SqlSessionSocket::new(
+        SqlDialectKind::Sqlite,
+        SessionAccessMode::ReadOnly,
+        InteractionChannel::SubagentIpc,
+    );
     for reset_policy in [
         SessionResetPolicy::ResetModelAndEnvSession,
         SessionResetPolicy::ResetKvPreserveDbSession,

@@ -485,6 +485,7 @@ fn measured_rollout_settled_ask_and_abstain_require_their_own_public_sqlite_witn
                 portia_sql::DbTarget::SqliteFile(pre.clone()), node_runner::node_write_policy(node),
             )?;
             driver.set_interaction_channel(tree.channel);
+            driver.set_current_date(tree.world.session_date());
             let mut history = Vec::new();
             for step in &node.reference_steps[..index] {
                 let (action, wire, _) = super::super::apply_driver_effect(&mut driver, step)?;

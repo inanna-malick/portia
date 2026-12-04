@@ -993,8 +993,8 @@ class TestBranchTreeXray(unittest.TestCase):
         ep["nodes"][2]["verdict"] = {"failed": {"failure": {"aborted": {"reason": "repeated_turn"}}}}
 
         rec_ro = reconstruct_node_lineage_spans(ep, 1, stop_before_turn=0)
-        self.assertIn("Emit one [MODE: <Mode>], Plan: <one concise line>, and action block per turn (each returns <tool_response>; "
-                      "Hold and Result complete the task):\n", rec_ro["full_wire_text"])
+        self.assertIn("Emit one [MODE: <Mode>], Plan: <concise English intent>, and action block per turn:\n",
+                      rec_ro["full_wire_text"])
         self.assertEqual(rec_ro["wire_style"], "post_think_direct")
         self.assertEqual(rec_ro["wire_provenance"], "inferred_from_compact_turns")
         self.assertEqual(rec_ro["spans"][0].text, sql_socket_envelope("sqlite3", "read-only", "colleague session"))

@@ -22,7 +22,11 @@ pub const POST_THINK_TURN_OPEN_PREFILL: &str = "<|im_start|>assistant\n<think>\n
 pub const POST_THINK_MODE_OPEN_FRAMING: &str = "\n\n[MODE:";
 pub const POST_MODE_FRAMING: &str = "\nPlan:";
 pub const TURN_CLOSE_SUFFIX: &str = "<|im_end|>\n";
-pub const PLAN_BODY_SINGLE_LINE_LARK: &str = "start: / [^\\r\\n]*[^ \\t\\r\\n][^\\r\\n]{2,}\\n/";
+pub const PLAN_BODY_SINGLE_LINE_LARK: &str = concat!(
+    "start: PLAN_LINE\n",
+    "PLAN_LINE: / [^\\r\\n`]*[^ \\t\\r\\n`][^\\r\\n`]{2,}\\n/",
+    " & ~/[ \\t]*(?:SELECT|SHOW|DESCRIBE|INSERT|UPDATE|DELETE|WITH|RETURN)[ \\t][^\\r\\n]*\\n/",
+);
 
 /// Canonical assistant-turn wire framing for `Qwen3` / `Qwen3.5` ChatML checkpoints.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]

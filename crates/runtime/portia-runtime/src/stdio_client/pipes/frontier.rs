@@ -321,7 +321,7 @@ fn run_live(
         let Some(first) = pending.first() else {
             continue;
         };
-        let deadline = first.submitted + window;
+        let deadline = first.submitted.max(Instant::now()) + window;
         while pending.len() < limit {
             // Drain already-queued commands first. Sleep inside the gather window only
             // while at least one actively decoding span has not yet submitted its step.
@@ -744,5 +744,65 @@ mod tests {
             rx.recv_timeout(Duration::from_secs(2)).unwrap(),
             LiveGatherTransport::Stdio
         );
+    }
+
+    #[test]
+    fn queued_submission_during_inflight_dispatch_gets_fresh_gather_window() {
+        let (tx, rx) = mpsc::channel();
+        let (dispatched, observed) = mpsc::channel();
+        let (reply, _) = mpsc::channel();
+        let runner = std::thread::spawn(move || {
+            run_live(2, Duration::from_millis(50), &rx, |pending| {
+                dispatched
+                    .send(pending.into_iter().map(|s| s.job).collect::<Vec<_>>())
+                    .unwrap();
+            });
+        });
+
+        // Simulate Job 1 queueing its step 200ms earlier while Job 0 was in an in-flight forward pass,
+        // with both jobs now active when `run_live` begins gathering the next batch.
+        tx.send(Command::Active(0)).unwrap();
+        tx.send(Command::Active(1)).unwrap();
+        tx.send(Command::Request(Box::new(Submission {
+            job: 1,
+            submitted: Instant::now() - Duration::from_millis(200),
+            lane: FrontierSlotRequest {
+                kv_slot: "nursery.1.default".into(),
+                request: WorkerRequest::ConsumeToken {
+                    bank: portia_core::CartridgeBank::Base,
+                    pen: portia_core::PenOwner::PayloadPen,
+                    token_id: 43,
+                    capture_layers: Vec::new(),
+                    capture_sites: Vec::new(),
+                    capture_residual: false,
+                },
+            },
+            reply: reply.clone(),
+        })))
+        .unwrap();
+
+        // Must wait for active peer Job 0 instead of expiring immediately on stale `first.submitted`.
+        assert!(observed.recv_timeout(Duration::from_millis(10)).is_err());
+        tx.send(Command::Request(Box::new(Submission {
+            job: 0,
+            submitted: Instant::now(),
+            lane: FrontierSlotRequest {
+                kv_slot: "nursery.0.default".into(),
+                request: WorkerRequest::ConsumeToken {
+                    bank: portia_core::CartridgeBank::Base,
+                    pen: portia_core::PenOwner::PayloadPen,
+                    token_id: 43,
+                    capture_layers: Vec::new(),
+                    capture_sites: Vec::new(),
+                    capture_residual: false,
+                },
+            },
+            reply,
+        })))
+        .unwrap();
+        assert_eq!(observed.recv_timeout(Duration::from_secs(1)).unwrap(), vec![1, 0]);
+
+        drop(tx);
+        runner.join().unwrap();
     }
 }
