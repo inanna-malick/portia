@@ -90,17 +90,6 @@ pub fn build_initial_prompt<E: crate::EpistemicDomainEnv + ?Sized>(
     Ok(socket + &format_user_prompt_envelope(user_prompt))
 }
 
-/// Build a follow-up ChatML user prompt for stateful multi-prompt REPL, TUI, or RPC sessions.
-pub fn build_followup_prompt<E: crate::EpistemicDomainEnv + ?Sized>(
-    env: &E,
-    user_prompt: &str,
-) -> Result<String> {
-    Ok(format_task_user_prompt_envelope(
-        user_prompt,
-        changed_access(env.sql_session_socket(), env.last_disclosed_access()),
-    ))
-}
-
 /// Planned `HarnessPen` task-entry prefill span.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlannedPrefillSpan {
@@ -115,49 +104,19 @@ pub struct PlannedPrefillSpan {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TaskPromptPart {
     Socket(portia_sql_types::SqlSessionSocket),
-    Prompt {
-        segment: PrefillSegmentKind,
-        access_change: Option<portia_sql_types::SessionAccessMode>,
-    },
+    Prompt(PrefillSegmentKind),
 }
 
 impl PlannedPrefillSpan {
     pub fn kind(&self, turn_index: usize) -> EpisodeSpanKind {
         match self.part {
             TaskPromptPart::Socket(socket) => {
-                EpisodeSpanKind::EnvironmentSocket { turn_index, socket }
+                EpisodeSpanKind::EnvironmentSocket { turn_index: 0, socket }
             }
-            TaskPromptPart::Prompt {
-                segment,
-                access_change,
-            } => EpisodeSpanKind::UserPromptSegment {
-                turn_index,
-                segment,
-                access_change,
-            },
+            TaskPromptPart::Prompt(segment) => {
+                EpisodeSpanKind::UserPromptSegment { turn_index, segment }
+            }
         }
-    }
-}
-
-fn changed_access(
-    socket: Option<portia_sql_types::SqlSessionSocket>,
-    previous: Option<portia_sql_types::SessionAccessMode>,
-) -> Option<portia_sql_types::SessionAccessMode> {
-    let current = socket?.access;
-    previous.filter(|&old| old != current).map(|_| current)
-}
-
-/// Frame a user turn with any physical change in access disclosed before the user text.
-pub fn format_task_user_prompt_envelope(
-    user_prompt: &str,
-    transition: Option<portia_sql_types::SessionAccessMode>,
-) -> String {
-    match transition {
-        Some(access) => format_user_prompt_envelope(&format!(
-            "env: access changed to {}.\n{user_prompt}",
-            access.wire_label()
-        )),
-        None => format_user_prompt_envelope(user_prompt),
     }
 }
 
@@ -168,7 +127,7 @@ pub fn partition_user_prompt_prefill_spans(
     initial_disposition: KvPrefillDisposition,
     bank_policy: &BankResolutionPolicy,
 ) -> Vec<PlannedPrefillSpan> {
-    partition_task_prompt_prefill_spans(user_prompt, initial_disposition, bank_policy, None, None)
+    partition_task_prompt_prefill_spans(user_prompt, initial_disposition, bank_policy, None)
 }
 
 /// Compute the exact byte and bank boundaries at a task entry, shared by live, replay and capture.
@@ -177,22 +136,13 @@ pub fn partition_task_prompt_prefill_spans(
     initial_disposition: KvPrefillDisposition,
     bank_policy: &BankResolutionPolicy,
     socket: Option<portia_sql_types::SqlSessionSocket>,
-    previous_access: Option<portia_sql_types::SessionAccessMode>,
 ) -> Vec<PlannedPrefillSpan> {
     let cold = initial_disposition.should_reset_kv();
-    let transition = if cold {
-        None
-    } else {
-        changed_access(socket, previous_access)
-    };
-    let envelope = format_task_user_prompt_envelope(user_prompt, transition);
+    let envelope = format_user_prompt_envelope(user_prompt);
     let user_bank = CartridgeBank::PrefillSegment(PrefillSegmentKind::User);
     let resolved_bank = bank_policy.resolve(user_bank);
     let mut parts = vec![PlannedPrefillSpan {
-        part: TaskPromptPart::Prompt {
-            segment: PrefillSegmentKind::User,
-            access_change: transition,
-        },
+        part: TaskPromptPart::Prompt(PrefillSegmentKind::User),
         requested_bank: user_bank,
         resolved_bank,
         kv_disposition: initial_disposition,
@@ -223,7 +173,7 @@ mod task_prompt_tests {
     use portia_sql_types::{InteractionChannel, SessionAccessMode, SqlDialectKind, SqlSessionSocket};
 
     #[test]
-    fn sql_socket_and_access_transition_are_exactly_once() {
+    fn sql_socket_is_emitted_only_at_reset() {
         use SessionAccessMode::{ReadOnly, ReadWrite};
         let policy = BankResolutionPolicy::AllRequestedMounted;
         for caller in InteractionChannel::ALL {
@@ -234,27 +184,28 @@ mod task_prompt_tests {
                         dialect,
                         access,
                     };
-                    let flipped = if access == ReadOnly {
-                        ReadWrite
-                    } else {
-                        ReadOnly
-                    };
                     let prompt = "<schema>t(x)</schema> Write it.";
                     let cold = partition_task_prompt_prefill_spans(
                         prompt,
                         KvPrefillDisposition::ResetSessionKv,
                         &policy,
                         Some(socket),
-                        Some(flipped),
                     );
                     assert_eq!(
-                        cold[0].kind(0),
+                        cold[0].kind(3),
                         EpisodeSpanKind::EnvironmentSocket {
                             turn_index: 0,
                             socket
                         }
                     );
                     assert_eq!(cold.len(), 2);
+                    assert_eq!(
+                        cold[1].kind(3),
+                        EpisodeSpanKind::UserPromptSegment {
+                            turn_index: 3,
+                            segment: PrefillSegmentKind::User,
+                        }
+                    );
                     assert_eq!(cold[1].text, format_user_prompt_envelope(prompt));
                     assert_eq!(cold[0].requested_bank, CartridgeBank::Base);
                     assert_eq!(cold[0].kv_disposition, KvPrefillDisposition::ResetSessionKv);
@@ -270,42 +221,32 @@ mod task_prompt_tests {
                         wire,
                         socket.system_envelope() + &format_user_prompt_envelope(prompt)
                     );
-                    let historical = wire.replace("(<sql> tool connected, schema undisclosed)", "(schema undisclosed)");
-                    assert_ne!(wire, historical);
                     let user_envelope = format_user_prompt_envelope(prompt);
-                    for archived in [&wire, &historical] {
-                        assert_eq!(SqlSessionSocket::strip_system_envelope(archived), Some((socket, user_envelope.as_str())));
-                        crate::calibration::validate_alternating_chatml_roles(archived).unwrap();
-                    }
-                    let forged = wire.replace("tool connected", "tool selects accounts");
+                    assert_eq!(
+                        SqlSessionSocket::strip_system_envelope(&wire),
+                        Some((socket, user_envelope.as_str()))
+                    );
+                    crate::calibration::validate_alternating_chatml_roles(&wire).unwrap();
+                    let forged = wire.replacen("- Read: ", "- Invented: ", 1);
+                    assert_ne!(forged, wire);
                     assert!(SqlSessionSocket::strip_system_envelope(&forged).is_none());
                     assert!(crate::calibration::validate_alternating_chatml_roles(&forged).is_err());
-                    for previous in [access, flipped] {
-                        let warm = partition_task_prompt_prefill_spans(
-                            prompt,
-                            KvPrefillDisposition::PreserveStatefulSessionKv,
-                            &policy,
-                            Some(socket),
-                            Some(previous),
-                        );
-                        assert_eq!(warm.len(), 1);
-                        let change = (previous != access).then_some(access);
-                        assert_eq!(
-                            warm[0].kind(3),
-                            EpisodeSpanKind::UserPromptSegment {
-                                turn_index: 3,
-                                segment: PrefillSegmentKind::User,
-                                access_change: change
-                            }
-                        );
-                        let wire: String = warm.iter().map(|p| p.text.as_str()).collect();
-                        assert_eq!(wire, format_task_user_prompt_envelope(prompt, change));
-                        assert_eq!(
-                            wire.matches("env: access changed to ").count(),
-                            usize::from(change.is_some())
-                        );
-                        assert!(!wire.contains("<|im_start|>system"));
-                    }
+
+                    let warm = partition_task_prompt_prefill_spans(
+                        prompt,
+                        KvPrefillDisposition::PreserveStatefulSessionKv,
+                        &policy,
+                        Some(socket),
+                    );
+                    assert_eq!(warm.len(), 1);
+                    assert_eq!(
+                        warm[0].kind(3),
+                        EpisodeSpanKind::UserPromptSegment {
+                            turn_index: 3,
+                            segment: PrefillSegmentKind::User,
+                        }
+                    );
+                    assert_eq!(warm[0].text, user_envelope);
                 }
             }
         }

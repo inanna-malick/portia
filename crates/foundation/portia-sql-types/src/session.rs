@@ -174,14 +174,11 @@ pub struct SqlSessionSocket {
     pub caller: InteractionChannel,
 }
 
-const SQL_TOOL_NOTICE: &str = " (<sql> tool connected, schema undisclosed)";
-
 impl SqlSessionSocket {
     /// Match only the finite, physical Byte-0 descriptor grammar.
     pub fn strip_system_envelope(wire: &str) -> Option<(Self, &str)> {
-        let (line, suffix) = wire.strip_prefix("<|im_start|>system\nenv: ")?.split_once(".<|im_end|>\n")?;
-        let descriptor = line.strip_suffix(SQL_TOOL_NOTICE)
-            .or_else(|| line.strip_suffix(" (schema undisclosed)"))?;
+        let (line, _) = wire.strip_prefix("<|im_start|>system\nenv: ")?.split_once('\n')?;
+        let (descriptor, _) = line.split_once(" (")?;
         let (dialect, tail) = descriptor.split_once(", ")?;
         let (access, caller) = tail.split_once(", ")?;
         let dialect = match dialect {
@@ -200,30 +197,8 @@ impl SqlSessionSocket {
             "subagent IPC" => InteractionChannel::SubagentIpc,
             _ => return None,
         };
-        Some((
-            Self {
-                dialect,
-                access,
-                caller,
-            },
-            suffix,
-        ))
-    }
-
-    #[must_use]
-    pub fn system_envelope(self) -> String {
-        let dialect = match self.dialect {
-            SqlDialectKind::Sqlite => "sqlite3",
-            other => other.as_str(),
-        };
-        let caller = match self.caller {
-            InteractionChannel::HumanColleague => "colleague session",
-            InteractionChannel::SubagentIpc => "subagent IPC",
-        };
-        format!(
-            "<|im_start|>system\nenv: {dialect}, {}, {caller}{SQL_TOOL_NOTICE}.<|im_end|>\n",
-            self.access.wire_label()
-        )
+        let socket = Self { dialect, access, caller };
+        Some((socket, wire.strip_prefix(&socket.system_envelope())?))
     }
 }
 

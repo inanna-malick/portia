@@ -81,14 +81,6 @@ impl<
                     self.span_kind = kind;
                     return Ok(EpisodeStep::Prefill { req, cont: self });
                 }
-                if matches!(
-                    self.ledger.spans.last().map(|s| &s.kind),
-                    Some(EpisodeSpanKind::UserPromptSegment { .. })
-                ) {
-                    if let Some(socket) = self.env_state.sql_session_socket() {
-                        self.env_state.record_disclosed_access(socket.access);
-                    }
-                }
                 open_next_turn_or_complete(self.env_state, self.ledger)
             }
         }

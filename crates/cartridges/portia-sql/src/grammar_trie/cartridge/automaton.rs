@@ -37,19 +37,7 @@ impl<'a> CatalogDiscovery<'a> {
     }
 }
 
-/// Whether the live SQL session can be mutated at all.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SessionMutability {
-    ReadOnly,
-    ReadWrite,
-}
-
-impl SessionMutability {
-    #[must_use]
-    pub const fn is_read_only(self) -> bool {
-        matches!(self, Self::ReadOnly)
-    }
-}
+pub use portia_sql_types::SessionAccessMode as SessionMutability;
 
 /// How far discovery has advanced within the current task.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -484,25 +472,16 @@ impl EpistemicSqlGrammarCartridge<'_> {
 impl portia_core::relay::PayloadGrammarAutomaton for EpistemicSqlGrammarCartridge<'_> {
     fn legal_modes(&self) -> Vec<portia_core::Mode> {
         use portia_core::Mode;
-        let mut modes = Vec::with_capacity(6);
-        if self.probe_available() {
-            modes.push(Mode::Probe);
-        }
-        if self.read_legal() {
-            modes.push(Mode::Read);
-        }
-        if self.ask_available() {
-            modes.push(Mode::Ask);
-        }
-        if self.write_legal() {
-            modes.push(Mode::Write);
-        }
-        if self.result_legal() {
-            modes.push(Mode::Result);
-        }
-        if self.abstain_legal() {
-            modes.push(Mode::Abstain);
-        }
+        let mut modes: Vec<_> = self.mutability.loaded_modes().filter(|mode| match mode {
+            Mode::Probe => self.probe_available(),
+            Mode::Read => self.read_legal(),
+            Mode::Ask => self.ask_available(),
+            Mode::Write => self.write_legal(),
+            Mode::Result => self.result_legal(),
+            Mode::Abstain => self.abstain_legal(),
+        }).collect();
+        // The router's slot order is independent of the order of the socket bullets.
+        modes.sort_unstable();
         modes
     }
 

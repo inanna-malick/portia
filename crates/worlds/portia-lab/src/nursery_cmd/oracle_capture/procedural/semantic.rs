@@ -5,9 +5,7 @@ use portia_compiler::cartridge_compile::gpu_fit::{
     EvidenceFold, EvidenceRole, EvidenceRow, FitEvidence, FitProgram, FitReceiver,
     PhysicalFitHistories, SemanticControlHistories, SemanticTwin,
 };
-use portia_sql::recipes::{
-    ClipboardPulse, LoweredSqlCircuitPlan, SqlMeasurementDuty, SqlObligation,
-};
+use portia_sql::recipes::{ClipboardPulse, LoweredSqlCircuitPlan, SqlMeasurementDuty};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Trusted physical decisions and the actual ordinal of each event on their tape.
@@ -23,15 +21,12 @@ struct Sources<'a> {
 fn ordinal(
     events: &BTreeMap<String, Vec<usize>>,
     sensor: &str,
-    tapes: &PhysicalFitHistories,
-    role: Option<EvidenceRole>,
 ) -> Result<Option<usize>> {
     let mut iter = events
         .get(sensor)
         .into_iter()
         .flatten()
-        .copied()
-        .filter(|&i| role.is_none_or(|role| role == tapes.tapes[i].role));
+        .copied();
     let first = iter.next();
     ensure!(
         iter.next().is_none(),
@@ -125,12 +120,12 @@ fn record_pair(
     src: &Sources<'_>,
     arms: [&BTreeMap<String, Vec<usize>>; 2],
 ) -> Result<()> {
-    let ids = |sensor: &str, source: &PhysicalFitHistories| -> Result<Option<[usize; 2]>> {
-        let a = ordinal(arms[0], sensor, source, None)?;
-        let b = ordinal(arms[1], sensor, source, None)?;
+    let ids = |sensor: &str| -> Result<Option<[usize; 2]>> {
+        let a = ordinal(arms[0], sensor)?;
+        let b = ordinal(arms[1], sensor)?;
         Ok(a.zip(b).map(|(a, b)| [a, b]))
     };
-    if let Some([a, b]) = ids(src.read, source)? {
+    if let Some([a, b]) = ids(src.read)? {
         add_sensor(source, out, src.read, a, b)?;
         if source.tapes[a].role != source.tapes[b].role {
             add_twin(
@@ -141,7 +136,7 @@ fn record_pair(
             )?;
         }
     }
-    if let (Some(latches), Some(clears)) = (ids(src.latch, source)?, ids(src.discharge, source)?) {
+    if let (Some(latches), Some(clears)) = (ids(src.latch)?, ids(src.discharge)?) {
         add_sensor(source, out, src.latch, latches[0], latches[1])?;
         add_sensor(source, out, src.discharge, clears[0], clears[1])?;
         let arm = |source: &mut PhysicalFitHistories, i: usize| -> Result<_> {
@@ -245,46 +240,25 @@ pub(super) fn register(
                 .find_map(|l| {
                     let Some(SqlMeasurementDuty::Clipboard {
                         slot: local,
-                        obligation,
                         pulse: p,
                     }) = &l.duty
                     else {
                         return None;
                     };
                     (symbols.published_id(*local) == Some(*slot) && *p == pulse)
-                        .then_some((*obligation, l.scoped.as_str()))
+                        .then_some(l.scoped.as_str())
                 })
                 .context("authored semantic slot lacks a scoped pulse")
         };
-        let (duty, latch) = port(ClipboardPulse::Latch)?;
         let src = Sources {
-            latch,
-            discharge: port(ClipboardPulse::Discharge)?.1,
-            read: port(ClipboardPulse::Read)?.1,
+            latch: port(ClipboardPulse::Latch)?,
+            discharge: port(ClipboardPulse::Discharge)?,
+            read: port(ClipboardPulse::Read)?,
             close: &close.scoped,
         };
         let mut result = SemanticControlHistories::default();
         for pair in &verified.records {
-            let rows = match duty {
-                SqlObligation::ForeignKeyRestrict => pair.restricted_mutation_rows(),
-                SqlObligation::ReadOnly => match pair.session_access_rows() {
-                    Some(arm) => {
-                        if let Some(writable) = events.get(&arm.read_write) {
-                            let cleared = ordinal(
-                                writable,
-                                src.discharge,
-                                physical,
-                                Some(EvidenceRole::Positive),
-                            )?
-                            .is_some();
-                            ensure!(!cleared || arm.prior.is_read_only(), "writable control discharged without a verified prior read-only state");
-                        }
-                        Some((arm.parent_task_sha256, [arm.read_only, arm.read_write]))
-                    }
-                    None => None,
-                },
-            };
-            if let Some((id, [a, b])) = rows {
+            if let Some((id, [a, b])) = pair.restricted_mutation_rows() {
                 if let (Some(a), Some(b)) = (events.get(&a), events.get(&b)) {
                     record_pair(physical, &mut result, id, &src, [a, b])?;
                 }

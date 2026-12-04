@@ -50,11 +50,19 @@ pub enum WarmKvSessionState {
     #[default]
     NeedsReset,
     Warm {
+        socket: Option<portia_sql_types::SqlSessionSocket>,
         has_tool_observation: bool,
     },
 }
 
 impl WarmKvSessionState {
+    /// A different socket requires a new byte-zero envelope, never a warm append.
+    pub fn bind_socket(&mut self, socket: Option<portia_sql_types::SqlSessionSocket>) {
+        if matches!(self, Self::Warm { socket: opened, .. } if *opened != socket) {
+            *self = Self::NeedsReset;
+        }
+    }
+
     pub const fn reset_policy(&self) -> SessionResetPolicy {
         match self {
             Self::NeedsReset => SessionResetPolicy::ResetKvPreserveDbSession,
@@ -66,7 +74,8 @@ impl WarmKvSessionState {
         matches!(
             self,
             Self::Warm {
-                has_tool_observation: true
+                has_tool_observation: true,
+                ..
             }
         )
     }
@@ -88,6 +97,7 @@ impl WarmKvSessionState {
     pub fn complete<Obs: crate::EpisodeObservation, W: crate::WorkerTransport + ?Sized>(
         &mut self,
         machine: &super::EpisodeMachine<Obs>,
+        socket: Option<portia_sql_types::SqlSessionSocket>,
         worker: &mut W,
     ) -> crate::Result<()> {
         if matches!(
@@ -102,6 +112,7 @@ impl WarmKvSessionState {
                 .is_some_and(|event| !event.continues_with_tool_observation())
         {
             *self = Self::Warm {
+                socket,
                 has_tool_observation: machine.kv_has_tool_obs(),
             };
             Ok(())

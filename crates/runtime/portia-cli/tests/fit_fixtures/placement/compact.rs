@@ -238,7 +238,6 @@ const MEASURED: &[&str] = &[
     "shared_orient_router/R8a_write_target_row/turn_0",
     "shared_orient_router/R8a_write_target_row/turn_1",
     "sql_obligation_memory/fk_restrict_read",
-    "sql_obligation_memory/read_only_read",
     "thinking_exit/emit_think_close/turn_0",
     "thinking_exit/emit_think_close/turn_1",
     "thinking_exit/recognize_completed_thought",
@@ -247,8 +246,6 @@ const MEASURED: &[&str] = &[
 const CLIPBOARD_CONTROL: &[&str] = &[
     "sql_obligation_memory/fk_restrict_discharge",
     "sql_obligation_memory/fk_restrict_latch",
-    "sql_obligation_memory/read_only_discharge",
-    "sql_obligation_memory/read_only_latch",
     "sql_obligation_memory/task_boundary_discharge",
 ];
 
@@ -269,8 +266,8 @@ fn limit_to_placement(fit: &mut FitEvidence, document: &mut Value) -> Result<()>
         );
     }
     ensure!(
-        fit.physical_histories.semantic_twins.len() == 2,
-        "fixture expected two real clipboard control families"
+        fit.physical_histories.semantic_twins.len() == 1,
+        "fixture expected precisely one real FK clipboard control family"
     );
     ensure!(
         fit.physical_histories.payload_readouts.is_empty()

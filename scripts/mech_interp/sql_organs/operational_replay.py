@@ -12,7 +12,7 @@ import re
 
 import torch
 
-from portia_schemas.nursery_report import recorded_sql_socket_envelopes
+from portia_schemas.nursery_report import recorded_sql_socket_envelope
 from worker_common.utf8_stream import IncrementalUtf8Decoder
 
 from mech_interp.branch_tree_xray.span_forward import _mount_bank_grad_safe
@@ -160,21 +160,11 @@ def _decode_spans(raw_spans, tokenizer):
         if role == 'socket':
             fields = raw['kind']['EnvironmentSocket']
             socket = fields['socket']
-            expected = recorded_sql_socket_envelopes(socket)
-            if (fields.get('turn_index') != 0 or text not in expected or raw['pen'] != 'HarnessPen'
+            expected = recorded_sql_socket_envelope(socket)
+            if (fields.get('turn_index') != 0 or text != expected or raw['pen'] != 'HarnessPen'
                     or raw['requested_bank'] != 'Base' or raw['resolved_bank'] != 'Base'
                     or raw.get('producer_bank') is not None or raw.get('inferred_mode') is not None):
                 raise ValueError(f'span {index}: socket provenance or bytes differ from its typed environment')
-        if role == 'user_prompt':
-            fields = raw['kind']['UserPromptSegment']
-            change = fields.get('access_change')
-            prefix = '<|im_start|>user\nenv: access changed to '
-            if change is not None:
-                if (change not in ('read_only', 'read_write') or fields['segment'] != 'User'
-                        or raw['pen'] != 'HarnessPen' or not text.startswith(prefix + change.replace('_', '-') + '.\n')):
-                    raise ValueError(f'span {index}: invalid typed access transition')
-            elif text.startswith(prefix):
-                raise ValueError(f'span {index}: access notice lacks its typed transition')
         span = ReplaySpan(index, raw['requested_bank'], role, text, 0, len(ids), None, tuple(edges), raw['resolved_bank'], forced)
         marker = None
         if role == 'orient':
@@ -335,13 +325,7 @@ def _verify_native_chronology(raw, decoded, paths, decisions):
         while i < len(ids):
             if roles[i] != 'user_prompt':
                 raise ValueError(f'row {row}: each room needs a physical user prompt')
-            prompt_start = i
             while i < len(ids) and roles[i] == 'user_prompt':
-                change = raw['spans'][ids[i]]['kind']['UserPromptSegment'].get('access_change')
-                if change is not None:
-                    if access is None or not rooms or i != prompt_start or access == change:
-                        raise ValueError(f'row {row}: access transition lacks a changed warm room')
-                    access = change
                 i += 1
             prompt_end = i
             turns = []

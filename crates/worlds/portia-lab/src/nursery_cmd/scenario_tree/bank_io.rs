@@ -114,7 +114,7 @@ pub struct NurseryScenarioBankJson {
     pub canonical_intents_by_tree: BTreeMap<String, BTreeMap<usize, String>>,
 }
 
-/// A read-only calibration exercise constrains the live SQLite handle for this turn.
+/// A permission exercise declares the access of the SQLite session opened for this node.
 fn validate_session_lineage(tree: &ScenarioBranchTree, node: &ScenarioBranchNode) -> Result<()> {
     use portia_nursery::procedural_sql::{
         AbstainTrapKind, CalibrationExercise, NodeOracleSpec, OperationalWorldPurpose,
@@ -125,7 +125,7 @@ fn validate_session_lineage(tree: &ScenarioBranchTree, node: &ScenarioBranchNode
         Some(CalibrationExercise::AccessRename { access }) => {
             ensure!(node.parent_node_id().is_some() && node.scenario.observation_fork.is_some_and(|fork|
                 fork.family == portia_nursery::procedural_sql::ObservationForkFamily::SessionAccess),
-                "permission fork requires a nominated warm task");
+                "permission fork requires a nominated child task");
             Some(access)
         }
         _ => None,

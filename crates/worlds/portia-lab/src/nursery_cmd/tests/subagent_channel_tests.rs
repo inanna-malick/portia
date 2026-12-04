@@ -770,13 +770,8 @@ fn warm_read_only_calibration_preserves_session_identity_and_refuses_sqlite_writ
         let (socket, _) =
             portia_sql_types::SqlSessionSocket::strip_system_envelope(wire).expect("opening socket");
         assert_eq!(socket.caller, channel);
-        assert_eq!(socket.access, SessionAccessMode::ReadWrite);
+        assert_eq!(socket.access, SessionAccessMode::ReadOnly);
         assert_eq!(wire.matches("<|im_start|>system\n").count(), 1);
-        assert_eq!(
-            wire.matches("<|im_start|>user\nenv: access changed to read-only.\n")
-                .count(),
-            1
-        );
         let invalid = |tree: portia_nursery::ScenarioBranchTree| {
             assert!(bank.prepare_tree(tree.clone(), None, BankSchemaRequest::RequireBlind, None, 1, None).is_err());
             let mut forged = bank.clone();

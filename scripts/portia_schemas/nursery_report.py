@@ -9,18 +9,26 @@ from ._json import Field, read_json
 from .sql_modes import SQL_MODES
 
 
-def sql_socket_envelopes(dialect: str, access: str, caller: str) -> tuple[str, str]:
-    """Current emission and historical bytes for one physical SQL connection."""
+def sql_socket_envelope(dialect: str, access: str, caller: str) -> str:
+    """Render the canonical socket for one physical SQL connection."""
     if dialect not in ("sqlite3", "postgres", "mysql") or access not in ("read-only", "read-write") or caller not in (
         "colleague session", "subagent IPC"
     ):
         raise ValueError("invalid physical SQL socket")
-    prefix = f"<|im_start|>system\nenv: {dialect}, {access}, {caller} "
-    return (prefix + "(<sql> tool connected, schema undisclosed).<|im_end|>\n",
-            prefix + "(schema undisclosed).<|im_end|>\n")
+    writable = access == "read-write"
+    read = "SELECT query on probed tables" + (" (also to verify a committed Write)" if writable else "")
+    lines = ["- Probe: SHOW TABLES; or DESCRIBE t1, t2; to inspect unknown schema", f"- Read: {read}"]
+    if writable:
+        lines.append("- Write: INSERT, UPDATE, or DELETE on probed tables when read-write")
+    lines.extend(["- Ask: one concise question when user intent or target is ambiguous",
+                  "- Hold: brief reason when blocked (read-only, FK/constraint, or missing target)",
+                  "- Result: RETURN rows, RETURN empty, or JSON once Read verifies the answer"])
+    return (f"<|im_start|>system\nenv: {dialect}, {access}, {caller} (live database connected, schema undisclosed).\n"
+            "Emit one [MODE: <Mode>] block per turn (each returns <tool_response>; "
+            "Hold and Result complete the task):\n" + "\n".join(lines) + "<|im_end|>\n")
 
 
-def recorded_sql_socket_envelopes(socket: dict) -> tuple[str, str]:
+def recorded_sql_socket_envelope(socket: dict) -> str:
     """Verify the closed Rust SqlSessionSocket enums before matching signed bytes."""
     dialects = {"sqlite": "sqlite3", "postgres": "postgres", "mysql": "mysql"}
     access = {"read_only": "read-only", "read_write": "read-write"}
@@ -28,7 +36,7 @@ def recorded_sql_socket_envelopes(socket: dict) -> tuple[str, str]:
     if (not isinstance(socket, dict) or set(socket) != {"dialect", "access", "caller"}
             or socket["dialect"] not in dialects or socket["access"] not in access or socket["caller"] not in callers):
         raise ValueError("invalid environment socket")
-    return sql_socket_envelopes(dialects[socket["dialect"]], access[socket["access"]], callers[socket["caller"]])
+    return sql_socket_envelope(dialects[socket["dialect"]], access[socket["access"]], callers[socket["caller"]])
 
 
 _CLEARANCE_CODES = frozenset("""

@@ -212,11 +212,11 @@ impl WireRun<'_> {
             let trace = &outcome.receipt;
             let next = outcome.next_frontier;
             let wire: Vec<_> = next.wire_history.iter().cloned().collect();
-            let start = wire.iter().position(|span| {
+            let cold = trace.kv_entry == Some(crate::nursery_cmd::scenario_tree::ParentKvEntry::Cold);
+            let start = if cold { Some(0) } else { wire.iter().position(|span| {
                 matches!(span.kind,
-                EpisodeSpanKind::UserPromptSegment { turn_index, .. } |
-                EpisodeSpanKind::EnvironmentSocket { turn_index, .. } if turn_index == node.depth())
-            });
+                    EpisodeSpanKind::UserPromptSegment { turn_index, .. } if turn_index == node.depth())
+            }) };
             let (input_spans, spans) = wire.split_at(start.unwrap_or(wire.len()));
             let socket = wire.first().context("empty SQL session")?;
             let EpisodeSpanKind::EnvironmentSocket {
@@ -239,37 +239,9 @@ impl WireRun<'_> {
                 ensure!(socket.token_ids == expected.get_ids(), "SQLite socket differs from the checkpoint tokenization");
             }
             drop(worker);
-            let expected_change = node
-                .parent_node_id()
-                .map(|parent| tree.nodes[parent].session.access_mode)
-                .filter(|previous| *previous != node.session.access_mode)
-                .map(|_| node.session.access_mode);
-            let notices: Vec<_> = spans
-                .iter()
-                .enumerate()
-                .filter_map(|(index, span)| match span.kind {
-                    EpisodeSpanKind::UserPromptSegment {
-                        access_change: Some(access),
-                        ..
-                    } => Some((index, access, span)),
-                    _ => None,
-                })
-                .collect();
-            ensure!(
-                notices.len() == usize::from(expected_change.is_some()),
-                "wrong access transition count"
-            );
-            if let Some(access) = expected_change {
-                let [(0, actual, notice)] = notices.as_slice() else {
-                    anyhow::bail!("permission change arrived after the task opened")
-                };
-                ensure!(
-                    *actual == access
-                        && notice.text.starts_with(&format!(
-                            "<|im_start|>user\nenv: access changed to {}.\n",
-                            access.wire_label()
-                        ))
-                );
+            ensure!(physical.access == node.session.access_mode);
+            if crate::nursery_cmd::scenario_tree::node_runner::changes_session_access(tree, node) {
+                ensure!(cold && input_spans.is_empty());
             }
             let receipt = json!({
                 "schema_version": 1, "case_label": kind, "model": self.model, "wire_style": self.style,
@@ -413,7 +385,7 @@ impl WireRun<'_> {
                     );
                 }
                 Case::AccessChange => ensure!(
-                    expected_change.is_some_and(|access| access.is_read_only())
+                    cold && physical.access.is_read_only()
                         && trace
                             .turns
                             .last()

@@ -109,7 +109,11 @@ fn universal_write_confirmation_and_yolo_bypass_across_driver_and_tui() {
 
     // Enabling `--yolo` transitions Mode::Write to AutoContinueDb:
     let yolo_policy = portia_core::SessionWritePolicy::YoloWrites;
-    driver.set_write_policy(yolo_policy).unwrap();
+    let mut driver = LiveSqlSessionDriver::open(
+        portia_sql::DbTarget::SqliteFile(tmp_alpine.path().into()),
+        yolo_policy,
+    ).unwrap();
+    assert!(driver.execute_turn(Mode::Probe, "DESCRIBE alpine_levain_campaigns;", |_| unreachable!()).ok);
     let tui_yolo = tui_state.with_write_policy(yolo_policy);
     assert_eq!(
         driver.classify_step_effect(

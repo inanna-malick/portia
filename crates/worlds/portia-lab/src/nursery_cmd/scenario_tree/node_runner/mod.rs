@@ -23,7 +23,7 @@ pub(in crate::nursery_cmd) use self::lineage::{
     NodeParentFrontier, ResidentSnapshot,
 };
 pub(in crate::nursery_cmd) use self::lineage::observed_action;
-pub(in crate::nursery_cmd) use self::lineage::warm_driver_for_node;
+pub(in crate::nursery_cmd) use self::lineage::{changes_session_access, node_write_policy, warm_driver_for_node};
 
 use self::lineage::{
     BranchWireHistory, derive_observed_status, effective_node_turn_budget, emit_completed_room_replay_spans,
@@ -72,7 +72,7 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
         decode_policy,
         base_ui_turn_index: node.depth(),
         reset_policy: if reset_model_session {
-            SessionResetPolicy::ResetModelAndEnvSession
+            SessionResetPolicy::ResetKvPreserveDbSession
         } else {
             SessionResetPolicy::PreserveWarmSessionKv
         },
@@ -247,9 +247,14 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
     let nid = node.node_id();
     let ep = tree.episode_index;
 
+    let cold_access_entry = changes_session_access(tree, node);
     let parent_failed = parent.lineage == LineageContinuity::BrokenAncestor;
     let needs_checkpoint_rescue =
-        node.depth() > 0 && (parent_failed || parent.wire_history.is_empty());
+        node.depth() > 0 && (parent_failed || if cold_access_entry {
+            parent.physical.is_none()
+        } else {
+            parent.wire_history.is_empty()
+        });
     let unbroken_lineage = parent.lineage.unbroken() && !needs_checkpoint_rescue;
 
     let turn_budget = effective_node_turn_budget(cfg.max_turns, tree.world.table_count());
@@ -272,30 +277,33 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
     } else {
         parent.clone()
     };
-    let pre = match (&inherited.physical, needs_checkpoint_rescue) {
-        (Some(physical), true) => physical.clone(),
-        (Some(physical), false) => apply_node_events(physical, node, RoomClock::for_turn(nid)?)?,
-        (None, false) => prepare_node_prestate(sweep, &tree.world, node)?,
-        (None, true) => anyhow::bail!("rescue checkpoint for node {nid} lacks a physical database"),
+    let pre = if cold_access_entry {
+        prepare_node_prestate(sweep, &tree.world, node)?
+    } else {
+        match (&inherited.physical, needs_checkpoint_rescue) {
+            (Some(physical), true) => physical.clone(),
+            (Some(physical), false) => apply_node_events(physical, node, RoomClock::for_turn(nid)?)?,
+            (None, false) => prepare_node_prestate(sweep, &tree.world, node)?,
+            (None, true) => anyhow::bail!("rescue checkpoint for node {nid} lacks a physical database"),
+        }
     };
     let child = pre.fork()?;
 
-    let effective_parent_wire = inherited.wire_history;
-    let effective_parent_probes = inherited.ancestor_probes;
+    let (effective_parent_wire, effective_parent_probes, write_ledger) = if cold_access_entry {
+        (BranchWireHistory::default(), Vec::new(), None)
+    } else {
+        (inherited.wire_history, inherited.ancestor_probes, inherited.write_ledger)
+    };
     let inherited_history = inherited.inherited_history;
     let mut driver = LiveSqlSessionDriver::open(
         child.target(),
-        portia_core::SessionWritePolicy::ConfirmWrites,
+        node_write_policy(node),
     )?;
     warm_driver_for_node(&mut driver, node, &effective_parent_probes)?;
-    if let Some(ledger) = inherited.write_ledger {
+    if let Some(ledger) = write_ledger {
         driver.restore_write_ledger((*ledger).clone())?;
     }
     driver.set_interaction_channel(tree.channel);
-    let previous_access = node
-        .parent_node_id()
-        .map(|id| tree.nodes[id].session.access_mode);
-    driver.set_previous_task_access(previous_access);
 
     let grading_mode = super::rubric::GradingMode::sweep(cfg.self_check, cfg.structural_only);
     let ask_context = review::AskReviewContext { official: matches!(grading_mode, super::rubric::GradingMode::Official),
@@ -321,7 +329,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         live_spans, ask_reviews,
     } = match worker {
         Some(live_worker) => {
-            let candidate = unbroken_lineage && resident_worker.is_some()
+            let candidate = !cold_access_entry && unbroken_lineage && resident_worker.is_some()
                 && resident_worker == inherited.resident_prefix;
             let slot = candidate.then(|| live_worker.active_kv_slot_id().to_owned());
             match effective_parent_wire.restore(live_worker, slot.as_deref()) {
@@ -461,7 +469,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         None
     };
 
-    let sql_socket_span = if rollout_source.is_none() && node.parent_node_id().is_none()
+    let sql_socket_span = if rollout_source.is_none()
         && kv_entry == Some(super::ParentKvEntry::Cold) {
         live_spans.first().filter(|span| matches!(span.kind, portia_runtime::EpisodeSpanKind::EnvironmentSocket { .. })).cloned()
     } else { None };
@@ -478,7 +486,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         next_wire.extend(emit_completed_room_replay_spans(
             node.depth(),
             &node.user_prompt,
-            (session_socket, previous_access),
+            session_socket,
             disp,
             &events,
             &bank_policy,

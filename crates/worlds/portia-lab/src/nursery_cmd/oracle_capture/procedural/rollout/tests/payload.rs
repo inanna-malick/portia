@@ -86,9 +86,10 @@ fn committed_read_fork_measures_pre_token_state_and_restores_exact_pair_in_fit_e
     let tokenizer = crate::nursery_cmd::oracle_capture::checkpoint::synthetic_router_tokenizer(
         &[b" LIMIT 1".to_vec(), b";\n</sql>".to_vec()],
     )?;
-    let mut driver = tree.world.open_session_driver(false, false, &[])?;
-    portia_nursery::procedural_sql::apply_turn_world_events(&mut driver, node)?;
-    driver.set_read_only(node.is_read_only())?;
+    let mut driver = LiveSqlSessionDriver::from_backend(
+        portia_nursery::procedural_sql::open_node_pre_state_backend(&tree.world, node)?,
+        node_runner::node_write_policy(node),
+    )?;
     driver.set_interaction_channel(tree.channel);
     let mut spans = recorded_entry(&tokenizer, &policy, node, &driver);
     let mut turns = Vec::new();
@@ -139,6 +140,7 @@ fn committed_read_fork_measures_pre_token_state_and_restores_exact_pair_in_fit_e
         None,
     )?
     .receipt;
+    receipt.kv_entry = Some(scenario_tree::ParentKvEntry::Cold);
     receipt.wire_style = Some(QwenTurnWireStyle::PreThinkWithPlan);
     receipt.turns_executed = turns.len();
     receipt.turns = turns;

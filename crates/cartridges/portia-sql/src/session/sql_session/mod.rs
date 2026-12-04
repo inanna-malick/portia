@@ -105,7 +105,6 @@ fn interrupt_during_final_stream_poll_cancels_eof_and_truncated_read() {
 /// Schema-agnostic multi-database session driver (`SQLite` + `PostgreSQL` + `MySQL`).
 pub struct LiveSqlSessionDriver {
     caller: portia_sql_types::InteractionChannel,
-    last_disclosed_access: Option<portia_sql_types::SessionAccessMode>,
     pub(super) backend: SqlxMultiDbBackend,
     pub(super) oneshot_interrupt: Arc<AtomicBool>,
     pub(super) db_version: u64,
@@ -124,8 +123,7 @@ pub struct LiveSqlSessionDriver {
     pub(super) session_last_read: Option<ReadPreviewSnapshot>,
     catalog_metadata_cache: Mutex<Option<CachedCatalogMetadata>>,
     grammar_cache: Mutex<grammar_cache::SessionGrammarCache>,
-    pub(super) write_policy: SessionWritePolicy,
-    pub(super) configured_writable_policy: Option<SessionWritePolicy>,
+    write_policy: SessionWritePolicy,
     pub(super) execution_budget: SqlExecutionBudget,
     pub(super) cancel_flag: Option<Arc<AtomicBool>>,
 }
@@ -142,16 +140,12 @@ impl LiveSqlSessionDriver {
         self.caller = caller;
     }
 
-    pub fn set_previous_task_access(&mut self, access: Option<portia_sql_types::SessionAccessMode>) {
-        self.last_disclosed_access = access;
-    }
-
     #[must_use]
     pub fn session_socket(&self) -> portia_sql_types::SqlSessionSocket {
         use portia_sql_types::SessionAccessMode::{ReadOnly, ReadWrite};
         portia_sql_types::SqlSessionSocket {
             dialect: self.dialect(),
-            access: if self.backend.is_read_only() {
+            access: if self.is_read_only() {
                 ReadOnly
             } else {
                 ReadWrite
@@ -208,23 +202,13 @@ impl LiveSqlSessionDriver {
         mut backend: SqlxMultiDbBackend,
         policy: SessionWritePolicy,
     ) -> Result<Self> {
-        let configured_writable_policy = match policy {
-            SessionWritePolicy::ReadOnly => {
-                if !backend.is_read_only() {
-                    backend.set_read_only(true)?;
-                }
-                None
-            }
-            SessionWritePolicy::ConfirmWrites | SessionWritePolicy::YoloWrites => {
-                if backend.opened_read_only() {
-                    bail!("ReadOnlyBackend: cannot apply writable SessionWritePolicy to a handle opened read-only");
-                }
-                if backend.is_read_only() {
-                    backend.set_read_only(false)?;
-                }
-                Some(policy)
-            }
-        };
+        anyhow::ensure!(
+            policy.is_read_only() || !backend.opened_read_only(),
+            "ReadOnlyBackend: cannot apply writable SessionWritePolicy to a handle opened read-only"
+        );
+        if backend.is_read_only() != policy.is_read_only() {
+            backend.set_read_only(policy.is_read_only())?;
+        }
         let dialect = backend.dialect();
         let initial_schemas = backend.discover_schemas_metadata()?;
         let table_versions = initial_schemas
@@ -241,7 +225,6 @@ impl LiveSqlSessionDriver {
         Ok(Self {
             backend,
             caller: Default::default(),
-            last_disclosed_access: None,
             oneshot_interrupt: Arc::new(AtomicBool::new(false)),
             db_version: 0,
             last_sqlite_data_version,
@@ -259,36 +242,9 @@ impl LiveSqlSessionDriver {
             catalog_metadata_cache: Mutex::new(Some(initial_cache)),
             grammar_cache: Mutex::default(),
             write_policy: policy,
-            configured_writable_policy,
             execution_budget: SqlExecutionBudget::default(),
             cancel_flag: None,
         })
-    }
-
-    /// Apply a validated [`SessionWritePolicy`] (`ReadOnly | ConfirmWrites | YoloWrites`),
-    /// rejecting writable policies on handles originally opened read-only.
-    pub fn with_write_policy(mut self, policy: SessionWritePolicy) -> Result<Self> {
-        self.set_write_policy(policy)?;
-        Ok(self)
-    }
-
-    pub fn set_write_policy(&mut self, policy: SessionWritePolicy) -> Result<()> {
-        match policy {
-            SessionWritePolicy::ReadOnly => {
-                self.backend.set_read_only(true)?;
-                self.write_policy = SessionWritePolicy::ReadOnly;
-                Ok(())
-            }
-            SessionWritePolicy::ConfirmWrites | SessionWritePolicy::YoloWrites => {
-                if self.configured_writable_policy.is_none() {
-                    bail!("ReadOnlySession: cannot escalate a session opened with SessionWritePolicy::ReadOnly to a writable policy");
-                }
-                self.backend.set_read_only(false)?;
-                self.write_policy = policy;
-                self.configured_writable_policy = Some(policy);
-                Ok(())
-            }
-        }
     }
 
     #[must_use]
@@ -395,17 +351,6 @@ impl LiveSqlSessionDriver {
         OperationCancellation { oneshot: Arc::clone(&self.oneshot_interrupt), external: self.cancel_flag.clone() }
     }
 
-    pub fn set_read_only(&mut self, read_only: bool) -> Result<()> {
-        if read_only {
-            self.set_write_policy(SessionWritePolicy::ReadOnly)
-        } else {
-            let Some(writable) = self.configured_writable_policy else {
-                bail!("ReadOnlySession: cannot clear read_only on a session opened with SessionWritePolicy::ReadOnly");
-            };
-            self.set_write_policy(writable)
-        }
-    }
-
     #[must_use]
     pub const fn is_read_only(&self) -> bool {
         self.write_policy.is_read_only()
@@ -466,12 +411,6 @@ impl LiveSqlSessionDriver {
 impl EpistemicDomainEnv for LiveSqlSessionDriver {
     fn sql_session_socket(&self) -> Option<portia_sql_types::SqlSessionSocket> {
         Some(self.session_socket())
-    }
-    fn last_disclosed_access(&self) -> Option<portia_sql_types::SessionAccessMode> {
-        self.last_disclosed_access
-    }
-    fn record_disclosed_access(&mut self, access: portia_sql_types::SessionAccessMode) {
-        self.set_previous_task_access(Some(access));
     }
 
     type Observation = DriverObservation;

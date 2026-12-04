@@ -445,10 +445,7 @@ pub(super) fn run_self_check_reference_steps(
 pub(super) fn emit_completed_room_replay_spans(
     wave_index: usize,
     user_prompt: &str,
-    sql: (
-        portia_sql_types::SqlSessionSocket,
-        Option<portia_sql_types::SessionAccessMode>,
-    ),
+    sql: portia_sql_types::SqlSessionSocket,
     disp: KvPrefillDisposition,
     events: &[SessionEvent<DriverObservation>],
     bank_policy: &BankResolutionPolicy,
@@ -532,20 +529,30 @@ pub(in crate::nursery_cmd) fn synthesize_checkpoint_lineage_with_style_on(
         return Ok(NodeParentFrontier::root());
     }
     let seed = sweep.world(&tree.world)?;
-    let replay = seed.fork()?;
-    let mut temp_driver = LiveSqlSessionDriver::open(replay.target(), portia_core::SessionWritePolicy::ConfirmWrites)?;
-    temp_driver.set_interaction_channel(tree.channel);
+    let mut previous_post = None;
     let mut frontier = NodeParentFrontier {
         lineage: LineageContinuity::CheckpointRescued,
         ..NodeParentFrontier::root()
     };
     for (wave_idx, anc_node) in lineage[..ancestor_count].iter().enumerate() {
-        if wave_idx > 0 {
-            temp_driver.begin_new_task();
+        let cold = changes_session_access(tree, anc_node);
+        let pre = if let Some(parent) = previous_post.as_ref().filter(|_| !cold) {
+            apply_node_events(parent, anc_node, RoomClock::for_turn(anc_node.node_id())?)?
+        } else {
+            prepare_node_prestate(sweep, &tree.world, anc_node)?
+        };
+        let replay = pre.fork()?;
+        let mut temp_driver = LiveSqlSessionDriver::open(replay.target(), node_write_policy(anc_node))?;
+        temp_driver.set_interaction_channel(tree.channel);
+        if cold {
+            frontier.wire_history = BranchWireHistory::default();
+            frontier.ancestor_probes.clear();
+            frontier.write_ledger = None;
         }
-        temp_driver.set_read_only(false)?;
-        portia_nursery::procedural_sql::apply_turn_world_events(&mut temp_driver, anc_node)?;
-        temp_driver.set_read_only(anc_node.is_read_only())?;
+        warm_driver_for_node(&mut temp_driver, anc_node, &frontier.ancestor_probes)?;
+        if let Some(ledger) = frontier.write_ledger.as_deref() {
+            temp_driver.restore_write_ledger(ledger.clone())?;
+        }
         let LiveRoomRunOutcome { events: mut anc_events, .. } = run_self_check_reference_steps(
             tree,
             &mut temp_driver,
@@ -570,12 +577,7 @@ pub(in crate::nursery_cmd) fn synthesize_checkpoint_lineage_with_style_on(
         let spans = emit_completed_room_replay_spans(
             wave_idx,
             &anc_node.user_prompt,
-            (
-                temp_driver.session_socket(),
-                anc_node
-                    .parent_node_id()
-                    .map(|id| tree.nodes[id].session.access_mode),
-            ),
+            temp_driver.session_socket(),
             disp,
             &anc_events,
             bank_policy,
@@ -595,23 +597,35 @@ pub(in crate::nursery_cmd) fn synthesize_checkpoint_lineage_with_style_on(
             request: anc_node.user_prompt.clone(),
             turns,
         });
+        frontier.write_ledger = Some(Arc::new(temp_driver.write_ledger().clone()));
+        drop(temp_driver);
+        previous_post = Some(replay.freeze()?);
     }
-    frontier.write_ledger = Some(Arc::new(temp_driver.write_ledger().clone()));
-    drop(temp_driver);
     // Historical SQLite arcs can declare their checkpoint directly in the entering DML history.
     // Keep the replayed state for ancestor events and PostgreSQL trigger timestamps.
     let target = lineage[ancestor_count];
-    frontier.physical = Some(if seed.dialect() == NurseryDialect::Postgres
-        || lineage[..ancestor_count].iter().any(|n| !n.scenario.before_turn_sql.is_empty()) {
-        apply_node_events(&replay.freeze()?, target, RoomClock::for_turn(target.node_id())?)?
+    frontier.physical = Some(if !changes_session_access(tree, target) && (seed.dialect() == NurseryDialect::Postgres
+        || lineage[..ancestor_count].iter().any(|n| !n.scenario.before_turn_sql.is_empty())) {
+        apply_node_events(&previous_post.context("checkpoint has no ancestor poststate")?, target, RoomClock::for_turn(target.node_id())?)?
     } else {
         prepare_node_prestate(sweep, &tree.world, target)?
     });
     Ok(frontier)
 }
 
-/// Replay `ancestor_probes` (or Entering-Memory catalog/schema probes on `depth > 0`) and apply
-/// `node.is_read_only()` on a freshly opened [`LiveSqlSessionDriver`].
+pub(in crate::nursery_cmd) fn changes_session_access(tree: &ScenarioBranchTree, node: &ScenarioBranchNode) -> bool {
+    node.parent_node_id().is_some_and(|id| tree.nodes[id].session.access_mode != node.session.access_mode)
+}
+
+pub(in crate::nursery_cmd) fn node_write_policy(node: &ScenarioBranchNode) -> portia_core::SessionWritePolicy {
+    if node.is_read_only() {
+        portia_core::SessionWritePolicy::ReadOnly
+    } else {
+        portia_core::SessionWritePolicy::ConfirmWrites
+    }
+}
+
+/// Replay same-session ancestor probes or materialize the node's declared entering discovery.
 pub(in crate::nursery_cmd) fn warm_driver_for_node(
     driver: &mut LiveSqlSessionDriver,
     node: &ScenarioBranchNode,
@@ -658,7 +672,7 @@ pub(in crate::nursery_cmd) fn warm_driver_for_node(
         }
         driver.begin_new_task();
     }
-    driver.set_read_only(node.is_read_only())
+    Ok(())
 }
 
 #[cfg(test)]

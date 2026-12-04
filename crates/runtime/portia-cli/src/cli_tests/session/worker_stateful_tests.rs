@@ -157,6 +157,7 @@ for line in sys.stdin:
     assert_eq!(
         kv,
         WarmKvSessionState::Warm {
+            socket: Some(driver.session_socket()),
             has_tool_observation: true
         }
     );

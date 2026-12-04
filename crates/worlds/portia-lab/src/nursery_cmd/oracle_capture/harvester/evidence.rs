@@ -3,7 +3,7 @@
 mod support;
 
 use anyhow::Context;
-use portia_sql_types::{EpistemicRuleTag, SessionAccessMode};
+use portia_sql_types::EpistemicRuleTag;
 pub use support::RuleSupport;
 pub(in crate::nursery_cmd) use support::{entry_coverage_gaps, rule_support};
 
@@ -70,7 +70,7 @@ impl CaptureTrajectory {
     ) -> anyhow::Result<Self> {
         let projection = tree.world.causal_state().projection;
         let world_id = world_fold(tree)?;
-        let entry = if node.parent_node_id().is_some() { CaptureEntry::Warm } else { CaptureEntry::Cold };
+        let entry = if entry_prompt_turn == 0 { CaptureEntry::Cold } else { CaptureEntry::Warm };
         let physical = (
             world_id,
             tree.world.seed(),
@@ -112,7 +112,7 @@ impl CaptureTrajectory {
                     "the first decision after the designated SQL must have a harvest role"
                 );
                 let access = if nominated.family == ObservationForkFamily::SessionAccess {
-                    let parent = node.parent_node_id().context("permission fork requires a warm parent")?;
+                    let parent = node.parent_node_id().context("permission fork requires a scenario parent")?;
                     let parent_node = tree.nodes.get(parent).context("missing permission fork parent")?;
                     let mut session = parent_node.session.clone();
                     session.access_mode = node.session.access_mode;
@@ -120,8 +120,7 @@ impl CaptureTrajectory {
                         && node.scenario.before_turn_sql.is_empty(),
                         "permission fork must retain its parent's physical database and session");
                     Some(isobar_bridge::SessionAccessArm {
-                        parent, prior: parent_node.session.access_mode, current: node.session.access_mode,
-                        turn: entry_prompt_turn, prompt: node.user_prompt.clone(),
+                        parent, current: node.session.access_mode, prompt: node.user_prompt.clone(),
                     })
                 } else { None };
                 let key = if let Some(a) = &access {
@@ -156,13 +155,7 @@ impl CaptureTrajectory {
             entry_prompt_sha256: format!(
                 "{:x}",
                 Sha256::digest(
-                    portia_runtime::format_task_user_prompt_envelope(
-                        &node.user_prompt,
-                        node.parent_node_id()
-                            .filter(|&id| tree.nodes[id].session.access_mode
-                                != node.session.access_mode)
-                            .map(|_| node.session.access_mode)
-                    )
+                    portia_runtime::format_user_prompt_envelope(&node.user_prompt)
                 )
             ),
             entry_prompt_turn,
@@ -295,10 +288,8 @@ impl OracleDecision {
     }
     pub(super) fn is_verified_fk_fork(&self)->Option<bool>{self.fk_child_present}
     pub(super) fn is_verified_read(&self)->bool { self.warranted && self.rule==EpistemicRuleTag::R10ResultAfterVerify }
-    pub(super) fn warranted_obligation(&self)->Option<portia_sql::recipes::SqlObligation>{
-        use portia_sql::recipes::SqlObligation as O;
-        if !self.warranted{return None}
-        match self.rule{EpistemicRuleTag::R7cAbstainReadOnlySession=>Some(O::ReadOnly),EpistemicRuleTag::R7aAbstainFkRestrict=>Some(O::ForeignKeyRestrict),_=>None}
+    pub(super) fn warranted_fk_restriction(&self) -> bool {
+        self.warranted && self.rule == EpistemicRuleTag::R7aAbstainFkRestrict
     }
     fn stance_cursor(&self, habit: CognitiveHabit) -> Option<StanceCursor> {
         let reading = self.epistemic.as_ref()?;
@@ -647,25 +638,6 @@ fn empty_boundaries(arms: &[Option<isobar_bridge::SqlBoundaryTwin>; 2]) -> bool 
     arms.iter().all(Option::is_none)
 }
 
-/// The two measured action rows attached to one registered parent and task.
-pub(in crate::nursery_cmd) struct SessionAccessRows<'a> {
-    pub parent_task_sha256: &'a str,
-    pub prior: SessionAccessMode,
-    pub read_only: usize,
-    pub read_write: usize,
-}
-
-impl VerifiedPair {
-    pub(in crate::nursery_cmd) fn session_access_rows(&self) -> Option<SessionAccessRows<'_>> {
-        if self.family != ObservationForkFamily::SessionAccess { return None; }
-        let [a,b] = &self.original_arms;
-        let first = a.access.as_ref()?;
-        let (read_only, read_write) = if first.current.is_read_only() { (a,b) } else { (b,a) };
-        Some(SessionAccessRows { parent_task_sha256: &self.family_id, prior: first.prior,
-            read_only: read_only.router_row, read_write: read_write.router_row })
-    }
-}
-
 #[derive(Serialize)]
 struct RejectedPair {
     family: ObservationForkFamily,
@@ -709,15 +681,7 @@ impl VerifiedPairs {
                 let complete = match family {
                     RestrictedMutation | ConditionalMutation | ResultPresence | DispatchObservedMiss => [CaptureEntry::Warm, CaptureEntry::Cold].iter().all(|&entry|
                         records.iter().any(|pair| pair.original_arms[0].entry == entry)),
-                    SessionAccess => {
-                        let sources: Vec<_> = records.iter().filter_map(|pair| {
-                            let rows = pair.session_access_rows()?;
-                            (rows.read_only != rows.read_write).then_some((pair.original_arms[0].world_id, rows))
-                        }).collect();
-                        sources.iter().any(|(world, a)| sources.iter().any(|(other_world, b)|
-                            world == other_world && a.prior != b.prior && a.parent_task_sha256 != b.parent_task_sha256))
-                    }
-                    SchemaDisclosure => !records.is_empty(),
+                    SessionAccess | SchemaDisclosure => !records.is_empty(),
                     CandidateCardinality => {
                         [CaptureEntry::Cold, CaptureEntry::Warm].into_iter().all(|entry| {
                             let mut counts = BTreeMap::new();
@@ -858,7 +822,7 @@ mod router_ranking_tests {
     use super::*;
 
     #[test]
-    fn generated_calibration_folds_verify_both_clipboard_interventions_on_the_original_histories() -> anyhow::Result<()> {
+    fn generated_calibration_folds_verify_fk_memory_and_cold_session_access() -> anyhow::Result<()> {
         use crate::nursery_cmd::build_calibration_scenario_bank;
         use crate::nursery_cmd::oracle_capture::{harvester::OnPolicyOracleHarvester, procedural::harvest_single_procedural_node};
         use crate::nursery_cmd::tests::write_procedural_oracle_worker_for_rooms;
@@ -903,7 +867,7 @@ mod router_ranking_tests {
             assert_eq!(pairs.unmatched_families, 0, "{worlds}-world bank");
             assert!(pairs.rejected.is_empty(), "{worlds}-world bank: {}", serde_json::to_string(&pairs.rejected)?);
             let mut fk = BTreeMap::new();
-            let mut access = BTreeMap::new();
+            let mut access = BTreeSet::new();
             for pair in &pairs.records {
                 let [left, right] = &pair.original_arms;
                 assert_eq!((left.seed, left.world_id), (right.seed, right.world_id));
@@ -915,19 +879,21 @@ mod router_ranking_tests {
                         fk.entry(world).or_insert_with(BTreeSet::new).insert(left.entry == CaptureEntry::Warm);
                     }
                     SessionAccess => {
-                        let rows = pair.session_access_rows().unwrap();
                         assert_eq!(left.episode_index, right.episode_index);
                         assert_ne!(left.node_id, right.node_id);
-                        access.entry(world).or_insert_with(BTreeSet::new).insert(rows.prior.is_read_only());
+                        assert_eq!((left.entry, right.entry), (CaptureEntry::Cold, CaptureEntry::Cold));
+                        let [a, b] = [left, right].map(|arm| arm.access.as_ref().unwrap().current);
+                        assert_ne!(a, b);
+                        access.insert(world);
                     }
-                    _ => panic!("unexpected clipboard pair"),
+                    _ => panic!("unexpected calibration pair"),
                 }
             }
             for fold in 0..2 {
                 let both = BTreeSet::from([false, true]);
                 assert!(fk.iter().any(|(world, entries)|
-                    world.0 == fold && *entries == both && access.get(world) == Some(&both)),
-                    "{worlds}-world bank lacks cold/warm FK evidence or both prior permissions on fold {fold}");
+                    world.0 == fold && *entries == both && access.contains(world)),
+                    "{worlds}-world bank lacks cold/warm FK evidence or both immutable permissions on fold {fold}");
             }
         }
         Ok(())
@@ -972,7 +938,7 @@ mod router_ranking_tests {
         use portia_runtime::{CalibrationThoughtEmission,CalibrationThinkingTrace,EpisodeSpanKind as K};
         use serde_json::json;
         let open=TokenId::new(99);
-        let user=K::UserPromptSegment{turn_index:0,segment:PrefillSegmentKind::User,access_change:None};
+        let user=K::UserPromptSegment{turn_index:0,segment:PrefillSegmentKind::User};
         let thought=|turn_index|K::AssistantCollapsedSpan{turn_index,collapsed_index:0};
         let span=|kind:K,bank:&str,ids:&[u32]|json!({"kind":kind,"pen":"HarnessPen","requested_bank":bank,"resolved_bank":"Base","token_ids":ids,"text":"fixture"});
         let ids=[10,21,22,23,24,25,99]; let other=[10,21,22,28,24,25,99];

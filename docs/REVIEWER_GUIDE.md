@@ -62,7 +62,7 @@ Please focus deep technical review on the following surfaces and invariants:
 - **`D1` `Parquet + .safetensors` Bijection ([`crates/compiler/portia-compiler-inkling/src/d1_bundle/mod.rs`](../crates/compiler/portia-compiler-inkling/src/d1_bundle/mod.rs), [`scripts/inkling_lab/bundle_io/`](../scripts/inkling_lab/bundle_io)):**
   - Audit `ProcessExitState × WorkspaceMutationState × EpisodeH0Verdict` roundtripping (`0` fabricated `exit_code = 0` on non-subprocess `Read`/`Rg`/`Edit` turns), pre-streamed `states.safetensors` row-alignment during `append_or_upsert_d1_bundle`, `FixedSizeList(_, 8)` + `255` sentinel padding validation, and strict `D1ExperimentArm` / `RouteScoreDomain` parsing.
 - **SQL Epistemic & Write-Safety Doors ([`crates/cartridges/portia-sql`](../crates/cartridges/portia-sql), [`crates/runtime/portia-rpc`](../crates/runtime/portia-rpc), [`crates/foundation/portia-core/src/domain/session_policy.rs`](../crates/foundation/portia-core/src/domain/session_policy.rs)):**
-  - Verify Wadler's $\forall\text{prompt}$ Free Theorem on `compile_epistemic_span_grammar` (zero prompt-string access), monotonic `SessionWritePolicy::ReadOnly` locking (`set_read_only(false)` cannot escalate a session opened `ReadOnly`), disposable-clone `WriteApprovalPolicy::Revise` dry-run verification, and strict `-32602` JSON-RPC `SessionResumeAction` witness parsing.
+  - Verify Wadler's $\forall\text{prompt}$ Free Theorem on `compile_epistemic_span_grammar` (zero prompt-string access), immutable `SessionWritePolicy` and the fresh KV socket on a permission boundary, disposable-clone `WriteApprovalPolicy::Revise` dry-run verification, and strict `-32602` JSON-RPC `SessionResumeAction` witness parsing.
 
 ---
 

@@ -47,6 +47,7 @@ where
 {
     let base = compute_base_tui_turn_index(tui_state.as_deref());
     let headless = tui_state.is_none();
+    kv.bind_socket(env.sql_session_socket());
     if !kv.is_warm() {
         if let Some(tui) = tui_state.as_deref_mut() {
             tui.reset_kv_window_tracking();

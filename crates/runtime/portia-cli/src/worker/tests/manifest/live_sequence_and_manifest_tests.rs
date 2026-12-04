@@ -4,12 +4,13 @@ use crate::driver::LiveSqlSessionDriver;
 #[test]
 fn live_turn_sequence_emits_normalized_wire_chunks_and_explicit_kv_disposition() {
     let mut kv = portia_runtime::WarmKvSessionState::default();
-    let mut driver = LiveSqlSessionDriver::from_setup_sql(
+    let open = |policy| LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, holder TEXT NOT NULL, credits INT NOT NULL);
          INSERT INTO wallets VALUES (101, 'Inanna', 500);",
-        portia_core::SessionWritePolicy::ConfirmWrites,
-    )
-    .unwrap();
+        policy,
+    ).unwrap();
+    let mut driver = open(portia_core::SessionWritePolicy::ConfirmWrites);
+    let writable_socket = driver.session_socket().system_envelope();
 
     let mock_worker = tempfile::NamedTempFile::new().unwrap();
     let captured_reqs = tempfile::NamedTempFile::new().unwrap();
@@ -137,7 +138,9 @@ with open(log_path, "w", encoding="utf-8") as log_f:
     )
     .unwrap();
 
-    driver.set_read_only(true).unwrap();
+    let mut driver = open(portia_core::SessionWritePolicy::ReadOnly);
+    let read_only_socket = driver.session_socket().system_envelope();
+    assert!(driver.probed_table_names().is_empty());
     run_headless_epistemic_turn_sequence_into(
         &mut driver,
         &mut worker,
@@ -148,9 +151,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     )
     .unwrap();
-    assert!(driver
-        .probed_table_names()
-        .contains(&crate::driver::TableName::from("wallets")));
+    assert!(driver.probed_table_names().is_empty());
 
     driver.clear_session_candidate_rows();
     kv.invalidate(&mut worker).unwrap();
@@ -224,11 +225,12 @@ with open(log_path, "w", encoding="utf-8") as log_f:
     assert_eq!(user_prompt_reqs.len(), 4);
     assert!(user_prompt_reqs.iter().all(|r| r["reset_kv"] == false));
     assert_eq!(user_prompt_reqs[2]["text"],
-        "<|im_start|>user\nenv: access changed to read-only.\nDelete wallet 101.<|im_end|>\n");
+        "<|im_start|>user\nDelete wallet 101.<|im_end|>\n");
     let resets: Vec<_> = prefill_reqs.iter().filter(|r| r["reset_kv"] == true)
         .map(|r| r["text"].as_str().unwrap()).collect();
     assert_eq!(resets, [
-        "<|im_start|>system\nenv: sqlite3, read-write, colleague session (<sql> tool connected, schema undisclosed).<|im_end|>\n",
-        "<|im_start|>system\nenv: sqlite3, read-only, colleague session (<sql> tool connected, schema undisclosed).<|im_end|>\n",
+        writable_socket.as_str(),
+        read_only_socket.as_str(),
+        read_only_socket.as_str(),
     ]);
 }

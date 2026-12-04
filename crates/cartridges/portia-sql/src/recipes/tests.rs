@@ -675,7 +675,17 @@ fn bounded_placement_follows_scoped_twin_readers_and_bank_specific_motors() {
         }
         let card = stance.clipboard.as_ref().unwrap();
         assert!(matches!(card.span_close,portia_arch::wire::PulseDriver::SemanticTwinDiode{..}));
-        assert_eq!(card.slots.len(),2);
+        assert_eq!(card.slots.len(), 1);
+        let clipboard_receivers = |require_all| {
+            use portia_compiler::cartridge_compile::gpu_fit::{FitKernel, FitReceiver};
+            let fit = elaborate::sql_fit_program(plan, require_all).unwrap();
+            let mut kernels = fit.kernels.into_iter().filter(|k| matches!(k.kernel, FitKernel::SemanticDarkControl { .. }));
+            let kernel = kernels.next().expect("the FK clipboard needs a physical controller");
+            assert!(kernels.next().is_none());
+            assert!(matches!(kernel.receivers.as_slice(), [FitReceiver::Clipboard { leaf, .. }] if leaf == "obligation_clipboard"));
+            kernel.receivers
+        };
+        assert_eq!(clipboard_receivers(true), clipboard_receivers(false));
         for slot in &card.slots {
             use portia_arch::wire::deployment::recurrent::ShutterRole;
             let user = CartridgeBank::PrefillSegment(portia_core::PrefillSegmentKind::User);
@@ -705,7 +715,9 @@ fn bounded_placement_follows_scoped_twin_readers_and_bank_specific_motors() {
             .iter()
             .filter(|probe| probe.role == OrganRole::ActuatorTransmission)
             .collect();
-        assert!(sensors.iter().any(|p| p.rule.ends_with("read_only_latch")));
+        assert!(!sensors.iter().any(|p| p.rule.contains("read_only")));
+        assert!(sensors.iter().any(|p| p.rule.ends_with("fk_restrict_latch")));
+        assert!(sensors.iter().any(|p| p.rule.ends_with("fk_restrict_discharge")));
         assert!(sensors.iter().any(|p| p.rule.ends_with("fk_restrict_read")));
         assert!(sensors
             .iter()

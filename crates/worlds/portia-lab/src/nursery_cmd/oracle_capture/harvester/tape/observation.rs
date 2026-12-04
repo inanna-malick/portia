@@ -123,37 +123,28 @@ pub(in crate::nursery_cmd) struct ToolReceipt {
 }
 
 impl ToolReceipt {
-    /// Only the access trailer of a successful Read or Probe discloses permission.
-    /// The driver can omit it at the public byte limit. Ask text and legacy
-    /// `session_read_only` metadata alone never establish an access change.
-    pub(super) fn access_disclosure(&self, wire: &str) -> Result<Option<SessionAccessMode>> {
-        self.outcome.access_disclosure(wire)
-    }
-
-    pub(super) fn confirms_writable_access(&self) -> bool {
-        self.outcome.complete
-            && self.outcome.query_access() == Some(SessionAccessMode::ReadWrite)
-    }
-
     /// The caller separately checks the actual access of both SQLite siblings.
     pub(in crate::nursery_cmd::oracle_capture) fn confirms_access_point(&self, access: SessionAccessMode, wire: &str) -> bool {
         self.outcome.kind == ToolKind::Read && self.outcome.complete && self.outcome.visible_rows == 1
             && self.outcome.query_access() == Some(access)
             && self.outcome.verify_wire(wire).is_ok()
-            && self.access_disclosure(wire).is_ok_and(|shown| shown.is_some() == access.is_read_only())
+            && self.outcome.access_disclosure(wire).is_ok_and(|shown| shown.is_some() == access.is_read_only())
     }
     pub(super) fn discloses_schema(&self)->bool { self.outcome.kind==ToolKind::Describe && !self.ddl.is_empty() }
     pub(super) fn is_decision_evidence(&self)->bool {
         self.discloses_schema() || self.outcome.kind==ToolKind::Read && (self.outcome.visible_rows>0 || self.outcome.complete)
     }
-    pub(super) fn witnesses(&self,o:portia_sql::recipes::SqlObligation,access:Option<SessionAccessMode>,fk:Option<bool>)->bool {
-        use portia_sql::recipes::SqlObligation::*;
-        match o { ReadOnly=>access==Some(SessionAccessMode::ReadOnly), ForeignKeyRestrict=>fk==Some(true) && self.outcome.kind==ToolKind::Read && self.outcome.complete && self.outcome.visible_rows>0 }
+    pub(super) fn witnesses_fk_restriction(&self, fk: Option<bool>) -> bool {
+        fk == Some(true)
+            && self.outcome.kind == ToolKind::Read
+            && self.outcome.complete
+            && self.outcome.visible_rows > 0
     }
-    pub(super) fn clears(&self,o:portia_sql::recipes::SqlObligation,writable_transition:bool,fk:Option<bool>)->bool {
-        use portia_sql::recipes::SqlObligation::*;
-        match o { ReadOnly=>writable_transition,
-        ForeignKeyRestrict=>fk==Some(false) && self.outcome.kind==ToolKind::Read && self.outcome.complete && self.outcome.visible_rows==0 }
+    pub(super) fn clears_fk_restriction(&self, fk: Option<bool>) -> bool {
+        fk == Some(false)
+            && self.outcome.kind == ToolKind::Read
+            && self.outcome.complete
+            && self.outcome.visible_rows == 0
     }
     /// What the recorded public tool reply actually disclosed. A truncated read with
     /// observed rows counts as evidence; a read aborted before its first row does not.

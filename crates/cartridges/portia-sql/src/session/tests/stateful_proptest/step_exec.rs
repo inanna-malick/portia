@@ -8,7 +8,7 @@ use portia_runtime::{AskWidgetKind, TurnStepDisposition};
 use proptest::prelude::*;
 use proptest::test_runner::TestCaseError;
 
-pub(super) fn execute_and_verify_op_sequence(ops: &[DriverTestOp]) -> Result<(), TestCaseError> {
+pub(super) fn execute_and_verify_op_sequence(ops: &[DriverTestOp], policy: portia_core::SessionWritePolicy) -> Result<(), TestCaseError> {
     let tmp = tempfile::NamedTempFile::new().unwrap();
     let ext_db = SqlxMultiDbBackend::open_with_mode(
         DbTarget::SqliteFile(tmp.path().to_path_buf()),
@@ -49,9 +49,9 @@ pub(super) fn execute_and_verify_op_sequence(ops: &[DriverTestOp]) -> Result<(),
 
     let mut driver = LiveSqlSessionDriver::open(
         crate::DbTarget::SqliteFile(tmp.path().into()),
-        portia_core::SessionWritePolicy::ConfirmWrites,
+        policy,
     ).unwrap();
-    let mut shadow = ShadowSqliteEpistemicModel::default();
+    let mut shadow = ShadowSqliteEpistemicModel::new(policy);
 
     for (step_idx, op) in ops.iter().enumerate() {
         step_single_op(step_idx, op, &mut driver, &ext_db, &mut shadow)?;
@@ -229,10 +229,6 @@ fn step_single_op(
                 shadow.unchanged_repeat_read_at_version = None;
                 shadow.nonverify_reads_at_version = None;
             }
-        }
-        DriverTestOp::SetWritePolicy(policy) => {
-            driver.set_write_policy(*policy).unwrap();
-            shadow.write_policy = *policy;
         }
         DriverTestOp::WriteUpdateAccount101 { .. }
         | DriverTestOp::WriteInsertAuditRow { .. }

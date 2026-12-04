@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import torch
 
 from mech_interp.circuit_gpu_fitter.fisher.capture import localized_abstain_openers
+from portia_schemas.nursery_report import sql_socket_envelope
 from mech_interp.sql_organs.operational_replay import _BYTE_ALPHABET, load_operational_tapes, replay_tape
 
 
@@ -395,7 +396,7 @@ class OperationalReplayTests(unittest.TestCase):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 load_operational_tapes(altered, ByteTokenizer())
 
-    def test_signed_cold_socket_and_inherited_access_transition(self):
+    def test_signed_cold_socket_and_same_access_warm_history(self):
         from copy import deepcopy
         for post in (False, True):
             with self.subTest(post=post):
@@ -416,13 +417,11 @@ class OperationalReplayTests(unittest.TestCase):
                     raw['spans'].append(dict(kind=kind, text=text, requested_bank='Base', resolved_bank='Base',
                                              pen='HarnessPen', token_ids=list(text.encode())))
                     return sid
-                # Exercise both physical socket revisions through token and history verification.
-                notice_text = '<sql> tool connected, schema undisclosed' if post else 'schema undisclosed'
                 socket = span({'EnvironmentSocket': dict(turn_index=0, socket=dict(
                     dialect='sqlite', caller='human_colleague', access='read_write'))},
-                    f'<|im_start|>system\nenv: sqlite3, read-write, colleague session ({notice_text}).<|im_end|>\n')
-                notice = span({'UserPromptSegment': dict(turn_index=1, segment='User', access_change='read_only')},
-                              '<|im_start|>user\nenv: access changed to read-only.\nAgain<|im_end|>\n')
+                    sql_socket_envelope('sqlite3', 'read-write', 'colleague session'))
+                notice = span({'UserPromptSegment': dict(turn_index=1, segment='User')},
+                              '<|im_start|>user\nAgain<|im_end|>\n')
                 warm = deepcopy(first)
                 warm.update(entry='warm', trajectory_id='warm', router_row=4)
                 meta['oracle_decisions'].append(warm)
@@ -447,19 +446,16 @@ class OperationalReplayTests(unittest.TestCase):
                 a, b = load_operational_tapes(meta, ByteTokenizer())
                 self.assertEqual(a.spans[0].role, 'socket')
                 self.assertEqual([s.role for s in b.spans].count('socket'), 1)
-                self.assertIn('access changed to read-only.', b.spans[b.history_size - 1].text)
-                warm['tape']['driver_reply'] = dict(kind='write', rows_affected=1)
-                with self.assertRaisesRegex(ValueError, 'read-only room contains a successful Write'):
-                    load_operational_tapes(meta, ByteTokenizer())
-                warm['tape'].pop('driver_reply')
+                self.assertIn('Again', b.spans[b.history_size - 1].text)
                 raw['spans'][socket]['requested_bank'] = 'Prefill:User'
                 sign()
                 with self.assertRaisesRegex(ValueError, 'socket provenance'):
                     load_operational_tapes(meta, ByteTokenizer())
                 raw['spans'][socket]['requested_bank'] = 'Base'
-                raw['spans'][notice]['kind']['UserPromptSegment'].pop('access_change')
+                raw['spans'][socket]['text'] = raw['spans'][socket]['text'].replace('- Write:', '- Read:')
+                raw['spans'][socket]['token_ids'] = list(raw['spans'][socket]['text'].encode())
                 sign()
-                with self.assertRaisesRegex(ValueError, 'lacks its typed transition'):
+                with self.assertRaisesRegex(ValueError, 'socket provenance'):
                     load_operational_tapes(meta, ByteTokenizer())
 
     def test_replay_remounts_recorded_requests_with_contiguous_kv(self):

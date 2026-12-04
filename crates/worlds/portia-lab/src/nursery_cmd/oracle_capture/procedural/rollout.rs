@@ -258,7 +258,6 @@ impl Rows {
 
 struct Parent {
     db: PathBuf,
-    prefill_requests: replay::PrefillRequests,
     probes: Vec<String>,
     ledger: portia_sql::SessionDbWriteLedger,
     spans: Vec<EpisodeWireSpan>,
@@ -474,8 +473,13 @@ fn process_room_with_batch(
         rec.wire_style == Some(h.wire_style) && rec.turns_executed == rec.turns.len(),
         "rollout wire style/turn count mismatch"
     );
+    let cold = parent.is_none() || scenario_tree::node_runner::changes_session_access(tree, node);
+    ensure!(if cold { rec.kv_entry == Some(crate::nursery_cmd::scenario_tree::ParentKvEntry::Cold) }
+        else { matches!(rec.kv_entry, Some(crate::nursery_cmd::scenario_tree::ParentKvEntry::Resident | crate::nursery_cmd::scenario_tree::ParentKvEntry::Replayed)) },
+        "rollout KV entry differs from the bank-bound access boundary");
+    let warm_parent = parent.filter(|_| !cold);
     let pre = dir.join(format!("pre_{}.sqlite", rec.node_id));
-    if let Some(parent) = parent {
+    if let Some(parent) = warm_parent {
         std::fs::copy(&parent.db, &pre)?;
         portia_nursery::procedural_sql::apply_turn_world_events_to_snapshot(&pre, node)?;
     } else {
@@ -485,36 +489,30 @@ fn process_room_with_batch(
     std::fs::copy(&pre, &db)?;
     let mut driver = LiveSqlSessionDriver::open(
         portia_sql::DbTarget::SqliteFile(db.clone()),
-        portia_core::SessionWritePolicy::ConfirmWrites,
+        scenario_tree::node_runner::node_write_policy(node),
     )?;
-    let mut probes = parent.map_or_else(Vec::new, |p| p.probes.clone());
+    let mut probes = warm_parent.map_or_else(Vec::new, |p| p.probes.clone());
     scenario_tree::node_runner::warm_driver_for_node(&mut driver, node, &probes)?;
-    if let Some(p) = parent {
+    if let Some(p) = warm_parent {
         driver.restore_write_ledger(p.ledger.clone())?;
     }
     driver.set_interaction_channel(tree.channel);
-    let prior = node
-        .parent_node_id()
-        .map(|p| tree.nodes[p].session.access_mode);
-    driver.set_previous_task_access(prior);
     let mut history = parent.map_or_else(Vec::new, |p| p.history.clone());
     ensure!(
         rec.inherited_history == history,
         "rollout inherited evidence differs from physical ancestry"
     );
-    let mut spans = parent.map_or_else(Vec::new, |p| p.spans.clone());
+    let mut spans = warm_parent.map_or_else(Vec::new, |p| p.spans.clone());
     let offset = spans.len();
     replay::check_span_bytes(room_spans, tokenizer, &policy)?;
     spans.extend_from_slice(room_spans);
-    let mut prefill_requests = parent.map(|p| p.prefill_requests).unwrap_or_default();
     let mut idx = offset
         + replay::verify_entry(
             room_spans,
             node,
             &driver,
             &policy,
-            prior,
-            &mut prefill_requests,
+            cold,
         )?;
     let mut earlier = Vec::new();
     for (i, t) in rec.turns.iter().enumerate() {
@@ -523,7 +521,7 @@ fn process_room_with_batch(
             .checked_add(i)
             .context("rollout turn index overflow")?;
         let turn = replay::verify_turn(
-            &spans, idx, ui, t, h.wire_style, &policy, &mut prefill_requests,
+            &spans, idx, ui, t, h.wire_style, &policy,
         )?;
         rows.observe_thinking(h.active_trajectory_id, sha, &spans[..turn.next], idx, ui, thinking)?;
         let mode = t.action.mode();
@@ -649,7 +647,6 @@ fn process_room_with_batch(
     });
     Ok(Parent {
         db,
-        prefill_requests,
         probes,
         ledger: driver.write_ledger().clone(),
         spans,

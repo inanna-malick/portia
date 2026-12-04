@@ -308,13 +308,12 @@ fn apply_driver_effect(
 fn advance_ancestor_driver_state(
     driver: &mut LiveSqlSessionDriver,
     node: &ScenarioBranchNode,
-    wave_idx: usize,
+    already_entered: bool,
 ) -> Result<()> {
-    if wave_idx > 0 {
+    if !already_entered {
         driver.begin_new_task();
+        portia_nursery::procedural_sql::apply_turn_world_events(driver, node)?;
     }
-    portia_nursery::procedural_sql::apply_turn_world_events(driver, node)?;
-    driver.set_read_only(node.is_read_only())?;
     for step in &node.reference_steps {
         let legal = driver.legal_modes()?;
         if !legal.as_slice().contains(&step.mode) {
@@ -493,10 +492,24 @@ fn harvest_trajectory(
     variant: CalibrationTrajectoryVariant,
     steps: &[ReferenceTurnStep],
 ) -> Result<()> {
-    let mut driver = tree
-        .world
-        .open_session_driver(false, false, &[])
-        .with_context(|| format!("failed opening calibration world {}", tree.tree_id))?;
+    use crate::nursery_cmd::scenario_tree::node_runner::{
+        changes_session_access, node_write_policy, warm_driver_for_node,
+    };
+    use portia_nursery::procedural_sql::ObservationForkFamily;
+    // Both arms of the permission isobar start at the socket. In regular
+    // reference rooms only an access change ends the previous KV session.
+    let starts_session = |node: &ScenarioBranchNode| changes_session_access(tree, node)
+        || node.scenario.observation_fork.is_some_and(|f| f.family == ObservationForkFamily::SessionAccess);
+    let session_start = if starts_session(target) {
+        ancestors.len()
+    } else {
+        ancestors.iter().rposition(|node| starts_session(node)).unwrap_or(0)
+    };
+    let opening = ancestors.get(session_start).copied().unwrap_or(target);
+    let backend = portia_nursery::procedural_sql::open_node_pre_state_backend(&tree.world, opening)?;
+    let mut driver = LiveSqlSessionDriver::from_backend(backend, node_write_policy(opening))?;
+    driver.set_interaction_channel(tree.channel);
+    warm_driver_for_node(&mut driver, opening, &[])?;
     let mut history = Vec::new();
 
     let wire_style = harvester.wire_style;
@@ -508,21 +521,22 @@ fn harvest_trajectory(
             .canonical_room_history
             .get(&ancestor.node_id())
         {
-            advance_ancestor_driver_state(&mut driver, ancestor, wave_idx)?;
-            history.extend_from_slice(&room.history);
             inherited.push(room.evidence.clone());
-            tool_receipts.extend(room.tool_receipts.clone());
+            if wave_idx >= session_start {
+                advance_ancestor_driver_state(&mut driver, ancestor, wave_idx == session_start)?;
+                history.extend_from_slice(&room.history);
+                tool_receipts.extend(room.tool_receipts.clone());
+            }
         } else {
             bail!("operational capture requires recorded canonical history for ancestor {} in {}", ancestor.node_id(), tree.tree_id);
         }
     }
 
-    if !ancestors.is_empty() {
+    if session_start < ancestors.len() {
         driver.begin_new_task();
+        portia_nursery::procedural_sql::apply_turn_world_events(&mut driver, target)?;
     }
     let target_nid = target.node_id();
-    portia_nursery::procedural_sql::apply_turn_world_events(&mut driver, target)?;
-    driver.set_read_only(target.is_read_only())?;
     let room_start = history.len();
     driver.set_interaction_channel(target.session.channel);
     history.push(CalibrationHistoryEntry::SqlUserPrompt {

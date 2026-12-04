@@ -89,15 +89,11 @@ fn session_db_write_ledger_survives_begin_new_task_and_reset_and_emits_exact_com
     assert_eq!(rev_obs.write_commit_receipt, None);
     assert!(!rev_obs.write_committed());
 
-    driver
-        .set_write_policy(SessionWritePolicy::YoloWrites)
-        .unwrap();
-
     // Zero-row matched UPDATE (`committed == false`) emits `write_commit_receipt == None`:
     let zero_obs = driver.execute_turn(
         Mode::Write,
         "UPDATE orders SET status = 'ghost' WHERE order_id = 999;",
-        |_| unreachable!(),
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     );
     assert!(zero_obs.ok);
     assert_eq!(zero_obs.write_commit_receipt, None);
@@ -107,7 +103,7 @@ fn session_db_write_ledger_survives_begin_new_task_and_reset_and_emits_exact_com
     let write_obs = driver.execute_turn(
         Mode::Write,
         "UPDATE orders SET status = 'shipped' WHERE order_id = 1;",
-        |_| unreachable!(),
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     );
     assert!(write_obs.ok);
     assert!(write_obs.write_committed());
@@ -134,7 +130,7 @@ fn session_db_write_ledger_survives_begin_new_task_and_reset_and_emits_exact_com
     let idem_obs = driver.execute_turn(
         Mode::Write,
         "UPDATE orders SET status = 'shipped' WHERE order_id = 1;",
-        |_| unreachable!(),
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     );
     assert!(idem_obs.ok);
     assert!(
@@ -156,13 +152,13 @@ fn session_db_write_ledger_survives_begin_new_task_and_reset_and_emits_exact_com
     assert!(turn0_modes.as_slice().contains(&Mode::Write));
     assert!(!turn0_modes.as_slice().contains(&Mode::Result));
     assert!(turn0_modes.as_slice().contains(&Mode::Read));
-    assert!(!driver.execute_turn(Mode::Write, "UPDATE orders SET status='stale' WHERE order_id=1;", |_| unreachable!()).ok);
+    assert!(!driver.execute_turn(Mode::Write, "UPDATE orders SET status='stale' WHERE order_id=1;", |_| Ok(portia_core::SessionInterruptReply::ApproveWrite)).ok);
 
     let unrelated_read = driver.execute_turn(Mode::Read, "SELECT customer_id, name FROM customers;", |_| unreachable!());
     assert_eq!(unrelated_read.operation, Some(ObservationOperation::SqlRead(ReadPurpose::Candidate)));
     assert!(driver.has_unverified_writes());
     assert!(driver.execute_turn(Mode::Result, "RETURN rows\nSummary: Customer 10.", |_| unreachable!()).ok);
-    assert!(driver.execute_turn(Mode::Write, "UPDATE customers SET name='Adele' WHERE customer_id=10;", |_| unreachable!()).write_committed());
+    assert!(driver.execute_turn(Mode::Write, "UPDATE customers SET name='Adele' WHERE customer_id=10;", |_| Ok(portia_core::SessionInterruptReply::ApproveWrite)).write_committed());
     assert!(!driver.execute_turn(Mode::Result, "RETURN empty\nSummary: Updated.", |_| unreachable!()).ok);
     assert!(driver.execute_turn(Mode::Read, "SELECT name FROM customers WHERE customer_id=10;", |_| unreachable!()).ok);
     assert!(driver.has_unverified_writes());
@@ -206,7 +202,7 @@ fn session_db_write_ledger_survives_begin_new_task_and_reset_and_emits_exact_com
     let _ = driver.execute_turn(
         Mode::Write,
         "UPDATE orders SET status = 'archived' WHERE order_id = 2;",
-        |_| unreachable!(),
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     );
     assert!(driver.has_unverified_writes());
     driver.reset_epistemic_session();
@@ -243,7 +239,7 @@ fn verify_nested_view_and_cascade(db: &SqlxMultiDbBackend, target: DbTarget) {
     ] { db.execute_raw_setup(sql).unwrap(); }
     let mut driver = LiveSqlSessionDriver::open(target, SessionWritePolicy::YoloWrites).unwrap();
     driver.mark_all_tables_probed().unwrap();
-    let deletion = driver.execute_turn(Mode::Write, "DELETE FROM effect_parent WHERE id=1;", |_| unreachable!());
+    let deletion = driver.execute_turn(Mode::Write, "DELETE FROM effect_parent WHERE id=1;", |_| Ok(portia_core::SessionInterruptReply::ApproveWrite));
     let receipt = deletion.write_commit_receipt.expect("parent delete committed");
     let mysql = db.dialect() == SqlDialectKind::MySql;
     assert_eq!(receipt.effect_coverage, if mysql { WriteEffectCoverage::OtherTablesUnknown } else { WriteEffectCoverage::ObservedTransaction });

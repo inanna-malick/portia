@@ -139,7 +139,7 @@ fn open_rehydrated_driver_and_cycles<'tree>(
 
     let mut driver = LiveSqlSessionDriver::open(
         portia_sql::DbTarget::SqliteFile(sqlite_path.into()),
-        portia_core::SessionWritePolicy::ConfirmWrites,
+        super::node_runner::node_write_policy(node),
     )?;
     warm_driver_for_node(&mut driver, node, ancestor_probes)
         .context("playtest ancestor probe replay failed")?;
@@ -660,15 +660,16 @@ pub fn step_playtest_session_with_options<'a>(
         state.room_turns.clear();
         let next_nid = state.path_node_ids[state.room_cursor];
         let next_node = find_tree_node(&state.tree, next_nid).expect("checked");
-        portia_nursery::procedural_sql::apply_turn_world_events_to_snapshot(&sqlite_path, next_node)?;
-        std::fs::copy(&sqlite_path, &pre_sqlite_path).with_context(|| {
-            format!(
-                "failed snapshotting playtest pre-state {:?} from {:?} for room {}",
-                pre_sqlite_path,
-                sqlite_path,
-                state.room_cursor + 1
-            )
-        })?;
+        if super::node_runner::changes_session_access(&state.tree, next_node) {
+            state.ancestor_probes.clear();
+            state.inherited_write_ledger = Some(SessionDbWriteLedger::default());
+            write_node_pre_state_sqlite_file(&state.tree.world, next_node, &pre_sqlite_path)?;
+        } else {
+            portia_nursery::procedural_sql::apply_turn_world_events_to_snapshot(&sqlite_path, next_node)?;
+            std::fs::copy(&sqlite_path, &pre_sqlite_path).with_context(|| {
+                format!("snapshotting playtest pre-state for room {}", state.room_cursor + 1)
+            })?;
+        }
         let (mut next_drv, _, _) = open_rehydrated_driver_and_cycles(
             &state.tree,
             &pre_sqlite_path,

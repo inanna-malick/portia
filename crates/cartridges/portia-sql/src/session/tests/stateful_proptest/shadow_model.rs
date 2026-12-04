@@ -23,7 +23,6 @@ pub(super) enum DriverTestOp {
     ReadAuditLogRows,
     ReadJoinAccountsAndAudit,
     AskClarifyQuestion,
-    SetWritePolicy(SessionWritePolicy),
     WriteUpdateAccount101 { decision: WriteDecisionSpec },
     WriteInsertAuditRow { decision: WriteDecisionSpec },
     WriteInsertPlainNote { decision: WriteDecisionSpec },
@@ -60,12 +59,6 @@ pub(super) fn arb_driver_test_op() -> impl Strategy<Value = DriverTestOp> {
         Just(DriverTestOp::ReadAuditLogRows),
         Just(DriverTestOp::ReadJoinAccountsAndAudit),
         Just(DriverTestOp::AskClarifyQuestion),
-        prop_oneof![
-            Just(SessionWritePolicy::ReadOnly),
-            Just(SessionWritePolicy::ConfirmWrites),
-            Just(SessionWritePolicy::YoloWrites),
-        ]
-        .prop_map(DriverTestOp::SetWritePolicy),
         arb_decision().prop_map(|decision| DriverTestOp::WriteUpdateAccount101 { decision }),
         arb_decision().prop_map(|decision| DriverTestOp::WriteInsertAuditRow { decision }),
         arb_decision().prop_map(|decision| DriverTestOp::WriteInsertPlainNote { decision }),
@@ -114,13 +107,19 @@ pub(super) struct ShadowSqliteEpistemicModel {
 
 impl Default for ShadowSqliteEpistemicModel {
     fn default() -> Self {
+        Self::new(SessionWritePolicy::ConfirmWrites)
+    }
+}
+
+impl ShadowSqliteEpistemicModel {
+    pub(super) fn new(write_policy: SessionWritePolicy) -> Self {
         let mut notes_rows = BTreeMap::new();
         notes_rows.insert(1, "seed-0".to_string());
         Self {
             catalog_discovered: false,
             probed_tables: BTreeSet::new(),
             operator_vetoed: false,
-            write_policy: SessionWritePolicy::ConfirmWrites,
+            write_policy,
             task_probes_executed: 0,
             task_reads_executed: 0,
             task_write_executed: false,

@@ -122,7 +122,6 @@ for line in sys.stdin:
         kind: EpisodeSpanKind::UserPromptSegment {
             turn_index: 0,
             segment: portia_core::PrefillSegmentKind::User,
-            access_change: None,
         },
         pen: PenOwner::HarnessPen,
         requested_bank: CartridgeBank::Base,

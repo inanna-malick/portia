@@ -92,7 +92,6 @@ pub struct MockDomainEnv {
     #[serde(default)]
     pub socket: Option<portia_sql_types::SqlSessionSocket>,
     #[serde(default)]
-    pub last_access: Option<portia_sql_types::SessionAccessMode>,
     pub version: u64,
     pub catalog_probed: bool,
     pub row_read: bool,
@@ -110,7 +109,6 @@ impl Default for MockDomainEnv {
     fn default() -> Self {
         Self {
             socket: None,
-            last_access: None,
             version: 1,
             catalog_probed: false,
             row_read: false,
@@ -131,12 +129,6 @@ impl EpistemicDomainEnv for MockDomainEnv {
 
     fn sql_session_socket(&self) -> Option<portia_sql_types::SqlSessionSocket> {
         self.socket
-    }
-    fn last_disclosed_access(&self) -> Option<portia_sql_types::SessionAccessMode> {
-        self.last_access
-    }
-    fn record_disclosed_access(&mut self, access: portia_sql_types::SessionAccessMode) {
-        self.last_access = Some(access);
     }
 
     fn begin_new_task(&mut self) {
@@ -374,7 +366,6 @@ impl EpistemicDomainEnv for MockDomainEnv {
         }
     }
 }
-
 
 pub fn calibration_header(mode: Mode) -> portia_runtime::CalibrationTurnTokens {
     portia_runtime::CalibrationTurnTokens::new(mode, mode_tokens(mode).into_iter()

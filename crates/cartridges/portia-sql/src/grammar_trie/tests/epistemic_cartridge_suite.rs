@@ -94,9 +94,8 @@ fn large_catalog_pages_only_expose_witnessed_describe_targets() {
     let setup: String = (0..45).map(|index| format!("CREATE TABLE log_{index:02}(id INTEGER);")).collect();
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         &setup,
-        portia_core::SessionWritePolicy::ConfirmWrites,
+        portia_core::SessionWritePolicy::ReadOnly,
     ).unwrap();
-    driver.set_write_policy(portia_core::SessionWritePolicy::ReadOnly).unwrap();
     assert_eq!(
         driver.payload_grammar_spec(Mode::Probe).unwrap(),
         GrammarCartridgeSpec::lark(

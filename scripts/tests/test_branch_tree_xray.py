@@ -13,6 +13,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from portia_schemas.sql_modes import mode_token_piece
+from portia_schemas.nursery_report import sql_socket_envelope
 
 from mech_interp.branch_tree_xray import (
     ALL_XRAY_LENSES,
@@ -266,12 +267,12 @@ class TestBranchTreeXray(unittest.TestCase):
         root["turns"] = [root["turns"][-1]]  # Compact transcript contains resolved JSON and a terminal acknowledgment.
         socket = span("EnvironmentSocket", dict(turn_index=0, socket=dict(dialect="sqlite", access="read_write",
                       caller="human_colleague")), "Base",
-                      "<|im_start|>system\nenv: sqlite3, read-write, colleague session (schema undisclosed).<|im_end|>\n")
+                      sql_socket_envelope("sqlite3", "read-write", "colleague session"))
         opening = span("UserPromptSegment", dict(turn_index=0, segment="User"), "Base", root["user_prompt"])
         parent_spans = [socket, opening, *turn(0, "Base", "Result")]
         root["rollout"] = {"spans": parent_spans}
-        notice = span("UserPromptSegment", dict(turn_index=1, segment="User", access_change="read_only"),
-                      "Prefill:User", "<|im_start|>user\nenv: access changed to read-only.\nAgain<|im_end|>\n")
+        notice = span("UserPromptSegment", dict(turn_index=1, segment="User"),
+                      "Prefill:User", "<|im_start|>user\nAgain<|im_end|>\n")
         child["turns"] = [dict(plan="other compact thought", action={"mode": "read", "sql": "SELECT 1"},
                                observation="irrelevant compact text")]
         child_spans = [notice, *turn(1, "ThinkingStance", "Read")]
@@ -283,11 +284,45 @@ class TestBranchTreeXray(unittest.TestCase):
         record = reconstruct_node_lineage_spans(loaded, child["node_id"], stop_before_turn=0)
         self.assertEqual(record["wire_provenance"], "recorded_rollout")
         self.assertIn("RETURN rows", record["full_wire_text"])
-        self.assertNotIn("tool_response", record["full_wire_text"])
+        self.assertNotIn("<|im_start|>user\n<tool_response>", record["full_wire_text"])
         self.assertNotIn("other compact thought", record["full_wire_text"])
         observed = parent_spans + child_spans[:6]
         self.assertEqual([(s.requested_bank, s.resolved_bank, s.token_ids) for s in record["spans"]],
                          [(s["requested_bank"], s["resolved_bank"], tuple(s["token_ids"])) for s in observed])
+
+        # A recorded cold child is the new physical root; the grandchild is warm.
+        from copy import deepcopy
+        reset = deepcopy(ep)
+        cold, warm = reset["nodes"][1:3]
+        warm["parent_node_id"], warm["depth"] = cold["node_id"], 2
+        cold["kv_entry"], warm["kv_entry"] = "cold", "resident"
+        cold["turns"] = [dict(plan="", action={"mode": "result", "payload": {"summary": "done"}}, observation="")]
+        warm["turns"] = [dict(plan="", action={"mode": "read", "sql": "SELECT 1"}, observation="")]
+        ro_socket = span("EnvironmentSocket", dict(turn_index=0, socket=dict(dialect="sqlite", access="read_only",
+                         caller="human_colleague")), "Base",
+                         sql_socket_envelope("sqlite3", "read-only", "colleague session"))
+        cold_prompt = span("UserPromptSegment", dict(turn_index=1, segment="User"), "Prefill:User", "cold prompt")
+        warm_prompt = span("UserPromptSegment", dict(turn_index=2, segment="User"), "Prefill:User", "warm prompt")
+        cold["rollout"] = {"spans": [ro_socket, cold_prompt, *turn(1, "Base", "Result")]}
+        warm["rollout"] = {"spans": [warm_prompt, *turn(2, "ThinkingStance", "Read")]}
+        for room in reset["nodes"]:
+            room.pop("sql_socket", None)
+        cold_record = reconstruct_node_lineage_spans(reset, warm["node_id"], stop_before_turn=0)
+        self.assertEqual(cold_record["spans"][0].text, ro_socket["text"])
+        self.assertIn("cold prompt", cold_record["full_wire_text"])
+        self.assertIn("warm prompt", cold_record["full_wire_text"])
+        self.assertNotIn(reset["nodes"][0]["user_prompt"], cold_record["full_wire_text"])
+        detached = deepcopy(reset)
+        detached["nodes"] = detached["nodes"][1:]
+        self.assertEqual(reconstruct_node_lineage_spans(detached, warm["node_id"], stop_before_turn=0)
+                         ["full_wire_text"], cold_record["full_wire_text"])
+        cold["kv_entry"] = "resident"
+        with self.assertRaisesRegex(ValueError, "warm SQL ancestry"):
+            reconstruct_node_lineage_spans(reset, warm["node_id"], stop_before_turn=0)
+        cold["kv_entry"] = "cold"
+        cold["rollout"]["spans"].pop(0)
+        with self.assertRaisesRegex(ValueError, "cold SQL rollout"):
+            reconstruct_node_lineage_spans(reset, warm["node_id"], stop_before_turn=0)
 
         class Block(torch.nn.Module):
             def __init__(self):
@@ -901,20 +936,21 @@ class TestBranchTreeXray(unittest.TestCase):
         ep["nodes"][2]["verdict"] = {"failed": {"failure": {"aborted": {"reason": "repeated_turn"}}}}
 
         rec_ro = reconstruct_node_lineage_spans(ep, 1, stop_before_turn=0)
+        self.assertIn("Emit one [MODE: <Mode>] block per turn (each returns <tool_response>; "
+                      "Hold and Result complete the task):\n", rec_ro["full_wire_text"])
         self.assertEqual(rec_ro["wire_style"], "post_think_direct")
         self.assertEqual(rec_ro["wire_provenance"], "inferred_from_compact_turns")
-        self.assertEqual(
-            rec_ro["spans"][0],
-            ("Base", "Base", "<|im_start|>system\nenv: sqlite3, read-write, colleague session (schema undisclosed).<|im_end|>\n", "inferred_legacy_env_socket", None, None),
-        )
-        self.assertIn("env: access changed to read-only.\nUpdate qty to 20 on that item.", rec_ro["full_wire_text"])
+        self.assertEqual(rec_ro["spans"][0].text, sql_socket_envelope("sqlite3", "read-only", "colleague session"))
+        self.assertNotIn(ep["nodes"][0]["user_prompt"], rec_ro["full_wire_text"])
         self.assertTrue(rec_ro["full_wire_text"].endswith("</think>\n\n[MODE:"))
 
+        # Continue with a same-access child to authenticate inherited socket bytes.
+        ep["nodes"][1]["sql_socket"]["access_mode"] = "read_write"
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "report.json"
             for key in ("sql_socket_span", "rollout"):
-                for notice in ("schema undisclosed", "<sql> tool connected, schema undisclosed"):
-                    raw = f"<|im_start|>system\nenv: sqlite3, read-write, colleague session ({notice}).<|im_end|>\n"
+                for notice in ("canonical",):
+                    raw = sql_socket_envelope("sqlite3", "read-write", "colleague session")
                     span = dict(kind={"EnvironmentSocket": dict(turn_index=0, socket=dict(
                         dialect="sqlite", caller="human_colleague", access="read_write"))},
                         pen="HarnessPen", requested_bank="Base", resolved_bank="Base", text=raw, token_ids=list(raw.encode()))
@@ -925,11 +961,15 @@ class TestBranchTreeXray(unittest.TestCase):
                     self.assertEqual(archived["spans"][0], ("Base", "Base", raw, "env_socket", tuple(raw.encode()), None))
                     source = archived["spans"][0]
                     self.assertEqual(_resolve_token_spans(ByteTokenizer(), "", [source], max_tokens=1)[0][-1], [10])
-                    alternate = (raw.replace("<sql> tool connected, ", "") if "<sql>" in raw else
-                                 raw.replace("schema undisclosed", "<sql> tool connected, schema undisclosed"))
+                    alternate = raw.replace("- Write:", "- Read:")
                     for ids in (tuple(alternate.encode()), (259,), ()):
                         with self.subTest(key=key, notice=notice, ids=ids[:2]), self.assertRaisesRegex(ValueError, "SQL span"):
                             _resolve_token_spans(ByteTokenizer(), "", [source._replace(token_ids=ids)], max_tokens=1)
+                    span["text"], span["token_ids"] = alternate, list(alternate.encode())
+                    path.write_text(json.dumps(rep))
+                    with self.assertRaisesRegex(ValueError, "environment socket"):
+                        reconstruct_node_lineage_spans(load_xray_eval_source(path)["episodes"][0], 1)
+                    span["text"] = raw
                     span["token_ids"] = []
                     path.write_text(json.dumps(rep))
                     with self.assertRaisesRegex(ValueError, "environment socket"):
@@ -949,10 +989,10 @@ class TestBranchTreeXray(unittest.TestCase):
                 del ep["nodes"][0][key]
             path.write_text(json.dumps(rep))
             inferred = reconstruct_node_lineage_spans(load_xray_eval_source(path)["episodes"][0], 1, stop_before_turn=0)
-            self.assertEqual(inferred["spans"][0], rec_ro["spans"][0])
+            self.assertEqual(inferred["spans"][0].text, sql_socket_envelope("sqlite3", "read-write", "colleague session"))
 
         rec_rw = reconstruct_node_lineage_spans(ep, 2, stop_before_turn=0)
-        self.assertNotIn("env: access changed to", rec_rw["full_wire_text"])
+        self.assertEqual(rec_rw["spans"][0].text, sql_socket_envelope("sqlite3", "read-write", "colleague session"))
 
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)

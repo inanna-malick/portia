@@ -188,7 +188,7 @@ impl Checkpoints {
                     spans.push(CaptureBankSpan{bank:s.resolved_bank,requested_bank:s.requested_bank,token_ids:s.token_ids});
                 }
             }
-            ensure!(prompt_wire==portia_runtime::format_task_user_prompt_envelope(prompt,None),"rejected cold attempt differs from the authenticated user task");
+            ensure!(prompt_wire==portia_runtime::format_user_prompt_envelope(prompt),"rejected cold attempt differs from the authenticated user task");
             spans.push(CaptureBankSpan{bank:obs.resolved_bank,requested_bank:obs.requested_bank,token_ids:opening.clone()});
             rows.push((unit.fold.world_id,spans));
         }

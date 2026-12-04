@@ -51,7 +51,7 @@ fn live_postgres_17_driver_cascade_mixed_case_identifiers_and_cte_shadow() {
     )
     .expect("open direct LiveSqlSessionDriver on PostgreSQL");
     assert!(direct_pg.execute_turn(portia_core::Mode::Probe, "DESCRIBE bgp_routers, bgp_flap_events;", |_| unreachable!()).ok);
-    // Verify out-of-context WriteSqlConfirm revise + yolo toggle on live PostgreSQL 17:
+    // Verify out-of-context WriteSqlConfirm revise and separate yolo session on live PostgreSQL 17:
     let rev_obs = direct_pg.execute_turn(
         portia_core::Mode::Write,
         "DELETE FROM bgp_routers WHERE router_id = 1;",
@@ -59,9 +59,10 @@ fn live_postgres_17_driver_cascade_mixed_case_identifiers_and_cte_shadow() {
     );
     assert!(rev_obs.ok);
     assert_eq!(rev_obs.rows_affected, 0);
-    direct_pg
-        .set_write_policy(portia_core::SessionWritePolicy::YoloWrites)
-        .unwrap();
+    let mut direct_pg = portia_cli::LiveSqlSessionDriver::open_connection(
+        &pg_url, false, portia_core::SessionWritePolicy::YoloWrites,
+    ).expect("open yolo LiveSqlSessionDriver on PostgreSQL");
+    assert!(direct_pg.execute_turn(portia_core::Mode::Probe, "DESCRIBE bgp_routers, bgp_flap_events;", |_| unreachable!()).ok);
     let routers_key =
         portia_cli::TableName::for_dialect("bgp_routers", portia_sql::SqlDialectKind::Postgres);
     let flaps_key =

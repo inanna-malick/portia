@@ -90,6 +90,7 @@ impl ManagedSqlSession {
     ) -> Result<Value> {
         let max_turns = max_turns_override.unwrap_or(self.default_max_turns).max(1);
         let db_version_before = self.driver.db_version();
+        self.kv_session.bind_socket(Some(self.driver.session_socket()));
         let reset_policy = self.kv_session.reset_policy();
         if reset_policy.resets_kv() {
             self.clear_kv_tracking();
@@ -154,7 +155,11 @@ impl ManagedSqlSession {
                 ..
             }) => Ok(self.suspend_on_ask_turn(task, widget, *completed_turn, ui_turn_index)),
             Ok(EpisodeYield::Finished { receipt }) => {
-                if let Err(err) = self.kv_session.complete(&task.machine, &mut self.worker) {
+                if let Err(err) = self.kv_session.complete(
+                    &task.machine,
+                    Some(self.driver.session_socket()),
+                    &mut self.worker,
+                ) {
                     return self.failed_task_receipt(task, err.into());
                 }
                 if !self.kv_session.is_warm() {

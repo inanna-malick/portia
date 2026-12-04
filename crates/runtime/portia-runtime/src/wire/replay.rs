@@ -314,13 +314,10 @@ pub fn emit_replay_spans_for_episode_with_policy_and_style<Obs: EpisodeObservati
     bank_policy: &BankResolutionPolicy,
     final_ask: FinalAskReplayPolicy,
     wire_style: QwenTurnWireStyle,
-    sql: Option<(
-        portia_sql_types::SqlSessionSocket,
-        Option<portia_sql_types::SessionAccessMode>,
-    )>,
+    sql: Option<portia_sql_types::SqlSessionSocket>,
 ) -> Result<Vec<EpisodeWireSpan>> {
     let prompt_parts =
-        partition_task_prompt_prefill_spans(user_prompt, initial_disposition, bank_policy, sql.map(|s| s.0), sql.and_then(|s| s.1));
+        partition_task_prompt_prefill_spans(user_prompt, initial_disposition, bank_policy, sql);
     let mut out = Vec::with_capacity(prompt_parts.len() + events.len() * 5);
     for seg in prompt_parts {
         out.push(EpisodeWireSpan {

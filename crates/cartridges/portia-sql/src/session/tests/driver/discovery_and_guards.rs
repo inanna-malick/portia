@@ -67,16 +67,15 @@ fn causal_epistemic_schema_discovery_and_write_confirm_step_classification() {
             },
         }
     );
-    driver
-        .set_write_policy(portia_core::SessionWritePolicy::YoloWrites)
-        .unwrap();
+    let mut yolo_driver = LiveSqlSessionDriver::from_setup_sql(
+        "CREATE TABLE workspace_accounts (account_id INTEGER PRIMARY KEY, tier TEXT);",
+        portia_core::SessionWritePolicy::YoloWrites,
+    ).unwrap();
+    assert!(yolo_driver.execute_turn(Mode::Probe, "DESCRIBE workspace_accounts;", |_| unreachable!()).ok);
     assert_eq!(
-        driver.classify_coroutine_step_effect(Mode::Write, dml),
+        yolo_driver.classify_coroutine_step_effect(Mode::Write, dml),
         CoroutineStepEffect::AutoContinueDb
     );
-    driver
-        .set_write_policy(portia_core::SessionWritePolicy::ConfirmWrites)
-        .unwrap();
 
     driver.clear_session_candidate_rows();
     assert!(!driver.catalog_discovered());

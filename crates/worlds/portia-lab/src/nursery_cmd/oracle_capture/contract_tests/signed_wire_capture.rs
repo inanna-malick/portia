@@ -477,10 +477,10 @@ fn publish_signed_capture(measured: bool) -> Result<()> {
             history.reverse();
             let first = history.first().context("empty signed history")?;
             ensure!(
-                first.text.starts_with("<|im_start|>system\nenv: sqlite3, ")
-                    && first
-                        .text
-                        .ends_with(", colleague session (<sql> tool connected, schema undisclosed).<|im_end|>\n")
+                portia_sql_types::SqlSessionSocket::strip_system_envelope(&first.text)
+                    .is_some_and(|(socket, tail)| tail.is_empty()
+                        && socket.dialect == portia_sql_types::SqlDialectKind::Sqlite
+                        && socket.caller == portia_nursery::InteractionChannel::HumanColleague)
                     && first.token_ids == vocab.tokenize_str(&first.text)
                     && history
                         .iter()

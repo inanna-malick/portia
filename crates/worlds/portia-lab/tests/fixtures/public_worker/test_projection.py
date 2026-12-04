@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from contextlib import closing
 
-from wire import HARNESS, PAYLOAD, ROUTER, TURN_OPEN, PublicSession
+from wire import HARNESS, PAYLOAD, ROUTER, TURN_OPEN, PublicSession, sql_socket_envelope
 from worker import restore, store_room
 
 
@@ -138,17 +138,17 @@ class PublicProjection(unittest.TestCase):
                 self.assertEqual(session.state(), {"prompt": "Check these orders.", "catalog": {"orders": self.schema},
                                                    "turns": [], "history": []})
 
-    def test_access_notice_updates_the_physical_session_once(self):
-        for notice in ("<sql> tool connected, schema undisclosed", "schema undisclosed"):
-            session = PublicSession()
-            session.prefill(HARNESS, "<|im_start|>system\nenv: sqlite3, read-write, colleague session "
-                                     f"({notice}).<|im_end|>\n")
-            session.prefill(HARNESS, user("Inspect the due count."))
-            self.assertEqual(session.state()["environment"]["access"], "read-write")
-            session.begin_task()
-            session.prefill(HARNESS, user("env: access changed to read-only.\nApply the change."))
-            self.assertEqual(session.state()["prompt"], "Apply the change.")
-            self.assertEqual(session.state()["environment"]["access"], "read-only")
+    def test_socket_requires_exact_mode_table(self):
+        session = PublicSession()
+        socket = sql_socket_envelope("sqlite3", "read-only", "colleague session")
+        self.assertIn("Emit one [MODE: <Mode>] block per turn (each returns <tool_response>; "
+                      "Hold and Result complete the task):\n", socket)
+        session.prefill(HARNESS, socket.replace("- Read:", "- Write:"))
+        self.assertIsNone(session.environment)
+        session.prefill(HARNESS, socket)
+        self.assertEqual(session.environment["access"], "read-only")
+        session.prefill(HARNESS, user("Apply the change."))
+        self.assertEqual(session.state()["prompt"], "Apply the change.")
 
     def test_batch_discloses_only_matching_table_blocks(self):
         session = PublicSession()

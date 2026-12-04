@@ -49,10 +49,6 @@ pub trait EpisodeEnvCoalgebra<P: WireProtocol>: Sized {
     fn sql_session_socket(&self) -> Option<portia_sql_types::SqlSessionSocket> {
         None
     }
-    fn last_disclosed_access(&self) -> Option<portia_sql_types::SessionAccessMode> {
-        None
-    }
-    fn record_disclosed_access(&mut self, _access: portia_sql_types::SessionAccessMode) {}
     fn state_version(&self) -> u64;
 
     fn write_confirm_state(&self) -> WriteConfirmState {
@@ -97,12 +93,6 @@ impl<P: WireProtocol, T: CoalgebraDomainEnv<P>> EpisodeEnvCoalgebra<P> for T {
 
     fn sql_session_socket(&self) -> Option<portia_sql_types::SqlSessionSocket> {
         CoalgebraDomainEnv::sql_session_socket(self)
-    }
-    fn last_disclosed_access(&self) -> Option<portia_sql_types::SessionAccessMode> {
-        CoalgebraDomainEnv::last_disclosed_access(self)
-    }
-    fn record_disclosed_access(&mut self, access: portia_sql_types::SessionAccessMode) {
-        CoalgebraDomainEnv::record_disclosed_access(self, access);
     }
 
     fn state_version(&self) -> u64 {
@@ -423,7 +413,6 @@ impl<
         let span_kind = EpisodeSpanKind::UserPromptSegment {
             turn_index: ledger.config.base_ui_turn_index,
             segment,
-            access_change: None,
         };
         let (initial_prefill, span_kind, pending_task_segments) = if let Some(socket) =
             env_state.sql_session_socket()
@@ -448,7 +437,6 @@ impl<
                     disposition,
                     &ledger.bank_resolution,
                     Some(socket),
-                    env_state.last_disclosed_access(),
                 )
                 .into_iter()
                 .map(|part| {

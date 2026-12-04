@@ -366,7 +366,7 @@ fn clarification_requires_observed_correlated_rows_and_certified_aggregates_befo
     let (_, mut node) = first_room();
     let mut driver = portia_sql::LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE moves(id INTEGER PRIMARY KEY, receipt INTEGER, age INTEGER NOT NULL);
-         INSERT INTO moves VALUES (21, NULL, 70), (22,42,80), (23,43,60);", portia_core::SessionWritePolicy::ConfirmWrites).unwrap();
+         INSERT INTO moves VALUES (21, NULL, 70), (22,42,80), (23,43,60);", portia_core::SessionWritePolicy::ReadOnly).unwrap();
     driver.mark_all_tables_probed().unwrap();
     let visible = recorded_db_turn(&mut driver, Mode::Read, "SELECT id,receipt FROM moves");
     let reference = "SELECT COUNT(id), SUM(age) FROM moves";
@@ -382,7 +382,6 @@ fn clarification_requires_observed_correlated_rows_and_certified_aggregates_befo
         question_topics: vec!["floor".into()], accepted_questions: vec![question.into(), "¿Devuelvo el límite inferior de 210 segundos para 3 registros?".into()], ..Default::default()
     });
     node.scenario = causal;
-    driver.set_read_only(true).unwrap();
     let ask = |node: &ScenarioBranchNode, turns: &[EvidenceTurn], q| assess_causal_ask(driver.backend(), node, &[], turns, q);
     assert_eq!(ask(&node, std::slice::from_ref(&visible), question), A::ProbeFirst);
     assert_eq!(ask(&node, &[visible.clone(), guesses], question), A::ProbeFirst);

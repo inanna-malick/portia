@@ -64,8 +64,8 @@ fn play(
     let result = play_script(tree, leaf, early_ask, None);
     for node in &result.0 {
         assert!(node.rollout.is_none());
-        if node.parent_node_id.is_none() {
-            let observed = node.sql_socket_span.as_ref().expect("cold root's physical socket");
+        if node.kv_entry == Some(ParentKvEntry::Cold) {
+            let observed = node.sql_socket_span.as_ref().expect("cold room's physical socket");
             let portia_runtime::EpisodeSpanKind::EnvironmentSocket { socket, .. } = observed.kind else {
                 panic!("first worker span did not open the physical SQL session")
             };
@@ -83,9 +83,17 @@ fn play(
 pub(super) fn write_scripted_worker(
     dir: &std::path::Path, tree: &ScenarioBranchTree, leaf: usize, early_ask: Option<usize>, leaf_script: Option<&[(Mode, String)]>,
 ) -> std::path::PathBuf {
-    let rooms: Vec<Vec<Value>> = tree
-        .lineage_to(leaf).unwrap()
-        .iter()
+    let lineage = tree.lineage_to(leaf).unwrap();
+    write_worker_rooms(dir, &lineage, early_ask, leaf_script.map(|script| (leaf, script)))
+}
+
+fn write_worker_rooms(
+    dir: &std::path::Path,
+    nodes: &[&portia_nursery::procedural_sql::ScenarioBranchNode],
+    early_ask: Option<usize>,
+    leaf_script: Option<(usize, &[(Mode, String)])>,
+) -> std::path::PathBuf {
+    let rooms: Vec<Vec<Value>> = nodes.iter()
         .map(|node| {
             let mut tokens = vec![];
             let mut turn = |mode: Mode, payload: &str| {
@@ -102,7 +110,7 @@ pub(super) fn write_scripted_worker(
             if Some(node.node_id()) == early_ask {
                 turn(Mode::Ask, "Which record should I use?");
             }
-            if let Some(script) = leaf_script.filter(|_| node.node_id() == leaf) {
+            if let Some((_, script)) = leaf_script.filter(|(id, _)| node.node_id() == *id) {
                 for (mode, payload) in script {
                     turn(*mode, payload);
                 }
@@ -223,6 +231,82 @@ fn physical_tree(partition: WorldPartition, projection: DbProjectionOp) -> Scena
         },
     );
     try_operational_tree(world, InteractionChannel::HumanColleague, 0).unwrap()
+}
+
+#[test]
+fn access_boundary_resets_worker_and_rebuilds_entering_state_without_disrupting_siblings() -> anyhow::Result<()> {
+    use super::oracle_capture_tests::operational::semantic_trees;
+    use crate::nursery_cmd::scenario_tree::node_runner::{
+        execute_single_scenario_node, NodeParentFrontier,
+    };
+    use portia_nursery::procedural_sql::{query_wire_relation, NurseryDatabaseSweep};
+    use portia_runtime::{EpisodeSpanKind, StdioQwenWorkerClient};
+
+    let channel = portia_nursery::InteractionChannel::HumanColleague;
+    let mut trees = semantic_trees(channel, &[(713, 24)], &[], |_, _| true)?;
+    let tree = trees.pop().expect("one permission fork world");
+    let sweep = NurseryDatabaseSweep::start(Default::default())?;
+    let cfg = ProceduralTreeRunConfig { channel, structural_only: true, ..Default::default() };
+    let mut tested = 0;
+    for parent_node in tree.nodes.iter().filter(|node| node.parent_node_id().is_none()) {
+        let siblings: Vec<_> = tree.nodes.iter()
+            .filter(|node| node.parent_node_id() == Some(parent_node.node_id())).collect();
+        let cold = *siblings.iter().find(|node| node.is_read_only() != parent_node.is_read_only()).unwrap();
+        let warm = *siblings.iter().find(|node| node.is_read_only() == parent_node.is_read_only()).unwrap();
+        let scratch = tempfile::tempdir()?;
+        let cmd = write_worker_rooms(scratch.path(), &[parent_node, cold, warm], None, None);
+        let mut worker = StdioQwenWorkerClient::spawn_shell(&format!("python3 -u {}", cmd.display()))?;
+        worker.handshake_runtime_metadata("Qwen/Qwen3.5-0.8B-Base")?;
+        // Enable the scripted worker's journal after the unpatched handshake.
+        let _ = journal_cartridge(scratch.path());
+        let root = NodeParentFrontier::root();
+        let mut run = |node, parent| execute_single_scenario_node(
+            &tree, node, None, parent, &sweep, &cfg, Some(&mut worker), 0, None,
+        );
+        let mut parent = run(parent_node, &root)?.next_frontier;
+        assert!(parent.lineage.unbroken());
+
+        // Mark only the physical parent snapshot. A cold child's declared
+        // entering database excludes this independent, undisclosed change.
+        let marked = parent.physical.as_ref().unwrap().fork()?;
+        let db = marked.open()?;
+        db.execute_raw_setup("CREATE TABLE parent_only(k INTEGER); INSERT INTO parent_only VALUES (1);")?;
+        drop(db);
+        parent.physical = Some(marked.freeze()?);
+
+        let isolated = run(cold, &parent)?;
+        let continued = run(warm, &parent)?;
+        for outcome in [&isolated, &continued] {
+            assert!(outcome.receipt.lineage.unbroken() && outcome.receipt.verdict.is_pass(),
+                "{:?}", outcome.receipt.verdict);
+            assert_eq!(outcome.receipt.inherited_history.len(), 1);
+            assert_eq!(outcome.receipt.inherited_history[0].request, parent_node.user_prompt);
+        }
+        assert_eq!(isolated.receipt.kv_entry, Some(ParentKvEntry::Cold));
+        let opening = isolated.receipt.sql_socket_span.as_ref().unwrap();
+        assert!(matches!(opening.kind, EpisodeSpanKind::EnvironmentSocket { turn_index: 0, socket }
+            if socket.access == cold.session.access_mode && opening.text == socket.system_envelope()));
+        assert_eq!(continued.receipt.kv_entry, Some(ParentKvEntry::Replayed));
+        assert!(continued.receipt.sql_socket_span.is_none());
+        for (outcome, expected_marker) in [(&isolated, false), (&continued, true)] {
+            let db = outcome.next_frontier.physical.as_ref().unwrap().open()?;
+            assert_eq!(query_wire_relation(&db, "SELECT k FROM parent_only;").is_ok(), expected_marker);
+        }
+        let journal = std::fs::read_to_string(scratch.path().join("replay.jsonl"))?;
+        let journal: Vec<(usize, String, Vec<u32>, bool, String)> =
+            journal.lines().map(serde_json::from_str).collect::<Result<_, _>>()?;
+        let mut fresh = journal.iter().filter(|(room, ..)| *room == 1);
+        let first = fresh.next().expect("cold child consumed the opening socket");
+        assert!(!first.3);
+        assert_eq!(first.4, opening.text);
+        assert_eq!(first.2, opening.token_ids);
+        assert!(fresh.all(|entry| !entry.3));
+        assert!(journal.iter().any(|entry| entry.0 == 2 && entry.3),
+            "same-access sibling replays the parent after the cold sibling used the worker");
+        tested += 1;
+    }
+    assert_eq!(tested, 2, "both access transition directions exercised");
+    Ok(())
 }
 
 #[test]

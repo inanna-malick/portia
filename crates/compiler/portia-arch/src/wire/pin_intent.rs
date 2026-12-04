@@ -231,8 +231,8 @@ impl PinIntentSpec {
         let invalid = |message: &str| {
             V2CompilerError::WireIntegrity(format!("PinIntent layer {}: {message}", self.layer))
         };
-        if !(2..=4).contains(&self.slots.len()) {
-            return Err(invalid("expected 2 to 4 obligation slots"));
+        if !(1..=4).contains(&self.slots.len()) {
+            return Err(invalid("expected 1 to 4 obligation slots"));
         }
         Self::slots_by_id(std::slice::from_ref(self))?;
         if let RailInitPolicy::FittedSemantic(f) = &self.rail_init {
@@ -338,7 +338,7 @@ mod tests {
     }
 
     #[test]
-    fn clipboards_bind_two_to_four_independent_controls_and_finite_readouts() {
+    fn clipboards_bind_one_to_four_independent_controls_and_finite_readouts() {
         for count in 0..=5 {
             let slots = (0..count)
                 .map(|i| PinIntentSlot {
@@ -361,7 +361,13 @@ mod tests {
                 span_close: port(10),
                 slots,
             };
-            assert_eq!(p.validate(12).is_ok(), (2..=4).contains(&count));
+            assert_eq!(p.validate(12).is_ok(), (1..=4).contains(&count));
+            if count == 1 {
+                let mut collision = p.clone();
+                collision.slots[0].read = collision.span_close.clone();
+                assert!(collision.validate(12).is_err());
+                assert!(p.validate(11).is_err());
+            }
             if count == 2 {
                 let mut reordered = p.clone();
                 reordered.slots.reverse();

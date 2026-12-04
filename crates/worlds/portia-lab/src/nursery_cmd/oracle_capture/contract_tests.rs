@@ -511,13 +511,7 @@ fn checkpoint_rescue_and_oracle_replay_synthesize_identical_grounded_ancestor_pl
     let replay = replay_lineage_on_live_driver(&tree, deep_node.node_id()).expect("live replay");
     let expected_target_entry = format!(
         "{checkpoint_wire}{}",
-        portia_runtime::format_task_user_prompt_envelope(
-            &deep_node.user_prompt,
-            ancestors
-                .last()
-                .filter(|n| n.session.access_mode != deep_node.session.access_mode)
-                .map(|_| deep_node.session.access_mode)
-        )
+        portia_runtime::format_user_prompt_envelope(&deep_node.user_prompt)
     );
     assert_eq!(replay.inherited_history.len(), ancestors.len());
     for (observed, ancestor) in replay.inherited_history.iter().zip(ancestors) {

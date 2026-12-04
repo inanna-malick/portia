@@ -56,7 +56,6 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
             self.config.reset_policy.initial_kv_disposition(),
             &policy,
             socket,
-            env.last_disclosed_access(),
         );
         let span_start = self.spans.len();
         for seg in planned {
@@ -81,9 +80,6 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
                 captured_layers: out.captured_layers,
                 captured_sites: out.captured_sites,
             });
-        }
-        if let Some(socket) = socket {
-            env.record_disclosed_access(socket.access);
         }
         on_event(EpisodeStreamEvent::UserPromptPrefilled {
             ui_turn_index: self.config.base_ui_turn_index,

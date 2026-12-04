@@ -56,12 +56,12 @@ fn atomic(tokenizer: &tokenizers::Tokenizer, text: &str) -> Result<TokenId, V2Co
 }
 
 const TASK_BOUNDARY: u64 = 10_020;
-const READ_ONLY: u64 = 10_000;
 const FK_RESTRICT: u64 = 10_010;
 const THINKING: u64 = 10_100;
 const ROUTER: u64 = 10_200;
 
-fn clipboard_slot(id: u64) -> PinIntentSlot {
+fn fk_restrict_slot() -> PinIntentSlot {
+    let id = FK_RESTRICT;
     let sensor = |i| PulseDriver::SemanticTwinDiode { locus: locus_id(i) };
     use portia_arch::wire::deployment::recurrent::ShutterRole;
     let mut phase_roles = BTreeMap::from([
@@ -143,18 +143,14 @@ impl SqlStanceRecipe {
         if brake >= last_reader {
             return Err(invalid("the second full GQA block leaves no downstream stance sensor site"));
         }
-        let clipboard = clipboard_layer
-            .map(|layer| -> Result<_, V2CompilerError> {
-                Ok(PinIntentSpec {
-                    layer: LayerIndex::new(layer),
-                    rail_init: RailInitPolicy::Token0SwiGlu,
-                    span_close: PulseDriver::SemanticTwinDiode {
-                        locus: locus_id(TASK_BOUNDARY),
-                    },
-                    slots: vec![clipboard_slot(READ_ONLY), clipboard_slot(FK_RESTRICT)],
-                })
-            })
-            .transpose()?;
+        let clipboard = clipboard_layer.map(|layer| PinIntentSpec {
+            layer: LayerIndex::new(layer),
+            rail_init: RailInitPolicy::Token0SwiGlu,
+            span_close: PulseDriver::SemanticTwinDiode {
+                locus: locus_id(TASK_BOUNDARY),
+            },
+            slots: vec![fk_restrict_slot()],
+        });
         let recipe = Self {
             sensor_band: band(brake + 1, last_reader)?.at_sensor(locus_id(ROUTER)),
             motor,
@@ -211,7 +207,7 @@ impl SqlStanceRecipe {
             card.validate(card.physical_width().unwrap_or(0))?;
             if card.layer.get() <= *sensor.steps().end()
                 || card.rail_init != RailInitPolicy::Token0SwiGlu
-                || card.slots != [clipboard_slot(READ_ONLY), clipboard_slot(FK_RESTRICT)]
+                || card.slots != [fk_restrict_slot()]
                 || card.span_close
                     != (PulseDriver::SemanticTwinDiode {
                         locus: locus_id(TASK_BOUNDARY),
@@ -313,18 +309,16 @@ impl SqlStanceRecipe {
         // The terminal payload and the next operator turn discharge the obligation.
         // Tool use keeps the same task and may update individual slots at observation.
         let mut sensors = vec![self.reader(TASK_BOUNDARY, "task_boundary_discharge")];
-        for (id, name) in [(READ_ONLY, "read_only"), (FK_RESTRICT, "fk_restrict")] {
-            for (offset, command) in ["latch", "discharge", "read"].into_iter().enumerate() {
-                let span = if offset == 2 {
-                    self.decision_span()
-                } else {
-                    HostSpan::prefill_segment(PrefillSegmentKind::ToolObs)
-                };
-                sensors.push(
-                    self.reader(id + offset as u64, &format!("{name}_{command}"))
-                        .mounted_on(span),
-                );
-            }
+        for (offset, command) in ["latch", "discharge", "read"].into_iter().enumerate() {
+            let span = if offset == 2 {
+                self.decision_span()
+            } else {
+                HostSpan::prefill_segment(PrefillSegmentKind::ToolObs)
+            };
+            sensors.push(
+                self.reader(FK_RESTRICT + offset as u64, &format!("fk_restrict_{command}"))
+                    .mounted_on(span),
+            );
         }
         let card = Circuit::wire(
             WireLeaf::new(

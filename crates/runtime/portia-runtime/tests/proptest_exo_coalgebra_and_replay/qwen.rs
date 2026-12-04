@@ -3,7 +3,6 @@ use super::*;
 #[derive(Debug, Clone, PartialEq)]
 struct QwenCoalgebraEnv {
     socket: Option<portia_sql_types::SqlSessionSocket>,
-    last_access: Option<portia_sql_types::SessionAccessMode>,
     version: u64,
     catalog_probed: bool,
     row_read: bool,
@@ -19,7 +18,6 @@ impl From<&MockDomainEnv> for QwenCoalgebraEnv {
     fn from(m: &MockDomainEnv) -> Self {
         Self {
             socket: m.socket,
-            last_access: m.last_access,
             version: m.version,
             catalog_probed: m.catalog_probed,
             row_read: m.row_read,
@@ -37,7 +35,6 @@ impl QwenCoalgebraEnv {
     fn to_mock(&self) -> MockDomainEnv {
         MockDomainEnv {
             socket: self.socket,
-            last_access: self.last_access,
             version: self.version,
             catalog_probed: self.catalog_probed,
             row_read: self.row_read,
@@ -86,14 +83,6 @@ impl CoalgebraDomainEnv<QwenChatMlProtocol> for QwenCoalgebraEnv {
 
     fn sql_session_socket(&self) -> Option<portia_sql_types::SqlSessionSocket> {
         self.socket
-    }
-
-    fn last_disclosed_access(&self) -> Option<portia_sql_types::SessionAccessMode> {
-        self.last_access
-    }
-
-    fn record_disclosed_access(&mut self, access: portia_sql_types::SessionAccessMode) {
-        self.last_access = Some(access);
     }
 
     fn state_version(&self) -> u64 {
@@ -194,11 +183,11 @@ fn postthink_cold_and_warm_openers_match_live_sync_async_and_tape() {
         ("Qwen/Qwen3-4B", QWEN3_THINK_CLOSE),
     ] {
         let family: portia_core::ModelFamily = model.parse().unwrap();
-        for (reset_policy, prior_kv_has_tool_obs, previous) in [
-            (SessionResetPolicy::ResetModelAndEnvSession, true, SessionAccessMode::ReadWrite),
-            (SessionResetPolicy::ResetKvPreserveDbSession, true, SessionAccessMode::ReadWrite),
-            (SessionResetPolicy::PreserveWarmSessionKv, false, SessionAccessMode::ReadOnly),
-            (SessionResetPolicy::PreserveWarmSessionKv, true, SessionAccessMode::ReadWrite),
+        for (reset_policy, prior_kv_has_tool_obs) in [
+            (SessionResetPolicy::ResetModelAndEnvSession, true),
+            (SessionResetPolicy::ResetKvPreserveDbSession, true),
+            (SessionResetPolicy::PreserveWarmSessionKv, false),
+            (SessionResetPolicy::PreserveWarmSessionKv, true),
         ] {
             let config = EpisodeConfig { reset_policy, prior_kv_has_tool_obs, max_turns: 2, ..Default::default() };
             let worker = || {
@@ -220,7 +209,6 @@ fn postthink_cold_and_warm_openers_match_live_sync_async_and_tape() {
             };
             let mut live_env = MockDomainEnv {
                 socket: Some(socket),
-                last_access: Some(previous),
                 ..MockDomainEnv::default()
             };
             let env = QwenCoalgebraEnv::from(&live_env).prepare_for_session(reset_policy);
@@ -240,8 +228,6 @@ fn postthink_cold_and_warm_openers_match_live_sync_async_and_tape() {
             let actual: String = before_thinking.iter().map(|span| span.text.as_str()).collect();
             let expected = if reset_policy.resets_kv() {
                 socket.system_envelope() + "<|im_start|>user\nInspect accounts.<|im_end|>\n"
-            } else if previous == SessionAccessMode::ReadWrite {
-                "<|im_start|>user\nenv: access changed to read-only.\nInspect accounts.<|im_end|>\n".into()
             } else {
                 "<|im_start|>user\nInspect accounts.<|im_end|>\n".into()
             };

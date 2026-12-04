@@ -35,6 +35,7 @@ struct ScheduledTreeEntry {
 struct TreeFrontier {
     children: BTreeMap<Option<usize>, Vec<usize>>,
     beam_width: Option<usize>,
+    cold_nodes: BTreeSet<usize>,
     remaining_in_beam: usize,
     candidates: Vec<(bool, usize, NodeParentFrontier)>,
 }
@@ -72,6 +73,8 @@ impl TreeFrontier {
         Self {
             children,
             beam_width: beam_width.filter(|&width| width > 0),
+            cold_nodes: entry.tree.nodes.iter().filter(|node| super::node_runner::changes_session_access(&entry.tree, node))
+                .map(|node| node.node_id()).collect(),
             remaining_in_beam: 0,
             candidates: Vec::new(),
         }
@@ -84,13 +87,26 @@ impl TreeFrontier {
         parent: NodeParentFrontier,
     ) -> Vec<ReadyNode> {
         let ids = self.children.remove(&parent_id).unwrap_or_default();
+        let cold_parent = ids.iter().any(|id| self.cold_nodes.contains(id)).then(|| {
+            let mut cold = parent.clone();
+            cold.resident_snapshot = None;
+            cold.resident_prefix = None;
+            cold.wire_history = Default::default();
+            cold.ancestor_probes.clear();
+            cold.write_ledger = None;
+            Arc::new(cold)
+        });
         let parent = Arc::new(parent);
         ids.into_iter()
             .map(|node_id| ReadyNode {
                 tree_index,
                 node_id,
                 parent_node_id: parent_id,
-                parent: Arc::clone(&parent),
+                parent: Arc::clone(if self.cold_nodes.contains(&node_id) {
+                    cold_parent.as_ref().expect("cold child has a nonresident frontier")
+                } else {
+                    &parent
+                }),
             })
             .collect()
     }
@@ -340,6 +356,7 @@ fn build_scheduled_trees(cfg: &ProceduralTreeRunConfig) -> Result<(Vec<Scheduled
         };
         let parents = tree.nodes.iter()
             .filter(|node| allowed_nodes.as_ref().is_none_or(|ids| ids.contains(&node.node_id())))
+            .filter(|node| !super::node_runner::changes_session_access(&tree, node))
             .filter_map(|node| node.parent_node_id())
             .collect();
         scheduled.push(ScheduledTreeEntry {
@@ -739,6 +756,7 @@ mod tests {
         TreeFrontier {
             children,
             beam_width: width,
+            cold_nodes: BTreeSet::new(),
             remaining_in_beam: 0,
             candidates: Vec::new(),
         }

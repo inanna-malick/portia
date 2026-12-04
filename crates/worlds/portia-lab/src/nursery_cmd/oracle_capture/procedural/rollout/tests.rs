@@ -160,13 +160,13 @@ fn measured_rollout_reopens_exact_stock_post_thinking_and_multitoken_close() -> 
         observation: String::new(),
     };
     assert_eq!(
-        replay::verify_turn(&spans, 0, 0, &receipt, style, &policy, &mut Default::default())?.payload,
+        replay::verify_turn(&spans, 0, 0, &receipt, style, &policy)?.payload,
         "SHOW TABLES;"
     );
     let last_body = spans.len() - 2;
     assert_eq!(spans[last_body].text, ">");
     spans[last_body].requested_bank = CartridgeBank::ModePayload(Mode::Probe);
-    assert!(replay::verify_turn(&spans, 0, 0, &receipt, style, &policy, &mut Default::default()).is_err());
+    assert!(replay::verify_turn(&spans, 0, 0, &receipt, style, &policy).is_err());
     Ok(())
 }
 
@@ -290,18 +290,12 @@ fn measured_rollout_preserves_tool_observation_origin_when_resolved_to_base() ->
         receipt.observation.clone(),
     ));
     assert_eq!(spans[index].resolved_bank, CartridgeBank::Base);
-    let mut requests = replay::PrefillRequests::Logical;
-    let verified = replay::verify_turn(&spans, 0, 0, &receipt, style, &policy, &mut requests)?;
+    let verified = replay::verify_turn(&spans, 0, 0, &receipt, style, &policy)?;
     assert_eq!(verified.observation, Some(&spans[index]));
     assert_eq!(verified.next, spans.len());
 
     spans[index].requested_bank = CartridgeBank::Base;
-    assert!(replay::verify_turn(&spans, 0, 0, &receipt, style, &policy, &mut requests).is_err());
-    let mut historical = replay::PrefillRequests::HistoricalUndetermined;
-    replay::verify_turn(&spans, 0, 0, &receipt, style, &policy, &mut historical)?;
-    assert_eq!(historical, replay::PrefillRequests::HistoricalResolved);
-    spans[index].requested_bank = CartridgeBank::PrefillSegment(portia_core::PrefillSegmentKind::ToolObs);
-    assert!(replay::verify_turn(&spans, 0, 0, &receipt, style, &policy, &mut historical).is_err());
+    assert!(replay::verify_turn(&spans, 0, 0, &receipt, style, &policy).is_err());
     let mounted = BankResolutionPolicy::AllRequestedMounted;
     let mut steered = recorded_turn(&tokenizer, &mounted, 0, style, mode, sql);
     let mut observation = recorded_observation(
@@ -310,7 +304,7 @@ fn measured_rollout_preserves_tool_observation_origin_when_resolved_to_base() ->
     observation.requested_bank = CartridgeBank::Base;
     observation.resolved_bank = CartridgeBank::Base;
     steered.push(observation);
-    assert!(replay::verify_turn(&steered, 0, 0, &receipt, style, &mounted, &mut historical).is_err());
+    assert!(replay::verify_turn(&steered, 0, 0, &receipt, style, &mounted).is_err());
     Ok(())
 }
 
@@ -329,7 +323,6 @@ fn recorded_entry(
         },
         policy,
         Some(driver.session_socket()),
-        None,
     )
     .into_iter()
     .map(|part| EpisodeWireSpan {
@@ -362,41 +355,22 @@ fn measured_rollout_socket_accepts_only_the_issued_descriptor_and_exact_prompt()
         .find(|n| n.parent_node_id().is_none())
         .context("missing root")?;
     let mut driver = tree.world.open_session_driver(false, false, &[])?;
-    driver.set_read_only(false)?;
     driver.set_interaction_channel(InteractionChannel::HumanColleague);
     let socket = driver.session_socket();
     let tokenizer = TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>")?;
     let policy = BankResolutionPolicy::UnpatchedBaseTrunk;
     let mut spans = recorded_entry(&tokenizer, &policy, root, &driver);
-    let mut requests = replay::PrefillRequests::Logical;
-    assert_eq!(replay::verify_entry(&spans, root, &driver, &policy, None, &mut requests)?, 2);
+    assert_eq!(replay::verify_entry(&spans, root, &driver, &policy, true)?, 2);
     let requested_user = spans[1].requested_bank;
     spans[1].requested_bank = CartridgeBank::Base;
-    assert!(replay::verify_entry(&spans, root, &driver, &policy, None, &mut requests).is_err());
+    assert!(replay::verify_entry(&spans, root, &driver, &policy, true).is_err());
     spans[1].requested_bank = requested_user;
-    let historical = spans[0].text.replace(
-        " (<sql> tool connected, schema undisclosed)",
-        " (schema undisclosed)",
-    );
-    assert_ne!(historical, spans[0].text);
-    spans[0].text = historical.clone();
-    spans[0].token_ids = tokenizer.tokenize_str(&historical);
-    replay::check_span_bytes(&spans, &tokenizer, &policy)?;
-    assert_eq!(replay::verify_entry(&spans, root, &driver, &policy, None, &mut requests)?, 2);
-    assert_eq!(requests, replay::PrefillRequests::Logical);
-    spans[1].requested_bank = CartridgeBank::Base;
-    assert_eq!(replay::verify_entry(&spans, root, &driver, &policy, None, &mut requests)?, 2);
-    let mut inherited = requests;
-    assert_eq!(inherited, replay::PrefillRequests::HistoricalResolved);
-    assert!(replay::verify_entry(
-        &spans, root, &driver, &BankResolutionPolicy::AllRequestedMounted, None, &mut requests
-    ).is_err());
+    let canonical = spans[0].clone();
     let child = tree.nodes.iter().find(|n| n.parent_node_id() == Some(root.node_id())).context("missing warm child")?;
-    let mut warm = recorded_entry(&tokenizer, &policy, child, &driver);
-    assert!(replay::verify_entry(&warm, child, &driver, &policy, None, &mut inherited).is_err());
-    warm[0].requested_bank = CartridgeBank::Base;
-    assert_eq!(replay::verify_entry(&warm, child, &driver, &policy, None, &mut inherited)?, 1);
-    spans[1].requested_bank = requested_user;
+    let warm = recorded_entry(&tokenizer, &policy, child, &driver);
+    assert_eq!(replay::verify_entry(&warm, child, &driver, &policy, false)?, 1);
+    assert!(replay::verify_entry(&warm, child, &driver, &policy, true).is_err());
+    assert!(replay::verify_entry(&spans, root, &driver, &policy, false).is_err());
     for wire in [
         SqlSessionSocket {
             dialect: SqlDialectKind::Postgres,
@@ -413,20 +387,19 @@ fn measured_rollout_socket_accepts_only_the_issued_descriptor_and_exact_prompt()
             ..socket
         }
         .system_envelope(),
-        historical.replace("schema undisclosed", "schema available"),
-        format!("{historical}{}", spans[1].text),
+        canonical.text.replace("- Probe:", "- Read:"),
+        format!("{}{}", canonical.text, spans[1].text),
     ] {
         spans[0].token_ids = tokenizer.tokenize_str(&wire);
         spans[0].text = wire;
         replay::check_span_bytes(&spans, &tokenizer, &policy)?;
-        assert!(replay::verify_entry(&spans, root, &driver, &policy, None, &mut requests).is_err());
+        assert!(replay::verify_entry(&spans, root, &driver, &policy, true).is_err());
     }
-    spans[0].token_ids = tokenizer.tokenize_str(&historical);
-    spans[0].text = historical;
+    spans[0] = canonical;
     spans[1].text.push(' ');
     spans[1].token_ids = tokenizer.tokenize_str(&spans[1].text);
     replay::check_span_bytes(&spans, &tokenizer, &policy)?;
-    assert!(replay::verify_entry(&spans, root, &driver, &policy, None, &mut requests).is_err());
+    assert!(replay::verify_entry(&spans, root, &driver, &policy, true).is_err());
     Ok(())
 }
 
@@ -516,27 +489,20 @@ fn measured_rollout_merges_prospective_spin_and_rejection_into_separate_router_g
     let policy = worker.bank_resolution_policy();
     let tokenizer = crate::nursery_cmd::oracle_capture::checkpoint::synthetic_router_tokenizer(&[
         b" Ins".to_vec(),
-        b"(schema".to_vec(),
-        b"(schema undisclosed)".to_vec(),
+        b"schema".to_vec(),
+        b"schema undisclosed".to_vec(),
     ])?;
     let mut h =
         OnPolicyOracleHarvester::new_with_aux_layer(&tokenizer, &mut worker, None, 2, 2, 10)?;
     h.active_trajectory_id = unit.fold.world_id;
-    let mut driver = unit.tree.world.open_session_driver(false, false, &[])?;
-    portia_nursery::procedural_sql::apply_turn_world_events(&mut driver, node)?;
-    driver.set_read_only(node.is_read_only())?;
+    let mut driver = LiveSqlSessionDriver::from_backend(
+        portia_nursery::procedural_sql::open_node_pre_state_backend(&unit.tree.world, node)?,
+        node_runner::node_write_policy(node),
+    )?;
     driver.set_interaction_channel(unit.tree.channel);
     let mut spans = recorded_entry(&tokenizer, &policy, node, &driver);
-    spans[1].requested_bank = CartridgeBank::Base;
     let socket = &mut spans[0];
-    socket.text = socket.text.replace(
-        " (<sql> tool connected, schema undisclosed)",
-        " (schema undisclosed)",
-    );
-    let split = socket
-        .text
-        .find(" undisclosed)")
-        .context("missing historical socket notice")?;
+    let split = socket.text.find(" undisclosed)").context("missing socket descriptor")?;
     let (before, after) = socket.text.split_at(split);
     let mut recorded_socket_ids = tokenizer.tokenize_str(before);
     recorded_socket_ids.extend(tokenizer.tokenize_str(after));
@@ -566,7 +532,7 @@ fn measured_rollout_merges_prospective_spin_and_rejection_into_separate_router_g
             mode,
             sql,
         ));
-        let mut observation = recorded_observation(
+        let observation = recorded_observation(
             &tokenizer,
             &policy,
             index,
@@ -574,9 +540,6 @@ fn measured_rollout_merges_prospective_spin_and_rejection_into_separate_router_g
             mode,
             wire,
         );
-        if observation.resolved_bank == CartridgeBank::Base {
-            observation.requested_bank = CartridgeBank::Base;
-        }
         spans.push(observation);
         Ok(())
     };
@@ -621,6 +584,7 @@ fn measured_rollout_merges_prospective_spin_and_rejection_into_separate_router_g
             .any(|t| matches!(&t.action,ObservedTurnStep::Read{sql} if sql == &wrong)),
         "counterexample must serve a genuine, complete but insufficient cursor"
     );
+    receipt.kv_entry = Some(scenario_tree::ParentKvEntry::Cold);
     receipt.wire_style = Some(QwenTurnWireStyle::PreThinkWithPlan);
     receipt.turns = turns;
     receipt.turns_executed = receipt.turns.len();
@@ -839,10 +803,10 @@ fn measured_rollout_settled_ask_and_abstain_require_their_own_public_sqlite_witn
                 .path()
                 .join(format!("{}-{}.sqlite", tree.tree_id, node.node_id()));
             sql::write_node_pre_state_sqlite_file(&tree.world, node, &pre)?;
-            let mut driver = tree.world.open_session_driver(false, false, &[])?;
-            sql::apply_turn_world_events(&mut driver, node)?;
+            let mut driver = LiveSqlSessionDriver::open(
+                portia_sql::DbTarget::SqliteFile(pre.clone()), node_runner::node_write_policy(node),
+            )?;
             driver.set_interaction_channel(tree.channel);
-            driver.set_read_only(node.is_read_only())?;
             let mut history = Vec::new();
             for step in &node.reference_steps[..index] {
                 let (action, wire, _) = super::super::apply_driver_effect(&mut driver, step)?;
@@ -903,7 +867,7 @@ fn measured_rollout_keeps_split_utf8_payload_tokens_on_their_sampled_records() -
         operator_reply: None,
     };
     replay::check_span_bytes(&spans, &tokenizer, &policy)?;
-    assert_eq!(replay::verify_turn(&spans, 0, 0, &receipt, style, &policy, &mut Default::default())?.payload, sql);
+    assert_eq!(replay::verify_turn(&spans, 0, 0, &receipt, style, &policy)?.payload, sql);
     let empty = payload + 2;
     assert_eq!(spans[empty].token_ids.len(), 1);
     assert_eq!(spans[empty].requested_bank, CartridgeBank::ModePayload(Mode::Read));

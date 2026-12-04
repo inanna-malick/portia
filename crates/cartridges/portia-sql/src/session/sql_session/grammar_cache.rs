@@ -239,7 +239,7 @@ mod tests {
             after, *before,
             "the wildcard fence must change at the same database version"
         );
-        driver.set_read_only(true)?;
+        let driver = LiveSqlSessionDriver::from_setup_sql("", portia_core::SessionWritePolicy::ReadOnly)?;
         assert!(driver.payload_grammar_spec(Mode::Write).is_err());
         Ok(())
     }

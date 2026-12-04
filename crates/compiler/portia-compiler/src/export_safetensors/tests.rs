@@ -729,6 +729,23 @@ fn pin_intent_stock_hf_export_latches_independently_until_discharge_or_close() {
     );
     hf("verify_pin");
 
+    // The same static exporter installs a lone obligation without padding it
+    // with a second semantic slot or changing its canonical physical address.
+    let mut singleton = manifest.clone();
+    singleton.pin_intents[0].slots.truncate(1);
+    let singleton_path = dir.path().join("one-slot.json");
+    std::fs::write(&singleton_path, serde_json::to_vec(&singleton).unwrap()).unwrap();
+    let singleton_receipt = export_cartridge_to_safetensors_dir_with_receipt(
+        &base,
+        &singleton_path,
+        &dir.path().join("one-slot"),
+        &[],
+        true,
+        &options,
+    )
+    .unwrap();
+    assert_eq!(singleton_receipt.clipboard_slots, receipt.clipboard_slots[..1]);
+
     let refused = dir.path().join("refused");
     let error = export_cartridge_to_safetensors_dir_with_receipt(
         &dir.path().join("antipodal"),

@@ -4,7 +4,7 @@
 mod e2e;
 pub(super) mod fixture;
 mod frontier;
-mod operational;
+pub(super) mod operational;
 mod parallel_jobs;
 mod phase_banks;
 mod rollout_reports;

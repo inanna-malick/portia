@@ -325,8 +325,10 @@ pub fn replay_lineage_checking_target_steps(
         &ReferenceTurnStep,
     ) -> Result<()>,
 ) -> Result<LineageReplayReceipt> {
-    let driver = tree.world.open_session_driver(false, false, &[])?;
-    replay_with_driver(tree, node_id, driver, check)
+    let scratch = tempfile::tempdir()?;
+    let db = scratch.path().join("oracle.sqlite");
+    tree.world.write_sqlite_file(&db)?;
+    replay_on_target(tree, node_id, DbTarget::SqliteFile(db), check)
 }
 
 /// Replay trusted, dialect-projected references against a writable fork of the world seed.
@@ -339,16 +341,15 @@ pub fn replay_lineage_checking_target_steps_on(
     ) -> Result<()>,
 ) -> Result<LineageReplayReceipt> {
     let room = seed.fork()?;
-    let driver = portia_sql::session::LiveSqlSessionDriver::open(room.target(), portia_core::SessionWritePolicy::ConfirmWrites)?;
-    replay_with_driver(tree, node_id, driver, check)
+    replay_on_target(tree, node_id, room.target(), check)
 }
 
 pub fn replay_lineage_on_database(tree: &ScenarioBranchTree, node_id: usize, seed: &FrozenRoom) -> Result<LineageReplayReceipt> {
     replay_lineage_checking_target_steps_on(tree, node_id, seed, |_, _, _| Ok(()))
 }
 
-fn replay_with_driver(
-    tree: &ScenarioBranchTree, node_id: usize, mut driver: portia_sql::session::LiveSqlSessionDriver,
+fn replay_on_target(
+    tree: &ScenarioBranchTree, node_id: usize, target: DbTarget,
     mut check: impl FnMut(
         &mut portia_sql::session::LiveSqlSessionDriver,
         usize,
@@ -356,31 +357,47 @@ fn replay_with_driver(
     ) -> Result<()>,
 ) -> Result<LineageReplayReceipt> {
     let lineage = tree.lineage_to(node_id)?;
-    driver.set_interaction_channel(tree.channel);
-    let mut previous_access = None;
+    let mut current = None::<portia_sql::session::LiveSqlSessionDriver>;
     let mut wire = String::new();
     let mut harvested_prefixes = Vec::new();
     let mut last_node_observed = Vec::new();
     let mut inherited_history = Vec::new();
 
     for (wave_idx, node) in lineage.iter().enumerate() {
-        if wave_idx > 0 {
+        let fresh = current.as_ref().is_none_or(|driver| driver.is_read_only() != node.is_read_only());
+        if fresh {
+            use portia_core::SessionWritePolicy;
+            let policy = if node.is_read_only() {
+                SessionWritePolicy::ReadOnly
+            } else {
+                SessionWritePolicy::ConfirmWrites
+            };
+            // The private fork retains the writes produced by trusted ancestor replay.
+            let backend = SqlxMultiDbBackend::open(target.clone())?;
+            apply_turn_world_events_to_backend(&backend, node)?;
+            let mut driver = portia_sql::session::LiveSqlSessionDriver::from_backend(backend, policy)?;
+            driver.set_interaction_channel(tree.channel);
+            if wave_idx > 0 {
+                let memory = &node.transition.entering.memory;
+                if memory.catalog_discovered {
+                    let probe = driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!());
+                    anyhow::ensure!(probe.ok, "entering catalog probe failed: {:?}", probe.error);
+                }
+                for table in &memory.probed_tables {
+                    let sql = format!("DESCRIBE \"{}\";", table.replace('"', "\"\""));
+                    let probe = driver.execute_turn(Mode::Probe, &sql, |_| unreachable!());
+                    anyhow::ensure!(probe.ok, "entering schema probe failed: {:?}", probe.error);
+                }
+                driver.begin_new_task();
+            }
+            wire = driver.session_socket().system_envelope();
+            current = Some(driver);
+        } else if let Some(driver) = current.as_mut() {
             driver.begin_new_task();
+            apply_turn_world_events(driver, node)?;
         }
-        apply_turn_world_events(&mut driver, node)?;
-        driver.set_read_only(node.is_read_only())?;
-        let socket = driver.session_socket();
-        if wave_idx == 0 {
-            wire.push_str(&socket.system_envelope());
-        }
-        let transition = previous_access
-            .filter(|&prior| prior != socket.access)
-            .map(|_| socket.access);
-        wire.push_str(&portia_runtime::format_task_user_prompt_envelope(
-            &node.user_prompt,
-            transition,
-        ));
-        previous_access = Some(socket.access);
+        let driver = current.as_mut().expect("the root initialized a SQL session");
+        wire.push_str(&portia_runtime::format_user_prompt_envelope(&node.user_prompt));
 
         let mut node_steps = Vec::with_capacity(node.reference_steps.len());
         let mut prior_read = None;
@@ -396,7 +413,7 @@ fn replay_with_driver(
                 );
             }
             if node.node_id() == node_id {
-                check(&mut driver, step_index, step)?;
+                check(driver, step_index, step)?;
             }
             if let StepHarvestRole::Harvest(rule) = step.harvest_role {
                 if rule.expected_mode::<Mode>() != step.mode {
@@ -408,7 +425,7 @@ fn replay_with_driver(
                 }
                 harvested_prefixes.push((rule, wire.clone(), prior_read));
             }
-            let (obs_step, read_purpose) = execute_reference_step_on_driver(&mut driver, &mut wire, step)?;
+            let (obs_step, read_purpose) = execute_reference_step_on_driver(driver, &mut wire, step)?;
             if read_purpose.is_some() {
                 prior_read = read_purpose;
             }

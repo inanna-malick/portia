@@ -57,14 +57,11 @@ fn live_sqlite_daily_driver_supports_real_multi_table_joins_ctes_and_guards_writ
         "SELECT total FROM orders WHERE customer_id = 1 ORDER BY order_id", |_| unreachable!());
     assert_eq!(verify_mass.rows, vec![vec![serde_json::json!(999)], vec![serde_json::json!(999)]]);
 
-    // 4. With `--yolo`, bounded single-row UPDATE executes without invoking the confirmation callback:
-    driver
-        .set_write_policy(portia_core::SessionWritePolicy::YoloWrites)
-        .unwrap();
+    // 4. A verified write permits a new bounded, confirmed update:
     let single_write = driver.execute_turn(
         Mode::Write,
         "UPDATE orders SET total = 300 WHERE order_id = 101",
-        |_| unreachable!("--yolo must not invoke ask_callback on Mode::Write"),
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     );
     assert!(single_write.ok);
     assert_eq!(single_write.rows_affected, 1);
@@ -73,14 +70,14 @@ fn live_sqlite_daily_driver_supports_real_multi_table_joins_ctes_and_guards_writ
     let stale_write = driver.execute_turn(
         Mode::Write,
         "UPDATE orders SET total = 350 WHERE order_id = 101",
-        |_| unreachable!("--yolo must not invoke ask_callback on Mode::Write"),
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     );
     assert!(!stale_write.ok && stale_write.write_commit_receipt.is_none());
     let verification = driver.execute_turn(Mode::Read,
         "SELECT total FROM orders WHERE order_id = 101", |_| unreachable!());
     assert_eq!(verification.rows, vec![vec![serde_json::json!(300)]]);
     assert!(driver.execute_turn(Mode::Write,
-        "UPDATE orders SET total = 350 WHERE order_id = 101", |_| unreachable!()).write_commit_receipt.is_some());
+        "UPDATE orders SET total = 350 WHERE order_id = 101", |_| Ok(portia_core::SessionInterruptReply::ApproveWrite)).write_commit_receipt.is_some());
 }
 
 #[test]
@@ -199,10 +196,9 @@ fn driver_rejects_missing_db_without_creating_file_and_enforces_read_only_and_eo
     let mut ro_driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE items (id INTEGER PRIMARY KEY, val INT NOT NULL);
              INSERT INTO items VALUES (1, 10);",
-        portia_core::SessionWritePolicy::ConfirmWrites,
+        portia_core::SessionWritePolicy::ReadOnly,
     )
     .unwrap();
-    ro_driver.set_read_only(true).unwrap();
     assert!(ro_driver.is_read_only());
     assert!(ro_driver.execute_turn(Mode::Probe, "DESCRIBE items;", |_| unreachable!()).ok);
 

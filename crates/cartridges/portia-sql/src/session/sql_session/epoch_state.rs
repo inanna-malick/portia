@@ -8,7 +8,7 @@ use crate::schema::TableSchema;
 use crate::session::observation::{TableName, TableSchemaInfo};
 use crate::{
     CatalogDiscovery, EpistemicSqlGrammarCartridge,
-    SessionMutability, SqlDialectKind, SqlQueryBudget,
+    SqlDialectKind, SqlQueryBudget,
 };
 use anyhow::Result;
 use portia_core::{LegalModeSet, Mode, WriteConfirmState};
@@ -324,11 +324,7 @@ impl LiveSqlSessionDriver {
             has_unsurfaced_tables: catalog.is_discovered() && surfaced.len() < total,
             catalog,
             phase: self.phase_at_observed_epoch(epoch, probed_schemas.len()),
-            mutability: if self.is_read_only() {
-                SessionMutability::ReadOnly
-            } else {
-                SessionMutability::ReadWrite
-            },
+            mutability: self.session_socket().access,
             executed_epoch_reads: &executed_epoch_reads,
             pending_write_targets: &self.write_ledger.pending_write_verifications,
             rejected_epoch_writes: &rejected_epoch_writes,

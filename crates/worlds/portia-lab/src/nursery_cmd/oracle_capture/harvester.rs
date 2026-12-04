@@ -155,7 +155,7 @@ pub(in crate::nursery_cmd) fn parse_chatml_history_entries(
     prefix_wire: &str,
 ) -> Result<Vec<CalibrationHistoryEntry>> {
     validate_alternating_chatml_roles(prefix_wire)?;
-    let (mut socket, prefix_wire) =
+    let (socket, prefix_wire) =
         match portia_sql_types::SqlSessionSocket::strip_system_envelope(prefix_wire) {
             Some((s, rest)) => (Some(s), rest),
             None => (None, prefix_wire),
@@ -173,24 +173,10 @@ pub(in crate::nursery_cmd) fn parse_chatml_history_entries(
                 entries.push(CalibrationHistoryEntry::ToolObs(
                     portia_runtime::ObservationWireChunk::normalize(&full_obs, Mode::Read),
                 ));
-            } else if let Some(ref mut current) = socket {
-                let mut prompt = user_body;
-                for access in [
-                    portia_sql_types::SessionAccessMode::ReadOnly,
-                    portia_sql_types::SessionAccessMode::ReadWrite,
-                ] {
-                    if let Some(text) = prompt.strip_prefix(&format!(
-                        "env: access changed to {}.\n",
-                        access.wire_label()
-                    )) {
-                        current.access = access;
-                        prompt = text;
-                        break;
-                    }
-                }
+            } else if let Some(current) = socket {
                 entries.push(CalibrationHistoryEntry::SqlUserPrompt {
-                    prompt: prompt.to_owned(),
-                    socket: *current,
+                    prompt: user_body.to_owned(),
+                    socket: current,
                 });
             } else {
                 entries.push(CalibrationHistoryEntry::UserPrompt(user_body.to_string()));

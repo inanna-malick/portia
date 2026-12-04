@@ -53,7 +53,7 @@ pub use portia_tui::{
 };
 pub use portia_runtime::WarmKvSessionState;
 pub use worker::{
-    build_followup_prompt, build_initial_prompt, emit_session_outcome_stderr,
+    build_initial_prompt, emit_session_outcome_stderr,
     format_live_schema_summary, format_user_prompt_envelope, format_observation_wire_chunk,
     resolve_default_cartridge_label, resolve_default_cartridge_label_for_model,
     resolve_default_worker_argv, resolve_default_worker_command,

@@ -14,7 +14,7 @@ This crate materializes procedural SQL worlds on SQLite or PostgreSQL and grades
 
 `tree/calibration.rs::seed_indices` schedules independent Fit and Guard seeds in pairs. The first four include one receiving seed on each fold. Each receiving seed brings its linked-posted and linked-missing projections together, including the foreign-key intervention. The baseline projection also supplies paired read-only and writable session arms. `small_calibration_banks_cover_write_verbs_and_matched_clipboard_forks_on_both_folds` checks the three write verbs and both intervention pairs at four and six worlds.
 
-`ScenarioBranchTree::lineage_to` resolves the parent chain. Roots have depth zero. A child's dense node index follows its parent's index and increases depth by one. Use `write_node_pre_state_sqlite_file` and `replay_lineage_on_live_driver` for the SQLite prestate and reference replay.
+`ScenarioBranchTree::lineage_to` resolves the parent chain. Roots have depth zero. A child's dense node index follows its parent's index and increases depth by one. Use `write_node_pre_state_sqlite_file` and `replay_lineage_on_live_driver` for the SQLite prestate and reference replay. A change in access opens a fresh reference session on the same physical lineage, restores the node’s declared discovery and begins its wire with a new socket.
 
 For PostgreSQL, `oracle/references.rs::ScenarioBranchTree::for_dialect` projects the authored SQL after bank authentication. The live grader receives the recorded actions verbatim, the frozen prestate and the frozen poststate. It reconstructs ancestral writes on a fork of the same world seed and restores each room's trigger clock. The scheduler selects this path with `portia-lab nursery --app sql --dialect postgres`.
 

@@ -45,62 +45,14 @@ pub(super) fn check_span_bytes(
     Ok(())
 }
 
-/// The old recorder wrote Base as the requested role when a User or ToolObs bank
-/// fell back. A verified historical socket permits either convention until the
-/// first actual fallback distinguishes them. Its descendants share that decision.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum PrefillRequests {
-    #[default]
-    Logical,
-    HistoricalUndetermined,
-    HistoricalResolved,
-}
-
-impl PrefillRequests {
-    fn accepts(
-        &mut self,
-        span: &EpisodeWireSpan,
-        requested: CartridgeBank,
-        resolved: CartridgeBank,
-    ) -> bool {
-        if span.resolved_bank != resolved {
-            return false;
-        }
-        if resolved != CartridgeBank::Base
-            || !matches!(
-                requested,
-                CartridgeBank::PrefillSegment(PrefillSegmentKind::User | PrefillSegmentKind::ToolObs)
-            )
-        {
-            return span.requested_bank == requested;
-        }
-        if *self == Self::HistoricalUndetermined {
-            *self = if span.requested_bank == requested {
-                Self::Logical
-            } else if span.requested_bank == CartridgeBank::Base {
-                Self::HistoricalResolved
-            } else {
-                return false;
-            };
-        }
-        span.requested_bank
-            == if *self == Self::HistoricalResolved {
-                resolved
-            } else {
-                requested
-            }
-    }
-}
-
 pub(super) fn verify_entry(
     spans: &[EpisodeWireSpan],
     node: &ScenarioBranchNode,
     driver: &LiveSqlSessionDriver,
     policy: &BankResolutionPolicy,
-    prior_access: Option<portia_sql_types::SessionAccessMode>,
-    requests: &mut PrefillRequests,
+    cold: bool,
 ) -> Result<usize> {
-    let disposition = if node.parent_node_id().is_none() {
+    let disposition = if cold {
         KvPrefillDisposition::ResetSessionKv
     } else {
         KvPrefillDisposition::PreserveStatefulSessionKv
@@ -110,32 +62,18 @@ pub(super) fn verify_entry(
         disposition,
         policy,
         Some(driver.session_socket()),
-        prior_access,
     );
     for (i, part) in parts.iter().enumerate() {
         let s = spans.get(i).context("rollout lacks entry span")?;
-        let same_text = if let EpisodeSpanKind::EnvironmentSocket { socket, .. } = s.kind {
-            portia_sql_types::SqlSessionSocket::strip_system_envelope(&s.text)
-                == Some((socket, ""))
-        } else {
-            s.text == part.text
-        };
         ensure!(
             s.kind == part.kind(node.depth())
-                && same_text
+                && s.text == part.text
                 && s.pen == PenOwner::HarnessPen
                 && s.producer_bank.is_none()
                 && s.inferred_mode.is_none()
-                && requests.accepts(s, part.requested_bank, part.resolved_bank),
+                && s.requested_bank == part.requested_bank && s.resolved_bank == part.resolved_bank,
             "rollout differs from issued room/socket entry"
         );
-        if matches!(s.kind, EpisodeSpanKind::EnvironmentSocket { .. }) {
-            *requests = if s.text == part.text {
-                PrefillRequests::Logical
-            } else {
-                PrefillRequests::HistoricalUndetermined
-            };
-        }
     }
     Ok(parts.len())
 }
@@ -156,7 +94,6 @@ pub(super) fn verify_turn<'a>(
     turn: &crate::nursery_cmd::scenario_tree::CompactNodeTranscriptTurn,
     style: portia_core::QwenTurnWireStyle,
     policy: &BankResolutionPolicy,
-    requests: &mut PrefillRequests,
 ) -> Result<Turn<'a>> {
     let mut records = Vec::new();
     let mut idx = start;
@@ -314,7 +251,7 @@ pub(super) fn verify_turn<'a>(
         ensure!(
             matches!(obs.kind, EpisodeSpanKind::ToolObservation { route, .. } if route==mode.route_tag())
                 && obs.text == turn.observation
-                && requests.accepts(obs, requested, policy.resolve(requested))
+                && obs.requested_bank == requested && obs.resolved_bank == policy.resolve(requested)
                 && obs.producer_bank.is_none()
                 && obs.inferred_mode == Some(mode)
                 && obs.pen == PenOwner::HarnessPen,

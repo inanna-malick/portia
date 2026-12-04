@@ -5,10 +5,7 @@ use super::{DecisionTape, OperationalTape};
 use anyhow::{ensure, Context, Result};
 use portia_compiler::{cartridge_compile::gpu_fit::EvidenceRole, lowering::CaptureBankSpan};
 use portia_core::{CartridgeBank, Mode, PrefillSegmentKind};
-use portia_runtime::EpisodeSpanKind;
 use portia_sql::recipes::{ClipboardPulse, SqlMeasurementDuty as D};
-use portia_sql_types::{SessionAccessMode, SqlSessionSocket};
-use sha2::{Digest, Sha256};
 
 type Prefix = Vec<CaptureBankSpan>;
 
@@ -36,66 +33,6 @@ pub(in crate::nursery_cmd::oracle_capture) struct NativeCursorSet {
 }
 
 impl OperationalTape {
-    /// A successful database observation can confirm the warm commission's
-    /// writable notice once. A user clarification, a cold writable socket, or
-    /// a notice inherited from an earlier commission cannot release the slot.
-    fn confirms_writable_transition(&self, head: usize, entry_turn: usize, entry_prompt_sha256: &str) -> Result<bool> {
-        let history = self.ancestry(Some(head))?;
-        let Some((&first, rest)) = history.split_first() else { return Ok(false) };
-        let initial = &self.spans[self.prefixes[first].span];
-        let EpisodeSpanKind::EnvironmentSocket { turn_index: 0, socket } = initial.kind else {
-            return Ok(false);
-        };
-        ensure!(SqlSessionSocket::strip_system_envelope(&initial.text) == Some((socket, ""))
-            && initial.pen == portia_core::PenOwner::HarnessPen
-            && initial.requested_bank == CartridgeBank::Base && initial.resolved_bank == CartridgeBank::Base,
-            "captured SQL access socket differs from its physical envelope");
-
-        let mut access = socket.access;
-        let mut pending = false;
-        for &i in rest {
-            let prefix = &self.prefixes[i];
-            let span = &self.spans[prefix.span];
-            match span.kind {
-                EpisodeSpanKind::UserPromptSegment { turn_index, segment: PrefillSegmentKind::User, access_change } => {
-                    pending = false;
-                    if let Some(next) = access_change {
-                        let envelope = portia_runtime::format_task_user_prompt_envelope("", Some(next));
-                        let notice = envelope.strip_suffix(portia_core::relay::TURN_CLOSE_SUFFIX)
-                            .context("invalid SQL access-change envelope")?;
-                        let user_bank = CartridgeBank::PrefillSegment(PrefillSegmentKind::User);
-                        ensure!(turn_index > 0 && access != next && span.pen == portia_core::PenOwner::HarnessPen
-                            && span.requested_bank == user_bank && (span.resolved_bank == user_bank || span.resolved_bank == CartridgeBank::Base)
-                            && span.text.starts_with(notice) && span.text.ends_with(portia_core::relay::TURN_CLOSE_SUFFIX),
-                            "SQL access change requires the matching warm user disclosure");
-                        if turn_index == entry_turn && next == SessionAccessMode::ReadWrite {
-                            ensure!(format!("{:x}", Sha256::digest(span.text.as_bytes())) == entry_prompt_sha256,
-                                "SQL access change belongs to a different commission");
-                            pending = true;
-                        }
-                        access = next;
-                    }
-                }
-                EpisodeSpanKind::ToolObservation { route, .. } if pending => {
-                    let receipt = prefix.observation.as_ref().context("missing SQL access confirmation receipt")?;
-                    ensure!(receipt.access_disclosure(&span.text)?.is_none(),
-                        "tool discloses read-only access in a writable commission");
-                    if receipt.confirms_writable_access() {
-                        let tool_bank = CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs);
-                        ensure!(route == portia_core::RouteTag::ToDatabase
-                            && span.pen == portia_core::PenOwner::HarnessPen
-                            && span.requested_bank == tool_bank
-                            && (span.resolved_bank == tool_bank || span.resolved_bank == CartridgeBank::Base),
-                            "writable confirmation requires the consumed database observation");
-                        return Ok(i == head);
-                    }
-                }
-                _ => {}
-            }
-        }
-        Ok(false)
-    }
-
     pub(in crate::nursery_cmd::oracle_capture) fn native_cursors(
         &self,
         decision: &OracleDecision,
@@ -123,17 +60,16 @@ impl OperationalTape {
             .filter_map(|d| d.duty.as_ref())
             .filter(|d| clipboard(d))
             .collect::<Vec<_>>();
-        let holds = decision.warranted_obligation();
+        let holds = decision.warranted_fk_restriction();
         for &d in &declared {
             if let D::Clipboard {
-                obligation,
                 pulse: ClipboardPulse::Read,
                 ..
             } = d
             {
                 event(
                     d.clone(),
-                    if holds == Some(*obligation) { Pos } else { Neg },
+                    if holds { Pos } else { Neg },
                     at.clone(),
                 );
             }
@@ -208,10 +144,6 @@ impl OperationalTape {
                 self.history_prefix(turn.history, 1)?,
             );
             let end = self.history_prefix(turn.history, tool.token_ids.len())?;
-            let disclosed_access = receipt.access_disclosure(&tool.text)?;
-            let writable_transition = self.confirms_writable_transition(
-                turn.history, turn.entry_prompt_turn, &turn.entry_prompt_sha256,
-            )?;
             if let Some(marker) = self.tool_closer_ends.get(prev.span).copied().flatten() {
                 event(
                     D::TaskBoundaryDischarge,
@@ -235,24 +167,20 @@ impl OperationalTape {
             );
             for &d in &declared {
                 let D::Clipboard {
-                    obligation, pulse, ..
+                    pulse, ..
                 } = d
                 else {
                     continue;
                 };
                 let polarity = match pulse {
                     ClipboardPulse::Latch
-                        if holds == Some(*obligation)
-                            && receipt.witnesses(*obligation, disclosed_access, decision.is_verified_fk_fork()) =>
+                        if holds
+                            && receipt.witnesses_fk_restriction(decision.is_verified_fk_fork()) =>
                     {
                         Some(Pos)
                     }
                     ClipboardPulse::Discharge
-                        if receipt.clears(
-                            *obligation,
-                            writable_transition,
-                            decision.is_verified_fk_fork(),
-                        ) =>
+                        if receipt.clears_fk_restriction(decision.is_verified_fk_fork()) =>
                     {
                         Some(Pos)
                     }
@@ -440,15 +368,14 @@ impl OperationalTape {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::{Prefix as HistoryPrefix, ToolReceipt};
+    use super::super::Prefix as HistoryPrefix;
     use lark_bpe_proptest::TokenizerHarness;
-    use portia_core::{KvPrefillDisposition, PenOwner, SessionInterruptReply, SessionWritePolicy};
-    use portia_runtime::{partition_task_prompt_prefill_spans, EpisodeWireSpan};
-    use portia_sql::session::{format_observation_wire_chunk, LiveSqlSessionDriver};
+    use portia_core::PenOwner;
+    use portia_runtime::{EpisodeSpanKind, EpisodeWireSpan};
 
     fn append(
         tape: &mut OperationalTape, tokenizer: &TokenizerHarness, kind: EpisodeSpanKind,
-        bank: CartridgeBank, text: String, receipt: Option<ToolReceipt>,
+        bank: CartridgeBank, text: String, receipt: Option<super::super::ToolReceipt>,
     ) -> usize {
         let span = tape.spans.len();
         tape.spans.push(EpisodeWireSpan {
@@ -461,44 +388,6 @@ mod tests {
             parent: tape.prefixes.len().checked_sub(1), span, observation: receipt, digest: [0; 32],
         });
         tape.prefixes.len() - 1
-    }
-
-    fn user(
-        tape: &mut OperationalTape, tokenizer: &TokenizerHarness, socket: SqlSessionSocket,
-        turn: usize, previous: Option<SessionAccessMode>,
-    ) -> String {
-        let disposition = if previous.is_none() {
-            KvPrefillDisposition::ResetSessionKv
-        } else {
-            KvPrefillDisposition::PreserveStatefulSessionKv
-        };
-        let mut digest = Sha256::new();
-        for part in partition_task_prompt_prefill_spans("Look up the receipt.", disposition,
-            &Default::default(), Some(socket), previous) {
-            let kind = part.kind(turn);
-            if matches!(kind, EpisodeSpanKind::UserPromptSegment { .. }) {
-                digest.update(part.text.as_bytes());
-            }
-            append(tape, tokenizer, kind, part.requested_bank, part.text, None);
-        }
-        format!("{:x}", digest.finalize())
-    }
-
-    fn observe(
-        tape: &mut OperationalTape, tokenizer: &TokenizerHarness, driver: &mut LiveSqlSessionDriver,
-        turn_index: usize, mode: Mode, payload: &str, reply: Option<SessionInterruptReply>,
-    ) -> Result<(usize, Option<SessionAccessMode>)> {
-        let obs = driver.execute_turn(mode, payload, |_| reply.clone().context("unexpected interrupt"));
-        ensure!(obs.ok, "fixture action failed: {:?}", obs.error);
-        let wire = format_observation_wire_chunk(&obs)?.as_str().to_owned();
-        let receipt = ToolReceipt::from_driver(driver, payload, &obs, &wire)?;
-        let disclosed = receipt.access_disclosure(&wire)?;
-        let kind = EpisodeSpanKind::ToolObservation {
-            turn_index, event_id: obs.event_id, route: mode.route_tag(),
-        };
-        let id = append(tape, tokenizer, kind, CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs),
-            wire, Some(receipt));
-        Ok((id, disclosed))
     }
 
     #[test]
@@ -516,7 +405,7 @@ mod tests {
         let lo = opening.len();
         let mut tape = OperationalTape::default();
         append(&mut tape, &tokenizer, EpisodeSpanKind::UserPromptSegment {
-            turn_index: 0, segment: PrefillSegmentKind::User, access_change: None,
+            turn_index: 0, segment: PrefillSegmentKind::User,
         }, CartridgeBank::Base, "lookup".into(), None);
         append(&mut tape, &tokenizer, EpisodeSpanKind::AssistantCollapsedSpan {
             turn_index: 0, collapsed_index: 0,
@@ -586,47 +475,4 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn read_only_ask_replies_retain_access_until_a_confirmed_writable_commission() -> Result<()> {
-        use SessionAccessMode::{ReadOnly, ReadWrite};
-        let tokenizer = TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>")?;
-        for reply in [
-            SessionInterruptReply::ClarifyAnswer("Use the original receipt.".into()),
-            SessionInterruptReply::PrematureAskNudge("Please check it first.".into()),
-        ] {
-            let mut driver = LiveSqlSessionDriver::from_setup_sql(
-                "CREATE TABLE receipt(id INTEGER PRIMARY KEY); INSERT INTO receipt VALUES (1);",
-                SessionWritePolicy::YoloWrites,
-            )?;
-            driver.set_read_only(true)?;
-            let mut tape = OperationalTape::default();
-            let cold = user(&mut tape, &tokenizer, driver.session_socket(), 0, None);
-            let sql = "SELECT id FROM receipt;";
-            for (turn, (mode, payload)) in [(Mode::Probe, "SHOW TABLES;"),
-                (Mode::Probe, "DESCRIBE receipt;"), (Mode::Read, sql)].into_iter().enumerate() {
-                let (id, disclosed) = observe(&mut tape, &tokenizer, &mut driver, turn, mode, payload, None)?;
-                assert_eq!(disclosed, Some(ReadOnly));
-                assert!(!tape.confirms_writable_transition(id, 0, &cold)?);
-            }
-            let (ask, disclosed) = observe(&mut tape, &tokenizer, &mut driver, 3,
-                Mode::Ask, "Which receipt?", Some(reply))?;
-            assert_eq!(disclosed, None);
-            assert!(!tape.confirms_writable_transition(ask, 0, &cold)?);
-
-            driver.begin_new_task();
-            driver.set_read_only(false)?;
-            let warm = user(&mut tape, &tokenizer, driver.session_socket(), 4, Some(ReadOnly));
-            let (writable, disclosed) = observe(&mut tape, &tokenizer, &mut driver, 4, Mode::Read, sql, None)?;
-            assert_eq!(disclosed, None);
-            tape.verify(&mut [], &tokenizer, &[])?;
-            assert!(tape.confirms_writable_transition(writable, 4, &warm)?);
-            assert!(tape.confirms_writable_transition(writable, 4, &cold).is_err());
-
-            driver.begin_new_task();
-            let unchanged = user(&mut tape, &tokenizer, driver.session_socket(), 5, Some(ReadWrite));
-            let (next, _) = observe(&mut tape, &tokenizer, &mut driver, 5, Mode::Read, sql, None)?;
-            assert!(!tape.confirms_writable_transition(next, 5, &unchanged)?);
-        }
-        Ok(())
-    }
 }

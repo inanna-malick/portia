@@ -478,13 +478,10 @@ fn epoch_anti_replay_post_commit_abstain_repeat_ask_and_result_cardinality_commu
     // 4. Commit a valid Write (`db_version` advances 0 -> 1):
     //    - Post-write `Verification` `SELECT * FROM items;` is unblocked!
     //    - Once verified (`pending_write == None`, `!vetoed`), `Mode::Abstain` is sealed!
-    driver
-        .set_write_policy(portia_core::SessionWritePolicy::YoloWrites)
-        .unwrap();
     let w_ok = driver.execute_turn(
         Mode::Write,
         "UPDATE items SET label = 'gamma' WHERE id = 1;",
-        |_| unreachable!(),
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     );
     assert!(w_ok.ok && w_ok.rows_affected == 1);
     assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
@@ -553,7 +550,7 @@ fn epoch_exact_repeat_read_unread_table_scoping_and_r8c_safe_rollback_seal() {
 
     let mut driver = LiveSqlSessionDriver::open(
         crate::DbTarget::SqliteFile(tmp.path().into()),
-        portia_core::SessionWritePolicy::YoloWrites,
+        portia_core::SessionWritePolicy::ConfirmWrites,
     )
     .unwrap();
     let harness = TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap();
@@ -562,7 +559,6 @@ fn epoch_exact_repeat_read_unread_table_scoping_and_r8c_safe_rollback_seal() {
     assert!(driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!()).ok);
     assert!(driver.execute_turn(Mode::Probe, "DESCRIBE orders;", |_| unreachable!()).ok);
     assert!(driver.execute_turn(Mode::Read, "SELECT order_id, amount FROM orders WHERE order_id = 10;", |_| unreachable!()).ok);
-    driver.set_write_policy(portia_core::SessionWritePolicy::ConfirmWrites).unwrap();
     let revision = driver.execute_turn(
         Mode::Write,
         "UPDATE orders SET amount = 5 WHERE order_id = 10;",
@@ -579,7 +575,6 @@ fn epoch_exact_repeat_read_unread_table_scoping_and_r8c_safe_rollback_seal() {
     assert!(!r8c_err.ok);
     assert_eq!(driver.task_epistemic_phase().pending_write, PendingWriteObligation::UnresolvedRollback);
     assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Abstain));
-    driver.set_write_policy(portia_core::SessionWritePolicy::YoloWrites).unwrap();
     assert!(
         driver.legal_modes().unwrap().as_slice().contains(&Mode::Write),
         "R8c UPDATE CHECK violation must keep Mode::Write legal even while sibling tables are unprobed"
@@ -589,7 +584,7 @@ fn epoch_exact_repeat_read_unread_table_scoping_and_r8c_safe_rollback_seal() {
     let fk_del = driver.execute_turn(
         Mode::Write,
         "DELETE FROM orders WHERE order_id = 10;",
-        |_| unreachable!(),
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     );
     assert!(!fk_del.ok);
     assert!(
@@ -658,7 +653,7 @@ fn epoch_exact_repeat_read_unread_table_scoping_and_r8c_safe_rollback_seal() {
     let zero_upd = driver.execute_turn(
         Mode::Write,
         "UPDATE orders SET amount = 99 WHERE order_id = 999;",
-        |_| unreachable!(),
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     );
     assert!(zero_upd.ok && zero_upd.rows_affected == 0);
     assert!(

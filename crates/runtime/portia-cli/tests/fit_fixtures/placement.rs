@@ -128,7 +128,7 @@ fn clipboard_worlds(
     profile: &PlacementProfileReceipt,
     physical: &PhysicalFitHistories,
     name: &str,
-) -> Result<BTreeSet<String>> {
+) -> Result<()> {
     let rule = &profile
         .measurements
         .observations
@@ -164,7 +164,7 @@ fn clipboard_worlds(
         "missing independent {name} worlds"
     );
     ensure!(fit.iter().eq(&cohort.fit_worlds) && guard.iter().eq(&cohort.guard_worlds));
-    Ok(fit.union(&guard).cloned().collect())
+    Ok(())
 }
 
 #[path = "placement/compact.rs"]
@@ -338,11 +338,11 @@ fn six_layer_post_capture_places_retained_stages() -> Result<()> {
         .semantic_twins
         .values()
         .flat_map(|t| &t.sensors)
-        .filter(|(rule, _)| rule.ends_with("read_only_read"))
+        .filter(|(rule, _)| rule.ends_with("fk_restrict_read"))
         .flat_map(|(_, pairs)| pairs)
         .map(|[on, _]| &physical.tapes[*on])
         .find(|h| h.fold == EvidenceFold::Guard)
-        .context("missing held-out access decision")?;
+        .context("missing held-out FK decision")?;
     ensure!(history
         .spans
         .last()
@@ -439,7 +439,6 @@ fn six_layer_post_capture_places_retained_stages() -> Result<()> {
             ("recognize_completed_thought", true),
             ("emit_think_close/turn_0", true),
             ("emit_think_close/turn_1", true),
-            ("read_only_read", orient),
             ("fk_restrict_read", orient),
             ("rule_evidence_reader", orient),
             ("R8a_write_target_row/turn_0", orient),
@@ -451,9 +450,8 @@ fn six_layer_post_capture_places_retained_stages() -> Result<()> {
             );
         }
         if orient {
-            let ro = clipboard_worlds(profile, physical, "read_only_read")?;
-            let fk = clipboard_worlds(profile, physical, "fk_restrict_read")?;
-            ensure!(ro.is_disjoint(&fk), "clipboard rules reused worlds");
+            clipboard_worlds(profile, physical, "fk_restrict_read")?;
+            ensure!(!measured.iter().any(|p| p.rule.contains("read_only")));
         }
         let mut motor_layers = BTreeMap::<&str, BTreeSet<usize>>::new();
         for row in &profile.measurements.observations {
@@ -495,7 +493,7 @@ fn six_layer_post_capture_places_retained_stages() -> Result<()> {
                         .cohort(rule)
                         .map_err(anyhow::Error::msg)?;
                     let floor =
-                        if rule.ends_with("read_only_read") || rule.ends_with("fk_restrict_read") {
+                        if rule.ends_with("fk_restrict_read") {
                             0.1
                         } else {
                             0.0
@@ -622,7 +620,7 @@ fn six_layer_post_capture_places_retained_stages() -> Result<()> {
                 probes.iter().all(|p| sites.insert((&p.rule, p.site))),
                 "moving an omitted Thinking turn duplicated a physical Orient probe"
             );
-            ensure!(probes.iter().any(|p| p.rule.ends_with("read_only_read")));
+            ensure!(probes.iter().any(|p| p.rule.ends_with("fk_restrict_read")));
             ensure!(probes
                 .iter()
                 .all(|p| !first_run.iter().any(|t| t.rule == p.rule)));

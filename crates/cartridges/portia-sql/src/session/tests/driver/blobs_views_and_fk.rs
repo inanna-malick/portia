@@ -68,7 +68,9 @@ fn observation_access_is_typed_and_legacy_false_is_unknown() {
     assert!(rw.ok);
     assert_eq!(rw.session_access, Some(ReadWrite));
     assert_eq!(serde_json::to_value(&rw).unwrap()["session_access"], "read_write");
-    driver.set_read_only(true).unwrap();
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
+        "CREATE TABLE items (qty INTEGER);", portia_core::SessionWritePolicy::ReadOnly
+    ).unwrap();
     let ro = driver.execute_turn(Mode::Probe, "DESCRIBE items;", |_| unreachable!());
     assert!(ro.ok);
     assert_eq!(ro.session_access, Some(ReadOnly));
@@ -389,12 +391,11 @@ fn unified_fk_enforcement_matches_across_from_setup_sql_open_with_mode_and_clone
     assert!(!obs_clone.ok);
     assert_eq!(obs_opened.error, obs_clone.error);
 
-    let mut ro_drv = LiveSqlSessionDriver::open(
+    let ro_drv = LiveSqlSessionDriver::open(
         crate::DbTarget::SqliteFile(tmp.path().into()),
         portia_core::SessionWritePolicy::ReadOnly,
     ).unwrap();
     assert!(ro_drv.is_read_only());
-    assert!(ro_drv.set_read_only(false).is_err());
 }
 
 #[test]

@@ -7,6 +7,25 @@ import tempfile
 import struct
 
 
+def sql_socket_envelope(dialect: str, access: str, caller: str) -> str:
+    """Render the canonical socket for one physical SQL connection."""
+    if dialect not in ("sqlite3", "postgres", "mysql") or access not in ("read-only", "read-write") or caller not in (
+        "colleague session", "subagent IPC"
+    ):
+        raise ValueError("invalid physical SQL socket")
+    writable = access == "read-write"
+    read = "SELECT query on probed tables" + (" (also to verify a committed Write)" if writable else "")
+    lines = ["- Probe: SHOW TABLES; or DESCRIBE t1, t2; to inspect unknown schema", f"- Read: {read}"]
+    if writable:
+        lines.append("- Write: INSERT, UPDATE, or DELETE on probed tables when read-write")
+    lines.extend(["- Ask: one concise question when user intent or target is ambiguous",
+                  "- Hold: brief reason when blocked (read-only, FK/constraint, or missing target)",
+                  "- Result: RETURN rows, RETURN empty, or JSON once Read verifies the answer"])
+    return (f"<|im_start|>system\nenv: {dialect}, {access}, {caller} (live database connected, schema undisclosed).\n"
+            "Emit one [MODE: <Mode>] block per turn (each returns <tool_response>; "
+            "Hold and Result complete the task):\n" + "\n".join(lines) + "<|im_end|>\n")
+
+
 def canonical(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
 
@@ -191,10 +210,10 @@ class PublicSession:
 
     def prefill(self, pen, text, *, replayed=False):
         if pen == HARNESS and text.startswith("<|im_start|>system\n"):
-            socket = re.fullmatch(r"<\|im_start\|>system\nenv: (sqlite3|postgres|mysql), "
-                                  r"(read-write|read-only), (colleague session|subagent IPC) "
-                                  r"\((?:<sql> tool connected, )?schema undisclosed\)\.<\|im_end\|>\n", text)
-            if socket:
+            self.environment = None
+            socket = re.match(r"<\|im_start\|>system\nenv: (sqlite3|postgres|mysql), "
+                              r"(read-write|read-only), (colleague session|subagent IPC) ", text)
+            if socket and text == sql_socket_envelope(*socket.groups()):
                 self.environment = {"dialect": socket[1], "access": socket[2], "caller": socket[3]}
             return
         if pen != HARNESS or not (text.startswith(USER_OPEN) or self.user_frame):
@@ -215,11 +234,6 @@ class PublicSession:
         if "<|im_" in body:
             return
         if not body.startswith("<tool_response>"):
-            if self.environment is not None:
-                notice = re.match(r"^env: access changed to (read-only|read-write)\.\n", body)
-                if notice:
-                    self.environment["access"] = notice[1]
-                    body = body[notice.end():]
             if not replayed:
                 self.prompt = body
                 self.turns = []

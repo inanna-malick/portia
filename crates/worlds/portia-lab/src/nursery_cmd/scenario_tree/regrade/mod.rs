@@ -166,7 +166,8 @@ pub(crate) fn regrade_report(
             let mut child_history = rec.inherited_history.clone();
             child_history.push(PublicRoomEvidence { request: rec.user_prompt.clone(), turns: ev_turns.clone() });
             public_histories.insert(rec.node_id, child_history);
-            let pre = match parent.filter(|_| !rescue) {
+            let cold = super::node_runner::changes_session_access(tree, node);
+            let pre = match parent.filter(|_| !rescue && !cold) {
                 Some(id) => {
                     let inherited = snapshots.get(&id).cloned().with_context(|| {
                         format!("{} lacks inherited room snapshot from {id}", coordinate())

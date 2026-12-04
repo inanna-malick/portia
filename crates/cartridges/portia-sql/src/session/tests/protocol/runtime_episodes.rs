@@ -820,7 +820,7 @@ fn episode_machine_handles_write_confirm_revise_fk_error_prefill_and_post_write_
         &BankResolutionPolicy::UnpatchedBaseTrunk,
         portia_runtime::wire::FinalAskReplayPolicy::FollowObservation,
         portia_core::QwenTurnWireStyle::PreThinkWithPlan,
-        Some((driver.session_socket(), None)),
+        Some(driver.session_socket()),
     )
     .unwrap();
     // Cold SQL socket and user prompt, nine groups of four assistant spans, and eight tool replies.

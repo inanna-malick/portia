@@ -1,6 +1,6 @@
 # How a Portia database turn works
 
-Portia uses a raw pretrained Qwen3.5 checkpoint as the decision maker in a stateful SQL session. A user message contains the request alone. The model learns the database layout by issuing probes, and later turns see the observations returned by the database. [Session implementation](../crates/cartridges/portia-sql/src/session)
+Portia uses a raw pretrained Qwen3.5 checkpoint as the decision maker in a stateful SQL session. The opening system message names the database dialect, immutable access, caller and the modes the session has loaded. A read-only socket offers Probe and Read for SQL, plus Ask, Hold and Result for replies. Read-write adds Write. A user message contains the request alone. The model learns the database layout by issuing probes, and later turns see the observations returned by the database. [Session implementation](../crates/cartridges/portia-sql/src/session)
 
 ## Compile the policy once per checkpoint
 

@@ -218,6 +218,8 @@ pub fn drive_sql_session<E: EpistemicDomainEnv<Observation = DriverObservation> 
 ) -> Result<SessionSummaryReceipt> {
     let initial_db_version = env.state_version();
     let start = transcript.len();
+    let socket = env.sql_session_socket();
+    kv.bind_socket(socket);
     let config = EpisodeConfig {
         model_family: worker.provenance.protocol_family(),
         prior_kv_has_tool_obs: kv.has_tool_observation(),
@@ -314,7 +316,7 @@ pub fn drive_sql_session<E: EpistemicDomainEnv<Observation = DriverObservation> 
         }
     })();
     let close = if run.is_ok() {
-        kv.complete(&machine, worker)
+        kv.complete(&machine, socket, worker)
     } else {
         kv.invalidate(worker)
     };

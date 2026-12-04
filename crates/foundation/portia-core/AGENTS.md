@@ -22,7 +22,7 @@ This crate owns the pure protocol and domain types shared by the worker, runtime
 
 `WireProtocol` describes protocol-specific framing and replay operations. `QwenChatMlProtocol` replays a Post thinking block from its original token IDs, display text and closing boundary. `InklingExoIsaProtocol` supplies the native Exo schedule. The runtime interprets their typed requests. `GenerationStopReason` represents how raw generation finished. The stop-token variant carries the observed ID.
 
-`coords/` owns layer and visit coordinates, capture maps and canonical serde keys. `LayerMap` uses layer numbers and `SiteMap` adds a visit suffix at nonzero visits. Keep checkpoint-relative `PlainBpeTokens` distinct from framed control-token sequences. `ObservationWireChunk` and the user-envelope formatter preserve the provenance of operator and tool data. SQL access and caller vocabulary is shared through `portia-sql-types`. Signed world generation belongs in the nursery.
+`coords/` owns layer and visit coordinates, capture maps and canonical serde keys. `LayerMap` uses layer numbers and `SiteMap` adds a visit suffix at nonzero visits. Keep checkpoint-relative `PlainBpeTokens` distinct from framed control-token sequences. `ObservationWireChunk` and the user-envelope formatter preserve the provenance of operator and tool data. The router and the SQL socket use the same `Mode` and `RouteTag` definitions from `portia-sql-types`. Signed world generation belongs in the nursery.
 
 ## Inkling thinking closure
 

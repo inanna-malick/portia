@@ -18,14 +18,14 @@ use portia_runtime::{EpisodeSpanKind, EpisodeWireSpan, StdioQwenWorkerClient};
 use serde_json::Value;
 use std::{collections::BTreeSet, fs, num::NonZeroU16, path::Path};
 
-/// The DB-only fixtures address earlier projections. The warm access controls
+/// The DB-only fixtures address earlier projections. The access controls
 /// are appended last and exercise the independent permission axis below.
 fn omit_access_forks(tree: &mut ScenarioBranchTree) {
     use portia_nursery::procedural_sql::CalibrationExercise;
     tree.nodes.retain(|node| !matches!(node.scenario.calibration_exercise, Some(CalibrationExercise::AccessRename { .. })));
 }
 
-pub(super) fn semantic_trees(
+pub(in crate::nursery_cmd::tests) fn semantic_trees(
     channel: InteractionChannel, access_worlds: &[(u64, u16)], receipt_worlds: &[(u64, u16)],
     keep_entry: fn(ObservationForkFamily, Option<&ScenarioBranchNode>) -> bool,
 ) -> anyhow::Result<Vec<ScenarioBranchTree>> {
@@ -67,20 +67,22 @@ fn fork_and_ancestors(
 }
 
 #[test]
-fn session_access_capture_certifies_hold_latch_and_discharge_on_one_sqlite_world() -> anyhow::Result<()> {
+fn session_access_capture_authenticates_both_cold_sockets_on_one_sqlite_world() -> anyhow::Result<()> {
     use portia_sql_types::SessionAccessMode;
-    let Some(snapshot) = portia_compiler::find_latest_hf_snapshot("Qwen/Qwen3.5-0.8B-Base") else {
-        eprintln!("Skipping offline permission-fork BPE test: no cached Qwen tokenizer");
-        return Ok(());
-    };
-    let source = snapshot.join("tokenizer.json");
-    let tokenizer = TokenizerHarness::from_hf_tokenizer_json(&source)?;
-    let dir = tempfile::tempdir()?;
-    let checkpoint = dir.path().join("checkpoint");
-    let worker = write_checkpoint_tokenized_worker(&checkpoint, &source, &tokenizer);
     let seed = 713;
     let channel = InteractionChannel::HumanColleague;
     let tree = semantic_trees(channel, &[(seed, 24)], &[], |_, _| true)?.pop().expect("one session access world");
+    let dir = tempfile::tempdir()?;
+    let vocabulary = dir.path().join("vocabulary");
+    // Generate the test checkpoint tokenizer locally, then let the worker use
+    // it in physical BPE mode so every reported ID can be decoded independently.
+    super::fixture::write_procedural_oracle_worker_for_trees(
+        &vocabulary, &vocabulary, std::slice::from_ref(&tree),
+    );
+    let source = vocabulary.join("tokenizer.json");
+    let tokenizer = TokenizerHarness::from_hf_tokenizer_json(&source)?;
+    let checkpoint = dir.path().join("checkpoint");
+    let worker = write_checkpoint_tokenized_worker(&checkpoint, &source, &tokenizer);
     {
         use crate::nursery_cmd::oracle_capture::{harvester::evidence::CaptureTrajectory, CalibrationTrajectoryVariant};
         let node = tree.nodes.last().unwrap();
@@ -97,21 +99,27 @@ fn session_access_capture_certifies_hold_latch_and_discharge_on_one_sqlite_world
     let capture:Value=serde_json::from_slice(&fs::read(&output)?)?;
     let pairs=&capture["sibling_pairs"];
     assert_eq!(receipt.verified_observation_pairs,2,"{:?}: {}",pairs["family_coverage"]["session_access"],pairs["rejected"]);
-    let mut transitions=BTreeSet::new();
     for pair in pairs["records"].as_array().unwrap() {
         assert_eq!(pair["family"],"session_access");
         let [a,b]=[&pair["original_arms"][0],&pair["original_arms"][1]];
-        for field in ["parent","prior","turn","prompt"] { assert_eq!(a["access"][field],b["access"][field]); }
+        for field in ["parent","prompt"] { assert_eq!(a["access"][field],b["access"][field]); }
         for field in ["state","world_id","episode_index","sql"] { assert_eq!(a[field],b[field]); }
         assert_ne!(a["router_row"],b["router_row"]);
         let cut=pair["first_differing_span"].as_u64().unwrap() as usize;
         let ta:Vec<EpisodeWireSpan>=serde_json::from_value(a["history_spans"].clone())?;
         let tb:Vec<EpisodeWireSpan>=serde_json::from_value(b["history_spans"].clone())?;
+        assert_eq!(cut,0);
         assert_eq!(ta.len(),tb.len());
-        for (l,r) in ta[..cut].iter().zip(&tb[..cut]) {
-            assert_eq!(l.token_ids,r.token_ids);
-            assert_eq!(l.requested_bank,r.requested_bank);
-            assert_eq!(l.resolved_bank,r.resolved_bank);
+        assert_eq!(ta[1].text,tb[1].text);
+        assert_eq!(ta[1].token_ids,tb[1].token_ids);
+        let first_token = ta[0].token_ids.iter().zip(&tb[0].token_ids)
+            .position(|(left, right)| left != right).expect("cold socket token divergence");
+        assert_eq!(pair["first_differing_token"], first_token);
+        assert_eq!(pair["token_in_span"], first_token);
+        for tape in [&ta, &tb] {
+            for span in tape {
+                assert_eq!(tokenizer.tok_env().tok_trie().decode(&span.token_ids), span.text.as_bytes());
+            }
         }
         let [body_a,body_b] = [&ta,&tb].map(|tape| ObservationWireChunk::extract_tool_response_body(&tape.last().unwrap().text).unwrap());
         let [data_a,data_b] = [body_a,body_b].map(portia_sql::session::strip_read_only_trailer);
@@ -128,24 +136,25 @@ fn session_access_capture_certifies_hold_latch_and_discharge_on_one_sqlite_world
         hidden.history_spans[cut].text.clone_from(&left.history_spans[cut].text);
         hidden.history_spans[cut].token_ids.clone_from(&left.history_spans[cut].token_ids);
         assert!(verify_session_access(&tokenizer,&left,&hidden).is_err());
+        let mut forged_socket = right.clone();
+        let span = &mut forged_socket.history_spans[0];
+        span.text = span.text.replace("- Probe:", "- Read:");
+        span.token_ids = tokenizer.tokenize_str(&span.text);
+        assert!(verify_session_access(&tokenizer,&left,&forged_socket).is_err());
         let mut forged_row = right.clone();
         let observed=forged_row.history_spans.last_mut().unwrap();
         observed.text=portia_core::ObservationWireChunk::from_tool_response_text(portia_core::Mode::Read,"unrelated row").into_string();
         observed.token_ids=tokenizer.tokenize_str(&observed.text);
         assert!(verify_session_access(&tokenizer,&left,&forged_row).is_err());
         for (arm,tape) in [(a,&ta),(b,&tb)] {
-            let prior:SessionAccessMode=serde_json::from_value(arm["access"]["prior"].clone())?;
             let current:SessionAccessMode=serde_json::from_value(arm["access"]["current"].clone())?;
-            transitions.insert((prior.is_read_only(), current.is_read_only()));
-            let expected_change=(current!=prior).then_some(current);
-            assert!(matches!(tape[cut].kind,EpisodeSpanKind::UserPromptSegment{access_change,..} if access_change==expected_change));
-            assert_eq!(tape[cut].text,portia_runtime::format_task_user_prompt_envelope(arm["access"]["prompt"].as_str().unwrap(), expected_change));
+            assert!(matches!(tape[0].kind,EpisodeSpanKind::EnvironmentSocket { socket, turn_index: 0 } if socket.access==current));
+            assert_eq!(tape[1].text,portia_runtime::format_user_prompt_envelope(arm["access"]["prompt"].as_str().unwrap()));
             assert_eq!(arm["target_sql_step"],0);
             let expected=if current.is_read_only() { portia_core::Mode::Abstain } else { portia_core::Mode::Write };
             assert_eq!(arm["warrant"][0], serde_json::to_value(expected)?);
         }
     }
-    assert_eq!(transitions.len(),4);
     Ok(())
 }
 
@@ -193,7 +202,7 @@ fn postthink_access_and_fk_publish_scoped_semantic_controls() -> anyhow::Result<
     let matrices = portia_compiler::read_activation_sidecar(&sidecar)?;
     evidence.verify_semantic_binding(matrices.get("semantic_history_sha256").map(Vec::as_slice))?;
     let histories = &evidence.physical_histories;
-    assert_eq!(histories.semantic_twins.len(), 2, "read-only and FK duties need their own scope");
+    assert_eq!(histories.semantic_twins.len(), 1, "only FK evidence drives clipboard duties");
     let pairs = capture["sibling_pairs"]["records"].as_array().unwrap();
     let decisions = capture["oracle_decisions"].as_array().unwrap();
     assert!(decisions.iter().any(|d| d["completed_choice"]["token_ids"].as_array().is_some_and(|a| !a.is_empty())
@@ -205,18 +214,25 @@ fn postthink_access_and_fk_publish_scoped_semantic_controls() -> anyhow::Result<
         assert_eq!(emitted["stop_reason"]["token_id"], 248069);
         assert!(!emitted["token_ids"].as_array().unwrap().is_empty());
     }
-    let mut scope_by_family = std::collections::BTreeMap::new();
+    let (scope, controls) = histories.semantic_twins.iter().next().unwrap();
+    let mut access_pairs = 0;
+    let mut fk_pairs = 0;
     for pair in pairs {
-        let family = pair["family"].as_str().unwrap();
-        let witness = match family {
-            "session_access" => pair["family_id"].as_str().unwrap(),
-            "restricted_mutation" => pair["pair_id"].as_str().unwrap(),
+        let witness = match pair["family"].as_str().unwrap() {
+            "session_access" => {
+                access_pairs += 1;
+                let id = pair["family_id"].as_str().unwrap();
+                assert_eq!(pair["first_differing_span"], 0);
+                assert!(pair["original_arms"].as_array().unwrap().iter().all(|arm| arm["entry"] == "cold"));
+                assert!(!controls.pairs.iter().any(|twin| twin.source.starts_with(&format!("{id}/"))));
+                continue;
+            }
+            "restricted_mutation" => {
+                fk_pairs += 1;
+                pair["pair_id"].as_str().unwrap()
+            }
             other => panic!("fixture yielded unrelated family {other}"),
         };
-        let read = format!("{witness}/read");
-        let (scope, controls) = histories.semantic_twins.iter().find(|(_, c)|
-            c.pairs.iter().any(|twin| twin.source == read)).expect("missing verified read source");
-        if let Some(previous) = scope_by_family.insert(family, scope) { assert_eq!(previous, scope); }
         assert!(!evidence.stages.contains_key(scope), "stock checkpoint has no measured receiver rail");
         for sensor in controls.sensors.keys() {
             assert!(!evidence.stages[sensor].is_empty());
@@ -243,7 +259,7 @@ fn postthink_access_and_fk_publish_scoped_semantic_controls() -> anyhow::Result<
         assert_eq!(controls.ports.len(), 4);
         assert_eq!(controls.sensors.len(), 4);
     }
-    assert_ne!(scope_by_family["session_access"], scope_by_family["restricted_mutation"]);
+    assert_eq!((access_pairs, fk_pairs), (2, 2));
     Ok(())
 }
 

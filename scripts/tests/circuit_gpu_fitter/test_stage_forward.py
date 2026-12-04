@@ -1070,6 +1070,14 @@ class StageForwardTests(unittest.TestCase):
 
 _PLACEMENT_ACCESS_TRAILER = "-- session_access: READ_ONLY (writes disabled)"
 _SQL_OBSERVATION_TOKENS = ("_name", "posted_movements", "-- session_tx: committed", "(APPLIED)", "pk:", "CREATE TABLE")
+# The fixture's synthetic GQA keys on SQL verbs and the user role. Keep the
+# socket's prose examples distinct from executed SQL and the actual role token.
+# These lossless BPE merges leave isolated operative marker IDs unchanged.
+_PLACEMENT_SOCKET_PROSE = (
+    " SHOW TABLES; or DESCRIBE t1, t2; to inspect unknown schema",
+    " SELECT query on probed tables",
+    " when user intent",
+)
 
 
 def write_sql_checkpoint(path, tokenizer_snapshot=None, *, clipboard_host=False, separable_router=False, hybrid_placement=False,
@@ -1081,7 +1089,9 @@ def write_sql_checkpoint(path, tokenizer_snapshot=None, *, clipboard_host=False,
     if placement_lexicon is not None and not hybrid_placement:
         raise ValueError("placement lexicon requires the hybrid placement fixture")
     separable_router = separable_router or hybrid_placement
-    extra_lexemes = (_PLACEMENT_ACCESS_TRAILER, *_SQL_OBSERVATION_TOKENS, "_units \n") if hybrid_placement else ()
+    extra_lexemes = (
+        _PLACEMENT_ACCESS_TRAILER, *_SQL_OBSERVATION_TOKENS, "_units \n", *_PLACEMENT_SOCKET_PROSE,
+    ) if hybrid_placement else ()
     if payload_read_tables is not None:
         from tests.hf_release.payload_read import configure_payload_read, payload_lexemes
         if tokenizer_snapshot is not None or separable_router:
@@ -1090,6 +1100,10 @@ def write_sql_checkpoint(path, tokenizer_snapshot=None, *, clipboard_host=False,
     tokenizer, ids = write_sql_tokenizer(
         path, tokenizer_snapshot, extra_lexemes=extra_lexemes, placement_lexicon=placement_lexicon,
     )
+    if hybrid_placement and tokenizer_snapshot is None:
+        for prose in _PLACEMENT_SOCKET_PROSE:
+            if len(tokenizer.encode(prose, add_special_tokens=False)) != 1:
+                raise ValueError(f"fixture tokenizer must keep socket prose separate from live markers: {prose!r}")
     hidden = 48 if hybrid_placement else 32
     layers = (["full_attention", *(["linear_attention"] * 4), "full_attention"]
               if hybrid_placement else ["full_attention"] * 3 + ["linear_attention"] * clipboard_host)
@@ -1274,9 +1288,8 @@ def configure_placement_thoughts(model, tokenizer):
     attention.o_proj.weight[5, 3 * 8 + 3] = 0.7
     attention.q_proj.weight[3 * 16 + 8 + 3, 0] = -12
     attention.q_proj.weight[3 * 16 + 8 + 3, 1] = 16
-    # A new signed lookup's row count clears the previous access disclosure. A subsequent
-    # READ_ONLY trailer sets it again. Query this native DeltaNet head at the
-    # router colon, where earlier read-only arms can still be in the same KV.
+    # A signed lookup's row count clears the preceding lookup signal. Its
+    # READ_ONLY trailer sets the signal that the router colon reads.
     lookup = model.model.layers[1].linear_attn
     lookup.conv1d.weight[:, 0, -1] = 1
     lookup.dt_bias.fill_(-12)

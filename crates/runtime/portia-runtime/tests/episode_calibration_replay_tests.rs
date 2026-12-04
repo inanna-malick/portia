@@ -157,12 +157,6 @@ impl portia_core::CoalgebraDomainEnv<portia_core::relay::protocol::QwenChatMlPro
     fn sql_session_socket(&self) -> Option<portia_sql_types::SqlSessionSocket> {
         self.socket
     }
-    fn last_disclosed_access(&self) -> Option<portia_sql_types::SessionAccessMode> {
-        self.last_access
-    }
-    fn record_disclosed_access(&mut self, access: portia_sql_types::SessionAccessMode) {
-        self.last_access = Some(access);
-    }
 
     fn state_version(&self) -> u64 {
         self.version
@@ -1055,7 +1049,6 @@ fn sql_task_prefix_matches_live_coalgebra_and_fails_closed_on_mismatched_tape() 
     ] {
         let env = MockDomainEnv {
             socket: Some(socket),
-            last_access: Some(SessionAccessMode::ReadWrite),
             ..Default::default()
         };
         let policy = BankResolutionPolicy::AllRequestedMounted;

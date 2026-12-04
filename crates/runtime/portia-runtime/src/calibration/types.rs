@@ -100,13 +100,6 @@ pub enum CalibrationHistoryEntry {
 }
 
 impl CalibrationHistoryEntry {
-    pub(super) fn sql_access(&self) -> Option<portia_sql_types::SessionAccessMode> {
-        match self {
-            Self::SqlUserPrompt { socket, .. } => Some(socket.access),
-            _ => None,
-        }
-    }
-
     #[must_use]
     pub const fn is_user_role(&self) -> bool {
         matches!(
@@ -172,8 +165,24 @@ pub fn validate_calibration_history(history: &[CalibrationHistoryEntry]) -> Resu
     ) {
         return Err(CalibrationError::MustOpenWithUserPrompt.into());
     }
+    // A calibration history is one physical KV session.
+    let session_socket = match first {
+        CalibrationHistoryEntry::SqlUserPrompt { socket, .. } => Some(socket),
+        _ => None,
+    };
     let mut prev_user = false;
     for (idx, entry) in history.iter().enumerate() {
+        match entry {
+            CalibrationHistoryEntry::SqlUserPrompt { socket, .. }
+                if Some(socket) != session_socket =>
+            {
+                return Err(CalibrationError::InvalidChatMlPrefix(format!(
+                    "SQL session socket differs at history entry {idx}"
+                ))
+                .into());
+            }
+            _ => {}
+        }
         if let CalibrationHistoryEntry::RecordedAssistantTurn { spans, wire_style } = entry {
             validate_recorded_turn(idx, *wire_style, spans)?;
         }
@@ -551,7 +560,8 @@ pub fn classify_payload_capture_boundaries(
 
 #[cfg(test)]
 mod tests {
-    use super::{classify_payload_capture_boundaries, CaptureBoundary};
+    use super::{classify_payload_capture_boundaries, validate_calibration_history, CalibrationHistoryEntry, CaptureBoundary};
+    use portia_core::Mode;
 
     #[test]
     fn long_json_result_payload_pins_pos_three_even_when_stride_exceeds_one() {
@@ -569,5 +579,32 @@ mod tests {
         let bounds = classify_payload_capture_boundaries(&long_result_tokens, &close);
         assert_eq!(bounds.get(&2), Some(&CaptureBoundary::Background));
         assert_eq!(bounds.get(&3), Some(&CaptureBoundary::Background));
+    }
+
+    #[test]
+    fn calibration_history_stays_within_one_sql_socket() {
+        use portia_sql_types::{InteractionChannel, SessionAccessMode, SqlDialectKind, SqlSessionSocket};
+
+        let socket = SqlSessionSocket {
+            caller: InteractionChannel::HumanColleague,
+            dialect: SqlDialectKind::Sqlite,
+            access: SessionAccessMode::ReadWrite,
+        };
+        let prompt = |socket| CalibrationHistoryEntry::SqlUserPrompt {
+            prompt: "Inspect accounts.".into(),
+            socket,
+        };
+        let mut history = [
+            prompt(socket),
+            CalibrationHistoryEntry::AssistantTurn {
+                mode: Mode::Abstain,
+                plan: String::new(),
+                payload: "No matching account.".into(),
+            },
+            prompt(socket),
+        ];
+        assert!(validate_calibration_history(&history).is_ok());
+        history[2] = prompt(SqlSessionSocket { access: SessionAccessMode::ReadOnly, ..socket });
+        assert!(validate_calibration_history(&history).is_err());
     }
 }

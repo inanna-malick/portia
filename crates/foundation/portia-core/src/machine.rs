@@ -385,10 +385,6 @@ pub trait CoalgebraDomainEnv<P: WireProtocol>: Sized {
     fn sql_session_socket(&self) -> Option<portia_sql_types::SqlSessionSocket> {
         None
     }
-    fn last_disclosed_access(&self) -> Option<portia_sql_types::SessionAccessMode> {
-        None
-    }
-    fn record_disclosed_access(&mut self, _access: portia_sql_types::SessionAccessMode) {}
 
     type Observation: EpisodeObservation<P>;
 

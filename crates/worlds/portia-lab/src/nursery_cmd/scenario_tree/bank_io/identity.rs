@@ -403,10 +403,12 @@ impl ScenarioBankIdentity {
                 };
                 ensure!(rec.trigger_clock == clock,
                     "tree {} node {} trigger clock differs from the bank-bound room", ep.tree_id, rec.node_id);
-                if report.dialect == NurseryDialect::Postgres && !report.self_check
-                    && rec.parent_node_id.is_none() && !rec.turns.is_empty() {
+                let cold = rec.parent_node_id.is_none()
+                    || super::super::node_runner::changes_session_access(material, expected);
+                if cold && !report.self_check && !rec.turns.is_empty()
+                    && (report.dialect == NurseryDialect::Postgres || rec.parent_node_id.is_some()) {
                     ensure!(rec.kv_entry == Some(crate::nursery_cmd::scenario_tree::ParentKvEntry::Cold)
-                        && rec.sql_socket_span.is_some(), "live PostgreSQL root lacks its cold socket");
+                        && (rec.sql_socket_span.is_some() || rec.rollout.is_some()), "live cold entry lacks its socket");
                 }
                 if let Some(span) = &rec.sql_socket_span {
                     let socket = portia_sql_types::SqlSessionSocket {
@@ -414,7 +416,8 @@ impl ScenarioBankIdentity {
                         access: expected.session.access_mode,
                         caller: report.channel,
                     };
-                    ensure!(rec.parent_node_id.is_none()
+                    ensure!((cold || rec.lineage == super::super::LineageContinuity::CheckpointRescued)
+                        && rec.kv_entry == Some(super::super::ParentKvEntry::Cold)
                         && matches!(span.kind, portia_runtime::EpisodeSpanKind::EnvironmentSocket { turn_index: 0, socket: observed } if observed == socket)
                         && portia_sql_types::SqlSessionSocket::strip_system_envelope(&span.text) == Some((socket, "")),
                         "report cold socket differs from the bank-bound room or dialect");

@@ -190,19 +190,19 @@ fn execute_probe_and_execute_read_are_structurally_disjoint_and_task_write_histo
 }
 
 #[test]
-fn readonly_toggle_restores_yolo_policy_and_reserved_keyword_table_tracks_clean_epoch() {
-    let mut driver = LiveSqlSessionDriver::from_setup_sql(
+fn readonly_and_yolo_sessions_keep_distinct_policy_and_reserved_keyword_table_tracks_clean_epoch() {
+    let open = |policy| LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE wallets (id INTEGER PRIMARY KEY, balance INT NOT NULL, tier TEXT NOT NULL);
          CREATE TABLE products (id INTEGER PRIMARY KEY, price INT NOT NULL, tier TEXT NOT NULL);
          CREATE TABLE \"order\" (\"index\" INTEGER PRIMARY KEY, note TEXT NOT NULL);
          INSERT INTO wallets VALUES (1, 100, 'VIP'), (2, 200, 'HOLD');
          INSERT INTO products VALUES (10, 50, 'STD'), (20, 75, 'HOLD');
          INSERT INTO \"order\" VALUES (1, 'initial');",
-        portia_core::SessionWritePolicy::YoloWrites,
+        policy,
     )
     .unwrap();
+    let mut driver = open(portia_core::SessionWritePolicy::ReadOnly);
 
-    driver.set_read_only(true).unwrap();
     let ro_probe = driver.execute_turn(Mode::Probe, "DESCRIBE wallets;", |_| unreachable!());
     assert!(ro_probe.ok, "{ro_probe:?}");
     let ro_read = driver.execute_turn(
@@ -216,7 +216,7 @@ fn readonly_toggle_restores_yolo_policy_and_reserved_keyword_table_tracks_clean_
     assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Result));
     assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
 
-    driver.set_read_only(false).unwrap();
+    let mut driver = open(portia_core::SessionWritePolicy::YoloWrites);
     assert!(driver.is_yolo());
     driver.mark_all_tables_probed().unwrap();
     driver.begin_new_task();
@@ -662,16 +662,11 @@ fn prior_read_state_transitions_and_session_write_policy_rejects_invalid_combina
     driver.begin_new_task();
     assert_eq!(driver.task_epistemic_phase().prior_read, PriorReadState::Unread);
 
-    // 5. ReadOnly session never coexists with `yolo == true`:
-    driver.set_write_policy(SessionWritePolicy::ReadOnly).unwrap();
-    assert!(driver.is_read_only());
-    assert!(!driver.is_yolo());
-    assert_eq!(driver.write_policy(), SessionWritePolicy::ReadOnly);
 }
 
 #[test]
-fn readonly_opened_session_is_monotonically_locked_and_cannot_escalate_via_set_read_only_false() {
-    let mut ro_session = LiveSqlSessionDriver::from_setup_sql(
+fn readonly_opened_session_has_matching_backend_and_socket_and_excludes_writes() {
+    let ro_session = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT NOT NULL);
          INSERT INTO items VALUES (1, 'anchor');",
         SessionWritePolicy::ReadOnly,
@@ -680,16 +675,8 @@ fn readonly_opened_session_is_monotonically_locked_and_cannot_escalate_via_set_r
 
     assert!(ro_session.is_read_only());
     assert!(ro_session.backend().is_read_only());
-
-    // Attempting to escalate a `ReadOnly`-opened session via `set_read_only(false)`,
-    // or an explicit writable policy must leave the session read-only:
-    assert!(ro_session.set_read_only(false).is_err());
-    assert!(ro_session
-        .set_write_policy(SessionWritePolicy::ConfirmWrites)
-        .is_err());
-
-    assert!(ro_session.is_read_only());
-    assert!(ro_session.backend().is_read_only());
+    assert!(!ro_session.is_yolo());
+    assert_eq!(ro_session.session_socket().access, portia_sql_types::SessionAccessMode::ReadOnly);
     assert_eq!(ro_session.write_policy(), SessionWritePolicy::ReadOnly);
     assert!(!ro_session.legal_modes().unwrap().as_slice().contains(&Mode::Write));
 }

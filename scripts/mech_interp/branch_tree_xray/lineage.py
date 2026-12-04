@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 
-from portia_schemas.nursery_report import recorded_sql_socket_envelopes, sql_socket_envelopes
+from portia_schemas.nursery_report import recorded_sql_socket_envelope, sql_socket_envelope
 from portia_schemas.sql_modes import MODE_TOKEN_IDS_QWEN35, mode_token_piece, require_mode_header_ids
 
 
@@ -133,7 +133,7 @@ def _normalize_access_label(raw_access: Optional[str]) -> Optional[str]:
     raise ValueError(f"Invalid SQL session access mode {raw_access!r}")
 
 
-def _sql_socket_bytes(socket: Dict[str, Any]) -> tuple[str, str]:
+def _sql_socket_bytes(socket: Dict[str, Any]) -> str:
     dialect_raw = str(socket.get("dialect") or "sqlite3").strip().lower()
     dialect = "sqlite3" if dialect_raw in ("sqlite", "sqlite3") else dialect_raw
     access = _normalize_access_label(socket.get("access_mode") or socket.get("access")) or "read-write"
@@ -141,7 +141,7 @@ def _sql_socket_bytes(socket: Dict[str, Any]) -> tuple[str, str]:
     callers = {"subagent_ipc": "subagent IPC", "subagent-ipc": "subagent IPC", "subagent ipc": "subagent IPC",
                "subagent": "subagent IPC", "ipc": "subagent IPC", "human_colleague": "colleague session",
                "human-colleague": "colleague session", "colleague": "colleague session", "colleague session": "colleague session"}
-    return sql_socket_envelopes(dialect, access, callers.get(caller_raw, caller_raw))
+    return sql_socket_envelope(dialect, access, callers.get(caller_raw, caller_raw))
 
 
 def _recorded_socket_span(room: dict) -> dict | None:
@@ -158,9 +158,7 @@ def _recorded_socket_span(room: dict) -> dict | None:
     return lean if lean is not None else full
 
 
-def _format_task_user_envelope(user_prompt: str, access_transition: Optional[str]) -> str:
-    if access_transition:
-        return f"<|im_start|>user\nenv: access changed to {access_transition}.\n{user_prompt}<|im_end|>\n"
+def _format_task_user_envelope(user_prompt: str) -> str:
     return f"<|im_start|>user\n{user_prompt}<|im_end|>\n"
 
 
@@ -175,7 +173,8 @@ def _rollout_prefix(chain, fork_index, wire_style, socket_span):
     spans = []
     for depth, room in enumerate(chain):
         measured = room["rollout"]["spans"]
-        if not measured or room.get("depth") != depth:
+        turn_base = room["depth"]
+        if not measured or room.get("depth") != chain[0].get("depth", 0) + depth:
             raise MissingTurnFraming("exact SQL X-ray unavailable: missing physical room ancestry")
         if ((depth == 0 and room.get("kv_entry") not in (None, "cold"))
                 or (depth != 0 and room.get("kv_entry") not in (None, "resident", "replayed"))):
@@ -206,7 +205,7 @@ def _rollout_prefix(chain, fork_index, wire_style, socket_span):
                     raise ValueError("unexpected environment socket in a warm SQL history")
                 role = "env_socket"
             elif kind == "UserPromptSegment":
-                if (fields["turn_index"] != depth or previous_turn is not None or span["pen"] != "HarnessPen"
+                if (fields["turn_index"] != turn_base or previous_turn is not None or span["pen"] != "HarnessPen"
                         or req not in ("Base", "Prefill:" + fields["segment"])):
                     raise ValueError("out-of-order recorded room entry")
                 role = "ancestor_room" if ancestor else "user_prompt"
@@ -214,7 +213,7 @@ def _rollout_prefix(chain, fork_index, wire_style, socket_span):
                 if (previous_turn is None or fields["turn_index"] != previous_turn
                         or span["pen"] != "HarnessPen" or req not in ("Base", "Prefill:ToolObs")):
                     raise ValueError("tool observation lacks its recorded turn")
-                compact = room["turns"][previous_turn - depth]["action"]
+                compact = room["turns"][previous_turn - turn_base]["action"]
                 if compact["mode"].lower() in ("result", "abstain"):
                     raise ValueError("terminal SQL action cannot issue a physical tool observation")
                 role = "tool_obs"
@@ -223,7 +222,7 @@ def _rollout_prefix(chain, fork_index, wire_style, socket_span):
                 if type(turn) is not int or type(step) is not int:
                     raise ValueError("invalid recorded relay coordinates")
                 if turn != previous_turn:
-                    if turn != (depth if previous_turn is None else previous_turn + 1):
+                    if turn != (turn_base if previous_turn is None else previous_turn + 1):
                         raise ValueError("noncontiguous recorded SQL turn")
                     previous_turn, next_step = turn, 0
                 if step != next_step:
@@ -234,7 +233,7 @@ def _rollout_prefix(chain, fork_index, wire_style, socket_span):
                         raise ValueError("unexpected Post thinking request in recorded SQL rollout")
                 elif phase in ("PostThinkingPrefill", "TurnOpenPrefill") and req != "OrientTrunk":
                     raise ValueError("invalid router prefill bank in recorded SQL rollout")
-                if not ancestor and turn - depth == fork_index and phase == "ModeLabel":
+                if not ancestor and turn - turn_base == fork_index and phase == "ModeLabel":
                     expected = "PostThinkingPrefill" if wire_style == "post_think_direct" else "TurnOpenPrefill"
                     previous = measured[i - 1]
                     if (previous["kind"].get("AssistantRelaySpan", {}).get("phase") != expected
@@ -375,12 +374,18 @@ def reconstruct_node_lineage_spans(
 
     chain: List[Dict[str, Any]] = []
     seen = set()
+    cold_anchor = False
     cur: Optional[Dict[str, Any]] = nodes_by_id[node_id]
     while cur is not None:
         if cur["node_id"] in seen:
             raise ValueError("cyclic SQL room ancestry")
         seen.add(cur["node_id"])
         chain.append(cur)
+        # A measured cold room is self-contained even when earlier receipts are absent.
+        if (cur.get("parent_node_id") is not None and cur.get("rollout") is not None
+                and cur.get("kv_entry") in (None, "cold") and _recorded_socket_span(cur) is not None):
+            cold_anchor = True
+            break
         pid = cur.get("parent_node_id")
         if pid is not None and int(pid) not in nodes_by_id:
             raise MissingTurnFraming("SQL X-ray unavailable: missing inherited room")
@@ -388,6 +393,34 @@ def reconstruct_node_lineage_spans(
     chain.reverse()
 
     target_node = chain[-1]
+    switched = cold_anchor
+    # A cold receipt anchors the physical history even when compact metadata is absent.
+    def access_of(room):
+        socket = room.get("sql_socket") or {}
+        recorded = _recorded_socket_span(room)
+        if recorded is not None:
+            typed = recorded.get("kind", {}).get("EnvironmentSocket", {}).get("socket", {})
+            if (recorded.get("text") != recorded_sql_socket_envelope(typed)
+                    or (socket and recorded["text"] != _sql_socket_bytes(socket))):
+                raise ValueError("recorded environment socket conflicts with SQL session metadata")
+            return _normalize_access_label(typed.get("access"))
+        return _normalize_access_label(socket.get("access_mode") or socket.get("access") or room.get("access_mode"))
+    for i in range(len(chain) - 1, 0, -1):
+        room = chain[i]
+        entry = room.get("kv_entry")
+        recorded = _recorded_socket_span(room)
+        before, after = access_of(chain[i - 1]), access_of(room)
+        changed = before is not None and after is not None and before != after
+        if entry in ("resident", "replayed") and (recorded is not None or changed):
+            raise ValueError("warm SQL ancestry conflicts with its environment socket or access")
+        if entry == "cold" and room.get("rollout") is not None and recorded is None:
+            raise ValueError("cold SQL rollout lacks its environment socket")
+        if changed and room.get("rollout") is not None and recorded is None:
+            raise ValueError("recorded warm SQL ancestry changes access")
+        if entry == "cold" or changed:
+            chain = chain[i:]
+            switched = True
+            break
     if target_node.get("node_kind") == "category_arm":
         raw_tids = target_node.get("prompt_token_ids")
         if not isinstance(raw_tids, list) or len(raw_tids) == 0:
@@ -424,10 +457,9 @@ def reconstruct_node_lineage_spans(
         }
     wire_style = _witnessed_wire_style(episode, chain)
     spans: List[BranchWireSpan] = []
-    disclosed_access: Optional[str] = None
     root = chain[0]
     socket_span = _recorded_socket_span(root)
-    first_socket = root.get("sql_socket") or episode.get("sql_socket")
+    first_socket = root.get("sql_socket") or (None if switched else episode.get("sql_socket"))
     if socket_span is not None:
         kind = socket_span.get("kind")
         fields = kind.get("EnvironmentSocket") if isinstance(kind, dict) else None
@@ -439,19 +471,15 @@ def reconstruct_node_lineage_spans(
                 or socket_span.get("requested_bank") != "Base" or socket_span.get("resolved_bank") != "Base"
                 or socket_span.get("producer_bank") is not None or socket_span.get("inferred_mode") is not None
                 or not isinstance(ids, list) or not ids or any(type(i) is not int or not 0 <= i < 2**32 for i in ids)
-                or text not in recorded_sql_socket_envelopes(recorded)
-                or (first_socket is not None and text not in _sql_socket_bytes(first_socket))):
+                or text != recorded_sql_socket_envelope(recorded)
+                or (first_socket is not None and text != _sql_socket_bytes(first_socket))):
             raise ValueError("recorded environment socket conflicts with SQL session metadata")
         first_socket = recorded
         spans.append(_pkg.BranchWireSpan("Base", "Base", text, "env_socket", tuple(ids)))
     else:
         first_socket = first_socket or target_node.get("sql_socket")
         if isinstance(first_socket, dict):
-            spans.append(_pkg.BranchWireSpan("Base", "Base", _sql_socket_bytes(first_socket)[1], "inferred_legacy_env_socket"))
-    if isinstance(first_socket, dict):
-        disclosed_access = _normalize_access_label(
-            first_socket.get("access_mode") or first_socket.get("access")
-        ) or "read-write"
+            spans.append(_pkg.BranchWireSpan("Base", "Base", _sql_socket_bytes(first_socket), "inferred_env_socket"))
 
     cur_turns = target_node.get("turns") or []
     fork_idx = max(0, len(cur_turns) - 1) if stop_before_turn is None else stop_before_turn
@@ -472,30 +500,13 @@ def reconstruct_node_lineage_spans(
         return result(_rollout_prefix(chain, fork_idx, wire_style, socket_span), "recorded_rollout")
     if len(chain) > 1 and any(room.get("lineage") != "unbroken" for room in chain):
         raise MissingTurnFraming("SQL X-ray unavailable: rescued room lacks its consumed ancestral BPE history")
-    if len(chain) == 1 and target_node.get("inherited_history"):
+    if len(chain) == 1 and not switched and target_node.get("inherited_history"):
         raise MissingTurnFraming("SQL X-ray unavailable: inherited history has no recorded parent")
-
-    def _next_room_envelope(room_prompt: str, room_node: Optional[Dict[str, Any]]) -> str:
-        nonlocal disclosed_access
-        if disclosed_access is None or not isinstance(room_node, dict):
-            return _format_task_user_envelope(room_prompt, None)
-        sock = room_node.get("sql_socket")
-        cur_access = _normalize_access_label(
-            (sock.get("access_mode") or sock.get("access")) if isinstance(sock, dict) else room_node.get("access_mode")
-        )
-        if cur_access and cur_access != disclosed_access:
-            disclosed_access = cur_access
-            return _format_task_user_envelope(room_prompt, cur_access)
-        return _format_task_user_envelope(room_prompt, None)
 
     # 1. Ancestor rooms:
     if target_node.get("lineage") == "unbroken" and len(chain) > 1:
         for anc_i, anc in enumerate(chain[:-1]):
-            anc_env = (
-                _format_task_user_envelope(anc["user_prompt"], None)
-                if anc_i == 0
-                else _next_room_envelope(anc["user_prompt"], anc)
-            )
+            anc_env = _format_task_user_envelope(anc["user_prompt"])
             spans.append(
                 _pkg.BranchWireSpan(
                     "Prefill:User",
@@ -522,11 +533,7 @@ def reconstruct_node_lineage_spans(
                     )
                 )
     # 2. Current node user prompt + turns up to `fork_turn_idx`:
-    target_env = (
-        _format_task_user_envelope(target_node["user_prompt"], None)
-        if len(chain) == 1
-        else _next_room_envelope(target_node["user_prompt"], target_node)
-    )
+    target_env = _format_task_user_envelope(target_node["user_prompt"])
     spans.append(
         _pkg.BranchWireSpan(
             "Prefill:User",

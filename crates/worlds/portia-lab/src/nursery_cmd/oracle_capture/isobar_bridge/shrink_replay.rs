@@ -165,8 +165,8 @@ pub(super) fn retained(original: &ObservationArm, regenerated: &ObservationArm) 
     prompts(&original.history_spans).count() == prompts(&regenerated.history_spans).count()
         && prompts(&original.history_spans).zip(prompts(&regenerated.history_spans)).all(|(a, b)| {
             (matches!((&a.kind, &b.kind),
-                (EpisodeSpanKind::UserPromptSegment { segment: left, turn_index: before, access_change: previous },
-                 EpisodeSpanKind::UserPromptSegment { segment: right, turn_index: after, access_change: next }) if left == right && previous == next && after <= before)
+                (EpisodeSpanKind::UserPromptSegment { segment: left, turn_index: before },
+                 EpisodeSpanKind::UserPromptSegment { segment: right, turn_index: after }) if left == right && after <= before)
                 || matches!((&a.kind, &b.kind), (EpisodeSpanKind::EnvironmentSocket { .. }, EpisodeSpanKind::EnvironmentSocket { .. })) && a.kind == b.kind)
                 && same_pen_and_banks(a, b) && a.text == b.text && a.token_ids == b.token_ids
         })

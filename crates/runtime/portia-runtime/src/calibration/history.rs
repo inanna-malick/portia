@@ -46,10 +46,6 @@ pub(super) fn prefill_history<W: WorkerTransport + ?Sized>(
     } else {
         KvPrefillDisposition::AppendIntraTurnKv
     };
-    let mut previous_access = history[..restored]
-        .iter()
-        .rev()
-        .find_map(CalibrationHistoryEntry::sql_access);
     // History is validated to alternate closed user and assistant blocks.
     for (index, entry) in history.iter().enumerate().skip(restored) {
         let turn_index = index / 2;
@@ -65,9 +61,7 @@ pub(super) fn prefill_history<W: WorkerTransport + ?Sized>(
                     disposition,
                     &policy,
                     socket,
-                    previous_access,
                 );
-                previous_access = socket.map(|s| s.access);
                 for segment in parts {
                     let kind = segment.kind(turn_index);
                     let outcome = worker.prefill_untraced(

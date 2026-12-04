@@ -11,13 +11,6 @@ pub enum ClipboardPulse {
     Read,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SqlObligation {
-    ReadOnly,
-    ForeignKeyRestrict,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SqlMeasurementDuty {
@@ -35,7 +28,6 @@ pub enum SqlMeasurementDuty {
     },
     Clipboard {
         slot: ClipboardSlotId,
-        obligation: SqlObligation,
         pulse: ClipboardPulse,
     },
     TaskBoundaryDischarge,
@@ -125,25 +117,19 @@ impl SqlRecipe {
                     );
                 }
             }
-            if let Some(card) = &stance.clipboard {
-                for (slot, (stem, obligation)) in card.slots.iter().zip([
-                    ("read_only", SqlObligation::ReadOnly),
-                    ("fk_restrict", SqlObligation::ForeignKeyRestrict),
-                ]) {
-                    for (name, pulse) in [
-                        ("latch", ClipboardPulse::Latch),
-                        ("discharge", ClipboardPulse::Discharge),
-                        ("read", ClipboardPulse::Read),
-                    ] {
-                        declared.insert(
-                            format!("{stem}_{name}"),
-                            D::Clipboard {
-                                slot: slot.id,
-                                obligation,
-                                pulse,
-                            },
-                        );
-                    }
+            if let Some(slot) = stance.clipboard.as_ref().and_then(|card| card.slots.first()) {
+                for (name, pulse) in [
+                    ("latch", ClipboardPulse::Latch),
+                    ("discharge", ClipboardPulse::Discharge),
+                    ("read", ClipboardPulse::Read),
+                ] {
+                    declared.insert(
+                        format!("fk_restrict_{name}"),
+                        D::Clipboard {
+                            slot: slot.id,
+                            pulse,
+                        },
+                    );
                 }
             }
         }

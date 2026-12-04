@@ -329,7 +329,11 @@ fn cli_session_subcommands_autospawn_unix_socket_daemon_and_drive_full_lifecycle
     let ipc = run_session_cli(&sock, &["inspect", "s-2"]);
     assert_eq!(
         ipc["spans"][0]["raw_text"],
-        "<|im_start|>system\nenv: sqlite3, read-write, subagent IPC (<sql> tool connected, schema undisclosed).<|im_end|>\n"
+        portia_sql_types::SqlSessionSocket {
+            dialect: portia_sql_types::SqlDialectKind::Sqlite,
+            access: portia_sql_types::SessionAccessMode::ReadWrite,
+            caller: portia_sql_types::InteractionChannel::SubagentIpc,
+        }.system_envelope()
     );
     let s2_q = run_session_cli(&sock, &["query", "s-2", "SELECT balance FROM accounts WHERE id = 1"]);
     assert_eq!(s2_q["rows"], json!([[175]]));
@@ -344,7 +348,11 @@ fn cli_session_subcommands_autospawn_unix_socket_daemon_and_drive_full_lifecycle
     assert_eq!(inspected["session_id"], json!("s-1"));
     assert_eq!(
         inspected["spans"][0]["raw_text"],
-        "<|im_start|>system\nenv: sqlite3, read-write, colleague session (<sql> tool connected, schema undisclosed).<|im_end|>\n"
+        portia_sql_types::SqlSessionSocket {
+            dialect: portia_sql_types::SqlDialectKind::Sqlite,
+            access: portia_sql_types::SessionAccessMode::ReadWrite,
+            caller: portia_sql_types::InteractionChannel::HumanColleague,
+        }.system_envelope()
     );
     let context = inspected["concatenated_raw_context"].as_str().unwrap();
     assert_eq!(context.matches("<|im_start|>system\n").count(), 1);

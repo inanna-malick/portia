@@ -79,7 +79,7 @@ fn measured_terminal_prose_separates_verified_clarification_from_unsupported_rep
     std::fs::copy(&pre, &post)?;
     let mut driver = LiveSqlSessionDriver::open(
         portia_sql::DbTarget::SqliteFile(post),
-        portia_core::SessionWritePolicy::ConfirmWrites,
+        node_runner::node_write_policy(node),
     )?;
     node_runner::warm_driver_for_node(&mut driver, node, &[])?;
     driver.set_interaction_channel(unit.tree.channel);
@@ -119,7 +119,7 @@ fn measured_terminal_prose_separates_verified_clarification_from_unsupported_rep
             let spans =
                 super::super::tests::recorded_turn(&tokenizer, &policy, 0, style, Mode::Ask, &body);
             let verified =
-                replay::verify_turn(&spans, 0, 0, &turn, style, &policy, &mut Default::default())?;
+                replay::verify_turn(&spans, 0, 0, &turn, style, &policy)?;
             let got = observe(
                 &mut rows,
                 &unit.tree,
@@ -170,7 +170,7 @@ fn measured_terminal_prose_separates_verified_clarification_from_unsupported_rep
             }
         }
         let verified =
-            replay::verify_turn(&spans, 0, 0, &turn, style, &policy, &mut Default::default())?;
+            replay::verify_turn(&spans, 0, 0, &turn, style, &policy)?;
         let got = observe(
             &mut rows,
             &unit.tree,
@@ -246,7 +246,7 @@ fn shortened_result_and_abstain_require_the_correct_local_sql_witness() -> Resul
             std::fs::copy(&before, &after)?;
             let mut driver = LiveSqlSessionDriver::open(
                 portia_sql::DbTarget::SqliteFile(after),
-                portia_core::SessionWritePolicy::ConfirmWrites,
+                node_runner::node_write_policy(node),
             )?;
             node_runner::warm_driver_for_node(&mut driver, node, &[])?;
             let mut earlier = Vec::new();

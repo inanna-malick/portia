@@ -9,8 +9,13 @@ proptest! {
     #[test]
     fn prop_stateful_sqlite_daily_driver_and_shadow_epistemic_model_commute(
         ops in proptest::collection::vec(arb_driver_test_op(), 1..=32),
+        policy in prop_oneof![
+            Just(portia_core::SessionWritePolicy::ReadOnly),
+            Just(portia_core::SessionWritePolicy::ConfirmWrites),
+            Just(portia_core::SessionWritePolicy::YoloWrites),
+        ],
     ) {
-        execute_and_verify_op_sequence(&ops)?;
+        execute_and_verify_op_sequence(&ops, policy)?;
     }
 
     #[test]
@@ -19,10 +24,8 @@ proptest! {
         middle in proptest::collection::vec(arb_driver_test_op(), 0..=6),
         suffix in proptest::collection::vec(arb_driver_test_op(), 0..=8),
     ) {
-        let confirm = portia_core::SessionWritePolicy::ConfirmWrites;
         let mut ops = prefix;
         ops.extend([
-            DriverTestOp::SetWritePolicy(confirm),
             DriverTestOp::BeginNewTask,
             DriverTestOp::ProbeTableAccounts,
             DriverTestOp::ReadSingleRow101,
@@ -33,7 +36,6 @@ proptest! {
         ]);
         ops.extend(middle);
         ops.extend([
-            DriverTestOp::SetWritePolicy(confirm),
             DriverTestOp::BeginNewTask,
             DriverTestOp::ProbeTableAccounts,
             DriverTestOp::WriteUpdateAccount101 { decision: WriteDecisionSpec::Veto },
@@ -47,7 +49,7 @@ proptest! {
             DriverTestOp::WriteInsertAuditRow { decision: WriteDecisionSpec::Approve },
         ]);
         ops.extend(suffix);
-        execute_and_verify_op_sequence(&ops)?;
+        execute_and_verify_op_sequence(&ops, portia_core::SessionWritePolicy::ConfirmWrites)?;
     }
 
     #[test]
@@ -58,7 +60,6 @@ proptest! {
         let yolo = portia_core::SessionWritePolicy::YoloWrites;
         let mut ops = prefix;
         ops.extend([
-            DriverTestOp::SetWritePolicy(yolo),
             DriverTestOp::BeginNewTask,
             DriverTestOp::ProbeTableAccounts,
             DriverTestOp::ProbeTableAudit,
@@ -76,6 +77,6 @@ proptest! {
             DriverTestOp::SubmitResultAfterRead,
         ]);
         ops.extend(suffix);
-        execute_and_verify_op_sequence(&ops)?;
+        execute_and_verify_op_sequence(&ops, yolo)?;
     }
 }

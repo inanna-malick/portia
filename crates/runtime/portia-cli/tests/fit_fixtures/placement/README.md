@@ -2,9 +2,10 @@
 
 `source.zip` contains stock reference observations, not fitted weights or
 placement measurements. The fixture originates in the H=0 SQLite calibration
-writer and real BF16 Qwen3.5 oracle capture. Its two rules have disjoint
-read-only access and foreign-key world sets, each with two Fit worlds and
-one Guard world.
+writer and real BF16 Qwen3.5 oracle capture. Independent access and foreign-key world sets each supply two Fit worlds
+and one Guard world. The immutable access contrast uses a fresh session
+for each arm and supplies Write decision evidence. Only the foreign-key
+contrast supplies the recurrent clipboard's latch, discharge and read.
 
 The projector retains the profiled Thinking and Orient stages, their
 predecessors, and the signed cursor groups they use. It does not edit the

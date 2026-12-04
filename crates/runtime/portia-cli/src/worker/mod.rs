@@ -14,9 +14,8 @@ pub use crate::driver::{
 pub use crate::model_identity::normalize_model_identifier;
 
 pub use portia_runtime::{
-    allocate_unique_json_column_keys, attach_session_error, build_followup_prompt,
-    build_initial_prompt, emit_session_outcome_stderr, format_user_prompt_envelope,
-    resolve_default_cartridge_label,
+    allocate_unique_json_column_keys, attach_session_error, build_initial_prompt,
+    emit_session_outcome_stderr, format_user_prompt_envelope, resolve_default_cartridge_label,
     resolve_default_cartridge_label_for_model, spawn_configured_worker, truncate_wire_cell_value,
     validate_cartridge_request, CachedTurnGrammar, CaptureBoundary, CaptureRequest,
     CaptureValues, CapturedLayerState, ConsumeTokenOutcome, MountedCartridgeState,

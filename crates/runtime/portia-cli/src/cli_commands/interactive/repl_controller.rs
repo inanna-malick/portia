@@ -521,7 +521,10 @@ mod tests {
             driver.inspect_schema().unwrap(),
         );
         let mut worker = spawn_test_stdio_worker_for_turns(&[]);
-        let mut kv = portia_runtime::WarmKvSessionState::Warm { has_tool_observation: false };
+        let mut kv = portia_runtime::WarmKvSessionState::Warm {
+            socket: Some(driver.session_socket()),
+            has_tool_observation: false,
+        };
         let mut frontend = LineInputFrontend::Buffered(Box::new(io::Cursor::new(&b""[..])));
 
         execute_session_command(

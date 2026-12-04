@@ -12,7 +12,7 @@ The production binary opens SQL sessions, drives workers, compiles measured prog
 | Drive Inkling ISA validation, surgery or lab workers | `src/cli_commands/inkling_cmd/` |
 | Compile the Garak cartridge | `src/compile_garak/` |
 
-`run`, `repl`, `tui` and `batch` use the runtime worker configuration. `session` sends RPCs to the daemon. Resolve client-local model, database and cartridge paths before sending them over the socket. Keep headless paths available without the default TUI feature.
+`run`, `repl`, `tui` and `batch` use the runtime worker configuration. `session` sends RPCs to the daemon. Resolve client-local model, database and cartridge paths before sending them over the socket. Keep headless paths available without the default TUI feature. Open a new session to use a different access mode.
 
 ## Compile and fit
 

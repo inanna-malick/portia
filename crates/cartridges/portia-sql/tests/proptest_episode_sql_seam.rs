@@ -144,6 +144,13 @@ fn arb_episode_step() -> impl Strategy<Value = EpisodeStepSpec> {
 }
 
 fn make_seeded_driver(path: &std::path::Path) -> LiveSqlSessionDriver {
+    make_seeded_driver_with_policy(path, portia_core::SessionWritePolicy::ConfirmWrites)
+}
+
+fn make_seeded_driver_with_policy(
+    path: &std::path::Path,
+    policy: portia_core::SessionWritePolicy,
+) -> LiveSqlSessionDriver {
     SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(path.to_path_buf()), false)
         .unwrap()
         .execute_raw_setup(
@@ -166,7 +173,7 @@ fn make_seeded_driver(path: &std::path::Path) -> LiveSqlSessionDriver {
         .unwrap();
     LiveSqlSessionDriver::open(
         portia_sql::DbTarget::SqliteFile(path.into()),
-        portia_core::SessionWritePolicy::ConfirmWrites,
+        policy,
     ).unwrap()
 }
 
@@ -318,10 +325,9 @@ fn duplicate_read_trips_cycle_detector_while_post_write_verification_read_succee
     // A duplicate primary key is locally repairable. A restricted parent DELETE
     // additionally identifies the undisclosed incoming FK neighbor.
     let tmp_partial = tempfile::NamedTempFile::new().unwrap();
-    let mut drv_partial = make_seeded_driver(tmp_partial.path());
-    drv_partial
-        .set_write_policy(portia_core::SessionWritePolicy::YoloWrites)
-        .unwrap();
+    let mut drv_partial = make_seeded_driver_with_policy(
+        tmp_partial.path(), portia_core::SessionWritePolicy::YoloWrites,
+    );
     assert!(drv_partial.execute_turn(Mode::Probe, "DESCRIBE accounts;", |_| unreachable!()).ok);
     assert!(drv_partial.execute_turn(Mode::Read, "SELECT account_id FROM accounts WHERE account_id = 101;", |_| unreachable!()).ok);
     let partial_ins = drv_partial.execute_turn(

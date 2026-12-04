@@ -107,12 +107,6 @@ impl EpistemicDomainEnv for ObservedDriver<'_> {
     fn sql_session_socket(&self) -> Option<portia_sql_types::SqlSessionSocket> {
         self.0.sql_session_socket()
     }
-    fn last_disclosed_access(&self) -> Option<portia_sql_types::SessionAccessMode> {
-        self.0.last_disclosed_access()
-    }
-    fn record_disclosed_access(&mut self, access: portia_sql_types::SessionAccessMode) {
-        self.0.record_disclosed_access(access);
-    }
 
     type Observation = DriverObservation;
     type Error = anyhow::Error;

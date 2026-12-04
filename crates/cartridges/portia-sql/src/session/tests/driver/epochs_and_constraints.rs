@@ -552,15 +552,15 @@ fn trigger_changes_without_rowid_blobs_and_autoincrement_advance_epochs() {
 
 #[test]
 fn read_only_verification_purposes_and_revise_then_approve_follow_observed_versions() {
-    let mut driver = LiveSqlSessionDriver::from_setup_sql(
+    let open = |policy| LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE entries (id INTEGER PRIMARY KEY, value INTEGER);
          CREATE TABLE unrelated (id INTEGER PRIMARY KEY);
          INSERT INTO entries VALUES (1, 10);",
-        portia_core::SessionWritePolicy::ConfirmWrites,
+        policy,
     )
     .unwrap();
+    let mut driver = open(portia_core::SessionWritePolicy::ReadOnly);
     assert!(driver.execute_turn(Mode::Probe, "DESCRIBE entries, unrelated;", |_| unreachable!()).ok);
-    driver.set_read_only(true).unwrap();
     let readonly = driver.execute_turn(Mode::Read, "SELECT * FROM entries;", |_| unreachable!());
     assert_eq!(
         readonly.operation,
@@ -573,7 +573,9 @@ fn read_only_verification_purposes_and_revise_then_approve_follow_observed_versi
         |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     );
     assert!(!denied.ok && denied.error.unwrap().contains("ReadOnlySessionViolation"));
-    driver.set_read_only(false).unwrap();
+    let mut driver = open(portia_core::SessionWritePolicy::ConfirmWrites);
+
+    assert!(driver.execute_turn(Mode::Probe, "DESCRIBE entries, unrelated;", |_| unreachable!()).ok);
 
     // Revise keeps WriteConfirmState::Ready without advancing epochs; subsequent Approve commits:
     let revised = driver.execute_turn(
@@ -615,11 +617,11 @@ fn opened_read_only_refuses_unlock_and_invalid_sql_returns_observations() {
              INSERT INTO entries VALUES (1, 10);",
         )
         .unwrap();
-    let mut ro = LiveSqlSessionDriver::open(
+    let ro = LiveSqlSessionDriver::open(
         crate::DbTarget::SqliteFile(tmp.path().into()),
         portia_core::SessionWritePolicy::ReadOnly,
     ).unwrap();
-    assert!(ro.set_read_only(false).is_err());
+    assert!(ro.is_read_only());
 
     let mut driver = LiveSqlSessionDriver::open(
         crate::DbTarget::SqliteFile(tmp.path().into()),
