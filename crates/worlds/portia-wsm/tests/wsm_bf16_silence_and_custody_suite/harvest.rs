@@ -394,3 +394,104 @@ fn test_a_hub_id_wsm_harvest_resolved_snapshot_cross_subdir_and_pre_decision_pur
         );
     }
 }
+
+#[test]
+fn test_d_independent_reducer_two_stage_internal_fresh_includes_handoff_clause() {
+    let renderer = IndependentAuthorRenderer::new();
+
+    // `[control]` Single-stage `InternalFresh` `Reduction` world (`upstream_stage == None`) omits
+    // upstream stage header and `"Stage-1 -> Stage-2 handoff:"`.
+    let single_root = LatentRootId::new(
+        CategoryPartition::InternalFresh,
+        CategoryDomainKind::Reduction,
+        0x2E40_0001,
+        0,
+    );
+    let mut single_spec = generate_reduction_world(&mut ChoiceTape::new(single_root.clone()));
+    single_spec.upstream_stage = None;
+    let single_world = CategoryWorldSpec::Reduction(Box::new(single_spec.clone()));
+    let single_rendered =
+        renderer.render_world(&single_world, &mut ChoiceTape::new(single_root.clone()));
+    assert!(
+        !single_rendered
+            .user_prompt
+            .contains("Stage-1 -> Stage-2 handoff:"),
+        "single-stage control world must not include Stage-1 -> Stage-2 handoff"
+    );
+
+    // `[witness 1]` Explicit two-stage `InternalFresh` `Reduction` world wired via `TypedStageLink`.
+    let stage1_spec = single_spec.clone();
+    let injected_leaf = single_spec
+        .premise_dag
+        .nodes
+        .iter()
+        .find(|n| n.depends_on.is_empty())
+        .map_or(DagNodeId(0), |n| n.id);
+    let mut two_stage_spec = single_spec;
+    two_stage_spec.upstream_stage = Some(TypedStageLink {
+        upstream_spec: Box::new(stage1_spec),
+        injected_leaf_node: injected_leaf,
+    });
+    let expected_handoff = describe_stage_injection_target(&two_stage_spec, injected_leaf);
+    assert!(
+        expected_handoff.starts_with("Stage-1 -> Stage-2 handoff:"),
+        "unexpected describe_stage_injection_target prefix: {expected_handoff}"
+    );
+
+    let via_world = renderer.render_world(
+        &CategoryWorldSpec::Reduction(Box::new(two_stage_spec.clone())),
+        &mut ChoiceTape::new(single_root.clone()),
+    );
+    let via_fn = render_independent_reduction(&two_stage_spec, &mut ChoiceTape::new(single_root));
+    assert_eq!(via_world.user_prompt, via_fn.user_prompt);
+    assert!(
+        via_world
+            .user_prompt
+            .contains("Stage-1 -> Stage-2 handoff:"),
+        "two-stage InternalFresh Reduction prompt missing `Stage-1 -> Stage-2 handoff:`:\n{}",
+        via_world.user_prompt
+    );
+    assert!(
+        via_world.user_prompt.contains(&expected_handoff),
+        "two-stage InternalFresh Reduction prompt must include exact describe_stage_injection_target ({expected_handoff:?}):\n{}",
+        via_world.user_prompt
+    );
+
+    // `[witness 2]` Naturally generated `InternalFresh` two-stage `Reduction` worlds (`upstream_stage.is_some()`).
+    let mut natural_two_stage_checked = 0_usize;
+    for step in 0..96_u64 {
+        let root = LatentRootId::new(
+            CategoryPartition::InternalFresh,
+            CategoryDomainKind::Reduction,
+            0x2E40_9900 + step,
+            step,
+        );
+        let spec = generate_reduction_world(&mut ChoiceTape::new(root.clone()));
+        let Some(ref link) = spec.upstream_stage else {
+            continue;
+        };
+        let exp = describe_stage_injection_target(&spec, link.injected_leaf_node);
+        let rendered = renderer.render_world(
+            &CategoryWorldSpec::Reduction(Box::new(spec.clone())),
+            &mut ChoiceTape::new(root),
+        );
+        assert!(
+            rendered.user_prompt.contains("Stage-1 -> Stage-2 handoff:"),
+            "generated two-stage InternalFresh world {} missing `Stage-1 -> Stage-2 handoff:`",
+            spec.spec_id
+        );
+        assert!(
+            rendered.user_prompt.contains(&exp),
+            "generated two-stage InternalFresh world {} missing `{exp}`",
+            spec.spec_id
+        );
+        natural_two_stage_checked += 1;
+        if natural_two_stage_checked >= 6 {
+            break;
+        }
+    }
+    assert!(
+        natural_two_stage_checked > 0,
+        "expected generate_reduction_world on InternalFresh to produce >= 1 two-stage world"
+    );
+}

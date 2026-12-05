@@ -308,12 +308,72 @@ pub(super) fn extract_lowered_plan_sha256(raw_bytes: &[u8]) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn read_git_ref_oid(git_dir: &Path, common_dir: &Path, name: &str) -> Option<String> {
+    if !name.starts_with("refs/")
+        || !Path::new(name)
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    if let Ok(raw) = fs::read_to_string(git_dir.join(name)) {
+        return Some(raw);
+    }
+    if git_dir != common_dir {
+        if let Ok(raw) = fs::read_to_string(common_dir.join(name)) {
+            return Some(raw);
+        }
+    }
+    let packed = fs::read_to_string(common_dir.join("packed-refs")).ok()?;
+    let mut lines = packed.lines();
+    while let Some(line) = lines.next() {
+        if let Some((hex, packed_name)) = line.split_once(' ') {
+            if packed_name == name {
+                let candidate = lines
+                    .next()
+                    .and_then(|next| next.strip_prefix('^'))
+                    .unwrap_or(hex);
+                return Some(candidate.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn resolve_gitdir_head_oid(git_dir: &Path) -> Option<String> {
+    let mut value = fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let common_dir = fs::read_to_string(git_dir.join("commondir"))
+        .ok()
+        .map_or_else(|| git_dir.to_path_buf(), |rel| git_dir.join(rel.trim()));
+    for _ in 0..8 {
+        let Some(name) = value.trim().strip_prefix("ref:") else {
+            let hex = value.trim();
+            return (matches!(hex.len(), 40 | 64) && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+                .then(|| hex.to_ascii_lowercase());
+        };
+        value = read_git_ref_oid(git_dir, &common_dir, name.trim())?;
+    }
+    None
+}
+
 pub(super) fn resolve_head_git_sha(start_dir: &Path) -> Option<String> {
     let absolute_dir = start_dir.canonicalize().ok()?;
     let root = absolute_dir
         .ancestors()
         .find(|path| path.join(".git").exists())?;
-    crate::wsm_cmd::custody_preflight::resolve_wsm_git_head(root).ok()
+    let dot_git = root.join(".git");
+    if dot_git.is_dir() {
+        return resolve_gitdir_head_oid(&dot_git);
+    }
+    let raw = fs::read_to_string(&dot_git).ok()?;
+    let target = raw.trim().strip_prefix("gitdir:")?.trim();
+    let target_path = Path::new(target);
+    let resolved = if target_path.is_absolute() {
+        target_path.to_path_buf()
+    } else {
+        root.join(target_path)
+    };
+    resolve_gitdir_head_oid(&resolved)
 }
 
 pub(super) fn format_now_utc_rfc3339() -> String {

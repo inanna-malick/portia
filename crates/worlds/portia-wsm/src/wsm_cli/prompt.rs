@@ -1,4 +1,4 @@
-//! Checkpoint-bound prompt rendering for epoch, harvest and custody runs.
+//! Checkpoint-bound prompt rendering for epoch and harvest runs.
 
 use anyhow::{bail, Context, Result};
 use portia_arch::model_identity::ChatMessage;

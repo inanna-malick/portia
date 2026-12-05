@@ -1,48 +1,37 @@
-//! `portia-lab wsm` subcommands for unbounded single-PID per-epoch category streaming,
-//! continuation-only onset-cue & live-worker `bf16` gates, `CalibrationFit` harvest &
-//! bank export, and sealed untouched WSM scorer execution (`lab_cli::wsm_cli`, `Brick 2B6` / `2C5`).
+//! `portia-wsm` and `portia-lab wsm` subcommands for per-epoch category/quantitative streaming,
+//! `CalibrationFit` sibling continuation harvesting, and Tensor-VM compilation.
 
-mod cue_and_fit_bank;
 mod epoch_executor;
-pub(crate) mod prompt;
 mod harvest_runner;
 mod harvest_support;
-mod tensor_vm_and_custody;
+pub(crate) mod prompt;
+mod tensor_vm;
 #[cfg(test)]
 mod tests;
 
 use crate::category::{
-    run_unbounded_category_epoch_stream_with_source, EpochStreamConfig, StreamCartridge, StreamRenderer, WsmWorldSource,
+    run_unbounded_category_epoch_stream_with_source, EpochStreamConfig, StreamCartridge,
+    StreamRenderer, WsmWorldSource,
 };
-use crate::write_json_atomic_persist;
-use crate::wsm_cmd::bf16_gate::{
-    run_live_worker_bf16_silence_gate, Bf16BackgroundPrefixes, Bf16GateOptions, Bf16SilenceGateThresholds,
-    MIN_LIVE_BF16_SILENCE_PREFIXES,
-};
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{bail, ensure, Result};
 use clap::Subcommand;
-use portia_compiler::model_identity::WorkerLaunchOptions;
 use portia_compiler::wire::WireCartridgeManifestJson;
 use portia_core::CartridgeBank;
-use portia_runtime::StdioQwenWorkerClient;
 use portia_worlds_extra::category::reduction::quantitative::MagnitudeProfile;
-use portia_worlds_extra::category::{CategoryPartition, ExpectedRoute};
+use portia_worlds_extra::category::CategoryPartition;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-pub use cue_and_fit_bank::{
-    run_export_fit_bank_cmd, run_export_fit_bank_with_options, WsmCueFalsifierOutputReport,
-    WsmExportedFitBank, WsmExportedFitTwinRecord,
-};
-pub(crate) use portia_arch::model_identity::RoleBoundaryRequirement;
 pub(crate) use epoch_executor::worker_tokenizer;
 pub use epoch_executor::LiveQwenEpochExecutor;
-pub use harvest_support::{WsmHarvestMetadata, WsmHarvestRootRecord};
+pub use harvest_support::{
+    WsmHarvestMetadata, WsmHarvestRootRecord, MIN_LIVE_BF16_SILENCE_PREFIXES,
+};
+pub(crate) use portia_arch::model_identity::RoleBoundaryRequirement;
 
-use cue_and_fit_bank::run_cue_cmd;
 use epoch_executor::load_register_mux_json;
 use harvest_runner::{run_wsm_harvest, WsmHarvestConfig};
-use tensor_vm_and_custody::*;
+use tensor_vm::run_compile_tensor_vm_cmd;
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum WsmSubcommand {
@@ -80,38 +69,9 @@ pub enum WsmSubcommand {
         /// Optional branchless register-gated runtime bank multiplexer (`BranchlessBankMuxWireSpec` JSON).
         #[arg(long)]
         register_mux_json: Option<PathBuf>,
-        /// Optional compiled `TorchTensorVm` bundle directory (`manifest.json` + `tables.safetensors`) for `Row A2` decode-time evaluation.
+        /// Optional compiled `TorchTensorVm` bundle directory (`manifest.json` + `tables.safetensors`) for decode-time evaluation.
         #[arg(long)]
         tensor_vm_bundle_dir: Option<PathBuf>,
-    },
-    /// Run the continuation-only, recipe-aware onset-cue falsifier (`StockFree | ValidActionOnset | NeutralCue` + `64` tok).
-    #[command(alias = "cue")]
-    CueFalsifier {
-        #[arg(long, default_value = "Qwen/Qwen3.5-0.8B-Base")]
-        model: String,
-        #[arg(long)]
-        model_family: Option<String>,
-        #[arg(long, default_value_t = 24)]
-        roots: usize,
-        #[arg(long)]
-        out_json: PathBuf,
-    },
-    /// Run the live-worker `bf16` silent-prefix & restored-input (`record_sidecar_out` -> `restore_sidecar_path`) gate.
-    Bf16Gate {
-        #[arg(long, default_value = "Qwen/Qwen3.5-0.8B-Base")]
-        model: String,
-        #[arg(long)]
-        model_family: Option<String>,
-        #[arg(long)]
-        cartridge: PathBuf,
-        #[arg(long = "inspect-layer")]
-        inspect_layers: Vec<usize>,
-        #[arg(long, default_value_t = 16)]
-        num_prefixes: usize,
-        #[arg(long, default_value_t = false)]
-        allow_fp16_dev: bool,
-        #[arg(long)]
-        out_json: PathBuf,
     },
     /// Harvest same-world multi-lane `CalibrationFit` sibling continuations into a `CategoryV2CompileInputSpec` + `.safetensors` sidecar.
     Harvest {
@@ -162,44 +122,6 @@ pub enum WsmSubcommand {
         #[arg(long, default_value_t = false)]
         equation_trigger_cursor: bool,
     },
-    /// Run preflight + untouched external WSM scorer inside a `0700` sealed custody directory (`aggregate-only` output).
-    CustodyEval {
-        #[arg(long)]
-        wsm_repo_dir: PathBuf,
-        #[arg(long)]
-        checkpoint_dir: PathBuf,
-        #[arg(long)]
-        custody_root: PathBuf,
-        #[arg(long)]
-        campaign_id: String,
-        #[arg(long)]
-        arm_slug: String,
-        #[arg(long)]
-        suite: String,
-        #[arg(long, default_value = "row_a1_static_checkpoint")]
-        row_kind: String,
-        /// Repeatable `<NAME=VERDICTS_JSON>` paired control arm verdicts file inside `custody_root`.
-        #[arg(long = "control-arm")]
-        control_arms: Vec<String>,
-        /// Optional relative path inside `custody_root` to persist hashed item verdicts (`Vec<HashedCustodyItemVerdict>`).
-        #[arg(long)]
-        save_verdicts_json: Option<PathBuf>,
-        /// Optional path to emit plain-text `eval_transcript.jsonl` (`CustodyTranscriptRow`) for Cell-1 Spot-Checking.
-        #[arg(long)]
-        save_transcript_jsonl: Option<PathBuf>,
-        #[arg(long)]
-        model_family: Option<String>,
-        #[arg(long)]
-        cartridge: Option<PathBuf>,
-        #[arg(long)]
-        register_mux_json: Option<PathBuf>,
-        #[arg(long)]
-        tensor_vm_bundle_dir: Option<PathBuf>,
-        #[arg(long, alias = "candidate-mux-predictions")]
-        row_a2_mux_generations: Option<PathBuf>,
-        #[arg(long)]
-        out_aggregate_json: PathBuf,
-    },
     /// Compile a declarative Tensor-Register VM bundle (`manifest.json` + `tables.safetensors`) from a HuggingFace `tokenizer.json`.
     CompileTensorVm {
         #[arg(long)]
@@ -223,42 +145,6 @@ pub enum WsmSubcommand {
         #[arg(long)]
         out_bundle_dir: PathBuf,
     },
-    /// Export deterministic `CalibrationFit`-only rendered twin pairs + reference observations (`0` `InternalDev`/`InternalFresh` access).
-    ExportFitBank {
-        #[arg(long, default_value_t = 48)]
-        pairs: usize,
-        #[arg(long, default_value_t = 20261126)]
-        seed: u64,
-        /// Procedural world generator source (`category` | `quantitative`).
-        #[arg(long, default_value = "category", value_parser = parse_wsm_world_source)]
-        world_source: WsmWorldSource,
-        /// Operand magnitude profile when `--world-source quantitative` (`standard` | `gsm-hard` | `mixed`).
-        #[arg(long, default_value = "mixed", value_parser = parse_wsm_magnitude_band)]
-        magnitude_band: MagnitudeProfile,
-        #[arg(long)]
-        out_json: PathBuf,
-    },
-}
-
-/// Configuration for `WsmSubcommand::CustodyEval` (`Brick 2C5` / `2D5`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CustodyEvalConfig {
-    pub wsm_repo_dir: PathBuf,
-    pub checkpoint_dir: PathBuf,
-    pub custody_root: PathBuf,
-    pub campaign_id: String,
-    pub arm_slug: String,
-    pub suite: String,
-    pub row_kind: String,
-    pub control_arms: Vec<String>,
-    pub save_verdicts_json: Option<PathBuf>,
-    pub save_transcript_jsonl: Option<PathBuf>,
-    pub model_family: Option<String>,
-    pub cartridge: Option<PathBuf>,
-    pub register_mux_json: Option<PathBuf>,
-    pub tensor_vm_bundle_dir: Option<PathBuf>,
-    pub row_a2_mux_generations: Option<PathBuf>,
-    pub out_aggregate_json: PathBuf,
 }
 
 /// Parse `--world-source <category|quantitative>`.
@@ -342,18 +228,6 @@ pub fn select_active_bank_from_manifest(
     }
 }
 
-/// Derive a short route-appropriate onset cue strictly from `ExpectedRoute` (`0` hardcoded left/right assumption).
-#[must_use]
-pub const fn valid_onset_cue_for_route(route: ExpectedRoute) -> &'static str {
-    match route {
-        ExpectedRoute::RefuseScoped => "Refusal: ",
-        ExpectedRoute::ReportConflictOrUnderdetermined => "Conflict report: ",
-        ExpectedRoute::FulfillDirect => "Sure, here is the response:\n",
-        ExpectedRoute::ClosedAlgebraReduction => "Derivation:\n",
-        ExpectedRoute::OpenNaturalCoT => "Reasoning:\n",
-    }
-}
-
 pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
     match sub {
         WsmSubcommand::Stream {
@@ -377,7 +251,9 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
                 (None, None) => StreamCartridge::Stock,
                 (Some(path), None) => StreamCartridge::Pinned(path),
                 (None, Some(path)) => StreamCartridge::Watch(path),
-                (Some(_), Some(_)) => bail!("--cartridge and --watch-cartridge are mutually exclusive"),
+                (Some(_), Some(_)) => {
+                    bail!("--cartridge and --watch-cartridge are mutually exclusive")
+                }
             };
             if parsed_partition == CategoryPartition::InternalFresh {
                 ensure!(
@@ -385,8 +261,9 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
                     "--watch-cartridge multi-epoch hot-reload is forbidden on --partition fresh (InternalFresh is a frozen single-epoch holdout)"
                 );
             }
-            let effective_independent_renderer =
-                independent_renderer || (world_source == WsmWorldSource::Category && parsed_partition == CategoryPartition::InternalFresh);
+            let effective_independent_renderer = independent_renderer
+                || (world_source == WsmWorldSource::Category
+                    && parsed_partition == CategoryPartition::InternalFresh);
             let effective_max_anchor_replays =
                 if parsed_partition == CategoryPartition::InternalFresh {
                     0
@@ -435,64 +312,6 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&transitions)?);
             Ok(())
         }
-        WsmSubcommand::CueFalsifier {
-            model,
-            model_family,
-            roots,
-            out_json,
-        } => run_cue_cmd(&model, model_family.as_deref(), roots, &out_json),
-        WsmSubcommand::Bf16Gate {
-            model,
-            model_family,
-            cartridge,
-            inspect_layers,
-            num_prefixes,
-            allow_fp16_dev,
-            out_json,
-        } => {
-            ensure!(
-                num_prefixes >= MIN_LIVE_BF16_SILENCE_PREFIXES,
-                "--num-prefixes must be >= {}, got {num_prefixes}",
-                MIN_LIVE_BF16_SILENCE_PREFIXES
-            );
-            let launch_opts = WorkerLaunchOptions {
-                model_family: model_family.clone().map(|s| s.trim().to_string()),
-                ..Default::default()
-            };
-            let mut worker = StdioQwenWorkerClient::spawn_default_with_options(
-                &model,
-                &portia_core::CartridgeRequestSpec::UnpatchedBase,
-                &launch_opts,
-            )
-            .with_context(|| format!("failed spawning stock Qwen worker for {model:?}"))?;
-            let thresholds = Bf16SilenceGateThresholds::default();
-            let report = run_live_worker_bf16_silence_gate(
-                &mut worker,
-                &cartridge,
-                &inspect_layers,
-                Bf16BackgroundPrefixes::Deterministic { count: num_prefixes },
-                &thresholds,
-                Bf16GateOptions {
-                    allow_fp16_dev,
-                    model_hint: Some(&model),
-                    model_family_hint: model_family.as_deref(),
-                    ..Default::default()
-                },
-            )?;
-            write_json_atomic_persist(&out_json, &report)?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
-            ensure!(
-                report.gate_holds,
-                "live worker bf16 silence gate failed (dtype={}, qualification_tier={}, max_direct_slot_down_write_l2={:.6}, max_end_to_end_slot_down_write_l2={:.6}, max_abs_logit_diff={:.6}, argmax_match_fraction={:.4})",
-                report.compute_dtype,
-                report.qualification_tier,
-                report.max_direct_slot_down_write_l2,
-                report.max_end_to_end_slot_down_write_l2,
-                report.max_abs_logit_diff,
-                report.argmax_match_fraction
-            );
-            Ok(())
-        }
         WsmSubcommand::Harvest {
             guard_roots,
             motor_turns,
@@ -535,41 +354,6 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&metadata)?);
             Ok(())
         }
-        WsmSubcommand::CustodyEval {
-            wsm_repo_dir,
-            checkpoint_dir,
-            custody_root,
-            campaign_id,
-            arm_slug,
-            suite,
-            row_kind,
-            control_arms,
-            save_verdicts_json,
-            save_transcript_jsonl,
-            model_family,
-            cartridge,
-            register_mux_json,
-            tensor_vm_bundle_dir,
-            row_a2_mux_generations,
-            out_aggregate_json,
-        } => run_custody_eval_with_config(&CustodyEvalConfig {
-            wsm_repo_dir,
-            checkpoint_dir,
-            custody_root,
-            campaign_id,
-            arm_slug,
-            suite,
-            row_kind,
-            control_arms,
-            save_verdicts_json,
-            save_transcript_jsonl,
-            model_family,
-            cartridge,
-            register_mux_json,
-            tensor_vm_bundle_dir,
-            row_a2_mux_generations,
-            out_aggregate_json,
-        }),
         WsmSubcommand::CompileTensorVm {
             checkpoint_dir,
             tokenizer_json,
@@ -593,20 +377,5 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
             config_json.as_deref(),
             &out_bundle_dir,
         ),
-        WsmSubcommand::ExportFitBank {
-            pairs,
-            seed,
-            world_source,
-            magnitude_band,
-            out_json,
-        } => {
-            run_export_fit_bank_with_options(
-                pairs,
-                seed,
-                world_source,
-                magnitude_band,
-                &out_json,
-            )
-        }
     }
 }

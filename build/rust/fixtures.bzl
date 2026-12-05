@@ -217,8 +217,6 @@ _PYTHON_RUNTIME = {
     "portia-wsm": {
         "unit": [],
         "wsm_bf16_silence_and_custody_suite": _QWEN,
-        "wsm_custody_and_reducer_suite": [],
-        "wsm_custody_real_scorer_formats_suite": [],
         "wsm_epoch_stream_and_mux_suite": [],
         "wsm_harvest_and_scorer_parity_suite": _QWEN,
         "wsm_independent_renderer_suite": [],

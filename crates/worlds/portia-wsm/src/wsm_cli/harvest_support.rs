@@ -1,9 +1,70 @@
 //! Sidecar I/O, topology witness, RMSNorm weight loading, and live `bf16` background-prefix
 //! capture helpers for `portia-lab wsm harvest`.
 
-use crate::wsm_cmd::bf16_gate::{
-    default_live_bf16_background_prefixes, static_silent_background_prefixes, MIN_LIVE_BF16_SILENCE_PREFIXES,
-};
+use portia_arch::model_identity::ResolvedStopProfile;
+
+pub const MIN_LIVE_BF16_SILENCE_PREFIXES: usize = 16;
+const DEFAULT_LIVE_SILENT_PREFIX_LEN: usize = 8;
+const NUM_SILENT_PREFIXES: usize = 4;
+const SILENT_PREFIX_LEN: usize = 4;
+
+fn plain_background_ids(profile: &ResolvedStopProfile) -> Result<Vec<u32>> {
+    let ids: Vec<_> = (0..profile.natural_vocab_ceiling().get())
+        .filter(|&id| profile.is_plain(id))
+        .collect();
+    ensure!(!ids.is_empty(), "tokenizer has no plain background token");
+    Ok(ids)
+}
+
+fn static_silent_background_prefixes(profile: &ResolvedStopProfile) -> Result<Vec<Vec<u32>>> {
+    let ids = plain_background_ids(profile)?;
+    let mut prefixes: Vec<Vec<u32>> = (0..NUM_SILENT_PREFIXES)
+        .map(|p| {
+            (0..SILENT_PREFIX_LEN)
+                .map(|t| ids[(p * 7 + t * 3 + 1) % ids.len()])
+                .collect()
+        })
+        .collect();
+    if let Some(start) = profile.role_token_ids().next() {
+        prefixes[0][0] = start;
+    }
+    Ok(prefixes)
+}
+
+fn default_live_bf16_background_prefixes(
+    count: usize,
+    profile: &ResolvedStopProfile,
+) -> Result<Vec<Vec<u32>>> {
+    let ids = plain_background_ids(profile)?;
+    let n = count.max(MIN_LIVE_BF16_SILENCE_PREFIXES);
+    let skip_zero = usize::from(ids[0] == 0 && ids.len() > 1);
+    let pool = &ids[skip_zero..];
+    let mut state = 0x2026_1126_02C5_BF16_u64;
+    let mut next_u64 = || -> u64 {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+    let role_start = profile.role_token_ids().next();
+    let batches = (0..n)
+        .map(|idx| {
+            let mut seq: Vec<u32> = (0..DEFAULT_LIVE_SILENT_PREFIX_LEN)
+                .map(|_| pool[(next_u64() % pool.len() as u64) as usize])
+                .collect();
+            if let Some(start) = role_start {
+                if idx % 2 == 0 {
+                    seq[0] = start;
+                } else if idx % 4 == 1 && seq.len() > 4 {
+                    seq[4] = start;
+                }
+            }
+            seq
+        })
+        .collect();
+    Ok(batches)
+}
 use anyhow::{ensure, Context, Result};
 use half::bf16;
 use portia_compiler::ir::lowered_plan::PlanTopologyWitness;

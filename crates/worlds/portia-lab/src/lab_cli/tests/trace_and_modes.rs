@@ -167,7 +167,7 @@ fn standalone_and_routed_wsm_publish_identical_command_options() {
         )).collect::<Vec<_>>())
     }).collect::<Vec<_>>();
     assert_eq!(surface(routed), surface(&standalone));
-    let command = LabCli::try_parse_from(["portia-lab", "wsm", "cue-falsifier", "--help"]).unwrap_err();
+    let command = LabCli::try_parse_from(["portia-lab", "wsm", "harvest", "--help"]).unwrap_err();
     assert_eq!(command.kind(), clap::error::ErrorKind::DisplayHelp);
 }
 

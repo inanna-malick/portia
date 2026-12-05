@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Adversarial `[control]` vs `[witness]` integration suite for Wave `2E` (`Brick 2E4`):
 //! - **(a) Hub-ID `wsm harvest`, cross-subdir sidecar binding, & pre-decision activation purity:**
 //!   `model = "Qwen/Qwen3-0.6B-Base"` resolved through worker handshake `resolved_model_path`
@@ -34,15 +35,6 @@ use portia_compiler::wire::{WireCartridgeManifestJson, WireSlotEntryJson};
 use portia_core::{ComputeDtype, LayerIndex};
 use portia_wsm::category::reduction_frames::render_independent_reduction;
 use portia_wsm::category::IndependentAuthorRenderer;
-use portia_wsm::wsm_cmd::bf16_gate::{
-    default_live_bf16_background_prefixes, run_live_worker_bf16_silence_gate,
-    Bf16BackgroundPrefixes, Bf16GateOptions,
-    Bf16SilenceGateThresholds,
-};
-use portia_wsm::wsm_cmd::custody_preflight::{WsmEvalRowKind, WsmSuiteKind};
-use portia_wsm::wsm_cmd::custody_runner::{
-    execute_custody_eval, CustodyEvalConfig, HashedCustodyItemVerdict,
-};
 use portia_worlds_extra::category::reduction::describe_stage_injection_target;
 use portia_worlds_extra::category::{
     generate_reduction_world,
@@ -375,6 +367,4 @@ for line in sys.stdin:
     fs::write(path, script).expect("write mock_harvest_worker.py");
 }
 
-mod bf16_gate;
-mod custody;
 mod harvest;

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Adversarial `[control]` vs `[witness]` integration suite for Wave `2F` (`Brick 2F4`):
 //! - **(a) `wsm harvest` measured dtype, required snapshot norm/config, `k_div == 1` cursor guard, & atomic sidecar preservation:**
 //!   1. Worker reporting `Float16` (via `provenance.dtype` and `measured_hello.compute_dtype`) stamps
@@ -24,10 +25,6 @@
 //!      and ignores/strips candidate-injected `"role": "pos"` / `"dfm": -5.0` inside imported `_gen.json`
 //!      when `data/test.jsonl` specifies `hard` / `drift`.
 
-#[path = "../fixtures/bbh.rs"]
-mod bbh_fixture;
-use bbh_fixture::{BBH27_OFFICIAL_NON_TOOL_15, BBH27_OFFICIAL_TOOL_12};
-
 #[path = "../fixtures/bf16.rs"]
 mod bf16_fixture;
 use bf16_fixture::encode_bf16_slice;
@@ -47,15 +44,6 @@ use portia_compiler::wire::{
 };
 use portia_core::bpe::{QWEN3_EOS_ENDOFTEXT, QWEN3_IM_END};
 use portia_core::{ComputeDtype, LayerIndex};
-use portia_wsm::wsm_cmd::bf16_gate::{
-    default_live_bf16_background_prefixes, run_live_worker_bf16_silence_gate,
-    Bf16BackgroundPrefixes, Bf16GateOptions,
-    Bf16SilenceGateThresholds,
-};
-use portia_wsm::wsm_cmd::custody_preflight::{WsmEvalRowKind, WsmSuiteKind};
-use portia_wsm::wsm_cmd::custody_runner::{
-    execute_custody_eval, CustodyEvalConfig, HashedCustodyItemVerdict,
-};
 use portia_worlds_extra::category::CategoryPartition;
 use portia_runtime::StdioQwenWorkerClient;
 use safetensors::tensor::{Dtype, TensorView};
@@ -359,6 +347,4 @@ for line in sys.stdin:
     fs::write(path, script).expect("write mock_harvest_worker.py");
 }
 
-mod bf16_gate;
-mod custody;
 mod harvest;

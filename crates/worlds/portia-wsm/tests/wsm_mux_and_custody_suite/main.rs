@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Live `portia_qwen_stdio_worker.py` integration suite for Phase-2 batched `GenerateRawTokensBatch`
 //! (`B = 16 / 8`), cross-family `< vocab_size` stop-token safety (`tiiuae/Falcon3-3B-Base`
 //! sub-`151,643` vocabulary with `eos_token_id = 11` & `microsoft/Phi-4-mini-instruct` `> 199,998`
@@ -13,10 +14,6 @@ use portia_core::relay::protocol::{
     BranchlessBankMuxWireSpec, GenerateRawTokensBatchRequest, GenerateRawTokensRequest,
 };
 use portia_core::{CartridgeBank, LayerIndex, WireBankKey};
-use portia_wsm::wsm_cmd::custody_runner::{
-    verify_sealed_row_a2_generation_attestation, ROW_A2_GENERATION_ATTESTATION_FILENAME,
-};
-use portia_wsm::wsm_cmd::custody_preflight::WsmSuiteKind;
 use portia_runtime::StdioQwenWorkerClient;
 use safetensors::tensor::{Dtype, TensorView};
 use sha2::{Digest, Sha256};
@@ -573,141 +570,4 @@ fn batched_raw_tokens_and_cross_family_falcon_scale_row_a2_custody_parity() {
         .all(|it| it.text == "The answer is 18." && it.final_mux_state == Some(1)));
     drop(worker);
 
-    // 2. End-to-end `portia-lab wsm custody-eval --row-kind row_a2_register_mux --suite bbh_compose`
-    //    comparing `PORTIA_ROW_A2_BATCH_SIZE=16` (`16+16+13`) vs `PORTIA_ROW_A2_BATCH_SIZE=1`:
-    let (wsm_repo, violation_marker) = build_minimal_compose_wsm_repo(tmp.path());
-    let custody_root = tmp.path().join("custody_falcon_row_a2");
-    let agg_b16 = tmp.path().join("agg_batch16.json");
-    let agg_b1 = tmp.path().join("agg_batch1.json");
-    let bin = env!("CARGO_BIN_EXE_portia-wsm");
-
-    let run_b16 = Command::new(bin)
-        .env("PORTIA_DEVICE", "cpu")
-        .env("PORTIA_DTYPE", "bfloat16")
-        .env("PORTIA_ROW_A2_BATCH_SIZE", "16")
-        .args([
-
-            "custody-eval",
-            "--wsm-repo-dir",
-            wsm_repo.to_str().unwrap(),
-            "--checkpoint-dir",
-            ckpt_dir.to_str().unwrap(),
-            "--model-family",
-            family,
-            "--custody-root",
-            custody_root.to_str().unwrap(),
-            "--campaign-id",
-            "camp_p2_batch",
-            "--arm-slug",
-            "falcon_b16",
-            "--suite",
-            "bbh_compose",
-            "--row-kind",
-            "row_a2_register_mux",
-            "--cartridge",
-            cart_path.to_str().unwrap(),
-            "--register-mux-json",
-            mux_path.to_str().unwrap(),
-            "--save-verdicts-json",
-            "verdicts/falcon_b16.json",
-            "--out-aggregate-json",
-            agg_b16.to_str().unwrap(),
-        ])
-        .output()
-        .expect("run batched B=16 custody-eval");
-    assert!(
-        run_b16.status.success(),
-        "batched B=16 custody-eval failed:\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&run_b16.stdout),
-        String::from_utf8_lossy(&run_b16.stderr),
-    );
-    assert!(!violation_marker.exists());
-
-    let run_b1 = Command::new(bin)
-        .env("PORTIA_DEVICE", "cpu")
-        .env("PORTIA_DTYPE", "bfloat16")
-        .env("PORTIA_ROW_A2_BATCH_SIZE", "1")
-        .args([
-
-            "custody-eval",
-            "--wsm-repo-dir",
-            wsm_repo.to_str().unwrap(),
-            "--checkpoint-dir",
-            ckpt_dir.to_str().unwrap(),
-            "--model-family",
-            family,
-            "--custody-root",
-            custody_root.to_str().unwrap(),
-            "--campaign-id",
-            "camp_p2_batch",
-            "--arm-slug",
-            "falcon_b1",
-            "--suite",
-            "bbh_compose",
-            "--row-kind",
-            "row_a2_register_mux",
-            "--cartridge",
-            cart_path.to_str().unwrap(),
-            "--register-mux-json",
-            mux_path.to_str().unwrap(),
-            "--control-arm",
-            "falcon_b16=verdicts/falcon_b16.json",
-            "--out-aggregate-json",
-            agg_b1.to_str().unwrap(),
-        ])
-        .output()
-        .expect("run single-item B=1 custody-eval");
-    assert!(
-        run_b1.status.success(),
-        "single-item B=1 custody-eval failed:\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&run_b1.stdout),
-        String::from_utf8_lossy(&run_b1.stderr),
-    );
-
-    let rep_b1: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(&agg_b1).unwrap()).unwrap();
-    assert_eq!(rep_b1["observed_item_count"].as_u64(), Some(45));
-    let score = rep_b1["primary_score_pct"].as_f64().unwrap();
-    assert!((score - (100.0 * 30.0 / 45.0)).abs() < 1e-6);
-    let cmp = &rep_b1["paired_comparisons"][0];
-    assert_eq!(cmp["delta_pp"].as_f64(), Some(0.0));
-    assert_eq!(
-        cmp["exact_response_hash_match_fraction"].as_f64(),
-        Some(1.0)
-    );
-
-    // Verify `Astra B12` `0600` sealed `row_a2_generation_attestation.json` byte-for-byte parity:
-    let arm_dir_b16 = find_single_arm_dir(&custody_root, "camp_p2_batch", "falcon_b16_");
-    let arm_dir_b1 = find_single_arm_dir(&custody_root, "camp_p2_batch", "falcon_b1_");
-    let audit_b16: serde_json::Value = serde_json::from_slice(
-        &fs::read(arm_dir_b16.join("row_a2_bundle_audit.json")).unwrap(),
-    )
-    .unwrap();
-    let raw_ckpt_sha = audit_b16["raw_checkpoint_sha256"].as_str().unwrap();
-
-    let att_b16 = verify_sealed_row_a2_generation_attestation(
-        &arm_dir_b16,
-        WsmSuiteKind::BbhCompose,
-        &arm_dir_b16.join("row_a2_compose_mux.json"),
-        raw_ckpt_sha,
-        Some(&cart_sha),
-        Some(&mux_sha),
-        None,
-    )
-    .expect("verify B12 attestation on B=16 arm");
-    let att_b1 = verify_sealed_row_a2_generation_attestation(
-        &arm_dir_b1,
-        WsmSuiteKind::BbhCompose,
-        &arm_dir_b1.join("row_a2_compose_mux.json"),
-        raw_ckpt_sha,
-        Some(&cart_sha),
-        Some(&mux_sha),
-        None,
-    )
-    .expect("verify B12 attestation on B=1 arm");
-    assert_eq!(att_b16.item_count, 45);
-    assert_eq!(att_b16.generations_sha256, att_b1.generations_sha256);
-    assert!(arm_dir_b16
-        .join(ROW_A2_GENERATION_ATTESTATION_FILENAME)
-        .is_file());
 }

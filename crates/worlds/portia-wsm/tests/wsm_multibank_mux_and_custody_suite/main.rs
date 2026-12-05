@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Zero-mock end-to-end subprocess integration suite for Wave `2D` (`Brick 2D5`):
 //! 1. `wsm stream`: non-empty captured failure token trajectories (`prompt_token_ids`,
 //!    `emitted_token_ids`, `raw_stop_token_id`, `active_bank`, `register_mux_sha256`, and
@@ -24,10 +25,6 @@
 //!    item-micro, WSM task-file gold answer lookup on `Row A2`, and live sealed `row_a2` mux
 //!    generation via `--cartridge` + `--register-mux-json`.
 
-#[path = "../fixtures/bbh.rs"]
-mod bbh_fixture;
-use bbh_fixture::{BBH27_OFFICIAL_NON_TOOL_15, BBH27_OFFICIAL_TOOL_12};
-
 #[path = "../fixtures/bf16.rs"]
 mod bf16_fixture;
 use bf16_fixture::encode_bf16_slice;
@@ -43,12 +40,6 @@ use portia_compiler::wire::{WireCartridgeManifestJson, WireSlotEntryJson};
 use portia_core::bpe::{QWEN3_EOS_ENDOFTEXT, QWEN3_IM_END, QWEN3_IM_START};
 use portia_core::relay::protocol::sibling_deflation::BranchlessBankMuxWireSpec;
 use portia_core::{LayerIndex, WireBankKey};
-use portia_wsm::wsm_cmd::bf16_gate::default_live_bf16_background_prefixes;
-use portia_wsm::wsm_cmd::custody_preflight::{WsmEvalRowKind, WsmSuiteKind};
-use portia_wsm::wsm_cmd::custody_runner::{
-    execute_custody_eval, reduce_paired_custody_aggregates, CustodyEvalConfig,
-    HashedCustodyItemVerdict,
-};
 use portia_worlds_extra::category::{
     generate_discourse_twin_pair, CategoryDomainKind, CategoryPartition, DiscourseTwinRecipe,
     LatentRootId,
@@ -731,4 +722,3 @@ fn first_epoch_dir(run_dir: &Path) -> PathBuf {
 }
 
 mod stream_and_harvest;
-mod custody;
