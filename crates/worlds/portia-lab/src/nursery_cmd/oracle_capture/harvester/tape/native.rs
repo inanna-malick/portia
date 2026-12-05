@@ -458,7 +458,7 @@ mod tests {
         let mut turn: DecisionTape = serde_json::from_value(json!({
             "history":0,"history_sha256":"test","entry_prompt_sha256":"test","entry_prompt_turn":0,
             "turn":[1,0,0,0,0],"router":{"span":0,"token":0},"payload":{"span":0,"bytes":[0,0],"tokens":[0,0]},
-            "capture_positions":{"router_background_count":0,"plan_tokens":null,"payload_offsets":[]}
+            "capture_positions":{"router_background_count":0,"plan_start":null,"plan_offsets":[],"payload_offsets":[]}
         }))?;
         let forced = |cap| Close::HarnessForced {
             max_thinking_tokens: cap, token_id: id, span_token_index: lo + cap,

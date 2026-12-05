@@ -458,6 +458,8 @@ pub(super) struct CapturedDecisionRows {
     pub presence: Option<ResultRowPresence>,
     pub result_selector: Option<ResultSelector>,
     pub result_fork_offset: Option<usize>,
+    /// Captured ModePlan rows, as offsets from `plan_token_start`, in physical order.
+    pub plan_offsets: Vec<usize>,
 }
 
 impl DecisionEvidence {
@@ -470,8 +472,11 @@ impl DecisionEvidence {
         tokenizer: &lark_bpe_proptest::TokenizerHarness,
         capture: &mut CalibrationTurnCapture,
     ) -> anyhow::Result<()> {
-        let CapturedDecisionRows { rows, presence, result_selector, result_fork_offset } = captured;
-        let tape = Some(self.tape.record(capture, result_fork_offset, source, tokenizer)?);
+        let CapturedDecisionRows { rows, presence, result_selector, result_fork_offset, plan_offsets } =
+            captured;
+        let tape = Some(self
+            .tape
+            .record(capture, result_fork_offset, &plan_offsets, source, tokenizer)?);
         let TeacherDecision { trajectory, reference_step: step, warranted, r6_resolution, observations, .. } = source;
         let router_row = rows.start;
         let top = std::mem::take(&mut capture.router_top_token_ids);
@@ -897,7 +902,7 @@ mod router_ranking_tests {
             d.completed_choice=observed.mode().map(|mode|portia_runtime::CalibrationModeChoice{mode,legal:portia_core::LegalModeSet::all(),token_ids:vec![50]});
             d.epistemic=Some(portia_sql::SqlDecisionEvidence{rule,visibility:if cold{Visibility::Uninspected}else{Visibility::EvidenceObserved},outlier:None}.epistemic_reading());
             let i=if cold{1}else{2};
-            d.tape=Some(serde_json::from_value(json!({"history":hist,"history_sha256":"fixture","entry_prompt_sha256":"fixture","entry_prompt_turn":0,"turn":[i,0,0,0,0],"router":{"span":0,"token":0},"payload":{"span":0,"bytes":[0,0],"tokens":[0,0]},"capture_positions":{"router_background_count":0,"plan_tokens":null,"payload_offsets":[]}}))?);
+            d.tape=Some(serde_json::from_value(json!({"history":hist,"history_sha256":"fixture","entry_prompt_sha256":"fixture","entry_prompt_turn":0,"turn":[i,0,0,0,0],"router":{"span":0,"token":0},"payload":{"span":0,"bytes":[0,0],"tokens":[0,0]},"capture_positions":{"router_background_count":0,"plan_start":null,"plan_offsets":[],"payload_offsets":[]}}))?);
             let tokens=if cold{ids}else{other};
             d.post_think=Some(CalibrationThinkingTrace{close:None,teacher_forced:false,token_ids:tokens.to_vec(),model_emission:Some(CalibrationThoughtEmission{stop_reason:None,span_tokens:Some([1,7]),text:String::new(),token_ids:tokens[1..].to_vec()}),text:"fixture".into()});
             Ok(d)

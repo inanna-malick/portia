@@ -48,22 +48,26 @@ impl DecisionTape {
                 consumed: i + 1,
             });
         }
-        if let Some([lo, hi]) = pos.plan_tokens {
+        if let Some(start) = pos.plan_start {
+            let plan_len = spans
+                .get(self.turn[2])
+                .context("missing plan span")?
+                .token_ids
+                .len();
+            for &off in &pos.plan_offsets {
+                let label = start.checked_add(off).context("plan extent overflow")?;
+                ensure!(label < plan_len, "plan rows outside span");
+                result.push(RowPosition {
+                    turn: 2,
+                    label,
+                    consumed: label,
+                });
+            }
+        } else {
             ensure!(
-                lo <= hi
-                    && hi
-                        <= spans
-                            .get(self.turn[2])
-                            .context("missing plan span")?
-                            .token_ids
-                            .len(),
-                "plan rows outside span"
+                pos.plan_offsets.is_empty(),
+                "plan rows lack their span offset"
             );
-            result.extend((lo..hi).map(|i| RowPosition {
-                turn: 2,
-                label: i,
-                consumed: i,
-            }));
         }
         let body_len = spans
             .get(self.turn[3])
@@ -202,6 +206,46 @@ mod tests {
     use portia_runtime::EpisodeSpanKind;
     use serde_json::json;
 
+    fn sparse_plan_tape(plan_start: Option<usize>, plan_offsets: Vec<usize>) -> Result<String> {
+        Ok(serde_json::to_string(&json!({
+            "history":0,"history_sha256":"fixture","entry_prompt_sha256":"fixture","entry_prompt_turn":0,
+            "turn":[0,1,2,3,4],"router":{"span":1,"token":0},
+            "payload":{"span":3,"bytes":[0,1],"tokens":[0,2]},"result_fork":null,"sql":null,
+            "capture_positions":{"router_background_count":0,"plan_start":plan_start,
+                "plan_offsets":plan_offsets,"payload_offsets":[]},
+            "driver_reply":null
+        }))?)
+    }
+
+    #[test]
+    fn subsampled_plan_rows_still_name_their_physical_plan_tokens() -> Result<()> {
+        let span = |ids: &[u32], requested: &str, resolved: &str, index: usize| {
+            json!({
+                "kind": EpisodeSpanKind::AssistantCollapsedSpan {turn_index:0, collapsed_index:index},
+                "pen":"HarnessPen", "requested_bank":requested, "resolved_bank":resolved,
+                "token_ids":ids, "text":"fixture"
+            })
+        };
+        let tape: OperationalTape = serde_json::from_value(json!({
+            "schema_version":2,"spans":[
+                span(&[10],"Base","Base",0), span(&[11,12],"OrientTrunk","OrientTrunk",1),
+                span(&[13,14,15,16,17,18,19,20],"ModePlan:Read","ModePlan:Read",2),
+                span(&[30,31],"ModePayload:Read","ModePayload:Read",3), span(&[32],"Base","Base",4)],
+            "prefixes":[{"span":0,"parent":null}],
+            "driver_replies":{}
+        }))?;
+        let mut decision: DecisionTape = serde_json::from_str(&sparse_plan_tape(Some(0), vec![0, 3, 6])?)?;
+        // Router prediction row plus the three subsampled plan rows, and nothing else.
+        assert_eq!(decision.capture_positions.plan_offsets, [0, 3, 6]);
+        assert_eq!(decision.row_positions(&tape.spans)?.len(), 4);
+        decision.check_capture_rows(&tape.spans, &[12, 13, 16, 19])?;
+        let drifted: DecisionTape = serde_json::from_str(&sparse_plan_tape(Some(0), vec![0, 1, 2])?)?;
+        assert!(drifted.check_capture_rows(&tape.spans, &[12, 13, 16, 19]).is_err());
+        let outside: DecisionTape = serde_json::from_str(&sparse_plan_tape(Some(5), vec![0, 3, 6])?)?;
+        assert!(outside.row_positions(&tape.spans).is_err());
+        Ok(())
+    }
+
     #[test]
     fn stage_row_positions_follow_observed_banks_and_prediction_boundaries() -> Result<()> {
         let span = |ids: &[u32], requested: &str, resolved: &str| {
@@ -222,7 +266,7 @@ mod tests {
             "history":1,"history_sha256":"fixture","entry_prompt_sha256":"fixture","entry_prompt_turn":0,
             "turn":[6,2,3,4,5],"router":{"span":2,"token":0},
             "payload":{"span":4,"bytes":[0,2],"tokens":[0,2]},"result_fork":null,"sql":null,
-            "capture_positions":{"router_background_count":2,"plan_tokens":[0,2],"payload_offsets":[0,1,2,3]},
+            "capture_positions":{"router_background_count":2,"plan_start":0,"plan_offsets":[0,1],"payload_offsets":[0,1,2,3]},
             "driver_reply":null
         }))?;
         let labels = [14, 14, 15, 16, 17, 18, 19, 20, 21];

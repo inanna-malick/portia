@@ -516,21 +516,22 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             &format!("{rule}/router_decision"),
         )?;
         let result_fork_pos = tape::DecisionTape::result_fork_offset(&turn_cap, &self.tokenizer)?;
-        let finish = |harvester: &mut Self, mut turn: CalibrationTurnCapture, selector| -> Result<_> {
+        let finish = |harvester: &mut Self, mut turn: CalibrationTurnCapture, selector, plan_kept: &[usize]| -> Result<_> {
             if let Some(source) = source {
                 let presence = match validated_payload {
                     ValidatedCalibrationPayload::Result(presence) => Some(presence),
                     ValidatedCalibrationPayload::VoidSql => None,
                 };
                 let rows = evidence::CapturedDecisionRows { rows: row_idx..harvester.pre_rows.len(),
-                    presence, result_selector: selector, result_fork_offset: result_fork_pos };
+                    presence, result_selector: selector, result_fork_offset: result_fork_pos,
+                    plan_offsets: plan_kept.to_vec() };
                 harvester.evidence.record(source, rule, rows, &harvester.mode_first, &harvester.tokenizer, &mut turn)?;
             }
             Ok(turn.into_history_entry())
         };
         if source.is_some_and(|source| !source.warranted) {
             // Preserve the observed router row and history without supervising the premature action.
-            return finish(self, turn_cap, None);
+            return finish(self, turn_cap, None, &[]);
         }
         self.groups.entry(rule).or_default().push(row_idx);
 
@@ -545,8 +546,25 @@ impl<'a> OnPolicyOracleHarvester<'a> {
         }
 
         let plan_bank = WireBankKey(CartridgeBank::ModePlan(oracle_mode));
-        let mut raw_plan_prefix = String::new();
-        for row in &turn_cap.plan_rows {
+        // Row roles read the running plan prefix, so classify every row in order first and only
+        // then capture the deterministic subsample. Skipped rows still advance the prefix.
+        let plan_facts = turn_cap
+            .plan_rows
+            .iter()
+            .map(|row| PlanStepFacts {
+                step_index: row.step_index,
+                is_close_boundary: row.is_close_boundary,
+                target_token_id: row.target_token_id,
+                token_piece: row.token_piece.as_str(),
+            })
+            .collect::<Vec<_>>();
+        let plan_selection = select_plan_steps(&plan_facts, *newline_id);
+        for (slot, row) in turn_cap.plan_rows.iter().enumerate() {
+            if plan_selection.kept.binary_search(&slot).is_err() {
+                continue;
+            }
+            let positive = plan_selection.positive.binary_search(&slot).is_ok();
+            let interior = plan_selection.interior.binary_search(&slot).is_ok();
             let idx = self.push_captured_state(
                 &row.preceding_layers,
                 plan_bank,
@@ -569,13 +587,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
                     self.plan_probe_post_catalog_neg.push(idx);
                 }
             }
-            let after_sentence_punct = raw_plan_prefix
-                .trim_end_matches(' ')
-                .ends_with(['.', '。', '!', '?', '！', '？']);
-            if row.is_close_boundary
-                && row.target_token_id == *newline_id
-                && plan_ended_complete_sentence(&raw_plan_prefix)
-            {
+            if positive {
                 self.plan_scope_rows.entry(oracle_mode).or_default().insert(idx);
                 let competitor = row.top_token_ids.iter().copied()
                     .chain(std::iter::once(row.sampled_token_id))
@@ -584,13 +596,9 @@ impl<'a> OnPolicyOracleHarvester<'a> {
                         (id as usize) < trie.vocab_size() && !trie.token(id).contains(&b'\n')
                     });
                 self.plan_positive_rows.entry(oracle_mode).or_default().push((idx, competitor));
-            } else if !row.is_close_boundary
-                && !after_sentence_punct
-                && !row.token_piece.contains('\n')
-            {
+            } else if interior {
                 self.plan_scope_rows.entry(oracle_mode).or_default().insert(idx);
             }
-            raw_plan_prefix.push_str(&row.token_piece);
         }
 
         let mut selector = None;
@@ -640,6 +648,120 @@ impl<'a> OnPolicyOracleHarvester<'a> {
         }
 
         anyhow::ensure!(result_fork_pos.is_some() == selector.is_some(), "missing physical activation row at verified Result fork");
-        finish(self, turn_cap, selector)
+        finish(self, turn_cap, selector, &plan_selection.kept)
+    }
+}
+
+/// The role-relevant facts of one ModePlan step row, in physical turn order.
+struct PlanStepFacts<'a> {
+    step_index: usize,
+    is_close_boundary: bool,
+    target_token_id: u32,
+    token_piece: &'a str,
+}
+
+/// Slots kept for supervision and the roles each kept slot carries.
+#[derive(Default)]
+struct PlanStepSelection {
+    kept: Vec<usize>,
+    positive: Vec<usize>,
+    interior: Vec<usize>,
+}
+
+/// Retain step zero, every close-boundary positive, and at most two interior negatives per turn
+/// (the first and the midpoint of the `plan_scope_rows` negative candidates).
+fn select_plan_steps(facts: &[PlanStepFacts<'_>], newline_id: u32) -> PlanStepSelection {
+    let mut raw_plan_prefix = String::new();
+    let mut positive = vec![false; facts.len()];
+    let mut interior = vec![false; facts.len()];
+    for (slot, row) in facts.iter().enumerate() {
+        let after_sentence_punct = raw_plan_prefix
+            .trim_end_matches(' ')
+            .ends_with(['.', '\u{3002}', '!', '?', '\u{ff01}', '\u{ff1f}']);
+        if row.is_close_boundary
+            && row.target_token_id == newline_id
+            && plan_ended_complete_sentence(&raw_plan_prefix)
+        {
+            positive[slot] = true;
+        } else if !row.is_close_boundary
+            && !after_sentence_punct
+            && !row.token_piece.contains('\n')
+        {
+            interior[slot] = true;
+        }
+        raw_plan_prefix.push_str(row.token_piece);
+    }
+    let candidates = (0..facts.len()).filter(|&slot| interior[slot]).collect::<Vec<_>>();
+    let first = candidates.first().copied();
+    let midpoint = candidates.get(candidates.len() / 2).copied();
+    let mut selection = PlanStepSelection::default();
+    for slot in 0..facts.len() {
+        let step_zero = facts[slot].step_index == 0;
+        if !(positive[slot] || step_zero || first == Some(slot) || midpoint == Some(slot)) {
+            continue;
+        }
+        selection.kept.push(slot);
+        if positive[slot] {
+            selection.positive.push(slot);
+        }
+        if interior[slot] {
+            selection.interior.push(slot);
+        }
+    }
+    selection
+}
+
+#[cfg(test)]
+mod plan_step_selection_tests {
+    use super::*;
+
+    fn facts_of(pieces: &[&'static str], newline_slot: usize) -> Vec<PlanStepFacts<'static>> {
+        pieces
+            .iter()
+            .enumerate()
+            .map(|(slot, piece)| PlanStepFacts {
+                step_index: slot,
+                is_close_boundary: slot == newline_slot,
+                target_token_id: if slot == newline_slot { 271 } else { 900 + slot as u32 },
+                token_piece: piece,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn thirty_token_plan_turn_keeps_at_most_four_mode_plan_rows() {
+        let mut pieces = vec![
+            " Plan", ":", " count", " rows", " in", " the", " orders", " table", " and", " then",
+            " return", " them", " for", " the", " pending", " invoices", " whose", " totals",
+            " exceed", " the", " rolling", " window", " median", " plus", " one", " standard",
+            " deviation", " today", ".",
+        ];
+        pieces.push("\n");
+        assert_eq!(pieces.len(), 30);
+        let facts = facts_of(&pieces, 29);
+        let selection = select_plan_steps(&facts, 271);
+        assert!(
+            selection.kept.len() <= 4,
+            "plan subsample kept {} rows: {:?}",
+            selection.kept.len(),
+            selection.kept
+        );
+        assert_eq!(selection.kept.first(), Some(&0), "step zero must survive");
+        assert_eq!(
+            selection.positive,
+            vec![29],
+            "the close-boundary positive must survive"
+        );
+        assert_eq!(selection.interior.len(), 2, "two interior negatives survive");
+        assert!(
+            selection.kept.windows(2).all(|pair| pair[0] < pair[1]),
+            "kept rows stay in physical order"
+        );
+        for &slot in &selection.interior {
+            assert!(
+                !facts[slot].is_close_boundary && !facts[slot].token_piece.contains('\n'),
+                "interior negative {slot} is not a plain interior token"
+            );
+        }
     }
 }

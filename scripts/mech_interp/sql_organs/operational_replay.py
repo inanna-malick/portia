@@ -439,10 +439,25 @@ def _verify_capture_positions(tape, meta):
         raise ValueError(f'{tape.fixture}: router capture rows exceed the mode span')
     cursors = [router, *range(router, router + backgrounds)]
     banks = ['OrientTrunk'] * len(cursors)
-    plan = positions['plan_tokens']
-    if plan is not None:
+    plan_start = positions.get('plan_start')
+    plan_offsets = positions.get('plan_offsets') or []
+    if plan_start is not None:
         span = plan_span
-        lo, hi = plan
+        extent = span.stop - span.start
+        if (span.role != 'plan' or type(plan_start) is not int
+                or not 0 <= plan_start < extent):
+            raise ValueError(f'{tape.fixture}: plan capture rows exceed the ModePlan span')
+        if (not plan_offsets or plan_offsets != sorted(set(plan_offsets))
+                or any(type(offset) is not int or not 0 <= offset < extent - plan_start
+                       for offset in plan_offsets)):
+            raise ValueError(f'{tape.fixture}: plan capture rows exceed the ModePlan span')
+        cursors.extend(span.start + plan_start + offset for offset in plan_offsets)
+        banks.extend([span.bank] * len(plan_offsets))
+    elif plan_offsets:
+        raise ValueError(f'{tape.fixture}: plan capture rows lack their span offset')
+    elif positions.get('plan_tokens') is not None:
+        span = plan_span
+        lo, hi = positions['plan_tokens']
         if span.role != 'plan' or not 0 <= lo < hi <= span.stop - span.start:
             raise ValueError(f'{tape.fixture}: plan capture rows exceed the ModePlan span')
         cursors.extend(range(span.start + lo, span.start + hi))
@@ -478,8 +493,12 @@ def _selector_from_tape(spans, tape, router_row):
     offsets = positions['payload_offsets']
     if offsets.count(index - start) != 1:
         raise ValueError('Result fork must have one activation in the sparse capture')
-    lo, hi = positions['plan_tokens'] or (0, 0)
-    row = router_row + 1 + positions['router_background_count'] + hi - lo + offsets.index(index - start)
+    if positions.get('plan_start') is not None:
+        plan_rows = len(positions.get('plan_offsets') or [])
+    else:
+        lo, hi = positions.get('plan_tokens') or (0, 0)
+        plan_rows = hi - lo
+    row = router_row + 1 + positions['router_background_count'] + plan_rows + offsets.index(index - start)
     return row, ids[start:index], ids[index]
 
 

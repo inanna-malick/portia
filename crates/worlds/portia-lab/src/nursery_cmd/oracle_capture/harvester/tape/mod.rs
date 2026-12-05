@@ -99,7 +99,9 @@ impl AcceptedTerminal {
 #[derive(Serialize, Deserialize)]
 struct CapturePositions {
     router_background_count: usize,
-    plan_tokens: Option<[usize; 2]>,
+    plan_start: Option<usize>,
+    /// Captured plan rows as offsets from `plan_start`; interior negatives are subsampled.
+    plan_offsets: Vec<usize>,
     // Relative to the start of the body, continuing into the fifth span on a split close.
     payload_offsets: Vec<usize>,
 }
@@ -182,6 +184,7 @@ impl OperationalTape {
         &mut self,
         capture: &CalibrationTurnCapture,
         result_fork_offset: Option<usize>,
+        plan_offsets: &[usize],
         source: super::evidence::TeacherDecision<'_>,
         tokenizer: &TokenizerHarness,
     ) -> Result<DecisionTape> {
@@ -311,10 +314,10 @@ impl OperationalTape {
                 } else {
                     0
                 },
-                plan_tokens: capture
+                plan_start: capture
                     .plan_token_start
-                    .filter(|_| warranted && !capture.plan_rows.is_empty())
-                    .map(|start| [start, start + capture.plan_rows.len()]),
+                    .filter(|_| warranted && !plan_offsets.is_empty()),
+                plan_offsets: if warranted { plan_offsets.to_vec() } else { Vec::new() },
                 payload_offsets: if warranted {
                     capture.payload_rows.iter().map(|p| p.position).collect()
                 } else {
@@ -713,7 +716,7 @@ mod shard_metadata_tests {
             "entry_prompt_turn": 0, "turn": [0, 1, 2, 3, 4], "router": {"span": 1, "token": 1},
             "payload": {"span": 3, "bytes": [0, 11], "tokens": [0, 2]},
             "result_fork": {"span": 3, "token": 1}, "sql": null,
-            "capture_positions": {"router_background_count": 1, "plan_tokens": null, "payload_offsets": [1]},
+            "capture_positions": {"router_background_count": 1, "plan_start": null, "plan_offsets": [], "payload_offsets": [1]},
             "driver_reply": null
         });
         let mut restored: DecisionTape = serde_json::from_value(recorded.clone())?;
