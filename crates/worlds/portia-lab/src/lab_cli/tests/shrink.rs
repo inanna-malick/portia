@@ -134,3 +134,61 @@ fn shrink_rejects_trace_destination_hardlinked_to_the_source_report() -> anyhow:
     assert!(err.to_string().contains("--trace-jsonl conflicts"), "{err:#}");
     Ok(())
 }
+
+
+#[test]
+fn cli_diagnose_failures_validates_flags_and_resident_worker_url() -> anyhow::Result<()> {
+    let NurseryCommandMode::EvalSweep {
+        diagnose_failures, ..
+    } = lower(&["--diagnose-failures"])?
+    else {
+        panic!("expected live sweep with --diagnose-failures");
+    };
+    assert!(diagnose_failures);
+
+    let url = "http://127.0.0.1:18880";
+    let NurseryCommandMode::DiagnoseFailures {
+        config,
+        report_path,
+        source_bank_path,
+        out_diagnosis_path,
+        dialect_override,
+        ..
+    } = lower(&[
+        "--diagnose-failures-from",
+        "report.json",
+        "--load-bank-json",
+        "bank.json",
+        "--worker-url",
+        url,
+        "--only-episode",
+        "3",
+        "--only-node",
+        "7",
+        "--out-diagnosis-json",
+        "claim_c.json",
+        "--dialect",
+        "postgres",
+    ])?
+    else {
+        panic!("expected dedicated DiagnoseFailures mode");
+    };
+    assert_eq!(report_path, Path::new("report.json"));
+    assert_eq!(source_bank_path.as_deref(), Some(Path::new("bank.json")));
+    assert_eq!(out_diagnosis_path.as_deref(), Some(Path::new("claim_c.json")));
+    assert_eq!(dialect_override, Some(NurseryDialect::Postgres));
+    assert_eq!((config.only_episode, config.only_node), (Some(3), Some(7)));
+    assert_eq!(
+        config.worker_endpoint,
+        portia_core::WorkerEndpointSpec::ResidentHttp(url.into())
+    );
+    assert!(parse(&["--out-diagnosis-json", "claim_c.json"]).is_err());
+    assert!(lower(&[
+        "--diagnose-failures-from",
+        "report.json",
+        "--out-diagnosis-json",
+        "./report.json",
+    ])
+    .is_err());
+    Ok(())
+}

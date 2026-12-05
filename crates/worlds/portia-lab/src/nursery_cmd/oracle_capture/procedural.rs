@@ -10,7 +10,8 @@ pub(super) mod stance;
 
 use super::harvester::{
     evidence::{world_fold, TeacherDecision}, execute_verified_driver_step, validate_calibration_payload,
-    tape::{sql::BoundSource, HistoryObservations, ToolReceipt}, OnPolicyOracleHarvester,
+    tape::{sql::BoundSource, HistoryObservations, ToolReceipt},
+    IsobarForkKey, OnPolicyOracleHarvester, SharedIsobarPrefix,
 };
 use crate::nursery_cmd::scenario_tree::{build_calibration_scenario_bank_for_channel, SharedRewriteTransport};
 use anyhow::{bail, ensure, Context, Result};
@@ -180,6 +181,55 @@ fn calibration_world_fingerprints(trees: &[ScenarioBranchTree]) -> Result<(Vec<C
 
 pub(in crate::nursery_cmd) fn calibration_world_count(trees: &[ScenarioBranchTree]) -> Result<usize> {
     Ok(calibration_world_fingerprints(trees)?.1)
+}
+
+pub(in crate::nursery_cmd::oracle_capture) fn unit_has_cross_tree_observation_fork(
+    unit: &ProceduralHarvestWorkUnit,
+) -> bool {
+    unit.tree.nodes.iter().any(|node| {
+        node.scenario.observation_fork.is_some_and(|fork| {
+            fork.family != portia_nursery::procedural_sql::ObservationForkFamily::SessionAccess
+        })
+    })
+}
+
+/// Group same-seed `ObservationFork` sibling trees (`0..units.len()`) so their shared prefix
+/// (`prompt + SHOW TABLES + DESCRIBE + SELECT`) executes once and forks via `clone_kv_slot`.
+pub(in crate::nursery_cmd::oracle_capture) fn partition_isobar_unit_groups(
+    units: &[ProceduralHarvestWorkUnit],
+) -> Vec<Vec<usize>> {
+    let mut by_baseline: std::collections::BTreeMap<
+        (u32, portia_nursery::procedural_sql::DbProjectionOp),
+        Vec<usize>,
+    > = std::collections::BTreeMap::new();
+    for (idx, unit) in units.iter().enumerate() {
+        if unit_has_cross_tree_observation_fork(unit) {
+            by_baseline
+                .entry((unit.fold.world_id, unit.fold.projection_baseline))
+                .or_default()
+                .push(idx);
+        }
+    }
+    let mut groups = Vec::with_capacity(units.len());
+    let mut emitted = vec![false; units.len()];
+    for (idx, unit) in units.iter().enumerate() {
+        if emitted[idx] {
+            continue;
+        }
+        if unit_has_cross_tree_observation_fork(unit) {
+            let key = (unit.fold.world_id, unit.fold.projection_baseline);
+            if let Some(siblings) = by_baseline.remove(&key) {
+                for &member in &siblings {
+                    emitted[member] = true;
+                }
+                groups.push(siblings);
+                continue;
+            }
+        }
+        emitted[idx] = true;
+        groups.push(vec![idx]);
+    }
+    groups
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -541,8 +591,80 @@ fn harvest_trajectory(
 
     let trajectory = super::harvester::evidence::CaptureTrajectory::new(tree, target, variant, room_start / 2)?;
     let mut observed = Vec::with_capacity(steps.len());
+    let mut room_obs_wires = Vec::with_capacity(steps.len());
     let fork = target.scenario.observation_fork;
-    for (step_index, step) in steps.iter().enumerate() {
+    let cross_tree_fork = fork.filter(|f| {
+        f.family != portia_nursery::procedural_sql::ObservationForkFamily::SessionAccess
+            && variant == CalibrationTrajectoryVariant::CanonicalPrimary
+    });
+    let isobar_key = cross_tree_fork.and_then(|f| {
+        steps.get(f.target_sql_step).map(|target_step| IsobarForkKey {
+            world_id: trajectory.world_id,
+            projection_baseline: tree.world.causal_state().calibration_baseline().projection,
+            node_id: target_nid,
+            entry: trajectory.entry,
+            family: f.family,
+            target_sql_step: f.target_sql_step,
+            target_sql: target_step.payload.clone(),
+            entry_prompt_sha256: trajectory.entry_prompt_sha256.clone(),
+        })
+    });
+    let mut room_start = room_start;
+    let start_step = if let Some((key, shared)) = isobar_key
+        .as_ref()
+        .and_then(|k| harvester.isobar_prefixes.get(k).cloned().map(|s| (k, s)))
+    {
+        for (s_idx, prior_step) in steps[..key.target_sql_step].iter().enumerate() {
+            let (_, wire, _) = match &prior_step.harvest_role {
+                StepHarvestRole::InjectedSqlError { mode, .. } => {
+                    let (failed, err_wire) =
+                        execute_expected_sql_error_step(&mut driver, *mode, &prior_step.payload)?;
+                    (
+                        ObservedTurnStep::rejected(*mode, &prior_step.payload),
+                        err_wire,
+                        Some(failed),
+                    )
+                }
+                StepHarvestRole::Harvest(_) | StepHarvestRole::FastForward { .. } => {
+                    apply_driver_effect(&mut driver, prior_step)?
+                }
+            };
+            ensure!(
+                shared.prior_tool_obs_wires.get(s_idx) == Some(&wire),
+                "isobar sibling {} node {target_nid} diverged in pre-fork observation at step {s_idx}",
+                tree.tree_id
+            );
+        }
+        let target_step = &steps[key.target_sql_step];
+        let (action_t, obs_t, driver_obs_t) = apply_driver_effect(&mut driver, target_step)?;
+        ensure!(
+            !obs_t.is_empty(),
+            "isobar target SQL step {} on {} node {target_nid} produced no observation",
+            key.target_sql_step,
+            tree.tree_id
+        );
+        let outcome_t = driver_obs_t
+            .as_ref()
+            .context("isobar target SQL observation has no physical action")?;
+        let receipt_t = ToolReceipt::from_driver(&driver, &target_step.payload, outcome_t, &obs_t)?;
+        room_start = shared.room_start;
+        history = shared.pre_obs_history;
+        observed = shared.prior_observed_turns;
+        tool_receipts = shared.prior_tool_receipts;
+        ensure!(
+            !history.is_empty(),
+            "shared isobar prefix cannot be empty"
+        );
+        tool_receipts.insert((history.len() - 1) / 2, receipt_t);
+        observed.push(EvidenceTurn::from_recorded(action_t, &obs_t));
+        history.push(CalibrationHistoryEntry::ToolObs(
+            ObservationWireChunk::from_verbatim_envelope(obs_t),
+        ));
+        key.target_sql_step + 1
+    } else {
+        0
+    };
+    for (step_index, step) in steps.iter().enumerate().skip(start_step) {
         if fork.is_some_and(|f| f.target_sql_step.checked_add(1) == Some(step_index)) {
             ensure!(!history.iter().any(|entry| matches!(entry, CalibrationHistoryEntry::AssistantTurn { .. })),
                 "operational observation fork on {} node {target_nid} requires worker-recorded assistant turns",
@@ -625,6 +747,34 @@ fn harvest_trajectory(
                 .evidence
                 .record_terminal(&trajectory, step_index, terminal)?;
         }
+        if let Some(key) = isobar_key.as_ref().filter(|k| {
+            k.target_sql_step == step_index && !harvester.isobar_prefixes.contains_key(*k)
+        }) {
+            let mut pre_obs_history = history.clone();
+            pre_obs_history.push(turn.clone());
+            let slot_name = format!(
+                "cal_iso_{}_{}_{}",
+                match key.entry {
+                    super::harvester::evidence::CaptureEntry::Cold => "c",
+                    super::harvester::evidence::CaptureEntry::Warm => "w",
+                },
+                target_nid,
+                step_index
+            );
+            harvester.prime_isobar_prefix(&slot_name, &pre_obs_history)?;
+            harvester.isobar_prefixes.insert(
+                key.clone(),
+                SharedIsobarPrefix {
+                    slot_name,
+                    pre_obs_history,
+                    room_start,
+                    prior_tool_obs_wires: room_obs_wires.clone(),
+                    prior_observed_turns: observed.clone(),
+                    prior_tool_receipts: tool_receipts.clone(),
+                },
+            );
+        }
+        room_obs_wires.push(obs.clone());
         observed.push(EvidenceTurn::from_recorded(action, &obs));
         append_step(&mut history, turn, obs);
     }

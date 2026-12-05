@@ -23,11 +23,11 @@ pub use env::{
 };
 pub use episode::{
     attach_session_error, drive_episode_async, drive_episode_replay, drive_episode_sync,
-    drive_episode_with_worker, drive_single_relay_turn,
+    drive_episode_with_worker, drive_single_relay_turn, drive_single_relay_turn_with_forced_mode,
     emit_session_outcome_stderr, replay_episode_from_tape, summarize_session_outcome,
     ThinkingBudgetPolicy, ThinkingSampling, TurnDecodePolicy, CycleModePolicy, EpisodeConfig, EpisodeEnvCoalgebra, EpisodeExecCont, EpisodeLedger,
     EpisodeMachine, EpisodeReplayTape, EpisodeRunOutput, EpisodeSpliceCont, EpisodeStep,
-    EpisodeStreamEvent, EpisodeYield, ExecActionDemand, ExecActionReply, RecordedEffectReply,
+    EpisodeStreamEvent, EpisodeYield, ExecActionDemand, ExecActionReply, ForcedModeAtTurn, RecordedEffectReply, RecordedThinkingPrefix,
     ReplayFromSnapshotDemand, ReplayFromSnapshotReply, RunCompletionState, SessionEvent,
     SessionOutcomeStatus, SessionResetPolicy, WarmKvSessionState, SessionRunError, SessionSummaryReceipt,
     SpliceKvSlotDemand, SpliceKvSlotReply, TurnCycleDetector, DEFAULT_MAX_TOKENS_PER_TURN,

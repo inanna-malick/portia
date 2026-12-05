@@ -9,7 +9,7 @@ use super::super::{
     HarvestGeometrySetup, OracleCaptureHarvestConfig,
 };
 use super::physical_size::{measure_reduction, AxisRestorations, SqliteSize};
-use super::{same_pen_and_banks, same_span_role, shrink_isobar_pair, verify_observation_fork, VerifiedObservationFork};
+use super::{same_pen_and_banks, same_span_role, shrink_isobar_pair, verify_observation_fork_with_rules, VerifiedObservationFork};
 use anyhow::{ensure, Context, Result};
 use portia_core::{domain::ResultRowPresence, Mode};
 use portia_nursery::procedural_sql::{
@@ -405,12 +405,13 @@ pub(in crate::nursery_cmd) fn shrink_captured_pairs(
                 if ![a, b].into_iter().all(|arm| super::verify_next_sql_payload(
                     tokenizer, arm.warrant.0, arm.next_sql_payload.as_ref(),
                 )) { return None; }
-                verify_observation_fork(
+                verify_observation_fork_with_rules(
                     tokenizer,
                     &a.history_spans,
                     &b.history_spans,
                     a.history_spans.len().checked_sub(1)?,
                     [a.warrant, b.warrant],
+                    Some([a.rule, b.rule]),
                 ).ok()
             },
             |a| a.original_failure_reproduced,

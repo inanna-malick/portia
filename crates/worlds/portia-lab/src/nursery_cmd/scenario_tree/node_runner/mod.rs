@@ -233,7 +233,7 @@ pub fn execute_single_scenario_node(
     parent: &NodeParentFrontier,
     sweep: &NurseryDatabaseSweep,
     cfg: &ProceduralTreeRunConfig,
-    worker: Option<&mut dyn WorkerTransport>,
+    mut worker: Option<&mut dyn WorkerTransport>,
     worker_slot: usize,
     rollout_source: Option<&super::RecordedSqlSource>,
 ) -> Result<ExecutedNodeOutcome> {
@@ -284,6 +284,8 @@ pub fn execute_single_scenario_node(
     } else {
         (inherited.wire_history, inherited.ancestor_probes, inherited.write_ledger)
     };
+    let entering_probes = next_probes.clone();
+    let entering_write_ledger = write_ledger.clone();
     let inherited_history = inherited.inherited_history;
     let mut driver = LiveSqlSessionDriver::open(
         child.target(),
@@ -318,7 +320,7 @@ pub fn execute_single_scenario_node(
         awaiting_clarification,
         abort_diag,
         live_spans, settled_live_spans, ask_reviews,
-    } = match worker {
+    } = match worker.as_deref_mut() {
         Some(live_worker) => {
             let candidate = !cold_access_entry && unbroken_lineage && resident_worker.is_some()
                 && resident_worker == inherited.resident_prefix;
@@ -363,6 +365,7 @@ pub fn execute_single_scenario_node(
     let observed_status =
         derive_observed_status(&observed_steps, abort_diag.is_some(), awaiting_clarification);
 
+    let recorded_operator_replies = operator_replies.clone();
     let forced_turns = rollout::forced_turn_offsets(&live_spans, node.depth(), events.len())?;
     let compact_turns: Vec<_> = events
         .iter()
@@ -419,6 +422,35 @@ pub fn execute_single_scenario_node(
     let elapsed_ms = started.elapsed().as_millis() as u64;
     let schema_trait = tree.world.schema_trait_slug();
 
+    let claim_c_diagnosis = if matches!(verdict, NodeEvalVerdict::Failed { .. }) && cfg.diagnose_failures {
+        if let Some(live_worker) = worker.as_deref_mut() {
+            Some(super::diagnosis::diagnose_failed_room_on_worker(
+                tree,
+                node,
+                &pre,
+                &effective_parent_wire,
+                &entering_probes,
+                entering_write_ledger.as_deref(),
+                &inherited_history,
+                session_socket,
+                &events,
+                &recorded_operator_replies,
+                abort_diag.as_ref(),
+                &live_spans,
+                kv_entry,
+                turn_budget,
+                cfg.decode_policy(),
+                grading_mode,
+                ask_context,
+                live_worker,
+            )?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let failure_packet = if let NodeEvalVerdict::Failed { failure } = &verdict {
         let forensic_turns: Vec<ForensicTurnRecord> = events
             .iter()
@@ -455,6 +487,7 @@ pub fn execute_single_scenario_node(
             turns: forensic_turns,
             abort_diagnostic: abort_diag,
             coroner_diagnosis: None,
+            claim_c_diagnosis: claim_c_diagnosis.clone(),
             reference_sql: extract_reference_sql(node),
             expected_status,
             observed_status,
@@ -556,6 +589,7 @@ pub fn execute_single_scenario_node(
         wire_style: live_wire_style,
         kv_entry,
         elapsed_ms,
+        claim_c_diagnosis,
         turns: compact_turns,
     };
 

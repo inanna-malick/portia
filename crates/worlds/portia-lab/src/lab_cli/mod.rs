@@ -240,6 +240,21 @@ pub enum LabCommands {
         luna_concurrency: usize,
         #[arg(long)]
         coroner: bool,
+        /// Run Claim-C forced-mode and fresh-Base differential diagnosis inline on failed SQL rooms.
+        #[arg(long, conflicts_with_all = ["self_check", "record_calibration_rollout", "bank_only", "oracle_capture_out", "from_report_json", "shrink_failures_from"])]
+        diagnose_failures: bool,
+        /// Diagnose failed SQL rooms from an existing v3 sweep report (`--worker-url` compatible).
+        #[arg(long, value_name = "PATH", conflicts_with_all = [
+            "bank_only", "build_calibration_bank", "oracle_capture_out",
+            "playtest_dir", "playtest_mode", "playtest_payload", "from_report_json",
+            "record_calibration_rollout", "target_layer", "self_check", "shrink_failures_from",
+            "save_bank_json", "save_surface_twin_json", "save_subagent_twin_json",
+            "canary_gate", "canary_before_full", "diagnose_failures"
+        ])]
+        diagnose_failures_from: Option<PathBuf>,
+        /// Write the full Claim-C differential diagnosis report JSON to this path.
+        #[arg(long, value_name = "PATH", requires = "diagnose_failures_from")]
+        out_diagnosis_json: Option<PathBuf>,
         #[arg(long)]
         out_json: Option<PathBuf>,
         /// Atomically write SQL wave progress and a final completed status to this file.

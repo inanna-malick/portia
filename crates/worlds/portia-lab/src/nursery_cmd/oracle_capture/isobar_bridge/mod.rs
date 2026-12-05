@@ -186,12 +186,32 @@ pub(in crate::nursery_cmd) fn verify_observation_fork(
     target_observation_span: usize,
     warrants: [(Mode, Option<ResultRowPresence>); 2],
 ) -> Result<VerifiedObservationFork, ForkRejection> {
+    verify_observation_fork_with_rules(
+        tokenizer,
+        left,
+        right,
+        target_observation_span,
+        warrants,
+        None,
+    )
+}
+
+pub(in crate::nursery_cmd) fn verify_observation_fork_with_rules(
+    tokenizer: &TokenizerHarness,
+    left: &[EpisodeWireSpan],
+    right: &[EpisodeWireSpan],
+    target_observation_span: usize,
+    warrants: [(Mode, Option<ResultRowPresence>); 2],
+    rules: Option<[portia_sql_types::EpistemicRuleTag; 2]>,
+) -> Result<VerifiedObservationFork, ForkRejection> {
     use ForkRejection::*;
-    if warrants[0] == warrants[1]
+    let same_rule = rules.is_none_or(|[r0, r1]| r0 == r1);
+    if (same_rule && warrants[0] == warrants[1])
         || warrants
             .iter()
             .any(|(mode, presence)| presence.is_some() && *mode != Mode::Result)
-        || (warrants[0].0 == warrants[1].0
+        || (same_rule
+            && warrants[0].0 == warrants[1].0
             && warrants.iter().any(|(_, presence)| presence.is_none()))
     {
         return Err(SameWarrant);

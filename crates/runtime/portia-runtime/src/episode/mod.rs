@@ -25,9 +25,9 @@ pub use driver::{
     drive_episode_async, drive_episode_replay, drive_episode_sync, replay_episode_from_tape,
     EpisodeReplayTape, RecordedEffectReply,
 };
-pub use relay_driver::drive_single_relay_turn;
+pub use relay_driver::{drive_single_relay_turn, drive_single_relay_turn_with_forced_mode};
 pub use types::{
-    EpisodeConfig, EpisodeRunOutput, EpisodeStreamEvent, EpisodeYield, SessionResetPolicy, WarmKvSessionState,
+    EpisodeConfig, EpisodeRunOutput, EpisodeStreamEvent, EpisodeYield, ForcedModeAtTurn, RecordedThinkingPrefix, SessionResetPolicy, WarmKvSessionState,
     DEFAULT_MAX_TOKENS_PER_TURN,
 };
 
@@ -100,6 +100,7 @@ enum EpisodePhase<P: WireProtocol = QwenChatMlProtocol> {
 #[derive(Debug, Clone)]
 pub struct EpisodeMachine<Obs, P: WireProtocol = QwenChatMlProtocol> {
     config: EpisodeConfig,
+    forced_mode: Option<ForcedModeAtTurn>,
     kv_has_tool_obs: bool,
     phase: EpisodePhase<P>,
     cycles: TurnCycleDetector,
@@ -115,6 +116,7 @@ impl<Obs: EpisodeObservation<P>, P: WireProtocol> EpisodeMachine<Obs, P> {
         Self {
             kv_has_tool_obs: config.initial_kv_has_tool_obs(),
             config,
+            forced_mode: None,
             phase: EpisodePhase::NeedsInitialPrefill {
                 user_prompt: user_prompt.into(),
             },
@@ -176,6 +178,52 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
     #[must_use]
     pub fn new(user_prompt: impl Into<String>, config: EpisodeConfig) -> Self {
         Self::new_for_protocol(user_prompt, config)
+    }
+
+    #[must_use]
+    pub fn with_forced_mode(mut self, forced_mode: Option<ForcedModeAtTurn>) -> Self {
+        self.forced_mode = forced_mode;
+        self
+    }
+
+    /// Resume directly at intra-room turn `prior_events.len()` when the task prompt and prior
+    /// settled turns are already resident in the active KV slot and applied to `env`.
+    #[must_use]
+    pub fn resume_at_turn<E>(
+        env: &E,
+        state_version_before: u64,
+        config: EpisodeConfig,
+        prior_events: Vec<SessionEvent<Obs, QwenChatMlProtocol>>,
+        prior_settled_spans: Vec<EpisodeWireSpan>,
+        forced_mode: Option<ForcedModeAtTurn>,
+    ) -> Self
+    where
+        E: EpistemicDomainEnv<QwenChatMlProtocol, Observation = Obs> + ?Sized,
+    {
+        let _ = env;
+        let mut cycles = TurnCycleDetector::default();
+        cycles.new_input();
+        for ev in &prior_events {
+            if ev.mode == Mode::Write && ev.observation.write_committed() {
+                cycles.allow_post_write_verification_reads();
+            }
+        }
+        let kv_has_tool_obs = config.initial_kv_has_tool_obs()
+            || prior_settled_spans.iter().any(|span| {
+                matches!(span.kind, EpisodeSpanKind::ToolObservation { .. })
+            });
+        let turn_index = prior_events.len();
+        Self {
+            config,
+            forced_mode,
+            kv_has_tool_obs,
+            phase: EpisodePhase::ReadyForTurn { turn_index },
+            cycles,
+            events: prior_events,
+            spans: prior_settled_spans.clone(),
+            settled_spans: prior_settled_spans,
+            state_version_before: Some(state_version_before),
+        }
     }
 
     #[must_use]

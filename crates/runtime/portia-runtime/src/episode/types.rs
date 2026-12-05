@@ -218,3 +218,46 @@ pub type EpisodeRunOutput<Obs> = (
     SessionSummaryReceipt,
     Vec<EpisodeWireSpan>,
 );
+
+/// Recorded `ThinkingBody` token sequence replayed verbatim before a forced `[MODE:` decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedThinkingPrefix {
+    pub body_token_ids: Vec<u32>,
+    pub body_text: String,
+    pub close_token_id: u32,
+    pub thinking_budget_forced: bool,
+}
+
+/// One-shot forced mode decision (`" {Label}]"`) injected at `ui_turn_index`'s `ModeLabel` phase.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForcedModeAtTurn {
+    pub ui_turn_index: usize,
+    pub mode: portia_core::Mode,
+    pub label_tokens: Vec<(u32, String)>,
+    pub recorded_thinking: Option<RecordedThinkingPrefix>,
+}
+
+impl ForcedModeAtTurn {
+    #[must_use]
+    pub fn new(
+        ui_turn_index: usize,
+        mode: portia_core::Mode,
+        label_tokens: Vec<(u32, String)>,
+    ) -> Self {
+        Self {
+            ui_turn_index,
+            mode,
+            label_tokens,
+            recorded_thinking: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_recorded_thinking(
+        mut self,
+        recorded_thinking: Option<RecordedThinkingPrefix>,
+    ) -> Self {
+        self.recorded_thinking = recorded_thinking;
+        self
+    }
+}

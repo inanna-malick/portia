@@ -31,7 +31,12 @@ pub enum StatementRecipientStorage { OnStatement, InAccountDirectory }
 /// Ownership of the allocations that carry one external remittance reference.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum RemittanceAllocation { PeerOnly, OneCustomerStatement, SeveralCustomerStatements }
+pub enum RemittanceAllocation {
+    PeerOnly,
+    OneCustomerStatement,
+    SeveralCustomerStatements,
+    BlockedCustomerStatement,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

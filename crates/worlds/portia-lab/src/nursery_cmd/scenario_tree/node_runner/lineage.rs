@@ -69,7 +69,7 @@ pub struct BranchWireHistory {
     latest: Option<Arc<RoomWire>>,
     digest: Option<Sha256>,
     token_count: usize,
-    pub(super) has_tool_obs: bool,
+    pub(in crate::nursery_cmd::scenario_tree) has_tool_obs: bool,
 }
 
 #[derive(Debug)]
@@ -116,7 +116,7 @@ impl BranchWireHistory {
         }));
     }
 
-    pub(super) fn segments(&self) -> impl Iterator<Item = &[EpisodeWireSpan]> {
+    pub(in crate::nursery_cmd::scenario_tree) fn segments(&self) -> impl Iterator<Item = &[EpisodeWireSpan]> {
         let mut rooms = Vec::new();
         let mut current = self.latest.as_deref();
         while let Some(room) = current {
@@ -446,7 +446,7 @@ pub(super) fn run_self_check_reference_steps(
     Ok(LiveRoomRunOutcome { events, operator_replies, awaiting_clarification, ask_reviews: clarification.reviews, abort_diag: None, settled_live_spans: Vec::new(), live_spans: Vec::new() })
 }
 
-pub(super) fn emit_completed_room_replay_spans(
+pub(in crate::nursery_cmd::scenario_tree) fn emit_completed_room_replay_spans(
     wave_index: usize,
     user_prompt: &str,
     sql: portia_sql_types::SqlSessionSocket,

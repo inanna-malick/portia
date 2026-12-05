@@ -90,6 +90,55 @@ fn load_verified_channel_bank(
 
 pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
     let progress_file = match mode {
+        NurseryCommandMode::DiagnoseFailures {
+            mut config,
+            report_path,
+            source_bank_path,
+            out_diagnosis_path,
+            out_json,
+            dialect_override,
+            prompt_surface,
+        } => {
+            let header: ShrinkSourceHeader = (|| -> Result<_> {
+                let file = std::fs::File::open(&report_path)?;
+                Ok(serde_json::from_reader(std::io::BufReader::new(file))?)
+            })()
+            .with_context(|| format!("reading diagnosis source report {}", report_path.display()))?;
+            use crate::nursery_cmd::scenario_tree::ReportSchemaVersion;
+            ensure!(
+                header.schema_version == ReportSchemaVersion::V3,
+                "--diagnose-failures-from requires a v3 SQL report"
+            );
+            ensure!(
+                dialect_override.is_none_or(|requested| requested == header.dialect),
+                "requested SQL dialect differs from the recorded {} report",
+                header.dialect
+            );
+            ensure!(
+                prompt_surface.is_none() || prompt_surface == header.prompt_surface,
+                "requested prompt surface differs from recorded report"
+            );
+            config.dialect = header.dialect;
+            if let Some(bank_path) = source_bank_path {
+                config.loaded_bank = load_verified_channel_bank(
+                    Some(&bank_path),
+                    config.channel,
+                    header.prompt_surface,
+                )?;
+                config.load_bank_path = Some(bank_path);
+            }
+            let report = crate::nursery_cmd::diagnose_failures_from_report(
+                &config,
+                &report_path,
+                out_diagnosis_path.as_deref(),
+            )?;
+            let json_txt = serde_json::to_string_pretty(&report)?;
+            if let Some(path) = out_json.as_deref() {
+                crate::write_json_atomic_persist(path, &report)?;
+            }
+            println!("{json_txt}");
+            None
+        }
         NurseryCommandMode::ShrinkFailures {
             mut config,
             report_path,
@@ -549,6 +598,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
             openai_model,
             luna_concurrency,
             coroner,
+            diagnose_failures,
             model,
             cartridge,
             worker_endpoint,
@@ -666,6 +716,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                 rewriter: rewriter.clone(),
                 luna_concurrency,
                 run_coroner: coroner,
+                diagnose_failures,
                 failures_jsonl: failures_jsonl.clone(),
                 progress_file: progress_file.clone(),
             };

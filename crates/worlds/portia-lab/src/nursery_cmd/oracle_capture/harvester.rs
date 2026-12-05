@@ -23,6 +23,7 @@ use portia_runtime::{
 use portia_sql::session::{
     format_observation_wire_chunk, DriverObservation, LiveSqlSessionDriver,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub fn reference_decode_policy(
@@ -212,6 +213,28 @@ pub struct RecordedRoom {
     pub(super) tool_receipts: tape::HistoryObservations,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub(in crate::nursery_cmd::oracle_capture) struct IsobarForkKey {
+    pub world_id: u32,
+    pub projection_baseline: portia_nursery::procedural_sql::DbProjectionOp,
+    pub node_id: usize,
+    pub entry: evidence::CaptureEntry,
+    pub family: portia_nursery::procedural_sql::ObservationForkFamily,
+    pub target_sql_step: usize,
+    pub target_sql: String,
+    pub entry_prompt_sha256: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(in crate::nursery_cmd::oracle_capture) struct SharedIsobarPrefix {
+    pub slot_name: String,
+    pub pre_obs_history: Vec<CalibrationHistoryEntry>,
+    pub room_start: usize,
+    pub prior_tool_obs_wires: Vec<String>,
+    pub prior_observed_turns: Vec<portia_nursery::procedural_sql::EvidenceTurn>,
+    pub prior_tool_receipts: tape::HistoryObservations,
+}
+
 pub struct OnPolicyOracleHarvester<'a> {
     pub(super) tokenizer: lark_bpe_proptest::TokenizerHarness,
     pub(super) mode_first: BTreeMap<u32, Mode>,
@@ -220,6 +243,7 @@ pub struct OnPolicyOracleHarvester<'a> {
     pub(in crate::nursery_cmd) prefix_cache: CalibrationPrefixSlotCache,
     pub evidence: DecisionEvidence,
     pub canonical_room_history: BTreeMap<usize, RecordedRoom>,
+    pub(in crate::nursery_cmd::oracle_capture) isobar_prefixes: BTreeMap<IsobarForkKey, SharedIsobarPrefix>,
     pub(in crate::nursery_cmd) aux_layer: Option<usize>,
     pub(in crate::nursery_cmd) target_layer: usize,
     pub(in crate::nursery_cmd) expected_hidden_dim: usize,
@@ -319,6 +343,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             wire_style,
             prefix_cache: CalibrationPrefixSlotCache::new(),
             canonical_room_history: BTreeMap::new(),
+            isobar_prefixes: BTreeMap::new(),
             evidence: DecisionEvidence::default(),
             aux_layer: aux_clean,
             target_layer,
@@ -384,10 +409,27 @@ impl<'a> OnPolicyOracleHarvester<'a> {
 
     pub fn reset_world_prefix_cache(&mut self) -> Result<()> {
         self.canonical_room_history.clear();
+        self.isobar_prefixes.clear();
         let Some(w) = self.worker.as_deref_mut() else {
             return Ok(());
         };
         Ok(self.prefix_cache.reset_world_cache(w)?)
+    }
+
+    pub(in crate::nursery_cmd::oracle_capture) fn begin_isobar_sibling_tree(&mut self) {
+        self.canonical_room_history.clear();
+    }
+
+    pub(in crate::nursery_cmd::oracle_capture) fn prime_isobar_prefix(
+        &mut self,
+        slot_name: &str,
+        history: &[CalibrationHistoryEntry],
+    ) -> Result<()> {
+        let Some(w) = self.worker.as_deref_mut() else {
+            return Ok(());
+        };
+        self.prefix_cache.prime_named_prefix(w, slot_name, history)?;
+        Ok(())
     }
 
     #[cfg(feature = "test-support")]

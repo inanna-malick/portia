@@ -105,7 +105,7 @@ impl Source {
                 ("manifest", Some(hash_local_file_sha256(path)?.0)),
         };
         Ok(Self {
-            version: 5,
+            version: 6,
             reference_acquisition: reference_acquisition.clone(),
             reference_decode_policy: super::super::harvester::reference_decode_policy(
                 setup.wire_style, cfg.max_plan_tokens, cfg.max_thinking_tokens,

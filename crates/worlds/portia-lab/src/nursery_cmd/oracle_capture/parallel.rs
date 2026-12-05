@@ -6,7 +6,7 @@ pub(super) mod frontier;
 use portia_sql_types::EpistemicRuleTag;
 use super::harvester::OnPolicyOracleHarvester;
 use super::procedural::{
-    build_procedural_work_units, harvest_single_procedural_node, ProceduralHarvestWorkUnit,
+    build_procedural_work_units, harvest_single_procedural_node, partition_isobar_unit_groups, ProceduralHarvestWorkUnit,
 };
 use super::{OracleCaptureHarvestConfig, OracleCaptureHarvestReceipt};
 use crate::nursery_cmd::{prewarm_qwen_slots, worker_slots::wants_frontier};
@@ -56,6 +56,8 @@ pub(super) struct HarvesterShard {
     empty_result_fork_rows: Vec<usize>,
     nonempty_result_fork_rows: Vec<usize>,
     router_background_rows: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    isobar_prefixes: Vec<(super::harvester::IsobarForkKey, super::harvester::SharedIsobarPrefix)>,
 }
 
 type PayloadGroups = BTreeMap<(Mode, CaptureBoundary, u32), Vec<(usize, u32)>>;
@@ -144,6 +146,90 @@ pub(super) fn execute_work_unit_into_shard(
     Ok(HarvesterShard::take_from(&mut harvester))
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn execute_unit_group_with_checkpoints(
+    checkpoints: &super::checkpoint::Checkpoints,
+    setup: &super::HarvestGeometrySetup,
+    worker: &mut dyn WorkerTransport,
+    worker_slot: usize,
+    units: &[ProceduralHarvestWorkUnit],
+    group: &[usize],
+    max_plan_tokens: usize,
+    max_thinking_tokens: Option<usize>,
+) -> Result<Vec<(usize, HarvesterShard)>> {
+    if let [idx] = group {
+        let shard = checkpoints.run(*idx, worker_slot, &units[*idx], || {
+            execute_work_unit_into_shard(
+                setup,
+                worker,
+                &units[*idx],
+                max_plan_tokens,
+                max_thinking_tokens,
+            )
+        })?;
+        return Ok(vec![(*idx, shard)]);
+    }
+    let recovered: Vec<Option<HarvesterShard>> = group
+        .iter()
+        .map(|&idx| checkpoints.recover(idx))
+        .collect::<Result<_>>()?;
+    if recovered.iter().all(Option::is_some) {
+        return Ok(group
+            .iter()
+            .copied()
+            .zip(recovered.into_iter().map(|s| s.expect("checked Some")))
+            .collect());
+    }
+    let mut harvester = OnPolicyOracleHarvester::new_with_aux_layer(
+        &setup.tokenizer.harness,
+        worker,
+        setup.aux_layer,
+        setup.resolved_layer,
+        setup.expected_hidden_dim,
+        max_plan_tokens,
+    )?
+    .with_wire_style(setup.wire_style)
+    .with_max_thinking_tokens(max_thinking_tokens);
+    harvester.reset_world_prefix_cache()?;
+    let mut out = Vec::with_capacity(group.len());
+    let run_res = (|| -> Result<()> {
+        for (&idx, existing) in group.iter().zip(recovered) {
+            harvester.begin_isobar_sibling_tree();
+            if let Some(sealed) = existing {
+                for (key, shared) in &sealed.isobar_prefixes {
+                    if !harvester.isobar_prefixes.contains_key(key) {
+                        harvester.prime_isobar_prefix(&shared.slot_name, &shared.pre_obs_history)?;
+                        harvester.isobar_prefixes.insert(key.clone(), shared.clone());
+                    }
+                }
+                out.push((idx, sealed));
+                continue;
+            }
+            let unit = &units[idx];
+            for &node_id in &unit.node_ids {
+                if let Err(err) = harvest_single_procedural_node(&mut harvester, &unit.tree, node_id) {
+                    if let Err(write_err) =
+                        checkpoints.record_rejected_thinking(idx, worker_slot, unit, &err)
+                    {
+                        return Err(err.context(format!(
+                            "persisting rejected thinking observation: {write_err:#}"
+                        )));
+                    }
+                    return Err(err);
+                }
+            }
+            let fresh = HarvesterShard::take_from(&mut harvester);
+            let sealed = checkpoints.run(idx, worker_slot, unit, || Ok(fresh))?;
+            out.push((idx, sealed));
+        }
+        Ok(())
+    })();
+    let reset_res = harvester.reset_world_prefix_cache();
+    run_res?;
+    reset_res?;
+    Ok(out)
+}
+
 impl HarvesterShard {
     fn take_from(harvester: &mut OnPolicyOracleHarvester<'_>) -> Self {
         Self {
@@ -167,6 +253,11 @@ impl HarvesterShard {
             empty_result_fork_rows: std::mem::take(&mut harvester.empty_result_fork_rows),
             nonempty_result_fork_rows: std::mem::take(&mut harvester.nonempty_result_fork_rows),
             router_background_rows: std::mem::take(&mut harvester.router_background_rows),
+            isobar_prefixes: harvester
+                .isobar_prefixes
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
         }
     }
 }
@@ -354,15 +445,39 @@ where
             (shards, worker)
         } else {
             let worker_checkpoints = Arc::clone(&checkpoints);
-            let indexed_units: Vec<_> = capture_units.into_iter().enumerate().collect();
+            let unit_groups = partition_isobar_unit_groups(&capture_units);
+            let shared_units = Arc::new(capture_units);
+            let worker_units = Arc::clone(&shared_units);
             let capture_setup = Arc::clone(&setup);
             let max_plan_tokens = cfg_snapshot.max_plan_tokens;
             let max_thinking_tokens = cfg_snapshot.max_thinking_tokens;
-            let (shards, mut returned) =
-                run_with_prewarmed_workers(workers, indexed_units, move |worker, slot, (idx, unit)| {
-                    worker_checkpoints.run(idx, slot, &unit, || execute_work_unit_into_shard(&capture_setup, worker, &unit, max_plan_tokens, max_thinking_tokens))
-                        .with_context(|| format!("parallel oracle capture unit {idx} failed"))
-                }).await?;
+            let (group_shards, mut returned) =
+                run_with_prewarmed_workers(workers, unit_groups, move |worker, slot, group| {
+                    execute_unit_group_with_checkpoints(
+                        &worker_checkpoints,
+                        &capture_setup,
+                        worker,
+                        slot,
+                        &worker_units,
+                        &group,
+                        max_plan_tokens,
+                        max_thinking_tokens,
+                    )
+                    .with_context(|| format!("parallel oracle capture group {:?} failed", group))
+                })
+                .await?;
+            let mut ordered: Vec<Option<HarvesterShard>> =
+                (0..shared_units.len()).map(|_| None).collect();
+            for pairs in group_shards {
+                for (idx, shard) in pairs {
+                    ordered[idx] = Some(shard);
+                }
+            }
+            let shards = ordered
+                .into_iter()
+                .enumerate()
+                .map(|(idx, s)| s.with_context(|| format!("missing scalar shard {idx}")))
+                .collect::<Result<Vec<_>>>()?;
             (shards, if needs_replay { returned.pop().map(|(_, worker)| worker) } else { None })
         };
         Ok((setup, shards, replay_worker, checkpoints, frontier))

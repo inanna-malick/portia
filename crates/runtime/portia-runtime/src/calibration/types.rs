@@ -80,7 +80,26 @@ impl<'de> Deserialize<'de> for CaptureBoundary {
 }
 
 /// Typed multi-turn calibration history entry replacing flatten-then-rescan ChatML prefix splitting.
-#[derive(Debug, Clone, PartialEq)]
+mod arc_wire_spans_5 {
+    use crate::wire::EpisodeWireSpan;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::sync::Arc;
+
+    pub fn serialize<S: Serializer>(
+        spans: &Arc<[EpisodeWireSpan; 5]>,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        spans.as_ref().serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Arc<[EpisodeWireSpan; 5]>, D::Error> {
+        <[EpisodeWireSpan; 5]>::deserialize(deserializer).map(Arc::new)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum CalibrationHistoryEntry {
     UserPrompt(String),
     SqlUserPrompt {
@@ -93,6 +112,7 @@ pub enum CalibrationHistoryEntry {
         payload: String,
     },
     RecordedAssistantTurn {
+        #[serde(with = "arc_wire_spans_5")]
         spans: std::sync::Arc<[EpisodeWireSpan; 5]>,
     },
     ToolObs(ObservationWireChunk),
@@ -148,6 +168,13 @@ fn validate_recorded_turn(index: usize, spans: &[EpisodeWireSpan; 5]) -> Result<
 /// Validate that `history` starts with `UserPrompt`, strictly alternates `user <-> assistant` roles,
 /// and ends on a `user`-role entry (`UserPrompt` or `ToolObs`) right before the captured assistant turn.
 pub fn validate_calibration_history(history: &[CalibrationHistoryEntry]) -> Result<()> {
+    validate_calibration_prefix(history, true)
+}
+
+pub(super) fn validate_calibration_prefix(
+    history: &[CalibrationHistoryEntry],
+    require_trailing_user: bool,
+) -> Result<()> {
     let Some(first) = history.first() else {
         return Err(CalibrationError::EmptyHistory.into());
     };
@@ -185,7 +212,7 @@ pub fn validate_calibration_history(history: &[CalibrationHistoryEntry]) -> Resu
         }
         prev_user = is_user;
     }
-    if !prev_user {
+    if require_trailing_user && !prev_user {
         return Err(CalibrationError::MustEndOnUserRole.into());
     }
     Ok(())

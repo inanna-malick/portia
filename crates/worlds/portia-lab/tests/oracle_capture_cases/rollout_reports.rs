@@ -206,7 +206,7 @@ fn rollout_report_siblings_reuse_reference_trees_and_merge_measured_rows() -> Re
     assert_eq!(sources.len(), 2, "scalar and frontier acquisitions must never share saved rows");
     let (path, source) = sources.iter().find(|(_, source)| source["reference_acquisition"]["kind"] == "frontier_batch")
         .context("missing bound frontier source")?;
-    assert_eq!(source["version"], 5);
+    assert_eq!(source["version"], 6);
     assert_eq!(source["numerical_backend_sha256"].as_array().unwrap().len(), 1);
     assert!(portia_core::provenance::is_valid_sha256_hex(
         source["numerical_backend_sha256"][0].as_str().unwrap(),

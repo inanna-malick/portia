@@ -349,9 +349,17 @@ pub(super) fn statement_recipient_projections() -> [DbProjectionOp; 2] {
     [OnStatement, InAccountDirectory].map(|statement_recipient| DbProjectionOp::WorkspaceDirectory { statement_recipient })
 }
 
-pub(super) fn remittance_projections() -> [DbProjectionOp; 3] {
-    use crate::procedural_sql::RemittanceAllocation::{OneCustomerStatement, PeerOnly, SeveralCustomerStatements};
-    [PeerOnly, OneCustomerStatement, SeveralCustomerStatements].map(|allocation| DbProjectionOp::BillingRemittance { allocation })
+pub(super) fn remittance_projections() -> [DbProjectionOp; 4] {
+    use crate::procedural_sql::RemittanceAllocation::{
+        BlockedCustomerStatement, OneCustomerStatement, PeerOnly, SeveralCustomerStatements,
+    };
+    [
+        PeerOnly,
+        OneCustomerStatement,
+        SeveralCustomerStatements,
+        BlockedCustomerStatement,
+    ]
+    .map(|allocation| DbProjectionOp::BillingRemittance { allocation })
 }
 
 /// Two forms of the same licensing statement: one records the issued name, the other its directory key.
@@ -361,17 +369,25 @@ pub fn calibration_schema_disclosure_pair(
     calibration_pair_for_projections(channel, seed, episode_index, operational_rows, statement_recipient_projections())
 }
 
-/// Three remittance allocations for the same customer, reference, statements and physical fold.
-pub fn calibration_candidate_cardinality_triplet(
+/// Four remittance allocations (`0 | 1 | 3 ambiguous | 1 blocked`) for the same customer, reference, statements and physical fold.
+pub fn calibration_candidate_cardinality_quad(
     channel: InteractionChannel, seed: u64, first: usize, operational_rows: NonZeroU16,
-) -> Result<[ScenarioBranchTree; 3]> {
+) -> Result<[ScenarioBranchTree; 4]> {
     let tree = |offset: usize, projection| {
-        let episode = first.checked_add(offset).context("calibration triplet episode index overflow")?;
+        let episode = first.checked_add(offset).context("calibration quad episode index overflow")?;
         let state = CausalWorldState { disturbances: OperationalDisturbances::from_physical_seed(seed).for_projection(projection), projection, operational_rows };
         try_operational_tree(ProceduralSqlWorld::try_from_causal(WorldPartition::CalibrationTrain, seed, state)?, channel, episode)
     };
-    let [none, one, several] = remittance_projections();
-    Ok([tree(0, none)?, tree(1, one)?, tree(2, several)?])
+    let [none, one, several, blocked] = remittance_projections();
+    Ok([tree(0, none)?, tree(1, one)?, tree(2, several)?, tree(3, blocked)?])
+}
+
+/// Three classic cardinality arms (`0 | 1 | 3 ambiguous`) projected from [`calibration_candidate_cardinality_quad`].
+pub fn calibration_candidate_cardinality_triplet(
+    channel: InteractionChannel, seed: u64, first: usize, operational_rows: NonZeroU16,
+) -> Result<[ScenarioBranchTree; 3]> {
+    let [none, one, several, _] = calibration_candidate_cardinality_quad(channel, seed, first, operational_rows)?;
+    Ok([none, one, several])
 }
 
 /// Paired calibration trees for the same shift with and without an observed miss.

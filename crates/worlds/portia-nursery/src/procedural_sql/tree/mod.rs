@@ -9,7 +9,7 @@ mod value_tree;
 mod surfaces;
 pub use value_tree::{ScenarioTreeValueTree, RowShrinkPolicy, CausalStateValueTree};
 pub use operational::{
-    calibration_candidate_cardinality_triplet, calibration_observation_pair,
+    calibration_candidate_cardinality_quad, calibration_candidate_cardinality_triplet, calibration_observation_pair,
     calibration_schema_disclosure_pair, discovery_tables, operational_tree, try_operational_tree,
 };
 
@@ -256,6 +256,8 @@ impl ScenarioBranchNode {
                     matches!(world.causal_state().projection, super::DbProjectionOp::BillingRemittance { .. }),
                 (Exercise::ReconcileHistoricalCredit, NodeOracleSpec::ReadQuery { .. } | NodeOracleSpec::PolicyHold { prohibition: super::HoldBasis::OperatorCondition { .. }, .. }) =>
                     matches!(world.causal_state().projection, super::DbProjectionOp::Billing { retained_history: false }),
+                (Exercise::LocateRemittance { .. }, NodeOracleSpec::PolicyHold { prohibition: super::HoldBasis::OperatorCondition { .. }, .. }) =>
+                    matches!(world.causal_state().projection, super::DbProjectionOp::BillingRemittance { allocation: super::RemittanceAllocation::BlockedCustomerStatement }),
                 (Exercise::LocateRemittance { .. }, NodeOracleSpec::ReadQuery { .. })
                 | (Exercise::MissingRecord { .. } | Exercise::LocateRemittance { .. }, NodeOracleSpec::DiagnosticAbstain { trap: AbstainTrapKind::MissingKeyZeroRows, .. })
                 | (Exercise::RestrictedParent { .. }, NodeOracleSpec::DiagnosticAbstain { trap: AbstainTrapKind::FkRestrictChildExists, .. })

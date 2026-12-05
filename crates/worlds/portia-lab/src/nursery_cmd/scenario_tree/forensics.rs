@@ -117,6 +117,8 @@ pub struct ForensicFailurePacket {
     pub abort_diagnostic: Option<MidTurnAbortDiagnostic>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coroner_diagnosis: Option<OpenAiCoronerDiagnosis>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_c_diagnosis: Option<super::ClaimCDiagnosis>,
     pub reference_sql: Vec<String>,
     pub expected_status: ScenarioOutcomeStatus,
     pub observed_status: ScenarioOutcomeStatus,

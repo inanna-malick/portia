@@ -36,7 +36,7 @@ pub use self::harvester::evidence::RuleSupport;
 use self::procedural::build_procedural_work_units;
 use anyhow::{bail, ensure, Context, Result};
 use obligations::assemble_oracle_obligations;
-use parallel::{execute_work_unit_into_shard, merge_shards_in_canonical_order};
+use parallel::merge_shards_in_canonical_order;
 use portia_compiler::cartridge_compile::{
     CaptureScope, CaptureStatus, CompileCartridgeInputSpec, CompilerWeightGeometrySpec,
 };
@@ -331,12 +331,27 @@ pub fn run_oracle_capture_harvest_with_units(
     output_path: &Path,
 ) -> Result<OracleCaptureHarvestReceipt> {
     let checkpoints = checkpoint::Checkpoints::open(output_path, setup, config, units, &parallel::frontier::ReferenceAcquisition::Scalar, [(0, &mut *worker)])?;
-    let mut shards = Vec::with_capacity(units.len());
-    for (index, unit) in units.iter().enumerate() {
-        shards.push(checkpoints.run(index, 0, unit, || execute_work_unit_into_shard(
-            setup, worker, unit, config.max_plan_tokens, config.max_thinking_tokens,
-        ))?);
+    let mut ordered_shards: Vec<Option<parallel::HarvesterShard>> =
+        (0..units.len()).map(|_| None).collect();
+    for group in procedural::partition_isobar_unit_groups(units) {
+        for (idx, shard) in parallel::execute_unit_group_with_checkpoints(
+            &checkpoints,
+            setup,
+            worker,
+            0,
+            units,
+            &group,
+            config.max_plan_tokens,
+            config.max_thinking_tokens,
+        )? {
+            ordered_shards[idx] = Some(shard);
+        }
     }
+    let shards: Vec<_> = ordered_shards
+        .into_iter()
+        .enumerate()
+        .map(|(idx, s)| s.with_context(|| format!("missing capture shard {idx}")))
+        .collect::<Result<_>>()?;
     let mut harvester = OnPolicyOracleHarvester::new_with_aux_layer(
         &setup.tokenizer.harness, worker,
         setup.aux_layer,

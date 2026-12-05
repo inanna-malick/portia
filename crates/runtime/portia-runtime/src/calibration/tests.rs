@@ -734,6 +734,62 @@ fn calibration_prefix_slot_cache_reuses_longest_prefix_evicts_lru_at_6_slots_and
         assert!(cached_w.drops.contains(&name));
         assert!(!cached_w.slots.contains_key(&name));
     }
+
+    // `prime_named_prefix` pins a shared pre-observation prefix (`"cal_iso_0"`) outside the
+    // 6-slot `"cal_pfx_*"` LRU pool so all 4 counterfactual `ToolObs` arms fork in 1 RPC each.
+    let pre_obs = vec![
+        CalibrationHistoryEntry::UserPrompt("Check remittance.".into()),
+        CalibrationHistoryEntry::AssistantTurn {
+            mode: Mode::Read,
+            plan: "Inspect.".into(),
+            payload: "SELECT 1;".into(),
+        },
+    ];
+    assert!(!cache
+        .prime_named_prefix(&mut cached_w, "cal_iso_0", &pre_obs)
+        .expect("prime cal_iso_0")
+        .is_empty());
+    for idx in 0..(MAX_CALIBRATION_PREFIX_SLOTS + 2) {
+        let h = [CalibrationHistoryEntry::UserPrompt(format!("Churn {idx}"))];
+        let _ = drive_calibration_turn_with_prefix_cache(
+            &mut cached_w,
+            Some(&mut cache),
+            0,
+            &h,
+            fixture_header(Mode::Probe),
+            forced_plan.clone(),
+            forced_probe.clone(),
+            &CaptureRequest::none(),
+        )
+        .expect("churn LRU");
+    }
+    assert_eq!(cache.slot_entries("cal_iso_0"), Some(pre_obs.as_slice()));
+    for arm in ["{\"rows\":[]}", "{\"rows\":[[1]]}", "{\"rows\":[[1],[2]]}", "{\"rows\":[[1,\"hold\"]]}"] {
+        let mut arm_hist = pre_obs.clone();
+        arm_hist.push(CalibrationHistoryEntry::ToolObs(
+            ObservationWireChunk::from_tool_response_json(Mode::Read, arm),
+        ));
+        cached_w.untraced_prefill_calls = 0;
+        let _ = drive_calibration_turn_with_prefix_cache(
+            &mut cached_w,
+            Some(&mut cache),
+            1,
+            &arm_hist,
+            fixture_header(Mode::Probe),
+            forced_plan.clone(),
+            forced_probe.clone(),
+            &CaptureRequest::none(),
+        )
+        .expect("fork counterfactual ToolObs arm");
+        assert_eq!(
+            cached_w.untraced_prefill_calls, 1,
+            "each counterfactual arm must prefill only its single ToolObs span"
+        );
+    }
+    cache
+        .reset_world_cache(&mut cached_w)
+        .expect("reset world drops pinned cal_iso_0");
+    assert!(!cached_w.slots.contains_key("cal_iso_0"));
 }
 
 #[test]

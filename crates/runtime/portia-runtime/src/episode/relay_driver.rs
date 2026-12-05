@@ -31,6 +31,34 @@ where
     W: WorkerTransport + ?Sized,
     G: PayloadGrammarAutomaton + ?Sized,
 {
+    drive_single_relay_turn_with_forced_mode(
+        worker,
+        turn_index,
+        decode_policy,
+        grammar,
+        capture,
+        None,
+        cancel_requested,
+        on_event,
+    )
+}
+
+/// Drive a single assistant turn with an optional [`super::ForcedModeAtTurn`] intervention at `ModeLabel`.
+#[allow(clippy::too_many_arguments)]
+pub fn drive_single_relay_turn_with_forced_mode<W, G>(
+    worker: &mut W,
+    turn_index: usize,
+    decode_policy: super::TurnDecodePolicy,
+    grammar: &G,
+    capture: &CaptureRequest,
+    forced_mode: Option<&super::ForcedModeAtTurn>,
+    cancel_requested: Option<&AtomicBool>,
+    on_event: impl FnMut(&RelayStreamEvent),
+) -> Result<(CompletedRelayTurn, Vec<EpisodeWireSpan>)>
+where
+    W: WorkerTransport + ?Sized,
+    G: PayloadGrammarAutomaton + ?Sized,
+{
     let mut spans = Vec::new();
     let mut snapshot = super::steps::PreTurnSnapshot::new(worker);
     snapshot.begin(turn_index)?;
@@ -40,6 +68,7 @@ where
         decode_policy,
         grammar,
         capture,
+        forced_mode,
         cancel_requested,
         &mut spans,
         on_event,
@@ -60,7 +89,8 @@ where
 #[allow(clippy::too_many_arguments)]
 pub(super) fn record_relay_turn<W: WorkerTransport + ?Sized, G: PayloadGrammarAutomaton + ?Sized>(
     worker: &mut W, turn_index: usize, decode_policy: super::TurnDecodePolicy,
-    grammar: &G, capture: &CaptureRequest, cancel_requested: Option<&AtomicBool>,
+    grammar: &G, capture: &CaptureRequest, forced_mode: Option<&super::ForcedModeAtTurn>,
+    cancel_requested: Option<&AtomicBool>,
     spans: &mut Vec<EpisodeWireSpan>, on_event: impl FnMut(&RelayStreamEvent),
 ) -> Result<(CompletedRelayTurn, usize)> {
     crate::stdio_client::with_frontier_active(worker, |worker| {
@@ -70,6 +100,7 @@ pub(super) fn record_relay_turn<W: WorkerTransport + ?Sized, G: PayloadGrammarAu
             decode_policy,
             grammar,
             capture,
+            forced_mode,
             cancel_requested,
             spans,
             on_event,
@@ -80,7 +111,8 @@ pub(super) fn record_relay_turn<W: WorkerTransport + ?Sized, G: PayloadGrammarAu
 #[allow(clippy::too_many_arguments)]
 fn record_relay_turn_active<W: WorkerTransport + ?Sized, G: PayloadGrammarAutomaton + ?Sized>(
     worker: &mut W, turn_index: usize, decode_policy: super::TurnDecodePolicy,
-    grammar: &G, capture: &CaptureRequest, cancel_requested: Option<&AtomicBool>,
+    grammar: &G, capture: &CaptureRequest, forced_mode: Option<&super::ForcedModeAtTurn>,
+    cancel_requested: Option<&AtomicBool>,
     spans: &mut Vec<EpisodeWireSpan>, mut on_event: impl FnMut(&RelayStreamEvent),
 ) -> Result<(CompletedRelayTurn, usize)> {
     let thinking_tokens = worker.provenance().qwen_thinking_tokens();
@@ -167,6 +199,100 @@ fn record_relay_turn_active<W: WorkerTransport + ?Sized, G: PayloadGrammarAutoma
                     partial_text,
                 }
                 .into());
+            }
+
+            if relay.phase() == RelayPhase::ThinkingBody {
+                if let Some(rec) = forced_mode
+                    .filter(|f| f.ui_turn_index == turn_index)
+                    .and_then(|f| f.recorded_thinking.as_ref())
+                {
+                    let thinking_bank = relay.resolve_bank(CartridgeBank::ThinkingStance);
+                    if !rec.body_token_ids.is_empty() {
+                        worker.prefill_token_batches(
+                            thinking_bank,
+                            PenOwner::PayloadPen,
+                            std::slice::from_ref(&rec.body_token_ids),
+                            KvPrefillDisposition::AppendIntraTurnKv,
+                        )?;
+                    }
+                    if rec.thinking_budget_forced {
+                        if !rec.body_token_ids.is_empty() {
+                            let open = relay.step_open_thinking_span(
+                                rec.body_token_ids.clone(),
+                                rec.body_text.clone(),
+                            )?;
+                            counts.add(phase, rec.body_token_ids.len());
+                            partial_text.push_str(&open.text);
+                            record(
+                                &open,
+                                None,
+                                CartridgeBank::ThinkingStance,
+                                Default::default(),
+                                Default::default(),
+                            );
+                        }
+                        let span = relay.force_thinking_close()?;
+                        let out = worker.consume_token(
+                            span.consumer_bank,
+                            span.pen,
+                            thinking_tokens.think_close,
+                            capture,
+                        )?;
+                        if out.token_ids != span.token_ids {
+                            return Err(WorkerFatalError::ProtocolMismatch(
+                                "worker did not acknowledge the native forced thinking closer".into(),
+                            )
+                            .into());
+                        }
+                        partial_text.push_str(&span.text);
+                        record(
+                            &span,
+                            None,
+                            CartridgeBank::ThinkingStance,
+                            out.captured_layers,
+                            out.captured_sites,
+                        );
+                        on_event(&RelayStreamEvent::HarnessPrefillSpan { span });
+                    } else {
+                        let span = relay.step_thinking_body_span(
+                            rec.body_token_ids.clone(),
+                            &rec.body_text,
+                            Some(rec.close_token_id),
+                            "</think>",
+                        )?;
+                        let out = worker.consume_token(
+                            thinking_bank,
+                            PenOwner::PayloadPen,
+                            rec.close_token_id,
+                            capture,
+                        )?;
+                        if out.token_ids != [rec.close_token_id] {
+                            return Err(WorkerFatalError::ProtocolMismatch(
+                                "worker did not acknowledge the replayed thinking closer".into(),
+                            )
+                            .into());
+                        }
+                        counts.add(phase, rec.body_token_ids.len() + 1);
+                        partial_text.push_str(&span.text);
+                        record(
+                            &span,
+                            None,
+                            CartridgeBank::ThinkingStance,
+                            out.captured_layers,
+                            out.captured_sites,
+                        );
+                        on_event(&RelayStreamEvent::TrunkTokenStepped {
+                            phase_after: relay.phase(),
+                            selected_mode: relay.selected_mode(),
+                            piece: span.text.clone(),
+                            span,
+                            thinking_so_far: relay.thinking_buf().to_owned(),
+                            plan_so_far: relay.plan_buf().to_owned(),
+                            payload_so_far: relay.payload_buf().to_owned(),
+                        });
+                    }
+                    continue;
+                }
             }
 
             if relay.phase() == RelayPhase::ThinkingBody
@@ -265,6 +391,71 @@ fn record_relay_turn_active<W: WorkerTransport + ?Sized, G: PayloadGrammarAutoma
                         raw_thinking_unsupported = true;
                     }
                     Err(err) => return Err(err),
+                }
+            }
+
+            if relay.phase() == RelayPhase::ModeLabel {
+                if let Some(forced) = forced_mode.filter(|f| f.ui_turn_index == turn_index) {
+                    if forced.label_tokens.is_empty() {
+                        return Err(CoreProtocolError::InvalidModeLabel(
+                            "forced mode intervention requires non-empty label_tokens".into(),
+                        )
+                        .into());
+                    }
+                    if !grammar.legal_modes().contains(&forced.mode) {
+                        return Err(CoreProtocolError::IllegalModeForState {
+                            mode: forced.mode,
+                            legal: grammar.legal_modes(),
+                        }
+                        .into());
+                    }
+                    grammar_mounted_for_phase = None;
+                    for (tid, piece) in &forced.label_tokens {
+                        counts.add(RelayPhase::ModeLabel, 1);
+                        let planned =
+                            relay.plan_sampled_trunk_token_under_grammar(*tid, piece, grammar)?;
+                        let consume_tid = planned.span.token_ids[0];
+                        partial_text.push_str(&planned.span.text);
+                        let consumed = worker.consume_token(
+                            planned.consume_bank,
+                            planned.span.pen,
+                            consume_tid,
+                            capture,
+                        )?;
+                        if consumed.token_ids != planned.span.token_ids {
+                            return Err(WorkerFatalError::ProtocolMismatch(
+                                "worker acknowledged different forced mode tokens".into(),
+                            )
+                            .into());
+                        }
+                        record(
+                            &planned.span,
+                            relay.selected_mode(),
+                            planned.requested_consume_bank,
+                            consumed.captured_layers,
+                            consumed.captured_sites,
+                        );
+                        let stepped_piece = planned.span.text.clone();
+                        on_event(&RelayStreamEvent::TrunkTokenStepped {
+                            phase_after: planned.phase_after,
+                            selected_mode: relay.selected_mode(),
+                            piece: stepped_piece,
+                            span: planned.span,
+                            thinking_so_far: relay.thinking_buf().to_owned(),
+                            plan_so_far: relay.plan_buf().to_string(),
+                            payload_so_far: relay.payload_buf().to_string(),
+                        });
+                    }
+                    if relay.selected_mode() != Some(forced.mode)
+                        || relay.phase() == RelayPhase::ModeLabel
+                    {
+                        return Err(CoreProtocolError::InvalidModeLabel(format!(
+                            "forced mode tokens did not complete mode {:?}",
+                            forced.mode
+                        ))
+                        .into());
+                    }
+                    continue;
                 }
             }
 

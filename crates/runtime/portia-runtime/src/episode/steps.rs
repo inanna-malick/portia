@@ -260,12 +260,17 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
         let mut snapshot = PreTurnSnapshot::new(worker);
         snapshot.begin(ui_turn_idx)?;
         let first_relay_span = self.spans.len();
+        let active_forced_mode = self
+            .forced_mode
+            .as_ref()
+            .filter(|forced| forced.ui_turn_index == ui_turn_idx);
         let (completed, tokens_generated) = match record_relay_turn(
             snapshot.worker(),
             ui_turn_idx,
             self.config.decode_policy,
             &grammar,
             &self.config.capture,
+            active_forced_mode,
             cancel_requested,
             &mut self.spans,
             |ev| {

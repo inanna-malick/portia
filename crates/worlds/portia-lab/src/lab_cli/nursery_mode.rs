@@ -152,6 +152,15 @@ pub enum NurseryCommandMode {
         out_json: Option<PathBuf>,
         out_md: Option<PathBuf>,
     },
+    DiagnoseFailures {
+        config: Box<ProceduralTreeRunConfig>,
+        report_path: PathBuf,
+        source_bank_path: Option<PathBuf>,
+        out_diagnosis_path: Option<PathBuf>,
+        out_json: Option<PathBuf>,
+        dialect_override: Option<NurseryDialect>,
+        prompt_surface: Option<crate::nursery_cmd::StoredPromptSurface>,
+    },
     ShrinkFailures {
         config: Box<ProceduralTreeRunConfig>,
         report_path: PathBuf,
@@ -265,6 +274,7 @@ pub enum NurseryCommandMode {
         openai_model: Option<String>,
         luna_concurrency: usize,
         coroner: bool,
+        diagnose_failures: bool,
         model: String,
         cartridge: CartridgeRequestSpec,
         worker_endpoint: WorkerEndpointSpec,
@@ -328,6 +338,9 @@ impl NurseryCommandMode {
             max_nodes,
             luna_concurrency,
             coroner,
+            diagnose_failures,
+            diagnose_failures_from,
+            out_diagnosis_json,
             out_json,
             out_md,
             progress_file,
@@ -371,6 +384,63 @@ impl NurseryCommandMode {
         let explicit_act = parse_nursery_act_filter(act.as_deref())?;
         let parsed_channel: InteractionChannel = channel.parse()?;
         let app_filter: NurseryAppFilter = app.parse()?;
+        if let Some(report_path) = diagnose_failures_from {
+            ensure!(app_filter == NurseryAppFilter::Sql, "--diagnose-failures-from requires --app sql");
+            ensure!(jobs.is_none_or(|count| count.get() == 1), "--diagnose-failures-from uses a single worker; --jobs must be 1");
+            let inputs = [
+                Some(report_path.as_path()),
+                load_bank_json.as_deref(),
+                cartridge.as_deref(),
+                Some(Path::new(&model)).filter(|path| path.exists()),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+            let outputs = [
+                ("--out-diagnosis-json", out_diagnosis_json.as_deref()),
+                ("--out-json", out_json.as_deref()),
+                ("--trace-jsonl", trace_jsonl.as_deref()),
+            ]
+            .into_iter()
+            .filter_map(|(flag, path)| path.map(|path| (flag, path)))
+            .collect::<Vec<_>>();
+            verify_shrink_paths(&inputs, &outputs)?;
+            return Ok(Self::DiagnoseFailures {
+                config: Box::new(ProceduralTreeRunConfig {
+                    channel: parsed_channel,
+                    act_filter: explicit_act,
+                    scale_band: parse_nursery_scale_band(&scale_band)?,
+                    episodes: episodes.unwrap_or(8).max(1),
+                    only_episode,
+                    only_node,
+                    branch_factor: branch_factor.unwrap_or(3).max(1),
+                    max_depth: user_turns.unwrap_or(DEFAULT_NURSERY_TREE_DEPTH).max(1),
+                    max_total_nodes: max_nodes.max(1),
+                    blind_schema,
+                    structural_only,
+                    model: normalize_model_identifier(&model),
+                    cartridge: CartridgeRequestSpec::from_optional_cli_path(cartridge.as_deref()),
+                    worker_endpoint,
+                    launch_options: WorkerLaunchOptions {
+                        model_family,
+                        allow_cartridge_model_mismatch,
+                        trace_jsonl,
+                    },
+                    max_turns: max_turns.max(1),
+                    decode_preset,
+                    thinking_budget_policy,
+                    worker_sharing,
+                    max_batch_size: max_batch_size.map(NonZeroUsize::get),
+                    ..ProceduralTreeRunConfig::default()
+                }),
+                report_path,
+                source_bank_path: load_bank_json,
+                out_diagnosis_path: out_diagnosis_json,
+                out_json,
+                dialect_override: dialect,
+                prompt_surface,
+            });
+        }
         if let Some(report_path) = shrink_failures_from {
             ensure!(app_filter == NurseryAppFilter::Sql, "--shrink-failures-from requires --app sql");
             ensure!(synth_user.parse::<NurserySynthMode>()? == NurserySynthMode::Deterministic,
@@ -888,6 +958,7 @@ impl NurseryCommandMode {
             openai_model,
             luna_concurrency: luna_concurrency.max(1),
             coroner,
+            diagnose_failures,
             model: normalized_model,
             cartridge: cartridge_spec,
             worker_endpoint,

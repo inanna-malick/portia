@@ -11,6 +11,14 @@ pub mod playtest;
 pub use node_runner::rollout::{RecordedSqlRoom, RecordedSqlSource};
 mod progress;
 pub(in crate::nursery_cmd) mod scheduler;
+pub mod diagnosis;
+pub use diagnosis::{
+    diagnose_failures_from_report, ClaimCDiagnosis, ClaimCDiagnosisReport,
+    ClaimCDiagnosisSummary, ClaimCFaultClass, DiagnosedRoomEntry, FreshBaseControlOutcome,
+    InterventionTrialOutcome,
+};
+#[cfg(any(test, feature = "test-support"))]
+pub use diagnosis::diagnose_failures_from_report_with_worker;
 mod shrink;
 pub use shrink::{shrink_failures, BoundaryTwinShrinkReport, CandidateEvaluation, CandidateGrade, ShrinkTargetOutcome, ShrinkTargetReport};
 #[cfg(any(test, feature = "test-support"))]
@@ -128,6 +136,7 @@ pub struct ProceduralTreeRunConfig {
     pub rewriter: Option<SharedRewriteTransport>,
     pub luna_concurrency: usize,
     pub run_coroner: bool,
+    pub diagnose_failures: bool,
     pub failures_jsonl: Option<PathBuf>,
     /// Explicit destination for live SQL wave snapshots, independent of report output.
     pub progress_file: Option<PathBuf>,
@@ -185,6 +194,7 @@ impl Default for ProceduralTreeRunConfig {
             rewriter: None,
             luna_concurrency: 8,
             run_coroner: false,
+            diagnose_failures: false,
             failures_jsonl: None,
             progress_file: None,
         }
@@ -438,6 +448,8 @@ pub struct ScenarioNodeReceipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv_entry: Option<ParentKvEntry>,
     pub elapsed_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_c_diagnosis: Option<ClaimCDiagnosis>,
     pub turns: Vec<CompactNodeTranscriptTurn>,
 }
 

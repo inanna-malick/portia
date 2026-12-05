@@ -410,3 +410,286 @@ fn clarified_text_can_be_rewritten_only_under_the_original_driver_choice() {
     };
     assert!(!replay.retain_displayed_surfaces(&displayed, &displayed.reference_steps));
 }
+
+#[test]
+fn four_way_remittance_isobar_forks_single_prefix_via_clone_kv_slot_into_six_verified_pairs() -> anyhow::Result<()> {
+    use crate::nursery_cmd::oracle_capture::{
+        harvester::{evidence::verify_pairs, OnPolicyOracleHarvester},
+        procedural::harvest_single_procedural_node,
+    };
+    use portia_core::relay::RelayPhase;
+    use portia_core::{GrammarCartridgeSpec, NormalizedWireChunk, PenOwner, QwenTurnWireStyle};
+    use portia_nursery::procedural_sql::{
+        tree::calibration_candidate_cardinality_quad, InteractionChannel, ObservationForkFamily,
+    };
+    use portia_runtime::{
+        CaptureRequest, CapturedLayerState, ConsumeTokenOutcome, PrefillOutcome,
+        RuntimeProvenance, SampledTokenOutcome, ThinkingSampling, WorkerTransport,
+    };
+    use std::collections::BTreeMap;
+    use std::num::NonZeroU16;
+
+    struct StatefulCounterCaptureWorker {
+        tokenizer: TokenizerHarness,
+        active_slot: String,
+        slots: BTreeMap<String, Vec<u32>>,
+        clone_from_iso_calls: usize,
+        plan_counter: usize,
+        pending_plan: std::collections::VecDeque<(u32, String)>,
+        newline_id: u32,
+        think_close_id: u32,
+        top_mode_id: u32,
+    }
+
+    impl StatefulCounterCaptureWorker {
+        fn new(tokenizer: TokenizerHarness) -> Self {
+            let nl = tokenizer.tokenize_str("\n");
+            assert_eq!(nl.len(), 1);
+            let think_close_id = tokenizer.tokenize_str("</think>")[0];
+            let top_mode_id = tokenizer.tokenize_str(" Hold")[0];
+            Self {
+                tokenizer,
+                active_slot: "default".to_owned(),
+                slots: BTreeMap::from([("default".to_owned(), Vec::new())]),
+                clone_from_iso_calls: 0,
+                plan_counter: 0,
+                pending_plan: std::collections::VecDeque::new(),
+                newline_id: nl[0],
+                think_close_id,
+                top_mode_id,
+            }
+        }
+
+        fn layer_map(&self) -> portia_core::LayerMap<CapturedLayerState> {
+            let len = self.slots.get(&self.active_slot).map_or(0, Vec::len) as f64;
+            let mut m = portia_core::LayerMap::new();
+            m.insert(
+                portia_core::LayerIndex::new(2),
+                CapturedLayerState {
+                    pre_mlp: vec![len, 1.0, 0.5, -0.5],
+                    residual: Some(vec![1.0, len, -0.25, 0.25]),
+                },
+            );
+            m
+        }
+    }
+
+    impl WorkerTransport for StatefulCounterCaptureWorker {
+        fn bank_resolution_policy(&self) -> BankResolutionPolicy {
+            BankResolutionPolicy::UnpatchedBaseTrunk
+        }
+        fn provenance(&self) -> RuntimeProvenance {
+            let mut p = RuntimeProvenance::default();
+            p.qwen_thinking_tokens = Some(portia_core::bpe::QwenThinkingTokens {
+                think_close: self.think_close_id,
+                im_end: 2,
+                endoftext: 3,
+                im_start: 1,
+            });
+            p
+        }
+        fn active_kv_slot_id(&self) -> &str {
+            &self.active_slot
+        }
+        fn select_kv_slot(&mut self, kv_slot: &str) {
+            self.active_slot = kv_slot.to_owned();
+            self.slots.entry(self.active_slot.clone()).or_default();
+        }
+        fn clone_kv_slot(&mut self, src: &str, dst: &str) -> portia_runtime::Result<bool> {
+            let Some(tokens) = self.slots.get(src).cloned() else {
+                return Ok(false);
+            };
+            if src.starts_with("cal_iso_") && dst == "default" {
+                self.clone_from_iso_calls += 1;
+            }
+            self.slots.insert(dst.to_owned(), tokens);
+            Ok(true)
+        }
+        fn drop_kv_slot(&mut self, kv_slot: &str) -> portia_runtime::Result<bool> {
+            Ok(self.slots.remove(kv_slot).is_some())
+        }
+        fn reset_session(&mut self) -> portia_runtime::Result<()> {
+            self.slots.insert(self.active_slot.clone(), Vec::new());
+            self.pending_plan.clear();
+            Ok(())
+        }
+        fn reset_task_state(&mut self) -> portia_runtime::Result<()> {
+            self.pending_plan.clear();
+            Ok(())
+        }
+        fn prefill(
+            &mut self,
+            _bank: CartridgeBank,
+            _pen: PenOwner,
+            chunk: NormalizedWireChunk,
+            disp: KvPrefillDisposition,
+            capture: &CaptureRequest,
+        ) -> portia_runtime::Result<PrefillOutcome> {
+            if disp.should_reset_kv() {
+                self.slots.insert(self.active_slot.clone(), Vec::new());
+            }
+            let ids = self.tokenizer.tokenize_str(chunk.as_str());
+            self.slots
+                .entry(self.active_slot.clone())
+                .or_default()
+                .extend_from_slice(&ids);
+            let captured_layers = if capture.layers.is_empty() {
+                Default::default()
+            } else {
+                self.layer_map()
+            };
+            Ok(PrefillOutcome {
+                token_ids: ids,
+                top_token_ids: vec![self.top_mode_id],
+                captured_layers,
+                captured_sites: Default::default(),
+            })
+        }
+        fn prefill_token_batches(
+            &mut self,
+            _bank: CartridgeBank,
+            _pen: PenOwner,
+            batches: &[Vec<u32>],
+            disp: KvPrefillDisposition,
+        ) -> portia_runtime::Result<()> {
+            if disp.should_reset_kv() {
+                self.slots.insert(self.active_slot.clone(), Vec::new());
+            }
+            for b in batches {
+                self.slots
+                    .entry(self.active_slot.clone())
+                    .or_default()
+                    .extend_from_slice(b);
+            }
+            Ok(())
+        }
+        fn sample_token(
+            &mut self,
+            _bank: CartridgeBank,
+            _pen: PenOwner,
+            phase: RelayPhase,
+            _allowed: Option<Vec<u32>>,
+            _grammar: Option<GrammarCartridgeSpec>,
+            _sampling: Option<ThinkingSampling>,
+        ) -> portia_runtime::Result<SampledTokenOutcome> {
+            match phase {
+                RelayPhase::ThinkingBody => Ok(SampledTokenOutcome {
+                    token_id: self.think_close_id,
+                    token_piece: "</think>".to_owned(),
+                    token_ids: vec![self.think_close_id],
+                    top_token_ids: vec![self.think_close_id],
+                }),
+                RelayPhase::ModeLabel => {
+                    let text = " Hold";
+                    let ids = self.tokenizer.tokenize_str(text);
+                    Ok(SampledTokenOutcome {
+                        token_id: ids[0],
+                        token_piece: String::from_utf8(
+                            self.tokenizer.tok_env().tok_trie().decode(&[ids[0]]),
+                        )
+                        .unwrap(),
+                        token_ids: vec![ids[0]],
+                        top_token_ids: vec![ids[0]],
+                    })
+                }
+                RelayPhase::PlanBody => {
+                    if self.pending_plan.is_empty() {
+                        self.plan_counter += 1;
+                        // Stateful counter proves pre-fork PlanBody was NOT re-decoded on sibling arms!
+                        let line = format!("Plan #{}.", self.plan_counter);
+                        for id in self.tokenizer.tokenize_str(&line) {
+                            let piece = String::from_utf8(
+                                self.tokenizer.tok_env().tok_trie().decode(&[id]),
+                            )
+                            .unwrap();
+                            self.pending_plan.push_back((id, piece));
+                        }
+                        self.pending_plan.push_back((self.newline_id, "\n".to_owned()));
+                    }
+                    let (tid, piece) = self.pending_plan.pop_front().unwrap();
+                    Ok(SampledTokenOutcome {
+                        token_id: tid,
+                        token_piece: piece,
+                        token_ids: vec![tid],
+                        top_token_ids: vec![tid],
+                    })
+                }
+                RelayPhase::PayloadBody
+                | RelayPhase::TurnOpenPrefill
+                | RelayPhase::PostThinkingPrefill
+                | RelayPhase::PostModePrefill
+                | RelayPhase::PostPlanPrefill
+                | RelayPhase::TurnComplete => unreachable!("unexpected sample phase {phase:?}"),
+            }
+        }
+        fn consume_token(
+            &mut self,
+            _bank: CartridgeBank,
+            _pen: PenOwner,
+            token_id: u32,
+            capture: &CaptureRequest,
+        ) -> portia_runtime::Result<ConsumeTokenOutcome> {
+            self.slots
+                .entry(self.active_slot.clone())
+                .or_default()
+                .push(token_id);
+            let captured_layers = if capture.layers.is_empty() {
+                Default::default()
+            } else {
+                self.layer_map()
+            };
+            Ok(ConsumeTokenOutcome {
+                token_ids: vec![token_id],
+                top_token_ids: vec![self.top_mode_id],
+                captured_layers,
+                captured_sites: Default::default(),
+            })
+        }
+    }
+
+    let tokenizer = crate::nursery_cmd::oracle_capture::checkpoint::synthetic_router_tokenizer(&[b"</think>".to_vec()])?;
+    let quad = calibration_candidate_cardinality_quad(
+        InteractionChannel::SubagentIpc,
+        71,
+        0,
+        NonZeroU16::new(6).unwrap(),
+    )?;
+    let mut worker = StatefulCounterCaptureWorker::new(tokenizer.clone());
+    let mut harvester =
+        OnPolicyOracleHarvester::new_with_aux_layer(&tokenizer, &mut worker, None, 2, 4, 32)?
+            .with_wire_style(QwenTurnWireStyle::PostThinkDirect)
+            .with_max_thinking_tokens(Some(0));
+    harvester.reset_world_prefix_cache()?;
+    for tree in &quad {
+        harvester.begin_isobar_sibling_tree();
+        let cold_fork = tree
+            .nodes
+            .iter()
+            .find(|n| {
+                n.parent_node_id().is_none()
+                    && n.scenario
+                        .observation_fork
+                        .is_some_and(|f| f.family == ObservationForkFamily::CandidateCardinality)
+            })
+            .unwrap();
+        harvest_single_procedural_node(&mut harvester, tree, cold_fork.node_id())?;
+    }
+    let verified = verify_pairs(&harvester.evidence.candidates, &tokenizer)?;
+    harvester.reset_world_prefix_cache()?;
+    assert!(
+        verified.rejected.is_empty(),
+        "expected 0 PriorSpanDiffers or SameWarrant rejections, got {}",
+        serde_json::to_string(&verified.rejected).unwrap_or_default()
+    );
+    assert_eq!(
+        verified.records.len(),
+        6,
+        "4-way Hamming-1 ToolObs fork must certify all C(4,2) = 6 pairs"
+    );
+    assert!(
+        worker.clone_from_iso_calls >= 4,
+        "expected clone_kv_slot reuse from pinned cal_iso_* slot across all 4 arms, got {}",
+        worker.clone_from_iso_calls
+    );
+    Ok(())
+}

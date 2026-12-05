@@ -15,7 +15,24 @@ pub(super) fn prefill_history<W: WorkerTransport + ?Sized>(
     mut cache: Option<&mut CalibrationPrefixSlotCache>,
     history: &[CalibrationHistoryEntry],
 ) -> Result<Vec<EpisodeWireSpan>> {
-    super::validate_calibration_history(history)?;
+    prefill_history_inner(worker, cache.as_deref_mut(), history, true)
+}
+
+pub(super) fn prefill_history_without_snapshot<W: WorkerTransport + ?Sized>(
+    worker: &mut W,
+    mut cache: Option<&mut CalibrationPrefixSlotCache>,
+    history: &[CalibrationHistoryEntry],
+) -> Result<Vec<EpisodeWireSpan>> {
+    prefill_history_inner(worker, cache.as_deref_mut(), history, false)
+}
+
+fn prefill_history_inner<W: WorkerTransport + ?Sized>(
+    worker: &mut W,
+    mut cache: Option<&mut CalibrationPrefixSlotCache>,
+    history: &[CalibrationHistoryEntry],
+    snapshot_into_lru: bool,
+) -> Result<Vec<EpisodeWireSpan>> {
+    super::types::validate_calibration_prefix(history, snapshot_into_lru)?;
     let policy = worker.bank_resolution_policy();
     for entry in history {
         if let CalibrationHistoryEntry::RecordedAssistantTurn { spans } = entry {
@@ -154,7 +171,7 @@ pub(super) fn prefill_history<W: WorkerTransport + ?Sized>(
         }
         disposition = KvPrefillDisposition::AppendIntraTurnKv;
     }
-    if let Some(cache) = cache {
+    if let Some(cache) = cache.filter(|_| snapshot_into_lru) {
         if restored < history.len() {
             cache.snapshot_default_into_lru(worker, history, &tape)?;
         }

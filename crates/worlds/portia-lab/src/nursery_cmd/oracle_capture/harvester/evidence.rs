@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CaptureEntry {
     Cold,
@@ -27,14 +27,14 @@ pub enum CaptureEntry {
 
 #[derive(Clone)]
 pub struct CaptureTrajectory {
-    world_id: u32,
+    pub(in crate::nursery_cmd::oracle_capture) world_id: u32,
     episode_index: usize,
     tree_id: String,
     pub(super) trajectory_id: String,
-    pub(super) entry_prompt_sha256: String,
+    pub(in crate::nursery_cmd::oracle_capture) entry_prompt_sha256: String,
     pub(super) entry_prompt_turn: usize,
     node_id: usize,
-    entry: CaptureEntry,
+    pub(in crate::nursery_cmd::oracle_capture) entry: CaptureEntry,
     variant: CalibrationTrajectoryVariant,
     fork: Option<NominatedFork>,
     language: &'static str,
@@ -687,7 +687,7 @@ impl VerifiedPairs {
                                     *counts.entry(&pair.family_id).or_insert(0) += 1;
                                 }
                             }
-                            counts.values().any(|&n| n == 3)
+                            counts.values().any(|&n| n == 6)
                         })
                     }
                 };
@@ -726,7 +726,19 @@ fn valid_family_warrants(kind: ObservationForkFamily, a: &ObservationArm, b: &Ob
             before_target <= selector_byte && selector_byte < through.len()
                 && (branch.starts_with(observed) || observed.starts_with(branch))
         }) && a.warrant != b.warrant,
-        DispatchObservedMiss | SchemaDisclosure | CandidateCardinality => true,
+        CandidateCardinality => {
+            a.rule != b.rule
+                && [a.rule, b.rule].into_iter().all(|rule| {
+                    matches!(
+                        rule,
+                        R5AbstainZeroRows
+                            | R3dReadSecondHop
+                            | R6AskAmbiguousCandidates
+                            | R7dAbstainPolicyHold
+                    )
+                })
+        }
+        DispatchObservedMiss | SchemaDisclosure => true,
     }
 }
 
@@ -779,9 +791,10 @@ pub fn verify_pairs(
                 } else if kind == ObservationForkFamily::SessionAccess {
                     isobar_bridge::verify_session_access(tokenizer, left, right)
                 } else {
-                    isobar_bridge::verify_observation_fork(
+                    isobar_bridge::verify_observation_fork_with_rules(
                         tokenizer, &left.history_spans, &right.history_spans, left.history_spans.len().saturating_sub(1),
                         [left.warrant, right.warrant],
+                        Some([left.rule, right.rule]),
                     )
                 };
                 let fork = match result {

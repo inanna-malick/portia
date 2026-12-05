@@ -22,6 +22,7 @@ const CALIBRATION_PREFIX_SLOT_NAMES: [&str; MAX_CALIBRATION_PREFIX_SLOTS] = [
 #[derive(Debug, Clone)]
 struct CachedPrefixSlotEntry {
     slot_id: String,
+    pinned: bool,
     entries: Vec<CalibrationHistoryEntry>,
     tape: Vec<EpisodeWireSpan>,
     provenance: crate::RuntimeProvenance,
@@ -152,7 +153,7 @@ impl CalibrationPrefixSlotCache {
             return Ok(None);
         }
 
-        if self.entries.len() < MAX_CALIBRATION_PREFIX_SLOTS {
+        if self.entries.iter().filter(|e| !e.pinned).count() < MAX_CALIBRATION_PREFIX_SLOTS {
             let free_slot = CALIBRATION_PREFIX_SLOT_NAMES
                 .iter()
                 .find(|&&cand| self.entries.iter().all(|e| e.slot_id != cand))
@@ -163,6 +164,7 @@ impl CalibrationPrefixSlotCache {
                 let owned_id = free_slot.to_string();
                 self.entries.push(CachedPrefixSlotEntry {
                     slot_id: owned_id.clone(),
+                    pinned: false,
                     entries: history.to_vec(),
                     tape: tape.to_vec(),
                     policy,
@@ -178,6 +180,7 @@ impl CalibrationPrefixSlotCache {
             .entries
             .iter()
             .enumerate()
+            .filter(|(_, entry)| !entry.pinned)
             .min_by(|(_, a), (_, b)| {
                 a.last_used_tick
                     .cmp(&b.last_used_tick)
@@ -190,6 +193,7 @@ impl CalibrationPrefixSlotCache {
             self.tick = self.tick.wrapping_add(1);
             self.entries[victim_idx] = CachedPrefixSlotEntry {
                 slot_id: slot_id.clone(),
+                pinned: false,
                 entries: history.to_vec(),
                 tape: tape.to_vec(),
                 policy,
@@ -200,5 +204,52 @@ impl CalibrationPrefixSlotCache {
         } else {
             Ok(None)
         }
+    }
+
+    /// Prefill `history` onto `"default"` (reusing any cached prefix) and clone it into a pinned
+    /// named `slot_name` outside the 6-slot LRU pool so sibling `ObservationFork` arms can fork
+    /// directly after a shared `SELECT` before their differing `<tool_response>` observations.
+    pub fn prime_named_prefix<W: WorkerTransport + ?Sized>(
+        &mut self,
+        worker: &mut W,
+        slot_name: &str,
+        history: &[CalibrationHistoryEntry],
+    ) -> Result<Vec<EpisodeWireSpan>> {
+        if slot_name.is_empty()
+            || slot_name == "default"
+            || CALIBRATION_PREFIX_SLOT_NAMES.contains(&slot_name)
+        {
+            return Err(crate::RuntimeError::invalid_transition(format!(
+                "pinned calibration slot name {slot_name:?} must be distinct from default and LRU slots"
+            )));
+        }
+        let tape = super::history::prefill_history_without_snapshot(worker, Some(self), history)?;
+        if history.is_empty() {
+            return Ok(tape);
+        }
+        let policy = worker.bank_resolution_policy();
+        let provenance = worker.provenance();
+        if worker.clone_kv_slot("default", slot_name)? {
+            self.tick = self.tick.wrapping_add(1);
+            if let Some(existing) = self.entries.iter_mut().find(|e| e.slot_id == slot_name) {
+                existing.pinned = true;
+                existing.entries = history.to_vec();
+                existing.tape = tape.clone();
+                existing.policy = policy;
+                existing.provenance = provenance;
+                existing.last_used_tick = self.tick;
+            } else {
+                self.entries.push(CachedPrefixSlotEntry {
+                    slot_id: slot_name.to_owned(),
+                    pinned: true,
+                    entries: history.to_vec(),
+                    tape: tape.clone(),
+                    policy,
+                    provenance,
+                    last_used_tick: self.tick,
+                });
+            }
+        }
+        Ok(tape)
     }
 }
