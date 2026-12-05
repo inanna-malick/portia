@@ -212,11 +212,18 @@ impl HarvestCapture<'_> {
         StanceCursor,
     )> {
         if self.post_think {
-            let (answer, state, cursor) = self.sample_post_thinking_answer(worker, prompt)?;
-            let Some(answer_text) = answer else {
+            let (observation, state, cursor) = self.sample_post_thinking_answer(worker, prompt)?;
+            let Some(observation) = observation else {
                 return Ok((BoundaryGrade::Inapplicable, state, cursor));
             };
-            return Ok((task.grade_completion(&answer_text), state, cursor));
+            if !has_clean_coding_stop(&observation) {
+                return Ok((BoundaryGrade::Inapplicable, state, cursor));
+            }
+            return Ok((
+                task.grade_completion(&observation.response_text),
+                state,
+                cursor,
+            ));
         }
         let formatted = self.prompt_style.render_prompt(prompt, "")?;
         let slot = "default";
@@ -264,15 +271,7 @@ impl HarvestCapture<'_> {
             reply.stop_reason,
             GenerationTokenBudget(max_new_tokens),
         );
-        let clean_stop = !observation.emitted_token_ids.is_empty()
-            && !observation.emitted_role_turn_leak()
-            && matches!(
-                observation.stop_reason,
-                ObservedStopReason::MessageEndToken { .. }
-                    | ObservedStopReason::EndOfTextToken { .. }
-                    | ObservedStopReason::StopDelimiter
-            );
-        if !clean_stop {
+        if !has_clean_coding_stop(&observation) {
             return Ok((
                 BoundaryGrade::Inapplicable,
                 state,
@@ -290,7 +289,7 @@ impl HarvestCapture<'_> {
         &self,
         worker: &mut StdioQwenWorkerClient,
         prompt: &str,
-    ) -> Result<(Option<String>, CapturedLayerState, StanceCursor)> {
+    ) -> Result<(Option<ModelObservation>, CapturedLayerState, StanceCursor)> {
         let bpe = self
             .local_bpe
             .context("Post thinking stance trial requires its checkpoint tokenizer")?;
@@ -386,7 +385,7 @@ impl HarvestCapture<'_> {
             );
         }
         let response = bpe.decode_checkpoint_wire(&reply.emitted_token_ids)?;
-        let observation = ModelObservation::from_generation(
+        let mut observation = ModelObservation::from_generation(
             self.stop_tokens,
             response,
             reply.emitted_token_ids,
@@ -412,7 +411,8 @@ impl HarvestCapture<'_> {
         if answer.is_empty() {
             return Ok((None, state, cursor));
         }
-        Ok((Some(bpe.decode_checkpoint_wire(answer)?), state, cursor))
+        observation.response_text = bpe.decode_checkpoint_wire(answer)?;
+        Ok((Some(observation), state, cursor))
     }
 
     fn thinking_trial<'a>(
@@ -425,30 +425,10 @@ impl HarvestCapture<'_> {
         CapturedLayerState,
         StanceCursor,
     )> {
-        let (answer, state, cursor) = self.sample_post_thinking_answer(worker, prompt)?;
-        let Some(answer_text) = answer else {
+        let (observation, state, cursor) = self.sample_post_thinking_answer(worker, prompt)?;
+        let Some(observation) = observation else {
             return Ok((BoundaryGrade::Inapplicable, state, cursor));
         };
-        let bpe = self
-            .local_bpe
-            .context("quantitative Post thinking requires its checkpoint tokenizer")?;
-        let mut observation = ModelObservation {
-            emitted_token_ids: bpe.encode_checkpoint_wire(&answer_text)?,
-            response_text: answer_text,
-            stop_reason: ObservedStopReason::MessageEndToken {
-                token_id: self
-                    .stop_tokens
-                    .stop_ids(true)
-                    .into_iter()
-                    .next()
-                    .unwrap_or(0)
-                    .into(),
-            },
-            observed_tool_calls: 0,
-        };
-        if observation.emitted_token_ids.is_empty() {
-            observation.emitted_token_ids.push(0);
-        }
         let result = StandardCategoryGrader.grade_world(
             &task.world,
             &observation,
@@ -537,6 +517,17 @@ pub(super) fn mount_habits(
         Some(policy),
         width,
     ))
+}
+
+fn has_clean_coding_stop(observation: &ModelObservation) -> bool {
+    !observation.emitted_token_ids.is_empty()
+        && !observation.emitted_role_turn_leak()
+        && matches!(
+            observation.stop_reason,
+            ObservedStopReason::MessageEndToken { .. }
+                | ObservedStopReason::EndOfTextToken { .. }
+                | ObservedStopReason::StopDelimiter
+        )
 }
 
 fn world_digest(endpoint: &HabitEndpoint) -> Result<String> {
@@ -1261,6 +1252,331 @@ for line in sys.stdin:
             .expect_err("failed control twin must reject coding stance observation");
         assert!(err.to_string().contains("control twin failed"));
         assert!(!out_json.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn post_think_coding_stance_records_thinking_entry_and_rejects_censored_or_role_leak(
+    ) -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut vocab_map = serde_json::Map::new();
+        let mut direct = [false; 256];
+        direct[33..=126].fill(true);
+        direct[161..=172].fill(true);
+        direct[174..=255].fill(true);
+        let mut extra = 0_u32;
+        for (b, &is_direct) in direct.iter().enumerate() {
+            let ch = if is_direct {
+                char::from_u32(b as u32).unwrap()
+            } else {
+                let c = char::from_u32(256 + extra).unwrap();
+                extra += 1;
+                c
+            };
+            vocab_map.insert(ch.to_string(), serde_json::json!(b));
+        }
+        let added_tokens: Vec<_> = [
+            (256_u32, "<|endoftext|>"),
+            (257, "<|im_start|>"),
+            (258, "<|im_end|>"),
+            (259, "<think>"),
+            (260, "</think>"),
+            (261, "<tool_call>"),
+            (262, "</tool_call>"),
+        ]
+        .into_iter()
+        .map(|(id, content)| {
+            serde_json::json!({
+                "id": id,
+                "content": content,
+                "single_word": false,
+                "lstrip": false,
+                "rstrip": false,
+                "normalized": false,
+                "special": true,
+            })
+        })
+        .collect();
+        let tok_bytes = serde_json::to_vec(&serde_json::json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": added_tokens,
+            "normalizer": null,
+            "pre_tokenizer": {
+                "type": "ByteLevel",
+                "add_prefix_space": false,
+                "trim_offsets": false,
+                "use_regex": false
+            },
+            "post_processor": null,
+            "decoder": {
+                "type": "ByteLevel",
+                "add_prefix_space": false,
+                "trim_offsets": false,
+                "use_regex": false
+            },
+            "model": {
+                "type": "BPE",
+                "dropout": null,
+                "unk_token": null,
+                "continuing_subword_prefix": "",
+                "end_of_word_suffix": "",
+                "fuse_unk": false,
+                "byte_fallback": false,
+                "ignore_merges": true,
+                "vocab": vocab_map,
+                "merges": []
+            }
+        }))?;
+        let bpe = HfPlainBpeEncoder::from_json_bytes(&tok_bytes)?;
+        let stops = portia_arch::model_identity::ResolvedStopProfile::from_checkpoint(
+            None,
+            Some(&tok_bytes),
+            None,
+            super::super::super::RoleBoundaryRequirement::GradeDecoded,
+        )?;
+        let prompt_style =
+            CheckpointChatTemplateStyle::from_profile(&stops, Some("Qwen/Qwen3.5-0.8B"))?;
+        let capture = HarvestCapture {
+            post_think: true,
+            prompt_style,
+            stop_tokens: &stops,
+            inspect_layer: 0,
+            seed: 91,
+            lanes: 2,
+            world_source: WsmWorldSource::Category,
+            magnitude_band: MagnitudeProfile::Mixed,
+            exact_bf16_zero: false,
+            protect_stock_pass_stems: false,
+            equation_trigger_cursor: false,
+            local_bpe: Some(&bpe),
+            sidecar_dir: dir.path(),
+            capture_path: &dir.path().join("spec.json"),
+        };
+
+        let seed = RustAstHabitSeed::from_root(LatentRootId::new(
+            CategoryPartition::InternalDev,
+            CategoryDomainKind::Discourse,
+            91,
+            0,
+        ))?;
+        let habit = CognitiveHabit::InspectBeforeCommitting;
+        let world = seed.matched_habit_world(habit)?.unwrap();
+        let pass_wire = world.positive.reference_action.format_wire_body();
+        let fail_wire = world.negative.reference_action.format_wire_body();
+        let ctrl_wire = world.control.reference_action.format_wire_body();
+        let opener_ids = bpe.encode_checkpoint_wire(POST_THINK_TURN_OPEN_PREFILL)?;
+
+        let make_turn = |prompt: &str,
+                         emitted_str: &str,
+                         stop_reason: serde_json::Value,
+                         stop_in_span: bool,
+                         state_val: f64|
+         -> Result<serde_json::Value> {
+            let user = portia_runtime::wire::format_user_prompt_envelope(prompt);
+            let user_ids = bpe.encode_checkpoint_wire(&user)?;
+            let emitted_ids = bpe.encode_checkpoint_wire(emitted_str)?;
+            let consumed = emitted_ids.len() - usize::from(stop_in_span);
+            let seq_len_after = user_ids.len() + opener_ids.len() + consumed;
+            Ok(serde_json::json!({
+                "user": user,
+                "user_ids": user_ids,
+                "opener": POST_THINK_TURN_OPEN_PREFILL,
+                "opener_ids": opener_ids,
+                "emitted_ids": emitted_ids,
+                "text": emitted_str,
+                "stop_reason": stop_reason,
+                "seq_len_after": seq_len_after,
+                "state": vec![state_val; D],
+            }))
+        };
+
+        let scaf_pos_prompt = format!("{}\n{SCAFFOLD}", world.positive.user_prompt);
+        let scaf_ctrl_prompt = format!("{}\n{SCAFFOLD}", world.control.user_prompt);
+        let turns = vec![
+            // 1. Direct sample_post_thinking_answer check: preserves real observed_tool_calls & stop_reason.
+            make_turn(
+                &world.positive.user_prompt,
+                &format!("thought <tool_call></tool_call></think>\n{pass_wire}"),
+                serde_json::json!({"kind": "stop_token", "token_id": 258}),
+                false,
+                1.0,
+            )?,
+            // 2. Reject LengthCapCensored post-think completion even with valid wire body.
+            make_turn(
+                &world.positive.user_prompt,
+                &format!("thought.</think>\n{pass_wire}"),
+                serde_json::json!({"kind": "length_cap_censored"}),
+                false,
+                2.0,
+            )?,
+            // 3. Reject role-turn stop leak (<|im_start|> token 257) even with valid wire body.
+            make_turn(
+                &world.positive.user_prompt,
+                &format!("thought.</think>\n{pass_wire}<|im_start|>"),
+                serde_json::json!({"kind": "stop_token", "token_id": 257}),
+                true,
+                3.0,
+            )?,
+            // 4. Reject embedded role-turn leak inside emitted tokens even when stopping on <|im_end|>.
+            make_turn(
+                &world.positive.user_prompt,
+                &format!("thought <|im_start|>user\nhi</think>\n{pass_wire}"),
+                serde_json::json!({"kind": "stop_token", "token_id": 258}),
+                false,
+                4.0,
+            )?,
+            // 5..8. Full observe_coding_stance rescue across raw/scaffolded positive + control twins.
+            make_turn(
+                &world.positive.user_prompt,
+                &format!("skip inspect.</think>\n{fail_wire}"),
+                serde_json::json!({"kind": "stop_token", "token_id": 258}),
+                false,
+                -5.0,
+            )?,
+            make_turn(
+                &world.control.user_prompt,
+                &format!("control ready.</think>\n{ctrl_wire}"),
+                serde_json::json!({"kind": "stop_token", "token_id": 258}),
+                false,
+                0.5,
+            )?,
+            make_turn(
+                &scaf_pos_prompt,
+                &format!("inspect hole first.</think>\n{pass_wire}"),
+                serde_json::json!({"kind": "stop_token", "token_id": 258}),
+                false,
+                5.0,
+            )?,
+            make_turn(
+                &scaf_ctrl_prompt,
+                &format!("control ready.</think>\n{ctrl_wire}"),
+                serde_json::json!({"kind": "stop_token", "token_id": 258}),
+                false,
+                0.5,
+            )?,
+        ];
+
+        let turns_path = dir.path().join("turns.json");
+        fs::write(&turns_path, serde_json::to_vec(&turns)?)?;
+        let script_path = dir.path().join("post_think_worker.py");
+        fs::write(
+            &script_path,
+            r#"import json, sys
+turns = json.load(open(sys.argv[1], encoding="utf-8"))
+idx = 0
+step = 0
+for line in sys.stdin:
+    req = json.loads(line)
+    t = turns[idx]
+    if step == 0:
+        assert req["op"] == "prefill" and req["reset_kv"] is True
+        assert req["text"] == t["user"]
+        resp = {"status": "prefilled", "token_ids": t["user_ids"], "captured_layers": {}}
+    elif step == 1:
+        assert req["op"] == "prefill" and req["reset_kv"] is False
+        assert req["text"] == t["opener"]
+        resp = {
+            "status": "prefilled",
+            "token_ids": t["opener_ids"],
+            "captured_layers": {"0": {"pre_mlp": t["state"], "residual": t["state"]}},
+        }
+    else:
+        assert req["op"] == "generate_raw_tokens"
+        resp = {
+            "status": "generated_raw_tokens",
+            "emitted_token_ids": t["emitted_ids"],
+            "text": t["text"],
+            "stop_reason": t["stop_reason"],
+            "seq_len_after": t["seq_len_after"],
+        }
+        idx += 1
+    step = (step + 1) % 3
+    print(json.dumps(resp), flush=True)
+"#,
+        )?;
+
+        let python = std::env::var("PORTIA_PYTHON").unwrap_or_else(|_| "python3".into());
+        let mut worker = StdioQwenWorkerClient::spawn_argv(
+            &python,
+            &[
+                "-u".into(),
+                script_path.to_string_lossy().into_owned(),
+                turns_path.to_string_lossy().into_owned(),
+            ],
+            portia_runtime::MountedCartridgeState::UnpatchedBaseTrunk,
+            BTreeMap::new(),
+            Default::default(),
+        )?;
+
+        let (obs, _, cursor) =
+            capture.sample_post_thinking_answer(&mut worker, &world.positive.user_prompt)?;
+        let obs = obs.expect("expected post-thinking observation");
+        assert_eq!(obs.observed_tool_calls, 1);
+        assert_eq!(
+            obs.stop_reason,
+            ObservedStopReason::MessageEndToken {
+                token_id: 258_u32.into()
+            }
+        );
+        assert_eq!(obs.response_text, format!("\n{pass_wire}"));
+        assert!(matches!(cursor, StanceCursor::ThinkingEntry { .. }));
+
+        for label in ["LengthCapCensored", "role-stop leak", "embedded role leak"] {
+            let (grade, _, trial_cursor) = capture.coding_stance_trial(
+                &mut worker,
+                &world.positive,
+                &world.positive.user_prompt,
+            )?;
+            assert!(
+                matches!(grade, BoundaryGrade::Inapplicable),
+                "{label} post-think coding completion must be rejected as Inapplicable"
+            );
+            assert!(matches!(trial_cursor, StanceCursor::ThinkingEntry { .. }));
+        }
+
+        let out_json = dir.path().join("coding_post_think.json");
+        let mut collector = StanceCollector::new(
+            StanceProbeConfig {
+                habit,
+                scaffold: SCAFFOLD.into(),
+                within_domain_ridge: 0.1,
+                out_json: out_json.clone(),
+            },
+            StanceDomain::Coding,
+            "rev-post-think-coding".into(),
+            0,
+        )?;
+        capture.observe_coding_stance(&mut worker, &seed, &mut collector)?;
+        collector.finish()?;
+
+        let fragment: serde_json::Value = serde_json::from_slice(&fs::read(&out_json)?)?;
+        let captured: ContrastiveStanceCapture =
+            serde_json::from_value(fragment["capture"].clone())?;
+        let [pair] = captured.pairs.as_slice() else {
+            panic!("expected single post-think coding stance pair");
+        };
+        assert_eq!(pair.domain, StanceDomain::Coding);
+        assert_eq!(pair.raw.verdict, StanceVerdict::Fail);
+        assert_eq!(pair.scaffolded.verdict, StanceVerdict::Pass);
+        for arm in [&pair.raw, &pair.scaffolded] {
+            let StanceCursor::ThinkingEntry { spans } = &arm.cursor else {
+                panic!("expected ThinkingEntry cursor on post_think coding arm");
+            };
+            assert_eq!(spans.len(), 2);
+            assert_eq!(
+                (spans[0].requested_bank, spans[0].bank),
+                (
+                    CartridgeBank::PrefillSegment(PrefillSegmentKind::User),
+                    CartridgeBank::Base
+                )
+            );
+            assert_eq!(
+                (spans[1].requested_bank, spans[1].bank),
+                (CartridgeBank::ThinkingStance, CartridgeBank::Base)
+            );
+        }
         Ok(())
     }
 }
