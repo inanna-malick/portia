@@ -66,6 +66,7 @@ source_refs(
         "scripts/mech_interp/scopes/dark_atlas_scope.py", "scripts/mech_interp/scopes/subspace.py",
         "scripts/mech_interp/sql_organs/__init__.py", "scripts/mech_interp/sql_organs/cursor_logits.py",
         "scripts/mech_interp/sql_organs/operational_replay.py",
+        "scripts/mech_interp/sql_organs/thinking_subcones.py",
         "scripts/mech_interp/sql_organs/wire_templates.py",
     ]),
     visibility = ["PUBLIC"],
