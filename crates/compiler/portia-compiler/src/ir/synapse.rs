@@ -4,13 +4,19 @@
 //! and `16`-bit `<table_hash_8b, col_type_4b, pk_fk_role_4b>` `NoPE [64..256) ∩ ker(W_V ∪ W_U)` QK
 //! tags with `|Type| == |ValidStates|` and zero wildcard match arms.
 
+use crate::discovery::gqa_bus::nope16::NoPe16Codebook;
 use crate::error::V2CompilerError;
-use crate::ir::gqa::{GqaWindow, NonEmptyHeads};
+use crate::ir::gqa::{GqaWindow, NonEmptyHeads, PointerActuation};
 use crate::ir::handles::Locus;
-use crate::ir::organ::{DeltaNetWindow, HostSpan, Organ};
+use crate::ir::organ::{DeltaNetActuation, DeltaNetWindow, HostSpan, Organ};
 use crate::ir::{Circuit, WireLeaf};
 use crate::numerics::sod::ChordalAngleRad;
-use crate::solvers::deltanet::ballast_ram::{BallastDataSlot, BallastWriteKind};
+use crate::numerics::{dot_f64, l2_norm, normalize_unit_vec};
+use crate::solvers::deltanet::ballast_ram::{
+    mixed_query_bf16, normalize_silu_key_bf16, slot_pre_silu_key, BallastDataSlot,
+    BallastWriteKind, SilentCarrierBallast, BALLAST_CARRIER_DIM, BALLAST_HEAD_DIM,
+};
+use half::bf16;
 use portia_core::{CartridgeBank, LayerIndex, Mode, PrefillSegmentKind};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -330,39 +336,338 @@ impl DiagonalSynapse {
     #[must_use]
     pub const fn angle(&self) -> ChordalAngleRad { self.angle }
 
-    /// Lower a `VerticalResidual` or pre-encoded `AssociativeNoPE16` `(stamp, query)` pair to `Circuit`.
-    pub fn lower_pair_to_circuit(
+    /// Lower this [`DiagonalSynapse`] into a validated [`LoweredSynapsePlan`] consuming its concrete
+    /// transport geometry (`depth_gain`, `BallastSlotPlan` + [`SilentCarrierBallast`], or
+    /// `NoPeTag16` + [`NoPe16Codebook`]) with zero discarded parameters.
+    pub fn lower(
         &self,
+        input: SynapseLoweringInput<'_>,
+        name_prefix: &str,
+    ) -> Result<LoweredSynapsePlan, V2CompilerError> {
+        match (&self.transport, input) {
+            (
+                SynapseTransport::VerticalResidual { depth_gain },
+                SynapseLoweringInput::VerticalResidual {
+                    src_locus,
+                    dst_locus,
+                    src_dir,
+                    dst_dir,
+                },
+            ) => {
+                let dst_angle = ChordalAngleRad::try_new(
+                    (self.angle.radians() * f64::from(*depth_gain))
+                        .clamp(1e-4, ChordalAngleRad::SAFE_GEODESIC_MAX_RAD),
+                )?;
+                let up = Circuit::Wire(Box::new(
+                    WireLeaf::new(
+                        src_locus.into(),
+                        Organ::ResidualRotation {
+                            layer: self.src_layer,
+                            target_dir: src_dir,
+                            angle: self.angle,
+                        },
+                    )
+                    .with_name(format!("{name_prefix}_src")),
+                ));
+                let down = Circuit::Wire(Box::new(
+                    WireLeaf::new(
+                        dst_locus.into(),
+                        Organ::ResidualRotation {
+                            layer: self.dst_layer,
+                            target_dir: dst_dir,
+                            angle: dst_angle,
+                        },
+                    )
+                    .with_name(format!("{name_prefix}_dst")),
+                ));
+                Ok(LoweredSynapsePlan::VerticalResidual {
+                    circuit: (up >> down).mounted_on(self.src_span.host_span()),
+                    dst_angle,
+                })
+            }
+            (
+                SynapseTransport::BallastLatch { slot_plan },
+                SynapseLoweringInput::BallastLatch {
+                    write_locus,
+                    read_locus,
+                    ballast,
+                },
+            ) => {
+                slot_plan.validate()?;
+                let payload = slot_plan.write_kind.to_payload_vec()?;
+                let mut head_write_value = [0.0_f64; BALLAST_HEAD_DIM];
+                head_write_value[BALLAST_CARRIER_DIM..].copy_from_slice(&payload);
+                let normalized_write_key_bf16 =
+                    normalize_silu_key_bf16(&slot_pre_silu_key(slot_plan.slot));
+                let phi = f64::from(slot_plan.query_mix_phi_rad);
+                let mixed_query_key_bf16 = mixed_query_bf16(slot_plan.slot, phi);
+
+                let y_payload = ballast.analytical_payload_response(phi, &payload);
+                let mut y_head = [0.0_f64; BALLAST_HEAD_DIM];
+                y_head[BALLAST_CARRIER_DIM..].copy_from_slice(&y_payload);
+                let raw_readout: Vec<f64> = (0..ballast.w_out.nrows())
+                    .map(|r| dot_f64(ballast.w_out.row(r), &y_head))
+                    .collect();
+                let analytical_readout_dir = normalize_unit_vec(&raw_readout).ok_or_else(|| {
+                    V2CompilerError::DegenerateProjectedTarget {
+                        rule: format!("{name_prefix}_ballast_readout"),
+                        norm: l2_norm(&raw_readout),
+                    }
+                })?;
+
+                let write = Circuit::Wire(Box::new(
+                    WireLeaf::new(
+                        write_locus.into(),
+                        Organ::DeltaNetControl {
+                            window: slot_plan.window,
+                            actuation: DeltaNetActuation::DecayScrub {
+                                flush_heads: Vec::new(),
+                                lock_heads: vec![slot_plan.head],
+                            },
+                            angle: self.angle,
+                        },
+                    )
+                    .with_name(format!("{name_prefix}_ballast_lock")),
+                ))
+                .mounted_on(self.src_span.host_span());
+
+                let read_organ = if self.dst_layer == slot_plan.window.upstream_mlp() {
+                    Organ::DeltaNetControl {
+                        window: slot_plan.window,
+                        actuation: DeltaNetActuation::WriteShield {
+                            shield_heads: vec![slot_plan.head],
+                        },
+                        angle: self.angle,
+                    }
+                } else {
+                    Organ::ResidualRotation {
+                        layer: self.dst_layer,
+                        target_dir: analytical_readout_dir.clone(),
+                        angle: self.angle,
+                    }
+                };
+                let read = Circuit::Wire(Box::new(
+                    WireLeaf::new(read_locus.into(), read_organ)
+                        .with_name(format!("{name_prefix}_ballast_read")),
+                ))
+                .mounted_on(self.dst_span.host_span());
+
+                Ok(LoweredSynapsePlan::BallastLatch {
+                    circuit: write & read,
+                    latch: Box::new(LoweredBallastLatch {
+                        window: slot_plan.window,
+                        head: slot_plan.head,
+                        slot: slot_plan.slot,
+                        active_pins: slot_plan.slot.pins(),
+                        normalized_write_key_bf16,
+                        mixed_query_key_bf16,
+                        head_write_value,
+                        analytical_readout_dir,
+                    }),
+                })
+            }
+            (
+                SynapseTransport::AssociativeNoPE16 {
+                    tag_bits,
+                    window,
+                    copy_heads,
+                },
+                SynapseLoweringInput::AssociativeNoPE16 {
+                    stamp_locus,
+                    query_locus,
+                    codebook,
+                    downstream_effector,
+                },
+            ) => {
+                if codebook.gqa_layer != window.target_gqa().get() {
+                    return Err(V2CompilerError::InvalidConfig {
+                        context: "DiagonalSynapse::lower(AssociativeNoPE16)",
+                        reason: format!(
+                            "codebook gqa_layer ({}) != synapse window.target_gqa ({})",
+                            codebook.gqa_layer,
+                            window.target_gqa().get()
+                        ),
+                    });
+                }
+                let key_stamp_dir = codebook.encode_key_stamp(*tag_bits)?;
+                let query_selector_dir = codebook.encode_query_selector(*tag_bits)?;
+                let passthrough_delta = codebook.encode_passthrough_delta(*tag_bits)?;
+
+                let stamp = Circuit::Wire(Box::new(
+                    WireLeaf::new(
+                        stamp_locus.into(),
+                        Organ::ResidualRotation {
+                            layer: self.src_layer,
+                            target_dir: key_stamp_dir.clone(),
+                            angle: self.angle,
+                        },
+                    )
+                    .with_name(format!("{name_prefix}_key_stamp")),
+                ))
+                .mounted_on(self.src_span.host_span());
+
+                let pointer = Circuit::Wire(Box::new(
+                    WireLeaf::new(
+                        query_locus.into(),
+                        Organ::SubmergedPointer {
+                            window: *window,
+                            actuation: PointerActuation::GazePull {
+                                symbolic_copy_heads: copy_heads.clone(),
+                                passthrough_delta: passthrough_delta.clone(),
+                            },
+                            angle: self.angle,
+                        },
+                    )
+                    .with_name(format!("{name_prefix}_query_pointer")),
+                ));
+
+                let read_branch = if self.dst_layer == window.upstream_mlp() {
+                    if downstream_effector.is_some() {
+                        return Err(V2CompilerError::InvalidConfig {
+                            context: "DiagonalSynapse::lower(AssociativeNoPE16)",
+                            reason: "downstream_effector requires dst_layer > window.upstream_mlp()"
+                                .into(),
+                        });
+                    }
+                    pointer.mounted_on(self.dst_span.host_span())
+                } else {
+                    let Some((eff_locus, eff_dir)) = downstream_effector else {
+                        return Err(V2CompilerError::InvalidConfig {
+                            context: "DiagonalSynapse::lower(AssociativeNoPE16)",
+                            reason: format!(
+                                "dst_layer ({}) > window.upstream_mlp ({}) requires downstream_effector",
+                                self.dst_layer.get(),
+                                window.upstream_mlp().get()
+                            ),
+                        });
+                    };
+                    let eff = Circuit::Wire(Box::new(
+                        WireLeaf::new(
+                            eff_locus.into(),
+                            Organ::ResidualRotation {
+                                layer: self.dst_layer,
+                                target_dir: eff_dir,
+                                angle: self.angle,
+                            },
+                        )
+                        .with_name(format!("{name_prefix}_dst_effector")),
+                    ));
+                    (pointer >> eff).mounted_on(self.dst_span.host_span())
+                };
+
+                Ok(LoweredSynapsePlan::AssociativeNoPE16 {
+                    circuit: stamp & read_branch,
+                    route: Box::new(LoweredNoPe16Route {
+                        tag_bits: *tag_bits,
+                        window: *window,
+                        copy_heads: copy_heads.clone(),
+                        key_stamp_dir,
+                        query_selector_dir,
+                        passthrough_delta,
+                    }),
+                })
+            }
+            (
+                SynapseTransport::VerticalResidual { .. },
+                SynapseLoweringInput::BallastLatch { .. }
+                | SynapseLoweringInput::AssociativeNoPE16 { .. },
+            )
+            | (
+                SynapseTransport::BallastLatch { .. },
+                SynapseLoweringInput::VerticalResidual { .. }
+                | SynapseLoweringInput::AssociativeNoPE16 { .. },
+            )
+            | (
+                SynapseTransport::AssociativeNoPE16 { .. },
+                SynapseLoweringInput::VerticalResidual { .. }
+                | SynapseLoweringInput::BallastLatch { .. },
+            ) => Err(V2CompilerError::InvalidConfig {
+                context: "DiagonalSynapse::lower",
+                reason: "SynapseLoweringInput variant does not match DiagonalSynapse transport"
+                    .into(),
+            }),
+        }
+    }
+}
+
+/// Transport-matched lowering witness for [`DiagonalSynapse::lower`].
+pub enum SynapseLoweringInput<'a> {
+    VerticalResidual {
         src_locus: Locus,
         dst_locus: Locus,
         src_dir: Vec<f64>,
         dst_dir: Vec<f64>,
-        name_prefix: &str,
-    ) -> Result<Circuit, V2CompilerError> {
-        match &self.transport {
-            SynapseTransport::VerticalResidual { depth_gain } => {
-                let dst_angle = ChordalAngleRad::try_new((self.angle.radians() * f64::from(*depth_gain)).clamp(1e-4, ChordalAngleRad::SAFE_GEODESIC_MAX_RAD))?;
-                let up = Circuit::Wire(Box::new(WireLeaf::new(
-                    src_locus.into(),
-                    Organ::ResidualRotation { layer: self.src_layer, target_dir: src_dir, angle: self.angle },
-                ).with_name(format!("{name_prefix}_src"))));
-                let down = Circuit::Wire(Box::new(WireLeaf::new(
-                    dst_locus.into(),
-                    Organ::ResidualRotation { layer: self.dst_layer, target_dir: dst_dir, angle: dst_angle },
-                ).with_name(format!("{name_prefix}_dst"))));
-                Ok((up >> down).mounted_on(self.src_span.host_span()))
-            }
-            SynapseTransport::BallastLatch { .. } | SynapseTransport::AssociativeNoPE16 { .. } => {
-                let write = Circuit::Wire(Box::new(WireLeaf::new(
-                    src_locus.into(),
-                    Organ::ResidualRotation { layer: self.src_layer, target_dir: src_dir, angle: self.angle },
-                ).with_name(format!("{name_prefix}_write")))).mounted_on(self.src_span.host_span());
-                let read = Circuit::Wire(Box::new(WireLeaf::new(
-                    dst_locus.into(),
-                    Organ::ResidualRotation { layer: self.dst_layer, target_dir: dst_dir, angle: self.angle },
-                ).with_name(format!("{name_prefix}_read")))).mounted_on(self.dst_span.host_span());
-                Ok(write & read)
-            }
+    },
+    BallastLatch {
+        write_locus: Locus,
+        read_locus: Locus,
+        ballast: &'a SilentCarrierBallast,
+    },
+    AssociativeNoPE16 {
+        stamp_locus: Locus,
+        query_locus: Locus,
+        codebook: &'a NoPe16Codebook,
+        downstream_effector: Option<(Locus, Vec<f64>)>,
+    },
+}
+
+/// Lowered `SilentCarrierBallast` recurrent register plan emitted by [`SynapseTransport::BallastLatch`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoweredBallastLatch {
+    pub window: DeltaNetWindow,
+    pub head: usize,
+    pub slot: BallastDataSlot,
+    pub active_pins: [usize; 2],
+    pub normalized_write_key_bf16: [bf16; BALLAST_HEAD_DIM],
+    pub mixed_query_key_bf16: [bf16; BALLAST_HEAD_DIM],
+    pub head_write_value: [f64; BALLAST_HEAD_DIM],
+    pub analytical_readout_dir: Vec<f64>,
+}
+
+/// Lowered `16`-bit `NoPE` associative route emitted by [`SynapseTransport::AssociativeNoPE16`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoweredNoPe16Route {
+    pub tag_bits: NoPeTag16,
+    pub window: GqaWindow,
+    pub copy_heads: NonEmptyHeads,
+    pub key_stamp_dir: Vec<f64>,
+    pub query_selector_dir: Vec<f64>,
+    pub passthrough_delta: Vec<f64>,
+}
+
+/// Typed lowering output of [`DiagonalSynapse::lower`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum LoweredSynapsePlan {
+    VerticalResidual {
+        circuit: Circuit,
+        dst_angle: ChordalAngleRad,
+    },
+    BallastLatch {
+        circuit: Circuit,
+        latch: Box<LoweredBallastLatch>,
+    },
+    AssociativeNoPE16 {
+        circuit: Circuit,
+        route: Box<LoweredNoPe16Route>,
+    },
+}
+
+impl LoweredSynapsePlan {
+    #[must_use]
+    pub const fn circuit(&self) -> &Circuit {
+        match self {
+            Self::VerticalResidual { circuit, .. }
+            | Self::BallastLatch { circuit, .. }
+            | Self::AssociativeNoPE16 { circuit, .. } => circuit,
+        }
+    }
+
+    #[must_use]
+    pub fn into_circuit(self) -> Circuit {
+        match self {
+            Self::VerticalResidual { circuit, .. }
+            | Self::BallastLatch { circuit, .. }
+            | Self::AssociativeNoPE16 { circuit, .. } => circuit,
         }
     }
 }

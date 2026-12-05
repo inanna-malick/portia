@@ -67,14 +67,16 @@ pub(super) fn installed_geometry<'a>(
             Organ::DeltaNetControl { window, .. } => {
                 deltas.insert(window.target_deltanet().get());
             }
+            Organ::ReflexGateClamp { target, .. } => {
+                mlps.insert(target.target_mlp().get());
+            }
             Organ::MarginAssist { .. }
             | Organ::ResidualRotation { .. }
             | Organ::PhaseCarrier { .. }
-            | Organ::ReflexGateClamp { .. }
             | Organ::PinIntent { .. } => {}
         }
     }
-    if !gqas.is_empty() || !deltas.is_empty() || (!mlps.is_empty() && config.num_hidden_layers > 1) {
+    if !gqas.is_empty() || !deltas.is_empty() || config.num_hidden_layers > 1 {
         let wu_rank = 96.min((config.d_model / 8).max(1));
         geometry.w_u_top_basis = Some(
             wu_svd::load_w_u_top_singular_subspace_with_layout(

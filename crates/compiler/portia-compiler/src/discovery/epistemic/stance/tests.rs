@@ -248,9 +248,9 @@ fn offline_pair_compiles_to_a_static_slot_without_scaffold_text() {
     let out = tmp.path().join("bundle.json");
     let spec = json!({
         "schema_version": crate::ir::lowered_plan::CIRCUIT_PLAN_V2_SCHEMA_VERSION,
-        "placement":{"placement_kind":"static_hf_safetensors","static_mode":{"static_mode":"widened_mlp","widened_slots":1}},
+        "placement":{"placement_kind":"static_hf_safetensors","static_mode":{"static_mode":"widened_mlp","widened_slots":2}},
         "domain_spec":{"domain":"category_discourse","require_exact_bf16_zero":false},
-        "model_family":"Qwen/Qwen3-0.6B-Base", "checkpoint_revision":"sha-r", "base_intermediate_size":64,"widened_slots":1,
+        "model_family":"Qwen/Qwen3-0.6B-Base", "checkpoint_revision":"sha-r", "base_intermediate_size":64,"widened_slots":2,
         "activations_safetensors":"captures.safetensors", "allow_synthetic_fixture_targets":true,
         "slot_obligations":[{"obligation_id":"stance","layer_idx":2,"contrastive_stance":capture}]
     });
@@ -259,6 +259,7 @@ fn offline_pair_compiles_to_a_static_slot_without_scaffold_text() {
     let text = std::fs::read_to_string(&out).unwrap();
     let manifest: crate::wire::WireCartridgeManifestJson = serde_json::from_str(&text).unwrap();
     assert_eq!(manifest.permanent_static.len(), 1);
+    assert_eq!(manifest.permanent_static[&portia_core::LayerIndex::new(2)][0].slot_span(), 2);
     assert!(manifest.banks.is_empty());
     assert!(!text.contains("compile-only scaffold") && !text.contains("prompt_sha256"));
 

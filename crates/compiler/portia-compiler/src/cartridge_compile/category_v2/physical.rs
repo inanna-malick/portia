@@ -190,7 +190,7 @@ fn realize_from_capture<'a, D: Clone + crate::ir::lowered_plan::PlanDomain>(
     let mut direct=if physical.is_empty(){None}else if let Some(archive)=&prepared.stage_replay {
         Some(staged::realize(digest,&plan,options,&capture,prepared,&physical,installed,archive)?)
     } else {
-        Some(emit_with_source_digest(digest,&plan,options,Some(&capture),None,model_family,Some((&prepared.allocation,&physical,installed)))?)
+        Some(emit_with_source_digest(digest,&plan,options,Some(&capture),None,model_family,Some((&prepared.allocation,&physical,installed)),Some(installed))?)
     };
     let mut candidate = if stance.is_empty() {
         direct.take().context("missing physical realization")?
@@ -304,6 +304,7 @@ fn merge_layer_entries(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn emit<D>(
     source: &str,
     plan: &LoweredCircuitPlan<D>,
@@ -312,10 +313,21 @@ pub(super) fn emit<D>(
     profile: Option<crate::ir::PlacementProfileReceipt>,
     model_family: Option<String>,
     selected: Option<(&RegisterAllocationPlan, &BTreeSet<usize>, &Path)>,
+    installed: Option<&Path>,
 ) -> Result<NativeRealization> {
-    emit_with_source_digest(&Sha256::digest(source.as_bytes()).into(), plan, options, capture, profile, model_family, selected)
+    emit_with_source_digest(
+        &Sha256::digest(source.as_bytes()).into(),
+        plan,
+        options,
+        capture,
+        profile,
+        model_family,
+        selected,
+        installed,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_with_source_digest<D>(
     source: &[u8; 32],
     plan: &LoweredCircuitPlan<D>,
@@ -324,7 +336,9 @@ fn emit_with_source_digest<D>(
     profile: Option<crate::ir::PlacementProfileReceipt>,
     model_family: Option<String>,
     selected: Option<(&RegisterAllocationPlan, &BTreeSet<usize>, &Path)>,
+    installed: Option<&Path>,
 ) -> Result<NativeRealization> {
+    let eff_installed = selected.map(|(_, _, dir)| dir).or(installed);
     ensure!(options.emit_sham_c1_out.is_none() && options.emit_label_permuted_out.is_none() && options.emit_slot_ablations_dir.is_none(),
         "physical circuit requires organ-specific controls; category single-slot control generation is unavailable");
     ensure!(
@@ -560,12 +574,19 @@ fn emit_with_source_digest<D>(
                 if let Some(previous) = margin_by_site.insert((alloc.wire.trigger(), layer), envelope) {
                     ensure!(previous == envelope, "conflicting margin readouts at one circuit trigger and site");
                 }
-                if let Some((_,_,dir))=selected.filter(|_|envelope.homogeneous_rail.is_some()) {
-                    registry.bind_installed_margin_assist(alloc.wire.trigger(),layer,envelope.clone(),dir)?;
-                } else {registry.bind_model_margin_assist(alloc.wire.trigger(), layer, envelope.clone(),model_family.as_deref())?;}
+                if let Some(dir) = eff_installed.filter(|_| envelope.homogeneous_rail.is_some()) {
+                    registry.bind_installed_margin_assist(alloc.wire.trigger(), layer, envelope.clone(), dir)?;
+                } else {
+                    registry.bind_model_margin_assist(alloc.wire.trigger(), layer, envelope.clone(), model_family.as_deref())?;
+                }
             }
             Organ::PinIntent { .. } | Organ::ResidualRotation { .. } => {}
-            Organ::EpistemicStamp{..}|Organ::EpistemicRead{..}|Organ::SubmergedPointer{actuation:crate::ir::PointerActuation::FocusHeadGates{..}|crate::ir::PointerActuation::AutoCloakCopyHeads{..},..}|Organ::DeltaNetControl{..} if selected.is_some()=>{}
+            Organ::EpistemicStamp { .. }
+            | Organ::EpistemicRead { .. }
+            | Organ::SubmergedPointer { .. }
+            | Organ::DeltaNetControl { .. }
+            | Organ::ReflexGateClamp { .. }
+                if eff_installed.is_some() => {}
             other => bail!(
                 "physical category leaf {} needs {} checkpoint geometry that is absent from the category capture",
                 leaf.rule, organ_tag(other)
@@ -589,8 +610,15 @@ fn emit_with_source_digest<D>(
         downstream_mlps: blocks.into_iter().map(|(l, b)| (l, b.block)).collect(),
         ..Default::default()
     };
-    if let Some((_,_,dir))=selected {
-        staged::installed_geometry(&mut geometry,dir,convention,selected_leaves().map(|(_,leaf)|leaf))?;
+    if let Some(dir) = eff_installed {
+        if !options.allow_synthetic_fixture_targets || dir.join("config.json").is_file() {
+            staged::installed_geometry(
+                &mut geometry,
+                dir,
+                convention,
+                selected_leaves().map(|(_, leaf)| leaf),
+            )?;
+        }
     }
     registry.selected_placement=profile;
     let manifest = match selected {

@@ -186,6 +186,15 @@ pub struct GqaHabitGateUnblendPlan {
     pub cloak_mode_plan: bool,
 }
 
+impl GqaHabitGateUnblendPlan {
+    /// Toggle `ModePlan:*` parent-`Plan:` GQA copy-head cloaking (`AutoCloakCopyHeads`).
+    #[must_use]
+    pub const fn with_cloak_mode_plan(mut self, cloak_mode_plan: bool) -> Self {
+        self.cloak_mode_plan = cloak_mode_plan;
+        self
+    }
+}
+
 /// Submerged `aux_layer -> next_deltanet` `Prefill:ToolObs` decay/memory controller specification
 /// lowered via [`Organ::DeltaNetControl`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -611,6 +620,37 @@ impl TryFrom<SqlRecipeWire> for SqlRecipe {
             shared_induction_ledges: wire.shared_induction_ledges,
             payload_diodes: wire.payload_diodes,
         })
+    }
+}
+
+impl SqlRecipe {
+    /// Rebuild this SQL recipe with `ModePlan:*` GQA copy-head cloaking toggled explicitly.
+    pub fn with_cloak_mode_plan(mut self, cloak_mode_plan: bool) -> Result<Self, V2CompilerError> {
+        if let Some(ref mut unblend) = self.gqa_habit_unblend {
+            unblend.cloak_mode_plan = cloak_mode_plan;
+        }
+        let relay_layers = self
+            .relay_layers
+            .unwrap_or(SqlRelayLayers { next_gqa: None, next_deltanet: None });
+        let (circuit, stage_count) = build_sql_scale_circuit(
+            self.scale_tier,
+            &self.turn_framing,
+            self.d_model,
+            self.aux_layer,
+            self.target_layer,
+            &self.orient_router.margin_assists,
+            self.stance.as_ref(),
+            relay_layers,
+            &self.ribbon_bridge,
+            self.gqa_habit_unblend.as_ref(),
+            self.deltanet_observation.as_ref(),
+            self.relational_epistemic_bridge.as_ref(),
+            &self.shared_induction_ledges,
+            &self.payload_diodes,
+        )?;
+        self.circuit = circuit;
+        self.causal_stage_count = stage_count;
+        Ok(self)
     }
 }
 

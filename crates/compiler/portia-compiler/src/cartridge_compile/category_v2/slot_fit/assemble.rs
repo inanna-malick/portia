@@ -8,6 +8,7 @@ fn build_obligation_solver_options(
     fit_mat: &StateMatrix,
     ob_fit_pairs: &[SiblingPairObservation],
     base_q_protected: Option<&OrthonormalSubspace>,
+    w_u_top_down: Option<OrthonormalSubspace>,
 ) -> Result<CategorySlotSolverOptions> {
     let unnormalized_residual_norm = ob
         .unnormalized_residual_norm
@@ -35,6 +36,7 @@ fn build_obligation_solver_options(
             min_positive_gate_margin,
             universal_positive_w_up_carrier,
             q_protected_gate: None,
+            w_u_top_down,
             gate_nuisance_cov_rows: Vec::new(),
             gate_gamma_nuisance: 0.0,
         });
@@ -135,9 +137,11 @@ fn build_obligation_solver_options(
             null_rank.min((d / 4).max(1)),
         )?;
         let mut combined_rows: Vec<Vec<f64>> = Vec::new();
-        if let Some(qp) = base_q_protected {
-            for k in 0..qp.rank() {
-                combined_rows.push(qp.basis_col(k).to_vec());
+        if !matches!(mount_policy, portia_core::MountPolicy::DynamicBank(_)) {
+            if let Some(qp) = base_q_protected {
+                for k in 0..qp.rank() {
+                    combined_rows.push(qp.basis_col(k).to_vec());
+                }
             }
         }
         for k in 0..mid_sub.rank() {
@@ -176,6 +180,7 @@ fn build_obligation_solver_options(
         min_positive_gate_margin,
         universal_positive_w_up_carrier,
         q_protected_gate,
+        w_u_top_down,
         gate_nuisance_cov_rows,
         gate_gamma_nuisance,
     })
@@ -511,6 +516,11 @@ pub(in super::super) fn compile_obligation_records(
                 *component = -*component;
             }
         }
+        let ob_wu_down = if ob.contrastive_stance.is_some() {
+            geom.w_u_top_basis.clone()
+        } else {
+            None
+        };
         let solver_opts = build_obligation_solver_options(
             spec,
             ob,
@@ -518,6 +528,7 @@ pub(in super::super) fn compile_obligation_records(
             &fit_mat,
             &ob_fit_pairs,
             geom.q_protected.as_ref(),
+            ob_wu_down,
         )?;
         let (slot, audit) = compile_one_category_slot_with_options(
             &ob.obligation_id,
@@ -556,6 +567,7 @@ pub(in super::super) fn compile_obligation_records(
             write_scale,
             solver_opts,
             mean_pos_firing,
+            stance_sod_pair: None,
         });
     }
 

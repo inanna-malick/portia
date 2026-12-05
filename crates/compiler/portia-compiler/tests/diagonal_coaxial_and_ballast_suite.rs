@@ -1,7 +1,7 @@
 //! CPU Mathematical & `bf16` Bisimulation Proof Suite for:
-//! 1. Slice 1: Zero Mouth-Scripting (`Im(Effector) \subset ker(W_U_top)` on BOTH legs + `BoundedSocSlack`),
-//! 2. Slice 2: `SilentCarrierBallast` (`600`-step `bf16` `Qwen3_5RMSNormGated` recurrence + `proptest`),
-//! 3. Slice 3: `DiagonalSynapse` `(Space x Time)` IR, `NoPeTag16` `65,536`-state codec, & re-connected organs.
+//! - Zero Mouth-Scripting (`Im(Effector) \subset ker(W_U_top)` on BOTH legs + `BoundedSocSlack`),
+//! - `SilentCarrierBallast` (`600`-step `bf16` `Qwen3_5RMSNormGated` recurrence + `proptest`),
+//! - `DiagonalSynapse` `(Space x Time)` IR, `NoPeTag16` `65,536`-state codec, & re-connected organs.
 
 
 use half::bf16;
@@ -12,9 +12,11 @@ use portia_core::{
 use portia_compiler::{
     cartridge_compile::{
         category_v2::{
-            physical::staged::registered_leaf, realize_native_groups, CategoryCompileOptions,
-            CategorySlotObligationSpec, CategoryV2CompileInputSpec, PlanInput,
+            physical::staged::registered_leaf, realize_native_category, realize_native_groups,
+            CategoryCompileOptions, CategorySlotObligationSpec, CategoryV2CompileInputSpec,
+            PlanInput,
         },
+        TargetReadoutPolicy,
         gpu_fit::{
             prepare_fit_with_native, EvidenceFold, EvidenceRole, EvidenceRow, FitEvidence,
             FitProgram, FitSource,
@@ -36,9 +38,10 @@ use portia_compiler::{
         },
         organ::{DeltaNetActuation, DeltaNetWindow},
         regalloc::allocate_neural_registers,
+        gqa::NonEmptyHeads,
         synapse::{
-            BallastSlotPlan, DiagonalSynapse, NoPeTag16, PkFkRole4b, SqlColType4b,
-            SynapsePhaseCoord, SynapseTransport,
+            BallastSlotPlan, DiagonalSynapse, LoweredSynapsePlan, NoPeTag16, PkFkRole4b,
+            SqlColType4b, SynapseLoweringInput, SynapsePhaseCoord, SynapseTransport,
         },
         HostSpan, Locus, Organ,
     },
@@ -98,7 +101,7 @@ fn frobenius_wu_leak(w_u_top: &OrthonormalSubspace, w_down_rows_by_slot: &[Vec<f
     sum_sq.sqrt()
 }
 
-// ── SLICE 1: ZERO MOUTH-SCRIPTING ON BOTH LEGS + BOUNDED SOC SLACK ───────────
+// ── ZERO MOUTH-SCRIPTING ON BOTH LEGS + BOUNDED SOC SLACK ────────────────────
 
 #[test]
 fn damp_headwind_projects_both_legs_into_ker_wu_top() {
@@ -663,10 +666,68 @@ fn contrastive_stance_realizes_2slot_sod_rotation_with_zero_wu_leak() -> anyhow:
         leak_f <= 1e-6,
         "ContrastiveStanceCapture 2-slot SO(d) ||W_U_top^T Δw_down||_F = {leak_f:.3e} exceeded 1e-6"
     );
+    let rcpt = realized.manifest.bisimulation_receipt.as_ref().unwrap();
+    assert!(rcpt.bisimulation_holds());
+    assert!(rcpt.post_bf16_forbidden_leak_rad.is_some_and(|v| v <= 1e-5));
+    assert!(rcpt.post_bf16_forbidden_leak_tan.is_some_and(|v| v <= 1e-5));
+
+    // Standalone `realize_native_category` (`StaticHfSafetensors { WidenedMlp }`, no circuit)
+    // must ALSO realize a 2-slot SO(d) pair in `ker(W_U_top)` and audit both legs in its receipt:
+    let mut standalone_spec = reloaded.clone();
+    if let PlanInput::Inline(ref mut p) = standalone_spec.plan {
+        p.placement = CircuitPlacementKind::StaticHfSafetensors {
+            static_mode: StaticPlacementMode::WidenedMlp { widened_slots: 2 },
+        };
+        p.fitting = None;
+        p.capture_stages.clear();
+        p.circuit = None;
+    }
+    standalone_spec.options.widened_slots = Some(2);
+    standalone_spec.options.fit_evidence.stages.clear();
+    let standalone_path = tmp.path().join("standalone_stance_input.json");
+    std::fs::write(&standalone_path, serde_json::to_vec(&standalone_spec)?)?;
+    let standalone = realize_native_category(
+        &standalone_path,
+        TargetReadoutPolicy::ProductionCheckpointOnly,
+        Some(&ckpt),
+    )?;
+    let st_entry = &standalone.manifest.permanent_static[&layer][0];
+    assert_eq!(st_entry.slot_span(), 2);
+    assert!(st_entry.w_down.iter().any(|r| r[0] != 0.0));
+    assert!(st_entry.w_down.iter().any(|r| r[1] != 0.0));
+    assert!(frobenius_wu_leak(&w_u_top, &st_entry.w_down) <= 1e-6);
+    let st_rcpt = standalone.manifest.bisimulation_receipt.as_ref().unwrap();
+    assert!(st_rcpt.bisimulation_holds());
+    assert!(st_rcpt.post_bf16_forbidden_leak_rad.is_some_and(|v| v <= 1e-5));
+    assert!(st_rcpt.post_bf16_forbidden_leak_tan.is_some_and(|v| v <= 1e-5));
+
+    // Corrupting `config.json` on a production checkpoint must fail closed (not silently return `Ok(None)`):
+    let bad_ckpt = tmp.path().join("bad_ckpt");
+    std::fs::create_dir_all(&bad_ckpt)?;
+    std::fs::write(bad_ckpt.join("config.json"), br#"{"model_type":"qwen3","intermediate_size":128}"#)?;
+    std::fs::copy(ckpt.join("tokenizer.json"), bad_ckpt.join("tokenizer.json"))?;
+    std::fs::copy(ckpt.join("model.safetensors"), bad_ckpt.join("model.safetensors"))?;
+    let bad_installed = InstalledSubstrate::read(&bad_ckpt)?;
+    let mut bad_spec = standalone_spec;
+    bad_spec.options.fit_evidence.installed_substrate_sha256 = Some(bad_installed.sha256);
+    if let PlanInput::Inline(ref mut p) = bad_spec.plan {
+        p.topology.as_mut().unwrap().compatibility =
+            compute_snapshot_compatibility_key(&bad_ckpt, Some(family), ComputeDtype::Bfloat16, None)?;
+    }
+    let bad_path = tmp.path().join("bad_stance_input.json");
+    std::fs::write(&bad_path, serde_json::to_vec(&bad_spec)?)?;
+    let bad_err = realize_native_category(
+        &bad_path,
+        TargetReadoutPolicy::ProductionCheckpointOnly,
+        Some(&bad_ckpt),
+    )
+    .unwrap_err();
+    assert!(format!("{bad_err:#}").contains("hidden_size"), "{bad_err:#}");
+
     Ok(())
 }
 
-// ── SLICE 2: SILENT-CARRIER BALLAST RAM (600-STEP BF16 + PROPTEST) ────────────
+// ── SILENT-CARRIER BALLAST RAM (600-STEP BF16 + PROPTEST) ────────────────────
 
 #[test]
 fn silent_carrier_ballast_600_step_bf16_zero_miss_and_16_write_survival() {
@@ -886,7 +947,7 @@ proptest! {
     }
 }
 
-// ── SLICE 3: DIAGONAL SYNAPSE IR, NOPE-16 CODEC, & RE-CONNECTED ORGANS ───────
+// ── DIAGONAL SYNAPSE IR, NOPE-16 CODEC, & RE-CONNECTED ORGANS ────────────────
 
 #[test]
 fn nope_tag16_exhaustive_65536_bijection() {
@@ -1085,6 +1146,30 @@ fn diagonal_synapse_validates_space_time_and_reconnected_organs_register() {
     )
     .is_err());
 
+    let vert_plan = vert
+        .lower(
+            SynapseLoweringInput::VerticalResidual {
+                src_locus: Locus::new(),
+                dst_locus: Locus::new(),
+                src_dir: vec![1.0, 0.0],
+                dst_dir: vec![0.0, 1.0],
+            },
+            "vert",
+        )
+        .unwrap();
+    assert_eq!(vert_plan.circuit().leaves().len(), 2);
+
+    let d_syn = 64usize;
+    let wu_syn = canonical_basis_subspace("wu_syn", d_syn, 0..8);
+    let mut payload_rows = vec![vec![0.0_f64; BALLAST_PAYLOAD_DIM]; d_syn];
+    payload_rows[0][0] = 0.7; // raw W_U_top component -> projected out by SilentCarrierBallast::widened
+    payload_rows[24][0] = 1.0; // clean posture component in ker(W_U_top)
+    let ballast = SilentCarrierBallast::widened(
+        StateMatrix::from_rows("ballast_syn_cols", &payload_rows).unwrap(),
+        Some(&wu_syn),
+    )
+    .unwrap();
+
     let valid_latch = DiagonalSynapse::try_new(
         LayerIndex::new(3),
         SynapsePhaseCoord::PrefillToolObs,
@@ -1094,10 +1179,110 @@ fn diagonal_synapse_validates_space_time_and_reconnected_organs_register() {
         angle,
     )
     .unwrap();
-    let lowered = valid_latch
-        .lower_pair_to_circuit(Locus::new(), Locus::new(), vec![1.0, 0.0], vec![0.0, 1.0], "latch")
+    let lowered_latch = valid_latch
+        .lower(
+            SynapseLoweringInput::BallastLatch {
+                write_locus: Locus::new(),
+                read_locus: Locus::new(),
+                ballast: &ballast,
+            },
+            "latch",
+        )
         .unwrap();
-    assert_eq!(lowered.leaves().len(), 2);
+    match &lowered_latch {
+        LoweredSynapsePlan::BallastLatch { circuit, latch } => {
+            let leaves = circuit.leaves();
+            assert_eq!(leaves.len(), 2);
+            assert!(matches!(
+                leaves[0].organ(),
+                Organ::DeltaNetControl {
+                    actuation: DeltaNetActuation::DecayScrub { lock_heads, .. },
+                    ..
+                } if lock_heads == &vec![0]
+            ));
+            assert_eq!(latch.active_pins, [16, 17]);
+            assert!(wu_syn.leakage_norm(&latch.analytical_readout_dir) <= 1e-12);
+        }
+        other => panic!("expected BallastLatch plan, got {other:?}"),
+    }
+
+    // Lower `AssociativeNoPE16` via `NoPe16Codebook`: must consume `tag_bits` and emit real `SubmergedPointer`:
+    let head_dim = 32usize;
+    let rotary_dim = 8usize;
+    let mut q_rows = vec![vec![0.0_f64; d_syn]; 2 * 2 * head_dim];
+    let mut k_rows = vec![vec![0.0_f64; d_syn]; 2 * head_dim];
+    let mut v_rows = vec![vec![0.0_f64; d_syn]; 2 * head_dim];
+    for p in 0..(head_dim - rotary_dim) {
+        let col = 16 + p;
+        k_rows[rotary_dim + p][col] = 1.8;
+        q_rows[rotary_dim + p][col] = 1.6;
+        q_rows[2 * head_dim + rotary_dim + p][col] = 1.6;
+    }
+    for r in 0..8usize {
+        v_rows[r][8 + r] = 1.0;
+    }
+    let gqa_syn = GqaPointerLayer::try_new(
+        5,
+        d_syn,
+        2,
+        2,
+        head_dim,
+        rotary_dim,
+        vec![1.0; d_syn],
+        vec![1.0; head_dim],
+        vec![1.0; head_dim],
+        StateMatrix::from_rows("q_syn", &q_rows).unwrap(),
+        StateMatrix::from_rows("k_syn", &k_rows).unwrap(),
+        StateMatrix::from_rows("v_syn", &v_rows).unwrap(),
+    )
+    .unwrap();
+    let codebook_syn = NoPe16Codebook::synthesize(&gqa_syn, &[0], Some(&wu_syn)).unwrap();
+    let tag = NoPeTag16::from_schema_column("invoices", SqlColType4b::Decimal, PkFkRole4b::ForeignKey);
+    let nope_win = GqaWindow::new(LayerIndex::new(4), LayerIndex::new(5)).unwrap();
+    let nope_syn = DiagonalSynapse::try_new(
+        LayerIndex::new(4),
+        SynapsePhaseCoord::PrefillSchema,
+        LayerIndex::new(4),
+        SynapsePhaseCoord::ModePayload(Mode::Read),
+        SynapseTransport::AssociativeNoPE16 {
+            tag_bits: tag,
+            window: nope_win,
+            copy_heads: NonEmptyHeads::try_new([0]).unwrap(),
+        },
+        angle,
+    )
+    .unwrap();
+    let lowered_nope = nope_syn
+        .lower(
+            SynapseLoweringInput::AssociativeNoPE16 {
+                stamp_locus: Locus::new(),
+                query_locus: Locus::new(),
+                codebook: &codebook_syn,
+                downstream_effector: None,
+            },
+            "schema_fk",
+        )
+        .unwrap();
+    match &lowered_nope {
+        LoweredSynapsePlan::AssociativeNoPE16 { circuit, route } => {
+            let leaves = circuit.leaves();
+            assert_eq!(leaves.len(), 2);
+            assert!(matches!(leaves[0].organ(), Organ::ResidualRotation { .. }));
+            assert!(matches!(
+                leaves[1].organ(),
+                Organ::SubmergedPointer {
+                    window,
+                    actuation: PointerActuation::GazePull { passthrough_delta, .. },
+                    ..
+                } if *window == nope_win && passthrough_delta == &route.passthrough_delta
+            ));
+            assert_eq!(route.key_stamp_dir, codebook_syn.encode_key_stamp(tag).unwrap());
+            assert_eq!(route.query_selector_dir, codebook_syn.encode_query_selector(tag).unwrap());
+            assert!(wu_syn.leakage_norm(&route.key_stamp_dir) <= 1e-12);
+            assert!(wu_syn.leakage_norm(&route.query_selector_dir) <= 1e-12);
+        }
+        other => panic!("expected AssociativeNoPE16 plan, got {other:?}"),
+    }
 
     // Verify `DeltaNetGateLayer::rank_idle_retention_heads` ranks low idle `alpha_h` as flush and high as lock:
     let zero_proj = StateMatrix::from_rows("z4", &vec![vec![0.0; 16]; 4]).unwrap();
@@ -1151,4 +1336,205 @@ fn diagonal_synapse_validates_space_time_and_reconnected_organs_register() {
     ev.stages.insert("dn_scrub".into(), Vec::new());
     ev.stages.insert("plan_read_parrot_cloak".into(), Vec::new());
     assert!(alloc.allocated_wires.iter().all(|w| registered_leaf(&ev, w)));
+}
+
+
+#[test]
+fn standalone_physical_emit_populates_wu_top_basis_from_installed_checkpoint() -> anyhow::Result<()> {
+    use portia_arch::{
+        model_identity::compute_snapshot_compatibility_key,
+        wire::deployment::InstalledSubstrate,
+    };
+    use portia_compiler::cartridge_compile::category_v2::physical::CategoryCircuitEvidence;
+    use portia_compiler::ir::lowered_plan::StaticPlacementMode;
+    use safetensors::{
+        tensor::{serialize_to_file, TensorView},
+        Dtype,
+    };
+
+    let d = 32usize;
+    let wu_cols = 4usize; // d/8 == 4 on coords 0..4
+    let w_u_top = canonical_basis_subspace("wu_phys_4", d, 0..wu_cols);
+
+    let tmp = tempfile::tempdir()?;
+    let ckpt = tmp.path().join("ckpt_phys");
+    std::fs::create_dir_all(&ckpt)?;
+    std::fs::write(
+        ckpt.join("config.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "model_type": "qwen3_5_text",
+            "hidden_size": d,
+            "intermediate_size": 64,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 16,
+            "partial_rotary_factor": 0.25,
+            "vocab_size": 16,
+            "tie_word_embeddings": false,
+            "layer_types": ["full_attention", "full_attention", "full_attention", "full_attention"]
+        }))?,
+    )?;
+    std::fs::write(
+        ckpt.join("tokenizer.json"),
+        br#"{"version":"1.0","model":{"type":"WordLevel","unk_token":"[UNK]","vocab":{"[UNK]":0}},"pre_tokenizer":{"type":"WhitespaceSplit"}}"#,
+    )?;
+
+    let mut lm_bytes = Vec::with_capacity(16 * d * 2);
+    for v_idx in 0..16usize {
+        for c in 0..d {
+            let val = if c == (v_idx % wu_cols) { 8.0_f32 } else { 0.0_f32 };
+            lm_bytes.extend_from_slice(&bf16::from_f32(val).to_le_bytes());
+        }
+    }
+    let zero_norm_1p: Vec<u8> = (0..d).flat_map(|_| bf16::from_f32(0.0).to_le_bytes()).collect();
+    let zero_hd_norm_1p: Vec<u8> = (0..16).flat_map(|_| bf16::from_f32(0.0).to_le_bytes()).collect();
+    let embed_bytes = vec![0u8; 16 * d * 2];
+
+    // Layer 2 GQA with InterleavedOutputGate (`2 * 2 * 16 = 64` rows), where `W_Q_gate` mixes
+    // lexical `coord 0` (`∈ W_U_top`) AND posture `coord 12` (`∈ ker(W_U_top)`):
+    let mut q_bytes = Vec::with_capacity(64 * d * 2);
+    for r in 0..64usize {
+        let head = r / 32;
+        let in_head = r % 32;
+        for c in 0..d {
+            let val = if in_head < 16 {
+                // W_Q passthrough (4..16) for head 0 reads `coord 8 + (in_head - 4)`
+                if head == 0 && in_head >= 4 && c == 8 + (in_head - 4) { 2.0 } else if head == 1 && in_head >= 4 && c == 20 && in_head == 4 { 0.5 } else { 0.0 }
+            } else {
+                // W_Q_gate (16..32): deliberate lexical `coord 0` + clean `coord 12 + head`!
+                if c == 0 { 3.0 } else if c == 12 + head { 2.5 } else { 0.0 }
+            };
+            q_bytes.extend_from_slice(&bf16::from_f32(val).to_le_bytes());
+        }
+    }
+    let mut k_bytes = Vec::with_capacity(32 * d * 2);
+    for r in 0..32usize {
+        let head = r / 16;
+        let in_head = r % 16;
+        for c in 0..d {
+            let val = if head == 0 && in_head >= 4 && c == 8 + (in_head - 4) { 2.0 } else { 0.0 };
+            k_bytes.extend_from_slice(&bf16::from_f32(val).to_le_bytes());
+        }
+    }
+    let v_bytes = vec![0u8; 32 * d * 2];
+
+    serialize_to_file(
+        [
+            ("model.embed_tokens.weight", TensorView::new(Dtype::BF16, vec![16, d], &embed_bytes)?),
+            ("lm_head.weight", TensorView::new(Dtype::BF16, vec![16, d], &lm_bytes)?),
+            ("model.norm.weight", TensorView::new(Dtype::BF16, vec![d], &zero_norm_1p)?),
+            ("model.layers.2.input_layernorm.weight", TensorView::new(Dtype::BF16, vec![d], &zero_norm_1p)?),
+            ("model.layers.2.self_attn.q_norm.weight", TensorView::new(Dtype::BF16, vec![16], &zero_hd_norm_1p)?),
+            ("model.layers.2.self_attn.k_norm.weight", TensorView::new(Dtype::BF16, vec![16], &zero_hd_norm_1p)?),
+            ("model.layers.2.self_attn.q_proj.weight", TensorView::new(Dtype::BF16, vec![64, d], &q_bytes)?),
+            ("model.layers.2.self_attn.k_proj.weight", TensorView::new(Dtype::BF16, vec![32, d], &k_bytes)?),
+            ("model.layers.2.self_attn.v_proj.weight", TensorView::new(Dtype::BF16, vec![32, d], &v_bytes)?),
+        ],
+        None,
+        &ckpt.join("model.safetensors"),
+    )?;
+
+    let installed = InstalledSubstrate::read(&ckpt)?;
+    let family = "Qwen/Qwen3.5-0.8B-Base";
+    let topology = PlanTopologyWitness {
+        compatibility: compute_snapshot_compatibility_key(&ckpt, Some(family), ComputeDtype::Bfloat16, None)?,
+        rmsnorm_convention: RmsNormWeightConvention::OnePlusOffset,
+        query_layout: QueryLayout::InterleavedOutputGate,
+        layer_attention_kinds: vec![LayerAttentionKind::FullGqa; 4],
+        tie_word_embeddings: false,
+        passthrough_rotary_dim: 12,
+    };
+
+    let circuit = Locus::new()
+        .drives(Organ::SubmergedPointer {
+            window: GqaWindow::new(LayerIndex::new(1), LayerIndex::new(2))?,
+            actuation: PointerActuation::AutoCloakCopyHeads { max_heads: 1 },
+            angle: ChordalAngleRad::new(0.10),
+        })
+        .named("cloak_copy");
+
+    let mut on_row = vec![0.0; d];
+    on_row[24] = 16.0;
+    let mut off_row = vec![0.0; d];
+    off_row[25] = 16.0;
+    let mut res_row = vec![0.0; d];
+    res_row[26] = 20.0;
+    let mut mats: BTreeMap<String, Vec<Vec<f64>>> = BTreeMap::new();
+    mats.insert("cloak.on".into(), vec![on_row; 4]);
+    mats.insert("cloak.res".into(), vec![res_row; 4]);
+    mats.insert("cloak.off".into(), vec![off_row; 8]);
+    let sidecar = tmp.path().join("phys.safetensors");
+    write_f64_row_matrices_sidecar(
+        &sidecar,
+        &mats.iter().map(|(k, v)| (k.clone(), v.as_slice())).collect(),
+    )?;
+    let (binding, _) = bind_and_verify_activation_sidecar(&sidecar, None, None)?;
+
+    let declared = LoweredCircuitPlan {
+        schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.into(),
+        placement: CircuitPlacementKind::StaticHfSafetensors {
+            static_mode: StaticPlacementMode::WidenedMlp { widened_slots: 2 },
+        },
+        domain_spec: CircuitDomainSpec::CategoryDiscourse {
+            stratum_filter: None,
+            require_exact_bf16_zero: false,
+        },
+        topology: Some(topology),
+        fitting: None,
+        bank_routing: None,
+        capture_stages: circuit.capture_plan()?.stages,
+        circuit: Some(circuit),
+        sidecar_bindings: vec![binding],
+    };
+
+    let spec = CategoryV2CompileInputSpec {
+        options: CategoryCompileOptions {
+            write_scale: 0.25,
+            model_family: Some(family.into()),
+            checkpoint_revision: Some("rev-phys".into()),
+            base_intermediate_size: Some(installed.base_intermediate_size),
+            widened_slots: Some(2),
+            activations_safetensors: Some("phys.safetensors".into()),
+            slot_obligations: vec![CategorySlotObligationSpec {
+                obligation_id: "cloak_copy".into(),
+                layer_idx: 1,
+                physical_capture: Some(CategoryCircuitEvidence {
+                    on_cursor_pre_mlp: "cloak.on".into(),
+                    pivot_residuals: "cloak.res".into(),
+                    target_direction: None,
+                    off_cursor_pre_mlp: "cloak.off".into(),
+                    captured_after_layers: BTreeSet::new(),
+                    polarities: Vec::new(),
+                    passed_twin_pre_mlp: None,
+                    passed_twin_residuals: None,
+                    headwind: None,
+                    margin_assist: None,
+                }),
+                ..Default::default()
+            }],
+            fit_evidence: FitEvidence {
+                installed_substrate_sha256: Some(installed.sha256),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        plan: PlanInput::Inline(declared),
+    };
+    let in_path = tmp.path().join("phys_input.json");
+    std::fs::write(&in_path, serde_json::to_vec(&spec)?)?;
+
+    let realized = realize_native_category(
+        &in_path,
+        TargetReadoutPolicy::ProductionCheckpointOnly,
+        Some(&ckpt),
+    )?;
+    let entry = &realized.manifest.permanent_static[&LayerIndex::new(1)][0];
+    assert_eq!(entry.slot_span(), 2);
+    let leak_f = frobenius_wu_leak(&w_u_top, &entry.w_down);
+    assert!(
+        leak_f <= 1e-6,
+        "standalone physical::emit must populate w_u_top_basis (got leak {leak_f:.3e})"
+    );
+    Ok(())
 }

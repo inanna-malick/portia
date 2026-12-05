@@ -264,13 +264,15 @@ pub(super) fn emit_widened_sham_c1_manifest(
     spec: &CategoryCompileOptions,
     is_qwen3_vocab: bool,
     q_protected: Option<&OrthonormalSubspace>,
+    w_u_top_basis: Option<&OrthonormalSubspace>,
     compiled: &[CompiledObligationRecord],
     sham_out: &Path,
 ) -> Result<NativeControlArtifact> {
-    let ob_gate_bases: Vec<Option<&OrthonormalSubspace>> = compiled
+    let mut ob_gate_bases: Vec<Option<&OrthonormalSubspace>> = compiled
         .iter()
         .map(|rec| rec.solver_opts.q_protected_gate.as_ref())
         .collect();
+    ob_gate_bases.push(w_u_top_basis);
     let merged_q_prot = merge_protection_subspaces(hidden_dim, q_protected, &ob_gate_bases)?;
     let eff_q_prot = merged_q_prot.as_ref().or(q_protected);
 
@@ -374,13 +376,15 @@ pub(super) fn emit_widened_slot_ablations(
             )
         })?;
         let mut zeroed = false;
+        let ab_span = if rec.stance_sod_pair.is_some() { 2usize } else { 1usize };
         for e in entries_mut.iter_mut() {
-            if physical_slot >= e.slot_lo && physical_slot < e.slot_hi {
-                let s = physical_slot - e.slot_lo;
-                e.w_gate[s].fill(0.0);
-                e.w_up[s].fill(0.0);
-                for wd_row in &mut e.w_down {
-                    wd_row[s] = 0.0;
+            if physical_slot >= e.slot_lo && physical_slot + ab_span <= e.slot_hi {
+                for s in (physical_slot - e.slot_lo)..(physical_slot - e.slot_lo + ab_span) {
+                    e.w_gate[s].fill(0.0);
+                    e.w_up[s].fill(0.0);
+                    for wd_row in &mut e.w_down {
+                        wd_row[s] = 0.0;
+                    }
                 }
                 zeroed = true;
                 break;

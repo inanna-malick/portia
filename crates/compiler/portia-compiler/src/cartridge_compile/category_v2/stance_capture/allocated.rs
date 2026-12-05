@@ -1,7 +1,7 @@
 //! Realize measured contrastive stances at the addresses of a complete mixed program.
 use super::super::{
     resolve_stance_obligations,
-    slot_fit::{build_bisimulation_receipt, compile_obligation_records, summarize_dev_neg_audits},
+    slot_fit::{build_bisimulation_receipt, compile_obligation_records, realize_and_audit_stance_sod_pair, summarize_dev_neg_audits},
     spec::{
         fold_obligation_inline_fit_vectors_into_sidecar_receipt, hydrate_top_level_geometry,
         BoundCapture,
@@ -22,7 +22,6 @@ use crate::{
     wire::{CompiledSlotBf16, WireCartridgeHeader, WireCartridgeManifestJson, WireSlotEntryJson},
 };
 use anyhow::{bail, ensure, Context, Result};
-use half::bf16;
 use portia_core::{LayerIndex, MountPolicy};
 use std::{collections::BTreeSet, path::Path};
 
@@ -142,22 +141,47 @@ fn allocated_stance_pair_entry(
     )?)
 }
 
-fn load_checkpoint_wu_top(
+pub(in super::super) fn load_checkpoint_wu_top(
     installed: Option<&Path>,
     d_expected: usize,
+    allow_synthetic_fixture: bool,
 ) -> Result<Option<crate::numerics::OrthonormalSubspace>> {
     use crate::numerics::checkpoint::{io, qwen_config::QwenCheckpointConfig, wu_svd};
     let Some(dir) = installed else {
         return Ok(None);
     };
-    let Ok(cfg) = QwenCheckpointConfig::from_checkpoint_dir(dir) else {
-        return Ok(None);
-    };
-    if cfg.num_hidden_layers <= 1 || cfg.d_model != d_expected {
+    if allow_synthetic_fixture && !dir.join("config.json").is_file() {
         return Ok(None);
     }
-    let Ok(layout) = io::resolve_checkpoint_layout(dir, &cfg) else {
+    let cfg = match QwenCheckpointConfig::from_checkpoint_dir(dir) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            if allow_synthetic_fixture {
+                return Ok(None);
+            }
+            return Err(err.into());
+        }
+    };
+    if cfg.d_model != d_expected {
+        if allow_synthetic_fixture {
+            return Ok(None);
+        }
+        bail!(
+            "installed checkpoint hidden_size ({}) disagrees with stance hidden_dim ({d_expected})",
+            cfg.d_model
+        );
+    }
+    if cfg.num_hidden_layers <= 1 {
         return Ok(None);
+    }
+    let layout = match io::resolve_checkpoint_layout(dir, &cfg) {
+        Ok(layout) => layout,
+        Err(err) => {
+            if allow_synthetic_fixture {
+                return Ok(None);
+            }
+            return Err(err.into());
+        }
     };
     let wu_rank = 96.min((cfg.d_model / 8).max(1));
     Ok(Some(
@@ -169,68 +193,6 @@ fn load_checkpoint_wu_top(
         )?
         .with_all_priority(),
     ))
-}
-
-fn build_stance_sod_pair(
-    record: &super::super::slot_fit::CompiledObligationRecord,
-    q_forb: Option<&crate::numerics::OrthonormalSubspace>,
-) -> Result<(CompiledSlotBf16, CompiledSlotBf16)> {
-    use crate::numerics::sod::{
-        quantize_and_polish_bf16_nullspace, ChordalAngleRad, StiefelChordalFrame,
-    };
-    use crate::solvers::conic::carrier::eval_bf16_silu;
-    let res_mat = if !record.obligation.stance_raw_residuals.is_empty() {
-        StateMatrix::from_rows("stance_raw_residuals", &record.obligation.stance_raw_residuals)?
-    } else {
-        record.on_cal_mat.clone()
-    };
-    let angle = ChordalAngleRad::try_new(record.write_scale)?;
-    let q_all = q_forb.filter(|q| q.rank() > 0).map(|q| q.clone().with_all_priority());
-    let frame = StiefelChordalFrame::construct(
-        &record.obligation.obligation_id,
-        &res_mat,
-        &record.conditioned_dir,
-        angle,
-        q_all.as_ref(),
-    )?;
-    let d = record.slot.hidden_dim();
-    let mut sum_act = 0.0_f64;
-    for r in 0..record.on_cal_mat.nrows() {
-        let row = record.on_cal_mat.row(r);
-        let mut g = 0.0_f64;
-        let mut u = 0.0_f64;
-        for j in 0..d {
-            let x = bf16::from_f64(row[j]).to_f64();
-            g += record.slot.w_gate[j].to_f64() * x;
-            u += record.slot.w_up[j].to_f64() * x;
-        }
-        let silu = eval_bf16_silu(bf16::from_f64(g)).to_f64();
-        let prod = bf16::from_f64(silu * bf16::from_f64(u).to_f64()).to_f64();
-        sum_act += prod;
-    }
-    let mean_act = sum_act / (record.on_cal_mat.nrows().max(1) as f64);
-    ensure!(
-        mean_act.is_finite() && mean_act > 1e-6,
-        "stance carrier `{}` produced non-positive mean activation {mean_act}",
-        record.obligation.obligation_id
-    );
-    let w_down_rad = frame.scaled_radial_down(mean_act);
-    let w_down_tan = frame.scaled_tangential_down(mean_act);
-    let rad_bf16 = quantize_and_polish_bf16_nullspace(&w_down_rad, q_all.as_ref(), 6);
-    let tan_bf16 = quantize_and_polish_bf16_nullspace(&w_down_tan, q_all.as_ref(), 6);
-    let radial = CompiledSlotBf16 {
-        slot_offset: 0,
-        w_gate: record.slot.w_gate.clone(),
-        w_up: record.slot.w_up.clone(),
-        w_down: rad_bf16,
-    };
-    let tangential = CompiledSlotBf16 {
-        slot_offset: 1,
-        w_gate: record.slot.w_gate.clone(),
-        w_up: record.slot.w_up.clone(),
-        w_down: tan_bf16,
-    };
-    Ok((radial, tangential))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -295,31 +257,15 @@ pub(in super::super) fn realize_allocated_stances<D: crate::ir::lowered_plan::Pl
         &obligations,
         Some(&capture.matrices),
     )?;
-    if let Some(q_wu) = load_checkpoint_wu_top(installed, geometry.hidden_dim)? {
-        let mut union_rows = Vec::new();
-        for c in 0..q_wu.rank() {
-            union_rows.push(q_wu.basis_col(c).to_vec());
-        }
-        if let Some(ref existing) = geometry.q_protected {
-            for c in 0..existing.rank() {
-                union_rows.push(existing.basis_col(c).to_vec());
-            }
-        }
-        let um = StateMatrix::from_rows("stance_q_union_wu_top", &union_rows)?;
-        let max_rank = union_rows.len().min(geometry.hidden_dim.saturating_sub(2).max(1));
-        geometry.q_protected = Some(
-            crate::numerics::OrthonormalSubspace::from_row_space_svd(
-                "stance_q_union_wu_top",
-                &um,
-                1e-7,
-                max_rank,
-            )?
-            .with_all_priority(),
-        );
-    } else if let Some(existing) = geometry.q_protected.take() {
+    geometry.w_u_top_basis = load_checkpoint_wu_top(
+        installed,
+        geometry.hidden_dim,
+        options.allow_synthetic_fixture_targets,
+    )?;
+    if let Some(existing) = geometry.q_protected.take() {
         geometry.q_protected = Some(existing.with_all_priority());
     }
-    let (compiled, exact_zero) = compile_obligation_records(
+    let (mut compiled, _) = compile_obligation_records(
         options,
         &geometry,
         Some(&capture.matrices),
@@ -327,6 +273,18 @@ pub(in super::super) fn realize_allocated_stances<D: crate::ir::lowered_plan::Pl
         stance_gate_rows,
         dom_exact_zero,
     )?;
+    ensure!(
+        compiled.iter().all(|c| c.dev_neg_mat.is_some()),
+        "stance lacks protected held-out BF16 rows"
+    );
+    let mut deployed_pairs = Vec::with_capacity(compiled.len());
+    for record in &mut compiled {
+        deployed_pairs.push(realize_and_audit_stance_sod_pair(
+            record,
+            geometry.q_protected.as_ref(),
+        )?);
+    }
+    let exact_zero = compiled.iter().all(|c| c.req_exact_zero && c.audit.exact_zero_ok);
     let audits: Vec<_> = compiled.iter().map(|c| c.audit.clone()).collect();
     let dev_neg = summarize_dev_neg_audits(&audits);
     let neg_rows = compiled
@@ -336,10 +294,6 @@ pub(in super::super) fn realize_allocated_stances<D: crate::ir::lowered_plan::Pl
                 + c.dev_neg_mat.as_ref().map_or(0, StateMatrix::nrows)
         })
         .sum();
-    ensure!(
-        compiled.iter().all(|c| c.dev_neg_mat.is_some()),
-        "stance lacks protected held-out BF16 rows"
-    );
     let receipt = build_bisimulation_receipt(geometry.hidden_dim, &audits, neg_rows);
     let bisimulation_holds = receipt.bisimulation_holds();
     let mut manifest = WireCartridgeManifestJson {
@@ -357,10 +311,8 @@ pub(in super::super) fn realize_allocated_stances<D: crate::ir::lowered_plan::Pl
         bisimulation_receipt: Some(receipt),
         ..Default::default()
     };
-    for (id, record) in ids.into_iter().zip(compiled) {
+    for (id, (radial_slot, tangential_slot)) in ids.into_iter().zip(deployed_pairs) {
         let group = &prepared.allocation.coalesced_groups[id];
-        let (radial_slot, tangential_slot) =
-            build_stance_sod_pair(&record, geometry.q_protected.as_ref())?;
         let entry = allocated_stance_pair_entry(
             radial_slot,
             tangential_slot,

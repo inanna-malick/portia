@@ -47,7 +47,8 @@ pub use ir::{
     HeadPartition, HostSpan, KeySpanLocus, Locus, LoweredCircuitPlan, ModeGrammarBinding,
     NonEmptyHeads, Organ, PlanTopologyWitness, PointerActuation, SidecarBindingReceipt, Sign,
     StaticPlacementMode, TriggerHandle, WireLeaf, IrBindings, IrDocument, CIRCUIT_PLAN_V2_SCHEMA_VERSION,
-    BallastSlotPlan, DiagonalSynapse, NoPeTag16, PkFkRole4b, SqlColType4b, SynapsePhaseCoord, SynapseTransport,
+    BallastSlotPlan, DiagonalSynapse, LoweredBallastLatch, LoweredNoPe16Route, LoweredSynapsePlan,
+    NoPeTag16, PkFkRole4b, SqlColType4b, SynapseLoweringInput, SynapsePhaseCoord, SynapseTransport,
 };
 pub use lowering::{
     compile_circuit, compile_circuit_staged, compile_circuit_staged_with_profile, compile_scoped_circuit, AxisCapture, CaptureRegistry,

@@ -625,3 +625,103 @@ fn stock_pass_stem_protection_and_norm_gram_whitening_eliminate_elblocked_outlie
     assert_eq!(stock_zf, 1.0);
     assert!(stock_mg <= -100.0);
 }
+
+
+#[test]
+fn dynamic_bank_activates_continuation_preserve_when_wu_top_down_is_loaded() {
+    use crate::solvers::conic::scale::{build_continuation_preserve_gate, nullspace_slack_budget};
+    use portia_core::{CartridgeBank, MountPolicy};
+
+    let d = 64usize;
+    // Top W_U subspace spans coords 0..8:
+    let wu_rows: Vec<Vec<f64>> = (0..8)
+        .map(|c| {
+            let mut r = vec![0.0; d];
+            r[c] = 1.0;
+            r
+        })
+        .collect();
+    let w_u_top = OrthonormalSubspace::from_row_space_svd(
+        "wu_top_8",
+        &StateMatrix::from_rows("wu_top_8", &wu_rows).unwrap(),
+        1e-9,
+        8,
+    )
+    .unwrap()
+    .with_all_priority();
+
+    // Positive vs negative separation sits ONLY on coord 0 (INSIDE W_U_top!),
+    // which would fail (`InfeasibleDiode`) if `w_u_top` were placed on `w_gate`!
+    let on_rows: Vec<Vec<f64>> = (0..6)
+        .map(|i| {
+            let mut r = vec![0.0; d];
+            r[0] = 20.0 + (i as f64) * 0.2;
+            r[16] = 10.0;
+            r
+        })
+        .collect();
+    // 16 off-cursor rows with strong centered continuation variance along coord 20:
+    let off_rows: Vec<Vec<f64>> = (0..16)
+        .map(|i| {
+            let mut r = vec![0.0; d];
+            r[0] = -18.0;
+            r[16] = 10.0;
+            let phase = (i as f64) - 7.5;
+            r[20] = phase * 6.0;
+            r[21] = if i % 2 == 0 { 8.0 } else { -8.0 };
+            r
+        })
+        .collect();
+
+    let fit_mat = StateMatrix::from_rows("on_dyn", &on_rows).unwrap();
+    let off_mat = StateMatrix::from_rows("off_dyn", &off_rows).unwrap();
+    let q_cont = build_continuation_preserve_gate(&fit_mat, &off_mat, (d / 8).clamp(1, 16))
+        .unwrap()
+        .expect("16-row off cloud must produce non-empty continuation preserve basis");
+    assert!(q_cont.rank() >= 1);
+
+    // Target readout mixes lexical coord 1 (in W_U_top) and internal posture coord 32:
+    let mut raw_dir = vec![0.0; d];
+    raw_dir[1] = 0.8;
+    raw_dir[32] = 0.6;
+    let unit_dir = normalize_unit_vec(&raw_dir).unwrap();
+
+    let opts = CategorySlotSolverOptions {
+        mount_policy: MountPolicy::DynamicBank(CartridgeBank::ThinkingStance),
+        w_u_top_down: Some(w_u_top.clone()),
+        ..Default::default()
+    };
+    let (slot, audit) = compile_one_category_slot_with_options(
+        "dyn_stance_test",
+        0,
+        None,
+        &fit_mat,
+        Some(&off_mat),
+        None,
+        Some(&off_mat),
+        &unit_dir,
+        0.10,
+        false,
+        None,
+        &opts,
+    )
+    .expect("DynamicBank slot must separate on coord 0 while activating dyn_preserve");
+
+    assert_eq!(
+        audit.continuation_preserve_gate_rank,
+        q_cont.rank(),
+        "dyn_preserve must activate on DynamicBank even when W_U_top is loaded"
+    );
+    let wg_f64: Vec<f64> = slot.w_gate.iter().map(|v| v.to_f64()).collect();
+    let slack = nullspace_slack_budget(d, 0.25);
+    let cont_leak = q_cont.leakage_norm(&wg_f64);
+    assert!(
+        cont_leak <= slack + 2e-2,
+        "w_gate continuation leak {cont_leak:.4} exceeded BoundedSocSlack budget {slack:.4}"
+    );
+    let wd_f64: Vec<f64> = slot.w_down.iter().map(|v| v.to_f64()).collect();
+    assert!(
+        w_u_top.leakage_norm(&wd_f64) <= 1e-6,
+        "w_down must remain strictly in ker(W_U_top)"
+    );
+}

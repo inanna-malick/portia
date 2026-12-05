@@ -241,7 +241,9 @@ pub(super) struct SlotPostBf16Audit {
     pub dev_neg_max_gate_bf16: Option<f64>,
     pub dev_neg_max_leak_l2_bf16: Option<f64>,
     pub dev_neg_exact_zero_fraction: Option<f64>,
-    pub post_bf16_forbidden_leak: Option<f64>,
+    pub post_bf16_forbidden_leak_rad: Option<f64>,
+    pub post_bf16_forbidden_leak_tan: Option<f64>,
+    pub continuation_preserve_gate_rank: usize,
     pub exact_zero_ok: bool,
 }
 
@@ -252,6 +254,7 @@ pub(super) struct CategorySlotSolverOptions {
     pub min_positive_gate_margin: Option<f64>,
     pub universal_positive_w_up_carrier: bool,
     pub q_protected_gate: Option<OrthonormalSubspace>,
+    pub w_u_top_down: Option<OrthonormalSubspace>,
     pub gate_nuisance_cov_rows: Vec<Vec<f64>>,
     pub gate_gamma_nuisance: f64,
 }
@@ -264,6 +267,7 @@ impl Default for CategorySlotSolverOptions {
             min_positive_gate_margin: None,
             universal_positive_w_up_carrier: false,
             q_protected_gate: None,
+            w_u_top_down: None,
             gate_nuisance_cov_rows: Vec::new(),
             gate_gamma_nuisance: 0.0,
         }
@@ -287,6 +291,7 @@ pub(super) struct CompiledObligationRecord {
     pub write_scale: f64,
     pub solver_opts: CategorySlotSolverOptions,
     pub mean_pos_firing: f64,
+    pub stance_sod_pair: Option<(CompiledSlotBf16, CompiledSlotBf16)>,
 }
 
 /// Condition `raw_readout` against weighted `CalibrationFit` sibling midpoint covariance `G_pair`
@@ -458,8 +463,8 @@ fn eval_deployed_bf16_positive_audit(
 
 mod fit;
 pub(super) use fit::{
-    build_bisimulation_receipt, compile_one_category_slot_with_options, stack_state_matrices,
-    summarize_dev_neg_audits,
+    build_bisimulation_receipt, compile_one_category_slot_with_options,
+    realize_and_audit_stance_sod_pair, stack_state_matrices, summarize_dev_neg_audits,
 };
 
 mod assemble;

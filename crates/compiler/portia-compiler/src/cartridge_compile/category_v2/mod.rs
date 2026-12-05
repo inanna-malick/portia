@@ -50,7 +50,8 @@ use native_replace::{
 };
 use portia_core::{LayerIndex, MountPolicy, WireBankKey};
 use slot_fit::{
-    build_bisimulation_receipt, compile_obligation_records, summarize_dev_neg_audits,
+    build_bisimulation_receipt, compile_obligation_records, realize_and_audit_stance_sod_pair,
+    summarize_dev_neg_audits,
     CompiledObligationRecord, SlotPostBf16Audit,
 };
 use spec::{
@@ -268,22 +269,29 @@ fn emit_widened_or_dynamic_bundle(
     let mut obligation_physical_slots = Vec::with_capacity(compiled.len());
 
     for rec in compiled {
+        let slot_span = if rec.stance_sod_pair.is_some() { 2usize } else { 1usize };
         let rel = {
             let e = next_by_l.entry(rec.obligation.layer_idx).or_insert(0usize);
             let v = *e;
-            *e += 1;
+            *e += slot_span;
             v
         };
-        if rel >= ws {
+        if rel.saturating_add(slot_span) > ws {
             bail!(
                 "widened slot capacity {ws} exhausted at layer {}",
                 rec.obligation.layer_idx
             );
         }
         obligation_physical_slots.push(base_inter + rel);
-        let mut sb = rec.slot.clone();
-        sb.slot_offset = rel;
-        let entry = WireSlotEntryJson::from_contiguous_slots(&[sb], base_inter)?;
+        let entry = if let Some((mut rad, mut tan)) = rec.stance_sod_pair.clone() {
+            rad.slot_offset = rel;
+            tan.slot_offset = rel + 1;
+            WireSlotEntryJson::from_contiguous_slots(&[rad, tan], base_inter)?
+        } else {
+            let mut sb = rec.slot.clone();
+            sb.slot_offset = rel;
+            WireSlotEntryJson::from_contiguous_slots(&[sb], base_inter)?
+        };
         let lk = LayerIndex::new(rec.obligation.layer_idx);
         match rec
             .obligation
@@ -350,6 +358,7 @@ fn emit_widened_or_dynamic_bundle(
             spec,
             is_qwen3_vocab,
             geom.q_protected.as_ref(),
+            geom.w_u_top_basis.as_ref(),
             compiled,
             so,
         )?)
@@ -440,7 +449,7 @@ pub fn realize_native_category(
     let installed_width = if installed.is_some() || !allow_synthetic {
         Some(verify_installed_category(&spec, plan.lowered(), installed.context("native realization requires an installed checkpoint")?)?)
     } else { None };
-    let mut candidate = evaluate(input_json, &raw, spec, plan, allow_synthetic)?;
+    let mut candidate = evaluate(input_json, &raw, spec, plan, allow_synthetic, installed)?;
     anyhow::ensure!(installed_width.is_none_or(|width| width == candidate.manifest.base_intermediate_size), "native output width differs from installed checkpoint");
     use sha2::{Digest, Sha256};
     candidate.source_sha256 = format!("{:x}", Sha256::digest(raw.as_bytes()));
@@ -450,7 +459,7 @@ pub fn realize_native_category(
     Ok(candidate)
 }
 
-fn evaluate(input_json: &Path, raw: &str, spec: CategoryCompileOptions, plan: PlanInput, allow_synthetic: bool) -> Result<NativeRealization> {
+fn evaluate(input_json: &Path, raw: &str, spec: CategoryCompileOptions, plan: PlanInput, allow_synthetic: bool, installed: Option<&Path>) -> Result<NativeRealization> {
     let mut bound_plan = plan.lowered().clone();
     let placement_profile = if let Some(m) = &spec.placement_measurements {
         anyhow::ensure!(spec.checkpoint_revision.as_ref() == Some(&m.source.checkpoint_revision),
@@ -509,10 +518,17 @@ fn evaluate(input_json: &Path, raw: &str, spec: CategoryCompileOptions, plan: Pl
     let mut capture = bind_sidecar_if_present(input_json, &spec, plan)?;
     spec.validate_scoped_rows(capture.as_ref().map(|c| c.matrices.as_ref()))?;
 
-    if spec.slot_obligations.iter().any(|ob| ob.contrastive_stance.is_some()) {
-        anyhow::ensure!(matches!(plan.placement, CircuitPlacementKind::StaticHfSafetensors {
-            static_mode: StaticPlacementMode::WidenedMlp { .. }
-        }), "stance compilation requires static widened MLP placement");
+    let has_stance = spec.slot_obligations.iter().any(|ob| ob.contrastive_stance.is_some());
+    if has_stance {
+        anyhow::ensure!(
+            matches!(
+                plan.placement,
+                CircuitPlacementKind::StaticHfSafetensors {
+                    static_mode: StaticPlacementMode::WidenedMlp { widened_slots }
+                } if widened_slots >= 2
+            ),
+            "stance compilation requires static widened MLP placement with at least 2 widened slots"
+        );
     }
     if let CircuitPlacementKind::StaticHfSafetensors {
         static_mode: StaticPlacementMode::ZeroWidenIdentity { widened_slots },
@@ -549,6 +565,7 @@ fn evaluate(input_json: &Path, raw: &str, spec: CategoryCompileOptions, plan: Pl
                 placement_profile,
                 model_family,
                 None,
+                installed,
             );
         }
     } else if spec
@@ -569,7 +586,7 @@ fn evaluate(input_json: &Path, raw: &str, spec: CategoryCompileOptions, plan: Pl
     )?;
     let sc_mats = capture.as_ref().map(|capture| capture.matrices.as_ref());
     let sc_rcpt = capture.as_ref().map(|capture| &capture.receipt);
-    let geom = hydrate_top_level_geometry(
+    let mut geom = hydrate_top_level_geometry(
         &spec,
         plan,
         model_family.as_deref(),
@@ -577,8 +594,23 @@ fn evaluate(input_json: &Path, raw: &str, spec: CategoryCompileOptions, plan: Pl
         &obligations,
         sc_mats,
     )?;
-    let (compiled, exact_zero_all) =
+    if has_stance {
+        geom.w_u_top_basis = stance_capture::load_checkpoint_wu_top(
+            installed,
+            geom.hidden_dim,
+            allow_synthetic || spec.allow_synthetic_fixture_targets,
+        )?;
+    }
+    let (mut compiled, mut exact_zero_all) =
         compile_obligation_records(&spec, &geom, sc_mats, &obligations, &BTreeMap::new(), dom_exact_zero)?;
+    if has_stance {
+        for rec in &mut compiled {
+            if rec.obligation.contrastive_stance.is_some() {
+                let _ = realize_and_audit_stance_sod_pair(rec, geom.q_protected.as_ref())?;
+            }
+        }
+        exact_zero_all = compiled.iter().all(|c| c.req_exact_zero && c.audit.exact_zero_ok);
+    }
 
     let is_native = matches!(
         plan.placement,

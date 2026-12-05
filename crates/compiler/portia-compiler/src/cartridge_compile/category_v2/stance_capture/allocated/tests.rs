@@ -251,11 +251,36 @@ fn mixed_stance(routed: bool) -> anyhow::Result<()> {
     fs::create_dir(&checkpoint)?;
     fs::write(
         checkpoint.join("config.json"),
-        br#"{"model_type":"qwen3","intermediate_size":64}"#,
+        serde_json::to_vec(&serde_json::json!({
+            "model_type": "qwen3",
+            "hidden_size": 16,
+            "intermediate_size": 64,
+            "num_hidden_layers": 3,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 8,
+            "vocab_size": 16,
+            "tie_word_embeddings": false
+        }))?,
     )?;
     entry::install_tokenizer(&checkpoint)?;
+    let embed_bytes = vec![0u8; 16 * 16 * 2];
+    let mut lm_bytes = Vec::with_capacity(16 * 16 * 2);
+    for r in 0..16usize {
+        for c in 0..16usize {
+            let v = if c == 8 + (r % 8) { 4.0_f32 } else { 0.0_f32 };
+            lm_bytes.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
+        }
+    }
+    let norm_bytes: Vec<u8> = (0..16)
+        .flat_map(|_| bf16::from_f32(1.0).to_le_bytes())
+        .collect();
     serialize_to_file(
-        [("fixture", TensorView::new(Dtype::BF16, vec![1], &[0, 0])?)],
+        [
+            ("model.embed_tokens.weight", TensorView::new(Dtype::BF16, vec![16, 16], &embed_bytes)?),
+            ("lm_head.weight", TensorView::new(Dtype::BF16, vec![16, 16], &lm_bytes)?),
+            ("model.norm.weight", TensorView::new(Dtype::BF16, vec![16], &norm_bytes)?),
+        ],
         None,
         &checkpoint.join("model.safetensors"),
     )?;

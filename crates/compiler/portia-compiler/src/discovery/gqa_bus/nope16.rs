@@ -19,8 +19,10 @@ pub const NOPE16_BITS: usize = 16;
 pub struct NoPe16Codebook {
     pub gqa_layer: usize,
     pub hidden_dim: usize,
+    pub passthrough_dim: usize,
     pub key_rails: Vec<Vec<f64>>,
     pub query_rails: Vec<Vec<f64>>,
+    pub passthrough_rails: Vec<Vec<f64>>,
     pub key_forbidden: OrthonormalSubspace,
     pub query_forbidden: OrthonormalSubspace,
 }
@@ -82,6 +84,8 @@ impl NoPe16Codebook {
 
         let mut key_rails: Vec<Vec<f64>> = Vec::with_capacity(NOPE16_BITS);
         let mut query_rails: Vec<Vec<f64>> = Vec::with_capacity(NOPE16_BITS);
+        let mut passthrough_rails: Vec<Vec<f64>> = Vec::with_capacity(NOPE16_BITS);
+        let inv_heads = 1.0 / (copy_heads.len() as f64);
         for bit in 0..NOPE16_BITS {
             let mut k_col: Vec<f64> = (0..d).map(|j| v[(j, bit)]).collect();
             k_col = key_forbidden.project_out(&key_forbidden.project_out(&k_col));
@@ -95,12 +99,14 @@ impl NoPe16Codebook {
 
             let k_scaled: Vec<f64> = unit_k.iter().zip(&gqa.input_norm_scale).map(|(&x, &s)| x * s).collect();
             let mut q_raw = vec![0.0_f64; d];
+            let mut pass_mean = vec![0.0_f64; pass_d];
             for &h in copy_heads {
                 let kv_h = h / grp;
                 let r0 = kv_h * gqa.head_dim + gqa.rotary_dim;
                 let pass_sig: Vec<f64> = (0..pass_d)
                     .map(|p| dot_f64(gqa.w_k_proj.row(r0 + p), &k_scaled) * gqa.k_norm_scale[gqa.rotary_dim + p])
                     .collect();
+                for (dst, &ps) in pass_mean.iter_mut().zip(&pass_sig) { *dst += inv_heads * ps; }
                 let pb_q = gqa.pullback_query_passthrough(h, &pass_sig);
                 for (dst, &qv) in q_raw.iter_mut().zip(&pb_q) { *dst += qv; }
             }
@@ -110,9 +116,19 @@ impl NoPe16Codebook {
             })?;
             key_rails.push(unit_k);
             query_rails.push(unit_q);
+            passthrough_rails.push(pass_mean);
         }
 
-        Ok(Self { gqa_layer: gqa.layer_idx, hidden_dim: d, key_rails, query_rails, key_forbidden, query_forbidden })
+        Ok(Self {
+            gqa_layer: gqa.layer_idx,
+            hidden_dim: d,
+            passthrough_dim: pass_d,
+            key_rails,
+            query_rails,
+            passthrough_rails,
+            key_forbidden,
+            query_forbidden,
+        })
     }
 
     pub fn encode_key_stamp(&self, tag: NoPeTag16) -> Result<Vec<f64>, V2CompilerError> {
@@ -142,6 +158,20 @@ impl NoPe16Codebook {
     pub fn encode_key_stamp_bf16(&self, tag: NoPeTag16) -> Result<Vec<bf16>, V2CompilerError> {
         let f64_vec = self.encode_key_stamp(tag)?;
         Ok(quantize_and_polish_bf16_nullspace(&f64_vec, Some(&self.key_forbidden), 6))
+    }
+
+    pub fn encode_passthrough_delta(&self, tag: NoPeTag16) -> Result<Vec<f64>, V2CompilerError> {
+        let mut sum = vec![0.0_f64; self.passthrough_dim];
+        for bit in 0..NOPE16_BITS {
+            let sign = tag.bit_sign(bit) * 0.25;
+            for (dst, &pv) in sum.iter_mut().zip(&self.passthrough_rails[bit]) {
+                *dst += sign * pv;
+            }
+        }
+        normalize_unit_vec(&sum).ok_or_else(|| V2CompilerError::DegenerateProjectedTarget {
+            rule: format!("nope16_passthrough_{:04x}", tag.pack_u16()),
+            norm: l2_norm(&sum),
+        })
     }
 
     pub fn encode_query_selector_bf16(&self, tag: NoPeTag16) -> Result<Vec<bf16>, V2CompilerError> {

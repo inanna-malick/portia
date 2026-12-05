@@ -295,4 +295,4 @@ impl StanceCaptureInput {
 
 pub mod precommitment;
 mod allocated;
-pub(super) use allocated::realize_allocated_stances;
+pub(super) use allocated::{load_checkpoint_wu_top, realize_allocated_stances};

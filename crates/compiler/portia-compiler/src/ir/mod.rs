@@ -49,8 +49,8 @@ pub use organ::{
     SlotFootprint,
 };
 pub use synapse::{
-    BallastSlotPlan, DiagonalSynapse, NoPeTag16, PkFkRole4b, SqlColType4b, SynapsePhaseCoord,
-    SynapseTransport,
+    BallastSlotPlan, DiagonalSynapse, LoweredBallastLatch, LoweredNoPe16Route, LoweredSynapsePlan,
+    NoPeTag16, PkFkRole4b, SqlColType4b, SynapseLoweringInput, SynapsePhaseCoord, SynapseTransport,
 };
 
 use crate::error::V2CompilerError;
