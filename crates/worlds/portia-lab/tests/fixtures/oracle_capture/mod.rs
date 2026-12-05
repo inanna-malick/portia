@@ -512,6 +512,19 @@ for raw_line in sys.stdin:
                     top_ids = [200, 220, 221, 222]
                 else:
                     captured[lk], top_ids = payload_layer_state(35 + mode_idx), [200]
+        if req.get("pen") == "PayloadPen" and req.get("token_batches") and forced_body is not None:
+            # Batched forced payload replay: walk every replayed token, exactly as consume_token does.
+            for tid in tids:
+                forced_body += token_bytes(tid)
+                cur_next_idx, cur_next_top = 28 + MODES.index(cur_mode), [200]
+                if cur_mode == "Read" and forced_body == b"SELECT":
+                    cur_next_idx, cur_next_top = 68, [219, 218]
+                elif cur_mode == "Write" and len(forced_body) == 6:
+                    cur_next_idx = 69
+                if forced_body.endswith((b"</sql>", b"</to_user>", b"</result>")):
+                    forced_body = None
+            if cap_layers:
+                captured[lk], top_ids = payload_layer_state(cur_next_idx), list(cur_next_top)
         resp = {"status": "prefilled", "token_ids": tids, "captured_layers": captured, "top_token_ids": top_ids}
     elif op == "sample_token":
         phase = req.get("phase")
@@ -571,7 +584,7 @@ for raw_line in sys.stdin:
                 bg_dim = min(61 + router_bg_step, 64)
                 router_bg_step += 1
                 captured[str(cap_layers[0])] = {"pre_mlp": unit_vec(bg_dim, 6.0), "residual": unit_vec(bg_dim, 6.0)}
-        elif pen == "PayloadPen" and cap_layers:
+        elif pen == "PayloadPen":
             if forced_body is not None:
                 piece = token_bytes(tid)
                 forced_body += piece
@@ -582,7 +595,8 @@ for raw_line in sys.stdin:
                     cur_next_idx = 69
                 if forced_body.endswith((b"</sql>", b"</to_user>", b"</result>")):
                     forced_body = None
-            captured[str(cap_layers[0])], top_ids = payload_layer_state(cur_next_idx), list(cur_next_top)
+            if cap_layers:
+                captured[str(cap_layers[0])], top_ids = payload_layer_state(cur_next_idx), list(cur_next_top)
         resp = {"status": "consumed_token", "token_ids": [tid], "captured_layers": captured, "top_token_ids": top_ids}
     else:
         resp = {"status": "unknown_op", "op": "" if op is None else str(op)}

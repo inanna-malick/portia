@@ -292,6 +292,15 @@ class CheckpointWorker:
             event["text"] = text
             batches = req["token_batches"] if event["replay"] else [self.encode(text)]
         ids = [tid for batch in batches for tid in batch]
+        if op == "prefill" and event["replay"] and req.get("pen") == "PayloadPen" and slot.teacher_payload:
+            # Batched PayloadPen replay stands in for the per-token teacher payload acknowledgment.
+            for tid in ids:
+                if not slot.teacher_payload or slot.teacher_payload.popleft() != tid:
+                    raise ValueError(f"teacher ID differs from public teacher_payload at {batches}")
+            if not slot.teacher_payload:
+                self.turn_index += 1
+            event.update(teacher_forced=True, consume_kind="teacher_payload", phase="PayloadBody",
+                         observed_mask=None)
         raw = self.bytes_for(ids)
         slot.ids.extend(ids)
         slot.byte_cursor += len(raw)

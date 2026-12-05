@@ -212,7 +212,7 @@ pub fn drive_calibration_turn_with_prefix_cache<W: WorkerTransport + ?Sized>(
             )
         };
 
-    let (body_tokens, close_tag_tokens) = resolve_forced_payload_tokens(
+    let (body_tokens, close_tag_tokens, boundaries) = resolve_forced_payload_tokens(
         worker,
         oracle_mode,
         forced_payload,
@@ -220,8 +220,6 @@ pub fn drive_calibration_turn_with_prefix_cache<W: WorkerTransport + ?Sized>(
         &mut prev_layers,
         &mut prev_top_ids,
     )?;
-    let boundaries =
-        classify_payload_capture_boundaries(&body_tokens.tokens, &close_tag_tokens.tokens);
     let mut payload_rows = Vec::with_capacity(boundaries.len());
     for (pos, boundary) in boundaries {
         let step = if pos < body_tokens.steps.len() {
@@ -229,6 +227,7 @@ pub fn drive_calibration_turn_with_prefix_cache<W: WorkerTransport + ?Sized>(
         } else {
             &close_tag_tokens.steps[pos - body_tokens.steps.len()]
         };
+        let step = step.as_ref().expect("payload boundary position records a forced step");
         payload_rows.push(CapturedPayloadBoundaryRow {
             unmasked_top_token_id: step.unmasked_top_token_id,
             boundary,

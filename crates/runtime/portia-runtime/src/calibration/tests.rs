@@ -97,6 +97,145 @@ impl WorkerTransport for BudgetExhaustedPlanWorker {
     }
 }
 
+
+#[test]
+fn batched_payload_replay_matches_per_token_state_and_cuts_worker_calls() {
+    struct PayloadReplayWorker {
+        policy: BankResolutionPolicy,
+        forwarded: u32,
+        consume_calls: usize,
+        batch_calls: usize,
+    }
+
+    impl PayloadReplayWorker {
+        fn new() -> Self {
+            Self {
+                policy: BankResolutionPolicy::AllRequestedMounted,
+                forwarded: 0,
+                consume_calls: 0,
+                batch_calls: 0,
+            }
+        }
+        fn total_calls(&self) -> usize {
+            self.consume_calls + self.batch_calls
+        }
+        fn state(&self) -> Vec<u32> {
+            vec![self.forwarded * 7 + 1, self.forwarded * 7 + 2]
+        }
+    }
+
+    impl WorkerTransport for PayloadReplayWorker {
+        fn bank_resolution_policy(&self) -> BankResolutionPolicy {
+            self.policy.clone()
+        }
+        fn reset_session(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn reset_task_state(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn prefill(
+            &mut self,
+            _bank: CartridgeBank,
+            _pen: PenOwner,
+            _chunk: NormalizedWireChunk,
+            _kv: KvPrefillDisposition,
+            _cap: &CaptureRequest,
+        ) -> Result<PrefillOutcome> {
+            unreachable!("forced payload replay forwards token IDs only")
+        }
+        fn prefill_token_batches_with_capture(
+            &mut self,
+            _bank: CartridgeBank,
+            _pen: PenOwner,
+            batches: &[Vec<u32>],
+            _kv: KvPrefillDisposition,
+            _cap: &CaptureRequest,
+        ) -> Result<PrefillOutcome> {
+            self.batch_calls += 1;
+            let ids: Vec<u32> = batches.iter().flatten().copied().collect();
+            self.forwarded += ids.len() as u32;
+            Ok(PrefillOutcome { token_ids: ids, top_token_ids: self.state(), ..PrefillOutcome::default() })
+        }
+        fn sample_token(
+            &mut self,
+            _bank: CartridgeBank,
+            _pen: PenOwner,
+            _phase: RelayPhase,
+            _allowed: Option<Vec<u32>>,
+            _grammar: Option<GrammarCartridgeSpec>,
+            _sampling: Option<crate::ThinkingSampling>,
+        ) -> Result<SampledTokenOutcome> {
+            unreachable!("forced payload replay samples nothing")
+        }
+        fn consume_token(
+            &mut self,
+            _bank: CartridgeBank,
+            _pen: PenOwner,
+            token_id: u32,
+            _cap: &CaptureRequest,
+        ) -> Result<ConsumeTokenOutcome> {
+            self.consume_calls += 1;
+            self.forwarded += 1;
+            Ok(ConsumeTokenOutcome {
+                token_ids: vec![token_id],
+                top_token_ids: self.state(),
+                ..ConsumeTokenOutcome::default()
+            })
+        }
+    }
+
+    let mut body: Vec<(u32, String)> = vec![(900, "INSERT".to_string())];
+    for index in 0..38u32 {
+        body.push((901 + index, format!(" v{index},")));
+    }
+    body.push((999, ";".to_string()));
+    let close = vec![(198, "\n".to_string()), (7000, "</sql>".to_string())];
+    let total_tokens = body.len() + close.len();
+    let mut worker = PayloadReplayWorker::new();
+    let mut layers = Default::default();
+    let mut tops: Vec<u32> = worker.state();
+    let (body_steps, close_steps, boundaries) = super::forced::resolve_forced_payload_tokens(
+        &mut worker,
+        Mode::Probe,
+        ForcedPayloadSpec { body_tokens: body.clone(), close_tag_tokens: close.clone() },
+        &CaptureRequest::none(),
+        &mut layers,
+        &mut tops,
+    )
+    .expect("forced payload replay");
+    let rows: Vec<(usize, u32, Option<u32>, u32)> = boundaries
+        .keys()
+        .map(|&pos| {
+            let step = if pos < body_steps.steps.len() {
+                body_steps.steps[pos].as_ref()
+            } else {
+                close_steps.steps[pos - body_steps.steps.len()].as_ref()
+            }
+            .expect("boundary position records a forced step");
+            (pos, step.target_token_id, step.unmasked_top_token_id, step.competitor_token_id)
+        })
+        .collect();
+    // Position `pos` observes the state left by the single forward ending just before it, so the
+    // canonical replay must reproduce the mock's `7 * pos + 1` / `7 * pos + 2` exactly.
+    let expected: Vec<(usize, u32, Option<u32>, u32)> = boundaries
+        .keys()
+        .map(|&pos| {
+            let target = body.iter().chain(&close).nth(pos).expect("boundary inside payload").0;
+            (pos, target, Some(pos as u32 * 7 + 1), pos as u32 * 7 + 1)
+        })
+        .collect();
+    let calls = worker.total_calls();
+    let boundary_count = boundaries.len();
+
+    assert_eq!(rows, expected, "boundary rows must equal per-token forward states");
+    assert_eq!(calls, boundary_count, "one worker call per captured segment");
+    assert!(
+        calls * 3 <= total_tokens,
+        "batching must cut worker calls at least threefold: {calls} vs {total_tokens}"
+    );
+}
+
 #[test]
 fn on_policy_plan_budget_exhaustion_consumes_token_newline_for_kv_replay_parity() {
     let mut worker = BudgetExhaustedPlanWorker {
@@ -391,6 +530,22 @@ fn select_cursor_disjointness_split_utf8_wire_forcing_and_straddled_post_plan_fr
             self.prefills.push((bank, chunk.as_str().to_string()));
             Ok(PrefillOutcome {
                 token_ids: vec![1],
+                top_token_ids: vec![88, 99],
+                ..PrefillOutcome::default()
+            })
+        }
+        fn prefill_token_batches_with_capture(
+            &mut self,
+            bank: CartridgeBank,
+            _pen: PenOwner,
+            batches: &[Vec<u32>],
+            _kv: KvPrefillDisposition,
+            _cap: &CaptureRequest,
+        ) -> Result<PrefillOutcome> {
+            let token_ids: Vec<u32> = batches.iter().flatten().copied().collect();
+            self.consumed.extend(token_ids.iter().map(|&tid| (bank, tid)));
+            Ok(PrefillOutcome {
+                token_ids,
                 top_token_ids: vec![88, 99],
                 ..PrefillOutcome::default()
             })
