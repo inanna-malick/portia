@@ -81,3 +81,7 @@ path = "tests/invariants/strict_cursors_and_native_replace_suite.rs"
 [[test]]
 name = "type_witness_and_acceptance_suite"
 path = "tests/invariants/type_witness_and_acceptance_suite.rs"
+
+[[test]]
+name = "diagonal_coaxial_and_ballast_suite"
+path = "tests/diagonal_coaxial_and_ballast_suite.rs"

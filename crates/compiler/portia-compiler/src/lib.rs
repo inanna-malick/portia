@@ -38,7 +38,7 @@ pub use lowering::bisimulation;
 pub use wire::layer as wire_layer;
 
 pub use discovery::epistemic::ops::IntoEpistemicProjection;
-pub use discovery::gqa_bus::{EpistemicAxis, EpistemicCodebook, EpistemicProjection, EpistemicWeights};
+pub use discovery::gqa_bus::{EpistemicAxis, EpistemicCodebook, EpistemicProjection, EpistemicWeights, NoPe16Codebook, NOPE16_BITS};
 pub use error::V2CompilerError;
 pub use ir::{
     bind_and_verify_activation_sidecar, Axis, CapturePlan, CaptureStageSpec, Circuit,
@@ -47,6 +47,7 @@ pub use ir::{
     HeadPartition, HostSpan, KeySpanLocus, Locus, LoweredCircuitPlan, ModeGrammarBinding,
     NonEmptyHeads, Organ, PlanTopologyWitness, PointerActuation, SidecarBindingReceipt, Sign,
     StaticPlacementMode, TriggerHandle, WireLeaf, IrBindings, IrDocument, CIRCUIT_PLAN_V2_SCHEMA_VERSION,
+    BallastSlotPlan, DiagonalSynapse, NoPeTag16, PkFkRole4b, SqlColType4b, SynapsePhaseCoord, SynapseTransport,
 };
 pub use lowering::{
     compile_circuit, compile_circuit_staged, compile_circuit_staged_with_profile, compile_scoped_circuit, AxisCapture, CaptureRegistry,
@@ -86,6 +87,7 @@ pub use numerics::{
     OutputHeadBinding, QueryLayout, RmsNormWeightConvention, SidecarRows, SplitMix64,
 };
 pub use solvers::deltanet::control::{DeltaNetControlAudit, DeltaNetControlAuditKind};
+pub use solvers::deltanet::ballast_ram::{BallastDataSlot, BallastHeadMode, BallastWriteKind, Bf16BallastRecurrence, SilentCarrierBallast, BALLAST_CARRIER_DIM, BALLAST_DATA_SLOTS, BALLAST_HEAD_DIM, BALLAST_PAYLOAD_DIM};
 pub use solvers::deltanet::scrub::{DeltaNetGateLayer, PerHeadDecay, RetentionSchedule};
 pub use solvers::mlp::control::ReflexClampAudit;
 pub use solvers::swiglu::ternary::{CursorPolarity, TernaryPolarity};

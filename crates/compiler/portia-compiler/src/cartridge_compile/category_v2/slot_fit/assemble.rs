@@ -24,8 +24,13 @@ fn build_obligation_solver_options(
         .or(spec.pair_midpoint_gate_deflation)
         .unwrap_or(false);
 
+    let mount_policy = ob
+        .mount
+        .as_ref()
+        .map_or(portia_core::MountPolicy::PermanentStatic, crate::cartridge_compile::MountTarget::policy);
     if !use_midpoint_deflation {
         return Ok(CategorySlotSolverOptions {
+            mount_policy,
             unnormalized_residual_norm,
             min_positive_gate_margin,
             universal_positive_w_up_carrier,
@@ -166,6 +171,7 @@ fn build_obligation_solver_options(
     };
 
     Ok(CategorySlotSolverOptions {
+        mount_policy,
         unnormalized_residual_norm,
         min_positive_gate_margin,
         universal_positive_w_up_carrier,

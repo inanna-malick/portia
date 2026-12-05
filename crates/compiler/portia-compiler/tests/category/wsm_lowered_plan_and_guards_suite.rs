@@ -477,6 +477,10 @@ fn qwen3_topology_and_static_placement_guards_reject_illegal_organs_and_spans() 
             DeltaNetActuation::WriteShield {
                 shield_heads: vec![0],
             },
+            DeltaNetActuation::AutoIdleDecayScrub {
+                max_flush_heads: 1,
+                max_lock_heads: 1,
+            },
         ] {
             let c = Locus::new()
                 .drives(Organ::DeltaNetControl {
@@ -526,6 +530,7 @@ fn qwen3_topology_and_static_placement_guards_reject_illegal_organs_and_spans() 
                 symbolic_copy_heads: copy_heads.clone(),
                 key_span: KeySpanLocus::new(),
             },
+            PointerActuation::AutoCloakCopyHeads { max_heads: 2 },
         ];
         for act in pointer_variants {
             let c = Locus::new()

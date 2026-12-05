@@ -284,6 +284,7 @@ pub struct StanceFit {
     pub protected_gate_rows: Vec<Vec<f64>>,
     pub direction: Vec<f64>,
     pub raw_fit_rows: Vec<Vec<f64>>,
+    pub raw_fit_residuals: Vec<Vec<f64>>,
     pub eigenvalue: f64,
 }
 
@@ -404,6 +405,7 @@ impl ContrastiveStanceCapture {
         let mut centered = Vec::new();
         let mut shifts = Vec::new();
         let mut raw_fit_rows = Vec::new();
+        let mut raw_fit_residuals = Vec::new();
         for domain in [StanceDomain::Math, StanceDomain::Sql] {
             let fit: Vec<_> = self
                 .pairs
@@ -447,6 +449,7 @@ impl ContrastiveStanceCapture {
                 }
             }
             raw_fit_rows.extend(fit.iter().map(|&i| gates[i].clone()));
+            raw_fit_residuals.extend(fit.iter().map(|&i| raw[i].clone()));
         }
         let inv = solve_within_covariance(&centered, &shifts, self.within_domain_ridge);
         let (u, v) = (&shifts[0], &shifts[1]);
@@ -502,6 +505,7 @@ impl ContrastiveStanceCapture {
             protected_gate_rows,
             direction,
             raw_fit_rows,
+            raw_fit_residuals,
             eigenvalue: 0.5 * (cross + norms[0] * norms[1]),
         })
     }

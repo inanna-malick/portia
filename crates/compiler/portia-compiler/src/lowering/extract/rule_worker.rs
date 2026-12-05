@@ -220,6 +220,35 @@ pub(crate) fn extract_leaf_generator(
                 }
             })?;
             match actuation {
+                DeltaNetActuation::AutoIdleDecayScrub {
+                    max_flush_heads,
+                    max_lock_heads,
+                } => {
+                    let (flush_heads, lock_heads) =
+                        dn.rank_idle_retention_heads(*max_flush_heads, *max_lock_heads)?;
+                    let (unit_dir, q_forb) = synthesize_decay_scrub_generator(
+                        name,
+                        dn,
+                        &flush_heads,
+                        &lock_heads,
+                        &cap.pos_residuals,
+                        geom.w_u_top_basis.as_ref(),
+                    )?;
+                    Ok(ExtractedLeafGenerator {
+                        leaf_label: name.clone(),
+                        mode_grammar_entry,
+                        additive_vec: Some((unit_dir, angle.radians())),
+                        shared_gates: Vec::new(),
+                        q_forb: Some(q_forb),
+                        pending_audit: PendingOrganAudit::DecayScrub {
+                            rule_name: name.clone(),
+                            host_mlp_layer: alloc.host_mlp_layer,
+                            dn_layer: dn_idx,
+                            flush_heads,
+                            lock_heads,
+                        },
+                    })
+                }
                 DeltaNetActuation::DecayScrub {
                     flush_heads,
                     lock_heads,

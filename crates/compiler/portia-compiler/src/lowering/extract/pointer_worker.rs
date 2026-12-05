@@ -259,5 +259,19 @@ pub(crate) fn extract_pointer_generator_parts(
                 q_forb,
             })
         }
+
+        PointerActuation::AutoCloakCopyHeads { max_heads } => {
+            let squelch_heads = gqa.rank_passthrough_copy_heads(*max_heads)?;
+            let q_forb = gqa.build_query_reader_forbidden_basis(&squelch_heads, w_u_top_basis, false)?;
+            let mut shared_gates = Vec::with_capacity(squelch_heads.len());
+            for &h in &squelch_heads {
+                shared_gates.push(((window, h), -1.0, theta, gqa.pullback_head_gate(h, &mu_h)));
+            }
+            Ok(PointerGeneratorParts {
+                query_component: None,
+                shared_gates,
+                q_forb,
+            })
+        }
     }
 }

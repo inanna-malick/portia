@@ -171,6 +171,8 @@ pub struct CategorySlotObligationSpec {
     #[serde(skip)]
     pub protected_stance_rows: Vec<Vec<f64>>,
     #[serde(skip)]
+    pub stance_raw_residuals: Vec<Vec<f64>>,
+    #[serde(skip)]
     pub declared_target_dir: Vec<f64>,
     pub obligation_id: String,
     #[serde(default)]
@@ -232,6 +234,7 @@ impl Default for CategorySlotObligationSpec {
             contrastive_stance: None,
             physical_capture: None,
             protected_stance_rows: Vec::new(),
+            stance_raw_residuals: Vec::new(),
             declared_target_dir: Vec::new(),
             obligation_id: String::new(),
             gate_rows: GateRowSource::Inherited,

@@ -39,6 +39,10 @@ pub enum PointerActuation {
         symbolic_copy_heads: NonEmptyHeads,
         key_span: KeySpanLocus,
     },
+    /// Checkpoint-ranked NoPE copy/parrot head gate cloak (`sigma(W_{Q,gate}[h*] x) -> 0`).
+    AutoCloakCopyHeads {
+        max_heads: usize,
+    },
 }
 
 impl PointerActuation {
@@ -128,6 +132,15 @@ impl PointerActuation {
                 key_span: _,
             } => {
                 symbolic_copy_heads.validate_for(num_q_heads)?;
+                Ok(())
+            }
+            Self::AutoCloakCopyHeads { max_heads } => {
+                if *max_heads == 0 || num_q_heads == 0 {
+                    return Err(V2CompilerError::InvalidConfig {
+                        context: "PointerActuation::AutoCloakCopyHeads",
+                        reason: "max_heads and num_q_heads must be >= 1".to_string(),
+                    });
+                }
                 Ok(())
             }
         }

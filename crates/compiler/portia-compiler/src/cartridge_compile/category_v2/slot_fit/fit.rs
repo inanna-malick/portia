@@ -74,9 +74,25 @@ pub(in super::super) fn compile_one_category_slot_with_options(
 
     let solve_bf16_diode =
         |on_states: &StateMatrix, off_states: &StateMatrix, z_cfg: ExactBf16ZeroConfig| {
-            let mut base_cfg =
-                V2SolverConfig::for_hidden_dim(d, on_states.nrows(), off_states.nrows());
+            let mut base_cfg = V2SolverConfig::for_mount_policy(
+                solver_opts.mount_policy,
+                d,
+                on_states.nrows(),
+                off_states.nrows(),
+            );
             base_cfg.g_pos_band = base_cfg.g_pos_band.max(1.25);
+            let dyn_preserve = (gate_q_protected.is_none()
+                && matches!(solver_opts.mount_policy, portia_core::MountPolicy::DynamicBank(_)))
+            .then(|| {
+                crate::solvers::conic::scale::build_continuation_preserve_gate(
+                    on_states,
+                    off_states,
+                    (d / 8).clamp(1, 16),
+                )
+            })
+            .transpose()?
+            .flatten();
+            let eff_gate_q = gate_q_protected.or(dyn_preserve.as_ref());
             if !solver_opts.gate_nuisance_cov_rows.is_empty()
                 && solver_opts.gate_gamma_nuisance > 0.0
             {
@@ -96,7 +112,7 @@ pub(in super::super) fn compile_one_category_slot_with_options(
                     effective_res_norm,
                     &clean_dir,
                     write_scale,
-                    gate_q_protected,
+                    eff_gate_q,
                     &base_cfg,
                     z_cfg,
                     slot_opts,
@@ -110,7 +126,7 @@ pub(in super::super) fn compile_one_category_slot_with_options(
                 effective_res_norm,
                 &clean_dir,
                 write_scale,
-                gate_q_protected,
+                eff_gate_q,
                 &base_cfg,
                 z_cfg,
                 slot_opts,
@@ -138,7 +154,7 @@ pub(in super::super) fn compile_one_category_slot_with_options(
             }
         };
 
-    let slot = if let Some(off) = off_mat {
+    let mut slot = if let Some(off) = off_mat {
         let z_cfg = if req_exact_zero {
             ExactBf16ZeroConfig::default()
         } else {
@@ -178,6 +194,15 @@ pub(in super::super) fn compile_one_category_slot_with_options(
         }
         dc_slot
     };
+    if let Some(qp) = q_protected.filter(|q| q.rank() > 0) {
+        let wd_f64: Vec<f64> = slot.w_down.iter().map(|v| v.to_f64()).collect();
+        let qp_all = qp.clone().with_all_priority();
+        slot.w_down = crate::numerics::sod::quantize_and_polish_bf16_nullspace(
+            &wd_f64,
+            Some(&qp_all),
+            6,
+        );
+    }
 
     let (mut min_pos_g, mut min_pos_cos) =
         eval_deployed_bf16_positive_audit(&on_mat, &slot, &clean_dir)?;

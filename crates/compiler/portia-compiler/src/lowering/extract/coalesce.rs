@@ -263,11 +263,17 @@ pub(crate) fn compile_coalesced_group(
             let absolute = geom.base_intermediate_size.checked_add(brake_lo)
                 .ok_or_else(|| V2CompilerError::WireIntegrity("conditional headwind slot overflow".into()))?;
             let brake_slot = portia_core::PhysicalSlotIndex::new(absolute);
+            let wu_opt = geom.w_u_top_basis.as_ref();
+            let eff_wrong_minus_right = crate::solvers::mlp::headwind::project_headwind_axis_into_ker_wu(
+                wrong_minus_right,
+                wu_opt,
+            )?;
             let fit = fit_damping(
                 native,
                 [&cap.on_cursor_pre_mlp, &passed.on_cursor_pre_mlp],
                 &cap.off_cursor_pre_mlp,
                 wrong_minus_right,
+                wu_opt,
                 usize::from(*max_channels),
                 *epsilon_bg,
                 (group.mount_policy, brake_slot),
@@ -282,10 +288,9 @@ pub(crate) fn compile_coalesced_group(
                 }
                 DampingFit::Native { mut audit, .. } => {
                     audit.target = crate::wire::HeadwindTarget::Conditional { mount: group.mount_policy, slot_lo: brake_slot };
-                    let direction = normalize_unit_vec(wrong_minus_right)
-                        .expect("validated by fit_damping")
-                        .into_iter()
-                        .map(|v| -v * audit.differential_push)
+                    let direction = eff_wrong_minus_right
+                        .iter()
+                        .map(|&v| -v * audit.differential_push)
                         .collect();
                     (audit, Some(direction))
                 }
@@ -295,7 +300,7 @@ pub(crate) fn compile_coalesced_group(
                 } => (audit, Some(counter_push)),
             };
             if let Some(edit)=&native_replacement {
-                crate::solvers::mlp::headwind::verify_guard(evidence,wrong_minus_right,&mut audit, |x|Ok(crate::solvers::mlp::headwind::native_delta(native,edit,x)))?;
+                crate::solvers::mlp::headwind::verify_guard(evidence,wrong_minus_right,wu_opt,&mut audit, |x|Ok(crate::solvers::mlp::headwind::native_delta(native,edit,x)))?;
             }
             if let Some(brake) = brake {
                 slot_lo = brake_lo;
@@ -356,6 +361,11 @@ pub(crate) fn compile_coalesced_group(
             if let Some((dir, angle)) = &counter {
                 for (dst, v) in omega_raw.iter_mut().zip(dir) {
                     *dst += v * angle;
+                }
+                if let Some(ref q_wu) = geom.w_u_top_basis {
+                    if q_wu.rank() > 0 {
+                        subspaces.push(q_wu.clone().with_all_priority());
+                    }
                 }
             }
             continue;
@@ -548,7 +558,7 @@ pub(crate) fn compile_coalesced_group(
 
     if let (Some(audit),Some((evidence,native,axis))) = (headwind_audit.as_mut(),headwind_guard) {
         crate::solvers::mlp::headwind::verify_conditional_guard(
-            evidence, native, axis, audit, entry.slot_lo..entry.slot_hi, &[&entry],
+            evidence, native, axis, geom.w_u_top_basis.as_ref(), audit, entry.slot_lo..entry.slot_hi, &[&entry],
         )?;
         if !max_neg_leak_l2.is_finite() || max_neg_leak_l2 > audit.epsilon_bg {
             return Err(V2CompilerError::WireIntegrity(format!(

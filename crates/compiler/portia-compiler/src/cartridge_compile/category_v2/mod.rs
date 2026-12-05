@@ -8,7 +8,7 @@
 
 mod controls;
 mod native_replace;
-mod physical;
+pub mod physical;
 pub use physical::realize_verified_native_groups;
 pub mod stance_capture;
 pub mod topic_fence;
@@ -401,6 +401,7 @@ fn resolve_stance_obligations(input_json: &Path, spec: &CategoryCompileOptions, 
             ob.protected_stance_rows = fit.protected_gate_rows;
             scaffold_guard_outcomes.insert(ob.obligation_id.clone(), fit.guard_outcomes);
             ob.positive_activations = fit.raw_fit_rows;
+            ob.stance_raw_residuals = fit.raw_fit_residuals;
             ob.target_readout_vector = fit.direction;
         }
     }

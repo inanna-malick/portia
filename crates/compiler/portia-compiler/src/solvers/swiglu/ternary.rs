@@ -315,8 +315,9 @@ pub fn compile_coupled_ternary_pair(
     let w_down_rad = frame.scaled_radial_down(mean_act_rad);
     let w_down_tan = frame.scaled_tangential_down(mean_signed_act_tan);
 
-    let w_down_rad_bf16 = quantize_and_polish_bf16_nullspace(&w_down_rad, q_forbidden_down, 3);
-    let w_down_tan_bf16 = quantize_and_polish_bf16_nullspace(&w_down_tan, q_forbidden_down, 3);
+    let q_polish = q_forbidden_down.map(|q| q.clone().with_all_priority());
+    let w_down_rad_bf16 = quantize_and_polish_bf16_nullspace(&w_down_rad, q_polish.as_ref(), 6);
+    let w_down_tan_bf16 = quantize_and_polish_bf16_nullspace(&w_down_tan, q_polish.as_ref(), 6);
     let post_bf16_forbidden_leak_rad = q_forbidden_down.map_or(0.0, |q| {
         let v: Vec<f64> = w_down_rad_bf16.iter().map(|b| b.to_f64()).collect();
         q.leakage_norm(&v)

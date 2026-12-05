@@ -28,6 +28,7 @@ pub mod lowered_plan;
 pub mod organ;
 pub mod regalloc;
 pub mod scope_types;
+pub mod synapse;
 
 pub use bus as epistemic_bus;
 pub use gqa as gqa_window;
@@ -46,6 +47,10 @@ pub use lowered_plan::{
 pub use organ::{
     DeltaNetActuation, DeltaNetWindow, DownstreamMlpTarget, HostSpan, ModeGrammarBinding, Organ,
     SlotFootprint,
+};
+pub use synapse::{
+    BallastSlotPlan, DiagonalSynapse, NoPeTag16, PkFkRole4b, SqlColType4b, SynapsePhaseCoord,
+    SynapseTransport,
 };
 
 use crate::error::V2CompilerError;

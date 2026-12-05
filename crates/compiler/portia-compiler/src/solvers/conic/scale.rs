@@ -108,6 +108,68 @@ impl V2SolverConfig {
     pub fn for_hidden_dim(d: usize, n_pos: usize, n_neg: usize) -> Self {
         Self::scaled_with(&Self::default(), d, n_pos, n_neg)
     }
+
+    /// Scope-aware calibration setting `BoundedSocSlack { max_l2_leak: 0.25 }` on `DynamicBank`.
+    #[must_use]
+    pub fn for_mount_policy(mount: portia_core::MountPolicy, d: usize, n_pos: usize, n_neg: usize) -> Self {
+        let base = match mount {
+            portia_core::MountPolicy::PermanentStatic => Self::default(),
+            portia_core::MountPolicy::DynamicBank(_) => Self::dynamic_span_with_slack(0.25),
+        };
+        Self::scaled_with(&base, d, n_pos, n_neg)
+    }
+}
+
+/// Build an orthonormal continuation-preservation gate basis from centered `off_cursor` variance
+/// projected orthogonal to `span(on_cursor, mean(off_cursor))` so `BoundedSocSlack` bounds
+/// continuation drift without conflicting with active positive/ceiling constraints.
+pub fn build_continuation_preserve_gate(
+    on_cursor: & crate::numerics::StateMatrix,
+    off_cursor: & crate::numerics::StateMatrix,
+    max_rank: usize,
+) -> Result<Option<crate::numerics::subspace::OrthonormalSubspace>, crate::error::V2CompilerError> {
+    use crate::numerics::subspace::OrthonormalSubspace;
+    use crate::numerics::StateMatrix;
+    let d = on_cursor.hidden_dim();
+    if d == 0 || max_rank == 0 || off_cursor.nrows() < 8 || off_cursor.hidden_dim() != d {
+        return Ok(None);
+    }
+    let mu_off = off_cursor.mean_row();
+    let mut z_inv = vec![0.0_f64; d];
+    for i in 0..off_cursor.nrows() {
+        let row = off_cursor.row(i);
+        let sq: f64 = row.iter().map(|v| v * v).sum();
+        if sq > 1e-6 {
+            for (dst, &x) in z_inv.iter_mut().zip(row) {
+                *dst += x / sq;
+            }
+        }
+    }
+    let mut anchor_rows: Vec<Vec<f64>> = (0..on_cursor.nrows()).map(|i| on_cursor.row(i).to_vec()).collect();
+    anchor_rows.push(mu_off.clone());
+    if z_inv.iter().any(|&v| v.abs() > 1e-9) {
+        anchor_rows.push(z_inv);
+    }
+    let anchor_mat = StateMatrix::from_rows("continuation_gate_anchors", &anchor_rows)?;
+    let q_anchor = OrthonormalSubspace::from_row_space_svd(
+        "continuation_gate_anchors",
+        &anchor_mat,
+        1e-7,
+        anchor_rows.len().min(d.saturating_sub(2).max(1)),
+    )?;
+    if d.saturating_sub(q_anchor.rank()) < 2 {
+        return Ok(None);
+    }
+    let centered_perp: Vec<Vec<f64>> = (0..off_cursor.nrows())
+        .map(|i| {
+            let centered: Vec<f64> = off_cursor.row(i).iter().zip(&mu_off).map(|(x, m)| x - m).collect();
+            q_anchor.project_out(&centered)
+        })
+        .collect();
+    let perp_mat = StateMatrix::from_rows("continuation_gate_perp", &centered_perp)?;
+    let cap = max_rank.min(d.saturating_sub(q_anchor.rank() + 1)).max(1);
+    let q_cont = OrthonormalSubspace::from_row_space_svd("continuation_gate_perp", &perp_mat, 1e-5, cap)?;
+    Ok((q_cont.rank() > 0).then_some(q_cont))
 }
 
 /// Inverse-frequency weight of each stratum: `n_total / (n_classes * n_stratum)`.

@@ -1,6 +1,6 @@
 mod entry;
 
-use super::{allocated_stance_entry, selected_obligations};
+use super::{allocated_stance_pair_entry, selected_obligations};
 use crate::{
     cartridge_compile::{
         category_v2::{
@@ -91,17 +91,23 @@ fn stance_fits_its_named_group_and_zero_pads_the_displaced_pair() {
     assert_eq!(ob.declared_target_dir, target);
     assert_eq!(ob.write_scale, angle.radians());
 
-    let slot = CompiledSlotBf16 {
+    let radial = CompiledSlotBf16 {
         slot_offset: 0,
         w_gate: [1., -2., 3.].map(bf16::from_f32).to_vec(),
         w_up: [4., 5., -6.].map(bf16::from_f32).to_vec(),
-        w_down: [7., -8., 9.].map(bf16::from_f32).to_vec(),
+        w_down: [-0.5, 0., 0.].map(bf16::from_f32).to_vec(),
     };
-    let entry = allocated_stance_entry(slot, stance, 64).unwrap();
+    let tangential = CompiledSlotBf16 {
+        slot_offset: 1,
+        w_gate: [1., -2., 3.].map(bf16::from_f32).to_vec(),
+        w_up: [4., 5., -6.].map(bf16::from_f32).to_vec(),
+        w_down: [0., 7., -8.].map(bf16::from_f32).to_vec(),
+    };
+    let entry = allocated_stance_pair_entry(radial, tangential, stance, 64).unwrap();
     assert_eq!((entry.slot_lo, entry.slot_hi), (66, 68));
-    assert_eq!(entry.w_gate, [[1., -2., 3.], [0.; 3]]);
-    assert_eq!(entry.w_up, [[4., 5., -6.], [0.; 3]]);
-    assert_eq!(entry.w_down, [[7., 0.], [-8., 0.], [9., 0.]]);
+    assert_eq!(entry.w_gate, [[1., -2., 3.], [1., -2., 3.]]);
+    assert_eq!(entry.w_up, [[4., 5., -6.], [4., 5., -6.]]);
+    assert_eq!(entry.w_down, [[-0.5, 0.], [0., 7.], [0., -8.]]);
 
     for wrong_id in [fisher.group_id, allocation.coalesced_groups.len()] {
         assert!(
@@ -507,11 +513,10 @@ fn mixed_stance(routed: bool) -> anyhow::Result<()> {
     };
     assert_eq!((entry.slot_lo, entry.slot_hi), (66, 68));
     assert!(entry.w_gate[0].iter().any(|&x| x != 0.));
-    assert!(entry.w_gate[1]
-        .iter()
-        .chain(&entry.w_up[1])
-        .all(|&x| x == 0.));
-    assert!(entry.w_down.iter().all(|row| row[1] == 0.));
+    assert_eq!(entry.w_gate[0], entry.w_gate[1]);
+    assert_eq!(entry.w_up[0], entry.w_up[1]);
+    assert!(entry.w_down.iter().any(|row| row[0] != 0.));
+    assert!(entry.w_down.iter().any(|row| row[1] != 0.));
 
     if routed {
         let request = tmp.path().join("request.json");

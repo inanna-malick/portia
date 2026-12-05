@@ -208,6 +208,16 @@ cargo_target(
 
 cargo_target(
     package = _package,
+    name = "diagonal_coaxial_and_ballast_suite",
+    kind = "test",
+    crate = "diagonal_coaxial_and_ballast_suite",
+    source = "tests/diagonal_coaxial_and_ballast_suite.rs",
+    named_deps = _deps_activation_sidecar_suite,
+    test_inputs = glob(["tests/diagonal_coaxial_and_ballast_suite/**/*.rs"]),
+)
+
+cargo_target(
+    package = _package,
     name = "disjoint_guard_and_controls_suite",
     kind = "test",
     crate = "disjoint_guard_and_controls_suite",

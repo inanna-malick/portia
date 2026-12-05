@@ -258,6 +258,7 @@ fn three_conditional_brakes_keep_their_own_signed_effect_beside_a_fisher_receive
             capture,
             &geom.downstream_mlps[&layer.get()],
             &stock.axes[i],
+            geom.w_u_top_basis.as_ref(),
             &mut audits[i],
             interval,
             &complete,
@@ -354,6 +355,7 @@ fn three_conditional_brakes_keep_their_own_signed_effect_beside_a_fisher_receive
         crate::solvers::mlp::headwind::verify_guard(
             capture,
             &stock.axes[0],
+            geom.w_u_top_basis.as_ref(),
             &mut audits[0].clone(),
             |x| {
                 crate::solvers::mlp::actuation::MlpProjectionRow::from_native(
@@ -378,6 +380,7 @@ fn three_conditional_brakes_keep_their_own_signed_effect_beside_a_fisher_receive
             capture,
             &geom.downstream_mlps[&layer.get()],
             &stock.axes[0],
+            geom.w_u_top_basis.as_ref(),
             &mut audit,
             entries[0].slot_lo..entries[0].slot_hi,
             &falsifier,

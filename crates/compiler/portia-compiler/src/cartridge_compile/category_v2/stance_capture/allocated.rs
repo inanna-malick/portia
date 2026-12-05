@@ -122,28 +122,115 @@ fn selected_obligations<D>(
     Ok(selected)
 }
 
-fn allocated_stance_entry(
-    mut slot: CompiledSlotBf16,
+fn allocated_stance_pair_entry(
+    mut radial: CompiledSlotBf16,
+    mut tangential: CompiledSlotBf16,
     group: &AllocatedCoalescedGroup,
     base: usize,
 ) -> Result<WireSlotEntryJson> {
     ensure!(
         group.rel_slot_hi.checked_sub(group.rel_slot_lo) == Some(2)
-            && base.checked_add(group.rel_slot_hi).is_some(),
+            && base.checked_add(group.rel_slot_hi).is_some()
+            && radial.hidden_dim() == tangential.hidden_dim(),
         "invalid allocated stance pair"
     );
-    slot.slot_offset = group.rel_slot_lo;
-    let zero = vec![bf16::ZERO; slot.hidden_dim()];
-    let padding = CompiledSlotBf16 {
-        slot_offset: group.rel_slot_lo + 1,
-        w_gate: zero.clone(),
-        w_up: zero.clone(),
-        w_down: zero,
-    };
+    radial.slot_offset = group.rel_slot_lo;
+    tangential.slot_offset = group.rel_slot_lo + 1;
     Ok(WireSlotEntryJson::from_contiguous_slots(
-        &[slot, padding],
+        &[radial, tangential],
         base,
     )?)
+}
+
+fn load_checkpoint_wu_top(
+    installed: Option<&Path>,
+    d_expected: usize,
+) -> Result<Option<crate::numerics::OrthonormalSubspace>> {
+    use crate::numerics::checkpoint::{io, qwen_config::QwenCheckpointConfig, wu_svd};
+    let Some(dir) = installed else {
+        return Ok(None);
+    };
+    let Ok(cfg) = QwenCheckpointConfig::from_checkpoint_dir(dir) else {
+        return Ok(None);
+    };
+    if cfg.num_hidden_layers <= 1 || cfg.d_model != d_expected {
+        return Ok(None);
+    }
+    let Ok(layout) = io::resolve_checkpoint_layout(dir, &cfg) else {
+        return Ok(None);
+    };
+    let wu_rank = 96.min((cfg.d_model / 8).max(1));
+    Ok(Some(
+        wu_svd::load_w_u_top_singular_subspace_with_layout(
+            dir,
+            wu_rank,
+            &layout,
+            cfg.rmsnorm_convention,
+        )?
+        .with_all_priority(),
+    ))
+}
+
+fn build_stance_sod_pair(
+    record: &super::super::slot_fit::CompiledObligationRecord,
+    q_forb: Option<&crate::numerics::OrthonormalSubspace>,
+) -> Result<(CompiledSlotBf16, CompiledSlotBf16)> {
+    use crate::numerics::sod::{
+        quantize_and_polish_bf16_nullspace, ChordalAngleRad, StiefelChordalFrame,
+    };
+    use crate::solvers::conic::carrier::eval_bf16_silu;
+    let res_mat = if !record.obligation.stance_raw_residuals.is_empty() {
+        StateMatrix::from_rows("stance_raw_residuals", &record.obligation.stance_raw_residuals)?
+    } else {
+        record.on_cal_mat.clone()
+    };
+    let angle = ChordalAngleRad::try_new(record.write_scale)?;
+    let q_all = q_forb.filter(|q| q.rank() > 0).map(|q| q.clone().with_all_priority());
+    let frame = StiefelChordalFrame::construct(
+        &record.obligation.obligation_id,
+        &res_mat,
+        &record.conditioned_dir,
+        angle,
+        q_all.as_ref(),
+    )?;
+    let d = record.slot.hidden_dim();
+    let mut sum_act = 0.0_f64;
+    for r in 0..record.on_cal_mat.nrows() {
+        let row = record.on_cal_mat.row(r);
+        let mut g = 0.0_f64;
+        let mut u = 0.0_f64;
+        for j in 0..d {
+            let x = bf16::from_f64(row[j]).to_f64();
+            g += record.slot.w_gate[j].to_f64() * x;
+            u += record.slot.w_up[j].to_f64() * x;
+        }
+        let silu = eval_bf16_silu(bf16::from_f64(g)).to_f64();
+        let prod = bf16::from_f64(silu * bf16::from_f64(u).to_f64()).to_f64();
+        sum_act += prod;
+    }
+    let mean_act = sum_act / (record.on_cal_mat.nrows().max(1) as f64);
+    ensure!(
+        mean_act.is_finite() && mean_act > 1e-6,
+        "stance carrier `{}` produced non-positive mean activation {mean_act}",
+        record.obligation.obligation_id
+    );
+    let w_down_rad = frame.scaled_radial_down(mean_act);
+    let w_down_tan = frame.scaled_tangential_down(mean_act);
+    let rad_bf16 = quantize_and_polish_bf16_nullspace(&w_down_rad, q_all.as_ref(), 6);
+    let tan_bf16 = quantize_and_polish_bf16_nullspace(&w_down_tan, q_all.as_ref(), 6);
+    let radial = CompiledSlotBf16 {
+        slot_offset: 0,
+        w_gate: record.slot.w_gate.clone(),
+        w_up: record.slot.w_up.clone(),
+        w_down: rad_bf16,
+    };
+    let tangential = CompiledSlotBf16 {
+        slot_offset: 1,
+        w_gate: record.slot.w_gate.clone(),
+        w_up: record.slot.w_up.clone(),
+        w_down: tan_bf16,
+    };
+    Ok((radial, tangential))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -156,6 +243,7 @@ pub(in super::super) fn realize_allocated_stances<D: crate::ir::lowered_plan::Pl
     groups: &BTreeSet<usize>,
     staged_axes: &std::collections::BTreeMap<String,Vec<f64>>,
     stance_gate_rows: &std::collections::BTreeMap<String, super::super::slot_fit::ScopedGateRows>,
+    installed: Option<&Path>,
 ) -> Result<NativeRealization> {
     let widened_slots = match plan.placement {
         CircuitPlacementKind::StaticHfSafetensors {static_mode: StaticPlacementMode::WidenedMlp {widened_slots}} => widened_slots,
@@ -199,7 +287,7 @@ pub(in super::super) fn realize_allocated_stances<D: crate::ir::lowered_plan::Pl
         .checkpoint
         .compatibility
         .canonical_model_family();
-    let geometry = hydrate_top_level_geometry(
+    let mut geometry = hydrate_top_level_geometry(
         options,
         plan,
         Some(family),
@@ -207,6 +295,30 @@ pub(in super::super) fn realize_allocated_stances<D: crate::ir::lowered_plan::Pl
         &obligations,
         Some(&capture.matrices),
     )?;
+    if let Some(q_wu) = load_checkpoint_wu_top(installed, geometry.hidden_dim)? {
+        let mut union_rows = Vec::new();
+        for c in 0..q_wu.rank() {
+            union_rows.push(q_wu.basis_col(c).to_vec());
+        }
+        if let Some(ref existing) = geometry.q_protected {
+            for c in 0..existing.rank() {
+                union_rows.push(existing.basis_col(c).to_vec());
+            }
+        }
+        let um = StateMatrix::from_rows("stance_q_union_wu_top", &union_rows)?;
+        let max_rank = union_rows.len().min(geometry.hidden_dim.saturating_sub(2).max(1));
+        geometry.q_protected = Some(
+            crate::numerics::OrthonormalSubspace::from_row_space_svd(
+                "stance_q_union_wu_top",
+                &um,
+                1e-7,
+                max_rank,
+            )?
+            .with_all_priority(),
+        );
+    } else if let Some(existing) = geometry.q_protected.take() {
+        geometry.q_protected = Some(existing.with_all_priority());
+    }
     let (compiled, exact_zero) = compile_obligation_records(
         options,
         &geometry,
@@ -247,7 +359,14 @@ pub(in super::super) fn realize_allocated_stances<D: crate::ir::lowered_plan::Pl
     };
     for (id, record) in ids.into_iter().zip(compiled) {
         let group = &prepared.allocation.coalesced_groups[id];
-        let entry = allocated_stance_entry(record.slot, group, prepared.base_intermediate_size)?;
+        let (radial_slot, tangential_slot) =
+            build_stance_sod_pair(&record, geometry.q_protected.as_ref())?;
+        let entry = allocated_stance_pair_entry(
+            radial_slot,
+            tangential_slot,
+            group,
+            prepared.base_intermediate_size,
+        )?;
         let layers = match group.mount_policy {
             MountPolicy::PermanentStatic => &mut manifest.permanent_static,
             MountPolicy::DynamicBank(bank) => manifest.banks.entry(portia_core::WireBankKey(bank)).or_default(),

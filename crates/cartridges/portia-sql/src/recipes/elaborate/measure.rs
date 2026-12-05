@@ -38,6 +38,7 @@ pub enum SqlMeasurementDuty {
     ReadSchemaProvenance,
     ToolObservationBoundary,
     GqaHabitRelease,
+    ModePlanParrotCloak { mode: Mode },
 }
 
 /// Checkpoint-independent leaf identity for joining SQL receipts to the allocated circuit.
@@ -90,6 +91,15 @@ impl SqlRecipe {
             ),
             ("gqa_habit_eyelid_unblend".into(), D::GqaHabitRelease),
         ]);
+        for mode in Mode::ALL {
+            declared.insert(
+                format!(
+                    "plan_{}_gqa_parrot_unblend",
+                    mode.typed_name().to_ascii_lowercase()
+                ),
+                D::ModePlanParrotCloak { mode },
+            );
+        }
         for mode in [Mode::Ask, Mode::Abstain, Mode::Result] {
             declared.insert(format!("payload_{}_repeat_headwind", mode.typed_name().to_ascii_lowercase()), D::ProseRepeatHeadwind { mode });
         }

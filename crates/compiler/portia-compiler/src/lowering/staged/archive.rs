@@ -348,12 +348,33 @@ impl ArchivedStagePass {
             .collect();
         for (trig, layer) in required {
             let key = ReceiverInput::On(trig, layer);
-            let mut fiber = RuleCaptureData::standard_positive(
-                pop(key)?,
-                pop(ReceiverInput::Residual(trig, layer))?,
-                pop(ReceiverInput::Off(trig, layer))?,
-                Default::default(),
+            let on_mat = pop(key)?;
+            let res_mat = pop(ReceiverInput::Residual(trig, layer))?;
+            let off_mat = pop(ReceiverInput::Off(trig, layer))?;
+            let d_stage = on_mat.hidden_dim();
+            let solver_cfg = crate::solvers::V2SolverConfig::for_mount_policy(
+                stage.mount,
+                d_stage,
+                on_mat.nrows(),
+                off_mat.nrows(),
             );
+            let q_preserve = matches!(stage.mount, portia_core::MountPolicy::DynamicBank(_))
+                .then(|| {
+                    crate::solvers::conic::scale::build_continuation_preserve_gate(
+                        &on_mat,
+                        &off_mat,
+                        (d_stage / 8).clamp(1, 16),
+                    )
+                })
+                .transpose()?
+                .flatten();
+            let mut fiber = RuleCaptureData::standard_positive(
+                on_mat,
+                res_mat,
+                off_mat,
+                solver_cfg,
+            );
+            fiber.q_preserve_gate = q_preserve;
             data.bind_off_residuals(trig, layer, pop(ReceiverInput::OffResidual(trig, layer))?);
             match trig {
                 TriggerHandle::Axis(a) => {

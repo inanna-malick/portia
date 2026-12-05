@@ -170,12 +170,20 @@ pub struct DarkRibbonBridgePlan {
 /// Closes the built-in `Qwen3.5Attention` output gate (`σ(W_Q_gate[h*] x) -> 0`) on late
 /// habit-echo GQA heads (`L19` on `24L`, `L27` on `32L`) during `DataObserved` turns from
 /// strictly inside `ker(W_U_top) ∩ ker(B_dark)`, avoiding additive `target_layer` norm races.
+const fn is_false(flag: &bool) -> bool {
+    !*flag
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GqaHabitGateUnblendPlan {
     pub enabled: bool,
     pub max_habit_heads: usize,
     pub base_eyelid_amp: f64,
     pub rules_by_disposition: BTreeMap<EyelidDisposition, Vec<EpistemicRuleTag>>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_rank_copy_heads: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cloak_mode_plan: bool,
 }
 
 /// Submerged `aux_layer -> next_deltanet` `Prefill:ToolObs` decay/memory controller specification
@@ -185,6 +193,8 @@ pub struct DeltaNetObservationPlan {
     pub enabled: bool,
     pub flush_heads: Vec<usize>,
     pub lock_heads: Vec<usize>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub rank_by_idle_alpha: bool,
 }
 
 /// Submerged `aux_layer -> penultimate_gqa` `NoPE` relational & provenance [`portia_compiler::ir::EpistemicBus`]

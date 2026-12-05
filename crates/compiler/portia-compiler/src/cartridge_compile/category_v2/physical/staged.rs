@@ -4,11 +4,41 @@ use crate::cartridge_compile::gpu_fit::FitEvidence;
 use crate::ir::regalloc::AllocatedWireLeaf;
 use crate::lowering::StageEvidenceArchive;
 
-pub(crate) fn registered_leaf(evidence: &FitEvidence, leaf: &AllocatedWireLeaf) -> bool {
+pub fn registered_leaf(evidence: &FitEvidence, leaf: &AllocatedWireLeaf) -> bool {
+    let has_stage = evidence.stages.contains_key(&leaf.label)
+        || leaf
+            .wire
+            .leaf_name()
+            .is_some_and(|name| evidence.stages.contains_key(name));
     match leaf.wire.organ() {
         Organ::MarginAssist { .. } => evidence.receiver_rails.contains_key(&leaf.label),
-        Organ::DampHeadwind { .. } => evidence.post_think_readouts.contains_key(&leaf.label) || evidence.physical_histories.entry_headwinds.contains_key(&leaf.label),
-        _ => false,
+        Organ::DampHeadwind { .. } => {
+            evidence.post_think_readouts.contains_key(&leaf.label)
+                || evidence
+                    .physical_histories
+                    .entry_headwinds
+                    .contains_key(&leaf.label)
+        }
+        Organ::DeltaNetControl { .. } => has_stage,
+        Organ::SubmergedPointer {
+            actuation:
+                crate::ir::PointerActuation::FocusHeadGates { .. }
+                | crate::ir::PointerActuation::AutoCloakCopyHeads { .. },
+            ..
+        } => has_stage,
+        Organ::SubmergedPointer {
+            actuation:
+                crate::ir::PointerActuation::GazePull { .. }
+                | crate::ir::PointerActuation::CoupledGazeAndGate { .. }
+                | crate::ir::PointerActuation::AttendNaturalKeys { .. },
+            ..
+        }
+        | Organ::ResidualRotation { .. }
+        | Organ::PhaseCarrier { .. }
+        | Organ::ReflexGateClamp { .. }
+        | Organ::PinIntent { .. }
+        | Organ::EpistemicStamp { .. }
+        | Organ::EpistemicRead { .. } => false,
     }
 }
 pub(super) fn installed_geometry<'a>(
@@ -37,13 +67,21 @@ pub(super) fn installed_geometry<'a>(
             Organ::DeltaNetControl { window, .. } => {
                 deltas.insert(window.target_deltanet().get());
             }
-            _ => {}
+            Organ::MarginAssist { .. }
+            | Organ::ResidualRotation { .. }
+            | Organ::PhaseCarrier { .. }
+            | Organ::ReflexGateClamp { .. }
+            | Organ::PinIntent { .. } => {}
         }
     }
-    if !gqas.is_empty() || !deltas.is_empty() {
-        geometry.w_u_top_basis = Some(wu_svd::load_w_u_top_singular_subspace_with_layout(
-            dir, 96, &layout, convention,
-        )?);
+    if !gqas.is_empty() || !deltas.is_empty() || (!mlps.is_empty() && config.num_hidden_layers > 1) {
+        let wu_rank = 96.min((config.d_model / 8).max(1));
+        geometry.w_u_top_basis = Some(
+            wu_svd::load_w_u_top_singular_subspace_with_layout(
+                dir, wu_rank, &layout, convention,
+            )?
+            .with_all_priority(),
+        );
     }
     for layer in mlps {
         let native = io::load_downstream_swiglu_block_with_convention(
@@ -174,7 +212,14 @@ pub(super) fn realize<D>(
         CircuitPlacementKind::StaticHfSafetensors {
             static_mode: StaticPlacementMode::NativeSlotReplace,
         } => "native_slot_replace",
-        _ => bail!("unsupported native stage placement"),
+        CircuitPlacementKind::StaticHfSafetensors {
+            static_mode:
+                StaticPlacementMode::ZeroWidenIdentity { .. }
+                | StaticPlacementMode::ProjectedDenseAndVocab,
+        }
+        | CircuitPlacementKind::FixedTensorExecutor { .. } => {
+            bail!("unsupported native stage placement")
+        }
     };
     finish(
         manifest,

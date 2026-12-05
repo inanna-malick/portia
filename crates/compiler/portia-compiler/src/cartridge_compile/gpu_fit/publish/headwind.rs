@@ -88,6 +88,20 @@ pub(super) fn certify(
     );
     let config = QwenCheckpointConfig::from_checkpoint_dir(dir)?;
     let layout = io::resolve_checkpoint_layout(dir, &config)?;
+    let w_u_top_basis = if config.num_hidden_layers > 1 {
+        let wu_rank = 96.min((config.d_model / 8).max(1));
+        Some(
+            crate::numerics::checkpoint::wu_svd::load_w_u_top_singular_subspace_with_layout(
+                dir,
+                wu_rank,
+                &layout,
+                config.rmsnorm_convention,
+            )?
+            .with_all_priority(),
+        )
+    } else {
+        None
+    };
     // Reuse one measured native matrix for all headwinds at that layer.
     let mut layers = BTreeMap::<usize, Vec<(usize, &HeadwindAudit)>>::new();
     for &id in &prepared.native_groups {
@@ -195,6 +209,7 @@ pub(super) fn certify(
                 archive,
                 &report,
                 &native_mlp,
+                w_u_top_basis.as_ref(),
                 id,
                 source,
             )?);
@@ -217,6 +232,7 @@ fn measure_group(
     archive: &StageEvidenceArchive,
     report: &StageInterferenceReport,
     native: &DownstreamSwigluBlock,
+    w_u_top_basis: Option<&crate::numerics::OrthonormalSubspace>,
     group_id: usize,
     source: &HeadwindAudit,
 ) -> Result<HeadwindAudit> {
@@ -302,7 +318,7 @@ fn measure_group(
         "deployed headwind guards use another fit-only target"
     );
     let mut result = source.clone();
-    verify_mounted_conditional(guard, native, axis, &mut result, manifest)?;
+    verify_mounted_conditional(guard, native, axis, w_u_top_basis, &mut result, manifest)?;
     ensure!(
         result.guard_twin_count == source.guard_twin_count
             && result.guard_background_count == source.guard_background_count,

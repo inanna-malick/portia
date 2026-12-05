@@ -202,7 +202,7 @@ pub(crate) fn assemble_compiled_circuit<'a>(
                     V2CompilerError::WireIntegrity("missing native headwind controls at the deployed receiver".into()))?;
                 let native = &geom.downstream_mlps[&group.host_mlp_layer];
                 let axis = guard_source.target_direction(&leaf.label, layer, wrong_minus_right, native.hidden_dim)?;
-                crate::solvers::mlp::headwind::verify_mounted_conditional(guard, native, axis, &mut audit, &manifest)?;
+                crate::solvers::mlp::headwind::verify_mounted_conditional(guard, native, axis, geom.w_u_top_basis.as_ref(), &mut audit, &manifest)?;
             }
             headwind_audits.push(audit);
         }
@@ -438,7 +438,7 @@ pub fn realize_native_stage_groups(
         let leaf = plan.allocated_wires.get(*member)
             .filter(|w| w.coalesce_group_id == *id && w.host_mlp_layer == group.host_mlp_layer)
             .ok_or_else(|| V2CompilerError::WireIntegrity(format!("native group {id} lacks its allocated leaf")))?;
-        if !matches!(leaf.wire.organ(), Organ::MarginAssist { .. } | Organ::DampHeadwind { .. } | Organ::PinIntent { .. } | Organ::EpistemicRead{..}|Organ::EpistemicStamp{..}|Organ::DeltaNetControl{..}|Organ::SubmergedPointer{actuation:crate::ir::PointerActuation::FocusHeadGates{..},..}) {
+        if !matches!(leaf.wire.organ(), Organ::MarginAssist { .. } | Organ::DampHeadwind { .. } | Organ::PinIntent { .. } | Organ::EpistemicRead{..}|Organ::EpistemicStamp{..}|Organ::DeltaNetControl{..}|Organ::SubmergedPointer{actuation:crate::ir::PointerActuation::FocusHeadGates{..}|crate::ir::PointerActuation::AutoCloakCopyHeads{..},..}) {
             return Err(V2CompilerError::WireIntegrity(format!("group {id} is not a native physical organ")));
         }
         Ok(group)

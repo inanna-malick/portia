@@ -181,6 +181,7 @@ pub fn shared_deltanet_observation_plan() -> DeltaNetObservationPlan {
         enabled: true,
         flush_heads: vec![0, 1, 2, 3],
         lock_heads: vec![4, 5, 6, 7],
+        rank_by_idle_alpha: true,
     }
 }
 
@@ -357,14 +358,21 @@ pub(super) fn build_sql_scale_circuit(
             })
             .collect();
         if let Some(unblend) = gqa_habit_unblend.filter(|u| u.enabled) {
-            let eyelid_org = Organ::SubmergedPointer {
-                window: GqaWindow::new(src_l, relay_layers.gqa()?)?,
-                actuation: PointerActuation::FocusHeadGates {
+            let actuation = if unblend.auto_rank_copy_heads {
+                PointerActuation::AutoCloakCopyHeads {
+                    max_heads: unblend.max_habit_heads.max(1),
+                }
+            } else {
+                PointerActuation::FocusHeadGates {
                     boost_symbolic_copy_heads: Vec::new(),
                     squelch_broad_semantic_heads: NonEmptyHeads::try_new(
                         0..unblend.max_habit_heads.max(1),
                     )?,
-                },
+                }
+            };
+            let eyelid_org = Organ::SubmergedPointer {
+                window: GqaWindow::new(src_l, relay_layers.gqa()?)?,
+                actuation,
                 angle: theta_ribbon,
             };
             ribbon_leaves.push(mk_leaf(eyelid_org, "gqa_habit_eyelid_unblend".to_string()));
@@ -380,12 +388,20 @@ pub(super) fn build_sql_scale_circuit(
             );
         }
         if let Some(dn) = deltanet_observation.filter(|d| d.enabled) {
-            let dn_org = Organ::DeltaNetControl {
-                window: DeltaNetWindow::new(src_l, relay_layers.deltanet()?)?,
-                actuation: DeltaNetActuation::DecayScrub {
+            let actuation = if dn.rank_by_idle_alpha {
+                DeltaNetActuation::AutoIdleDecayScrub {
+                    max_flush_heads: dn.flush_heads.len().max(1),
+                    max_lock_heads: dn.lock_heads.len(),
+                }
+            } else {
+                DeltaNetActuation::DecayScrub {
                     flush_heads: dn.flush_heads.clone(),
                     lock_heads: dn.lock_heads.clone(),
-                },
+                }
+            };
+            let dn_org = Organ::DeltaNetControl {
+                window: DeltaNetWindow::new(src_l, relay_layers.deltanet()?)?,
+                actuation,
                 angle: theta_ribbon,
             };
             toolobs_leaves.push(mk_leaf(dn_org, "toolobs_deltanet_decay_scrub".to_string()));
@@ -434,6 +450,7 @@ pub(super) fn build_sql_scale_circuit(
             });
         }
     }
+    let mut deferred_plan_branches: Vec<(Mode, Circuit)> = Vec::with_capacity(Mode::ALL.len());
     {
         let plan = turn_framing.plan();
         if plan
@@ -514,7 +531,7 @@ pub(super) fn build_sql_scale_circuit(
                 )
                 .scoped("shared_period_diode"),
             );
-            top_branches.push(fold_parallel(plan_leaves)?.mounted_on(HostSpan::mode_plan(mode)));
+            deferred_plan_branches.push((mode, fold_parallel(plan_leaves)?));
         }
     }
 
@@ -608,6 +625,41 @@ pub(super) fn build_sql_scale_circuit(
             };
             top_branches.push(pay_branch.mounted_on(HostSpan::mode_payload(mode)));
         }
+    }
+
+    for (mode, plan_l22) in deferred_plan_branches {
+        let plan_branch = if let (Some(src_idx), Some(unblend)) =
+            (eff_aux, gqa_habit_unblend.filter(|u| u.enabled && u.cloak_mode_plan))
+        {
+            let src_l = LayerIndex::new(src_idx);
+            let actuation = if unblend.auto_rank_copy_heads {
+                PointerActuation::AutoCloakCopyHeads {
+                    max_heads: unblend.max_habit_heads.max(1),
+                }
+            } else {
+                PointerActuation::FocusHeadGates {
+                    boost_symbolic_copy_heads: Vec::new(),
+                    squelch_broad_semantic_heads: NonEmptyHeads::try_new(
+                        0..unblend.max_habit_heads.max(1),
+                    )?,
+                }
+            };
+            let parrot_leaf = mk_leaf(
+                Organ::SubmergedPointer {
+                    window: GqaWindow::new(src_l, relay_layers.gqa()?)?,
+                    actuation,
+                    angle: theta_ribbon,
+                },
+                format!(
+                    "plan_{}_gqa_parrot_unblend",
+                    mode.typed_name().to_ascii_lowercase()
+                ),
+            );
+            parrot_leaf >> plan_l22
+        } else {
+            plan_l22
+        };
+        top_branches.push(plan_branch.mounted_on(HostSpan::mode_plan(mode)));
     }
 
     let circuit = fold_parallel(top_branches)?.scoped(format!("portia_sql_{scale_tier:?}"));

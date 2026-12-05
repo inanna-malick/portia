@@ -245,14 +245,29 @@ pub(super) struct SlotPostBf16Audit {
     pub exact_zero_ok: bool,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(super) struct CategorySlotSolverOptions {
+    pub mount_policy: portia_core::MountPolicy,
     pub unnormalized_residual_norm: Option<f64>,
     pub min_positive_gate_margin: Option<f64>,
     pub universal_positive_w_up_carrier: bool,
     pub q_protected_gate: Option<OrthonormalSubspace>,
     pub gate_nuisance_cov_rows: Vec<Vec<f64>>,
     pub gate_gamma_nuisance: f64,
+}
+
+impl Default for CategorySlotSolverOptions {
+    fn default() -> Self {
+        Self {
+            mount_policy: portia_core::MountPolicy::PermanentStatic,
+            unnormalized_residual_norm: None,
+            min_positive_gate_margin: None,
+            universal_positive_w_up_carrier: false,
+            q_protected_gate: None,
+            gate_nuisance_cov_rows: Vec::new(),
+            gate_gamma_nuisance: 0.0,
+        }
+    }
 }
 
 /// Named per-obligation compilation record replacing positional tuple indexing across

@@ -234,7 +234,8 @@ pub(crate) fn build_capture_plan(circuit: &Circuit, retained: Option<&BTreeSet<u
                         actuation:
                             PointerActuation::GazePull { .. }
                             | PointerActuation::FocusHeadGates { .. }
-                            | PointerActuation::CoupledGazeAndGate { .. },
+                            | PointerActuation::CoupledGazeAndGate { .. }
+                            | PointerActuation::AutoCloakCopyHeads { .. },
                         ..
                     }
                     | Organ::ResidualRotation { .. }

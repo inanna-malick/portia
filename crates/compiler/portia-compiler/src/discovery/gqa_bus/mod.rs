@@ -1,7 +1,10 @@
 //! Submerged GQA Pointer Bus (`ker(W_V) ∩ ker(W_U_top)`), Role-Asymmetric Rotary & `mean(W_{Q,gate})`
 //! Guards, & Factored 4-Axis Epistemic KV-Coloring Re-Exports (`discovery::gqa_bus`).
 
+pub mod nope16;
 mod pullback;
+
+pub use nope16::{NoPe16Codebook, NOPE16_BITS};
 
 pub use crate::discovery::epistemic::ops::IntoEpistemicProjection;
 pub use crate::discovery::epistemic::{
@@ -255,6 +258,96 @@ impl GqaPointerLayer {
     #[must_use]
     pub const fn kv_group_size(&self) -> usize {
         self.num_q_heads / self.num_kv_heads
+    }
+
+    /// Rank query heads descending by NoPE `[rotary_dim..head_dim)` QK*V copy/parrot capacity.
+    pub fn rank_passthrough_copy_heads(&self, max_heads: usize) -> Result<Vec<usize>, V2CompilerError> {
+        self.ensure_submerged_pointer_supported("rank_passthrough_copy_heads")?;
+        if max_heads == 0 {
+            return Err(V2CompilerError::InvalidConfig {
+                context: "GqaPointerLayer::rank_passthrough_copy_heads",
+                reason: "max_heads must be >= 1".to_string(),
+            });
+        }
+        let pass_d = self.passthrough_dim();
+        let grp = self.kv_group_size().max(1);
+        let layout = self.query_layout();
+        let mut k_pass_by_kv: Vec<Vec<Vec<f64>>> = Vec::with_capacity(self.num_kv_heads);
+        let mut k_gram_by_kv: Vec<Vec<f64>> = Vec::with_capacity(self.num_kv_heads);
+        let mut v_norm_by_kv = vec![0.0_f64; self.num_kv_heads];
+        for kv in 0..self.num_kv_heads {
+            let k0 = kv * self.head_dim + self.rotary_dim;
+            let v0 = kv * self.head_dim;
+            let k_rows: Vec<Vec<f64>> = (0..pass_d)
+                .map(|p| {
+                    let kn = self.k_norm_scale[self.rotary_dim + p];
+                    self.w_k_proj
+                        .row(k0 + p)
+                        .iter()
+                        .zip(&self.input_norm_scale)
+                        .map(|(&w, &s)| kn * w * s)
+                        .collect()
+                })
+                .collect();
+            let mut k_gram = vec![0.0_f64; pass_d * pass_d];
+            for p1 in 0..pass_d {
+                for p2 in p1..pass_d {
+                    let g: f64 = k_rows[p1].iter().zip(&k_rows[p2]).map(|(a, b)| a * b).sum();
+                    k_gram[p1 * pass_d + p2] = g;
+                    k_gram[p2 * pass_d + p1] = g;
+                }
+            }
+            let mut v_sq = 0.0_f64;
+            for p in 0..self.head_dim {
+                v_sq += self
+                    .w_v_proj
+                    .row(v0 + p)
+                    .iter()
+                    .zip(&self.input_norm_scale)
+                    .map(|(&w, &s)| (w * s).powi(2))
+                    .sum::<f64>();
+            }
+            v_norm_by_kv[kv] = v_sq.max(1e-24).sqrt();
+            k_pass_by_kv.push(k_rows);
+            k_gram_by_kv.push(k_gram);
+        }
+        // Scan ALL query heads `0..num_q_heads` (including upper heads H6/H7!) by exact NoPE
+        // `Plan: -> Prev_Turn_Plan` same-anchor trace `tr(W_Q_pass^T W_K_pass)` + bilinear `||W_Q_pass^T W_K_pass||_F`:
+        let mut head_scores = Vec::with_capacity(self.num_q_heads);
+        for h in 0..self.num_q_heads {
+            let kv = h / grp;
+            let q0 = layout.head_query_row_offset(h, self.head_dim) + self.rotary_dim;
+            let q_rows: Vec<Vec<f64>> = (0..pass_d)
+                .map(|p| {
+                    let qn = self.q_norm_scale[self.rotary_dim + p];
+                    self.w_q_proj
+                        .row(q0 + p)
+                        .iter()
+                        .zip(&self.input_norm_scale)
+                        .map(|(&w, &s)| qn * w * s)
+                        .collect()
+                })
+                .collect();
+            let k_rows = &k_pass_by_kv[kv];
+            let k_gram = &k_gram_by_kv[kv];
+            let mut same_anchor_trace = 0.0_f64;
+            for p in 0..pass_d {
+                same_anchor_trace += q_rows[p].iter().zip(&k_rows[p]).map(|(a, b)| a * b).sum::<f64>();
+            }
+            let mut qk_frob_sq = 0.0_f64;
+            for p1 in 0..pass_d {
+                for p2 in 0..pass_d {
+                    let gq: f64 = q_rows[p1].iter().zip(&q_rows[p2]).map(|(a, b)| a * b).sum();
+                    qk_frob_sq += gq * k_gram[p1 * pass_d + p2];
+                }
+            }
+            let qk_affinity = same_anchor_trace.max(0.0) + qk_frob_sq.max(0.0).sqrt();
+            head_scores.push((qk_affinity * v_norm_by_kv[kv], h));
+        }
+        head_scores.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let mut selected: Vec<usize> = head_scores.into_iter().take(max_heads.min(self.num_q_heads)).map(|(_, h)| h).collect();
+        selected.sort_unstable();
+        Ok(selected)
     }
 
     #[inline]

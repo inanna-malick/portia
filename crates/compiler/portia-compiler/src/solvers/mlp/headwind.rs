@@ -3,6 +3,8 @@ mod evidence;
 use crate::discovery::DownstreamSwigluBlock;
 use crate::error::V2CompilerError;
 use crate::export_safetensors::compute_native_base_triplet_sha256;
+use crate::numerics::sod::quantize_and_polish_bf16_nullspace;
+use crate::numerics::subspace::OrthonormalSubspace;
 use crate::numerics::{dot_f64, l2_norm, normalize_unit_vec, silu_f64, StateMatrix};
 use crate::wire::{HeadwindAudit, HeadwindTarget};
 use crate::wire::WireNativeMlpReplaceSpecJson;
@@ -89,12 +91,39 @@ pub(crate) fn conditional_solver_config(
     Ok(fitted)
 }
 
+/// Project `wrong_minus_right` strictly into `ker(W_U_top)` before native channel attribution
+/// so `DampHeadwind` selects internal cognitive posture channels rather than lexical `lm_head` rows.
+pub fn project_headwind_axis_into_ker_wu(
+    wrong_minus_right: &[f64],
+    w_u_top_basis: Option<&OrthonormalSubspace>,
+) -> Result<Vec<f64>, V2CompilerError> {
+    if wrong_minus_right.is_empty() || !wrong_minus_right.iter().all(|v| v.is_finite()) {
+        return Err(invalid("unusable false-alarm direction"));
+    }
+    let projected = match w_u_top_basis.filter(|q| q.rank() > 0) {
+        Some(q_wu) => {
+            if q_wu.hidden_dim() != wrong_minus_right.len() {
+                return Err(V2CompilerError::DimensionMismatch {
+                    context: "project_headwind_axis_into_ker_wu",
+                    expected: wrong_minus_right.len(),
+                    actual: q_wu.hidden_dim(),
+                });
+            }
+            q_wu.project_out(&q_wu.project_out(wrong_minus_right))
+        }
+        None => wrong_minus_right.to_vec(),
+    };
+    normalize_unit_vec(&projected).ok_or_else(|| invalid("unusable false-alarm direction in ker(W_U_top)"))
+}
+
 /// Fit the signed failed-minus-passing twin contrast against independent background rows.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn fit_damping(
     native: &DownstreamSwigluBlock,
     [failed, passed]: [&StateMatrix; 2],
     background: &StateMatrix,
     wrong_minus_right: &[f64],
+    w_u_top_basis: Option<&OrthonormalSubspace>,
     max_channels: usize,
     epsilon_bg: f64,
     conditional_slot: (portia_core::MountPolicy, portia_core::PhysicalSlotIndex),
@@ -116,8 +145,8 @@ pub(crate) fn fit_damping(
             "expected aligned failed/passed twins and background controls in the native MLP width",
         ));
     }
-    let axis = normalize_unit_vec(wrong_minus_right)
-        .ok_or_else(|| invalid("unusable false-alarm direction"))?;
+    let axis = project_headwind_axis_into_ker_wu(wrong_minus_right, w_u_top_basis)?;
+    let wu_prio = w_u_top_basis.filter(|q| q.rank() > 0).map(|q| q.clone().with_all_priority());
     let d = native.hidden_dim;
     let failed = failed.quantize_bf16();
     let passed = passed.quantize_bf16();
@@ -146,11 +175,18 @@ pub(crate) fn fit_damping(
             continue;
         }
 
-        // Use the deployed bf16 projection delta for the collateral calculation.
-        let projection = column
+        // Use the deployed bf16 projection delta (with 1-ULP ker(W_U_top) polish) for collateral.
+        let target_delta: Vec<f64> = axis.iter().map(|&u| -alignment * u).collect();
+        let polished_new = if let Some(ref q_prio) = wu_prio {
+            let delta_bf16 = quantize_and_polish_bf16_nullspace(&target_delta, Some(q_prio), 6);
+            column.iter().zip(&delta_bf16).map(|(&w, d_b)| bf16::from_f64(w + d_b.to_f64()).to_f64()).collect::<Vec<_>>()
+        } else {
+            column.iter().zip(&axis).map(|(&w, &u)| bf16::from_f64(w - alignment * u).to_f64()).collect::<Vec<_>>()
+        };
+        let projection = polished_new
             .iter()
-            .zip(&axis)
-            .map(|(&w, &u)| bf16::from_f64(w - alignment * u).to_f64() - w)
+            .zip(&column)
+            .map(|(&w_new, &w)| w_new - w)
             .collect::<Vec<_>>();
         if !projection.iter().all(|v| v.is_finite()) {
             return Err(invalid("nonfinite deployed projection"));
@@ -277,10 +313,12 @@ pub(crate) fn fit_damping(
 pub(crate) fn verify_guard(
     capture: &HeadwindCapture,
     axis: &[f64],
+    w_u_top_basis: Option<&OrthonormalSubspace>,
     audit: &mut HeadwindAudit,
     effect: impl Fn(&[f64]) -> Result<Vec<f64>, V2CompilerError>,
 ) -> Result<(), V2CompilerError> {
-    verify_guard_effects(capture, axis, audit, |x| effect(x).map(|v| [v]))
+    let eff_axis = project_headwind_axis_into_ker_wu(axis, w_u_top_basis)?;
+    verify_guard_effects(capture, &eff_axis, audit, |x| effect(x).map(|v| [v]))
 }
 
 fn verify_guard_effects<const N: usize>(
@@ -336,14 +374,17 @@ fn verify_guard_effects<const N: usize>(
 
 /// Check both this brake's own interval and the complete additive edit at its active bank.
 /// Each comparison uses the same paired held-out rows and independent background controls.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_conditional_guard(
     capture: &HeadwindCapture,
     native: &DownstreamSwigluBlock,
     axis: &[f64],
+    w_u_top_basis: Option<&OrthonormalSubspace>,
     audit: &mut HeadwindAudit,
     slots: std::ops::Range<usize>,
     co_mounted: &[&crate::wire::WireSlotEntryJson],
 ) -> Result<(), V2CompilerError> {
+    let eff_axis = project_headwind_axis_into_ker_wu(axis, w_u_top_basis)?;
     let mut matches = co_mounted
         .iter()
         .filter(|e| e.slot_lo == slots.start && e.slot_hi == slots.end);
@@ -353,7 +394,7 @@ pub(crate) fn verify_conditional_guard(
     if matches.next().is_some() {
         return Err(invalid("conditional headwind interval is ambiguous"));
     }
-    verify_guard_effects(capture, axis, audit, |x| {
+    verify_guard_effects(capture, &eff_axis, audit, |x| {
         let row = super::actuation::MlpProjectionRow::from_native(native, x)?;
         let own = row.delta([*selected])?;
         let joint = if co_mounted.len() == 1 { own.clone() } else { row.delta(co_mounted.iter().copied())? };
@@ -366,6 +407,7 @@ pub(crate) fn verify_mounted_conditional(
     capture: &HeadwindCapture,
     native: &DownstreamSwigluBlock,
     axis: &[f64],
+    w_u_top_basis: Option<&OrthonormalSubspace>,
     audit: &mut HeadwindAudit,
     manifest: &crate::wire::WireCartridgeManifestJson,
 ) -> Result<(), V2CompilerError> {
@@ -423,7 +465,7 @@ pub(crate) fn verify_mounted_conditional(
         if rows.windows(2).any(|e| e[0].slot_hi > e[1].slot_lo) {
             return Err(invalid("physically co-mounted headwind rows overlap"));
         }
-        verify_conditional_guard(capture, native, axis, &mut measured, lo..hi, &rows)?;
+        verify_conditional_guard(capture, native, axis, w_u_top_basis, &mut measured, lo..hi, &rows)?;
         worst = worst.min(measured.min_guard_differential_push);
         collateral = collateral.max(measured.max_background_l2);
         Ok(())
@@ -594,6 +636,7 @@ mod tests {
             [&fail, &pass],
             &fail,
             &[1., 0., 0., 0.],
+            None,
             2,
             0.01,
             (portia_core::MountPolicy::PermanentStatic, portia_core::PhysicalSlotIndex::new(3)),
@@ -685,7 +728,7 @@ mod tests {
         let mut large_native = geom.downstream_mlps[&layer.get()].clone();
         large_native.w_down_cols = mat(&[basis(4, 65_536.), basis(4, 65_536.)]);
         let unobservable = verify_conditional_guard(
-            &heldout, &large_native, &readout, &mut audit.clone(),
+            &heldout, &large_native, &readout, None, &mut audit.clone(),
             entry.slot_lo..entry.slot_hi, &[entry],
         ).unwrap_err();
         assert!(unobservable.to_string().contains("no differential damping"));
@@ -696,7 +739,7 @@ mod tests {
         dead.w_down.iter_mut().for_each(|row| row.fill(0.));
         let check = |own: &crate::wire::WireSlotEntryJson, other: &crate::wire::WireSlotEntryJson| {
             verify_conditional_guard(
-                &heldout, &geom.downstream_mlps[&layer.get()], &readout, &mut audit.clone(), own.slot_lo..own.slot_hi, &[own, other],
+                &heldout, &geom.downstream_mlps[&layer.get()], &readout, None, &mut audit.clone(), own.slot_lo..own.slot_hi, &[own, other],
             )
         };
         // A neighbor supplies a signed correction, but the declared brake is dead.

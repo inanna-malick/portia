@@ -88,6 +88,10 @@ pub enum DeltaNetActuation {
         flush_heads: Vec<usize>,
         lock_heads: Vec<usize>,
     },
+    AutoIdleDecayScrub {
+        max_flush_heads: usize,
+        max_lock_heads: usize,
+    },
     WriteShield {
         shield_heads: Vec<usize>,
     },

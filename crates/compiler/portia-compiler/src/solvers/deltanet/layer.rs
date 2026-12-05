@@ -274,6 +274,62 @@ impl DeltaNetGateLayer {
         self.w_z_head_means.as_ref()
     }
 
+    /// Idle retention factor `alpha_idle[h] = exp(-exp(A_log[h]) * softplus(dt_bias[h]))`.
+    pub fn idle_alpha(&self, head: usize) -> Result<f64, V2CompilerError> {
+        if head >= self.num_heads {
+            return Err(V2CompilerError::HeadOutOfRange {
+                head,
+                num_q_heads: self.num_heads,
+            });
+        }
+        match &self.retention {
+            RetentionSchedule::Uniform => Ok(0.5),
+            RetentionSchedule::PerHead(ph) => {
+                let z = ph.dt_bias()[head];
+                let a_exp = ph.a_log()[head].exp();
+                let softplus = z.max(0.0) + (-z.abs()).exp().ln_1p();
+                Ok((-a_exp * softplus).exp().clamp(0.0, 1.0))
+            }
+        }
+    }
+
+    /// Partition checkpoint heads into `(flush_heads, lock_heads)` from `A_log` / `dt_bias` idle `alpha_h`.
+    /// Highest-retention heads (`alpha_idle` largest) become `lock_heads`; faster-decaying heads become `flush_heads`.
+    pub fn rank_idle_retention_heads(
+        &self,
+        max_flush: usize,
+        max_lock: usize,
+    ) -> Result<(Vec<usize>, Vec<usize>), V2CompilerError> {
+        if self.num_heads == 0 || max_flush == 0 {
+            return Err(V2CompilerError::InvalidConfig {
+                context: "DeltaNetGateLayer::rank_idle_retention_heads",
+                reason: "requires num_heads >= 1 and max_flush >= 1".to_string(),
+            });
+        }
+        match &self.retention {
+            RetentionSchedule::Uniform => {
+                let n_flush = max_flush.min(self.num_heads).max(1);
+                let flush: Vec<usize> = (0..n_flush).collect();
+                let lock: Vec<usize> = (n_flush..(n_flush + max_lock).min(self.num_heads)).collect();
+                Ok((flush, lock))
+            }
+            RetentionSchedule::PerHead(_) => {
+                let mut scored: Vec<(f64, usize)> = (0..self.num_heads)
+                    .map(|h| Ok((self.idle_alpha(h)?, h)))
+                    .collect::<Result<_, V2CompilerError>>()?;
+                // Ascending idle_alpha: lowest retention first -> flush_heads; highest retention -> lock_heads.
+                scored.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                let n_lock = max_lock.min(self.num_heads.saturating_sub(1));
+                let mut lock: Vec<usize> = scored[self.num_heads - n_lock..].iter().map(|&(_, h)| h).collect();
+                let n_flush = max_flush.min(self.num_heads - n_lock).max(1);
+                let mut flush: Vec<usize> = scored[..n_flush].iter().map(|&(_, h)| h).collect();
+                flush.sort_unstable();
+                lock.sort_unstable();
+                Ok((flush, lock))
+            }
+        }
+    }
+
     /// Active retention Jacobian weight $|\partial \alpha_h / \partial a_h| = \alpha_h\,A_h\,\sigma(\bar{a}_h + b_{\text{dt},h})$.
     pub fn retention_jacobian_slope(
         &self,

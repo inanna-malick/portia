@@ -195,7 +195,7 @@ fn realize_from_capture<'a, D: Clone + crate::ir::lowered_plan::PlanDomain>(
     let mut candidate = if stance.is_empty() {
         direct.take().context("missing physical realization")?
     } else {
-        let mut projected = super::stance_capture::realize_allocated_stances(input, &plan, options, &mut capture, prepared, &stance, &staged_stance_axes, &stance_gate_rows)?;
+        let mut projected = super::stance_capture::realize_allocated_stances(input, &plan, options, &mut capture, prepared, &stance, &staged_stance_axes, &stance_gate_rows, Some(installed))?;
         if let Some(direct) = direct {
             join_physical_stance(&mut projected, direct, prepared.stage_replay.is_some())?;
         }
@@ -499,31 +499,45 @@ fn emit_with_source_digest<D>(
                 "conflicting measured tensors for one circuit trigger and site"
             );
         }
+        let solver_cfg = crate::solvers::V2SolverConfig::for_mount_policy(
+            alloc.span.mount,
+            d,
+            on.nrows(),
+            off.nrows(),
+        );
+        let q_preserve = matches!(alloc.span.mount, MountPolicy::DynamicBank(_))
+            .then(|| {
+                crate::solvers::conic::scale::build_continuation_preserve_gate(
+                    &on,
+                    &off,
+                    (d / 8).clamp(1, 16),
+                )
+            })
+            .transpose()?
+            .flatten();
         match alloc.wire.trigger() {
             TriggerHandle::Locus(l) => {
                 ensure!(
                     ev.polarities.is_empty(),
                     "unipolar locus cannot consume axis polarities"
                 );
-                registry.bind_locus(
-                    l,
-                    LocusCapture::new(layer, on, residual.clone(), off.clone(), Default::default())
-                        .after_upstream_layers(stage),
-                );
+                let mut cap = LocusCapture::new(layer, on, residual.clone(), off.clone(), solver_cfg)
+                    .after_upstream_layers(stage);
+                cap.q_preserve_gate = q_preserve;
+                registry.bind_locus(l, cap);
             }
             TriggerHandle::Axis(a) => {
-                registry.bind_axis(
-                    a,
-                    AxisCapture::try_new(
-                        layer,
-                        on,
-                        ev.polarities.clone(),
-                        residual.clone(),
-                        off.clone(),
-                        Default::default(),
-                    )?
-                    .after_upstream_layers(stage),
-                );
+                let mut cap = AxisCapture::try_new(
+                    layer,
+                    on,
+                    ev.polarities.clone(),
+                    residual.clone(),
+                    off.clone(),
+                    solver_cfg,
+                )?
+                .after_upstream_layers(stage);
+                cap.q_preserve_gate = q_preserve;
+                registry.bind_axis(a, cap);
             }
         }
         match alloc.wire.organ() {
@@ -551,7 +565,7 @@ fn emit_with_source_digest<D>(
                 } else {registry.bind_model_margin_assist(alloc.wire.trigger(), layer, envelope.clone(),model_family.as_deref())?;}
             }
             Organ::PinIntent { .. } | Organ::ResidualRotation { .. } => {}
-            Organ::EpistemicStamp{..}|Organ::EpistemicRead{..}|Organ::SubmergedPointer{actuation:crate::ir::PointerActuation::FocusHeadGates{..},..}|Organ::DeltaNetControl{..} if selected.is_some()=>{}
+            Organ::EpistemicStamp{..}|Organ::EpistemicRead{..}|Organ::SubmergedPointer{actuation:crate::ir::PointerActuation::FocusHeadGates{..}|crate::ir::PointerActuation::AutoCloakCopyHeads{..},..}|Organ::DeltaNetControl{..} if selected.is_some()=>{}
             other => bail!(
                 "physical category leaf {} needs {} checkpoint geometry that is absent from the category capture",
                 leaf.rule, organ_tag(other)
@@ -641,7 +655,7 @@ fn finish<D>(mut manifest:crate::wire::WireCartridgeManifestJson,plan:&LoweredCi
     })
 }
 
-mod staged;
+pub mod staged;
 pub(crate) use staged::registered_leaf;
 
 #[cfg(test)]
