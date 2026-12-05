@@ -13,6 +13,28 @@ pub use super::span_grammar::{
     sealed_mode_empty_payload_spec,
 };
 
+/// Identifier visibility policy for SQL `.lark` masks and AST binding.
+///
+/// `OpenDialectValid` removes progressive-discovery training wheels so any syntactically valid,
+/// non-reserved SQL table or column identifier is admissible in `DESCRIBE`, `SELECT`, `INSERT`,
+/// `UPDATE`, and `DELETE` from Turn 0 while preserving hard `ReadOnly` and `WriteConfirm` gates.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SqlIdentifierScopePolicy {
+    /// Legacy training-wheels gate restricting queries/mutations to previously `DESCRIBE`d tables.
+    DisclosedOnly,
+    /// Training-wheels-off policy admitting all dialect-valid SQL table and column identifiers.
+    #[default]
+    OpenDialectValid,
+}
+
+impl SqlIdentifierScopePolicy {
+    #[must_use]
+    pub const fn allows_unprobed_identifiers(self) -> bool {
+        matches!(self, Self::OpenDialectValid)
+    }
+}
+
 /// Causal discovery lattice: an undiscovered catalog provably has zero probed schemas, so
 /// "catalog not discovered, yet schemas probed" is not representable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

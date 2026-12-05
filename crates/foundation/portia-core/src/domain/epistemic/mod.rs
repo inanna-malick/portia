@@ -60,6 +60,55 @@ impl CognitiveHabit {
     ];
 }
 
+/// Domain-universal (`Layer B`: `SQL ∩ Math ∩ Coding`) sub-cone partition over `<think>` trajectories.
+///
+/// Separates uninspected schema/environment speculation (`Sub-cone A`) and post-settlement circular
+/// `\n\nWait` rehash (`Sub-cone C`) into unimodal `ker(W_U_top)` steering sub-cones while preserving
+/// a zero-gain hands-off guard fold during first-pass verification over fresh evidence (`Sub-cone B`).
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThinkingSubcone {
+    /// Uninspected external state + speculative naming -> steer toward `[Curious-Scout]` inspection.
+    UninspectedSpeculationToScout,
+    /// Active first-pass reasoning or verification over disclosed evidence (`0.0` proportional gain).
+    FreshEvidenceHandsOff,
+    /// Settled action plan followed by self-referential `\n\nWait` circularity (`cos >= 0.90`) -> handoff.
+    PostSettlementCircularHandoff,
+}
+
+impl ThinkingSubcone {
+    pub const ALL: [(Self, &'static str); 3] = [
+        (Self::UninspectedSpeculationToScout, "uninspected_speculation_to_scout"),
+        (Self::FreshEvidenceHandsOff, "fresh_evidence_hands_off"),
+        (Self::PostSettlementCircularHandoff, "post_settlement_circular_handoff"),
+    ];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UninspectedSpeculationToScout => "uninspected_speculation_to_scout",
+            Self::FreshEvidenceHandsOff => "fresh_evidence_hands_off",
+            Self::PostSettlementCircularHandoff => "post_settlement_circular_handoff",
+        }
+    }
+
+    #[must_use]
+    pub const fn requires_active_steering(self) -> bool {
+        match self {
+            Self::UninspectedSpeculationToScout | Self::PostSettlementCircularHandoff => true,
+            Self::FreshEvidenceHandsOff => false,
+        }
+    }
+}
+
+/// Recorded `<think>` cursor classification for 3-subcone parts-choreography fitting and guards.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ThinkingSubconeObservation {
+    pub subcone: ThinkingSubcone,
+    pub token_offset: usize,
+    pub self_similarity_cos: Option<f64>,
+}
+
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct EpistemicReading {
     pub coords: EpistemicCoords,
