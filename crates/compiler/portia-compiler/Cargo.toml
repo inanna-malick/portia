@@ -13,7 +13,6 @@ portia-compiler-inkling.workspace = true
 portia-numerics.workspace = true
 
 portia-arch.workspace = true
-portia-tensor-vm.workspace = true
 portia-core.workspace = true
 safetensors-surgeon.workspace = true
 anyhow.workspace = true

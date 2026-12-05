@@ -4,7 +4,7 @@
 mod coverage;
 mod mode_decode;
 
-use crate::cartridge_compile::elaborate::on_cursor::OrientTrunkModeSets;
+use crate::cartridge_compile::gpu_fit::fisher_geometry::OrientTrunkModeSets;
 use crate::cartridge_compile::input_specs::{PipeSlotObligationSpec, TensorPipeCaptureResponse};
 use crate::numerics::{dot_f64, l2_norm, normalize_unit_vec, StateMatrix};
 use crate::wire::{

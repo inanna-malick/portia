@@ -532,7 +532,7 @@ pub(in crate::cartridge_compile::gpu_fit) fn indistinguishable_guard(
     prepared: &PreparedFit,
     obligations: &[PipeSlotObligationSpec],
 ) -> Option<String> {
-    use crate::cartridge_compile::elaborate::on_cursor::OrientTrunkModeSets;
+    use crate::cartridge_compile::gpu_fit::fisher_geometry::OrientTrunkModeSets;
     let modes = OrientTrunkModeSets::from_obligations(obligations);
     for ob in obligations {
         let Some(stage) = prepared

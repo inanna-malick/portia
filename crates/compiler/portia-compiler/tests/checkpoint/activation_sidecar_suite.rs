@@ -6,8 +6,8 @@ mod sidecar;
 
 use half::{bf16, f16};
 use portia_compiler::cartridge_compile::{
-    CompileCartridgeInputSpec, CompileSessionMutability, CompilerWeightGeometrySpec,
-    QkLayerVectorsSpec, TargetReadoutPolicy,
+    hydrate_and_verify_sql_sidecar, CaptureStatus,
+    CompileCartridgeInputSpec, CompilerWeightGeometrySpec,
 };
 use portia_compiler::{read_activation_sidecar, write_f64_row_matrices_sidecar};
 use portia_core::{CartridgeBank, LayerIndex, Mode, MountPolicy};
@@ -26,16 +26,6 @@ fn build_sql_spec_fixture() -> CompileCartridgeInputSpec {
     let mut vocab_top_k_eigvecs = vec![vec![0.0; 2]; d];
     vocab_top_k_eigvecs[28][0] = 1.0;
     vocab_top_k_eigvecs[29][1] = 1.0;
-    let qk_layer_vectors = BTreeMap::from([(
-        LayerIndex::new(18),
-        QkLayerVectorsSpec {
-            v_pos_gate: Some(unit_vec(d, 5)),
-            v_neg_gate: Some(unit_vec(d, 6)),
-            v_qk_set: Some(unit_vec(d, 7)),
-            v_qk_where: Some(unit_vec(d, 8)),
-            ..QkLayerVectorsSpec::default()
-        },
-    )]);
     let named_token_unembeddings = BTreeMap::from([
         (Mode::Read.as_str().to_owned(), unit_vec(d, 10)),
         (Mode::Ask.as_str().to_owned(), unit_vec(d, 11)),
@@ -55,29 +45,25 @@ fn build_sql_spec_fixture() -> CompileCartridgeInputSpec {
             .map(|idx| 0.03 * ((idx % 7) as f64))
             .collect(),
         mean_natural_token_norm: 0.75,
-        qk_layer_vectors,
-        deltanet_layer_weights: BTreeMap::new(),
         named_token_unembeddings,
-        downstream_mlp_anti_echo: None,
         rmsnorm_convention: portia_core::RmsNormWeightConvention::default(),
     };
     sidecar::sql_capture("rev-wave8-sidecar", obligations, geometry)
 }
 
 #[test]
-fn sql_safetensors_sidecar_relative_path_matches_inline_manifest_bit_for_bit() {
+fn sql_safetensors_sidecar_relative_path_matches_inline_capture_sha256_bit_for_bit() {
     let dir = tempfile::tempdir().unwrap();
     let inline_spec = build_sql_spec_fixture();
     let inline_in = dir.path().join("inline_capture.json");
 
     let raw_inline_json = serde_json::to_string(&inline_spec).unwrap();
     std::fs::write(&inline_in, &raw_inline_json).unwrap();
-    // Parse back from JSON so both inline and `.safetensors` sidecar start from the exact same `f64` bits
-    // (`serde_json` without `float_roundtrip` can shift non-dyadic base-10 literals by 1 ULP on text parse).
-    let parsed_inline_spec: CompileCartridgeInputSpec = serde_json::from_str(&raw_inline_json).unwrap();
+    let parsed_inline_spec: CompileCartridgeInputSpec =
+        serde_json::from_str(&raw_inline_json).unwrap();
 
-    let (manifest_inline, prov_inline) = sidecar::realize(&inline_in)
-        .expect("inline SQL capture should compile cleanly");
+    let (hydrated_inline, _, sha_inline) =
+        sidecar::hydrate_and_hash(&inline_in).expect("inline SQL capture should hydrate cleanly");
 
     let sidecar_rel = "sub/cap_08b.json.activations.safetensors";
     let sidecar_abs = dir.path().join(sidecar_rel);
@@ -85,102 +71,59 @@ fn sql_safetensors_sidecar_relative_path_matches_inline_manifest_bit_for_bit() {
     sidecar::write_sidecar(&mut sidecar_spec, &sidecar_abs, sidecar_rel, BTreeMap::new());
 
     let sidecar_json = serde_json::to_string(&sidecar_spec).unwrap();
-    assert!(!sidecar_json.contains("\"activations\":"), "empty inline activations must be omitted");
-    assert!(!sidecar_json.contains("\"residuals\":"), "empty inline residuals must be omitted");
-    assert!(!sidecar_json.contains("\"background_activations\":"));
+    assert!(!sidecar_json.contains("\"activations\":"));
+    assert!(!sidecar_json.contains("\"residuals\":"));
 
     let sidecar_in = dir.path().join("sidecar_capture.json");
-
     std::fs::write(&sidecar_in, &sidecar_json).unwrap();
 
-    let (manifest_sidecar, prov_sidecar) = sidecar::realize(&sidecar_in)
-        .expect("sidecar SQL capture should compile cleanly");
+    let (hydrated_sidecar, _, sha_sidecar) =
+        sidecar::hydrate_and_hash(&sidecar_in).expect("sidecar SQL capture should hydrate cleanly");
+    assert_eq!(sha_inline, sha_sidecar);
+    assert_eq!(hydrated_inline.activations, hydrated_sidecar.activations);
+    assert_eq!(hydrated_inline.residuals, hydrated_sidecar.residuals);
 
-    assert_eq!(
-        manifest_inline.header.as_ref().unwrap().capture_sha256,
-        manifest_sidecar.header.as_ref().unwrap().capture_sha256
-    );
-    assert_eq!(manifest_inline, manifest_sidecar);
-    assert_eq!(
-        manifest_inline.to_json_compact().unwrap(),
-        manifest_sidecar.to_json_compact().unwrap()
-    );
-    assert_eq!(prov_inline.bisim, prov_sidecar.bisim);
-
-    // IEEE-754 `-0.0` vs `+0.0` across inline JSON (`"-0.0"`) and raw `.safetensors` (`0x8000...`)
-    // produces bit-identical canonical `capture_sha256` and manifests:
     let neg_inline_json = raw_inline_json.replace(":0.0,", ":-0.0,").replace("[0.0,", "[-0.0,");
     assert!(neg_inline_json.contains("-0.0"));
     let neg_in = dir.path().join("neg_zero_inline.json");
-
     std::fs::write(&neg_in, &neg_inline_json).unwrap();
-    let manifest_neg_zero = sidecar::realize(&neg_in)
-    .map(|(manifest, _)| manifest)
-        .expect("inline -0.0 capture must compile cleanly");
-    assert_eq!(
-        manifest_neg_zero.header.as_ref().unwrap().capture_sha256,
-        manifest_sidecar.header.as_ref().unwrap().capture_sha256
-    );
-    assert_eq!(manifest_neg_zero, manifest_sidecar);
+    let (_, _, sha_neg_zero) = sidecar::hydrate_and_hash(&neg_in).unwrap();
+    assert_eq!(sha_neg_zero, sha_sidecar);
 
-    // Unified activation + `geometry.*` `.safetensors` sidecar (`take_safetensors_matrices`)
-    // omits inline 2D weight matrices in JSON and produces bit-identical `capture_sha256` & manifest!
-    let mut geom_sidecar_spec = serde_json::from_str::<CompileCartridgeInputSpec>(&raw_inline_json).unwrap();
-    if let Some(ref mut geom) = geom_sidecar_spec.compiler_weight_geometry {
-        geom.downstream_mlp_anti_echo = Some(
-            portia_compiler::cartridge_compile::DownstreamMlpAntiEchoSpec {
-                w_gate: vec![unit_vec(32, 0), unit_vec(32, 1)],
-                w_up: vec![unit_vec(32, 2), unit_vec(32, 3)],
-                w_down: (0..32)
-                    .map(|r| if r == 4 { vec![0.5, -0.25] } else { vec![0.0, 0.0] })
-                    .collect(),
-                post_attn_norm_weight: vec![0.02; 32],
-                top_k_anti_echo_neurons: 2,
-            },
-        );
-        geom.qk_layer_vectors.get_mut(&LayerIndex::new(18)).unwrap().w_q =
-            Some(vec![unit_vec(32, 7), unit_vec(32, 8)]);
-    }
-    let full_inline_in = dir.path().join("full_geom_inline.json");
-
-    let full_inline_raw = serde_json::to_string(&geom_sidecar_spec).unwrap();
-    std::fs::write(&full_inline_in, &full_inline_raw).unwrap();
-    let parsed_full: CompileCartridgeInputSpec = serde_json::from_str(&full_inline_raw).unwrap();
-    let (manifest_full_inline, _) = sidecar::realize(&full_inline_in).unwrap();
-
-    let mut slim_spec = parsed_full;
+    let parsed_full: CompileCartridgeInputSpec = serde_json::from_str(&raw_inline_json).unwrap();
+    let mut slim_spec = parsed_full.clone();
     let geom_owned = slim_spec
         .compiler_weight_geometry
         .as_mut()
         .unwrap()
         .take_safetensors_matrices();
-    assert!(geom_owned.contains_key("geometry.downstream_mlp_anti_echo.w_gate"));
-    assert!(geom_owned.contains_key("geometry.qk_layer_vectors.18.w_q"));
+    assert!(geom_owned.contains_key("geometry.vocab_top_k_eigvecs"));
+    assert!(geom_owned.contains_key("geometry.protected_sql_embeddings"));
 
     let unified_sc_rel = "unified_act_and_geom.safetensors";
     let unified_sc_abs = dir.path().join(unified_sc_rel);
     sidecar::write_sidecar(&mut slim_spec, &unified_sc_abs, unified_sc_rel, geom_owned);
     let slim_json = serde_json::to_string(&slim_spec).unwrap();
-    assert!(!slim_json.contains("\"w_gate\":"));
     assert!(!slim_json.contains("\"vocab_top_k_eigvecs\":"));
 
     let slim_in = dir.path().join("unified_slim_in.json");
-
     std::fs::write(&slim_in, &slim_json).unwrap();
-    let (manifest_unified, _) = sidecar::realize(&slim_in)
-        .expect("unified activation + geometry sidecar must compile cleanly");
+    let (hydrated_unified, _, sha_unified) = sidecar::hydrate_and_hash(&slim_in).unwrap();
+    assert_eq!(sha_inline, sha_unified);
     assert_eq!(
-        manifest_full_inline.header.as_ref().unwrap().capture_sha256,
-        manifest_unified.header.as_ref().unwrap().capture_sha256
+        hydrated_unified.compiler_weight_geometry,
+        parsed_full.compiler_weight_geometry
     );
-    assert_eq!(manifest_full_inline, manifest_unified);
 }
 
 #[test]
 fn sidecar_reader_decodes_f64_f32_bf16_f16_and_fails_closed_on_corrupt_inputs() {
     let dir = tempfile::tempdir().unwrap();
     let multi_path = dir.path().join("multi_dtype.safetensors");
-    let f32_bytes: Vec<u8> = [1.25f32, -2.5, -0.0, 4.0].into_iter().flat_map(f32::to_le_bytes).collect();
+    let f32_bytes: Vec<u8> = [1.25f32, -2.5, -0.0, 4.0]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
     let bf16_bytes: Vec<u8> = [1.5f32, -0.75, 2.0, -0.0]
         .into_iter()
         .flat_map(|v| bf16::from_f32(v).to_bits().to_le_bytes())
@@ -208,7 +151,6 @@ fn sidecar_reader_decodes_f64_f32_bf16_f16_and_fails_closed_on_corrupt_inputs() 
     assert_eq!(decoded["m_f16"], vec![vec![0.0, -1.25], vec![3.0, -0.5]]);
     assert_eq!(decoded["m_f16"][0][0].to_bits(), 0);
 
-    // 1. Non-2D tensor shape fails closed.
     let bad_3d = dir.path().join("bad_3d.safetensors");
     serialize_to_file(
         vec![("activations.22", TensorView::new(Dtype::F32, vec![1, 2, 2], &f32_bytes).unwrap())],
@@ -218,9 +160,11 @@ fn sidecar_reader_decodes_f64_f32_bf16_f16_and_fails_closed_on_corrupt_inputs() 
     .unwrap();
     assert!(read_activation_sidecar(&bad_3d).unwrap_err().to_string().contains("2D"));
 
-    // 2. NaN / Inf element fails closed on both read and write.
     let bad_nan = dir.path().join("bad_nan.safetensors");
-    let nan_bytes: Vec<u8> = [1.0f32, f32::NAN, 0.0, 2.0].into_iter().flat_map(f32::to_le_bytes).collect();
+    let nan_bytes: Vec<u8> = [1.0f32, f32::NAN, 0.0, 2.0]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
     serialize_to_file(
         vec![("activations.22", TensorView::new(Dtype::F32, vec![2, 2], &nan_bytes).unwrap())],
         None,
@@ -235,13 +179,12 @@ fn sidecar_reader_decodes_f64_f32_bf16_f16_and_fails_closed_on_corrupt_inputs() 
     )
     .is_err());
 
-    // 3. Missing sidecar path & residual/activation dimension mismatch fail closed in SQL compile.
     let mut missing_spec = build_sql_spec_fixture();
     missing_spec.activations_safetensors = Some(PathBuf::from("does_not_exist.safetensors"));
     missing_spec.activations.clear();
     let missing_in = dir.path().join("missing_sc.json");
     std::fs::write(&missing_in, serde_json::to_string(&missing_spec).unwrap()).unwrap();
-    assert!(sidecar::realize(&missing_in).is_err());
+    assert!(sidecar::hydrate_and_hash(&missing_in).is_err());
 
     let mis_sc = dir.path().join("mismatch.safetensors");
     let good_l22 = build_sql_spec_fixture().activations[&LayerIndex::new(22)].clone();
@@ -260,34 +203,19 @@ fn sidecar_reader_decodes_f64_f32_bf16_f16_and_fails_closed_on_corrupt_inputs() 
     mis_spec.residuals = None;
     let mis_in = dir.path().join("mis_in.json");
     std::fs::write(&mis_in, serde_json::to_string(&mis_spec).unwrap()).unwrap();
-    assert!(sidecar::realize(&mis_in).is_err());
+    assert!(sidecar::hydrate_and_hash(&mis_in).is_err());
 }
 
-/// Run against an unchanged nursery JSON and its adjacent production sidecar.
 #[test]
 #[ignore = "requires a recorded diagnostic oracle capture in PORTIA_TEST_MATCHED_CAPTURE"]
 fn recorded_diagnostic_capture_hydrates_signed_lanes_without_becoming_publishable() {
-    use portia_compiler::cartridge_compile::{
-        hydrate_and_verify_sql_sidecar, realize_native_leaves,
-    };
-
     let path = PathBuf::from(std::env::var_os("PORTIA_TEST_MATCHED_CAPTURE").unwrap());
     let original = std::fs::read(&path).unwrap();
     let raw: serde_json::Value = serde_json::from_slice(&original).unwrap();
-    assert!(!raw["sibling_pairs"]["records"]
-        .as_array()
-        .unwrap()
-        .is_empty());
+    assert!(!raw["sibling_pairs"]["records"].as_array().unwrap().is_empty());
 
-    let err = realize_native_leaves(
-        &path,
-        CompileSessionMutability::ReadWrite,
-        TargetReadoutPolicy::ProductionCheckpointOnly,
-        |_, _| Ok(()),
-    )
-        .unwrap_err();
-    assert!(err.to_string().contains("diagnostic capture"), "{err:#}");
     let mut spec: CompileCartridgeInputSpec = serde_json::from_slice(&original).unwrap();
+    assert_eq!(spec.status, CaptureStatus::DiagnosticActivations);
     let receipt = hydrate_and_verify_sql_sidecar(&mut spec, &path, None)
         .unwrap()
         .unwrap();
@@ -330,7 +258,6 @@ fn verified_router_lanes_compile_and_bind_both_signs_to_raw_source_rows() {
     for (layer, rows) in spec.residuals.take().unwrap() {
         matrices.insert(format!("residuals.{layer}"), rows);
     }
-    spec.background_activations = None;
     spec.activations_safetensors = Some(sidecar.file_name().unwrap().into());
     let mut meta = serde_json::to_value(spec).unwrap();
     let routes = ["1".repeat(64), "2".repeat(64)];
@@ -374,8 +301,6 @@ fn verified_router_lanes_compile_and_bind_both_signs_to_raw_source_rows() {
     write(&matrices);
     let (binding, canonical) = hydrate(&meta).unwrap();
     std::fs::write(&capture, serde_json::to_vec(&meta).unwrap()).unwrap();
-    let (manifest, _) = sidecar::realize(&capture).unwrap();
-    assert!(!manifest.banks.is_empty());
 
     for (pointer, value) in [
         ("/sibling_pairs/router_rows/0/0", json!(1)),

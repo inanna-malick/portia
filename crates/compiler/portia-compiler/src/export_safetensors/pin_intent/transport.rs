@@ -1,7 +1,7 @@
 use anyhow::{ensure, Context, Result};
 use half::bf16;
 use portia_arch::wire::{DarkReadoutClaim, RailConsumerWitness};
-use portia_tensor_vm::in_weight::ports::LexicalReceiver;
+use crate::in_weight::ports::LexicalReceiver;
 use safetensors::Dtype;
 use safetensors_surgeon::{
     read_checkpoint_tensor_f64, read_safetensors_header, resolve_checkpoint_tensor_shard,

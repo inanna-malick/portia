@@ -8,7 +8,7 @@ use portia_arch::wire::{
     DarkReadoutClaim, OmegaDarkFrame, RailCapturePlan, RailConsumerWitness, RailInitPolicy,
 };
 use portia_core::{CartridgeBank, LayerIndex, Mode, WireBankKey};
-use portia_tensor_vm::in_weight::{certify_semantic_controls, SemanticControlEvidence};
+use crate::in_weight::{certify_semantic_controls, SemanticControlEvidence};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 

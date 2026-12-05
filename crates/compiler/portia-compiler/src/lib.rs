@@ -11,7 +11,7 @@
 //! - [`wire`]: Runtime JSON cartridge manifest (`wire::manifest`), canonical [`wire::LayerMap`] serde (`wire::layer`), and sealed [`wire::WireBisimulationReceipt`] (`wire::receipt`).
 //! - [`cartridge_compile`]: Mutability-scoped obligation preparation (`cartridge_compile::prepare`), obligation-to-`Circuit` frontend elaboration, and `bf16` [`bisimulation`] verification.
 //! - [`concolic`], [`model_identity`], & [`export_safetensors`]: White-box `MAP-Elites` cliff explorer, checkpoint provenance attestation, and bounded-memory streaming `.safetensors` exporter.
-//! - [`tensor_vm`]: Declarative Tensor-Register VM compiler (universal BPE chunk lexer, `Base-1000` fixed-point ALU, `BBH` symbolic stacks, and synchronous `IFEval` Mealy automata).
+//! - [`in_weight`]: Native Qwen3.5 register heads (`RamHeadWeights`), `LexicalReceiver`, and `BF16` `certify_semantic_controls`.
 
 #[cfg(test)]
 use crate::cartridge_compile as native_api;
@@ -31,7 +31,7 @@ pub use portia_arch::{model_identity, report};
 pub mod numerics;
 pub mod phase_mmu;
 pub mod solvers;
-pub use portia_tensor_vm as tensor_vm;
+pub mod in_weight;
 pub mod wire;
 
 pub use lowering::bisimulation;
@@ -100,10 +100,10 @@ mod downstream_api_witness {
     use crate::{
         apply_partial_rope_in_place,
         cartridge_compile::{
-            realize_native_leaves, verify_wire_cartridge_bisimulation,
-            CompileSessionMutability, MountTarget, ObligationSource, PipeSlotObligationSpec,
-            SlotRange, TargetReadoutPolicy, TokenReadoutContrastSpec,
+            verify_wire_cartridge_bisimulation, CompileSessionMutability, MountTarget,
+            PipeSlotObligationSpec, SlotRange, TargetReadoutPolicy, TokenReadoutContrastSpec,
         },
+        in_weight::RamHeadWeights as _,
         concolic::{ConcolicDiodeLens, ConcolicMapElitesArchive},
         discovery::{
             discover_and_project_anti_echo,

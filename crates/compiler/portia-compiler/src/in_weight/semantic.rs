@@ -1,7 +1,7 @@
 //! Independent BF16 readback of the four native control directions returned by
 //! the fitter. Inputs are physical post-input-RMSNorm rows at the receiver.
 use super::{invalid, RegisterControls};
-use crate::TensorVmError;
+use super::InWeightError;
 use half::bf16;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -54,7 +54,7 @@ pub fn control_sha256(values: &[f32]) -> String {
 pub fn certify_semantic_controls(
     candidate: &[f32],
     e: SemanticControlEvidence<'_>,
-) -> Result<VerifiedSemanticControls, TensorVmError> {
+) -> Result<VerifiedSemanticControls, InWeightError> {
     let h = e.hidden;
     let n = e.twin_ids.len();
     if h == 0
@@ -104,7 +104,7 @@ pub fn certify_semantic_controls(
     }
     let mut seen_rows = BTreeSet::new();
     let mut seen_pairs = BTreeSet::new();
-    let mut measure = |indices: &[usize]| -> Result<SemanticFoldMargins, TensorVmError> {
+    let mut measure = |indices: &[usize]| -> Result<SemanticFoldMargins, InWeightError> {
         let mut pairs = BTreeMap::<i64, Vec<usize>>::new();
         let mut sides = [[false; 2]; 3];
         let mut limits = SemanticFoldMargins {

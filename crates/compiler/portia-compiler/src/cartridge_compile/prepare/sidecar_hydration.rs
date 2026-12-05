@@ -2,9 +2,7 @@
 //! mixed inline+sidecar rejection, dimension consistency validation, and zero-ferry canonical
 //! `capture_sha256` digest computation (`cartridge_compile::prepare::sidecar_hydration`).
 
-use crate::cartridge_compile::{
-    BackgroundActivationsSpec, CompileCartridgeInputSpec, CompilerWeightGeometrySpec,
-};
+use crate::cartridge_compile::{CompileCartridgeInputSpec, CompilerWeightGeometrySpec};
 use crate::cartridge_compile::gpu_fit::VerifiedActivationSidecar;
 use crate::error::V2CompilerError;
 use crate::ir::{bind_and_verify_activation_sidecar, SidecarBindingReceipt};
@@ -48,17 +46,6 @@ fn canonicalize_capture_matrices_in_place(spec: &mut CompileCartridgeInputSpec) 
         for (lk, rows) in res_map {
             canonicalize_rows_in_place(&format!("residuals.{lk}"), rows)?;
         }
-    }
-    match spec.background_activations {
-        Some(BackgroundActivationsSpec::ByLayer(ref mut bg_map)) => {
-            for (lk, rows) in bg_map {
-                canonicalize_rows_in_place(&format!("background_activations.{lk}"), rows)?;
-            }
-        }
-        Some(BackgroundActivationsSpec::Flat(ref mut rows)) => {
-            canonicalize_rows_in_place("background_activations", rows)?;
-        }
-        None => {}
     }
     Ok(())
 }
@@ -105,12 +92,6 @@ fn hydrate_sidecar(
     if spec.residuals.as_ref().is_some_and(|m| !m.is_empty()) {
         bail!(
             "capture {} mixes inline `residuals` with `activations_safetensors` sidecar (mixed inline+sidecar JSON is forbidden)",
-            input_json.display()
-        );
-    }
-    if spec.background_activations.is_some() {
-        bail!(
-            "capture {} mixes inline `background_activations` with `activations_safetensors` sidecar (mixed inline+sidecar JSON is forbidden)",
             input_json.display()
         );
     }
@@ -168,8 +149,6 @@ fn hydrate_sidecar(
     let mut lanes: [LayerMap<Vec<Vec<f64>>>; 2] = Default::default();
     let mut sc_act: LayerMap<Vec<Vec<f64>>> = BTreeMap::new();
     let mut sc_res: LayerMap<Vec<Vec<f64>>> = BTreeMap::new();
-    let mut sc_bg_layers: LayerMap<Vec<Vec<f64>>> = BTreeMap::new();
-    let mut sc_bg_flat: Option<Vec<Vec<f64>>> = None;
     let mut sc_geom: BTreeMap<String, Vec<Vec<f64>>> = BTreeMap::new();
 
     for (name, rows) in tensors {
@@ -181,11 +160,6 @@ fn hydrate_sidecar(
             lanes[1].insert(parse_layer_suffix(&name, "sibling_pairs.post_neg_mean.", &sidecar_path)?, rows);
         } else if name.starts_with("residuals.") {
             sc_res.insert(parse_layer_suffix(&name, "residuals.", &sidecar_path)?, rows);
-        } else if name.starts_with("background_activations.") {
-            let lk = parse_layer_suffix(&name, "background_activations.", &sidecar_path)?;
-            sc_bg_layers.insert(lk, rows);
-        } else if name == "background_activations" {
-            sc_bg_flat = Some(rows);
         } else if name.starts_with("geometry.") {
             sc_geom.insert(name, rows);
         } else {
@@ -197,12 +171,6 @@ fn hydrate_sidecar(
         }
     }
 
-    if !sc_bg_layers.is_empty() && sc_bg_flat.is_some() {
-        bail!(
-            "activation sidecar {} mixes `background_activations` and `background_activations.<layer>`",
-            sidecar_path.display()
-        );
-    }
     if sc_act.is_empty() {
         bail!(
             "activation sidecar {} contains no `activations.<layer>` tensors",
@@ -219,11 +187,6 @@ fn hydrate_sidecar(
     spec.activations = sc_act;
     if !sc_res.is_empty() {
         spec.residuals = Some(sc_res);
-    }
-    if !sc_bg_layers.is_empty() {
-        spec.background_activations = Some(BackgroundActivationsSpec::ByLayer(sc_bg_layers));
-    } else if let Some(flat) = sc_bg_flat {
-        spec.background_activations = Some(BackgroundActivationsSpec::Flat(flat));
     }
 
     if !sc_geom.is_empty() {
@@ -279,69 +242,6 @@ pub(crate) fn hydrate_sql_sidecar_from_snapshot(
     hydrate_sidecar(spec, input_json, Some(&expected), Some(snapshot)).map(|_| ())
 }
 
-fn ensure_row_dims(label: &str, rows: &[Vec<f64>], d: usize) -> Result<()> {
-    for (r_idx, row) in rows.iter().enumerate() {
-        if row.len() != d {
-            bail!(
-                "{label} row {r_idx} hidden_dim mismatch: expected {d}, got {}",
-                row.len()
-            );
-        }
-    }
-    Ok(())
-}
-
-/// Fail closed if any hydrated or inline layer matrix disagrees with hidden dimension `d` or row count.
-pub(crate) fn validate_hydrated_capture_dimensions(
-    spec: &CompileCartridgeInputSpec,
-    d: usize,
-    input_json: &Path,
-) -> Result<()> {
-    let src = input_json.display();
-    for (lk, rows) in &spec.activations {
-        if rows.is_empty() {
-            bail!("empty activation matrix at layer {lk} in {src}");
-        }
-        ensure_row_dims(&format!("activation at layer {lk} in {src}"), rows, d)?;
-    }
-    if let Some(ref res_map) = spec.residuals {
-        for (lk, res_rows) in res_map {
-            let act_rows = spec.activations.get(lk).ok_or_else(|| {
-                anyhow::anyhow!("`residuals` has layer {lk} missing from `activations` in {src}")
-            })?;
-            if res_rows.len() != act_rows.len() {
-                bail!(
-                    "`residuals` row count ({}) != `activations` row count ({}) at layer {lk} in {src}",
-                    res_rows.len(),
-                    act_rows.len(),
-                );
-            }
-            ensure_row_dims(&format!("residual at layer {lk} in {src}"), res_rows, d)?;
-        }
-    }
-    match spec.background_activations {
-        Some(BackgroundActivationsSpec::ByLayer(ref bg_map)) => {
-            for (lk, rows) in bg_map {
-                ensure_row_dims(&format!("background_activations at layer {lk}"), rows, d)?;
-            }
-        }
-        Some(BackgroundActivationsSpec::Flat(ref rows)) => {
-            ensure_row_dims("background_activations flat", rows, d)?;
-        }
-        None => {}
-    }
-    if let Some(ref geom) = spec.compiler_weight_geometry {
-        if let Some(ref ae) = geom.downstream_mlp_anti_echo {
-            if ae.w_gate.is_empty() || ae.w_up.is_empty() || ae.w_down.is_empty() {
-                bail!(
-                    "`downstream_mlp_anti_echo` in {src} is missing `w_gate`, `w_up`, or `w_down` (incomplete geometry sidecar)"
-                );
-            }
-        }
-    }
-    Ok(())
-}
-
 fn feed_matrix_f64(hasher: &mut Sha256, label: &str, rows: &[Vec<f64>]) -> Result<()> {
     hasher.update((rows.len() as u64).to_le_bytes());
     for (r_idx, row) in rows.iter().enumerate() {
@@ -392,7 +292,6 @@ pub fn compute_canonical_capture_sha256(spec: &mut CompileCartridgeInputSpec) ->
     canonicalize_capture_matrices_in_place(spec)?;
     let acts = std::mem::take(&mut spec.activations);
     let res = spec.residuals.take();
-    let bg = spec.background_activations.take();
     let sc_path = spec.activations_safetensors.take();
     let sc_sha = spec.activations_safetensors_sha256.take();
     let mut geom_mats = spec
@@ -441,7 +340,6 @@ pub fn compute_canonical_capture_sha256(spec: &mut CompileCartridgeInputSpec) ->
 
     spec.activations = acts;
     spec.residuals = res;
-    spec.background_activations = bg;
     spec.activations_safetensors = sc_path;
     spec.activations_safetensors_sha256 = sc_sha;
     if let (Some(geom), Some(gm)) = (spec.compiler_weight_geometry.as_mut(), geom_mats) {
@@ -457,16 +355,7 @@ pub fn compute_canonical_capture_sha256(spec: &mut CompileCartridgeInputSpec) ->
         }
         Some(_) | None => hasher.update(b"residuals_none\0"),
     }
-    match spec.background_activations {
-        Some(BackgroundActivationsSpec::ByLayer(ref b_map)) => {
-            feed_layer_map_f64(&mut hasher, b"bg_by_layer\0", "background_activations", b_map)?;
-        }
-        Some(BackgroundActivationsSpec::Flat(ref rows)) => {
-            hasher.update(b"bg_flat\0");
-            feed_matrix_f64(&mut hasher, "background_activations", rows)?;
-        }
-        None => hasher.update(b"bg_none\0"),
-    }
+    hasher.update(b"bg_none\0");
     Ok(format!("{:x}", hasher.finalize()))
 }
 
@@ -482,9 +371,6 @@ mod tests {
         let mk_spec = |z: f64| CompileCartridgeInputSpec {
             activations: BTreeMap::from([(l22, vec![vec![z, 1.5, z, -2.25]])]),
             residuals: Some(BTreeMap::from([(l22, vec![vec![z, 6.0, 0.0, -9.0]])])),
-            background_activations: Some(BackgroundActivationsSpec::Flat(vec![vec![
-                z, 0.5, 0.0, 1.0,
-            ]])),
             ..CompileCartridgeInputSpec::default()
         };
         assert_eq!((-0.0_f64).to_bits(), 0x8000_0000_0000_0000);
@@ -497,17 +383,15 @@ mod tests {
         assert_eq!(spec_neg.activations[&l22][0][0].to_bits(), 0);
 
         let sc_path = dir.path().join("neg_zero.safetensors");
-        let (raw_act, raw_res, raw_bg) = (
+        let (raw_act, raw_res) = (
             vec![vec![-0.0_f64, 1.5, -0.0, -2.25]],
             vec![vec![-0.0_f64, 6.0, -0.0, -9.0]],
-            vec![vec![-0.0_f64, 0.5, -0.0, 1.0]],
         );
         write_f64_row_matrices_sidecar(
             &sc_path,
             &BTreeMap::from([
                 ("activations.22".into(), raw_act.as_slice()),
                 ("residuals.22".into(), raw_res.as_slice()),
-                ("background_activations".into(), raw_bg.as_slice()),
             ]),
         )
         .unwrap();

@@ -14,6 +14,7 @@ portia-arch.workspace = true
 portia-compiler.workspace = true
 portia-core.workspace = true
 portia-runtime.workspace = true
+portia-tensor-vm.workspace = true
 portia-worlds-extra.workspace = true
 safetensors.workspace = true
 serde.workspace = true

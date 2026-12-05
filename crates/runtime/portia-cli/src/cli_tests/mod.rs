@@ -1,16 +1,10 @@
 use crate::*;
-use portia_compiler::cartridge_compile::{MountTarget, PipeSlotObligationSpec, SlotRange};
-use portia_core::{CartridgeBank, Mode, MountPolicy};
-use std::path::Path;
+use portia_core::Mode;
 
 mod dispatch;
 #[cfg(feature = "tui")]
 mod interactive;
 mod session;
-
-pub(super) fn quantize_f64_to_bf16_f64(x: f64) -> f64 {
-    half::bf16::from_f64(x).to_f64()
-}
 
 pub(super) fn spawn_test_stdio_worker_for_turns(
     turns: &[(Mode, &str, &str)],
@@ -77,79 +71,6 @@ for line in sys.stdin:
     std::fs::write(&script_path, py_code).unwrap();
     let cmd = format!("python3 {:?}", script_path);
     StdioQwenWorkerClient::spawn_shell(&cmd).unwrap()
-}
-
-/// Write a deterministic 6-mode (`Probe, Read, Ask, Write, Result, Abstain`) Layer-22 capture
-/// fixture with explicit [`PipeSlotObligationSpec`] records on `OrientTrunk`.
-pub(super) fn write_test_capture_json(path: &Path) {
-    let d = 16usize;
-    let modes = Mode::ALL;
-    let mut rows: Vec<Vec<f64>> = Vec::with_capacity(modes.len() * 2 + 4);
-
-    for (m_idx, _) in modes.iter().enumerate() {
-        for sample in 0..2 {
-            let mut r = vec![0.0; d];
-            r[0] = 2.0;
-            r[1..7].fill(-0.55);
-            r[1 + m_idx] = 2.8;
-            r[7] = -0.8;
-            r[8] = if sample == 0 { 0.08 } else { -0.08 };
-            rows.push(r.into_iter().map(quantize_f64_to_bf16_f64).collect());
-        }
-    }
-    for bg_idx in 0..4 {
-        let mut r = vec![0.0; d];
-        r[0] = 2.0;
-        r[1..7].fill(-1.2);
-        r[7] = 1.8 - 0.1 * (bg_idx as f64);
-        r[8] = -0.2 - 0.03 * (bg_idx as f64);
-        rows.push(r.into_iter().map(quantize_f64_to_bf16_f64).collect());
-    }
-
-    let residuals: Vec<Vec<f64>> = rows
-        .iter()
-        .map(|r| r.iter().map(|&v| quantize_f64_to_bf16_f64(v * 4.0)).collect())
-        .collect();
-
-    let bg_indices: Vec<usize> = (12..16).collect();
-    let obligations: Vec<PipeSlotObligationSpec> = modes
-        .iter()
-        .enumerate()
-        .map(|(m_idx, &mode)| {
-            let pos = vec![2 * m_idx, 2 * m_idx + 1];
-            let neg: Vec<usize> = (0..12).filter(|&i| i / 2 != m_idx).collect();
-            let mut v_target = vec![0.0; d];
-            v_target[9 + m_idx] = 1.0;
-            PipeSlotObligationSpec {
-                organ: None,
-                readout_contrast: None,
-                obligation_id: format!("orient_{}", mode.typed_name().to_ascii_lowercase()),
-                mount: MountTarget::resolved(MountPolicy::DynamicBank(CartridgeBank::OrientTrunk)),
-                expected_mode: Some(mode),
-                layer: portia_core::LayerIndex::new(22),
-                slots: SlotRange::pair(m_idx),
-                positive_prompt_indices: pos,
-                negative_prompt_indices: neg,
-                background_prompt_indices: bg_indices.clone(),
-                v_target,
-                theta_rad: 0.65,
-                gate_target: 3.4,
-                gate_neg_target: -8.0,
-            }
-        })
-        .collect();
-
-    let spec = serde_json::json!({
-        "status": "activations",
-        "activations": {
-            "22": rows
-        },
-        "residuals": {
-            "22": residuals
-        },
-        "obligations": obligations,
-    });
-    std::fs::write(path, serde_json::to_string_pretty(&spec).unwrap()).unwrap();
 }
 
 pub(super) fn make_test_session_event(

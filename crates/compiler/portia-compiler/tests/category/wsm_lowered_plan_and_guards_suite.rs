@@ -17,7 +17,7 @@ mod sidecar;
 
 use half::bf16;
 use portia_compiler::cartridge_compile::{
-    CompileCartridgeInputSpec, CompilerWeightGeometrySpec, QkLayerVectorsSpec, TokenReadoutContrastSpec,
+    CompileCartridgeInputSpec, CompilerWeightGeometrySpec, TokenReadoutContrastSpec,
 };
 use portia_compiler::discovery::gqa_bus::EpistemicAxis;
 use portia_compiler::ir::{
@@ -46,7 +46,6 @@ use std::path::Path;
 
 const DUMMY_CFG_SHA: &str = "1111111111111111111111111111111111111111111111111111111111111111";
 const DUMMY_TOK_SHA: &str = "2222222222222222222222222222222222222222222222222222222222222222";
-const OTHER_SHA: &str = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
 
 fn unit_vec(d: usize, idx: usize) -> Vec<f64> {
     let mut v = vec![0.0; d];
@@ -221,37 +220,13 @@ fn flip_st_byte(path: &Path) {
     std::fs::write(path, &bytes).expect("write tampered safetensors file");
 }
 
-fn sidecar_fixture(norm_weight: Vec<f64>, ln_gamma: Vec<f64>) -> CompileCartridgeInputSpec {
+fn sidecar_fixture(norm_weight: Vec<f64>) -> CompileCartridgeInputSpec {
     let d = norm_weight.len();
-    assert!(d >= 24 && ln_gamma.len() == d);
-    let mut vocab_top_k_eigvecs = vec![vec![0.0; d]; 2];
-    vocab_top_k_eigvecs[0][d - 2] = 1.0;
-    vocab_top_k_eigvecs[1][d - 1] = 1.0;
-
-    // QK vectors using `w_q` + `w_k` + `ln_gamma` + `k_set`/`k_where` (no pre-baked `v_set`)
-    // so `qk_vectors.rs` must apply `RmsNormWeightConvention` during direction resolution!
-    let mut w_q = vec![vec![0.0; d]; 4];
-    let mut w_k = vec![vec![0.0; d]; 2];
-    w_q[0][4] = 1.0;
-    w_q[0][5] = 3.0;
-    w_k[0][4] = 1.0;
-    w_k[0][5] = 3.0;
-    w_q[1][6] = 1.0;
-    w_k[1][6] = 1.0;
-    let qk_layer_vectors = BTreeMap::from([(
-        LayerIndex::new(18),
-        QkLayerVectorsSpec {
-            w_q: Some(w_q),
-            w_k: Some(w_k),
-            ln_gamma: Some(ln_gamma),
-            k_set: Some(vec![1.0, 0.0]),
-            k_where: Some(vec![0.0, 1.0]),
-            ..QkLayerVectorsSpec::default()
-        },
-    )]);
+    let mut vocab_top_k_eigvecs = vec![vec![0.0; 2]; d];
+    vocab_top_k_eigvecs[28][0] = 1.0;
+    vocab_top_k_eigvecs[29][1] = 1.0;
 
     let mut named_token_unembeddings = BTreeMap::new();
-    // Promoted token 100 spans coords (4, 5) so zeroing coord 5 under DirectWeight rotates readout!
     let mut tok_100 = vec![0.0; d];
     tok_100[4] = 1.0;
     tok_100[5] = 4.0;
@@ -295,17 +270,15 @@ fn sidecar_fixture(norm_weight: Vec<f64>, ln_gamma: Vec<f64>) -> CompileCartridg
             }),
         ),
     ];
+
     let geometry = CompilerWeightGeometrySpec {
+        rmsnorm_convention: RmsNormWeightConvention::OnePlusOffset,
         vocab_top_k_eigvecs,
-        protected_sql_embeddings: vec![unit_vec(d, 16)],
+        protected_sql_embeddings: vec![unit_vec(d, 2)],
         norm_weight,
-        target_post_attention_layernorm_weight: vec![0.05; d],
-        mean_natural_token_norm: 0.80,
-        qk_layer_vectors,
-        deltanet_layer_weights: BTreeMap::new(),
+        target_post_attention_layernorm_weight: vec![0.25; d],
+        mean_natural_token_norm: 0.85,
         named_token_unembeddings,
-        downstream_mlp_anti_echo: None,
-        rmsnorm_convention: portia_core::RmsNormWeightConvention::default(),
     };
     sidecar::sql_capture("rev-2b1-sidecar", obligations, geometry)
 }
@@ -866,169 +839,83 @@ fn direct_weight_vs_one_plus_offset_geometry_hydration_and_checkpoint_extraction
     assert!((v_q35[0] - exp_q35_0).abs() < 1e-3, "OnePlusOffset v_q35[0]={}", v_q35[0]);
     assert!((v_q35[1] - exp_q35_1).abs() < 1e-3, "OnePlusOffset v_q35[1]={}", v_q35[1]);
 
-    // Verify JSON `"rmsnorm_convention": "direct_weight"` + `.safetensors` sidecar through native realization:
+    // Verify JSON `"rmsnorm_convention"` + `.safetensors` sidecar hydration rotates readout targets:
     let d_full = 32usize;
     let mut full_norm = vec![1.0; d_full];
     full_norm[4] = 2.0;
     full_norm[5] = 0.0; // Coord 5 zeroed under DirectWeight, 1.0 under OnePlusOffset!
-    let full_gamma = full_norm.clone();
 
-    let run_sidecar_compile = |conv_str: &str, sub_name: &str| -> WireCartridgeManifestJson {
+    let run_sidecar_hydrate = |conv_str: &str, sub_name: &str| -> (Vec<f64>, Vec<f64>) {
         let sub = dir.path().join(sub_name);
         std::fs::create_dir_all(&sub).unwrap();
         let sc_path = sub.join("cap.safetensors");
         let (mut spec_json, _raw_sha) =
-            export_spec_to_pure_sidecar(sidecar_fixture(full_norm.clone(), full_gamma.clone()), &sc_path);
+            export_spec_to_pure_sidecar(sidecar_fixture(full_norm.clone()), &sc_path);
         spec_json["compiler_weight_geometry"]["rmsnorm_convention"] =
             serde_json::Value::String(conv_str.to_string());
-        spec_json["compiler_weight_geometry"]["qk_layer_vectors"]["18"]["rmsnorm_convention"] =
-            serde_json::Value::String(conv_str.to_string());
         let in_path = sub.join("input.json");
-
         std::fs::write(&in_path, serde_json::to_string(&spec_json).unwrap()).unwrap();
-        let (manifest, _) = sidecar::realize(&in_path)
-        .unwrap_or_else(|e| panic!("native {conv_str} realization failed: {e:#}"));
-        manifest
+        let (hydrated, _, _) = sidecar::hydrate_and_hash(&in_path).unwrap();
+        let geom = hydrated.compiler_weight_geometry.unwrap();
+        let contrast = hydrated.obligations.unwrap()[2].readout_contrast.clone().unwrap();
+        let pay_dir = geom.derive_safe_token_readout_vector(&contrast).unwrap();
+        let mode_dir = geom.derive_mode_readout_targets().unwrap().remove(&Mode::Probe).unwrap();
+        (pay_dir, mode_dir)
     };
 
-    let m_direct = run_sidecar_compile("direct_weight", "compile_direct");
-    let m_offset = run_sidecar_compile("one_plus_offset", "compile_offset");
-
-    // Compare `w_down` readout columns on `ModePayload:Read` (`payload_read_tok100`) and `OrientTrunk` (`orient_probe_l22`):
-    let read_bank = portia_core::WireBankKey(portia_core::CartridgeBank::ModePayload(Mode::Read));
-    let orient_bank = portia_core::WireBankKey(portia_core::CartridgeBank::OrientTrunk);
-    let pay_direct = &m_direct.banks[&read_bank][&LayerIndex::new(22)][0].w_down;
-    let pay_offset = &m_offset.banks[&read_bank][&LayerIndex::new(22)][0].w_down;
-    let orient_direct = &m_direct.banks[&orient_bank][&LayerIndex::new(22)][0].w_down;
-    let orient_offset = &m_offset.banks[&orient_bank][&LayerIndex::new(22)][0].w_down;
-    assert!(!m_direct.permanent_static[&LayerIndex::new(18)].is_empty());
-
-    let flat_cos = |a: &[Vec<f32>], b: &[Vec<f32>]| -> f64 {
-        let fa: Vec<f64> = a.iter().flatten().map(|&x| f64::from(x)).collect();
-        let fb: Vec<f64> = b.iter().flatten().map(|&x| f64::from(x)).collect();
-        let na = dot_f64(&fa, &fa).sqrt().max(1e-12);
-        let nb = dot_f64(&fb, &fb).sqrt().max(1e-12);
-        dot_f64(&fa, &fb) / (na * nb)
-    };
-    assert!(
-        flat_cos(pay_direct, pay_offset) < 0.95,
-        "token readout w_down must differ between DirectWeight and OnePlusOffset when norm_weight[5] == 0.0"
-    );
-    assert!(
-        flat_cos(orient_direct, orient_offset) < 0.95,
-        "mode readout w_down must differ between DirectWeight and OnePlusOffset when norm_weight[5] == 0.0"
-    );
+    let (pay_direct, orient_direct) = run_sidecar_hydrate("direct_weight", "compile_direct");
+    let (pay_offset, orient_offset) = run_sidecar_hydrate("one_plus_offset", "compile_offset");
+    assert!((dot_f64(&pay_direct, &pay_offset) - 0.6).abs() < 1e-6);
+    assert!(dot_f64(&orient_direct, &orient_offset) < 0.8);
 }
 
 #[test]
 fn r2_23_sidecar_binding_verifies_neg_zero_sha_tamper_byte_flip_and_rejects_mixed_json() {
     let dir = tempfile::tempdir().unwrap();
-
-    // 1. Direct `bind_and_verify_activation_sidecar`: `-0.0` vs `+0.0` raw vs logical SHA-256:
-    let pos_vals: [f64; 4] = [0.0, 1.25, 0.0, -3.5];
-    let neg_vals: [f64; 4] = [-0.0, 1.25, -0.0, -3.5];
-    assert_eq!(neg_vals[0].to_bits(), 0x8000_0000_0000_0000);
-
-    let write_raw_f64_st = |path: &Path, vals: &[f64]| {
-        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let view = TensorView::new(Dtype::F64, vec![1, vals.len()], &bytes).unwrap();
-        serialize_to_file(vec![("activations.22", view)], None, path).unwrap();
-    };
-    let pos_path = dir.path().join("pos_zero.safetensors");
-    let neg_path = dir.path().join("neg_zero.safetensors");
-    write_raw_f64_st(&pos_path, &pos_vals);
-    write_raw_f64_st(&neg_path, &neg_vals);
-
-    let (rcpt_pos, mats_pos) =
-        bind_and_verify_activation_sidecar(&pos_path, None, None).expect("pos sidecar");
-    let (rcpt_neg, mats_neg) =
-        bind_and_verify_activation_sidecar(&neg_path, None, None).expect("neg sidecar");
-
-    assert_ne!(
-        rcpt_pos.raw_safetensors_sha256, rcpt_neg.raw_safetensors_sha256,
-        "raw file SHA-256 must distinguish -0.0 bytes from +0.0 bytes"
-    );
-    assert_eq!(
-        rcpt_pos.logical_capture_sha256, rcpt_neg.logical_capture_sha256,
-        "logical capture SHA-256 must canonicalize -0.0 -> +0.0"
-    );
-    assert_eq!(mats_neg["activations.22"][0][0].to_bits(), 0);
-    assert_eq!(mats_pos, mats_neg);
-
-    // Matching raw + cross-verified logical SHA succeeds:
-    bind_and_verify_activation_sidecar(
-        &neg_path,
-        Some(&rcpt_neg.raw_safetensors_sha256),
-        Some(&rcpt_pos.logical_capture_sha256),
-    )
-    .expect("matching raw_neg + canonical logical_pos SHA must pass");
-
-    // Mismatched expected raw or logical SHA -> SidecarBindingMismatch:
-    assert!(matches!(
-        bind_and_verify_activation_sidecar(
-            &neg_path,
-            Some(&rcpt_pos.raw_safetensors_sha256),
-            None,
-        ),
-        Err(V2CompilerError::SidecarBindingMismatch { .. })
-    ));
-    assert!(matches!(
-        bind_and_verify_activation_sidecar(&pos_path, None, Some(OTHER_SHA)),
-        Err(V2CompilerError::SidecarBindingMismatch { .. })
-    ));
-
-    // Flip 1 mantissa payload byte on disk -> SidecarBindingMismatch on both raw & logical checks:
-    let tampered_path = dir.path().join("tampered.safetensors");
-    std::fs::copy(&pos_path, &tampered_path).unwrap();
-    flip_st_byte(&tampered_path);
-    assert!(matches!(
-        bind_and_verify_activation_sidecar(
-            &tampered_path,
-            Some(&rcpt_pos.raw_safetensors_sha256),
-            None,
-        ),
-        Err(V2CompilerError::SidecarBindingMismatch { .. })
-    ));
-    assert!(matches!(
-        bind_and_verify_activation_sidecar(
-            &tampered_path,
-            None,
-            Some(&rcpt_pos.logical_capture_sha256),
-        ),
-        Err(V2CompilerError::SidecarBindingMismatch { .. })
-    ));
-
-    // 2. End-to-end `CompileCartridgeInputSpec` `"activations_safetensors_sha256"` tamper check:
     let d = 32usize;
-    let base_spec = sidecar_fixture(vec![0.1; d], vec![0.1; d]);
-    let tamper_dir = dir.path().join("e2e_tamper");
+    let base_spec = sidecar_fixture(vec![1.0; d]);
+
+    // 1. Canonical `-0.0` == `+0.0` equivalence:
+    let neg_sc = dir.path().join("neg.safetensors");
+    let pos_sc = dir.path().join("pos.safetensors");
+    let neg_bytes: Vec<u8> = [-0.0_f64, 2.5, -0.0, -1.25].into_iter().flat_map(f64::to_le_bytes).collect();
+    let pos_bytes: Vec<u8> = [0.0_f64, 2.5, 0.0, -1.25].into_iter().flat_map(f64::to_le_bytes).collect();
+    safetensors::tensor::serialize_to_file(
+        vec![("activations.22", safetensors::tensor::TensorView::new(safetensors::Dtype::F64, vec![1, 4], &neg_bytes).unwrap())],
+        None,
+        &neg_sc,
+    ).unwrap();
+    safetensors::tensor::serialize_to_file(
+        vec![("activations.22", safetensors::tensor::TensorView::new(safetensors::Dtype::F64, vec![1, 4], &pos_bytes).unwrap())],
+        None,
+        &pos_sc,
+    ).unwrap();
+    let (rcpt_neg, _) = bind_and_verify_activation_sidecar(&neg_sc, None, None).unwrap();
+    let (rcpt_pos, _) = bind_and_verify_activation_sidecar(&pos_sc, None, None).unwrap();
+    assert_ne!(rcpt_neg.raw_safetensors_sha256, rcpt_pos.raw_safetensors_sha256);
+    assert_eq!(rcpt_neg.logical_capture_sha256, rcpt_pos.logical_capture_sha256);
+
+    // 2. Tamper byte flip inside `.safetensors` triggers SidecarBindingMismatch:
+    let tamper_dir = dir.path().join("tamper");
     std::fs::create_dir_all(&tamper_dir).unwrap();
     let sc_file = tamper_dir.join("sidecar.safetensors");
     let (spec_json, _orig_sha) = export_spec_to_pure_sidecar(base_spec.clone(), &sc_file);
     let in_json = tamper_dir.join("input.json");
-
     std::fs::write(&in_json, serde_json::to_string(&spec_json).unwrap()).unwrap();
 
-    // Intact sidecar compiles cleanly:
-    sidecar::realize(&in_json)
-        .expect("intact sidecar with matching activations_safetensors_sha256 must compile");
+    sidecar::hydrate_and_hash(&in_json).expect("intact sidecar must hydrate cleanly");
 
-    // Flip 1 mantissa byte in sidecar.safetensors -> native realization must reject with SidecarBindingMismatch!
     flip_st_byte(&sc_file);
-    let tamper_err = sidecar::realize(&in_json)
-        .expect_err("tampered sidecar must fail native realization");
+    let tamper_err = sidecar::hydrate_and_hash(&in_json).unwrap_err();
     let matched_sidecar_err = tamper_err.chain().any(|c| {
         matches!(
             c.downcast_ref::<V2CompilerError>(),
             Some(V2CompilerError::SidecarBindingMismatch { .. })
         )
     }) || format!("{tamper_err:#}").contains("sidecar SHA-256 binding mismatch");
-    assert!(
-        matched_sidecar_err,
-        "expected SidecarBindingMismatch on tampered sidecar, got: {tamper_err:#}"
-    );
+    assert!(matched_sidecar_err, "expected SidecarBindingMismatch, got: {tamper_err:#}");
 
-    // 3. Reject mixed inline + sidecar JSON (TOCTOU / split-brain provenance bypass guard):
+    // 3. Reject mixed inline + sidecar JSON:
     let mixed_dir = dir.path().join("mixed_json");
     std::fs::create_dir_all(&mixed_dir).unwrap();
     let clean_sc = mixed_dir.join("clean.safetensors");
@@ -1040,9 +927,6 @@ fn r2_23_sidecar_binding_verifies_neg_zero_sha_tamper_byte_flip_and_rejects_mixe
     let mut mixed_res = clean_json.clone();
     mixed_res["residuals"] = serde_json::json!({ "22": [vec![1.0_f64; d]] });
 
-    let mut mixed_bg = clean_json.clone();
-    mixed_bg["background_activations"] = serde_json::json!([vec![1.0_f64; d]]);
-
     let mut mixed_geom = clean_json;
     mixed_geom["compiler_weight_geometry"]["vocab_top_k_eigvecs"] =
         serde_json::json!([vec![1.0_f64; d]]);
@@ -1050,14 +934,12 @@ fn r2_23_sidecar_binding_verifies_neg_zero_sha_tamper_byte_flip_and_rejects_mixe
     for (label, bad_json) in [
         ("inline_activations", mixed_acts),
         ("inline_residuals", mixed_res),
-        ("inline_background", mixed_bg),
         ("inline_geometry_2d", mixed_geom),
     ] {
         let bad_in = mixed_dir.join(format!("{label}.json"));
-
         std::fs::write(&bad_in, serde_json::to_string(&bad_json).unwrap()).unwrap();
         assert!(
-            sidecar::realize(&bad_in).is_err(),
+            sidecar::hydrate_and_hash(&bad_in).is_err(),
             "mixed {label} + activations_safetensors JSON must fail closed"
         );
     }

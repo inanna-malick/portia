@@ -12,9 +12,6 @@ use super::fixture::{
 use super::*;
 use portia_lab::{execute_lab_command, LabCli};
 use clap::Parser;
-use portia_compiler::cartridge_compile::{
-    realize_native_leaves, CompileSessionMutability, TargetReadoutPolicy,
-};
 use portia_nursery::procedural_sql::{
     BranchTreeConfig, FloorRelic, InteractionChannel, PersonaCard, SubagentBriefStyle,
     WorldPartition,
@@ -722,15 +719,9 @@ fn subagent_ipc_oracle_capture_harvest_records_warranted_rules_and_ask_payload()
         assert!((lo..hi).all(|slot| (32..32 + 2 * EpistemicRuleTag::ALL.len() as u64).contains(&slot) && slots.insert(slot)));
     }
     assert_eq!(slots.len(), 2 * (EpistemicRuleTag::ALL.len() - 1));
-    let err = realize_native_leaves(
-        &capture_json_path,
-        CompileSessionMutability::ReadWrite,
-        TargetReadoutPolicy::ProductionCheckpointOnly,
-        portia_sql::recipes::validate_sql_plan,
-    )
-    .expect_err("two independent IPC worlds are diagnostic even with all IPC rules");
+    let err = assert_diagnostic_capture_rejected_by_release_sealed(&capture_json_path);
     assert!(
-        err.to_string().contains("targeted diagnostic capture"),
+        err.contains("requires 24 independent worlds"),
         "{err}"
     );
 }
@@ -796,4 +787,46 @@ fn warm_read_only_calibration_preserves_session_identity_and_refuses_sqlite_writ
         invalid(altered);
     }
     Ok(())
+}
+
+fn assert_diagnostic_capture_rejected_by_release_sealed(path: &std::path::Path) -> String {
+    use portia_compiler::{
+        cartridge_compile::{
+            category_v2::VerifiedScopedGates,
+            gpu_fit::{prepare_fit, FitSource},
+            CaptureStatus,
+        },
+        wire::fitting::CompilationMode,
+    };
+    let bytes = std::fs::read(path).unwrap();
+    let parsed = portia_sql::recipes::ParsedSqlFitCapture::parse(path, &bytes).unwrap();
+    assert_eq!(parsed.spec().status, CaptureStatus::DiagnosticActivations);
+    let reasons = parsed
+        .spec()
+        .capture_scope
+        .as_ref()
+        .map(|s| s.reasons.join("; "))
+        .unwrap_or_default();
+    let req_dir = tempfile::tempdir().unwrap();
+    let sealed_res = parsed
+        .authenticate(path, None, CompilationMode::ReleaseSealed)
+        .and_then(|(spec, plan, _sidecar)| {
+            prepare_fit(
+                &FitSource {
+                    input: path,
+                    plan: plan.lowered(),
+                    evidence: &spec.fit_evidence,
+                    checkpoint_revision: spec.checkpoint_revision.as_deref().unwrap_or("diag"),
+                    base_intermediate_size: spec.base_intermediate_size.unwrap_or(3584),
+                    widened_slots: spec.widened_slots.unwrap_or(32),
+                    placement: spec.placement_measurements.as_ref(),
+                    obligations: spec.obligations.as_deref().unwrap_or(&[]),
+                    scoped_gates: VerifiedScopedGates::default(),
+                },
+                CompilationMode::ReleaseSealed,
+                req_dir.path(),
+            )
+        });
+    let fit_err = sealed_res.map(drop).expect_err("diagnostic capture must fail ReleaseSealed fit preparation");
+    format!("{reasons} | {fit_err:#}")
 }

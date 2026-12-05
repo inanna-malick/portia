@@ -1,9 +1,5 @@
-//! Unit and end-to-end integration tests for `cartridge_compile`.
+//! Unit tests for `cartridge_compile` readout hydration, sub-cone unions, and `bf16` bisimulation.
 
 mod bisimulation;
-mod capture_fixture;
 mod mode_union;
-mod multiscale;
-mod pipeline;
 mod prepare_and_geometry;
-mod scale;

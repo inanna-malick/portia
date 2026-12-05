@@ -345,26 +345,26 @@ fn compile_tensor_vm_cli_executes_synthetic_tokenizer_and_enforces_fail_closed_f
     execute_wsm_subcommand(cli_a.sub).unwrap();
     assert!(out_a.join("manifest.json").is_file());
     assert!(out_a.join("tables.safetensors").is_file());
-    let loaded_a = portia_compiler::tensor_vm::TensorVmBundle::load_from_dir(&out_a).unwrap();
+    let loaded_a = portia_tensor_vm::TensorVmBundle::load_from_dir(&out_a).unwrap();
     assert_eq!(
         loaded_a.manifest.config.division_mode,
-        portia_compiler::tensor_vm::DivisionMode::FloorInteger
+        portia_tensor_vm::DivisionMode::FloorInteger
     );
     assert_eq!(
         loaded_a.manifest.config.dyck_output,
-        portia_compiler::tensor_vm::DyckOutputKind::ValidInvalid
+        portia_tensor_vm::DyckOutputKind::ValidInvalid
     );
     assert_eq!(
         loaded_a.manifest.config.sort_separator,
-        portia_compiler::tensor_vm::SortSeparator::CommaSpace
+        portia_tensor_vm::SortSeparator::CommaSpace
     );
     assert_eq!(
         loaded_a.manifest.config.norm_kind,
-        portia_compiler::tensor_vm::NormWeightKind::OnePlusOffset
+        portia_tensor_vm::NormWeightKind::OnePlusOffset
     );
 
-    let cfg_override = portia_compiler::tensor_vm::TensorVmConfig {
-        mode: portia_compiler::tensor_vm::VmMode::Dyck,
+    let cfg_override = portia_tensor_vm::TensorVmConfig {
+        mode: portia_tensor_vm::VmMode::Dyck,
         residual_write_scale: 96.0,
         ..Default::default()
     };
@@ -383,10 +383,10 @@ fn compile_tensor_vm_cli_executes_synthetic_tokenizer_and_enforces_fail_closed_f
     ])
     .unwrap();
     execute_wsm_subcommand(cli_b.sub).unwrap();
-    let loaded_b = portia_compiler::tensor_vm::TensorVmBundle::load_from_dir(&out_b).unwrap();
+    let loaded_b = portia_tensor_vm::TensorVmBundle::load_from_dir(&out_b).unwrap();
     assert_eq!(
         loaded_b.manifest.config.mode,
-        portia_compiler::tensor_vm::VmMode::Dyck
+        portia_tensor_vm::VmMode::Dyck
     );
     assert!((loaded_b.manifest.config.residual_write_scale - 96.0).abs() < 1e-6);
 

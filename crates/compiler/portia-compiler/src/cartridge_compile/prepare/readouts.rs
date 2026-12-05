@@ -1,5 +1,10 @@
 //! Bind deferred SQL readouts to the captured output head and final normalization.
-use super::sources::is_orient_trunk;
+fn is_orient_trunk(policy: portia_core::MountPolicy) -> bool {
+    matches!(
+        policy,
+        portia_core::MountPolicy::DynamicBank(portia_core::CartridgeBank::OrientTrunk)
+    )
+}
 use crate::cartridge_compile::{
     gpu_fit::{EvidenceFold, EvidenceRow, FitEvidence, MeasuredSqlReadout, VerifiedActivationSidecar},
     CompileCartridgeInputSpec, CompilerWeightGeometrySpec, PipeSlotObligationSpec,

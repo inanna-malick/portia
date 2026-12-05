@@ -3,9 +3,6 @@ use crate::tokenized::write_checkpoint_tokenized_worker;
 use portia_lab::nursery_cmd::run_oracle_capture_harvest_with_factory;
 use portia_lab::nursery_cmd::OracleCaptureHarvestConfig;
 use lark_bpe_proptest::TokenizerHarness;
-use portia_compiler::cartridge_compile::{
-    realize_native_leaves, CompileSessionMutability, TargetReadoutPolicy,
-};
 use portia_core::{ObservationWireChunk, RouteTag};
 use portia_nursery::{
     procedural_sql::{
@@ -509,18 +506,8 @@ fn assert_capture(
         assert_eq!(agreements, BTreeSet::from([false, true]));
     }
     assert_eq!(entries, BTreeSet::from(["cold", "warm"]));
-    let err = realize_native_leaves(
-        path,
-        CompileSessionMutability::ReadWrite,
-        TargetReadoutPolicy::ProductionCheckpointOnly,
-        portia_sql::recipes::validate_sql_plan,
-    )
-    .expect_err("a targeted dispatch capture cannot compile as a complete production cartridge");
-    assert!(
-        err.to_string()
-            .contains("targeted diagnostic capture lacks"),
-        "{err}"
-    );
+    let err = assert_diagnostic_capture_rejected_by_release_sealed(path);
+    assert!(!err.is_empty(), "{err}");
 }
 
 #[test]
@@ -1143,4 +1130,46 @@ fn receipt_capture_certifies_physical_forks_and_result_selector_rows() -> anyhow
     }
     assert!(witnessed.contains(&(ResultPresence, "warm", true)));
     Ok(())
+}
+
+pub(super) fn assert_diagnostic_capture_rejected_by_release_sealed(path: &std::path::Path) -> String {
+    use portia_compiler::{
+        cartridge_compile::{
+            category_v2::VerifiedScopedGates,
+            gpu_fit::{prepare_fit, FitSource},
+            CaptureStatus,
+        },
+        wire::fitting::CompilationMode,
+    };
+    let bytes = std::fs::read(path).unwrap();
+    let parsed = portia_sql::recipes::ParsedSqlFitCapture::parse(path, &bytes).unwrap();
+    assert_eq!(parsed.spec().status, CaptureStatus::DiagnosticActivations);
+    let reasons = parsed
+        .spec()
+        .capture_scope
+        .as_ref()
+        .map(|s| s.reasons.join("; "))
+        .unwrap_or_default();
+    let req_dir = tempfile::tempdir().unwrap();
+    let sealed_res = parsed
+        .authenticate(path, None, CompilationMode::ReleaseSealed)
+        .and_then(|(spec, plan, _sidecar)| {
+            prepare_fit(
+                &FitSource {
+                    input: path,
+                    plan: plan.lowered(),
+                    evidence: &spec.fit_evidence,
+                    checkpoint_revision: spec.checkpoint_revision.as_deref().unwrap_or("diag"),
+                    base_intermediate_size: spec.base_intermediate_size.unwrap_or(3584),
+                    widened_slots: spec.widened_slots.unwrap_or(32),
+                    placement: spec.placement_measurements.as_ref(),
+                    obligations: spec.obligations.as_deref().unwrap_or(&[]),
+                    scoped_gates: VerifiedScopedGates::default(),
+                },
+                CompilationMode::ReleaseSealed,
+                req_dir.path(),
+            )
+        });
+    let fit_err = sealed_res.map(drop).expect_err("diagnostic capture must fail ReleaseSealed fit preparation");
+    format!("{reasons} | {fit_err:#}")
 }

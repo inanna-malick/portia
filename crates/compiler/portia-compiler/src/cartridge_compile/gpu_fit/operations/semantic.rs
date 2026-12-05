@@ -14,7 +14,7 @@ use portia_arch::wire::{
     fitting::{FitDisposition, FitOmission, NumericalFitTransaction, WorldFolds},
     FittedPinReceiver, FittedPinSlot, RailInitPolicy, WireCartridgeManifestJson,
 };
-use portia_tensor_vm::in_weight::{certify_semantic_controls, SemanticControlEvidence};
+use crate::in_weight::{certify_semantic_controls, SemanticControlEvidence};
 pub(in crate::cartridge_compile::gpu_fit) use rail::publish_sidecars;
 use safetensors::SafeTensors;
 use std::{

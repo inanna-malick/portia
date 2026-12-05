@@ -11,7 +11,6 @@
 pub mod alu;
 pub mod automaton;
 pub mod bundle;
-pub mod in_weight;
 pub mod lexer;
 pub mod vm;
 

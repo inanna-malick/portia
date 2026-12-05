@@ -9,9 +9,6 @@ use portia_lab::nursery_cmd::{
 use portia_lab::nursery_cmd::{
     OracleCaptureHarvestConfig, DEFAULT_ORACLE_CAPTURE_SEED,
 };
-use portia_compiler::cartridge_compile::{
-    realize_native_leaves, CompileSessionMutability, TargetReadoutPolicy,
-};
 use portia_nursery::procedural_sql::{calibration_corpus_for_channel, InteractionChannel};
 use portia_runtime::StdioQwenWorkerClient;
 use std::{fs, io::{Read, Write}, path::Path};
@@ -323,15 +320,9 @@ fn parallel_jobs_3_produces_byte_identical_operational_capture_as_jobs_1() {
     );
 
     for input in [&out_j1, &out_j3] {
-        let err = realize_native_leaves(
-            input,
-            CompileSessionMutability::ReadWrite,
-            TargetReadoutPolicy::ProductionCheckpointOnly,
-            portia_sql::recipes::validate_sql_plan,
-        )
-        .expect_err("the same three independent worlds are diagnostic at either job count");
+        let err = super::operational::assert_diagnostic_capture_rejected_by_release_sealed(input);
         assert!(
-            err.to_string().contains("targeted diagnostic capture"),
+            err.contains("requires 24 independent worlds"),
             "{err}"
         );
     }

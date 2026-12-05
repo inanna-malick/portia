@@ -59,10 +59,9 @@ pub fn intra_phase_min_positive_chordal_cosine(
     }
 }
 pub use cursor_slots::{
-    compile_cursor_gated_seven_bank_phase_mmu, compile_intra_phase_cursor_slot,
-    CompiledIntraPhaseCursorSlot, IntraPhaseCursorCapture, SevenBankCursorCaptures,
+    compile_intra_phase_cursor_slot, CompiledIntraPhaseCursorSlot, IntraPhaseCursorCapture,
 };
-pub use dc_slots::{compile_dc_carrier_phase_slot, compile_seven_bank_phase_asid_mmu};
+pub use dc_slots::compile_strict_dc_slot;
 
 /// 4-Color Hardware Memory-Tagging (`ASID`) Segments Driven by Deterministic Host Phase Switching.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -93,19 +92,6 @@ pub struct JointKvPhaseMmuCodebook {
     pub write_key_tags: [Vec<f64>; 4],
     pub read_query_selectors: [Vec<f64>; 4],
     pub max_submerged_leakage: f64,
-}
-
-/// Configuration for compiling a complete 9-bank Phase-Multiplexed 4-Color `ASID` MMU into 2 slots.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PhaseMmuCompileConfig {
-    pub model_id: String,
-    pub base_intermediate_size: usize,
-    pub upstream_mlp_layer: usize,
-    pub copy_heads: Vec<usize>,
-    pub distractor_heads: Vec<usize>,
-    pub gate_drive: f64,
-    pub write_impulse_scale: f64,
-    pub read_impulse_scale: f64,
 }
 
 /// Synthesize a 4-color `ASID` codebook jointly spanning **all** KV groups of `copy_heads`

@@ -1,10 +1,11 @@
-//! SQL sidecar fixtures shared by the representation, binding, and native realization tests.
+//! SQL sidecar fixtures shared by the representation and binding tests.
+#![allow(dead_code)]
 use portia_compiler::cartridge_compile::{
-    realize_native_leaves, BackgroundActivationsSpec, CompileCartridgeInputSpec,
-    CompileProvenanceReceipt, CompileSessionMutability, CompilerWeightGeometrySpec, MountTarget,
-    PipeSlotObligationSpec, SlotRange, TargetReadoutPolicy, TokenReadoutContrastSpec,
+    compute_canonical_capture_sha256, hydrate_and_verify_sql_sidecar, CompileCartridgeInputSpec,
+    CompilerWeightGeometrySpec, MountTarget, PipeSlotObligationSpec, SlotRange,
+    TokenReadoutContrastSpec,
 };
-use portia_compiler::wire::WireCartridgeManifestJson;
+use portia_compiler::ir::SidecarBindingReceipt;
 use portia_compiler::write_f64_row_matrices_sidecar;
 use portia_core::{LayerIndex, Mode, MountPolicy};
 use std::collections::BTreeMap;
@@ -58,14 +59,6 @@ pub fn sql_capture(
         };
         row[3 + idx % 5] = 0.07 * (idx + 1) as f64;
     }
-    let backgrounds = (0..6)
-        .map(|i| {
-            let mut row = vec![0.0; d];
-            row[0] = 1.9;
-            row[12 + i % 4] = 0.35 * (i + 1) as f64;
-            row
-        })
-        .collect();
     let at_both_layers = |rows: Vec<Vec<f64>>| {
         BTreeMap::from([
             (LayerIndex::new(18), rows.clone()),
@@ -78,7 +71,6 @@ pub fn sql_capture(
             .collect(),
     );
     let activations = at_both_layers(rows);
-    let background_activations = at_both_layers(backgrounds);
     CompileCartridgeInputSpec {
         activations,
         residuals: Some(residuals),
@@ -88,7 +80,6 @@ pub fn sql_capture(
         base_intermediate_size: Some(3584),
         widened_slots: Some(32),
         compiler_weight_geometry: Some(geometry),
-        background_activations: Some(BackgroundActivationsSpec::ByLayer(background_activations)),
         ..Default::default()
     }
 }
@@ -107,17 +98,6 @@ pub fn write_sidecar(
             matrices.insert(format!("residuals.{layer}"), rows);
         }
     }
-    match spec.background_activations.take() {
-        Some(BackgroundActivationsSpec::ByLayer(layers)) => {
-            for (layer, rows) in layers {
-                matrices.insert(format!("background_activations.{layer}"), rows);
-            }
-        }
-        Some(BackgroundActivationsSpec::Flat(rows)) => {
-            matrices.insert("background_activations".to_owned(), rows);
-        }
-        None => {}
-    }
     let views = matrices
         .iter()
         .map(|(key, rows)| (key.clone(), rows.as_slice()))
@@ -126,13 +106,29 @@ pub fn write_sidecar(
     spec.activations_safetensors = Some(relative_path.into());
 }
 
-pub fn realize(
+pub fn hydrate_and_hash(
     path: &Path,
-) -> anyhow::Result<(WireCartridgeManifestJson, CompileProvenanceReceipt)> {
-    realize_native_leaves(
-        path,
-        CompileSessionMutability::ReadWrite,
-        TargetReadoutPolicy::ProductionCheckpointOnly,
-        CompileCartridgeInputSpec::reject_embedded_plan,
-    )
+) -> anyhow::Result<(CompileCartridgeInputSpec, Option<SidecarBindingReceipt>, String)> {
+    let mut spec = CompileCartridgeInputSpec::read(path)?;
+    let receipt = hydrate_and_verify_sql_sidecar(&mut spec, path, None)?;
+    if let Some((_, rows)) = spec.activations.iter().next() {
+        if let Some(first) = rows.first() {
+            let d = first.len();
+            if let Some(ref res_map) = spec.residuals {
+                for (lk, res_rows) in res_map {
+                    let act_rows = spec
+                        .activations
+                        .get(lk)
+                        .ok_or_else(|| anyhow::anyhow!("missing activations at {lk}"))?;
+                    anyhow::ensure!(
+                        res_rows.len() == act_rows.len()
+                            && res_rows.iter().all(|r| r.len() == d),
+                        "residual dimension mismatch at {lk}"
+                    );
+                }
+            }
+        }
+    }
+    let sha = compute_canonical_capture_sha256(&mut spec)?;
+    Ok((spec, receipt, sha))
 }

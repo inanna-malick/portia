@@ -1,21 +1,14 @@
 //! Pure-`f64` JSON capture, obligation, and trunk weight-geometry input DTOs shared across
 //! `compile`, `worker`, and `nursery_cmd::oracle_capture` (`cartridge_compile::input_specs`).
 
-mod anti_echo;
 mod geometry;
 mod matched_lanes;
 pub mod margin_assist;
-mod qk_vectors;
-mod weights;
-pub mod wire_maps;
 
-pub use anti_echo::DownstreamMlpAntiEchoSpec;
 pub use matched_lanes::{CaptureSiblingPairs, CapturedRouterDecision};
 pub use geometry::{
     default_mean_natural_token_norm, CompilerWeightGeometrySpec, DEFAULT_MEAN_NATURAL_TOKEN_NORM,
 };
-pub use qk_vectors::QkLayerVectorsSpec;
-pub use weights::{BackgroundActivationsSpec, DeltaNetLayerWeightSpec};
 
 use super::prepare::slot_mount::{MountTarget, SlotRange};
 use crate::wire::layer::LayerMap;
@@ -49,7 +42,7 @@ pub struct TensorPipeCaptureResponse {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        with = "wire_maps::opt_keyed_by_layer"
+        with = "crate::wire::opt_keyed_by_layer"
     )]
     pub residuals: Option<LayerMap<Vec<Vec<f64>>>>,
 }

@@ -4,41 +4,22 @@
 
 mod one_sided_gate;
 use one_sided_gate::solve_one_sided_conic_gate;
-mod seven_bank;
-pub use seven_bank::{compile_seven_bank_phase_asid_mmu, compile_seven_bank_phase_asid_mmu_strict};
 
-use crate::discovery::gqa_bus::GqaPointerLayer;
 use crate::error::V2CompilerError;
 use crate::numerics::subspace::OrthonormalSubspace;
 use crate::numerics::{
     dot_f64, l2_norm, normalize_unit_vec, quantize_slice_bf16_f64, silu_f64, slice_to_bf16_vec,
     StateMatrix,
 };
-use crate::phase_mmu::{
-    synthesize_joint_kv_4color_codebook, JointKvPhaseMmuCodebook, PhaseMmuCompileConfig,
-    PhaseMmuSegment,
-};
-use crate::solvers::conic::active_set::{ACTIVE_SET_INIT_ON_ROWS, ACTIVE_SET_MIN_NEG_ROWS};
 use crate::solvers::conic::carrier::{
     eval_bf16_silu, eval_deployed_bf16_swiglu_column, solve_universal_conic_carrier,
     ExactBf16ZeroConfig, StrictCarrierCertificate, DEFAULT_EXACT_BF16_ZERO_GATE_CEILING,
 };
 use crate::solvers::conic::qp::solve_conic_linear_vector;
-use crate::solvers::conic::subspace::try_reduce_to_orthonormal_row_space;
-use crate::solvers::{
-    build_diagonal_csc, build_row_sequential_csc, NullspacePolicy, V2SolverConfig,
-};
-use crate::wire::layer::LayerMap;
-use crate::wire::{
-    CompiledSlotBf16, WireCartridgeHeader, WireCartridgeManifestJson, WireSlotEntryJson,
-};
-use clarabel::solver::{
-    DefaultSettingsBuilder, DefaultSolver, IPSolver, SolverStatus, SupportedConeT,
-};
+use crate::solvers::V2SolverConfig;
+use crate::wire::CompiledSlotBf16;
 use half::bf16;
-use portia_core::{CartridgeBank, GrammarCartridgeSpec, Mode, PrefillSegmentKind, WireBankKey};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 /// Optional one-sided positive gate halfspace & post-`SiLU` `w_up` compensation options for
 /// [`compile_bf16_zero_slot_with_options`].
@@ -56,35 +37,6 @@ pub struct Bf16ZeroSlotOptions {
     /// false fires when unseen inputs drift into the `[-6, 0)` `SiLU` negative trough.
     #[serde(default)]
     pub universal_positive_w_up_carrier: bool,
-}
-
-/// Compile a single Homogeneous DC-Carrier Constant-On SwiGLU slot (`100%` active while its
-/// phase bank is mounted, `0.000%` active when unmounted). Preserves legacy SQL v3 defaults.
-pub fn compile_dc_carrier_phase_slot(
-    slot_offset: usize,
-    calibration_pre_mlp: &StateMatrix,
-    mean_residual_norm: f64,
-    unit_submerged_dir: &[f64],
-    gate_drive: f64,
-    impulse_scale: f64,
-) -> Result<CompiledSlotBf16, V2CompilerError> {
-    let mean_x = calibration_pre_mlp.mean_row();
-    let u_dc = normalize_unit_vec(&mean_x).ok_or(V2CompilerError::DegenerateProjectedTarget {
-        rule: "dc_carrier".to_string(),
-        norm: l2_norm(&mean_x),
-    })?;
-    let c_dc = dot_f64(&mean_x, &u_dc).max(0.25);
-    let wg_f64: Vec<f64> = u_dc.iter().map(|&u| (gate_drive / c_dc) * u).collect();
-    let denom = (silu_f64(gate_drive) * c_dc).max(0.1);
-    let target_mag = impulse_scale * mean_residual_norm;
-    let wu_f64: Vec<f64> = u_dc.iter().map(|&u| (target_mag / denom) * u).collect();
-
-    Ok(CompiledSlotBf16 {
-        slot_offset,
-        w_gate: slice_to_bf16_vec(&wg_f64),
-        w_up: slice_to_bf16_vec(&wu_f64),
-        w_down: slice_to_bf16_vec(unit_submerged_dir),
-    })
 }
 
 /// Opt-in strict universal-conic-carrier DC slot compiler (`0` calibration-mean fallback).

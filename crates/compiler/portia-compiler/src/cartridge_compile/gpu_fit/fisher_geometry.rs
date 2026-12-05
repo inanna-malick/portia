@@ -6,7 +6,167 @@ use crate::ir::lowered_plan::SidecarRowMatrices;
 use anyhow::{ensure, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::cartridge_compile::{elaborate::on_cursor::OrientTrunkModeSets, PipeSlotObligationSpec};
+use crate::cartridge_compile::PipeSlotObligationSpec;
+use portia_core::Mode;
+
+const STRATUM_SIBLING_MODE_BASE: usize = 100;
+
+const fn mode_stratum_index(mode: Mode) -> usize {
+    match mode {
+        Mode::Probe => 0,
+        Mode::Read => 1,
+        Mode::Ask => 2,
+        Mode::Write => 3,
+        Mode::Result => 4,
+        Mode::Abstain => 5,
+    }
+}
+
+const fn optional_mode_stratum_class(mode: Option<Mode>) -> usize {
+    match mode {
+        Some(m) => STRATUM_SIBLING_MODE_BASE + 1 + mode_stratum_index(m),
+        None => STRATUM_SIBLING_MODE_BASE,
+    }
+}
+
+/// Partition of `OrientTrunk` positive rows by `(layer, Mode)` so co-mounted unimodal sub-cones
+/// sharing `Some(my_mode)` reverse-bias (`w_gate <= -8.0`) on disjoint sibling sub-cones while
+/// preserving unconditional suppression on all `expected_mode != Some(my_mode)` and background rows.
+#[derive(Default)]
+pub(crate) struct OrientTrunkModeSets {
+    by_layer_mode: BTreeMap<(LayerIndex, Mode), BTreeSet<usize>>,
+    by_layer_untyped: BTreeMap<LayerIndex, BTreeSet<usize>>,
+}
+
+impl OrientTrunkModeSets {
+    #[must_use]
+    pub(crate) fn from_obligations(obligations: &[PipeSlotObligationSpec]) -> Self {
+        let mut sets = Self::default();
+        for spec in obligations {
+            sets.record_positives(spec, spec.positive_prompt_indices.iter().copied());
+        }
+        sets
+    }
+
+    pub(crate) fn record_positives(
+        &mut self,
+        spec: &PipeSlotObligationSpec,
+        rows: impl IntoIterator<Item = usize>,
+    ) {
+        if spec.mount.policy() == MountPolicy::DynamicBank(CartridgeBank::OrientTrunk) {
+            match spec.expected_mode {
+                Some(mode) => self.by_layer_mode.entry((spec.layer, mode)).or_default(),
+                None => self.by_layer_untyped.entry(spec.layer).or_default(),
+            }
+            .extend(rows);
+        }
+    }
+
+    pub(crate) fn admissible_modes(&self, layer: LayerIndex, row: usize) -> BTreeSet<Mode> {
+        Mode::ALL
+            .into_iter()
+            .filter(|mode| {
+                self.by_layer_mode
+                    .get(&(layer, *mode))
+                    .is_some_and(|rows| rows.contains(&row))
+            })
+            .collect()
+    }
+
+    #[must_use]
+    pub(crate) fn same_mode_positive_rows(
+        &self,
+        mount_policy: MountPolicy,
+        layer: LayerIndex,
+        expected_mode: Option<Mode>,
+    ) -> Option<&BTreeSet<usize>> {
+        if mount_policy == MountPolicy::DynamicBank(CartridgeBank::OrientTrunk) {
+            expected_mode.and_then(|m| self.by_layer_mode.get(&(layer, m)))
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn cross_mode_positive_rows(
+        &self,
+        layer: LayerIndex,
+        my_mode: Mode,
+    ) -> Vec<(usize, usize)> {
+        let same_mode = self.by_layer_mode.get(&(layer, my_mode));
+        let mut out = Vec::new();
+        for (&(ob_layer, mode), rows) in &self.by_layer_mode {
+            if ob_layer == layer && mode != my_mode {
+                let class = optional_mode_stratum_class(Some(mode));
+                for &r in rows {
+                    if !same_mode.is_some_and(|s| s.contains(&r)) {
+                        out.push((r, class));
+                    }
+                }
+            }
+        }
+        if let Some(untyped) = self.by_layer_untyped.get(&layer) {
+            let class = optional_mode_stratum_class(None);
+            for &r in untyped {
+                if !same_mode.is_some_and(|s| s.contains(&r)) {
+                    out.push((r, class));
+                }
+            }
+        }
+        out
+    }
+
+    #[must_use]
+    pub(crate) fn same_mode_sibling_indices(&self, spec: &PipeSlotObligationSpec) -> Vec<usize> {
+        let Some(same_mode) =
+            self.same_mode_positive_rows(spec.mount.policy(), spec.layer, spec.expected_mode)
+        else {
+            return Vec::new();
+        };
+        let pos_set: BTreeSet<usize> = spec.positive_prompt_indices.iter().copied().collect();
+        same_mode
+            .iter()
+            .copied()
+            .filter(|r| !pos_set.contains(r))
+            .collect()
+    }
+
+    #[must_use]
+    pub(crate) fn resolve_bisim_neg_indices(&self, spec: &PipeSlotObligationSpec) -> Vec<usize> {
+        let mount_policy = spec.mount.policy();
+        if let Some(same_mode) =
+            self.same_mode_positive_rows(mount_policy, spec.layer, spec.expected_mode)
+        {
+            let my_mode = spec.expected_mode.expect("checked Some(mode)");
+            let mut all_neg: Vec<usize> = spec
+                .negative_prompt_indices
+                .iter()
+                .copied()
+                .filter(|r| !same_mode.contains(r))
+                .collect();
+            for (cross_idx, _) in self.cross_mode_positive_rows(spec.layer, my_mode) {
+                if !all_neg.contains(&cross_idx) {
+                    all_neg.push(cross_idx);
+                }
+            }
+            for &bg_idx in &spec.background_prompt_indices {
+                if !same_mode.contains(&bg_idx) && !all_neg.contains(&bg_idx) {
+                    all_neg.push(bg_idx);
+                }
+            }
+            all_neg
+        } else {
+            let mut all_neg = spec.negative_prompt_indices.clone();
+            for &bg_idx in &spec.background_prompt_indices {
+                if !all_neg.contains(&bg_idx) {
+                    all_neg.push(bg_idx);
+                }
+            }
+            all_neg
+        }
+    }
+}
+
 use crate::ir::capture_plan::CapturePlan;
 use crate::lowering::bisimulation::{
     same_mode_gate_ceiling, RAW_NEGATIVE_GATE_CEILING, SAME_MODE_GATE_FLOOR,

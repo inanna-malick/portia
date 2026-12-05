@@ -1,7 +1,7 @@
 //! `WsmSubcommand::CompileTensorVm` option validation and bundle compilation (`wsm_cli`).
 
 use anyhow::{bail, ensure, Context, Result};
-use portia_compiler::tensor_vm::{
+use portia_tensor_vm::{
     compile_tensor_vm_from_tokenizer_json, DivisionMode, DyckOutputKind, NormWeightKind,
     SortSeparator, TensorVmConfig, VmMode,
 };

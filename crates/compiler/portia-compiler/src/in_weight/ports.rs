@@ -1,7 +1,7 @@
 //! Bind a lexical register directly to a private first-layer head. All
 //! effective rows are checked at their stock BF16 input-RMSNorm boundary.
 use super::{invalid, RegisterControls};
-use crate::TensorVmError;
+use super::InWeightError;
 use half::bf16;
 use safetensors::Dtype;
 use safetensors_surgeon::{
@@ -40,7 +40,7 @@ impl LexicalReceiver {
         source: &Path,
         g: &Qwen35GeometryWitness,
         effective_vocab: usize,
-    ) -> Result<Self, TensorVmError> {
+    ) -> Result<Self, InWeightError> {
         let candidates = [
             "model.embed_tokens.weight",
             "model.language_model.embed_tokens.weight",
@@ -93,7 +93,7 @@ impl LexicalReceiver {
         effective_vocab: usize,
         prefix_count: usize,
         rail_reader: Vec<f32>,
-    ) -> Result<Self, TensorVmError> {
+    ) -> Result<Self, InWeightError> {
         let (base, header) = safetensors_surgeon::read_safetensors_header(path)?;
         let info = header
             .info(tensor)
@@ -126,9 +126,9 @@ impl LexicalReceiver {
 
     fn visit(
         &self,
-        mut f: impl FnMut(u32, &[f32]) -> Result<(), TensorVmError>,
-    ) -> Result<(), TensorVmError> {
-        let io = |source| TensorVmError::Io {
+        mut f: impl FnMut(u32, &[f32]) -> Result<(), InWeightError>,
+    ) -> Result<(), InWeightError> {
+        let io = |source| InWeightError::Io {
             path: self.file.clone(),
             source,
         };
@@ -161,12 +161,12 @@ impl LexicalReceiver {
 
     /// Normalize the measured physical phase signal once, then test the
     /// rounded reader independently on every cold/warm effective-token row.
-    pub fn verify_transported_presence(&self) -> Result<(), TensorVmError> {
+    pub fn verify_transported_presence(&self) -> Result<(), InWeightError> {
         self.normalized_transported_reader().map(drop)
     }
 
     /// Rounded reader with positive, unit-mean response on the registered stock grid.
-    pub fn normalized_transported_reader(&self) -> Result<Vec<f32>, TensorVmError> {
+    pub fn normalized_transported_reader(&self) -> Result<Vec<f32>, InWeightError> {
         let ReceiverInput::PostNorm { rail_reader } = &self.input else {
             return Err(invalid(
                 "phase presence requires the measured post-norm hook",
@@ -188,7 +188,7 @@ impl LexicalReceiver {
 
     /// Independently check a deployed positive BF16 reference across every
     /// effective token and every witnessed prefix at its true consumer.
-    pub fn verify_positive_rail(&self, rail: &[f32]) -> Result<(), TensorVmError> {
+    pub fn verify_positive_rail(&self, rail: &[f32]) -> Result<(), InWeightError> {
         if rail.len() != self.hidden {
             return Err(invalid("wrong positive rail width"));
         }
@@ -203,7 +203,7 @@ impl LexicalReceiver {
     pub fn cards(
         &self,
         commands: &[LexicalCommands],
-    ) -> Result<Vec<RegisterControls>, TensorVmError> {
+    ) -> Result<Vec<RegisterControls>, InWeightError> {
         let triggers: BTreeSet<_> = commands
             .iter()
             .flat_map(|c| c.write_ids().chain(c.read.iter().copied()))
@@ -246,7 +246,7 @@ impl LexicalReceiver {
                     Cap::new(c.read.clone(), &observed, &rail)?,
                 ))
             })
-            .collect::<Result<_, TensorVmError>>()?;
+            .collect::<Result<_, InWeightError>>()?;
         self.visit(|id, row| {
             let r = dot(&rail, row);
             if !(0.25..=4.).contains(&r) {
@@ -290,7 +290,7 @@ impl LexicalReceiver {
                             .abs()
                             > 0.05)
                 {
-                    return Err(TensorVmError::InvalidConfig(format!(
+                    return Err(InWeightError::InvalidConfig(format!(
                         "quantized consumer token {id} fails read {}, write {} or state {} margin",
                         score(&card.read),
                         score(&card.write),
@@ -328,7 +328,7 @@ impl Cap {
         ids: BTreeSet<u32>,
         rows: &BTreeMap<u32, Vec<f32>>,
         rail: &[f32],
-    ) -> Result<Self, TensorVmError> {
+    ) -> Result<Self, InWeightError> {
         // Remove common-mode energy before constructing the spherical cap. This
         // keeps the exhaustive negative margin independent of the reference rail.
         let r2 = dot(rail, rail);
@@ -360,7 +360,7 @@ impl Cap {
             self.background_max = self.background_max.max(hit);
         }
     }
-    fn finish(&self, rail: &[f32], receiver: &LexicalReceiver) -> Result<Vec<f32>, TensorVmError> {
+    fn finish(&self, rail: &[f32], receiver: &LexicalReceiver) -> Result<Vec<f32>, InWeightError> {
         let gap = self.active_min - self.background_max;
         if !gap.is_finite() {
             return Err(invalid("lexical cap needs positive and negative support"));
@@ -417,7 +417,7 @@ impl Cap {
 
 /// Modified Gram-Schmidt fits the small group of asserted lexical rows. It
 /// holds O(commands * hidden), regardless of the checkpoint word-table size.
-fn interpolate(points: &[(&[f32], f32)]) -> Result<Vec<f32>, TensorVmError> {
+fn interpolate(points: &[(&[f32], f32)]) -> Result<Vec<f32>, InWeightError> {
     let h = points
         .first()
         .ok_or_else(|| invalid("empty lexical command set"))?

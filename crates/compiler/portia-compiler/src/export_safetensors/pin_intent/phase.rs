@@ -213,7 +213,7 @@ pub fn materialize_reference_rail_teardown(
     calibration_file: &Path,
     widened_slots: usize,
 ) -> Result<InstalledSubstrate> {
-    use portia_tensor_vm::in_weight::RamHeadWeights;
+    use crate::in_weight::RamHeadWeights;
     use safetensors_surgeon::{
         stage_checkpoint_patch_no_clobber, OutputStrategy, Qwen35AttentionPayload,
         Qwen35HybridWidenPlan, Qwen35LayerType,

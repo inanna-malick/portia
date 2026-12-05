@@ -6,9 +6,6 @@ use portia_lab::nursery_cmd::*;
 use portia_lab::nursery_cmd::scenario_tree::bank_io::build_calibration_scenario_bank_for_channel;
 use portia_runtime::StdioQwenWorkerClient;
 use portia_core::Mode;
-use portia_compiler::cartridge_compile::{
-    realize_native_leaves, CompileSessionMutability, TargetReadoutPolicy,
-};
 use portia_runtime::{resolve_default_worker_argv, validate_cartridge_request};
 use portia_sql_types::EpistemicRuleTag;
 
@@ -393,19 +390,9 @@ fn procedural_oracle_capture_harvest_records_warranted_rules_and_rejects_undersi
         }
     }
 
-    let err = realize_native_leaves(
-        &capture_json_path,
-        CompileSessionMutability::ReadWrite,
-        TargetReadoutPolicy::ProductionCheckpointOnly,
-        portia_sql::recipes::validate_sql_plan,
-    )
-    .expect_err("two independent 0.8B worlds are diagnostic");
+    let err = super::operational::assert_diagnostic_capture_rejected_by_release_sealed(&capture_json_path);
     assert!(
-        err.to_string().contains("targeted diagnostic capture"),
-        "{err}"
-    );
-    assert!(
-        err.to_string().contains("requires 24 independent worlds"),
+        err.contains("requires 24 independent worlds"),
         "{err}"
     );
 }

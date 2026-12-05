@@ -12,14 +12,10 @@
 //!   and `phase_mmu::dc_slots` SQL v3 non-regression.
 
 use half::bf16;
-use portia_compiler::discovery::gqa_bus::GqaPointerLayer;
 use portia_compiler::discovery::DownstreamSwigluBlock;
 use portia_compiler::numerics::subspace::OrthonormalSubspace;
 use portia_compiler::numerics::{
     dot_f64, l2_norm, normalize_unit_vec, silu_f64, slice_to_bf16_vec, StateMatrix,
-};
-use portia_compiler::phase_mmu::{
-    compile_dc_carrier_phase_slot, compile_seven_bank_phase_asid_mmu, PhaseMmuCompileConfig,
 };
 use portia_compiler::solvers::conic::carrier::{
     eval_deployed_bf16_swiglu_column, solve_universal_conic_carrier, ExactBf16ZeroConfig,
@@ -770,79 +766,7 @@ fn qwen3_manifest_allows_sub_151936_vocab_patches_rejects_fim_ids_and_preserves_
             .is_err()
     );
 
-    // [control]: SQL v3 `phase_mmu::dc_slots` defaults & shipped `Qwen3.5-0.8B-Base` manifest stay green:
-    let d = 128usize;
-    let (num_q_heads, num_kv_heads, head_dim, rotary_dim) = (4usize, 2usize, 32usize, 8usize);
-    let mut wq_rows = vec![vec![0.0; d]; 2 * num_q_heads * head_dim];
-    let mut wk_rows = vec![vec![0.0; d]; num_kv_heads * head_dim];
-    let mut wv_rows = vec![vec![0.0; d]; num_kv_heads * head_dim];
-    for g in 0..num_kv_heads {
-        for i in 0..head_dim {
-            wv_rows[g * head_dim + i][(g * head_dim + i) % 64] = 1.2;
-            wk_rows[g * head_dim + i][80 + ((g * 7 + i) % 48)] = 1.25;
-        }
-    }
-    for h in 0..num_q_heads {
-        let g = h / 2;
-        for i in 0..head_dim {
-            wq_rows[h * 2 * head_dim + i][80 + ((g * 7 + i) % 48)] = 1.25;
-            wq_rows[h * 2 * head_dim + head_dim + i][80 + ((h * 11 + i) % 48)] = 1.1;
-        }
-    }
-    let gqa = GqaPointerLayer {
-        layer_idx: 19,
-        hidden_dim: d,
-        num_q_heads,
-        num_kv_heads,
-        head_dim,
-        rotary_dim,
-        input_norm_scale: vec![1.0; d],
-        q_norm_scale: vec![1.0; head_dim],
-        k_norm_scale: vec![1.0; head_dim],
-        w_q_proj: StateMatrix::from_rows("wq", &wq_rows).expect("wq"),
-        w_k_proj: StateMatrix::from_rows("wk", &wk_rows).expect("wk"),
-        w_v_proj: StateMatrix::from_rows("wv", &wv_rows).expect("wv"),
-    };
-    let mut cal_rows = Vec::with_capacity(6);
-    for r in 0..6 {
-        let mut x = vec![0.01 * (r as f64); d];
-        x[0] = 4.0;
-        cal_rows.push(x);
-    }
-    let cal_mat = StateMatrix::from_rows("dc_cal", &cal_rows).expect("dc_cal");
-    let mut unit_dir = vec![0.0; d];
-    unit_dir[90] = 1.0;
-    let dc_slot =
-        compile_dc_carrier_phase_slot(0, &cal_mat, 100.0, &unit_dir, 4.5, 1.5).expect("dc_slot");
-    assert_eq!(dc_slot.hidden_dim(), d);
-
-    let mut cursor_ref = vec![0.0; d];
-    cursor_ref[82] = 2.0;
-    let mmu_cfg = PhaseMmuCompileConfig {
-        model_id: "Qwen/Qwen3.5-0.8B-Base".to_string(),
-        base_intermediate_size: 3584,
-        upstream_mlp_layer: 18,
-        copy_heads: vec![0, 2],
-        distractor_heads: vec![1, 3],
-        gate_drive: 4.5,
-        write_impulse_scale: 1.5,
-        read_impulse_scale: 1.5,
-    };
-    let (mmu_manifest, _) = compile_seven_bank_phase_asid_mmu(
-        &mmu_cfg,
-        &gqa,
-        None,
-        &cal_mat,
-        &cursor_ref,
-        100.0,
-        BTreeMap::new(),
-    )
-    .expect("SQL nine-bank phase MMU");
-    assert_eq!(mmu_manifest.banks.len(), 9);
-    mmu_manifest
-        .verify_compiled_circuit_integrity()
-        .expect("mmu integrity");
-
+    // [control]: shipped `Qwen3.5-0.8B-Base` SQL v3 manifest schema stays valid:
     let shipped_v3 = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../artifacts/portia_v3_unified_cartridge_08b_base.json");
     let raw_v3 = std::fs::read_to_string(&shipped_v3).expect("read shipped v3 manifest");

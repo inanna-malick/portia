@@ -3,7 +3,7 @@ mod backend;
 pub use backend::FitterBackend;
 mod grammar;
 pub use grammar::{compile_grammar, NativeGrammarProgram};
-mod fisher_geometry;
+pub(crate) mod fisher_geometry;
 mod types;
 pub use types::*;
 impl FitEvidence {

@@ -8,7 +8,7 @@ use portia_arch::{
         FittedPinReceiver, FittedPinSlot, RailConsumerWitness,
     },
 };
-use portia_tensor_vm::in_weight::{certify_semantic_controls, SemanticControlEvidence};
+use crate::in_weight::{certify_semantic_controls, SemanticControlEvidence};
 use std::collections::BTreeMap;
 
 /// Assemble a bounded two-prefix physical fit from the actual post-input-RMSNorm

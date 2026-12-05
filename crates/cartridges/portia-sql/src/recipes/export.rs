@@ -101,7 +101,6 @@ impl ParsedSqlFitCapture {
         // activation/geometry copy for the lifetime of a staged compile.
         self.spec.activations.clear();
         self.spec.residuals = None;
-        self.spec.background_activations = None;
         self.spec.compiler_weight_geometry = None;
         Ok((self.spec, self.plan, sidecar))
     }

@@ -11,7 +11,7 @@ use portia_arch::{
     model_identity::EffectiveTokenizer,
     wire::{PinIntentSpec, PinReadout, PulseDriver, RailInitPolicy},
 };
-use portia_tensor_vm::in_weight::{
+use crate::in_weight::{
     ports::{LexicalCommands, LexicalReceiver},
     RamHeadWeights,
 };
@@ -309,7 +309,7 @@ pub(super) fn lower(
                 let fit = &f.slots[&slot.id];
                 let [write, latch, read, rail] = &fit.controls;
                 receiver.verify_positive_rail(rail)?;
-                cards.push(portia_tensor_vm::in_weight::RegisterControls {
+                cards.push(crate::in_weight::RegisterControls {
                     write: write.clone(),
                     latch: latch.clone(),
                     read: read.clone(),

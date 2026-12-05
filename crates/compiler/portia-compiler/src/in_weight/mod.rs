@@ -7,15 +7,33 @@ pub use semantic::{
     VerifiedSemanticControls,
 };
 
-use crate::TensorVmError;
 use safetensors_surgeon::{Qwen35DeltaPayload, Qwen35GeometryWitness};
 use std::collections::BTreeSet;
+use std::path::PathBuf;
+use thiserror::Error;
 
-fn invalid(reason: &str) -> TensorVmError {
-    TensorVmError::InvalidConfig(reason.into())
+/// Exhaustive error type for native Qwen3.5 register head construction and control verification.
+#[derive(Debug, Error)]
+pub enum InWeightError {
+    #[error(transparent)]
+    Checkpoint(#[from] safetensors_surgeon::SurgeonError),
+
+    #[error("I/O error at {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("invalid native register configuration: {0}")]
+    InvalidConfig(String),
 }
 
-fn zeros(rows: usize, cols: usize) -> Result<Vec<f32>, TensorVmError> {
+fn invalid(reason: &str) -> InWeightError {
+    InWeightError::InvalidConfig(reason.into())
+}
+
+fn zeros(rows: usize, cols: usize) -> Result<Vec<f32>, InWeightError> {
     Ok(vec![
         0.;
         rows.checked_mul(cols).ok_or_else(|| invalid(
@@ -45,7 +63,7 @@ impl RegisterControls {
         &self,
         row: &[f32],
         active: bool,
-    ) -> Result<(), TensorVmError> {
+    ) -> Result<(), InWeightError> {
         use half::bf16;
         let projection: f32 = row
             .iter()
@@ -82,7 +100,7 @@ pub struct RamHeadWeights {
 }
 
 impl RamHeadWeights {
-    pub fn new(g: &Qwen35GeometryWitness, heads: usize) -> Result<Self, TensorVmError> {
+    pub fn new(g: &Qwen35GeometryWitness, heads: usize) -> Result<Self, InWeightError> {
         let hidden = g.hidden_size();
         let key_dim = g.linear_key_head_dim();
         let value_dim = g.linear_value_head_dim();
@@ -125,7 +143,7 @@ impl RamHeadWeights {
         controls: &RegisterControls,
         readout: &[f32],
         value_gains: &[f32],
-    ) -> Result<(), TensorVmError> {
+    ) -> Result<(), InWeightError> {
         let h = self.hidden;
         if head >= self.heads
             || self.assigned.contains(&head)
@@ -188,7 +206,7 @@ impl RamHeadWeights {
         rail: &[f32],
         amplitude: f32,
         value_gain: f32,
-    ) -> Result<(), TensorVmError> {
+    ) -> Result<(), InWeightError> {
         if self.heads != 1
             || !self.assigned.is_empty()
             || rail.len() != self.hidden
@@ -216,8 +234,8 @@ impl RamHeadWeights {
         Ok(())
     }
 
-    pub fn into_payload(self) -> Result<Qwen35DeltaPayload, TensorVmError> {
-        let kernel = |channels| -> Result<_, TensorVmError> {
+    pub fn into_payload(self) -> Result<Qwen35DeltaPayload, InWeightError> {
+        let kernel = |channels| -> Result<_, InWeightError> {
             let mut weights = zeros(channels, self.taps)?;
             for channel in weights.chunks_exact_mut(self.taps) {
                 channel[self.taps - 1] = 1.;

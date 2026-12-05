@@ -82,7 +82,7 @@ impl<'a> CheckpointGeometryOptions<'a> {
     }
 }
 
-/// Compact suppressor-neuron slice of `router_layer + 1` matching `DownstreamMlpAntiEchoSpec`.
+/// Compact suppressor-neuron slice of `router_layer + 1` for downstream suppressor analysis.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExtractedAntiEchoSlice {
     pub selected_neuron_indices: Vec<usize>,

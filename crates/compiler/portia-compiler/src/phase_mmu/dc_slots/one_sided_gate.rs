@@ -1,4 +1,10 @@
 use super::*;
+use crate::solvers::conic::active_set::{ACTIVE_SET_INIT_ON_ROWS, ACTIVE_SET_MIN_NEG_ROWS};
+use crate::solvers::conic::subspace::try_reduce_to_orthonormal_row_space;
+use crate::solvers::{build_diagonal_csc, build_row_sequential_csc, NullspacePolicy};
+use clarabel::solver::{
+    DefaultSettingsBuilder, DefaultSolver, IPSolver, SolverStatus, SupportedConeT,
+};
 
 #[allow(clippy::too_many_arguments)]
 fn solve_single_one_sided_conic_pass(

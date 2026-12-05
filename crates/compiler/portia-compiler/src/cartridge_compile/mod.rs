@@ -3,11 +3,8 @@
 //! bisimulation verification.
 
 pub mod category_v2;
-pub(crate) mod elaborate;
 pub mod input_specs;
 pub mod gpu_fit;
-pub(crate) mod pipeline;
-pub use pipeline::realize_native_leaves;
 pub mod prepare;
 #[cfg(test)]
 mod tests;
@@ -17,19 +14,17 @@ pub use category_v2::{
     realize_native_category, is_category_v2_compile_input, NativeRealization, NativeControlArtifact,
 };
 pub use input_specs::{
-    default_mean_natural_token_norm, BackgroundActivationsSpec, CaptureStatus,
-    CompilerWeightGeometrySpec, DeltaNetLayerWeightSpec, DownstreamMlpAntiEchoSpec,
-    ExplicitObligationOrgan, PipeSlotObligationSpec, QkLayerVectorsSpec, TensorPipeCaptureResponse,
+    default_mean_natural_token_norm, CaptureStatus, CompilerWeightGeometrySpec,
+    ExplicitObligationOrgan, PipeSlotObligationSpec, TensorPipeCaptureResponse,
     TokenReadoutContrastSpec, DEFAULT_MEAN_NATURAL_TOKEN_NORM,
     DEFAULT_QWEN35_08B_BASE_INTERMEDIATE_SIZE,
 };
 pub use prepare::{
-    compute_canonical_capture_sha256, hydrate_and_verify_sql_sidecar, slot_mount, sources,
-    MountTarget, ObligationSource, SlotRange, SlotSpan,
+    compute_canonical_capture_sha256, hydrate_and_verify_sql_sidecar, slot_mount, MountTarget,
+    SlotRange, SlotSpan,
 };
 
 use crate::wire::layer::LayerMap;
-use crate::wire::WireBisimulationReceipt;
 use portia_core::{Mode, WireBankKey};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -143,7 +138,7 @@ pub struct CompileCartridgeInputSpec {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        with = "input_specs::wire_maps::opt_keyed_by_layer"
+        with = "crate::wire::opt_keyed_by_layer"
     )]
     pub residuals: Option<LayerMap<Vec<Vec<f64>>>>,
     #[serde(default)]
@@ -172,20 +167,54 @@ pub struct CompileCartridgeInputSpec {
     pub widened_slots: Option<usize>,
     #[serde(default)]
     pub compiler_weight_geometry: Option<CompilerWeightGeometrySpec>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub background_activations: Option<BackgroundActivationsSpec>,
     #[serde(default)]
     pub allow_synthetic_fixture_targets: bool,
 }
 
-/// Provenance & bisimulation receipt produced by [`realize_native_leaves`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CompileProvenanceReceipt {
-    pub capture_source: CaptureSource,
-    pub obligation_source: ObligationSource,
-    pub hidden_dim: usize,
-    pub read_only: bool,
-    pub active_modes: Vec<Mode>,
-    #[serde(flatten)]
-    pub bisim: WireBisimulationReceipt,
+impl CompileCartridgeInputSpec {
+    /// Read a capture without an embedded domain plan.
+    pub fn read(input_json: &std::path::Path) -> anyhow::Result<Self> {
+        Self::read_with_plan_validator(input_json, Self::reject_embedded_plan)
+    }
+
+    /// Validator for a native capture with no domain plan.
+    pub fn reject_embedded_plan(_: &serde_json::value::RawValue, _: &Self) -> anyhow::Result<()> {
+        anyhow::bail!("embedded lowered_circuit_plan requires an explicit domain plan validator")
+    }
+
+    /// Check structural and domain invariants without altering the metadata used for provenance.
+    pub fn read_with_plan_validator(
+        input_json: &std::path::Path,
+        validate_plan: impl FnOnce(&serde_json::value::RawValue, &Self) -> anyhow::Result<()>,
+    ) -> anyhow::Result<Self> {
+        use anyhow::Context as _;
+        let spec = Self::read_json(input_json)?;
+        if let Some(raw) = &spec.lowered_circuit_plan {
+            validate_plan(raw, &spec)
+                .with_context(|| format!("invalid lowered_circuit_plan in {input_json:?}"))?;
+        }
+        Ok(spec)
+    }
+
+    pub(in crate::cartridge_compile) fn read_json(
+        input_json: &std::path::Path,
+    ) -> anyhow::Result<Self> {
+        use anyhow::Context as _;
+        let file = std::fs::File::open(input_json)
+            .with_context(|| format!("failed to open {input_json:?}"))?;
+        let len = file
+            .metadata()
+            .with_context(|| format!("failed to stat {input_json:?}"))?
+            .len();
+        if len > 0 {
+            if let Ok(mmap) = unsafe { memmap2::MmapOptions::new().map(&file) } {
+                return serde_json::from_slice(&mmap)
+                    .with_context(|| format!("failed to parse {input_json:?}"));
+            }
+        }
+        drop(file);
+        let raw_bytes =
+            std::fs::read(input_json).with_context(|| format!("failed to read {input_json:?}"))?;
+        serde_json::from_slice(&raw_bytes).with_context(|| format!("failed to parse {input_json:?}"))
+    }
 }
