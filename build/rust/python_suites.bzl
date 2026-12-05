@@ -141,4 +141,9 @@ PYTHON_SUITES = {
         files = ["scripts/mech_interp/scopes/head_and_patchscope/*.py"],
     ),
     "wsm_notebooks": dict(modules = ["wsm_notebooks/test_*.py"], files = ["scripts/wsm_notebooks/**/*.py"]),
+    "wind_tunnel": dict(
+        modules = ["wind_tunnel/test_*.py"],
+        deps = _COMMON + [":cavalry_modules", ":stage_forward_modules", ":wheelhouse_overlay"],
+        files = ["scripts/package_portable_linux_bins.sh"],
+    ),
 }

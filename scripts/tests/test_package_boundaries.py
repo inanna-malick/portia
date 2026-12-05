@@ -61,7 +61,7 @@ class PackageBoundaryTests(unittest.TestCase):
     def test_sub1k_source_budgets(self):
         split_packages = (
             'inkling_worker/sidecar_banks', 'inkling_worker/visit48_capture',
-            'wsm_cavalry/fleet', 'inkling_worker/batching/radix_siblings',
+            'wsm_cavalry/fleet', 'wsm_cavalry/wind_tunnel', 'inkling_worker/batching/radix_siblings',
             'qwen_worker/siblings/deflated', 'worker_common/checkpoint', 'mech_interp/model_hooks',
         )
         for name in split_packages:
@@ -96,6 +96,17 @@ class PackageBoundaryTests(unittest.TestCase):
         with patch.object(fleet, 'default_session_names', return_value=('offline',)) as names:
             self.assertEqual(account.resolved_session_names(), ('offline',))
             names.assert_called_once_with(account.max_concurrent_sessions, account.session_prefix)
+
+    def test_wind_tunnel_uses_package_resolvers(self):
+        from wsm_cavalry import wind_tunnel
+
+        with patch.object(wind_tunnel, 'EVAL_SUITES', {'custom': ('custom_bank.json', None)}):
+            parsed = wind_tunnel.EvalSuiteRunSpec.parse('custom')
+            self.assertEqual(parsed.bank_file, 'custom_bank.json')
+        with patch.object(wind_tunnel, '_snapshot_download', side_effect=Intercepted) as snap:
+            with self.assertRaises(Intercepted):
+                wind_tunnel.resolve_cached_hf_snapshot('Qwen/Qwen3.5-0.8B')
+            snap.assert_called_once_with('Qwen/Qwen3.5-0.8B', local_files_only=True)
 
     def test_sidecar_manifest_uses_package_family_validator(self):
         from inkling_worker import sidecar_banks

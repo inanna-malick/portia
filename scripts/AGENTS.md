@@ -12,7 +12,7 @@ Rust issues the circuit, physical allocation, stage request and publication deci
 | Inkling experiment bundles, trace queries and patch evaluation | [inkling_lab](inkling_lab/), [bundle I/O](inkling_lab/bundle_io/), [Rust flight and gym](../crates/worlds/portia-exo-lab/AGENTS.md) |
 | Wire schemas and archive validation | [portia_schemas](portia_schemas/) |
 | Garak provenance and HF release datasets | [garak_lab](garak_lab/), [hf_release](hf_release/) |
-| Colab job and lease orchestration | [wsm_cavalry](wsm_cavalry/) |
+| Colab job, lease and wind-tunnel orchestration | [wsm_cavalry](wsm_cavalry/), [wind_tunnel](wsm_cavalry/wind_tunnel/) |
 
 On a matcher cache miss, `GrammarCache` adds the Lark source’s `// llguidance-slice: REGEX` hints to the tokenizer’s native slices. Both workers use the resulting mask.
 

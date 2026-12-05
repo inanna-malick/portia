@@ -62,7 +62,36 @@ _BENCH_DRIVER_EXPORTS: frozenset[str] = frozenset(
     }
 )
 
-__all__ = sorted(_FLEET_EXPORTS | _BENCH_DRIVER_EXPORTS)
+_WIND_TUNNEL_EXPORTS: frozenset[str] = frozenset(
+    {
+        "COMPACT_ARCHIVE_DIRS",
+        "CompileRungSpec",
+        "DaemonSupervisionError",
+        "DaemonSupervisor",
+        "EvalSuiteRunSpec",
+        "HTTP_DAEMON_PORTS",
+        "HostPipelineSpec",
+        "HostRunnerError",
+        "MIN_FREE_VRAM_MIB_FOR_4B",
+        "MIN_FREE_VRAM_MIB_FOR_COMPILE",
+        "POST_MODELS",
+        "PreflightOmissionError",
+        "PreflightSmokeSpec",
+        "execute_remote_wind_tunnel",
+        "pack_compact_results_archive",
+        "probe_daemon_health",
+        "query_free_vram_mib",
+        "resolve_cached_hf_snapshot",
+        "run_host_pipeline",
+        "stage_portable_bundle_tarball",
+        "sync_bundle_and_banks_to_lease",
+        "teardown_colab_pool",
+        "verify_no_expected_omissions",
+        "verify_worker_proc_cmdline",
+    }
+)
+
+__all__ = sorted(_FLEET_EXPORTS | _BENCH_DRIVER_EXPORTS | _WIND_TUNNEL_EXPORTS)
 
 
 def __getattr__(name: str) -> Any:
@@ -71,5 +100,8 @@ def __getattr__(name: str) -> Any:
         return getattr(mod, name)
     if name in _BENCH_DRIVER_EXPORTS:
         mod = importlib.import_module(".bench_driver", __name__)
+        return getattr(mod, name)
+    if name in _WIND_TUNNEL_EXPORTS:
+        mod = importlib.import_module(".wind_tunnel", __name__)
         return getattr(mod, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
