@@ -344,7 +344,13 @@ def load_qwen_for_mech_interp(
         auto_config_cls=AutoConfig,
         auto_tokenizer_cls=AutoTokenizer,
         auto_model_cls=AutoModelForCausalLM,
+        target_device=resolved_dev,
     )
-    model.to(resolved_dev)
+    first_param = next(model.parameters(), None) if hasattr(model, "parameters") else None
+    if first_param is None or (
+        str(first_param.device) != str(resolved_dev)
+        and first_param.device.type != str(resolved_dev).split(":")[0]
+    ):
+        model.to(resolved_dev)
     model.eval()
     return model, tokenizer, resolved_path

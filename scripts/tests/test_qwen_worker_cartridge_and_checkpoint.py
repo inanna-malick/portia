@@ -555,6 +555,90 @@ class QwenWorkerCartridgeAndCheckpointTests(unittest.TestCase):
         self.assertIs(_unwrap_language_model(vlm).layers, layers)
         self.assertIs(_unwrap_language_model(vlm_nested).layers, layers)
 
+    def test_direct_cuda_device_map_streaming_and_sliced_tokenizer_memoization(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from worker_common import grammar as grammar_mod
+        from worker_common.checkpoint import _load_checkpoint_local_first
+
+        seen_kwargs: list[dict[str, object]] = []
+
+        class FakeCudaAutoModel:
+            @staticmethod
+            def from_pretrained(_target: str, **kw: object) -> tuple[object, dict[str, object]]:
+                seen_kwargs.append(dict(kw))
+                mdl = SimpleNamespace(
+                    config=SimpleNamespace(tie_word_embeddings=True),
+                    hf_device_map={"": "cuda:0"},
+                    visual="unused_vit",
+                    mtp="unused_mtp",
+                )
+                return mdl, {"missing_keys": [], "mismatched_keys": [], "error_msgs": []}
+
+        fake_tf = SimpleNamespace(
+            utils=SimpleNamespace(
+                logging=SimpleNamespace(
+                    enable_progress_bar=lambda: None,
+                    disable_progress_bar=lambda: None,
+                )
+            )
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_file = Path(tmp) / "config.json"
+            cfg_file.write_text("{}", encoding="utf-8")
+            _, mdl, _, _ = _load_checkpoint_local_first(
+                requested_model="Qwen/Qwen3.5-2B",
+                resolved_model=tmp,
+                load_dtype="bfloat16",
+                transformers_mod=fake_tf,
+                cached_file_fn=lambda _t, _name, **_kw: str(cfg_file),
+                auto_config_cls=SimpleNamespace(from_pretrained=lambda *_a, **_kw: SimpleNamespace(_commit_hash="abc")),
+                auto_tokenizer_cls=SimpleNamespace(from_pretrained=lambda *_a, **_kw: "tok"),
+                auto_model_cls=FakeCudaAutoModel,
+                target_device="cuda:0",
+            )
+        self.assertEqual(seen_kwargs[0].get("device_map"), {"": "cuda:0"})
+        self.assertFalse(hasattr(mdl, "hf_device_map"))
+        self.assertIsNone(mdl.visual)
+        self.assertIsNone(mdl.mtp)
+
+        slice_calls = 0
+
+        class FakeLlTok:
+            vocab_size = 1024
+
+            def general_slices(self) -> list[str]:
+                return ["base"]
+
+            def with_slices(self, slices: list[str]) -> object:
+                nonlocal slice_calls
+                slice_calls += 1
+                return SimpleNamespace(slices=tuple(slices))
+
+        class FakeMatcher:
+            def __init__(self, tok: object, lark: str, **_kw: object) -> None:
+                self.tok = tok
+                self.lark = lark
+
+            def is_error(self) -> bool:
+                return False
+
+            def deep_copy(self) -> "FakeMatcher":
+                return FakeMatcher(self.tok, self.lark)
+
+        fake_llg = SimpleNamespace(LLMatcher=FakeMatcher)
+        base_tok = FakeLlTok()
+        cache = grammar_mod.GrammarCache(natural_vocab_limit=1024, ll_tokenizer=base_tok)
+        self.assertEqual(cache.max_entries, 12)
+        with patch.object(grammar_mod, "llguidance", fake_llg):
+            m1 = cache.acquire_matcher("// llguidance-slice: [0-9]+\nstart: \"a\"")
+            m2 = cache.acquire_matcher("// llguidance-slice: [0-9]+\nstart: \"b\"")
+            self.assertEqual(slice_calls, 1)
+            self.assertIs(m1.tok, m2.tok)
+            cache.clear()
+            self.assertEqual(len(cache._cache), 0)
+            self.assertEqual(len(cache._sliced_tokenizers), 0)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import ctypes
+import gc
 from pathlib import Path
+import sys
 from typing import Any
 
 from .. import checkpoint as _pkg
@@ -10,6 +13,57 @@ from .digests import indexed_shards
 
 
 _EXPECTED_VLM_AUX_PREFIXES = ("mtp.", "model.mtp.", "visual.", "model.visual.", "vision_tower.", "model.vision_tower.")
+
+
+def trim_process_heap() -> None:
+    """Release unreachable Python objects and return freed glibc malloc arenas to the OS on Linux."""
+    gc.collect()
+    if sys.platform.startswith("linux"):
+        try:
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:
+            pass
+
+
+def _strip_accelerate_hooks(model: Any) -> None:
+    """Detach `accelerate` device hooks after direct-to-GPU shard streaming so dynamic bank swaps touch plain `nn.Parameter`s."""
+    try:
+        from accelerate.hooks import remove_hook_from_submodules
+
+        remove_hook_from_submodules(model)
+    except Exception:
+        pass
+    if hasattr(model, "hf_device_map"):
+        try:
+            delattr(model, "hf_device_map")
+        except Exception:
+            pass
+
+
+def _prune_unused_vlm_aux_modules(model: Any) -> None:
+    """Drop unused multimodal vision/MTP subtrees on text-only workers to reclaim VRAM and host RAM."""
+    if model is None:
+        return
+    removed = False
+    for owner in (model, getattr(model, "model", None)):
+        if owner is None:
+            continue
+        mods = getattr(owner, "_modules", None)
+        for attr in ("visual", "vision_tower", "multi_modal_projector", "mtp"):
+            if isinstance(mods, dict) and mods.get(attr) is not None:
+                mods[attr] = None
+                removed = True
+            elif attr in getattr(owner, "__dict__", {}) and getattr(owner, attr, None) is not None:
+                setattr(owner, attr, None)
+                removed = True
+    if removed:
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
 
 
 @dataclass(frozen=True, slots=True)
@@ -253,9 +307,13 @@ def _load_checkpoint_local_first(
     auto_config_cls: Any,
     auto_tokenizer_cls: Any,
     auto_model_cls: Any,
+    target_device: Any = None,
 ) -> tuple[Any, Any, str | None, str]:
     _pkg._set_hf_download_progress(False, transformers_mod)
     _install_fast_qwen35_kernels_if_available()
+    dev_str = str(target_device).strip() if target_device is not None else ""
+    stream_to_cuda = dev_str.startswith("cuda")
+    dm_dev = "cuda:0" if dev_str == "cuda" else dev_str
     for local_only in (True, False):
         target_id = resolved_model if local_only else requested_model
         if not local_only:
@@ -269,15 +327,28 @@ def _load_checkpoint_local_first(
             cfg = auto_config_cls.from_pretrained(cfg_dir, local_files_only=True)
             loaded_revision = cfg_dir.name if cfg_dir.parent.name == "snapshots" else getattr(cfg, "_commit_hash", None)
             tokenizer = auto_tokenizer_cls.from_pretrained(target_id, revision=loaded_revision, local_files_only=local_only)
-            model = _pkg._load_causal_lm_checked(
-                auto_model_cls,
-                target_id,
+            common_kw = dict(
                 config=cfg,
                 revision=loaded_revision,
                 local_files_only=local_only,
                 dtype=load_dtype,
                 low_cpu_mem_usage=True,
             )
+            if stream_to_cuda:
+                try:
+                    model = _pkg._load_causal_lm_checked(
+                        auto_model_cls,
+                        target_id,
+                        **common_kw,
+                        device_map={"": dm_dev},
+                    )
+                    _strip_accelerate_hooks(model)
+                except (TypeError, ValueError, ImportError):
+                    model = _pkg._load_causal_lm_checked(auto_model_cls, target_id, **common_kw)
+            else:
+                model = _pkg._load_causal_lm_checked(auto_model_cls, target_id, **common_kw)
+            _prune_unused_vlm_aux_modules(model)
+            trim_process_heap()
             return tokenizer, model, loaded_revision, str(cfg_dir)
         except Exception:
             if not local_only:

@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Iterable
+import ctypes
 from dataclasses import dataclass, field
+import gc
 import json
 from pathlib import Path
+import sys
 import threading
 from typing import Any
 
@@ -25,8 +28,19 @@ except ImportError:
 INKLING_NATURAL_VOCAB_LIMIT: int = 199_998
 INKLING_ENDOFTEXT_ID: int = 199_999
 SYNTHETIC_LLG_EOS_TOKEN: str = "\x00__llg_eos__\x00"
+DEFAULT_GRAMMAR_CACHE_ENTRIES: int = 12
+MAX_SLICED_TOKENIZER_ENTRIES: int = 4
 DEFAULT_PINNED_BITMASK_RING_SLOTS: int = 32
 MATCHER_PARSER_LIMITS = {"step_max_items": 250_000, "max_items_in_row": 6_000, "step_lexer_fuel": 500_000}
+
+
+def _trim_libc_heap() -> None:
+    gc.collect()
+    if sys.platform.startswith("linux"):
+        try:
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:
+            pass
 
 
 def _is_unconstrained_grammar_spec(gspec: Any) -> bool:
@@ -461,11 +475,20 @@ class GrammarCache:
     """Thread-safe bounded LRU cache of compiled `llguidance` matchers cloned via `deep_copy()`."""
 
     natural_vocab_limit: int
-    max_entries: int = 64
+    max_entries: int = DEFAULT_GRAMMAR_CACHE_ENTRIES
     ll_tokenizer: Any = None
     tokenizer: Any = None
     _cache: OrderedDict[tuple[Any, str], Any] = field(default_factory=OrderedDict)
+    _sliced_tokenizers: OrderedDict[tuple[int, tuple[str, ...]], tuple[Any, Any]] = field(default_factory=OrderedDict)
     _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False, compare=False)
+
+    def clear(self) -> None:
+        with self._lock:
+            had_entries = bool(self._cache or self._sliced_tokenizers)
+            self._cache.clear()
+            self._sliced_tokenizers.clear()
+        if had_entries:
+            _trim_libc_heap()
 
     def bind_tokenizer(
         self,
@@ -482,7 +505,11 @@ class GrammarCache:
                 if ll_tokenizer is not None
                 else build_ll_tokenizer(tokenizer, natural_vocab_limit=self.natural_vocab_limit)
             )
+            had_entries = bool(self._cache or self._sliced_tokenizers)
             self._cache.clear()
+            self._sliced_tokenizers.clear()
+        if had_entries:
+            _trim_libc_heap()
 
     def _resolve_ll_tokenizer(self, ll_tokenizer: Any = None, tokenizer: Any = None) -> Any:
         with self._lock:
@@ -496,18 +523,37 @@ class GrammarCache:
             self.ll_tokenizer = build_ll_tokenizer(tok, natural_vocab_limit=self.natural_vocab_limit)
             return self.ll_tokenizer
 
+    def _resolve_sliced_tokenizer(self, ll_tok: Any, lark: str) -> Any:
+        prefix = "// llguidance-slice: "
+        if prefix not in lark:
+            return ll_tok
+        slices = tuple(line[len(prefix):] for line in lark.splitlines() if line.startswith(prefix))
+        if not slices:
+            return ll_tok
+        key = (id(ll_tok), slices)
+        cached = self._sliced_tokenizers.get(key)
+        if cached is not None and cached[0] is ll_tok:
+            self._sliced_tokenizers.move_to_end(key)
+            return cached[1]
+        sliced = ll_tok.with_slices(ll_tok.general_slices() + list(slices))
+        self._sliced_tokenizers[key] = (ll_tok, sliced)
+        while len(self._sliced_tokenizers) > MAX_SLICED_TOKENIZER_ENTRIES:
+            self._sliced_tokenizers.popitem(last=False)
+        return sliced
+
     @staticmethod
-    def _compile_matcher(ll_tok: Any, lark: str) -> Any:
+    def _compile_matcher(ll_tok: Any, lark: str, *, pre_sliced: bool = False) -> Any:
         limits = (
             llguidance.LLParserLimits(**MATCHER_PARSER_LIMITS)
             if hasattr(llguidance, "LLParserLimits")
             else None
         )
-        prefix = "// llguidance-slice: "
-        if prefix in lark:
-            slices = [line[len(prefix):] for line in lark.splitlines() if line.startswith(prefix)]
-            if slices:
-                ll_tok = ll_tok.with_slices(ll_tok.general_slices() + slices)
+        if not pre_sliced:
+            prefix = "// llguidance-slice: "
+            if prefix in lark:
+                slices = [line[len(prefix):] for line in lark.splitlines() if line.startswith(prefix)]
+                if slices:
+                    ll_tok = ll_tok.with_slices(ll_tok.general_slices() + slices)
         proto = (
             llguidance.LLMatcher(ll_tok, lark, log_level=0, limits=limits)
             if limits is not None
@@ -532,6 +578,7 @@ class GrammarCache:
         lark = _grammar_to_lark(grammar_spec, tok_obj)
         if lark is None:
             return None
+        evicted = False
         with self._lock:
             ll_tok = self._resolve_ll_tokenizer(ll_tokenizer=ll_tokenizer, tokenizer=tok_obj)
             # Keep tokenizer identity alive through eviction and reuse Python's
@@ -541,12 +588,17 @@ class GrammarCache:
             if proto is not None:
                 self._cache.move_to_end(cache_key)
                 return proto.deep_copy()
-            proto = self._compile_matcher(ll_tok, lark)
+            eff_tok = self._resolve_sliced_tokenizer(ll_tok, lark)
+            proto = self._compile_matcher(eff_tok, lark, pre_sliced=True)
             if self.max_entries > 0:
                 self._cache[cache_key] = proto
                 while len(self._cache) > self.max_entries:
                     self._cache.popitem(last=False)
-            return proto.deep_copy()
+                    evicted = True
+            cloned = proto.deep_copy()
+        if evicted:
+            _trim_libc_heap()
+        return cloned
 
     def fast_forward_prefix(
         self,

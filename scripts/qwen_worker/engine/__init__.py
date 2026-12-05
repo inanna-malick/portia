@@ -31,10 +31,12 @@ from worker_common.checkpoint import (
     _load_checkpoint_local_first,
     _resolve_startup_load_dtype,
     compute_measured_worker_hello,
+    trim_process_heap,
     try_resolve_cached_snapshot_dir,
     unwrap_text_backbone as _unwrap_language_model,
 )
 from worker_common.grammar import (
+    DEFAULT_GRAMMAR_CACHE_ENTRIES,
     GrammarCache,
     PinnedGpuBitmaskBuffer,
     _is_unconstrained_grammar_spec,
@@ -150,6 +152,7 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
             auto_config_cls=AutoConfig,
             auto_tokenizer_cls=AutoTokenizer,
             auto_model_cls=AutoModelForCausalLM,
+            target_device=self.device,
         )
         self.checkpoint_load_count += 1
         self._substrate_root = Path(resolved).resolve()
@@ -180,7 +183,7 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
         self.ll_tokenizer: Any = llguidance.hf.from_tokenizer(self.tokenizer) if llguidance is not None else None
         q_vocab = int(getattr(self.ll_tokenizer, "vocab_size", len(self.tokenizer)))
         self.grammar_cache = GrammarCache(
-            max_entries=64,
+            max_entries=DEFAULT_GRAMMAR_CACHE_ENTRIES,
             ll_tokenizer=self.ll_tokenizer,
             tokenizer=self.tokenizer,
             natural_vocab_limit=q_vocab,
@@ -188,7 +191,10 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
         self.runtime_provenance: dict[str, Any] = {}
 
         try:
-            self.model.to(self.device).eval()
+            first_param = next(self.model.parameters(), None) if hasattr(self.model, "parameters") else None
+            if first_param is None or first_param.device.type != self.device.type:
+                self.model.to(self.device)
+            self.model.eval()
         except (NotImplementedError, RuntimeError, TypeError):
             if self.device.type != "mps":
                 raise

@@ -389,9 +389,12 @@ class _KvSlotLifecycle:
 
     def _reset_cartridge_kv(self, reset_slots: bool) -> None:
         self._write_model_rope_deltas(None)
+        if isinstance(g_cache := self.__dict__.get("grammar_cache"), _pkg.GrammarCache) and reset_slots:
+            g_cache.clear()
         if reset_slots:
             self._kv_slots = {"default": _KvSlotState()}
             self._active_kv_slot_id = "default"
+            _pkg.trim_process_heap()
             return
         # The stdio diagnostics can explicitly replay their histories in a new bank epoch.
         slots, _ = self._ensure_kv_slot_table()
@@ -409,7 +412,7 @@ class _KvSlotLifecycle:
                 slot._pin_subspace_cache.clear()
 
     def _release_accelerator_cache(self) -> None:
-        gc.collect()
+        _pkg.trim_process_heap()
         torch_mod = getattr(self, "torch", None)
         if torch_mod is None:
             return

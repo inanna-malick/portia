@@ -28,7 +28,7 @@ class _EngineSession:
         if not isinstance(g_cache, _pkg.GrammarCache):
             vocab_lim = int(getattr(cur_ll, "vocab_size", len(cur_tok) if cur_tok is not None and hasattr(cur_tok, "__len__") else 262_144))
             g_cache = _pkg.GrammarCache(
-                max_entries=64,
+                max_entries=_pkg.DEFAULT_GRAMMAR_CACHE_ENTRIES,
                 ll_tokenizer=cur_ll,
                 tokenizer=cur_tok,
                 natural_vocab_limit=max(1, vocab_lim),

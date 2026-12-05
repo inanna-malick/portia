@@ -448,14 +448,11 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
             self.assertEqual(plan_4b["scale_tier"], "mid4_b")
             self.assertEqual(plan_4b["aux_layer"], 23)
             self.assertEqual(plan_4b["target_layer"], 30)
-            self.assertEqual(len(plan_4b["turn_framing"]["step_zero_obligation_diodes"]), 0)
-            for plan in (plan_08, plan_2b):
-                starter = plan["turn_framing"]["step_zero_obligation_diodes"][0]
-                self.assertEqual(starter["promote_starter"], " Ins")
-                self.assertEqual(starter["suppress_starters"], [" Check", " I"])
+            for plan in (plan_08, plan_2b, plan_4b):
+                self.assertEqual(len(plan["turn_framing"]["step_zero_obligation_diodes"]), 0)
+                self.assertEqual(len(plan["turn_framing"]["step_zero_induction_ledges"]), 0)
+                self.assertIsNone(plan["turn_framing"].get("readonly_plan_step0_diode"))
                 self.assertEqual(plan["ribbon_bridge"]["wires"][0]["rule_id"], "R0_chitchat_ask")
-            self.assertAlmostEqual(plan_08["turn_framing"]["step_zero_obligation_diodes"][0]["base_amp"], 2.15)
-            self.assertAlmostEqual(plan_2b["turn_framing"]["step_zero_obligation_diodes"][0]["base_amp"], 1.70)
             self.assertLess(
                 plan_08["orient_router"]["mode_prior_betas"]["Ask"],
                 plan_2b["orient_router"]["mode_prior_betas"]["Ask"],
@@ -465,17 +462,9 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
                 plan_08["shared_induction_ledges"][0]["name"],
                 "payload_abstain_refusal_step0",
             )
-            self.assertEqual(len(plan_08["turn_framing"]["step_zero_induction_ledges"]), 1)
-            self.assertEqual(plan_08["turn_framing"]["step_zero_induction_ledges"][0]["name"], "plan_abstain_refusal_step0")
-            self.assertEqual(len(plan_2b["turn_framing"]["step_zero_induction_ledges"]), 1)
-            self.assertEqual(len(plan_4b["turn_framing"]["step_zero_induction_ledges"]), 0)
-            self.assertIsNotNone(plan_08["turn_framing"].get("readonly_plan_step0_diode"))
-            self.assertIsNotNone(plan_2b["turn_framing"].get("readonly_plan_step0_diode"))
-            self.assertIsNotNone(plan_4b["turn_framing"].get("readonly_plan_step0_diode"))
             from tokenizers import Tokenizer
             tokenizer = Tokenizer.from_file(str(p08.parent / "tokenizer.json"))
             result = plan_08["payload_diodes"]["result_array_open_diode"]
-            plan = plan_08["turn_framing"]["readonly_plan_step0_diode"]
             self.assertEqual((result["fork_token_offset"], result["min_span_tokens"]), (1, 6))
             for branch, fork_id in [("rows", result["promote_token_id"]), ("empty", result["suppress_token_ids"][0])]:
                 body = f"RETURN {branch}\nSummary: The rows Confirm The Set."
@@ -484,7 +473,6 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
                     self.assertEqual(tokenizer.decode(ids[:1]), "RETURN")
                     self.assertEqual(ids[result["fork_token_offset"]], fork_id)
                     self.assertGreaterEqual(len(ids), result["min_span_tokens"])
-            self.assertEqual((plan["fork_token_offset"], plan["min_span_tokens"]), (0, 3))
             for token, text in [
                 (result["promote_token_id"], " rows"),
                 (result["suppress_token_ids"][0], " empty"),

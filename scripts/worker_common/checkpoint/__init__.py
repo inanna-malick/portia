@@ -36,6 +36,7 @@ from .loading import (
     _load_checkpoint_local_first,
     _dtype_canonical_name,
     resolve_local_or_hf_checkpoint,
+    trim_process_heap,
 )
 
 from .digests import (
