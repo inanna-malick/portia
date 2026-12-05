@@ -250,7 +250,10 @@ def _fisher(stage, data, model=None):
         if use_rot_sod and (slots != 2 or "angle_rad" not in sizes):
             k.get("rot_sod").fail("rot_sod requires slots == 2 and angle_rad")
     else:
-        use_rot_sod = slots == 2 and "angle_rad" in sizes and (not has_target_column or q_forb is not None)
+        # A two-slot `angle_rad` stage only rotates the slot pair when the caller asked for the
+        # `ker(W_U_top)` frame (`w_u_top_basis` data or `protect_w_u_top`). Legacy FisherDiode
+        # stages keep the rank-1 sparse `target_dir` write on the single wire `i == *wire`.
+        use_rot_sod = slots == 2 and "angle_rad" in sizes and q_forb is not None and int(q_forb.shape[0]) > 0
 
     gate, up = solve_fisher_reverse_bias_slot_pair(pos, [neg], bg, within, gram, **fit_mass, **cfg)
     if use_rot_sod:

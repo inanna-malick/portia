@@ -19,7 +19,7 @@ from mech_interp.diagonal_scanner import (
     recommend_synapse_transport,
     scan_2d_layer_span_sensors,
 )
-from mech_interp.scopes.dark_atlas_scope import compute_wu_topk_basis
+from mech_interp.scopes.dark_atlas_scope import compute_wu_topk_basis, project_into_omega_dark
 from mech_interp.wire_friction.cache_thrash import compute_span_deltanet_thrash_from_projections
 
 N_LAYERS, N_SPANS, N_REPEATS = 4, 3, 5
@@ -215,11 +215,20 @@ class CrossScaleCoaxialDiffTests(unittest.TestCase):
         donor = torch.randn(total, d_donor, generator=gen, dtype=torch.float64)
         rot, _ = torch.linalg.qr(torch.randn(d_donor, d_recip, generator=gen, dtype=torch.float64))
         rot = rot.T.contiguous()
+        # `rot` is a `12 -> 10` partial isometry (`rot @ rot.T == I`), so it contracts every donor
+        # component outside its own 10-dim image and no norm-preserving Stiefel map can fit the
+        # prefix there (~10% head residual). Keep the planted trajectories inside that image.
+        donor = donor @ (rot.T @ rot)
         recip = donor @ rot.T * 1.7 + 0.4
         recip = recip + 0.02 * torch.randn(total, d_recip, generator=gen, dtype=torch.float64)
-        bridge = torch.randn(d_recip, generator=gen, dtype=torch.float64)
-        recip[prefix:] += 3.0 * bridge.repeat(total - prefix, 1)
         w_u = torch.randn(20, d_recip, generator=gen, dtype=torch.float64)
+        # Plant the tail bridge strictly inside `ker(W_U_top)`: a dark bridge is exactly what the
+        # cross-scale lift is supposed to recover, so no `visible` component may leak in.
+        bridge = project_into_omega_dark(
+            torch.randn(d_recip, generator=gen, dtype=torch.float64), w_u, top_k=6,
+        )
+        bridge = bridge / torch.linalg.norm(bridge)
+        recip[prefix:] += 3.0 * bridge.repeat(total - prefix, 1)
         return donor, recip, w_u, prefix
 
     def test_alignment_fits_the_shared_prefix_and_exposes_the_tail_bridge(self):
@@ -232,7 +241,8 @@ class CrossScaleCoaxialDiffTests(unittest.TestCase):
         self.assertEqual(tuple(diff.aligned.shape), (12, 10))
         self.assertGreater(diff.platos.rho_procrustes, 0.99)
         self.assertAlmostEqual(diff.platos.s_quotient, 1.7, delta=0.2)
-        # Conformal Stiefel fit of a lossy `12 -> 10` map from 8 anchors leaves ~10% unexplained.
+        # The planted prefix is exactly representable by a norm-preserving `12 -> 10` Stiefel
+        # map, so only measurement noise is left unexplained by the conformal fit.
         self.assertLess(diff.alignment_residual_frac, 0.15)
         # 8 anchors in a `12 -> 10` space keep the fitted frame at full data rank, so this
         # Stiefel map loses no variance on the shared prefix.

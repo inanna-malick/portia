@@ -395,8 +395,16 @@ def extract_cross_scale_coaxial_diff(
     dark_frac = float(torch.sum(dark_basis * dark_basis).item()) / max(
         float(torch.sum(bridge_basis * bridge_basis).item()), float(eps)
     )
-    total_var = float(torch.sum(s_vals * s_vals).item())
-    explained = float(torch.sum(singular_values * singular_values).item()) / max(total_var, float(eps))
+    # The bridge lives in `Omega_dark`, so the rank-`r` frame is scored against the prefix
+    # residual energy that survives the `W_U_top` quotient -- not the total residual, whose
+    # `visible` (`V_top`) component no dark frame can ever span.
+    dark_residual = project_into_omega_dark(
+        residual[:n_prefix], recip_wu, top_k=top_k, final_norm_weight=final_norm_weight
+    ).to(dtype=torch.float64)
+    dark_s_vals = torch.linalg.svd(dark_residual, full_matrices=False)[1][:r_eff]
+    explained = float(torch.sum(dark_s_vals * dark_s_vals).item()) / max(
+        float(torch.sum(dark_residual * dark_residual).item()), float(eps)
+    )
     centered = recip64[:n_prefix] - recip64[:n_prefix].mean(dim=0)
     alignment_frac = float(torch.linalg.norm(residual[:n_prefix], ord="fro").item()) / max(
         float(torch.linalg.norm(centered, ord="fro").item()), float(eps)
