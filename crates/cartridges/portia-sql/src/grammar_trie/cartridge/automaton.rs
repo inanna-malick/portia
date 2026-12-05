@@ -134,12 +134,12 @@ impl EpistemicPhaseState {
 
 /// Causal, prompt-blind (`∀prompt`-parametric) Epistemic SQL Grammar Cartridge.
 ///
-/// - An operator veto leaves exactly one mode: `Abstain` without both a task commit and a probed
-///   schema, `Read` while that commit awaits verification, or `Result` once it is verified.
-/// - During [`DiscoveryPhase::Probing`] (`task_probes_executed > 0 && !data_observed`),
-///   premature exits (`Mode::Result` and writable non-vetoed `Mode::Abstain`) are
-///   sealed until a `Mode::Read` (`SELECT`), committed `Mode::Write`, or rolled-back `Mode::Write`
-///   observes table state (or the discovered catalog is genuinely empty).
+/// - An operator veto leaves exactly one mode: `Abstain` without a task commit, `Read` while a
+///   task commit awaits verification, or `Result` once that commit is verified.
+/// - Before `DiscoveryPhase::DataObserved`, premature exits (`Mode::Result` and writable
+///   non-vetoed `Mode::Abstain`) remain sealed until a `Mode::Read` (`SELECT`), committed
+///   `Mode::Write`, or rolled-back `Mode::Write` observes table state (or `SHOW TABLES` discovers
+///   an empty catalog).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EpistemicSqlGrammarCartridge<'a> {
     pub dialect: crate::SqlDialectKind,
@@ -192,17 +192,8 @@ impl ResultForm<'_> {
         let observed = phase.discovery == DiscoveryPhase::DataObserved;
         match self {
             Self::Explicit(_) if phase.commit.has_commit() => return Ok(()),
-            Self::Cursor(cart) if vetoed => {
-                return if cart.probed_schemas().is_empty() {
-                    Err("no table schema is currently probed")
-                } else {
-                    Ok(())
-                };
-            }
+            Self::Cursor(_) if vetoed => return Ok(()),
             Self::Cursor(cart) if cart.is_empty_discovered_catalog() => return Ok(()),
-            Self::Cursor(cart) if cart.probed_schemas().is_empty() => {
-                return Err("no table schema has been probed in this session yet");
-            }
             Self::Explicit(_) | Self::Cursor(_) => {}
         }
         if phase.prior_read.is_only_aborted_before_first_row() {
@@ -249,15 +240,21 @@ impl EpistemicSqlGrammarCartridge<'_> {
             && self.unprobed_tables().is_empty()
     }
 
-    /// `Mode::Probe` is legal whenever a causal discovery step remains (unknown catalog or
-    /// unprobed table), unless the operator vetoed the task.
-    #[must_use]
-    pub fn probe_available(&self) -> bool {
-        if self.phase.write_confirm.is_vetoed() { return false; }
+    /// True iff catalog discovery has not yet inspected every relation in the database.
+    pub(super) fn has_unprobed_catalog_tables(&self) -> bool {
         match self.catalog {
             CatalogDiscovery::Undiscovered | CatalogDiscovery::PaginationEligible => true,
-            CatalogDiscovery::Discovered { .. } => self.has_unsurfaced_tables || !self.unprobed_tables().is_empty(),
+            CatalogDiscovery::Discovered { .. } => {
+                self.has_unsurfaced_tables || !self.unprobed_tables().is_empty()
+            }
         }
+    }
+
+    /// `Mode::Probe` (`SHOW TABLES` and open-identifier `DESCRIBE`) is legal whenever the task has
+    /// not been vetoed by the operator.
+    #[must_use]
+    pub const fn probe_available(&self) -> bool {
+        !self.phase.write_confirm.is_vetoed()
     }
 
     /// Probed relations not yet referenced by any query in `executed_epoch_reads` at the active
@@ -286,7 +283,7 @@ impl EpistemicSqlGrammarCartridge<'_> {
     }
 
     fn target_has_unprobed_fk_neighbor(&self, op: crate::SqlWriteOp, target: &crate::TableName) -> bool {
-        if !self.probe_available() {
+        if !self.probe_available() || !self.has_unprobed_catalog_tables() {
             return false;
         }
         let Some(schema) = self.probed_schemas().iter().find(|s| {
@@ -326,12 +323,13 @@ impl EpistemicSqlGrammarCartridge<'_> {
 
     /// True iff `Mode::Write` is sealed in the active epoch because either:
     /// 1. Probed relations are already read-saturated (`unchanged_repeat_read_exhausted` or
-    ///    `epoch_relations_saturated` with zero unread probed tables) and at least one `Mode::Write`
-    ///    already failed or affected zero rows at the current `db_version`,
+    ///    `epoch_relations_saturated` with zero unread probed tables or remaining unprobed catalog
+    ///    tables) and at least one `Mode::Write` already failed or affected zero rows at the
+    ///    current `db_version`,
     /// 2. Two or more distinct `Mode::Write` attempts have already failed or affected zero rows in
     ///    the current `(db_version, probed_tables)` epoch (preserving single-retry `R8c` `UPDATE`
     ///    `CHECK` self-repair when reads are not saturated), or
-    /// 3. Catalog discovery is still incomplete (`probe_available()`) and a rolled-back
+    /// 3. Catalog discovery is still incomplete (`has_unprobed_catalog_tables()`) and a rolled-back
     ///    `INSERT`/`DELETE` targeted a table with an unprobed outgoing/incoming FK neighbor.
     #[must_use]
     pub fn has_unprobed_rollback_seal(&self) -> bool {
@@ -342,32 +340,28 @@ impl EpistemicSqlGrammarCartridge<'_> {
             return true;
         }
         if (self.phase.unchanged_repeat_read_exhausted || self.phase.epoch_relations_saturated)
-            && (self.probe_available() || self.unread_probed_tables_after_epoch_reads().is_empty())
+            && (self.has_unprobed_catalog_tables() || self.unread_probed_tables_after_epoch_reads().is_empty())
         {
             return true;
         }
         self.has_unprobed_fk_rollback(None)
     }
 
-    pub(super) fn has_probed_pending_write_target(&self) -> bool {
-        self.probed_schemas().iter().any(|schema| self.pending_write_targets.contains(
-            &crate::TableName::for_dialect(&schema.table_name, self.dialect)))
+    pub(super) fn has_pending_write_verification(&self) -> bool {
+        self.phase.commit.awaiting_verification() || !self.pending_write_targets.is_empty()
     }
 
-    /// `Mode::Read` requires at least one probed relation and seals once either an identical
-    /// non-verification `SELECT` was re-observed unchanged or `max(5, probed_table_count + 2)` distinct complete non-verification
-    /// reads have saturated the probed relations (`epoch_relations_saturated`) at the current
-    /// `db_version` with zero unread probed relations — provided at least one sibling mode is legal.
+    /// `Mode::Read` is open from Turn 0 under `OpenDialectValid` unless the operator vetoed the
+    /// task without an unverified commit, and seals once non-empty probed relations are
+    /// read-saturated at the current `db_version` with zero unread probed relations — provided at
+    /// least one sibling mode is legal.
     #[must_use]
     pub fn read_legal(&self) -> bool {
         if self.phase.write_confirm.is_vetoed() {
-            return self.phase.commit.awaiting_verification()
-                && !self.probed_schemas().is_empty();
+            return self.phase.commit.awaiting_verification();
         }
-        if self.probed_schemas().is_empty() {
-            return false;
-        }
-        if !self.has_probed_pending_write_target()
+        if !self.probed_schemas().is_empty()
+            && !self.has_pending_write_verification()
             && (self.phase.unchanged_repeat_read_exhausted || self.phase.epoch_relations_saturated)
             && self.unread_probed_tables_after_epoch_reads().is_empty()
             && (self.probe_available()
@@ -381,18 +375,14 @@ impl EpistemicSqlGrammarCartridge<'_> {
         true
     }
 
-    /// `Mode::Write` requires a writable session, at least one probed writable base table,
+    /// `Mode::Write` requires a writable session, a non-empty catalog (when discovered),
     /// `WriteConfirmState::Ready`, no unverified committed write awaiting a `Mode::Read` check,
     /// no blind pre-`DataObserved` rollback (`UnresolvedRollback` before any `Read` succeeded),
     /// and no unprobed-catalog `INSERT`/`DELETE` (or repeat-read-exhausted) rollback latch.
     #[must_use]
     pub fn write_legal(&self) -> bool {
         !self.mutability.is_read_only()
-            && self
-                .probed_schemas()
-                .iter()
-                .any(|schema| schema.relation_kind == crate::schema::RelationKind::BaseTable
-                    && !self.pending_write_targets.contains(&crate::TableName::for_dialect(&schema.table_name, self.dialect)))
+            && !self.is_empty_discovered_catalog()
             && !self.phase.write_confirm.is_vetoed()
             && !self.phase.commit.awaiting_verification()
             && !self.has_unprobed_rollback_seal()
@@ -412,10 +402,9 @@ impl EpistemicSqlGrammarCartridge<'_> {
                 || !matches!(self.phase.pending_write, PendingWriteObligation::None))
     }
 
-    /// `Mode::Result` requires `DataObserved` on at least one probed schema (unless the catalog
-    /// was discovered genuinely empty). When `OperatorVetoed` is latched, `Mode::Result` is sealed
-    /// unless a prior write already committed (`has_committed_write`) and has been verified
-    /// (`!unverified_committed_write`).
+    /// `Mode::Result` requires `DataObserved` from a `SELECT` read or committed write (unless the
+    /// catalog was discovered genuinely empty). When `OperatorVetoed` is latched, `Mode::Result`
+    /// is sealed unless a prior write already committed and has been verified.
     #[must_use]
     pub fn result_legal(&self) -> bool {
         ResultForm::Cursor(self).check().is_ok()
@@ -466,9 +455,7 @@ impl EpistemicSqlGrammarCartridge<'_> {
     /// R7a subject to the same FK-neighbor seal.
     #[must_use]
     pub fn abstain_legal(&self) -> bool {
-        let committed_on_probed =
-            self.phase.commit.has_commit() && !self.probed_schemas().is_empty();
-        if committed_on_probed
+        if self.phase.commit.has_commit()
             && (self.phase.write_confirm.is_vetoed()
                 || self.phase.pending_write == PendingWriteObligation::None)
         {

@@ -480,6 +480,7 @@ fn schema_ident_terminal<'a>(
 
 /// A path through the batch remembers the physical identities of its previous
 /// targets. With four targets only three indices need to cross a separator.
+#[allow(dead_code)]
 pub(in crate::grammar_trie) fn compile_describe_batch<'a>(
     idents: impl IntoIterator<Item = &'a str>,
     dialect: SqlDialectKind,
@@ -537,6 +538,27 @@ pub(in crate::grammar_trie) fn compile_describe_batch<'a>(
     Ok(Some(rules))
 }
 
+/// Loop-free open-identifier `DESCRIBE` batch (`1..=4` targets) accepting any non-reserved
+/// ASCII identifier, ANSI double-quoted identifier, or escaped multiline catalog identifier.
+#[must_use]
+pub(in crate::grammar_trie) fn compile_open_describe_batch(dialect: SqlDialectKind) -> String {
+    let ident_terms = compile_non_reserved_identifier_terminal(dialect);
+    format!(
+        concat!(
+            "\nprobe_next: \", \" | \",\" | /;[ \\t\\r\\n]{{0,4}}(DESCRIBE|describe)[ \\t\\r\\n]{{1,4}}/\n",
+            "ESCAPED_PROBE_IDENT: /E\"(?:[^\"\\\\\\r\\n]|\"\"|\\\\\\\\)*(?:\\\\[rn])(?:[^\"\\\\\\r\\n]|\"\"|\\\\\\\\|\\\\[rn])*\"/\n",
+            "{ident_terms}\n",
+            "any_name: IDENTIFIER | QUOTED_IDENT\n",
+            "probe_target: any_name | ESCAPED_PROBE_IDENT\n",
+            "probe_at_0: probe_target probe_more_1?\n",
+            "probe_more_1: probe_next probe_target probe_more_2?\n",
+            "probe_more_2: probe_next probe_target probe_more_3?\n",
+            "probe_more_3: probe_next probe_target\n",
+        ),
+        ident_terms = ident_terms.trim_end_matches('\n'),
+    )
+}
+
 fn specialize_portable_lark_for_schemas(
     schemas: &[TableSchema],
     start_rule: &str,
@@ -580,46 +602,27 @@ pub fn compile_portable_lark_grammar_for_schemas_for_dialect(
 ) -> portia_core::GrammarCartridgeSpec {
     match mode {
         portia_core::Mode::Probe => {
-            if schemas.is_empty() {
-                return portia_core::GrammarCartridgeSpec::lark(
-                    "start: \"SHOW TABLES\"i \";\"?\n",
-                );
-            }
-            specialize_portable_lark_for_schemas(
-                schemas,
-                "start: (\"SHOW TABLES\"i | \"DESCRIBE \"i table_name) \";\"?",
-                mode,
-                dialect,
-                &[],
-                None,
-            )
+            let describe_rules = compile_open_describe_batch(dialect);
+            portia_core::GrammarCartridgeSpec::lark(format!(
+                "start: ((\"SHOW TABLES\" | \"show tables\") | ((\"DESCRIBE\" | \"describe\") /[ \\t\\r\\n]{{1,4}}/ probe_at_0)) \";\"?{describe_rules}"
+            ))
         }
-        portia_core::Mode::Read => {
-            if schemas.is_empty() {
-                return crate::grammar_trie::sealed_mode_empty_payload_spec(mode);
-            }
-            specialize_portable_lark_for_schemas(
-                schemas,
-                "start: select_stmt \";\"?",
-                mode,
-                dialect,
-                &[],
-                None,
-            )
-        }
-        portia_core::Mode::Write => {
-            if schemas.is_empty() {
-                return crate::grammar_trie::sealed_mode_empty_payload_spec(mode);
-            }
-            specialize_portable_lark_for_schemas(
-                schemas,
-                "start: (update_stmt | insert_stmt | delete_stmt) \";\"?",
-                mode,
-                dialect,
-                &[],
-                None,
-            )
-        }
+        portia_core::Mode::Read => specialize_portable_lark_for_schemas(
+            schemas,
+            "start: select_stmt \";\"?",
+            mode,
+            dialect,
+            &[],
+            None,
+        ),
+        portia_core::Mode::Write => specialize_portable_lark_for_schemas(
+            schemas,
+            "start: (update_stmt | insert_stmt | delete_stmt) \";\"?",
+            mode,
+            dialect,
+            &[],
+            None,
+        ),
         portia_core::Mode::Result | portia_core::Mode::Ask | portia_core::Mode::Abstain => {
             portia_core::GrammarCartridgeSpec::Unconstrained
         }

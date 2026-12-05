@@ -5,7 +5,7 @@ use portia_core::{GrammarCartridgeSpec, Mode};
 
 use super::automaton::{CatalogDiscovery, EpistemicSqlGrammarCartridge};
 use crate::grammar_trie::lark::{
-    compile_describe_batch, assemble_specialized_portable_lark,
+    assemble_specialized_portable_lark, compile_open_describe_batch,
     ReadGrammarTier,
 };
 
@@ -38,13 +38,11 @@ impl EpistemicSqlGrammarCartridge<'_> {
         if self.phase.write_confirm.is_vetoed() && !self.read_legal() {
             bail!("Mode::Read is sealed: operator Veto is latched without an outstanding committed write to verify");
         }
-        if self.probed_schemas().is_empty() {
-            bail!("Read is sealed: no table schema has been probed in this session yet");
-        }
         if !self.read_legal() {
             bail!("Mode::Read is sealed: probed relations are already saturated with zero unread probed tables at the current db_version");
         }
-        let required_unread = if !self.has_probed_pending_write_target()
+        let required_unread = if !self.probed_schemas().is_empty()
+            && !self.has_pending_write_verification()
             && !self.phase.write_confirm.is_vetoed()
             && (self.phase.unchanged_repeat_read_exhausted || self.phase.epoch_relations_saturated)
         {
@@ -89,8 +87,7 @@ pub fn compile_epistemic_span_grammar(
     match mode {
         Mode::Probe => {
             if !cart.probe_available() {
-                if cart.phase.write_confirm.is_vetoed() { bail!("Mode::Probe is sealed: operator Veto is latched for the current task"); }
-                bail!("Mode::Probe is sealed: catalog is already fully probed");
+                bail!("Mode::Probe is sealed: operator Veto is latched for the current task");
             }
             let paged = match cart.catalog {
                 CatalogDiscovery::Undiscovered => false,
@@ -101,17 +98,9 @@ pub fn compile_epistemic_span_grammar(
                 }
             };
             let catalog_rule = if paged { "catalog_page" } else { "(\"SHOW TABLES\" | \"show tables\")" };
-            let batch = if cart.catalog.is_discovered() {
-                compile_describe_batch(cart.unprobed_tables().into_iter().map(String::as_str), cart.dialect)?
-            } else {
-                None
-            };
             let describe = "(\"DESCRIBE\" | \"describe\") /[ \\t\\r\\n]{1,4}/ probe_at_0";
-            let (start_rhs, term_suffix) = match batch {
-                Some(rules) if paged => (format!("({catalog_rule} | ({describe}))"), rules),
-                Some(rules) => (describe.to_string(), rules),
-                None => (catalog_rule.to_string(), String::new()),
-            };
+            let start_rhs = format!("({catalog_rule} | ({describe}))");
+            let term_suffix = compile_open_describe_batch(cart.dialect);
             let page_rules = if paged { concat!(
                 "\ncatalog_page: (\"SHOW TABLES\" | \"show tables\") ((\" LIKE \" | \" like \") LIKE_PATTERN)? ((\" LIMIT \" | \" limit \") PAGE_LIMIT)? ((\" OFFSET \" | \" offset \") PAGE_OFFSET)?",
                 "\nLIKE_PATTERN: /'(?:[^'\\p{Cc}]|''){1,64}'/",
@@ -124,9 +113,6 @@ pub fn compile_epistemic_span_grammar(
         }
         Mode::Read => Ok(cart.compile_scoped_read(&cart.read_grammar_scope()?)),
         Mode::Write => {
-            if cart.probed_schemas().is_empty() {
-                bail!("{mode:?} is sealed: no table schema has been probed in this session yet");
-            }
             if !cart.write_legal() {
                 bail!(
                     "Mode::Write is sealed: {}",
@@ -137,7 +123,7 @@ pub fn compile_epistemic_span_grammar(
                     } else if cart.phase.commit.awaiting_verification() {
                         "a committed write is awaiting verification via Mode::Read"
                     } else if cart.has_unprobed_rollback_seal() {
-                        if cart.probe_available() {
+                        if cart.has_unprobed_catalog_tables() {
                             "a write rolled back while unprobed tables remain; probe remaining schema before retrying Mode::Write"
                         } else {
                             "write attempts in the current saturated epoch were rejected or affected zero rows; abstain or ask instead of repeating Mode::Write"
@@ -147,7 +133,7 @@ pub fn compile_epistemic_span_grammar(
                     {
                         "a blind pre-read write rolled back; inspect schema or read rows before retrying Mode::Write"
                     } else {
-                        "no writable base table has been probed"
+                        "the discovered catalog contains zero tables"
                     }
                 );
             }
@@ -188,7 +174,7 @@ pub fn compile_epistemic_span_grammar(
             if !cart.abstain_legal() {
                 bail!(
                     "Mode::Abstain is sealed: {}",
-                    if cart.phase.commit.has_commit() && !cart.probed_schemas().is_empty() {
+                    if cart.phase.commit.has_commit() {
                         "a write has already committed in the current task (report outcome via Mode::Result)"
                     } else if cart.has_unprobed_fk_insert_rollback_seal() {
                         "an INSERT rolled back while an outgoing FK references an unprobed table; DESCRIBE the related table first"
