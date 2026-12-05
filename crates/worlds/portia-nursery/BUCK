@@ -216,16 +216,6 @@ cargo_target(
 
 cargo_target(
     package = _package,
-    name = "v2_pointer_dual_span_proptest",
-    kind = "test",
-    crate = "v2_pointer_dual_span_proptest",
-    source = "tests/v2_pointer_dual_span_proptest.rs",
-    named_deps = _deps_external_transfer_suite,
-    test_inputs = glob(["tests/v2_pointer_dual_span_proptest/**/*.rs"]),
-)
-
-cargo_target(
-    package = _package,
     name = "wsm_oracle_and_recipe_plumbing_suite",
     kind = "test",
     crate = "wsm_oracle_and_recipe_plumbing_suite",

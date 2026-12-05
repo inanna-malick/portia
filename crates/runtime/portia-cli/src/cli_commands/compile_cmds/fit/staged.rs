@@ -538,11 +538,6 @@ fn reproduce(
     let category = capture.category();
     let original_schedule = category.is_none() && frozen.uses_original_sql_schedule();
     let installed = args.installed_checkpoint.as_deref().context("missing installed stage checkpoint")?;
-    let original_sql = if legacy && category.is_none() { portia_sql::recipes::recorded_stance_for_replay(input)? } else { None };
-    let layout = match &original_sql {
-        Some(plan) => layout.recorded_for_replay(plan.lowered())?,
-        None => layout,
-    };
     let layout = if original_schedule { layout.original_sql_schedule()? } else { layout };
     let layout = if mode == CompilationMode::WindTunnelRapid { layout.with_frozen_rapid_semantics(&frozen) } else { layout };
     let FrozenStageFit { archive, knobs: original_knobs, placement: measurements, numerical: frozen_numerical, .. } = frozen;

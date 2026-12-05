@@ -16,8 +16,6 @@ pub mod schema;
 pub mod schema_normalizer;
 pub mod session;
 pub mod table_name;
-#[cfg(feature = "compiler-bridge")]
-pub mod v2_pointer_bridge;
 
 pub use bound_sql::{
     bind_query_ast, bind_sql_for_dialect, extract_dml_literal_write_relations, inspect_sql_for_dialect, is_sql_utterance,

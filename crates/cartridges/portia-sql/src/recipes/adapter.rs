@@ -130,7 +130,7 @@ impl LoweredSqlCircuitPlan {
             };
         };
         let mut bound = stance.clone();
-        bound.motor_rails = Some(motors);
+        bound.motor_rails = motors;
         let (circuit, _) = super::build_sql_scale_circuit(
             recipe.scale_tier, &recipe.turn_framing, recipe.d_model, recipe.aux_layer, recipe.target_layer,
             &recipe.orient_router.margin_assists, Some(&bound), recipe.relay_layers.unwrap_or(super::SqlRelayLayers {next_gqa: None, next_deltanet: None}),
@@ -142,17 +142,12 @@ impl LoweredSqlCircuitPlan {
         Ok(())
     }
 
-    pub(super) fn verify_motor_rails(&mut self, measured: BTreeMap<String, LayerIndex>) -> Result<(), V2CompilerError> {
-        if let Some(recorded) = self.stance.as_ref().and_then(|s| s.motor_rails.as_ref()) {
-            return if recorded == &measured { Ok(()) } else {
-                Err(V2CompilerError::WireIntegrity("SQL motor layers differ from their registered physical receivers".into()))
-            };
+    pub(super) fn verify_motor_rails(&self, measured: &BTreeMap<String, LayerIndex>) -> Result<(), V2CompilerError> {
+        if self.stance.as_ref().is_some_and(|s| &s.motor_rails != measured) {
+            return Err(V2CompilerError::WireIntegrity(
+                "SQL motor layers differ from their registered physical receivers".into(),
+            ));
         }
-        // The capture digest includes the historical recipe. Keep that wire body
-        // verbatim, while its staged fit uses the physically inhabited organ types.
-        self.record_motor_rails(measured)?;
-        let SqlPlanDomain::Sql(recipe) = &mut self.0.domain_spec;
-        if let Some(stance) = &mut recipe.stance { stance.motor_rails = None; }
         Ok(())
     }
 

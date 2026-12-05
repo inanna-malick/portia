@@ -8,10 +8,6 @@ license-file.workspace = true
 default = ["compiler-bridge"]
 compiler-bridge = ["dep:portia-arch", "dep:portia-compiler", "dep:tokenizers", "dep:safetensors-surgeon"]
 
-[[test]]
-name = "v2_pointer_asid_suite"
-required-features = ["compiler-bridge"]
-
 [dependencies]
 portia-sql-types = { workspace = true, features = ["sql-parser"] }
 portia-core.workspace = true

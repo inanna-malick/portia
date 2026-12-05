@@ -301,14 +301,3 @@ cargo_target(
     test_inputs = glob(["tests/v2_lark_bpe_straddle_suite/**/*.rs"]),
     features = ["compiler-bridge", "default"],
 )
-
-cargo_target(
-    package = _package,
-    name = "v2_pointer_asid_suite",
-    kind = "test",
-    crate = "v2_pointer_asid_suite",
-    source = "tests/v2_pointer_asid_suite.rs",
-    named_deps = _deps_cleanroom_sql_suite,
-    test_inputs = glob(["tests/v2_pointer_asid_suite/**/*.rs"]),
-    features = ["compiler-bridge", "default"],
-)

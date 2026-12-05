@@ -143,29 +143,12 @@ fn scale_recipe_shares_epistemic_core_and_graduates_prosthetics_across_08b_2b_4b
             > p_2b.orient_router.mode_prior_betas[&Mode::Abstain]
     );
 
-    // Graduated interior `ModePlan` prosthetics (`Sub1B` & `Mid2B` splinted; `Mid4B+` graduated off):
-    assert_eq!(p_08b.turn_framing.plan().step_zero_obligation_diodes.len(), 1);
-    assert!((p_08b.turn_framing.plan().step_zero_obligation_diodes[0].base_amp - 2.15).abs() < 1e-12);
-    assert_eq!(p_08b.turn_framing.plan().step_zero_induction_ledges.len(), 1);
-    assert_eq!(
-        p_08b.turn_framing.plan().step_zero_induction_ledges[0].name,
-        "plan_abstain_refusal_step0"
-    );
-    assert!(p_08b.turn_framing.plan().readonly_plan_step0_diode.is_some());
-    assert_eq!(p_2b.turn_framing.plan().step_zero_obligation_diodes.len(), 1);
-    assert!((p_2b.turn_framing.plan().step_zero_obligation_diodes[0].base_amp - 1.70).abs() < 1e-12);
-    assert_eq!(p_2b.turn_framing.plan().step_zero_induction_ledges.len(), 1);
-    assert_eq!(
-        p_2b.turn_framing.plan().step_zero_induction_ledges[0].name,
-        "plan_abstain_refusal_step0"
-    );
-    assert!(p_2b.turn_framing.plan().readonly_plan_step0_diode.is_some());
-    assert!(p_4b.turn_framing.plan().step_zero_obligation_diodes.is_empty());
-    assert!(p_4b.turn_framing.plan().step_zero_induction_ledges.is_empty());
-    assert!(p_4b.turn_framing.plan().readonly_plan_step0_diode.is_some());
-    assert!(p_9b.turn_framing.plan().step_zero_obligation_diodes.is_empty());
-    assert!(p_9b.turn_framing.plan().step_zero_induction_ledges.is_empty());
-    assert!(p_9b.turn_framing.plan().readonly_plan_step0_diode.is_some());
+    // All model tiers emit structural ModePlan period/close boundaries with zero lexical starter mouth-scripting:
+    for p in [&p_08b, &p_2b, &p_4b, &p_9b] {
+        assert!(p.turn_framing.plan().step_zero_obligation_diodes.is_empty());
+        assert!(p.turn_framing.plan().step_zero_induction_ledges.is_empty());
+        assert!(p.turn_framing.plan().readonly_plan_step0_diode.is_none());
+    }
 
     // JSON round-trip and call-to-call byte determinism:
     let json = serde_json::to_string(&p_2b).expect("serialize plan");
@@ -358,7 +341,7 @@ fn post_think_recipe_and_export_preserve_plan_and_abstain_ledge() {
     std::fs::write(&cap_path, serde_json::to_string(&cap_json).unwrap()).unwrap();
     let exported = emit_sql_circuit_plan_from_capture_json(&cap_path, &out_path)
         .expect("export PostThinkDirect circuit plan without ModePlan rows");
-    assert!(exported.turn_framing.plan().readonly_plan_step0_diode.is_some());
+    assert!(exported.turn_framing.plan().readonly_plan_step0_diode.is_none());
 }
 
 #[test]
@@ -536,49 +519,21 @@ fn fresh_post_stance_rejects_an_early_pivot_without_two_upstream_gqas() {
 }
 
 #[test]
-fn post_probe_closer_is_omitted_on_new_plans_without_renaming_existing_sources() {
+fn probe_closer_is_omitted_and_mode_payload_probe_routes_base_passthrough() {
     let mode = CartridgeBank::ModePayload(Mode::Probe);
-    for (target, old_end) in [(3, 1), (5, 2)] {
-        let fresh = test_plan(Some("Qwen/Qwen3.5-0.8B"), 64, None, target, None).unwrap();
-        let stance = fresh.stance.as_ref().unwrap();
-        assert_eq!(stance.brake_layer.get(), 0);
-        assert_eq!(stance.sensor_band.steps(), 1..=old_end);
-        let new = fresh.lowered().bank_routing.as_ref().unwrap();
-        assert!(new.declared_base_passthrough_banks.contains(&mode));
-        assert!(!fresh.circuit.leaves().into_iter().any(|wire| wire.leaf_name().is_some_and(|name| name.starts_with("payload_probe_close_"))));
-
-        let mut old = serde_json::to_value(&*fresh).unwrap();
-        old["payload_diodes"].as_object_mut().unwrap().remove("omit_probe_closer");
-        let legacy = LoweredSqlCircuitPlan::new(serde_json::from_value(old.clone()).unwrap(), fresh.topology().clone()).unwrap();
-        assert!(legacy.lowered().bank_routing.as_ref().unwrap().steered_banks.contains(&mode));
-        let legacy_sources: BTreeMap<_, _> = legacy.circuit.leaves().into_iter()
-            .map(|wire| (wire.leaf_name().unwrap(), wire.trigger())).collect();
-        assert_eq!(legacy_sources.keys().filter(|name| name.starts_with("payload_probe_close_")).count(), 1);
-        for wire in fresh.circuit.leaves() {
-            assert_eq!(legacy_sources[wire.leaf_name().unwrap()], wire.trigger());
+    for (target, sensor_end) in [(3, 1), (5, 2)] {
+        for family in ["Qwen/Qwen3.5-0.8B", "Qwen/Qwen3.5-0.8B-Base"] {
+            let plan = test_plan(Some(family), 64, None, target, None).unwrap();
+            let stance = plan.stance.as_ref().unwrap();
+            assert_eq!(stance.brake_layer.get(), 0);
+            assert_eq!(stance.sensor_band.steps(), 1..=sensor_end);
+            let routing = plan.lowered().bank_routing.as_ref().unwrap();
+            assert!(routing.declared_base_passthrough_banks.contains(&mode));
+            assert!(!plan.circuit.leaves().into_iter().any(|wire| {
+                wire.leaf_name().is_some_and(|name| name.starts_with("payload_probe_close_"))
+            }));
         }
-        let legacy_labels: BTreeSet<_> = legacy.native_measurement_duties().into_iter().map(|duty| duty.scoped).collect();
-        assert!(fresh.native_measurement_duties().into_iter().all(|duty| legacy_labels.contains(&duty.scoped)));
-        assert_eq!(serde_json::to_value(&*legacy).unwrap(), old);
-        let archived = serde_json::to_value(&legacy).unwrap();
-        assert_eq!(serde_json::to_value(serde_json::from_value::<LoweredSqlCircuitPlan>(archived.clone()).unwrap()).unwrap(), archived);
-
-        let base = test_plan(Some("Qwen/Qwen3.5-0.8B-Base"), 64, None, target, None).unwrap();
-        assert!(base.lowered().bank_routing.as_ref().unwrap().declared_base_passthrough_banks.contains(&mode));
-        assert!(!base.circuit.leaves().into_iter().any(|wire| wire.leaf_name().is_some_and(|name| name.starts_with("payload_probe_close_"))));
     }
-}
-
-#[test]
-fn base_plan_hold_promotes_the_single_space_prefixed_checkpoint_token() {
-    let tokenizer = test_tokenizer();
-    let tokens = SqlRecipeTokens::resolve(&tokenizer).unwrap();
-    let encoding = tokenizer.encode(" Hold", false).unwrap();
-    assert_eq!(encoding.get_ids(), [tokens.plan_abstain.promote.get()]);
-    let plan = test_plan(Some("Qwen/Qwen3.5-0.8B-Base"), 8, Some(3), 7, None).unwrap();
-    let ledge = plan.turn_framing.plan().step_zero_induction_ledges
-        .iter().find(|ledge| ledge.name == "plan_abstain_refusal_step0").unwrap();
-    assert_eq!(ledge.promote_token_id, tokens.plan_abstain.promote);
 }
 
 #[test]
@@ -653,13 +608,8 @@ fn bounded_placement_follows_scoped_twin_readers_and_bank_specific_motors() {
             assert_eq!(sites, [layer].into());
             assert!(registered.record_motor_rails([(motor.to_owned(), LayerIndex::new(0))].into()).is_err());
 
-            let mut old = serde_json::to_value(plan).unwrap();
-            old["domain_spec"]["stance"].as_object_mut().unwrap().remove("motor_rails");
-            let mut historical: LoweredSqlCircuitPlan = serde_json::from_value(old.clone()).unwrap();
-            assert!(historical.circuit.leaves().iter().any(|w| matches!(w.organ(), Organ::MarginAssist { .. })));
-            historical.verify_motor_rails(Default::default()).unwrap();
-            assert_eq!(historical.circuit, plan.circuit);
-            assert_eq!(serde_json::to_value(historical).unwrap(), old);
+            plan.verify_motor_rails(&Default::default()).unwrap();
+            assert!(plan.verify_motor_rails(&[(motor.to_owned(), layer)].into()).is_err());
         }
         let card = stance.clipboard.as_ref().unwrap();
         assert!(matches!(card.span_close,portia_arch::wire::PulseDriver::SemanticTwinDiode{..}));
@@ -750,4 +700,139 @@ fn mode_plan_parrot_cloak_defaults_off_and_toggles_cleanly() {
         .filter(|d| matches!(d.duty, Some(SqlMeasurementDuty::ModePlanParrotCloak { .. })))
         .count();
     assert_eq!(cloak_duties, Mode::ALL.len());
+}
+
+#[test]
+fn fk_passthrough_query_delta_and_nope16_selector_have_zero_v_ov_role_leak_and_inhibit_boundary() {
+    use portia_compiler::discovery::gqa_bus::{EpistemicAxis, GqaPointerLayer, NoPe16Codebook};
+    use portia_compiler::numerics::subspace::OrthonormalSubspace;
+    use portia_compiler::numerics::{dot_f64, l2_norm, rms_norm_slice, StateMatrix};
+
+    let (d, num_q_heads, num_kv_heads, head_dim, rotary_dim) = (128, 4, 1, 32, 8);
+    let mut wq_rows = vec![vec![0.0; d]; 2 * num_q_heads * head_dim];
+    let mut wk_rows = vec![vec![0.0; d]; num_kv_heads * head_dim];
+    let mut wv_rows = vec![vec![0.0; d]; num_kv_heads * head_dim];
+    for i in 0..head_dim {
+        wv_rows[i][i] = 1.35;
+        wv_rows[i][(i + 1) % head_dim] = 0.20;
+        wk_rows[i][48 + i] = 1.25;
+        for h in 0..num_q_heads {
+            wq_rows[h * 2 * head_dim + i][48 + i] = 1.25;
+            wq_rows[h * 2 * head_dim + head_dim + i][80 + h * 8 + (i % 8)] = 1.15;
+        }
+    }
+    let mut wu_rows = vec![vec![0.0; d]; 16];
+    for i in 0..16 {
+        wu_rows[i][32 + i] = 2.0;
+    }
+    let q_wu = OrthonormalSubspace::from_row_space_svd(
+        "wu_top",
+        &StateMatrix::from_rows("wu", &wu_rows).unwrap(),
+        1e-4,
+        16,
+    )
+    .unwrap();
+    let gqa = GqaPointerLayer {
+        layer_idx: 15,
+        hidden_dim: d,
+        num_q_heads,
+        num_kv_heads,
+        head_dim,
+        rotary_dim,
+        input_norm_scale: vec![1.0; d],
+        q_norm_scale: vec![1.0; head_dim],
+        k_norm_scale: vec![1.0; head_dim],
+        w_q_proj: StateMatrix::from_rows("wq", &wq_rows).unwrap(),
+        w_k_proj: StateMatrix::from_rows("wk", &wk_rows).unwrap(),
+        w_v_proj: StateMatrix::from_rows("wv", &wv_rows).unwrap(),
+    };
+
+    let (mut fk_row, mut comp_row, mut prose_row, mut think_row) =
+        (vec![0.0; d], vec![0.0; d], vec![0.0; d], vec![0.0; d]);
+    // Populate distinct v_ov_role coordinates (0..32) alongside structural passthrough coordinates (56..80).
+    fk_row[3] = 9.5;
+    fk_row[58] = 3.2;
+    fk_row[59] = 1.8;
+    comp_row[5] = -7.0;
+    comp_row[58] = -1.5;
+    comp_row[60] = 2.4;
+    prose_row[7] = 6.0;
+    prose_row[61] = 2.1;
+    think_row[9] = -8.0;
+    think_row[62] = 2.3;
+
+    let fk_mat = StateMatrix::from_rows("fk", &[fk_row.clone()]).unwrap();
+    let comp_mat = StateMatrix::from_rows("comp", &[comp_row.clone()]).unwrap();
+    let prose_mat = StateMatrix::from_rows("prose", &[prose_row]).unwrap();
+    let think_mat = StateMatrix::from_rows("think", &[think_row]).unwrap();
+
+    let q_delta = synthesize_fk_passthrough_query_delta(
+        &gqa,
+        &[0, 1],
+        &fk_mat,
+        &comp_mat,
+        Some(&prose_mat),
+        Some(&think_mat),
+    )
+    .unwrap();
+
+    // Perturbing W_V and v_ov_role training-token value coordinates must leave q_delta bitwise identical.
+    let mut gqa_wv_perturbed = gqa.clone();
+    let mut wv_alt = vec![vec![0.0; d]; num_kv_heads * head_dim];
+    for i in 0..head_dim {
+        wv_alt[i][(i * 3 + 1) % d] = -4.75;
+    }
+    gqa_wv_perturbed.w_v_proj = StateMatrix::from_rows("wv_alt", &wv_alt).unwrap();
+    let mut fk_ov_shifted = fk_row.clone();
+    fk_ov_shifted[3] = -42.0;
+    fk_ov_shifted[11] = 17.5;
+    let scale_match = l2_norm(&fk_row) / l2_norm(&fk_ov_shifted);
+    for x in &mut fk_ov_shifted {
+        *x *= scale_match;
+    }
+    // Restore exact passthrough key entries while changing v_ov_role coordinates:
+    fk_ov_shifted[58] = fk_row[58];
+    fk_ov_shifted[59] = fk_row[59];
+    let q_delta_wv_alt = synthesize_fk_passthrough_query_delta(
+        &gqa_wv_perturbed,
+        &[0, 1],
+        &fk_mat,
+        &comp_mat,
+        Some(&prose_mat),
+        Some(&think_mat),
+    )
+    .unwrap();
+    assert_eq!(q_delta, q_delta_wv_alt, "FK passthrough query delta must have zero W_V / v_ov_role dependence");
+
+    let codebook = NoPe16Codebook::synthesize(&gqa, &[0, 1], Some(&q_wu)).unwrap();
+    let q_sel = project_submerged_fk_query_selector(&gqa, &[0, 1], &q_delta, &codebook).unwrap();
+    let wv_leak = l2_norm(
+        &(0..gqa.w_v_proj.nrows())
+            .map(|r| dot_f64(gqa.w_v_proj.row(r), &q_sel))
+            .collect::<Vec<_>>(),
+    );
+    assert!(wv_leak < 1e-12, "submerged FK query selector W_V leak must be 0.0, got {wv_leak}");
+    assert!(q_wu.leakage_norm(&q_sel) < 1e-12, "submerged FK query selector W_U_top leak must be 0.0");
+
+    let head0_logit = |h_k: &[f64]| -> f64 {
+        let qn = rms_norm_slice(&q_sel, &gqa.input_norm_scale, 1e-6);
+        let kn = rms_norm_slice(h_k, &gqa.input_norm_scale, 1e-6);
+        let q_vec = rms_norm_slice(
+            &(0..head_dim).map(|i| dot_f64(gqa.w_q_proj.row(i), &qn)).collect::<Vec<_>>(),
+            &gqa.q_norm_scale,
+            1e-6,
+        );
+        let k_vec = rms_norm_slice(
+            &(0..head_dim).map(|i| dot_f64(gqa.w_k_proj.row(i), &kn)).collect::<Vec<_>>(),
+            &gqa.k_norm_scale,
+            1e-6,
+        );
+        dot_f64(&q_vec, &k_vec)
+    };
+    assert!(head0_logit(&fk_row) > head0_logit(&comp_row));
+
+    let proj = sql_fk_boundary_inhibited_projection(0.5, 0.5).unwrap();
+    assert_eq!(proj.weight(EpistemicAxis::Provenance), 1.0);
+    assert_eq!(proj.weight(EpistemicAxis::Boundary), -0.5);
+    assert_eq!(proj.weight(EpistemicAxis::Verification), -0.5);
 }

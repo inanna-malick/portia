@@ -37,14 +37,6 @@ pub fn read_sql_capture(path: &Path) -> Result<CompileCartridgeInputSpec> {
     CompileCartridgeInputSpec::read_with_plan_validator(path, |raw,spec| validate_measured_obligations(&decode_recorded_plan(raw)?,spec,false))
 }
 
-/// Recover the original organ declarations when reproducing a pre-registration SQL archive.
-pub fn recorded_stance_for_replay(path: &Path) -> Result<Option<LoweredSqlCircuitPlan>> {
-    #[derive(serde::Deserialize)]
-    struct Envelope { lowered_circuit_plan: Option<LoweredSqlCircuitPlan> }
-    let raw: Envelope = serde_json::from_reader(std::io::BufReader::new(fs::File::open(path)?))?;
-    Ok(raw.lowered_circuit_plan.filter(|p| p.stance.as_ref().is_some_and(|s| s.motor_rails.is_none())))
-}
-
 /// Bind checkpoint-derived SQL directions to the exact authored receiver occurrences.
 pub fn read_sql_fit_capture(
     path: &Path,
@@ -149,8 +141,8 @@ fn bind_sql_readouts(
             authored.insert(rule.as_str().to_owned());
         }
     }
-    if !spec.fit_evidence.physical_histories.is_empty() || plan.stance.as_ref().is_some_and(|s| s.motor_rails.is_some()) {
-        plan.verify_motor_rails(motor_layers)?;
+    if !spec.fit_evidence.physical_histories.is_empty() || plan.stance.is_some() {
+        plan.verify_motor_rails(&motor_layers)?;
     }
     hydrate(spec, &authored)?;
     project_decision_readouts(plan, &mut spec.fit_evidence)

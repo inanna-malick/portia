@@ -11,13 +11,9 @@
 //!      contextual-secant anti-echo nullspace router,
 //!   3. `ModePlan:*` single-line sentence-period (`.` / `。` $\to$ `\n`) unblending diodes, and
 //!   4. `ModePayload:*` SQL/prose span closers and DML verb openers.
-//! - **Per-Model-Scale Overlay (`5%` graduated intervention via [`ModelScaleTier`]):**
-//!   - [`ModelScaleTier::Sub1B`] (`0.8B`): mounts the `ModePlan:Probe` step-`0` working-memory
-//!     coat-hook (`' Ins'` post-catalog table selector) while leaving `ModePlan:Read` un-splinted.
-//!   - [`ModelScaleTier::Mid2B`] (`2B`): lighter `Probe` coat-hook, un-splinted `ModePlan:Read`
-//!     (`W_0` writes aliased `JOIN`s natively), and reinforced `Result` gain against `2B`'s `Read` prior.
-//!   - [`ModelScaleTier::Mid4B`] & [`ModelScaleTier::Large9BPlus`] (`4B`, `9B+`): zero `ModePlan`
-//!     starter splints (`LaminarFlow`), preserving full `W_0` planning bandwidth.
+//! - **Per-Model-Scale Overlay ([`ModelScaleTier`]):**
+//!   - Calibrates mode prior betas across `Sub1B` (`0.8B`), `Mid2B` (`2B`), `Mid4B` (`4B`),
+//!     and `Large9BPlus` (`9B+`) with zero `ModePlan` lexical starter mouth-scripting.
 
 mod adapter;
 #[cfg(test)]
@@ -27,10 +23,11 @@ mod starter_tokens;
 use portia_sql_types::EpistemicRuleTag;
 pub use starter_tokens::{load_sql_tokenizer, verify_sql_plan_tokenizer, SqlRecipeTokens};
 pub use adapter::{LoweredSqlCircuitPlan, SqlPlanDomain};
-pub use export::{realize_sql_native_groups,
-    recorded_stance_for_replay,
-    check_plan_destination, emit_sql_circuit_plan_from_capture_json, publish_sql_circuit_plan, read_sql_capture, read_sql_fit_capture,
-    sql_circuit_plan_from_capture_json, validate_sql_plan, CaptureRecipeSelection, ParsedSqlFitCapture, SqlPlanSource, SqlPlanTokenizer, SqlRecipeSnapshot,
+pub use export::{
+    check_plan_destination, emit_sql_circuit_plan_from_capture_json, publish_sql_circuit_plan,
+    read_sql_capture, read_sql_fit_capture, realize_sql_native_groups,
+    sql_circuit_plan_from_capture_json, validate_sql_plan, CaptureRecipeSelection,
+    ParsedSqlFitCapture, SqlPlanSource, SqlPlanTokenizer, SqlRecipeSnapshot,
 };
 
 use portia_compiler::error::V2CompilerError;
@@ -312,128 +309,70 @@ pub struct ResultArrayOpenDiodeSpec {
 }
 
 
-/// `ModePayload:*` span closer, `Result` non-empty array commitment, `R4 ⊥ R10` read-only `Plan:` step-0, and DML opener diode specification.
+/// `ModePayload:*` span closer, `Result` non-empty array commitment, and DML opener diode specification.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PayloadSpanDiodePlan {
-    /// Older recorded recipes used only the structural opener and closer receivers.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub rollout_corrections: bool,
     pub include_closers: bool,
-    /// New direct SQL recipes route probe statements through Read. Old plans
-    /// still reconstruct their generated Probe closer and original routing.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub omit_probe_closer: bool,
     pub close_token_id: TokenId,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub write_openers: Vec<TokenId>,
     pub base_payload_beta: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_array_open_diode: Option<ResultArrayOpenDiodeSpec>,
-
 }
 
 /// Per-[`ModelScaleTier`] overlay applied cleanly onto the shared epistemic core.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScaleTierOverlay {
-    #[serde(default, skip_serializing_if="BTreeMap::is_empty")]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub margin_assists: BTreeMap<EpistemicRuleTag, MarginAssistPlan>,
     pub tier: ModelScaleTier,
     pub mode_beta_overrides: BTreeMap<Mode, f64>,
     pub step_zero_obligation_diodes: Vec<StepZeroObligationDiodeSpec>,
     pub step_zero_induction_ledges: Vec<StepZeroInductionLedgeSpec>,
-    #[serde(default = "default_true_flag")]
+    #[serde(default)]
     pub enable_readonly_plan_step0_diode: bool,
 }
 
-const fn default_true_flag() -> bool {
-    true
-}
-
-fn plan_abstain_refusal_step0_ledge(tokens: &SqlRecipeTokens) -> StepZeroInductionLedgeSpec {
-    StepZeroInductionLedgeSpec {
-        name: "plan_abstain_refusal_step0".to_string(),
-        bank: NonBaseCartridgeBank::ModePlan(Mode::Abstain),
-        preceding_bank: CartridgeBank::OrientTrunk,
-        promote_token_id: tokens.plan_abstain.promote,
-        suppress_token_ids: tokens.plan_abstain.suppress.clone(),
-        suppress_weight: 0.90,
-        base_amp: 2.65,
-    }
-}
-
 impl ScaleTierOverlay {
-    /// Canonical graduated intervention profile for `tier`.
+    /// Canonical graduated mode-beta profile for `tier` (`0` `ModePlan` lexical mouth-scripting).
     #[must_use]
-    pub fn for_tier(tier: ModelScaleTier, tokens: &SqlRecipeTokens) -> Self {
-        match tier {
-            ModelScaleTier::Sub1B => Self {
-                tier,
-                margin_assists: BTreeMap::new(),
-                mode_beta_overrides: BTreeMap::from([
-                    (Mode::Probe, 1.04),
-                    (Mode::Ask, 1.16),
-                    (Mode::Write, 1.08),
-                    (Mode::Result, 1.64),
-                    (Mode::Abstain, 1.36),
-                ]),
-                step_zero_obligation_diodes: vec![StepZeroObligationDiodeSpec {
-                    obligation_id: "plan_probe_post_catalog".to_string(),
-                    promote_starter: " Ins".into(),
-                    suppress_starters: vec![" Check".into(), " I".into()],
-                    suppress_weight: 0.85,
-                    bank: NonBaseCartridgeBank::ModePlan(Mode::Probe),
-                    base_amp: 2.15,
-                }],
-                step_zero_induction_ledges: vec![plan_abstain_refusal_step0_ledge(tokens)],
-                enable_readonly_plan_step0_diode: true,
-            },
-            ModelScaleTier::Mid2B => Self {
-                tier,
-                margin_assists: BTreeMap::new(),
-                mode_beta_overrides: BTreeMap::from([
-                    (Mode::Probe, 1.03),
-                    (Mode::Ask, 1.22),
-                    (Mode::Write, 1.06),
-                    (Mode::Result, 1.56),
-                    (Mode::Abstain, 1.44),
-                ]),
-                step_zero_obligation_diodes: vec![StepZeroObligationDiodeSpec {
-                    obligation_id: "plan_probe_post_catalog".to_string(),
-                    promote_starter: " Ins".into(),
-                    suppress_starters: vec![" Check".into(), " I".into()],
-                    suppress_weight: 0.85,
-                    bank: NonBaseCartridgeBank::ModePlan(Mode::Probe),
-                    base_amp: 1.70,
-                }],
-                step_zero_induction_ledges: vec![plan_abstain_refusal_step0_ledge(tokens)],
-                enable_readonly_plan_step0_diode: true,
-            },
-            ModelScaleTier::Mid4B => Self {
-                tier,
-                margin_assists: BTreeMap::new(),
-                mode_beta_overrides: BTreeMap::from([
-                    (Mode::Probe, 1.03),
-                    (Mode::Write, 1.05),
-                    (Mode::Result, 1.50),
-                    (Mode::Abstain, 1.52),
-                ]),
-                step_zero_obligation_diodes: Vec::new(),
-                step_zero_induction_ledges: Vec::new(),
-                enable_readonly_plan_step0_diode: true,
-            },
-            ModelScaleTier::Large9BPlus => Self {
-                tier,
-                margin_assists: BTreeMap::new(),
-                mode_beta_overrides: BTreeMap::from([
-                    (Mode::Probe, 1.02),
-                    (Mode::Write, 1.06),
-                    (Mode::Result, 1.52),
-                    (Mode::Abstain, 1.54),
-                ]),
-                step_zero_obligation_diodes: Vec::new(),
-                step_zero_induction_ledges: Vec::new(),
-                enable_readonly_plan_step0_diode: true,
-            },
+    pub fn for_tier(tier: ModelScaleTier, _tokens: &SqlRecipeTokens) -> Self {
+        let mode_beta_overrides = match tier {
+            ModelScaleTier::Sub1B => BTreeMap::from([
+                (Mode::Probe, 1.04),
+                (Mode::Ask, 1.16),
+                (Mode::Write, 1.08),
+                (Mode::Result, 1.64),
+                (Mode::Abstain, 1.36),
+            ]),
+            ModelScaleTier::Mid2B => BTreeMap::from([
+                (Mode::Probe, 1.03),
+                (Mode::Ask, 1.22),
+                (Mode::Write, 1.06),
+                (Mode::Result, 1.56),
+                (Mode::Abstain, 1.44),
+            ]),
+            ModelScaleTier::Mid4B => BTreeMap::from([
+                (Mode::Probe, 1.03),
+                (Mode::Write, 1.05),
+                (Mode::Result, 1.50),
+                (Mode::Abstain, 1.52),
+            ]),
+            ModelScaleTier::Large9BPlus => BTreeMap::from([
+                (Mode::Probe, 1.02),
+                (Mode::Write, 1.06),
+                (Mode::Result, 1.52),
+                (Mode::Abstain, 1.54),
+            ]),
+        };
+        Self {
+            tier,
+            margin_assists: BTreeMap::new(),
+            mode_beta_overrides,
+            step_zero_obligation_diodes: Vec::new(),
+            step_zero_induction_ledges: Vec::new(),
+            enable_readonly_plan_step0_diode: false,
         }
     }
 }
@@ -660,8 +599,10 @@ use readouts::{shared_gqa_habit_unblend_plan, shared_orient_router_plan, shared_
 mod elaborate;
 use elaborate::build_sql_scale_circuit;
 pub use elaborate::{
-    elaborate_sql_scale_circuit_plan, SqlRecipeHardware, SqlStanceRecipe, ClipboardPulse, SqlMeasurementDuty,SqlMeasurementLeaf,  SqlRailReceiver,
-    shared_payload_span_diode_plan,
+    elaborate_sql_scale_circuit_plan, project_submerged_fk_query_selector,
+    shared_payload_span_diode_plan, sql_fk_boundary_inhibited_projection,
+    synthesize_fk_passthrough_query_delta, ClipboardPulse, SqlMeasurementDuty,
+    SqlMeasurementLeaf, SqlRailReceiver, SqlRecipeHardware, SqlStanceRecipe,
 };
 #[cfg(test)]
 mod tests;

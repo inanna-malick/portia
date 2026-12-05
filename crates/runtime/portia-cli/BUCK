@@ -126,16 +126,6 @@ cargo_target(
 
 cargo_target(
     package = _package,
-    name = "example_bench_hex_asid_ab",
-    kind = "example",
-    crate = "bench_hex_asid_ab",
-    source = "examples/bench_hex_asid_ab.rs",
-    named_deps = _deps_dynamic_bank_mount,
-    features = ["default", "tui"],
-)
-
-cargo_target(
-    package = _package,
     name = "fit_publication",
     kind = "test",
     crate = "fit_publication",

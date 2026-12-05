@@ -274,8 +274,14 @@ fn starter_readout_uses_checkpoint_tokens_and_rejects_multi_token_starters() {
         b"<eos>",
     )
     .unwrap();
-    let mut starter = test_plan("Qwen/Qwen3.5-2B-Base", 22, portia_core::QwenTurnWireStyle::PostThinkDirect)
-        .turn_framing.plan().step_zero_obligation_diodes[0].clone();
+    let mut starter = portia_sql::recipes::StepZeroObligationDiodeSpec {
+        promote_starter: " Ins".into(),
+        suppress_starters: vec![" Check".into(), " I".into()],
+        suppress_weight: 0.85,
+        obligation_id: "plan_probe_post_catalog".into(),
+        bank: portia_core::NonBaseCartridgeBank::ModePlan(Mode::Probe),
+        base_amp: 1.70,
+    };
     let contrast = resolve_starter_contrast(&tokenizer, &starter).unwrap();
     assert_eq!(contrast.promote_token_ids[0].get(), 258);
     assert_eq!(

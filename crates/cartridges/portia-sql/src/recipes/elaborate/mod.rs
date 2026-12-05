@@ -8,10 +8,15 @@ use portia_core::PrefillSegmentKind;
 use portia_arch::qwen_config::{GroupedQueryHeads, GroupedQueryHeadError};
 use std::num::NonZeroU64;
 
+mod fk_query;
 mod stance;
 mod fit;
 mod measure;
-pub use measure::{ClipboardPulse,SqlMeasurementDuty,SqlMeasurementLeaf,SqlRailReceiver};
+pub use fk_query::{
+    project_submerged_fk_query_selector, sql_fk_boundary_inhibited_projection,
+    synthesize_fk_passthrough_query_delta,
+};
+pub use measure::{ClipboardPulse, SqlMeasurementDuty, SqlMeasurementLeaf, SqlRailReceiver};
 pub(super) use fit::sql_fit_program;
 pub use stance::SqlStanceRecipe;
 
@@ -110,27 +115,18 @@ pub fn elaborate_sql_scale_circuit_plan(
     }
     let mut shared_induction_ledges =
         shared_abstain_induction_ledges_for_tier(scale_tier, &tokens);
-    let mut payload_diodes = shared_payload_span_diode_plan(&tokens);
-    payload_diodes.omit_probe_closer = true;
-    let (plan_ledges, payload_ledges): (Vec<_>, Vec<_>) = overlay
-        .step_zero_induction_ledges
-        .into_iter()
-        .partition(|ledge| matches!(ledge.bank, NonBaseCartridgeBank::ModePlan(_)));
-    shared_induction_ledges.extend(payload_ledges);
+    shared_induction_ledges.extend(
+        overlay
+            .step_zero_induction_ledges
+            .into_iter()
+            .filter(|ledge| matches!(ledge.bank, NonBaseCartridgeBank::ModePayload(_))),
+    );
+    let payload_diodes = shared_payload_span_diode_plan(&tokens);
     let turn_framing = TurnFramingRecipe::PostThinkDirect(PlanSpanRecipe {
-        step_zero_obligation_diodes: overlay.step_zero_obligation_diodes,
-        step_zero_induction_ledges: plan_ledges,
+        step_zero_obligation_diodes: Vec::new(),
+        step_zero_induction_ledges: Vec::new(),
         sentence_period_diode: shared_sentence_period_diode_plan(&tokens),
-        readonly_plan_step0_diode: overlay.enable_readonly_plan_step0_diode.then(|| {
-            ResultArrayOpenDiodeSpec {
-                fork_token_offset: 0,
-                min_span_tokens: 3,
-                promote_token_id: tokens.readonly_return.promote,
-                suppress_token_ids: tokens.readonly_return.suppress.clone(),
-                suppress_weight: 0.88,
-                base_amp: 2.35,
-            }
-        }),
+        readonly_plan_step0_diode: None,
     });
 
     let (circuit, causal_stage_count) = build_sql_scale_circuit(
@@ -170,10 +166,7 @@ pub fn elaborate_sql_scale_circuit_plan(
         shared_induction_ledges,
         payload_diodes,
     };
-    let plan = LoweredSqlCircuitPlan::new(recipe, topology.clone())?;
-    starter_tokens::check_starter_texts(&plan, tokenizer)
-        .map_err(|err| invalid(format!("{err:#}")))?;
-    Ok(plan)
+    LoweredSqlCircuitPlan::new(recipe, topology.clone())
 }
 
 pub fn shared_deltanet_observation_plan() -> DeltaNetObservationPlan {
@@ -230,9 +223,7 @@ fn shared_abstain_induction_ledges_for_tier(
 
 pub fn shared_payload_span_diode_plan(tokens: &SqlRecipeTokens) -> PayloadSpanDiodePlan {
     PayloadSpanDiodePlan {
-        rollout_corrections: true,
         include_closers: true,
-        omit_probe_closer: false,
         close_token_id: tokens.newlines[0],
         write_openers: tokens.write_openers.to_vec(),
         base_payload_beta: 1.45,
@@ -328,8 +319,8 @@ pub(super) fn build_sql_scale_circuit(
             }
             let group=NonZeroU64::new(i as u64+1).expect("one-based rule");
             use portia_compiler::cartridge_compile::input_specs::margin_assist::{microturn_chain, MicroturnActuation};
-            let actuation = stance.and_then(|s| s.motor_rails.as_ref())
-                .map_or(MicroturnActuation::Proportional, MicroturnActuation::Registered);
+            let actuation = stance
+                .map_or(MicroturnActuation::Proportional, |s| MicroturnActuation::Registered(&s.motor_rails));
             let handoff = microturn_chain(assist,portia_arch::ir_id::ConsecutiveGroupId::sql_recipe(group),
                 mint_det_locus(),rule.as_str(),actuation)?;
             orient_l22_leaves.push(handoff);
@@ -453,67 +444,17 @@ pub(super) fn build_sql_scale_circuit(
     let mut deferred_plan_branches: Vec<(Mode, Circuit)> = Vec::with_capacity(Mode::ALL.len());
     {
         let plan = turn_framing.plan();
-        if plan
-            .step_zero_obligation_diodes
-            .iter()
-            .any(|spec| !matches!(spec.bank, NonBaseCartridgeBank::ModePlan(_)))
-            || plan
-                .step_zero_induction_ledges
-                .iter()
-                .any(|spec| !matches!(spec.bank, NonBaseCartridgeBank::ModePlan(_)))
-        {
-            return Err(V2CompilerError::InvalidConfig {
-                context: "SQL Plan span recipe",
-                reason: "expected a ModePlan bank for each Plan diode and ledge".into(),
-            });
-        }
         for mode in Mode::ALL {
-            let target_plan_bank = NonBaseCartridgeBank::ModePlan(mode);
             let mut plan_leaves = Vec::new();
-            if payload_diodes.rollout_corrections && matches!(mode, Mode::Ask | Mode::Result | Mode::Abstain) {
-                plan_leaves.push(mk_leaf(Organ::ResidualRotation { layer: dst_l, target_dir: Vec::new(), angle: theta_diode },
-                    PayloadCorrectionDuty::PlanClose(mode).leaf_name().into()));
-            }
-            for ob_diode in &plan.step_zero_obligation_diodes {
-                if ob_diode.bank == target_plan_bank {
-                    let org = Organ::ResidualRotation {
+            if matches!(mode, Mode::Ask | Mode::Result | Mode::Abstain) {
+                plan_leaves.push(mk_leaf(
+                    Organ::ResidualRotation {
                         layer: dst_l,
                         target_dir: Vec::new(),
                         angle: theta_diode,
-                    };
-                    plan_leaves.push(
-                        mk_leaf(org, ob_diode.obligation_id.clone())
-                            .scoped("tier_overlay_prosthetic"),
-                    );
-                }
-            }
-            for ledge in &plan.step_zero_induction_ledges {
-                if ledge.bank == target_plan_bank {
-                    let org = Organ::ResidualRotation {
-                        layer: dst_l,
-                        target_dir: Vec::new(),
-                        angle: theta_diode,
-                    };
-                    plan_leaves.push(
-                        mk_leaf(org, ledge.name.clone()).scoped("tier_overlay_induction_ledge"),
-                    );
-                }
-            }
-            if mode == Mode::Result {
-                if let Some(ref plan_r4) = plan.readonly_plan_step0_diode {
-                    let org = Organ::ResidualRotation {
-                        layer: dst_l,
-                        target_dir: Vec::new(),
-                        angle: theta_diode,
-                    };
-                    plan_leaves.push(
-                        mk_leaf(
-                            org,
-                            format!("plan_result_readonly_step0_{}", plan_r4.promote_token_id),
-                        )
-                        .scoped("shared_r4_plan_diode"),
-                    );
-                }
+                    },
+                    PayloadCorrectionDuty::PlanClose(mode).leaf_name().into(),
+                ));
             }
             let close_org = Organ::ResidualRotation {
                 layer: dst_l,
@@ -539,19 +480,29 @@ pub(super) fn build_sql_scale_circuit(
     for mode in Mode::ALL {
         let target_pay_bank = NonBaseCartridgeBank::ModePayload(mode);
         let mut pay_leaves = Vec::new();
-        if payload_diodes.rollout_corrections {
-            for duty in PayloadCorrectionDuty::PAYLOAD.into_iter().filter(|duty| duty.mode() == mode) {
-                pay_leaves.push(mk_leaf(Organ::ResidualRotation { layer: dst_l, target_dir: Vec::new(), angle: theta_diode },
-                    duty.leaf_name().into()));
-            }
+        for duty in PayloadCorrectionDuty::PAYLOAD.into_iter().filter(|duty| duty.mode() == mode) {
+            pay_leaves.push(mk_leaf(
+                Organ::ResidualRotation {
+                    layer: dst_l,
+                    target_dir: Vec::new(),
+                    angle: theta_diode,
+                },
+                duty.leaf_name().into(),
+            ));
         }
-        if payload_diodes.rollout_corrections && matches!(mode, Mode::Ask | Mode::Abstain | Mode::Result) {
+        if matches!(mode, Mode::Ask | Mode::Abstain | Mode::Result) {
             let passed_twin = mint_det_locus();
             let organ = Organ::DampHeadwind {
-                layer: stance.map_or(dst_l, |s| s.brake_layer), passed_twin,
-                wrong_minus_right: Vec::new(), max_channels: 8, epsilon_bg: 0.02,
+                layer: stance.map_or(dst_l, |s| s.brake_layer),
+                passed_twin,
+                wrong_minus_right: Vec::new(),
+                max_channels: 8,
+                epsilon_bg: 0.02,
             };
-            pay_leaves.push(mk_leaf(organ, format!("payload_{}_repeat_headwind", mode.typed_name().to_ascii_lowercase())));
+            pay_leaves.push(mk_leaf(
+                organ,
+                format!("payload_{}_repeat_headwind", mode.typed_name().to_ascii_lowercase()),
+            ));
         }
         for ledge in shared_induction_ledges {
             if ledge.bank == target_pay_bank {
@@ -587,10 +538,7 @@ pub(super) fn build_sql_scale_circuit(
                 ));
             }
         }
-        if mode == Mode::Probe && payload_diodes.include_closers && payload_diodes.omit_probe_closer {
-            // Leave the retired closer's ordinal vacant so sibling source loci stay stable.
-            mint_det_locus();
-        } else if mode != Mode::Result && payload_diodes.include_closers {
+        if !matches!(mode, Mode::Probe | Mode::Result) && payload_diodes.include_closers {
             let org = Organ::ResidualRotation {
                 layer: dst_l,
                 target_dir: Vec::new(),
@@ -663,7 +611,7 @@ pub(super) fn build_sql_scale_circuit(
     }
 
     let circuit = fold_parallel(top_branches)?.scoped(format!("portia_sql_{scale_tier:?}"));
-    if let Some(rails) = stance.and_then(|s| s.motor_rails.as_ref()) {
+    if let Some(rails) = stance.map(|s| &s.motor_rails) {
         let motors: BTreeSet<_> = circuit.leaves().into_iter()
             .filter(|wire| matches!(wire.organ(), Organ::MarginAssist { .. }))
             .filter_map(WireLeaf::leaf_name).collect();

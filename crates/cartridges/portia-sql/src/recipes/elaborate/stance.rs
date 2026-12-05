@@ -13,10 +13,9 @@ pub struct SqlStanceRecipe {
     pub sensor_band: StageBand,
     pub brake_layer: LayerIndex,
     pub motor: MarginAssistPlan,
-    /// Physical pre-MLP rail layer for each proportional motor occurrence. Older
-    /// recipes omitted this declaration and are reconstructed with their original IR.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(in crate::recipes) motor_rails: Option<BTreeMap<String, LayerIndex>>,
+    /// Physical pre-MLP rail layer for each proportional motor occurrence.
+    #[serde(default)]
+    pub(in crate::recipes) motor_rails: BTreeMap<String, LayerIndex>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking_close: Option<TokenId>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -153,7 +152,7 @@ impl SqlStanceRecipe {
         let recipe = Self {
             sensor_band: band(brake + 1, last_reader)?.at_sensor(locus_id(ROUTER)),
             motor,
-            motor_rails: Some(BTreeMap::new()),
+            motor_rails: BTreeMap::new(),
             brake_layer: LayerIndex::new(brake),
             thinking_close: Some(atomic(tokenizer, "</think>")?),
             clipboard,
@@ -239,9 +238,9 @@ impl SqlStanceRecipe {
 
     pub(super) fn decision_span(&self) -> HostSpan {
         let mut span = HostSpan::orient_trunk();
-        if self.motor_rails.is_some() {
-            span.fit_history_banks.insert(CartridgeBank::OrientTrunk);
-            if self.thinking_close.is_some() { span.fit_history_banks.insert(CartridgeBank::ThinkingStance); }
+        span.fit_history_banks.insert(CartridgeBank::OrientTrunk);
+        if self.thinking_close.is_some() {
+            span.fit_history_banks.insert(CartridgeBank::ThinkingStance);
         }
         span
     }
@@ -265,12 +264,7 @@ impl SqlStanceRecipe {
         );
         let reader = self.reader(THINKING + 2, "recognize_completed_thought");
         use portia_compiler::cartridge_compile::input_specs::margin_assist::{microturn_chain, MicroturnActuation};
-        let stock = BTreeMap::new();
-        let actuation = match &self.motor_rails {
-            Some(receivers) => MicroturnActuation::Registered(receivers),
-            None if self.clipboard.is_none() => MicroturnActuation::Registered(&stock),
-            None => MicroturnActuation::Proportional,
-        };
+        let actuation = MicroturnActuation::Registered(&self.motor_rails);
         let handoff = microturn_chain(
             self.motor,
             portia_arch::ir_id::ConsecutiveGroupId::sql_recipe(NonZeroU64::new(THINKING).unwrap()),
