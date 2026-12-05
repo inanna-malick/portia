@@ -297,6 +297,41 @@ def _install_fast_qwen35_kernels_if_available() -> None:
     m._portia_fast_kernels_bound = True
 
 
+_SUBSTRATE_COMPANION_PATTERNS: tuple[str, ...] = (
+    "config.json",
+    "tokenizer.json",
+    "model.safetensors.index.json",
+    "generation_config.json",
+    "tokenizer_config.json",
+    "vocab.json",
+    "merges.txt",
+    "tokenizer.model",
+    "portia_model_provenance.json",
+    "special_tokens_map.json",
+    "added_tokens.json",
+    "chat_template.jinja",
+    "chat_templates/*.jinja",
+)
+
+
+def _materialize_hf_substrate_companions(repo_id: str, *, revision: str | None = None) -> None:
+    """Materialize all optional metadata files hashed by `InstalledSubstrate::read` (`substrate.rs`)
+    when populating a HuggingFace Hub snapshot so later `snapshot_download` calls cannot mutate `sha256`."""
+    cand = _pkg.Path(repo_id).expanduser()
+    if cand.exists():
+        return
+    try:
+        from huggingface_hub import snapshot_download
+
+        snapshot_download(
+            repo_id,
+            revision=revision,
+            allow_patterns=list(_SUBSTRATE_COMPANION_PATTERNS),
+        )
+    except Exception:
+        pass
+
+
 def _load_checkpoint_local_first(
     *,
     requested_model: str,
@@ -326,6 +361,8 @@ def _load_checkpoint_local_first(
             cfg_dir = _pkg.Path(cached_file_fn(target_id, "config.json", local_files_only=local_only)).parent
             cfg = auto_config_cls.from_pretrained(cfg_dir, local_files_only=True)
             loaded_revision = cfg_dir.name if cfg_dir.parent.name == "snapshots" else getattr(cfg, "_commit_hash", None)
+            if not local_only:
+                _pkg._materialize_hf_substrate_companions(target_id, revision=loaded_revision)
             tokenizer = auto_tokenizer_cls.from_pretrained(target_id, revision=loaded_revision, local_files_only=local_only)
             common_kw = dict(
                 config=cfg,
@@ -397,6 +434,8 @@ def resolve_local_or_hf_checkpoint(
             if cfg_path is None:
                 raise FileNotFoundError(f"Unable to resolve config.json for {requested!r}")
             resolved_dir = _pkg.Path(cfg_path).parent
+            rev = resolved_dir.name if resolved_dir.parent.name == "snapshots" else None
+            _pkg._materialize_hf_substrate_companions(requested, revision=rev)
     ckpt_sha, tok_sha = _pkg._compute_dir_digests(resolved_dir)
     return _pkg.CheckpointLoadSpec(
         requested_model=requested,

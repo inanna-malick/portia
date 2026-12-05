@@ -90,6 +90,7 @@ if ! "$scripts_only"; then
     for bin in "${bins[@]}"; do
         [[ -f $src/$bin && -x $src/$bin ]] || die "Missing executable: $src/$bin"
         copy=$stage/$bin; cp -- "$src/$bin" "$copy"; chmod u+w "$copy"
+        if command -v strip >/dev/null 2>&1; then strip --strip-debug "$copy"; fi
         patchelf --set-interpreter "$interp" --remove-rpath "$copy"
         [[ $(patchelf --print-interpreter "$copy") == "$interp" ]] || die "Wrong interpreter: $bin"
         patchelf --print-needed "$copy" | awk -v ok="$allowed" -v loader="${interp##*/}" '$0 !~ ok && $0 != loader { print "Unexpected dependency: " $0 > "/dev/stderr"; exit 1 }'

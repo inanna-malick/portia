@@ -639,6 +639,58 @@ class QwenWorkerCartridgeAndCheckpointTests(unittest.TestCase):
             self.assertEqual(len(cache._cache), 0)
             self.assertEqual(len(cache._sliced_tokenizers), 0)
 
+    def test_remote_checkpoint_download_materializes_substrate_companion_allowlist(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from worker_common import checkpoint as ckpt_pkg
+
+        companion_calls: list[tuple[str, str | None]] = []
+
+        class FakeModel:
+            @staticmethod
+            def from_pretrained(_target: str, **_kw: object) -> tuple[object, dict[str, object]]:
+                mdl = SimpleNamespace(config=SimpleNamespace(tie_word_embeddings=True))
+                return mdl, {"missing_keys": [], "mismatched_keys": [], "error_msgs": []}
+
+        fake_tf = SimpleNamespace(
+            utils=SimpleNamespace(
+                logging=SimpleNamespace(
+                    enable_progress_bar=lambda: None,
+                    disable_progress_bar=lambda: None,
+                )
+            )
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            snap_dir = Path(tmp) / "snapshots" / "deadbeef1234"
+            snap_dir.mkdir(parents=True)
+            cfg_file = snap_dir / "config.json"
+            cfg_file.write_text("{}", encoding="utf-8")
+
+            def fake_cached_file(_target: str, _name: str, *, local_files_only: bool = False) -> str:
+                if local_files_only:
+                    raise FileNotFoundError("miss on local-only pass")
+                return str(cfg_file)
+
+            with patch.object(
+                ckpt_pkg,
+                "_materialize_hf_substrate_companions",
+                side_effect=lambda repo_id, *, revision=None: companion_calls.append((repo_id, revision)),
+            ):
+                ckpt_pkg._load_checkpoint_local_first(
+                    requested_model="Qwen/Qwen3.5-2B",
+                    resolved_model="Qwen/Qwen3.5-2B",
+                    load_dtype="bfloat16",
+                    transformers_mod=fake_tf,
+                    cached_file_fn=fake_cached_file,
+                    auto_config_cls=SimpleNamespace(from_pretrained=lambda *_a, **_kw: SimpleNamespace()),
+                    auto_tokenizer_cls=SimpleNamespace(from_pretrained=lambda *_a, **_kw: "tok"),
+                    auto_model_cls=FakeModel,
+                    target_device="cpu",
+                )
+        self.assertEqual(companion_calls, [("Qwen/Qwen3.5-2B", "deadbeef1234")])
+        for required in ("vocab.json", "merges.txt", "chat_template.jinja", "tokenizer_config.json"):
+            self.assertIn(required, ckpt_pkg._SUBSTRATE_COMPANION_PATTERNS)
+
 
 if __name__ == '__main__':
     unittest.main()

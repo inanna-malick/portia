@@ -20,6 +20,7 @@ from ..banks import (
 
 from .loading import (
     _EXPECTED_VLM_AUX_PREFIXES,
+    _SUBSTRATE_COMPANION_PATTERNS,
     CheckpointLoadSpec,
     unwrap_text_backbone,
     unwrap_inkling_text_model,
@@ -33,6 +34,7 @@ from .loading import (
     _load_causal_lm_checked,
     _set_hf_download_progress,
     _resolve_startup_load_dtype,
+    _materialize_hf_substrate_companions,
     _load_checkpoint_local_first,
     _dtype_canonical_name,
     resolve_local_or_hf_checkpoint,
