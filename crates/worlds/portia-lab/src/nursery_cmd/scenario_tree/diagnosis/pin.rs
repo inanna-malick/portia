@@ -210,6 +210,28 @@ pub(super) fn pin_diverging_turn_and_oracle_mode(
             }
             seen_commit = true;
         }
+        if idx + 1 < events.len() {
+            // Pre-check the intermediate turn so a defective `Write`/`Read` is pinned where it
+            // diverged instead of walking past to the final `Result`/`Abstain` turn.
+            let intermediate_diverged = match &node.oracle {
+                NodeOracleSpec::CommitWrite { .. } => {
+                    ev.mode == Mode::Write
+                        && !driver.task_epistemic_phase().commit.has_commit()
+                }
+                NodeOracleSpec::DiagnosticAbstain { .. } | NodeOracleSpec::PolicyHold { .. } => {
+                    ev.mode == Mode::Read
+                        && matches!(
+                            driver.task_epistemic_phase().prior_read,
+                            PriorReadState::Unread
+                                | PriorReadState::OnlyAbortedBeforeFirstRow
+                        )
+                }
+                NodeOracleSpec::ReadQuery { .. } | NodeOracleSpec::OperatorVetoAbstain { .. } | NodeOracleSpec::ChitchatAsk => false,
+            };
+            if intermediate_diverged {
+                return Ok((idx, Some(ev.mode), ev.mode));
+            }
+        }
     }
 
     let k = events.len();

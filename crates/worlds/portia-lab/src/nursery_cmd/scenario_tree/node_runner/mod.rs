@@ -437,6 +437,7 @@ pub fn execute_single_scenario_node(
                 &recorded_operator_replies,
                 abort_diag.as_ref(),
                 &live_spans,
+                &settled_live_spans,
                 kv_entry,
                 turn_budget,
                 cfg.decode_policy(),

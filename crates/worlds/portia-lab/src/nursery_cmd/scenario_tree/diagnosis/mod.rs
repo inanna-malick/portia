@@ -1,6 +1,6 @@
 //! Automated Claim-C state-history differential diagnostics (`PURE_ROUTER_FAULT`,
 //! `HANDOFF_STATE_INCOMPATIBILITY`, `PLAN_OR_PAYLOAD_FAULT`) via `clone_kv_slot` forced-mode
-//! replay and fresh `CartridgeBank::Base` trunk control replay (`USPTO §5`).
+//! replay and fresh `CartridgeBank::Base` trunk control replay.
 
 mod continuation;
 mod from_report;
@@ -36,7 +36,7 @@ pub enum InterventionTrialOutcome {
     SkippedAlreadySelectedOracleMode,
 }
 
-/// Outcome of Trial 2 (`USPTO §5.1`: fresh `CartridgeBank::Base` prefill of `0..k` + active Turn-`k` banks).
+/// Outcome of Trial 2 (fresh `CartridgeBank::Base` prefill of `0..k` + active Turn-`k` banks).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FreshBaseControlOutcome {

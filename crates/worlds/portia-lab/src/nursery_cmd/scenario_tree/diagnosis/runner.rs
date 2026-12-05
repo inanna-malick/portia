@@ -4,9 +4,7 @@ use super::continuation::{extract_recorded_thinking_for_turn, run_trial_continua
 use super::pin::pin_diverging_turn_and_oracle_mode;
 use super::{ClaimCDiagnosis, FreshBaseControlOutcome, InterventionTrialOutcome};
 use crate::nursery_cmd::scenario_tree::forensics::MidTurnAbortDiagnostic;
-use crate::nursery_cmd::scenario_tree::node_runner::lineage::{
-    emit_completed_room_replay_spans, BranchWireHistory,
-};
+use crate::nursery_cmd::scenario_tree::node_runner::lineage::BranchWireHistory;
 use crate::nursery_cmd::scenario_tree::node_runner::review;
 use crate::nursery_cmd::scenario_tree::ParentKvEntry;
 use anyhow::Result;
@@ -15,11 +13,24 @@ use portia_core::{CartridgeBank, KvPrefillDisposition, Mode, NormalizedWireChunk
 use portia_nursery::procedural_sql::{
     FrozenRoom, PublicRoomEvidence, ScenarioBranchNode, ScenarioBranchTree,
 };
+use portia_runtime::wire::{emit_replay_spans_for_episode_with_policy, FinalAskReplayPolicy};
 use portia_runtime::{
-    EpisodeWireSpan, ForcedModeAtTurn, SessionEvent, TurnDecodePolicy, WorkerTransport,
+    EpisodeSpanKind, EpisodeWireSpan, ForcedModeAtTurn, SessionEvent, TurnDecodePolicy,
+    WorkerTransport,
 };
 use portia_sql::session::{DriverObservation, SessionDbWriteLedger};
 use std::collections::BTreeMap;
+
+/// The UI turn a recorded span belongs to, identical for every span family.
+const fn span_turn_index(span: &EpisodeWireSpan) -> usize {
+    match span.kind {
+        EpisodeSpanKind::EnvironmentSocket { turn_index, .. }
+        | EpisodeSpanKind::UserPromptSegment { turn_index, .. }
+        | EpisodeSpanKind::AssistantRelaySpan { turn_index, .. }
+        | EpisodeSpanKind::AssistantCollapsedSpan { turn_index, .. }
+        | EpisodeSpanKind::ToolObservation { turn_index, .. } => turn_index,
+    }
+}
 
 struct SlotRestoreGuard<'a, W: WorkerTransport + ?Sized> {
     worker: &'a mut W,
@@ -136,6 +147,7 @@ pub(in crate::nursery_cmd) fn diagnose_failed_room_on_worker<W: WorkerTransport 
     operator_replies: &BTreeMap<usize, portia_core::SessionInterruptReply>,
     abort_diag: Option<&MidTurnAbortDiagnostic>,
     live_spans: &[EpisodeWireSpan],
+    settled_live_spans: &[EpisodeWireSpan],
     kv_entry: Option<ParentKvEntry>,
     turn_budget: usize,
     decode_policy: TurnDecodePolicy,
@@ -154,14 +166,23 @@ pub(in crate::nursery_cmd) fn diagnose_failed_room_on_worker<W: WorkerTransport 
     } else {
         KvPrefillDisposition::PreserveStatefulSessionKv
     };
-    let room_prefix_spans = emit_completed_room_replay_spans(
+    // `FollowObservation` keeps an intra-room `Mode::Ask` operator reply inside the replayed
+    // prefix, which `OmitCompletedRoomReply` drops once the room has completed.
+    let room_prefix_spans = emit_replay_spans_for_episode_with_policy(
         node.depth(),
         &node.user_prompt,
-        session_socket,
         initial_disp,
         prior_events,
         &bank_policy,
+        FinalAskReplayPolicy::FollowObservation,
+        Some(session_socket),
     )?;
+    // Exact recorded prefill of the turns preceding the divergence, when the rollout kept it.
+    let recorded_prefix_spans: Vec<EpisodeWireSpan> = settled_live_spans
+        .iter()
+        .filter(|span| span_turn_index(span) < ui_turn_index)
+        .cloned()
+        .collect();
     let ancestor_spans: Vec<EpisodeWireSpan> =
         ancestor_wire.segments().flatten().cloned().collect();
     let had_non_base_or_warm_history = kv_entry == Some(ParentKvEntry::Resident)
@@ -225,16 +246,30 @@ pub(in crate::nursery_cmd) fn diagnose_failed_room_on_worker<W: WorkerTransport 
         guard.worker().select_kv_slot(&work_slot);
         guard.worker().reset_session()?;
         let mut disp = KvPrefillDisposition::ResetSessionKv;
-        for span in ancestor_spans.iter().chain(&room_prefix_spans) {
+        let prefix: &[EpisodeWireSpan] = if recorded_prefix_spans.is_empty() {
+            &room_prefix_spans
+        } else {
+            &recorded_prefix_spans
+        };
+        for span in ancestor_spans.iter().chain(prefix) {
             if span.text.is_empty() && span.token_ids.is_empty() {
                 continue;
             }
-            guard.worker().prefill_untraced(
-                CartridgeBank::Base,
-                span.pen,
-                span.to_wire_chunk(),
-                disp,
-            )?;
+            if span.token_ids.is_empty() {
+                guard.worker().prefill_untraced(
+                    CartridgeBank::Base,
+                    span.pen,
+                    span.to_wire_chunk(),
+                    disp,
+                )?;
+            } else {
+                guard.worker().prefill_token_batches(
+                    CartridgeBank::Base,
+                    span.pen,
+                    std::slice::from_ref(&span.token_ids),
+                    disp,
+                )?;
+            }
             disp = KvPrefillDisposition::AppendIntraTurnKv;
         }
         let forced_on_fresh = match retained_forced_trial {

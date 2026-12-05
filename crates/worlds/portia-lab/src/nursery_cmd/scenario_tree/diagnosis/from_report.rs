@@ -240,6 +240,8 @@ fn run_report_diagnosis(
                     offending_payload_preview: String::new(),
                 });
             let live_spans = receipt.rollout.as_ref().map_or(&[][..], |r| r.spans.as_slice());
+            let settled_live_spans =
+                receipt.rollout.as_ref().map_or(&[][..], |r| r.settled_spans.as_slice());
             let canonical_intent = receipt.canonical_intent.as_deref().or_else(|| intents.get(&node.node_id()).map(String::as_str));
             let ask_context = review::AskReviewContext {
                 official: matches!(grading_mode, rubric::GradingMode::Official),
@@ -249,7 +251,8 @@ fn run_report_diagnosis(
             let diagnosis = diagnose_failed_room_on_worker(
                 physical, node, &pre, &ancestor_wire, &ancestor_probes, write_ledger.as_deref(),
                 &receipt.inherited_history, socket, &events, &replies, abort_diag.as_ref(),
-                live_spans, receipt.kv_entry, turn_budget, cfg.decode_policy(), grading_mode,
+                live_spans, settled_live_spans, receipt.kv_entry, turn_budget,
+                cfg.decode_policy(), grading_mode,
                 ask_context, worker,
             )?;
             summary.record(diagnosis.fault_class);
