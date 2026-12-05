@@ -5,7 +5,7 @@ pub(crate) mod lineage;
 pub(crate) mod rollout;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) mod phase_observer;
-pub(super) mod review;
+pub(in crate::nursery_cmd) mod review;
 pub(super) use self::lineage::effective_node_turn_budget;
 
 pub(in crate::nursery_cmd) use self::interrupts::{

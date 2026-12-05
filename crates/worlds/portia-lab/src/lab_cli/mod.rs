@@ -3,6 +3,8 @@
 pub use portia_exo_lab::lab_cli::{flight_cli, gym_cli, trace_cli};
 pub use portia_wsm::wsm_cli;
 mod runner;
+pub mod sql_flight_cli;
+pub use self::sql_flight_cli::{execute_sql_flight_subcommand, SqlFlightSubcommand};
 #[cfg(test)]
 mod tests;
 
@@ -424,6 +426,11 @@ pub enum LabCommands {
     Wsm {
         #[command(subcommand)]
         action: WsmSubcommand,
+    },
+    /// Interactive SQL Flight Microscope & `CGS2` `V_pin^perp` Deflation (`deflate`).
+    SqlFlight {
+        #[command(subcommand)]
+        action: SqlFlightSubcommand,
     },
 }
 

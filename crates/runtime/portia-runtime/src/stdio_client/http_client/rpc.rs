@@ -68,7 +68,8 @@ fn infer_cancel_target_for_request(
         | WorkerRequest::PageInactiveSlots { .. }
         | WorkerRequest::DropKvSlot { .. }
         | WorkerRequest::GenerateRawTokensBatch { .. }
-        | WorkerRequest::InspectBf16Forward { .. } => None,
+        | WorkerRequest::InspectBf16Forward { .. }
+        | WorkerRequest::VerifyCausalForkSwap { .. } => None,
         WorkerRequest::FrontierSlotBatch { requests } => {
             let slots: Vec<_> = requests
                 .iter()
@@ -93,25 +94,46 @@ fn infer_cancel_target_for_request(
                 .or_else(clean_slot)
                 .or_else(|| Some("default".to_string())),
         ),
-        WorkerRequest::GenerateDeflatedSiblings { request } => {
-            let mut slots = Vec::new();
-            let src = request
-                .explicit_kv_slot()
-                .map(|s| s.as_str().trim().to_owned())
-                .filter(|s| !s.is_empty())
-                .or_else(clean_slot)
-                .unwrap_or_else(|| "default".to_string());
-            slots.push(src);
-            if let DeflatedSiblingsWireRequest::Inkling(ref ink) = request {
+        WorkerRequest::GenerateDeflatedSiblings { request } => match request {
+            DeflatedSiblingsWireRequest::Inkling(ink) => {
+                let mut slots = Vec::new();
+                let src = ink
+                    .base_turn
+                    .kv_slot
+                    .as_ref()
+                    .map(|s| s.as_str().trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .or_else(clean_slot)
+                    .unwrap_or_else(|| "default".to_string());
+                slots.push(src);
                 for tgt in &ink.target_kv_slots {
                     let clean = tgt.as_str().trim();
                     if !clean.is_empty() && !slots.iter().any(|s| s == clean) {
                         slots.push(clean.to_owned());
                     }
                 }
+                Some(HttpCancelTarget::ExactSlots(slots))
             }
-            Some(HttpCancelTarget::ExactSlots(slots))
-        }
+            DeflatedSiblingsWireRequest::Qwen(qwen) => {
+                let mut slots = Vec::new();
+                if let Some(explicit) = qwen
+                    .qwen_turn
+                    .kv_slot
+                    .as_ref()
+                    .map(|s| s.as_str().trim())
+                    .filter(|s| !s.is_empty())
+                {
+                    slots.push(explicit.to_owned());
+                }
+                for dst in qwen.qwen_turn.persist_lane_kv_slots.iter().flatten() {
+                    let clean = dst.trim();
+                    if !clean.is_empty() && !slots.iter().any(|s| s == clean) {
+                        slots.push(clean.to_owned());
+                    }
+                }
+                (!slots.is_empty()).then_some(HttpCancelTarget::ExactSlots(slots))
+            }
+        },
         // Slot cancellation drops committed state, even when the operation
         // that timed out never intended to publish to that slot.
         WorkerRequest::GenerateRawTokens { .. } if preserves_raw_target(req) => None,

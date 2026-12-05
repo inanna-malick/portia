@@ -192,6 +192,7 @@ impl HarvestCapture<'_> {
                     record_post_eos_final_forward: false,
                     sidecar_safetensors_out: Some(world_sc_path.clone()),
                     emit_sidecar_blob: false,
+                    ..Default::default()
                 },
                 k_siblings: if use_unperturbed_ref {
                     lanes.saturating_sub(1).max(1)

@@ -231,7 +231,7 @@ async fn run_ready_trees<W: Send + 'static>(
     first_error.map_or(Ok(()), Err)
 }
 
-pub(super) fn spawn_tree_worker_slot(
+pub(in crate::nursery_cmd) fn spawn_tree_worker_slot(
     cfg: &ProceduralTreeRunConfig,
     resolved: &ResolvedWorkerCartridge,
     slot: usize,

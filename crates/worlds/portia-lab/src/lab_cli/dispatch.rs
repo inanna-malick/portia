@@ -21,6 +21,9 @@ pub fn execute_lab_command(command: LabCommands) -> Result<()> {
         LabCommands::Wsm { action } => {
             execute_wsm_subcommand(action)?;
         }
+        LabCommands::SqlFlight { action } => {
+            execute_sql_flight_subcommand(action)?;
+        }
     }
     Ok(())
 }

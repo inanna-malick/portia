@@ -10,7 +10,7 @@ pub(crate) mod node_runner;
 pub mod playtest;
 pub use node_runner::rollout::{RecordedSqlRoom, RecordedSqlSource};
 mod progress;
-mod scheduler;
+pub(in crate::nursery_cmd) mod scheduler;
 mod shrink;
 pub use shrink::{shrink_failures, BoundaryTwinShrinkReport, CandidateEvaluation, CandidateGrade, ShrinkTargetOutcome, ShrinkTargetReport};
 #[cfg(any(test, feature = "test-support"))]
@@ -361,7 +361,7 @@ pub struct CompactNodeTranscriptTurn {
 }
 
 impl CompactNodeTranscriptTurn {
-    fn evidence(&self) -> portia_nursery::procedural_sql::EvidenceTurn {
+    pub(in crate::nursery_cmd) fn evidence(&self) -> portia_nursery::procedural_sql::EvidenceTurn {
         portia_nursery::procedural_sql::EvidenceTurn::from_recorded(self.action.clone(), &self.observation)
     }
 }

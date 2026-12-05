@@ -347,6 +347,13 @@ impl WorkerTransport for SharedStdioWorkerHandle {
         self.rpc_inspect_bf16_forward(request)
     }
 
+    fn verify_causal_fork_swap(
+        &mut self,
+        request: VerifyCausalForkSwapRequest,
+    ) -> Result<VerifiedCausalForkSwapOutcome> {
+        self.rpc_verify_causal_fork_swap(request)
+    }
+
     fn replay_from_snapshot(
         &mut self,
         snapshot_id: SnapshotId,

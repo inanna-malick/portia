@@ -42,6 +42,9 @@ pub type GeneratedRawTokensBatchOutcome = GenerateRawTokensBatchReply;
 /// Outcome of `WorkerRequest::InspectBf16Forward` (`InspectBf16ForwardReply`).
 pub type InspectedBf16ForwardOutcome = InspectBf16ForwardReply;
 
+/// Outcome of `WorkerRequest::VerifyCausalForkSwap` (`VerifyCausalForkSwapReply`).
+pub type VerifiedCausalForkSwapOutcome = VerifyCausalForkSwapReply;
+
 /// Per-member terminal outcome for `GenerateSpanBatch` when one or more lanes fail (`B6`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
@@ -370,6 +373,17 @@ pub trait WorkerTransport {
         request.validate()?;
         Err(WorkerFatalError::UnknownOp {
             op: "inspect_bf16_forward".to_string(),
+        }
+        .into())
+    }
+    /// Execute bidirectional 5-arm causal fork donor-swap verification (`"op": "verify_causal_fork_swap"`).
+    fn verify_causal_fork_swap(
+        &mut self,
+        request: VerifyCausalForkSwapRequest,
+    ) -> Result<VerifyCausalForkSwapReply> {
+        request.validate()?;
+        Err(WorkerFatalError::UnknownOp {
+            op: "verify_causal_fork_swap".to_string(),
         }
         .into())
     }

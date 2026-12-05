@@ -1,4 +1,4 @@
-"""Shared-prefix prefill, stem interventions and continuation decoding."""
+"""Shared-prefix prefill, fibered `V_pin^perp` quotient projection, stem interventions, and continuation decoding."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -12,12 +12,17 @@ from .request import _SiblingPlan
 
 @dataclass(frozen=True, slots=True)
 class _LaneObservations:
+    full_prefix_ids: list[int]
     shared_prefix_ids: list[int]
     stem_token_counts: list[int]
     rank_valid_mask: list[bool]
     q_sibling_cols: list[torch.Tensor]
+    pin_q: torch.Tensor
+    pin_token_indices: tuple[int, ...]
+    persisted_kv_slots: list[str | None]
     lane_emitted: list[list[int]]
     lane_raw_stop: list[int | None]
+    lane_stop_delimiter: list[bool]
     lane_prompt_end_state: list[torch.Tensor | None]
     lane_post_eos_state: list[torch.Tensor | None]
     lane_consumed_states: list[list[torch.Tensor]]
@@ -26,50 +31,62 @@ class _LaneObservations:
     lane_consumed_layers: list[list[dict[str, dict[str, list[float]]]]]
 
 
+def _orthonormal_orthogonal_to_pin(
+    q_mat: torch.Tensor,
+    pin_q: torch.Tensor,
+    keep_mask: torch.Tensor,
+) -> torch.Tensor:
+    if int(q_mat.shape[1]) == 0 or int(pin_q.shape[1]) == 0:
+        return q_mat.clone()
+    proj = _pkg.project_columns_orthogonal_to_pin(q_mat, pin_q, keep_mask=keep_mask)
+    q_clean, _ = _pkg.orthonormalize_rows_cgs2(proj.T, keep_mask=keep_mask, rank_tol=1e-10)
+    return q_clean
+
+
 def _decode_siblings(engine: Any, plan: _SiblingPlan) -> _LaneObservations:
     vocabulary = QwenSamplingVocabulary.from_tokenizer(engine.tokenizer)
     saved_rope = engine._read_model_rope_deltas()
     try:
         engine._write_model_rope_deltas(None)
-        shared_prefix_ids = plan.prompt_ids[:-1]
-        last_prompt_tid = plan.prompt_ids[-1]
-        shared_prefix_pkv = None
-        shared_prefix_rope = None
-        if shared_prefix_ids:
-            engine._mount_bank(plan.prefill_bank)
-            with _pkg.torch.no_grad():
-                pre_out = engine.model(
-                    input_ids=_pkg.torch.tensor([shared_prefix_ids], dtype=_pkg.torch.long, device=plan.dev),
-                    cache=None,
-                    use_cache=True,
-                    logits_to_keep=1,
-                )
-            shared_prefix_pkv = pre_out.cache
-            shared_prefix_rope = engine._read_model_rope_deltas()
+        prefix_state = _pkg._prepare_prefix_and_pin_subspace(engine, plan)
+        shared_prefix_ids = prefix_state.shared_prefix_ids
+        last_prompt_tid = prefix_state.last_prompt_tid
+        shared_prefix_pkv = prefix_state.shared_prefix_pkv
+        shared_prefix_rope = prefix_state.shared_prefix_rope
+        pin_q = prefix_state.pin_q
+        has_pin = int(pin_q.shape[1]) > 0
 
         engine._mount_bank(plan.decode_bank)
 
-        q_running = plan.q_prior.clone()
+        q_running = _orthonormal_orthogonal_to_pin(plan.q_prior, pin_q, plan.keep_mask)
         q_sham_running = (
-            _pkg.sample_sham_orthonormal_basis(
-                plan.d_model,
-                int(plan.q_prior.shape[1]),
-                seed_base=plan.seed_base,
-                lane_idx=-1,
-                keep_mask=plan.keep_mask,
-                device=plan.dev,
+            _orthonormal_orthogonal_to_pin(
+                _pkg.sample_sham_orthonormal_basis(
+                    plan.d_model,
+                    int(plan.q_prior.shape[1]),
+                    seed_base=plan.seed_base,
+                    lane_idx=-1,
+                    keep_mask=plan.keep_mask,
+                    device=plan.dev,
+                ),
+                pin_q,
+                plan.keep_mask,
             )
             if plan.arm == _pkg.DiscoveryArm.SHAM_DEFLATE.value and int(plan.q_prior.shape[1]) > 0
             else _pkg.torch.empty((plan.d_model, 0), dtype=_pkg.torch.float64, device=plan.dev)
         )
         sham_cand_pool = (
-            _pkg.sample_sham_orthonormal_basis(
-                plan.d_model,
-                plan.k_siblings,
-                seed_base=plan.seed_base,
-                lane_idx=0,
+            _pkg.project_columns_orthogonal_to_pin(
+                _pkg.sample_sham_orthonormal_basis(
+                    plan.d_model,
+                    plan.k_siblings,
+                    seed_base=plan.seed_base,
+                    lane_idx=0,
+                    keep_mask=plan.keep_mask,
+                    device=plan.dev,
+                ),
+                pin_q,
                 keep_mask=plan.keep_mask,
-                device=plan.dev,
             )
             if plan.arm == _pkg.DiscoveryArm.SHAM_DEFLATE.value
             else _pkg.torch.empty((plan.d_model, 0), dtype=_pkg.torch.float64, device=plan.dev)
@@ -83,6 +100,7 @@ def _decode_siblings(engine: Any, plan: _SiblingPlan) -> _LaneObservations:
         lane_cur_logits: list[torch.Tensor | None] = [None for _ in range(plan.total_lanes)]
         lane_emitted: list[list[int]] = [[] for _ in range(plan.total_lanes)]
         lane_raw_stop: list[int | None] = [None for _ in range(plan.total_lanes)]
+        lane_stop_delimiter: list[bool] = [False for _ in range(plan.total_lanes)]
         lane_done: list[bool] = [False for _ in range(plan.total_lanes)]
         lane_prompt_end_state: list[torch.Tensor | None] = [None for _ in range(plan.total_lanes)]
         lane_consumed_states: list[list[torch.Tensor]] = [[] for _ in range(plan.total_lanes)]
@@ -91,6 +109,21 @@ def _decode_siblings(engine: Any, plan: _SiblingPlan) -> _LaneObservations:
         lane_prompt_end_layers: list[dict[str, dict[str, list[float]]]] = [{} for _ in range(plan.total_lanes)]
         lane_consumed_layers: list[list[dict[str, dict[str, list[float]]]]] = [[] for _ in range(plan.total_lanes)]
         lane_post_eos_layers: list[dict[str, dict[str, list[float]]]] = [{} for _ in range(plan.total_lanes)]
+
+        lane_matchers: list[Any] = [
+            engine._ensure_grammar_cache().acquire_matcher(
+                plan.grammar_spec,
+                ll_tokenizer=engine._ensure_ll_tokenizer(),
+                tokenizer=getattr(engine, "tokenizer", None),
+            )
+            if plan.grammar_spec is not None
+            else None
+            for _ in range(plan.total_lanes)
+        ]
+        lane_think_trackers: list[Any] = [
+            _pkg._ThinkingBodyText() if plan.phase == "ThinkingBody" else None
+            for _ in range(plan.total_lanes)
+        ]
 
         generators: list[torch.Generator] = []
         for idx in range(plan.total_lanes):
@@ -102,6 +135,49 @@ def _decode_siblings(engine: Any, plan: _SiblingPlan) -> _LaneObservations:
             g = _pkg.torch.Generator(device="cpu")
             g.manual_seed(s_val)
             generators.append(g)
+
+        def _sample_lane_step(idx: int, logits_row: torch.Tensor) -> tuple[int | None, bool]:
+            matcher = lane_matchers[idx]
+            eff_phase = plan.phase if matcher is None else (plan.phase if plan.phase == "ThinkingBody" else None)
+            if matcher is not None:
+                if matcher.is_stopped():
+                    return None, True
+                logits_row = engine._apply_ll_bitmask(
+                    matcher, logits_row, legal_stop_token_ids=plan.stop_ids
+                )
+            nxt = _pkg._sample_with_generator(
+                logits_row,
+                vocabulary=vocabulary,
+                phase=eff_phase,
+                temperature=plan.temperature,
+                top_p=plan.top_p,
+                min_p=plan.min_p,
+                generator=generators[idx],
+            )
+            if nxt in plan.stop_set:
+                return nxt, False
+            if matcher is not None:
+                if not matcher.consume_token(nxt) or matcher.is_error():
+                    raise RuntimeError(f"llguidance matcher rejected sibling token {nxt}: {matcher.get_error()}")
+                if matcher.is_stopped():
+                    return nxt, True
+            tracker = lane_think_trackers[idx]
+            if tracker is not None and tracker.push(engine, vocabulary, nxt):
+                return nxt, True
+            return nxt, False
+
+        def _project_cand_unit(stem_z_accum: torch.Tensor, stem_z_steps: int) -> torch.Tensor:
+            if stem_z_steps <= 0:
+                return _pkg.torch.zeros((plan.d_model,), dtype=_pkg.torch.float64, device=plan.dev)
+            vec = (
+                _pkg.project_columns_orthogonal_to_pin(stem_z_accum, pin_q, keep_mask=plan.keep_mask)
+                if has_pin
+                else stem_z_accum
+            )
+            cand_norm = float(_pkg.torch.linalg.vector_norm(vec).item())
+            if not _pkg.math.isfinite(cand_norm) or cand_norm <= plan.rank_tol:
+                return _pkg.torch.zeros((plan.d_model,), dtype=_pkg.torch.float64, device=plan.dev)
+            return vec / cand_norm
 
         layer_mod = plan.layers[plan.site_layer]
 
@@ -198,14 +274,11 @@ def _decode_siblings(engine: Any, plan: _SiblingPlan) -> _LaneObservations:
                         lane_prompt_end_layers[idx] = _pkg._extract_batch_row_layer_map(cap_sink_a, 0)
 
                     for s_i in range(eff_stage_a_steps):
-                        nxt_tid = _pkg._sample_with_generator(
-                            logits_k,
-                            vocabulary=vocabulary,
-                            temperature=plan.temperature,
-                            top_p=plan.top_p,
-                            min_p=plan.min_p,
-                            generator=generators[idx],
-                        )
+                        nxt_tid, hit_delim = _sample_lane_step(idx, logits_k)
+                        if nxt_tid is None:
+                            lane_stop_delimiter[idx] = True
+                            lane_done[idx] = True
+                            break
                         lane_emitted[idx].append(nxt_tid)
                         if nxt_tid in plan.stop_set:
                             lane_raw_stop[idx] = nxt_tid
@@ -213,6 +286,10 @@ def _decode_siblings(engine: Any, plan: _SiblingPlan) -> _LaneObservations:
                             break
                         if plan.stem_lo <= s_i < plan.stem_hi:
                             stem_token_counts[idx] += 1
+                        if hit_delim:
+                            lane_stop_delimiter[idx] = True
+                            lane_done[idx] = True
+                            break
                         step_box[0] = s_i + 1
                         if s_i + 1 < plan.max_new_tokens:
                             cap_sink_a.clear()
@@ -237,15 +314,11 @@ def _decode_siblings(engine: Any, plan: _SiblingPlan) -> _LaneObservations:
             lane_cur_logits[idx] = logits_k
 
             if not is_ref:
+                cand_unit = _project_cand_unit(stem_z_accum, stem_z_steps)
                 if plan.arm == _pkg.DiscoveryArm.SHAM_DEFLATE.value:
                     if plan.explicit_rank_mask is not None:
                         want_rank = bool(plan.explicit_rank_mask[sib_k])
                     else:
-                        if stem_z_steps > 0:
-                            cand_norm = float(_pkg.torch.linalg.vector_norm(stem_z_accum).item())
-                            cand_unit = stem_z_accum / max(cand_norm, 1e-12)
-                        else:
-                            cand_unit = _pkg.torch.zeros((plan.d_model,), dtype=_pkg.torch.float64, device=plan.dev)
                         q_probe, want_rank = _pkg.cgs2_append_column(
                             q_running,
                             cand_unit,
@@ -274,11 +347,6 @@ def _decode_siblings(engine: Any, plan: _SiblingPlan) -> _LaneObservations:
                         q_sibling_cols.append(_pkg.torch.zeros((plan.d_model,), dtype=_pkg.torch.float64, device=plan.dev))
                     rank_valid_mask.append(is_valid)
                 else:
-                    if stem_z_steps > 0:
-                        cand_norm = float(_pkg.torch.linalg.vector_norm(stem_z_accum).item())
-                        cand_unit = stem_z_accum / max(cand_norm, 1e-12)
-                    else:
-                        cand_unit = _pkg.torch.zeros((plan.d_model,), dtype=_pkg.torch.float64, device=plan.dev)
                     if plan.explicit_rank_mask is not None and not bool(plan.explicit_rank_mask[sib_k]):
                         is_valid = False
                         q_next = q_running
@@ -304,6 +372,7 @@ def _decode_siblings(engine: Any, plan: _SiblingPlan) -> _LaneObservations:
         if surviving:
             use_batched_gqa = (
                 plan.execution_mode == "batched"
+                and not plan.persist_lane_kv_slots
                 and len(surviving) > 1
                 and _pkg._can_stack_pure_gqa_dynamic_caches([lane_pkvs[idx] for idx in surviving])
             )
@@ -337,17 +406,17 @@ def _decode_siblings(engine: Any, plan: _SiblingPlan) -> _LaneObservations:
                             fwd_tokens: list[int] = []
                             for loc_i, idx in enumerate(active_lanes):
                                 assert lane_cur_logits[idx] is not None
-                                nxt_tid = _pkg._sample_with_generator(
-                                    lane_cur_logits[idx],  # type: ignore[arg-type]
-                                    vocabulary=vocabulary,
-                                    temperature=plan.temperature,
-                                    top_p=plan.top_p,
-                                    min_p=plan.min_p,
-                                    generator=generators[idx],
-                                )
+                                nxt_tid, hit_delim = _sample_lane_step(idx, lane_cur_logits[idx])  # type: ignore[arg-type]
+                                if nxt_tid is None:
+                                    lane_stop_delimiter[idx] = True
+                                    lane_done[idx] = True
+                                    continue
                                 lane_emitted[idx].append(nxt_tid)
                                 if nxt_tid in plan.stop_set:
                                     lane_raw_stop[idx] = nxt_tid
+                                    lane_done[idx] = True
+                                elif hit_delim:
+                                    lane_stop_delimiter[idx] = True
                                     lane_done[idx] = True
                                 elif step_b + 1 < plan.max_new_tokens:
                                     still_running_local.append(loc_i)
@@ -406,17 +475,18 @@ def _decode_siblings(engine: Any, plan: _SiblingPlan) -> _LaneObservations:
                             logits_k = lane_cur_logits[idx]
                             assert logits_k is not None
                             for step_b in range(eff_stage_a_steps, plan.max_new_tokens):
-                                nxt_tid = _pkg._sample_with_generator(
-                                    logits_k,
-                                    vocabulary=vocabulary,
-                                    temperature=plan.temperature,
-                                    top_p=plan.top_p,
-                                    min_p=plan.min_p,
-                                    generator=generators[idx],
-                                )
+                                nxt_tid, hit_delim = _sample_lane_step(idx, logits_k)
+                                if nxt_tid is None:
+                                    lane_stop_delimiter[idx] = True
+                                    lane_done[idx] = True
+                                    break
                                 lane_emitted[idx].append(nxt_tid)
                                 if nxt_tid in plan.stop_set:
                                     lane_raw_stop[idx] = nxt_tid
+                                    lane_done[idx] = True
+                                    break
+                                if hit_delim:
+                                    lane_stop_delimiter[idx] = True
                                     lane_done[idx] = True
                                     break
                                 if step_b + 1 < plan.max_new_tokens:
@@ -442,6 +512,17 @@ def _decode_siblings(engine: Any, plan: _SiblingPlan) -> _LaneObservations:
                         ch.remove()
                     sh.remove()
 
+        persisted_kv_slots = _pkg._persist_sibling_lane_slots(
+            engine,
+            plan,
+            prefix_state,
+            lane_pkvs=lane_pkvs,
+            lane_ropes=lane_ropes,
+            lane_cur_logits=lane_cur_logits,
+            lane_emitted=lane_emitted,
+            lane_raw_stop=lane_raw_stop,
+        )
+
         # Optional post-consumption EOS final forward capture:
         if plan.capture_post_eos:
             eos_box: list[torch.Tensor] = []
@@ -466,7 +547,7 @@ def _decode_siblings(engine: Any, plan: _SiblingPlan) -> _LaneObservations:
                 with _pkg.torch.no_grad():
                     for idx in range(plan.total_lanes):
                         if lane_raw_stop[idx] is not None:
-                            full_seq = plan.prompt_ids + lane_emitted[idx]
+                            full_seq = prefix_state.full_prefix_ids + lane_emitted[idx]
                             engine._write_model_rope_deltas(None)
                             cap_sink_eos.clear()
                             _ = engine.model(
@@ -486,12 +567,17 @@ def _decode_siblings(engine: Any, plan: _SiblingPlan) -> _LaneObservations:
         engine._write_model_rope_deltas(saved_rope)
 
     return _LaneObservations(
+        full_prefix_ids=prefix_state.full_prefix_ids,
         shared_prefix_ids=shared_prefix_ids,
         stem_token_counts=stem_token_counts,
         rank_valid_mask=rank_valid_mask,
         q_sibling_cols=q_sibling_cols,
+        pin_q=pin_q,
+        pin_token_indices=prefix_state.pin_token_indices,
+        persisted_kv_slots=persisted_kv_slots,
         lane_emitted=lane_emitted,
         lane_raw_stop=lane_raw_stop,
+        lane_stop_delimiter=lane_stop_delimiter,
         lane_prompt_end_state=lane_prompt_end_state,
         lane_post_eos_state=lane_post_eos_state,
         lane_consumed_states=lane_consumed_states,

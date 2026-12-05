@@ -42,7 +42,8 @@ pub use protocol::{
     GeneratedRawTokensBatchOutcome, GeneratedRawTokensOutcome, GeneratedSpanOutcome,
     InactiveSlotsPagedOutcome, InspectedBf16ForwardOutcome, PrefillOutcome,
     ReplayedDeflatedTurnOutcome, ReplayedSnapshotOutcome, SampledTokenOutcome,
-    SpanBatchMemberOutcome, SplicedKvSlotOutcome, Visit48SidecarOutcome, WorkerErrorKind,
+    SpanBatchMemberOutcome, SplicedKvSlotOutcome, VerifiedCausalForkSwapOutcome,
+    Visit48SidecarOutcome, WorkerErrorKind,
     WorkerRequest, WorkerResponse, WorkerTransport,
 };
 
@@ -67,6 +68,7 @@ use portia_core::relay::protocol::{
     DeflatedSiblingsWireReply, DeflatedSiblingsWireRequest, ExoIsaTurnRequestSpec,
     GenerateRawTokensBatchRequest, GenerateRawTokensRequest, InspectBf16ForwardRequest,
     QwenDeflatedSiblingsRequest, ReloadCartridgeReply, ReloadCartridgeRequest,
+    VerifyCausalForkSwapRequest,
 };
 use portia_core::relay::{BankResolutionPolicy, RelayPhase};
 use portia_core::{

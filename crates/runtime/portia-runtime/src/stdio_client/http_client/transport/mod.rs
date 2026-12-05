@@ -11,7 +11,8 @@ use crate::stdio_client::protocol::{
     GeneratedRawTokensOutcome, GeneratedSpanOutcome, InactiveSlotsPagedOutcome,
     InspectedBf16ForwardOutcome, PrefillOutcome, ReplayedDeflatedTurnOutcome,
     ReplayedSnapshotOutcome, SampledTokenOutcome, SpanBatchMemberOutcome, SplicedKvSlotOutcome,
-    Visit48SidecarOutcome, WorkerRequest, WorkerResponse, WorkerTransport,
+    VerifiedCausalForkSwapOutcome, Visit48SidecarOutcome, WorkerRequest, WorkerResponse,
+    WorkerTransport,
 };
 use portia_core::coords::LayerMap;
 use portia_core::coords::VisitStepIndex;
@@ -21,7 +22,7 @@ use portia_core::exo::{
 use portia_core::relay::protocol::inkling_exo_isa::ExoDeflatedTurnInterventionSpec;
 use portia_core::relay::protocol::{
     ExoIsaTurnRequestSpec, GenerateRawTokensBatchRequest, GenerateRawTokensRequest,
-    InspectBf16ForwardRequest, QwenDeflatedSiblingsRequest,
+    InspectBf16ForwardRequest, QwenDeflatedSiblingsRequest, VerifyCausalForkSwapRequest,
 };
 use portia_core::relay::{BankResolutionPolicy, RelayPhase};
 use portia_core::{
@@ -527,6 +528,21 @@ impl WorkerTransport for HttpInklingWorkerClient {
             WorkerResponse::InspectedBf16Forward { reply } => Ok(reply),
             other => Err(WorkerFatalError::ProtocolMismatch(format!(
                 "expected InspectedBf16Forward response, got {other:?}"
+            ))
+            .into()),
+        }
+    }
+
+    fn verify_causal_fork_swap(
+        &mut self,
+        request: VerifyCausalForkSwapRequest,
+    ) -> Result<VerifiedCausalForkSwapOutcome> {
+        request.validate()?;
+        let req = WorkerRequest::VerifyCausalForkSwap { request };
+        match self.query_http_worker_on_slot(None, &req)? {
+            WorkerResponse::CausalForkSwapVerified { reply } => Ok(reply),
+            other => Err(WorkerFatalError::ProtocolMismatch(format!(
+                "expected CausalForkSwapVerified response, got {other:?}"
             ))
             .into()),
         }

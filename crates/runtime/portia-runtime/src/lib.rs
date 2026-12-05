@@ -57,7 +57,8 @@ pub use stdio_client::{
     HttpBlobClient, HttpInklingWorkerClient,
     InactiveSlotsPagedOutcome, InspectedBf16ForwardOutcome, MountedCartridgeState, PrefillOutcome,
     ReplayedSnapshotOutcome, ResolvedWorkerCartridge, RuntimeProvenance, SampledTokenOutcome,
-    SharedStdioWorkerHandle, SplicedKvSlotOutcome, StdioQwenWorkerClient, Visit48SidecarOutcome,
+    SharedStdioWorkerHandle, SplicedKvSlotOutcome, StdioQwenWorkerClient,
+    VerifiedCausalForkSwapOutcome, Visit48SidecarOutcome,
     WorkerErrorKind, WorkerRequest, WorkerResponse, WorkerTransport, DEFAULT_INKLING_CONTROL_RPC_TIMEOUT_SECS,
     DEFAULT_INKLING_SPAN_RPC_TIMEOUT_SECS, DEFAULT_WORKER_RPC_TIMEOUT_SECS, MAX_WORKER_LINE_BYTES,
 };

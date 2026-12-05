@@ -311,5 +311,11 @@ pub use canary_gate::{
 
 pub(crate) mod oracle_capture;
 pub mod scenario_tree;
+pub mod sql_flight;
+pub use sql_flight::{
+    grade_sibling_candidate_h0, load_flight_config_from_report, run_sql_flight_deflate,
+    run_sql_flight_deflate_on_worker, SqlContrastiveWitness, SqlDeflateAnchor,
+    SqlFlightDeflateConfig, SqlFlightDeflateReport, SqlFlightReportQuery, SqlSiblingGradeReceipt,
+};
 #[cfg(test)]
 mod tests;

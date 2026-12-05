@@ -131,7 +131,7 @@ impl BranchWireHistory {
         self.segments().flatten()
     }
 
-    pub(super) fn restore(
+    pub(in crate::nursery_cmd) fn restore(
         &self,
         worker: &mut (impl portia_runtime::WorkerTransport + ?Sized),
         candidate_slot: Option<&str>,
@@ -236,7 +236,7 @@ pub struct NodeParentFrontier {
     pub(in crate::nursery_cmd) resident_prefix: Option<ResidentWorker>,
     pub resident_snapshot: Option<Arc<ResidentSnapshot>>,
     pub(in crate::nursery_cmd) ancestor_probes: Vec<String>,
-    pub(in crate::nursery_cmd::scenario_tree) inherited_history: Vec<PublicRoomEvidence>,
+    pub(in crate::nursery_cmd) inherited_history: Vec<PublicRoomEvidence>,
     pub(in crate::nursery_cmd) ancestor_waves: Vec<AncestorWaveSummary>,
 }
 

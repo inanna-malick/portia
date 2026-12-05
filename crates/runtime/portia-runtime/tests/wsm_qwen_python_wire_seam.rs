@@ -1028,6 +1028,7 @@ fn test_3_live_qwen_generate_deflated_siblings_arms_whitener_ref_and_cursors() {
             record_post_eos_final_forward: false,
             sidecar_safetensors_out: None,
             emit_sidecar_blob: false,
+            ..Default::default()
         },
         k_siblings: 3,
         include_unperturbed_reference: false,
@@ -1072,6 +1073,7 @@ fn test_3_live_qwen_generate_deflated_siblings_arms_whitener_ref_and_cursors() {
             record_post_eos_final_forward: false,
             sidecar_safetensors_out: None,
             emit_sidecar_blob: false,
+            ..Default::default()
         },
         k_siblings: 2,
         include_unperturbed_reference: true,
@@ -1156,6 +1158,7 @@ fn test_3_live_qwen_generate_deflated_siblings_arms_whitener_ref_and_cursors() {
             record_post_eos_final_forward: false,
             sidecar_safetensors_out: None,
             emit_sidecar_blob: false,
+            ..Default::default()
         },
         k_siblings: 3,
         include_unperturbed_reference: false,

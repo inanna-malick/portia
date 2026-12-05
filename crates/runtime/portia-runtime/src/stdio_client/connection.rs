@@ -217,6 +217,13 @@ impl StdioQwenWorkerClient {
         <Self as WorkerTransport>::inspect_bf16_forward(self, request)
     }
 
+    pub fn verify_causal_fork_swap(
+        &mut self,
+        request: VerifyCausalForkSwapRequest,
+    ) -> Result<VerifiedCausalForkSwapOutcome> {
+        <Self as WorkerTransport>::verify_causal_fork_swap(self, request)
+    }
+
     pub fn drop_kv_slot(&mut self, kv_slot: &str) -> Result<bool> {
         let trimmed = kv_slot.trim();
         let target = if trimmed.is_empty() {

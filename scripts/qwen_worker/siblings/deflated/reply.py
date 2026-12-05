@@ -1,4 +1,4 @@
-"""Encode lane trajectories, divergence records and optional safetensors artifacts."""
+"""Encode lane trajectories, divergence records, pin-subspace telemetry, and optional safetensors artifacts."""
 from __future__ import annotations
 
 from typing import Any
@@ -17,20 +17,26 @@ def _siblings_reply(
     lane_trajs: list[_pkg.LaneTrajectoryCapture] = []
     qwen_siblings_wire: list[dict[str, Any]] = []
     for idx in range(plan.total_lanes):
-        stop_r = _pkg.token_or_length_stop(lanes.lane_raw_stop[idx])
+        stop_r = (
+            {"kind": "stop_delimiter"}
+            if lanes.lane_stop_delimiter[idx]
+            else _pkg.token_or_length_stop(lanes.lane_raw_stop[idx])
+        )
         p_end = lanes.lane_prompt_end_state[idx]
         assert p_end is not None
         traj = _pkg.LaneTrajectoryCapture(
             lane_idx=idx,
             emitted_token_ids=tuple(lanes.lane_emitted[idx]),
-            stop_reason=stop_r,
+            stop_reason=stop_r,  # type: ignore[arg-type]
             prompt_end_state=p_end,
             consumed_step_states=tuple(lanes.lane_consumed_states[idx]),
             post_eos_state=lanes.lane_post_eos_state[idx],
         )
         lane_trajs.append(traj)
         content_ids = (
-            lanes.lane_emitted[idx][:-1] if lanes.lane_raw_stop[idx] is not None and lanes.lane_emitted[idx] else lanes.lane_emitted[idx]
+            lanes.lane_emitted[idx][:-1]
+            if lanes.lane_raw_stop[idx] is not None and lanes.lane_emitted[idx]
+            else lanes.lane_emitted[idx]
         )
         lane_entry: dict[str, Any] = {
             "lane_index": idx,
@@ -41,6 +47,8 @@ def _siblings_reply(
         }
         if plan.lane_is_ref[idx]:
             lane_entry["is_unperturbed_reference"] = True
+        if idx < len(lanes.persisted_kv_slots) and lanes.persisted_kv_slots[idx] is not None:
+            lane_entry["persisted_kv_slot"] = lanes.persisted_kv_slots[idx]
         qwen_siblings_wire.append(lane_entry)
 
     valid_q_cols = [col for col, ok in zip(lanes.q_sibling_cols, lanes.rank_valid_mask, strict=True) if ok]
@@ -51,6 +59,12 @@ def _siblings_reply(
         gram = (q_mat_valid.T @ q_mat_valid).abs()
         gram.fill_diagonal_(0.0)
         max_pw_cos = float(gram.max().item())
+
+    pin_rank = int(lanes.pin_q.shape[1])
+    max_pin_cos = 0.0
+    if pin_rank > 0 and valid_q_cols:
+        q_mat_for_pin = _pkg.torch.stack(valid_q_cols, dim=1)
+        max_pin_cos = float((lanes.pin_q.T @ q_mat_for_pin).abs().max().item())
 
     padded_basis_rows = (
         _pkg.torch.stack(lanes.q_sibling_cols, dim=0)
@@ -65,6 +79,7 @@ def _siblings_reply(
     basis_blob_sha256: str | None = None
     if (basis_out_raw is not None and str(basis_out_raw).strip()) or emit_basis_blob:
         hello_fam = str(((getattr(engine, "runtime_provenance", {}) or {}).get("measured_hello") or {}).get("canonical_model_family", ""))
+        full_p = lanes.full_prefix_ids
         replay_metadata = {
             "canonical_model_family": hello_fam,
             "site": str(plan.site_layer),
@@ -72,7 +87,8 @@ def _siblings_reply(
             "arm": plan.arm,
             "stem_lo": str(plan.stem_lo),
             "stem_hi": str(plan.stem_hi),
-            "prompt_tokens_sha256": hashlib.sha256(struct.pack(f"<{len(plan.prompt_ids)}I", *plan.prompt_ids)).hexdigest(),
+            "prompt_tokens_sha256": hashlib.sha256(struct.pack(f"<{len(full_p)}I", *full_p)).hexdigest(),
+            "pin_subspace_rank": str(pin_rank),
             "unit_deflation": str(
                 plan.arm == "deflated" and plan.gamma == 1.0 and
                 not (req.get("whitener_ref") or req.get("whitener_spec"))
@@ -155,6 +171,8 @@ def _siblings_reply(
                 means[lk] = [float(x) for x in t_mat.mean(dim=0).tolist()]
         return means
 
+    total_prompt_len = len(lanes.full_prefix_ids)
+
     def _build_branch_span_wire(
         lane_i: int,
         k_div: int,
@@ -163,7 +181,7 @@ def _siblings_reply(
     ) -> dict[str, Any]:
         toks_full = lane_trajs[lane_i].emitted_token_ids
         suf_list = [int(t) for t in suffix_tokens]
-        abs_positions = list(range(len(plan.prompt_ids) + k_div, len(plan.prompt_ids) + len(toks_full)))
+        abs_positions = list(range(total_prompt_len + k_div, total_prompt_len + len(toks_full)))
         span_wire: dict[str, Any] = {
             "lane_index": lane_i,
             "start_emitted_offset": k_div,
@@ -191,7 +209,6 @@ def _siblings_reply(
     extra_post_mean_rows: dict[int, list[torch.Tensor]] = {lid: [] for lid in extra_sidecar_layers}
     extra_pair_pos_rows: dict[int, list[torch.Tensor]] = {lid: [] for lid in extra_sidecar_layers}
     extra_pair_neg_rows: dict[int, list[torch.Tensor]] = {lid: [] for lid in extra_sidecar_layers}
-    # Residuals must address exactly the same (pair, lane, cursor) as pre_rows.
     residual_rows: dict[int, list[torch.Tensor]] = {lid: [] for lid in plan.capture_layers}
     block_output_rows: dict[int, list[torch.Tensor]] = {lid: [] for lid in plan.capture_layers}
     pairwise_wire: list[dict[str, Any]] = []
@@ -394,6 +411,12 @@ def _siblings_reply(
         "shared_prefix_seq_len": len(lanes.shared_prefix_ids),
         "max_pairwise_whitened_abs_cos": max_pw_cos,
     }
+    if pin_rank > 0 or plan.explicit_pin_requested:
+        reply["pin_subspace_rank"] = pin_rank
+        reply["pin_token_indices"] = list(lanes.pin_token_indices)
+        reply["max_pin_basis_abs_cos"] = max_pin_cos
+    if any(s is not None for s in lanes.persisted_kv_slots):
+        reply["persisted_kv_slots"] = list(lanes.persisted_kv_slots)
     if pairwise_wire:
         reply["pairwise_cursors"] = pairwise_wire
     if sidecar_out_path is not None:

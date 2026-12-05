@@ -173,6 +173,17 @@ impl SharedStdioWorkerHandle {
         if let Some(slot) = request.qwen_turn.kv_slot.as_mut() {
             *slot = KvSlotId::new(self.physical_slot(slot.as_str()));
         }
+        if let Some(prefix_slot) = request.qwen_turn.prefix_kv_slot.as_mut() {
+            *prefix_slot = KvSlotId::new(self.physical_slot(prefix_slot.as_str()));
+        }
+        for dst_opt in &mut request.qwen_turn.persist_lane_kv_slots {
+            if let Some(dst) = dst_opt.as_mut() {
+                let resolved = self.physical_slot(dst);
+                self.owned_kv_slots.insert(resolved.clone());
+                self.slot_closed = false;
+                *dst = resolved;
+            }
+        }
         if request.qwen_turn.capture_layers.is_empty() && !self.default_capture.layers.is_empty() {
             request.qwen_turn.capture_layers = self.default_capture.layers.clone();
             request.qwen_turn.capture_residual = self.default_capture.values.includes_residual();
@@ -264,6 +275,25 @@ impl SharedStdioWorkerHandle {
             WorkerResponse::InspectedBf16Forward { reply } => Ok(reply),
             other => Err(WorkerFatalError::ProtocolMismatch(format!(
                 "expected InspectedBf16Forward response, got {other:?}"
+            ))
+            .into()),
+        }
+    }
+
+    pub(super) fn rpc_verify_causal_fork_swap(
+        &mut self,
+        request: VerifyCausalForkSwapRequest,
+    ) -> Result<VerifiedCausalForkSwapOutcome> {
+        request.validate()?;
+        let req = WorkerRequest::VerifyCausalForkSwap { request };
+        let resp = {
+            let mut guard = self.inner.connection();
+            guard.query(None, &req)?
+        };
+        match resp {
+            WorkerResponse::CausalForkSwapVerified { reply } => Ok(reply),
+            other => Err(WorkerFatalError::ProtocolMismatch(format!(
+                "expected CausalForkSwapVerified response, got {other:?}"
             ))
             .into()),
         }

@@ -147,6 +147,18 @@ impl WhitenerArtifactRef {
 #[serde(deny_unknown_fields)]
 pub struct QwenSiblingTurnSpec {
     pub prompt_token_ids: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_kv_slot: Option<KvSlotId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prefix_spans: Vec<QwenPrefixSpanSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub persist_lane_kv_slots: Vec<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<crate::relay::RelayPhase>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grammar_spec: Option<crate::GrammarCartridgeSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin_subspace: Option<QwenPinSubspaceSpec>,
     pub max_new_tokens: usize,
     #[serde(default)]
     pub temperature: f64,
@@ -173,12 +185,60 @@ pub struct QwenSiblingTurnSpec {
     pub emit_sidecar_blob: bool,
 }
 
+impl Default for QwenSiblingTurnSpec {
+    fn default() -> Self {
+        Self {
+            prompt_token_ids: Vec::new(),
+            prefix_kv_slot: None,
+            prefix_spans: Vec::new(),
+            persist_lane_kv_slots: Vec::new(),
+            phase: None,
+            grammar_spec: None,
+            pin_subspace: None,
+            max_new_tokens: 1,
+            temperature: 0.0,
+            top_p: 1.0,
+            min_p: 0.0,
+            seed: 0,
+            stop_token_ids: Vec::new(),
+            bank: CartridgeBank::Base,
+            kv_slot: None,
+            capture_layers: Vec::new(),
+            capture_residual: false,
+            record_post_eos_final_forward: false,
+            sidecar_safetensors_out: None,
+            emit_sidecar_blob: false,
+        }
+    }
+}
+
 impl QwenSiblingTurnSpec {
     pub fn validate(&self, context: &str) -> Result<(), CoreProtocolError> {
         if self.prompt_token_ids.is_empty() {
             return Err(CoreProtocolError::BoundaryViolation(format!(
                 "{context}.prompt_token_ids must not be empty"
             )));
+        }
+        for (idx, sp) in self.prefix_spans.iter().enumerate() {
+            sp.validate(&format!("{context}.prefix_spans[{idx}]"))?;
+        }
+        if let Some(ref pin) = self.pin_subspace {
+            pin.validate(&format!("{context}.pin_subspace"))?;
+        }
+        if let Some(ref p_slot) = self.prefix_kv_slot {
+            let trimmed_prefix = p_slot.as_str().trim();
+            if trimmed_prefix.is_empty() {
+                return Err(CoreProtocolError::BoundaryViolation(format!(
+                    "{context}.prefix_kv_slot must not be whitespace-only"
+                )));
+            }
+            for dst in self.persist_lane_kv_slots.iter().flatten() {
+                if dst.trim() == trimmed_prefix {
+                    return Err(CoreProtocolError::BoundaryViolation(format!(
+                        "{context}.persist_lane_kv_slots cannot overwrite prefix_kv_slot {trimmed_prefix:?}"
+                    )));
+                }
+            }
         }
         if self.max_new_tokens == 0 {
             return Err(CoreProtocolError::BoundaryViolation(format!(
@@ -253,6 +313,15 @@ impl QwenDeflatedSiblingsRequest {
         }
         if let Some(ref wr) = self.whitener_ref {
             wr.validate("QwenDeflatedSiblingsRequest.whitener_ref")?;
+        }
+        if !self.qwen_turn.persist_lane_kv_slots.is_empty()
+            && self.qwen_turn.persist_lane_kv_slots.len() != self.expected_lane_count()
+        {
+            return Err(CoreProtocolError::BoundaryViolation(format!(
+                "QwenDeflatedSiblingsRequest.qwen_turn.persist_lane_kv_slots len ({}) != expected_lane_count ({})",
+                self.qwen_turn.persist_lane_kv_slots.len(),
+                self.expected_lane_count()
+            )));
         }
         Ok(())
     }
@@ -471,6 +540,8 @@ pub struct QwenSiblingLaneOutput {
     pub stop_reason: GenerationStopReason,
     #[serde(default)]
     pub stem_token_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persisted_kv_slot: Option<String>,
 }
 
 /// Worker reply payload for Qwen `GenerateDeflatedSiblings` (`"qwen_siblings"` wire branch).
@@ -485,6 +556,14 @@ pub struct QwenDeflatedSiblingsReply {
     pub shared_prefix_seq_len: usize,
     #[serde(default)]
     pub max_pairwise_whitened_abs_cos: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin_subspace_rank: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pin_token_indices: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_pin_basis_abs_cos: Option<f32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub persisted_kv_slots: Vec<Option<String>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pairwise_cursors: Vec<QwenPairwiseCursorRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -556,9 +635,29 @@ impl QwenDeflatedSiblingsReply {
                 "sibling reference marker must match the requested unperturbed lane".into(),
             ));
         }
+        if !self.persisted_kv_slots.is_empty() && self.persisted_kv_slots.len() != exp_lanes {
+            return Err(CoreProtocolError::BoundaryViolation(format!(
+                "QwenDeflatedSiblingsReply.persisted_kv_slots.len() ({}) != expected ({exp_lanes})",
+                self.persisted_kv_slots.len()
+            )));
+        }
+        if let Some(pin_cos) = self.max_pin_basis_abs_cos {
+            if !pin_cos.is_finite() || pin_cos < 0.0 {
+                return Err(CoreProtocolError::BoundaryViolation(format!(
+                    "QwenDeflatedSiblingsReply.max_pin_basis_abs_cos ({pin_cos}) must be finite and >= 0.0"
+                )));
+            }
+        }
         if self.pairwise_cursors.is_empty() {
             return Ok(());
         }
+        let effective_prompt_len = if req.qwen_turn.prefix_kv_slot.is_some()
+            || !req.qwen_turn.prefix_spans.is_empty()
+        {
+            self.shared_prefix_seq_len.saturating_add(1)
+        } else {
+            req.qwen_turn.prompt_token_ids.len()
+        };
         // The sidecar packs pre-decision rows in this order, skipping identical
         // lanes. Dropping or swapping a pair would donate another pair's states.
         let mut records = self.pairwise_cursors.iter();
@@ -575,7 +674,7 @@ impl QwenDeflatedSiblingsReply {
                     )));
                 }
                 record.validate_partition(
-                    partition_qwen_sibling_tokens(req.qwen_turn.prompt_token_ids.len(), lane_a, lane_b),
+                    partition_qwen_sibling_tokens(effective_prompt_len, lane_a, lane_b),
                     &mut next_mean_row,
                 )?;
             }
@@ -647,6 +746,11 @@ impl QwenPairwiseCursorRecord {
     }
 }
 
+mod causal_swap;
+pub use causal_swap::{
+    CausalSwapArmWireResult, DirectionalDonorSwapWireSummary, QwenPinSubspaceSpec,
+    QwenPrefixSpanSpec, VerifyCausalForkSwapReply, VerifyCausalForkSwapRequest,
+};
 mod envelope;
 pub use envelope::{
     BranchlessBankMuxWireSpec, DeflatedSiblingsWireReply, DeflatedSiblingsWireRequest, ReloadCartridgeReply,

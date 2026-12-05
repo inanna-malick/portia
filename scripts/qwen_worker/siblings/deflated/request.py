@@ -1,4 +1,4 @@
-"""Validate the sibling request and resolve its whitening basis."""
+"""Validate the sibling request, prefix/lane KV options, grammar spec, and whitening/pin basis."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -6,6 +6,7 @@ from typing import Any
 import torch
 
 from .. import deflated as _pkg
+from .prefix_and_pin import _PinRequestSpec
 
 
 @dataclass(frozen=True, slots=True)
@@ -17,7 +18,15 @@ class _SiblingPlan:
     d_model: int
     q_turn: dict[str, Any]
     prompt_ids: list[int]
+    prefix_kv_slot: str | None
+    prefix_spans: list[tuple[str, list[int]]]
+    persist_lane_kv_slots: tuple[str | None, ...]
+    grammar_spec: Any
+    phase: str | None
+    pin_spec: _PinRequestSpec
+    explicit_pin_requested: bool
     capture_layers: list[int]
+    stop_ids: tuple[int, ...]
     stop_set: frozenset[int]
     temperature: float
     top_p: float
@@ -79,6 +88,26 @@ def _prepare_siblings(engine: Any, req: dict[str, Any]) -> _SiblingPlan:
         if norm_slot in slots and hasattr(engine, "_assert_slot_not_poisoned"):
             engine._assert_slot_not_poisoned(slots[norm_slot], norm_slot)
 
+    raw_prefix_slot = q_turn.get("prefix_kv_slot", req.get("prefix_kv_slot"))
+    prefix_kv_slot = (
+        _pkg._normalize_kv_slot_id(raw_prefix_slot)
+        if raw_prefix_slot is not None and str(raw_prefix_slot).strip()
+        else None
+    )
+
+    raw_prefix_spans = q_turn.get("prefix_spans") or req.get("prefix_spans") or []
+    if not isinstance(raw_prefix_spans, list):
+        raise ValueError("qwen_turn.prefix_spans must be a list of {bank, token_ids} objects")
+    prefix_spans: list[tuple[str, list[int]]] = []
+    for sp_idx, sp in enumerate(raw_prefix_spans):
+        if not isinstance(sp, dict):
+            raise ValueError(f"qwen_turn.prefix_spans[{sp_idx}] must be an object")
+        sp_bank = str(sp.get("bank") or "Base")
+        sp_tids = sp.get("token_ids")
+        if not isinstance(sp_tids, list) or not sp_tids:
+            raise ValueError(f"qwen_turn.prefix_spans[{sp_idx}].token_ids must be a non-empty list")
+        prefix_spans.append((sp_bank, [int(t) for t in sp_tids]))
+
     raw_prompt_ids = q_turn.get("prompt_token_ids")
     if raw_prompt_ids is None and "prompt_text" in q_turn:
         raw_prompt_ids = engine.tokenizer.encode(str(q_turn["prompt_text"]), add_special_tokens=False)
@@ -112,11 +141,20 @@ def _prepare_siblings(engine: Any, req: dict[str, Any]) -> _SiblingPlan:
     else:
         seed_base = 20261126
 
-    stop_ids = _pkg._resolve_stop_ids(engine, q_turn.get("stop_token_ids"))
+    stop_ids = tuple(_pkg._resolve_stop_ids(engine, q_turn.get("stop_token_ids")))
     stop_set = frozenset(stop_ids)
     turn_bank = q_turn.get("bank", "Base")
     prefill_bank = q_turn.get("prefill_bank", turn_bank)
     decode_bank = q_turn.get("decode_bank", turn_bank)
+
+    raw_phase = q_turn.get("phase", req.get("phase"))
+    phase = str(raw_phase).strip() if raw_phase is not None and str(raw_phase).strip() else None
+    if phase is not None and phase not in ("ThinkingBody", "ModeLabel", "PlanBody", "PayloadBody"):
+        raise ValueError(f"Unsupported qwen_turn.phase {phase!r}")
+
+    grammar_spec = q_turn.get("grammar_spec", req.get("grammar_spec"))
+    if _pkg._is_unconstrained_grammar_spec(grammar_spec):
+        grammar_spec = None
 
     capture_layers = sorted(dict.fromkeys(int(l) for l in (q_turn.get("capture_layers") or [])))
     for lid in capture_layers:
@@ -214,6 +252,43 @@ def _prepare_siblings(engine: Any, req: dict[str, Any]) -> _SiblingPlan:
     total_lanes = (1 if include_unperturbed_ref else 0) + k_siblings
     lane_is_ref: list[bool] = [include_unperturbed_ref and (idx == 0) for idx in range(total_lanes)]
 
+    raw_persist = q_turn.get("persist_lane_kv_slots", req.get("persist_lane_kv_slots"))
+    persist_lane_kv_slots: tuple[str | None, ...] = ()
+    if raw_persist is not None:
+        if not isinstance(raw_persist, (list, tuple)) or len(raw_persist) != total_lanes:
+            raise ValueError(
+                f"persist_lane_kv_slots length must equal total_lanes ({total_lanes})"
+            )
+        seen_dst: set[str] = set()
+        norm_list: list[str | None] = []
+        for dst in raw_persist:
+            if dst is None or not str(dst).strip():
+                norm_list.append(None)
+                continue
+            nd = _pkg._normalize_kv_slot_id(dst)
+            if nd == prefix_kv_slot:
+                raise ValueError(f"persist_lane_kv_slots cannot overwrite prefix_kv_slot {nd!r}")
+            if nd in seen_dst:
+                raise ValueError(f"Duplicate slot {nd!r} in persist_lane_kv_slots")
+            seen_dst.add(nd)
+            norm_list.append(nd)
+        persist_lane_kv_slots = tuple(norm_list)
+
+    explicit_pin_requested = any(
+        k in req and req[k] is not None and req[k] is not False
+        for k in ("pin_token_indices", "pin_subspace")
+    ) or any(
+        k in q_turn and q_turn[k] is not None and q_turn[k] is not False
+        for k in ("pin_token_indices", "pin_subspace")
+    )
+    pin_spec = _pkg._resolve_pin_spec(
+        req,
+        q_turn,
+        prefill_bank=prefill_bank,
+        decode_bank=decode_bank,
+        prefix_spans=prefix_spans,
+    )
+
     return _SiblingPlan(
         layers=layers,
         prefill_bank=prefill_bank,
@@ -222,7 +297,15 @@ def _prepare_siblings(engine: Any, req: dict[str, Any]) -> _SiblingPlan:
         d_model=d_model,
         q_turn=q_turn,
         prompt_ids=prompt_ids,
+        prefix_kv_slot=prefix_kv_slot,
+        prefix_spans=prefix_spans,
+        persist_lane_kv_slots=persist_lane_kv_slots,
+        grammar_spec=grammar_spec,
+        phase=phase,
+        pin_spec=pin_spec,
+        explicit_pin_requested=explicit_pin_requested,
         capture_layers=capture_layers,
+        stop_ids=stop_ids,
         stop_set=stop_set,
         temperature=temperature,
         top_p=top_p,

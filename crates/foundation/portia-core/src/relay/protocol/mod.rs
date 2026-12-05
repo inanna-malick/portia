@@ -13,15 +13,16 @@ pub use inkling_exo_isa::{
 pub use qwen_chatml::{QwenChatMlProtocol, QwenTurnGrammarSpec};
 pub use sibling_deflation::{
     partition_qwen_sibling_tokens, Bf16LayerForwardInspection, BranchlessBankMuxWireSpec,
-    DeflatedSiblingsWireReply, DeflatedSiblingsWireRequest, GenerateRawTokensBatchReply,
-    GenerateRawTokensBatchRequest, GenerateRawTokensReply, GenerateRawTokensRequest,
+    CausalSwapArmWireResult, DeflatedSiblingsWireReply, DeflatedSiblingsWireRequest,
+    DirectionalDonorSwapWireSummary, GenerateRawTokensBatchReply, GenerateRawTokensBatchRequest,
+    GenerateRawTokensReply, GenerateRawTokensRequest, GenerationStopReason,
     InspectBf16ForwardReply, InspectBf16ForwardRequest, LayerHookPoint, PostDivergenceBranchSpan,
     PreDivergenceCursor, PreDivergenceCursorSource, QwenDeflatedSiblingsReply,
     QwenDeflatedSiblingsRequest, QwenDeflationArm, QwenInterventionSiteSpec,
-    QwenPairwiseCursorRecord, QwenSiblingLaneOutput, QwenSiblingTurnSpec, GenerationStopReason,
-    RawKvPersistence,
-    ReloadCartridgeReply, ReloadCartridgeRequest, SiblingDivergenceVerdict, SiblingPairVerdictKind,
-    TopTokenLogit, WhitenerArtifactRef, MAX_QWEN_DEFLATION_STEM_SPAN,
+    QwenPairwiseCursorRecord, QwenPinSubspaceSpec, QwenPrefixSpanSpec, QwenSiblingLaneOutput,
+    QwenSiblingTurnSpec, RawKvPersistence, ReloadCartridgeReply, ReloadCartridgeRequest,
+    SiblingDivergenceVerdict, SiblingPairVerdictKind, TopTokenLogit, VerifyCausalForkSwapReply,
+    VerifyCausalForkSwapRequest, WhitenerArtifactRef, MAX_QWEN_DEFLATION_STEM_SPAN,
 };
 
 use super::{BankResolutionPolicy, CompletedRelayTurn, PenSpanRecord, RelayPhase};

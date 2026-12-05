@@ -97,18 +97,20 @@ pub use provenance::{
 pub use relay::{
     format_assistant_turn_payload_framing, format_settled_assistant_turn_spec,
     SettledAssistantTurnSpec, ThinkingBudgetPolicy,
-    partition_qwen_sibling_tokens, Bf16LayerForwardInspection, DeflatedSiblingsWireReply,
-    DeflatedSiblingsWireRequest, EmptyLiteralSet, ExoIsaTurnAction, ExoIsaTurnOutput,
-    ExoIsaTurnRequestSpec, GenerateRawTokensBatchReply, GenerateRawTokensBatchRequest,
-    GenerateRawTokensReply, GenerateRawTokensRequest, GrammarCartridgeSpec, InklingExoIsaProtocol,
+    partition_qwen_sibling_tokens, Bf16LayerForwardInspection, CausalSwapArmWireResult,
+    DeflatedSiblingsWireReply, DeflatedSiblingsWireRequest, DirectionalDonorSwapWireSummary,
+    EmptyLiteralSet, ExoIsaTurnAction, ExoIsaTurnOutput, ExoIsaTurnRequestSpec,
+    GenerateRawTokensBatchReply, GenerateRawTokensBatchRequest, GenerateRawTokensReply,
+    GenerateRawTokensRequest, GenerationStopReason, GrammarCartridgeSpec, InklingExoIsaProtocol,
     InspectBf16ForwardReply, InspectBf16ForwardRequest, KvPrefillDisposition, LayerHookPoint,
     LegalModeSet, NormalizedWireChunk, NonEmptyLiterals, PayloadGrammarAutomaton,
     PlannedTrunkStep, PostDivergenceBranchSpan, PreDivergenceCursor, PreDivergenceCursorSource,
     QwenChatMlProtocol, QwenDeflatedSiblingsReply, QwenDeflatedSiblingsRequest, QwenDeflationArm,
-    QwenInterventionSiteSpec, QwenPairwiseCursorRecord, QwenSiblingLaneOutput, QwenSiblingTurnSpec,
-    GenerationStopReason, QwenTurnWireStyle, RawKvPersistence, SiblingDivergenceVerdict, SiblingPairVerdictKind,
-    SpanCartridge, SpanGrammarSource, TopTokenLogit, UnconstrainedGrammarCartridge,
-    WhitenerArtifactRef, WireModeLabel, WireProtocol,
+    QwenInterventionSiteSpec, QwenPairwiseCursorRecord, QwenPinSubspaceSpec, QwenPrefixSpanSpec,
+    QwenSiblingLaneOutput, QwenSiblingTurnSpec, QwenTurnWireStyle, RawKvPersistence,
+    SiblingDivergenceVerdict, SiblingPairVerdictKind, SpanCartridge, SpanGrammarSource,
+    TopTokenLogit, UnconstrainedGrammarCartridge, VerifyCausalForkSwapReply,
+    VerifyCausalForkSwapRequest, WhitenerArtifactRef, WireModeLabel, WireProtocol,
 };
 
 #[derive(Debug, Error)]

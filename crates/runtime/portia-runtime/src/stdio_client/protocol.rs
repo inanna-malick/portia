@@ -11,7 +11,8 @@ pub use transport::{
     GeneratedRawTokensBatchOutcome, GeneratedRawTokensOutcome, GeneratedSpanOutcome,
     InactiveSlotsPagedOutcome, InspectedBf16ForwardOutcome, PrefillOutcome,
     ReplayedDeflatedTurnOutcome, ReplayedSnapshotOutcome, SampledTokenOutcome,
-    SpanBatchMemberOutcome, SplicedKvSlotOutcome, Visit48SidecarOutcome, WorkerTransport,
+    SpanBatchMemberOutcome, SplicedKvSlotOutcome, VerifiedCausalForkSwapOutcome,
+    Visit48SidecarOutcome, WorkerTransport,
 };
 
 pub use super::mount_state::RuntimeProvenance;
@@ -30,7 +31,8 @@ use portia_core::relay::protocol::{
     ExoIsaTurnRequestSpec, GenerateRawTokensBatchReply, GenerateRawTokensBatchRequest,
     GenerateRawTokensReply, GenerateRawTokensRequest, InspectBf16ForwardReply,
     InspectBf16ForwardRequest, QwenDeflatedSiblingsReply, QwenDeflatedSiblingsRequest,
-    ReloadCartridgeReply, ReloadCartridgeRequest,
+    ReloadCartridgeReply, ReloadCartridgeRequest, VerifyCausalForkSwapReply,
+    VerifyCausalForkSwapRequest,
 };
 use portia_core::relay::{BankResolutionPolicy, RelayPhase};
 use portia_core::{
@@ -200,6 +202,11 @@ pub enum WorkerRequest {
         #[serde(flatten)]
         request: InspectBf16ForwardRequest,
     },
+    /// Bidirectional 5-arm causal fork donor-swap verification (`"op": "verify_causal_fork_swap"`).
+    VerifyCausalForkSwap {
+        #[serde(flatten)]
+        request: VerifyCausalForkSwapRequest,
+    },
     /// Exact `TurnBoundarySnapshot` rollback + chunked suffix prefill (`ADR-08`).
     ReplayFromSnapshot {
         snapshot_id: SnapshotId,
@@ -317,7 +324,8 @@ impl WorkerRequest {
             | Self::PageInactiveSlots { .. }
             | Self::GenerateRawTokensBatch { .. }
             | Self::FrontierSlotBatch { .. }
-            | Self::InspectBf16Forward { .. } => None,
+            | Self::InspectBf16Forward { .. }
+            | Self::VerifyCausalForkSwap { .. } => None,
             Self::GenerateSpan { spec } if spec.kv_slot.is_some() => None,
             Self::GenerateDeflatedSiblings { request } if request.explicit_kv_slot().is_some() => {
                 None
@@ -524,6 +532,14 @@ pub enum WorkerResponse {
     InspectedBf16Forward {
         #[serde(flatten)]
         reply: InspectBf16ForwardReply,
+    },
+    #[serde(
+        alias = "verified_causal_fork_swap",
+        alias = "verify_causal_fork_swap"
+    )]
+    CausalForkSwapVerified {
+        #[serde(flatten)]
+        reply: VerifyCausalForkSwapReply,
     },
     #[serde(alias = "cartridge_reloaded", alias = "reload_cartridge")]
     ReloadedCartridge {

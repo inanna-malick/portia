@@ -119,15 +119,18 @@ pub fn format_settled_assistant_turn_spec(
 pub use machine::RelayMachine;
 pub use protocol::{
     partition_qwen_sibling_tokens, verify_protocol_pen_schedule, Bf16LayerForwardInspection,
-    CompletedQwenRelayTurn, DeflatedSiblingsWireReply, DeflatedSiblingsWireRequest,
-    ExoIsaTurnAction, ExoIsaTurnOutput, ExoIsaTurnRequestSpec, GenerateRawTokensBatchReply,
+    CausalSwapArmWireResult, CompletedQwenRelayTurn, DeflatedSiblingsWireReply,
+    DeflatedSiblingsWireRequest, DirectionalDonorSwapWireSummary, ExoIsaTurnAction,
+    ExoIsaTurnOutput, ExoIsaTurnRequestSpec, GenerateRawTokensBatchReply,
     GenerateRawTokensBatchRequest, GenerateRawTokensReply, GenerateRawTokensRequest,
-    InklingExoIsaProtocol, InklingExoRelayState, InspectBf16ForwardReply, InspectBf16ForwardRequest,
-    LayerHookPoint, PostDivergenceBranchSpan, PreDivergenceCursor, PreDivergenceCursorSource,
-    QwenChatMlProtocol, QwenDeflatedSiblingsReply, QwenDeflatedSiblingsRequest, QwenDeflationArm,
-    QwenInterventionSiteSpec, QwenPairwiseCursorRecord, QwenSiblingLaneOutput, QwenSiblingTurnSpec,
-    GenerationStopReason, RawKvPersistence, RelayDispatchStyle, SiblingDivergenceVerdict, SiblingPairVerdictKind,
-    TopTokenLogit, WhitenerArtifactRef, WireProtocol, MAX_QWEN_DEFLATION_STEM_SPAN,
+    GenerationStopReason, InklingExoIsaProtocol, InklingExoRelayState, InspectBf16ForwardReply,
+    InspectBf16ForwardRequest, LayerHookPoint, PostDivergenceBranchSpan, PreDivergenceCursor,
+    PreDivergenceCursorSource, QwenChatMlProtocol, QwenDeflatedSiblingsReply,
+    QwenDeflatedSiblingsRequest, QwenDeflationArm, QwenInterventionSiteSpec,
+    QwenPairwiseCursorRecord, QwenPinSubspaceSpec, QwenPrefixSpanSpec, QwenSiblingLaneOutput,
+    QwenSiblingTurnSpec, RawKvPersistence, RelayDispatchStyle, SiblingDivergenceVerdict,
+    SiblingPairVerdictKind, TopTokenLogit, VerifyCausalForkSwapReply, VerifyCausalForkSwapRequest,
+    WhitenerArtifactRef, WireProtocol, MAX_QWEN_DEFLATION_STEM_SPAN,
 };
 pub use scanners::{
     has_completed_close_tag_outside_literals, json_has_unclosed_string, normalize_wire_chunk,

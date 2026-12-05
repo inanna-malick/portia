@@ -209,4 +209,19 @@ impl StdioQwenWorkerClient {
             .into()),
         }
     }
+
+    pub(super) fn rpc_verify_causal_fork_swap(
+        &mut self,
+        request: VerifyCausalForkSwapRequest,
+    ) -> Result<VerifiedCausalForkSwapOutcome> {
+        request.validate()?;
+        let req = WorkerRequest::VerifyCausalForkSwap { request };
+        match self.query_stdio_worker_on_slot(None, &req)? {
+            WorkerResponse::CausalForkSwapVerified { reply } => Ok(reply),
+            other => Err(WorkerFatalError::ProtocolMismatch(format!(
+                "expected CausalForkSwapVerified response, got {other:?}"
+            ))
+            .into()),
+        }
+    }
 }

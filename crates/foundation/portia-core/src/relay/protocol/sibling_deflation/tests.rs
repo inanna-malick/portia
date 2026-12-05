@@ -22,9 +22,7 @@ fn sample_qwen_request(arm: QwenDeflationArm, gamma: f64) -> QwenDeflatedSibling
             kv_slot: Some(KvSlotId::new("slot-main")),
             capture_layers: vec![12, 18],
             capture_residual: true,
-            record_post_eos_final_forward: false,
-            sidecar_safetensors_out: None,
-            emit_sidecar_blob: false,
+            ..Default::default()
         },
         k_siblings: 4,
         include_unperturbed_reference: true,
@@ -76,12 +74,17 @@ fn qwen_deflation_wire_roundtrip_and_zero_gamma_arm_gate() {
                 text: format!("lane-{idx}"),
                 stop_reason: GenerationStopReason::StopToken { token_id: QWEN3_IM_END },
                 stem_token_count: 2,
+                persisted_kv_slot: None,
             })
             .collect(),
         rank_valid_mask: vec![true, true, true, false],
         basis_rank: 3,
         shared_prefix_seq_len: 8,
         max_pairwise_whitened_abs_cos: 1e-6,
+        pin_subspace_rank: None,
+        pin_token_indices: Vec::new(),
+        max_pin_basis_abs_cos: None,
+        persisted_kv_slots: Vec::new(),
         pairwise_cursors: Vec::new(),
         sidecar_safetensors_path: Some(PathBuf::from("/tmp/sidecar.safetensors")),
         sidecar_sha256: Some("b".repeat(64)),
@@ -401,6 +404,7 @@ proptest! {
             text: String::new(),
             stop_reason: GenerationStopReason::StopToken { token_id: QWEN3_IM_END },
             stem_token_count: toks_a.len(),
+            persisted_kv_slot: None,
         };
         let lane_b = QwenSiblingLaneOutput {
             lane_index: 1,
@@ -409,6 +413,7 @@ proptest! {
             text: String::new(),
             stop_reason: GenerationStopReason::StopToken { token_id: QWEN3_EOS_ENDOFTEXT },
             stem_token_count: toks_b.len(),
+            persisted_kv_slot: None,
         };
         let verdict = partition_qwen_sibling_tokens(prompt_len, &lane_a, &lane_b);
         match verdict {

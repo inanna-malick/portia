@@ -52,11 +52,18 @@ def slots_for(row):
     if op == "clone_kv_slot":
         return sorted({_normalize_kv_slot_id(row.get(k)) for k in ("src_kv_slot", "dst_kv_slot")})
     slot = row.get("kv_slot")
+    extra_slots = set()
     if op == "generate_deflated_siblings":
-        slot = row.get("qwen_turn", {}).get("kv_slot", slot)
+        qt = row.get("qwen_turn") if isinstance(row.get("qwen_turn"), dict) else {}
+        slot = qt.get("kv_slot", slot)
+        if qt.get("prefix_kv_slot"):
+            extra_slots.add(_normalize_kv_slot_id(qt["prefix_kv_slot"]))
+        for dst in (qt.get("persist_lane_kv_slots") or ()):
+            if dst is not None and str(dst).strip():
+                extra_slots.add(_normalize_kv_slot_id(dst))
     if op == "generate_raw_tokens" and row.get("slot_id") is not None and str(row["slot_id"]).strip():
         slot = row["slot_id"]
-    slots = {_normalize_kv_slot_id(slot)}
+    slots = {_normalize_kv_slot_id(slot)} | extra_slots
     if row.get("prefix_slot_id"):
         slots.add(_normalize_kv_slot_id(row["prefix_slot_id"]))
     return sorted(slots)

@@ -11,7 +11,7 @@ use crate::stdio_client::protocol::{
     GeneratedRawTokensOutcome, GeneratedSpanOutcome, InactiveSlotsPagedOutcome,
     InspectedBf16ForwardOutcome, PrefillOutcome, ReplayedDeflatedTurnOutcome,
     ReplayedSnapshotOutcome, SampledTokenOutcome, SpanBatchMemberOutcome, SplicedKvSlotOutcome,
-    FrontierActiveToken, Visit48SidecarOutcome, WorkerTransport,
+    FrontierActiveToken, VerifiedCausalForkSwapOutcome, Visit48SidecarOutcome, WorkerTransport,
 };
 use crate::stdio_client::StdioQwenWorkerClient;
 use portia_core::coords::VisitStepIndex;
@@ -21,7 +21,7 @@ use portia_core::exo::{
 use portia_core::relay::protocol::inkling_exo_isa::ExoDeflatedTurnInterventionSpec;
 use portia_core::relay::protocol::{
     ExoIsaTurnRequestSpec, GenerateRawTokensBatchRequest, GenerateRawTokensRequest,
-    InspectBf16ForwardRequest, QwenDeflatedSiblingsRequest,
+    InspectBf16ForwardRequest, QwenDeflatedSiblingsRequest, VerifyCausalForkSwapRequest,
 };
 use portia_core::relay::{BankResolutionPolicy, RelayPhase};
 use portia_core::{
@@ -140,6 +140,13 @@ impl ConfiguredWorkerClient {
         request: InspectBf16ForwardRequest,
     ) -> Result<InspectedBf16ForwardOutcome> {
         <Self as WorkerTransport>::inspect_bf16_forward(self, request)
+    }
+
+    pub fn verify_causal_fork_swap(
+        &mut self,
+        request: VerifyCausalForkSwapRequest,
+    ) -> Result<VerifiedCausalForkSwapOutcome> {
+        <Self as WorkerTransport>::verify_causal_fork_swap(self, request)
     }
 }
 
@@ -357,6 +364,13 @@ impl WorkerTransport for ConfiguredWorkerClient {
         request: InspectBf16ForwardRequest,
     ) -> Result<InspectedBf16ForwardOutcome> {
         self.transport_mut().inspect_bf16_forward(request)
+    }
+
+    fn verify_causal_fork_swap(
+        &mut self,
+        request: VerifyCausalForkSwapRequest,
+    ) -> Result<VerifiedCausalForkSwapOutcome> {
+        self.transport_mut().verify_causal_fork_swap(request)
     }
 
     fn replay_from_snapshot(

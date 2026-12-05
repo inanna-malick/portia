@@ -3326,6 +3326,7 @@ fn qwen_deflated_siblings_preserves_whitener_ref_r2_19_measured_hello_and_post_a
         text: "alpha".to_string(),
         stop_reason: GenerationStopReason::StopToken { token_id: 151_645 },
         stem_token_count: 2,
+        persisted_kv_slot: None,
     };
     let lane_b = QwenSiblingLaneOutput {
         lane_index: 1,
@@ -3334,6 +3335,7 @@ fn qwen_deflated_siblings_preserves_whitener_ref_r2_19_measured_hello_and_post_a
         text: "beta".to_string(),
         stop_reason: GenerationStopReason::StopToken { token_id: 151_645 },
         stem_token_count: 2,
+        persisted_kv_slot: None,
     };
     let pair_div = QwenPairwiseCursorRecord {
         lane_a: 0,
@@ -3351,6 +3353,10 @@ fn qwen_deflated_siblings_preserves_whitener_ref_r2_19_measured_hello_and_post_a
         basis_rank: 2,
         shared_prefix_seq_len: 3,
         max_pairwise_whitened_abs_cos: 0.02,
+        pin_subspace_rank: None,
+        pin_token_indices: Vec::new(),
+        max_pin_basis_abs_cos: None,
+        persisted_kv_slots: Vec::new(),
         basis_safetensors_path: None,
         basis_sha256: None,
         basis_blob_sha256: None,
@@ -3488,6 +3494,7 @@ fn qwen_deflated_siblings_preserves_whitener_ref_r2_19_measured_hello_and_post_a
             record_post_eos_final_forward: false,
             sidecar_safetensors_out: None,
             emit_sidecar_blob: false,
+            ..Default::default()
         },
         k_siblings: 2,
         include_unperturbed_reference: false,

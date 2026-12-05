@@ -40,12 +40,14 @@ use portia_core::relay::protocol::inkling_exo_isa::{
     compute_lane_basis_sha256, ExoDeflatedTurnInterventionSpec, InklingDiscoveryArm,
 };
 use portia_core::relay::protocol::{
-    Bf16LayerForwardInspection, DeflatedSiblingsWireReply, DeflatedSiblingsWireRequest,
-    GenerateRawTokensBatchReply, GenerateRawTokensBatchRequest, GenerateRawTokensReply,
-    GenerateRawTokensRequest, InspectBf16ForwardReply, InspectBf16ForwardRequest, LayerHookPoint,
+    Bf16LayerForwardInspection, CausalSwapArmWireResult, DeflatedSiblingsWireReply,
+    DeflatedSiblingsWireRequest, DirectionalDonorSwapWireSummary, GenerateRawTokensBatchReply,
+    GenerateRawTokensBatchRequest, GenerateRawTokensReply, GenerateRawTokensRequest,
+    GenerationStopReason, InspectBf16ForwardReply, InspectBf16ForwardRequest, LayerHookPoint,
     QwenDeflatedSiblingsReply, QwenDeflatedSiblingsRequest, QwenDeflationArm,
-    QwenInterventionSiteSpec, QwenPairwiseCursorRecord, QwenSiblingLaneOutput, QwenSiblingTurnSpec,
-    GenerationStopReason, SiblingPairVerdictKind, TopTokenLogit, WhitenerArtifactRef,
+    QwenInterventionSiteSpec, QwenPairwiseCursorRecord, QwenPinSubspaceSpec, QwenPrefixSpanSpec,
+    QwenSiblingLaneOutput, QwenSiblingTurnSpec, SiblingPairVerdictKind, TopTokenLogit,
+    VerifyCausalForkSwapReply, VerifyCausalForkSwapRequest, WhitenerArtifactRef,
 };
 use portia_core::relay::{GrammarCartridgeSpec, NonEmptyLiterals, RelayPhase};
 use portia_core::{
@@ -928,7 +930,7 @@ class QwenInterventionSiteSpecModel(StrictBase):
     layer: StrictInt
     stem_lo: StrictInt
     stem_hi: StrictInt
-    hook_point: Literal["pre_mlp_normalized", "post_mlp_residual"] = "pre_mlp_normalized"
+    hook_point: Literal["pre_mlp_normalized", "resid_pre", "resid_post", "post_mlp_residual"] = "pre_mlp_normalized"
 
     def to_wire(self) -> dict[str, Any]:
         return {
@@ -939,8 +941,72 @@ class QwenInterventionSiteSpecModel(StrictBase):
         }
 
 
+class QwenPrefixSpanSpecModel(StrictBase):
+    bank: StrictStr
+    token_ids: list[StrictInt]
+
+    def to_wire(self) -> dict[str, Any]:
+        if not self.token_ids:
+            raise ValueError("QwenPrefixSpanSpec.token_ids must not be empty")
+        return {
+            "bank": _parse_and_reemit_bank(self.bank),
+            "token_ids": [int(t) for t in self.token_ids],
+        }
+
+
+class QwenPinDisabledModel(StrictBase):
+    mode: Literal["disabled"]
+
+    def to_wire(self) -> dict[str, Any]:
+        return {"mode": "disabled"}
+
+
+class QwenPinSqlUserPromptModel(StrictBase):
+    mode: Literal["sql_user_prompt"]
+    max_rank: StrictInt | None = None
+
+    def to_wire(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"mode": "sql_user_prompt"}
+        if self.max_rank is not None:
+            if self.max_rank < 1:
+                raise ValueError("max_rank must be >= 1")
+            out["max_rank"] = int(self.max_rank)
+        return out
+
+
+class QwenPinExplicitIndicesModel(StrictBase):
+    mode: Literal["explicit_indices"]
+    token_indices: list[StrictInt]
+    max_rank: StrictInt | None = None
+
+    def to_wire(self) -> dict[str, Any]:
+        if not self.token_indices:
+            raise ValueError("token_indices must not be empty")
+        out: dict[str, Any] = {
+            "mode": "explicit_indices",
+            "token_indices": [int(i) for i in self.token_indices],
+        }
+        if self.max_rank is not None:
+            if self.max_rank < 1:
+                raise ValueError("max_rank must be >= 1")
+            out["max_rank"] = int(self.max_rank)
+        return out
+
+
+QwenPinSubspaceUnion = Annotated[
+    Union[QwenPinDisabledModel, QwenPinSqlUserPromptModel, QwenPinExplicitIndicesModel],
+    Field(discriminator="mode"),
+]
+
+
 class QwenSiblingTurnSpecModel(StrictBase):
     prompt_token_ids: list[StrictInt]
+    prefix_kv_slot: StrictStr | None = None
+    prefix_spans: list[QwenPrefixSpanSpecModel] = Field(default_factory=list)
+    persist_lane_kv_slots: list[StrictStr | None] = Field(default_factory=list)
+    phase: RelayPhaseLiteral | None = None
+    grammar_spec: GrammarSpecUnion | None = None
+    pin_subspace: QwenPinSubspaceUnion | None = None
     max_new_tokens: StrictInt
     temperature: JsonNum = 0.0
     top_p: JsonNum = 1.0
@@ -966,6 +1032,21 @@ class QwenSiblingTurnSpecModel(StrictBase):
             "stop_token_ids": [int(t) for t in self.stop_token_ids],
             "bank": _parse_and_reemit_bank(self.bank),
         }
+        if self.prefix_kv_slot is not None:
+            out["prefix_kv_slot"] = banks._normalize_kv_slot_id(self.prefix_kv_slot)
+        if self.prefix_spans:
+            out["prefix_spans"] = [sp.to_wire() for sp in self.prefix_spans]
+        if self.persist_lane_kv_slots:
+            out["persist_lane_kv_slots"] = [
+                (banks._normalize_kv_slot_id(s) if s is not None else None)
+                for s in self.persist_lane_kv_slots
+            ]
+        if self.phase is not None:
+            out["phase"] = str(self.phase)
+        if self.grammar_spec is not None:
+            out["grammar_spec"] = self.grammar_spec.to_wire()
+        if self.pin_subspace is not None:
+            out["pin_subspace"] = self.pin_subspace.to_wire()
         if self.kv_slot is not None:
             out["kv_slot"] = banks._normalize_kv_slot_id(self.kv_slot)
         if self.capture_layers:
@@ -1172,6 +1253,55 @@ class ReqInspectBf16Forward(StrictBase):
             out["record_sidecar_out"] = str(self.record_sidecar_out)
         if self.return_layer_inputs_inline:
             out["return_layer_inputs_inline"] = True
+        return out
+
+
+class ReqVerifyCausalForkSwap(StrictBase):
+    op: Literal["verify_causal_fork_swap"]
+    layer_idx: StrictInt
+    prefix_a_ids: list[StrictInt]
+    prefix_b_ids: list[StrictInt]
+    same_as_a_donor_ids: list[StrictInt]
+    same_as_b_donor_ids: list[StrictInt]
+    action_a_token_ids: list[StrictInt]
+    action_b_token_ids: list[StrictInt]
+    action_window_len: StrictInt = 1
+    filler_window_positions_a: list[StrictInt] | None = None
+    filler_window_positions_b: list[StrictInt] | None = None
+    max_continuation_tokens: StrictInt = 16
+    stop_token_ids: list[StrictInt] = Field(default_factory=list)
+    temperature: JsonNum = 0.0
+    seed: StrictInt | None = None
+    alpha: JsonNum = 1.0
+    bank: StrictStr = "Base"
+    donor_bank: StrictStr | None = None
+
+    def to_wire(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "op": "verify_causal_fork_swap",
+            "layer_idx": int(self.layer_idx),
+            "prefix_a_ids": [int(t) for t in self.prefix_a_ids],
+            "prefix_b_ids": [int(t) for t in self.prefix_b_ids],
+            "same_as_a_donor_ids": [int(t) for t in self.same_as_a_donor_ids],
+            "same_as_b_donor_ids": [int(t) for t in self.same_as_b_donor_ids],
+            "action_a_token_ids": [int(t) for t in self.action_a_token_ids],
+            "action_b_token_ids": [int(t) for t in self.action_b_token_ids],
+            "action_window_len": int(self.action_window_len),
+            "max_continuation_tokens": int(self.max_continuation_tokens),
+            "temperature": float(self.temperature),
+            "alpha": float(self.alpha),
+            "bank": _parse_and_reemit_bank(self.bank),
+        }
+        if self.filler_window_positions_a is not None:
+            out["filler_window_positions_a"] = [int(i) for i in self.filler_window_positions_a]
+        if self.filler_window_positions_b is not None:
+            out["filler_window_positions_b"] = [int(i) for i in self.filler_window_positions_b]
+        if self.stop_token_ids:
+            out["stop_token_ids"] = [int(t) for t in self.stop_token_ids]
+        if self.seed is not None:
+            out["seed"] = int(self.seed)
+        if self.donor_bank is not None:
+            out["donor_bank"] = _parse_and_reemit_bank(self.donor_bank)
         return out
 
 
@@ -1394,6 +1524,7 @@ WorkerRequestAdapter = TypeAdapter(
             ReqGenerateRawTokens,
             ReqGenerateRawTokensBatch,
             ReqInspectBf16Forward,
+            ReqVerifyCausalForkSwap,
             ReqReplayFromSnapshot,
             ReqReplayDeflatedTurn,
             ReqSpliceKvSlot,
@@ -2029,6 +2160,7 @@ class QwenSiblingOutcomeModel(StrictBase):
     text: StrictStr = ""
     stop_reason: GenerationStopReasonModel
     stem_token_count: StrictInt = 0
+    persisted_kv_slot: StrictStr | None = None
 
     def to_wire(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -2040,6 +2172,8 @@ class QwenSiblingOutcomeModel(StrictBase):
         }
         if self.is_unperturbed_reference:
             out["is_unperturbed_reference"] = True
+        if self.persisted_kv_slot is not None:
+            out["persisted_kv_slot"] = banks._normalize_kv_slot_id(self.persisted_kv_slot)
         return out
 
 
@@ -2070,6 +2204,10 @@ class RespGeneratedDeflatedSiblings(StrictBase):
     basis_rank: StrictInt
     shared_prefix_seq_len: StrictInt
     max_pairwise_whitened_abs_cos: JsonNum
+    pin_subspace_rank: StrictInt | None = None
+    pin_token_indices: list[StrictInt] = Field(default_factory=list)
+    max_pin_basis_abs_cos: JsonNum | None = None
+    persisted_kv_slots: list[StrictStr | None] = Field(default_factory=list)
     discovery_arm: Literal["deflated", "random", "sham_deflate"] = "deflated"
     basis_safetensors_path: StrictStr | None = None
     basis_sha256: StrictStr | None = None
@@ -2092,6 +2230,17 @@ class RespGeneratedDeflatedSiblings(StrictBase):
                 "shared_prefix_seq_len": int(self.shared_prefix_seq_len),
                 "max_pairwise_whitened_abs_cos": float(self.max_pairwise_whitened_abs_cos),
             }
+            if self.pin_subspace_rank is not None:
+                out["pin_subspace_rank"] = int(self.pin_subspace_rank)
+            if self.pin_token_indices:
+                out["pin_token_indices"] = [int(i) for i in self.pin_token_indices]
+            if self.max_pin_basis_abs_cos is not None:
+                out["max_pin_basis_abs_cos"] = float(self.max_pin_basis_abs_cos)
+            if self.persisted_kv_slots:
+                out["persisted_kv_slots"] = [
+                    (banks._normalize_kv_slot_id(s) if s is not None else None)
+                    for s in self.persisted_kv_slots
+                ]
             if self.pairwise_cursors:
                 out["pairwise_cursors"] = [p.to_wire() for p in self.pairwise_cursors]
             if self.basis_safetensors_path is not None:
@@ -2227,6 +2376,69 @@ class RespInspectedBf16Forward(StrictBase):
             "full_logits_sha256": str(self.full_logits_sha256),
             "full_logits_linf": float(self.full_logits_linf),
             "argmax_token_id": int(self.argmax_token_id),
+        }
+
+
+class CausalSwapArmWireResultModel(StrictBase):
+    arm_name: StrictStr
+    next_action_margin: JsonNum
+    margin_shift_vs_stock: JsonNum
+    next_action_argmax_id: StrictInt
+    perturbation_l2_norm: JsonNum
+    emitted_token_ids: list[StrictInt] = Field(default_factory=list)
+    stop_reason: GenerationStopReasonModel
+    forced_first_action_tail_ids: list[StrictInt] = Field(default_factory=list)
+    forced_tail_matches_stock: StrictBool
+
+    def to_wire(self) -> dict[str, Any]:
+        return {
+            "arm_name": str(self.arm_name),
+            "next_action_margin": float(self.next_action_margin),
+            "margin_shift_vs_stock": float(self.margin_shift_vs_stock),
+            "next_action_argmax_id": int(self.next_action_argmax_id),
+            "perturbation_l2_norm": float(self.perturbation_l2_norm),
+            "emitted_token_ids": [int(t) for t in self.emitted_token_ids],
+            "stop_reason": self.stop_reason.model_dump(),
+            "forced_first_action_tail_ids": [int(t) for t in self.forced_first_action_tail_ids],
+            "forced_tail_matches_stock": bool(self.forced_tail_matches_stock),
+        }
+
+
+class DirectionalDonorSwapWireSummaryModel(StrictBase):
+    direction_label: StrictStr
+    layer_idx: StrictInt
+    action_window_positions: list[StrictInt] = Field(default_factory=list)
+    filler_window_positions: list[StrictInt] = Field(default_factory=list)
+    stock_state_repeatable_max_abs_diff: JsonNum
+    arms: dict[StrictStr, CausalSwapArmWireResultModel] = Field(default_factory=dict)
+    causal_selectivity_passed: StrictBool
+
+    def to_wire(self) -> dict[str, Any]:
+        return {
+            "direction_label": str(self.direction_label),
+            "layer_idx": int(self.layer_idx),
+            "action_window_positions": [int(p) for p in self.action_window_positions],
+            "filler_window_positions": [int(p) for p in self.filler_window_positions],
+            "stock_state_repeatable_max_abs_diff": float(self.stock_state_repeatable_max_abs_diff),
+            "arms": {str(k): v.to_wire() for k, v in self.arms.items()},
+            "causal_selectivity_passed": bool(self.causal_selectivity_passed),
+        }
+
+
+class RespCausalForkSwapVerified(StrictBase):
+    status: Literal["causal_fork_swap_verified"]
+    layer_idx: StrictInt
+    is_verified_causal_fork: StrictBool
+    a_from_b: DirectionalDonorSwapWireSummaryModel
+    b_from_a: DirectionalDonorSwapWireSummaryModel
+
+    def to_wire(self) -> dict[str, Any]:
+        return {
+            "status": "causal_fork_swap_verified",
+            "layer_idx": int(self.layer_idx),
+            "is_verified_causal_fork": bool(self.is_verified_causal_fork),
+            "a_from_b": self.a_from_b.to_wire(),
+            "b_from_a": self.b_from_a.to_wire(),
         }
 
 
@@ -2401,6 +2613,7 @@ WorkerResponseAdapter = TypeAdapter(
             RespGeneratedRawTokens,
             RespGeneratedRawTokensBatch,
             RespInspectedBf16Forward,
+            RespCausalForkSwapVerified,
             RespReplayedFromSnapshot,
             RespReplayedDeflatedTurn,
             RespKvSlotSpliced,
@@ -3150,6 +3363,17 @@ fn arb_worker_request() -> BoxedStrategy<WorkerRequest> {
                 request: DeflatedSiblingsWireRequest::Qwen(QwenDeflatedSiblingsRequest {
                     qwen_turn: QwenSiblingTurnSpec {
                         prompt_token_ids,
+                        prefix_kv_slot: Some(KvSlotId::new("sql_prefix_snap")),
+                        prefix_spans: vec![QwenPrefixSpanSpec {
+                            bank: CartridgeBank::OrientTrunk,
+                            token_ids: vec![7, 8],
+                        }],
+                        persist_lane_kv_slots: (0..k_siblings)
+                            .map(|idx| Some(format!("sql_lane_{idx}")))
+                            .collect(),
+                        phase: Some(RelayPhase::ThinkingBody),
+                        grammar_spec: None,
+                        pin_subspace: Some(QwenPinSubspaceSpec::SqlUserPrompt { max_rank: Some(4) }),
                         max_new_tokens: 16,
                         temperature: 0.5,
                         top_p: 1.0,
@@ -3240,6 +3464,29 @@ fn arb_worker_request() -> BoxedStrategy<WorkerRequest> {
                 record_sidecar_out: None,
                 return_layer_inputs_inline: false,
                 top_k_logits: 8,
+            },
+        }
+    });
+    let verify_causal_swap = proptest::collection::vec(1u32..151_936, 2..=4).prop_map(|prefix_a_ids| {
+        WorkerRequest::VerifyCausalForkSwap {
+            request: VerifyCausalForkSwapRequest {
+                layer_idx: 12,
+                prefix_b_ids: prefix_a_ids.clone(),
+                same_as_a_donor_ids: prefix_a_ids.clone(),
+                same_as_b_donor_ids: prefix_a_ids.clone(),
+                prefix_a_ids,
+                action_a_token_ids: vec![10, 20],
+                action_b_token_ids: vec![30, 40],
+                action_window_len: 1,
+                filler_window_positions_a: Some(vec![0]),
+                filler_window_positions_b: Some(vec![0]),
+                max_continuation_tokens: 8,
+                stop_token_ids: vec![151_645],
+                temperature: 0.0,
+                seed: Some(42),
+                alpha: 1.0,
+                bank: CartridgeBank::Base,
+                donor_bank: Some(CartridgeBank::OrientTrunk),
             },
         }
     });
@@ -3397,6 +3644,7 @@ fn arb_worker_request() -> BoxedStrategy<WorkerRequest> {
         gen_raw,
         gen_raw_batch,
         inspect_bf16,
+        verify_causal_swap,
         replay,
         replay_deflated,
         splice,
@@ -3711,6 +3959,7 @@ fn arb_worker_response() -> BoxedStrategy<WorkerResponse> {
                             text: "a".to_string(),
                             stop_reason: GenerationStopReason::StopToken { token_id: 151_645 },
                             stem_token_count: 2,
+                            persisted_kv_slot: Some("sql_lane_0".to_string()),
                         },
                         QwenSiblingLaneOutput {
                             lane_index: 1,
@@ -3719,6 +3968,7 @@ fn arb_worker_response() -> BoxedStrategy<WorkerResponse> {
                             text: "b".to_string(),
                             stop_reason: GenerationStopReason::LengthCapCensored,
                             stem_token_count: 2,
+                            persisted_kv_slot: None,
                         },
                     ],
                     rank_valid_mask: vec![true, false],
@@ -3726,6 +3976,10 @@ fn arb_worker_response() -> BoxedStrategy<WorkerResponse> {
                     basis_rank: 1,
                     shared_prefix_seq_len: 5,
                     max_pairwise_whitened_abs_cos: 0.25,
+                    pin_subspace_rank: Some(2),
+                    pin_token_indices: vec![1, 2],
+                    max_pin_basis_abs_cos: Some(0.0),
+                    persisted_kv_slots: vec![Some("sql_lane_0".to_string()), None],
                     basis_safetensors_path: None,
                     basis_sha256: None,
                     basis_blob_sha256: None,
@@ -3789,6 +4043,40 @@ fn arb_worker_response() -> BoxedStrategy<WorkerResponse> {
                 argmax_token_id: 42,
                 compute_dtype: None,
                 native_bf16_supported: None,
+            },
+        }
+    });
+    let causal_swap_resp = any::<bool>().prop_map(|is_verified_causal_fork| {
+        let mut arms = std::collections::BTreeMap::new();
+        arms.insert(
+            "stock".to_string(),
+            CausalSwapArmWireResult {
+                arm_name: "stock".to_string(),
+                next_action_margin: 2.5,
+                margin_shift_vs_stock: 0.0,
+                next_action_argmax_id: 10,
+                perturbation_l2_norm: 0.0,
+                emitted_token_ids: vec![10, 20],
+                stop_reason: GenerationStopReason::StopToken { token_id: 151_645 },
+                forced_first_action_tail_ids: vec![20],
+                forced_tail_matches_stock: true,
+            },
+        );
+        let mk_dir = |label: &str| DirectionalDonorSwapWireSummary {
+            direction_label: label.to_string(),
+            layer_idx: 12,
+            action_window_positions: vec![3],
+            filler_window_positions: vec![0],
+            stock_state_repeatable_max_abs_diff: 0.0,
+            arms: arms.clone(),
+            causal_selectivity_passed: is_verified_causal_fork,
+        };
+        WorkerResponse::CausalForkSwapVerified {
+            reply: VerifyCausalForkSwapReply {
+                layer_idx: 12,
+                is_verified_causal_fork,
+                a_from_b: mk_dir("recipient_A_from_donor_B"),
+                b_from_a: mk_dir("recipient_B_from_donor_A"),
             },
         }
     });
@@ -3933,6 +4221,7 @@ fn arb_worker_response() -> BoxedStrategy<WorkerResponse> {
         gen_raw_resp,
         gen_raw_batch_resp,
         inspected_bf16_resp,
+        causal_swap_resp,
         replayed,
         replayed_deflated,
         spliced,

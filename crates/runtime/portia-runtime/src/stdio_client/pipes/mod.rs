@@ -11,7 +11,8 @@ use super::protocol::{
     GeneratedRawTokensBatchOutcome, GeneratedRawTokensOutcome, GeneratedSpanOutcome,
     InactiveSlotsPagedOutcome, InspectedBf16ForwardOutcome, PrefillOutcome,
     ReplayedDeflatedTurnOutcome, ReplayedSnapshotOutcome, SampledTokenOutcome,
-    SpanBatchMemberOutcome, SplicedKvSlotOutcome, Visit48SidecarOutcome, WorkerRequest,
+    SpanBatchMemberOutcome, SplicedKvSlotOutcome, VerifiedCausalForkSwapOutcome,
+    Visit48SidecarOutcome, WorkerRequest,
     WorkerResponse, WorkerTransport,
 };
 use super::{session_ops::StdioTrace, StdioQwenWorkerClient};
@@ -26,7 +27,7 @@ use portia_core::relay::protocol::inkling_exo_isa::ExoDeflatedTurnInterventionSp
 use portia_core::relay::protocol::{
     DeflatedSiblingsWireReply, DeflatedSiblingsWireRequest, ExoIsaTurnRequestSpec,
     GenerateRawTokensBatchRequest, GenerateRawTokensRequest, InspectBf16ForwardRequest,
-    QwenDeflatedSiblingsRequest,
+    QwenDeflatedSiblingsRequest, VerifyCausalForkSwapRequest,
 };
 use portia_core::relay::{BankResolutionPolicy, RelayPhase};
 use portia_core::{
@@ -94,7 +95,8 @@ pub(super) fn effective_timeout_for_request(
         | WorkerRequest::ReloadCartridge { .. }
         | WorkerRequest::PageInactiveSlots { .. }
         | WorkerRequest::GenerateRawTokens { .. }
-        | WorkerRequest::InspectBf16Forward { .. } => base_timeout.max(Duration::from_secs(
+        | WorkerRequest::InspectBf16Forward { .. }
+        | WorkerRequest::VerifyCausalForkSwap { .. } => base_timeout.max(Duration::from_secs(
             DEFAULT_INKLING_CONTROL_RPC_TIMEOUT_SECS,
         )),
         WorkerRequest::RuntimeMetadata { include_installed_substrate: false }
@@ -477,6 +479,13 @@ impl SharedStdioWorkerHandle {
         request: InspectBf16ForwardRequest,
     ) -> Result<InspectedBf16ForwardOutcome> {
         <Self as WorkerTransport>::inspect_bf16_forward(self, request)
+    }
+
+    pub fn verify_causal_fork_swap(
+        &mut self,
+        request: VerifyCausalForkSwapRequest,
+    ) -> Result<VerifiedCausalForkSwapOutcome> {
+        <Self as WorkerTransport>::verify_causal_fork_swap(self, request)
     }
 
     pub fn set_trace_jsonl(&self, path: &Path) -> Result<()> {
