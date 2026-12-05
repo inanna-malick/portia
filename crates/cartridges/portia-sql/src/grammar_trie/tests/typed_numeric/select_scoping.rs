@@ -2020,3 +2020,106 @@ fn wide_post_from_requires_the_disclosed_table_even_when_its_fields_are_unknown(
         }
     }
 }
+
+
+/// Five disclosed relations stay in the wide frame with one qualifier bit per
+/// relation. A correlated subquery that redeclares a visible table must enter
+/// its FROM frame without multiplying Earley items: the inner frame masks
+/// inherited counters and counts local occurrences in bits `n..2*n`, so no
+/// `outer_shadow_entries` permutation runs on the subquery `FROM`.
+#[test]
+fn goldhill_wide_five_relation_subquery_stays_under_worker_item_limit() {
+    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
+    let schemas = vec![
+        TableSchema::new(
+            "client_workspaces_access_review_history",
+            vec![
+                col_pk("workspace_key", "INTEGER"),
+                col_nn("workspace_key_access_review_at_min", "TEXT"),
+            ],
+        ),
+        TableSchema::new(
+            "client_workspaces",
+            vec![
+                col_pk("workspace_key", "INTEGER"),
+                col_nn("workspace_slug", "TEXT"),
+            ],
+        ),
+        TableSchema::new(
+            "account_invoices",
+            vec![
+                col_pk("workspace_key", "INTEGER"),
+                col_nn("invoice_total", "INTEGER"),
+            ],
+        ),
+        TableSchema::new(
+            "client_workspace_members",
+            vec![
+                col_pk("workspace_key", "INTEGER"),
+                col_nn("member_email", "TEXT"),
+            ],
+        ),
+        TableSchema::new(
+            "account_ledger_entries",
+            vec![
+                col_pk("workspace_key", "INTEGER"),
+                col_nn("entry_amount", "INTEGER"),
+            ],
+        ),
+    ];
+    let accepted = "SELECT workspace_key, workspace_key_access_review_at_min FROM client_workspaces_access_review_history JOIN client_workspaces USING (workspace_key) JOIN account_invoices USING (workspace_key) WHERE workspace_key=(SELECT workspace_key FROM client_workspaces WHERE workspace_slug='Goldhill Labs');";
+    let outside = "SELECT workspace_key FROM client_workspaces JOIN account_invoices USING (workspace_key) WHERE account_ledger_entries.entry_amount = 1 AND workspace_key=(SELECT workspace_key FROM client_workspaces WHERE workspace_slug='Goldhill Labs');";
+    let inside = "SELECT workspace_key FROM client_workspaces JOIN account_invoices USING (workspace_key) WHERE workspace_key=(SELECT workspace_key FROM client_workspaces WHERE account_ledger_entries.entry_amount = 1);";
+    let limits = lark_bpe_proptest::worker_parser_limits();
+    let ceiling = limits.step_max_items;
+    for tier in [
+        ReadGrammarTier::StrictContextFree,
+        ReadGrammarTier::AnalyticalWithCteAndAliases,
+    ] {
+        let lark = extract_lark(specialize_portable_lark_for_schemas_with_tier(
+            &schemas,
+            "start: select_stmt \";\"",
+            Mode::Read,
+            SqlDialectKind::Sqlite,
+            &[],
+            None,
+            tier,
+        ));
+        eprintln!("{tier:?} five-relation wide grammar: {} bytes", lark.len());
+        let verifier = GrammarVerifier::with_limits(
+            synthetic_sql_tokenizer(),
+            GrammarUnderTest::Lark(lark),
+            limits.clone(),
+        )
+        .expect("compile the five-relation wide Lark");
+        let verdict = verifier
+            .verify_str_with_item_ceiling(accepted, ceiling)
+            .unwrap_or_else(|err| panic!("{tier:?} Goldhill Labs subquery: {err}"));
+        eprintln!("{tier:?} Goldhill Labs subquery: {verdict:?}");
+        assert!(verdict.is_accepted(), "{tier:?} Goldhill Labs subquery: {verdict:?}");
+        // The wide frame must stay far inside the worker budget, not just pass.
+        let quarter = ceiling / 4;
+        let tight = verifier
+            .verify_str_with_item_ceiling(accepted, quarter)
+            .unwrap_or_else(|err| panic!("{tier:?} Goldhill Labs subquery under {quarter} items: {err}"));
+        assert!(tight.is_accepted(), "{tier:?} Goldhill Labs subquery under {quarter} items: {tight:?}");
+        for sql in [outside, inside] {
+            let masked = verifier
+                .verify_str_with_item_ceiling(sql, ceiling)
+                .unwrap_or_else(|err| panic!("{tier:?} {sql}: {err}"));
+            eprintln!("{tier:?} {sql}: {masked:?}");
+            assert!(
+                !masked.is_accepted(),
+                "{tier:?} unjoined account_ledger_entries must stay masked: {sql}"
+            );
+        }
+    }
+    assert!(
+        crate::bind_sql_for_dialect(outside, SqlDialectKind::Sqlite, Some(&schemas)).is_err(),
+        "binder must reject the unjoined relation outside the subquery"
+    );
+    assert!(
+        crate::bind_sql_for_dialect(inside, SqlDialectKind::Sqlite, Some(&schemas)).is_err(),
+        "binder must reject the unjoined relation inside the subquery"
+    );
+}

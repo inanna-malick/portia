@@ -2,7 +2,9 @@
 //! Its pre-FROM field list still uses the catalog projection language.
 use super::super::super::scoped_rules::inherit_parameter;
 use super::super::{
-    analytical::joins::{Chain, Prefix, RequiredAlias, ScopedDeclarations, Sources},
+    analytical::joins::{
+        Chain, Prefix, RequiredAlias, ScopedDeclarations, Sources, INNER_OCCURRENCE_LIMIT,
+    },
     analytical::MAX_JOIN_HOPS,
     mealy_heads::emit_subquery_heads,
     CompiledReadRelationSpec, SubqueryBudget,
@@ -61,6 +63,16 @@ pub(in super::super) fn emit(
             |rule| rule.starts_with(&format!("{name}subq_from_")),
             |_| false,
         );
+        // The inner frame sees only the outer visible names: any enclosing
+        // projection, call or clause counter must not multiply inner states.
+        let visible = match relations.len() {
+            0 => "0".to_owned(),
+            n if n >= u64::BITS as usize => "bit_and(0xffffffffffffffff)".to_owned(),
+            n => format!("bit_and({:#x})", (1u64 << n) - 1),
+        };
+        // Occurrence counters fit above the visible names only while the
+        // Boolean-count and clause-grade fields stay clear.
+        let separate = 2 * relations.len() <= INNER_OCCURRENCE_LIMIT;
         for (kind, stem) in [
             ("scalar", "subquery_stmt"),
             ("exists", "exists_subquery_stmt"),
@@ -70,12 +82,22 @@ pub(in super::super) fn emit(
             } else {
                 String::new()
             };
-            let _ = writeln!(out, "pne_nested_{depth}{kind}::_: ( {name}{stem}::_{aliases} ) %if le(_, 0xffffffffffffffff)");
+            let _ = writeln!(out, "pne_nested_{depth}{kind}::_: ( {name}{stem}::{visible}{aliases} ) %if le(_, 0xffffffffffffffff)");
         }
 
         emit_endings(out, &name, "pne_", budget);
         for kind in ["sc", "agg", "grp"] {
             let final_rule = format!("{name}end_{kind}");
+            // Occurrence counters sit beside the visible names while the FROM is
+            // open. Mask them off before the clause tail sees the word, so every
+            // unqualified leaf keeps its exact single-bit owner.
+            let chain_end = if separate {
+                let masked = format!("{name}{kind}_visible");
+                let _ = writeln!(out, "{masked}::_: {final_rule}::{visible}");
+                masked
+            } else {
+                final_rule.clone()
+            };
             let source = format!("{name}source_{kind}");
             let first = Sources {
                 bare: true,
@@ -100,9 +122,10 @@ pub(in super::super) fn emit(
                     leading: 0,
                     constraint: &constraint,
                 },
-                Some(&final_rule),
+                Some(&chain_end),
                 ScopedDeclarations {
                     inherit_outer: true,
+                    inner_occurrences: separate,
                     ..Default::default()
                 },
             );
@@ -119,11 +142,16 @@ pub(in super::super) fn emit(
             // The first local table can always be redeclared. Only the
             // subsequent joins may need to reclaim an enclosing name.
             // Avoid exploring the power set of a deeply nested outer frame.
-            let next =
-                outer_shadow_entries(out, &format!("{name}{kind}"), &next, relations.len(), MAX_JOIN_HOPS);
+            // A separated frame needs no shadow walk: inherited names stay
+            // visible while local occurrences count in their own bits.
+            let next = if separate {
+                next
+            } else {
+                outer_shadow_entries(out, &format!("{name}{kind}"), &next, relations.len(), MAX_JOIN_HOPS)
+            };
             let _ = writeln!(
                 out,
-                "{name}subq_from_{kind}::_: K_FROM {next}::_ %if le(_, 0xffffffffffffffff)"
+                "{name}subq_from_{kind}::_: K_FROM {next}::{visible} %if le(_, 0xffffffffffffffff)"
             );
         }
     }

@@ -104,3 +104,5 @@ grammar accepts whatever the SQL binder accepts. Never mask a query the binder
 accepts, because the binder runs before SQLite and rejects the bad refs anyway.
 `physical_using_keys_keep_native_guards_distinct_at_capacity` pins the 56-bit
 key ceiling; the six-relation scoped tests pin the deferral behaviour.
+
+Wide inner SELECTs mask inherited counters at their FROM boundary and count local JOIN occurrences in bits `n..2*n`, so `outer_shadow_entries` is skipped for up to 26 relations.

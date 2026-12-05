@@ -37,12 +37,26 @@ pub(in super::super) struct ScopedDeclarations<'a> {
     pub later: Option<&'a str>,
     pub inherit_outer: bool,
     pub exhausted: Option<usize>,
+    /// A wide inner frame keeps its own occurrence counters above the visible
+    /// names, so an inherited outer name never blocks a local redeclaration.
+    pub inner_occurrences: bool,
 }
+
+/// Highest bit the inner occurrence counters may reach: the frame Boolean
+/// counts occupy 52..58 and shared USING grades occupy 60..64.
+pub(in super::super) const INNER_OCCURRENCE_LIMIT: usize = 52;
 
 impl ScopedDeclarations<'_> {
     fn tracks_occurrences(self, n: usize) -> bool {
         // Inherited USING sources reserve the high four bits for clause grades.
         3 * n <= if self.inherit_outer { 60 } else { 64 }
+    }
+
+    /// Bits `n..2*n` count locally declared names. They stay below the Boolean
+    /// count and clause-grade fields, so an inner frame can redeclare an
+    /// inherited name without clearing the enclosing bit first.
+    fn separates_occurrences(self, n: usize) -> bool {
+        self.inner_occurrences && n != 0 && 2 * n <= INNER_OCCURRENCE_LIMIT
     }
 }
 
@@ -137,9 +151,14 @@ impl Chain<'_> {
         declarations: ScopedDeclarations<'_>,
     ) {
         let tracked = self.later.aliased && declarations.tracks_occurrences(relations.len());
+        let separate = declarations.separates_occurrences(relations.len());
         let first_word = |i: usize, bare: bool| {
             let visible = u64::from(bare) << i;
-            let once = if tracked { 1u64 << (relations.len() + i) } else { 0 };
+            let once = if (tracked || (separate && bare)) && relations.len() + i < u64::BITS as usize {
+                1u64 << (relations.len() + i)
+            } else {
+                0
+            };
             let bits = visible | once;
             if declarations.inherit_outer {
                 if bits == 0 { "_".into() } else { format!("bit_or({bits:#x})") }
@@ -269,6 +288,7 @@ impl Chain<'_> {
         declarations: ScopedDeclarations<'_>,
     ) {
         let tracked = self.later.aliased && declarations.tracks_occurrences(relations.len());
+        let separate = declarations.separates_occurrences(relations.len());
         let constraint = if hop <= prefix.leading {
             prefix.constraint
         } else {
@@ -370,16 +390,28 @@ impl Chain<'_> {
                                 };
                                 arms.push(format!("( {tbl} {after} ) %if {guard}"));
                             }
-                        } else if let Some(after) = &scoped {
-                            arms.push(format!(
-                                "( {tbl} {after}::set_bit({index}) ) %if bit_clear({index})"
-                            ));
                         } else {
-                            let more = successor
-                                .as_ref()
-                                .map(|next| format!("{next}::set_bit({index})"))
-                                .unwrap_or_default();
-                            arms.push(format!("( {tbl} {tail}{more} ) %if bit_clear({index})"));
+                            // A separated frame counts its own declarations in
+                            // bits `n..2*n` while the visible bit stays
+                            // idempotent, so inherited names never collide.
+                            let (guard, update) = if separate {
+                                let once = relations.len() + index;
+                                (
+                                    format!("bit_clear({once})"),
+                                    format!("bit_or({:#x})", (1u64 << index) | (1u64 << once)),
+                                )
+                            } else {
+                                (format!("bit_clear({index})"), format!("set_bit({index})"))
+                            };
+                            if let Some(after) = &scoped {
+                                arms.push(format!("( {tbl} {after}::{update} ) %if {guard}"));
+                            } else {
+                                let more = successor
+                                    .as_ref()
+                                    .map(|next| format!("{next}::{update}"))
+                                    .unwrap_or_default();
+                                arms.push(format!("( {tbl} {tail}{more} ) %if {guard}"));
+                            }
                         }
                     }
                 } else {
@@ -402,6 +434,10 @@ impl Chain<'_> {
             || relations.len() > u64::BITS as usize
         {
             "le(_, 0xffffffffffffffff)".to_owned()
+        } else if separate {
+            // Another JOIN stays possible while a local occurrence is open.
+            let full = u64::MAX >> (u64::BITS as usize - relations.len());
+            format!("ne([{}:{}], {full:#x})", relations.len(), 2 * relations.len())
         } else if tracked || declarations.exhausted.is_some() || prefix.first_unread.is_some_and(|first| hop <= first) {
             let alternatives: Vec<_> = relations
                 .iter()
