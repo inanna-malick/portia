@@ -224,7 +224,7 @@ pub struct OracleDecision {
     entry: CaptureEntry,
     variant: CalibrationTrajectoryVariant,
     pub(super) reference_step: usize,
-    rule: EpistemicRuleTag,
+    pub(in crate::nursery_cmd) rule: EpistemicRuleTag,
     pub(super) warranted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     epistemic: Option<EpistemicReading>,

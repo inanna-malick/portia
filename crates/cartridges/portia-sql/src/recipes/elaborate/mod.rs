@@ -377,6 +377,12 @@ pub(super) fn build_sql_scale_circuit(
                 bus.stamp(EpistemicAxis::Provenance, mint_det_locus(), theta_ribbon)
                     .named("stamp_toolobs_schema_provenance"),
             );
+            // The read projection inhibits the Boundary channel, so the tool observation
+            // must stamp it at the same site as the provenance stamp.
+            toolobs_leaves.push(
+                bus.stamp(EpistemicAxis::Boundary, mint_det_locus(), theta_ribbon)
+                    .named("stamp_toolobs_boundary_inhibition"),
+            );
         }
         if let Some(dn) = deltanet_observation.filter(|d| d.enabled) {
             let actuation = if dn.rank_by_idle_alpha {
@@ -559,7 +565,7 @@ pub(super) fn build_sql_scale_circuit(
                 if let Some((ref bus, verif_w)) = sql_epistemic_bus {
                     let read_bus_leaf = bus
                         .try_read(
-                            EpistemicAxis::Provenance - verif_w * EpistemicAxis::Verification,
+                            fk_query::sql_fk_boundary_inhibited_projection(0.35, verif_w)?,
                             mint_det_locus(),
                             theta_ribbon,
                         )?

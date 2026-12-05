@@ -5,7 +5,7 @@ use super::{DecisionTape, OperationalTape};
 use anyhow::{ensure, Context, Result};
 use portia_compiler::{cartridge_compile::gpu_fit::EvidenceRole, lowering::CaptureBankSpan};
 use portia_core::{CartridgeBank, Mode, PrefillSegmentKind};
-use portia_sql::recipes::{ClipboardPulse, SqlMeasurementDuty as D};
+use portia_sql::recipes::{eyelid_disposition, ClipboardPulse, EyelidDisposition, SqlMeasurementDuty as D};
 
 type Prefix = Vec<CaptureBankSpan>;
 
@@ -119,6 +119,51 @@ impl OperationalTape {
                 Bg,
                 self.turn_prefix(turn, 3, lo + (hi - lo) / 2)?,
             );
+        }
+        // The habit eyelid closes on the router token itself; the disposition is the
+        // same predicate the reader gates on, so the two polarities stay disjoint.
+        event(
+            D::GqaHabitRelease,
+            match eyelid_disposition(decision.rule) {
+                EyelidDisposition::CloseHabitHeads => Pos,
+                EyelidDisposition::KeepOpen => Neg,
+            },
+            at.clone(),
+        );
+        if hi > lo + 1 {
+            event(
+                D::GqaHabitRelease,
+                Bg,
+                self.turn_prefix(turn, 3, lo + (hi - lo) / 2)?,
+            );
+        }
+        // Parrot heads copy the parent `Plan:` line: a plan re-stated from ancestry is
+        // the copy arm, while a first-turn plan with no prior `Plan:` is the clean arm.
+        let plan_span = self.spans.get(turn.turn[2]).context("missing ModePlan span")?;
+        if plan_span.requested_bank == CartridgeBank::ModePlan(decision.expected_mode)
+            && !plan_span.token_ids.is_empty()
+        {
+            let restated = self.ancestry(Some(turn.history))?.into_iter().any(|i| {
+                matches!(
+                    self.spans[self.prefixes[i].span].requested_bank,
+                    CartridgeBank::ModePlan(_)
+                )
+            });
+            let cloak = D::ModePlanParrotCloak {
+                mode: decision.expected_mode,
+            };
+            event(
+                cloak.clone(),
+                if restated { Pos } else { Neg },
+                self.turn_prefix(turn, 2, 1)?,
+            );
+            if plan_span.token_ids.len() > 2 {
+                event(
+                    cloak,
+                    Bg,
+                    self.turn_prefix(turn, 2, plan_span.token_ids.len() - 1)?,
+                );
+            }
         }
         if let Some(prev) = self
             .prefixes

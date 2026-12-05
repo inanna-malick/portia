@@ -338,6 +338,27 @@ fn enroll_cold_entry(
     Ok(())
 }
 
+/// Optional native SQL stages (`ToolObservationBoundary`, `GqaHabitRelease` and
+/// `ModePlanParrotCloak`) register only when both `Fit` and `Guard` fold carry a
+/// positive and a negative physical cursor. Sparse fixtures therefore leave the
+/// optional organs unregistered instead of fitting them against an empty contrast.
+fn native_stage_support(
+    ids: &[usize],
+    tapes: &[portia_compiler::lowering::CaptureHistory],
+) -> bool {
+    use portia_compiler::cartridge_compile::gpu_fit::EvidenceFold;
+    [EvidenceFold::Fit, EvidenceFold::Guard]
+        .into_iter()
+        .all(|fold| {
+            [EvidenceRole::Positive, EvidenceRole::Negative]
+                .into_iter()
+                .all(|role| {
+                    ids.iter()
+                        .any(|&id| tapes.get(id).is_some_and(|h| h.fold == fold && h.role == role))
+                })
+        })
+}
+
 pub(in crate::nursery_cmd::oracle_capture) fn bind(
     plan: &LoweredSqlCircuitPlan,
     evidence: &mut FitEvidence,
@@ -395,7 +416,24 @@ pub(in crate::nursery_cmd::oracle_capture) fn bind(
     // Transformer directions from the observed continuation compete only on genuinely
     // inhabited physical stages. The stage planner will read these prefixes at the winning site.
     for (leaf,ids) in &evidence.physical_histories.native_cursors {
-        if !evidence.post_think_readouts.contains_key(leaf) && !evidence.physical_histories.entry_headwinds.contains_key(leaf) {continue;}
+        let optional = matches!(
+            authored
+                .iter()
+                .find(|a| a.scoped == *leaf)
+                .and_then(|a| a.duty.as_ref()),
+            Some(&SqlMeasurementDuty::ToolObservationBoundary)
+                | Some(&SqlMeasurementDuty::GqaHabitRelease)
+                | Some(&SqlMeasurementDuty::ModePlanParrotCloak { .. })
+        );
+        let supported = if optional {
+            native_stage_support(ids, &evidence.physical_histories.tapes)
+        } else {
+            evidence.post_think_readouts.contains_key(leaf)
+                || evidence.physical_histories.entry_headwinds.contains_key(leaf)
+        };
+        if !supported {
+            continue;
+        }
         ensure!(!evidence.stages.contains_key(leaf),"duplicate native PostThink observation");
         let mut rows=Vec::new();let mut origins=Vec::new();
         for &id in ids {
@@ -595,5 +633,49 @@ mod cold_entry_tests {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod native_stage_support_tests {
+    use super::*;
+    use portia_compiler::cartridge_compile::gpu_fit::EvidenceFold;
+    use portia_compiler::lowering::CaptureHistory;
+
+    fn tape(world: &str, fold: EvidenceFold, role: EvidenceRole) -> CaptureHistory {
+        CaptureHistory {
+            intervention: None,
+            world_id: world.to_owned(),
+            pack: "journal".to_owned(),
+            fold,
+            role,
+            spans: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn optional_native_stages_need_pos_and_neg_cursors_in_both_folds() {
+        let tapes = [
+            tape("fit-pos", EvidenceFold::Fit, EvidenceRole::Positive),
+            tape("fit-neg", EvidenceFold::Fit, EvidenceRole::Negative),
+            tape("guard-pos", EvidenceFold::Guard, EvidenceRole::Positive),
+            tape("guard-neg", EvidenceFold::Guard, EvidenceRole::Negative),
+        ];
+        for duty in [
+            SqlMeasurementDuty::ToolObservationBoundary,
+            SqlMeasurementDuty::GqaHabitRelease,
+            SqlMeasurementDuty::ModePlanParrotCloak { mode: portia_core::Mode::Write },
+        ] {
+            assert!(matches!(
+                Some(&duty),
+                Some(&SqlMeasurementDuty::ToolObservationBoundary)
+                    | Some(&SqlMeasurementDuty::GqaHabitRelease)
+                    | Some(&SqlMeasurementDuty::ModePlanParrotCloak { .. })
+            ));
+            assert!(native_stage_support(&[0, 1, 2, 3], &tapes));
+            assert!(!native_stage_support(&[0, 1], &tapes));
+            assert!(!native_stage_support(&[0, 2], &tapes));
+            assert!(!native_stage_support(&[], &tapes));
+        }
     }
 }

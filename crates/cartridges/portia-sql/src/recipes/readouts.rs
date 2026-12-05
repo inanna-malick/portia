@@ -282,7 +282,7 @@ pub(super) fn shared_gqa_habit_unblend_plan(scale_tier: ModelScaleTier) -> GqaHa
         base_eyelid_amp: 12.75,
         rules_by_disposition,
         auto_rank_copy_heads: true,
-        cloak_mode_plan: false,
+        cloak_mode_plan: true,
     }
 }
 

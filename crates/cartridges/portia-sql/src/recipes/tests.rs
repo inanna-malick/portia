@@ -675,31 +675,25 @@ fn bounded_placement_follows_scoped_twin_readers_and_bank_specific_motors() {
 
 
 #[test]
-fn mode_plan_parrot_cloak_defaults_off_and_toggles_cleanly() {
+fn mode_plan_parrot_cloak_defaults_on_and_toggles_cleanly() {
     let plan = test_plan(Some("Qwen/Qwen3.5-0.8B-Base"), 1024, Some(15), 22, None).unwrap();
     let recipe: &SqlRecipe = &plan;
-    assert!(
-        !recipe
-            .gqa_habit_unblend
-            .as_ref()
-            .unwrap()
-            .cloak_mode_plan
-    );
-    assert!(
-        !recipe
-            .native_measurement_duties()
-            .iter()
-            .any(|d| matches!(d.duty, Some(SqlMeasurementDuty::ModePlanParrotCloak { .. })))
-    );
-
-    let cloaked = recipe.clone().with_cloak_mode_plan(true).unwrap();
-    assert!(cloaked.gqa_habit_unblend.as_ref().unwrap().cloak_mode_plan);
-    let cloak_duties = cloaked
+    assert!(recipe.gqa_habit_unblend.as_ref().unwrap().cloak_mode_plan);
+    let cloak_duties = recipe
         .native_measurement_duties()
         .into_iter()
         .filter(|d| matches!(d.duty, Some(SqlMeasurementDuty::ModePlanParrotCloak { .. })))
         .count();
     assert_eq!(cloak_duties, Mode::ALL.len());
+
+    let uncloaked = recipe.clone().with_cloak_mode_plan(false).unwrap();
+    assert!(!uncloaked.gqa_habit_unblend.as_ref().unwrap().cloak_mode_plan);
+    assert!(
+        !uncloaked
+            .native_measurement_duties()
+            .iter()
+            .any(|d| matches!(d.duty, Some(SqlMeasurementDuty::ModePlanParrotCloak { .. })))
+    );
 }
 
 #[test]

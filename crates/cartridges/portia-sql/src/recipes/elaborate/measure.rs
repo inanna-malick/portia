@@ -35,6 +35,7 @@ pub enum SqlMeasurementDuty {
     SelectIdentifierQuery,
     VerifiedPlanStamp,
     ToolSchemaProvenance,
+    ToolBoundaryStamp,
     ReadSchemaProvenance,
     ToolObservationBoundary,
     GqaHabitRelease,
@@ -80,6 +81,10 @@ impl SqlRecipe {
             (
                 "stamp_toolobs_schema_provenance".into(),
                 D::ToolSchemaProvenance,
+            ),
+            (
+                "stamp_toolobs_boundary_inhibition".into(),
+                D::ToolBoundaryStamp,
             ),
             (
                 "read_full_select_schema_epistemic_bus".into(),
