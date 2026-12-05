@@ -376,6 +376,8 @@ class _KvSlotLifecycle:
                 removed.session_token_banks.clear()
             removed.last_step_token_ids.clear()
             removed.last_captured_layers.clear()
+            if isinstance(getattr(removed, "_pin_subspace_cache", None), dict):
+                removed._pin_subspace_cache.clear()
             return True
         return False
 
@@ -403,6 +405,8 @@ class _KvSlotLifecycle:
             slot.kv_banks_sha256 = None
             slot.active_ll_matcher = None
             slot.active_grammar_span_key = None
+            if isinstance(getattr(slot, "_pin_subspace_cache", None), dict):
+                slot._pin_subspace_cache.clear()
 
     def _release_accelerator_cache(self) -> None:
         gc.collect()

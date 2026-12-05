@@ -105,11 +105,26 @@ impl RelayMachine<QwenChatMlProtocol> {
         self.record_thinking_piece(token_ids, span_text, false)
     }
 
-    pub(super) fn step_router_mode_token(
+    /// Record a 1-or-more-BPE `ModeLabel` span under [`CartridgeBank::OrientTrunk`].
+    pub fn step_router_mode_span(
         &mut self,
-        token_id: u32,
+        token_ids: Vec<u32>,
         token_piece: &str,
     ) -> Result<PenSpanRecord, CoreProtocolError> {
+        if self.state.phase != RelayPhase::ModeLabel {
+            return Err(CoreProtocolError::SinglePenViolation {
+                step: self.state.spans.len(),
+                detail: format!(
+                    "step_router_mode_span called in phase {:?} (expected ModeLabel)",
+                    self.state.phase
+                ),
+            });
+        }
+        if token_ids.is_empty() {
+            return Err(CoreProtocolError::BoundaryViolation(
+                "ModeLabel span requires at least one token ID".to_string(),
+            ));
+        }
         let mut candidate = self.state.mode_buf.clone();
         candidate.push_str(token_piece);
         let orient_bank = self.resolve_bank(CartridgeBank::OrientTrunk);
@@ -144,18 +159,41 @@ impl RelayMachine<QwenChatMlProtocol> {
             producer_bank: Some(orient_bank),
             consumer_bank,
             text: token_piece.to_string(),
-            token_ids: vec![token_id],
+            token_ids,
         };
         self.state.full_wire_text.push_str(token_piece);
         self.state.spans.push(record.clone());
         Ok(record)
     }
 
-    pub(super) fn step_payload_plan_token(
+    pub(super) fn step_router_mode_token(
         &mut self,
         token_id: u32,
         token_piece: &str,
     ) -> Result<PenSpanRecord, CoreProtocolError> {
+        self.step_router_mode_span(vec![token_id], token_piece)
+    }
+
+    /// Record a 1-or-more-BPE `PlanBody` span under [`CartridgeBank::ModePlan`].
+    pub fn step_payload_plan_span(
+        &mut self,
+        token_ids: Vec<u32>,
+        token_piece: &str,
+    ) -> Result<PenSpanRecord, CoreProtocolError> {
+        if self.state.phase != RelayPhase::PlanBody {
+            return Err(CoreProtocolError::SinglePenViolation {
+                step: self.state.spans.len(),
+                detail: format!(
+                    "step_payload_plan_span called in phase {:?} (expected PlanBody)",
+                    self.state.phase
+                ),
+            });
+        }
+        if token_ids.is_empty() {
+            return Err(CoreProtocolError::BoundaryViolation(
+                "PlanBody span requires at least one token ID".to_string(),
+            ));
+        }
         let mode = self
             .state
             .selected_mode
@@ -187,7 +225,7 @@ impl RelayMachine<QwenChatMlProtocol> {
                 producer_bank: Some(bank),
                 consumer_bank: bank,
                 text: token_piece.to_string(),
-                token_ids: vec![token_id],
+                token_ids,
             };
             self.state.full_wire_text.push_str(token_piece);
             self.state.spans.push(record.clone());
@@ -210,11 +248,19 @@ impl RelayMachine<QwenChatMlProtocol> {
             producer_bank: Some(bank),
             consumer_bank: bank,
             text: token_piece.to_string(),
-            token_ids: vec![token_id],
+            token_ids,
         };
         self.state.full_wire_text.push_str(token_piece);
         self.state.spans.push(record.clone());
         Ok(record)
+    }
+
+    pub(super) fn step_payload_plan_token(
+        &mut self,
+        token_id: u32,
+        token_piece: &str,
+    ) -> Result<PenSpanRecord, CoreProtocolError> {
+        self.step_payload_plan_span(vec![token_id], token_piece)
     }
 
     pub(super) fn step_payload_body_token(

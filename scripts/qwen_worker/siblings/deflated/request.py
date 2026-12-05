@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Any
 import torch
 
+from worker_common.deflation import compute_sigma_factors
 from .. import deflated as _pkg
 from .prefix_and_pin import _PinRequestSpec
 
@@ -199,6 +200,13 @@ def _prepare_siblings(engine: Any, req: dict[str, Any]) -> _SiblingPlan:
             st_path = blob_store.require_path(str(blob_sha).strip())
         exp_sha = w_ref.get("sha256") or w_ref.get("artifact_sha256") or blob_sha
         spec_sha16 = w_ref.get("spec_sha16")
+        raw_outliers = w_ref.get("outlier_coords")
+        raw_retained = w_ref.get("retained_coords")
+        has_override_mask = raw_outliers is not None or raw_retained is not None
+        if has_override_mask:
+            keep_mask = _pkg.build_retained_keep_mask(
+                d_model, outlier_coords=raw_outliers, retained_coords=raw_retained, device=dev
+            )
         if st_path is not None and str(st_path).strip():
             cached = _pkg.load_deflation_safetensors_cached(
                 st_path,
@@ -208,13 +216,30 @@ def _prepare_siblings(engine: Any, req: dict[str, Any]) -> _SiblingPlan:
             )
             if cached.mu_bg is not None:
                 mu_bg = cached.mu_bg.to(device=dev, dtype=_pkg.torch.float64)
+            if cached.retained_mask is not None and not has_override_mask:
+                keep_mask = cached.retained_mask.to(device=dev, dtype=_pkg.torch.float64)
             if cached.sigma_inv_sqrt is not None:
                 sigma_inv_sqrt = cached.sigma_inv_sqrt.to(device=dev, dtype=_pkg.torch.float64)
             if cached.sigma_sqrt is not None:
                 sigma_sqrt = cached.sigma_sqrt.to(device=dev, dtype=_pkg.torch.float64)
             sigma_inv_is_identity = cached.sigma_inv_is_identity
-            if cached.retained_mask is not None:
-                keep_mask = cached.retained_mask.to(device=dev, dtype=_pkg.torch.float64)
+            cached_mask = (
+                cached.factor_keep_mask.to(device=dev, dtype=_pkg.torch.float64)
+                if cached.factor_keep_mask is not None
+                else _pkg.build_retained_keep_mask(d_model, device=dev)
+            )
+            if not sigma_inv_is_identity and not bool(_pkg.torch.equal(keep_mask > 0.5, cached_mask > 0.5)):
+                if cached.sigma_inv is not None:
+                    prec_src = cached.sigma_inv.to(device=dev, dtype=_pkg.torch.float64)
+                    sigma_inv_sqrt, sigma_sqrt, sigma_inv_is_identity = compute_sigma_factors(
+                        prec_src, keep_mask=keep_mask
+                    )
+                elif cached.sigma_inv_sqrt is not None:
+                    w0 = cached.sigma_inv_sqrt.to(device=dev, dtype=_pkg.torch.float64)
+                    prec_src = (w0 * w0) if w0.ndim == 1 else (w0.T @ w0)
+                    sigma_inv_sqrt, sigma_sqrt, sigma_inv_is_identity = compute_sigma_factors(
+                        prec_src, keep_mask=keep_mask
+                    )
             if int(cached.basis.shape[0]) > 0:
                 valid_prior_rows = [
                     cached.basis[i]
@@ -226,12 +251,6 @@ def _prepare_siblings(engine: Any, req: dict[str, Any]) -> _SiblingPlan:
                         _pkg.torch.stack(valid_prior_rows, dim=0).to(device=dev, dtype=_pkg.torch.float64),
                         keep_mask=keep_mask,
                     )
-        raw_outliers = w_ref.get("outlier_coords")
-        raw_retained = w_ref.get("retained_coords")
-        if raw_outliers is not None or raw_retained is not None:
-            keep_mask = _pkg.build_retained_keep_mask(
-                d_model, outlier_coords=raw_outliers, retained_coords=raw_retained, device=dev
-            )
 
     spike_clip = req.get("trim_rms_clip", None)
     rank_tol = float(req.get("rank_tol", 1e-8))

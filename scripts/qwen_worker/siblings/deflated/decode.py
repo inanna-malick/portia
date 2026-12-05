@@ -227,8 +227,11 @@ def _decode_siblings(engine: Any, plan: _SiblingPlan) -> _LaneObservations:
                     else:
                         tc = t
                     row_post = tc[0, -1, :].detach()
+                    row_cpu = row_post.float().cpu()
                     last_captured_vec.clear()
-                    last_captured_vec.append(row_post.float().cpu())
+                    last_captured_vec.append(row_cpu)
+                    if plan.site_layer in cap_sink_a and plan.hook_point == "pre_mlp_normalized":
+                        cap_sink_a[plan.site_layer]["pre_mlp"] = row_cpu.unsqueeze(0)
                     if in_window:
                         _, z_unit, z_ok = _pkg.whiten_retained_vector(
                             row_post,
@@ -247,17 +250,16 @@ def _decode_siblings(engine: Any, plan: _SiblingPlan) -> _LaneObservations:
                 return _transform
 
             cap_sink_a: dict[int, dict[str, torch.Tensor]] = {}
-            cap_handles_a = _pkg._register_multi_layer_capture_hooks(
-                plan.layers, plan.capture_layers, plan.capture_residual, cap_sink_a,
-                capture_block_output=plan.capture_residual,
+            h_handle = _pkg._register_site_hook(
+                layer_mod, plan.hook_point, _make_stage_a_transform(step_box, basis_k, eff_gamma)
             )
             try:
-                h_handle = _pkg._register_site_hook(
-                    layer_mod, plan.hook_point, _make_stage_a_transform(step_box, basis_k, eff_gamma)
+                cap_handles_a = _pkg._register_multi_layer_capture_hooks(
+                    plan.layers, plan.capture_layers, plan.capture_residual, cap_sink_a,
+                    capture_block_output=plan.capture_residual,
                 )
             except BaseException:
-                for ch in cap_handles_a:
-                    ch.remove()
+                h_handle.remove()
                 raise
             try:
                 with _pkg.torch.no_grad():

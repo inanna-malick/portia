@@ -7,7 +7,7 @@ Rust issues the circuit, physical allocation, stage request and publication deci
 | Responsibility | Entry point |
 | --- | --- |
 | Qwen stdio and resident HTTP, slot state and bank switching | [stdio entrypoint](portia_qwen_stdio_worker.py), [HTTP entrypoint](portia_qwen_http_worker.py), [HTTP daemon](qwen_worker/http_daemon/), [MLP banks](qwen_worker/mlp_banks.py) |
-| Shared checkpoint vocabulary, stop reasons, sampling, BPE admission, UTF-8 buffering and HTTP blob store | [worker_common](worker_common/), [grammar.py](worker_common/grammar.py), [utf8_stream.py](worker_common/utf8_stream.py), [blob_store.py](worker_common/http_common/blob_store.py) |
+| Shared checkpoint vocabulary, stop reasons, sampling, BPE admission, UTF-8 buffering, CGS2/`V_pin^perp` deflation and HTTP blob store | [worker_common](worker_common/), [deflation](worker_common/deflation/), [qwen siblings](qwen_worker/siblings/deflated/), [grammar.py](worker_common/grammar.py), [utf8_stream.py](worker_common/utf8_stream.py), [blob_store.py](worker_common/http_common/blob_store.py) |
 | Inkling `tml_v0` protocol, constrained Markdown, per-slot overlays, batching and snapshot restore | [portia_inkling_stdio_worker.py](portia_inkling_stdio_worker.py), [inkling_worker](inkling_worker/), [Markdown grammar](inkling_worker/markdown_doc.lark), [KV snapshots](inkling_worker/kv_snapshots.py) |
 | Inkling experiment bundles, trace queries and patch evaluation | [inkling_lab](inkling_lab/), [bundle I/O](inkling_lab/bundle_io/), [Rust flight and gym](../crates/worlds/portia-exo-lab/AGENTS.md) |
 | Wire schemas and archive validation | [portia_schemas](portia_schemas/) |

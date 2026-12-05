@@ -31,7 +31,7 @@ impl QwenPrefixSpanSpec {
     }
 }
 
-/// Fibered `V_pin^perp` task-anchor quotient specification (`WILD_THEORIES_SHELF.md #11`).
+/// Fibered `V_pin^perp` task-anchor quotient specification.
 ///
 /// Projects every candidate `CGS2` rut direction orthogonal to the task-anchor subspace `V_pin`
 /// (`d_tilde = normalize((I - P_{V_pin}) d)`) before appending to `basis_q`, keeping opening

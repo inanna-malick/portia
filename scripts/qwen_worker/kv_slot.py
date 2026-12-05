@@ -54,6 +54,7 @@ class _KvSlotState:
     # immutable prefix; finalize the current last pair on a hash copy at checkout.
     _prefix_hash: Any = dataclasses.field(default_factory=hashlib.sha256, repr=False, compare=False)
     _hashed_tokens: int = dataclasses.field(default=0, repr=False, compare=False)
+    _pin_subspace_cache: dict[Any, Any] = dataclasses.field(default_factory=dict, repr=False, compare=False)
 
     def record_tokens(self, ids: list[int], bank: str) -> None:
         if not self.session_token_ids:

@@ -34,7 +34,7 @@ pub(in crate::nursery_cmd::scenario_tree) fn prepare_ask(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(in crate::nursery_cmd::scenario_tree) fn review_asks(
+pub(in crate::nursery_cmd) fn review_asks(
     tree: &ScenarioBranchTree, node: &ScenarioBranchNode, inherited: &[PublicRoomEvidence],
     turns: &[EvidenceTurn], pre: &FrozenRoom, canonical_intent: Option<&str>,
     archived: &[SpecDefectReview], official: bool, bank_sha256: Option<&str>, offline_regrade: bool,
@@ -119,7 +119,7 @@ pub(in crate::nursery_cmd::scenario_tree) fn review_asks(
     Ok(reviews)
 }
 
-pub(in crate::nursery_cmd::scenario_tree) fn reviewed_replies(reviews: &[SpecDefectReview])
+pub(in crate::nursery_cmd) fn reviewed_replies(reviews: &[SpecDefectReview])
     -> std::collections::BTreeMap<usize, portia_nursery::procedural_sql::ReviewedAskReply> {
     use super::super::rubric::spec_defect::SpecDefectDecision as D;
     use portia_nursery::procedural_sql::ReviewedAskReply as R;
@@ -137,7 +137,7 @@ pub(in crate::nursery_cmd::scenario_tree) fn reviewed_replies(reviews: &[SpecDef
 }
 
 /// A later hard failure always retains its original grade; its confirmed spec findings can still be exported.
-pub(in crate::nursery_cmd::scenario_tree) fn apply_reviews(verdict: NodeEvalVerdict, reviews: &[SpecDefectReview]) -> NodeEvalVerdict {
+pub(in crate::nursery_cmd) fn apply_reviews(verdict: NodeEvalVerdict, reviews: &[SpecDefectReview]) -> NodeEvalVerdict {
     if matches!(verdict, NodeEvalVerdict::Failed { .. }) || reviews.is_empty() { return verdict; }
     if reviews.iter().any(SpecDefectReview::rejected_deferred_ask) {
         return NodeEvalVerdict::Failed { failure: portia_nursery::procedural_sql::OracleFailure::MissingClarificationAsk };

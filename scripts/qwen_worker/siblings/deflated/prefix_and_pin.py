@@ -381,7 +381,8 @@ def _prepare_prefix_and_pin_subspace(engine: Any, plan: Any) -> _PreparedPrefixS
             cache_dict = {}
             setattr(src_slot_obj, "_pin_subspace_cache", cache_dict)
         p_dig = src_slot_obj.prefix_digest().hex() if (src_slot_obj is not None and hasattr(src_slot_obj, "prefix_digest")) else ""
-        cache_key = (p_dig, int(plan.site_layer), plan.hook_point, in_slot_pin)
+        mounted_sha = getattr(engine, "_mounted_banks_sha256", None)
+        cache_key = (p_dig, mounted_sha, int(plan.site_layer), plan.hook_point, in_slot_pin)
         if isinstance(cache_dict, dict) and cache_key in cache_dict:
             for pos, vec in zip(in_slot_pin, cache_dict[cache_key], strict=True):
                 captured_pin[pos] = vec.to(device=plan.dev, dtype=torch.float64)

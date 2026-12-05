@@ -171,7 +171,12 @@ impl SharedStdioWorkerHandle {
     ) -> Result<GeneratedQwenDeflatedSiblingsOutcome> {
         request.validate()?;
         if let Some(slot) = request.qwen_turn.kv_slot.as_mut() {
-            *slot = KvSlotId::new(self.physical_slot(slot.as_str()));
+            let resolved = self.physical_slot(slot.as_str());
+            if !resolved.is_empty() {
+                self.owned_kv_slots.insert(resolved.clone());
+                self.slot_closed = false;
+            }
+            *slot = KvSlotId::new(resolved);
         }
         if let Some(prefix_slot) = request.qwen_turn.prefix_kv_slot.as_mut() {
             *prefix_slot = KvSlotId::new(self.physical_slot(prefix_slot.as_str()));
@@ -188,26 +193,41 @@ impl SharedStdioWorkerHandle {
             request.qwen_turn.capture_layers = self.default_capture.layers.clone();
             request.qwen_turn.capture_residual = self.default_capture.values.includes_residual();
         }
-        // Preserve `whitener_ref` (`safetensors_path` + `sha256`) verbatim; never expand inline JSON float arrays.
-        let req = WorkerRequest::GenerateDeflatedSiblings {
-            request: DeflatedSiblingsWireRequest::Qwen(request.clone()),
-        };
-        let resp = {
-            let mut guard = self.inner.connection();
-            guard.query(Some(&self.kv_slot), &req)?
-        };
-        match resp {
-            WorkerResponse::GeneratedDeflatedSiblings {
-                reply: DeflatedSiblingsWireReply::Qwen(reply),
-            } => {
-                reply.validate_against(&request)?;
-                Ok(reply)
+        let (reply, tracked_slots) = {
+            let _parked = self.park_frontier();
+            match self.inner.connection() {
+                physical::Connection::Http(http_client) => http_client
+                    .http_generate_qwen_deflated_siblings_on_slot(Some(&self.kv_slot), request)?,
+                physical::Connection::Stdio(mut stdio_client) => {
+                    // Preserve `whitener_ref` (`safetensors_path` + `sha256`) verbatim on local stdio; never expand inline JSON float arrays.
+                    let req = WorkerRequest::GenerateDeflatedSiblings {
+                        request: DeflatedSiblingsWireRequest::Qwen(request.clone()),
+                    };
+                    let resp = stdio_client.query_stdio_worker_on_slot(Some(&self.kv_slot), &req)?;
+                    match resp {
+                        WorkerResponse::GeneratedDeflatedSiblings {
+                            reply: DeflatedSiblingsWireReply::Qwen(reply),
+                        } => {
+                            reply.validate_against(&request)?;
+                            (reply, Vec::new())
+                        }
+                        other => {
+                            return Err(WorkerFatalError::ProtocolMismatch(format!(
+                                "expected Qwen GeneratedDeflatedSiblings response, got {other:?}"
+                            ))
+                            .into());
+                        }
+                    }
+                }
             }
-            other => Err(WorkerFatalError::ProtocolMismatch(format!(
-                "expected Qwen GeneratedDeflatedSiblings response, got {other:?}"
-            ))
-            .into()),
+        };
+        if !tracked_slots.is_empty() {
+            for sid in tracked_slots {
+                self.owned_kv_slots.insert(sid);
+            }
+            self.slot_closed = false;
         }
+        Ok(reply)
     }
 
     pub(super) fn rpc_generate_raw_tokens(

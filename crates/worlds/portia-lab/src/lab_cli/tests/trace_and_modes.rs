@@ -226,3 +226,115 @@ fn nursery_structural_only_flag_wires_into_sql_eval_sweep_and_rejects_conflictin
     .unwrap();
     assert!(NurseryCommandMode::try_from_cli(rust_cli.command).is_err());
 }
+
+#[test]
+fn sql_flight_deflate_cli_parses_anchors_worker_targets_and_rejects_unknown_anchors() {
+    use crate::lab_cli::sql_flight_cli::SqlFlightSubcommand;
+    use crate::lab_cli::LabCommands;
+    use crate::nursery_cmd::{NurseryDecodePreset, SqlDeflateAnchor};
+
+    let def_cli = LabCli::try_parse_from([
+        "portia-lab",
+        "sql-flight",
+        "deflate",
+        "--load-bank-json",
+        "/tmp/bank.json",
+        "--from-report-json",
+        "/tmp/report.json",
+    ])
+    .expect("default sql-flight deflate parse");
+    let LabCommands::SqlFlight {
+        action:
+            SqlFlightSubcommand::Deflate {
+                anchor,
+                k_siblings,
+                gamma,
+                layer,
+                stem_hi,
+                decode_preset,
+                worker_url,
+                episode,
+                node,
+                turn,
+                ..
+            },
+    } = def_cli.command
+    else {
+        panic!("expected LabSubcommand::SqlFlight");
+    };
+    assert_eq!(anchor, SqlDeflateAnchor::Payload);
+    assert_eq!(k_siblings, 4);
+    assert!((gamma - 1.0).abs() < 1e-12);
+    assert_eq!((layer, stem_hi), (18, 16));
+    assert_eq!(decode_preset, NurseryDecodePreset::WindTunnelRapid);
+    assert_eq!((worker_url, episode, node, turn), (None, None, None, None));
+
+    for (raw_anchor, expected) in [
+        ("thinking", SqlDeflateAnchor::Thinking),
+        ("mode", SqlDeflateAnchor::Mode),
+        ("plan", SqlDeflateAnchor::Plan),
+        ("payload", SqlDeflateAnchor::Payload),
+    ] {
+        let parsed = LabCli::try_parse_from([
+            "portia-lab",
+            "sql-flight",
+            "deflate",
+            "--load-bank-json",
+            "/tmp/bank.json",
+            "--from-report-json",
+            "/tmp/report.json",
+            "--anchor",
+            raw_anchor,
+            "--episode",
+            "2",
+            "--node",
+            "1",
+            "--turn",
+            "0",
+            "--k-siblings",
+            "6",
+            "--worker-url",
+            "http://127.0.0.1:18880",
+            "--witness-out-dir",
+            "/tmp/witnesses",
+            "--out-json",
+            "/tmp/flight_report.json",
+        ])
+        .expect("explicit sql-flight deflate parse");
+        let LabCommands::SqlFlight {
+            action:
+                SqlFlightSubcommand::Deflate {
+                    anchor: got_anchor,
+                    k_siblings: got_k,
+                    worker_url: got_url,
+                    episode: got_ep,
+                    node: got_node,
+                    turn: got_turn,
+                    ..
+                },
+        } = parsed.command
+        else {
+            panic!("expected SqlFlight::Deflate");
+        };
+        assert_eq!(got_anchor, expected);
+        assert_eq!(got_k, 6);
+        assert_eq!(got_url.as_deref(), Some("http://127.0.0.1:18880"));
+        assert_eq!((got_ep, got_node, got_turn), (Some(2), Some(1), Some(0)));
+    }
+
+    assert!(
+        LabCli::try_parse_from([
+            "portia-lab",
+            "sql-flight",
+            "deflate",
+            "--load-bank-json",
+            "/tmp/bank.json",
+            "--from-report-json",
+            "/tmp/report.json",
+            "--anchor",
+            "bogus",
+        ])
+        .is_err(),
+        "unknown sql-flight anchor must be rejected by clap"
+    );
+}

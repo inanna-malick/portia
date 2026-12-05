@@ -132,6 +132,8 @@ class _EngineSession:
         if hasattr(slot, "session_token_banks"):
             slot.session_token_banks.clear()
         slot.last_captured_layers.clear()
+        if isinstance(getattr(slot, "_pin_subspace_cache", None), dict):
+            slot._pin_subspace_cache.clear()
         self._clear_model_transient_state()
         self.reset_task_execution_state()
         self._mount_bank("Base")

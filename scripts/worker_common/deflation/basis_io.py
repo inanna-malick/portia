@@ -14,6 +14,7 @@ import threading
 import torch
 
 from .cgs2 import (
+    build_retained_keep_mask,
     compute_sigma_factors,
     compute_sigma_sqrt_from_inv_sqrt,
     resolve_outlier_coords_for_dim,
@@ -35,6 +36,7 @@ class CachedDeflationBasis:
     sigma_inv_is_identity: bool
     rank_valid_mask: tuple[bool, ...] = ()
     retained_mask: torch.Tensor | None = None
+    factor_keep_mask: torch.Tensor | None = None
     file_sha256: str = ""
     metadata: Mapping[str, str] = field(default_factory=dict)
 
@@ -195,6 +197,10 @@ def load_deflation_safetensors_cached(
         mu_f64 = m_t.contiguous()
 
     outlier_default = resolve_outlier_coords_for_dim(dim, None)
+    factor_keep_mask = build_retained_keep_mask(dim, outlier_coords=outlier_default, device="cpu")
+    if retained_f64 is not None:
+        factor_keep_mask = (factor_keep_mask * retained_f64).contiguous()
+    has_coord_drop = not bool((factor_keep_mask == 1.0).all().item())
     sigma_inv_f64: torch.Tensor | None = None
     sigma_inv_sqrt_f64: torch.Tensor | None = None
     sigma_sqrt_f64: torch.Tensor | None = None
@@ -206,24 +212,33 @@ def load_deflation_safetensors_cached(
             raise ValueError(f"Invalid 'sigma_inv' shape {tuple(s_inv.shape)} for d={dim}")
         sigma_inv_f64 = s_inv.contiguous()
         sigma_inv_sqrt_f64, sigma_sqrt_f64, is_identity = compute_sigma_factors(
-            sigma_inv_f64, outlier_coords=outlier_default
+            sigma_inv_f64, keep_mask=factor_keep_mask
         )
 
-    if raw_sigma_inv_sqrt is not None:
+    if raw_sigma_inv_sqrt is not None and (sigma_inv_f64 is None or not has_coord_drop):
         s_sq = raw_sigma_inv_sqrt.detach().to(device="cpu", dtype=torch.float64)
         if s_sq.shape not in ((dim,), (dim, dim)) or not torch.isfinite(s_sq).all():
             raise ValueError(f"Invalid 'sigma_inv_sqrt' shape {tuple(s_sq.shape)} for d={dim}")
-        sigma_inv_sqrt_f64, derived_sqrt, is_identity = compute_sigma_sqrt_from_inv_sqrt(
-            s_sq, outlier_coords=outlier_default
-        )
-        if sigma_sqrt_f64 is None:
+        if has_coord_drop and s_sq.ndim == 2:
+            sigma_inv_sqrt_f64, derived_sqrt, is_identity = compute_sigma_factors(
+                s_sq.T @ s_sq, keep_mask=factor_keep_mask
+            )
             sigma_sqrt_f64 = derived_sqrt
+        else:
+            sigma_inv_sqrt_f64, derived_sqrt, is_identity = compute_sigma_sqrt_from_inv_sqrt(
+                s_sq, keep_mask=factor_keep_mask
+            )
+            if sigma_sqrt_f64 is None:
+                sigma_sqrt_f64 = derived_sqrt
 
     if raw_sigma_sqrt is not None and not is_identity:
         s_pos_sq = raw_sigma_sqrt.detach().to(device="cpu", dtype=torch.float64)
         if s_pos_sq.shape not in ((dim,), (dim, dim)) or not torch.isfinite(s_pos_sq).all():
             raise ValueError(f"Invalid 'sigma_sqrt' shape {tuple(s_pos_sq.shape)} for d={dim}")
-        sigma_sqrt_f64 = s_pos_sq.contiguous()
+        if not has_coord_drop:
+            sigma_sqrt_f64 = s_pos_sq.contiguous()
+        elif s_pos_sq.ndim == 1:
+            sigma_sqrt_f64 = (s_pos_sq * factor_keep_mask).contiguous()
 
     entry = CachedDeflationBasis(
         cache_key=sha_key,
@@ -235,6 +250,7 @@ def load_deflation_safetensors_cached(
         sigma_inv_is_identity=is_identity,
         rank_valid_mask=rank_valid_tuple,
         retained_mask=retained_f64,
+        factor_keep_mask=factor_keep_mask,
         file_sha256=actual_sha256,
         metadata=meta_dict,
     )

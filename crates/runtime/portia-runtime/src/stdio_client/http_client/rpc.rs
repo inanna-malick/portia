@@ -234,14 +234,48 @@ impl HttpInklingWorkerClient {
         })
     }
 
-    /// Direct generation owns its writable destinations, including per-request slot overrides.
-    pub(super) fn track_generation_slots(&mut self, req: &WorkerRequest) {
+    /// Register writable generation slots in the shared HTTP lease registry for `slot` + `req`.
+    pub(in crate::stdio_client) fn register_generation_slots_on_slot(
+        &self,
+        slot: Option<&str>,
+        req: &WorkerRequest,
+    ) -> Vec<String> {
         if let Some(HttpCancelTarget::ExactSlots(slots)) =
-            infer_cancel_target_for_request(self.active_kv_slot.as_deref(), req)
+            infer_cancel_target_for_request(slot, req)
         {
             let mut registry = lock_unpoisoned(&self.core.active_slots_registry);
+            for sid in &slots {
+                registry.insert(sid.clone());
+            }
+            slots
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub(in crate::stdio_client) fn unregister_active_slot(&self, slot: &str) {
+        let trimmed = slot.trim();
+        let target = if trimmed.is_empty() { "default" } else { trimmed };
+        lock_unpoisoned(&self.core.active_slots_registry).remove(target);
+    }
+
+    pub(in crate::stdio_client) fn unregister_active_slots_prefix(&self, prefix: &str) {
+        let trimmed = prefix.trim();
+        if !trimmed.is_empty() {
+            lock_unpoisoned(&self.core.active_slots_registry).retain(|s| !s.starts_with(trimmed));
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::stdio_client) fn active_registry_slots_snapshot(&self) -> std::collections::BTreeSet<String> {
+        lock_unpoisoned(&self.core.active_slots_registry).clone()
+    }
+
+    /// Direct generation owns its writable destinations, including per-request slot overrides.
+    pub(super) fn track_generation_slots(&mut self, req: &WorkerRequest) {
+        let slots = self.register_generation_slots_on_slot(self.active_kv_slot.as_deref(), req);
+        if !slots.is_empty() {
             for slot in slots {
-                registry.insert(slot.clone());
                 self.owned_kv_slots.insert(slot);
             }
             self.slot_closed = false;

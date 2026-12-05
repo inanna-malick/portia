@@ -370,3 +370,18 @@ class QwenHttpTests(unittest.TestCase):
                 self.assertEqual(slots[lane].resident_prefix_sha256(None), before[lane])
             else:
                 self.assertEqual(slots[lane].session_token_ids, [26, 24, 26, 26, 26])
+
+    def test_slots_for_deflated_siblings_tracks_prefix_and_persisted_lanes(self) -> None:
+        from qwen_worker.http_daemon.dispatch import slots_for
+
+        req = {
+            "op": "generate_deflated_siblings",
+            "qwen_turn": {
+                "prefix_kv_slot": "room_root",
+                "persist_lane_kv_slots": ["sib_lane_0", "sib_lane_1", "sib_lane_2", None],
+            },
+        }
+        self.assertEqual(
+            slots_for(req),
+            ["default", "room_root", "sib_lane_0", "sib_lane_1", "sib_lane_2"],
+        )

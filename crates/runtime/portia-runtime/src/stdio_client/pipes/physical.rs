@@ -265,15 +265,22 @@ impl PhysicalQwenWorker {
             // Peers share the mount epoch but own different UUID namespaces.
             Connection::Http(w) if w.can_cleanup_after_frontier_transport_loss(slot)
                 && slot.starts_with(&self.qualify("")) => {
+                w.unregister_active_slot(slot);
                 w.drop_slot_after_frontier_transport_loss(slot)
             }
-            Connection::Http(w) => drop_slot(slot, |req| w.send_raw_rpc_on_slot(None, req)),
+            Connection::Http(w) => {
+                w.unregister_active_slot(slot);
+                drop_slot(slot, |req| w.send_raw_rpc_on_slot(None, req))
+            }
         }
     }
     pub(super) fn drop_kv_slots_prefix(&self, prefix: &str) -> Result<Vec<String>> {
         match self.connection() {
             Connection::Stdio(mut w) => w.drop_kv_slots_prefix(prefix),
-            Connection::Http(w) => drop_prefix(prefix, |req| w.send_raw_rpc_on_slot(None, req)),
+            Connection::Http(w) => {
+                w.unregister_active_slots_prefix(prefix);
+                drop_prefix(prefix, |req| w.send_raw_rpc_on_slot(None, req))
+            }
         }
     }
 }
