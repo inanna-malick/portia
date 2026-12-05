@@ -13,6 +13,14 @@ _TENSOR_VM = ["PORTIA_TENSOR_VM_TEST_BIN"]
 _TENSOR_VM_VOCAB = ["scripts/tests/tensor_vm/qwen_vocabulary.py"]
 _TENSOR_VM_QWEN_FIXTURES = _TENSOR_VM_VOCAB + ["scripts/tests/tensor_vm/qwen_fixtures.py"]
 
+# Packages imported by `mech_interp` sources (not test modules), so the suite sandbox can import them.
+_MECH_INTERP_IMPORTED_SOURCES = [
+    "scripts/mech_interp/model_hooks/*.py", "scripts/mech_interp/wire_friction/*.py",
+    "scripts/mech_interp/scopes/*.py", "scripts/mech_interp/scopes/attribution_patching/*.py",
+    "scripts/mech_interp/scopes/deltanet_state_scope/*.py",
+    "scripts/mech_interp/scopes/head_and_patchscope/*.py", "scripts/mech_interp/scopes/latent_scope/*.py",
+]
+
 PYTHON_SUITES = {
     "archive": dict(modules = ["test_three_act_220n_archive.py"], deps = [":three_act_archive", ":shipped_cartridges"]),
     "branch_xray": dict(
@@ -60,7 +68,10 @@ PYTHON_SUITES = {
         modules = ["mech_interp/test_*.py"], deps = _WORKBENCH + [
             ":sql_organ_modules", _SQL_TOKENIZER, "//crates/worlds/portia-wsm:placement_study_fixtures",
         ],
-        files = _RUST_PLAN + ["scripts/tests/mech_interp/fixtures/wire.py", "scripts/tests/mech_interp/test_operational_replay.py"],
+        files = _RUST_PLAN + [
+            "scripts/tests/mech_interp/fixtures/wire.py", "scripts/tests/mech_interp/test_operational_replay.py",
+            "scripts/mech_interp/diagonal_scanner.py",
+        ] + _MECH_INTERP_IMPORTED_SOURCES,
         bins = _CLI,
     ),
     "package_boundaries": dict(
