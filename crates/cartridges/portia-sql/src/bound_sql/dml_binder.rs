@@ -210,86 +210,113 @@ pub(super) fn bind_insert_ast(
     let mut target_schema = None;
     let mut insert_targets = Vec::new();
     if let Some(sc_list) = schemas {
-        let Some(target_sc) = find_table_schema(sc_list, &target_tbl, dialect) else {
-            return Err(SqlBindError::Schema(format!(
-                "Unknown table `{target_tbl}` in INSERT INTO"
-            )));
-        };
-        target_schema = Some(target_sc);
-        let mut seen_insert_cols = BTreeSet::new();
-        for (index, col_ident) in ins.columns.iter().enumerate() {
-            ensure_ident_not_unquoted_reserved(col_ident, dialect, "INSERT INTO")?;
-            check_dml_column_ident(
-                col_ident,
-                target_sc,
-                dialect,
-                &mut seen_insert_cols,
-                "INSERT INTO column list",
-            )?;
-            if let Some(column) = find_schema_column(target_sc, col_ident, dialect) {
-                let defaults = dialect != SqlDialectKind::Sqlite && ins.source.as_ref().is_some_and(|source|
-                    matches!(source.body.as_ref(), SetExpr::Values(values) if values.rows.iter().all(|row| row.get(index).is_some_and(is_default_value))));
-                if !column.generation.allows_explicit_insert_value() && !defaults {
-                    return Err(SqlBindError::Schema(format!("Cannot insert explicit value into generated/identity column `{}` on table `{target_tbl}`", column.name)));
-                }
-                insert_targets.push(column);
-            }
+        if let Some(alias_id) = &ins.table_alias {
+            ensure_ident_not_unquoted_reserved(alias_id, dialect, "table alias")?;
         }
-        if !ins.columns.is_empty() || ins.source.is_none() {
-            let missing: Vec<_> = target_sc
-                .columns
-                .iter()
-                .filter(|c| c.requires_explicit_insert_key())
-                .filter(|c| !seen_insert_cols.contains(&normalize_schema_column_name(&c.name, dialect)))
-                .map(|c| c.name.as_str())
-                .collect();
-            if !missing.is_empty() {
-                return Err(SqlBindError::Schema(format!(
-                    "INSERT INTO `{target_tbl}` omits required primary-key columns: {}",
-                    missing.join(", ")
-                )));
-            }
-        }
-        if ins.columns.is_empty() && !target_sc.columns.is_empty() {
-            if let Some(source) = &ins.source {
-                if let Some(blocked) = target_sc.columns.iter().find(|c| {
-                    c.generation == ColumnGenerationPolicy::GeneratedAlwaysIdentity
-                        || (dialect != SqlDialectKind::Sqlite
-                            && c.generation.forbids_positional_insert_values())
-                }) {
-                    let uses_default_kw = matches!(
-                        source.body.as_ref(),
-                        SetExpr::Values(v)
-                            if v.rows.iter().all(|row| {
-                                target_sc.columns.iter().zip(row.iter()).all(|(col, expr)| {
-                                    !col.generation.forbids_positional_insert_values()
-                                        || is_default_value(expr)
-                                })
-                            })
-                    );
-                    if !uses_default_kw {
+        if let Some(target_sc) = find_table_schema(sc_list, &target_tbl, dialect) {
+            target_schema = Some(target_sc);
+            let mut seen_insert_cols = BTreeSet::new();
+            for (index, col_ident) in ins.columns.iter().enumerate() {
+                ensure_ident_not_unquoted_reserved(col_ident, dialect, "INSERT INTO")?;
+                check_dml_column_ident(
+                    col_ident,
+                    target_sc,
+                    dialect,
+                    &mut seen_insert_cols,
+                    "INSERT INTO column list",
+                )?;
+                if let Some(column) = find_schema_column(target_sc, col_ident, dialect) {
+                    let defaults = dialect != SqlDialectKind::Sqlite
+                        && ins.source.as_ref().is_some_and(|source| {
+                            matches!(
+                                source.body.as_ref(),
+                                SetExpr::Values(values)
+                                    if values
+                                        .rows
+                                        .iter()
+                                        .all(|row| row.get(index).is_some_and(is_default_value))
+                            )
+                        });
+                    if !column.generation.allows_explicit_insert_value() && !defaults {
                         return Err(SqlBindError::Schema(format!(
-                            "Un-columned positional INSERT INTO `{}` is forbidden by generated/identity column `{}` ({:?})",
-                            target_sc.table_name, blocked.name, blocked.generation
+                            "Cannot insert explicit value into generated/identity column `{}` on table `{target_tbl}`",
+                            column.name
                         )));
                     }
+                    insert_targets.push(column);
                 }
-                insert_targets = if dialect == SqlDialectKind::Sqlite {
-                    target_sc
-                        .columns
-                        .iter()
-                        .filter(|c| c.generation.allows_explicit_insert_value())
-                        .collect()
-                } else {
-                    target_sc.columns.iter().collect()
-                };
-                expected_arity = Some(insert_targets.len());
-                acc.column_refs.extend(insert_targets.iter().map(|col| {
-                    (
-                        target_tbl.clone(),
-                        Some(normalize_schema_column_name(&col.name, dialect)),
-                    )
-                }));
+            }
+            if !ins.columns.is_empty() || ins.source.is_none() {
+                let missing: Vec<_> = target_sc
+                    .columns
+                    .iter()
+                    .filter(|c| c.requires_explicit_insert_key())
+                    .filter(|c| {
+                        !seen_insert_cols
+                            .contains(&normalize_schema_column_name(&c.name, dialect))
+                    })
+                    .map(|c| c.name.as_str())
+                    .collect();
+                if !missing.is_empty() {
+                    return Err(SqlBindError::Schema(format!(
+                        "INSERT INTO `{target_tbl}` omits required primary-key columns: {}",
+                        missing.join(", ")
+                    )));
+                }
+            }
+            if ins.columns.is_empty() && !target_sc.columns.is_empty() {
+                if let Some(source) = &ins.source {
+                    if let Some(blocked) = target_sc.columns.iter().find(|c| {
+                        c.generation == ColumnGenerationPolicy::GeneratedAlwaysIdentity
+                            || (dialect != SqlDialectKind::Sqlite
+                                && c.generation.forbids_positional_insert_values())
+                    }) {
+                        let uses_default_kw = matches!(
+                            source.body.as_ref(),
+                            SetExpr::Values(v)
+                                if v.rows.iter().all(|row| {
+                                    target_sc.columns.iter().zip(row.iter()).all(|(col, expr)| {
+                                        !col.generation.forbids_positional_insert_values()
+                                            || is_default_value(expr)
+                                    })
+                                })
+                        );
+                        if !uses_default_kw {
+                            return Err(SqlBindError::Schema(format!(
+                                "Un-columned positional INSERT INTO `{}` is forbidden by generated/identity column `{}` ({:?})",
+                                target_sc.table_name, blocked.name, blocked.generation
+                            )));
+                        }
+                    }
+                    insert_targets = if dialect == SqlDialectKind::Sqlite {
+                        target_sc
+                            .columns
+                            .iter()
+                            .filter(|c| c.generation.allows_explicit_insert_value())
+                            .collect()
+                    } else {
+                        target_sc.columns.iter().collect()
+                    };
+                    expected_arity = Some(insert_targets.len());
+                    acc.column_refs.extend(insert_targets.iter().map(|col| {
+                        (
+                            target_tbl.clone(),
+                            Some(normalize_schema_column_name(&col.name, dialect)),
+                        )
+                    }));
+                }
+            }
+        } else {
+            let mut seen_insert_cols = BTreeSet::new();
+            for col_ident in &ins.columns {
+                ensure_ident_not_unquoted_reserved(col_ident, dialect, "INSERT INTO")?;
+                let norm = normalize_column_ident(col_ident, dialect);
+                if !seen_insert_cols.insert(norm) {
+                    return Err(SqlBindError::Schema(format!(
+                        "Duplicate column `{}` in INSERT INTO column list for table `{target_tbl}`",
+                        col_ident.value
+                    )));
+                }
             }
         }
     }
@@ -338,10 +365,13 @@ pub(super) fn bind_insert_ast(
     let mut scope = ColumnFrame::default();
     scope.relations.push((
         target_alias,
-        target_schema.map_or(
-            BoundRelationCols::OpaqueDerived,
-            BoundRelationCols::Physical,
-        ),
+        if let Some(sc) = target_schema {
+            BoundRelationCols::Physical(sc)
+        } else if schemas.is_some() {
+            BoundRelationCols::UnprobedPhysical(target_tbl.clone())
+        } else {
+            BoundRelationCols::OpaqueDerived
+        },
     ));
     bind_returning(
         &mut binder,
@@ -425,63 +455,62 @@ pub(super) fn bind_update_ast(
     };
     let target_tbl = TableName::for_dialect(&target.table, dialect);
     let target_alias = in_scope.relations.first().map(|(k, _)| k.clone());
-    if let Some(sc) = target_sc {
+    if binder.schemas.is_some() {
         if assignments.is_empty() {
+            let label = target_sc.map_or(target_tbl.as_str(), |sc| sc.table_name.as_str());
             return Err(SqlBindError::Schema(format!(
-                "Empty SET assignment list in UPDATE for table `{}`",
-                sc.table_name
+                "Empty SET assignment list in UPDATE for table `{label}`"
             )));
         }
         let mut seen_set_cols = BTreeSet::new();
         let col_chk = Some((std::slice::from_ref(&in_scope), None));
-        for assign in assignments {
-            match &assign.target {
-                AssignmentTarget::ColumnName(obj_name) => {
-                    ensure_object_name_not_unquoted_reserved(obj_name, dialect, "SET")?;
-                    validate_set_target_qualifier(
-                        obj_name,
-                        &target_tbl,
-                        target_alias.as_ref(),
+        let mut check_target_obj = |obj_name: &sqlparser::ast::ObjectName| -> Result<(), SqlBindError> {
+            ensure_object_name_not_unquoted_reserved(obj_name, dialect, "SET")?;
+            validate_set_target_qualifier(
+                obj_name,
+                &target_tbl,
+                target_alias.as_ref(),
+                dialect,
+            )?;
+            if let Some(leaf) = ast_object_name_leaf_ident(obj_name) {
+                if let Some(sc) = target_sc {
+                    check_dml_column_ident(
+                        leaf,
+                        sc,
                         dialect,
+                        &mut seen_set_cols,
+                        "SET clause",
                     )?;
-                    if let Some(leaf) = ast_object_name_leaf_ident(obj_name) {
-                        check_dml_column_ident(
-                            leaf,
-                            sc,
-                            dialect,
-                            &mut seen_set_cols,
-                            "SET clause",
-                        )?;
+                } else {
+                    let norm = normalize_column_ident(leaf, dialect);
+                    if !seen_set_cols.insert(norm) {
+                        return Err(SqlBindError::Schema(format!(
+                            "Duplicate SET assignment to column `{}` on table `{target_tbl}`",
+                            leaf.value
+                        )));
                     }
                 }
+            }
+            Ok(())
+        };
+        for assign in assignments {
+            match &assign.target {
+                AssignmentTarget::ColumnName(obj_name) => check_target_obj(obj_name)?,
                 AssignmentTarget::Tuple(objs) => {
                     for o in objs {
-                        ensure_object_name_not_unquoted_reserved(o, dialect, "SET")?;
-                        validate_set_target_qualifier(
-                            o,
-                            &target_tbl,
-                            target_alias.as_ref(),
-                            dialect,
-                        )?;
-                        if let Some(leaf) = ast_object_name_leaf_ident(o) {
-                            check_dml_column_ident(
-                                leaf,
-                                sc,
-                                dialect,
-                                &mut seen_set_cols,
-                                "SET clause",
-                            )?;
-                        }
+                        check_target_obj(o)?;
                     }
                 }
             }
             binder.bind_expr(&assign.value, "SET", col_chk, upd_env, &mut acc)?;
         }
-        acc.column_refs.extend(
-            seen_set_cols
-                .into_iter()
-                .map(|col| (target_tbl.clone(), Some(col))),
-        );
+        if target_sc.is_some() {
+            acc.column_refs.extend(
+                seen_set_cols
+                    .into_iter()
+                    .map(|col| (target_tbl.clone(), Some(col))),
+            );
+        }
         if let Some(sel) = selection {
             binder.bind_expr(sel, "WHERE", col_chk, upd_env, &mut acc)?;
         }

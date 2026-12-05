@@ -19,6 +19,29 @@ use super::{QualifiedTableRef, SqlBindError};
 
 use super::scope_cols::{check_identifier_widths, ColumnFrame};
 
+const MAX_SELECT_JOINS: usize = 4;
+
+fn count_table_with_joins_hops(twj: &TableWithJoins) -> usize {
+    let nested_rel = match &twj.relation {
+        TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => count_table_with_joins_hops(table_with_joins),
+        _ => 0,
+    };
+    nested_rel
+        + twj.joins.len()
+        + twj
+            .joins
+            .iter()
+            .map(|join| match &join.relation {
+                TableFactor::NestedJoin {
+                    table_with_joins, ..
+                } => count_table_with_joins_hops(table_with_joins),
+                _ => 0,
+            })
+            .sum::<usize>()
+}
+
 pub(super) struct SelectBoundScope<'a> {
     pub(super) combined_scope: Vec<ColumnFrame<'a>>,
     pub(super) select_aliases: BTreeSet<String>,
@@ -225,7 +248,12 @@ impl<'a> QueryBinder<'a> {
                         return Ok(());
                     }
                 }
-                if self.schemas.is_none() && is_ignored_sqlite_system_table(resolved_tbl.as_str(), self.dialect) {
+                if is_ignored_sqlite_system_table(resolved_tbl.as_str(), self.dialect) {
+                    if self.schemas.is_some() {
+                        return Err(SqlBindError::Schema(format!(
+                            "SQLite system table `{resolved_tbl}` is not permitted; use SHOW TABLES or DESCRIBE"
+                        )));
+                    }
                     in_scope
                         .relations
                         .push((scope_key, BoundRelationCols::OpaqueDerived));
@@ -236,13 +264,9 @@ impl<'a> QueryBinder<'a> {
                     acc.direct_qualified.insert(qref);
                 }
                 if let Some(sc_list) = self.schemas {
-                    let Some(sc) = find_table_schema(sc_list, &resolved_tbl, self.dialect) else {
-                        return Err(SqlBindError::Schema(format!(
-                            "Unknown table `{resolved_tbl}`"
-                        )));
-                    };
                     // Only SELECT source frames bound against disclosed schemas carry this count.
-                    // A resolved catalog view is a named source too, while a CTE was handled above.
+                    // Both probed and unprobed physical tables count toward the self-join cap,
+                    // while CTEs were handled above.
                     if let Some(occurrences) = physical_occurrences.filter(|_| args.is_none()) {
                         let count = occurrences.entry(resolved_tbl.clone()).or_default();
                         *count += 1;
@@ -252,15 +276,32 @@ impl<'a> QueryBinder<'a> {
                             )));
                         }
                     }
-                    let physical = BoundRelationCols::Physical(sc);
-                    let rel_cols = if explicit_cols.is_some() {
-                        derived_columns(explicit_cols, Some(sc.columns.len()), physical.outputs(dialect), alias, dialect)?
+                    if let Some(sc) = find_table_schema(sc_list, &resolved_tbl, self.dialect) {
+                        let physical = BoundRelationCols::Physical(sc);
+                        let rel_cols = if explicit_cols.is_some() {
+                            derived_columns(
+                                explicit_cols,
+                                Some(sc.columns.len()),
+                                physical.outputs(dialect),
+                                alias,
+                                dialect,
+                            )?
+                        } else {
+                            physical
+                        };
+                        in_scope.relations.push((scope_key, rel_cols));
                     } else {
-                        physical
-                    };
-                    in_scope.relations.push((scope_key, rel_cols));
+                        let rel_cols = if explicit_cols.is_some() {
+                            derived_columns(explicit_cols, None, Vec::new(), alias, dialect)?
+                        } else {
+                            BoundRelationCols::UnprobedPhysical(resolved_tbl)
+                        };
+                        in_scope.relations.push((scope_key, rel_cols));
+                    }
                 } else {
-                    in_scope.relations.push((scope_key, BoundRelationCols::OpaqueDerived));
+                    in_scope
+                        .relations
+                        .push((scope_key, BoundRelationCols::OpaqueDerived));
                 }
                 Ok(())
             }
@@ -313,6 +354,17 @@ impl<'a> QueryBinder<'a> {
         env: ScopeEnv<'a, '_>,
         acc: &mut QueryScopeAcc,
     ) -> Result<SelectBoundScope<'a>, SqlBindError> {
+        let total_joins = select.from.len().saturating_sub(1)
+            + select
+                .from
+                .iter()
+                .map(count_table_with_joins_hops)
+                .sum::<usize>();
+        if total_joins > MAX_SELECT_JOINS {
+            return Err(SqlBindError::Schema(format!(
+                "A single SELECT scope permits at most {MAX_SELECT_JOINS} JOINs"
+            )));
+        }
         let mut in_scope = ColumnFrame::default();
         let mut physical_occurrences = BTreeMap::new();
         for twj in &select.from {

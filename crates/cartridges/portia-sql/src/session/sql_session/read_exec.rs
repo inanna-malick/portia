@@ -80,7 +80,11 @@ impl LiveSqlSessionDriver {
         };
         let budget: SqlQueryBudget = self.execution_budget.into();
         let result = self.backend.query_readonly(sql, budget, Some(&cancellation));
-        if let Err(err) = self.revalidate_probed_relations(schema_version, &bound.referenced_qualified_tables) {
+        let disclosed_refs = bound
+            .referenced_qualified_tables
+            .iter()
+            .filter(|qref| self.disclosed_schemas.contains_key(&self.dialect_table_name(&qref.table)));
+        if let Err(err) = self.revalidate_probed_relations(schema_version, disclosed_refs) {
             return self.reject_read(event_id, format!("GrammarTrieValidationError: {err}"), &cancellation);
         }
         self.finish_read(event_id, sql, &bound, result, &cancellation)
@@ -94,17 +98,56 @@ impl LiveSqlSessionDriver {
         self.fail_obs(event_id, Mode::Read, error, None)
     }
 
+    pub(super) fn validate_active_schema_qualifiers<'a>(
+        &self,
+        relations: impl IntoIterator<Item = &'a crate::QualifiedTableRef>,
+    ) -> anyhow::Result<()> {
+        let mut active_schema = None;
+        for relation in relations {
+            if let Some(schema) = &relation.schema {
+                if active_schema.is_none() {
+                    active_schema = Some(self.backend.active_schema_name()?);
+                }
+                let active = active_schema.as_deref().unwrap_or_default();
+                let matches = match self.dialect() {
+                    SqlDialectKind::Sqlite => schema.eq_ignore_ascii_case(active),
+                    SqlDialectKind::Postgres | SqlDialectKind::MySql => schema == active,
+                };
+                anyhow::ensure!(matches, "Relation is outside the probed catalog");
+            }
+        }
+        Ok(())
+    }
+
     fn validate_read_sql(&self, sql: &str) -> Result<crate::BoundReadQuery, String> {
         if self.task.write_confirm.is_vetoed() && !self.with_epistemic_cartridge(|cart| cart.read_legal()).unwrap_or(false) {
             return Err("Mode::Read is sealed by operator veto".into());
         }
         let dialect = self.backend.dialect();
-        let (_, probed) = self.inspect_epistemic_schema_state().map_err(|error| format!("SchemaDiscoveryError: {error}"))?;
-        if probed.is_empty() {
-            return Err("Mode::Read requires at least one probed table schema".into());
+        match crate::parse_normalized_probe_command_typed_for_dialect(sql, dialect) {
+            Ok(Some(_)) => return Err("InvalidReadSQL: SHOW/DESCRIBE requires Mode::Probe".into()),
+            Err(probe_err) => {
+                return Err(format!(
+                    "InvalidReadSQL: SHOW/DESCRIBE requires Mode::Probe ({})",
+                    probe_err.detail()
+                ));
+            }
+            Ok(None) => {}
         }
+        let (_, probed) = self.inspect_epistemic_schema_state().map_err(|error| format!("SchemaDiscoveryError: {error}"))?;
         match bind_sql_for_dialect(sql, dialect, Some(&probed)) {
-            Ok(BoundSqlStatement::Read(read)) => self.validate_probed_relations(&probed, &read.referenced_qualified_tables)
+            Ok(BoundSqlStatement::Read(read)) => self
+                .validate_active_schema_qualifiers(&read.referenced_qualified_tables)
+                .and_then(|()| {
+                    let disclosed_refs = read
+                        .referenced_qualified_tables
+                        .iter()
+                        .filter(|qref| {
+                            self.disclosed_schemas
+                                .contains_key(&self.dialect_table_name(&qref.table))
+                        });
+                    self.validate_probed_relations(&probed, disclosed_refs)
+                })
                 .map(|()| read)
                 .map_err(|err| format!("GrammarTrieValidationError: {err}")),
             Ok(BoundSqlStatement::Probe(_)) => Err("InvalidReadSQL: SHOW/DESCRIBE requires Mode::Probe".into()),

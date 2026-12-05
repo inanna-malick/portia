@@ -57,12 +57,15 @@ impl LiveSqlSessionDriver {
                 );
             }
         };
-        if schemas.is_empty() {
-            let dom_err = EngineError::GrammarTrieValidationError {
-                sql: sql.to_string(),
-                detail: "Mode::Write requires at least one probed table schema".to_string(),
-            };
-            return self.fail_obs(event_id, Mode::Write, dom_err.to_string(), None);
+        if matches!(
+            crate::parse_normalized_probe_command_typed_for_dialect(sql, dialect),
+            Ok(Some(_))
+        ) {
+            self.task.pending_write = PendingWriteObligation::UnresolvedRollback;
+            self.task.record_rejected_write(self.db_version, sql, crate::WriteRejection::Statement);
+            let err =
+                SqlAstError::InvalidWriteSql("only INSERT/UPDATE/DELETE permitted".to_string());
+            return self.fail_obs(event_id, Mode::Write, err.to_string(), None);
         }
         let bound_write = match bind_sql_for_dialect(sql, dialect, Some(&schemas)) {
             Ok(BoundSqlStatement::Write(w)) => w,
@@ -83,10 +86,20 @@ impl LiveSqlSessionDriver {
                 return self.fail_obs(event_id, Mode::Write, dom_err.to_string(), None);
             }
         };
-        if let Err(err) = self.validate_probed_relations(
-            &schemas,
-            std::iter::once(&bound_write.target).chain(&bound_write.referenced_qualified_tables),
-        ) {
+        let all_write_refs =
+            || std::iter::once(&bound_write.target).chain(&bound_write.referenced_qualified_tables);
+        if let Err(err) = self
+            .validate_active_schema_qualifiers(all_write_refs())
+            .and_then(|()| {
+                self.validate_probed_relations(
+                    &schemas,
+                    all_write_refs().filter(|qref| {
+                        self.disclosed_schemas
+                            .contains_key(&self.dialect_table_name(&qref.table))
+                    }),
+                )
+            })
+        {
             return self.fail_obs(event_id, Mode::Write, format!("GrammarTrieValidationError: {err}"), None);
         }
         let (target_ref, sql_write_op) = (bound_write.target, bound_write.op);
@@ -121,10 +134,21 @@ impl LiveSqlSessionDriver {
                 match raw_reply {
                     SessionInterruptReply::ApproveWrite => {
                         self.sync_external_mutations();
-                        if let Err(err) = self.revalidate_probed_relations(
-                            schema_version,
-                            std::iter::once(&target_ref).chain(&bound_write.referenced_qualified_tables),
-                        ) {
+                        let approve_refs = std::iter::once(&target_ref)
+                            .chain(&bound_write.referenced_qualified_tables);
+                        if let Err(err) = self
+                            .validate_active_schema_qualifiers(approve_refs.clone())
+                            .and_then(|()| {
+                                self.revalidate_probed_relations(
+                                    schema_version,
+                                    approve_refs.filter(|qref| {
+                                        self.disclosed_schemas.contains_key(
+                                            &self.dialect_table_name(&qref.table),
+                                        )
+                                    }),
+                                )
+                            })
+                        {
                             return self.fail_obs(event_id, Mode::Write, format!("GrammarTrieValidationError: {err}"), None);
                         }
                     }

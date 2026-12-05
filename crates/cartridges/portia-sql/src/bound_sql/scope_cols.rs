@@ -27,6 +27,8 @@ pub(super) struct ColumnOutput {
 pub(super) enum BoundRelationCols<'a> {
     /// Physical catalog table whose [`TableSchema`] columns are completely known.
     Physical(&'a TableSchema),
+    /// Unprobed physical relation whose column set has not been disclosed yet.
+    UnprobedPhysical(TableName),
     /// CTE or derived subquery with explicitly bound output column names (already dialect-normalized).
     DerivedCols(BTreeSet<String>, OutputOrigins, Option<usize>),
     /// Derived subquery, CTE, system catalog (`sqlite_*`), or TVF with opaque output columns.
@@ -34,6 +36,10 @@ pub(super) enum BoundRelationCols<'a> {
 }
 
 impl<'a> BoundRelationCols<'a> {
+    pub(super) const fn is_open(&self) -> bool {
+        matches!(self, Self::UnprobedPhysical(_) | Self::OpaqueDerived)
+    }
+
     pub(super) fn output_origins(
         &self,
         dialect: SqlDialectKind,
@@ -63,7 +69,7 @@ impl<'a> BoundRelationCols<'a> {
                 })
                 .collect(),
             Self::DerivedCols(_, origins, _) => origins.clone(),
-            Self::OpaqueDerived => Vec::new(),
+            Self::UnprobedPhysical(_) | Self::OpaqueDerived => Vec::new(),
         }
     }
     pub(super) fn matches_column(&self, col_ident: &Ident, dialect: SqlDialectKind) -> bool {
@@ -72,14 +78,14 @@ impl<'a> BoundRelationCols<'a> {
             Self::DerivedCols(cols, ..) => {
                 cols.contains(&normalize_column_ident(col_ident, dialect))
             }
-            Self::OpaqueDerived => true,
+            Self::UnprobedPhysical(_) | Self::OpaqueDerived => true,
         }
     }
 
     pub(super) const fn physical_schema(&self) -> Option<&'a TableSchema> {
         match self {
             Self::Physical(sc) => Some(sc),
-            Self::DerivedCols(..) | Self::OpaqueDerived => None,
+            Self::UnprobedPhysical(_) | Self::DerivedCols(..) | Self::OpaqueDerived => None,
         }
     }
 
@@ -106,7 +112,7 @@ impl<'a> BoundRelationCols<'a> {
                 }
                 *arity = arity.and_then(|n| n.checked_add((*count)?));
             }
-            Self::OpaqueDerived => {
+            Self::UnprobedPhysical(_) | Self::OpaqueDerived => {
                 *cols = None;
                 *arity = None;
             }
@@ -331,9 +337,14 @@ impl ColumnFrame<'_> {
     ) -> Result<Option<(usize, ColumnOutput)>, SqlBindError> {
         let name = normalize_column_ident(column, dialect);
         let mut result: Option<(usize, ColumnOutput)> = None;
+        let mut first_open: Option<usize> = None;
         for index in range {
             let (alias, relation) = &self.relations[index];
             if qualifier.is_some_and(|qual| alias != qual) {
+                continue;
+            }
+            if qualifier.is_none() && relation.is_open() {
+                first_open.get_or_insert(index);
                 continue;
             }
             if !relation.matches_column(column, dialect) {
@@ -348,7 +359,8 @@ impl ColumnFrame<'_> {
                             .take(3)
                             .map(|col| col.name.as_str())
                             .collect(),
-                        BoundRelationCols::OpaqueDerived => Vec::new(),
+                        BoundRelationCols::UnprobedPhysical(_)
+                        | BoundRelationCols::OpaqueDerived => Vec::new(),
                     };
                     let mut hint = String::new();
                     let qualified = SqlDialectKind::Sqlite.quote_ident(alias.as_str());
@@ -387,6 +399,18 @@ impl ColumnFrame<'_> {
                 previous.origins.append(&mut output.origins);
             } else {
                 result = Some((representative, output));
+            }
+        }
+        if result.is_none() {
+            if let Some(open_index) = first_open {
+                let representative = self.using.representative(&name, open_index);
+                result = Some((
+                    representative,
+                    ColumnOutput {
+                        origins: BTreeSet::new(),
+                        result_type: ExprResultType::Unknown,
+                    },
+                ));
             }
         }
         Ok(result)
@@ -474,7 +498,7 @@ impl BoundRelationCols<'_> {
                 }
                 Ok(found.map_or(unknown, |(_, output)| output.clone()))
             }
-            Self::OpaqueDerived => Ok(unknown),
+            Self::UnprobedPhysical(_) | Self::OpaqueDerived => Ok(unknown),
         }
     }
 }
@@ -495,9 +519,14 @@ impl super::query_binder::QueryBinder<'_> {
                 continue;
             }
             let name = self.dialect.quote_ident(alias.as_str());
-            relations.push(match relation.physical_schema() {
-                Some(schema) if TableName::for_dialect(&schema.table_name, self.dialect) != *alias => {
+            relations.push(match relation {
+                BoundRelationCols::Physical(schema)
+                    if TableName::for_dialect(&schema.table_name, self.dialect) != *alias =>
+                {
                     format!("{} AS {name}", self.dialect.quote_ident(&schema.table_name))
+                }
+                BoundRelationCols::UnprobedPhysical(tbl) if tbl != alias => {
+                    format!("{} AS {name}", self.dialect.quote_ident(tbl.as_str()))
                 }
                 _ => name,
             });
