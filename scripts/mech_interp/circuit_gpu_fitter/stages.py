@@ -44,11 +44,48 @@ def _csr(data, offsets):
     return [data[a:b] for a, b in zip(bounds, bounds[1:])]
 
 
-def _fisher(stage, data):
-    from .fisher.subcones import solve_fisher_reverse_bias_slot_pair
+def _extract_model_w_u_top_basis(model, d: int, top_k: int, device: torch.device) -> torch.Tensor:
+    from ..model_hooks import _get_unembedding_and_final_norm, inspect_hf_norm_spec
 
-    _roles(data, {"activations", "residuals", "target"}, {"world_ids", "row_weights", "pair_gram",
-                                                                  "physical_gate_band", "same_mode_fit_siblings"})
+    if model is None:
+        raise ValueError("protect_w_u_top requires w_u_top_basis input or a loaded model")
+    w_u, final_norm = _get_unembedding_and_final_norm(model)
+    mat = w_u.detach().to(device=device, dtype=torch.float64)
+    if mat.ndim != 2 or mat.shape[1] != d:
+        raise ValueError(f"unembedding shape {tuple(mat.shape)} disagrees with hidden width {d}")
+    if final_norm is not None:
+        _, scale, _ = inspect_hf_norm_spec(final_norm, d, device, model=model)
+        mat = mat * scale.to(device=device, dtype=torch.float64).unsqueeze(0)
+    _, s, vh = torch.linalg.svd(mat, full_matrices=False)
+    k = min(int(top_k), int(vh.shape[0]))
+    if k <= 0 or s.numel() == 0 or float(s[0].item()) <= 0.0:
+        return torch.zeros((0, d), dtype=torch.float64, device=device)
+    return vh[:k][s[:k] > (1e-10 * float(s[0].item()))].contiguous()
+
+
+def _fisher(stage, data, model=None):
+    from .fisher.subcones import (
+        _orthonormal_basis_f64,
+        _polish_f32_nullspace,
+        _project_out_f64,
+        _row_mass,
+        construct_stiefel_chordal_frame,
+        solve_fisher_reverse_bias_slot_pair,
+    )
+
+    _roles(
+        data,
+        {"activations", "residuals", "target"},
+        {
+            "world_ids",
+            "row_weights",
+            "pair_gram",
+            "physical_gate_band",
+            "same_mode_fit_siblings",
+            "w_u_top_basis",
+            "q_preserve_gate",
+        },
+    )
     tunables = {
         "pos_weight",
         "neg_weight",
@@ -60,9 +97,14 @@ def _fisher(stage, data):
         "g_neg",
         "u_pos",
         "irls_steps",
+        "max_l2_leak",
     }
     k = stage.kernel
-    members(k, {"kind", "slots"}, {"write_scale", "angle_rad", "target_column"} | tunables)
+    members(
+        k,
+        {"kind", "slots"},
+        {"write_scale", "angle_rad", "target_column", "rot_sod", "protect_w_u_top"} | tunables,
+    )
     sizes = k.obj().keys() & {"write_scale", "angle_rad"}
     if len(sizes) != 1:
         k.fail("fisher_diode requires exactly one of write_scale or angle_rad")
@@ -76,20 +118,47 @@ def _fisher(stage, data):
     for name in {"lam", "pos_weight", "u_pos"} & cfg.keys():
         if cfg[name] <= 0:
             k.get(name).fail("expected a positive weight")
-    for name in {"neg_weight", "within_weight", "pair_weight", "bg_weight"} & cfg.keys():
+    for name in {"neg_weight", "within_weight", "pair_weight", "bg_weight", "max_l2_leak"} & cfg.keys():
         if cfg[name] < 0:
             k.get(name).fail("expected a nonnegative weight")
     x = _matrix(data["activations"], "activations")
-    residual = _matrix(data["residuals"], "residuals", x.shape[1])
+    d = x.shape[1]
+    residual = _matrix(data["residuals"], "residuals", d)
     target = data["target"]
-    if "target_column" in k.obj():
+    has_target_column = "target_column" in k.obj()
+    if has_target_column:
         column = k.get("target_column").uint()
         if target.ndim != 2 or column >= target.shape[1]:
             k.fail("transport carrier column is outside the measured basis")
         target = target[:, column]
-    target = target.flatten().float()
-    if residual.shape != x.shape or target.numel() != x.shape[1] or target.norm() == 0:
+    if not target.is_floating_point():
+        raise ValueError("target: expected a floating-point direction")
+    target_f64 = target.flatten().double()
+    if residual.shape != x.shape or target_f64.numel() != d or float(target_f64.norm().item()) == 0.0:
         raise ValueError("misaligned residuals or empty physical target direction")
+
+    protect_wu = None
+    wu_top_k = 48
+    if "protect_w_u_top" in k.obj():
+        pw_field = k.get("protect_w_u_top")
+        if isinstance(pw_field.value, bool):
+            protect_wu = pw_field.boolean()
+        else:
+            wu_top_k = pw_field.uint()
+            protect_wu = wu_top_k > 0
+    if "w_u_top_basis" in data:
+        raw_wu = _orthonormal_basis_f64(data["w_u_top_basis"], d, "w_u_top_basis").to(device=x.device)
+        q_forb = None if protect_wu is False else raw_wu
+    elif protect_wu:
+        q_forb = _extract_model_w_u_top_basis(model, d, wu_top_k, x.device)
+    else:
+        q_forb = None
+
+    if q_forb is not None and q_forb.shape[0] > 0:
+        target_f64 = _project_out_f64(target_f64, q_forb)
+        if float(target_f64.norm().item()) <= 1e-12:
+            raise ValueError("physical target direction vanishes inside ker(W_U_top)")
+
     selected = stage.selectors
     pos = _indices(x, selected.fit_positive)
     neg = _indices(x, selected.fit_negative)
@@ -98,6 +167,10 @@ def _fisher(stage, data):
         raise ValueError("fisher_diode lacks a positive fit row")
     within = [pos]
     fit_mass = {}
+    if "q_preserve_gate" in data:
+        fit_mass["q_preserve_gate"] = _orthonormal_basis_f64(
+            data["q_preserve_gate"], d, "q_preserve_gate"
+        ).to(device=x.device)
     band = data.get("physical_gate_band")
     siblings = data.get("same_mode_fit_siblings")
     if band is not None:
@@ -107,7 +180,7 @@ def _fisher(stage, data):
     if siblings is not None:
         if band is None or siblings.dtype != torch.float64 or not siblings.isfinite().all():
             raise ValueError("same-mode fit siblings require F64 receiver rows and an authored physical_gate_band")
-        fit_mass["same_mode_fit_siblings"] = _matrix(siblings, "same_mode_fit_siblings", x.shape[1])
+        fit_mass["same_mode_fit_siblings"] = _matrix(siblings, "same_mode_fit_siblings", d)
     masses = worlds = None
     if ("world_ids" in data) != ("row_weights" in data):
         raise ValueError("Fisher root identities and row weights must be supplied together")
@@ -158,35 +231,57 @@ def _fisher(stage, data):
         fit_mass["within_mass"] = within_mass
     gram = data.get("pair_gram")
     if gram is not None:
-        if worlds is None or gram.shape != (x.shape[1], x.shape[1]) or not torch.allclose(gram, gram.T):
+        if worlds is None or gram.shape != (d, d) or not torch.allclose(gram, gram.T):
             raise ValueError(
                 "paired nuisance covariance requires physical root identities and symmetric hidden-width geometry"
             )
-        # Rust binds its construction to matched fit-only post-divergence twins.
-        # Reject indefinite input before it can enter the precision matrix.
         g = gram.double()
         eps = max(1.0, g.diag().abs().amax().item()) * 1e-9
         if torch.linalg.cholesky_ex(g + eps * torch.eye(len(g), device=g.device, dtype=g.dtype)).info.item():
             raise ValueError("paired nuisance covariance is not positive semidefinite")
-    scale = k.get(next(iter(sizes))).number()
-    if scale <= 0:
+    raw_param = k.get(next(iter(sizes))).number()
+    if raw_param <= 0:
         k.fail("expected positive fitted write scale or angle")
-    if "angle_rad" in sizes:
-        if scale >= math.pi / 2:
-            k.fail("angle_rad must be below pi/2")
-        norms = _indices(residual, selected.fit_positive).norm(dim=1)
-        if masses is None:
-            norm = norms.median()
-        else:
-            values, order = norms.sort()
-            cumulative = fit_mass["positive_mass"][order].double().cumsum(0)
-            norm = values[torch.searchsorted(cumulative, cumulative[-1] * 0.5)]
-        scale = math.tan(scale) * norm.item()
-    direction = F.normalize(target, dim=0) * scale
-    # A Rust stage represents one signed locus. Its physical slot span encodes
-    # one actuator; distinct semantic subcones have their own issued stages.
+    if "angle_rad" in sizes and raw_param >= math.pi / 2:
+        k.fail("angle_rad must be below pi/2")
+
+    if "rot_sod" in k.obj():
+        use_rot_sod = k.get("rot_sod").boolean()
+        if use_rot_sod and (slots != 2 or "angle_rad" not in sizes):
+            k.get("rot_sod").fail("rot_sod requires slots == 2 and angle_rad")
+    else:
+        use_rot_sod = slots == 2 and "angle_rad" in sizes and (not has_target_column or q_forb is not None)
+
     gate, up = solve_fisher_reverse_bias_slot_pair(pos, [neg], bg, within, gram, **fit_mass, **cfg)
-    out = dict(gate=gate.repeat(slots, 1), up=up.repeat(slots, 1), down=(direction / slots).repeat(slots, 1))
+    if use_rot_sod:
+        pos_res = _indices(residual, selected.fit_positive)
+        pos_mass = fit_mass.get("positive_mass")
+        frame = construct_stiefel_chordal_frame(
+            pos_res, target_f64, raw_param, positive_mass=pos_mass, w_u_top_basis=q_forb
+        )
+        mp = _row_mass(pos.double(), pos_mass)
+        acts = F.silu(pos.double() @ gate.double()) * (pos.double() @ up.double())
+        mean_act = float((mp @ acts).item())
+        if not math.isfinite(mean_act) or mean_act <= 1e-6:
+            raise ValueError("fisher_diode produced non-positive mean slot activation")
+        down = frame.scaled_down(mean_act_rad=mean_act, mean_signed_act_tan=mean_act, forbidden_basis=q_forb)
+        out = dict(gate=gate.repeat(2, 1), up=up.repeat(2, 1), down=down)
+    else:
+        scale = raw_param
+        if "angle_rad" in sizes:
+            norms = _indices(residual, selected.fit_positive).norm(dim=1)
+            if masses is None:
+                norm = norms.median()
+            else:
+                values, order = norms.sort()
+                cumulative = fit_mass["positive_mass"][order].double().cumsum(0)
+                norm = values[torch.searchsorted(cumulative, cumulative[-1] * 0.5)]
+            scale = math.tan(scale) * norm.item()
+        dir_f64 = (target_f64 / target_f64.norm()) * (scale / slots)
+        row_down = (
+            _polish_f32_nullspace(dir_f64, q_forb) if (q_forb is not None and q_forb.shape[0] > 0) else dir_f64.float()
+        )
+        out = dict(gate=gate.repeat(slots, 1), up=up.repeat(slots, 1), down=row_down.repeat(slots, 1))
     metrics = {}
     for key, indices in vars(selected).items():
         if not indices:
@@ -201,10 +296,10 @@ def _fisher(stage, data):
     return out, metrics
 
 
-def fit_stage(stage: Stage, data: Mapping[str, torch.Tensor], model):
+def fit_stage(stage: Stage, data: Mapping[str, torch.Tensor], model=None):
     kind = stage.kernel.get("kind").text()
     if kind == "fisher_diode":
-        return _fisher(stage, data)
+        return _fisher(stage, data, model=model)
     if kind == "laminar_transport":
         from .transport.propagator import fit_laminar_transport_basis
 
@@ -225,6 +320,7 @@ def fit_stage(stage: Stage, data: Mapping[str, torch.Tensor], model):
             model, stage.layer, dst, [p.tolist() for p in fit], data["forbidden"], **options
         )
         metrics = {"max_forb_leak": result.max_forb_leak}
+
         def stencil(observation, prefix):
             names = ("probe_basis", "plus_means", "minus_means", "source_norms")
             return {

@@ -557,9 +557,9 @@ def signed_mode_fixture(checkpoint, output, prepare):
             token, = tokenizer.encode(symbol, add_special_tokens=False)
             return embedding[token]
         for symbol, sign in [("X", 1), ("Y", -1)]:
-            row(symbol)[0] = sign
-            row(symbol)[1] = -0.012 * sign
-            row(symbol)[2] = 1.
+            row(symbol)[0] = 3.0 * sign
+            row(symbol)[1] = -0.036 * sign
+            row(symbol)[2] = 3.0
         # Both standalone mode pieces outrank partial spellings on the common input coordinate.
         row(" Write")[2] = 0.25
         center = row(" Write").clone()
