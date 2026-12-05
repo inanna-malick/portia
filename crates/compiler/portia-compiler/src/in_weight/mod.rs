@@ -9,6 +9,7 @@ pub use semantic::{
 
 use safetensors_surgeon::{Qwen35DeltaPayload, Qwen35GeometryWitness};
 use std::collections::BTreeSet;
+use crate::solvers::deltanet::ballast_ram::{BALLAST_HEAD_DIM, PIN_OFF_DRIVE};
 use std::path::PathBuf;
 use thiserror::Error;
 
@@ -78,6 +79,64 @@ impl RegisterControls {
         }
         Ok(())
     }
+}
+
+
+/// A bound data slot of a widened ballast head: two orthogonal key pins that
+/// carry one payload lane, plus the detectors that drive them.
+pub struct BallastSlotBinding<'a> {
+    pub slot: crate::solvers::deltanet::ballast_ram::BallastDataSlot,
+    /// At least `+1` after input `RMSNorm` on tokens writing this slot, at most
+    /// `-1` on hold tokens.
+    pub write_detector: &'a [f32],
+    /// At least `+1` when this slot is queried, at most `-1` otherwise.
+    pub query_detector: &'a [f32],
+    /// Payload-to-carrier norm ratio; the hit gain is
+    /// `tan(phi) * amplitude / sqrt(1 + (tan(phi) * amplitude)^2)`.
+    pub amplitude: f32,
+    /// Slot residual direction in `R^hidden`, usually projected out of `W_U_top`.
+    pub readout_dir: &'a [f32],
+}
+
+/// A widened `SilentCarrierBallast` head: one BOS carrier plus disjoint slots.
+pub struct BallastHeadCard<'a> {
+    /// At least `+1` on token-0 BOS, at most `-1` elsewhere.
+    pub bos_detector: &'a [f32],
+    /// At least `+1` on active read spans, at most `-1` when the head is disarmed.
+    pub read_gate_detector: &'a [f32],
+    /// Unit-mean rail: `rail · x == +1` on every token.
+    pub rail: &'a [f32],
+    /// Query mixing angle for `cos(phi) k_0 + sin(phi) k_s`.
+    pub phi_rad: f32,
+    pub slots: &'a [BallastSlotBinding<'a>],
+}
+
+/// `u` with `SiLU(u) == target` for `target > 0`, so the requested drive
+/// survives the elementwise `SiLU` applied to `q`, `k`, and `v`.
+fn inv_silu_pos(target: f64) -> f32 {
+    let (mut lo, mut hi) = (0.0_f64, target.max(1.) + 64.);
+    for _ in 0..200 {
+        let mid = 0.5 * (lo + hi);
+        if crate::numerics::silu_f64(mid) < target {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    (0.5 * (lo + hi)) as f32
+}
+
+/// Row drive `w` evaluating to `u_on` when `detector · x == +1` and to
+/// `PIN_OFF_DRIVE` when `detector · x == -1`, given `rail · x == +1`.
+fn drive_or_off(detector: &[f32], rail: &[f32], u_on: f32) -> Vec<f32> {
+    let off = PIN_OFF_DRIVE as f32;
+    let a = 0.5 * (u_on - off);
+    let b = 0.5 * (u_on + off);
+    detector
+        .iter()
+        .zip(rail)
+        .map(|(&d, &r)| a * d + b * r)
+        .collect()
 }
 
 /// New heads follow the checkpoint's native key:value grouping. Each card uses
@@ -234,6 +293,150 @@ impl RamHeadWeights {
         Ok(())
     }
 
+    /// Install a widened `SilentCarrierBallast` head: a latched BOS carrier on
+    /// pins `[0, 1]`, disjoint 2-pin keys per bound slot, and one private value
+    /// lane per slot so `W_O[:, 0..16] == 0` makes every miss an exact zero.
+    pub fn install_ballast_head(
+        &mut self,
+        head: usize,
+        card: &BallastHeadCard<'_>,
+        value_gains: &[f32],
+    ) -> Result<(), InWeightError> {
+        use crate::solvers::deltanet::ballast_ram::BALLAST_CARRIER_DIM;
+        if value_gains.len() != BALLAST_HEAD_DIM {
+            return Err(invalid("ballast head needs one gain per value channel"));
+        }
+        let h = self.hidden;
+        let phi = card.phi_rad as f64;
+        let bound = card.slots.len();
+        let mut seen = BTreeSet::new();
+        let malformed = [card.bos_detector, card.read_gate_detector, card.rail]
+            .iter()
+            .any(|v| {
+                v.len() != h || v.iter().any(|x| !x.is_finite()) || !v.iter().any(|x| *x != 0.)
+            });
+        let mut bad_slot = bound == 0;
+        for s in card.slots {
+            bad_slot |= s.write_detector.len() != h
+                || s.query_detector.len() != h
+                || s.readout_dir.len() != h
+                || !s.amplitude.is_finite()
+                || s.amplitude <= 0.
+                || !s.readout_dir.iter().any(|x| *x != 0.)
+                || s.write_detector
+                    .iter()
+                    .chain(s.query_detector)
+                    .chain(s.readout_dir)
+                    .any(|x| !x.is_finite())
+                || {
+                    let gain = value_gains[BALLAST_CARRIER_DIM + s.slot.index()];
+                    !gain.is_finite() || gain.abs() < 1e-6
+                }
+                || !seen.insert(s.slot.index());
+        }
+        if self.key_dim != BALLAST_HEAD_DIM
+            || self.value_dim != BALLAST_HEAD_DIM
+            || head >= self.heads
+            || self.assigned.contains(&head)
+            || bad_slot
+            || malformed
+            || !phi.is_finite()
+            || !(0.05..=(std::f64::consts::FRAC_PI_2 - 0.05)).contains(&phi)
+        {
+            return Err(invalid(
+                "invalid or already occupied SilentCarrierBallast head",
+            ));
+        }
+        self.assigned.insert(head);
+        let addr = head * self.key_dim;
+        let vhead = head * self.group;
+        let first = vhead * self.value_dim;
+        let off: Vec<f32> = card.rail.iter().map(|r| PIN_OFF_DRIVE as f32 * r).collect();
+        let put = |buf: &mut [f32], row: usize, values: &[f32]| {
+            buf[row * h..row * h + h].copy_from_slice(values);
+        };
+        // Unbound pins and channels ride the negative rail: SiLU(-96) == 0 in
+        // f32 and BF16, so they contribute nothing to k, v, or z.
+        for pin in 0..self.key_dim {
+            put(&mut self.key, addr + pin, &off);
+            put(&mut self.query, addr + pin, &off);
+        }
+        for ch in 0..self.value_dim {
+            put(&mut self.value, first + ch, &off);
+            put(&mut self.read_gate, first + ch, &off);
+        }
+        let bos_key = drive_or_off(card.bos_detector, card.rail, 32.);
+        for pin in [0usize, 1] {
+            put(&mut self.key, addr + pin, &bos_key);
+        }
+        for s in card.slots {
+            let row = drive_or_off(s.write_detector, card.rail, 32.);
+            for pin in s.slot.pins() {
+                put(&mut self.key, addr + pin, &row);
+            }
+        }
+        // Exactly one of the BOS carrier and the bound slots fires per write
+        // token, so the summed detector is +1 there and -1 on hold:
+        // sigmoid(+32) == 1 writes, sigmoid(-96) == 0 holds.
+        let mut any_write = card.bos_detector.to_vec();
+        for (i, v) in any_write.iter_mut().enumerate() {
+            *v += card.slots.iter().map(|s| s.write_detector[i]).sum::<f32>()
+                + bound as f32 * card.rail[i];
+        }
+        put(
+            &mut self.beta,
+            vhead,
+            &drive_or_off(&any_write, card.rail, 32.),
+        );
+        // Carrier B over channels 0..16 (norm 16 * sqrt(16) == 64) and one
+        // private payload lane per slot, so slots never share a channel.
+        let carrier = drive_or_off(card.bos_detector, card.rail, inv_silu_pos(16.));
+        for ch in 0..BALLAST_CARRIER_DIM {
+            put(&mut self.value, first + ch, &carrier);
+        }
+        for s in card.slots {
+            let lane = BALLAST_CARRIER_DIM + s.slot.index();
+            let drive = inv_silu_pos(64. * s.amplitude as f64);
+            put(
+                &mut self.value,
+                first + lane,
+                &drive_or_off(s.write_detector, card.rail, drive),
+            );
+        }
+        // Read q = cos(phi) k_0 + sin(phi) k_s. RMSNorm is homogeneous, so the
+        // shared SiLU drive cancels and a hit leaves tan(phi) payload gain.
+        let q_bos = drive_or_off(
+            card.read_gate_detector,
+            card.rail,
+            inv_silu_pos(32. * phi.cos()),
+        );
+        for pin in [0usize, 1] {
+            put(&mut self.query, addr + pin, &q_bos);
+        }
+        let q_slot = inv_silu_pos(32. * phi.sin());
+        for s in card.slots {
+            let row = drive_or_off(s.query_detector, card.rail, q_slot);
+            for pin in s.slot.pins() {
+                put(&mut self.query, addr + pin, &row);
+            }
+        }
+        let gate = drive_or_off(card.read_gate_detector, card.rail, 32.);
+        for ch in 0..self.value_dim {
+            put(&mut self.read_gate, first + ch, &gate);
+        }
+        // The carrier occupies only channels with zero output columns, so an
+        // unwritten slot emits an exact zero residual however stale the state.
+        let denom = (BALLAST_HEAD_DIM as f64).sqrt() * crate::numerics::silu_f64(32.);
+        for s in card.slots {
+            let lane = BALLAST_CARRIER_DIM + s.slot.index();
+            let gain = value_gains[lane] as f64;
+            for (row, &dir) in s.readout_dir.iter().enumerate() {
+                self.out[row * self.width + first + lane] = (dir as f64 / (denom * gain)) as f32;
+            }
+        }
+        Ok(())
+    }
+
     pub fn into_payload(self) -> Result<Qwen35DeltaPayload, InWeightError> {
         let kernel = |channels| -> Result<_, InWeightError> {
             let mut weights = zeros(channels, self.taps)?;
@@ -260,3 +463,36 @@ impl RamHeadWeights {
         })
     }
 }
+
+#[cfg(test)]
+mod ballast_head_drive_tests {
+    use super::{drive_or_off, inv_silu_pos, PIN_OFF_DRIVE};
+
+    fn silu(x: f64) -> f64 {
+        super::super::numerics::silu_f64(x)
+    }
+
+    #[test]
+    fn drive_partitions_on_and_off_branches() {
+        // Unit mean: rail.x == +1 and |detector.x| >= 1 on a 3-dim vector.
+        let rail = vec![1.0_f32 / 3.0; 3];
+        let on = drive_or_off(&[1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0], &rail, 32.);
+        let off = drive_or_off(&[-1.0 / 3.0, -1.0 / 3.0, -1.0 / 3.0], &rail, 32.);
+        let x = vec![1.0_f32; 3];
+        let dot = |w: &[f32]| w.iter().zip(&x).map(|(a, b)| a * b).sum::<f32>();
+        assert!((dot(&on) - 32.).abs() < 1e-3, "{}", dot(&on));
+        assert!((dot(&off) - PIN_OFF_DRIVE as f32).abs() < 1e-3);
+        assert!(silu(dot(&off) as f64).abs() < 1e-30);
+        assert!(silu(dot(&on) as f64) > 31.9);
+    }
+
+    #[test]
+    fn inverse_silu_hits_requested_drive() {
+        for target in [0.25_f64, 1.0, 8.0, 32.0, 64.0] {
+            let u = inv_silu_pos(target);
+            let back = silu(u as f64);
+            assert!((back - target).abs() <= 1e-6 * target.max(1.), "{target} -> {back}");
+        }
+    }
+}
+

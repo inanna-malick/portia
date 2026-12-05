@@ -83,3 +83,4 @@ To retain a synthetic checkpoint and capture for an operator reproduction, set `
 ```sh
 nix-shell --run 'CUDA_VISIBLE_DEVICES= cargo test -p portia-cli --test fit_publication true_cpu_fitter_round_trip'
 ```
+`RamHeadWeights::install_ballast_head` lowers a `SilentCarrierBallast` onto a widened `.safetensors` Gated-DeltaNet head.

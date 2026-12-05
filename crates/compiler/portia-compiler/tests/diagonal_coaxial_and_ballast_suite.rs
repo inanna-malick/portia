@@ -1538,3 +1538,399 @@ fn standalone_physical_emit_populates_wu_top_basis_from_installed_checkpoint() -
     );
     Ok(())
 }
+
+// ── PHYSICAL BF16 SAFETENSORS WIDEN + QWEN3.5 GATED-DELTANET BISIMULATION ────
+
+/// The `bf16` value a physical shard actually stores.
+fn bf16_round(v: f32) -> f32 {
+    bf16::from_f32(v).to_f32()
+}
+
+fn phys_dot(row: &[f32], x: &[f32]) -> f32 {
+    let acc: f64 = row.iter().zip(x).map(|(&a, &b)| f64::from(a) * f64::from(b)).sum();
+    bf16_round(acc as f32)
+}
+
+/// `SiLU` after the `bf16` projection. `SiLU(-96)` underflows to exactly `-0.0`.
+fn phys_silu(u: f32) -> f32 {
+    bf16_round(u / (1.0 + (-u).exp()))
+}
+
+fn phys_l2(values: &[f32]) -> f64 {
+    values.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>().sqrt()
+}
+
+fn phys_cosine(a: &[f32], b: &[f32]) -> f64 {
+    let dot: f64 = a.iter().zip(b).map(|(&x, &y)| f64::from(x) * f64::from(y)).sum();
+    dot / (phys_l2(a) * phys_l2(b))
+}
+
+fn phys_rows(data: &[f32], cols: usize) -> Vec<Vec<f32>> {
+    data.chunks_exact(cols).map(<[f32]>::to_vec).collect()
+}
+
+fn phys_tensor(dir: &std::path::Path, name: &str) -> (Vec<usize>, Vec<f32>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|e| e != "safetensors") {
+            continue;
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        let archive = safetensors::SafeTensors::deserialize(&bytes).unwrap();
+        if let Ok(t) = archive.tensor(name) {
+            assert_eq!(t.dtype(), safetensors::Dtype::BF16, "{name} must stay bf16");
+            let values = t
+                .data()
+                .chunks_exact(2)
+                .map(|x| bf16::from_le_bytes([x[0], x[1]]).to_f32())
+                .collect();
+            return (t.shape().to_vec(), values);
+        }
+    }
+    panic!("missing shard tensor {name}");
+}
+
+/// One `bf16` `Qwen3.5` `Gated-DeltaNet` head rebuilt from physical shard rows.
+struct PhysDeltaNetHead {
+    q: Vec<Vec<f32>>,
+    k: Vec<Vec<f32>>,
+    v: Vec<Vec<f32>>,
+    z: Vec<Vec<f32>>,
+    beta: Vec<f32>,
+    out: Vec<Vec<f32>>,
+    gain: Vec<f32>,
+    decay: f32,
+}
+
+impl PhysDeltaNetHead {
+    fn act(&self, rows: &[Vec<f32>], x: &[f32]) -> Vec<f32> {
+        rows.iter().map(|r| phys_silu(phys_dot(r, x))).collect()
+    }
+
+    /// One token: `SiLU`-projected q/k/v/z plus `beta`, the delta-rule state
+    /// update, then the `Qwen3_5RMSNormGated` read-out through `W_O`.
+    fn step(&self, state: &mut [Vec<f32>], x: &[f32]) -> (Vec<f32>, Vec<f64>) {
+        let q = self.act(&self.q, x);
+        let k = self.act(&self.k, x);
+        let v = self.act(&self.v, x);
+        let z = self.act(&self.z, x);
+        let beta = f64::from(bf16_round(1.0 / (1.0 + (-phys_dot(&self.beta, x)).exp())));
+        let key_norm = phys_l2(&k);
+        if key_norm > 1e-6 {
+            let kh: Vec<f64> = k
+                .iter()
+                .map(|&c| f64::from(bf16_round((f64::from(c) / key_norm) as f32)))
+                .collect();
+            for (j, row) in state.iter_mut().enumerate() {
+                let memory: f64 = row.iter().zip(&kh).map(|(&s, &c)| f64::from(s) * c).sum();
+                let payload = beta * f64::from(v[j]);
+                for (s, &c) in row.iter_mut().zip(&kh) {
+                    let next = f64::from(self.decay) * f64::from(*s) - beta * memory * c + payload * c;
+                    *s = bf16_round(next as f32);
+                }
+            }
+        }
+        let y: Vec<f64> = state
+            .iter()
+            .map(|row| row.iter().zip(&q).map(|(&s, &c)| f64::from(s) * f64::from(c)).sum::<f64>())
+            .collect();
+        let rms = (y.iter().map(|v| v * v).sum::<f64>() / y.len() as f64 + 1e-6).sqrt();
+        let scale = 1.0 / rms;
+        let y_norm: Vec<f64> = (0..y.len())
+            .map(|j| y[j] * scale * f64::from(z[j]) * f64::from(self.gain[j]))
+            .collect();
+        let residual: Vec<f32> = (0..self.out.len())
+            .map(|i| bf16_round(self.out[i].iter().zip(&y_norm).map(|(&w, &yn)| f64::from(w) * yn).sum::<f64>() as f32))
+            .collect();
+        (residual, y_norm)
+    }
+}
+
+#[test]
+fn installed_ballast_head_safetensors_bf16_bisimulation_suppresses_misses_and_isolates_slots() {
+    use portia_compiler::in_weight::{BallastHeadCard, BallastSlotBinding, RamHeadWeights};
+    use safetensors::tensor::TensorView;
+    use safetensors_surgeon::{
+        apply_checkpoint_patch, OutputStrategy, Qwen35AttentionPayload, Qwen35GeometryWitness,
+        Qwen35HybridWidenPlan,
+    };
+    const H: usize = 16;
+    const KDIM: usize = 128;
+    const VDIM: usize = 128;
+    const TAPS: usize = 4;
+    const QKV: usize = 3 * KDIM;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let input = tmp.path().join("base");
+    let output = tmp.path().join("widened");
+    std::fs::create_dir_all(&input).unwrap();
+
+    // ═══ synthetic `Qwen3.5` `bf16` shard: one DeltaNet layer, one key head ═══
+    let pat = |n: usize, seed: usize| -> Vec<f32> {
+        (0..n).map(|i| (((i + seed * 37) % 23) as f32 / 23.0 - 0.5) * 0.25).collect()
+    };
+    let mut conv = vec![0.0f32; QKV * TAPS];
+    for ch in 0..QKV {
+        conv[ch * TAPS + TAPS - 1] = 1.0;
+    }
+    let gains: Vec<f32> = (0..VDIM).map(|c| 0.75 + 0.0625 * (c % 5) as f32).collect();
+    let mut items: Vec<(String, Vec<usize>, Vec<f32>)> = vec![
+        ("model.layers.0.input_layernorm.weight".into(), vec![H], vec![1.0; H]),
+        ("model.layers.0.post_attention_layernorm.weight".into(), vec![H], vec![1.0; H]),
+        ("model.layers.0.linear_attn.in_proj_qkv.weight".into(), vec![QKV, H], pat(QKV * H, 1)),
+        ("model.layers.0.linear_attn.conv1d.weight".into(), vec![QKV, 1, TAPS], conv),
+        ("model.layers.0.linear_attn.A_log".into(), vec![1], vec![-20.0]),
+        ("model.layers.0.linear_attn.dt_bias".into(), vec![1], vec![-5.0]),
+        ("model.layers.0.linear_attn.in_proj_a.weight".into(), vec![1, H], pat(H, 2)),
+        ("model.layers.0.linear_attn.in_proj_b.weight".into(), vec![1, H], pat(H, 3)),
+        ("model.layers.0.linear_attn.in_proj_z.weight".into(), vec![VDIM, H], pat(VDIM * H, 4)),
+        ("model.layers.0.linear_attn.out_proj.weight".into(), vec![H, VDIM], pat(H * VDIM, 5)),
+        ("model.layers.0.linear_attn.norm.weight".into(), vec![VDIM], gains.clone()),
+        ("model.layers.0.mlp.gate_proj.weight".into(), vec![32, H], pat(32 * H, 6)),
+        ("model.layers.0.mlp.up_proj.weight".into(), vec![32, H], pat(32 * H, 7)),
+        ("model.layers.0.mlp.down_proj.weight".into(), vec![H, 32], pat(H * 32, 8)),
+    ];
+    let encoded: Vec<Vec<u8>> = items
+        .iter()
+        .map(|(_, _, v)| v.iter().flat_map(|&x| bf16::from_f32(x).to_le_bytes()).collect())
+        .collect();
+    let views: Vec<(&str, TensorView<'_>)> = items
+        .iter()
+        .zip(&encoded)
+        .map(|((name, shape, _), bytes)| {
+            (name.as_str(), TensorView::new(safetensors::Dtype::BF16, shape.clone(), bytes).unwrap())
+        })
+        .collect();
+    std::fs::write(input.join("model.safetensors"), safetensors::serialize(views, None).unwrap()).unwrap();
+    std::fs::write(
+        input.join("config.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "model_type": "qwen3_5_text",
+            "hidden_size": H,
+            "intermediate_size": 32,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 1,
+            "num_key_value_heads": 1,
+            "head_dim": 8,
+            "linear_num_key_heads": 1,
+            "linear_num_value_heads": 1,
+            "linear_key_head_dim": KDIM,
+            "linear_value_head_dim": VDIM,
+            "linear_conv_kernel_dim": TAPS,
+            "layer_types": ["linear_attention"],
+            "attention_bias": false,
+            "rms_norm_eps": 1e-6,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // ═══ widen by one ballast key head through the physical patch plan ═══
+    let g = Qwen35GeometryWitness::read(&input).unwrap();
+    assert_eq!(
+        (g.hidden_size(), g.linear_key_head_dim(), g.linear_value_head_dim(), g.linear_conv_kernel_dim()),
+        (H, KDIM, VDIM, TAPS)
+    );
+    let rail = vec![1.0f32 / H as f32; H];
+    // Disjoint 2-coordinate detector rails: `detector · x == ±1`, `rail · x == 1`.
+    let detector = |bit: usize| -> Vec<f32> {
+        let mut d = vec![0.0f32; H];
+        d[2 * bit] = 0.5;
+        d[2 * bit + 1] = -0.5;
+        d
+    };
+    let (bos_detector, read_gate) = (detector(0), detector(1));
+    let (s0_write, s0_query) = (detector(2), detector(3));
+    let (s1_write, s1_query) = (detector(4), detector(5));
+    // Both readout directions sit in `ker(W_U_top)`, which spans coordinates `0..8`.
+    let unit = std::f32::consts::FRAC_1_SQRT_2;
+    let mut dir0 = vec![0.0f32; H];
+    dir0[8] = unit;
+    dir0[9] = unit;
+    let mut dir1 = vec![0.0f32; H];
+    dir1[10] = unit;
+    dir1[11] = unit;
+    let slot0 = BallastDataSlot::try_new(0).unwrap();
+    let slot7 = BallastDataSlot::try_new(7).unwrap();
+    let slots = [
+        BallastSlotBinding {
+            slot: slot0,
+            write_detector: &s0_write,
+            query_detector: &s0_query,
+            amplitude: 1.0,
+            readout_dir: &dir0,
+        },
+        BallastSlotBinding {
+            slot: slot7,
+            write_detector: &s1_write,
+            query_detector: &s1_query,
+            amplitude: 0.5,
+            readout_dir: &dir1,
+        },
+    ];
+    let card = BallastHeadCard {
+        bos_detector: &bos_detector,
+        read_gate_detector: &read_gate,
+        rail: &rail,
+        phi_rad: std::f32::consts::FRAC_PI_4,
+        slots: &slots,
+    };
+    let mut widened = RamHeadWeights::new(&g, 1).unwrap();
+    widened.install_ballast_head(0, &card, &gains).unwrap();
+    let payload = widened.into_payload().unwrap();
+    let mut plan = Qwen35HybridWidenPlan::zero_widen_identity(1, 0, 0, OutputStrategy::CopyUnmodifiedShards);
+    plan.attention_payloads.insert(0, Qwen35AttentionPayload::Delta(payload));
+    let patch = plan.into_patch_plan(&input).unwrap();
+    apply_checkpoint_patch(&input, &output, &patch).unwrap();
+
+    // ═══ read the widened head back out of the written `bf16` shard ═══
+    let (qkv_shape, qkv) = phys_tensor(&output, "model.layers.0.linear_attn.in_proj_qkv.weight");
+    assert_eq!(qkv_shape, vec![2 * QKV, H], "one added key head widens q, k and v");
+    let qkv_rows = phys_rows(&qkv, H);
+    let (conv_shape, conv_out) = phys_tensor(&output, "model.layers.0.linear_attn.conv1d.weight");
+    assert_eq!(conv_shape, vec![2 * QKV, 1, TAPS]);
+    for ch in QKV..2 * QKV {
+        assert_eq!(conv_out[ch * TAPS + TAPS - 1], 1.0, "widened taps must stay causal-identity");
+        assert!(conv_out[ch * TAPS..ch * TAPS + TAPS - 1].iter().all(|&v| v == 0.0));
+    }
+    let (z_shape, z) = phys_tensor(&output, "model.layers.0.linear_attn.in_proj_z.weight");
+    assert_eq!(z_shape, vec![2 * VDIM, H]);
+    let (beta_shape, beta) = phys_tensor(&output, "model.layers.0.linear_attn.in_proj_b.weight");
+    assert_eq!(beta_shape, vec![2, H]);
+    let (out_shape, out) = phys_tensor(&output, "model.layers.0.linear_attn.out_proj.weight");
+    assert_eq!(out_shape, vec![H, 2 * VDIM]);
+    let (a_log_shape, a_log) = phys_tensor(&output, "model.layers.0.linear_attn.A_log");
+    assert_eq!(a_log_shape, vec![2]);
+    let (dt_shape, dt_bias) = phys_tensor(&output, "model.layers.0.linear_attn.dt_bias");
+    assert_eq!(dt_shape, vec![2]);
+    let (gain_shape, gain) = phys_tensor(&output, "model.layers.0.linear_attn.norm.weight");
+    assert_eq!(gain_shape, vec![VDIM], "RMSNormGated gain stays shared per value channel");
+
+    let out_cols: Vec<Vec<f32>> = phys_rows(&out, 2 * VDIM)
+        .iter()
+        .map(|row| row[VDIM..].to_vec())
+        .collect();
+    // The physical zero block: only the two private slot lanes own output columns.
+    for (i, row) in out_cols.iter().enumerate() {
+        for (c, &w) in row.iter().enumerate() {
+            let live = c == BALLAST_CARRIER_DIM + slot0.index() || c == BALLAST_CARRIER_DIM + slot7.index();
+            assert!(live || w == 0.0, "W_O[{i}][{c}] must be zero unless it is a slot lane");
+        }
+    }
+    let decay = bf16_round(
+        (-(f64::from(a_log[1]).exp() * f64::from(dt_bias[1]).exp().ln_1p())).exp() as f32,
+    );
+    assert_eq!(decay, 1.0, "exp(-exp(A_log)*softplus(dt_bias)) rounds to bf16 1.0");
+
+    let head = PhysDeltaNetHead {
+        q: qkv_rows[KDIM..2 * KDIM].to_vec(),
+        k: qkv_rows[3 * KDIM..4 * KDIM].to_vec(),
+        v: qkv_rows[5 * KDIM..6 * KDIM].to_vec(),
+        z: phys_rows(&z, H)[VDIM..2 * VDIM].to_vec(),
+        beta: phys_rows(&beta, H)[1].clone(),
+        out: out_cols,
+        gain,
+        decay,
+    };
+    assert_eq!(head.q.len(), KDIM, "widened head keeps the 128-pin ballast geometry");
+
+    // Tokens carry six independent ±1 detector bits on zero-mean coordinate pairs,
+    // so every detector reads ±1 while the unit-mean rail reads exactly +1.
+    let token = |bits: [f32; 6]| -> Vec<f32> {
+        let mut x = vec![1.0f32; H];
+        for (bit, &sign) in bits.iter().enumerate() {
+            x[2 * bit] += sign;
+            x[2 * bit + 1] -= sign;
+        }
+        x
+    };
+    let bos = token([1.0, -1.0, -1.0, -1.0, -1.0, -1.0]);
+    let hold = token([-1.0; 6]);
+    let read_s0 = token([-1.0, 1.0, -1.0, 1.0, -1.0, -1.0]);
+    let read_s1 = token([-1.0, 1.0, -1.0, -1.0, -1.0, 1.0]);
+    let write_s0 = token([-1.0, -1.0, 1.0, -1.0, -1.0, -1.0]);
+    let write_s1 = token([-1.0, -1.0, -1.0, -1.0, 1.0, -1.0]);
+    assert_eq!(phys_dot(&rail, &bos), 1.0);
+    assert_eq!(phys_dot(&read_gate, &read_s0), 1.0);
+    assert_eq!(phys_dot(&s0_write, &hold), -1.0);
+
+    let mut state = vec![vec![0.0f32; KDIM]; VDIM];
+
+    // (1) BOS latches carrier B with the read gate disarmed: exactly zero residual.
+    let (disarmed, _) = head.step(&mut state, &bos);
+    assert_eq!(phys_l2(&disarmed), 0.0, "disarmed BOS read must be exact zero");
+    assert!(state.iter().flatten().any(|v| *v != 0.0), "BOS must latch the ballast carrier");
+
+    // (2) `1e-2` noise on unqueried pins `[40..60]` of `S_t[:, 16..128]`, ten holds,
+    //     then an active read of the still-unwritten `s0`.
+    for r in 40..60 {
+        for c in 16..KDIM {
+            let n = bf16_round(if (r + c) % 2 == 0 { 1e-2 } else { -1e-2 });
+            state[r][c] = bf16_round(state[r][c] + n);
+        }
+    }
+    for _ in 0..10 {
+        head.step(&mut state, &hold);
+    }
+    let (miss, miss_ynorm) = head.step(&mut state, &read_s0);
+    assert!(
+        phys_l2(&miss) < 1e-4,
+        "empty-slot read must be suppressed, got {}",
+        phys_l2(&miss)
+    );
+    // The same miss would be amplified 20x+ by any readout touching the carrier block.
+    let carrier_energy: f64 = miss_ynorm[..BALLAST_CARRIER_DIM]
+        .iter()
+        .map(|v| v * v)
+        .sum::<f64>()
+        .sqrt();
+    assert!(
+        carrier_energy > 1e-4,
+        "the miss must carry real RMSNorm gain that only the zero W_O block suppresses"
+    );
+
+    // (3) Write `s0`, five holds, active read of `s0`: a `tan(phi) * amplitude` hit.
+    head.step(&mut state, &write_s0);
+    for _ in 0..5 {
+        head.step(&mut state, &hold);
+    }
+    let (hit0, _) = head.step(&mut state, &read_s0);
+    let norm0 = phys_l2(&hit0);
+    let tan_phi = std::f64::consts::FRAC_PI_4.tan();
+    let target0 = (tan_phi * 1.0 / (1.0 + (tan_phi * 1.0).powi(2)).sqrt()) * phys_l2(&dir0);
+    assert!(
+        phys_cosine(&hit0, &dir0) > 0.999,
+        "s0 hit must read out along readout_dir_0"
+    );
+    assert!(
+        (norm0 - target0).abs() <= 2e-2,
+        "s0 hit gain {norm0:.6} must be {target0:.6}"
+    );
+    let w_u_top = canonical_basis_subspace("wu_top_8", H, 0..8);
+    let leak0 = w_u_top.leakage_norm(&hit0.iter().map(|&v| f64::from(v)).collect::<Vec<_>>());
+    assert!(leak0 < 1e-5, "s0 hit leaks {leak0:.3e} into W_U_top");
+
+    // (4) The very next step reads unwritten `s1`: no cross-slot bleed from `s0`.
+    let (cross, _) = head.step(&mut state, &read_s1);
+    assert!(
+        phys_l2(&cross) < 1e-4,
+        "cross-slot miss must be suppressed, got {}",
+        phys_l2(&cross)
+    );
+
+    // (5) Write `s1`, read `s1`: amplitude `0.5` scales the same carrier ratio.
+    head.step(&mut state, &write_s1);
+    let (hit1, _) = head.step(&mut state, &read_s1);
+    let target1 = (0.5 / (1.0 + 0.25f64).sqrt()) * phys_l2(&dir1);
+    assert!(
+        phys_cosine(&hit1, &dir1) > 0.999,
+        "s1 hit must read out along readout_dir_1"
+    );
+    assert!(
+        (phys_l2(&hit1) - target1).abs() <= 2e-2,
+        "s1 hit gain {:.6} must be {target1:.6}",
+        phys_l2(&hit1)
+    );
+    let leak1 = w_u_top.leakage_norm(&hit1.iter().map(|&v| f64::from(v)).collect::<Vec<_>>());
+    assert!(leak1 < 1e-5, "s1 hit leaks {leak1:.3e} into W_U_top");
+}
