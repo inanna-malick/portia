@@ -1,6 +1,11 @@
 # Portia repository map
 
-Portia compiles gradient-free weight edits and runs them alongside stateful token grammars. SQL uses Qwen3.5 Post and Base at 0.8B, 2B, 4B and 9B. The SQL wire, `QwenTurnWireStyle::PostThinkDirect`, opens thinking under `ThinkingStance` before the mode decision and emits a single plan line before the action. Committed KV history keeps the recorded decision and action tokens, not the turn’s thinking trace. The quantitative worlds exercise Qwen reasoning. Inkling-2-Mini uses its native `tml_v0` Exo coding VM, Markdown thinking grammar and multi-visit workers. Read the owning crate map before editing. For Exo, Inkling or DeepSWE also read the [Exo architecture decisions](docs/EXO_ARCHITECTURE_DECISIONS.md).
+Portia treats pretrained weights, recurrent/associative fast weights (`Gated-DeltaNet` and un-rotated `NoPE` attention), OODA context folding, and BPE skin grammars as **one continuous timescale-indexed state machine**:
+- **Timescale & perception-affordance alignment (`Skin` vs. `Cortex`):** Each invariant lives in the substrate matching its persistence and lookup structure. `SqlSessionSocket` and loop-free `< 450 KB` `.lark` grammars align visible catalog facts with legal syntax at the skin (`SHOW TABLES` matches legal scope; `DESCRIBE` discloses columns and value sketches together), while OODA context folding strips transient `<think>` scratchpads once their sufficient statistic has latched into `[MODE: .. \nPlan: .. <payload>]` and cortical memory.
+- **Coaxial place-and-route across `(Space × Time)`:** Pretraining already fabricates nonlinear semantic sensors at mid-layers (`L_mid`) and fluent behavioral effectors at late layers (`L_late`). Compilation measures `(Layer × Span)` readability and effector leverage over zero-prefix-variance counterfactual twins (`Claim-C` forced-mode replay, single-prefix `4`-way `ToolObs` isobars, and fibered `V_pin^perp` `Deflated@K`), then wires `Synapse(Sensor@(l_s, span_s) ──[Transport]──> Effector@(l_e, span_e))` inside the internal posture chart `ker(W_U_top)` (leaving immediate lexical readout unperturbed so `W_0` speaks in native syntax).
+- **Reference-ballasted RAM, associative pointers, & `M + K` factoring:** Scalar episode flags, `seen[q]` sets, and `-u_rut` inhibitors route through `SilentCarrierBallast` (`W_O[:, ballast] == 0` BOS reference axis anchoring `RMSNormGated` so misses emit exact `0.000` and hits follow `x / sqrt(1 + x^2)`); `1-of-N` schema bindings route through `AssociativeNoPE16` (`16`-bit tags in `NoPE` `∩ ker(W_V U W_U)` paired with measured `q_proj_gate` copy-head attenuation); and domain syntax (**Layer A**) stays orthogonal to reusable cross-domain posture overlays (**Layer B**).
+
+SQL runs across Qwen3.5 Post and Base (`0.8B`, `2B`, `4B`, `9B`) under `QwenTurnWireStyle::PostThinkDirect`. Quantitative and Rust-AST worlds exercise cross-domain reasoning. Inkling-2-Mini/Small run the native `tml_v0` Exo coding VM, Markdown thinking grammar, and multi-visit workers. Read the owning crate map before editing. For Exo, Inkling or DeepSWE also read the [Exo architecture decisions](docs/EXO_ARCHITECTURE_DECISIONS.md).
 
 ## Follow a SQL decision end to end
 
@@ -34,15 +39,7 @@ Portia compiles gradient-free weight edits and runs them alongside stateful toke
 - Keep each Rust source directory to at most eight sibling Rust files. Group related modules by responsibility. Follow the workspace tier DAG. Runtime substrates are solver-free, and the production CLI and world harnesses have distinct dependency boundaries.
 - Run engineering checks inside the project Nix shell. Use deterministic synthetic checkpoints for CPU integration. The operator owns real-model experiments. The [workspace hygiene suite](crates/foundation/portia-core/tests/workspace_tier_dag_and_hygiene_suite.rs) exercises the crate graph and repository layout.
 
-On a configured swarm-01 checkout, run `just buck-test` with the targets covering your change. For one case, run `just buck-case TARGET FILTER` on the worker without downloading a test binary. Use `--exact` with a full test name. Use `just buck-python` for all Python suites. For full qualification, run `just buck-test` for Rust and Python, followed by `just buck-build //:workspace_build`. [Subsystem test commands and checkout setup](docs/BUCK2_BUILD_AND_CACHE.md#build-and-run-tests)
-
-Cargo uses its available CPUs and honors `CARGO_BUILD_JOBS` when supplied. The full-workspace Cargo and Python checks run separately.
-
-```sh
-nix-shell --run 'CUDA_VISIBLE_DEVICES="" cargo clippy --workspace --all-targets -- -D warnings'
-nix-shell --run 'CUDA_VISIBLE_DEVICES="" cargo test --workspace'
-nix-shell --run "CUDA_VISIBLE_DEVICES='' python3 -m unittest discover -s scripts -p 'test_*.py'"
-```
+On a configured `swarm-01` checkout, always build and qualify via Buck2 (`just buck-test`, `just buck-case`, `just buck-python`) against persistent `portia-buck-worker.service` (`swarm-portia-worker status` / `swarm-portia-worker ensure` keeps the `10`-slot shared NativeLink cache lock-free across checkouts; regenerate `BUCK` files after adding or moving `.rs` modules via `swarm-command scripts/buck2/first-party`). Avoid ad-hoc `/tmp` Cargo rebuilds on `swarm-01`. Use Cargo directly only on non-Buck hosts or for the fast offline tier-hygiene check (`cargo test --locked --offline -p portia-core --test workspace_tier_dag_and_hygiene_suite`). [Subsystem test commands and checkout setup](docs/BUCK2_BUILD_AND_CACHE.md#build-and-run-tests)
 
 ## Remote GPU execution
 
