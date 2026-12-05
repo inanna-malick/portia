@@ -84,6 +84,9 @@ pub enum WsmSubcommand {
         /// Optional compile-time stance probe config for the quantitative calibration harvest.
         #[arg(long)]
         stance_probe: Option<PathBuf>,
+        /// Optional compile-time coding stance guard probe config (`StanceDomain::Coding`).
+        #[arg(long)]
+        coding_stance_probe: Option<PathBuf>,
         /// Cross-domain calibrated fragments for banked Post thinking duties.
         #[arg(long)]
         precommitment_files: Option<PathBuf>,
@@ -316,6 +319,7 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
             guard_roots,
             motor_turns,
             stance_probe,
+            coding_stance_probe,
             precommitment_files,
             model,
             model_family,
@@ -336,6 +340,7 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
                 guard_roots,
                 motor_turns,
                 stance_probe: stance_probe.as_deref(),
+                coding_stance_probe: coding_stance_probe.as_deref(),
                 precommitment_files: precommitment_files.as_deref(),
                 model: &model,
                 model_family: model_family.as_deref(),

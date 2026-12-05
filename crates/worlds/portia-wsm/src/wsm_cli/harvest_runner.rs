@@ -94,6 +94,7 @@ pub(super) struct WsmHarvestConfig<'a> {
     pub guard_roots: usize,
     pub motor_turns: Option<u8>,
     pub stance_probe: Option<&'a Path>,
+    pub coding_stance_probe: Option<&'a Path>,
     pub precommitment_files: Option<&'a Path>,
     pub model: &'a str,
     pub model_family: Option<&'a str>,
@@ -112,7 +113,7 @@ pub(super) struct WsmHarvestConfig<'a> {
 
 pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvestMetadata> {
     let WsmHarvestConfig {
-        guard_roots, motor_turns, stance_probe, precommitment_files,
+        guard_roots, motor_turns, stance_probe, coding_stance_probe, precommitment_files,
         model, model_family, roots, lanes, inspect_layer, seed, world_source, magnitude_band,
         bf16_background_prefixes, protect_stock_pass_stems, equation_trigger_cursor,
         out_spec_json, out_sidecar_safetensors,
@@ -237,6 +238,9 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
         stance.finish().with_context(|| format!(
             "writing quantitative stance fragment with omitted cells {:?}", boundaries.stance_omissions
         ))?;
+    }
+    if let Some(path) = coding_stance_probe {
+        capture.collect_coding_stance_probe(&mut worker, path, &checkpoint_revision, roots)?;
     }
     if rows.groups.is_empty() && world_source == WsmWorldSource::Category {
         capture.collect_twin_fallback(&mut worker, &mut rows)?;
