@@ -362,7 +362,7 @@ pub(super) fn emit_analytical_select(
         "anal_first_cte: CTE_NAME anal_first_cte_body\n",
         "anal_cte: CTE_NAME anal_cte_body\n",
         "anal_cte_body: ( CTE_AS_OPEN anal_def_stmt | anal_cte_cols CTE_AS_OPEN anal_body_stmt ) \")\"\n",
-        "anal_alias: K_AS IDENTIFIER | IMPLICIT_ALIAS\n",
+        "CORR_ALIAS_IDENT: IDENTIFIER & /(?-u:[a-zA-Z_][a-zA-Z0-9_]{0,29})/\nanal_alias: K_AS CORR_ALIAS_IDENT | IMPLICIT_ALIAS\n",
         "anal_base_rel: table_name anal_alias?\n",
         "anal_body_rel: (table_name | CTE_NAME) anal_alias?\n",
         "anal_first_scalar: physical_col | ( physical_sc_select_value | literal_value ) K_AS any_name\n",
@@ -430,7 +430,7 @@ pub(super) fn emit_analytical_select(
         .join("|");
     let _ = writeln!(
         out,
-        "IMPLICIT_ALIAS: /[ \\n]/ (IDENTIFIER & ~/(?i-u:{keywords})/)"
+        "IMPLICIT_ALIAS: /[ \\n]/ (CORR_ALIAS_IDENT & ~/(?i-u:{keywords})/)"
     );
     let wildcard_seen = relations.iter().any(|rel| rel.unscoped_wildcard_seen);
     if scoped_catalog {

@@ -344,17 +344,19 @@ pub(super) const fn cast_type_rule_for_dialect(dialect: SqlDialectKind) -> &'sta
 /// post-parse in `bound_sql::scope_cols::check_identifier_widths` rather than unrolling DFA states.
 pub(super) fn compile_non_reserved_identifier_terminal(_dialect: SqlDialectKind) -> String {
     let kw_union = PORTABLE_SQL_RESERVED_KEYWORDS.join("|");
-    const IDENT_UPPER_KW_GLUE: &str = "CROSSJOIN|DELETE|DENSE_RANK|EXCEPT|GROUPBY|HAVING|INNERJOIN|INSERT|INTERSECT|JOIN|LEFTJOIN|LIMIT|NATURALJOIN|OFFSET|ORDERBY|RIGHTJOIN|ROW_NUMBER|SELECT|SET|UNION|UPDATE|VALUES|WHERE";
+    const IDENT_UPPER_KW_GLUE: &str = "CROSS_?JOIN|FULL_?JOIN|GROUP_?BY|INNER_?JOIN|LEFT_?(?:OUTER_?)?JOIN|NATURAL_?JOIN|ORDER_?BY|OUTER_?JOIN|RIGHT_?(?:OUTER_?)?JOIN|ON_|USING_|WHERE_|HAVING_|LIMIT_|OFFSET_";
+    const IDENT_SINGLE_UPPER_KW_GLUE: &str = "DELETE|DENSE_RANK|EXCEPT|HAVING|INSERT|INTERSECT|JOIN|LIMIT|OFFSET|ROW_NUMBER|SELECT|SET|UNION|UPDATE|VALUES|WHERE";
     let kw_excl = format!(
-        "(?i-u:(?:{kw_union}|tables|columns|updat|inser|delet|selec|orderby|groupby|leftjoin|rightjoin|innerjoin|crossjoin|naturaljoin))"
+        "(?i-u:(?:{kw_union}|tables|columns|updat|inser|delet|selec))"
     );
     format!(
         concat!(
-            "IDENTIFIER\t\t: /(?-u:[a-zA-Z_][a-zA-Z0-9_]*)/ & ~/{kw_excl}/ & ~/(?-u:(?:{glue})[a-zA-Z0-9_]*)/\n",
+            "IDENTIFIER\t\t: /(?-u:[a-zA-Z_][a-zA-Z0-9_]*)/ & ~/{kw_excl}/ & ~/(?i-u:(?:{glue})[a-zA-Z0-9_]*)/ & ~/(?-u:(?:{single_glue})[a-zA-Z0-9_]*)/\n",
             "QUOTED_IDENT: /\"(?:[^\"\\r\\n]|\"\")+\"/\n",
         ),
         kw_excl = kw_excl,
         glue = IDENT_UPPER_KW_GLUE,
+        single_glue = IDENT_SINGLE_UPPER_KW_GLUE,
     )
 }
 

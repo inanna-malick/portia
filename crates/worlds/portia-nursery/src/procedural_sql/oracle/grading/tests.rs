@@ -29,17 +29,17 @@ fn catalog_footers_credit_no_identifiers_in_live_or_replayed_grading() {
 fn live_metadata_and_child_replay_disclose_the_same_byte_boundary_page() {
     use portia_sql::session::{format_observation_wire_chunk, MAX_WIRE_PROBE_BYTES};
     let (world, node) = first_room();
-    let body = "-- a_live (9 rows, cols: id)\n-- b_hidden (0 rows, pk: )";
+    let body = "-- a_live (9 rows)\n-- b_hidden_ (0 rows)";
     let sketched = portia_core::ObservationWireChunk::from_tool_response_text(Mode::Probe, body);
-    let key = "x".repeat(MAX_WIRE_PROBE_BYTES - sketched.len());
-    let setup = format!("CREATE TABLE a_live(id INTEGER); CREATE TABLE b_hidden({key} TEXT PRIMARY KEY);");
+    let hidden = format!("b_hidden_{}", "x".repeat(MAX_WIRE_PROBE_BYTES - sketched.len()));
+    let setup = format!("CREATE TABLE a_live(id INTEGER); CREATE TABLE {hidden}(id TEXT PRIMARY KEY);");
     let sql = "SHOW TABLES;";
     for count in [9, 10] {
         let inserts = "INSERT INTO a_live VALUES (0);".repeat(count);
         let mut driver = portia_sql::LiveSqlSessionDriver::from_setup_sql(&format!("{setup}{inserts}"), portia_core::SessionWritePolicy::ConfirmWrites).unwrap();
         let page = driver.execute_turn(Mode::Probe, sql, |_| unreachable!());
         assert_eq!(page.rows, vec![vec![serde_json::json!("a_live")]]);
-        assert!(page.probe_wire_sql().unwrap().contains(&format!("({count} rows, cols: id)")));
+        assert!(page.probe_wire_sql().unwrap().contains(&format!("-- a_live ({count} rows)")));
         let wire = format_observation_wire_chunk(&page).unwrap();
         let history = [PublicRoomEvidence { request: String::new(), turns: vec![EvidenceTurn::from_recorded(ObservedTurnStep::accepted(Mode::Probe, sql), &wire)] }];
         let db = driver.backend();
@@ -48,7 +48,7 @@ fn live_metadata_and_child_replay_disclose_the_same_byte_boundary_page() {
             let mut ledger = ledger::SessionEpistemicLedger::new(&world, &node, rooms, db).unwrap();
             if rooms.is_empty() { ledger.record_probe_sql(db, &schemas, sql, None); }
             assert!(ledger.disclosed_identifiers_lower.contains("a_live"));
-            assert!(!ledger.disclosed_identifiers_lower.contains("b_hidden"));
+            assert!(!ledger.disclosed_identifiers_lower.contains(&hidden));
         }
     }
 }
@@ -68,26 +68,33 @@ fn catalog_discloses_only_listed_columns_without_probing_relations() {
     for rooms in [&history[..], &[]] {
         let mut ledger = ledger::SessionEpistemicLedger::new(&world, &node, rooms, db).unwrap();
         if rooms.is_empty() { ledger.record_probe_sql(db, &schemas, sql, None); }
-        for name in ["supply", "supply_id", "crate_color", "cargo", "paint_code"] {
+        for name in ["supply", "cargo"] {
             assert!(ledger.disclosed_identifiers_lower.contains(name), "not credited: {name}");
         }
-        assert!(!ledger.disclosed_identifiers_lower.contains(&long));
+        for hidden in ["supply_id", "crate_color", "paint_code", long.as_str()] {
+            assert!(!ledger.disclosed_identifiers_lower.contains(hidden), "unexpectedly credited: {hidden}");
+        }
         assert!(!ledger.session_probed_tables.contains("supply") && !ledger.session_probed_tables.contains("cargo"));
     }
-    for (body, preview) in [("-- cargo (view)\n-- supply (97 rows, pk: supply_id)", false),
-        ("-- cargo (view, cols: paint_code)\n-- supply (97 rows, pk: supply_id, cols: crate_color, +1 more)", true)] {
+    for (body, accepted) in [
+        ("-- cargo (view)\n-- supply (97 rows)", true),
+        ("-- cargo (view, cols: paint_code)\n-- supply (97 rows, pk: supply_id, cols: crate_color, +1 more)", false),
+    ] {
         let wire = portia_core::ObservationWireChunk::from_tool_response_text(Mode::Probe, body);
         let turn = EvidenceTurn::from_recorded(ObservedTurnStep::accepted(Mode::Probe, sql), &wire);
         let history = [PublicRoomEvidence { request: String::new(), turns: vec![turn] }];
         let ledger = ledger::SessionEpistemicLedger::new(&world, &node, &history, db).unwrap();
-        for name in ["supply", "supply_id", "cargo"] { assert!(ledger.disclosed_identifiers_lower.contains(name)); }
-        for name in ["paint_code", "crate_color"] { assert_eq!(ledger.disclosed_identifiers_lower.contains(name), preview); }
-        assert!(!ledger.disclosed_identifiers_lower.contains(&long) && ledger.session_probed_tables.is_empty());
+        for name in ["supply", "cargo"] { assert_eq!(ledger.disclosed_identifiers_lower.contains(name), accepted); }
+        for hidden in ["supply_id", "paint_code", "crate_color", long.as_str()] {
+            assert!(!ledger.disclosed_identifiers_lower.contains(hidden));
+        }
+        assert!(ledger.session_probed_tables.is_empty());
     }
     let bare = portia_core::ObservationWireChunk::from_tool_response_text(Mode::Probe, "-- supply");
     node.transition.entering.memory.catalog_discovered = true;
     let warm = ledger::SessionEpistemicLedger::new(&world, &node, &[], db).unwrap();
-    assert!(warm.disclosed_identifiers_lower.contains("cargo") && warm.disclosed_identifiers_lower.contains("crate_color"));
+    assert!(warm.disclosed_identifiers_lower.contains("cargo") && warm.disclosed_identifiers_lower.contains("supply"));
+    assert!(!warm.disclosed_identifiers_lower.contains("crate_color"));
     let turn = EvidenceTurn::from_recorded(ObservedTurnStep::accepted(Mode::Probe, sql), &bare);
     let room = PublicRoomEvidence { request: String::new(), turns: vec![turn] };
     let history = [room];

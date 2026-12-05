@@ -88,6 +88,57 @@ fn hex_sqlite_lark_grammar_accepts_valid_join_and_rejects_hallucinated_think_col
     assert_eq!(receipt.rejected_verified, 13);
 }
 
+#[test]
+fn correlation_alias_seals_mixed_case_keyword_glue_and_overlong_implicit_aliases() {
+    let conn = SqlxMultiDbBackend::open_in_memory().unwrap();
+    conn.execute_raw_setup(
+        "PRAGMA foreign_keys = ON;
+         CREATE TABLE client_workspaces (workspace_id INTEGER PRIMARY KEY, seat_cap INTEGER NOT NULL);
+         CREATE TABLE usage_invoices (invoice_id INTEGER PRIMARY KEY, workspace_id INTEGER NOT NULL REFERENCES client_workspaces(workspace_id));",
+    )
+    .unwrap();
+    let graph = RelationalSchemaGraph::inspect_from_connection(&conn).unwrap();
+    let tables: Vec<TableSchema> = graph.tables.values().cloned().collect();
+    let lark = match compile_portable_lark_grammar_for_schemas_for_dialect(
+        &tables,
+        Mode::Read,
+        portia_sql::SqlDialectKind::Sqlite,
+    ) {
+        GrammarCartridgeSpec::LarkGrammar(g) => std::sync::Arc::unwrap_or_clone(g),
+        other => panic!("expected LarkGrammar, got {other:?}"),
+    };
+    let harness = TokenizerHarness::synthetic_byte_bpe(
+        &[b" LEFTJoin".to_vec(), b" ON_USAGE_".to_vec()],
+        b"<eos>",
+    )
+    .unwrap();
+    let verifier = GrammarVerifier::new(harness, GrammarUnderTest::Lark(lark.clone())).unwrap();
+    let alias_30 = "a23456789012345678901234567890";
+    let alias_31 = "a234567890123456789012345678901";
+    assert_eq!(alias_30.len(), 30);
+    assert_eq!(alias_31.len(), 31);
+    let suite = GrammarAuditSuite {
+        name: "correlation_alias_keyword_glue_and_width_seal".to_string(),
+        grammar: GrammarUnderTest::Lark(lark),
+        must_accept: vec![
+            format!("SELECT {alias_30}.seat_cap FROM client_workspaces {alias_30};"),
+            "SELECT cw.seat_cap FROM client_workspaces cw JOIN usage_invoiceS ui ON cw.workspace_id = ui.workspace_id;".to_string(),
+        ],
+        must_reject: vec![
+            "SELECT * FROM client_workspaces LEFTJoinSeatMemberships;".to_string(),
+            "SELECT * FROM client_workspaces JOIN usage_invoiceS ON_USAGE_INVOICE_POSTINGS;".to_string(),
+            "SELECT * FROM client_workspaces inner_join_seats;".to_string(),
+            "SELECT * FROM client_workspaces WHERE_active;".to_string(),
+            format!("SELECT * FROM client_workspaces {alias_31};"),
+            format!("SELECT * FROM client_workspaces AS {alias_31};"),
+        ],
+        max_step_micros_budget: 250_000,
+    };
+    let receipt = verifier.verify_batch_suite(&suite).unwrap();
+    assert_eq!(receipt.accepted_verified, 2);
+    assert_eq!(receipt.rejected_verified, 6);
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(32))]
 

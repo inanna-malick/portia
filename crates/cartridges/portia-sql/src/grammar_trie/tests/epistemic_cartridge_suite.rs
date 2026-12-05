@@ -164,7 +164,7 @@ fn catalog_identifiers_copy_into_describe_without_backslash_collisions() {
         portia_core::SessionWritePolicy::ConfirmWrites,
     ).unwrap();
     let show = driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!());
-    let tokens: Vec<_> = show.probe_wire_sql().unwrap().lines().map(|line| line.strip_prefix("-- ").unwrap().strip_suffix(" (0 rows, cols: id)").unwrap()).collect();
+    let tokens: Vec<_> = show.probe_wire_sql().unwrap().lines().map(|line| line.strip_prefix("-- ").unwrap().strip_suffix(" (0 rows)").unwrap()).collect();
     assert_eq!(tokens, [r#"E"a\r\nhub""#, r#""a\r\nhub""#, r#"E"z""\\\n""#]);
     let GrammarCartridgeSpec::LarkGrammar(grammar) = driver.payload_grammar_spec(Mode::Probe).unwrap() else { panic!("expected probe grammar") };
     verify_lark_suite("copy catalog identifiers", grammar,
@@ -188,7 +188,7 @@ fn catalog_pages_advance_past_a_dense_hub_and_count_sanitized_bytes() {
     let schemas = vec![TableSchema::new("a\r\nhub", vec![col_new("<sql>".repeat(MAX_WIRE_PROBE_BYTES / 5), "INTEGER", true)]), TableSchema::new("b", vec![])];
     let (body, names, more) = render_show_tables_catalog_sql_paged(&schemas, None, Some(1), None).unwrap();
     assert_eq!(names, ["a\r\nhub"]);
-    assert!(more && body.contains("fk/pk metadata omitted due to wire budget"));
+    assert!(more && body.starts_with(r#"-- E"a\r\nhub" (? rows)"#));
     let witness = crate::session::witnessed_catalog_entries(&body, &schemas);
     assert_eq!(witness.len(), 1);
     assert!(witness[0].key_identifiers.is_empty() && witness[0].preview_columns.is_empty());
@@ -271,7 +271,6 @@ fn catalog_count_precision_preserves_a_real_page_break_and_continuation() {
 fn singleton_catalog_uses_the_same_frame_budget_for_every_count() {
     use crate::session::{render_show_tables_catalog_sql_paged, MAX_WIRE_PROBE_BYTES};
     use crate::TableRowCount::{AtLeast, Estimate, Exact, Unknown};
-    // The full PK metadata is exactly at the frame limit with the longest count token.
     let mut worst =
         TableSchema::new("a", vec![col_new("k", "TEXT", true)]).with_row_count(AtLeast(u64::MAX));
     let (body, _, _) =
@@ -279,9 +278,9 @@ fn singleton_catalog_uses_the_same_frame_budget_for_every_count() {
             .unwrap();
     let framed_len =
         portia_core::ObservationWireChunk::from_tool_response_text(Mode::Probe, &body).len();
-    let key_len = MAX_WIRE_PROBE_BYTES - framed_len + 1;
-    for (len, compact) in [(key_len, false), (key_len + 1, true)] {
-        worst.columns[0].name = "k".repeat(len);
+    let name_len = MAX_WIRE_PROBE_BYTES - framed_len + 1;
+    for (len, fits) in [(name_len, true), (name_len + 1, false)] {
+        worst.table_name = "a".repeat(len);
         for count in [
             Unknown,
             Exact(0),
@@ -293,16 +292,13 @@ fn singleton_catalog_uses_the_same_frame_budget_for_every_count() {
             AtLeast(u64::MAX),
         ] {
             worst.row_count = count;
-            let (page, names, more) = render_show_tables_catalog_sql_paged(
+            let page = render_show_tables_catalog_sql_paged(
                 std::slice::from_ref(&worst),
                 None,
                 None,
                 None,
-            )
-            .unwrap();
-            assert_eq!(names, ["a"]);
-            assert!(!more);
-            assert_eq!(page.contains("fk/pk metadata omitted"), compact, "{count}");
+            );
+            assert_eq!(page.is_ok(), fits, "{count}");
         }
     }
 }
@@ -327,7 +323,7 @@ fn catalog_count_rollover_preserves_preview_page_and_witness() {
             }
             assert!(entries[0].preview_columns.is_empty());
             let (alone, _, _) = render_show_tables_catalog_sql_paged(&schemas[..1], None, None, None).unwrap();
-            assert_eq!(alone.contains(", cols: "), width == 214);
+            assert_eq!(alone, format!("-- a ({count} rows)"));
             if width == 216 {
                 // The previous 20-digit reserve admitted this identifier. Only its decimal
                 // wire spelling is evidence of the historical preview.
@@ -354,11 +350,9 @@ fn catalog_keys_round_trip_and_preview_excludes_multiline_columns() {
     ).unwrap();
     let schemas = driver.backend().discover_schemas().unwrap();
     let (page, _, _) = render_show_tables_catalog_sql_paged(&schemas, None, None, None).unwrap();
-    assert_eq!(page.lines().next().unwrap(), r#"-- items (0 rows, pk: E"a\nb", fk: E"child\nkey" -> parent.E"x\ny", cols: "a\nb", +1 more)"#);
+    assert_eq!(page, "-- items (0 rows)\n-- parent (0 rows)");
     let entries = witnessed_catalog_page(&page, &schemas, None, None, None).unwrap();
-    assert_eq!(entries[0].key_identifiers, ["a\nb", "child\nkey", "parent", "x\ny"]);
-    assert_eq!(entries[0].preview_columns, [r"a\nb"]);
-    assert!(witnessed_catalog_page(&page.replace("pk: E", "pk: "), &schemas, None, None, None).is_none());
+    assert!(entries[0].key_identifiers.is_empty() && entries[0].preview_columns.is_empty());
     let historical = r#"-- items (9 rows, pk: "a\nb", fk: "child\nkey" -> parent."x\ny", cols: "a\nb", E"not\rcopyable")
 -- parent (2 rows, pk: "x\ny")"#;
     assert!(witnessed_catalog_page(historical, &schemas, None, None, None).is_none());
@@ -409,12 +403,11 @@ fn live_keys_and_case_folded_legacy_fk_owners_replay_separately() {
     ).unwrap();
     let schemas = driver.backend().discover_schemas().unwrap();
     let (page, _, _) = render_show_tables_catalog_sql_paged(&schemas, None, None, None).unwrap();
+    assert_eq!(page, "-- child (0 rows)\n-- parent (0 rows)");
     let live = witnessed_catalog_page(&page, &schemas, None, None, None).unwrap();
-    assert_eq!(live[0].key_identifiers, ["ref", "PARENT", r"x\ny"]);
-    assert_eq!(live[1].key_identifiers, [r"x\ny"]);
-    let old = page.replace(r#"E"x\\ny""#, r#""x\ny""#);
-    assert_ne!(old, page);
-    assert!(witnessed_catalog_page(&old, &schemas, None, None, None).is_none());
+    assert!(live[0].key_identifiers.is_empty() && live[1].key_identifiers.is_empty());
+    let old = "-- child (0 rows, fk: ref -> PARENT.\"x\ny\")\n-- parent (0 rows, pk: \"x\ny\")";
+    assert!(witnessed_catalog_page(old, &schemas, None, None, None).is_none());
 }
 
 #[test]
@@ -428,10 +421,10 @@ fn framed_catalog_counts_uncopyable_columns_without_disclosing_them() {
     let obs = driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!());
     let wire = format_observation_wire_chunk(&obs).unwrap();
     let body = portia_core::ObservationWireChunk::extract_tool_response_body(&wire).unwrap().trim();
-    assert_eq!(body, "-- items (0 rows, cols: name, +3 more)\n-- v (view)");
+    assert_eq!(body, "-- items (0 rows)\n-- v (view)");
     let schemas = driver.backend().discover_schemas().unwrap();
     let entries = witnessed_catalog_page(body, &schemas, None, None, None).unwrap();
-    assert_eq!(entries[0].preview_columns, ["name"]);
+    assert!(entries[0].preview_columns.is_empty());
     assert!(entries[1].preview_columns.is_empty());
 }
 
@@ -447,24 +440,19 @@ fn catalog_witness_matches_view_and_base_previews_at_both_budgets() {
         let entries = witnessed_catalog_entries(&page, std::slice::from_ref(&schema));
         assert!(witnessed_catalog_entries("-- items", std::slice::from_ref(&schema)).is_empty());
         assert_eq!(entries.len(), 1);
-        if kind == RelationKind::View {
-            assert_eq!(page, "-- items (view)");
-            assert!(entries[0].preview_columns.is_empty());
-        } else {
-            assert_eq!(page, "-- items (? rows, pk: id, cols: first_col, +1 more)");
-            assert_eq!(entries[0].preview_columns, ["first_col"]);
-        }
+        let expected_item = if kind == RelationKind::View { "-- items (view)" } else { "-- items (? rows)" };
+        assert_eq!(page, expected_item);
+        assert!(entries[0].key_identifiers.is_empty() && entries[0].preview_columns.is_empty());
         let filler = TableSchema::new("a", vec![col_new("x".repeat(MAX_WIRE_PROBE_BYTES - 150), "TEXT", true)]);
         let last = TableSchema::new("b", vec![col_new("id", "INTEGER", true), col_new("y".repeat(160), "TEXT", false)]).with_relation_kind(kind);
         let schemas = [filler, last];
         let (page, names, more) = render_show_tables_catalog_sql_paged(&schemas, None, None, None).unwrap();
         assert!(!more && names == ["a", "b"]);
-        let expected = if kind == RelationKind::View { "-- b (view)" } else { "-- b (? rows, pk: id)" };
+        let expected = if kind == RelationKind::View { "-- b (view)" } else { "-- b (? rows)" };
         assert_eq!(page.lines().last().unwrap(), expected);
         let entries = witnessed_catalog_entries(&page, &schemas);
         assert_eq!(entries.len(), 2);
-        assert_eq!(entries[1].key_identifiers.contains(&"id"), kind == RelationKind::BaseTable);
-        assert!(entries[1].preview_columns.is_empty());
+        assert!(entries[1].key_identifiers.is_empty() && entries[1].preview_columns.is_empty());
     }
 }
 

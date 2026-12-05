@@ -125,33 +125,18 @@ pub fn render_show_tables_catalog_sql_paged(
         let count_reserve = if schema.relation_kind == RelationKind::BaseTable {
             count_width_reserve(schema.row_count)
         } else { 0 };
-        let fit = |row: String| {
-            let size = used + usize::from(!names.is_empty()) + wire_len(&row) + count_reserve;
-            footers.iter().find(|suffix| size + wire_len(suffix) <= super::MAX_WIRE_PROBE_BYTES)
-                .map(|suffix| (row, size, suffix.clone()))
-        };
-        let mut options = catalog_row_options(schema, schema.row_count);
-        let (metadata, _) = options.pop().expect("catalog always includes a metadata-only row");
-        let (row, size, hint) = match fit(metadata) {
-            Some(entry) => entry,
-            None if !names.is_empty() => break,
-            None => (schema.relation_kind == RelationKind::BaseTable)
-                .then(|| { options.clear(); fit(compact_base_row(schema, schema.row_count)) }).flatten()
-                .ok_or("SHOW TABLES entry exceeds the probe wire budget; narrow LIKE or OFFSET past this table")?,
+        let row = catalog_row(schema, schema.row_count);
+        let size = used + usize::from(!names.is_empty()) + wire_len(&row) + count_reserve;
+        let Some(hint) = footers.iter().find(|suffix| size + wire_len(suffix) <= super::MAX_WIRE_PROBE_BYTES) else {
+            if !names.is_empty() { break; }
+            return Err("SHOW TABLES entry exceeds the probe wire budget; narrow LIKE or OFFSET past this table");
         };
         used = size;
-        rows.push((row, options.pop()));
-        footer = hint;
+        rows.push(row);
+        footer = hint.clone();
         names.push(schema.table_name.clone());
     }
-    let mut spare = super::MAX_WIRE_PROBE_BYTES - used - wire_len(&footer);
-    let mut body = rows.into_iter().map(|(row, preview)| {
-        if let Some((preview, _)) = preview {
-            let extra = wire_len(&preview) - wire_len(&row);
-            if extra <= spare { spare -= extra; return preview; }
-        }
-        row
-    }).collect::<Vec<_>>().join("\n");
+    let mut body = rows.join("\n");
     body.push_str(&footer);
     let has_more = start + names.len() < total;
     Ok((body, names, has_more))
@@ -168,10 +153,6 @@ pub struct WitnessedCatalogEntry<'a> {
     pub preview_columns: Vec<&'a str>,
 }
 
-fn compact_base_row(schema: &TableSchema, count: TableRowCount) -> String {
-    format!("-- {} ({count} rows; fk/pk metadata omitted due to wire budget)", catalog_table_ident(&schema.table_name))
-}
-
 /// Match only exact renderings, using the row count on the recorded wire, not today's count.
 pub fn witnessed_catalog_entries<'a>(body: &str, schemas: &'a [TableSchema]) -> Vec<WitnessedCatalogEntry<'a>> {
     let entries: BTreeSet<_> = body.lines().collect();
@@ -184,24 +165,13 @@ pub fn witnessed_catalog_entries<'a>(body: &str, schemas: &'a [TableSchema]) -> 
 
 fn witnessed_catalog_row<'a>(line: &str, schema: &'a TableSchema) -> Option<WitnessedCatalogEntry<'a>> {
     let details = line.strip_prefix(&format!("-- {} (", catalog_table_ident(&schema.table_name)))?;
-    let base = schema.relation_kind == RelationKind::BaseTable;
-    let count = if base {
+    let count = if schema.relation_kind == RelationKind::BaseTable {
         TableRowCount::from_wire_token(details.split_once(' ')?.0)?
     } else {
         TableRowCount::Unknown
     };
-    if base && line == compact_base_row(schema, count) {
-        return Some(WitnessedCatalogEntry { schema, key_identifiers: vec![], preview_columns: vec![] });
-    }
     let (_, preview_columns) = catalog_row_options(schema, count).into_iter().find(|(row, _)| row == line)?;
-    let mut key_identifiers = Vec::new();
-    if base {
-        key_identifiers.extend(schema.columns.iter().filter(|col| col.is_primary_key()).map(|col| col.name.as_str()));
-        for fk in &schema.foreign_keys {
-            key_identifiers.extend([fk.child_fk_column.as_str(), fk.parent_table.as_str(), fk.parent_pk_column.as_str()]);
-        }
-    }
-    Some(WitnessedCatalogEntry { schema, key_identifiers, preview_columns })
+    Some(WitnessedCatalogEntry { schema, key_identifiers: vec![], preview_columns })
 }
 
 pub fn witnessed_catalog_page<'a>(body: &str, schemas: &'a [TableSchema], like_pattern: Option<&str>, limit: Option<usize>, offset: Option<usize>) -> Option<Vec<WitnessedCatalogEntry<'a>>> {
@@ -232,73 +202,22 @@ fn render_catalog_rows(sorted: &[&TableSchema]) -> String {
         .map(|(row, _)| row).collect::<Vec<_>>().join("\n")
 }
 
-const CATALOG_LINE_BUDGET: usize = 256;
-
 fn catalog_key_ident(name: &str) -> String {
     if name.contains(r"\r") || name.contains(r"\n") { crate::TableName::escape_wire_ident(name) } else { catalog_table_ident(name) }
 }
 
-fn preview_spelling_survives_framing(name: &str) -> bool {
-    let spelling = format_ddl_ident(name);
-    portia_core::sanitize_tool_response_text_for_wire(&spelling) == spelling
+fn catalog_row(sc: &TableSchema, count: TableRowCount) -> String {
+    let tname = catalog_table_ident(&sc.table_name);
+    if sc.relation_kind == RelationKind::View {
+        format!("-- {tname} (view)")
+    } else {
+        format!("-- {tname} ({count} rows)")
+    }
 }
 
-/// Most informative first. Both replay and pagination use the same finite set of row shapes.
+/// Both replay and pagination share the canonical relation-only catalog line shape.
 fn catalog_row_options(sc: &TableSchema, count: TableRowCount) -> Vec<(String, Vec<&str>)> {
-    let tname = catalog_table_ident(&sc.table_name);
-    let view = sc.relation_kind == RelationKind::View;
-    let prefix = if view { format!("-- {tname} (view") } else {
-        let key_ident = catalog_key_ident;
-        let pk_cols = primary_key_names(sc, key_ident);
-        let pk_part = match pk_cols.as_slice() {
-            [] => String::new(),
-            [single] => format!(", pk: {single}"),
-            many => format!(", pk: ({})", many.join(", ")),
-        };
-        let fk_part = if sc.foreign_keys.is_empty() {
-            String::new()
-        } else {
-            let edges: Vec<String> = sc
-                .foreign_keys
-                .iter()
-                .map(|fk| {
-                    format!(
-                        "{} -> {}.{}",
-                        key_ident(&fk.child_fk_column),
-                        catalog_table_ident(&fk.parent_table),
-                        key_ident(&fk.parent_pk_column)
-                    )
-                })
-                .collect();
-            format!(", fk: {}", edges.join(", "))
-        };
-        format!("-- {tname} ({count} rows{pk_part}{fk_part}")
-    };
-    let mut options = Vec::with_capacity(2);
-    let reserve = if view { 0 } else { count_width_reserve(count) };
-    if prefix.len() + reserve < CATALOG_LINE_BUDGET {
-        let fk_columns: BTreeSet<_> = sc.foreign_keys.iter().map(|fk| fk.child_fk_column.as_str()).collect();
-        let mut columns: Vec<_> = sc.columns.iter().filter(|col| view || (!col.is_primary_key() && !fk_columns.contains(col.name.as_str())))
-            .map(|col| col.name.as_str()).collect();
-        let total = columns.len();
-        columns.retain(|name| !name.contains(['\r', '\n']) && !name.trim().is_empty() && preview_spelling_survives_framing(name));
-        let mut preview = format!("{prefix}, cols: ");
-        let mut best = None;
-        for (index, col) in columns.iter().enumerate() {
-            if index != 0 { preview.push_str(", "); }
-            preview.push_str(&catalog_table_ident(col));
-            let bytes = reserve + portia_core::sanitize_tool_response_text_for_wire(&preview).len();
-            if bytes + 1 > CATALOG_LINE_BUDGET { break; }
-            let remaining = total - index - 1;
-            let tail = if remaining == 0 { ")".into() } else if view { continue; } else { format!(", +{remaining} more)") };
-            if bytes + tail.len() <= CATALOG_LINE_BUDGET {
-                best = Some((format!("{preview}{tail}"), index + 1));
-            }
-        }
-        if let Some((row, shown)) = best { options.push((row, columns[..shown].to_vec())); }
-    }
-    options.push((format!("{prefix})"), vec![]));
-    options
+    vec![(catalog_row(sc, count), vec![])]
 }
 
 fn sample_table_for_sketch(
