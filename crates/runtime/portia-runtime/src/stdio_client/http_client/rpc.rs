@@ -8,6 +8,7 @@ use super::http_policy::{
 use super::{HttpInklingWorkerClient, HttpWorkerSharedCore, WorkerRetirement};
 use crate::error::{Result, WorkerFatalError};
 use crate::stdio_client::pipes::effective_timeout_for_request;
+use crate::stdio_client::protocol::raw_rpc::{decode_raw_worker_response, drop_slot, promote_query_response};
 use crate::stdio_client::protocol::{WorkerRequest, WorkerResponse};
 use backon::Retryable;
 use portia_core::RawKvPersistence;
@@ -223,7 +224,7 @@ impl HttpInklingWorkerClient {
     }
 
     pub(in crate::stdio_client) fn drop_slot_after_frontier_transport_loss(&self, slot: &str) -> Result<bool> {
-        super::super::pipes::drop_slot(slot, |req| {
+        drop_slot(slot, |req| {
             let response = self.send_close_slot_request(slot, req)?;
             let status = response.status().as_u16();
             let body = run_http_future(async move {
@@ -271,17 +272,6 @@ impl HttpInklingWorkerClient {
         lock_unpoisoned(&self.core.active_slots_registry).clone()
     }
 
-    /// Direct generation owns its writable destinations, including per-request slot overrides.
-    pub(super) fn track_generation_slots(&mut self, req: &WorkerRequest) {
-        let slots = self.register_generation_slots_on_slot(self.active_kv_slot.as_deref(), req);
-        if !slots.is_empty() {
-            for slot in slots {
-                self.owned_kv_slots.insert(slot);
-            }
-            self.slot_closed = false;
-        }
-    }
-
     fn parse_http_worker_response(
         &self,
         body_str: &str,
@@ -300,43 +290,40 @@ impl HttpInklingWorkerClient {
                 detail: format!("HTTP {http_status}: {e}"),
             })?;
 
-        let response = serde_json::from_value::<WorkerResponse>(val);
-        if let Some(message) = response
-            .as_ref()
-            .ok()
-            .and_then(WorkerResponse::poisoned_reason)
-        {
-            return Err(self.core.record_poison(message).into());
-        }
-        if http_status == 409 {
-            if let Ok(WorkerResponse::Error { error_kind: Some(crate::WorkerErrorKind::StaleMountEpoch), message }) = response {
-                return Err(crate::RuntimeError::StaleMountEpoch { message });
+        match serde_json::from_value::<WorkerResponse>(val) {
+            Ok(parsed) => {
+                let response = decode_raw_worker_response(
+                    parsed,
+                    http_status == 409,
+                    |message| self.core.record_poison(message),
+                )?;
+                if !(200..300).contains(&http_status) {
+                    if let WorkerResponse::Error { message, .. } = response {
+                        return Err(WorkerFatalError::RemoteWorkerError { message }.into());
+                    }
+                    return Err(WorkerFatalError::HttpTransport(format!(
+                        "HTTP {http_status}: {}",
+                        trimmed.chars().take(512).collect::<String>()
+                    ))
+                    .into());
+                }
+                Ok(response)
+            }
+            Err(e) => {
+                if !(200..300).contains(&http_status) {
+                    return Err(WorkerFatalError::HttpTransport(format!(
+                        "HTTP {http_status}: {}",
+                        trimmed.chars().take(512).collect::<String>()
+                    ))
+                    .into());
+                }
+                Err(WorkerFatalError::InvalidWireJson {
+                    raw: trimmed.chars().take(512).collect(),
+                    detail: e.to_string(),
+                }
+                .into())
             }
         }
-        if let Ok(WorkerResponse::Error { error_kind: Some(crate::WorkerErrorKind::SlotPoisoned), message }) = response {
-            return Err(crate::RuntimeError::SlotPoisoned { message });
-        }
-        if let Ok(WorkerResponse::ThinkingBudgetAborted { phase, budget, slot_id }) = response {
-            return Err(crate::RuntimeError::ThinkingBudgetAborted { phase, budget, slot_id });
-        }
-        if !(200..300).contains(&http_status) {
-            if let Ok(WorkerResponse::Error { message, .. }) = response {
-                return Err(WorkerFatalError::RemoteWorkerError { message }.into());
-            }
-            return Err(WorkerFatalError::HttpTransport(format!(
-                "HTTP {http_status}: {}",
-                trimmed.chars().take(512).collect::<String>()
-            ))
-            .into());
-        }
-
-        response.map_err(|e| {
-            WorkerFatalError::InvalidWireJson {
-                raw: trimmed.chars().take(512).collect(),
-                detail: e.to_string(),
-            }
-            .into()
-        })
     }
 
     pub(in crate::stdio_client) fn send_raw_rpc_on_slot(
@@ -496,16 +483,6 @@ impl HttpInklingWorkerClient {
         kv_slot: Option<&str>,
         req: &WorkerRequest,
     ) -> Result<WorkerResponse> {
-        let resp = self.send_raw_rpc_on_slot(kv_slot, req)?;
-        if let WorkerResponse::Error { message, .. } = &resp {
-            return Err(WorkerFatalError::RemoteWorkerError {
-                message: message.clone(),
-            }
-            .into());
-        }
-        if let WorkerResponse::UnknownOp { op } = &resp {
-            return Err(WorkerFatalError::UnknownOp { op: op.clone() }.into());
-        }
-        Ok(resp)
+        promote_query_response(self.send_raw_rpc_on_slot(kv_slot, req)?)
     }
 }

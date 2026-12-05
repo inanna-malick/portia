@@ -1,48 +1,9 @@
+use super::protocol::raw_rpc::{
+    clone_slot, decode_raw_worker_response, delegate_worker_transport_rpc, drop_prefix, drop_slot,
+    prepare_stdio_remote_request, promote_query_response, PreparedRpcStaging, RawWorkerRpc,
+    RpcScope,
+};
 use super::*;
-
-pub(super) fn prefill_token_batch_request(
-    bank: CartridgeBank,
-    pen: PenOwner,
-    batches: &[Vec<u32>],
-    kv_disposition: KvPrefillDisposition,
-    capture: &CaptureRequest,
-) -> WorkerRequest {
-    WorkerRequest::Prefill {
-        bank,
-        pen,
-        text: NormalizedWireChunk::from_user_prompt_envelope(""),
-        token_batches: batches.to_vec(),
-        reset_kv: kv_disposition.should_reset_kv(),
-        capture_layers: capture.layers.clone(),
-        capture_sites: capture.sites.clone(),
-        capture_residual: capture.values.includes_residual(),
-    }
-}
-
-pub(super) fn accept_prefill(response: WorkerResponse) -> Result<PrefillOutcome> {
-    match response {
-        WorkerResponse::Prefilled { token_ids, captured_layers, captured_sites, top_token_ids } => {
-            Ok(PrefillOutcome { token_ids, captured_layers, captured_sites, top_token_ids })
-        }
-        other => Err(WorkerFatalError::ProtocolMismatch(format!(
-            "expected Prefilled response, got {other:?}"
-        ))
-        .into()),
-    }
-}
-
-pub(super) fn accept_prefill_token_batches(
-    response: WorkerResponse,
-    batches: &[Vec<u32>],
-) -> Result<PrefillOutcome> {
-    let outcome = accept_prefill(response)?;
-    if !outcome.token_ids.iter().eq(batches.iter().flatten()) {
-        return Err(WorkerFatalError::ProtocolMismatch(
-            "worker acknowledged different replay token IDs".into(),
-        ).into());
-    }
-    Ok(outcome)
-}
 
 impl StdioQwenWorkerClient {
     pub(super) fn send_raw_rpc_on_slot(
@@ -117,23 +78,12 @@ impl StdioQwenWorkerClient {
                 raw: resp_line,
                 detail: e.to_string(),
             })?;
-        if let Some(message) = response.poisoned_reason() {
+        decode_raw_worker_response(response, true, |message| {
             self.mark_unhealthy_poisoned();
-            return Err(WorkerFatalError::WorkerPoisoned {
+            WorkerFatalError::WorkerPoisoned {
                 message: message.to_owned(),
             }
-            .into());
-        }
-        if let WorkerResponse::Error { error_kind: Some(WorkerErrorKind::SlotPoisoned), message } = response {
-            return Err(RuntimeError::SlotPoisoned { message });
-        }
-        if let WorkerResponse::Error { error_kind: Some(WorkerErrorKind::StaleMountEpoch), message } = response {
-            return Err(RuntimeError::StaleMountEpoch { message });
-        }
-        if let WorkerResponse::ThinkingBudgetAborted { phase, budget, slot_id } = response {
-            return Err(RuntimeError::ThinkingBudgetAborted { phase, budget, slot_id });
-        }
-        Ok(response)
+        })
     }
 
     pub(super) fn send_raw_rpc(&mut self, req: &WorkerRequest) -> Result<WorkerResponse> {
@@ -146,17 +96,7 @@ impl StdioQwenWorkerClient {
         kv_slot: Option<&str>,
         req: &WorkerRequest,
     ) -> Result<WorkerResponse> {
-        let resp = self.send_raw_rpc_on_slot(kv_slot, req)?;
-        if let WorkerResponse::Error { message, .. } = &resp {
-            return Err(WorkerFatalError::RemoteWorkerError {
-                message: message.clone(),
-            }
-            .into());
-        }
-        if let WorkerResponse::UnknownOp { op } = &resp {
-            return Err(WorkerFatalError::UnknownOp { op: op.clone() }.into());
-        }
-        Ok(resp)
+        promote_query_response(self.send_raw_rpc_on_slot(kv_slot, req)?)
     }
 
     pub fn query_stdio_worker(&mut self, req: &WorkerRequest) -> Result<WorkerResponse> {
@@ -176,7 +116,9 @@ impl StdioQwenWorkerClient {
         dst_role_bank: Option<CartridgeBank>,
         reprefill_spans: Vec<ReplaySuffixSpan>,
     ) -> Result<ClonedKvSlotOutcome> {
-        pipes::clone_slot(src_slot, dst_slot, dst_role_bank, reprefill_spans, |req| self.send_raw_rpc_on_slot(None, req))
+        clone_slot(src_slot, dst_slot, dst_role_bank, reprefill_spans, |req| {
+            self.send_raw_rpc_on_slot(None, req)
+        })
     }
 
     #[must_use]
@@ -237,7 +179,7 @@ impl StdioQwenWorkerClient {
         if !self.is_healthy() {
             return Ok(false);
         }
-        pipes::drop_slot(target, |req| self.send_raw_rpc_on_slot(None, req))
+        drop_slot(target, |req| self.send_raw_rpc_on_slot(None, req))
     }
 
     pub fn drop_kv_slots_prefix(&mut self, prefix: &str) -> Result<Vec<String>> {
@@ -255,17 +197,82 @@ impl StdioQwenWorkerClient {
         if !self.is_healthy() {
             return Ok(Vec::new());
         }
-        pipes::drop_prefix(trimmed, |req| self.send_raw_rpc_on_slot(None, req))
+        drop_prefix(trimmed, |req| self.send_raw_rpc_on_slot(None, req))
+    }
+}
+
+impl RawWorkerRpc for StdioQwenWorkerClient {
+    fn default_capture(&self) -> &CaptureRequest {
+        &self.default_capture
     }
 
-    pub(super) fn effective_capture<'a>(
-        &'a self,
-        explicit: &'a CaptureRequest,
-    ) -> &'a CaptureRequest {
-        if explicit.is_empty() {
-            &self.default_capture
-        } else {
-            explicit
+    fn active_slot_id(&self) -> &str {
+        <Self as WorkerTransport>::active_kv_slot_id(self)
+    }
+
+    fn send_rpc(&mut self, scope: RpcScope, req: WorkerRequest) -> Result<WorkerResponse> {
+        match scope {
+            RpcScope::SlotForward | RpcScope::ActiveSlot => self.send_raw_rpc(&req),
+            RpcScope::Global => self.send_raw_rpc_on_slot(None, &req),
         }
     }
+
+    fn prepare_request(&mut self, req: &mut WorkerRequest) -> Result<PreparedRpcStaging> {
+        prepare_stdio_remote_request(req, self.is_remote())
+    }
+}
+
+impl WorkerTransport for StdioQwenWorkerClient {
+    fn bank_resolution_policy(&self) -> BankResolutionPolicy {
+        self.mounted_cartridge
+            .bank_resolution_policy_for_worker(&self.provenance)
+    }
+
+    fn manifest_mode_grammar(&self, mode: Mode) -> Option<GrammarCartridgeSpec> {
+        self.manifest_mode_grammars.get(&mode).cloned()
+    }
+
+    fn provenance(&self) -> RuntimeProvenance {
+        self.provenance.clone()
+    }
+
+    fn worker_pid(&self) -> Option<u32> {
+        Some(Self::worker_pid(self))
+    }
+
+    fn active_kv_slot_id(&self) -> &str {
+        self.active_kv_slot
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default")
+    }
+
+    fn select_kv_slot(&mut self, kv_slot: &str) {
+        Self::select_kv_slot(self, kv_slot);
+    }
+
+    fn clone_kv_slot(&mut self, src_slot: &str, dst_slot: &str) -> Result<bool> {
+        Self::clone_kv_slot(self, src_slot, dst_slot)
+    }
+
+    fn clone_kv_slot_with_role(
+        &mut self,
+        src: &str,
+        dst: &str,
+        dst_role_bank: Option<CartridgeBank>,
+        reprefill_spans: Vec<ReplaySuffixSpan>,
+    ) -> Result<ClonedKvSlotOutcome> {
+        Self::clone_kv_slot_with_role(self, src, dst, dst_role_bank, reprefill_spans)
+    }
+
+    fn drop_kv_slot(&mut self, kv_slot: &str) -> Result<bool> {
+        Self::drop_kv_slot(self, kv_slot)
+    }
+
+    fn drop_kv_slots_prefix(&mut self, prefix: &str) -> Result<Vec<String>> {
+        Self::drop_kv_slots_prefix(self, prefix)
+    }
+
+    delegate_worker_transport_rpc!();
 }

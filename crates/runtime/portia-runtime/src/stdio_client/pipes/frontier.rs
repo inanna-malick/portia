@@ -4,8 +4,7 @@
 use super::{MAX_WORKER_LINE_BYTES, SharedStdioWorkerHandle, PhysicalQwenWorker};
 use crate::error::{Result, RuntimeError, WorkerFatalError};
 use crate::stdio_client::protocol::{
-    FrontierBatchWidths, FrontierSlotReply, FrontierSlotRequest, WorkerErrorKind, WorkerRequest,
-    WorkerResponse,
+    FrontierBatchWidths, FrontierSlotReply, FrontierSlotRequest, WorkerRequest, WorkerResponse,
 };
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -534,20 +533,14 @@ fn capture_reply_bytes(request: &WorkerRequest, hidden_size: usize) -> usize {
 }
 
 fn settle(response: WorkerResponse) -> Result<WorkerResponse> {
-    match response {
-        WorkerResponse::Error {
-            message,
-            error_kind: Some(WorkerErrorKind::SlotPoisoned),
-        } => Err(RuntimeError::SlotPoisoned { message }),
-        WorkerResponse::Error {
-            message,
-            error_kind: Some(WorkerErrorKind::StaleMountEpoch),
-        } => Err(RuntimeError::StaleMountEpoch { message }),
-        WorkerResponse::Error { message, .. } => {
-            Err(WorkerFatalError::RemoteWorkerError { message }.into())
-        }
-        reply => Ok(reply),
-    }
+    crate::stdio_client::protocol::raw_rpc::decode_raw_worker_response(
+        response,
+        true,
+        |message| WorkerFatalError::WorkerPoisoned {
+            message: message.to_owned(),
+        },
+    )
+    .and_then(crate::stdio_client::protocol::raw_rpc::promote_query_response)
 }
 
 #[cfg(test)]

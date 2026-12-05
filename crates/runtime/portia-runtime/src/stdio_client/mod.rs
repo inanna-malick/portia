@@ -50,22 +50,20 @@ pub use protocol::{
 #[cfg(test)]
 pub(in crate::stdio_client) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-use crate::error::{Result, RuntimeError, WorkerLaunchError};
+use crate::error::{Result, WorkerLaunchError};
 use pipes::{
     apply_runtime_ld_library_path, default_worker_rpc_timeout_with_flag,
-    effective_timeout_for_request, prepare_remote_safe_deflated_intervention,
-    prepare_remote_safe_deflated_siblings_request, prepare_remote_safe_turn_spec,
+    effective_timeout_for_request,
     spawn_stderr_drain, spawn_stdout_line_reader,
 };
 use portia_arch::model_identity::{is_executable_python_candidate, resolve_default_worker_python};
-use portia_core::coords::LayerMap;
 use portia_core::coords::VisitStepIndex;
 use portia_core::exo::{
     Collar4SpliceWireSpec, ExoDeflatedSiblingsRequest, KvSlotId, ReplaySuffixSpan, SnapshotId,
 };
 use portia_core::relay::protocol::inkling_exo_isa::ExoDeflatedTurnInterventionSpec;
 use portia_core::relay::protocol::{
-    DeflatedSiblingsWireReply, DeflatedSiblingsWireRequest, ExoIsaTurnRequestSpec,
+    ExoIsaTurnRequestSpec,
     GenerateRawTokensBatchRequest, GenerateRawTokensRequest, InspectBf16ForwardRequest,
     QwenDeflatedSiblingsRequest, ReloadCartridgeReply, ReloadCartridgeRequest,
     VerifyCausalForkSwapRequest,
@@ -116,7 +114,6 @@ impl Drop for StdioQwenWorkerClient {
 }
 
 mod connection;
-mod transport;
 impl StdioQwenWorkerClient {
     /// Exact shell or argv invocation for linking a calibration checkpoint to its worker producer.
     /// Clients built from an already-running child have no measured launch command.
@@ -179,7 +176,7 @@ impl StdioQwenWorkerClient {
                 self.manifest_mode_grammars = match inspected {
                     Some(portia_arch::model_identity::InspectedCartridge::Layer { manifest, .. }) => manifest.mode_grammars,
                     Some(portia_arch::model_identity::InspectedCartridge::Site { manifest, .. }) => manifest.mode_grammars,
-                    _ => Default::default(),
+                    Some(portia_arch::model_identity::InspectedCartridge::UnpatchedBase { .. }) | None => Default::default(),
                 };
                 self.expected_handshake_cartridge = Some((reply.cartridge_mounted, reply.cartridge_sha256.clone()));
                 self.provenance = provenance;

@@ -2,6 +2,7 @@
 //! 1-RTT `Inkling` Option C `GenerateSpan` / `SpliceKvSlot` / `ReplayFromSnapshot` /
 //! `CaptureVisit48Sidecar` / `PageInactiveSlots` extensions, and `WorkerTransport` trait.
 
+pub(super) mod raw_rpc;
 mod transport;
 #[doc(hidden)]
 pub use transport::FrontierActiveToken;

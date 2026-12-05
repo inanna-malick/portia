@@ -1,45 +1,204 @@
-use crate::stdio_client::connection::{accept_prefill, accept_prefill_token_batches, prefill_token_batch_request};
+use crate::stdio_client::protocol::raw_rpc::{
+    delegate_worker_transport_rpc, prepare_stdio_remote_request, promote_query_response,
+    request_needs_transport_staging, PreparedRpcStaging, RawWorkerRpc, RpcScope,
+};
+use portia_core::RawKvPersistence;
+
 use super::*;
+
+impl SharedStdioWorkerHandle {
+    fn track_owned_slots(&mut self, tracked: Vec<String>) {
+        if !tracked.is_empty() {
+            for sid in tracked {
+                self.owned_kv_slots.insert(sid);
+            }
+            self.slot_closed = false;
+        }
+    }
+}
+
+impl RawWorkerRpc for SharedStdioWorkerHandle {
+    fn default_capture(&self) -> &CaptureRequest {
+        &self.default_capture
+    }
+
+    fn active_slot_id(&self) -> &str {
+        <Self as WorkerTransport>::active_kv_slot_id(self)
+    }
+
+    fn send_rpc(&mut self, scope: RpcScope, req: WorkerRequest) -> Result<WorkerResponse> {
+        match scope {
+            RpcScope::SlotForward => self.query_slot_forward(req),
+            RpcScope::ActiveSlot => {
+                let _parked = self.park_frontier();
+                self.inner
+                    .connection()
+                    .send_raw_rpc_on_slot(Some(&self.kv_slot), &req)
+            }
+            RpcScope::Global => {
+                let _parked = self.park_frontier();
+                self.inner.connection().send_raw_rpc_on_slot(None, &req)
+            }
+        }
+    }
+
+    fn query_rpc(&mut self, scope: RpcScope, req: WorkerRequest) -> Result<WorkerResponse> {
+        match scope {
+            RpcScope::SlotForward => self.query_slot_forward(req),
+            RpcScope::ActiveSlot | RpcScope::Global => {
+                promote_query_response(self.send_rpc(scope, req)?)
+            }
+        }
+    }
+
+    fn prepare_request(&mut self, req: &mut WorkerRequest) -> Result<PreparedRpcStaging> {
+        match req {
+            WorkerRequest::GenerateSpanBatch { specs } => {
+                for s in specs.iter() {
+                    let sid = s.kv_slot.as_ref().map_or_else(
+                        || self.kv_slot.clone(),
+                        |k| k.as_str().trim().to_string(),
+                    );
+                    if !sid.is_empty() {
+                        self.owned_kv_slots.insert(sid);
+                        self.slot_closed = false;
+                    }
+                }
+            }
+            WorkerRequest::GenerateDeflatedSiblings {
+                request: DeflatedSiblingsWireRequest::Inkling(request),
+            } => {
+                for sid in &request.target_kv_slots {
+                    let clean = sid.as_str().trim();
+                    if !clean.is_empty() {
+                        self.owned_kv_slots.insert(clean.to_string());
+                        self.slot_closed = false;
+                    }
+                }
+            }
+            WorkerRequest::GenerateDeflatedSiblings {
+                request: DeflatedSiblingsWireRequest::Qwen(request),
+            } => {
+                if let Some(slot) = request.qwen_turn.kv_slot.as_mut() {
+                    let resolved = self.physical_slot(slot.as_str());
+                    if !resolved.is_empty() {
+                        self.owned_kv_slots.insert(resolved.clone());
+                        self.slot_closed = false;
+                    }
+                    *slot = KvSlotId::new(resolved);
+                }
+                if let Some(prefix_slot) = request.qwen_turn.prefix_kv_slot.as_mut() {
+                    *prefix_slot = KvSlotId::new(self.physical_slot(prefix_slot.as_str()));
+                }
+                for dst_opt in &mut request.qwen_turn.persist_lane_kv_slots {
+                    if let Some(dst) = dst_opt.as_mut() {
+                        let resolved = self.physical_slot(dst);
+                        self.owned_kv_slots.insert(resolved.clone());
+                        self.slot_closed = false;
+                        *dst = resolved;
+                    }
+                }
+            }
+            WorkerRequest::GenerateRawTokens { request } => {
+                if let Some(slot) = request.prefix_slot_id.as_mut() {
+                    *slot = self.physical_slot(slot);
+                }
+                if let Some(slot) = request.slot_id.as_mut() {
+                    *slot = self.physical_slot(slot);
+                }
+                if request.kv_persistence == RawKvPersistence::CommitSlot {
+                    let target = request.slot_id.as_ref().unwrap_or(&self.kv_slot);
+                    self.owned_kv_slots.insert(target.clone());
+                    self.slot_closed = false;
+                }
+                let tracked = match self.inner.connection() {
+                    physical::Connection::Stdio(_) => Vec::new(),
+                    physical::Connection::Http(http) => {
+                        http.register_generation_slots_on_slot(Some(&self.kv_slot), req)
+                    }
+                };
+                self.track_owned_slots(tracked);
+                return Ok(PreparedRpcStaging::None);
+            }
+            WorkerRequest::RuntimeMetadata { .. }
+            | WorkerRequest::EffectiveTokenizerChunk { .. }
+            | WorkerRequest::ResetSession
+            | WorkerRequest::ResetTaskState
+            | WorkerRequest::Prefill { .. }
+            | WorkerRequest::SampleToken { .. }
+            | WorkerRequest::ConsumeToken { .. }
+            | WorkerRequest::GenerateSpan { .. }
+            | WorkerRequest::GenerateRawTokensBatch { .. }
+            | WorkerRequest::FrontierSlotBatch { .. }
+            | WorkerRequest::InspectBf16Forward { .. }
+            | WorkerRequest::VerifyCausalForkSwap { .. }
+            | WorkerRequest::ReplayFromSnapshot { .. }
+            | WorkerRequest::ReplayDeflatedTurn { .. }
+            | WorkerRequest::SpliceKvSlot { .. }
+            | WorkerRequest::CaptureVisit48Sidecar { .. }
+            | WorkerRequest::ReloadCartridgeBundle { .. }
+            | WorkerRequest::ReloadCartridge { .. }
+            | WorkerRequest::CloneKvSlot { .. }
+            | WorkerRequest::DropKvSlot { .. }
+            | WorkerRequest::DropKvSlotsPrefix { .. }
+            | WorkerRequest::PageInactiveSlots { .. } => {}
+        }
+
+        if !request_needs_transport_staging(req) {
+            return Ok(PreparedRpcStaging::None);
+        }
+
+        let (staging, tracked) = {
+            let _parked = self.park_frontier();
+            match self.inner.connection() {
+                physical::Connection::Stdio(stdio) => (
+                    prepare_stdio_remote_request(req, stdio.is_remote())?,
+                    Vec::new(),
+                ),
+                physical::Connection::Http(http) => {
+                    http.prepare_http_request(Some(&self.kv_slot), req)?
+                }
+            }
+        };
+        self.track_owned_slots(tracked);
+        Ok(staging)
+    }
+
+    fn finish_reply(
+        &mut self,
+        staging: PreparedRpcStaging,
+        resp: &mut WorkerResponse,
+    ) -> Result<()> {
+        if matches!(staging, PreparedRpcStaging::None) {
+            return Ok(());
+        }
+        let _parked = self.park_frontier();
+        match self.inner.connection() {
+            physical::Connection::Stdio(_) => Ok(()),
+            physical::Connection::Http(http) => http.finish_http_reply(staging, resp),
+        }
+    }
+}
 
 impl WorkerTransport for SharedStdioWorkerHandle {
     fn worker_pid(&self) -> Option<u32> {
         self.inner.worker_pid()
     }
+
     fn bank_resolution_policy(&self) -> BankResolutionPolicy {
         self.inner.bank_resolution_policy()
     }
+
     fn manifest_mode_grammar(&self, mode: Mode) -> Option<GrammarCartridgeSpec> {
         self.inner.manifest_mode_grammar(mode)
     }
+
     fn provenance(&self) -> RuntimeProvenance {
-        SharedStdioWorkerHandle::provenance(self)
+        Self::provenance(self)
     }
 
     fn set_frontier_active(&mut self, active: bool, _seal: FrontierActiveToken) {
         Self::set_frontier_active(self, active);
-    }
-
-    fn reset_session(&mut self) -> Result<()> {
-        let _parked = self.park_frontier();
-        let mut guard = self.inner.connection();
-        let _ =
-            guard.query(Some(&self.kv_slot), &WorkerRequest::ResetSession)?;
-        Ok(())
-    }
-
-    fn reset_task_state(&mut self) -> Result<()> {
-        let _parked = self.park_frontier();
-        let mut guard = self.inner.connection();
-        match guard.send_raw_rpc_on_slot(Some(&self.kv_slot), &WorkerRequest::ResetTaskState)? {
-            WorkerResponse::Prefilled { .. } | WorkerResponse::UnknownOp { .. } => Ok(()),
-            WorkerResponse::Error { message, .. } => {
-                Err(WorkerFatalError::RemoteWorkerError { message }.into())
-            }
-            other => Err(WorkerFatalError::ProtocolMismatch(format!(
-                "unexpected response to reset_task_state: {other:?}"
-            ))
-            .into()),
-        }
     }
 
     fn active_kv_slot_id(&self) -> &str {
@@ -114,398 +273,5 @@ impl WorkerTransport for SharedStdioWorkerHandle {
         Ok(dropped)
     }
 
-    fn page_inactive_slots(
-        &mut self,
-        active_kv_slots: Vec<KvSlotId>,
-    ) -> Result<InactiveSlotsPagedOutcome> {
-        let _parked = self.park_frontier();
-        let mut guard = self.inner.connection();
-        accept_page(guard.send_raw_rpc_on_slot(None, &WorkerRequest::PageInactiveSlots { active_kv_slots })?)
-    }
-
-    fn prefill(
-        &mut self,
-        bank: CartridgeBank,
-        pen: PenOwner,
-        chunk: NormalizedWireChunk,
-        kv_disposition: KvPrefillDisposition,
-        capture: &CaptureRequest,
-    ) -> Result<PrefillOutcome> {
-        let eff = if capture.is_empty() {
-            &self.default_capture
-        } else {
-            capture
-        };
-        let req = WorkerRequest::Prefill {
-            token_batches: Vec::new(),
-            bank,
-            pen,
-            text: chunk,
-            reset_kv: kv_disposition.should_reset_kv(),
-            capture_layers: eff.layers.clone(),
-            capture_sites: eff.sites.clone(),
-            capture_residual: eff.values.includes_residual(),
-        };
-        let resp = self.query_slot_forward(req)?;
-        accept_prefill(resp)
-    }
-
-    fn prefill_untraced(
-        &mut self,
-        bank: CartridgeBank,
-        pen: PenOwner,
-        chunk: NormalizedWireChunk,
-        kv_disposition: KvPrefillDisposition,
-    ) -> Result<PrefillOutcome> {
-        let req = WorkerRequest::Prefill {
-            token_batches: Vec::new(),
-            bank,
-            pen,
-            text: chunk,
-            reset_kv: kv_disposition.should_reset_kv(),
-            capture_layers: Vec::new(),
-            capture_sites: Vec::new(),
-            capture_residual: false,
-        };
-        let resp = self.query_slot_forward(req)?;
-        match resp {
-            WorkerResponse::Prefilled {
-                token_ids,
-                top_token_ids,
-                ..
-            } => Ok(PrefillOutcome {
-                token_ids,
-                captured_layers: LayerMap::new(),
-                captured_sites: portia_core::coords::SiteMap::new(),
-                top_token_ids,
-            }),
-            other => Err(WorkerFatalError::ProtocolMismatch(format!(
-                "expected Prefilled response, got {other:?}"
-            ))
-            .into()),
-        }
-    }
-
-    fn prefill_token_batches_with_capture(
-        &mut self,
-        bank: CartridgeBank,
-        pen: PenOwner,
-        batches: &[Vec<u32>],
-        kv_disposition: KvPrefillDisposition,
-        capture: &CaptureRequest,
-    ) -> Result<PrefillOutcome> {
-        let request = prefill_token_batch_request(bank, pen, batches, kv_disposition, capture);
-        accept_prefill_token_batches(self.query_slot_forward(request)?, batches)
-    }
-
-    fn sample_token(
-        &mut self,
-        bank: CartridgeBank,
-        pen: PenOwner,
-        phase: RelayPhase,
-        allowed_token_ids: Option<Vec<u32>>,
-        grammar_spec: Option<GrammarCartridgeSpec>,
-        sampling: Option<crate::ThinkingSampling>,
-    ) -> Result<SampledTokenOutcome> {
-        let req = WorkerRequest::SampleToken {
-            thinking_sampling: sampling,
-            bank,
-            pen,
-            phase,
-            allowed_token_ids,
-            grammar_spec,
-        };
-        let resp = self.query_slot_forward(req)?;
-        match resp {
-            WorkerResponse::SampledToken {
-                token_id,
-                token_piece,
-                token_ids,
-                top_token_ids,
-            } => {
-                let resolved_ids = if token_ids.is_empty() {
-                    vec![token_id]
-                } else {
-                    token_ids
-                };
-                Ok(SampledTokenOutcome {
-                    token_id,
-                    token_piece,
-                    token_ids: resolved_ids,
-                    top_token_ids,
-                })
-            }
-            other => Err(WorkerFatalError::ProtocolMismatch(format!(
-                "expected SampledToken response, got {other:?}"
-            ))
-            .into()),
-        }
-    }
-
-    fn consume_token(
-        &mut self,
-        bank: CartridgeBank,
-        pen: PenOwner,
-        token_id: u32,
-        capture: &CaptureRequest,
-    ) -> Result<ConsumeTokenOutcome> {
-        let eff = if capture.is_empty() {
-            &self.default_capture
-        } else {
-            capture
-        };
-        let req = WorkerRequest::ConsumeToken {
-            bank,
-            pen,
-            token_id,
-            capture_layers: eff.layers.clone(),
-            capture_sites: eff.sites.clone(),
-            capture_residual: eff.values.includes_residual(),
-        };
-        let resp = self.query_slot_forward(req)?;
-        match resp {
-            WorkerResponse::ConsumedToken {
-                token_ids,
-                captured_layers,
-                captured_sites,
-                top_token_ids,
-            }
-            | WorkerResponse::Prefilled {
-                token_ids,
-                captured_layers,
-                captured_sites,
-                top_token_ids,
-            } => Ok(ConsumeTokenOutcome {
-                token_ids,
-                captured_layers,
-                captured_sites,
-                top_token_ids,
-            }),
-            other => Err(WorkerFatalError::ProtocolMismatch(format!(
-                "expected ConsumedToken response, got {other:?}"
-            ))
-            .into()),
-        }
-    }
-
-    fn generate_span(
-        &mut self,
-        spec: ExoIsaTurnRequestSpec,
-        capture: &CaptureRequest,
-    ) -> Result<GeneratedSpanOutcome> {
-        self.rpc_generate_span(spec, capture)
-    }
-
-    fn generate_span_batch_settled(
-        &mut self,
-        specs: Vec<ExoIsaTurnRequestSpec>,
-        capture: &CaptureRequest,
-    ) -> Result<Vec<SpanBatchMemberOutcome>> {
-        self.rpc_generate_span_batch_settled(specs, capture)
-    }
-
-    fn generate_span_batch(
-        &mut self,
-        specs: Vec<ExoIsaTurnRequestSpec>,
-        capture: &CaptureRequest,
-    ) -> Result<Vec<GeneratedSpanOutcome>> {
-        self.rpc_generate_span_batch(specs, capture)
-    }
-
-    fn generate_deflated_siblings(
-        &mut self,
-        request: ExoDeflatedSiblingsRequest,
-    ) -> Result<GeneratedDeflatedSiblingsOutcome> {
-        self.rpc_generate_deflated_siblings(request)
-    }
-
-    fn generate_qwen_deflated_siblings(
-        &mut self,
-        request: QwenDeflatedSiblingsRequest,
-    ) -> Result<GeneratedQwenDeflatedSiblingsOutcome> {
-        self.rpc_generate_qwen_deflated_siblings(request)
-    }
-
-    fn generate_raw_tokens(
-        &mut self,
-        request: GenerateRawTokensRequest,
-    ) -> Result<GeneratedRawTokensOutcome> {
-        self.rpc_generate_raw_tokens(request)
-    }
-
-    fn generate_raw_tokens_batch(
-        &mut self,
-        request: GenerateRawTokensBatchRequest,
-    ) -> Result<GeneratedRawTokensBatchOutcome> {
-        self.rpc_generate_raw_tokens_batch(request)
-    }
-
-    fn inspect_bf16_forward(
-        &mut self,
-        request: InspectBf16ForwardRequest,
-    ) -> Result<InspectedBf16ForwardOutcome> {
-        self.rpc_inspect_bf16_forward(request)
-    }
-
-    fn verify_causal_fork_swap(
-        &mut self,
-        request: VerifyCausalForkSwapRequest,
-    ) -> Result<VerifiedCausalForkSwapOutcome> {
-        self.rpc_verify_causal_fork_swap(request)
-    }
-
-    fn replay_from_snapshot(
-        &mut self,
-        snapshot_id: SnapshotId,
-        prefix_unchanged_tokens: usize,
-        suffix_spans: Vec<ReplaySuffixSpan>,
-        save_post_replay_snapshot: Option<SnapshotId>,
-    ) -> Result<ReplayedSnapshotOutcome> {
-        self.replay_from_snapshot_with_sha(
-            snapshot_id,
-            prefix_unchanged_tokens,
-            None,
-            suffix_spans,
-            save_post_replay_snapshot,
-        )
-    }
-
-    fn replay_from_snapshot_with_sha(
-        &mut self,
-        snapshot_id: SnapshotId,
-        prefix_unchanged_tokens: usize,
-        expected_prefix_sha256: Option<String>,
-        suffix_spans: Vec<ReplaySuffixSpan>,
-        save_post_replay_snapshot: Option<SnapshotId>,
-    ) -> Result<ReplayedSnapshotOutcome> {
-        let req = WorkerRequest::ReplayFromSnapshot {
-            snapshot_id,
-            prefix_unchanged_tokens,
-            expected_prefix_sha256,
-            suffix_spans,
-            save_post_replay_snapshot,
-        };
-        let resp = {
-            let mut guard = self.inner.connection();
-            guard.query(Some(&self.kv_slot), &req)?
-        };
-        match resp {
-            WorkerResponse::ReplayedFromSnapshot {
-                snapshot_id,
-                prefix_unchanged_tokens,
-                replayed_suffix_tokens,
-                seq_len_after,
-            } => Ok(ReplayedSnapshotOutcome {
-                snapshot_id,
-                prefix_unchanged_tokens,
-                replayed_suffix_tokens,
-                seq_len_after,
-            }),
-            other => Err(WorkerFatalError::ProtocolMismatch(format!(
-                "expected ReplayedFromSnapshot response, got {other:?}"
-            ))
-            .into()),
-        }
-    }
-
-    fn replay_deflated_turn(
-        &mut self,
-        spans: Vec<ReplaySuffixSpan>,
-        mut intervention: ExoDeflatedTurnInterventionSpec,
-        save_post_turn_snapshot: Option<SnapshotId>,
-    ) -> Result<ReplayedDeflatedTurnOutcome> {
-        intervention
-            .validate("SharedStdioWorkerHandle::replay_deflated_turn")
-            .map_err(|e| WorkerFatalError::ProtocolMismatch(e.to_string()))?;
-        let resp = {
-            let mut guard = self.inner.connection();
-            prepare_remote_safe_deflated_intervention(&mut intervention, guard.is_remote())?;
-            let req = WorkerRequest::ReplayDeflatedTurn {
-                spans,
-                intervention,
-                save_post_turn_snapshot,
-            };
-            guard.query(Some(&self.kv_slot), &req)?
-        };
-        match resp {
-            WorkerResponse::ReplayedDeflatedTurn { seq_len_after } => {
-                Ok(ReplayedDeflatedTurnOutcome { seq_len_after })
-            }
-            other => Err(WorkerFatalError::ProtocolMismatch(format!(
-                "expected ReplayedDeflatedTurn response, got {other:?}"
-            ))
-            .into()),
-        }
-    }
-
-    fn splice_kv_slot(
-        &mut self,
-        splice: Collar4SpliceWireSpec,
-        replacement_spans: Vec<ReplaySuffixSpan>,
-        save_post_splice_snapshot: Option<SnapshotId>,
-    ) -> Result<SplicedKvSlotOutcome> {
-        let req = WorkerRequest::SpliceKvSlot {
-            splice,
-            replacement_spans,
-            save_post_splice_snapshot,
-        };
-        let resp = {
-            let mut guard = self.inner.connection();
-            guard.query(Some(&self.kv_slot), &req)?
-        };
-        match resp {
-            WorkerResponse::KvSlotSpliced {
-                receipt,
-                seq_len_after,
-            } => Ok(SplicedKvSlotOutcome {
-                receipt,
-                seq_len_after,
-            }),
-            other => Err(WorkerFatalError::ProtocolMismatch(format!(
-                "expected KvSlotSpliced response, got {other:?}"
-            ))
-            .into()),
-        }
-    }
-
-    fn capture_visit48_sidecar(
-        &mut self,
-        output_safetensors_path: PathBuf,
-        site_steps: Vec<VisitStepIndex>,
-        spans: Vec<ReplaySuffixSpan>,
-        top_k_coda_logits: usize,
-    ) -> Result<Visit48SidecarOutcome> {
-        let req = WorkerRequest::CaptureVisit48Sidecar {
-            output_safetensors_path: Some(output_safetensors_path),
-            emit_output_blob: false,
-            site_steps,
-            spans,
-            top_k_coda_logits,
-        };
-        let resp = {
-            let mut guard = self.inner.connection();
-            guard.query(Some(&self.kv_slot), &req)?
-        };
-        match resp {
-            WorkerResponse::CapturedVisit48Sidecar {
-                output_safetensors_path,
-                output_blob_sha256,
-                schema_version,
-                num_tokens,
-                num_visit_steps,
-                sha256,
-            } => Ok(Visit48SidecarOutcome {
-                output_safetensors_path,
-                output_blob_sha256,
-                schema_version,
-                num_tokens,
-                num_visit_steps,
-                sha256,
-            }),
-            other => Err(WorkerFatalError::ProtocolMismatch(format!(
-                "expected CapturedVisit48Sidecar response, got {other:?}"
-            ))
-            .into()),
-        }
-    }
+    delegate_worker_transport_rpc!();
 }

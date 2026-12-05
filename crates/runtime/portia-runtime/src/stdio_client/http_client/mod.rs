@@ -13,7 +13,6 @@ mod transport;
 
 pub use cas_blobs::HttpBlobClient;
 pub use configured::ConfiguredWorkerClient;
-use d1_states::persist_inline_basis;
 pub use http_policy::{
     build_http_worker_reqwest_client, derive_worker_origin_url, hash_local_file_sha256,
 };

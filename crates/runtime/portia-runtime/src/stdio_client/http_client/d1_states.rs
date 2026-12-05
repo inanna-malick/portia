@@ -1,11 +1,17 @@
-//! Visit-41 basis staging and D1 slab output reconciliation.
+//! Visit-41 basis staging, `/blobs` CAS request/reply hooks, and D1 slab output reconciliation.
 
 use super::HttpInklingWorkerClient;
 use crate::error::{Result, WorkerFatalError};
+use crate::stdio_client::protocol::raw_rpc::PreparedRpcStaging;
+use crate::stdio_client::protocol::{
+    SpanBatchMemberOutcome, WorkerRequest, WorkerResponse,
+};
 use portia_arch::inkling::d1_bundle::states_io::append_d1_states_safetensors;
 use portia_core::exo::{ExoAnchorKind, Visit41DeflationWireSpec};
 use portia_core::relay::protocol::inkling_exo_isa::ExoIsaTurnOutput;
-use portia_core::relay::protocol::ExoIsaTurnRequestSpec;
+use portia_core::relay::protocol::{
+    DeflatedSiblingsWireReply, DeflatedSiblingsWireRequest, ExoIsaTurnRequestSpec,
+};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -25,7 +31,7 @@ fn compute_v41_anchor_offset(kinds: &[ExoAnchorKind], k_rows: usize) -> usize {
         .unwrap_or(0)
 }
 
-pub(super) fn persist_inline_basis(path: &Path, rows: &[Vec<f32>]) -> Result<()> {
+fn persist_inline_basis(path: &Path, rows: &[Vec<f32>]) -> Result<()> {
     use safetensors::tensor::{Dtype, TensorView};
 
     let width = rows.first().map_or(0, Vec::len);
@@ -160,6 +166,290 @@ impl HttpInklingWorkerClient {
             spec.emit_states_blob = true;
         }
         Ok(out_states)
+    }
+
+    /// Stage local `.safetensors` inputs to `/blobs/{sha256}`, strip host-only paths from `req`,
+    /// and register writable destination slots in the active HTTP lease registry.
+    pub(in crate::stdio_client) fn prepare_http_request(
+        &self,
+        slot: Option<&str>,
+        req: &mut WorkerRequest,
+    ) -> Result<(PreparedRpcStaging, Vec<String>)> {
+        let tracks_generation_slots = matches!(
+            req,
+            WorkerRequest::GenerateSpan { .. }
+                | WorkerRequest::GenerateSpanBatch { .. }
+                | WorkerRequest::GenerateDeflatedSiblings { .. }
+                | WorkerRequest::GenerateRawTokens { .. }
+        );
+        let staging = match req {
+            WorkerRequest::GenerateSpan { spec } => {
+                let anchor_kinds = spec.capture_anchor_kinds.clone();
+                let states_out = self.prepare_http_turn_spec(spec)?;
+                PreparedRpcStaging::SpanStates {
+                    states_out,
+                    anchor_kinds,
+                }
+            }
+            WorkerRequest::GenerateSpanBatch { specs } => {
+                let mut states_outs = Vec::with_capacity(specs.len());
+                for spec in specs {
+                    let kinds = spec.capture_anchor_kinds.clone();
+                    states_outs.push((self.prepare_http_turn_spec(spec)?, kinds));
+                }
+                PreparedRpcStaging::SpanBatchStates(states_outs)
+            }
+            WorkerRequest::GenerateDeflatedSiblings {
+                request: DeflatedSiblingsWireRequest::Inkling(request),
+            } => {
+                if let Some(ref mut ws) = request.whitener_spec {
+                    self.prepare_http_visit41_spec(ws)?;
+                }
+                let base_anchor_kinds = request.base_turn.capture_anchor_kinds.clone();
+                let base_states_out = self.prepare_http_turn_spec(&mut request.base_turn)?;
+                let basis_out = request.basis_safetensors_out.take();
+                if basis_out.is_some() {
+                    request.emit_basis_blob = true;
+                }
+                PreparedRpcStaging::InklingDeflated {
+                    basis_out,
+                    base_states_out,
+                    base_anchor_kinds,
+                }
+            }
+            WorkerRequest::GenerateDeflatedSiblings {
+                request: DeflatedSiblingsWireRequest::Qwen(request),
+            } => {
+                // `HttpInklingWorkerClient` NEVER relies on `is_loopback_host` (`127.0.0.1` may be
+                // an SSH tunnel or container): always stage `whitener_ref`, basis, and sidecars via `/blobs`.
+                if let Some(ref mut wr) = request.whitener_ref {
+                    if wr.blob_sha256.is_none() {
+                        if let Some(ref st_path) = wr.safetensors_path {
+                            if !st_path.is_file() {
+                                return Err(WorkerFatalError::ProtocolMismatch(format!(
+                                    "HTTP worker cannot upload missing local whitener_ref.safetensors_path {}",
+                                    st_path.display()
+                                ))
+                                .into());
+                            }
+                            let uploaded_sha = self.ensure_blob_uploaded(st_path)?;
+                            if !uploaded_sha.eq_ignore_ascii_case(&wr.sha256) {
+                                return Err(WorkerFatalError::ProtocolMismatch(format!(
+                                    "whitener_ref file {} SHA-256 ({uploaded_sha}) != declared whitener_ref.sha256 ({})",
+                                    st_path.display(),
+                                    wr.sha256
+                                ))
+                                .into());
+                            }
+                            wr.blob_sha256 = Some(uploaded_sha);
+                        }
+                    }
+                    wr.safetensors_path = None;
+                }
+                let basis_out = request.basis_safetensors_out.take();
+                if basis_out.is_some() {
+                    request.emit_basis_blob = true;
+                }
+                let sidecar_out = request.qwen_turn.sidecar_safetensors_out.take();
+                if sidecar_out.is_some() {
+                    request.qwen_turn.emit_sidecar_blob = true;
+                }
+                PreparedRpcStaging::QwenDeflated {
+                    basis_out,
+                    sidecar_out,
+                }
+            }
+            WorkerRequest::ReplayDeflatedTurn { intervention, .. } => {
+                if let Some(ref mut ws) = intervention.whitener_spec {
+                    self.prepare_http_visit41_spec(ws)?;
+                }
+                PreparedRpcStaging::None
+            }
+            WorkerRequest::CaptureVisit48Sidecar {
+                output_safetensors_path,
+                emit_output_blob,
+                ..
+            } => {
+                let caller_output_path = output_safetensors_path.take().ok_or_else(|| {
+                    WorkerFatalError::ProtocolMismatch(
+                        "CaptureVisit48Sidecar missing caller output_safetensors_path".into(),
+                    )
+                })?;
+                *emit_output_blob = true;
+                PreparedRpcStaging::Visit48Sidecar { caller_output_path }
+            }
+            WorkerRequest::RuntimeMetadata { .. }
+            | WorkerRequest::EffectiveTokenizerChunk { .. }
+            | WorkerRequest::ResetSession
+            | WorkerRequest::ResetTaskState
+            | WorkerRequest::Prefill { .. }
+            | WorkerRequest::SampleToken { .. }
+            | WorkerRequest::ConsumeToken { .. }
+            | WorkerRequest::GenerateRawTokens { .. }
+            | WorkerRequest::GenerateRawTokensBatch { .. }
+            | WorkerRequest::FrontierSlotBatch { .. }
+            | WorkerRequest::InspectBf16Forward { .. }
+            | WorkerRequest::VerifyCausalForkSwap { .. }
+            | WorkerRequest::ReplayFromSnapshot { .. }
+            | WorkerRequest::SpliceKvSlot { .. }
+            | WorkerRequest::ReloadCartridgeBundle { .. }
+            | WorkerRequest::ReloadCartridge { .. }
+            | WorkerRequest::CloneKvSlot { .. }
+            | WorkerRequest::DropKvSlot { .. }
+            | WorkerRequest::DropKvSlotsPrefix { .. }
+            | WorkerRequest::PageInactiveSlots { .. } => PreparedRpcStaging::None,
+        };
+        let tracked = if tracks_generation_slots {
+            self.register_generation_slots_on_slot(slot, req)
+        } else {
+            Vec::new()
+        };
+        Ok((staging, tracked))
+    }
+
+    /// Reconcile `/blobs/{sha256}` outputs downloaded from the HTTP worker back into caller paths.
+    pub(in crate::stdio_client) fn finish_http_reply(
+        &self,
+        staging: PreparedRpcStaging,
+        resp: &mut WorkerResponse,
+    ) -> Result<()> {
+        match (staging, resp) {
+            (PreparedRpcStaging::None, _) => Ok(()),
+            (
+                PreparedRpcStaging::SpanStates {
+                    states_out: Some(out_p),
+                    anchor_kinds,
+                },
+                WorkerResponse::GeneratedSpan { output },
+            ) => {
+                if let Some(sha) = output.states_blob_sha256.clone() {
+                    self.append_states_blob_and_rebase_output(&sha, &out_p, &anchor_kinds, output)?;
+                }
+                Ok(())
+            }
+            (
+                PreparedRpcStaging::SpanBatchStates(states_outs),
+                WorkerResponse::GeneratedSpanBatch { outputs },
+            ) => {
+                for ((out_opt, kinds), output) in states_outs.into_iter().zip(outputs.iter_mut()) {
+                    if let (Some(out_p), Some(sha)) = (out_opt, output.states_blob_sha256.clone()) {
+                        self.append_states_blob_and_rebase_output(&sha, &out_p, &kinds, output)?;
+                    }
+                }
+                Ok(())
+            }
+            (
+                PreparedRpcStaging::SpanBatchStates(states_outs),
+                WorkerResponse::GeneratedSpanBatchPartial { outcomes },
+            ) => {
+                for ((out_opt, kinds), outcome) in states_outs.into_iter().zip(outcomes.iter_mut())
+                {
+                    if let SpanBatchMemberOutcome::Committed { output, .. } = outcome {
+                        if let (Some(out_p), Some(sha)) =
+                            (out_opt, output.states_blob_sha256.clone())
+                        {
+                            self.append_states_blob_and_rebase_output(
+                                &sha, &out_p, &kinds, output,
+                            )?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            (
+                PreparedRpcStaging::InklingDeflated {
+                    basis_out,
+                    base_states_out,
+                    base_anchor_kinds,
+                },
+                WorkerResponse::GeneratedDeflatedSiblings {
+                    reply: DeflatedSiblingsWireReply::Inkling(reply),
+                },
+            ) => {
+                if let Some(out_p) = basis_out {
+                    if let Some(ref sha) = reply.basis_blob_sha256 {
+                        self.download_blob_to_path(sha, &out_p, false)?;
+                        reply.basis_safetensors_path = Some(out_p);
+                    } else if !reply.basis_vectors.is_empty() {
+                        persist_inline_basis(&out_p, &reply.basis_vectors)?;
+                        reply.basis_safetensors_path = Some(out_p);
+                    }
+                }
+                if let Some(ref st_p) = base_states_out {
+                    for sib in &mut reply.siblings {
+                        if let Some(sha) = sib.states_blob_sha256.clone() {
+                            self.append_states_blob_and_rebase_output(
+                                &sha,
+                                st_p,
+                                &base_anchor_kinds,
+                                sib,
+                            )?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            (
+                PreparedRpcStaging::QwenDeflated {
+                    basis_out,
+                    sidecar_out,
+                },
+                WorkerResponse::GeneratedDeflatedSiblings {
+                    reply: DeflatedSiblingsWireReply::Qwen(reply),
+                },
+            ) => {
+                if let Some(out_p) = basis_out {
+                    let sha = reply.basis_blob_sha256.as_deref().ok_or_else(|| {
+                        WorkerFatalError::ProtocolMismatch(
+                            "HTTP worker omitted basis_blob_sha256 when emit_basis_blob=true".into(),
+                        )
+                    })?;
+                    self.download_blob_to_path(sha, &out_p, true)?;
+                    reply.basis_safetensors_path = Some(out_p);
+                }
+                if let Some(out_p) = sidecar_out {
+                    let sha = reply.sidecar_blob_sha256.as_deref().ok_or_else(|| {
+                        WorkerFatalError::ProtocolMismatch(
+                            "HTTP worker omitted sidecar_blob_sha256 when emit_sidecar_blob=true"
+                                .into(),
+                        )
+                    })?;
+                    self.download_blob_to_path(sha, &out_p, true)?;
+                    reply.sidecar_safetensors_path = Some(out_p);
+                }
+                Ok(())
+            }
+            (
+                PreparedRpcStaging::Visit48Sidecar { caller_output_path },
+                WorkerResponse::CapturedVisit48Sidecar {
+                    output_safetensors_path,
+                    output_blob_sha256,
+                    ..
+                },
+            ) => {
+                if let Some(ref blob_sha) = output_blob_sha256 {
+                    self.download_blob_to_path(blob_sha, &caller_output_path, true)?;
+                } else if !caller_output_path.is_file() {
+                    return Err(WorkerFatalError::ProtocolMismatch(
+                        "HTTP worker capture_visit48_sidecar did not emit output_blob_sha256"
+                            .to_string(),
+                    )
+                    .into());
+                }
+                *output_safetensors_path = caller_output_path;
+                Ok(())
+            }
+            // Mismatched response variants fall through unaltered so the shared RPC decoder
+            // raises its exact `ProtocolMismatch` error.
+            (
+                PreparedRpcStaging::SpanStates { .. }
+                | PreparedRpcStaging::SpanBatchStates(_)
+                | PreparedRpcStaging::InklingDeflated { .. }
+                | PreparedRpcStaging::QwenDeflated { .. }
+                | PreparedRpcStaging::Visit48Sidecar { .. },
+                _,
+            ) => Ok(()),
+        }
     }
 }
 

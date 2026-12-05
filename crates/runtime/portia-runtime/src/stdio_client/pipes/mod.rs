@@ -18,14 +18,13 @@ use super::protocol::{
 use super::{session_ops::StdioTrace, StdioQwenWorkerClient};
 use crate::error::{Result, WorkerFatalError, WorkerLaunchError};
 use portia_arch::model_identity::{inspect_cartridge_declarations, InspectedCartridge};
-use portia_core::coords::LayerMap;
 use portia_core::coords::VisitStepIndex;
 use portia_core::exo::{
     Collar4SpliceWireSpec, ExoDeflatedSiblingsRequest, KvSlotId, ReplaySuffixSpan, SnapshotId,
 };
 use portia_core::relay::protocol::inkling_exo_isa::ExoDeflatedTurnInterventionSpec;
 use portia_core::relay::protocol::{
-    DeflatedSiblingsWireReply, DeflatedSiblingsWireRequest, ExoIsaTurnRequestSpec,
+    DeflatedSiblingsWireRequest, ExoIsaTurnRequestSpec,
     GenerateRawTokensBatchRequest, GenerateRawTokensRequest, InspectBf16ForwardRequest,
     QwenDeflatedSiblingsRequest, VerifyCausalForkSwapRequest,
 };
@@ -44,7 +43,6 @@ use std::time::Duration;
 
 mod physical;
 pub use physical::{PhysicalQwenWorker, WeakPhysicalQwenWorker};
-pub(super) use physical::{accept_page, clone_slot, drop_prefix, drop_slot};
 pub use frontier::FrontierStdioWorker;
 
 /// Default per-RPC timeout (`300s`, overridable via `PORTIA_WORKER_TIMEOUT_SECS`).
@@ -531,5 +529,4 @@ impl SharedStdioWorkerHandle {
 }
 
 mod frontier;
-mod generation;
 mod transport;
