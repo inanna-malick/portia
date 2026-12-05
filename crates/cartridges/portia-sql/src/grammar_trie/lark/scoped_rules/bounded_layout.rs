@@ -164,7 +164,7 @@ pub(crate) fn append(grammar: &str, prefix: &str, out: &mut String) {
                 raw_terminal(next, out);
                 out.push('\n');
             }
-            let layout = if matches!(name, "CALL_LPAREN" | "CALL_EMPTY_PARENS") {
+            let layout = if matches!(name, "CALL_LPAREN" | "CALL_EMPTY_PARENS" | "QUALIFIER_DOT" | "QUALIFIED_STAR") {
                 ""
             } else {
                 r"/[ \n]{0,4}/ "

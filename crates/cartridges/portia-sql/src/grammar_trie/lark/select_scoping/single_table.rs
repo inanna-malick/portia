@@ -10,9 +10,7 @@ use super::mealy_heads::{
     emit_bounded_comma_tail, emit_from_tails_ord_and_core, emit_single_head_mealy_select,
     emit_wildcard_gated_mealy_select, OrderedEnd,
 };
-use super::{
-    CompiledReadRelationSpec, MAX_EXACT_PROJECTION_RELATIONS, MAX_PRE_FROM_PER_TABLE_SELECT_RELATIONS,
-};
+use super::{CompiledReadRelationSpec, MAX_PRE_FROM_PER_TABLE_SELECT_RELATIONS};
 
 pub(super) fn emit_single_rel_core_and_ordered(out: &mut String, wildcard_seen: bool) {
     emit_from_tails_ord_and_core(
@@ -32,7 +30,7 @@ pub(super) fn emit_single_rel_core_and_ordered(out: &mut String, wildcard_seen: 
     if wildcard_seen {
         out.push_str(concat!(
             "sc_non_wild_res_col\t: sc_select_value col_alias_opt\n",
-            "sc_wild_atom\t: \"*\" | table_name \".\" \"*\"\n",
+            "sc_wild_atom\t: \"*\" | table_name QUALIFIED_STAR\n",
         ));
         emit_wildcard_gated_mealy_select(
             out,
@@ -108,13 +106,8 @@ pub(super) fn emit_single_table_select_rules(
     }
 
     if scoped_read || n_rels <= MAX_PRE_FROM_PER_TABLE_SELECT_RELATIONS {
-        // At five or six relations an inferred CTE shares this exact single-table
-        // WHERE and ORDER scope. Only a standalone SELECT may add a compound arm.
-        let (ending, root_tail) = if scoped_read && n_rels > MAX_EXACT_PROJECTION_RELATIONS {
-            (OrderedEnd::OrderOnly, " | select_single_core compound_tail")
-        } else {
-            (OrderedEnd::OrderOrCompound, "")
-        };
+        let ending = OrderedEnd::OrderOrCompound;
+        let root_tail = "";
         let branches: Vec<String> = allowed_indices
             .iter()
             .map(|i| format!("select_single_t{i}"))
@@ -139,7 +132,7 @@ pub(super) fn emit_single_table_select_rules(
                 &p,
                 &p_sc,
                 &typing,
-                &format!("{tbl} \".\" \"*\""),
+                &format!("{tbl} QUALIFIED_STAR"),
                 false,
             );
             if scoped_read {
@@ -164,7 +157,7 @@ pub(super) fn emit_single_table_select_rules(
                     out,
                     concat!(
                         "{p_sc}non_wild_res_col\t: {p_sc}select_value col_alias_opt\n",
-                        "{p_sc}wild_atom\t: \"*\" | {tbl} \".\" \"*\""
+                        "{p_sc}wild_atom\t: \"*\" | {tbl} QUALIFIED_STAR"
                     ),
                     p_sc = p_sc,
                     tbl = tbl,
@@ -277,7 +270,7 @@ pub(super) fn emit_single_table_select_rules(
                 out,
                 concat!(
                     "sc_non_wild_res_col\t: sc_select_value col_alias_opt\n",
-                    "sc_wild_atom\t: \"*\" | table_name \".\" \"*\"\n",
+                    "sc_wild_atom\t: \"*\" | table_name QUALIFIED_STAR\n",
                     "w5_f_wsc_ord\t: K_FROM ( {wt} ) w5_end_sc | K_FROM ( {grp_t} ) w5_end_any\n",
                     "w5_f_wsc_core\t: K_FROM ( {wt} | {grp_t} )"
                 ),

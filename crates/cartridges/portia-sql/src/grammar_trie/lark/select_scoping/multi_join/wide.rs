@@ -44,7 +44,7 @@ pub(super) fn emit(
         for (index, relation) in relations.iter().enumerate() {
             if let Some(col) = kind.term(relation) {
                 let tbl = &relation.tbl_term_name;
-                arms.push(format!(r#"( {tbl} "." {col} ) %if bit_set({index})"#));
+                arms.push(format!("( {tbl} QUALIFIER_DOT {col} ) %if bit_set({index})"));
                 arms.push(format!("{col} %if eq(_, {:#x})", 1u64 << index));
             }
         }
@@ -175,7 +175,7 @@ fn self_sources(
     } else {
         "i"
     };
-    let aliases = format!(r#"( "self_a"{case} | "self_b"{case} ) ".""#);
+    let aliases = format!(r#"( "self_a"{case} | "self_b"{case} ) QUALIFIER_DOT"#);
     let mut local = typing.clone();
     for (kind, rule) in [
         (ColumnKind::Numeric, &mut local.num_col_ref_rhs),

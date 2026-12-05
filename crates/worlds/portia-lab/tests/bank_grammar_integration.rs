@@ -12,7 +12,7 @@ use portia_nursery::procedural_sql::{
 use portia_sql::session::LiveSqlSessionDriver;
 use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 
-const SIX_RELATION_BILLING_SOURCE_BYTES: usize = 3_000_000;
+const SIX_RELATION_BILLING_SOURCE_BYTES: usize = 550_000;
 
 fn greedy_mask_trace(
     verifier: &GrammarVerifier,

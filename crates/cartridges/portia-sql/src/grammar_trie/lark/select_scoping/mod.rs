@@ -30,10 +30,8 @@ pub(super) use expr_family::{
     emit_agg_expr_rules, emit_bounded_predicate, emit_bounded_predicates, emit_scoped_predicate, emit_expr_family, emit_scoped_expr_family, emit_window,
 };
 
-/// Speculate physical FROM membership only while the catalog fits six bits.
-pub(super) const MAX_SCOPED_QUALIFIER_RELATIONS: usize = 6;
-/// Above this size the physical SELECT list shares computed fields across JOIN frames.
-pub(super) const MAX_EXACT_PROJECTION_RELATIONS: usize = 4;
+/// Speculate physical FROM membership only while the catalog fits four bits.
+pub(super) const MAX_SCOPED_QUALIFIER_RELATIONS: usize = 4;
 pub(super) const MAX_PRE_FROM_PER_TABLE_SELECT_RELATIONS: usize = 4;
 pub(super) const MAX_SELECT_PROJECTION_COLS: usize = 10;
 const MAX_USING_PAIRS: usize = 36;
@@ -63,9 +61,6 @@ pub(super) enum PhysicalScope {
     JoinedFrame { occupied: u64 },
     /// Wide catalog: the native argument holds only visible physical names.
     WideFrame(usize),
-    /// A five- or six-table computed projection has not consumed its outer
-    /// FROM. Its correlated names are candidates for the completed SQL binder.
-    DisclosedCatalog,
 }
 
 /// A subquery inherits the number of scalar function or CAST calls available
@@ -120,9 +115,6 @@ impl ScopedColumnTyping {
                 format!("( {ordinary} | pne_nested_{depth}{kind} )")
             }
             Some(PhysicalScope::WideFrame(_)) => format!("pne_nested_{depth}{kind}"),
-            Some(PhysicalScope::DisclosedCatalog) => {
-                format!("( {ordinary} | nested_{depth}{kind}_catalog )")
-            }
             None | Some(PhysicalScope::UsingGroup) => ordinary.to_owned(),
         }
     }

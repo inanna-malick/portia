@@ -2,8 +2,6 @@
 //! columns, globally unambiguous names and coalesced USING keys.
 #[path = "projection/first.rs"]
 pub(super) mod first;
-#[path = "projection/catalog.rs"]
-pub(super) mod catalog;
 
 use super::{self_aliases, Frame, Sources};
 use crate::grammar_trie::lark::{
@@ -23,7 +21,6 @@ pub(super) fn fields(
     typing: &super::ScopedColumnTyping,
     wildcard: &str,
     generic: Option<&str>,
-    catalog: bool,
 ) {
     for (name, rhs) in [
         ("num_col_ref", &typing.num_col_ref_rhs),
@@ -38,7 +35,7 @@ pub(super) fn fields(
     if let Some(body) = generic {
         let _ = writeln!(out, "{sc}col_ref: {body}");
     }
-    crate::grammar_trie::lark::scalar_args::emit_projection_args(out, sc, typing, catalog);
+    crate::grammar_trie::lark::scalar_args::emit_projection_args(out, sc, typing);
     let nested = typing.nested_query("subquery_stmt", "scalar");
     let _=writeln!(out,"{sc}expr: {sc}arg2_value\n{sc}proj_expr: {sc}arg2_projection\n{sc}non_bool_val: {sc}arg2_num\n{sc}query_scalar: \"(\" {nested} \")\"");
     super::super::super::expr_family::emit_agg_expr_rules(out, ns, sc, typing);
@@ -73,7 +70,7 @@ pub(super) fn generic_column(operands: &[Operand], frame: Frame) -> Option<Strin
         if op.qualifier.is_empty() {
             bare.extend(cols);
         } else if let Some(cols) = choice(&cols) {
-            qualified.push(format!(r#"{} "." {cols}"#, op.qualifier));
+            qualified.push(format!("{} QUALIFIER_DOT {cols}", op.qualifier));
         }
         bare.extend(op.bare[..2].iter().filter_map(Option::as_deref));
     }
@@ -93,7 +90,7 @@ impl Operand {
         let mut rhs = if self.qualifier.is_empty() {
             col.to_owned()
         } else {
-            format!(r#"{} "." {col}"#, self.qualifier)
+            format!("{} QUALIFIER_DOT {col}", self.qualifier)
         };
         if let Some(bare) = &self.bare[kind] {
             let _ = write!(rhs, " | {bare}");

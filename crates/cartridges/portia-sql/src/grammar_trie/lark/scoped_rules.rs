@@ -271,7 +271,7 @@ pub(super) fn share_relation_scopes(grammar: &str) -> String {
     for (id, (word, _)) in lexemes.definitions.into_iter().enumerate() {
         // Layout belongs to the upcoming lexeme. A function's punctuation owns
         // its single optional space, even when the name can also be a column.
-        if sql_layout && !matches!(word, "CALL_LPAREN" | "CALL_EMPTY_PARENS") {
+        if sql_layout && !matches!(word, "CALL_LPAREN" | "CALL_EMPTY_PARENS" | "QUALIFIER_DOT" | "QUALIFIED_STAR") {
             let _ = writeln!(
                 out,
                 "scope_token_{id}: LAYOUT_TOKEN_{id}\nLAYOUT_TOKEN_{id}: /[ \\n]{{0,4}}/ {word}"

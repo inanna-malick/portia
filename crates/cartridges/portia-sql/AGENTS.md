@@ -92,3 +92,15 @@ PORTIA_SQL_PLAN_TEST_TOKENIZER="$snapshot/tokenizer.json" cargo test --locked --
 Set `snapshot` to the installed checkpoint directory for the two direct-path commands. The Sakila fixture checks a legal `film JOIN film_actor` and the forbidden `staff.` qualifier after both ON and WHERE on all 15 disclosed tables. The lab bank verifier normally uses synthetic BPE. Its ignored `checkpoint_masks_replay_cohort_chinook_and_sakila_references`, `checkpoint_masks_replay_heldout_operational_roots` and `checkpoint_masks_replay_public_transfer_blueprints` fixtures replay the reference SQL at its recorded disclosure and tier. Keep Base and Post tokenizer results identifiable. Wide post-FROM tests add the first discriminating token, the valid JOIN, qualifier visibility at bit 63 and the 65-relation fallback. For size, compare the emitted strict and actually mounted analytical sources on the same complete 9-, 15- and 20-relation shapes.
 
 Measure Rust schema-to-Lark specialization, cold worker `LLMatcher` construction, warm acquisition of a fresh equal source string and per-token mask work separately. The lab's `tests/fixtures/public_worker/grammar_timing.py` measures the worker path. The deployed matcher budgets are 6,000 Earley items per row, 250,000 per token step and 500,000 lexer-fuel units per step. The grammar builder's 500,000-symbol limit and the pinned native optimizer's 65,524-entry ceiling count different objects. Report both counts when diagnosing capacity. The wide-schema source growth target is under 150 kB per shape and tier relative to its baseline. Cold construction and warm acquisition have separate targets of 350 ms and under 5 ms. Record observed timings, tokenizer, source digest and build profile for each shape.
+
+## Qualifier budget
+
+`MAX_SCOPED_QUALIFIER_RELATIONS` is four. Native Lark parameters reserve one
+bit per relation for qualified column refs and one per relation for self-FK
+aliases, which leaves 56 USING-key bits in a u64. A catalog wider than four
+relations stops speculating frame membership: qualified refs are emitted
+through `QUALIFIER_DOT`/`QUALIFIED_STAR` with an unbound table qualifier, so the
+grammar accepts whatever the SQL binder accepts. Never mask a query the binder
+accepts, because the binder runs before SQLite and rejects the bad refs anyway.
+`physical_using_keys_keep_native_guards_distinct_at_capacity` pins the 56-bit
+key ceiling; the six-relation scoped tests pin the deferral behaviour.

@@ -30,7 +30,7 @@ impl Budget {
                 Self::Packed
             }
             Some(PhysicalScope::JoinedFrame { .. }) => Self::Inherited,
-            None | Some(PhysicalScope::Visible(_) | PhysicalScope::DisclosedCatalog) => Self::Native,
+            None | Some(PhysicalScope::Visible(_)) => Self::Native,
         }
     }
 }

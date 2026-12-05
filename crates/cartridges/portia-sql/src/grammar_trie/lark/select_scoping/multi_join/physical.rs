@@ -8,7 +8,7 @@ use super::super::{
     expr_family::emit_full_scoped_select_exprs,
     mealy_heads::{emit_capped_projection, emit_from_tails_ord_and_core, OrderedEnd},
     AllSchemasUsing, CompiledReadRelationSpec, DiscoveredUsingPair, PhysicalScope,
-    ScopedColumnTyping, SubqueryBudget, MAX_EXACT_PROJECTION_RELATIONS, MAX_SCOPED_QUALIFIER_RELATIONS,
+    ScopedColumnTyping, SubqueryBudget, MAX_SCOPED_QUALIFIER_RELATIONS,
 };
 use crate::{schema::TableSchema, SqlDialectKind};
 use std::collections::{BTreeMap, BTreeSet};
@@ -285,10 +285,7 @@ impl Sources<'_> {
         if shared_post {
             emit_post(out, &frames, &operands, dialect, analytical);
         }
-        if relations.len() > MAX_EXACT_PROJECTION_RELATIONS {
-            projection::catalog::emit(out, self, &operands, relations, dialect, analytical);
-            return;
-        }
+
         let scopes: Vec<_> = frames
             .into_iter()
             .map(|frame| {
@@ -348,9 +345,9 @@ impl Sources<'_> {
                 let (a, b) = self_aliases(dialect);
                 tables.extend([a, b]);
             }
-            let wildcard = format!(r#"( {} ) "." "*""#, tables.join(" | "));
+            let wildcard = format!("( {} ) QUALIFIED_STAR", tables.join(" | "));
             if shared_post {
-                projection::fields(out, &prefix, &scalar, typing, &wildcard, generic.as_deref(), false);
+                projection::fields(out, &prefix, &scalar, typing, &wildcard, generic.as_deref());
             } else {
                 emit_full_scoped_select_exprs(out, &prefix, &scalar, typing, &wildcard, false);
             }
@@ -621,11 +618,12 @@ mod tests {
             true,
             &EpochReadScope::default(),
         );
-        for i in [0, 5] {
+        let last = MAX_SCOPED_QUALIFIER_RELATIONS - 1;
+        for i in [0, last] {
             relations[i].has_self_fk = true;
         }
         let sources = Sources::build(&relations, &[], None, dialect);
-        for (i, other) in [(0, 5), (5, 0)] {
+        for (i, other) in [(0, last), (last, 0)] {
             let self_table = Some(TableIdx::new(i));
             let self_only = Frame {
                 tables: 1 << i,
@@ -646,18 +644,22 @@ mod tests {
             assert_eq!(self_only.count(), 2);
             assert_eq!(joined.count(), 3);
             assert_eq!(unaliased.count(), 2);
-            assert_eq!(self_only.requirements(), 1 << (i + 6));
-            assert_eq!(joined.requirements(), (1 << (i + 6)) | (1 << other));
+            assert_eq!(self_only.requirements(), 1 << (i + MAX_SCOPED_QUALIFIER_RELATIONS));
+            assert_eq!(
+                joined.requirements(),
+                (1 << (i + MAX_SCOPED_QUALIFIER_RELATIONS)) | (1 << other)
+            );
             assert_eq!(unaliased.requirements(), (1 << i) | (1 << other));
         }
     }
 
     #[test]
     fn physical_using_keys_keep_native_guards_distinct_at_capacity() {
-        // Public discovery cannot reach 32 distinct keys. Inject discovered
-        // pairs at its output boundary and run the actual frame and operand lowerers.
+        // Public discovery cannot fill the native parameter. Inject discovered
+        // pairs at its output boundary and run the actual frame and operand
+        // lowerers. Four reserved relation bits leave MAX_USING_KEYS free bits.
         let schemas = ["lhs", "rhs"].map(|name| {
-            let columns = (0..54)
+            let columns = (0..MAX_USING_KEYS + 2)
                 .map(|i| ColumnSchema::new(format!("k{i}"), "INTEGER", ColumnConstraint::NotNull))
                 .collect();
             TableSchema::new(name, columns)
@@ -684,18 +686,22 @@ mod tests {
                 using_clause: format!(r#""USING ({})""#, names.join(",")),
             }
         };
-        let mut pairs: Vec<_> = (0..32).map(|i| pair(&[i])).collect();
-        pairs.push(pair(&[0])); // Known key when the old u32 was already full.
-        pairs.extend((32..51).map(|i| pair(&[i])));
-        pairs.push(pair(&[51, 52])); // Both must fit or neither is registered.
-        pairs.push(pair(&[53])); // Last free key: bit 63 of the native parameter.
-        pairs.push(pair(&[0, 52])); // Must not silently project as only k0.
-        pairs.push(pair(&[0, 53])); // Both known, even at capacity.
+        let last = MAX_USING_KEYS - 1;
+        let overflow = MAX_USING_KEYS;
+        let mut pairs: Vec<_> = (0..MAX_USING_KEYS).map(|i| pair(&[i])).collect();
+        pairs.push(pair(&[0])); // Known key when every bit is already taken.
+        pairs.push(pair(&[0, last])); // Both known, even at capacity.
+        pairs.push(pair(&[overflow])); // No free bit left for this key.
+        pairs.push(pair(&[overflow, overflow + 1])); // Both must fit or neither.
+        pairs.push(pair(&[0, overflow])); // Must not silently project as only k0.
         let sources = Sources::build(&relations, &pairs, None, dialect);
-        assert_eq!(sources.keys.len(), 52);
-        assert!(!sources.keys.contains_key("k51"));
-        assert!(!sources.keys.contains_key("k52"));
-        assert_eq!(sources.keys["k53"] << USING_OFFSET, 1 << 63);
+        let last_key = format!("k{last}");
+        let overflow_key = format!("k{overflow}");
+        let absent_key = format!("k{}", overflow + 1);
+        assert_eq!(sources.keys.len(), MAX_USING_KEYS);
+        assert!(!sources.keys.contains_key(overflow_key.as_str()));
+        assert!(!sources.keys.contains_key(absent_key.as_str()));
+        assert_eq!(sources.keys[last_key.as_str()] << USING_OFFSET, 1 << 63);
 
         let operands = projection::operands(&sources, &refs, &relations, &mut terminals, dialect);
         let arms: Vec<_> = operands.iter().filter_map(|op| op.post_arm(0)).collect();
@@ -713,21 +719,25 @@ mod tests {
             );
             tails.push(format!("pn_src_{suffix} \"WHERE\" after_{suffix}"));
         }
-        let _ = writeln!(grammar, "start: \"SELECT\" \"*\" \"FROM\" ( {} )\njoin_operator: \"JOIN\"\nK_ON: \"ON\"\ncolumn::_: {}\n%ignore / +/", tails.join(" | "), arms.join(" | "));
+        let _ = writeln!(grammar, "start: \"SELECT\" \"*\" \"FROM\" ( {} )\njoin_operator: \"JOIN\"\nK_ON: \"ON\"\nQUALIFIER_DOT: \".\"\ncolumn::_: {}\n%ignore / +/", tails.join(" | "), arms.join(" | "));
         grammar.push_str(&terminals.join("\n"));
         let tokenizer = TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap();
         let verifier = GrammarVerifier::new(tokenizer, GrammarUnderTest::Lark(grammar)).unwrap();
+        let last = format!("k{last}");
+        let overflow = format!("k{overflow}");
         for (join, col, accepted) in [
-            ("USING (k0)", "k0", true),
-            ("USING (k32)", "k32", true),
-            ("USING (k32)", "k0", false),
-            ("USING (k53)", "k53", true),
-            ("USING (k53)", "k0", false),
-            ("USING (k0,k53)", "k53", true),
-            ("USING (k51,k52)", "lhs.k51", false),
-            ("USING (k0,k52)", "k0", false),
-            ("ON 1", "k0", false),
-            ("ON 1", "lhs.k52", true),
+            ("USING (k0)".to_string(), "k0".to_string(), true),
+            ("USING (k1)".to_string(), "k1".to_string(), true),
+            ("USING (k1)".to_string(), "k0".to_string(), false),
+            (format!("USING ({last})"), last.clone(), true),
+            (format!("USING ({last})"), "k0".to_string(), false),
+            (format!("USING (k0,{last})"), last.clone(), true),
+            // An unrepresentable clause is omitted whole, so it cannot parse.
+            (format!("USING ({overflow})"), format!("lhs.{overflow}"), false),
+            (format!("USING ({overflow})"), overflow.clone(), false),
+            (format!("USING (k0,{overflow})"), "k0".to_string(), false),
+            ("ON 1".to_string(), "k0".to_string(), false),
+            ("ON 1".to_string(), format!("lhs.{overflow}"), true),
         ] {
             let sql = format!("SELECT * FROM lhs JOIN rhs {join} WHERE {col}");
             assert_eq!(
@@ -736,5 +746,6 @@ mod tests {
                 "{sql}"
             );
         }
+
     }
 }

@@ -128,7 +128,7 @@ pub(super) fn emit_homonym_qualified_join_rules(
         SqlDialectKind::Sqlite | SqlDialectKind::Postgres => ("\"self_a\"i", "\"self_b\"i"),
         SqlDialectKind::MySql => ("\"self_a\"", "\"self_b\""),
     };
-    let self_prefix = format!("( {self_a_lit} \".\" | {self_b_lit} \".\" )");
+    let self_prefix = format!("( {self_a_lit} QUALIFIER_DOT | {self_b_lit} QUALIFIER_DOT )");
 
     let mut self_num_parts = Vec::new();
     let mut self_non_num_parts = Vec::new();
@@ -257,10 +257,10 @@ pub(super) fn emit_homonym_qualified_join_rules(
 
     let open_aliases = analytical_aliases && !unique_columns.is_empty();
     if open_aliases {
-        let prefix = if bounded {
+        let prefix = if bounded || wide_read {
             "qualifier_dot"
         } else {
-            out.push_str("JN_ALIAS_IDENT: (IDENTIFIER | QUOTED_IDENT) & ~SCHEMA_TABLE_IDENT\njn_alias_prefix: JN_ALIAS_IDENT \".\"\n");
+            out.push_str("JN_ALIAS_IDENT: (IDENTIFIER | QUOTED_IDENT) & ~SCHEMA_TABLE_IDENT\njn_alias_prefix: JN_ALIAS_IDENT QUALIFIER_DOT\n");
             "jn_alias_prefix"
         };
         // Alias-qualified names use the catalog-wide type partition. A
@@ -356,17 +356,17 @@ pub(super) fn emit_homonym_qualified_join_rules(
     }
 
     let mut wildcard_qual = match (multi_table_available, any_self_fk) {
-        (true, true) if !bounded => format!("( table_name | {self_a_lit} | {self_b_lit} ) \".\" \"*\""),
-        (true, false) if !bounded => "table_name \".\" \"*\"".to_string(),
-        (_, true) if !bounded => format!("( {self_a_lit} | {self_b_lit} ) \".\" \"*\""),
+        (true, true) if !bounded => format!("( table_name | {self_a_lit} | {self_b_lit} ) QUALIFIED_STAR"),
+        (true, false) if !bounded => "table_name QUALIFIED_STAR".to_string(),
+        (_, true) if !bounded => format!("( {self_a_lit} | {self_b_lit} ) QUALIFIED_STAR"),
         (true, _) => "\"*\"".to_owned(),
-        (false, _) => "table_name \".\" \"*\"".to_string(),
+        (false, _) => "table_name QUALIFIED_STAR".to_string(),
     };
 
-    if bounded && open_aliases {
-        wildcard_qual.push_str(r#" | qualifier_dot "*""#);
+    if (bounded || wide_read) && open_aliases {
+        wildcard_qual.push_str(" | qualified_star");
     } else if open_aliases {
-        wildcard_qual.push_str(r#" | jn_alias_prefix "*""#);
+        wildcard_qual.push_str(" | JN_ALIAS_IDENT QUALIFIED_STAR");
     }
     let jn_constraint_rhs = match all_schemas_using {
         Some(AllSchemasUsing::EmptySchemaFallback(u_clause)) if discovered_pairs.is_empty() => {

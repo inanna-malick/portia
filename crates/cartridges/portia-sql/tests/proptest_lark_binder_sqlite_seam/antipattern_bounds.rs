@@ -54,7 +54,10 @@ fn check(verifier: &GrammarVerifier, sql: &str, accept: bool) {
 
 #[test]
 fn projected_exists_preserves_outer_qualifier_and_remaining_scalar_depth() {
+    // A catalog wider than the native qualifier budget defers an unbound outer
+    // qualifier to the SQL binder instead of masking it in the Lark grammar.
     for width in [3, 6] {
+        let native = width <= 4;
         let schemas = schemas_at(width);
         for tier in [StrictContextFree, AnalyticalWithCteAndAliases] {
             let verifier = GrammarVerifier::with_limits(
@@ -65,14 +68,25 @@ fn projected_exists_preserves_outer_qualifier_and_remaining_scalar_depth() {
             .unwrap();
             for (sql, accept) in [
             ("SELECT EXISTS (SELECT 1 FROM t2 WHERE accounts.score=1) FROM accounts;", true),
-            ("SELECT EXISTS (SELECT 1 FROM t2 WHERE accounts.score=1) FROM events;", false),
+            ("SELECT EXISTS (SELECT 1 FROM t2 WHERE accounts.score=1) FROM events;", !native),
             ("SELECT EXISTS (SELECT 1 FROM t2 WHERE events.delta=1) FROM events;", true),
-            ("SELECT EXISTS (SELECT 1 FROM t2 WHERE events.delta=1) FROM accounts;", false),
+            ("SELECT EXISTS (SELECT 1 FROM t2 WHERE events.delta=1) FROM accounts;", !native),
             ("SELECT CAST(EXISTS(SELECT 1 FROM events WHERE ABS(events.delta)=1) AS INTEGER) FROM accounts;", true),
             ("SELECT CAST(CAST(EXISTS(SELECT 1 FROM events WHERE ABS(events.delta)=1) AS INTEGER) AS INTEGER) FROM accounts;", false),
         ] {
             check(&verifier, sql, accept);
         }
+            if !native {
+                for sql in [
+                    "SELECT EXISTS (SELECT 1 FROM t2 WHERE accounts.score=1) FROM events;",
+                    "SELECT EXISTS (SELECT 1 FROM t2 WHERE events.delta=1) FROM accounts;",
+                ] {
+                    assert!(
+                        bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)).is_err(),
+                        "{sql}",
+                    );
+                }
+            }
             if width == 6 {
                 for first_join in ["USING (acct_id)", "ON 1=1"] {
                     let inner = format!("SELECT 1 FROM events JOIN accounts {first_join} JOIN t2 ON 1=1 JOIN t3 ON 1=1 JOIN t4 ON 1=1");

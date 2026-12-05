@@ -188,7 +188,7 @@ fn compose_top_col_ref_rhs(
     }
     match (has_unquoted_term, has_qual) {
         (true, true) => Some(format!("{qual_nt} | {bare_nt}")),
-        (true, false) => Some(format!("( table_name \".\" )? {bare_nt}")),
+        (true, false) => Some(format!("( table_name QUALIFIER_DOT )? {bare_nt}")),
         (false, true) => Some(qual_nt.to_string()),
         (false, false) => None,
     }
@@ -209,7 +209,7 @@ pub(super) fn emit_typed_expr_rules(
             } else if qual_rules.has_qual_any {
                 "qual_any_col | non_num_column_name"
             } else {
-                "( table_name \".\" )? non_num_column_name"
+                "( table_name QUALIFIER_DOT )? non_num_column_name"
             };
             out.push_str("non_num_column_name\t: column_name\n");
             ScopedColumnTyping {

@@ -9,7 +9,6 @@ use crate::backend::SqlDialectKind;
 enum Projection {
     None,
     Scoped,
-    Catalog,
 }
 
 pub(super) fn emit_scalar_args(
@@ -30,10 +29,8 @@ pub(super) fn emit_projection_args(
     out: &mut String,
     scope: &str,
     typing: &ScopedColumnTyping,
-    catalog: bool,
 ) {
-    let projection = if catalog { Projection::Catalog } else { Projection::Scoped };
-    emit_args(out, scope, typing, false, true, 2, projection);
+    emit_args(out, scope, typing, false, true, 2, Projection::Scoped);
 }
 
 fn emit_args(
@@ -218,22 +215,7 @@ fn emit_args(
 {arg}proj_atom: {arg}proj_leaf | {arg}proj_paren
 {arg}proj_group: "(" ( K_NOT? ADD_OP? {arg}proj_atom {arithmetic_tail} {arg}cmp_tail? {arg}value_group_connect | ( K_NOT ADD_OP? {arg}proj_atom {arithmetic_tail} {arg}cmp_tail? | ADD_OP? {arg}proj_atom {arithmetic_tail} {arg}cmp_tail ) ")" {arg}value_after )
 {arg}projection: {unary} {arg}proj_atom {value_tail} | K_NOT? {arg}proj_group"#);
-            if mode == Projection::Catalog && depth == max_depth {
-                // A direct field is consumed by the owner-tracking list. A
-                // computed field may use disclosed columns across several sources.
-                let direct = [format!("{scope}col_ref"), format!("{scope}bool_col_ref")];
-                let (columns, computed): (Vec<_>, Vec<_>) = values[1..]
-                    .iter()
-                    .map(String::as_str)
-                    .partition(|arm| direct.iter().any(|column| column == arm));
-                let complex = computed.join(" | ");
-                let columns = columns.join(" | ");
-                // Consuming a leading column commits to an operator here.
-                // Parentheses and unary signs without additional operands are
-                // also valid computed expressions and use the catalog binder.
-                let nonempty = format!("arg_arith_op {arg}atom {value_tail} | {arg}cmp_tail {arg}value_after | K_AND {arg}value_and | K_OR {arg}value_or");
-                let _ = writeln!(out, "{arg}computed: K_NOT? ADD_OP? ( {complex} | {arg}proj_paren | {arg}value_case ) {value_tail} | K_NOT? {arg}proj_group | ( {columns} ) ( {nonempty} ) | ( K_NOT ADD_OP? | ADD_OP ) ( {columns} ) {value_tail}");
-            }
+
             super::select_scoping::emit_window(
                 out,
                 &arg,

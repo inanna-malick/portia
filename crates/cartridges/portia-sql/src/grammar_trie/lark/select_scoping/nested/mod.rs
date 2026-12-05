@@ -7,7 +7,7 @@ pub(super) use wide::{emit as emit_wide, emit_endings as emit_wide_endings, oute
 use super::super::{
     keywords_and_idents::compile_schema_ident_terminal, numeric_exprs::column_homonym_key,
 };
-use super::{CompiledReadRelationSpec, SqlDialectKind, SubqueryBudget, MAX_EXACT_PROJECTION_RELATIONS};
+use super::{CompiledReadRelationSpec, SqlDialectKind, SubqueryBudget};
 use crate::schema::TableSchema;
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -60,22 +60,6 @@ pub(super) fn emit(
         })
         .collect();
     let mut choices = SourceChoices::new(&sources);
-    // A computed field over a larger catalog has no outer FROM witness yet.
-    // Keep each qualified pair and bare spelling as a candidate. The binder
-    // chooses its nearest owner after it has seen both FROM clauses.
-    if relations.len() > MAX_EXACT_PROJECTION_RELATIONS {
-        emit_values(out, relations, Columns::Catalog, dialect, schemas);
-        let frames: Vec<_> = sources.iter().map(|(mask, _)| *mask).collect();
-        for budget in SubqueryBudget::ALL {
-            let depth = budget.prefix();
-            let tail = format!(
-                "K_FROM {} nested_{depth}tail_catalog",
-                choices.emit(out, &frames, depth)
-            );
-            let _ = writeln!(out, "nested_{depth}scalar_catalog: K_SELECT SELECT_MODIFIER? nested_scalar_item_catalog col_alias_opt {tail}");
-            let _ = writeln!(out, "nested_{depth}exists_catalog: K_SELECT SELECT_MODIFIER? nested_exists_items_catalog {tail}");
-        }
-    }
     for mask in 1..limit {
         let _ = writeln!(out, "ns_head_{mask}: nested_scalar_item_{mask} col_alias_opt K_FROM\nne_head_{mask}: nested_exists_items_{mask} K_FROM");
     }
@@ -233,7 +217,6 @@ fn append_shadowed_projections(
 #[derive(Clone, Copy)]
 enum Columns {
     Visible(u8),
-    Catalog,
 }
 
 fn emit_values(
@@ -245,7 +228,6 @@ fn emit_values(
 ) {
     let (mask, suffix) = match scope {
         Columns::Visible(mask) => (mask, mask.to_string()),
-        Columns::Catalog => ((1 << relations.len()) - 1, String::from("catalog")),
     };
     let mut numbers = Vec::new();
     let mut texts = Vec::new();
@@ -266,7 +248,7 @@ fn emit_values(
             continue;
         }
         let table = &relation.tbl_term_name;
-        wildcards.push(format!("{table} \".\" \"*\""));
+        wildcards.push(format!("{table} QUALIFIED_STAR"));
         let overlaps = matches!(scope, Columns::Visible(_)) && relation
             .col_keys
             .iter()
@@ -297,22 +279,22 @@ fn emit_values(
         ] {
             if let Some(column) = name {
                 if overlaps {
-                    alternatives.push(format!("{table} \".\" {column}"));
+                    alternatives.push(format!("{table} QUALIFIER_DOT {column}"));
                     if unique.is_some() {
                         let term = format!("{bare}_{column}");
                         let _ = writeln!(out, "{term}: {column} & {bare}");
                         alternatives.push(term);
                     }
                 } else {
-                    alternatives.push(format!("( {table} \".\" )? {column}"));
+                    alternatives.push(format!("( {table} QUALIFIER_DOT )? {column}"));
                 }
             }
         }
         if relation.untyped_any {
             if mask.count_ones() == 1 {
-                texts.push(format!("( {table} \".\" )? any_name"));
+                texts.push(format!("( {table} QUALIFIER_DOT )? any_name"));
             } else {
-                texts.push(format!("{table} \".\" any_name"));
+                texts.push(format!("{table} QUALIFIER_DOT any_name"));
             }
         }
     }

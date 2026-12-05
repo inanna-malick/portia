@@ -644,7 +644,7 @@ insert_pg_num_val: ADD_OP? insert_pg_num_atom ( ARITH_OP insert_pg_num_atom )*
         let qualifier = if analytical {
             "qualifier_dot?".to_string()
         } else {
-            format!("( {tbl} \".\" )?")
+            format!("( {tbl} QUALIFIER_DOT )?")
         };
 
         let dml_typing = if !spec.has_known_columns || spec.expr_cols.is_empty() {
@@ -1010,13 +1010,17 @@ pub(in crate::grammar_trie) fn assemble_specialized_portable_lark(
     let _ = writeln!(out, "column_name\t: {column_rhs}");
     let scoped_read = mode == Mode::Read && dedup.len() <= super::select_scoping::MAX_SCOPED_QUALIFIER_RELATIONS;
     let wide_read = mode == Mode::Read && !scoped_read && dedup.len() <= u64::BITS as usize;
+    out.push_str("QUALIFIER_DOT: \".\"\nQUALIFIED_STAR: \".*\"\n");
     if scoped_read || wide_read {
         terminal_defs.push(super::keywords_and_idents::open_qualifier_terminal(&dedup, dialect));
+        out.push_str("qualifier_dot: OPEN_QUALIFIER_IDENT QUALIFIER_DOT\nqualified_star: OPEN_QUALIFIER_IDENT QUALIFIED_STAR\n");
+    } else {
+        out.push_str("qualifier_dot: any_name QUALIFIER_DOT\nqualified_star: any_name QUALIFIED_STAR\n");
     }
     if scoped_read {
-        out.push_str("qualifier_dot: OPEN_QUALIFIER_IDENT \".\"\ncatalog_wildcard: \"*\"\n");
+        out.push_str("catalog_wildcard: \"*\"\n");
     } else {
-        out.push_str("qualifier_dot: any_name \".\"\ncatalog_wildcard: \"*\" | table_name \".\" \"*\"\n");
+        out.push_str("catalog_wildcard: \"*\" | table_name QUALIFIED_STAR\n");
     }
 
     if has_catalog_columns && tier == super::ReadGrammarTier::AnalyticalWithCteAndAliases {

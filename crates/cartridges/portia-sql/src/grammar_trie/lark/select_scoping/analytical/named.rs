@@ -35,20 +35,20 @@ pub(super) fn emit(
             }
             // The field and all source continuations share the same declaration.
             // Use the ordinary projection states to decide when GROUP BY is required.
-            let _ = writeln!(out, "{scope}_field: {table} \".\" ( {} )", columns.join(" | "));
+            let _ = writeln!(out, "{scope}_field: {table} QUALIFIER_DOT ( {} )", columns.join(" | "));
             let mut scalars = vec![format!("{scope}_field")];
             let mut aggregates = vec![format!("count_open K_DISTINCT? {scope}_field \")\"")];
             if let Some(col) = &source.num_term_name {
-                let _ = writeln!(out, "{scope}_numeric: {table} \".\" {col} | NUM_FUNC1_OPEN {table} \".\" {col} \")\"");
+                let _ = writeln!(out, "{scope}_numeric: {table} QUALIFIER_DOT {col} | NUM_FUNC1_OPEN {table} QUALIFIER_DOT {col} \")\"");
                 scalars.push(format!("{scope}_numeric ( arg_arith_op ( {scope}_numeric | ADD_OP? NUMERIC_LITERAL ) ){{0,4}}"));
-                aggregates.push(format!("agg_open K_DISTINCT? {table} \".\" {col} \")\""));
+                aggregates.push(format!("agg_open K_DISTINCT? {table} QUALIFIER_DOT {col} \")\""));
             }
             if let Some(col) = &source.text_term_name {
-                scalars.push(format!("STR_FUNC1_OPEN {table} \".\" {col} \")\""));
+                scalars.push(format!("STR_FUNC1_OPEN {table} QUALIFIER_DOT {col} \")\""));
             }
             let _ = writeln!(out, "{scope}_value: {}\n{scope}_agg_value: {}", scalars.join(" | "), aggregates.join(" | "));
             let _ = writeln!(out, "{scope}_scalar: {scope}_value col_alias_opt\n{scope}_agg: {scope}_agg_value col_alias_opt");
-            let wildcard = format!("{table} \".\" \"*\"");
+            let wildcard = format!("{table} QUALIFIED_STAR");
             let scalar = format!("{scope}_item");
             let aggregate = format!("{scope}_agg");
             let any = format!("{scope}_any");
@@ -78,17 +78,19 @@ pub(super) fn emit(
 pub(super) fn emit_wide(out: &mut String, relations: &[CompiledReadRelationSpec], schemas: &[&super::TableSchema],
     dialect: super::SqlDialectKind, partition: &super::super::SelectExprColumnPartition,
     unique: Option<&std::collections::BTreeSet<&str>>, has_catalog_columns: bool) {
-    let mut qualified = vec![r#"( OPEN_QUALIFIER_IDENT "." ) %if le(_, 0xffffffffffffffff)"#.to_owned()];
+    let mut qualified = vec!["( OPEN_QUALIFIER_IDENT QUALIFIER_DOT ) %if le(_, 0xffffffffffffffff)".to_owned()];
+    let mut stars = vec!["( OPEN_QUALIFIER_IDENT QUALIFIED_STAR ) %if le(_, 0xffffffffffffffff)".to_owned()];
     for (i, rel) in relations.iter().enumerate() {
         let table = &rel.tbl_term_name;
         let _ = writeln!(out, "WIDE_IMPLICIT_ALIAS_{i}: IMPLICIT_ALIAS & ( /[ \\n]/ {table} )\nwide_alias_decl_{i}: K_AS {table} | WIDE_IMPLICIT_ALIAS_{i}");
-        qualified.push(format!(r#"( {table} "." ) %if bit_set({i})"#));
+        qualified.push(format!("( {table} QUALIFIER_DOT ) %if bit_set({i})"));
+        stars.push(format!("( {table} QUALIFIED_STAR ) %if bit_set({i})"));
     }
-    let _ = writeln!(out, "aw_leaf_dot::_: {}", qualified.join(" | "));
+    let _ = writeln!(out, "aw_leaf_dot::_: {}\naw_leaf_star::_: {}", qualified.join(" | "), stars.join(" | "));
     // A qualified known field is a single lexer token on a wide catalog.
     // Keep that boundary for both wildcard and ordinary projections.
-    out.push_str(r#"AW_CATALOG_STAR: SCHEMA_TABLE_IDENT /[ \n]?\.[ \n]?\*/
-AW_PROJECTED_FIELD: SCHEMA_TABLE_IDENT /[ \n]?\.[ \n]?/ ( IDENTIFIER | QUOTED_IDENT )
+    out.push_str(r#"AW_CATALOG_STAR: SCHEMA_TABLE_IDENT /\.\*/
+AW_PROJECTED_FIELD: SCHEMA_TABLE_IDENT /\.[ \n]?/ ( IDENTIFIER | QUOTED_IDENT )
 "#);
     out.push_str("AW_OPEN_IMPLICIT: IMPLICIT_ALIAS & ( /[ \\n]/ OPEN_QUALIFIER_IDENT )\naw_alias: K_AS OPEN_QUALIFIER_IDENT | AW_OPEN_IMPLICIT\naw_aliased: table_name aw_alias\naw_derived_query: \"(\" anal_flat_source_stmt \")\"\naw_derived: aw_derived_query aw_alias?\naw_derived_compound_query: \"(\" anal_flat_compound \")\"\naw_derived_compound: aw_derived_compound_query aw_alias?\naw_cte: CTE_NAME aw_alias?\n");
     emit_post_expressions(out, relations, schemas, dialect, partition, unique, has_catalog_columns);
@@ -339,7 +341,7 @@ fn emit_post_expressions(out: &mut String, relations: &[CompiledReadRelationSpec
                 _ => rel.bool_term_name.as_deref(),
             };
             if let Some(term) = term {
-                qualified.push(format!(r#"( {} "." {term} ) %if bit_set({ordinal})"#, rel.tbl_term_name));
+                qualified.push(format!("( {} QUALIFIER_DOT {term} ) %if bit_set({ordinal})", rel.tbl_term_name));
             }
         }
         if !qualified.is_empty() {
@@ -385,7 +387,7 @@ fn emit_post_expressions(out: &mut String, relations: &[CompiledReadRelationSpec
         let typing = super::ScopedColumnTyping { dialect, physical_scope: Some(PhysicalScope::WideFrame(relations.len())),
             num_col_ref_rhs, non_num_col_ref_rhs, text_col_ref_rhs, bool_col_ref_rhs };
         let mut template = String::new();
-        super::emit_full_scoped_select_exprs(&mut template, &format!("{prefix}_"), &format!("{prefix}_sc_"), &typing, r#"aw_leaf_dot "*""#, true);
+        super::emit_full_scoped_select_exprs(&mut template, &format!("{prefix}_"), &format!("{prefix}_sc_"), &typing, "aw_leaf_star", true);
         let group_key = format!("{prefix}_group_key");
         let order_key = format!("{prefix}_order_key");
         let output_name = if has_catalog_columns { "AJ_OUTPUT_NAME" } else { "any_name" };
