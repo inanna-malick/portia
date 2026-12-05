@@ -98,6 +98,9 @@ impl RawWorkerRpc for SharedStdioWorkerHandle {
                         *dst = resolved;
                     }
                 }
+                if !self.inner.is_http() {
+                    return Ok(PreparedRpcStaging::None);
+                }
             }
             WorkerRequest::GenerateRawTokens { request } => {
                 if let Some(slot) = request.prefix_slot_id.as_mut() {
@@ -111,13 +114,20 @@ impl RawWorkerRpc for SharedStdioWorkerHandle {
                     self.owned_kv_slots.insert(target.clone());
                     self.slot_closed = false;
                 }
-                let tracked = match self.inner.connection() {
-                    physical::Connection::Stdio(_) => Vec::new(),
-                    physical::Connection::Http(http) => {
-                        http.register_generation_slots_on_slot(Some(&self.kv_slot), req)
+                let tracked = if self.inner.is_http() {
+                    match self.inner.connection() {
+                        physical::Connection::Stdio(_) => Vec::new(),
+                        physical::Connection::Http(http) => {
+                            http.register_generation_slots_on_slot(Some(&self.kv_slot), req)
+                        }
                     }
+                } else {
+                    Vec::new()
                 };
                 self.track_owned_slots(tracked);
+                return Ok(PreparedRpcStaging::None);
+            }
+            WorkerRequest::CaptureVisit48Sidecar { .. } if !self.inner.is_http() => {
                 return Ok(PreparedRpcStaging::None);
             }
             WorkerRequest::RuntimeMetadata { .. }
@@ -169,7 +179,7 @@ impl RawWorkerRpc for SharedStdioWorkerHandle {
         staging: PreparedRpcStaging,
         resp: &mut WorkerResponse,
     ) -> Result<()> {
-        if matches!(staging, PreparedRpcStaging::None) {
+        if matches!(staging, PreparedRpcStaging::None) || !self.inner.is_http() {
             return Ok(());
         }
         let _parked = self.park_frontier();
@@ -274,4 +284,68 @@ impl WorkerTransport for SharedStdioWorkerHandle {
     }
 
     delegate_worker_transport_rpc!();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn stdio_prepare_and_finish_never_acquire_worker_mutex() {
+        let stdio = Arc::new(Mutex::new(
+            StdioQwenWorkerClient::spawn_shell("cat").unwrap(),
+        ));
+        let handle = SharedStdioWorkerHandle::qwen_job(Arc::clone(&stdio), 3);
+        let held_stdio_lock = stdio.lock().unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut handle = handle;
+            let mut raw_req = WorkerRequest::GenerateRawTokens {
+                request: GenerateRawTokensRequest {
+                    prefix_slot_id: Some("pre_turn".into()),
+                    slot_id: Some("branch".into()),
+                    kv_persistence: RawKvPersistence::CommitSlot,
+                    ..Default::default()
+                },
+            };
+            let raw_staging = RawWorkerRpc::prepare_request(&mut handle, &mut raw_req).unwrap();
+            assert!(matches!(raw_staging, PreparedRpcStaging::None));
+
+            let mut visit_req = WorkerRequest::CaptureVisit48Sidecar {
+                output_safetensors_path: Some(PathBuf::from("/tmp/unused-visit48.safetensors")),
+                emit_output_blob: false,
+                site_steps: Vec::new(),
+                spans: Vec::new(),
+                top_k_coda_logits: 4,
+            };
+            let visit_staging = RawWorkerRpc::prepare_request(&mut handle, &mut visit_req).unwrap();
+            assert!(matches!(visit_staging, PreparedRpcStaging::None));
+
+            let mut dummy_resp = WorkerResponse::UnknownOp { op: String::new() };
+            RawWorkerRpc::finish_reply(
+                &mut handle,
+                PreparedRpcStaging::Visit48Sidecar {
+                    caller_output_path: PathBuf::from("/tmp/unused-visit48.safetensors"),
+                },
+                &mut dummy_resp,
+            )
+            .unwrap();
+
+            tx.send((handle, raw_req)).unwrap();
+        });
+
+        let (handle, prepared_raw) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("Stdio prepare_request/finish_reply must not block on Mutex<StdioQwenWorkerClient>");
+        drop(held_stdio_lock);
+
+        let WorkerRequest::GenerateRawTokens { request } = prepared_raw else {
+            panic!("expected GenerateRawTokens");
+        };
+        assert_eq!(request.prefix_slot_id.as_deref(), Some("nursery.3.pre_turn"));
+        assert_eq!(request.slot_id.as_deref(), Some("nursery.3.branch"));
+        assert!(handle.owned_kv_slots.contains("nursery.3.branch"));
+    }
 }
