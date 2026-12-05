@@ -208,9 +208,9 @@ class PackageBoundaryTests(unittest.TestCase):
             'inkling_worker/batching/step_batcher': 7,
             'inkling_worker/engine': 6,
             'mech_interp/branch_tree_xray': 7,
-            'mech_interp/circuit_gpu_fitter/fisher': 8,
+            'mech_interp/circuit_gpu_fitter/fisher': 6,
             'mech_interp/scopes/latent_scope': 5,
-            'mech_interp/scopes/deltanet_state_scope': 5,
+            'mech_interp/scopes/deltanet_state_scope': 4,
             'mech_interp/wire_friction': 8,
             'mech_interp/workbench': 8,
         }.items():

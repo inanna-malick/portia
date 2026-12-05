@@ -23,10 +23,7 @@ PYTHON_SUITES = {
     ),
     "circuit_gpu_fitter": dict(
         modules = ["circuit_gpu_fitter/test_*.py"], deps = _FIT + [":sql_tokenizer_fixture", _SQL_TOKENIZER],
-        files = [
-            "scripts/tests/hf_release/payload_read.py",
-            "scripts/mech_interp/sql_organs/diagnostics_and_rails.py", "scripts/mech_interp/sql_organs/read_rows.py",
-        ],
+        files = ["scripts/tests/hf_release/payload_read.py"],
         bins = _CLI,
         env = {"PORTIA_STAGE_FORWARD_E2E": "1"},
     ),
@@ -63,7 +60,7 @@ PYTHON_SUITES = {
         modules = ["mech_interp/test_*.py"], deps = _WORKBENCH + [
             ":sql_organ_modules", _SQL_TOKENIZER, "//crates/worlds/portia-wsm:placement_study_fixtures",
         ],
-        files = _RUST_PLAN + ["scripts/tests/mech_interp/fixtures/wire.py", "scripts/tests/circuit_gpu_fitter/test_propagator.py"],
+        files = _RUST_PLAN + ["scripts/tests/mech_interp/fixtures/wire.py", "scripts/tests/mech_interp/test_operational_replay.py"],
         bins = _CLI,
     ),
     "package_boundaries": dict(

@@ -7,7 +7,9 @@ import torch
 from portia_schemas.nursery_report import SETTLED_TURN_OPEN_MODE_FRAMING
 from portia_schemas.sql_modes import mode_token_piece
 
-from mech_interp.sql_organs.machine1_deltanet_eyelid import Machine1ReplayError
+
+class Machine1ReplayError(ValueError):
+    pass
 from mech_interp.branch_tree_xray.lineage import (
     POST_THINK_MODE_OPEN_FRAMING,
     POST_THINK_TURN_OPEN_PREFILL,
@@ -16,7 +18,7 @@ from mech_interp.branch_tree_xray.lineage import (
 from mech_interp.branch_tree_xray.span_forward import _IncrementalSpanScheduledModelProxy, _segment_wire_text_into_spans
 from mech_interp.sql_organs.wire_templates import (
     OBS_CLOSE, OBS_OPEN, POST_THINK_WIRE_STYLE, QWEN_STOP_MARKERS,
-    at_char, encoded_offsets, result_contract, result_rows, valid_warm_thought,
+    at_char, encoded_offsets, result_contract, valid_warm_thought,
 )
 
 
@@ -42,13 +44,6 @@ def tool_response(body):
     if any(marker in lowered for marker in reserved):
         raise ValueError('reserved framing in synthetic tool response')
     return OBS_OPEN + body + OBS_CLOSE
-
-
-def contained_tokens(offsets, lo, hi):
-    indices = [idx for idx, (start, end) in enumerate(offsets) if lo <= start < end <= hi]
-    if len(indices) < 4 or indices[-1] - indices[0] + 1 != len(indices):
-        raise ValueError(f"insufficient contiguous tokens inside DDL body [{lo}, {hi}): {indices}")
-    return indices[0], indices[-1] + 1
 
 
 CAL_JOIN_SYNTH_SCHEMAS = (
@@ -205,24 +200,6 @@ def machine1_paths(idx, schema, *, audit_eyelid=False, wire_style=POST_THINK_WIR
         yield desc + suffix, discovery + (kind,) * suffix.count(OBS_OPEN), intent
     for kind, child in children:
         yield parent + child, discovery + ('ambig_cand', kind), intent
-
-
-def machine2_wire(schema, *, join=True, wire_style=POST_THINK_WIRE_STYLE):
-    style = wire_style
-    table, child, pk, num, txt = _calibration_schema(schema)
-    parent_ddl = ddl_sketch(table, 1, [(f"{pk} INTEGER PRIMARY KEY", "vals: 1"), (f"{num} INTEGER", "vals: 42")])
-    parent_ddl += f"\n-- referenced_by: {child}.{pk} -> {pk}"
-    child_ddl = ddl_sketch(child, 1, [("seq_no INTEGER PRIMARY KEY", "vals: 1"), (f"{pk} INTEGER", "vals: 1"),
-                                      (f"{txt} TEXT", "vals: 'A'"), (f"FOREIGN KEY ({pk}) REFERENCES {table}({pk})", None)])
-    request = f"Join {table} and {child} on {pk}." if join else f"Read {num} from {table}."
-    wire = f"<|im_start|>user\n{request}<|im_end|>\n" + _catalog_turn(table, child, pk, 1, wire_style=style)
-    for name, ddl in ((table, parent_ddl), (child, child_ddl)):
-        wire += sql_turn("Probe", f"Inspect {name}.", f"DESCRIBE {name}", wire_style=style, settled=True) + tool_response(ddl)
-    sql = (f"SELECT {table}.{pk}, {child}.{txt} FROM {table} JOIN {child} ON {table}.{pk} = {child}.{pk}"
-           if join else f"SELECT {num} FROM {table} WHERE {pk} = 1")
-    wire += sql_turn("Read", request, sql, wire_style=style, settled=True)
-    start = wire.index(f"CREATE TABLE {child} (\n") + len(f"CREATE TABLE {child} (\n")
-    return wire, (start, wire.index("\n);", start))
 
 
 class _Span(NamedTuple):

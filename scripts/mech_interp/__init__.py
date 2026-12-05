@@ -16,7 +16,6 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "compute_atp_star": (".scopes.attribution_patching", "compute_atp_star"),
     "compute_softcapped_swiglu_2hop_receptor": (".scopes.attribution_patching", "compute_softcapped_swiglu_2hop_receptor"),
     "render_atp_circuit_figures": (".scopes.attribution_patching", "render_atp_circuit_figures"),
-    "run_causal_path_patching": (".scopes.attribution_patching", "run_causal_path_patching"),
     "BranchWireSpan": (".branch_tree_xray", "BranchWireSpan"),
     "discover_differential_branch_pairs": (".branch_tree_xray", "discover_differential_branch_pairs"),
     "emit_settled_turn_wire_spans": (".branch_tree_xray", "emit_settled_turn_wire_spans"),

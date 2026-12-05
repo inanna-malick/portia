@@ -29,20 +29,6 @@ on top of `LatentScorer` (`wsp_lab.latent_scope`):
      Surfaces upstream `L08..L15` sublayers and SwiGLU neurons whose *indirect* multi-hop
      causal effect on `'Wait'` is strong even when their 1-hop direct `DLA` to `W_U` is near zero.
 
-  3. **Exact Causal Activation & Path Patching (`run_causal_path_patching`):**
-     Verifies `AtP*` and receptor discoveries with true forward interventions on held-out
-     competition `MATH` problems:
-       - Exact `Source Layer (L08..L15) × Receiver Node (L16.c0998, L18.c1261, L19.H04,
-         L20.c1111, Direct W_U)` causal path-patching matrix (in logits),
-       - Direct vs. `L16.c0998`-mediated vs. `L18.c1261`/`L20.c1111`-mediated path decomposition
-         when patching `L11..L15` from `flow -> flinch`,
-       - Synergistic circuit intervention comparing:
-           (i)   Baseline unedited flinch state,
-           (ii)  Zeroing `L16.c0998` alone (`#1` Arsonist),
-           (iii) Zeroing Top-10 1-Hop `DLA` neurons,
-           (iv)  Damping/Zeroing Top-10 `AtP*` upstream + downstream neurons, and
-           (v)   Combining Top-10 `AtP*` neuron damping with a `1.5x` gain boost on the
-                 `L19.H04` Anti-Repetition Firefighter head.
 """
 
 from __future__ import annotations
@@ -77,5 +63,4 @@ from .receptor import (
     compute_softcapped_swiglu_2hop_receptor,
 )
 from .atp import _run_single_pass_with_backprop_hooks, compute_atp_star
-from .causal_paths import run_causal_path_patching
 from .figures import render_atp_circuit_figures

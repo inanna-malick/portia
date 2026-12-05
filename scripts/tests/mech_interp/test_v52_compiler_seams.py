@@ -15,15 +15,12 @@ import torch
 from mech_interp.circuit_gpu_fitter.fisher import (
     OracleFitPolicy,
     _solve_two_factor_span_diode, _unwrap_sql_circuit_plan, _verify_preloaded_bundle_provenance,
-    build_orient_stage_tables, compute_trajectory_pair_midpoint_gram,
     fit_sibling_pair_g_pair_whitener, load_capture_bundle, resolve_lowered_circuit_plan,
     segment_capture_episodes, segment_capture_trajectories,
 )
 from mech_interp.circuit_gpu_fitter.fisher.capture import cold_capture_episodes
 from portia_schemas import CaptureMetadata
 from portia_schemas.sql_modes import SQL_MODES, mode_token_piece
-from mech_interp.circuit_gpu_fitter.fisher.router import _guarded_carry_gate, _stage_carry_deltas
-from mech_interp.sql_organs.diagnostics_and_rails import assess_rails, measure_interior_silence
 from tests.lab_bridge.test_rust_circuit_plan_seam import _synthetic_capture_bundle
 
 
@@ -89,16 +86,9 @@ class CompilerSeams(unittest.TestCase):
             episodes = segment_capture_episodes(capture, len(worlds), worlds)
             self.assertEqual(episodes, [0]*8 + [1]*4 + [2]*4 + [3]*4 + [4]*8)
             self.assertEqual(cold_capture_episodes(capture, worlds, episodes), {0, 3})
-            raw, stages, bg = build_orient_stage_tables(capture, activations, worlds, {0})
-            self.assertEqual(raw[read].flatten().tolist(), [0.])
-            self.assertEqual(bg.flatten().tolist(), [1.])
-            self.assertEqual({k: {r: v.item() for r, v in s.items()} for k, s in stages.items()},
-                             {0: {read: 0., probe: 4.}, 1: {read: 8.}, 2: {write: 12.}, 3: {read: 16.}})
-            self.assertEqual(compute_trajectory_pair_midpoint_gram(stages, 1, [])[1], 0)
         selected, _, _ = OracleFitPolicy(exclude_warranted_disagreements=True).select(
             meta, {}, worlds, {0}, tokenizer=tokenizer)
-        _, retained, _ = build_orient_stage_tables(selected, activations, worlds, {0})
-        self.assertEqual(set(retained), {0, 2, 3})
+        self.assertEqual(selected["obligations"][1]["positive_prompt_indices"], [0, 20])
         self.assertEqual(meta["oracle_decisions"][2]["positive_router_row"], 0)
         missing_receipts = {k: v for k, v in meta.items() if k != "oracle_decisions"}
         with self.assertRaisesRegex(ValueError, "oracle_decisions"):
@@ -114,29 +104,6 @@ class CompilerSeams(unittest.TestCase):
             with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "physical trajectory coordinates"):
                 segment_capture_episodes(dict(meta, oracle_decisions=[decisions[0] | changes, *decisions[1:]]),
                                          len(worlds), worlds)
-
-    def test_midpoint_gram_requires_both_stages_on_two_real_fit_trajectories(self):
-        read, write = "R3b_read", "R8a_write"
-        worlds = [0, 0, 1, 1]
-        activations = torch.tensor([[1.], [3.], [5.], [7.]])
-        obligations = [
-            dict(bank_name="OrientTrunk", obligation_id=rule, positive_prompt_indices=rows)
-            for rule, rows in ((read, [0, 2]), (write, [1, 3]))
-        ]
-        for same_room, expected_pairs in ((False, 0), (True, 1)):
-            decisions = []
-            for i, world in enumerate(worlds):
-                room = 1 if same_room else i % 2 + 1
-                decisions.append(dict(router_row=i, capture_row_count=1, positive_router_row=i, world_id=world,
-                                      trajectory_id=f"{4 * world + room:064x}", tree_id=f"tree-{world}",
-                                      episode_index=world, node_id=room, variant="canonical_primary",
-                                      entry="warm", rule=(read, write)[i % 2], warranted=True))
-            meta = dict(row_trajectory_ids=worlds, oracle_decisions=decisions, obligations=obligations)
-            for fit, count in (({0, 1}, expected_pairs), ({0}, 0)):
-                _, stages, _ = build_orient_stage_tables(meta, activations, worlds, fit)
-                gram, used = compute_trajectory_pair_midpoint_gram(stages, 1, [])
-                self.assertEqual(used, count)
-                self.assertEqual(gram.item(), 4. if count else 0.)
 
     def test_oracle_fit_rejects_modified_router_rankings_and_missing_evidence(self):
         from copy import deepcopy
@@ -285,69 +252,6 @@ class CompilerSeams(unittest.TestCase):
             from mech_interp.circuit_gpu_fitter.fisher.capture import require_compilable_capture
             with self.assertRaisesRegex(ValueError, 'diagnostic_activations'):
                 require_compilable_capture(bundle[0])
-
-    def test_opener_offsets_are_validated_before_grouping_and_require_guard_positives(self):
-        bank, opener = 'ModePayload:Write', 'payload_write_opener_update'
-        entry = dict(w_gate=[[0.]], w_up=[[0.]], w_down=[[1.]], obligation_id=opener)
-        obligation = dict(bank_name=bank, layer=0, obligation_id=opener, positive_prompt_indices=[0], negative_prompt_indices=[2])
-        other = dict(obligation, obligation_id='other')
-        plan = dict(shared_induction_ledges=[dict(bank_name=bank, name=opener)])
-        def audit(offsets, obligation):
-            manifest = dict(banks={bank: {'0': [dict(entry, slot_lo=index, slot_hi=index + 1, cursor_offset=offset)
-                                                for index, offset in enumerate(offsets)]}})
-            meta = dict(obligations=[obligation], capture_row_banks=[bank] * 3)
-            silence = measure_interior_silence(manifest, meta, {'activations.0': torch.zeros(3, 1)}, [0, 1, 1], {1},
-                                 dict(fork_token_offset=1), None, plan=plan)
-            return manifest, silence
-        for metadata in (obligation, other):
-            for invalid in (False, 0.0):
-                for offsets in ((0, invalid), (invalid, 0)):
-                    with self.subTest(metadata=metadata, offsets=offsets), self.assertRaisesRegex(ValueError, opener + '.*cursor_offset'):
-                        audit(offsets, metadata)
-        manifest, silence = audit([0], obligation)
-        row, = [row for row in silence['rows'] if row['id'] == opener]
-        self.assertEqual((row['status'], row['positive_rows_checked']), ('missing_guard_positive', 0))
-        guard = dict(dtype='bfloat16', total_columns_checked=1, banks=manifest['banks'], unhooked_forward_verified=True, recursive_hook_count_after=0)
-        failures = assess_rails(manifest, guard, {}, silence, {})['failures']
-        self.assertTrue(any(opener in failure and 'recapture' in failure and 'guard world' in failure for failure in failures))
-        _, silence = audit([0], dict(obligation, positive_prompt_indices=[1]))
-        self.assertTrue(any(row['id'] == opener and row['status'] == 'compiled' for row in silence['rows']))
-
-    def test_revise_carry_rank_loss_keeps_centroid_and_negative_guard(self):
-        carry = torch.eye(2)
-        gate = torch.tensor([1., 2.])
-        def project(basis, negatives=()):
-            return _guarded_carry_gate('R8b_write_after_operator_revise', gate, carry[1:], negatives, basis)
-        torch.testing.assert_close(project(carry), torch.tensor([0., 2.]))
-        eye_dir = torch.tensor([1., -.4])
-        self.assertGreater(gate @ eye_dir, 0.)
-        self.assertLess(project(carry) @ eye_dir, 0.)
-        self.assertIs(_guarded_carry_gate('R8b_write_after_operator_revise', gate, carry[1:], [], carry,
-                                          eye_dir=eye_dir), gate)
-        torch.testing.assert_close(_guarded_carry_gate('R8b_write_after_operator_revise', gate, carry[1:], [], carry,
-                                                       eye_dir=carry[0]), project(carry))
-        self.assertIs(project(carry[1:]), gate)
-        self.assertIs(project(carry, [-4 * carry[:1]]), gate)
-        gate = torch.tensor([-2., -4., 8.])
-        positive = torch.tensor([[1., 2., 3.]])
-        for aligned in (torch.tensor([[.26726124, .53452248, .80178374]]),
-                        torch.nn.functional.normalize(positive.double(), dim=1)):
-            self.assertIs(_guarded_carry_gate('R8b_write_after_operator_revise', gate, positive, [], aligned), gate)
-
-    def test_carry_uses_matched_stage_references(self):
-        readonly, write = 'R4_result_readonly_answer', 'R8a_write_target_row'
-        stages = {readonly: torch.tensor([10.]), write: torch.tensor([20.])}
-        abstains = ['R5_abstain_zero_rows', 'R7a_abstain_fk_restrict', 'R7c_abstain_readonly_session']
-        revise = 'R8b_write_after_operator_revise'
-        for stage in [*abstains, revise]:
-            stages[stage] = torch.tensor([22.])
-        shifts = dict(_stage_carry_deltas(stages))
-        self.assertEqual({key: shift.item() for key, shift in shifts.items()},
-                         {**dict.fromkeys(abstains, 12.), revise: 2.})
-        del stages[readonly]
-        self.assertEqual(list(dict(_stage_carry_deltas(stages))), [revise])
-        del stages[write]
-        self.assertEqual(list(_stage_carry_deltas(stages)), [])
 
     def test_rare_interior_outlier_remains_silent_at_08b_width(self):
         positives = torch.zeros(12, 1024)
@@ -678,25 +582,3 @@ class CompilerSeams(unittest.TestCase):
                     preloaded['world_ids'] = memory
                 with self.subTest(disk=disk, memory=memory), self.assertRaisesRegex(ValueError, 'sibling-pair world IDs'):
                     _verify_preloaded_bundle_provenance(capture, preloaded, tensors)
-
-
-    def test_auxiliary_whitening_uses_only_eligible_fit_pairs_at_its_layer(self):
-        from mech_interp.circuit_gpu_fitter.fisher.ribbon import _auxiliary_pair_gram
-
-        rows = torch.tensor([[1., 0.], [0., 1.], [2., 3.], [4., 2.]])
-        tensors = {
-            "sibling_pairs.post_pos_mean.15": rows.clone(),
-            "sibling_pairs.post_neg_mean.15": torch.zeros_like(rows),
-            "sibling_pairs.world_ids": torch.tensor([0, 2, 4, 1]),
-        }
-
-        def measure():
-            return _auxiliary_pair_gram({}, tensors, 15, 2, {}, [], {0, 2, 4}, {2})
-
-        baseline, stages, diagnostics = measure()
-        self.assertEqual(stages, 0)
-        self.assertEqual(diagnostics["used_pairs"], 2)
-        tensors["sibling_pairs.post_pos_mean.15"][2:] += 100
-        self.assertTrue(torch.equal(measure()[0], baseline))
-        tensors["sibling_pairs.post_pos_mean.15"][0] = torch.tensor([20., -7.])
-        self.assertFalse(torch.equal(measure()[0], baseline))

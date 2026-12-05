@@ -65,7 +65,6 @@ from ...model_hooks import (
 
 from .dynamics import render_deltanet_state_dynamics_figure, render_deltanet_vs_gqa_handoff_figure
 from .erasure import render_deltanet_householder_erasure_vs_gqa_card
-from .interventions import _CausalInterventions
 from .recurrence import (
     DeltaNetHeadDecompositionRecord,
     SQL_AGENT_SPAN_KEYS,
@@ -78,7 +77,7 @@ from .recurrence import (
 )
 
 
-class DeltaNetStateScope(_DeltaNetRecurrence, _CausalInterventions):
+class DeltaNetStateScope(_DeltaNetRecurrence):
     """Measure exact DeltaNet state and its causal contribution along a trajectory."""
     @torch.no_grad()
     def analyze_trajectory(

@@ -23,7 +23,6 @@ from mech_interp.model_hooks import _collect_multi_layer_io  # noqa: E402
 from mech_interp.scopes.attribution_patching import (  # noqa: E402
     attribute_upstream_to_neuron_receptor,
     compute_atp_star,
-    run_causal_path_patching,
 )
 from mech_interp.scopes.deltanet_state_scope import DeltaNetStateScope  # noqa: E402
 from mech_interp.scopes.head_and_patchscope import HeadAndPatchscopeAnalyzer  # noqa: E402
@@ -337,34 +336,9 @@ class TestR213bPatchscopesParity(unittest.TestCase):
                 cand_b_id=2,
             )
         )
-        # Trigger inside patched pass (after flow unhooked pass):
-        call_counter = {"n": 0}
-
-        def _boom_on_second(_m, _a):
-            call_counter["n"] += 1
-            if call_counter["n"] >= 2:
-                raise RuntimeError("injected mid-forward failure")
-
-        bh2 = model.model.layers[-1].mlp.down_proj.register_forward_pre_hook(_boom_on_second)
-        try:
-            with self.assertRaisesRegex(RuntimeError, "injected mid-forward failure"):
-                run_causal_path_patching(
-                    ls,
-                    problems_and_positions=[(None, "SELECT TABLES", "PROBE DONE", 1, 1)],
-                    top_dla_neurons=[(1, 0)],
-                    top_atp_neurons=[(1, 1)],
-                    source_layers=(0,),
-                )
-        finally:
-            bh2.remove()
-        self.assertEqual(_count_hooks(model), 0)
-
-        # 5. `DeltaNetStateScope.analyze_trajectory` & `evaluate_causal_deltanet_interventions`:
+        # 5. `DeltaNetStateScope.analyze_trajectory`:
         _assert_zero_after_boom(
             lambda: dn.analyze_trajectory("SELECT TABLES DONE", pos_tok_id=1, neg_tok_id=2)
-        )
-        _assert_zero_after_boom(
-            lambda: dn.evaluate_causal_deltanet_interventions("SELECT TABLES DONE", t_star=2, dh_l19_h04=torch.zeros(16))
         )
 
         # 6. `branch_tree_xray.render_neuron_atp_and_multitoken_patchscopes_card` (`_fb_fork`):

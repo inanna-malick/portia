@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from .. import fisher as _pkg
-from .capture import localized_abstain_openers, result_span_rules
 from portia_schemas.capture_and_plan import partition_observed_starters
 from portia_schemas.sql_modes import MODE_WIRE
 
@@ -186,7 +185,7 @@ def resolve_obligation_readout_unit(
         v_neg = sum((cnt / total) * token_vec(tid) for tid, cnt in negative_counts.items()) if total else _pkg.torch.zeros_like(v_pos)
         sw = float(rc.get("suppress_weight", 0.6))
         diff = v_pos - sw * v_neg
-        return _pkg.whiten_readout_vector(diff, model, d_dim, conv_ro)
+        return diff.float().cpu() / diff.float().cpu().norm().clamp_min(1e-8)
 
     mode = ob.get("expected_mode")
     if mode in MODE_WIRE:
@@ -206,6 +205,6 @@ def resolve_obligation_readout_unit(
         if other_rest and rest_w > 0.0:
             v_neg = v_neg + rest_w * _pkg.torch.stack(other_rest, dim=0).mean(dim=0)
         diff = v_pos - v_neg
-        return _pkg.whiten_readout_vector(diff, model, d_dim, conv_ro)
+        return diff.float().cpu() / diff.float().cpu().norm().clamp_min(1e-8)
 
     raise ValueError(f"Cannot resolve readout vector for obligation {ob.get('obligation_id')!r}")

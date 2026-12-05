@@ -177,10 +177,6 @@ class TestFamilyNormsAndGqaLenses(unittest.TestCase):
         for ch_info in ana["coat_hook_by_layer"].values():
             self.assertEqual(ch_info["upstream_window_kind"], "pure_gqa_window")
 
-        # Causal intervention evaluator must NOT crash on pure-GQA (< 24L, 0 linear_attn layers):
-        cf_res = dn_scope.evaluate_causal_deltanet_interventions(prompt, t_star=8)
-        self.assertIn("baseline", cf_res)
-
         with tempfile.TemporaryDirectory() as td:
             png_path = Path(td) / "pure_gqa_lens4.png"
             render_deltanet_householder_erasure_vs_gqa_card(png_path, ana, ana, r3c_label="Pass", r8a_label="Fail")

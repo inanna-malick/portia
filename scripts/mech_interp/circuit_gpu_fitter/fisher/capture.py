@@ -17,6 +17,7 @@ from portia_schemas.capture_and_plan import (
 )
 
 import torch
+import torch.nn as nn
 from ...activation_sidecar import read_activation_sidecar, tensors_content_sha256 as _compute_tensors_content_sha256
 from .prosthetics import _resolve_final_norm_scale, _resolve_rmsnorm_convention_and_eps, _scale_raw_norm_weight
 
@@ -367,42 +368,6 @@ def _recorded_episode_ids(meta, world_ids):
     return episodes
 
 
-def result_span_rules(meta, runs, episodes, world_ids, fit_worlds):
-    """Bind each Result bank span to the retained physical R4 or R10 router decision."""
-    from .router import physical_orient_fit_rows
-
-    r4, r10 = "R4_result_readonly_answer", "R10_result_after_verify"
-    physical = physical_orient_fit_rows(meta, world_ids, fit_worlds)
-    eligible = {row: rule for rule in (r4, r10) for row in physical.get(rule, ())}
-    result_banks = {"ModePlan:Result", "ModePayload:Result"}
-    if "oracle_decisions" in meta:
-        # A replayed physical cursor can point to another canonical positive.
-        # Excluded decisions stay outside both signs of the result readout.
-        row_rule = {}
-        starts = [decision["router_row"] for decision in meta["oracle_decisions"]]
-        for start, end in zip(starts, starts[1:] + [len(world_ids)]):
-            if start in eligible:
-                row_rule.update(dict.fromkeys(range(start, end), eligible[start]))
-        return {lo: row_rule[lo] for bank, lo, _ in runs if bank in result_banks and lo in row_rule}
-
-    # Historic captures only identify the supervised router rows. Carry their
-    # rule through consecutive banks in that turn and stop at episode boundaries.
-    by_span = {}
-    active, episode = None, None
-    for bank, lo, _ in runs:
-        if episode != episodes[lo]:
-            active, episode = None, episodes[lo]
-        if bank == "OrientTrunk":
-            active = eligible.get(lo)
-        elif active is not None and bank in result_banks:
-            by_span[lo] = active
-            if bank == "ModePayload:Result":
-                active = None
-        elif bank != "Base":
-            active = None
-    return by_span
-
-
 def cold_capture_episodes(meta, world_ids, episode_ids):
     if "oracle_decisions" in meta:
         return {episode_ids[d["router_row"]] for d in meta["oracle_decisions"] if d["entry"] == "cold"}
@@ -545,3 +510,59 @@ def _verify_preloaded_bundle_provenance(
     if _pkg._compute_tensors_content_sha256(tensors) != disk_meta["_opened_tensors_content_sha256"]:
         raise ValueError("preloaded_bundle tensor digest mismatch with the verified sidecar bytes")
     return disk_meta
+
+
+def _extract_top_vocab_basis(
+    meta: Dict[str, Any],
+    tensors: Dict[str, torch.Tensor],
+    d: int,
+    top_k: int = 96,
+    *,
+    model: Optional[nn.Module] = None,
+) -> torch.Tensor:
+    if "geometry.vocab_top_k_eigvecs" in tensors:
+        V = tensors["geometry.vocab_top_k_eigvecs"].float()
+        return V[: min(top_k, V.shape[0])]
+    geom = meta.get("compiler_weight_geometry") or {}
+    inline_v = geom.get("vocab_top_k_eigvecs")
+    if inline_v:
+        V = _pkg.torch.tensor(inline_v, dtype=_pkg.torch.float32)
+        return V[: min(top_k, V.shape[0])]
+    named = geom.get("named_token_unembeddings") or {}
+    norm_w = _pkg._resolve_final_norm_scale(geom, d, meta=meta, model=model)
+    if named:
+        mat = _pkg.torch.stack([_pkg.torch.tensor(v, dtype=_pkg.torch.float32) * norm_w for v in named.values()], dim=0)
+        _, _, Vh = _pkg.torch.linalg.svd(mat, full_matrices=False)
+        return Vh[: min(top_k, Vh.shape[0])]
+    return _pkg.torch.zeros((0, d), dtype=_pkg.torch.float32)
+
+
+def fit_sibling_pair_g_pair_whitener(
+    tensors: Dict[str, torch.Tensor],
+    layer: int,
+    d: int,
+    *, fit_trajs: set[int] | None = None, meta: dict | None = None, diagnostics: dict | None = None,
+    excluded_pairs: Sequence[int] | set[int] = (),
+) -> Tuple[Optional[torch.Tensor], int]:
+    """Compute `G_pair = sum_p w_p d_p d_p^T` from `sibling_pairs.post_pos_mean.<L>` & `post_neg_mean.<L>` sidecar keys."""
+    pos_k, neg_k = f"sibling_pairs.post_pos_mean.{layer}", f"sibling_pairs.post_neg_mean.{layer}"
+    if pos_k not in tensors or neg_k not in tensors:
+        if diagnostics is not None:
+            diagnostics.update(status="absent", total_pairs=0, used_pairs=0)
+        return None, 0
+    pos_m, neg_m = tensors[pos_k].float(), tensors[neg_k].float()
+    if pos_m.ndim != 2 or neg_m.shape != pos_m.shape or int(pos_m.shape[1]) != int(d):
+        raise ValueError(
+            f"Malformed sibling_pairs midpoint tensors for layer {layer}: pos={tuple(pos_m.shape)}, neg={tuple(neg_m.shape)}, d={d}"
+        )
+    n_pairs = int(pos_m.shape[0])
+    keep, used = _fit_sibling_pair_indices(tensors, meta, n_pairs, fit_trajs, diagnostics, excluded_pairs)
+    if not used:
+        return (_pkg.torch.zeros((d, d)) if fit_trajs is None else None), 0
+    w_t = tensors.get("sibling_pairs.world_weights")
+    if w_t is not None and w_t.numel() != n_pairs:
+        raise ValueError("sibling_pairs.world_weights must align with the pair rows")
+    g_res = _pkg.compute_sibling_pair_midpoint_gram(
+        pos_m[keep], neg_m[keep], world_weights=w_t.reshape(-1)[keep].float() if w_t is not None else None,
+    )
+    return g_res["g_pair"].to(dtype=_pkg.torch.float32), used
