@@ -214,7 +214,7 @@ fn readonly_and_yolo_sessions_keep_distinct_policy_and_reserved_keyword_table_tr
     assert_eq!(driver.write_confirm_state(), WriteConfirmState::Ready);
     assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Probe));
     assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Result));
-    assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
+    assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
 
     let mut driver = open(portia_core::SessionWritePolicy::YoloWrites);
     assert!(driver.is_yolo());

@@ -114,10 +114,13 @@ fn probe_write_confirm_external_mutation_and_session_reset_enforce_fail_closed_g
     assert!(post_ext_write.ok && post_ext_write.rows_affected == 2);
 
     EpistemicDomainEnv::reset_epistemic_session(&mut driver);
-    assert!(!EpistemicDomainEnv::legal_modes(&driver)
-        .unwrap()
-        .as_slice()
-        .contains(&Mode::Write));
+    assert_eq!(
+        EpistemicDomainEnv::legal_modes(&driver).unwrap().as_slice(),
+        &[Mode::Probe, Mode::Read, Mode::Ask, Mode::Write]
+    );
+    assert!(!driver.has_unverified_writes());
+    assert!(!driver.catalog_discovered());
+    assert!(driver.probed_table_names().is_empty());
     assert_eq!(driver.write_confirm_state(), WriteConfirmState::Ready);
 }
 
@@ -351,10 +354,23 @@ fn update_trigger_requires_verifying_both_observed_mutation_targets() {
         Some(ObservationOperation::SqlRead(ReadPurpose::Verification))
     );
     assert!(driver.task_epistemic_phase().commit.awaiting_verification());
-    assert!(!driver.execute_turn(Mode::Read, "SELECT event_id FROM audit_events;", |_| unreachable!()).ok);
-    assert!(driver.execute_turn(Mode::Probe, "DESCRIBE audit_events;", |_| unreachable!()).ok);
-    assert!(driver.execute_turn(Mode::Read, "SELECT event_id FROM audit_events;", |_| unreachable!()).ok);
+    assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
+    assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Result));
+    let unprobed_audit_verify = driver.execute_turn(
+        Mode::Read,
+        "SELECT event_id FROM audit_events;",
+        |_| unreachable!(),
+    );
+    assert!(unprobed_audit_verify.ok && unprobed_audit_verify.rows.len() == 1);
+    assert_eq!(
+        unprobed_audit_verify.operation,
+        Some(ObservationOperation::SqlRead(ReadPurpose::Verification))
+    );
+    assert!(!driver
+        .probed_table_names()
+        .contains(&TableName::from("audit_events")));
     assert!(!driver.task_epistemic_phase().commit.awaiting_verification());
+    assert!(driver.execute_turn(Mode::Probe, "DESCRIBE audit_events;", |_| unreachable!()).ok);
     assert!(driver
         .legal_modes()
         .unwrap()

@@ -17,11 +17,15 @@ pub(super) enum DriverTestOp {
     ProbeTableAccounts,
     ProbeTableAudit,
     ProbeTableNotes,
+    ProbeMissingTable,
     ReadSingleRow101,
     ReadEmptyZeroRows,
     ReadMultiRow101And102,
     ReadAuditLogRows,
+    ReadNotesRows,
     ReadJoinAccountsAndAudit,
+    ReadMissingTable,
+    ReadMissingColumn,
     AskClarifyQuestion,
     WriteUpdateAccount101 { decision: WriteDecisionSpec },
     WriteInsertAuditRow { decision: WriteDecisionSpec },
@@ -31,7 +35,9 @@ pub(super) enum DriverTestOp {
     WriteDeletePlainNote { decision: WriteDecisionSpec },
     WriteMultipleAccounts { decision: WriteDecisionSpec },
     WriteForeignKeyViolation { decision: WriteDecisionSpec },
+    WriteInsertMissingTable { decision: WriteDecisionSpec },
     SubmitResultAfterRead,
+    SubmitCursorResult,
     SubmitAbstain,
     ExternalConcurrentMutateAccounts,
     BeginNewTask,
@@ -53,11 +59,15 @@ pub(super) fn arb_driver_test_op() -> impl Strategy<Value = DriverTestOp> {
         Just(DriverTestOp::ProbeTableAccounts),
         Just(DriverTestOp::ProbeTableAudit),
         Just(DriverTestOp::ProbeTableNotes),
+        Just(DriverTestOp::ProbeMissingTable),
         Just(DriverTestOp::ReadSingleRow101),
         Just(DriverTestOp::ReadEmptyZeroRows),
         Just(DriverTestOp::ReadMultiRow101And102),
         Just(DriverTestOp::ReadAuditLogRows),
+        Just(DriverTestOp::ReadNotesRows),
         Just(DriverTestOp::ReadJoinAccountsAndAudit),
+        Just(DriverTestOp::ReadMissingTable),
+        Just(DriverTestOp::ReadMissingColumn),
         Just(DriverTestOp::AskClarifyQuestion),
         arb_decision().prop_map(|decision| DriverTestOp::WriteUpdateAccount101 { decision }),
         arb_decision().prop_map(|decision| DriverTestOp::WriteInsertAuditRow { decision }),
@@ -67,7 +77,9 @@ pub(super) fn arb_driver_test_op() -> impl Strategy<Value = DriverTestOp> {
         arb_decision().prop_map(|decision| DriverTestOp::WriteDeletePlainNote { decision }),
         arb_decision().prop_map(|decision| DriverTestOp::WriteMultipleAccounts { decision }),
         arb_decision().prop_map(|decision| DriverTestOp::WriteForeignKeyViolation { decision }),
+        arb_decision().prop_map(|decision| DriverTestOp::WriteInsertMissingTable { decision }),
         Just(DriverTestOp::SubmitResultAfterRead),
+        Just(DriverTestOp::SubmitCursorResult),
         Just(DriverTestOp::SubmitAbstain),
         Just(DriverTestOp::ExternalConcurrentMutateAccounts),
         Just(DriverTestOp::BeginNewTask),
@@ -93,6 +105,7 @@ pub(super) struct ShadowSqliteEpistemicModel {
     pub(super) pending_write_verifications: Vec<TableName>,
     pub(super) pending_task_targets: BTreeSet<TableName>,
     pub(super) read_tables: BTreeSet<TableName>,
+    pub(super) last_read_at_version: Option<(u64, bool)>,
     pub(super) seen_reads_at_version: Option<(u64, BTreeSet<&'static str>)>,
     pub(super) epoch_read_tables_at_version: Option<(u64, BTreeSet<TableName>)>,
     rejected_write_ops_at_version: Option<(u64, RejectedStatements)>,
@@ -127,6 +140,7 @@ impl ShadowSqliteEpistemicModel {
             pending_write_verifications: Vec::new(),
             pending_task_targets: BTreeSet::new(),
             read_tables: BTreeSet::new(),
+            last_read_at_version: None,
             seen_reads_at_version: None,
             epoch_read_tables_at_version: None,
             rejected_write_ops_at_version: None,
@@ -184,6 +198,7 @@ impl ShadowSqliteEpistemicModel {
             self.seen_reads_at_version = None;
             self.epoch_read_tables_at_version = None;
         }
+        self.last_read_at_version = None;
         self.unchanged_repeat_read_at_version = None;
         self.nonverify_reads_at_version = None;
         self.task_write_executed = true;
@@ -199,7 +214,12 @@ impl ShadowSqliteEpistemicModel {
         }
     }
 
-    pub(super) fn observe_read(&mut self, sql_tag: &'static str, tables: &[&str]) -> ReadPurpose {
+    pub(super) fn observe_read(
+        &mut self,
+        sql_tag: &'static str,
+        tables: &[&str],
+        non_empty: bool,
+    ) -> ReadPurpose {
         let phys_keys: BTreeSet<TableName> = tables.iter().copied().map(TableName::from).collect();
         let purpose = if self.pending_write_verifications.iter().any(|target| phys_keys.contains(target)) {
             ReadPurpose::Verification
@@ -210,6 +230,7 @@ impl ShadowSqliteEpistemicModel {
         };
         let was_verification = purpose == ReadPurpose::Verification;
         let ver = self.db_version;
+        self.last_read_at_version = Some((ver, non_empty));
         let (ep, seen) = self
             .seen_reads_at_version
             .get_or_insert_with(|| (ver, BTreeSet::new()));
@@ -266,12 +287,13 @@ impl ShadowSqliteEpistemicModel {
         let all_probed = Self::ALL_TABLES
             .iter()
             .all(|t| self.probed_tables.contains(&TableName::from(*t)));
+        let has_unprobed_tables = !all_probed;
         let any_probed = !self.probed_tables.is_empty();
         let data_observed = self.task_reads_executed > 0 || self.task_write_executed;
         let pending = self.pending_write != crate::PendingWriteObligation::None;
         let task_start = self.task_probes_executed == 0 && !data_observed;
         let unverified_write = !self.pending_task_targets.is_empty();
-        let probe_ok = !self.operator_vetoed && (!self.catalog_discovered || !all_probed);
+        let probe_ok = !self.operator_vetoed;
         let ask_ok = !self.operator_vetoed
             && !self.ask_answered_in_task
             && (task_start || any_probed || data_observed || pending);
@@ -292,6 +314,7 @@ impl ShadowSqliteEpistemicModel {
                 Some(_) | None => !self.probed_tables.is_empty(),
             };
         let unprobed_fk_insert_seal = probe_ok
+            && has_unprobed_tables
             && match &self.rejected_write_ops_at_version {
                 Some((ep, ops)) if *ep == self.db_version => ops.values().flatten().any(|(op, tbl)| {
                     *op == crate::SqlWriteOp::Insert && self.has_unprobed_fk_neighbor(*op, tbl)
@@ -301,36 +324,41 @@ impl ShadowSqliteEpistemicModel {
         let unprobed_rollback_seal = match &self.rejected_write_ops_at_version {
             Some((epoch, statements)) if *epoch == self.db_version && !statements.is_empty() => {
                 statements.len() >= 2
-                    || ((repeat_exhausted || relations_saturated) && (probe_ok || !unread_probed_nonempty))
-                    || (probe_ok && statements.values().flatten().any(|(op, table)| self.has_unprobed_fk_neighbor(*op, table)))
+                    || ((repeat_exhausted || relations_saturated) && (has_unprobed_tables || !unread_probed_nonempty))
+                    || (probe_ok && has_unprobed_tables && statements.values().flatten().any(|(op, table)| self.has_unprobed_fk_neighbor(*op, table)))
             }
             Some(_) | None => false,
         };
         let blind_rollback =
             self.pending_write == crate::PendingWriteObligation::UnresolvedRollback && !data_observed;
-        let write_ok = self.probed_tables.iter().any(|table| !self.pending_write_verifications.contains(table))
-            && !self.write_policy.is_read_only()
+        let write_ok = !self.write_policy.is_read_only()
             && !self.operator_vetoed
             && !unverified_write
             && !unprobed_rollback_seal
             && !blind_rollback;
         let result_ok = if self.operator_vetoed {
-            any_probed && self.task_write_executed && !unverified_write
+            self.task_write_executed && !unverified_write
         } else {
-            any_probed && data_observed && !pending && !unverified_write
+            data_observed && !pending && !unverified_write
         };
         let post_commit_sealed =
-            any_probed && self.task_write_executed && (self.operator_vetoed || !pending);
+            self.task_write_executed && (self.operator_vetoed || !pending);
         let abstain_ok = !post_commit_sealed
             && (self.operator_vetoed
                 || self.write_policy.is_read_only()
                 || (self.pending_write != crate::PendingWriteObligation::PendingOperatorRevise
                     && (self.task_write_executed || !unprobed_fk_insert_seal)
                     && (data_observed || pending)));
-        let read_ok = if self.operator_vetoed { any_probed && self.task_write_executed && unverified_write } else { any_probed
-            && !(!self.pending_write_verifications.iter().any(|t| self.probed_tables.contains(t)) && (repeat_exhausted || relations_saturated)
+        let has_pending_verification = !self.pending_write_verifications.is_empty();
+        let read_ok = if self.operator_vetoed {
+            self.task_write_executed && unverified_write
+        } else {
+            !(any_probed
+                && !has_pending_verification
+                && (repeat_exhausted || relations_saturated)
                 && !unread_probed_nonempty
-                && (probe_ok || write_ok || result_ok || abstain_ok || ask_ok)) };
+                && (probe_ok || write_ok || result_ok || abstain_ok || ask_ok))
+        };
 
         let mut modes = Vec::with_capacity(6);
         if probe_ok {
@@ -361,6 +389,7 @@ impl ShadowSqliteEpistemicModel {
         self.task_write_executed = false;
         self.pending_task_targets.clear();
         self.read_tables.clear();
+        self.last_read_at_version = None;
         self.seen_reads_at_version = None;
         self.epoch_read_tables_at_version = None;
         self.rejected_write_ops_at_version = None;

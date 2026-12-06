@@ -24,7 +24,8 @@ pub(super) fn step_write_op(
     use crate::SqlWriteOp::{Delete, Insert, Update};
     use DriverTestOp::{
         WriteDeletePlainNote, WriteForeignKeyViolation, WriteIdempotentPlainNote, WriteInsertAuditRow,
-        WriteInsertPlainNote, WriteMultipleAccounts, WriteUpdateAccount101, WriteUpdatePlainNote,
+        WriteInsertMissingTable, WriteInsertPlainNote, WriteMultipleAccounts, WriteUpdateAccount101,
+        WriteUpdatePlainNote,
     };
     let first_note = shadow.notes_rows.keys().next().copied().unwrap_or(1);
     let last_note = shadow.notes_rows.keys().next_back().copied().unwrap_or(1);
@@ -38,6 +39,8 @@ pub(super) fn step_write_op(
             "INSERT INTO audit_log (account_id, note) VALUES (101, 'manual-check');".into()),
         WriteForeignKeyViolation { decision } => ("audit_log", Insert, decision,
             "INSERT INTO audit_log (account_id, note) VALUES (999999, 'dangling-fk');".into()),
+        WriteInsertMissingTable { decision } => ("ghost_ledger", Insert, decision,
+            "INSERT INTO ghost_ledger (ghost_id, note) VALUES (1, 'ghost');".into()),
         WriteInsertPlainNote { decision } => ("notes", Insert, decision,
             format!("INSERT INTO notes (note_id, body) VALUES ({next_note}, 'note-{step_idx}');")),
         WriteUpdatePlainNote { decision } => ("notes", Update, decision,
@@ -57,18 +60,13 @@ pub(super) fn step_write_op(
     });
     let after_snap = driver.database_snapshot().unwrap();
     let table = TableName::from(target);
-    let unprobed = !shadow.probed_tables.contains(&table);
-    if shadow.write_policy.is_read_only() || shadow.operator_vetoed || unprobed
-        || !shadow.pending_task_targets.is_empty() || shadow.pending_write_verifications.contains(&table)
+    if shadow.write_policy.is_read_only()
+        || shadow.operator_vetoed
+        || !shadow.pending_task_targets.is_empty()
+        || shadow.pending_write_verifications.contains(&table)
     {
         prop_assert!(!obs.ok && obs.rows_affected == 0 && !asked, "step {step_idx}: {obs:?}");
         prop_assert_eq!(before_snap, after_snap);
-        if unprobed && !shadow.probed_tables.is_empty() && !shadow.write_policy.is_read_only()
-            && !shadow.operator_vetoed && shadow.pending_task_targets.is_empty()
-        {
-            shadow.pending_write = crate::PendingWriteObligation::UnresolvedRollback;
-            shadow.observe_rejected_write(&sql, None);
-        }
         return Ok(());
     }
     prop_assert_eq!(asked, !shadow.write_policy.is_yolo());
@@ -121,10 +119,13 @@ pub(super) fn step_write_op(
             let existed = shadow.notes_rows.remove(&last_note).is_some();
             (usize::from(existed), existed)
         }
-        WriteForeignKeyViolation { .. } => (0, false),
+        WriteForeignKeyViolation { .. } | WriteInsertMissingTable { .. } => (0, false),
         _ => unreachable!("non-write action"),
     };
-    prop_assert_eq!(obs.ok, !matches!(action, WriteForeignKeyViolation { .. }));
+    prop_assert_eq!(
+        obs.ok,
+        !matches!(action, WriteForeignKeyViolation { .. } | WriteInsertMissingTable { .. })
+    );
     prop_assert!(!obs.has_ask_reply());
     prop_assert_eq!(obs.rows_affected, rows);
     prop_assert_eq!(before_snap != after_snap, changed);

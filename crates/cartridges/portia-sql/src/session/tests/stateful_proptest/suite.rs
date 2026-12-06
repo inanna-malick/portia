@@ -71,12 +71,38 @@ proptest! {
             DriverTestOp::WriteUpdateAccount101 { decision: WriteDecisionSpec::Approve },
             // Clearing candidate rows removes probe evidence but preserves the outstanding target.
             DriverTestOp::ClearSessionCandidateRows,
-            DriverTestOp::ProbeTableAccounts,
-            // A completed read of the direct target discharges this write.
+            // A completed read of the direct target discharges this write even without DESCRIBE.
             DriverTestOp::ReadSingleRow101,
-            DriverTestOp::SubmitResultAfterRead,
+            DriverTestOp::SubmitCursorResult,
         ]);
         ops.extend(suffix);
         execute_and_verify_op_sequence(&ops, yolo)?;
+    }
+
+    #[test]
+    fn prop_turn_zero_unprobed_reads_writes_cursor_results_and_missing_relations_commute(
+        middle in proptest::collection::vec(arb_driver_test_op(), 0..=10),
+        suffix in proptest::collection::vec(arb_driver_test_op(), 0..=10),
+    ) {
+        let mut ops = vec![
+            DriverTestOp::ReadMissingTable,
+            DriverTestOp::ReadMissingColumn,
+            DriverTestOp::ReadSingleRow101,
+            DriverTestOp::SubmitCursorResult,
+            DriverTestOp::BeginNewTask,
+            DriverTestOp::WriteInsertPlainNote { decision: WriteDecisionSpec::Approve },
+            DriverTestOp::SubmitCursorResult,
+            DriverTestOp::ReadNotesRows,
+            DriverTestOp::WriteInsertMissingTable { decision: WriteDecisionSpec::Veto },
+            DriverTestOp::SubmitCursorResult,
+        ];
+        ops.extend(middle);
+        ops.extend([
+            DriverTestOp::ResetEpistemicSession,
+            DriverTestOp::WriteInsertPlainNote { decision: WriteDecisionSpec::Veto },
+            DriverTestOp::SubmitAbstain,
+        ]);
+        ops.extend(suffix);
+        execute_and_verify_op_sequence(&ops, portia_core::SessionWritePolicy::ConfirmWrites)?;
     }
 }

@@ -372,3 +372,142 @@ fn only_a_nudge_is_reopened_by_a_database_step() {
     assert_eq!(latch, TaskAskLatch::ClarifiedFinal);
     assert!(latch.is_sealed_now());
 }
+
+#[test]
+fn turn_zero_open_select_and_insert_execute_without_show_tables_or_describe() {
+    use portia_core::relay::PayloadGrammarAutomaton;
+
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
+        "CREATE TABLE user_notes (id INTEGER PRIMARY KEY, label TEXT NOT NULL);
+         INSERT INTO user_notes VALUES (1, 'seed-alpha');",
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    )
+    .unwrap();
+
+    assert!(!driver.catalog_discovered());
+    assert!(driver.probed_table_names().is_empty());
+    assert_eq!(
+        driver.legal_modes().unwrap().as_slice(),
+        &[Mode::Probe, Mode::Read, Mode::Ask, Mode::Write]
+    );
+
+    let missing_read = driver.execute_turn(
+        Mode::Read,
+        "SELECT id FROM ghost_table;",
+        |_| unreachable!(),
+    );
+    assert!(!missing_read.ok && missing_read.error.is_some());
+    let missing_col_read = driver.execute_turn(
+        Mode::Read,
+        "SELECT missing_col FROM user_notes;",
+        |_| unreachable!(),
+    );
+    assert!(!missing_col_read.ok && missing_col_read.error.is_some());
+    assert!(!driver.task_data_observed());
+
+    let turn0_select = driver.execute_turn(
+        Mode::Read,
+        "SELECT id, label FROM user_notes ORDER BY id;",
+        |_| unreachable!(),
+    );
+    assert!(turn0_select.ok, "{turn0_select:?}");
+    assert_eq!(
+        turn0_select.rows,
+        vec![vec![serde_json::json!(1), serde_json::json!("seed-alpha")]]
+    );
+    assert!(!driver.catalog_discovered());
+    assert!(driver.probed_table_names().is_empty());
+    assert!(driver.task_data_observed());
+    assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Result));
+
+    let cursor_res = driver.execute_turn(
+        Mode::Result,
+        "RETURN rows\nSummary: Read user_notes at Turn 0.",
+        |_| unreachable!(),
+    );
+    assert!(cursor_res.ok, "{cursor_res:?}");
+    assert_eq!(cursor_res.resolved_result.unwrap().rows.len(), 1);
+
+    driver.begin_new_task();
+    assert!(!driver.catalog_discovered());
+    assert!(driver.probed_table_names().is_empty());
+
+    let missing_write = driver.execute_turn(
+        Mode::Write,
+        "INSERT INTO ghost_table (id, label) VALUES (1, 'ghost');",
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
+    );
+    assert!(!missing_write.ok && missing_write.rows_affected == 0);
+    assert_eq!(driver.task_writes_committed(), 0);
+
+    driver.begin_new_task();
+    let turn0_insert = driver.execute_turn(
+        Mode::Write,
+        "INSERT INTO user_notes (id, label) VALUES (2, 'turn0-beta');",
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
+    );
+    assert!(turn0_insert.ok && turn0_insert.rows_affected == 1, "{turn0_insert:?}");
+    assert!(!driver.catalog_discovered());
+    assert!(driver.probed_table_names().is_empty());
+    assert!(driver.task_epistemic_phase().commit.awaiting_verification());
+    assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
+    assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Result));
+
+    let verify_insert = driver.execute_turn(
+        Mode::Read,
+        "SELECT id, label FROM user_notes WHERE id = 2;",
+        |_| unreachable!(),
+    );
+    assert!(verify_insert.ok && verify_insert.rows.len() == 1);
+    assert_eq!(
+        verify_insert.operation,
+        Some(ObservationOperation::SqlRead(ReadPurpose::Verification))
+    );
+    assert!(!driver.task_epistemic_phase().commit.awaiting_verification());
+    assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Result));
+
+    let veto_after_verified = driver.execute_turn(
+        Mode::Write,
+        "INSERT INTO user_notes (id, label) VALUES (3, 'vetoed');",
+        |_| Ok(portia_core::SessionInterruptReply::VetoWrite),
+    );
+    assert!(veto_after_verified.ok && veto_after_verified.has_ask_reply());
+    assert_eq!(driver.legal_modes().unwrap().as_slice(), &[Mode::Result]);
+    assert!(
+        driver
+            .execute_turn(
+                Mode::Result,
+                "RETURN rows\nSummary: Inserted and verified row 2.",
+                |_| unreachable!(),
+            )
+            .ok
+    );
+
+    for (commit, expected) in [
+        (crate::TaskCommitState::None, Mode::Abstain),
+        (crate::TaskCommitState::AwaitingVerification, Mode::Read),
+        (crate::TaskCommitState::Verified, Mode::Result),
+    ] {
+        let cart = crate::EpistemicSqlGrammarCartridge {
+            dialect: crate::SqlDialectKind::Sqlite,
+            surfaced_table_names: &[],
+            has_unsurfaced_tables: false,
+            catalog: crate::CatalogDiscovery::Undiscovered,
+            phase: crate::EpistemicPhaseState {
+                discovery: if commit == crate::TaskCommitState::None {
+                    crate::DiscoveryPhase::TaskStart
+                } else {
+                    crate::DiscoveryPhase::DataObserved
+                },
+                write_confirm: WriteConfirmState::OperatorVetoed,
+                commit,
+                ..Default::default()
+            },
+            mutability: portia_sql_types::SessionAccessMode::ReadWrite,
+            executed_epoch_reads: &[],
+            pending_write_targets: &[],
+            rejected_epoch_writes: &[],
+        };
+        assert_eq!(cart.legal_modes(), vec![expected]);
+    }
+}
