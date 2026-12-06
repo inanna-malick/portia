@@ -238,7 +238,11 @@ def _resolve_startup_load_dtype(torch_mod: Any, raw_env_dtype: str | None = None
         "float32": torch_mod.float32,
     }
     key = (raw_env_dtype if raw_env_dtype is not None else _pkg.os.environ.get("PORTIA_DTYPE", "")).strip().lower()
-    return dtype_map.get(key, torch_mod.bfloat16)
+    if key in dtype_map:
+        return dtype_map[key]
+    if torch_mod.cuda.is_available() and torch_mod.cuda.get_device_capability()[0] < 8:
+        return torch_mod.float16
+    return torch_mod.bfloat16
 
 
 def _install_fast_qwen35_kernels_if_available() -> None:

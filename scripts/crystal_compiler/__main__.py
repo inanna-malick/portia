@@ -52,7 +52,10 @@ def _load_qwen_model_and_tokenizer(model_id_or_dir: str, *, device: str = "auto"
     load_target = str(resolved_dir) if resolved_dir is not None and resolved_dir.is_dir() else model_id_or_dir
     is_local = Path(load_target).is_dir()
     eff_dev = ("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else device
-    dt = torch.bfloat16 if eff_dev.startswith("cuda") else torch.float32
+    if eff_dev.startswith("cuda") and torch.cuda.is_available():
+        dt = torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16
+    else:
+        dt = torch.float32
     tok = AutoTokenizer.from_pretrained(load_target, local_files_only=is_local)
     model = AutoModelForCausalLM.from_pretrained(
         load_target,
