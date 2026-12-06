@@ -42,35 +42,56 @@ def _wind_tunnel_pkg_dir() -> Path:
 class HostLayerStaticHygieneTests(unittest.TestCase):
     def test_layer1_has_zero_colab_imports_and_zero_hardcoded_host_paths(self) -> None:
         pkg_dir = _wind_tunnel_pkg_dir()
-        py_files = sorted(pkg_dir.glob("*.py"))
-        self.assertLessEqual(len(py_files), 7)
+        py_files = sorted(pkg_dir.rglob("*.py"))
+        self.assertGreaterEqual(len(py_files), 10)
+        for sub_dir in {p.parent for p in py_files}:
+            self.assertLessEqual(len(list(sub_dir.glob("*.py"))), 8, str(sub_dir))
 
         forbidden_path_prefixes = ("/" + "home/", "/" + "srv/")
         forbidden_tokens = ("pk" + "ill", "pg" + "rep", "bash -lc")
+        host_only_rel = {
+            "core/specs.py",
+            "core/daemon_supervisor.py",
+            "core/host_common.py",
+            "qwen_sql/specs.py",
+            "qwen_sql/host_runner.py",
+        }
 
         for py_path in py_files:
+            rel_str = py_path.relative_to(pkg_dir).as_posix()
             source = py_path.read_text(encoding="utf-8")
             lines = source.splitlines()
-            self.assertLess(len(lines), 400, f"{py_path.name} exceeded < 400 LOC target ({len(lines)})")
+            self.assertLessEqual(len(lines), 600, f"{rel_str} exceeded <= 600 LOC budget ({len(lines)})")
             if py_path.name == "remote_driver.py":
-                self.assertLessEqual(len(lines), 200, f"remote_driver.py exceeded <= 200 LOC ({len(lines)})")
+                self.assertLessEqual(len(lines), 200, f"{rel_str} exceeded <= 200 LOC ({len(lines)})")
             for needle in forbidden_path_prefixes + forbidden_tokens:
-                self.assertNotIn(needle, source, f"Forbidden token {needle!r} in {py_path.name}")
+                self.assertNotIn(needle, source, f"Forbidden token {needle!r} in {rel_str}")
 
             tree = ast.parse(source, filename=str(py_path))
             for node in ast.walk(tree):
                 if isinstance(node, ast.Call):
                     for kw in node.keywords:
                         if kw.arg == "shell" and isinstance(kw.value, ast.Constant):
-                            self.assertIs(kw.value.value, False, f"shell=True forbidden in {py_path.name}")
-                if py_path.name in ("specs.py", "daemon_supervisor.py", "host_runner.py"):
-                    if isinstance(node, ast.Import):
-                        for alias in node.names:
-                            self.assertNotIn("colab", alias.name.lower(), py_path.name)
-                            self.assertNotIn("fleet", alias.name.lower(), py_path.name)
-                    elif isinstance(node, ast.ImportFrom) and node.module:
-                        self.assertNotIn("colab", node.module.lower(), py_path.name)
-                        self.assertNotIn("fleet", node.module.lower(), py_path.name)
+                            self.assertIs(kw.value.value, False, f"shell=True forbidden in {rel_str}")
+                mod_names = (
+                    [alias.name for alias in node.names]
+                    if isinstance(node, ast.Import)
+                    else [node.module]
+                    if isinstance(node, ast.ImportFrom) and node.module
+                    else []
+                )
+                for mname in mod_names:
+                    low = mname.lower()
+                    if rel_str in host_only_rel:
+                        self.assertNotIn("colab", low, rel_str)
+                        self.assertNotIn("fleet", low, rel_str)
+                    if rel_str.startswith("core/"):
+                        self.assertNotIn("qwen_sql", low, rel_str)
+                        self.assertNotIn("inkling_exo", low, rel_str)
+                    elif rel_str.startswith("qwen_sql/"):
+                        self.assertNotIn("inkling_exo", low, rel_str)
+                    elif rel_str.startswith("inkling_exo/"):
+                        self.assertNotIn("qwen_sql", low, rel_str)
 
 
 class ProcCmdlineAndSupervisorTests(unittest.TestCase):

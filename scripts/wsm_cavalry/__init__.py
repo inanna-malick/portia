@@ -1,7 +1,7 @@
-"""Phase 2 Single-Account (`<= 2` L4 Sessions) Colab Cavalry Orchestrator (`scripts.wsm_cavalry`).
+"""Unified Colab Cavalry Orchestrator (`scripts.wsm_cavalry`) across Qwen SQL, WSM, and Inkling Exo.
 
 Uses PEP 562 lazy submodule attribute resolution so `python3 -m scripts.wsm_cavalry.bench_driver`
-executes cleanly with zero `runpy` pre-import `RuntimeWarning`s while preserving top-level exports.
+and `python3 -m wsm_cavalry.wind_tunnel` execute cleanly with zero `runpy` pre-import `RuntimeWarning`s.
 """
 from __future__ import annotations
 
@@ -10,10 +10,14 @@ from typing import Any
 
 _FLEET_EXPORTS: frozenset[str] = frozenset(
     {
+        "DEFAULT_COLAB_ASSIGN_ENV",
         "DEFAULT_REMOTE_CUSTODY_VAULT",
         "DEFAULT_REMOTE_PORTIA_DIR",
         "DEFAULT_REMOTE_RELAY_DIR",
         "DEFAULT_SESSION_NAMES",
+        "DEFAULT_TUNNEL_BASE_LOCAL_PORT",
+        "DEFAULT_TUNNEL_GPU_TIERS",
+        "DEFAULT_TUNNEL_REMOTE_PORT",
         "MAX_CONCURRENT_COLAB_SESSIONS",
         "NIXOS_CA_BUNDLE",
         "SSH_STREAM_THRESHOLD_BYTES",
@@ -25,17 +29,24 @@ _FLEET_EXPORTS: frozenset[str] = frozenset(
         "ColabCavalryPool",
         "ColabCommandError",
         "ColabProvisionError",
+        "ColabTunnelError",
+        "ColabTunnelPool",
         "ColabWorkerLease",
         "CommandResult",
         "SingleAccountPolicyError",
+        "TunnelledWorkerEndpoint",
         "build_colab_subprocess_env",
+        "build_ssh_proxy_command",
+        "build_ssh_tunnel_argv",
         "default_session_names",
         "fan_out_binary_relay_to_workers",
         "hydrate_worker_from_binary_relay",
         "normalize_auth_mode",
         "normalize_gpu_tier",
+        "parse_active_assignments_count",
         "resolve_colab_binary",
         "stage_binary_relay_from_builder",
+        "tunnel_session_names",
         "verify_local_binary_relay_tarball",
     }
 )
@@ -70,15 +81,27 @@ _WIND_TUNNEL_EXPORTS: frozenset[str] = frozenset(
         "DaemonSupervisor",
         "EvalSuiteRunSpec",
         "HTTP_DAEMON_PORTS",
+        "HippocraticPreflightSpec",
         "HostPipelineSpec",
         "HostRunnerError",
+        "INKLING_DEFAULT_GPU_TIERS",
+        "INKLING_DEFAULT_SESSION_NAMES",
+        "INKLING_HTTP_BACKEND",
+        "INKLING_MODELS",
+        "INKLING_SUITES",
+        "InklingTunnelRunSpec",
         "MIN_FREE_VRAM_MIB_FOR_4B",
         "MIN_FREE_VRAM_MIB_FOR_COMPILE",
         "POST_MODELS",
         "PreflightOmissionError",
         "PreflightSmokeSpec",
+        "QWEN_HTTP_BACKEND",
+        "WORKER_BACKENDS",
+        "WorkerBackendSpec",
+        "execute_inkling_tunnel_run",
         "execute_remote_wind_tunnel",
         "pack_compact_results_archive",
+        "post_daemon_heartbeat",
         "probe_daemon_health",
         "query_free_vram_mib",
         "resolve_cached_hf_snapshot",
@@ -86,6 +109,7 @@ _WIND_TUNNEL_EXPORTS: frozenset[str] = frozenset(
         "run_host_pipeline",
         "stage_portable_bundle_tarball",
         "sync_bundle_and_banks_to_lease",
+        "sync_bundle_and_overlay_to_lease",
         "teardown_colab_pool",
         "verify_no_expected_omissions",
         "verify_worker_proc_cmdline",

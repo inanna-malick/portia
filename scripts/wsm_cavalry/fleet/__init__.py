@@ -72,3 +72,16 @@ from .relay import (
 )
 
 from .pool import ColabCavalryPool
+from .tunnel import (
+    DEFAULT_COLAB_ASSIGN_ENV,
+    DEFAULT_TUNNEL_BASE_LOCAL_PORT,
+    DEFAULT_TUNNEL_GPU_TIERS,
+    DEFAULT_TUNNEL_REMOTE_PORT,
+    ColabTunnelError,
+    ColabTunnelPool,
+    TunnelledWorkerEndpoint,
+    build_ssh_proxy_command,
+    build_ssh_tunnel_argv,
+    parse_active_assignments_count,
+    tunnel_session_names,
+)
