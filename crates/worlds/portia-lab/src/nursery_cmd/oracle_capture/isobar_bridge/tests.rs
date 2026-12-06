@@ -545,13 +545,14 @@ fn four_way_remittance_isobar_forks_single_prefix_via_clone_kv_slot_into_six_ver
                 captured_sites: Default::default(),
             })
         }
-        fn prefill_token_batches(
+        fn prefill_token_batches_with_capture(
             &mut self,
             _bank: CartridgeBank,
             _pen: PenOwner,
             batches: &[Vec<u32>],
             disp: KvPrefillDisposition,
-        ) -> portia_runtime::Result<()> {
+            capture: &CaptureRequest,
+        ) -> portia_runtime::Result<PrefillOutcome> {
             if disp.should_reset_kv() {
                 self.slots.insert(self.active_slot.clone(), Vec::new());
             }
@@ -561,7 +562,20 @@ fn four_way_remittance_isobar_forks_single_prefix_via_clone_kv_slot_into_six_ver
                     .or_default()
                     .extend_from_slice(b);
             }
-            Ok(())
+            let token_ids: Vec<u32> = batches
+                .split_last()
+                .map_or_else(Vec::new, |(last, _)| last.clone());
+            let captured_layers = if capture.layers.is_empty() {
+                Default::default()
+            } else {
+                self.layer_map()
+            };
+            Ok(PrefillOutcome {
+                token_ids: token_ids.clone(),
+                top_token_ids: vec![self.top_mode_id],
+                captured_layers,
+                captured_sites: Default::default(),
+            })
         }
         fn sample_token(
             &mut self,
