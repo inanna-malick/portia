@@ -4,10 +4,10 @@
 
 use super::error::GymError;
 use lark_bpe_proptest::{FirstUnforcedLocus, GrammarUnderTest, GrammarVerifier, TokenizerHarness};
-use portia_compiler::inkling::d1_bundle::{
+use portia_compiler_inkling::d1_bundle::{
     merge_episode_d1_bundle_into_root, truncate_d1_states_safetensors_to_anchors,
 };
-use portia_compiler::inkling::{
+use portia_compiler_inkling::{
     append_or_upsert_d1_bundle, backfill_d1_h0_pass_parquet, empirical_outlier_coords_for_dim,
     read_d1_anchors_parquet, read_visit41_basis_safetensors, resolve_d1_bundle_read_paths,
     D1AppendBundleRequest, D1IncomingAnchor, D1IncomingAttnSpan, D1IncomingExpertFire,

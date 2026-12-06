@@ -13,6 +13,7 @@ jj-lib.workspace = true
 lark-bpe-proptest.workspace = true
 portia-arch.workspace = true
 portia-compiler.workspace = true
+portia-compiler-inkling.workspace = true
 portia-core.workspace = true
 portia-exo.workspace = true
 portia-runtime.workspace = true

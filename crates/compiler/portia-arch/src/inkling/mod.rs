@@ -3,11 +3,13 @@
 pub mod d1_bundle;
 use crate::error::V2CompilerError;
 use crate::model_identity::INKLING_2_MINI_MODEL_ID;
-use portia_core::exo::{INKLING_2_MINI_HIDDEN_SIZE, INKLING_UNPADDED_VOCAB_SIZE, Visit41DeflationWireSpec};
-use serde::{Deserialize, Serialize};
-use safetensors::tensor::{Dtype, SafeTensors};
-use std::path::Path;
 pub use d1_bundle::hydrated::HydratedLabStatesBundle;
+use portia_core::exo::{
+    INKLING_2_MINI_HIDDEN_SIZE, INKLING_UNPADDED_VOCAB_SIZE, Visit41DeflationWireSpec,
+};
+use safetensors::tensor::{Dtype, SafeTensors};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
 
 pub const INKLING_HIDDEN_SIZE: usize = INKLING_2_MINI_HIDDEN_SIZE;
 pub const INKLING_MOE_INTERMEDIATE_SIZE: usize = 1_152;
@@ -113,7 +115,9 @@ pub enum InklingCompilerError {
     #[error(transparent)]
     DeadlockedRouterBias(#[from] DeadlockedRouterBiasError),
 
-    #[error("router candidate_bias ({candidate_bias:.5}) >= b_(k) - eps_bg ({upper_bound:.5}): {reason}")]
+    #[error(
+        "router candidate_bias ({candidate_bias:.5}) >= b_(k) - eps_bg ({upper_bound:.5}): {reason}"
+    )]
     RouterBiasExceedsBackgroundCeiling {
         candidate_bias: f64,
         upper_bound: f64,
@@ -133,7 +137,9 @@ pub enum InklingCompilerError {
     #[error("non-finite value detected in {context}")]
     NonFinite { context: &'static str },
 
-    #[error("singular post_mlp_convolution tap at coord {coord}: |1 + w_conv0| = {abs_denom:.3e} < 1e-6")]
+    #[error(
+        "singular post_mlp_convolution tap at coord {coord}: |1 + w_conv0| = {abs_denom:.3e} < 1e-6"
+    )]
     SingularShortConvTap { coord: usize, abs_denom: f64 },
 
     #[error("degenerate readout in {context}: {reason}")]
@@ -307,5 +313,5 @@ pub trait Inkling3dExportPlanner: Send + Sync + std::fmt::Debug {
 
     fn exo_isa_tokenizer_rewrites(
         &self,
-    ) -> anyhow::Result<Vec<safetensors_surgeon::inkling::TokenizerTokenRewriteSpec>>;
+    ) -> anyhow::Result<Vec<safetensors_surgeon::inkling::SpecialTokenRewriteSpec>>;
 }

@@ -1,5 +1,5 @@
 //! `~60 MB` `inkling_skeleton.safetensors` streaming extractor, `safetensors` `mmap` reader, and
-//! `< 0.2s` `$0/hr` local CPU surgery simulator (`portia_compiler::inkling::skeleton`, `D2`).
+//! `< 0.2s` `$0/hr` local CPU surgery simulator (`portia_compiler_inkling::skeleton`, `D2`).
 //!
 //! Extracts and hydrates:
 //! - All `24` `mlp.gate.{weight, e_score_correction_bias}` router matrices and post-sigmoid biases,

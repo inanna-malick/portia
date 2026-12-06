@@ -495,8 +495,8 @@ impl WorkerTransport for SurgicalMockWorker {
         let planned = self.turns.pop_front().expect("queued mock turn");
         let streamed_aid = match spec.states_safetensors_out.as_deref() {
             Some(st_path) if !spec.capture_anchor_kinds.is_empty() => {
-                use portia_compiler::inkling::d1_bundle::states_io::write_states_safetensors_atomic;
-                use portia_compiler::inkling::{resolve_d1_bundle_read_paths, D1StatesTensors};
+                use portia_compiler_inkling::d1_bundle::states_io::write_states_safetensors_atomic;
+                use portia_compiler_inkling::{resolve_d1_bundle_read_paths, D1StatesTensors};
                 let d = 64usize;
                 let n_kinds = spec.capture_anchor_kinds.len();
                 let bdir = st_path.parent().unwrap_or_else(|| Path::new("."));
@@ -1727,7 +1727,7 @@ fn flight_and_gym_patch_eval_cli_parsing_and_multi_arm_comparison() {
 
 #[test]
 fn d1_bundle_bidirectional_rust_python_and_duckdb_trace_interop() {
-    use portia_compiler::inkling::{
+    use portia_compiler_inkling::{
         append_or_upsert_d1_bundle, backfill_d1_h0_pass_parquet, load_hydrated_d1_bundle,
         read_d1_attn_spans_parquet, read_d1_expert_fires_parquet, write_d1_bundle,
         D1AnchorRecord, D1AppendBundleRequest, D1AttnSpanRecord, D1ExpertFireRecord,

@@ -1,7 +1,7 @@
 use super::*;
 use clap::Parser;
 use half::bf16;
-use portia_compiler::inkling::{DiodeTargets, FullStackSiteDisposition};
+use portia_compiler_inkling::{DiodeTargets, FullStackSiteDisposition};
 use portia_compiler::wire::{WireSiteCartridgeManifestJson, WireVocabChannelPatchJson};
 use portia_core::coords::{LoopSiteCoord, VisitIndex};
 use portia_core::exo::{ExoChannel, ExoRoleEnvelope, INKLING_UNPADDED_VOCAB_SIZE};
@@ -378,7 +378,7 @@ fn inkling_cli_subcommands_verify_isa_patch_tokenizer_compile_manifest_and_patch
 
 #[test]
 fn inkling_cli_skeleton_extract_simulate_and_python_lab_bridge_roundtrip() {
-    use portia_compiler::inkling::{
+    use portia_compiler_inkling::{
         compute_coda_l23_readout_target, CodaReadoutOptions, HydratedInklingSkeleton,
         SkeletonSiteAuditSpec, SkeletonSurgerySpec,
     };
@@ -1090,8 +1090,8 @@ fn inkling_cli_remote_worker_url_uploads_blobs_and_downloads_bundles_without_che
 
     let mk_bundle_shas = |n_rows: usize, run_tag: &str| -> (BTreeMap<String, Vec<u8>>, serde_json::Value) {
         let seed_dir = tmp.path().join(format!("seed_remote_bundle_{run_tag}"));
-        let anchors: Vec<portia_compiler::inkling::D1AnchorRecord> = (0..n_rows)
-            .map(|idx| portia_compiler::inkling::D1AnchorRecord {
+        let anchors: Vec<portia_compiler_inkling::D1AnchorRecord> = (0..n_rows)
+            .map(|idx| portia_compiler_inkling::D1AnchorRecord {
                 anchor_id: portia_core::AnchorId::new(idx as u64),
                 parent_anchor_id: if idx == 0 {
                     portia_core::AnchorParent::Root
@@ -1107,11 +1107,11 @@ fn inkling_cli_remote_worker_url_uploads_blobs_and_downloads_bundles_without_che
                 turn_seq: idx as u32,
                 anchor_kind: portia_core::exo::D1AnchorKind::Hinge(ExoAnchorKind::CotEndHandoff),
                 episode_verdict: portia_core::exo::EpisodeH0Verdict::Passed,
-                ..portia_compiler::inkling::D1AnchorRecord::default()
+                ..portia_compiler_inkling::D1AnchorRecord::default()
             })
             .collect();
         let vals = vec![1.5_f32; n_rows * 16];
-        let st = portia_compiler::inkling::D1StatesTensors::from_f32_slices(
+        let st = portia_compiler_inkling::D1StatesTensors::from_f32_slices(
             vec![41_i16],
             n_rows,
             16,
@@ -1120,9 +1120,9 @@ fn inkling_cli_remote_worker_url_uploads_blobs_and_downloads_bundles_without_che
             None,
         )
         .expect("seed states");
-        portia_compiler::inkling::write_d1_bundle(&seed_dir, &anchors, &st, &[], &[])
+        portia_compiler_inkling::write_d1_bundle(&seed_dir, &anchors, &st, &[], &[])
             .expect("seed bundle");
-        let pinned = portia_compiler::inkling::resolve_d1_bundle_read_paths(&seed_dir);
+        let pinned = portia_compiler_inkling::resolve_d1_bundle_read_paths(&seed_dir);
         let mut map = BTreeMap::new();
         let mut shas = serde_json::Map::new();
         for (fname, fpath) in [
@@ -1332,13 +1332,13 @@ fn inkling_cli_remote_worker_url_uploads_blobs_and_downloads_bundles_without_che
     //    generation to verify B11 atomic generation installation updates `current` -> 2-row generation!
     let cap_out_dir = tmp.path().join("remote_cap_bundle");
     {
-        let old_a = vec![portia_compiler::inkling::D1AnchorRecord {
+        let old_a = vec![portia_compiler_inkling::D1AnchorRecord {
             anchor_id: portia_core::AnchorId::new(0),
             run_id: "stale-gen".into(),
             task_id: "stale-task".into(),
-            ..portia_compiler::inkling::D1AnchorRecord::default()
+            ..portia_compiler_inkling::D1AnchorRecord::default()
         }];
-        let old_st = portia_compiler::inkling::D1StatesTensors::from_f32_slices(
+        let old_st = portia_compiler_inkling::D1StatesTensors::from_f32_slices(
             vec![41_i16],
             1,
             16,
@@ -1347,9 +1347,9 @@ fn inkling_cli_remote_worker_url_uploads_blobs_and_downloads_bundles_without_che
             None,
         )
         .unwrap();
-        portia_compiler::inkling::write_d1_bundle(&cap_out_dir, &old_a, &old_st, &[], &[]).unwrap();
+        portia_compiler_inkling::write_d1_bundle(&cap_out_dir, &old_a, &old_st, &[], &[]).unwrap();
         assert_eq!(
-            portia_compiler::inkling::validate_d1_bundle_dir(&cap_out_dir)
+            portia_compiler_inkling::validate_d1_bundle_dir(&cap_out_dir)
                 .unwrap()
                 .n_anchors,
             1
@@ -1387,7 +1387,7 @@ fn inkling_cli_remote_worker_url_uploads_blobs_and_downloads_bundles_without_che
     }
     let cap_paths = verify_bundle_files_exist(&cap_out_dir).expect("all 4 cap bundle files exist");
     assert!(cap_paths.states_safetensors.is_file());
-    let cap_validated = portia_compiler::inkling::validate_d1_bundle_dir(&cap_out_dir)
+    let cap_validated = portia_compiler_inkling::validate_d1_bundle_dir(&cap_out_dir)
         .expect("remote lab-capture must install verified generation updating current");
     assert_eq!(
         cap_validated.n_anchors, 2,

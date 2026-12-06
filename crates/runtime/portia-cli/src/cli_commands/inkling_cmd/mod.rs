@@ -11,8 +11,8 @@ pub use manifest::CompileManifestArgs;
 
 use anyhow::{bail, Context, Result};
 use clap::Subcommand;
-use portia_compiler::inkling::vocab_isa::verify_exo_isa_in_bounds_with_limit;
-use portia_compiler::inkling::{
+use portia_compiler_inkling::vocab_isa::verify_exo_isa_in_bounds_with_limit;
+use portia_compiler_inkling::{
     build_inkling_alcove_patch_plan, canonical_exo_isa_tokenizer_rewrite_specs,
     compile_inkling_from_d1_bundle, compile_inkling_full_stack_exo_manifest,
     compile_quiet_alcoves_from_d1_bundle, evaluate_conformal_diode_repo_cv_with_midpoints,

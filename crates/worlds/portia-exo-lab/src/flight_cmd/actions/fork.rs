@@ -388,13 +388,13 @@ pub async fn fork_flight_branch_at_turn<W: WorkerTransport + ?Sized>(
     }
     if !child_state.turn_records.is_empty() {
         let parent_read =
-            portia_compiler::inkling::resolve_d1_bundle_read_paths(&state.bundle_dir());
+            portia_compiler_inkling::resolve_d1_bundle_read_paths(&state.bundle_dir());
         if parent_read.states_safetensors.is_file() {
             let child_bdir = child_state.bundle_dir();
             std::fs::create_dir_all(&child_bdir)?;
             let child_st = child_bdir.join("states.safetensors");
             std::fs::copy(&parent_read.states_safetensors, &child_st)?;
-            let _ = portia_compiler::inkling::d1_bundle::truncate_d1_states_safetensors_to_anchors(
+            let _ = portia_compiler_inkling::d1_bundle::truncate_d1_states_safetensors_to_anchors(
                 &child_st,
                 child_state.turn_records.len(),
             );

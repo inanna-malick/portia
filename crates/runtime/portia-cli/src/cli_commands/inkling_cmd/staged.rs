@@ -1,7 +1,7 @@
 use super::stage_worker::ResidentInklingWorker;
 use anyhow::{ensure, Context, Result};
 use portia_compiler::cartridge_compile::gpu_fit::FitterBackend;
-use portia_compiler::inkling::{
+use portia_compiler_inkling::{
     extract_inkling_skeleton, staged::*, HydratedInklingSkeleton, InklingCompilerError,
 };
 use portia_compiler::wire::deployment::{BankProtocol, BankRoutingPlan, InstalledSubstrate};

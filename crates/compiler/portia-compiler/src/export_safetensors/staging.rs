@@ -4,9 +4,12 @@ pub(super) fn installed_substrate(
     staged: &safetensors_surgeon::StagedCheckpointPublication,
 ) -> Result<Option<portia_arch::wire::deployment::InstalledSubstrate>> {
     if staged.stage_dir().join("tokenizer.json").try_exists()? {
-        Ok(Some(portia_arch::wire::deployment::InstalledSubstrate::from_staged(
-            staged.stage_dir(), staged.patch_receipt(),
-        )?))
+        Ok(Some(
+            portia_arch::wire::deployment::InstalledSubstrate::from_staged(
+                staged.stage_dir(),
+                staged.patch_receipt(),
+            )?,
+        ))
     } else {
         Ok(None)
     }
@@ -40,7 +43,9 @@ pub fn export_zero_widen_checkpoint_with_family(
 ) -> Result<ExportSafetensorsReceipt> {
     let hf = inspect_hf_config(checkpoint_dir)?;
     if hf.model_type.as_deref().is_some_and(is_inkling2_model_type) {
-        bail!("export_zero_widen_checkpoint applies to 2D Qwen feed-forward checkpoints, not 3D MoE");
+        bail!(
+            "export_zero_widen_checkpoint applies to 2D Qwen feed-forward checkpoints, not 3D MoE"
+        );
     }
     let is_tied_ckpt = !checkpoint_declares_untied_embeddings(checkpoint_dir);
     if is_tied_ckpt {
@@ -109,47 +114,6 @@ pub fn export_zero_widen_checkpoint_with_family(
     Ok(export_receipt)
 }
 
-fn load_partial_checkpoint_sconv_and_queries(
-    checkpoint_dir: &Path,
-    hidden_size: usize,
-) -> Result<(BTreeMap<usize, ShortConvWeights>, BTreeMap<usize, StateMatrix>)> {
-    let mut sconv_by_layer = BTreeMap::new();
-    for l in 0..64usize {
-        let cand_keys = [
-            format!("model.layers.{l}.post_mlp_convolution.conv1d.weight"),
-            format!("model.language_model.layers.{l}.post_mlp_convolution.conv1d.weight"),
-            format!("model.llm.layers.{l}.mlp_sconv.weight"),
-        ];
-        if let Ok((_, vals)) = read_checkpoint_tensor_f64(checkpoint_dir, &cand_keys) {
-            if vals.len() == hidden_size * SCONV_KERNEL_SIZE {
-                let kmat = StateMatrix::try_new(
-                    "export::post_mlp_sconv",
-                    hidden_size,
-                    SCONV_KERNEL_SIZE,
-                    vals,
-                )?;
-                sconv_by_layer.insert(l, ShortConvWeights::from_kernel_d_by_4(&kmat)?);
-            }
-        }
-    }
-
-    let mut prot_by_layer = BTreeMap::new();
-    let fin_q_cands = [
-        "model.final_input.query",
-        "model.language_model.final_input.query",
-        "model.llm.attn_res.output_query",
-    ];
-    if let Ok((_, q_vals)) = read_checkpoint_tensor_f64(checkpoint_dir, &fin_q_cands) {
-        if q_vals.len() == hidden_size {
-            let q_mat = StateMatrix::try_new("export::final_q", 1, hidden_size, q_vals)?;
-            for &l in sconv_by_layer.keys() {
-                prot_by_layer.insert(l, q_mat.clone());
-            }
-        }
-    }
-    Ok((sconv_by_layer, prot_by_layer))
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn export_inkling_3d_cartridge(
     checkpoint_dir: &Path,
@@ -161,7 +125,8 @@ pub(super) fn export_inkling_3d_cartridge(
     hf: &HfMlpConfigSummary,
     prov: &RuntimeProvenance,
 ) -> Result<ExportSafetensorsReceipt> {
-    let placement_custody = receipt::checked_placement_custody(cart, checkpoint_dir, prov, include_banks, options)?;
+    let placement_custody =
+        receipt::checked_placement_custody(cart, checkpoint_dir, prov, include_banks, options)?;
     if let Some(ref p) = options.placement {
         bail!(
             "QwenExportPlacement ({}) applies to 2D Qwen checkpoints, not 3D Inkling MoE",
@@ -242,55 +207,40 @@ pub(super) fn export_inkling_3d_cartridge(
         emitted_banks.push("vocab_patches".to_string());
     }
 
-    let any_post_conv = cart
-        .permanent_static
-        .values()
-        .flatten()
-        .chain(selected_banks.iter().flat_map(|bank| cart.banks[bank].values().flatten()))
-        .any(|entry| entry.post_conv_calibrated);
-    let skeleton = if let Some(path) = &options.skeleton_safetensors {
-        Some(HydratedInklingSkeleton::from_safetensors_path(path)
-            .with_context(|| format!("failed hydrating skeleton {}", path.display()))?)
-    } else if any_post_conv {
-        let tmp = ScopedTempFile::new("auto_skeleton");
-        extract_inkling_skeleton(checkpoint_dir, tmp.path())
-            .ok()
-            .and_then(|_| HydratedInklingSkeleton::from_safetensors_path(tmp.path()).ok())
-    } else {
-        None
-    };
-    let partial;
-    let geometry = match &skeleton {
-        Some(skel) => InklingExportGeometry::Skeleton(skel),
-        None if any_post_conv => {
-            partial = load_partial_checkpoint_sconv_and_queries(checkpoint_dir, hf.hidden_size)?;
-            InklingExportGeometry::Checkpoint {
-                shortconv: &partial.0,
-                reader_queries: &partial.1,
-            }
-        }
-        None => InklingExportGeometry::Precalibrated,
-    };
-    let export_plan = build_inkling_export_plan(cart, InklingExportOptions {
-        geometry,
-        banks: ExportBankSelection::Selected(&selected_banks),
-        pad_to_multiple: options.pad_experts_to_multiple,
-    }).context("build_inkling_export_plan failed")?;
-
-    let widen_plan = export_plan
-        .to_surgeon_widen_plan(copy_unmodified_shards)
-        .context("lowering InklingCheckpointExportPlan to InklingMoEWidenPlan failed")?;
+    let planner = options.inkling_planner.as_deref().ok_or_else(|| {
+        anyhow::anyhow!(
+            "3D Inkling MoE export requires an Inkling3dExportPlanner in ExportSafetensorsOptions"
+        )
+    })?;
+    let widen_plan = planner
+        .build_widen_plan(
+            checkpoint_dir,
+            cart,
+            &selected_banks,
+            hf.hidden_size,
+            options.skeleton_safetensors.as_deref(),
+            options.pad_experts_to_multiple,
+            copy_unmodified_shards,
+        )
+        .with_context(|| {
+            format!(
+                "building the Inkling MoE widen plan for {} failed",
+                checkpoint_dir.display()
+            )
+        })?;
     let added_experts = widen_plan.added_experts;
     let patch_plan = widen_plan
         .into_patch_plan(checkpoint_dir)
         .context("safetensors-surgeon InklingMoEWidenPlan::into_patch_plan failed")?;
 
     let physical_targets = collect_physical_targets(&patch_plan);
-    let staged = stage_checkpoint_patch_no_clobber(checkpoint_dir, out_dir, &patch_plan)
-        .context("safetensors-surgeon stage_checkpoint_patch_no_clobber failed on Inkling checkpoint")?;
+    let staged = stage_checkpoint_patch_no_clobber(checkpoint_dir, out_dir, &patch_plan).context(
+        "safetensors-surgeon stage_checkpoint_patch_no_clobber failed on Inkling checkpoint",
+    )?;
 
     if options.patch_exo_tokenizer {
-        let specs = canonical_exo_isa_tokenizer_rewrite_specs()
+        let specs = planner
+            .exo_isa_tokenizer_rewrites()
             .context("building canonical Exo ISA tokenizer rewrite specs failed")?;
         patch_inkling_tokenizer_dir(staged.stage_dir(), staged.stage_dir(), &specs)
             .context("patch_inkling_tokenizer_dir on staged Inkling checkpoint failed")?;
@@ -343,7 +293,9 @@ fn describe_tensor_edit(edit: &TensorEdit) -> &'static str {
     }
 }
 
-pub(super) fn collect_physical_targets(plan: &CheckpointPatchPlan) -> Vec<EmittedTensorTargetReceipt> {
+pub(super) fn collect_physical_targets(
+    plan: &CheckpointPatchPlan,
+) -> Vec<EmittedTensorTargetReceipt> {
     plan.edits()
         .iter()
         .map(|(name, edit)| EmittedTensorTargetReceipt {

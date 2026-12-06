@@ -138,7 +138,7 @@ where
             && std::fs::metadata(&vault_paths.states_safetensors).is_ok_and(|m| m.len() > 0)
         {
             let existing_st =
-                portia_compiler::inkling::D1StatesTensors::read_from_safetensors_path(
+                portia_compiler_inkling::D1StatesTensors::read_from_safetensors_path(
                     &vault_paths.states_safetensors,
                 )
                 .map_err(|e| GymError::ParquetBundleWrite {

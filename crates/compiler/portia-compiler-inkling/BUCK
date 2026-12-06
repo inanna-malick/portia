@@ -10,6 +10,7 @@ _package = cargo_package(
 )
 
 _deps_portia_compiler_inkling = {
+    "anyhow": "third_party//:anyhow",
     "arrow_array": "third_party//:arrow-array",
     "arrow_schema": "third_party//:arrow-schema",
     "faer": "third_party//:faer",
@@ -37,6 +38,7 @@ cargo_target(
 )
 
 _deps_portia_compiler_inkling_for_portia_cli = {
+    "anyhow": "third_party//:anyhow",
     "arrow_array": "third_party//:arrow-array",
     "arrow_schema": "third_party//:arrow-schema",
     "faer": "third_party//:faer",
@@ -64,6 +66,7 @@ cargo_target(
 )
 
 _deps_portia_compiler_inkling_workspace = {
+    "anyhow": "third_party//:anyhow",
     "arrow_array": "third_party//:arrow-array",
     "arrow_schema": "third_party//:arrow-schema",
     "faer": "third_party//:faer",
@@ -91,6 +94,7 @@ cargo_target(
 )
 
 _deps_inkling_compiler_suite = {
+    "anyhow": "third_party//:anyhow",
     "arrow_array": "third_party//:arrow-array",
     "arrow_schema": "third_party//:arrow-schema",
     "faer": "third_party//:faer",
@@ -122,6 +126,7 @@ cargo_target(
 )
 
 _deps_unit_tests = {
+    "anyhow": "third_party//:anyhow",
     "arrow_array": "third_party//:arrow-array",
     "arrow_schema": "third_party//:arrow-schema",
     "faer": "third_party//:faer",

@@ -207,7 +207,7 @@ pub fn backfill_episode_h0_pass_parquet(
     run_id: Option<&str>,
     h0_pass: bool,
 ) -> Result<usize, GymError> {
-    let bundle = portia_compiler::inkling::resolve_d1_bundle_read_paths(bundle_dir);
+    let bundle = portia_compiler_inkling::resolve_d1_bundle_read_paths(bundle_dir);
     if !bundle.anchors_parquet.is_file() {
         return Ok(0);
     }
@@ -430,7 +430,7 @@ pub fn write_episode_anchors_parquet(
         }
     }
 
-    let existing = portia_compiler::inkling::resolve_d1_bundle_read_paths(bundle_dir);
+    let existing = portia_compiler_inkling::resolve_d1_bundle_read_paths(bundle_dir);
     let req = D1AppendBundleRequest {
         anchors,
         expert_fires,

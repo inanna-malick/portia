@@ -363,6 +363,11 @@ pub fn export_safetensors_subcommand(
             allow_cartridge_model_mismatch,
             trace_jsonl: None,
         },
+        // 3D `Inkling2Loop` MoE exports compose the recipe compiler here, so `portia-compiler`
+        // links no `Arrow`/`Parquet`.
+        inkling_planner: Some(std::sync::Arc::new(
+            portia_compiler_inkling::NativeInkling3dExportPlanner,
+        )),
         ..Default::default()
     };
     let receipt = export_safetensors::export_cartridge_to_safetensors_dir_with_receipt(

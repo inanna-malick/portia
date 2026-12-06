@@ -1,5 +1,5 @@
 use half::bf16;
-use portia_compiler::inkling::{
+use portia_compiler_inkling::{
     InklingExportGeometry, InklingExportOptions, D1AlcoveOptions, D1AlcoveSelection, D1AlcoveReadout,
     build_inkling_export_plan, compile_exo_isa_vocab_patches_multidepth,
     compile_inkling_from_d1_bundle, compile_l23_geodesic_copy_head_antitilt,
@@ -647,6 +647,9 @@ fn wave9a_sparse_vocab_qr_4bucket_cv_cw2_l23_geodesic_quiet_alcoves_and_d1_3d_ex
             skeleton_safetensors: Some(skel_path),
             pad_experts_to_multiple: Some(4),
             launch_options: Default::default(),
+            inkling_planner: Some(std::sync::Arc::new(
+                portia_compiler_inkling::NativeInkling3dExportPlanner,
+            )),
             ..Default::default()
         },
     ).unwrap();

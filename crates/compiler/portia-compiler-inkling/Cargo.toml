@@ -11,6 +11,7 @@ portia-arch.workspace = true
 portia-core.workspace = true
 portia-numerics.workspace = true
 safetensors-surgeon.workspace = true
+anyhow.workspace = true
 arrow-array.workspace = true
 arrow-schema.workspace = true
 faer.workspace = true

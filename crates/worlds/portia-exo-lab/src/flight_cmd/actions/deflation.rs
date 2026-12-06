@@ -183,11 +183,11 @@ where
 
     // B2: Resolve exact `parent_anchor_id` against `vault_dir` when appending to an existing vault
     // (`0` substituting `global_step` when `visit41_anchor_id` is absent!).
-    let vault_read = portia_compiler::inkling::resolve_d1_bundle_read_paths(&vault_dir);
+    let vault_read = portia_compiler_inkling::resolve_d1_bundle_read_paths(&vault_dir);
     let vault_has_existing_states = vault_read.states_safetensors.is_file()
         && std::fs::metadata(&vault_read.states_safetensors).is_ok_and(|m| m.len() > 0);
     let parent_aid = if vault_has_existing_states {
-        let hydrated_parent = portia_compiler::inkling::load_hydrated_d1_bundle(&vault_dir)
+        let hydrated_parent = portia_compiler_inkling::load_hydrated_d1_bundle(&vault_dir)
             .ok()
             .and_then(|(anchors, _)| {
                 let target_seq = target_rec.turn_id.0;

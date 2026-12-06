@@ -15,87 +15,55 @@
 
 mod hf_config;
 mod pin_intent;
-pub use pin_intent::{check_consumer_window, materialize_reference_rail_teardown, materialize_phase_carrier_preview, phase_carrier_entry, verify_phase_carrier, prepare_rail_frame,prepare_rail_capture,verify_installed_rail_producer,receiver_rail_capture_layer};
+pub use pin_intent::{
+    check_consumer_window, materialize_phase_carrier_preview, materialize_reference_rail_teardown,
+    phase_carrier_entry, prepare_rail_capture, prepare_rail_frame, receiver_rail_capture_layer,
+    verify_installed_rail_producer, verify_phase_carrier,
+};
 pub mod receipt;
 pub use receipt::shutter_probe;
 pub use receipt::stage_forward::{
-    verify_stage_executable, verify_stage_forward, StageForwardFingerprint,
+    StageForwardFingerprint, verify_stage_executable, verify_stage_forward,
 };
 
 pub use receipt::{
-    EmittedTensorTargetReceipt, ExportSafetensorsReceipt, PlacementExportUse, ProjectedDenseEditSpec,
-    QwenExportPlacement, PORTIA_EXPORT_RECEIPT_SCHEMA_V1,
+    EmittedTensorTargetReceipt, ExportSafetensorsReceipt, PORTIA_EXPORT_RECEIPT_SCHEMA_V1,
+    PlacementExportUse, ProjectedDenseEditSpec, QwenExportPlacement,
 };
 
-use crate::inkling::{
-    build_inkling_export_plan, canonical_exo_isa_tokenizer_rewrite_specs,
-    extract_inkling_skeleton, ExportBankSelection, HydratedInklingSkeleton,
-    InklingExportGeometry, InklingExportOptions,
-    ShortConvWeights, SCONV_KERNEL_SIZE,
-};
 use crate::model_identity::{
-    compute_snapshot_compatibility_key, inspect_cartridge, is_inkling2_model_type,
-    resolve_model_family, InspectedCartridge,
-    ModelIdentityError, RuntimeProvenance, SnapshotProvenanceError, WorkerLaunchOptions,
+    InspectedCartridge, ModelIdentityError, RuntimeProvenance, SnapshotProvenanceError,
+    WorkerLaunchOptions, compute_snapshot_compatibility_key, inspect_cartridge,
+    is_inkling2_model_type, resolve_model_family,
 };
+use crate::numerics::StateMatrix;
 use crate::numerics::checkpoint::io::{
-    checkpoint_declares_untied_embeddings, is_vocab_or_head_tensor_name,
-    load_exact_selective_bf16_rows, resolve_checkpoint_layout, stream_exact_safetensor_2d_chunks_f64,
-    verify_tied_vocab_tensors_equal, EMBED_TENSOR_CANDIDATES, LM_HEAD_TENSOR_CANDIDATES,
+    EMBED_TENSOR_CANDIDATES, LM_HEAD_TENSOR_CANDIDATES, checkpoint_declares_untied_embeddings,
+    is_vocab_or_head_tensor_name, load_exact_selective_bf16_rows, resolve_checkpoint_layout,
+    stream_exact_safetensor_2d_chunks_f64, verify_tied_vocab_tensors_equal,
 };
 use crate::numerics::checkpoint::qwen_config::Qwen35CheckpointConfig;
 use crate::numerics::checkpoint::tool_tokens::compute_qwen3_fim_rows_sha256;
-use crate::numerics::StateMatrix;
 use crate::wire::{WireCartridgeManifestJson, WireSiteCartridgeManifestJson, WireSlotEntryJson};
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use half::bf16;
 use hf_config::{
-    inspect_hf_config, stamp_entry_into_layer_buffers, validate_checkpoint_identity,
-    write_exported_model_provenance, HfMlpConfigSummary, LayerAppendBuffers,
+    HfMlpConfigSummary, LayerAppendBuffers, inspect_hf_config, stamp_entry_into_layer_buffers,
+    validate_checkpoint_identity, write_exported_model_provenance,
 };
 use portia_core::bpe::QWEN3_FIM_PROTECTED_IDS;
 use portia_core::{ArtifactKind, ComputeDtype, OutputHeadBinding};
 use safetensors_surgeon::inkling::patch_inkling_tokenizer_dir;
 use safetensors_surgeon::{
-    load_checkpoint_headers, read_checkpoint_tensor_f64, stage_checkpoint_patch_no_clobber,
     CheckpointPatchPlan, DenseDeltaSource2D, LayerMlpAppendSpec, LayerNativeMlpReplaceSpec,
-    MlpWidenPlan, NativeMlpSlotReplacePlan, OutputStrategy, TensorEdit,
+    MlpWidenPlan, NativeMlpSlotReplacePlan, OutputStrategy, TensorEdit, load_checkpoint_headers,
+    stage_checkpoint_patch_no_clobber,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
-
-struct ScopedTempFile(PathBuf);
-
-impl ScopedTempFile {
-    fn new(stem: &str) -> Self {
-        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "portia_{stem}_{}_{nanos}_{seq}.safetensors",
-            std::process::id()
-        ));
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for ScopedTempFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
 
 /// Options controlling `export-safetensors` provenance, placement mode, dense subspace projection,
 /// dynamic-bank selection, and `Inkling` 3D export.
@@ -119,13 +87,20 @@ pub struct ExportSafetensorsOptions {
     /// Native SwiGLU replacements for legacy manifests. When the manifest declares its own
     /// replacements, an explicit list must match their coordinates and floating-point bits.
     pub native_slot_edits: Vec<LayerNativeMlpReplaceSpec>,
+    /// `Inkling2Loop` 3D MoE widen-plan authority, injected by the composing caller
+    /// (`portia-cli` passes `NativeInkling3dExportPlanner`) so this crate keeps `0` dependency on
+    /// the Inkling recipe compiler. `None` fails closed on 3D MoE exports.
+    pub inkling_planner: Option<std::sync::Arc<dyn portia_arch::inkling::Inkling3dExportPlanner>>,
 }
 
 pub use crate::wire::WireNativeMlpReplaceSpecJson;
 
 #[inline]
 fn canonical_bf16_le_bytes(v: f64, ctx: &str) -> Result<[u8; 2]> {
-    ensure!(v.is_finite(), "non-finite base triplet value ({v}) in {ctx}");
+    ensure!(
+        v.is_finite(),
+        "non-finite base triplet value ({v}) in {ctx}"
+    );
     let clean = if v == 0.0 { 0.0 } else { v };
     let b = bf16::from_f64(clean);
     ensure!(
@@ -312,15 +287,13 @@ fn verify_manifest_native_base_triplet_witnesses(
 }
 
 mod dense_edits;
-use dense_edits::{inspect_manifest_edits, ManifestEdits};
+use dense_edits::{ManifestEdits, inspect_manifest_edits};
 
 mod staging;
 use staging::{
     collect_physical_targets, export_inkling_3d_cartridge, write_export_receipt_in_stage,
 };
-pub use staging::{
-    export_zero_widen_checkpoint, export_zero_widen_checkpoint_with_family,
-};
+pub use staging::{export_zero_widen_checkpoint, export_zero_widen_checkpoint_with_family};
 
 mod qwen;
 pub use qwen::export_cartridge_to_safetensors_dir_with_receipt;

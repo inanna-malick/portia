@@ -2,8 +2,8 @@ use super::*;
 use crate::numerics::subspace::OrthonormalSubspace;
 use crate::wire::WireVocabChannelPatchJson;
 use half::bf16;
-use safetensors::tensor::{serialize_to_file, Dtype, TensorView};
-use safetensors_surgeon::DenseDeltaSource2D;
+use safetensors::tensor::{Dtype, TensorView, serialize_to_file};
+use safetensors_surgeon::{DenseDeltaSource2D, read_checkpoint_tensor_f64};
 use serde_json::json;
 
 pub(super) fn write_tiny_qwen3_ckpt(dir: &Path, d: usize, m: usize, vocab: usize) {
@@ -92,11 +92,21 @@ fn measured_sql_readouts_recheck_installed_tied_head_and_final_rmsnorm() {
     spec.hydrate_fit_readouts(&input, Some(tmp.path())).unwrap();
     let g = spec.compiler_weight_geometry.as_mut().unwrap();
     g.named_token_unembeddings.get_mut("7").unwrap()[3] = 0.25;
-    assert!(spec.hydrate_fit_readouts(&input, Some(tmp.path())).unwrap_err().to_string().contains("captured W_U row"));
+    assert!(
+        spec.hydrate_fit_readouts(&input, Some(tmp.path()))
+            .unwrap_err()
+            .to_string()
+            .contains("captured W_U row")
+    );
     let g = spec.compiler_weight_geometry.as_mut().unwrap();
     g.named_token_unembeddings.get_mut("7").unwrap()[3] = 0.125;
     g.norm_weight[1] = 0.;
-    assert!(spec.hydrate_fit_readouts(&input, Some(tmp.path())).unwrap_err().to_string().contains("final normalization"));
+    assert!(
+        spec.hydrate_fit_readouts(&input, Some(tmp.path()))
+            .unwrap_err()
+            .to_string()
+            .contains("final normalization")
+    );
 }
 
 #[test]
@@ -163,18 +173,20 @@ fn manifest_driven_native_slot_replace_without_vocab_patches_and_strict_zero_wid
     });
     let bad_fam_path = tmp.path().join("bad_fam_native.json");
     std::fs::write(&bad_fam_path, serde_json::to_vec(&bad_fam_json).unwrap()).unwrap();
-    assert!(export_cartridge_to_safetensors_dir_with_receipt(
-        &ckpt_dir,
-        &bad_fam_path,
-        &tmp.path().join("out_bad_fam"),
-        &[],
-        true,
-        &ExportSafetensorsOptions {
-            placement: Some(QwenExportPlacement::NativeSlotReplace),
-            ..Default::default()
-        },
-    )
-    .is_err());
+    assert!(
+        export_cartridge_to_safetensors_dir_with_receipt(
+            &ckpt_dir,
+            &bad_fam_path,
+            &tmp.path().join("out_bad_fam"),
+            &[],
+            true,
+            &ExportSafetensorsOptions {
+                placement: Some(QwenExportPlacement::NativeSlotReplace),
+                ..Default::default()
+            },
+        )
+        .is_err()
+    );
 
     // 2. ZeroWidenIdentity rejects vocab_patches and projected_dense_edits:
     let vp_cart = WireCartridgeManifestJson {
@@ -193,18 +205,20 @@ fn manifest_driven_native_slot_replace_without_vocab_patches_and_strict_zero_wid
     };
     let vp_path = tmp.path().join("zw_with_vp.json");
     std::fs::write(&vp_path, vp_cart.to_json_compact().unwrap()).unwrap();
-    assert!(export_cartridge_to_safetensors_dir_with_receipt(
-        &ckpt_dir,
-        &vp_path,
-        &tmp.path().join("out_zw_vp"),
-        &[],
-        true,
-        &ExportSafetensorsOptions {
-            placement: Some(QwenExportPlacement::ZeroWidenIdentity { widened_slots: 4 }),
-            ..Default::default()
-        },
-    )
-    .is_err());
+    assert!(
+        export_cartridge_to_safetensors_dir_with_receipt(
+            &ckpt_dir,
+            &vp_path,
+            &tmp.path().join("out_zw_vp"),
+            &[],
+            true,
+            &ExportSafetensorsOptions {
+                placement: Some(QwenExportPlacement::ZeroWidenIdentity { widened_slots: 4 }),
+                ..Default::default()
+            },
+        )
+        .is_err()
+    );
 
     let clean_zw_cart = WireCartridgeManifestJson {
         model_id: Some("Qwen/Qwen3-0.6B-Base".into()),
@@ -214,25 +228,27 @@ fn manifest_driven_native_slot_replace_without_vocab_patches_and_strict_zero_wid
     };
     let clean_zw_path = tmp.path().join("zw_clean.json");
     std::fs::write(&clean_zw_path, clean_zw_cart.to_json_compact().unwrap()).unwrap();
-    assert!(export_cartridge_to_safetensors_dir_with_receipt(
-        &ckpt_dir,
-        &clean_zw_path,
-        &tmp.path().join("out_zw_proj"),
-        &[],
-        true,
-        &ExportSafetensorsOptions {
-            placement: Some(QwenExportPlacement::ZeroWidenIdentity { widened_slots: 4 }),
-            projected_dense_edits: vec![ProjectedDenseEditSpec {
-                tensor_name: "model.layers.0.mlp.down_proj.weight".into(),
-                rows: d,
-                cols: m,
-                source: DenseDeltaSource2D::MaterializedRowMajor(vec![0.1; d * m]),
-                protected_input_subspace: OrthonormalSubspace::empty(m),
-            }],
-            ..Default::default()
-        },
-    )
-    .is_err());
+    assert!(
+        export_cartridge_to_safetensors_dir_with_receipt(
+            &ckpt_dir,
+            &clean_zw_path,
+            &tmp.path().join("out_zw_proj"),
+            &[],
+            true,
+            &ExportSafetensorsOptions {
+                placement: Some(QwenExportPlacement::ZeroWidenIdentity { widened_slots: 4 }),
+                projected_dense_edits: vec![ProjectedDenseEditSpec {
+                    tensor_name: "model.layers.0.mlp.down_proj.weight".into(),
+                    rows: d,
+                    cols: m,
+                    source: DenseDeltaSource2D::MaterializedRowMajor(vec![0.1; d * m]),
+                    protected_input_subspace: OrthonormalSubspace::empty(m),
+                }],
+                ..Default::default()
+            },
+        )
+        .is_err()
+    );
 
     let ok_zw = export_cartridge_to_safetensors_dir_with_receipt(
         &ckpt_dir,
@@ -488,7 +504,7 @@ pub(super) fn fixture_pin_intent() -> portia_arch::wire::PinIntentSpec {
         span_close: port(4, &[("close", 3), ("cancel", 6)]),
         slots: vec![
             PinIntentSlot {
-                phase_roles:Default::default(),
+                phase_roles: Default::default(),
                 id: fixture_clipboard_slot(1),
                 latch: port(0, &[("open_both", 0), ("open_a", 7)]),
                 discharge: port(1, &[("done_a", 1)]),
@@ -496,7 +512,7 @@ pub(super) fn fixture_pin_intent() -> portia_arch::wire::PinIntentSpec {
                 readout: PinReadout::PhysicalVector { direction: a },
             },
             PinIntentSlot {
-                phase_roles:Default::default(),
+                phase_roles: Default::default(),
                 id: fixture_clipboard_slot(2),
                 latch: port(2, &[("open_both", 0), ("open_b", 8)]),
                 discharge: port(3, &[("done_b", 2)]),
@@ -585,7 +601,7 @@ fn semantic_clipboard_import_and_publication_share_sensor_and_readout_identities
 #[test]
 fn clipboard_compiler_preserves_mode_grammar_and_rejects_a_locus_inhibitor() {
     use crate::ir::{Locus, Organ};
-    use crate::lowering::{compile_circuit, CaptureRegistry, ModelGeometryTables, RuleCaptureData};
+    use crate::lowering::{CaptureRegistry, ModelGeometryTables, RuleCaptureData, compile_circuit};
     use crate::solvers::V2SolverConfig;
     let clipboard = fixture_pin_intent();
     let a = Locus::new();
@@ -653,42 +669,57 @@ fn fixture_with_measured_readouts(dir: &Path) -> portia_arch::wire::PinIntentSpe
 /// A single interpreter per tiny checkpoint fixture. Its inputs and outputs use
 /// the same stock HF loaders, fitter and stream validators as an operator run.
 pub(super) struct StockPin {
-    worker:std::process::Child,
-    input:Option<std::process::ChildStdin>,
-    output:std::io::BufReader<std::process::ChildStdout>,
+    worker: std::process::Child,
+    input: Option<std::process::ChildStdin>,
+    output: std::io::BufReader<std::process::ChildStdout>,
 }
 impl StockPin {
-    fn start()->Self{
-        use std::process::{Command,Stdio};
-        let script=Path::new(env!("CARGO_MANIFEST_DIR")).join("../../foundation/safetensors-surgeon/tests/hf_dark_pin.py");
-        let mut worker=Command::new(std::env::var_os("PORTIA_PYTHON").unwrap_or_else(||"python3".into()))
-            .args(["-I","-u"]).arg(script).arg("resident")
-            .env("CUDA_VISIBLE_DEVICES","").env("HF_HUB_OFFLINE","1")
-            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-        let input=worker.stdin.take();
-        let output=std::io::BufReader::new(worker.stdout.take().unwrap());
-        Self{worker,input,output}
+    fn start() -> Self {
+        use std::process::{Command, Stdio};
+        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../foundation/safetensors-surgeon/tests/hf_dark_pin.py");
+        let mut worker =
+            Command::new(std::env::var_os("PORTIA_PYTHON").unwrap_or_else(|| "python3".into()))
+                .args(["-I", "-u"])
+                .arg(script)
+                .arg("resident")
+                .env("CUDA_VISIBLE_DEVICES", "")
+                .env("HF_HUB_OFFLINE", "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+        let input = worker.stdin.take();
+        let output = std::io::BufReader::new(worker.stdout.take().unwrap());
+        Self {
+            worker,
+            input,
+            output,
+        }
     }
-    pub(super) fn action(&mut self,action:&str,paths:&[&Path]){
-        use std::io::{BufRead,Write};
-        let input=self.input.as_mut().unwrap();
-        serde_json::to_writer(&mut *input,&(action,paths)).unwrap();
+    pub(super) fn action(&mut self, action: &str, paths: &[&Path]) {
+        use std::io::{BufRead, Write};
+        let input = self.input.as_mut().unwrap();
+        serde_json::to_writer(&mut *input, &(action, paths)).unwrap();
         writeln!(input).unwrap();
         input.flush().unwrap();
-        let mut result=String::new();
+        let mut result = String::new();
         self.output.read_line(&mut result).unwrap();
-        assert_eq!(result.trim(),"ok","stock fixture failed at {action}");
+        assert_eq!(result.trim(), "ok", "stock fixture failed at {action}");
     }
 }
-impl Drop for StockPin{
-    fn drop(&mut self){drop(self.input.take());let _=self.worker.wait();}
+impl Drop for StockPin {
+    fn drop(&mut self) {
+        drop(self.input.take());
+        let _ = self.worker.wait();
+    }
 }
 
 #[test]
 fn pin_intent_stock_hf_export_latches_independently_until_discharge_or_close() {
     let dir = tempfile::tempdir().unwrap();
-    let mut stock=StockPin::start();
-    let mut hf=|op:&str| stock.action(op,&[dir.path()]);
+    let mut stock = StockPin::start();
+    let mut hf = |op: &str| stock.action(op, &[dir.path()]);
     hf("prepare_pin");
     let spec = fixture_with_measured_readouts(dir.path());
     let family = "custom/qwen3.5";
@@ -744,7 +775,10 @@ fn pin_intent_stock_hf_export_latches_independently_until_discharge_or_close() {
         &options,
     )
     .unwrap();
-    assert_eq!(singleton_receipt.clipboard_slots, receipt.clipboard_slots[..1]);
+    assert_eq!(
+        singleton_receipt.clipboard_slots,
+        receipt.clipboard_slots[..1]
+    );
 
     let refused = dir.path().join("refused");
     let error = export_cartridge_to_safetensors_dir_with_receipt(
@@ -833,15 +867,17 @@ fn pin_intent_stock_hf_export_latches_independently_until_discharge_or_close() {
         placement: Some(QwenExportPlacement::ZeroWidenIdentity { widened_slots: 1 }),
         ..options
     };
-    assert!(export_cartridge_to_safetensors_dir_with_receipt(
-        &base,
-        &path,
-        &zero,
-        &[],
-        true,
-        &zero_control
-    )
-    .is_err());
+    assert!(
+        export_cartridge_to_safetensors_dir_with_receipt(
+            &base,
+            &path,
+            &zero,
+            &[],
+            true,
+            &zero_control
+        )
+        .is_err()
+    );
     assert!(!zero.exists());
 }
 
@@ -963,9 +999,10 @@ fn native_options_preserve_authenticated_replacements_and_host_witnesses_across_
         &["model.layers.1.mlp.down_proj.weight"],
     )
     .unwrap();
-    assert!(down
-        .chunks_exact(m + 1)
-        .all(|row| row[2] == 0. && row[m] == 5. && row[0] == 0.25));
+    assert!(
+        down.chunks_exact(m + 1)
+            .all(|row| row[2] == 0. && row[m] == 5. && row[0] == 0.25)
+    );
 }
 
 #[test]
@@ -1005,21 +1042,48 @@ fn verify_transport_case(prepare: &str) {
     };
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    let started=std::time::Instant::now();
-    let mut stock=StockPin::start();
-    stock.action(prepare,&[dir]);
-    if prepare=="prepare_rail_spectral" {
-        use portia_arch::wire::{CoactiveFrameOperand,RailFramePlan};
-        let plan=RailFramePlan{baseline_checkpoint:"base".into(),rank:1,consumer_layers:vec![1],
-            coactive_operands:vec![CoactiveFrameOperand::Reader{tensor:"model.layers.0.mlp.gate_proj.weight".into(),index:0,norm_tensor:"model.layers.0.post_attention_layernorm.weight".into()},
-                CoactiveFrameOperand::Writer{tensor:"model.layers.0.mlp.down_proj.weight".into(),index:0}],
-            max_word_projection:1e-5,max_coactive_projection:1e-5,max_reader_norm:2.,amplitude:1e-5,probe_count:32};
-        let req=prepare_rail_frame(&plan,dir).unwrap();
-        std::fs::write(dir.join("spectral_request.json"),serde_json::to_vec(&req).unwrap()).unwrap();
-        stock.action("propose",&[dir]);
-        let proposal:serde_json::Value=serde_json::from_reader(std::fs::File::open(dir.join("proposal.json")).unwrap()).unwrap();
-        assert!(proposal["max_bf16_word_projection"].as_f64().unwrap()<1e-5);
-        std::fs::write(dir.join("frame.json"),serde_json::to_vec(&proposal["frame"]).unwrap()).unwrap();
+    let started = std::time::Instant::now();
+    let mut stock = StockPin::start();
+    stock.action(prepare, &[dir]);
+    if prepare == "prepare_rail_spectral" {
+        use portia_arch::wire::{CoactiveFrameOperand, RailFramePlan};
+        let plan = RailFramePlan {
+            baseline_checkpoint: "base".into(),
+            rank: 1,
+            consumer_layers: vec![1],
+            coactive_operands: vec![
+                CoactiveFrameOperand::Reader {
+                    tensor: "model.layers.0.mlp.gate_proj.weight".into(),
+                    index: 0,
+                    norm_tensor: "model.layers.0.post_attention_layernorm.weight".into(),
+                },
+                CoactiveFrameOperand::Writer {
+                    tensor: "model.layers.0.mlp.down_proj.weight".into(),
+                    index: 0,
+                },
+            ],
+            max_word_projection: 1e-5,
+            max_coactive_projection: 1e-5,
+            max_reader_norm: 2.,
+            amplitude: 1e-5,
+            probe_count: 32,
+        };
+        let req = prepare_rail_frame(&plan, dir).unwrap();
+        std::fs::write(
+            dir.join("spectral_request.json"),
+            serde_json::to_vec(&req).unwrap(),
+        )
+        .unwrap();
+        stock.action("propose", &[dir]);
+        let proposal: serde_json::Value =
+            serde_json::from_reader(std::fs::File::open(dir.join("proposal.json")).unwrap())
+                .unwrap();
+        assert!(proposal["max_bf16_word_projection"].as_f64().unwrap() < 1e-5);
+        std::fs::write(
+            dir.join("frame.json"),
+            serde_json::to_vec(&proposal["frame"]).unwrap(),
+        )
+        .unwrap();
     }
     let frame: OmegaDarkFrame =
         serde_json::from_slice(&std::fs::read(dir.join("frame.json")).unwrap()).unwrap();
@@ -1066,29 +1130,43 @@ fn verify_transport_case(prepare: &str) {
         )
     };
     export(&manifest, "base", "producer").unwrap();
-    let req=prepare_rail_capture(&portia_arch::wire::RailCapturePlan{
-        guard: Default::default(), baseline_checkpoint:"base".into(),producer_checkpoint:"producer".into(),
-        layer:1,consumer_prefixes:vec![vec![],vec![18,21]],frame:frame.clone(),producer_slot_lo:32,probe_count:32,amplitude:1e-5,
-    },dir).unwrap();
-    std::fs::write(dir.join("request.json"),serde_json::to_vec(&req).unwrap()).unwrap();
-    stock.action("capture_rail",&[dir]);
-    if prepare=="prepare_intrinsic" {
-        stock.action("capture_intrinsic",&[dir]);
-        stock.action("fit_intrinsic",&[dir]);
+    let req = prepare_rail_capture(
+        &portia_arch::wire::RailCapturePlan {
+            guard: Default::default(),
+            baseline_checkpoint: "base".into(),
+            producer_checkpoint: "producer".into(),
+            layer: 1,
+            consumer_prefixes: vec![vec![], vec![18, 21]],
+            frame: frame.clone(),
+            producer_slot_lo: 32,
+            probe_count: 32,
+            amplitude: 1e-5,
+        },
+        dir,
+    )
+    .unwrap();
+    std::fs::write(dir.join("request.json"), serde_json::to_vec(&req).unwrap()).unwrap();
+    stock.action("capture_rail", &[dir]);
+    if prepare == "prepare_intrinsic" {
+        stock.action("capture_intrinsic", &[dir]);
+        stock.action("fit_intrinsic", &[dir]);
     }
     let original: RailConsumerWitness =
         serde_json::from_slice(&std::fs::read(dir.join("consumer.json")).unwrap()).unwrap();
     // The downstream MLP applies its own norm after attention. The Delta input
     // reader is not interchangeable with its gain-compensated margin projection.
-    let consumer=portia_core::LayerIndex::new(1);
-    assert_eq!(receiver_rail_capture_layer(dir,&original).unwrap(),consumer);
-    let mut moved_prefix=original.clone();
+    let consumer = portia_core::LayerIndex::new(1);
+    assert_eq!(
+        receiver_rail_capture_layer(dir, &original).unwrap(),
+        consumer
+    );
+    let mut moved_prefix = original.clone();
     moved_prefix.consumer_prefixes.reverse();
-    assert!(receiver_rail_capture_layer(dir,&moved_prefix).is_err());
-    let mut swapped_source=original.clone();
+    assert!(receiver_rail_capture_layer(dir, &moved_prefix).is_err());
+    let mut swapped_source = original.clone();
     std::mem::swap(&mut swapped_source.producer, &mut swapped_source.baseline);
-    assert!(receiver_rail_capture_layer(dir,&swapped_source).is_err());
-    let checkpoint=dir.join("producer");
+    assert!(receiver_rail_capture_layer(dir, &swapped_source).is_err());
+    let checkpoint = dir.join("producer");
     if prepare == "prepare_rail" {
         // Named HF templates enter the worker tokenizer hash independently of the
         // top-level shard inventory. Changing only one must invalidate the rail.
@@ -1098,22 +1176,47 @@ fn verify_transport_case(prepare: &str) {
         std::fs::write(&added, "{{ messages }}").unwrap();
         let changed = portia_arch::wire::deployment::InstalledSubstrate::read(&checkpoint).unwrap();
         assert_eq!(changed.files, original.producer.files);
-        assert_ne!(changed.worker_tokenizer_sha256, original.producer.worker_tokenizer_sha256);
+        assert_ne!(
+            changed.worker_tokenizer_sha256,
+            original.producer.worker_tokenizer_sha256
+        );
         assert!(verify_installed_rail_producer(&checkpoint, &original).is_err());
         std::fs::remove_file(added).unwrap();
     }
-    let (_,gamma)=crate::numerics::checkpoint::io::load_safetensor_f64(&checkpoint,
-        "model.layers.1.post_attention_layernorm.weight").unwrap();
-    let row=original.frame.rail_reader(&gamma.iter().map(|&g|g as f32).collect::<Vec<_>>()).unwrap();
-    let mut env=crate::solvers::mlp::margin::MarginAssistCapture{fit_scale:None,homogeneous_rail:Some(Box::new(original.clone())),
-        unit_bias_readout:row.into_iter().map(f64::from).collect(),native_margin_readout:vec![0.;gamma.len()],
-        commitment_readout:vec![0.;gamma.len()],target_margin:1.,saturation_deficit:1.};
-    let mut registry=crate::lowering::CaptureRegistry::new();
-    let trigger=crate::ir::Locus::new().into();
-    registry.bind_installed_margin_assist(trigger,consumer,env.clone(),&checkpoint).unwrap();
-    assert!(registry.bind_installed_margin_assist(trigger,consumer,env.clone(),&dir.join("base")).is_err());
-    env.unit_bias_readout[0]+=0.5;
-    assert!(registry.bind_installed_margin_assist(trigger,consumer,env,&checkpoint).is_err());
+    let (_, gamma) = crate::numerics::checkpoint::io::load_safetensor_f64(
+        &checkpoint,
+        "model.layers.1.post_attention_layernorm.weight",
+    )
+    .unwrap();
+    let row = original
+        .frame
+        .rail_reader(&gamma.iter().map(|&g| g as f32).collect::<Vec<_>>())
+        .unwrap();
+    let mut env = crate::solvers::mlp::margin::MarginAssistCapture {
+        fit_scale: None,
+        homogeneous_rail: Some(Box::new(original.clone())),
+        unit_bias_readout: row.into_iter().map(f64::from).collect(),
+        native_margin_readout: vec![0.; gamma.len()],
+        commitment_readout: vec![0.; gamma.len()],
+        target_margin: 1.,
+        saturation_deficit: 1.,
+    };
+    let mut registry = crate::lowering::CaptureRegistry::new();
+    let trigger = crate::ir::Locus::new().into();
+    registry
+        .bind_installed_margin_assist(trigger, consumer, env.clone(), &checkpoint)
+        .unwrap();
+    assert!(
+        registry
+            .bind_installed_margin_assist(trigger, consumer, env.clone(), &dir.join("base"))
+            .is_err()
+    );
+    env.unit_bias_readout[0] += 0.5;
+    assert!(
+        registry
+            .bind_installed_margin_assist(trigger, consumer, env, &checkpoint)
+            .is_err()
+    );
 
     let mut spec = fixture_with_measured_readouts(dir);
     spec.layer = portia_core::LayerIndex::new(1);
@@ -1133,19 +1236,22 @@ fn verify_transport_case(prepare: &str) {
             ..Default::default()
         }
     };
-    if prepare=="prepare_rail_leaky" {
+    if prepare == "prepare_rail_leaky" {
         let err = export(&make(original), "producer", "leaky").unwrap_err();
-        assert!(format!("{err:#}").contains("disarmed guard logit drift"),"{err:#}");
+        assert!(
+            format!("{err:#}").contains("disarmed guard logit drift"),
+            "{err:#}"
+        );
         return;
     }
-    if prepare=="prepare_rail" {
-    let mut false_null = original.clone();
-    false_null.frame.claim = DarkReadoutClaim::ExactLinearNull;
-    let err = export(&make(false_null), "producer", "false_null").unwrap_err();
-    assert!(
-        format!("{err:#}").contains("observable at word row"),
-        "{err:#}"
-    );
+    if prepare == "prepare_rail" {
+        let mut false_null = original.clone();
+        false_null.frame.claim = DarkReadoutClaim::ExactLinearNull;
+        let err = export(&make(false_null), "producer", "false_null").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("observable at word row"),
+            "{err:#}"
+        );
     }
     let mut tampered = original.clone();
     tampered.capture_sha256 = "0".repeat(64);
@@ -1157,43 +1263,88 @@ fn verify_transport_case(prepare: &str) {
     for case in ["short", "duplicate", "reversed", "reverse_inputs"] {
         let mut bad = original.clone();
         bad.capture_file = format!("{case}.safetensors");
-        bad.capture_sha256 = format!("{:x}", sha2::Sha256::digest(std::fs::read(dir.join(&bad.capture_file)).unwrap()));
-        let err = export(&make(bad),"producer",case).unwrap_err();
-        assert!(format!("{err:#}").contains("guard"),"{err:#}");
+        bad.capture_sha256 = format!(
+            "{:x}",
+            sha2::Sha256::digest(std::fs::read(dir.join(&bad.capture_file)).unwrap())
+        );
+        let err = export(&make(bad), "producer", case).unwrap_err();
+        assert!(format!("{err:#}").contains("guard"), "{err:#}");
     }
-    let fitted=pin_intent::tests::semantic_fixture(&dir.join("producer"),dir,spec.clone(),original.clone(),prepare=="prepare_intrinsic");
-    if prepare=="prepare_intrinsic" {
-        pin_intent::shutter_test::physical(dir,fitted,&original,&options,&mut stock);
-        eprintln!("whole shutter fixture cold elapsed before interpreter exit: {:.3}s",started.elapsed().as_secs_f64());
+    let fitted = pin_intent::tests::semantic_fixture(
+        &dir.join("producer"),
+        dir,
+        spec.clone(),
+        original.clone(),
+        prepare == "prepare_intrinsic",
+    );
+    if prepare == "prepare_intrinsic" {
+        pin_intent::shutter_test::physical(dir, fitted, &original, &options, &mut stock);
+        eprintln!(
+            "whole shutter fixture cold elapsed before interpreter exit: {:.3}s",
+            started.elapsed().as_secs_f64()
+        );
         return;
     }
-    export(&fitted,"producer","semantic").unwrap();
-    let fingerprint=verify_stage_forward(&dir.join("producer"),Some(&cart),Some(&dir.join("semantic"))).unwrap();
-    assert_eq!(fingerprint.executable_sha256.as_deref(),Some(fitted.physical_executable_sha256().unwrap().as_str()));
-    assert!(verify_stage_forward(&dir.join("producer"),Some(&cart),None).is_err());
-    let predecessor=fitted.physical_executable_sha256().unwrap();
-    let mut descendant=fitted.clone();
-    let RailInitPolicy::FittedSemantic(f)=&mut descendant.pin_intents[0].rail_init else {unreachable!()};
-    f.request_sha256="c".repeat(64);
-    assert_eq!(predecessor,descendant.physical_executable_sha256().unwrap());
-    let RailInitPolicy::FittedSemantic(f)=&mut descendant.pin_intents[0].rail_init else {unreachable!()};
-    f.slots.values_mut().next().unwrap().readout[0]+=0.5;
-    assert_ne!(predecessor,descendant.physical_executable_sha256().unwrap());
-    let mut foreign=fitted.clone();
-    foreign.compilation.as_mut().unwrap().capture_sha256="a".repeat(64);
-    assert!(export(&foreign,"producer","foreign").is_err());
+    export(&fitted, "producer", "semantic").unwrap();
+    let fingerprint = verify_stage_forward(
+        &dir.join("producer"),
+        Some(&cart),
+        Some(&dir.join("semantic")),
+    )
+    .unwrap();
+    assert_eq!(
+        fingerprint.executable_sha256.as_deref(),
+        Some(fitted.physical_executable_sha256().unwrap().as_str())
+    );
+    assert!(verify_stage_forward(&dir.join("producer"), Some(&cart), None).is_err());
+    let predecessor = fitted.physical_executable_sha256().unwrap();
+    let mut descendant = fitted.clone();
+    let RailInitPolicy::FittedSemantic(f) = &mut descendant.pin_intents[0].rail_init else {
+        unreachable!()
+    };
+    f.request_sha256 = "c".repeat(64);
+    assert_eq!(
+        predecessor,
+        descendant.physical_executable_sha256().unwrap()
+    );
+    let RailInitPolicy::FittedSemantic(f) = &mut descendant.pin_intents[0].rail_init else {
+        unreachable!()
+    };
+    f.slots.values_mut().next().unwrap().readout[0] += 0.5;
+    assert_ne!(
+        predecessor,
+        descendant.physical_executable_sha256().unwrap()
+    );
+    let mut foreign = fitted.clone();
+    foreign.compilation.as_mut().unwrap().capture_sha256 = "a".repeat(64);
+    assert!(export(&foreign, "producer", "foreign").is_err());
     export(&make(original), "producer", "pinned").unwrap();
     // Compare named and shaped tensors independent of safetensors header layout.
-    let tensor_digest = |dir:&Path| {
-        let bytes=std::fs::read(dir.join("model.safetensors")).unwrap();
-        let table=safetensors::SafeTensors::deserialize(&bytes).unwrap();
-        table.tensors().into_iter().map(|(name,v)|(name,(v.dtype(),v.shape().to_vec(),sha2::Sha256::digest(v.data())))).collect::<BTreeMap<_,_>>()
+    let tensor_digest = |dir: &Path| {
+        let bytes = std::fs::read(dir.join("model.safetensors")).unwrap();
+        let table = safetensors::SafeTensors::deserialize(&bytes).unwrap();
+        table
+            .tensors()
+            .into_iter()
+            .map(|(name, v)| {
+                (
+                    name,
+                    (
+                        v.dtype(),
+                        v.shape().to_vec(),
+                        sha2::Sha256::digest(v.data()),
+                    ),
+                )
+            })
+            .collect::<BTreeMap<_, _>>()
     };
-    assert_eq!(tensor_digest(&dir.join("semantic")), tensor_digest(&dir.join("pinned")));
+    assert_eq!(
+        tensor_digest(&dir.join("semantic")),
+        tensor_digest(&dir.join("pinned"))
+    );
 
-    stock.action("verify_pin",&[dir]);
+    stock.action("verify_pin", &[dir]);
 }
-
 
 #[test]
 fn measured_reference_teardown_preserves_interior_rail_and_removes_final_residual() {
@@ -1202,14 +1353,21 @@ fn measured_reference_teardown_preserves_interior_rail_and_removes_final_residua
     let dir = root.path();
     let mut stock = StockPin::start();
     stock.action("prepare_teardown", &[dir]);
-    let frame = serde_json::from_reader(std::fs::File::open(dir.join("frame.json")).unwrap()).unwrap();
+    let frame =
+        serde_json::from_reader(std::fs::File::open(dir.join("frame.json")).unwrap()).unwrap();
     let base = dir.join("base");
     let uncorrected = dir.join("producer");
     materialize_phase_carrier_preview(&base, &uncorrected, 32..96, &frame, 32, 1e-5, 64).unwrap();
     let mut plan = RailCapturePlan {
-        guard: Default::default(), baseline_checkpoint: "base".into(), producer_checkpoint: "producer".into(),
-        layer: 2, consumer_prefixes: vec![vec![], vec![18,21]], frame, producer_slot_lo:32,
-        probe_count:32, amplitude:1e-5,
+        guard: Default::default(),
+        baseline_checkpoint: "base".into(),
+        producer_checkpoint: "producer".into(),
+        layer: 2,
+        consumer_prefixes: vec![vec![], vec![18, 21]],
+        frame,
+        producer_slot_lo: 32,
+        probe_count: 32,
+        amplitude: 1e-5,
     };
     let request = |plan: &RailCapturePlan| {
         let req = prepare_rail_capture(plan, dir).unwrap();
@@ -1220,16 +1378,23 @@ fn measured_reference_teardown_preserves_interior_rail_and_removes_final_residua
     plan.producer_checkpoint = "corrected".into();
     let witness = dir.join("exit.json");
     // No valid physical slot after the final consumer at L2.
-    assert!(materialize_reference_rail_teardown(&plan,dir,&witness,64).is_err());
+    assert!(materialize_reference_rail_teardown(&plan, dir, &witness, 64).is_err());
     assert!(!dir.join("corrected").exists());
-    plan.layer=1;
-    materialize_reference_rail_teardown(&plan,dir,&witness,64).unwrap();
+    plan.layer = 1;
+    materialize_reference_rail_teardown(&plan, dir, &witness, 64).unwrap();
     request(&plan);
     stock.action("capture_corrected", &[dir]);
-    let observed:RailConsumerWitness=serde_json::from_reader(std::fs::File::open(dir.join("interior.json")).unwrap()).unwrap();
-    let g=safetensors_surgeon::Qwen35GeometryWitness::read(&dir.join("corrected")).unwrap();
-    super::pin_intent::verify_measured_consumer(&dir.join("corrected"),dir,&observed,1,&g,96).unwrap();
+    let observed: RailConsumerWitness =
+        serde_json::from_reader(std::fs::File::open(dir.join("interior.json")).unwrap()).unwrap();
+    let g = safetensors_surgeon::Qwen35GeometryWitness::read(&dir.join("corrected")).unwrap();
+    super::pin_intent::verify_measured_consumer(&dir.join("corrected"), dir, &observed, 1, &g, 96)
+        .unwrap();
     stock.action("measure_teardown", &[dir]);
-    plan.layer=2;
-    assert!(prepare_rail_capture(&plan, dir).unwrap_err().to_string().contains("read window"));
+    plan.layer = 2;
+    assert!(
+        prepare_rail_capture(&plan, dir)
+            .unwrap_err()
+            .to_string()
+            .contains("read window")
+    );
 }

@@ -134,7 +134,7 @@ pub fn ensure_materialized_d1_bundle_for_flight(
 ) -> Result<PathBuf, GymError> {
     let bundle_dir = state.bundle_dir();
     if state.turn_records.is_empty() {
-        let paths = portia_compiler::inkling::resolve_d1_bundle_read_paths(&bundle_dir);
+        let paths = portia_compiler_inkling::resolve_d1_bundle_read_paths(&bundle_dir);
         if !paths.anchors_parquet.is_file() {
             return Err(GymError::Io(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -265,7 +265,7 @@ pub fn render_flight_ekg(
     relocated_source: Option<&Path>,
 ) -> Result<PathBuf, GymError> {
     let bundle_dir = ensure_materialized_d1_bundle_for_flight(state)?;
-    let pinned_bundle_dir = portia_compiler::inkling::resolve_d1_bundle_read_paths(&bundle_dir)
+    let pinned_bundle_dir = portia_compiler_inkling::resolve_d1_bundle_read_paths(&bundle_dir)
         .anchors_parquet
         .parent()
         .map_or_else(|| bundle_dir.clone(), Path::to_path_buf);

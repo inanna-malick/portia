@@ -183,7 +183,7 @@ pub fn xray_flight_at_turn<W: WorkerTransport + ?Sized>(
     } else {
         let bundle_dir = ensure_materialized_d1_bundle_for_flight(state)?;
         Some(
-            portia_compiler::inkling::resolve_d1_bundle_read_paths(&bundle_dir)
+            portia_compiler_inkling::resolve_d1_bundle_read_paths(&bundle_dir)
                 .anchors_parquet
                 .parent()
                 .map_or_else(|| bundle_dir.clone(), Path::to_path_buf),

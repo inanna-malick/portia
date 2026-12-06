@@ -1,6 +1,6 @@
 //! Pure-Rust (`faer` `fp64`) weight-space compiler suite for `thinkingmachines/Inkling-2-Mini` (`Inkling2Loop`).
 //!
-//! Modules (`8 <= 8` files):
+//! Modules (`9 <= 9` files):
 //! - [`alcove`]: Zero-widening in-place native MoE alcove compiler (`L20.e33`, `L21.e8`, `L22.e113` Creek-Tinkerer, and `L23.{4, 39, 56, 122}` Law-7 Biorthogonal Quartet) + `safetensors-surgeon` `InklingAlcovePatchPlan` bridge.
 //! - [`d1_bundle`]: Pure-Rust Apache Arrow/Parquet (`zstd`) + `safetensors` (`bf16`) `D1` bundle reader, writer, natural-key upserter, and `h0_pass` backfiller (`portia-exo-bundle-v2.3`).
 //! - [`jacobian`]: `BlockAttnRes` two-channel (`J_value + J_routing_tag`) single- and multi-query (`[3, d]` on Global `5, 11, 17, 23`) Jacobians, `collect_causal_downstream_queries`, dynamic top-$K$ RMS outlier discovery, `ShortConv` cursor precompensation (`(1 + w_conv[:, 3]) / sqrt(5)`), and `Coda` readout cotangents.
@@ -8,9 +8,11 @@
 //! - [`vocab_isa`]: Modula hypersphere ($S^{d-1}(1.0) \times S^{d-1}(\sqrt{d})$) multi-depth (`Turn 1 / 4 / 7+`) `15`-token Fisher ISA compiler (`< 200_058`, skipping `200_054`) with joint softmax partition conservation (`{200049, 200057}`).
 //! - [`recipe`]: Two-tier full-stack `Exo` `WireSiteCartridgeManifestJson` compiler (`L10..17` `[1, 1, 0]` Telegraph vs. `[0, 0, 1]` Readout + `L22/L23` Coda + `k_div` counterfactual sibling distillation) and `.safetensors` export plans.
 //! - [`skeleton`]: `~60 MB` `inkling_skeleton.safetensors` extractor, `safetensors` `mmap` reader, and `< 0.2s` `$0/hr` local CPU surgery verifier (`simulate_surgery_against_skeleton`).
+//! - [`export_planner`]: [`portia_arch::inkling::Inkling3dExportPlanner`] implementation (`NativeInkling3dExportPlanner`) that lowers a cartridge to a `safetensors-surgeon` `InklingMoEWidenPlan`, so `portia-compiler`'s 3D exporter holds the trait object instead of linking this crate.
 
 pub mod alcove;
 pub mod d1_bundle;
+pub mod export_planner;
 pub mod jacobian;
 pub mod recipe;
 pub mod router_and_diode;
@@ -19,18 +21,22 @@ pub mod staged;
 pub mod vocab_isa;
 
 pub use alcove::{
+    AlcoveHabitatPolicy, AlcoveRoomObligation, AlcoveRouterBiasGate,
+    CompiledBiorthogonalLayerAlcoves, DEFAULT_BEHAVIORAL_QUIET_ALCOVES,
+    DEFAULT_L23_GEODESIC_ANGLE_DEG, InklingAlcovePatchPlan, InklingAlcovePayload,
+    InklingDormantAlcoveSpec, L23_LAW7_QUARTET_ALCOVES, L23_LAW7_QUARTET_EXPERT_INDICES,
+    L23_SELF_VENTRILOQUISM_COPY_HEADS, L23AttentionGeodesicPatchSpec, L23CopyHeadAntitiltOptions,
+    L23GeodesicAntitiltReceipt, Law7BiorthogonalLayerAudit, MAX_L23_GEODESIC_ANGLE_DEG,
+    MIN_L23_GEODESIC_ANGLE_DEG, QuietAlcoveObligation, UPSTREAM_QUIET_ALCOVES, VerifiedQuietAlcove,
     build_inkling_alcove_patch_plan, build_inkling_alcove_patch_plan_with_l23_antitilt,
     compile_biorthogonal_layer_alcoves, compile_l23_geodesic_copy_head_antitilt,
-    compile_law7_l23_quartet, compile_upstream_quiet_alcoves, AlcoveHabitatPolicy,
-    AlcoveRoomObligation, AlcoveRouterBiasGate, CompiledBiorthogonalLayerAlcoves,
-    InklingAlcovePatchPlan, InklingAlcovePayload, InklingDormantAlcoveSpec,
-    L23AttentionGeodesicPatchSpec, L23CopyHeadAntitiltOptions, L23GeodesicAntitiltReceipt,
-    Law7BiorthogonalLayerAudit, QuietAlcoveObligation, VerifiedQuietAlcove,
-    DEFAULT_BEHAVIORAL_QUIET_ALCOVES, DEFAULT_L23_GEODESIC_ANGLE_DEG, L23_LAW7_QUARTET_ALCOVES,
-    L23_LAW7_QUARTET_EXPERT_INDICES, L23_SELF_VENTRILOQUISM_COPY_HEADS, MAX_L23_GEODESIC_ANGLE_DEG,
-    MIN_L23_GEODESIC_ANGLE_DEG, UPSTREAM_QUIET_ALCOVES,
+    compile_law7_l23_quartet, compile_upstream_quiet_alcoves,
 };
 pub use d1_bundle::{
+    D1_ALL_BUNDLE_ANCHOR_KINDS, D1_BUNDLE_SCHEMA_VERSION, D1_GENERATION_MANIFEST_FILENAME,
+    D1_PAD_EXPERT_ID_U8, D1_TOP_K_EXPERTS_FIXED_WIDTH, D1_VALID_ARMS, D1AppendBundleRequest,
+    D1AttnSpanRecord, D1CommittedAttemptSpan, D1ExpertFireRecord, D1GenerationManifest,
+    D1IncomingAnchor, D1IncomingAttnSpan, D1IncomingExpertFire, D1StatesTensors,
     append_or_upsert_d1_bundle, backfill_d1_h0_pass_parquet, d1_anchors_arrow_schema,
     d1_attn_spans_arrow_schema, d1_expert_fires_arrow_schema,
     install_verified_d1_generation_from_staging, load_hydrated_d1_bundle,
@@ -38,69 +44,66 @@ pub use d1_bundle::{
     normalize_d1_anchor_kind, normalize_d1_arm_name, pad_or_trim_top8, read_d1_anchors_parquet,
     read_d1_attn_spans_parquet, read_d1_expert_fires_parquet, resolve_d1_bundle_read_paths,
     validate_d1_bundle_dir, validate_zero_float_vector_columns, write_d1_bundle,
-    D1AppendBundleRequest, D1AttnSpanRecord, D1CommittedAttemptSpan, D1ExpertFireRecord,
-    D1GenerationManifest, D1IncomingAnchor, D1IncomingAttnSpan, D1IncomingExpertFire,
-    D1StatesTensors, D1_ALL_BUNDLE_ANCHOR_KINDS, D1_BUNDLE_SCHEMA_VERSION,
-    D1_GENERATION_MANIFEST_FILENAME, D1_PAD_EXPERT_ID_U8, D1_TOP_K_EXPERTS_FIXED_WIDTH,
-    D1_VALID_ARMS,
 };
+pub use export_planner::NativeInkling3dExportPlanner;
 pub use jacobian::{
-    block_attn_res_forward, block_attn_res_jacobian, block_attn_res_multi_query_forward,
+    BlockAttnResForwardResult, BlockAttnResJacobianResult, CodaReadoutOptions, CodaReadoutTarget,
+    InklingReaderQueryBank, MIN_STATIC_SCONV_CURSOR_GAIN, ShortConvWeights, block_attn_res_forward,
+    block_attn_res_jacobian, block_attn_res_multi_query_forward,
     block_attn_res_multi_query_jacobian, coda_direct_readout_forward, coda_h_final_cotangent,
     collect_causal_downstream_queries, compute_causal_site_readout_target,
     compute_coda_l23_readout_target, compute_sconv_wake_profile, discover_top_k_rms_outlier_coords,
     discover_top_k_rms_outlier_coords_with_eps, merge_outlier_coords_with_empirical,
     project_orthogonal_two_pass, softcapped_gate_fn, softcapped_swiglu, softcapped_up_fn,
     unweighted_rms_jacobian, unweighted_rms_jvp, unweighted_rms_norm, unweighted_rms_scale,
-    weighted_rms_norm, BlockAttnResForwardResult, BlockAttnResJacobianResult, CodaReadoutOptions,
-    CodaReadoutTarget, InklingReaderQueryBank, ShortConvWeights, MIN_STATIC_SCONV_CURSOR_GAIN,
+    weighted_rms_norm,
 };
 pub use recipe::{
+    CompiledD1AlcoveBundleOutput, CompiledD1BundleOutput, CompiledInklingFullStackManifest,
+    CorePassRegime, CounterfactualDistillationSplit, CounterfactualSiblingPair, D1AlcoveOptions,
+    D1AlcoveReadout, D1AlcoveSelection, D1AnchorRecord, D1BundleCompileOptions,
+    D1ReadoutCertificate, D1RouteScoreDomain, ExportBankSelection, FullStackSiteDisposition,
+    InklingExportGeometry, InklingExportOptions, InklingFullStackExoRecipe,
+    InklingFullStackSiteObligation, PASS_SCALE_READOUT_P3, PASS_SCALE_TELEGRAPH_P12,
     build_inkling_export_plan, compile_inkling_from_d1_bundle,
     compile_inkling_full_stack_exo_manifest, compile_quiet_alcoves_from_d1_bundle,
     d1_visit_step_to_site_and_disposition, distill_counterfactual_siblings_at_k_div,
-    first_token_divergence, CompiledD1AlcoveBundleOutput, CompiledD1BundleOutput,
-    CompiledInklingFullStackManifest, CorePassRegime, CounterfactualDistillationSplit,
-    CounterfactualSiblingPair, D1AlcoveOptions, D1AlcoveReadout, D1AlcoveSelection, D1AnchorRecord,
-    D1BundleCompileOptions, D1ReadoutCertificate, D1RouteScoreDomain, ExportBankSelection,
-    FullStackSiteDisposition, InklingExportGeometry, InklingExportOptions,
-    InklingFullStackExoRecipe, InklingFullStackSiteObligation, PASS_SCALE_READOUT_P3,
-    PASS_SCALE_TELEGRAPH_P12,
+    first_token_divergence,
 };
 pub use router_and_diode::{
+    CompiledInklingSlot, CompiledInklingSlotBundle, ConformalGuardAudit, ConformalRepoCvReport,
+    DEFAULT_CONFORMAL_ALPHA, DEFAULT_HIPPOCRATIC_KL_H_BUDGET_NATS, DeadlockedRouterBiasError,
+    DiodeTargets, EntropyWeightedKlReport, Gate1SlotDiagnostics, InklingRouterSimulation,
+    MAX_GATE1_CONFORMAL_ALPHA, QUIET_ALCOVE_BG_LOGIT_CEILING, RouterBiasAudit,
+    RouterSlotDisposition, SplitConformalThreshold, StaticRouterOptions, StaticRouterRowResult,
     audit_router_bias_candidate, compile_inkling_zener_diode_slot, compile_static_moe_router_row,
     evaluate_conformal_diode_repo_cv, evaluate_conformal_diode_repo_cv_with_midpoints,
     shannon_entropy_weighted_kl_from_logits, shannon_entropy_weighted_kl_from_probs,
     simulate_inkling_topk_router, split_spherical_subcones, verify_disjoint_repo_groups,
-    CompiledInklingSlot, CompiledInklingSlotBundle, ConformalGuardAudit, ConformalRepoCvReport,
-    DeadlockedRouterBiasError, DiodeTargets, EntropyWeightedKlReport, Gate1SlotDiagnostics,
-    InklingRouterSimulation, RouterBiasAudit, RouterSlotDisposition, SplitConformalThreshold,
-    StaticRouterOptions, StaticRouterRowResult, DEFAULT_CONFORMAL_ALPHA,
-    DEFAULT_HIPPOCRATIC_KL_H_BUDGET_NATS, MAX_GATE1_CONFORMAL_ALPHA, QUIET_ALCOVE_BG_LOGIT_CEILING,
 };
 pub use skeleton::{
-    canonicalize_skeleton_tensor_key, extract_inkling_skeleton, simulate_surgery_against_skeleton,
-    simulate_surgery_from_skeleton_path, HydratedInklingSkeleton, HydratedLabStatesBundle,
-    SkeletonExtractionReceipt, SkeletonKeyLayout, SkeletonSimulationReport,
-    SkeletonSiteAuditReport, SkeletonSiteAuditSpec, SkeletonSurgerySpec, SkeletonVocabMetadata,
-    DEFAULT_SKELETON_NULLSPACE_TOL, PORTIA_INKLING_SKELETON_SCHEMA_V1,
+    DEFAULT_SKELETON_NULLSPACE_TOL, HydratedInklingSkeleton, HydratedLabStatesBundle,
+    PORTIA_INKLING_SKELETON_SCHEMA_V1, SkeletonExtractionReceipt, SkeletonKeyLayout,
+    SkeletonSimulationReport, SkeletonSiteAuditReport, SkeletonSiteAuditSpec, SkeletonSurgerySpec,
+    SkeletonVocabMetadata, canonicalize_skeleton_tensor_key, extract_inkling_skeleton,
+    simulate_surgery_against_skeleton, simulate_surgery_from_skeleton_path,
 };
 pub use vocab_isa::{
+    ChannelSeparabilityReport, ExoIsaBoundsReport, INKLING_LOG_SCALE_FLOOR_KV_TOKENS,
+    IsaDepthBucket, MultiDepthVocabMetadata, SparseVocabTable, UNUSED_IN_BOUNDS_TOKEN_IDS,
+    VocabIsaCompileOptions, VocabIsaLgoCvReport, VocabRowSource,
     canonical_exo_isa_tokenizer_rewrite_specs, compile_channel_embed_row,
     compile_exo_isa_vocab_patches_multidepth, compile_role_envelope_vocab_patches,
     evaluate_exo_isa_unembed_lgo_cv, probe_h_final_channel_separability,
     project_embed_to_modula_sphere, project_unembed_to_unit_sphere, verify_exo_isa_in_bounds,
-    ChannelSeparabilityReport, ExoIsaBoundsReport, IsaDepthBucket, MultiDepthVocabMetadata,
-    SparseVocabTable, VocabIsaCompileOptions, VocabIsaLgoCvReport, VocabRowSource,
-    INKLING_LOG_SCALE_FLOOR_KV_TOKENS, UNUSED_IN_BOUNDS_TOKEN_IDS,
 };
 
 use faer::linalg::matmul::matmul;
 use faer::prelude::Solve;
 use faer::{Accum, Mat, Par};
 use portia_arch::wire::WireVocabChannelPatchJson;
-pub use portia_core::exo::INKLING_2_MINI_HIDDEN_SIZE;
 use portia_core::LayerIndex;
+pub use portia_core::exo::INKLING_2_MINI_HIDDEN_SIZE;
 use portia_numerics::{OrthonormalSubspace, StateMatrix};
 use serde::{Deserialize, Serialize};
 
@@ -149,8 +152,8 @@ impl OutlierMaskPolicy {
 }
 
 pub use portia_arch::inkling::{
-    hydrate_visit41_wire_spec_inline, read_visit41_basis_safetensors, InklingCheckpointConfig,
-    InklingCompilerError,
+    InklingCheckpointConfig, InklingCompilerError, hydrate_visit41_wire_spec_inline,
+    read_visit41_basis_safetensors,
 };
 
 /// One `SoftcappedSwiGLU` neuron slot inside an appended `Inkling2LoopSparseMoeBlock` expert.

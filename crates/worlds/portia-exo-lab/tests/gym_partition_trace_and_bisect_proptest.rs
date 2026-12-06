@@ -8,7 +8,7 @@
 //! - 1-RTT `GenerateDeflatedSiblings` (`mine_visit41_siblings_at_turn`) `.safetensors`
 //!   basis persistence, `k_div = first_diff(Pass, Fail)`, `FirstUnforcedLocus`, & `MissingVisit41Capture`.
 
-use portia_compiler::inkling::{EMPIRICAL_OUTLIER_COORDS, INKLING_HIDDEN_SIZE};
+use portia_compiler_inkling::{EMPIRICAL_OUTLIER_COORDS, INKLING_HIDDEN_SIZE};
 use portia_core::coords::CapturedLayerState;
 use portia_core::exo::{
     ExoChannel, ReplaySuffixSpan, SnapshotId, TmlReasoningEffort, TOK_CONTENT_THINKING,
@@ -317,7 +317,7 @@ impl WorkerTransport for GymMockWorker {
             self.turns.pop_front().expect("queued turn");
         let streamed_aid = if self.stream_d1_states {
             if let Some(ref st_path) = spec.states_safetensors_out {
-                use portia_compiler::inkling::d1_bundle::states_io::{
+                use portia_compiler_inkling::d1_bundle::states_io::{
                     write_states_safetensors_atomic, D1StatesTensors,
                 };
                 let d = v41_vec.len().max(1);
@@ -1399,7 +1399,7 @@ fn ad_hoc_bash_and_python_checks_do_not_verify_sibling_diffs() {
 
 #[tokio::test]
 async fn concurrent_gym_episodes_isolate_d1_staging_and_merge_out_of_order_without_interleaving() {
-    use portia_compiler::inkling::{load_hydrated_d1_bundle, D1StatesTensors};
+    use portia_compiler_inkling::{load_hydrated_d1_bundle, D1StatesTensors};
     use portia_exo::sandbox::{GuestExecPort, GuestOp, GuestOpReply};
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::sync::Notify;
@@ -1707,7 +1707,7 @@ async fn concurrent_gym_episodes_isolate_d1_staging_and_merge_out_of_order_witho
 
 #[tokio::test]
 async fn p0_1_and_p0_2_sibling_mining_sha_reprefill_fallback_and_fresh_vault_single_kdiv_rows() {
-    use portia_compiler::inkling::{
+    use portia_compiler_inkling::{
         compile_inkling_from_d1_bundle, load_hydrated_d1_bundle, D1BundleCompileOptions,
     };
     use portia_core::exo::{D1AnchorKind, D1ExperimentArm, TrajectoryRole};
@@ -2344,10 +2344,10 @@ fn b12_trace_bisect_keys_sqlite_jsonl_and_archives_by_attempt_id_and_rejects_amb
 #[tokio::test]
 async fn b2_b4_b12_per_anchor_telemetry_sqlite_d1_roundtrip_distinct_kdiv_guard_and_idempotent_publish_retry()
 {
-    use portia_compiler::inkling::d1_bundle::states_io::{
+    use portia_compiler_inkling::d1_bundle::states_io::{
         write_states_safetensors_atomic, D1StatesTensors,
     };
-    use portia_compiler::inkling::{
+    use portia_compiler_inkling::{
         load_hydrated_d1_bundle, read_d1_attn_spans_parquet, read_d1_expert_fires_parquet,
         resolve_d1_bundle_read_paths,
     };

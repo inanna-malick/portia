@@ -1,6 +1,6 @@
 //! Pure-Rust Apache Arrow/Parquet (`zstd`) + `safetensors` (`bf16`) `D1` bundle reader, writer,
 //! natural-key upserter, `h0_pass` backfiller, generational SHA-256 verifier, and zero-leak
-//! lock-table steward (`portia_compiler::inkling::d1_bundle`, `[R2-15]` & `[R2-30c]`).
+//! lock-table steward (`portia_compiler_inkling::d1_bundle`, `[R2-15]` & `[R2-30c]`).
 //!
 //! Submodules (`7 <= 8` `.rs` files):
 //! - [`lock`]: Zero-`Box::leak` thread-reentrant `Condvar` + `Weak` lock table paired with OS `.d1.lock` `flock`.

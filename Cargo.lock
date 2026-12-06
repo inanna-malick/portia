@@ -4020,6 +4020,7 @@ dependencies = [
  "hex",
  "parquet",
  "portia-compiler",
+ "portia-compiler-inkling",
  "portia-core",
  "portia-garak",
  "portia-rpc",
@@ -4072,6 +4073,7 @@ dependencies = [
 name = "portia-compiler-inkling"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "arrow-array",
  "arrow-schema",
  "faer",
@@ -4146,6 +4148,7 @@ dependencies = [
  "lark-bpe-proptest",
  "portia-arch",
  "portia-compiler",
+ "portia-compiler-inkling",
  "portia-core",
  "portia-exo",
  "portia-lab",

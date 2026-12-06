@@ -12,6 +12,7 @@ tui = ["dep:portia-tui"]
 portia-sql-types = { workspace = true, features = ["sql-parser"] }
 portia-core.workspace = true
 portia-compiler.workspace = true
+portia-compiler-inkling.workspace = true
 portia-garak.workspace = true
 portia-runtime.workspace = true
 portia-sql = { workspace = true, features = ["default"] }

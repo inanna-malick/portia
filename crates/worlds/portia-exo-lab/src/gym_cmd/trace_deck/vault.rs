@@ -14,7 +14,7 @@ pub fn append_mined_siblings_to_phenomenon_vault(
     phenomenon_tag: Option<&str>,
     mining: &SiblingMiningReceipt,
 ) -> Result<ParquetSafetensorsBundlePaths, GymError> {
-    use portia_compiler::inkling::{
+    use portia_compiler_inkling::{
         first_token_divergence, resolve_d1_bundle_read_paths, D1StatesTensors,
     };
     use portia_core::coords::RecurrentLoopTopology;
