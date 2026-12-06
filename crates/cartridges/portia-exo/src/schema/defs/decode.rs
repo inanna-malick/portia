@@ -295,5 +295,6 @@ pub(super) fn decode_subtask_strict(args: &Map<String, Value>) -> Result<Subtask
         boot_mode,
         owned_paths,
         contract,
+        effort: None,
     })
 }

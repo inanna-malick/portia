@@ -2,7 +2,7 @@
 //! (`ActorId`, `WorkspaceLease`, `OwnedPathSet`), recursive `Fork` / supervision contracts
 //! (`ForkBootMode`, `SubtaskSpec`), and typed tool request/outcome payloads.
 
-use portia_core::exo::{ExoChannel, ExoForkKind};
+use portia_core::exo::{ExoChannel, ExoForkKind, TmlReasoningEffort};
 use portia_core::relay::protocol::InklingExoIsaProtocol;
 use portia_core::{BoxedEnvError, EpisodeObservation, ExoRoleStance, ObservationWireChunk};
 use serde::{Deserialize, Serialize};
@@ -26,10 +26,38 @@ pub enum ForkBootMode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubtaskSpec {
     pub name: String,
+    #[serde(default)]
     pub role_stance: ExoRoleStance,
+    #[serde(default)]
     pub boot_mode: ForkBootMode,
     pub owned_paths: OwnedPathSet,
     pub contract: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<TmlReasoningEffort>,
+}
+
+impl SubtaskSpec {
+    /// Resolve the effective child [`TmlReasoningEffort`] for this subtask against `parent_effort`,
+    /// defaulting to `parent_effort` when `self.effort` is `None` and rejecting an explicit
+    /// `effort` override on [`ForkBootMode::CachedClone`] because `Thinking effort level:` is
+    /// fixed near Byte-0 of the cloned KV slot.
+    pub fn resolve_child_effort(
+        &self,
+        parent_effort: TmlReasoningEffort,
+    ) -> Result<TmlReasoningEffort, ModelVisibleToolError> {
+        match (&self.boot_mode, self.effort) {
+            (ForkBootMode::DoorwayFresh, Some(explicit)) => Ok(explicit),
+            (ForkBootMode::DoorwayFresh | ForkBootMode::CachedClone { .. }, None) => {
+                Ok(parent_effort)
+            }
+            (ForkBootMode::CachedClone { .. }, Some(explicit)) => {
+                Err(ModelVisibleToolError::CachedCloneEffortOverride {
+                    subtask: self.name.clone(),
+                    requested_effort: explicit,
+                })
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

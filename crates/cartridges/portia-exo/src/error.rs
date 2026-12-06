@@ -27,6 +27,13 @@ pub enum ModelVisibleToolError {
         tool: String,
         detail: String,
     },
+    #[error(
+        "fork subtask {subtask:?} cannot override thinking effort ({requested_effort}) on `cached_clone` because `Thinking effort level:` is fixed in the cloned Byte-0 KV prefix; omit `effort` or use `doorway_fresh`"
+    )]
+    CachedCloneEffortOverride {
+        subtask: String,
+        requested_effort: portia_core::exo::TmlReasoningEffort,
+    },
     #[error("path {path:?} lies outside actor workspace lease")]
     OutsideWorkspaceLease { path: String },
     #[error("invalid relative path: {0}")]

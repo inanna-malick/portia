@@ -6,6 +6,61 @@ use tree_sitter::{Language, Parser};
 const MAX_PARSE_BYTES: u64 = 2 << 20;
 const MAX_BREADCRUMB_BYTES: usize = 240;
 
+/// Maximum UTF-8 byte budget (`~15` BPE tokens) for a `1`-line `git diff @@`-style
+/// enclosing-scope header suffix on interior `Read` slices (`lo > 1`).
+pub const MAX_ENCLOSING_SCOPE_HEADER_BYTES: usize = 96;
+
+/// Canonical `git diff @@`-style header separator appended to `# path:lo-hi (of total)`
+/// when `lo > 1` and an enclosing declaration scope is inferred.
+pub const READ_SCOPE_HEADER_PREFIX: &str = " | in: ";
+
+/// Pure, zero-I/O `git diff @@`-style enclosing-scope extractor for interior `Read` slices.
+///
+/// Given `lines_before_lo` (`lines[..lo - 1]`, empty when `lo <= 1`) and workspace-relative
+/// `path`, returns a single-line enclosing class/impl/trait/struct/fn/def/func declaration
+/// signature (`<= MAX_ENCLOSING_SCOPE_HEADER_BYTES`, control-character-free) when `lo > 1`,
+/// or `None` when `lo <= 1` or no enclosing scope precedes `lo`.
+#[must_use]
+pub fn infer_enclosing_scope_header(lines_before_lo: &[&str], path: &str) -> Option<String> {
+    if lines_before_lo.is_empty() {
+        return None;
+    }
+    let _ = path;
+    for raw_line in lines_before_lo.iter().rev() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+            continue;
+        }
+        let is_decl = trimmed.starts_with("fn ")
+            || trimmed.starts_with("pub fn ")
+            || trimmed.starts_with("pub(crate) fn ")
+            || trimmed.starts_with("async fn ")
+            || trimmed.starts_with("pub async fn ")
+            || trimmed.starts_with("impl ")
+            || trimmed.starts_with("impl<")
+            || trimmed.starts_with("trait ")
+            || trimmed.starts_with("pub trait ")
+            || trimmed.starts_with("def ")
+            || trimmed.starts_with("async def ")
+            || trimmed.starts_with("class ")
+            || trimmed.starts_with("func ");
+        if !is_decl {
+            continue;
+        }
+        let clean: String = trimmed
+            .trim_end_matches(|ch: char| ch == '{' || ch == ':' || ch.is_ascii_whitespace())
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .collect();
+        if clean.is_empty() {
+            continue;
+        }
+        let bounded = super::truncate_utf8_prefix(&clean, MAX_ENCLOSING_SCOPE_HEADER_BYTES);
+        return Some(bounded.to_string());
+    }
+    None
+}
+
 pub(super) fn open(
     path: &Path,
     meta: &Metadata,

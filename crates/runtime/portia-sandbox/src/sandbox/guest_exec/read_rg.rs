@@ -20,6 +20,9 @@ use std::time::{Duration, Instant};
 mod page;
 mod scope;
 pub(crate) use page::render_read_page;
+pub use scope::{
+    infer_enclosing_scope_header, MAX_ENCLOSING_SCOPE_HEADER_BYTES, READ_SCOPE_HEADER_PREFIX,
+};
 
 const DEFAULT_READ_WINDOW_LINES: usize = 200;
 /// Hard per-observation payload cap (`32 KiB`, `~8k` BPE tokens max per tool turn).

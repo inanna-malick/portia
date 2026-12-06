@@ -23,6 +23,10 @@ pub const TURN_ID_SLUG_PATTERN: &str = r"^t(?:0|[1-9][0-9]*)$";
 /// Schema pattern tag identifying validated [`ActorId`] strings (`"root"` or `"impl/parser"`).
 pub const ACTOR_ID_PATTERN: &str = r"^[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*$";
 
+/// Schema pattern tag identifying `tml_v0` reasoning-effort presets (`none..xhigh`) or `[0, 1)` decimals.
+pub const REASONING_EFFORT_WIRE_PATTERN: &str =
+    r"^(?:none|minimal|low|medium|high|xhigh|xhigh099|max|0(?:\.[0-9]{1,3})?)$";
+
 /// Default `max_hits` when omitted in [`RgRequest`].
 pub const DEFAULT_RG_MAX_HITS: usize = 50;
 

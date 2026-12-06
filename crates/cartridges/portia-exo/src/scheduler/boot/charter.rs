@@ -27,6 +27,30 @@ pub struct DoorwayCharter {
     pub estimated_tokens: usize,
 }
 
+impl DoorwayCharter {
+    /// Homogeneous hylomorphism lifecycle directive replacing rigid 4-role job-caste banners.
+    #[must_use]
+    pub const fn hylo_phase_directive(
+        phase: portia_core::ExoHyloPhase,
+        has_writable_paths: bool,
+    ) -> &'static str {
+        if !has_writable_paths {
+            return "Lifecycle: Solo (verification-only lease; inspect, run checks/reproducers, and report findings without file writes).";
+        }
+        match phase {
+            portia_core::ExoHyloPhase::Unfold => {
+                "Lifecycle: Unfold (triage scope; solve directly within owned_paths or seal @scaffold interfaces and fork path-disjoint subproblems)."
+            }
+            portia_core::ExoHyloPhase::Solo => {
+                "Lifecycle: Solo (inspect, edit, verify, commit, or fork path-disjoint subproblems within owned_paths)."
+            }
+            portia_core::ExoHyloPhase::Merge => {
+                "Lifecycle: Merge (verify integrated child jj commits, resolve cross-module seams, and seal a green checkpoint)."
+            }
+        }
+    }
+}
+
 /// Exact-BPE subagent charter paired with optional oversized `@scaffold` diff body spilled to
 /// `.exo_spill/scaffold.diff`.
 #[derive(Debug, Clone, PartialEq, Eq)]

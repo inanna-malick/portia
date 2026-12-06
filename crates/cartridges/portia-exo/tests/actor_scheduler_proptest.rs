@@ -1236,6 +1236,7 @@ fn subtask(
         boot_mode,
         owned_paths,
         contract: contract.to_string(),
+        effort: None,
     }
 }
 
@@ -2835,6 +2836,7 @@ async fn lease_attenuation_enforces_subset_across_fork_kinds_and_msg_subagent_gr
                     boot_mode: ForkBootMode::DoorwayFresh,
                     owned_paths: owned_set(&["src/sub"]),
                     contract: "Work inside src/sub only.".to_string(),
+                    effort: None,
                 },
                 [SubtaskSpec {
                     name: "rev/audit".to_string(),
@@ -2842,6 +2844,7 @@ async fn lease_attenuation_enforces_subset_across_fork_kinds_and_msg_subagent_gr
                     boot_mode: ForkBootMode::DoorwayFresh,
                     owned_paths: owned_set(&[]),
                     contract: "Audit read-only.".to_string(),
+                    effort: None,
                 }],
             ),
         },
@@ -2864,6 +2867,7 @@ async fn lease_attenuation_enforces_subset_across_fork_kinds_and_msg_subagent_gr
                     boot_mode: ForkBootMode::DoorwayFresh,
                     owned_paths: owned_set(&["src/other"]),
                     contract: "Attempt out-of-lease fork.".to_string(),
+                    effort: None,
                 }),
             },
         );
@@ -3063,6 +3067,7 @@ async fn persisted_scheduler_tree_resumes_cleanly_across_fork_pause_with_live_ch
                     boot_mode: ForkBootMode::DoorwayFresh,
                     owned_paths: owned_set(&["src/a.py"]),
                     contract: "Set A = 1.".to_string(),
+                    effort: None,
                 },
                 [SubtaskSpec {
                     name: "impl/wb".to_string(),
@@ -3070,6 +3075,7 @@ async fn persisted_scheduler_tree_resumes_cleanly_across_fork_pause_with_live_ch
                     boot_mode: ForkBootMode::DoorwayFresh,
                     owned_paths: owned_set(&["src/b.py"]),
                     contract: "Set B = 2.".to_string(),
+                    effort: None,
                 }],
             ),
         },

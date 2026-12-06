@@ -28,8 +28,8 @@ use portia_core::machine::{ReplayFromSnapshotDemand, SpliceKvSlotDemand};
 use portia_core::relay::protocol::{ExoIsaTurnRequestSpec, InklingExoIsaProtocol};
 use portia_core::relay::CompletedRelayTurn;
 use portia_core::{
-    BoxedEnvError, CartridgeBank, CoalgebraDomainEnv, EpisodeObservation, ExoRoleStance,
-    TurnStepDisposition,
+    BoxedEnvError, CartridgeBank, CoalgebraDomainEnv, EpisodeObservation, ExoHyloPhase,
+    ExoRoleStance, TurnStepDisposition,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -199,6 +199,31 @@ impl portia_core::domain::epistemic::EpistemicEvidence for ExoEpistemicState {
 }
 
 impl ExoEpistemicState {
+    /// Derive the homogeneous recursive hylomorphism lifecycle phase (`Unfold` / `Solo` / `Merge`)
+    /// directly from topological child activity and `WorktreePosture`, avoiding rigid 4-role caste
+    /// locks and keeping persisted episode manifests backward-compatible.
+    #[must_use]
+    pub const fn hylo_phase(&self) -> ExoHyloPhase {
+        if matches!(self.posture, WorktreePosture::IntegrationUnverified) {
+            ExoHyloPhase::Merge
+        } else if self.active_children > 0 || self.has_suspended_children {
+            ExoHyloPhase::Unfold
+        } else if self.turns_elapsed == 0
+            && matches!(self.actor_role, ExoActorRole::RootSupervisor)
+            && matches!(self.posture, WorktreePosture::Clean)
+        {
+            ExoHyloPhase::Unfold
+        } else {
+            ExoHyloPhase::Solo
+        }
+    }
+
+    /// Dynamic `<|content_thinking|>` [`CartridgeBank`] projected from [`Self::hylo_phase`].
+    #[must_use]
+    pub const fn hylo_thinking_bank(&self) -> CartridgeBank {
+        self.hylo_phase().nominal_bank()
+    }
+
     /// True when `Respond` is epistemically admissible for `self` (`active_children == 0` and
     /// verified posture or eligible subagent completion).
     #[must_use]

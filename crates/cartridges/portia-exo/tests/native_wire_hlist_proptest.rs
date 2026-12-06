@@ -158,7 +158,7 @@ proptest! {
         let paths = if opt {vec![path.clone(), WorkspaceRelPath::root_dot()]} else {vec![]};
         let task = SubtaskSpec {name: "test_agent".into(), role_stance: ExoRoleStance::ALL[role],
             boot_mode: if opt {ForkBootMode::CachedClone {boot_trim_script: flag.then(|| format!("ctx.h2('Notes', {}).build()", serde_json::json!(arg)))}} else {ForkBootMode::DoorwayFresh},
-            owned_paths: if flag {OwnedPathSet::Prefixes([path.clone()].into_iter().collect())} else {OwnedPathSet::Unrestricted}, contract: raw.clone()};
+            owned_paths: if flag {OwnedPathSet::Prefixes([path.clone()].into_iter().collect())} else {OwnedPathSet::Unrestricted}, contract: raw.clone(), effort: None};
         let edit = SingleFileEdit {path: path.clone(), old: raw.clone(), new: format!("{raw}\n"), replace_all: flag};
         let calls = [
             ExoToolCall::Read(ReadRequest {spans: NonEmptyVec::from_head_tail(LineSpanSpec {path: path.clone(), lo: opt.then_some(index), hi: flag.then_some(index+1)}, [LineSpanSpec {path: WorkspaceRelPath::root_dot(), lo: None, hi: None}])}),

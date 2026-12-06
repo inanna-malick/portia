@@ -726,6 +726,7 @@ async fn live_non_nix_deepswe_docker_e2e_full_trajectory_and_verifier_gate() {
                         owned_paths: owned_prefixes(&["tests"]),
                         contract: "Write tests/test_exo_non_nix_probe.py verifying parse_boundary_params."
                             .to_string(),
+                        effort: None,
                     },
                     [SubtaskSpec {
                         name: "impl/probe".to_string(),
@@ -734,6 +735,7 @@ async fn live_non_nix_deepswe_docker_e2e_full_trajectory_and_verifier_gate() {
                         owned_paths: owned_prefixes(&["httpx/_exo_non_nix_probe.py"]),
                         contract: "Implement parse_boundary_params in httpx/_exo_non_nix_probe.py."
                             .to_string(),
+                        effort: None,
                     }],
                 ),
             },
