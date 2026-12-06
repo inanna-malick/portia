@@ -32,8 +32,83 @@ pub struct SubtaskSpec {
     pub boot_mode: ForkBootMode,
     pub owned_paths: OwnedPathSet,
     pub contract: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "subtask_effort_serde")]
     pub effort: Option<TmlReasoningEffort>,
+}
+
+/// Bijective `SubtaskSpec.effort` wire codec: `None` -> omitted/`null`, `Some(eff)` -> the
+/// `tml_v0` string leaf accepted by `REASONING_EFFORT_WIRE_PATTERN` (`"0"`, `"0.2"`, `"0.95"`),
+/// instead of the bare `MilliScalar` integer (`200`) that no `.lark` rule or strict decoder admits.
+mod subtask_effort_serde {
+    use portia_core::exo::TmlReasoningEffort;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    /// Canonical wire spelling: presets keep their decimal scalar (`"0"` for [`TmlReasoningEffort::NONE`]).
+    fn to_wire(effort: TmlReasoningEffort) -> String {
+        if effort == TmlReasoningEffort::NONE {
+            "0".to_string()
+        } else {
+            effort.to_string()
+        }
+    }
+
+    /// Preset label / `[0, 1)` decimal string / JSON float in `[0.0, 1.0)` / legacy `MilliScalar` `u16`.
+    fn from_wire<E: serde::de::Error>(raw: &serde_json::Value) -> Result<TmlReasoningEffort, E> {
+        const EXPECTED: &str =
+            "fork subtask effort must be a tml_v0 preset (none|minimal|low|medium|high|xhigh), a \
+             decimal string in [0, 1), a JSON float in [0.0, 1.0), or a legacy milli scalar in 0..1000";
+        match raw {
+            serde_json::Value::String(text) => TmlReasoningEffort::parse_preset_or_decimal(text)
+                .ok_or_else(|| {
+                    E::custom(format!("invalid fork subtask effort {text:?}; {EXPECTED}"))
+                }),
+            serde_json::Value::Number(num) => {
+                if let Some(milli) = num.as_u64() {
+                    // Legacy `MilliScalar` integer (`Some(LOW)` used to serialize as `200`).
+                    let milli = u16::try_from(milli)
+                        .ok()
+                        .and_then(TmlReasoningEffort::from_milli)
+                        .ok_or_else(|| {
+                            E::custom(format!("invalid fork subtask effort {milli}; {EXPECTED}"))
+                        })?;
+                    return Ok(milli);
+                }
+                let scalar = num
+                    .as_f64()
+                    .filter(|v| v.is_finite() && (0.0..1.0).contains(v))
+                    .ok_or_else(|| {
+                        E::custom(format!("invalid fork subtask effort {num}; {EXPECTED}"))
+                    })?;
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let rounded = (scalar * 1_000.0).round() as u16;
+                TmlReasoningEffort::from_milli(rounded)
+                    .ok_or_else(|| E::custom(format!("invalid fork subtask effort {num}; {EXPECTED}")))
+            }
+            other => Err(E::custom(format!(
+                "invalid fork subtask effort {other:?}; {EXPECTED}"
+            ))),
+        }
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        effort: &Option<TmlReasoningEffort>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match effort {
+            None => serializer.serialize_none(),
+            Some(eff) => serializer.serialize_str(&to_wire(*eff)),
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<TmlReasoningEffort>, D::Error> {
+        let raw = Option::<serde_json::Value>::deserialize(deserializer)?;
+        match raw {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(value) => from_wire(&value).map(Some),
+        }
+    }
 }
 
 impl SubtaskSpec {
@@ -304,5 +379,78 @@ impl EpisodeObservation<InklingExoIsaProtocol> for ExoToolOutcome {
         Ok(ObservationWireChunk::from_verbatim_envelope(
             self.format_plate24b_wire_envelope(TurnId(0), 0),
         ))
+    }
+}
+
+#[cfg(test)]
+mod subtask_effort_wire_tests {
+    use super::{ForkBootMode, OwnedPathSet, SubtaskSpec};
+    use crate::schema::defs::REASONING_EFFORT_WIRE_PATTERN;
+    use portia_core::exo::TmlReasoningEffort;
+    use portia_core::ExoRoleStance;
+
+    fn spec(effort: Option<TmlReasoningEffort>) -> SubtaskSpec {
+        SubtaskSpec {
+            name: "impl/effort".to_string(),
+            role_stance: ExoRoleStance::Implementer,
+            boot_mode: ForkBootMode::DoorwayFresh,
+            owned_paths: OwnedPathSet::Unrestricted,
+            contract: "round trip".to_string(),
+            effort,
+        }
+    }
+
+    /// `Serialize -> JSON -> Deserialize` stays bijective for every sampled effort and every wire
+    /// leaf matches [`REASONING_EFFORT_WIRE_PATTERN`] (no bare `MilliScalar` integer `200`).
+    #[test]
+    fn subtask_effort_serializes_as_schema_pattern_string_and_round_trips() {
+        let pattern = regex::Regex::new(REASONING_EFFORT_WIRE_PATTERN).expect("pattern");
+        let mut sampled = vec![None];
+        for milli in 0..1_000u16 {
+            sampled.push(Some(TmlReasoningEffort::from_milli(milli).expect("milli")));
+        }
+        for effort in sampled {
+            let original = spec(effort);
+            let value = serde_json::to_value(&original).expect("serialize spec");
+            match effort {
+                None => assert!(value.get("effort").is_none(), "None must be omitted: {value}"),
+                Some(_) => {
+                    let leaf = value
+                        .get("effort")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_else(|| panic!("effort must be a JSON string: {value}"));
+                    assert!(pattern.is_match(leaf), "{leaf:?} must match the wire pattern");
+                }
+            }
+            let decoded: SubtaskSpec = serde_json::from_value(value.clone()).expect("decode spec");
+            assert_eq!(decoded, original, "round trip drifted for {value}");
+        }
+        assert_eq!(
+            serde_json::to_value(spec(Some(TmlReasoningEffort::NONE))).expect("none wire")
+                ["effort"],
+            serde_json::json!("0"),
+            "`NONE` must serialize as the wire string \"0\""
+        );
+    }
+
+    /// Legacy `MilliScalar` integers and `[0, 1)` floats stay decodable alongside preset strings.
+    #[test]
+    fn subtask_effort_deserializes_legacy_int_float_and_preset_leaves() {
+        let decode = |leaf: serde_json::Value| -> Option<TmlReasoningEffort> {
+            let mut value = serde_json::to_value(spec(None)).expect("base spec");
+            value["effort"] = leaf;
+            serde_json::from_value::<SubtaskSpec>(value)
+                .expect("decodable effort leaf")
+                .effort
+        };
+        assert_eq!(decode(serde_json::json!(200)), Some(TmlReasoningEffort::LOW));
+        assert_eq!(decode(serde_json::json!(0.95)), Some(TmlReasoningEffort::from_milli(950).expect("m")));
+        assert_eq!(decode(serde_json::json!("0.95")), Some(TmlReasoningEffort::from_milli(950).expect("m")));
+        assert_eq!(decode(serde_json::json!("xhigh")), Some(TmlReasoningEffort::XHigh099));
+        assert_eq!(decode(serde_json::json!("0")), Some(TmlReasoningEffort::NONE));
+        assert_eq!(decode(serde_json::Value::Null), None);
+        let mut out_of_range = serde_json::to_value(spec(None)).expect("base spec");
+        out_of_range["effort"] = serde_json::json!(1_000);
+        assert!(serde_json::from_value::<SubtaskSpec>(out_of_range).is_err());
     }
 }

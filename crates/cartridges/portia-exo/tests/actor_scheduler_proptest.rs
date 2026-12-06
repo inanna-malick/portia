@@ -3938,15 +3938,28 @@ async fn cached_clone_effort_override_is_recoverable_with_zero_leaked_kv_slots()
     else {
         panic!("expected a turn record for the rejected fork");
     };
+    // The scripted turn reaches the scheduler as wire JSON, so `decode_subtask_strict` rejects the
+    // `cached_clone` + `effort` combination at the wire boundary (`ParseOnceAtDoor`) as a
+    // `CachedCloneEffortOverride`; direct struct-API callers surface `SupervisionRejected` instead.
     assert!(
         matches!(
+            &record.outcome,
+            portia_exo::ExoToolOutcome::ModelError {
+                channel: ExoChannel::Fork,
+                error: portia_exo::ModelVisibleToolError::CachedCloneEffortOverride {
+                    subtask,
+                    ..
+                },
+            } if subtask == "impl/clone"
+        ) || matches!(
             &record.outcome,
             portia_exo::ExoToolOutcome::ModelError {
                 channel: ExoChannel::Fork,
                 error: portia_exo::ModelVisibleToolError::SupervisionRejected { detail, .. },
             } if detail.contains("cannot override thinking effort")
         ),
-        "expected recoverable `SupervisionRejected` mentioning the effort override, got {:?}",
+        "expected recoverable `CachedCloneEffortOverride`/`SupervisionRejected` mentioning the effort \
+         override, got {:?}",
         record.outcome
     );
 }
