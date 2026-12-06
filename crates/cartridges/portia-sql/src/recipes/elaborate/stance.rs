@@ -3,6 +3,7 @@ use super::*;
 use portia_arch::ir_id::LocusId;
 use portia_arch::wire::{PinIntentSlot, PinIntentSpec, PinReadout, PulseDriver, RailInitPolicy};
 use portia_compiler::ir::{OrganRole, StageBand, StagePlacement};
+use portia_core::domain::epistemic::{CognitiveHabit, ThinkingSubcone};
 use portia_core::{LayerAttentionKind, MountPolicy, RecurrentLoopTopology, VisitStepIndex};
 
 /// One physical design for SQL decision and thought spans. Every target direction
@@ -90,6 +91,13 @@ fn fk_restrict_slot() -> PinIntentSlot {
 }
 
 impl SqlStanceRecipe {
+    pub const THINKING_CHOREOGRAPHY_SCOPE: &'static str = "thinking_choreography";
+    pub const INSPECT_BEFORE_COMMITTING_LEAF: &'static str = "inspect_before_committing";
+    pub const UNINSPECTED_SPECULATION_SENSOR_LEAF: &'static str =
+        "uninspected_speculation_sensor";
+    pub const POST_SETTLEMENT_CIRCULAR_SENSOR_LEAF: &'static str =
+        "post_settlement_circular_sensor";
+
     pub(super) fn from_checkpoint(
         topology: &portia_compiler::ir::PlanTopologyWitness,
         target: usize,
@@ -245,6 +253,37 @@ impl SqlStanceRecipe {
         span
     }
 
+    fn handoff_leaf(
+        &self,
+        id: u64,
+        name: &str,
+        pivot: LayerIndex,
+    ) -> Result<Circuit, V2CompilerError> {
+        let angle = ChordalAngleRad::new(SQL_ORIENT_MICROTURN_RAD);
+        let organ = if let Some(&rail_layer) = self.motor_rails.get(name) {
+            if !self.motor.band.steps().contains(&rail_layer.get()) {
+                return Err(invalid(format!(
+                    "registered thinking subcone motor {name} layer {} lies outside {}..={}",
+                    rail_layer.get(),
+                    self.motor.band.steps().start(),
+                    self.motor.band.steps().end()
+                )));
+            }
+            Organ::MarginAssist {
+                layer: rail_layer,
+                target_dir: Vec::new(),
+                angle,
+            }
+        } else {
+            Organ::ResidualRotation {
+                layer: pivot,
+                target_dir: Vec::new(),
+                angle,
+            }
+        };
+        Ok(locus(id).drives(organ).named(name))
+    }
+
     pub(super) fn thinking(&self) -> Result<Option<Circuit>, V2CompilerError> {
         let Some(_close) = self.thinking_close else {
             return Ok(None);
@@ -282,15 +321,58 @@ impl SqlStanceRecipe {
         // A whitening fragment is tied to a particular layer. Author the first
         // shared fit at the same checkpoint pivot as the quantitative recorder.
         let pivot = LayerIndex::new(*self.motor.band.steps().end());
-        for (i, (_, name)) in portia_core::domain::epistemic::CognitiveHabit::PRECOMMITMENT.iter().enumerate() {
+        for (i, (_, name)) in CognitiveHabit::PRECOMMITMENT.iter().enumerate() {
             entry.push(locus(THINKING + 20 + i as u64).drives(Organ::ResidualRotation {
                 layer: pivot, target_dir: Vec::new(), angle: ChordalAngleRad::new(SQL_ORIENT_MICROTURN_RAD),
             }).named(*name));
         }
+        entry.push(
+            locus(THINKING + 20 + CognitiveHabit::PRECOMMITMENT.len() as u64)
+                .drives(Organ::ResidualRotation {
+                    layer: pivot,
+                    target_dir: Vec::new(),
+                    angle: ChordalAngleRad::new(SQL_ORIENT_MICROTURN_RAD),
+                })
+                .named(Self::INSPECT_BEFORE_COMMITTING_LEAF),
+        );
         let precommitment = Circuit::all(entry).scoped("thinking_entry");
-        Ok(Some((precommitment & exit).mounted_on(HostSpan::new(
-            MountPolicy::DynamicBank(CartridgeBank::ThinkingStance),
-        ))))
+
+        let mut subcone_branches = Vec::new();
+        for (subcone, _) in ThinkingSubcone::ALL {
+            match subcone {
+                ThinkingSubcone::UninspectedSpeculationToScout => {
+                    debug_assert!(subcone.requires_active_steering());
+                    let sensor =
+                        self.reader(THINKING + 30, Self::UNINSPECTED_SPECULATION_SENSOR_LEAF);
+                    let scout_handoff =
+                        self.handoff_leaf(THINKING + 31, subcone.as_str(), pivot)?;
+                    subcone_branches.push(sensor >> scout_handoff);
+                }
+                ThinkingSubcone::FreshEvidenceHandsOff => {
+                    // Sub-cone B (`0.0` target rotation) intentionally allocates zero physical
+                    // write slots; `measure.rs` registers its hands-off guard duty so SOCP
+                    // background bounds reject any Sub-cone A/C fit that perturbs first-pass
+                    // reasoning over fresh `<tool_response>` evidence.
+                    debug_assert!(!subcone.requires_active_steering());
+                }
+                ThinkingSubcone::PostSettlementCircularHandoff => {
+                    debug_assert!(subcone.requires_active_steering());
+                    let sensor =
+                        self.reader(THINKING + 40, Self::POST_SETTLEMENT_CIRCULAR_SENSOR_LEAF);
+                    let circular_handoff =
+                        self.handoff_leaf(THINKING + 41, subcone.as_str(), pivot)?;
+                    subcone_branches.push(sensor >> circular_handoff);
+                }
+            }
+        }
+        let choreography =
+            Circuit::try_all(subcone_branches)?.scoped(Self::THINKING_CHOREOGRAPHY_SCOPE);
+
+        Ok(Some(
+            (precommitment & choreography & exit).mounted_on(HostSpan::new(
+                MountPolicy::DynamicBank(CartridgeBank::ThinkingStance),
+            )),
+        ))
     }
 
     pub(super) fn memory(&self) -> Option<Circuit> {
