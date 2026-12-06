@@ -322,6 +322,18 @@ impl WorkerTransport for ResumeProbeWorker {
             return Err(WorkerFatalError::ProtocolMismatch("no scripted turn".into()).into());
         }
         let mut out = self.scripted_turns.remove(0);
+        // A real worker stamps each span with the bank the request asked for; mirror that so a
+        // scripted `ExoRole` thinking body follows the hylo-phase projection of `role_stance_bank`.
+        for sp in &mut out.spans {
+            if matches!(sp.phase, RelayPhase::ThinkingBody | RelayPhase::TurnOpenPrefill) {
+                if matches!(sp.consumer_bank, CartridgeBank::ExoRole(_)) {
+                    sp.consumer_bank = spec.role_stance_bank;
+                }
+                if matches!(sp.producer_bank, Some(CartridgeBank::ExoRole(_))) {
+                    sp.producer_bank = Some(spec.role_stance_bank);
+                }
+            }
+        }
         let slot_name = spec
             .kv_slot
             .as_ref()

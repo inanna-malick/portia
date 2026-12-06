@@ -174,14 +174,27 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                 return Err(SchedulerError::DuplicateActor { actor: child_id });
             }
 
-            let attenuated = AttenuatedChildLease::for_fork_subtask(
-                parent_id,
-                &parent_lease,
-                parent_posture,
-                &child_id,
-                sub.role_stance,
-                &sub.owned_paths,
-            )?;
+            // `Reviewer` keeps its rigid `0`-owned-path caste; every other stance routes through
+            // the capability-governed `@scaffold` hylo lease so a zero-write-lease helper is
+            // admissible even while the parent posture is dirty.
+            let attenuated = if sub.role_stance == ExoRoleStance::Reviewer {
+                AttenuatedChildLease::for_fork_subtask(
+                    parent_id,
+                    &parent_lease,
+                    parent_posture,
+                    &child_id,
+                    sub.role_stance,
+                    &sub.owned_paths,
+                )?
+            } else {
+                AttenuatedChildLease::for_hylo_subtask(
+                    parent_id,
+                    &parent_lease,
+                    parent_posture,
+                    &child_id,
+                    &sub.owned_paths,
+                )?
+            };
             let runtime_lease = attenuated.into_lease();
             let trim = match &sub.boot_mode {
                 ForkBootMode::CachedClone { boot_trim_script: Some(script) } => {
@@ -191,8 +204,16 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                 }
                 ForkBootMode::CachedClone { boot_trim_script: None } | ForkBootMode::DoorwayFresh => None,
             };
+            // Resolve the child `effort` BEFORE any workspace spawn or KV slot mutation so a
+            // rejected `cached_clone` + explicit `effort` override leaks zero child KV slots.
+            let child_effort = sub
+                .resolve_child_effort(parent_effort)
+                .map_err(|source| SchedulerError::InvalidBootTrim {
+                    child: child_id.clone(),
+                    source,
+                })?;
             new_lease_list.push((child_id.clone(), runtime_lease.clone()));
-            planned_children.push((child_id, runtime_lease, sub, trim));
+            planned_children.push((child_id, runtime_lease, sub, trim, child_effort));
         }
 
         validate_disjoint_fork_leases(fork_req.kind, &existing_lease_list, &new_lease_list)?;
@@ -219,7 +240,9 @@ impl<P: GuestExecPort> ActorScheduler<P> {
         let mut spawned_labels = Vec::with_capacity(planned_children.len());
         let mut spawned_ids = Vec::with_capacity(planned_children.len());
 
-        for (idx, (child_id, child_lease, subtask, trim)) in planned_children.into_iter().enumerate() {
+        for (idx, (child_id, child_lease, subtask, trim, child_effort)) in
+            planned_children.into_iter().enumerate()
+        {
             let spawned_ws = self
                 .sandbox
                 .spawn_child_workspace(
@@ -250,7 +273,9 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                 )
                 .await?;
 
-            let (access_mode, initial_posture) = if subtask.role_stance == ExoRoleStance::Reviewer {
+            let capability_only_reader = subtask.role_stance == ExoRoleStance::Reviewer
+                || !child_lease.has_writable_paths();
+            let (access_mode, initial_posture) = if capability_only_reader {
                 self.sandbox
                     .set_actor_comparison_base(child_id.actor_id(), base_git_rev.clone())?;
                 self.sandbox
@@ -302,7 +327,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                         worker,
                         &child_slot,
                         &charter,
-                        parent_effort,
+                        child_effort,
                         subtask.role_stance,
                         access_mode,
                         initial_posture,
@@ -319,7 +344,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                         &mut self.sandbox,
                         &parent_slot,
                         parent_role_stance,
-                        parent_effort,
+                        child_effort,
                         &parent_clause_spans,
                         parent_pre_fork_snapshot,
                         &child_id,
@@ -342,7 +367,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             self.config
                 .configure_actor(&mut child_episode, child_id.actor_id(), self.base_seed);
             let _ = rut_cos_threshold;
-            if subtask.role_stance == ExoRoleStance::Reviewer && !parent_dirty_paths.is_empty() {
+            if capability_only_reader && !parent_dirty_paths.is_empty() {
                 child_episode.uncommitted_dirty_paths = parent_dirty_paths.clone();
                 child_episode.dirty_base_rev_short = parent_dirty_rev.clone();
             }
