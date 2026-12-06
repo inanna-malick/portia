@@ -424,8 +424,8 @@ class CrystalCompilerV2Tests(unittest.TestCase):
 
     def test_sql_recipe_and_legacy_capture_extractor(self) -> None:
         prog = build_sql_open_crystal_program(posture_only=False)
-        # Note `notice >> poise` expands Sub-cone A and cold Probe into 2 causal stages => 20 gestures.
-        self.assertEqual(len(prog.gestures), 20)
+        # Note `notice >> poise` expands Sub-cone A and cold Probe into 2 causal stages => 21 gestures.
+        self.assertEqual(len(prog.gestures), 21)
 
         synthetic_bundle = {
             "operational_tape": {

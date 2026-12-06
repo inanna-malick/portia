@@ -216,6 +216,23 @@ def build_sql_open_crystal_program(
         min_pos_rows=2,
     )
 
+    plan_read_parrot_cloak = poise(
+        "mode_plan_read_parrot_cloak",
+        plan_span("Read")
+        .when(visibility=("evidence_observed",))
+        .at(Interior(start_offset=1, end_trim=1, stride=6)),
+        ParrotGateCloakContrast(max_heads=3),
+        neg_focus=payload_span("Read"),
+        bg_focus=plan_span("Read")
+        .when(visibility=("partial_schema", "structure_disclosed"))
+        .at(Interior(start_offset=1, end_trim=1, stride=6)),
+        bank="ModePlan:Read",
+        placement=StageBand.LATE_ACTUATOR,
+        angle_rad=0.10,
+        max_subcones=1,
+        min_pos_rows=2,
+    )
+
     plan_close_program = CircuitProgram(
         tuple(
             poise(
@@ -256,6 +273,7 @@ def build_sql_open_crystal_program(
         & orient_blocked_hold
         & orient_mutation_write
         & plan_parrot_cloak
+        & plan_read_parrot_cloak
         & plan_close_program
         & payload_probe_anti_echo
     )

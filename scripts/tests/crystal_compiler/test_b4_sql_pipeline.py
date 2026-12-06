@@ -544,14 +544,20 @@ class SqlCrystalRungRecipeTests(unittest.TestCase):
         self.assertEqual((g_result.max_subcones, g_ask.max_subcones, g_write.max_subcones), (3, 3, 3))
 
         parrot_gestures = [g for g in p_r2.gestures if isinstance(g.contrast, ParrotGateCloakContrast)]
-        self.assertEqual(len(parrot_gestures), 1)
-        g_parrot = parrot_gestures[0]
-        assert isinstance(g_parrot.contrast, ParrotGateCloakContrast) and g_parrot.neg_focus is not None
-        self.assertEqual((g_parrot.bank, g_parrot.focus.bank_prefix, g_parrot.contrast.max_heads), ("ModePlan:Probe", "ModePlan:Probe", 3))
-        self.assertIsInstance(g_parrot.focus.cursor, (SpanStart, Interior))
-        self.assertEqual(set(g_parrot.focus.visibility), {"partial_schema", "structure_disclosed", "evidence_observed"})
-        self.assertEqual(g_parrot.neg_focus.bank_prefix, "ModePayload:Read")
-        self.assertIsInstance(g_parrot.neg_focus.cursor, (SpanStart, FirstUnforcedLocus))
+        self.assertEqual(len(parrot_gestures), 2)
+        self.assertEqual({g.bank for g in parrot_gestures}, {"ModePlan:Probe", "ModePlan:Read"})
+        for g_parrot in parrot_gestures:
+            assert isinstance(g_parrot.contrast, ParrotGateCloakContrast) and g_parrot.neg_focus is not None
+            self.assertEqual((g_parrot.focus.bank_prefix, g_parrot.contrast.max_heads), (g_parrot.bank, 3))
+            self.assertIsInstance(g_parrot.focus.cursor, (SpanStart, Interior))
+            self.assertEqual(g_parrot.neg_focus.bank_prefix, "ModePayload:Read")
+            self.assertIsInstance(g_parrot.neg_focus.cursor, (SpanStart, FirstUnforcedLocus))
+        parrot_by_name = {g.name: g for g in parrot_gestures}
+        self.assertEqual(
+            set(parrot_by_name["mode_plan_probe_parrot_cloak"].focus.visibility),
+            {"partial_schema", "structure_disclosed", "evidence_observed"},
+        )
+        self.assertEqual(parrot_by_name["mode_plan_read_parrot_cloak"].focus.visibility, ("evidence_observed",))
 
         self.assertTrue(any(g.bank.startswith("ModePlan") and isinstance(g.focus.cursor, PlanClose) for g in p_r2.gestures))
 
@@ -713,7 +719,7 @@ class SolverSchedulerDispatchAndGuardTests(unittest.TestCase):
         adapter = QwenArchAdapter()
         p_r3 = build_sql_open_crystal_program(rung="r3_with_nope")
         parrot_and_nope = type(p_r3)(
-            tuple(g for g in p_r3.gestures if isinstance(g.contrast, (ParrotGateCloakContrast, NopeBridgeContrast)))
+            tuple(g for g in p_r3.gestures if g.name in {"mode_plan_probe_parrot_cloak", "sql_schema_nope_bridge"})
         )
         self.assertEqual(len(parrot_and_nope.gestures), 2)
 

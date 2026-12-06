@@ -552,25 +552,6 @@ def _select_default_gqa_layer(layers: Any, geom: ModelGeometry) -> int:
     return gqa_idxs[-2] if (len(gqa_idxs) >= 2 and gqa_idxs[-1] == len(layers) - 1) else gqa_idxs[-1]
 
 
-def _rank_schema_copy_heads_for_bridge(
-    model: Any, geom: ModelGeometry, gqa_layer: int, x_ddl_pos: torch.Tensor
-) -> tuple[int, ...]:
-    _layers, _wq, _wk, wv, wo, gamma_in, _qn, _kn, hd, _rd, num_q_h, num_kv_h, _inter = _extract_gqa_components(
-        model, geom, gqa_layer
-    )
-    grp, d = num_q_h // num_kv_h, geom.d_model
-    x_ddl_u = F.normalize(x_ddl_pos.detach().cpu().double(), dim=-1, eps=1e-12)
-    scored: list[tuple[float, int]] = []
-    for h in range(num_q_h):
-        wv_s = wv[(h // grp) * hd : (h // grp + 1) * hd] * gamma_in.unsqueeze(0)
-        wo_h = wo[:, h * hd : (h + 1) * hd]
-        tr_term = 0.5 * float((wo_h.T * wv_s).sum().item()) / float(d)
-        act_term = 0.5 * float((x_ddl_u * ((x_ddl_u @ wv_s.T) @ wo_h.T)).sum(dim=-1).mean().item())
-        scored.append((tr_term + act_term, -h))
-    scored.sort(reverse=True)
-    return tuple(int(-neg_h) for _, neg_h in scored)
-
-
 def _filter_non_colliding_off_rows(cands: list[torch.Tensor], protected: torch.Tensor, d: int) -> torch.Tensor:
     if not cands:
         return torch.zeros((0, d), dtype=torch.float32)
@@ -740,12 +721,12 @@ def fit_qwen_nope_schema_bridge(
     )
 
     v_forb = geom.w_u_top_basis if geom.w_u_top_basis.numel() > 0 else None
-    ranked_heads = _rank_schema_copy_heads_for_bridge(
-        model, geom, eff_gqa, torch.stack([p.x_ddl_pos for p in fit_pairs], dim=0)
+    ranked_heads = tuple(
+        rank_qwen_passthrough_copy_heads(model, geom, eff_gqa, max_heads=max(1, int(geom.num_attention_heads or 8)))
     )
     head_schedules: list[tuple[int, ...] | None] = [
+        *(ranked_heads[:k_h] for k_h in range(min(3, len(ranked_heads)), 0, -1)),
         None,
-        *(ranked_heads[:k_h] for k_h in range(min(3, len(ranked_heads) - 1), 0, -1)),
     ]
 
     receipt = None
@@ -759,8 +740,6 @@ def fit_qwen_nope_schema_bridge(
             break
         except ValueError as exc:
             last_err = exc
-            if "Nullspace dimension" not in str(exc):
-                raise
     if receipt is None:
         assert last_err is not None
         raise last_err
@@ -777,6 +756,7 @@ def fit_qwen_nope_schema_bridge(
         "wv_leak_max": float(receipt.wv_leak_max),
         "q_gate_leak_max": float(receipt.q_gate_leak_max),
         "forb_leak_max": float(receipt.forb_leak_max),
+        "wu_nullspace_leak": float(receipt.forb_leak_max),
     }
     if receipt.guard_margins is not None:
         metrics["guard_margin_before"] = float(receipt.guard_margins[0])

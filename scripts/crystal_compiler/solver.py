@@ -255,7 +255,12 @@ def compile_crystal_program(
             if geom.family != "qwen_hybrid":
                 scorecards.append(_empty_scorecard(g, default_site_key, "omitted_unsupported_family", item))
                 continue
-            if (nope_res := fit_qwen_nope_schema_bridge(model, geom, tapes, gqa_layer=None, rank_r=g.contrast.rank_r, batch_size=min(batch_size, 8))) is None:
+            try:
+                nope_res = fit_qwen_nope_schema_bridge(model, geom, tapes, gqa_layer=None, rank_r=g.contrast.rank_r, batch_size=min(batch_size, 8))
+            except ValueError:
+                scorecards.append(_empty_scorecard(g, default_site_key, "omitted_relational_guard", item))
+                continue
+            if nope_res is None:
                 scorecards.append(_empty_scorecard(g, default_site_key, "omitted_insufficient_support", item))
                 continue
             ddl_blk, qry_blk, nope_m = nope_res
