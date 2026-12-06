@@ -4,7 +4,9 @@ from __future__ import annotations
 from collections import defaultdict
 from contextlib import ExitStack
 from dataclasses import dataclass
+import gc
 import os
+import traceback
 
 import torch
 
@@ -17,12 +19,65 @@ from .suffix_replay import replay_actuator_suffix
 
 
 STAGE_BANK_ARITHMETIC = "physical_single_rounding_v1"
+_LOW_VRAM_THRESHOLD_BYTES = 20 * (1024 ** 3)
+_LOW_VRAM_MAX_BATCH_TOKENS = 8192
+_OOM_EXCEPTION_TYPES = tuple(
+    dict.fromkeys(
+        exc_type
+        for exc_type in (
+            getattr(torch, "OutOfMemoryError", None),
+            getattr(torch.cuda, "OutOfMemoryError", None),
+        )
+        if isinstance(exc_type, type) and issubclass(exc_type, BaseException)
+    )
+)
+
+
+def _cuda_total_memory_bytes(device: torch.device) -> int | None:
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return None
+    try:
+        index = torch.cuda.current_device() if device.index is None else device.index
+        return int(torch.cuda.get_device_properties(index).total_memory)
+    except Exception:
+        return None
+
+
+def _max_batch_tokens_for_device(device: torch.device) -> int | None:
+    total_bytes = _cuda_total_memory_bytes(device)
+    if total_bytes is not None and total_bytes < _LOW_VRAM_THRESHOLD_BYTES:
+        return _LOW_VRAM_MAX_BATCH_TOKENS
+    return None
+
+
+def _is_cuda_oom(exc: BaseException, device: torch.device) -> bool:
+    if _OOM_EXCEPTION_TYPES and isinstance(exc, _OOM_EXCEPTION_TYPES):
+        return True
+    if isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower():
+        return device.type == "cuda" or "cuda" in str(exc).lower()
+    return False
+
+
+def _release_cuda_cache(device: torch.device) -> None:
+    gc.collect()
+    if not torch.cuda.is_available():
+        return
+    if device.type == "cuda" and device.index is not None:
+        with torch.cuda.device(device):
+            torch.cuda.empty_cache()
+    else:
+        torch.cuda.empty_cache()
 
 
 def resolve_stage_batch_size(device: torch.device) -> int:
     raw = os.environ.get("PORTIA_STAGE_BATCH_SIZE", "").strip()
     if not raw:
-        return 32 if device.type == "cuda" else 16
+        if device.type == "cuda":
+            total_bytes = _cuda_total_memory_bytes(device)
+            if total_bytes is not None and total_bytes < _LOW_VRAM_THRESHOLD_BYTES:
+                return 16
+            return 32
+        return 16
     try:
         value = int(raw)
     except ValueError as exc:
@@ -238,72 +293,77 @@ def capture_receivers_batched(
     decoder = model.base_model
     bank_to_col = {name: i for i, name in enumerate(plan.mux_bank_names)}
     routing = (None, frozenset())
-    with physical_bank_projections(layers, plan.layer_bank_specs, lambda: routing):
-        for start in range(0, len(groups), batch_size):
-            batch_items = groups[start : start + batch_size]
-            bsz = len(batch_items)
-            t_max = batch_items[0].total_tokens
-            t_min = batch_items[-1].total_tokens
-            cursors_list = [item.total_tokens - 1 for item in batch_items]
+    max_batch_tokens = _max_batch_tokens_for_device(device)
 
-            if t_min == t_max:
-                inp_dev = torch.tensor([item.flat_tokens for item in batch_items], dtype=torch.long, device=device)
-                amask_dev = None
-                pos_dev = None
-            else:
-                inp_cpu = torch.zeros((bsz, t_max), dtype=torch.long)
-                amask_cpu = torch.zeros((bsz, t_max), dtype=torch.long)
-                for b, item in enumerate(batch_items):
-                    slen = item.total_tokens
-                    inp_cpu[b, :slen] = torch.tensor(item.flat_tokens, dtype=torch.long)
-                    amask_cpu[b, :slen] = 1
-                inp_dev = inp_cpu.to(device=device)
-                amask_dev = amask_cpu.to(device=device)
-                pos_dev = torch.arange(t_max, device=device, dtype=torch.long).unsqueeze(0).expand(bsz, t_max)
+    def run_slice(batch_items: list[_ScheduleGroup]) -> dict:
+        nonlocal routing
+        bsz = len(batch_items)
+        t_max = batch_items[0].total_tokens
+        t_min = batch_items[-1].total_tokens
+        cursors_list = [item.total_tokens - 1 for item in batch_items]
 
-            if bank_to_col:
-                ids = torch.full((bsz, t_max), -1, dtype=torch.int32)
-                present_cols: set[int] = set()
-                for b, item in enumerate(batch_items):
-                    pos_cursor = 0
-                    for actual_bank, tids in item.exec_spans:
-                        span_len = len(tids)
-                        col = bank_to_col.get(actual_bank)
-                        if col is not None:
-                            ids[b, pos_cursor : pos_cursor + span_len] = col
-                            present_cols.add(col)
-                        pos_cursor += span_len
-                routing = (ids.to(device=device), frozenset(present_cols))
+        if t_min == t_max:
+            inp_dev = torch.tensor([item.flat_tokens for item in batch_items], dtype=torch.long, device=device)
+            amask_dev = None
+            pos_dev = None
+        else:
+            inp_cpu = torch.zeros((bsz, t_max), dtype=torch.long)
+            amask_cpu = torch.zeros((bsz, t_max), dtype=torch.long)
+            for b, item in enumerate(batch_items):
+                slen = item.total_tokens
+                inp_cpu[b, :slen] = torch.tensor(item.flat_tokens, dtype=torch.long)
+                amask_cpu[b, :slen] = 1
+            inp_dev = inp_cpu.to(device=device)
+            amask_dev = amask_cpu.to(device=device)
+            pos_dev = torch.arange(t_max, device=device, dtype=torch.long).unsqueeze(0).expand(bsz, t_max)
 
-            batch_hooks = sorted({hk for item in batch_items for hk in item.wanted_hooks})
-            latest: dict[tuple[int, str], torch.Tensor] = {}
-            batch_rows = torch.arange(bsz, device=device, dtype=torch.long)
-            cursors_dev = torch.tensor(cursors_list, device=device, dtype=torch.long)
+        if bank_to_col:
+            ids = torch.full((bsz, t_max), -1, dtype=torch.int32)
+            present_cols: set[int] = set()
+            for b, item in enumerate(batch_items):
+                pos_cursor = 0
+                for actual_bank, tids in item.exec_spans:
+                    span_len = len(tids)
+                    col = bank_to_col.get(actual_bank)
+                    if col is not None:
+                        ids[b, pos_cursor : pos_cursor + span_len] = col
+                        present_cols.add(col)
+                    pos_cursor += span_len
+            routing = (ids.to(device=device), frozenset(present_cols))
+        else:
+            routing = (None, frozenset())
 
-            def run_decoder():
-                return decoder(input_ids=inp_dev, attention_mask=amask_dev, position_ids=pos_dev, use_cache=False)
+        batch_hooks = sorted({hk for item in batch_items for hk in item.wanted_hooks})
+        latest: dict[tuple[int, str], torch.Tensor] = {}
+        stage_rows: dict = {}
+        batch_rows = torch.arange(bsz, device=device, dtype=torch.long)
+        cursors_dev = torch.tensor(cursors_list, device=device, dtype=torch.long)
 
-            logit_lanes = [b for b, item in enumerate(batch_items) if item.need_logits]
-            logit_cursors = [cursors_list[b] for b in logit_lanes]
-            token_ids = contrast_token_ids(
-                spec for b in logit_lanes for idx in batch_items[b].member_indices for spec in contrasts[idx]
-            )
+        def run_decoder():
+            return decoder(input_ids=inp_dev, attention_mask=amask_dev, position_ids=pos_dev, use_cache=False)
 
-            def record_logits(arm, out):
-                if not logit_lanes:
-                    return
-                cursor_hidden = out.last_hidden_state[logit_lanes, logit_cursors]
-                cursor_logits = project_cursor_logits(model.lm_head, cursor_hidden, token_ids)
-                for k, b in enumerate(logit_lanes):
-                    for idx in batch_items[b].member_indices:
-                        for spec in contrasts[idx]:
-                            name = spec["tensor"]
-                            key = (idx, name) if arm is None else (idx, arm, name)
-                            rows[key] = cursor_logits.margin(k, spec)
+        logit_lanes = [b for b, item in enumerate(batch_items) if item.need_logits]
+        logit_cursors = [cursors_list[b] for b in logit_lanes]
+        token_ids = contrast_token_ids(
+            spec for b in logit_lanes for idx in batch_items[b].member_indices for spec in contrasts[idx]
+        )
 
+        def record_logits(arm, out):
+            if not logit_lanes:
+                return
+            cursor_hidden = out.last_hidden_state[logit_lanes, logit_cursors]
+            cursor_logits = project_cursor_logits(model.lm_head, cursor_hidden, token_ids)
+            for k, b in enumerate(logit_lanes):
+                for idx in batch_items[b].member_indices:
+                    for spec in contrasts[idx]:
+                        name = spec["tensor"]
+                        key = (idx, name) if arm is None else (idx, arm, name)
+                        stage_rows[key] = cursor_logits.margin(k, spec)
+
+        try:
             if actuator_turns is not None:
                 replay_actuator_suffix(layers, run_decoder, cursors_list, actuator_turns, record_logits)
-                continue
+                return stage_rows
 
             def store(key, value):
                 if (
@@ -345,6 +405,7 @@ def capture_receivers_batched(
                 raise ValueError("forward did not consume the registered bank and receiver hooks")
 
             record_logits(None, out)
+            del out
 
             for b, item in enumerate(batch_items):
                 for idx in item.member_indices:
@@ -352,6 +413,41 @@ def capture_receivers_batched(
                         row = latest[key][b]
                         if not row.numel() or not torch.isfinite(row).all().item():
                             raise ValueError(f"nonfinite or empty receiver {key}")
-                        rows[idx, key] = row.to(device="cpu", dtype=torch.float64)
+                        stage_rows[idx, key] = row.to(device="cpu", dtype=torch.float64)
+            return stage_rows
+        finally:
+            latest.clear()
+            routing = (None, frozenset())
+
+    effective_batch_size = max(1, batch_size)
+    with physical_bank_projections(layers, plan.layer_bank_specs, lambda: routing):
+        start = 0
+        while start < len(groups):
+            t_max = groups[start].total_tokens
+            chunk_cap = effective_batch_size
+            if max_batch_tokens is not None and t_max > 0:
+                chunk_cap = min(chunk_cap, max(1, max_batch_tokens // t_max))
+            current_batch_len = min(chunk_cap, len(groups) - start)
+
+            while True:
+                oom_backoff = False
+                try:
+                    stage_rows = run_slice(groups[start : start + current_batch_len])
+                except BaseException as exc:
+                    if current_batch_len > 1 and _is_cuda_oom(exc, device):
+                        oom_backoff = True
+                        if exc.__traceback__ is not None:
+                            traceback.clear_frames(exc.__traceback__)
+                    else:
+                        raise
+                if not oom_backoff:
+                    break
+                _release_cuda_cache(device)
+                current_batch_len = max(1, current_batch_len // 2)
+                effective_batch_size = min(effective_batch_size, current_batch_len)
+
+            rows.update(stage_rows)
+            del stage_rows
+            start += current_batch_len
 
     return True

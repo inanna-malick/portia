@@ -967,6 +967,202 @@ class StageForwardTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "PORTIA_STAGE_BATCH_SIZE"):
                     capture_receivers(self.model, lambda _: "Base", fields, self.histories)
 
+    def test_stage_forward_oom_backoff_matches_b1_without_stale_hook_pollution(self):
+        from mech_interp.circuit_gpu_fitter.stage_forward import batch as stage_batch
+        from mech_interp.circuit_gpu_fitter.stage_forward.hooks import capture_actuator_arms
+        from mech_interp.circuit_gpu_fitter.stage_forward.mount import StageBankSwitch
+        from mech_interp.circuit_gpu_fitter.stage_forward.suffix_replay import ActuatorTurns
+        from mech_interp.circuit_gpu_fitter.worker import ResidentCheckpoint
+
+        self.addCleanup(torch.set_num_threads, torch.get_num_threads())
+        torch.set_num_threads(1)
+
+        env_probe = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import os, sys; "
+                    "import mech_interp.circuit_gpu_fitter.__main__; "
+                    "print(os.environ.get('PYTORCH_CUDA_ALLOC_CONF', ''))"
+                ),
+            ],
+            env={k: v for k, v in os.environ.items() if k != "PYTORCH_CUDA_ALLOC_CONF"},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(env_probe.stdout.strip(), "expandable_segments:True")
+
+        histories = [
+            history(
+                f"oom_{idx}",
+                [
+                    ("ThinkingStance", [2 + (idx % 5), 3 + ((idx + 1) % 5)]),
+                    ("Base", [4 + (idx % 7), 5 + ((idx + 2) % 7)]),
+                ]
+                if idx % 2 == 0
+                else [
+                    ("Base", [2 + (idx % 5), 3 + ((idx + 1) % 5), 4 + (idx % 7), 5 + ((idx + 2) % 7)]),
+                ],
+            )
+            for idx in range(8)
+        ]
+        all_indices = list(range(len(histories)))
+        inputs = [
+            receiver("l0_pre_mlp", 0, "pre_mlp_normalized", all_indices),
+            receiver("l0_post", 0, "resid_post", all_indices),
+            receiver("l1_after_attn", 1, "residual_after_attention", all_indices),
+            receiver("l1_post", 1, "resid_post", all_indices),
+        ]
+        contrasts = [
+            {"tensor": "readout", "promote": [3, 5, 7], "suppress": [4, 6], "history_indices": [7, 0, 3, 5, 2, 0]},
+            *[
+                {"tensor": f"logit_{tok}", "promote": [tok], "suppress": [0], "history_indices": all_indices}
+                for tok in range(1, 9)
+            ],
+        ]
+        executable = self.executable(self.manifest)
+        req = {
+            **self.request(self.source_sha, executable),
+            "histories": histories,
+            "inputs": inputs,
+            "logit_contrasts": contrasts,
+        }
+        req_path = self.root / "oom_request.json"
+        b1_resp_path = self.root / "oom_b1_result.json"
+        backoff_resp_path = self.root / "oom_backoff_result.json"
+        req_path.write_text(json.dumps(req))
+
+        resident = ResidentCheckpoint()
+        with (
+            mock.patch("mech_interp.circuit_gpu_fitter.stage_forward._executable_fingerprint", side_effect=self.executable),
+            mock.patch.dict(os.environ, {"PORTIA_STAGE_BATCH_SIZE": "1"}),
+        ):
+            b1_res = measure_stage(req_path, b1_resp_path, checkpoint_path=self.ckpt, device="cpu", resident=resident)
+
+        loaded_model = resident._loaded.model
+        decoder_cls = type(loaded_model.base_model)
+        attn_cls = type(loaded_model.base_model.layers[1].self_attn)
+        orig_decoder_fwd = decoder_cls.forward
+        orig_attn_fwd = attn_cls.forward
+        attempted_batches: list[int] = []
+        layer0_fires: list[int] = []
+        l1_attn_mod = loaded_model.base_model.layers[1].self_attn
+
+        def wrapped_decoder_forward(self_dec, *args, **kwargs):
+            ids = args[0] if args else kwargs["input_ids"]
+            attempted_batches.append(int(ids.shape[0]))
+            return orig_decoder_fwd(self_dec, *args, **kwargs)
+
+        def oom_mid_forward_attn(self_attn, hidden_states, *args, **kwargs):
+            if self_attn is l1_attn_mod and hidden_states.shape[0] > 2:
+                # Layer 0 hooks have already fired and written partial buffers in this forward pass.
+                layer0_fires.append(int(hidden_states.shape[0]))
+                raise torch.cuda.OutOfMemoryError("CUDA out of memory")
+            return orig_attn_fwd(self_attn, hidden_states, *args, **kwargs)
+
+        empty_cache_calls: list[int] = []
+        with (
+            mock.patch("mech_interp.circuit_gpu_fitter.stage_forward._executable_fingerprint", side_effect=self.executable),
+            mock.patch.dict(os.environ, {"PORTIA_STAGE_BATCH_SIZE": "16"}),
+            mock.patch.object(decoder_cls, "forward", wrapped_decoder_forward),
+            mock.patch.object(attn_cls, "forward", oom_mid_forward_attn),
+            mock.patch.object(torch.cuda, "is_available", return_value=True),
+            mock.patch.object(torch.cuda, "empty_cache", side_effect=lambda: empty_cache_calls.append(1)),
+        ):
+            backoff_res = measure_stage(
+                req_path, backoff_resp_path, checkpoint_path=self.ckpt, device="cpu", resident=resident
+            )
+
+        self.assertEqual(attempted_batches, [8, 4, 2, 2, 2, 2])
+        self.assertEqual(layer0_fires, [8, 4])
+        self.assertEqual(len(empty_cache_calls), 2)
+        self.assertEqual(backoff_res["histories"], b1_res["histories"])
+        self.assertEqual(backoff_res["mount"], b1_res["mount"])
+        self.assertEqual(backoff_res["sidecar"]["sha256"], b1_res["sidecar"]["sha256"])
+
+        b1_tensors = load_file(self.root / b1_res["sidecar"]["path"])
+        backoff_tensors = load_file(self.root / backoff_res["sidecar"]["path"])
+        self.assertEqual(set(backoff_tensors), set(b1_tensors))
+        for name, expected in b1_tensors.items():
+            self.assertTrue(torch.equal(backoff_tensors[name], expected), f"mismatch on {name}")
+
+        for module in loaded_model.modules():
+            self.assertFalse(module._forward_hooks)
+            self.assertFalse(module._forward_pre_hooks)
+            self.assertNotIn("forward", vars(module))
+
+        # Verify actuator suffix replay also backs off cleanly if OOM hits on an upper-block suffix arm.
+        act_histories = [{**deepcopy(h), "role": "positive"} for h in histories[:4]]
+        act_contrast = {"tensor": "margin", "promote": [3, 5], "suppress": [4], "history_indices": [3, 0, 2, 1]}
+        turns = ActuatorTurns(0, lambda row, sham: row + (0.25 if sham else -0.25))
+        switch = StageBankSwitch(lambda bank: bank, lambda bank: bank, {})
+        with mock.patch.dict(os.environ, {"PORTIA_STAGE_BATCH_SIZE": "1"}):
+            act_obs_b1, act_arms_b1 = capture_actuator_arms(loaded_model, switch, act_histories, act_contrast, turns)
+
+        suffix_calls: list[int] = []
+
+        def oom_on_suffix_turn(self_dec, *args, **kwargs):
+            ids = args[0] if args else kwargs["input_ids"]
+            bsz = int(ids.shape[0])
+            suffix_calls.append(bsz)
+            # Let the stock arm succeed at B=4, then OOM on the rotated suffix arm whenever B > 2.
+            if bsz > 2 and suffix_calls.count(bsz) >= 2:
+                raise torch.cuda.OutOfMemoryError("CUDA out of memory")
+            return orig_decoder_fwd(self_dec, *args, **kwargs)
+
+        with (
+            mock.patch.dict(os.environ, {"PORTIA_STAGE_BATCH_SIZE": "8"}),
+            mock.patch.object(decoder_cls, "forward", oom_on_suffix_turn),
+        ):
+            act_obs_oom, act_arms_oom = capture_actuator_arms(loaded_model, switch, act_histories, act_contrast, turns)
+
+        self.assertEqual(suffix_calls, [4, 4, 2, 2, 2, 2, 2, 2])
+        self.assertEqual(act_obs_oom, act_obs_b1)
+        for arm, expected in act_arms_b1.items():
+            self.assertTrue(torch.equal(act_arms_oom[arm], expected), f"actuator mismatch on {arm}")
+
+        # Verify B=1 OOM propagates cleanly with zero leaked hooks.
+        def always_oom(*_args, **_kwargs):
+            raise torch.cuda.OutOfMemoryError("CUDA out of memory even at batch 1")
+
+        with (
+            mock.patch.dict(os.environ, {"PORTIA_STAGE_BATCH_SIZE": "4"}),
+            mock.patch.object(decoder_cls, "forward", always_oom),
+        ):
+            with self.assertRaisesRegex(torch.cuda.OutOfMemoryError, "batch 1"):
+                capture_receivers(loaded_model, switch, inputs[:2], histories)
+        for module in loaded_model.modules():
+            self.assertFalse(module._forward_hooks)
+            self.assertFalse(module._forward_pre_hooks)
+
+        # Verify < 20 GiB CUDA total VRAM caps default batch size and B * max_T <= 8192 token product.
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("PORTIA_STAGE_BATCH_SIZE", None)
+            with mock.patch.object(stage_batch, "_cuda_total_memory_bytes", return_value=15 * (1024 ** 3)):
+                self.assertEqual(stage_batch.resolve_stage_batch_size(torch.device("cuda")), 16)
+                self.assertEqual(stage_batch._max_batch_tokens_for_device(torch.device("cuda")), 8192)
+            with mock.patch.object(stage_batch, "_cuda_total_memory_bytes", return_value=40 * (1024 ** 3)):
+                self.assertEqual(stage_batch.resolve_stage_batch_size(torch.device("cuda")), 32)
+                self.assertIsNone(stage_batch._max_batch_tokens_for_device(torch.device("cuda")))
+
+        vram_shapes: list[tuple[int, int]] = []
+
+        def spy_vram_cap(self_dec, *args, **kwargs):
+            ids = args[0] if args else kwargs["input_ids"]
+            vram_shapes.append(tuple(ids.shape))
+            return orig_decoder_fwd(self_dec, *args, **kwargs)
+
+        with (
+            mock.patch.dict(os.environ, {"PORTIA_STAGE_BATCH_SIZE": "16"}),
+            mock.patch.object(stage_batch, "_max_batch_tokens_for_device", return_value=12),
+            mock.patch.object(decoder_cls, "forward", spy_vram_cap),
+        ):
+            capture_receivers(loaded_model, switch, inputs[:1], histories)
+        # Each history has 4 tokens; max_batch_tokens=12 caps B to 12 // 4 = 3 (< 16) -> [3, 3, 2].
+        self.assertEqual(vram_shapes, [(3, 4), (3, 4), (2, 4)])
+
     def test_stock_sql_fixture_carries_earlier_observations_to_both_mode_hosts(self):
         from transformers import AutoModelForCausalLM, AutoTokenizer
 

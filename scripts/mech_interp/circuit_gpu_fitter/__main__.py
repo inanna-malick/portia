@@ -4,8 +4,11 @@ import argparse
 from contextlib import redirect_stdout
 from functools import partial
 import json
+import os
 from pathlib import Path
 import sys
+
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 from portia_schemas._json import Field, parse_json
 from .wire import members

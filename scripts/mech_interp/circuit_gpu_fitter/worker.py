@@ -12,6 +12,8 @@ from pathlib import Path
 from stat import S_ISLNK
 from tempfile import NamedTemporaryFile
 
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
 import torch
 from safetensors.torch import save
 
