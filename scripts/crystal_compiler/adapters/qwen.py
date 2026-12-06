@@ -1,7 +1,7 @@
 """Qwen3 / Qwen3.5 (`Gated-DeltaNet + Full-GQA`) `ArchAdapter` with zero-`lm_head` capture & multi-shard export."""
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Sequence
 from contextlib import ExitStack
 import gc
@@ -76,6 +76,89 @@ def _norm_scale_vec(norm_mod: Any, convention: str, d_model: int) -> torch.Tenso
     return (1.0 + w).clamp_min(1e-4) if convention == "one_plus_offset" else w
 
 
+def _extract_backbone_hidden_state(out: Any, d_model: int) -> torch.Tensor | None:
+    if isinstance(out, torch.Tensor):
+        return out if (out.ndim == 3 and int(out.shape[-1]) == d_model) else None
+    lhs = getattr(out, "last_hidden_state", None)
+    if isinstance(lhs, torch.Tensor) and lhs.ndim == 3 and int(lhs.shape[-1]) == d_model:
+        return lhs
+    if isinstance(out, (tuple, list)) and len(out) > 0 and isinstance(out[0], torch.Tensor):
+        t0 = out[0]
+        if t0.ndim == 3 and int(t0.shape[-1]) == d_model:
+            return t0
+    return None
+
+
+def _resolve_attention_topology(model: Any, layers: Any) -> tuple[tuple[str, ...], int | None, int | None, int | None]:
+    layer_kinds = tuple("full_attention" if hasattr(layer, "self_attn") else "linear_attention" for layer in layers)
+    cfg = getattr(model, "config", None)
+    tcfg = getattr(cfg, "text_config", None) or getattr(cfg, "language_config", None) or cfg
+    attn_mod = next((layer.self_attn for layer in layers if hasattr(layer, "self_attn")), None)
+    head_dim: int | None = None
+    num_q_heads: int | None = None
+    num_kv_heads: int | None = None
+
+    if attn_mod is not None:
+        o_cols = (
+            int(attn_mod.o_proj.weight.shape[1])
+            if getattr(getattr(attn_mod, "o_proj", None), "weight", None) is not None
+            else 0
+        )
+        k_rows = (
+            int(attn_mod.k_proj.weight.shape[0])
+            if getattr(getattr(attn_mod, "k_proj", None), "weight", None) is not None
+            else 0
+        )
+        for norm_attr in ("q_norm", "k_norm"):
+            nw = getattr(getattr(attn_mod, norm_attr, None), "weight", None)
+            if isinstance(nw, torch.Tensor) and int(nw.numel()) > 0:
+                head_dim = int(nw.numel())
+                break
+        if head_dim is None:
+            for cand in (
+                getattr(attn_mod, "head_dim", None),
+                getattr(tcfg, "head_dim", None) if tcfg is not None else None,
+            ):
+                if isinstance(cand, int) and not isinstance(cand, bool) and cand > 0:
+                    head_dim = int(cand)
+                    break
+        if head_dim is None and o_cols > 0:
+            for nh_cand in (
+                getattr(attn_mod, "num_attention_heads", None),
+                getattr(attn_mod, "num_heads", None),
+                getattr(tcfg, "num_attention_heads", None) if tcfg is not None else None,
+            ):
+                if isinstance(nh_cand, int) and not isinstance(nh_cand, bool) and nh_cand > 0 and o_cols % nh_cand == 0:
+                    head_dim = o_cols // nh_cand
+                    break
+        if head_dim is None and k_rows > 0:
+            for nkv_cand in (
+                getattr(attn_mod, "num_key_value_heads", None),
+                getattr(tcfg, "num_key_value_heads", None) if tcfg is not None else None,
+            ):
+                if isinstance(nkv_cand, int) and not isinstance(nkv_cand, bool) and nkv_cand > 0 and k_rows % nkv_cand == 0:
+                    head_dim = k_rows // nkv_cand
+                    break
+        if head_dim is not None and head_dim > 0:
+            if o_cols > 0 and o_cols % head_dim == 0:
+                num_q_heads = o_cols // head_dim
+            if k_rows > 0 and k_rows % head_dim == 0:
+                num_kv_heads = k_rows // head_dim
+
+    if tcfg is not None:
+        raw_hd = getattr(tcfg, "head_dim", None)
+        if head_dim is None and isinstance(raw_hd, int) and not isinstance(raw_hd, bool) and raw_hd > 0:
+            head_dim = int(raw_hd)
+        raw_nh = getattr(tcfg, "num_attention_heads", None)
+        if num_q_heads is None and isinstance(raw_nh, int) and not isinstance(raw_nh, bool) and raw_nh > 0:
+            num_q_heads = int(raw_nh)
+        raw_nkv = getattr(tcfg, "num_key_value_heads", None)
+        if num_kv_heads is None and isinstance(raw_nkv, int) and not isinstance(raw_nkv, bool) and raw_nkv > 0:
+            num_kv_heads = int(raw_nkv)
+
+    return layer_kinds, head_dim, num_q_heads, num_kv_heads
+
+
 def _build_route_grid(
     batch_banks: Sequence[tuple[tuple[str, int], ...]],
     max_len: int,
@@ -137,6 +220,8 @@ class QwenArchAdapter(ArchAdapter):
         else:
             w_u_top = torch.zeros((0, d_model), dtype=torch.float64)
 
+        layer_kinds, head_dim, num_q_heads, num_kv_heads = _resolve_attention_topology(model, layers)
+
         return ModelGeometry(
             model_id=model_id,
             family=self.family_name(),
@@ -153,6 +238,10 @@ class QwenArchAdapter(ArchAdapter):
             w_u_top_basis=w_u_top,
             natural_vocab_limit=nat_limit,
             checkpoint_dir=checkpoint_dir,
+            layer_attention_kinds=layer_kinds,
+            head_dim=head_dim,
+            num_attention_heads=num_q_heads,
+            num_key_value_heads=num_kv_heads,
         )
 
     def candidate_sites(self, geom: ModelGeometry, band: StageBand) -> tuple[SiteCoord, ...]:
@@ -210,7 +299,7 @@ class QwenArchAdapter(ArchAdapter):
     ) -> dict[tuple[int, int, str], CapturedCursorPoint]:
         if not queries or not sequences:
             return {}
-        backbone, layers, _ = _unwrap_qwen_backbone(model)
+        backbone, layers, (final_norm, _) = _unwrap_qwen_backbone(model)
         dev = next(model.parameters()).device
         m_dtype = layers[0].mlp.gate_proj.weight.dtype
 
@@ -301,12 +390,18 @@ class QwenArchAdapter(ArchAdapter):
 
                 # Pre-index per-layer `(b_i, s_idx, token_pos, wire_key)` so hooks slice immediately and free `[B, T, D]`.
                 layer_targets: dict[int, list[tuple[int, int, int, str]]] = defaultdict(list)
+                final_targets: list[tuple[int, int, int]] = []
+                seen_final: set[tuple[int, int]] = set()
                 for b_i, s_idx in enumerate(batch_ids):
                     for q in queries_by_seq[s_idx]:
                         layer_targets[q.site.layer].append((b_i, s_idx, q.token_pos, q.site.wire_key))
+                        if (s_idx, q.token_pos) not in seen_final:
+                            seen_final.add((s_idx, q.token_pos))
+                            final_targets.append((b_i, s_idx, q.token_pos))
 
                 sliced_resid: dict[tuple[int, int, str], torch.Tensor] = {}
                 sliced_norm: dict[tuple[int, int, str], torch.Tensor] = {}
+                sliced_final: dict[tuple[int, int], torch.Tensor] = {}
                 try:
                     with ExitStack() as step_stack:
                         if layer_bank_specs:
@@ -346,14 +441,43 @@ class QwenArchAdapter(ArchAdapter):
                             step_stack.callback(h1.remove)
                             step_stack.callback(h2.remove)
 
-                        # Call `backbone` directly (skipping `[B, T, 248320]` `lm_head` allocation) when supported.
+                        if backbone is model and final_norm is not None:
+                            def _final_norm_hook(
+                                _mod: Any, _args: tuple[Any, ...], out: Any, ftgs=final_targets
+                            ) -> None:
+                                h_fn = _extract_backbone_hidden_state(out, geom.d_model)
+                                if h_fn is not None:
+                                    for bi, si, tpos in ftgs:
+                                        sliced_final[(si, tpos)] = h_fn[bi, tpos].detach().float().cpu()
+
+                            h_fn_handle = final_norm.register_forward_hook(_final_norm_hook)
+                            step_stack.callback(h_fn_handle.remove)
+
+                        # Call `backbone` directly (skipping `[B, T, 248320]` `lm_head` allocation).
                         try:
-                            backbone(input_ids=input_ids, attention_mask=attn_mask, use_cache=False)
+                            bb_out = backbone(input_ids=input_ids, attention_mask=attn_mask, use_cache=False)
                         except TypeError:
-                            model(input_ids=input_ids, attention_mask=attn_mask, use_cache=False)
+                            try:
+                                bb_out = (
+                                    backbone(input_ids=input_ids, attention_mask=attn_mask)
+                                    if attn_mask is not None
+                                    else backbone(input_ids)
+                                )
+                            except TypeError:
+                                bb_out = backbone(input_ids)
+
+                        h_final = _extract_backbone_hidden_state(bb_out, geom.d_model)
+                        if h_final is not None:
+                            for bi, si, tpos in final_targets:
+                                sliced_final[(si, tpos)] = h_final[bi, tpos].detach().float().cpu()
+                        del bb_out, h_final
 
                     for key, r_vec in sliced_resid.items():
-                        results[key] = CapturedCursorPoint(resid_pre=r_vec, mlp_in=sliced_norm[key])
+                        results[key] = CapturedCursorPoint(
+                            resid_pre=r_vec,
+                            mlp_in=sliced_norm[key],
+                            final_norm_out=sliced_final.get((key[0], key[1])),
+                        )
 
                     cursor += len(batch_ids)
                     now = time.monotonic()
@@ -369,6 +493,7 @@ class QwenArchAdapter(ArchAdapter):
                         raise
                     sliced_resid.clear()
                     sliced_norm.clear()
+                    sliced_final.clear()
                     del input_ids, attn_mask
                     traceback.clear_frames(exc.__traceback__)
                     gc.collect()
@@ -387,18 +512,51 @@ class QwenArchAdapter(ArchAdapter):
         cursor_points: Sequence[CapturedCursorPoint] | None = None,
         per_row_contrasts: Sequence[tuple[int, tuple[int, ...]]] | None = None,
     ) -> torch.Tensor:
-        del coda_states, cursor_points, per_row_contrasts
-        if not pos_token_ids:
+        del coda_states, cursor_points
+        if not pos_token_ids and not per_row_contrasts:
             raise ValueError("readout_direction requires non-empty pos_token_ids")
+
+        w_u_d = geom.w_u.to(dtype=torch.float64)
+        scale_d = geom.final_norm_scale.to(dtype=torch.float64)
+
+        if per_row_contrasts:
+            pos_counts = Counter(int(p_tok) for p_tok, _ in per_row_contrasts)
+            total_pos = float(sum(pos_counts.values()))
+            p_ids = torch.tensor(sorted(pos_counts.keys()), dtype=torch.long)
+            p_weights = torch.tensor([pos_counts[int(i)] / total_pos for i in p_ids.tolist()], dtype=torch.float64)
+            v_pos = (w_u_d.index_select(0, p_ids) * p_weights.unsqueeze(1)).sum(dim=0)
+
+            comp_counts: Counter[int] = Counter()
+            for p_tok, comps in per_row_contrasts:
+                p_int = int(p_tok)
+                for c_tok in comps:
+                    c_int = int(c_tok)
+                    if c_int != p_int:
+                        comp_counts[c_int] += 1
+
+            if comp_counts:
+                total_comp = float(sum(comp_counts.values()))
+                c_ids = torch.tensor(sorted(comp_counts.keys()), dtype=torch.long)
+                c_weights = torch.tensor([comp_counts[int(i)] / total_comp for i in c_ids.tolist()], dtype=torch.float64)
+                v_neg = (w_u_d.index_select(0, c_ids) * c_weights.unsqueeze(1)).sum(dim=0)
+            elif neg_token_ids:
+                neg_idx = torch.tensor(list(neg_token_ids), dtype=torch.long)
+                v_neg = w_u_d.index_select(0, neg_idx).mean(dim=0)
+            else:
+                nat = geom.natural_vocab_limit or geom.vocab_size
+                v_neg = w_u_d[: min(4096, nat)].mean(dim=0)
+
+            return (v_pos - 0.85 * v_neg) * scale_d
+
         pos_idx = torch.tensor(list(pos_token_ids), dtype=torch.long)
-        pos_mean = geom.w_u.index_select(0, pos_idx).mean(dim=0)
+        pos_mean = w_u_d.index_select(0, pos_idx).mean(dim=0)
         if neg_token_ids:
             neg_idx = torch.tensor(list(neg_token_ids), dtype=torch.long)
-            neg_mean = geom.w_u.index_select(0, neg_idx).mean(dim=0)
+            neg_mean = w_u_d.index_select(0, neg_idx).mean(dim=0)
         else:
             nat = geom.natural_vocab_limit or geom.vocab_size
-            neg_mean = geom.w_u[: min(4096, nat)].mean(dim=0)
-        return ((pos_mean - neg_mean) * geom.final_norm_scale).to(dtype=torch.float64)
+            neg_mean = w_u_d[: min(4096, nat)].mean(dim=0)
+        return (pos_mean - neg_mean) * scale_d
 
     def quantize_slot_block(self, block: FittedSlotBlock, geom: ModelGeometry) -> FittedSlotBlock:
         dt = getattr(torch, geom.compute_dtype, torch.bfloat16)
@@ -463,16 +621,29 @@ class QwenArchAdapter(ArchAdapter):
         cfg = json.loads((src_dir / "config.json").read_text(encoding="utf-8"))
         text_cfg = cfg["text_config"] if ("text_config" in cfg and isinstance(cfg["text_config"], dict)) else cfg
         text_cfg["intermediate_size"] = new_m
-        head_dim = int(text_cfg.get("head_dim") or (geom.d_model // max(1, int(text_cfg.get("num_attention_heads", 16)))))
+        num_q_cfg = int(text_cfg.get("num_attention_heads") or geom.num_attention_heads or 16)
+        head_dim = int(text_cfg.get("head_dim") or geom.head_dim or max(1, geom.d_model // max(1, num_q_cfg)))
         (dst_dir / "config.json").write_text(json.dumps(cfg, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
         head_cloaks_by_layer: dict[int, list[tuple[int, float]]] = defaultdict(list)
+        rank1_subs_by_layer: dict[int, list[tuple[list[int], float, torch.Tensor]]] = defaultdict(list)
         for ed in static_edits:
             if ed.kind == "q_proj_head_gate_cloak" and ed.site is not None:
                 head_cloaks_by_layer[ed.site.layer].append(
                     (int(ed.payload["head_idx"]), float(ed.payload.get("bias_shift_scale", 0.0)))
                 )
+            elif ed.kind == "q_proj_head_rank1_sub" and ed.site is not None:
+                raw_heads = ed.payload.get("head_indices")
+                heads = [int(h) for h in raw_heads] if raw_heads is not None else [int(ed.payload["head_idx"])]
+                beta = float(ed.payload.get("beta", 8.0))
+                u_vec = torch.as_tensor(ed.payload["u_parrot"], dtype=torch.float32).detach().cpu().reshape(-1)
+                if int(u_vec.numel()) != geom.d_model:
+                    raise ValueError(
+                        f"q_proj_head_rank1_sub u_parrot width {int(u_vec.numel())} != d_model={geom.d_model}"
+                    )
+                rank1_subs_by_layer[ed.site.layer].append((heads, beta, u_vec))
 
+        patched_q_layers = set(head_cloaks_by_layer) | set(rank1_subs_by_layer)
         shards_patched = 0
         total_byte_size = 0
         for shard_path in sorted(src_dir.glob("*.safetensors")):
@@ -484,7 +655,7 @@ class QwenArchAdapter(ArchAdapter):
                     needs_patch = True
                 if any(
                     f"layers.{li}.self_attn.q_proj.weight" in k
-                    for li in head_cloaks_by_layer
+                    for li in patched_q_layers
                     for k in keys
                 ):
                     needs_patch = True
@@ -530,17 +701,35 @@ class QwenArchAdapter(ArchAdapter):
                                 pad_d[:, lo:hi] = blk.w_down.to(dtype=d0.dtype)
                             tensors[dk] = torch.cat([d0, pad_d], dim=1).contiguous()
 
-            # Target ONLY the specific copy head's interleaved `Gate_h` slice `[h*2*D_h + D_h : (h+1)*2*D_h]`.
-            for l_idx, cloaks in head_cloaks_by_layer.items():
+            # Target ONLY the specific copy head's interleaved `Gate_h` slice `[h*2*D_h + D_h : (h+1)*2*D_h]`
+            # (or non-interleaved `[h*D_h : (h+1)*D_h]` fallback on synthetic test checkpoints).
+            for l_idx in sorted(patched_q_layers):
+                cloaks = head_cloaks_by_layer.get(l_idx, ())
+                rank1_subs = rank1_subs_by_layer.get(l_idx, ())
                 for prefix in (f"model.layers.{l_idx}.self_attn", f"model.language_model.layers.{l_idx}.self_attn"):
                     qk = f"{prefix}.q_proj.weight"
                     if qk in tensors:
                         qw = tensors[qk].float().clone()
+                        q_rows = int(qw.shape[0])
+                        exp_interleaved = 2 * num_q_cfg * head_dim
+                        is_interleaved = q_rows == exp_interleaved or (
+                            geom.num_attention_heads is None
+                            and "num_attention_heads" not in text_cfg
+                            and q_rows % (2 * head_dim) == 0
+                            and q_rows >= 2 * geom.d_model
+                        )
                         for h_i, scale in cloaks:
-                            g_lo = h_i * 2 * head_dim + head_dim
-                            g_hi = (h_i + 1) * 2 * head_dim
-                            if g_hi <= qw.shape[0]:
+                            g_lo = h_i * 2 * head_dim + head_dim if is_interleaved else h_i * head_dim
+                            g_hi = (h_i + 1) * 2 * head_dim if is_interleaved else (h_i + 1) * head_dim
+                            if 0 <= g_lo < g_hi <= q_rows:
                                 qw[g_lo:g_hi] = qw[g_lo:g_hi] * scale
+                        for heads, beta, u_vec in rank1_subs:
+                            delta = beta * u_vec.unsqueeze(0)
+                            for h_i in heads:
+                                g_lo = h_i * 2 * head_dim + head_dim if is_interleaved else h_i * head_dim
+                                g_hi = (h_i + 1) * 2 * head_dim if is_interleaved else (h_i + 1) * head_dim
+                                if 0 <= g_lo < g_hi <= q_rows:
+                                    qw[g_lo:g_hi] -= delta
                         tensors[qk] = qw.to(dtype=tensors[qk].dtype).contiguous()
 
             for t in tensors.values():
