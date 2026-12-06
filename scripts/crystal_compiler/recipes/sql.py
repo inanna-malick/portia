@@ -60,7 +60,7 @@ def build_sql_open_crystal_program(
     subcone_a_scout_handoff = notice(
         "uninspected_speculation_sensor",
         thinking_span().when(visibility=("uninspected",)).at(AfterTokens(24)),
-        neg_focus=thinking_span().when(visibility=("structure_disclosed", "evidence_observed")).at(AfterTokens(24)),
+        neg_focus=thinking_span().when(visibility=("partial_schema", "structure_disclosed", "evidence_observed")).at(AfterTokens(24)),
         bank="ThinkingStance",
         angle_rad=0.09,
     ) >> poise(
@@ -80,7 +80,7 @@ def build_sql_open_crystal_program(
         "thinking_subcone_b_fresh_evidence_hands_off",
         thinking_span()
         .when(
-            visibility=("structure_disclosed", "evidence_observed"),
+            visibility=("partial_schema", "structure_disclosed", "evidence_observed"),
             require_forced_think=False,
             pred=_has_no_circular_wait,
         )
@@ -205,10 +205,10 @@ def build_sql_open_crystal_program(
         "mode_plan_probe_parrot_cloak",
         plan_span("Probe")
         .when(visibility=("partial_schema", "structure_disclosed", "evidence_observed"))
-        .at(SpanStart()),
+        .at(Interior(start_offset=1, end_trim=1, stride=6)),
         ParrotGateCloakContrast(max_heads=3),
-        neg_focus=payload_span("Read").at(SpanStart()),
-        bg_focus=plan_span("Probe").when(visibility=("uninspected",)).at(SpanStart()),
+        neg_focus=payload_span("Read"),
+        bg_focus=plan_span("Probe").when(visibility=("uninspected",)).at(Interior(start_offset=1, end_trim=1, stride=6)),
         bank="ModePlan:Probe",
         placement=StageBand.LATE_ACTUATOR,
         angle_rad=0.10,
@@ -236,11 +236,9 @@ def build_sql_open_crystal_program(
 
     payload_probe_anti_echo = poise(
         "mode_payload_probe_describe_over_show",
-        payload_span("Probe")
-        .when(visibility=("partial_schema", "structure_disclosed", "evidence_observed"))
-        .at(SpanStart()),
+        payload_span("Probe").when(visibility=("partial_schema", "structure_disclosed", "evidence_observed")),
         TwinBranchContrast(),
-        neg_focus=payload_span("Probe").when(visibility=("uninspected",)).at(SpanStart()),
+        neg_focus=payload_span("Probe").when(visibility=("uninspected",)),
         bank="ModePayload:Probe",
         placement=StageBand.LATE_ACTUATOR,
         angle_rad=0.09,

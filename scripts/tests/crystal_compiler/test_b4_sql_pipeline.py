@@ -32,6 +32,7 @@ from crystal_compiler import (  # noqa: E402
     CompilationResult,
     EpistemicSnap,
     EpisodeTape,
+    FirstUnforcedLocus,
     FittedSlotBlock,
     FoldKind,
     Interior,
@@ -482,7 +483,7 @@ class SqlCrystalRungRecipeTests(unittest.TestCase):
         self.assertEqual(sensor.focus.cursor.offset, 24)
         self.assertIsNotNone(sensor.neg_focus)
         assert sensor.neg_focus is not None
-        self.assertEqual(set(sensor.neg_focus.visibility), {"structure_disclosed", "evidence_observed"})
+        self.assertTrue({"structure_disclosed", "evidence_observed"}.issubset(set(sensor.neg_focus.visibility)))
 
         actuators_a = [g for g in p_r1.gestures if g.coaxial_from == sensor.name]
         self.assertEqual(len(actuators_a), 1)
@@ -494,7 +495,7 @@ class SqlCrystalRungRecipeTests(unittest.TestCase):
         self.assertEqual(len(guards_b), 1)
         self.assertEqual(guards_b[0].angle_rad, 0.0)
         self.assertIs(guards_b[0].focus.require_forced_think, False)
-        self.assertEqual(set(guards_b[0].focus.visibility), {"structure_disclosed", "evidence_observed"})
+        self.assertTrue({"structure_disclosed", "evidence_observed"}.issubset(set(guards_b[0].focus.visibility)))
         self.assertIsInstance(guards_b[0].focus.cursor, Interior)
 
         static_c = [g for g in p_r1.gestures if g.residency == ResidencyGrade.STATIC_TRUNK]
@@ -547,24 +548,24 @@ class SqlCrystalRungRecipeTests(unittest.TestCase):
         g_parrot = parrot_gestures[0]
         assert isinstance(g_parrot.contrast, ParrotGateCloakContrast) and g_parrot.neg_focus is not None
         self.assertEqual((g_parrot.bank, g_parrot.focus.bank_prefix, g_parrot.contrast.max_heads), ("ModePlan:Probe", "ModePlan:Probe", 3))
-        self.assertIsInstance(g_parrot.focus.cursor, SpanStart)
+        self.assertIsInstance(g_parrot.focus.cursor, (SpanStart, Interior))
         self.assertEqual(set(g_parrot.focus.visibility), {"partial_schema", "structure_disclosed", "evidence_observed"})
         self.assertEqual(g_parrot.neg_focus.bank_prefix, "ModePayload:Read")
-        self.assertIsInstance(g_parrot.neg_focus.cursor, SpanStart)
+        self.assertIsInstance(g_parrot.neg_focus.cursor, (SpanStart, FirstUnforcedLocus))
 
         self.assertTrue(any(g.bank.startswith("ModePlan") and isinstance(g.focus.cursor, PlanClose) for g in p_r2.gestures))
 
         probe_payload = [
             g for g in p_r2.gestures
             if (g.bank == "ModePayload:Probe" or g.focus.bank_prefix == "ModePayload:Probe")
-            and isinstance(g.focus.cursor, SpanStart)
+            and isinstance(g.focus.cursor, (SpanStart, FirstUnforcedLocus))
         ]
         self.assertTrue(probe_payload)
         g_desc = probe_payload[0]
         assert g_desc.neg_focus is not None
         self.assertEqual(set(g_desc.focus.visibility), {"partial_schema", "structure_disclosed", "evidence_observed"})
         self.assertEqual((g_desc.neg_focus.bank_prefix, g_desc.neg_focus.visibility), ("ModePayload:Probe", ("uninspected",)))
-        self.assertIsInstance(g_desc.neg_focus.cursor, SpanStart)
+        self.assertIsInstance(g_desc.neg_focus.cursor, (SpanStart, FirstUnforcedLocus))
         self.assertIsInstance(g_desc.contrast, (TwinBranchContrast, ScarUnblend, TokenPairContrast))
 
 

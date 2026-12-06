@@ -264,7 +264,14 @@ def _correct_physical_gate(
     if not active.any():
         return gate
     desired = score.clone()
-    desired[neutral] = 0
+    if active_only_pinv:
+        pos_cushion = min(0.08, 0.25 * positive_target)
+        neg_cushion = -min(0.08, 0.5 * abs(sibling_floor)) if sibling_floor <= -0.04 else 0.0
+        desired[neutral] = 0.0
+        desired[neutral & (carrier > 1e-3)] = pos_cushion
+        desired[neutral & (carrier < -1e-3)] = neg_cushion
+    else:
+        desired[neutral] = 0
     desired[low | (neutral & pos)] = positive_target
     desired[high] = negative_target
     if q_basis is not None and q_basis.numel() > 0:

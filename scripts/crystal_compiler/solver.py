@@ -25,7 +25,7 @@ from .kernels import (
 )
 from .optics import (
     CircuitProgram, CoaxialBridgeWrite, CursorHit, Gesture, ModeReadout, NopeBridgeContrast,
-    ParrotGateCloakContrast, ResidencyGrade, TokenCloseContrast, TokenPairContrast, TwinBranchContrast,
+    ParrotGateCloakContrast, ResidencyGrade, TokenCloseContrast, TokenPairContrast, TwinBranchContrast, evaluate_focus,
 )
 from .scanner import (
     CausalActivationCache, IndexedGestureHits, build_deduplicated_corpus,
@@ -238,7 +238,10 @@ def compile_crystal_program(
     width_scale = math.sqrt(max(1.0, geom.d_model / 1024.0))
 
     downstream_by_bridge = {it.gesture.coaxial_from: it for it in indexed_sorted if it.gesture.coaxial_from}
-    guard_pos_by_gesture = {(it.gesture.bank, it.gesture.name): {(h.token_ids, h.cursor_pos) for h in it.guard_pos} for it in indexed_sorted}
+    guard_pos_by_gesture = {
+        (it.gesture.bank, it.gesture.name): {(h.token_ids, h.cursor_pos) for t_i, t in enumerate(tapes) if t.fold == "guard" for h in evaluate_focus(t, t_i, it.gesture.focus)}
+        for it in indexed_sorted if not isinstance(it.gesture.contrast, NopeBridgeContrast)
+    }
     pinned_coaxial_dst_site: dict[str, SiteCoord] = {}
     raw_accepted, mounted_blocks, scorecards = [], [], []
     forb_by_leaf: dict[str, torch.Tensor] = {}
@@ -428,9 +431,10 @@ def compile_crystal_program(
         x_grd_bg_eff = x_grd_bg if (item.guard_neg and x_grd_bg.shape[0] > 0) else None
         grd_neg_max = float((x_grd_neg_eff @ cand_block.w_gate.T).max().item()) if x_grd_neg_eff.shape[0] > 0 else 0.0
 
-        other_guard_pos = set().union(*(ks for (bnk, gn), ks in guard_pos_by_gesture.items() if bnk == g.bank and gn != g.name))
-        commanded_neg_mask = torch.tensor([(h.token_ids, h.cursor_pos) in other_guard_pos for h in grd_neg_hits], dtype=torch.bool)
         co_mounted = [b for b in mounted_blocks if b.site == site and (b.bank == g.bank or b.residency is ResidencyGrade.STATIC_TRUNK)]
+        co_leaf_names = {b.leaf_name for b in co_mounted if b.bank == g.bank}
+        other_guard_pos = set().union(*(ks for (bnk, gn), ks in guard_pos_by_gesture.items() if bnk == g.bank and gn in co_leaf_names)) if co_leaf_names else set()
+        commanded_neg_mask = torch.tensor([(h.token_ids, h.cursor_pos) in other_guard_pos for h in grd_neg_hits], dtype=torch.bool)
 
         extra_m: dict[str, float] = {}
         if enforce_guard:

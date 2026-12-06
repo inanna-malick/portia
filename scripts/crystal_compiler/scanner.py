@@ -399,6 +399,9 @@ def resolve_target_direction_for_gesture(
             t = tapes[h.tape_idx]
             pos_toks.update(t.target_continuation_tokens)
             neg_toks.update(t.competitor_continuation_tokens)
+        if not pos_toks:
+            pos_toks = {int(h.observed_next_token) for h in pos_hits if h.observed_next_token is not None}
+            neg_toks = {int(h.observed_next_token) for h in neg_hits if h.observed_next_token is not None}
         if pos_toks:
             return adapter.readout_direction(
                 geom,

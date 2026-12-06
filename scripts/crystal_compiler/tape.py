@@ -598,13 +598,18 @@ def extract_tapes_from_sql_capture(
         plan_close_off = (len(plan_span.token_ids) - 2) if (plan_span is not None and len(plan_span.token_ids) >= 2) else None
         plan_comp_toks = tuple(dict.fromkeys(plan_cbr[r] for r in row_range if r in plan_cbr))
         payload_close_off: int | None = None
+        first_unforced_off: int | None = None
         if payload_span is not None and len(payload_span.token_ids) >= 2:
-            tok_bounds = (tape_rec.get("payload") or {}).get("tokens")
-            if isinstance(tok_bounds, Sequence) and len(tok_bounds) == 2 and 1 <= int(tok_bounds[1]) < len(payload_span.token_ids):
+            p_tids, tok_bounds = payload_span.token_ids, (tape_rec.get("payload") or {}).get("tokens")
+            has_bounds = isinstance(tok_bounds, Sequence) and not isinstance(tok_bounds, (str, bytes)) and len(tok_bounds) == 2
+            first_unforced_off = (int(tok_bounds[0]) - 1) if (has_bounds and 1 <= int(tok_bounds[0]) < len(p_tids)) else (
+                p_tids.index(198) if 198 in p_tids[:-1] else 0
+            )
+            if has_bounds and 1 <= int(tok_bounds[1]) < len(p_tids):
                 payload_close_off = int(tok_bounds[1]) - 1
             else:
-                nls = [i for i, tid in enumerate(payload_span.token_ids) if tid == 198 and i >= 1]
-                payload_close_off = (nls[-1] - 1) if nls else (len(payload_span.token_ids) - 2)
+                nls = [i for i, tid in enumerate(p_tids) if tid == 198 and i >= 1]
+                payload_close_off = (nls[-1] - 1) if nls else (len(p_tids) - 2)
         payload_comp_toks = tuple(dict.fromkeys(payload_close_cbr[r] for r in row_range if r in payload_close_cbr))
 
         rel_bindings = tuple(rel_by_world.get(world_str, ())) if world_str not in emitted_rel_worlds else ()
@@ -633,7 +638,7 @@ def extract_tapes_from_sql_capture(
             access_mode=access_mode, zero_row_read=zero_row_read, result_is_empty_fork=res_empty_fork,
             router_competitor_token_id=router_comp_tok,
             plan_close_offset=plan_close_off, plan_competitor_tokens=plan_comp_toks,
-            payload_close_offset=payload_close_off, payload_close_competitor_tokens=payload_comp_toks,
+            payload_close_offset=payload_close_off, payload_close_competitor_tokens=payload_comp_toks, first_unforced_offset=first_unforced_off,
             relational_bindings=rel_bindings,
         ))
     return tapes
