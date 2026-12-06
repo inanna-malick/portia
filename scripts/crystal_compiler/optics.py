@@ -31,11 +31,17 @@ class StageBand(StrEnum):
 
 
 PlacementSpec = SiteCoord | StageBand
+MatchOccurrence = Literal["first", "last", "all"]
+
+
+@dataclass(frozen=True)
+class RouterCommit:
+    """Select the exact `[MODE:` / opcode router commitment token inside `OrientTrunk` (`DecisionTape.router`)."""
 
 
 @dataclass(frozen=True)
 class SpanEnd:
-    """Select the final token of the matched span (e.g. `[MODE:` prefill cursor right before mode token)."""
+    """Select the decision cursor at the end of the matched span (accounting for `HarnessForced` `<think>` closes)."""
 
 
 @dataclass(frozen=True)
@@ -72,7 +78,7 @@ class FirstUnforcedLocus:
     """Select `tape.first_unforced_offset` (BPE LCP divergence cursor inside `ModePayload` / `ExoPayload`)."""
 
 
-CursorRule = SpanEnd | SpanStart | Interior | AfterTokens | NthRepeatMarker | FirstUnforcedLocus
+CursorRule = RouterCommit | SpanEnd | SpanStart | Interior | AfterTokens | NthRepeatMarker | FirstUnforcedLocus
 
 
 @dataclass(frozen=True)
@@ -81,9 +87,13 @@ class StreamFocus:
 
     bank_prefix: str | None = None
     span_kind: str | None = None
+    anchor_kind: str | None = None
+    any_thinking_body: bool = False
     use_post_think: bool = False
-    before_bank: str | None = None
-    hylo_phase: str | None = None
+    match_occurrence: MatchOccurrence = "all"
+    hylo_phases: tuple[str, ...] = ()
+    role_stances: tuple[str, ...] = ()
+    boot_modes: tuple[str, ...] = ()
     visibility: tuple[str, ...] = ()
     identifiability: tuple[str, ...] = ()
     resolvability: tuple[str, ...] = ()
@@ -128,35 +138,59 @@ class StreamFocus:
     def at(self, cursor: CursorRule) -> StreamFocus:
         return replace(self, cursor=cursor)
 
-    def in_hylo(self, phase: str) -> StreamFocus:
-        return replace(self, hylo_phase=phase)
+    def in_hylo(self, *phases: str) -> StreamFocus:
+        flat = tuple(p for arg in phases for p in ([arg] if isinstance(arg, str) else arg))
+        return replace(self, hylo_phases=flat)
+
+    def for_role(self, *roles: str) -> StreamFocus:
+        return replace(self, role_stances=tuple(roles))
+
+    def for_boot_mode(self, *modes: str) -> StreamFocus:
+        return replace(self, boot_modes=tuple(modes))
 
 
 def thinking_span() -> StreamFocus:
-    """Focus on the live `<think>` scratchpad span (`ThinkingStance`)."""
+    """Focus on the Qwen `<think>` scratchpad span (`ThinkingStance`)."""
     return StreamFocus(bank_prefix="ThinkingStance", use_post_think=True, cursor=SpanEnd())
 
 
 def orient_commit() -> StreamFocus:
-    """Focus on the cursor immediately preceding `OrientTrunk` mode-token emission (`[MODE:`)."""
-    return StreamFocus(before_bank="OrientTrunk", cursor=SpanEnd())
+    """Focus on the exact `[MODE:` / opcode router cursor inside `OrientTrunk`."""
+    return StreamFocus(bank_prefix="OrientTrunk", match_occurrence="first", cursor=RouterCommit())
 
 
 def plan_span(mode: str | None = None) -> StreamFocus:
-    """Focus on `ModePlan` (`\\nPlan: ...`)."""
     pref = f"ModePlan:{mode}" if mode else "ModePlan"
     return StreamFocus(bank_prefix=pref, cursor=Interior(start_offset=2, end_trim=1, stride=6))
 
 
 def payload_span(mode: str | None = None) -> StreamFocus:
-    """Focus on `ModePayload` / `ExoPayload`."""
     pref = f"ModePayload:{mode}" if mode else "ModePayload"
     return StreamFocus(bank_prefix=pref, cursor=FirstUnforcedLocus())
 
 
+def exo_thinking_span(role: str | None = None) -> StreamFocus:
+    """Focus on `Inkling` `ExoRole:{coordinator, spec_tester, implementer, reviewer}` or `ThinkingBody` CoT spans."""
+    if role is not None:
+        return StreamFocus(bank_prefix=f"ExoRole:{role}", match_occurrence="all", cursor=SpanEnd())
+    return StreamFocus(any_thinking_body=True, match_occurrence="all", cursor=SpanEnd())
+
+
+def exo_plan_span(op: str | None = None) -> StreamFocus:
+    """Focus on `Inkling` `ExoPlan:<op>` (`13`-channel mid-CoT `## {Op} Plan` spans)."""
+    pref = f"ExoPlan:{op}" if op else "ExoPlan:"
+    return StreamFocus(bank_prefix=pref, match_occurrence="all", cursor=SpanEnd())
+
+
+def exo_payload_span(op: str | None = None) -> StreamFocus:
+    """Focus on `Inkling` `ExoPayload:<op>` tool-argument emission spans."""
+    pref = f"ExoPayload:{op}" if op else "ExoPayload:"
+    return StreamFocus(bank_prefix=pref, match_occurrence="all", cursor=FirstUnforcedLocus())
+
+
 @dataclass(frozen=True)
 class ModeReadout:
-    """Push `target_mode`'s first token over `competitor_modes` inside `ker(W_U_top)` (or tangent readout)."""
+    """Push `target_mode`'s first token over `competitor_modes` inside `ker(W_U_top)`."""
 
     target_mode: str
     competitor_modes: tuple[str, ...] = ()
@@ -171,7 +205,7 @@ class TokenCloseContrast:
 
 @dataclass(frozen=True)
 class TwinBranchContrast:
-    """Contrast `tape.target_continuation_tokens` vs `competitor_continuation_tokens` (or sibling witness)."""
+    """Contrast `tape.target_continuation_tokens` vs `competitor_continuation_tokens`."""
 
 
 @dataclass(frozen=True)
@@ -185,6 +219,13 @@ class ZeroGainGuard:
 
 
 @dataclass(frozen=True)
+class CoaxialBridgeWrite:
+    """Internal `L_mid -> L_late` dark-carrier bridge emitted when expanding `notice(...) >> poise(...)`."""
+
+    bridge_id: str
+
+
+@dataclass(frozen=True)
 class CarrierPulse:
     """Working-memory carrier operation (`hold` / `bind_tag16` / `discharge`)."""
 
@@ -193,7 +234,15 @@ class CarrierPulse:
     tag16: int | None = None
 
 
-StreamContrast = ModeReadout | TokenCloseContrast | TwinBranchContrast | ScarUnblend | ZeroGainGuard | CarrierPulse
+StreamContrast = (
+    ModeReadout
+    | TokenCloseContrast
+    | TwinBranchContrast
+    | ScarUnblend
+    | ZeroGainGuard
+    | CoaxialBridgeWrite
+    | CarrierPulse
+)
 
 
 @dataclass(frozen=True)
@@ -207,6 +256,10 @@ class CursorHit:
     observed_next_token: int | None = None
 
 
+def _is_thinking_body_span(span: TapeSpan) -> bool:
+    return span.span_kind == "ThinkingBody" or span.bank.startswith(("ThinkingStance", "ExoRole:"))
+
+
 def _char_offset_to_token_idx(span: TapeSpan, char_pos: int) -> int | None:
     if not span.text or not span.token_ids:
         return None
@@ -215,12 +268,27 @@ def _char_offset_to_token_idx(span: TapeSpan, char_pos: int) -> int | None:
     return max(0, min(len(span.token_ids) - 2, idx)) if len(span.token_ids) >= 2 else 0
 
 
-def _resolve_cursor_offsets(tape: EpisodeTape, span: TapeSpan, rule: CursorRule) -> list[int]:
+def _resolve_cursor_offsets(tape: EpisodeTape, span: TapeSpan, span_idx: int, rule: CursorRule) -> list[int]:
     n = len(span.token_ids)
     if n == 0:
         return []
+    if isinstance(rule, RouterCommit):
+        if tape.router_span_offset == span_idx and tape.router_cursor_offset is not None:
+            if 0 <= tape.router_cursor_offset < n:
+                return [tape.router_cursor_offset]
+        mode_tok_set = set(tape.router_mode_tokens.values())
+        for tok_i, tid in enumerate(span.token_ids):
+            if tid in mode_tok_set and tok_i > 0:
+                return [tok_i - 1]
+        return []
     if isinstance(rule, SpanEnd):
-        return [max(0, n - 2) if span.bank == "ThinkingStance" and n >= 2 else n - 1]
+        if _is_thinking_body_span(span):
+            # On HarnessForced `<think>`, `[..., last_model_tok, </think>]` has `last_model_tok` at `n - 2`,
+            # so `n - 3` is the last model step whose observed continuation was `last_model_tok` instead of `</think>`.
+            if tape.think_was_forced:
+                return [n - 3] if n >= 3 else [0]
+            return [max(0, n - 2)]
+        return [n - 1]
     if isinstance(rule, SpanStart):
         return [0]
     if isinstance(rule, AfterTokens):
@@ -228,7 +296,7 @@ def _resolve_cursor_offsets(tape: EpisodeTape, span: TapeSpan, rule: CursorRule)
     if isinstance(rule, FirstUnforcedLocus):
         if tape.first_unforced_offset is not None and 0 <= tape.first_unforced_offset < n:
             return [tape.first_unforced_offset]
-        return [0]
+        return []
     if isinstance(rule, Interior):
         hi = n - max(0, rule.end_trim)
         if hi <= rule.start_offset:
@@ -254,7 +322,11 @@ def _resolve_cursor_offsets(tape: EpisodeTape, span: TapeSpan, rule: CursorRule)
 def evaluate_focus(tape: EpisodeTape, tape_idx: int, focus: StreamFocus) -> list[CursorHit]:
     """Evaluate `focus` on `tape`, returning zero or more materialized `CursorHit`s."""
     ep = tape.epistemic
-    if focus.hylo_phase is not None and tape.hylo_phase != focus.hylo_phase:
+    if focus.hylo_phases and tape.hylo_phase not in focus.hylo_phases:
+        return []
+    if focus.role_stances and tape.role_stance not in focus.role_stances:
+        return []
+    if focus.boot_modes and tape.boot_mode not in focus.boot_modes:
         return []
     if focus.visibility and ep.visibility not in focus.visibility:
         return []
@@ -275,89 +347,117 @@ def evaluate_focus(tape: EpisodeTape, tape_idx: int, focus: StreamFocus) -> list
     if focus.custom_pred is not None and not focus.custom_pred(tape):
         return []
 
+    matched_indices: list[int] = []
     if focus.use_post_think:
-        if tape.post_think_span is None or len(tape.post_think_span.token_ids) < 2:
-            return []
-        prefix_spans = (*tape.spans[: tape.turn_span_start], tape.post_think_span)
-        target_span_idx = len(prefix_spans) - 1
-    elif focus.before_bank is not None:
-        target_span_idx = -1
-        for i in range(tape.turn_span_start, len(tape.spans)):
-            if tape.spans[i].bank.startswith(focus.before_bank) and i > 0:
-                target_span_idx = i - 1
-                break
-        if target_span_idx < 0:
-            return []
-        prefix_spans = tape.spans[: target_span_idx + 2]
+        if tape.post_think_span is not None and len(tape.post_think_span.token_ids) >= 2:
+            prefix_spans = (*tape.spans[: tape.turn_span_start], tape.post_think_span)
+            matched_indices = [len(prefix_spans) - 1]
+        else:
+            prefix_spans = tape.spans
+            for i in range(tape.turn_span_start, len(tape.spans)):
+                if _is_thinking_body_span(tape.spans[i]) and len(tape.spans[i].token_ids) >= 2:
+                    matched_indices.append(i)
+    elif isinstance(focus.cursor, RouterCommit) and tape.router_span_offset is not None:
+        prefix_spans = tape.spans
+        if 0 <= tape.router_span_offset < len(prefix_spans):
+            matched_indices = [tape.router_span_offset]
     else:
-        target_span_idx = -1
-        for i in range(tape.turn_span_start, len(tape.spans)):
-            sp = tape.spans[i]
+        prefix_spans = tape.spans
+        for i in range(tape.turn_span_start, len(prefix_spans)):
+            sp = prefix_spans[i]
+            if focus.any_thinking_body and not _is_thinking_body_span(sp):
+                continue
             if focus.bank_prefix and not sp.bank.startswith(focus.bank_prefix):
                 continue
             if focus.span_kind and sp.span_kind != focus.span_kind:
                 continue
-            target_span_idx = i
-            break
-        if target_span_idx < 0:
-            return []
-        prefix_spans = tape.spans[: target_span_idx + 1]
+            if focus.anchor_kind and sp.anchor_kind != focus.anchor_kind:
+                continue
+            matched_indices.append(i)
 
-    flat_tokens: list[int] = []
-    span_banks: list[tuple[str, int]] = []
-    span_starts: list[int] = []
-    for sp in prefix_spans:
-        span_starts.append(len(flat_tokens))
-        if sp.token_ids:
-            flat_tokens.extend(sp.token_ids)
-            span_banks.append((sp.bank, len(sp.token_ids)))
+    if not matched_indices:
+        return []
+    if focus.match_occurrence == "first":
+        matched_indices = matched_indices[:1]
+    elif focus.match_occurrence == "last":
+        matched_indices = matched_indices[-1:]
 
-    target_span = prefix_spans[target_span_idx]
-    local_offsets = _resolve_cursor_offsets(tape, target_span, focus.cursor)
-    base_pos = span_starts[target_span_idx]
     out: list[CursorHit] = []
-    for off in local_offsets:
-        abs_pos = base_pos + off
-        if 0 <= abs_pos < len(flat_tokens):
-            next_tok = flat_tokens[abs_pos + 1] if (abs_pos + 1) < len(flat_tokens) else None
-            trunc_tokens = tuple(flat_tokens[: abs_pos + 1])
-            rem = len(trunc_tokens)
-            trunc_banks: list[tuple[str, int]] = []
-            for b_name, b_len in span_banks:
-                if rem <= 0:
-                    break
-                take = min(rem, b_len)
-                trunc_banks.append((b_name, take))
-                rem -= take
-            out.append(
-                CursorHit(
-                    tape_idx=tape_idx,
-                    token_ids=trunc_tokens,
-                    span_banks=tuple(trunc_banks),
-                    cursor_pos=abs_pos,
-                    observed_next_token=next_tok,
+    for target_span_idx in matched_indices:
+        active_prefix = prefix_spans[: target_span_idx + 1]
+        flat_tokens: list[int] = []
+        span_banks: list[tuple[str, int]] = []
+        span_starts: list[int] = []
+        for sp in active_prefix:
+            span_starts.append(len(flat_tokens))
+            if sp.token_ids:
+                flat_tokens.extend(sp.token_ids)
+                span_banks.append((sp.bank, len(sp.token_ids)))
+
+        target_span = active_prefix[target_span_idx]
+        local_offsets = _resolve_cursor_offsets(tape, target_span, target_span_idx, focus.cursor)
+        base_pos = span_starts[target_span_idx]
+        for off in local_offsets:
+            abs_pos = base_pos + off
+            if 0 <= abs_pos < len(flat_tokens):
+                next_tok = flat_tokens[abs_pos + 1] if (abs_pos + 1) < len(flat_tokens) else None
+                trunc_tokens = tuple(flat_tokens[: abs_pos + 1])
+                rem = len(trunc_tokens)
+                trunc_banks: list[tuple[str, int]] = []
+                for b_name, b_len in span_banks:
+                    if rem <= 0:
+                        break
+                    take = min(rem, b_len)
+                    trunc_banks.append((b_name, take))
+                    rem -= take
+                out.append(
+                    CursorHit(
+                        tape_idx=tape_idx,
+                        token_ids=trunc_tokens,
+                        span_banks=tuple(trunc_banks),
+                        cursor_pos=abs_pos,
+                        observed_next_token=next_tok,
+                    )
                 )
-            )
     return out
 
 
 @dataclass(frozen=True)
 class SensorBinding:
-    """Mid-stream `notice(...)` sensor handle ready to chain into `>> poise(...)` or `>> hold(...)`."""
+    """Mid-stream `notice(...)` sensor handle expanding `sensor >> actuator` into a 2-stage coaxial bridge."""
 
     name: str
     focus: StreamFocus
     neg_focus: StreamFocus | None = None
     placement: PlacementSpec = StageBand.MID_SENSOR
+    bank: str | None = None
+    residency: ResidencyGrade = ResidencyGrade.DYNAMIC_CARTRIDGE
+    angle_rad: float = 0.08
 
-    def __rshift__(self, actuator: Gesture) -> Gesture:
-        return replace(
-            actuator,
-            name=f"{self.name}_to_{actuator.name}",
+    def __rshift__(self, actuator: Gesture) -> CircuitProgram:
+        eff_bank = self.bank or actuator.bank
+        sensor_gesture = Gesture(
+            name=self.name,
             focus=self.focus,
             neg_focus=self.neg_focus if self.neg_focus is not None else actuator.neg_focus,
-            sensor_placement=self.placement,
+            contrast=actuator.contrast,
+            bank=eff_bank,
+            placement=self.placement,
+            residency=self.residency.meet(actuator.residency),
+            angle_rad=self.angle_rad,
+            max_subcones=1,
+            min_pos_rows=actuator.min_pos_rows,
         )
+        # Preserve `actuator.focus` when distinct, or inherit `self.focus` when `actuator` used a placeholder span.
+        act_focus = self.focus if actuator.focus == thinking_span() or actuator.focus == orient_commit() else actuator.focus
+        act_neg = actuator.neg_focus if actuator.neg_focus is not None else self.neg_focus
+        downstream = replace(
+            actuator,
+            name=f"{self.name}_to_{actuator.name}",
+            focus=act_focus,
+            neg_focus=act_neg,
+        )
+        return CircuitProgram((sensor_gesture, downstream))
 
 
 @dataclass(frozen=True)
@@ -371,9 +471,8 @@ class Gesture:
     neg_focus: StreamFocus | None = None
     bg_focus: StreamFocus | None = None
     placement: PlacementSpec = StageBand.LATE_ACTUATOR
-    sensor_placement: PlacementSpec | None = None
     residency: ResidencyGrade = ResidencyGrade.DYNAMIC_CARTRIDGE
-    angle_rad: float = 0.12
+    angle_rad: float = 0.10
     max_subcones: int = 2
     min_pos_rows: int = 4
 
@@ -410,8 +509,17 @@ def notice(
     *,
     neg_focus: StreamFocus | None = None,
     placement: PlacementSpec = StageBand.MID_SENSOR,
+    bank: str | None = None,
+    angle_rad: float = 0.08,
 ) -> SensorBinding:
-    return SensorBinding(name=name, focus=focus, neg_focus=neg_focus, placement=placement)
+    return SensorBinding(
+        name=name,
+        focus=focus,
+        neg_focus=neg_focus,
+        placement=placement,
+        bank=bank,
+        angle_rad=angle_rad,
+    )
 
 
 def unblend(
@@ -422,7 +530,7 @@ def unblend(
     contrast: StreamContrast | None = None,
     bank: str = "ThinkingStance",
     placement: PlacementSpec = StageBand.LATE_ACTUATOR,
-    angle_rad: float = 0.11,
+    angle_rad: float = 0.10,
 ) -> Gesture:
     return Gesture(
         name=name,
@@ -501,7 +609,7 @@ def poise(
     bank: str = "OrientTrunk",
     placement: PlacementSpec = StageBand.LATE_ACTUATOR,
     residency: ResidencyGrade = ResidencyGrade.DYNAMIC_CARTRIDGE,
-    angle_rad: float = 0.12,
+    angle_rad: float = 0.10,
     max_subcones: int = 2,
     min_pos_rows: int = 4,
 ) -> Gesture:

@@ -15,29 +15,61 @@ from .solver import compile_crystal_program
 from .tape import extract_tapes_from_sql_capture, load_episode_tapes_jsonl, save_episode_tapes_jsonl
 
 
+def _infer_canonical_qwen_model_id(raw_arg: str, ckpt_dir: Path | None) -> str:
+    cand = raw_arg.strip()
+    if not Path(cand).exists() and "/" in cand and not cand.startswith(("/", ".")):
+        return cand
+    if ckpt_dir is not None and (ckpt_dir / "config.json").is_file():
+        try:
+            from worker_common.checkpoint.family import _infer_measured_canonical_family
+
+            cfg = json.loads((ckpt_dir / "config.json").read_text(encoding="utf-8"))
+            inferred = _infer_measured_canonical_family(cfg, str(ckpt_dir))
+            if inferred:
+                return inferred
+        except Exception:
+            pass
+    return cand
+
+
 def _load_qwen_model_and_tokenizer(model_id_or_dir: str, *, device: str = "auto"):
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
+    try:
+        from worker_common.checkpoint.loading import (
+            _install_fast_qwen35_kernels_if_available,
+            resolve_local_or_hf_checkpoint,
+        )
+
+        _install_fast_qwen35_kernels_if_available()
+        resolved_dir: Path | None = Path(
+            resolve_local_or_hf_checkpoint(model_id_or_dir, allow_remote_download=not Path(model_id_or_dir).is_dir()).resolved_dir
+        )
+    except Exception:
+        resolved_dir = Path(model_id_or_dir).resolve() if Path(model_id_or_dir).is_dir() else None
+
+    load_target = str(resolved_dir) if resolved_dir is not None and resolved_dir.is_dir() else model_id_or_dir
+    is_local = Path(load_target).is_dir()
     eff_dev = ("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else device
     dt = torch.bfloat16 if eff_dev.startswith("cuda") else torch.float32
-    tok = AutoTokenizer.from_pretrained(model_id_or_dir, local_files_only=Path(model_id_or_dir).is_dir())
+    tok = AutoTokenizer.from_pretrained(load_target, local_files_only=is_local)
     model = AutoModelForCausalLM.from_pretrained(
-        model_id_or_dir,
+        load_target,
         dtype=dt,
         low_cpu_mem_usage=True,
-        local_files_only=Path(model_id_or_dir).is_dir(),
+        local_files_only=is_local,
     ).to(eff_dev)
     model.eval()
-    return model, tok, Path(model.config._name_or_path)
+    return model, tok, resolved_dir
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="crystal_compiler")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_ext = sub.add_parser("extract-sql-tapes", help="Extract plain EpisodeTapes JSONL from an OracleCaptureBundleJson")
-    p_ext.add_argument("--capture-json", required=True)
+    p_ext = sub.add_parser("extract-sql-tapes", help="Extract plain EpisodeTapes JSONL from OracleCaptureBundleJson(s)")
+    p_ext.add_argument("--capture-json", nargs="+", required=True)
     p_ext.add_argument("--out-jsonl", required=True)
     p_ext.add_argument("--guard-fraction", type=float, default=0.25)
 
@@ -58,7 +90,11 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     if args.cmd == "extract-sql-tapes":
-        tapes = extract_tapes_from_sql_capture(args.capture_json, guard_fraction=args.guard_fraction)
+        cap_paths = [Path(p) for p in args.capture_json]
+        tapes: list = []
+        for i, cp in enumerate(cap_paths):
+            tag = f"src{i}" if len(cap_paths) > 1 else ""
+            tapes.extend(extract_tapes_from_sql_capture(cp, guard_fraction=args.guard_fraction, source_tag=tag))
         dst = save_episode_tapes_jsonl(tapes, args.out_jsonl)
         fit_n = sum(1 for t in tapes if t.fold == "fit")
         grd_n = sum(1 for t in tapes if t.fold == "guard")
@@ -73,7 +109,7 @@ def main(argv: list[str] | None = None) -> int:
         else extract_tapes_from_sql_capture(args.capture_json)
     )
     model, tok, resolved_dir = _load_qwen_model_and_tokenizer(args.model, device=args.device)
-    canon_id = args.model_id.strip() or str(args.model)
+    canon_id = args.model_id.strip() or _infer_canonical_qwen_model_id(args.model, resolved_dir)
     adapter = QwenArchAdapter()
     program = build_sql_open_crystal_program(posture_only=bool(args.posture_only))
     res = compile_crystal_program(
@@ -83,18 +119,18 @@ def main(argv: list[str] | None = None) -> int:
         program,
         tapes,
         model_id=canon_id,
+        checkpoint_dir=resolved_dir,
         batch_size=args.batch_size,
         enforce_guard=not bool(args.no_guard_gate),
         emit_sham=bool(args.out_sham_cartridge),
     )
-    src_ckpt = resolved_dir if resolved_dir.is_dir() else None
     summary = emit_compilation_artifacts(
         res,
         adapter=adapter,
         out_cartridge_json=args.out_cartridge,
         out_scorecard_json=args.out_scorecard,
         out_sham_cartridge_json=args.out_sham_cartridge or None,
-        src_checkpoint_dir=src_ckpt,
+        src_checkpoint_dir=resolved_dir,
         out_static_checkpoint_dir=args.out_static_checkpoint_dir or None,
         out_dynamic_on_static_cartridge_json=args.out_dynamic_on_static_cartridge or None,
     )

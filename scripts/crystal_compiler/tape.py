@@ -9,11 +9,12 @@ from pathlib import Path
 from typing import Any, Literal
 
 FoldKind = Literal["fit", "guard"]
+QWEN35_THINK_CLOSE_TOKEN_ID: int = 248069
 
 
 @dataclass(frozen=True)
 class SiteCoord:
-    """Canonical layer (`"19"`) or looped `(layer, visit)` (`"17@2"`) site coordinate with optional 3-pass scale."""
+    """Canonical `ADR-03` site coordinate (`"17"` for pass 0 / feed-forward, `"17@1"` / `"17@2"` for loop passes >= 1)."""
 
     layer: int
     visit: int | None = None
@@ -25,6 +26,9 @@ class SiteCoord:
         if self.visit is not None:
             if isinstance(self.visit, bool) or not isinstance(self.visit, int) or not (0 <= self.visit < 64):
                 raise ValueError(f"SiteCoord.visit must be int in [0, 64), got {self.visit!r}")
+            # ADR-03 canonicalization: pass 0 is always represented as `visit=None` (`"17"`, never `"17@0"`).
+            if self.visit == 0:
+                object.__setattr__(self, "visit", None)
         if self.pass_scale is not None:
             if len(self.pass_scale) != 3:
                 raise ValueError(f"SiteCoord.pass_scale must have length 3, got {self.pass_scale!r}")
@@ -33,10 +37,6 @@ class SiteCoord:
     @property
     def wire_key(self) -> str:
         return f"{self.layer}@{self.visit}" if self.visit is not None else str(self.layer)
-
-    @property
-    def sort_key(self) -> tuple[int, int]:
-        return (self.visit if self.visit is not None else -1, self.layer)
 
     @classmethod
     def parse(cls, raw: SiteCoord | str | int, *, pass_scale: tuple[float, float, float] | None = None) -> SiteCoord:
@@ -91,6 +91,7 @@ class TapeSpan:
     token_ids: tuple[int, ...]
     span_kind: str = "span"
     text: str = ""
+    anchor_kind: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "token_ids", tuple(int(t) for t in self.token_ids))
@@ -109,15 +110,26 @@ class SiblingBranchWitness:
 
 @dataclass(frozen=True)
 class EpisodeTape:
-    """Immutable, compiler-plan-free recorded trajectory turn for Qwen SQL/Quant and Inkling Exo."""
+    """Immutable, compiler-plan-free recorded trajectory turn for Qwen SQL/Quant and Inkling Exo.
+
+    `repo_group_id` governs world/repository-disjoint `Fit ⊥ Guard` splitting and within-role centering.
+    `pair_group_id` (`None` unless part of a matched `ΔPrefix = 0` / Hamming-1 counterfactual twin fork)
+    groups matched pass/fail twin branches for `G_pair` covariance whitening without pooling `Pos` vs `Neg`
+    across unrelated turns.
+    """
 
     tape_id: str
     world_id: str
     fold: FoldKind
-    pair_group_id: str
     spans: tuple[TapeSpan, ...]
+    repo_group_id: str = ""
+    pair_group_id: str | None = None
     turn_span_start: int = 0
+    router_span_offset: int | None = None
+    router_cursor_offset: int | None = None
     actor_id: str = "root"
+    role_stance: str | None = None
+    boot_mode: str | None = None
     hylo_phase: str | None = None
     epistemic: EpistemicSnap = field(default_factory=EpistemicSnap)
     expected_mode: str | None = None
@@ -137,7 +149,10 @@ class EpisodeTape:
     def __post_init__(self) -> None:
         if self.fold not in ("fit", "guard"):
             raise ValueError(f"EpisodeTape.fold must be 'fit' or 'guard', got {self.fold!r}")
-        object.__setattr__(self, "world_id", str(self.world_id))
+        wid = str(self.world_id)
+        object.__setattr__(self, "world_id", wid)
+        if not self.repo_group_id:
+            object.__setattr__(self, "repo_group_id", f"world_{wid}")
         object.__setattr__(self, "spans", tuple(self.spans))
         object.__setattr__(self, "allowed_modes", tuple(str(m) for m in self.allowed_modes))
         object.__setattr__(self, "router_mode_tokens", {str(k): int(v) for k, v in self.router_mode_tokens.items()})
@@ -154,14 +169,24 @@ class EpisodeTape:
     def from_dict(cls, data: Mapping[str, Any]) -> EpisodeTape:
         ep_raw = data.get("epistemic") or {}
         pt_raw = data.get("post_think_span")
+        wid = str(data["world_id"])
         return cls(
             tape_id=str(data["tape_id"]),
-            world_id=str(data["world_id"]),
+            world_id=wid,
             fold="guard" if data.get("fold") == "guard" else "fit",
-            pair_group_id=str(data.get("pair_group_id") or f"world_{data['world_id']}"),
+            repo_group_id=str(data.get("repo_group_id") or f"world_{wid}"),
+            pair_group_id=str(data["pair_group_id"]) if data.get("pair_group_id") is not None else None,
             spans=tuple(TapeSpan(**sp) for sp in data.get("spans", ())),
             turn_span_start=int(data.get("turn_span_start", 0)),
+            router_span_offset=int(data["router_span_offset"])
+            if data.get("router_span_offset") is not None
+            else None,
+            router_cursor_offset=int(data["router_cursor_offset"])
+            if data.get("router_cursor_offset") is not None
+            else None,
             actor_id=str(data.get("actor_id", "root")),
+            role_stance=data.get("role_stance"),
+            boot_mode=data.get("boot_mode"),
             hylo_phase=data.get("hylo_phase"),
             epistemic=EpistemicSnap(**ep_raw) if isinstance(ep_raw, Mapping) else EpistemicSnap(),
             expected_mode=data.get("expected_mode"),
@@ -184,13 +209,13 @@ class EpisodeTape:
         )
 
 
-def assign_world_fold(world_id: str | int, *, guard_fraction: float = 0.25) -> FoldKind:
-    """Deterministic hash-based world-disjoint `Fit ⊥ Guard` partition (`0` cross-world leakage)."""
+def assign_world_fold(repo_or_world_id: str | int, *, guard_fraction: float = 0.25) -> FoldKind:
+    """Deterministic hash-based repository/world-disjoint `Fit ⊥ Guard` partition (`0` cross-repo leakage)."""
     if not (0.0 <= guard_fraction < 1.0):
         raise ValueError(f"guard_fraction must be in [0.0, 1.0), got {guard_fraction}")
     if guard_fraction == 0.0:
         return "fit"
-    digest = hashlib.sha256(f"portia_crystal_fold:{world_id}".encode("utf-8")).digest()
+    digest = hashlib.sha256(f"portia_crystal_fold:{repo_or_world_id}".encode("utf-8")).digest()
     bucket = int.from_bytes(digest[:8], "big") / float(1 << 64)
     return "guard" if bucket < guard_fraction else "fit"
 
@@ -231,20 +256,30 @@ def extract_tapes_from_sql_capture(
     capture_json_path: Path | str,
     *,
     guard_fraction: float = 0.25,
+    default_think_close_id: int = QWEN35_THINK_CLOSE_TOKEN_ID,
+    source_tag: str = "",
 ) -> list[EpisodeTape]:
     """Extract clean plan-free `EpisodeTape`s from a legacy `OracleCaptureBundleJson` in `< 2s`."""
     raw = json.loads(Path(capture_json_path).read_text(encoding="utf-8"))
     op_tape = raw["operational_tape"]
     raw_spans: list[Mapping[str, Any]] = op_tape["spans"]
     prefixes: list[Mapping[str, Any]] = op_tape["prefixes"]
-    # `router_mode_first_tokens` maps `token_id_str -> mode_name` in OracleCaptureBundleJson.
     mode_tokens: dict[str, int] = {
         str(mode_name): int(tok_str) for tok_str, mode_name in (raw.get("router_mode_first_tokens") or {}).items()
     }
     decisions: list[Mapping[str, Any]] = raw.get("oracle_decisions") or []
+    tag_prefix = f"{source_tag}:" if source_tag else ""
 
-    unique_worlds = sorted({str(dec.get("world_id", "0")) for dec in decisions})
-    if len(unique_worlds) >= 4:
+    # Map trajectory_id -> twin pair_group_id strictly for matched counterfactual sibling pairs.
+    traj_to_pair_group: dict[str, str] = {}
+    for rec in (raw.get("sibling_pairs") or {}).get("records") or ():
+        pid = str(rec.get("pair_id") or rec.get("family_id") or "")
+        if pid:
+            for tr_id in rec.get("trajectories") or ():
+                traj_to_pair_group[str(tr_id)] = f"twin_{tag_prefix}{pid}"
+
+    unique_worlds = sorted({f"{tag_prefix}{dec.get('world_id', '0')}" for dec in decisions})
+    if len(unique_worlds) >= 4 and guard_fraction > 0.0:
         n_guard = max(1, round(len(unique_worlds) * guard_fraction))
         ranked = sorted(
             unique_worlds,
@@ -274,11 +309,23 @@ def extract_tapes_from_sql_capture(
     for idx, dec in enumerate(decisions):
         if not dec.get("warranted", True):
             continue
-        world_str = str(dec.get("world_id", "0"))
+        world_str = f"{tag_prefix}{dec.get('world_id', '0')}"
+        traj_raw = str(dec.get("trajectory_id", "traj"))
+        traj_str = f"{tag_prefix}{traj_raw}"
         fold: FoldKind = "guard" if world_str in guard_worlds else "fit"
         tape_rec = dec["tape"]
         hist_span_ids = _unroll_prefix_chain(prefixes, tape_rec.get("history"))
         turn_span_ids = [int(s) for s in (tape_rec.get("turn") or ())]
+        turn_start = len(hist_span_ids)
+
+        router_rec = tape_rec.get("router") or {}
+        r_span_rel: int | None = None
+        r_tok_off: int | None = None
+        if router_rec.get("span") is not None and router_rec.get("token") is not None:
+            r_raw_span = int(router_rec["span"])
+            if r_raw_span in turn_span_ids:
+                r_span_rel = turn_start + turn_span_ids.index(r_raw_span)
+                r_tok_off = int(router_rec["token"])
 
         full_spans = tuple(_to_tape_span(s_idx) for s_idx in (*hist_span_ids, *turn_span_ids))
         ep_raw = dec.get("epistemic") or {}
@@ -296,16 +343,21 @@ def extract_tapes_from_sql_capture(
         pt_raw = dec.get("post_think")
         if isinstance(pt_raw, Mapping) and pt_raw.get("token_ids"):
             pt_tokens = tuple(int(t) for t in pt_raw["token_ids"])
+            pt_text = str(pt_raw.get("text") or "")
             pt_span = TapeSpan(
                 bank="ThinkingStance",
                 token_ids=pt_tokens,
                 span_kind="ThinkingBody",
-                text=str(pt_raw.get("text") or ""),
+                text=pt_text,
             )
             close_info = pt_raw.get("close") or {}
+            think_forced = close_info.get("kind") == "harness_forced"
             if close_info.get("token_id") is not None:
                 think_close_id = int(close_info["token_id"])
-            think_forced = close_info.get("kind") == "harness_forced"
+            elif pt_text.endswith("</think>") and pt_tokens:
+                think_close_id = int(pt_tokens[-1])
+            else:
+                think_close_id = default_think_close_id
 
         comp_choice = dec.get("completed_choice") or {}
         mlg = tape_rec.get("mode_label_grammar") or {}
@@ -314,12 +366,15 @@ def extract_tapes_from_sql_capture(
 
         tapes.append(
             EpisodeTape(
-                tape_id=f"{dec.get('trajectory_id', 'traj')}_{idx}",
+                tape_id=f"{traj_str}_{idx}",
                 world_id=world_str,
                 fold=fold,
-                pair_group_id=f"world_{world_str}",
+                repo_group_id=f"world_{world_str}",
+                pair_group_id=traj_to_pair_group.get(traj_raw),
                 spans=full_spans,
-                turn_span_start=len(hist_span_ids),
+                turn_span_start=turn_start,
+                router_span_offset=r_span_rel,
+                router_cursor_offset=r_tok_off,
                 epistemic=ep_snap,
                 expected_mode=dec.get("expected_mode"),
                 observed_mode=str(obs_mode) if obs_mode is not None else None,

@@ -8,14 +8,14 @@ from typing import Any
 
 import torch
 
-from .adapters.base import ArchAdapter, CursorCaptureQuery, FittedSlotBlock, ModelGeometry
+from .adapters.base import ArchAdapter, CapturedCursorPoint, CursorCaptureQuery, FittedSlotBlock, ModelGeometry
 from .optics import (
+    CarrierPulse,
     CircuitProgram,
     CursorHit,
     Gesture,
     ModeReadout,
     ScarUnblend,
-    StageBand,
     TokenCloseContrast,
     TwinBranchContrast,
     ZeroGainGuard,
@@ -46,9 +46,86 @@ class DeduplicatedCorpus:
     key_to_seq_idx: dict[tuple[tuple[int, ...], tuple[tuple[str, int], ...]], int]
 
 
-def _deterministic_subsample(hits: Sequence[CursorHit], cap: int) -> list[CursorHit]:
+class CausalActivationCache:
+    """Bit-exact in-VRAM activation memoizer keyed by strict upstream causal cone `(site, mounted_blocks_<site)`."""
+
+    def __init__(self) -> None:
+        self._store: dict[tuple[Any, int, int, str], CapturedCursorPoint] = {}
+
+    @staticmethod
+    def _upstream_sig(
+        geom: ModelGeometry,
+        site: SiteCoord,
+        mounted_blocks: Sequence[FittedSlotBlock],
+    ) -> tuple[Any, ...]:
+        if geom.total_visits > geom.num_layers:
+            return tuple((b.leaf_name, b.site.wire_key, b.slot_lo, b.slot_hi) for b in mounted_blocks)
+        upstream = tuple(
+            (b.leaf_name, b.site.wire_key, b.slot_lo, b.slot_hi)
+            for b in mounted_blocks
+            if b.site.layer < site.layer
+        )
+        if not upstream:
+            return ()
+        max_slot = max((b.slot_hi for b in mounted_blocks), default=geom.base_intermediate_size)
+        return (upstream, max_slot)
+
+    def fetch(
+        self,
+        model: Any,
+        adapter: ArchAdapter,
+        geom: ModelGeometry,
+        corpus: DeduplicatedCorpus,
+        queries: Sequence[CursorCaptureQuery],
+        mounted_blocks: Sequence[FittedSlotBlock],
+        *,
+        batch_size: int = 16,
+    ) -> dict[tuple[int, int, str], CapturedCursorPoint]:
+        out: dict[tuple[int, int, str], CapturedCursorPoint] = {}
+        missing: list[CursorCaptureQuery] = []
+        seen_missing: set[tuple[int, int, str]] = set()
+        for q in queries:
+            q_key = (q.seq_idx, q.token_pos, q.site.wire_key)
+            c_key = (self._upstream_sig(geom, q.site, mounted_blocks), *q_key)
+            cached = self._store.get(c_key)
+            if cached is not None:
+                out[q_key] = cached
+            elif q_key not in seen_missing:
+                seen_missing.add(q_key)
+                missing.append(q)
+        if missing:
+            fresh = adapter.capture_site_activations(
+                model,
+                geom,
+                corpus.sequences,
+                corpus.sequence_banks,
+                missing,
+                mounted_blocks,
+                batch_size=batch_size,
+            )
+            for q in missing:
+                q_key = (q.seq_idx, q.token_pos, q.site.wire_key)
+                pt = fresh[q_key]
+                c_key = (self._upstream_sig(geom, q.site, mounted_blocks), *q_key)
+                self._store[c_key] = pt
+                out[q_key] = pt
+        return out
+
+
+def _deterministic_subsample(
+    hits: Sequence[CursorHit],
+    cap: int,
+    tapes: Sequence[EpisodeTape] | None = None,
+) -> list[CursorHit]:
     if len(hits) <= cap or cap <= 0:
         return list(hits)
+    if tapes is not None:
+        twins = [h for h in hits if tapes[h.tape_idx].pair_group_id is not None]
+        if 0 < len(twins) < cap:
+            rest = [h for h in hits if tapes[h.tape_idx].pair_group_id is None]
+            rem_cap = cap - len(twins)
+            step = len(rest) / float(rem_cap)
+            return [*twins, *(rest[int(i * step)] for i in range(rem_cap))]
     step = len(hits) / float(cap)
     return [hits[int(i * step)] for i in range(cap)]
 
@@ -57,8 +134,12 @@ def index_program_on_tapes(
     program: CircuitProgram,
     tapes: Sequence[EpisodeTape],
     *,
-    max_fit_bg: int = 256,
-    max_guard_bg: int = 128,
+    max_fit_pos: int = 256,
+    max_fit_neg: int = 384,
+    max_fit_bg: int = 192,
+    max_guard_pos: int = 96,
+    max_guard_neg: int = 160,
+    max_guard_bg: int = 96,
 ) -> list[IndexedGestureHits]:
     """Index every `Gesture` in `program` over `tapes`, enrolling `ZeroGainGuard` (`step_back`) hits into bank `Bg`."""
     bank_guard_hits: dict[tuple[str, FoldKind], list[CursorHit]] = defaultdict(list)
@@ -88,11 +169,22 @@ def index_program_on_tapes(
             neg_keys = {(h.token_ids, h.cursor_pos) for h in neg_clean}
             merged_bg = [*by_role[("bg", f_typed)], *bank_guard_hits[(g.bank, f_typed)]]
             bg_clean = [
-                h for h in merged_bg if (h.token_ids, h.cursor_pos) not in pos_keys and (h.token_ids, h.cursor_pos) not in neg_keys
+                h
+                for h in merged_bg
+                if (h.token_ids, h.cursor_pos) not in pos_keys and (h.token_ids, h.cursor_pos) not in neg_keys
             ]
-            by_role[("neg", f_typed)] = neg_clean
+            by_role[("pos", f_typed)] = _deterministic_subsample(
+                by_role[("pos", f_typed)],
+                max_guard_pos if f_typed == "guard" else max_fit_pos,
+                tapes,
+            )
+            by_role[("neg", f_typed)] = _deterministic_subsample(
+                neg_clean,
+                max_guard_neg if f_typed == "guard" else max_fit_neg,
+                tapes,
+            )
             bg_cap = max_guard_bg if f_typed == "guard" else max_fit_bg
-            by_role[("bg", f_typed)] = _deterministic_subsample(bg_clean, bg_cap)
+            by_role[("bg", f_typed)] = _deterministic_subsample(bg_clean, bg_cap, tapes)
 
         indexed.append(
             IndexedGestureHits(
@@ -132,35 +224,76 @@ def resolve_target_direction_for_gesture(
     geom: ModelGeometry,
     pos_resids: torch.Tensor | None = None,
     neg_resids: torch.Tensor | None = None,
+    pos_coda_states: torch.Tensor | None = None,
+    pos_cursor_points: Sequence[CapturedCursorPoint] | None = None,
 ) -> torch.Tensor:
-    """Compute the raw un-projected target direction `v_target` in `R^d` before `ker(W_U_top)` projection."""
+    """Compute un-projected target direction `v_target` in `R^d` (using `readout_cotangent` / Coda pullback when present)."""
+    if pos_cursor_points and all(pt.readout_cotangent is not None for pt in pos_cursor_points):
+        cot_mean = torch.stack(
+            [pt.readout_cotangent.double() for pt in pos_cursor_points if pt.readout_cotangent is not None]
+        ).mean(dim=0)
+        if float(cot_mean.norm().item()) > 1e-9:
+            return cot_mean
+
     contrast = gesture.contrast
+    if isinstance(contrast, CarrierPulse):
+        raise ValueError(
+            f"Gesture {gesture.name!r} uses CarrierPulse(slot={contrast.slot_id}); lower carrier pulses via adapter static_edits"
+        )
+
     if isinstance(contrast, ModeReadout):
         pos_ids: set[int] = set()
         neg_ids: set[int] = set()
+        row_contrasts: list[tuple[int, tuple[int, ...]]] = []
         for h in pos_hits:
             t = tapes[h.tape_idx]
-            if contrast.target_mode in t.router_mode_tokens:
-                pos_ids.add(t.router_mode_tokens[contrast.target_mode])
+            p_tok = t.router_mode_tokens.get(contrast.target_mode)
             comps = contrast.competitor_modes or tuple(m for m in t.router_mode_tokens if m != contrast.target_mode)
-            for cm in comps:
-                if cm in t.router_mode_tokens:
-                    neg_ids.add(t.router_mode_tokens[cm])
+            n_toks = tuple(
+                t.router_mode_tokens[cm]
+                for cm in comps
+                if cm in t.router_mode_tokens and t.router_mode_tokens[cm] != p_tok
+            )
+            if p_tok is not None:
+                pos_ids.add(p_tok)
+                neg_ids.update(n_toks)
+                row_contrasts.append((p_tok, n_toks))
         if pos_ids:
-            return adapter.readout_direction(geom, sorted(pos_ids), sorted(neg_ids - pos_ids))
+            return adapter.readout_direction(
+                geom,
+                sorted(pos_ids),
+                sorted(neg_ids - pos_ids),
+                coda_states=pos_coda_states,
+                cursor_points=pos_cursor_points,
+                per_row_contrasts=row_contrasts if len(row_contrasts) == len(pos_hits) else None,
+            )
 
     if isinstance(contrast, TokenCloseContrast):
         close_ids: set[int] = set()
         cont_ids: set[int] = set()
+        row_contrasts_tc: list[tuple[int, tuple[int, ...]]] = []
         for h in pos_hits:
             t = tapes[h.tape_idx]
             cid = contrast.close_token_id if contrast.close_token_id is not None else t.think_close_token_id
             if cid is not None:
-                close_ids.add(int(cid))
-            if h.observed_next_token is not None and h.observed_next_token != cid:
-                cont_ids.add(int(h.observed_next_token))
+                c_int = int(cid)
+                close_ids.add(c_int)
+                nt_tup = (
+                    (int(h.observed_next_token),)
+                    if (h.observed_next_token is not None and h.observed_next_token != c_int)
+                    else ()
+                )
+                cont_ids.update(nt_tup)
+                row_contrasts_tc.append((c_int, nt_tup))
         if close_ids:
-            return adapter.readout_direction(geom, sorted(close_ids), sorted(cont_ids - close_ids))
+            return adapter.readout_direction(
+                geom,
+                sorted(close_ids),
+                sorted(cont_ids - close_ids),
+                coda_states=pos_coda_states,
+                cursor_points=pos_cursor_points,
+                per_row_contrasts=row_contrasts_tc if len(row_contrasts_tc) == len(pos_hits) else None,
+            )
 
     if isinstance(contrast, TwinBranchContrast):
         pos_toks: set[int] = set()
@@ -170,7 +303,13 @@ def resolve_target_direction_for_gesture(
             pos_toks.update(t.target_continuation_tokens)
             neg_toks.update(t.competitor_continuation_tokens)
         if pos_toks:
-            return adapter.readout_direction(geom, sorted(pos_toks), sorted(neg_toks - pos_toks))
+            return adapter.readout_direction(
+                geom,
+                sorted(pos_toks),
+                sorted(neg_toks - pos_toks),
+                coda_states=pos_coda_states,
+                cursor_points=pos_cursor_points,
+            )
 
     if isinstance(contrast, ScarUnblend) and pos_resids is not None and pos_resids.shape[0] > 0:
         if neg_resids is not None and neg_resids.shape[0] > 0:
@@ -183,9 +322,7 @@ def resolve_target_direction_for_gesture(
         if float(diff.norm().item()) > 1e-9:
             return diff
 
-    fallback = torch.ones(geom.d_model, dtype=torch.float64)
-    fallback[1::2] = -1.0
-    return fallback
+    raise ValueError(f"Unable to resolve non-degenerate target direction for gesture {gesture.name!r}")
 
 
 def select_best_site_by_scan(
@@ -199,8 +336,9 @@ def select_best_site_by_scan(
     *,
     batch_size: int = 16,
     max_scan_rows: int = 48,
+    act_cache: CausalActivationCache | None = None,
 ) -> SiteCoord:
-    """Empirical readability x `ker(W_U_top)` free-fiber leverage scan across `StageBand` candidate sites."""
+    """Empirical readability x `forbidden_write_basis` free-fiber leverage scan across `StageBand` sites."""
     plc = hits.gesture.placement
     if isinstance(plc, SiteCoord):
         return plc
@@ -219,30 +357,47 @@ def select_best_site_by_scan(
         for site in cands:
             queries.append(CursorCaptureQuery(seq_idx=s_idx, token_pos=h.cursor_pos, site=site))
 
-    acts = adapter.capture_site_activations(
-        model, geom, corpus.sequences, corpus.sequence_banks, queries, mounted_blocks, batch_size=batch_size
-    )
+    if act_cache is not None:
+        acts = act_cache.fetch(model, adapter, geom, corpus, queries, mounted_blocks, batch_size=batch_size)
+    else:
+        acts = adapter.capture_site_activations(
+            model, geom, corpus.sequences, corpus.sequence_banks, queries, mounted_blocks, batch_size=batch_size
+        )
 
-    q_wu = geom.w_u_top_basis
     best_site = cands[-1]
     best_score = -1.0
     for site in cands:
-        xp = torch.stack(
-            [acts[(corpus.key_to_seq_idx[(h.token_ids, h.span_banks)], h.cursor_pos, site.wire_key)][1] for h in sample_pos]
-        ).double()
-        xn = torch.stack(
-            [acts[(corpus.key_to_seq_idx[(h.token_ids, h.span_banks)], h.cursor_pos, site.wire_key)][1] for h in sample_neg]
-        ).double()
-        rp = torch.stack(
-            [acts[(corpus.key_to_seq_idx[(h.token_ids, h.span_banks)], h.cursor_pos, site.wire_key)][0] for h in sample_pos]
-        ).double()
+        pts_p = [acts[(corpus.key_to_seq_idx[(h.token_ids, h.span_banks)], h.cursor_pos, site.wire_key)] for h in sample_pos]
+        pts_n = [acts[(corpus.key_to_seq_idx[(h.token_ids, h.span_banks)], h.cursor_pos, site.wire_key)] for h in sample_neg]
+        xp = torch.stack([pt.mlp_in for pt in pts_p]).double()
+        xn = torch.stack([pt.mlp_in for pt in pts_n]).double()
+        rp = torch.stack([pt.resid_pre for pt in pts_p]).double()
+        rn = torch.stack([pt.resid_pre for pt in pts_n]).double()
+        coda_p = (
+            torch.stack([pt.coda_norm_input for pt in pts_p if pt.coda_norm_input is not None])
+            if all(pt.coda_norm_input is not None for pt in pts_p)
+            else None
+        )
+
         mu_diff = xp.mean(dim=0) - xn.mean(dim=0)
         var_sum = xp.var(dim=0, unbiased=False).mean() + xn.var(dim=0, unbiased=False).mean() + 1e-6
         fisher_snr = float(mu_diff.norm().item()) / float(var_sum.sqrt().item())
 
-        v_dir = resolve_target_direction_for_gesture(hits.gesture, sample_pos, sample_neg, tapes, adapter, geom, rp)
-        if q_wu.numel() > 0:
-            v_free = v_dir - q_wu.T @ (q_wu @ v_dir)
+        v_dir = resolve_target_direction_for_gesture(
+            hits.gesture,
+            sample_pos,
+            sample_neg,
+            tapes,
+            adapter,
+            geom,
+            pos_resids=rp,
+            neg_resids=rn,
+            pos_coda_states=coda_p,
+            pos_cursor_points=pts_p,
+        )
+        q_forb = adapter.forbidden_write_basis(geom, site, xp.float(), residency=hits.gesture.residency)
+        if q_forb.numel() > 0:
+            v_free = v_dir - q_forb.T @ (q_forb @ v_dir)
             leverage = float(v_free.norm().item()) / max(1e-9, float(v_dir.norm().item()))
         else:
             leverage = 1.0

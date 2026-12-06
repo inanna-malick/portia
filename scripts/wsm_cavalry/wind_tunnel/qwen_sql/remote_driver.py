@@ -114,7 +114,8 @@ def execute_remote_wind_tunnel(
                     rem_spec,
                     "--out-archive",
                     rem_archive,
-                ]
+                ],
+                timeout=7200.0,
             )
             local_archive = out_dir / f"results_{spec.scale_tag}.tar.gz"
             lease.download(rem_archive, local_archive)

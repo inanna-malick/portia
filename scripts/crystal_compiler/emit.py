@@ -10,68 +10,15 @@ from typing import Any
 
 from worker_common.banks import validate_mlp_bundle_tensors
 
-from .adapters.base import ArchAdapter, FittedSlotBlock, ModelGeometry, StaticWeightEdit
+from .adapters.base import (
+    ArchAdapter,
+    FittedSlotBlock,
+    ModelGeometry,
+    StaticWeightEdit,
+    allocate_non_overlapping_slots,
+)
 from .optics import ResidencyGrade
 from .solver import CompilationResult
-
-
-def allocate_non_overlapping_slots(
-    blocks: Sequence[FittedSlotBlock],
-    *,
-    base_intermediate_size: int,
-) -> tuple[list[FittedSlotBlock], int]:
-    """Pack `STATIC_TRUNK` slots in `[base_m .. base_m + static_w)` and reuse dynamic lanes across disjoint `banks`."""
-    static_by_site: dict[str, int] = defaultdict(int)
-    placed: list[FittedSlotBlock] = []
-
-    for blk in blocks:
-        if blk.residency is ResidencyGrade.STATIC_TRUNK:
-            cur = base_intermediate_size + static_by_site[blk.site.wire_key]
-            width = blk.num_slots
-            placed.append(
-                FittedSlotBlock(
-                    leaf_name=blk.leaf_name,
-                    site=blk.site,
-                    bank=blk.bank,
-                    residency=blk.residency,
-                    slot_lo=cur,
-                    slot_hi=cur + width,
-                    w_gate=blk.w_gate,
-                    w_up=blk.w_up,
-                    w_down=blk.w_down,
-                    metrics=blk.metrics,
-                )
-            )
-            static_by_site[blk.site.wire_key] += width
-
-    max_static_width = max(static_by_site.values(), default=0)
-    dyn_base = base_intermediate_size + max_static_width
-    dyn_by_bank_site: dict[tuple[str, str], int] = defaultdict(int)
-
-    for blk in blocks:
-        if blk.residency is ResidencyGrade.DYNAMIC_CARTRIDGE:
-            key = (blk.bank, blk.site.wire_key)
-            cur = dyn_base + dyn_by_bank_site[key]
-            width = blk.num_slots
-            placed.append(
-                FittedSlotBlock(
-                    leaf_name=blk.leaf_name,
-                    site=blk.site,
-                    bank=blk.bank,
-                    residency=blk.residency,
-                    slot_lo=cur,
-                    slot_hi=cur + width,
-                    w_gate=blk.w_gate,
-                    w_up=blk.w_up,
-                    w_down=blk.w_down,
-                    metrics=blk.metrics,
-                )
-            )
-            dyn_by_bank_site[key] += width
-
-    max_dyn_width = max(dyn_by_bank_site.values(), default=0)
-    widened_slots = max(1, max_static_width + max_dyn_width)
-    return placed, widened_slots
 
 
 def _slot_entry_dict(blk: FittedSlotBlock) -> dict[str, Any]:
@@ -84,6 +31,12 @@ def _slot_entry_dict(blk: FittedSlotBlock) -> dict[str, Any]:
     }
     if blk.site.pass_scale is not None:
         entry["pass_scale"] = list(blk.site.pass_scale)
+    if blk.post_conv_calibrated:
+        entry["post_conv_calibrated"] = True
+    if blk.router_weights is not None:
+        entry["router_weights"] = blk.router_weights.tolist()
+    if blk.router_biases is not None:
+        entry["router_biases"] = blk.router_biases.tolist()
     return entry
 
 
@@ -91,10 +44,17 @@ def build_wire_cartridge_manifest(
     geom: ModelGeometry,
     blocks: Sequence[FittedSlotBlock],
     *,
+    adapter: ArchAdapter | None = None,
     base_intermediate_override: int | None = None,
     include_static_in_manifest: bool = True,
+    vocab_patches: Sequence[dict[str, Any]] = (),
+    inkling_brakes: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Serialize `FittedSlotBlock`s into `WireCartridgeManifestJson` / `WireSiteCartridgeManifestJson`."""
+    """Serialize `FittedSlotBlock`s into `WireCartridgeManifestJson` / `WireSiteCartridgeManifestJson`.
+
+    Preserves `widened_slots == 0` when `eff_blocks` is empty so alcove/vocab-only Inkling manifests validate
+    cleanly across both Python (`sidecar_banks/manifest.py`) and Rust (`manifest.rs:359-373`).
+    """
     eff_blocks = [
         b for b in blocks if include_static_in_manifest or b.residency is ResidencyGrade.DYNAMIC_CARTRIDGE
     ]
@@ -123,14 +83,26 @@ def build_wire_cartridge_manifest(
     }
     if permanent_static:
         manifest["permanent_static"] = dict(sorted(permanent_static.items()))
+    if geom.gate_softcap is not None and geom.up_softcap is not None:
+        manifest["softcapped_swiglu"] = {
+            "gate_softcap": float(geom.gate_softcap),
+            "up_softcap": float(geom.up_softcap),
+        }
+    if vocab_patches:
+        manifest["vocab_patches"] = list(vocab_patches)
+    if inkling_brakes is not None:
+        manifest["inkling_brakes"] = dict(inkling_brakes)
 
-    if not has_visit_coord and (manifest["banks"] or manifest.get("permanent_static")):
-        validate_mlp_bundle_tensors(
-            manifest,
-            d_model=geom.d_model,
-            base_m=base_m,
-            num_layers=geom.num_layers,
-        )
+    if manifest["banks"] or manifest.get("permanent_static") or vocab_patches or inkling_brakes is not None:
+        if adapter is not None:
+            adapter.validate_manifest(manifest, geom, base_m=base_m)
+        elif not has_visit_coord and (manifest["banks"] or manifest.get("permanent_static")):
+            validate_mlp_bundle_tensors(
+                manifest,
+                d_model=geom.d_model,
+                base_m=base_m,
+                num_layers=geom.num_layers,
+            )
     return manifest
 
 
@@ -155,56 +127,86 @@ def emit_compilation_artifacts(
         "dynamic_cartridge_organs": sum(1 for b in result.blocks if b.residency is ResidencyGrade.DYNAMIC_CARTRIDGE),
     }
 
-    if out_cartridge_json is not None and result.blocks:
-        manifest = build_wire_cartridge_manifest(result.geom, result.blocks, include_static_in_manifest=True)
-        dst = Path(out_cartridge_json)
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        dst.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        summary["cartridge_json"] = str(dst)
-
-    if out_sham_cartridge_json is not None and result.sham_blocks:
-        sham_manifest = build_wire_cartridge_manifest(result.geom, result.sham_blocks, include_static_in_manifest=True)
-        dst_s = Path(out_sham_cartridge_json)
-        dst_s.parent.mkdir(parents=True, exist_ok=True)
-        dst_s.write_text(json.dumps(sham_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        summary["sham_cartridge_json"] = str(dst_s)
-
-    if out_static_checkpoint_dir is not None and src_checkpoint_dir is not None and adapter is not None:
-        static_only = [b for b in result.blocks if b.residency is ResidencyGrade.STATIC_TRUNK]
-        placed_static, _ = allocate_non_overlapping_slots(
-            static_only, base_intermediate_size=result.geom.base_intermediate_size
-        )
-        export_receipt = adapter.export_static_checkpoint(
-            Path(src_checkpoint_dir),
-            Path(out_static_checkpoint_dir),
-            result.geom,
-            placed_static,
-            static_edits=static_edits,
-        )
-        summary["static_checkpoint"] = export_receipt
-        new_base_m = int(export_receipt["upgraded_intermediate_size"])
-        dyn_only = [b for b in result.blocks if b.residency is ResidencyGrade.DYNAMIC_CARTRIDGE]
-        if out_dynamic_on_static_cartridge_json is not None and dyn_only:
-            dyn_manifest = build_wire_cartridge_manifest(
-                result.geom,
-                dyn_only,
-                base_intermediate_override=new_base_m,
-                include_static_in_manifest=False,
-            )
-            dst_d = Path(out_dynamic_on_static_cartridge_json)
-            dst_d.parent.mkdir(parents=True, exist_ok=True)
-            dst_d.write_text(json.dumps(dyn_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-            summary["dynamic_on_static_cartridge_json"] = str(dst_d)
-
     if out_scorecard_json is not None:
         card_payload = {
             "schema": "portia-crystal-scorecard-v1",
-            "summary": summary,
+            "summary": dict(summary),
             "stages": {sc.name: asdict(sc) for sc in result.scorecards},
         }
         dst_c = Path(out_scorecard_json)
         dst_c.parent.mkdir(parents=True, exist_ok=True)
         dst_c.write_text(json.dumps(card_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         summary["scorecard_json"] = str(dst_c)
+
+    has_any_payload = bool(result.blocks or result.vocab_patches or result.inkling_brakes is not None)
+    if out_cartridge_json is not None:
+        if not has_any_payload:
+            raise RuntimeError(
+                f"Cannot emit executable cartridge to {out_cartridge_json}: 0 organs/patches passed Fit/Guard gates"
+            )
+        manifest = build_wire_cartridge_manifest(
+            result.geom,
+            result.blocks,
+            adapter=adapter,
+            include_static_in_manifest=True,
+            vocab_patches=result.vocab_patches,
+            inkling_brakes=result.inkling_brakes,
+        )
+        dst = Path(out_cartridge_json)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        summary["cartridge_json"] = str(dst)
+
+    if out_sham_cartridge_json is not None and (result.sham_blocks or result.vocab_patches or result.inkling_brakes is not None):
+        sham_manifest = build_wire_cartridge_manifest(
+            result.geom,
+            result.sham_blocks,
+            adapter=adapter,
+            include_static_in_manifest=True,
+            vocab_patches=result.vocab_patches,
+            inkling_brakes=result.inkling_brakes,
+        )
+        dst_s = Path(out_sham_cartridge_json)
+        dst_s.parent.mkdir(parents=True, exist_ok=True)
+        dst_s.write_text(json.dumps(sham_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        summary["sham_cartridge_json"] = str(dst_s)
+
+    if out_static_checkpoint_dir is not None:
+        eff_src = Path(src_checkpoint_dir) if src_checkpoint_dir is not None else result.geom.checkpoint_dir
+        if eff_src is None or not eff_src.is_dir() or adapter is None:
+            raise ValueError(
+                f"out_static_checkpoint_dir ({out_static_checkpoint_dir}) requires a resolved local src_checkpoint_dir and adapter"
+            )
+        static_only = [b for b in result.blocks if b.residency is ResidencyGrade.STATIC_TRUNK]
+        placed_static, _ = allocate_non_overlapping_slots(
+            static_only, base_intermediate_size=result.geom.base_intermediate_size
+        )
+        merged_edits = (*result.static_edits, *static_edits)
+        export_receipt = adapter.export_static_checkpoint(
+            eff_src,
+            Path(out_static_checkpoint_dir),
+            result.geom,
+            placed_static,
+            static_edits=merged_edits,
+        )
+        summary["static_checkpoint"] = export_receipt
+        new_base_m = int(export_receipt["upgraded_intermediate_size"])
+        dyn_only = [b for b in result.blocks if b.residency is ResidencyGrade.DYNAMIC_CARTRIDGE]
+        if out_dynamic_on_static_cartridge_json is not None and (
+            dyn_only or result.vocab_patches or result.inkling_brakes is not None
+        ):
+            dyn_manifest = build_wire_cartridge_manifest(
+                result.geom,
+                dyn_only,
+                adapter=adapter,
+                base_intermediate_override=new_base_m,
+                include_static_in_manifest=False,
+                vocab_patches=result.vocab_patches,
+                inkling_brakes=result.inkling_brakes,
+            )
+            dst_d = Path(out_dynamic_on_static_cartridge_json)
+            dst_d.parent.mkdir(parents=True, exist_ok=True)
+            dst_d.write_text(json.dumps(dyn_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            summary["dynamic_on_static_cartridge_json"] = str(dst_d)
 
     return summary

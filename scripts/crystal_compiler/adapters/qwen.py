@@ -1,4 +1,4 @@
-"""Qwen3 / Qwen3.5 (`Gated-DeltaNet + Full-GQA`) `ArchAdapter` with in-VRAM causal mounting & `.safetensors` export."""
+"""Qwen3 / Qwen3.5 (`Gated-DeltaNet + Full-GQA`) `ArchAdapter` with zero-`lm_head` capture & multi-shard export."""
 from __future__ import annotations
 
 from collections import defaultdict
@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from contextlib import ExitStack
 import gc
 import json
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -15,20 +16,40 @@ from typing import Any
 
 import torch
 
+from worker_common.banks import validate_mlp_bundle_tensors
 from worker_common.qwen_mlp import ProjectionRows, SlotProjection, StaticBankRouting, physical_bank_projections
 
-from ..optics import ResidencyGrade, StageBand
+from ..optics import PlacementSpec, ResidencyGrade, StageBand
 from ..tape import SiteCoord
-from .base import ArchAdapter, CursorCaptureQuery, FittedSlotBlock, ModelGeometry, StaticWeightEdit
+from .base import (
+    ArchAdapter,
+    CapturedCursorPoint,
+    CursorCaptureQuery,
+    FittedSlotBlock,
+    ModelGeometry,
+    StaticWeightEdit,
+    eval_swiglu_activation,
+)
+
+QWEN35_NATURAL_VOCAB_LIMIT: int = 248_077
 
 
 def _unwrap_qwen_backbone(model: Any) -> tuple[Any, Any, Any]:
-    if hasattr(model, "model") and hasattr(model.model, "layers"):
-        backbone = model.model
-    elif hasattr(model, "language_model") and hasattr(model.language_model, "model"):
-        backbone = model.language_model.model
-    else:
-        backbone = model
+    try:
+        from worker_common.checkpoint.loading import unwrap_text_backbone
+
+        backbone = unwrap_text_backbone(model)
+    except Exception:
+        backbone = None
+    if backbone is None or not hasattr(backbone, "layers"):
+        if hasattr(model, "model") and hasattr(model.model, "layers"):
+            backbone = model.model
+        elif hasattr(model, "model") and hasattr(model.model, "language_model") and hasattr(model.model.language_model, "layers"):
+            backbone = model.model.language_model
+        elif hasattr(model, "language_model") and hasattr(model.language_model, "model"):
+            backbone = model.language_model.model
+        else:
+            backbone = model
     layers = backbone.layers
     final_norm = getattr(backbone, "norm", None)
     lm_head = getattr(model, "lm_head", None)
@@ -86,8 +107,8 @@ class QwenArchAdapter(ArchAdapter):
         model_id: str,
         *,
         top_k_wu: int = 192,
+        checkpoint_dir: Path | None = None,
     ) -> ModelGeometry:
-        del tokenizer
         _, layers, (final_norm, lm_head) = _unwrap_qwen_backbone(model)
         num_layers = len(layers)
         gate_w = layers[0].mlp.gate_proj.weight
@@ -98,19 +119,21 @@ class QwenArchAdapter(ArchAdapter):
         vocab_size = int(w_u.shape[0])
         dtype_name = str(gate_w.dtype).removeprefix("torch.")
 
-        eff_wu = (w_u * final_scale.unsqueeze(0)).to(dtype=torch.float64)
-        max_rows = min(vocab_size, 32768)
-        if vocab_size > max_rows:
-            row_norms = eff_wu.norm(dim=1)
-            top_rows = torch.topk(row_norms, k=max_rows).indices
-            eff_wu_sub = eff_wu.index_select(0, top_rows)
-        else:
-            eff_wu_sub = eff_wu
-        _, s_vals, vh = torch.linalg.svd(eff_wu_sub, full_matrices=False)
-        k_keep = min(int(top_k_wu), int(vh.shape[0]), max(2, d_model // 3))
-        if s_vals.numel() > 0 and float(s_vals[0].item()) > 0.0:
-            valid = s_vals[:k_keep] > (1e-8 * float(s_vals[0].item()))
-            w_u_top = vh[:k_keep][valid].contiguous()
+        nat_limit = vocab_size
+        if "qwen3.5" in model_id.lower() or "qwen3_5" in model_id.lower():
+            nat_limit = min(vocab_size, QWEN35_NATURAL_VOCAB_LIMIT)
+        elif tokenizer is not None and hasattr(tokenizer, "__len__"):
+            nat_limit = min(vocab_size, max(1, len(tokenizer)))
+
+        # Exact full-vocabulary `[d_model, d_model]` Gram `eigh` excluding dead padded tail rows (`< 30 ms`).
+        eff_wu = (w_u[:nat_limit] * final_scale.unsqueeze(0)).to(dtype=torch.float64)
+        gram = eff_wu.T @ eff_wu
+        eigvals, eigvecs = torch.linalg.eigh(gram)
+        k_keep = min(int(top_k_wu), d_model, max(2, d_model // 3))
+        top_vals = eigvals[-k_keep:].flip(0)
+        top_vecs = eigvecs[:, -k_keep:].flip(1).T.contiguous()
+        if top_vals.numel() > 0 and float(top_vals[0].item()) > 0.0:
+            w_u_top = top_vecs[top_vals > (1e-14 * float(top_vals[0].item()))].contiguous()
         else:
             w_u_top = torch.zeros((0, d_model), dtype=torch.float64)
 
@@ -128,6 +151,8 @@ class QwenArchAdapter(ArchAdapter):
             w_u=w_u,
             final_norm_scale=final_scale,
             w_u_top_basis=w_u_top,
+            natural_vocab_limit=nat_limit,
+            checkpoint_dir=checkpoint_dir,
         )
 
     def candidate_sites(self, geom: ModelGeometry, band: StageBand) -> tuple[SiteCoord, ...]:
@@ -142,6 +167,35 @@ class QwenArchAdapter(ArchAdapter):
             idxs = sorted({max(2, int(round(0.75 * n))), max(2, int(round(0.84 * n))), max(2, n - 2)})
         return tuple(SiteCoord(layer=min(n - 1, i)) for i in idxs)
 
+    def visit_step_index(self, geom: ModelGeometry, plc: PlacementSpec) -> int:
+        if isinstance(plc, SiteCoord):
+            return plc.layer
+        cands = self.candidate_sites(geom, plc)
+        return cands[0].layer if cands else 0
+
+    def diode_targets(self, geom: ModelGeometry) -> tuple[float, float, float]:
+        del geom
+        return (4.2, -8.0, -2.0)
+
+    def eval_gated_activation(
+        self,
+        geom: ModelGeometry,
+        gate_pre: torch.Tensor,
+        up_pre: torch.Tensor,
+    ) -> torch.Tensor:
+        return eval_swiglu_activation(gate_pre, up_pre, gate_softcap=geom.gate_softcap, up_softcap=geom.up_softcap)
+
+    def forbidden_write_basis(
+        self,
+        geom: ModelGeometry,
+        site: SiteCoord,
+        x_pos: torch.Tensor | None = None,
+        *,
+        residency: ResidencyGrade = ResidencyGrade.DYNAMIC_CARTRIDGE,
+    ) -> torch.Tensor:
+        del site, x_pos, residency
+        return geom.w_u_top_basis
+
     @torch.no_grad()
     def capture_site_activations(
         self,
@@ -153,10 +207,10 @@ class QwenArchAdapter(ArchAdapter):
         mounted_blocks: Sequence[FittedSlotBlock] = (),
         *,
         batch_size: int = 16,
-    ) -> dict[tuple[int, int, str], tuple[torch.Tensor, torch.Tensor]]:
+    ) -> dict[tuple[int, int, str], CapturedCursorPoint]:
         if not queries or not sequences:
             return {}
-        _, layers, _ = _unwrap_qwen_backbone(model)
+        backbone, layers, _ = _unwrap_qwen_backbone(model)
         dev = next(model.parameters()).device
         m_dtype = layers[0].mlp.gate_proj.weight.dtype
 
@@ -166,14 +220,14 @@ class QwenArchAdapter(ArchAdapter):
             queries_by_seq[q.seq_idx].append(q)
             wanted_layers.add(q.site.layer)
 
-        active_seq_indices = sorted(queries_by_seq.keys())
+        # Sort descending by sequence length so similar-length prefixes batch tightly with minimal padding.
+        active_seq_indices = sorted(queries_by_seq.keys(), key=lambda s: len(sequences[s]), reverse=True)
         eff_batch = int(batch_size)
         if dev.type == "cuda" and torch.cuda.is_available():
-            total_mem = torch.cuda.get_device_properties(dev).total_memory
-            if total_mem < 20 * (1024**3):
+            if torch.cuda.get_device_properties(dev).total_memory < 20 * (1024**3):
                 eff_batch = min(eff_batch, 8)
 
-        results: dict[tuple[int, int, str], tuple[torch.Tensor, torch.Tensor]] = {}
+        results: dict[tuple[int, int, str], CapturedCursorPoint] = {}
         last_heartbeat = time.monotonic()
 
         with ExitStack() as mount_stack:
@@ -187,9 +241,11 @@ class QwenArchAdapter(ArchAdapter):
                     cur_m = int(mlp.gate_proj.weight.shape[0])
                     if max_slot > cur_m:
                         pad_m = max_slot - cur_m
-                        old_g = mlp.gate_proj.weight.data
-                        old_u = mlp.up_proj.weight.data
-                        old_d = mlp.down_proj.weight.data
+                        old_g, old_u, old_d = (
+                            mlp.gate_proj.weight.data,
+                            mlp.up_proj.weight.data,
+                            mlp.down_proj.weight.data,
+                        )
                         mount_stack.callback(setattr, mlp.gate_proj.weight, "data", old_g)
                         mount_stack.callback(setattr, mlp.up_proj.weight, "data", old_u)
                         mount_stack.callback(setattr, mlp.down_proj.weight, "data", old_d)
@@ -221,21 +277,33 @@ class QwenArchAdapter(ArchAdapter):
             cursor = 0
             cur_chunk = max(1, eff_batch)
             while cursor < len(active_seq_indices):
-                t_max = max(len(sequences[s]) for s in active_seq_indices[cursor : cursor + cur_chunk])
+                t_max_cand = max(len(sequences[s]) for s in active_seq_indices[cursor : cursor + cur_chunk])
                 if dev.type == "cuda" and torch.cuda.is_available():
                     if torch.cuda.get_device_properties(dev).total_memory < 20 * (1024**3):
-                        cur_chunk = min(cur_chunk, max(1, 8192 // max(1, t_max)))
+                        cur_chunk = min(cur_chunk, max(1, 8192 // max(1, t_max_cand)))
                 batch_ids = active_seq_indices[cursor : cursor + cur_chunk]
                 max_len = max(len(sequences[s]) for s in batch_ids)
+                min_len = min(len(sequences[s]) for s in batch_ids)
                 input_ids = torch.zeros((len(batch_ids), max_len), dtype=torch.long, device=dev)
-                attn_mask = torch.zeros((len(batch_ids), max_len), dtype=torch.long, device=dev)
+                attn_mask = (
+                    None
+                    if min_len == max_len
+                    else torch.zeros((len(batch_ids), max_len), dtype=torch.long, device=dev)
+                )
                 for b_i, s_idx in enumerate(batch_ids):
                     seq = sequences[s_idx]
                     input_ids[b_i, : len(seq)] = torch.tensor(seq, dtype=torch.long, device=dev)
-                    attn_mask[b_i, : len(seq)] = 1
+                    if attn_mask is not None:
+                        attn_mask[b_i, : len(seq)] = 1
 
-                captured_resid: dict[int, torch.Tensor] = {}
-                captured_norm: dict[int, torch.Tensor] = {}
+                # Pre-index per-layer `(b_i, s_idx, token_pos, wire_key)` so hooks slice immediately and free `[B, T, D]`.
+                layer_targets: dict[int, list[tuple[int, int, int, str]]] = defaultdict(list)
+                for b_i, s_idx in enumerate(batch_ids):
+                    for q in queries_by_seq[s_idx]:
+                        layer_targets[q.site.layer].append((b_i, s_idx, q.token_pos, q.site.wire_key))
+
+                sliced_resid: dict[tuple[int, int, str], torch.Tensor] = {}
+                sliced_norm: dict[tuple[int, int, str], torch.Tensor] = {}
                 try:
                     with ExitStack() as step_stack:
                         if layer_bank_specs:
@@ -253,26 +321,36 @@ class QwenArchAdapter(ArchAdapter):
                             )
 
                         for l_idx in sorted(wanted_layers):
+                            targets = layer_targets[l_idx]
 
-                            def _pre_norm_hook(_mod: Any, args: tuple[Any, ...], li: int = l_idx) -> None:
-                                captured_resid[li] = args[0].detach()
+                            def _pre_norm_hook(
+                                _mod: Any, args: tuple[Any, ...], kwargs: dict[str, Any], tgs=targets
+                            ) -> None:
+                                h_in = args[0] if args else next(iter(kwargs.values()))
+                                for bi, si, tpos, wkey in tgs:
+                                    sliced_resid[(si, tpos, wkey)] = h_in[bi, tpos].detach().float().cpu()
 
-                            def _post_norm_hook(_mod: Any, _args: tuple[Any, ...], out: Any, li: int = l_idx) -> None:
-                                captured_norm[li] = out.detach()
+                            def _post_norm_hook(
+                                _mod: Any, _args: tuple[Any, ...], out: Any, tgs=targets
+                            ) -> None:
+                                for bi, si, tpos, wkey in tgs:
+                                    sliced_norm[(si, tpos, wkey)] = out[bi, tpos].detach().float().cpu()
 
-                            h1 = layers[l_idx].post_attention_layernorm.register_forward_pre_hook(_pre_norm_hook)
+                            h1 = layers[l_idx].post_attention_layernorm.register_forward_pre_hook(
+                                _pre_norm_hook, with_kwargs=True
+                            )
                             h2 = layers[l_idx].post_attention_layernorm.register_forward_hook(_post_norm_hook)
                             step_stack.callback(h1.remove)
                             step_stack.callback(h2.remove)
 
-                        model(input_ids=input_ids, attention_mask=attn_mask, use_cache=False)
+                        # Call `backbone` directly (skipping `[B, T, 248320]` `lm_head` allocation) when supported.
+                        try:
+                            backbone(input_ids=input_ids, attention_mask=attn_mask, use_cache=False)
+                        except TypeError:
+                            model(input_ids=input_ids, attention_mask=attn_mask, use_cache=False)
 
-                    for b_i, s_idx in enumerate(batch_ids):
-                        for q in queries_by_seq[s_idx]:
-                            li = q.site.layer
-                            r_vec = captured_resid[li][b_i, q.token_pos].float().cpu()
-                            x_vec = captured_norm[li][b_i, q.token_pos].float().cpu()
-                            results[(s_idx, q.token_pos, q.site.wire_key)] = (r_vec, x_vec)
+                    for key, r_vec in sliced_resid.items():
+                        results[key] = CapturedCursorPoint(resid_pre=r_vec, mlp_in=sliced_norm[key])
 
                     cursor += len(batch_ids)
                     now = time.monotonic()
@@ -286,8 +364,8 @@ class QwenArchAdapter(ArchAdapter):
                     is_oom = isinstance(exc, torch.OutOfMemoryError) or "out of memory" in str(exc).lower()
                     if not is_oom or len(batch_ids) <= 1:
                         raise
-                    captured_resid.clear()
-                    captured_norm.clear()
+                    sliced_resid.clear()
+                    sliced_norm.clear()
                     del input_ids, attn_mask
                     traceback.clear_frames(exc.__traceback__)
                     gc.collect()
@@ -301,7 +379,12 @@ class QwenArchAdapter(ArchAdapter):
         geom: ModelGeometry,
         pos_token_ids: Sequence[int],
         neg_token_ids: Sequence[int],
+        *,
+        coda_states: torch.Tensor | None = None,
+        cursor_points: Sequence[CapturedCursorPoint] | None = None,
+        per_row_contrasts: Sequence[tuple[int, tuple[int, ...]]] | None = None,
     ) -> torch.Tensor:
+        del coda_states, cursor_points, per_row_contrasts
         if not pos_token_ids:
             raise ValueError("readout_direction requires non-empty pos_token_ids")
         pos_idx = torch.tensor(list(pos_token_ids), dtype=torch.long)
@@ -310,7 +393,8 @@ class QwenArchAdapter(ArchAdapter):
             neg_idx = torch.tensor(list(neg_token_ids), dtype=torch.long)
             neg_mean = geom.w_u.index_select(0, neg_idx).mean(dim=0)
         else:
-            neg_mean = geom.w_u[: min(4096, geom.vocab_size)].mean(dim=0)
+            nat = geom.natural_vocab_limit or geom.vocab_size
+            neg_mean = geom.w_u[: min(4096, nat)].mean(dim=0)
         return ((pos_mean - neg_mean) * geom.final_norm_scale).to(dtype=torch.float64)
 
     def quantize_slot_block(self, block: FittedSlotBlock, geom: ModelGeometry) -> FittedSlotBlock:
@@ -327,8 +411,15 @@ class QwenArchAdapter(ArchAdapter):
             w_gate=block.w_gate.to(dtype=dt).float(),
             w_up=block.w_up.to(dtype=dt).float(),
             w_down=block.w_down.to(dtype=dt).float(),
+            post_conv_calibrated=block.post_conv_calibrated,
+            router_weights=block.router_weights,
+            router_biases=block.router_biases,
+            alcove_habitat=block.alcove_habitat,
             metrics=dict(block.metrics),
         )
+
+    def validate_manifest(self, manifest: dict[str, Any], geom: ModelGeometry, *, base_m: int) -> None:
+        validate_mlp_bundle_tensors(manifest, d_model=geom.d_model, base_m=base_m, num_layers=geom.num_layers)
 
     def export_static_checkpoint(
         self,
@@ -339,7 +430,8 @@ class QwenArchAdapter(ArchAdapter):
         static_edits: Sequence[StaticWeightEdit] = (),
     ) -> dict[str, Any]:
         """Materialize a standalone upgraded `.safetensors` checkpoint (`0` runtime hooks required)."""
-        from safetensors.torch import load_file, save_file
+        from safetensors import safe_open
+        from safetensors.torch import save_file
 
         src_dir, dst_dir = Path(src_checkpoint_dir).resolve(), Path(dst_checkpoint_dir).resolve()
         if src_dir == dst_dir:
@@ -355,28 +447,60 @@ class QwenArchAdapter(ArchAdapter):
             added_slots = max(added_slots, blk.slot_hi - geom.base_intermediate_size)
         new_m = geom.base_intermediate_size + added_slots
 
+        # Copy all companion files AND subdirectories (e.g. `chat_templates/*.jinja`) so tokenizer digests stay identical.
         for item in sorted(src_dir.iterdir()):
-            if item.name.endswith(".safetensors") or item.name == "config.json":
+            if item.name.endswith(".safetensors") or item.name in ("config.json", "model.safetensors.index.json"):
                 continue
-            if item.is_file():
-                shutil.copy2(item, dst_dir / item.name)
+            dst_item = dst_dir / item.name
+            if item.is_dir():
+                shutil.copytree(item, dst_item, dirs_exist_ok=True)
+            elif item.is_file():
+                shutil.copy2(item, dst_item)
 
         cfg = json.loads((src_dir / "config.json").read_text(encoding="utf-8"))
-        if "text_config" in cfg and isinstance(cfg["text_config"], dict):
-            cfg["text_config"]["intermediate_size"] = new_m
-        else:
-            cfg["intermediate_size"] = new_m
+        text_cfg = cfg["text_config"] if ("text_config" in cfg and isinstance(cfg["text_config"], dict)) else cfg
+        text_cfg["intermediate_size"] = new_m
+        head_dim = int(text_cfg.get("head_dim") or (geom.d_model // max(1, int(text_cfg.get("num_attention_heads", 16)))))
         (dst_dir / "config.json").write_text(json.dumps(cfg, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
-        q_cloak_by_layer: dict[int, float] = {}
+        head_cloaks_by_layer: dict[int, list[tuple[int, float]]] = defaultdict(list)
         for ed in static_edits:
-            if ed.kind == "q_proj_gate_attenuate" and ed.site is not None:
-                q_cloak_by_layer[ed.site.layer] = float(ed.payload.get("scale", 0.5))
+            if ed.kind == "q_proj_head_gate_cloak" and ed.site is not None:
+                head_cloaks_by_layer[ed.site.layer].append(
+                    (int(ed.payload["head_idx"]), float(ed.payload.get("bias_shift_scale", 0.0)))
+                )
 
         shards_patched = 0
+        total_byte_size = 0
         for shard_path in sorted(src_dir.glob("*.safetensors")):
-            tensors = load_file(str(shard_path), device="cpu")
-            mutated = False
+            with safe_open(str(shard_path), framework="pt", device="cpu") as f_in:
+                meta = f_in.metadata()
+                keys = list(f_in.keys())
+                needs_patch = False
+                if added_slots > 0 and any(".mlp." in k for k in keys):
+                    needs_patch = True
+                if any(
+                    f"layers.{li}.self_attn.q_proj.weight" in k
+                    for li in head_cloaks_by_layer
+                    for k in keys
+                ):
+                    needs_patch = True
+
+                dst_shard = dst_dir / shard_path.name
+                if not needs_patch:
+                    if dst_shard.exists():
+                        dst_shard.unlink()
+                    try:
+                        os.link(shard_path, dst_shard)
+                    except OSError:
+                        shutil.copy2(shard_path, dst_shard)
+                    for k in keys:
+                        t_slice = f_in.get_tensor(k)
+                        total_byte_size += t_slice.numel() * t_slice.element_size()
+                    continue
+
+                tensors = {k: f_in.get_tensor(k) for k in keys}
+
             if added_slots > 0:
                 for l_idx in range(geom.num_layers):
                     for prefix in (f"model.layers.{l_idx}.mlp", f"model.language_model.layers.{l_idx}.mlp"):
@@ -385,42 +509,49 @@ class QwenArchAdapter(ArchAdapter):
                             g0 = tensors[gk]
                             pad_g = torch.zeros((added_slots, geom.d_model), dtype=g0.dtype)
                             for blk in blocks_by_layer.get(l_idx, ()):
-                                off_lo = blk.slot_lo - geom.base_intermediate_size
-                                off_hi = blk.slot_hi - geom.base_intermediate_size
-                                pad_g[off_lo:off_hi] = blk.w_gate.to(dtype=g0.dtype)
+                                lo, hi = blk.slot_lo - geom.base_intermediate_size, blk.slot_hi - geom.base_intermediate_size
+                                pad_g[lo:hi] = blk.w_gate.to(dtype=g0.dtype)
                             tensors[gk] = torch.cat([g0, pad_g], dim=0).contiguous()
-                            mutated = True
                         if uk in tensors:
                             u0 = tensors[uk]
                             pad_u = torch.zeros((added_slots, geom.d_model), dtype=u0.dtype)
                             for blk in blocks_by_layer.get(l_idx, ()):
-                                off_lo = blk.slot_lo - geom.base_intermediate_size
-                                off_hi = blk.slot_hi - geom.base_intermediate_size
-                                pad_u[off_lo:off_hi] = blk.w_up.to(dtype=u0.dtype)
+                                lo, hi = blk.slot_lo - geom.base_intermediate_size, blk.slot_hi - geom.base_intermediate_size
+                                pad_u[lo:hi] = blk.w_up.to(dtype=u0.dtype)
                             tensors[uk] = torch.cat([u0, pad_u], dim=0).contiguous()
-                            mutated = True
                         if dk in tensors:
                             d0 = tensors[dk]
                             pad_d = torch.zeros((geom.d_model, added_slots), dtype=d0.dtype)
                             for blk in blocks_by_layer.get(l_idx, ()):
-                                off_lo = blk.slot_lo - geom.base_intermediate_size
-                                off_hi = blk.slot_hi - geom.base_intermediate_size
-                                pad_d[:, off_lo:off_hi] = blk.w_down.to(dtype=d0.dtype)
+                                lo, hi = blk.slot_lo - geom.base_intermediate_size, blk.slot_hi - geom.base_intermediate_size
+                                pad_d[:, lo:hi] = blk.w_down.to(dtype=d0.dtype)
                             tensors[dk] = torch.cat([d0, pad_d], dim=1).contiguous()
-                            mutated = True
-            for l_idx, scale in q_cloak_by_layer.items():
+
+            # Target ONLY the specific copy head's interleaved `Gate_h` slice `[h*2*D_h + D_h : (h+1)*2*D_h]`.
+            for l_idx, cloaks in head_cloaks_by_layer.items():
                 for prefix in (f"model.layers.{l_idx}.self_attn", f"model.language_model.layers.{l_idx}.self_attn"):
                     qk = f"{prefix}.q_proj.weight"
                     if qk in tensors:
-                        tensors[qk] = (tensors[qk].float() * scale).to(dtype=tensors[qk].dtype).contiguous()
-                        mutated = True
-            if mutated:
-                shards_patched += 1
-            save_file(tensors, str(dst_dir / shard_path.name))
+                        qw = tensors[qk].float().clone()
+                        for h_i, scale in cloaks:
+                            g_lo = h_i * 2 * head_dim + head_dim
+                            g_hi = (h_i + 1) * 2 * head_dim
+                            if g_hi <= qw.shape[0]:
+                                qw[g_lo:g_hi] = qw[g_lo:g_hi] * scale
+                        tensors[qk] = qw.to(dtype=tensors[qk].dtype).contiguous()
+
+            for t in tensors.values():
+                total_byte_size += t.numel() * t.element_size()
+            save_file(tensors, str(dst_dir / shard_path.name), metadata=meta)
+            shards_patched += 1
 
         index_path = src_dir / "model.safetensors.index.json"
         if index_path.is_file():
-            shutil.copy2(index_path, dst_dir / "model.safetensors.index.json")
+            idx_json = json.loads(index_path.read_text(encoding="utf-8"))
+            idx_json.setdefault("metadata", {})["total_size"] = total_byte_size
+            (dst_dir / "model.safetensors.index.json").write_text(
+                json.dumps(idx_json, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            )
 
         return {
             "dst_checkpoint_dir": str(dst_dir),
@@ -428,4 +559,5 @@ class QwenArchAdapter(ArchAdapter):
             "upgraded_intermediate_size": new_m,
             "added_static_slots": added_slots,
             "shards_patched": shards_patched,
+            "total_byte_size": total_byte_size,
         }

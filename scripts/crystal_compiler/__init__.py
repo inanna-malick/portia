@@ -5,12 +5,24 @@ import os
 
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
-from .adapters import ArchAdapter, CursorCaptureQuery, FittedSlotBlock, ModelGeometry, QwenArchAdapter, StaticWeightEdit
-from .emit import allocate_non_overlapping_slots, build_wire_cartridge_manifest, emit_compilation_artifacts
+from .adapters import (
+    MAX_WIDENED_SLOTS,
+    ArchAdapter,
+    CapturedCursorPoint,
+    CursorCaptureQuery,
+    FittedSlotBlock,
+    ModelGeometry,
+    QwenArchAdapter,
+    StaticWeightEdit,
+    allocate_non_overlapping_slots,
+    eval_swiglu_activation,
+)
+from .emit import build_wire_cartridge_manifest, emit_compilation_artifacts
 from .optics import (
     AfterTokens,
     CarrierPulse,
     CircuitProgram,
+    CoaxialBridgeWrite,
     CursorHit,
     CursorRule,
     FirstUnforcedLocus,
@@ -20,6 +32,7 @@ from .optics import (
     NthRepeatMarker,
     PlacementSpec,
     ResidencyGrade,
+    RouterCommit,
     ScarUnblend,
     SensorBinding,
     SpanEnd,
@@ -32,6 +45,9 @@ from .optics import (
     ZeroGainGuard,
     bind_tag16,
     evaluate_focus,
+    exo_payload_span,
+    exo_plan_span,
+    exo_thinking_span,
     hold,
     notice,
     orient_commit,
@@ -48,11 +64,12 @@ from .scanner import (
     IndexedGestureHits,
     build_deduplicated_corpus,
     index_program_on_tapes,
+    resolve_target_direction_for_gesture,
     select_best_site_by_scan,
 )
 from .solver import CompilationResult, OrganScorecard, compile_crystal_program
 from .tape import (
-     EpistemicSnap,
+    EpistemicSnap,
     EpisodeTape,
     FoldKind,
     SiblingBranchWitness,
@@ -65,10 +82,13 @@ from .tape import (
 )
 
 __all__ = [
+    "MAX_WIDENED_SLOTS",
     "AfterTokens",
     "ArchAdapter",
+    "CapturedCursorPoint",
     "CarrierPulse",
     "CircuitProgram",
+    "CoaxialBridgeWrite",
     "CompilationResult",
     "CursorCaptureQuery",
     "CursorHit",
@@ -89,6 +109,7 @@ __all__ = [
     "PlacementSpec",
     "QwenArchAdapter",
     "ResidencyGrade",
+    "RouterCommit",
     "ScarUnblend",
     "SensorBinding",
     "SiblingBranchWitness",
@@ -111,7 +132,11 @@ __all__ = [
     "build_wire_cartridge_manifest",
     "compile_crystal_program",
     "emit_compilation_artifacts",
+    "eval_swiglu_activation",
     "evaluate_focus",
+    "exo_payload_span",
+    "exo_plan_span",
+    "exo_thinking_span",
     "extract_tapes_from_sql_capture",
     "hold",
     "index_program_on_tapes",
@@ -121,6 +146,7 @@ __all__ = [
     "payload_span",
     "plan_span",
     "poise",
+    "resolve_target_direction_for_gesture",
     "save_episode_tapes_jsonl",
     "select_best_site_by_scan",
     "step_back",
