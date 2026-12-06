@@ -224,6 +224,16 @@ impl ExoEpistemicState {
         self.hylo_phase().nominal_bank()
     }
 
+    /// True when `role_stance` is the nominal (`Coordinator | Implementer`) carrier that the
+    /// homogeneous hylo lifecycle (`Unfold` / `Solo` / `Merge`) is allowed to re-project.
+    #[must_use]
+    pub const fn has_nominal_role_stance(&self) -> bool {
+        matches!(
+            self.role_stance,
+            ExoRoleStance::Coordinator | ExoRoleStance::Implementer
+        )
+    }
+
     /// True when `Respond` is epistemically admissible for `self` (`active_children == 0` and
     /// verified posture or eligible subagent completion).
     #[must_use]
@@ -517,6 +527,24 @@ impl ExoEpisodeState {
     }
 }
 
+impl ExoEpisodeState {
+    /// `<|content_thinking|>` bank mounted for this episode's next turn: nominal stances
+    /// (`Coordinator | Implementer`) project the homogeneous hylo lifecycle phase
+    /// ([`ExoEpistemicState::hylo_thinking_bank`]), while explicit `SpecTester | Reviewer`
+    /// stances stay verbatim for persisted trace compatibility.
+    #[must_use]
+    pub const fn turn_role_stance_bank(&self) -> CartridgeBank {
+        match self.epistemic.role_stance {
+            ExoRoleStance::Coordinator | ExoRoleStance::Implementer => {
+                self.epistemic.hylo_thinking_bank()
+            }
+            explicit @ (ExoRoleStance::SpecTester | ExoRoleStance::Reviewer) => {
+                CartridgeBank::ExoRole(explicit)
+            }
+        }
+    }
+}
+
 impl CoalgebraDomainEnv<InklingExoIsaProtocol> for ExoEpisodeState {
     type Observation = ExoToolOutcome;
 
@@ -562,7 +590,7 @@ impl CoalgebraDomainEnv<InklingExoIsaProtocol> for ExoEpisodeState {
             0
         };
         Ok(ExoIsaTurnRequestSpec {
-            role_stance_bank: CartridgeBank::ExoRole(self.epistemic.role_stance),
+            role_stance_bank: self.turn_role_stance_bank(),
             orient_bank: CartridgeBank::OrientTrunk,
             effort: self.effort,
             wire_profile: self.wire_profile,
