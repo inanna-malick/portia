@@ -23,7 +23,6 @@ use super::select_scoping::{
     ScopedColumnTyping,
 };
 use crate::backend::SqlDialectKind;
-use crate::grammar_trie::sealed_mode_empty_payload_spec;
 use crate::TableName;
 
 const MAX_POSITIONAL_INSERT_ARITY: usize = 80;
@@ -241,12 +240,54 @@ fn compile_required_pk_terms(
     })
 }
 
+fn is_simple_lowercase_ascii_sql_ident(ident: &str) -> bool {
+    let mut chars = ident.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_lowercase() || first == '_') {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+fn compile_unprobed_write_table_terminal(
+    dedup: &[&TableSchema],
+    excluded_write_targets: &[TableName],
+    dialect: SqlDialectKind,
+) -> String {
+    let excluded_names = dedup
+        .iter()
+        .map(|sc| sc.table_name.as_str())
+        .chain(excluded_write_targets.iter().map(TableName::as_str));
+    let Some(excl_def) = compile_schema_ident_terminal(
+        excluded_names.clone(),
+        "EXCLUDED_WRITE_TBL_IDENT",
+        dialect,
+    ) else {
+        return "UNPROBED_WRITE_TBL_IDENT: IDENTIFIER | QUOTED_IDENT".to_string();
+    };
+    let mut rule = format!(
+        "{excl_def}\nUNPROBED_WRITE_TBL_IDENT: (IDENTIFIER | QUOTED_IDENT) & ~EXCLUDED_WRITE_TBL_IDENT"
+    );
+    if dialect == SqlDialectKind::Postgres {
+        let pg_folded: BTreeSet<&str> = excluded_names
+            .filter(|name| is_simple_lowercase_ascii_sql_ident(name))
+            .collect();
+        if !pg_folded.is_empty() {
+            let joined = pg_folded.into_iter().collect::<Vec<_>>().join("|");
+            let _ = write!(rule, " & ~/(?i-u:{joined})/");
+        }
+    }
+    rule
+}
+
 fn compile_table_dml_specs(
     dedup: &[&TableSchema],
     dialect: SqlDialectKind,
     excluded_write_targets: &[TableName],
 ) -> Vec<CompiledTableDmlSpec> {
-    let mut specs = Vec::with_capacity(dedup.len());
+    let mut specs = Vec::with_capacity(dedup.len() + 1);
     for (idx, sc) in dedup
         .iter()
         .copied()
@@ -343,6 +384,14 @@ fn compile_table_dml_specs(
             insert_spec,
         });
     }
+    specs.push(CompiledTableDmlSpec {
+        tbl_term_name: "UNPROBED_WRITE_TBL_IDENT".to_string(),
+        tbl_term_def: compile_unprobed_write_table_terminal(dedup, excluded_write_targets, dialect),
+        expr_cols: TableColTermPartition::default(),
+        has_known_columns: false,
+        update_spec: TableUpdateSpec::UntypedAny,
+        insert_spec: TableInsertSpec::UntypedAny,
+    });
     specs
 }
 
@@ -537,6 +586,7 @@ fn emit_per_table_write_dml_rules(
     dml_specs: &[CompiledTableDmlSpec],
     dialect: SqlDialectKind,
     analytical: bool,
+    has_schemas: bool,
     has_catalog_columns: bool,
 ) {
     let default = if dialect == SqlDialectKind::Sqlite { "" } else { " | K_DEFAULT" };
@@ -616,11 +666,19 @@ insert_pg_num_val: ADD_OP? insert_pg_num_atom ( ARITH_OP insert_pg_num_atom )*
     };
     if analytical {
         // An INSERT source can declare its own CTE only when the write has no leading WITH.
-        out.push_str(concat!(
-            "insert_select::_: select_single_ordered | analytical_without_with",
-            " | anal_with_query %if bit_set(0)",
-            " | WITH_HEAD anal_first_cte anal_with_query %if bit_clear(0)\n",
-        ));
+        if has_schemas {
+            out.push_str(concat!(
+                "insert_select::_: ( select_single_ordered | analytical_without_with | op_dml_select ) %if bit_clear(0)",
+                " | ( anal_with_query | op_non_cte_with_query ) %if bit_set(0)",
+                " | WITH_HEAD ( anal_first_cte ( anal_with_query | op_non_cte_with_query ) | op_first_cte op_any_with_query ) %if bit_clear(0)\n",
+            ));
+        } else {
+            out.push_str(concat!(
+                "insert_select::_: ( select_single_ordered | analytical_without_with ) %if bit_clear(0)",
+                " | anal_with_query %if bit_set(0)",
+                " | WITH_HEAD anal_first_cte anal_with_query %if bit_clear(0)\n",
+            ));
+        }
         let mut cte_targets: Vec<_> = updatable_indices
             .iter()
             .map(|i| format!("cte_update_t{i}"))
@@ -631,9 +689,14 @@ insert_pg_num_val: ADD_OP? insert_pg_num_atom ( ARITH_OP insert_pg_num_atom )*
             );
         }
         cte_targets.extend((0..dml_specs.len()).map(|i| format!("cte_delete_t{i}")));
+        let first_cte = if has_schemas {
+            "( anal_first_cte | op_first_cte )"
+        } else {
+            "anal_first_cte"
+        };
         let _ = writeln!(
             out,
-            "cte_write_stmt: WITH_HEAD anal_first_cte ( {} )",
+            "cte_write_stmt: WITH_HEAD {first_cte} ( {} )",
             cte_targets.join(" | ")
         );
     }
@@ -926,20 +989,27 @@ pub(in crate::grammar_trie) fn assemble_specialized_portable_lark(
     excluded_write_targets: &[TableName],
     tier: super::ReadGrammarTier,
 ) -> GrammarCartridgeSpec {
-    let Some(table_term_def) = compile_schema_ident_terminal(
+    let dedup = deduplicated_schemas_for_dialect(schemas, dialect);
+    let table_term_def = compile_schema_ident_terminal(
         schemas.iter().map(|sc| sc.table_name.as_str()),
         "SCHEMA_TABLE_IDENT",
         dialect,
-    ) else {
-        return sealed_mode_empty_payload_spec(mode);
-    };
+    );
 
     if matches!(mode, Mode::Probe) {
+        let ident_defs = compile_non_reserved_identifier_terminal(dialect);
+        if let Some(table_term_def) = table_term_def {
+            let open_qual_def = super::keywords_and_idents::open_qualifier_terminal(&dedup, dialect);
+            return GrammarCartridgeSpec::lark(format!(
+                "{start_rule}\ntable_name\t: SCHEMA_TABLE_IDENT | OPEN_QUALIFIER_IDENT\n{table_term_def}\n{open_qual_def}\n{ident_defs}%llguidance {{\"ignore_once\":true}}\n%ignore /[ \\n]{{1,4}}/\n"
+            ));
+        }
         return GrammarCartridgeSpec::lark(format!(
-            "{start_rule}\ntable_name\t: SCHEMA_TABLE_IDENT\n{table_term_def}\n%llguidance {{\"ignore_once\":true}}\n%ignore /[ \\n]{{1,4}}/\n"
+            "{start_rule}\ntable_name\t: IDENTIFIER | QUOTED_IDENT\n{ident_defs}%llguidance {{\"ignore_once\":true}}\n%ignore /[ \\n]{{1,4}}/\n"
         ));
     }
 
+    let has_schemas = table_term_def.is_some();
     let col_term_def = compile_schema_ident_terminal(
         schemas
             .iter()
@@ -954,13 +1024,8 @@ pub(in crate::grammar_trie) fn assemble_specialized_portable_lark(
         "any_name"
     };
 
-    let dedup = deduplicated_schemas_for_dialect(schemas, dialect);
     let dml_specs = if matches!(mode, Mode::Write) {
-        let specs = compile_table_dml_specs(&dedup, dialect, excluded_write_targets);
-        if specs.is_empty() {
-            return sealed_mode_empty_payload_spec(mode);
-        }
-        Some(specs)
+        Some(compile_table_dml_specs(&dedup, dialect, excluded_write_targets))
     } else {
         None
     };
@@ -989,7 +1054,10 @@ pub(in crate::grammar_trie) fn assemble_specialized_portable_lark(
     let mut out = String::with_capacity(PORTABLE_SQL_EXPR_CORE_LARK_GRAMMAR.len() + 4096);
     let _ = writeln!(out, "{effective_start_rule}\n");
 
-    let mut terminal_defs = vec![table_term_def];
+    let mut terminal_defs = Vec::new();
+    if let Some(t_def) = table_term_def {
+        terminal_defs.push(t_def);
+    }
     if let Some(c_def) = col_term_def {
         terminal_defs.push(c_def);
     }
@@ -1001,24 +1069,38 @@ pub(in crate::grammar_trie) fn assemble_specialized_portable_lark(
             specs,
             dialect,
             tier == super::ReadGrammarTier::AnalyticalWithCteAndAliases,
+            has_schemas,
             has_catalog_columns,
         );
         out.push('\n');
     }
 
-    out.push_str("table_name\t: SCHEMA_TABLE_IDENT\n");
+    if has_schemas {
+        out.push_str("table_name\t: SCHEMA_TABLE_IDENT\n");
+    } else {
+        out.push_str("table_name\t: any_name\n");
+    }
     let _ = writeln!(out, "column_name\t: {column_rhs}");
-    let scoped_read = mode == Mode::Read && dedup.len() <= super::select_scoping::MAX_SCOPED_QUALIFIER_RELATIONS;
-    let wide_read = mode == Mode::Read && !scoped_read && dedup.len() <= u64::BITS as usize;
+    let scoped_read = mode == Mode::Read
+        && has_schemas
+        && dedup.len() <= super::select_scoping::MAX_SCOPED_QUALIFIER_RELATIONS;
+    let wide_read = mode == Mode::Read
+        && has_schemas
+        && !scoped_read
+        && dedup.len() <= u64::BITS as usize;
     out.push_str("QUALIFIER_DOT: \".\"\nQUALIFIED_STAR: \".*\"\n");
-    if scoped_read || wide_read {
+    if has_schemas {
         terminal_defs.push(super::keywords_and_idents::open_qualifier_terminal(&dedup, dialect));
+    }
+    if scoped_read || wide_read {
         out.push_str("qualifier_dot: OPEN_QUALIFIER_IDENT QUALIFIER_DOT\nqualified_star: OPEN_QUALIFIER_IDENT QUALIFIED_STAR\n");
     } else {
         out.push_str("qualifier_dot: any_name QUALIFIER_DOT\nqualified_star: any_name QUALIFIED_STAR\n");
     }
     if scoped_read {
         out.push_str("catalog_wildcard: \"*\"\n");
+    } else if !has_schemas {
+        out.push_str("catalog_wildcard: \"*\" | qualified_star\n");
     } else {
         out.push_str("catalog_wildcard: \"*\" | table_name QUALIFIED_STAR\n");
     }
@@ -1085,18 +1167,16 @@ pub(in crate::grammar_trie) fn assemble_specialized_portable_lark(
     for term_def in terminal_defs {
         let _ = writeln!(catalog, "{term_def}");
     }
-    // On small read catalogs the lexer already shares every SQL terminal.
-    // Compact larger parser graphs to bound native matcher construction and
-    // Earley frontier size on wide schemas and long projection lists.
-    // Use catalog dimensions here so adding an expression family does not
-    // force ordinary two-table reads through the wide-catalog compactor.
+    // Compact parser graphs whenever catalog schemas or analytical/open scopes
+    // are present to bound static Lark size, native matcher construction, and
+    // Earley frontier width; empty-schema strict reads stay on bounded_read.
     let compact_parser = mode != Mode::Read
-        || dedup.len() > 2
-        || dedup.iter().map(|schema| schema.columns.len()).sum::<usize>() > 12;
+        || has_schemas
+        || tier == super::ReadGrammarTier::AnalyticalWithCteAndAliases;
     let lark = if compact_parser {
         out.push_str(PORTABLE_SQL_EXPR_CORE_LARK_GRAMMAR);
         out.push_str(&catalog);
-        if mode == Mode::Read {
+        if matches!(mode, Mode::Read | Mode::Write) {
             out = super::scoped_rules::reachable_rules(&out);
         }
         super::scoped_rules::share_relation_scopes(&out)
@@ -1104,4 +1184,341 @@ pub(in crate::grammar_trie) fn assemble_specialized_portable_lark(
         super::scoped_rules::bounded_read(&out, &catalog)
     };
     GrammarCartridgeSpec::lark(lark)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::grammar_trie::ReadGrammarTier;
+    use crate::schema::{ColumnConstraint, ColumnGenerationPolicy, RelationKind};
+    use lark_bpe_proptest::{
+        worker_parser_limits, GrammarUnderTest, GrammarVerifier, TokenizerHarness,
+    };
+
+    const MAX_OPEN_SKIN_LARK_BYTES: usize = 450_000;
+    const MAX_WIDE_ANALYTICAL_LARK_BYTES: usize = 1_000_000;
+    const MAX_EARLEY_STEP_ITEMS: usize = 50_000;
+
+    fn test_tokenizer() -> TokenizerHarness {
+        TokenizerHarness::synthetic_byte_bpe(
+            &[
+                b"SELECT ".to_vec(),
+                b" FROM ".to_vec(),
+                b" WHERE ".to_vec(),
+                b" JOIN ".to_vec(),
+                b"INSERT INTO ".to_vec(),
+                b"UPDATE ".to_vec(),
+                b"DELETE FROM ".to_vec(),
+            ],
+            b"<eos>",
+        )
+        .expect("synthetic BPE")
+    }
+
+    fn extract_lark(spec: GrammarCartridgeSpec) -> String {
+        match spec {
+            GrammarCartridgeSpec::LarkGrammar(s) => std::sync::Arc::unwrap_or_clone(s),
+            other => panic!("expected LarkGrammar, got {other:?}"),
+        }
+    }
+
+    fn req_pk_col(name: &str, raw_type: &str) -> ColumnSchema {
+        let mut c = ColumnSchema::new(
+            name,
+            crate::schema::normalize_sql_type_name(raw_type),
+            ColumnConstraint::PrimaryKey,
+        );
+        c.generation = ColumnGenerationPolicy::None;
+        c
+    }
+
+    fn ordinary_col(name: &str, raw_type: &str) -> ColumnSchema {
+        ColumnSchema::new(
+            name,
+            crate::schema::normalize_sql_type_name(raw_type),
+            ColumnConstraint::NotNull,
+        )
+    }
+
+    #[test]
+    fn empty_schemas_open_read_and_write_across_dialects_and_tiers() {
+        let tokenizer = test_tokenizer();
+        for dialect in SqlDialectKind::ALL {
+            for tier in [
+                ReadGrammarTier::StrictContextFree,
+                ReadGrammarTier::AnalyticalWithCteAndAliases,
+            ] {
+                let read_lark = extract_lark(assemble_specialized_portable_lark(
+                    &[],
+                    "start: select_stmt \";\"",
+                    Mode::Read,
+                    dialect,
+                    &EpochReadScope::default(),
+                    &[],
+                    tier,
+                ));
+                assert!(
+                    read_lark.len() < MAX_OPEN_SKIN_LARK_BYTES,
+                    "{dialect:?} {tier:?} empty-schema Read size {} >= {MAX_OPEN_SKIN_LARK_BYTES}",
+                    read_lark.len()
+                );
+                let verifier = GrammarVerifier::with_limits(
+                    tokenizer.clone(),
+                    GrammarUnderTest::Lark(read_lark),
+                    worker_parser_limits(),
+                )
+                .unwrap();
+
+                let mut accept_reads = vec![
+                    "SELECT a, b FROM unknown_tbl WHERE c = 1 ORDER BY a DESC LIMIT 10 OFFSET 5;",
+                    "SELECT u.id, o.total, i.qty, s.code, p.tag FROM u JOIN o ON u.id = o.uid LEFT JOIN i ON o.id = i.oid JOIN s USING (sid) JOIN p ON s.id = p.sid WHERE o.total > 0 GROUP BY u.id, o.total, i.qty, s.code, p.tag HAVING COUNT(*) >= 1 ORDER BY u.id DESC;",
+                    "SELECT name FROM accounts WHERE id IN (SELECT acct_id FROM ledger WHERE EXISTS (SELECT 1 FROM flags WHERE flags.acct_id = ledger.acct_id));",
+                    "SELECT * FROM \"order\" WHERE \"select\" = 'ok';",
+                ];
+                if tier == ReadGrammarTier::AnalyticalWithCteAndAliases {
+                    accept_reads.extend([
+                        "WITH c1 AS (SELECT id, v FROM raw_events WHERE v > 0), c2(k, total) AS (SELECT id, SUM(v) FROM c1 GROUP BY id) SELECT d.k, c2.total FROM (SELECT k FROM c2 WHERE total > 10) AS d JOIN c2 ON d.k = c2.k UNION ALL SELECT id, v FROM fallback_tbl;",
+                        "SELECT u.id, p.tag FROM u CROSS JOIN p ORDER BY u.id;",
+                        "SELECT COUNT(*) AS cnt FROM events ORDER BY cnt DESC;",
+                    ]);
+                }
+                for sql in accept_reads {
+                    let verdict = verifier
+                        .verify_str_with_item_ceiling(sql, MAX_EARLEY_STEP_ITEMS)
+                        .unwrap_or_else(|e| panic!("{dialect:?} {tier:?} {sql}: {e}"));
+                    assert!(
+                        verdict.is_accepted(),
+                        "{dialect:?} {tier:?} rejected valid open Read {sql}: {verdict:?}"
+                    );
+                }
+
+                for bad_sql in [
+                    "SELECT order FROM t;",
+                    "SELECT * FROM select;",
+                    "SELECT `a` FROM t;",
+                    "SELECT 1 FROM t;",
+                    "SELECT a FROM t0 JOIN t1 ON t0.a=t1.a JOIN t2 ON t1.a=t2.a JOIN t3 ON t2.a=t3.a JOIN t4 ON t3.a=t4.a JOIN t5 ON t4.a=t5.a;",
+                ] {
+                    let verdict = verifier.verify_string_greedy(bad_sql).unwrap();
+                    assert!(
+                        !verdict.is_accepted(),
+                        "{dialect:?} {tier:?} accepted invalid Read {bad_sql}"
+                    );
+                }
+            }
+
+            let excluded = [TableName::for_dialect("audit_log", dialect)];
+            let write_lark = extract_lark(assemble_specialized_portable_lark(
+                &[],
+                "start: (update_stmt | insert_stmt | delete_stmt) \";\"",
+                Mode::Write,
+                dialect,
+                &EpochReadScope::default(),
+                &excluded,
+                ReadGrammarTier::AnalyticalWithCteAndAliases,
+            ));
+            assert!(write_lark.len() < MAX_OPEN_SKIN_LARK_BYTES);
+            let w_verifier = GrammarVerifier::with_limits(
+                tokenizer.clone(),
+                GrammarUnderTest::Lark(write_lark),
+                worker_parser_limits(),
+            )
+            .unwrap();
+            for sql in [
+                "INSERT INTO fresh_tbl (a, b) VALUES (1, 'ok'), (2, 'hi');",
+                "INSERT INTO fresh_tbl VALUES (1, 'ok');",
+                "INSERT INTO fresh_tbl (a, b) SELECT x, y FROM staging_tbl WHERE z > 0;",
+                "UPDATE fresh_tbl SET b = 'updated', c = c + 1 WHERE a = 42;",
+                "DELETE FROM fresh_tbl WHERE a IN (SELECT id FROM stale_ids);",
+                "WITH victim_ids AS (SELECT id FROM archive_src) DELETE FROM fresh_tbl WHERE a IN (SELECT id FROM victim_ids);",
+            ] {
+                let verdict = w_verifier
+                    .verify_str_with_item_ceiling(sql, MAX_EARLEY_STEP_ITEMS)
+                    .unwrap_or_else(|e| panic!("{dialect:?} {sql}: {e}"));
+                assert!(
+                    verdict.is_accepted(),
+                    "{dialect:?} rejected valid open Write {sql}: {verdict:?}"
+                );
+            }
+            let mut bad_writes = vec![
+                "INSERT INTO audit_log (a) VALUES (1);",
+                "UPDATE audit_log SET a = 1 WHERE a = 0;",
+                "DELETE FROM audit_log WHERE a = 1;",
+            ];
+            if dialect == SqlDialectKind::Postgres {
+                bad_writes.push("UPDATE AuDiT_LoG SET a = 1 WHERE a = 0;");
+            }
+            for bad in bad_writes {
+                let verdict = w_verifier.verify_string_greedy(bad).unwrap();
+                assert!(
+                    !verdict.is_accepted(),
+                    "{dialect:?} accepted excluded Write target {bad}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_probed_and_unprobed_schemas_preserve_typed_guards_and_earley_budget() {
+        let tokenizer = test_tokenizer();
+        let mut view = TableSchema::new("v_users", vec![ordinary_col("email", "TEXT")]);
+        view.relation_kind = RelationKind::View;
+
+        for extra_tables in [0usize, 2, 7] {
+            let mut schemas = vec![
+                TableSchema::new(
+                    "users",
+                    vec![
+                        req_pk_col("id", "INTEGER"),
+                        ordinary_col("email", "TEXT"),
+                        ordinary_col("active", "BOOLEAN"),
+                    ],
+                ),
+                view.clone(),
+            ];
+            for i in 0..extra_tables {
+                schemas.push(TableSchema::new(
+                    format!("probed_t{i}"),
+                    vec![
+                        req_pk_col(&format!("k{i}"), "INTEGER"),
+                        ordinary_col(&format!("label{i}"), "TEXT"),
+                    ],
+                ));
+            }
+
+            for dialect in [SqlDialectKind::Sqlite, SqlDialectKind::Postgres] {
+                let excluded = [TableName::for_dialect("locked_tbl", dialect)];
+                let write_lark = extract_lark(assemble_specialized_portable_lark(
+                    &schemas,
+                    "start: (update_stmt | insert_stmt | delete_stmt) \";\"",
+                    Mode::Write,
+                    dialect,
+                    &EpochReadScope::default(),
+                    &excluded,
+                    ReadGrammarTier::AnalyticalWithCteAndAliases,
+                ));
+                let w_verifier = GrammarVerifier::with_limits(
+                    tokenizer.clone(),
+                    GrammarUnderTest::Lark(write_lark),
+                    worker_parser_limits(),
+                )
+                .unwrap();
+
+                for good_write in [
+                    "INSERT INTO users (id, email, active) VALUES (1, 'a@b', TRUE);",
+                    "INSERT INTO unprobed_orders (note) VALUES ('no_pk_needed');",
+                    "INSERT INTO unprobed_orders (uid, email) SELECT id, email FROM unprobed_staging;",
+                    "WITH c AS (SELECT id FROM users) INSERT INTO unprobed_orders (uid, note) SELECT c.id, s.note FROM c JOIN unprobed_staging AS s ON c.id = s.uid;",
+                    "UPDATE unprobed_orders SET status = 'shipped' WHERE order_id = 9;",
+                    "DELETE FROM unprobed_orders WHERE order_id = 9;",
+                    "WITH s AS (SELECT order_id FROM unprobed_staging) DELETE FROM unprobed_orders WHERE order_id IN (SELECT order_id FROM s);",
+                ] {
+                    let verdict = w_verifier
+                        .verify_str_with_item_ceiling(good_write, MAX_EARLEY_STEP_ITEMS)
+                        .unwrap_or_else(|e| panic!("extra={extra_tables} {dialect:?} {good_write}: {e}"));
+                    assert!(
+                        verdict.is_accepted(),
+                        "extra={extra_tables} {dialect:?} rejected {good_write}: {verdict:?}"
+                    );
+                }
+
+                let mut bad_writes = vec![
+                    "INSERT INTO users (email) VALUES ('missing_pk');",
+                    "UPDATE users SET id = 'not_an_int' WHERE id = 1;",
+                    "INSERT INTO v_users (email) VALUES ('a@b');",
+                    "UPDATE v_users SET email = 'x' WHERE email = 'y';",
+                    "DELETE FROM v_users WHERE email = 'y';",
+                    "INSERT INTO locked_tbl (x) VALUES (1);",
+                    "DELETE FROM locked_tbl WHERE x = 1;",
+                ];
+                if dialect == SqlDialectKind::Postgres {
+                    bad_writes.push("UPDATE users SET active = 1 WHERE id = 1;");
+                    bad_writes.push("INSERT INTO UsErS (email) VALUES ('case_bypass');");
+                }
+                for bad_write in bad_writes {
+                    let verdict = w_verifier.verify_string_greedy(bad_write).unwrap();
+                    assert!(
+                        !verdict.is_accepted(),
+                        "extra={extra_tables} {dialect:?} accepted {bad_write}"
+                    );
+                }
+
+                let strict_lark = extract_lark(assemble_specialized_portable_lark(
+                    &schemas,
+                    "start: select_stmt \";\"",
+                    Mode::Read,
+                    dialect,
+                    &EpochReadScope::default(),
+                    &[],
+                    ReadGrammarTier::StrictContextFree,
+                ));
+                let s_verifier = GrammarVerifier::with_limits(
+                    tokenizer.clone(),
+                    GrammarUnderTest::Lark(strict_lark),
+                    worker_parser_limits(),
+                )
+                .unwrap();
+                for strict_read in [
+                    "SELECT mystery_col, id FROM unprobed_orders WHERE total > 100;",
+                    "SELECT unprobed_orders.mystery_col, users.email FROM unprobed_orders JOIN users ON unprobed_orders.user_id = users.id;",
+                    "SELECT id FROM users UNION ALL SELECT user_id FROM unprobed_orders;",
+                ] {
+                    let verdict = s_verifier
+                        .verify_str_with_item_ceiling(strict_read, MAX_EARLEY_STEP_ITEMS)
+                        .unwrap_or_else(|e| panic!("extra={extra_tables} {dialect:?} strict {strict_read}: {e}"));
+                    assert!(verdict.is_accepted(), "{strict_read}: {verdict:?}");
+                }
+
+                let read_lark = extract_lark(assemble_specialized_portable_lark(
+                    &schemas,
+                    "start: select_stmt \";\"",
+                    Mode::Read,
+                    dialect,
+                    &EpochReadScope::default(),
+                    &[],
+                    ReadGrammarTier::AnalyticalWithCteAndAliases,
+                ));
+                if extra_tables >= 7 {
+                    assert!(
+                        read_lark.len() < MAX_WIDE_ANALYTICAL_LARK_BYTES,
+                        "extra={extra_tables} {dialect:?} wide Read size {} >= {MAX_WIDE_ANALYTICAL_LARK_BYTES}",
+                        read_lark.len()
+                    );
+                }
+                let r_verifier = GrammarVerifier::with_limits(
+                    tokenizer.clone(),
+                    GrammarUnderTest::Lark(read_lark),
+                    worker_parser_limits(),
+                )
+                .unwrap();
+
+                for good_read in [
+                    "SELECT id, email FROM users WHERE active = TRUE;",
+                    "SELECT mystery_col, id FROM unprobed_orders WHERE total > 100;",
+                    "SELECT u.email, o.mystery_col FROM users AS u JOIN unprobed_orders AS o ON u.id = o.user_id;",
+                    "SELECT unprobed_orders.mystery_col, users.email FROM unprobed_orders JOIN users ON unprobed_orders.user_id = users.id;",
+                    "SELECT email FROM users WHERE id IN (SELECT user_id FROM unprobed_orders WHERE total > 50);",
+                    "SELECT CAST(EXISTS(SELECT 1 FROM unprobed_orders WHERE user_id = users.id) AS INTEGER) FROM users;",
+                    "WITH recent AS (SELECT user_id, total FROM unprobed_orders) SELECT u.email, r.total FROM users AS u JOIN recent AS r ON u.id = r.user_id;",
+                    "SELECT d.user_id FROM (SELECT user_id FROM unprobed_orders) AS d JOIN users AS u ON d.user_id = u.id;",
+                    "SELECT id FROM users UNION ALL SELECT user_id FROM unprobed_orders;",
+                    "SELECT user_id FROM unprobed_orders UNION ALL SELECT id FROM users;",
+                ] {
+                    let verdict = r_verifier
+                        .verify_str_with_item_ceiling(good_read, MAX_EARLEY_STEP_ITEMS)
+                        .unwrap_or_else(|e| panic!("extra={extra_tables} {dialect:?} {good_read}: {e}"));
+                    assert!(
+                        verdict.is_accepted(),
+                        "extra={extra_tables} {dialect:?} rejected {good_read}: {verdict:?}"
+                    );
+                }
+
+                let bad_typed = "SELECT email FROM users WHERE id = 'not_an_int';";
+                assert!(
+                    !r_verifier.verify_string_greedy(bad_typed).unwrap().is_accepted(),
+                    "extra={extra_tables} {dialect:?} accepted untyped comparison on probed table"
+                );
+            }
+        }
+    }
 }
