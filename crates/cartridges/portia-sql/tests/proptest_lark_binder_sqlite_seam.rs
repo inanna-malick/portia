@@ -112,7 +112,7 @@ mod analytical;
 mod antipattern_bounds;
 
 #[test]
-fn analytical_ctes_cannot_read_beyond_the_probed_snapshot() {
+fn open_identifiers_admit_cte_bodies_over_undisclosed_relations() {
     use portia_sql::schema::{CanonicalSqlType::Integer, ColumnConstraint::NotNull};
     let accounts = TableSchema::new(
         "accounts",
@@ -120,11 +120,10 @@ fn analytical_ctes_cannot_read_beyond_the_probed_snapshot() {
     );
     let sql = "WITH q AS (SELECT ev_id FROM events) SELECT q.ev_id FROM q;";
     for dialect in SqlDialectKind::ALL {
-        let error =
-            bind_sql_for_dialect(sql, dialect, Some(std::slice::from_ref(&accounts))).unwrap_err();
+        // Training wheels off: the undisclosed CTE body binds and the database rejects it.
         assert!(
-            matches!(error, portia_sql::SqlBindError::Schema(ref detail) if detail.contains("Unknown table `events`")),
-            "{dialect}: {error}"
+            bind_sql_for_dialect(sql, dialect, Some(std::slice::from_ref(&accounts))).is_ok(),
+            "{dialect}: {sql}"
         );
     }
 }

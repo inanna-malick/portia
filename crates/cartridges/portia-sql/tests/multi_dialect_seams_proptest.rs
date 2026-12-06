@@ -57,19 +57,26 @@ fn inherited_verification_excludes_only_the_pending_mutation_target() {
         "CREATE TABLE a(id INTEGER PRIMARY KEY); CREATE TABLE b(id INTEGER PRIMARY KEY); INSERT INTO a VALUES(1); INSERT INTO b VALUES(1);",
         SessionWritePolicy::YoloWrites,
     ).unwrap();
-    let mut turn = |mode, sql: &str| driver.execute_turn(mode, sql, |_| unreachable!());
-    assert!(!turn(Mode::Read, "SELECT id FROM a;").ok);
-    assert!(!turn(Mode::Write, "DELETE FROM a WHERE id=1;").ok);
-    assert!(turn(Mode::Probe, "DESCRIBE a;").ok);
-    assert!(!turn(Mode::Read, "SELECT id FROM b;").ok);
-    assert!(!turn(Mode::Write, "DELETE FROM a WHERE id IN (SELECT id FROM b);").ok);
-    assert!(!turn(Mode::Read, "SELECT name FROM sqlite_schema;").ok);
-    assert!(turn(Mode::Probe, "DESCRIBE b;").ok);
-    assert!(turn(Mode::Write, "UPDATE a SET id=id WHERE id=1;").write_committed());
+    // Training wheels off: Turn-0 Read and Write on never-described relations are legal,
+    // while inherited write-verification closure still excludes the unverified target.
+    let first = driver.execute_turn(Mode::Read, "SELECT id FROM a;", |_| unreachable!());
+    assert!(first.ok, "{:?}", first.error);
+    assert_eq!(first.operation, Some(ObservationOperation::SqlRead(ReadPurpose::Candidate)));
+    let b_write = driver.execute_turn(Mode::Write, "UPDATE b SET id=id WHERE id=1;", |_| unreachable!());
+    assert!(b_write.write_committed(), "{:?}", b_write.error);
+    let b_verify = driver.execute_turn(Mode::Read, "SELECT id FROM b;", |_| unreachable!());
+    assert!(b_verify.ok, "{:?}", b_verify.error);
+    assert_eq!(b_verify.operation, Some(ObservationOperation::SqlRead(ReadPurpose::Verification)));
+    assert!(!driver.has_unverified_writes());
+
+    let a_write = driver.execute_turn(Mode::Write, "UPDATE a SET id=id WHERE id=1;", |_| unreachable!());
+    assert!(a_write.write_committed(), "{:?}", a_write.error);
+    assert!(driver.has_unverified_writes());
     driver.begin_new_task();
 
+    // `a` is excluded by its inherited pending verification; undescribed `b` stays open.
     let GrammarCartridgeSpec::LarkGrammar(grammar) = driver.payload_grammar_spec(Mode::Write).unwrap()
-        else { panic!("expected writable b"); };
+        else { panic!("expected writable grammar"); };
     let verifier = GrammarVerifier::new(synthetic_tokenizer(), GrammarUnderTest::Lark(Arc::unwrap_or_clone(grammar))).unwrap();
     for (table, allowed) in [("a", false), ("b", true)] {
         let sql = format!("DELETE FROM {table} WHERE id = 1;\n</sql>");

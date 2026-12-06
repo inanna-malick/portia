@@ -327,8 +327,8 @@ fn outer_select_blocks_unprobed_free_identifiers_and_admits_shared_physical_colu
         on_delete: ForeignKeyDeleteRule::Restrict,
     });
 
-    // 1. Only `hosting_subscribers` probed: unprobed `invoice_key` / `_invoice_key` must be
-    // masked before `FROM` rather than surviving through `anal_derived*` and forcing `FROM (`.
+    // 1. Only `hosting_subscribers` probed: purely probed derived queries remain closed over
+    // disclosed columns, while derived queries introducing an unprobed source admit open columns.
     let single_verifier = GrammarVerifier::with_limits(
         byte_tokens(),
         analytical_read_lark(std::slice::from_ref(&subscribers), SqlDialectKind::Sqlite, AnalyticalWithCteAndAliases),
@@ -336,22 +336,18 @@ fn outer_select_blocks_unprobed_free_identifiers_and_admits_shared_physical_colu
     )
     .unwrap();
     check(&single_verifier, "SELECT subscriber_key, tenant_name FROM hosting_subscribers;", true);
-    for bad_prefix in [
+    for closed_probed in [
         "SELECT invoice_key FROM (SELECT subscriber_key FROM hosting_subscribers);",
         "SELECT _invoice_key FROM (SELECT subscriber_key FROM hosting_subscribers);",
         "SELECT u.invoice_key FROM (SELECT subscriber_key FROM hosting_subscribers) u;",
     ] {
-        let from_offset = bad_prefix.find("FROM ").unwrap();
-        let verdict = single_verifier
-            .verify_str_with_item_ceiling(bad_prefix, worker_parser_limits().step_max_items)
-            .unwrap();
-        let TraceVerdict::MaskRejectedAtStep { step_index, .. } = verdict else {
-            panic!("expected pre-FROM rejection for {bad_prefix}, got {verdict:?}");
-        };
-        assert!(
-            step_index <= from_offset,
-            "unprobed column survived into FROM at byte {step_index} (FROM at {from_offset}) for {bad_prefix}"
-        );
+        check(&single_verifier, closed_probed, false);
+    }
+    for open_unprobed in [
+        "SELECT invoice_key FROM (SELECT subscriber_key FROM unprobed_subscribers);",
+        "SELECT u.invoice_key FROM (SELECT subscriber_key FROM unprobed_subscribers) u;",
+    ] {
+        check(&single_verifier, open_unprobed, true);
     }
 
     // 2. Shared physical column `invoice_key` across `usage_invoices` + `usage_invoice_postings`
@@ -375,21 +371,16 @@ fn outer_select_blocks_unprobed_free_identifiers_and_admits_shared_physical_colu
             "SELECT invoice_key, meter_blocks, invoiced_cents FROM usage_invoices u;",
             "SELECT invoice_key, meter_blocks, invoiced_cents, posting_exception_reason FROM usage_invoices JOIN usage_invoice_postings USING (invoice_key);",
             "SELECT invoice_key, u.meter_blocks, p.posting_exception_reason FROM usage_invoices u JOIN usage_invoice_postings p USING (invoice_key);",
+            "SELECT unprobed_col FROM (SELECT invoice_key FROM unprobed_invoices) u;",
         ] {
             check(&verifier, legal, true);
         }
         for rejected in [
             "SELECT _invoice_key FROM (SELECT invoice_key FROM usage_invoices);",
             "SELECT unprobed_col FROM (SELECT invoice_key FROM usage_invoices);",
+            "SELECT u.unprobed_col FROM (SELECT invoice_key FROM usage_invoices) u;",
         ] {
-            let from_offset = rejected.find("FROM ").unwrap();
-            let verdict = verifier
-                .verify_str_with_item_ceiling(rejected, worker_parser_limits().step_max_items)
-                .unwrap();
-            let TraceVerdict::MaskRejectedAtStep { step_index, .. } = verdict else {
-                panic!("width={width}: expected pre-FROM rejection for {rejected}, got {verdict:?}");
-            };
-            assert!(step_index <= from_offset, "width={width}: {rejected} survived to {step_index}");
+            check(&verifier, rejected, false);
         }
     }
 }

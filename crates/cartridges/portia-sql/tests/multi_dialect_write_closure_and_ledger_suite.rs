@@ -152,7 +152,8 @@ fn session_db_write_ledger_survives_begin_new_task_and_reset_and_emits_exact_com
     assert!(turn0_modes.as_slice().contains(&Mode::Write));
     assert!(!turn0_modes.as_slice().contains(&Mode::Result));
     assert!(turn0_modes.as_slice().contains(&Mode::Read));
-    assert!(!driver.execute_turn(Mode::Write, "UPDATE orders SET status='stale' WHERE order_id=1;", |_| Ok(portia_core::SessionInterruptReply::ApproveWrite)).ok);
+    let stale = driver.execute_turn(Mode::Write, "UPDATE orders SET status='stale' WHERE order_id=1;", |_| Ok(portia_core::SessionInterruptReply::ApproveWrite));
+    assert!(!stale.write_committed(), "{:?}", stale.error);
 
     let unrelated_read = driver.execute_turn(Mode::Read, "SELECT customer_id, name FROM customers;", |_| unreachable!());
     assert_eq!(unrelated_read.operation, Some(ObservationOperation::SqlRead(ReadPurpose::Candidate)));
@@ -178,7 +179,9 @@ fn session_db_write_ledger_survives_begin_new_task_and_reset_and_emits_exact_com
         .execute_turn(Mode::Probe, "DESCRIBE orders;", |_| unreachable!())
         .ok);
     let post_reset_modes = driver.legal_modes().unwrap();
-    assert!(!post_reset_modes.as_slice().contains(&Mode::Write));
+    // Training wheels off: `Mode::Write` stays legal for a relation whose probe
+    // snapshot `/reset` cleared, while `Mode::Result` still needs an observed result.
+    assert!(post_reset_modes.as_slice().contains(&Mode::Write));
     assert!(!post_reset_modes.as_slice().contains(&Mode::Result));
 
     // Verifying `orders` via `Mode::Read` discharges the obligation and unlocks `Mode::Write` & `Mode::Result`:
