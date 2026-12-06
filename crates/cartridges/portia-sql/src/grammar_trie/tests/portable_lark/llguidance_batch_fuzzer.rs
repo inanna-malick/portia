@@ -56,22 +56,18 @@ fn llguidance_batch_fuzzer_validates_24_diverse_keyword_50_table_and_prose_gramm
         else {
             panic!("expected Probe LarkGrammar");
         };
-        let mut probe_valid = Vec::new();
+        let probe_valid = vec![
+            "SHOW TABLES;\n</sql>".into(),
+            "show tables;\n</sql>".into(),
+            format!("DESCRIBE \"{tbl_a}\";\n</sql>"),
+            format!("DESCRIBE {tbl_b};\n</sql>"),
+            "DESCRIBE unprobed_tbl;\n</sql>".into(),
+        ];
         let mut probe_invalid = vec![
-            "DESCRIBE hallucinated_tbl;\n</sql>".into(),
             format!("DESCRIBE `{tbl_a}`;\n</sql>"),
             format!("PRAGMA table_info(\"{tbl_a}\");\n</sql>"),
+            "DESCRIBE t1, t2, t3, t4, t5;\n</sql>".into(),
         ];
-        if catalog_discovered {
-            probe_valid.push(format!("DESCRIBE \"{tbl_a}\";\n</sql>"));
-            probe_valid.push(format!("DESCRIBE {tbl_b};\n</sql>"));
-            probe_invalid.push("SHOW TABLES;\n</sql>".into());
-        } else {
-            probe_valid.push("SHOW TABLES;\n</sql>".into());
-            probe_valid.push("show tables;\n</sql>".into());
-            probe_invalid.push(format!("DESCRIBE \"{tbl_a}\";\n</sql>"));
-            probe_invalid.push(format!("DESCRIBE {tbl_b};\n</sql>"));
-        }
         if is_portable_sql_reserved_keyword(&tbl_a) {
             probe_invalid.push(format!("DESCRIBE {tbl_a};\n</sql>"));
         }
@@ -93,7 +89,6 @@ fn llguidance_batch_fuzzer_validates_24_diverse_keyword_50_table_and_prose_gramm
         let (rw_valid, rw_invalid) = if sql_mode == Mode::Read {
             let mut inv = vec![
                 format!("SELECT bogus_col FROM \"{tbl_a}\";\n</sql>"),
-                "SELECT id FROM bogus_table;\n</sql>".to_string(),
                 format!("SELECT id FROM `{tbl_a}`;\n</sql>"),
                 format!("SELECT id FROM \"{tbl_a}\" WHERE id == 1;\n</sql>"),
                 format!("SELECT id FROM \"{tbl_a}\" WHERE id = ?1;\n</sql>"),
@@ -110,7 +105,8 @@ fn llguidance_batch_fuzzer_validates_24_diverse_keyword_50_table_and_prose_gramm
             }
             (
                 vec![
-                format!("SELECT IFNULL(\"view\", 'x') FROM \"{tbl_a}\";\n</sql>"),
+                    "SELECT id FROM bogus_table;\n</sql>".to_string(),
+                    format!("SELECT IFNULL(\"view\", 'x') FROM \"{tbl_a}\";\n</sql>"),
                     format!(
                         "SELECT id, \"{kw}\", \"{other_kw}\", \"{extra_kw}\", \"view\" FROM \"{tbl_a}\" WHERE \"{other_kw}\" >= 1 AND \"view\" IS NOT NULL ORDER BY \"{kw}\" DESC LIMIT 5;\n</sql>"
                     ),
@@ -123,7 +119,6 @@ fn llguidance_batch_fuzzer_validates_24_diverse_keyword_50_table_and_prose_gramm
         } else {
             let mut inv = vec![
                 format!("UPDATE \"{tbl_a}\" SET bogus_col = 1 WHERE id = 1;\n</sql>"),
-                "DELETE FROM bogus_table WHERE id = 1;\n</sql>".to_string(),
                 format!("UPDATE `{tbl_a}` SET \"{extra_kw}\" = 'x' WHERE id = 1;\n</sql>"),
                 format!("INSERT OR REPLACE INTO \"{tbl_a}\" (id) VALUES (1);\n</sql>"),
                 format!("UPDATE \"{tbl_a}\" SET \"{extra_kw}\" = X'ABCD' WHERE id = 1;\n</sql>"),
@@ -137,6 +132,7 @@ fn llguidance_batch_fuzzer_validates_24_diverse_keyword_50_table_and_prose_gramm
             }
             (
                 vec![
+                    "DELETE FROM bogus_table WHERE id = 1;\n</sql>".to_string(),
                     format!(
                         "UPDATE \"{tbl_a}\" SET \"{kw}\" = 'updated', \"{extra_kw}\" = 'ok' WHERE id = 1;\n</sql>"
                     ),
@@ -199,12 +195,17 @@ fn llguidance_batch_fuzzer_validates_24_diverse_keyword_50_table_and_prose_gramm
         wide_probe_lark,
         vec![
             "SHOW TABLES;\n</sql>".into(),
+            "SHOW TABLES LIKE 'domain_%' LIMIT 10 OFFSET 5;\n</sql>".into(),
             "DESCRIBE domain_table_25;\n</sql>".into(),
             "DESCRIBE \"domain_table_49\";\n</sql>".into(),
-        ],
-        vec![
             "DESCRIBE domain_table_05;\n</sql>".into(),
             "DESCRIBE nonexistent_table;\n</sql>".into(),
+        ],
+        vec![
+            "DESCRIBE order;\n</sql>".into(),
+            "DESCRIBE `order`;\n</sql>".into(),
+            "DESCRIBE t1, t2, t3, t4, t5;\n</sql>".into(),
+            "SHOW TABLES LIMIT 41;\n</sql>".into(),
         ],
     );
     verified_suites += 1;
@@ -227,6 +228,7 @@ fn llguidance_batch_fuzzer_validates_24_diverse_keyword_50_table_and_prose_gramm
         wide_read_lark,
         vec![
             format!("{folded_sql}\n</sql>"),
+            "SELECT unprobed_col FROM accounts_ledger_3;\n</sql>".into(),
             "SELECT a.record_id FROM domain_table_49 a;\n</sql>".into(),
             "SELECT record_id, \"order\", \"select\", \"key\", field_t49_c14 FROM domain_table_49 WHERE field_t49_c10 >= 42 ORDER BY \"order\" DESC LIMIT 10;\n</sql>".into(),
             "SELECT \"Accounts_Ledger_2\".record_id, \"group\".field_t01_c05 FROM \"Accounts_Ledger_2\" JOIN \"group\" ON \"Accounts_Ledger_2\".record_id = \"group\".record_id;\n</sql>".into(),
@@ -237,7 +239,7 @@ fn llguidance_batch_fuzzer_validates_24_diverse_keyword_50_table_and_prose_gramm
             "SELECT `order` FROM domain_table_49;\n</sql>".into(),
             "SELECT a.missing_col FROM domain_table_49 a;\n</sql>".into(),
             "SELECT field_t99_c99 FROM domain_table_49;\n</sql>".into(),
-            format!("{absent_sql}\n</sql>"),
+            "SELECT domain_table_03.record_id FROM domain_table_03 WHERE Accounts_Ledger_2.record_id = 1;\n</sql>".into(),
         ],
     );
     verified_suites += 1;

@@ -23,7 +23,13 @@ fn validate_completed_sql_uses_sqlparser_ast_across_dml_joins_ctes_and_literals(
         "WITH selected_pops AS (SELECT facility_id, pop_code FROM main.pop_facilities) SELECT * FROM selected_pops;",
         "SHOW TABLES;",
         "DESCRIBE bgp_incidents;",
+        "DESCRIBE missing_table;",
         "DESCRIBE bgp_incidents; DESCRIBE pop_facilities;",
+        "DESCRIBE bgp_incidents; DESCRIBE missing_table;",
+        "SELECT * FROM missing_table WHERE incident_id = 501;",
+        "SELECT * FROM bgp_incidents JOIN unknown_table ON bgp_incidents.pop_code = unknown_table.pop_code;",
+        "SELECT bad_col FROM bad_tbl UNION SELECT 1;",
+        "SELECT incident_id FROM bgp_incidents WHERE EXISTS (SELECT 1 FROM bad_tbl);",
         "SELECT COUNT(*) FROM bgp_incidents WHERE drop_rate_bps >= 500;",
         "SELECT incident_id FROM bgp_incidents WHERE EXISTS (SELECT facility_id FROM pop_facilities WHERE pop_facilities.pop_code = bgp_incidents.pop_code);",
         "SELECT bgp_incidents.incident_id, pop_facilities.region_name FROM bgp_incidents JOIN pop_facilities ON bgp_incidents.pop_code = pop_facilities.pop_code WHERE pop_facilities.capacity_gbps >= 100 AND bgp_incidents.lifecycle_state LIKE 'ACT%';",
@@ -90,16 +96,12 @@ fn validate_completed_sql_uses_sqlparser_ast_across_dml_joins_ctes_and_literals(
             "Hallucinated column `bogus_col` in INSERT INTO column list",
         ),
         (
-            "SELECT * FROM missing_table WHERE incident_id = 501;",
-            "Unknown table `missing_table`",
-        ),
-        (
             "SELECT * FROM bgp_incidents ORDER BY hallucinated_col DESC LIMIT 1;",
             "Unknown column `hallucinated_col` in ORDER BY clause",
         ),
         (
-            "SELECT * FROM bgp_incidents JOIN unknown_table ON bgp_incidents.pop_code = unknown_table.pop_code;",
-            "Unknown table `unknown_table`",
+            "SELECT * FROM bgp_incidents JOIN unknown_table ON bgp_incidents.bogus_col = unknown_table.pop_code;",
+            "Unknown column `bogus_col` in JOIN ON clause",
         ),
         (
             "SELECT * FROM bgp_incidents JOIN pop_facilities ON bgp_incidents.pop_code = pop_facilities.bogus_col;",
@@ -119,15 +121,13 @@ fn validate_completed_sql_uses_sqlparser_ast_across_dml_joins_ctes_and_literals(
     }
 
     for invalid_subq in [
-        "DESCRIBE missing_table;",
-        "DESCRIBE bgp_incidents; DESCRIBE missing_table;",
         "DESCRIBE bgp_incidents; DROP TABLE pop_facilities;",
         "DESCRIBE order;",
         "PRAGMA table_info(BGP_INCIDENTS);",
         "PRAGMA table_info(missing_table);",
-        "SELECT bad_col FROM bad_tbl UNION SELECT 1;",
+        "SELECT bad_col FROM bgp_incidents UNION SELECT 1;",
         "SELECT incident_id FROM bgp_incidents WHERE incident_id IN (SELECT bad_col FROM bgp_incidents);",
-        "SELECT incident_id FROM bgp_incidents WHERE EXISTS (SELECT 1 FROM bad_tbl);",
+        "SELECT incident_id FROM bgp_incidents WHERE EXISTS (SELECT bad_col FROM bgp_incidents);",
         "INSERT INTO bgp_incidents (incident_id, pop_code) SELECT incident_id, bogus_col FROM bgp_incidents;",
     ] {
         assert!(validate_completed_sql_against_schemas(invalid_subq, &schemas).is_err());

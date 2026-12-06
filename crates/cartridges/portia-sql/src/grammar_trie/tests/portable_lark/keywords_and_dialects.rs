@@ -192,10 +192,18 @@ fn mixed_case_coexistence_mysql_exact_case_alias_shadowing_and_cte_lexical_scope
             panic!("expected Probe LarkGrammar on {dialect}");
         };
         verify_lark_suite(
-            format!("{dialect} remaining mixed-case probe"),
+            format!("{dialect} open mixed-case probe"),
             probe_lark,
-            vec!["DESCRIBE \"Items\";\n</sql>".into()],
-            vec!["DESCRIBE items;\n</sql>".into(), "DESCRIBE \"items\";\n</sql>".into()],
+            vec![
+                "SHOW TABLES;\n</sql>".into(),
+                "DESCRIBE \"Items\";\n</sql>".into(),
+                "DESCRIBE items;\n</sql>".into(),
+                "DESCRIBE \"items\";\n</sql>".into(),
+            ],
+            vec![
+                "DESCRIBE order;\n</sql>".into(),
+                "DESCRIBE `items`;\n</sql>".into(),
+            ],
         );
 
         validate_completed_sql_against_schemas_for_dialect(
@@ -260,10 +268,12 @@ fn mixed_case_coexistence_mysql_exact_case_alias_shadowing_and_cte_lexical_scope
             "SELECT COUNT(*), COUNT(DISTINCT id), SUM(id) FROM users;".into(),
             "SELECT COALESCE(name, 'x'), SUBSTR(name, 1, 3), REPLACE(name, 'a', 'b'), ROUND(id, 1) FROM users;".into(),
             "SELECT users.id FROM users;".into(),
+            "SELECT id FROM USERS;".into(),
         ],
         vec![
             "SELECT name, COUNT(*) FROM users;".into(),
-            "SELECT id FROM USERS;".into(),
+            "SELECT bogus_col FROM users;".into(),
+            "SELECT id FROM `users`;".into(),
             "SELECT CAST(id AS TEXT) FROM users;".into(),
             "SELECT CAST(id AS SIGNED INTEGER) FROM users;".into(),
             "SELECT CAST(id AS UNSIGNED INTEGER) FROM users;".into(),

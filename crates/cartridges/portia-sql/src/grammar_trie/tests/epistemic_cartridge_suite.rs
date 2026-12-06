@@ -27,7 +27,7 @@ fn verify_mode_label_span(span: SpanCartridge, legal: &[Mode]) {
 }
 
 #[test]
-fn oversized_first_entry_unlocks_pagination_but_not_describe() {
+fn oversized_first_entry_unlocks_pagination_alongside_open_describe() {
     use crate::session::{LiveSqlSessionDriver, MAX_WIRE_PROBE_BYTES};
     let oversized = "a".repeat(MAX_WIRE_PROBE_BYTES);
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
@@ -51,8 +51,14 @@ fn oversized_first_entry_unlocks_pagination_but_not_describe() {
         vec![
             "SHOW TABLES LIKE 'v%' LIMIT 1;\n</sql>".into(),
             "SHOW TABLES OFFSET 1;\n</sql>".into(),
+            "DESCRIBE visible;\n</sql>".into(),
         ],
-        vec!["DESCRIBE visible;\n</sql>".into()],
+        vec![
+            "SHOW TABLES LIMIT 41;\n</sql>".into(),
+            "SHOW TABLES OFFSET 100001;\n</sql>".into(),
+            "DESCRIBE order;\n</sql>".into(),
+            "DESCRIBE t1, t2, t3, t4, t5;\n</sql>".into(),
+        ],
     );
     let page = driver.execute_turn(Mode::Probe, "SHOW TABLES OFFSET 1;", |_| unreachable!());
     assert_eq!(page.rows, vec![vec![serde_json::json!("visible")]]);
@@ -62,11 +68,12 @@ fn oversized_first_entry_unlocks_pagination_but_not_describe() {
         panic!("expected probe grammar")
     };
     verify_lark_suite(
-        "only recovered name is surfaced",
+        "recovered catalog page keeps open describe",
         grammar,
         vec!["DESCRIBE visible;\n</sql>".into()],
-        vec![format!("DESCRIBE {oversized};\n</sql>")],
+        vec!["DESCRIBE order;\n</sql>".into(), "SHOW TABLES LIMIT 41;\n</sql>".into()],
     );
+    assert!(driver.execute_turn(Mode::Probe, "DESCRIBE visible;", |_| unreachable!()).ok);
 }
 
 #[test]
@@ -115,8 +122,8 @@ fn large_catalog_pages_only_expose_witnessed_describe_targets() {
     let GrammarCartridgeSpec::LarkGrammar(grammar) = driver.payload_grammar_spec(Mode::Probe).unwrap() else { panic!("expected probe grammar") };
     let payloads = |sql: &[&str]| sql.iter().map(|sql| format!("{sql};\n</sql>")).collect();
     verify_lark_suite("partial catalog", grammar,
-        payloads(&["SHOW TABLES LIKE 'LOG_4%' LIMIT 2 OFFSET 1", r"SHOW TABLES LIKE 'Bob''s\'", "SHOW TABLES OFFSET 40", "DESCRIBE log_00,log_01,log_02,log_03", "DESCRIBE log_00; DESCRIBE log_01;\ndescribe log_02, log_03"]),
-        payloads(&["DESCRIBE log_44", "DESCRIBE log_00,log_01,log_02,log_03,log_04", "DESCRIBE log_00; DESCRIBE log_01, log_02, log_03, log_04", "DESCRIBE log_00; DROP TABLE x", "DESCRIBE log_00; SELECT 1", "SHOW TABLES; DESCRIBE log_00", "DESCRIBE log_00; DESCRIBE log_44", "DESCRIBE order", "SHOW TABLES LIMIT 41", "SHOW TABLES OFFSET 100001"]));
+        payloads(&["SHOW TABLES LIKE 'LOG_4%' LIMIT 2 OFFSET 1", r"SHOW TABLES LIKE 'Bob''s\'", "SHOW TABLES OFFSET 40", "DESCRIBE log_00,log_01,log_02,log_03", "DESCRIBE log_00; DESCRIBE log_01;\ndescribe log_02, log_03", "DESCRIBE log_44", "DESCRIBE log_00; DESCRIBE log_44"]),
+        payloads(&["DESCRIBE log_00,log_01,log_02,log_03,log_04", "DESCRIBE log_00; DESCRIBE log_01, log_02, log_03, log_04", "DESCRIBE log_00; DROP TABLE x", "DESCRIBE log_00; SELECT 1", "SHOW TABLES; DESCRIBE log_00", "DESCRIBE order", "SHOW TABLES LIMIT 41", "SHOW TABLES OFFSET 100001"]));
     let page = driver.execute_turn(Mode::Probe, "SHOW TABLES LIKE 'LOG_4%' LIMIT 2 OFFSET 1;", |_| unreachable!());
     assert_eq!(page.rows, vec![vec![serde_json::json!("log_41")], vec![serde_json::json!("log_42")]]);
     assert!(page.probe_wire_sql().unwrap().contains("showing 2..3 of 5 tables"));
@@ -135,7 +142,7 @@ fn large_catalog_pages_only_expose_witnessed_describe_targets() {
     let page = driver.execute_turn(Mode::Probe, "SHOW TABLES LIKE 'nonexistent';", |_| unreachable!());
     assert!(page.rows.is_empty());
     let GrammarCartridgeSpec::LarkGrammar(grammar) = driver.payload_grammar_spec(Mode::Probe).unwrap() else { panic!("expected probe grammar") };
-    assert!(!grammar.contains("DESCRIBE"));
+    assert!(grammar.contains("DESCRIBE"));
     assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Result));
 }
 
@@ -369,13 +376,14 @@ fn batched_describe_masks_repeated_physical_tables() {
     assert!(driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!()).ok);
     let GrammarCartridgeSpec::LarkGrammar(grammar) = driver.payload_grammar_spec(Mode::Probe).unwrap() else { panic!("expected probe grammar") };
     let spans = |sql: &[&str]| sql.iter().map(|s| format!("{s};\n</sql>")).collect();
-    verify_lark_suite("distinct SQLite DESCRIBE targets", grammar,
+    verify_lark_suite("open SQLite DESCRIBE batch bounds", grammar,
         spans(&["DESCRIBE freight_bins", "DESCRIBE ships, docks, loads, freight_bins",
-                r#"DESCRIBE "freight_binS"; DESCRIBE ships, loads; describe docks"#]),
-        spans(&[r#"DESCRIBE "freight_bins", "freight_binS""#, "DESCRIBE docks; DESCRIBE DOCKS",
-                "DESCRIBE docks, ships, freight_bins, docks", "DESCRIBE freight_bins, loads, docks, LOADS",
-                "DESCRIBE loads, docks, ships, ships", "DESCRIBE docks, loads, ships, freight_bins, docks"]));
-    // Direct commands and historical actions still describe a repeated identity once.
+                r#"DESCRIBE "freight_binS"; DESCRIBE ships, loads; describe docks"#,
+                "DESCRIBE unprobed_tbl"]),
+        spans(&["DESCRIBE docks, loads, ships, freight_bins, docks",
+                "DESCRIBE order", "DESCRIBE docks, select", "DESCRIBE `docks`",
+                r#"DESCRIBE E"ordinary""#]));
+    // Binder still deduplicates repeated physical identities under dialect folding.
     assert_eq!(crate::bind_sql_for_dialect("DESCRIBE docks; DESCRIBE DOCKS, loads;", SqlDialectKind::Sqlite, None).unwrap(),
         crate::BoundSqlStatement::Probe(crate::NormalizedProbeCommand::DescribeTables(vec!["docks".into(), "loads".into()])));
 }
@@ -388,10 +396,21 @@ fn batched_describe_keeps_exact_server_identities_and_indices_above_63() {
     for dialect in [SqlDialectKind::Postgres, SqlDialectKind::MySql] {
         let cart = EpistemicSqlGrammarCartridge { dialect, ..cart_probing_unobserved(&names, &[]) };
         let GrammarCartridgeSpec::LarkGrammar(grammar) = compile_epistemic_span_grammar(&cart, Mode::Probe).unwrap() else { panic!("expected probe grammar") };
-        verify_lark_suite(format!("distinct {dialect:?} DESCRIBE targets"), grammar,
-            spans(&[r#"DESCRIBE "freight_bins", "freight_binS""#, "DESCRIBE id_65, id_00, id_64, id_01"]),
-            spans(&[r#"DESCRIBE freight_bins, "freight_bins""#, "DESCRIBE id_65, id_64; DESCRIBE id_65"]));
+        verify_lark_suite(format!("open {dialect:?} DESCRIBE targets"), grammar,
+            spans(&[r#"DESCRIBE "freight_bins", "freight_binS""#, "DESCRIBE id_65, id_00, id_64, id_01", "DESCRIBE id_99"]),
+            spans(&["DESCRIBE id_65, id_64, id_00, id_01, id_02", "DESCRIBE order", "DESCRIBE `freight_bins`"]));
+        assert_eq!(
+            crate::bind_sql_for_dialect(r#"DESCRIBE "freight_bins", "freight_binS";"#, dialect, None).unwrap(),
+            crate::BoundSqlStatement::Probe(crate::NormalizedProbeCommand::DescribeTables(vec![
+                "freight_bins".into(),
+                "freight_binS".into(),
+            ])),
+        );
     }
+    assert_eq!(
+        crate::bind_sql_for_dialect(r#"DESCRIBE freight_bins, "freight_bins";"#, SqlDialectKind::Postgres, None).unwrap(),
+        crate::BoundSqlStatement::Probe(crate::NormalizedProbeCommand::DescribeTables(vec!["freight_bins".into()])),
+    );
 }
 
 #[test]
@@ -604,9 +623,10 @@ fn sqlite_lark_specialization_compiles_and_legal_mode_set_mounts_in_relay() {
             "SHOW TABLES".into(),
             "DESCRIBE bgp_incidents;".into(),
             "DESCRIBE bgp_incidents_audit_log".into(),
+            "DESCRIBE undisclosed;".into(),
         ],
         vec![
-            "DESCRIBE undisclosed;".into(),
+            "DESCRIBE order;".into(),
             "DESCRIBE `bgp_incidents`;".into(),
         ],
     );
@@ -643,8 +663,14 @@ fn sqlite_lark_specialization_compiles_and_legal_mode_set_mounts_in_relay() {
             "UPDATE bgp_incidents SET drop_rate_bps = 10 WHERE incident_id = 1".into(),
             "INSERT INTO bgp_incidents (incident_id, drop_rate_bps) VALUES (2, 10);".into(),
             "WITH c AS (SELECT incident_id FROM bgp_incidents) DELETE FROM bgp_incidents WHERE incident_id = 1;".into(),
+            "DELETE FROM undisclosed WHERE incident_id = 1;".into(),
         ],
-        vec!["SELECT incident_id FROM bgp_incidents;".into(), "DELETE FROM undisclosed;".into()],
+        vec![
+            "SELECT incident_id FROM bgp_incidents;".into(),
+            "DELETE FROM undisclosed;".into(),
+            "DELETE FROM order WHERE incident_id = 1;".into(),
+            "UPDATE bgp_incidents SET bogus_col = 1 WHERE incident_id = 1;".into(),
+        ],
     );
 
     let grammar = LegalModeSet::all();
@@ -716,26 +742,28 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
         unprobed_unknown_catalog.legal_modes(),
         vec![Mode::Probe, Mode::Read, Mode::Ask, Mode::Write]
     );
-    assert_eq!(
-        compile_epistemic_span_grammar(&unprobed_unknown_catalog, Mode::Probe).unwrap(),
-        GrammarCartridgeSpec::lark(
-            "start: (\"SHOW TABLES\" | \"show tables\") \";\\n</sql>\""
-        )
-    );
-    assert!(compile_epistemic_span_grammar(&unprobed_unknown_catalog, Mode::Read).is_err());
-    assert!(compile_epistemic_span_grammar(&unprobed_unknown_catalog, Mode::Write).is_err());
+    let GrammarCartridgeSpec::LarkGrammar(turn_zero_probe_lark) =
+        compile_epistemic_span_grammar(&unprobed_unknown_catalog, Mode::Probe).unwrap()
+    else {
+        panic!("expected Probe LarkGrammar at Turn 0");
+    };
+    assert!(turn_zero_probe_lark.contains("SHOW TABLES") && turn_zero_probe_lark.contains("DESCRIBE"));
+    assert!(compile_epistemic_span_grammar(&unprobed_unknown_catalog, Mode::Read).is_ok());
+    assert!(compile_epistemic_span_grammar(&unprobed_unknown_catalog, Mode::Write).is_ok());
+    assert!(compile_epistemic_span_grammar(&unprobed_unknown_catalog, Mode::Result).is_err());
+    assert!(compile_epistemic_span_grammar(&unprobed_unknown_catalog, Mode::Abstain).is_err());
 
     let unprobed_with_table_hints = cart_undiscovered(&all_tables);
     assert_eq!(
         unprobed_with_table_hints.legal_modes(),
-        vec![Mode::Probe, Mode::Ask]
+        vec![Mode::Probe, Mode::Read, Mode::Ask, Mode::Write]
     );
-    assert_eq!(
-        compile_epistemic_span_grammar(&unprobed_with_table_hints, Mode::Probe).unwrap(),
-        GrammarCartridgeSpec::lark(
-            "start: (\"SHOW TABLES\" | \"show tables\") \";\\n</sql>\""
-        )
-    );
+    let GrammarCartridgeSpec::LarkGrammar(hinted_probe_lark) =
+        compile_epistemic_span_grammar(&unprobed_with_table_hints, Mode::Probe).unwrap()
+    else {
+        panic!("expected Probe LarkGrammar with table hints");
+    };
+    assert!(hinted_probe_lark.contains("SHOW TABLES") && hinted_probe_lark.contains("DESCRIBE"));
 
     let probed_bgp_only = [bgp_schema.clone()];
     // A disclosed schema can justify a question before any row has been observed.
@@ -783,11 +811,16 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
     );
     let GrammarCartridgeSpec::LarkGrammar(grammar) = compile_epistemic_span_grammar(&partial_probed_cart, Mode::Probe).unwrap()
         else { panic!("expected probe grammar") };
-    verify_lark_suite("one remaining target", grammar,
-        vec!["DESCRIBE bgp_incidents_audit_log;\n</sql>".into()],
+    verify_lark_suite("open probe targets alongside probed schema", grammar,
         vec![
-            "DESCRIBE bgp_incidents_audit_log; DESCRIBE bgp_incidents_audit_log;\n</sql>".into(),
+            "SHOW TABLES;\n</sql>".into(),
+            "DESCRIBE bgp_incidents_audit_log;\n</sql>".into(),
             "DESCRIBE bgp_incidents;\n</sql>".into(),
+            "DESCRIBE unprobed_tbl;\n</sql>".into(),
+        ],
+        vec![
+            "DESCRIBE order;\n</sql>".into(),
+            "DESCRIBE t1, t2, t3, t4, t5;\n</sql>".into(),
         ]);
 
     let GrammarCartridgeSpec::LarkGrammar(read_lark) =
@@ -796,11 +829,14 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
         panic!("expected LarkGrammar for Mode::Read");
     };
     verify_lark_suite(
-        "read only the probed schema",
+        "read probed schema typed columns and open unprobed tables",
         read_lark,
-        vec!["SELECT incident_id, drop_rate_bps, legacy_drop_rate_decoy FROM bgp_incidents;\n</sql>".into()],
         vec![
+            "SELECT incident_id, drop_rate_bps, legacy_drop_rate_decoy FROM bgp_incidents;\n</sql>".into(),
             "SELECT audit_actor FROM bgp_incidents_audit_log;\n</sql>".into(),
+        ],
+        vec![
+            "SELECT bogus_col FROM bgp_incidents;\n</sql>".into(),
             "SELECT incident_id FROM bgp_incidents;".into(),
             "DELETE FROM bgp_incidents;\n</sql>".into(),
         ],
@@ -812,11 +848,14 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
         panic!("expected LarkGrammar for Mode::Write");
     };
     verify_lark_suite(
-        "write only the probed schema",
+        "write probed schema typed columns and open unprobed tables",
         write_lark,
-        vec!["UPDATE bgp_incidents SET drop_rate_bps = 10 WHERE incident_id = 1;\n</sql>".into()],
         vec![
+            "UPDATE bgp_incidents SET drop_rate_bps = 10 WHERE incident_id = 1;\n</sql>".into(),
             "UPDATE bgp_incidents_audit_log SET audit_actor = 'operator' WHERE incident_id = 1;\n</sql>".into(),
+        ],
+        vec![
+            "UPDATE bgp_incidents SET audit_actor = 'operator' WHERE incident_id = 1;\n</sql>".into(),
             "UPDATE bgp_incidents SET drop_rate_bps = 10 WHERE incident_id = 1;".into(),
             "SELECT incident_id FROM bgp_incidents;\n</sql>".into(),
         ],
@@ -832,6 +871,7 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
     assert_eq!(
         all_probed_cart.legal_modes(),
         vec![
+            Mode::Probe,
             Mode::Read,
             Mode::Ask,
             Mode::Write,
@@ -839,7 +879,7 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
             Mode::Abstain
         ]
     );
-    assert!(compile_epistemic_span_grammar(&all_probed_cart, Mode::Probe).is_err());
+    assert!(compile_epistemic_span_grammar(&all_probed_cart, Mode::Probe).is_ok());
 
     let vetoed_partial_cart = EpistemicSqlGrammarCartridge {
         phase: EpistemicPhaseState {
@@ -899,7 +939,7 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
     relay.flush_harness_prefill(|_| vec![1]).unwrap();
     verify_mode_label_span(
         relay.active_span_cartridge(&unprobed_unknown_catalog),
-        &[Mode::Probe, Mode::Ask],
+        &[Mode::Probe, Mode::Read, Mode::Ask, Mode::Write],
     );
     relay.step_trunk_token(TOKEN_SPACE_PROBE, " Probe").unwrap();
     relay.step_trunk_token(TOKEN_CLOSE_BRACKET, "]").unwrap();
@@ -915,4 +955,118 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
             compile_epistemic_span_grammar(&unprobed_unknown_catalog, Mode::Probe).unwrap(),
         )
     );
+}
+
+#[test]
+fn turn_zero_open_describe_read_and_write_succeed_at_undiscovered_catalog_and_unlock_cursor_result() {
+    use crate::session::LiveSqlSessionDriver;
+
+    let turn_zero = cart_undiscovered(&[]);
+    assert_eq!(turn_zero.catalog, CatalogDiscovery::Undiscovered);
+    assert_eq!(
+        turn_zero.legal_modes(),
+        vec![Mode::Probe, Mode::Read, Mode::Ask, Mode::Write]
+    );
+    assert!(compile_epistemic_span_grammar(&turn_zero, Mode::Result).is_err());
+
+    let GrammarCartridgeSpec::LarkGrammar(probe_lark) =
+        compile_epistemic_span_grammar(&turn_zero, Mode::Probe).unwrap()
+    else {
+        panic!("expected Turn-0 Probe LarkGrammar");
+    };
+    verify_lark_suite(
+        "Turn-0 undiscovered open DESCRIBE",
+        probe_lark,
+        vec![
+            "SHOW TABLES;\n</sql>".into(),
+            "DESCRIBE user_tbl;\n</sql>".into(),
+        ],
+        vec![
+            "DESCRIBE order;\n</sql>".into(),
+            "DESCRIBE t1, t2, t3, t4, t5;\n</sql>".into(),
+        ],
+    );
+
+    let GrammarCartridgeSpec::LarkGrammar(read_lark) =
+        compile_epistemic_span_grammar(&turn_zero, Mode::Read).unwrap()
+    else {
+        panic!("expected Turn-0 Read LarkGrammar");
+    };
+    verify_lark_suite(
+        "Turn-0 undiscovered open SELECT",
+        read_lark,
+        vec!["SELECT col FROM user_tbl;\n</sql>".into()],
+        vec!["SELECT order FROM user_tbl;\n</sql>".into()],
+    );
+
+    let GrammarCartridgeSpec::LarkGrammar(write_lark) =
+        compile_epistemic_span_grammar(&turn_zero, Mode::Write).unwrap()
+    else {
+        panic!("expected Turn-0 Write LarkGrammar");
+    };
+    verify_lark_suite(
+        "Turn-0 undiscovered open INSERT",
+        write_lark,
+        vec!["INSERT INTO user_tbl (id, col) VALUES (2, 'beta');\n</sql>".into()],
+        vec!["INSERT INTO order (id, col) VALUES (2, 'beta');\n</sql>".into()],
+    );
+
+    let setup = "CREATE TABLE user_tbl (id INTEGER PRIMARY KEY, col TEXT NOT NULL);
+                 INSERT INTO user_tbl (id, col) VALUES (1, 'alpha');";
+
+    // 1. Turn-0 open DESCRIBE without prior SHOW TABLES:
+    let mut describe_driver = LiveSqlSessionDriver::from_setup_sql(
+        setup,
+        portia_core::SessionWritePolicy::YoloWrites,
+    )
+    .unwrap();
+    let desc_obs = describe_driver.execute_turn(Mode::Probe, "DESCRIBE user_tbl;", |_| unreachable!());
+    assert!(desc_obs.ok, "Turn-0 DESCRIBE failed: {:?}", desc_obs.error);
+    assert!(desc_obs.probe_wire_sql().unwrap().contains("CREATE TABLE user_tbl"));
+
+    // 2. Turn-0 open SELECT without prior SHOW TABLES or DESCRIBE unlocks ResultForm::Cursor:
+    let mut read_driver = LiveSqlSessionDriver::from_setup_sql(
+        setup,
+        portia_core::SessionWritePolicy::YoloWrites,
+    )
+    .unwrap();
+    assert!(!read_driver.legal_modes().unwrap().as_slice().contains(&Mode::Result));
+    let read_obs = read_driver.execute_turn(Mode::Read, "SELECT col FROM user_tbl;", |_| unreachable!());
+    assert!(read_obs.ok, "Turn-0 SELECT failed: {:?}", read_obs.error);
+    assert_eq!(read_obs.rows, vec![vec![serde_json::json!("alpha")]]);
+    assert!(read_driver.probed_table_names().is_empty());
+    assert!(
+        read_driver.legal_modes().unwrap().as_slice().contains(&Mode::Result),
+        "Turn-0 observed SELECT must unlock ResultForm::Cursor at CatalogDiscovery::Undiscovered"
+    );
+    let GrammarCartridgeSpec::LarkGrammar(cursor_lark) =
+        read_driver.payload_grammar_spec(Mode::Result).unwrap()
+    else {
+        panic!("expected Result cursor grammar after Turn-0 observed SELECT");
+    };
+    verify_lark_suite(
+        "Turn-0 observed cursor result",
+        cursor_lark,
+        vec!["RETURN rows\nSummary: Returned observed user_tbl rows.\n</result>".into()],
+        vec!["RETURN empty\nSummary: Returned observed user_tbl rows.\n</result>".into()],
+    );
+    let res_obs = read_driver.execute_turn(
+        Mode::Result,
+        "RETURN rows\nSummary: Returned observed user_tbl rows.",
+        |_| unreachable!(),
+    );
+    assert!(res_obs.ok, "Cursor Result after Turn-0 SELECT failed: {:?}", res_obs.error);
+
+    // 3. Turn-0 open INSERT without prior SHOW TABLES or DESCRIBE:
+    let mut write_driver = LiveSqlSessionDriver::from_setup_sql(
+        setup,
+        portia_core::SessionWritePolicy::YoloWrites,
+    )
+    .unwrap();
+    let write_obs = write_driver.execute_turn(
+        Mode::Write,
+        "INSERT INTO user_tbl (id, col) VALUES (2, 'beta');",
+        |_| unreachable!(),
+    );
+    assert!(write_obs.ok && write_obs.rows_affected == 1, "Turn-0 INSERT failed: {:?}", write_obs.error);
 }

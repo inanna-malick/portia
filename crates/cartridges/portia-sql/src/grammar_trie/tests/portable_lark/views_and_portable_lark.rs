@@ -13,13 +13,35 @@ fn real_world_views_untyped_reserved_and_hyphen_identifiers_align_across_sqlite_
     let empty_conn = SqlxMultiDbBackend::open_in_memory().unwrap();
     let empty_schemas = inspect_all_table_schemas(&empty_conn).unwrap();
     assert!(empty_schemas.is_empty());
-    assert_eq!(
-        compile_portable_lark_grammar_for_schemas_for_dialect(&empty_schemas, Mode::Read, crate::SqlDialectKind::Sqlite),
-        sealed_mode_empty_payload_spec(Mode::Read)
+    let GrammarCartridgeSpec::LarkGrammar(empty_read_lark) =
+        compile_portable_lark_grammar_for_schemas_for_dialect(
+            &empty_schemas,
+            Mode::Read,
+            crate::SqlDialectKind::Sqlite,
+        )
+    else {
+        panic!("expected open Read LarkGrammar on empty schema slice");
+    };
+    verify_lark_suite(
+        "empty_schemas_open_read",
+        empty_read_lark,
+        vec!["SELECT col FROM user_tbl;".into()],
+        vec!["SELECT order FROM user_tbl;".into(), "SELECT * FROM order;".into()],
     );
-    assert_eq!(
-        compile_portable_lark_grammar_for_schemas_for_dialect(&empty_schemas, Mode::Write, crate::SqlDialectKind::Sqlite),
-        sealed_mode_empty_payload_spec(Mode::Write)
+    let GrammarCartridgeSpec::LarkGrammar(empty_write_lark) =
+        compile_portable_lark_grammar_for_schemas_for_dialect(
+            &empty_schemas,
+            Mode::Write,
+            crate::SqlDialectKind::Sqlite,
+        )
+    else {
+        panic!("expected open Write LarkGrammar on empty schema slice");
+    };
+    verify_lark_suite(
+        "empty_schemas_open_write",
+        empty_write_lark,
+        vec!["INSERT INTO user_tbl (col) VALUES (1);".into()],
+        vec!["INSERT INTO order (col) VALUES (1);".into()],
     );
 
     let conn = SqlxMultiDbBackend::open_in_memory().unwrap();
@@ -75,8 +97,21 @@ fn real_world_views_untyped_reserved_and_hyphen_identifiers_align_across_sqlite_
         else { panic!("expected DML grammar for catalog with writable base tables"); };
     verify_lark_suite("view_dml", write_lark, vec!["DELETE FROM loose WHERE x IS NULL;".into()],
         view_writes.into_iter().map(String::from).collect());
-    assert_eq!(compile_portable_lark_grammar_for_schemas_for_dialect(std::slice::from_ref(view), Mode::Write, crate::SqlDialectKind::Sqlite),
-        sealed_mode_empty_payload_spec(Mode::Write));
+    let GrammarCartridgeSpec::LarkGrammar(view_only_write_lark) =
+        compile_portable_lark_grammar_for_schemas_for_dialect(
+            std::slice::from_ref(view),
+            Mode::Write,
+            crate::SqlDialectKind::Sqlite,
+        )
+    else {
+        panic!("expected open DML grammar excluding probed views");
+    };
+    verify_lark_suite(
+        "view_only_catalog_still_blocks_probed_view_dml",
+        view_only_write_lark,
+        vec!["DELETE FROM unprobed_tbl WHERE id = 1;".into()],
+        view_writes.into_iter().map(String::from).collect(),
+    );
 
     let ddl = normalize_connection_schema_ddl(&conn).unwrap();
     assert!(ddl.contains("CREATE TABLE \"order\""), "got:\n{ddl}");

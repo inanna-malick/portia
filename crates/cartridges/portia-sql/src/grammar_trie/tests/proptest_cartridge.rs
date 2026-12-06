@@ -172,7 +172,7 @@ proptest! {
         };
         let probed_view: &[TableSchema] = cart.probed_schemas();
         let unprobed_empty = unprobed_names.is_empty();
-        let probe_available = !vetoed && (!catalog_discovered || !unprobed_empty);
+        let probe_available = !vetoed;
         let empty_discovered_cat = catalog_discovered && probed_view.is_empty() && unprobed_empty;
         let ask_ok = !vetoed
             && !ask_answered
@@ -180,9 +180,9 @@ proptest! {
                 || !probed_view.is_empty()
                 || task_phase == DiscoveryPhase::DataObserved
                 || pending_write != PendingWriteObligation::None);
-        let committed_on_probed = commit.has_commit() && !probed_view.is_empty();
+        let has_commit = commit.has_commit();
         let post_commit_sealed =
-            committed_on_probed && (vetoed || pending_write == PendingWriteObligation::None);
+            has_commit && (vetoed || pending_write == PendingWriteObligation::None);
         let abstain_ok = !post_commit_sealed
             && (vetoed
                 || read_only
@@ -193,38 +193,35 @@ proptest! {
         let modes = cart.legal_modes();
         prop_assert!(!modes.is_empty());
 
-        if probed_view.is_empty() {
-            prop_assert_eq!(modes.contains(&Mode::Read), !vetoed);
-            prop_assert_eq!(modes.contains(&Mode::Write), !vetoed && !read_only);
-            prop_assert_eq!(modes.contains(&Mode::Probe), probe_available);
-            prop_assert_eq!(modes.contains(&Mode::Ask), ask_ok);
-            prop_assert_eq!(modes.contains(&Mode::Result), empty_discovered_cat && !vetoed && !commit.awaiting_verification() && pending_write == PendingWriteObligation::None);
-            prop_assert_eq!(modes.contains(&Mode::Abstain), abstain_ok);
+        let exp_res = if vetoed {
+            has_commit && !commit.awaiting_verification()
         } else {
-            let exp_res = if vetoed {
-                committed_on_probed && !commit.awaiting_verification()
-            } else {
-                !commit.awaiting_verification() && pending_write == PendingWriteObligation::None
-                    && task_phase == DiscoveryPhase::DataObserved
-            };
-            let exp_write = !read_only
-                && !vetoed
+            !commit.awaiting_verification()
+                && pending_write == PendingWriteObligation::None
+                && (empty_discovered_cat || task_phase == DiscoveryPhase::DataObserved)
+        };
+        let exp_write = !read_only
+            && !empty_discovered_cat
+            && !vetoed
+            && !commit.awaiting_verification()
+            && (pending_write != PendingWriteObligation::UnresolvedRollback
+                || task_phase == DiscoveryPhase::DataObserved);
+        let exp_read = if vetoed {
+            commit.awaiting_verification()
+        } else {
+            !(!probed_view.is_empty()
                 && !commit.awaiting_verification()
-                && (pending_write != PendingWriteObligation::UnresolvedRollback
-                    || task_phase == DiscoveryPhase::DataObserved);
-            let exp_read = if vetoed { committed_on_probed && commit.awaiting_verification() } else {
-                !((unchanged_repeat_read_exhausted || epoch_relations_saturated)
+                && (unchanged_repeat_read_exhausted || epoch_relations_saturated)
                 && (probe_available || exp_write || exp_res || abstain_ok || ask_ok))
-            };
-            prop_assert_eq!(modes.contains(&Mode::Read), exp_read);
-            prop_assert_eq!(modes.contains(&Mode::Probe), probe_available);
-            prop_assert_eq!(modes.contains(&Mode::Ask), ask_ok);
-            prop_assert_eq!(modes.contains(&Mode::Result), exp_res);
-            prop_assert_eq!(modes.contains(&Mode::Write), exp_write);
-            prop_assert_eq!(modes.contains(&Mode::Abstain), abstain_ok);
-            if abstain_ok {
-                prop_assert!(modes.last().is_some_and(|m| *m == Mode::Abstain));
-            }
+        };
+        prop_assert_eq!(modes.contains(&Mode::Read), exp_read);
+        prop_assert_eq!(modes.contains(&Mode::Probe), probe_available);
+        prop_assert_eq!(modes.contains(&Mode::Ask), ask_ok);
+        prop_assert_eq!(modes.contains(&Mode::Result), exp_res);
+        prop_assert_eq!(modes.contains(&Mode::Write), exp_write);
+        prop_assert_eq!(modes.contains(&Mode::Abstain), abstain_ok);
+        if abstain_ok {
+            prop_assert!(modes.last().is_some_and(|m| *m == Mode::Abstain));
         }
 
         for m in Mode::ALL {
@@ -244,17 +241,8 @@ proptest! {
                 unreachable!()
             };
             prop_assert!(probe_lark.contains("\";\\n</sql>\""));
-            if !catalog_discovered {
-                prop_assert!(probe_lark.contains("\"SHOW TABLES\""));
-            } else {
-                prop_assert!(!probe_lark.contains("SHOW TABLES"));
-                for unprobed in &unprobed_names {
-                    prop_assert!(probe_lark.contains(unprobed));
-                }
-                for probed in probed_view {
-                    prop_assert!(!probe_lark.contains(&probed.table_name));
-                }
-            }
+            prop_assert!(probe_lark.contains("\"SHOW TABLES\""));
+            prop_assert!(probe_lark.contains("\"DESCRIBE\""));
         }
 
         if !probed_view.is_empty() {
@@ -337,7 +325,7 @@ proptest! {
             ..cart_probed(&all_table_names, &schemas)
         };
         let legal = cart.legal_modes();
-        prop_assert_eq!(legal.contains(&Mode::Probe), !catalog_discovered);
+        prop_assert!(legal.contains(&Mode::Probe));
         for mode in Mode::ALL {
             if !legal.contains(&mode) {
                 prop_assert!(compile_epistemic_span_grammar(&cart, mode).is_err());
@@ -492,9 +480,9 @@ fn fully_probed_write_spin_seals_on_saturated_or_double_failure_and_binder_dup_s
     .unwrap();
     assert!(driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!()).ok);
     assert!(driver.execute_turn(Mode::Probe, "DESCRIBE vaults;", |_| unreachable!()).ok);
-    assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Probe));
+    assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Probe));
 
-    // 1. Single-table R8c (`!probe_available()`, 1 Read, 1 CHECK error): Mode::Write stays open for repair!
+    // 1. Single-table R8c (`has_unprobed_catalog_tables() == false`, 1 Read, 1 CHECK error): Mode::Write stays open for repair!
     assert!(driver.execute_turn(Mode::Read, "SELECT vault_id, quota FROM vaults WHERE vault_id = 1;", |_| unreachable!()).ok);
     let chk_fail = driver.execute_turn(
         Mode::Write,

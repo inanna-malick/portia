@@ -117,8 +117,7 @@ fn epistemic_cartridge_is_total_over_every_probe_write_confirm_and_readonly_comb
 
                                     let empty_cat = discovery == 3;
                                     let has_probed = discovery == 2;
-                                    let committed_on_probed = has_committed_write && has_probed;
-                                    let post_commit_sealed = committed_on_probed
+                                    let post_commit_sealed = has_committed_write
                                         && (write_confirm.is_vetoed()
                                             || pending_write == PendingWriteObligation::None);
                                     let expected_abstain = !post_commit_sealed
@@ -145,6 +144,7 @@ fn epistemic_cartridge_is_total_over_every_probe_write_confirm_and_readonly_comb
                                         "Ask mismatch: {context}"
                                     );
                                     let expected_write = !read_only
+                                        && !empty_cat
                                         && !write_confirm.is_vetoed()
                                         && !unverified_committed_write
                                         && (pending_write != PendingWriteObligation::UnresolvedRollback
@@ -155,28 +155,30 @@ fn epistemic_cartridge_is_total_over_every_probe_write_confirm_and_readonly_comb
                                         "Write mismatch: {context}"
                                     );
                                     let expected_result = if write_confirm.is_vetoed() {
-                                        committed_on_probed && !unverified_committed_write
+                                        has_committed_write && !unverified_committed_write
                                     } else {
-                                        !unverified_committed_write && pending_write == PendingWriteObligation::None
-                                            && (empty_cat
-                                                || (has_probed
-                                                    && task_phase == DiscoveryPhase::DataObserved))
+                                        !unverified_committed_write
+                                            && pending_write == PendingWriteObligation::None
+                                            && (empty_cat || task_phase == DiscoveryPhase::DataObserved)
                                     };
                                     assert_eq!(
                                         modes.contains(&Mode::Result),
                                         expected_result,
                                         "Result mismatch: {context}"
                                     );
-                                    let probe_available = !write_confirm.is_vetoed() && matches!(discovery, 0 | 1);
+                                    let probe_available = !write_confirm.is_vetoed();
                                     let any_sibling = probe_available
                                         || expected_write
                                         || expected_result
                                         || expected_abstain
                                         || expected_ask;
                                     let expected_read = if write_confirm.is_vetoed() {
-                                        committed_on_probed && unverified_committed_write
+                                        unverified_committed_write
                                     } else {
-                                        has_probed && !((unchanged_repeat_read_exhausted || epoch_relations_saturated) && any_sibling)
+                                        !(has_probed
+                                            && !unverified_committed_write
+                                            && (unchanged_repeat_read_exhausted || epoch_relations_saturated)
+                                            && any_sibling)
                                     };
                                     assert_eq!(
                                         modes.contains(&Mode::Read),
@@ -211,7 +213,7 @@ fn epistemic_cartridge_is_total_over_every_probe_write_confirm_and_readonly_comb
                                             !modes.contains(&Mode::Write),
                                             "Write after Veto: {context}"
                                         );
-                                        if !committed_on_probed {
+                                        if !has_committed_write {
                                             assert!(
                                                 !modes.contains(&Mode::Result),
                                                 "Result after Veto without prior commit: {context}"
@@ -271,7 +273,7 @@ fn sealed_epistemic_mode_fails_closed_at_the_relay_boundary_and_never_panics() {
         vec![Mode::Probe, Mode::Read, Mode::Ask, Mode::Result, Mode::Abstain]
     );
 
-    for sealed in [Mode::Write, Mode::Probe] {
+    for sealed in [Mode::Write] {
         let spec = cart.grammar_cartridge_spec(sealed);
         assert!(
             spec.is_constrained(),
@@ -310,7 +312,7 @@ fn sealed_epistemic_mode_fails_closed_at_the_relay_boundary_and_never_panics() {
             assert_eq!(mode, Mode::Write);
             assert_eq!(
                 legal,
-                vec![Mode::Read, Mode::Ask, Mode::Result, Mode::Abstain]
+                vec![Mode::Probe, Mode::Read, Mode::Ask, Mode::Result, Mode::Abstain]
             );
         }
         other => panic!("expected IllegalModeForState, got {other:?}"),
@@ -666,16 +668,19 @@ fn epoch_exact_repeat_read_unread_table_scoping_and_r8c_safe_rollback_seal() {
 }
 
 #[test]
-fn veto_after_verified_commit_reports_missing_probed_schema() {
+fn veto_after_verified_commit_keeps_result_open_even_without_probed_schemas() {
     let tables = [String::from("orders")];
     let mut cart = cart_probed(&tables, &[]);
-    cart.phase.commit = crate::TaskCommitState::Verified;
     cart.phase.write_confirm = WriteConfirmState::OperatorVetoed;
-    let error = compile_epistemic_span_grammar(&cart, Mode::Result).unwrap_err();
+    let unmitted_err = compile_epistemic_span_grammar(&cart, Mode::Result).unwrap_err();
     assert_eq!(
-        error.to_string(),
-        "Mode::Result is sealed: no table schema is currently probed"
+        unmitted_err.to_string(),
+        "Mode::Result is sealed: operator Veto is latched with zero committed writes"
     );
+
+    cart.phase.commit = crate::TaskCommitState::Verified;
+    assert_eq!(cart.legal_modes(), vec![Mode::Result]);
+    assert!(compile_epistemic_span_grammar(&cart, Mode::Result).is_ok());
 }
 
 #[test]
