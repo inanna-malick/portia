@@ -15,7 +15,7 @@ use lark_bpe_proptest::TokenizerHarness;
 use portia_arch::wire::deployment::InstalledSubstrate;
 use portia_compiler::{
     cartridge_compile::{
-        gpu_fit::{PayloadCorrectionDuty, RolloutRowSource},
+        gpu_fit::{AcquisitionMount, PayloadCorrectionDuty, RolloutRowSource},
         CaptureStatus, CompileCartridgeInputSpec, CompilerWeightGeometrySpec,
     },
     find_latest_hf_snapshot,
@@ -216,10 +216,10 @@ fn authenticate_rebind_tokenizer(
         );
         (Some(sibling_path), raw, actual_sha)
     } else if !sibling_path.exists() {
-        // Portable `capture.json`-only mode: `InstalledSubstrate::read(checkpoint_dir)` already
-        // authenticated `checkpoint_dir/tokenizer.json` + `tokenizer_config.json` against
-        // `old.fit_evidence.installed_substrate_sha256`. Python `backend_tokenizer.to_str()` and
-        // Rust `read_checkpoint_tokenizer` may format JSON merges differently while encoding the
+        // Portable `capture.json`-only mode: `compute_snapshot_compatibility_key(checkpoint_dir, ...)`
+        // already authenticated `checkpoint_dir/tokenizer.json`, `tokenizer_config.json`, and any
+        // standalone Jinja chat templates against `old_plan.topology()`. Python `backend_tokenizer.to_str()`
+        // and Rust `read_checkpoint_tokenizer` may format JSON merges differently while encoding the
         // identical vocabulary (subsequently verified token-by-token by `operational_tape.verify`).
         let raw = safetensors_surgeon::read_checkpoint_tokenizer(checkpoint_dir).with_context(|| {
             format!(
@@ -374,6 +374,7 @@ pub fn rebind_oracle_capture_bundle(
 
     let checkpoint_dir = resolve_rebind_checkpoint_dir(config, expected_canonical_family)?;
     let installed = InstalledSubstrate::read(&checkpoint_dir)?;
+    installed.validate()?;
     let expected_substrate = old
         .compile_input
         .fit_evidence
@@ -381,11 +382,8 @@ pub fn rebind_oracle_capture_bundle(
         .as_deref()
         .context("source capture lacks `fit_evidence.installed_substrate_sha256`")?;
     ensure!(
-        installed.sha256 == expected_substrate,
-        "installed checkpoint substrate {} at {} differs from source capture substrate {}",
-        installed.sha256,
-        checkpoint_dir.display(),
-        expected_substrate
+        portia_core::provenance::is_valid_sha256_hex(expected_substrate),
+        "source capture has malformed `fit_evidence.installed_substrate_sha256`"
     );
 
     let qwen_cfg = QwenCheckpointConfig::from_checkpoint_dir(&checkpoint_dir)
@@ -396,10 +394,12 @@ pub fn rebind_oracle_capture_bundle(
         checkpoint_dir.display()
     );
     ensure!(
-        old.compile_input.base_intermediate_size == Some(qwen_cfg.base_intermediate_size),
-        "source capture base_intermediate_size {:?} disagrees with checkpoint {}",
+        old.compile_input.base_intermediate_size == Some(qwen_cfg.base_intermediate_size)
+            && installed.base_intermediate_size == qwen_cfg.base_intermediate_size,
+        "source capture base_intermediate_size {:?} disagrees with checkpoint {} (substrate {})",
         old.compile_input.base_intermediate_size,
-        qwen_cfg.base_intermediate_size
+        qwen_cfg.base_intermediate_size,
+        installed.base_intermediate_size
     );
     let widened_slots = old
         .compile_input
@@ -418,6 +418,31 @@ pub fn rebind_oracle_capture_bundle(
         "local checkpoint topology at {} differs from source capture topology",
         checkpoint_dir.display()
     );
+    if installed.sha256 != expected_substrate {
+        ensure!(
+            installed.recurrent_host.is_none(),
+            "installed recurrent-host checkpoint substrate {} at {} differs from source capture substrate {}",
+            installed.sha256,
+            checkpoint_dir.display(),
+            expected_substrate
+        );
+        if let Some(ref acq) = old.compile_input.fit_evidence.physical_histories.acquisition {
+            ensure!(
+                acq.manifest_sha256().is_none()
+                    && acq.substrate_sha256() == expected_substrate
+                    && old
+                        .compile_input
+                        .fit_evidence
+                        .physical_histories
+                        .payload_readouts
+                        .is_empty(),
+                "installed checkpoint substrate {} at {} differs from mounted or margin-sealed source acquisition substrate {}",
+                installed.sha256,
+                checkpoint_dir.display(),
+                acq.substrate_sha256()
+            );
+        }
+    }
 
     let (used_sibling_tokenizer, capture_tokenizer) =
         authenticate_rebind_tokenizer(source_capture, &old.tokenizer, &checkpoint_dir)?;
@@ -781,7 +806,16 @@ pub fn rebind_oracle_capture_bundle(
     let old_fit = &old.compile_input.fit_evidence;
     let old_ph = &old_fit.physical_histories;
     let mut rollout_rows = procedural::rollout::Rows::default();
-    rollout_rows.acquisition = old_ph.acquisition.clone();
+    rollout_rows.acquisition = match old_ph.acquisition.as_ref() {
+        Some(acq)
+            if installed.sha256 != expected_substrate
+                && acq.manifest_sha256().is_none()
+                && old_ph.payload_readouts.is_empty() =>
+        {
+            Some(AcquisitionMount::stock(installed.sha256.clone())?)
+        }
+        other => other.cloned(),
+    };
     rollout_rows.reports = old_ph.rollout_reports.clone();
 
     if !old_ph.rollout_rows.is_empty() {

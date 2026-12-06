@@ -1668,4 +1668,247 @@ mod thinking_subcone_rebind_tests {
             .unwrap()
             .base_intermediate_size
     }
+
+    fn copy_dir_flat(src: &Path, dst: &Path) -> Result<()> {
+        std::fs::create_dir_all(dst)?;
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            if entry.file_type()?.is_file() {
+                std::fs::copy(entry.path(), dst.join(entry.file_name()))?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rebind_accepts_optional_companion_files_and_rejects_physical_mutations() -> Result<()> {
+        use portia_compiler::cartridge_compile::gpu_fit::AcquisitionMount;
+        use portia_compiler::wire::{WireCartridgeManifestJson, WireSlotEntryJson};
+        use portia_core::LayerIndex;
+
+        let tmp = tempfile::tempdir()?;
+        let ckpt_dir = tmp.path().join("synth_ckpt");
+        let cap_tok = write_synth_qwen35_checkpoint(&ckpt_dir);
+        let orig_substrate = InstalledSubstrate::read(&ckpt_dir)?.sha256;
+
+        let src_dir = tmp.path().join("src");
+        std::fs::create_dir_all(&src_dir)?;
+        let (source_full, _) = build_two_world_bundle(&src_dir, &ckpt_dir, &cap_tok, false)?;
+
+        let portable_dir = tmp.path().join("portable");
+        std::fs::create_dir_all(&portable_dir)?;
+        let portable_src = portable_dir.join("portable_capture.json");
+        std::fs::copy(&source_full, &portable_src)?;
+
+        // Add optional Hugging Face companion files (`merges.txt`, `vocab.json`, `generation_config.json`)
+        // downloaded by `snapshot_download` that are absent from `from_pretrained` minimal caches.
+        let ckpt_companions = tmp.path().join("synth_ckpt_companions");
+        copy_dir_flat(&ckpt_dir, &ckpt_companions)?;
+        std::fs::write(ckpt_companions.join("merges.txt"), b"#version: 0.2\nG a\n")?;
+        std::fs::write(ckpt_companions.join("vocab.json"), br#"{"a": 0}"#)?;
+        std::fs::write(
+            ckpt_companions.join("generation_config.json"),
+            br#"{"eos_token_id": 273}"#,
+        )?;
+        let companion_substrate = InstalledSubstrate::read(&ckpt_companions)?.sha256;
+        assert_ne!(companion_substrate, orig_substrate);
+
+        // 1. Full sidecar-present rebind updates `installed_substrate_sha256` and passes hydration:
+        let rebound_full = tmp.path().join("out_full").join("rebound_full.json");
+        rebind_oracle_capture_bundle(
+            &source_full,
+            &rebound_full,
+            &OracleCaptureRebindConfig {
+                checkpoint_dir: Some(ckpt_companions.clone()),
+                model: ckpt_companions.to_string_lossy().into_owned(),
+                ..OracleCaptureRebindConfig::default()
+            },
+        )?;
+        let (full_spec, _) = portia_sql_recipes::read_sql_fit_capture(
+            &rebound_full,
+            Some(&ckpt_companions),
+            portia_compiler::wire::fitting::CompilationMode::WindTunnelRapid,
+        )?;
+        assert_eq!(
+            full_spec.fit_evidence.installed_substrate_sha256.as_deref(),
+            Some(companion_substrate.as_str())
+        );
+
+        // 2. Portable JSON-only rebind (and stock `AcquisitionMount`) updates `installed_substrate_sha256`:
+        let mut stock_acq_bundle: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&portable_src)?)?;
+        stock_acq_bundle["fit_evidence"]["physical_histories"]["acquisition"] = serde_json::to_value(
+            AcquisitionMount::stock(orig_substrate.clone())?,
+        )?;
+        let stock_acq_src = portable_dir.join("portable_stock_acq.json");
+        std::fs::write(&stock_acq_src, serde_json::to_vec(&stock_acq_bundle)?)?;
+
+        let rebound_portable = tmp.path().join("out_portable").join("rebound_portable.json");
+        rebind_oracle_capture_bundle(
+            &stock_acq_src,
+            &rebound_portable,
+            &OracleCaptureRebindConfig {
+                checkpoint_dir: Some(ckpt_companions.clone()),
+                model: ckpt_companions.to_string_lossy().into_owned(),
+                ..OracleCaptureRebindConfig::default()
+            },
+        )?;
+        let (portable_spec, _) = portia_sql_recipes::read_sql_fit_capture(
+            &rebound_portable,
+            Some(&ckpt_companions),
+            portia_compiler::wire::fitting::CompilationMode::WindTunnelRapid,
+        )?;
+        assert_eq!(
+            portable_spec.fit_evidence.installed_substrate_sha256.as_deref(),
+            Some(companion_substrate.as_str())
+        );
+        assert_eq!(
+            portable_spec
+                .fit_evidence
+                .physical_histories
+                .acquisition
+                .as_ref()
+                .map(AcquisitionMount::substrate_sha256),
+            Some(companion_substrate.as_str())
+        );
+
+        // 3. Missing or malformed `installed_substrate_sha256` fails closed:
+        for bad_sub in [serde_json::Value::Null, json!(""), json!("not-a-sha256")] {
+            let mut broken = stock_acq_bundle.clone();
+            broken["fit_evidence"]["installed_substrate_sha256"] = bad_sub;
+            let broken_src = portable_dir.join("broken_sub.json");
+            std::fs::write(&broken_src, serde_json::to_vec(&broken)?)?;
+            let err_out = tmp.path().join("err_out").join("rebound.json");
+            assert!(
+                rebind_oracle_capture_bundle(
+                    &broken_src,
+                    &err_out,
+                    &OracleCaptureRebindConfig {
+                        checkpoint_dir: Some(ckpt_companions.clone()),
+                        model: ckpt_companions.to_string_lossy().into_owned(),
+                        ..OracleCaptureRebindConfig::default()
+                    },
+                )
+                .is_err()
+            );
+        }
+
+        // 4. Mounted cartridge `AcquisitionMount` fails closed if substrate digest changed:
+        let mut manifest = WireCartridgeManifestJson {
+            base_intermediate_size: 32,
+            widened_slots: 2,
+            ..Default::default()
+        };
+        manifest.permanent_static.insert(
+            LayerIndex::new(0),
+            vec![WireSlotEntryJson {
+                slot_lo: 32,
+                slot_hi: 33,
+                w_gate: vec![vec![1.0]],
+                w_up: vec![vec![1.0]],
+                w_down: vec![vec![1.0]],
+                ..Default::default()
+            }],
+        );
+        let raw_manifest = serde_json::to_string(&manifest)?;
+        let manifest_sha = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&raw_manifest));
+        let mounted_acq = AcquisitionMount::mounted(
+            orig_substrate.clone(),
+            manifest_sha,
+            "b".repeat(64),
+            raw_manifest,
+        )?;
+        let mut mounted_bundle = stock_acq_bundle.clone();
+        mounted_bundle["fit_evidence"]["physical_histories"]["acquisition"] =
+            serde_json::to_value(mounted_acq)?;
+        let mounted_src = portable_dir.join("mounted_acq.json");
+        std::fs::write(&mounted_src, serde_json::to_vec(&mounted_bundle)?)?;
+        assert!(
+            rebind_oracle_capture_bundle(
+                &mounted_src,
+                &tmp.path().join("err_mounted").join("rebound.json"),
+                &OracleCaptureRebindConfig {
+                    checkpoint_dir: Some(ckpt_companions.clone()),
+                    model: ckpt_companions.to_string_lossy().into_owned(),
+                    ..OracleCaptureRebindConfig::default()
+                },
+            )
+            .is_err()
+        );
+
+        // 5. Real weight, config, framed-tokenizer, or chat-template mutations fail closed:
+        let ckpt_bad_weight = tmp.path().join("ckpt_bad_weight");
+        copy_dir_flat(&ckpt_dir, &ckpt_bad_weight)?;
+        let mut shard = std::fs::read(ckpt_bad_weight.join("model.safetensors"))?;
+        let last = shard.len() - 1;
+        shard[last] ^= 0x01;
+        std::fs::write(ckpt_bad_weight.join("model.safetensors"), shard)?;
+        assert!(
+            rebind_oracle_capture_bundle(
+                &portable_src,
+                &tmp.path().join("err_weight").join("rebound.json"),
+                &OracleCaptureRebindConfig {
+                    checkpoint_dir: Some(ckpt_bad_weight.clone()),
+                    model: ckpt_bad_weight.to_string_lossy().into_owned(),
+                    ..OracleCaptureRebindConfig::default()
+                },
+            )
+            .is_err()
+        );
+
+        let ckpt_bad_cfg = tmp.path().join("ckpt_bad_cfg");
+        copy_dir_flat(&ckpt_dir, &ckpt_bad_cfg)?;
+        let mut cfg_bytes = std::fs::read(ckpt_bad_cfg.join("config.json"))?;
+        cfg_bytes.push(b'\n');
+        std::fs::write(ckpt_bad_cfg.join("config.json"), cfg_bytes)?;
+        assert!(
+            rebind_oracle_capture_bundle(
+                &portable_src,
+                &tmp.path().join("err_cfg").join("rebound.json"),
+                &OracleCaptureRebindConfig {
+                    checkpoint_dir: Some(ckpt_bad_cfg.clone()),
+                    model: ckpt_bad_cfg.to_string_lossy().into_owned(),
+                    ..OracleCaptureRebindConfig::default()
+                },
+            )
+            .is_err()
+        );
+
+        let ckpt_bad_jinja = tmp.path().join("ckpt_bad_jinja");
+        copy_dir_flat(&ckpt_dir, &ckpt_bad_jinja)?;
+        std::fs::write(ckpt_bad_jinja.join("chat_template.jinja"), b"{{ messages }}")?;
+        assert!(
+            rebind_oracle_capture_bundle(
+                &portable_src,
+                &tmp.path().join("err_jinja").join("rebound.json"),
+                &OracleCaptureRebindConfig {
+                    checkpoint_dir: Some(ckpt_bad_jinja.clone()),
+                    model: ckpt_bad_jinja.to_string_lossy().into_owned(),
+                    ..OracleCaptureRebindConfig::default()
+                },
+            )
+            .is_err()
+        );
+
+        let ckpt_bad_tok = tmp.path().join("ckpt_bad_tok");
+        copy_dir_flat(&ckpt_dir, &ckpt_bad_tok)?;
+        std::fs::write(
+            ckpt_bad_tok.join("tokenizer_config.json"),
+            br#"{"model_max_length": 16384}"#,
+        )?;
+        assert!(
+            rebind_oracle_capture_bundle(
+                &portable_src,
+                &tmp.path().join("err_tok").join("rebound.json"),
+                &OracleCaptureRebindConfig {
+                    checkpoint_dir: Some(ckpt_bad_tok.clone()),
+                    model: ckpt_bad_tok.to_string_lossy().into_owned(),
+                    ..OracleCaptureRebindConfig::default()
+                },
+            )
+            .is_err()
+        );
+
+        Ok(())
+    }
 }
