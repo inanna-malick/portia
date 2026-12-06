@@ -12,11 +12,13 @@ from .adapters.base import ArchAdapter, CapturedCursorPoint, CursorCaptureQuery,
 from .optics import (
     CarrierPulse,
     CircuitProgram,
+    CoaxialBridgeWrite,
     CursorHit,
     Gesture,
     ModeReadout,
     ScarUnblend,
     TokenCloseContrast,
+    TokenPairContrast,
     TwinBranchContrast,
     ZeroGainGuard,
     evaluate_focus,
@@ -26,7 +28,7 @@ from .tape import EpisodeTape, FoldKind, SiteCoord
 
 @dataclass(frozen=True)
 class IndexedGestureHits:
-    """World-partitioned (`Fit ⊥ Guard`) `Pos`, `Neg`, and `Bg` cursor hits for one `Gesture`."""
+    """World-partitioned (`Fit ⊥ Guard`) `Pos`, `Neg`, `Bg`, & `Siblings` cursor hits for one `Gesture`."""
 
     gesture: Gesture
     fit_pos: tuple[CursorHit, ...]
@@ -35,6 +37,8 @@ class IndexedGestureHits:
     guard_pos: tuple[CursorHit, ...]
     guard_neg: tuple[CursorHit, ...]
     guard_bg: tuple[CursorHit, ...]
+    fit_siblings: tuple[CursorHit, ...] = ()
+    guard_siblings: tuple[CursorHit, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -180,24 +184,42 @@ def index_program_on_tapes(
             pos_hits = evaluate_focus(tape, t_idx, g.focus)
             if pos_hits:
                 by_role[("pos", tape.fold)].extend(pos_hits)
-            elif g.neg_focus is not None:
-                by_role[("neg", tape.fold)].extend(evaluate_focus(tape, t_idx, g.neg_focus))
+            else:
+                if g.same_mode_sibling_focus is not None:
+                    sib_hits = evaluate_focus(tape, t_idx, g.same_mode_sibling_focus)
+                    if sib_hits:
+                        by_role[("sib", tape.fold)].extend(sib_hits)
+                if g.neg_focus is not None:
+                    by_role[("neg", tape.fold)].extend(evaluate_focus(tape, t_idx, g.neg_focus))
             if g.bg_focus is not None:
                 by_role[("bg", tape.fold)].extend(evaluate_focus(tape, t_idx, g.bg_focus))
 
         for fold in ("fit", "guard"):
             f_typed: FoldKind = "guard" if fold == "guard" else "fit"
             pos_keys = {(h.token_ids, h.cursor_pos) for h in by_role[("pos", f_typed)]}
-            neg_clean = [h for h in by_role[("neg", f_typed)] if (h.token_ids, h.cursor_pos) not in pos_keys]
+            sib_clean = [h for h in by_role[("sib", f_typed)] if (h.token_ids, h.cursor_pos) not in pos_keys]
+            sib_keys = {(h.token_ids, h.cursor_pos) for h in sib_clean}
+            neg_clean = [
+                h
+                for h in by_role[("neg", f_typed)]
+                if (h.token_ids, h.cursor_pos) not in pos_keys and (h.token_ids, h.cursor_pos) not in sib_keys
+            ]
             neg_keys = {(h.token_ids, h.cursor_pos) for h in neg_clean}
             merged_bg = [*by_role[("bg", f_typed)], *bank_guard_hits[(g.bank, f_typed)]]
             bg_clean = [
                 h
                 for h in merged_bg
-                if (h.token_ids, h.cursor_pos) not in pos_keys and (h.token_ids, h.cursor_pos) not in neg_keys
+                if (h.token_ids, h.cursor_pos) not in pos_keys
+                and (h.token_ids, h.cursor_pos) not in sib_keys
+                and (h.token_ids, h.cursor_pos) not in neg_keys
             ]
             by_role[("pos", f_typed)] = _deterministic_subsample(
                 by_role[("pos", f_typed)],
+                max_guard_pos if f_typed == "guard" else max_fit_pos,
+                tapes,
+            )
+            by_role[("sib", f_typed)] = _deterministic_subsample(
+                sib_clean,
                 max_guard_pos if f_typed == "guard" else max_fit_pos,
                 tapes,
             )
@@ -218,6 +240,8 @@ def index_program_on_tapes(
                 guard_pos=tuple(by_role[("pos", "guard")]),
                 guard_neg=tuple(by_role[("neg", "guard")]),
                 guard_bg=tuple(by_role[("bg", "guard")]),
+                fit_siblings=tuple(by_role[("sib", "fit")]),
+                guard_siblings=tuple(by_role[("sib", "guard")]),
             )
         )
     return indexed
@@ -228,7 +252,16 @@ def build_deduplicated_corpus(hit_groups: Sequence[IndexedGestureHits]) -> Dedup
     unique_keys: list[tuple[tuple[int, ...], tuple[tuple[str, int], ...]]] = []
     seen_keys: set[tuple[tuple[int, ...], tuple[tuple[str, int], ...]]] = set()
     for grp in hit_groups:
-        for hit in (*grp.fit_pos, *grp.fit_neg, *grp.fit_bg, *grp.guard_pos, *grp.guard_neg, *grp.guard_bg):
+        for hit in (
+            *grp.fit_pos,
+            *grp.fit_neg,
+            *grp.fit_bg,
+            *grp.fit_siblings,
+            *grp.guard_pos,
+            *grp.guard_neg,
+            *grp.guard_bg,
+            *grp.guard_siblings,
+        ):
             key = (hit.token_ids, hit.span_banks)
             if key not in seen_keys:
                 seen_keys.add(key)
@@ -290,9 +323,19 @@ def resolve_target_direction_for_gesture(
             return cot_mean
 
     contrast = gesture.contrast
+    if isinstance(contrast, CoaxialBridgeWrite) and contrast.fallback_contrast is not None:
+        contrast = contrast.fallback_contrast
     if isinstance(contrast, CarrierPulse):
         raise ValueError(
             f"Gesture {gesture.name!r} uses CarrierPulse(slot={contrast.slot_id}); lower carrier pulses via adapter static_edits"
+        )
+    if isinstance(contrast, TokenPairContrast):
+        return adapter.readout_direction(
+            geom,
+            sorted(set(contrast.promote_token_ids)),
+            sorted(set(contrast.suppress_token_ids) - set(contrast.promote_token_ids)),
+            coda_states=pos_coda_states,
+            cursor_points=pos_cursor_points,
         )
 
     if isinstance(contrast, ModeReadout):

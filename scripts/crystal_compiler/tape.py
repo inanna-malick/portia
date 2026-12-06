@@ -72,15 +72,45 @@ class SiteCoord:
 
 @dataclass(frozen=True)
 class EpistemicSnap:
-    """Domain-universal epistemic coordinates and active habits at a decision turn."""
+    """Domain-universal 3-axis epistemic coordinates (`visibility x identifiability/resolvability x operational_phase`)."""
 
     visibility: str = "uninspected"
     identifiability: str = "point_settled"
     resolvability: str = "tool_reachable"
+    operational_phase: str = "evidence_evaluation"
     habits: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "habits", tuple(str(h) for h in self.habits))
+
+
+@dataclass(frozen=True)
+class RelationalSpanBinding:
+    """Flat-prefix token coordinates for one `NoPE` (`DDL key <-> SELECT query` vs same-DDL `decoys`) match."""
+
+    table: str
+    column: str
+    ddl_token_ids: tuple[int, ...]
+    ddl_span_banks: tuple[tuple[str, int], ...]
+    ddl_cursor_pos: int
+    query_token_ids: tuple[int, ...]
+    query_span_banks: tuple[tuple[str, int], ...]
+    query_cursor_pos: int
+    decoy_cursors: tuple[tuple[tuple[int, ...], tuple[tuple[str, int], ...], int], ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "ddl_token_ids", tuple(int(t) for t in self.ddl_token_ids))
+        object.__setattr__(self, "ddl_span_banks", tuple((str(b), int(n)) for b, n in self.ddl_span_banks))
+        object.__setattr__(self, "query_token_ids", tuple(int(t) for t in self.query_token_ids))
+        object.__setattr__(self, "query_span_banks", tuple((str(b), int(n)) for b, n in self.query_span_banks))
+        object.__setattr__(
+            self,
+            "decoy_cursors",
+            tuple(
+                (tuple(int(t) for t in tids), tuple((str(b), int(n)) for b, n in sbanks), int(cpos))
+                for tids, sbanks, cpos in self.decoy_cursors
+            ),
+        )
 
 
 @dataclass(frozen=True)
@@ -141,10 +171,19 @@ class EpisodeTape:
     think_was_forced: bool = False
     outcome: str = "ok"
     rule_tag: str = ""
+    access_mode: str = "read_write"
+    zero_row_read: bool = False
+    result_is_empty_fork: bool | None = None
+    router_competitor_token_id: int | None = None
+    plan_close_offset: int | None = None
+    plan_competitor_tokens: tuple[int, ...] = ()
+    payload_close_offset: int | None = None
+    payload_close_competitor_tokens: tuple[int, ...] = ()
     first_unforced_offset: int | None = None
     target_continuation_tokens: tuple[int, ...] = ()
     competitor_continuation_tokens: tuple[int, ...] = ()
     sibling_witnesses: tuple[SiblingBranchWitness, ...] = ()
+    relational_bindings: tuple[RelationalSpanBinding, ...] = ()
 
     def __post_init__(self) -> None:
         if self.fold not in ("fit", "guard"):
@@ -156,11 +195,16 @@ class EpisodeTape:
         object.__setattr__(self, "spans", tuple(self.spans))
         object.__setattr__(self, "allowed_modes", tuple(str(m) for m in self.allowed_modes))
         object.__setattr__(self, "router_mode_tokens", {str(k): int(v) for k, v in self.router_mode_tokens.items()})
+        object.__setattr__(self, "plan_competitor_tokens", tuple(int(t) for t in self.plan_competitor_tokens))
+        object.__setattr__(
+            self, "payload_close_competitor_tokens", tuple(int(t) for t in self.payload_close_competitor_tokens)
+        )
         object.__setattr__(self, "target_continuation_tokens", tuple(int(t) for t in self.target_continuation_tokens))
         object.__setattr__(
             self, "competitor_continuation_tokens", tuple(int(t) for t in self.competitor_continuation_tokens)
         )
         object.__setattr__(self, "sibling_witnesses", tuple(self.sibling_witnesses))
+        object.__setattr__(self, "relational_bindings", tuple(self.relational_bindings))
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -200,12 +244,27 @@ class EpisodeTape:
             think_was_forced=bool(data.get("think_was_forced", False)),
             outcome=str(data.get("outcome", "ok")),
             rule_tag=str(data.get("rule_tag", "")),
+            access_mode=str(data.get("access_mode", "read_write")),
+            zero_row_read=bool(data.get("zero_row_read", False)),
+            result_is_empty_fork=bool(data["result_is_empty_fork"])
+            if data.get("result_is_empty_fork") is not None
+            else None,
+            router_competitor_token_id=int(data["router_competitor_token_id"])
+            if data.get("router_competitor_token_id") is not None
+            else None,
+            plan_close_offset=int(data["plan_close_offset"]) if data.get("plan_close_offset") is not None else None,
+            plan_competitor_tokens=tuple(data.get("plan_competitor_tokens") or ()),
+            payload_close_offset=int(data["payload_close_offset"])
+            if data.get("payload_close_offset") is not None
+            else None,
+            payload_close_competitor_tokens=tuple(data.get("payload_close_competitor_tokens") or ()),
             first_unforced_offset=int(data["first_unforced_offset"])
             if data.get("first_unforced_offset") is not None
             else None,
             target_continuation_tokens=tuple(data.get("target_continuation_tokens") or ()),
             competitor_continuation_tokens=tuple(data.get("competitor_continuation_tokens") or ()),
             sibling_witnesses=tuple(SiblingBranchWitness(**w) for w in (data.get("sibling_witnesses") or ())),
+            relational_bindings=tuple(RelationalSpanBinding(**rb) for rb in (data.get("relational_bindings") or ())),
         )
 
 

@@ -78,7 +78,27 @@ class FirstUnforcedLocus:
     """Select `tape.first_unforced_offset` (BPE LCP divergence cursor inside `ModePayload` / `ExoPayload`)."""
 
 
-CursorRule = RouterCommit | SpanEnd | SpanStart | Interior | AfterTokens | NthRepeatMarker | FirstUnforcedLocus
+@dataclass(frozen=True)
+class PlanClose:
+    """Select `tape.plan_close_offset` (or last pre-newline token) inside `ModePlan:*`."""
+
+
+@dataclass(frozen=True)
+class PayloadClose:
+    """Select `tape.payload_close_offset` (or terminal closer cursor) inside `ModePayload:*`."""
+
+
+CursorRule = (
+    RouterCommit
+    | SpanEnd
+    | SpanStart
+    | Interior
+    | AfterTokens
+    | NthRepeatMarker
+    | FirstUnforcedLocus
+    | PlanClose
+    | PayloadClose
+)
 
 
 @dataclass(frozen=True)
@@ -97,6 +117,7 @@ class StreamFocus:
     visibility: tuple[str, ...] = ()
     identifiability: tuple[str, ...] = ()
     resolvability: tuple[str, ...] = ()
+    operational_phases: tuple[str, ...] = ()
     habits: tuple[str, ...] = ()
     expected_modes: tuple[str, ...] = ()
     excluded_expected_modes: tuple[str, ...] = ()
@@ -111,6 +132,7 @@ class StreamFocus:
         visibility: Sequence[str] = (),
         identifiability: Sequence[str] = (),
         resolvability: Sequence[str] = (),
+        operational_phases: Sequence[str] = (),
         habits: Sequence[str] = (),
         expected_modes: Sequence[str] = (),
         excluded_expected_modes: Sequence[str] = (),
@@ -123,6 +145,7 @@ class StreamFocus:
             visibility=tuple(visibility) if visibility else self.visibility,
             identifiability=tuple(identifiability) if identifiability else self.identifiability,
             resolvability=tuple(resolvability) if resolvability else self.resolvability,
+            operational_phases=tuple(operational_phases) if operational_phases else self.operational_phases,
             habits=tuple(habits) if habits else self.habits,
             expected_modes=tuple(expected_modes) if expected_modes else self.expected_modes,
             excluded_expected_modes=tuple(excluded_expected_modes)
@@ -220,9 +243,46 @@ class ZeroGainGuard:
 
 @dataclass(frozen=True)
 class CoaxialBridgeWrite:
-    """Internal `L_mid -> L_late` dark-carrier bridge emitted when expanding `notice(...) >> poise(...)`."""
+    """Internal `L_mid -> L_late` `B_dark` carrier write emitted when expanding `notice(...) >> poise(...)`."""
 
     bridge_id: str
+    probe_rank: int = 24
+    fd_eps: float = 0.05
+    fallback_contrast: Any = None
+
+
+@dataclass(frozen=True)
+class TokenPairContrast:
+    """Explicit token-ID contrast (`promote_token_ids` over `suppress_token_ids` inside `ker(W_U_top)`)."""
+
+    promote_token_ids: tuple[int, ...]
+    suppress_token_ids: tuple[int, ...] = ()
+    suppress_weight: float = 0.85
+
+
+@dataclass(frozen=True)
+class ParrotGateCloakContrast:
+    """Dynamic `ModePlan:*` pre-sigmoid OV-weighted copy-head cloak (`0` `sigma(1-sigma)` saturation loss)."""
+
+    max_heads: int = 3
+    gqa_layer: int | None = None
+
+
+@dataclass(frozen=True)
+class NopeBridgeContrast:
+    """Cross-span `Prefill:ToolObs -> ModePayload:Read` `NoPE` relational `Q <-> K` bridge (`Rung 3`)."""
+
+    rank_r: int = 1
+    max_copy_heads: int = 4
+
+
+@dataclass(frozen=True)
+class ProportionalPedalSpec:
+    """Self-clamping Fisher-whitened 2-hinge proportional `MarginAssist` (`~0.0` write when `y(x) >= tau_margin`)."""
+
+    tau_margin: float = 2.0
+    delta_sat: float = 3.5
+    k_steep: float = 32.0
 
 
 @dataclass(frozen=True)
@@ -238,6 +298,9 @@ StreamContrast = (
     ModeReadout
     | TokenCloseContrast
     | TwinBranchContrast
+    | TokenPairContrast
+    | ParrotGateCloakContrast
+    | NopeBridgeContrast
     | ScarUnblend
     | ZeroGainGuard
     | CoaxialBridgeWrite
@@ -297,6 +360,14 @@ def _resolve_cursor_offsets(tape: EpisodeTape, span: TapeSpan, span_idx: int, ru
         if tape.first_unforced_offset is not None and 0 <= tape.first_unforced_offset < n:
             return [tape.first_unforced_offset]
         return []
+    if isinstance(rule, PlanClose):
+        if tape.plan_close_offset is not None and 0 <= tape.plan_close_offset < n:
+            return [tape.plan_close_offset]
+        return [max(0, n - 2)] if n >= 2 else []
+    if isinstance(rule, PayloadClose):
+        if tape.payload_close_offset is not None and 0 <= tape.payload_close_offset < n:
+            return [tape.payload_close_offset]
+        return [max(0, n - 2)] if n >= 2 else []
     if isinstance(rule, Interior):
         hi = n - max(0, rule.end_trim)
         if hi <= rule.start_offset:
@@ -333,6 +404,8 @@ def evaluate_focus(tape: EpisodeTape, tape_idx: int, focus: StreamFocus) -> list
     if focus.identifiability and ep.identifiability not in focus.identifiability:
         return []
     if focus.resolvability and ep.resolvability not in focus.resolvability:
+        return []
+    if focus.operational_phases and ep.operational_phase not in focus.operational_phases:
         return []
     if focus.habits and not any(h in ep.habits for h in focus.habits):
         return []
@@ -440,7 +513,7 @@ class SensorBinding:
             name=self.name,
             focus=self.focus,
             neg_focus=self.neg_focus if self.neg_focus is not None else actuator.neg_focus,
-            contrast=actuator.contrast,
+            contrast=CoaxialBridgeWrite(bridge_id=self.name, fallback_contrast=actuator.contrast),
             bank=eff_bank,
             placement=self.placement,
             residency=self.residency.meet(actuator.residency),
@@ -456,6 +529,7 @@ class SensorBinding:
             name=f"{self.name}_to_{actuator.name}",
             focus=act_focus,
             neg_focus=act_neg,
+            coaxial_from=self.name,
         )
         return CircuitProgram((sensor_gesture, downstream))
 
@@ -470,11 +544,14 @@ class Gesture:
     bank: str = "OrientTrunk"
     neg_focus: StreamFocus | None = None
     bg_focus: StreamFocus | None = None
+    same_mode_sibling_focus: StreamFocus | None = None
     placement: PlacementSpec = StageBand.LATE_ACTUATOR
     residency: ResidencyGrade = ResidencyGrade.DYNAMIC_CARTRIDGE
-    angle_rad: float = 0.10
+    angle_rad: float = 0.07
     max_subcones: int = 2
     min_pos_rows: int = 4
+    pedal: ProportionalPedalSpec | None = None
+    coaxial_from: str | None = None
 
     def __and__(self, other: Gesture | CircuitProgram) -> CircuitProgram:
         return CircuitProgram((self,)) & other
@@ -606,18 +683,21 @@ def poise(
     *,
     neg_focus: StreamFocus | None = None,
     bg_focus: StreamFocus | None = None,
+    same_mode_sibling_focus: StreamFocus | None = None,
     bank: str = "OrientTrunk",
     placement: PlacementSpec = StageBand.LATE_ACTUATOR,
     residency: ResidencyGrade = ResidencyGrade.DYNAMIC_CARTRIDGE,
-    angle_rad: float = 0.10,
+    angle_rad: float = 0.07,
     max_subcones: int = 2,
     min_pos_rows: int = 4,
+    pedal: ProportionalPedalSpec | None = None,
 ) -> Gesture:
     return Gesture(
         name=name,
         focus=focus,
         neg_focus=neg_focus,
         bg_focus=bg_focus,
+        same_mode_sibling_focus=same_mode_sibling_focus,
         contrast=contrast,
         bank=bank,
         placement=placement,
@@ -625,4 +705,5 @@ def poise(
         angle_rad=angle_rad,
         max_subcones=max_subcones,
         min_pos_rows=min_pos_rows,
+        pedal=pedal,
     )

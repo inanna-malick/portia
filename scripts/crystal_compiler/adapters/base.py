@@ -36,16 +36,21 @@ class ModelGeometry:
     up_softcap: float | None = None
     logit_softcap: float | None = None
     checkpoint_dir: Path | None = None
+    layer_attention_kinds: tuple[str, ...] = ()
+    head_dim: int | None = None
+    num_attention_heads: int | None = None
+    num_key_value_heads: int | None = None
 
 
 @dataclass(frozen=True)
 class CapturedCursorPoint:
-    """Per-cursor activation bundle (`resid_pre`, `mlp_in`, optional `coda_norm_input`, & suffix-VJP `readout_cotangent`)."""
+    """Per-cursor activation bundle (`resid_pre`, `mlp_in`, `final_norm_out`, optional `coda_norm_input`, & `readout_cotangent`)."""
 
     resid_pre: torch.Tensor
     mlp_in: torch.Tensor
     coda_norm_input: torch.Tensor | None = None
     readout_cotangent: torch.Tensor | None = None
+    final_norm_out: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
