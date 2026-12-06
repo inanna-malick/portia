@@ -3,10 +3,10 @@ use anyhow::Result;
 use portia_nursery::procedural_sql::{CausalWorldState, OperationalAnswerModifier, ProceduralSqlWorld};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// Counts come from the physical SQLite catalog and exact base table populations.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct SqliteSize {
     pub(super) physical_rows: usize,
     base_tables: usize,
@@ -59,15 +59,15 @@ impl SqliteSize {
 
 /// Restore each removed coordinate in isolation. A history table's missing rows,
 /// for example, cannot certify a row-budget change on a generator plateau.
-#[derive(Default, Serialize)]
+#[derive(Default, Serialize, Deserialize)]
 pub(super) struct AxisRestorations {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     row_budget: Option<SqliteSize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     nullable_facet: Option<SqliteSize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     linked_history: Option<SqliteSize>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     answer_modifiers: BTreeMap<OperationalAnswerModifier, SqliteSize>,
 }
 

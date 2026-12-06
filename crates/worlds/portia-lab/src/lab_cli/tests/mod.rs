@@ -948,3 +948,85 @@ fn canary_artifact_paths_reject_collisions_before_writing() -> anyhow::Result<()
     }
     Ok(())
 }
+
+#[test]
+fn rebind_capture_from_cli_enforces_conflicts_and_non_aliasing_paths() -> anyhow::Result<()> {
+    use crate::NurseryCommandMode;
+
+    let parse = |args: &[&str]| -> anyhow::Result<NurseryCommandMode> {
+        let cli = LabCli::try_parse_from(
+            ["portia-lab", "nursery"]
+                .into_iter()
+                .chain(args.iter().copied()),
+        )?;
+        NurseryCommandMode::try_from_cli(cli.command)
+    };
+
+    let tmp = tempfile::tempdir()?;
+    let src = tmp.path().join("source_capture.json");
+    let dst = tmp.path().join("rebound_capture.json");
+    std::fs::write(&src, b"{}")?;
+    let src_s = src.to_str().unwrap();
+    let dst_s = dst.to_str().unwrap();
+
+    // Requires `--oracle-capture-out`:
+    assert!(parse(&["--rebind-capture-from", src_s]).is_err());
+
+    // Valid offline rebind parses into `NurseryCommandMode::RebindOracleCapture`:
+    let mode = parse(&[
+        "--rebind-capture-from",
+        src_s,
+        "--oracle-capture-out",
+        dst_s,
+        "--target-layer",
+        "18",
+    ])?;
+    assert!(matches!(
+        mode,
+        NurseryCommandMode::RebindOracleCapture {
+            target_layer: Some(18),
+            ..
+        }
+    ));
+
+    // Conflicting worker / bank / rollout flags are rejected at the CLI door:
+    for conflict in [
+        &["--load-bank-json", "bank.json"][..],
+        &["--save-bank-json", "bank.json"],
+        &["--bank-only"],
+        &["--build-calibration-bank"],
+        &["--rollout-report", "rep.json", "--load-bank-json", "bank.json"],
+        &["--shrink-failures"],
+        &["--stance-probe", "probe.json"],
+        &["--calibration-thinking-tokens", "64"],
+        &["--self-check"],
+        &["--worker-url", "http://127.0.0.1:18880"],
+        &["--worker-cmd", "python3 worker.py"],
+    ] {
+        let mut argv = vec!["--rebind-capture-from", src_s, "--oracle-capture-out", dst_s];
+        argv.extend_from_slice(conflict);
+        assert!(
+            parse(&argv).is_err(),
+            "expected conflict for {conflict:?}"
+        );
+    }
+
+    // Aliasing `--oracle-capture-out` or `--out-json` onto `--rebind-capture-from` fails closed:
+    assert!(parse(&[
+        "--rebind-capture-from",
+        src_s,
+        "--oracle-capture-out",
+        src_s,
+    ])
+    .is_err());
+    assert!(parse(&[
+        "--rebind-capture-from",
+        src_s,
+        "--oracle-capture-out",
+        dst_s,
+        "--out-json",
+        src_s,
+    ])
+    .is_err());
+    Ok(())
+}

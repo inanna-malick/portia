@@ -27,9 +27,9 @@ pub(in crate::nursery_cmd) struct Cursor {
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub(in crate::nursery_cmd) struct SpanRange {
-    span: usize,
-    bytes: [usize; 2],
-    tokens: [usize; 2],
+    pub(in crate::nursery_cmd::oracle_capture) span: usize,
+    pub(in crate::nursery_cmd::oracle_capture) bytes: [usize; 2],
+    pub(in crate::nursery_cmd::oracle_capture) tokens: [usize; 2],
 }
 
 #[derive(Serialize, Deserialize)]
@@ -38,16 +38,16 @@ pub(in crate::nursery_cmd) struct DecisionTape {
     history_sha256: String,
     entry_prompt_sha256: String,
     entry_prompt_turn: usize,
-    turn: [usize; 5],
+    pub(in crate::nursery_cmd::oracle_capture) turn: [usize; 5],
     router: Cursor,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mode_label_grammar: Option<mode_label::ModeLabelGrammar>,
     #[serde(skip)]
     lexical_close_start: Option<usize>,
-    payload: SpanRange,
+    pub(in crate::nursery_cmd::oracle_capture) payload: SpanRange,
     result_fork: Option<Cursor>,
     sql: Option<sql::BoundSqlTape>,
-    capture_positions: CapturePositions,
+    pub(in crate::nursery_cmd::oracle_capture) capture_positions: CapturePositions,
     pub(super) driver_reply: Option<RecordedDriverReply>,
 }
 
@@ -97,13 +97,13 @@ impl AcceptedTerminal {
 /// Consecutive activation rows after the router, in harvester insertion order. Router
 /// background states follow their labeled token; plan and payload states precede it.
 #[derive(Serialize, Deserialize)]
-struct CapturePositions {
-    router_background_count: usize,
-    plan_start: Option<usize>,
+pub(in crate::nursery_cmd::oracle_capture) struct CapturePositions {
+    pub(in crate::nursery_cmd::oracle_capture) router_background_count: usize,
+    pub(in crate::nursery_cmd::oracle_capture) plan_start: Option<usize>,
     /// Captured plan rows as offsets from `plan_start`; interior negatives are subsampled.
-    plan_offsets: Vec<usize>,
+    pub(in crate::nursery_cmd::oracle_capture) plan_offsets: Vec<usize>,
     // Relative to the start of the body, continuing into the fifth span on a split close.
-    payload_offsets: Vec<usize>,
+    pub(in crate::nursery_cmd::oracle_capture) payload_offsets: Vec<usize>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -121,7 +121,7 @@ pub struct OperationalTape {
     schema_version: u8,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     requires_environment_socket: bool,
-    spans: Vec<EpisodeWireSpan>,
+    pub(in crate::nursery_cmd::oracle_capture) spans: Vec<EpisodeWireSpan>,
     prefixes: Vec<Prefix>,
     driver_replies: BTreeMap<String, String>,
     #[serde(skip)]

@@ -126,6 +126,20 @@ pub(super) struct ReportTurn<'a> {
 }
 
 impl PayloadRows {
+    pub(in crate::nursery_cmd::oracle_capture) fn insert_archived(
+        &mut self,
+        row: usize,
+        duty: PayloadCorrectionDuty,
+        tape: Vec<CaptureBankSpan>,
+        witnesses: BTreeSet<PayloadForkSource>,
+    ) -> Result<()> {
+        ensure!(
+            self.by_row.insert(row, (duty, tape, witnesses)).is_none(),
+            "duplicate archived payload correction row {row}"
+        );
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn record(
         &mut self,

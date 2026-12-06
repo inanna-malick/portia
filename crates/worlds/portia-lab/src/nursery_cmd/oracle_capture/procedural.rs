@@ -36,18 +36,18 @@ pub struct ProceduralHarvestWorkUnit {
     pub fold: CalibrationWorldFingerprint,
 }
 
-#[derive(Clone, serde::Serialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CalibrationWorldFingerprint {
     pub world_id: u32,
-    pack: portia_nursery::procedural_sql::PhysicalLexiconPack,
-    seed: u64,
-    episode_index: usize,
-    root_sha256: String,
-    arc: portia_nursery::procedural_sql::ArcTemplate,
-    projection_baseline: portia_nursery::procedural_sql::DbProjectionOp,
-    operational_rows: std::num::NonZeroU16,
-    physical_sha256: String,
-    pair_neutral_sha256: String,
+    pub(in crate::nursery_cmd::oracle_capture) pack: portia_nursery::procedural_sql::PhysicalLexiconPack,
+    pub(in crate::nursery_cmd::oracle_capture) seed: u64,
+    pub(in crate::nursery_cmd::oracle_capture) episode_index: usize,
+    pub(in crate::nursery_cmd::oracle_capture) root_sha256: String,
+    pub(in crate::nursery_cmd::oracle_capture) arc: portia_nursery::procedural_sql::ArcTemplate,
+    pub(in crate::nursery_cmd::oracle_capture) projection_baseline: portia_nursery::procedural_sql::DbProjectionOp,
+    pub(in crate::nursery_cmd::oracle_capture) operational_rows: std::num::NonZeroU16,
+    pub(in crate::nursery_cmd::oracle_capture) physical_sha256: String,
+    pub(in crate::nursery_cmd::oracle_capture) pair_neutral_sha256: String,
 }
 
 /// Freeze the same native room identity across all its OODA turns and paired branches.
@@ -58,10 +58,22 @@ pub fn fit_evidence(units: &[ProceduralHarvestWorkUnit], harvester: &super::OnPo
     rejected: Vec<(u32,Vec<portia_compiler::lowering::CaptureBankSpan>)>,
     rollouts: &rollout::Rows,
 ) -> Result<portia_compiler::cartridge_compile::gpu_fit::FitEvidence> {
+    let folds: Vec<CalibrationWorldFingerprint> = units.iter().map(|u| u.fold.clone()).collect();
+    fit_evidence_from_worlds(&folds, harvester, obligations, plan, pairs, rejected, rollouts)
+}
+
+pub(in crate::nursery_cmd::oracle_capture) fn fit_evidence_from_worlds(
+    calibration_worlds: &[CalibrationWorldFingerprint],
+    harvester: &super::OnPolicyOracleHarvester<'_>,
+    obligations: &[portia_compiler::cartridge_compile::PipeSlotObligationSpec],
+    plan: &portia_sql::recipes::LoweredSqlCircuitPlan,
+    pairs: &super::evidence::VerifiedPairs,
+    rejected: Vec<(u32,Vec<portia_compiler::lowering::CaptureBankSpan>)>,
+    rollouts: &rollout::Rows,
+) -> Result<portia_compiler::cartridge_compile::gpu_fit::FitEvidence> {
     use portia_compiler::cartridge_compile::gpu_fit::{EvidenceRole, EvidenceRow, FitEvidence};
     let mut worlds = std::collections::BTreeMap::new();
-    for unit in units {
-        let witness = &unit.fold;
+    for witness in calibration_worlds {
         let pack = serde_json::to_value(witness.pack)?.as_str().context("serialized calibration pack")?.to_string();
         let identity = (witness.root_sha256.clone(), pack);
         if let Some(previous) = worlds.insert(witness.world_id, identity.clone()) {

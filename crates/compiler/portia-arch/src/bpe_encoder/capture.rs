@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenizerBinding {
     effective_tokenizer: String,
     effective_tokenizer_sha256: String,
@@ -17,6 +17,10 @@ pub struct TokenizerBinding {
 impl TokenizerBinding {
     pub fn filename(&self) -> &str {
         &self.effective_tokenizer
+    }
+
+    pub fn sha256(&self) -> &str {
+        &self.effective_tokenizer_sha256
     }
 
     /// Publish the worker's bytes beside the capture. Existing references remain immutable

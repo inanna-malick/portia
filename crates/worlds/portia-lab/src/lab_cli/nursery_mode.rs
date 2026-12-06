@@ -229,6 +229,17 @@ pub enum NurseryCommandMode {
         max_batch_size: Option<usize>,
         out_json: Option<PathBuf>,
     },
+    RebindOracleCapture {
+        progress_file: Option<PathBuf>,
+        source_capture: PathBuf,
+        oracle_capture_out: PathBuf,
+        precommitment_files: Option<PathBuf>,
+        receiver_rails: Option<PathBuf>,
+        model: String,
+        model_family: Option<String>,
+        target_layer: Option<usize>,
+        out_json: Option<PathBuf>,
+    },
     Playtest {
         command: PlaytestCommand,
         progress_file: Option<PathBuf>,
@@ -352,6 +363,7 @@ impl NurseryCommandMode {
             max_shrink_evals,
             human_reviews_json,
             oracle_capture_out,
+            rebind_capture_from,
             calibration_thinking_tokens,
             record_calibration_rollout,
             rollout_reports,
@@ -554,7 +566,8 @@ impl NurseryCommandMode {
             && followup_waves == 0 && max_nodes == 750 && scale_band == "stratified";
         let act_filter = explicit_act.or(standard_default.then_some(NurseryActFilter::ThreeAct));
         let generate_calibration = (build_calibration_bank || oracle_capture_out.is_some())
-            && load_bank_json.is_none();
+            && load_bank_json.is_none()
+            && rebind_capture_from.is_none();
         ensure!(calibration_worlds.is_none() || (generate_calibration && app_filter == NurseryAppFilter::Sql),
             "--calibration-worlds requires a new SQL calibration bank or oracle capture");
         let episodes = if generate_calibration {
@@ -659,6 +672,7 @@ impl NurseryCommandMode {
                 ("--save-bank-json", &save_bank_json),
                 ("--save-subagent-twin-json", &save_subagent_twin_json),
                 ("--oracle-capture-out", &oracle_capture_out),
+                ("--rebind-capture-from", &rebind_capture_from),
                 ("--from-report-json", &from_report_json),
                 ("--canary-bank-json", &canary_bank_json),
                 ("--trace-jsonl", &trace_jsonl),
@@ -830,6 +844,58 @@ impl NurseryCommandMode {
             .clamp(1, 7);
 
         let normalized_model = normalize_model_identifier(&model);
+
+        if let Some(source_capture) = rebind_capture_from {
+            ensure!(
+                app_filter == NurseryAppFilter::Sql,
+                "--rebind-capture-from requires --app sql"
+            );
+            ensure!(
+                cartridge.is_none() && trace_jsonl.is_none() && !record_calibration_rollout,
+                "--rebind-capture-from runs offline without worker cartridge or trace flags"
+            );
+            let capture_out_path = oracle_capture_out
+                .context("--rebind-capture-from requires --oracle-capture-out")?;
+            let out_sidecar = capture_out_path
+                .with_file_name(crate::nursery_cmd::activation_sidecar_name(&capture_out_path)?);
+            let src_sidecar = source_capture
+                .with_file_name(crate::nursery_cmd::activation_sidecar_name(&source_capture)?);
+            let inputs = [
+                Some(source_capture.as_path()),
+                Some(src_sidecar.as_path()).filter(|p| p.exists()),
+                precommitment_files.as_deref(),
+                receiver_rails.as_deref(),
+                Some(Path::new(&model)).filter(|p| p.exists()),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+            let outputs = [
+                ("--oracle-capture-out", Some(capture_out_path.as_path())),
+                (
+                    "--oracle-capture-out activation sidecar",
+                    Some(out_sidecar.as_path()),
+                ),
+                ("--out-json", out_json.as_deref()),
+                ("--progress-file", progress_file.as_deref()),
+            ]
+            .into_iter()
+            .filter_map(|(flag, path)| path.map(|p| (flag, p)))
+            .collect::<Vec<_>>();
+            verify_shrink_paths(&inputs, &outputs)?;
+            return Ok(Self::RebindOracleCapture {
+                progress_file,
+                source_capture,
+                oracle_capture_out: capture_out_path,
+                precommitment_files,
+                receiver_rails,
+                model: normalized_model,
+                model_family,
+                target_layer,
+                out_json,
+            });
+        }
+
         let launch_options = WorkerLaunchOptions {
             model_family,
             allow_cartridge_model_mismatch,

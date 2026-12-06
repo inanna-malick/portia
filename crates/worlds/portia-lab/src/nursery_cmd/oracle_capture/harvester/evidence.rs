@@ -213,19 +213,19 @@ pub struct OracleDecision {
     pub(in crate::nursery_cmd) router_row: usize,
     language: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) tape: Option<DecisionTape>,
-    pub(super) capture_row_count: usize,
+    pub(in crate::nursery_cmd::oracle_capture) tape: Option<DecisionTape>,
+    pub(in crate::nursery_cmd::oracle_capture) capture_row_count: usize,
     pub(in crate::nursery_cmd) positive_router_row: Option<usize>,
-    world_id: u32,
-    episode_index: usize,
-    tree_id: String,
+    pub(in crate::nursery_cmd::oracle_capture) world_id: u32,
+    pub(in crate::nursery_cmd::oracle_capture) episode_index: usize,
+    pub(in crate::nursery_cmd::oracle_capture) tree_id: String,
     pub(super) trajectory_id: String,
-    node_id: usize,
-    entry: CaptureEntry,
-    variant: CalibrationTrajectoryVariant,
+    pub(in crate::nursery_cmd::oracle_capture) node_id: usize,
+    pub(in crate::nursery_cmd::oracle_capture) entry: CaptureEntry,
+    pub(in crate::nursery_cmd::oracle_capture) variant: CalibrationTrajectoryVariant,
     pub(super) reference_step: usize,
     pub(in crate::nursery_cmd) rule: EpistemicRuleTag,
-    pub(super) warranted: bool,
+    pub(in crate::nursery_cmd::oracle_capture) warranted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     epistemic: Option<EpistemicReading>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -614,16 +614,16 @@ impl DecisionEvidence {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub struct VerifiedPair {
     pub family: ObservationForkFamily,
     pair_id: String,
     pub(in crate::nursery_cmd) family_id: String,
     pub(in crate::nursery_cmd) trajectories: [String; 2],
     pub original_arms: [ObservationArm; 2],
-    #[serde(skip_serializing_if = "empty_boundaries")]
+    #[serde(default, skip_serializing_if = "empty_boundaries")]
     pub(in crate::nursery_cmd) boundaries: [Option<isobar_bridge::SqlBoundaryTwin>; 2],
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(in crate::nursery_cmd) shrunk: Option<isobar_bridge::ShrunkPairWitness>,
     #[serde(flatten)]
     fork: isobar_bridge::VerifiedObservationFork,
@@ -640,7 +640,7 @@ fn empty_boundaries(arms: &[Option<isobar_bridge::SqlBoundaryTwin>; 2]) -> bool 
     arms.iter().all(Option::is_none)
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub struct RejectedPair {
     family: ObservationForkFamily,
     family_id: String,
@@ -649,7 +649,7 @@ pub struct RejectedPair {
     failure: isobar_bridge::ForkRejection,
 }
 
-#[derive(Default, Serialize)]
+#[derive(Default, Serialize, Deserialize)]
 struct ObservationFamilyCoverage {
     candidates: usize,
     attempted: usize,
@@ -659,7 +659,7 @@ struct ObservationFamilyCoverage {
     unpaired_trajectories: Vec<String>,
 }
 
-#[derive(Serialize, Default)]
+#[derive(Serialize, Deserialize, Default)]
 pub struct VerifiedPairs {
     family_coverage: BTreeMap<ObservationForkFamily, ObservationFamilyCoverage>,
     pub rejected: Vec<RejectedPair>,

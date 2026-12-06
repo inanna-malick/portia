@@ -17,6 +17,19 @@ pub(in crate::nursery_cmd::oracle_capture) struct Rows {
 }
 
 impl Rows {
+    pub(in crate::nursery_cmd::oracle_capture) fn insert_archived(
+        &mut self,
+        mode: Mode,
+        world: u32,
+        source: String,
+        prefix: Vec<CaptureBankSpan>,
+    ) {
+        self.failures
+            .entry((mode, world))
+            .or_default()
+            .insert(source, prefix);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn failed(
         &mut self,

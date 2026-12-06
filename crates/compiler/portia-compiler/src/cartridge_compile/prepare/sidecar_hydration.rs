@@ -171,7 +171,11 @@ fn hydrate_sidecar(
         }
     }
 
-    if sc_act.is_empty() {
+    let tape_only_sidecar = sc_act.is_empty()
+        && sc_res.is_empty()
+        && lanes.iter().all(BTreeMap::is_empty)
+        && !spec.fit_evidence.physical_histories.is_empty();
+    if sc_act.is_empty() && !tape_only_sidecar {
         bail!(
             "activation sidecar {} contains no `activations.<layer>` tensors",
             sidecar_path.display()
@@ -443,5 +447,96 @@ mod tests {
             ..CompileCartridgeInputSpec::default()
         };
         assert!(hydrate_sql_sidecar_if_present(&mut bad_key_spec, &dummy).is_err());
+    }
+
+    #[test]
+    fn geometry_and_seal_sidecar_hydrates_only_when_physical_histories_are_present() {
+        use crate::cartridge_compile::gpu_fit::{
+            AcquisitionMount, EvidenceFold, EvidenceRole, FitEvidence, PhysicalFitHistories,
+        };
+        use crate::lowering::{CaptureBankSpan, CaptureHistory};
+        use portia_core::CartridgeBank;
+
+        let dir = tempfile::tempdir().unwrap();
+        let dummy = dir.path().join("tape_only.json");
+        let sc_path = dir.path().join("tape_only.json.activations.safetensors");
+
+        let mut fit = FitEvidence::default();
+        fit.physical_histories = PhysicalFitHistories {
+            acquisition: Some(AcquisitionMount::stock("a".repeat(64)).unwrap()),
+            tapes: vec![CaptureHistory {
+                world_id: "w0".into(),
+                pack: "journal".into(),
+                fold: EvidenceFold::Fit,
+                role: EvidenceRole::Positive,
+                intervention: None,
+                spans: vec![CaptureBankSpan {
+                    requested_bank: CartridgeBank::OrientTrunk,
+                    bank: CartridgeBank::Base,
+                    token_ids: vec![7],
+                }],
+            }],
+            rows: BTreeMap::from([("R1".into(), vec![Some(0)])]),
+            ..PhysicalFitHistories::default()
+        };
+        let seal = vec![fit.semantic_binding().unwrap().unwrap()];
+        let eigvecs = vec![vec![1.0_f64, 0.0], vec![0.0, 1.0]];
+        write_f64_row_matrices_sidecar(
+            &sc_path,
+            &BTreeMap::from([
+                ("semantic_history_sha256".into(), seal.as_slice()),
+                ("geometry.vocab_top_k_eigvecs".into(), eigvecs.as_slice()),
+            ]),
+        )
+        .unwrap();
+
+        let mut valid_spec = CompileCartridgeInputSpec {
+            fit_evidence: fit,
+            activations_safetensors: Some(sc_path.clone()),
+            compiler_weight_geometry: Some(CompilerWeightGeometrySpec {
+                norm_weight: vec![1.0, 1.0],
+                ..CompilerWeightGeometrySpec::default()
+            }),
+            ..CompileCartridgeInputSpec::default()
+        };
+        let rcpt = hydrate_and_verify_sql_sidecar(&mut valid_spec, &dummy, None)
+            .unwrap()
+            .unwrap();
+        assert!(valid_spec.activations.is_empty());
+        assert_eq!(
+            valid_spec
+                .compiler_weight_geometry
+                .as_ref()
+                .unwrap()
+                .vocab_top_k_eigvecs,
+            eigvecs
+        );
+        let opened = VerifiedActivationSidecar::open(
+            &dummy,
+            &SidecarBindingReceipt {
+                sidecar_rel_path: "tape_only.json.activations.safetensors".into(),
+                raw_safetensors_sha256: rcpt.raw_safetensors_sha256,
+                logical_capture_sha256: rcpt.logical_capture_sha256,
+            },
+        )
+        .unwrap();
+        assert!(opened.geometry().contains_key("geometry.vocab_top_k_eigvecs"));
+
+        // Without `physical_histories`, an activation-free sidecar must still fail closed.
+        let empty_sc = dir.path().join("no_histories.safetensors");
+        write_f64_row_matrices_sidecar(
+            &empty_sc,
+            &BTreeMap::from([("geometry.vocab_top_k_eigvecs".into(), eigvecs.as_slice())]),
+        )
+        .unwrap();
+        let mut no_histories = CompileCartridgeInputSpec {
+            activations_safetensors: Some(empty_sc),
+            compiler_weight_geometry: Some(CompilerWeightGeometrySpec {
+                norm_weight: vec![1.0, 1.0],
+                ..CompilerWeightGeometrySpec::default()
+            }),
+            ..CompileCartridgeInputSpec::default()
+        };
+        assert!(hydrate_sql_sidecar_if_present(&mut no_histories, &dummy).is_err());
     }
 }

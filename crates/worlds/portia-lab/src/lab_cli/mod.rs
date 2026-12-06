@@ -295,6 +295,13 @@ pub enum LabCommands {
         human_reviews_json: Option<PathBuf>,
         #[arg(long)]
         oracle_capture_out: Option<PathBuf>,
+        /// Re-bind an existing SQL oracle capture offline against a local checkpoint and current SQL recipe.
+        #[arg(long, value_name = "PATH", requires = "oracle_capture_out", conflicts_with_all = [
+            "load_bank_json", "save_bank_json", "bank_only", "build_calibration_bank",
+            "rollout_reports", "shrink_failures", "stance_probe", "calibration_thinking_tokens",
+            "self_check", "worker_url", "worker_cmd",
+        ])]
+        rebind_capture_from: Option<PathBuf>,
         /// Maximum Post reference thinking-body tokens before closing the thought (default 512).
         #[arg(long, value_name = "N", requires = "oracle_capture_out")]
         calibration_thinking_tokens: Option<usize>,

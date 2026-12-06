@@ -460,15 +460,24 @@ pub fn sql_circuit_plan_from_capture_json(
         style,
     )
     .with_context(|| format!("lowering SQL recipe with {}", tokenizer_path.display()))?;
+    let has_physical_histories = !spec.fit_evidence.physical_histories.is_empty();
     let mut measured_count = None;
     for layer in std::iter::once(plan.target_layer).chain(plan.aux_layer) {
         let observed = sidecar.as_ref().and_then(|file| file.shapes.get(&format!("activations.{layer}")).copied())
             .or_else(|| spec.activations.get(&portia_core::LayerIndex::new(layer))
                 .and_then(|rows| rows.first().filter(|first| rows.iter().all(|r| r.len() == first.len())).map(|first| [rows.len(), first.len()])));
-        if selection == CaptureRecipeSelection::Refresh {
+        if selection == CaptureRecipeSelection::Refresh && !has_physical_histories {
             let [count, width] = observed.with_context(|| format!("fresh SQL recipe requires measured activation rows at layer {layer}"))?;
             ensure!(count > 0 && width == d_model, "fresh layer {layer} requires nonempty rows of width {d_model}");
             ensure!(measured_count.get_or_insert(count) == &count, "fresh SQL target and auxiliary capture rows are unaligned");
+        } else if selection == CaptureRecipeSelection::Refresh {
+            if let Some([count, width]) = observed {
+                ensure!(count > 0 && width == d_model, "fresh layer {layer} requires nonempty rows of width {d_model}");
+                ensure!(measured_count.get_or_insert(count) == &count, "fresh SQL target and auxiliary capture rows are unaligned");
+            } else if layer == plan.target_layer {
+                let width = geometry_width.context("capture lacks its measured residual width")?;
+                ensure!(width == d_model, "capture width {width} disagrees with checkpoint width {d_model}");
+            }
         } else if layer == plan.target_layer {
             let width = observed.map(|[_, w]| w).or(geometry_width).context("capture lacks its measured residual width")?;
             ensure!(width == d_model, "capture width {width} disagrees with checkpoint width {d_model}");

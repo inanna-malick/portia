@@ -1,9 +1,13 @@
 //! Checkpoint weight-geometry payload and readout-target derivation (`cartridge_compile::input_specs`).
 
 use super::TokenReadoutContrastSpec;
+use crate::numerics::checkpoint::io::{
+    inspect_exact_safetensor_matrix_2d_shape, load_exact_safetensor_f64,
+    load_w_u_top_singular_subspace_with_layout, resolve_checkpoint_layout,
+};
 use crate::numerics::checkpoint::qwen_geometry::{
-    extract_compiler_weight_geometry_with_options, CheckpointGeometryOptions,
-    ExtractedCompilerWeightGeometry,
+    extract_compiler_weight_geometry_with_options, named_readout_rows, CheckpointGeometryOptions,
+    ExtractedCompilerWeightGeometry, Qwen35CheckpointConfig,
 };
 use crate::numerics::subspace::OrthonormalSubspace;
 use crate::numerics::{dot_f64, effective_rmsnorm_scale, normalize_unit_vec, StateMatrix};
@@ -81,6 +85,95 @@ impl CompilerWeightGeometrySpec {
     ) -> Result<Self> {
         let ext = extract_compiler_weight_geometry_with_options(checkpoint_dir, opts)?;
         Ok(Self::from_extracted(&ext))
+    }
+
+    /// Rebind [`CompilerWeightGeometrySpec`] against an already-authenticated checkpoint substrate,
+    /// reusing layer-independent norm/subspace witnesses when present while refreshing target-layer
+    /// layernorm weights and requested token readout rows without reparsing `tokenizer.json`.
+    pub fn rebind_from_checkpoint(
+        checkpoint_dir: &Path,
+        target_layer: usize,
+        mode_starters: &BTreeMap<Mode, u32>,
+        named_token_ids: &[u32],
+        prior: &Self,
+        reusable_vocab_top_k_eigvecs: Option<Vec<Vec<f64>>>,
+        reusable_protected_sql_embeddings: Option<Vec<Vec<f64>>>,
+    ) -> Result<Self> {
+        let config = Qwen35CheckpointConfig::from_checkpoint_dir(checkpoint_dir)?;
+        let layout = resolve_checkpoint_layout(checkpoint_dir, &config)?;
+        let d = config.d_model;
+        let resolved_router_layer = config.resolve_router_layer(Some(target_layer))?;
+        let (norm_shape, norm_weight) =
+            load_exact_safetensor_f64(checkpoint_dir, &layout.final_norm_tensor_key)?;
+        ensure!(
+            norm_shape == [d]
+                && prior.rmsnorm_convention == config.rmsnorm_convention
+                && prior.norm_weight == norm_weight,
+            "checkpoint final norm geometry disagrees with source capture geometry"
+        );
+        let target_post_attn_key = format!(
+            "{}.{resolved_router_layer}.post_attention_layernorm.weight",
+            layout.layer_prefix
+        );
+        let (post_shape, target_post_attention_layernorm_weight) =
+            load_exact_safetensor_f64(checkpoint_dir, &target_post_attn_key)?;
+        ensure!(
+            post_shape == [d],
+            "checkpoint {target_post_attn_key} shape {post_shape:?} != [{d}]"
+        );
+        let (vocab_rows, wu_cols) =
+            inspect_exact_safetensor_matrix_2d_shape(checkpoint_dir, &layout.output_head_tensor_key)?;
+        ensure!(wu_cols == d, "checkpoint output head width {wu_cols} != {d}");
+        let vocab_top_k_eigvecs = match reusable_vocab_top_k_eigvecs {
+            Some(rows) if non_empty_2d(&rows) => {
+                ensure!(
+                    rows.iter().all(|r| r.len() == d),
+                    "reusable `geometry.vocab_top_k_eigvecs` row width != {d}"
+                );
+                rows
+            }
+            _ => {
+                let wu_top_k = 96usize;
+                let eff_wu_rank = if d > 16 {
+                    wu_top_k.min(d - 16).min(vocab_rows)
+                } else {
+                    wu_top_k.min(d).min(vocab_rows)
+                };
+                let basis = load_w_u_top_singular_subspace_with_layout(
+                    checkpoint_dir,
+                    eff_wu_rank,
+                    &layout,
+                    config.rmsnorm_convention,
+                )?;
+                (0..basis.rank()).map(|k| basis.basis_col(k).to_vec()).collect()
+            }
+        };
+        let protected_sql_embeddings = match reusable_protected_sql_embeddings {
+            Some(rows) if non_empty_2d(&rows) => {
+                ensure!(
+                    rows.iter().all(|r| r.len() == d),
+                    "reusable `geometry.protected_sql_embeddings` row width != {d}"
+                );
+                rows
+            }
+            _ => Vec::new(),
+        };
+        let named_token_unembeddings = named_readout_rows(
+            checkpoint_dir,
+            &layout,
+            mode_starters,
+            vocab_rows,
+            named_token_ids,
+        )?;
+        Ok(Self {
+            rmsnorm_convention: config.rmsnorm_convention,
+            vocab_top_k_eigvecs,
+            protected_sql_embeddings,
+            norm_weight,
+            target_post_attention_layernorm_weight,
+            mean_natural_token_norm: prior.mean_natural_token_norm,
+            named_token_unembeddings,
+        })
     }
 
     /// Whether any 2D weight/subspace matrix transferable to `geometry.*` sidecar tensors is

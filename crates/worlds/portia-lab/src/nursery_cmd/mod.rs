@@ -243,10 +243,11 @@ pub fn build_rust_sweep_fixtures(partition: WorldPartition, episodes: usize) -> 
 }
 pub(crate) use self::oracle_capture::activation_sidecar_name;
 pub use self::oracle_capture::{
-    is_compiled_structural_payload_boundary, open_capture_tokenizer, run_oracle_capture_harvest,
-    run_oracle_capture_harvest_configured, run_oracle_capture_harvest_with_factory,
-    validate_calibration_payload, CalibrationTrajectoryVariant, OracleCaptureHarvestConfig,
-    OracleCaptureHarvestReceipt, OracleCaptureHarvestStatus, RuleSupport, ValidatedCalibrationPayload,
+    is_compiled_structural_payload_boundary, open_capture_tokenizer, rebind_oracle_capture_bundle,
+    run_oracle_capture_harvest, run_oracle_capture_harvest_configured,
+    run_oracle_capture_harvest_with_factory, validate_calibration_payload,
+    CalibrationTrajectoryVariant, OracleCaptureHarvestConfig, OracleCaptureHarvestReceipt,
+    OracleCaptureHarvestStatus, OracleCaptureRebindConfig, RuleSupport, ValidatedCalibrationPayload,
     DEFAULT_ORACLE_CAPTURE_SEED, MAX_ORACLE_TRAIN_EPISODES,
 };
 pub use self::scenario_tree::*;

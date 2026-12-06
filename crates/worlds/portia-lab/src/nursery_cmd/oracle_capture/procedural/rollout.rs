@@ -185,9 +185,9 @@ pub(super) struct RolloutCorrection {
 pub struct Rows {
     /// Exact prefix through the last sampled token, before the harness supplied its closer.
     pub(in crate::nursery_cmd::oracle_capture) forced_thoughts: BTreeMap<(u32, Vec<CaptureBankSpan>), BTreeSet<String>>,
-    pub(super) acquisition: Option<AcquisitionMount>,
+    pub(in crate::nursery_cmd::oracle_capture) acquisition: Option<AcquisitionMount>,
     pub(in crate::nursery_cmd::oracle_capture) payload: payload::PayloadRows,
-    pub(super) prose: prose::Rows,
+    pub(in crate::nursery_cmd::oracle_capture) prose: prose::Rows,
     pub by_row: BTreeMap<usize, (RolloutRowSource, Vec<CaptureBankSpan>)>,
     pub reports: BTreeMap<String, String>,
     forks: BTreeMap<[u8; 32], ObservedFork>,

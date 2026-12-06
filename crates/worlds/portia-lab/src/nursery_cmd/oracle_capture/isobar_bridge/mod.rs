@@ -21,9 +21,9 @@ use portia_nursery::{
     procedural_sql::CausalWorldState, roguelite_lattice::smallest_reproducing_causal_pair,
 };
 use portia_runtime::{EpisodeSpanKind, EpisodeWireSpan};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(in crate::nursery_cmd) struct VerifiedObservationFork {
     pub(in crate::nursery_cmd) first_differing_span: usize,
     /// Zero-based offset in the whole stream of tokens consumed by the worker.
@@ -137,7 +137,7 @@ fn complete_history(mut spans: &[EpisodeWireSpan], observation: &EpisodeWireSpan
     matches!(observation.kind, EpisodeSpanKind::ToolObservation { turn_index, .. } if turn.checked_sub(1) == Some(turn_index))
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub(in crate::nursery_cmd) enum ForkRejection {
     NonSingleAxis,

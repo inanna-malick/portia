@@ -116,7 +116,7 @@ impl FitEvidence {
         else { None })
     }
 
-    pub(crate) fn validate_payload_readouts(&self) -> Result<()> {
+    pub fn validate_payload_readouts(&self) -> Result<()> {
         let physical = &self.physical_histories;
         ensure!(physical.payload_readouts.is_empty() || physical.acquisition.is_some(),
             "payload correction requires authenticated acquisition weights: supply the original stock checkpoint or exact mounted source manifest");

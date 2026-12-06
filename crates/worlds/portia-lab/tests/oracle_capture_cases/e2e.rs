@@ -395,4 +395,92 @@ fn procedural_oracle_capture_harvest_records_warranted_rules_and_rejects_undersi
         err.contains("requires 24 independent worlds"),
         "{err}"
     );
+
+    // Offline CPU re-binding (`rebind_oracle_capture_bundle`) at a modified `target_layer` (`22 -> 23`):
+    // 1. Mode (a): source `.activations.safetensors` present on disk (carried forward alongside updated seal + geometry)
+    let rebound_full = temp_dir.path().join("rebound_layer23_full.json");
+    let rebind_full_rcpt = rebind_oracle_capture_bundle(
+        &capture_json_path,
+        &rebound_full,
+        &OracleCaptureRebindConfig {
+            checkpoint_dir: Some(ckpt_dir.clone()),
+            model: ckpt_dir.to_string_lossy().into_owned(),
+            target_layer: Some(23),
+            ..OracleCaptureRebindConfig::default()
+        },
+    )
+    .expect("offline rebind with source sidecar present must succeed");
+    assert_eq!(rebind_full_rcpt.target_layer, 23);
+    assert_eq!(rebind_full_rcpt.reference_trees_acquired, 0);
+    assert_eq!(rebind_full_rcpt.total_captured_states, receipt.total_captured_states);
+    assert_eq!(rebind_full_rcpt.rule_positive_counts, receipt.rule_positive_counts);
+    assert_eq!(rebind_full_rcpt.payload_positive_counts, receipt.payload_positive_counts);
+    let (_, full_plan) = portia_sql::recipes::read_sql_fit_capture(
+        &rebound_full,
+        Some(&ckpt_dir),
+        portia_compiler::wire::fitting::CompilationMode::WindTunnelRapid,
+    )
+    .expect("read_sql_fit_capture must accept rebound capture at moved target_layer");
+    assert_eq!(full_plan.target_layer, 23);
+    let (recorded_plan, _) = portia_sql::recipes::sql_circuit_plan_from_capture_json(
+        &rebound_full,
+        Some(&ckpt_dir.join("tokenizer.json")),
+        portia_sql::recipes::CaptureRecipeSelection::Recorded,
+    )
+    .expect("sql_circuit_plan_from_capture_json must accept rebound capture");
+    assert_eq!(recorded_plan.target_layer, 23);
+
+    // 2. Mode (b): portable tape-only mode (neither `.activations.safetensors` nor sibling `effective_tokenizer.json` present)
+    let portable_dir = temp_dir.path().join("portable_tape_only");
+    std::fs::create_dir_all(&portable_dir).unwrap();
+    let portable_source = portable_dir.join("portable_source.json");
+    std::fs::copy(&capture_json_path, &portable_source).unwrap();
+    assert!(
+        !portable_dir
+            .join("on_policy_captures.json.activations.safetensors")
+            .exists()
+            && !portable_dir.join("effective_tokenizer.json").exists()
+    );
+    let portable_rebound = portable_dir.join("portable_rebound_layer23.json");
+    let portable_rcpt = rebind_oracle_capture_bundle(
+        &portable_source,
+        &portable_rebound,
+        &OracleCaptureRebindConfig {
+            checkpoint_dir: Some(ckpt_dir.clone()),
+            model: ckpt_dir.to_string_lossy().into_owned(),
+            target_layer: Some(23),
+            ..OracleCaptureRebindConfig::default()
+        },
+    )
+    .expect("portable tape-only rebind without source sidecar must succeed");
+    assert_eq!(portable_rcpt.target_layer, 23);
+    assert_eq!(portable_rcpt.reference_trees_acquired, 0);
+    assert!(portable_dir.join("effective_tokenizer.json").is_file());
+    let (_, portable_tensors) = portia_compiler::ir::lowered_plan::bind_and_verify_activation_sidecar(
+        &portable_dir.join("portable_rebound_layer23.json.activations.safetensors"),
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(portable_tensors.keys().any(|k| k.starts_with("geometry.")));
+    assert!(!portable_tensors.keys().any(|k| k.starts_with("activations.")));
+    let (portable_spec, portable_plan) = portia_sql::recipes::read_sql_fit_capture(
+        &portable_rebound,
+        Some(&ckpt_dir),
+        portia_compiler::wire::fitting::CompilationMode::WindTunnelRapid,
+    )
+    .expect("read_sql_fit_capture must accept portable geometry+seal sidecar");
+    assert_eq!(
+        portable_tensors.contains_key("semantic_history_sha256"),
+        portable_spec.fit_evidence.semantic_binding().unwrap().is_some()
+    );
+    assert_eq!(portable_plan.target_layer, 23);
+    assert!(portable_spec.activations.is_empty());
+    let (portable_recorded, _) = portia_sql::recipes::sql_circuit_plan_from_capture_json(
+        &portable_rebound,
+        Some(&ckpt_dir.join("tokenizer.json")),
+        portia_sql::recipes::CaptureRecipeSelection::Recorded,
+    )
+    .expect("sql_circuit_plan_from_capture_json must accept portable tape-only capture");
+    assert_eq!(portable_recorded.target_layer, 23);
 }

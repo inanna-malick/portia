@@ -18,14 +18,14 @@ use portia_nursery::procedural_sql::{
 };
 use portia_nursery::InteractionChannel;
 use portia_runtime::{EpisodeSpanKind, EpisodeWireSpan, WorkerTransport};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use portia_core::domain::epistemic::{BoundaryGrade, BoundaryShrinkSource, MinimalBoundaryTwin};
 use portia_nursery::roguelite_lattice::OperationalShrinkAxis;
 use sha2::{Digest, Sha256};
 use std::num::NonZeroU16;
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub(in crate::nursery_cmd) struct ShrunkPairWitness {
     seed: u64,
     world_id: u32,
@@ -39,7 +39,7 @@ pub(in crate::nursery_cmd) struct ShrunkPairWitness {
     arms: [ReplayArm; 2],
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct ReplayArm {
     state: CausalWorldState,
     #[serde(flatten)]
@@ -67,7 +67,7 @@ struct ReplayArm {
 
 /// Measured decision on the same trajectory, teacher warrant and replayed SQLite state.
 /// Keep the physical wire digest rather than copying a full KV history into every BFS frontier.
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub(in crate::nursery_cmd) struct MeasuredDecision {
     rule: EpistemicRuleTag,
     warrant: (Mode, Option<ResultRowPresence>),

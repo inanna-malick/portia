@@ -496,6 +496,39 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
             println!("{json_txt}");
             progress_file
         }
+        NurseryCommandMode::RebindOracleCapture {
+            progress_file,
+            source_capture,
+            oracle_capture_out,
+            precommitment_files,
+            receiver_rails,
+            model,
+            model_family,
+            target_layer,
+            out_json,
+        } => {
+            let rebind_cfg = crate::nursery_cmd::OracleCaptureRebindConfig {
+                checkpoint_dir: std::path::Path::new(&model)
+                    .is_dir()
+                    .then(|| PathBuf::from(&model)),
+                model,
+                model_family,
+                target_layer,
+                receiver_rails,
+                precommitment_files,
+            };
+            let receipt = crate::nursery_cmd::rebind_oracle_capture_bundle(
+                &source_capture,
+                &oracle_capture_out,
+                &rebind_cfg,
+            )?;
+            let json_txt = serde_json::to_string_pretty(&receipt)?;
+            if let Some(ref path) = out_json {
+                crate::write_json_atomic_persist(path, &receipt)?;
+            }
+            println!("{json_txt}");
+            progress_file
+        }
         NurseryCommandMode::Playtest {
             command,
             progress_file,

@@ -80,6 +80,13 @@ impl AcquisitionMount {
         }
     }
 
+    pub fn manifest_sha256(&self) -> Option<&str> {
+        match &self.record {
+            AcquisitionRecord::Stock { .. } => None,
+            AcquisitionRecord::Mounted { manifest_sha256, .. } => Some(manifest_sha256),
+        }
+    }
+
     pub fn identity_sha256(&self) -> String {
         let mut digest = Sha256::new();
         digest.update(b"portia.source-mount.v1\0");

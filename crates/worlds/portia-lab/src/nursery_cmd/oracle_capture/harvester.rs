@@ -653,24 +653,27 @@ impl<'a> OnPolicyOracleHarvester<'a> {
 }
 
 /// The role-relevant facts of one ModePlan step row, in physical turn order.
-struct PlanStepFacts<'a> {
-    step_index: usize,
-    is_close_boundary: bool,
-    target_token_id: u32,
-    token_piece: &'a str,
+pub(in crate::nursery_cmd::oracle_capture) struct PlanStepFacts<'a> {
+    pub(in crate::nursery_cmd::oracle_capture) step_index: usize,
+    pub(in crate::nursery_cmd::oracle_capture) is_close_boundary: bool,
+    pub(in crate::nursery_cmd::oracle_capture) target_token_id: u32,
+    pub(in crate::nursery_cmd::oracle_capture) token_piece: &'a str,
 }
 
 /// Slots kept for supervision and the roles each kept slot carries.
 #[derive(Default)]
-struct PlanStepSelection {
-    kept: Vec<usize>,
-    positive: Vec<usize>,
-    interior: Vec<usize>,
+pub(in crate::nursery_cmd::oracle_capture) struct PlanStepSelection {
+    pub(in crate::nursery_cmd::oracle_capture) kept: Vec<usize>,
+    pub(in crate::nursery_cmd::oracle_capture) positive: Vec<usize>,
+    pub(in crate::nursery_cmd::oracle_capture) interior: Vec<usize>,
 }
 
 /// Retain step zero, every close-boundary positive, and at most two interior negatives per turn
 /// (the first and the midpoint of the `plan_scope_rows` negative candidates).
-fn select_plan_steps(facts: &[PlanStepFacts<'_>], newline_id: u32) -> PlanStepSelection {
+pub(in crate::nursery_cmd::oracle_capture) fn select_plan_steps(
+    facts: &[PlanStepFacts<'_>],
+    newline_id: u32,
+) -> PlanStepSelection {
     let mut raw_plan_prefix = String::new();
     let mut positive = vec![false; facts.len()];
     let mut interior = vec![false; facts.len()];

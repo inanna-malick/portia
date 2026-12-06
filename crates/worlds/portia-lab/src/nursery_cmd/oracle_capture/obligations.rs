@@ -95,9 +95,13 @@ pub fn assemble_oracle_obligations(
     plan: &LoweredSqlCircuitPlan,
     tokenizer: &TokenizerHarness,
 ) -> Result<AssembledOracleObligations> {
-    let count = harvester.pre_rows.len();
-    anyhow::ensure!(count == harvester.row_trajectory_ids.len() && count == harvester.row_banks.len(),
-        "fit rows require aligned physical worlds and readout banks");
+    let count = harvester.row_token_ids.len();
+    anyhow::ensure!(
+        (harvester.pre_rows.is_empty() || harvester.pre_rows.len() == count)
+            && count == harvester.row_trajectory_ids.len()
+            && count == harvester.row_banks.len(),
+        "fit rows require aligned physical worlds and readout banks"
+    );
     let classes = FitCursors {
         worlds: &harvester.row_trajectory_ids,
         readouts: &harvester.row_banks,

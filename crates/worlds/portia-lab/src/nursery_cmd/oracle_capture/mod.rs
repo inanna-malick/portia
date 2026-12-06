@@ -25,11 +25,13 @@ pub(crate) mod harvester;
 pub(crate) mod obligations;
 pub(crate) mod parallel;
 pub(crate) mod procedural;
+pub mod rebind;
 pub(in crate::nursery_cmd) mod rule;
 
 pub use parallel::{
     run_oracle_capture_harvest_configured, run_oracle_capture_harvest_with_factory,
 };
+pub use rebind::{rebind_oracle_capture_bundle, OracleCaptureRebindConfig};
 
 use self::harvester::{evidence, OnPolicyOracleHarvester};
 pub use self::harvester::evidence::RuleSupport;
@@ -377,40 +379,152 @@ pub fn run_oracle_capture_harvest_with_units(
 }
 
 #[derive(serde::Serialize)]
-struct OracleCaptureBundleJson {
+pub(super) struct OracleCaptureBundleJson {
     #[serde(flatten)]
-    compile_input: CompileCartridgeInputSpec,
+    pub(super) compile_input: CompileCartridgeInputSpec,
     #[serde(flatten)]
-    tokenizer: checkpoint::TokenizerBinding,
-    reference_decode_policy: portia_runtime::TurnDecodePolicy,
-    operational_tape: harvester::tape::OperationalTape,
-    oracle_decisions: Vec<evidence::OracleDecision>,
-    router_mode_first_tokens: BTreeMap<u32, portia_core::Mode>,
-    calibration_worlds: Vec<procedural::CalibrationWorldFingerprint>,
-    room_counts_by_depth: BTreeMap<usize, usize>,
-    rule_support: BTreeMap<portia_sql_types::EpistemicRuleTag, RuleSupport>,
-    observation_fork_arms: BTreeMap<String, Vec<evidence::ObservationArm>>,
-    sibling_pairs: evidence::VerifiedPairs,
-    capture_row_token_ids: Vec<u32>,
-    empty_result_fork_rows: Vec<usize>,
-    nonempty_result_fork_rows: Vec<usize>,
+    pub(super) tokenizer: checkpoint::TokenizerBinding,
+    pub(super) reference_decode_policy: portia_runtime::TurnDecodePolicy,
+    pub(super) operational_tape: harvester::tape::OperationalTape,
+    pub(super) oracle_decisions: Vec<evidence::OracleDecision>,
+    pub(super) router_mode_first_tokens: BTreeMap<u32, portia_core::Mode>,
+    pub(super) calibration_worlds: Vec<procedural::CalibrationWorldFingerprint>,
+    pub(super) room_counts_by_depth: BTreeMap<usize, usize>,
+    pub(super) rule_support: BTreeMap<portia_sql_types::EpistemicRuleTag, RuleSupport>,
+    pub(super) observation_fork_arms: BTreeMap<String, Vec<evidence::ObservationArm>>,
+    pub(super) sibling_pairs: evidence::VerifiedPairs,
+    pub(super) capture_row_token_ids: Vec<u32>,
+    pub(super) empty_result_fork_rows: Vec<usize>,
+    pub(super) nonempty_result_fork_rows: Vec<usize>,
 }
 
-fn capture_scope(
-    harvester: &OnPolicyOracleHarvester<'_>, setup: &HarvestGeometrySetup,
-    config: &OracleCaptureHarvestConfig,
+impl<'de> serde::Deserialize<'de> for OracleCaptureBundleJson {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        use serde::de::Error as _;
+        let mut map = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+        fn take_required<E: serde::de::Error>(
+            map: &mut serde_json::Map<String, serde_json::Value>,
+            key: &'static str,
+        ) -> std::result::Result<serde_json::Value, E> {
+            map.remove(key).ok_or_else(|| E::missing_field(key))
+        }
+        fn decode_required<T: serde::de::DeserializeOwned, E: serde::de::Error>(
+            map: &mut serde_json::Map<String, serde_json::Value>,
+            key: &'static str,
+        ) -> std::result::Result<T, E> {
+            serde_json::from_value(take_required::<E>(map, key)?).map_err(E::custom)
+        }
+        let mut tok_map = serde_json::Map::with_capacity(2);
+        tok_map.insert(
+            "effective_tokenizer".into(),
+            take_required::<D::Error>(&mut map, "effective_tokenizer")?,
+        );
+        tok_map.insert(
+            "effective_tokenizer_sha256".into(),
+            take_required::<D::Error>(&mut map, "effective_tokenizer_sha256")?,
+        );
+        let tokenizer: checkpoint::TokenizerBinding =
+            serde_json::from_value(serde_json::Value::Object(tok_map)).map_err(D::Error::custom)?;
+        let reference_decode_policy = decode_required::<_, D::Error>(&mut map, "reference_decode_policy")?;
+        let operational_tape = decode_required::<_, D::Error>(&mut map, "operational_tape")?;
+        let oracle_decisions = decode_required::<_, D::Error>(&mut map, "oracle_decisions")?;
+        let router_mode_first_tokens = decode_required::<_, D::Error>(&mut map, "router_mode_first_tokens")?;
+        let calibration_worlds = decode_required::<_, D::Error>(&mut map, "calibration_worlds")?;
+        let room_counts_by_depth = decode_required::<_, D::Error>(&mut map, "room_counts_by_depth")?;
+        let rule_support = decode_required::<_, D::Error>(&mut map, "rule_support")?;
+        let observation_fork_arms = decode_required::<_, D::Error>(&mut map, "observation_fork_arms")?;
+        let sibling_pairs = decode_required::<_, D::Error>(&mut map, "sibling_pairs")?;
+        let capture_row_token_ids = decode_required::<_, D::Error>(&mut map, "capture_row_token_ids")?;
+        let empty_result_fork_rows = decode_required::<_, D::Error>(&mut map, "empty_result_fork_rows")?;
+        let nonempty_result_fork_rows = decode_required::<_, D::Error>(&mut map, "nonempty_result_fork_rows")?;
+        let lowered_circuit_plan = match map.remove("lowered_circuit_plan") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(plan_val) => Some(serde_json::value::to_raw_value(&plan_val).map_err(D::Error::custom)?),
+        };
+        let mut compile_input: CompileCartridgeInputSpec =
+            serde_json::from_value(serde_json::Value::Object(map)).map_err(D::Error::custom)?;
+        compile_input.lowered_circuit_plan = lowered_circuit_plan;
+        Ok(Self {
+            compile_input,
+            tokenizer,
+            reference_decode_policy,
+            operational_tape,
+            oracle_decisions,
+            router_mode_first_tokens,
+            calibration_worlds,
+            room_counts_by_depth,
+            rule_support,
+            observation_fork_arms,
+            sibling_pairs,
+            capture_row_token_ids,
+            empty_result_fork_rows,
+            nonempty_result_fork_rows,
+        })
+    }
+}
+
+impl OracleCaptureBundleJson {
+    pub(super) fn from_json_slice(bytes: &[u8]) -> Result<Self> {
+        #[derive(serde::Deserialize)]
+        struct OverlayFields {
+            effective_tokenizer: String,
+            effective_tokenizer_sha256: String,
+            reference_decode_policy: portia_runtime::TurnDecodePolicy,
+            operational_tape: harvester::tape::OperationalTape,
+            oracle_decisions: Vec<evidence::OracleDecision>,
+            router_mode_first_tokens: BTreeMap<u32, portia_core::Mode>,
+            calibration_worlds: Vec<procedural::CalibrationWorldFingerprint>,
+            room_counts_by_depth: BTreeMap<usize, usize>,
+            rule_support: BTreeMap<portia_sql_types::EpistemicRuleTag, RuleSupport>,
+            observation_fork_arms: BTreeMap<String, Vec<evidence::ObservationArm>>,
+            sibling_pairs: evidence::VerifiedPairs,
+            capture_row_token_ids: Vec<u32>,
+            empty_result_fork_rows: Vec<usize>,
+            nonempty_result_fork_rows: Vec<usize>,
+        }
+        let overlay: OverlayFields = serde_json::from_slice(bytes)?;
+        let tokenizer: checkpoint::TokenizerBinding = serde_json::from_value(serde_json::json!({
+            "effective_tokenizer": overlay.effective_tokenizer,
+            "effective_tokenizer_sha256": overlay.effective_tokenizer_sha256,
+        }))?;
+        let mut compile_input: CompileCartridgeInputSpec = serde_json::from_slice(bytes)?;
+        compile_input.sibling_pairs = None;
+        compile_input.oracle_decisions.clear();
+        Ok(Self {
+            compile_input,
+            tokenizer,
+            reference_decode_policy: overlay.reference_decode_policy,
+            operational_tape: overlay.operational_tape,
+            oracle_decisions: overlay.oracle_decisions,
+            router_mode_first_tokens: overlay.router_mode_first_tokens,
+            calibration_worlds: overlay.calibration_worlds,
+            room_counts_by_depth: overlay.room_counts_by_depth,
+            rule_support: overlay.rule_support,
+            observation_fork_arms: overlay.observation_fork_arms,
+            sibling_pairs: overlay.sibling_pairs,
+            capture_row_token_ids: overlay.capture_row_token_ids,
+            empty_result_fork_rows: overlay.empty_result_fork_rows,
+            nonempty_result_fork_rows: overlay.nonempty_result_fork_rows,
+        })
+    }
+}
+
+pub(super) fn capture_scope_for_rows(
+    row_trajectory_ids: &[u32],
+    tier: portia_sql::recipes::ModelScaleTier,
+    model_family: &str,
+    channel: portia_nursery::InteractionChannel,
     obligations: &[portia_compiler::cartridge_compile::PipeSlotObligationSpec],
     sibling_pairs: &evidence::VerifiedPairs,
     support: &BTreeMap<portia_sql_types::EpistemicRuleTag, RuleSupport>,
 ) -> CaptureScope {
     use portia_sql::recipes::ModelScaleTier;
-    let worlds = harvester.row_trajectory_ids.iter().copied().collect::<std::collections::BTreeSet<_>>();
+    let worlds = row_trajectory_ids.iter().copied().collect::<std::collections::BTreeSet<_>>();
     let fit_worlds = worlds.iter().filter(|world| *world % 2 == 0).count();
     let mut scope = CaptureScope { independent_worlds: worlds.len(), fit_worlds, guard_worlds: worlds.len() - fit_worlds, reasons: Vec::new() };
     scope.reasons.extend(sibling_pairs.coverage_gaps());
-    scope.reasons.extend(evidence::entry_coverage_gaps(support, config.channel));
-    let tier = setup.plan.scale_tier;
-    let required = match (tier, portia_core::ModelFamily::parse_flexible(&setup.model_family).is_ok_and(|family| family.is_qwen_base()), worlds.len()) {
+    scope.reasons.extend(evidence::entry_coverage_gaps(support, channel));
+    let required = match (tier, portia_core::ModelFamily::parse_flexible(model_family).is_ok_and(|family| family.is_qwen_base()), worlds.len()) {
         (ModelScaleTier::Sub1B, true, count) if count != 24 => Some("24"),
         (ModelScaleTier::Mid2B | ModelScaleTier::Mid4B, true, count)
             if !matches!(count, 12 | 24) => Some("12 or 24"),
@@ -423,16 +537,34 @@ fn capture_scope(
         scope.reasons.push("both independent fit and guard folds are required".into());
     }
     for rule in portia_sql_types::EpistemicRuleTag::ALL {
-        if config.channel.is_subagent() && rule == portia_sql_types::EpistemicRuleTag::R0ChitchatAsk { continue; }
+        if channel.is_subagent() && rule == portia_sql_types::EpistemicRuleTag::R0ChitchatAsk { continue; }
         let positive = obligations.iter().find(|ob| ob.obligation_id == rule.as_str())
             .map_or(&[][..], |ob| ob.positive_prompt_indices.as_slice());
         for (parity, split) in [(0, "fit"), (1, "guard")] {
-            if !positive.iter().any(|&row| harvester.row_trajectory_ids[row] % 2 == parity) {
+            if !positive.iter().any(|&row| row_trajectory_ids[row] % 2 == parity) {
                 scope.reasons.push(format!("{rule} has no warranted positive on {split} worlds"));
             }
         }
     }
     scope
+}
+
+fn capture_scope(
+    harvester: &OnPolicyOracleHarvester<'_>, setup: &HarvestGeometrySetup,
+    config: &OracleCaptureHarvestConfig,
+    obligations: &[portia_compiler::cartridge_compile::PipeSlotObligationSpec],
+    sibling_pairs: &evidence::VerifiedPairs,
+    support: &BTreeMap<portia_sql_types::EpistemicRuleTag, RuleSupport>,
+) -> CaptureScope {
+    capture_scope_for_rows(
+        &harvester.row_trajectory_ids,
+        setup.plan.scale_tier,
+        &setup.model_family,
+        config.channel,
+        obligations,
+        sibling_pairs,
+        support,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -69,10 +69,16 @@ impl CaptureSiblingPairs {
             );
             return Ok(());
         }
-        ensure!(
-            !activations.is_empty() && lanes.iter().all(|sign| sign.keys().eq(activations.keys())),
-            "verified sibling pairs require both signed lane tensors on every activation layer"
-        );
+        let tape_only = activations.is_empty()
+            && lanes.iter().all(BTreeMap::is_empty)
+            && !spec.fit_evidence.physical_histories.is_empty();
+        if !tape_only {
+            ensure!(
+                !activations.is_empty()
+                    && lanes.iter().all(|sign| sign.keys().eq(activations.keys())),
+                "verified sibling pairs require both signed lane tensors on every activation layer"
+            );
+        }
         ensure!(
             spec.capture_row_banks.len() == spec.row_trajectory_ids.len()
                 && activations
