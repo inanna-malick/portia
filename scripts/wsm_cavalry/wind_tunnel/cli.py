@@ -132,7 +132,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_ink.add_argument("--gpu-tiers", default="A100,H100,L4")
     p_ink.add_argument("--state-dir", default="")
     p_ink.add_argument("--remote-root", default=_pkg.DEFAULT_REMOTE_ROOT)
+    p_ink.add_argument("--portable-bins-dir", default="", help="Local portable `bin/` tree staged onto each Colab VM")
     p_ink.add_argument("--wheelhouse-bundle", default="")
+    p_ink.add_argument("--exo-bins-dir", default="", help="Local `exo-static-bins` dir forwarded as PORTIA_EXO_BINS_DIR")
+    p_ink.add_argument("--docker-host", default="", help="Local Docker endpoint forwarded as DOCKER_HOST")
     p_ink.add_argument("--model-tag", default="mini")
     p_ink.add_argument("--model-id", default="")
     p_ink.add_argument("--suite", default="canary5")
@@ -145,9 +148,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_ink.add_argument("--effort", default="xhigh")
     p_ink.add_argument("--wire-profile", default="legacy-json")
     p_ink.add_argument("--max-turns", type=int, default=40)
+    p_ink.add_argument("--tokenizer-json", default="", help="Explicit `tokenizer.json` for remote `--worker-url` runs")
+    p_ink.add_argument("--warmup-batches", default="1,2,4,5", help="`ContinuousStepBatcher` warmup batch sizes")
+    p_ink.add_argument("--skeleton", default="", help="`inkling_skeleton.safetensors` for `visit48-xray` norms")
+    p_ink.add_argument("--resume", action="store_true", help="Resume from `<out_json>.episodes.jsonl` ledger")
     p_ink.add_argument("--skip-hippocratic", action="store_true")
     p_ink.add_argument("--with-visit48-xray", action="store_true")
     p_ink.add_argument("--no-teardown", action="store_true")
+    p_ink.add_argument("--portia-lab-bin", default="", help="Explicit local `portia-lab` binary (default: $PORTIA_LAB_BIN)")
     p_ink.add_argument("--out-dir", required=True)
 
     p_daemons = sub.add_parser("daemons", help="Inspect, start, or stop resident Portia HTTP daemons")
@@ -321,12 +329,18 @@ def _cmd_inkling_exo(args: argparse.Namespace) -> int:
         base_local_port=args.base_local_port,
         remote_port=args.remote_port,
         concurrency_per_gpu=args.concurrency_per_gpu,
+        warmup_batches=args.warmup_batches,
         effort=args.effort,
         wire_profile=args.wire_profile,
         max_turns=args.max_turns,
         remote_workspace_root=args.remote_root,
+        exo_bins_dir=str(args.exo_bins_dir).strip() or None,
+        docker_host=str(args.docker_host).strip() or None,
+        tokenizer_json=str(args.tokenizer_json).strip() or None,
         hippocratic_preflight=_pkg.HippocraticPreflightSpec(enabled=not bool(args.skip_hippocratic)),
         with_visit48_xray=bool(args.with_visit48_xray),
+        skeleton_safetensors=str(args.skeleton).strip() or None,
+        resume=bool(args.resume),
         teardown_on_exit=not bool(args.no_teardown),
     )
     receipt = _pkg.execute_inkling_tunnel_run(
@@ -334,6 +348,9 @@ def _cmd_inkling_exo(args: argparse.Namespace) -> int:
         local_out_dir=_pkg.Path(args.out_dir),
         state_dir=_pkg.Path(args.state_dir) if str(args.state_dir).strip() else None,
         wheelhouse_bundle=_pkg.Path(args.wheelhouse_bundle) if str(args.wheelhouse_bundle).strip() else None,
+        portable_bins_dir=_pkg.Path(args.portable_bins_dir) if str(args.portable_bins_dir).strip() else None,
+        scripts_only=not bool(args.portable_bins_dir),
+        portia_lab_bin=_pkg.Path(args.portia_lab_bin) if str(args.portia_lab_bin).strip() else None,
     )
     print(_pkg.json.dumps(receipt, sort_keys=True))
     return 0
