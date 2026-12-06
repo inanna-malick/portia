@@ -5,6 +5,7 @@ from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
 import math
+import statistics
 from typing import Any
 
 import torch
@@ -478,20 +479,18 @@ def synthesize_fisher_proportional_slot_pair(
             rhs_z = G @ z_clamp + 1e4 * (c_bad.T @ d_bad)
             z_clamp = _solve_soc_quadratic(g_z, rhs_z, q_act, 0.5 * eps_soc) if has_soc else torch.linalg.solve(g_z, rhs_z)
 
+    y_clamp = y_d.clamp(float(tau) - 1.60 * float(delta_sat), float(tau) + 0.50 * float(delta_sat))
     r_pos = (Xp @ b).clamp_min(0.25)
-    t_m = y_d * r_pos + (float(delta_sat) / eff_k) * (Xp @ z_clamp)
-    rhs_m = w_pos * (Xp.T @ (mp * t_m))
-    if int(X_off.shape[0]) > 0:
-        tau_mid = float(tau) - 0.5 * float(delta_sat)
-        rhs_m = rhs_m + (w_off / float(X_off.shape[0])) * (X_off.T @ (tau_mid * (X_off @ b)))
+    t_dm = (float(tau) - y_clamp) * r_pos - (float(delta_sat) / eff_k) * (Xp @ z_clamp)
+    rhs_dm = w_pos * (Xp.T @ (mp * t_dm))
     rhs_c = w_pos * (Xp.T @ (mp / r_pos))
 
-    m_vec = _solve_soc_quadratic(G, rhs_m, q_act, eps_soc) if has_soc else torch.linalg.solve(G, rhs_m)
+    delta_m = _solve_soc_quadratic(G, rhs_dm, q_act, eps_soc) if has_soc else torch.linalg.solve(G, rhs_dm)
     c_vec = _solve_soc_quadratic(G, rhs_c, q_act, eps_soc) if has_soc else torch.linalg.solve(G, rhs_c)
 
     slope = eff_k / float(delta_sat)
-    wg0_base = z_clamp + slope * (float(tau) * b - m_vec)
-    wg1_base = z_clamp + slope * ((float(tau) - float(delta_sat)) * b - m_vec)
+    wg0_base = z_clamp + slope * delta_m
+    wg1_base = z_clamp + slope * (delta_m - float(delta_sat) * b)
     wg0_d, wg1_d = wg0_base, wg1_base
 
     if int(X_off.shape[0]) > 0:
@@ -499,12 +498,12 @@ def synthesize_fisher_proportional_slot_pair(
         active_hi = torch.zeros((int(X_off.shape[0]),), dtype=torch.bool, device=s_dev)
         for _ in range(4):
             cur_off_hi = torch.maximum(X_off @ wg0_d, X_off @ wg1_d)
-            newly_bad = cur_off_hi > -7.08
+            newly_bad = cur_off_hi > -7.5
             if not bool(newly_bad.any().item()):
                 break
             active_hi = active_hi | newly_bad
             c_hi = X_off[active_hi]
-            target_shift = -7.65 - base_off_hi[active_hi]
+            target_shift = -8.2 - base_off_hi[active_hi]
             g_pol = G + 1e5 * ((Xp.T * mp) @ Xp) + 2e4 * (c_hi.T @ c_hi)
             rhs_pol = 2e4 * (c_hi.T @ target_shift)
             dz = _solve_soc_quadratic(g_pol, rhs_pol, q_act, eps_soc) if has_soc else torch.linalg.solve(g_pol, rhs_pol)
@@ -535,6 +534,7 @@ def verify_comounted_bf16_world_guard(
     x_grd_neg: torch.Tensor,
     neg_worlds: Sequence[str],
     commanded_neg_mask: torch.Tensor | None = None,
+    active_pos_mask: torch.Tensor | None = None,
     x_grd_bg: torch.Tensor | None = None,
     q_forb_f64: torch.Tensor | None = None,
     max_uncommanded_bf16_l2: float | None = None,
@@ -576,6 +576,13 @@ def verify_comounted_bf16_world_guard(
             raise ValueError(f"commanded_neg_mask length ({cmd_mask.numel()}) != x_grd_neg rows ({n_neg})")
     else:
         cmd_mask = torch.zeros((n_neg,), dtype=torch.bool, device=x_grd_neg.device)
+
+    if active_pos_mask is not None:
+        act_pos_mask = active_pos_mask.to(device=x_grd_pos.device, dtype=torch.bool).reshape(-1)
+        if int(act_pos_mask.numel()) != n_pos:
+            raise ValueError(f"active_pos_mask length ({act_pos_mask.numel()}) != x_grd_pos rows ({n_pos})")
+    else:
+        act_pos_mask = None
 
     sibs: list[FittedSlotBlock] = []
     for blk in co_mounted_bank_blocks:
@@ -708,7 +715,20 @@ def verify_comounted_bf16_world_guard(
     pos_by_world: dict[str, list[float]] = defaultdict(list)
     for row_i, w_id in enumerate(eff_pos_worlds):
         pos_by_world[w_id].append(float(row_pos_signed[row_i].item()))
-    worst_world_pos = min(min(vals) for vals in pos_by_world.values())
+    worst_world_min_pos = min(min(vals) for vals in pos_by_world.values())
+    pos_backfire_floor = -0.05 * width_scale
+
+    if act_pos_mask is not None:
+        if bool(act_pos_mask.any().item()):
+            active_pos_by_world: dict[str, list[float]] = defaultdict(list)
+            for row_i, w_id in enumerate(eff_pos_worlds):
+                if bool(act_pos_mask[row_i].item()):
+                    active_pos_by_world[w_id].append(float(row_pos_signed[row_i].item()))
+            worst_world_pos = min(statistics.median(vals) for vals in active_pos_by_world.values())
+        else:
+            worst_world_pos = max(0.06, float(row_pos_signed.max().item()))
+    else:
+        worst_world_pos = min(statistics.median(vals) for vals in pos_by_world.values())
 
     dh_neg_own = _eval_bf16_blocks(x_grd_neg, [candidate_block])
     dh_neg_full = _eval_bf16_blocks(x_grd_neg, all_mounted) if sibs else dh_neg_own
@@ -731,6 +751,7 @@ def verify_comounted_bf16_world_guard(
 
     finite_all = (
         math.isfinite(worst_world_pos)
+        and math.isfinite(worst_world_min_pos)
         and math.isfinite(worst_world_neg_l2)
         and math.isfinite(bg_p95)
         and math.isfinite(wu_leak)
@@ -739,6 +760,8 @@ def verify_comounted_bf16_world_guard(
         accepted, disposition = False, "omitted_nonfinite_guard"
     elif not (wu_leak <= wu_ceil):
         accepted, disposition = False, "omitted_nullspace_leak"
+    elif not (worst_world_min_pos >= pos_backfire_floor):
+        accepted, disposition = False, "omitted_guard_pos_backfire"
     elif not (worst_world_pos > 0.05):
         accepted, disposition = False, "omitted_guard_pos_write"
     elif not (worst_world_neg_l2 <= uncommanded_ceil):
@@ -752,6 +775,7 @@ def verify_comounted_bf16_world_guard(
     n_nw = float(len(neg_by_world))
     metrics = {
         "worst_world_pos_signed_write": worst_world_pos,
+        "worst_world_min_pos_signed_write": worst_world_min_pos,
         "worst_world_uncommanded_neg_bf16_l2": worst_world_neg_l2,
         "bg_p95_bf16_l2": bg_p95,
         "wu_nullspace_leak": wu_leak,

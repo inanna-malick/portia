@@ -228,10 +228,7 @@ def compile_crystal_program(
     """Compile `program` over `tapes` in physical `visit_step` order inside a single VRAM session."""
     geom = adapter.inspect_geometry(model, tokenizer, model_id, checkpoint_dir=checkpoint_dir)
     indexed_sorted = [
-        it for _o, it in sorted(
-            enumerate(index_program_on_tapes(program, tapes)),
-            key=lambda p: (adapter.visit_step_index(geom, p[1].gesture.placement), p[0]),
-        )
+        it for _o, it in sorted(enumerate(index_program_on_tapes(program, tapes)), key=lambda p: (adapter.visit_step_index(geom, p[1].gesture.placement), p[0]))
     ]
     corpus = build_deduplicated_corpus(indexed_sorted)
     g_pos_target, g_neg_target, _ = adapter.diode_targets(geom)
@@ -290,9 +287,8 @@ def compile_crystal_program(
         site = (
             (g.placement if isinstance(g.placement, SiteCoord) else SiteCoord(layer=max(0, gqa_layer - 1)))
             if isinstance(g.contrast, ParrotGateCloakContrast)
-            else pinned_coaxial_dst_site[g.name]
-            if g.name in pinned_coaxial_dst_site
-            else select_best_site_by_scan(model, adapter, geom, corpus, item, tapes, mounted_blocks, batch_size=batch_size, act_cache=act_cache)
+            else pinned_coaxial_dst_site.get(g.name)
+            or select_best_site_by_scan(model, adapter, geom, corpus, item, tapes, mounted_blocks, batch_size=batch_size, act_cache=act_cache)
         )
 
         all_hits = (*item.fit_pos, *item.fit_neg, *item.fit_bg, *item.fit_siblings, *item.guard_pos, *item.guard_neg, *item.guard_bg)
@@ -311,7 +307,7 @@ def compile_crystal_program(
         r_fit_neg, x_fit_neg, _, _ = _gather(item.fit_neg)
         _, x_fit_bg, _, _ = _gather(item.fit_bg)
         _, x_fit_sib, _, _ = _gather(item.fit_siblings)
-        _, x_grd_pos, _, _ = _gather(item.guard_pos)
+        _, x_grd_pos, _, pts_grd_pos = _gather(item.guard_pos)
         _, x_grd_neg, _, _ = _gather(item.guard_neg)
         _, x_grd_bg, _, _ = _gather(item.guard_bg)
 
@@ -319,6 +315,7 @@ def compile_crystal_program(
         q_forb = adapter.forbidden_write_basis(geom, site, x_fit_pos, residency=g.residency)
         q_forb_f64 = _orthonormal_basis_f64(q_forb, geom.d_model, "forbidden_write_basis") if q_forb.numel() > 0 else torch.zeros((0, geom.d_model), dtype=torch.float64)
 
+        y_pos_all, g_reg_f64, act_grd_pos = None, None, None
         if isinstance(g.contrast, ParrotGateCloakContrast):
             raw_cloak = synthesize_mode_plan_parrot_cloak_block(
                 model, geom, src_layer=site.layer, gqa_layer=gqa_layer, bank=g.bank, x_parrot_pos=x_fit_pos, r_parrot_pos=r_fit_pos,
@@ -358,11 +355,14 @@ def compile_crystal_program(
                     g, item.fit_pos, item.fit_neg, tapes, adapter, geom, r_fit_pos, r_fit_neg if r_fit_neg.shape[0] > 0 else None, coda_fit_pos, pts_fit_pos
                 )
 
-            y_pos_all, g_reg_f64 = None, None
             if g.pedal is not None:
                 p_toks, n_toks, r_contrasts = _extract_contrast_tokens(g, item.fit_pos, item.fit_neg, tapes)
                 y_pos_all = compute_native_cursor_margins(pts_fit_pos, geom, p_toks, n_toks, per_row_contrasts=r_contrasts)
                 g_reg_f64 = _build_fisher_gram_f64(x_fit_pos, within_blocks, g_pair, geom.d_model)
+                if len(pts_grd_pos) > 0:
+                    _, _, r_grd_c = _extract_contrast_tokens(g, item.guard_pos, item.guard_neg, tapes)
+                    y_grd_pos = compute_native_cursor_margins(pts_grd_pos, geom, p_toks, n_toks, per_row_contrasts=r_grd_c)
+                    act_grd_pos = (y_grd_pos < (g.pedal.tau_margin - 0.35)).to(device=x_grd_pos.device)
 
             subcone_xs = split_into_spherical_subcones(x_fit_pos, min_internal_cos=0.88, max_subcones=max(1, g.max_subcones), min_cluster_size=max(2, g.min_pos_rows // 2))
             centroids = torch.stack([F.normalize(sx.mean(dim=0), dim=0) for sx in subcone_xs], dim=0)
@@ -447,7 +447,8 @@ def compile_crystal_program(
                 geom, cand_block, co_mounted, x_grd_pos=x_grd_pos,
                 pos_worlds=[tapes[h.tape_idx].repo_group_id for h in item.guard_pos], target_dir=target_dir,
                 x_grd_neg=x_grd_neg_eff, neg_worlds=[tapes[h.tape_idx].repo_group_id for h in grd_neg_hits],
-                commanded_neg_mask=commanded_neg_mask, x_grd_bg=x_grd_bg_eff, q_forb_f64=q_forb_f64 if q_forb_f64.numel() > 0 else None,
+                commanded_neg_mask=commanded_neg_mask, active_pos_mask=act_grd_pos, x_grd_bg=x_grd_bg_eff,
+                q_forb_f64=q_forb_f64 if q_forb_f64.numel() > 0 else None,
             )
             guard_ok, disp_status = bool(gr.accepted), str(gr.disposition)
             grd_bg_leak, wu_leak, grd_neg_stat = float(gr.bg_p95_bf16_l2), float(gr.wu_nullspace_leak), float(gr.worst_world_uncommanded_neg_bf16_l2)

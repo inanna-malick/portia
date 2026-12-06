@@ -104,7 +104,7 @@ def build_sql_open_crystal_program(
         return program
 
     # -- Rung 2: Coaxial 2-Hinge Proportional `OrientTrunk` + `ModePlan:*` + `ModePayload:Probe` --
-    orient_pedal = ProportionalPedalSpec(tau_margin=1.8, delta_sat=3.5)
+    orient_pedal = ProportionalPedalSpec(tau_margin=1.8, delta_sat=3.5, k_steep=12.0)
     cold_probe_focus = orient_commit().when(visibility=("uninspected",), expected_modes=("Probe",))
     partial_probe_focus = orient_commit().when(visibility=("partial_schema",), expected_modes=("Probe",))
     non_probe_focus = orient_commit().when(excluded_expected_modes=("Probe",))

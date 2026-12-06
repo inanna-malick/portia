@@ -777,6 +777,154 @@ class StationB2CoaxialPedalGuardTests(unittest.TestCase):
         self.assertLess(rec_soft.worst_world_pos_signed_write, 1.0)
         self.assertGreater(rec_soft.worst_world_pos_signed_write, 0.65)
 
+    def test_high_dim_nullspace_pedal_shrinkage_and_settled_guard_mask(self) -> None:
+        # `d=128` (`n_pos=16 << d`): fit rows occupy coords `0..43`, leaving `64..127` as an unseen schema nullspace.
+        d = 128
+        n_pos = 16
+        gen = torch.Generator().manual_seed(2027)
+        eye = torch.eye(d, dtype=torch.float32)
+        s_vals = torch.linspace(-1.5, 1.5, n_pos)
+        xp = (
+            5.2 * eye[0].unsqueeze(0)
+            + 0.9 * s_vals.unsqueeze(1) * eye[1].unsqueeze(0)
+            + 0.15 * torch.randn((n_pos, 14), generator=gen) @ eye[2:16]
+        )
+        # Fit negatives carry positive trunk component (`+2.2 * eye[0]`) plus a fit-world schema feature (`eye[20]`),
+        # so unseen Guard negatives (`eye[64:80]`) still project positively onto `b_carrier` while `delta_m -> 0` off-manifold.
+        xn_fit = (
+            5.4 * eye[18].unsqueeze(0)
+            + 2.2 * eye[0].unsqueeze(0)
+            + 2.6 * eye[20].unsqueeze(0)
+            + 0.20 * torch.randn((12, 11), generator=gen) @ eye[21:32]
+        )
+        xb_fit = (
+            5.0 * eye[19].unsqueeze(0)
+            + 1.4 * eye[0].unsqueeze(0)
+            + 0.20 * torch.randn((12, 12), generator=gen) @ eye[32:44]
+        )
+
+        wg_fisher, b_carrier = solve_polished_subcone_diode(xp, [xn_fit], xb_fit, [], g_pos=4.2, g_neg=-8.0)
+        tau = 1.8
+        delta_sat = 3.5
+        y_pos = 0.4 + 2.0 * s_vals.double()
+        y_pos[-1] = 18.0  # extreme settled outlier must be clamped without inflating `||delta_m||`
+        d_chord = 1.4 * eye[96]
+        g_reg = 24.0 * torch.eye(d, dtype=torch.float64)
+
+        w_gate, w_up, w_down = synthesize_fisher_proportional_slot_pair(
+            xp,
+            y_pos,
+            [xn_fit],
+            xb_fit,
+            wg_fisher,
+            b_carrier,
+            d_chord,
+            g_reg,
+            tau=tau,
+            delta_sat=delta_sat,
+            g_pos=4.2,
+            k_steep=12.0,
+        )
+
+        # 1. Unseen orthogonal negative directions (`coords 64..79`) stay `<= -5.5` gate (`delta_m -> 0` in nullspace).
+        x_unseen_neg = 5.4 * eye[18].unsqueeze(0) + 2.2 * eye[0].unsqueeze(0) + 3.0 * eye[64:80]
+        self.assertGreater(float((x_unseen_neg @ b_carrier).min().item()), 0.05)
+        unseen_gates = x_unseen_neg @ w_gate.T
+        self.assertLessEqual(
+            float(unseen_gates.max().item()),
+            -5.5,
+            f"Off-manifold negative gates blew up: max={float(unseen_gates.max().item()):.3f}",
+        )
+        # Purely unseen nullspace coordinates (`64..95`) carry zero spurious gate energy.
+        self.assertLessEqual(float(w_gate[:, 64:96].norm().item()), 1e-6)
+
+        # 2. `verify_comounted_bf16_world_guard` accepts a proportional pedal whose settled `guard_pos` rows emit `~0.0`
+        # when `active_pos_mask` marks unsettled rows (`y_grd < tau - 0.35`).
+        geom = _make_geometry(d_model=d, vocab_size=32, seed=2027)
+        q_forb_f64 = eye[120:124].double().contiguous()
+        pedal_block = FittedSlotBlock(
+            leaf_name="orient_probe_pedal",
+            site=SiteCoord(5),
+            bank="OrientTrunk",
+            residency=ResidencyGrade.DYNAMIC_CARTRIDGE,
+            slot_lo=64,
+            slot_hi=66,
+            w_gate=w_gate,
+            w_up=w_up,
+            w_down=w_down,
+        )
+
+        # Build 4 Guard worlds: worlds `gw0, gw1` have 1 unsettled row (`xp[0..1]`) + 1 settled row (`xp[-2:]`);
+        # worlds `gw2, gw3` are 100% settled (`xp[-3:-1]`), emitting ~0.000!
+        x_grd_pos = torch.stack([xp[0], xp[-2], xp[1], xp[-1], xp[-2], xp[-1]], dim=0)
+        pos_worlds = ["gw0", "gw0", "gw1", "gw1", "gw2", "gw3"]
+        y_grd = torch.tensor(
+            [float(y_pos[0]), float(y_pos[-2]), float(y_pos[1]), 5.5, float(y_pos[-2]), 6.0],
+            dtype=torch.float64,
+        )
+        active_mask = y_grd < (tau - 0.35)
+        self.assertEqual(active_mask.tolist(), [True, False, True, False, False, False])
+
+        # Verify settled rows genuinely write ~0.0 in BF16.
+        dh_settled = (
+            eval_swiglu_activation(
+                x_grd_pos[~active_mask].bfloat16() @ w_gate.bfloat16().T,
+                x_grd_pos[~active_mask].bfloat16() @ w_up.bfloat16().T,
+            ).bfloat16()
+            @ w_down.bfloat16().T
+        ).float()
+        self.assertLessEqual(float(dh_settled.norm(dim=-1).max().item()), 0.03)
+
+        neg_worlds = [f"gn_{i // 4}" for i in range(int(x_unseen_neg.shape[0]))]
+        rec_pedal_ok = verify_comounted_bf16_world_guard(
+            geom,
+            pedal_block,
+            [],
+            x_grd_pos=x_grd_pos,
+            pos_worlds=pos_worlds,
+            target_dir=d_chord,
+            x_grd_neg=x_unseen_neg,
+            neg_worlds=neg_worlds,
+            active_pos_mask=active_mask,
+            x_grd_bg=xb_fit,
+            q_forb_f64=q_forb_f64,
+        )
+        self.assertTrue(rec_pedal_ok.accepted, f"Expected proportional pedal acceptance: {rec_pedal_ok}")
+        self.assertGreater(rec_pedal_ok.worst_world_pos_signed_write, 0.5)
+        self.assertLessEqual(rec_pedal_ok.worst_world_uncommanded_neg_bf16_l2, 0.05)
+
+        # Also accepts a Hippocratic pedal when 100% of Guard rows are already settled (`active_pos_mask` all False),
+        # while still enforcing `worst_world_min_pos >= -0.05 * width_scale` against backfire.
+        rec_all_settled = verify_comounted_bf16_world_guard(
+            geom,
+            pedal_block,
+            [],
+            x_grd_pos=x_grd_pos[~active_mask],
+            pos_worlds=["gw0", "gw1", "gw2", "gw3"],
+            target_dir=d_chord,
+            x_grd_neg=x_unseen_neg,
+            neg_worlds=neg_worlds,
+            active_pos_mask=torch.zeros(4, dtype=torch.bool),
+            x_grd_bg=xb_fit,
+            q_forb_f64=q_forb_f64,
+        )
+        self.assertTrue(rec_all_settled.accepted, f"Expected all-settled Hippocratic acceptance: {rec_all_settled}")
+
+        rec_backfire = verify_comounted_bf16_world_guard(
+            geom,
+            pedal_block,
+            [],
+            x_grd_pos=x_grd_pos,
+            pos_worlds=pos_worlds,
+            target_dir=-d_chord,  # inverted target -> unsettled rows push backwards!
+            x_grd_neg=x_unseen_neg,
+            neg_worlds=neg_worlds,
+            active_pos_mask=torch.zeros(len(x_grd_pos), dtype=torch.bool),
+            x_grd_bg=xb_fit,
+            q_forb_f64=q_forb_f64,
+        )
+        self.assertFalse(rec_backfire.accepted)
+
 
 if __name__ == "__main__":
     unittest.main()
