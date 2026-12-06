@@ -228,7 +228,18 @@ def _row_mass(rows: torch.Tensor, weights: Optional[torch.Tensor]) -> torch.Tens
     if len(w) != n or not torch.isfinite(w).all() or (w <= 0).any():
         raise ValueError("invalid Fisher row mass")
     return w / w.sum() if n else w
-def _correct_physical_gate(gate, up, metric, positives, negatives, siblings, gate_band, q_basis=None, max_l2_leak=None):
+def _correct_physical_gate(
+    gate,
+    up,
+    metric,
+    positives,
+    negatives,
+    siblings,
+    gate_band,
+    q_basis=None,
+    max_l2_leak=None,
+    active_only_pinv: bool = False,
+):
     """Minimum Fisher-metric correction in the span of measured, fit-only constraints."""
     negative_ceiling, sibling_floor, sibling_ceiling, positive_target, negative_target = gate_band.reshape(-1).tolist()
     if not negative_target <= negative_ceiling < sibling_floor <= 0 < positive_target <= sibling_ceiling:
@@ -260,8 +271,12 @@ def _correct_physical_gate(gate, up, metric, positives, negatives, siblings, gat
         c_act, d_act = rows[active], desired[active]
         return _solve_soc_quadratic(metric + 1e4 * (c_act.T @ c_act), metric @ gate + 1e4 * (c_act.T @ d_act), q_basis, float(max_l2_leak))
     chol = torch.linalg.cholesky(metric)
-    whitened = torch.linalg.solve_triangular(chol, rows.T, upper=False).T
-    displacement = torch.linalg.pinv(whitened) @ (desired - score)
+    if active_only_pinv:
+        whitened = torch.linalg.solve_triangular(chol, rows[active].T, upper=False).T
+        displacement = torch.linalg.pinv(whitened) @ (desired[active] - score[active])
+    else:
+        whitened = torch.linalg.solve_triangular(chol, rows.T, upper=False).T
+        displacement = torch.linalg.pinv(whitened) @ (desired - score)
     return gate + torch.linalg.solve_triangular(chol.T, displacement[:, None], upper=True)[:, 0]
 
 def solve_fisher_reverse_bias_slot_pair(
@@ -276,7 +291,7 @@ def solve_fisher_reverse_bias_slot_pair(
     negative_mass: Optional[torch.Tensor] = None, background_mass: Optional[torch.Tensor] = None,
     within_mass: Optional[Sequence[torch.Tensor]] = None, physical_gate_band: Optional[torch.Tensor] = None,
     same_mode_fit_siblings: Optional[torch.Tensor] = None, q_preserve_gate: Optional[torch.Tensor] = None,
-    max_l2_leak: Optional[float] = None,
+    max_l2_leak: Optional[float] = None, neg_up_target: float = 0.22, active_only_pinv: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     d, s_dev = int(X_pos_bal.shape[1]), X_pos_bal.device
     Xp = X_pos_bal.to(device=s_dev, dtype=_pkg.torch.float64)
@@ -350,6 +365,7 @@ def solve_fisher_reverse_bias_slot_pair(
                     Xp if Xp.shape[0] == X_pos_bal.shape[0] else X_pos_bal.to(device=s_dev),
                     nonempty_negs, Xb, u_pos=float(u_pos), G_pair_dev=g_pair_u, pair_weight=float(pair_weight),
                     positive_mass=positive_mass, negative_mass=negative_mass, background_mass=background_mass,
+                    neg_up_target=float(neg_up_target),
                 )
             else:
                 wu = _pkg.torch.zeros(d, dtype=_pkg.torch.float32)
@@ -362,7 +378,10 @@ def solve_fisher_reverse_bias_slot_pair(
 
     if physical_gate_band is not None:
         siblings = Xp[:0] if same_mode_fit_siblings is None else same_mode_fit_siblings
-        wg_d = _correct_physical_gate(wg_d, wu, G, Xp, nonempty_negs, siblings, physical_gate_band, q_pres if has_soc else None, eps_leak)
+        wg_d = _correct_physical_gate(
+            wg_d, wu, G, Xp, nonempty_negs, siblings, physical_gate_band,
+            q_pres if has_soc else None, eps_leak, active_only_pinv=active_only_pinv,
+        )
     if has_soc and q_pres is not None and eps_leak is not None:
         if eps_leak <= 0.0:
             return _polish_f32_nullspace(_project_out_f64(wg_d, q_pres), q_pres), wu
@@ -515,7 +534,7 @@ def solve_positive_neutral_carrier(
     X_pos_bal: torch.Tensor, nonempty_negs: Sequence[torch.Tensor], Xb: Optional[torch.Tensor], *,
     u_pos: float = 1.0, G_pair_dev: Optional[torch.Tensor] = None, pair_weight: float = 0.0,
     positive_mass: Optional[torch.Tensor] = None, negative_mass: Optional[torch.Tensor] = None,
-    background_mass: Optional[torch.Tensor] = None,
+    background_mass: Optional[torch.Tensor] = None, neg_up_target: float = 0.22,
 ) -> torch.Tensor:
     """Solve a strictly-positive neutral w_up carrier while clamping prefill background |Xb @ w_up| <= 0.04."""
     d = int(X_pos_bal.shape[1])
@@ -564,7 +583,8 @@ def solve_positive_neutral_carrier(
         for Xn, wn in zip(neg_sub, w_negs):
             if float(wn.max().item()) > 0.0:
                 Gu = Gu + ((Xn.T * wn.unsqueeze(0)) @ Xn).double()
-                ru = ru + (Xn.T @ (wn * (0.22 * float(u_pos)))).double()
+                if float(neg_up_target) != 0.0:
+                    ru = ru + (Xn.T @ (wn * (float(neg_up_target) * float(u_pos)))).double()
         wu_d = _pkg.torch.linalg.solve(Gu, ru)
         if step_u < 5:
             wu_f = wu_d.float()
@@ -573,7 +593,7 @@ def solve_positive_neutral_carrier(
                 if bool(bad_b.any().item()):
                     w_bg = _pkg.torch.where(bad_b, _pkg.torch.minimum(w_bg * 3.4, w_bg_cap), w_bg)
             for bi, Xn in enumerate(neg_sub):
-                bad_n = (Xn @ wu_f) < 0.02
+                bad_n = ((Xn @ wu_f).abs() > 0.018) if float(neg_up_target) == 0.0 else ((Xn @ wu_f) < 0.02)
                 if bool(bad_n.any().item()):
                     w_negs[bi] = _pkg.torch.where(bad_n, _pkg.torch.clamp(w_negs[bi] * 3.8 + neg_step[bi], max=neg_caps[bi]), w_negs[bi])
 
