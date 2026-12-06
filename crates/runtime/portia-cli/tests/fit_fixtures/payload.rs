@@ -192,7 +192,7 @@ fn two_live_stock_read_forks_fit_and_reload_the_warranted_payload_receiver() -> 
     let capture = dir.join("capture.json");
     harvest.arg("--oracle-capture-out").arg(&capture);
     command(harvest)?;
-    let source = portia_sql::recipes::read_sql_capture(&capture)?;
+    let source = portia_sql_recipes::read_sql_capture(&capture)?;
     let physical = &source.fit_evidence.physical_histories;
     let installed = source
         .fit_evidence
@@ -254,7 +254,7 @@ fn two_live_stock_read_forks_fit_and_reload_the_warranted_payload_receiver() -> 
             positive.world_id
         );
     }
-    let plan: portia_sql::recipes::LoweredSqlCircuitPlan = serde_json::from_str(
+    let plan: portia_sql_recipes::LoweredSqlCircuitPlan = serde_json::from_str(
         source
             .lowered_circuit_plan
             .as_ref()

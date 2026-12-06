@@ -283,7 +283,7 @@ fn six_layer_post_capture_places_retained_stages() -> Result<()> {
     let capture = root.join("capture.json");
     let mode = CompilationMode::WindTunnelRapid;
     let (source, plan) =
-        portia_sql::recipes::read_sql_fit_capture(&capture, Some(&checkpoint), mode)?;
+        portia_sql_recipes::read_sql_fit_capture(&capture, Some(&checkpoint), mode)?;
     ensure!(source.placement_measurements.is_none());
     use portia_core::LayerAttentionKind::{FullGqa, GatedDeltaNet};
     ensure!(
@@ -327,7 +327,7 @@ fn six_layer_post_capture_places_retained_stages() -> Result<()> {
     let cold = plan
         .native_measurement_duties()
         .into_iter()
-        .find(|leaf| leaf.duty == Some(portia_sql::recipes::SqlMeasurementDuty::ColdUninspectedHeadwind))
+        .find(|leaf| leaf.duty == Some(portia_sql_recipes::SqlMeasurementDuty::ColdUninspectedHeadwind))
         .context("six-layer plan lacks the cold thinking-entry duty")?;
     let support = physical.entry_headwind_support.get(&cold.scoped)
         .context("missing cold entry support")?;

@@ -99,7 +99,7 @@ fn write_snapshot(snapshot: &Path, family: &str, width: usize, layers: usize, in
     .unwrap();
     // A valid empty safetensors file binds this offline fixture's weight metadata.
     std::fs::write(snapshot.join("model.safetensors"), [8, 0, 0, 0, 0, 0, 0, 0, b'{', b'}', 32, 32, 32, 32, 32, 32]).unwrap();
-    std::fs::write(snapshot.join("tokenizer.json"),include_bytes!("../../../cartridges/portia-sql/tests/fixtures/sql_recipe_tokenizer.json")).unwrap();
+    std::fs::write(snapshot.join("tokenizer.json"),include_bytes!("../../../cartridges/portia-sql-recipes/tests/fixtures/sql_recipe_tokenizer.json")).unwrap();
 }
 
 fn compile_plan(cwd: &Path, model: &str, out: &str) -> Command {

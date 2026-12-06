@@ -13,7 +13,7 @@ use portia_core::{
     CartridgeBank, PenOwner,
 };
 use portia_runtime::{EpisodeSpanKind, EpisodeWireSpan, ThinkingBudgetPolicy, TurnDecodePolicy};
-use portia_sql::recipes::{LoweredSqlCircuitPlan, SqlMeasurementDuty};
+use portia_sql_recipes::{LoweredSqlCircuitPlan, SqlMeasurementDuty};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 

@@ -15,11 +15,11 @@ source_refs = rule(
     attrs = {"srcs": attrs.list(attrs.source())},
 )
 
-_SQL = "//crates/cartridges/portia-sql"
+_SQL_RECIPES = "//crates/cartridges/portia-sql-recipes"
 _ARCH = "//crates/compiler/portia-arch"
 _SURGEON = "//crates/foundation/safetensors-surgeon"
 _LAB = "//crates/worlds/portia-lab"
-_TOKENIZER = _SQL + ":sql_recipe_tokenizer"
+_TOKENIZER = _SQL_RECIPES + ":sql_recipe_tokenizer"
 _OPERATOR_COMMANDS = {
     "PORTIA_LAB_BIN": _LAB + ":portia-lab-bin",
     "PORTIA_LAB_TEST_BIN": _LAB + ":oracle_capture_integration_binary",
@@ -87,8 +87,8 @@ def crate_fixture_exports(package):
         export_file(name = "tml_v0_source", src = "src/exo/tml_v0.rs", mode = "reference", visibility = ["PUBLIC"])
     elif package == "portia-wsm":
         source_refs(name = "placement_study_fixtures", srcs = glob(["tests/placement_study/*.py", "tests/placement_study/registered_pilot.json"]), visibility = ["PUBLIC"])
-    elif package == "portia-sql":
-        source_refs(name = "recipe_sources", srcs = glob(["src/recipes/*.rs"]), visibility = ["PUBLIC"])
+    elif package == "portia-sql-recipes":
+        source_refs(name = "recipe_sources", srcs = glob(["src/*.rs"]), visibility = ["PUBLIC"])
         export_file(name = "sql_recipe_tokenizer", src = "tests/fixtures/sql_recipe_tokenizer.json", mode = "reference", visibility = ["PUBLIC"])
     elif package == "portia-nursery":
         # Proptest locates the persisted regression using file!() and requires
@@ -145,8 +145,8 @@ def compile_inputs(package, target_name, kind):
             ]
         elif package == "portia-nursery":
             inputs["//:standard_nursery_bank"] = "artifacts/nursery_bank/eval_standard_216n.json"
-    if (kind == "unit" and package in ["portia-cli", "portia-sql"]) or (package == "portia-cli" and kind == "test" and target_name == "macos_and_cwd_launch_suite"):
-        inputs[_TOKENIZER] = "crates/cartridges/portia-sql/tests/fixtures/sql_recipe_tokenizer.json"
+    if (kind == "unit" and package in ["portia-cli", "portia-sql-recipes"]) or (package == "portia-cli" and kind == "test" and target_name == "macos_and_cwd_launch_suite"):
+        inputs[_TOKENIZER] = "crates/cartridges/portia-sql-recipes/tests/fixtures/sql_recipe_tokenizer.json"
     if package == "portia-cli" and target_name == "dynamic_bank_mount":
         inputs[_ARCH + ":recurrent_origin_source"] = "crates/compiler/portia-arch/tests/support/recurrent_origin.rs"
     for src in local:

@@ -10,7 +10,7 @@ use portia_core::{CartridgeBank, Mode, TokenId};
 use portia_runtime::EpisodeSpanKind;
 use portia_runtime::calibration::CalibrationThinkingClose;
 use portia_runtime::{CalibrationThinkingTrace, EpisodeWireSpan};
-use portia_sql::recipes::SqlMeasurementDuty;
+use portia_sql_recipes::SqlMeasurementDuty;
 
 /// An ordinary BPE can contain both body text and part of a lexical delimiter.
 /// Its prediction is the last cursor before any closing bytes enter the KV.

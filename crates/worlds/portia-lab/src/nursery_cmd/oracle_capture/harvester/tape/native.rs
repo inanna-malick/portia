@@ -5,7 +5,7 @@ use super::{DecisionTape, OperationalTape};
 use anyhow::{ensure, Context, Result};
 use portia_compiler::{cartridge_compile::gpu_fit::EvidenceRole, lowering::CaptureBankSpan};
 use portia_core::{CartridgeBank, Mode, PrefillSegmentKind};
-use portia_sql::recipes::{eyelid_disposition, ClipboardPulse, EyelidDisposition, SqlMeasurementDuty as D};
+use portia_sql_recipes::{eyelid_disposition, ClipboardPulse, EyelidDisposition, SqlMeasurementDuty as D};
 
 type Prefix = Vec<CaptureBankSpan>;
 
@@ -37,7 +37,7 @@ impl OperationalTape {
     pub(in crate::nursery_cmd::oracle_capture) fn native_cursors(
         &self,
         decision: &OracleDecision,
-        duties: &[portia_sql::recipes::SqlMeasurementLeaf],
+        duties: &[portia_sql_recipes::SqlMeasurementLeaf],
         close: Option<portia_core::TokenId>,
         tokenizer: &lark_bpe_proptest::TokenizerHarness,
     ) -> Result<NativeCursorSet> {

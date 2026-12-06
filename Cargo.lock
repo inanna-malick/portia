@@ -4026,6 +4026,7 @@ dependencies = [
  "portia-rpc",
  "portia-runtime",
  "portia-sql",
+ "portia-sql-recipes",
  "portia-sql-types",
  "portia-tui",
  "proptest",
@@ -4210,6 +4211,7 @@ dependencies = [
  "portia-nursery",
  "portia-runtime",
  "portia-sql",
+ "portia-sql-recipes",
  "portia-sql-types",
  "portia-worlds-extra",
  "portia-wsm",
@@ -4358,15 +4360,12 @@ dependencies = [
  "llguidance",
  "memchr",
  "percent-encoding",
- "portia-arch",
- "portia-compiler",
  "portia-core",
  "portia-runtime",
  "portia-sql-types",
  "proptest",
  "recursion",
  "safetensors",
- "safetensors-surgeon",
  "sea-schema",
  "serde",
  "serde_json",
@@ -4375,9 +4374,26 @@ dependencies = [
  "sqlx",
  "tempfile",
  "thiserror 2.0.21",
- "tokenizers",
  "tokio",
  "url",
+]
+
+[[package]]
+name = "portia-sql-recipes"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "half",
+ "portia-arch",
+ "portia-compiler",
+ "portia-core",
+ "portia-sql-types",
+ "safetensors",
+ "safetensors-surgeon",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokenizers",
 ]
 
 [[package]]

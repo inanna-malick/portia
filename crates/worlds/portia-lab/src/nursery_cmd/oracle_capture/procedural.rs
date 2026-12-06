@@ -53,7 +53,7 @@ pub struct CalibrationWorldFingerprint {
 /// Freeze the same native room identity across all its OODA turns and paired branches.
 pub fn fit_evidence(units: &[ProceduralHarvestWorkUnit], harvester: &super::OnPolicyOracleHarvester<'_>,
     obligations: &[portia_compiler::cartridge_compile::PipeSlotObligationSpec],
-    plan: &portia_sql::recipes::LoweredSqlCircuitPlan,
+    plan: &portia_sql_recipes::LoweredSqlCircuitPlan,
     pairs: &super::evidence::VerifiedPairs,
     rejected: Vec<(u32,Vec<portia_compiler::lowering::CaptureBankSpan>)>,
     rollouts: &rollout::Rows,
@@ -66,7 +66,7 @@ pub(in crate::nursery_cmd::oracle_capture) fn fit_evidence_from_worlds(
     calibration_worlds: &[CalibrationWorldFingerprint],
     harvester: &super::OnPolicyOracleHarvester<'_>,
     obligations: &[portia_compiler::cartridge_compile::PipeSlotObligationSpec],
-    plan: &portia_sql::recipes::LoweredSqlCircuitPlan,
+    plan: &portia_sql_recipes::LoweredSqlCircuitPlan,
     pairs: &super::evidence::VerifiedPairs,
     rejected: Vec<(u32,Vec<portia_compiler::lowering::CaptureBankSpan>)>,
     rollouts: &rollout::Rows,

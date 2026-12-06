@@ -387,7 +387,7 @@ pub(super) fn project(source: &Path, output: &Path, checkpoint: &Path) -> Result
         serde_json::to_value(&receipt.raw_safetensors_sha256)?;
     document["lowered_circuit_plan"]["sidecar_bindings"] = serde_json::to_value([receipt])?;
     fs::write(output, serde_json::to_vec(&document)?)?;
-    portia_sql::recipes::read_sql_fit_capture(
+    portia_sql_recipes::read_sql_fit_capture(
         output,
         Some(checkpoint),
         CompilationMode::WindTunnelRapid,

@@ -799,7 +799,7 @@ fn assert_diagnostic_capture_rejected_by_release_sealed(path: &std::path::Path) 
         wire::fitting::CompilationMode,
     };
     let bytes = std::fs::read(path).unwrap();
-    let parsed = portia_sql::recipes::ParsedSqlFitCapture::parse(path, &bytes).unwrap();
+    let parsed = portia_sql_recipes::ParsedSqlFitCapture::parse(path, &bytes).unwrap();
     assert_eq!(parsed.spec().status, CaptureStatus::DiagnosticActivations);
     let reasons = parsed
         .spec()

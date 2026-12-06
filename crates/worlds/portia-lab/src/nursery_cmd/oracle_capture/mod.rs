@@ -68,7 +68,7 @@ pub struct HarvestGeometrySetup {
     physical_acquisition: Option<(portia_arch::wire::deployment::InstalledSubstrate,
         BTreeMap<u32, super::scenario_tree::RecordedSqlSource>)>,
     tokenizer: checkpoint::CaptureTokenizer,
-    plan: portia_sql::recipes::LoweredSqlCircuitPlan,
+    plan: portia_sql_recipes::LoweredSqlCircuitPlan,
     pub(super) aux_layer: Option<usize>,
     pub(super) resolved_layer: usize,
     pub(super) expected_hidden_dim: usize,
@@ -273,7 +273,7 @@ pub fn prepare_harvest_geometry<'a, W: CaptureWorker + 'a>(
     }
     let topology = portia_compiler::ir::PlanTopologyWitness::from_checkpoint_config(compatibility, &qwen_cfg);
     let backend = tokenizers::Tokenizer::from_bytes(&tokenizer.bytes).map_err(anyhow::Error::msg)?;
-    let plan = portia_sql::recipes::elaborate_sql_scale_circuit_plan(
+    let plan = portia_sql_recipes::elaborate_sql_scale_circuit_plan(
         &backend, &topology, (&qwen_cfg).into(), None, resolved_layer, None, wire_style,
     ).context("elaborating SQL circuit plan from the worker tokenizer and checkpoint topology")?;
     Ok(HarvestGeometrySetup {
@@ -511,14 +511,14 @@ impl OracleCaptureBundleJson {
 
 pub(super) fn capture_scope_for_rows(
     row_trajectory_ids: &[u32],
-    tier: portia_sql::recipes::ModelScaleTier,
+    tier: portia_sql_recipes::ModelScaleTier,
     model_family: &str,
     channel: portia_nursery::InteractionChannel,
     obligations: &[portia_compiler::cartridge_compile::PipeSlotObligationSpec],
     sibling_pairs: &evidence::VerifiedPairs,
     support: &BTreeMap<portia_sql_types::EpistemicRuleTag, RuleSupport>,
 ) -> CaptureScope {
-    use portia_sql::recipes::ModelScaleTier;
+    use portia_sql_recipes::ModelScaleTier;
     let worlds = row_trajectory_ids.iter().copied().collect::<std::collections::BTreeSet<_>>();
     let fit_worlds = worlds.iter().filter(|world| *world % 2 == 0).count();
     let mut scope = CaptureScope { independent_worlds: worlds.len(), fit_worlds, guard_worlds: worlds.len() - fit_worlds, reasons: Vec::new() };

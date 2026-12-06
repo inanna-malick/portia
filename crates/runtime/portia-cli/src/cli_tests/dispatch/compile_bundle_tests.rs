@@ -6,7 +6,7 @@ use portia_compiler::wire::WireCartridgeManifestJson;
 use portia_core::LayerIndex;
 
 const TOKENIZER: &[u8] =
-    include_bytes!("../../../../../cartridges/portia-sql/tests/fixtures/sql_recipe_tokenizer.json");
+    include_bytes!("../../../../../cartridges/portia-sql-recipes/tests/fixtures/sql_recipe_tokenizer.json");
 
 const DENSE_4B: &str = r#"{"_name_or_path":"Qwen/Qwen3.5-4B-Base","model_type":"qwen3_5","text_config":{"hidden_size":2560,"num_hidden_layers":32,"intermediate_size":9216}}"#;
 
@@ -77,7 +77,7 @@ fn compile_standalone_sql_plans_from_catalog() {
         assert_eq!(abstain["promote_token_id"], vocab["The"]);
         assert_eq!(abstain["suppress_token_ids"], serde_json::json!([vocab["SELECT"],vocab["UPDATE"],vocab["INSERT"],vocab["DELETE"]]));
         assert!(json["domain_spec"]["payload_diodes"]["result_array_open_diode"].is_object());
-        let plan: portia_sql::recipes::LoweredSqlCircuitPlan =
+        let plan: portia_sql_recipes::LoweredSqlCircuitPlan =
             serde_json::from_value(json.clone()).unwrap();
         assert_eq!(serde_json::to_value(plan).unwrap(), json);
     }
@@ -219,7 +219,7 @@ fn standalone_plan_replacement_keeps_old_readers_and_exact_json_bytes() {
     reader.read_to_end(&mut previous).unwrap();
     assert_eq!(previous, b"previous plan");
     let published = fs::read(&out).unwrap();
-    let plan: portia_sql::recipes::LoweredSqlCircuitPlan =
+    let plan: portia_sql_recipes::LoweredSqlCircuitPlan =
         serde_json::from_slice(&published).unwrap();
     assert_eq!(published, serde_json::to_vec_pretty(&plan).unwrap());
     let not_a_file = dir.path().join("directory");
@@ -265,7 +265,7 @@ fn compile_plan_from_capture_preserves_geometry() {
             header["model_family"] = family.into();
         }
         std::fs::write(&capture, header.to_string()).unwrap();
-        portia_sql::recipes::emit_sql_circuit_plan_from_capture_json(&capture, &expected).unwrap();
+        portia_sql_recipes::emit_sql_circuit_plan_from_capture_json(&capture, &expected).unwrap();
         let baseline = std::fs::read(&expected).unwrap();
         run_compile(&out, &flags).unwrap();
         assert_eq!(std::fs::read(&out).unwrap(), baseline);
@@ -333,7 +333,7 @@ fn capture_publication_protects_each_input_alias_and_existing_readers() {
         let error = run_compile(alias, &flags).unwrap_err();
         assert!(error.to_string().contains("aliases input"), "{error:#}");
         assert!(
-            portia_sql::recipes::emit_sql_circuit_plan_from_capture_json(&capture, alias).is_err()
+            portia_sql_recipes::emit_sql_circuit_plan_from_capture_json(&capture, alias).is_err()
         );
         assert_eq!(fs::read(alias).unwrap(), bytes);
     }
@@ -346,7 +346,7 @@ fn capture_publication_protects_each_input_alias_and_existing_readers() {
     let mut previous = String::new();
     existing.read_to_string(&mut previous).unwrap();
     assert_eq!(previous, "previous");
-    let (plan, _) = portia_sql::recipes::sql_circuit_plan_from_capture_json(&capture, None, portia_sql::recipes::CaptureRecipeSelection::Recorded).unwrap();
+    let (plan, _) = portia_sql_recipes::sql_circuit_plan_from_capture_json(&capture, None, portia_sql_recipes::CaptureRecipeSelection::Recorded).unwrap();
     assert_eq!(
         fs::read(out).unwrap(),
         serde_json::to_vec_pretty(&plan).unwrap()

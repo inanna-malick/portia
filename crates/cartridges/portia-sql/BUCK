@@ -16,14 +16,11 @@ _deps_portia_sql = {
     "libsqlite3_sys": "third_party//:libsqlite3-sys",
     "memchr": "third_party//:memchr",
     "percent_encoding": "third_party//:percent-encoding",
-    "portia_arch": "//crates/compiler/portia-arch:portia-arch_for_portia_cli",
-    "portia_compiler": "//crates/compiler/portia-compiler:portia-compiler_for_portia_cli",
     "portia_core": "//crates/foundation/portia-core:portia-core_for_portia_cli",
     "portia_runtime": "//crates/runtime/portia-runtime:portia-runtime",
     "portia_sql_types": "//crates/foundation/portia-sql-types:portia-sql-types_workspace",
     "proptest": "third_party//:proptest",
     "recursion": "third_party//:recursion",
-    "safetensors_surgeon": "//crates/foundation/safetensors-surgeon:safetensors-surgeon",
     "sea_schema": "third_party//:sea-schema",
     "serde": "third_party//:serde",
     "serde_json": "third_party//:serde_json",
@@ -32,7 +29,6 @@ _deps_portia_sql = {
     "sqlx": "third_party//:sqlx",
     "tempfile": "third_party//:tempfile",
     "thiserror": "third_party//:thiserror",
-    "tokenizers": "third_party//:tokenizers",
     "tokio": "third_party//:tokio",
     "url": "third_party//:url",
 }
@@ -44,32 +40,8 @@ cargo_target(
     crate = "portia_sql",
     source = "src/lib.rs",
     named_deps = _deps_portia_sql,
-    features = ["compiler-bridge", "default"],
+    features = ["default"],
 )
-
-_deps_portia_sql_for_portia_rpc = {
-    "anyhow": "third_party//:anyhow",
-    "clap": "third_party//:clap",
-    "futures": "third_party//:futures",
-    "libsqlite3_sys": "third_party//:libsqlite3-sys",
-    "memchr": "third_party//:memchr",
-    "percent_encoding": "third_party//:percent-encoding",
-    "portia_core": "//crates/foundation/portia-core:portia-core_for_portia_cli",
-    "portia_runtime": "//crates/runtime/portia-runtime:portia-runtime",
-    "portia_sql_types": "//crates/foundation/portia-sql-types:portia-sql-types_workspace",
-    "proptest": "third_party//:proptest",
-    "recursion": "third_party//:recursion",
-    "sea_schema": "third_party//:sea-schema",
-    "serde": "third_party//:serde",
-    "serde_json": "third_party//:serde_json",
-    "sha2": "third_party//:sha2",
-    "sqlparser": "third_party//:sqlparser",
-    "sqlx": "third_party//:sqlx",
-    "tempfile": "third_party//:tempfile",
-    "thiserror": "third_party//:thiserror",
-    "tokio": "third_party//:tokio",
-    "url": "third_party//:url",
-}
 
 cargo_target(
     package = _package,
@@ -77,7 +49,7 @@ cargo_target(
     kind = "lib",
     crate = "portia_sql",
     source = "src/lib.rs",
-    named_deps = _deps_portia_sql_for_portia_rpc,
+    named_deps = _deps_portia_sql,
 )
 
 _deps_portia_sql_workspace = {
@@ -87,14 +59,11 @@ _deps_portia_sql_workspace = {
     "libsqlite3_sys": "third_party//:libsqlite3-sys",
     "memchr": "third_party//:memchr",
     "percent_encoding": "third_party//:percent-encoding",
-    "portia_arch": "//crates/compiler/portia-arch:portia-arch_workspace",
-    "portia_compiler": "//crates/compiler/portia-compiler:portia-compiler_workspace",
     "portia_core": "//crates/foundation/portia-core:portia-core_workspace",
     "portia_runtime": "//crates/runtime/portia-runtime:portia-runtime_workspace",
     "portia_sql_types": "//crates/foundation/portia-sql-types:portia-sql-types_workspace",
     "proptest": "third_party//:proptest",
     "recursion": "third_party//:recursion",
-    "safetensors_surgeon": "//crates/foundation/safetensors-surgeon:safetensors-surgeon",
     "sea_schema": "third_party//:sea-schema",
     "serde": "third_party//:serde",
     "serde_json": "third_party//:serde_json",
@@ -103,7 +72,6 @@ _deps_portia_sql_workspace = {
     "sqlx": "third_party//:sqlx",
     "tempfile": "third_party//:tempfile",
     "thiserror": "third_party//:thiserror",
-    "tokenizers": "third_party//:tokenizers",
     "tokio": "third_party//:tokio",
     "url": "third_party//:url",
 }
@@ -115,46 +83,7 @@ cargo_target(
     crate = "portia_sql",
     source = "src/lib.rs",
     named_deps = _deps_portia_sql_workspace,
-    features = ["compiler-bridge", "default"],
-    opt_level = "2",
-)
-
-_deps_portia_sql_workspace_lab_grammar = {
-    "anyhow": "third_party//:anyhow",
-    "clap": "third_party//:clap",
-    "futures": "third_party//:futures",
-    "libsqlite3_sys": "third_party//:libsqlite3-sys",
-    "memchr": "third_party//:memchr",
-    "percent_encoding": "third_party//:percent-encoding",
-    "portia_arch": "//crates/compiler/portia-arch:portia-arch_workspace",
-    "portia_compiler": "//crates/compiler/portia-compiler:portia-compiler_workspace_lab_grammar",
-    "portia_core": "//crates/foundation/portia-core:portia-core_workspace",
-    "portia_runtime": "//crates/runtime/portia-runtime:portia-runtime_workspace",
-    "portia_sql_types": "//crates/foundation/portia-sql-types:portia-sql-types_workspace",
-    "proptest": "third_party//:proptest",
-    "recursion": "third_party//:recursion",
-    "safetensors_surgeon": "//crates/foundation/safetensors-surgeon:safetensors-surgeon",
-    "sea_schema": "third_party//:sea-schema",
-    "serde": "third_party//:serde",
-    "serde_json": "third_party//:serde_json",
-    "sha2": "third_party//:sha2",
-    "sqlparser": "third_party//:sqlparser",
-    "sqlx": "third_party//:sqlx",
-    "tempfile": "third_party//:tempfile",
-    "thiserror": "third_party//:thiserror",
-    "tokenizers": "third_party//:tokenizers",
-    "tokio": "third_party//:tokio",
-    "url": "third_party//:url",
-}
-
-cargo_target(
-    package = _package,
-    name = "portia-sql_workspace_lab_grammar",
-    kind = "lib",
-    crate = "portia_sql",
-    source = "src/lib.rs",
-    named_deps = _deps_portia_sql_workspace_lab_grammar,
-    features = ["compiler-bridge", "default"],
+    features = ["default"],
     opt_level = "2",
 )
 
@@ -168,8 +97,6 @@ _deps_cleanroom_sql_suite = {
     "llguidance": "third_party//:llguidance",
     "memchr": "third_party//:memchr",
     "percent_encoding": "third_party//:percent-encoding",
-    "portia_arch": "//crates/compiler/portia-arch:portia-arch_workspace",
-    "portia_compiler": "//crates/compiler/portia-compiler:portia-compiler_workspace",
     "portia_core": "//crates/foundation/portia-core:portia-core_workspace",
     "portia_runtime": "//crates/runtime/portia-runtime:portia-runtime_workspace",
     "portia_sql": ":portia-sql_workspace",
@@ -177,7 +104,6 @@ _deps_cleanroom_sql_suite = {
     "proptest": "third_party//:proptest",
     "recursion": "third_party//:recursion",
     "safetensors": "third_party//:safetensors",
-    "safetensors_surgeon": "//crates/foundation/safetensors-surgeon:safetensors-surgeon",
     "sea_schema": "third_party//:sea-schema",
     "serde": "third_party//:serde",
     "serde_json": "third_party//:serde_json",
@@ -186,7 +112,6 @@ _deps_cleanroom_sql_suite = {
     "sqlx": "third_party//:sqlx",
     "tempfile": "third_party//:tempfile",
     "thiserror": "third_party//:thiserror",
-    "tokenizers": "third_party//:tokenizers",
     "tokio": "third_party//:tokio",
     "url": "third_party//:url",
 }
@@ -199,7 +124,7 @@ cargo_target(
     source = "tests/cleanroom_sql_suite.rs",
     named_deps = _deps_cleanroom_sql_suite,
     test_inputs = glob(["tests/cleanroom_sql_suite/**/*.rs"]),
-    features = ["compiler-bridge", "default"],
+    features = ["default"],
 )
 
 cargo_target(
@@ -210,8 +135,7 @@ cargo_target(
     source = "tests/multi_dialect_seams_proptest.rs",
     named_deps = _deps_cleanroom_sql_suite,
     test_inputs = glob(["tests/multi_dialect_seams_proptest/**/*.rs"]),
-    features = ["compiler-bridge", "default"],
-    labels = ["portia_has_ignored_cases"],
+    features = ["default"],
 )
 
 cargo_target(
@@ -222,7 +146,7 @@ cargo_target(
     source = "tests/multi_dialect_write_closure_and_ledger_suite.rs",
     named_deps = _deps_cleanroom_sql_suite,
     test_inputs = glob(["tests/multi_dialect_write_closure_and_ledger_suite/**/*.rs"]),
-    features = ["compiler-bridge", "default"],
+    features = ["default"],
     labels = ["portia_live_docker_probe"],
 )
 
@@ -234,7 +158,7 @@ cargo_target(
     source = "tests/proptest_episode_sql_seam.rs",
     named_deps = _deps_cleanroom_sql_suite,
     test_inputs = glob(["tests/proptest_episode_sql_seam/**/*.rs"]),
-    features = ["compiler-bridge", "default"],
+    features = ["default"],
 )
 
 cargo_target(
@@ -245,7 +169,7 @@ cargo_target(
     source = "tests/proptest_lark_binder_sqlite_seam.rs",
     named_deps = _deps_cleanroom_sql_suite,
     test_inputs = glob(["tests/proptest_lark_binder_sqlite_seam/**/*.rs"]),
-    features = ["compiler-bridge", "default"],
+    features = ["default"],
 )
 
 cargo_target(
@@ -259,7 +183,7 @@ cargo_target(
         "tests/public_api/bound_sql.rs",
         "tests/public_api/mod.rs",
     ],
-    features = ["compiler-bridge", "default"],
+    features = ["default"],
 )
 
 cargo_target(
@@ -273,7 +197,7 @@ cargo_target(
         "tests/typed_numeric/mod.rs",
         "tests/typed_numeric/select_scoping.rs",
     ],
-    features = ["compiler-bridge", "default"],
+    features = ["default"],
 )
 
 _deps_unit_tests = {
@@ -286,15 +210,12 @@ _deps_unit_tests = {
     "llguidance": "third_party//:llguidance",
     "memchr": "third_party//:memchr",
     "percent_encoding": "third_party//:percent-encoding",
-    "portia_arch": "//crates/compiler/portia-arch:portia-arch_workspace",
-    "portia_compiler": "//crates/compiler/portia-compiler:portia-compiler_workspace",
     "portia_core": "//crates/foundation/portia-core:portia-core_workspace",
     "portia_runtime": "//crates/runtime/portia-runtime:portia-runtime_workspace",
     "portia_sql_types": "//crates/foundation/portia-sql-types:portia-sql-types_workspace",
     "proptest": "third_party//:proptest",
     "recursion": "third_party//:recursion",
     "safetensors": "third_party//:safetensors",
-    "safetensors_surgeon": "//crates/foundation/safetensors-surgeon:safetensors-surgeon",
     "sea_schema": "third_party//:sea-schema",
     "serde": "third_party//:serde",
     "serde_json": "third_party//:serde_json",
@@ -303,7 +224,6 @@ _deps_unit_tests = {
     "sqlx": "third_party//:sqlx",
     "tempfile": "third_party//:tempfile",
     "thiserror": "third_party//:thiserror",
-    "tokenizers": "third_party//:tokenizers",
     "tokio": "third_party//:tokio",
     "url": "third_party//:url",
 }
@@ -315,8 +235,7 @@ cargo_target(
     crate = "portia_sql",
     source = "src/lib.rs",
     named_deps = _deps_unit_tests,
-    features = ["compiler-bridge", "default"],
-    labels = ["portia_has_ignored_cases"],
+    features = ["default"],
 )
 
 cargo_target(
@@ -327,5 +246,5 @@ cargo_target(
     source = "tests/v2_lark_bpe_straddle_suite.rs",
     named_deps = _deps_cleanroom_sql_suite,
     test_inputs = glob(["tests/v2_lark_bpe_straddle_suite/**/*.rs"]),
-    features = ["compiler-bridge", "default"],
+    features = ["default"],
 )

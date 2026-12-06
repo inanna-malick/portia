@@ -2,7 +2,7 @@
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use portia_core::{ModelFamily, ModelSourceSpec, QwenScaleBand};
-use portia_sql::recipes::{elaborate_sql_scale_circuit_plan, LoweredSqlCircuitPlan};
+use portia_sql_recipes::{elaborate_sql_scale_circuit_plan, LoweredSqlCircuitPlan};
 use portia_sql::{DbTarget, SqlxMultiDbBackend};
 use std::fs;
 use std::io::ErrorKind;
@@ -109,7 +109,7 @@ pub(crate) fn plan_for_model(
         });
     let dir = match local_dir {
         Some(dir) => dir.to_owned(),
-        None => portia_sql::recipes::SqlRecipeSnapshot::cache_dir(&id)?,
+        None => portia_sql_recipes::SqlRecipeSnapshot::cache_dir(&id)?,
     };
     let config =
         portia_compiler::QwenCheckpointConfig::from_checkpoint_dir(&dir).with_context(|| {
@@ -150,7 +150,7 @@ pub(crate) fn plan_for_model(
             "snapshot geometry does not match {id}; {COMPILE_MODEL_HELP}"
         );
     }
-    let checkpoint = portia_sql::recipes::SqlRecipeSnapshot::open_config(&dir, Some(&id), config)?;
+    let checkpoint = portia_sql_recipes::SqlRecipeSnapshot::open_config(&dir, Some(&id), config)?;
     let config = &checkpoint.config;
     let tokenizer_path = checkpoint.directory.join("tokenizer.json");
     let plan = elaborate_sql_scale_circuit_plan(

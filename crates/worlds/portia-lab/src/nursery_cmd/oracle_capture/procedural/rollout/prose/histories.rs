@@ -9,7 +9,7 @@ use portia_compiler::cartridge_compile::gpu_fit::{
 use portia_compiler::lowering::CaptureHistory;
 use portia_core::{PenOwner, relay::RelayPhase};
 use portia_runtime::EpisodeSpanKind;
-use portia_sql::recipes::{LoweredSqlCircuitPlan, SqlMeasurementDuty};
+use portia_sql_recipes::{LoweredSqlCircuitPlan, SqlMeasurementDuty};
 
 #[derive(Default)]
 pub(in crate::nursery_cmd::oracle_capture) struct Rows {

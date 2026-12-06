@@ -66,7 +66,7 @@ fn capture_export_checks_raw_and_logical_sidecar_receipts() {
     capture["lowered_circuit_plan"] = serde_json::to_value(bound).unwrap();
     assert!(read(&capture).is_ok());
     // The original worker bytes and its activation archive suffice for recorded export after a move.
-    let bytes = include_bytes!("../../tests/fixtures/sql_recipe_tokenizer.json");
+    let bytes = include_bytes!("../tests/fixtures/sql_recipe_tokenizer.json");
     let tokenizer_binding = portia_arch::bpe_encoder::TokenizerBinding::publish(&path, bytes).unwrap();
     capture.as_object_mut().unwrap().extend(serde_json::to_value(tokenizer_binding).unwrap().as_object().unwrap().clone());
     std::fs::write(&path, serde_json::to_vec(&capture).unwrap()).unwrap();

@@ -23,6 +23,7 @@ portia-nursery.workspace = true
 portia-runtime.workspace = true
 portia-worlds-extra.workspace = true
 portia-sql = { workspace = true, features = ["default"] }
+portia-sql-recipes.workspace = true
 portia-wsm.workspace = true
 proptest.workspace = true
 reqwest.workspace = true

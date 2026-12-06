@@ -1,4 +1,4 @@
-"""End-to-end Path-B seam test: Rust `portia_sql::recipes` (`portia-cli compile --emit-circuit-plan`)
+"""End-to-end Path-B seam test: Rust `portia_sql_recipes` (`portia-cli compile --emit-circuit-plan`)
 and checkpoint-bound Python capture readers across `Sub1B` (`0.8B`) and `Mid2B` (`2B`)."""
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ def write_recipe_snapshot(directory, family, width, intermediate_size, layers):
                "num_attention_heads": 4, "num_key_value_heads": 2,
                "layer_types": ["full_attention" if i % 4 == 3 else "linear_attention" for i in range(layers)]}
     (directory / "config.json").write_text(json.dumps({"_name_or_path": family, "model_type": "qwen3_5", "text_config": section}))
-    fixture = Path(__file__).resolve().parents[3] / "crates/cartridges/portia-sql/tests/fixtures/sql_recipe_tokenizer.json"
+    fixture = Path(__file__).resolve().parents[3] / "crates/cartridges/portia-sql-recipes/tests/fixtures/sql_recipe_tokenizer.json"
     (directory / "tokenizer.json").write_bytes(fixture.read_bytes())
     (directory / "model.safetensors").write_bytes((8).to_bytes(8, "little") + b"{}      ")
     return json.loads(fixture.read_bytes())["model"]["vocab"]

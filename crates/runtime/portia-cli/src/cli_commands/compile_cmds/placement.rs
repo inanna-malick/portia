@@ -47,7 +47,7 @@ pub(super) fn emit(input: &Path, output: &Path) -> Result<()> {
         let raw = capture
             .lowered_circuit_plan
             .context("missing captured SQL recipe")?;
-        let p: portia_sql::recipes::LoweredSqlCircuitPlan = serde_json::from_str(raw.get())?;
+        let p: portia_sql_recipes::LoweredSqlCircuitPlan = serde_json::from_str(raw.get())?;
         request(
             &p.circuit,
             p.topology(),

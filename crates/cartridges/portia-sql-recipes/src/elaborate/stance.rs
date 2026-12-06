@@ -16,7 +16,7 @@ pub struct SqlStanceRecipe {
     pub motor: MarginAssistPlan,
     /// Physical pre-MLP rail layer for each proportional motor occurrence.
     #[serde(default)]
-    pub(in crate::recipes) motor_rails: BTreeMap<String, LayerIndex>,
+    pub(in crate) motor_rails: BTreeMap<String, LayerIndex>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking_close: Option<TokenId>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -168,7 +168,7 @@ impl SqlStanceRecipe {
         Ok(Some(recipe))
     }
 
-    pub(in crate::recipes) fn verify_tokens(
+    pub(in crate) fn verify_tokens(
         &self,
         tokenizer: &tokenizers::Tokenizer,
     ) -> Result<(), V2CompilerError> {

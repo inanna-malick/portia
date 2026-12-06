@@ -10,8 +10,6 @@ pub use portia_sql_types::{
     CanonicalF64, ProjectionMatch, ResultPayload, ResultPayloadError, ResultRowObject,
     ResultRowSource, ResultWireCommit, TypedRelation,
 };
-#[cfg(feature = "compiler-bridge")]
-pub mod recipes;
 pub mod schema;
 pub mod schema_normalizer;
 pub mod session;

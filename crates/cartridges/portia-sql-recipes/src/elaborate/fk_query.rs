@@ -2,7 +2,7 @@
 //! paired with [`NoPe16Codebook`] / `NopeRelationalBridge`.
 
 use portia_compiler::discovery::gqa_bus::{
-    EpistemicAxis, EpistemicProjection, GqaPointerLayer, IntoEpistemicProjection, NoPe16Codebook,
+    EpistemicAxis, EpistemicProjection, GqaPointerLayer, NoPe16Codebook,
 };
 use portia_compiler::numerics::{dot_f64, l2_norm, normalize_unit_vec, rms_norm_slice, StateMatrix};
 use portia_compiler::V2CompilerError;

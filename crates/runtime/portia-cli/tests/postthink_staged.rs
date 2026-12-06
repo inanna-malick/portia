@@ -137,8 +137,8 @@ fn scorecard_compile(mut cmd: Command, output: &Path) -> Result<Value> {
 }
 
 fn write_plan(capture: &Path, dir: &Path) -> Result<(PathBuf, CaptureHistory)> {
-    let source = portia_sql::recipes::read_sql_capture(capture)?;
-    let original: portia_sql::recipes::LoweredSqlCircuitPlan = serde_json::from_str(
+    let source = portia_sql_recipes::read_sql_capture(capture)?;
+    let original: portia_sql_recipes::LoweredSqlCircuitPlan = serde_json::from_str(
         source
             .lowered_circuit_plan
             .as_ref()
@@ -513,7 +513,7 @@ fn verify_unmodified_recipe(
                 .context("missing Read operand")?,
         )
         .context("missing measured Read rows")?;
-    let source = portia_sql::recipes::read_sql_capture(source)?;
+    let source = portia_sql_recipes::read_sql_capture(source)?;
     let (_, labels) = source
         .fit_evidence
         .sql_stage(rule)?
@@ -848,8 +848,8 @@ fn unmodified_postthink_sql_harvest_exports_and_loads_fitted_router() -> Result<
         .as_ref()
         .context("missing normal SQL fit receipt")?;
     ensure!(compilation.mode == CompilationMode::WindTunnelRapid);
-    let source = portia_sql::recipes::read_sql_capture(&capture)?;
-    let plan: portia_sql::recipes::LoweredSqlCircuitPlan = serde_json::from_str(
+    let source = portia_sql_recipes::read_sql_capture(&capture)?;
+    let plan: portia_sql_recipes::LoweredSqlCircuitPlan = serde_json::from_str(
         source
             .lowered_circuit_plan
             .as_ref()

@@ -5,7 +5,7 @@ use portia_compiler::cartridge_compile::gpu_fit::{
     EvidenceFold, EvidenceRole, EvidenceRow, FitEvidence, FitProgram, FitReceiver,
     PhysicalFitHistories, SemanticControlHistories, SemanticTwin,
 };
-use portia_sql::recipes::{ClipboardPulse, LoweredSqlCircuitPlan, SqlMeasurementDuty};
+use portia_sql_recipes::{ClipboardPulse, LoweredSqlCircuitPlan, SqlMeasurementDuty};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Trusted physical decisions and the actual ordinal of each event on their tape.

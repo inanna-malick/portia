@@ -25,7 +25,7 @@ fn operation(
     }
 }
 
-pub(in crate::recipes) fn sql_fit_program(
+pub(in crate) fn sql_fit_program(
     recipe: &SqlRecipe,
     require_all_leaves: bool,
 ) -> Result<FitProgram, V2CompilerError> {
@@ -209,7 +209,7 @@ pub(in crate::recipes) fn sql_fit_program(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::recipes::tests::test_plan;
+    use crate::tests::test_plan;
     use portia_compiler::lowering::online::OnlineLayout;
     use portia_compiler::wire::fitting::CompilationMode;
     use portia_core::domain::epistemic::{CognitiveHabit, ThinkingSubcone};

@@ -4,7 +4,7 @@ use anyhow::{ensure, Context, Result};
 use portia_compiler::cartridge_compile::gpu_fit::{
     EvidenceRole, EvidenceRow, FitEvidence, FitKernel, TensorFile,
 };
-use portia_sql::recipes::{LoweredSqlCircuitPlan, SqlMeasurementDuty};
+use portia_sql_recipes::{LoweredSqlCircuitPlan, SqlMeasurementDuty};
 use safetensors::{tensor::TensorView, Dtype};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -1019,7 +1019,7 @@ mod thinking_subcone_rebind_tests {
         let topology = PlanTopologyWitness::from_checkpoint_config(compat, &qwen_cfg);
         let backend = tokenizers::Tokenizer::from_bytes(&cap_tok.bytes).map_err(anyhow::Error::msg)?;
         let target_layer = 6usize;
-        let mut plan = portia_sql::recipes::elaborate_sql_scale_circuit_plan(
+        let mut plan = portia_sql_recipes::elaborate_sql_scale_circuit_plan(
             &backend,
             &topology,
             (&qwen_cfg).into(),
@@ -1507,7 +1507,7 @@ mod thinking_subcone_rebind_tests {
         )?;
         assert_eq!(rcpt.target_layer, 6);
 
-        let (hydrated_spec, rebound_plan) = portia_sql::recipes::read_sql_fit_capture(
+        let (hydrated_spec, rebound_plan) = portia_sql_recipes::read_sql_fit_capture(
             &rebound_full,
             Some(&ckpt_dir),
             portia_compiler::wire::fitting::CompilationMode::WindTunnelRapid,
@@ -1607,7 +1607,7 @@ mod thinking_subcone_rebind_tests {
         let sparse_dir = tmp.path().join("sparse");
         std::fs::create_dir_all(&sparse_dir)?;
         let (source_sparse, _) = build_two_world_bundle(&sparse_dir, &ckpt_dir, &cap_tok, false)?;
-        let (sparse_spec, sparse_plan) = portia_sql::recipes::read_sql_fit_capture(
+        let (sparse_spec, sparse_plan) = portia_sql_recipes::read_sql_fit_capture(
             &source_sparse,
             Some(&ckpt_dir),
             portia_compiler::wire::fitting::CompilationMode::WindTunnelRapid,

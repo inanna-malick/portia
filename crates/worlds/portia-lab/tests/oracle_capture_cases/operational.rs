@@ -322,8 +322,8 @@ fn assert_capture(
     trees: &[ScenarioBranchTree; 2],
 ) {
     let capture: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-    let source = portia_sql::recipes::read_sql_capture(path).unwrap();
-    let plan: portia_sql::recipes::LoweredSqlCircuitPlan =
+    let source = portia_sql_recipes::read_sql_capture(path).unwrap();
+    let plan: portia_sql_recipes::LoweredSqlCircuitPlan =
         serde_json::from_str(source.lowered_circuit_plan.as_ref().unwrap().get()).unwrap();
     let target = plan.target_layer;
     let obligations = source.obligations.as_ref().unwrap();
@@ -1142,7 +1142,7 @@ pub(super) fn assert_diagnostic_capture_rejected_by_release_sealed(path: &std::p
         wire::fitting::CompilationMode,
     };
     let bytes = std::fs::read(path).unwrap();
-    let parsed = portia_sql::recipes::ParsedSqlFitCapture::parse(path, &bytes).unwrap();
+    let parsed = portia_sql_recipes::ParsedSqlFitCapture::parse(path, &bytes).unwrap();
     assert_eq!(parsed.spec().status, CaptureStatus::DiagnosticActivations);
     let reasons = parsed
         .spec()

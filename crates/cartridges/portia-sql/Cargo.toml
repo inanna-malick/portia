@@ -5,16 +5,11 @@ edition.workspace = true
 license-file.workspace = true
 
 [features]
-default = ["compiler-bridge"]
-compiler-bridge = ["dep:portia-arch", "dep:portia-compiler", "dep:tokenizers", "dep:safetensors-surgeon"]
+default = []
 
 [dependencies]
 portia-sql-types = { workspace = true, features = ["sql-parser"] }
 portia-core.workspace = true
-portia-compiler = { workspace = true, optional = true }
-portia-arch = { workspace = true, optional = true }
-tokenizers = { workspace = true, optional = true }
-safetensors-surgeon = { workspace = true, optional = true }
 portia-runtime.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true

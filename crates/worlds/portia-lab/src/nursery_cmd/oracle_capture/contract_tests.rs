@@ -274,7 +274,7 @@ fn starter_readout_uses_checkpoint_tokens_and_rejects_multi_token_starters() {
         b"<eos>",
     )
     .unwrap();
-    let mut starter = portia_sql::recipes::StepZeroObligationDiodeSpec {
+    let mut starter = portia_sql_recipes::StepZeroObligationDiodeSpec {
         promote_starter: " Ins".into(),
         suppress_starters: vec![" Check".into(), " I".into()],
         suppress_weight: 0.85,
@@ -874,7 +874,7 @@ fn operational_ask_supervision_requires_the_disclosed_cell_and_relevant_question
 }
 
 
-pub(super) fn test_plan(family: &str, target: usize, style: portia_core::QwenTurnWireStyle) -> portia_sql::recipes::LoweredSqlCircuitPlan {
+pub(super) fn test_plan(family: &str, target: usize, style: portia_core::QwenTurnWireStyle) -> portia_sql_recipes::LoweredSqlCircuitPlan {
     use portia_core::{CheckpointCompatibilityKey, ComputeDtype, LayerAttentionKind};
     let topology = portia_compiler::ir::PlanTopologyWitness {
         compatibility: CheckpointCompatibilityKey::new(family, &"1".repeat(64), &"2".repeat(64), ComputeDtype::Float32, None).unwrap(),
@@ -882,8 +882,8 @@ pub(super) fn test_plan(family: &str, target: usize, style: portia_core::QwenTur
         tie_word_embeddings: false, passthrough_rotary_dim: 4,
         rmsnorm_convention: Default::default(), query_layout: Default::default(),
     };
-    let tokenizer = portia_sql::recipes::load_sql_tokenizer(
-        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../cartridges/portia-sql/tests/fixtures/sql_recipe_tokenizer.json"),
+    let tokenizer = portia_sql_recipes::load_sql_tokenizer(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../cartridges/portia-sql-recipes/tests/fixtures/sql_recipe_tokenizer.json"),
     ).unwrap();
-    portia_sql::recipes::elaborate_sql_scale_circuit_plan(&tokenizer, &topology, portia_sql::recipes::SqlRecipeHardware{d_model:1024,gqa:portia_arch::qwen_config::GroupedQueryHeads::try_new(4,2),head_dim:128}, None, target, None, style).unwrap()
+    portia_sql_recipes::elaborate_sql_scale_circuit_plan(&tokenizer, &topology, portia_sql_recipes::SqlRecipeHardware{d_model:1024,gqa:portia_arch::qwen_config::GroupedQueryHeads::try_new(4,2),head_dim:128}, None, target, None, style).unwrap()
 }

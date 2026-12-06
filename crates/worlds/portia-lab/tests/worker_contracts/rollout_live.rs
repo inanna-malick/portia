@@ -224,7 +224,7 @@ fn recorded_entry(
     .collect()
 }
 
-fn test_plan(family: &str, target: usize, style: portia_core::QwenTurnWireStyle) -> portia_sql::recipes::LoweredSqlCircuitPlan {
+fn test_plan(family: &str, target: usize, style: portia_core::QwenTurnWireStyle) -> portia_sql_recipes::LoweredSqlCircuitPlan {
     use portia_core::{CheckpointCompatibilityKey, ComputeDtype, LayerAttentionKind};
     let topology = portia_compiler::ir::PlanTopologyWitness {
         compatibility: CheckpointCompatibilityKey::new(family, &"1".repeat(64), &"2".repeat(64), ComputeDtype::Float32, None).unwrap(),
@@ -232,10 +232,10 @@ fn test_plan(family: &str, target: usize, style: portia_core::QwenTurnWireStyle)
         tie_word_embeddings: false, passthrough_rotary_dim: 4,
         rmsnorm_convention: Default::default(), query_layout: Default::default(),
     };
-    let tokenizer = portia_sql::recipes::load_sql_tokenizer(
-        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../cartridges/portia-sql/tests/fixtures/sql_recipe_tokenizer.json"),
+    let tokenizer = portia_sql_recipes::load_sql_tokenizer(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../cartridges/portia-sql-recipes/tests/fixtures/sql_recipe_tokenizer.json"),
     ).unwrap();
-    portia_sql::recipes::elaborate_sql_scale_circuit_plan(&tokenizer, &topology, portia_sql::recipes::SqlRecipeHardware{d_model:1024,gqa:portia_arch::qwen_config::GroupedQueryHeads::try_new(4,2),head_dim:128}, None, target, None, style).unwrap()
+    portia_sql_recipes::elaborate_sql_scale_circuit_plan(&tokenizer, &topology, portia_sql_recipes::SqlRecipeHardware{d_model:1024,gqa:portia_arch::qwen_config::GroupedQueryHeads::try_new(4,2),head_dim:128}, None, target, None, style).unwrap()
 }
 #[path = "rollout_live/payload.rs"]
 mod payload;

@@ -210,7 +210,7 @@ fn prepare_for_stage(
             replay.and_then(|source| source.layout),
         );
     }
-    let (mut spec, plan) = portia_sql::recipes::read_sql_fit_capture(path, installed, mode)?;
+    let (mut spec, plan) = portia_sql_recipes::read_sql_fit_capture(path, installed, mode)?;
     if let Some(source) = replay {
         spec.fit_evidence.stage_replay = Some(source.archive.clone());
     }
@@ -266,7 +266,7 @@ fn realize_native(input:&Path,capture:FitCapture<'_>,prepared:&PreparedFit,insta
         sql.realize_native(prepared, installed)?
     } else if capture.category().is_some() {
         portia_compiler::cartridge_compile::category_v2::realize_native_groups(input,prepared,&prepared.native_groups,installed)?
-    } else {portia_sql::recipes::realize_sql_native_groups(input,prepared,&prepared.native_groups,installed)?};
+    } else {portia_sql_recipes::realize_sql_native_groups(input,prepared,&prepared.native_groups,installed)?};
     Ok(Some(candidate))
 }
 
@@ -301,11 +301,11 @@ pub(super) fn compile(input: &Path, out: &Path, args: &FitArgs, mode: FitMode, r
         .with_context(|| format!("failed reading compile input {}", input.display()))?;
     let envelope: CaptureEnvelope<'_> = serde_json::from_slice(&source)
         .with_context(|| format!("failed parsing compile input JSON {}", input.display()))?;
-    let sql = envelope.sql().then(|| portia_sql::recipes::ParsedSqlFitCapture::parse(input, &source)).transpose()?;
+    let sql = envelope.sql().then(|| portia_sql_recipes::ParsedSqlFitCapture::parse(input, &source)).transpose()?;
     if read_only {
         let standalone;
         let spec = if let Some(sql) = &sql { sql.spec() } else {
-            standalone = portia_sql::recipes::read_sql_capture(input)?;
+            standalone = portia_sql_recipes::read_sql_capture(input)?;
             &standalone
         };
         ensure!(spec.obligations.as_ref().is_some_and(|obs| obs.iter().all(|ob| ob.expected_mode!=Some(portia_core::Mode::Write))), "read-only publication requires a captured SQL plan with write obligations excluded");

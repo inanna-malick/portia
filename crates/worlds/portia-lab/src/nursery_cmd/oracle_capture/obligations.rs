@@ -7,7 +7,7 @@ use anyhow::{bail, Result};
 use portia_compiler::cartridge_compile::{
     MountTarget, PipeSlotObligationSpec, SlotRange, TokenReadoutContrastSpec,
 };
-use portia_sql::recipes::LoweredSqlCircuitPlan;
+use portia_sql_recipes::LoweredSqlCircuitPlan;
 use lark_bpe_proptest::TokenizerHarness;
 use portia_core::{CartridgeBank, LayerIndex, Mode, MountPolicy, TokenId};
 use portia_nursery::procedural_sql::InteractionChannel;
@@ -303,7 +303,7 @@ fn build_payload_suppress_tokens(
 
 pub(in crate::nursery_cmd) fn resolve_starter_contrast(
     tokenizer: &TokenizerHarness,
-    starter: &portia_sql::recipes::StepZeroObligationDiodeSpec,
+    starter: &portia_sql_recipes::StepZeroObligationDiodeSpec,
 ) -> Result<TokenReadoutContrastSpec> {
     let first_token = |word: &str| -> Result<TokenId> {
         let ids = tokenizer.tokenize_str(word);

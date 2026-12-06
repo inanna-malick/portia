@@ -27,7 +27,7 @@ use portia_compiler::{
 use portia_core::{Mode, ModelFamily, QwenTurnWireStyle, TokenId};
 use portia_nursery::InteractionChannel;
 use portia_runtime::{hash_local_file_sha256, CaptureBoundary, EpisodeSpanKind};
-use portia_sql::recipes::{LoweredSqlCircuitPlan, SqlMeasurementDuty};
+use portia_sql_recipes::{LoweredSqlCircuitPlan, SqlMeasurementDuty};
 use portia_sql_types::EpistemicRuleTag;
 use sha2::{Digest, Sha256};
 use std::{
@@ -551,7 +551,7 @@ pub fn rebind_oracle_capture_bundle(
     let backend =
         tokenizers::Tokenizer::from_bytes(&capture_tokenizer.bytes).map_err(anyhow::Error::msg)?;
     let wire_style = QwenTurnWireStyle::PostThinkDirect;
-    let mut new_plan = portia_sql::recipes::elaborate_sql_scale_circuit_plan(
+    let mut new_plan = portia_sql_recipes::elaborate_sql_scale_circuit_plan(
         &backend,
         &topology,
         (&qwen_cfg).into(),

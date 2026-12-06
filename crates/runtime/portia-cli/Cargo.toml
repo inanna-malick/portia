@@ -16,6 +16,7 @@ portia-compiler-inkling.workspace = true
 portia-garak.workspace = true
 portia-runtime.workspace = true
 portia-sql = { workspace = true, features = ["default"] }
+portia-sql-recipes.workspace = true
 portia-rpc.workspace = true
 portia-tui = { workspace = true, optional = true }
 safetensors-surgeon.workspace = true

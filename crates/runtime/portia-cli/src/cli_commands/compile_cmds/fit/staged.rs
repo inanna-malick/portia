@@ -65,7 +65,7 @@ pub(super) fn layout(
             opts.placement_measurements.as_ref(),
         )?);
     }
-    let (spec, plan) = portia_sql::recipes::read_sql_fit_capture(input, installed, mode)?;
+    let (spec, plan) = portia_sql_recipes::read_sql_fit_capture(input, installed, mode)?;
     if spec.fit_evidence.physical_histories.is_empty() {
         return Ok(None);
     }

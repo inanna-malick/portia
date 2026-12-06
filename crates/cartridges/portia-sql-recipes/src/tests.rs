@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) fn test_tokenizer() -> tokenizers::Tokenizer {
-    tokenizers::Tokenizer::from_bytes(include_bytes!("../../tests/fixtures/sql_recipe_tokenizer.json")).unwrap()
+    tokenizers::Tokenizer::from_bytes(include_bytes!("../tests/fixtures/sql_recipe_tokenizer.json")).unwrap()
 }
 
 pub(super) fn test_plan(family: Option<&str>, d_model: usize, aux: Option<usize>, target: usize, overlay: Option<ScaleTierOverlay>) -> Result<LoweredSqlCircuitPlan, V2CompilerError> {
@@ -329,7 +329,7 @@ fn post_think_recipe_and_export_preserve_plan_and_abstain_ledge() {
     let out_path = tmp.path().join("postthink_plan.json");
     // A valid empty safetensors file binds this offline fixture's weight metadata.
     std::fs::write(tmp.path().join("model.safetensors"), [8, 0, 0, 0, 0, 0, 0, 0, b'{', b'}', 32, 32, 32, 32, 32, 32]).unwrap();
-    std::fs::write(tmp.path().join("tokenizer.json"),include_bytes!("../../tests/fixtures/sql_recipe_tokenizer.json")).unwrap();
+    std::fs::write(tmp.path().join("tokenizer.json"),include_bytes!("../tests/fixtures/sql_recipe_tokenizer.json")).unwrap();
     let config = serde_json::json!({"_name_or_path":"custom/local-postthink-4b","model_type":"qwen3","dtype":"float32","hidden_size":8,"intermediate_size":16,"num_hidden_layers":32,"head_dim":8,"num_attention_heads":1,"num_key_value_heads":1,"rms_norm_eps":0.000001,"rope_theta":10000.0});
     std::fs::write(tmp.path().join("config.json"), config.to_string()).unwrap();
     let cap_json = serde_json::json!({
@@ -538,7 +538,7 @@ fn probe_closer_is_omitted_and_mode_payload_probe_routes_base_passthrough() {
 
 #[test]
 fn result_fork_uses_the_first_divergent_native_token_and_its_byte_interval() {
-    let source: serde_json::Value = serde_json::from_slice(include_bytes!("../../tests/fixtures/sql_recipe_tokenizer.json")).unwrap();
+    let source: serde_json::Value = serde_json::from_slice(include_bytes!("../tests/fixtures/sql_recipe_tokenizer.json")).unwrap();
     for (extra, expected_offset) in [(vec!["RETURN rows", "RETURN empty"],0usize), (vec!["R","ETURN"],2)] {
         let mut spec = source.clone();
         if expected_offset == 2 {

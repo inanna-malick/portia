@@ -149,6 +149,7 @@ cargo_target(
         "//crates/runtime/portia-runtime:hygiene_sources",
         "//crates/runtime/portia-sandbox:hygiene_sources",
         "//crates/cartridges/portia-sql:hygiene_sources",
+        "//crates/cartridges/portia-sql-recipes:hygiene_sources",
         "//crates/foundation/portia-sql-types:hygiene_sources",
         "//crates/compiler/portia-tensor-vm:hygiene_sources",
         "//crates/runtime/portia-tui:hygiene_sources",

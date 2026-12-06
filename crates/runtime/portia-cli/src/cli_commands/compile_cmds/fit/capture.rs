@@ -13,7 +13,7 @@ use portia_compiler::{
     ir::lowered_plan::CIRCUIT_PLAN_V2_SCHEMA_VERSION,
     wire::fitting::CompilationMode,
 };
-use portia_sql::recipes::{LoweredSqlCircuitPlan, SqlPlanDomain};
+use portia_sql_recipes::{LoweredSqlCircuitPlan, SqlPlanDomain};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};

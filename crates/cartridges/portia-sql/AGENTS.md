@@ -1,6 +1,6 @@
 # portia-sql
 
-This crate owns dialect-aware SQL masks, binding and execution on SQLite, PostgreSQL and MySQL. A live session specializes its grammar from the facts already disclosed to the model. The optional compiler bridge lowers schema-independent steering recipes for the checkpoint and wire framing selected by the operator.
+This crate owns dialect-aware SQL masks, binding and execution on SQLite, PostgreSQL and MySQL. A live session specializes its grammar from the facts already disclosed to the model. Schema-independent steering recipes for a checkpoint and wire framing live in the sibling [portia-sql-recipes](../portia-sql-recipes/AGENTS.md) crate.
 
 ## Where to investigate
 
@@ -9,7 +9,7 @@ This crate owns dialect-aware SQL masks, binding and execution on SQLite, Postgr
 | A legal token disappears or an out-of-scope qualifier survives after a JOIN | `src/grammar_trie/cartridge/span_grammar.rs` selects the live tier. `src/grammar_trie/lark/dml_builder.rs` dispatches by disclosed relation count. `select_scoping/` implements the source and expression rules. | `wide_post_from_`, `wide_using_paths_` and `tests/v2_lark_bpe_straddle_suite.rs` |
 | The mask accepts a query but its reference, type or mutation target is wrong | `src/bound_sql/` resolves the parsed AST against the dialect and visible schemas. `src/backend/discovery/` supplies the catalog types. | `tests/proptest_lark_binder_sqlite_seam.rs` and `tests/multi_dialect_seams_proptest.rs` |
 | A mode, permission, cursor or transaction fact changes unexpectedly | `src/session/sql_session/epoch_state.rs` constructs the live cartridge. Inspect the matching action in `sql_session/`, `src/session/observation/` and `src/backend/execution/`. | `src/session/tests/driver/`, `src/session/tests/stateful_proptest/` and `tests/multi_dialect_write_closure_and_ledger_suite.rs` |
-| A fitted receiver is absent, armed on the wrong bank or lacks a guard measurement | `src/recipes/elaborate/` authors the circuit and duties. `src/recipes/adapter.rs` and `export.rs` bind allocations and capture evidence. The lab supplies the signed worlds and the compiler verifies the fitted release. | `bounded_placement_follows_scoped_twin_readers_and_bank_specific_motors` and the public staged payload fixture below |
+| A fitted receiver is absent, armed on the wrong bank or lacks a guard measurement | [portia-sql-recipes](../portia-sql-recipes/AGENTS.md) authors the circuit, duties, placement and capture evidence. The lab supplies the signed worlds and the compiler verifies the fitted release. | `bounded_placement_follows_scoped_twin_readers_and_bank_specific_motors` and the public staged payload fixture there |
 
 ## SQL masks and query scope
 
@@ -61,19 +61,7 @@ The SQL parse-and-bind path in `src/bound_sql/expr_binder.rs` enforces expressio
 
 ## SQL steering recipes
 
-The default `compiler-bridge` feature exposes `src/recipes/`. Solver-free runtime callers disable default features. `SqlRecipe` combines the shared epistemic circuit with `ModelScaleTier` and `ScaleTierOverlay` under `PostThinkDirect`, mounting ThinkingStance, OrientTrunk, ModePlan and ModePayload in that order with zero `ModePlan` lexical starter mouth-scripting across model scales. `recipes/starter_tokens.rs` resolves structural newline boundaries, the `RETURN rows`/`RETURN empty` divergence offset, DML statement openers and the `ModePayload:Abstain` contrast against the effective checkpoint tokenizer. The router uses `Hold` for typed `Mode::Abstain`; receipt verbs such as `WRITE` are not router labels. `recipes/elaborate/stance.rs` authors the sensor, bank-specific motors and cold-entry thinking brake. Its native clipboard slot tracks dynamic foreign-key restrictions: verified nonempty child reads latch it, verified empty child reads discharge it, and task boundaries clear it. Access comes from the opening socket rather than recurrent clipboard state. `recipes/elaborate/fk_query.rs` synthesizes zero-leak foreign-key RoPE-passthrough query deltas (`k_fk - w_comp - w_prose - w_think`), projects query selectors through `NoPe16Codebook` nullspaces (`ker(W_V U W_U_top)`), and pairs `Provenance` reads with `Boundary` self-inhibition and `Verification` suppression. `measure.rs` maps scoped physical leaves to their native calibration duties, and `fit.rs` declares the required kernel inputs, including `NopeRelationalBridge` (`sql_schema_nope`) and paired sources for transported controls.
-
-`recipes/export.rs` binds physical evidence to the receivers in `LoweredSqlCircuitPlan`. Thinking close and R8a use adiabatic residual rotations on stock checkpoints, and registered pre-MLP rails in `stance.motor_rails` promote motor occurrences to `MarginAssist` at their measured layers while fitting each Orient decision on the recorded OrientTrunk and ThinkingStance bank history. `portia-cli compile --emit-circuit-plan` exposes the authored plan.
-
-Bounded Read/Write payload correction receivers, terminal Ask/Result/Abstain closers and `DampHeadwind` repeat brakes, and terminal `ModePlan` closers are authored directly in `elaborate/mod.rs`. A Read or Write correction uses the first warranted interior divergence where both BPEs were legal on that exact prefix. Fit worlds drive the numerical solve while disjoint Guard worlds supply the preferred-versus-sampled logit margin and off-cursor controls under the deployed bank.
-
-SQL plans with a last reader at layer six or later place the stance brake after the second Full-GQA block and restrict readers to at most four layers between the brake and their last legal site; an early router target without two upstream Full-GQA blocks fails validation. Direct SQL plans omit any `ModePayload:Probe` closer leaf so `ModePayload:Probe` executes with Base passthrough while SQL probes also run through Read.
-
-On gated Qwen geometries where all query gates and value rows would consume the native NoPE carrier budget, `sql_schema_nope` uses a single declared copy head. The symbolic provenance bus retains its declared head set. The native fit and publication protect all value and forbidden rows and every gate when their measured rank leaves enough carrier directions. Only otherwise does protection fall back to the declared copy heads, with off-head leakage reported separately. Publication bounds the incremental bridge write relative to the recorded raw GQA residual on Fit and Guard.
-
-`payload::two_live_stock_read_forks_fit_and_reload_the_warranted_payload_receiver` in the portia-cli `postthink_staged` integration suite exercises a bounded Read receiver. Two procedural stock calibration worlds supply one Fit and one Guard cursor. The fixture calls the public capture and compile paths and reloads the installed bank to compare its native margin with the receipt. For the source-report, checkpoint and tokenizer requirements, see [portia-lab](../../worlds/portia-lab/AGENTS.md).
-
-The SQL fit reader selects one censored/completed thought pair per world for the native runaway headwind. Independent worlds supply background controls in both folds. Rapid can still fit the thought reader and close actuators when the capture has too few worlds for the native brake. The six-layer `placement::six_layer_post_capture_places_retained_stages` test reopens both bank selections on a fresh worker.
+Schema-independent steering recipes live in the sibling [portia-sql-recipes](../portia-sql-recipes/AGENTS.md) crate. This crate stays solver-free and owns masks, binding, execution and session state only.
 
 ## Verification
 

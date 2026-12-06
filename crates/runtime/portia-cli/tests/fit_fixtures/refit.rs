@@ -638,10 +638,10 @@ fn offline_tape_rebind_compiles_end_to_end_hitting_cache_and_forwarding_changed_
     );
     let full_rcpt: Value = serde_json::from_slice(&full_stdout)?;
     ensure!(full_rcpt["target_layer"] == 4 && full_rcpt["reference_trees_acquired"] == 0);
-    let (refreshed_full, _) = portia_sql::recipes::sql_circuit_plan_from_capture_json(
+    let (refreshed_full, _) = portia_sql_recipes::sql_circuit_plan_from_capture_json(
         &rebound_with_sidecar,
         Some(&checkpoint.join("tokenizer.json")),
-        portia_sql::recipes::CaptureRecipeSelection::Refresh,
+        portia_sql_recipes::CaptureRecipeSelection::Refresh,
     )?;
     ensure!(refreshed_full.target_layer == 4);
 
@@ -681,10 +681,10 @@ fn offline_tape_rebind_compiles_end_to_end_hitting_cache_and_forwarding_changed_
     );
     let port_rcpt: Value = serde_json::from_slice(&port_stdout)?;
     ensure!(port_rcpt["target_layer"] == 4 && port_rcpt["reference_trees_acquired"] == 0);
-    let (refreshed_port, _) = portia_sql::recipes::sql_circuit_plan_from_capture_json(
+    let (refreshed_port, _) = portia_sql_recipes::sql_circuit_plan_from_capture_json(
         &portable_rebound,
         Some(&checkpoint.join("tokenizer.json")),
-        portia_sql::recipes::CaptureRecipeSelection::Refresh,
+        portia_sql_recipes::CaptureRecipeSelection::Refresh,
     )?;
     ensure!(refreshed_port.target_layer == 4);
 

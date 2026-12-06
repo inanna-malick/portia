@@ -103,7 +103,7 @@ pub(super) fn install_for_overlay(
     {
         return Ok(None);
     } else {
-        sql = portia_sql::recipes::read_sql_capture(input)?;
+        sql = portia_sql_recipes::read_sql_capture(input)?;
         &sql.fit_evidence
     };
     let Some(original) = &evidence.native_source else {

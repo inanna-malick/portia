@@ -299,7 +299,7 @@ fn procedural_oracle_capture_harvest_records_warranted_rules_and_rejects_undersi
         assert_eq!(ob["layer"], 22);
         assert_eq!(hi - lo, 2);
         assert!((lo..hi).all(|slot| slots.insert(slot)));
-        assert_eq!(ob["theta_rad"].as_f64(), Some(portia_sql::recipes::SQL_ORIENT_MICROTURN_RAD));
+        assert_eq!(ob["theta_rad"].as_f64(), Some(portia_sql_recipes::SQL_ORIENT_MICROTURN_RAD));
         assert_eq!(ob["gate_target"].as_f64(), Some(4.2));
         assert_eq!(ob["gate_neg_target"].as_f64(), Some(-8.3));
     }
@@ -415,17 +415,17 @@ fn procedural_oracle_capture_harvest_records_warranted_rules_and_rejects_undersi
     assert_eq!(rebind_full_rcpt.total_captured_states, receipt.total_captured_states);
     assert_eq!(rebind_full_rcpt.rule_positive_counts, receipt.rule_positive_counts);
     assert_eq!(rebind_full_rcpt.payload_positive_counts, receipt.payload_positive_counts);
-    let (_, full_plan) = portia_sql::recipes::read_sql_fit_capture(
+    let (_, full_plan) = portia_sql_recipes::read_sql_fit_capture(
         &rebound_full,
         Some(&ckpt_dir),
         portia_compiler::wire::fitting::CompilationMode::WindTunnelRapid,
     )
     .expect("read_sql_fit_capture must accept rebound capture at moved target_layer");
     assert_eq!(full_plan.target_layer, 23);
-    let (recorded_plan, _) = portia_sql::recipes::sql_circuit_plan_from_capture_json(
+    let (recorded_plan, _) = portia_sql_recipes::sql_circuit_plan_from_capture_json(
         &rebound_full,
         Some(&ckpt_dir.join("tokenizer.json")),
-        portia_sql::recipes::CaptureRecipeSelection::Recorded,
+        portia_sql_recipes::CaptureRecipeSelection::Recorded,
     )
     .expect("sql_circuit_plan_from_capture_json must accept rebound capture");
     assert_eq!(recorded_plan.target_layer, 23);
@@ -464,7 +464,7 @@ fn procedural_oracle_capture_harvest_records_warranted_rules_and_rejects_undersi
     .unwrap();
     assert!(portable_tensors.keys().any(|k| k.starts_with("geometry.")));
     assert!(!portable_tensors.keys().any(|k| k.starts_with("activations.")));
-    let (portable_spec, portable_plan) = portia_sql::recipes::read_sql_fit_capture(
+    let (portable_spec, portable_plan) = portia_sql_recipes::read_sql_fit_capture(
         &portable_rebound,
         Some(&ckpt_dir),
         portia_compiler::wire::fitting::CompilationMode::WindTunnelRapid,
@@ -476,10 +476,10 @@ fn procedural_oracle_capture_harvest_records_warranted_rules_and_rejects_undersi
     );
     assert_eq!(portable_plan.target_layer, 23);
     assert!(portable_spec.activations.is_empty());
-    let (portable_recorded, _) = portia_sql::recipes::sql_circuit_plan_from_capture_json(
+    let (portable_recorded, _) = portia_sql_recipes::sql_circuit_plan_from_capture_json(
         &portable_rebound,
         Some(&ckpt_dir.join("tokenizer.json")),
-        portia_sql::recipes::CaptureRecipeSelection::Recorded,
+        portia_sql_recipes::CaptureRecipeSelection::Recorded,
     )
     .expect("sql_circuit_plan_from_capture_json must accept portable tape-only capture");
     assert_eq!(portable_recorded.target_layer, 23);

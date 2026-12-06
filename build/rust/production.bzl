@@ -16,6 +16,7 @@ WORKSPACE_BUILD_OUTPUTS = {
     "libportia_runtime.rlib": "//crates/runtime/portia-runtime:portia-runtime[static_pic]",
     "libportia_sandbox.rlib": "//crates/runtime/portia-sandbox:portia-sandbox_for_portia_exo[static_pic]",
     "libportia_sql.rlib": "//crates/cartridges/portia-sql:portia-sql[static_pic]",
+    "libportia_sql_recipes.rlib": "//crates/cartridges/portia-sql-recipes:portia-sql-recipes_for_portia_cli[static_pic]",
     "libportia_sql_types.rlib": "//crates/foundation/portia-sql-types:portia-sql-types_workspace[static_pic]",
     "libportia_tensor_vm.rlib": "//crates/compiler/portia-tensor-vm:portia-tensor-vm[static_pic]",
     "libportia_tui.rlib": "//crates/runtime/portia-tui:portia-tui_for_portia_cli[static_pic]",

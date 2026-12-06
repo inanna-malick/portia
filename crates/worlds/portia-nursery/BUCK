@@ -90,7 +90,7 @@ _deps_portia_nursery_workspace_lab_grammar = {
     "portia_compiler": "//crates/compiler/portia-compiler:portia-compiler_workspace_lab_grammar",
     "portia_core": "//crates/foundation/portia-core:portia-core_workspace",
     "portia_runtime": "//crates/runtime/portia-runtime:portia-runtime_workspace",
-    "portia_sql": "//crates/cartridges/portia-sql:portia-sql_workspace_lab_grammar",
+    "portia_sql": "//crates/cartridges/portia-sql:portia-sql_workspace",
     "portia_sql_types": "//crates/foundation/portia-sql-types:portia-sql-types_workspace",
     "portia_worlds_extra": "//crates/worlds/portia-worlds-extra:portia-worlds-extra_workspace",
     "proptest": "third_party//:proptest",

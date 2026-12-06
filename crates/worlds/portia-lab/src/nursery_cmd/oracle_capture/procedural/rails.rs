@@ -2,7 +2,7 @@
 use anyhow::{ensure, Context, Result};
 use portia_arch::wire::{deployment::InstalledSubstrate, RailConsumerWitness};
 use portia_compiler::cartridge_compile::gpu_fit::{FitEvidence, TensorFile};
-use portia_sql::recipes::{LoweredSqlCircuitPlan, SqlRailReceiver};
+use portia_sql_recipes::{LoweredSqlCircuitPlan, SqlRailReceiver};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{

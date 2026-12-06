@@ -5,7 +5,7 @@ _QWEN = _COMMON + [":qwen_worker"]
 _FIT = _QWEN + [":circuit_gpu_fitter", ":stage_forward_modules"]
 _WORKBENCH = _FIT + [":flight_workbench"]
 _INKLING = _COMMON + [":inkling_worker", ":inkling_lab"]
-_SQL_TOKENIZER = "//crates/cartridges/portia-sql:sql_recipe_tokenizer"
+_SQL_TOKENIZER = "//crates/cartridges/portia-sql-recipes:sql_recipe_tokenizer"
 _PLAN = ["scripts/tests/mech_interp/fixtures/plan.py"]
 _RUST_PLAN = _PLAN + ["scripts/tests/lab_bridge/test_rust_circuit_plan_seam.py"]
 _CLI = ["PORTIA_CLI_BIN"]
@@ -25,7 +25,7 @@ PYTHON_SUITES = {
     "archive": dict(modules = ["test_three_act_220n_archive.py"], deps = [":three_act_archive", ":shipped_cartridges"]),
     "branch_xray": dict(
         modules = ["test_branch_tree_xray.py", "test_xray_telemetry_v3.py"], deps = _WORKBENCH + [
-            ":sql_organ_modules", "//crates/cartridges/portia-sql:recipe_sources",
+            ":sql_organ_modules", "//crates/cartridges/portia-sql-recipes:recipe_sources",
         ],
         files = ["scripts/tests/mech_interp/test_operational_replay.py"],
     ),

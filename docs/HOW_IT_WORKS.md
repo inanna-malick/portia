@@ -4,7 +4,7 @@ Portia uses a raw pretrained Qwen3.5 checkpoint as the decision maker in a state
 
 ## Compile the policy once per checkpoint
 
-The Rust frontend defines the policy in `ir::Circuit`. `SharedEpistemicCore` supplies common decisions, while `ModelScaleTier` selects the layers and adjustments for the checkpoint. The compiler checks stage dependencies with `circuit.capture_plan()`. The CLI can export the resulting `LoweredSqlCircuitPlan` as JSON. [Scale recipe](../crates/cartridges/portia-sql/src/recipes/)
+The Rust frontend defines the policy in `ir::Circuit`. `SharedEpistemicCore` supplies common decisions, while `ModelScaleTier` selects the layers and adjustments for the checkpoint. The compiler checks stage dependencies with `circuit.capture_plan()`. The CLI can export the resulting `LoweredSqlCircuitPlan` as JSON. [Scale recipe](../crates/cartridges/portia-sql-recipes/src/)
 
 The Rust compiler allocates slots, registers fit and guard evidence and requests tensors from the Python fitter. The fitter can whiten within-trajectory midpoints, fit separate regions for each mode and transport an auxiliary-layer signal to the target layer. Rust checks the fitted tensors and evidence before publishing the cartridge manifest. The workbench renders layer-by-token and held-out diagnostics. [Tensor fitter](../scripts/mech_interp/circuit_gpu_fitter/) · [Operator workflow](INTENDED_USAGE_AND_LAB_WORKFLOW.md) · [X-ray workbench](../scripts/portia_mech_interp_workbench.py)
 

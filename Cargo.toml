@@ -35,6 +35,7 @@ portia-tui = { path = "crates/runtime/portia-tui" }
 portia-exo = { path = "crates/cartridges/portia-exo" }
 portia-garak = { path = "crates/cartridges/portia-garak" }
 portia-sql = { path = "crates/cartridges/portia-sql", default-features = false }
+portia-sql-recipes = { path = "crates/cartridges/portia-sql-recipes" }
 portia-exo-lab = { path = "crates/worlds/portia-exo-lab" }
 portia-lab = { path = "crates/worlds/portia-lab" }
 portia-nursery = { path = "crates/worlds/portia-nursery" }

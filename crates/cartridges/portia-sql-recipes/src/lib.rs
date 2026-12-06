@@ -1,5 +1,5 @@
 //! Multi-scale declarative `Circuit` recipe (`SharedEpistemicCore + ModelScaleTier` overlay)
-//! and lowered execution plan (`portia_sql::recipes`).
+//! and lowered execution plan (`portia_sql_recipes`).
 //!
 //! Keeps 100% of Portia's declarative circuit DSL in Rust (`ir::Circuit`: `&`, `>>`, `mounted_on`,
 //! `scoped`, verified via `circuit.capture_plan()`) while exporting a canonical
