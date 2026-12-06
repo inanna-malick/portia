@@ -286,3 +286,26 @@ impl InklingCheckpointConfig {
         Self::from_config_json_str(&raw)
     }
 }
+
+/// Solver-independent 3D `Inkling2Loop` `.safetensors` widen-plan builder contract.
+///
+/// Defined directly from the concrete `export_safetensors/staging.rs` interface so
+/// `portia-compiler-inkling` and `portia-compiler` compile as parallel sibling crates
+/// with zero `portia-compiler -> portia-compiler-inkling` (`Arrow`/`Parquet`) edge,
+/// composed at top-level callers (`portia-cli`).
+pub trait Inkling3dExportPlanner: Send + Sync + std::fmt::Debug {
+    fn build_widen_plan(
+        &self,
+        checkpoint_dir: &Path,
+        cart: &crate::wire::WireSiteCartridgeManifestJson,
+        selected_banks: &std::collections::BTreeSet<portia_core::WireBankKey>,
+        hidden_size: usize,
+        skeleton_safetensors: Option<&Path>,
+        pad_experts_to_multiple: Option<usize>,
+        copy_unmodified_shards: bool,
+    ) -> anyhow::Result<safetensors_surgeon::InklingMoEWidenPlan>;
+
+    fn exo_isa_tokenizer_rewrites(
+        &self,
+    ) -> anyhow::Result<Vec<safetensors_surgeon::inkling::TokenizerTokenRewriteSpec>>;
+}
