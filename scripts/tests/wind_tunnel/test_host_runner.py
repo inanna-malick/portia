@@ -516,7 +516,7 @@ class PreflightAndPipelineTests(unittest.TestCase):
 
             def fake_health(port: int, **_kw: object) -> dict[str, object] | None:
                 if port == 18880 and popen_calls:
-                    return {"status": "ok", "executable_ready": True, "worker_pid": 4000}
+                    return {"status": "ok", "executable_ready": True, "worker_pid": 99_999_999}
                 return None
 
             with (

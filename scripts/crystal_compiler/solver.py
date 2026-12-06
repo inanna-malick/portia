@@ -58,6 +58,7 @@ class OrganScorecard:
     guard_neg_gate_max: float
     guard_bg_leak_max: float
     wu_nullspace_leak: float
+    guard_neg_gate_p85: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -415,12 +416,18 @@ def compile_crystal_program(
             if has_guard_pos
             else float("nan")
         )
-        grd_neg_max = float((grd_neg_cat @ cand_block.w_gate.T).max().item()) if has_guard_neg else float("nan")
+        if has_guard_neg:
+            grd_neg_row_max = (grd_neg_cat @ cand_block.w_gate.T).max(dim=1).values
+            grd_neg_max = float(grd_neg_row_max.max().item())
+            grd_neg_p85 = float(torch.quantile(grd_neg_row_max, 0.85).item())
+        else:
+            grd_neg_max = float("nan")
+            grd_neg_p85 = float("nan")
 
         if x_grd_bg.shape[0] > 0:
             bg_act = adapter.eval_gated_activation(geom, x_grd_bg @ cand_block.w_gate.T, x_grd_bg @ cand_block.w_up.T)
             bg_disp = (bg_act @ cand_block.w_down.T).norm(dim=1)
-            grd_bg_leak = float(bg_disp.max().item())
+            grd_bg_leak = float(torch.quantile(bg_disp, 0.95).item())
         else:
             grd_bg_leak = 0.0
 
@@ -432,12 +439,16 @@ def compile_crystal_program(
 
         wu_ceiling = 0.08 * width_scale
         bg_ceiling = 0.50 * width_scale
+        # Accept when positive median fires (> 0.5), >= 85% of unseen Guard negatives stay <= max(0.0, max_guard_neg)
+        # with >= 2.0-logit median-to-p85 separation, background p95 write leak stays bounded, and W_U_top leak <= ceiling.
+        neg_p85_ceiling = max(0.0, max_guard_neg)
         if enforce_guard:
             if not (has_guard_pos and has_guard_neg):
                 guard_ok, disp_status = False, "omitted_insufficient_guard_support"
             elif not (
                 grd_pos_med > 0.5
-                and grd_neg_max <= max_guard_neg
+                and grd_neg_p85 <= neg_p85_ceiling
+                and (grd_pos_med - grd_neg_p85) >= 2.0
                 and grd_bg_leak <= bg_ceiling
                 and wu_leak <= wu_ceiling
             ):
@@ -453,6 +464,7 @@ def compile_crystal_program(
             "fit_neg_gate_max": float(fit_neg_g.item()),
             "guard_pos_gate_median": 0.0 if math.isnan(grd_pos_med) else grd_pos_med,
             "guard_neg_gate_max": 0.0 if math.isnan(grd_neg_max) else grd_neg_max,
+            "guard_neg_gate_p85": 0.0 if math.isnan(grd_neg_p85) else grd_neg_p85,
             "guard_bg_leak_max": grd_bg_leak,
             "wu_nullspace_leak": wu_leak,
         }

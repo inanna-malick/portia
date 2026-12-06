@@ -83,7 +83,15 @@ def execute_remote_wind_tunnel(
                 wheelhouse_bundle=wheelhouse_bundle,
             )
             if wheelhouse_bundle is None:
-                # Best-effort Triton Gated-DeltaNet (`fla`) install on fresh Colab VMs (~15x Qwen3.5 speedup).
+                # Require `llguidance` for `.lark` BPE decoding + best-effort Triton `fla` (~15x Qwen3.5 speedup).
+                lease.ssh_argv(
+                    [
+                        "sh",
+                        "-c",
+                        "python3 -c 'import llguidance' >/dev/null 2>&1 || python3 -m pip install -q 'llguidance>=1.0.0' && python3 -c 'import llguidance'",
+                    ],
+                    timeout=180.0,
+                )
                 lease.run_colab(
                     "ssh",
                     "-s",

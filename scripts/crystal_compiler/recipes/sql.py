@@ -20,17 +20,23 @@ from ..optics import (
 )
 
 
+def _has_no_circular_wait(tape) -> bool:
+    txt = tape.post_think_span.text if tape.post_think_span is not None else ""
+    return ("\n\nWait" not in txt) and (txt.count("Wait,") < 2)
+
+
 def build_sql_open_crystal_program(*, posture_only: bool = False) -> CircuitProgram:
     """Author the complete Wave-2 SQL Crystal (`Static .safetensors` scar unblends + `Dynamic` phase poise)."""
     # ── 1. 3-Subcone `<think>` Parts Choreography (`ThinkingStance`) ──────────
     # Sub-cone C (τ = ∞ -> Static .safetensors): Universal 2nd+ `\n\nWait` or runaway budget-exhausted `<think>` unblend.
+    clean_natural_think_end = thinking_span().when(require_forced_think=False, pred=_has_no_circular_wait).at(SpanEnd())
     subcone_c_wait_unblend = unblend(
         "thinking_subcone_c_circular_wait_unblend",
         thinking_span().when(
             visibility=("structure_disclosed", "evidence_observed"),
             require_forced_think=True,
         ).at(SpanEnd()),
-        neg_focus=thinking_span().when(require_forced_think=False).at(SpanEnd()),
+        neg_focus=clean_natural_think_end,
         contrast=TokenCloseContrast(),
         bank="ThinkingStance",
         placement=StageBand.LATE_ACTUATOR,
@@ -38,19 +44,23 @@ def build_sql_open_crystal_program(*, posture_only: bool = False) -> CircuitProg
     ) | unblend(
         "thinking_subcone_c_repeat_marker_unblend",
         thinking_span().at(NthRepeatMarker(nth=2, markers=("\n\nWait", "Wait,", "\nWait"))),
-        neg_focus=thinking_span().when(require_forced_think=False).at(SpanEnd()),
+        neg_focus=clean_natural_think_end,
         contrast=TokenCloseContrast(),
         bank="ThinkingStance",
         placement=StageBand.LATE_ACTUATOR,
         angle_rad=0.12,
     )
 
-    # Sub-cone B (`0.0` gain `step_back`): Keep hands completely off mid-`<think>` synthesis once schema is disclosed.
+    # Sub-cone B (`0.0` gain `step_back`): Keep hands completely off clean non-runaway mid-`<think>` synthesis.
     subcone_b_fresh_hands_off = step_back(
         "thinking_subcone_b_fresh_evidence_hands_off",
         thinking_span()
-        .when(visibility=("structure_disclosed", "evidence_observed"))
-        .at(Interior(start_offset=4, end_trim=2, stride=12)),
+        .when(
+            visibility=("structure_disclosed", "evidence_observed"),
+            require_forced_think=False,
+            pred=_has_no_circular_wait,
+        )
+        .at(Interior(start_offset=4, end_trim=12, stride=12)),
         bank="ThinkingStance",
     )
 
