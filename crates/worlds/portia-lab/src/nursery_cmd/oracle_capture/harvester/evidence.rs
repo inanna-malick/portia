@@ -283,6 +283,11 @@ impl OracleDecision {
             && self.rule == EpistemicRuleTag::R1ProbeCatalogInitial && self.expected_mode == Mode::Probe
             && self.epistemic.as_ref().is_some_and(|e| e.coords.visibility == portia_core::domain::epistemic::Visibility::Uninspected)
     }
+    pub(in crate::nursery_cmd::oracle_capture) fn epistemic_visibility(
+        &self,
+    ) -> Option<portia_core::domain::epistemic::Visibility> {
+        self.epistemic.as_ref().map(|e| e.coords.visibility)
+    }
     pub(super) fn is_verified_fk_fork(&self)->Option<bool>{self.fk_child_present}
     pub(super) fn is_verified_read(&self)->bool { self.warranted && self.rule==EpistemicRuleTag::R10ResultAfterVerify }
     pub(super) fn warranted_fk_restriction(&self) -> bool {
@@ -453,7 +458,7 @@ pub struct DecisionEvidence {
     pub candidates: BTreeMap<String, Vec<ObservationArm>>,
 }
 
-pub(super) struct CapturedDecisionRows {
+pub(in crate::nursery_cmd::oracle_capture) struct CapturedDecisionRows {
     pub rows: std::ops::Range<usize>,
     pub presence: Option<ResultRowPresence>,
     pub result_selector: Option<ResultSelector>,
@@ -463,7 +468,7 @@ pub(super) struct CapturedDecisionRows {
 }
 
 impl DecisionEvidence {
-    pub(super) fn record(
+    pub(in crate::nursery_cmd::oracle_capture) fn record(
         &mut self,
         source: TeacherDecision<'_>,
         rule: EpistemicRuleTag,

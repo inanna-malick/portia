@@ -226,6 +226,17 @@ pub(super) fn project_decision_readouts(
                     plan.stance.as_ref().and_then(|s| s.thinking_close),
                     PostThinkPolarity::CloseOverContinuation,
                 ),
+                Some(
+                    SqlMeasurementDuty::PrecommitmentHabit {
+                        habit:
+                            portia_core::domain::epistemic::CognitiveHabit::InspectBeforeCommitting,
+                    }
+                    | SqlMeasurementDuty::ThinkingSubconeSensor { .. }
+                    | SqlMeasurementDuty::ThinkingSubconeHandoff { .. },
+                ) => (
+                    plan.stance.as_ref().and_then(|s| s.thinking_close),
+                    PostThinkPolarity::CloseOverContinuation,
+                ),
                 Some(SqlMeasurementDuty::RunawayThought) => (
                     plan.stance.as_ref().and_then(|s| s.thinking_close),
                     PostThinkPolarity::ContinuationOverClose,

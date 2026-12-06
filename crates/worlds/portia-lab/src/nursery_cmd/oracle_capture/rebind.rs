@@ -952,20 +952,17 @@ pub fn rebind_oracle_capture_bundle(
                 readout_ids.extend(prefix.last().and_then(|span| span.token_ids.last()).copied());
             }
         }
-        for decision in &harvester.evidence.decisions {
-            if !harvester.row_trajectory_ids[decision.router_row].is_multiple_of(2) {
-                continue;
-            }
-            if let Some(emission) = decision
-                .post_think
-                .as_ref()
-                .and_then(|t| t.model_emission.as_ref())
-            {
-                if emission.stop_reason.is_some_and(|why| why.is_censored()) {
-                    readout_ids.extend(emission.token_ids.last().copied());
-                }
-            }
-        }
+        readout_ids.extend(
+            harvester
+                .evidence
+                .tape
+                .fit_thinking_continuation_tokens(
+                    &harvester.evidence.decisions,
+                    &harvester.row_trajectory_ids,
+                    close,
+                    &capture_tokenizer.harness,
+                )?,
+        );
     }
     readout_ids.sort_unstable();
     readout_ids.dedup();

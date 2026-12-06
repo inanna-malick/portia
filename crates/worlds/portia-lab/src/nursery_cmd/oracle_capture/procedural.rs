@@ -117,7 +117,7 @@ pub(in crate::nursery_cmd::oracle_capture) fn fit_evidence_from_worlds(
     evidence.physical_histories.rollout_reports = rollouts.reports.clone();
     evidence.physical_histories.rollout_rows = rollouts.by_row.iter().map(|(&row,(source,_))|(row,source.clone())).collect();
     rollouts.payload.bind(&mut evidence, harvester, &worlds)?;
-    operands::record_native_origins(plan, &mut evidence, decision_evidence, &worlds, rows, pairs, rejected)?;
+    operands::record_native_origins(plan, &mut evidence, decision_evidence, &worlds, rows, pairs, rejected, &harvester.tokenizer)?;
     rollouts.bind_forced_thoughts(plan, &worlds, &mut evidence)?;
     rollouts.prose.bind(plan, &mut evidence, decision_evidence, &worlds, rows, &harvester.tokenizer)?;
     Ok(evidence)

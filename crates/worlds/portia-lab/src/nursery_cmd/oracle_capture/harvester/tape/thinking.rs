@@ -1,13 +1,16 @@
 //! Earliest model-owned Post thought cursors, resolved through the verified token tape.
 use super::super::evidence::OracleDecision;
+use super::native::{CursorEvent, NativeCursorSet};
 use super::{DecisionTape, OperationalTape};
 use anyhow::{ensure, Context, Result};
 use portia_compiler::cartridge_compile::gpu_fit::EvidenceRole;
 use portia_compiler::lowering::CaptureBankSpan;
+use portia_core::domain::epistemic::{CognitiveHabit, ThinkingSubcone, Visibility};
 use portia_core::{CartridgeBank, Mode, TokenId};
 use portia_runtime::EpisodeSpanKind;
 use portia_runtime::calibration::CalibrationThinkingClose;
 use portia_runtime::{CalibrationThinkingTrace, EpisodeWireSpan};
+use portia_sql::recipes::SqlMeasurementDuty;
 
 /// An ordinary BPE can contain both body text and part of a lexical delimiter.
 /// Its prediction is the last cursor before any closing bytes enter the KV.
@@ -256,6 +259,403 @@ impl OperationalTape {
             spans: current.prefix(self, 0)?,
         });
         Ok(out)
+    }
+}
+
+/// Body token count beyond which an uninspected `<think>` span without prior schema
+/// disclosure is classified as prolonged cold speculation rather than a brief scout.
+pub(in crate::nursery_cmd::oracle_capture) const INITIAL_SCOUT_BODY_TOKENS: usize = 24;
+
+/// Non-overlapping byte offsets of `'W'` for `"\n\nWait"` (word-bounded) and `"Wait,"`
+/// (at start-of-body or preceded by ASCII whitespace) inside decoded `<think>` body bytes.
+fn wait_marker_byte_offsets(raw_body: &[u8]) -> Vec<usize> {
+    let mut offsets = Vec::new();
+    let mut i = 0usize;
+    while i < raw_body.len() {
+        if raw_body[i..].starts_with(b"\n\nWait") {
+            let after = i + b"\n\nWait".len();
+            if after == raw_body.len() || !raw_body[after].is_ascii_alphanumeric() {
+                offsets.push(i + 2);
+                i = after;
+                continue;
+            }
+        }
+        if raw_body[i..].starts_with(b"Wait,")
+            && (i == 0 || raw_body[i - 1].is_ascii_whitespace())
+        {
+            offsets.push(i);
+            i += b"Wait,".len();
+            continue;
+        }
+        i += 1;
+    }
+    offsets
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_socket_meta_ident(word: &[u8]) -> bool {
+    matches!(
+        word,
+        b"read_only"
+            | b"read_write"
+            | b"current_date"
+            | b"confirm_writes"
+            | b"yolo_writes"
+            | b"human_colleague"
+            | b"subagent_ipc"
+            | b"show_tables"
+    )
+}
+
+/// Earliest byte offset where an uninspected `<think>` body speculates schema identifiers
+/// (backticked `` `name` `` or `snake_case` table/column tokens) or premature uppercase SQL
+/// query/DML clauses (`SELECT `, `FROM `, `JOIN `, `INSERT INTO `, `DELETE FROM `) before
+/// catalog inspection.
+fn first_uninspected_speculation_byte(raw_body: &[u8]) -> Option<usize> {
+    let mut earliest: Option<usize> = None;
+    let mut note = |pos: usize| {
+        earliest = Some(earliest.map_or(pos, |prev| prev.min(pos)));
+    };
+
+    let mut i = 0usize;
+    while i < raw_body.len() {
+        if raw_body[i] == b'`' {
+            let start = i + 1;
+            let mut end = start;
+            while end < raw_body.len() && is_ident_byte(raw_body[end]) {
+                end += 1;
+            }
+            if end > start && end < raw_body.len() && raw_body[end] == b'`' {
+                note(i);
+                break;
+            }
+        }
+        i += 1;
+    }
+
+    for kw in [
+        &b"SELECT "[..],
+        &b"FROM "[..],
+        &b"JOIN "[..],
+        &b"INSERT INTO "[..],
+        &b"DELETE FROM "[..],
+    ] {
+        let mut pos = 0usize;
+        while pos + kw.len() <= raw_body.len() {
+            if raw_body[pos..].starts_with(kw) && (pos == 0 || !is_ident_byte(raw_body[pos - 1])) {
+                note(pos);
+                break;
+            }
+            pos += 1;
+        }
+    }
+
+    let mut j = 0usize;
+    while j < raw_body.len() {
+        if raw_body[j].is_ascii_alphabetic() && (j == 0 || !is_ident_byte(raw_body[j - 1])) {
+            let start = j;
+            let mut has_underscore = false;
+            let mut valid_snake = true;
+            while j < raw_body.len() && is_ident_byte(raw_body[j]) {
+                if raw_body[j] == b'_' {
+                    has_underscore = true;
+                    if j == start
+                        || j + 1 >= raw_body.len()
+                        || !raw_body[j + 1].is_ascii_alphanumeric()
+                    {
+                        valid_snake = false;
+                    }
+                }
+                j += 1;
+            }
+            if has_underscore && valid_snake {
+                let lower: Vec<u8> = raw_body[start..j]
+                    .iter()
+                    .map(u8::to_ascii_lowercase)
+                    .collect();
+                if !is_socket_meta_ident(&lower) {
+                    note(start);
+                    break;
+                }
+            }
+        } else {
+            j += 1;
+        }
+    }
+
+    earliest
+}
+
+impl OperationalTape {
+    /// Emit 3-subcone `ThinkingStance` cursors (`Sub-cone A` + `InspectBeforeCommitting`,
+    /// `Sub-cone B` `0.0`-gain hands-off guard fold, and `Sub-cone C` circular `\n\nWait`
+    /// handoff) strictly on `turn.turn[0]` (`CartridgeBank::ThinkingStance`).
+    pub(super) fn thinking_subcone_cursors(
+        &self,
+        decision: &OracleDecision,
+        turn: &DecisionTape,
+        trace: &CalibrationThinkingTrace,
+        close: TokenId,
+        tokenizer: &lark_bpe_proptest::TokenizerHarness,
+        out: &mut NativeCursorSet,
+    ) -> Result<()> {
+        use EvidenceRole::{Background as Bg, Negative as Neg, Positive as Pos};
+        use SqlMeasurementDuty as D;
+
+        let span = self
+            .spans
+            .get(turn.turn[0])
+            .context("missing Post thinking span")?;
+        verify_close_provenance(trace, span, Some(close.get()))?;
+        let Some(e) = &trace.model_emission else {
+            return Ok(());
+        };
+        let (Some([lo, hi]), Some(reason)) = (e.span_tokens, e.stop_reason) else {
+            return Ok(());
+        };
+        ensure!(
+            span.requested_bank == CartridgeBank::ThinkingStance
+                && lo > 0
+                && span.token_ids.get(lo..hi) == Some(e.token_ids.as_slice()),
+            "post-think emission differs from worker ThinkingStance span"
+        );
+
+        let lexical_start = match turn.lexical_close_start {
+            Some(start) => Some(start),
+            None => lexical_close_cursor(trace, tokenizer)?,
+        };
+        let included = e.token_ids.last() == Some(&close.get());
+        let atomic = included || reason.token_id() == Some(close.get());
+        ensure!(
+            !e.text.ends_with("</think>") || lexical_start.is_some(),
+            "lexical Post close has no verified token boundary"
+        );
+        let closed = atomic || lexical_start.is_some();
+        let body_end = match lexical_start {
+            Some(start) => start,
+            None if included => hi - 1,
+            None => hi,
+        };
+        ensure!(
+            body_end >= lo && !span.token_ids[lo..body_end].contains(&close.get()),
+            "thinking body range overlaps native close token"
+        );
+        let body_ids = &span.token_ids[lo..body_end];
+        if body_ids.is_empty() {
+            return Ok(());
+        }
+
+        let trie = tokenizer.tok_env().tok_trie();
+        let mut token_byte_starts = Vec::with_capacity(body_ids.len() + 1);
+        let mut raw_body = Vec::new();
+        token_byte_starts.push(0usize);
+        for &id in body_ids {
+            ensure!(
+                (id as usize) < trie.vocab_size(),
+                "invalid BPE token {id} in ThinkingStance body"
+            );
+            raw_body.extend_from_slice(&trie.decode(&[id]));
+            token_byte_starts.push(raw_body.len());
+        }
+        let byte_to_body_token = |byte_pos: usize| -> usize {
+            token_byte_starts
+                .partition_point(|&start| start <= byte_pos)
+                .saturating_sub(1)
+                .min(body_ids.len() - 1)
+        };
+
+        let mut wait_token_offsets: Vec<usize> = wait_marker_byte_offsets(&raw_body)
+            .into_iter()
+            .map(byte_to_body_token)
+            .collect();
+        wait_token_offsets.dedup();
+
+        let ancestry = self.ancestry(Some(turn.history))?;
+        let has_disclosed_obs = ancestry.iter().any(|&i| {
+            self.prefixes[i]
+                .observation
+                .as_ref()
+                .is_some_and(|obs| obs.visibility() != Visibility::Uninspected)
+        });
+        let visibility = decision.epistemic_visibility();
+        let is_uninspected =
+            !has_disclosed_obs && visibility.is_none_or(|v| v == Visibility::Uninspected);
+        let is_disclosed =
+            has_disclosed_obs || visibility.is_some_and(|v| v != Visibility::Uninspected);
+
+        let checked_thinking_prefix = |count: usize| -> Result<Vec<CaptureBankSpan>> {
+            let prefix = self.turn_prefix(turn, 0, count)?;
+            ensure!(
+                prefix
+                    .last()
+                    .is_some_and(|s| s.requested_bank == CartridgeBank::ThinkingStance),
+                "ThinkingStance subcone cursor resolved outside ThinkingStance bank"
+            );
+            Ok(prefix)
+        };
+
+        let subcone_a_duties = [
+            D::PrecommitmentHabit {
+                habit: CognitiveHabit::InspectBeforeCommitting,
+            },
+            D::ThinkingSubconeSensor {
+                subcone: ThinkingSubcone::UninspectedSpeculationToScout,
+            },
+            D::ThinkingSubconeHandoff {
+                subcone: ThinkingSubcone::UninspectedSpeculationToScout,
+            },
+        ];
+        let subcone_c_duties = [
+            D::ThinkingSubconeSensor {
+                subcone: ThinkingSubcone::PostSettlementCircularHandoff,
+            },
+            D::ThinkingSubconeHandoff {
+                subcone: ThinkingSubcone::PostSettlementCircularHandoff,
+            },
+        ];
+
+        // 1. Sub-cone A (`UninspectedSpeculationToScout`) + `InspectBeforeCommitting`:
+        //    `Pos` on `Uninspected` turns where `<think>` hits a wait marker, speculates
+        //    identifiers/SQL clauses, or runs beyond `INITIAL_SCOUT_BODY_TOKENS`;
+        //    `Neg` on post-inspection turns where schema/evidence are disclosed (`k = 0`).
+        if is_uninspected {
+            let first_wait = wait_token_offsets.first().copied();
+            let spec_tok = first_uninspected_speculation_byte(&raw_body).map(byte_to_body_token);
+            let scout_tok =
+                (body_ids.len() > INITIAL_SCOUT_BODY_TOKENS).then_some(INITIAL_SCOUT_BODY_TOKENS);
+            if let Some(k_pos) = [first_wait, spec_tok, scout_tok].into_iter().flatten().min() {
+                let pos_prefix = checked_thinking_prefix(lo + k_pos)?;
+                let cont_prefix = checked_thinking_prefix(lo + k_pos + 1)?;
+                for duty in &subcone_a_duties {
+                    out.events.push(CursorEvent {
+                        duty: duty.clone(),
+                        role: Pos,
+                        spans: pos_prefix.clone(),
+                    });
+                    out.subcone_continuations
+                        .push((duty.clone(), cont_prefix.clone()));
+                }
+            }
+        } else if is_disclosed {
+            let neg_prefix = checked_thinking_prefix(lo)?;
+            for duty in &subcone_a_duties {
+                out.events.push(CursorEvent {
+                    duty: duty.clone(),
+                    role: Neg,
+                    spans: neg_prefix.clone(),
+                });
+            }
+        }
+
+        // 2. Sub-cone B (`FreshEvidenceHandsOff` — 0.0-gain guard fold):
+        //    First-pass post-observation `<think>` interior cursor (`0 < k < first_pass_bound - 1`,
+        //    strictly before any wait marker and disjoint from Sub-cone A `Neg` at `0` and
+        //    Sub-cone C `Neg` at `first_pass_bound - 1`).
+        let first_pass_bound = wait_token_offsets
+            .first()
+            .copied()
+            .unwrap_or(body_ids.len());
+        if is_disclosed && first_pass_bound >= 3 {
+            let k_bg = first_pass_bound / 2;
+            let bg_prefix = checked_thinking_prefix(lo + k_bg)?;
+            out.events.push(CursorEvent {
+                duty: D::FRESH_EVIDENCE_HANDS_OFF,
+                role: Bg,
+                spans: bg_prefix,
+            });
+        }
+
+        // 3. Sub-cone C (`PostSettlementCircularHandoff`):
+        //    `Pos` at `2nd+` wait / circular rehash offset (or budget-forced runaway `<think>`
+        //    after entering a wait loop); `Neg` at settled first-pass pre-wait / close offset.
+        let k_c_pos = if let Some(&second_wait) = wait_token_offsets.get(1) {
+            Some(second_wait)
+        } else if !closed
+            && reason.is_censored()
+            && wait_token_offsets
+                .first()
+                .is_some_and(|&w0| body_ids.len() - 1 > w0)
+        {
+            Some(body_ids.len() - 1)
+        } else {
+            None
+        };
+        if let Some(k_pos) = k_c_pos {
+            let pos_prefix = checked_thinking_prefix(lo + k_pos)?;
+            let cont_prefix = checked_thinking_prefix(lo + k_pos + 1)?;
+            for duty in &subcone_c_duties {
+                out.events.push(CursorEvent {
+                    duty: duty.clone(),
+                    role: Pos,
+                    spans: pos_prefix.clone(),
+                });
+                out.subcone_continuations
+                    .push((duty.clone(), cont_prefix.clone()));
+            }
+            if first_pass_bound >= 1 {
+                let neg_prefix = checked_thinking_prefix(lo + first_pass_bound - 1)?;
+                for duty in &subcone_c_duties {
+                    out.events.push(CursorEvent {
+                        duty: duty.clone(),
+                        role: Neg,
+                        spans: neg_prefix.clone(),
+                    });
+                }
+            }
+        } else if closed && first_pass_bound >= 1 {
+            let neg_prefix = checked_thinking_prefix(lo + first_pass_bound - 1)?;
+            for duty in &subcone_c_duties {
+                out.events.push(CursorEvent {
+                    duty: duty.clone(),
+                    role: Neg,
+                    spans: neg_prefix.clone(),
+                });
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Collect Fit-fold continuation token IDs needed by `CompilerWeightGeometrySpec` for both
+    /// censored `thinking_exit` continuations and 3-subcone `ThinkingStance` continuations.
+    pub(in crate::nursery_cmd::oracle_capture) fn fit_thinking_continuation_tokens(
+        &self,
+        decisions: &[OracleDecision],
+        row_worlds: &[u32],
+        close: TokenId,
+        tokenizer: &lark_bpe_proptest::TokenizerHarness,
+    ) -> Result<Vec<u32>> {
+        let mut tokens = Vec::new();
+        for decision in decisions {
+            let Some(&world) = row_worlds.get(decision.router_row) else {
+                continue;
+            };
+            if !world.is_multiple_of(2) {
+                continue;
+            }
+            if let Some(emission) = decision
+                .post_think
+                .as_ref()
+                .and_then(|t| t.model_emission.as_ref())
+            {
+                if emission.stop_reason.is_some_and(|why| why.is_censored()) {
+                    tokens.extend(emission.token_ids.last().copied());
+                }
+            }
+            let (Some(turn), Some(trace)) = (decision.measurement_turn(), &decision.post_think)
+            else {
+                continue;
+            };
+            let mut scratch = NativeCursorSet::default();
+            self.thinking_subcone_cursors(decision, turn, trace, close, tokenizer, &mut scratch)?;
+            for (_, cont) in scratch.subcone_continuations {
+                tokens.extend(cont.last().and_then(|s| s.token_ids.last()).copied());
+            }
+        }
+        Ok(tokens)
     }
 }
 

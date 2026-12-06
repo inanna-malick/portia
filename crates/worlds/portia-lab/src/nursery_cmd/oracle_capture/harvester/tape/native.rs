@@ -28,7 +28,8 @@ pub(in crate::nursery_cmd::oracle_capture) struct JoinedCursors {
 #[derive(Default)]
 pub(in crate::nursery_cmd::oracle_capture) struct NativeCursorSet {
     pub events: Vec<CursorEvent>,
-    pub censored_continuation:Option<Prefix>,
+    pub censored_continuation: Option<Prefix>,
+    pub subcone_continuations: Vec<(D, Prefix)>,
     pub pairs: Vec<JoinedCursors>,
 }
 
@@ -38,6 +39,7 @@ impl OperationalTape {
         decision: &OracleDecision,
         duties: &[portia_sql::recipes::SqlMeasurementLeaf],
         close: Option<portia_core::TokenId>,
+        tokenizer: &lark_bpe_proptest::TokenizerHarness,
     ) -> Result<NativeCursorSet> {
         use EvidenceRole::{Background as Bg, Negative as Neg, Positive as Pos};
         let mut out = NativeCursorSet::default();
@@ -46,6 +48,7 @@ impl OperationalTape {
         };
         if let (Some(token), Some(trace)) = (close, &decision.post_think) {
             self.thinking_close_cursors(turn, trace, token, &mut out)?;
+            self.thinking_subcone_cursors(decision, turn, trace, token, tokenizer, &mut out)?;
         }
         let mut event = |duty, role, spans| out.events.push(CursorEvent { duty, role, spans });
         let router = turn
