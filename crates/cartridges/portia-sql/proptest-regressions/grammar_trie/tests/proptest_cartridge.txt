@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 1c9caf0a4337b3b1fa4e34dccdb43b9f8ce12e8b3d187b9f77262880074e2cc0 # shrinks to table_suffixes = {"aaa", "aab"}, probed_mask = [false, false, false, false, false, false, false, false], col_stem = "col_aaa", decoy_col = "shadow_aaa_decoy", catalog_discovered = false, task_phase = TaskStart, pending_write = None, vetoed = false, read_only = false, commit = None, ask_answered = false, unchanged_repeat_read_exhausted = false, epoch_relations_saturated = false, prior_read = Unread
+cc af23b391bf5a658093125b12b4730e384a6bef014b916f24ad9e404043a792b5 # shrinks to t1_name = "t1_aaaa", t2_name = "t2_aaaa", pk_col = "id_aaa", text_col = "code_aaa", int_col = "val_aaa", t2_col = "cap_aaa", unknown_col = "unknown_aaa", row_id = 1, int_val = 0

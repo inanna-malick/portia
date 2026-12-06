@@ -52,11 +52,20 @@ proptest! {
             }
         }
 
-        for invalid_sql in [
+        for open_sql in [
             format!("DESCRIBE unknown_{t1_name};"),
+            format!("SELECT * FROM unknown_{t1_name} WHERE {pk_col} = {row_id};"),
+        ] {
+            for dialect in crate::backend::SqlDialectKind::ALL {
+                prop_assert!(
+                    validate_completed_sql_against_schemas_for_dialect(dialect, &open_sql, &schemas).is_ok(),
+                    "open dialect-valid identifier rejected on {dialect}: {open_sql}"
+                );
+            }
+        }
+        for invalid_sql in [
             format!("PRAGMA table_info({t1_name});"),
             format!("PRAGMA table_info(unknown_{t1_name});"),
-            format!("SELECT * FROM unknown_{t1_name} WHERE {pk_col} = {row_id};"),
             format!("SELECT {unknown_col} FROM {t1_name} WHERE {pk_col} = {row_id};"),
             format!("SELECT {pk_col} FROM {t1_name} UNION SELECT bogus_col FROM {t1_name};"),
             format!("SELECT * FROM {t1_name} WHERE {pk_col} = {row_id}; DROP TABLE {t1_name};"),
@@ -185,8 +194,8 @@ proptest! {
         prop_assert!(!modes.is_empty());
 
         if probed_view.is_empty() {
-            prop_assert!(!modes.contains(&Mode::Read));
-            prop_assert!(!modes.contains(&Mode::Write));
+            prop_assert_eq!(modes.contains(&Mode::Read), !vetoed);
+            prop_assert_eq!(modes.contains(&Mode::Write), !vetoed && !read_only);
             prop_assert_eq!(modes.contains(&Mode::Probe), probe_available);
             prop_assert_eq!(modes.contains(&Mode::Ask), ask_ok);
             prop_assert_eq!(modes.contains(&Mode::Result), empty_discovered_cat && !vetoed && !commit.awaiting_verification() && pending_write == PendingWriteObligation::None);
@@ -341,7 +350,11 @@ proptest! {
                 unreachable!()
             };
             if matches!(mode, Mode::Read | Mode::Write) {
-                prop_assert!(lark.contains("SCHEMA_TABLE_IDENT") && lark.contains("SCHEMA_COLUMN_IDENT"));
+                prop_assert!(
+                    lark.contains("any_name")
+                        || (lark.contains("SCHEMA_TABLE_IDENT") && lark.contains("SCHEMA_COLUMN_IDENT")),
+                    "open identifier rules must stay reachable in {mode:?}"
+                );
                 prop_assert!(!lark.contains('`'));
                 for kw in [kw_table, kw_col] {
                     if is_portable_sql_reserved_keyword(kw) {

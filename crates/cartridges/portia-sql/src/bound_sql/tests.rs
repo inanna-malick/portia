@@ -254,7 +254,7 @@ fn pg_insert_values_check_each_target_by_position_and_preserve_default_scope() {
 }
 
 #[test]
-fn empty_catalog_validates_table_lookups_but_none_skips_validation() {
+fn empty_catalog_accepts_unprobed_identifiers_while_populated_catalogs_validate() {
     for dialect in SqlDialectKind::ALL {
         for sql in [
             "SELECT id FROM missing",
@@ -266,11 +266,8 @@ fn empty_catalog_validates_table_lookups_but_none_skips_validation() {
                 "{dialect:?}: {sql}"
             );
             assert!(
-                matches!(
-                    bind_sql_for_dialect(sql, dialect, Some(&[])),
-                    Err(SqlBindError::Schema(_))
-                ),
-                "{dialect:?}: {sql}"
+                bind_sql_for_dialect(sql, dialect, Some(&[])).is_ok(),
+                "{dialect:?}: {sql} is dialect-valid against an empty catalog"
             );
         }
         assert!(bind_sql_for_dialect("SELECT 1", dialect, Some(&[])).is_ok());

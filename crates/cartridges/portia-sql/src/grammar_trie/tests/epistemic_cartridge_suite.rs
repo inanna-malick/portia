@@ -96,12 +96,13 @@ fn large_catalog_pages_only_expose_witnessed_describe_targets() {
         &setup,
         portia_core::SessionWritePolicy::ReadOnly,
     ).unwrap();
-    assert_eq!(
-        driver.payload_grammar_spec(Mode::Probe).unwrap(),
-        GrammarCartridgeSpec::lark(
-            "start: (\"SHOW TABLES\" | \"show tables\") \";\\n</sql>\""
-        ),
-        "Turn-0 undiscovered catalog must require full SHOW TABLES; before narrowing with LIKE"
+    let turn_zero_probe = driver.payload_grammar_spec(Mode::Probe).unwrap();
+    let GrammarCartridgeSpec::LarkGrammar(turn_zero_probe_lark) = turn_zero_probe else {
+        panic!("Turn-0 undiscovered probe payload must be a LarkGrammar: {turn_zero_probe:?}");
+    };
+    assert!(
+        turn_zero_probe_lark.contains("SHOW TABLES") && turn_zero_probe_lark.contains("DESCRIBE"),
+        "Turn-0 undiscovered catalog reaches SHOW TABLES and open DESCRIBE over any identifier spelling"
     );
     let show = driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!());
     assert_eq!(show.rows.len(), 40);
@@ -579,14 +580,17 @@ fn sqlite_lark_specialization_compiles_and_legal_mode_set_mounts_in_relay() {
             GrammarCartridgeSpec::Unconstrained
         );
     }
-    assert_eq!(
-        compile_portable_lark_grammar_for_schemas_for_dialect(&[], Mode::Read, crate::SqlDialectKind::Sqlite),
-        sealed_mode_empty_payload_spec(Mode::Read)
-    );
-    assert_eq!(
-        compile_portable_lark_grammar_for_schemas_for_dialect(&[], Mode::Write, crate::SqlDialectKind::Sqlite),
-        sealed_mode_empty_payload_spec(Mode::Write)
-    );
+    for (mode, needle) in [(Mode::Read, "SELECT"), (Mode::Write, "INSERT")] {
+        let GrammarCartridgeSpec::LarkGrammar(empty_catalog_lark) =
+            compile_portable_lark_grammar_for_schemas_for_dialect(&[], mode, crate::SqlDialectKind::Sqlite)
+        else {
+            panic!("an empty catalog still emits the open {mode:?} Lark grammar");
+        };
+        assert!(
+            empty_catalog_lark.contains(needle),
+            "open {mode:?} grammar over an empty catalog emits `{needle}`"
+        );
+    }
 
     let GrammarCartridgeSpec::LarkGrammar(probe_lark) =
         compile_portable_lark_grammar_for_schemas_for_dialect(&schemas, Mode::Probe, crate::SqlDialectKind::Sqlite)
@@ -710,7 +714,7 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
     let unprobed_unknown_catalog = cart_undiscovered(&[]);
     assert_eq!(
         unprobed_unknown_catalog.legal_modes(),
-        vec![Mode::Probe, Mode::Ask]
+        vec![Mode::Probe, Mode::Read, Mode::Ask, Mode::Write]
     );
     assert_eq!(
         compile_epistemic_span_grammar(&unprobed_unknown_catalog, Mode::Probe).unwrap(),

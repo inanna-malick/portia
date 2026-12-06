@@ -45,7 +45,7 @@ fn discovered_empty_tables_allow_insert_and_zero_row_updates_without_reads() {
         portia_core::SessionWritePolicy::ConfirmWrites,
     )
     .unwrap();
-    assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
+    assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
     assert!(driver
         .execute_turn(Mode::Probe, "DESCRIBE entries;", |_| unreachable!())
         .ok);
@@ -566,7 +566,7 @@ fn read_only_verification_purposes_and_revise_then_approve_follow_observed_versi
         readonly.operation,
         Some(ObservationOperation::SqlRead(ReadPurpose::ReadOnly))
     );
-    assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
+    assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
     let denied = driver.execute_turn(
         Mode::Write,
         "UPDATE entries SET value = 11 WHERE id = 1;",

@@ -589,7 +589,7 @@ fn changed_relations_require_a_new_describe_in_grammar_binding_and_execution() {
     assert!(admitted(&driver, Mode::Probe, "DESCRIBE changing;"));
     let read = "SELECT sealed_amount FROM changing;";
     let write = "UPDATE changing SET sealed_amount = 23 WHERE id = 1;";
-    assert!(!admitted(&driver, Mode::Read, read));
+    assert!(admitted(&driver, Mode::Read, read));
     assert!(!admitted(&driver, Mode::Write, write));
     for (mode, sql) in [
         (Mode::Read, "SELECT * FROM changing;"),

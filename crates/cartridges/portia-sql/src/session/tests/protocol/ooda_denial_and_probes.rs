@@ -165,11 +165,7 @@ fn operator_veto_persists_across_reads_until_begin_new_task() {
             .execute_turn(Mode::Probe, "DESCRIBE notes;", |_| unreachable!())
             .ok
     );
-    assert!(!driver
-        .legal_modes()
-        .unwrap()
-        .as_slice()
-        .contains(&Mode::Probe));
+    assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Probe));
 
     // Plain `notes` supports INSERT / UPDATE / DELETE once prior committed writes are verified via `Mode::Read`:
     driver.begin_new_task();

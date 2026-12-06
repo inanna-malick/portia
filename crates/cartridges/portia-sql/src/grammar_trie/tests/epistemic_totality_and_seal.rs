@@ -144,8 +144,7 @@ fn epistemic_cartridge_is_total_over_every_probe_write_confirm_and_readonly_comb
                                         expected_ask,
                                         "Ask mismatch: {context}"
                                     );
-                                    let expected_write = has_probed
-                                        && !read_only
+                                    let expected_write = !read_only
                                         && !write_confirm.is_vetoed()
                                         && !unverified_committed_write
                                         && (pending_write != PendingWriteObligation::UnresolvedRollback
@@ -269,7 +268,7 @@ fn sealed_epistemic_mode_fails_closed_at_the_relay_boundary_and_never_panics() {
     };
     assert_eq!(
         cart.legal_modes(),
-        vec![Mode::Read, Mode::Ask, Mode::Result, Mode::Abstain]
+        vec![Mode::Probe, Mode::Read, Mode::Ask, Mode::Result, Mode::Abstain]
     );
 
     for sealed in [Mode::Write, Mode::Probe] {

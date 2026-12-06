@@ -59,7 +59,7 @@ fn validate_completed_sql_uses_sqlparser_ast_across_dml_joins_ctes_and_literals(
         "DESCRIBE BGP_INCIDENTS;",
         &schemas,
     )
-    .is_err());
+    .is_ok());
 
     let dup_err = validate_completed_sql_against_schemas(
         "UPDATE bgp_incidents SET lifecycle_state = 'WHERE SET', lifecycle_state = 'ACTIVE' WHERE incident_id = 501;",

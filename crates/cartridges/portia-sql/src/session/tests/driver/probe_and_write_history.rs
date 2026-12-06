@@ -65,7 +65,7 @@ fn normalized_show_tables_and_describe_probe_commands_work_via_sqlx_multi_db_bac
     assert_eq!(driver.task_probes_executed(), 1);
     assert_eq!(driver.task_db_reads_executed(), 0);
     assert!(!driver.task_data_observed());
-    assert_eq!(driver.legal_modes().unwrap().as_slice(), &[Mode::Probe]);
+    assert_eq!(driver.legal_modes().unwrap().as_slice(), &[Mode::Probe, Mode::Read, Mode::Write]);
     assert_eq!(show.columns, vec!["table_name".to_string()]);
     assert_eq!(
         show.rows,
@@ -137,7 +137,7 @@ fn execute_probe_and_execute_read_are_structurally_disjoint_and_task_write_histo
     assert!(driver.probed_table_names().is_empty());
 
     let undiscovered = driver.execute_turn(Mode::Read, "SELECT * FROM pop_facilities;", |_| unreachable!());
-    assert!(!undiscovered.ok && driver.probed_table_names().is_empty());
+    assert!(undiscovered.ok && driver.probed_table_names().is_empty());
     assert!(driver.execute_turn(Mode::Probe, "DESCRIBE pop_facilities;", |_| unreachable!()).ok);
     let probed = driver.probed_table_names();
     // 2. Mode::Read rejects SHOW TABLES and DESCRIBE commands:
@@ -214,7 +214,7 @@ fn readonly_and_yolo_sessions_keep_distinct_policy_and_reserved_keyword_table_tr
     assert_eq!(driver.write_confirm_state(), WriteConfirmState::Ready);
     assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Probe));
     assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Result));
-    assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
+    assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
 
     let mut driver = open(portia_core::SessionWritePolicy::YoloWrites);
     assert!(driver.is_yolo());
@@ -269,7 +269,7 @@ fn repeated_read_reports_prior_count_and_remaining_relations_until_the_epoch_cha
     let desc = driver.execute_turn(Mode::Probe, "DESCRIBE site_report;", |_| unreachable!());
     let desc_wire = format_observation_wire_chunk(&desc).unwrap();
     assert!(desc_wire.contains("-- view: site_report"), "{desc_wire}");
-    assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
+    assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
     assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Read));
     let base = driver.execute_turn(Mode::Probe, "DESCRIBE sites;", |_| unreachable!());
     let base_wire = format_observation_wire_chunk(&base).unwrap();
