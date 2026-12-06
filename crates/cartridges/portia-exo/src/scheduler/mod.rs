@@ -238,14 +238,27 @@ impl ActorSchedulerConfig {
             crate::scheduler::boot::encode_plain_internal(encoder, body)
         })?;
         let children = &state.context_tree.children;
+        // Byte-0 carries two anonymous `[<|message_system|>, <|content_text|>]` blocks after
+        // `tool_declare<|content_xml|>`: the profile kernel card and the trailing effort message.
+        // Only the effort frame may appear once, and it must be the exact tail frame.
+        let effort_label = crate::scheduler::boot::encode_plain_internal(
+            encoder,
+            "Thinking effort level:",
+        )?;
         let has_effort = children.first().is_some_and(|first| {
             let crate::ContextNode::Byte0System { tokens, .. } = &first.label else {
                 return false;
             };
-            let opener = [portia_core::exo::TOK_MESSAGE_SYSTEM, portia_core::exo::TOK_CONTENT_TEXT];
             let ids = tokens.as_slice();
-            ids.ends_with(expected.as_slice())
-                && ids.windows(opener.len()).filter(|pair| *pair == opener).count() == 1
+            if !ids.ends_with(expected.as_slice()) {
+                return false;
+            }
+            let prefix = &ids[..ids.len() - expected.len()];
+            let needle = effort_label.as_slice();
+            !needle.is_empty()
+                && !prefix
+                    .windows(needle.len())
+                    .any(|window| window == needle)
         });
         if !has_effort || children.iter().skip(1).any(|node| {
             matches!(node.label, crate::ContextNode::Byte0System { .. })

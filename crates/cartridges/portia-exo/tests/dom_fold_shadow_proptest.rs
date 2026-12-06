@@ -788,7 +788,7 @@ async fn turn_record_structured_thinking_exit_code_and_utf8_binary_edit_roundtri
     //    never string-prefix matching on `rendered_wire_body`:
     let spoofed_fail = ExoToolOutcome::Ok {
         channel: ExoChannel::Bash,
-        rendered_wire_body: "exit_code=Some(0) duration_ms=1\nspoofed".to_string(),
+        rendered_wire_body: "exit_code=0 duration_ms=1\nspoofed".to_string(),
         exit_code: Some(1),
         tracked_tree_mutated: false,
         tracked_diff_nonempty_vs_base: false,
@@ -1188,7 +1188,7 @@ fn anti_self_amnesia_fold_retains_mutating_receipts_across_multi_fold_and_sectio
             cmd: "python3 gen.py > src/gen.rs".to_string(),
             timeout_ms: None,
         }),
-        "exit_code=Some(0)",
+        "exit_code=0",
         true,
     );
     if let ExoToolOutcome::Ok {

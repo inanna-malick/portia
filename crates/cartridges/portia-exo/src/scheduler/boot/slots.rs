@@ -3,26 +3,28 @@ use super::*;
 fn frame_byte0_system(
     effort: TmlReasoningEffort,
     legend: &str,
+    wire_profile: ExoWireProfile,
     bpe_encoder: &dyn PlainBpeEncoder,
 ) -> Result<(String, FramedWireTokens, String), HarnessInternalError> {
     let effort_wire = effort.system_wire();
-    let sys_wire = format!("{legend}\n{DEFAULT_EXO_KERNEL_CARD}\n{effort_wire}");
+    let kernel_card = crate::automaton::exo_isa_wire::render_kernel_card_for_profile(wire_profile);
+    let sys_wire = format!("{legend}\n{kernel_card}\n{effort_wire}");
     let sys_tokens = FramedWireTokens::frame_system_xml(
         &encode_plain_internal(bpe_encoder, "tool_declare")?,
         &encode_plain_internal(bpe_encoder, legend)?,
     )
-    .concat_framed(&FramedWireTokens::frame_exo_role_obs(
+    .concat_framed(&FramedWireTokens::frame_role_text(
         ExoRoleEnvelope::System,
-        &encode_plain_internal(bpe_encoder, "exo_kernel")?,
-        &encode_plain_internal(bpe_encoder, DEFAULT_EXO_KERNEL_CARD)?,
+        &encode_plain_internal(bpe_encoder, kernel_card)?,
     ))
     .concat_framed(&ExoEpisodeState::frame_effort_system_tokens(effort, |body| {
         encode_plain_internal(bpe_encoder, body)
     })?);
     let fallback_legend = legend.replace("<|", "<\u{200b}|");
+    let fallback_card = kernel_card.replace("<|", "<\u{200b}|");
     let fallback = format!(
         "<|message_system|>tool_declare<|content_xml|>{fallback_legend}<|end_message|>\
-         <|message_system|>exo_kernel<|content_text|>{DEFAULT_EXO_KERNEL_CARD}<|end_message|>\
+         <|message_system|><|content_text|>{fallback_card}<|end_message|>\
          {effort_wire}"
     );
     Ok((sys_wire, sys_tokens, fallback))
@@ -38,10 +40,11 @@ pub fn boot_root_actor_slot<W: WorkerTransport + ?Sized>(
     role_stance: ExoRoleStance,
     access_mode: SessionAccessMode,
     legend: &str,
+    wire_profile: ExoWireProfile,
     bpe_encoder: &dyn PlainBpeEncoder,
 ) -> Result<ExoEpisodeState, SchedulerError> {
     let (sys_wire, sys_tokens, fallback_system) =
-        frame_byte0_system(effort, legend, bpe_encoder)?;
+        frame_byte0_system(effort, legend, wire_profile, bpe_encoder)?;
     let goal_tokens = FramedWireTokens::frame_role_text(
         ExoRoleEnvelope::User,
         &encode_plain_internal(bpe_encoder, goal_markdown)?,
@@ -80,6 +83,7 @@ pub fn boot_root_actor_slot<W: WorkerTransport + ?Sized>(
     };
     let mut state = ExoEpisodeState::new(epistemic, context_tree);
     state.effort = effort;
+    state.wire_profile = wire_profile;
     state.clause_token_spans = extract_clause_token_spans(goal_body_offset, goal_markdown, bpe_encoder);
 
     // Only the text-only mock fallback needs escaped delimiters. The production
@@ -113,10 +117,11 @@ pub fn boot_doorway_fresh_child<W: WorkerTransport + ?Sized>(
     access_mode: SessionAccessMode,
     initial_posture: WorktreePosture,
     legend: &str,
+    wire_profile: ExoWireProfile,
     bpe_encoder: &dyn PlainBpeEncoder,
 ) -> Result<ExoEpisodeState, SchedulerError> {
     let (sys_wire, sys_tokens, fallback_system) =
-        frame_byte0_system(effort, legend, bpe_encoder)?;
+        frame_byte0_system(effort, legend, wire_profile, bpe_encoder)?;
 
     let charter_tokens = FramedWireTokens::frame_role_text(
         ExoRoleEnvelope::Parent,
@@ -156,6 +161,7 @@ pub fn boot_doorway_fresh_child<W: WorkerTransport + ?Sized>(
     };
     let mut state = ExoEpisodeState::new(epistemic, context_tree);
     state.effort = effort;
+    state.wire_profile = wire_profile;
     state.clause_token_spans =
         extract_clause_token_spans(charter_body_offset, &charter.wire_body, bpe_encoder);
 

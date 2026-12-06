@@ -28,8 +28,8 @@ use portia_core::machine::{ReplayFromSnapshotDemand, SpliceKvSlotDemand};
 use portia_core::relay::protocol::{ExoIsaTurnRequestSpec, InklingExoIsaProtocol};
 use portia_core::relay::CompletedRelayTurn;
 use portia_core::{
-    BoxedEnvError, CartridgeBank, CoalgebraDomainEnv, EpisodeObservation, ExoRoleStance,
-    TurnStepDisposition,
+    BoxedEnvError, CartridgeBank, CoalgebraDomainEnv, EpisodeObservation, ExoHyloPhase,
+    ExoRoleStance, TurnStepDisposition,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -199,6 +199,41 @@ impl portia_core::domain::epistemic::EpistemicEvidence for ExoEpistemicState {
 }
 
 impl ExoEpistemicState {
+    /// Derive the homogeneous recursive hylomorphism lifecycle phase (`Unfold` / `Solo` / `Merge`)
+    /// directly from topological child activity and `WorktreePosture`, avoiding rigid 4-role caste
+    /// locks and keeping persisted episode manifests backward-compatible.
+    #[must_use]
+    pub const fn hylo_phase(&self) -> ExoHyloPhase {
+        if matches!(self.posture, WorktreePosture::IntegrationUnverified) {
+            ExoHyloPhase::Merge
+        } else if self.active_children > 0 || self.has_suspended_children {
+            ExoHyloPhase::Unfold
+        } else if self.turns_elapsed == 0
+            && matches!(self.actor_role, ExoActorRole::RootSupervisor)
+            && matches!(self.posture, WorktreePosture::Clean)
+        {
+            ExoHyloPhase::Unfold
+        } else {
+            ExoHyloPhase::Solo
+        }
+    }
+
+    /// Dynamic `<|content_thinking|>` [`CartridgeBank`] projected from [`Self::hylo_phase`].
+    #[must_use]
+    pub const fn hylo_thinking_bank(&self) -> CartridgeBank {
+        self.hylo_phase().nominal_bank()
+    }
+
+    /// True when `role_stance` is the nominal (`Coordinator | Implementer`) carrier that the
+    /// homogeneous hylo lifecycle (`Unfold` / `Solo` / `Merge`) is allowed to re-project.
+    #[must_use]
+    pub const fn has_nominal_role_stance(&self) -> bool {
+        matches!(
+            self.role_stance,
+            ExoRoleStance::Coordinator | ExoRoleStance::Implementer
+        )
+    }
+
     /// True when `Respond` is epistemically admissible for `self` (`active_children == 0` and
     /// verified posture or eligible subagent completion).
     #[must_use]
@@ -492,6 +527,24 @@ impl ExoEpisodeState {
     }
 }
 
+impl ExoEpisodeState {
+    /// `<|content_thinking|>` bank mounted for this episode's next turn: nominal stances
+    /// (`Coordinator | Implementer`) project the homogeneous hylo lifecycle phase
+    /// ([`ExoEpistemicState::hylo_thinking_bank`]), while explicit `SpecTester | Reviewer`
+    /// stances stay verbatim for persisted trace compatibility.
+    #[must_use]
+    pub const fn turn_role_stance_bank(&self) -> CartridgeBank {
+        match self.epistemic.role_stance {
+            ExoRoleStance::Coordinator | ExoRoleStance::Implementer => {
+                self.epistemic.hylo_thinking_bank()
+            }
+            explicit @ (ExoRoleStance::SpecTester | ExoRoleStance::Reviewer) => {
+                CartridgeBank::ExoRole(explicit)
+            }
+        }
+    }
+}
+
 impl CoalgebraDomainEnv<InklingExoIsaProtocol> for ExoEpisodeState {
     type Observation = ExoToolOutcome;
 
@@ -537,7 +590,7 @@ impl CoalgebraDomainEnv<InklingExoIsaProtocol> for ExoEpisodeState {
             0
         };
         Ok(ExoIsaTurnRequestSpec {
-            role_stance_bank: CartridgeBank::ExoRole(self.epistemic.role_stance),
+            role_stance_bank: self.turn_role_stance_bank(),
             orient_bank: CartridgeBank::OrientTrunk,
             effort: self.effort,
             wire_profile: self.wire_profile,

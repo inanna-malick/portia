@@ -232,12 +232,16 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                 None => {
                     let body = tool_outcome.format_plate24b_payload(turn_id, kv_seq_len);
                     let bpe = encode_plain_internal(self.bpe_encoder.as_ref(), &body)?;
+                    let tool_name_bpe = encode_plain_internal(
+                        self.bpe_encoder.as_ref(),
+                        tool_outcome.channel().as_str(),
+                    )?;
                     match &tool_outcome {
                         ExoToolOutcome::Ok { .. } => {
-                            FramedWireTokens::frame_role_text(ExoRoleEnvelope::Tool, &bpe)
+                            FramedWireTokens::frame_named_tool_obs(&tool_name_bpe, &bpe)
                         }
                         ExoToolOutcome::ModelError { .. } => {
-                            FramedWireTokens::frame_tool_error(&bpe)
+                            FramedWireTokens::frame_named_tool_error(&tool_name_bpe, &bpe)
                         }
                     }
                 }

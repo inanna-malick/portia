@@ -68,15 +68,31 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                     continue;
                 };
                 let next_lease = if resolved_targets.contains(sib_id) {
-                    match AttenuatedChildLease::for_subagent_grant(
-                        actor_id,
-                        &parent_lease,
-                        parent_posture,
-                        sib_id,
-                        sib_node.episode.epistemic.role_stance,
-                        &sib_node.lease,
-                        &msg_req.grant_paths,
-                    ) {
+                    let sibling_stance = sib_node.episode.epistemic.role_stance;
+                    // `Reviewer` keeps the rigid caste grant ban; every other stance routes through
+                    // the capability-governed hylo grant so a zero-write-lease helper
+                    // (`owned_paths: []`) can receive `grant_paths` once the parent is clean.
+                    let attenuation = if sibling_stance == ExoRoleStance::Reviewer {
+                        AttenuatedChildLease::for_subagent_grant(
+                            actor_id,
+                            &parent_lease,
+                            parent_posture,
+                            sib_id,
+                            sibling_stance,
+                            &sib_node.lease,
+                            &msg_req.grant_paths,
+                        )
+                    } else {
+                        AttenuatedChildLease::for_hylo_grant(
+                            actor_id,
+                            &parent_lease,
+                            parent_posture,
+                            sib_id,
+                            &sib_node.lease,
+                            &msg_req.grant_paths,
+                        )
+                    };
+                    match attenuation {
                         Ok(att) => att.into_lease(),
                         Err(
                             att_err @ (SchedulerError::LeaseAttenuationViolation { .. }

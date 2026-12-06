@@ -2778,6 +2778,7 @@ async fn disposable_flight_clone_measured_opcode_logits_fork_pause_resume_and_ca
                     WorkspaceRelPath::new("src/val.py").unwrap(),
                 ])),
                 contract: "Set VAL = 42.".to_string(),
+                effort: None,
             }),
         })
         .unwrap(),

@@ -17,6 +17,7 @@ use portia_sandbox::{
     PatchExportOrigin, PythonRequest, RewindRequest, TurnId, WorkspaceLease, WorkspaceRelPath,
     WorkspaceReportRequest,
 };
+use proptest::prelude::*;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
@@ -176,15 +177,29 @@ async fn wire_read_preserves_raw_bytes_and_spilled_tests_do_not_change_git_or_jj
             "read.py",
             "class P:\r\n\tdef f(self) -> str:\r\n\t\tvalue = 'α'  \r\n\r\n\t\treturn value",
             3,
-            " | scope: class P > def f(self) -> str",
+            " | in: class P > def f(self) -> str",
             "\t\tvalue = 'α'  \r\n\r\n\t\treturn value",
         ),
         (
             "read.rs",
             "impl Foo {\n  fn f(\n    &self,\n  ) {\n    call();\n  }\n}\n",
             5,
-            " | scope: impl Foo > fn f( &self, )",
+            " | in: impl Foo > fn f( &self, )",
             "    call();\n  }\n}\n",
+        ),
+        (
+            "main.go",
+            "package main\n\nfunc cancel(id int) {\n\tstate[id] = 0\n}\n",
+            4,
+            " | in: func cancel(id int)",
+            "\tstate[id] = 0\n}\n",
+        ),
+        (
+            "invalid.py",
+            "class Broken:\n    def f(self)\n        return 1\n    x = (\n",
+            3,
+            " | in: class Broken > def f(self)",
+            "        return 1\n    x = (\n",
         ),
         (
             "patch.txt",
@@ -193,7 +208,20 @@ async fn wire_read_preserves_raw_bytes_and_spilled_tests_do_not_change_git_or_jj
             "",
             "<<<<<<< SEARCH\n\tbefore\n=======\n",
         ),
-        ("invalid.py", "def (\n  x\n", 2, "", "  x\n"),
+        (
+            "head.py",
+            "class P:\n    def f(self):\n        return 1\n",
+            1,
+            "",
+            "class P:\n    def f(self):\n        return 1\n",
+        ),
+        (
+            "head.rs",
+            "impl Foo {\n  fn f(&self) {\n    call();\n  }\n}\n",
+            1,
+            "",
+            "impl Foo {\n  fn f(&self) {\n    call();\n  }\n}\n",
+        ),
     ] {
         let total = source.lines().count();
         std::fs::write(repo.join(path), source).unwrap();
@@ -247,7 +275,7 @@ async fn wire_read_preserves_raw_bytes_and_spilled_tests_do_not_change_git_or_jj
     let text = &out.rendered_wire_body;
     assert!(text.len() <= 1800, "{} bytes", text.len());
     for expected in [
-        "exit_code=Some(1)",
+        "exit_code=1",
         "FAILURES",
         "test_wire",
         "tests/test_wire.py",
@@ -283,7 +311,7 @@ async fn wire_read_preserves_raw_bytes_and_spilled_tests_do_not_change_git_or_jj
         timeout_ms: None,
     }).await.unwrap().unwrap().rendered_wire_body;
     assert!(bulky.len() <= 1800, "{bulky}");
-    for fragment in ["exit_code=Some(1)", "tests/failure.py", "assert actual == expected", "+ actual value", "- expected value", summary, ".exo_spill/last_cmd.log", "[untracked new files:"] {
+    for fragment in ["exit_code=1", "tests/failure.py", "assert actual == expected", "+ actual value", "- expected value", summary, ".exo_spill/last_cmd.log", "[untracked new files:"] {
         assert!(bulky.contains(fragment), "missing {fragment}: {bulky}");
     }
     for path in bulky_paths {
@@ -551,6 +579,13 @@ async fn bash_and_python_created_files_seal_and_export_while_caches_preserve_ver
         py_out.exit_code,
         Some(0),
         "python stderr: {}",
+        py_out.rendered_wire_body
+    );
+    assert!(
+        py_out
+            .rendered_wire_body
+            .starts_with("exit_code=0 duration_ms="),
+        "python wire header carries an integer exit code: {}",
         py_out.rendered_wire_body
     );
 
@@ -994,4 +1029,48 @@ async fn timeout_salvage_and_owned_paths_boundaries_across_bash_python_and_unmer
     assert!(!verifier_repo.join("src/unmerged/wip_b.py").exists());
 
     let _ = std::fs::remove_dir_all(exo_control_root_for_repo(&repo));
+}
+
+// Zero-I/O `proptest` oracle for the `git diff @@`-style enclosing-scope header used by interior
+// `Read` slices: whatever bytes precede `lo`, the header must stay one line, control-free, valid
+// UTF-8, and inside the `MAX_ENCLOSING_SCOPE_HEADER_BYTES` budget.
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    #[test]
+    fn inferred_enclosing_scope_headers_stay_single_line_bounded_and_control_free(
+        path in "(?:src/)?[a-z]{1,6}\\.(?:py|rs|ts|tsx|js|go|c|cpp|java|rb|sh|md|txt)",
+        lines in proptest::collection::vec(
+            proptest::collection::vec(any::<char>(), 0..=40),
+            0..=16,
+        ),
+    ) {
+        let owned: Vec<String> = lines
+            .iter()
+            .map(|chars| chars.iter().collect::<String>())
+            .collect();
+        let borrowed: Vec<&str> = owned.iter().map(String::as_str).collect();
+        if let Some(header) =
+            portia_sandbox::infer_enclosing_scope_header(&borrowed, &path)
+        {
+            prop_assert!(!header.is_empty(), "{path:?} produced an empty header");
+            prop_assert!(
+                header.len() <= portia_sandbox::MAX_ENCLOSING_SCOPE_HEADER_BYTES,
+                "{header:?} is {} bytes",
+                header.len()
+            );
+            prop_assert!(!header.contains('\n') && !header.contains('\r'), "{header:?}");
+            prop_assert!(header.chars().all(|ch| !ch.is_control()), "{header:?}");
+            prop_assert!(std::str::from_utf8(header.as_bytes()).is_ok(), "{header:?}");
+            prop_assert!(
+                header.chars().next().is_some_and(|ch| !ch.is_whitespace()),
+                "{header:?}"
+            );
+        }
+        prop_assert_eq!(
+            portia_sandbox::READ_SCOPE_HEADER_PREFIX,
+            " | in: ",
+            "interior Read headers must announce the enclosing scope with ` | in: `"
+        );
+    }
 }

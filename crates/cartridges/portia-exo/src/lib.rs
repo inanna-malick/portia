@@ -47,7 +47,7 @@ pub use portia_core::exo::{
     INKLING_NATURAL_VOCAB_LIMIT, INKLING_SWA_WINDOW_TOKENS, INKLING_UNPADDED_VOCAB_SIZE,
     INKLING_VOCAB_SIZE,
 };
-pub use portia_core::{ExoRoleStance, GitCommitSha, JjOpId};
+pub use portia_core::{ExoHyloPhase, ExoRoleStance, GitCommitSha, JjOpId};
 pub use sandbox::{
     archive_vcs_replay_tar_gz, compute_repo_hash16, copy_dir_recursive_preserving_symlinks,
     exo_control_root_for_repo, export_clean_workspace_patch, list_local_jj_op_log_ids,

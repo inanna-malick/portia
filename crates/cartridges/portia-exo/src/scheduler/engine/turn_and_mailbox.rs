@@ -123,11 +123,14 @@ pub(super) fn build_turn_record_for_completed(
 
     let plate24b_body = outcome.format_plate24b_payload(turn_id, kv_seq_len);
     let body_bpe = encode_plain_internal(bpe_encoder, &plate24b_body)?;
+    let tool_name_bpe = encode_plain_internal(bpe_encoder, completed.mode.as_str())?;
     let obs_tokens = match &outcome {
         ExoToolOutcome::Ok { .. } => {
-            FramedWireTokens::frame_role_text(ExoRoleEnvelope::Tool, &body_bpe)
+            FramedWireTokens::frame_named_tool_obs(&tool_name_bpe, &body_bpe)
         }
-        ExoToolOutcome::ModelError { .. } => FramedWireTokens::frame_tool_error(&body_bpe),
+        ExoToolOutcome::ModelError { .. } => {
+            FramedWireTokens::frame_named_tool_error(&tool_name_bpe, &body_bpe)
+        }
     };
     let obs_wire_text = plate24b_body;
 

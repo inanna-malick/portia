@@ -138,6 +138,7 @@ impl WireFormatCodec<ForkRequest> for MarkdownSectionCodec {
                 boot_mode,
                 owned_paths,
                 contract,
+                effort: None,
             });
         }
         Ok(ForkRequest {

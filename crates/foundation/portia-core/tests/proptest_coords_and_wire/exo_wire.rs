@@ -40,6 +40,8 @@ proptest! {
             .seal_end_sampling();
         let obs_frame = FramedWireTokens::frame_named_tool_obs(&tool_name, &bpe_a);
         let err_frame = FramedWireTokens::frame_tool_error(&bpe_b);
+        let named_err_frame = FramedWireTokens::frame_named_tool_error(&tool_name, &bpe_b);
+        prop_assert!(validate_framed_wire(named_err_frame.as_slice()).is_ok());
 
         for role in ExoRoleEnvelope::ALL {
             let role_frame = FramedWireTokens::frame_role_text(role, &bpe_a);
@@ -52,7 +54,8 @@ proptest! {
             .concat_framed(&think_frame)
             .concat_framed(&call_frame)
             .concat_framed(&obs_frame)
-            .concat_framed(&err_frame);
+            .concat_framed(&err_frame)
+            .concat_framed(&named_err_frame);
         prop_assert!(validate_framed_wire(full_transcript.as_slice()).is_ok());
         let rt_json = serde_json::to_string(&full_transcript).expect("ser");
         let rt: FramedWireTokens = serde_json::from_str(&rt_json).expect("de");

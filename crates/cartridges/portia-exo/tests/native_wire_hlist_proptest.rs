@@ -158,7 +158,7 @@ proptest! {
         let paths = if opt {vec![path.clone(), WorkspaceRelPath::root_dot()]} else {vec![]};
         let task = SubtaskSpec {name: "test_agent".into(), role_stance: ExoRoleStance::ALL[role],
             boot_mode: if opt {ForkBootMode::CachedClone {boot_trim_script: flag.then(|| format!("ctx.h2('Notes', {}).build()", serde_json::json!(arg)))}} else {ForkBootMode::DoorwayFresh},
-            owned_paths: if flag {OwnedPathSet::Prefixes([path.clone()].into_iter().collect())} else {OwnedPathSet::Unrestricted}, contract: raw.clone()};
+            owned_paths: if flag {OwnedPathSet::Prefixes([path.clone()].into_iter().collect())} else {OwnedPathSet::Unrestricted}, contract: raw.clone(), effort: None};
         let edit = SingleFileEdit {path: path.clone(), old: raw.clone(), new: format!("{raw}\n"), replace_all: flag};
         let calls = [
             ExoToolCall::Read(ReadRequest {spans: NonEmptyVec::from_head_tail(LineSpanSpec {path: path.clone(), lo: opt.then_some(index), hi: flag.then_some(index+1)}, [LineSpanSpec {path: WorkspaceRelPath::root_dot(), lo: None, hi: None}])}),
@@ -1040,7 +1040,19 @@ fn profiles_and_reviewer_mount_the_expected_tools() {
         ExoWireProfile::LegacyJson,
         ExoWireProfile::NativeSympathetic,
     ] {
-        assert_eq!(render_byte0_legend_for_profile(profile).lines().count(), 13);
+        let legend = render_byte0_legend_for_profile(profile);
+        assert!(!legend.is_empty(), "{profile:?}");
+        match profile {
+            ExoWireProfile::LegacyJson => {
+                assert_eq!(legend, portia_exo::EXO_TOOL_DECLARE_JSON);
+                assert_eq!(legend, portia_core::exo::EXO_TOOL_DECLARE_XML);
+                assert!(legend.starts_with('[') && legend.ends_with(']'));
+            }
+            ExoWireProfile::NativeSympathetic => {
+                assert_eq!(legend.lines().count(), 13);
+                assert!(!legend.contains("\"path\""));
+            }
+        }
     }
     let mut mounted = BTreeMap::new();
     ReviewerReadOnlyToolset::collect_compiled_wires(&mut mounted).unwrap();

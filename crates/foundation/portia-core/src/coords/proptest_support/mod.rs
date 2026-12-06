@@ -295,6 +295,8 @@ fn arb_single_framed_envelope() -> BoxedStrategy<FramedWireTokens> {
     let model_text = (any::<bool>(), arb_plain_bpe_tokens())
         .prop_map(|(open_env, body)| FramedWireTokens::frame_model_text(open_env, &body));
     let tool_err = arb_plain_bpe_tokens().prop_map(|err| FramedWireTokens::frame_tool_error(&err));
+    let named_tool_err = (arb_plain_bpe_tokens(), arb_plain_bpe_tokens())
+        .prop_map(|(name, err)| FramedWireTokens::frame_named_tool_error(&name, &err));
     let model_think = (arb_plain_bpe_tokens(), arb_plain_bpe_tokens())
         .prop_map(|(eff, think)| FramedWireTokens::frame_model_thinking(&eff, &think));
     let exo_invoke = (any::<bool>(), arb_exo_channel(), arb_plain_bpe_tokens())
@@ -307,6 +309,7 @@ fn arb_single_framed_envelope() -> BoxedStrategy<FramedWireTokens> {
         role_obs,
         model_text,
         tool_err,
+        named_tool_err,
         model_think,
         exo_invoke,
     ]

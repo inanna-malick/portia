@@ -1236,6 +1236,7 @@ fn subtask(
         boot_mode,
         owned_paths,
         contract: contract.to_string(),
+        effort: None,
     }
 }
 
@@ -2329,20 +2330,20 @@ async fn organ_welds_plate24b_explicit_verify_reviewer_fork_replay_tape_breakpoi
     ));
     assert_eq!(final_receipt_a.turn_records[9].posture_after, WorktreePosture::VerifiedDiff);
 
-    // Verify Plate 24B wire headers (`<|message_tool|><|content_text|>[t0 op=read kv=...]\n` and
-    // `<|message_tool|><|content_tool_error|>[t4 op=commit kv=...]\n` with empty pre-delimiter!):
+    // Verify Plate 24B wire headers (`<|message_tool|>read<|content_text|>[t0 op=read kv=...]\n` and
+    // `<|message_tool|>commit<|content_tool_error|>[t4 op=commit kv=...]\n`, naming the tool channel):
     let root_prefills = worker_a.prefills("root");
     assert!(
         root_prefills
             .iter()
-            .any(|p| p.starts_with("<|message_tool|><|content_text|>[t0 op=read kv=")),
+            .any(|p| p.starts_with("<|message_tool|>read<|content_text|>[t0 op=read kv=")),
         "missing Plate 24B Ok wire header in: {root_prefills:?}"
     );
     assert!(final_receipt_a.turn_records[..3].iter().all(|turn| turn.outcome_ok));
     assert!(
         root_prefills
             .iter()
-            .any(|p| p.starts_with("<|message_tool|><|content_tool_error|>[t4 op=commit kv=")
+            .any(|p| p.starts_with("<|message_tool|>commit<|content_tool_error|>[t4 op=commit kv=")
                 && p.contains("trivial no-op verify_cmd")),
         "missing trivial Commit verify_cmd rejection in: {root_prefills:?}"
     );
@@ -2835,6 +2836,7 @@ async fn lease_attenuation_enforces_subset_across_fork_kinds_and_msg_subagent_gr
                     boot_mode: ForkBootMode::DoorwayFresh,
                     owned_paths: owned_set(&["src/sub"]),
                     contract: "Work inside src/sub only.".to_string(),
+                    effort: None,
                 },
                 [SubtaskSpec {
                     name: "rev/audit".to_string(),
@@ -2842,6 +2844,7 @@ async fn lease_attenuation_enforces_subset_across_fork_kinds_and_msg_subagent_gr
                     boot_mode: ForkBootMode::DoorwayFresh,
                     owned_paths: owned_set(&[]),
                     contract: "Audit read-only.".to_string(),
+                    effort: None,
                 }],
             ),
         },
@@ -2864,6 +2867,7 @@ async fn lease_attenuation_enforces_subset_across_fork_kinds_and_msg_subagent_gr
                     boot_mode: ForkBootMode::DoorwayFresh,
                     owned_paths: owned_set(&["src/other"]),
                     contract: "Attempt out-of-lease fork.".to_string(),
+                    effort: None,
                 }),
             },
         );
@@ -3063,6 +3067,7 @@ async fn persisted_scheduler_tree_resumes_cleanly_across_fork_pause_with_live_ch
                     boot_mode: ForkBootMode::DoorwayFresh,
                     owned_paths: owned_set(&["src/a.py"]),
                     contract: "Set A = 1.".to_string(),
+                    effort: None,
                 },
                 [SubtaskSpec {
                     name: "impl/wb".to_string(),
@@ -3070,6 +3075,7 @@ async fn persisted_scheduler_tree_resumes_cleanly_across_fork_pause_with_live_ch
                     boot_mode: ForkBootMode::DoorwayFresh,
                     owned_paths: owned_set(&["src/b.py"]),
                     contract: "Set B = 2.".to_string(),
+                    effort: None,
                 }],
             ),
         },
@@ -3756,4 +3762,330 @@ async fn fold_rewind_and_cached_clone_verify_resolved_bank_prefix_sha256_for_sto
         );
         assert_live_slots_match_dom(&scheduler, &worker);
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Brick H2: homogeneous hylo lifecycle (`Unfold` / `Solo` / `Merge`) and scheduler
+// `DoorwayFresh` per-child `effort` tailoring.
+// ---------------------------------------------------------------------------------------------
+
+/// `DoorwayFresh` children mount the subtask-tailored `effort` (`0.20` vs `0.95`), and an omitted
+/// `effort` inherits `parent.effort`.
+#[tokio::test]
+async fn doorway_fresh_child_effort_is_tailored_and_none_inherits_parent() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo, &[("src/a.py", "A = 0\n"), ("src/b.py", "B = 0\n")]);
+    let sandbox = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(
+            portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &repo).expect("sandbox"),
+        ),
+        WorkspaceLease::default(),
+    )
+    .await
+    .expect("init jj");
+
+    let parent_effort = TmlReasoningEffort::from_milli(950).expect("0.95");
+    let mut worker = ExactPythonModelShadowWorker::new_byte_bpe();
+    worker.push_json(
+        "root",
+        ExoChannel::Fork,
+        &ForkRequest {
+            kind: ExoForkKind::Subtasks,
+            subtasks: NonEmptyVec::from_head_tail(
+                SubtaskSpec {
+                    effort: Some(TmlReasoningEffort::LOW),
+                    ..subtask(
+                        "eff/low",
+                        ExoRoleStance::Implementer,
+                        ForkBootMode::DoorwayFresh,
+                        owned_prefixes(&["src/a.py"]),
+                        "Low-effort leaf on src/a.py.",
+                    )
+                },
+                [subtask(
+                    "eff/inherit",
+                    ExoRoleStance::Implementer,
+                    ForkBootMode::DoorwayFresh,
+                    owned_prefixes(&["src/b.py"]),
+                    "Inherits parent effort on src/b.py.",
+                )],
+            ),
+        },
+    );
+
+    let mut scheduler = ActorScheduler::boot_root(
+        &mut worker,
+        sandbox,
+        "Tailor per-child effort.",
+        parent_effort,
+        ActorSchedulerConfig {
+            max_children_per_fork: 4,
+            max_total_turns: 16,
+            ..ActorSchedulerConfig::default()
+        },
+        7,
+        Arc::new(BytePlusOneBpeEncoder),
+    )
+    .await
+    .expect("boot_root");
+
+    scheduler.step_next_turn(&mut worker).await.expect("fork step");
+
+    let low_id = ActorNodeId(ActorId::new("eff/low").expect("actor"));
+    let inherit_id = ActorNodeId(ActorId::new("eff/inherit").expect("actor"));
+    assert_eq!(
+        scheduler.node(&low_id).expect("eff/low node").episode.effort,
+        TmlReasoningEffort::LOW
+    );
+    assert_eq!(
+        scheduler.node(&inherit_id).expect("eff/inherit node").episode.effort,
+        parent_effort
+    );
+    assert!(
+        worker
+            .prefills("eff+low")
+            .iter()
+            .any(|c| c.contains("Thinking effort level: 0.2")),
+        "DoorwayFresh child must prefill its tailored 0.2 effort"
+    );
+    assert!(
+        worker
+            .prefills("eff+inherit")
+            .iter()
+            .any(|c| c.contains("Thinking effort level: 0.95")),
+        "omitted effort must inherit parent 0.95"
+    );
+}
+
+/// `cached_clone` + explicit `effort` is rejected as a recoverable `ModelError` with zero leaked
+/// child KV slots.
+#[tokio::test]
+async fn cached_clone_effort_override_is_recoverable_with_zero_leaked_kv_slots() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo, &[("src/a.py", "A = 0\n")]);
+    let sandbox = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(
+            portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &repo).expect("sandbox"),
+        ),
+        WorkspaceLease::default(),
+    )
+    .await
+    .expect("init jj");
+
+    let mut worker = ExactPythonModelShadowWorker::new_byte_bpe();
+    worker.push_json(
+        "root",
+        ExoChannel::Fork,
+        &ForkRequest {
+            kind: ExoForkKind::Helper,
+            subtasks: NonEmptyVec::singleton(SubtaskSpec {
+                effort: Some(TmlReasoningEffort::LOW),
+                ..subtask(
+                    "impl/clone",
+                    ExoRoleStance::Implementer,
+                    ForkBootMode::CachedClone { boot_trim_script: None },
+                    owned_prefixes(&[]),
+                    "Must be rejected: cached_clone cannot retune effort.",
+                )
+            }),
+        },
+    );
+
+    let mut scheduler = ActorScheduler::boot_root(
+        &mut worker,
+        sandbox,
+        "Reject cached_clone effort override.",
+        TmlReasoningEffort::XHigh099,
+        ActorSchedulerConfig {
+            max_total_turns: 8,
+            ..ActorSchedulerConfig::default()
+        },
+        11,
+        Arc::new(BytePlusOneBpeEncoder),
+    )
+    .await
+    .expect("boot_root");
+
+    scheduler
+        .step_next_turn(&mut worker)
+        .await
+        .expect("rejected fork must surface as a recoverable model error, not a fatal scheduler error");
+
+    let clone_id = ActorNodeId(ActorId::new("impl/clone").expect("actor"));
+    assert!(
+        scheduler.node(&clone_id).is_none(),
+        "rejected cached_clone subtask must not be spawned"
+    );
+    assert_eq!(
+        scheduler.nodes().len(),
+        1,
+        "only the root node may exist after a rejected fork"
+    );
+    assert!(
+        worker.prefills("impl+clone").is_empty(),
+        "no child KV slot may be created/prefilled for a rejected fork"
+    );
+    assert!(
+        worker.cloned_pairs.is_empty(),
+        "rejected cached_clone must perform zero KV clone operations"
+    );
+
+    let root_tree = &scheduler.node(scheduler.root_id()).expect("root").episode.context_tree;
+    let portia_exo::ContextNode::TurnRecord(record) =
+        &root_tree.children.last().expect("fork turn record").label
+    else {
+        panic!("expected a turn record for the rejected fork");
+    };
+    // The scripted turn reaches the scheduler as wire JSON, so `decode_subtask_strict` rejects the
+    // `cached_clone` + `effort` combination at the wire boundary (`ParseOnceAtDoor`) as a
+    // `CachedCloneEffortOverride`; direct struct-API callers surface `SupervisionRejected` instead.
+    assert!(
+        matches!(
+            &record.outcome,
+            portia_exo::ExoToolOutcome::ModelError {
+                channel: ExoChannel::Fork,
+                error: portia_exo::ModelVisibleToolError::CachedCloneEffortOverride {
+                    subtask,
+                    ..
+                },
+            } if subtask == "impl/clone"
+        ) || matches!(
+            &record.outcome,
+            portia_exo::ExoToolOutcome::ModelError {
+                channel: ExoChannel::Fork,
+                error: portia_exo::ModelVisibleToolError::SupervisionRejected { detail, .. },
+            } if detail.contains("cannot override thinking effort")
+        ),
+        "expected recoverable `CachedCloneEffortOverride`/`SupervisionRejected` mentioning the effort \
+         override, got {:?}",
+        record.outcome
+    );
+}
+
+/// Homogeneous `Unfold -> Solo -> Merge` phase transitions plus a zero-write-lease helper that
+/// receives `grant_paths`, executes its edit, and is `OctoMerge`d back into the parent.
+#[tokio::test]
+async fn homogeneous_hylo_unfold_solo_merge_with_zero_write_lease_grant_paths() {
+    use portia_core::ExoHyloPhase;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    init_git_repo_with_checks(
+        &repo,
+        &[("src/__init__.py", ""), ("src/a.py", "A = 0\n")],
+        &[
+            ("helper_ok", "from src.a import A\nassert A == 7"),
+            ("integrated", "from src.a import A\nassert A == 7"),
+        ],
+    );
+    let sandbox = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(
+            portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &repo).expect("sandbox"),
+        ),
+        WorkspaceLease::default(),
+    )
+    .await
+    .expect("init jj");
+
+    let mut worker = ExactPythonModelShadowWorker::new_byte_bpe();
+    worker.push_json(
+        "root",
+        ExoChannel::Fork,
+        &ForkRequest {
+            kind: ExoForkKind::Helper,
+            subtasks: NonEmptyVec::singleton(subtask(
+                "helper",
+                ExoRoleStance::Implementer,
+                ForkBootMode::DoorwayFresh,
+                owned_prefixes(&[]),
+                "Ask for `src` write access, then set A = 7 in src/a.py.",
+            )),
+        },
+    );
+    worker.push_json(
+        "root",
+        ExoChannel::MsgSubagent,
+        &MsgSubagentRequest {
+            to: NonEmptyVec::singleton(ActorId::new("helper").expect("actor")),
+            directive: "Granted `src`; set A = 7 and commit.".to_string(),
+            grant_paths: vec![WorkspaceRelPath::new("src").expect("path")],
+        },
+    );
+    worker.push_json("root", ExoChannel::Commit, &commit_check("verify merged helper", "integrated"));
+    worker.push_json("root", ExoChannel::Respond, &respond_ok("helper edit merged", &["src/a.py"]));
+
+    worker.push_json("helper", ExoChannel::Read, &read_span("src/a.py", 1, 2));
+    worker.push_json("helper", ExoChannel::MsgParent, &msg_parent_req("need write access to `src`", true));
+    worker.push_json("helper", ExoChannel::Edit, &single_edit("src/a.py", "A = 0", "A = 7"));
+    worker.push_json("helper", ExoChannel::Commit, &commit_check("set A = 7", "helper_ok"));
+    worker.push_json("helper", ExoChannel::Respond, &respond_ok("A = 7", &["src/a.py"]));
+
+    let mut scheduler = ActorScheduler::boot_root(
+        &mut worker,
+        sandbox,
+        "Grant the zero-write helper and merge its edit.",
+        TmlReasoningEffort::XHigh099,
+        ActorSchedulerConfig {
+            max_tree_depth: 3,
+            max_concurrent_gpu_slots: 3,
+            max_children_per_fork: 2,
+            max_total_turns: 24,
+            ..ActorSchedulerConfig::default()
+        },
+        23,
+        Arc::new(BytePlusOneBpeEncoder),
+    )
+    .await
+    .expect("boot_root");
+
+    let root_id = scheduler.root_id().clone();
+    let helper_id = ActorNodeId(ActorId::new("helper").expect("actor"));
+    assert_eq!(
+        scheduler.node(&root_id).expect("root").episode.epistemic.hylo_phase(),
+        ExoHyloPhase::Unfold
+    );
+    assert!(scheduler
+        .node(&root_id)
+        .expect("root")
+        .lease
+        .has_writable_paths());
+
+    let mut saw_grant = false;
+    let mut saw_merge = false;
+    let mut saw_unfold_with_children = false;
+    while !scheduler.is_root_terminal() {
+        let root_epistemic = &scheduler.node(&root_id).expect("root").episode.epistemic;
+        let phase = root_epistemic.hylo_phase();
+        if phase == ExoHyloPhase::Merge {
+            saw_merge = true;
+        }
+        if phase == ExoHyloPhase::Unfold
+            && (root_epistemic.active_children > 0 || root_epistemic.has_suspended_children)
+        {
+            saw_unfold_with_children = true;
+        }
+        if let Some(helper_node) = scheduler.node(&helper_id) {
+            if helper_node.lease.has_writable_paths()
+                && helper_node.episode.epistemic.has_writable_paths
+            {
+                saw_grant = true;
+            }
+        }
+        scheduler.step_next_turn(&mut worker).await.expect("step");
+    }
+
+    assert!(saw_unfold_with_children, "root must be `Unfold` while children are live");
+    assert!(saw_grant, "zero-write-lease helper must receive `grant_paths`");
+    assert!(saw_merge, "parent must enter `Merge` after the child is integrated");
+    assert_eq!(
+        scheduler.node(&root_id).expect("root").episode.epistemic.hylo_phase(),
+        ExoHyloPhase::Solo,
+        "terminal root is a leaf `Solo` executor after merge"
+    );
+
+    let mut final_sb = scheduler.into_sandbox();
+    let head = final_sb.finalize_to_git_head().await.expect("finalize");
+    assert_ne!(head, final_sb.base_git_rev());
 }
