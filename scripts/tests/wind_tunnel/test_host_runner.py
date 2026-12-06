@@ -13,6 +13,10 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import MagicMock, patch
 
+_SCRIPTS_DIR = Path(__file__).resolve().parents[2]
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
 from wsm_cavalry import wind_tunnel
 from wsm_cavalry.wind_tunnel import (
     CompileRungSpec,
@@ -388,6 +392,168 @@ class PreflightAndPipelineTests(unittest.TestCase):
             for rel_p, exp_digest in manifest["files_sha256"].items():
                 actual = hashlib.sha256((ws / rel_p).read_bytes()).hexdigest()
                 self.assertEqual(actual, exp_digest)
+
+    def test_spec_rebind_validation_and_roundtrip(self) -> None:
+        spec = HostPipelineSpec(
+            scale_tag="08b_post",
+            model_id="Qwen/Qwen3.5-0.8B",
+            rebind_source_rel_path="rebind_src/08b_post/captures_cal_24w_08b_post.json",
+            include_stock_baseline=True,
+            compile_rungs=(CompileRungSpec(rung_tag="r1", enable_stages=("OrientTrunk",)),),
+            eval_suites=(EvalSuiteRunSpec.parse("dev12_luna"),),
+        )
+        self.assertFalse(spec.has_harvest)
+        self.assertTrue(spec.has_capture_input)
+        self.assertEqual(HostPipelineSpec.from_json(spec.to_json()), spec)
+
+        with self.assertRaises(ValueError):
+            HostPipelineSpec(
+                scale_tag="08b_post",
+                model_id="Qwen/Qwen3.5-0.8B",
+                compile_rungs=(CompileRungSpec(rung_tag="r1", enable_stages=("OrientTrunk",)),),
+            )
+        with self.assertRaises(ValueError):
+            HostPipelineSpec(
+                scale_tag="08b_post",
+                model_id="Qwen/Qwen3.5-0.8B",
+                harvest_cal_worlds=4,
+                rebind_source_rel_path="rebind_src/08b_post/captures_cal.json",
+            )
+        with self.assertRaises(ValueError):
+            HostPipelineSpec(
+                scale_tag="08b_post",
+                model_id="Qwen/Qwen3.5-0.8B",
+                rebind_source_rel_path="../escape.json",
+            )
+
+    def test_rebind_capture_and_co_resident_stock_baseline_pipeline(self) -> None:
+        with TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws"
+            snap_dir = Path(tmp) / "hf_snap_08b"
+            snap_dir.mkdir(parents=True)
+            (snap_dir / "config.json").write_text("{}", encoding="utf-8")
+            src_rel = "rebind_src/08b_post/captures_cal_24w_08b_post.json"
+            src_cap = ws / src_rel
+            src_cap.parent.mkdir(parents=True)
+            src_cap.write_text('{"schema":"portable_capture"}', encoding="utf-8")
+
+            recorded_argvs: list[list[str]] = []
+
+            def fake_subproc_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+                self.assertIs(kwargs.get("shell"), False)
+                recorded_argvs.append(list(argv))
+                if argv[0] == "nvidia-smi":
+                    return subprocess.CompletedProcess(argv, 0, stdout="18000\n", stderr="")
+                if "--rebind-capture-from" in argv:
+                    cap_out = Path(argv[argv.index("--oracle-capture-out") + 1])
+                    cap_out.parent.mkdir(parents=True, exist_ok=True)
+                    cap_out.write_text('{"schema":"rebound_capture"}', encoding="utf-8")
+                    (cap_out.parent / "captures_rebound_08b_post.operands.safetensors").write_bytes(b"OPS")
+                    return subprocess.CompletedProcess(argv, 0, stdout="rebind ok", stderr="")
+                if len(argv) >= 2 and argv[1] == "compile":
+                    cart_out = Path(argv[argv.index("--out-json") + 1])
+                    sc_out = Path(argv[argv.index("--scorecard-out-json") + 1])
+                    cart_out.write_text(
+                        json.dumps({"compilation": {"interference": {"allocated_groups": 1, "omitted_groups": []}}}),
+                        encoding="utf-8",
+                    )
+                    sc_out.write_text(
+                        json.dumps({"stages": {"OrientTrunk": {"disposition": "fitted", "receiver_groups": {"l": 0}}}}),
+                        encoding="utf-8",
+                    )
+                    return subprocess.CompletedProcess(argv, 0, stdout="compile ok", stderr="")
+                if "--out-json" in argv and "nursery" in argv:
+                    rep_out = Path(argv[argv.index("--out-json") + 1])
+                    fail_out = Path(argv[argv.index("--failures-jsonl") + 1])
+                    rep_out.write_text(json.dumps({"overall": {"passed": 10, "nodes": 12}}), encoding="utf-8")
+                    fail_out.write_text("", encoding="utf-8")
+                    return subprocess.CompletedProcess(argv, 0, stdout="eval ok", stderr="")
+                raise AssertionError(f"Unexpected subprocess argv: {argv!r}")
+
+            spec = HostPipelineSpec(
+                scale_tag="08b_post",
+                model_id="Qwen/Qwen3.5-0.8B",
+                workspace_root=str(ws),
+                arm_prefix="wt_stock",
+                rebind_source_rel_path=src_rel,
+                include_stock_baseline=True,
+                compile_rungs=(
+                    CompileRungSpec(rung_tag="r1_orient", enable_stages=("OrientTrunk",)),
+                    CompileRungSpec(rung_tag="r2_full", enable_stages=("OrientTrunk", "ModePlan")),
+                ),
+                eval_suites=(EvalSuiteRunSpec.parse("dev12_luna"),),
+                model_path_override=str(snap_dir),
+            )
+            archive = Path(tmp) / "rebind_stock_results.tar.gz"
+            fake_daemon = MagicMock()
+            fake_daemon.poll.return_value = None
+            popen_calls: list[list[str]] = []
+
+            def fake_popen(cmd: list[str], **_kw: object) -> MagicMock:
+                popen_calls.append(list(cmd))
+                return fake_daemon
+
+            def fake_health(port: int, **_kw: object) -> dict[str, object] | None:
+                if port == 18880 and popen_calls:
+                    return {"status": "ok", "executable_ready": True, "worker_pid": 4000}
+                return None
+
+            with (
+                patch.object(wind_tunnel.subprocess, "run", side_effect=fake_subproc_run),
+                patch.object(wind_tunnel.subprocess, "Popen", side_effect=fake_popen),
+                patch.object(wind_tunnel, "probe_daemon_health", side_effect=fake_health),
+            ):
+                manifest = run_host_pipeline(spec, out_archive=archive)
+
+            # Resident HTTP daemon spawned ONCE and reused across Stock + Rung 1 + Rung 2!
+            self.assertEqual(len(popen_calls), 1)
+
+            # 1. Rebind ran first without any live harvest flags (--calibration-worlds / --load-bank-json on capture)
+            rebind_idx = next(i for i, cmd in enumerate(recorded_argvs) if "--rebind-capture-from" in cmd)
+            compile_indices = [i for i, cmd in enumerate(recorded_argvs) if len(cmd) >= 2 and cmd[1] == "compile"]
+            self.assertEqual(len(compile_indices), 2)
+            self.assertLess(rebind_idx, compile_indices[0])
+            rebind_cmd = recorded_argvs[rebind_idx]
+            expected_rebound = str(ws.resolve() / "captures" / "08b_post" / "captures_rebound_08b_post.json")
+            self.assertEqual(
+                rebind_cmd,
+                [
+                    str(ws.resolve() / "bin" / "portia-lab"),
+                    "nursery",
+                    "--app",
+                    "sql",
+                    "--rebind-capture-from",
+                    str(ws.resolve() / src_rel),
+                    "--model",
+                    str(snap_dir.resolve()),
+                    "--model-family",
+                    "Qwen/Qwen3.5-0.8B",
+                    "--oracle-capture-out",
+                    expected_rebound,
+                ],
+            )
+            for cmd in recorded_argvs:
+                if "--oracle-capture-out" in cmd:
+                    self.assertIn("--rebind-capture-from", cmd)
+            for comp_i in compile_indices:
+                comp_cmd = recorded_argvs[comp_i]
+                self.assertEqual(comp_cmd[comp_cmd.index("--input-json") + 1], expected_rebound)
+
+            # 2. Stock + Rung 1 + Rung 2 evaluated in one pipeline call on resident HTTP worker
+            eval_cmds = [cmd for cmd in recorded_argvs if "nursery" in cmd and "--out-json" in cmd]
+            cart_args = [cmd[cmd.index("--cartridge") + 1] for cmd in eval_cmds]
+            self.assertEqual(
+                cart_args,
+                [
+                    "none",
+                    str(ws.resolve() / "cartridges" / "cartridge_r1_orient_08b_post.json"),
+                    str(ws.resolve() / "cartridges" / "cartridge_r2_full_08b_post.json"),
+                ],
+            )
+            self.assertEqual(
+                [r["round_tag"] for r in manifest["runs"]],
+                ["wt_stock_dev12_luna", "r1_orient_dev12_luna", "r2_full_dev12_luna"],
+            )
 
 
 if __name__ == "__main__":

@@ -42,6 +42,17 @@ def verify_worker_proc_cmdline(pid: int, port: int, *, proc_root: Path | None = 
     return has_worker_script
 
 
+def _proc_matches_model_path(pid: int, port: int, expected_model: str, *, proc_root: Path | None = None) -> bool:
+    if not _pkg.verify_worker_proc_cmdline(pid, port, proc_root=proc_root):
+        return False
+    try:
+        raw = ((proc_root or _pkg.Path("/proc")) / str(int(pid)) / "cmdline").read_bytes() + b"\x00"
+    except OSError:
+        return False
+    enc = expected_model.encode("utf-8")
+    return (b"--model-path\x00" + enc + b"\x00") in raw or (b"--model-path=" + enc + b"\x00") in raw
+
+
 def probe_daemon_health(
     port: int,
     *,
@@ -110,6 +121,7 @@ class DaemonSupervisor:
         self.port_map: dict[str, int] = dict(port_map or _pkg.HTTP_DAEMON_PORTS)
         self.proc_root = proc_root or _pkg.Path("/proc")
         self._owned_procs: dict[int, Any] = {}
+        self._owned_models: dict[int, str] = {}
 
     def port_for_scale(self, scale_tag: str) -> int:
         if scale_tag not in self.port_map:
@@ -133,6 +145,7 @@ class DaemonSupervisor:
     def stop_port(self, port: int, *, wait_timeout: float = 15.0) -> bool:
         """Stop an owned `Popen` handle or a `/proc/<pid>/cmdline`-verified warm worker on `port`."""
         port_int = int(port)
+        self._owned_models.pop(port_int, None)
         owned = self._owned_procs.pop(port_int, None)
         if owned is not None:
             if owned.poll() is None:
@@ -225,11 +238,22 @@ class DaemonSupervisor:
         port = self.port_for_scale(scale_tag)
         effective_model = eff_model if eff_model is not None else model_id
 
-        if not has_custom_path:
-            existing = _pkg.probe_daemon_health(port, host=self.host)
-            if self._is_health_ready(existing):
+        existing = _pkg.probe_daemon_health(port, host=self.host)
+        if self._is_health_ready(existing):
+            if not has_custom_path:
                 return f"http://{self.host}:{port}"
-        else:
+            assert existing is not None
+            owned = self._owned_procs.get(port)
+            if (
+                owned is not None
+                and owned.poll() is None
+                and self._owned_models.get(port) == str(effective_model)
+            ) or _proc_matches_model_path(
+                int(existing["worker_pid"]), port, str(effective_model), proc_root=self.proc_root
+            ):
+                return f"http://{self.host}:{port}"
+            self.stop_port(port)
+        elif port in self._owned_procs:
             self.stop_port(port)
 
         self.drain_for_scale(scale_tag, target_port=port)
@@ -273,11 +297,13 @@ class DaemonSupervisor:
                 shell=False,
             )
         self._owned_procs[port] = proc
+        self._owned_models[port] = str(effective_model)
 
         deadline = _pkg.time.monotonic() + startup_timeout
         while _pkg.time.monotonic() < deadline:
             if proc.poll() is not None:
                 self._owned_procs.pop(port, None)
+                self._owned_models.pop(port, None)
                 tail = log_path.read_text(encoding="utf-8", errors="replace")[-2000:]
                 raise DaemonSupervisionError(
                     f"HTTP daemon {scale_tag} exited early (rc={proc.returncode}):\n{tail}"

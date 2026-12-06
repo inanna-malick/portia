@@ -82,6 +82,7 @@ _WIND_TUNNEL_EXPORTS: frozenset[str] = frozenset(
         "probe_daemon_health",
         "query_free_vram_mib",
         "resolve_cached_hf_snapshot",
+        "resolve_rebind_source_capture",
         "run_host_pipeline",
         "stage_portable_bundle_tarball",
         "sync_bundle_and_banks_to_lease",

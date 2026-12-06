@@ -281,7 +281,9 @@ class HostPipelineSpec:
     harvest_cal_channel: str = "colleague"
     calibration_thinking_tokens: int | None = None
     with_on_policy_rollout: bool = False
+    rebind_source_rel_path: str | None = None
     harvest_only: bool = False
+    include_stock_baseline: bool = False
     compile_rungs: tuple[CompileRungSpec, ...] = ()
     eval_suites: tuple[EvalSuiteRunSpec, ...] = ()
     with_xray: bool = False
@@ -307,14 +309,28 @@ class HostPipelineSpec:
                 object.__setattr__(self, "harvest_cal_seed_tag", stag)
         if self.harvest_cal_channel not in _pkg.VALID_CHANNELS:
             raise ValueError(f"Invalid harvest_cal_channel {self.harvest_cal_channel!r}")
-        if self.compile_rungs and not (self.harvest_cal_bank or self.harvest_cal_worlds is not None):
-            raise ValueError("compile_rungs require harvest_cal_bank or harvest_cal_worlds")
+        if self.rebind_source_rel_path is not None:
+            rel = str(self.rebind_source_rel_path).strip()
+            if not rel or _pkg.Path(rel).is_absolute() or ".." in _pkg.Path(rel).parts:
+                raise ValueError(f"Invalid rebind_source_rel_path {self.rebind_source_rel_path!r}")
+            object.__setattr__(self, "rebind_source_rel_path", rel)
+        if self.rebind_source_rel_path and (
+            self.has_harvest or self.harvest_cal_seed is not None or self.with_on_policy_rollout
+        ):
+            raise ValueError("rebind_source_rel_path is mutually exclusive with harvest_cal_* options")
+        if self.compile_rungs and not self.has_capture_input:
+            raise ValueError("compile_rungs require harvest_cal_bank, harvest_cal_worlds, or rebind_source_rel_path")
+        object.__setattr__(self, "include_stock_baseline", bool(self.include_stock_baseline))
         object.__setattr__(self, "compile_rungs", tuple(self.compile_rungs))
         object.__setattr__(self, "eval_suites", tuple(self.eval_suites))
 
     @property
     def has_harvest(self) -> bool:
         return bool(self.harvest_cal_bank) or self.harvest_cal_worlds is not None
+
+    @property
+    def has_capture_input(self) -> bool:
+        return self.has_harvest or bool(self.rebind_source_rel_path)
 
     def calibration_stem(self) -> str | None:
         if self.harvest_cal_bank:
@@ -339,6 +355,7 @@ class HostPipelineSpec:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> HostPipelineSpec:
+        cal_think = data.get("calibration_thinking_tokens")
         return cls(
             scale_tag=str(data["scale_tag"]),
             model_id=str(data["model_id"]),
@@ -355,13 +372,11 @@ class HostPipelineSpec:
             harvest_cal_seed=data.get("harvest_cal_seed"),
             harvest_cal_seed_tag=data.get("harvest_cal_seed_tag"),
             harvest_cal_channel=str(data.get("harvest_cal_channel", "colleague")),
-            calibration_thinking_tokens=(
-                int(data["calibration_thinking_tokens"])
-                if data.get("calibration_thinking_tokens") is not None
-                else None
-            ),
+            calibration_thinking_tokens=int(cal_think) if cal_think is not None else None,
             with_on_policy_rollout=bool(data.get("with_on_policy_rollout", False)),
+            rebind_source_rel_path=data.get("rebind_source_rel_path"),
             harvest_only=bool(data.get("harvest_only", False)),
+            include_stock_baseline=bool(data.get("include_stock_baseline", False)),
             compile_rungs=tuple(CompileRungSpec.from_dict(r) for r in (data.get("compile_rungs") or ())),
             eval_suites=tuple(EvalSuiteRunSpec.from_dict(s) for s in (data.get("eval_suites") or ())),
             with_xray=bool(data.get("with_xray", False)),

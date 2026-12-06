@@ -84,6 +84,7 @@ from .host_runner import (
 from .remote_driver import (
     _extract_and_verify_compact_archive,
     execute_remote_wind_tunnel,
+    resolve_rebind_source_capture,
     stage_portable_bundle_tarball,
     sync_bundle_and_banks_to_lease,
     teardown_colab_pool,
@@ -124,6 +125,7 @@ __all__ = [
     "probe_daemon_health",
     "query_free_vram_mib",
     "resolve_cached_hf_snapshot",
+    "resolve_rebind_source_capture",
     "resolve_repo_root",
     "resolve_scripts_dir",
     "run_host_pipeline",

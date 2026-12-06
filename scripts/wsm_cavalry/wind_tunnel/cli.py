@@ -113,6 +113,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_up = sub.add_parser("uplift", help="Harvest, compile WindTunnelRapid rungs, smoke-check, and evaluate")
     _add_common_remote_args(p_up)
     _add_eval_options(p_up, default_suites="dev12_luna")
+    p_up.add_argument("--arm-prefix", default="wt_stock")
+    p_up.add_argument("--include-stock", action="store_true", help="Co-evaluate stock baseline alongside compiled rungs")
+    p_up.add_argument("--rebind-source-dir", default="", help="Local directory with <scale_tag>/captures_*.json to rebind")
     p_up.add_argument("--cal-bank", default="")
     p_up.add_argument("--cal-worlds", type=int, default=None)
     p_up.add_argument("--cal-seed", default="")
@@ -208,17 +211,28 @@ def _cmd_sweep(args: argparse.Namespace, *, is_uplift: bool) -> int:
     scales = _split_csv(args.models)
     bins_dir = _pkg.Path(args.portable_bins_dir) if args.portable_bins_dir else None
     banks_dir = _pkg.Path(args.banks_dir) if args.banks_dir else None
+    rebind_dir = (
+        _pkg.Path(args.rebind_source_dir).expanduser().resolve()
+        if is_uplift and str(args.rebind_source_dir).strip()
+        else None
+    )
     wh = _pkg.Path(args.wheelhouse_bundle) if args.wheelhouse_bundle else None
     db_path = _pkg.Path(args.frontier_db) if args.frontier_db else None
 
-    try:
-        for idx, scale_tag in enumerate(scales):
-            lease = pool.leases[idx % len(pool.leases)]
-            spec = _pkg.HostPipelineSpec(
+    specs: list[tuple[str, _pkg.HostPipelineSpec]] = []
+    for scale_tag in scales:
+        rebind_rel = (
+            f"rebind_src/{scale_tag}/{_pkg.resolve_rebind_source_capture(rebind_dir, scale_tag).name}"
+            if rebind_dir is not None
+            else None
+        )
+        specs.append((
+            scale_tag,
+            _pkg.HostPipelineSpec(
                 scale_tag=scale_tag,
                 model_id=_pkg.POST_MODELS[scale_tag],
                 workspace_root=args.remote_root,
-                arm_prefix=getattr(args, "arm_prefix", "wt_stock"),
+                arm_prefix=args.arm_prefix,
                 dialect=args.dialect,
                 decode_preset=args.decode_preset,
                 worker_transport=args.worker_transport,
@@ -231,12 +245,19 @@ def _cmd_sweep(args: argparse.Namespace, *, is_uplift: bool) -> int:
                 harvest_cal_seed_tag=cal_seed_tag,
                 harvest_cal_channel=args.cal_channel if is_uplift else "colleague",
                 calibration_thinking_tokens=args.calibration_thinking_tokens if is_uplift else None,
+                rebind_source_rel_path=rebind_rel,
                 harvest_only=bool(args.harvest_only) if is_uplift else False,
+                include_stock_baseline=bool(args.include_stock) if is_uplift else False,
                 compile_rungs=rungs,
                 eval_suites=suites,
                 with_xray=bool(args.with_xray),
                 force=bool(args.force),
-            )
+            ),
+        ))
+
+    try:
+        for idx, (_scale_tag, spec) in enumerate(specs):
+            lease = pool.leases[idx % len(pool.leases)]
             _pkg.execute_remote_wind_tunnel(
                 lease,
                 spec,
@@ -244,6 +265,7 @@ def _cmd_sweep(args: argparse.Namespace, *, is_uplift: bool) -> int:
                 scripts_only=bool(args.scripts_only or idx > 0),
                 portable_bins_dir=bins_dir,
                 banks_dir=banks_dir,
+                rebind_source_dir=rebind_dir,
                 frontier_db_path=db_path,
                 wheelhouse_bundle=wh,
                 teardown_on_exit=False,
