@@ -3,7 +3,8 @@
 //! generators.
 
 use super::defs::{
-    is_trivial_verify_cmd, ACTOR_ID_PATTERN, TURN_ID_SLUG_PATTERN, WORKSPACE_REL_PATH_PATTERN,
+    is_trivial_verify_cmd, ACTOR_ID_PATTERN, REASONING_EFFORT_WIRE_PATTERN, TURN_ID_SLUG_PATTERN,
+    WORKSPACE_REL_PATH_PATTERN,
 };
 use super::{all_exo_tool_schemas, JsonSchemaFrame, ToolSchemaDef};
 use crate::types::TurnId;
@@ -338,6 +339,14 @@ pub fn sample_permuted_tool_wire_json(
                             let decoded = format!("impl_{a}/sub-{b}");
                             let wire = format!("\"{decoded}\"");
                             SampledJsonNode::Str { decoded, wire }
+                        } else if pat == REASONING_EFFORT_WIRE_PATTERN {
+                            const EFFORT_SAMPLES: &[&str] =
+                                &["none", "low", "0.2", "0.95", "xhigh"];
+                            let decoded = EFFORT_SAMPLES
+                                [(splitmix_next(rng) as usize) % EFFORT_SAMPLES.len()]
+                            .to_string();
+                            let wire = format!("\"{decoded}\"");
+                            SampledJsonNode::Str { decoded, wire }
                         } else {
                             let (decoded, wire) = sample_wire_string(rng, pool, true);
                             SampledJsonNode::Str { decoded, wire }
@@ -428,6 +437,20 @@ pub fn sample_permuted_tool_wire_json(
                                     wire,
                                 };
                             }
+                        }
+                    }
+                    // `cached_clone` children inherit the parent `Thinking effort level:` from the
+                    // cloned Byte-0 KV prefix, so an explicit `effort` there is a strict decode error.
+                    if let (Some(bm_i), Some(eff_i)) = (
+                        properties.iter().position(|p| p.name == "boot_mode"),
+                        properties.iter().position(|p| p.name == "effort"),
+                    ) {
+                        let cached_clone = matches!(
+                            &vals[bm_i],
+                            SampledJsonNode::Object(raw) if raw.contains("cached_clone")
+                        );
+                        if cached_clone {
+                            active_indices.retain(|&idx| idx != eff_i);
                         }
                     }
                     if let Some(vc_i) = properties.iter().position(|p| p.name == "verify_cmd") {

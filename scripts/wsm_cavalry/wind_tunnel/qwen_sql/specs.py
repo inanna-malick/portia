@@ -1,15 +1,13 @@
-"""Typed stdlib specifications and validation for Wind-Tunnel GPU host and remote runs."""
+"""Qwen SQL Wind-Tunnel specifications (`POST_MODELS`, `EVAL_SUITES`, `CompileRungSpec`, `HostPipelineSpec`)."""
 from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
-from pathlib import Path
 from typing import Any
 
-from .. import wind_tunnel as _pkg
+from ... import wind_tunnel as _pkg
+from ..core.specs import DEFAULT_REMOTE_ROOT, PreflightSmokeSpec
 
-DEFAULT_REMOTE_ROOT: str = "/content/portia_wind_tunnel"
-HTTP_DAEMON_HOST: str = "127.0.0.1"
 HTTP_DAEMON_PORTS: dict[str, int] = {"08b_post": 18880, "2b_post": 18881, "4b_post": 18882}
 POST_MODELS: dict[str, str] = {
     "08b_post": "Qwen/Qwen3.5-0.8B",
@@ -30,73 +28,8 @@ EVAL_SUITES: dict[str, tuple[str, str | None]] = {
 VALID_CHANNELS: tuple[str, str] = ("colleague", "subagent")
 PROC_EVAL_ACTS: tuple[str, ...] = ("development", "controls", "transfer", "standard", "early", "main", "xhard")
 VALID_DIALECTS: tuple[str, str] = ("sqlite", "postgres")
-VALID_WORKER_TRANSPORTS: tuple[str, str] = ("resident-http", "stdio")
 VALID_CANARY_MODES: tuple[str, str, str] = ("none", "gate", "before-full")
 DEFAULT_PROCEDURAL_CAL_THINKING_TOKENS: int = 512
-
-
-def resolve_repo_root() -> Path:
-    """Resolve the repository root relative to this module with zero hardcoded host paths."""
-    return _pkg.Path(__file__).resolve().parents[3]
-
-
-def resolve_scripts_dir(repo_root: Path | None = None) -> Path:
-    """Resolve the `scripts/` directory relative to `repo_root`."""
-    root = _pkg.Path(repo_root).resolve() if repo_root is not None else _pkg.resolve_repo_root()
-    return root / "scripts"
-
-
-def parse_u64_seed(raw: str | int, label: str = "seed") -> tuple[int, str]:
-    """Parse a decimal or `0x`-prefixed integer into `(u64_int, canonical_seed_tag)`."""
-    if isinstance(raw, int) and not isinstance(raw, bool):
-        val, tag = raw, str(raw)
-    else:
-        txt = str(raw).strip()
-        if not txt:
-            raise ValueError(f"Empty {label} value")
-        cleaned = txt.replace("_", "")
-        try:
-            val = int(cleaned, 0)
-        except ValueError as exc:
-            raise ValueError(f"Invalid {label} {raw!r}; expected decimal or 0x-hex u64 integer") from exc
-        tag = f"0x{val:x}" if cleaned.lower().startswith("0x") else str(val)
-    if not (0 <= val < (1 << 64)):
-        raise ValueError(f"{label} {raw!r} out of u64 range [0, 2^64)")
-    return val, tag
-
-
-@dataclass(frozen=True)
-class PreflightSmokeSpec:
-    """Optional `< 30s` compile preflight check against silent stage or receiver-group omissions."""
-
-    expected_stages: tuple[str, ...] = ()
-    forbid_any_omitted_stage: bool = False
-    forbid_any_omitted_group: bool = False
-
-    def __post_init__(self) -> None:
-        stages = tuple(str(s).strip() for s in self.expected_stages if str(s).strip())
-        object.__setattr__(self, "expected_stages", stages)
-        object.__setattr__(self, "forbid_any_omitted_stage", bool(self.forbid_any_omitted_stage))
-        object.__setattr__(self, "forbid_any_omitted_group", bool(self.forbid_any_omitted_group))
-
-    @property
-    def enabled(self) -> bool:
-        return bool(self.expected_stages) or self.forbid_any_omitted_stage or self.forbid_any_omitted_group
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "expected_stages": list(self.expected_stages),
-            "forbid_any_omitted_stage": self.forbid_any_omitted_stage,
-            "forbid_any_omitted_group": self.forbid_any_omitted_group,
-        }
-
-    @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> PreflightSmokeSpec:
-        return cls(
-            expected_stages=tuple(data.get("expected_stages") or ()),
-            forbid_any_omitted_stage=bool(data.get("forbid_any_omitted_stage", False)),
-            forbid_any_omitted_group=bool(data.get("forbid_any_omitted_group", False)),
-        )
 
 
 @dataclass(frozen=True)
@@ -213,8 +146,13 @@ class EvalSuiteRunSpec:
         if spec in _pkg.EVAL_SUITES:
             bank_file, prompt_surface = _pkg.EVAL_SUITES[spec]
             return cls(
-                raw_spec=spec, kind="static", bank_file=bank_file, prompt_surface=prompt_surface,
-                channel=channel, canary_mode=canary_mode, canary_min_pass=canary_min_pass,
+                raw_spec=spec,
+                kind="static",
+                bank_file=bank_file,
+                prompt_surface=prompt_surface,
+                channel=channel,
+                canary_mode=canary_mode,
+                canary_min_pass=canary_min_pass,
                 canary_max_forced_closes=canary_max_forced_closes,
             )
         if spec.startswith("proc:"):
@@ -229,9 +167,16 @@ class EvalSuiteRunSpec:
                 raise ValueError(f"Invalid procedural suite {spec!r}; expected 'proc:<act>[:<episodes>]:<seed>'")
             seed_val, seed_tag = _pkg.parse_u64_seed(seed_raw, label=f"seed in {spec!r}")
             return cls(
-                raw_spec=spec, kind="procedural", act=act_raw.strip().lower(), episodes=episodes,
-                seed=seed_val, seed_tag=seed_tag, channel=channel, canary_mode=canary_mode,
-                canary_min_pass=canary_min_pass, canary_max_forced_closes=canary_max_forced_closes,
+                raw_spec=spec,
+                kind="procedural",
+                act=act_raw.strip().lower(),
+                episodes=episodes,
+                seed=seed_val,
+                seed_tag=seed_tag,
+                channel=channel,
+                canary_mode=canary_mode,
+                canary_min_pass=canary_min_pass,
+                canary_max_forced_closes=canary_max_forced_closes,
             )
         raise ValueError(
             f"Unknown eval suite {spec!r}; expected one of {sorted(_pkg.EVAL_SUITES)} or 'proc:<act>[:<episodes>]:<seed>'"
@@ -262,7 +207,7 @@ class EvalSuiteRunSpec:
 
 @dataclass(frozen=True)
 class HostPipelineSpec:
-    """Complete GPU-host Wind-Tunnel pipeline specification (`harvest -> compile -> eval -> xray`)."""
+    """Complete GPU-host Qwen SQL Wind-Tunnel pipeline specification (`harvest -> compile -> eval -> xray`)."""
 
     scale_tag: str
     model_id: str

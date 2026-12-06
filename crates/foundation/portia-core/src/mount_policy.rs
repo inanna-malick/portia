@@ -71,11 +71,84 @@ impl ExoRoleStance {
     pub fn from_label(label: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|role| role.as_str() == label)
     }
+
+    /// Initial [`ExoHyloPhase`] corresponding to a legacy [`ExoRoleStance`] label.
+    #[must_use]
+    pub const fn default_hylo_phase(self) -> ExoHyloPhase {
+        match self {
+            Self::Coordinator => ExoHyloPhase::Unfold,
+            Self::SpecTester | Self::Implementer | Self::Reviewer => ExoHyloPhase::Solo,
+        }
+    }
 }
 
 impl fmt::Display for ExoRoleStance {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.wire_key())
+    }
+}
+
+/// Homogeneous recursive hylomorphism lifecycle phase of an `Exo` actor node (`Unfold` triage
+/// and subproblem decomposition -> `Solo` leaf execution -> `Merge` child branch integration),
+/// decoupling live node capabilities from rigid 4-role job castes while preserving serde
+/// compatibility with [`ExoRoleStance`] and `"ExoRole:<stance>"` cartridge manifests.
+#[repr(u8)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ExoHyloPhase {
+    /// Coalgebraic triage, `@scaffold` interface design, `Fork` decomposition, or active child supervision.
+    #[default]
+    Unfold = 0,
+    /// Self-contained leaf execution (`Read`, `Rg`, `Edit`, `Bash`, `Python`, `Commit`, `Rewind`, `Respond`) within the node's `WorkspaceLease`.
+    Solo = 1,
+    /// Algebraic post-`OctoMerge` integration (`WorktreePosture::IntegrationUnverified` or conflict resolution) verifying merged child `jj` commits.
+    Merge = 2,
+}
+
+impl ExoHyloPhase {
+    pub const ALL: [Self; 3] = [Self::Unfold, Self::Solo, Self::Merge];
+
+    #[must_use]
+    pub const fn const_eq(self, other: Self) -> bool {
+        (self as u8) == (other as u8)
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unfold => "unfold",
+            Self::Solo => "solo",
+            Self::Merge => "merge",
+        }
+    }
+
+    #[must_use]
+    pub fn from_label(label: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|phase| phase.as_str() == label)
+    }
+
+    /// Map this lifecycle phase onto its backward-compatible [`ExoRoleStance`] manifest carrier
+    /// (`Unfold | Merge -> Coordinator`, `Solo -> Implementer`).
+    #[must_use]
+    pub const fn nominal_role_stance(self) -> ExoRoleStance {
+        match self {
+            Self::Unfold | Self::Merge => ExoRoleStance::Coordinator,
+            Self::Solo => ExoRoleStance::Implementer,
+        }
+    }
+
+    /// Dynamic `<|content_thinking|>` [`CartridgeBank`] corresponding to [`Self::nominal_role_stance`].
+    #[must_use]
+    pub const fn nominal_bank(self) -> CartridgeBank {
+        CartridgeBank::ExoRole(self.nominal_role_stance())
+    }
+}
+
+impl fmt::Display for ExoHyloPhase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 

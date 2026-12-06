@@ -43,6 +43,44 @@ fn current_read_frames_preserve_exact_endings_and_legacy_numbering() {
 }
 
 #[test]
+fn interior_reads_carry_an_in_scope_header_while_line_one_omits_it() {
+    use portia_sandbox::{LineSpanSpec, NonEmptyVec, ReadRequest};
+    assert_eq!(portia_sandbox::READ_SCOPE_HEADER_PREFIX, " | in: ");
+    let tmp = tempfile::tempdir().unwrap();
+    let source = "class OrderBook:\n    def cancel(self, order_id):\n        return order_id\n";
+    let read = |path: &str, lo: usize| {
+        std::fs::write(tmp.path().join(path), source).unwrap();
+        let reply = portia_sandbox::execute_guest_op(tmp.path(), GuestOp::Read(ReadRequest {
+            spans: NonEmptyVec::singleton(LineSpanSpec {
+                path: WorkspaceRelPath::new(path).unwrap(), lo: Some(lo), hi: None,
+            }),
+        }));
+        let GuestOpReply::ReadDone { mut excerpts, .. } = reply else {
+            panic!("{reply:?}");
+        };
+        excerpts.remove(0)
+    };
+    assert_eq!(
+        read("order.py", 3).scope_breadcrumb.as_deref(),
+        Some("class OrderBook > def cancel(self, order_id)")
+    );
+    assert_eq!(read("order.py", 1).scope_breadcrumb, None);
+    assert_eq!(read("order.py", 2).scope_breadcrumb.as_deref(), Some("class OrderBook"));
+    // Syntax-broken sources still resolve an enclosing header instead of dropping it.
+    let broken = "impl Foo {\n    fn half(&self\n        let x = ;\n";
+    std::fs::write(tmp.path().join("broken.rs"), broken).unwrap();
+    let reply = portia_sandbox::execute_guest_op(tmp.path(), GuestOp::Read(ReadRequest {
+        spans: NonEmptyVec::singleton(LineSpanSpec {
+            path: WorkspaceRelPath::new("broken.rs").unwrap(), lo: Some(3), hi: None,
+        }),
+    }));
+    let GuestOpReply::ReadDone { excerpts, .. } = reply else {
+        panic!("{reply:?}");
+    };
+    assert_eq!(excerpts[0].scope_breadcrumb.as_deref(), Some("impl Foo"));
+}
+
+#[test]
 fn fuzzy_edit_miss_points_at_raw_nearest_window_without_writing() {
     use portia_sandbox::{EditRequest, NonEmptyVec, SingleFileEdit};
     let tmp = tempfile::tempdir().unwrap();
@@ -130,7 +168,12 @@ fn nested_scopes_are_bounded_without_changing_source_pagination() {
     let (scoped, next) = read("deep.rs");
     let (plain, next_plain) = read("deep.md");
     let crumb = scoped.scope_breadcrumb.unwrap();
-    assert!(crumb.len() <= 240 && crumb.contains('…'), "{crumb}");
+    assert!(
+        crumb.len() <= portia_sandbox::MAX_ENCLOSING_SCOPE_HEADER_BYTES
+            && crumb.contains('…')
+            && !crumb.chars().any(char::is_control),
+        "{crumb}"
+    );
     assert!(
         crumb.starts_with("fn scoped_λ_0()") && crumb.ends_with("fn scoped_λ_299()"),
         "{crumb}"

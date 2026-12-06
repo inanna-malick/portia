@@ -861,6 +861,21 @@ impl FramedWireTokens {
         Self::frame_exo_role_obs(ExoRoleEnvelope::Tool, tool_name_bpe, obs_bpe)
     }
 
+    /// Canonical `<|message_tool|>{tool_name_bpe}<|content_tool_error|>{error_bpe}<|end_message|>`.
+    #[must_use]
+    pub fn frame_named_tool_error(
+        tool_name_bpe: &InklingPlainBpeTokens,
+        error_bpe: &InklingPlainBpeTokens,
+    ) -> Self {
+        let mut out = Vec::with_capacity(3 + tool_name_bpe.len() + error_bpe.len());
+        out.push(TOK_MESSAGE_TOOL);
+        out.extend_from_slice(tool_name_bpe.as_slice());
+        out.push(TOK_CONTENT_TOOL_ERROR);
+        out.extend_from_slice(error_bpe.as_slice());
+        out.push(TOK_END_MESSAGE);
+        Self(out)
+    }
+
     /// Append `<|content_model_end_sampling|>` (`200_006`) if not already sealed at the tail.
     #[must_use]
     pub fn seal_end_sampling(mut self) -> Self {
@@ -942,6 +957,21 @@ mod tests {
             let role_frame = FramedWireTokens::frame_role_text(role, &body);
             assert!(validate_framed_wire(role_frame.as_slice()).is_ok());
         }
+
+        // Named tool observation and tool error carry the `{tool_name}` header after `<|message_tool|>`.
+        let tool_name = InklingPlainBpeTokens::try_new(vec![331]).expect("valid natural BPE");
+        let named_obs = FramedWireTokens::frame_named_tool_obs(&tool_name, &body);
+        assert_eq!(
+            named_obs.as_slice(),
+            &[TOK_MESSAGE_TOOL, 331, TOK_CONTENT_TEXT, 101, 102, TOK_END_MESSAGE]
+        );
+        let named_err = FramedWireTokens::frame_named_tool_error(&tool_name, &body);
+        assert_eq!(
+            named_err.as_slice(),
+            &[TOK_MESSAGE_TOOL, 331, TOK_CONTENT_TOOL_ERROR, 101, 102, TOK_END_MESSAGE]
+        );
+        assert!(validate_framed_wire(named_obs.as_slice()).is_ok());
+        assert!(validate_framed_wire(named_err.as_slice()).is_ok());
 
         // Unused control slots (`200_043`, `200_045`) and reserved `TOK_IMAGE_PLACEHOLDER (200_054)` must fail closed.
         for bad_wire in [

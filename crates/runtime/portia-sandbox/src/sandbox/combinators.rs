@@ -14,6 +14,18 @@ use crate::types::{
 
 const DEFAULT_BASH_TIMEOUT_MS: u64 = 300_000;
 
+/// Renders the leading wire header for a completed guest command.
+///
+/// The model reads this header inside a tool observation, so a finished command
+/// reports its integer exit code (`exit_code=0`) and a command killed without a
+/// status reports `exit_code=terminated`. Rust `Option` syntax stays off the wire.
+fn format_exit_status_header(exit_code: Option<i32>, duration_ms: u64) -> String {
+    match exit_code {
+        Some(code) => format!("exit_code={code} duration_ms={duration_ms}"),
+        None => format!("exit_code=terminated duration_ms={duration_ms}"),
+    }
+}
+
 fn format_untracked_new_files_note(created_untracked: &[WorkspaceRelPath], budget: usize) -> String {
     let visible: Vec<&str> = created_untracked
         .iter()
@@ -378,10 +390,7 @@ pub async fn exec_bash_at_turn<P: GuestExecPort>(
     }
 
     let exit_ok = exec_out.exit_code == Some(0);
-    let mut rendered = format!(
-        "exit_code={:?} duration_ms={}",
-        exec_out.exit_code, exec_out.duration_ms
-    );
+    let mut rendered = format_exit_status_header(exec_out.exit_code, exec_out.duration_ms);
     if !exec_out.stdout.is_empty() {
         rendered.push_str("\n[stdout]\n");
         rendered.push_str(&exec_out.stdout);
@@ -519,10 +528,7 @@ pub async fn exec_python_with_reset<P: GuestExecPort>(
     }
 
     let exit_ok = py_out.exit_code == Some(0);
-    let mut rendered = format!(
-        "exit_code={:?} duration_ms={}",
-        py_out.exit_code, py_out.duration_ms
-    );
+    let mut rendered = format_exit_status_header(py_out.exit_code, py_out.duration_ms);
     if !py_out.stdout.is_empty() {
         rendered.push_str("\n[stdout]\n");
         rendered.push_str(&py_out.stdout);
@@ -654,4 +660,25 @@ pub async fn workspace_report<P: GuestExecPort>(
         verification_passed: sandbox.has_verification_for(&digest),
         touched_paths: req.changed_paths.clone(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exit_status_header_reports_integers_and_termination() {
+        assert_eq!(
+            format_exit_status_header(Some(0), 12),
+            "exit_code=0 duration_ms=12"
+        );
+        assert_eq!(
+            format_exit_status_header(Some(2), 1_250),
+            "exit_code=2 duration_ms=1250"
+        );
+        assert_eq!(
+            format_exit_status_header(None, 7),
+            "exit_code=terminated duration_ms=7"
+        );
+    }
 }

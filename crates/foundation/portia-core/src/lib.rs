@@ -84,8 +84,8 @@ pub use machine::{
     SpliceKvSlotDemand, SpliceKvSlotReply, TurnCoalgebraStep, TurnStepDisposition,
 };
 pub use mount_policy::{
-    CartridgeBank, ExoRoleStance, MountPolicy, NonBaseCartridgeBank, PenOwner, PrefillSegmentKind,
-    WireBankKey,
+    CartridgeBank, ExoHyloPhase, ExoRoleStance, MountPolicy, NonBaseCartridgeBank, PenOwner,
+    PrefillSegmentKind, WireBankKey,
 };
 pub use provenance::{
     ArtifactKind, ArtifactProvenanceRecord, AxisMismatch, CanonicalClientPath, CanonicalRepoId,

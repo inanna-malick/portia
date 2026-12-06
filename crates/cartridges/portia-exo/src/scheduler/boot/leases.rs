@@ -174,6 +174,99 @@ impl AttenuatedChildLease {
         }))
     }
 
+    /// Construct a capability-governed homogeneous hylo child lease for `ExoChannel::Fork`
+    /// without rigid job-caste checks: zero-write-lease children (`!requested_owned.has_any_writable_path()`)
+    /// may inspect even a dirty parent workspace, while writable children require a non-dirty,
+    /// writable parent and `requested_owned ⊆ parent_lease.owned_paths`.
+    pub fn for_hylo_subtask(
+        parent_id: &ActorNodeId,
+        parent_lease: &WorkspaceLease,
+        parent_posture: crate::automaton::WorktreePosture,
+        child_id: &ActorNodeId,
+        requested_owned: &OwnedPathSet,
+    ) -> Result<Self, SchedulerError> {
+        if !requested_owned.has_any_writable_path() {
+            return Ok(Self(WorkspaceLease {
+                actor_id: child_id.actor_id().clone(),
+                owned_paths: OwnedPathSet::Prefixes(std::collections::BTreeSet::new()),
+                read_only: parent_lease.read_only,
+            }));
+        }
+        if parent_posture.is_dirty() {
+            return Err(SchedulerError::DirtyParentWritableFork {
+                posture: parent_posture,
+            });
+        }
+        if parent_lease.read_only {
+            return Err(SchedulerError::LeaseAttenuationViolation {
+                parent: parent_id.clone(),
+                child: child_id.clone(),
+                detail: format!(
+                    "read-only parent `{parent_id}` cannot fork writable child `{child_id}`"
+                ),
+            });
+        }
+        Self::verify_monotonic_subset(parent_id, parent_lease, child_id, requested_owned)?;
+        Ok(Self(WorkspaceLease {
+            actor_id: child_id.actor_id().clone(),
+            owned_paths: requested_owned.clone(),
+            read_only: false,
+        }))
+    }
+
+    /// Construct a capability-governed homogeneous hylo child lease when applying `MsgSubagent.grant_paths`
+    /// without caste-based `Reviewer` blocks, enforcing `!parent_posture.is_dirty()`, `!parent_lease.read_only`,
+    /// and `next_owned ⊆ parent_lease.owned_paths`.
+    pub fn for_hylo_grant(
+        parent_id: &ActorNodeId,
+        parent_lease: &WorkspaceLease,
+        parent_posture: crate::automaton::WorktreePosture,
+        child_id: &ActorNodeId,
+        current_child_lease: &WorkspaceLease,
+        grant_paths: &[WorkspaceRelPath],
+    ) -> Result<Self, SchedulerError> {
+        if grant_paths.is_empty() {
+            return Ok(Self(current_child_lease.clone()));
+        }
+        if parent_posture.is_dirty() {
+            return Err(SchedulerError::DirtyParentWritableFork {
+                posture: parent_posture,
+            });
+        }
+        if parent_lease.read_only {
+            return Err(SchedulerError::LeaseAttenuationViolation {
+                parent: parent_id.clone(),
+                child: child_id.clone(),
+                detail: format!(
+                    "read-only parent `{parent_id}` cannot grant writable paths to `{child_id}`"
+                ),
+            });
+        }
+        let granted_set = if grant_paths.iter().any(|p| p.as_str() == ".") {
+            OwnedPathSet::Unrestricted
+        } else {
+            OwnedPathSet::Prefixes(grant_paths.iter().cloned().collect())
+        };
+        Self::verify_monotonic_subset(parent_id, parent_lease, child_id, &granted_set)?;
+
+        let next_owned = match (&current_child_lease.owned_paths, granted_set) {
+            (OwnedPathSet::Unrestricted, _) | (_, OwnedPathSet::Unrestricted) => {
+                OwnedPathSet::Unrestricted
+            }
+            (OwnedPathSet::Prefixes(cur), OwnedPathSet::Prefixes(extra)) => {
+                let mut merged = cur.clone();
+                merged.extend(extra);
+                OwnedPathSet::Prefixes(merged)
+            }
+        };
+        Self::verify_monotonic_subset(parent_id, parent_lease, child_id, &next_owned)?;
+        Ok(Self(WorkspaceLease {
+            actor_id: child_id.actor_id().clone(),
+            owned_paths: next_owned,
+            read_only: false,
+        }))
+    }
+
     #[must_use]
     pub const fn as_lease(&self) -> &WorkspaceLease {
         &self.0

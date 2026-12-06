@@ -14,7 +14,8 @@ mod vcs_jj;
 pub use self::edit::EDIT_CONTEXT_RADIUS_LINES;
 pub(super) use self::read_rg::render_read_page;
 pub use self::read_rg::{
-    MAX_OBSERVATION_BYTES, MAX_READ_TOTAL_PAYLOAD_BYTES, MAX_SINGLE_READ_LINE_BYTES,
+    infer_enclosing_scope_header, MAX_ENCLOSING_SCOPE_HEADER_BYTES, MAX_OBSERVATION_BYTES,
+    MAX_READ_TOTAL_PAYLOAD_BYTES, MAX_SINGLE_READ_LINE_BYTES, READ_SCOPE_HEADER_PREFIX,
 };
 pub use self::standalone_vcs::{
     archive_vcs_replay_tar_gz, copy_dir_recursive_preserving_symlinks,

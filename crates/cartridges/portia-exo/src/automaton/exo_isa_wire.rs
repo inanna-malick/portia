@@ -15,13 +15,42 @@ use portia_core::{CartridgeBank, GrammarCartridgeSpec};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
+/// Byte-0 `tool_declare` payload for `profile`: the compact OpenAI JSON function-schema
+/// array on [`ExoWireProfile::LegacyJson`], the concise non-JSON synopsis on
+/// [`ExoWireProfile::NativeSympathetic`].
 pub fn render_byte0_legend_for_profile(profile: ExoWireProfile) -> String {
-    let mut legend = String::new();
     match profile {
-        ExoWireProfile::LegacyJson => LegacyJsonToolset::append_byte0_legend(&mut legend),
-        ExoWireProfile::NativeSympathetic => NativeCodingToolset::append_byte0_legend(&mut legend),
+        ExoWireProfile::LegacyJson => crate::schema::render_exo_tool_declare_json(),
+        ExoWireProfile::NativeSympathetic => {
+            let mut legend = String::new();
+            NativeCodingToolset::append_byte0_legend(&mut legend);
+            legend
+        }
     }
-    legend
+}
+
+/// Kernel reference card teaching the non-JSON [`NativeCodingToolset`] payload surfaces.
+pub const NATIVE_SYMPATHETIC_KERNEL_CARD: &str = concat!(
+    "Exo Parent-Hub Actor-VM (`jj` colocated workspace, 1024-tok SWA + 8 Global hubs). All 13 opcodes above are live single-token channels.\n",
+    "- `read`: `src/lib.rs:1-60` (or a comma-separated locus list `src/a.rs:1-20, src/b.rs`; omit `-hi` to read to end of file)\n",
+    "- `rg`: `-i needle src` (optional `-F`, `-C n`, `-g glob`, `-m n`, `--offset n`, then `pattern [path]`)\n",
+    "- `edit`: `src/lib.rs` then a conflict patch block: `<<<<<<<` / old lines / `=======` / new lines / `>>>>>>>`\n",
+    "- `bash`: raw command line, e.g. `pytest -q` (optional leading `# @exo timeout_ms: n` header line)\n",
+    "- `python`: raw Python source for the per-actor REPL cell\n",
+    "- `fold`: plain-text retention script, e.g. `ctx.keep_goal().h2(\"Title\", \"...\").pin_file(\"src/lib.ext\", 1, 60).keep_last_turns(3).build()` or `del ctx.t0..=t2`\n",
+    "- `commit`: one-line message, then a final trailer line `verify: pytest -q` naming the repo test runner\n",
+    "- `fork`: `# fork: subtasks`, then `## name | implementer | doorway_fresh | prefixes` (role stance, boot mode, ownership), optional `# owned_path: src/a`, then a `~~~` fenced contract block\n",
+    "- `msg_subagent`: `# @exo to: actor` header then the directive; `msg_parent`: intent prose under optional `# @exo symbol: …` / `# @exo blocking: true` headers\n",
+    "- `respond`: summary prose with optional `# @exo changed_path: src/a` headers; `escalate`: blocker prose; `rewind`: required `# @exo to_turn: t2` header then the lesson prose\n",
+);
+
+/// Profile-matched anonymous system kernel card for Byte-0.
+#[must_use]
+pub fn render_kernel_card_for_profile(profile: ExoWireProfile) -> &'static str {
+    match profile {
+        ExoWireProfile::LegacyJson => portia_core::exo::DEFAULT_EXO_KERNEL_CARD,
+        ExoWireProfile::NativeSympathetic => NATIVE_SYMPATHETIC_KERNEL_CARD,
+    }
 }
 
 /// Default per-turn token budget for outbound tool JSON, `fold` eDSL, or Python payload spans.

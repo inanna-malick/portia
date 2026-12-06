@@ -12,13 +12,14 @@ pub use guest_client::{PendingRequestCancelGuard, SubprocessGuestClient};
 pub use guest_exec::{
     archive_vcs_replay_tar_gz, compute_repo_hash16, copy_dir_recursive_preserving_symlinks,
     execute_guest_op, exo_control_root_for_repo, export_clean_workspace_patch,
-    list_local_jj_op_log_ids, preinit_reset_workspace, restore_local_jj_op_and_checkout,
-    restore_vcs_replay_tar_gz, run_guest_stdio_main, sanitize_unified_git_patch,
-    try_run_guest_one_shot_cli, verify_sandbox_vcs_ownership, DisposableSandboxDir,
-    ExoSandboxSentinelV2, FlightWorkspaceSource, InProcessGuestPort, ObservationBudgeter,
-    EDIT_CONTEXT_RADIUS_LINES, EXIT_CODE_MISSING_JJ_DIR, EXO_SANDBOX_SENTINEL_FILENAME,
-    EXO_SANDBOX_SENTINEL_SCHEMA_V2, MAX_OBSERVATION_BYTES, MAX_READ_TOTAL_PAYLOAD_BYTES,
-    MAX_SINGLE_READ_LINE_BYTES,
+    infer_enclosing_scope_header, list_local_jj_op_log_ids, preinit_reset_workspace,
+    restore_local_jj_op_and_checkout, restore_vcs_replay_tar_gz, run_guest_stdio_main,
+    sanitize_unified_git_patch, try_run_guest_one_shot_cli, verify_sandbox_vcs_ownership,
+    DisposableSandboxDir, ExoSandboxSentinelV2, FlightWorkspaceSource, InProcessGuestPort,
+    ObservationBudgeter, EDIT_CONTEXT_RADIUS_LINES, EXIT_CODE_MISSING_JJ_DIR,
+    EXO_SANDBOX_SENTINEL_FILENAME, EXO_SANDBOX_SENTINEL_SCHEMA_V2,
+    MAX_ENCLOSING_SCOPE_HEADER_BYTES, MAX_OBSERVATION_BYTES, MAX_READ_TOTAL_PAYLOAD_BYTES,
+    MAX_SINGLE_READ_LINE_BYTES, READ_SCOPE_HEADER_PREFIX,
 };
 pub use guest_protocol::{
     ExecOutput, GuestBashRequest, GuestEnvelope, GuestExecPort, GuestOp, GuestOpReply,

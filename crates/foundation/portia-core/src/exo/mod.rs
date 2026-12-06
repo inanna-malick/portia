@@ -95,7 +95,7 @@ pub const EXO_TOOL_DECLARE_XML: &str = concat!(
     r#"{"description":"Apply exact old->new text edit or file write.","name":"edit","parameters":{"properties":{"edits":{"items":{"properties":{"new":{"type":"string"},"old":{"type":"string"},"path":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["path","old","new"],"type":"object"},"type":"array"},"new":{"type":"string"},"old":{"type":"string"},"path":{"type":"string"},"replace_all":{"type":"boolean"}},"type":"object"},"type":"function"},"#,
     r#"{"description":"Stop and report mutually contradictory specification constraints.","name":"escalate","parameters":{"properties":{"blocker":{"type":"string"},"options":{"items":{"type":"string"},"type":"array"}},"required":["blocker","options"],"type":"object"},"type":"function"},"#,
     r#"{"description":"Prune stale context spans via plain-text fold retention syntax (ctx.keep_goal()...build() or del ctx.t0..=t2).","name":"fold","parameters":{"description":"Plain-text fold script (ctx.keep_goal()...build() or del ctx.t0..=t2); emit script directly without JSON wrapper.","type":"string"},"type":"function"},"#,
-    r#"{"description":"Spawn parallel jj-isolated subagents on disjoint owned_paths.","name":"fork","parameters":{"properties":{"kind":{"enum":["subtasks","helper","speculative"],"type":"string"},"subtasks":{"items":{"properties":{"boot_mode":{"properties":{"boot_trim_script":{"type":"string"},"mode":{"enum":["cached_clone","doorway_fresh"],"type":"string"}},"required":["mode"],"type":"object"},"contract":{"type":"string"},"name":{"type":"string"},"owned_paths":{"anyOf":[{"items":{"type":"string"},"type":"array"},{"enum":["*"],"type":"string"},{"properties":{"kind":{"enum":["unrestricted","prefixes"],"type":"string"},"paths":{"items":{"type":"string"},"type":"array"}},"required":["kind"],"type":"object"}]},"role_stance":{"enum":["coordinator","spec_tester","implementer","reviewer"],"type":"string"}},"required":["name","role_stance","contract"],"type":"object"},"type":"array"}},"required":["subtasks"],"type":"object"},"type":"function"},"#,
+    r#"{"description":"Spawn parallel jj-isolated subagents on disjoint owned_paths.","name":"fork","parameters":{"properties":{"kind":{"enum":["subtasks","helper","speculative"],"type":"string"},"subtasks":{"items":{"properties":{"boot_mode":{"properties":{"boot_trim_script":{"type":"string"},"mode":{"enum":["cached_clone","doorway_fresh"],"type":"string"}},"required":["mode"],"type":"object"},"contract":{"type":"string"},"effort":{"type":"string"},"name":{"type":"string"},"owned_paths":{"anyOf":[{"items":{"type":"string"},"type":"array"},{"enum":["*"],"type":"string"},{"properties":{"kind":{"enum":["unrestricted","prefixes"],"type":"string"},"paths":{"items":{"type":"string"},"type":"array"}},"required":["kind"],"type":"object"}]},"role_stance":{"enum":["coordinator","spec_tester","implementer","reviewer"],"type":"string"}},"required":["name","contract"],"type":"object"},"type":"array"}},"required":["subtasks"],"type":"object"},"type":"function"},"#,
     r#"{"description":"Request shared component, contract clarification, or rebase from supervisor.","name":"msg_parent","parameters":{"properties":{"blocking":{"type":"boolean"},"intent":{"type":"string"},"sig":{"type":"string"},"symbol":{"type":"string"}},"required":["intent"],"type":"object"},"type":"function"},"#,
     r#"{"description":"Send directive and optional path grants to active subagents.","name":"msg_subagent","parameters":{"properties":{"directive":{"type":"string"},"grant_paths":{"items":{"type":"string"},"type":"array"},"to":{"items":{"type":"string"},"type":"array"}},"required":["to","directive"],"type":"object"},"type":"function"},"#,
     r#"{"description":"Execute stateful Python REPL cell.","name":"python","parameters":{"properties":{"source":{"type":"string"},"timeout_ms":{"type":"integer"}},"required":["source"],"type":"object"},"type":"function"},"#,
@@ -113,8 +113,7 @@ pub const DEFAULT_EXO_KERNEL_CARD: &str = concat!(
     "- `fold`: plain-text retention script (`ctx.keep_goal().h2(\"Title\",\"...\").pin_file(\"src/lib.ext\",1,60).keep_last_turns(3).build()` or `del ctx.t0..=t2`; evict superseded same-path `read`s while sealed `edit`/`commit` receipts persist automatically)\n",
     "- `commit`: `{\"verify_cmd\":[\"pytest\",\"-q\"],\"message\":\"...\"}` (run repo test runner e.g. pytest / go test / cargo test / pnpm test to seal `jj` checkpoint) | `rewind`: `{\"to_turn\":\"t2\",\"lesson\":\"...\"}`\n",
     "- `fork`: `{\"subtasks\":[{\"name\":\"...\",\"role_stance\":\"implementer\",\"boot_mode\":{\"mode\":\"cached_clone\"},\"owned_paths\":[\"src/a\"],\"contract\":\"...\"}]}` | `msg_parent` / `msg_subagent`\n",
-    "- `escalate`: `{\"blocker\":\"...\",\"options\":[...]}` | `respond`: `{\"summary\":\"...\",\"changed_paths\":[...]}`\n",
-    "End every thinking block with `Next: <opcode>` naming the single immediate opcode for this turn."
+    "- `escalate`: `{\"blocker\":\"...\",\"options\":[...]}` | `respond`: `{\"summary\":\"...\",\"changed_paths\":[...]}`"
 );
 
 /// Canonical `13`-opcode single-token `<|content_invoke_tool_{op}|>` ISA (`< 200_058`,
@@ -302,6 +301,20 @@ impl ExoChannel {
             | Self::Edit
             | Self::Commit
             | Self::Escalate => TOK_INVOKE_TOOL_JSON,
+        }
+    }
+
+    /// Profile-aware input `embed.weight` donor token ID.
+    ///
+    /// `LegacyJson` reuses [`Self::embed_donor_token_id`] (`200_049` `TOK_INVOKE_TOOL_JSON` for the
+    /// `11` JSON opcodes, `200_057` `TOK_INVOKE_TOOL_TEXT` for `Fold` and `Python`).
+    /// `NativeSympathetic` selects `200_057` `TOK_INVOKE_TOOL_TEXT` for **all `13`** channels because
+    /// the native coding toolset emits plain-text / CLI / patch / fold syntax instead of JSON objects.
+    #[must_use]
+    pub const fn embed_donor_token_id_for_profile(self, profile: ExoWireProfile) -> u32 {
+        match profile {
+            ExoWireProfile::LegacyJson => self.embed_donor_token_id(),
+            ExoWireProfile::NativeSympathetic => TOK_INVOKE_TOOL_TEXT,
         }
     }
 
