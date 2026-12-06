@@ -74,7 +74,7 @@ trap 'exit 129' HUP
 "$sudo" -n "$host/systemd-run" --unit="$unit" --collect --service-type=exec \
   --slice="$slice" --property="BindsTo=$scope" --property="After=$scope" \
   --property=User=nativelink --property=Group=nativelink --property=UMask=0077 \
-  --property=MemoryMax=64G --property=MemorySwapMax=0 --property=CPUQuota=2800% \
+  --property=MemoryMax=96G --property=MemorySwapMax=0 --property=CPUQuota=3000% \
   --property=KillMode=control-group --property=SuccessExitStatus=143 --property=LimitNOFILE=65536 \
   --property=NoNewPrivileges=true --property=ProtectSystem=strict \
   --property=ProtectHome=true --property=PrivateTmp=true --property="ReadWritePaths=$scratch" \
