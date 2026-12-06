@@ -1,7 +1,7 @@
 use super::*;
 
 fn check_physical_qualifiers(tokenizer: TokenizerHarness) {
-    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
+    use portia_sql::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
     let schemas: Vec<_> = [
         "shipments",
         "dispatches",
@@ -57,7 +57,7 @@ fn check_physical_qualifiers(tokenizer: TokenizerHarness) {
                 ("SELECT freight_bins.weight FROM shipments s JOIN dispatches d ON s.id = d.id;", false),
                 ("SELECT s.id FROM shipments s JOIN dispatches d ON s.id = d.id WHERE \"FREIGHT_BINS\".weight = 2;", false),
             ] {
-                assert_eq!(crate::bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(), binds, "{sql}");
+                assert_eq!(portia_sql::bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(), binds, "{sql}");
                 let verdict = verifier.verify_str_with_item_ceiling(sql, lark_bpe_proptest::worker_parser_limits().step_max_items).unwrap_or_else(|err| panic!("{tier:?} {sql}: {err}"));
                 eprintln!("{tier:?} {sql}: {verdict:?}");
                 if binds {
@@ -100,7 +100,7 @@ fn fifth_disclosure_keeps_direct_owners_and_binds_arithmetic_before_execution() 
                 "CREATE TABLE t{i}(id INTEGER PRIMARY KEY, v INTEGER NOT NULL); INSERT INTO t{i} VALUES(1,{i});"
             ))
             .collect::<String>();
-        let mut driver = crate::LiveSqlSessionDriver::from_setup_sql(
+        let mut driver = portia_sql::LiveSqlSessionDriver::from_setup_sql(
             &ddl, portia_core::SessionWritePolicy::ConfirmWrites,
         ).unwrap();
         driver.mark_all_tables_probed().unwrap();
@@ -126,7 +126,7 @@ fn fifth_disclosure_keeps_direct_owners_and_binds_arithmetic_before_execution() 
             ("SELECT t1.v FROM t1 JOIN t2 ON t3.id=t2.id JOIN t3 ON t2.id=t3.id;", false),
         ] {
             assert_eq!(
-                crate::bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(),
+                portia_sql::bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(),
                 binds, "tables={count} {sql}",
             );
             let body = format!("{sql}{closing}");
@@ -141,7 +141,7 @@ fn fifth_disclosure_keeps_direct_owners_and_binds_arithmetic_before_execution() 
                 assert!(!verdict.is_accepted(), "tables={count} {sql}: {verdict:?}");
             }
         }
-        assert!(crate::bind_sql_for_dialect(missing, SqlDialectKind::Sqlite, Some(&schemas)).is_err());
+        assert!(portia_sql::bind_sql_for_dialect(missing, SqlDialectKind::Sqlite, Some(&schemas)).is_err());
         if wide {
             // A deferred frame name still has to survive the binder.
             for deferred in [
@@ -152,7 +152,7 @@ fn fifth_disclosure_keeps_direct_owners_and_binds_arithmetic_before_execution() 
                 "SELECT t1.v FROM t1 JOIN t2 ON t3.id=t2.id JOIN t3 ON t2.id=t3.id;",
             ] {
                 assert!(
-                    crate::bind_sql_for_dialect(deferred, SqlDialectKind::Sqlite, Some(&schemas)).is_err(),
+                    portia_sql::bind_sql_for_dialect(deferred, SqlDialectKind::Sqlite, Some(&schemas)).is_err(),
                     "{deferred}",
                 );
             }
@@ -189,7 +189,7 @@ fn inferred_cte_keeps_the_single_source_of_a_computed_projection() {
             "WITH ranks AS (SELECT caption AS label,CASE WHEN instr(lower('draft'),lower(caption)){comparison} THEN 1 ELSE NULL END AS priority FROM {source} WHERE id>0) SELECT label,priority FROM ranks;"
         );
         assert_eq!(
-            crate::bind_sql_for_dialect(&sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(),
+            portia_sql::bind_sql_for_dialect(&sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(),
             accepted, "{sql}",
         );
         let verdict = verifier.verify_string_greedy(&sql).unwrap();
@@ -203,7 +203,7 @@ fn inferred_cte_keeps_the_single_source_of_a_computed_projection() {
 
 #[test]
 fn fifth_disclosure_defers_projected_correlation_ownership_to_the_binder() {
-    let mut driver = crate::LiveSqlSessionDriver::from_setup_sql(
+    let mut driver = portia_sql::LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE t1(id INTEGER PRIMARY KEY,v INTEGER,outer_value INTEGER);
          CREATE TABLE t2(id INTEGER PRIMARY KEY,v INTEGER);
          CREATE TABLE t3(id INTEGER PRIMARY KEY,v INTEGER);
@@ -225,7 +225,7 @@ fn fifth_disclosure_defers_projected_correlation_ownership_to_the_binder() {
         ("t3.v", Some(22)),
     ].map(|(operand, result)| {
         let sql = format!("SELECT SUM(t1.v*(SELECT MAX(t3.v) FROM t3 WHERE t3.v={operand})) FROM t1 JOIN t2 ON t1.id=t2.id;");
-        assert_eq!(crate::bind_sql_for_dialect(&sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(), result.is_some(), "{sql}");
+        assert_eq!(portia_sql::bind_sql_for_dialect(&sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(), result.is_some(), "{sql}");
         let actual = driver.backend().query_readonly(&sql, Default::default(), None);
         match result {
             Some(value) => assert_eq!(actual.unwrap().rows, vec![vec![serde_json::json!(value)]], "{sql}"),
@@ -257,7 +257,7 @@ fn fifth_disclosure_defers_projected_correlation_ownership_to_the_binder() {
 
 #[test]
 fn multi_operand_physical_projection_qwen_masks() {
-    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier::*};
+    use portia_sql::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier::*};
     let Some((path, tokenizer)) = cached_qwen35_tokenizer() else {
         assert!(
             std::env::var_os("PORTIA_REQUIRE_QWEN_TOKENIZER").is_none(),
@@ -304,7 +304,7 @@ fn multi_operand_physical_projection_qwen_masks() {
             format!("CREATE TABLE {}({});", table.table_name, cols.join(","))
         })
         .collect();
-    let mut session = crate::LiveSqlSessionDriver::from_setup_sql(
+    let mut session = portia_sql::LiveSqlSessionDriver::from_setup_sql(
         &ddl,
         portia_core::SessionWritePolicy::ConfirmWrites,
     )
@@ -450,7 +450,7 @@ fn multi_operand_physical_projection_qwen_masks() {
             ),
         ] {
             assert_eq!(
-                crate::bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(),
+                portia_sql::bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(),
                 valid,
                 "{name}"
             );
@@ -471,7 +471,7 @@ fn multi_operand_physical_projection_qwen_masks() {
 
 #[test]
 fn joined_numeric_literals_preserve_suffixes_and_column_scope() {
-    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
+    use portia_sql::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
 
     let schemas: Vec<_> = ["shipments", "dispatches", "depots"]
         .into_iter()
@@ -552,7 +552,7 @@ fn wide_physical_scopes_remain_binder_checked() {
         ("SELECT relation_6.id FROM relation_0 AS relation_6;", true),
     ] {
         assert_eq!(
-            crate::bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(),
+            portia_sql::bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(),
             valid,
             "{sql}"
         );
@@ -561,7 +561,7 @@ fn wide_physical_scopes_remain_binder_checked() {
 
 #[test]
 fn catalog_spelling_aliases_use_standard_grouped_projection_states() {
-    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
+    use portia_sql::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
 
     let schemas = [
         TableSchema::new("entries", vec![col_pk("id", "INTEGER"), col_nn("v", "INTEGER")]),
@@ -593,7 +593,7 @@ fn catalog_spelling_aliases_use_standard_grouped_projection_states() {
                 .unwrap_or_else(|err| panic!("{dialect:?} {sql}: {err}"));
             assert_eq!(verdict.is_accepted(), accepted, "{dialect:?} {sql}: {verdict:?}");
             if accepted {
-                crate::bind_sql_for_dialect(sql, dialect, Some(&schemas)).unwrap();
+                portia_sql::bind_sql_for_dialect(sql, dialect, Some(&schemas)).unwrap();
             }
         }
     }
@@ -601,7 +601,7 @@ fn catalog_spelling_aliases_use_standard_grouped_projection_states() {
 
 #[test]
 fn postgres_folded_physical_names_cannot_enter_as_fresh_aliases() {
-    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
+    use portia_sql::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
     let schemas: Vec<_> = ["shipments", "freight_bins"]
         .into_iter()
         .map(|name| TableSchema::new(name, vec![col_pk("id", "INTEGER")]))
@@ -622,7 +622,7 @@ fn postgres_folded_physical_names_cannot_enter_as_fresh_aliases() {
         ("SELECT FREIGHT_BINS.id FROM freight_bins;", true),
     ] {
         assert_eq!(
-            crate::bind_sql_for_dialect(sql, SqlDialectKind::Postgres, Some(&schemas)).is_ok(),
+            portia_sql::bind_sql_for_dialect(sql, SqlDialectKind::Postgres, Some(&schemas)).is_ok(),
             valid,
             "{sql}"
         );
@@ -639,7 +639,7 @@ fn postgres_folded_physical_names_cannot_enter_as_fresh_aliases() {
 
 #[test]
 fn nested_physical_qualifiers_respect_correlation_and_alias_hiding() {
-    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
+    use portia_sql::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
     let schemas: Vec<_> = ["shipments", "dispatches", "freight_bins"]
         .into_iter()
         .map(|name| {
@@ -681,7 +681,7 @@ fn nested_physical_qualifiers_respect_correlation_and_alias_hiding() {
         ("WITH ranks AS (SELECT shipments_only AS value_key,CASE WHEN shipments_only>0 THEN 1 ELSE NULL END AS priority FROM shipments WHERE shipments_only>0) SELECT value_key,priority FROM ranks;", true),
         ("WITH ranks AS (SELECT shipments_only AS value_key,CASE WHEN shipments_only>0 THEN 1 ELSE NULL END AS priority FROM dispatches WHERE dispatches_only>0) SELECT value_key,priority FROM ranks;", false),
     ] {
-        assert_eq!(crate::bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(), valid, "{sql}");
+        assert_eq!(portia_sql::bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(), valid, "{sql}");
         let verdict = verifier.verify_str_with_item_ceiling(sql, 35_000).unwrap();
         assert_eq!(verdict.is_accepted(), valid, "{sql}: {verdict:?}");
     }
@@ -689,7 +689,7 @@ fn nested_physical_qualifiers_respect_correlation_and_alias_hiding() {
 
 #[test]
 fn analytical_join_hops_are_bounded_per_select_scope() {
-    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
+    use portia_sql::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
     use std::fmt::Write;
 
     let schemas = (0..=6)
@@ -715,7 +715,7 @@ fn analytical_join_hops_are_bounded_per_select_scope() {
 
 #[test]
 fn analytical_self_joins_are_bounded_per_select_scope() {
-    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
+    use portia_sql::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
     use std::fmt::Write;
 
     let schemas = fermentation_schema();
@@ -738,7 +738,7 @@ fn analytical_self_joins_are_bounded_per_select_scope() {
             format!("SELECT x.record_id FROM t AS x WHERE EXISTS (SELECT j1.record_id {from});"),
         ] {
             assert_eq!(
-                crate::bind_sql_for_dialect(&stmt, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(),
+                portia_sql::bind_sql_for_dialect(&stmt, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(),
                 count == 1,
                 "{stmt}"
             );
@@ -750,7 +750,7 @@ fn analytical_self_joins_are_bounded_per_select_scope() {
 
 #[test]
 fn material_join_sources_reject_repeated_physical_names() {
-    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier::*};
+    use portia_sql::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier::*};
 
     let schemas = ["t", "u"].map(|name| TableSchema::new(name, vec![col_pk("id", "INTEGER")]));
     for tier in [StrictContextFree, AnalyticalWithCteAndAliases] {
@@ -797,7 +797,7 @@ fn material_join_sources_reject_repeated_physical_names() {
             ]);
         }
         for (sql, valid) in cases {
-            let bound = crate::bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas));
+            let bound = portia_sql::bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas));
             if valid {
                 assert!(bound.is_ok(), "{sql}: {bound:?}");
             } else {
@@ -818,7 +818,7 @@ fn material_join_sources_reject_repeated_physical_names() {
 
 #[test]
 fn pair_specific_using_hops_declare_each_extra_relation_once() {
-    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
+    use portia_sql::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
 
     let schemas = [("t", "k"), ("u", "k"), ("v", "v_id"), ("w", "w_id")]
         .map(|(table, key)| TableSchema::new(table, vec![col_pk(key, "INTEGER")]));
@@ -843,7 +843,7 @@ fn pair_specific_using_hops_declare_each_extra_relation_once() {
             format!("SELECT v_id FROM v WHERE EXISTS (SELECT 1 FROM {source});"),
         ] {
             assert_eq!(
-                crate::bind_sql_for_dialect(&sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(),
+                portia_sql::bind_sql_for_dialect(&sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(),
                 valid,
                 "{sql}"
             );
@@ -855,13 +855,13 @@ fn pair_specific_using_hops_declare_each_extra_relation_once() {
 
 #[test]
 fn unread_join_frames_keep_distinct_names_within_join_cap() {
-    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
+    use portia_sql::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
     let dialect = SqlDialectKind::Sqlite;
     let schemas: Vec<_> = ["ra", "rb", "rc", "u", "v", "w"]
         .map(|name| TableSchema::new(name, vec![col_pk("id", "INTEGER")]))
         .into();
     let unread = ["u", "v", "w"]
-        .map(|name| crate::TableName::for_dialect(name, dialect))
+        .map(|name| portia_sql::TableName::for_dialect(name, dialect))
         .into_iter()
         .collect();
     let grammar = specialize_portable_lark_for_schemas_with_tier(
@@ -891,8 +891,8 @@ fn unread_join_frames_keep_distinct_names_within_join_cap() {
 
 #[test]
 fn closed_self_aliases_consume_both_physical_table_occurrences() {
-    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
-    use crate::schema::{ForeignKeyDeleteRule, ForeignKeyEdge};
+    use portia_sql::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
+    use portia_sql::schema::{ForeignKeyDeleteRule, ForeignKeyEdge};
     let dialect = SqlDialectKind::Sqlite;
     let employee = TableSchema::new(
         "emp",
@@ -929,7 +929,7 @@ fn closed_self_aliases_consume_both_physical_table_occurrences() {
     ] {
         let sql = format!("{root}{tail}");
         assert_eq!(
-            crate::bind_sql_for_dialect(&sql, dialect, Some(&schemas)).is_ok(),
+            portia_sql::bind_sql_for_dialect(&sql, dialect, Some(&schemas)).is_ok(),
             valid
         );
         assert_eq!(
@@ -947,7 +947,7 @@ fn select_scoping_word_boundaries_dml_aggregates_and_required_text_pk() {
             "t1",
             vec![
                 col_pk("id", "INTEGER")
-                    .with_generation(crate::schema::ColumnGenerationPolicy::GeneratedByDefaultIdentity),
+                    .with_generation(portia_sql::schema::ColumnGenerationPolicy::GeneratedByDefaultIdentity),
                 col_nn("t1_only_num", "INTEGER"),
                 col_nn("t1_only_txt", "TEXT"),
             ],
@@ -965,14 +965,14 @@ fn select_scoping_word_boundaries_dml_aggregates_and_required_text_pk() {
     // The native mask knows the catalog spelling following an arbitrary
     // qualifier. The AST binder resolves that qualifier against this FROM.
     let unresolved_alias = "SELECT absent.id FROM t1 a JOIN t2 b ON a.id = b.id;";
-    assert!(crate::bind_sql_for_dialect(unresolved_alias, SqlDialectKind::Sqlite, Some(&schemas)).is_err());
+    assert!(portia_sql::bind_sql_for_dialect(unresolved_alias, SqlDialectKind::Sqlite, Some(&schemas)).is_err());
 
     let read_suite = GrammarAuditSuite {
         name: "select_scoping_and_word_boundaries_read".into(),
         grammar: GrammarUnderTest::Lark(extract_lark(compile_portable_lark_grammar_for_schemas_for_dialect(
             &schemas,
             Mode::Read,
-            crate::SqlDialectKind::Sqlite,
+            portia_sql::SqlDialectKind::Sqlite,
         ))),
         must_accept: vec![
             unresolved_alias.into(),
@@ -1058,9 +1058,9 @@ fn select_scoping_word_boundaries_dml_aggregates_and_required_text_pk() {
 
     // Audit the catalog-only grammar's closed self-join branch independently.
     let catalog_read = |schemas: &[TableSchema], dialect| {
-        crate::specialize_portable_lark_for_schemas_with_tier(
+        portia_sql::specialize_portable_lark_for_schemas_with_tier(
             schemas, "start: select_stmt \";\"", Mode::Read, dialect, &[], None,
-            crate::ReadGrammarTier::StrictContextFree,
+            portia_sql::ReadGrammarTier::StrictContextFree,
         )
     };
     let single_no_self_fk = vec![schemas[0].clone()];
@@ -1098,14 +1098,14 @@ fn select_scoping_word_boundaries_dml_aggregates_and_required_text_pk() {
             col_nn("emp_name", "TEXT"),
         ],
     )
-    .with_foreign_keys(vec![crate::schema::ForeignKeyEdge {
+    .with_foreign_keys(vec![portia_sql::schema::ForeignKeyEdge {
         child_table: "emp".into(),
         constraint_id: None,
         column_order: 0,
         child_fk_column: "mgr_id".into(),
         parent_table: "emp".into(),
         parent_pk_column: "emp_id".into(),
-        on_delete: crate::schema::ForeignKeyDeleteRule::Restrict,
+        on_delete: portia_sql::schema::ForeignKeyDeleteRule::Restrict,
     }]);
     for dialect in SqlDialectKind::ALL {
         let self_fk_suite = GrammarAuditSuite {
@@ -1177,7 +1177,7 @@ fn select_scoping_word_boundaries_dml_aggregates_and_required_text_pk() {
         grammar: GrammarUnderTest::Lark(extract_lark(compile_portable_lark_grammar_for_schemas_for_dialect(
             &write_schemas,
             Mode::Write,
-            crate::SqlDialectKind::Sqlite,
+            portia_sql::SqlDialectKind::Sqlite,
         ))),
         must_accept: vec![
             "UPDATE t1 SET t1_only_num = t1.t1_only_num + 1 WHERE t1.id = 1;".into(),
@@ -1201,7 +1201,7 @@ fn select_scoping_word_boundaries_dml_aggregates_and_required_text_pk() {
         ],
         max_step_micros_budget: 200_000,
     };
-    assert!(crate::bind_sql_for_dialect(
+    assert!(portia_sql::bind_sql_for_dialect(
         "UPDATE t1 SET t1_only_num = a.t1_only_num WHERE id = 1;",
         SqlDialectKind::Sqlite, Some(&write_schemas),
     ).is_err());
@@ -1238,7 +1238,7 @@ fn using_pair_scoping_ungrouped_agg_ban_kleene_bounds_and_postgres_boolean_hold(
         grammar: GrammarUnderTest::Lark(extract_lark(compile_portable_lark_grammar_for_schemas_for_dialect(
             &three_tables,
             Mode::Read,
-            crate::SqlDialectKind::Sqlite,
+            portia_sql::SqlDialectKind::Sqlite,
         ))),
         must_accept: vec![
             // 2-of-3 table USING on shared column `acct_id` (both with and without projecting `acct_id`):
@@ -1339,14 +1339,14 @@ fn using_pair_scoping_ungrouped_agg_ban_kleene_bounds_and_postgres_boolean_hold(
 #[test]
 fn using_where_having_scalar_funcs_five_plus_tables_three_table_chains_and_subqueries_hold() {
     let fk_edge = |child: &str, fk_col: &str, parent: &str, pk_col: &str| {
-        crate::schema::ForeignKeyEdge {
+        portia_sql::schema::ForeignKeyEdge {
             child_table: child.into(),
             constraint_id: None,
             column_order: 0,
             child_fk_column: fk_col.into(),
             parent_table: parent.into(),
             parent_pk_column: pk_col.into(),
-            on_delete: crate::schema::ForeignKeyDeleteRule::Restrict,
+            on_delete: portia_sql::schema::ForeignKeyDeleteRule::Restrict,
         }
     };
 
@@ -1412,7 +1412,7 @@ fn using_where_having_scalar_funcs_five_plus_tables_three_table_chains_and_subqu
         grammar: GrammarUnderTest::Lark(extract_lark(compile_portable_lark_grammar_for_schemas_for_dialect(
             &six_tables,
             Mode::Read,
-            crate::SqlDialectKind::Sqlite,
+            portia_sql::SqlDialectKind::Sqlite,
         ))),
         must_accept: vec![
             // (a) & (b): Unqualified `USING (left_id)` in `WHERE`, `HAVING`, `ORDER BY`, and scalar/agg functions with `>= 5` tables probed:
@@ -1450,7 +1450,7 @@ fn wide_insert_above_32_cols_kleene_values_and_composite_integer_pks_hold() {
         let mut cols = Vec::with_capacity(ncols);
         cols.push(col_pk("row_id", "INTEGER"));
         for idx in 1..ncols {
-            cols.push(col_nn(&format!("c{idx:02}"), "INTEGER").with_generation(crate::schema::ColumnGenerationPolicy::DefaultExpr));
+            cols.push(col_nn(&format!("c{idx:02}"), "INTEGER").with_generation(portia_sql::schema::ColumnGenerationPolicy::DefaultExpr));
         }
         TableSchema::new(name, cols)
     };
@@ -1469,7 +1469,7 @@ fn wide_insert_above_32_cols_kleene_values_and_composite_integer_pks_hold() {
         vec![
             col_pk("k1_slug", "TEXT"),
             col_pk("k2_epoch", "INTEGER"),
-            col_nn("payload", "TEXT").with_generation(crate::schema::ColumnGenerationPolicy::DefaultExpr),
+            col_nn("payload", "TEXT").with_generation(portia_sql::schema::ColumnGenerationPolicy::DefaultExpr),
         ],
     );
     let pure_junction = TableSchema::new(
@@ -1489,7 +1489,7 @@ fn wide_insert_above_32_cols_kleene_values_and_composite_integer_pks_hold() {
     let write_lark = extract_lark(compile_portable_lark_grammar_for_schemas_for_dialect(
         &schemas,
         Mode::Write,
-        crate::SqlDialectKind::Sqlite,
+        portia_sql::SqlDialectKind::Sqlite,
     ));
     assert!(
         !write_lark.contains("{0,15}") && !write_lark.contains("{1,16}"),
@@ -1589,14 +1589,14 @@ fn wide_insert_above_32_cols_kleene_values_and_composite_integer_pks_hold() {
 #[test]
 fn four_table_using_left_composite_collision_eight_table_all_shared_and_non_sqlite_int_pk_hold() {
     let fk_edge = |child: &str, fk_col: &str, parent: &str, pk_col: &str| {
-        crate::schema::ForeignKeyEdge {
+        portia_sql::schema::ForeignKeyEdge {
             child_table: child.into(),
             constraint_id: None,
             column_order: 0,
             child_fk_column: fk_col.into(),
             parent_table: parent.into(),
             parent_pk_column: pk_col.into(),
-            on_delete: crate::schema::ForeignKeyDeleteRule::Restrict,
+            on_delete: portia_sql::schema::ForeignKeyDeleteRule::Restrict,
         }
     };
 
@@ -1632,7 +1632,7 @@ fn four_table_using_left_composite_collision_eight_table_all_shared_and_non_sqli
         grammar: GrammarUnderTest::Lark(extract_lark(compile_portable_lark_grammar_for_schemas_for_dialect(
             &four_tables,
             Mode::Read,
-            crate::SqlDialectKind::Sqlite,
+            portia_sql::SqlDialectKind::Sqlite,
         ))),
         must_accept: vec![
             // Non-colliding 3-table 2-USING chain (`t0` lacks `c_key`, `t3` lacks `a_key`):
@@ -1671,7 +1671,7 @@ fn four_table_using_left_composite_collision_eight_table_all_shared_and_non_sqli
         grammar: GrammarUnderTest::Lark(extract_lark(compile_portable_lark_grammar_for_schemas_for_dialect(
             &eight_shared,
             Mode::Read,
-            crate::SqlDialectKind::Sqlite,
+            portia_sql::SqlDialectKind::Sqlite,
         ))),
         must_accept: vec![
             "SELECT org_id, val_6, val_7 FROM tbl_6 JOIN tbl_7 USING (org_id) WHERE org_id = 42;".into(),
@@ -1701,7 +1701,7 @@ fn four_table_using_left_composite_collision_eight_table_all_shared_and_non_sqli
         TableSchema::new(
             "serial_items",
             vec![
-                col_pk("id", "INTEGER").with_generation(crate::schema::ColumnGenerationPolicy::DefaultExpr),
+                col_pk("id", "INTEGER").with_generation(portia_sql::schema::ColumnGenerationPolicy::DefaultExpr),
                 col_nn("label", "TEXT"),
             ],
         ),
@@ -1733,7 +1733,7 @@ fn four_table_using_left_composite_collision_eight_table_all_shared_and_non_sqli
 
 #[test]
 fn physical_using_keys_at_the_discovery_limit() {
-    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
+    use portia_sql::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
 
     // Six disjoint composite pair keys and two all-schema keys exercise every
     // distinct key public discovery accepts from a four-relation catalog.
@@ -1870,7 +1870,7 @@ fn analytical_inner_scalar_coalesce_rejects_ungrouped_column_fallback() {
 
 #[test]
 fn wide_post_from_qualifiers_follow_the_join_prefix() {
-    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
+    use portia_sql::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
     let schemas: Vec<_> = (0..9)
         .map(|i| TableSchema::new(format!("rel{i}"), vec![col_nn(&format!("val{i}"), "INTEGER")]))
         .collect();
@@ -1893,7 +1893,7 @@ fn wide_post_from_qualifiers_follow_the_join_prefix() {
         ("SELECT rel0.val0 FROM rel0 JOIN rel2 ON rel0.val0=rel2.val2 WHERE EXISTS (SELECT 1 FROM rel1 JOIN rel0 ON rel0.val0=rel1.val1 WHERE rel2.val2=rel1.val1);", true),
         ("SELECT rel0.val0 FROM rel0 WHERE EXISTS (SELECT 1 FROM rel1 JOIN rel1 ON rel1.val1=rel0.val0);", false),
     ] {
-        assert_eq!(crate::bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(), accepted, "{sql}");
+        assert_eq!(portia_sql::bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(), accepted, "{sql}");
         let verdict = verifier.verify_string_greedy(sql).unwrap();
         assert_eq!(verdict.is_accepted(), accepted, "{sql}: {verdict:?}");
     }
@@ -1902,7 +1902,7 @@ fn wide_post_from_qualifiers_follow_the_join_prefix() {
 #[test]
 fn wide_post_from_masks_the_unjoined_qualifier_at_its_discriminating_token() {
     use lark_bpe_proptest::TraceVerdict;
-    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
+    use portia_sql::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
     let mut schemas = vec![
         TableSchema::new("Invoice", vec![col_pk("InvoiceId", "INTEGER")]),
         TableSchema::new("InvoiceLine", vec![col_nn("InvoiceId", "INTEGER"), col_nn("TrackId", "INTEGER")]),
@@ -1954,7 +1954,7 @@ fn wide_post_from_masks_the_unjoined_qualifier_at_its_discriminating_token() {
 
 #[test]
 fn wide_post_from_uses_the_final_native_bit_and_retains_the_65_table_fallback() {
-    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
+    use portia_sql::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
     for count in [63, 64, 65] {
         let schemas: Vec<_> = (0..count).map(|i| TableSchema::new(
             format!("t{i:02}"), vec![col_nn(&format!("v{i:02}"), "INTEGER")],
@@ -1974,7 +1974,7 @@ fn wide_post_from_uses_the_final_native_bit_and_retains_the_65_table_fallback() 
             );
             let verifier = build_sql_verifier(grammar);
             for (sql, binds, accepted) in [(&present, true, true), (&nested, true, true), (&absent, false, count == 65)] {
-                assert_eq!(crate::bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(), binds);
+                assert_eq!(portia_sql::bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(), binds);
                 let verdict = verifier.verify_string_greedy(sql).unwrap();
                 assert_eq!(verdict.is_accepted(), accepted, "{tier:?} {sql}: {verdict:?}");
             }
@@ -1984,7 +1984,7 @@ fn wide_post_from_uses_the_final_native_bit_and_retains_the_65_table_fallback() 
 
 #[test]
 fn wide_post_from_correlated_alias_can_shadow_an_enclosing_source() {
-    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
+    use portia_sql::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
     let schemas: Vec<_> = (0..7)
         .map(|i| TableSchema::new(format!("r{i}"), vec![col_nn(&format!("v{i}"), "INTEGER")]))
         .collect();
@@ -1994,7 +1994,7 @@ fn wide_post_from_correlated_alias_can_shadow_an_enclosing_source() {
     ));
     for (operand, valid) in [("r2.v2", true), ("r3.v3", false)] {
         let sql = format!("SELECT r0.v0 FROM r0 JOIN r2 ON r0.v0=r2.v2 WHERE EXISTS (SELECT 1 FROM r1 AS x JOIN r0 ON r0.v0=x.v1 WHERE {operand}=x.v1);");
-        assert_eq!(crate::bind_sql_for_dialect(&sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(), valid);
+        assert_eq!(portia_sql::bind_sql_for_dialect(&sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(), valid);
         let verdict = verifier.verify_string_greedy(&sql).unwrap();
         assert_eq!(verdict.is_accepted(), valid, "{sql}: {verdict:?}");
     }
@@ -2002,7 +2002,7 @@ fn wide_post_from_correlated_alias_can_shadow_an_enclosing_source() {
 
 #[test]
 fn wide_post_from_requires_the_disclosed_table_even_when_its_fields_are_unknown() {
-    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
+    use portia_sql::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
     let schemas: Vec<_> = (0..7).map(|i| TableSchema::new(format!("r{i}"), vec![])).collect();
     for tier in [ReadGrammarTier::StrictContextFree, ReadGrammarTier::AnalyticalWithCteAndAliases] {
         let verifier = build_sql_verifier(specialize_portable_lark_for_schemas_with_tier(
@@ -2029,7 +2029,7 @@ fn wide_post_from_requires_the_disclosed_table_even_when_its_fields_are_unknown(
 /// `outer_shadow_entries` permutation runs on the subquery `FROM`.
 #[test]
 fn goldhill_wide_five_relation_subquery_stays_under_worker_item_limit() {
-    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
+    use portia_sql::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
     let schemas = vec![
         TableSchema::new(
             "client_workspaces_access_review_history",
@@ -2115,11 +2115,11 @@ fn goldhill_wide_five_relation_subquery_stays_under_worker_item_limit() {
         }
     }
     assert!(
-        crate::bind_sql_for_dialect(outside, SqlDialectKind::Sqlite, Some(&schemas)).is_err(),
+        portia_sql::bind_sql_for_dialect(outside, SqlDialectKind::Sqlite, Some(&schemas)).is_err(),
         "binder must reject the unjoined relation outside the subquery"
     );
     assert!(
-        crate::bind_sql_for_dialect(inside, SqlDialectKind::Sqlite, Some(&schemas)).is_err(),
+        portia_sql::bind_sql_for_dialect(inside, SqlDialectKind::Sqlite, Some(&schemas)).is_err(),
         "binder must reject the unjoined relation inside the subquery"
     );
 }

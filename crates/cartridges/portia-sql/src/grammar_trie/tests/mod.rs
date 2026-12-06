@@ -1,12 +1,11 @@
 //! Modular `grammar_trie` unit, `proptest`, and native `llguidance` batch verification suite ().
 
 mod ast_validate;
-mod epistemic_cartridge_suite;
 mod epistemic_totality_and_seal;
+mod epistemic_cartridge_suite;
 mod introspection;
 mod portable_lark;
 mod proptest_cartridge;
-mod typed_numeric;
 
 use std::sync::OnceLock;
 

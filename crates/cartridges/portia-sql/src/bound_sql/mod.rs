@@ -8,9 +8,6 @@ mod scope_cols;
 mod select_binder;
 mod types;
 
-#[cfg(test)]
-mod tests;
-
 use crate::schema::TableSchema;
 use sqlparser::ast::{Insert, OnConflictAction, OnInsert, SqliteOnConflict, Statement};
 use sqlparser::dialect::Dialect;

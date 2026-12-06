@@ -248,6 +248,34 @@ cargo_target(
     features = ["compiler-bridge", "default"],
 )
 
+cargo_target(
+    package = _package,
+    name = "public_api_seam_suites",
+    kind = "test",
+    crate = "public_api_seam_suites",
+    source = "tests/public_api_seam_suites.rs",
+    named_deps = _deps_cleanroom_sql_suite,
+    test_inputs = glob(["tests/public_api_seam_suites/**/*.rs"]) + [
+        "tests/public_api/bound_sql.rs",
+        "tests/public_api/mod.rs",
+    ],
+    features = ["compiler-bridge", "default"],
+)
+
+cargo_target(
+    package = _package,
+    name = "typed_numeric_suite",
+    kind = "test",
+    crate = "typed_numeric_suite",
+    source = "tests/typed_numeric_suite.rs",
+    named_deps = _deps_cleanroom_sql_suite,
+    test_inputs = glob(["tests/typed_numeric_suite/**/*.rs"]) + [
+        "tests/typed_numeric/mod.rs",
+        "tests/typed_numeric/select_scoping.rs",
+    ],
+    features = ["compiler-bridge", "default"],
+)
+
 _deps_unit_tests = {
     "anyhow": "third_party//:anyhow",
     "clap": "third_party//:clap",

@@ -2,13 +2,13 @@
 
 use std::collections::BTreeSet;
 
-use crate::schema::{ColumnSchema, TableSchema};
+use portia_sql::schema::{ColumnSchema, TableSchema};
 use proptest::prelude::*;
 
-use crate::backend::SqlDialectKind;
-use crate::TableName;
+use portia_sql::backend::SqlDialectKind;
+use portia_sql::TableName;
 
-use super::{
+use portia_sql::{
     bind_sql_for_dialect, parse_normalized_probe_command_typed_for_dialect, BoundSqlStatement, NormalizedProbeCommand, QualifiedTableRef,
     SqlBindError, SqlObjectNameError, SqlWriteOp, WriteScopeProbe,
 };
@@ -17,11 +17,11 @@ fn sample_schemas() -> Vec<TableSchema> {
     let col = |name: &str| {
         ColumnSchema::new(
             name,
-            crate::schema::normalize_sql_type_name("INTEGER"),
+            portia_sql::schema::normalize_sql_type_name("INTEGER"),
             if name == "id" {
-                crate::schema::ColumnConstraint::PrimaryKey
+                portia_sql::schema::ColumnConstraint::PrimaryKey
             } else {
-                crate::schema::ColumnConstraint::NotNull
+                portia_sql::schema::ColumnConstraint::NotNull
             },
         )
     };
@@ -122,7 +122,7 @@ fn parsed_read_and_sql_share_expression_validation_and_provenance() {
                 panic!("expected a query for {sql}");
             };
             for catalog in [Some(schemas.as_slice()), None] {
-                let ast = super::bind_query_ast(query, dialect, catalog).map(BoundSqlStatement::Read);
+                let ast = portia_sql::bind_query_ast(query, dialect, catalog).map(BoundSqlStatement::Read);
                 let text = bind_sql_for_dialect(sql, dialect, catalog);
                 assert_eq!(ast, text, "{dialect:?}: {sql}");
                 assert_eq!(ast.is_ok(), valid, "{dialect:?}: {sql}: {ast:?}");
@@ -170,7 +170,7 @@ fn write_cte_budget_is_shared_by_all_queries_in_the_statement() {
 #[test]
 fn qualifier_diagnostic_uses_visible_aliases_and_only_disclosed_owners() {
     let ddl = "CREATE TABLE orders(id INTEGER, qty INTEGER);                CREATE TABLE receipts(order_id INTEGER);                CREATE TABLE stock(qty INTEGER);                CREATE TABLE private_inventory(qty INTEGER);";
-    let mut driver = crate::session::LiveSqlSessionDriver::from_setup_sql(
+    let mut driver = portia_sql::session::LiveSqlSessionDriver::from_setup_sql(
         ddl, portia_core::SessionWritePolicy::ConfirmWrites,
     ).unwrap();
     for sql in ["SHOW TABLES;", "DESCRIBE orders, receipts, stock;"] {
@@ -395,11 +395,11 @@ fn algebraic_bound_relation_cols_handles_correlated_ctes_joins_pg_case_and_reser
     let col = |name: &str| {
         ColumnSchema::new(
             name,
-            crate::schema::normalize_sql_type_name("INTEGER"),
+            portia_sql::schema::normalize_sql_type_name("INTEGER"),
             if name == "id" {
-                crate::schema::ColumnConstraint::PrimaryKey
+                portia_sql::schema::ColumnConstraint::PrimaryKey
             } else {
-                crate::schema::ColumnConstraint::NotNull
+                portia_sql::schema::ColumnConstraint::NotNull
             },
         )
     };
@@ -603,7 +603,7 @@ fn with_dml_classification_and_derived_wildcards_keep_physical_lineage() {
     let sql = "INSERT OR REPLACE INTO orders (id) VALUES (1)";
     assert!(bind_sql_for_dialect(sql, dialect, Some(&schemas)).is_err());
     let BoundSqlStatement::Write(bound) =
-        super::inspect_sql_for_dialect(sql, dialect, Some(&schemas)).unwrap()
+        portia_sql::inspect_sql_for_dialect(sql, dialect, Some(&schemas)).unwrap()
     else {
         panic!()
     };
@@ -650,7 +650,7 @@ fn returning_resolves_target_columns_ctes_and_wildcards() {
 #[test]
 fn positional_insert_records_writable_targets_without_claiming_explicit_columns() {
     let db =
-        crate::SqlxMultiDbBackend::open_with_mode(crate::DbTarget::SqliteMemory, false).unwrap();
+        portia_sql::SqlxMultiDbBackend::open_with_mode(portia_sql::DbTarget::SqliteMemory, false).unwrap();
     db.execute_raw_setup("CREATE TABLE amounts(id INTEGER, doubled INTEGER AS (amount * 2), amount INTEGER DEFAULT 5)").unwrap();
     let schemas = db.discover_schemas_metadata().unwrap();
     let dialect = db.dialect();
@@ -686,7 +686,7 @@ fn positional_insert_records_writable_targets_without_claiming_explicit_columns(
 #[test]
 fn insert_binds_every_required_catalog_key_before_requesting_consent() {
     let db =
-        crate::SqlxMultiDbBackend::open_with_mode(crate::DbTarget::SqliteMemory, false).unwrap();
+        portia_sql::SqlxMultiDbBackend::open_with_mode(portia_sql::DbTarget::SqliteMemory, false).unwrap();
     for ddl in [
         "CREATE TABLE pairs(a TEXT, b TEXT, c TEXT, d TEXT, e TEXT, issued INTEGER DEFAULT 1, PRIMARY KEY(a,b,c,d,e,issued)) WITHOUT ROWID",
         "CREATE TABLE legacy(key TEXT PRIMARY KEY, label TEXT)",
@@ -719,8 +719,8 @@ fn physical_source_multiplicity_and_cte_names_follow_select_scope() {
         "events",
         vec![ColumnSchema::new(
             "acct_id",
-            crate::schema::CanonicalSqlType::Integer,
-            crate::schema::ColumnConstraint::NotNull,
+            portia_sql::schema::CanonicalSqlType::Integer,
+            portia_sql::schema::ColumnConstraint::NotNull,
         )],
     );
     for width in [2, 15, 25, 70] {
