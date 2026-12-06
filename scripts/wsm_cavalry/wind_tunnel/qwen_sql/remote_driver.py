@@ -82,6 +82,19 @@ def execute_remote_wind_tunnel(
                 required_banks=spec.required_static_banks(),
                 wheelhouse_bundle=wheelhouse_bundle,
             )
+            if wheelhouse_bundle is None:
+                # Best-effort Triton Gated-DeltaNet (`fla`) install on fresh Colab VMs (~15x Qwen3.5 speedup).
+                lease.run_colab(
+                    "ssh",
+                    "-s",
+                    lease.session_name,
+                    "--",
+                    "sh",
+                    "-c",
+                    "python3 -c 'import fla' >/dev/null 2>&1 || python3 -m pip install -q flash-linear-attention >/dev/null 2>&1 || true",
+                    timeout=180.0,
+                    check=False,
+                )
             if tapes_file is not None:
                 stage_tp = tmp_dir / f"tapes_{spec.scale_tag}"
                 stage_tp.mkdir(parents=True, exist_ok=True)

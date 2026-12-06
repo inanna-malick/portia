@@ -117,29 +117,52 @@ def _deterministic_subsample(
     cap: int,
     tapes: Sequence[EpisodeTape] | None = None,
 ) -> list[CursorHit]:
+    """Select up to `cap` hits, preserving matched twins first and then drawing in canonical `(world, tape_idx)`
+    round-robin order so sibling gestures share maximum prefix overlap in `CausalActivationCache`."""
     if len(hits) <= cap or cap <= 0:
         return list(hits)
-    if tapes is not None:
-        twins = [h for h in hits if tapes[h.tape_idx].pair_group_id is not None]
-        if 0 < len(twins) < cap:
-            rest = [h for h in hits if tapes[h.tape_idx].pair_group_id is None]
-            rem_cap = cap - len(twins)
-            step = len(rest) / float(rem_cap)
-            return [*twins, *(rest[int(i * step)] for i in range(rem_cap))]
-    step = len(hits) / float(cap)
-    return [hits[int(i * step)] for i in range(cap)]
+    if tapes is None:
+        return list(hits[:cap])
+
+    twins = [h for h in hits if tapes[h.tape_idx].pair_group_id is not None]
+    if len(twins) >= cap:
+        return twins[:cap]
+    selected: list[CursorHit] = list(twins)
+    rem_cap = cap - len(selected)
+
+    by_world: dict[str, list[CursorHit]] = defaultdict(list)
+    for h in hits:
+        if tapes[h.tape_idx].pair_group_id is None:
+            by_world[tapes[h.tape_idx].repo_group_id].append(h)
+    world_queues = [
+        sorted(w_hits, key=lambda x: (x.tape_idx, x.cursor_pos))
+        for _w, w_hits in sorted(by_world.items())
+    ]
+    depth = 0
+    while len(selected) < cap and world_queues:
+        progressed = False
+        for q in world_queues:
+            if depth < len(q):
+                selected.append(q[depth])
+                progressed = True
+                if len(selected) >= cap:
+                    break
+        if not progressed:
+            break
+        depth += 1
+    return selected[:cap]
 
 
 def index_program_on_tapes(
     program: CircuitProgram,
     tapes: Sequence[EpisodeTape],
     *,
-    max_fit_pos: int = 256,
-    max_fit_neg: int = 384,
-    max_fit_bg: int = 192,
-    max_guard_pos: int = 96,
-    max_guard_neg: int = 160,
-    max_guard_bg: int = 96,
+    max_fit_pos: int = 128,
+    max_fit_neg: int = 192,
+    max_fit_bg: int = 128,
+    max_guard_pos: int = 64,
+    max_guard_neg: int = 96,
+    max_guard_bg: int = 64,
 ) -> list[IndexedGestureHits]:
     """Index every `Gesture` in `program` over `tapes`, enrolling `ZeroGainGuard` (`step_back`) hits into bank `Bg`."""
     bank_guard_hits: dict[tuple[str, FoldKind], list[CursorHit]] = defaultdict(list)
@@ -201,17 +224,48 @@ def index_program_on_tapes(
 
 
 def build_deduplicated_corpus(hit_groups: Sequence[IndexedGestureHits]) -> DeduplicatedCorpus:
-    seqs: list[tuple[int, ...]] = []
-    banks: list[tuple[tuple[str, int], ...]] = []
-    mapping: dict[tuple[tuple[int, ...], tuple[tuple[str, int], ...]], int] = {}
-
+    """Coalesce exact `(token_id, bank)` causal prefixes via a descending radix trie (`O(total_tokens)`)."""
+    unique_keys: list[tuple[tuple[int, ...], tuple[tuple[str, int], ...]]] = []
+    seen_keys: set[tuple[tuple[int, ...], tuple[tuple[str, int], ...]]] = set()
     for grp in hit_groups:
         for hit in (*grp.fit_pos, *grp.fit_neg, *grp.fit_bg, *grp.guard_pos, *grp.guard_neg, *grp.guard_bg):
             key = (hit.token_ids, hit.span_banks)
-            if key not in mapping:
-                mapping[key] = len(seqs)
-                seqs.append(hit.token_ids)
-                banks.append(hit.span_banks)
+            if key not in seen_keys:
+                seen_keys.add(key)
+                unique_keys.append(key)
+
+    unique_keys.sort(key=lambda pair: len(pair[0]), reverse=True)
+    seqs: list[tuple[int, ...]] = []
+    banks: list[tuple[tuple[str, int], ...]] = []
+    mapping: dict[tuple[tuple[int, ...], tuple[tuple[str, int], ...]], int] = {}
+    trie_root: dict[Any, Any] = {}
+
+    for toks, span_banks in unique_keys:
+        flat_banks: list[str] = []
+        for b_name, b_len in span_banks:
+            flat_banks.extend([b_name] * b_len)
+        node = trie_root
+        is_prefix = True
+        for tid, b_name in zip(toks, flat_banks):
+            step = (tid, b_name)
+            nxt = node.get(step)
+            if nxt is None:
+                is_prefix = False
+                nxt = {}
+                node[step] = nxt
+            node = nxt
+        if is_prefix and "_owner" in node:
+            mapping[(toks, span_banks)] = int(node["_owner"])
+        else:
+            owner_idx = len(seqs)
+            seqs.append(toks)
+            banks.append(span_banks)
+            mapping[(toks, span_banks)] = owner_idx
+            cur = trie_root
+            for tid, b_name in zip(toks, flat_banks):
+                cur = cur[(tid, b_name)]
+                cur.setdefault("_owner", owner_idx)
+
     return DeduplicatedCorpus(tuple(seqs), tuple(banks), mapping)
 
 

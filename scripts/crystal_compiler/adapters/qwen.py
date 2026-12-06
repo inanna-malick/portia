@@ -275,13 +275,16 @@ class QwenArchAdapter(ArchAdapter):
                         layer_bank_specs[blk.site.layer].append((rid, [proj]))
 
             cursor = 0
-            cur_chunk = max(1, eff_batch)
+            oom_cap = max(1, eff_batch)
             while cursor < len(active_seq_indices):
-                t_max_cand = max(len(sequences[s]) for s in active_seq_indices[cursor : cursor + cur_chunk])
+                cand_slice = active_seq_indices[cursor : cursor + oom_cap]
+                t_max_cand = max(len(sequences[s]) for s in cand_slice)
+                step_chunk = oom_cap
                 if dev.type == "cuda" and torch.cuda.is_available():
-                    if torch.cuda.get_device_properties(dev).total_memory < 20 * (1024**3):
-                        cur_chunk = min(cur_chunk, max(1, 8192 // max(1, t_max_cand)))
-                batch_ids = active_seq_indices[cursor : cursor + cur_chunk]
+                    total_vram = torch.cuda.get_device_properties(dev).total_memory
+                    tok_budget = 12288 if total_vram < 20 * (1024**3) else 32768
+                    step_chunk = min(oom_cap, max(1, tok_budget // max(1, t_max_cand)))
+                batch_ids = active_seq_indices[cursor : cursor + step_chunk]
                 max_len = max(len(sequences[s]) for s in batch_ids)
                 min_len = min(len(sequences[s]) for s in batch_ids)
                 input_ids = torch.zeros((len(batch_ids), max_len), dtype=torch.long, device=dev)
@@ -371,7 +374,7 @@ class QwenArchAdapter(ArchAdapter):
                     gc.collect()
                     if dev.type == "cuda":
                         torch.cuda.empty_cache()
-                    cur_chunk = max(1, len(batch_ids) // 2)
+                    oom_cap = max(1, len(batch_ids) // 2)
         return results
 
     def readout_direction(
