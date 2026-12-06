@@ -10,7 +10,7 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 from .adapters.qwen import QwenArchAdapter
 from .emit import emit_compilation_artifacts
-from .recipes.sql import build_sql_open_crystal_program
+from .recipes.sql import VALID_SQL_CRYSTAL_RUNGS, SqlCrystalRung, build_sql_open_crystal_program
 from .solver import compile_crystal_program
 from .tape import extract_tapes_from_sql_capture, load_episode_tapes_jsonl, save_episode_tapes_jsonl
 
@@ -81,7 +81,13 @@ def main(argv: list[str] | None = None) -> int:
     p_comp.add_argument("--model-id", default="", help="Canonical model_id tag (e.g. Qwen/Qwen3.5-0.8B)")
     p_comp.add_argument("--tapes-jsonl", default="", help="Plain EpisodeTapes JSONL path")
     p_comp.add_argument("--capture-json", default="", help="Or legacy OracleCaptureBundleJson path")
-    p_comp.add_argument("--posture-only", action="store_true", help="Compile Rung 1 (3-Subcone + core posture) only")
+    p_comp.add_argument(
+        "--rung",
+        choices=VALID_SQL_CRYSTAL_RUNGS,
+        default="r2_core_crystal",
+        help="Compositional SQL Crystal rung (default: r2_core_crystal)",
+    )
+    p_comp.add_argument("--posture-only", action="store_true", help="Compile Rung 1 (3-Subcone ThinkingStance) only")
     p_comp.add_argument("--batch-size", type=int, default=16)
     p_comp.add_argument("--device", default="auto")
     p_comp.add_argument("--no-guard-gate", action="store_true")
@@ -114,7 +120,8 @@ def main(argv: list[str] | None = None) -> int:
     model, tok, resolved_dir = _load_qwen_model_and_tokenizer(args.model, device=args.device)
     canon_id = args.model_id.strip() or _infer_canonical_qwen_model_id(args.model, resolved_dir)
     adapter = QwenArchAdapter()
-    program = build_sql_open_crystal_program(posture_only=bool(args.posture_only))
+    eff_rung: SqlCrystalRung = "r1_thinking_3subcone" if args.posture_only else args.rung
+    program = build_sql_open_crystal_program(eff_rung, posture_only=bool(args.posture_only))
     res = compile_crystal_program(
         model,
         tok,

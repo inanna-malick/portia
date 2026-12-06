@@ -8,6 +8,35 @@ from typing import Any
 from ... import wind_tunnel as _pkg
 from ..core.host_common import COMPACT_ARCHIVE_DIRS
 
+_CRYSTAL_RUNG_PREFIXES: tuple[str, ...] = (
+    "r1_thinking",
+    "r2_core_crystal",
+    "r3_with_nope",
+    "crystal_",
+)
+_CRYSTAL_EXACT_TAGS: frozenset[str] = frozenset({
+    "r1_thinking_3subcone",
+    "r2_core_crystal",
+    "r3_with_nope",
+})
+
+
+def _is_crystal_compile_rung(spec: _pkg.HostPipelineSpec, rung: _pkg.CompileRungSpec) -> bool:
+    if spec.crystal_tapes_rel_path or bool(getattr(spec, "use_crystal", False)):
+        return True
+    if "crystal" in rung.compilation_mode.lower():
+        return True
+    return rung.rung_tag in _CRYSTAL_EXACT_TAGS or rung.rung_tag.startswith(_CRYSTAL_RUNG_PREFIXES)
+
+
+def _resolve_crystal_rung_name(rung: _pkg.CompileRungSpec) -> str:
+    tag_low = rung.rung_tag.lower()
+    if "nope" in tag_low or "r3_with_nope" in tag_low:
+        return "r3_with_nope"
+    if "r1_thinking" in tag_low or (rung.enable_stages and set(rung.enable_stages) == {"ThinkingStance"}):
+        return "r1_thinking_3subcone"
+    return "r2_core_crystal"
+
 
 def _resolve_jobs_and_sharing(spec: _pkg.HostPipelineSpec) -> tuple[int, str]:
     if spec.worker_transport == "resident-http":
@@ -393,16 +422,39 @@ def run_host_pipeline(
             if spec.compile_rungs:
                 if spec.include_stock_baseline:
                     eval_targets.append((spec.arm_prefix, "none"))
+                extracted_tapes_path: Path | None = None
                 for rung in spec.compile_rungs:
                     cart_path = ws_root / "cartridges" / f"cartridge_{rung.rung_tag}_{spec.scale_tag}.json"
                     scorecard_path = ws_root / "scorecards" / f"scorecard_{rung.rung_tag}_{spec.scale_tag}.json"
                     if not cart_path.is_file() or spec.force:
                         if rung.fit_device == "cuda" and spec.worker_transport == "resident-http":
                             sup.drain_for_compile_or_xray()
-                        if spec.crystal_tapes_rel_path:
-                            posture_only = bool(rung.enable_stages) and set(rung.enable_stages).issubset(
-                                {"ThinkingStance", "OrientTrunk"}
-                            )
+                        if _is_crystal_compile_rung(spec, rung):
+                            if spec.crystal_tapes_rel_path:
+                                tapes_path = ws_root / spec.crystal_tapes_rel_path
+                            else:
+                                assert cap_json_path is not None
+                                if extracted_tapes_path is None:
+                                    cand_tapes = captures_dir / f"tapes_{spec.scale_tag}.jsonl"
+                                    if not cand_tapes.is_file() or spec.force:
+                                        _pkg._run_host_argv(
+                                            [
+                                                _pkg.sys.executable,
+                                                "-u",
+                                                "-m",
+                                                "crystal_compiler",
+                                                "extract-sql-tapes",
+                                                "--capture-json",
+                                                str(cap_json_path),
+                                                "--out-jsonl",
+                                                str(cand_tapes),
+                                            ],
+                                            env=base_env,
+                                            cwd=ws_root,
+                                            timeout=1800.0,
+                                        )
+                                    extracted_tapes_path = cand_tapes
+                                tapes_path = extracted_tapes_path
                             comp_argv = [
                                 _pkg.sys.executable,
                                 "-u",
@@ -414,8 +466,9 @@ def run_host_pipeline(
                                 "--model-id",
                                 spec.model_id,
                                 "--tapes-jsonl",
-                                str(ws_root / spec.crystal_tapes_rel_path),
-                                *(["--posture-only"] if posture_only else []),
+                                str(tapes_path),
+                                "--rung",
+                                _resolve_crystal_rung_name(rung),
                                 "--device",
                                 rung.fit_device,
                                 "--out-cartridge",
