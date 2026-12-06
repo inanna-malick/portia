@@ -9,7 +9,7 @@ use crate::types::{
     PythonRequest, ReadRequest, RespondRequest, RewindRequest, RgRequest, SingleFileEdit, SubtaskSpec,
     TurnId, WorkspaceRelPath,
 };
-use portia_core::exo::{ExoChannel, ExoForkKind};
+use portia_core::exo::{ExoChannel, ExoForkKind, TmlReasoningEffort};
 use portia_core::ExoRoleStance;
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
@@ -56,6 +56,18 @@ fn enum_string_schema(values: &[&str], desc: &'static str) -> SchemaNode {
         max_length: None,
         pattern: None,
         enum_values: Some(values.iter().map(|&s| s.to_string()).collect()),
+        description: Some(desc.to_string()),
+    })
+}
+
+/// `@scaffold` per-child [`TmlReasoningEffort`] wire field [`REASONING_EFFORT_WIRE_PATTERN`]
+/// (`none|minimal|low|medium|high|xhigh` presets or `0[.ddd]` decimals in `[0, 1)`).
+fn reasoning_effort_schema(desc: &'static str) -> SchemaNode {
+    SchemaNode::new(JsonSchemaFrame::String {
+        min_length: None,
+        max_length: None,
+        pattern: Some(REASONING_EFFORT_WIRE_PATTERN.to_string()),
+        enum_values: None,
         description: Some(desc.to_string()),
     })
 }
@@ -240,10 +252,10 @@ fn subtask_object_schema() -> SchemaNode {
             prop("name", true, actor_id_schema("Subagent actor identifier.")),
             prop(
                 "role_stance",
-                true,
+                false,
                 enum_string_schema(
                     &["coordinator", "spec_tester", "implementer", "reviewer"],
-                    "Subagent cognitive stance.",
+                    "Subagent cognitive stance (omitted = implementer).",
                 ),
             ),
             prop("boot_mode", false, fork_boot_mode_schema()),
@@ -253,8 +265,15 @@ fn subtask_object_schema() -> SchemaNode {
                 true,
                 nonempty_string_schema("Narrow typed contract for the subagent."),
             ),
+            prop(
+                "effort",
+                false,
+                reasoning_effort_schema(
+                    "Per-child thinking effort preset or [0, 1) decimal (doorway_fresh only).",
+                ),
+            ),
         ],
-        min_properties: 3,
+        min_properties: 2,
         additional_properties: false,
         description: Some("Isolated subagent specification.".to_string()),
     })
