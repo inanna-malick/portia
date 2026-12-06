@@ -41,6 +41,7 @@ pub(super) struct QueryBinder<'a> {
     pub(super) schemas: Option<&'a [TableSchema]>,
     pub(super) cte_defs: Vec<QueryScopeAcc>,
     pub(super) cte_output_cols: Vec<Option<BTreeSet<String>>>,
+    pub(super) pending_cte_frames: Vec<BTreeSet<TableName>>,
 }
 
 type InferredProj = (Option<BTreeSet<String>>, Option<usize>);
@@ -53,7 +54,14 @@ impl<'a> QueryBinder<'a> {
             schemas,
             cte_defs: Vec::new(),
             cte_output_cols: Vec::new(),
+            pending_cte_frames: Vec::new(),
         }
+    }
+
+    pub(super) fn is_pending_cte(&self, name: &TableName) -> bool {
+        self.pending_cte_frames
+            .iter()
+            .any(|frame| frame.contains(name))
     }
 
     pub(super) fn finish_transitive(self, root_acc: QueryScopeAcc) -> BoundReadQuery {
@@ -153,6 +161,11 @@ impl<'a> QueryBinder<'a> {
                             None,
                             (self.cte_output_cols.get(cte_id).cloned().flatten(), self.cte_defs[cte_id].output_arity),
                         ));
+                    }
+                    if self.schemas.is_some() && self.is_pending_cte(&resolved) {
+                        return Err(SqlBindError::Schema(format!(
+                            "Forward or non-recursive CTE reference `{resolved}` is not in scope"
+                        )));
                     }
                 }
                 if self.schemas.is_none() && is_ignored_sqlite_system_table(resolved.as_str(), self.dialect) {
@@ -275,23 +288,39 @@ impl<'a> QueryBinder<'a> {
                 }));
         }
         if self.dialect != SqlDialectKind::Sqlite {
-            for (offset, cte) in with.cte_tables.iter().enumerate() {
-                let id = base + offset;
-                if with.recursive {
-                    scope.insert(names[offset].clone(), id);
-                }
-                self.bind_cte_body(
-                    id,
-                    &cte.query,
-                    ScopeEnv {
-                        ctes: &scope,
-                        ..outer_env
-                    },
-                    &cte.alias.columns,
-                )?;
-                scope.insert(names[offset].clone(), id);
+            if self.schemas.is_some() {
+                self.pending_cte_frames
+                    .push(names.iter().cloned().collect());
             }
-            return Ok(scope);
+            let bind_result = (|| {
+                for (offset, cte) in with.cte_tables.iter().enumerate() {
+                    let id = base + offset;
+                    if with.recursive {
+                        scope.insert(names[offset].clone(), id);
+                        if let Some(frame) = self.pending_cte_frames.last_mut() {
+                            frame.remove(&names[offset]);
+                        }
+                    }
+                    self.bind_cte_body(
+                        id,
+                        &cte.query,
+                        ScopeEnv {
+                            ctes: &scope,
+                            ..outer_env
+                        },
+                        &cte.alias.columns,
+                    )?;
+                    scope.insert(names[offset].clone(), id);
+                    if let Some(frame) = self.pending_cte_frames.last_mut() {
+                        frame.remove(&names[offset]);
+                    }
+                }
+                Ok(scope)
+            })();
+            if self.schemas.is_some() {
+                self.pending_cte_frames.pop();
+            }
+            return bind_result;
         }
 
         scope.extend(siblings);

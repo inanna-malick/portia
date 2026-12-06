@@ -247,6 +247,11 @@ impl<'a> QueryBinder<'a> {
                         in_scope.relations.push((scope_key, rel_cols));
                         return Ok(());
                     }
+                    if self.schemas.is_some() && self.is_pending_cte(&resolved_tbl) {
+                        return Err(SqlBindError::Schema(format!(
+                            "Forward or non-recursive CTE reference `{resolved_tbl}` is not in scope"
+                        )));
+                    }
                 }
                 if is_ignored_sqlite_system_table(resolved_tbl.as_str(), self.dialect) {
                     if self.schemas.is_some() {

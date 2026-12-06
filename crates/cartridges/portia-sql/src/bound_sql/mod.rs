@@ -235,16 +235,6 @@ pub fn inspect_sql_for_dialect(
     if let Some(cmd) = parse_probe_tokens(&non_ws, dialect)
         .map_err(|e| SqlBindError::Probe(e.detail().to_string()))?
     {
-        if let (NormalizedProbeCommand::DescribeTables(tbls), Some(sc_list)) = (&cmd, schemas) {
-            for tbl in tbls {
-                let target = TableName::for_dialect(tbl, dialect);
-                if find_table_schema(sc_list, &target, dialect).is_none() {
-                    return Err(SqlBindError::Schema(format!(
-                        "Unknown table `{tbl}` in DESCRIBE"
-                    )));
-                }
-            }
-        }
         return Ok(BoundSqlStatement::Probe(cmd));
     }
 
