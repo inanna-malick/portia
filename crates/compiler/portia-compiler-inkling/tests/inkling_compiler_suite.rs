@@ -2463,3 +2463,148 @@ fn astra_b13_strict_predecision_orient_measured_coda_emitted_slot_and_law7_vocab
         "infeasible simultaneous neutral donor mass + background ceiling must fail closed"
     );
 }
+
+#[test]
+fn exo_isa_reserved_slots_and_wire_profile_embed_donors() {
+    use portia_compiler_inkling::vocab_isa::compile_exo_isa_vocab_patches_multidepth_for_profile;
+    use portia_compiler_inkling::{SparseVocabTable, UNUSED_IN_BOUNDS_TOKEN_IDS};
+    use portia_core::exo::ExoWireProfile;
+
+    // `P2-1`: the `3` real audio control tokens are no longer reclaimable ISA slots.
+    assert_eq!(UNUSED_IN_BOUNDS_TOKEN_IDS.len(), 41);
+    for reserved in [200_020u32, 200_023, 200_043, TOK_IMAGE_PLACEHOLDER] {
+        assert!(
+            !UNUSED_IN_BOUNDS_TOKEN_IDS.contains(&reserved),
+            "reserved token {reserved} must not be listed as a free unused slot"
+        );
+    }
+    let report = verify_exo_isa_in_bounds().unwrap();
+    assert_eq!(report.cloned_channels.len(), 12);
+    assert_eq!(report.native_channel, ExoChannel::Python);
+    assert_eq!(report.cloned_roles.len(), 2);
+
+    // `P0-2`: donor selection per wire profile.
+    for ch in ExoChannel::ALL {
+        assert_eq!(
+            ch.embed_donor_token_id_for_profile(ExoWireProfile::LegacyJson),
+            ch.embed_donor_token_id()
+        );
+        assert_eq!(
+            ch.embed_donor_token_id_for_profile(ExoWireProfile::NativeSympathetic),
+            TOK_INVOKE_TOOL_TEXT
+        );
+    }
+    for ch in ExoChannel::ALL {
+        let expected_legacy = if ch.uses_json_payload() {
+            TOK_INVOKE_TOOL_JSON
+        } else {
+            TOK_INVOKE_TOOL_TEXT
+        };
+        assert_eq!(
+            ch.embed_donor_token_id_for_profile(ExoWireProfile::LegacyJson),
+            expected_legacy,
+            "LegacyJson donor mismatch on {ch}"
+        );
+    }
+
+    // `P0-2`: compiled ISA embedding patches follow the selected donor set.
+    let d = 8usize;
+    let mut rng = DetRng::new(20_241);
+    let tint_ch: BTreeMap<ExoChannel, Vec<u32>> = ExoChannel::ALL
+        .into_iter()
+        .enumerate()
+        .map(|(i, ch)| (ch, vec![50 + (2 * i as u32), 51 + (2 * i as u32)]))
+        .collect();
+    let tint_ro: BTreeMap<ExoRoleEnvelope, Vec<u32>> = ExoRoleEnvelope::ALL
+        .into_iter()
+        .enumerate()
+        .map(|(i, r)| (r, vec![200 + (2 * i as u32)]))
+        .collect();
+    let mut ids: Vec<u32> = ExoChannel::ALL.iter().map(|c| c.token_id()).collect();
+    ids.extend(ExoRoleEnvelope::ALL.iter().map(|r| r.token_id()));
+    ids.extend([TOK_INVOKE_TOOL_JSON, TOK_INVOKE_TOOL_TEXT]);
+    ids.extend([TOK_MESSAGE_USER, TOK_MESSAGE_MODEL, TOK_MESSAGE_TOOL]);
+    ids.extend(tint_ch.values().flatten().copied());
+    ids.extend(tint_ro.values().flatten().copied());
+    ids.sort_unstable();
+    ids.dedup();
+    let mut rows: BTreeMap<u32, Vec<f64>> = BTreeMap::new();
+    for tid in ids {
+        rows.insert(
+            tid,
+            project_embed_to_modula_sphere(&rng.randn_vec(d, 1.0)).unwrap(),
+        );
+    }
+    let sparse = SparseVocabTable::try_new(d, INKLING_UNPADDED_VOCAB_SIZE, rows).unwrap();
+    let mut carrier_rows = Vec::with_capacity(4 * d);
+    for _ in 0..4 {
+        carrier_rows.extend_from_slice(&rng.randn_vec(d, 0.5));
+    }
+    let carrier = StateMatrix::try_new("profile_carrier", 4, d, carrier_rows).unwrap();
+    let options = VocabIsaCompileOptions {
+        conserve_donor_mass: false,
+        conserve_joint_mass: false,
+        ..VocabIsaCompileOptions::default()
+    };
+    let compile = |profile: ExoWireProfile| {
+        compile_exo_isa_vocab_patches_multidepth_for_profile(
+            &sparse,
+            &sparse,
+            &tint_ch,
+            &tint_ro,
+            None,
+            Some(&carrier),
+            None,
+            None,
+            Some(&carrier),
+            None,
+            &options,
+            profile,
+        )
+        .unwrap()
+    };
+    let legacy = compile(ExoWireProfile::LegacyJson);
+    let native = compile(ExoWireProfile::NativeSympathetic);
+    assert_eq!(legacy.len(), 15);
+    assert_eq!(native.len(), 15);
+
+    let by_token = |patches: &[WireVocabChannelPatchJson]| {
+        patches
+            .iter()
+            .map(|p| (p.token_id, (p.embed_row.clone(), p.unembed_row.clone())))
+            .collect::<BTreeMap<u32, (Vec<f32>, Option<Vec<f32>>)>>()
+    };
+    let (legacy_rows, native_rows) = (by_token(&legacy), by_token(&native));
+    let mut text_draw_channels = 0usize;
+    for ch in ExoChannel::ALL {
+        let tid = ch.token_id();
+        let (l_embed, l_unembed) = legacy_rows.get(&tid).unwrap();
+        let (n_embed, n_unembed) = native_rows.get(&tid).unwrap();
+        // Untied unembed donors stay `200_049` on the `11` JSON channels in both profiles.
+        assert_eq!(l_unembed, n_unembed, "unembed row drift on {ch}");
+        if ch.uses_json_payload() {
+            assert_ne!(
+                l_embed, n_embed,
+                "NativeSympathetic must re-draw {ch} from 200_057"
+            );
+        } else {
+            assert_eq!(
+                l_embed, n_embed,
+                "{ch} already draws from 200_057 in LegacyJson"
+            );
+        }
+        if ch.embed_donor_token_id_for_profile(ExoWireProfile::NativeSympathetic)
+            == TOK_INVOKE_TOOL_TEXT
+        {
+            text_draw_channels += 1;
+        }
+    }
+    assert_eq!(text_draw_channels, 13);
+    let legacy_json_channels = ExoChannel::ALL
+        .into_iter()
+        .filter(|ch| {
+            ch.embed_donor_token_id_for_profile(ExoWireProfile::LegacyJson) == TOK_INVOKE_TOOL_JSON
+        })
+        .count();
+    assert_eq!(legacy_json_channels, 11);
+}

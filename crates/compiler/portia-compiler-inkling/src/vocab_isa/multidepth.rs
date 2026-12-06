@@ -3,6 +3,10 @@ use super::*;
 /// Multi-depth (`Turn 1 / 4 / 7+ / >= 8,192` depth-bucketed within-group covariance) Fisher ISA compiler
 /// projecting all `embed_row`s onto $S^{d-1}(\sqrt{d})$ (with `tint_alpha = 0.60`, common `{200049, 200057}`
 /// donor orthogonal complement projection, and cross-channel 2-pass QR) and all `unembed_row`s onto $S^{d-1}(1.0)$.
+///
+/// Input embedding rows keep the [`ExoWireProfile::LegacyJson`] donors (`200_049` on the `11` JSON
+/// opcodes). Use [`compile_exo_isa_vocab_patches_multidepth_for_profile`] to select a donor set per
+/// wire profile.
 #[allow(clippy::too_many_arguments)]
 pub fn compile_exo_isa_vocab_patches_multidepth<E, U>(
     embed_weight: &E,
@@ -16,6 +20,49 @@ pub fn compile_exo_isa_vocab_patches_multidepth<E, U>(
     carrier_states: Option<&StateMatrix>,
     multidepth: Option<&MultiDepthVocabMetadata>,
     options: &VocabIsaCompileOptions,
+) -> Result<Vec<WireVocabChannelPatchJson>, InklingCompilerError>
+where
+    E: VocabRowSource + ?Sized,
+    U: VocabRowSource + ?Sized,
+{
+    compile_exo_isa_vocab_patches_multidepth_for_profile(
+        embed_weight,
+        unembed_weight,
+        tint_ids_by_channel,
+        tint_ids_by_role,
+        h_pos_by_channel,
+        h_bg,
+        norm_weight,
+        embed_norm_weight,
+        carrier_states,
+        multidepth,
+        options,
+        ExoWireProfile::LegacyJson,
+    )
+}
+
+/// Wire-profile aware multi-depth ISA compiler.
+///
+/// `profile` selects the input `embed.weight` donor through
+/// [`ExoChannel::embed_donor_token_id_for_profile`]: [`ExoWireProfile::LegacyJson`] keeps `200_049`
+/// `TOK_INVOKE_TOOL_JSON` on the `11` JSON opcodes, while [`ExoWireProfile::NativeSympathetic`] draws
+/// every one of the `13` channels from `200_057` `TOK_INVOKE_TOOL_TEXT` because the native coding
+/// toolset emits plain-text / CLI / patch / fold syntax instead of JSON objects. Untied `unembed`
+/// donors stay on [`ExoChannel::unembed_donor_token_id`].
+#[allow(clippy::too_many_arguments)]
+pub fn compile_exo_isa_vocab_patches_multidepth_for_profile<E, U>(
+    embed_weight: &E,
+    unembed_weight: &U,
+    tint_ids_by_channel: &BTreeMap<ExoChannel, Vec<u32>>,
+    tint_ids_by_role: &BTreeMap<ExoRoleEnvelope, Vec<u32>>,
+    h_pos_by_channel: Option<&BTreeMap<ExoChannel, StateMatrix>>,
+    h_bg: Option<&StateMatrix>,
+    norm_weight: Option<&[f64]>,
+    embed_norm_weight: Option<&[f64]>,
+    carrier_states: Option<&StateMatrix>,
+    multidepth: Option<&MultiDepthVocabMetadata>,
+    options: &VocabIsaCompileOptions,
+    profile: ExoWireProfile,
 ) -> Result<Vec<WireVocabChannelPatchJson>, InklingCompilerError>
 where
     E: VocabRowSource + ?Sized,
@@ -77,13 +124,14 @@ where
         bounds.cloned_channels.clone()
     };
 
-    let mut patches = channel_embed_patches(
+    let mut patches = channel_embed_patches_for_profile(
         embed_weight,
         &target_channels,
         tint_ids_by_channel,
         embed_norm_weight,
         unpadded_v,
         options,
+        profile,
     )?;
     let mut donor_groups: BTreeMap<u32, Vec<ExoChannel>> = BTreeMap::new();
     for &ch in &target_channels {
@@ -304,6 +352,8 @@ where
     Ok(patches)
 }
 
+/// Untied input `embed.weight` rows for `target_channels` using the
+/// [`ExoWireProfile::LegacyJson`] donors.
 pub(crate) fn channel_embed_patches<E: VocabRowSource + ?Sized>(
     embed_weight: &E,
     target_channels: &[ExoChannel],
@@ -311,6 +361,27 @@ pub(crate) fn channel_embed_patches<E: VocabRowSource + ?Sized>(
     embed_norm_weight: Option<&[f64]>,
     unpadded_v: usize,
     options: &VocabIsaCompileOptions,
+) -> Result<Vec<WireVocabChannelPatchJson>, InklingCompilerError> {
+    channel_embed_patches_for_profile(
+        embed_weight,
+        target_channels,
+        tint_ids_by_channel,
+        embed_norm_weight,
+        unpadded_v,
+        options,
+        ExoWireProfile::LegacyJson,
+    )
+}
+
+/// Wire-profile aware untied input `embed.weight` rows for `target_channels`.
+pub(crate) fn channel_embed_patches_for_profile<E: VocabRowSource + ?Sized>(
+    embed_weight: &E,
+    target_channels: &[ExoChannel],
+    tint_ids_by_channel: &BTreeMap<ExoChannel, Vec<u32>>,
+    embed_norm_weight: Option<&[f64]>,
+    unpadded_v: usize,
+    options: &VocabIsaCompileOptions,
+    profile: ExoWireProfile,
 ) -> Result<Vec<WireVocabChannelPatchJson>, InklingCompilerError> {
     for &ch in target_channels {
         let Some(tids) = tint_ids_by_channel.get(&ch) else {
@@ -338,7 +409,7 @@ pub(crate) fn channel_embed_patches<E: VocabRowSource + ?Sized>(
         let e_row = if ch.original_unused_str().is_some() {
             compile_channel_embed_row_with_qr_bank(
                 embed_weight,
-                ch.embed_donor_token_id(),
+                ch.embed_donor_token_id_for_profile(profile),
                 &tint_ids_by_channel[&ch],
                 options.tint_alpha,
                 embed_norm_weight,

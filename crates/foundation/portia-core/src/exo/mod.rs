@@ -113,8 +113,7 @@ pub const DEFAULT_EXO_KERNEL_CARD: &str = concat!(
     "- `fold`: plain-text retention script (`ctx.keep_goal().h2(\"Title\",\"...\").pin_file(\"src/lib.ext\",1,60).keep_last_turns(3).build()` or `del ctx.t0..=t2`; evict superseded same-path `read`s while sealed `edit`/`commit` receipts persist automatically)\n",
     "- `commit`: `{\"verify_cmd\":[\"pytest\",\"-q\"],\"message\":\"...\"}` (run repo test runner e.g. pytest / go test / cargo test / pnpm test to seal `jj` checkpoint) | `rewind`: `{\"to_turn\":\"t2\",\"lesson\":\"...\"}`\n",
     "- `fork`: `{\"subtasks\":[{\"name\":\"...\",\"role_stance\":\"implementer\",\"boot_mode\":{\"mode\":\"cached_clone\"},\"owned_paths\":[\"src/a\"],\"contract\":\"...\"}]}` | `msg_parent` / `msg_subagent`\n",
-    "- `escalate`: `{\"blocker\":\"...\",\"options\":[...]}` | `respond`: `{\"summary\":\"...\",\"changed_paths\":[...]}`\n",
-    "End every thinking block with `Next: <opcode>` naming the single immediate opcode for this turn."
+    "- `escalate`: `{\"blocker\":\"...\",\"options\":[...]}` | `respond`: `{\"summary\":\"...\",\"changed_paths\":[...]}`"
 );
 
 /// Canonical `13`-opcode single-token `<|content_invoke_tool_{op}|>` ISA (`< 200_058`,
@@ -302,6 +301,20 @@ impl ExoChannel {
             | Self::Edit
             | Self::Commit
             | Self::Escalate => TOK_INVOKE_TOOL_JSON,
+        }
+    }
+
+    /// Profile-aware input `embed.weight` donor token ID.
+    ///
+    /// `LegacyJson` reuses [`Self::embed_donor_token_id`] (`200_049` `TOK_INVOKE_TOOL_JSON` for the
+    /// `11` JSON opcodes, `200_057` `TOK_INVOKE_TOOL_TEXT` for `Fold` and `Python`).
+    /// `NativeSympathetic` selects `200_057` `TOK_INVOKE_TOOL_TEXT` for **all `13`** channels because
+    /// the native coding toolset emits plain-text / CLI / patch / fold syntax instead of JSON objects.
+    #[must_use]
+    pub const fn embed_donor_token_id_for_profile(self, profile: ExoWireProfile) -> u32 {
+        match profile {
+            ExoWireProfile::LegacyJson => self.embed_donor_token_id(),
+            ExoWireProfile::NativeSympathetic => TOK_INVOKE_TOOL_TEXT,
         }
     }
 

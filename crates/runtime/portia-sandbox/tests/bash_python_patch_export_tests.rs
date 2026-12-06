@@ -247,7 +247,7 @@ async fn wire_read_preserves_raw_bytes_and_spilled_tests_do_not_change_git_or_jj
     let text = &out.rendered_wire_body;
     assert!(text.len() <= 1800, "{} bytes", text.len());
     for expected in [
-        "exit_code=Some(1)",
+        "exit_code=1",
         "FAILURES",
         "test_wire",
         "tests/test_wire.py",
@@ -283,7 +283,7 @@ async fn wire_read_preserves_raw_bytes_and_spilled_tests_do_not_change_git_or_jj
         timeout_ms: None,
     }).await.unwrap().unwrap().rendered_wire_body;
     assert!(bulky.len() <= 1800, "{bulky}");
-    for fragment in ["exit_code=Some(1)", "tests/failure.py", "assert actual == expected", "+ actual value", "- expected value", summary, ".exo_spill/last_cmd.log", "[untracked new files:"] {
+    for fragment in ["exit_code=1", "tests/failure.py", "assert actual == expected", "+ actual value", "- expected value", summary, ".exo_spill/last_cmd.log", "[untracked new files:"] {
         assert!(bulky.contains(fragment), "missing {fragment}: {bulky}");
     }
     for path in bulky_paths {
@@ -551,6 +551,13 @@ async fn bash_and_python_created_files_seal_and_export_while_caches_preserve_ver
         py_out.exit_code,
         Some(0),
         "python stderr: {}",
+        py_out.rendered_wire_body
+    );
+    assert!(
+        py_out
+            .rendered_wire_body
+            .starts_with("exit_code=0 duration_ms="),
+        "python wire header carries an integer exit code: {}",
         py_out.rendered_wire_body
     );
 

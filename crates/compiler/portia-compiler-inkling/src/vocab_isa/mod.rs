@@ -16,7 +16,7 @@ use portia_arch::wire::WireVocabChannelPatchJson;
 use faer::linalg::matmul::matmul;
 use faer::{Accum, Mat, Par};
 use portia_core::exo::{
-    ExoChannel, ExoRoleEnvelope, INKLING_UNPADDED_VOCAB_SIZE, TOK_IMAGE_PLACEHOLDER,
+    ExoChannel, ExoRoleEnvelope, ExoWireProfile, INKLING_UNPADDED_VOCAB_SIZE, TOK_IMAGE_PLACEHOLDER,
     TOK_INVOKE_TOOL_JSON, TOK_INVOKE_TOOL_TEXT, TOK_MESSAGE_TOOL, TOK_MESSAGE_USER,
 };
 use portia_core::ExoPatchableTokenId;
@@ -183,14 +183,15 @@ impl VocabRowSource for SparseVocabTable {
     }
 }
 
-/// All `44` verified free `<|unused_...|>` special-token IDs strictly `< 200_058`,
-/// explicitly excluding `200_054` (`TOK_IMAGE_PLACEHOLDER`).
-pub const UNUSED_IN_BOUNDS_TOKEN_IDS: [u32; 44] = [
+/// All `41` verified free `<|unused_...|>` special-token IDs strictly `< 200_058`, explicitly
+/// excluding `200_054` (`TOK_IMAGE_PLACEHOLDER`) and the `3` real audio control tokens `200_020`
+/// (`<|content_audio_input|>`), `200_023` (`<|audio|>`) and `200_043` (`<|audio_end|>`).
+pub const UNUSED_IN_BOUNDS_TOKEN_IDS: [u32; 41] = [
     199_998, 200_007, 200_009, 200_011, 200_012, 200_013, 200_014, 200_015, 200_016, 200_017,
-    200_018, 200_019, 200_020, 200_021, 200_023, 200_025, 200_026, 200_027, 200_029, 200_030,
-    200_031, 200_032, 200_033, 200_034, 200_035, 200_036, 200_037, 200_038, 200_039, 200_040,
-    200_041, 200_042, 200_043, 200_044, 200_045, 200_046, 200_047, 200_048, 200_050, 200_051,
-    200_052, 200_053, 200_055, 200_056,
+    200_018, 200_019, 200_021, 200_025, 200_026, 200_027, 200_029, 200_030, 200_031, 200_032,
+    200_033, 200_034, 200_035, 200_036, 200_037, 200_038, 200_039, 200_040, 200_041, 200_042,
+    200_044, 200_045, 200_046, 200_047, 200_048, 200_050, 200_051, 200_052, 200_053, 200_055,
+    200_056,
 ];
 
 /// Verified `Exo` single-token ISA summary (`12` cloned opcodes + `1` native `Python` + `2` cloned role envelopes).
@@ -421,7 +422,10 @@ mod calibration;
 use calibration::calibrate_unembed_rows;
 
 mod multidepth;
-pub use multidepth::compile_exo_isa_vocab_patches_multidepth;
+pub use multidepth::{
+    compile_exo_isa_vocab_patches_multidepth,
+    compile_exo_isa_vocab_patches_multidepth_for_profile,
+};
 pub(crate) use multidepth::channel_embed_patches;
 
 mod cross_validation;
