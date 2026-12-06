@@ -1040,7 +1040,19 @@ fn profiles_and_reviewer_mount_the_expected_tools() {
         ExoWireProfile::LegacyJson,
         ExoWireProfile::NativeSympathetic,
     ] {
-        assert_eq!(render_byte0_legend_for_profile(profile).lines().count(), 13);
+        let legend = render_byte0_legend_for_profile(profile);
+        assert!(!legend.is_empty(), "{profile:?}");
+        match profile {
+            ExoWireProfile::LegacyJson => {
+                assert_eq!(legend, portia_exo::EXO_TOOL_DECLARE_JSON);
+                assert_eq!(legend, portia_core::exo::EXO_TOOL_DECLARE_XML);
+                assert!(legend.starts_with('[') && legend.ends_with(']'));
+            }
+            ExoWireProfile::NativeSympathetic => {
+                assert_eq!(legend.lines().count(), 13);
+                assert!(!legend.contains("\"path\""));
+            }
+        }
     }
     let mut mounted = BTreeMap::new();
     ReviewerReadOnlyToolset::collect_compiled_wires(&mut mounted).unwrap();

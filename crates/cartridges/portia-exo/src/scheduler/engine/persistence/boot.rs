@@ -31,6 +31,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             ExoRoleStance::Coordinator,
             access_mode,
             &config.byte0_legend(),
+            config.wire_profile,
             bpe_encoder.as_ref(),
         )?;
         root_episode.epistemic.has_writable_paths = root_lease.has_writable_paths();

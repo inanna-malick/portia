@@ -375,7 +375,6 @@ pub(super) fn init_tiny_git_repo(root: &std::path::Path) {
 
 #[tokio::test]
 async fn byte0_legend_changes_only_declaration_and_preserves_worker_snapshot_witness() {
-    use portia_core::exo::DEFAULT_EXO_KERNEL_CARD;
     let default_legend = crate::render_byte0_legend_for_profile(Default::default());
 
     let compact = "read path:lo-hi; rg; edit; commit; respond";
@@ -428,10 +427,9 @@ async fn byte0_legend_changes_only_declaration_and_preserves_worker_snapshot_wit
         assert!(wire_text.starts_with(legend));
         let encode = |body: &str| BytePlusOneBpeEncoder.encode_plain(body).unwrap();
         let expected = FramedWireTokens::frame_system_xml(&encode("tool_declare"), &encode(legend))
-            .concat_framed(&FramedWireTokens::frame_exo_role_obs(
+            .concat_framed(&FramedWireTokens::frame_role_text(
                 ExoRoleEnvelope::System,
-                &encode("exo_kernel"),
-                &encode(DEFAULT_EXO_KERNEL_CARD),
+                &encode(portia_core::exo::DEFAULT_EXO_KERNEL_CARD),
             ))
             .concat_framed(&FramedWireTokens::frame_role_text(
                 ExoRoleEnvelope::System,
@@ -483,6 +481,7 @@ async fn rewind_reuses_pinned_read_snapshot_only_for_unchanged_content() {
         ExoRoleStance::Coordinator,
         SessionAccessMode::ReadOnly,
         &crate::render_byte0_legend_for_profile(Default::default()),
+        Default::default(),
         &encoder,
     )
     .unwrap();
@@ -888,6 +887,127 @@ async fn invalid_cached_trim_rejects_fork_before_allocating_any_sibling() {
     assert_eq!(scheduler.nodes.len(), 1);
     assert_eq!(scheduler.sandbox.actor_count(), 1);
     assert_eq!(worker.slot_tokens.keys().collect::<Vec<_>>(), [&root.kv_slot.as_str()]);
+}
+
+#[test]
+fn byte0_frames_profile_matched_declaration_and_kernel_card_then_validates_resume() {
+    use crate::automaton::exo_isa_wire::{
+        render_kernel_card_for_profile, NATIVE_SYMPATHETIC_KERNEL_CARD,
+    };
+    use portia_core::exo::{ExoWireProfile, TOK_CONTENT_TEXT, TOK_MESSAGE_SYSTEM};
+
+    let encoder = BytePlusOneBpeEncoder;
+    let encode = |body: &str| {
+        crate::scheduler::boot::encode_plain_internal(&encoder, body).unwrap()
+    };
+    let effort_frame = ExoEpisodeState::frame_effort_system_tokens(TmlReasoningEffort::HIGH, |body| {
+        crate::scheduler::boot::encode_plain_internal(&encoder, body)
+    })
+    .unwrap();
+
+    for profile in [
+        ExoWireProfile::LegacyJson,
+        ExoWireProfile::NativeSympathetic,
+    ] {
+        let legend = crate::render_byte0_legend_for_profile(profile);
+        let kernel_card = render_kernel_card_for_profile(profile);
+        let mut worker = ResumeProbeWorker::default();
+        let episode = boot_root_actor_slot(
+            &mut worker,
+            &KvSlotId::new("root"),
+            "Inspect src/lib.rs",
+            TmlReasoningEffort::HIGH,
+            ExoRoleStance::Coordinator,
+            SessionAccessMode::ReadOnly,
+            &legend,
+            profile,
+            &encoder,
+        )
+        .unwrap();
+
+        let declaration =
+            FramedWireTokens::frame_system_xml(&encode("tool_declare"), &encode(&legend));
+        let card_frame =
+            FramedWireTokens::frame_role_text(ExoRoleEnvelope::System, &encode(kernel_card));
+        let full = declaration
+            .clone()
+            .concat_framed(&card_frame)
+            .concat_framed(&effort_frame);
+
+        let ContextNode::Byte0System {
+            wire_text, tokens, ..
+        } = &episode.context_tree.children[0].label
+        else {
+            panic!("expected Byte-0 system declaration");
+        };
+        assert_eq!(tokens, &full, "{profile:?}");
+        assert!(wire_text.contains(kernel_card), "{profile:?}");
+        assert!(!wire_text.contains("exo_kernel"), "{profile:?}");
+        // Exactly two anonymous system text blocks: the kernel card and the effort message.
+        let opener = [TOK_MESSAGE_SYSTEM, TOK_CONTENT_TEXT];
+        assert_eq!(
+            tokens
+                .as_slice()
+                .windows(opener.len())
+                .filter(|window| *window == opener)
+                .count(),
+            2,
+            "{profile:?}"
+        );
+
+        let config = ActorSchedulerConfig {
+            wire_profile: profile,
+            ..Default::default()
+        };
+        assert_eq!(episode.wire_profile, profile);
+        assert!(config.validate_resume(&episode, &encoder).is_ok(), "{profile:?}");
+
+        // A persisted Byte-0 that lost its trailing effort frame must be rejected.
+        let mut truncated = episode.clone();
+        let ContextNode::Byte0System { tokens, .. } = &mut truncated.context_tree.children[0].label
+        else {
+            panic!("expected Byte-0 system declaration");
+        };
+        *tokens = declaration.concat_framed(&card_frame);
+        assert!(config.validate_resume(&truncated, &encoder).is_err(), "{profile:?}");
+
+        // A duplicated effort frame ahead of the tail frame must be rejected.
+        let mut duplicated = episode.clone();
+        let ContextNode::Byte0System { tokens, .. } =
+            &mut duplicated.context_tree.children[0].label
+        else {
+            panic!("expected Byte-0 system declaration");
+        };
+        *tokens = full.concat_framed(&effort_frame);
+        assert!(config.validate_resume(&duplicated, &encoder).is_err(), "{profile:?}");
+
+        // A live configuration on the sibling profile must be rejected.
+        let crossed = ActorSchedulerConfig {
+            wire_profile: match profile {
+                ExoWireProfile::LegacyJson => ExoWireProfile::NativeSympathetic,
+                ExoWireProfile::NativeSympathetic => ExoWireProfile::LegacyJson,
+            },
+            ..Default::default()
+        };
+        assert!(crossed.validate_resume(&episode, &encoder).is_err(), "{profile:?}");
+    }
+
+    // The sympathetic card teaches non-JSON surfaces only.
+    assert_eq!(
+        kernel_card_for(ExoWireProfile::LegacyJson),
+        portia_core::exo::DEFAULT_EXO_KERNEL_CARD
+    );
+    assert!(NATIVE_SYMPATHETIC_KERNEL_CARD.contains("`read`: `src/lib.rs:1-60`"));
+    for forbidden in ["\"path\"", "\"cmd\"", "Next: <opcode>", "exo_kernel"] {
+        assert!(
+            !NATIVE_SYMPATHETIC_KERNEL_CARD.contains(forbidden),
+            "sympathetic kernel card must not advertise {forbidden}"
+        );
+    }
+
+    fn kernel_card_for(profile: ExoWireProfile) -> &'static str {
+        render_kernel_card_for_profile(profile)
+    }
 }
 
 pub(super) mod replay;

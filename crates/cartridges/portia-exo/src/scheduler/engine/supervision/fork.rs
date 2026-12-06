@@ -307,6 +307,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                         access_mode,
                         initial_posture,
                         &self.config.byte0_legend(),
+                        self.config.wire_profile,
                         self.bpe_encoder.as_ref(),
                     )?;
                     (ep, None)

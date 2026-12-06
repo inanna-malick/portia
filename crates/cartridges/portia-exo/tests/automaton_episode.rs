@@ -93,7 +93,7 @@ fn episode_state_coalgebra_freeform_turn0_visit41_and_pending_replay_are_exact()
     let ok_chunk = ok_obs.format_wire_chunk().expect("ok wire chunk");
     assert_eq!(
         ok_chunk.as_str(),
-        "<|message_tool|><|content_text|>[t0 op=fold kv=0]\nfolded 3 turns<|end_message|>"
+        "<|message_tool|>fold<|content_text|>[t0 op=fold kv=0]\nfolded 3 turns<|end_message|>"
     );
 
     let goal_bpe = encode_ascii_bytes("fix bug").unwrap();

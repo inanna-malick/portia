@@ -184,16 +184,19 @@ impl ExoToolOutcome {
         }
     }
 
-    /// Format the complete `Plate 24B` wire envelope with empty pre-delimiter:
-    /// - `Ok`: `<|message_tool|><|content_text|>[t{turn} op={ch} kv={seq_len}]\n{body}<|end_message|>`
-    /// - `ModelError`: `<|message_tool|><|content_tool_error|>[t{turn} op={ch} kv={seq_len}]\n{err}<|end_message|>`
+    /// Format the complete `Plate 24B` wire envelope carrying the named tool channel:
+    /// - `Ok`: `<|message_tool|>{ch}<|content_text|>[t{turn} op={ch} kv={seq_len}]\n{body}<|end_message|>`
+    /// - `ModelError`: `<|message_tool|>{ch}<|content_tool_error|>[t{turn} op={ch} kv={seq_len}]\n{err}<|end_message|>`
     #[must_use]
     pub fn format_plate24b_wire_envelope(&self, turn: TurnId, kv_seq_len: usize) -> String {
         let payload = self.format_plate24b_payload(turn, kv_seq_len);
+        let ch = self.channel().as_str();
         match self {
-            Self::Ok { .. } => format!("<|message_tool|><|content_text|>{payload}<|end_message|>"),
+            Self::Ok { .. } => {
+                format!("<|message_tool|>{ch}<|content_text|>{payload}<|end_message|>")
+            }
             Self::ModelError { .. } => {
-                format!("<|message_tool|><|content_tool_error|>{payload}<|end_message|>")
+                format!("<|message_tool|>{ch}<|content_tool_error|>{payload}<|end_message|>")
             }
         }
     }

@@ -608,8 +608,8 @@ async fn check_deflated_rewind(retained_intervention: bool) {
     )));
     assert_eq!(
         rec.obs_tokens,
-        FramedWireTokens::frame_role_text(
-            ExoRoleEnvelope::Tool,
+        FramedWireTokens::frame_named_tool_obs(
+            &encoder.encode_plain(ExoChannel::Rewind.as_str()).unwrap(),
             &encoder.encode_plain(&rec.obs_wire_text).unwrap()
         )
     );

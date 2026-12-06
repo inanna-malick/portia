@@ -2329,20 +2329,20 @@ async fn organ_welds_plate24b_explicit_verify_reviewer_fork_replay_tape_breakpoi
     ));
     assert_eq!(final_receipt_a.turn_records[9].posture_after, WorktreePosture::VerifiedDiff);
 
-    // Verify Plate 24B wire headers (`<|message_tool|><|content_text|>[t0 op=read kv=...]\n` and
-    // `<|message_tool|><|content_tool_error|>[t4 op=commit kv=...]\n` with empty pre-delimiter!):
+    // Verify Plate 24B wire headers (`<|message_tool|>read<|content_text|>[t0 op=read kv=...]\n` and
+    // `<|message_tool|>commit<|content_tool_error|>[t4 op=commit kv=...]\n`, naming the tool channel):
     let root_prefills = worker_a.prefills("root");
     assert!(
         root_prefills
             .iter()
-            .any(|p| p.starts_with("<|message_tool|><|content_text|>[t0 op=read kv=")),
+            .any(|p| p.starts_with("<|message_tool|>read<|content_text|>[t0 op=read kv=")),
         "missing Plate 24B Ok wire header in: {root_prefills:?}"
     );
     assert!(final_receipt_a.turn_records[..3].iter().all(|turn| turn.outcome_ok));
     assert!(
         root_prefills
             .iter()
-            .any(|p| p.starts_with("<|message_tool|><|content_tool_error|>[t4 op=commit kv=")
+            .any(|p| p.starts_with("<|message_tool|>commit<|content_tool_error|>[t4 op=commit kv=")
                 && p.contains("trivial no-op verify_cmd")),
         "missing trivial Commit verify_cmd rejection in: {root_prefills:?}"
     );
