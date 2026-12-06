@@ -186,20 +186,37 @@ def pack_compact_results_archive(
 
 
 def _run_host_argv(argv: Sequence[str], *, env: Mapping[str, str], cwd: Path, timeout: float | None = None) -> Any:
+    import threading
+
     cmd = [str(a) for a in argv]
     if not cmd:
         raise ValueError("Host command argv must be non-empty")
-    proc = _pkg.subprocess.run(
-        cmd,
-        env=dict(env),
-        cwd=str(cwd),
-        stdin=_pkg.subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=False,
-        shell=False,
-    )
+    stop_evt = threading.Event()
+
+    def _keepalive() -> None:
+        elapsed = 0
+        while not stop_evt.wait(15.0):
+            elapsed += 15
+            _pkg.sys.stderr.write(f"[wind-tunnel-host] running {_pkg.Path(cmd[0]).name} ({elapsed}s)...\n")
+            _pkg.sys.stderr.flush()
+
+    ka = threading.Thread(target=_keepalive, daemon=True)
+    ka.start()
+    try:
+        proc = _pkg.subprocess.run(
+            cmd,
+            env=dict(env),
+            cwd=str(cwd),
+            stdin=_pkg.subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+            shell=False,
+        )
+    finally:
+        stop_evt.set()
+        ka.join(timeout=1.0)
     if proc.returncode != 0:
         tail = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()[-2500:]
         raise HostRunnerError(f"Host command failed (rc={proc.returncode}): {cmd[0]} :: {tail}")

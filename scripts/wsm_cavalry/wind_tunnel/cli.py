@@ -115,6 +115,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--arm-prefix", default="wt_stock")
     p_up.add_argument("--include-stock", action="store_true", help="Co-evaluate stock baseline alongside compiled rungs")
     p_up.add_argument("--rebind-source-dir", default="", help="Local directory with <scale_tag>/captures_*.json to rebind")
+    p_up.add_argument("--crystal-tapes-dir", default="", help="Local directory with tapes_<scale_tag>.jsonl for crystal_compiler")
     p_up.add_argument("--cal-bank", default="")
     p_up.add_argument("--cal-worlds", type=int, default=None)
     p_up.add_argument("--cal-seed", default="")
@@ -252,6 +253,11 @@ def _cmd_sweep(args: argparse.Namespace, *, is_uplift: bool) -> int:
         if is_uplift and str(args.rebind_source_dir).strip()
         else None
     )
+    crystal_dir = (
+        _pkg.Path(args.crystal_tapes_dir).expanduser().resolve()
+        if is_uplift and str(getattr(args, "crystal_tapes_dir", "")).strip()
+        else None
+    )
     wh = _pkg.Path(args.wheelhouse_bundle) if args.wheelhouse_bundle else None
     db_path = _pkg.Path(args.frontier_db) if args.frontier_db else None
 
@@ -262,6 +268,7 @@ def _cmd_sweep(args: argparse.Namespace, *, is_uplift: bool) -> int:
             if rebind_dir is not None
             else None
         )
+        crystal_rel = f"crystal_tapes/tapes_{scale_tag}.jsonl" if crystal_dir is not None else None
         specs.append(
             (
                 scale_tag,
@@ -283,6 +290,7 @@ def _cmd_sweep(args: argparse.Namespace, *, is_uplift: bool) -> int:
                     harvest_cal_channel=args.cal_channel if is_uplift else "colleague",
                     calibration_thinking_tokens=args.calibration_thinking_tokens if is_uplift else None,
                     rebind_source_rel_path=rebind_rel,
+                    crystal_tapes_rel_path=crystal_rel,
                     harvest_only=bool(args.harvest_only) if is_uplift else False,
                     include_stock_baseline=bool(args.include_stock) if is_uplift else False,
                     compile_rungs=rungs,
@@ -304,6 +312,7 @@ def _cmd_sweep(args: argparse.Namespace, *, is_uplift: bool) -> int:
                 portable_bins_dir=bins_dir,
                 banks_dir=banks_dir,
                 rebind_source_dir=rebind_dir,
+                crystal_tapes_dir=crystal_dir,
                 frontier_db_path=db_path,
                 wheelhouse_bundle=wh,
                 teardown_on_exit=False,

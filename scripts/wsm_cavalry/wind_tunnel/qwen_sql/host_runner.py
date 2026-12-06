@@ -391,7 +391,6 @@ def run_host_pipeline(
         if not spec.harvest_only:
             eval_targets: list[tuple[str, str]] = []
             if spec.compile_rungs:
-                assert cap_json_path is not None
                 if spec.include_stock_baseline:
                     eval_targets.append((spec.arm_prefix, "none"))
                 for rung in spec.compile_rungs:
@@ -400,26 +399,52 @@ def run_host_pipeline(
                     if not cart_path.is_file() or spec.force:
                         if rung.fit_device == "cuda" and spec.worker_transport == "resident-http":
                             sup.drain_for_compile_or_xray()
-                        comp_argv = [
-                            str(ws_root / "bin" / "portia-cli"),
-                            "compile",
-                            "--input-json",
-                            str(cap_json_path),
-                            "--installed-checkpoint",
-                            str(snap_dir),
-                            "--compilation-mode",
-                            rung.compilation_mode,
-                            "--fit-device",
-                            rung.fit_device,
-                            "--stage-observation-cache",
-                            str(stage_cache_dir),
-                            *(["--scorecard-out-json", str(scorecard_path)] if rung.emit_scorecard else []),
-                            *(["--fit-knobs", str(ws_root / rung.fit_knobs_rel_path)] if rung.fit_knobs_rel_path else []),
-                            *(arg for st in rung.enable_stages for arg in ("--enable", st)),
-                            *(arg for st in rung.disable_stages for arg in ("--disable", st)),
-                            "--out-json",
-                            str(cart_path),
-                        ]
+                        if spec.crystal_tapes_rel_path:
+                            posture_only = bool(rung.enable_stages) and set(rung.enable_stages).issubset(
+                                {"ThinkingStance", "OrientTrunk"}
+                            )
+                            comp_argv = [
+                                _pkg.sys.executable,
+                                "-u",
+                                "-m",
+                                "crystal_compiler",
+                                "compile-sql",
+                                "--model",
+                                str(snap_dir),
+                                "--model-id",
+                                spec.model_id,
+                                "--tapes-jsonl",
+                                str(ws_root / spec.crystal_tapes_rel_path),
+                                *(["--posture-only"] if posture_only else []),
+                                "--device",
+                                rung.fit_device,
+                                "--out-cartridge",
+                                str(cart_path),
+                                "--out-scorecard",
+                                str(scorecard_path),
+                            ]
+                        else:
+                            assert cap_json_path is not None
+                            comp_argv = [
+                                str(ws_root / "bin" / "portia-cli"),
+                                "compile",
+                                "--input-json",
+                                str(cap_json_path),
+                                "--installed-checkpoint",
+                                str(snap_dir),
+                                "--compilation-mode",
+                                rung.compilation_mode,
+                                "--fit-device",
+                                rung.fit_device,
+                                "--stage-observation-cache",
+                                str(stage_cache_dir),
+                                *(["--scorecard-out-json", str(scorecard_path)] if rung.emit_scorecard else []),
+                                *(["--fit-knobs", str(ws_root / rung.fit_knobs_rel_path)] if rung.fit_knobs_rel_path else []),
+                                *(arg for st in rung.enable_stages for arg in ("--enable", st)),
+                                *(arg for st in rung.disable_stages for arg in ("--disable", st)),
+                                "--out-json",
+                                str(cart_path),
+                            ]
                         comp_env = {**base_env, "PORTIA_STAGE_BATCH_SIZE": base_env.get("PORTIA_STAGE_BATCH_SIZE", "16")}
                         _pkg._run_host_argv(comp_argv, env=comp_env, cwd=ws_root, timeout=3600.0)
                     if rung.preflight_smoke is not None and rung.preflight_smoke.enabled:

@@ -129,6 +129,7 @@ source_refs(name = "hf_release_modules", srcs = glob(["scripts/hf_release/**/*.p
 source_refs(name = "sql_organ_modules", srcs = glob(["scripts/mech_interp/sql_organs/**/*.py"]))
 source_refs(name = "lens_modules", srcs = glob(["scripts/mech_interp/topic_fence/**/*.py", "scripts/mech_interp/wire_friction/**/*.py"]))
 source_refs(name = "cavalry_modules", srcs = glob(["scripts/wsm_cavalry/**/*.py"]))
+source_refs(name = "crystal_compiler_modules", srcs = glob(["scripts/crystal_compiler/**/*.py"]))
 
 python_unittests()
 

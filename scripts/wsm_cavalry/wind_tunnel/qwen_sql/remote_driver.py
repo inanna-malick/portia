@@ -46,6 +46,7 @@ def execute_remote_wind_tunnel(
     portable_bins_dir: Path | str | None = None,
     banks_dir: Path | str | None = None,
     rebind_source_dir: Path | str | None = None,
+    crystal_tapes_dir: Path | str | None = None,
     frontier_db_path: Path | str | None = None,
     wheelhouse_bundle: Path | str | None = None,
     teardown_on_exit: bool = False,
@@ -56,7 +57,14 @@ def execute_remote_wind_tunnel(
     remote_root = spec.workspace_root
     try:
         cap_file: Path | None = None
-        if rebind_source_dir is not None:
+        tapes_file: Path | None = None
+        if crystal_tapes_dir is not None:
+            cand_t = _pkg.Path(crystal_tapes_dir).expanduser().resolve() / f"tapes_{spec.scale_tag}.jsonl"
+            if not cand_t.is_file():
+                raise FileNotFoundError(f"Missing crystal tapes JSONL: {cand_t}")
+            tapes_file = cand_t
+            spec = replace(spec, crystal_tapes_rel_path=f"crystal_tapes/{cand_t.name}")
+        elif rebind_source_dir is not None:
             explicit_cap = _pkg.Path(spec.rebind_source_rel_path).name if spec.rebind_source_rel_path else None
             cap_file = _pkg.resolve_rebind_source_capture(rebind_source_dir, spec.scale_tag, explicit_name=explicit_cap)
             spec = replace(spec, rebind_source_rel_path=f"rebind_src/{spec.scale_tag}/{cap_file.name}")
@@ -74,7 +82,13 @@ def execute_remote_wind_tunnel(
                 required_banks=spec.required_static_banks(),
                 wheelhouse_bundle=wheelhouse_bundle,
             )
-            if cap_file is not None:
+            if tapes_file is not None:
+                stage_tp = tmp_dir / f"tapes_{spec.scale_tag}"
+                stage_tp.mkdir(parents=True, exist_ok=True)
+                _pkg.shutil.copy2(tapes_file, stage_tp / tapes_file.name)
+                tapes_tar = _tar_directory(stage_tp, tmp_dir / f"tapes_{spec.scale_tag}.tar.gz")
+                lease.ssh_stream_tar_extract(tapes_tar, f"{remote_root}/crystal_tapes")
+            elif cap_file is not None:
                 stage_reb = tmp_dir / f"rebind_{spec.scale_tag}"
                 stage_reb.mkdir(parents=True, exist_ok=True)
                 _pkg.shutil.copy2(cap_file, stage_reb / cap_file.name)
