@@ -130,11 +130,12 @@ impl OperationalTape {
             },
             at.clone(),
         );
-        if hi > lo + 1 {
+        let router_span = self.spans.get(turn.turn[1]).context("missing OrientTrunk span")?;
+        if router_span.requested_bank == CartridgeBank::OrientTrunk && turn.router.token > 1 {
             event(
                 D::GqaHabitRelease,
                 Bg,
-                self.turn_prefix(turn, 3, lo + (hi - lo) / 2)?,
+                self.turn_prefix(turn, 1, 1)?,
             );
         }
         // Parrot heads copy the parent `Plan:` line: a plan re-stated from ancestry is
