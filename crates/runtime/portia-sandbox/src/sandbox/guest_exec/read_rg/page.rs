@@ -1,4 +1,4 @@
-use super::MAX_OBSERVATION_BYTES;
+use super::{MAX_OBSERVATION_BYTES, READ_SCOPE_HEADER_PREFIX};
 use crate::error::GuestToolError;
 use crate::types::{FileSpanExcerpt, ReadContinuation, ReadRequest};
 
@@ -76,11 +76,11 @@ pub(crate) fn render_read_page(
     if base_len <= MAX_OBSERVATION_BYTES {
         let scope_cost: usize = scopes
             .iter()
-            .map(|(_, scope)| " | scope: ".len() + scope.len())
+            .map(|(_, scope)| READ_SCOPE_HEADER_PREFIX.len() + scope.len())
             .sum();
         if scope_cost <= MAX_OBSERVATION_BYTES - base_len {
             for (offset, scope) in scopes.into_iter().rev() {
-                body.insert_str(offset, &format!(" | scope: {scope}"));
+                body.insert_str(offset, &format!("{READ_SCOPE_HEADER_PREFIX}{scope}"));
             }
         }
         return Ok(finish(body, &cursor));
