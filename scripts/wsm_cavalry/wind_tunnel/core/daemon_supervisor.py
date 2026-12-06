@@ -138,8 +138,30 @@ def probe_daemon_health(
 def post_daemon_heartbeat(
     port: int, *, host: str = "127.0.0.1", heartbeat_path: str = "/lease/heartbeat", timeout: float = 3.0
 ) -> bool:
-    """@scaffold (Brick 1): POST keepalive heartbeat to `http://<host>:<port><heartbeat_path>`."""
-    raise NotImplementedError("@scaffold: implement post_daemon_heartbeat in Brick 1")
+    """POST `{}` to `http://<host>:<port><heartbeat_path>`; `True` when the worker lease is refreshed.
+
+    Both resident workers (`portia_qwen_http_worker.py`, `portia_inkling_stdio_worker.py`) answer
+    `POST /lease/heartbeat` with `{"status": "ok", ...}`, clearing an idle-only soft-drain. A `GET /health`
+    never extends the lease, so long preflights must keep heartbeating.
+    """
+    path_seg = heartbeat_path if heartbeat_path.startswith("/") else f"/{heartbeat_path}"
+    try:
+        request = _pkg.urllib.request.Request(
+            f"http://{host}:{int(port)}{path_seg}",
+            data=b"{}",
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with _pkg.urllib.request.urlopen(request, timeout=timeout) as resp:
+            code = getattr(resp, "status", None)
+            if isinstance(code, int) and not 200 <= code <= 299:
+                return False
+            payload = _pkg.json.loads(resp.read().decode("utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(payload, dict):
+        return False
+    return payload.get("status") == "ok" or bool(payload)
 
 
 def query_free_vram_mib(*, nvidia_smi_bin: str = "nvidia-smi", timeout: float = 15.0) -> int:
@@ -208,7 +230,7 @@ class DaemonSupervisor:
         return _pkg.verify_worker_proc_cmdline(pid, port, proc_root=self.proc_root)
 
     def send_heartbeat(self, scale_tag: str, *, timeout: float = 3.0) -> bool:
-        """@scaffold (Brick 1): Refresh worker lease on `scale_tag` via `self.backend.heartbeat_path`."""
+        """Refresh the `scale_tag` worker lease via `self.backend.heartbeat_path` (`True` when no lease is used)."""
         if not self.backend.heartbeat_path:
             return True
         return _pkg.post_daemon_heartbeat(
@@ -258,14 +280,18 @@ class DaemonSupervisor:
         port = int(target_port) if target_port is not None else self.port_for_scale(scale_tag)
         free_mib = _pkg.query_free_vram_mib()
         drained: list[int] = []
+        if self.backend != QWEN_HTTP_BACKEND:
+            # Non-Qwen backends (`INKLING_HTTP_BACKEND`) gate on their own compressed-weights budget, so
+            # `21000 MiB` free on a `22.5 GiB` Colab `L4` never drains co-resident ports.
+            if free_mib < self.backend.min_free_vram_mib:
+                drained.extend(cp for cp in sorted(set(self.port_map.values())) if cp != port and self.stop_port(cp))
+            return drained
         if scale_tag == "4b_post" and free_mib < _pkg.MIN_FREE_VRAM_MIB_FOR_4B:
             drained.extend(cp for cp in sorted(set(self.port_map.values())) if cp != port and self.stop_port(cp))
         elif scale_tag in ("08b_post", "2b_post") and free_mib < _pkg.MIN_FREE_VRAM_MIB_FOR_SMALL_WITH_4B:
             port_4b = self.port_map.get("4b_post")
             if port_4b is not None and port_4b != port and self.stop_port(port_4b):
                 drained.append(port_4b)
-        elif self.backend != QWEN_HTTP_BACKEND and free_mib < self.backend.min_free_vram_mib:
-            drained.extend(cp for cp in sorted(set(self.port_map.values())) if cp != port and self.stop_port(cp))
         return drained
 
     def drain_for_compile_or_xray(self, *, min_free_mib: int | None = None) -> list[int]:
