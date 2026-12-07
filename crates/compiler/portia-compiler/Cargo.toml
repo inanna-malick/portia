@@ -17,6 +17,7 @@ safetensors-surgeon.workspace = true
 anyhow.workspace = true
 clarabel.workspace = true
 faer.workspace = true
+frunk_core.workspace = true
 half.workspace = true
 memmap2.workspace = true
 rayon = "1.12"

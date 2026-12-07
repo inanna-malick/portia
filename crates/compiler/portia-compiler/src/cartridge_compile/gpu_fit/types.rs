@@ -37,11 +37,112 @@ pub enum FitKernel {
         ridge: f64,
         margin: f64,
     },
+    /// W2-C1: Null-safe clipped margin-deficit pedal (`δ_m = τ * b - m`, `-8.4` off-cursor clamp,
+    /// `neg_up <= 0.02` + `±0.08` BF16 cushions, `0` `L0 PhaseCarrier` dependency).
+    NullsafeDeficitPedal {
+        slots: usize,
+        angle_rad: f64,
+        tau: f64,
+        delta_sat: f64,
+        g_pos: f64,
+        g_neg: f64,
+        max_l2_leak: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gate_softcap: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        up_softcap: Option<f64>,
+    },
+    /// W2-C2a: Attention / linear-attention OV cotangent pullback into `ker(W_U_top)`.
+    OvCotangentPullback {
+        attn_layer: LayerIndex,
+        heads: Vec<usize>,
+        include_residual_identity: bool,
+    },
+    /// W2-C2b: `RightKanExt` 4-guild (`Rust ∩ C ∩ SQL ∩ Math`) dark subspace intersection SVD.
+    RanIntersectionSvd {
+        subspace_rank_per_guild: usize,
+        output_rank: usize,
+        min_worst_guild_cos: f64,
+        protect_w_u_top: bool,
+    },
+    /// W2-C3: `DarkLens.iso_norm` gated `so(d)` Judo rotation (`u_protector -> v_scout`, `0` RMS cooling).
+    #[serde(rename = "skew_judo_2slot")]
+    SkewJudo2Slot {
+        angle_rad: f64,
+        g_pos: f64,
+        g_neg: f64,
+        max_l2_leak: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gate_softcap: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        up_softcap: Option<f64>,
+    },
+    /// W2-C4: 2-port SwiGLU RF heterodyne mixer (`w_g ⊥ w_u`, `neg_up = 0` + `±0.08` BF16 cushions).
+    #[serde(rename = "heterodyne_2port")]
+    Heterodyne2Port {
+        slots: usize,
+        angle_rad: f64,
+        g_pos: f64,
+        g_neg: f64,
+        max_l2_leak: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gate_softcap: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        up_softcap: Option<f64>,
+    },
 }
 impl FitKernel {
+    #[inline]
+    #[must_use]
+    pub const fn is_direct_leaf_kernel(&self) -> bool {
+        matches!(
+            self,
+            Self::FisherDiode { .. }
+                | Self::NullsafeDeficitPedal { .. }
+                | Self::SkewJudo2Slot { .. }
+                | Self::Heterodyne2Port { .. }
+        )
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn direct_slot_span(&self) -> Option<usize> {
+        match self {
+            Self::FisherDiode { slots, .. }
+            | Self::NullsafeDeficitPedal { slots, .. }
+            | Self::Heterodyne2Port { slots, .. } => Some(*slots),
+            Self::SkewJudo2Slot { .. } => Some(2),
+            Self::LaminarTransport { .. }
+            | Self::NopeRelationalBridge { .. }
+            | Self::SemanticDarkControl { .. }
+            | Self::OvCotangentPullback { .. }
+            | Self::RanIntersectionSvd { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub fn requires_checkpoint(&self, bound_inputs: &BTreeMap<String, String>) -> bool {
+        match self {
+            Self::LaminarTransport { .. }
+            | Self::NopeRelationalBridge { .. }
+            | Self::SemanticDarkControl { .. }
+            | Self::OvCotangentPullback { .. } => true,
+            Self::FisherDiode { .. } => false,
+            Self::RanIntersectionSvd {
+                protect_w_u_top, ..
+            } => *protect_w_u_top && !bound_inputs.contains_key("w_u_top_basis"),
+            Self::NullsafeDeficitPedal { .. }
+            | Self::SkewJudo2Slot { .. }
+            | Self::Heterodyne2Port { .. } => !bound_inputs.contains_key("w_u_top_basis"),
+        }
+    }
+
     pub fn outputs(&self) -> &'static [&'static str] {
         match self {
-            Self::FisherDiode { .. } => &["gate", "up", "down"],
+            Self::FisherDiode { .. }
+            | Self::NullsafeDeficitPedal { .. }
+            | Self::SkewJudo2Slot { .. }
+            | Self::Heterodyne2Port { .. } => &["gate", "up", "down"],
             Self::LaminarTransport { .. } => &["basis", "transported", "singular_gains"],
             Self::SemanticDarkControl { .. } => &["controls"],
             Self::NopeRelationalBridge { .. } => &[
@@ -52,13 +153,17 @@ impl FitKernel {
                 "query_up",
                 "query_down",
             ],
+            Self::OvCotangentPullback { .. } => &["pulled_cotangent"],
+            Self::RanIntersectionSvd { .. } => &["dark_subspace", "guild_cosines"],
         }
     }
     pub fn inputs(&self) -> &'static [&'static str] {
         match self {
             Self::FisherDiode { .. } => &["activations", "residuals", "target"],
             Self::LaminarTransport { .. } => &["probe_ids", "probe_offsets", "forbidden"],
-            Self::SemanticDarkControl { .. } => &["activations", "targets", "frame", "twin_ids", "readout"],
+            Self::SemanticDarkControl { .. } => {
+                &["activations", "targets", "frame", "twin_ids", "readout"]
+            }
             Self::NopeRelationalBridge { .. } => &[
                 "ddl_residuals",
                 "query_residuals",
@@ -72,6 +177,62 @@ impl FitKernel {
                 "background",
                 "forbidden",
             ],
+            Self::NullsafeDeficitPedal { .. } => &[
+                "activations",
+                "residuals",
+                "native_margins",
+                "target",
+                "world_ids",
+                "row_weights",
+            ],
+            Self::OvCotangentPullback { .. } => &["cotangent_dst"],
+            Self::RanIntersectionSvd { .. } => &["activations", "guild_ids", "world_ids"],
+            Self::SkewJudo2Slot { .. } => &[
+                "activations",
+                "residuals",
+                "u_protector",
+                "v_scout",
+                "world_ids",
+                "row_weights",
+            ],
+            Self::Heterodyne2Port { .. } => &[
+                "activations",
+                "port_ab_mask",
+                "residuals",
+                "target",
+                "world_ids",
+                "row_weights",
+            ],
+        }
+    }
+    pub fn optional_inputs(&self) -> &'static [&'static str] {
+        match self {
+            Self::FisherDiode { .. } => &[
+                "world_ids",
+                "row_weights",
+                "pair_gram",
+                "physical_gate_band",
+                "same_mode_fit_siblings",
+                "w_u_top_basis",
+                "q_preserve_gate",
+            ],
+            Self::LaminarTransport { .. }
+            | Self::NopeRelationalBridge { .. }
+            | Self::SemanticDarkControl { .. } => &[],
+            Self::NullsafeDeficitPedal { .. } => &[
+                "b_carrier",
+                "w_u_top_basis",
+                "same_mode_fit_siblings",
+                "q_preserve_gate",
+            ],
+            Self::OvCotangentPullback { .. } => &["pre_attn_residuals", "w_u_top_basis"],
+            Self::RanIntersectionSvd { .. } => &["w_u_top_basis", "row_weights"],
+            Self::SkewJudo2Slot { .. } => &[
+                "w_u_top_basis",
+                "same_mode_fit_siblings",
+                "q_preserve_gate",
+            ],
+            Self::Heterodyne2Port { .. } => &["w_u_top_basis", "q_preserve_gate"],
         }
     }
 }
@@ -579,6 +740,10 @@ pub struct FitRequest {
     /// Independent token histories and phase interventions for the installed recurrent register.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recurrent_shutter_request: Option<TensorFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub micro_probe: Option<crate::rail_base::MicroProbeSpecWire>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_probe_sha256: Option<String>,
     pub checkpoint: FitCheckpoint,
     pub capture: CaptureFile,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -639,5 +804,84 @@ impl PreparedFit {
     /// Logical receipt key for each allocated wire in allocation order.
     pub fn wire_stage_keys(&self) -> &[String] {
         &self.wire_stage_keys
+    }
+}
+
+#[cfg(test)]
+mod w2c_kernel_wire_tests {
+    use super::*;
+
+    #[test]
+    fn w2c_fit_kernels_serialize_byte_for_byte_matching_python_stages_wire() {
+        let kernels = [
+            (
+                FitKernel::NullsafeDeficitPedal {
+                    slots: 2,
+                    angle_rad: 0.10,
+                    tau: 1.5,
+                    delta_sat: 1.0,
+                    g_pos: 4.2,
+                    g_neg: -8.4,
+                    max_l2_leak: 0.25,
+                    gate_softcap: None,
+                    up_softcap: None,
+                },
+                "nullsafe_deficit_pedal",
+            ),
+            (
+                FitKernel::OvCotangentPullback {
+                    attn_layer: LayerIndex::new(15),
+                    heads: vec![0, 3],
+                    include_residual_identity: true,
+                },
+                "ov_cotangent_pullback",
+            ),
+            (
+                FitKernel::RanIntersectionSvd {
+                    subspace_rank_per_guild: 8,
+                    output_rank: 2,
+                    min_worst_guild_cos: 0.30,
+                    protect_w_u_top: true,
+                },
+                "ran_intersection_svd",
+            ),
+            (
+                FitKernel::SkewJudo2Slot {
+                    angle_rad: 0.12,
+                    g_pos: 4.2,
+                    g_neg: -8.2,
+                    max_l2_leak: 0.25,
+                    gate_softcap: None,
+                    up_softcap: None,
+                },
+                "skew_judo_2slot",
+            ),
+            (
+                FitKernel::Heterodyne2Port {
+                    slots: 2,
+                    angle_rad: 0.11,
+                    g_pos: 4.2,
+                    g_neg: -8.6,
+                    max_l2_leak: 0.25,
+                    gate_softcap: Some(4.0),
+                    up_softcap: Some(25.0),
+                },
+                "heterodyne_2port",
+            ),
+        ];
+
+        for (kernel, expected_kind) in kernels {
+            let val = serde_json::to_value(&kernel).expect("serialize FitKernel");
+            assert_eq!(val["kind"].as_str(), Some(expected_kind));
+            if expected_kind == "skew_judo_2slot" || expected_kind == "nullsafe_deficit_pedal" {
+                assert!(
+                    val.get("gate_softcap").is_none(),
+                    "None softcaps must be omitted rather than serialized as null"
+                );
+            }
+            let roundtrip: FitKernel =
+                serde_json::from_value(val).expect("deserialize FitKernel roundtrip");
+            assert_eq!(roundtrip, kernel);
+        }
     }
 }

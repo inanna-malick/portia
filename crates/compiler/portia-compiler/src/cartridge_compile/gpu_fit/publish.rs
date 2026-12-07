@@ -363,12 +363,12 @@ pub fn realize_fitted_coefficients(
     } else {
         super::operands::measured(request, &wanted)?
     };
-    let physical = request.stages.iter().any(|s| {
-        matches!(
-            s.kernel,
-            FitKernel::LaminarTransport { .. } | FitKernel::NopeRelationalBridge { .. } | FitKernel::SemanticDarkControl {..}
-        )
-    });
+    let physical = request.micro_probe.is_some()
+        || request.vram_probe_sha256.is_some()
+        || request
+            .stages
+            .iter()
+            .any(|s| s.kernel.requires_checkpoint(&s.inputs));
     if physical {
         let dir = installed
             .context("checkpoint-dependent numerical fit requires the installed checkpoint")?;
@@ -390,7 +390,9 @@ pub fn realize_fitted_coefficients(
     }
     for stage in &request.stages {
         match &stage.kernel {
-            FitKernel::LaminarTransport { .. } => {
+            FitKernel::LaminarTransport { .. }
+            | FitKernel::OvCotangentPullback { .. }
+            | FitKernel::RanIntersectionSvd { .. } => {
                 continue;
             }
             FitKernel::NopeRelationalBridge { .. } => {
@@ -403,11 +405,31 @@ pub fn realize_fitted_coefficients(
                 continue;
             }
             FitKernel::SemanticDarkControl { .. } => continue,
-            FitKernel::FisherDiode { slots, .. } => {
+            FitKernel::FisherDiode { .. }
+            | FitKernel::NullsafeDeficitPedal { .. }
+            | FitKernel::SkewJudo2Slot { .. }
+            | FitKernel::Heterodyne2Port { .. } => {
+                let slots = stage
+                    .kernel
+                    .direct_slot_span()
+                    .context("missing direct SwiGLU slot span")?;
                 let (mount, lo, hi) = &prepared.allocated[&stage.key];
-                let h = prepared.obligations[&stage.key].v_target.len();
-                ensure!(*slots == hi - lo, "physical slot width differs from fit");
-                let mat = |n: &str| rows(&archive, &stage.outputs[n], *slots, h);
+                ensure!(slots == hi - lo, "physical slot width differs from fit");
+                let h = if let Some(ob) = prepared.obligations.get(&stage.key) {
+                    ob.v_target.len()
+                } else {
+                    let gate_view = archive
+                        .tensor(&stage.outputs["gate"])
+                        .with_context(|| format!("missing fitted gate tensor for {}", stage.key))?;
+                    ensure!(
+                        gate_view.shape().len() == 2 && gate_view.shape()[1] > 0,
+                        "{}: invalid fitted gate tensor shape {:?}",
+                        stage.key,
+                        gate_view.shape()
+                    );
+                    gate_view.shape()[1]
+                };
+                let mat = |n: &str| rows(&archive, &stage.outputs[n], slots, h);
                 mount_entry(
                     &mut manifest,
                     mount.policy(),
@@ -558,6 +580,8 @@ pub(crate) fn build_release_seal_evidence(
                 "guard_max_background_l2",
                 "guard_uncommanded_upper_off_l2",
                 "guard_uncommanded_max_background_l2",
+                "guard_negative_bf16_max_write_l2",
+                "guard_background_bf16_max_write_l2",
             ] {
                 if let Some(&val) = metrics.get(key) {
                     worst_off_l2 = worst_off_l2.max(val);
@@ -567,6 +591,8 @@ pub(crate) fn build_release_seal_evidence(
                 "guard_lower_signed_write",
                 "guard_owned_lower_signed_write",
                 "guard_min_margin",
+                "guard_positive_bf16_min_gate",
+                "guard_worst_guild_cosine",
             ] {
                 if let Some(&val) = metrics.get(key) {
                     positive_margin = positive_margin.min(val);

@@ -220,6 +220,10 @@ impl<'a> StageTraversal<'a> {
         &self.resident
     }
 
+    pub fn raw_allocation_plan(&self) -> &RegisterAllocationPlan {
+        self.allocation
+    }
+
     pub fn original_stages(&self) -> &[CaptureStageSpec] {
         &self.original
     }

@@ -4050,6 +4050,7 @@ dependencies = [
  "anyhow",
  "clarabel",
  "faer",
+ "frunk_core",
  "half",
  "lark-bpe-proptest",
  "memmap2",

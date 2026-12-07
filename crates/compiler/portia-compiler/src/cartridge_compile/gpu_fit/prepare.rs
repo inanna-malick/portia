@@ -304,7 +304,13 @@ fn prepare_verified<D: PlanDomain + Serialize>(verified: &VerifiedFitSource<'_, 
     let mut phase_carriers = BTreeMap::new();
     let mut carrier_measurements = BTreeSet::new();
     let mut native_seen = BTreeSet::new();
-    ensure!(program.kernels.iter().all(|k|matches!(k.kernel,FitKernel::FisherDiode{..}) || !k.receivers.is_empty()), "analytical operation requires declared physical receivers");
+    ensure!(
+        program
+            .kernels
+            .iter()
+            .all(|k| k.kernel.is_direct_leaf_kernel() || !k.receivers.is_empty()),
+        "analytical operation requires declared physical receivers"
+    );
     if let Some(groups) = active_groups {
         ensure!(groups.iter().all(|&group|group < allocation.coalesced_groups.len()), "stage request names an unknown physical group");
     }
@@ -932,8 +938,12 @@ fn prepare_verified<D: PlanDomain + Serialize>(verified: &VerifiedFitSource<'_, 
                 a.kernel
                     .inputs()
                     .iter()
-                    .all(|role| a.inputs.contains_key(*role)),
-                "{key}: missing numerical operand"
+                    .all(|role| a.inputs.contains_key(*role))
+                    && a.inputs.keys().all(|role| {
+                        a.kernel.inputs().contains(&role.as_str())
+                            || a.kernel.optional_inputs().contains(&role.as_str())
+                    }),
+                "{key}: missing or unknown numerical operand"
             );
             (a.kernel.clone(), a.inputs.clone())
         } else {
@@ -1018,6 +1028,8 @@ fn prepare_verified<D: PlanDomain + Serialize>(verified: &VerifiedFitSource<'_, 
             ensure!(digest(&std::fs::read(&path)?)==file.sha256, "recurrent shutter request SHA mismatch");
             Ok(TensorFile {path, sha256:file.sha256.clone()})
         }).transpose()?,
+        micro_probe: None,
+        vram_probe_sha256: None,
         installed_substrate_sha256: evidence.installed_substrate_sha256.clone(),
         fit_knobs_sha256: knobs.sha256()?,
         fit_knobs: knobs.clone(),

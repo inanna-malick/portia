@@ -287,6 +287,7 @@ fn verify_manifest_native_base_triplet_witnesses(
 }
 
 mod dense_edits;
+pub use dense_edits::parse_projected_dense_edits_from_json_file;
 use dense_edits::{ManifestEdits, inspect_manifest_edits};
 
 mod staging;
@@ -298,6 +299,35 @@ pub use staging::{export_zero_widen_checkpoint, export_zero_widen_checkpoint_wit
 mod qwen;
 pub use qwen::export_cartridge_to_safetensors_dir_with_receipt;
 pub(crate) use qwen::export_checked_pin_rows;
+
+/// Stage and atomically publish a static `Layer A` `.safetensors` trunk upgrade (`AddProjectedDense2D`
+/// `LowRankFactors`) produced alongside a compiled cartridge (`Edge 5` dual lowering).
+pub fn export_projected_dense_trunk_patch(
+    checkpoint_dir: &Path,
+    out_trunk_dir: &Path,
+    dense_specs: &[ProjectedDenseEditSpec],
+    copy_unmodified_shards: bool,
+) -> Result<Option<safetensors_surgeon::PatchReceipt>> {
+    if dense_specs.is_empty() {
+        return Ok(None);
+    }
+    let strategy = if copy_unmodified_shards {
+        OutputStrategy::CopyUnmodifiedShards
+    } else {
+        OutputStrategy::ShareUnmodifiedShards
+    };
+    let plan =
+        crate::rail_base::build_projected_dense_patch_plan(dense_specs, Some(checkpoint_dir), strategy)?;
+    let staged = stage_checkpoint_patch_no_clobber(checkpoint_dir, out_trunk_dir, &plan)
+        .context("staging Layer-A projected dense trunk patch")?;
+    staged
+        .verify_open_fds_and_reload_headers()
+        .context("verifying staged Layer-A trunk open FDs and headers")?;
+    let receipt = staged
+        .publish_no_clobber()
+        .context("publishing staged Layer-A trunk patch")?;
+    Ok(Some(receipt))
+}
 
 #[cfg(test)]
 mod tests;

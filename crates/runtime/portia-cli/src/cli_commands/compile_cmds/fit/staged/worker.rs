@@ -12,6 +12,8 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 pub(super) enum Operation {
     StageForward,
     PlacementProbe,
+    #[allow(dead_code)]
+    MicroProbe,
     Fit,
 }
 

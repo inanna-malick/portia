@@ -163,6 +163,20 @@ pub struct CompileArgs {
     /// Re-elaborate the current SQL recipe for the captured sites against the original checkpoint.
     #[arg(long, requires_all = ["emit_circuit_plan", "input_json"])]
     pub refresh_sql_recipe: bool,
+    /// Optional output directory for single-pass M+K static Layer-A `.safetensors` trunk patches
+    /// (`AddProjectedDense2D` `LowRankFactors`) emitted alongside `--out-json`.
+    #[arg(
+        long,
+        value_name = "DIR",
+        conflicts_with_all = [
+            "emit_circuit_plan",
+            "emit_placement_request",
+            "emit_fit_request",
+            "emit_rail_capture_request",
+            "emit_rail_frame_request"
+        ]
+    )]
+    pub out_trunk_dir: Option<PathBuf>,
     /// Output path (UTF-8, also included in the JSON receipt).
     #[arg(long, value_hint = clap::ValueHint::FilePath)]
     pub out_json: String,
@@ -281,7 +295,29 @@ pub fn compile_subcommand(args: &CompileArgs) -> Result<()> {
         .context("--input-json is required unless --emit-circuit-plan and --model are supplied")?;
     if args.emit_placement_request { return placement::emit(input_json,out_json); }
     crate::compile::validate_target_database(args.db.as_deref().map(Path::new))?;
-    fit::compile(input_json,out_json,&args.fitting,args.fitting.compilation_mode.unwrap_or(fit::FitMode::ReleaseSealed),args.read_only)
+    fit::compile(input_json,out_json,&args.fitting,args.fitting.compilation_mode.unwrap_or(fit::FitMode::ReleaseSealed),args.read_only)?;
+    if let Some(trunk_dir) = &args.out_trunk_dir {
+        let mut dense_specs =
+            portia_compiler::export_safetensors::parse_projected_dense_edits_from_json_file(input_json)?;
+        if dense_specs.is_empty() && out_json.is_file() {
+            dense_specs =
+                portia_compiler::export_safetensors::parse_projected_dense_edits_from_json_file(out_json)?;
+        }
+        if !dense_specs.is_empty() {
+            let ckpt = args
+                .fitting
+                .installed_checkpoint
+                .as_deref()
+                .context("--out-trunk-dir with projected_dense_edits requires --installed-checkpoint")?;
+            let _ = portia_compiler::export_safetensors::export_projected_dense_trunk_patch(
+                ckpt,
+                trunk_dir,
+                &dense_specs,
+                false,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 pub fn compile_garak_subcommand(

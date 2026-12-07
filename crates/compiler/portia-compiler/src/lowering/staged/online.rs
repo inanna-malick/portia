@@ -61,6 +61,8 @@ pub struct StageForwardRequest<'a> {
     pub placement: StagePlacement<&'a BankRoutingPlan>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub deflation_bases: BTreeMap<String, PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layer_a_dense_deltas: Vec<crate::rail_base::LayerAProjectedDeltaWire>,
     pub histories: Vec<CaptureHistory>,
     pub inputs: Vec<ForwardOperand>,
     #[serde(default,skip_serializing_if="Vec::is_empty")]
@@ -243,6 +245,7 @@ impl<'a> StageForwardRequest<'a> {
             mount,
             placement,
             deflation_bases: BTreeMap::new(),
+            layer_a_dense_deltas: Vec::new(),
             logit_contrasts:margin::requests(stage,alloc,&inputs,evidence,&histories)?,
             histories,
             inputs,

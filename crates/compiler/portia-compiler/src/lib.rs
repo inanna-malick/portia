@@ -29,6 +29,7 @@ pub mod lowering;
 pub use portia_arch::{model_identity, report};
 pub mod numerics;
 pub mod phase_mmu;
+pub mod rail_base;
 pub mod solvers;
 pub mod in_weight;
 pub mod wire;

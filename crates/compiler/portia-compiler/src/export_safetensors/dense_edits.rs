@@ -352,6 +352,25 @@ pub(super) struct ManifestEdits {
     pub(super) pre_inspected_native: Option<(RuntimeProvenance, WireCartridgeManifestJson)>,
 }
 
+/// Extract optional `projected_dense_edits` (`DenseDeltaSource2D::LowRankFactors` or flat row-major)
+/// from a capture or compiled cartridge JSON document for single-pass `Edge 5` dual lowering.
+pub fn parse_projected_dense_edits_from_json_file(
+    json_path: &Path,
+) -> Result<Vec<ProjectedDenseEditSpec>> {
+    let bytes =
+        std::fs::read(json_path).with_context(|| format!("reading {}", json_path.display()))?;
+    let doc: serde_json::Value = serde_json::from_slice(&bytes)
+        .with_context(|| format!("invalid JSON in {}", json_path.display()))?;
+    match doc.get("projected_dense_edits").filter(|v| !v.is_null()) {
+        Some(value) => serde_json::from_value::<Vec<WireProjectedDenseEditJson>>(value.clone())
+            .with_context(|| format!("invalid projected_dense_edits in {}", json_path.display()))?
+            .into_iter()
+            .map(WireProjectedDenseEditJson::into_spec)
+            .collect(),
+        None => Ok(Vec::new()),
+    }
+}
+
 pub(super) fn inspect_manifest_edits(
     checkpoint_dir: &Path,
     cartridge_json: &Path,

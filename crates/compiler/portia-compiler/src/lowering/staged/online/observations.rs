@@ -867,6 +867,7 @@ pub(super) mod tests {
                 bank_routing_plan: &routing,
             },
             deflation_bases: BTreeMap::new(),
+            layer_a_dense_deltas: Vec::new(),
             histories: serde_json::from_value(fixture["histories"].clone())?,
             inputs: vec![ForwardOperand {
                 tensor: "receiver.0".into(),
