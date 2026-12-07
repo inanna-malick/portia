@@ -1,5 +1,80 @@
 use super::*;
 
+fn enforce_pass_aware_cross_loop_nullspace(
+    site: LoopSiteCoord,
+    wd: Vec<f64>,
+    x_pos: &StateMatrix,
+    dynamic_outlier_k: usize,
+    post_conv_calibrated: bool,
+    skeleton: Option<&HydratedInklingSkeleton>,
+) -> Result<Vec<f64>, InklingCompilerError> {
+    let Some(skel) = skeleton else {
+        return Ok(wd);
+    };
+    if !site_feeds_cross_loop_messages(skel.topology, site) {
+        return Ok(wd);
+    }
+    let d = wd.len();
+    let mut outliers = merge_outlier_coords_with_empirical(x_pos, dynamic_outlier_k.clamp(1, d))?;
+    let causal_q = collect_causal_downstream_queries(&skel.reader_query_bank, site, true)?;
+    let q_rows: Vec<Vec<f64>> = causal_q.map_or_else(Vec::new, |qm| {
+        (0..qm.nrows()).map(|r| qm.row(r).to_vec()).collect()
+    });
+    if post_conv_calibrated {
+        let orig_norm = l2_norm(&wd);
+        let mut proj = project_orthogonal_two_pass(&wd, &q_rows, &outliers, 1e-12)?;
+        let proj_norm = l2_norm(&proj);
+        if proj_norm <= 1e-12 {
+            return Err(InklingCompilerError::DegenerateReadout {
+                context: "compile_inkling_from_d1_bundle::cross_loop_nullspace",
+                reason: format!(
+                    "readout vanished after 104-reader (BlockAttnRes + MessageAttnRes) projection at {site}"
+                ),
+            });
+        }
+        if orig_norm > 1e-12 {
+            let scale = orig_norm / proj_norm;
+            for v in &mut proj {
+                *v *= scale;
+            }
+        }
+        Ok(proj)
+    } else {
+        let sconv = skel
+            .post_mlp_sconv
+            .get(&site.layer.get())
+            .ok_or_else(|| InklingCompilerError::InvalidSpec {
+                context: "compile_inkling_from_d1_bundle::post_mlp_sconv",
+                reason: format!("skeleton missing post_mlp_sconv for layer {}", site.layer),
+            })?;
+        for c in sconv.near_singular_coords(MIN_STATIC_SCONV_CURSOR_GAIN) {
+            if !outliers.contains(&c) {
+                outliers.push(c);
+            }
+        }
+        let eff_delta: Vec<f64> = (0..d).map(|i| sconv.cursor_gain_at(i) * wd[i]).collect();
+        let proj_delta = project_orthogonal_two_pass(&eff_delta, &q_rows, &outliers, 1e-12)?;
+        if l2_norm(&proj_delta) <= 1e-12 {
+            return Err(InklingCompilerError::DegenerateReadout {
+                context: "compile_inkling_from_d1_bundle::cross_loop_nullspace",
+                reason: format!(
+                    "precompensated readout vanished after 104-reader projection at {site}"
+                ),
+            });
+        }
+        Ok((0..d)
+            .map(|i| {
+                let g = sconv.cursor_gain_at(i);
+                if g.abs() < MIN_STATIC_SCONV_CURSOR_GAIN || outliers.contains(&i) {
+                    0.0
+                } else {
+                    proj_delta[i] / g
+                }
+            })
+            .collect())
+    }
+}
+
 /// Compile a full-stack `Inkling-2-Mini` `WireSiteCartridgeManifestJson` directly from a `D1`
 /// capture bundle (`anchors.parquet` metadata + mmap `HydratedLabStatesBundle` + optional `HydratedInklingSkeleton`):
 /// - Wires `probe_h_final_channel_separability` + `compile_exo_isa_vocab_patches_multidepth` + `evaluate_exo_isa_unembed_lgo_cv` over sparse `VocabRowSource`.
@@ -321,7 +396,14 @@ pub fn compile_inkling_from_d1_bundle(
             ob.post_conv_calibrated,
             options.allow_unverified_gate1,
         )?;
-        ob.readout_w_down = wd;
+        ob.readout_w_down = enforce_pass_aware_cross_loop_nullspace(
+            ob.site,
+            wd,
+            &ob.x_pos,
+            options.dynamic_outlier_k,
+            ob.post_conv_calibrated,
+            skeleton,
+        )?;
         if readout_certificate.is_none() || !cert.is_measured_final_reader() {
             readout_certificate = Some(cert);
         }
@@ -391,6 +473,14 @@ pub fn compile_inkling_from_d1_bundle(
             if readout_certificate.is_none() || !st_cert.is_measured_final_reader() {
                 readout_certificate = Some(st_cert);
             }
+            let st_w_down = enforce_pass_aware_cross_loop_nullspace(
+                site,
+                st_w_down,
+                &role_xp,
+                options.dynamic_outlier_k,
+                options.post_conv_calibrated,
+                skeleton,
+            )?;
             let mut role_ob = InklingFullStackSiteObligation::role_slot(
                 stance,
                 site,

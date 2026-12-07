@@ -1,7 +1,7 @@
 use super::*;
 
 /// Assemble a zero-widening [`InklingAlcovePatchPlan`] from compiled native alcoves (such as
-/// `UPSTREAM_QUIET_ALCOVES` `L20.e33`, `L21.e8`, `L22.e113`, `L18.{e4, e78}`) and optional
+/// `RUNG1_MXFP8_QUIET_ALCOVES` `L20.e33`, `L21.e8`, `L22.e113`) and optional
 /// Modula-projected `15`-token ISA `vocab_patches`.
 pub fn build_inkling_alcove_patch_plan(
     hidden_size: usize,
@@ -12,7 +12,8 @@ pub fn build_inkling_alcove_patch_plan(
 }
 
 /// Assemble a zero-widening [`InklingAlcovePatchPlan`] combining native MoE alcoves, Modula-projected
-/// `vocab_patches`, and optional `CW-2/CW-3` [`L23AttentionGeodesicPatchSpec`].
+/// `vocab_patches`, and optional `CW-2/CW-3` [`L23AttentionGeodesicPatchSpec`], rejecting `4`-bit
+/// `NVFP4` (`L0..19`) alcove targets up front.
 pub fn build_inkling_alcove_patch_plan_with_l23_antitilt(
     hidden_size: usize,
     alcoves: Vec<InklingDormantAlcoveSpec>,
@@ -30,6 +31,17 @@ pub fn build_inkling_alcove_patch_plan_with_l23_antitilt(
         return Err(InklingCompilerError::EmptyInput {
             context: "build_inkling_alcove_patch_plan",
         });
+    }
+    for alcove in &alcoves {
+        if is_nvfp4_expert_layer(alcove.layer_index.get()) {
+            return Err(InklingCompilerError::InvalidSpec {
+                context: "build_inkling_alcove_patch_plan::nvfp4_guard",
+                reason: format!(
+                    "alcove L{}.e{} targets packed 4-bit NVFP4 layer (< {INKLING_MXFP8_EXPERT_START_LAYER}); alcove surgery requires MXFP8 Coda layers L20..22 or explicit BF16 L23",
+                    alcove.layer_index, alcove.expert_index
+                ),
+            });
+        }
     }
     let mut surgeon_vocab = Vec::with_capacity(vocab_patches.len());
     for vp in vocab_patches {

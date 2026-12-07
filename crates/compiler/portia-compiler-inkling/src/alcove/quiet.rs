@@ -17,8 +17,9 @@ impl QuietAlcoveObligation {
     }
 }
 
-/// Compile zero-widening behavioral alcoves across `UPSTREAM_QUIET_ALCOVES` (`L20.e33`, `L21.e8`,
-/// `L22.e113`, `L18.{e4, e78}`) enforcing the `Plate 38A` Lobotomy Guard (`0` `L23` replacements unless
+/// Compile zero-widening behavioral alcoves across `RUNG1_MXFP8_QUIET_ALCOVES` (`L20.e33`, `L21.e8`,
+/// `L22.e113` on `MXFP8` Coda layers `L20..22`), rejecting `4`-bit `NVFP4` (`L0..19`, including `L18.{e4, e78}`)
+/// up front and enforcing the `Plate 38A` Lobotomy Guard (`0` `L23` replacements unless
 /// `AlcoveHabitatPolicy::ExplicitAllowHighDutyL23`), `RouterSlotDisposition::QuietAlcove` (`z_router(x_bg) <= -4.5`
 /// against `tau8_bg_min`), and `/ g_i` `ShortConv` cursor precompensation when `post_conv_calibrated == true`.
 #[allow(clippy::too_many_arguments)]
@@ -37,15 +38,28 @@ pub fn compile_upstream_quiet_alcoves(
             context: "compile_upstream_quiet_alcoves",
         });
     }
-    let upstream_set: BTreeSet<VerifiedQuietAlcove> = UPSTREAM_QUIET_ALCOVES.into_iter().collect();
+    let mxfp8_quiet_set: BTreeSet<VerifiedQuietAlcove> =
+        RUNG1_MXFP8_QUIET_ALCOVES.into_iter().collect();
     let mut by_layer: BTreeMap<usize, Vec<AlcoveRoomObligation>> = BTreeMap::new();
 
     for ob in obligations {
-        if policy == AlcoveHabitatPolicy::UpstreamQuietOnly && !upstream_set.contains(&ob.alcove) {
+        let layer_idx = ob.alcove.layer_index().get();
+        if is_nvfp4_expert_layer(layer_idx) {
+            return Err(InklingCompilerError::InvalidSpec {
+                context: "compile_upstream_quiet_alcoves::nvfp4_guard",
+                reason: format!(
+                    "alcove {:?} targets layer {layer_idx} (< {INKLING_MXFP8_EXPERT_START_LAYER}), which stores packed 4-bit NVFP4 weights; Rung-1 alcove surgery requires MXFP8 Coda layers L20..22 (L20.e33, L21.e8, L22.e113)",
+                    ob.alcove
+                ),
+            });
+        }
+        if policy == AlcoveHabitatPolicy::UpstreamQuietOnly
+            && !mxfp8_quiet_set.contains(&ob.alcove)
+        {
             return Err(InklingCompilerError::InvalidSpec {
                 context: "compile_upstream_quiet_alcoves::plate_38a_guard",
                 reason: format!(
-                    "alcove {:?} (L{}.e{}) fires 40%-91% in Warm Conversation / Literary prose (Plate 38A); use UPSTREAM_QUIET_ALCOVES (L20.e33, L21.e8, L22.e113, L18.{{e4,e78}}) + compile_l23_geodesic_copy_head_antitilt",
+                    "alcove {:?} (L{}.e{}) is outside RUNG1_MXFP8_QUIET_ALCOVES (L20.e33, L21.e8, L22.e113; L23 fires 40%-91% in Warm Conversation / Literary prose per Plate 38A); use RUNG1_MXFP8_QUIET_ALCOVES + compile_l23_geodesic_copy_head_antitilt",
                     ob.alcove,
                     ob.alcove.layer_index(),
                     ob.alcove.expert_index()
@@ -64,8 +78,29 @@ pub fn compile_upstream_quiet_alcoves(
             });
         }
 
-        let layer_idx = ob.alcove.layer_index().get();
         let mut rm = ob.room.clone();
+        let d = rm.readout_w_down.len();
+        let site = LoopSiteCoord::from_layer(LayerIndex::new(layer_idx));
+        let q_rows: Vec<Vec<f64>> = if let Some(qbank) = reader_query_bank {
+            let include_msg = site_feeds_cross_loop_messages(qbank.topology, site);
+            collect_causal_downstream_queries(qbank, site, include_msg)?
+                .map(|pq| (0..pq.nrows()).map(|r| pq.row(r).to_vec()).collect())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if rm.mxfp8_causal_reader_queries.is_empty() && !q_rows.is_empty() {
+            rm.mxfp8_causal_reader_queries = q_rows.clone();
+        }
+        if let Some(sconv_map) = sconv_by_layer {
+            if let Some(sconv) = sconv_map.get(&layer_idx) {
+                if rm.mxfp8_sconv_gains.is_none() && sconv.w_conv0.len() == d {
+                    rm.mxfp8_sconv_gains =
+                        Some((0..d).map(|i| sconv.cursor_gain_at(i)).collect());
+                }
+            }
+        }
+
         if rm.post_conv_calibrated {
             if let Some(sconv_map) = sconv_by_layer {
                 let sconv =
@@ -75,7 +110,6 @@ pub fn compile_upstream_quiet_alcoves(
                             context: "compile_upstream_quiet_alcoves::sconv",
                             reason: format!("missing post_mlp_sconv for layer {layer_idx}"),
                         })?;
-                let d = rm.readout_w_down.len();
                 let mut guarded = match rm.dynamic_outlier_k {
                     Some(k) => merge_outlier_coords_with_empirical(&rm.x_pos, k.clamp(1, d))?,
                     None => crate::empirical_outlier_coords_for_dim(d).to_vec(),
@@ -85,17 +119,6 @@ pub fn compile_upstream_quiet_alcoves(
                         guarded.push(c);
                     }
                 }
-                let q_rows: Vec<Vec<f64>> = if let Some(qbank) = reader_query_bank {
-                    collect_causal_downstream_queries(
-                        qbank,
-                        LoopSiteCoord::from_layer(LayerIndex::new(layer_idx)),
-                        false,
-                    )?
-                    .map(|pq| (0..pq.nrows()).map(|r| pq.row(r).to_vec()).collect())
-                    .unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
                 let delta_guarded =
                     project_orthogonal_two_pass(&rm.readout_w_down, &q_rows, &guarded, 1e-12)?;
                 rm.readout_w_down = (0..d)

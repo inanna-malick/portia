@@ -1,7 +1,10 @@
 //! Release publication against an analytic native checkpoint with the deployed
 //! sigmoid Top-8 router, expert SwiGLU, ShortConv gain and softcapped Coda readout.
 use super::*;
-use crate::{HydratedInklingSkeleton, InklingCompilerError, UPSTREAM_QUIET_ALCOVES};
+use crate::{
+    dequantize_mxfp8_alcove_payload_cols, is_mxfp8_expert_layer, HydratedInklingSkeleton,
+    InklingCompilerError, VerifiedQuietAlcove, RUNG1_MXFP8_QUIET_ALCOVES,
+};
 use portia_core::{CartridgeBank, VisitStepIndex};
 use portia_numerics::{dot_f64, StateMatrix};
 use safetensors_surgeon::inkling::InklingAlcovePayload;
@@ -36,12 +39,12 @@ fn history(fold: Fold, pivot: Pivot, token: u32, sample: usize) -> StageHistory 
 
 fn capture() -> StageCapture {
     let mut stages = Vec::new();
-    for visit in [0, 42, 44, 45, 46, 47] {
+    for visit in [0, 44, 45, 46, 47] {
         let is_vocab = visit == 0 || visit == 47;
         let mut histories = Vec::new();
         for fold in [Fold::Fit, Fold::Guard] {
             if !is_vocab {
-                for (index, room) in UPSTREAM_QUIET_ALCOVES.into_iter().enumerate() {
+                for (index, room) in RUNG1_MXFP8_QUIET_ALCOVES.into_iter().enumerate() {
                     if room.layer_index().get() + 24 == visit {
                         for sample in 0..12 {
                             histories.push(history(
@@ -155,37 +158,72 @@ impl InklingStageDriver for NativeModel<'_> {
                         else {
                             continue;
                         };
-                        let (gates, ups, downs, slices) = match &edit.payload {
-                            InklingAlcovePayload::SingleSlot {
-                                w_gate,
-                                w_up,
-                                w_down,
-                            } => (w_gate, w_up, w_down, 1),
-                            InklingAlcovePayload::MultiSlice {
-                                w_gate,
-                                w_up,
-                                w_down,
-                                active_slices,
-                            } => (w_gate, w_up, w_down, active_slices.get()),
+                        let (wg_cols, wu_cols, wd_cols) = if is_mxfp8_expert_layer(layer) {
+                            dequantize_mxfp8_alcove_payload_cols(
+                                &edit.payload,
+                                D,
+                                self.0.config.moe_intermediate_size,
+                            )
+                            .expect("valid MXFP8 payload")
+                        } else {
+                            match &edit.payload {
+                                InklingAlcovePayload::SingleSlot {
+                                    w_gate,
+                                    w_up,
+                                    w_down,
+                                } => (
+                                    vec![w_gate.iter().copied().map(f64::from).collect()],
+                                    vec![w_up.iter().copied().map(f64::from).collect()],
+                                    vec![w_down.iter().copied().map(f64::from).collect()],
+                                ),
+                                InklingAlcovePayload::MultiSlice {
+                                    w_gate,
+                                    w_up,
+                                    w_down,
+                                    active_slices,
+                                } => {
+                                    let slices = active_slices.get();
+                                    (
+                                        (0..slices)
+                                            .map(|s| {
+                                                w_gate[s * D..(s + 1) * D]
+                                                    .iter()
+                                                    .copied()
+                                                    .map(f64::from)
+                                                    .collect()
+                                            })
+                                            .collect(),
+                                        (0..slices)
+                                            .map(|s| {
+                                                w_up[s * D..(s + 1) * D]
+                                                    .iter()
+                                                    .copied()
+                                                    .map(f64::from)
+                                                    .collect()
+                                            })
+                                            .collect(),
+                                        (0..slices)
+                                            .map(|s| {
+                                                (0..D)
+                                                    .map(|r| f64::from(w_down[r * slices + s]))
+                                                    .collect()
+                                            })
+                                            .collect(),
+                                    )
+                                }
+                            }
                         };
-                        let projection = |w: &[f32]| {
-                            x.iter()
-                                .zip(w)
-                                .map(|(&a, &b)| a * f64::from(b))
-                                .sum::<f64>()
-                        };
-                        for s in 0..slices {
-                            let range = s * D..(s + 1) * D;
+                        for s in 0..wg_cols.len() {
                             let act = crate::softcapped_swiglu(
-                                projection(&gates[range.clone()]),
-                                projection(&ups[range]),
+                                dot_f64(&x, &wg_cols[s]),
+                                dot_f64(&x, &wu_cols[s]),
                                 4.,
                                 25.,
                             );
                             for (j, y) in coda.iter_mut().enumerate() {
                                 *y += router.topk_weights[i][rank]
                                     * act
-                                    * f64::from(downs[j * slices + s])
+                                    * wd_cols[s][j]
                                     * self.0.post_mlp_sconv[&layer].cursor_gain_at(j);
                             }
                         }
@@ -232,7 +270,7 @@ impl InklingStageDriver for NativeModel<'_> {
 }
 
 #[test]
-fn sealed_native_recipe_requires_all_five_effective_routers_and_calibrated_isa() {
+fn sealed_native_recipe_requires_all_three_mxfp8_quiet_routers_rejects_nvfp4_l18_and_calibrates_isa() {
     let skeleton = skeleton();
     let mut capture = capture();
     let compile = |capture: &StageCapture| {
@@ -246,7 +284,7 @@ fn sealed_native_recipe_requires_all_five_effective_routers_and_calibrated_isa()
     };
     let result = compile(&capture).unwrap();
     let brakes = result.manifest.inkling_brakes.as_ref().unwrap();
-    assert_eq!(brakes.alcoves.len(), 5);
+    assert_eq!(brakes.alcoves.len(), 3);
     assert_eq!(result.manifest.vocab_patches.len(), 15);
     assert_eq!(
         result
@@ -257,7 +295,7 @@ fn sealed_native_recipe_requires_all_five_effective_routers_and_calibrated_isa()
             .count(),
         13
     );
-    assert_eq!(result.receipt.brake_prefits.len(), 4);
+    assert_eq!(result.receipt.brake_prefits.len(), 3);
     let mut fits = result.receipt.stages.iter().map(|s| (&s.key, &s.fit));
     assert!(fits
         .clone()
@@ -295,7 +333,23 @@ fn sealed_native_recipe_requires_all_five_effective_routers_and_calibrated_isa()
             count += 1;
         }
     }
-    assert_eq!(count, 5);
+    assert_eq!(count, 3);
+
+    // Witness: NVFP4 `L18` (`visit 42`, `L18Expert4`) quiet-alcove stage must fail closed up front at `validate()`!
+    let mut nvfp4_l18 = capture.clone();
+    nvfp4_l18.stages.push(VisitStage {
+        target: InklingTarget::QuietAlcoves,
+        visit_step: VisitStepIndex::new(42),
+        requires: Default::default(),
+        histories: vec![history(
+            Fold::Fit,
+            Pivot::QuietAlcove(VerifiedQuietAlcove::L18Expert4),
+            15,
+            999,
+        )],
+    });
+    assert!(nvfp4_l18.validate().is_err());
+
     let mut shifted = capture.clone();
     let unembed = shifted.stages.last_mut().unwrap();
     for h in unembed
@@ -313,7 +367,7 @@ fn sealed_native_recipe_requires_all_five_effective_routers_and_calibrated_isa()
     let quiet = capture
         .stages
         .iter_mut()
-        .find(|s| s.visit_step.get() == 42)
+        .find(|s| s.visit_step.get() == 44)
         .unwrap();
     for h in quiet.histories.iter_mut().filter(|h| h.fold == Fold::Guard) {
         h.repo = "guard-single".into();
@@ -323,7 +377,7 @@ fn sealed_native_recipe_requires_all_five_effective_routers_and_calibrated_isa()
         .unwrap()
         .to_string()
         .contains("Gate-1"));
-    let removed = UPSTREAM_QUIET_ALCOVES[0];
+    let removed = RUNG1_MXFP8_QUIET_ALCOVES[0];
     for stage in &mut capture.stages {
         stage
             .histories
@@ -333,5 +387,5 @@ fn sealed_native_recipe_requires_all_five_effective_routers_and_calibrated_isa()
         .err()
         .unwrap()
         .to_string()
-        .contains("every upstream quiet alcove"));
+        .contains("upstream quiet alcove"));
 }

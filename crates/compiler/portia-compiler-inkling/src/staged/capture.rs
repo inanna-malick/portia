@@ -113,9 +113,9 @@ impl StageCapture {
                     | Pivot::OffCursor => None,
                 })
                 .collect();
-            if quiet != crate::UPSTREAM_QUIET_ALCOVES.into_iter().collect() {
+            if quiet != crate::RUNG1_MXFP8_QUIET_ALCOVES.into_iter().collect() {
                 return Err(invalid(format!(
-                    "ReleaseSealed requires every upstream quiet alcove in {fold:?}"
+                    "ReleaseSealed requires every Rung-1 MXFP8 upstream quiet alcove (L20..22) in {fold:?}"
                 )));
             }
         }
@@ -153,7 +153,10 @@ impl StageCapture {
                     (10..=17).contains(&site.layer.get()) || (22..=23).contains(&site.layer.get())
                 }
                 InklingTarget::Payload(_) => (22..=23).contains(&site.layer.get()),
-                InklingTarget::QuietAlcoves => [18, 20, 21, 22].contains(&site.layer.get()),
+                InklingTarget::QuietAlcoves => {
+                    (crate::INKLING_MXFP8_EXPERT_START_LAYER..=crate::INKLING_MXFP8_CODA_END_LAYER)
+                        .contains(&site.layer.get())
+                }
                 InklingTarget::L23Antitilt => site.layer.get() == 23,
                 InklingTarget::VocabIsa => matches!(stage.visit_step.get(), 0 | 47),
             };
@@ -168,10 +171,10 @@ impl StageCapture {
                 if let Pivot::QuietAlcove(room) = h.pivot {
                     if stage.target != InklingTarget::QuietAlcoves
                         || room.layer_index().get() != site.layer.get()
-                        || !crate::UPSTREAM_QUIET_ALCOVES.contains(&room)
+                        || !crate::RUNG1_MXFP8_QUIET_ALCOVES.contains(&room)
                     {
                         return Err(invalid(
-                            "quiet alcove cursor does not match a permitted receiver",
+                            "quiet alcove cursor does not match a permitted MXFP8 Coda receiver (L20..22)",
                         ));
                     }
                 }

@@ -122,6 +122,23 @@ impl InklingReaderQueryBank {
     }
 }
 
+/// Return `true` iff an MoE write at `site` feeds a subsequent loop pass's cross-loop
+/// `MessageAttnRes` (`visit_step < 30` on `Inkling-2-Mini`: Pass 0 `v6..17` and Pass 1 `v18..29`;
+/// `false` on Pass 2 `v30..41` and Coda `v42..47` where no later loop pass exists).
+#[inline]
+#[must_use]
+pub fn site_feeds_cross_loop_messages(
+    topology: RecurrentLoopTopology,
+    site: LoopSiteCoord,
+) -> bool {
+    let Some(step) = topology.site_to_step(site) else {
+        return false;
+    };
+    let non_final_loop_end =
+        topology.prelude_layers + topology.loop_layers * topology.loop_passes.saturating_sub(1);
+    step.get() >= topology.prelude_layers && step.get() < non_final_loop_end
+}
+
 /// Collect strictly the `BlockAttnRes` (and optional cross-loop `message_input`) query rows
 /// causally downstream of an MoE write at `site = (layer, visit)` (`Spec 02 §5.2`):
 /// - Coda `L23` (`"23"`): `1` reader (`final_input`).
@@ -273,7 +290,10 @@ pub fn compute_causal_site_readout_target(
     sconv: &ShortConvWeights,
     target_logit_delta: f64,
 ) -> Result<CodaReadoutTarget, InklingCompilerError> {
-    let causal_queries = collect_causal_downstream_queries(reader_bank, site, false)?;
+    let include_cross_loop_messages =
+        site_feeds_cross_loop_messages(reader_bank.topology, site);
+    let causal_queries =
+        collect_causal_downstream_queries(reader_bank, site, include_cross_loop_messages)?;
     let outlier_coords =
         merge_outlier_coords_with_empirical(calibration_states, dynamic_outlier_k)?;
     let opts = CodaReadoutOptions {
@@ -294,4 +314,137 @@ pub fn compute_causal_site_readout_target(
         causal_queries.as_ref(),
         &opts,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use portia_core::{LayerIndex, VisitIndex};
+
+    #[test]
+    fn pass0_and_pass1_orthogonalize_against_48_message_queries_while_pass2_and_coda_preserve_48_dof() {
+        let d = 96usize;
+        let topology = RecurrentLoopTopology::INKLING_2_MINI_3PASS;
+        let mk_axis = |idx: usize| -> Vec<f64> {
+            let mut v = vec![0.0_f64; d];
+            v[idx] = 1.0;
+            v
+        };
+        // Depthwise `56` queries occupy axes `0..16`, while `48` `MessageAttnRes` queries occupy axes `32..80`:
+        let mut attn_q = BTreeMap::new();
+        let mut mlp_q = BTreeMap::new();
+        for l in 0..24usize {
+            if l > 0 {
+                let qr = if l % 6 == 5 { 3 } else { 1 };
+                let rows: Vec<Vec<f64>> = (0..qr).map(|k| mk_axis((l + k) % 16)).collect();
+                attn_q.insert(l, StateMatrix::from_rows("aq", &rows).unwrap());
+            }
+            mlp_q.insert(l, StateMatrix::from_rows("mq", &[mk_axis(l % 16)]).unwrap());
+        }
+        let final_q = StateMatrix::from_rows("fq", &[mk_axis(16)]).unwrap();
+        let msg_rows: Vec<Vec<f64>> = (0..48).map(|m| mk_axis(32 + m)).collect();
+        let msg_q = StateMatrix::from_rows("msg48", &msg_rows).unwrap();
+        let bank =
+            InklingReaderQueryBank::try_new(topology, d, attn_q, mlp_q, final_q, Some(msg_q.clone()))
+                .unwrap();
+        assert_eq!(bank.total_depthwise_reader_count(), 56);
+        assert_eq!(msg_q.nrows(), 48);
+
+        let cal = StateMatrix::from_rows("cal", &[mk_axis(17), mk_axis(18)]).unwrap();
+        let v_blk = mk_axis(19);
+        let mut h_fin = vec![0.1_f64; d];
+        h_fin[20] = 1.5;
+        let norm_w = vec![1.0_f64; d];
+        // Put target readout contrast squarely across `MessageAttnRes` subspace (`axes 32..80`) + free axis `85`:
+        let mut u_pos = vec![0.0_f64; d];
+        for m in 0..48 {
+            u_pos[32 + m] = 0.25;
+        }
+        u_pos[85] = 0.5;
+        let u_negs = StateMatrix::from_rows("un", &[mk_axis(21)]).unwrap();
+        // Unit lag-0 ShortConv (`(1 + (sqrt(5) - 1)) / sqrt(5) == 1.0`) so `w_down == delta_v4`:
+        let sconv =
+            ShortConvWeights::from_cursor_tap(vec![5.0_f64.sqrt() - 1.0; d], None, 4).unwrap();
+
+        // Pass 0 (`v6..17`, e.g. `12@0` = v12 and `17@0` = v17) & Pass 1 (`v18..29`, e.g. `12@1` = v24 and `17@1` = v29):
+        for pass_01_site in [
+            LoopSiteCoord::new(LayerIndex::new(12), VisitIndex::new(0)),
+            LoopSiteCoord::new(LayerIndex::new(17), VisitIndex::new(0)),
+            LoopSiteCoord::new(LayerIndex::new(12), VisitIndex::new(1)),
+            LoopSiteCoord::new(LayerIndex::new(17), VisitIndex::new(1)),
+        ] {
+            assert!(site_feeds_cross_loop_messages(topology, pass_01_site));
+            let tgt = compute_causal_site_readout_target(
+                pass_01_site,
+                &bank,
+                &cal,
+                2,
+                &v_blk,
+                &h_fin,
+                0.5,
+                &norm_w,
+                &u_pos,
+                &u_negs,
+                0.2,
+                &[-0.1],
+                &sconv,
+                2.0,
+            )
+            .unwrap();
+            let w_norm = l2_norm(&tgt.w_down).max(1e-12);
+            let msg_leak_sq: f64 = (0..msg_q.nrows())
+                .map(|r| {
+                    let d_dot = dot_f64(msg_q.row(r), &tgt.w_down);
+                    d_dot * d_dot
+                })
+                .sum();
+            let rel_leak = msg_leak_sq.sqrt() / w_norm;
+            assert!(
+                rel_leak < 1e-12,
+                "Pass 0/1 site {pass_01_site} must orthogonalize against all 48 MessageAttnRes rows (got ||Q_msg @ w_down||_2 / ||w_down||_2 = {rel_leak:.3e})"
+            );
+        }
+
+        // Pass 2 (`v30..41`, e.g. `17@2` = v41) & Coda (`v42..47`, e.g. `20@0` = v44, `22@0` = v46):
+        for late_site in [
+            LoopSiteCoord::new(LayerIndex::new(17), VisitIndex::new(2)),
+            LoopSiteCoord::from_layer(LayerIndex::new(20)),
+            LoopSiteCoord::from_layer(LayerIndex::new(22)),
+        ] {
+            assert!(!site_feeds_cross_loop_messages(topology, late_site));
+            let tgt = compute_causal_site_readout_target(
+                late_site,
+                &bank,
+                &cal,
+                2,
+                &v_blk,
+                &h_fin,
+                0.5,
+                &norm_w,
+                &u_pos,
+                &u_negs,
+                0.2,
+                &[-0.1],
+                &sconv,
+                2.0,
+            )
+            .unwrap();
+            let w_norm = l2_norm(&tgt.w_down).max(1e-12);
+            let mut nonzero_msg_dof = 0usize;
+            let msg_energy_sq: f64 = (0..msg_q.nrows())
+                .map(|r| {
+                    let d_dot = dot_f64(msg_q.row(r), &tgt.w_down);
+                    if d_dot.abs() > 1e-4 * w_norm {
+                        nonzero_msg_dof += 1;
+                    }
+                    d_dot * d_dot
+                })
+                .sum();
+            let rel_energy = msg_energy_sq.sqrt() / w_norm;
+            assert!(
+                rel_energy > 0.70 && nonzero_msg_dof == 48,
+                "Pass 2 / Coda site {late_site} must preserve all 48 MessageAttnRes degrees of freedom (got rel_energy={rel_energy:.4}, nonzero_dof={nonzero_msg_dof}/48)"
+            );
+        }
+    }
 }

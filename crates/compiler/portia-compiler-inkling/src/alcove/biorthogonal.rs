@@ -21,6 +21,15 @@ pub fn compile_biorthogonal_layer_alcoves(
             context: "compile_biorthogonal_layer_alcoves::rooms",
         });
     }
+    if is_nvfp4_expert_layer(layer_index.get()) {
+        return Err(InklingCompilerError::InvalidSpec {
+            context: "compile_biorthogonal_layer_alcoves::nvfp4_guard",
+            reason: format!(
+                "layer {} (< {INKLING_MXFP8_EXPERT_START_LAYER}) stores 4-bit NVFP4 expert weights; Rung-1 alcove surgery requires MXFP8 Coda layers L20..22 (or explicit BF16 L23)",
+                layer_index.get()
+            ),
+        });
+    }
     if moe_intermediate_size == 0 {
         return Err(InklingCompilerError::InvalidSpec {
             context: "compile_biorthogonal_layer_alcoves",
@@ -84,20 +93,29 @@ pub fn compile_biorthogonal_layer_alcoves(
         .map(|idxs| slice_rows(x_green_or_neg, &idxs, "alcove_green_part"))
         .collect::<Result<Vec<_>, _>>()?;
 
+    let is_mxfp8_layer = is_mxfp8_expert_layer(layer_index.get());
     let mut router_rows_f32: Vec<Vec<f32>> = Vec::with_capacity(rooms.len());
     let mut router_biases_f64: Vec<f64> = Vec::with_capacity(rooms.len());
     let mut room_gate_banks: Vec<Vec<Vec<f64>>> = Vec::with_capacity(rooms.len());
     let mut room_up_banks: Vec<Vec<Vec<f64>>> = Vec::with_capacity(rooms.len());
     let mut room_w_downs_guarded: Vec<Vec<f64>> = Vec::with_capacity(rooms.len());
+    let mut room_zero_locked_coords: Vec<Vec<usize>> = Vec::with_capacity(rooms.len());
     let mut b_kth_untouched_final = 0.0_f64;
 
     for (m_idx, rm) in rooms.iter().enumerate() {
         let mut guarded_wd = rm.readout_w_down.clone();
-        let outliers = match rm.dynamic_outlier_k {
+        let mut outliers = match rm.dynamic_outlier_k {
             Some(k) => merge_outlier_coords_with_empirical(&rm.x_pos, k.clamp(1, d))?,
             None => crate::empirical_outlier_coords_for_dim(d).to_vec(),
         };
-        for c in outliers {
+        if let Some(ref gains) = rm.mxfp8_sconv_gains {
+            for (i, &g_i) in gains.iter().enumerate() {
+                if g_i.abs() < MIN_STATIC_SCONV_CURSOR_GAIN && !outliers.contains(&i) {
+                    outliers.push(i);
+                }
+            }
+        }
+        for &c in &outliers {
             guarded_wd[c] = 0.0;
         }
         let wd_sq: f64 = guarded_wd.iter().map(|v| v * v).sum();
@@ -108,6 +126,7 @@ pub fn compile_biorthogonal_layer_alcoves(
             });
         }
         room_w_downs_guarded.push(guarded_wd);
+        room_zero_locked_coords.push(outliers);
 
         // Build negative blocks combining `x_green_or_neg` subcones + ALL sibling rooms `m' != m`:
         let mut sib_room_subcones = Vec::new();
@@ -196,8 +215,23 @@ pub fn compile_biorthogonal_layer_alcoves(
                     *val *= scale;
                 }
             }
-            w_gates_m.push(wg);
-            w_ups_m.push(wu_biorth);
+            if is_mxfp8_layer {
+                let wg_f32: Vec<f32> = wg.iter().map(|&v| v as f32).collect();
+                let wu_f32: Vec<f32> = wu_biorth.iter().map(|&v| v as f32).collect();
+                let wg_deq = roundtrip_mxfp8_1x32_row_f32(
+                    &wg_f32,
+                    "compile_biorthogonal_layer_alcoves::mxfp8_w_gate",
+                )?;
+                let wu_deq = roundtrip_mxfp8_1x32_row_f32(
+                    &wu_f32,
+                    "compile_biorthogonal_layer_alcoves::mxfp8_w_up",
+                )?;
+                w_gates_m.push(wg_deq.into_iter().map(f64::from).collect());
+                w_ups_m.push(wu_deq.into_iter().map(f64::from).collect());
+            } else {
+                w_gates_m.push(wg);
+                w_ups_m.push(wu_biorth);
+            }
         }
         room_gate_banks.push(w_gates_m);
         room_up_banks.push(w_ups_m);
@@ -352,15 +386,43 @@ pub fn compile_biorthogonal_layer_alcoves(
                 );
             }
         }
-        let mean_act = (total_act / (rm.x_pos.nrows() as f64)).max(1e-4);
-        let wd_scale = 1.0 / (mean_act * pos_mean_route_weights[m_idx]);
+        let raw_mean_act = total_act / (rm.x_pos.nrows() as f64);
+        if !raw_mean_act.is_finite() || raw_mean_act <= 1e-6 {
+            return Err(InklingCompilerError::InvalidSpec {
+                context: "compile_biorthogonal_layer_alcoves::zener_act",
+                reason: format!(
+                    "room {:?} produced non-positive mean Zener activation ({raw_mean_act})",
+                    rm.room_id
+                ),
+            });
+        }
+        let wd_scale = 1.0 / (raw_mean_act * pos_mean_route_weights[m_idx]);
         let s_cnt = wgs.len();
+
+        let wd_cols_f32: Vec<Vec<f32>> = if is_mxfp8_layer {
+            let scaled_cols: Vec<Vec<f64>> = (0..s_cnt)
+                .map(|_| wd_base.iter().map(|&v| v * wd_scale).collect())
+                .collect();
+            let polished = quantize_and_polish_mxfp8_w2(
+                &scaled_cols,
+                rm.mxfp8_sconv_gains.as_deref(),
+                &rm.mxfp8_causal_reader_queries,
+                rm.mxfp8_protected_unembed_rows.as_ref(),
+                &room_zero_locked_coords[m_idx],
+                DEFAULT_MXFP8_W2_POLISH_SWEEPS,
+            )?;
+            polished.dequantized_w2_cols
+        } else {
+            (0..s_cnt)
+                .map(|_| wd_base.iter().map(|&v| (v * wd_scale) as f32).collect())
+                .collect()
+        };
 
         let payload = if s_cnt == 1 {
             InklingAlcovePayload::SingleSlot {
                 w_gate: wgs[0].iter().map(|&v| v as f32).collect(),
                 w_up: wus[0].iter().map(|&v| v as f32).collect(),
-                w_down: wd_base.iter().map(|&v| (v * wd_scale) as f32).collect(),
+                w_down: wd_cols_f32.into_iter().next().expect("s_cnt == 1"),
             }
         } else {
             let active_slices = NonZeroUsize::new(s_cnt).expect("s_cnt >= 2");
@@ -371,10 +433,10 @@ pub fn compile_biorthogonal_layer_alcoves(
                 wu_flat.extend(wus[s].iter().map(|&v| v as f32));
             }
             let mut wd_flat = Vec::with_capacity(d * s_cnt);
-            let per_slice_scale = wd_scale;
-            for &wd_r in wd_base {
-                let val = (wd_r * per_slice_scale) as f32;
-                wd_flat.extend(std::iter::repeat_n(val, s_cnt));
+            for r in 0..d {
+                for wd_col in &wd_cols_f32 {
+                    wd_flat.push(wd_col[r]);
+                }
             }
             InklingAlcovePayload::MultiSlice {
                 active_slices,

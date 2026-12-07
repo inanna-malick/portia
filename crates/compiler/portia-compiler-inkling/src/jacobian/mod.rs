@@ -32,5 +32,5 @@ mod readers;
 pub use readers::{
     collect_causal_downstream_queries, compute_causal_site_readout_target,
     discover_top_k_rms_outlier_coords, discover_top_k_rms_outlier_coords_with_eps,
-    merge_outlier_coords_with_empirical, InklingReaderQueryBank,
+    merge_outlier_coords_with_empirical, site_feeds_cross_loop_messages, InklingReaderQueryBank,
 };

@@ -108,10 +108,43 @@ pub fn compile_quiet_alcoves_from_d1_bundle(
         bg_ids = neg_ids.clone();
     }
 
+    const MINIATURE_8_EXPERT_FALLBACK: [VerifiedQuietAlcove; 1] =
+        [VerifiedQuietAlcove::L23QuartetPremiseTapper4];
+    let mut effective_habitat_policy = options.habitat_policy;
     let candidate_alcoves = match options.alcoves {
-        D1AlcoveSelection::FirstAvailableQuiet => &UPSTREAM_QUIET_ALCOVES[..],
-        D1AlcoveSelection::Selected(sites) => sites,
+        D1AlcoveSelection::FirstAvailableQuiet => {
+            let has_in_bounds_mxfp8_quiet = RUNG1_MXFP8_QUIET_ALCOVES.iter().any(|a| {
+                skeleton
+                    .routers
+                    .get(&a.layer_index().get())
+                    .is_some_and(|(rw, _)| a.expert_index().as_usize() < rw.nrows())
+            });
+            if has_in_bounds_mxfp8_quiet || skeleton.config.n_routed_experts > 8 {
+                &RUNG1_MXFP8_QUIET_ALCOVES[..]
+            } else {
+                // Miniature `<= 8`-expert synthetic fixtures (`save_miniature_inkling_checkpoint`)
+                // lack indices `{8, 33, 113}`; fall back to BF16 `L23.e4` (`L >= 20`, non-NVFP4).
+                effective_habitat_policy = AlcoveHabitatPolicy::ExplicitAllowHighDutyL23;
+                &MINIATURE_8_EXPERT_FALLBACK[..]
+            }
+        }
+        D1AlcoveSelection::Selected(sites) => {
+            for &alcove in sites {
+                let layer_idx = alcove.layer_index().get();
+                if is_nvfp4_expert_layer(layer_idx) {
+                    return Err(InklingCompilerError::InvalidSpec {
+                        context: "compile_quiet_alcoves_from_d1_bundle::nvfp4_guard",
+                        reason: format!(
+                            "selected alcove {:?} targets packed 4-bit NVFP4 layer {layer_idx} (< {INKLING_MXFP8_EXPERT_START_LAYER}); Rung-1 quiet alcove surgery requires MXFP8 Coda layers L20..22 (L20.e33, L21.e8, L22.e113)",
+                            alcove
+                        ),
+                    });
+                }
+            }
+            sites
+        }
     };
+    let protected_unembed = extract_skeleton_protected_unembed_rows(skeleton);
     let mut obligations = Vec::new();
     let mut x_green_by_layer = BTreeMap::new();
     let mut x_bg_by_layer = BTreeMap::new();
@@ -119,7 +152,7 @@ pub fn compile_quiet_alcoves_from_d1_bundle(
 
     for &alcove in candidate_alcoves {
         let layer_idx = alcove.layer_index().get();
-        if !(18..=23).contains(&layer_idx) {
+        if !(INKLING_MXFP8_EXPERT_START_LAYER..=23).contains(&layer_idx) {
             continue;
         }
         let visit_step = 42 + (layer_idx - 18);
@@ -173,6 +206,7 @@ pub fn compile_quiet_alcoves_from_d1_bundle(
 
         let mut qob = QuietAlcoveObligation::new(alcove, xp, w_down_preconv);
         qob.room.post_conv_calibrated = false;
+        qob.room.mxfp8_protected_unembed_rows = protected_unembed.clone();
         obligations.push(qob);
 
         // Default single-contrast bundle furnishes the primary quiet alcove cleanly unless multiple rooms requested:
@@ -199,7 +233,7 @@ pub fn compile_quiet_alcoves_from_d1_bundle(
         &skeleton.routers,
         Some(&skeleton.post_mlp_sconv),
         Some(&skeleton.reader_query_bank),
-        options.habitat_policy,
+        effective_habitat_policy,
     )?;
 
     let mut all_alcoves = Vec::new();
@@ -260,7 +294,8 @@ pub fn compile_quiet_alcoves_from_d1_bundle(
     )?;
     plan.expected_moe_intermediate_size = Some(skeleton.config.moe_intermediate_size);
 
-    let mut sim_spec = SkeletonSurgerySpec::from_dormant_alcoves(&all_alcoves, 1e-5)?;
+    let mut sim_spec =
+        SkeletonSurgerySpec::from_dormant_alcoves(&all_alcoves, mxfp8_dequant_nullspace_tol(d))?;
     for item in &mut sim_spec.sites {
         let l = item.site.layer.get();
         if let Some(qob) = obligations.iter().find(|o| {

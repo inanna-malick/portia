@@ -815,6 +815,8 @@ fn joint_128_plus_r_router_10k_zero_bg_leak_zener_diode_conformal_cv_and_kl_h() 
         let (mut rp, mut rn) = (rng.randn_vec(d_wide, 0.02), rng.randn_vec(d_wide, 0.02));
         rp[410] = 0.35;
         rn[410] = -0.35;
+        rp[411] = 0.50;
+        rn[411] = 0.50;
         x_hi_pos.extend_from_slice(&rp);
         x_hi_neg.extend_from_slice(&rn);
     }
@@ -827,7 +829,15 @@ fn joint_128_plus_r_router_10k_zero_bg_leak_zener_diode_conformal_cv_and_kl_h() 
         &StateMatrix::try_new("hb", 400, d_wide, x_hi_bg).unwrap(),
         &wd_wide, None, Some(&[0usize; 16]), None, None, None, None, None, true,
     ).unwrap();
-    assert!(wide_bundle.diagnostics.min_pos_gate >= 5.8 && wide_bundle.diagnostics.max_neg_gate <= -8.5 + 1e-6);
+    assert!(
+        wide_bundle.diagnostics.min_pos_gate >= 2.2
+            && (0.8..=4.2).contains(&wide_bundle.diagnostics.mean_pos_gate)
+            && wide_bundle.diagnostics.max_neg_gate <= -8.5 + 1e-6,
+        "expected positive gates inside Zener Fisher window [0.8, 4.2] (got min={}, mean={}, max_neg={})",
+        wide_bundle.diagnostics.min_pos_gate,
+        wide_bundle.diagnostics.mean_pos_gate,
+        wide_bundle.diagnostics.max_neg_gate,
+    );
 
     // Conformal LRO-CV + `KL_H` syntax-dilution guard:
     assert!(verify_disjoint_repo_groups(&[0, 1, 2], &[3, 4]).is_ok());
@@ -2607,4 +2617,412 @@ fn exo_isa_reserved_slots_and_wire_profile_embed_donors() {
         })
         .count();
     assert_eq!(legacy_json_channels, 11);
+}
+
+#[test]
+fn rung1_q2_zener_fisher_window_q3_pass_aware_104_reader_nullspace_and_q4_mxfp8_w2_polish_suite() {
+    use portia_compiler_inkling::{
+        compile_quiet_alcoves_from_d1_bundle, compile_upstream_quiet_alcoves,
+        fit_two_slot_zener_margin_deficit, quantize_and_polish_mxfp8_w2,
+        roundtrip_mxfp8_1x32_row_f32, site_feeds_cross_loop_messages,
+        verify_zener_slot_entry_monotonic_ramp, AlcoveHabitatPolicy, D1AlcoveOptions,
+        D1AlcoveReadout, D1AlcoveSelection, HydratedLabStatesBundle, InklingDormantAlcoveSpec,
+        MarginDeficitFit, MarginDeficitSolution, QuietAlcoveObligation, DEFAULT_BEHAVIORAL_QUIET_ALCOVES,
+        DEFAULT_ZENER_FISHER_GATE_POS, MAX_ZENER_FISHER_GATE_POS, MIN_ZENER_FISHER_GATE_POS,
+        RUNG1_MXFP8_QUIET_ALCOVES,
+    };
+    use portia_core::exo::{D1AnchorKind, EpisodeH0Verdict, ExoAnchorKind, TrajectoryRole};
+    use portia_core::{AnchorId, AnchorParent, TokenOffset};
+
+    // ── Q2: Zener softcap Fisher window (`g_pos in [0.8, 4.2]`, default `3.4`) & monotonic 2-slot ramp ──
+    let def_diode = DiodeTargets::default();
+    assert!((def_diode.gate_pos - 3.4).abs() < 1e-12);
+    assert_eq!(
+        (MIN_ZENER_FISHER_GATE_POS, DEFAULT_ZENER_FISHER_GATE_POS, MAX_ZENER_FISHER_GATE_POS),
+        (0.8, 3.4, 4.2)
+    );
+    assert!(def_diode.verify().is_ok());
+    for ok_g in [0.8, 1.5, 3.4, 4.2] {
+        let dt = DiodeTargets {
+            gate_pos: ok_g,
+            min_pos_gate_cv: 0.8_f64.min(ok_g),
+            ..DiodeTargets::default()
+        };
+        assert!(dt.verify().is_ok(), "gate_pos={ok_g} inside [0.8, 4.2] must verify");
+    }
+    for bad_g in [0.0, 0.79, 4.21, 7.0, 8.0, f64::NAN] {
+        let dt = DiodeTargets {
+            gate_pos: bad_g,
+            ..DiodeTargets::default()
+        };
+        assert!(
+            dt.verify().is_err(),
+            "gate_pos={bad_g} outside [0.8, 4.2] with gate_softcap=4.0 must fail closed"
+        );
+    }
+
+    let ramp_in = StateMatrix::from_rows(
+        "ramp_in",
+        &[
+            vec![1.0, 0.0, 0.0, 0.0],
+            vec![0.0, 1.0, 0.0, 0.0],
+            vec![0.0, 0.0, 1.0, 0.0],
+        ],
+    )
+    .unwrap();
+    let ramp_grad = StateMatrix::from_rows("ramp_grad", &vec![vec![1.0; 4]; 3]).unwrap();
+    let MarginDeficitSolution::Fitted { entry: ramp2, .. } = fit_two_slot_zener_margin_deficit(
+        MarginDeficitFit {
+            receiver_inputs: &ramp_in,
+            margin_cotangents: &ramp_grad,
+            predecessor_margins: &[-1.5, 0.2, 1.8],
+            target_margin: 1.0,
+            protected_queries: &[],
+            masked_coords: &[],
+        },
+        0,
+        DEFAULT_PASS_SCALE,
+    )
+    .unwrap() else {
+        panic!("expected fitted 2-slot Zener entry");
+    };
+    assert_eq!(ramp2.w_gate.len(), 2);
+    verify_zener_slot_entry_monotonic_ramp(&ramp2, &ramp_in, &ramp_grad, &[2.5, 0.8, 0.0]).unwrap();
+    let mut anti_hinge = ramp2.clone();
+    for row in &mut anti_hinge.w_down {
+        row[1] = -row[0];
+    }
+    assert!(
+        verify_zener_slot_entry_monotonic_ramp(&anti_hinge, &ramp_in, &ramp_grad, &[2.5, 0.8, 0.0])
+            .is_err()
+    );
+
+    // ── Q3: Pass-aware `104`-reader (`56` BlockAttnRes + `48` MessageAttnRes) nullspace (`visit_idx < 30`) ──
+    let mut rng = DetRng::new(0x1040_2304);
+    let topo = RecurrentLoopTopology::INKLING_2_MINI_3PASS;
+    for l in 6..18 {
+        assert!(site_feeds_cross_loop_messages(
+            topo,
+            LoopSiteCoord::new(LayerIndex::new(l), VisitIndex::new(0))
+        ));
+        assert!(site_feeds_cross_loop_messages(
+            topo,
+            LoopSiteCoord::new(LayerIndex::new(l), VisitIndex::new(1))
+        ));
+        assert!(!site_feeds_cross_loop_messages(
+            topo,
+            LoopSiteCoord::new(LayerIndex::new(l), VisitIndex::new(2))
+        ));
+    }
+    for coda_l in 18..24 {
+        assert!(!site_feeds_cross_loop_messages(
+            topo,
+            LoopSiteCoord::from_layer(LayerIndex::new(coda_l))
+        ));
+    }
+
+    // Build a 24-layer skeleton with 48 MessageAttnRes rows and verify `simulate_surgery_against_skeleton`
+    // enforces MessageAttnRes orthogonality on Pass 0/1 even when `include_cross_loop_messages` is false:
+    let tmp = tempfile::tempdir().unwrap();
+    let ckpt_dir = tmp.path().join("q3_q4_ckpt");
+    std::fs::create_dir_all(&ckpt_dir).unwrap();
+    let d_s = 64usize;
+    let base_e = 128usize;
+    let moe_i = 32usize;
+    std::fs::write(
+        ckpt_dir.join("config.json"),
+        serde_json::json!({
+            "model_type": "inkling2_loop",
+            "text_config": {
+                "hidden_size": d_s,
+                "moe_intermediate_size": moe_i,
+                "num_hidden_layers": 24,
+                "n_routed_experts": base_e,
+                "num_experts_per_tok": 8,
+                "conv_kernel_size": 4,
+                "vocab_size": 128,
+                "unpadded_vocab_size": 128
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut base_rb = vec![-0.02_f64; base_e];
+    for &qe in &[4usize, 8, 33, 78, 113] {
+        base_rb[qe] = -0.45;
+    }
+    let mut items: Vec<(String, Dtype, Vec<usize>, Vec<u8>)> = vec![
+        ("model.embed_tokens.weight".into(), Dtype::BF16, vec![128, d_s], bf16_bytes(&rng.randn_vec(128 * d_s, 0.2))),
+        ("lm_head.weight".into(), Dtype::BF16, vec![128, d_s], bf16_bytes(&rng.randn_vec(128 * d_s, 0.2))),
+        ("model.norm.weight".into(), Dtype::F32, vec![d_s], f32_bytes(&vec![1.0; d_s])),
+        ("model.final_input.query".into(), Dtype::F32, vec![d_s], f32_bytes(&rng.randn_vec(d_s, 0.3))),
+        ("model.message_input.query".into(), Dtype::F32, vec![12, 4, d_s], f32_bytes(&rng.randn_vec(48 * d_s, 0.25))),
+        ("model.layers.23.self_attn.sink_proj.weight".into(), Dtype::F32, vec![16, d_s], f32_bytes(&rng.randn_vec(16 * d_s, 0.2))),
+        ("model.layers.23.self_attn.o_proj.gate_proj.weight".into(), Dtype::F32, vec![64, d_s], f32_bytes(&rng.randn_vec(64 * d_s, 0.2))),
+    ];
+    for l in 0..24usize {
+        if l > 0 {
+            let qr = if l % 6 == 5 { 3 } else { 1 };
+            items.push((
+                format!("model.layers.{l}.attention_input.query"),
+                Dtype::F32,
+                if qr == 1 { vec![d_s] } else { vec![qr, d_s] },
+                f32_bytes(&rng.randn_vec(qr * d_s, 0.25)),
+            ));
+        }
+        items.push((format!("model.layers.{l}.mlp_input.query"), Dtype::F32, vec![d_s], f32_bytes(&rng.randn_vec(d_s, 0.25))));
+        items.push((format!("model.layers.{l}.post_attention_convolution.conv1d.weight"), Dtype::F32, vec![d_s, 1, 4], f32_bytes(&rng.randn_vec(d_s * 4, 0.1))));
+        let sconv_unit: Vec<f64> = (0..d_s).flat_map(|_| [0.0, 0.0, 0.0, 5.0_f64.sqrt() - 1.0]).collect();
+        items.push((format!("model.layers.{l}.post_mlp_convolution.conv1d.weight"), Dtype::F32, vec![d_s, 1, 4], f32_bytes(&sconv_unit)));
+        items.push((format!("model.layers.{l}.mlp.gate.weight"), Dtype::F32, vec![base_e, d_s], f32_bytes(&rng.randn_vec(base_e * d_s, 0.15))));
+        items.push((format!("model.layers.{l}.mlp.gate.e_score_correction_bias"), Dtype::F32, vec![base_e], f32_bytes(&base_rb)));
+    }
+    write_safetensors_items(&ckpt_dir.join("model.safetensors"), &items);
+    let skel_path = tmp.path().join("q3_q4_skel.safetensors");
+    extract_inkling_skeleton(&ckpt_dir, &skel_path).unwrap();
+    let skel = HydratedInklingSkeleton::from_safetensors_path(&skel_path).unwrap();
+
+    // Unprojected message_input leak on `17@1` (`visit_idx = 29 < 30`) MUST fail `simulate_surgery_against_skeleton`
+    // even when caller passed `include_cross_loop_messages: false` (`17@1` has `0` same-pass depthwise readers, only the `48` MessageAttnRes readers!):
+    let msg_row0 = skel
+        .reader_query_bank
+        .message_input_queries
+        .as_ref()
+        .unwrap()
+        .row(0)
+        .to_vec();
+    let leak_spec = SkeletonSurgerySpec {
+        sites: vec![SkeletonSiteAuditSpec {
+            label: "unprojected_p1_msg_leak".into(),
+            site: LoopSiteCoord::new(LayerIndex::new(17), VisitIndex::new(1)),
+            replaced_expert_index: None,
+            router_row: None,
+            router_bias: None,
+            w_gate: rng.unit_vec(d_s),
+            w_up: rng.unit_vec(d_s),
+            w_down: msg_row0.clone(),
+            post_conv_calibrated: true,
+            include_cross_loop_messages: false,
+            x_pos_rows: None,
+            x_bg_rows: None,
+        }],
+        nullspace_tol: 1e-6,
+        eps_bg: 0.005,
+        top_k_override: None,
+    };
+    let leak_rep = simulate_surgery_against_skeleton(&skel, &leak_spec).unwrap();
+    assert!(
+        !leak_rep.passed && !leak_rep.sites[0].causal_nullspace_passed,
+        "Pass 1 (17@1, v29 < 30) must enforce 48-row MessageAttnRes nullspace in simulate.rs"
+    );
+    assert_eq!(leak_rep.sites[0].causal_reader_count, 48);
+
+    // ── Q4: Rung-1 `MXFP8`-only quiet alcoves (`L20..22`) + `1x32` `MXFP8` `E4M3` `w2` nullspace polish ──
+    assert_eq!(
+        RUNG1_MXFP8_QUIET_ALCOVES,
+        [
+            VerifiedQuietAlcove::L20Expert33,
+            VerifiedQuietAlcove::L21Expert8,
+            VerifiedQuietAlcove::L22Expert113,
+        ]
+    );
+    assert_eq!(DEFAULT_BEHAVIORAL_QUIET_ALCOVES, RUNG1_MXFP8_QUIET_ALCOVES);
+
+    // Reject NVFP4 `L18.{e4, e78}` (`layer < 20`) up front across planning, alcove fitting, and D1 bundle selection:
+    let dummy_x = StateMatrix::from_rows("dx", &vec![vec![0.2; d_s]; 8]).unwrap();
+    for nvfp4_alcove in [VerifiedQuietAlcove::L18Expert4, VerifiedQuietAlcove::L18Expert78] {
+        let qob = QuietAlcoveObligation::new(nvfp4_alcove, dummy_x.clone(), vec![0.1; d_s]);
+        assert!(
+            compile_upstream_quiet_alcoves(
+                moe_i,
+                &[qob],
+                &BTreeMap::from([(18, dummy_x.clone())]),
+                &BTreeMap::from([(18, dummy_x.clone())]),
+                &skel.routers,
+                Some(&skel.post_mlp_sconv),
+                Some(&skel.reader_query_bank),
+                AlcoveHabitatPolicy::UpstreamQuietOnly,
+            )
+            .is_err(),
+            "NVFP4 alcove {nvfp4_alcove:?} must fail closed up front at compile_upstream_quiet_alcoves"
+        );
+        assert!(
+            build_inkling_alcove_patch_plan(
+                d_s,
+                vec![InklingDormantAlcoveSpec::single_slot(
+                    nvfp4_alcove.layer_index(),
+                    nvfp4_alcove.expert_index(),
+                    vec![0.1; d_s],
+                    -0.2,
+                    vec![0.1; d_s],
+                    vec![0.1; d_s],
+                    vec![0.1; d_s],
+                )],
+                &[],
+            )
+            .is_err(),
+            "NVFP4 alcove {nvfp4_alcove:?} must fail closed up front at build_inkling_alcove_patch_plan"
+        );
+    }
+
+    // D1 bundle with both `visit 42` (`L18` NVFP4) and `visit 44` (`L20` MXFP8):
+    // - `FirstAvailableQuiet` skips `L18` and selects `L20.e33` cleanly!
+    // - `Selected(&[L18Expert4])` fails closed up front!
+    let d1_anchors = vec![
+        D1AnchorRecord {
+            anchor_id: AnchorId::new(0),
+            parent_anchor_id: AnchorParent::Root,
+            run_id: "q4".into(),
+            task_id: "repo-a-1".into(),
+            trajectory_role: TrajectoryRole::PrimaryEpisode,
+            role_stance: ExoRoleStance::Implementer,
+            turn_seq: 1,
+            anchor_kind: D1AnchorKind::Hinge(ExoAnchorKind::CotEndHandoff),
+            tok_idx: TokenOffset::new(4),
+            episode_verdict: EpisodeH0Verdict::Passed,
+            ..D1AnchorRecord::default()
+        },
+        D1AnchorRecord {
+            anchor_id: AnchorId::new(1),
+            parent_anchor_id: AnchorParent::Root,
+            run_id: "q4".into(),
+            task_id: "repo-b-1".into(),
+            trajectory_role: TrajectoryRole::PrimaryEpisode,
+            role_stance: ExoRoleStance::Implementer,
+            turn_seq: 1,
+            anchor_kind: D1AnchorKind::Hinge(ExoAnchorKind::CotEndHandoff),
+            tok_idx: TokenOffset::new(4),
+            episode_verdict: EpisodeH0Verdict::Failed,
+            ..D1AnchorRecord::default()
+        },
+        D1AnchorRecord {
+            anchor_id: AnchorId::new(2),
+            parent_anchor_id: AnchorParent::Root,
+            run_id: "q4".into(),
+            task_id: "repo-b-bg".into(),
+            trajectory_role: TrajectoryRole::PrimaryEpisode,
+            role_stance: ExoRoleStance::Implementer,
+            turn_seq: 0,
+            anchor_kind: D1AnchorKind::Hinge(ExoAnchorKind::TurnOpenThink),
+            tok_idx: TokenOffset::new(1),
+            episode_verdict: EpisodeH0Verdict::Pending,
+            ..D1AnchorRecord::default()
+        },
+    ];
+    let mut mlp_3 = Vec::new();
+    let mut res_3 = Vec::new();
+    for a_i in 0..3usize {
+        let mut m = vec![0.02_f64; d_s];
+        m[0] = 2.0;
+        m[4 + a_i] = 3.0;
+        let mn = unweighted_rms_norm(&m, INKLING_RMS_EPS);
+        let mut r = vec![0.01_f64; d_s];
+        for k in 16..d_s {
+            let amp = 0.6 + 0.07 * ((k - 16) as f64);
+            r[k] = if a_i == 0 { amp } else { -amp };
+        }
+        for _vs in [42usize, 44] {
+            mlp_3.extend_from_slice(&mn);
+            res_3.extend_from_slice(&r);
+        }
+    }
+    let d1_st = HydratedLabStatesBundle {
+        n_anchors: 3,
+        n_sites: 2,
+        site_visits: vec![42, 44],
+        hidden_size: d_s,
+        mlp_in_flat: mlp_3,
+        resid_post_flat: res_3,
+        h_final_flat: None,
+        h_final_present: None,
+        final_input_alpha_flat: None,
+        final_input_alpha_cols: 0,
+        final_input_alpha_present: None,
+    };
+    assert!(
+        compile_quiet_alcoves_from_d1_bundle(
+            &d1_anchors,
+            &d1_st,
+            &skel,
+            D1AlcoveOptions {
+                alcoves: D1AlcoveSelection::Selected(&[VerifiedQuietAlcove::L18Expert4]),
+                readout: D1AlcoveReadout::AllowAnalytical,
+                ..Default::default()
+            },
+        )
+        .is_err(),
+        "explicitly selecting L18Expert4 must fail closed up front"
+    );
+    let default_alcove_out = compile_quiet_alcoves_from_d1_bundle(
+        &d1_anchors,
+        &d1_st,
+        &skel,
+        D1AlcoveOptions {
+            alcoves: D1AlcoveSelection::FirstAvailableQuiet,
+            readout: D1AlcoveReadout::AllowAnalytical,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(default_alcove_out.plan.alcoves.len(), 1);
+    assert_eq!(default_alcove_out.plan.alcoves[0].layer_index.get(), 20);
+    assert_eq!(default_alcove_out.plan.alcoves[0].expert_index.as_usize(), 33);
+    assert!(default_alcove_out.skeleton_simulation.passed);
+
+    // Full-width `d = 2304` `quantize_and_polish_mxfp8_w2` test:
+    // Verify fixed-E8M0 `±1` `E4M3` polish crushes post-dequantization forbidden-subspace leak
+    // across `AttnRes` readers + `W_U`, keeps `EMPIRICAL_OUTLIER_COORDS` (`d_2027`) at exact `0.0`,
+    // and round-trips bit-identically through `safetensors_surgeon` `MXFP8` `1x32`!
+    let d_full = INKLING_HIDDEN_SIZE;
+    let readers_2304: Vec<Vec<f64>> = (0..8).map(|_| rng.randn_vec(d_full, 0.5)).collect();
+    let wu_2304 = rng.randn_mat(24, d_full, 0.4);
+    let sconv_gains_2304: Vec<f64> = (0..d_full)
+        .map(|i| 0.45 + 0.15 * (((i * 13) % 7) as f64))
+        .collect();
+    let mut all_forb = readers_2304.clone();
+    for r in 0..wu_2304.nrows() {
+        all_forb.push(wu_2304.row(r).to_vec());
+    }
+    let raw_dir = rng.randn_vec(d_full, 0.8);
+    let delta_orth =
+        project_orthogonal_two_pass(&raw_dir, &all_forb, &EMPIRICAL_OUTLIER_COORDS, 1e-12).unwrap();
+    let w2_preconv: Vec<f64> = (0..d_full)
+        .map(|i| {
+            if EMPIRICAL_OUTLIER_COORDS.contains(&i) {
+                0.0
+            } else {
+                delta_orth[i] / sconv_gains_2304[i]
+            }
+        })
+        .collect();
+    let polish_rec = quantize_and_polish_mxfp8_w2(
+        &[w2_preconv],
+        Some(&sconv_gains_2304),
+        &readers_2304,
+        Some(&wu_2304),
+        &EMPIRICAL_OUTLIER_COORDS,
+        2,
+    )
+    .unwrap();
+    assert!(
+        polish_rec.code_updates > 0
+            && polish_rec.post_polish_forbidden_leak_l2
+                < polish_rec.pre_polish_forbidden_leak_l2 * 0.05,
+        "2-sweep E4M3 polish must cut MXFP8 forbidden leak >20x: pre={:.3e} -> post={:.3e} (updates={})",
+        polish_rec.pre_polish_forbidden_leak_l2,
+        polish_rec.post_polish_forbidden_leak_l2,
+        polish_rec.code_updates
+    );
+    let w2_deq = &polish_rec.dequantized_w2_cols[0];
+    for &c in &EMPIRICAL_OUTLIER_COORDS {
+        assert_eq!(w2_deq[c], 0.0, "outlier coordinate {c} (incl. d_2027) must remain exact 0.0");
+    }
+    for r in 0..d_full {
+        let rt = roundtrip_mxfp8_1x32_row_f32(&[w2_deq[r]], "test_idempotence").unwrap();
+        assert_eq!(
+            rt[0].to_bits(),
+            w2_deq[r].to_bits(),
+            "polished w2[{r}] must round-trip bit-identically through safetensors_surgeon 1x32 MXFP8"
+        );
+    }
 }

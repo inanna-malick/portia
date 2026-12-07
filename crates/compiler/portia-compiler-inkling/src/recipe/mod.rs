@@ -7,15 +7,17 @@
 
 use super::alcove::{
     build_inkling_alcove_patch_plan_with_l23_antitilt, compile_l23_geodesic_copy_head_antitilt,
-    compile_upstream_quiet_alcoves, AlcoveHabitatPolicy, InklingAlcovePatchPlan,
-    L23CopyHeadAntitiltOptions, L23GeodesicAntitiltReceipt, Law7BiorthogonalLayerAudit,
-    QuietAlcoveObligation, VerifiedQuietAlcove, UPSTREAM_QUIET_ALCOVES,
+    compile_upstream_quiet_alcoves, extract_skeleton_protected_unembed_rows,
+    is_nvfp4_expert_layer, mxfp8_dequant_nullspace_tol, AlcoveHabitatPolicy,
+    InklingAlcovePatchPlan, L23CopyHeadAntitiltOptions, L23GeodesicAntitiltReceipt,
+    Law7BiorthogonalLayerAudit, QuietAlcoveObligation, VerifiedQuietAlcove,
+    INKLING_MXFP8_EXPERT_START_LAYER, RUNG1_MXFP8_QUIET_ALCOVES,
 };
 use super::jacobian::{
     collect_causal_downstream_queries, compute_causal_site_readout_target,
     compute_coda_l23_readout_target, merge_outlier_coords_with_empirical,
-    project_orthogonal_two_pass, weighted_rms_norm, CodaReadoutOptions, ShortConvWeights,
-    MIN_STATIC_SCONV_CURSOR_GAIN,
+    project_orthogonal_two_pass, site_feeds_cross_loop_messages, weighted_rms_norm,
+    CodaReadoutOptions, ShortConvWeights, MIN_STATIC_SCONV_CURSOR_GAIN,
 };
 use super::router_and_diode::{
     compile_inkling_zener_diode_slot, evaluate_conformal_diode_repo_cv_with_midpoints, slice_rows,
@@ -184,9 +186,13 @@ pub fn build_inkling_export_plan<K: ManifestCoordKey>(
             for layer in 0..skeleton.topology.total_physical_layers() {
                 let site = LoopSiteCoord::from_layer(LayerIndex::new(layer));
                 if skeleton.topology.site_to_step(site).is_some() {
-                    if let Some(queries) =
-                        collect_causal_downstream_queries(&skeleton.reader_query_bank, site, false)?
-                    {
+                    let include_msg = skeleton.reader_query_bank.message_input_queries.is_some()
+                        && site_feeds_cross_loop_messages(skeleton.topology, site);
+                    if let Some(queries) = collect_causal_downstream_queries(
+                        &skeleton.reader_query_bank,
+                        site,
+                        include_msg,
+                    )? {
                         skeleton_queries.insert(layer, queries);
                     }
                 }
@@ -469,7 +475,10 @@ impl FullStackSiteDisposition {
 
 mod margin;
 pub mod stage_native;
-pub use margin::{fit_margin_deficit_slot, MarginDeficitFit, MarginDeficitSolution};
+pub use margin::{
+    fit_margin_deficit_slot, fit_two_slot_zener_margin_deficit,
+    verify_zener_slot_entry_monotonic_ramp, MarginDeficitFit, MarginDeficitSolution,
+};
 
 mod full_stack;
 pub use full_stack::{

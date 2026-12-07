@@ -1,4 +1,5 @@
 use super::*;
+use faer::linalg::solvers::Solve;
 
 pub(crate) fn slice_rows(
     mat: &StateMatrix,
@@ -182,7 +183,7 @@ pub(crate) fn solve_shrinkage_fisher_gate(
     }
 
     let mut rhs = Vec::with_capacity(k_means);
-    rhs.push(pos_target + 1.0);
+    rhs.push(pos_target);
     rhs.extend(std::iter::repeat_n(neg_ceiling - 2.0, z_ngs.len()));
     let mut coeffs = solve_linear_vec(&m_gram, &rhs, "solve_shrinkage_fisher_gate::m_gram")?;
     let coeffs_to_theta = |c: &[f64]| -> Vec<f64> {
@@ -191,7 +192,7 @@ pub(crate) fn solve_shrinkage_fisher_gate(
             .collect()
     };
     let mut theta = coeffs_to_theta(&coeffs);
-    let min_floor = pos_min_floor.unwrap_or(pos_target - 1.2);
+    let min_floor = pos_min_floor.unwrap_or((pos_target - 0.8).max(0.5 * pos_target));
 
     for _ in 0..10 {
         let p_vals = matvec_faer(&zp, &theta);
@@ -216,56 +217,94 @@ pub(crate) fn solve_shrinkage_fisher_gate(
         theta = coeffs_to_theta(&coeffs);
     }
 
-    // Active-set worst-violator guard if an outlier straddles zero before empirical scaling:
-    for _ in 0..24 {
+    // Active-set worst-violator polish using pre-factored `gram` (`O(r^2)` per step)
+    // so full-rank background banks (`400+` orthogonal `x_bg` modes) satisfy `g_neg <= neg_ceiling`
+    // while keeping `g_pos` inside the Zener Fisher window `[min_floor, pos_ceil]` without scalar blow-up:
+    let gram_lu = gram.partial_piv_lu();
+    let solve_gram_vec =
+        |rhs: &[f64], context: &'static str| -> Result<Vec<f64>, InklingCompilerError> {
+            let b = Mat::from_fn(rhs.len(), 1, |i, _| rhs[i]);
+            let sol = gram_lu.solve(&b);
+            let mut out = Vec::with_capacity(sol.nrows());
+            for i in 0..sol.nrows() {
+                let v = sol[(i, 0)];
+                if !v.is_finite() {
+                    return Err(InklingCompilerError::LinearSolveFailed { context });
+                }
+                out.push(v);
+            }
+            Ok(out)
+        };
+    let pos_ceil = pos_target.max(diode::MAX_ZENER_FISHER_GATE_POS);
+    let max_polish_iters = (4 * r).clamp(64, 2048);
+    for _ in 0..max_polish_iters {
         let p_vals = matvec_faer(&zp, &theta);
         let n_vals = matvec_faer(&zn_all, &theta);
         let (mut worst_p_def, mut p_idx) = (0.0_f64, 0usize);
+        let (mut worst_p_exc, mut p_exc_idx) = (0.0_f64, 0usize);
         for (i, &pv) in p_vals.iter().enumerate() {
-            let def = (min_floor + 0.1) - pv;
+            let def = (min_floor + 0.08) - pv;
             if def > worst_p_def {
                 worst_p_def = def;
                 p_idx = i;
             }
+            let exc = pv - (pos_ceil - 0.05);
+            if exc > worst_p_exc {
+                worst_p_exc = exc;
+                p_exc_idx = i;
+            }
         }
         let (mut worst_n_exc, mut n_idx) = (0.0_f64, 0usize);
         for (i, &nv) in n_vals.iter().enumerate() {
-            let exc = nv - (neg_ceiling - 0.1);
+            let exc = nv - (neg_ceiling - 0.08);
             if exc > worst_n_exc {
                 worst_n_exc = exc;
                 n_idx = i;
             }
         }
-        if worst_p_def <= 0.0 && worst_n_exc <= 0.0 {
+        if worst_p_def <= 0.0 && worst_n_exc <= 0.0 && worst_p_exc <= 0.0 {
             break;
         }
-        if worst_p_def >= worst_n_exc {
+        if worst_p_def > 0.0 && worst_p_def >= worst_n_exc {
             let zv: Vec<f64> = (0..r).map(|j| zp[(p_idx, j)]).collect();
-            let sd = solve_linear_vec(&gram, &zv, "solve_shrinkage_fisher_gate::polish_pos")?;
+            let sd = solve_gram_vec(&zv, "solve_shrinkage_fisher_gate::polish_pos")?;
             let denom = dot_f64(&zv, &sd).max(1e-12);
             for j in 0..r {
                 theta[j] += (worst_p_def / denom) * sd[j];
             }
-        } else {
+        } else if worst_n_exc > 0.0 {
             let zv: Vec<f64> = (0..r).map(|j| zn_all[(n_idx, j)]).collect();
-            let sd = solve_linear_vec(&gram, &zv, "solve_shrinkage_fisher_gate::polish_neg")?;
+            let sd = solve_gram_vec(&zv, "solve_shrinkage_fisher_gate::polish_neg")?;
             let denom = dot_f64(&zv, &sd).max(1e-12);
             for j in 0..r {
                 theta[j] -= (worst_n_exc / denom) * sd[j];
             }
+        } else {
+            let zv: Vec<f64> = (0..r).map(|j| zp[(p_exc_idx, j)]).collect();
+            let sd = solve_gram_vec(&zv, "solve_shrinkage_fisher_gate::polish_pos_ceil")?;
+            let denom = dot_f64(&zv, &sd).max(1e-12);
+            for j in 0..r {
+                theta[j] -= (0.5 * worst_p_exc / denom) * sd[j];
+            }
         }
     }
 
-    let p_min_emp = matvec_faer(&zp, &theta)
-        .into_iter()
-        .fold(f64::INFINITY, f64::min);
+    let p_vals_emp = matvec_faer(&zp, &theta);
+    let p_min_emp = p_vals_emp.iter().copied().fold(f64::INFINITY, f64::min);
+    let p_max_emp = p_vals_emp.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let n_max_emp = matvec_faer(&zn_all, &theta)
         .into_iter()
         .fold(f64::NEG_INFINITY, f64::max);
     if (p_min_emp < min_floor || n_max_emp > neg_ceiling) && p_min_emp > 1e-4 && n_max_emp < -1e-4 {
-        let scale = 1.0_f64
+        let raw_scale = 1.0_f64
             .max(min_floor / p_min_emp)
             .max(neg_ceiling.abs() / n_max_emp.abs());
+        let max_safe_scale = if p_max_emp > 1e-4 {
+            (pos_ceil / p_max_emp).max(1.0)
+        } else {
+            raw_scale
+        };
+        let scale = raw_scale.min(max_safe_scale);
         for t in &mut theta {
             *t *= scale;
         }

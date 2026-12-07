@@ -12,10 +12,13 @@
 //!
 //! while **strictly skipping** the `25 GB` 3D MoE `experts` tensors and dense attention projections.
 
-use super::alcove::{InklingAlcovePayload, InklingDormantAlcoveSpec};
+use super::alcove::{
+    dequantize_mxfp8_alcove_payload_cols, is_mxfp8_expert_layer, roundtrip_mxfp8_1x32_row_f32,
+    InklingAlcovePayload, InklingDormantAlcoveSpec,
+};
 use super::jacobian::{
-    collect_causal_downstream_queries, compute_sconv_wake_profile, InklingReaderQueryBank,
-    ShortConvWeights,
+    collect_causal_downstream_queries, compute_sconv_wake_profile, site_feeds_cross_loop_messages,
+    InklingReaderQueryBank, ShortConvWeights,
 };
 use super::router_and_diode::{
     audit_router_bias_candidate, kth_largest, simulate_inkling_topk_router, RouterBiasAudit,

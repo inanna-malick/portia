@@ -3,7 +3,7 @@ use crate::{
     collect_causal_downstream_queries, d1_visit_step_to_site_and_disposition,
     merge_outlier_coords_with_empirical,
     recipe::{fit_margin_deficit_slot, MarginDeficitFit, MarginDeficitSolution},
-    HydratedInklingSkeleton, InklingCompilerError,
+    site_feeds_cross_loop_messages, HydratedInklingSkeleton, InklingCompilerError,
 };
 use portia_arch::wire::{
     fitting::{
@@ -183,7 +183,7 @@ fn fit_receiver(
             collect_causal_downstream_queries(
                 &s.reader_query_bank,
                 site,
-                disposition.pass_scale() == crate::PASS_SCALE_TELEGRAPH_P12,
+                site_feeds_cross_loop_messages(s.topology, site),
             )
         })
         .transpose()?

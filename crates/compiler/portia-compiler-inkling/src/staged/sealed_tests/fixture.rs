@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use crate::{
     HydratedInklingSkeleton, InklingCheckpointConfig, InklingReaderQueryBank, ShortConvWeights,
-    SkeletonKeyLayout, SkeletonVocabMetadata, UPSTREAM_QUIET_ALCOVES,
+    SkeletonKeyLayout, SkeletonVocabMetadata, RUNG1_MXFP8_QUIET_ALCOVES,
 };
 use portia_core::coords::RecurrentLoopTopology;
 use portia_numerics::StateMatrix;
@@ -22,7 +22,7 @@ fn matrix(rows: Vec<Vec<f64>>) -> StateMatrix {
 pub(super) fn skeleton() -> HydratedInklingSkeleton {
     let config = InklingCheckpointConfig {
         hidden_size: D,
-        moe_intermediate_size: 8,
+        moe_intermediate_size: 32,
         ..Default::default()
     };
     let topology = RecurrentLoopTopology::INKLING_2_MINI_3PASS;
@@ -59,7 +59,7 @@ pub(super) fn skeleton() -> HydratedInklingSkeleton {
         .clone()
         .map(|layer| {
             let mut bias = vec![-0.02; config.n_routed_experts];
-            for room in UPSTREAM_QUIET_ALCOVES {
+            for room in RUNG1_MXFP8_QUIET_ALCOVES {
                 if room.layer_index().get() == layer {
                     bias[room.expert_index().as_usize()] = -0.45;
                 }

@@ -352,7 +352,8 @@ pub(crate) use static_router::{
 mod diode;
 pub use diode::{
     compile_inkling_zener_diode_slot, CompiledInklingSlot, CompiledInklingSlotBundle, DiodeTargets,
-    Gate1SlotDiagnostics,
+    Gate1SlotDiagnostics, DEFAULT_ZENER_FISHER_GATE_POS, MAX_ZENER_FISHER_GATE_POS,
+    MIN_ZENER_FISHER_GATE_POS,
 };
 use diode::{eval_patch_bank, fit_subcone_bank};
 

@@ -1,12 +1,13 @@
-//! Globally quiet native MoE alcove compiler (`UPSTREAM_QUIET_ALCOVES`: `L20.e33`, `L21.e8`,
-//! `L22.e113`, `L18.{e4, e78}`, plus explicit `L23.{4, 39, 56, 122}` Law-7 Biorthogonal Quartet)
-//! and `CW-2/CW-3` geodesic `L23` copy-head anti-tilt (`L23.self_attn.sink_proj` + `o_proj.gate_proj`)
-//! with zero-widening in-place `.safetensors` export (`CLEAN_WINS_LEDGER.md`, `Plates 36–41`).
+//! Globally quiet native MoE alcove compiler (`RUNG1_MXFP8_QUIET_ALCOVES`: `L20.e33`, `L21.e8`,
+//! `L22.e113` on `MXFP8` Coda layers `L20..22`, rejecting `4`-bit `NVFP4` `L0..19` up front, plus
+//! explicit `L23.{4, 39, 56, 122}` Law-7 Biorthogonal Quartet) and `CW-2/CW-3` geodesic `L23`
+//! copy-head anti-tilt (`L23.self_attn.sink_proj` + `o_proj.gate_proj`) with zero-widening in-place
+//! `.safetensors` export (`CLEAN_WINS_LEDGER.md`, `Plates 36–41`).
 
 use super::jacobian::{
     collect_causal_downstream_queries, merge_outlier_coords_with_empirical,
-    project_orthogonal_two_pass, sigmoid_f64, softcapped_swiglu, InklingReaderQueryBank,
-    ShortConvWeights, MIN_STATIC_SCONV_CURSOR_GAIN,
+    project_orthogonal_two_pass, sigmoid_f64, site_feeds_cross_loop_messages, softcapped_swiglu,
+    InklingReaderQueryBank, ShortConvWeights, MIN_STATIC_SCONV_CURSOR_GAIN,
 };
 use super::router_and_diode::{
     effective_bg_logit_ceiling_against_tau8, kth_largest, select_strict_open_window_bias,
@@ -37,7 +38,7 @@ const fn const_core_expert(idx: u8) -> ExpertIndex {
 
 /// Canonical `L23` expert indices for the Law-7 Biorthogonal Quartet (`[4, 39, 56, 122]`).
 /// Warning (`Plate 38A`): these `L23` experts fire `40%-91%` in Warm Conversation and Literary prose;
-/// default behavioral alcove compilation uses [`DEFAULT_BEHAVIORAL_QUIET_ALCOVES`] (`UPSTREAM_QUIET_ALCOVES`).
+/// default behavioral alcove compilation uses [`DEFAULT_BEHAVIORAL_QUIET_ALCOVES`] (`RUNG1_MXFP8_QUIET_ALCOVES`).
 pub const L23_LAW7_QUARTET_EXPERT_INDICES: [ExpertIndex; 4] = [
     const_core_expert(4),
     const_core_expert(39),
@@ -45,9 +46,17 @@ pub const L23_LAW7_QUARTET_EXPERT_INDICES: [ExpertIndex; 4] = [
     const_core_expert(122),
 ];
 
-/// Default globally quiet behavioral alcoves (`L20.e33`, `L21.e8`, `L18.e4`, `L18.e78`, `L22.e113` —
-/// `0.0%-2.2%` duty across all 10 human & coding habitats, `Plate 38A`).
-pub const DEFAULT_BEHAVIORAL_QUIET_ALCOVES: [VerifiedQuietAlcove; 5] = UPSTREAM_QUIET_ALCOVES;
+/// Rung-1 `MXFP8`-capable globally quiet Coda behavioral alcoves (`L20.e33`, `L21.e8`, `L22.e113` —
+/// `0.0%-2.2%` duty across all 10 human & coding habitats, `Plate 38A`), excluding `4`-bit `NVFP4`
+/// layers `L0..19` (`L18.{e4, e78}`) up front before export.
+pub const RUNG1_MXFP8_QUIET_ALCOVES: [VerifiedQuietAlcove; 3] = [
+    VerifiedQuietAlcove::L20Expert33,
+    VerifiedQuietAlcove::L21Expert8,
+    VerifiedQuietAlcove::L22Expert113,
+];
+
+/// Default globally quiet behavioral alcoves (`L20.e33`, `L21.e8`, `L22.e113` on `MXFP8` Coda layers `L20..22`).
+pub const DEFAULT_BEHAVIORAL_QUIET_ALCOVES: [VerifiedQuietAlcove; 3] = RUNG1_MXFP8_QUIET_ALCOVES;
 
 /// `L23` Self-Ventriloquism copy heads (`{H1, H3, H9, H12, H13}`) suppressed via small-angle (`1.5°-3.1°`)
 /// geodesic $SO(d)$ rotation across `sink_proj` and `o_proj.gate_proj` (`CW-2/CW-3`).
@@ -63,15 +72,15 @@ pub const MAX_L23_GEODESIC_ANGLE_DEG: f64 = 3.1;
 /// Default geodesic anti-tilt rotation angle in degrees (`2.25°` inside `[1.5°, 3.1°]`).
 pub const DEFAULT_L23_GEODESIC_ANGLE_DEG: f64 = 2.25;
 
-/// `Plate 38A` ecological habitat guard preventing accidental overwrites of high-duty `L23`
-/// Warm-Conversation / Literary experts (`L23.{4, 39, 56, 122}` fire `40%-91%` in human prose).
+/// `Plate 38A` ecological & `MXFP8` habitat guard preventing accidental overwrites of `NVFP4` (`L0..19`)
+/// or high-duty `L23` Warm-Conversation / Literary experts (`L23.{4, 39, 56, 122}` fire `40%-91%` in human prose).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AlcoveHabitatPolicy {
-    /// Permit only verified upstream quiet alcoves (`L18.{4, 78}`, `L20.e33`, `L21.e8`, `L22.e113`).
+    /// Permit only verified `MXFP8` Coda quiet alcoves (`L20.e33`, `L21.e8`, `L22.e113`).
     #[default]
     UpstreamQuietOnly,
-    /// Explicitly opt in to `L23.{4, 39, 56, 122}` in-place alcove replacement.
+    /// Explicitly opt in to `L23.{4, 39, 56, 122}` in-place alcove replacement (`L >= 20`).
     ExplicitAllowHighDutyL23,
 }
 
@@ -86,6 +95,9 @@ pub struct AlcoveRoomObligation {
     pub diode: DiodeTargets,
     pub dynamic_outlier_k: Option<usize>,
     pub post_conv_calibrated: bool,
+    pub mxfp8_sconv_gains: Option<Vec<f64>>,
+    pub mxfp8_causal_reader_queries: Vec<Vec<f64>>,
+    pub mxfp8_protected_unembed_rows: Option<StateMatrix>,
 }
 
 impl AlcoveRoomObligation {
@@ -105,6 +117,9 @@ impl AlcoveRoomObligation {
             diode: DiodeTargets::default(),
             dynamic_outlier_k: Some(12),
             post_conv_calibrated: true,
+            mxfp8_sconv_gains: None,
+            mxfp8_causal_reader_queries: Vec::new(),
+            mxfp8_protected_unembed_rows: None,
         }
     }
 
@@ -150,6 +165,13 @@ pub struct CompiledBiorthogonalLayerAlcoves {
     pub patched_router_bias: Vec<f64>,
 }
 
+mod mxfp8;
+pub use mxfp8::{
+    dequantize_mxfp8_alcove_payload_cols, extract_skeleton_protected_unembed_rows,
+    is_mxfp8_expert_layer, is_nvfp4_expert_layer, mxfp8_dequant_nullspace_tol,
+    quantize_and_polish_mxfp8_w2, roundtrip_mxfp8_1x32_row_f32, Mxfp8W2PolishReceipt,
+    DEFAULT_MXFP8_W2_POLISH_SWEEPS, INKLING_MXFP8_CODA_END_LAYER, INKLING_MXFP8_EXPERT_START_LAYER,
+};
 mod router;
 use router::compile_in_place_alcove_router_row;
 mod biorthogonal;

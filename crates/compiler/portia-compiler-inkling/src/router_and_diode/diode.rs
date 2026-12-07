@@ -1,6 +1,16 @@
 use super::*;
 
-/// Operating targets and Gate-1 CV bounds for `SoftcappedSwiGLU` Zener diodes (`g_pos >= +5.8`, `g_neg <= -8.5`).
+/// Minimum `gate_pos` target inside `Inkling`'s Zener softcap Fisher sensitivity window (`[0.8, 4.2]`).
+pub const MIN_ZENER_FISHER_GATE_POS: f64 = 0.8;
+
+/// Maximum `gate_pos` target inside `Inkling`'s Zener softcap Fisher sensitivity window (`[0.8, 4.2]`),
+/// avoiding the `195x` Fisher-information collapse at saturated `g >= 8.0`.
+pub const MAX_ZENER_FISHER_GATE_POS: f64 = 4.2;
+
+/// Default `gate_pos` / `active_gate` target (`3.4` inside `[0.8, 4.2]`) for `SoftcappedSwiGLU` Zener diodes.
+pub const DEFAULT_ZENER_FISHER_GATE_POS: f64 = 3.4;
+
+/// Operating targets and Gate-1 CV bounds for `SoftcappedSwiGLU` Zener diodes (`g_pos in [0.8, 4.2]`, default `3.4`, `g_neg <= -8.5`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DiodeTargets {
     pub gate_pos: f64,
@@ -17,13 +27,13 @@ pub struct DiodeTargets {
 impl Default for DiodeTargets {
     fn default() -> Self {
         Self {
-            gate_pos: 7.0,
+            gate_pos: DEFAULT_ZENER_FISHER_GATE_POS,
             gate_neg: -8.5,
             up_pos: 1.0,
             max_subcones: 3,
             min_internal_cos: 0.92,
             max_bg_abs_act: 0.02,
-            min_pos_gate_cv: 1.5,
+            min_pos_gate_cv: MIN_ZENER_FISHER_GATE_POS,
             gate_softcap: INKLING_GATE_SOFTCAP,
             up_softcap: INKLING_UP_SOFTCAP,
         }
@@ -32,10 +42,38 @@ impl Default for DiodeTargets {
 
 impl DiodeTargets {
     pub fn verify(&self) -> Result<(), InklingCompilerError> {
-        if self.gate_pos <= 1.5 {
+        if !self.gate_pos.is_finite()
+            || !self.gate_neg.is_finite()
+            || !self.up_pos.is_finite()
+            || !self.min_internal_cos.is_finite()
+            || !self.max_bg_abs_act.is_finite()
+            || !self.min_pos_gate_cv.is_finite()
+            || !self.gate_softcap.is_finite()
+            || !self.up_softcap.is_finite()
+        {
             return Err(InklingCompilerError::InvalidSpec {
                 context: "DiodeTargets",
-                reason: format!("gate_pos ({}) must exceed +1.5", self.gate_pos),
+                reason: "all DiodeTargets scalar parameters must be finite".to_string(),
+            });
+        }
+        if self.gate_softcap > 0.0
+            && !(MIN_ZENER_FISHER_GATE_POS..=MAX_ZENER_FISHER_GATE_POS).contains(&self.gate_pos)
+        {
+            return Err(InklingCompilerError::InvalidSpec {
+                context: "DiodeTargets",
+                reason: format!(
+                    "gate_pos ({}) must lie within Zener softcap Fisher window [{MIN_ZENER_FISHER_GATE_POS}, {MAX_ZENER_FISHER_GATE_POS}] while gate_softcap ({}) > 0",
+                    self.gate_pos, self.gate_softcap
+                ),
+            });
+        }
+        if self.gate_pos < MIN_ZENER_FISHER_GATE_POS {
+            return Err(InklingCompilerError::InvalidSpec {
+                context: "DiodeTargets",
+                reason: format!(
+                    "gate_pos ({}) must be >= {MIN_ZENER_FISHER_GATE_POS}",
+                    self.gate_pos
+                ),
             });
         }
         if self.gate_neg > -6.0 {
@@ -52,10 +90,14 @@ impl DiodeTargets {
             || self.max_bg_abs_act <= 0.0
             || self.gate_softcap <= 0.0
             || self.up_softcap <= 0.0
+            || self.up_pos <= 0.0
+            || self.up_pos >= self.up_softcap
+            || self.min_pos_gate_cv <= 0.0
+            || self.min_pos_gate_cv > self.gate_pos
         {
             return Err(InklingCompilerError::InvalidSpec {
                 context: "DiodeTargets",
-                reason: "invalid subcone or softcap bounds".to_string(),
+                reason: "invalid subcone, positive up/CV, or softcap bounds".to_string(),
             });
         }
         Ok(())
@@ -379,7 +421,16 @@ pub fn compile_inkling_zener_diode_slot(
                 diode.up_softcap,
             );
         }
-        let mean_act = (act_sum / (xp_sub.nrows() as f64)).max(1e-4);
+        let raw_mean_act = act_sum / (xp_sub.nrows() as f64);
+        if !raw_mean_act.is_finite() || raw_mean_act <= 1e-6 {
+            return Err(InklingCompilerError::InvalidSpec {
+                context: "compile_inkling_zener_diode_slot",
+                reason: format!(
+                    "subcone {sc_idx} of {obligation_id:?} produced non-positive mean Zener activation ({raw_mean_act}); co-directional monotonic activation required"
+                ),
+            });
+        }
+        let mean_act = raw_mean_act;
         let route_w = sc_router.map_or(1.0, |rr| rr.mean_pos_route_weight);
         let wd_scale = 1.0 / (mean_act * route_w);
 

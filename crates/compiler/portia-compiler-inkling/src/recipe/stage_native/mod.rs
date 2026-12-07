@@ -167,9 +167,20 @@ fn fit_stage_quiet(
     negative: &BTreeMap<usize, StateMatrix>,
     background: &BTreeMap<usize, StateMatrix>,
 ) -> Result<Vec<crate::alcove::CompiledBiorthogonalLayerAlcoves>, InklingCompilerError> {
+    let protected_unembed = extract_skeleton_protected_unembed_rows(skeleton);
+    let enriched_rooms: Vec<QuietAlcoveObligation> = rooms
+        .iter()
+        .cloned()
+        .map(|mut qob| {
+            if qob.room.mxfp8_protected_unembed_rows.is_none() {
+                qob.room.mxfp8_protected_unembed_rows = protected_unembed.clone();
+            }
+            qob
+        })
+        .collect();
     let compiled = compile_upstream_quiet_alcoves(
         skeleton.config.moe_intermediate_size,
-        rooms,
+        &enriched_rooms,
         negative,
         background,
         &skeleton.routers,
@@ -293,6 +304,11 @@ pub fn fit_native_stage(
                 .step_to_site(stage.visit_step)
                 .ok_or_else(|| invalid("invalid quiet alcove visit"))?;
             let layer = site.layer.get();
+            if is_nvfp4_expert_layer(layer) {
+                return Err(invalid(format!(
+                    "quiet alcove Fit rejects packed 4-bit NVFP4 layer {layer} (< {INKLING_MXFP8_EXPERT_START_LAYER}); target MXFP8 Coda layers L20..22"
+                )));
+            }
             let mut groups: BTreeMap<VerifiedQuietAlcove, Vec<FitRow<'_>>> = BTreeMap::new();
             let mut negative = Vec::new();
             let mut background = Vec::new();
@@ -303,7 +319,7 @@ pub fn fit_native_stage(
                 match h.pivot {
                     Pivot::QuietAlcove(room)
                         if room.layer_index().get() == layer
-                            && UPSTREAM_QUIET_ALCOVES.contains(&room) =>
+                            && RUNG1_MXFP8_QUIET_ALCOVES.contains(&room) =>
                     {
                         if o.margin < knobs.target_margin {
                             groups.entry(room).or_default().push((h, o));

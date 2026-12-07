@@ -52,7 +52,10 @@ impl SkeletonSurgerySpec {
     ) -> Result<Self, InklingCompilerError> {
         let mut sites = Vec::with_capacity(alcoves.len());
         for a in alcoves {
-            let site = LoopSiteCoord::new(LayerIndex::new(a.layer_index.get()), VisitIndex::new(0));
+            let layer_idx = a.layer_index.get();
+            let site = LoopSiteCoord::new(LayerIndex::new(layer_idx), VisitIndex::new(0));
+            let include_cross_loop_messages =
+                site_feeds_cross_loop_messages(RecurrentLoopTopology::INKLING_2_MINI_3PASS, site);
             let r_row: Vec<f64> = a.router_row.iter().map(|&v| f64::from(v)).collect();
             let r_bias = f64::from(a.router_bias);
             match &a.payload {
@@ -61,17 +64,32 @@ impl SkeletonSurgerySpec {
                     w_up,
                     w_down,
                 } => {
+                    let d = w_gate.len();
+                    let (wg, wu, wd) = if is_mxfp8_expert_layer(layer_idx) && d > 0 {
+                        let (mut g_c, mut u_c, mut d_c) = dequantize_mxfp8_alcove_payload_cols(
+                            &a.payload,
+                            d,
+                            crate::INKLING_MOE_INTERMEDIATE_SIZE,
+                        )?;
+                        (g_c.remove(0), u_c.remove(0), d_c.remove(0))
+                    } else {
+                        (
+                            w_gate.iter().map(|&v| f64::from(v)).collect(),
+                            w_up.iter().map(|&v| f64::from(v)).collect(),
+                            w_down.iter().map(|&v| f64::from(v)).collect(),
+                        )
+                    };
                     sites.push(SkeletonSiteAuditSpec {
                         label: format!("L{}.e{}", a.layer_index, a.expert_index),
                         site,
                         replaced_expert_index: Some(a.expert_index.as_usize()),
                         router_row: Some(r_row),
                         router_bias: Some(r_bias),
-                        w_gate: w_gate.iter().map(|&v| f64::from(v)).collect(),
-                        w_up: w_up.iter().map(|&v| f64::from(v)).collect(),
-                        w_down: w_down.iter().map(|&v| f64::from(v)).collect(),
+                        w_gate: wg,
+                        w_up: wu,
+                        w_down: wd,
                         post_conv_calibrated: false,
-                        include_cross_loop_messages: false,
+                        include_cross_loop_messages,
                         x_pos_rows: None,
                         x_bg_rows: None,
                     });
@@ -90,18 +108,32 @@ impl SkeletonSurgerySpec {
                         });
                     }
                     let d = w_gate.len() / s_cnt;
+                    let mxfp8_cols = if is_mxfp8_expert_layer(layer_idx) && d > 0 {
+                        Some(dequantize_mxfp8_alcove_payload_cols(
+                            &a.payload,
+                            d,
+                            crate::INKLING_MOE_INTERMEDIATE_SIZE.max(s_cnt),
+                        )?)
+                    } else {
+                        None
+                    };
                     for s in 0..s_cnt {
-                        let wg_s: Vec<f64> = w_gate[s * d..(s + 1) * d]
-                            .iter()
-                            .map(|&v| f64::from(v))
-                            .collect();
-                        let wu_s: Vec<f64> = w_up[s * d..(s + 1) * d]
-                            .iter()
-                            .map(|&v| f64::from(v))
-                            .collect();
-                        let wd_s: Vec<f64> = (0..d)
-                            .map(|r| f64::from(w_down[r * s_cnt + s]))
-                            .collect();
+                        let (wg_s, wu_s, wd_s) = if let Some((ref g_c, ref u_c, ref d_c)) = mxfp8_cols {
+                            (g_c[s].clone(), u_c[s].clone(), d_c[s].clone())
+                        } else {
+                            let wg_s: Vec<f64> = w_gate[s * d..(s + 1) * d]
+                                .iter()
+                                .map(|&v| f64::from(v))
+                                .collect();
+                            let wu_s: Vec<f64> = w_up[s * d..(s + 1) * d]
+                                .iter()
+                                .map(|&v| f64::from(v))
+                                .collect();
+                            let wd_s: Vec<f64> = (0..d)
+                                .map(|r| f64::from(w_down[r * s_cnt + s]))
+                                .collect();
+                            (wg_s, wu_s, wd_s)
+                        };
                         sites.push(SkeletonSiteAuditSpec {
                             label: format!("L{}.e{}[{}]", a.layer_index, a.expert_index, s),
                             site,
@@ -112,7 +144,7 @@ impl SkeletonSurgerySpec {
                             w_up: wu_s,
                             w_down: wd_s,
                             post_conv_calibrated: false,
-                            include_cross_loop_messages: false,
+                            include_cross_loop_messages,
                             x_pos_rows: None,
                             x_bg_rows: None,
                         });
@@ -136,6 +168,10 @@ impl SkeletonSurgerySpec {
         let mut sites = Vec::new();
         for (bank_key, smap) in &manifest.banks {
             for (&site, entries) in smap {
+                let include_cross_loop_messages = site_feeds_cross_loop_messages(
+                    RecurrentLoopTopology::INKLING_2_MINI_3PASS,
+                    site,
+                );
                 for entry in entries {
                     let span = entry.w_gate.len();
                     for s in 0..span {
@@ -163,7 +199,7 @@ impl SkeletonSurgerySpec {
                             w_up: wu_s,
                             w_down: wd_s,
                             post_conv_calibrated: entry.post_conv_calibrated,
-                            include_cross_loop_messages: false,
+                            include_cross_loop_messages,
                             x_pos_rows: None,
                             x_bg_rows: None,
                         });
@@ -188,6 +224,8 @@ impl SkeletonSurgerySpec {
         let mut sites = Vec::new();
         for exp in &plan.appended_experts {
             let site = LoopSiteCoord::new(exp.layer_idx, VisitIndex::new(0));
+            let include_cross_loop_messages =
+                site_feeds_cross_loop_messages(RecurrentLoopTopology::INKLING_2_MINI_3PASS, site);
             let r_row: Vec<f64> = exp.router_weight.iter().map(|&v| f64::from(v)).collect();
             let r_bias = f64::from(exp.router_bias);
             for slot in &exp.slots {
@@ -201,7 +239,7 @@ impl SkeletonSurgerySpec {
                     w_up: slot.w_up.iter().map(|&v| f64::from(v)).collect(),
                     w_down: slot.w_down.iter().map(|&v| f64::from(v)).collect(),
                     post_conv_calibrated: slot.post_conv_calibrated,
-                    include_cross_loop_messages: false,
+                    include_cross_loop_messages,
                     x_pos_rows: None,
                     x_bg_rows: None,
                 });
@@ -364,6 +402,32 @@ pub fn simulate_surgery_against_skeleton(
             }
         })?;
 
+        // On `MXFP8` Coda MoE layers (`L20..22`, static/native MoE weights where `post_conv_calibrated == false`),
+        // evaluate all nullspace, ShortConv, and outlier guards on the exact dequantized `1x32` `MXFP8` weights
+        // matching `Inkling2LoopDequantizeExperts`:
+        let eval_w_down: Vec<f64> = if !item.post_conv_calibrated && is_mxfp8_expert_layer(layer_idx)
+        {
+            let _wg_deq = roundtrip_mxfp8_1x32_row_f32(
+                &item.w_gate.iter().map(|&v| v as f32).collect::<Vec<_>>(),
+                "simulate_surgery_against_skeleton::mxfp8_w_gate",
+            )?;
+            let _wu_deq = roundtrip_mxfp8_1x32_row_f32(
+                &item.w_up.iter().map(|&v| v as f32).collect::<Vec<_>>(),
+                "simulate_surgery_against_skeleton::mxfp8_w_up",
+            )?;
+            let mut deq_wd = Vec::with_capacity(d);
+            for &wd_r in &item.w_down {
+                let row_deq = roundtrip_mxfp8_1x32_row_f32(
+                    &[wd_r as f32],
+                    "simulate_surgery_against_skeleton::mxfp8_w_down",
+                )?;
+                deq_wd.push(f64::from(row_deq[0]));
+            }
+            deq_wd
+        } else {
+            item.w_down.clone()
+        };
+
         // 1. ShortConv cursor precompensation & 3-token causal wake audit:
         let mut min_abs_cursor_gain = f64::INFINITY;
         let mut min_active_abs_cursor_gain = f64::INFINITY;
@@ -373,9 +437,9 @@ pub fn simulate_surgery_against_skeleton(
             let cursor_gain = sconv.sconv_scale * one_plus_w0;
             min_abs_cursor_gain = min_abs_cursor_gain.min(cursor_gain.abs());
             if item.post_conv_calibrated {
-                effective_delta.push(item.w_down[i]);
+                effective_delta.push(eval_w_down[i]);
             } else {
-                let wd_i = item.w_down[i];
+                let wd_i = eval_w_down[i];
                 if wd_i.abs() > 1e-12 {
                     if one_plus_w0.abs() < 1e-6 {
                         return Err(InklingCompilerError::SingularShortConvTap {
@@ -392,11 +456,11 @@ pub fn simulate_surgery_against_skeleton(
             }
         }
         let step_l2 = l2_norm(&effective_delta);
-        let wd_l2 = l2_norm(&item.w_down);
+        let wd_l2 = l2_norm(&eval_w_down);
         let (wake_lags, wake_l2_bound) = if item.post_conv_calibrated {
             ([0.0, 0.0, 0.0], 0.0)
         } else {
-            compute_sconv_wake_profile(&item.w_down, sconv)
+            compute_sconv_wake_profile(&eval_w_down, sconv)
         };
         let sconv_precomp_passed = if item.post_conv_calibrated {
             wd_l2 <= 1e-15 || step_l2 > 1e-15
@@ -404,11 +468,13 @@ pub fn simulate_surgery_against_skeleton(
             wd_l2 <= 1e-12 || (min_active_abs_cursor_gain >= 1e-6 && step_l2 > 1e-15)
         };
 
-        // 2. Causal BlockAttnRes reader & empirical outlier nullspace audit:
+        // 2. Causal BlockAttnRes + pass-aware MessageAttnRes (`visit_idx < 30`) & empirical outlier nullspace audit:
+        let include_cross_loop = item.include_cross_loop_messages
+            || site_feeds_cross_loop_messages(skeleton.topology, item.site);
         let causal_q = collect_causal_downstream_queries(
             &skeleton.reader_query_bank,
             item.site,
-            item.include_cross_loop_messages,
+            include_cross_loop,
         )?;
         let mut max_reader_cos = 0.0_f64;
         let mut max_reader_dot = 0.0_f64;
@@ -430,7 +496,7 @@ pub fn simulate_surgery_against_skeleton(
         for &c in crate::empirical_outlier_coords_for_dim(d) {
             max_outlier_abs = max_outlier_abs
                 .max(effective_delta[c].abs())
-                .max(item.w_down[c].abs());
+                .max(eval_w_down[c].abs());
         }
         let causal_nullspace_passed =
             max_reader_cos <= spec.nullspace_tol && max_outlier_abs <= spec.nullspace_tol;

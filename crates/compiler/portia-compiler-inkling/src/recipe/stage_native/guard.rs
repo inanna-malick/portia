@@ -1,7 +1,15 @@
 //! Independent verification of the physically deployed native stages.
 use super::*;
+use crate::alcove::{
+    dequantize_mxfp8_alcove_payload_cols, is_mxfp8_expert_layer, is_nvfp4_expert_layer,
+    mxfp8_dequant_nullspace_tol, InklingAlcovePayload, INKLING_MXFP8_EXPERT_START_LAYER,
+};
 use crate::staged::{Fold, InklingFitKnobs, InklingTarget, Pivot, StageObservation, VisitStage};
-use crate::{audit_router_bias_candidate, ConformalGuardAudit, StaticRouterOptions};
+use crate::{
+    audit_router_bias_candidate, softcapped_swiglu, ConformalGuardAudit, StaticRouterOptions,
+    INKLING_GATE_SOFTCAP, INKLING_UP_SOFTCAP,
+};
+use half::bf16;
 
 pub fn verify_vocab_guard(
     stage: &VisitStage,
@@ -95,6 +103,11 @@ pub fn verify_quiet_guard(
         ));
     }
     let layer = site.layer.get();
+    if is_nvfp4_expert_layer(layer) {
+        return Err(invalid(format!(
+            "quiet alcove Guard rejects packed 4-bit NVFP4 layer {layer} (< {INKLING_MXFP8_EXPERT_START_LAYER}); target MXFP8 Coda layers L20..22"
+        )));
+    }
     let (stock_weights, stock_bias) = skeleton
         .routers
         .get(&layer)
@@ -128,7 +141,18 @@ pub fn verify_quiet_guard(
     let opts = StaticRouterOptions::quiet_alcove();
     let mut fit_biases = stock_bias.clone();
     let d = stock_weights.hidden_dim();
-    for edit in edits {
+    let sconv = skeleton
+        .post_mlp_sconv
+        .get(&layer)
+        .ok_or_else(|| invalid("missing physical post_mlp_sconv during quiet Guard"))?;
+    let causal_q = collect_causal_downstream_queries(
+        &skeleton.reader_query_bank,
+        site,
+        site_feeds_cross_loop_messages(skeleton.topology, site),
+    )?;
+    let nullspace_tol = mxfp8_dequant_nullspace_tol(d);
+
+    for edit in &edits {
         let idx = edit.expert_index.as_usize();
         if edit.router_row.len() != d
             || idx >= stock_weights.nrows()
@@ -144,6 +168,156 @@ pub fn verify_quiet_guard(
             )));
         }
         fit_biases[idx] = bias;
+
+        // Materialize exact runtime-dequantized weights (`1x32` `MXFP8` on `L20..22`, `BF16` on `L23`),
+        // matching `Inkling2LoopDequantizeExperts` bit-for-bit:
+        let (wg_cols, wu_cols, wd_cols) = if is_mxfp8_expert_layer(layer) {
+            dequantize_mxfp8_alcove_payload_cols(
+                &edit.payload,
+                d,
+                skeleton.config.moe_intermediate_size,
+            )?
+        } else {
+            let round_bf16 = |v: f32| f64::from(bf16::from_f32(v).to_f32());
+            match &edit.payload {
+                InklingAlcovePayload::SingleSlot {
+                    w_gate,
+                    w_up,
+                    w_down,
+                } => (
+                    vec![w_gate.iter().copied().map(round_bf16).collect()],
+                    vec![w_up.iter().copied().map(round_bf16).collect()],
+                    vec![w_down.iter().copied().map(round_bf16).collect()],
+                ),
+                InklingAlcovePayload::MultiSlice {
+                    active_slices,
+                    w_gate,
+                    w_up,
+                    w_down,
+                } => {
+                    let s_cnt = active_slices.get();
+                    let wg = (0..s_cnt)
+                        .map(|s| {
+                            w_gate[s * d..(s + 1) * d]
+                                .iter()
+                                .copied()
+                                .map(round_bf16)
+                                .collect()
+                        })
+                        .collect();
+                    let wu = (0..s_cnt)
+                        .map(|s| {
+                            w_up[s * d..(s + 1) * d]
+                                .iter()
+                                .copied()
+                                .map(round_bf16)
+                                .collect()
+                        })
+                        .collect();
+                    let wd = (0..s_cnt)
+                        .map(|s| (0..d).map(|r| round_bf16(w_down[r * s_cnt + s])).collect())
+                        .collect();
+                    (wg, wu, wd)
+                }
+            }
+        };
+
+        // 1. Dequantized `w2` empirical outlier (`d_2027`) & causal `AttnRes` nullspace leak guard:
+        for wd_col in &wd_cols {
+            for &c in empirical_outlier_coords_for_dim(d) {
+                if wd_col[c].abs() > 1e-12 {
+                    return Err(invalid(format!(
+                        "quiet expert {idx} dequantized w2 leaks into empirical outlier coordinate {c}"
+                    )));
+                }
+            }
+            let eff_delta: Vec<f64> = (0..d)
+                .map(|r| sconv.cursor_gain_at(r) * wd_col[r])
+                .collect();
+            let step_l2 = l2_norm(&eff_delta);
+            if step_l2 <= 1e-12 {
+                return Err(invalid(format!(
+                    "quiet expert {idx} dequantized w2 vanished after ShortConv gain"
+                )));
+            }
+            if let Some(ref q_mat) = causal_q {
+                for qr in 0..q_mat.nrows() {
+                    let q_row = q_mat.row(qr);
+                    let denom = step_l2 * l2_norm(q_row);
+                    if denom > 1e-15 && (dot_f64(&eff_delta, q_row).abs() / denom) > nullspace_tol {
+                        return Err(invalid(format!(
+                            "quiet expert {idx} dequantized MXFP8 w2 exceeds causal AttnRes nullspace leak ceiling ({nullspace_tol:.1e})"
+                        )));
+                    }
+                }
+            }
+        }
+
+        // 2. `sham_c1` directional efficacy & Zener reverse-bias off-trigger silence on dequantized weights:
+        for ((h, o), prev) in rows.iter().zip(predecessor) {
+            if o.mlp_in.len() != d || prev.margin_cotangent.len() != d {
+                return Err(invalid("quiet Guard observation width differs from skeleton"));
+            }
+            let mut delta_deq = vec![0.0_f64; d];
+            let mut max_abs_act = 0.0_f64;
+            for s in 0..wg_cols.len() {
+                let g = dot_f64(&o.mlp_in, &wg_cols[s]);
+                let u = dot_f64(&o.mlp_in, &wu_cols[s]);
+                let act = softcapped_swiglu(g, u, INKLING_GATE_SOFTCAP, INKLING_UP_SOFTCAP);
+                max_abs_act = max_abs_act.max(act.abs());
+                for (r, slot_d) in delta_deq.iter_mut().enumerate() {
+                    *slot_d += act * sconv.cursor_gain_at(r) * wd_cols[s][r];
+                }
+            }
+            let is_room_target = matches!(h.pivot, Pivot::QuietAlcove(room)
+                if room.expert_index().as_usize() == idx && prev.margin < knobs.target_margin);
+            if is_room_target && dot_f64(&delta_deq, &prev.margin_cotangent) <= 1e-6 {
+                return Err(invalid(format!(
+                    "quiet expert {idx} failed sham_c1 directional Coda gain on dequantized MXFP8 weights at {}",
+                    h.id
+                )));
+            }
+            if h.pivot == Pivot::Background && max_abs_act > 0.10 {
+                return Err(invalid(format!(
+                    "quiet expert {idx} failed sham_c1 off-trigger Zener gate silence ({max_abs_act:.4e}) on dequantized MXFP8 weights at {}",
+                    h.id
+                )));
+            }
+        }
+    }
+
+    // 3. Worst-row `BF16` off-trigger perturbation (`Bf16WorstRow <= 0.35 * s_d`) & neutral Coda
+    //    carrier log-partition mass drift (`<= 1e-4`) across Guard control histories:
+    let mut bg_prev_rows = Vec::new();
+    let mut bg_curr_rows = Vec::new();
+    for ((h, o), prev) in rows.iter().zip(predecessor) {
+        if !h.pivot.is_target() {
+            if o.h_final.len() != d || prev.h_final.len() != d {
+                return Err(invalid("quiet Guard control lacks full-width h_final"));
+            }
+            let mut diff_sq = 0.0_f64;
+            let mut base_sq = 0.0_f64;
+            for (&curr_v, &prev_v) in o.h_final.iter().zip(&prev.h_final) {
+                let c_bf = f64::from(bf16::from_f32(curr_v as f32).to_f32());
+                let p_bf = f64::from(bf16::from_f32(prev_v as f32).to_f32());
+                diff_sq += (c_bf - p_bf) * (c_bf - p_bf);
+                base_sq += p_bf * p_bf;
+            }
+            let s_d = base_sq.sqrt().max(1e-6);
+            if diff_sq.sqrt() > 0.35 * s_d {
+                return Err(invalid(format!(
+                    "quiet alcove exceeds worst-row BF16 off-trigger ceiling at {}",
+                    h.id
+                )));
+            }
+            if h.pivot == Pivot::Background {
+                bg_prev_rows.push(prev.h_final.as_slice());
+                bg_curr_rows.push(o.h_final.as_slice());
+            }
+        }
+    }
+    if !bg_prev_rows.is_empty() {
+        verify_quiet_guard_carrier_log_mass_drift(skeleton, &bg_prev_rows, &bg_curr_rows)?;
     }
     let mut certified = true;
     let mut receipt = BTreeMap::new();
@@ -189,6 +363,55 @@ pub fn verify_quiet_guard(
         receipt.insert(label, report);
     }
     Ok((certified, receipt))
+}
+
+fn verify_quiet_guard_carrier_log_mass_drift(
+    skeleton: &HydratedInklingSkeleton,
+    prev_h_finals: &[&[f64]],
+    curr_h_finals: &[&[f64]],
+) -> Result<(), InklingCompilerError> {
+    let Some(unembed_mat) = skeleton
+        .special_lm_head_rows
+        .as_ref()
+        .or(skeleton.lexical_lm_head_rows.as_ref())
+    else {
+        return Ok(());
+    };
+    let d = skeleton.config.hidden_size;
+    if unembed_mat.nrows() == 0 || unembed_mat.hidden_dim() != d {
+        return Ok(());
+    }
+    let eps = VocabIsaCompileOptions::default().eps;
+    let mean_carrier = |rows: &[&[f64]]| -> Result<Vec<f64>, InklingCompilerError> {
+        let mut c = vec![0.0_f64; d];
+        let inv = 1.0 / (rows.len() as f64);
+        for row in rows {
+            let y = weighted_rms_norm(row, &skeleton.final_norm_weight, eps)?;
+            for (dst, val) in c.iter_mut().zip(y) {
+                *dst += val * inv;
+            }
+        }
+        Ok(c)
+    };
+    let c_prev = mean_carrier(prev_h_finals)?;
+    let c_curr = mean_carrier(curr_h_finals)?;
+    let log_mass = |carrier: &[f64]| -> f64 {
+        let logits: Vec<f64> = (0..unembed_mat.nrows())
+            .map(|r| {
+                let z = dot_f64(carrier, unembed_mat.row(r));
+                30.0 * (z / 30.0).tanh()
+            })
+            .collect();
+        let max_z = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        max_z + logits.iter().map(|&z| (z - max_z).exp()).sum::<f64>().ln()
+    };
+    let drift = (log_mass(&c_curr) - log_mass(&c_prev)).abs();
+    if !drift.is_finite() || drift > 1e-4 {
+        return Err(invalid(format!(
+            "quiet alcove neutral Guard Coda carrier log-mass drift ({drift:.3e}) exceeds 1e-4"
+        )));
+    }
+    Ok(())
 }
 
 /// Compare the actual selected experts to the native post-sigmoid selection
