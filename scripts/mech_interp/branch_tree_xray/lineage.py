@@ -168,7 +168,7 @@ def _settled_room_prefix(room, count, *, ancestor, socket_span):
             role = "ancestor_room" if ancestor else "user_prompt"
         elif kind == "ToolObservation":
             if (not entered or turn == base or step or fields["turn_index"] != turn - 1
-                    or pen != "HarnessPen" or bank not in ("Base", "Prefill:ToolObs")):
+                    or pen != "HarnessPen" or bank not in ("Base", "Prefill:ToolObs", "Prefill:ToolObsError")):
                 raise ValueError("tool observation lacks its settled turn")
             compact = room["turns"][turn - base - 1]["action"]
             if compact["mode"].lower() in ("result", "abstain"):

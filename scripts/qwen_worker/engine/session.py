@@ -139,6 +139,8 @@ class _EngineSession:
         self._mount_bank("Base")
 
     def close(self) -> None:
+        if hasattr(self, "_close_recurrent_gates"):
+            self._close_recurrent_gates()
         if (verifier := getattr(self, "_fingerprint_verifier", None)) is not None:
             verifier.close()
         slots, _ = self._ensure_kv_slot_table()

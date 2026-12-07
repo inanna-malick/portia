@@ -112,21 +112,34 @@ def inspect_recorded_qwen_banks(raw, checkpoint, path, manifest_sha, mounted_sha
     """Authenticate the source of historical tokens and return only its bank resolver."""
     release = _inspect_bank_release(raw, checkpoint, path, manifest_sha, inkling=False, allow_mismatch=False,
                                     compute_dtype=compute_dtype, allow_rapid=True)
+    layer_types = text_config.get("layer_types")
+    v_heads = text_config.get("linear_num_value_heads")
+    v_heads_by_layer = (
+        {idx: int(v_heads) for idx, kind in enumerate(layer_types) if kind == "linear_attention"}
+        if isinstance(layer_types, list) and isinstance(v_heads, int)
+        else None
+    )
     validate_mlp_bundle_tensors(raw, d_model=text_config["hidden_size"], base_m=text_config["intermediate_size"],
-                                num_layers=text_config["num_hidden_layers"], verified_release=release)
-    # Live Qwen stages a bank key when its validated map contains at least one layer.
-    available = {bank: layers for bank, layers in raw.get("banks", {}).items() if layers}
+                                num_layers=text_config["num_hidden_layers"], verified_release=release,
+                                n_v_heads_by_layer=v_heads_by_layer)
+    # Live Qwen stages a bank key when its validated MLP or recurrent-gate map contains at least one layer.
+    available_mlp = {bank: layers for bank, layers in raw.get("banks", {}).items() if layers}
+    available_gates = {bank: layers for bank, layers in (raw.get("recurrent_span_gates") or {}).items() if layers}
+    available_keys = set(available_mlp) | set(available_gates)
     if release is None:
         import torch
         # The hello digest canonicalizes single entries and lists, casts through the actual
         # load dtype, and includes permanent rows even if every requested bank fell back to Base.
-        observed = compute_mounted_qwen_banks_sha256(available, raw.get("permanent_static", {}),
-                                                     torch_mod=torch, compute_dtype=getattr(torch, compute_dtype))
+        observed = compute_mounted_qwen_banks_sha256(
+            available_mlp, raw.get("permanent_static", {}),
+            torch_mod=torch, compute_dtype=getattr(torch, compute_dtype),
+            recurrent_span_gates=available_gates,
+        )
     else:
         observed = release.replay_sha256
     if observed != mounted_sha:
         raise ValueError("Verified acquisition differs from the worker's measured mounted bank digest")
-    return lambda requested: resolve_fallback_bank_key(requested, available, release)
+    return lambda requested: resolve_fallback_bank_key(requested, available_keys, release)
 
 
 def _inspect_bank_release(raw, checkpoint, path, manifest_sha, *, inkling, allow_mismatch, compute_dtype, allow_rapid, verifier=None):

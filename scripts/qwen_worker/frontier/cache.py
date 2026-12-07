@@ -266,10 +266,11 @@ def validate_forward_row(engine: Any, row: FrontierForward, *, allow_empty_query
         raise ValueError("Qwen frontier batches accept text RoPE, not multimodal RoPE deltas")
     if any(not 0 <= layer < len(config.layer_types) for layer in row.capture_layers):
         raise ValueError("Qwen frontier capture layer is out of range")
+    steered = engine._steered_bank_keys() if hasattr(engine, "_steered_bank_keys") else engine.cartridges
     for token, bank in zip(row.token_ids, row.banks, strict=True):
         if not 0 <= token < config.vocab_size:
             raise ValueError("Qwen frontier token is outside the checkpoint vocabulary")
-        if bank != "Base" and bank not in engine.cartridges:
+        if bank != "Base" and bank not in steered:
             raise ValueError(f"Qwen frontier row bank {bank!r} is not physically mounted")
 
     cache = row.past_key_values
@@ -402,14 +403,51 @@ def _delta_hooks(backbone, mask, cleanup):
                 cleanup.callback(proj.register_forward_hook(no_delta_on_padding).remove)
 
 
+def _mount_recurrent_rows(
+    engine: Any,
+    bank_rows: Sequence[Sequence[str]],
+    width: int,
+    device: Any,
+    cleanup: ExitStack,
+    *,
+    ragged: bool,
+) -> bool:
+    bank_to_col = getattr(engine, "_recurrent_bank_to_col", None)
+    if not bank_to_col:
+        return False
+    if not width:
+        return True
+    unique_banks = {bank for row in bank_rows for bank in row}
+    if not ragged and len(unique_banks) <= 1:
+        return True
+    pad_col = getattr(engine, "_recurrent_pad_col", None)
+    present: set[int] = set()
+    grid: list[list[int]] = []
+    for bank_row in bank_rows:
+        cols = [bank_to_col.get(bank, 0) for bank in bank_row]
+        present.update(cols)
+        pad_n = width - len(cols)
+        if pad_n > 0:
+            if pad_col is None:
+                raise RuntimeError("ragged Qwen frontier forward missing recurrent pad column")
+            cols.extend([pad_col] * pad_n)
+            present.add(pad_col)
+        grid.append(cols)
+    route_ids = torch.tensor(grid, dtype=torch.long).to(device, non_blocking=True)
+    cleanup.callback(setattr, engine, "_recurrent_routing_override", getattr(engine, "_recurrent_routing_override", None))
+    engine._recurrent_routing_override = (route_ids, frozenset(present))
+    return True
+
+
 def _ragged_hooks(
     backbone: Any, real: torch.Tensor | None, lengths: tuple[int, ...], lengths_gpu: torch.Tensor,
-    cleanup: ExitStack,
+    cleanup: ExitStack, *, use_delta_hooks: bool = True,
 ) -> None:
     if real is None or all(n == real.shape[1] for n in lengths):
         return
 
-    _delta_hooks(backbone, real, cleanup)
+    if use_delta_hooks:
+        _delta_hooks(backbone, real, cleanup)
 
     lane_ids = torch.arange(len(lengths), device=real.device)
     tips = lengths_gpu - 1
@@ -477,8 +515,12 @@ def forward_slot_batch(engine: Any, rows: Sequence[FrontierForward]) -> list[Fro
              else _gather_cache(config, rows, lengths, lengths_gpu))
 
     with _model_scope(engine) as cleanup:
-        mount_position_banks(engine, backbone, [row.banks for row in rows], inp.shape[1], cleanup)
-        _ragged_hooks(backbone, real, lengths, lengths_gpu, cleanup)
+        bank_rows = [row.banks for row in rows]
+        mount_position_banks(engine, backbone, bank_rows, inp.shape[1], cleanup)
+        recurrent_routed = _mount_recurrent_rows(
+            engine, bank_rows, inp.shape[1], dev, cleanup, ragged=any(n != inp.shape[1] for n in lengths),
+        )
+        _ragged_hooks(backbone, real, lengths, lengths_gpu, cleanup, use_delta_hooks=not recurrent_routed)
         captured_rows = _capture_hooks(backbone, rows, lengths_gpu, cleanup)
         output = engine.model(
             input_ids=inp, attention_mask=mask, position_ids=position_ids,
@@ -519,12 +561,17 @@ def resident_raw_cache(engine, spans):
     cache = (_singleton_cache(config, rows[0].past_key_values) if size == 1
              else _gather_cache(config, rows, lengths, n))
     with _model_scope(engine) as cleanup:
-        switch = mount_position_banks(engine, backbone, [r.banks for r in rows], width, cleanup,
-                                      decode_banks=[span.bank for span in spans])
+        bank_rows = [r.banks for r in rows]
+        decode_banks = [span.bank for span in spans]
+        switch = mount_position_banks(engine, backbone, bank_rows, width, cleanup,
+                                      decode_banks=decode_banks)
         if width:
             inp, mask, pos, real, _, _ = _positions(rows, device, pad, backbone)
             with ExitStack() as prep_hooks:
-                _ragged_hooks(backbone, real, lengths, n, prep_hooks)
+                recurrent_prep = _mount_recurrent_rows(
+                    engine, bank_rows, width, device, prep_hooks, ragged=min(lengths) != width,
+                )
+                _ragged_hooks(backbone, real, lengths, n, prep_hooks, use_delta_hooks=not recurrent_prep)
                 if size > 1:
                     cache.freeze_inactive_rows(lengths)
                 prep = engine.model(input_ids=inp, attention_mask=mask, position_ids=pos,
@@ -555,9 +602,27 @@ def resident_raw_cache(engine, spans):
         for i, kind in enumerate(config.layer_types):
             if kind == "full_attention":
                 cache.layers[i] = _SpanAttentionLayer(cache.layers[i], limit)
+        recurrent_bank_to_col = getattr(engine, "_recurrent_bank_to_col", None)
+        recurrent_pad_col = getattr(engine, "_recurrent_pad_col", None)
+        use_recurrent_decode = bool(recurrent_bank_to_col) and size > 1
+        decode_base_route = decode_pad_route = decode_step_route = None
+        decode_present_live: frozenset[int] = frozenset()
+        decode_present_all: frozenset[int] = frozenset()
         if size > 1:
-            real_step = torch.ones((size, 1), device=device, dtype=torch.bool)
-            _delta_hooks(backbone, real_step, cleanup)
+            if use_recurrent_decode:
+                assert recurrent_pad_col is not None
+                decode_cols = [recurrent_bank_to_col.get(bank, 0) for bank in decode_banks]
+                decode_base_route = torch.tensor([[c] for c in decode_cols], dtype=torch.long, device=device)
+                decode_pad_route = torch.full_like(decode_base_route, recurrent_pad_col)
+                decode_step_route = decode_base_route.clone()
+                decode_present_live = frozenset(decode_cols)
+                decode_present_all = frozenset((*decode_cols, recurrent_pad_col))
+                cleanup.callback(
+                    setattr, engine, "_recurrent_routing_override", getattr(engine, "_recurrent_routing_override", None)
+                )
+            else:
+                real_step = torch.ones((size, 1), device=device, dtype=torch.bool)
+                _delta_hooks(backbone, real_step, cleanup)
         consumed = [0] * size
 
         def forward(tokens):
@@ -566,7 +631,14 @@ def resident_raw_cache(engine, spans):
             inp = torch.tensor([[pad if tid is None else tid] for tid in tokens], device=device)
             live = torch.tensor(active, device=device)[:, None]
             if size > 1:
-                real_step.copy_(live)
+                if use_recurrent_decode:
+                    if all(active):
+                        engine._recurrent_routing_override = (decode_base_route, decode_present_live)
+                    else:
+                        torch.where(live, decode_base_route, decode_pad_route, out=decode_step_route)
+                        engine._recurrent_routing_override = (decode_step_route, decode_present_all)
+                else:
+                    real_step.copy_(live)
                 cache._ragged = not all(active)
                 cache._lane_lengths = live[:, 0].long()
                 cache._query_width = 1

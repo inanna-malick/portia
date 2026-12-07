@@ -14,6 +14,7 @@ _U32_MAX = 0xFFFF_FFFF
 EXO_13_CHANNELS = frozenset("fork bash rewind msg_subagent msg_parent respond read rg edit commit escalate fold python".split())
 WIRE_BANK_KEYS = frozenset({
     "Base", "ThinkingStance", "OrientTrunk", "Prefill:Schema", "Prefill:User", "Prefill:ToolObs",
+    "Prefill:ToolObsError",
     *(f"ExoRole:{role}" for role in ("coordinator", "spec_tester", "implementer", "reviewer")),
     *(f"{prefix}:{mode}" for prefix in ("ModePlan", "ModePayload")
       for mode in SQL_MODES),

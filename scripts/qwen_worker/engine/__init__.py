@@ -167,6 +167,8 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
         self.d_model = int(first_mlp.gate_proj.weight.shape[1])
         self.reserved_slots, self.extended_intermediate_size = 128, self.base_intermediate_size
         self.modified_layers, self.cartridges, self.permanent_static_layers, self.manifest_mode_grammars = set(), {}, {}, {}
+        self.recurrent_span_gates, self._recurrent_bank_to_col = {}, {}
+        self._recurrent_pad_col, self._recurrent_routing_override, self._recurrent_gate_stack = None, None, None
         self.active_bank = "Uninitialized"
         self._in_mux_scope = False
         self._worker_poisoned = False
@@ -239,6 +241,7 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
                 base_m=self.base_intermediate_size,
                 num_layers=len(decoder_layers),
                 verified_release=release,
+                layers=decoder_layers,
             )
             self._load_and_widen_cartridge_bundle(raw_bundle, release)
             # Perform initial mount to `Base` (installing permanent_static if any) before reporting executable_ready:
@@ -282,7 +285,9 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
             "cartridge_sha256": hashlib.sha256(cartridge_bytes).hexdigest() if cartridge_bytes is not None else None,
             "cartridge_path": str(cpath.resolve()) if cpath else None,
             "model_mismatch_override": bool(allow_cartridge_model_mismatch),
-            "cartridge_mounted": bool(release or self.cartridges or self.permanent_static_layers),
+            "cartridge_mounted": bool(
+                release or self.cartridges or self.permanent_static_layers or self.recurrent_span_gates
+            ),
             "bank_release": raw_bundle["bank_release"] if release else None,
             "actual_model_loaded": True,
             "checkpoint_load_count": self.checkpoint_load_count,
@@ -387,7 +392,7 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
             raise ValueError("checkpoint files differ from the loaded substrate")
 
         cpath, manifest_sha, artifact_family, raw_bundle, release = None, None, None, None, None
-        new_carts, new_perm, new_grams, new_mods = {}, {}, {}, set()
+        new_carts, new_perm, new_grams, new_rec_gates, new_mods = {}, {}, {}, {}, set()
         width = self.base_intermediate_size
         if cartridge_path is not None:
             cpath = resolve_cartridge_file(Path(cartridge_path)).resolve()
@@ -410,7 +415,9 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
                                            verifier=getattr(self, "_fingerprint_verifier", None))
             if release is not None and getattr(self, "checkpoint_load_count", 0) and stamp is None:
                 raise ValueError("Cannot verify release against the loaded substrate")
-            new_carts, new_perm, new_grams, new_mods, max_hi = self._stage_validated_bundle_maps(raw_bundle, release)
+            new_carts, new_perm, new_grams, new_rec_gates, new_mods, max_hi = self._stage_validated_bundle_maps(
+                raw_bundle, release
+            )
             if max_hi > width:
                 width += max(int(raw_bundle.get("widened_slots", 128)), max_hi - width)
         else:
@@ -420,7 +427,11 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
             raise ValueError("Loaded shutter differs from the requested recurrent release")
 
         mounted_sha = release.replay_sha256 if release else compute_mounted_qwen_banks_sha256(
-            new_carts, new_perm, torch_mod=self.torch, compute_dtype=self.load_dtype,
+            new_carts,
+            new_perm,
+            torch_mod=self.torch,
+            compute_dtype=self.load_dtype,
+            recurrent_span_gates=new_rec_gates,
         )
         if config is not None:
             hello, compat = compute_measured_worker_hello(
@@ -454,13 +465,16 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
         if stamp is not None and stamp != installed_substrate_stamp(self._substrate_root):
             raise ValueError("checkpoint files changed during cartridge validation")
 
-        available_banks = sorted(b for b in new_carts if b != "Base" and new_carts[b])
+        available_banks = sorted(
+            {b for b in new_carts if b != "Base" and new_carts[b]}
+            | {b for b in new_rec_gates if b != "Base" and new_rec_gates[b]}
+        )
         has_perm = any(bool(v) for v in new_perm.values())
         mounted = bool(release or available_banks or has_perm)
         prov.update(cartridge_model_family=artifact_family, cartridge_sha256=manifest_sha,
                     cartridge_path=str(cpath) if cpath is not None else None, cartridge_mounted=mounted,
                     bank_release=raw_bundle["bank_release"] if release else None)
-        self._replace_cartridge(new_carts, new_perm, new_grams, new_mods, release, width)
+        self._replace_cartridge(new_carts, new_perm, new_grams, new_rec_gates, new_mods, release, width)
         self._mounted_banks_sha256 = mounted_sha
         self._reset_cartridge_kv(reset_slots)
         self.runtime_provenance = prov

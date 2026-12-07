@@ -29,7 +29,7 @@ def _physical_mux(engine, layers, banks, route):
         for index, bank in enumerate(banks):
             if bank == "Base":
                 continue
-            layer_map = engine.cartridges[bank]
+            layer_map = engine.cartridges.get(bank, {})
             for layer, entries in layer_map.items():
                 lid = int(layer)
                 if not 0 <= lid < len(layers):

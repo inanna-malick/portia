@@ -341,7 +341,8 @@ def _generate_on_slot(engine: Any, req: dict[str, Any], slot_id: str) -> dict[st
             engine.select_kv_slot(slot_id)
             slot = engine._current_slot()
             append_ids = [int(t) for t in (req.get("append_token_ids") or [])]
-            target_bank = resolve_fallback_bank_key(bank, getattr(engine, "cartridges", {}), getattr(engine, "_verified_release", None))
+            steered = engine._steered_bank_keys() if hasattr(engine, "_steered_bank_keys") else getattr(engine, "cartridges", {})
+            target_bank = resolve_fallback_bank_key(bank, steered, getattr(engine, "_verified_release", None))
             if getattr(slot, "mux_spec_sha256", None) is not None:
                 full_ids = [int(t) for t in slot.session_token_ids] + append_ids
                 if not full_ids:
@@ -396,7 +397,8 @@ def _generate_on_slot(engine: Any, req: dict[str, Any], slot_id: str) -> dict[st
                 if span.get("grammar_spec") is not None:
                     engine.mount_grammar_cartridge(span["grammar_spec"])
             slot = engine._current_slot()
-            target_bank = resolve_fallback_bank_key(bank, getattr(engine, "cartridges", {}), getattr(engine, "_verified_release", None))
+            steered = engine._steered_bank_keys() if hasattr(engine, "_steered_bank_keys") else getattr(engine, "cartridges", {})
+            target_bank = resolve_fallback_bank_key(bank, steered, getattr(engine, "_verified_release", None))
             if slot.last_logits is None or slot.last_logits_bank != target_bank:
                 engine.refresh_slot_last_logits(bank)
         slot = engine._current_slot()

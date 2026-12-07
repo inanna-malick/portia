@@ -360,6 +360,7 @@ class CompilerBoundaryTests(unittest.TestCase):
         from scripts.worker_common import banks as worker
 
         keys = ["Base", "OrientTrunk", "Prefill:Schema", "Prefill:User", "Prefill:ToolObs",
+                "Prefill:ToolObsError",
                 *(f"{prefix}:{mode}" for prefix in ("ModePlan", "ModePayload")
                   for mode in ("Read", "Write", "Ask", "Abstain", "Result", "Probe")),
                 *(f"ExoRole:{role}" for role in ("coordinator", "spec_tester", "implementer", "reviewer")),

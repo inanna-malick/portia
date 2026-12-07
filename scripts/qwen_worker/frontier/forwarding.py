@@ -10,7 +10,8 @@ from .cache import FrontierForward, validate_forward_row
 
 
 def effective_bank(engine: Any, bank: Any) -> str:
-    return resolve_fallback_bank_key(bank, engine.cartridges, getattr(engine, "_verified_release", None))
+    steered = engine._steered_bank_keys() if hasattr(engine, "_steered_bank_keys") else engine.cartridges
+    return resolve_fallback_bank_key(bank, steered, getattr(engine, "_verified_release", None))
 
 
 def _forward(engine, cache, rope, length, ids, bank, layers=(), residual=False):

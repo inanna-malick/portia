@@ -149,14 +149,13 @@ class _KvSlotLifecycle:
                 "seq_len": 0,
             }
 
+        carts = self._steered_bank_keys()
         resolved_src = getattr(src, "role_bank", "Base") if src is not None else "Base"
         resolved_dst = (
             resolved_src
             if dst_role_bank is None
-            else _pkg.resolve_fallback_bank_key(dst_role_bank, getattr(self, "cartridges", {}), getattr(self, "_verified_release", None))
+            else _pkg.resolve_fallback_bank_key(dst_role_bank, carts, getattr(self, "_verified_release", None))
         )
-
-        carts = getattr(self, "cartridges", {})
         reprefill_flat_ids: list[int] | None = None
         reprefill_flat_banks: list[str] | None = None
         reprefill_pairs: list[tuple[str, int]] = []

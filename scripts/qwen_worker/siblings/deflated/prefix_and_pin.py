@@ -34,6 +34,7 @@ _SQL_PHASE_BANKS = frozenset({
     "OrientTrunk",
     "Prefill:User",
     "Prefill:ToolObs",
+    "Prefill:ToolObsError",
 })
 
 
@@ -304,7 +305,7 @@ def _capture_site_rows_over_runs(
 
 
 def _prepare_prefix_and_pin_subspace(engine: Any, plan: Any) -> _PreparedPrefixState:
-    carts = getattr(engine, "cartridges", {})
+    carts = engine._steered_bank_keys() if hasattr(engine, "_steered_bank_keys") else getattr(engine, "cartridges", {})
     ver_rel = getattr(engine, "_verified_release", None)
 
     def _eff_bank(raw_b: Any) -> str:
@@ -501,7 +502,7 @@ def _persist_sibling_lane_slots(
     if not plan.persist_lane_kv_slots:
         return []
     slots, _ = engine._ensure_kv_slot_table()
-    carts = getattr(engine, "cartridges", {})
+    carts = engine._steered_bank_keys() if hasattr(engine, "_steered_bank_keys") else getattr(engine, "cartridges", {})
     ver_rel = getattr(engine, "_verified_release", None)
     eff_decode_bank = _pkg.resolve_fallback_bank_key(
         _pkg.canonical_manifest_bank(plan.decode_bank), carts, ver_rel

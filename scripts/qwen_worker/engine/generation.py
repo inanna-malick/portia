@@ -23,7 +23,7 @@ class _TokenGeneration:
     ) -> list[tuple[str, list[int]]]:
         if not token_ids:
             return []
-        carts = getattr(self, "cartridges", {})
+        carts = self._steered_bank_keys()
         eff_banks = (
             [_pkg.resolve_fallback_bank_key(b_raw, carts, getattr(self, "_verified_release", None)) for b_raw in raw_banks]
             if len(raw_banks) == len(token_ids)
@@ -295,7 +295,7 @@ class _TokenGeneration:
             )
         )
         has_recorded_banks = len(getattr(slot, "session_token_banks", ())) == kv_len
-        target_bank = _pkg.resolve_fallback_bank_key(bank, getattr(self, "cartridges", {}), getattr(self, "_verified_release", None))
+        target_bank = _pkg.resolve_fallback_bank_key(bank, self._steered_bank_keys(), getattr(self, "_verified_release", None))
         try:
             if (
                 pkv is None
@@ -387,7 +387,7 @@ class _TokenGeneration:
         _, active_id = self._ensure_kv_slot_table()
         slot = self._current_slot()
         self._assert_slot_not_poisoned(slot, active_id)
-        resolved_bank = _pkg.resolve_fallback_bank_key(bank, getattr(self, "cartridges", {}), getattr(self, "_verified_release", None))
+        resolved_bank = _pkg.resolve_fallback_bank_key(bank, self._steered_bank_keys(), getattr(self, "_verified_release", None))
         self._check_sample_span(bank, phase, grammar_spec)
         if self._sample_needs_refresh(slot, resolved_bank, capture_layers, capture_residual):
             if capture_layers:

@@ -1,6 +1,7 @@
 """Canonical `CartridgeBank` and `LoopSiteCoord` (`"22"` / `"17@2"`) wire parsers and shared KV/cartridge helpers (`ADR-01`, `ADR-02`, `ADR-03`, `ADR-10`)."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 import copy
 from dataclasses import dataclass
 from enum import StrEnum
@@ -190,15 +191,137 @@ def require_dynamic_mountable(raw: dict[str, Any], verified_release=None) -> Non
             raise ValueError(f"{name} requires a physically exported checkpoint; run export-safetensors")
 
 
-def validate_mlp_bundle_tensors(raw: dict[str, Any], *, d_model: int, base_m: int, num_layers: int, verified_release=None) -> None:
-    """Validate every mounted MLP slot entry's dimensions, bounds, non-overlap, and finite weights."""
+def _linear_attn_v_heads_from_layers(layers: Any, *, d_model: int | None = None) -> dict[int, int]:
+    heads: dict[int, int] = {}
+    for idx, block in enumerate(layers):
+        lin = getattr(block, "linear_attn", None)
+        if lin is None:
+            continue
+        proj_a = getattr(lin, "in_proj_a", None)
+        proj_b = getattr(lin, "in_proj_b", None)
+        if proj_a is None or proj_b is None:
+            raise ValueError(f"Layer {idx} linear_attn is missing in_proj_a or in_proj_b")
+        if getattr(proj_a, "bias", None) is not None or getattr(proj_b, "bias", None) is not None:
+            raise ValueError(f"Layer {idx} linear_attn in_proj_a/in_proj_b must be bias-free")
+        wa, wb = proj_a.weight, proj_b.weight
+        if wa.ndim != 2 or tuple(wb.shape) != tuple(wa.shape):
+            raise ValueError(f"Layer {idx} linear_attn in_proj_a/in_proj_b weight shapes disagree")
+        if d_model is not None and int(wa.shape[1]) != d_model:
+            raise ValueError(f"Layer {idx} linear_attn hidden dim {int(wa.shape[1])} != d_model {d_model}")
+        heads[idx] = int(wa.shape[0])
+    return heads
+
+
+def validate_and_stage_recurrent_span_gates(
+    raw: dict[str, Any],
+    *,
+    num_layers: int,
+    d_model: int | None = None,
+    layers: Any = None,
+    n_v_heads_by_layer: Mapping[int, int] | None = None,
+    compute_dtype: Any = None,
+    torch_mod: Any = None,
+) -> dict[str, dict[int, tuple[Any, Any]]]:
+    """Validate and optionally stage `recurrent_span_gates` (`WireDeltaNetHeadGateBiasJson`)."""
+    raw_gates = raw.get("recurrent_span_gates")
+    if raw_gates is None:
+        return {}
+    if not isinstance(raw_gates, dict):
+        raise ValueError("recurrent_span_gates must be a bank-keyed map")
+    if layers is not None:
+        head_counts: dict[int, int] | None = _linear_attn_v_heads_from_layers(layers, d_model=d_model)
+    elif n_v_heads_by_layer is not None:
+        head_counts = {int(k): int(v) for k, v in n_v_heads_by_layer.items()}
+    else:
+        head_counts = None
+    hdr = raw.get("header") if isinstance(raw.get("header"), dict) else {}
+    hdr_v_heads = hdr.get("linear_num_value_heads")
+    if hdr_v_heads is not None and (isinstance(hdr_v_heads, bool) or not isinstance(hdr_v_heads, int) or hdr_v_heads <= 0):
+        raise ValueError("Invalid header linear_num_value_heads")
+
+    seen_banks: set[str] = set()
+    inferred_heads: dict[int, int] = {}
+    staged: dict[str, dict[int, tuple[Any, Any]]] = {}
+    for raw_bank_name, layer_map in raw_gates.items():
+        canon_bank = canonical_manifest_bank(raw_bank_name)
+        if not isinstance(layer_map, dict):
+            raise ValueError(f"recurrent_span_gates[{canon_bank!r}] must be a layer map")
+        if canon_bank == BASE_BANK and layer_map:
+            raise ValueError("Base bank must be empty in recurrent_span_gates")
+        if canon_bank in seen_banks:
+            raise ValueError(f"Duplicate canonical bank key {canon_bank!r} in recurrent_span_gates")
+        seen_banks.add(canon_bank)
+        bank_staged: dict[int, tuple[Any, Any]] = {}
+        for layer_key, entry in layer_map.items():
+            if not _is_canonical_layer_key(layer_key) or not 0 <= int(layer_key) < num_layers:
+                raise ValueError(f"Invalid recurrent_span_gates layer {layer_key!r} for {num_layers} model layers")
+            l_idx = int(layer_key)
+            if head_counts is not None and l_idx not in head_counts:
+                raise ValueError(f"recurrent_span_gates layer {l_idx} is not a linear_attention layer")
+            if not isinstance(entry, dict) or set(entry.keys()) != {"in_proj_a_bias", "in_proj_b_bias"}:
+                raise ValueError(
+                    f"recurrent_span_gates[{canon_bank!r}][{layer_key!r}] must contain exact keys "
+                    "'in_proj_a_bias' and 'in_proj_b_bias'"
+                )
+            a_vals, b_vals = entry["in_proj_a_bias"], entry["in_proj_b_bias"]
+            if not isinstance(a_vals, list) or not isinstance(b_vals, list) or not a_vals or len(a_vals) != len(b_vals):
+                raise ValueError(
+                    f"Invalid in_proj_a_bias/in_proj_b_bias vector dimensions at {canon_bank!r} layer {l_idx}"
+                )
+            exp_h = (
+                head_counts[l_idx]
+                if head_counts is not None
+                else (int(hdr_v_heads) if hdr_v_heads is not None else inferred_heads.setdefault(l_idx, len(a_vals)))
+            )
+            if exp_h <= 0 or len(a_vals) != exp_h:
+                raise ValueError(
+                    f"recurrent_span_gates[{canon_bank!r}][{layer_key!r}] bias length {len(a_vals)} != n_v_heads {exp_h}"
+                )
+            for key_name, vec in (("in_proj_a_bias", a_vals), ("in_proj_b_bias", b_vals)):
+                if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in vec):
+                    raise ValueError(f"Nonfinite or invalid weight in {key_name}")
+            if torch_mod is not None:
+                dt = compute_dtype if compute_dtype is not None else torch_mod.bfloat16
+                a_t = stage_qwen_mlp_coefficient(
+                    a_vals, "in_proj_a_bias", dtype=dt, device="cpu", torch_mod=torch_mod, expected_shape=(exp_h,),
+                )
+                b_t = stage_qwen_mlp_coefficient(
+                    b_vals, "in_proj_b_bias", dtype=dt, device="cpu", torch_mod=torch_mod, expected_shape=(exp_h,),
+                )
+                bank_staged[l_idx] = (a_t, b_t)
+            else:
+                bank_staged[l_idx] = (tuple(float(v) for v in a_vals), tuple(float(v) for v in b_vals))
+        if bank_staged:
+            staged[canon_bank] = bank_staged
+    return staged
+
+
+def validate_mlp_bundle_tensors(
+    raw: dict[str, Any],
+    *,
+    d_model: int,
+    base_m: int,
+    num_layers: int,
+    verified_release=None,
+    layers: Any = None,
+    n_v_heads_by_layer: Mapping[int, int] | None = None,
+) -> None:
+    """Validate every mounted MLP slot entry and DeltaNet recurrent span gate."""
     require_dynamic_mountable(raw, verified_release)
     cartridge_family(raw)
+    staged_recurrent = validate_and_stage_recurrent_span_gates(
+        raw,
+        num_layers=num_layers,
+        d_model=d_model,
+        layers=layers,
+        n_v_heads_by_layer=n_v_heads_by_layer,
+    )
+    has_recurrent_gates = bool(staged_recurrent)
     capacity = raw.get("widened_slots")
     passthrough = verified_release is not None and not verified_release.steered
-    minimum = 0 if passthrough else 1
+    minimum = 0 if (passthrough or has_recurrent_gates) else 1
     if not isinstance(capacity, int) or isinstance(capacity, bool) or not minimum <= capacity <= 128:
-        raise ValueError("Invalid widened_slots: expected 1..128")
+        raise ValueError(f"Invalid widened_slots: expected {minimum}..128")
     hdr = raw.get("header") or {}
     if raw.get("base_intermediate_size", base_m) != base_m or hdr.get("base_intermediate_size", base_m) != base_m:
         raise ValueError("Cartridge base_intermediate_size does not match model")
@@ -222,10 +345,10 @@ def validate_mlp_bundle_tensors(raw: dict[str, Any], *, d_model: int, base_m: in
         bank_items.append((canon_bank, lmap))
     bank_items.append(("__permanent_static__", permanent))
     entry_count = 0
-    for bank, layers in bank_items:
-        if not isinstance(layers, dict):
+    for bank, layer_entries in bank_items:
+        if not isinstance(layer_entries, dict):
             raise ValueError(f"Cartridge bank {bank!r} must be a layer map")
-        for layer, entries in layers.items():
+        for layer, entries in layer_entries.items():
             if not _is_canonical_layer_key(layer) or not 0 <= int(layer) < num_layers:
                 raise ValueError(f"Invalid layer {layer!r} for {num_layers} model layers")
             for entry in entries if isinstance(entries, list) else [entries]:
@@ -241,7 +364,7 @@ def validate_mlp_bundle_tensors(raw: dict[str, Any], *, d_model: int, base_m: in
                         raise ValueError(f"Invalid dimensions for {key}")
                     if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for r in vals for v in r):
                         raise ValueError(f"Nonfinite or invalid weight in {key}")
-    if not entry_count and not passthrough:
+    if not entry_count and not has_recurrent_gates and not passthrough:
         raise ValueError("Empty executable cartridge")
     validate_mlp_slot_ownership(bank_map, permanent)
 
@@ -779,11 +902,13 @@ def compute_mounted_qwen_banks_sha256(
     *,
     torch_mod: Any,
     compute_dtype: Any = None,
+    recurrent_span_gates: Mapping[str, Any] | None = None,
 ) -> str | None:
-    """Compute a deterministic SHA-256 over all mounted dynamic & permanent-static SwiGLU slot banks (`R2-19`)."""
+    """Compute a deterministic SHA-256 over mounted dynamic/static SwiGLU banks and DeltaNet gates (`R2-19`)."""
     non_base_keys = sorted(k for k in cartridges.keys() if k != BASE_BANK and cartridges[k])
     has_perm = any(bool(v) for v in (permanent_static_layers or {}).values())
-    if not non_base_keys and not has_perm:
+    non_base_gate_keys = sorted(k for k, m in (recurrent_span_gates or {}).items() if k != BASE_BANK and m)
+    if not non_base_keys and not has_perm and not non_base_gate_keys:
         return None
     dt = compute_dtype if compute_dtype is not None else torch_mod.bfloat16
     hasher = hashlib.sha256()
@@ -812,4 +937,23 @@ def compute_mounted_qwen_banks_sha256(
     for bkey in sorted(k for k in cartridges.keys() if k != BASE_BANK):
         if isinstance(cartridges[bkey], dict):
             _hash_layer_map(bkey, cartridges[bkey])
+    if non_base_gate_keys and recurrent_span_gates is not None:
+        hasher.update(b"__recurrent_span_gates__\0")
+        for bkey in non_base_gate_keys:
+            lmap = recurrent_span_gates[bkey]
+            hasher.update(bkey.encode("utf-8") + b"\0")
+            for lkey in sorted(lmap.keys(), key=lambda s: int(s)):
+                entry = lmap[lkey]
+                hasher.update(f"L{int(lkey)}\0".encode("utf-8"))
+                pair = (
+                    (entry["in_proj_a_bias"], entry["in_proj_b_bias"])
+                    if isinstance(entry, dict)
+                    else (entry[0], entry[1])
+                )
+                for wname, raw_vec in zip(("in_proj_a_bias", "in_proj_b_bias"), pair, strict=True):
+                    t = stage_qwen_mlp_coefficient(raw_vec, wname, dtype=dt, device="cpu", torch_mod=torch_mod)
+                    tf = t.to(dtype=torch_mod.float32).contiguous()
+                    tf = torch_mod.where(tf == 0.0, torch_mod.zeros_like(tf), tf)
+                    hasher.update(int(tf.numel()).to_bytes(4, "little", signed=False))
+                    hasher.update(tf.numpy().tobytes())
     return hasher.hexdigest()

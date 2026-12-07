@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
 import contextlib
+from contextlib import ExitStack
 from typing import Any
 
 from worker_common.banks import (
@@ -16,12 +17,14 @@ from worker_common.banks import (
     snapshot_qwen_mlp_tail_slices,
     stage_qwen_mlp_coefficient,
     stage_qwen_mlp_slot_entries,
+    validate_and_stage_recurrent_span_gates,
     validate_mlp_bundle_tensors,
     validate_mlp_slot_ownership,
     widen_qwen_mlp_projections,
 )
 from worker_common.checkpoint import unwrap_text_backbone
 from worker_common.grammar import _is_unconstrained_grammar_spec
+from worker_common.qwen_mlp import build_recurrent_gate_tables, physical_recurrent_gates
 
 def _validate_mux_flags_tensor(
     flags_t: Any,
@@ -82,10 +85,59 @@ class _MlpBankAndDeviceMixin:
     cartridges: dict[str, dict[str, list[dict[str, Any]]]]
     permanent_static_layers: dict[str, list[dict[str, Any]]]
     manifest_mode_grammars: dict[str, Any]
+    recurrent_span_gates: dict[str, dict[int, tuple[Any, Any]]]
+    _recurrent_bank_to_col: dict[str, int]
+    _recurrent_pad_col: int | None = None
+    _recurrent_routing_override: tuple[Any, frozenset[int]] | None = None
+    _recurrent_gate_stack: ExitStack | None = None
     active_bank: str
     _in_mux_scope: bool = False
     _cached_ll_bitmasks: Any
     runtime_provenance: dict[str, Any]
+
+    def _steered_bank_keys(self) -> frozenset[str]:
+        carts = getattr(self, "cartridges", None) or {}
+        gates = getattr(self, "recurrent_span_gates", None) or {}
+        return frozenset(k for k in carts if k != "Base") | frozenset(
+            k for k, m in gates.items() if k != "Base" and m
+        )
+
+    def _route_recurrent_gates(self) -> tuple[Any, frozenset[int] | None]:
+        override = getattr(self, "_recurrent_routing_override", None)
+        if override is not None:
+            return override
+        bank_to_col = getattr(self, "_recurrent_bank_to_col", None) or {}
+        return bank_to_col.get(getattr(self, "active_bank", "Base"), 0), None
+
+    def _close_recurrent_gates(self) -> None:
+        stack = getattr(self, "_recurrent_gate_stack", None)
+        self._recurrent_gate_stack = None
+        self._recurrent_routing_override = None
+        if stack is not None:
+            stack.close()
+
+    def _install_recurrent_gates(self, staged_gates: dict[str, dict[int, tuple[Any, Any]]]) -> None:
+        self._close_recurrent_gates()
+        layers = unwrap_text_backbone(self.model).layers
+        bank_to_col, pad_col, tables = build_recurrent_gate_tables(layers, staged_gates, include_pad_col=True)
+        self.recurrent_span_gates = staged_gates
+        self._recurrent_bank_to_col = bank_to_col
+        self._recurrent_pad_col = pad_col
+        if tables:
+            def _poison(exc: BaseException) -> None:
+                self._worker_poisoned = True  # type: ignore[attr-defined]
+                self._worker_poison_reason = str(exc)  # type: ignore[attr-defined]
+                self.active_bank = "Poisoned"
+
+            stack = ExitStack()
+            try:
+                stack.enter_context(
+                    physical_recurrent_gates(layers, tables, self._route_recurrent_gates, on_restore_error=_poison)
+                )
+            except BaseException:
+                stack.close()
+                raise
+            self._recurrent_gate_stack = stack
 
     @staticmethod
     def _iter_bundle_layers(raw_bundle: dict[str, Any]) -> list[tuple[str, str, Any]]:
@@ -126,14 +178,16 @@ class _MlpBankAndDeviceMixin:
         resize_qwen_mlp_projections(unwrap_text_backbone(self.model).layers, base, width, torch_mod=self.torch)
         self.reserved_slots, self.extended_intermediate_size = width - base, width
 
-    def _replace_cartridge(self, carts, permanent, grammars, layers, release, width) -> None:
+    def _replace_cartridge(self, carts, permanent, grammars, recurrent_gates, layers, release, width) -> None:
         old_width = self.extended_intermediate_size
         old_bank = self.active_bank
         old_release = getattr(self, "_verified_release", None)
+        old_recurrent = dict(getattr(self, "recurrent_span_gates", None) or {})
         old_maps = self.cartridges, self.permanent_static_layers, self.manifest_mode_grammars, self.modified_layers
         try:
             if width != old_width:
                 self._resize_cartridge_projections(width)
+            self._install_recurrent_gates(recurrent_gates)
             self.cartridges, self.permanent_static_layers, self.manifest_mode_grammars = carts, permanent, grammars
             self.modified_layers = layers | old_maps[3]
             self._verified_release = release
@@ -144,6 +198,7 @@ class _MlpBankAndDeviceMixin:
             self._verified_release = old_release
             if not getattr(self, "_worker_poisoned", False):
                 try:
+                    self._install_recurrent_gates(old_recurrent)
                     if width != old_width:
                         self._resize_cartridge_projections(old_width)
                         self.active_bank = "Uninitialized"
@@ -163,15 +218,37 @@ class _MlpBankAndDeviceMixin:
         dict[str, dict[str, list[dict[str, Any]]]],
         dict[str, list[dict[str, Any]]],
         dict[str, Any],
+        dict[str, dict[int, tuple[Any, Any]]],
         set[int],
         int,
     ]:
+        layers = unwrap_text_backbone(self.model).layers
+        default_widened = (
+            0
+            if (
+                raw_bundle.get("recurrent_span_gates")
+                and not raw_bundle.get("banks")
+                and not raw_bundle.get("permanent_static")
+            )
+            else 128
+        )
         validate_mlp_bundle_tensors(
-            raw_bundle if verified_release is not None else {**raw_bundle, "widened_slots": raw_bundle.get("widened_slots", 128)},
+            raw_bundle
+            if verified_release is not None
+            else {**raw_bundle, "widened_slots": raw_bundle.get("widened_slots", default_widened)},
             verified_release=verified_release,
             d_model=self.d_model,
             base_m=self.base_intermediate_size,
-            num_layers=len(unwrap_text_backbone(self.model).layers),
+            num_layers=len(layers),
+            layers=layers,
+        )
+        new_recurrent_gates = validate_and_stage_recurrent_span_gates(
+            raw_bundle,
+            num_layers=len(layers),
+            d_model=self.d_model,
+            layers=layers,
+            compute_dtype=getattr(self, "load_dtype", None),
+            torch_mod=self.torch,
         )
         new_cartridges: dict[str, dict[str, list[dict[str, Any]]]] = {}
         new_perm_static: dict[str, list[dict[str, Any]]] = {}
@@ -204,12 +281,18 @@ class _MlpBankAndDeviceMixin:
             for mkey, gspec in mode_grammars.items():
                 key = canonical_manifest_bank(f"ModePayload:{mkey}")
                 new_mode_grammars[key] = gspec
-        return new_cartridges, new_perm_static, new_mode_grammars, new_mod_layers, max_hi
+        return new_cartridges, new_perm_static, new_mode_grammars, new_recurrent_gates, new_mod_layers, max_hi
 
     def _load_and_widen_cartridge_bundle(self, raw_bundle: dict[str, Any], verified_release=None) -> None:
-        new_carts, new_perm, new_grams, new_mods, max_hi = self._stage_validated_bundle_maps(raw_bundle, verified_release)
+        new_carts, new_perm, new_grams, new_rec_gates, new_mods, max_hi = self._stage_validated_bundle_maps(
+            raw_bundle, verified_release
+        )
         if (verified_release is not None or getattr(self, "_verified_release", None) is not None) and (
-                self.cartridges or self.permanent_static_layers or getattr(self, "_verified_release", None)):
+            self.cartridges
+            or self.permanent_static_layers
+            or getattr(self, "recurrent_span_gates", None)
+            or getattr(self, "_verified_release", None)
+        ):
             raise ValueError("A sealed bank release cannot be merged with an existing overlay")
         self._verified_release = verified_release
         def merged(existing, incoming):
@@ -220,6 +303,10 @@ class _MlpBankAndDeviceMixin:
             cartridges[b_key] = merged(cartridges.get(b_key, {}), lmap)
         permanent = merged(getattr(self, "permanent_static_layers", {}), new_perm)
         validate_mlp_slot_ownership(cartridges, permanent)
+        rec_gates = dict(getattr(self, "recurrent_span_gates", None) or {})
+        for b_key, lmap in new_rec_gates.items():
+            rec_gates[b_key] = {**rec_gates.get(b_key, {}), **lmap}
+        self._install_recurrent_gates(rec_gates)
         self.cartridges, self.permanent_static_layers = cartridges, permanent
         self.manifest_mode_grammars = {**getattr(self, "manifest_mode_grammars", {}), **new_grams}
         self.modified_layers.update(new_mods)
@@ -231,6 +318,7 @@ class _MlpBankAndDeviceMixin:
             self.permanent_static_layers,
             torch_mod=self.torch,
             compute_dtype=getattr(self, "load_dtype", None),
+            recurrent_span_gates=self.recurrent_span_gates,
         )
         if verified_release is not None:
             self._mounted_banks_sha256 = verified_release.replay_sha256
@@ -256,6 +344,8 @@ class _MlpBankAndDeviceMixin:
             self.model.to(cpu, dtype=self.torch.float32)
             self.load_dtype = self.torch.float32
         self.device = cpu
+        if getattr(self, "recurrent_span_gates", None):
+            self._install_recurrent_gates(self.recurrent_span_gates)
         self._release_accelerator_cache()  # type: ignore[attr-defined]
 
     def _copy_slot_entries(self, layer_idx: int, slot_entries: Any) -> None:
@@ -315,7 +405,7 @@ class _MlpBankAndDeviceMixin:
             raise RuntimeError(
                 f"worker_poisoned: {getattr(self, '_worker_poison_reason', 'unrecoverable bank mount failure')}"
             )
-        bank_key = resolve_fallback_bank_key(bank, self.cartridges, getattr(self, "_verified_release", None))
+        bank_key = resolve_fallback_bank_key(bank, self._steered_bank_keys(), getattr(self, "_verified_release", None))
         if bank_key == self.active_bank:
             return
         self.active_bank = "Uninitialized"
