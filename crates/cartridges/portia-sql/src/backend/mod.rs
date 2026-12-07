@@ -77,6 +77,14 @@ pub enum SqlStreamLimitHit {
 
 impl SqlStreamLimitHit {
     #[must_use]
+    pub(crate) fn elapsed(budget: SqlQueryBudget, started: Instant) -> Self {
+        Self::MaxElapsed {
+            limit_ms: u64::try_from(budget.max_elapsed.as_millis()).unwrap_or(u64::MAX),
+            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        }
+    }
+
+    #[must_use]
     pub fn describe(&self, returned_rows: usize) -> String {
         let limit = match self {
             Self::MaxRows { limit } => format!("max_materialized_rows={limit} reached"),
@@ -228,11 +236,16 @@ pub struct GuardedWriteOutcome {
 pub use crate::bound_sql::WriteScopeProbe;
 
 impl QualifiedTableRef {
-    pub fn from_object_name_for_dialect(
-        name: &ObjectName,
-        dialect: SqlDialectKind,
-    ) -> std::result::Result<Self, GuardedWriteError> {
-        Ok(Self::from_object_name_checked(name, dialect)?)
+    #[must_use]
+    pub(crate) fn relative_to(&self, active_schema: &str) -> Self {
+        Self {
+            schema: self
+                .schema
+                .as_deref()
+                .filter(|s| !s.is_empty() && *s != active_schema)
+                .map(str::to_owned),
+            table: self.table.clone(),
+        }
     }
 
     pub fn parse_expected(
@@ -252,7 +265,7 @@ impl QualifiedTableRef {
                 })
         };
         let fold = |s: &str| match dialect {
-            SqlDialectKind::Sqlite | SqlDialectKind::Postgres => s.to_lowercase(),
+            SqlDialectKind::Sqlite | SqlDialectKind::Postgres => s.to_ascii_lowercase(),
             SqlDialectKind::MySql => s.to_string(),
         };
         if is_bare(trimmed) {
@@ -269,11 +282,11 @@ impl QualifiedTableRef {
                     if matches!(dialect, SqlDialectKind::Sqlite | SqlDialectKind::Postgres) {
                         if let Some(s) = &mut qref.schema {
                             if obj.0[0].quote_style.is_none() {
-                                *s = s.to_lowercase();
+                                *s = s.to_ascii_lowercase();
                             }
                         }
                         if obj.0[obj.0.len() - 1].quote_style.is_none() {
-                            qref.table = qref.table.to_lowercase();
+                            qref.table = qref.table.to_ascii_lowercase();
                         }
                     }
                     return Ok(qref);
@@ -306,11 +319,6 @@ impl QualifiedTableRef {
             Some(_) | None => dialect.quote_ident(&self.table),
         }
     }
-
-    #[must_use]
-    pub fn to_sql_qualified(&self, dialect: SqlDialectKind) -> String {
-        self.quoted(dialect)
-    }
 }
 
 pub(crate) async fn collect_bounded_stream<S, R, F, T>(
@@ -330,7 +338,6 @@ where
     F: Fn(R) -> Result<(Vec<serde_json::Value>, usize)>,
     T: Fn(&sqlx::Error) -> bool,
 {
-    let limit_ms = budget.max_elapsed.as_millis().clamp(1, 3_600_000) as u64;
     let deadline = started + budget.max_elapsed;
     let (mut rows_out, mut materialized_bytes) = (Vec::new(), 0usize);
     let check_cancelled = || {
@@ -342,10 +349,7 @@ where
         }
         Ok(())
     };
-    let elapsed_hit = || SqlStreamLimitHit::MaxElapsed {
-        limit_ms,
-        elapsed_ms: started.elapsed().as_millis() as u64,
-    };
+    let elapsed_hit = || SqlStreamLimitHit::elapsed(budget, started);
     let limit_hit = loop {
         check_cancelled()?;
         let now = Instant::now();

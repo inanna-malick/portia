@@ -37,12 +37,11 @@ pub use jj_dag::{
 };
 
 /// Scratch/cache patterns seeded into `.git/info/exclude` (`"/dist/"`, `"/build/"`, `"/target/"`
-/// strictly root-anchored so `pkg/build/` or `src/dist/` are never hidden, plus both directory and
-/// symlink forms for `node_modules` / `.venv` / root `venv`).
-pub const TRACKED_GIT_EXCLUDE_PATTERNS: [&str; 29] = [
+/// strictly root-anchored so `pkg/build/` or `src/dist/` are never hidden; slash-less
+/// `node_modules`, `.venv`, and `/venv` match both directories and symlinks).
+pub const TRACKED_GIT_EXCLUDE_PATTERNS: &[&str] = &[
     "/.jj/",
     ".exo_*",
-    ".exo_spill/",
     ".coverage*",
     "coverage.out",
     ".pytest_cache/",
@@ -55,11 +54,8 @@ pub const TRACKED_GIT_EXCLUDE_PATTERNS: [&str; 29] = [
     ".nox/",
     "htmlcov/",
     "node_modules",
-    "node_modules/",
     ".venv",
-    ".venv/",
     "/venv",
-    "/venv/",
     ".gocache/",
     ".vulture-cache/",
     ".vitest/",

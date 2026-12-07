@@ -174,7 +174,7 @@ fn guest_cli_preinit_reset_preserves_gitignored_caches_and_uses_anchored_exclude
         base_sha
     );
     let exclude_txt = std::fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
-    for pat in TRACKED_GIT_EXCLUDE_PATTERNS {
+    for &pat in TRACKED_GIT_EXCLUDE_PATTERNS {
         assert!(
             exclude_txt.lines().any(|l| l.trim() == pat),
             "missing pattern {pat:?} in .git/info/exclude"

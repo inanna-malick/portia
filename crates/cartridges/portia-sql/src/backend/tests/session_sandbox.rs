@@ -223,7 +223,7 @@ fn qualified_table_ref_round_trips_mixed_case_writes_across_postgres_mysql_and_s
                 (exp_sch, exp_tbl, SqlWriteOp::Update)
             );
             let wire = parse_single_write_target_table(sql).unwrap();
-            for encoded in [wire, qref.to_sql_qualified(dialect)] {
+            for encoded in [wire, qref.quoted(dialect)] {
                 let parsed_exp = QualifiedTableRef::parse_expected(&encoded, dialect).unwrap();
                 let (stmt_ref, _, _probe) = validate_write_sql_qualified(dialect, sql, op).unwrap();
                 let args = WriteTxArgs {
@@ -294,4 +294,13 @@ fn qualified_table_ref_round_trips_mixed_case_writes_across_postgres_mysql_and_s
         schema: None,
         table: "Items".to_string()
     }));
+
+    // SQLite and PostgreSQL fold unquoted ASCII uppercase only, preserving non-ASCII case (`Ä`, `Ö`).
+    for dialect in [SqlDialectKind::Sqlite, SqlDialectKind::Postgres] {
+        let non_ascii = QualifiedTableRef::parse_expected("Örg.ÄB", dialect).unwrap();
+        assert_eq!(
+            (non_ascii.schema.as_deref(), non_ascii.table.as_str()),
+            (Some("Örg"), "Äb")
+        );
+    }
 }

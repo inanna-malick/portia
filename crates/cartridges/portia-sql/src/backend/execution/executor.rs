@@ -28,7 +28,8 @@ use crate::engine::{QualifiedTableRef, SqlWriteOp, DEFAULT_SQLITE_BUSY_TIMEOUT_M
 
 use super::aggregate_inputs::server::ServerAggregate;
 use super::row_decode::LiveSqlxPool;
-use super::write_tx::{run_mysql_write, run_postgres_write, run_sqlite_write, WriteTxArgs};
+use super::sqlite_write_delta::execute_sqlite_write_with_delta;
+use super::write_tx::{run_mysql_write, run_postgres_write, WriteTxArgs};
 
 mod postgres_read;
 pub use postgres_read::query_postgres_readonly_in_transaction;
@@ -326,10 +327,7 @@ impl SqlxMultiDbBackend {
                             return Ok(ReadonlyQueryOutcome {
                                 columns: Vec::new(), rows: Vec::new(), referenced_tables,
                                 null_elimination: crate::NullElimination::Unobserved,
-                                limit_hit: Some(SqlStreamLimitHit::MaxElapsed {
-                                    limit_ms: budget.max_elapsed.as_millis() as u64,
-                                    elapsed_ms: started.elapsed().as_millis() as u64,
-                                }),
+                                limit_hit: Some(SqlStreamLimitHit::elapsed(budget, started)),
                             });
                         }
                     };
@@ -476,7 +474,10 @@ impl SqlxMultiDbBackend {
                     sqlx::raw_sql("PRAGMA foreign_keys = ON; PRAGMA query_only = OFF;")
                         .execute(&mut *tx)
                         .await?;
-                    match ensure_write_can_commit(run_sqlite_write(&mut tx, &args).await, cancel_flag) {
+                    match ensure_write_can_commit(
+                        execute_sqlite_write_with_delta(&mut tx, &args).await,
+                        cancel_flag,
+                    ) {
                         Ok((n, mutated, epoch_delta)) => {
                             tx.commit().await?;
                             (n, mutated, Some(epoch_delta))

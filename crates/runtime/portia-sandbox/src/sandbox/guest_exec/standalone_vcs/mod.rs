@@ -626,7 +626,7 @@ pub(super) fn seed_tracked_git_exclude_patterns(git_dir: &Path) -> Result<(), St
     };
     let mut existing_lines: BTreeSet<String> =
         exclude_body.lines().map(|l| l.trim().to_owned()).collect();
-    for pat in TRACKED_GIT_EXCLUDE_PATTERNS {
+    for &pat in TRACKED_GIT_EXCLUDE_PATTERNS {
         if !existing_lines.contains(pat) {
             if !exclude_body.is_empty() && !exclude_body.ends_with('\n') {
                 exclude_body.push('\n');

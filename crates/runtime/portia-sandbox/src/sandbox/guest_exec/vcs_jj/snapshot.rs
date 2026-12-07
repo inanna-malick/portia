@@ -88,7 +88,7 @@ pub(super) fn ensure_git_info_exclude(git_dir: &Path) -> VcsResult<()> {
     let existing = std::fs::read_to_string(&exclude_path).unwrap_or_default();
     let existing_lines: HashSet<&str> = existing.lines().map(str::trim).collect();
     let mut to_append = String::new();
-    for pat in TRACKED_GIT_EXCLUDE_PATTERNS {
+    for &pat in TRACKED_GIT_EXCLUDE_PATTERNS {
         if !existing_lines.contains(pat) {
             to_append.push('\n');
             to_append.push_str(pat);

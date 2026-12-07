@@ -51,17 +51,24 @@ pub fn encode_guest_frame<T: Serialize>(msg: &T) -> Result<Vec<u8>, SandboxError
         return Err(err.into());
     }
     let json_len = writer.buf.len().saturating_sub(4);
-    if json_len == 0 {
-        return Err(SandboxError::GuestWireFrame {
-            detail: "guest frame JSON payload must not be empty".to_string(),
-        });
-    }
     let len_u32 =
         u32::try_from(json_len).map_err(|_| SandboxError::GuestWireFrame {
             detail: format!("guest frame length {json_len} overflows u32"),
         })?;
     writer.buf[..4].copy_from_slice(&len_u32.to_be_bytes());
     Ok(writer.buf)
+}
+
+fn parse_frame_len(hdr: [u8; 4]) -> Result<usize, SandboxError> {
+    let len = u32::from_be_bytes(hdr) as usize;
+    if len == 0 || len > MAX_GUEST_FRAME_BYTES {
+        return Err(SandboxError::GuestWireFrame {
+            detail: format!(
+                "guest frame header declared invalid payload length {len} (limit {MAX_GUEST_FRAME_BYTES})"
+            ),
+        });
+    }
+    Ok(len)
 }
 
 /// Decode a single JSON frame body (after stripping the `4`-byte BE length header).
@@ -107,14 +114,7 @@ where
             Err(err) => return Err(SandboxError::GuestIo(err)),
         }
     }
-    let len = u32::from_be_bytes(hdr) as usize;
-    if len == 0 || len > MAX_GUEST_FRAME_BYTES {
-        return Err(SandboxError::GuestWireFrame {
-            detail: format!(
-                "guest frame header declared invalid payload length {len} (limit {MAX_GUEST_FRAME_BYTES})"
-            ),
-        });
-    }
+    let len = parse_frame_len(hdr)?;
     let mut body = vec![0u8; len];
     reader.read_exact(&mut body).map_err(|err| {
         if err.kind() == std::io::ErrorKind::UnexpectedEof {
@@ -126,22 +126,6 @@ where
         }
     })?;
     decode_guest_frame(&body).map(Some)
-}
-
-/// Write one `4`-byte BE length-prefixed frame synchronously and flush `writer`.
-#[allow(dead_code)]
-pub(crate) fn write_guest_frame_sync<W, T>(
-    writer: &mut W,
-    msg: &T,
-) -> Result<(), SandboxError>
-where
-    W: Write,
-    T: Serialize,
-{
-    let frame = encode_guest_frame(msg)?;
-    writer.write_all(&frame)?;
-    writer.flush()?;
-    Ok(())
 }
 
 /// Read one `4`-byte BE length-prefixed frame asynchronously, returning `Ok(None)` on clean EOF.
@@ -169,14 +153,7 @@ where
             Err(err) => return Err(SandboxError::GuestIo(err)),
         }
     }
-    let len = u32::from_be_bytes(hdr) as usize;
-    if len == 0 || len > MAX_GUEST_FRAME_BYTES {
-        return Err(SandboxError::GuestWireFrame {
-            detail: format!(
-                "guest frame header declared invalid payload length {len} (limit {MAX_GUEST_FRAME_BYTES})"
-            ),
-        });
-    }
+    let len = parse_frame_len(hdr)?;
     let mut body = vec![0u8; len];
     reader.read_exact(&mut body).await.map_err(|err| {
         if err.kind() == std::io::ErrorKind::UnexpectedEof {
