@@ -171,8 +171,14 @@ class TestRecurrentSpanGates(unittest.TestCase):
         eng._load_and_widen_cartridge_bundle(_mmu_only_manifest())
         eng._mount_bank(BASE)
         self.assertEqual(eng.extended_intermediate_size, 32)
+        self.assertEqual(eng.cartridges, {})
         self.assertIsNotNone(eng._mounted_banks_sha256)
         self.assertEqual(eng._steered_bank_keys(), frozenset({THINK, ERR_OBS}))
+        for op in ("runtime_metadata", "hello"):
+            self.assertEqual(
+                handle_worker_request(eng, {"op": op})["available_banks"],
+                sorted([THINK, ERR_OBS]),
+            )
         for l_idx in (0, 2):
             self.assertFalse(eng.model.model.layers[l_idx].linear_attn.in_proj_a._forward_hooks)
             self.assertFalse(eng.model.model.layers[l_idx].linear_attn.in_proj_b._forward_hooks)

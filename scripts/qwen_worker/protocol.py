@@ -108,7 +108,11 @@ def handle_worker_request(engine: LiveQwen35Engine, req: dict[str, Any]) -> dict
             "worker_pid": os.getpid(),
             "executable_ready": exec_ready,
             "provenance": prov,
-            "available_banks": sorted(b for b in getattr(engine, "cartridges", {}).keys() if b != "Base"),
+            "available_banks": (
+                sorted(engine._steered_bank_keys())
+                if hasattr(engine, "_steered_bank_keys")
+                else sorted(b for b in getattr(engine, "cartridges", {}).keys() if b != "Base")
+            ),
         }
         if "frontier_slot_batch" in (hello_payload or {}).get("capabilities", ()):
             from .frontier import recommended_width
