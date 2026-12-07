@@ -19,8 +19,9 @@ from ..worker import ResidentCheckpoint, _atomic_write
 from .batch import STAGE_BANK_ARITHMETIC
 from .hooks import HOOKS, capture_receivers
 from .intervention import load_bases, read_deflation_bases
-from .mount import (StageBankSwitch, InstalledNative, Overlay, Substrate, acquisition_resolver, checked_exported_stage_mount,
-                    checked_stage_mount, read_mount)
+from .mount import (StageBankSwitch, InstalledNative, Overlay, Substrate, acquisition_resolver,
+                    apply_layer_a_dense_deltas, checked_exported_stage_mount, checked_stage_mount,
+                    read_layer_a_dense_deltas, read_mount)
 from .placement import measure_probe
 
 
@@ -34,7 +35,8 @@ def _read_request(path, checkpoint_path=None, *, placement_probe=False):
         req = document
     members(req, {"schema_version", "plan_sha256", "allocation_sha256", "checkpoint_config_sha256",
                   "installed_substrate_sha256", "stage_index", "pass", "mount", "placement",
-                  "histories", "inputs", "checkpoint"}, {"acquisition", "deflation_bases", "logit_contrasts"})
+                  "histories", "inputs", "checkpoint"},
+            {"acquisition", "deflation_bases", "logit_contrasts", "layer_a_dense_deltas"})
     req.get("schema_version").one_of({"portia-stage-forward-v2"})
     for name in ("plan_sha256", "allocation_sha256", "checkpoint_config_sha256", "installed_substrate_sha256"):
         sha256(req.get(name))
@@ -74,6 +76,7 @@ def _read_request(path, checkpoint_path=None, *, placement_probe=False):
             if not [i.uint(2**32 - 1) for i in s.get("token_ids").items()]:
                 s.fail("empty token span")
     read_deflation_bases(req)
+    read_layer_a_dense_deltas(req)
     count = len(req.get("histories").value)
     names = set()
     def register_output(field):
@@ -108,7 +111,12 @@ def _read_request(path, checkpoint_path=None, *, placement_probe=False):
 def _projected_resolver(manifest, placement: Field):
     # An empty layer map is valid padding in a projection and mounts no hardware.
     bank_layers = (manifest or {}).get("banks", {})
-    available = {bank for bank, layers in bank_layers.items() if any(layers.values())}
+    rec_layers = (manifest or {}).get("recurrent_span_gates", {})
+    mlp_available = {bank for bank, layers in bank_layers.items() if any(layers.values())}
+    rec_available = {
+        bank for bank, layers in rec_layers.items() if isinstance(layers, dict) and any(layers.values())
+    }
+    available = mlp_available | rec_available
     kind = placement.get("kind").one_of({"permanent_static", "routed"})
     if kind == "permanent_static":
         members(placement, {"kind"})
@@ -246,10 +254,19 @@ def measure_stage(request_path, response_path, *, checkpoint_path, device=None, 
     model = models.acquire(source.root, request["checkpoint"], installed_sha,
                            device, native_path=native_path)
     check_files("during model load")
+    from mech_interp.model_hooks import _get_layers
+
+    dense_deltas = request.get("layer_a_dense_deltas", ())
+    if dense_deltas and manifest is not None and manifest.get("native_slot_replacements"):
+        native_layers = {int(rep["layer_index"]) for rep in manifest["native_slot_replacements"]}
+        for d_spec in dense_deltas:
+            tname = d_spec["tensor_name"]
+            if ".mlp." in tname and any(f".layers.{l}.mlp." in tname for l in native_layers):
+                raise ValueError("layer_a_dense_deltas cannot overlap native_slot_replacements on the same MLP")
     apply_mount = checked_exported_stage_mount if native_path is not None else checked_stage_mount
-    with torch.inference_mode(), apply_mount(model, manifest) as (activate, readback):
+    with torch.inference_mode(), apply_layer_a_dense_deltas(model, dense_deltas), apply_mount(model, manifest) as (activate, readback):
         bases = load_bases(request, model.get_input_embeddings().weight.shape[1])
-        mounted = StageBankSwitch.projected(activate, resolve, manifest)
+        mounted = StageBankSwitch.projected(activate, resolve, manifest, layers=_get_layers(model))
 
         if placement_probe:
             histories, observation = measure_probe(Field(document), model, mounted, request, bases, observed)

@@ -8,6 +8,7 @@ import torch
 from qwen_worker.siblings.common import _register_site_hook
 from worker_common.banks import _clone_past_key_values
 from ...model_hooks import _get_layers
+from worker_common.qwen_mlp import build_recurrent_gate_tables, physical_recurrent_gates
 from .batch import capture_receivers_batched, resolve_stage_batch_size
 from .intervention import replay_history
 from .mount import StageBankSwitch
@@ -46,7 +47,7 @@ def observed_prefix(model, activate, spans):
 
 def _history_forks(model, activate, histories, initial_cache):
     """Keep one verified same-world prefix resident for its sibling cursors at a single mount."""
-    if len(histories) < 2 or not forkable_text_model(model):
+    if len(histories) < 2 or not forkable_text_model(model) or getattr(activate, "has_recurrent_gates", False):
         for i, history in enumerate(histories):
             yield i, history, [], initial_cache
         return
@@ -102,7 +103,9 @@ def capture_actuator_arms(model, activate, histories, contrast, turns):
             or any(history.get("intervention") is not None for history in histories)):
         return None
     layers = _get_layers(model)
-    if not supports_actuator_suffix(model, layers, turns.layer):
+    if not supports_actuator_suffix(
+        model, layers, turns.layer, has_recurrent_gates=getattr(activate, "has_recurrent_gates", False)
+    ):
         return None
     batch_size = resolve_stage_batch_size(next(model.parameters()).device)
     if batch_size < 1:
@@ -163,69 +166,90 @@ def capture_receivers(model, activate, inputs, histories, *, bases=None, family=
             pending = _history_forks(model, activate, histories, initial_cache)
     else:
         pending = _history_forks(model, activate, histories, initial_cache)
-    for index, history, prefix, cache in pending:
-        replay = replay_token_spans if cache is None else partial(replay_token_spans, initial_cache=cache)
-        recorded = []
-        consumed = 0
-        total_tokens = sum(len(span["token_ids"]) for span in history["spans"])
-        hooks = wanted[index]
-        latest = {}
+    pending_list = list(pending)
+    with ExitStack() as rec_stack:
+        scalar_activate = activate
+        if pending_list and getattr(activate, "has_recurrent_gates", False):
+            rec_col_map, _pad, rec_tables = build_recurrent_gate_tables(
+                layers, activate.recurrent_gates, include_pad_col=False
+            )
+            active_col = [0]
 
-        def store(key, value):
-            if not isinstance(value, torch.Tensor) or value.ndim != 3 or value.shape[0] != 1 or value.shape[1] == 0:
-                raise ValueError(f"receiver {key} did not observe a [1, tokens, hidden] activation")
-            if key in latest:
-                raise ValueError(f"receiver {key} fired more than once per forward")
-            latest[key] = value[0, -1].detach().clone()
+            def _scalar_switch(requested_bank: str) -> str:
+                actual = activate(requested_bank)
+                active_col[0] = rec_col_map.get(actual, 0)
+                return actual
 
-        def observed(label, bank, tokens, output):
-            if set(latest) != hooks:
-                raise ValueError("forward did not consume the registered bank and receiver hooks")
-            nonlocal consumed
-            ids = tokens[0].tolist()
-            consumed += len(ids)
-            if recorded and recorded[-1]["requested_bank"] == label["requested_bank"] and recorded[-1]["bank"] == bank:
-                recorded[-1]["token_ids"].extend(ids)
-            else:
-                recorded.append({"requested_bank": label["requested_bank"], "bank": bank, "token_ids": ids})
-            if consumed == total_tokens:
-                if specs := contrasts[index]:
-                    logits = getattr(output, "cursor_logits", None)
-                    if logits is None:
-                        logits = CursorLogits(output.logits[:, -1])
-                    for spec in specs:
-                        rows[index, spec["tensor"]] = logits.margin(0, spec)
-                for key, row in latest.items():
-                    if not row.numel() or not torch.isfinite(row).all().item():
-                        raise ValueError(f"nonfinite or empty receiver {key}")
-                    rows[index, key] = row.to(device="cpu", dtype=torch.float64)
-            latest.clear()
+            rec_stack.enter_context(
+                physical_recurrent_gates(
+                    layers, rec_tables, lambda: (active_col[0], frozenset({active_col[0]}))
+                )
+            )
+            scalar_activate = _scalar_switch
 
-        with ExitStack() as cleanup:
-            for key in hooks:
-                handle = _hook(layers, *key, lambda value, key=key: store(key, value))
-                cleanup.callback(handle.remove)
-            if residual_turn is not None:
-                layer, rotate = residual_turn
-                applied = 0
+        for index, history, prefix, cache in pending_list:
+            replay = replay_token_spans if cache is None else partial(replay_token_spans, initial_cache=cache)
+            recorded = []
+            consumed = 0
+            total_tokens = sum(len(span["token_ids"]) for span in history["spans"])
+            hooks = wanted[index]
+            latest = {}
 
-                def turn_at_cursor(state):
-                    nonlocal applied
-                    if consumed + state.shape[1] != total_tokens:
-                        return state
-                    applied += 1
-                    result = state.clone()
-                    result[0, -1] = rotate(state[0, -1])
-                    return result
+            def store(key, value):
+                if not isinstance(value, torch.Tensor) or value.ndim != 3 or value.shape[0] != 1 or value.shape[1] == 0:
+                    raise ValueError(f"receiver {key} did not observe a [1, tokens, hidden] activation")
+                if key in latest:
+                    raise ValueError(f"receiver {key} fired more than once per forward")
+                latest[key] = value[0, -1].detach().clone()
 
-                cleanup.enter_context(_register_site_hook(layers[layer], "resid_post", turn_at_cursor))
-            with replay_history(layers, history, bases or {}, family) as spans:
-                logits_at = {total_tokens: contrast_token_ids(contrasts[index])} if contrasts[index] else ()
-                replay(model, spans, activate, observed, logits_at=logits_at)
-            if residual_turn is not None and applied != 1:
-                raise ValueError("placement turn must execute once at the registered cursor")
-        observed_histories[index] = {**history, "spans": prefix + recorded}
-        del cache, replay
+            def observed(label, bank, tokens, output):
+                if set(latest) != hooks:
+                    raise ValueError("forward did not consume the registered bank and receiver hooks")
+                nonlocal consumed
+                ids = tokens[0].tolist()
+                consumed += len(ids)
+                if recorded and recorded[-1]["requested_bank"] == label["requested_bank"] and recorded[-1]["bank"] == bank:
+                    recorded[-1]["token_ids"].extend(ids)
+                else:
+                    recorded.append({"requested_bank": label["requested_bank"], "bank": bank, "token_ids": ids})
+                if consumed == total_tokens:
+                    if specs := contrasts[index]:
+                        logits = getattr(output, "cursor_logits", None)
+                        if logits is None:
+                            logits = CursorLogits(output.logits[:, -1])
+                        for spec in specs:
+                            rows[index, spec["tensor"]] = logits.margin(0, spec)
+                    for key, row in latest.items():
+                        if not row.numel() or not torch.isfinite(row).all().item():
+                            raise ValueError(f"nonfinite or empty receiver {key}")
+                        rows[index, key] = row.to(device="cpu", dtype=torch.float64)
+                latest.clear()
+
+            with ExitStack() as cleanup:
+                for key in hooks:
+                    handle = _hook(layers, *key, lambda value, key=key: store(key, value))
+                    cleanup.callback(handle.remove)
+                if residual_turn is not None:
+                    layer, rotate = residual_turn
+                    applied = 0
+
+                    def turn_at_cursor(state):
+                        nonlocal applied
+                        if consumed + state.shape[1] != total_tokens:
+                            return state
+                        applied += 1
+                        result = state.clone()
+                        result[0, -1] = rotate(state[0, -1])
+                        return result
+
+                    cleanup.enter_context(_register_site_hook(layers[layer], "resid_post", turn_at_cursor))
+                with replay_history(layers, history, bases or {}, family) as spans:
+                    logits_at = {total_tokens: contrast_token_ids(contrasts[index])} if contrasts[index] else ()
+                    replay(model, spans, scalar_activate, observed, logits_at=logits_at)
+                if residual_turn is not None and applied != 1:
+                    raise ValueError("placement turn must execute once at the registered cursor")
+            observed_histories[index] = {**history, "spans": prefix + recorded}
+            del cache, replay
     matrices = {
         field["tensor"]: torch.stack([rows[i, (field["layer"], field["hook"])] for i in field["history_indices"]])
         for field in inputs

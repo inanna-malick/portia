@@ -17,12 +17,25 @@ class ActuatorTurns:
     rotate: Callable[[torch.Tensor, bool], torch.Tensor]
 
 
-def supports_actuator_suffix(model, layers, turn_layer):
+def supports_actuator_suffix(model, layers, turn_layer, *, has_recurrent_gates: bool = False):
+    if has_recurrent_gates:
+        return False
     from transformers.models.qwen3.modeling_qwen3 import Qwen3DecoderLayer, Qwen3Model
     from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5DecoderLayer, Qwen3_5TextModel
 
     decoder = model.base_model
     layer_type = {Qwen3Model: Qwen3DecoderLayer, Qwen3_5TextModel: Qwen3_5DecoderLayer}.get(type(decoder))
+    for layer in layers:
+        lin = getattr(layer, "linear_attn", None)
+        if lin is not None:
+            for pname in ("in_proj_a", "in_proj_b"):
+                proj = getattr(lin, pname, None)
+                if proj is not None and (
+                    "forward" in vars(proj)
+                    or getattr(proj, "_forward_hooks", None)
+                    or getattr(proj, "bias", None) is not None
+                ):
+                    return False
     return (layer_type is not None and decoder.layers is layers
             and 0 <= turn_layer < len(layers) == decoder.config.num_hidden_layers
             and not decoder.training and all(type(layer) is layer_type and not layer.training for layer in layers)

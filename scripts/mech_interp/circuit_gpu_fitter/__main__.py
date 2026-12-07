@@ -17,11 +17,13 @@ from .worker import ResidentCheckpoint, fit_request
 
 def serve_stages(checkpoint, device, frames, acknowledgments):
     from .stage_forward import measure_stage
+    from .stage_forward.micro_probe import run_micro_probe_rpc
 
     checkpoint = checkpoint.resolve(strict=True)
     resident = ResidentCheckpoint()
     operations = {"stage_forward": measure_stage, "fit": fit_request,
-                  "placement_probe": partial(measure_stage, placement_probe=True)}
+                  "placement_probe": partial(measure_stage, placement_probe=True),
+                  "micro_probe": run_micro_probe_rpc}
     for line in frames:
         frame = Field(parse_json(line, "stage worker stdin"))
         members(frame, {"op", "request", "response"})

@@ -17,6 +17,29 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+try:
+    from beartype import beartype as _beartype
+    from jaxtyping import Bool, Float, Int, jaxtyped as _jaxtyped
+
+    def jaxtyped(fn):
+        return _jaxtyped(typechecker=_beartype)(fn)
+except ImportError:
+    class _TensorAxisMeta(type):
+        def __getitem__(cls, _spec):
+            return torch.Tensor
+
+    class Float(metaclass=_TensorAxisMeta):  # type: ignore[no-redef]
+        pass
+
+    class Int(metaclass=_TensorAxisMeta):  # type: ignore[no-redef]
+        pass
+
+    class Bool(metaclass=_TensorAxisMeta):  # type: ignore[no-redef]
+        pass
+
+    def jaxtyped(fn):  # type: ignore[no-redef]
+        return fn
+
 from ...model_hooks import (
     CartridgeBankMounter,
     _get_layers,
@@ -49,6 +72,9 @@ from .prosthetics import (
     _resolve_final_norm_scale,
     _resolve_rmsnorm_convention_and_eps,
     _scale_raw_norm_weight,
+    heterodyne_2port,
+    ran_intersection_svd,
+    skew_judo_2slot,
 )
 from .guard import (
     _count_recursive_hooks,
@@ -60,6 +86,9 @@ from .guard import (
 )
 from .induction import (
     _extract_anti_echo_block,
+    eval_swiglu_gated,
+    nullsafe_deficit_pedal,
+    ov_cotangent_pullback,
     project_out_downstream_anti_echo,
     resolve_obligation_readout_unit,
 )

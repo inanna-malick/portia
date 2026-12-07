@@ -99,20 +99,53 @@ class Stage:
 
     @classmethod
     def read(cls, field: Field) -> Stage:
-        members(field, {"key", "layer", "kernel", "inputs", "outputs", "selectors"})
         k = field.get("kernel")
-        identifier(k.get("kind"))
+        kind = identifier(k.get("kind"))
+        req_keys = {"key", "layer", "kernel", "inputs", "outputs"} if kind == "micro_probe" else {
+            "key", "layer", "kernel", "inputs", "outputs", "selectors",
+        }
+        opt_keys = {"selectors"} if kind == "micro_probe" else frozenset()
+        members(field, req_keys, opt_keys)
         inputs, outputs = tensor_names(field.get("inputs")), tensor_names(field.get("outputs"))
         if not outputs or len(set(outputs.values())) != len(outputs):
             field.get("outputs").fail("expected distinct named stage outputs")
+        if "selectors" in field.obj() and field.get("selectors").value is not None:
+            selectors = Selectors.read(
+                field.get("selectors"), separate_role_arrays=(kind == "nope_relational_bridge")
+            )
+        else:
+            selectors = Selectors((), (), (), (), (), ())
         return cls(
             identifier(field.get("key")),
             field.get("layer").uint(2**32 - 1),
             k,
             inputs,
             outputs,
-            Selectors.read(field.get("selectors"), separate_role_arrays=k.get("kind").text() == "nope_relational_bridge"),
+            selectors,
         )
+
+
+def stage_requires_model(stage: Stage) -> bool:
+    """Return True when `stage` reads weights or forwards from the installed physical checkpoint."""
+    k = stage.kernel
+    kind = k.get("kind").text()
+    if kind in {"laminar_transport", "nope_relational_bridge", "micro_probe", "ov_cotangent_pullback"}:
+        return True
+    if "w_u_top_basis" in stage.inputs:
+        return False
+    if "protect_w_u_top" in k.obj() and k.get("protect_w_u_top").value is not None:
+        pw = k.get("protect_w_u_top").value
+        if isinstance(pw, bool):
+            return pw
+        if isinstance(pw, int) and pw >= 0:
+            return pw > 0
+        k.get("protect_w_u_top").fail("protect_w_u_top must be a boolean or nonnegative integer")
+    return kind in {
+        "nullsafe_deficit_pedal",
+        "ran_intersection_svd",
+        "skew_judo_2slot",
+        "heterodyne_2port",
+    }
 
 
 @dataclass(frozen=True)
@@ -121,10 +154,21 @@ class FitRequest:
     installed_substrate_sha256: str | None
     mode: str
     checkpoint: dict
-    capture: Sidecar
+    capture: Sidecar | None
     supplemental: Sidecar | None
     operands: Sidecar | None
+    recurrent_shutter_request: Sidecar | None
+    micro_probe: dict | None
+    vram_probe_sha256: str | None
     stages: tuple[Stage, ...]
+
+    @property
+    def requires_model(self) -> bool:
+        return (
+            self.micro_probe is not None
+            or self.vram_probe_sha256 is not None
+            or any(stage_requires_model(s) for s in self.stages)
+        )
 
     @classmethod
     def open(cls, path: Path) -> FitRequest:
@@ -132,8 +176,19 @@ class FitRequest:
         root = Field(parse_json(raw, path))
         members(
             root,
-            {"schema_version", "compilation_mode", "plan_sha256", "checkpoint", "capture", "stages"},
-            {"supplemental", "operands", "source_sha256", "installed_substrate_sha256", "fit_knobs", "fit_knobs_sha256"},
+            {"schema_version", "compilation_mode", "plan_sha256", "checkpoint", "stages"},
+            {
+                "capture",
+                "supplemental",
+                "operands",
+                "recurrent_shutter_request",
+                "micro_probe",
+                "vram_probe_sha256",
+                "source_sha256",
+                "installed_substrate_sha256",
+                "fit_knobs",
+                "fit_knobs_sha256",
+            },
         )
         root.get("schema_version").one_of({"portia-circuit-fit-request-v1"})
         mode = root.get("compilation_mode").one_of({"wind_tunnel_rapid", "release_sealed"})
@@ -175,25 +230,58 @@ class FitRequest:
         stages = tuple(Stage.read(f) for f in root.get("stages").items())
         installed = (
             sha256(root.get("installed_substrate_sha256"))
-            if "installed_substrate_sha256" in root.obj()
+            if ("installed_substrate_sha256" in root.obj() and root.get("installed_substrate_sha256").value is not None)
             else None
         )
-        if installed is None and any(
-            s.kernel.get("kind").value in {"laminar_transport", "nope_relational_bridge"} for s in stages
-        ):
+        shutter_field = root.get("recurrent_shutter_request", None)
+        shutter_req = None if shutter_field.value is None else Sidecar.read(shutter_field, capture=False)
+        if shutter_req is not None and installed is None:
+            root.fail("recurrent_shutter_request requires installed_substrate_sha256")
+
+        mp_field = root.get("micro_probe", None)
+        if mp_field.value is not None:
+            from .stage_forward.micro_probe import parse_micro_probe_spec
+
+            micro_probe = parse_micro_probe_spec(mp_field)
+        else:
+            micro_probe = None
+
+        vp_field = root.get("vram_probe_sha256", None)
+        vram_probe_sha = None if vp_field.value is None else sha256(vp_field)
+
+        cap_field = root.get("capture", None)
+        has_inline_probe = (
+            micro_probe is not None
+            or vram_probe_sha is not None
+            or any(s.kernel.get("kind").text() == "micro_probe" for s in stages)
+        )
+        if cap_field.value is None and not has_inline_probe:
+            root.fail("missing fields ['capture'], unknown fields []")
+        capture = None if cap_field.value is None else Sidecar.read(cap_field, capture=True)
+
+        needs_model = (
+            micro_probe is not None
+            or vram_probe_sha is not None
+            or any(stage_requires_model(s) for s in stages)
+        )
+        if installed is None and needs_model:
             root.fail("checkpoint-consuming fit requires installed_substrate_sha256")
         keys = [s.key for s in stages]
         names = [name for s in stages for name in s.outputs.values()]
         if not stages or len(set(keys)) != len(keys) or len(set(names)) != len(names):
             root.get("stages").fail("expected nonempty stages with unique stage and output keys")
         extra = root.get("supplemental", None)
+        op_field = root.get("operands", None)
         return cls(
             hashlib.sha256(raw).hexdigest(),
             installed,
             mode,
             checkpoint.obj(),
-            Sidecar.read(root.get("capture"), capture=True),
+            capture,
             None if extra.value is None else Sidecar.read(extra, capture=False),
-            Sidecar.read(root.get("operands"), capture=False) if "operands" in root.obj() else None,
+            None if op_field.value is None else Sidecar.read(op_field, capture=False),
+            shutter_req,
+            micro_probe,
+            vram_probe_sha,
             stages,
         )

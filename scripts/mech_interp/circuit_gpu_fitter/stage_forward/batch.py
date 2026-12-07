@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import gc
 import os
 import traceback
@@ -11,7 +11,14 @@ import traceback
 import torch
 
 from qwen_worker.siblings.common import _register_site_hook
-from worker_common.qwen_mlp import ProjectionRows, SlotProjection, physical_bank_projections
+from worker_common.qwen_mlp import (
+    LayerRecurrentGateTable,
+    ProjectionRows,
+    SlotProjection,
+    build_recurrent_gate_tables,
+    physical_bank_projections,
+    physical_recurrent_gates,
+)
 
 from .mount import StageBankSwitch
 from ...sql_organs.cursor_logits import contrast_token_ids, project_cursor_logits
@@ -92,6 +99,9 @@ class _BankRoutingPlan:
     req_to_actual: dict[str, str]
     mux_bank_names: tuple[str, ...]
     layer_bank_specs: dict[int, list[tuple[int, list[SlotProjection]]]]
+    rec_bank_to_col: dict[str, int] = field(default_factory=dict)
+    rec_pad_col: int | None = None
+    layer_recurrent_tables: dict[int, LayerRecurrentGateTable] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -169,7 +179,8 @@ def _verified_bank_edits(layers, activate, actual_to_req, base_actual):
 
 
 def _resolve_bank_mux(layers, activate, unique_req_banks: list[str]) -> _BankRoutingPlan | None:
-    if len(unique_req_banks) == 1:
+    has_rec = isinstance(activate, StageBankSwitch) and activate.has_recurrent_gates
+    if len(unique_req_banks) == 1 and not has_rec:
         only_req = unique_req_banks[0]
         return _BankRoutingPlan({only_req: activate(only_req)}, (), {})
 
@@ -179,7 +190,7 @@ def _resolve_bank_mux(layers, activate, unique_req_banks: list[str]) -> _BankRou
         return None
     req_to_actual = {req: activate.resolve(req) for req in unique_req_banks}
     actual_to_req = {actual: req for req, actual in req_to_actual.items()}
-    if len(actual_to_req) == 1:
+    if len(actual_to_req) == 1 and not has_rec:
         activate(next(iter(actual_to_req.values())))
         return _BankRoutingPlan(req_to_actual, (), {})
 
@@ -190,12 +201,20 @@ def _resolve_bank_mux(layers, activate, unique_req_banks: list[str]) -> _BankRou
         activate("Base")
     if edits is None:
         return None
-    names = tuple(edits)
+    rec_banks = [b for b in actual_to_req if b != base_actual and b in activate.recurrent_gates] if has_rec else []
+    names = tuple(dict.fromkeys([*edits.keys(), *rec_banks]))
     layer_specs = defaultdict(list)
     for column, bank in enumerate(names):
-        for layer, slots in edits[bank].items():
-            layer_specs[layer].append((column, [slots]))
-    return _BankRoutingPlan(req_to_actual, names, dict(layer_specs))
+        if bank in edits:
+            for layer, slots in edits[bank].items():
+                layer_specs[layer].append((column, [slots]))
+    active_rec_staged = {b: activate.recurrent_gates[b] for b in rec_banks} if rec_banks else {}
+    rec_b2c, rec_pad, rec_tables = (
+        build_recurrent_gate_tables(layers, active_rec_staged, include_pad_col=True)
+        if active_rec_staged
+        else ({}, None, {})
+    )
+    return _BankRoutingPlan(req_to_actual, names, dict(layer_specs), rec_b2c, rec_pad, rec_tables)
 
 
 def capture_receivers_batched(
@@ -293,10 +312,11 @@ def capture_receivers_batched(
     decoder = model.base_model
     bank_to_col = {name: i for i, name in enumerate(plan.mux_bank_names)}
     routing = (None, frozenset())
+    rec_routing: tuple[torch.Tensor | None, frozenset[int]] = (None, frozenset())
     max_batch_tokens = _max_batch_tokens_for_device(device)
 
     def run_slice(batch_items: list[_ScheduleGroup]) -> dict:
-        nonlocal routing
+        nonlocal routing, rec_routing
         bsz = len(batch_items)
         t_max = batch_items[0].total_tokens
         t_min = batch_items[-1].total_tokens
@@ -319,19 +339,36 @@ def capture_receivers_batched(
 
         if bank_to_col:
             ids = torch.full((bsz, t_max), -1, dtype=torch.int32)
+            pad_fill = plan.rec_pad_col if (plan.rec_pad_col is not None and t_min != t_max) else 0
+            rec_ids = (
+                torch.full((bsz, t_max), pad_fill, dtype=torch.long)
+                if plan.layer_recurrent_tables
+                else None
+            )
             present_cols: set[int] = set()
+            rec_present: set[int] = {pad_fill} if (rec_ids is not None and t_min != t_max) else set()
             for b, item in enumerate(batch_items):
                 pos_cursor = 0
                 for actual_bank, tids in item.exec_spans:
                     span_len = len(tids)
                     col = bank_to_col.get(actual_bank)
+                    if rec_ids is not None:
+                        rcol = plan.rec_bank_to_col.get(actual_bank, 0)
+                        rec_ids[b, pos_cursor : pos_cursor + span_len] = rcol
+                        rec_present.add(rcol)
                     if col is not None:
                         ids[b, pos_cursor : pos_cursor + span_len] = col
                         present_cols.add(col)
                     pos_cursor += span_len
             routing = (ids.to(device=device), frozenset(present_cols))
+            rec_routing = (
+                (rec_ids.to(device=device), frozenset(rec_present))
+                if rec_ids is not None
+                else (None, frozenset())
+            )
         else:
             routing = (None, frozenset())
+            rec_routing = (None, frozenset())
 
         batch_hooks = sorted({hk for item in batch_items for hk in item.wanted_hooks})
         latest: dict[tuple[int, str], torch.Tensor] = {}
@@ -418,9 +455,13 @@ def capture_receivers_batched(
         finally:
             latest.clear()
             routing = (None, frozenset())
+            rec_routing = (None, frozenset())
 
     effective_batch_size = max(1, batch_size)
-    with physical_bank_projections(layers, plan.layer_bank_specs, lambda: routing):
+    with (
+        physical_bank_projections(layers, plan.layer_bank_specs, lambda: routing),
+        physical_recurrent_gates(layers, plan.layer_recurrent_tables, lambda: rec_routing),
+    ):
         start = 0
         while start < len(groups):
             t_max = groups[start].total_tokens
