@@ -106,103 +106,15 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             let Some(node) = self.nodes.get(&actor_id) else {
                 return Err(SchedulerError::UnknownActor { actor: actor_id });
             };
-            legal_channels(&node.episode.epistemic)
+            crate::automaton::legal_channels_for_profile(
+                &node.episode.epistemic,
+                turn_spec.wire_profile,
+            )
         };
-        let branch_max_payload = turn_spec
-            .branches
-            .iter()
-            .find(|b| b.channel == channel)
-            .map(|b| b.max_payload_tokens)
-            .unwrap_or(DEFAULT_MAX_TOOL_PAYLOAD_TOKENS);
-
-        let parsed_res = if !legal_now.contains(channel) {
-            Err(ModelVisibleToolError::IllegalToolCall {
-                tool: channel.as_str().to_string(),
-                detail: "channel is epistemically sealed in current state".to_string(),
-            })
-        } else if payload_truncated {
-            Err(ModelVisibleToolError::PayloadTruncated {
-                channel: channel.as_str().to_string(),
-                max_tokens: branch_max_payload,
-            })
-        } else {
-            parse_channel_payload(turn_spec.wire_profile, channel, &raw_payload)
-        };
-
         let thinking_budget_forced = completed
             .spans
             .iter()
             .any(|span| span.thinking_budget_forced);
-        let termination = if payload_truncated {
-            portia_core::exo::ExoTurnTerminationKind::PayloadTruncated
-        } else if parsed_res.is_err() {
-            portia_core::exo::ExoTurnTerminationKind::MalformedPayload
-        } else if thinking_budget_forced {
-            portia_core::exo::ExoTurnTerminationKind::ThinkingBudgetForced
-        } else {
-            portia_core::exo::ExoTurnTerminationKind::Clean
-        };
-
-        // ADR-02: snapshot primary `/app` digest before mutating child tool calls so we verify
-        // out-of-tree sibling isolation at `H = 0`.
-        let root_digest_before_child = if actor_id != self.root_id
-            && matches!(
-                channel,
-                ExoChannel::Edit
-                    | ExoChannel::Bash
-                    | ExoChannel::Python
-                    | ExoChannel::Commit
-                    | ExoChannel::Rewind
-            ) {
-            Some(
-                self.sandbox
-                    .actor_tracked_tree_digest(self.root_id.actor_id())
-                    .await?,
-            )
-        } else {
-            None
-        };
-        let DispatchedTool {
-            scheduler_turn_outcome,
-            defer_parent_integration,
-            defer_child_escalation,
-            should_prefill_obs,
-            append_turn_record,
-            splice_for_tape,
-            replay_for_tape,
-            parsed_call_opt,
-            mut tool_outcome,
-        } = self
-            .dispatch_tool(
-                worker,
-                ToolTurn {
-                    actor_id: &actor_id,
-                    kv_slot: &kv_slot,
-                    turn_id,
-                    pre_snap: &pre_snap,
-                    completed: &completed,
-                    pre_posture,
-                },
-                parsed_res,
-            )
-            .await?;
-        if let Some(root_before) = root_digest_before_child {
-            let root_after = self
-                .sandbox
-                .actor_tracked_tree_digest(self.root_id.actor_id())
-                .await?;
-            if root_after.diff_sha256 != root_before.diff_sha256
-                || root_after.jj_commit_id != root_before.jj_commit_id
-            {
-                return Err(SchedulerError::Harness(HarnessInternalError::JjFailure {
-                    op: Cow::Borrowed("adr02_root_isolation_invariant"),
-                    detail: format!(
-                        "child `{actor_id}` turn `{turn_id}` (`{channel}`) mutated primary root workspace ({} -> {})",
-                        root_before.jj_commit_id, root_after.jj_commit_id
-                    ),
-                }));
-            }
-        }
 
         let existing_tokens_before_append = self.nodes.get(&actor_id).map_or(0, |n| {
             flatten_token_tape(&n.episode.context_tree).total_tokens
@@ -213,62 +125,208 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             existing_tokens_before_append + self.last_turn_tokens.len()
         };
 
-        let mut built_obs_tokens: Option<FramedWireTokens> = None;
-        if append_turn_record {
-            if should_prefill_obs {
-                self.maybe_inject_soft_high_water_warning(&actor_id, &completed, &mut tool_outcome);
-            }
-            if let Some(node) = self.nodes.get_mut(&actor_id) {
-                let rec = build_turn_record_for_completed(
+        let (
+            scheduler_turn_outcome,
+            defer_parent_integration,
+            defer_child_escalation,
+            splice_for_tape,
+            replay_for_tape,
+            parsed_call_opt,
+            tool_outcome,
+            termination,
+            obs_tokens_for_tape,
+        ) = if turn_spec.wire_profile == portia_core::exo::ExoWireProfile::TmlNativeBash {
+            let tml_disp = self
+                .dispatch_and_record_tml_native_bash_turn(
+                    worker,
+                    &actor_id,
+                    &kv_slot,
                     turn_id,
-                    kv_seq_len,
                     pre_snap,
                     post_snap,
                     &completed,
                     raw_deflated_intervention,
-                    parsed_call_opt.clone(),
-                    tool_outcome.clone(),
-                    self.bpe_encoder.as_ref(),
-                )?;
-                built_obs_tokens = Some(rec.obs_tokens.clone());
-                node.episode.context_tree.children.push(RoseTree {
-                    label: ContextNode::TurnRecord(Box::new(rec)),
-                    children: Vec::new(),
-                });
-            }
-        }
+                    payload_truncated,
+                    thinking_budget_forced,
+                )
+                .await?;
+            (
+                tml_disp.scheduler_turn_outcome,
+                None,
+                None,
+                None,
+                None,
+                tml_disp.parsed_call_opt,
+                tml_disp.tool_outcome,
+                tml_disp.termination,
+                tml_disp.obs_tokens_for_tape,
+            )
+        } else {
+            let branch_max_payload = turn_spec
+                .branches
+                .iter()
+                .find(|b| b.channel == channel)
+                .map(|b| b.max_payload_tokens)
+                .unwrap_or(DEFAULT_MAX_TOOL_PAYLOAD_TOKENS);
 
-        let mut obs_tokens_for_tape: Option<Vec<u32>> = None;
-        if should_prefill_obs {
-            let obs_tokens = match built_obs_tokens {
-                Some(toks) => toks,
-                None => {
-                    let body = tool_outcome.format_plate24b_payload(turn_id, kv_seq_len);
-                    let bpe = encode_plain_internal(self.bpe_encoder.as_ref(), &body)?;
-                    let tool_name_bpe = encode_plain_internal(
+            let parsed_res = if !legal_now.contains(channel) {
+                Err(ModelVisibleToolError::IllegalToolCall {
+                    tool: channel.as_str().to_string(),
+                    detail: "channel is epistemically sealed in current state".to_string(),
+                })
+            } else if payload_truncated {
+                Err(ModelVisibleToolError::PayloadTruncated {
+                    channel: channel.as_str().to_string(),
+                    max_tokens: branch_max_payload,
+                })
+            } else {
+                parse_channel_payload(turn_spec.wire_profile, channel, &raw_payload)
+            };
+
+            let termination = if payload_truncated {
+                portia_core::exo::ExoTurnTerminationKind::PayloadTruncated
+            } else if parsed_res.is_err() {
+                portia_core::exo::ExoTurnTerminationKind::MalformedPayload
+            } else if thinking_budget_forced {
+                portia_core::exo::ExoTurnTerminationKind::ThinkingBudgetForced
+            } else {
+                portia_core::exo::ExoTurnTerminationKind::Clean
+            };
+
+            // ADR-02: snapshot primary `/app` digest before mutating child tool calls so we verify
+            // out-of-tree sibling isolation at `H = 0`.
+            let root_digest_before_child = if actor_id != self.root_id
+                && matches!(
+                    channel,
+                    ExoChannel::Edit
+                        | ExoChannel::Bash
+                        | ExoChannel::Python
+                        | ExoChannel::Commit
+                        | ExoChannel::Rewind
+                ) {
+                Some(
+                    self.sandbox
+                        .actor_tracked_tree_digest(self.root_id.actor_id())
+                        .await?,
+                )
+            } else {
+                None
+            };
+            let DispatchedTool {
+                scheduler_turn_outcome,
+                defer_parent_integration,
+                defer_child_escalation,
+                should_prefill_obs,
+                append_turn_record,
+                splice_for_tape,
+                replay_for_tape,
+                parsed_call_opt,
+                mut tool_outcome,
+            } = self
+                .dispatch_tool(
+                    worker,
+                    ToolTurn {
+                        actor_id: &actor_id,
+                        kv_slot: &kv_slot,
+                        turn_id,
+                        pre_snap: &pre_snap,
+                        completed: &completed,
+                        pre_posture,
+                    },
+                    parsed_res,
+                )
+                .await?;
+            if let Some(root_before) = root_digest_before_child {
+                let root_after = self
+                    .sandbox
+                    .actor_tracked_tree_digest(self.root_id.actor_id())
+                    .await?;
+                if root_after.diff_sha256 != root_before.diff_sha256
+                    || root_after.jj_commit_id != root_before.jj_commit_id
+                {
+                    return Err(SchedulerError::Harness(HarnessInternalError::JjFailure {
+                        op: Cow::Borrowed("adr02_root_isolation_invariant"),
+                        detail: format!(
+                            "child `{actor_id}` turn `{turn_id}` (`{channel}`) mutated primary root workspace ({} -> {})",
+                            root_before.jj_commit_id, root_after.jj_commit_id
+                        ),
+                    }));
+                }
+            }
+
+            let mut built_obs_tokens: Option<FramedWireTokens> = None;
+            if append_turn_record {
+                if should_prefill_obs {
+                    self.maybe_inject_soft_high_water_warning(
+                        &actor_id,
+                        &completed,
+                        &mut tool_outcome,
+                    );
+                }
+                if let Some(node) = self.nodes.get_mut(&actor_id) {
+                    let rec = build_turn_record_for_completed(
+                        turn_id,
+                        kv_seq_len,
+                        pre_snap,
+                        post_snap,
+                        &completed,
+                        raw_deflated_intervention,
+                        parsed_call_opt.clone(),
+                        tool_outcome.clone(),
                         self.bpe_encoder.as_ref(),
-                        tool_outcome.channel().as_str(),
                     )?;
-                    match &tool_outcome {
-                        ExoToolOutcome::Ok { .. } => {
-                            FramedWireTokens::frame_named_tool_obs(&tool_name_bpe, &bpe)
-                        }
-                        ExoToolOutcome::ModelError { .. } => {
-                            FramedWireTokens::frame_named_tool_error(&tool_name_bpe, &bpe)
+                    built_obs_tokens = Some(rec.obs_tokens.clone());
+                    node.episode.context_tree.children.push(RoseTree {
+                        label: ContextNode::TurnRecord(Box::new(rec)),
+                        children: Vec::new(),
+                    });
+                }
+            }
+
+            let mut obs_tokens_for_tape: Option<Vec<u32>> = None;
+            if should_prefill_obs {
+                let obs_tokens = match built_obs_tokens {
+                    Some(toks) => toks,
+                    None => {
+                        let body = tool_outcome.format_plate24b_payload(turn_id, kv_seq_len);
+                        let bpe = encode_plain_internal(self.bpe_encoder.as_ref(), &body)?;
+                        let tool_name_bpe = encode_plain_internal(
+                            self.bpe_encoder.as_ref(),
+                            tool_outcome.channel().as_str(),
+                        )?;
+                        match &tool_outcome {
+                            ExoToolOutcome::Ok { .. } => {
+                                FramedWireTokens::frame_named_tool_obs(&tool_name_bpe, &bpe)
+                            }
+                            ExoToolOutcome::ModelError { .. } => {
+                                FramedWireTokens::frame_named_tool_error(&tool_name_bpe, &bpe)
+                            }
                         }
                     }
-                }
-            };
-            obs_tokens_for_tape = Some(obs_tokens.as_slice().to_vec());
-            Self::prefill_tool_observation_on_slot(
-                worker,
-                &kv_slot,
-                turn_id,
-                kv_seq_len,
-                &obs_tokens,
-                &tool_outcome,
-            )?;
-        }
+                };
+                obs_tokens_for_tape = Some(obs_tokens.as_slice().to_vec());
+                Self::prefill_tool_observation_on_slot(
+                    worker,
+                    &kv_slot,
+                    turn_id,
+                    kv_seq_len,
+                    &obs_tokens,
+                    &tool_outcome,
+                )?;
+            }
+
+            (
+                scheduler_turn_outcome,
+                defer_parent_integration,
+                defer_child_escalation,
+                splice_for_tape,
+                replay_for_tape,
+                parsed_call_opt,
+                tool_outcome,
+                termination,
+                obs_tokens_for_tape,
+            )
+        };
 
         // Advance actor's pure coalgebra state + closed-loop L23 / Visit-41 telemetry + ReplayTape!
         self.sandbox.select_actor(actor_id.actor_id())?;
@@ -338,8 +396,13 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                     env_state: env_for_tape,
                     observation: tool_outcome.clone(),
             })?;
-            let coalgebra_terminal = matches!(channel, ExoChannel::Respond | ExoChannel::Escalate)
-                && legal_now.contains(channel);
+            let coalgebra_terminal =
+                if turn_spec.wire_profile == portia_core::exo::ExoWireProfile::TmlNativeBash {
+                    node.episode.tml_bash_terminal
+                } else {
+                    matches!(channel, ExoChannel::Respond | ExoChannel::Escalate)
+                        && legal_now.contains(channel)
+                };
             if !coalgebra_terminal {
                 if let Some((_, sp_rep)) = splice_for_tape {
                     node.replay_tape

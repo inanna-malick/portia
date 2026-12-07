@@ -1,0 +1,802 @@
+"""First-party `tml_v0` single-tool `bash` wire decoding (`ExoWireProfile::TmlNativeBash`).
+
+Implements unconstrained natural-BPE `<|content_thinking|>` continuation, post-thinking `tml_v0`
+assistant envelope decoding (`[200001, 33131 ('bash'), 200049, ...json..., 200010, 200006]` and
+non-terminating `[200001, 200004, ...text..., 200010, 200006]` blocks), `GuidedReplay` teacher
+forcing, `33131` vs `200_004` Coda-Lens handoff contrast, and batched `GenerateDeflatedSiblings`
+support on stock checkpoints without `200_039..200_056` `Exo` ISA opcode patches.
+"""
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass
+from typing import Any
+
+import torch
+
+from worker_common.banks import AnchorKind, BASE_BANK
+from worker_common.utf8_stream import IncrementalUtf8Decoder
+
+TOK_H200K_BASH_NAME: int = 33_131
+TML_NATIVE_BASH_MAX_BLOCKS: int = 8
+
+
+def is_tml_native_bash_profile(raw: Any) -> bool:
+    """Return `True` when `raw` selects `ExoWireProfile::TmlNativeBash`."""
+    norm = str(raw or "").strip().lower()
+    return norm in ("tmlnativebash", "tml_native_bash", "tml-native-bash")
+
+
+def resolve_profile_min_p(
+    sampling: dict[str, Any],
+    req: dict[str, Any],
+    *,
+    is_tml_native_bash: bool,
+    default_exo_min_p: float,
+) -> float | None:
+    """Resolve `min_p`, defaulting `TmlNativeBash` to `0.0` (`generation_config.json`) when unset."""
+    if "min_p" in sampling:
+        raw = sampling["min_p"]
+        return float(raw) if raw is not None else None
+    if "min_p" in req:
+        raw = req["min_p"]
+        return float(raw) if raw is not None else None
+    return 0.0 if is_tml_native_bash else float(default_exo_min_p)
+
+
+def resolve_bash_header_token_ids(engine: Any) -> list[int]:
+    """Encode `'bash'` in the active checkpoint's natural BPE (`[33131]` on `H200k`)."""
+    ids = [int(t) for t in engine.plain_codec.encode_plain("bash")]
+    if ids:
+        return ids
+    limit = int(getattr(engine, "natural_vocab_limit", TOK_H200K_BASH_NAME + 1))
+    return [TOK_H200K_BASH_NAME if TOK_H200K_BASH_NAME < limit else 0]
+
+
+def compute_tml_native_bash_coda_margin_and_map(
+    logits_1d: torch.Tensor | None,
+    *,
+    engine: Any,
+    tok_content_text: int,
+) -> tuple[float | None, dict[str, float]]:
+    """Measure `CodaAndAction` contrast at `200_001 -> {bash ('33131') vs '<|content_text|>' ('200004')}`.
+
+    Stores valid `ExoChannel` keys (`{"bash": logit_bash, "respond": logit_200004}`) so Rust
+    `BTreeMap<ExoChannel, f32>` deserializes `opcode_logits_13` losslessly.
+    """
+    if logits_1d is None:
+        return None, {}
+    v_len = int(logits_1d.shape[-1])
+    bash_tid = resolve_bash_header_token_ids(engine)[0]
+    if not (0 <= bash_tid < v_len and 0 <= int(tok_content_text) < v_len):
+        return None, {}
+    det = logits_1d.detach().float()
+    logit_bash = float(det[bash_tid].cpu().item())
+    logit_text = float(det[int(tok_content_text)].cpu().item())
+    return float(logit_bash - logit_text), {"bash": logit_bash, "respond": logit_text}
+
+
+def _sample_plain_or_preserved_tokens(
+    engine: Any,
+    logits_1d: torch.Tensor,
+    *,
+    allow_plain: bool,
+    preserved_token_ids: tuple[int, ...],
+    temperature: float,
+    min_p: float | None,
+    generator: torch.Generator | None,
+    empty_error: str,
+) -> int:
+    v_len = min(int(logits_1d.shape[-1]), int(engine.unpadded_vocab_size))
+    work = logits_1d[:v_len].detach().float().clone()
+    saved: list[tuple[int, float]] = []
+    for tid in preserved_token_ids:
+        t_i = int(tid)
+        if 0 <= t_i < v_len:
+            saved.append((t_i, float(work[t_i].item())))
+    if allow_plain:
+        limit = min(int(engine.natural_vocab_limit), v_len)
+        if limit < v_len:
+            work[limit:] = float("-inf")
+        special_plain = getattr(engine.plain_codec, "_special_ids", ())
+        for sp_id in special_plain:
+            s_i = int(sp_id)
+            if 0 <= s_i < limit:
+                work[s_i] = float("-inf")
+    else:
+        work.fill_(float("-inf"))
+    for t_i, val in saved:
+        work[t_i] = val
+    return int(
+        engine._sample_from_logits(
+            work,
+            temperature=temperature,
+            min_p=min_p,
+            generator=generator,
+            empty_error=empty_error,
+        )
+    )
+
+
+@dataclass(slots=True)
+class TmlPostThinkBlockRecord:
+    mode_token_ids: list[int]
+    mode_text: str
+    body_token_ids: list[int]
+    body_text: str
+    closed_with_end_msg: bool
+
+
+def build_tml_native_bash_span_records(
+    *,
+    open_thinking_envelope: bool,
+    thinking_budget_forced: bool,
+    resolved_role_bank: str,
+    resolved_orient_bank: str,
+    resolved_payload_bank: str,
+    orient_token_ids: list[int],
+    orient_thinking_md: str,
+    blocks: list[TmlPostThinkBlockRecord],
+    tok_message_model: int,
+    tok_content_thinking: int,
+    tok_end_message: int,
+    tok_model_end_sampling: int,
+) -> list[dict[str, Any]]:
+    """Construct `PenSpanRecord` dicts for `TmlNativeBash` matching physical KV bank history 1:1."""
+    spans: list[dict[str, Any]] = []
+
+    def _push(
+        phase: str,
+        pen: str,
+        prod_bank: str | None,
+        cons_bank: str,
+        text: str,
+        tids: list[int],
+    ) -> None:
+        spans.append(
+            {
+                "step_index": len(spans),
+                "thinking_budget_forced": phase == "PostThinkingPrefill" and thinking_budget_forced,
+                "phase": phase,
+                "pen": pen,
+                "producer_bank": prod_bank,
+                "consumer_bank": cons_bank,
+                "text": text,
+                "token_ids": list(tids),
+            }
+        )
+
+    if open_thinking_envelope:
+        _push(
+            "TurnOpenPrefill",
+            "HarnessPen",
+            None,
+            resolved_role_bank,
+            "<|message_model|><|content_thinking|>",
+            [tok_message_model, tok_content_thinking],
+        )
+        if orient_token_ids:
+            _push(
+                "ThinkingBody",
+                "PayloadPen",
+                resolved_role_bank,
+                resolved_role_bank,
+                orient_thinking_md,
+                orient_token_ids,
+            )
+        _push(
+            "PostThinkingPrefill",
+            "HarnessPen",
+            None,
+            resolved_orient_bank,
+            "<|end_message|><|message_model|>",
+            [tok_end_message, tok_message_model],
+        )
+    else:
+        _push(
+            "TurnOpenPrefill",
+            "HarnessPen",
+            None,
+            resolved_orient_bank,
+            "<|message_model|>",
+            [tok_message_model],
+        )
+
+    for b_idx, blk in enumerate(blocks):
+        is_last = b_idx + 1 == len(blocks)
+        _push(
+            "ModeLabel",
+            "RouterPen",
+            resolved_orient_bank,
+            resolved_orient_bank,
+            blk.mode_text,
+            blk.mode_token_ids,
+        )
+        if blk.closed_with_end_msg:
+            if blk.body_token_ids:
+                _push(
+                    "PayloadBody",
+                    "PayloadPen",
+                    resolved_payload_bank,
+                    resolved_payload_bank,
+                    blk.body_text,
+                    blk.body_token_ids,
+                )
+            _push(
+                "PayloadBody",
+                "PayloadPen",
+                resolved_payload_bank,
+                BASE_BANK,
+                "<|end_message|>",
+                [tok_end_message],
+            )
+            if is_last:
+                _push(
+                    "TurnComplete",
+                    "HarnessPen",
+                    None,
+                    BASE_BANK,
+                    "<|content_model_end_sampling|>",
+                    [tok_model_end_sampling],
+                )
+        else:
+            if blk.body_token_ids:
+                _push(
+                    "PayloadBody",
+                    "PayloadPen",
+                    resolved_payload_bank,
+                    resolved_payload_bank,
+                    blk.body_text,
+                    blk.body_token_ids,
+                )
+            _push(
+                "TurnComplete",
+                "HarnessPen",
+                None,
+                BASE_BANK,
+                "<|end_message|><|content_model_end_sampling|>",
+                [tok_end_message, tok_model_end_sampling],
+            )
+
+    return spans
+
+
+def decode_tml_native_bash_turn(turn: Any):
+    """Coroutine decoding post-thinking `tml_v0` assistant blocks for `_OptionCTurn`."""
+    from ..engine import (
+        TOK_CONTENT_TEXT,
+        TOK_END_MESSAGE,
+        TOK_INVOKE_TOOL_JSON,
+        TOK_MESSAGE_MODEL,
+        TOK_MODEL_END_SAMPLING,
+    )
+    from .step_batcher.batch_loop import BatchStepCursor
+
+    turn.resolved_payload_bank = turn.eff_sb.resolve_bank_key(turn.chosen_branch.payload_bank)
+    turn.hud_token_ids = []
+    turn.injected_hud = None
+    want_hinge_anchor = turn.need_anchors and "code_fence_hinge" in turn.parsed_anchor_kinds
+    recorded_hinge = False
+    recorded_handoff_tid = False
+
+    max_budget = max(1, int(turn.chosen_branch.max_payload_tokens))
+    plain_used = 0
+    blocks: list[TmlPostThinkBlockRecord] = []
+    payload_truncated = False
+
+    cur_mode_tids: list[int] = []
+    while True:
+        block_idx = len(blocks)
+        prefix_str = "<|message_model|>" if block_idx > 0 else ""
+        hdr_utf8 = IncrementalUtf8Decoder()
+        hdr_pieces: list[str] = []
+        hdr_plain_count = 0
+        closed_role_opener: int | None = None
+
+        while plain_used < max_budget:
+            allowed_openers = (
+                (TOK_CONTENT_TEXT, TOK_INVOKE_TOOL_JSON)
+                if hdr_plain_count == 0
+                else (TOK_INVOKE_TOOL_JSON,)
+            )
+            tid = _sample_plain_or_preserved_tokens(
+                turn.eng,
+                turn.slot.last_logits,
+                allow_plain=True,
+                preserved_token_ids=allowed_openers,
+                temperature=turn.temperature,
+                min_p=turn.min_p,
+                generator=turn.generator,
+                empty_error="No legal ModeLabel tokens remain under TmlNativeBash",
+            )
+            if not recorded_handoff_tid:
+                recorded_handoff_tid = True
+                if AnchorKind.COT_END_HANDOFF.value in turn.captured_anchors_by_kind:
+                    turn.captured_anchors_by_kind[AnchorKind.COT_END_HANDOFF.value].emitted_token_id = int(tid)
+            cur_mode_tids.append(tid)
+            is_opener_close = tid in (TOK_CONTENT_TEXT, TOK_INVOKE_TOOL_JSON)
+            if not is_opener_close:
+                plain_used += 1
+                hdr_plain_count += 1
+                hdr_pieces.append(hdr_utf8.push_token_bytes(turn.eng._raw_token_bytes(tid), final=False))
+            want_anc_now = want_hinge_anchor and is_opener_close and not recorded_hinge
+            step_res = yield BatchStepCursor(
+                slot=turn.slot,
+                token_id=tid,
+                resolved_bank=turn.resolved_orient_bank,
+                record_token=True,
+                sidecar_bank=turn.eff_sb,
+                clause_token_spans=turn.clause_spans,
+                clause_mass_acc=turn.clause_mass_acc,
+                anchor_site_steps=turn.anchor_site_steps if want_anc_now else None,
+                anchor_named_spans=turn.anchor_named_spans if want_anc_now else None,
+            )
+            if want_anc_now:
+                recorded_hinge = True
+                if (packed := turn._pack_step_anchor(step_res)) is not None:
+                    turn.captured_anchors_by_kind["code_fence_hinge"] = packed
+            if is_opener_close:
+                closed_role_opener = tid
+                break
+
+        if closed_role_opener is None:
+            # Budget expired while still in RoleOpened: seal ModeLabel with `200_049` and close turn.
+            hdr_pieces.append(hdr_utf8.push_token_bytes(b"", final=True))
+            cur_mode_tids.append(TOK_INVOKE_TOOL_JSON)
+            yield BatchStepCursor(
+                slot=turn.slot,
+                token_id=TOK_INVOKE_TOOL_JSON,
+                resolved_bank=turn.resolved_orient_bank,
+                record_token=True,
+                sidecar_bank=turn.eff_sb,
+                clause_token_spans=turn.clause_spans,
+                clause_mass_acc=turn.clause_mass_acc,
+            )
+            yield from turn._forward_chunk_on_slot(
+                BASE_BANK,
+                [TOK_END_MESSAGE, TOK_MODEL_END_SAMPLING],
+                want_anchor=False,
+            )
+            blocks.append(
+                TmlPostThinkBlockRecord(
+                    mode_token_ids=list(cur_mode_tids),
+                    mode_text=f"{prefix_str}{''.join(hdr_pieces)}<|content_invoke_tool_json|>",
+                    body_token_ids=[],
+                    body_text="",
+                    closed_with_end_msg=False,
+                )
+            )
+            payload_truncated = True
+            break
+
+        hdr_pieces.append(hdr_utf8.push_token_bytes(b"", final=True))
+        if closed_role_opener == TOK_CONTENT_TEXT:
+            mode_text = f"{prefix_str}<|content_text|>"
+        else:
+            mode_text = f"{prefix_str}{''.join(hdr_pieces)}<|content_invoke_tool_json|>"
+
+        body_tids: list[int] = []
+        body_utf8 = IncrementalUtf8Decoder()
+        body_pieces: list[str] = []
+        saw_end_msg = False
+
+        while plain_used < max_budget:
+            p_tid = _sample_plain_or_preserved_tokens(
+                turn.eng,
+                turn.slot.last_logits,
+                allow_plain=True,
+                preserved_token_ids=(TOK_END_MESSAGE,),
+                temperature=turn.temperature,
+                min_p=turn.min_p,
+                generator=turn.generator,
+                empty_error="No legal PayloadBody tokens remain under TmlNativeBash",
+            )
+            if p_tid == TOK_END_MESSAGE:
+                saw_end_msg = True
+                break
+            plain_used += 1
+            body_tids.append(p_tid)
+            body_pieces.append(body_utf8.push_token_bytes(turn.eng._raw_token_bytes(p_tid), final=False))
+            yield BatchStepCursor(
+                slot=turn.slot,
+                token_id=p_tid,
+                resolved_bank=turn.resolved_payload_bank,
+                record_token=True,
+                sidecar_bank=turn.eff_sb,
+                clause_token_spans=turn.clause_spans,
+                clause_mass_acc=turn.clause_mass_acc,
+            )
+
+        if not saw_end_msg and plain_used >= max_budget:
+            # Allow one immediate natural `<|end_message|>` close check if model is ready to close;
+            # wait: if `plain_used` just hit `max_budget`, check if next sampled token is `TOK_END_MESSAGE`?
+            # Matching Option-C semantics (`while len(payload_token_ids) < max_payload_tokens`), hitting
+            # `max_budget` without sampling `TOK_END_MESSAGE` inside the budget truncates cleanly.
+            body_pieces.append(body_utf8.push_token_bytes(b"", final=True))
+            yield from turn._forward_chunk_on_slot(
+                BASE_BANK,
+                [TOK_END_MESSAGE, TOK_MODEL_END_SAMPLING],
+                want_anchor=False,
+            )
+            blocks.append(
+                TmlPostThinkBlockRecord(
+                    mode_token_ids=list(cur_mode_tids),
+                    mode_text=mode_text,
+                    body_token_ids=body_tids,
+                    body_text="".join(body_pieces),
+                    closed_with_end_msg=False,
+                )
+            )
+            payload_truncated = True
+            break
+
+        body_pieces.append(body_utf8.push_token_bytes(b"", final=True))
+        blocks.append(
+            TmlPostThinkBlockRecord(
+                mode_token_ids=list(cur_mode_tids),
+                mode_text=mode_text,
+                body_token_ids=body_tids,
+                body_text="".join(body_pieces),
+                closed_with_end_msg=True,
+            )
+        )
+        # Forward closing `<|end_message|>` on `BASE_BANK` before sampling at `Boundary`:
+        yield BatchStepCursor(
+            slot=turn.slot,
+            token_id=TOK_END_MESSAGE,
+            resolved_bank=BASE_BANK,
+            record_token=True,
+            sidecar_bank=turn.eff_sb,
+            clause_token_spans=turn.clause_spans,
+            clause_mass_acc=turn.clause_mass_acc,
+        )
+
+        b_tid = _sample_plain_or_preserved_tokens(
+            turn.eng,
+            turn.slot.last_logits,
+            allow_plain=False,
+            preserved_token_ids=(TOK_MODEL_END_SAMPLING, TOK_MESSAGE_MODEL),
+            temperature=turn.temperature,
+            min_p=turn.min_p,
+            generator=turn.generator,
+            empty_error="No legal boundary seal tokens remain under TmlNativeBash",
+        )
+        if b_tid == TOK_MODEL_END_SAMPLING:
+            yield BatchStepCursor(
+                slot=turn.slot,
+                token_id=TOK_MODEL_END_SAMPLING,
+                resolved_bank=BASE_BANK,
+                record_token=True,
+                sidecar_bank=turn.eff_sb,
+                clause_token_spans=turn.clause_spans,
+                clause_mass_acc=turn.clause_mass_acc,
+            )
+            break
+
+        if plain_used >= max_budget or len(blocks) >= TML_NATIVE_BASH_MAX_BLOCKS:
+            yield BatchStepCursor(
+                slot=turn.slot,
+                token_id=TOK_MODEL_END_SAMPLING,
+                resolved_bank=BASE_BANK,
+                record_token=True,
+                sidecar_bank=turn.eff_sb,
+                clause_token_spans=turn.clause_spans,
+                clause_mass_acc=turn.clause_mass_acc,
+            )
+            payload_truncated = True
+            break
+
+        # Open subsequent assistant block (`<|message_model|>`) on `resolved_orient_bank`:
+        cur_mode_tids = [TOK_MESSAGE_MODEL]
+        yield BatchStepCursor(
+            slot=turn.slot,
+            token_id=TOK_MESSAGE_MODEL,
+            resolved_bank=turn.resolved_orient_bank,
+            record_token=True,
+            sidecar_bank=turn.eff_sb,
+            clause_token_spans=turn.clause_spans,
+            clause_mass_acc=turn.clause_mass_acc,
+        )
+
+    turn.tml_post_think_blocks = blocks
+    turn.tml_close_tokens_forwarded = True
+    turn.payload_token_ids = [t for blk in blocks for t in blk.body_token_ids]
+    turn.raw_payload = blocks[0].body_text if len(blocks) == 1 else "\n".join(b.body_text for b in blocks)
+    turn.closed_with_end_msg = not payload_truncated
+    turn.payload_truncated = payload_truncated
+
+
+def decode_tml_native_bash_guided_replay(turn: Any):
+    """Coroutine teacher-forcing a `GuidedReplay` `bash` turn under `TmlNativeBash`."""
+    from ..engine import TOK_END_MESSAGE, TOK_INVOKE_TOOL_JSON, TOK_MODEL_END_SAMPLING
+
+    bash_ids = resolve_bash_header_token_ids(turn.eng)
+    mode_tids = [*bash_ids, TOK_INVOKE_TOOL_JSON]
+    if AnchorKind.COT_END_HANDOFF.value in turn.captured_anchors_by_kind:
+        turn.captured_anchors_by_kind[AnchorKind.COT_END_HANDOFF.value].emitted_token_id = int(mode_tids[0])
+
+    want_hinge_anchor = turn.need_anchors and "code_fence_hinge" in turn.parsed_anchor_kinds
+    _, anc_mode = yield from turn._forward_chunk_on_slot(
+        turn.resolved_orient_bank,
+        mode_tids,
+        want_anchor=want_hinge_anchor,
+    )
+    if want_hinge_anchor and anc_mode is not None:
+        turn.captured_anchors_by_kind["code_fence_hinge"] = anc_mode
+
+    turn.resolved_payload_bank = turn.eff_sb.resolve_bank_key(turn.chosen_branch.payload_bank)
+    turn.hud_token_ids = []
+    turn.injected_hud = None
+    turn.payload_token_ids = list(turn._guided_payload_ids)
+    if turn.payload_token_ids:
+        yield from turn._forward_chunk_on_slot(
+            turn.resolved_payload_bank,
+            turn.payload_token_ids,
+            want_anchor=False,
+        )
+    yield from turn._forward_chunk_on_slot(
+        BASE_BANK,
+        [TOK_END_MESSAGE, TOK_MODEL_END_SAMPLING],
+        want_anchor=False,
+    )
+
+    turn.tml_post_think_blocks = [
+        TmlPostThinkBlockRecord(
+            mode_token_ids=mode_tids,
+            mode_text="bash<|content_invoke_tool_json|>",
+            body_token_ids=list(turn.payload_token_ids),
+            body_text=turn._guided_raw_payload,
+            closed_with_end_msg=True,
+        )
+    ]
+    turn.tml_close_tokens_forwarded = True
+    turn.raw_payload = turn._guided_raw_payload
+    turn.closed_with_end_msg = True
+    turn.payload_truncated = False
+
+
+def decode_tml_native_bash_siblings(turn: Any) -> None:
+    """Batched `[B <= K, 1, D]` post-thinking `tml_v0` decoding for `GenerateDeflatedSiblings`."""
+    from ..engine import (
+        TOK_CONTENT_TEXT,
+        TOK_END_MESSAGE,
+        TOK_INVOKE_TOOL_JSON,
+        TOK_MESSAGE_MODEL,
+        TOK_MODEL_END_SAMPLING,
+    )
+
+    k_sibs = turn.k_siblings
+    for k in range(k_sibs):
+        turn.handoff_logits_per_sib[k] = turn.cur_logits[k].detach().clone()
+    turn.tentative_branches = [turn.branches[0] for _ in range(k_sibs)]
+    turn.chosen_branches = [turn.branches[0] for _ in range(k_sibs)]
+    turn.executed_plan_gears = [None for _ in range(k_sibs)]
+    turn.plan_hdr_tokens_per_sib = [[] for _ in range(k_sibs)]
+    turn.plan_body_tokens_per_sib = [[] for _ in range(k_sibs)]
+    turn.plan_section_md_per_sib = [None for _ in range(k_sibs)]
+    turn.resolved_plan_bank_per_sib = [BASE_BANK for _ in range(k_sibs)]
+    turn.resolved_payload_banks = [
+        turn.eff_sb.resolve_bank_key(turn.chosen_branches[k].payload_bank) for k in range(k_sibs)
+    ]
+    turn.hud_tokens_per_sib = [[] for _ in range(k_sibs)]
+    turn.injected_hud_per_sib = [None for _ in range(k_sibs)]
+
+    phase: list[str] = ["role_opened" for _ in range(k_sibs)]
+    blocks_per_sib: list[list[TmlPostThinkBlockRecord]] = [[] for _ in range(k_sibs)]
+    cur_mode_tids: list[list[int]] = [[] for _ in range(k_sibs)]
+    cur_mode_text: list[str] = ["" for _ in range(k_sibs)]
+    hdr_plain_count: list[int] = [0 for _ in range(k_sibs)]
+    hdr_utf8s: list[IncrementalUtf8Decoder] = [IncrementalUtf8Decoder() for _ in range(k_sibs)]
+    hdr_pieces: list[list[str]] = [[] for _ in range(k_sibs)]
+    body_tids: list[list[int]] = [[] for _ in range(k_sibs)]
+    body_utf8s: list[IncrementalUtf8Decoder] = [IncrementalUtf8Decoder() for _ in range(k_sibs)]
+    body_pieces: list[list[str]] = [[] for _ in range(k_sibs)]
+    plain_used: list[int] = [0 for _ in range(k_sibs)]
+    max_budgets: list[int] = [max(1, int(turn.chosen_branches[k].max_payload_tokens)) for k in range(k_sibs)]
+    truncated: list[bool] = [False for _ in range(k_sibs)]
+    recorded_handoff: list[bool] = [False for _ in range(k_sibs)]
+    recorded_hinge: list[bool] = [False for _ in range(k_sibs)]
+    pending_queue: list[deque[tuple[int, str, bool]]] = [deque() for _ in range(k_sibs)]
+
+    while True:
+        active = [k for k in range(k_sibs) if phase[k] != "done" or bool(pending_queue[k])]
+        if not active:
+            break
+
+        step_sibs: list[int] = []
+        step_tids: list[int] = []
+        step_banks: list[str] = []
+        step_anc: list[bool] = []
+
+        for k in active:
+            if pending_queue[k]:
+                q_tid, q_bank, q_anc = pending_queue[k].popleft()
+                step_sibs.append(k)
+                step_tids.append(q_tid)
+                step_banks.append(q_bank)
+                step_anc.append(q_anc)
+                if not pending_queue[k] and phase[k] == "closing":
+                    phase[k] = "done"
+                continue
+
+            if phase[k] == "role_opened":
+                prefix_str = "<|message_model|>" if len(blocks_per_sib[k]) > 0 else ""
+                if plain_used[k] >= max_budgets[k]:
+                    hdr_pieces[k].append(hdr_utf8s[k].push_token_bytes(b"", final=True))
+                    cur_mode_tids[k].append(TOK_INVOKE_TOOL_JSON)
+                    blocks_per_sib[k].append(
+                        TmlPostThinkBlockRecord(
+                            mode_token_ids=list(cur_mode_tids[k]),
+                            mode_text=f"{prefix_str}{''.join(hdr_pieces[k])}<|content_invoke_tool_json|>",
+                            body_token_ids=[],
+                            body_text="",
+                            closed_with_end_msg=False,
+                        )
+                    )
+                    truncated[k] = True
+                    phase[k] = "closing"
+                    step_sibs.append(k)
+                    step_tids.append(TOK_INVOKE_TOOL_JSON)
+                    step_banks.append(turn.resolved_orient_bank)
+                    step_anc.append(False)
+                    pending_queue[k].append((TOK_END_MESSAGE, BASE_BANK, False))
+                    pending_queue[k].append((TOK_MODEL_END_SAMPLING, BASE_BANK, False))
+                    continue
+
+                allowed_openers = (
+                    (TOK_CONTENT_TEXT, TOK_INVOKE_TOOL_JSON)
+                    if hdr_plain_count[k] == 0
+                    else (TOK_INVOKE_TOOL_JSON,)
+                )
+                tid = _sample_plain_or_preserved_tokens(
+                    turn.eng,
+                    turn.cur_logits[k],
+                    allow_plain=True,
+                    preserved_token_ids=allowed_openers,
+                    temperature=turn.temperature,
+                    min_p=turn.min_p,
+                    generator=turn.generators[k],
+                    empty_error=f"No legal ModeLabel tokens remain on sibling {k}",
+                )
+                if not recorded_handoff[k]:
+                    recorded_handoff[k] = True
+                    if AnchorKind.COT_END_HANDOFF.value in turn.captured_anchors_per_sib[k]:
+                        turn.captured_anchors_per_sib[k][AnchorKind.COT_END_HANDOFF.value].emitted_token_id = int(tid)
+                cur_mode_tids[k].append(tid)
+                is_close = tid in (TOK_CONTENT_TEXT, TOK_INVOKE_TOOL_JSON)
+                if not is_close:
+                    plain_used[k] += 1
+                    hdr_plain_count[k] += 1
+                    hdr_pieces[k].append(hdr_utf8s[k].push_token_bytes(turn.eng._raw_token_bytes(tid), final=False))
+                else:
+                    hdr_pieces[k].append(hdr_utf8s[k].push_token_bytes(b"", final=True))
+                    cur_mode_text[k] = (
+                        f"{prefix_str}<|content_text|>"
+                        if tid == TOK_CONTENT_TEXT
+                        else f"{prefix_str}{''.join(hdr_pieces[k])}<|content_invoke_tool_json|>"
+                    )
+                    body_tids[k] = []
+                    body_utf8s[k] = IncrementalUtf8Decoder()
+                    body_pieces[k] = []
+                    phase[k] = "inside_content"
+                want_anc_k = turn.want_hinge_anchor and is_close and not recorded_hinge[k]
+                if want_anc_k:
+                    recorded_hinge[k] = True
+                step_sibs.append(k)
+                step_tids.append(tid)
+                step_banks.append(turn.resolved_orient_bank)
+                step_anc.append(want_anc_k)
+
+            elif phase[k] == "inside_content":
+                if plain_used[k] >= max_budgets[k]:
+                    body_pieces[k].append(body_utf8s[k].push_token_bytes(b"", final=True))
+                    blocks_per_sib[k].append(
+                        TmlPostThinkBlockRecord(
+                            mode_token_ids=list(cur_mode_tids[k]),
+                            mode_text=cur_mode_text[k],
+                            body_token_ids=list(body_tids[k]),
+                            body_text="".join(body_pieces[k]),
+                            closed_with_end_msg=False,
+                        )
+                    )
+                    truncated[k] = True
+                    phase[k] = "closing"
+                    step_sibs.append(k)
+                    step_tids.append(TOK_END_MESSAGE)
+                    step_banks.append(BASE_BANK)
+                    step_anc.append(False)
+                    pending_queue[k].append((TOK_MODEL_END_SAMPLING, BASE_BANK, False))
+                    continue
+
+                p_tid = _sample_plain_or_preserved_tokens(
+                    turn.eng,
+                    turn.cur_logits[k],
+                    allow_plain=True,
+                    preserved_token_ids=(TOK_END_MESSAGE,),
+                    temperature=turn.temperature,
+                    min_p=turn.min_p,
+                    generator=turn.generators[k],
+                    empty_error=f"No legal PayloadBody tokens remain on sibling {k}",
+                )
+                if p_tid == TOK_END_MESSAGE:
+                    body_pieces[k].append(body_utf8s[k].push_token_bytes(b"", final=True))
+                    blocks_per_sib[k].append(
+                        TmlPostThinkBlockRecord(
+                            mode_token_ids=list(cur_mode_tids[k]),
+                            mode_text=cur_mode_text[k],
+                            body_token_ids=list(body_tids[k]),
+                            body_text="".join(body_pieces[k]),
+                            closed_with_end_msg=True,
+                        )
+                    )
+                    phase[k] = "boundary"
+                    step_sibs.append(k)
+                    step_tids.append(TOK_END_MESSAGE)
+                    step_banks.append(BASE_BANK)
+                    step_anc.append(False)
+                else:
+                    plain_used[k] += 1
+                    body_tids[k].append(p_tid)
+                    body_pieces[k].append(body_utf8s[k].push_token_bytes(turn.eng._raw_token_bytes(p_tid), final=False))
+                    step_sibs.append(k)
+                    step_tids.append(p_tid)
+                    step_banks.append(turn.resolved_payload_banks[k])
+                    step_anc.append(False)
+
+            elif phase[k] == "boundary":
+                b_tid = _sample_plain_or_preserved_tokens(
+                    turn.eng,
+                    turn.cur_logits[k],
+                    allow_plain=False,
+                    preserved_token_ids=(TOK_MODEL_END_SAMPLING, TOK_MESSAGE_MODEL),
+                    temperature=turn.temperature,
+                    min_p=turn.min_p,
+                    generator=turn.generators[k],
+                    empty_error=f"No legal boundary seal tokens remain on sibling {k}",
+                )
+                if b_tid == TOK_MODEL_END_SAMPLING:
+                    phase[k] = "done"
+                    step_sibs.append(k)
+                    step_tids.append(TOK_MODEL_END_SAMPLING)
+                    step_banks.append(BASE_BANK)
+                    step_anc.append(False)
+                elif plain_used[k] >= max_budgets[k] or len(blocks_per_sib[k]) >= TML_NATIVE_BASH_MAX_BLOCKS:
+                    truncated[k] = True
+                    phase[k] = "done"
+                    step_sibs.append(k)
+                    step_tids.append(TOK_MODEL_END_SAMPLING)
+                    step_banks.append(BASE_BANK)
+                    step_anc.append(False)
+                else:
+                    cur_mode_tids[k] = [TOK_MESSAGE_MODEL]
+                    hdr_plain_count[k] = 0
+                    hdr_utf8s[k] = IncrementalUtf8Decoder()
+                    hdr_pieces[k] = []
+                    phase[k] = "role_opened"
+                    step_sibs.append(k)
+                    step_tids.append(TOK_MESSAGE_MODEL)
+                    step_banks.append(turn.resolved_orient_bank)
+                    step_anc.append(False)
+
+        if not step_sibs:
+            break
+        _, anc_list = turn._step_radix_1tok(
+            step_sibs,
+            step_tids,
+            step_banks,
+            anchor_mask=step_anc,
+        )
+        for local_i, sib_k in enumerate(step_sibs):
+            if step_anc[local_i] and anc_list[local_i] is not None:
+                turn.captured_anchors_per_sib[sib_k][AnchorKind.CODE_FENCE_HINGE.value] = anc_list[local_i]
+
+    turn.tml_post_think_blocks_per_sib = blocks_per_sib
+    turn.payload_tokens_per_sib = [[t for blk in blocks_per_sib[k] for t in blk.body_token_ids] for k in range(k_sibs)]
+    turn.raw_payloads = [
+        blocks_per_sib[k][0].body_text
+        if len(blocks_per_sib[k]) == 1
+        else "\n".join(b.body_text for b in blocks_per_sib[k])
+        for k in range(k_sibs)
+    ]
+    turn.closed_with_end_msg = [not truncated[k] for k in range(k_sibs)]
+    turn.payload_truncated_per_sib = list(truncated)

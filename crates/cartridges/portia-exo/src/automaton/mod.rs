@@ -6,7 +6,9 @@ pub mod coalgebra;
 pub mod exo_isa_wire;
 pub mod guided_turn;
 
-pub use coalgebra::{advance, legal_channels, outcome_to_transition_event};
+pub use coalgebra::{
+    advance, legal_channels, legal_channels_for_profile, outcome_to_transition_event,
+};
 pub use exo_isa_wire::{
     build_exo_isa_branches, encode_channel_payload, format_fold_kv_hud, parse_channel_payload,
     ExoBranchOptions, FoldHudTelemetry, DEFAULT_MAX_PLAN_GEAR_TOKENS,
@@ -335,6 +337,14 @@ pub struct ExoEpisodeState {
     pub max_tool_payload_tokens: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_turn_actuation: Option<portia_core::exo::ExoTurnActuationWire>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub consecutive_format_errors: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tml_bash_terminal: bool,
+}
+
+const fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 const fn default_rut_v41_cos_threshold() -> f32 {
@@ -408,6 +418,8 @@ impl ExoEpisodeState {
             max_plan_gear_tokens: DEFAULT_MAX_PLAN_GEAR_TOKENS,
             max_tool_payload_tokens: DEFAULT_MAX_TOOL_PAYLOAD_TOKENS,
             pending_turn_actuation: None,
+            consecutive_format_errors: 0,
+            tml_bash_terminal: false,
         }
     }
 
@@ -561,7 +573,7 @@ impl CoalgebraDomainEnv<InklingExoIsaProtocol> for ExoEpisodeState {
     }
 
     fn open_turn_spec(&self, turn_index: usize) -> Result<ExoIsaTurnRequestSpec, BoxedEnvError> {
-        let legal = legal_channels(&self.epistemic);
+        let legal = legal_channels_for_profile(&self.epistemic, self.wire_profile);
         let mut eff_plan_tokens = self.max_plan_gear_tokens;
         let mut eff_payload_tokens = self.max_tool_payload_tokens;
         let mut max_orient_thinking_tokens = if self.effort.opens_thinking_envelope() {
@@ -677,6 +689,13 @@ impl CoalgebraDomainEnv<InklingExoIsaProtocol> for ExoEpisodeState {
         completed: &CompletedRelayTurn<InklingExoIsaProtocol>,
         _turn_index: usize,
     ) -> TurnStepDisposition {
+        if self.wire_profile == portia_core::exo::ExoWireProfile::TmlNativeBash {
+            return if self.tml_bash_terminal {
+                TurnStepDisposition::YieldToPrompt
+            } else {
+                TurnStepDisposition::AutoContinueDb
+            };
+        }
         let legal = legal_channels(&self.epistemic);
         if matches!(completed.mode, ExoChannel::Respond | ExoChannel::Escalate)
             && legal.contains(completed.mode)

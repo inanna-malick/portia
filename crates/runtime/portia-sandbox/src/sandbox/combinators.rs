@@ -427,6 +427,145 @@ pub async fn exec_bash_at_turn<P: GuestExecPort>(
     }))
 }
 
+/// Raw merged-stream `bash` execution receipt matching `mini-swe-agent v2.4.6` (`local._run`
+/// with `stderr=subprocess.STDOUT`) for `ExoWireProfile::TmlNativeBash`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawMergedBashObservation {
+    pub merged_output: String,
+    pub returncode: i32,
+    pub exception_info: Option<String>,
+    pub tracked_tree_mutated: bool,
+    pub tracked_diff_nonempty_vs_base: bool,
+    pub touched_paths: Vec<WorkspaceRelPath>,
+}
+
+/// Execute a `bash` command with `stderr` merged into `stdout`, `mini.yaml` environment variables,
+/// zero `[exit_code=...]` / `[stdout]` HUD headers, and zero `.exo_spill` truncation so the caller
+/// renders `mini.yaml`'s `10,000`-char JSON `observation_template` and checks
+/// `COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT` against the raw stream.
+pub async fn exec_raw_merged_bash_at_turn<P: GuestExecPort>(
+    sandbox: &mut JjSandbox<P>,
+    cmd: &str,
+    extra_env: &[(&str, &str)],
+    timeout_ms: u64,
+) -> Result<Result<RawMergedBashObservation, GuestToolError>, SandboxError> {
+    if sandbox.lease().read_only {
+        return Ok(Err(GuestToolError::IllegalToolCall {
+            tool: "bash".to_string(),
+            detail: "workspace lease is read-only".to_string(),
+        }));
+    }
+
+    let digest_before = sandbox.tracked_tree_digest().await?;
+    let untracked_before = sandbox.list_untracked_workspace_files().await?;
+    let effective_timeout_ms = timeout_ms.max(1);
+    let mut env = sandbox.active_wired_env();
+    for &(k, v) in extra_env {
+        env.insert(k.to_string(), v.to_string());
+    }
+    env.insert("PORTIA_RAW_MERGED_BASH".to_string(), "1".to_string());
+
+    let reply = sandbox
+        .exec_active_guest_op(GuestOp::RunCommand {
+            program: "sh".to_string(),
+            args: vec!["-c".to_string(), cmd.to_string()],
+            cwd: ".".to_string(),
+            env,
+            timeout_ms: effective_timeout_ms,
+            spill_limit_bytes: 0,
+        })
+        .await?;
+
+    let exec_out = match reply {
+        GuestOpReply::CommandDone(out) => out,
+        GuestOpReply::ModelError(err) => return Ok(Err(err)),
+        GuestOpReply::OsError {
+            op,
+            errno,
+            path,
+            message,
+        } => {
+            return Err(SandboxError::GuestOs {
+                op,
+                errno,
+                path,
+                message,
+            });
+        }
+        GuestOpReply::Handshaken { .. }
+        | GuestOpReply::EchoFrame { .. }
+        | GuestOpReply::ReadDone { .. }
+        | GuestOpReply::RgDone { .. }
+        | GuestOpReply::EditDone { .. }
+        | GuestOpReply::PythonDone(_)
+        | GuestOpReply::Vcs(_)
+        | GuestOpReply::Cancelled { .. }
+        | GuestOpReply::ShuttingDown => return Err(unexpected_guest_reply("raw_merged_bash", &reply)),
+    };
+
+    let digest_after = sandbox.tracked_tree_digest().await?;
+    let untracked_after = sandbox.list_untracked_workspace_files().await?;
+    let created_untracked: Vec<WorkspaceRelPath> = untracked_after
+        .into_iter()
+        .filter(|p| !untracked_before.contains(p))
+        .collect();
+    let tracked_tree_mutated = digest_before.diff_sha256 != digest_after.diff_sha256;
+
+    let mut touched_paths = Vec::new();
+    if tracked_tree_mutated {
+        touched_paths = sandbox
+            .changed_paths_between_commits(&digest_before.jj_commit_id, &digest_after.jj_commit_id)
+            .await?;
+    }
+
+    if !matches!(sandbox.lease().owned_paths, OwnedPathSet::Unrestricted) {
+        if let Some(violation) = touched_paths
+            .iter()
+            .chain(created_untracked.iter())
+            .find(|p| !sandbox.lease().owned_paths.permits_write(p))
+            .cloned()
+        {
+            if tracked_tree_mutated {
+                sandbox
+                    .restore_active_workspace_to_commit(&digest_before.jj_commit_id)
+                    .await?;
+            }
+            if !created_untracked.is_empty() {
+                sandbox.remove_workspace_files(&created_untracked).await?;
+            }
+            return Ok(Err(GuestToolError::OutsideWorkspaceLease {
+                path: violation.to_string(),
+            }));
+        }
+    }
+
+    let merged_output = if exec_out.stderr.is_empty() {
+        exec_out.stdout
+    } else {
+        format!("{}{}", exec_out.stdout, exec_out.stderr)
+    };
+    let (returncode, exception_info) = if exec_out.timed_out {
+        let secs = (effective_timeout_ms / 1_000).max(1);
+        (
+            -1,
+            Some(format!(
+                "An error occurred while executing the command: Command timed out after {secs} seconds"
+            )),
+        )
+    } else {
+        (exec_out.exit_code.unwrap_or(-1), None)
+    };
+
+    Ok(Ok(RawMergedBashObservation {
+        merged_output,
+        returncode,
+        exception_info,
+        tracked_tree_mutated,
+        tracked_diff_nonempty_vs_base: digest_after.non_empty_vs_base,
+        touched_paths,
+    }))
+}
+
 pub async fn exec_python<P: GuestExecPort>(
     sandbox: &mut JjSandbox<P>,
     req: &PythonRequest,

@@ -164,11 +164,16 @@ impl GymRunConfig {
     pub(crate) fn scheduler_config(&self) -> ActorSchedulerConfig {
         let mut cfg = ActorSchedulerConfig::default();
         cfg.resource_profile.thinking_budget_policy = self.thinking_budget_policy;
-        ActorSchedulerConfig {
+        let prelim = ActorSchedulerConfig {
             wire_profile: self.wire_profile,
             sampling: self.sampling.clone(),
             max_total_turns: u32::try_from(self.max_turns.max(1)).unwrap_or(u32::MAX),
             ..cfg
+        };
+        let eff_sampling = prelim.effective_sampling();
+        ActorSchedulerConfig {
+            sampling: eff_sampling,
+            ..prelim
         }
     }
 

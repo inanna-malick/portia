@@ -23,7 +23,49 @@ const fn is_legal_assistant_control_token(tok: u32) -> bool {
             | TOK_MODEL_END_SAMPLING
             | TOK_CONTENT_THINKING
             | TOK_END_MESSAGE
+            | TOK_INVOKE_TOOL_JSON
     ) || ExoChannel::from_token_id(tok).is_some()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ModeLabelForm {
+    ExoOpcode(ExoChannel),
+    TmlToolJson,
+    TmlPlainText,
+}
+
+impl ModeLabelForm {
+    pub(super) const fn is_tml_v0(self) -> bool {
+        matches!(self, Self::TmlToolJson | Self::TmlPlainText)
+    }
+}
+
+pub(super) fn classify_mode_label_tokens(
+    tokens: &[u32],
+    is_subsequent_block: bool,
+) -> Result<ModeLabelForm, &'static str> {
+    let slice = if is_subsequent_block {
+        let Some((&TOK_MESSAGE_MODEL, rest)) = tokens.split_first() else {
+            return Err("subsequent ModeLabel block must open with TOK_MESSAGE_MODEL (200001)");
+        };
+        rest
+    } else {
+        tokens
+    };
+    match slice {
+        [tid] if !is_subsequent_block && ExoChannel::from_token_id(*tid).is_some() => {
+            Ok(ModeLabelForm::ExoOpcode(
+                ExoChannel::from_token_id(*tid).expect("checked is_some above"),
+            ))
+        }
+        [TOK_CONTENT_TEXT] => Ok(ModeLabelForm::TmlPlainText),
+        [plain_hdr @ .., TOK_INVOKE_TOOL_JSON]
+            if plain_hdr.iter().all(|&t| t < INKLING_NATURAL_VOCAB_LIMIT) =>
+        {
+            Ok(ModeLabelForm::TmlToolJson)
+        }
+        _ => Err("ModeLabel must be [ExoChannel], [TOK_CONTENT_TEXT], or [plain_name.., TOK_INVOKE_TOOL_JSON]"),
+    }
 }
 
 pub(super) fn check_no_forbidden_tokens(
@@ -273,6 +315,211 @@ impl InklingExoIsaProtocol {
         Ok(spans)
     }
 
+    /// Construct canonical first-party `tml_v0` [`PenSpanRecord`]s for [`ExoWireProfile::TmlNativeBash`]
+    /// (`[200001, 200008, ...cot..., 200010, 200001, ...tool_name..., 200049, ...json..., 200010, 200006]`
+    /// or plain-text `[..., 200010, 200001, 200004, ...text..., 200010, 200006]`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_tml_native_bash_spans(
+        open_thinking_envelope: bool,
+        role_bank: CartridgeBank,
+        orient_bank: CartridgeBank,
+        payload_bank: CartridgeBank,
+        orient_thinking_md: &str,
+        orient_thinking_tokens: &[u32],
+        blocks: &[(&str, &[u32], &str, &[u32])],
+        endings: OptionCSpanEndings,
+    ) -> Result<Vec<PenSpanRecord>, CoreProtocolError> {
+        if blocks.is_empty() {
+            return Err(span_violation(
+                0,
+                "build_tml_native_bash_spans requires at least one post-thinking assistant block",
+            ));
+        }
+        let mut spans = Vec::with_capacity(4 + blocks.len() * 2);
+        if open_thinking_envelope {
+            spans.push(PenSpanRecord {
+                thinking_budget_forced: false,
+                step_index: spans.len(),
+                phase: RelayPhase::TurnOpenPrefill,
+                pen: PenOwner::HarnessPen,
+                producer_bank: None,
+                consumer_bank: role_bank,
+                text: "<|message_model|><|content_thinking|>".to_string(),
+                token_ids: vec![TOK_MESSAGE_MODEL, TOK_CONTENT_THINKING],
+            });
+            if !orient_thinking_tokens.is_empty() {
+                spans.push(PenSpanRecord {
+                    thinking_budget_forced: false,
+                    step_index: spans.len(),
+                    phase: RelayPhase::ThinkingBody,
+                    pen: PenOwner::PayloadPen,
+                    producer_bank: Some(role_bank),
+                    consumer_bank: role_bank,
+                    text: orient_thinking_md.to_string(),
+                    token_ids: orient_thinking_tokens.to_vec(),
+                });
+            }
+            spans.push(PenSpanRecord {
+                thinking_budget_forced: endings.thinking_budget_forced,
+                step_index: spans.len(),
+                phase: RelayPhase::PostThinkingPrefill,
+                pen: PenOwner::HarnessPen,
+                producer_bank: None,
+                consumer_bank: orient_bank,
+                text: "<|end_message|><|message_model|>".to_string(),
+                token_ids: vec![TOK_END_MESSAGE, TOK_MESSAGE_MODEL],
+            });
+        } else {
+            spans.push(PenSpanRecord {
+                thinking_budget_forced: false,
+                step_index: spans.len(),
+                phase: RelayPhase::TurnOpenPrefill,
+                pen: PenOwner::HarnessPen,
+                producer_bank: None,
+                consumer_bank: orient_bank,
+                text: "<|message_model|>".to_string(),
+                token_ids: vec![TOK_MESSAGE_MODEL],
+            });
+        }
+
+        for (b_idx, &(mode_text, mode_tokens, body_text, body_plain_tokens)) in
+            blocks.iter().enumerate()
+        {
+            let is_last = b_idx + 1 == blocks.len();
+            let (eff_mode_text, eff_mode_tokens) = if b_idx == 0 {
+                (mode_text.to_string(), mode_tokens.to_vec())
+            } else {
+                let mut prefixed = Vec::with_capacity(1 + mode_tokens.len());
+                prefixed.push(TOK_MESSAGE_MODEL);
+                prefixed.extend_from_slice(mode_tokens);
+                (format!("<|message_model|>{mode_text}"), prefixed)
+            };
+            spans.push(PenSpanRecord {
+                thinking_budget_forced: false,
+                step_index: spans.len(),
+                phase: RelayPhase::ModeLabel,
+                pen: PenOwner::RouterPen,
+                producer_bank: Some(orient_bank),
+                consumer_bank: orient_bank,
+                text: eff_mode_text,
+                token_ids: eff_mode_tokens,
+            });
+            if is_last && endings.harness_detach_end_message {
+                if !body_plain_tokens.is_empty() {
+                    spans.push(PenSpanRecord {
+                        thinking_budget_forced: false,
+                        step_index: spans.len(),
+                        phase: RelayPhase::PayloadBody,
+                        pen: PenOwner::PayloadPen,
+                        producer_bank: Some(payload_bank),
+                        consumer_bank: payload_bank,
+                        text: body_text.to_string(),
+                        token_ids: body_plain_tokens.to_vec(),
+                    });
+                }
+                spans.push(PenSpanRecord {
+                    thinking_budget_forced: false,
+                    step_index: spans.len(),
+                    phase: RelayPhase::TurnComplete,
+                    pen: PenOwner::HarnessPen,
+                    producer_bank: None,
+                    consumer_bank: CartridgeBank::Base,
+                    text: "<|end_message|><|content_model_end_sampling|>".to_string(),
+                    token_ids: vec![TOK_END_MESSAGE, TOK_MODEL_END_SAMPLING],
+                });
+            } else {
+                let mut combined_ids = Vec::with_capacity(body_plain_tokens.len() + 1);
+                combined_ids.extend_from_slice(body_plain_tokens);
+                combined_ids.push(TOK_END_MESSAGE);
+                spans.push(PenSpanRecord {
+                    thinking_budget_forced: false,
+                    step_index: spans.len(),
+                    phase: RelayPhase::PayloadBody,
+                    pen: PenOwner::PayloadPen,
+                    producer_bank: Some(payload_bank),
+                    consumer_bank: CartridgeBank::Base,
+                    text: format!("{body_text}<|end_message|>"),
+                    token_ids: combined_ids,
+                });
+                if is_last {
+                    spans.push(PenSpanRecord {
+                        thinking_budget_forced: false,
+                        step_index: spans.len(),
+                        phase: RelayPhase::TurnComplete,
+                        pen: PenOwner::HarnessPen,
+                        producer_bank: None,
+                        consumer_bank: CartridgeBank::Base,
+                        text: "<|content_model_end_sampling|>".to_string(),
+                        token_ids: vec![TOK_MODEL_END_SAMPLING],
+                    });
+                }
+            }
+        }
+        Self::verify_pen_schedule(&spans)?;
+        Ok(spans)
+    }
+
+    /// Extract structured post-thinking [`TmlBashAssistantBlock`]s directly from verified [`PenSpanRecord`]s.
+    #[must_use]
+    pub fn extract_tml_native_bash_blocks(spans: &[PenSpanRecord]) -> Vec<TmlBashAssistantBlock> {
+        let mut blocks: Vec<TmlBashAssistantBlock> = Vec::new();
+        let mut active_header: Option<Option<String>> = None;
+        let mut body_acc = String::new();
+
+        let flush = |hdr: &mut Option<Option<String>>,
+                     acc: &mut String,
+                     out: &mut Vec<TmlBashAssistantBlock>| {
+            if let Some(kind) = hdr.take() {
+                let body = std::mem::take(acc);
+                match kind {
+                    None => out.push(TmlBashAssistantBlock::PlainText { text: body }),
+                    Some(header_name) => out.push(TmlBashAssistantBlock::InvokeToolJson {
+                        header_name,
+                        raw_json: body,
+                    }),
+                }
+            }
+        };
+
+        for span in spans {
+            match span.phase {
+                RelayPhase::ModeLabel => {
+                    flush(&mut active_header, &mut body_acc, &mut blocks);
+                    if span.token_ids.last().copied() == Some(TOK_CONTENT_TEXT) {
+                        active_header = Some(None);
+                    } else if span.token_ids.last().copied() == Some(TOK_INVOKE_TOOL_JSON) {
+                        let stripped = span
+                            .text
+                            .strip_prefix("<|message_model|>")
+                            .unwrap_or(&span.text)
+                            .strip_suffix("<|content_invoke_tool_json|>")
+                            .unwrap_or(&span.text)
+                            .to_owned();
+                        active_header = Some(Some(stripped));
+                    }
+                }
+                RelayPhase::PayloadBody => {
+                    let piece = span
+                        .text
+                        .strip_suffix("<|end_message|>")
+                        .unwrap_or(&span.text);
+                    body_acc.push_str(piece);
+                }
+                RelayPhase::TurnComplete => {
+                    flush(&mut active_header, &mut body_acc, &mut blocks);
+                }
+                RelayPhase::TurnOpenPrefill
+                | RelayPhase::ThinkingBody
+                | RelayPhase::PostModePrefill
+                | RelayPhase::PlanBody
+                | RelayPhase::PostThinkingPrefill
+                | RelayPhase::PostPlanPrefill => {}
+            }
+        }
+        flush(&mut active_header, &mut body_acc, &mut blocks);
+        blocks
+    }
+
     /// Validate and lower a worker `ExoIsaTurnOutput` into a `CompletedRelayTurn<Self>`.
     pub fn finalize_span_output(
         bank_resolution: &BankResolutionPolicy,
@@ -330,6 +577,7 @@ impl InklingExoIsaProtocol {
         let mut plan_cot_tokens = 0usize;
         let mut payload_plain_tokens = 0usize;
         let mut observed_channel: Option<ExoChannel> = None;
+        let mut observed_tml_blocks = 0usize;
 
         for (idx, span) in output.spans.iter().enumerate() {
             match span.phase {
@@ -433,19 +681,42 @@ impl InklingExoIsaProtocol {
                             ),
                         ));
                     }
-                    let [tid] = span.token_ids.as_slice() else {
-                        return Err(span_violation(
-                            idx,
-                            "ModeLabel must contain exactly 1 ExoChannel token",
-                        ));
-                    };
-                    let Some(ch) = ExoChannel::from_token_id(*tid) else {
-                        return Err(span_violation(
-                            idx,
-                            format!("ModeLabel token {tid} is not an ExoChannel opcode"),
-                        ));
-                    };
-                    observed_channel = Some(ch);
+                    let is_subsequent = observed_channel.is_some() || observed_tml_blocks > 0;
+                    let form = classify_mode_label_tokens(&span.token_ids, is_subsequent)
+                        .map_err(|msg| span_violation(idx, msg))?;
+                    match (spec.wire_profile, form) {
+                        (
+                            ExoWireProfile::LegacyJson | ExoWireProfile::NativeSympathetic,
+                            ModeLabelForm::ExoOpcode(ch),
+                        ) => {
+                            observed_channel = Some(ch);
+                        }
+                        (
+                            ExoWireProfile::LegacyJson | ExoWireProfile::NativeSympathetic,
+                            ModeLabelForm::TmlToolJson | ModeLabelForm::TmlPlainText,
+                        ) => {
+                            return Err(span_violation(
+                                idx,
+                                "ModeLabel must contain a single ExoChannel opcode under 15-op ExoWireProfile",
+                            ));
+                        }
+                        (
+                            ExoWireProfile::TmlNativeBash,
+                            ModeLabelForm::TmlToolJson | ModeLabelForm::TmlPlainText,
+                        ) => {
+                            observed_tml_blocks += 1;
+                            observed_channel = Some(ExoChannel::Bash);
+                        }
+                        (ExoWireProfile::TmlNativeBash, ModeLabelForm::ExoOpcode(ch)) => {
+                            return Err(span_violation(
+                                idx,
+                                format!(
+                                    "TmlNativeBash forbids 15-op ExoChannel opcode {ch:?} ({}) on wire",
+                                    ch.token_id()
+                                ),
+                            ));
+                        }
+                    }
                 }
                 RelayPhase::PayloadBody => {
                     let Some(prod) = span.producer_bank else {

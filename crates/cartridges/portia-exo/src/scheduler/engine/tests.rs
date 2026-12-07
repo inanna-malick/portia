@@ -920,6 +920,7 @@ fn byte0_frames_profile_matched_declaration_and_kernel_card_then_validates_resum
     for profile in [
         ExoWireProfile::LegacyJson,
         ExoWireProfile::NativeSympathetic,
+        ExoWireProfile::TmlNativeBash,
     ] {
         let legend = crate::render_byte0_legend_for_profile(profile);
         let kernel_card = render_kernel_card_for_profile(profile);
@@ -997,7 +998,8 @@ fn byte0_frames_profile_matched_declaration_and_kernel_card_then_validates_resum
         let crossed = ActorSchedulerConfig {
             wire_profile: match profile {
                 ExoWireProfile::LegacyJson => ExoWireProfile::NativeSympathetic,
-                ExoWireProfile::NativeSympathetic => ExoWireProfile::LegacyJson,
+                ExoWireProfile::NativeSympathetic => ExoWireProfile::TmlNativeBash,
+                ExoWireProfile::TmlNativeBash => ExoWireProfile::LegacyJson,
             },
             ..Default::default()
         };
@@ -1041,6 +1043,7 @@ async fn thinking_closure_and_profile_bind_live_dom_stream_and_replay() {
             ExoWireProfile::NativeSympathetic => {
                 NativeCodingToolset::encode_exo_call(&call).unwrap()
             }
+            ExoWireProfile::TmlNativeBash => unreachable!("15-op Read channel loop"),
         };
         for forced in [false, true] {
             let tmp = tempfile::tempdir().unwrap();
@@ -1102,6 +1105,7 @@ async fn thinking_closure_and_profile_bind_live_dom_stream_and_replay() {
             crossed.wire_profile = match profile {
                 ExoWireProfile::LegacyJson => ExoWireProfile::NativeSympathetic,
                 ExoWireProfile::NativeSympathetic => ExoWireProfile::LegacyJson,
+                ExoWireProfile::TmlNativeBash => ExoWireProfile::LegacyJson,
             };
             assert!(replay(&crossed).is_err());
         }

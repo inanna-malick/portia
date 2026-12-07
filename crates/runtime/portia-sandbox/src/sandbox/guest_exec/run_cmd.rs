@@ -450,16 +450,36 @@ pub(super) fn exec_run_command_op(
         let _ = std::fs::create_dir_all(tmpdir);
     }
 
+    let raw_merged_bash = env
+        .get("PORTIA_RAW_MERGED_BASH")
+        .is_some_and(|v| v == "1");
+    let merged_pipe = if raw_merged_bash {
+        match nix::unistd::pipe() {
+            Ok((r_fd, w_fd)) => match w_fd.try_clone() {
+                Ok(w_err) => Some((r_fd, w_fd, w_err)),
+                Err(_) => None,
+            },
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+
     let mut cmd = Command::new(&resolved_prog);
     cmd.args(&args)
         .current_dir(&resolved_cwd)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
         .process_group(0);
+    let merged_reader = if let Some((r_fd, w_out, w_err)) = merged_pipe {
+        cmd.stdout(Stdio::from(w_out)).stderr(Stdio::from(w_err));
+        Some(std::fs::File::from(r_fd))
+    } else {
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        None
+    };
 
     for (k, v) in &env {
-        if k == "PATH" || k == "EXO_PATH_PREPEND" {
+        if k == "PATH" || k == "EXO_PATH_PREPEND" || k == "PORTIA_RAW_MERGED_BASH" {
             continue;
         }
         if k == "PYTHONPATH" {
@@ -478,7 +498,10 @@ pub(super) fn exec_run_command_op(
     cmd.env("PATH", effective_path);
 
     let started = Instant::now();
-    let mut child = match cmd.spawn() {
+    // Drop `cmd` right after `spawn()` so cloned pipe writer fds close in the parent process.
+    let child_res = cmd.spawn();
+    drop(cmd);
+    let mut child = match child_res {
         Ok(c) => c,
         Err(err) => {
             return user_fs_io_error_reply(
@@ -530,13 +553,23 @@ pub(super) fn exec_run_command_op(
     let child_stderr = child.stderr.take();
     let runner = crate::sandbox::VerifiedCheckKind::from_command(&program, &args, None);
 
-    let (stdout_capture, stdout_done_rx) = spawn_pipe_reader(
-        child_stdout,
-        ws_canon.to_path_buf(),
-        "stdout",
-        spill_limit_bytes,
-        runner,
-    );
+    let (stdout_capture, stdout_done_rx) = if let Some(m_reader) = merged_reader {
+        spawn_pipe_reader(
+            Some(m_reader),
+            ws_canon.to_path_buf(),
+            "stdout",
+            spill_limit_bytes,
+            runner,
+        )
+    } else {
+        spawn_pipe_reader(
+            child_stdout,
+            ws_canon.to_path_buf(),
+            "stdout",
+            spill_limit_bytes,
+            runner,
+        )
+    };
     let (stderr_capture, stderr_done_rx) = spawn_pipe_reader(
         child_stderr,
         ws_canon.to_path_buf(),
@@ -622,7 +655,8 @@ pub(super) fn exec_run_command_op(
     } else {
         runner.map(|_| false)
     };
-    let distilled = if complete
+    let distilled = if !raw_merged_bash
+        && complete
         && stdout_capture
             .total_bytes
             .saturating_add(stderr_capture.total_bytes)
@@ -658,6 +692,9 @@ pub(super) fn exec_run_command_op(
     if let Some((preview, saved)) = distilled {
         out.stdout = preview;
         out.stdout_spilled_path = saved.then(|| ExecOutput::TEST_LOG.into());
+    } else if raw_merged_bash {
+        (out.stdout, out.stdout_spilled_path) = stdout_capture.finalize(stdout_complete);
+        (out.stderr, out.stderr_spilled_path) = stderr_capture.finalize(stderr_complete);
     } else if let CommandOutput::Bash(req) = output {
         return render_bash(ws_canon, req, out, &stdout_capture, &stderr_capture);
     } else {

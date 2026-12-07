@@ -22,7 +22,7 @@ use portia_core::hylo::RoseTree;
 use portia_core::relay::protocol::inkling_exo_isa::ExoDeflatedTurnInterventionSpec;
 use portia_core::relay::protocol::InklingExoIsaProtocol;
 use portia_core::relay::{CompletedRelayTurn, PenSpanRecord, RelayPhase};
-use portia_core::{CartridgeBank, PenOwner, PrefillSegmentKind};
+use portia_core::{CartridgeBank, PenOwner};
 
 /// Only the tree observed in the active workspace can carry a sealed verification.
 pub(super) fn revalidate_posture<P: GuestExecPort>(
@@ -136,6 +136,8 @@ pub(super) fn build_turn_record_for_completed(
 
     let action_spans = pen_spans_to_replay_spans(&completed.spans);
 
+    let obs_bank = outcome.observation_prefill_bank(Some(&obs_tokens));
+
     Ok(TurnRecordNode {
         turn_id,
         pre_turn_snapshot,
@@ -156,7 +158,7 @@ pub(super) fn build_turn_record_for_completed(
         outcome,
         obs_wire_text,
         obs_tokens,
-        obs_bank: CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs),
+        obs_bank,
     })
 }
 

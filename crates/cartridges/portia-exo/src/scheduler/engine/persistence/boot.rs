@@ -23,10 +23,25 @@ impl<P: GuestExecPort> ActorScheduler<P> {
 
         sandbox.select_actor(&root_actor)?;
         let initial_scaffold = sandbox.actor_effective_commit(&root_actor).await?;
+        let rendered_tml_goal =
+            if config.wire_profile == portia_core::exo::ExoWireProfile::TmlNativeBash {
+                let uname =
+                    crate::scheduler::engine::turns::tml_bash::probe_sandbox_uname_for_tml_bash(
+                        &sandbox,
+                    )
+                    .await;
+                Some(portia_core::exo::render_tml_native_bash_instance_prompt(
+                    goal_markdown,
+                    &uname,
+                ))
+            } else {
+                None
+            };
+        let effective_goal = rendered_tml_goal.as_deref().unwrap_or(goal_markdown);
         let mut root_episode = boot_root_actor_slot(
             worker,
             &root_slot,
-            goal_markdown,
+            effective_goal,
             effort,
             ExoRoleStance::Coordinator,
             access_mode,

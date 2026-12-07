@@ -1039,6 +1039,7 @@ fn profiles_and_reviewer_mount_the_expected_tools() {
     for profile in [
         ExoWireProfile::LegacyJson,
         ExoWireProfile::NativeSympathetic,
+        ExoWireProfile::TmlNativeBash,
     ] {
         let legend = render_byte0_legend_for_profile(profile);
         assert!(!legend.is_empty(), "{profile:?}");
@@ -1051,6 +1052,10 @@ fn profiles_and_reviewer_mount_the_expected_tools() {
             ExoWireProfile::NativeSympathetic => {
                 assert_eq!(legend.lines().count(), 13);
                 assert!(!legend.contains("\"path\""));
+            }
+            ExoWireProfile::TmlNativeBash => {
+                assert_eq!(legend, portia_core::exo::TML_NATIVE_BASH_TOOL_DECLARE_JSON);
+                assert!(legend.starts_with('[') && legend.ends_with(']'));
             }
         }
     }

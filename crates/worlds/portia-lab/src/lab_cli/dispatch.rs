@@ -103,7 +103,7 @@ pub fn build_gym_run_config_from_cli(command: LabCommands) -> Result<crate::gym_
         effort: parsed_effort,
         wire_profile,
         thinking_budget_policy,
-        sampling: Default::default(),
+        sampling: wire_profile.default_sampling_params(),
         max_turns: max_turns.max(1),
         agent_timeout_secs_override: agent_timeout_secs,
         jobs: jobs.max(1),

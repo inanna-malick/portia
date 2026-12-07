@@ -7,6 +7,7 @@ from .. import step_batcher as _pkg
 import torch
 
 from ..gpu_deflator import GpuVisit41DeflationStepper
+from ..tml_native_bash import is_tml_native_bash_profile, resolve_profile_min_p
 from .capture import _CapturedAnchorPayload
 from worker_common.inkling_loop_pass import LayerVisitResult, VisitCallContext
 
@@ -114,6 +115,11 @@ class _SiblingsRequest:
             seen_channels.add(parsed_b.channel)
             self.branches.append(parsed_b)
 
+        self.is_tml_native_bash = is_tml_native_bash_profile(
+            self.base_turn.get("wire_profile", self.inner.get("wire_profile", self.req.get("wire_profile")))
+        )
+        self.tml_post_think_blocks_per_sib = [[] for _ in range(self.k_siblings)]
+
         sampling = self.base_turn.get("sampling") if isinstance(self.base_turn.get("sampling"), dict) else {}
         self.temperature = float(
             sampling["temperature"]
@@ -126,8 +132,12 @@ class _SiblingsRequest:
         )
         if not _pkg.math.isfinite(self.temperature) or self.temperature < 0.0:
             raise ValueError(f"base_turn.sampling.temperature ({self.temperature}) must be finite and >= 0.0")
-        min_p_raw = sampling.get("min_p", self.base_turn.get("min_p", DEFAULT_EXO_MIN_P))
-        self.min_p: float | None = float(min_p_raw) if min_p_raw is not None else None
+        self.min_p: float | None = resolve_profile_min_p(
+            sampling,
+            self.base_turn,
+            is_tml_native_bash=self.is_tml_native_bash,
+            default_exo_min_p=DEFAULT_EXO_MIN_P,
+        )
         if self.min_p is not None and (not _pkg.math.isfinite(self.min_p) or not 0.0 <= self.min_p <= 1.0):
             raise ValueError(f"base_turn.sampling.min_p ({self.min_p}) must be finite and in 0.0..=1.0")
 
@@ -188,13 +198,14 @@ class _SiblingsRequest:
                 else self.inner
             ),
         )
-        self.eng._guard_exo_isa_branches_ready(
-            self.branches,
-            allow_unpatched_override=bool(
-                self.base_turn.get("allow_unpatched_exo_isa", self.inner.get("allow_unpatched_exo_isa", False))
-            ),
-            sidecar_bank=self.eff_sb,
-        )
+        if not self.is_tml_native_bash:
+            self.eng._guard_exo_isa_branches_ready(
+                self.branches,
+                allow_unpatched_override=bool(
+                    self.base_turn.get("allow_unpatched_exo_isa", self.inner.get("allow_unpatched_exo_isa", False))
+                ),
+                sidecar_bank=self.eff_sb,
+            )
 
         self.shared_prefix_seq_len = int(self.slot.cache.get_seq_length()) if self.slot.cache is not None else 0
         has_prior_tool_msg = any(

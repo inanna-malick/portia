@@ -9,6 +9,7 @@ import torch
 
 from .capture import _CapturedAnchorPayload
 from .lookahead import MARKDOWN_DOC_LARK, _sample_markdown_token
+from ..tml_native_bash import decode_tml_native_bash_guided_replay
 
 
 class _OptionCInject:
@@ -55,7 +56,7 @@ class _OptionCInject:
                 f"seeded_think stem length ({len(stem_ids)}) must be < max_orient_thinking_tokens ({self.max_orient_tokens})"
             )
 
-        matcher = self.eng.grammar_cache.acquire_matcher(MARKDOWN_DOC_LARK)
+        matcher = None if self.is_tml_native_bash else self.eng.grammar_cache.acquire_matcher(MARKDOWN_DOC_LARK)
         if matcher is not None and (not matcher.consume_tokens(stem_ids) or matcher.is_error()):
             raise ValueError(f"MarkdownDoc rejected seeded_think stem tokens: {matcher.get_error()}")
 
@@ -107,7 +108,7 @@ class _OptionCInject:
                 raise ValueError(
                     f"guided_replay orient token count ({len(orient_ids)}) must be < max_orient_thinking_tokens ({self.max_orient_tokens})"
                 )
-            md_m = self.eng.grammar_cache.acquire_matcher(MARKDOWN_DOC_LARK)
+            md_m = None if self.is_tml_native_bash else self.eng.grammar_cache.acquire_matcher(MARKDOWN_DOC_LARK)
             if md_m is not None:
                 if orient_ids and (not md_m.consume_tokens(orient_ids) or md_m.is_error()):
                     raise ValueError(f"MarkdownDoc rejected guided_replay orient tokens: {md_m.get_error()}")
@@ -411,13 +412,13 @@ class _OptionCInject:
         self.handoff_logits_snapshot = (
             self.slot.last_logits.detach().clone() if self.slot.last_logits is not None else None
         )
-        self.tentative_branch = _pkg._sample_branch_from_logits(
-            self.eng,
-            self.branches,
-            self.slot.last_logits,
-            temperature=self.temperature,
-            min_p=self.min_p,
-            generator=self.lookahead_generator if self.lookahead_generator is not None else self.generator,
+        self.tentative_branch = (
+            self.branches[0]
+            if self.is_tml_native_bash
+            else _pkg._sample_branch_from_logits(
+                self.eng, self.branches, self.slot.last_logits, temperature=self.temperature, min_p=self.min_p,
+                generator=self.lookahead_generator if self.lookahead_generator is not None else self.generator,
+            )
         )
         self.chosen_branch = self.tentative_branch
         self.executed_plan_gear = None
@@ -521,6 +522,9 @@ class _OptionCInject:
         yield from self._decode_guided_replay()
 
     def _decode_guided_replay(self):
+        if self.is_tml_native_bash:
+            yield from decode_tml_native_bash_guided_replay(self)
+            return
         from ...engine import TOK_END_MESSAGE, TOK_MESSAGE_MODEL
 
         if self._guided_gear is not None:

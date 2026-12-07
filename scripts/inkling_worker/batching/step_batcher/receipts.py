@@ -5,9 +5,8 @@ from .. import step_batcher as _pkg
 
 from pathlib import Path
 from typing import Any
-
-
 from ..gpu_deflator import GpuVisit41DeflationStepper
+from ..tml_native_bash import build_tml_native_bash_span_records, compute_tml_native_bash_coda_margin_and_map
 
 
 def _build_option_c_span_records(
@@ -172,11 +171,8 @@ def _build_option_c_span_records(
 class _SiblingsReceipts:
     def finish(self):
         from ...engine import (
-            EXO_CHANNEL_TOKEN_IDS,
-            TOK_CONTENT_THINKING,
-            TOK_END_MESSAGE,
-            TOK_MESSAGE_MODEL,
-            TOK_MODEL_END_SAMPLING,
+            EXO_CHANNEL_TOKEN_IDS, TOK_CONTENT_TEXT, TOK_CONTENT_THINKING,
+            TOK_END_MESSAGE, TOK_MESSAGE_MODEL, TOK_MODEL_END_SAMPLING,
         )
 
         commitment_mat = _pkg.torch.stack(self.commitment_vecs, dim=0)  # [K, D] fp64
@@ -316,29 +312,29 @@ class _SiblingsReceipts:
         sib_pairs_per_sib: list[list[tuple[str, int]]] = []
         k_div_by_sib: dict[int, int] = {}
         for k in range(self.k_siblings):
-            spans_k = _pkg._build_option_c_span_records(
-                thinking_budget_forced=self.thinking_truncated[k],
-                open_thinking_envelope=self.open_thinking_envelope,
-                resolved_role_bank=self.resolved_role_bank,
-                resolved_orient_bank=self.resolved_orient_bank,
-                resolved_plan_bank=self.resolved_plan_bank_per_sib[k],
-                resolved_payload_bank=self.resolved_payload_banks[k],
-                orient_token_ids=self.orient_token_ids[k],
-                orient_thinking_md=self.orient_thinking_md[k],
-                gear=self.executed_plan_gears[k],
-                plan_hdr_token_ids=self.plan_hdr_tokens_per_sib[k],
-                plan_body_token_ids=self.plan_body_tokens_per_sib[k],
-                plan_section_md=self.plan_section_md_per_sib[k],
-                chosen_branch=self.chosen_branches[k],
-                hud_token_ids=self.hud_tokens_per_sib[k],
-                injected_hud=self.injected_hud_per_sib[k],
-                payload_token_ids=self.payload_tokens_per_sib[k],
-                raw_payload=self.raw_payloads[k],
-                closed_with_end_msg=self.closed_with_end_msg[k],
-                tok_message_model=TOK_MESSAGE_MODEL,
-                tok_content_thinking=TOK_CONTENT_THINKING,
-                tok_end_message=TOK_END_MESSAGE,
-                tok_model_end_sampling=TOK_MODEL_END_SAMPLING,
+            spans_k = (
+                build_tml_native_bash_span_records(
+                    open_thinking_envelope=self.open_thinking_envelope, thinking_budget_forced=self.thinking_truncated[k],
+                    resolved_role_bank=self.resolved_role_bank, resolved_orient_bank=self.resolved_orient_bank,
+                    resolved_payload_bank=self.resolved_payload_banks[k], orient_token_ids=self.orient_token_ids[k],
+                    orient_thinking_md=self.orient_thinking_md[k], blocks=self.tml_post_think_blocks_per_sib[k],
+                    tok_message_model=TOK_MESSAGE_MODEL, tok_content_thinking=TOK_CONTENT_THINKING,
+                    tok_end_message=TOK_END_MESSAGE, tok_model_end_sampling=TOK_MODEL_END_SAMPLING,
+                )
+                if self.is_tml_native_bash
+                else _pkg._build_option_c_span_records(
+                    thinking_budget_forced=self.thinking_truncated[k], open_thinking_envelope=self.open_thinking_envelope,
+                    resolved_role_bank=self.resolved_role_bank, resolved_orient_bank=self.resolved_orient_bank,
+                    resolved_plan_bank=self.resolved_plan_bank_per_sib[k], resolved_payload_bank=self.resolved_payload_banks[k],
+                    orient_token_ids=self.orient_token_ids[k], orient_thinking_md=self.orient_thinking_md[k],
+                    gear=self.executed_plan_gears[k], plan_hdr_token_ids=self.plan_hdr_tokens_per_sib[k],
+                    plan_body_token_ids=self.plan_body_tokens_per_sib[k], plan_section_md=self.plan_section_md_per_sib[k],
+                    chosen_branch=self.chosen_branches[k], hud_token_ids=self.hud_tokens_per_sib[k],
+                    injected_hud=self.injected_hud_per_sib[k], payload_token_ids=self.payload_tokens_per_sib[k],
+                    raw_payload=self.raw_payloads[k], closed_with_end_msg=self.closed_with_end_msg[k],
+                    tok_message_model=TOK_MESSAGE_MODEL, tok_content_thinking=TOK_CONTENT_THINKING,
+                    tok_end_message=TOK_END_MESSAGE, tok_model_end_sampling=TOK_MODEL_END_SAMPLING,
+                )
             )
             spans_per_sib.append(spans_k)
             pairs_k = [
@@ -471,8 +467,12 @@ class _SiblingsReceipts:
         siblings_out: list[dict[str, Any]] = []
         for k in range(self.k_siblings):
             summary_k = self.steppers[k].read_turn_summary_cpu()
-            op_margin_k, op_map_k = _pkg._compute_13_opcode_margin_and_map(
-                self.handoff_logits_per_sib[k], EXO_CHANNEL_TOKEN_IDS
+            op_margin_k, op_map_k = (
+                compute_tml_native_bash_coda_margin_and_map(
+                    self.handoff_logits_per_sib[k], engine=self.eng, tok_content_text=TOK_CONTENT_TEXT
+                )
+                if self.is_tml_native_bash
+                else _pkg._compute_13_opcode_margin_and_map(self.handoff_logits_per_sib[k], EXO_CHANNEL_TOKEN_IDS)
             )
             visit41_anchor_id_k: int | None = None
             visit41_valid_k = False

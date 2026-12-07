@@ -221,6 +221,7 @@ async fn check_transport(
             receipt.initial_root_episode_state.wire_profile = match profile {
                 ExoWireProfile::LegacyJson => ExoWireProfile::NativeSympathetic,
                 ExoWireProfile::NativeSympathetic => ExoWireProfile::LegacyJson,
+                ExoWireProfile::TmlNativeBash => ExoWireProfile::LegacyJson,
             };
             assert!(receipt.replay_root_on_cpu(policy.clone()).is_err());
             receipt.initial_root_episode_state.wire_profile = profile;

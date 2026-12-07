@@ -269,6 +269,27 @@ impl ExoToolOutcome {
         }
     }
 
+    /// Resolve the Rung-1.5 tool-observation prefill bank (`Prefill:ToolObsError` whenever
+    /// `obs_tokens` carries `TOK_CONTENT_TOOL_ERROR (200_022)`, `self` is `ModelError`, or
+    /// `exit_code` is `Some(rc)` with `rc != 0`; `Prefill:ToolObs` otherwise) without mutating a
+    /// single wire token.
+    #[must_use]
+    pub fn observation_prefill_bank(&self, obs_tokens: Option<&portia_core::exo::FramedWireTokens>) -> portia_core::CartridgeBank {
+        let has_tool_err_tok = obs_tokens.is_some_and(|toks| {
+            toks.as_slice()
+                .contains(&portia_core::exo::TOK_CONTENT_TOOL_ERROR)
+        });
+        let non_zero_rc = matches!(
+            self,
+            Self::Ok {
+                exit_code: Some(rc),
+                ..
+            } if *rc != 0
+        );
+        let is_err = has_tool_err_tok || non_zero_rc || matches!(self, Self::ModelError { .. });
+        portia_core::CartridgeBank::tool_observation(!is_err)
+    }
+
     /// Format the `Plate 24B` inner body (`[t{turn} op={ch} kv={seq_len}]\n{body}`) shared across
     /// `Ok` (`<|content_text|>`) and `ModelError` (`<|content_tool_error|>`).
     #[must_use]
@@ -335,6 +356,10 @@ impl EpisodeObservation<InklingExoIsaProtocol> for ExoToolOutcome {
             Self::Ok { .. } => true,
             Self::ModelError { .. } => false,
         }
+    }
+
+    fn observation_prefill_bank(&self) -> portia_core::CartridgeBank {
+        self.observation_prefill_bank(None)
     }
 
     fn error_message(&self) -> Option<&str> {

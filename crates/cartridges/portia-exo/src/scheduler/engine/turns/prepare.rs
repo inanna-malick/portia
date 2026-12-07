@@ -11,11 +11,12 @@ impl<P: GuestExecPort> ActorScheduler<P> {
         obs_tokens: &FramedWireTokens,
         outcome: &ExoToolOutcome,
     ) -> Result<(), SchedulerError> {
+        let obs_bank = outcome.observation_prefill_bank(Some(obs_tokens));
         let fallback_wire = outcome.format_plate24b_wire_envelope(turn_id, kv_seq_len);
         worker.select_kv_slot(kv_slot.as_str());
         prefill_framed_tokens_or_fallback(
             worker,
-            CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs),
+            obs_bank,
             PenOwner::HarnessPen,
             obs_tokens,
             fallback_wire,

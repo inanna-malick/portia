@@ -6,10 +6,11 @@ use crate::coords::{CapturedLayerState, LoopSiteCoord, SiteMap};
 pub use crate::exo::tml_v0::DEFAULT_DEFLATED_SIBLING_STEM_TOKENS;
 use crate::exo::{
     is_valid_lowercase_sha256_hex, validate_framed_wire, ExoAnchorKind,
-    ExoChannel, ExoIsaBranchSpec, ExoPlanGearShiftSpec, ExoSamplingParams, KvSlotId, ReplaySuffixSpan,
-    SnapshotId, TmlReasoningEffort, Visit41DeflationWireSpec, DEFAULT_EXO_MAX_TURN_TOKENS,
-    INKLING_NATURAL_VOCAB_LIMIT, INKLING_UNPADDED_VOCAB_SIZE, TOK_CONTENT_TEXT, TOK_CONTENT_THINKING,
-    TOK_END_MESSAGE, TOK_IMAGE_PLACEHOLDER, TOK_MESSAGE_MODEL, TOK_MODEL_END_SAMPLING,
+    ExoChannel, ExoIsaBranchSpec, ExoPlanGearShiftSpec, ExoSamplingParams, ExoWireProfile,
+    KvSlotId, ReplaySuffixSpan, SnapshotId, TmlBashAssistantBlock, TmlReasoningEffort,
+    Visit41DeflationWireSpec, DEFAULT_EXO_MAX_TURN_TOKENS, INKLING_NATURAL_VOCAB_LIMIT,
+    INKLING_UNPADDED_VOCAB_SIZE, TOK_CONTENT_TEXT, TOK_CONTENT_THINKING, TOK_END_MESSAGE,
+    TOK_IMAGE_PLACEHOLDER, TOK_INVOKE_TOOL_JSON, TOK_MESSAGE_MODEL, TOK_MODEL_END_SAMPLING,
 };
 use crate::machine::{GenerateSpanReply, TurnCoalgebraStep, TurnSpanCont};
 use crate::relay::{BankResolutionPolicy, CompletedRelayTurn, PenSpanRecord, RelayPhase};

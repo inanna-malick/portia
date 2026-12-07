@@ -568,6 +568,67 @@ class CartridgeProvenanceTests(unittest.TestCase):
         value = re.search(r"const TOK_CONTENT_THINKING: u32 = ([0-9_]+)", rust.read_text()).group(1)
         self.assertEqual(CHANNEL_ISA_TOKEN_IDS["content_thinking"], int(value))
 
+    def test_d1_coda_lens_augments_lexical_33131_bash_against_200004(self) -> None:
+        from inkling_lab.skeleton import PORTIA_INKLING_SKELETON_SCHEMA_V1
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bdir = root / "bundle"
+            d_hidden = 16
+            skel_st = root / "inkling_skeleton.safetensors"
+
+            h = torch.zeros((1, 48, d_hidden), dtype=torch.float32)
+            h[:, :, 0] = 4.0
+            write_unified_bundle(
+                bdir,
+                anchors=[
+                    AnchorRecord(
+                        anchor_id=0,
+                        parent_anchor_id=None,
+                        run_id="r1",
+                        task_id="t1",
+                        arm="stock",
+                        habitat="swe",
+                        turn_seq=0,
+                        anchor_kind="cot_end_handoff",
+                        tok_idx=12,
+                        channel="bash",
+                        emitted_token_id=33_131,
+                        h0_pass=True,
+                    )
+                ],
+                mlp_in=h.clone(),
+                resid_post=h,
+                site_visits=list(range(48)),
+            )
+
+            spec_ids = torch.tensor([200_004, 200_040], dtype=torch.int32)
+            spec_w = torch.zeros((2, d_hidden), dtype=torch.float32)
+            spec_w[0, 0] = 0.5
+            spec_w[1, 0] = -3.0
+            lex_ids = torch.tensor([33_131], dtype=torch.int32)
+            lex_w = torch.zeros((1, d_hidden), dtype=torch.float32)
+            lex_w[0, 0] = 2.0
+            save_file(
+                {
+                    "model.norm.weight": torch.ones((d_hidden,), dtype=torch.float32),
+                    "vocab.special_token_ids": spec_ids,
+                    "vocab.special_lm_head_rows": spec_w,
+                    "vocab.lexical_token_ids": lex_ids,
+                    "vocab.lexical_lm_head_rows": lex_w,
+                },
+                str(skel_st),
+                metadata={
+                    "schema_version": PORTIA_INKLING_SKELETON_SCHEMA_V1,
+                    "config_json": '{"hidden_size": 16}',
+                },
+            )
+
+            bundle = load_visit48_from_d1_bundle(bdir, skeleton_path=skel_st)
+            self.assertEqual(bundle.token_ids, (33_131,))
+            self.assertEqual(int(bundle.tensors["coda_top_ids"][-1, 0, 0].item()), 33_131)
+            self.assertEqual(int(bundle.tensors["coda_top_ids"][-1, 0, 1].item()), 200_004)
+
 
 if __name__ == "__main__":
     unittest.main()

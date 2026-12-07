@@ -44,8 +44,8 @@ use super::{
     ActorNodeId, ActorSchedulerConfig, ActorTurnOutcome, SchedulerError, SupervisorMailboxMsg,
 };
 use crate::automaton::{
-    advance, classify_context_pressure, detect_neglected_clause_indices, legal_channels,
-    parse_channel_payload, ExoEpisodeState, ExoTransitionEvent, SessionAccessMode, WorktreePosture,
+    advance, classify_context_pressure, detect_neglected_clause_indices, parse_channel_payload,
+    ExoEpisodeState, ExoTransitionEvent, SessionAccessMode, WorktreePosture,
     DEFAULT_MAX_TOOL_PAYLOAD_TOKENS,
 };
 use crate::dom::snapshot_cursor::{coalesce_replay_spans, stamp_tail_post_replay_snapshot};

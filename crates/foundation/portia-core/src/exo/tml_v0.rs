@@ -281,13 +281,28 @@ pub struct ExoSamplingParams {
     pub seed: Option<u64>,
 }
 
+impl ExoSamplingParams {
+    #[inline]
+    #[must_use]
+    pub const fn default_for_profile(profile: super::ExoWireProfile) -> Self {
+        match profile {
+            super::ExoWireProfile::LegacyJson | super::ExoWireProfile::NativeSympathetic => Self {
+                temperature: 1.0,
+                min_p: 0.02,
+                seed: None,
+            },
+            super::ExoWireProfile::TmlNativeBash => Self {
+                temperature: 1.0,
+                min_p: 0.0,
+                seed: None,
+            },
+        }
+    }
+}
+
 impl Default for ExoSamplingParams {
     fn default() -> Self {
-        Self {
-            temperature: 1.0,
-            min_p: 0.02,
-            seed: None,
-        }
+        Self::default_for_profile(super::ExoWireProfile::LegacyJson)
     }
 }
 
@@ -847,6 +862,25 @@ impl FramedWireTokens {
             out.push(TOK_MESSAGE_MODEL);
         }
         out.push(channel.token_id());
+        out.extend_from_slice(payload_bpe.as_slice());
+        out.push(TOK_END_MESSAGE);
+        Self(out)
+    }
+
+    /// `[<|message_model|>]?{tool_name_bpe}<|content_invoke_tool_json|>{payload_bpe}<|end_message|>`
+    /// (first-party `tml_v0` structured tool call, e.g. `[200001, 33131 ('bash'), 200049, ..., 200010]`).
+    #[must_use]
+    pub fn frame_tml_tool_json_invoke(
+        open_model_envelope: bool,
+        tool_name_bpe: &InklingPlainBpeTokens,
+        payload_bpe: &InklingPlainBpeTokens,
+    ) -> Self {
+        let mut out = Vec::with_capacity(3 + tool_name_bpe.len() + payload_bpe.len());
+        if open_model_envelope {
+            out.push(TOK_MESSAGE_MODEL);
+        }
+        out.extend_from_slice(tool_name_bpe.as_slice());
+        out.push(TOK_INVOKE_TOOL_JSON);
         out.extend_from_slice(payload_bpe.as_slice());
         out.push(TOK_END_MESSAGE);
         Self(out)

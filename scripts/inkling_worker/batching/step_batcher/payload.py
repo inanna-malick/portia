@@ -7,11 +7,15 @@ from collections import deque
 from typing import Any
 
 from worker_common.utf8_stream import IncrementalUtf8Decoder
+from ..tml_native_bash import decode_tml_native_bash_siblings, decode_tml_native_bash_turn
 from .lookahead import _sample_markdown_token
 
 
 class _OptionCPayload:
     def decode(self):
+        if self.is_tml_native_bash:
+            yield from decode_tml_native_bash_turn(self)
+            return
         # Beat 3 (Conditional Intra-CoT Gear-Shift + Post-Plan Opcode Re-Sample):
         from ...engine import TOK_END_MESSAGE, TOK_MESSAGE_MODEL
 
@@ -253,6 +257,9 @@ class _OptionCPayload:
 
 class _SiblingsPayload:
     def decode(self):
+        if self.is_tml_native_bash:
+            decode_tml_native_bash_siblings(self)
+            return
         # ── Beat 2 Opcode Latch across `K` siblings ──────────────────────────────────────────────────
         from ...engine import TOK_END_MESSAGE, TOK_MESSAGE_MODEL, TOK_MODEL_END_SAMPLING
 

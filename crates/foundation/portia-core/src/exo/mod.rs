@@ -7,7 +7,20 @@ pub mod flight_types;
 pub mod inject;
 pub mod lab_bridge;
 pub mod resource_profile;
+pub mod tml_native_bash;
 pub mod tml_v0;
+
+pub use tml_native_bash::{
+    check_tml_native_bash_submission, classify_tml_native_bash_turn,
+    encode_tml_native_bash_invoke_payload, format_tml_native_bash_observation_json,
+    jinja2_tojson_string, parse_tml_native_bash_invoke_payload_with_header,
+    render_tml_native_bash_instance_prompt, TmlBashAssistantBlock, TmlBashFormatErrorReason,
+    TmlBashTurnOutcome, TmlBashTurnParse, TmlSystemUnameInfo,
+    TML_NATIVE_BASH_DEFAULT_TIMEOUT_MS, TML_NATIVE_BASH_ENV_VARS,
+    TML_NATIVE_BASH_MAX_CONSECUTIVE_FORMAT_ERRORS, TML_NATIVE_BASH_OBS_HEAD_TAIL_CHARS,
+    TML_NATIVE_BASH_OBS_TRUNCATE_CHARS, TML_NATIVE_BASH_SUBMIT_SENTINEL,
+    TML_NATIVE_BASH_SYSTEM_PROMPT, TML_NATIVE_BASH_TOOL_DECLARE_JSON, TOK_H200K_BASH_NAME,
+};
 
 pub use flight_types::{
     CartridgeRequestSpec, DeflateSelector, DeflateTurnResolution, DeflationBasisSource,
@@ -59,6 +72,51 @@ pub enum ExoWireProfile {
     LegacyJson,
     #[serde(alias = "native_sympathetic", alias = "native-sympathetic")]
     NativeSympathetic,
+    #[serde(alias = "tml_native_bash", alias = "tml-native-bash")]
+    TmlNativeBash,
+}
+
+impl ExoWireProfile {
+    /// True for the `15`-token `ExoChannel` Special-Token ISA profiles (`LegacyJson` and `NativeSympathetic`);
+    /// `false` for stock first-party `tml_v0` [`Self::TmlNativeBash`] (`[200010, 200001, 33131, 200049]`).
+    #[inline]
+    #[must_use]
+    pub const fn uses_exo_15_opcode_isa(self) -> bool {
+        match self {
+            Self::LegacyJson | Self::NativeSympathetic => true,
+            Self::TmlNativeBash => false,
+        }
+    }
+
+    /// True when `<|content_thinking|>` applies `MarkdownDoc::GENERATION_LARK` masking;
+    /// `false` on [`Self::TmlNativeBash`], which samples unconstrained natural BPE (`< 199_998`).
+    #[inline]
+    #[must_use]
+    pub const fn constrains_thinking_markdown(self) -> bool {
+        match self {
+            Self::LegacyJson | Self::NativeSympathetic => true,
+            Self::TmlNativeBash => false,
+        }
+    }
+
+    /// Canonical CLI kebab-case identifier for this profile.
+    #[inline]
+    #[must_use]
+    pub const fn as_cli_str(self) -> &'static str {
+        match self {
+            Self::LegacyJson => "legacy-json",
+            Self::NativeSympathetic => "native-sympathetic",
+            Self::TmlNativeBash => "tml-native-bash",
+        }
+    }
+
+    /// Profile-default sampling parameters (`temperature = 1.0, min_p = 0.0` on [`Self::TmlNativeBash`]
+    /// matching `Inkling-2-Mini` `generation_config.json`; `min_p = 0.02` on `Exo` ISA profiles).
+    #[inline]
+    #[must_use]
+    pub const fn default_sampling_params(self) -> ExoSamplingParams {
+        ExoSamplingParams::default_for_profile(self)
+    }
 }
 
 impl std::str::FromStr for ExoWireProfile {
@@ -66,9 +124,10 @@ impl std::str::FromStr for ExoWireProfile {
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
         match raw {
-            "legacy-json" => Ok(Self::LegacyJson),
-            "native-sympathetic" => Ok(Self::NativeSympathetic),
-            _ => Err("expected legacy-json or native-sympathetic"),
+            "legacy-json" | "legacy_json" => Ok(Self::LegacyJson),
+            "native-sympathetic" | "native_sympathetic" => Ok(Self::NativeSympathetic),
+            "tml-native-bash" | "tml_native_bash" => Ok(Self::TmlNativeBash),
+            _ => Err("expected legacy-json, native-sympathetic, or tml-native-bash"),
         }
     }
 }
@@ -318,7 +377,9 @@ impl ExoChannel {
     #[must_use]
     pub const fn embed_donor_token_id_for_profile(self, profile: ExoWireProfile) -> u32 {
         match profile {
-            ExoWireProfile::LegacyJson => self.embed_donor_token_id(),
+            ExoWireProfile::LegacyJson | ExoWireProfile::TmlNativeBash => {
+                self.embed_donor_token_id()
+            }
             ExoWireProfile::NativeSympathetic => TOK_INVOKE_TOOL_TEXT,
         }
     }

@@ -3,7 +3,7 @@
 //! `ExoWireProfile` codecs/grammars, `MarkdownDoc::GENERATION_LARK`, and active thinking budgets
 //! *before* touching the GPU worker or `JjSandbox` (`0` I/O).
 
-use super::coalgebra::legal_channels;
+use super::coalgebra::legal_channels_for_profile;
 use super::exo_isa_wire::{
     cached_exo_channel_grammar, default_plan_header_for_channel, encode_channel_payload,
     format_fold_kv_hud, parse_channel_payload, FoldHudTelemetry,
@@ -262,7 +262,13 @@ impl VerifiedSeededThink {
                 effort: episode.effort,
             });
         }
-        validate_markdown_prefix(stem.as_str())?;
+        if episode.wire_profile.constrains_thinking_markdown() {
+            validate_markdown_prefix(stem.as_str())?;
+        } else if stem.as_str().contains('\0') {
+            return Err(GuidedTurnValidationError::InvalidThinkingMarkdown {
+                detail: "thinking stem contains NUL control byte".to_string(),
+            });
+        }
         let stem_tokens = bpe_encoder.encode_plain(stem.as_str()).map_err(|err| {
             GuidedTurnValidationError::BpeEncodingError {
                 detail: err.to_string(),
@@ -319,7 +325,7 @@ impl VerifiedGuidedExoTurn {
         episode: &ExoEpisodeState,
         bpe_encoder: &dyn PlainBpeEncoder,
     ) -> Result<Self, GuidedTurnValidationError> {
-        let legal = legal_channels(&episode.epistemic);
+        let legal = legal_channels_for_profile(&episode.epistemic, episode.wire_profile);
         if !legal.contains(spec.channel) {
             return Err(GuidedTurnValidationError::IllegalChannel {
                 channel: spec.channel,
@@ -346,12 +352,19 @@ impl VerifiedGuidedExoTurn {
 
         let (plan_body_md, plan_body_tokens) = match spec.plan {
             None => {
-                if episode.effort.opens_thinking_envelope() {
+                if episode.effort.opens_thinking_envelope()
+                    && episode.wire_profile.constrains_thinking_markdown()
+                {
                     validate_markdown_complete(&orient_thinking_md)?;
                 }
                 (None, None)
             }
             Some(raw_plan) => {
+                if !episode.wire_profile.uses_exo_15_opcode_isa() {
+                    return Err(GuidedTurnValidationError::UnexpectedPlanOnWorkhorseChannel {
+                        channel: spec.channel,
+                    });
+                }
                 let Some(plan_hdr) = default_plan_header_for_channel(spec.channel) else {
                     return Err(GuidedTurnValidationError::UnexpectedPlanOnWorkhorseChannel {
                         channel: spec.channel,
@@ -412,36 +425,71 @@ impl VerifiedGuidedExoTurn {
                 )?;
                 (norm, call)
             }
-            ExoGuidedPayloadInput::StructuredJson(obj) => {
-                if wire_profile != ExoWireProfile::LegacyJson || spec.channel == ExoChannel::Python
-                {
+            ExoGuidedPayloadInput::StructuredJson(obj) => match wire_profile {
+                ExoWireProfile::NativeSympathetic => {
                     return Err(GuidedTurnValidationError::WireProfileMismatch {
                         profile: wire_profile,
                         channel: spec.channel,
-                        detail: "structured JSON object payloads are admissible only on `LegacyJson` JSON-object channels".to_string(),
+                        detail: "structured JSON object payloads are admissible only on `LegacyJson` or `TmlNativeBash`".to_string(),
                     });
                 }
-                let json_wire = serde_json::Value::Object(obj).to_string();
-                let call = parse_channel_payload(wire_profile, spec.channel, &json_wire).map_err(
-                    |source| GuidedTurnValidationError::PayloadDecodeError {
-                        profile: wire_profile,
-                        channel: spec.channel,
-                        source,
-                    },
-                )?;
-                let effective_wire = if spec.channel == ExoChannel::Fold {
-                    encode_channel_payload(wire_profile, &call).map_err(|source| {
-                        GuidedTurnValidationError::PayloadDecodeError {
+                ExoWireProfile::TmlNativeBash => {
+                    if spec.channel != ExoChannel::Bash {
+                        return Err(GuidedTurnValidationError::WireProfileMismatch {
+                            profile: wire_profile,
+                            channel: spec.channel,
+                            detail: "`TmlNativeBash` permits only `bash` tool calls".to_string(),
+                        });
+                    }
+                    let candidate_wire = if obj.contains_key("name") && obj.contains_key("args") {
+                        serde_json::Value::Object(obj).to_string()
+                    } else if let Some(cmd_str) = obj
+                        .get("command")
+                        .or_else(|| obj.get("cmd"))
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|_| obj.len() == 1)
+                    {
+                        portia_core::exo::encode_tml_native_bash_invoke_payload(cmd_str)
+                    } else {
+                        serde_json::Value::Object(obj).to_string()
+                    };
+                    let call = parse_channel_payload(wire_profile, spec.channel, &candidate_wire)
+                        .map_err(|source| GuidedTurnValidationError::PayloadDecodeError {
                             profile: wire_profile,
                             channel: spec.channel,
                             source,
-                        }
-                    })?
-                } else {
-                    json_wire
-                };
-                (effective_wire, call)
-            }
+                        })?;
+                    (candidate_wire, call)
+                }
+                ExoWireProfile::LegacyJson => {
+                    if spec.channel == ExoChannel::Python {
+                        return Err(GuidedTurnValidationError::WireProfileMismatch {
+                            profile: wire_profile,
+                            channel: spec.channel,
+                            detail: "structured JSON object payloads are admissible only on `LegacyJson` JSON-object channels".to_string(),
+                        });
+                    }
+                    let json_wire = serde_json::Value::Object(obj).to_string();
+                    let call = parse_channel_payload(wire_profile, spec.channel, &json_wire)
+                        .map_err(|source| GuidedTurnValidationError::PayloadDecodeError {
+                            profile: wire_profile,
+                            channel: spec.channel,
+                            source,
+                        })?;
+                    let effective_wire = if spec.channel == ExoChannel::Fold {
+                        encode_channel_payload(wire_profile, &call).map_err(|source| {
+                            GuidedTurnValidationError::PayloadDecodeError {
+                                profile: wire_profile,
+                                channel: spec.channel,
+                                source,
+                            }
+                        })?
+                    } else {
+                        json_wire
+                    };
+                    (effective_wire, call)
+                }
+            },
         };
 
         if let ExoToolCall::Fold(ref fold_req) = parsed_call {

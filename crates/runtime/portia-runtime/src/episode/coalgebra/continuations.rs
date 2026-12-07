@@ -440,7 +440,7 @@ impl<
         }
 
         let obs_chunk = obs.format_wire_chunk().map_err(RuntimeError::DomainEnv)?;
-        let req_bank = CartridgeBank::tool_observation(obs.is_ok());
+        let req_bank = obs.observation_prefill_bank();
         let res_bank = ledger.bank_resolution.resolve(req_bank);
         let prefill_req = PrefillDemand {
             requested_bank: req_bank,

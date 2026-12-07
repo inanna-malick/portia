@@ -97,6 +97,8 @@ fn finish_completed_turn<
 
     let yield_policy = if matches!(disp, TurnStepDisposition::YieldToPrompt) {
         PostExecYieldPolicy::ForceYield
+    } else if qwen_mode.is_none() {
+        PostExecYieldPolicy::ClassifyFromEnv
     } else {
         PostExecYieldPolicy::ForceContinue
     };

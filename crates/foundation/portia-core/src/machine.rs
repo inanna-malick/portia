@@ -320,6 +320,10 @@ pub trait EpisodeObservation<P: WireProtocol = QwenChatMlProtocol>:
     fn event_id(&self) -> &str;
     fn mode(&self) -> P::ModeId;
     fn is_ok(&self) -> bool;
+    /// Cartridge prefill bank routed for this observation (`Prefill:ToolObs` vs `Prefill:ToolObsError`).
+    fn observation_prefill_bank(&self) -> crate::CartridgeBank {
+        crate::CartridgeBank::tool_observation(self.is_ok())
+    }
     fn error_message(&self) -> Option<&str>;
     fn rows_affected(&self) -> usize;
     /// True iff this observation represents a durably committed domain mutation

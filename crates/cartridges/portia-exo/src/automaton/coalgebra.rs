@@ -98,6 +98,23 @@ pub fn legal_channels(state: &ExoEpistemicState) -> LegalExoChannelSet {
     LegalExoChannelSet::new(channels)
 }
 
+/// Profile-aware legal channel set: `15`-opcode [`legal_channels`] on `LegacyJson` / `NativeSympathetic`,
+/// or the single `Bash` channel on [`portia_core::exo::ExoWireProfile::TmlNativeBash`] in `ReadWrite`.
+#[must_use]
+pub fn legal_channels_for_profile(
+    state: &ExoEpistemicState,
+    profile: portia_core::exo::ExoWireProfile,
+) -> LegalExoChannelSet {
+    match profile {
+        portia_core::exo::ExoWireProfile::LegacyJson
+        | portia_core::exo::ExoWireProfile::NativeSympathetic => legal_channels(state),
+        portia_core::exo::ExoWireProfile::TmlNativeBash => match state.access_mode {
+            SessionAccessMode::ReadWrite => LegalExoChannelSet::new(vec![ExoChannel::Bash]),
+            SessionAccessMode::ReadOnly => LegalExoChannelSet::new(Vec::new()),
+        },
+    }
+}
+
 fn apply_shell_or_python_completion(
     mut state: ExoEpistemicState,
     channel: ExoChannel,

@@ -98,6 +98,7 @@ from .wire import (
     TOK_CONTENT_TOOL_ERROR,
     TOK_CONTENT_XML,
     TOK_END_MESSAGE,
+    TOK_H200K_BASH_NAME,
     TOK_IMAGE_PLACEHOLDER,
     TOK_INVOKE_BASH,
     TOK_INVOKE_COMMIT,
@@ -133,6 +134,7 @@ from .wire import (
     _resolve_allow_unpatched_exo_isa,
     _resolve_use_compile,
     _tokenizer_has_unpatched_exo_isa,
+    is_tml_native_bash_profile,
     tokenize_tml_v0_wire_text,
 )
 

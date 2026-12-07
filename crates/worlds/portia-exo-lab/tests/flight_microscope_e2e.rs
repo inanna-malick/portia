@@ -233,75 +233,114 @@ impl SurgicalMockWorker {
         anchor_id: Option<i64>,
     ) -> ExoIsaTurnOutput {
         let think_toks = byte_bpe(&thinking_md);
-        let mut payload_toks = byte_bpe(&raw_payload);
-        payload_toks.push(TOK_END_MESSAGE);
-        let spans = vec![
-            PenSpanRecord {
-                thinking_budget_forced: false,
-                step_index: 0,
-                phase: RelayPhase::TurnOpenPrefill,
-                pen: PenOwner::HarnessPen,
-                producer_bank: None,
-                consumer_bank: spec.role_stance_bank,
-                text: "<|message_model|><|content_thinking|>".to_string(),
-                token_ids: vec![TOK_MESSAGE_MODEL, TOK_CONTENT_THINKING],
-            },
-            PenSpanRecord {
-                thinking_budget_forced: false,
-                step_index: 1,
-                phase: RelayPhase::ThinkingBody,
-                pen: PenOwner::PayloadPen,
-                producer_bank: Some(spec.role_stance_bank),
-                consumer_bank: spec.role_stance_bank,
-                text: thinking_md.clone(),
-                token_ids: think_toks,
-            },
-            PenSpanRecord {
-                thinking_budget_forced: false,
-                step_index: 2,
-                phase: RelayPhase::PostThinkingPrefill,
-                pen: PenOwner::HarnessPen,
-                producer_bank: None,
-                consumer_bank: spec.orient_bank,
-                text: "<|end_message|><|message_model|>".to_string(),
-                token_ids: vec![TOK_END_MESSAGE, TOK_MESSAGE_MODEL],
-            },
-            PenSpanRecord {
-                thinking_budget_forced: false,
-                step_index: 3,
-                phase: RelayPhase::ModeLabel,
-                pen: PenOwner::RouterPen,
-                producer_bank: Some(spec.orient_bank),
-                consumer_bank: CartridgeBank::ExoPayload(channel),
-                text: channel.token_str().to_string(),
-                token_ids: vec![channel.token_id()],
-            },
-            PenSpanRecord {
-                thinking_budget_forced: false,
-                step_index: 4,
-                phase: RelayPhase::PayloadBody,
-                pen: PenOwner::PayloadPen,
-                producer_bank: Some(CartridgeBank::ExoPayload(channel)),
-                consumer_bank: CartridgeBank::Base,
-                text: format!("{raw_payload}<|end_message|>"),
-                token_ids: payload_toks,
-            },
-            PenSpanRecord {
-                thinking_budget_forced: false,
-                step_index: 5,
-                phase: RelayPhase::TurnComplete,
-                pen: PenOwner::HarnessPen,
-                producer_bank: None,
-                consumer_bank: CartridgeBank::Base,
-                text: "<|model_end_sampling|>".to_string(),
-                token_ids: vec![TOK_MODEL_END_SAMPLING],
-            },
-        ];
+        let spans = if spec.wire_profile == portia_core::exo::ExoWireProfile::TmlNativeBash {
+            let body_plain = byte_bpe(&raw_payload);
+            let bash_hdr = byte_bpe("bash");
+            let mut invoke_hdr = bash_hdr;
+            invoke_hdr.push(portia_core::exo::TOK_INVOKE_TOOL_JSON);
+            let plain_hdr = [portia_core::exo::TOK_CONTENT_TEXT];
+            let block = if channel == ExoChannel::Respond {
+                (
+                    "<|content_text|>",
+                    &plain_hdr[..],
+                    raw_payload.as_str(),
+                    body_plain.as_slice(),
+                )
+            } else {
+                (
+                    "bash<|content_invoke_tool_json|>",
+                    invoke_hdr.as_slice(),
+                    raw_payload.as_str(),
+                    body_plain.as_slice(),
+                )
+            };
+            portia_core::relay::protocol::InklingExoIsaProtocol::build_tml_native_bash_spans(
+                true,
+                spec.role_stance_bank,
+                spec.orient_bank,
+                CartridgeBank::ExoPayload(ExoChannel::Bash),
+                &thinking_md,
+                &think_toks,
+                &[block],
+                portia_core::relay::protocol::inkling_exo_isa::OptionCSpanEndings::default(),
+            )
+            .expect("valid TmlNativeBash mock spans")
+        } else {
+            let mut payload_toks = byte_bpe(&raw_payload);
+            payload_toks.push(TOK_END_MESSAGE);
+            vec![
+                PenSpanRecord {
+                    thinking_budget_forced: false,
+                    step_index: 0,
+                    phase: RelayPhase::TurnOpenPrefill,
+                    pen: PenOwner::HarnessPen,
+                    producer_bank: None,
+                    consumer_bank: spec.role_stance_bank,
+                    text: "<|message_model|><|content_thinking|>".to_string(),
+                    token_ids: vec![TOK_MESSAGE_MODEL, TOK_CONTENT_THINKING],
+                },
+                PenSpanRecord {
+                    thinking_budget_forced: false,
+                    step_index: 1,
+                    phase: RelayPhase::ThinkingBody,
+                    pen: PenOwner::PayloadPen,
+                    producer_bank: Some(spec.role_stance_bank),
+                    consumer_bank: spec.role_stance_bank,
+                    text: thinking_md.clone(),
+                    token_ids: think_toks,
+                },
+                PenSpanRecord {
+                    thinking_budget_forced: false,
+                    step_index: 2,
+                    phase: RelayPhase::PostThinkingPrefill,
+                    pen: PenOwner::HarnessPen,
+                    producer_bank: None,
+                    consumer_bank: spec.orient_bank,
+                    text: "<|end_message|><|message_model|>".to_string(),
+                    token_ids: vec![TOK_END_MESSAGE, TOK_MESSAGE_MODEL],
+                },
+                PenSpanRecord {
+                    thinking_budget_forced: false,
+                    step_index: 3,
+                    phase: RelayPhase::ModeLabel,
+                    pen: PenOwner::RouterPen,
+                    producer_bank: Some(spec.orient_bank),
+                    consumer_bank: CartridgeBank::ExoPayload(channel),
+                    text: channel.token_str().to_string(),
+                    token_ids: vec![channel.token_id()],
+                },
+                PenSpanRecord {
+                    thinking_budget_forced: false,
+                    step_index: 4,
+                    phase: RelayPhase::PayloadBody,
+                    pen: PenOwner::PayloadPen,
+                    producer_bank: Some(CartridgeBank::ExoPayload(channel)),
+                    consumer_bank: CartridgeBank::Base,
+                    text: format!("{raw_payload}<|end_message|>"),
+                    token_ids: payload_toks,
+                },
+                PenSpanRecord {
+                    thinking_budget_forced: false,
+                    step_index: 5,
+                    phase: RelayPhase::TurnComplete,
+                    pen: PenOwner::HarnessPen,
+                    producer_bank: None,
+                    consumer_bank: CartridgeBank::Base,
+                    text: "<|model_end_sampling|>".to_string(),
+                    token_ids: vec![TOK_MODEL_END_SAMPLING],
+                },
+            ]
+        };
+        let eff_channel = if spec.wire_profile == portia_core::exo::ExoWireProfile::TmlNativeBash {
+            ExoChannel::Bash
+        } else {
+            channel
+        };
         let captured_sites = Self::build_sites_map(&spec.capture_sites, f64::from(v41_cos));
         let seq_len_after = spans.iter().map(|s| s.token_ids.len()).sum();
         ExoIsaTurnOutput {
             thinking_budget_forced: false,
-            channel,
+            channel: eff_channel,
             pre_plan_channel: None,
             orient_thinking_md: thinking_md,
             plan_section_md: None,
@@ -4232,4 +4271,306 @@ async fn flight_inject_turn_cli_sum_type_seeded_think_guided_replay_and_downstre
         .map(|s| s.token_ids.len())
         .sum();
     assert_eq!(rebuilt_slot_tokens, expected_gc_tokens);
+}
+
+#[tokio::test]
+async fn flight_tml_native_bash_wire_parity_format_retry_obs_error_bank_fork_inject_and_submit() {
+    use portia_core::exo::{
+        CartridgeRequestSpec, ExoAssistantTurnSpec, ExoGuidedTurnMode, ExoTurnOrigin,
+        ExoTurnTerminationKind, ExoWireProfile, ThinkStem, TOK_CONTENT_TEXT, TOK_INVOKE_TOOL_JSON,
+        TOK_MESSAGE_TOOL, TOK_MESSAGE_USER,
+    };
+    use portia_core::PrefillSegmentKind;
+    use portia_exo_lab::{inject_episode_turn, FlightSessionState};
+
+    // 1. CLI `--wire-profile tml-native-bash` parses cleanly and defaults `min_p` to `0.0`:
+    let parsed_cli = LabCli::try_parse_from([
+        "portia-lab",
+        "flight",
+        "start",
+        "--workspace",
+        "/tmp/ws",
+        "--prompt",
+        "Fix bug",
+        "--run-dir",
+        "/tmp/run",
+        "--worker-url",
+        "http://127.0.0.1:18889",
+        "--wire-profile",
+        "tml-native-bash",
+    ])
+    .expect("parse --wire-profile tml-native-bash");
+    let LabCommands::Flight {
+        action: FlightSubcommand::Start { wire_profile, .. },
+    } = parsed_cli.command
+    else {
+        panic!("expected FlightSubcommand::Start");
+    };
+    assert_eq!(wire_profile, ExoWireProfile::TmlNativeBash);
+    assert_eq!(wire_profile.default_sampling_params().temperature, 1.0);
+    assert_eq!(wire_profile.default_sampling_params().min_p, 0.0);
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let src_repo = tmp.path().join("src_repo");
+    std::fs::create_dir_all(&src_repo).unwrap();
+    run_git(&src_repo, &["init"]);
+    std::fs::write(src_repo.join("app.py"), "def val():\n    return 0\n").unwrap();
+    run_git(&src_repo, &["add", "."]);
+    let _ = run_git(&src_repo, &["commit", "-m", "init"]);
+    let base_sha = GitCommitSha::try_new(run_git(&src_repo, &["rev-parse", "HEAD"])).unwrap();
+
+    let run_dir = tmp.path().join("tml_bash_flight");
+    let ws_dir = run_dir.join("workspace");
+    let disp = portia_exo::DisposableSandboxDir::from_flight_workspace_source(
+        &portia_exo::FlightWorkspaceSource::SourceRepoToClone(src_repo),
+        &ws_dir,
+    )
+    .unwrap();
+    let _ = reset_local_git_workspace_to_base_rev(&disp, base_sha.as_str()).unwrap();
+    let sb = JjSandbox::init_or_attach(InProcessGuestPort::new(disp), WorkspaceLease::default())
+        .await
+        .unwrap();
+
+    let enc: Arc<dyn PlainBpeEncoder> = Arc::new(BytePlusOneBpeEncoder);
+    let mut worker = SurgicalMockWorker::default();
+
+    // Queue Turn 0: `200_004` plain-text turn (simulated via `ExoChannel::Respond` in mock) ->
+    // MUST NOT terminate; must prefill `<|message_user|><|content_text|>` format-error retry!
+    worker.turns.push_back(PlannedTurn {
+        channel: ExoChannel::Respond,
+        thinking_md: "```python\n# unclosed markdown fence allowed in TmlNativeBash\n".to_string(),
+        raw_payload: "I will explain my plan in prose without calling bash.".to_string(),
+        v41_cos: 0.12,
+        clause_masses: vec![1.0],
+    });
+    // Queue Turn 1: failing `bash` command (`rc = 2`) with >10,000 merged stdout+stderr chars ->
+    // MUST route prefill to `Prefill:ToolObsError` without mutating `[200003, *bash, 200004]` wire tokens,
+    // and format `mini.yaml` JSON (`output_head`, `output_tail`, `elided_chars`, `warning`)!
+    worker.turns.push_back(PlannedTurn {
+        channel: ExoChannel::Bash,
+        thinking_md: "Run diagnostic script.\n".to_string(),
+        raw_payload: serde_json::json!({
+            "name": "bash",
+            "args": {
+                "command": "python3 -c 'import sys; sys.stdout.write(\"A\"*6000); sys.stdout.flush(); sys.stderr.write(\"B\"*6005); sys.stderr.flush(); sys.exit(2)'"
+            }
+        })
+        .to_string(),
+        v41_cos: 0.19,
+        clause_masses: vec![1.0],
+    });
+
+    let mut res_profile = RunResourceProfile::from_preset(HardwareProfilePreset::DeterministicTest);
+    res_profile.max_orient_thinking_tokens = 4_096;
+    let target = FlightTargetSpec::LocalWorkspace {
+        workspace_root: ws_dir.clone(),
+        prompt: "Fix `val()` in `app.py` to return 1.".to_string(),
+        base_git_rev: base_sha,
+        test_cmd: None,
+    };
+
+    let mut session = FlightSession::boot(
+        &run_dir,
+        "tml-flight",
+        target,
+        "Fix `val()` in `app.py` to return 1.",
+        "thinkingmachines/Inkling-2-Mini",
+        CartridgeRequestSpec::UnpatchedBase,
+        None,
+        TmlReasoningEffort::XHigh099,
+        ExoWireProfile::TmlNativeBash,
+        ExoWireProfile::TmlNativeBash.default_sampling_params(),
+        Some(17),
+        res_profile,
+        true,
+        Some(D1ExperimentArm::Stock),
+        &mut worker,
+        sb,
+        enc.clone(),
+    )
+    .await
+    .unwrap();
+
+    // Verify Byte-0 `tool_declare`, system prompt, and `mini.yaml` `instance_template` user prompt:
+    let ContextNode::Byte0System { wire_text: b0_wire, .. } =
+        &session.state.root_context_tree.children[0].label
+    else {
+        panic!("expected Byte0System");
+    };
+    assert!(b0_wire.contains(portia_core::exo::TML_NATIVE_BASH_TOOL_DECLARE_JSON));
+    assert!(b0_wire.contains(portia_core::exo::TML_NATIVE_BASH_SYSTEM_PROMPT));
+    assert!(b0_wire.contains("<|message_system|><|content_text|>Thinking effort level: 0.99<|end_message|>"));
+    let ContextNode::UserGoal {
+        wire_text: u0_text, ..
+    } = &session.state.root_context_tree.children[1].label
+    else {
+        panic!("expected UserGoal user prompt");
+    };
+    assert!(u0_text.starts_with("Please solve this issue: Fix `val()` in `app.py` to return 1."));
+    assert!(u0_text.contains("<system_information>"));
+    assert!(u0_text.contains("COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"));
+
+    // Step Turn 0 (`200_004` plain-text turn) + Turn 1 (`rc = 2`, >10,000 chars):
+    let pause = session.step_until_pause(&mut worker, Some(2)).await.unwrap();
+    assert!(matches!(
+        pause,
+        FlightPauseReason::StepSliceCompleted { executed_steps: 2 }
+    ));
+    assert_eq!(session.state.turn_records.len(), 2);
+    assert_eq!(
+        session.state.turn_records[0].termination,
+        ExoTurnTerminationKind::MalformedPayload
+    );
+
+    // Inspect Turn 0 DOM record: `<|message_user|><|content_text|>` format-error retry!
+    let ContextNode::TurnRecord(t0_dom) = &session.state.root_context_tree.children[2].label else {
+        panic!("expected Turn 0 TurnRecord");
+    };
+    assert_eq!(t0_dom.obs_tokens.as_slice()[0], TOK_MESSAGE_USER);
+    assert_eq!(t0_dom.obs_tokens.as_slice()[1], TOK_CONTENT_TEXT);
+    assert!(
+        t0_dom
+            .obs_wire_text
+            .contains("No tool calls found in the response. Every response MUST include at least one tool call.")
+    );
+
+    // Inspect Turn 1 DOM record: `[200010, 200001, *bash, 200049]` action framing +
+    // `[200003, *bash, 200004]` `mini.yaml` JSON observation routed to `Prefill:ToolObsError`!
+    let ContextNode::TurnRecord(t1_dom) = &session.state.root_context_tree.children[3].label else {
+        panic!("expected Turn 1 TurnRecord");
+    };
+    let bash_bpe = byte_bpe("bash");
+    let expected_handoff: Vec<u32> = [TOK_END_MESSAGE, TOK_MESSAGE_MODEL]
+        .into_iter()
+        .chain(bash_bpe.iter().copied())
+        .chain([TOK_INVOKE_TOOL_JSON])
+        .collect();
+    assert!(t1_dom
+        .action_tokens
+        .as_slice()
+        .windows(expected_handoff.len())
+        .any(|w| w == expected_handoff.as_slice()));
+    assert_eq!(
+        t1_dom.obs_bank,
+        CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObsError)
+    );
+    let expected_obs_open: Vec<u32> = [TOK_MESSAGE_TOOL]
+        .into_iter()
+        .chain(bash_bpe.iter().copied())
+        .chain([TOK_CONTENT_TEXT])
+        .collect();
+    assert!(t1_dom.obs_tokens.as_slice().starts_with(&expected_obs_open));
+    let obs_json: serde_json::Value = serde_json::from_str(&t1_dom.obs_wire_text).unwrap();
+    assert_eq!(obs_json["returncode"], 2);
+    assert_eq!(obs_json["elided_chars"], 2005);
+    assert_eq!(obs_json["warning"], "Output too long.");
+    assert_eq!(obs_json["output_head"].as_str().unwrap().len(), 5_000);
+    assert_eq!(obs_json["output_tail"].as_str().unwrap().len(), 5_000);
+
+    // 2. `flight fork --at t1` + `flight inject-turn` (`--seed-think` with unclosed fence &
+    //    `--assistant-turn-json` `{"command": "..."}` emitting `COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT`):
+    let branch_dir = tmp.path().join("tml_bash_child");
+    let fork_rec = fork_flight_branch_at_turn(
+        &mut session.state,
+        &FlightTurnSelector::GlobalStep(GlobalStep::new(1)),
+        Some("tml-child"),
+        Some(&branch_dir),
+        Some(&mut worker),
+    )
+    .await
+    .unwrap();
+    let mut child_state = FlightSessionState::load(&fork_rec.branch_run_dir).unwrap();
+    let child_ws = match &child_state.target {
+        FlightTargetSpec::LocalWorkspace { workspace_root, .. } => workspace_root.clone(),
+        FlightTargetSpec::DeepSweContainer { .. } => panic!("expected LocalWorkspace"),
+    };
+
+    // Step `SeededThink` with an unclosed Markdown code fence (`rc == 0` -> `Prefill:ToolObs`):
+    worker.turns.push_back(PlannedTurn {
+        channel: ExoChannel::Bash,
+        thinking_md: "still unclosed fence ok\n".to_string(),
+        raw_payload: r#"{"name":"bash","args":{"command":"printf 'def val():\n    return 1\n' > app.py"}}"#
+            .to_string(),
+        v41_cos: 0.15,
+        clause_masses: vec![1.0],
+    });
+    let sb_seed = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(portia_exo::DisposableSandboxDir::open_existing(&child_ws).unwrap()),
+        WorkspaceLease::default(),
+    )
+    .await
+    .unwrap();
+    let (sb_after_seed, term_seed) = inject_episode_turn(
+        &mut child_state,
+        sb_seed,
+        &mut worker,
+        enc.clone(),
+        None,
+        ExoGuidedTurnMode::SeededThink(
+            ThinkStem::try_new("```python\ndef unclosed_stem(\n").unwrap(),
+        ),
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(!term_seed);
+    assert_eq!(
+        child_state.turn_records.last().unwrap().turn_origin,
+        ExoTurnOrigin::SeededThink
+    );
+    let ContextNode::TurnRecord(t2_dom) =
+        &child_state.root_context_tree.children.last().unwrap().label
+    else {
+        panic!("expected Turn 2 TurnRecord");
+    };
+    assert_eq!(
+        t2_dom.obs_bank,
+        CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs)
+    );
+
+    // Step `GuidedReplay` (`{"command": "..."}` shorthand) emitting `COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT`:
+    let guided_submit = ExoGuidedTurnMode::GuidedReplay(
+        ExoAssistantTurnSpec::from_json_str(
+            r#"{"thinking":"```bash\n# unclosed ok\n","channel":"bash","payload":{"command":"printf 'COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\nall tests pass\n'"}}"#,
+        )
+        .unwrap(),
+    );
+    let (_sb_done, term_submit) = inject_episode_turn(
+        &mut child_state,
+        sb_after_seed,
+        &mut worker,
+        enc.clone(),
+        None,
+        guided_submit,
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(
+        term_submit,
+        "COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT on rc=0 must finalize TmlNativeBash episode"
+    );
+    assert_eq!(
+        child_state.turn_records.last().unwrap().turn_origin,
+        ExoTurnOrigin::GuidedReplay
+    );
+
+    // Verify `< 2 ms` pure-CPU `EpisodeReplayTape` replay reproduces the complete 4-turn DOM tree:
+    let sched_state = child_state
+        .persisted_scheduler_state
+        .as_ref()
+        .expect("persisted scheduler state");
+    let root_tape = &sched_state
+        .nodes
+        .get(&sched_state.root_id)
+        .expect("root node")
+        .replay_tape;
+    let (replayed, _, _) = portia_exo::replay_episode_tape_on_cpu(
+        &sched_state.initial_root_episode_state,
+        root_tape,
+        worker.bank_resolution_policy(),
+    )
+    .expect("clean CPU replay of TmlNativeBash trajectory");
+    assert_eq!(replayed.context_tree, child_state.root_context_tree);
+    assert!(replayed.tml_bash_terminal);
 }

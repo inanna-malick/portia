@@ -8,6 +8,7 @@ from typing import Any
 import dataclasses
 
 from ..batching.slot_leases import SlotPhase
+from ..batching.tml_native_bash import TOK_H200K_BASH_NAME, is_tml_native_bash_profile
 from ..kv_snapshots import TurnBoundarySnapshotStore
 from ..sidecar_banks import VisitStepSidecarBank
 from worker_common.banks import LoopSiteKey

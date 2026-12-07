@@ -61,6 +61,12 @@ from ..gpu_deflator import (
     save_deflation_basis_safetensors,
 )
 from ..radix_siblings import SharedPrefixRadixBranchCache
+from ..tml_native_bash import (
+    build_tml_native_bash_span_records,
+    compute_tml_native_bash_coda_margin_and_map,
+    is_tml_native_bash_profile,
+    resolve_profile_min_p,
+)
 
 from .batch_loop import (
     BatchStepCursor,
@@ -149,12 +155,16 @@ class _OptionCRequest:
             seen_channels.add(parsed_b.channel)
             self.branches.append(parsed_b)
 
+        self.is_tml_native_bash = is_tml_native_bash_profile(self.req.get("wire_profile"))
+        self.tml_close_tokens_forwarded = False
+        self.tml_post_think_blocks = []
         self.eff_sb = self.eng.resolve_slot_sidecar_bank(self.slot, req=self.req)
-        self.eng._guard_exo_isa_branches_ready(
-            self.branches,
-            allow_unpatched_override=bool(self.req.get("allow_unpatched_exo_isa", False)),
-            sidecar_bank=self.eff_sb,
-        )
+        if not self.is_tml_native_bash:
+            self.eng._guard_exo_isa_branches_ready(
+                self.branches,
+                allow_unpatched_override=bool(self.req.get("allow_unpatched_exo_isa", False)),
+                sidecar_bank=self.eff_sb,
+            )
         self.resolved_role_bank = self.eff_sb.resolve_bank_key(self.req.get("role_stance_bank", BASE_BANK))
         self.resolved_orient_bank = self.eff_sb.resolve_bank_key(self.req.get("orient_bank", ORIENT_TRUNK_BANK))
 
@@ -168,8 +178,12 @@ class _OptionCRequest:
                 else DEFAULT_EXO_TEMPERATURE
             )
         )
-        min_p_raw = sampling.get("min_p", self.req.get("min_p", DEFAULT_EXO_MIN_P))
-        self.min_p = float(min_p_raw) if min_p_raw is not None else None
+        self.min_p = resolve_profile_min_p(
+            sampling,
+            self.req,
+            is_tml_native_bash=self.is_tml_native_bash,
+            default_exo_min_p=DEFAULT_EXO_MIN_P,
+        )
         seed = sampling.get("seed", self.req.get("seed"))
         self.generator = _make_seeded_generator(int(seed), self.eng.device) if seed is not None else None
         self.lookahead_generator = _make_lookahead_generator(seed, self.eng.device)
@@ -208,14 +222,16 @@ class _OptionCReceipt:
         # NEVER capture `post_probe_digest` on `close_tokens = [200010, 200006]` EOS before tool execution!
         from ...engine import (
             EXO_CHANNEL_TOKEN_IDS,
+            TOK_CONTENT_TEXT,
             TOK_CONTENT_THINKING,
             TOK_END_MESSAGE,
             TOK_MESSAGE_MODEL,
             TOK_MODEL_END_SAMPLING,
         )
 
-        close_tokens = [TOK_END_MESSAGE, TOK_MODEL_END_SAMPLING]
-        yield from self._forward_chunk_on_slot(BASE_BANK, close_tokens, want_anchor=False)
+        if not getattr(self, "tml_close_tokens_forwarded", False):
+            close_tokens = [TOK_END_MESSAGE, TOK_MODEL_END_SAMPLING]
+            yield from self._forward_chunk_on_slot(BASE_BANK, close_tokens, want_anchor=False)
 
         v41_max_lag4_cos: float | None = None
         if self.deflator is not None:
@@ -247,9 +263,16 @@ class _OptionCReceipt:
         if post_snap_id is not None and str(post_snap_id).strip():
             self.slot.snapshots.save_snapshot(str(post_snap_id), self.slot)
 
-        opcode_margin_logits, opcode_logits_13 = _compute_13_opcode_margin_and_map(
-            self.handoff_logits_snapshot, EXO_CHANNEL_TOKEN_IDS
-        )
+        if self.is_tml_native_bash:
+            opcode_margin_logits, opcode_logits_13 = compute_tml_native_bash_coda_margin_and_map(
+                self.handoff_logits_snapshot,
+                engine=self.eng,
+                tok_content_text=TOK_CONTENT_TEXT,
+            )
+        else:
+            opcode_margin_logits, opcode_logits_13 = _compute_13_opcode_margin_and_map(
+                self.handoff_logits_snapshot, EXO_CHANNEL_TOKEN_IDS
+            )
 
         visit41_anchor_id: int | None = None
         visit41_valid = False
@@ -313,29 +336,46 @@ class _OptionCReceipt:
                     handoff_opcode_margin=opcode_margin_logits,
                 )
 
-        spans = _build_option_c_span_records(
-            thinking_budget_forced=self.thinking_truncated,
-            open_thinking_envelope=self.open_thinking_envelope,
-            resolved_role_bank=self.resolved_role_bank,
-            resolved_orient_bank=self.resolved_orient_bank,
-            resolved_plan_bank=self.resolved_plan_bank,
-            resolved_payload_bank=self.resolved_payload_bank,
-            orient_token_ids=self.orient_token_ids,
-            orient_thinking_md=self.orient_thinking_md,
-            gear=self.executed_plan_gear,
-            plan_hdr_token_ids=self.plan_hdr_token_ids,
-            plan_body_token_ids=self.plan_body_token_ids,
-            plan_section_md=self.plan_section_md,
-            chosen_branch=self.chosen_branch,
-            hud_token_ids=self.hud_token_ids,
-            injected_hud=self.injected_hud,
-            payload_token_ids=self.payload_token_ids,
-            raw_payload=self.raw_payload,
-            closed_with_end_msg=self.closed_with_end_msg,
-            tok_message_model=TOK_MESSAGE_MODEL,
-            tok_content_thinking=TOK_CONTENT_THINKING,
-            tok_end_message=TOK_END_MESSAGE,
-            tok_model_end_sampling=TOK_MODEL_END_SAMPLING,
+        spans = (
+            build_tml_native_bash_span_records(
+                open_thinking_envelope=self.open_thinking_envelope,
+                thinking_budget_forced=self.thinking_truncated,
+                resolved_role_bank=self.resolved_role_bank,
+                resolved_orient_bank=self.resolved_orient_bank,
+                resolved_payload_bank=self.resolved_payload_bank,
+                orient_token_ids=self.orient_token_ids,
+                orient_thinking_md=self.orient_thinking_md,
+                blocks=self.tml_post_think_blocks,
+                tok_message_model=TOK_MESSAGE_MODEL,
+                tok_content_thinking=TOK_CONTENT_THINKING,
+                tok_end_message=TOK_END_MESSAGE,
+                tok_model_end_sampling=TOK_MODEL_END_SAMPLING,
+            )
+            if self.is_tml_native_bash
+            else _build_option_c_span_records(
+                thinking_budget_forced=self.thinking_truncated,
+                open_thinking_envelope=self.open_thinking_envelope,
+                resolved_role_bank=self.resolved_role_bank,
+                resolved_orient_bank=self.resolved_orient_bank,
+                resolved_plan_bank=self.resolved_plan_bank,
+                resolved_payload_bank=self.resolved_payload_bank,
+                orient_token_ids=self.orient_token_ids,
+                orient_thinking_md=self.orient_thinking_md,
+                gear=self.executed_plan_gear,
+                plan_hdr_token_ids=self.plan_hdr_token_ids,
+                plan_body_token_ids=self.plan_body_token_ids,
+                plan_section_md=self.plan_section_md,
+                chosen_branch=self.chosen_branch,
+                hud_token_ids=self.hud_token_ids,
+                injected_hud=self.injected_hud,
+                payload_token_ids=self.payload_token_ids,
+                raw_payload=self.raw_payload,
+                closed_with_end_msg=self.closed_with_end_msg,
+                tok_message_model=TOK_MESSAGE_MODEL,
+                tok_content_thinking=TOK_CONTENT_THINKING,
+                tok_end_message=TOK_END_MESSAGE,
+                tok_model_end_sampling=TOK_MODEL_END_SAMPLING,
+            )
         )
 
         seq_len_after = int(self.slot.cache.get_seq_length())

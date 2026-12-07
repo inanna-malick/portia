@@ -12,70 +12,35 @@ PORTIA_INKLING_VISIT48_SCHEMA_V1: str = "portia-inkling-visit48-v1"
 D1_BUNDLE_SCHEMA_PREFIX: str = "portia-exo-bundle-"
 D1_PAD_EXPERT_ID_U8: int = 255
 INKLING_LOGIT_SOFTCAP: float = 30.0
+INKLING_NATURAL_VOCAB_LIMIT: int = 199_998
 GLOBAL_GQA_VISITS: tuple[int, ...] = (5, 11, 17, 23, 29, 35, 41, 47)
 
 REQUIRED_VISIT48_TENSOR_NAMES: tuple[str, ...] = (
-    "hidden_48",
-    "z_pre_mlp_48",
-    "coda_top_logits",
-    "coda_top_ids",
-    "dla_attn_48",
-    "dla_mlp_48",
-    "atp_visit_48",
-    "msg_gate_norms",
-    "router_topk_idx",
-    "router_tau8_48",
-    "block_alpha",
+    "hidden_48", "z_pre_mlp_48", "coda_top_logits", "coda_top_ids", "dla_attn_48", "dla_mlp_48",
+    "atp_visit_48", "msg_gate_norms", "router_topk_idx", "router_tau8_48", "block_alpha",
 )
 
 OPTIONAL_VISIT48_TENSOR_NAMES: tuple[str, ...] = (
-    "l23_clause_attn",
-    "msg_gate_loop3",
-    "msg_beta23",
-    "outlier_rms_topk_coords",
-    "outlier_rms_topk_traj",
-    "sidecar_norm_48",
-    "sidecar_atp_48",
-    "unforced_token_mask",
+    "l23_clause_attn", "msg_gate_loop3", "msg_beta23", "outlier_rms_topk_coords",
+    "outlier_rms_topk_traj", "sidecar_norm_48", "sidecar_atp_48", "unforced_token_mask",
 )
 
 D1_DERIVED_VISIT48_TENSOR_NAMES: tuple[str, ...] = (
-    "mid_knew_late_overwrote",
-    "global_gqa_span_attn",
-    "global_gqa_span_observed",
-    "receptor_visit_48",
-    "router_observed",
+    "mid_knew_late_overwrote", "global_gqa_span_attn", "global_gqa_span_observed",
+    "receptor_visit_48", "router_observed",
 )
 
 _ANCHOR_KIND_SHORT_LABELS: dict[str, str] = {
-    "turn_open_think": "open",
-    "cot_mid_realization": "mid",
-    "cot_end_handoff": "end",
-    "code_fence_hinge": "code",
-    "post_probe_digest": "post",
-    "post_probe_turn": "post",
-    "opcode_cursor": "opcur",
-    "k_div_pre_cursor": "kpre",
-    "k_div": "kdiv",
+    "turn_open_think": "open", "cot_mid_realization": "mid", "cot_end_handoff": "end",
+    "code_fence_hinge": "code", "post_probe_digest": "post", "post_probe_turn": "post",
+    "opcode_cursor": "opcur", "k_div_pre_cursor": "kpre", "k_div": "kdiv",
 }
 
 CHANNEL_ISA_TOKEN_IDS: dict[str, int] = {
-    "fork": 200_039,
-    "bash": 200_040,
-    "rewind": 200_041,
-    "msg_subagent": 200_046,
-    "msg_parent": 200_047,
-    "respond": 200_048,
-    "invoke_tool_json": 200_049,
-    "read": 200_050,
-    "rg": 200_051,
-    "edit": 200_052,
-    "commit": 200_053,
-    "escalate": 200_055,
-    "fold": 200_056,
-    "python": 200_057,
-    "content_text": 200_004,
-    "content_thinking": 200_008,
+    "fork": 200_039, "bash": 200_040, "rewind": 200_041, "msg_subagent": 200_046,
+    "msg_parent": 200_047, "respond": 200_048, "invoke_tool_json": 200_049, "read": 200_050,
+    "rg": 200_051, "edit": 200_052, "commit": 200_053, "escalate": 200_055, "fold": 200_056,
+    "python": 200_057, "content_text": 200_004, "content_thinking": 200_008,
 }
 
 ISA_TOKEN_ID_TO_CHANNEL: dict[int, str] = {v: k for k, v in CHANNEL_ISA_TOKEN_IDS.items()}
@@ -461,28 +426,39 @@ def load_visit48_from_d1_bundle(
         and "vocab.special_token_ids" in sk_tensors
     ):
         final_norm_w = sk_tensors["model.norm.weight"].float()
-        spec_lm_w = sk_tensors["vocab.special_lm_head_rows"].float()  # [N_spec, D]
-        spec_tids = sk_tensors["vocab.special_token_ids"].to(torch.int32)  # [N_spec]
+        spec_lm_w = sk_tensors["vocab.special_lm_head_rows"].float()
+        spec_tids = sk_tensors["vocab.special_token_ids"].to(torch.int32)
+        if (
+            any(int(t) < INKLING_NATURAL_VOCAB_LIMIT for t in token_ids)
+            and "vocab.lexical_lm_head_rows" in sk_tensors
+            and "vocab.lexical_token_ids" in sk_tensors
+        ):
+            lex_w = sk_tensors["vocab.lexical_lm_head_rows"].float()
+            lex_ids = sk_tensors["vocab.lexical_token_ids"].to(torch.int32)
+            wanted_lex = ({33_131} | {int(t) for t in token_ids if int(t) < INKLING_NATURAL_VOCAB_LIMIT}) - set(spec_tids.tolist())
+            keep_lex = [i for i, tid_l in enumerate(lex_ids.tolist()) if int(tid_l) in wanted_lex]
+            if keep_lex:
+                spec_lm_w = torch.cat([spec_lm_w, lex_w[keep_lex]], dim=0)
+                spec_tids = torch.cat([spec_tids, lex_ids[keep_lex]], dim=0)
         k_eff = min(k_coda, int(spec_lm_w.shape[0]))
-
-        h_normed_all = _apply_rmsnorm(hidden_48, final_norm_w)  # [V, T, D]
-        raw_logits_all = torch.matmul(h_normed_all, spec_lm_w.T)  # [V, T, N_spec]
+        h_normed_all = _apply_rmsnorm(hidden_48, final_norm_w)
+        raw_logits_all = torch.matmul(h_normed_all, spec_lm_w.T)
         capped_logits_all = torch.tanh(raw_logits_all / INKLING_LOGIT_SOFTCAP) * INKLING_LOGIT_SOFTCAP
-
         top_vals, top_pos = torch.topk(capped_logits_all, k=k_eff, dim=-1)
         coda_top_logits = torch.zeros((n_visits, n_toks, k_coda), dtype=torch.float32)
         coda_top_ids = torch.zeros((n_visits, n_toks, k_coda), dtype=torch.int32)
         coda_top_logits[:, :, :k_eff] = top_vals
         coda_top_ids[:, :, :k_eff] = spec_tids[top_pos.long()]
 
-        # Target-opcode margin per anchor across visits for exact DLA & `mid_knew_late_overwrote`:
         spec_tid_map = {int(t): idx for idx, t in enumerate(spec_tids.tolist())}
         u_dla_cols: list[torch.Tensor] = []
         target_margins = torch.zeros((n_visits, n_toks), dtype=torch.float32)
-        rms_final = torch.sqrt(hidden_48[-1].pow(2).mean(dim=-1) + 1e-6)  # [T]
+        rms_final = torch.sqrt(hidden_48[-1].pow(2).mean(dim=-1) + 1e-6)
         for col_i, row in enumerate(selected_rows):
-            ch_tid = CHANNEL_ISA_TOKEN_IDS.get(
-                str(row.get("channel") or "").strip().lower(), token_ids[col_i]
+            ch_tid = (
+                int(row["emitted_token_id"])
+                if row.get("emitted_token_id") is not None
+                else CHANNEL_ISA_TOKEN_IDS.get(str(row.get("channel") or "").strip().lower(), token_ids[col_i])
             )
             tgt_slot = spec_tid_map.get(int(ch_tid), int(top_pos[-1, col_i, 0].item()))
             comp_mask = torch.ones((int(spec_lm_w.shape[0]),), dtype=torch.bool)

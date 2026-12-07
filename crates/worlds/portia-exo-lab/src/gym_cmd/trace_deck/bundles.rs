@@ -345,7 +345,18 @@ pub fn write_episode_anchors_parquet(
                 match tel_opt.and_then(|t| t.anchor_emitted_token_ids.get(kind).copied()) {
                     Some(tid) => Some(d1_int32(bundle_dir, "emitted_token_id", tid)?),
                     None => matches!(kind, ExoAnchorKind::CotEndHandoff)
-                        .then(|| d1_int32(bundle_dir, "emitted_token_id", rec.channel.token_id()))
+                        .then(|| {
+                            let fallback_tid = match rec.wire_profile {
+                                portia_core::exo::ExoWireProfile::LegacyJson
+                                | portia_core::exo::ExoWireProfile::NativeSympathetic => {
+                                    rec.channel.token_id()
+                                }
+                                portia_core::exo::ExoWireProfile::TmlNativeBash => {
+                                    portia_core::exo::TOK_H200K_BASH_NAME
+                                }
+                            };
+                            d1_int32(bundle_dir, "emitted_token_id", fallback_tid)
+                        })
                         .transpose()?,
                 };
             let opcode_margin_logits = tel_opt

@@ -27,11 +27,12 @@ def _sample_markdown_token(
         matcher, logits, legal_stop_token_ids=(end_token,), slot_idx=slot_idx
     )
     token = engine._sample_from_logits(logits, temperature=temperature, min_p=min_p, generator=generator)
-    if token == end_token:
-        if not matcher.is_accepting():
-            raise RuntimeError("MarkdownDoc ended before its current construct was complete")
-    elif not matcher.consume_token(token):
-        raise RuntimeError(f"MarkdownDoc rejected thinking token {token}: {matcher.get_error()}")
+    if matcher is not None:
+        if token == end_token:
+            if not matcher.is_accepting():
+                raise RuntimeError("MarkdownDoc ended before its current construct was complete")
+        elif not matcher.consume_token(token):
+            raise RuntimeError(f"MarkdownDoc rejected thinking token {token}: {matcher.get_error()}")
     return token
 
 
@@ -287,7 +288,9 @@ class _OptionCOrient:
                 if want_digest_anchor:
                     self.captured_anchors_by_kind[_pkg.AnchorKind.POST_PROBE_DIGEST.value] = anc_open
 
-            self.thinking_matcher = self.eng.grammar_cache.acquire_matcher(MARKDOWN_DOC_LARK)
+            self.thinking_matcher = (
+                None if self.is_tml_native_bash else self.eng.grammar_cache.acquire_matcher(MARKDOWN_DOC_LARK)
+            )
             think_utf8 = _pkg.IncrementalUtf8Decoder()
             think_pieces: list[str] = []
             saw_end_orient = self.max_orient_tokens == 0
@@ -374,13 +377,13 @@ class _OptionCOrient:
                     self.captured_anchors_by_kind[_pkg.AnchorKind.POST_PROBE_DIGEST.value] = anc_open
 
         self.handoff_logits_snapshot = self.slot.last_logits.detach().clone() if self.slot.last_logits is not None else None
-        self.tentative_branch = _pkg._sample_branch_from_logits(
-            self.eng,
-            self.branches,
-            self.slot.last_logits,
-            temperature=self.temperature,
-            min_p=self.min_p,
-            generator=self.lookahead_generator if self.lookahead_generator is not None else self.generator,
+        self.tentative_branch = (
+            self.branches[0]
+            if self.is_tml_native_bash
+            else _pkg._sample_branch_from_logits(
+                self.eng, self.branches, self.slot.last_logits, temperature=self.temperature, min_p=self.min_p,
+                generator=self.lookahead_generator if self.lookahead_generator is not None else self.generator,
+            )
         )
         self.chosen_branch = self.tentative_branch
         self.executed_plan_gear = None
@@ -427,7 +430,11 @@ class _SiblingsOrient:
 
         # ── Stage A (`0..stem_tokens` Sequential Orthogonal Stems on `SharedPrefixRadixBranchCache`) ──
         if self.open_thinking_envelope:
-            self.thinking_matchers = [self.eng.grammar_cache.acquire_matcher(MARKDOWN_DOC_LARK) for _ in self.all_sibs]
+            self.thinking_matchers = (
+                [None for _ in self.all_sibs]
+                if self.is_tml_native_bash
+                else [self.eng.grammar_cache.acquire_matcher(MARKDOWN_DOC_LARK) for _ in self.all_sibs]
+            )
             # Forward `TOK_MESSAGE_MODEL` once across all `K` siblings (`[K, 1, D]`):
             self._step_radix_1tok(
                 self.all_sibs,

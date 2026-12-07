@@ -220,6 +220,25 @@ impl ActorSchedulerConfig {
             .unwrap_or_else(|| crate::render_byte0_legend_for_profile(self.wire_profile))
     }
 
+    /// Resolve profile-effective sampling parameters, defaulting `TmlNativeBash` to `min_p = 0.0`
+    /// (`generation_config.json` stock default) whenever `self.sampling` still holds the stock
+    /// `ExoSamplingParams::default()` (`temperature = 1.0, min_p = 0.02`).
+    #[must_use]
+    pub fn effective_sampling(&self) -> portia_core::exo::ExoSamplingParams {
+        let legacy_default = portia_core::exo::ExoSamplingParams::default();
+        if self.wire_profile == portia_core::exo::ExoWireProfile::TmlNativeBash
+            && (self.sampling.temperature - legacy_default.temperature).abs() < f64::EPSILON
+            && (self.sampling.min_p - legacy_default.min_p).abs() < f64::EPSILON
+        {
+            portia_core::exo::ExoSamplingParams {
+                min_p: 0.0,
+                ..self.sampling.clone()
+            }
+        } else {
+            self.sampling.clone()
+        }
+    }
+
     /// Check the decoded actor configuration and physical Byte-0 frame before restoring KV.
     pub(crate) fn validate_resume(
         &self,
@@ -227,7 +246,7 @@ impl ActorSchedulerConfig {
         encoder: &dyn PlainBpeEncoder,
     ) -> Result<(), HarnessInternalError> {
         if state.wire_profile != self.wire_profile
-            || state.sampling != self.sampling
+            || state.sampling != self.effective_sampling()
             || state.thinking_budget_policy != self.resource_profile.thinking_budget_policy
         {
             return Err(HarnessInternalError::InvalidStateTransition {
@@ -278,10 +297,11 @@ impl ActorSchedulerConfig {
         actor: &crate::ActorId,
         seed: u64,
     ) {
+        let eff_sampling = self.effective_sampling();
         state.apply_resource_profile(&self.resource_profile);
         state.wire_profile = self.wire_profile;
-        state.sampling = self.sampling.clone();
-        state.sampling_seed_source = Some((actor.clone(), self.sampling.seed.unwrap_or(seed)));
+        state.sampling = eff_sampling.clone();
+        state.sampling_seed_source = Some((actor.clone(), eff_sampling.seed.unwrap_or(seed)));
     }
 
     /// Resolve the isolated worker `KvSlotId` for `id`, prepending `kv_slot_prefix` (`job{slot}_{actor}`)

@@ -84,6 +84,7 @@ pub fn boot_root_actor_slot<W: WorkerTransport + ?Sized>(
     let mut state = ExoEpisodeState::new(epistemic, context_tree);
     state.effort = effort;
     state.wire_profile = wire_profile;
+    state.sampling = wire_profile.default_sampling_params();
     state.clause_token_spans = extract_clause_token_spans(goal_body_offset, goal_markdown, bpe_encoder);
 
     // Only the text-only mock fallback needs escaped delimiters. The production
@@ -162,6 +163,7 @@ pub fn boot_doorway_fresh_child<W: WorkerTransport + ?Sized>(
     let mut state = ExoEpisodeState::new(epistemic, context_tree);
     state.effort = effort;
     state.wire_profile = wire_profile;
+    state.sampling = wire_profile.default_sampling_params();
     state.clause_token_spans =
         extract_clause_token_spans(charter_body_offset, &charter.wire_body, bpe_encoder);
 

@@ -692,7 +692,7 @@ class ExoIsaTurnRequestSpecModel(StrictBase):
     role_stance_bank: StrictStr
     orient_bank: StrictStr = "OrientTrunk"
     effort: StrictInt
-    wire_profile: Literal["LegacyJson", "NativeSympathetic"] = "LegacyJson"
+    wire_profile: Literal["LegacyJson", "NativeSympathetic", "TmlNativeBash"] = "LegacyJson"
     thinking_budget_policy: Literal["abort_on_budget", "force_close_at_budget"] = "abort_on_budget"
     max_orient_thinking_tokens: StrictInt = 16384
     branches: list[ExoIsaBranchSpecModel]
@@ -2861,7 +2861,7 @@ ArmWeightsUnion = Annotated[
 
 
 class PatchEvalArmSpecModel(StrictBase):
-    wire_profile: Literal["LegacyJson", "NativeSympathetic"] | None = None
+    wire_profile: Literal["LegacyJson", "NativeSympathetic", "TmlNativeBash"] | None = None
     weights: ArmWeightsUnion = Field(default_factory=lambda: ArmWeightsStock(kind="unpatched_stock"))
     description: StrictStr | None = None
 

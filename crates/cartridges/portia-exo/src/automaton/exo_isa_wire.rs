@@ -17,7 +17,8 @@ use std::sync::OnceLock;
 
 /// Byte-0 `tool_declare` payload for `profile`: the compact OpenAI JSON function-schema
 /// array on [`ExoWireProfile::LegacyJson`], the concise non-JSON synopsis on
-/// [`ExoWireProfile::NativeSympathetic`].
+/// [`ExoWireProfile::NativeSympathetic`], or first-party `actions_toolcall.BASH_TOOL` JSON on
+/// [`ExoWireProfile::TmlNativeBash`].
 pub fn render_byte0_legend_for_profile(profile: ExoWireProfile) -> String {
     match profile {
         ExoWireProfile::LegacyJson => crate::schema::render_exo_tool_declare_json(),
@@ -25,6 +26,9 @@ pub fn render_byte0_legend_for_profile(profile: ExoWireProfile) -> String {
             let mut legend = String::new();
             NativeCodingToolset::append_byte0_legend(&mut legend);
             legend
+        }
+        ExoWireProfile::TmlNativeBash => {
+            portia_core::exo::TML_NATIVE_BASH_TOOL_DECLARE_JSON.to_string()
         }
     }
 }
@@ -50,6 +54,7 @@ pub fn render_kernel_card_for_profile(profile: ExoWireProfile) -> &'static str {
     match profile {
         ExoWireProfile::LegacyJson => portia_core::exo::DEFAULT_EXO_KERNEL_CARD,
         ExoWireProfile::NativeSympathetic => NATIVE_SYMPATHETIC_KERNEL_CARD,
+        ExoWireProfile::TmlNativeBash => portia_core::exo::TML_NATIVE_BASH_SYSTEM_PROMPT,
     }
 }
 
@@ -63,12 +68,21 @@ pub(crate) fn cached_exo_channel_grammar(
     profile: ExoWireProfile,
     channel: ExoChannel,
 ) -> Result<GrammarCartridgeSpec, HarnessInternalError> {
+    if profile == ExoWireProfile::TmlNativeBash {
+        if channel == ExoChannel::Bash {
+            return Ok(GrammarCartridgeSpec::Unconstrained);
+        }
+        return Err(HarnessInternalError::SchemaLowering {
+            detail: format!("TmlNativeBash permits only `bash`, got `{channel}`"),
+        });
+    }
     type Cache = OnceLock<BTreeMap<ExoChannel, CompiledChannelWire>>;
     static LEGACY: Cache = OnceLock::new();
     static NATIVE: Cache = OnceLock::new();
     let cache = match profile {
         ExoWireProfile::LegacyJson => &LEGACY,
         ExoWireProfile::NativeSympathetic => &NATIVE,
+        ExoWireProfile::TmlNativeBash => unreachable!("handled above"),
     };
     let map = if let Some(map) = cache.get() {
         map
@@ -79,6 +93,7 @@ pub(crate) fn cached_exo_channel_grammar(
             ExoWireProfile::NativeSympathetic => {
                 NativeCodingToolset::collect_compiled_wires(&mut built)?
             }
+            ExoWireProfile::TmlNativeBash => unreachable!("handled above"),
         }
         cache.get_or_init(|| built)
     };
@@ -240,6 +255,22 @@ pub fn build_exo_isa_branches(
 
     let eff_plan = max_plan_tokens.max(1);
     let eff_payload = max_payload_tokens.max(1);
+    if profile == ExoWireProfile::TmlNativeBash {
+        if !legal.contains(ExoChannel::Bash) {
+            return Err(HarnessInternalError::SchemaLowering {
+                detail: "TmlNativeBash requires `bash` in LegalExoChannelSet".to_string(),
+            });
+        }
+        return Ok(vec![ExoIsaBranchSpec {
+            channel: ExoChannel::Bash,
+            plan_gear_shift: None,
+            payload_bank: CartridgeBank::ExoPayload(ExoChannel::Bash),
+            payload_grammar: GrammarCartridgeSpec::Unconstrained,
+            max_payload_tokens: eff_payload,
+            prefill_hud_text: None,
+        }]);
+    }
+
     let mut branches = Vec::with_capacity(legal.len());
     for channel in legal.iter() {
         let payload_grammar = cached_exo_channel_grammar(profile, channel)?;
@@ -280,6 +311,23 @@ pub fn parse_channel_payload(
         ExoWireProfile::NativeSympathetic => {
             NativeCodingToolset::decode_exo_call(channel, raw_payload)
         }
+        ExoWireProfile::TmlNativeBash => {
+            if channel != ExoChannel::Bash {
+                return Err(ModelVisibleToolError::IllegalToolCall {
+                    tool: channel.as_str().to_string(),
+                    detail: "TmlNativeBash permits only `bash`".to_string(),
+                });
+            }
+            let cmd = portia_core::exo::parse_tml_native_bash_invoke_payload_with_header(
+                "bash",
+                raw_payload,
+            )
+            .map_err(|detail| ModelVisibleToolError::InvalidToolJson { detail })?;
+            Ok(ExoToolCall::Bash(crate::types::BashRequest {
+                cmd,
+                timeout_ms: None,
+            }))
+        }
     }
 }
 
@@ -290,5 +338,25 @@ pub fn encode_channel_payload(
     match profile {
         ExoWireProfile::LegacyJson => LegacyJsonToolset::encode_exo_call(call),
         ExoWireProfile::NativeSympathetic => NativeCodingToolset::encode_exo_call(call),
+        ExoWireProfile::TmlNativeBash => match call {
+            ExoToolCall::Bash(req) => {
+                Ok(portia_core::exo::encode_tml_native_bash_invoke_payload(&req.cmd))
+            }
+            ExoToolCall::Read(_)
+            | ExoToolCall::Rg(_)
+            | ExoToolCall::Edit(_)
+            | ExoToolCall::Python(_)
+            | ExoToolCall::Fold(_)
+            | ExoToolCall::Commit(_)
+            | ExoToolCall::Rewind(_)
+            | ExoToolCall::Fork(_)
+            | ExoToolCall::MsgSubagent(_)
+            | ExoToolCall::MsgParent(_)
+            | ExoToolCall::Escalate(_)
+            | ExoToolCall::Respond(_) => Err(ModelVisibleToolError::IllegalToolCall {
+                tool: call.channel().as_str().to_string(),
+                detail: "TmlNativeBash supports only `bash`".to_string(),
+            }),
+        },
     }
 }

@@ -103,7 +103,7 @@ impl InklingExoIsaProtocol {
         let mut plan_bank_locked: Option<CartridgeBank> = None;
         let mut payload_producer_locked: Option<CartridgeBank> = None;
         let mut payload_detached_to_base = false;
-        let mut mode_label_tokens: Vec<u32> = Vec::new();
+        let mut mode_label_forms: Vec<spans::ModeLabelForm> = Vec::new();
         let mut all_tokens: Vec<u32> = Vec::new();
 
         for (idx, span) in spans.iter().enumerate() {
@@ -123,6 +123,10 @@ impl InklingExoIsaProtocol {
             }
             check_no_forbidden_tokens(&span.token_ids, idx, "span.token_ids")?;
 
+            let last_mode_is_tml = mode_label_forms
+                .last()
+                .copied()
+                .is_some_and(spans::ModeLabelForm::is_tml_v0);
             let legal_transition = matches!(
                 (prev_phase, span.phase),
                 (None, RelayPhase::TurnOpenPrefill)
@@ -158,7 +162,13 @@ impl InklingExoIsaProtocol {
                         Some(RelayPhase::PayloadBody),
                         RelayPhase::PayloadBody | RelayPhase::TurnComplete
                     )
-            );
+            ) || (prev_phase == Some(RelayPhase::ModeLabel)
+                && span.phase == RelayPhase::TurnComplete
+                && last_mode_is_tml)
+                || (prev_phase == Some(RelayPhase::PayloadBody)
+                    && span.phase == RelayPhase::ModeLabel
+                    && payload_detached_to_base
+                    && last_mode_is_tml);
             if !legal_transition {
                 return Err(span_violation(
                     idx,
@@ -428,11 +438,18 @@ impl InklingExoIsaProtocol {
                             span.consumer_bank,
                             CartridgeBank::OrientTrunk | CartridgeBank::ExoPayload(_) | CartridgeBank::Base
                         )
-                        || span.token_ids.len() != 1
+                        || span.token_ids.is_empty()
                     {
                         return Err(span_violation(idx, format!("invalid ModeLabel span: {span:?}")));
                     }
-                    mode_label_tokens.extend_from_slice(&span.token_ids);
+                    let is_subsequent = !mode_label_forms.is_empty();
+                    let form = spans::classify_mode_label_tokens(&span.token_ids, is_subsequent)
+                        .map_err(|msg| span_violation(idx, format!("{msg}: {span:?}")))?;
+                    if is_subsequent {
+                        payload_detached_to_base = false;
+                        payload_producer_locked = None;
+                    }
+                    mode_label_forms.push(form);
                 }
                 RelayPhase::PostPlanPrefill => {
                     if span.pen != PenOwner::HarnessPen
@@ -562,18 +579,21 @@ impl InklingExoIsaProtocol {
             ));
         }
 
-        let [opcode_tok] = mode_label_tokens.as_slice() else {
+        if mode_label_forms.is_empty() {
             return Err(span_violation(
                 0,
-                format!(
-                    "ModeLabel must contain exactly 1 ExoChannel opcode token, got {mode_label_tokens:?}"
-                ),
+                "ModeLabel span missing from InklingExoIsaProtocol schedule",
             ));
-        };
-        if ExoChannel::from_token_id(*opcode_tok).is_none() {
+        }
+        if mode_label_forms.len() > 1
+            && !mode_label_forms
+                .iter()
+                .copied()
+                .all(spans::ModeLabelForm::is_tml_v0)
+        {
             return Err(span_violation(
                 0,
-                format!("ModeLabel token {opcode_tok} is not a valid 13-opcode ExoChannel"),
+                format!("multiple ModeLabel spans are legal only on tml_v0 frames, got {mode_label_forms:?}"),
             ));
         }
 

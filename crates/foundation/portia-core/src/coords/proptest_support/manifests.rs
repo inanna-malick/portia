@@ -192,7 +192,11 @@ pub fn arb_patch_eval_spec_manifest() -> BoxedStrategy<PatchEvalSpecManifest> {
     let arm_spec = (
         arb_patch_eval_arm_weights(),
         prop::option::of(arb_hostile_tml_string()),
-        prop::option::of(prop_oneof![Just(crate::exo::ExoWireProfile::LegacyJson), Just(crate::exo::ExoWireProfile::NativeSympathetic)]),
+        prop::option::of(prop_oneof![
+            Just(crate::exo::ExoWireProfile::LegacyJson),
+            Just(crate::exo::ExoWireProfile::NativeSympathetic),
+            Just(crate::exo::ExoWireProfile::TmlNativeBash),
+        ]),
     )
         .prop_map(|(weights, description, wire_profile)| PatchEvalArmSpec {
             wire_profile,
