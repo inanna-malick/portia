@@ -53,6 +53,11 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
             serde_json::to_writer(&mut hash, brakes)
                 .map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))?;
         }
+        if !self.recurrent_span_gates.is_empty() {
+            hash.update(b"portia.recurrent_span_gates.v1");
+            serde_json::to_writer(&mut hash, &self.recurrent_span_gates)
+                .map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))?;
+        }
         Ok(format!("{:x}", hash.finalize()))
     }
 

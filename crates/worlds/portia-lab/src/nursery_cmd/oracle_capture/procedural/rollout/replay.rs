@@ -1,7 +1,7 @@
 //! Reopen native worker spans. Never tokenize report prose to approximate a recorded BPE boundary.
 use super::*;
 use portia_core::relay::{BankResolutionPolicy, PenSpanRecord, RelayPhase};
-use portia_core::{CartridgeBank, KvPrefillDisposition, PenOwner, PrefillSegmentKind};
+use portia_core::{KvPrefillDisposition, PenOwner};
 use portia_runtime::{CaptureRequest, EpisodeSpanKind, EpisodeWireSpan, WorkerTransport};
 use portia_sql::session::{
     format_observation_wire_chunk, parse_sql_tool_response_wire, ParsedSqlToolResponse,
@@ -221,11 +221,11 @@ pub(super) fn verify_turn<'a>(
         |s| matches!(s.kind,EpisodeSpanKind::ToolObservation{turn_index:ui,..} if ui==turn_index),
     );
     if let Some(obs) = observation {
-        let requested = CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs);
         ensure!(
             matches!(obs.kind, EpisodeSpanKind::ToolObservation { route, .. } if route==mode.route_tag())
                 && obs.text == turn.observation
-                && obs.requested_bank == requested && obs.resolved_bank == policy.resolve(requested)
+                && obs.requested_bank.is_tool_observation_prefill()
+                && obs.resolved_bank == policy.resolve(obs.requested_bank)
                 && obs.producer_bank.is_none()
                 && obs.inferred_mode == Some(mode)
                 && obs.pen == PenOwner::HarnessPen,

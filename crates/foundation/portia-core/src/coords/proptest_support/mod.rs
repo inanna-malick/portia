@@ -109,12 +109,7 @@ fn arb_mode() -> BoxedStrategy<Mode> {
 }
 
 fn arb_prefill_segment_kind() -> BoxedStrategy<PrefillSegmentKind> {
-    prop_oneof![
-        Just(PrefillSegmentKind::Schema),
-        Just(PrefillSegmentKind::User),
-        Just(PrefillSegmentKind::ToolObs),
-    ]
-    .boxed()
+    prop::sample::select(&PrefillSegmentKind::ALL).boxed()
 }
 
 /// Strategy covering all `13` outbound `ExoChannel` opcodes (`200_039..200_057` skipping `200_054`).

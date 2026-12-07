@@ -1,6 +1,11 @@
 //! Compiler helpers for the shared runtime manifest format.
 
+pub mod sealed;
 pub use portia_arch::wire::*;
+pub use sealed::{
+    PublishedCartridge, RapidUnsealed, SealGuardEvidence, Sealed, DEFAULT_SEAL_SHAM_SEED,
+    MAX_SEALED_SHAM_COSINE_TOL,
+};
 use crate::error::V2CompilerError;
 use portia_core::{Mode, MountPolicy, PenOwner};
 

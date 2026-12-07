@@ -161,8 +161,10 @@ mod downstream_api_witness {
         },
         wire::{
             manifest::WireCartridgeManifest as _, receipt::ModeDecodeAudit as _, CompiledSlotBf16,
-            ResidualSource, RoutedSlotGate, WireCartridgeHeader, WireCartridgeManifestJson,
-            WireSlotEntryJson, TOTAL_RESERVED_SLOTS,
+            PublishedCartridge as _, RapidUnsealed as _, ResidualSource, RoutedSlotGate,
+            SealGuardEvidence as _, Sealed as _, WireCartridgeHeader, WireCartridgeManifestJson,
+            WireDeltaNetHeadGateBiasJson as _, WireRecurrentSpanGateJson as _,
+            WireRecurrentSpanGatesJson as _, WireSlotEntryJson, TOTAL_RESERVED_SLOTS,
         },
         wire_layer::{banks_keyed_by_layer, keyed_by_layer, LayerMap},
         write_f64_row_matrices_sidecar, DeltaNetRecurrentSnapshot, Qwen35GatedDeltaNetLayer,

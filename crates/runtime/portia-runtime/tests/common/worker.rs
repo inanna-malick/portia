@@ -280,13 +280,14 @@ impl WorkerTransport for ScriptedWorker {
         })
     }
 
-    fn prefill_token_batches(
+    fn prefill_token_batches_with_capture(
         &mut self,
         bank: CartridgeBank,
         pen: PenOwner,
         batches: &[Vec<u32>],
         disposition: KvPrefillDisposition,
-    ) -> Result<()> {
+        capture: &CaptureRequest,
+    ) -> Result<PrefillOutcome> {
         let resident = self.slots.entry(self.active_kv_slot.clone()).or_default();
         if disposition.should_reset_kv() { resident.clear(); }
         resident.extend(batches.iter().map(|batch| (bank, batch.clone())));
@@ -299,7 +300,15 @@ impl WorkerTransport for ScriptedWorker {
             batches: batches.to_vec(),
             reset_kv: disposition.should_reset_kv(),
         });
-        Ok(())
+        let token_ids: Vec<u32> = batches.iter().flatten().copied().collect();
+        let seed = token_ids.last().copied().unwrap_or(11);
+        let captured_layers = self.make_captures(capture, seed);
+        Ok(PrefillOutcome {
+            token_ids,
+            captured_layers,
+            top_token_ids: vec![seed + 10, seed + 20],
+            ..PrefillOutcome::default()
+        })
     }
 
     fn sample_token(

@@ -57,12 +57,18 @@ impl MountedCartridgeState {
         }
         let available_banks = match inspected {
             InspectedCartridge::UnpatchedBase { .. } => return Self::UnpatchedBaseTrunk,
-            InspectedCartridge::Layer { manifest, .. } => {
-                manifest.banks.keys().map(|k| k.bank()).collect()
-            }
-            InspectedCartridge::Site { manifest, .. } => {
-                manifest.banks.keys().map(|k| k.bank()).collect()
-            }
+            InspectedCartridge::Layer { manifest, .. } => manifest
+                .banks
+                .keys()
+                .chain(manifest.recurrent_span_gates.keys())
+                .map(|k| k.bank())
+                .collect(),
+            InspectedCartridge::Site { manifest, .. } => manifest
+                .banks
+                .keys()
+                .chain(manifest.recurrent_span_gates.keys())
+                .map(|k| k.bank())
+                .collect(),
         };
         Self::LoadedManifest { available_banks }
     }
@@ -253,5 +259,93 @@ mod tests {
                 assert_eq!(qwen.resolve(bank), bank);
             }
         }
+    }
+
+    #[test]
+    fn mmu_recurrent_span_gates_and_tool_obs_error_preserve_bijective_prefix_and_base_fallback() {
+        use portia_arch::wire::{
+            WireCartridgeManifestJson, WireDeltaNetHeadGateBiasJson, WireRecurrentSpanGateJson,
+        };
+        use portia_core::{LayerIndex, PenOwner, PrefillSegmentKind, RouteTag, WireBankKey};
+        use sha2::{Digest, Sha256};
+        use std::collections::BTreeMap;
+
+        let ok_bank = CartridgeBank::tool_observation(true);
+        let err_bank = CartridgeBank::tool_observation(false);
+        assert_eq!(ok_bank.wire_key(), "Prefill:ToolObs");
+        assert_eq!(err_bank.wire_key(), "Prefill:ToolObsError");
+
+        // 1. Unmounted manifest falls back cleanly to Base (`Δh == 0`) for both ToolObs and ToolObsError.
+        let unmounted = MountedCartridgeState::from_inspected(&InspectedCartridge::Layer {
+            provenance: RuntimeProvenance::default(),
+            manifest: Box::new(WireCartridgeManifestJson {
+                model_id: Some("Qwen/Qwen3.5-0.8B-Base".into()),
+                base_intermediate_size: 32,
+                widened_slots: 0,
+                ..Default::default()
+            }),
+        });
+        let unmounted_pol = unmounted.bank_resolution_policy();
+        assert_eq!(unmounted_pol.resolve(ok_bank), CartridgeBank::Base);
+        assert_eq!(unmounted_pol.resolve(err_bank), CartridgeBank::Base);
+
+        // 2. MMU-only manifest (`widened_slots == 0`) with `recurrent_span_gates` mounts `Prefill:ToolObsError`
+        // while keeping unmounted `Prefill:ToolObs` on `Base`, preserving bijective `(bank, token_id)` digests.
+        let mut mmu_manifest = WireCartridgeManifestJson {
+            model_id: Some("Qwen/Qwen3.5-0.8B-Base".into()),
+            base_intermediate_size: 32,
+            widened_slots: 0,
+            ..Default::default()
+        };
+        mmu_manifest.recurrent_span_gates.insert(
+            WireBankKey(err_bank),
+            WireRecurrentSpanGateJson {
+                layers: BTreeMap::from([(
+                    LayerIndex::new(0),
+                    WireDeltaNetHeadGateBiasJson {
+                        in_proj_a_bias: vec![2.0, 2.0],
+                        in_proj_b_bias: vec![-5.0, -5.0],
+                    },
+                )]),
+            },
+        );
+        let mounted = MountedCartridgeState::from_inspected(&InspectedCartridge::Layer {
+            provenance: RuntimeProvenance::default(),
+            manifest: Box::new(mmu_manifest),
+        });
+        let mounted_pol = mounted.bank_resolution_policy();
+        assert_eq!(mounted_pol.resolve(ok_bank), CartridgeBank::Base);
+        assert_eq!(mounted_pol.resolve(err_bank), err_bank);
+        assert_eq!(
+            err_bank,
+            CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObsError)
+        );
+
+        let make_span = |req: CartridgeBank| crate::wire::EpisodeWireSpan {
+            thinking_budget_forced: false,
+            kind: crate::wire::EpisodeSpanKind::ToolObservation {
+                turn_index: 0,
+                event_id: "ev0".into(),
+                route: RouteTag::ToDatabase,
+            },
+            pen: PenOwner::HarnessPen,
+            requested_bank: req,
+            resolved_bank: mounted_pol.resolve(req),
+            producer_bank: None,
+            inferred_mode: Some(Mode::Read),
+            text: "<|im_start|>user\n<tool_response>\nerr\n</tool_response><|im_end|>\n".into(),
+            token_ids: vec![101, 102, 103],
+            captured_layers: Default::default(),
+            captured_sites: Default::default(),
+        };
+        let mut h_ok = Sha256::new();
+        let mut h_err = Sha256::new();
+        assert_eq!(make_span(ok_bank).hash_consumed_tokens(&mut h_ok), Some(3));
+        assert_eq!(make_span(err_bank).hash_consumed_tokens(&mut h_err), Some(3));
+        assert_ne!(
+            h_ok.finalize(),
+            h_err.finalize(),
+            "identical token_ids under Base vs Prefill:ToolObsError must produce distinct ColdSeam4 prefix digests"
+        );
     }
 }

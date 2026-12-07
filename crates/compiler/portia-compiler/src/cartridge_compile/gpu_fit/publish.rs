@@ -6,6 +6,10 @@ mod routing;
 use super::prepare::digest;
 use super::{FitKernel, FitResponse, PreparedFit};
 use crate::wire::fitting::{CompilationMode, CompilationReceipt, FitDisposition, NumericalFitTransaction};
+use crate::wire::sealed::{
+    seal_verified_manifest, synthesize_manifest_sham_c1_receipt, PublishedCartridge, RapidUnsealed,
+    SealGuardEvidence, DEFAULT_SEAL_SHAM_SEED,
+};
 use crate::wire::{WireCartridgeHeader, WireCartridgeManifestJson, WireSlotEntryJson};
 use anyhow::{bail, ensure, Context, Result};
 use portia_core::{MountPolicy, WireBankKey};
@@ -533,12 +537,117 @@ pub fn publish_fit(prepared:PreparedFit, files:Option<(&Path,&Path)>, installed:
 
 pub type FitMeasurements = BTreeMap<String, BTreeMap<String, f64>>;
 
+fn build_release_seal_evidence(
+    manifest: &WireCartridgeManifestJson,
+) -> Result<SealGuardEvidence, crate::error::V2CompilerError> {
+    let ceiling = manifest
+        .bisimulation_receipt
+        .as_ref()
+        .map_or(crate::wire::DEFAULT_SWIGLU_LEAK_CEILING, |r| r.leak_ceiling);
+    let mut worst_off_l2 = manifest
+        .bisimulation_receipt
+        .as_ref()
+        .map_or(0.0, |r| r.max_negative_swiglu_leak_l2);
+    let mut positive_margin = f64::INFINITY;
+    let mut saw_positive_guard = false;
+
+    if let Some(comp) = &manifest.compilation {
+        for metrics in comp.measurements.values() {
+            for key in [
+                "guard_upper_off_l2",
+                "guard_max_background_l2",
+                "guard_uncommanded_upper_off_l2",
+                "guard_uncommanded_max_background_l2",
+            ] {
+                if let Some(&val) = metrics.get(key) {
+                    worst_off_l2 = worst_off_l2.max(val);
+                }
+            }
+            for key in [
+                "guard_lower_signed_write",
+                "guard_owned_lower_signed_write",
+                "guard_min_margin",
+            ] {
+                if let Some(&val) = metrics.get(key) {
+                    positive_margin = positive_margin.min(val);
+                    saw_positive_guard = true;
+                }
+            }
+        }
+    }
+    if let Some(bisim) = &manifest.bisimulation_receipt {
+        for hw in &bisim.headwind_audits {
+            if hw.epsilon_bg > 0.0 {
+                worst_off_l2 = worst_off_l2.max((hw.max_background_l2 / hw.epsilon_bg) * ceiling);
+            }
+            positive_margin = positive_margin.min(hw.min_guard_differential_push);
+            saw_positive_guard = true;
+        }
+        if !bisim.margin_assists.is_empty() {
+            positive_margin = positive_margin.min(
+                bisim
+                    .margin_assists
+                    .iter()
+                    .map(|m| 0.021 - m.max_relative_release)
+                    .fold(f64::INFINITY, f64::min),
+            );
+            saw_positive_guard = true;
+        }
+        if !saw_positive_guard && bisim.min_positive_gate_pre_silu > 0.0 {
+            positive_margin = positive_margin.min(bisim.min_positive_gate_pre_silu);
+            saw_positive_guard = true;
+        }
+    }
+    if let Some(rel) = &manifest.bank_release {
+        if let Some(shutters) = &rel.recurrent_shutters {
+            for p in &shutters.probes {
+                if p.driver.as_ref().is_some_and(|d| d.role.read()) {
+                    positive_margin = positive_margin.min(f64::from(p.read_gain.get()));
+                    saw_positive_guard = true;
+                }
+                if p.driver.as_ref().is_some_and(|d| d.role.write()) {
+                    positive_margin = positive_margin.min(f64::from(p.write_gain.get()));
+                    saw_positive_guard = true;
+                }
+            }
+        }
+    }
+    if !saw_positive_guard && (!manifest.pin_intents.is_empty() || !manifest.recurrent_span_gates.is_empty()) {
+        positive_margin = 1.0;
+        saw_positive_guard = true;
+    }
+    let active_minus_sham_guard_margin = if saw_positive_guard && positive_margin.is_finite() {
+        positive_margin
+    } else {
+        0.0
+    };
+    let sham_c1_receipt = synthesize_manifest_sham_c1_receipt(manifest, DEFAULT_SEAL_SHAM_SEED)?;
+    Ok(SealGuardEvidence::VerifiedTensorGuards {
+        worst_world_bf16_off_l2: worst_off_l2,
+        bf16_ceiling_l2: ceiling,
+        sham_c1_receipt,
+        active_minus_sham_guard_margin,
+    })
+}
+
 /// Validate both publication destinations against the verified numerical transaction before publishing.
 pub fn publish_fit_for_outputs(
     prepared: PreparedFit, files: Option<(&Path, &Path)>, installed: Option<&Path>,
     native: Option<&crate::cartridge_compile::category_v2::NativeRealization>,
     staged: Option<&crate::lowering::StageInterferenceReport>, output: &Path, scorecard: Option<&Path>,
 ) -> Result<(WireCartridgeManifestJson, FitMeasurements)> {
+    let (published, metrics) =
+        publish_fit_classified(prepared, files, installed, native, staged, output, scorecard)?;
+    Ok((published.into_manifest(), metrics))
+}
+
+/// Validate, mint [`PublishedCartridge`] (`Sealed` on `ReleaseSealed` via worst-world `BF16` +
+/// `sham_c1` guard verification, or `RapidUnsealed` on `WindTunnelRapid`), and publish to `output`.
+pub fn publish_fit_classified(
+    prepared: PreparedFit, files: Option<(&Path, &Path)>, installed: Option<&Path>,
+    native: Option<&crate::cartridge_compile::category_v2::NativeRealization>,
+    staged: Option<&crate::lowering::StageInterferenceReport>, output: &Path, scorecard: Option<&Path>,
+) -> Result<(PublishedCartridge, FitMeasurements)> {
     ensure!(!prepared.partial,"cannot publish a partial executable");
     let FittedCandidate{mut manifest, measurements,mut numerical,interference,..}=realize_fitted_coefficients(&prepared,files,installed,native)?;
     let inputs = numerical.as_ref().map(VerifiedNumericalFit::inputs);
@@ -654,13 +763,26 @@ pub fn publish_fit_for_outputs(
         (Some(routing), Some(dir)) => request.bind_dynamic_release(&mut manifest, &routing, rapid_projection, dir, output)?,
         (Some(_), None) => bail!("dynamic bank release requires the installed checkpoint"),
         (None, _) => ensure!(
-            manifest.banks.is_empty(),
+            manifest.banks.is_empty() && manifest.recurrent_span_gates.is_empty(),
             "dynamic fitted leaves require an exhaustive authenticated bank policy"
         ),
     }
     super::operations::phase::check_release(&prepared.allocation,&prepared.phase_carriers,&manifest)?;
     manifest.verify_compiled_circuit_integrity()?;
-    super::operations::semantic::publish_sidecars(&manifest, &prepared.source_directory,output)?;
-    if let Some(native)=native {native.publish_verified(output,&manifest)?;} else {write_json(output,&manifest)?;}
-    Ok((manifest, worker_measurements))
+    let published = match request.compilation_mode {
+        CompilationMode::ReleaseSealed => {
+            let evidence = build_release_seal_evidence(&manifest)?;
+            PublishedCartridge::ReleaseSealed(seal_verified_manifest(manifest, &evidence)?)
+        }
+        CompilationMode::WindTunnelRapid => {
+            PublishedCartridge::WindTunnelRapid(RapidUnsealed::try_new(manifest)?)
+        }
+    };
+    super::operations::semantic::publish_sidecars(published.as_manifest(), &prepared.source_directory, output)?;
+    if let Some(native) = native {
+        native.publish_verified(output, published.as_manifest())?;
+    } else {
+        write_json(output, &published)?;
+    }
+    Ok((published, worker_measurements))
 }

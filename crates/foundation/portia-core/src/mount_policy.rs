@@ -163,15 +163,44 @@ pub enum PrefillSegmentKind {
     User,
     /// `<tool_response>...</tool_response>` execution-verified observation prefill (`"Prefill:ToolObs"`).
     ToolObs,
+    /// `<tool_response>...</tool_response>` rejected or errored observation prefill (`"Prefill:ToolObsError"`).
+    ToolObsError,
 }
 
 impl PrefillSegmentKind {
+    pub const ALL: [Self; 4] = [
+        Self::Schema,
+        Self::User,
+        Self::ToolObs,
+        Self::ToolObsError,
+    ];
+
+    /// Select [`Self::ToolObs`] for accepted observations (`is_ok == true`) and
+    /// [`Self::ToolObsError`] for rejected or errored observations (`is_ok == false`).
+    #[inline]
+    #[must_use]
+    pub const fn for_tool_observation(is_ok: bool) -> Self {
+        if is_ok {
+            Self::ToolObs
+        } else {
+            Self::ToolObsError
+        }
+    }
+
+    /// True iff `self` is a tool-observation prefill segment ([`Self::ToolObs`] or [`Self::ToolObsError`]).
+    #[inline]
+    #[must_use]
+    pub const fn is_tool_observation(self) -> bool {
+        matches!(self, Self::ToolObs | Self::ToolObsError)
+    }
+
     #[must_use]
     pub const fn wire_key(self) -> &'static str {
         match self {
             Self::Schema => "Prefill:Schema",
             Self::User => "Prefill:User",
             Self::ToolObs => "Prefill:ToolObs",
+            Self::ToolObsError => "Prefill:ToolObsError",
         }
     }
 }
@@ -218,6 +247,21 @@ impl<'de> Deserialize<'de> for CartridgeBank {
 }
 
 impl CartridgeBank {
+    /// Select [`PrefillSegmentKind::ToolObs`] (`is_ok == true`) or
+    /// [`PrefillSegmentKind::ToolObsError`] (`is_ok == false`).
+    #[inline]
+    #[must_use]
+    pub const fn tool_observation(is_ok: bool) -> Self {
+        Self::PrefillSegment(PrefillSegmentKind::for_tool_observation(is_ok))
+    }
+
+    /// True iff `self` is `Prefill:ToolObs` or `Prefill:ToolObsError`.
+    #[inline]
+    #[must_use]
+    pub const fn is_tool_observation_prefill(self) -> bool {
+        matches!(self, Self::PrefillSegment(seg) if seg.is_tool_observation())
+    }
+
     /// Canonical runtime wire key (`"Base"`, `"OrientTrunk"`, `"ModePlan:<Mode>"`,
     /// `"ModePayload:<Mode>"`, `"ExoRole:<stance>"`, `"ExoPlan:<op>"`, `"ExoPayload:<op>"`, `"Prefill:<Seg>"`).
     #[must_use]
@@ -329,6 +373,7 @@ impl CartridgeBank {
                 (PrefillSegmentKind::Schema, PrefillSegmentKind::Schema)
                     | (PrefillSegmentKind::User, PrefillSegmentKind::User)
                     | (PrefillSegmentKind::ToolObs, PrefillSegmentKind::ToolObs)
+                    | (PrefillSegmentKind::ToolObsError, PrefillSegmentKind::ToolObsError)
             ),
             (Self::Base, _)
             | (Self::ThinkingStance, _)
@@ -366,14 +411,10 @@ impl CartridgeBank {
                 .into_iter()
                 .map(Self::ExoRole)
                 .find(exact),
-            "Prefill" => [
-                PrefillSegmentKind::User,
-                PrefillSegmentKind::ToolObs,
-                PrefillSegmentKind::Schema,
-            ]
-            .into_iter()
-            .map(Self::PrefillSegment)
-            .find(exact),
+            "Prefill" => PrefillSegmentKind::ALL
+                .into_iter()
+                .map(Self::PrefillSegment)
+                .find(exact),
             _ => None,
         }
     }
@@ -617,14 +658,7 @@ mod tests {
                     .flat_map(|c| [CartridgeBank::ExoPlan(c), CartridgeBank::ExoPayload(c)]),
             )
             .chain(ExoRoleStance::ALL.into_iter().map(CartridgeBank::ExoRole))
-            .chain(
-                [
-                    PrefillSegmentKind::Schema,
-                    PrefillSegmentKind::ToolObs,
-                    PrefillSegmentKind::User,
-                ]
-                .map(CartridgeBank::PrefillSegment),
-            );
+            .chain(PrefillSegmentKind::ALL.map(CartridgeBank::PrefillSegment));
         for bank in banks {
             let key = json!(bank.wire_key());
             assert_eq!(to_value(bank).unwrap(), key);

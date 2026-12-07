@@ -26,11 +26,9 @@ fn qwen_routing_reaches_thinking_and_all_mode_banks_regardless_of_tuning() {
             CartridgeBank::Base,
             CartridgeBank::ThinkingStance,
             CartridgeBank::OrientTrunk,
-            CartridgeBank::PrefillSegment(PrefillSegmentKind::User),
-            CartridgeBank::PrefillSegment(PrefillSegmentKind::Schema),
-            CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs),
         ]
         .into_iter()
+        .chain(PrefillSegmentKind::ALL.map(CartridgeBank::PrefillSegment))
         .chain(Mode::ALL.map(CartridgeBank::ModePlan))
         .chain(Mode::ALL.map(CartridgeBank::ModePayload))
         .collect();

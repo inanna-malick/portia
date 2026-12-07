@@ -7,7 +7,8 @@ use capture::{CaptureEnvelope, FitCapture, SqlFitSession};
 use anyhow::{ensure, Context, Result};
 use portia_compiler::cartridge_compile::category_v2::CategoryV2CompileInputSpec;
 use portia_compiler::cartridge_compile::gpu_fit::{
-    prepare_fit_at_with_knobs, FitterBackend, FitKnobs, publish_fit_for_outputs, FitMeasurements, write_json, FitSource, PreparedFit,
+    prepare_fit_at_with_knobs, publish_fit_classified, write_json, FitKnobs, FitMeasurements,
+    FitSource, FitterBackend, PreparedFit,
 };
 use portia_compiler::wire::fitting::CompilationMode;
 use std::collections::BTreeSet;
@@ -455,8 +456,8 @@ pub(super) fn compile(input: &Path, out: &Path, args: &FitArgs, mode: FitMode, r
                 capture.verify_source(input)?;
                 let native=realize_native(input,capture,&prepared,args.installed_checkpoint.as_deref())?;
                 let groups = super::scorecard::groups(args, &prepared)?;
-                let (manifest, metrics)=publish_fit_for_outputs(args.bind_origin(prepared)?,None,args.installed_checkpoint.as_deref(),native.as_ref(),None,out,args.scorecard_out_json.as_deref())?;
-                args.report(&manifest, groups, metrics)?;
+                let (published, metrics)=portia_compiler::cartridge_compile::gpu_fit::publish_fit_classified(args.bind_origin(prepared)?,None,args.installed_checkpoint.as_deref(),native.as_ref(),None,out,args.scorecard_out_json.as_deref())?;
+                args.report(published.as_manifest(), groups, metrics)?;
                 return Ok(());
             }
             write_json(&req, &prepared.request)?;
@@ -467,8 +468,8 @@ pub(super) fn compile(input: &Path, out: &Path, args: &FitArgs, mode: FitMode, r
     capture.verify_source(input)?;
     let native=realize_native(input,capture,&prepared,args.installed_checkpoint.as_deref())?;
     let groups = super::scorecard::groups(args, &prepared)?;
-    let (manifest, metrics)=publish_fit_for_outputs(args.bind_origin(prepared)?,Some((&request,&response)),args.installed_checkpoint.as_deref(),native.as_ref(),None,out,args.scorecard_out_json.as_deref())?;
-    args.report(&manifest, groups, metrics)
+    let (published, metrics)=portia_compiler::cartridge_compile::gpu_fit::publish_fit_classified(args.bind_origin(prepared)?,Some((&request,&response)),args.installed_checkpoint.as_deref(),native.as_ref(),None,out,args.scorecard_out_json.as_deref())?;
+    args.report(published.as_manifest(), groups, metrics)
 }
 
 fn run_numerical(req: &Path, rsp: &Path, args: &FitArgs) -> Result<()> {

@@ -15,7 +15,7 @@ use portia_core::relay::{
     CompletedRelayTurn, PenSpanRecord, RelayPhase, TypedTurnAction, POST_THINK_MODE_OPEN_FRAMING,
     POST_THINK_TURN_OPEN_PREFILL, SETTLED_TURN_OPEN_MODE_FRAMING, TURN_CLOSE_SUFFIX,
 };
-use portia_core::{CartridgeBank, KvPrefillDisposition, Mode, PenOwner, PrefillSegmentKind};
+use portia_core::{CartridgeBank, KvPrefillDisposition, Mode, PenOwner};
 
 pub const ACTIVE_ASSISTANT_TURN_SPAN_COUNT: usize = 5;
 pub const SETTLED_ASSISTANT_TURN_SPAN_COUNT: usize = 5;
@@ -327,7 +327,7 @@ pub fn emit_replay_spans_for_episode_with_policy<Obs: EpisodeObservation>(
                 || (ev.mode == Mode::Ask
                     && final_ask == FinalAskReplayPolicy::OmitCompletedRoomReply));
         if !yielded_without_obs {
-            let req = CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs);
+            let req = CartridgeBank::tool_observation(ev.observation.is_ok());
             let res = bank_policy.resolve(req);
             out.push(EpisodeWireSpan {
                 thinking_budget_forced: false,
@@ -447,7 +447,7 @@ pub fn fast_forward_turn_in_env<E: EpistemicDomainEnv<QwenChatMlProtocol> + ?Siz
     ).to_vec();
     if !matches!(mode, Mode::Result | Mode::Abstain) && !obs.is_chat_continuation() {
         let obs_chunk = obs.format_wire_chunk().map_err(RuntimeError::DomainEnv)?;
-        let req = CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs);
+        let req = CartridgeBank::tool_observation(obs.is_ok());
         let res = bank_policy.resolve(req);
         spans.push(EpisodeWireSpan {
             thinking_budget_forced: false,

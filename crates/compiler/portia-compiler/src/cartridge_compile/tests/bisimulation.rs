@@ -156,6 +156,7 @@ fn bisimulation_fails_closed_on_undecodable_orient_trunk_and_co_mounted_dynamic_
         widened_slots: 8,
         banks: co_banks,
         permanent_static: [(l0, vec![mk_leak_entry(16, 0, 2)])].into_iter().collect(),
+        recurrent_span_gates: BTreeMap::new(),
         vocab_patches: Vec::new(),
         softcapped_swiglu: None,
         bank_release: None,

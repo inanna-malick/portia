@@ -56,14 +56,7 @@ impl BankProtocol {
                 set.extend(ExoChannel::ALL.map(B::ExoPlan));
             }
             Self::QwenPostThinkDirect => {
-                set.extend(
-                    [
-                        PrefillSegmentKind::User,
-                        PrefillSegmentKind::Schema,
-                        PrefillSegmentKind::ToolObs,
-                    ]
-                    .map(B::PrefillSegment),
-                );
+                set.extend(PrefillSegmentKind::ALL.map(B::PrefillSegment));
                 set.extend(Mode::ALL.map(B::ModePayload));
                 set.extend(Mode::ALL.map(B::ModePlan));
                 set.insert(B::ThinkingStance);
@@ -345,9 +338,18 @@ impl DynamicBankRelease {
                 "bank routing does not implement the declared fitted or grammar-only disposition",
             ));
         }
-        let available: BTreeSet<_> = cart.banks.keys().map(|k| k.bank()).collect();
+        let available: BTreeSet<_> = cart
+            .banks
+            .keys()
+            .chain(cart.recurrent_span_gates.keys())
+            .map(|k| k.bank())
+            .collect();
         if self.routing.steered_banks != available
             || cart.banks.values().any(|l| l.values().all(Vec::is_empty))
+            || cart
+                .recurrent_span_gates
+                .values()
+                .any(super::WireRecurrentSpanGateJson::is_empty)
         {
             return Err(invalid("release bank payloads and declared passthrough must partition every reachable phase"));
         }

@@ -295,6 +295,7 @@ pub fn lower_and_compile_garak_v2(
         widened_slots,
         banks: BTreeMap::new(),
         permanent_static,
+        recurrent_span_gates: BTreeMap::new(),
         vocab_patches: Vec::new(),
         softcapped_swiglu: None,
         bank_release: None,

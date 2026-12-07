@@ -4,7 +4,8 @@ use crate::cartridge_compile::category_v2::{CategoryCompileOptions, CategoryV2Co
 use crate::wire::{
     deployment::{BankProtocol, InstalledSubstrate},
     fitting::{CompilationMode, CompilationReceipt, FitDisposition},
-    WireCartridgeManifestJson,
+    sealed::{seal_verified_manifest, SealGuardEvidence},
+    Sealed, WireCartridgeManifestJson,
 };
 use anyhow::{ensure, Context, Result};
 use lark_bpe_proptest::{GrammarUnderTest, GrammarVerifier, TokenizerHarness};
@@ -50,7 +51,7 @@ pub fn compile_grammar(
     spec: &CategoryV2CompileInputSpec,
     checkpoint: &Path,
     mode: CompilationMode,
-) -> Result<WireCartridgeManifestJson> {
+) -> Result<Sealed<WireCartridgeManifestJson>> {
     let plan = spec.plan.lowered();
     plan.validate_v2()?;
     let grammar = plan
@@ -175,5 +176,8 @@ pub fn compile_grammar(
     });
     manifest.bind_dynamic_bank_release(routes, substrate, None, None)?;
     manifest.verify_compiled_circuit_integrity()?;
-    Ok(manifest)
+    Ok(seal_verified_manifest(
+        manifest,
+        &SealGuardEvidence::GrammarOnlyZeroWeights,
+    )?)
 }

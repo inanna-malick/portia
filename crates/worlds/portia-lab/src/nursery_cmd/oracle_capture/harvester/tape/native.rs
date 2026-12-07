@@ -177,7 +177,7 @@ impl OperationalTape {
             let receipt = prev.observation.as_ref().unwrap();
             let tool = &self.spans[prev.span];
             ensure!(
-                tool.requested_bank == CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs),
+                tool.requested_bank.is_tool_observation_prefill(),
                 "public observation is outside ToolObs"
             );
             ensure!(

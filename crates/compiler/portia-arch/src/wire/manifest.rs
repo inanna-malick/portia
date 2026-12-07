@@ -4,6 +4,10 @@
 
 mod brakes;
 mod executable;
+pub mod recurrent_span_gate;
+pub use recurrent_span_gate::{
+    WireDeltaNetHeadGateBiasJson, WireRecurrentSpanGateJson, WireRecurrentSpanGatesJson,
+};
 use crate::error::V2CompilerError;
 use crate::qwen_config::QWEN3_VOCAB_SIZE;
 pub use crate::wire::layer::ManifestCoordKey;
@@ -105,6 +109,8 @@ pub struct WireCartridgeManifest<K: ManifestCoordKey = LayerIndex> {
         with = "crate::wire::layer::keyed_by_coord"
     )]
     pub permanent_static: BTreeMap<K, Vec<WireSlotEntryJson>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub recurrent_span_gates: WireRecurrentSpanGatesJson,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vocab_patches: Vec<WireVocabChannelPatchJson>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -133,6 +139,7 @@ impl<K: ManifestCoordKey> Default for WireCartridgeManifest<K> {
             native_slot_replacements: Vec::new(),
             banks: BTreeMap::new(),
             permanent_static: BTreeMap::new(),
+            recurrent_span_gates: BTreeMap::new(),
             vocab_patches: Vec::new(),
             softcapped_swiglu: None,
             bank_release: None,
@@ -182,6 +189,7 @@ impl From<&WireCartridgeManifestJson> for WireSiteCartridgeManifestJson {
             native_slot_replacements: layer_manifest.native_slot_replacements.clone(),
             banks,
             permanent_static,
+            recurrent_span_gates: layer_manifest.recurrent_span_gates.clone(),
             vocab_patches: layer_manifest.vocab_patches.clone(),
             softcapped_swiglu: layer_manifest.softcapped_swiglu,
             bank_release: layer_manifest.bank_release.clone(),
@@ -271,6 +279,7 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
             native_slot_replacements: self.native_slot_replacements.clone(),
             banks,
             permanent_static,
+            recurrent_span_gates: self.recurrent_span_gates.clone(),
             vocab_patches: self.vocab_patches.clone(),
             softcapped_swiglu: self.softcapped_swiglu,
             bank_release: self.bank_release.clone(),
@@ -310,6 +319,17 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
                 .checkpoint_compatibility
                 .as_ref()
                 .is_some_and(|c| is_qwen3_manifest_family(c.canonical_model_family()));
+        let is_inkling = declared_family
+            .is_some_and(|s| ModelFamily::parse_flexible(s).is_ok_and(|f| f.is_inkling()))
+            || self.checkpoint_compatibility.as_ref().is_some_and(|c| {
+                ModelFamily::parse_flexible(c.canonical_model_family())
+                    .is_ok_and(|f| f.is_inkling())
+            });
+        recurrent_span_gate::verify_recurrent_span_gates(
+            &self.recurrent_span_gates,
+            is_qwen3,
+            is_inkling,
+        )?;
         if let Some(compat) = &self.checkpoint_compatibility {
             compat
                 .validate()
@@ -350,7 +370,7 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
         let grammar_only = self.bank_release.as_ref().is_some_and(|r| r.routing.steered_banks.is_empty())
             && self.compilation.as_ref().is_some_and(|r| r.mode == super::fitting::CompilationMode::ReleaseSealed
                 && r.stages.len() == 1 && matches!(r.stages.values().next(), Some(super::fitting::FitDisposition::GrammarOnly { .. })))
-            && self.widened_slots == 0 && self.permanent_static.is_empty() && self.bisimulation_receipt.is_none();
+            && self.widened_slots == 0 && self.permanent_static.is_empty() && self.recurrent_span_gates.is_empty() && self.bisimulation_receipt.is_none();
         let inkling_global = self.bank_release.as_ref().is_some_and(|r| r.routing.protocol == super::deployment::BankProtocol::InklingExo)
             && (!self.vocab_patches.is_empty() || self.inkling_brakes.is_some());
         if self.bank_release.as_ref().is_some_and(|r| r.routing.steered_banks.is_empty()) && !grammar_only && !inkling_global {
@@ -359,7 +379,8 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
         let requires_no_widened_mlp = (!self.vocab_patches.is_empty()
             || !self.native_slot_replacements.is_empty()
             || self.inkling_brakes.is_some()
-            || !self.pin_intents.is_empty())
+            || !self.pin_intents.is_empty()
+            || !self.recurrent_span_gates.is_empty())
             && self.banks.is_empty()
             && self.permanent_static.is_empty();
         if self.base_intermediate_size == 0
@@ -552,6 +573,7 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
             && total_slot_entries == 0
             && self.native_slot_replacements.is_empty()
             && self.pin_intents.is_empty()
+            && self.recurrent_span_gates.is_empty()
         {
             return Err(V2CompilerError::WireIntegrity(
                 "manifest must contain at least one non-empty slot entry in permanent_static or banks"

@@ -116,14 +116,29 @@ pub enum CalibrationHistoryEntry {
         spans: std::sync::Arc<[EpisodeWireSpan; 5]>,
     },
     ToolObs(ObservationWireChunk),
+    ToolObsError(ObservationWireChunk),
 }
 
 impl CalibrationHistoryEntry {
+    /// Construct [`Self::ToolObs`] when `is_ok` is `true` and [`Self::ToolObsError`] when `false`.
+    #[inline]
+    #[must_use]
+    pub const fn tool_observation(chunk: ObservationWireChunk, is_ok: bool) -> Self {
+        if is_ok {
+            Self::ToolObs(chunk)
+        } else {
+            Self::ToolObsError(chunk)
+        }
+    }
+
     #[must_use]
     pub const fn is_user_role(&self) -> bool {
         matches!(
             self,
-            Self::UserPrompt(_) | Self::SqlUserPrompt { .. } | Self::ToolObs(_)
+            Self::UserPrompt(_)
+                | Self::SqlUserPrompt { .. }
+                | Self::ToolObs(_)
+                | Self::ToolObsError(_)
         )
     }
 }

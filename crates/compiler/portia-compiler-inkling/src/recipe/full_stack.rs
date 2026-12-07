@@ -553,6 +553,7 @@ pub fn compile_inkling_full_stack_exo_manifest(
         widened_slots: max_widened_slots,
         banks,
         permanent_static: BTreeMap::new(),
+        recurrent_span_gates: BTreeMap::new(),
         vocab_patches,
         softcapped_swiglu,
         bank_release: None,

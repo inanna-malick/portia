@@ -15,7 +15,7 @@ use crate::error::{Result, RuntimeError};
 use crate::stdio_client::WorkerTransport;
 use crate::wire::{partition_task_prompt_prefill_spans, EpisodeSpanKind, EpisodeWireSpan};
 use portia_core::relay::protocol::QwenChatMlProtocol;
-use portia_core::{CartridgeBank, KvPrefillDisposition, Mode, PenOwner, PrefillSegmentKind};
+use portia_core::{CartridgeBank, KvPrefillDisposition, Mode, PenOwner};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Owns the isolated recurrent state until a complete settled turn is resident.
@@ -458,7 +458,7 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
     ) -> Result<()> {
         let obs_chunk = obs.format_wire_chunk().map_err(RuntimeError::DomainEnv)?;
         let text = obs_chunk.as_str().to_string();
-        let req = CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs);
+        let req = CartridgeBank::tool_observation(obs.is_ok());
         let res = worker.bank_resolution_policy().resolve(req);
         let out = crate::stdio_client::with_frontier_active(worker, |worker| {
             worker.prefill(

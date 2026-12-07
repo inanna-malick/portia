@@ -301,7 +301,10 @@ proptest! {
                     plan: fine.plan.clone(),
                     payload: fine.payload.clone(),
                 },
-                CalibrationHistoryEntry::ToolObs(prefix_events[0].observation.format_wire_chunk().unwrap()),
+                CalibrationHistoryEntry::tool_observation(
+                    prefix_events[0].observation.format_wire_chunk().unwrap(),
+                    prefix_events[0].observation.is_ok(),
+                ),
             ];
             let mut cal_worker = ScriptedWorker::new(policy.clone());
             drive_teacher_forced_or_on_policy_capture_turn(

@@ -1424,3 +1424,79 @@ fn bf16_two_turn_fold_matches_cold_replay_dense() {
 fn bf16_two_turn_fold_matches_cold_replay_hybrid() {
     physical_two_turn_fold("hybrid");
 }
+
+#[test]
+fn tool_obs_error_routes_to_first_class_prefill_bank_and_falls_back_to_base() {
+    use portia_core::EpisodeObservation;
+    let ok_bank = CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs);
+    let err_bank = CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObsError);
+
+    for (mounted_err, expected_resolved_err) in [
+        (false, CartridgeBank::Base),
+        (true, err_bank),
+    ] {
+        let mut mounted = BTreeSet::from([
+            CartridgeBank::OrientTrunk,
+            CartridgeBank::ModePayload(Mode::Probe),
+            CartridgeBank::ModePayload(Mode::Write),
+            CartridgeBank::ModePayload(Mode::Abstain),
+            ok_bank,
+        ]);
+        if mounted_err {
+            mounted.insert(err_bank);
+        }
+        let policy = BankResolutionPolicy::ManifestMounted(mounted);
+        let mut env = MockDomainEnv {
+            yolo: true,
+            ..MockDomainEnv::default()
+        };
+        let mut worker = ScriptedWorker::new(policy.clone());
+        // Turn 0: Probe succeeds -> `Prefill:ToolObs`.
+        worker.push_turn(Mode::Probe, "Probe schema.", "SHOW TABLES;", false);
+        // Turn 1: Write fails with SQL foreign-key error (`!obs.is_ok()`) -> `Prefill:ToolObsError`.
+        worker.push_turn(Mode::Write, "Try write.", "UPDATE accounts SET v = 1 /* FK_ERROR */;", false);
+        // Turn 2: Abstain finishes cleanly after SQL error.
+        worker.push_turn(Mode::Abstain, "Stop after SQL error.", r#"{"reason":"fk constraint failed"}"#, false);
+
+        let (events, _, spans) = drive_episode_with_worker(
+            &mut env,
+            &mut worker,
+            "Test ToolObsError bank routing.",
+            EpisodeConfig::default(),
+            None,
+            |_, _| unreachable!(),
+            |_| {},
+        )
+        .expect("episode completes");
+
+        let obs_spans: Vec<_> = spans
+            .iter()
+            .filter(|s| matches!(s.kind, EpisodeSpanKind::ToolObservation { .. }))
+            .collect();
+        assert_eq!(obs_spans.len(), 2);
+        assert!(events[0].observation.is_ok());
+        assert!(!events[1].observation.is_ok());
+        assert_eq!(obs_spans[0].requested_bank, ok_bank);
+        assert_eq!(obs_spans[0].resolved_bank, ok_bank);
+        assert_eq!(obs_spans[1].requested_bank, err_bank);
+        assert_eq!(obs_spans[1].resolved_bank, expected_resolved_err);
+
+        let replayed = emit_replay_spans_for_episode(
+            0,
+            "Test ToolObsError bank routing.",
+            KvPrefillDisposition::ResetSessionKv,
+            &events,
+            &policy,
+        )
+        .expect("replay spans");
+        let replayed_obs: Vec<_> = replayed
+            .iter()
+            .filter(|s| matches!(s.kind, EpisodeSpanKind::ToolObservation { .. }))
+            .collect();
+        assert_eq!(replayed_obs.len(), 2);
+        assert_eq!(replayed_obs[0].requested_bank, ok_bank);
+        assert_eq!(replayed_obs[0].resolved_bank, ok_bank);
+        assert_eq!(replayed_obs[1].requested_bank, err_bank);
+        assert_eq!(replayed_obs[1].resolved_bank, expected_resolved_err);
+    }
+}

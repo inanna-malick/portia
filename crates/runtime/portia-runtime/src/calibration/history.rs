@@ -132,7 +132,9 @@ fn prefill_history_inner<W: WorkerTransport + ?Sized>(
                     tape.push(span);
                 }
             }
-            CalibrationHistoryEntry::ToolObs(observation) => {
+            CalibrationHistoryEntry::ToolObs(observation)
+            | CalibrationHistoryEntry::ToolObsError(observation) => {
+                let is_ok = matches!(entry, CalibrationHistoryEntry::ToolObs(_));
                 // The settled tail records the route even on an unpatched worker.
                 let mode = tape
                     .iter()
@@ -142,7 +144,8 @@ fn prefill_history_inner<W: WorkerTransport + ?Sized>(
                         index,
                         detail: "missing mode for tool observation",
                     })?;
-                let requested_bank = CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs);
+                let requested_bank =
+                    CartridgeBank::PrefillSegment(PrefillSegmentKind::for_tool_observation(is_ok));
                 let resolved_bank = policy.resolve(requested_bank);
                 let outcome = worker.prefill_untraced(
                     resolved_bank,
