@@ -100,7 +100,13 @@ AW_PROJECTED_FIELD: SCHEMA_TABLE_IDENT /\.[ \n]?/ ( IDENTIFIER | QUOTED_IDENT )
     // Each projection class returns to the clause tail inside its actual FROM
     // frame. Inner sources inherit the outer names for correlation.
     use super::joins::{Chain, Prefix, RequiredAlias, ScopedDeclarations, Sources};
-    let packed = relations.len() <= HOPS_BIT as usize;
+    let any_untyped = relations.iter().any(|r| r.untyped_any);
+    let packed = relations.len()
+        <= if any_untyped {
+            NEED_UNTYPED as usize
+        } else {
+            HOPS_BIT as usize
+        };
     if packed {
         emit_compact_hops(out, relations, unique.is_some_and(|u| !u.is_empty()));
     }
@@ -157,6 +163,12 @@ AW_PROJECTED_FIELD: SCHEMA_TABLE_IDENT /\.[ \n]?/ ( IDENTIFIER | QUOTED_IDENT )
             }
         }
     }
+    if packed && any_untyped {
+        for end in ["s", "a", "g", "ao"] {
+            let entry = format!("aw_untyped_{end}");
+            emit_compact_entry(out, &entry, "untyped", end, super::MAX_JOIN_HOPS);
+        }
+    }
     out.push_str("wide_anal_on::_: aw_on::_ %if le(_, 0xffffffffffffffff)\nwide_anal_join_on::_: at_on::_ %if le(_, 0xffffffffffffffff)\nwide_anal_repeat_on::_: ar_on::_ %if le(_, 0xffffffffffffffff)\nwide_anal_phys_on::_: ap_on::_ %if le(_, 0xffffffffffffffff)\nwide_anal_inner_on::_: wi_on::_ %if le(_, 0xffffffffffffffff)\n");
     if relations.iter().any(|rel| rel.unscoped_wildcard_seen) {
         let unseen: Vec<_> = relations.iter().filter(|r| !r.unscoped_wildcard_seen)
@@ -193,10 +205,13 @@ AW_PROJECTED_FIELD: SCHEMA_TABLE_IDENT /\.[ \n]?/ ( IDENTIFIER | QUOTED_IDENT )
 }
 
 // Up to 53 visible names fit beside a three-bit remaining-hop count, a
-// clause ending, a relation namespace and three flags. A larger catalog
-// uses Chain's explicit control states and all 64 native bits for names.
+// clause ending, a relation namespace and three flags (52 when reserving a
+// stub-witness flag bit). A larger catalog uses Chain's explicit control
+// states and all 64 native bits for names.
+const NEED_UNTYPED: u32 = 52;
 const HOPS_BIT: u32 = 53;
 pub(super) const MAX_DISTINCT_UNTYPED_RELATIONS: usize = (HOPS_BIT as usize) / 2;
+pub(super) const MAX_WIDE_UNTYPED_ALIAS_RELATIONS: usize = NEED_UNTYPED as usize;
 const END_BIT: u32 = 56;
 const SOURCE_BIT: u32 = 59;
 const NEED_ALIAS: u32 = 61;
@@ -325,7 +340,44 @@ fn emit_post_expressions(out: &mut String, relations: &[CompiledReadRelationSpec
     sets.strictly_non_numeric.extend(sets.homonym_mixed);
     let unique_sets = [sets.strictly_numeric, sets.strictly_non_numeric, sets.strictly_text, sets.strictly_boolean];
     let unique_terms = ["JOIN_UNIQ_NUM_COL_IDENT", "JOIN_UNIQ_NON_NUM_COL_IDENT", "JOIN_UNIQ_STR_COL_IDENT", "JOIN_UNIQ_BOOL_COL_IDENT"];
-    let packed = relations.len() <= HOPS_BIT as usize;
+    let any_untyped = relations.iter().any(|r| r.untyped_any);
+    let packed = relations.len()
+        <= if any_untyped {
+            NEED_UNTYPED as usize
+        } else {
+            HOPS_BIT as usize
+        };
+    let can_track_distinct_untyped = packed && 2 * relations.len() <= NEED_UNTYPED as usize;
+    let shared_untyped_bit =
+        (packed && !can_track_distinct_untyped && relations.len() < NEED_UNTYPED as usize)
+            .then_some(NEED_UNTYPED - 1);
+    let untyped_indices: Vec<usize> = relations
+        .iter()
+        .enumerate()
+        .filter_map(|(u, r)| (r.untyped_any && u < u64::BITS as usize).then_some(u))
+        .collect();
+    let emit_untyped_dot = has_catalog_columns && !untyped_indices.is_empty();
+    if emit_untyped_dot {
+        let untyped_guard = if can_track_distinct_untyped {
+            let mut bits = untyped_indices.iter().map(|&u| u + relations.len());
+            let first = bits.next().expect("non-empty untyped_indices");
+            bits.fold(format!("bit_set({first})"), |g, bit| {
+                format!("or(bit_set({bit}), {g})")
+            })
+        } else if let Some(b) = shared_untyped_bit {
+            format!("bit_set({b})")
+        } else {
+            let mut bits = untyped_indices.iter().copied();
+            let first = bits.next().expect("non-empty untyped_indices");
+            bits.fold(format!("bit_set({first})"), |g, bit| {
+                format!("or(bit_set({bit}), {g})")
+            })
+        };
+        let _ = writeln!(
+            out,
+            "aw_leaf_untyped::_: ( aw_leaf_dot::_ any_name ) %if {untyped_guard}"
+        );
+    }
     let mut families: [Vec<Option<String>>; 4] = Default::default();
     for (i, kind) in ["num", "other", "text", "bool"].into_iter().enumerate() {
         let open = matches!(i, 1 | 2).then_some("aw_leaf_dot? any_name".to_owned());
@@ -355,22 +407,11 @@ fn emit_post_expressions(out: &mut String, relations: &[CompiledReadRelationSpec
             let _ = writeln!(out, "{leaf}::_: {}", qualified.join(" | "));
             joined.push(leaf);
         }
-        let any_untyped = relations.iter().any(|r| r.untyped_any);
-        let repeated = if any_untyped && matches!(i, 1 | 2) {
-            let mut rep = vec!["aw_leaf_dot any_name".to_owned()];
-            if !qualified.is_empty() {
-                rep.push(format!("aw_leaf_qualified_{kind}"));
-            }
-            Some(rep.join(" | "))
-        } else {
-            (!joined.is_empty()).then(|| joined.join(" | "))
-        };
-        let can_track_distinct_untyped = packed && 2 * relations.len() <= HOPS_BIT as usize;
-        let untyped_indices: Vec<usize> = relations
-            .iter()
-            .enumerate()
-            .filter_map(|(u, r)| (r.untyped_any && u < u64::BITS as usize).then_some(u))
-            .collect();
+        let mut rep = joined.clone();
+        if emit_untyped_dot && matches!(i, 1 | 2) {
+            rep.push("aw_leaf_untyped".to_owned());
+        }
+        let repeated = (!rep.is_empty()).then(|| rep.join(" | "));
         if unique.is_some_and(|names| unique_sets[i].iter().any(|c| names.contains(column_homonym_key(c, dialect).as_str())))
             && (untyped_indices.is_empty() || can_track_distinct_untyped)
         {
@@ -396,6 +437,7 @@ fn emit_post_expressions(out: &mut String, relations: &[CompiledReadRelationSpec
             for (style, body) in choices.into_iter().enumerate() {
                 if let Some(body) = body {
                     let rhs = body.replace("aw_leaf_dot", "aw_leaf_dot::_");
+                    let rhs = rhs.replace("aw_leaf_untyped", "aw_leaf_untyped::_");
                     let rhs = rhs.replace(&format!("aw_leaf_qualified_{kind}"), &format!("aw_leaf_qualified_{kind}::_"));
                     let rhs = rhs.replace(&format!("aw_leaf_unique_{kind}"), &format!("aw_leaf_unique_{kind}::_"));
                     arms.push(format!("( {rhs} ) %if eq([62:64], {style})"));
@@ -477,25 +519,29 @@ fn emit_post_expressions(out: &mut String, relations: &[CompiledReadRelationSpec
 
 fn emit_compact_entry(out: &mut String, name: &str, key: &str, end: &str, max: usize) {
     let end = ENDINGS.iter().position(|&e| e == end).expect("analytical ending");
-    let (source, first, needs_alias, needs_join) = match key {
-        "bare" => (0, "bare", false, false),
-        "alias" => (0, "alias", false, false),
-        "one" | "phys" => (0, "physical", false, false),
-        "body" | "ctesingle" => (1, "body", false, false),
-        "derived" | "derived_compound" => (2, key, false, false),
-        "joined" => (0, "physical", true, true),
-        "distinct" => (0, "distinct", true, true),
-        "inner" => (3, "inner", true, false),
+    let (source, first, needs_alias, needs_join, needs_untyped) = match key {
+        "bare" => (0, "bare", false, false, false),
+        "alias" => (0, "alias", false, false, false),
+        "one" | "phys" => (0, "physical", false, false, false),
+        "body" | "ctesingle" => (1, "body", false, false, false),
+        "derived" | "derived_compound" => (2, key, false, false, false),
+        "joined" => (0, "physical", true, true, false),
+        "untyped" => (0, "physical", true, true, true),
+        "distinct" => (0, "distinct", true, true, false),
+        "inner" => (3, "inner", true, false, false),
         _ => unreachable!("analytical source shape"),
     };
     let end = match (key, end) {
         ("distinct", 5) => 6,
-        ("joined", 5) => 7,
-        ("joined", e) => e + 3,
+        ("joined" | "untyped", 5) => 7,
+        ("joined" | "untyped", e) => e + 3,
         (_, e) => e,
     };
-    let control = ((max as u64) << HOPS_BIT) | ((end as u64) << END_BIT)
-        | (source << SOURCE_BIT) | ((needs_alias as u64) << NEED_ALIAS)
+    let control = ((needs_untyped as u64) << NEED_UNTYPED)
+        | ((max as u64) << HOPS_BIT)
+        | ((end as u64) << END_BIT)
+        | (source << SOURCE_BIT)
+        | ((needs_alias as u64) << NEED_ALIAS)
         | ((needs_join as u64) << NEED_JOIN);
     if key == "inner" {
         let _ = writeln!(out, "{name}::_: aw_first_{first}::bit_or({control:#x}) %if le(_, 0xffffffffffffffff)");
@@ -505,9 +551,20 @@ fn emit_compact_entry(out: &mut String, name: &str, key: &str, end: &str, max: u
 }
 
 fn emit_compact_hops(out: &mut String, relations: &[CompiledReadRelationSpec], has_unique_columns: bool) {
-    let fields = (1u64 << relations.len()) - 1;
-    let distinct_fields = if 2 * relations.len() <= HOPS_BIT as usize {
-        (1u64 << (2 * relations.len())) - 1
+    let n = relations.len();
+    let any_untyped = relations.iter().any(|r| r.untyped_any);
+    let fields = (1u64 << n) - 1;
+    let distinct_fields = if 2 * n <= HOPS_BIT as usize {
+        (1u64 << (2 * n)) - 1
+    } else {
+        fields
+    };
+    let track_untyped_occ = 2 * n <= NEED_UNTYPED as usize;
+    let shared_untyped_bit = (!track_untyped_occ && n < NEED_UNTYPED as usize).then_some(NEED_UNTYPED - 1);
+    let ar_fields = if track_untyped_occ {
+        distinct_fields
+    } else if let Some(b) = shared_untyped_bit {
+        fields | (1u64 << b)
     } else {
         fields
     };
@@ -518,33 +575,68 @@ fn emit_compact_hops(out: &mut String, relations: &[CompiledReadRelationSpec], h
     let mut implicit = Vec::new();
     let mut actual = Vec::new();
     let mut aliases = Vec::new();
-    let n = relations.len();
     let tracked = 3 * n <= HOPS_BIT as usize;
     for (i, rel) in relations.iter().enumerate() {
         let table = &rel.tbl_term_name;
+        let after_bare = if rel.untyped_any {
+            "aw_untyped_after"
+        } else {
+            "aw_after"
+        };
+        let alias_tail = if rel.untyped_any {
+            "aw_untyped_alias_tail"
+        } else {
+            "aw_alias_tail"
+        };
         if tracked {
             // Outer correlation contributes only visible-name bits at entry.
             let mask = (1u64 << i) | (1u64 << (n + i));
-            first.push(format!("( {table} aw_after::bit_or({mask:#x}) ) %if {all}"));
+            first.push(format!("( {table} {after_bare}::bit_or({mask:#x}) ) %if {all}"));
             for (guard, update) in super::joins::occurrence_updates(n, i, true) {
-                next.push(format!("( {table} aw_after::{update} ) %if {guard}"));
+                next.push(format!("( {table} {after_bare}::{update} ) %if {guard}"));
             }
             for (guard, update) in super::joins::occurrence_updates(n, i, false) {
-                aliases.push(format!("( {table} aw_alias_tail::{update} ) %if {guard}"));
+                aliases.push(format!("( {table} {alias_tail}::{update} ) %if {guard}"));
             }
         } else {
-            let consumed = format!("{table} aw_after::set_bit({i})");
+            let extra = if !rel.untyped_any {
+                0
+            } else if track_untyped_occ {
+                1u64 << (n + i)
+            } else if let Some(b) = shared_untyped_bit {
+                1u64 << b
+            } else {
+                0
+            };
+            let consumed = if extra != 0 {
+                let mask = (1u64 << i) | extra;
+                format!("{table} {after_bare}::bit_or({mask:#x})")
+            } else {
+                format!("{table} {after_bare}::set_bit({i})")
+            };
             first.push(format!("( {consumed} ) %if {all}"));
             next.push(format!("( {consumed} ) %if bit_clear({i})"));
+            if any_untyped {
+                let alias_arg = if !rel.untyped_any {
+                    "_".to_owned()
+                } else if track_untyped_occ {
+                    format!("set_bit({})", n + i)
+                } else if let Some(b) = shared_untyped_bit {
+                    format!("set_bit({b})")
+                } else {
+                    "_".to_owned()
+                };
+                aliases.push(format!("( {table} {alias_tail}::{alias_arg} ) %if {all}"));
+            }
         }
         explicit.push(format!("( {} aw_after_alias::set_bit({i}) ) %if {all}", rel.tbl_term_name));
         implicit.push(format!("( WIDE_IMPLICIT_ALIAS_{i} aw_after_alias::set_bit({i}) ) %if {all}"));
-        if 2 * relations.len() <= HOPS_BIT as usize && !(has_unique_columns && rel.untyped_any) {
+        if 2 * n <= HOPS_BIT as usize && !(has_unique_columns && rel.untyped_any) {
             // Physical occurrence and visible spelling differ after AS. The
             // distinct-source branch uses both masks when they fit, so a
             // globally unique bare column cannot refer to two occurrences.
-            // Undescribed stubs (`untyped_any`) stay on the qualified `aq` path.
-            let visited = i + relations.len();
+            // Undescribed stubs (`untyped_any`) stay on the qualified `aq`/`au` path.
+            let visited = i + n;
             let both = (1u64 << i) | (1u64 << visited);
             actual.push(format!("( {} aw_after::bit_or({both:#x}) ) %if and(bit_clear({i}), bit_clear({visited})) | ( {} aw_distinct_alias::set_bit({visited}) ) %if bit_clear({visited})", rel.tbl_term_name, rel.tbl_term_name));
         }
@@ -554,7 +646,13 @@ fn emit_compact_hops(out: &mut String, relations: &[CompiledReadRelationSpec], h
     // predicting a catalog name to keep that whole set out of the source row.
     let _ = writeln!(out, "aw_declare::_: ( K_AS aw_explicit::_ | aw_implicit::_ ) %if {all}\naw_explicit::_: {}\naw_implicit::_: {}", explicit.join(" | "), implicit.join(" | "));
     let _ = writeln!(out, "aw_alias_tail::_: ( aw_alias aw_after_alias::_ | aw_declare::_ ) %if {all}");
-    if tracked {
+    if any_untyped {
+        let _ = writeln!(
+            out,
+            "aw_untyped_after::_: aw_after::clear_bit({NEED_UNTYPED}) %if {all}\naw_untyped_alias_tail::_: aw_alias_tail::clear_bit({NEED_UNTYPED}) %if {all}"
+        );
+    }
+    if tracked || any_untyped {
         let _ = writeln!(out, "aw_first_alias::_: {}", aliases.join(" | "));
     } else {
         let _ = writeln!(out, "aw_first_alias::_: table_name aw_alias_tail::_ %if {all}");
@@ -569,7 +667,7 @@ fn emit_compact_hops(out: &mut String, relations: &[CompiledReadRelationSpec], h
     ] {
         let _ = writeln!(out, "aw_first_{name}::_: ( {body} ) %if {all}");
     }
-    let shadow = super::super::nested::outer_shadow_entries(out, "aw_inner", "aw_first_inner_source", relations.len(), super::MAX_JOIN_HOPS);
+    let shadow = super::super::nested::outer_shadow_entries(out, "aw_inner", "aw_first_inner_source", n, super::MAX_JOIN_HOPS);
     let _ = writeln!(out, "aw_first_inner::_: {shadow}::_ %if {all}");
     let distinct = format!("and(eq([{SOURCE_BIT}:{NEED_ALIAS}], 0), and(bit_set({NEED_JOIN}), or(lt([{END_BIT}:{SOURCE_BIT}], 3), eq([{END_BIT}:{SOURCE_BIT}], 6))))");
     let ordinary = if actual.is_empty() {
@@ -593,13 +691,22 @@ fn emit_compact_hops(out: &mut String, relations: &[CompiledReadRelationSpec], h
         ("ar", format!("and(eq([{SOURCE_BIT}:{NEED_ALIAS}], 0), and(bit_set({NEED_JOIN}), or(and(ge([{END_BIT}:{SOURCE_BIT}], 3), lt([{END_BIT}:{SOURCE_BIT}], 6)), eq([{END_BIT}:{SOURCE_BIT}], 7))))")),
     ];
     let checks: Vec<_> = styles.iter().map(|(p, guard)| {
-        let mask = if *p == "at" { distinct_fields } else { fields };
+        let mask = match *p {
+            "at" => distinct_fields,
+            "ar" if any_untyped => ar_fields,
+            _ => fields,
+        };
         format!("{p}_on::bit_and({mask:#x}) %if {guard}")
     }).collect();
     let _ = writeln!(out, "aw_join_check::_: {}", checks.join(" | "));
     let mut resume = vec![format!("aw_join_op::decr([{HOPS_BIT}:{END_BIT}]) %if gt([{HOPS_BIT}:{END_BIT}], 0)")];
+    let ready = if any_untyped {
+        format!("and(bit_clear({NEED_UNTYPED}), bit_clear({NEED_ALIAS}))")
+    } else {
+        format!("bit_clear({NEED_ALIAS})")
+    };
     for (i, ending) in ENDINGS.iter().enumerate() {
-        resume.push(format!("aw_finish_{ending}::_ %if and(eq([{END_BIT}:{SOURCE_BIT}], {i}), and(bit_clear({NEED_ALIAS}), or(bit_clear({NEED_JOIN}), lt([{HOPS_BIT}:{END_BIT}], {}))))", super::MAX_JOIN_HOPS));
+        resume.push(format!("aw_finish_{ending}::_ %if and(eq([{END_BIT}:{SOURCE_BIT}], {i}), and({ready}, or(bit_clear({NEED_JOIN}), lt([{HOPS_BIT}:{END_BIT}], {}))))", super::MAX_JOIN_HOPS));
         let clauses: Vec<_> = styles.iter().filter(|(p, _)| *p != "wi" || matches!(*ending, "s" | "a" | "g" | "where_only")).map(|(p, guard)| {
             let ending = if *p == "ar" && (3..6).contains(&i) {
                 ENDINGS[i - 3]
@@ -608,7 +715,11 @@ fn emit_compact_hops(out: &mut String, relations: &[CompiledReadRelationSpec], h
             } else {
                 ending
             };
-            let mask = if *p == "at" { distinct_fields } else { fields };
+            let mask = match *p {
+                "at" => distinct_fields,
+                "ar" if any_untyped => ar_fields,
+                _ => fields,
+            };
             format!("{p}_{ending}::bit_and({mask:#x}) %if {guard}")
         }).collect();
         let _ = writeln!(out, "aw_finish_{ending}::_: {}", clauses.join(" | "));

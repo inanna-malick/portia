@@ -1387,25 +1387,45 @@ fn stub_first_partial_probe_preserves_relation_bits_rejects_stub_bare_columns_an
             col_new("col_c", "TEXT", false),
         ],
     );
+    let described_d = TableSchema::new(
+        "described_d",
+        vec![
+            col_new("id", "INTEGER", true),
+            col_new("col_d", "TEXT", false),
+        ],
+    );
 
     let stub_first_3 = [stub.clone(), described_a.clone(), described_b.clone()];
-    let stub_first_4 = [stub, described_a, described_b, described_c];
+    let stub_first_4 = [
+        stub.clone(),
+        described_a.clone(),
+        described_b.clone(),
+        described_c.clone(),
+    ];
+    let stub_first_5_wide = [
+        stub.clone(),
+        described_a,
+        described_b,
+        described_c,
+        described_d,
+    ];
 
     for (label, schemas) in [
         ("stub_first_3", &stub_first_3[..]),
         ("stub_first_4", &stub_first_4[..]),
+        ("stub_first_5_wide", &stub_first_5_wide[..]),
     ] {
         for (tier_label, tier) in [
-            ("default", crate::ReadGrammarTier::default()),
+            ("strict", crate::ReadGrammarTier::StrictContextFree),
             (
                 "explicit_analytical",
                 crate::ReadGrammarTier::AnalyticalWithCteAndAliases,
             ),
         ] {
             let analytical = tier == crate::ReadGrammarTier::AnalyticalWithCteAndAliases;
-            // Test both `Mode::Read` (`scoped_read = true, bounded = true`) and
+            // Test both `Mode::Read` (`scoped_read = true` for 3..=4, `wide_read = true` for 5) and
             // `Mode::Write` with `select_stmt` (`!wide && !bounded`: `scoped_read = false, wide_read = false`).
-            for (cfg_label, mode) in [("bounded_read", Mode::Read), ("unbounded_non_wide", Mode::Write)] {
+            for (cfg_label, mode) in [("bounded_or_wide_read", Mode::Read), ("unbounded_non_wide", Mode::Write)] {
                 let GrammarCartridgeSpec::LarkGrammar(lark) =
                     crate::specialize_portable_lark_for_schemas_with_tier(
                         schemas,
@@ -1428,6 +1448,7 @@ fn stub_first_partial_probe_preserves_relation_bits_rejects_stub_bare_columns_an
 
                 let mut accepted = vec![
                     "SELECT col, col_b FROM described_a JOIN described_b ON described_a.id = described_b.id WHERE units_a > 0;\n</sql>",
+                    "SELECT described_a.col, described_b.col_b FROM described_a JOIN described_b ON described_a.id = described_b.id WHERE units_a > 0;\n</sql>",
                     "SELECT col, SUM(units_b) FROM described_a JOIN described_b ON described_a.id = described_b.id WHERE units_a > 0 GROUP BY col ORDER BY col;\n</sql>",
                     "SELECT col, col_b FROM described_a JOIN described_b ON described_a.id = described_b.id ORDER BY units_b DESC;\n</sql>",
                     "SELECT described_a.col FROM described_a JOIN distractor_stub_0 ON described_a.id = distractor_stub_0.any_col;\n</sql>",
@@ -1436,12 +1457,13 @@ fn stub_first_partial_probe_preserves_relation_bits_rejects_stub_bare_columns_an
                 if analytical {
                     accepted.extend([
                         "SELECT col, col_b FROM described_a a JOIN described_b b ON a.id = b.id WHERE units_a > 0;\n</sql>",
+                        "SELECT a.col, b.col_b FROM described_a a JOIN described_b b ON a.id = b.id WHERE a.units_a > 0;\n</sql>",
                         "SELECT col, SUM(units_b) FROM described_a a JOIN described_b b ON a.id = b.id WHERE units_a > 0 GROUP BY col ORDER BY col;\n</sql>",
                         "SELECT a.col FROM described_a a JOIN distractor_stub_0 d ON a.id = d.any_col;\n</sql>",
                         "SELECT a.col FROM described_a AS a LEFT JOIN distractor_stub_0 AS d ON a.id = d.any_col WHERE a.units_a > 0 ORDER BY a.col;\n</sql>",
                         "SELECT a.col, d.any_col FROM described_a a CROSS JOIN distractor_stub_0 d WHERE a.units_a > 0;\n</sql>",
                     ]);
-                    if schemas.len() == 4 {
+                    if schemas.len() >= 4 {
                         accepted.push(
                             "SELECT col, col_b, col_c FROM described_a a JOIN described_b b ON a.id = b.id JOIN described_c c ON b.id = c.id WHERE units_a > 0 ORDER BY col_c;\n</sql>",
                         );
@@ -1455,6 +1477,12 @@ fn stub_first_partial_probe_preserves_relation_bits_rejects_stub_bare_columns_an
                 }
 
                 let mut rejected = vec![
+                    "SELECT a.bogus FROM described_a a;\n</sql>",
+                    "SELECT a.bogus FROM described_a AS a;\n</sql>",
+                    "SELECT a.bogus FROM described_a a JOIN described_b b ON a.id = b.id;\n</sql>",
+                    "SELECT a.col FROM described_a a JOIN described_b b ON a.id = b.id WHERE a.bogus = 1;\n</sql>",
+                    "SELECT a.col FROM described_a a JOIN described_b b ON a.id = b.bogus;\n</sql>",
+                    "SELECT a.col FROM described_a a JOIN described_b b ON a.id = b.id ORDER BY a.bogus;\n</sql>",
                     "SELECT col FROM described_a JOIN distractor_stub_0 ON described_a.id = distractor_stub_0.any_col;\n</sql>",
                     "SELECT described_a.col FROM described_a JOIN distractor_stub_0 ON described_a.id = distractor_stub_0.any_col WHERE col = 'x';\n</sql>",
                     "SELECT described_a.col FROM described_a LEFT JOIN distractor_stub_0 ON described_a.id = distractor_stub_0.any_col WHERE units_a > 0;\n</sql>",
@@ -1472,7 +1500,7 @@ fn stub_first_partial_probe_preserves_relation_bits_rejects_stub_bare_columns_an
                     "SELECT a.col FROM described_a a JOIN distractor_stub_0 d ON a.id = d.any_col ORDER BY col;\n</sql>",
                     "SELECT a.col FROM described_a a CROSS JOIN distractor_stub_0 d ORDER BY units_a;\n</sql>",
                 ];
-                if analytical && schemas.len() == 4 {
+                if analytical && schemas.len() >= 4 {
                     // Repeated physical `described_a` must not reuse `described_a`'s original bit index (1 << 1).
                     rejected.push(
                         "SELECT col FROM described_a a1 JOIN described_b b ON a1.id = b.id JOIN described_a a2 ON b.id = a2.id;\n</sql>",
@@ -1485,6 +1513,79 @@ fn stub_first_partial_probe_preserves_relation_bits_rejects_stub_bare_columns_an
                     );
                 }
             }
+        }
+    }
+
+    // Explicit `only_a` / `a_id` ScopeClosure3 alias-closure matrix on `[distractor_stub_0, described_a, described_b]`:
+    let closure_catalog = [
+        stub,
+        TableSchema::new(
+            "described_a",
+            vec![
+                col_new("a_id", "INTEGER", true),
+                col_new("only_a", "TEXT", false),
+            ],
+        ),
+        TableSchema::new(
+            "described_b",
+            vec![
+                col_new("a_id", "INTEGER", true),
+                col_new("only_b", "TEXT", false),
+            ],
+        ),
+    ];
+    for tier in [
+        crate::ReadGrammarTier::StrictContextFree,
+        crate::ReadGrammarTier::AnalyticalWithCteAndAliases,
+    ] {
+        let GrammarCartridgeSpec::LarkGrammar(lark) =
+            crate::specialize_portable_lark_for_schemas_with_tier(
+                &closure_catalog,
+                "start: select_stmt \";\\n</sql>\"",
+                Mode::Read,
+                SqlDialectKind::Sqlite,
+                &[],
+                None,
+                tier,
+            )
+        else {
+            panic!("expected LarkGrammar for closure_catalog {tier:?}");
+        };
+        let verifier = GrammarVerifier::with_limits(
+            tok.clone(),
+            GrammarUnderTest::Lark(std::sync::Arc::unwrap_or_clone(lark)),
+            lark_bpe_proptest::worker_parser_limits(),
+        )
+        .unwrap();
+
+        for bogus_sql in [
+            "SELECT a.bogus FROM described_a a;\n</sql>",
+            "SELECT a.bogus FROM described_a a JOIN described_b b ON a.a_id = b.a_id;\n</sql>",
+            "SELECT a.only_a FROM described_a a JOIN described_b b ON a.a_id = b.a_id WHERE a.bogus = 1;\n</sql>",
+        ] {
+            assert!(
+                !verifier.verify_string_greedy(bogus_sql).unwrap().is_accepted(),
+                "{tier:?} accepted hallucinated column on described-only frame: {bogus_sql}"
+            );
+        }
+
+        let mut valid_sql = vec![
+            "SELECT only_a FROM described_a JOIN described_b ON described_a.a_id = described_b.a_id;\n</sql>",
+            "SELECT described_a.only_a FROM described_a JOIN described_b ON described_a.a_id = described_b.a_id;\n</sql>",
+            "SELECT described_a.only_a FROM described_a JOIN distractor_stub_0 ON described_a.a_id = distractor_stub_0.any_col;\n</sql>",
+        ];
+        if tier == crate::ReadGrammarTier::AnalyticalWithCteAndAliases {
+            valid_sql.extend([
+                "SELECT only_a FROM described_a a JOIN described_b b ON a.a_id = b.a_id;\n</sql>",
+                "SELECT a.only_a FROM described_a a JOIN described_b b ON a.a_id = b.a_id;\n</sql>",
+                "SELECT a.only_a FROM described_a a JOIN distractor_stub_0 d ON a.a_id = d.any_col;\n</sql>",
+            ]);
+        }
+        for sql in valid_sql {
+            assert!(
+                verifier.verify_string_greedy(sql).unwrap().is_accepted(),
+                "{tier:?} rejected valid column/stub join: {sql}"
+            );
         }
     }
 
@@ -1526,5 +1627,14 @@ fn stub_first_partial_probe_preserves_relation_bits_rejects_stub_bare_columns_an
             .unwrap()
             .is_accepted(),
         "accepted bare column with stub join inside Mode::Write INSERT ... SELECT"
+    );
+    assert!(
+        !write_v
+            .verify_string_greedy(
+                "INSERT INTO described_a (id, col, units_a) SELECT a.id, a.bogus, a.units_a FROM described_a a JOIN described_b b ON a.id = b.id;\n</sql>"
+            )
+            .unwrap()
+            .is_accepted(),
+        "accepted hallucinated alias.bogus on described-only join inside Mode::Write INSERT ... SELECT"
     );
 }

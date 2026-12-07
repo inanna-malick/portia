@@ -45,6 +45,8 @@ pub(in super::super) struct ScopedDeclarations<'a> {
 /// Highest bit the inner occurrence counters may reach: the frame Boolean
 /// counts occupy 52..58 and shared USING grades occupy 60..64.
 pub(in super::super) const INNER_OCCURRENCE_LIMIT: usize = 52;
+const UNTYPED_WITNESS_BIT: u32 = 63;
+const UNTYPED_WITNESS_MASK: u64 = 1u64 << UNTYPED_WITNESS_BIT;
 
 impl ScopedDeclarations<'_> {
     fn tracks_occurrences(self, n: usize) -> bool {
@@ -139,6 +141,28 @@ impl Chain<'_> {
         );
     }
 
+    pub(in super::super) fn emit_untyped_witnessed(
+        &self,
+        out: &mut String,
+        name: &str,
+        relations: &[CompiledReadRelationSpec],
+    ) {
+        self.emit_scoped_with_witness(
+            out,
+            name,
+            relations,
+            Prefix {
+                first_unread: None,
+                required: 1,
+                leading: 1,
+                constraint: self.constraint,
+            },
+            None,
+            ScopedDeclarations::default(),
+            true,
+        );
+    }
+
     /// Native arguments are inherited only. Consume the final clauses inside
     /// the source continuation, while the names accumulated by FROM still live.
     pub(in super::super) fn emit_scoped(
@@ -150,21 +174,53 @@ impl Chain<'_> {
         ending: Option<&str>,
         declarations: ScopedDeclarations<'_>,
     ) {
-        let tracked = self.later.aliased && declarations.tracks_occurrences(relations.len());
+        self.emit_scoped_with_witness(out, name, relations, prefix, ending, declarations, false);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_scoped_with_witness(
+        &self,
+        out: &mut String,
+        name: &str,
+        relations: &[CompiledReadRelationSpec],
+        prefix: Prefix<'_>,
+        ending: Option<&str>,
+        declarations: ScopedDeclarations<'_>,
+        require_untyped: bool,
+    ) {
+        let tracked = self.later.aliased
+            && if require_untyped {
+                3 * relations.len() <= UNTYPED_WITNESS_BIT as usize
+            } else {
+                declarations.tracks_occurrences(relations.len())
+            };
         let separate = declarations.separates_occurrences(relations.len());
-        let first_word = |i: usize, bare: bool| {
-            let visible = u64::from(bare) << i;
+        let first_word = |i: usize, bare: bool, untyped: bool| {
+            let visible = if bare && i < u64::BITS as usize {
+                1u64 << i
+            } else {
+                0
+            };
             let once = if (tracked || (separate && bare)) && relations.len() + i < u64::BITS as usize {
                 1u64 << (relations.len() + i)
             } else {
                 0
             };
-            let bits = visible | once;
+            let witness = if require_untyped && untyped {
+                UNTYPED_WITNESS_MASK
+            } else {
+                0
+            };
+            let bits = visible | once | witness;
             if declarations.inherit_outer {
                 if bits == 0 { "_".into() } else { format!("bit_or({bits:#x})") }
             } else { format!("{bits:#x}") }
         };
-        let bounded = relations.len() <= u64::BITS as usize;
+        let bounded = if require_untyped {
+            relations.len() < UNTYPED_WITNESS_BIT as usize
+        } else {
+            relations.len() <= u64::BITS as usize
+        };
         let mut initial = Vec::new();
         let bare_tag = if self.alias == RequiredAlias::None {
             ""
@@ -187,7 +243,11 @@ impl Chain<'_> {
             if self.first.aliased {
                 let alias = if declarations.first.is_some() { "aw_alias" } else { "anal_alias" };
                 for (i, rel) in relations.iter().enumerate().filter(|(_, rel)| prefix.permits(0, rel)) {
-                    let word = if i < 64 { first_word(i, false) } else { arg.to_owned() };
+                    let word = if i < 64 || (require_untyped && rel.untyped_any) {
+                        first_word(i, false, rel.untyped_any)
+                    } else {
+                        arg.to_owned()
+                    };
                     initial.push(format!("{} {alias} {next}::{word}", rel.tbl_term_name));
                 }
             }
@@ -216,7 +276,20 @@ impl Chain<'_> {
                         .enumerate()
                         .filter(|(_, rel)| prefix.permits(0, rel))
                     {
-                        let mask = first_word(index, true);
+                        let mask = first_word(index, true, rel.untyped_any);
+                        initial.push(format!("{} {next}::{mask}", rel.tbl_term_name));
+                    }
+                } else if require_untyped {
+                    for (_, rel) in relations
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, rel)| prefix.permits(0, rel))
+                    {
+                        let mask = if rel.untyped_any {
+                            format!("{UNTYPED_WITNESS_MASK:#x}")
+                        } else {
+                            "0".to_owned()
+                        };
                         initial.push(format!("{} {next}::{mask}", rel.tbl_term_name));
                     }
                 } else {
@@ -237,7 +310,7 @@ impl Chain<'_> {
                 // optional tail is entered with a nonidentity argument.
                 let next_rule = format!("{name}_{next}::_");
                 let more = if hop < prefix.required {
-                    next_rule
+                    next_rule.clone()
                 } else if let Some(ending) = ending {
                     format!("( {next_rule} | {ending}::_ )")
                 } else {
@@ -247,6 +320,12 @@ impl Chain<'_> {
                     out,
                     "{name}_more_{hop}::_: {more} %if le(_, 0xffffffffffffffff)"
                 );
+                if require_untyped && hop >= prefix.required {
+                    let _ = writeln!(
+                        out,
+                        "{name}_cont_{hop}::_: {name}_more_{hop}::_ %if bit_set({UNTYPED_WITNESS_BIT}) | {next_rule} %if bit_clear({UNTYPED_WITNESS_BIT})"
+                    );
+                }
             }
             self.emit_hop(
                 out,
@@ -257,6 +336,7 @@ impl Chain<'_> {
                 prefix,
                 ending,
                 declarations,
+                require_untyped,
             );
             if self.alias == RequiredAlias::Anywhere
                 || (self.alias == RequiredAlias::Second && hop == 1)
@@ -270,6 +350,7 @@ impl Chain<'_> {
                     prefix,
                     ending,
                     declarations,
+                    require_untyped,
                 );
             }
         }
@@ -286,9 +367,20 @@ impl Chain<'_> {
         prefix: Prefix<'_>,
         ending: Option<&str>,
         declarations: ScopedDeclarations<'_>,
+        require_untyped: bool,
     ) {
-        let tracked = self.later.aliased && declarations.tracks_occurrences(relations.len());
+        let tracked = self.later.aliased
+            && if require_untyped {
+                3 * relations.len() <= UNTYPED_WITNESS_BIT as usize
+            } else {
+                declarations.tracks_occurrences(relations.len())
+            };
         let separate = declarations.separates_occurrences(relations.len());
+        let step_more = if require_untyped && hop >= prefix.required {
+            format!("{name}_cont_{hop}")
+        } else {
+            format!("{name}_more_{hop}")
+        };
         let constraint = if hop <= prefix.leading {
             prefix.constraint
         } else {
@@ -307,18 +399,28 @@ impl Chain<'_> {
                 None
             } else { self.later.other };
             if self.later.aliased {
-                let next = if hop < self.max { Some(format!("{name}_more_{hop}")) } else { ending.map(str::to_owned) };
+                let next = if hop < self.max { Some(step_more.clone()) } else { ending.map(str::to_owned) };
                 let scoped = if ending.is_some() && tracked {
                     next.as_ref().map(|n| after_source(out, &format!("{body}_alias"), tail, n))
                 } else { None };
                 let alias = if declarations.later.is_some() { "aw_alias" } else { "anal_alias" };
                 for (i, rel) in relations.iter().enumerate().filter(|(_, rel)| prefix.permits(hop, rel)) {
                     let source = format!("{} {alias}", rel.tbl_term_name);
+                    let witness = if require_untyped && rel.untyped_any {
+                        UNTYPED_WITNESS_MASK
+                    } else {
+                        0
+                    };
                     if tracked && next.is_none() {
                         let twice = 2 * relations.len() + i;
-                        arms.push(format!("( {source} {tail} ) %if bit_clear({twice})"));
+                        let guard = if require_untyped && !rel.untyped_any {
+                            format!("and(bit_set({UNTYPED_WITNESS_BIT}), bit_clear({twice}))")
+                        } else {
+                            format!("bit_clear({twice})")
+                        };
+                        arms.push(format!("( {source} {tail} ) %if {guard}"));
                     } else if tracked {
-                        for (guard, update) in occurrence_updates(relations.len(), i, false) {
+                        for (guard, update) in occurrence_updates_with_extra(relations.len(), i, false, witness) {
                             let after = if let Some(rule) = &scoped { format!("{rule}::{update}") } else {
                                 let more = next.as_ref().map(|n| format!(" {n}::{update}")).unwrap_or_default();
                                 format!("{tail}{more}")
@@ -327,14 +429,27 @@ impl Chain<'_> {
                         }
                     } else {
                         let condition = constraint_arg(tail, "_", ending);
-                        let more = next.as_ref().map(|n| format!(" {n}::_")).unwrap_or_default();
-                        arms.push(format!("( {source} {condition}{more} ) %if le(_, 0xffffffffffffffff)"));
+                        if let Some(ref n) = next {
+                            let arg = if witness != 0 {
+                                format!("set_bit({UNTYPED_WITNESS_BIT})")
+                            } else {
+                                "_".to_owned()
+                            };
+                            arms.push(format!("( {source} {condition} {n}::{arg} ) %if le(_, 0xffffffffffffffff)"));
+                        } else {
+                            let guard = if require_untyped && !rel.untyped_any {
+                                format!("bit_set({UNTYPED_WITNESS_BIT})")
+                            } else {
+                                "le(_, 0xffffffffffffffff)".to_owned()
+                            };
+                            arms.push(format!("( {source} {condition} ) %if {guard}"));
+                        }
                     }
                 }
             }
             if let Some(other) = later_other {
                 let more = if hop < self.max {
-                    format!(" {name}_more_{hop}::_")
+                    format!(" {step_more}::_")
                 } else {
                     ending.map(|rule| format!(" {rule}::_")).unwrap_or_default()
                 };
@@ -345,7 +460,7 @@ impl Chain<'_> {
             }
             if let Some(source) = declarations.later {
                 let next = if hop < self.max {
-                    format!("{name}_more_{hop}")
+                    step_more.clone()
                 } else {
                     ending.expect("scoped alias continuation").to_owned()
                 };
@@ -367,9 +482,14 @@ impl Chain<'_> {
                 } else if needs_alias {
                     Some(format!(" {name}_needs_alias_{}", hop + 1))
                 } else {
-                    Some(format!(" {name}_more_{hop}"))
+                    Some(format!(" {step_more}"))
                 };
-                if relations.len() <= u64::BITS as usize {
+                let bare_bounded = if require_untyped {
+                    relations.len() < UNTYPED_WITNESS_BIT as usize
+                } else {
+                    relations.len() <= u64::BITS as usize
+                };
+                if bare_bounded {
                     let scoped = ending
                         .and(successor.as_deref())
                         .map(|next| after_source(out, &body, tail, next.trim()));
@@ -379,11 +499,22 @@ impl Chain<'_> {
                         .filter(|(i, rel)| Some(*i) != declarations.exhausted && prefix.permits(hop, rel))
                     {
                         let tbl = &rel.tbl_term_name;
+                        let witness = if require_untyped && rel.untyped_any {
+                            UNTYPED_WITNESS_MASK
+                        } else {
+                            0
+                        };
                         if tracked && successor.is_none() {
                             let twice = 2 * relations.len() + index;
-                            arms.push(format!("( {tbl} {tail} ) %if and(bit_clear({index}), bit_clear({twice}))"));
+                            let base_guard = format!("and(bit_clear({index}), bit_clear({twice}))");
+                            let guard = if require_untyped && !rel.untyped_any {
+                                format!("and(bit_set({UNTYPED_WITNESS_BIT}), {base_guard})")
+                            } else {
+                                base_guard
+                            };
+                            arms.push(format!("( {tbl} {tail} ) %if {guard}"));
                         } else if tracked {
-                            for (guard, update) in occurrence_updates(relations.len(), index, true) {
+                            for (guard, update) in occurrence_updates_with_extra(relations.len(), index, true, witness) {
                                 let after = if let Some(rule) = &scoped { format!("{rule}::{update}") } else {
                                     let more = successor.as_ref().map(|n| format!("{n}::{update}")).unwrap_or_default();
                                     format!("{tail}{more}")
@@ -394,14 +525,24 @@ impl Chain<'_> {
                             // A separated frame counts its own declarations in
                             // bits `n..2*n` while the visible bit stays
                             // idempotent, so inherited names never collide.
-                            let (guard, update) = if separate {
+                            let (base_guard, update) = if separate {
                                 let once = relations.len() + index;
                                 (
                                     format!("bit_clear({once})"),
-                                    format!("bit_or({:#x})", (1u64 << index) | (1u64 << once)),
+                                    format!("bit_or({:#x})", (1u64 << index) | (1u64 << once) | witness),
+                                )
+                            } else if witness != 0 {
+                                (
+                                    format!("bit_clear({index})"),
+                                    format!("bit_or({:#x})", (1u64 << index) | witness),
                                 )
                             } else {
                                 (format!("bit_clear({index})"), format!("set_bit({index})"))
+                            };
+                            let guard = if successor.is_none() && require_untyped && !rel.untyped_any {
+                                format!("and(bit_set({UNTYPED_WITNESS_BIT}), {base_guard})")
+                            } else {
+                                base_guard
                             };
                             if let Some(after) = &scoped {
                                 arms.push(format!("( {tbl} {after}::{update} ) %if {guard}"));
@@ -412,6 +553,31 @@ impl Chain<'_> {
                                     .unwrap_or_default();
                                 arms.push(format!("( {tbl} {tail}{more} ) %if {guard}"));
                             }
+                        }
+                    }
+                } else if require_untyped {
+                    for (_, rel) in relations
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, rel)| Some(*i) != declarations.exhausted && prefix.permits(hop, rel))
+                    {
+                        let tbl = &rel.tbl_term_name;
+                        if let Some(ref next) = successor {
+                            let arg = if rel.untyped_any {
+                                format!("set_bit({UNTYPED_WITNESS_BIT})")
+                            } else {
+                                "_".to_owned()
+                            };
+                            arms.push(format!(
+                                "( {tbl} {tail}{next}::{arg} ) %if le(_, 0xffffffffffffffff)"
+                            ));
+                        } else {
+                            let guard = if !rel.untyped_any {
+                                format!("bit_set({UNTYPED_WITNESS_BIT})")
+                            } else {
+                                "le(_, 0xffffffffffffffff)".to_owned()
+                            };
+                            arms.push(format!("( {tbl} {tail} ) %if {guard}"));
                         }
                     }
                 } else {
@@ -464,13 +630,22 @@ impl Chain<'_> {
 /// Visible qualifiers occupy the low bits. The next two fields record the
 /// first and second physical occurrence independently of the exposed name.
 pub(super) fn occurrence_updates(n: usize, i: usize, bare: bool) -> [(String, String); 2] {
+    occurrence_updates_with_extra(n, i, bare, 0)
+}
+
+fn occurrence_updates_with_extra(
+    n: usize,
+    i: usize,
+    bare: bool,
+    extra_mask: u64,
+) -> [(String, String); 2] {
     let once = n + i;
     let twice = 2 * n + i;
     [once, twice].map(|bit| {
         let mut guard = if bit == once { format!("bit_clear({once})") } else {
             format!("and(bit_set({once}), bit_clear({twice}))")
         };
-        let mut mask = 1u64 << bit;
+        let mut mask = (1u64 << bit) | extra_mask;
         if bare {
             guard = format!("and(bit_clear({i}), {guard})");
             mask |= 1u64 << i;

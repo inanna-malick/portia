@@ -128,58 +128,72 @@ fn emit_aliased_physical_join(
     wide_wildcard: Option<&str>,
 ) -> String {
     let wide_read = wide_wildcard.is_some();
+    let any_untyped = relations.iter().any(|r| r.untyped_any);
+    let allow_untyped_alias_join = any_untyped
+        && (!wide_read || relations.len() <= named::MAX_WIDE_UNTYPED_ALIAS_RELATIONS);
     let mut branches = Vec::new();
-    // Separate native symbols preserve each scope when both derivations are
-    // live before FROM. A union of two parameters to one symbol can accept
-    // the projection from one derivation with the source from the other.
-    for scope in ["aj", "aq"] {
+    // Separate native symbols preserve each scope when derivations are live
+    // before FROM. `aq` stays closed over disclosed catalog columns, while `au`
+    // opens `alias.any_name` only when FROM/JOIN witnesses an `untyped_any` stub.
+    for scope in ["aj", "aq", "au"] {
         let distinct = scope == "aj";
+        let untyped_join = scope == "au";
         if distinct && (!has_unique_bare_column || relations.len() > u64::BITS as usize) {
             continue;
         }
-        let expr = if distinct { "jn" } else { "aq" };
+        if untyped_join && !allow_untyped_alias_join {
+            continue;
+        }
+        let expr = if distinct { "jn" } else { scope };
         if !distinct {
             let source = |raw: &str, catalog: &str, available: bool| if wide_read && available {
                 format!("qualifier_dot {raw} | {catalog}")
             } else {
                 format!("qualifier_dot {raw}")
             };
-            let typing = match partition {
-                super::SelectExprColumnPartition::AllUntyped => {
-                    let raw_col = if relations.iter().any(|r| r.untyped_any) {
-                        "any_name"
-                    } else {
-                        "column_name"
-                    };
-                    let any = source(raw_col, "qual_any_col", !relations.is_empty());
-                    ScopedColumnTyping {
-                        dialect,
-                        physical_scope: None,
-                        num_col_ref_rhs: None,
-                        non_num_col_ref_rhs: Some(any.clone()),
-                        text_col_ref_rhs: Some(any),
-                        bool_col_ref_rhs: None,
-                    }
-                }
-                super::SelectExprColumnPartition::Typed {
-                    num_term_def,
-                    non_num_term_def,
-                    text_term_def,
-                    bool_term_def,
-                } => ScopedColumnTyping {
+            let typing = if untyped_join {
+                let any = source("any_name", "qual_any_col", !relations.is_empty());
+                ScopedColumnTyping {
                     dialect,
                     physical_scope: None,
-                    num_col_ref_rhs: num_term_def.as_ref().map(|_| source("num_column_name", "qual_num_col", relations.iter().any(|r| r.num_term_name.is_some()))),
-                    non_num_col_ref_rhs: non_num_term_def
-                        .as_ref()
-                        .map(|_| source("non_num_column_name", "qual_non_num_col", relations.iter().any(|r| r.non_num_term_name.is_some()))),
-                    text_col_ref_rhs: text_term_def.as_ref().map(|_| source("text_column_name", "qual_text_col", relations.iter().any(|r| r.text_term_name.is_some()))),
-                    bool_col_ref_rhs: bool_term_def.as_ref().map(|_| source("bool_column_name", "qual_bool_col", relations.iter().any(|r| r.bool_term_name.is_some()))),
-                },
+                    num_col_ref_rhs: None,
+                    non_num_col_ref_rhs: Some(any.clone()),
+                    text_col_ref_rhs: Some(any),
+                    bool_col_ref_rhs: None,
+                }
+            } else {
+                match partition {
+                    super::SelectExprColumnPartition::AllUntyped => {
+                        let any = source("column_name", "qual_any_col", !relations.is_empty());
+                        ScopedColumnTyping {
+                            dialect,
+                            physical_scope: None,
+                            num_col_ref_rhs: None,
+                            non_num_col_ref_rhs: Some(any.clone()),
+                            text_col_ref_rhs: Some(any),
+                            bool_col_ref_rhs: None,
+                        }
+                    }
+                    super::SelectExprColumnPartition::Typed {
+                        num_term_def,
+                        non_num_term_def,
+                        text_term_def,
+                        bool_term_def,
+                    } => ScopedColumnTyping {
+                        dialect,
+                        physical_scope: None,
+                        num_col_ref_rhs: num_term_def.as_ref().map(|_| source("num_column_name", "qual_num_col", relations.iter().any(|r| r.num_term_name.is_some()))),
+                        non_num_col_ref_rhs: non_num_term_def
+                            .as_ref()
+                            .map(|_| source("non_num_column_name", "qual_non_num_col", relations.iter().any(|r| r.non_num_term_name.is_some()))),
+                        text_col_ref_rhs: text_term_def.as_ref().map(|_| source("text_column_name", "qual_text_col", relations.iter().any(|r| r.text_term_name.is_some()))),
+                        bool_col_ref_rhs: bool_term_def.as_ref().map(|_| source("bool_column_name", "qual_bool_col", relations.iter().any(|r| r.bool_term_name.is_some()))),
+                    },
+                }
             };
             emit_full_scoped_select_exprs(
                 out,
-                "aq_",
+                &format!("{scope}_"),
                 &format!("{scope}_sc_"),
                 &typing,
                 wide_wildcard.unwrap_or_else(|| qualified_wildcard(false, false)),
@@ -187,7 +201,13 @@ fn emit_aliased_physical_join(
             );
         }
         if wide_read {
-            let source = if distinct { "distinct" } else { "joined" };
+            let source = if distinct {
+                "distinct"
+            } else if untyped_join {
+                "untyped"
+            } else {
+                "joined"
+            };
             let _ = writeln!(out, "{scope}_from_sc: K_FROM aw_{source}_s\n{scope}_from_agg: K_FROM aw_{source}_a\n{scope}_from_ao: K_FROM aw_{source}_ao\n{scope}_from_grp: K_FROM aw_{source}_g");
         } else if distinct {
             emit_distinct_aliased_source(out, relations);
@@ -197,16 +217,22 @@ fn emit_aliased_physical_join(
                 aliased: true,
                 other: None,
             };
-            joins::Chain {
+            let constraint = format!("{scope}_constraint");
+            let chain = joins::Chain {
                 first: base,
                 later: base,
                 alias: joins::RequiredAlias::Anywhere,
-                constraint: "aq_constraint",
+                constraint: &constraint,
                 cross: true,
                 max: MAX_JOIN_HOPS,
+            };
+            let joined_rule = format!("{scope}_joined");
+            if untyped_join {
+                chain.emit_untyped_witnessed(out, &joined_rule, relations);
+            } else {
+                chain.emit(out, &joined_rule, relations);
             }
-            .emit(out, "aq_joined", relations);
-            out.push_str("aq_source: K_FROM aq_joined\n");
+            let _ = writeln!(out, "{scope}_source: K_FROM {joined_rule}");
         }
         if !wide_read { let _ = writeln!(
             out,
@@ -253,8 +279,8 @@ fn emit_aliased_physical_join(
             branches.push(format!("{scope}_stmt"));
         }
         if !distinct {
-            emit_grouped_calculation(out, "aq_group_calc", "aq_", "aq_from_grp");
-            branches.push("aq_group_calc_stmt".into());
+            emit_grouped_calculation(out, &format!("{scope}_group_calc"), &format!("{scope}_"), &format!("{scope}_from_grp"));
+            branches.push(format!("{scope}_group_calc_stmt"));
         }
     }
     branches.join(" | ")
