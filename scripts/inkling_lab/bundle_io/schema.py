@@ -33,6 +33,8 @@ VALID_ANCHOR_KINDS: tuple[str, ...] = (
     "cot_end_handoff",
     "code_fence_hinge",
     "post_probe_digest",
+    "command_head",
+    "subcommand_head",
 )
 PHENOMENON_VAULT_ANCHOR_KINDS: tuple[str, ...] = (
     "opcode_cursor",

@@ -276,6 +276,28 @@ def resolve_five_hinge_anchors(
     if post_probe is not None:
         resolved_by_kind["post_probe_digest"] = max(0, min(seq_len - 1, post_probe))
 
+    if "command_head" in kinds or "subcommand_head" in kinds:
+        from worker_common.tml_bash_loci import scan_tml_bash_command_loci
+
+        tok_invoke_json = int(_pkg.TOK_INVOKE_TOOL_JSON)
+        for idx in range(search_start, seq_len):
+            if int(token_ids[idx]) == tok_invoke_json:
+                j_end = idx + 1
+                while j_end < seq_len and int(token_ids[j_end]) not in (
+                    _pkg.TOK_END_MESSAGE,
+                    _pkg.TOK_MODEL_END_SAMPLING,
+                ):
+                    j_end += 1
+                loci = scan_tml_bash_command_loci(
+                    pieces[p_i].encode("utf-8") for p_i in range(idx + 1, j_end)
+                )
+                if loci.command_head is not None:
+                    resolved_by_kind["command_head"] = idx + int(loci.command_head.token_index)
+                if loci.subcommand_head is not None:
+                    resolved_by_kind["subcommand_head"] = idx + int(loci.subcommand_head.token_index)
+                if loci.command_head is not None or loci.subcommand_head is not None:
+                    break
+
     anchors: list[tuple[str, int]] = []
     seen_pairs: set[tuple[str, int]] = set()
     for k in kinds:

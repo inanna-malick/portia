@@ -147,7 +147,7 @@ pub fn ensure_materialized_d1_bundle_for_flight(
             &state.flight_id,
             state.target.task_id(),
             state.arm,
-            &[ExoAnchorKind::CotEndHandoff],
+            state.wire_profile.default_capture_anchor_kinds(),
             &state.turn_records,
             None,
         )?;

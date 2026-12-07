@@ -85,6 +85,7 @@ from .batch_loop import (
     compute_lane_basis_sha256,
     normalize_anchor_kind,
 )
+from ..captured_lm_head import harvest_d1_captured_lm_head_rows, persist_turn_anchor_states_and_blob
 from .capture import (
     L23_CLAUSE_ATTN_KEY_CHUNK_TOKENS,
     L23_CLAUSE_ATTN_QUERY_CHUNK_TOKENS,
@@ -297,21 +298,18 @@ class _OptionCReceipt:
                     present_anchor_kinds.append(kind)
 
             if present_anchor_kinds:
-                z_rows = [self.captured_anchors_by_kind[k].mlp_in_bf16 for k in present_anchor_kinds]
-                h_rows = [self.captured_anchors_by_kind[k].resid_post_bf16 for k in present_anchor_kinds]
-                if self.states_out_path is not None:
-                    base_aid = append_turn_anchor_states_safetensors(
-                        self.states_out_path, z_rows, h_rows, self.anchor_site_steps
-                    )
-                else:
-                    base_aid = self.eng._allocate_ephemeral_anchor_ids(len(z_rows))
-                if self.emit_states_blob:
-                    blob_store = getattr(self.eng, "blob_store", None)
-                    if blob_store is None:
-                        raise RuntimeError("emit_states_blob requires an active BlobStore on engine")
-                    tmp_st = blob_store.new_temp_path(prefix=".turn_states_", suffix=".safetensors")
-                    write_turn_anchor_states_blob_file(tmp_st, z_rows, h_rows, self.anchor_site_steps)
-                    states_blob_sha256, _ = blob_store.commit_local_file(tmp_st)
+                base_aid, states_blob_sha256 = persist_turn_anchor_states_and_blob(
+                    engine=self.eng,
+                    sidecar_bank=self.eff_sb,
+                    captured_by_kind=self.captured_anchors_by_kind,
+                    present_kinds=present_anchor_kinds,
+                    anchor_site_steps=self.anchor_site_steps,
+                    states_out_path=self.states_out_path,
+                    emit_states_blob=self.emit_states_blob,
+                    blob_prefix=".turn_states_",
+                    append_fn=append_turn_anchor_states_safetensors,
+                    write_blob_fn=write_turn_anchor_states_blob_file,
+                )
 
                 for idx_p, kind in enumerate(present_anchor_kinds):
                     anchor_ids_by_kind[kind] = int(base_aid + idx_p)

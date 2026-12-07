@@ -13,6 +13,8 @@ pub struct D1StatesTensors {
     pub final_input_alpha_bf16: Option<Vec<bf16>>,
     pub final_input_alpha_cols: usize,
     pub final_input_alpha_present: Option<Vec<bool>>,
+    pub captured_lm_head_token_ids: Vec<i32>,
+    pub captured_lm_head_rows_bf16: Vec<bf16>,
     pub extra_metadata: BTreeMap<String, String>,
 }
 
@@ -84,8 +86,61 @@ impl D1StatesTensors {
             final_input_alpha_bf16: None,
             final_input_alpha_cols: 0,
             final_input_alpha_present: None,
+            captured_lm_head_token_ids: Vec::new(),
+            captured_lm_head_rows_bf16: Vec::new(),
             extra_metadata: BTreeMap::new(),
         })
+    }
+
+    /// Merge sorted unique `(d1_captured_lm_head_token_ids, d1_captured_lm_head_rows)` into `self`.
+    pub fn merge_captured_lm_head_table(
+        &mut self,
+        incoming_ids: &[i32],
+        incoming_rows_bf16: &[bf16],
+    ) -> Result<(), InklingCompilerError> {
+        if incoming_ids.is_empty() && incoming_rows_bf16.is_empty() {
+            return Ok(());
+        }
+        let expected_len = incoming_ids.len() * self.hidden_size;
+        if incoming_rows_bf16.len() != expected_len {
+            return Err(InklingCompilerError::DimensionMismatch {
+                context: "D1StatesTensors::merge_captured_lm_head_table",
+                expected: expected_len,
+                actual: incoming_rows_bf16.len(),
+            });
+        }
+        for &tid in incoming_ids {
+            if tid < 0 {
+                return Err(InklingCompilerError::InvalidSpec {
+                    context: "D1StatesTensors::merge_captured_lm_head_table",
+                    reason: format!("negative captured lm_head token_id={tid}"),
+                });
+            }
+        }
+        if incoming_rows_bf16.iter().any(|v| !v.to_f32().is_finite()) {
+            return Err(InklingCompilerError::NonFinite {
+                context: "D1StatesTensors::merge_captured_lm_head_table",
+            });
+        }
+        let d = self.hidden_size;
+        let mut by_tid: BTreeMap<i32, Vec<bf16>> = BTreeMap::new();
+        for (idx, &tid) in self.captured_lm_head_token_ids.iter().enumerate() {
+            let s = idx * d;
+            by_tid.insert(tid, self.captured_lm_head_rows_bf16[s..s + d].to_vec());
+        }
+        for (idx, &tid) in incoming_ids.iter().enumerate() {
+            let s = idx * d;
+            by_tid
+                .entry(tid)
+                .or_insert_with(|| incoming_rows_bf16[s..s + d].to_vec());
+        }
+        self.captured_lm_head_token_ids = by_tid.keys().copied().collect();
+        self.captured_lm_head_rows_bf16.clear();
+        self.captured_lm_head_rows_bf16.reserve(by_tid.len() * d);
+        for row in by_tid.into_values() {
+            self.captured_lm_head_rows_bf16.extend_from_slice(&row);
+        }
+        Ok(())
     }
 
     /// Attach an explicit per-anchor `h_final_present` mask, zeroing unmeasured rows in `h_final_bf16`
@@ -269,6 +324,10 @@ impl D1StatesTensors {
                     self.final_input_alpha_present = None;
                 }
             }
+            if max_anchors == 0 {
+                self.captured_lm_head_token_ids.clear();
+                self.captured_lm_head_rows_bf16.clear();
+            }
             self.n_anchors = max_anchors;
         }
     }
@@ -357,6 +416,12 @@ impl D1StatesTensors {
                 (Some(_), None) => Some(vec![true; n_anchors]),
                 (None, _) => None,
             };
+        let captured_lm_head_rows_bf16 = match views.captured_lm_head_rows.as_ref() {
+            Some(rows_v) => {
+                decode_bf16_vec(rows_v, "D1StatesTensors::d1_captured_lm_head_rows")?
+            }
+            None => Vec::new(),
+        };
         Ok(Self {
             site_visits: views.site_visits,
             n_anchors,
@@ -368,6 +433,8 @@ impl D1StatesTensors {
             final_input_alpha_bf16,
             final_input_alpha_cols,
             final_input_alpha_present,
+            captured_lm_head_token_ids: views.captured_lm_head_token_ids,
+            captured_lm_head_rows_bf16,
             extra_metadata: views.metadata.into_iter().collect(),
         })
     }

@@ -36,6 +36,7 @@ from .measurements import (
 
 from .coda import (
     _chunked_softcapped_topk_logits,
+    _extract_visit48_captured_lm_head_rows,
     _run_coda_block4_from_visit,
 )
 

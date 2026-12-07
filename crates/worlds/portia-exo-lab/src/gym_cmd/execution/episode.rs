@@ -257,7 +257,7 @@ where
         kv_slot_prefix: exec_opts.kv_slot_prefix.clone(),
         capture_bundle_dir: episode_staging_dir.clone(),
         capture_anchor_kinds: if episode_staging_dir.is_some() {
-            vec![ExoAnchorKind::CotEndHandoff]
+            cfg.wire_profile.default_capture_anchor_kinds().to_vec()
         } else {
             Vec::new()
         },
@@ -385,7 +385,7 @@ where
             episode_id,
             &task.task_id,
             cfg.arm,
-            &[ExoAnchorKind::CotEndHandoff],
+            cfg.wire_profile.default_capture_anchor_kinds(),
             &mut receipt.turn_records,
             None,
         )?;

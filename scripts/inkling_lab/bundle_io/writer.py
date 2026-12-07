@@ -158,6 +158,9 @@ def _coerce_bool_presence_mask(
     return mask_t
 
 
+from .captured_lm_head import merge_slab_captured_lm_head, normalize_captured_lm_head_pair
+
+
 def _write_unified_bundle_unlocked(
     root_dir: Path,
     *,
@@ -169,6 +172,8 @@ def _write_unified_bundle_unlocked(
     h_final_present: Sequence[bool] | torch.Tensor | None = None,
     final_input_alpha: torch.Tensor | None = None,
     final_input_alpha_present: Sequence[bool] | torch.Tensor | None = None,
+    captured_lm_head_token_ids: Sequence[int] | torch.Tensor | None = None,
+    captured_lm_head_rows: torch.Tensor | None = None,
     expert_fires: Sequence[ExpertFireRecord | Mapping[str, Any]] = (),
     attn_spans: Sequence[AttnSpanRecord | Mapping[str, Any]] = (),
     extra_metadata: Mapping[str, str] | None = None,
@@ -369,6 +374,12 @@ def _write_unified_bundle_unlocked(
         states_tensors["final_input_alpha"] = alpha_tensor
         if alpha_mask is not None:
             states_tensors["final_input_alpha_present"] = alpha_mask
+    cap_lm_pair = normalize_captured_lm_head_pair(
+        captured_lm_head_token_ids, captured_lm_head_rows, hidden_size
+    )
+    if cap_lm_pair is not None:
+        states_tensors["d1_captured_lm_head_token_ids"] = cap_lm_pair[0]
+        states_tensors["d1_captured_lm_head_rows"] = cap_lm_pair[1]
 
     published = _pkg._publish_generation_unlocked(
         root_dir,
@@ -394,6 +405,8 @@ def write_unified_bundle(
     h_final_present: Sequence[bool] | torch.Tensor | None = None,
     final_input_alpha: torch.Tensor | None = None,
     final_input_alpha_present: Sequence[bool] | torch.Tensor | None = None,
+    captured_lm_head_token_ids: Sequence[int] | torch.Tensor | None = None,
+    captured_lm_head_rows: torch.Tensor | None = None,
     expert_fires: Sequence[ExpertFireRecord | Mapping[str, Any]] = (),
     attn_spans: Sequence[AttnSpanRecord | Mapping[str, Any]] = (),
     extra_metadata: Mapping[str, str] | None = None,
@@ -412,6 +425,8 @@ def write_unified_bundle(
             h_final_present=h_final_present,
             final_input_alpha=final_input_alpha,
             final_input_alpha_present=final_input_alpha_present,
+            captured_lm_head_token_ids=captured_lm_head_token_ids,
+            captured_lm_head_rows=captured_lm_head_rows,
             expert_fires=expert_fires,
             attn_spans=attn_spans,
             extra_metadata=extra_metadata,
@@ -541,6 +556,7 @@ def append_states_safetensors(
 
         _merge_opt("h_final", "h_final_present")
         _merge_opt("final_input_alpha", "final_input_alpha_present")
+        merge_slab_captured_lm_head(prior_tensors, next_tensors, out_tensors, hidden_size)
 
         handled = {
             "mlp_in",
@@ -550,6 +566,8 @@ def append_states_safetensors(
             "h_final_present",
             "final_input_alpha",
             "final_input_alpha_present",
+            "d1_captured_lm_head_token_ids",
+            "d1_captured_lm_head_rows",
         }
         for anc_k in sorted((set(prior_tensors.keys()) | set(next_tensors.keys())) - handled):
             if anc_k in prior_tensors and anc_k in next_tensors:

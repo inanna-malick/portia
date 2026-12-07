@@ -498,21 +498,18 @@ class _SiblingsReceipts:
                         present_kinds_k.append(kind)
 
                 if present_kinds_k:
-                    z_rows_k = [caps_k[kind].mlp_in_bf16 for kind in present_kinds_k]
-                    h_rows_k = [caps_k[kind].resid_post_bf16 for kind in present_kinds_k]
-                    if self.states_out_path is not None:
-                        base_aid_k = _pkg.append_turn_anchor_states_safetensors(
-                            self.states_out_path, z_rows_k, h_rows_k, self.anchor_site_steps
-                        )
-                    else:
-                        base_aid_k = self.eng._allocate_ephemeral_anchor_ids(len(z_rows_k))
-                    if self.emit_states_blob:
-                        blob_store = getattr(self.eng, "blob_store", None)
-                        if blob_store is None:
-                            raise RuntimeError("emit_states_blob requires an active BlobStore on engine")
-                        tmp_st_k = blob_store.new_temp_path(prefix=".sib_states_", suffix=".safetensors")
-                        _pkg.write_turn_anchor_states_blob_file(tmp_st_k, z_rows_k, h_rows_k, self.anchor_site_steps)
-                        sib_states_blob_sha, _ = blob_store.commit_local_file(tmp_st_k)
+                    base_aid_k, sib_states_blob_sha = _pkg.persist_turn_anchor_states_and_blob(
+                        engine=self.eng,
+                        sidecar_bank=self.eff_sb,
+                        captured_by_kind=caps_k,
+                        present_kinds=present_kinds_k,
+                        anchor_site_steps=self.anchor_site_steps,
+                        states_out_path=self.states_out_path,
+                        emit_states_blob=self.emit_states_blob,
+                        blob_prefix=".sib_states_",
+                        append_fn=_pkg.append_turn_anchor_states_safetensors,
+                        write_blob_fn=_pkg.write_turn_anchor_states_blob_file,
+                    )
                     for idx_p, kind in enumerate(present_kinds_k):
                         anchor_ids_by_kind_k[kind] = int(base_aid_k + idx_p)
                         cap_item_k = caps_k[kind]

@@ -604,8 +604,8 @@ pub use mining::{mine_visit41_siblings_at_turn, SiblingDiscovery, SiblingMiningR
 mod bundles;
 pub use bundles::{
     backfill_episode_h0_pass_parquet, cleanup_episode_staging_bundle_dir,
-    episode_staging_bundle_dir, finalize_and_merge_staged_episode_d1_bundle,
-    write_episode_anchors_parquet,
+    episode_staging_bundle_dir, expected_d1_anchor_count_for_turn_records,
+    finalize_and_merge_staged_episode_d1_bundle, write_episode_anchors_parquet,
 };
 use bundles::{d1_int32, extract_captured_sites_row_f32};
 mod vault;

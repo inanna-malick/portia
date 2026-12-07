@@ -220,7 +220,16 @@ class _OptionCInject:
             self.states_out_path.parent.mkdir(parents=True, exist_ok=True)
         self.need_anchors = bool(self.parsed_anchor_kinds) or (self.states_out_path is not None) or self.emit_states_blob
         if self.need_anchors and not self.parsed_anchor_kinds:
-            self.parsed_anchor_kinds = ["turn_open_think" if self.open_thinking_envelope else "cot_end_handoff"]
+            if self.is_tml_native_bash:
+                self.parsed_anchor_kinds = (
+                    [_pkg.AnchorKind.TURN_OPEN_THINK.value] if self.open_thinking_envelope else []
+                ) + [
+                    _pkg.AnchorKind.COT_END_HANDOFF.value,
+                    _pkg.AnchorKind.COMMAND_HEAD.value,
+                    _pkg.AnchorKind.SUBCOMMAND_HEAD.value,
+                ]
+            else:
+                self.parsed_anchor_kinds = ["turn_open_think" if self.open_thinking_envelope else "cot_end_handoff"]
         raw_explicit_anchor_steps = self.req.get("anchor_site_steps")
         self.anchor_site_steps = (
             [int(s) for s in raw_explicit_anchor_steps]

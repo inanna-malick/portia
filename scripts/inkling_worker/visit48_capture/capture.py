@@ -495,6 +495,9 @@ def capture_visit48_safetensors(
         unforced_token_mask, first_unforced_locus = _pkg._compute_unforced_token_mask(
             engine, norm_spans, all_token_ids, payload_grammar
         )
+        captured_lm_pair = _pkg._extract_visit48_captured_lm_head_rows(
+            all_token_ids, selected_steps, coda_top_ids, lm_w_cpu, vocab_out, unforced_token_mask, first_unforced_locus
+        )
 
     token_pieces = [engine.decode_single_token_piece(tid) for tid in all_token_ids]
     tensors_to_save = {
@@ -519,6 +522,9 @@ def capture_visit48_safetensors(
         "sidecar_atp_48": sidecar_atp_48.contiguous(),
         "unforced_token_mask": unforced_token_mask.contiguous(),
     }
+    if captured_lm_pair is not None:
+        tensors_to_save["d1_captured_lm_head_token_ids"] = captured_lm_pair[0]
+        tensors_to_save["d1_captured_lm_head_rows"] = captured_lm_pair[1]
     if active_sb is engine.sidecar_bank:
         provenance = engine.runtime_provenance
         cartridge_path = provenance.get("cartridge_path")

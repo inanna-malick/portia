@@ -360,17 +360,118 @@ pub fn append_orthonormal_visit41_direction(basis: &mut Vec<Vec<f32>>, candidate
     )
 }
 
-fn locate_turn_channel_and_payload(tokens: &[u32]) -> Option<(usize, ExoChannel, &[u32])> {
-    let ch_pos = tokens
+struct LocatedTurnPayload<'a> {
+    mode_start_idx: usize,
+    invoke_close_idx: Option<usize>,
+    payload_offset: usize,
+    channel: ExoChannel,
+    payload: &'a [u32],
+}
+
+fn locate_turn_channel_and_payload(tokens: &[u32]) -> Option<LocatedTurnPayload<'_>> {
+    if let Some(ch_pos) = tokens
         .iter()
-        .rposition(|&t| ExoChannel::from_token_id(t).is_some())?;
-    let channel = ExoChannel::from_token_id(tokens[ch_pos])?;
-    let after = &tokens[ch_pos + 1..];
+        .rposition(|&t| ExoChannel::from_token_id(t).is_some())
+    {
+        let channel = ExoChannel::from_token_id(tokens[ch_pos])?;
+        let after = &tokens[ch_pos + 1..];
+        let end_rel = after
+            .iter()
+            .position(|&t| t == TOK_END_MESSAGE || t == TOK_MODEL_END_SAMPLING)
+            .unwrap_or(after.len());
+        return Some(LocatedTurnPayload {
+            mode_start_idx: ch_pos,
+            invoke_close_idx: None,
+            payload_offset: ch_pos + 1,
+            channel,
+            payload: &after[..end_rel],
+        });
+    }
+
+    // `ExoWireProfile::TmlNativeBash`: `[..., TOK_MESSAGE_MODEL (200_001), plain_hdr.., TOK_INVOKE_TOOL_JSON (200_049), ...payload...]`.
+    let invoke_pos = tokens
+        .iter()
+        .rposition(|&t| t == portia_core::exo::TOK_INVOKE_TOOL_JSON)?;
+    let mut hdr_start = invoke_pos;
+    while hdr_start > 0 && tokens[hdr_start - 1] < INKLING_NATURAL_VOCAB_LIMIT {
+        hdr_start -= 1;
+    }
+    if hdr_start == invoke_pos {
+        return None;
+    }
+    if hdr_start > 0 && tokens[hdr_start - 1] != TOK_MESSAGE_MODEL {
+        return None;
+    }
+    let after = &tokens[invoke_pos + 1..];
     let end_rel = after
         .iter()
         .position(|&t| t == TOK_END_MESSAGE || t == TOK_MODEL_END_SAMPLING)
         .unwrap_or(after.len());
-    Some((ch_pos, channel, &after[..end_rel]))
+    Some(LocatedTurnPayload {
+        mode_start_idx: hdr_start,
+        invoke_close_idx: Some(invoke_pos),
+        payload_offset: invoke_pos + 1,
+        channel: ExoChannel::Bash,
+        payload: &after[..end_rel],
+    })
+}
+
+fn decode_payload_token_bytes_for_loci(
+    payload: &[u32],
+    tokenizer_harness: Option<&TokenizerHarness>,
+) -> Option<Vec<Vec<u8>>> {
+    if let Some(harness) = tokenizer_harness {
+        let trie = harness.tok_env().tok_trie();
+        let vocab_sz = trie.vocab_size();
+        let mut out = Vec::with_capacity(payload.len());
+        for &tid in payload {
+            if (tid as usize) >= vocab_sz {
+                return None;
+            }
+            out.push(trie.token(tid).to_vec());
+        }
+        return Some(out);
+    }
+
+    if payload.iter().all(|&t| t <= 255) {
+        let direct: Vec<Vec<u8>> = payload.iter().map(|&t| vec![t as u8]).collect();
+        let scanned =
+            portia_core::exo::scan_tml_bash_command_loci(direct.iter().map(Vec::as_slice));
+        if scanned.command_head.is_some() {
+            return Some(direct);
+        }
+    }
+    if payload.iter().all(|&t| (1..=256).contains(&t)) {
+        let shifted: Vec<Vec<u8>> = payload.iter().map(|&t| vec![(t - 1) as u8]).collect();
+        let scanned =
+            portia_core::exo::scan_tml_bash_command_loci(shifted.iter().map(Vec::as_slice));
+        if scanned.command_head.is_some() {
+            return Some(shifted);
+        }
+    }
+    None
+}
+
+fn resolve_tml_bash_payload_loci(
+    payload: &[u32],
+    tokenizer_harness: Option<&TokenizerHarness>,
+) -> (
+    Option<portia_core::exo::TmlBashCommandLoci>,
+    Option<Vec<usize>>,
+) {
+    let Some(token_bytes) = decode_payload_token_bytes_for_loci(payload, tokenizer_harness) else {
+        return (None, None);
+    };
+    let loci =
+        portia_core::exo::scan_tml_bash_command_loci(token_bytes.iter().map(Vec::as_slice));
+    let mut byte_offsets = Vec::with_capacity(token_bytes.len() + 1);
+    let mut acc = 0usize;
+    for chunk in &token_bytes {
+        byte_offsets.push(acc);
+        acc += chunk.len();
+    }
+    byte_offsets.push(acc);
+    (Some(loci), Some(byte_offsets))
 }
 
 fn rebase_payload_unforced_locus(
@@ -397,10 +498,12 @@ fn rebase_payload_unforced_locus(
     }
 }
 
-fn count_turn_prefix_choices(
+fn count_turn_prefix_choices_with_skips(
     tokens: &[u32],
     up_to_exclusive: usize,
     num_branches: usize,
+    tml_mode_range: Option<std::ops::Range<usize>>,
+    skipped_payload_prefix: Option<std::ops::Range<usize>>,
 ) -> Vec<usize> {
     let limit = up_to_exclusive.min(tokens.len());
     tokens[..limit]
@@ -411,9 +514,21 @@ fn count_turn_prefix_choices(
             let is_forced_framing = (idx == 0 && tok == TOK_MESSAGE_MODEL)
                 || (idx == 1 && tok == TOK_CONTENT_THINKING)
                 || (tok == TOK_MESSAGE_MODEL && prev_tok == Some(TOK_END_MESSAGE))
-                || tok == TOK_MODEL_END_SAMPLING;
+                || tok == TOK_MODEL_END_SAMPLING
+                || tok == portia_core::exo::TOK_INVOKE_TOOL_JSON
+                || skipped_payload_prefix
+                    .as_ref()
+                    .is_some_and(|r| r.contains(&idx));
             let keep = if is_forced_framing {
                 false
+            } else if let Some(ref mode_r) = tml_mode_range {
+                if mode_r.contains(&idx) {
+                    // On `TmlNativeBash`, the first plain header token (`33131` `'bash'` vs `200004`)
+                    // is the `cot_end_handoff` protocol choice; trailing header bytes/close are fixed.
+                    idx == mode_r.start
+                } else {
+                    true
+                }
             } else if ExoChannel::from_token_id(tok).is_some() {
                 num_branches >= 2
             } else {
@@ -432,8 +547,9 @@ fn cached_synthetic_byte_harness() -> Option<&'static TokenizerHarness> {
         .as_ref()
 }
 
-/// Detect the [`FirstUnforcedLocus`] where `turn_tokens` (passing sibling) diverges from
-/// `baseline_fail_tokens` across `ThinkingBody`, `ModeLabel`, and Held-Karp `.lark` `PayloadBody`.
+/// Detect the [`FirstUnforcedLocus`] where `turn_tokens` (passing sibling, or single-turn `Stock`
+/// when `baseline_fail_tokens` is empty) diverges across `ThinkingBody`, `ModeLabel`, and
+/// Held-Karp `.lark` or `TmlNativeBash` `PayloadBody`.
 #[must_use]
 pub fn detect_turn_first_unforced_locus(
     turn_tokens: &[u32],
@@ -441,19 +557,94 @@ pub fn detect_turn_first_unforced_locus(
     branches: &[ExoIsaBranchSpec],
     tokenizer_harness: Option<&TokenizerHarness>,
 ) -> Option<FirstUnforcedLocus> {
-    let k_div = compute_k_div_first_diff(turn_tokens, baseline_fail_tokens)?;
+    if turn_tokens.is_empty() {
+        return None;
+    }
+
     let pass_parts = locate_turn_channel_and_payload(turn_tokens);
+
+    // Single-turn `Stock` locus resolution (`baseline_fail_tokens.is_empty()`):
+    // Under `TmlNativeBash`, skip the deterministic `{"name":"bash","args":{"command":"` JSON
+    // wrapper AND leading `cd <non-meta-arg> && ` / `cd <non-meta-arg> ; ` boilerplate to pinpoint
+    // the primary semantic action token.
+    if baseline_fail_tokens.is_empty() {
+        if let Some(ref p_parts) = pass_parts {
+            if let Some(invoke_pos) = p_parts.invoke_close_idx {
+                let (loci_opt, _) =
+                    resolve_tml_bash_payload_loci(p_parts.payload, tokenizer_harness);
+                if let Some(loci) = loci_opt {
+                    if let Some(action_hit) = loci.subcommand_head.or(loci.command_head) {
+                        let locus_idx = p_parts.payload_offset + action_hit.token_index;
+                        let mode_range = Some(p_parts.mode_start_idx..(invoke_pos + 1));
+                        let skip_range = Some(p_parts.payload_offset..locus_idx);
+                        let mut prefix_choices = count_turn_prefix_choices_with_skips(
+                            turn_tokens,
+                            locus_idx,
+                            branches.len(),
+                            mode_range,
+                            skip_range,
+                        );
+                        let choice_ordinal = prefix_choices.len();
+                        let allowed_token_count = INKLING_NATURAL_VOCAB_LIMIT as usize;
+                        prefix_choices.push(locus_idx);
+                        return Some(FirstUnforcedLocus {
+                            locus_index: locus_idx,
+                            raw_divergence_index: locus_idx,
+                            choice_ordinal,
+                            byte_offset: action_hit.byte_offset,
+                            pass_token_id: turn_tokens.get(locus_idx).copied(),
+                            fail_token_id: None,
+                            allowed_token_count,
+                            prefix_choice_indices: prefix_choices,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let k_div = compute_k_div_first_diff(turn_tokens, baseline_fail_tokens)?;
     let fail_parts = locate_turn_channel_and_payload(baseline_fail_tokens);
 
-    if let (Some((ch_idx, pass_ch, pass_payload)), Some((fail_ch_idx, fail_ch, fail_payload))) =
-        (pass_parts, fail_parts)
-    {
-        if ch_idx == fail_ch_idx && pass_ch == fail_ch && k_div > ch_idx {
-            let payload_offset = ch_idx + 1;
-            let prior_choices =
-                count_turn_prefix_choices(turn_tokens, payload_offset, branches.len());
+    let mut tml_mode_range: Option<std::ops::Range<usize>> = None;
+    let mut tml_wrapper_skip: Option<std::ops::Range<usize>> = None;
+    let mut tml_k_div_byte_offset: usize = 0;
+
+    if let Some(ref p_parts) = pass_parts {
+        if let Some(invoke_pos) = p_parts.invoke_close_idx {
+            tml_mode_range = Some(p_parts.mode_start_idx..(invoke_pos + 1));
+            let (loci_opt, byte_offsets_opt) =
+                resolve_tml_bash_payload_loci(p_parts.payload, tokenizer_harness);
+            if let Some(cmd_hit) = loci_opt.and_then(|l| l.command_head) {
+                tml_wrapper_skip =
+                    Some(p_parts.payload_offset..(p_parts.payload_offset + cmd_hit.token_index));
+            }
+            if k_div >= p_parts.payload_offset {
+                let rel_idx = k_div - p_parts.payload_offset;
+                if let Some(ref offs) = byte_offsets_opt {
+                    if let Some(&b_off) = offs.get(rel_idx) {
+                        tml_k_div_byte_offset = b_off;
+                    }
+                }
+            }
+        }
+    }
+
+    if let (Some(p_parts), Some(f_parts)) = (&pass_parts, &fail_parts) {
+        if p_parts.payload_offset == f_parts.payload_offset
+            && p_parts.channel == f_parts.channel
+            && k_div >= p_parts.payload_offset
+        {
+            let payload_offset = p_parts.payload_offset;
+            let prior_choices = count_turn_prefix_choices_with_skips(
+                turn_tokens,
+                payload_offset,
+                branches.len(),
+                tml_mode_range.clone(),
+                None,
+            );
             let prior_count = prior_choices.len();
-            if let Some(branch) = branches.iter().find(|b| b.channel == pass_ch) {
+            if let Some(branch) = branches.iter().find(|b| b.channel == p_parts.channel) {
                 if let GrammarCartridgeSpec::LarkGrammar(ref grammar_lark) = branch.payload_grammar
                 {
                     if let Some(harness) = tokenizer_harness {
@@ -461,8 +652,8 @@ pub fn detect_turn_first_unforced_locus(
                             harness.clone(),
                             GrammarUnderTest::Lark(grammar_lark.as_ref().clone()),
                         ) {
-                            if let Ok(Some(loc)) =
-                                verifier.first_unforced_divergence(pass_payload, fail_payload)
+                            if let Ok(Some(loc)) = verifier
+                                .first_unforced_divergence(p_parts.payload, f_parts.payload)
                             {
                                 return Some(rebase_payload_unforced_locus(
                                     loc,
@@ -472,8 +663,8 @@ pub fn detect_turn_first_unforced_locus(
                                 ));
                             }
                         }
-                    } else if pass_payload.iter().all(|&t| (1..=256).contains(&t))
-                        && fail_payload.iter().all(|&t| (1..=256).contains(&t))
+                    } else if p_parts.payload.iter().all(|&t| (1..=256).contains(&t))
+                        && f_parts.payload.iter().all(|&t| (1..=256).contains(&t))
                     {
                         if let Some(byte_harness) = cached_synthetic_byte_harness() {
                             if let Ok(verifier) = GrammarVerifier::new(
@@ -481,9 +672,9 @@ pub fn detect_turn_first_unforced_locus(
                                 GrammarUnderTest::Lark(grammar_lark.as_ref().clone()),
                             ) {
                                 let pass_b0: Vec<u32> =
-                                    pass_payload.iter().map(|&t| t - 1).collect();
+                                    p_parts.payload.iter().map(|&t| t - 1).collect();
                                 let fail_b0: Vec<u32> =
-                                    fail_payload.iter().map(|&t| t - 1).collect();
+                                    f_parts.payload.iter().map(|&t| t - 1).collect();
                                 if let Ok(Some(mut loc)) =
                                     verifier.first_unforced_divergence(&pass_b0, &fail_b0)
                                 {
@@ -504,7 +695,13 @@ pub fn detect_turn_first_unforced_locus(
         }
     }
 
-    let mut prefix_choices = count_turn_prefix_choices(turn_tokens, k_div, branches.len());
+    let mut prefix_choices = count_turn_prefix_choices_with_skips(
+        turn_tokens,
+        k_div,
+        branches.len(),
+        tml_mode_range,
+        tml_wrapper_skip,
+    );
     let pass_tok = turn_tokens.get(k_div).copied();
     let fail_tok = baseline_fail_tokens.get(k_div).copied();
     let allowed_token_count = if pass_tok.is_some_and(|t| ExoChannel::from_token_id(t).is_some()) {
@@ -520,7 +717,7 @@ pub fn detect_turn_first_unforced_locus(
         locus_index: k_div,
         raw_divergence_index: k_div,
         choice_ordinal,
-        byte_offset: 0,
+        byte_offset: tml_k_div_byte_offset,
         pass_token_id: pass_tok,
         fail_token_id: fail_tok,
         allowed_token_count,
@@ -565,5 +762,104 @@ mod vcs_coordinate_tests {
                 invalid_raw: "0000000".into()
             }
         );
+    }
+
+    #[test]
+    fn tml_native_bash_first_unforced_locus_skips_json_wrapper_and_cd_prefix_and_preserves_k_div() {
+        let mut merges: Vec<Vec<u8>> = vec![
+            b"bash".to_vec(),
+            b"{\"name\":\"bash\",\"args\":{\"command\":\"".to_vec(),
+            b"pytest".to_vec(),
+            b"cd".to_vec(),
+            b" /testbed".to_vec(),
+            b" && ".to_vec(),
+            b"echo".to_vec(),
+            b" COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT".to_vec(),
+        ];
+        merges.retain(|m| m.len() > 1);
+        let harness = TokenizerHarness::synthetic_byte_bpe(&merges, b"<eos>").unwrap();
+
+        let build_tml_turn = |think_txt: &str, cmd: &str| -> (Vec<u32>, usize) {
+            let mut toks = vec![TOK_MESSAGE_MODEL, TOK_CONTENT_THINKING];
+            toks.extend(harness.tok_env().tokenize_bytes(think_txt.as_bytes()));
+            toks.extend([
+                TOK_END_MESSAGE,
+                TOK_MESSAGE_MODEL,
+                portia_core::exo::TOK_H200K_BASH_NAME,
+                portia_core::exo::TOK_INVOKE_TOOL_JSON,
+            ]);
+            let payload_start = toks.len();
+            let json = portia_core::exo::encode_tml_native_bash_invoke_payload(cmd);
+            toks.extend(harness.tok_env().tokenize_bytes(json.as_bytes()));
+            toks.extend([TOK_END_MESSAGE, TOK_MODEL_END_SAMPLING]);
+            (toks, payload_start)
+        };
+
+        let branch = ExoIsaBranchSpec {
+            channel: ExoChannel::Bash,
+            payload_bank: portia_core::CartridgeBank::ExoPayload(ExoChannel::Bash),
+            payload_grammar: GrammarCartridgeSpec::Unconstrained,
+            prefill_hud_text: None,
+            max_payload_tokens: 256,
+            plan_gear_shift: None,
+        };
+
+        // 1. Single-turn `Stock` on `pytest -q` skips `{"name":"bash","args":{"command":"` to `pytest`:
+        let (pytest_turn, pytest_pl_off) = build_tml_turn("run tests", "pytest -q");
+        let pytest_tid = harness.tok_env().tokenize_bytes(b"pytest")[0];
+        let loc_pytest =
+            detect_turn_first_unforced_locus(&pytest_turn, &[], std::slice::from_ref(&branch), Some(&harness))
+                .expect("stock locus on pytest -q");
+        assert_eq!(loc_pytest.pass_token_id, Some(pytest_tid));
+        assert_eq!(loc_pytest.fail_token_id, None);
+        assert!(loc_pytest.locus_index > pytest_pl_off);
+        assert!(
+            !loc_pytest
+                .prefix_choice_indices
+                .iter()
+                .any(|&i| (pytest_pl_off..loc_pytest.locus_index).contains(&i)),
+            "deterministic JSON wrapper tokens must be excluded from prefix_choice_indices"
+        );
+
+        // 2. Single-turn `Stock` on `cd /testbed && echo COMPLETE...` skips BOTH JSON wrapper AND `cd /testbed && `:
+        let (cd_echo_turn, cd_pl_off) = build_tml_turn(
+            "submit",
+            "cd /testbed && echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT",
+        );
+        let echo_tid = harness.tok_env().tokenize_bytes(b"echo")[0];
+        let cd_tid = harness.tok_env().tokenize_bytes(b"cd")[0];
+        assert_ne!(echo_tid, cd_tid);
+        let loc_cd_echo = detect_turn_first_unforced_locus(
+            &cd_echo_turn,
+            &[],
+            std::slice::from_ref(&branch),
+            Some(&harness),
+        )
+        .expect("stock locus on cd /testbed && echo");
+        assert_eq!(loc_cd_echo.pass_token_id, Some(echo_tid));
+        assert!(
+            (loc_cd_echo.locus_index - cd_pl_off) > (loc_pytest.locus_index - pytest_pl_off),
+            "cd /testbed && echo must skip more payload tokens than pytest -q"
+        );
+        assert!(loc_cd_echo.locus_index > cd_pl_off);
+
+        // 3. Paired `(Pass ⊥ Fail)` siblings preserve exact `k_div` divergence:
+        let (sib_pass, _) = build_tml_turn("same think", "cd /testbed && pytest -q");
+        let (sib_fail, _) = build_tml_turn(
+            "same think",
+            "cd /testbed && echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT",
+        );
+        let expected_k_div = compute_k_div_first_diff(&sib_pass, &sib_fail).unwrap();
+        let loc_sib = detect_turn_first_unforced_locus(
+            &sib_pass,
+            &sib_fail,
+            std::slice::from_ref(&branch),
+            Some(&harness),
+        )
+        .expect("sibling locus");
+        assert_eq!(loc_sib.locus_index, expected_k_div);
+        assert_eq!(loc_sib.raw_divergence_index, expected_k_div);
+        assert_eq!(loc_sib.pass_token_id, Some(pytest_tid));
+        assert_eq!(loc_sib.fail_token_id, Some(echo_tid));
     }
 }

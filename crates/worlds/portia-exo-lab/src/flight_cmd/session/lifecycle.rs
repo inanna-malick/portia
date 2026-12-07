@@ -59,7 +59,7 @@ impl<P: GuestExecPort> FlightSession<P> {
             sampling: sampling.clone(),
             kv_slot_prefix: Some(kv_prefix.clone()),
             capture_bundle_dir: Some(run_dir_buf.join("bundle")),
-            capture_anchor_kinds: vec![ExoAnchorKind::CotEndHandoff],
+            capture_anchor_kinds: wire_profile.default_capture_anchor_kinds().to_vec(),
             ..ActorSchedulerConfig::from_resource_profile(resource_profile.clone())
         };
 

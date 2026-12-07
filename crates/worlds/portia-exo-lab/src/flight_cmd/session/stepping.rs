@@ -302,13 +302,17 @@ where
             }
 
             if let Some(b_dir) = live_bundle_dir {
+                let default_kinds = scheduler
+                    .config()
+                    .wire_profile
+                    .default_capture_anchor_kinds();
                 if prior_turn_history.is_empty() {
                     let _ = write_episode_anchors_parquet(
                         b_dir,
                         episode_id,
                         task_id,
                         arm,
-                        &[ExoAnchorKind::CotEndHandoff],
+                        default_kinds,
                         scheduler.turn_records(),
                         None,
                     )?;
@@ -322,7 +326,7 @@ where
                         episode_id,
                         task_id,
                         arm,
-                        &[ExoAnchorKind::CotEndHandoff],
+                        default_kinds,
                         &combined,
                         None,
                     )?;

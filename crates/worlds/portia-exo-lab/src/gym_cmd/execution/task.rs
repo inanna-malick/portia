@@ -491,7 +491,7 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
             &episode_id,
             &agent_spec.task_id,
             cfg.arm,
-            &[ExoAnchorKind::CotEndHandoff],
+            cfg.wire_profile.default_capture_anchor_kinds(),
             &mut receipt.turn_records,
             episode_passed,
         )?;

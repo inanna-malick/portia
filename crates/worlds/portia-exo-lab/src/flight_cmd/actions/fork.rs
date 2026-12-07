@@ -394,9 +394,14 @@ pub async fn fork_flight_branch_at_turn<W: WorkerTransport + ?Sized>(
             std::fs::create_dir_all(&child_bdir)?;
             let child_st = child_bdir.join("states.safetensors");
             std::fs::copy(&parent_read.states_safetensors, &child_st)?;
+            let expected_inherited_anchors =
+                crate::gym_cmd::trace_deck::expected_d1_anchor_count_for_turn_records(
+                    &child_state.turn_records,
+                    child_state.wire_profile.default_capture_anchor_kinds(),
+                );
             let _ = portia_compiler_inkling::d1_bundle::truncate_d1_states_safetensors_to_anchors(
                 &child_st,
-                child_state.turn_records.len(),
+                expected_inherited_anchors,
             );
         }
         ensure_materialized_d1_bundle_for_flight(&child_state)?;

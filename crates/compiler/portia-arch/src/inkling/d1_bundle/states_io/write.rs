@@ -122,6 +122,37 @@ pub fn write_states_safetensors_atomic(
         _ => (None, None, 0),
     };
 
+    let u_cap = states.captured_lm_head_token_ids.len();
+    if states.captured_lm_head_rows_bf16.len() != u_cap * d {
+        return Err(InklingCompilerError::DimensionMismatch {
+            context: "write_states::d1_captured_lm_head_rows",
+            expected: u_cap * d,
+            actual: states.captured_lm_head_rows_bf16.len(),
+        });
+    }
+    let (cap_ids_bytes_opt, cap_rows_bytes_opt) = if u_cap > 0 {
+        let mut id_bytes = Vec::with_capacity(u_cap * 4);
+        let mut prev_tid: Option<i32> = None;
+        for &tid in &states.captured_lm_head_token_ids {
+            if tid < 0 || prev_tid.is_some_and(|p| p >= tid) {
+                return Err(InklingCompilerError::InvalidSpec {
+                    context: "write_states_safetensors_atomic::d1_captured_lm_head_token_ids",
+                    reason: "d1_captured_lm_head_token_ids must be non-negative and strictly sorted"
+                        .to_string(),
+                });
+            }
+            prev_tid = Some(tid);
+            id_bytes.extend_from_slice(&tid.to_le_bytes());
+        }
+        let row_bytes = encode_bf16(
+            &states.captured_lm_head_rows_bf16,
+            "write_states::d1_captured_lm_head_rows",
+        )?;
+        (Some(id_bytes), Some(row_bytes))
+    } else {
+        (None, None)
+    };
+
     let mut meta = HashMap::new();
     for (k, v) in &states.extra_metadata {
         meta.insert(k.clone(), v.clone());
@@ -184,6 +215,20 @@ pub fn write_states_safetensors_atomic(
         views.push((
             "final_input_alpha_present",
             TensorView::new(Dtype::BOOL, vec![n_anchors], alpha_mask_bytes)
+                .map_err(|e| bundle_io_err(dest, e.to_string()))?,
+        ));
+    }
+    if let (Some(ref cap_ids_bytes), Some(ref cap_rows_bytes)) =
+        (&cap_ids_bytes_opt, &cap_rows_bytes_opt)
+    {
+        views.push((
+            "d1_captured_lm_head_token_ids",
+            TensorView::new(Dtype::I32, vec![u_cap], cap_ids_bytes)
+                .map_err(|e| bundle_io_err(dest, e.to_string()))?,
+        ));
+        views.push((
+            "d1_captured_lm_head_rows",
+            TensorView::new(Dtype::BF16, vec![u_cap, d], cap_rows_bytes)
                 .map_err(|e| bundle_io_err(dest, e.to_string()))?,
         ));
     }

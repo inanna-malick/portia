@@ -261,16 +261,22 @@ class BundleIoAndCaptureSuite(unittest.TestCase):
                         "SELECT DISTINCT anchor_kind FROM anchors WHERE task_id = 'probe_root'"
                     ).fetchall()
                 }
-                self.assertEqual(harvested_root, set(VALID_ANCHOR_KINDS) - {"post_probe_digest"})
+                self.assertEqual(
+                    harvested_root,
+                    set(VALID_ANCHOR_KINDS) - {"post_probe_digest", "command_head", "subcommand_head"},
+                )
 
-                # 1b. `probe_multi_turn_tool` HAS `<|message_tool|>` after `cot_end` -> harvests all 5 hinges!
+                # 1b. `probe_multi_turn_tool` HAS `<|message_tool|>` after `cot_end` -> harvests all 5 classic hinges!
                 harvested_tool = {
                     r[0]
                     for r in con.execute(
                         "SELECT DISTINCT anchor_kind FROM anchors WHERE task_id = 'probe_multi_turn_tool'"
                     ).fetchall()
                 }
-                self.assertEqual(harvested_tool, set(VALID_ANCHOR_KINDS))
+                self.assertEqual(
+                    harvested_tool,
+                    set(VALID_ANCHOR_KINDS) - {"command_head", "subcommand_head"},
+                )
 
                 # 1c. Verify `opcode_margin_logits` populated on `cot_end_handoff` and `bounced` matches explicit metadata:
                 handoff_margins = con.execute(
@@ -1230,6 +1236,122 @@ class BundleIoAndCaptureSuite(unittest.TestCase):
             self.assertEqual(q["h_final_present"].tolist(), [True, False])
             self.assertEqual(q["final_input_alpha_present"].tolist(), [True, False])
             self.assertEqual(tuple(q["final_input_alpha"].shape), (2, 5))
+
+    def test_resolve_five_hinge_anchors_tml_native_bash_loci_and_j_end_turn_boundary(self) -> None:
+        from inkling_lab.capture_runner import (
+            capture_sequence_48_visits_zero_hooks,
+            resolve_five_hinge_anchors,
+        )
+        from inkling_worker.engine import (
+            TOK_CONTENT_TEXT,
+            TOK_CONTENT_THINKING,
+            TOK_END_MESSAGE,
+            TOK_INVOKE_TOOL_JSON,
+            TOK_MESSAGE_MODEL,
+            TOK_MESSAGE_TOOL,
+            TOK_MESSAGE_USER,
+            TOK_MODEL_END_SAMPLING,
+        )
+
+        model, tokenizer, _ = build_miniature_inkling_components()
+        enc = lambda s: list(tokenizer.encode(s, add_special_tokens=False))
+        tok_invoke_json = int(TOK_INVOKE_TOOL_JSON)
+
+        prompt_ids = [TOK_MESSAGE_USER, TOK_CONTENT_TEXT, *enc("Run test suite"), TOK_END_MESSAGE]
+        t1_think = [TOK_MESSAGE_MODEL, TOK_CONTENT_THINKING, *enc("Check pytest."), TOK_END_MESSAGE]
+        t1_mode = [TOK_MESSAGE_MODEL, *enc("bash"), tok_invoke_json]
+        p_prefix = enc('{"args": {"command": "')
+        p_cd = enc("cd")
+        p_mid = enc(" /testbed && ")
+        p_sub = enc("pytest")
+        p_tail = enc(' -q"}}')
+        self.assertTrue(p_prefix and p_cd and p_mid and p_sub and p_tail)
+
+        t1_invoke_idx = len(prompt_ids) + len(t1_think) + len(t1_mode) - 1
+        expected_cmd_cursor = t1_invoke_idx + len(p_prefix)
+        expected_sub_cursor = t1_invoke_idx + len(p_prefix) + len(p_cd) + len(p_mid)
+
+        tool_obs = [TOK_MESSAGE_TOOL, TOK_CONTENT_TEXT, *enc("1 passed"), TOK_END_MESSAGE]
+        t2_turn = [
+            TOK_MESSAGE_MODEL,
+            TOK_CONTENT_THINKING,
+            *enc("Inspect git."),
+            TOK_END_MESSAGE,
+            TOK_MESSAGE_MODEL,
+            *enc("bash"),
+            tok_invoke_json,
+            *enc('{"args": {"command": "cd /other && git status"}}'),
+            TOK_END_MESSAGE,
+            TOK_MODEL_END_SAMPLING,
+        ]
+        seq_multi = [
+            *prompt_ids,
+            *t1_think,
+            *t1_mode,
+            *p_prefix,
+            *p_cd,
+            *p_mid,
+            *p_sub,
+            *p_tail,
+            TOK_END_MESSAGE,
+            *tool_obs,
+            *t2_turn,
+        ]
+        t1_j_end = t1_invoke_idx + 1 + len(p_prefix) + len(p_cd) + len(p_mid) + len(p_sub) + len(p_tail)
+        self.assertEqual(seq_multi[t1_j_end], TOK_END_MESSAGE)
+
+        resolved = resolve_five_hinge_anchors(
+            seq_multi,
+            tokenizer,
+            ["cot_end_handoff", "command_head", "subcommand_head"],
+            prompt_len=len(prompt_ids),
+        )
+        hinges = dict(resolved)
+        self.assertEqual(hinges["command_head"], expected_cmd_cursor)
+        self.assertEqual(hinges["subcommand_head"], expected_sub_cursor)
+        self.assertEqual(seq_multi[hinges["command_head"] + 1], p_cd[0])
+        self.assertEqual(seq_multi[hinges["subcommand_head"] + 1], p_sub[0])
+        self.assertLess(hinges["subcommand_head"], t1_j_end)
+
+        harvest = capture_sequence_48_visits_zero_hooks(
+            model,
+            seq_multi,
+            site_steps=[5, 47],
+            anchor_positions=[pos for _, pos in resolved],
+            named_spans=[],
+            anchor_kinds=[ak for ak, _ in resolved],
+        )
+        emitted_by_kind = dict(zip((ak for ak, _ in resolved), harvest.emitted_token_by_anchor))
+        self.assertEqual(emitted_by_kind["command_head"], p_cd[0])
+        self.assertEqual(emitted_by_kind["subcommand_head"], p_sub[0])
+
+        # Strict `j_end` (`TOK_END_MESSAGE`) stop: if Turn 1 truncates after `cd /testbed && ` before
+        # closing `"`, control tokens decode to `""` in `pieces`, so scanning MUST stop at `j_end`
+        # and never leak across `TOK_END_MESSAGE` into tool output or Turn 2.
+        seq_trunc_t1 = [
+            *prompt_ids,
+            *t1_think,
+            *t1_mode,
+            *p_prefix,
+            *p_cd,
+            *p_mid,
+            TOK_END_MESSAGE,
+            TOK_MESSAGE_TOOL,
+            TOK_CONTENT_TEXT,
+            *enc('pytest -q"}}'),
+            TOK_END_MESSAGE,
+            *t2_turn,
+        ]
+        trunc_hinges = dict(
+            resolve_five_hinge_anchors(
+                seq_trunc_t1,
+                tokenizer,
+                ["command_head", "subcommand_head"],
+                prompt_len=len(prompt_ids),
+            )
+        )
+        self.assertEqual(trunc_hinges["command_head"], expected_cmd_cursor)
+        self.assertNotIn("subcommand_head", trunc_hinges)
 
 
 if __name__ == "__main__":

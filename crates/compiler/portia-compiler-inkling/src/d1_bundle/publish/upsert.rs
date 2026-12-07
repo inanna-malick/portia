@@ -123,6 +123,15 @@ pub fn append_or_upsert_d1_bundle(
                         top_st.h_final_bf16 = merged_hf;
                         top_st.h_final_present = merged_mask;
                     }
+                    if top_st.captured_lm_head_token_ids.is_empty()
+                        && !cur_st.captured_lm_head_token_ids.is_empty()
+                        && top_st.hidden_size == cur_st.hidden_size
+                    {
+                        top_st.merge_captured_lm_head_table(
+                            &cur_st.captured_lm_head_token_ids,
+                            &cur_st.captured_lm_head_rows_bf16,
+                        )?;
+                    }
                 }
                 existing_states = Some(top_st);
             }
@@ -141,6 +150,8 @@ pub fn append_or_upsert_d1_bundle(
         base_alpha,
         base_alpha_cols,
         base_alpha_present,
+        base_cap_lm_ids,
+        base_cap_lm_rows,
     ) = match existing_states {
         Some(st) => (
             st.site_visits,
@@ -153,6 +164,8 @@ pub fn append_or_upsert_d1_bundle(
             st.final_input_alpha_bf16,
             st.final_input_alpha_cols,
             st.final_input_alpha_present,
+            st.captured_lm_head_token_ids,
+            st.captured_lm_head_rows_bf16,
         ),
         None => {
             if n_existing > 0 {
@@ -184,6 +197,8 @@ pub fn append_or_upsert_d1_bundle(
                 None,
                 0usize,
                 None,
+                Vec::new(),
+                Vec::new(),
             )
         }
     };
@@ -567,7 +582,7 @@ pub fn append_or_upsert_d1_bundle(
         );
     }
 
-    let final_states = D1StatesTensors {
+    let mut final_states = D1StatesTensors {
         site_visits,
         n_anchors: total_anchors,
         hidden_size: eff_d,
@@ -578,8 +593,16 @@ pub fn append_or_upsert_d1_bundle(
         final_input_alpha_bf16: total_alpha,
         final_input_alpha_cols: total_alpha_cols,
         final_input_alpha_present: total_alpha_present,
+        captured_lm_head_token_ids: base_cap_lm_ids,
+        captured_lm_head_rows_bf16: base_cap_lm_rows,
         extra_metadata: merged_meta,
     };
+    if let Some(ref incoming_states) = req.states {
+        final_states.merge_captured_lm_head_table(
+            &incoming_states.captured_lm_head_token_ids,
+            &incoming_states.captured_lm_head_rows_bf16,
+        )?;
+    }
 
     write_d1_bundle_unlocked_with_commits(
         &top_paths.bundle_dir,

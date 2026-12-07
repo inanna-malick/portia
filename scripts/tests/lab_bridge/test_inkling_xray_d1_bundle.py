@@ -629,6 +629,124 @@ class CartridgeProvenanceTests(unittest.TestCase):
             self.assertEqual(int(bundle.tensors["coda_top_ids"][-1, 0, 0].item()), 33_131)
             self.assertEqual(int(bundle.tensors["coda_top_ids"][-1, 0, 1].item()), 200_004)
 
+    def test_d1_captured_lm_head_rows_roundtrip_out_of_skeleton_tokens_and_fail_closed_when_missing(self) -> None:
+        from inkling_lab.skeleton import PORTIA_INKLING_SKELETON_SCHEMA_V1
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            d_hidden = 16
+            skel_st = root / "inkling_skeleton.safetensors"
+
+            # Skeleton carries ONLY `200_004` + `200_040` + lexical `33_131` (omitting `cd`=`41_111`, `echo`=`45_678`, `sed`=`49_999`):
+            spec_ids = torch.tensor([200_004, 200_040], dtype=torch.int32)
+            spec_w = torch.zeros((2, d_hidden), dtype=torch.float32)
+            spec_w[0, 0] = -1.0
+            spec_w[1, 0] = -2.0
+            lex_ids = torch.tensor([33_131], dtype=torch.int32)
+            lex_w = torch.zeros((1, d_hidden), dtype=torch.float32)
+            lex_w[0, 0] = 0.25
+            save_file(
+                {
+                    "model.norm.weight": torch.ones((d_hidden,), dtype=torch.float32),
+                    "vocab.special_token_ids": spec_ids,
+                    "vocab.special_lm_head_rows": spec_w,
+                    "vocab.lexical_token_ids": lex_ids,
+                    "vocab.lexical_lm_head_rows": lex_w,
+                },
+                str(skel_st),
+                metadata={
+                    "schema_version": PORTIA_INKLING_SKELETON_SCHEMA_V1,
+                    "config_json": '{"hidden_size": 16}',
+                },
+            )
+
+            cd_tid, echo_tid, sed_tid = 41_111, 45_678, 49_999
+            h = torch.zeros((2, 48, d_hidden), dtype=torch.float32)
+            # Anchor 0 (`command_head`, `cd`): aligns along dim 1:
+            h[0, :, 1] = 4.0
+            # Anchor 1 (`subcommand_head`, `echo`): mid visits align along dim 2 (`echo`), final visit flips to dim 3 (`sed`):
+            h[1, :30, 2] = 4.0
+            h[1, 30:, 3] = 4.0
+
+            anchors = [
+                AnchorRecord(
+                    anchor_id=0,
+                    parent_anchor_id=None,
+                    run_id="r1",
+                    task_id="t1",
+                    arm="stock",
+                    habitat="swe",
+                    turn_seq=0,
+                    anchor_kind="command_head",
+                    tok_idx=15,
+                    channel="bash",
+                    emitted_token_id=cd_tid,
+                    h0_pass=True,
+                ),
+                AnchorRecord(
+                    anchor_id=1,
+                    parent_anchor_id=0,
+                    run_id="r1",
+                    task_id="t1",
+                    arm="stock",
+                    habitat="swe",
+                    turn_seq=0,
+                    anchor_kind="subcommand_head",
+                    tok_idx=21,
+                    channel="bash",
+                    emitted_token_id=echo_tid,
+                    h0_pass=False,
+                ),
+            ]
+
+            # 1. WITHOUT `d1_captured_lm_head_{token_ids,rows}`, missing out-of-skeleton `ch_tid` MUST fail closed
+            #    and NEVER silently substitute `top_pos[-1, col_i, 0]` (`33_131`):
+            bdir_missing = root / "bundle_missing_captured"
+            write_unified_bundle(
+                bdir_missing,
+                anchors=anchors,
+                mlp_in=h.clone(),
+                resid_post=h.clone(),
+                site_visits=list(range(48)),
+            )
+            with self.assertRaisesRegex(ValueError, "refusing silent top-1 fallback"):
+                load_visit48_from_d1_bundle(bdir_missing, skeleton_path=skel_st)
+
+            # 2. WITH `d1_captured_lm_head_{token_ids,rows}`, out-of-skeleton `cd` / `echo` / `sed` round-trip
+            #    with exact `30 * tanh(z / 30)` Coda-Lens margins, `"cmd"`/`"subcmd"` badges, and `mid_knew_late_overwrote`:
+            cap_ids = torch.tensor([33_131, cd_tid, echo_tid, sed_tid], dtype=torch.int32)
+            cap_rows = torch.zeros((4, d_hidden), dtype=torch.bfloat16)
+            cap_rows[0, 0] = 0.25  # deduplicated against skeleton lexical `33_131`
+            cap_rows[1, 1] = 2.5   # `cd`
+            cap_rows[2, 2] = 2.0   # `echo`
+            cap_rows[3, 3] = 3.0   # `sed` (late competitor beating `echo` at `v >= 30`)
+
+            bdir_ok = root / "bundle_with_captured"
+            write_unified_bundle(
+                bdir_ok,
+                anchors=anchors,
+                mlp_in=h.clone(),
+                resid_post=h.clone(),
+                site_visits=list(range(48)),
+                captured_lm_head_token_ids=cap_ids,
+                captured_lm_head_rows=cap_rows,
+            )
+            loaded = load_visit48_from_d1_bundle(bdir_ok, skeleton_path=skel_st, top_k_coda=4)
+            self.assertEqual(loaded.token_pieces, ("t0:cmd@15", "t0:subcmd@21"))
+            self.assertEqual(loaded.token_ids, (cd_tid, echo_tid))
+            self.assertEqual(int(loaded.tensors["coda_top_ids"][-1, 0, 0].item()), cd_tid)
+            self.assertEqual(int(loaded.tensors["coda_top_ids"][17, 1, 0].item()), echo_tid)
+            self.assertEqual(int(loaded.tensors["coda_top_ids"][-1, 1, 0].item()), sed_tid)
+            self.assertEqual(loaded.tensors["mid_knew_late_overwrote"].tolist(), [0, 1])
+
+            # Verify exact `30 * tanh((4.0 * 2.5) / 30)` Coda-Lens logit on `cd` (`||h||_rms == 1.0` since 1 of 16 dims is 4.0):
+            expected_cd_logit = float(30.0 * torch.tanh(torch.tensor(10.0 / 30.0)).item())
+            self.assertAlmostEqual(
+                float(loaded.tensors["coda_top_logits"][-1, 0, 0].item()),
+                expected_cd_logit,
+                places=3,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

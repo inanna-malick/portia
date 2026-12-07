@@ -14,8 +14,9 @@ pub use tml_native_bash::{
     check_tml_native_bash_submission, classify_tml_native_bash_turn,
     encode_tml_native_bash_invoke_payload, format_tml_native_bash_observation_json,
     jinja2_tojson_string, parse_tml_native_bash_invoke_payload_with_header,
-    render_tml_native_bash_instance_prompt, TmlBashAssistantBlock, TmlBashFormatErrorReason,
-    TmlBashTurnOutcome, TmlBashTurnParse, TmlSystemUnameInfo,
+    render_tml_native_bash_instance_prompt, scan_tml_bash_command_loci, TmlBashAssistantBlock,
+    TmlBashCommandAnchorScanner, TmlBashCommandLoci, TmlBashCommandTokenHit,
+    TmlBashFormatErrorReason, TmlBashTurnOutcome, TmlBashTurnParse, TmlSystemUnameInfo,
     TML_NATIVE_BASH_DEFAULT_TIMEOUT_MS, TML_NATIVE_BASH_ENV_VARS,
     TML_NATIVE_BASH_MAX_CONSECUTIVE_FORMAT_ERRORS, TML_NATIVE_BASH_OBS_HEAD_TAIL_CHARS,
     TML_NATIVE_BASH_OBS_TRUNCATE_CHARS, TML_NATIVE_BASH_SUBMIT_SENTINEL,
@@ -116,6 +117,20 @@ impl ExoWireProfile {
     #[must_use]
     pub const fn default_sampling_params(self) -> ExoSamplingParams {
         ExoSamplingParams::default_for_profile(self)
+    }
+
+    /// Profile-default `D1` decision anchors captured on live turns when no explicit override is set.
+    #[inline]
+    #[must_use]
+    pub const fn default_capture_anchor_kinds(self) -> &'static [ExoAnchorKind] {
+        match self {
+            Self::LegacyJson | Self::NativeSympathetic => &[ExoAnchorKind::CotEndHandoff],
+            Self::TmlNativeBash => &[
+                ExoAnchorKind::CotEndHandoff,
+                ExoAnchorKind::CommandHead,
+                ExoAnchorKind::SubcommandHead,
+            ],
+        }
     }
 }
 

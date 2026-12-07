@@ -351,7 +351,7 @@ pub fn merge_episode_d1_bundle_into_root_with_attempt_id(
         merged_meta.insert(k, v);
     }
 
-    let final_states = D1StatesTensors {
+    let mut final_states = D1StatesTensors {
         site_visits: existing_states.site_visits,
         n_anchors: total_anchors,
         hidden_size: d,
@@ -362,8 +362,14 @@ pub fn merge_episode_d1_bundle_into_root_with_attempt_id(
         final_input_alpha_bf16: total_alpha,
         final_input_alpha_cols: total_alpha_cols,
         final_input_alpha_present: total_alpha_present,
+        captured_lm_head_token_ids: existing_states.captured_lm_head_token_ids,
+        captured_lm_head_rows_bf16: existing_states.captured_lm_head_rows_bf16,
         extra_metadata: merged_meta,
     };
+    final_states.merge_captured_lm_head_table(
+        &staged_states.captured_lm_head_token_ids,
+        &staged_states.captured_lm_head_rows_bf16,
+    )?;
 
     record_commit(&mut committed_attempts, base_offset, &id_remap);
 

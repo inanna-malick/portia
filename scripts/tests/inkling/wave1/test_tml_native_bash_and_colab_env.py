@@ -335,6 +335,152 @@ class TmlNativeBashAndColabVerifyEnvTests(unittest.TestCase):
             self.assertEqual(sib["seq_len_after"], len(slot_s.session_token_ids))
             self.assertEqual(set(sib["opcode_logits_13"].keys()), {"bash", "respond"})
 
+    def test_tml_native_bash_command_and_subcommand_anchors_and_captured_lm_head_rows(self) -> None:
+        import tempfile
+        from safetensors import safe_open
+        from worker_common.inkling_loop_pass import unwrap_inkling_text_backbone
+
+        _, _, engine = fresh_mini_engine()
+        prefix = [TOK_MESSAGE_USER, TOK_CONTENT_TEXT, *engine.plain_codec.encode_plain("run suite"), TOK_END_MESSAGE]
+        branch = {
+            "channel": "bash",
+            "payload_bank": "ExoPayload:bash",
+            "payload_grammar": "Unconstrained",
+            "max_payload_tokens": 128,
+            "plan_gear_shift": None,
+        }
+        cot_ids = engine.plain_codec.encode_plain("Inspect test suite")
+        bash_hdr_ids = engine.plain_codec.encode_plain("bash")
+        pytest_first_tid = engine.plain_codec.encode_plain("pytest -q")[0]
+        cd_first_tid = engine.plain_codec.encode_plain("cd /testbed")[0]
+        echo_first_tid = engine.plain_codec.encode_plain("echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT")[0]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. Direct `pytest -q` captures `command_head` (`pytest`) and omits `subcommand_head`:
+            st_pytest = root / "pytest_states.safetensors"
+            handle_inkling_worker_request(
+                engine,
+                {"op": "prefill", "kv_slot": "cmd_only", "bank": "Base", "token_batches": [prefix], "reset_kv": True},
+            )
+            p1_ids = engine.plain_codec.encode_plain('{"name":"bash","args":{"command":"pytest -q"}}')
+            draws_1 = [
+                *cot_ids,
+                TOK_END_MESSAGE,
+                *bash_hdr_ids,
+                TOK_INVOKE_TOOL_JSON,
+                *p1_ids,
+                TOK_END_MESSAGE,
+                TOK_MODEL_END_SAMPLING,
+            ]
+            with mock.patch.object(engine, "_sample_from_logits", side_effect=lambda logits, **kw: draws_1.pop(0)):
+                out_pytest = handle_inkling_worker_request(
+                    engine,
+                    {
+                        "op": "generate_span",
+                        "kv_slot": "cmd_only",
+                        "wire_profile": "TmlNativeBash",
+                        "effort": "0.99",
+                        "branches": [branch],
+                        "capture_anchor_kinds": ["cot_end_handoff", "command_head", "subcommand_head"],
+                        "states_safetensors_out": str(st_pytest),
+                    },
+                )
+            self.assertEqual(out_pytest["captured_anchor_kinds"], ["cot_end_handoff", "command_head"])
+            self.assertNotIn("subcommand_head", out_pytest["anchor_ids_by_kind"])
+            self.assertEqual(out_pytest["anchor_emitted_token_ids"]["cot_end_handoff"], bash_hdr_ids[0])
+            self.assertEqual(out_pytest["anchor_emitted_token_ids"]["command_head"], pytest_first_tid)
+
+            # 2. `cd /testbed && echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT` captures BOTH `command_head` (`cd`)
+            #    and `subcommand_head` (`echo`) across live `generate_span` AND `GuidedReplay`, plus `d1_captured_lm_head_*`:
+            cd_echo_json = '{"name":"bash","args":{"command":"cd /testbed && echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"}}'
+            st_live = root / "cd_echo_live.safetensors"
+            handle_inkling_worker_request(
+                engine,
+                {"op": "prefill", "kv_slot": "cd_live", "bank": "Base", "token_batches": [prefix], "reset_kv": True},
+            )
+            p2_ids = engine.plain_codec.encode_plain(cd_echo_json)
+            draws_2 = [
+                *cot_ids,
+                TOK_END_MESSAGE,
+                *bash_hdr_ids,
+                TOK_INVOKE_TOOL_JSON,
+                *p2_ids,
+                TOK_END_MESSAGE,
+                TOK_MODEL_END_SAMPLING,
+            ]
+            with mock.patch.object(engine, "_sample_from_logits", side_effect=lambda logits, **kw: draws_2.pop(0)):
+                out_cd_live = handle_inkling_worker_request(
+                    engine,
+                    {
+                        "op": "generate_span",
+                        "kv_slot": "cd_live",
+                        "wire_profile": "TmlNativeBash",
+                        "effort": "0.99",
+                        "branches": [branch],
+                        "capture_anchor_kinds": ["cot_end_handoff", "command_head", "subcommand_head"],
+                        "states_safetensors_out": str(st_live),
+                    },
+                )
+            self.assertEqual(
+                out_cd_live["captured_anchor_kinds"],
+                ["cot_end_handoff", "command_head", "subcommand_head"],
+            )
+            self.assertEqual(out_cd_live["anchor_emitted_token_ids"]["cot_end_handoff"], bash_hdr_ids[0])
+            self.assertEqual(out_cd_live["anchor_emitted_token_ids"]["command_head"], cd_first_tid)
+            self.assertEqual(out_cd_live["anchor_emitted_token_ids"]["subcommand_head"], echo_first_tid)
+            self.assertLess(
+                out_cd_live["anchor_token_indices"]["command_head"],
+                out_cd_live["anchor_token_indices"]["subcommand_head"],
+            )
+
+            st_guided = root / "cd_echo_guided.safetensors"
+            handle_inkling_worker_request(
+                engine,
+                {"op": "prefill", "kv_slot": "cd_guided", "bank": "Base", "token_batches": [prefix], "reset_kv": True},
+            )
+            out_cd_guided = handle_inkling_worker_request(
+                engine,
+                {
+                    "op": "generate_span",
+                    "kv_slot": "cd_guided",
+                    "wire_profile": "TmlNativeBash",
+                    "effort": "0.99",
+                    "branches": [branch],
+                    "capture_anchor_kinds": ["cot_end_handoff", "command_head", "subcommand_head"],
+                    "states_safetensors_out": str(st_guided),
+                    "turn_actuation": {
+                        "mode": "guided_replay",
+                        "channel": "bash",
+                        "orient_thinking_md": "Inspect test suite",
+                        "raw_payload": cd_echo_json,
+                    },
+                },
+            )
+            self.assertEqual(out_cd_guided["captured_anchor_kinds"], out_cd_live["captured_anchor_kinds"])
+            self.assertEqual(out_cd_guided["anchor_emitted_token_ids"], out_cd_live["anchor_emitted_token_ids"])
+            self.assertEqual(out_cd_guided["anchor_token_indices"], out_cd_live["anchor_token_indices"])
+
+            # Verify `d1_captured_lm_head_token_ids: I32[U]` (`U <= 64`, sorted unique) and `BF16[U, D]` rows:
+            backbone = unwrap_inkling_text_backbone(engine.model)
+            lm_w_bf16 = backbone.lm_head.weight.detach().to(device="cpu", dtype=torch.bfloat16)
+            for st_file in (st_live, st_guided):
+                with safe_open(str(st_file), framework="pt", device="cpu") as sf:
+                    keys = set(sf.keys())
+                    self.assertIn("d1_captured_lm_head_token_ids", keys)
+                    self.assertIn("d1_captured_lm_head_rows", keys)
+                    cap_ids = sf.get_tensor("d1_captured_lm_head_token_ids")
+                    cap_rows = sf.get_tensor("d1_captured_lm_head_rows")
+                self.assertEqual(cap_ids.dtype, torch.int32)
+                self.assertEqual(cap_rows.dtype, torch.bfloat16)
+                id_list = [int(t) for t in cap_ids.tolist()]
+                self.assertLessEqual(len(id_list), 64)
+                self.assertEqual(id_list, sorted(set(id_list)))
+                for req_tid in (bash_hdr_ids[0], cd_first_tid, echo_first_tid):
+                    self.assertIn(int(req_tid), id_list)
+                self.assertTrue(torch.equal(cap_rows, lm_w_bf16[cap_ids.long()]))
+
 
 if __name__ == "__main__":
     unittest.main()

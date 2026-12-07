@@ -315,6 +315,8 @@ pub(super) const fn is_pre_decision_anchor_kind(kind: D1AnchorKind) -> bool {
                 ExoAnchorKind::TurnOpenThink
                     | ExoAnchorKind::CotMidRealization
                     | ExoAnchorKind::CotEndHandoff
+                    | ExoAnchorKind::CommandHead
+                    | ExoAnchorKind::SubcommandHead
             )
     )
 }

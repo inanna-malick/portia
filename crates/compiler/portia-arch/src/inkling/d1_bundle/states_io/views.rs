@@ -9,6 +9,8 @@ pub(super) struct StateTensorViews<'a> {
     pub(super) final_input_alpha: Option<TensorView<'a>>,
     pub(super) final_input_alpha_cols: usize,
     pub(super) final_input_alpha_present: Option<Vec<bool>>,
+    pub(super) captured_lm_head_token_ids: Vec<i32>,
+    pub(super) captured_lm_head_rows: Option<TensorView<'a>>,
     pub(super) site_visits: Vec<i16>,
     pub(super) metadata: HashMap<String, String>,
     pub(super) unknown_tensor: Option<String>,
@@ -155,6 +157,59 @@ impl<'a> StateTensorViews<'a> {
                 "invalid site_visits {site_visits:?} for {sites} sites in 0..{max_visits}"
             )));
         }
+        let cap_ids_view = tensors.tensor("d1_captured_lm_head_token_ids").ok();
+        let cap_rows_view = tensors.tensor("d1_captured_lm_head_rows").ok();
+        let (captured_lm_head_token_ids, captured_lm_head_rows) =
+            match (cap_ids_view, cap_rows_view) {
+                (None, None) => (Vec::new(), None),
+                (Some(_), None) | (None, Some(_)) => {
+                    return Err(err(
+                        "d1_captured_lm_head_token_ids and d1_captured_lm_head_rows must be present together"
+                            .into(),
+                    ));
+                }
+                (Some(ids_v), Some(rows_v)) => {
+                    if ids_v.dtype() != Dtype::I32 || ids_v.shape().len() != 1 {
+                        return Err(err(format!(
+                            "expected I32 1D d1_captured_lm_head_token_ids, got {:?} {:?}",
+                            ids_v.dtype(),
+                            ids_v.shape()
+                        )));
+                    }
+                    let u_len = ids_v.shape()[0];
+                    if !matches!(rows_v.dtype(), Dtype::BF16 | Dtype::F32)
+                        || rows_v.shape() != [u_len, *hidden]
+                    {
+                        return Err(err(format!(
+                            "expected BF16/F32 d1_captured_lm_head_rows [{u_len}, {hidden}], got {:?} {:?}",
+                            rows_v.dtype(),
+                            rows_v.shape()
+                        )));
+                    }
+                    let mut parsed_ids = Vec::with_capacity(u_len);
+                    for chunk in ids_v.data().chunks_exact(4) {
+                        let tid = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                        if tid < 0 {
+                            return Err(err(format!(
+                                "negative token_id {tid} in d1_captured_lm_head_token_ids"
+                            )));
+                        }
+                        if parsed_ids.last().is_some_and(|&prev| prev >= tid) {
+                            return Err(err(
+                                "d1_captured_lm_head_token_ids must be strictly sorted ascending"
+                                    .into(),
+                            ));
+                        }
+                        parsed_ids.push(tid);
+                    }
+                    if u_len == 0 {
+                        (Vec::new(), None)
+                    } else {
+                        (parsed_ids, Some(rows_v))
+                    }
+                }
+            };
+
         let unknown_tensor = tensors
             .names()
             .into_iter()
@@ -167,6 +222,8 @@ impl<'a> StateTensorViews<'a> {
                         | "h_final_present"
                         | "final_input_alpha"
                         | "final_input_alpha_present"
+                        | "d1_captured_lm_head_token_ids"
+                        | "d1_captured_lm_head_rows"
                         | "site_visits"
                 )
             })
@@ -179,6 +236,8 @@ impl<'a> StateTensorViews<'a> {
             final_input_alpha,
             final_input_alpha_cols,
             final_input_alpha_present,
+            captured_lm_head_token_ids,
+            captured_lm_head_rows,
             site_visits,
             metadata,
             unknown_tensor,

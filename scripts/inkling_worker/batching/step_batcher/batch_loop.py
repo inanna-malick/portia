@@ -49,6 +49,8 @@ _CANONICAL_ANCHOR_KINDS: dict[str, str] = {
     AnchorKind.COT_MID_REALIZATION.value: AnchorKind.COT_MID_REALIZATION.value,
     AnchorKind.COT_END_HANDOFF.value: AnchorKind.COT_END_HANDOFF.value,
     AnchorKind.CODE_FENCE_HINGE.value: AnchorKind.CODE_FENCE_HINGE.value,
+    AnchorKind.COMMAND_HEAD.value: AnchorKind.COMMAND_HEAD.value,
+    AnchorKind.SUBCOMMAND_HEAD.value: AnchorKind.SUBCOMMAND_HEAD.value,
     AnchorKind.POST_PROBE_DIGEST.value: AnchorKind.POST_PROBE_DIGEST.value,
     "post_probe_turn": AnchorKind.POST_PROBE_DIGEST.value,
 }

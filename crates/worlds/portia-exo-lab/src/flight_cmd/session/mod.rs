@@ -406,7 +406,7 @@ impl FlightSessionState {
             sampling: self.sampling.clone(),
             kv_slot_prefix: Some(self.kv_slot_prefix.clone()),
             capture_bundle_dir: Some(self.bundle_dir()),
-            capture_anchor_kinds: vec![ExoAnchorKind::CotEndHandoff],
+            capture_anchor_kinds: self.wire_profile.default_capture_anchor_kinds().to_vec(),
             ..ActorSchedulerConfig::from_resource_profile(self.resource_profile.clone())
         }
     }

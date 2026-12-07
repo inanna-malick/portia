@@ -104,7 +104,8 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             if !self.config.capture_anchor_kinds.is_empty() {
                 turn_spec.capture_anchor_kinds = self.config.capture_anchor_kinds.clone();
             } else if turn_spec.capture_anchor_kinds.is_empty() {
-                turn_spec.capture_anchor_kinds = vec![ExoAnchorKind::CotEndHandoff];
+                turn_spec.capture_anchor_kinds =
+                    turn_spec.wire_profile.default_capture_anchor_kinds().to_vec();
             }
             turn_spec.states_safetensors_out = Some(bundle_paths.states_safetensors);
         }

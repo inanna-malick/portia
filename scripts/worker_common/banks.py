@@ -32,12 +32,14 @@ _GPT2_UNICODE_TO_BYTE: dict[str, int] = {
 
 
 class AnchorKind(StrEnum):
-    """Canonical `5` biological `ExoAnchorKind` discriminants (`ADR-03`, `D1`, `D2`)."""
+    """Canonical `7` biological `ExoAnchorKind` discriminants (`ADR-03`, `D1`, `D2`)."""
 
     TURN_OPEN_THINK = "turn_open_think"
     COT_MID_REALIZATION = "cot_mid_realization"
     COT_END_HANDOFF = "cot_end_handoff"
     CODE_FENCE_HINGE = "code_fence_hinge"
+    COMMAND_HEAD = "command_head"
+    SUBCOMMAND_HEAD = "subcommand_head"
     POST_PROBE_DIGEST = "post_probe_digest"
 
 

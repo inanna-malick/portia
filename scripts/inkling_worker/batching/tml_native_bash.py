@@ -9,12 +9,14 @@ support on stock checkpoints without `200_039..200_056` `Exo` ISA opcode patches
 from __future__ import annotations
 
 from collections import deque
+from copy import copy as _shallow_copy
 from dataclasses import dataclass
 from typing import Any
 
 import torch
 
 from worker_common.banks import AnchorKind, BASE_BANK
+from worker_common.tml_bash_loci import TmlBashCommandAnchorScanner, scan_tml_bash_command_loci
 from worker_common.utf8_stream import IncrementalUtf8Decoder
 
 TOK_H200K_BASH_NAME: int = 33_131
@@ -261,6 +263,12 @@ def build_tml_native_bash_span_records(
     return spans
 
 
+def _bind_emitted_anchor(cursor_anchor: Any, emitted_tid: int) -> Any:
+    bound = _shallow_copy(cursor_anchor)
+    bound.emitted_token_id = int(emitted_tid)
+    return bound
+
+
 def decode_tml_native_bash_turn(turn: Any):
     """Coroutine decoding post-thinking `tml_v0` assistant blocks for `_OptionCTurn`."""
     from ..engine import (
@@ -275,9 +283,12 @@ def decode_tml_native_bash_turn(turn: Any):
     turn.resolved_payload_bank = turn.eff_sb.resolve_bank_key(turn.chosen_branch.payload_bank)
     turn.hud_token_ids = []
     turn.injected_hud = None
-    want_hinge_anchor = turn.need_anchors and "code_fence_hinge" in turn.parsed_anchor_kinds
+    want_hinge_anchor = turn.need_anchors and AnchorKind.CODE_FENCE_HINGE.value in turn.parsed_anchor_kinds
+    want_cmd_anchor = turn.need_anchors and AnchorKind.COMMAND_HEAD.value in turn.parsed_anchor_kinds
+    want_subcmd_anchor = turn.need_anchors and AnchorKind.SUBCOMMAND_HEAD.value in turn.parsed_anchor_kinds
     recorded_hinge = False
     recorded_handoff_tid = False
+    scanned_first_bash_call = False
 
     max_budget = max(1, int(turn.chosen_branch.max_payload_tokens))
     plain_used = 0
@@ -292,6 +303,7 @@ def decode_tml_native_bash_turn(turn: Any):
         hdr_pieces: list[str] = []
         hdr_plain_count = 0
         closed_role_opener: int | None = None
+        opener_close_anchor: Any = None
 
         while plain_used < max_budget:
             allowed_openers = (
@@ -319,7 +331,13 @@ def decode_tml_native_bash_turn(turn: Any):
                 plain_used += 1
                 hdr_plain_count += 1
                 hdr_pieces.append(hdr_utf8.push_token_bytes(turn.eng._raw_token_bytes(tid), final=False))
-            want_anc_now = want_hinge_anchor and is_opener_close and not recorded_hinge
+            want_hinge_now = want_hinge_anchor and is_opener_close and not recorded_hinge
+            want_cmd_seed_now = (
+                (want_cmd_anchor or want_subcmd_anchor)
+                and tid == TOK_INVOKE_TOOL_JSON
+                and not scanned_first_bash_call
+            )
+            want_anc_now = want_hinge_now or want_cmd_seed_now
             step_res = yield BatchStepCursor(
                 slot=turn.slot,
                 token_id=tid,
@@ -332,9 +350,13 @@ def decode_tml_native_bash_turn(turn: Any):
                 anchor_named_spans=turn.anchor_named_spans if want_anc_now else None,
             )
             if want_anc_now:
-                recorded_hinge = True
-                if (packed := turn._pack_step_anchor(step_res)) is not None:
-                    turn.captured_anchors_by_kind["code_fence_hinge"] = packed
+                packed = turn._pack_step_anchor(step_res)
+                if want_hinge_now:
+                    recorded_hinge = True
+                    if packed is not None:
+                        turn.captured_anchors_by_kind[AnchorKind.CODE_FENCE_HINGE.value] = packed
+                if want_cmd_seed_now:
+                    opener_close_anchor = packed
             if is_opener_close:
                 closed_role_opener = tid
                 break
@@ -370,11 +392,19 @@ def decode_tml_native_bash_turn(turn: Any):
             break
 
         hdr_pieces.append(hdr_utf8.push_token_bytes(b"", final=True))
+        hdr_name = "".join(hdr_pieces)
         if closed_role_opener == TOK_CONTENT_TEXT:
             mode_text = f"{prefix_str}<|content_text|>"
+            cmd_scanner: TmlBashCommandAnchorScanner | None = None
         else:
-            mode_text = f"{prefix_str}{''.join(hdr_pieces)}<|content_invoke_tool_json|>"
+            mode_text = f"{prefix_str}{hdr_name}<|content_invoke_tool_json|>"
+            if (want_cmd_anchor or want_subcmd_anchor) and not scanned_first_bash_call and hdr_name == "bash":
+                scanned_first_bash_call = True
+                cmd_scanner = TmlBashCommandAnchorScanner()
+            else:
+                cmd_scanner = None
 
+        last_cursor_anchor = opener_close_anchor
         body_tids: list[int] = []
         body_utf8 = IncrementalUtf8Decoder()
         body_pieces: list[str] = []
@@ -396,8 +426,31 @@ def decode_tml_native_bash_turn(turn: Any):
                 break
             plain_used += 1
             body_tids.append(p_tid)
-            body_pieces.append(body_utf8.push_token_bytes(turn.eng._raw_token_bytes(p_tid), final=False))
-            yield BatchStepCursor(
+            raw_tok_bytes = turn.eng._raw_token_bytes(p_tid)
+            body_pieces.append(body_utf8.push_token_bytes(raw_tok_bytes, final=False))
+            want_body_anc = False
+            if cmd_scanner is not None:
+                hit_cmd, hit_sub = cmd_scanner.push_token_bytes(raw_tok_bytes)
+                if (
+                    hit_cmd
+                    and want_cmd_anchor
+                    and AnchorKind.COMMAND_HEAD.value not in turn.captured_anchors_by_kind
+                    and last_cursor_anchor is not None
+                ):
+                    turn.captured_anchors_by_kind[AnchorKind.COMMAND_HEAD.value] = _bind_emitted_anchor(
+                        last_cursor_anchor, p_tid
+                    )
+                if (
+                    hit_sub
+                    and want_subcmd_anchor
+                    and AnchorKind.SUBCOMMAND_HEAD.value not in turn.captured_anchors_by_kind
+                    and last_cursor_anchor is not None
+                ):
+                    turn.captured_anchors_by_kind[AnchorKind.SUBCOMMAND_HEAD.value] = _bind_emitted_anchor(
+                        last_cursor_anchor, p_tid
+                    )
+                want_body_anc = cmd_scanner.wants_live_cursor_capture(want_cmd_anchor, want_subcmd_anchor)
+            body_res = yield BatchStepCursor(
                 slot=turn.slot,
                 token_id=p_tid,
                 resolved_bank=turn.resolved_payload_bank,
@@ -405,7 +458,11 @@ def decode_tml_native_bash_turn(turn: Any):
                 sidecar_bank=turn.eff_sb,
                 clause_token_spans=turn.clause_spans,
                 clause_mass_acc=turn.clause_mass_acc,
+                anchor_site_steps=turn.anchor_site_steps if want_body_anc else None,
+                anchor_named_spans=turn.anchor_named_spans if want_body_anc else None,
             )
+            if want_body_anc and (packed_body := turn._pack_step_anchor(body_res)) is not None:
+                last_cursor_anchor = packed_body
 
         if not saw_end_msg and plain_used >= max_budget:
             # Allow one immediate natural `<|end_message|>` close check if model is ready to close;
@@ -515,25 +572,64 @@ def decode_tml_native_bash_guided_replay(turn: Any):
     if AnchorKind.COT_END_HANDOFF.value in turn.captured_anchors_by_kind:
         turn.captured_anchors_by_kind[AnchorKind.COT_END_HANDOFF.value].emitted_token_id = int(mode_tids[0])
 
-    want_hinge_anchor = turn.need_anchors and "code_fence_hinge" in turn.parsed_anchor_kinds
+    turn.payload_token_ids = list(turn._guided_payload_ids)
+    want_hinge_anchor = turn.need_anchors and AnchorKind.CODE_FENCE_HINGE.value in turn.parsed_anchor_kinds
+    want_cmd_anchor = turn.need_anchors and AnchorKind.COMMAND_HEAD.value in turn.parsed_anchor_kinds
+    want_subcmd_anchor = turn.need_anchors and AnchorKind.SUBCOMMAND_HEAD.value in turn.parsed_anchor_kinds
+
+    cmd_idx: int | None = None
+    sub_idx: int | None = None
+    if (want_cmd_anchor or want_subcmd_anchor) and turn.payload_token_ids:
+        loci = scan_tml_bash_command_loci(turn.eng._raw_token_bytes(t) for t in turn.payload_token_ids)
+        if want_cmd_anchor and loci.command_head is not None:
+            cmd_idx = int(loci.command_head.token_index)
+        if want_subcmd_anchor and loci.subcommand_head is not None:
+            sub_idx = int(loci.subcommand_head.token_index)
+
+    need_mode_for_cmd = cmd_idx == 0
     _, anc_mode = yield from turn._forward_chunk_on_slot(
         turn.resolved_orient_bank,
         mode_tids,
-        want_anchor=want_hinge_anchor,
+        want_anchor=(want_hinge_anchor or need_mode_for_cmd),
     )
     if want_hinge_anchor and anc_mode is not None:
-        turn.captured_anchors_by_kind["code_fence_hinge"] = anc_mode
+        turn.captured_anchors_by_kind[AnchorKind.CODE_FENCE_HINGE.value] = anc_mode
+    if need_mode_for_cmd and anc_mode is not None:
+        turn.captured_anchors_by_kind[AnchorKind.COMMAND_HEAD.value] = _bind_emitted_anchor(
+            anc_mode, turn.payload_token_ids[0]
+        )
 
     turn.resolved_payload_bank = turn.eff_sb.resolve_bank_key(turn.chosen_branch.payload_bank)
     turn.hud_token_ids = []
     turn.injected_hud = None
-    turn.payload_token_ids = list(turn._guided_payload_ids)
     if turn.payload_token_ids:
-        yield from turn._forward_chunk_on_slot(
-            turn.resolved_payload_bank,
-            turn.payload_token_ids,
-            want_anchor=False,
-        )
+        cursor_targets: dict[int, list[tuple[str, int]]] = {}
+        if cmd_idx is not None and cmd_idx >= 1:
+            cursor_targets.setdefault(cmd_idx - 1, []).append(
+                (AnchorKind.COMMAND_HEAD.value, int(turn.payload_token_ids[cmd_idx]))
+            )
+        if sub_idx is not None and sub_idx >= 1:
+            cursor_targets.setdefault(sub_idx - 1, []).append(
+                (AnchorKind.SUBCOMMAND_HEAD.value, int(turn.payload_token_ids[sub_idx]))
+            )
+        cur_start = 0
+        for cursor_pos in sorted(cursor_targets):
+            chunk = turn.payload_token_ids[cur_start : cursor_pos + 1]
+            _, anc_cur = yield from turn._forward_chunk_on_slot(
+                turn.resolved_payload_bank,
+                chunk,
+                want_anchor=True,
+            )
+            if anc_cur is not None:
+                for kind_key, emitted_tid in cursor_targets[cursor_pos]:
+                    turn.captured_anchors_by_kind[kind_key] = _bind_emitted_anchor(anc_cur, emitted_tid)
+            cur_start = cursor_pos + 1
+        if cur_start < len(turn.payload_token_ids):
+            yield from turn._forward_chunk_on_slot(
+                turn.resolved_payload_bank,
+                turn.payload_token_ids[cur_start:],
+                want_anchor=False,
+            )
     yield from turn._forward_chunk_on_slot(
         BASE_BANK,
         [TOK_END_MESSAGE, TOK_MODEL_END_SAMPLING],
@@ -596,6 +692,11 @@ def decode_tml_native_bash_siblings(turn: Any) -> None:
     truncated: list[bool] = [False for _ in range(k_sibs)]
     recorded_handoff: list[bool] = [False for _ in range(k_sibs)]
     recorded_hinge: list[bool] = [False for _ in range(k_sibs)]
+    want_cmd_sib = turn.need_anchors and AnchorKind.COMMAND_HEAD.value in turn.parsed_anchor_kinds
+    want_subcmd_sib = turn.need_anchors and AnchorKind.SUBCOMMAND_HEAD.value in turn.parsed_anchor_kinds
+    scanned_bash_sib: list[bool] = [False for _ in range(k_sibs)]
+    cmd_scanners: list[TmlBashCommandAnchorScanner | None] = [None for _ in range(k_sibs)]
+    last_cursor_anc_sib: list[Any] = [None for _ in range(k_sibs)]
     pending_queue: list[deque[tuple[int, str, bool]]] = [deque() for _ in range(k_sibs)]
 
     while True:
@@ -607,6 +708,7 @@ def decode_tml_native_bash_siblings(turn: Any) -> None:
         step_tids: list[int] = []
         step_banks: list[str] = []
         step_anc: list[bool] = []
+        step_anc_roles: list[str] = []
 
         for k in active:
             if pending_queue[k]:
@@ -615,6 +717,7 @@ def decode_tml_native_bash_siblings(turn: Any) -> None:
                 step_tids.append(q_tid)
                 step_banks.append(q_bank)
                 step_anc.append(q_anc)
+                step_anc_roles.append("")
                 if not pending_queue[k] and phase[k] == "closing":
                     phase[k] = "done"
                 continue
@@ -639,6 +742,7 @@ def decode_tml_native_bash_siblings(turn: Any) -> None:
                     step_tids.append(TOK_INVOKE_TOOL_JSON)
                     step_banks.append(turn.resolved_orient_bank)
                     step_anc.append(False)
+                    step_anc_roles.append("")
                     pending_queue[k].append((TOK_END_MESSAGE, BASE_BANK, False))
                     pending_queue[k].append((TOK_MODEL_END_SAMPLING, BASE_BANK, False))
                     continue
@@ -664,28 +768,45 @@ def decode_tml_native_bash_siblings(turn: Any) -> None:
                         turn.captured_anchors_per_sib[k][AnchorKind.COT_END_HANDOFF.value].emitted_token_id = int(tid)
                 cur_mode_tids[k].append(tid)
                 is_close = tid in (TOK_CONTENT_TEXT, TOK_INVOKE_TOOL_JSON)
+                want_hinge_k = turn.want_hinge_anchor and is_close and not recorded_hinge[k]
+                want_seed_k = False
                 if not is_close:
                     plain_used[k] += 1
                     hdr_plain_count[k] += 1
                     hdr_pieces[k].append(hdr_utf8s[k].push_token_bytes(turn.eng._raw_token_bytes(tid), final=False))
                 else:
                     hdr_pieces[k].append(hdr_utf8s[k].push_token_bytes(b"", final=True))
+                    hdr_name_k = "".join(hdr_pieces[k])
                     cur_mode_text[k] = (
                         f"{prefix_str}<|content_text|>"
                         if tid == TOK_CONTENT_TEXT
-                        else f"{prefix_str}{''.join(hdr_pieces[k])}<|content_invoke_tool_json|>"
+                        else f"{prefix_str}{hdr_name_k}<|content_invoke_tool_json|>"
                     )
+                    if (
+                        tid == TOK_INVOKE_TOOL_JSON
+                        and (want_cmd_sib or want_subcmd_sib)
+                        and not scanned_bash_sib[k]
+                        and hdr_name_k == "bash"
+                    ):
+                        scanned_bash_sib[k] = True
+                        cmd_scanners[k] = TmlBashCommandAnchorScanner()
+                        want_seed_k = True
+                    else:
+                        cmd_scanners[k] = None
+                    last_cursor_anc_sib[k] = None
                     body_tids[k] = []
                     body_utf8s[k] = IncrementalUtf8Decoder()
                     body_pieces[k] = []
                     phase[k] = "inside_content"
-                want_anc_k = turn.want_hinge_anchor and is_close and not recorded_hinge[k]
-                if want_anc_k:
+                if want_hinge_k:
                     recorded_hinge[k] = True
+                want_anc_k = want_hinge_k or want_seed_k
+                role_k = "both_hinge_and_cursor" if (want_hinge_k and want_seed_k) else ("hinge" if want_hinge_k else ("cursor" if want_seed_k else ""))
                 step_sibs.append(k)
                 step_tids.append(tid)
                 step_banks.append(turn.resolved_orient_bank)
                 step_anc.append(want_anc_k)
+                step_anc_roles.append(role_k)
 
             elif phase[k] == "inside_content":
                 if plain_used[k] >= max_budgets[k]:
@@ -705,6 +826,7 @@ def decode_tml_native_bash_siblings(turn: Any) -> None:
                     step_tids.append(TOK_END_MESSAGE)
                     step_banks.append(BASE_BANK)
                     step_anc.append(False)
+                    step_anc_roles.append("")
                     pending_queue[k].append((TOK_MODEL_END_SAMPLING, BASE_BANK, False))
                     continue
 
@@ -729,19 +851,46 @@ def decode_tml_native_bash_siblings(turn: Any) -> None:
                             closed_with_end_msg=True,
                         )
                     )
+                    cmd_scanners[k] = None
                     phase[k] = "boundary"
                     step_sibs.append(k)
                     step_tids.append(TOK_END_MESSAGE)
                     step_banks.append(BASE_BANK)
                     step_anc.append(False)
+                    step_anc_roles.append("")
                 else:
                     plain_used[k] += 1
                     body_tids[k].append(p_tid)
-                    body_pieces[k].append(body_utf8s[k].push_token_bytes(turn.eng._raw_token_bytes(p_tid), final=False))
+                    raw_b_k = turn.eng._raw_token_bytes(p_tid)
+                    body_pieces[k].append(body_utf8s[k].push_token_bytes(raw_b_k, final=False))
+                    want_body_k = False
+                    sc_k = cmd_scanners[k]
+                    if sc_k is not None:
+                        hit_c_k, hit_s_k = sc_k.push_token_bytes(raw_b_k)
+                        if (
+                            hit_c_k
+                            and want_cmd_sib
+                            and AnchorKind.COMMAND_HEAD.value not in turn.captured_anchors_per_sib[k]
+                            and last_cursor_anc_sib[k] is not None
+                        ):
+                            turn.captured_anchors_per_sib[k][AnchorKind.COMMAND_HEAD.value] = _bind_emitted_anchor(
+                                last_cursor_anc_sib[k], p_tid
+                            )
+                        if (
+                            hit_s_k
+                            and want_subcmd_sib
+                            and AnchorKind.SUBCOMMAND_HEAD.value not in turn.captured_anchors_per_sib[k]
+                            and last_cursor_anc_sib[k] is not None
+                        ):
+                            turn.captured_anchors_per_sib[k][AnchorKind.SUBCOMMAND_HEAD.value] = _bind_emitted_anchor(
+                                last_cursor_anc_sib[k], p_tid
+                            )
+                        want_body_k = sc_k.wants_live_cursor_capture(want_cmd_sib, want_subcmd_sib)
                     step_sibs.append(k)
                     step_tids.append(p_tid)
                     step_banks.append(turn.resolved_payload_banks[k])
-                    step_anc.append(False)
+                    step_anc.append(want_body_k)
+                    step_anc_roles.append("cursor" if want_body_k else "")
 
             elif phase[k] == "boundary":
                 b_tid = _sample_plain_or_preserved_tokens(
@@ -760,6 +909,7 @@ def decode_tml_native_bash_siblings(turn: Any) -> None:
                     step_tids.append(TOK_MODEL_END_SAMPLING)
                     step_banks.append(BASE_BANK)
                     step_anc.append(False)
+                    step_anc_roles.append("")
                 elif plain_used[k] >= max_budgets[k] or len(blocks_per_sib[k]) >= TML_NATIVE_BASH_MAX_BLOCKS:
                     truncated[k] = True
                     phase[k] = "done"
@@ -767,6 +917,7 @@ def decode_tml_native_bash_siblings(turn: Any) -> None:
                     step_tids.append(TOK_MODEL_END_SAMPLING)
                     step_banks.append(BASE_BANK)
                     step_anc.append(False)
+                    step_anc_roles.append("")
                 else:
                     cur_mode_tids[k] = [TOK_MESSAGE_MODEL]
                     hdr_plain_count[k] = 0
@@ -777,6 +928,7 @@ def decode_tml_native_bash_siblings(turn: Any) -> None:
                     step_tids.append(TOK_MESSAGE_MODEL)
                     step_banks.append(turn.resolved_orient_bank)
                     step_anc.append(False)
+                    step_anc_roles.append("")
 
         if not step_sibs:
             break
@@ -788,7 +940,11 @@ def decode_tml_native_bash_siblings(turn: Any) -> None:
         )
         for local_i, sib_k in enumerate(step_sibs):
             if step_anc[local_i] and anc_list[local_i] is not None:
-                turn.captured_anchors_per_sib[sib_k][AnchorKind.CODE_FENCE_HINGE.value] = anc_list[local_i]
+                role_i = step_anc_roles[local_i]
+                if role_i in ("hinge", "both_hinge_and_cursor"):
+                    turn.captured_anchors_per_sib[sib_k][AnchorKind.CODE_FENCE_HINGE.value] = anc_list[local_i]
+                if role_i in ("cursor", "both_hinge_and_cursor"):
+                    last_cursor_anc_sib[sib_k] = anc_list[local_i]
 
     turn.tml_post_think_blocks_per_sib = blocks_per_sib
     turn.payload_tokens_per_sib = [[t for blk in blocks_per_sib[k] for t in blk.body_token_ids] for k in range(k_sibs)]

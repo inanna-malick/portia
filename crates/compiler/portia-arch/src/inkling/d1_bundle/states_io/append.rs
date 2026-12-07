@@ -230,6 +230,87 @@ pub fn append_d1_states_safetensors(
         )?;
     }
 
+    let decode_cap_rows_bf16 =
+        |view_opt: Option<&TensorView<'_>>| -> Result<Vec<bf16>, InklingCompilerError> {
+            let Some(v) = view_opt else {
+                return Ok(Vec::new());
+            };
+            match v.dtype() {
+                Dtype::BF16 => {
+                    let mut out = Vec::with_capacity(v.data().len() / 2);
+                    for c in v.data().chunks_exact(2) {
+                        let val = bf16::from_bits(u16::from_le_bytes([c[0], c[1]]));
+                        if !val.to_f32().is_finite() {
+                            return Err(InklingCompilerError::NonFinite {
+                                context: "append_d1_states::d1_captured_lm_head_rows",
+                            });
+                        }
+                        out.push(val);
+                    }
+                    Ok(out)
+                }
+                Dtype::F32 => {
+                    let mut out = Vec::with_capacity(v.data().len() / 4);
+                    for c in v.data().chunks_exact(4) {
+                        let val = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                        if !val.is_finite() {
+                            return Err(InklingCompilerError::NonFinite {
+                                context: "append_d1_states::d1_captured_lm_head_rows",
+                            });
+                        }
+                        out.push(bf16::from_f32(val));
+                    }
+                    Ok(out)
+                }
+                other => Err(bundle_io_err(
+                    dest,
+                    format!("unsupported d1_captured_lm_head_rows dtype {other:?}"),
+                )),
+            }
+        };
+
+    let old_cap_ids = old
+        .as_ref()
+        .map_or(&[][..], |v| v.captured_lm_head_token_ids.as_slice());
+    let old_cap_rows =
+        decode_cap_rows_bf16(old.as_ref().and_then(|v| v.captured_lm_head_rows.as_ref()))?;
+    let new_cap_ids = new.captured_lm_head_token_ids.as_slice();
+    let new_cap_rows = decode_cap_rows_bf16(new.captured_lm_head_rows.as_ref())?;
+    if !old_cap_ids.is_empty() || !new_cap_ids.is_empty() {
+        let mut by_tid: BTreeMap<i32, &[bf16]> = BTreeMap::new();
+        for (idx, &tid) in old_cap_ids.iter().enumerate() {
+            let s = idx * hidden;
+            by_tid.insert(tid, &old_cap_rows[s..s + hidden]);
+        }
+        for (idx, &tid) in new_cap_ids.iter().enumerate() {
+            let s = idx * hidden;
+            by_tid
+                .entry(tid)
+                .or_insert(&new_cap_rows[s..s + hidden]);
+        }
+        let u_total = by_tid.len();
+        let mut id_bytes = Vec::with_capacity(u_total * 4);
+        let mut row_bytes = Vec::with_capacity(u_total * hidden * 2);
+        for (tid, row) in by_tid {
+            id_bytes.extend_from_slice(&tid.to_le_bytes());
+            for &v in row {
+                row_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        tensors.push((
+            "d1_captured_lm_head_token_ids",
+            Dtype::I32,
+            vec![u_total],
+            std::borrow::Cow::Owned(id_bytes),
+        ));
+        tensors.push((
+            "d1_captured_lm_head_rows",
+            Dtype::BF16,
+            vec![u_total, hidden],
+            std::borrow::Cow::Owned(row_bytes),
+        ));
+    }
+
     let visits = new
         .site_visits
         .iter()

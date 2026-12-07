@@ -116,6 +116,13 @@ fn compute_append_request_digest_sha256(req: &D1AppendBundleRequest) -> String {
                 h.update([u8::from(b)]);
             }
         }
+        h.update((st.captured_lm_head_token_ids.len() as u64).to_le_bytes());
+        for &tid in &st.captured_lm_head_token_ids {
+            h.update(tid.to_le_bytes());
+        }
+        for &v in &st.captured_lm_head_rows_bf16 {
+            h.update(v.to_le_bytes());
+        }
     } else {
         h.update([0xFFu8]);
     }

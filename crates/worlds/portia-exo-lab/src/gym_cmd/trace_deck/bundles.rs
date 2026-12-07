@@ -24,6 +24,37 @@ pub fn episode_staging_bundle_dir(root_bundle_dir: &Path, episode_id: &str) -> P
     root_bundle_dir.join(".episodes_staging").join(safe_slug)
 }
 
+/// Compute the exact number of D1 anchor rows persisted across `turn_records` under `anchor_kinds`
+/// (falling back to each turn's `wire_profile.default_capture_anchor_kinds()` when `anchor_kinds` is empty).
+#[must_use]
+pub fn expected_d1_anchor_count_for_turn_records(
+    turn_records: &[ActorTurnStreamRecord],
+    anchor_kinds: &[ExoAnchorKind],
+) -> usize {
+    turn_records
+        .iter()
+        .map(|rec| {
+            let rec_kinds_len = if anchor_kinds.is_empty() {
+                rec.wire_profile.default_capture_anchor_kinds().len()
+            } else {
+                anchor_kinds.len()
+            }
+            .max(1);
+            if let Some(tel) = rec
+                .anchor_telemetry
+                .as_ref()
+                .filter(|t| !t.captured_anchor_kinds.is_empty())
+            {
+                tel.captured_anchor_kinds.len()
+            } else if rec.visit41_anchor_id.is_some() {
+                rec_kinds_len
+            } else {
+                1
+            }
+        })
+        .sum()
+}
+
 /// Remove an episode's temporary staging directory and best-effort prune `<root>/.episodes_staging`
 /// once the last concurrent episode finishes (`std::fs::remove_dir` is a no-op if non-empty).
 pub fn cleanup_episode_staging_bundle_dir(staging_dir: &Path) {
@@ -56,12 +87,13 @@ pub fn finalize_and_merge_staged_episode_d1_bundle(
     ),
     GymError,
 > {
-    let eff_kinds = if anchor_kinds.is_empty() {
-        &[ExoAnchorKind::CotEndHandoff][..]
-    } else {
-        anchor_kinds
+    let resolve_rec_default_kinds = |rec: &ActorTurnStreamRecord| -> &[ExoAnchorKind] {
+        if anchor_kinds.is_empty() {
+            rec.wire_profile.default_capture_anchor_kinds()
+        } else {
+            anchor_kinds
+        }
     };
-    let eff_kinds_len = eff_kinds.len().max(1);
 
     // B12: If `root_bundle_dir`'s active generation ALREADY contains published `PrimaryEpisode`
     // rows for `episode_id` (e.g. retry after `current` switched before compatibility-copy refresh
@@ -80,6 +112,7 @@ pub fn finalize_and_merge_staged_episode_d1_bundle(
                 ep_rows.sort_by_key(|r| r.anchor_id);
                 let mut local_ids: Vec<i64> = Vec::new();
                 for (idx, rec) in turn_records.iter().enumerate() {
+                    let rec_kinds_len = resolve_rec_default_kinds(rec).len().max(1);
                     if let Some(tel) = rec
                         .anchor_telemetry
                         .as_ref()
@@ -94,7 +127,7 @@ pub fn finalize_and_merge_staged_episode_d1_bundle(
                             }
                         }
                     } else if let Some(base) = rec.visit41_anchor_id {
-                        for k_off in 0..eff_kinds_len {
+                        for k_off in 0..rec_kinds_len {
                             local_ids.push(base.saturating_add(i64::try_from(k_off).unwrap_or(0)));
                         }
                     } else if let Ok(aid) = i64::try_from(idx) {
@@ -134,22 +167,8 @@ pub fn finalize_and_merge_staged_episode_d1_bundle(
         }
     }
 
-    let expected_staged_anchors: usize = turn_records
-        .iter()
-        .map(|rec| {
-            if let Some(tel) = rec
-                .anchor_telemetry
-                .as_ref()
-                .filter(|t| !t.captured_anchor_kinds.is_empty())
-            {
-                tel.captured_anchor_kinds.len()
-            } else if rec.visit41_anchor_id.is_some() {
-                eff_kinds_len
-            } else {
-                1
-            }
-        })
-        .sum();
+    let expected_staged_anchors =
+        expected_d1_anchor_count_for_turn_records(turn_records, anchor_kinds);
 
     let staging_paths = ParquetSafetensorsBundlePaths::from_bundle_dir(staging_dir);
     truncate_d1_states_safetensors_to_anchors(
@@ -243,13 +262,15 @@ pub fn write_episode_anchors_parquet(
     episode_passed: Option<bool>,
 ) -> Result<PathBuf, GymError> {
     let repo_slug = portia_core::exo::RepoSlug::infer_from_task_id(task_id);
-    let effective_kinds = if anchor_kinds.is_empty() {
-        &[ExoAnchorKind::CotEndHandoff][..]
-    } else {
-        anchor_kinds
+    let resolve_rec_kinds = |rec: &ActorTurnStreamRecord| -> &[ExoAnchorKind] {
+        if anchor_kinds.is_empty() {
+            rec.wire_profile.default_capture_anchor_kinds()
+        } else {
+            anchor_kinds
+        }
     };
 
-    let mut anchors = Vec::with_capacity(turn_records.len() * effective_kinds.len());
+    let mut anchors = Vec::with_capacity(turn_records.len() * anchor_kinds.len().max(1));
     let mut expert_fires = Vec::new();
     let mut attn_spans = Vec::new();
     for (idx, rec) in turn_records.iter().enumerate() {
@@ -312,6 +333,7 @@ pub fn write_episode_anchors_parquet(
             None
         };
 
+        let effective_kinds = resolve_rec_kinds(rec);
         let tel_opt = rec.anchor_telemetry.as_ref();
         let kinds: &[ExoAnchorKind] =
             if let Some(tel) = tel_opt.filter(|t| !t.captured_anchor_kinds.is_empty()) {

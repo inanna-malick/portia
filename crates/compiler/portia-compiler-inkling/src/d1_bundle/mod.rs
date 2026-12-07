@@ -70,12 +70,14 @@ pub const D1_PAD_EXPERT_ID_U8: u8 = 255;
 /// Canonical `arm` values accepted in `anchors.parquet`.
 pub const D1_VALID_ARMS: [&str; 4] = ["stock", "sham", "patch", "exomonad"];
 
-/// Canonical `anchor_kind` values accepted in `anchors.parquet` (5 decision hinges + 3 Phenomenon Vault kinds).
-pub const D1_ALL_BUNDLE_ANCHOR_KINDS: [&str; 8] = [
+/// Canonical `anchor_kind` values accepted in `anchors.parquet` (7 decision hinges + 3 Phenomenon Vault kinds).
+pub const D1_ALL_BUNDLE_ANCHOR_KINDS: [&str; 10] = [
     "turn_open_think",
     "cot_mid_realization",
     "cot_end_handoff",
     "code_fence_hinge",
+    "command_head",
+    "subcommand_head",
     "post_probe_digest",
     "opcode_cursor",
     "k_div_pre_cursor",

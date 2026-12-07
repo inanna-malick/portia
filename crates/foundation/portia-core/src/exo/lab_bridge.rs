@@ -229,16 +229,20 @@ pub enum ExoAnchorKind {
     CotMidRealization,
     CotEndHandoff,
     CodeFenceHinge,
+    CommandHead,
+    SubcommandHead,
     #[serde(alias = "post_probe_turn")]
     PostProbeDigest,
 }
 
 impl ExoAnchorKind {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::TurnOpenThink,
         Self::CotMidRealization,
         Self::CotEndHandoff,
         Self::CodeFenceHinge,
+        Self::CommandHead,
+        Self::SubcommandHead,
         Self::PostProbeDigest,
     ];
 
@@ -249,6 +253,8 @@ impl ExoAnchorKind {
             Self::CotMidRealization => "cot_mid_realization",
             Self::CotEndHandoff => "cot_end_handoff",
             Self::CodeFenceHinge => "code_fence_hinge",
+            Self::CommandHead => "command_head",
+            Self::SubcommandHead => "subcommand_head",
             Self::PostProbeDigest => "post_probe_digest",
         }
     }
@@ -269,6 +275,8 @@ impl std::str::FromStr for ExoAnchorKind {
             "cot_mid_realization" => Ok(Self::CotMidRealization),
             "cot_end_handoff" => Ok(Self::CotEndHandoff),
             "code_fence_hinge" => Ok(Self::CodeFenceHinge),
+            "command_head" => Ok(Self::CommandHead),
+            "subcommand_head" => Ok(Self::SubcommandHead),
             "post_probe_digest" | "post_probe_turn" => Ok(Self::PostProbeDigest),
             _ => Err(CoreProtocolError::BoundaryViolation(format!(
                 "invalid ExoAnchorKind {raw:?}"
@@ -327,8 +335,8 @@ impl fmt::Display for D1ExperimentArm {
     }
 }
 
-/// Complete `8`-variant `D1` bundle & Phenomenon Vault anchor taxonomy, encoding the exact
-/// `5 ⊂ 8` domain subtype relationship (`Hinge(ExoAnchorKind)` vs. `OpcodeCursor`, `KDivPreCursor`, & `KDiv`).
+/// Complete `10`-variant `D1` bundle & Phenomenon Vault anchor taxonomy, encoding the exact
+/// `7 ⊂ 10` domain subtype relationship (`Hinge(ExoAnchorKind)` vs. `OpcodeCursor`, `KDivPreCursor`, & `KDiv`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum D1AnchorKind {
     Hinge(ExoAnchorKind),
@@ -338,11 +346,13 @@ pub enum D1AnchorKind {
 }
 
 impl D1AnchorKind {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 10] = [
         Self::Hinge(ExoAnchorKind::TurnOpenThink),
         Self::Hinge(ExoAnchorKind::CotMidRealization),
         Self::Hinge(ExoAnchorKind::CotEndHandoff),
         Self::Hinge(ExoAnchorKind::CodeFenceHinge),
+        Self::Hinge(ExoAnchorKind::CommandHead),
+        Self::Hinge(ExoAnchorKind::SubcommandHead),
         Self::Hinge(ExoAnchorKind::PostProbeDigest),
         Self::OpcodeCursor,
         Self::KDivPreCursor,
@@ -386,6 +396,8 @@ impl std::str::FromStr for D1AnchorKind {
             "cot_mid_realization" => Ok(Self::Hinge(ExoAnchorKind::CotMidRealization)),
             "cot_end_handoff" => Ok(Self::Hinge(ExoAnchorKind::CotEndHandoff)),
             "code_fence_hinge" => Ok(Self::Hinge(ExoAnchorKind::CodeFenceHinge)),
+            "command_head" => Ok(Self::Hinge(ExoAnchorKind::CommandHead)),
+            "subcommand_head" => Ok(Self::Hinge(ExoAnchorKind::SubcommandHead)),
             "post_probe_digest" | "post_probe_turn" => {
                 Ok(Self::Hinge(ExoAnchorKind::PostProbeDigest))
             }

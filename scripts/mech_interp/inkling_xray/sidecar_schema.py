@@ -23,6 +23,7 @@ REQUIRED_VISIT48_TENSOR_NAMES: tuple[str, ...] = (
 OPTIONAL_VISIT48_TENSOR_NAMES: tuple[str, ...] = (
     "l23_clause_attn", "msg_gate_loop3", "msg_beta23", "outlier_rms_topk_coords",
     "outlier_rms_topk_traj", "sidecar_norm_48", "sidecar_atp_48", "unforced_token_mask",
+    "d1_captured_lm_head_token_ids", "d1_captured_lm_head_rows",
 )
 
 D1_DERIVED_VISIT48_TENSOR_NAMES: tuple[str, ...] = (
@@ -33,6 +34,7 @@ D1_DERIVED_VISIT48_TENSOR_NAMES: tuple[str, ...] = (
 _ANCHOR_KIND_SHORT_LABELS: dict[str, str] = {
     "turn_open_think": "open", "cot_mid_realization": "mid", "cot_end_handoff": "end",
     "code_fence_hinge": "code", "post_probe_digest": "post", "post_probe_turn": "post",
+    "command_head": "cmd", "subcommand_head": "subcmd",
     "opcode_cursor": "opcur", "k_div_pre_cursor": "kpre", "k_div": "kdiv",
 }
 
@@ -367,6 +369,10 @@ def load_visit48_from_d1_bundle(
         else:
             z_pre_mlp_48 = hidden_48.clone()
             z_source = "approximated_from_hidden_48"
+        if ("d1_captured_lm_head_token_ids" in st_keys) != ("d1_captured_lm_head_rows" in st_keys):
+            raise ValueError(f"states.safetensors in {root} must pair d1_captured_lm_head_token_ids and d1_captured_lm_head_rows")
+        cap_lm_tids = sf.get_tensor("d1_captured_lm_head_token_ids").to(torch.int32) if "d1_captured_lm_head_token_ids" in st_keys else None
+        cap_lm_rows = sf.get_tensor("d1_captured_lm_head_rows").float() if "d1_captured_lm_head_rows" in st_keys else None
 
     d_hidden = int(hidden_48.shape[-1])
     step_to_row = {s: idx for idx, s in enumerate(visit_steps)}
@@ -426,8 +432,8 @@ def load_visit48_from_d1_bundle(
         and "vocab.special_token_ids" in sk_tensors
     ):
         final_norm_w = sk_tensors["model.norm.weight"].float()
-        spec_lm_w = sk_tensors["vocab.special_lm_head_rows"].float()
-        spec_tids = sk_tensors["vocab.special_token_ids"].to(torch.int32)
+        spec_lm_w = sk_tensors["vocab.special_lm_head_rows"].float().clone()
+        spec_tids = sk_tensors["vocab.special_token_ids"].to(torch.int32).clone()
         if (
             any(int(t) < INKLING_NATURAL_VOCAB_LIMIT for t in token_ids)
             and "vocab.lexical_lm_head_rows" in sk_tensors
@@ -440,6 +446,23 @@ def load_visit48_from_d1_bundle(
             if keep_lex:
                 spec_lm_w = torch.cat([spec_lm_w, lex_w[keep_lex]], dim=0)
                 spec_tids = torch.cat([spec_tids, lex_ids[keep_lex]], dim=0)
+        if cap_lm_tids is not None and cap_lm_rows is not None and int(cap_lm_tids.numel()) > 0:
+            if cap_lm_tids.ndim != 1 or tuple(cap_lm_rows.shape) != (int(cap_lm_tids.numel()), d_hidden):
+                raise ValueError(f"Invalid d1_captured_lm_head shapes {tuple(cap_lm_tids.shape)} / {tuple(cap_lm_rows.shape)}")
+            slot_by_tid = {int(t): idx for idx, t in enumerate(spec_tids.tolist())}
+            extra_ids: list[int] = []
+            extra_rows: list[torch.Tensor] = []
+            for c_i, raw_ctid in enumerate(cap_lm_tids.tolist()):
+                ctid = int(raw_ctid)
+                if ctid in slot_by_tid:
+                    spec_lm_w[slot_by_tid[ctid]] = cap_lm_rows[c_i]
+                else:
+                    slot_by_tid[ctid] = len(slot_by_tid)
+                    extra_ids.append(ctid)
+                    extra_rows.append(cap_lm_rows[c_i])
+            if extra_ids:
+                spec_tids = torch.cat([spec_tids, torch.tensor(extra_ids, dtype=torch.int32)], dim=0)
+                spec_lm_w = torch.cat([spec_lm_w, torch.stack(extra_rows, dim=0)], dim=0)
         k_eff = min(k_coda, int(spec_lm_w.shape[0]))
         h_normed_all = _apply_rmsnorm(hidden_48, final_norm_w)
         raw_logits_all = torch.matmul(h_normed_all, spec_lm_w.T)
@@ -460,7 +483,12 @@ def load_visit48_from_d1_bundle(
                 if row.get("emitted_token_id") is not None
                 else CHANNEL_ISA_TOKEN_IDS.get(str(row.get("channel") or "").strip().lower(), token_ids[col_i])
             )
-            tgt_slot = spec_tid_map.get(int(ch_tid), int(top_pos[-1, col_i, 0].item()))
+            if int(ch_tid) not in spec_tid_map:
+                raise ValueError(
+                    f"Anchor {row.get('anchor_id', col_i)} emitted_token_id={int(ch_tid)} absent from "
+                    "inkling_skeleton and d1_captured_lm_head_token_ids; refusing silent top-1 fallback"
+                )
+            tgt_slot = spec_tid_map[int(ch_tid)]
             comp_mask = torch.ones((int(spec_lm_w.shape[0]),), dtype=torch.bool)
             comp_mask[tgt_slot] = False
             comp_logits_v = (
@@ -787,17 +815,15 @@ def load_visit48_from_d1_bundle(
     if global_gqa_span_attn is not None:
         tensors["global_gqa_span_attn"] = global_gqa_span_attn
         tensors["global_gqa_span_observed"] = global_gqa_span_observed
+    if cap_lm_tids is not None and cap_lm_rows is not None:
+        tensors["d1_captured_lm_head_token_ids"] = cap_lm_tids
+        tensors["d1_captured_lm_head_rows"] = cap_lm_rows.to(torch.bfloat16)
 
     for t_name, t_val in tensors.items():
         if not torch.isfinite(t_val.float()).all():
             raise ValueError(f"Non-finite values encountered in reconstructed D1 tensor {t_name!r}")
 
-    _validate_visit48_bundle_shapes(
-        tensors,
-        token_ids=token_ids,
-        token_pieces=token_pieces,
-        visit_steps=visit_steps,
-    )
+    _validate_visit48_bundle_shapes(tensors, token_ids=token_ids, token_pieces=token_pieces, visit_steps=visit_steps)
 
     model_id = str(st_meta.get("model_id", "thinkingmachines/Inkling-2-Mini"))
     from .provenance import manifest_identity
@@ -859,13 +885,8 @@ def load_visit48_sidecar(
 
     if isinstance(path, (BundlePaths, VerifiedBundleGeneration)):
         return load_visit48_from_d1_bundle(
-            path,
-            anchor_ids=anchor_ids,
-            episode_id=episode_id,
-            turn_id=turn_id,
-            top_k_coda=top_k_coda,
-            skeleton_path=skeleton_path,
-            require_skeleton=require_skeleton,
+            path, anchor_ids=anchor_ids, episode_id=episode_id, turn_id=turn_id,
+            top_k_coda=top_k_coda, skeleton_path=skeleton_path, require_skeleton=require_skeleton,
         )
 
     sidecar_path = Path(path)
@@ -876,13 +897,8 @@ def load_visit48_sidecar(
             or (sidecar_path / GENERATION_MANIFEST_FILENAME).is_file()
         ):
             return load_visit48_from_d1_bundle(
-                sidecar_path,
-                anchor_ids=anchor_ids,
-                episode_id=episode_id,
-                turn_id=turn_id,
-                top_k_coda=top_k_coda,
-                skeleton_path=skeleton_path,
-                require_skeleton=require_skeleton,
+                sidecar_path, anchor_ids=anchor_ids, episode_id=episode_id, turn_id=turn_id,
+                top_k_coda=top_k_coda, skeleton_path=skeleton_path, require_skeleton=require_skeleton,
             )
         raise FileNotFoundError(
             f"Directory {sidecar_path} does not contain both anchors.parquet and states.safetensors"
@@ -893,13 +909,8 @@ def load_visit48_sidecar(
 
     if sidecar_path.name == "anchors.parquet":
         return load_visit48_from_d1_bundle(
-            sidecar_path.parent,
-            anchor_ids=anchor_ids,
-            episode_id=episode_id,
-            turn_id=turn_id,
-            top_k_coda=top_k_coda,
-            skeleton_path=skeleton_path,
-            require_skeleton=require_skeleton,
+            sidecar_path.parent, anchor_ids=anchor_ids, episode_id=episode_id, turn_id=turn_id,
+            top_k_coda=top_k_coda, skeleton_path=skeleton_path, require_skeleton=require_skeleton,
         )
 
     tensors: dict[str, Any] = {}

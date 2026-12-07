@@ -224,6 +224,23 @@ def validate_unified_bundle(
                 raise ValueError(
                     f"states.safetensors final_input_alpha_present must be BOOL [{n_anchors}]"
                 )
+        if ("d1_captured_lm_head_token_ids" in keys) != ("d1_captured_lm_head_rows" in keys):
+            raise ValueError(
+                "states.safetensors must contain d1_captured_lm_head_token_ids and d1_captured_lm_head_rows together"
+            )
+        if "d1_captured_lm_head_token_ids" in keys:
+            cid_sl = sf.get_slice("d1_captured_lm_head_token_ids")
+            crow_sl = sf.get_slice("d1_captured_lm_head_rows")
+            cid_shape = tuple(int(x) for x in cid_sl.get_shape())
+            crow_shape = tuple(int(x) for x in crow_sl.get_shape())
+            if cid_sl.get_dtype() != "I32" or len(cid_shape) != 1:
+                raise ValueError(
+                    f"states.safetensors d1_captured_lm_head_token_ids must be 1D I32, got {cid_sl.get_dtype()} {cid_shape}"
+                )
+            if crow_sl.get_dtype() not in ("BF16", "F32") or crow_shape != (cid_shape[0], hidden_size):
+                raise ValueError(
+                    f"states.safetensors d1_captured_lm_head_rows must be BF16/F32 ({cid_shape[0]}, {hidden_size}), got {crow_sl.get_dtype()} {crow_shape}"
+                )
 
     return {
         "n_anchors": n_anchors,

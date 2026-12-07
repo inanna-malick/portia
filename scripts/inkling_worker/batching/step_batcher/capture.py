@@ -567,12 +567,17 @@ def resolve_anchor_site_steps(
     return list(range(total_visit_steps))
 
 
+from ..captured_lm_head import merge_captured_lm_head_into_extra
+
+
 def append_turn_anchor_states_safetensors(
     out_path: Path,
     mlp_in_rows: list[torch.Tensor],
     resid_post_rows: list[torch.Tensor],
     site_steps: list[int],
     *,
+    captured_lm_head_token_ids: torch.Tensor | None = None,
+    captured_lm_head_rows: torch.Tensor | None = None,
     flush: bool = True,
 ) -> int:
     """Append `[K, n_sites, D]` `bfloat16` `mlp_in` (`z`) and `resid_post` (`h`) into `states.safetensors`
@@ -624,6 +629,10 @@ def append_turn_anchor_states_safetensors(
         if not _pkg.torch.equal(site_visits_t, buf.site_visits_i16):
             raise ValueError("site_visits order differs from existing states.safetensors")
 
+        merge_captured_lm_head_into_extra(
+            buf.extra_tensors, captured_lm_head_token_ids, captured_lm_head_rows, d_model
+        )
+
         base_id = buf.n_rows
         buf.z_bytes.extend(new_z_bytes)
         buf.h_bytes.extend(new_h_bytes)
@@ -647,6 +656,9 @@ def write_turn_anchor_states_blob_file(
     mlp_in_rows: list[torch.Tensor],
     resid_post_rows: list[torch.Tensor],
     site_steps: list[int],
+    *,
+    captured_lm_head_token_ids: torch.Tensor | None = None,
+    captured_lm_head_rows: torch.Tensor | None = None,
 ) -> Path:
     """Write a standalone `[K, n_sites, D]` `bfloat16` `states.safetensors` file without polluting
     the append-stream `_STATES_SAFETENSORS_CACHE`."""
@@ -658,9 +670,13 @@ def write_turn_anchor_states_blob_file(
         raise ValueError(f"Invalid anchor tensor shapes mlp_in={tuple(new_z.shape)} resid_post={tuple(new_h.shape)}")
     if new_z.shape[1] != len(site_steps):
         raise ValueError("site_steps must describe every captured site")
-    _pkg._save_turn_state_tensors(_pkg.Path(out_path), {
+    tensors_out: dict[str, torch.Tensor] = {
         "mlp_in": new_z,
         "resid_post": new_h,
         "site_visits": _pkg.torch.tensor(site_steps, dtype=_pkg.torch.int16),
-    })
+    }
+    merge_captured_lm_head_into_extra(
+        tensors_out, captured_lm_head_token_ids, captured_lm_head_rows, int(new_z.shape[2])
+    )
+    _pkg._save_turn_state_tensors(_pkg.Path(out_path), tensors_out)
     return _pkg.Path(out_path)

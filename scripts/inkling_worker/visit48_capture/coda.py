@@ -316,3 +316,71 @@ def _coda_topk_by_visit(
     coda_top_logits = torch.stack([coda_by_step[s][0] for s in selected_steps], dim=0)
     coda_top_ids = torch.stack([coda_by_step[s][1] for s in selected_steps], dim=0)
     return coda_top_logits, coda_top_ids
+
+
+def _extract_visit48_captured_lm_head_rows(
+    all_token_ids: list[int],
+    selected_steps: list[int],
+    coda_top_ids: Any,
+    lm_w_cpu: Any,
+    vocab_out: int,
+    unforced_token_mask: Any,
+    first_unforced_locus: int,
+    *,
+    max_tokens: int = 64,
+) -> tuple[Any, Any] | None:
+    """Harvest sorted unique `{emitted_token_id} ∪ top_5_coda_competitor_tids(v ∈ {17, 23, 29, 41, 47})`
+    (`U <= 64`) and `BF16[U, d_model]` `lm_head` rows for `portia-inkling-visit48-v1` sidecars."""
+    import torch
+
+    if not all_token_ids or vocab_out <= 0 or max_tokens <= 0:
+        return None
+    cap_limit = min(int(max_tokens), int(vocab_out))
+    n_toks = len(all_token_ids)
+    unforced_flags = [int(x) for x in unforced_token_mask.tolist()] if int(unforced_token_mask.numel()) == n_toks else [1] * n_toks
+
+    ordered_pos: list[int] = []
+    seen_pos: set[int] = set()
+    if 0 <= int(first_unforced_locus) < n_toks:
+        ordered_pos.append(int(first_unforced_locus))
+        seen_pos.add(int(first_unforced_locus))
+    for idx_t in range(n_toks):
+        if unforced_flags[idx_t] != 0 and idx_t not in seen_pos:
+            ordered_pos.append(idx_t)
+            seen_pos.add(idx_t)
+    for idx_t in range(n_toks):
+        if idx_t not in seen_pos:
+            ordered_pos.append(idx_t)
+            seen_pos.add(idx_t)
+
+    chosen: set[int] = set()
+    for idx_t in ordered_pos:
+        if len(chosen) >= cap_limit:
+            break
+        tid = int(all_token_ids[idx_t])
+        if 0 <= tid < vocab_out:
+            chosen.add(tid)
+
+    step_to_row = {int(s): r_i for r_i, s in enumerate(selected_steps)}
+    probe_rows = [step_to_row[v] for v in (47, 41, 29, 23, 17) if v in step_to_row]
+    if not probe_rows and selected_steps:
+        probe_rows = [len(selected_steps) - 1]
+
+    if probe_rows and len(chosen) < cap_limit and int(coda_top_ids.ndim) == 3:
+        k_avail = min(6, int(coda_top_ids.shape[-1]))
+        top_list = coda_top_ids[probe_rows].tolist()
+        for rank_i in range(k_avail):
+            for p_i in range(len(probe_rows)):
+                for idx_t in ordered_pos:
+                    if len(chosen) >= cap_limit:
+                        break
+                    cand = int(top_list[p_i][idx_t][rank_i])
+                    if 0 <= cand < vocab_out:
+                        chosen.add(cand)
+
+    if not chosen:
+        return None
+    sorted_tids = sorted(chosen)
+    tids_i32 = torch.tensor(sorted_tids, dtype=torch.int32).contiguous()
+    rows_bf16 = lm_w_cpu[tids_i32.long()].to(dtype=torch.bfloat16).contiguous()
+    return tids_i32, rows_bf16
