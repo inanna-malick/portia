@@ -52,6 +52,7 @@ fn reconstruct_span_reply_uses_sampled_tokens_and_executed_plan_budget() {
             prefill_hud_text: None,
         }],
         visit41_deflator: None,
+        turn_actuation: None,
         sampling: ExoSamplingParams::default(),
         kv_slot: None,
         save_pre_turn_snapshot: None,

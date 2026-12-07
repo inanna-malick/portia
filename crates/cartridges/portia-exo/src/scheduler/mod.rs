@@ -367,6 +367,15 @@ pub enum SchedulerError {
         child: ActorNodeId,
         detail: String,
     },
+    #[error("actor `{actor}` is not runnable for turn injection (status={status:?})")]
+    ActorNotRunnableForInjection {
+        actor: ActorNodeId,
+        status: Box<ActorRunStatus>,
+    },
+    #[error("no runnable actor available for turn injection")]
+    NoRunnableActorForInjection,
+    #[error(transparent)]
+    GuidedTurnRejected(#[from] crate::automaton::GuidedTurnValidationError),
     #[error(transparent)]
     Harness(#[from] HarnessInternalError),
     #[error(transparent)]

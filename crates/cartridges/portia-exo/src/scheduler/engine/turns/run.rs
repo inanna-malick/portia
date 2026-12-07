@@ -14,6 +14,128 @@ impl<P: GuestExecPort> ActorScheduler<P> {
         }
     }
 
+    fn set_replay_tape_turn_actuation(
+        &mut self,
+        actor_id: &ActorNodeId,
+        actuation: Option<portia_core::exo::ExoTurnActuationWire>,
+    ) {
+        let updated_exec = if let Some(node) = self.nodes.get_mut(actor_id) {
+            node.episode.pending_turn_actuation.clone_from(&actuation);
+            if let Some(last_env) =
+                node.replay_tape
+                    .0
+                    .iter_mut()
+                    .rev()
+                    .find_map(|entry| match entry {
+                        RecordedEffectReply::ExecAction { env_state, .. } => Some(env_state),
+                        RecordedEffectReply::Prefill(_)
+                        | RecordedEffectReply::SqlPrefill { .. }
+                        | RecordedEffectReply::SampleToken(_)
+                        | RecordedEffectReply::ConsumeToken(_)
+                        | RecordedEffectReply::GenerateSpan(_)
+                        | RecordedEffectReply::BoundGenerateSpan { .. }
+                        | RecordedEffectReply::ReplayFromSnapshot(_)
+                        | RecordedEffectReply::SpliceKvSlot(_)
+                        | RecordedEffectReply::SuspendedAsk { .. }
+                        | RecordedEffectReply::Interrupt(_) => None,
+                    })
+            {
+                last_env.pending_turn_actuation.clone_from(&actuation);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !updated_exec && actor_id == &self.root_id {
+            self.initial_root_episode_state.pending_turn_actuation = actuation;
+        }
+    }
+
+    /// Validate `mode` (`SeededThink` vs `GuidedReplay`) against the target actor's live
+    /// `ExoEpistemicState`, `ExoWireProfile` codec/grammar, `MarkdownDoc::GENERATION_LARK`, and
+    /// active thinking budget, then stage the verified one-shot actuation onto the single
+    /// coalgebraic scheduler trunk (syncing `EpisodeReplayTape` for `< 2 ms` CPU replay parity).
+    pub fn stage_guided_turn(
+        &mut self,
+        target_actor: Option<&ActorNodeId>,
+        mode: portia_core::exo::ExoGuidedTurnMode,
+    ) -> Result<(ActorNodeId, crate::automaton::VerifiedExoTurnActuation), SchedulerError> {
+        require_finished_rewind(&self.unfinished_rewind)?;
+        let stale_actors: Vec<ActorNodeId> = self
+            .nodes
+            .iter()
+            .filter_map(|(id, n)| n.episode.pending_turn_actuation.is_some().then_some(id.clone()))
+            .collect();
+        for id in stale_actors {
+            self.set_replay_tape_turn_actuation(&id, None);
+        }
+
+        let awake_budget = self.supervisor_awake_budget();
+        for id in &self.spawn_order {
+            if let Some(node) = self.nodes.get_mut(id) {
+                if node.status == ActorRunStatus::WaitingForChildren
+                    && !node.inbound_mailbox.is_empty()
+                {
+                    node.status = ActorRunStatus::Runnable;
+                    if !node.active_children.is_empty() {
+                        node.supervisor_awake_turn_budget =
+                            node.supervisor_awake_turn_budget.max(awake_budget);
+                    }
+                }
+            }
+        }
+
+        let actor_id = match target_actor {
+            Some(explicit) => {
+                let Some(node) = self.nodes.get(explicit) else {
+                    return Err(SchedulerError::UnknownActor {
+                        actor: explicit.clone(),
+                    });
+                };
+                if node.status != ActorRunStatus::Runnable {
+                    return Err(SchedulerError::ActorNotRunnableForInjection {
+                        actor: explicit.clone(),
+                        status: Box::new(node.status.clone()),
+                    });
+                }
+                explicit.clone()
+            }
+            None => self
+                .select_next_actor()?
+                .ok_or(SchedulerError::NoRunnableActorForInjection)?,
+        };
+
+        let verified = {
+            let Some(node) = self.nodes.get(&actor_id) else {
+                return Err(SchedulerError::UnknownActor { actor: actor_id });
+            };
+            crate::automaton::VerifiedExoTurnActuation::verify(
+                mode,
+                &node.episode,
+                self.bpe_encoder.as_ref(),
+            )?
+        };
+        let wire = verified.to_wire_spec();
+        self.set_replay_tape_turn_actuation(&actor_id, Some(wire));
+        Ok((actor_id, verified))
+    }
+
+    /// Verify and execute a single guided actor turn (`SeededThink` or `GuidedReplay`) directly
+    /// through the single `ActorScheduler` coalgebraic trunk.
+    pub async fn step_injected_turn<W: WorkerTransport + ?Sized>(
+        &mut self,
+        worker: &mut W,
+        target_actor: Option<&ActorNodeId>,
+        mode: portia_core::exo::ExoGuidedTurnMode,
+    ) -> Result<ActorTurnOutcome, SchedulerError> {
+        let _ = self.stage_guided_turn(target_actor, mode)?;
+        self.step_next_turn(worker)
+            .await?
+            .ok_or(SchedulerError::NoRunnableActorForInjection)
+    }
+
     /// Step a single scheduled actor turn, returning `Ok(None)` when root is terminal or
     /// `max_total_turns` is reached.
     pub async fn step_next_turn<W: WorkerTransport + ?Sized>(
@@ -28,16 +150,26 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             return Ok(None);
         };
 
-        let prepared = self.prepare_actor_turn_spec(worker, &actor_id).await?;
+        let prepared = match self.prepare_actor_turn_spec(worker, &actor_id).await {
+            Ok(prep) => prep,
+            Err(err) => {
+                self.set_replay_tape_turn_actuation(&actor_id, None);
+                return Err(err);
+            }
+        };
         self.touch_gpu_slots(worker, std::slice::from_ref(&prepared.kv_slot))?;
         worker.select_kv_slot(prepared.kv_slot.as_str());
         let raw_span_out =
             match worker.generate_span(prepared.turn_spec.clone(), &self.capture_request) {
                 Ok(output) => output,
                 Err(RuntimeError::ThinkingBudgetAborted { phase, budget, .. }) => {
+                    self.set_replay_tape_turn_actuation(&actor_id, None);
                     return Err(self.abort_error(&prepared, phase, budget));
                 }
-                Err(err) => return Err(err.into()),
+                Err(err) => {
+                    self.set_replay_tape_turn_actuation(&actor_id, None);
+                    return Err(err.into());
+                }
             };
         let outcome = self
             .finish_actor_turn_output(worker, prepared, raw_span_out)

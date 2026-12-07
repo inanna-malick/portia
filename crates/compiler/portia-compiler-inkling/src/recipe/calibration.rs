@@ -119,24 +119,31 @@ pub(super) fn partition_calibration_anchors(
         .expect("chosen_visit verified present");
     let (site, disposition) = d1_visit_step_to_site_and_disposition(chosen_visit)?;
 
-    // 3. Partition positive / negative / disjoint background anchors (`0` silent `bg = neg` in-fold aliasing!):
+    // 3. Partition positive / negative / disjoint background anchors (`0` silent `bg = neg` in-fold aliasing,
+    //    and `0` conflating teacher-forced `GuidedReplay` turns with autonomous coda decisions!):
     let mut pos_idxs: Vec<usize> = (0..anchors.len())
-        .filter(|&i| anchors[i].effective_h0_pass() == Some(true))
+        .filter(|&i| anchors[i].is_autonomous_coda() && anchors[i].effective_h0_pass() == Some(true))
         .collect();
     let mut neg_idxs: Vec<usize> = (0..anchors.len())
-        .filter(|&i| anchors[i].effective_h0_pass() == Some(false))
+        .filter(|&i| anchors[i].is_autonomous_coda() && anchors[i].effective_h0_pass() == Some(false))
         .collect();
     let mut bg_idxs: Vec<usize> = (0..anchors.len())
-        .filter(|&i| anchors[i].effective_h0_pass().is_none())
+        .filter(|&i| anchors[i].is_autonomous_coda() && anchors[i].effective_h0_pass().is_none())
         .collect();
 
     if pos_idxs.is_empty() || neg_idxs.is_empty() {
-        let all_unlabeled = anchors.iter().all(|a| a.effective_h0_pass().is_none());
+        let all_unlabeled = anchors
+            .iter()
+            .filter(|a| a.is_autonomous_coda())
+            .all(|a| a.effective_h0_pass().is_none());
         if all_unlabeled && matches!(options.target_bank, CartridgeBank::OrientTrunk) {
             pos_idxs.clear();
             neg_idxs.clear();
             bg_idxs.clear();
             for (i, a) in anchors.iter().enumerate() {
+                if !a.is_autonomous_coda() {
+                    continue;
+                }
                 if a.anchor_kind == D1AnchorKind::Hinge(ExoAnchorKind::CotEndHandoff) {
                     pos_idxs.push(i);
                 } else {
@@ -465,4 +472,108 @@ pub(super) fn compile_d1_vocab_readout(
         vocab_patches,
         vocab_isa_lgo_cv,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use portia_core::exo::lab_bridge::{CaptureCartridgeSource, D1CaptureProvenance};
+    use portia_core::exo::{ExoSamplingParams, ExoTurnOrigin, TmlReasoningEffort};
+
+    fn mk_anchor(
+        id: u32,
+        origin: ExoTurnOrigin,
+        verdict: EpisodeH0Verdict,
+        kind: ExoAnchorKind,
+    ) -> D1AnchorRecord {
+        let prov = D1CaptureProvenance::new(
+            TmlReasoningEffort::XHigh099,
+            ExoSamplingParams::default(),
+            CaptureCartridgeSource::Stock,
+        )
+        .unwrap()
+        .with_turn_origin(origin);
+        D1AnchorRecord {
+            capture_provenance: Some(prov),
+            anchor_id: AnchorId::new(u64::from(id)),
+            task_id: format!("repo_{id}__task"),
+            anchor_kind: D1AnchorKind::Hinge(kind),
+            channel: "read".to_string(),
+            episode_verdict: verdict,
+            ..D1AnchorRecord::default()
+        }
+    }
+
+    #[test]
+    fn partition_calibration_anchors_excludes_guided_replay_and_retains_autonomous_origins() {
+        let anchors = vec![
+            mk_anchor(
+                0,
+                ExoTurnOrigin::Stock,
+                EpisodeH0Verdict::Passed,
+                ExoAnchorKind::CotEndHandoff,
+            ),
+            mk_anchor(
+                1,
+                ExoTurnOrigin::SeededThink,
+                EpisodeH0Verdict::Passed,
+                ExoAnchorKind::CotEndHandoff,
+            ),
+            mk_anchor(
+                2,
+                ExoTurnOrigin::DeflatedSibling,
+                EpisodeH0Verdict::Failed,
+                ExoAnchorKind::CotEndHandoff,
+            ),
+            mk_anchor(
+                3,
+                ExoTurnOrigin::Stock,
+                EpisodeH0Verdict::Pending,
+                ExoAnchorKind::TurnOpenThink,
+            ),
+            // Teacher-forced `GuidedReplay` rows across Pass/Fail/Pending MUST be excluded!
+            mk_anchor(
+                4,
+                ExoTurnOrigin::GuidedReplay,
+                EpisodeH0Verdict::Passed,
+                ExoAnchorKind::CotEndHandoff,
+            ),
+            mk_anchor(
+                5,
+                ExoTurnOrigin::GuidedReplay,
+                EpisodeH0Verdict::Failed,
+                ExoAnchorKind::CotEndHandoff,
+            ),
+            mk_anchor(
+                6,
+                ExoTurnOrigin::GuidedReplay,
+                EpisodeH0Verdict::Pending,
+                ExoAnchorKind::TurnOpenThink,
+            ),
+        ];
+        let n = anchors.len();
+        let d = 8usize;
+        let states = HydratedLabStatesBundle {
+            n_anchors: n,
+            n_sites: 1,
+            hidden_size: d,
+            site_visits: vec![47],
+            mlp_in_flat: vec![0.25_f64; n * d],
+            resid_post_flat: vec![0.50_f64; n * d],
+            h_final_flat: Some(vec![0.10_f64; n * d]),
+            h_final_present: Some(vec![true; n]),
+            final_input_alpha_flat: None,
+            final_input_alpha_cols: 0,
+            final_input_alpha_present: None,
+        };
+        let opts = D1BundleCompileOptions {
+            target_bank: CartridgeBank::OrientTrunk,
+            target_visit_step: Some(47),
+            ..D1BundleCompileOptions::default()
+        };
+        let part = partition_calibration_anchors(&anchors, &states, None, &opts).unwrap();
+        assert_eq!(part.pos_aids, vec![0, 1]);
+        assert_eq!(part.neg_aids, vec![2]);
+        assert_eq!(part.bg_aids, vec![3]);
+    }
 }

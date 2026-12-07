@@ -65,12 +65,14 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             spec.save_pre_turn_snapshot =
                 Some(SnapshotId::new(format!("{}_pre_t{t_u32}", node.kv_slot)));
             spec.save_post_turn_snapshot = None;
+            let mut pre_ep = node.episode.clone();
+            pre_ep.pending_turn_actuation = None;
             (
                 node.parent.as_ref().map(|p| p.actor_id().clone()),
                 node.kv_slot.clone(),
                 t_u32,
                 node.episode.epistemic.role_stance,
-                node.episode.clone(),
+                pre_ep,
                 spec,
             )
         };

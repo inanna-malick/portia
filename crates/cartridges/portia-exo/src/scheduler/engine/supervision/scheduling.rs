@@ -194,6 +194,17 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             }
         }
 
+        // Priority 0: Explicit operator-staged turn injection (`pending_turn_actuation`).
+        for id in &self.spawn_order {
+            if let Some(node) = self.nodes.get(id) {
+                if node.status == ActorRunStatus::Runnable
+                    && node.episode.pending_turn_actuation.is_some()
+                {
+                    return Ok(Some(id.clone()));
+                }
+            }
+        }
+
         // Priority 1: Runnable supervisor with active children (`!active_children.is_empty()`),
         // pending inbound mailbox, or a child suspended on it (`blocking=true`).
         for id in &self.spawn_order {
@@ -317,7 +328,12 @@ impl<P: GuestExecPort> ActorScheduler<P> {
     pub(in crate::scheduler::engine) fn select_runnable_sibling_leaf_batch(
         &mut self,
     ) -> Vec<ActorNodeId> {
-        if self.is_root_terminal() {
+        if self.is_root_terminal()
+            || self
+                .nodes
+                .values()
+                .any(|n| n.episode.pending_turn_actuation.is_some())
+        {
             return Vec::new();
         }
         let remaining_budget = usize::try_from(

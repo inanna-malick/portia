@@ -17,11 +17,12 @@ pub use automaton::exo_isa_wire::{render_byte0_legend_for_profile, ExoWireProfil
 pub use schema::wire_codec::{LegacyJsonToolset, NativeCodingToolset, ReviewerReadOnlyToolset};
 
 pub use automaton::{
-    advance, build_exo_isa_branches, ExoBranchOptions, classify_context_pressure, detect_neglected_clause_indices,
-    format_fold_kv_hud, legal_channels,
-    outcome_to_transition_event, parse_channel_payload, ContextPressure, ExoActorRole,
-    ExoEpisodeState, ExoEpistemicState, ExoTransitionEvent, FoldHudTelemetry, LegalExoChannelSet,
-    SessionAccessMode, WorktreePosture, DEFAULT_MAX_PLAN_GEAR_TOKENS,
+    advance, build_exo_isa_branches, classify_context_pressure, detect_neglected_clause_indices,
+    encode_channel_payload, format_fold_kv_hud, legal_channels, outcome_to_transition_event,
+    parse_channel_payload, ContextPressure, ExoActorRole, ExoBranchOptions, ExoEpisodeState,
+    ExoEpistemicState, ExoTransitionEvent, FoldHudTelemetry, GuidedTurnValidationError,
+    LegalExoChannelSet, SessionAccessMode, VerifiedExoTurnActuation, VerifiedGuidedExoTurn,
+    VerifiedSeededThink, WorktreePosture, DEFAULT_MAX_PLAN_GEAR_TOKENS,
     DEFAULT_MAX_TOOL_PAYLOAD_TOKENS,
 };
 pub use dom::{
@@ -36,14 +37,17 @@ pub use dom::{
 };
 pub use error::{ActorIdError, HarnessInternalError, ModelVisibleToolError, RelPathError, SandboxError};
 pub use portia_core::exo::{
-    CaptureSpecItem, CaptureSpecManifest, Collar4SpliceWireSpec, ExoAnchorKind, ExoChannel,
-    ExoForkKind, ExoIsaBranchSpec, ExoPlanGearShiftSpec, ExoRoleEnvelope, ExoSamplingParams,
-    ExoSpliceReceipt, ExoSpliceRegime, ExportedWorkspacePatch, FlightBreakpointPolicy,
-    FramedWireTokens, HabitatKlResult, HippocraticPreflightReport, KvSlotId, NamedTokenSpan,
-    ParquetSafetensorsBundlePaths, PatchEvalArmSpec, PatchEvalArmWeights, PatchEvalPromptItem,
-    PatchEvalSpecManifest, PatchEvalTargetSpec, PatchExportOrigin, InklingPlainBpeTokens,
-    RunResourceProfile, TokenFramingError, Visit41DeflationWireSpec, DEFAULT_EXO_KERNEL_CARD,
-    DEFAULT_EXO_MAX_TURN_TOKENS, DEFAULT_MAX_RUT_LAG, EXO_TOOL_DECLARE_XML, INKLING_COLLAR_TOKENS,
+    CaptureSpecItem, CaptureSpecManifest, Collar4SpliceWireSpec, ExoAnchorKind,
+    ExoAssistantTurnSpec, ExoChannel, ExoForkKind, ExoGuidedPayloadInput,
+    ExoGuidedReplayWireSpec, ExoGuidedTurnMode, ExoIsaBranchSpec, ExoPlanGearShiftSpec,
+    ExoRoleEnvelope, ExoSamplingParams, ExoSeededThinkWireSpec, ExoSpliceReceipt,
+    ExoSpliceRegime, ExoTurnActuationWire, ExoTurnOrigin, ExportedWorkspacePatch,
+    FlightBreakpointPolicy, FramedWireTokens, HabitatKlResult, HippocraticPreflightReport,
+    InklingPlainBpeTokens, KvSlotId, NamedTokenSpan, ParquetSafetensorsBundlePaths,
+    PatchEvalArmSpec, PatchEvalArmWeights, PatchEvalPromptItem, PatchEvalSpecManifest,
+    PatchEvalTargetSpec, PatchExportOrigin, RunResourceProfile, ThinkStem, TokenFramingError,
+    Visit41DeflationWireSpec, DEFAULT_EXO_KERNEL_CARD, DEFAULT_EXO_MAX_TURN_TOKENS,
+    DEFAULT_MAX_RUT_LAG, EXO_TOOL_DECLARE_XML, INKLING_COLLAR_TOKENS,
     INKLING_NATURAL_VOCAB_LIMIT, INKLING_SWA_WINDOW_TOKENS, INKLING_UNPADDED_VOCAB_SIZE,
     INKLING_VOCAB_SIZE,
 };

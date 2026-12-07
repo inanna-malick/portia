@@ -288,6 +288,8 @@ pub struct ActorTurnStreamRecord {
     #[serde(default)]
     pub thinking_budget_forced: bool,
     #[serde(default)]
+    pub turn_origin: portia_core::exo::ExoTurnOrigin,
+    #[serde(default)]
     pub wire_profile: portia_core::exo::ExoWireProfile,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture_provenance: Option<portia_core::exo::lab_bridge::D1CaptureProvenance>,

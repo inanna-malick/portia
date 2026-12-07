@@ -4,12 +4,17 @@
 
 pub mod coalgebra;
 pub mod exo_isa_wire;
+pub mod guided_turn;
 
 pub use coalgebra::{advance, legal_channels, outcome_to_transition_event};
 pub use exo_isa_wire::{
-    build_exo_isa_branches, ExoBranchOptions,
-    format_fold_kv_hud, parse_channel_payload, FoldHudTelemetry,
-    DEFAULT_MAX_PLAN_GEAR_TOKENS, DEFAULT_MAX_TOOL_PAYLOAD_TOKENS,
+    build_exo_isa_branches, encode_channel_payload, format_fold_kv_hud, parse_channel_payload,
+    ExoBranchOptions, FoldHudTelemetry, DEFAULT_MAX_PLAN_GEAR_TOKENS,
+    DEFAULT_MAX_TOOL_PAYLOAD_TOKENS,
+};
+pub use guided_turn::{
+    GuidedTurnValidationError, VerifiedExoTurnActuation, VerifiedGuidedExoTurn,
+    VerifiedSeededThink,
 };
 
 use crate::dom::snapshot_cursor::{
@@ -328,6 +333,8 @@ pub struct ExoEpisodeState {
     pub max_plan_gear_tokens: usize,
     #[serde(default = "default_max_tool_payload_tokens")]
     pub max_tool_payload_tokens: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_turn_actuation: Option<portia_core::exo::ExoTurnActuationWire>,
 }
 
 const fn default_rut_v41_cos_threshold() -> f32 {
@@ -400,6 +407,7 @@ impl ExoEpisodeState {
             max_orient_thinking_tokens: DEFAULT_EXO_MAX_TURN_TOKENS,
             max_plan_gear_tokens: DEFAULT_MAX_PLAN_GEAR_TOKENS,
             max_tool_payload_tokens: DEFAULT_MAX_TOOL_PAYLOAD_TOKENS,
+            pending_turn_actuation: None,
         }
     }
 
@@ -554,6 +562,55 @@ impl CoalgebraDomainEnv<InklingExoIsaProtocol> for ExoEpisodeState {
 
     fn open_turn_spec(&self, turn_index: usize) -> Result<ExoIsaTurnRequestSpec, BoxedEnvError> {
         let legal = legal_channels(&self.epistemic);
+        let mut eff_plan_tokens = self.max_plan_gear_tokens;
+        let mut eff_payload_tokens = self.max_tool_payload_tokens;
+        let mut max_orient_thinking_tokens = if self.effort.opens_thinking_envelope() {
+            self.max_orient_thinking_tokens.max(1)
+        } else {
+            0
+        };
+        if let Some(ref act) = self.pending_turn_actuation {
+            act.validate("ExoEpisodeState.pending_turn_actuation")?;
+            match act {
+                portia_core::exo::ExoTurnActuationWire::SeededThink(seeded) => {
+                    if !self.effort.opens_thinking_envelope()
+                        || seeded.stem_token_ids.len() >= max_orient_thinking_tokens
+                    {
+                        return Err(GuidedTurnValidationError::StemExceedsOrientBudget {
+                            stem_tokens: seeded.stem_token_ids.len(),
+                            max_orient_thinking_tokens,
+                        }
+                        .into());
+                    }
+                }
+                portia_core::exo::ExoTurnActuationWire::GuidedReplay(guided) => {
+                    if !legal.contains(guided.channel) {
+                        return Err(GuidedTurnValidationError::IllegalChannel {
+                            channel: guided.channel,
+                            legal,
+                            posture: self.epistemic.posture,
+                            access_mode: self.epistemic.access_mode,
+                            turns_elapsed: self.epistemic.turns_elapsed,
+                        }
+                        .into());
+                    }
+                    if self.effort.opens_thinking_envelope() {
+                        max_orient_thinking_tokens = max_orient_thinking_tokens
+                            .max(guided.orient_token_ids.len().saturating_add(1));
+                    } else if !guided.orient_thinking_md.is_empty() || guided.plan_body_md.is_some()
+                    {
+                        return Err(GuidedTurnValidationError::ThinkingEnvelopeDisabled {
+                            effort: self.effort,
+                        }
+                        .into());
+                    }
+                    eff_plan_tokens =
+                        eff_plan_tokens.max(guided.plan_body_token_ids.len().saturating_add(1));
+                    eff_payload_tokens =
+                        eff_payload_tokens.max(guided.payload_token_ids.len().saturating_add(1));
+                }
+            }
+        }
         let v41_rut = self
             .last_v41_whitened_max_lag4_cos
             .is_some_and(|cos| cos.is_finite() && cos >= self.rut_v41_cos_threshold);
@@ -562,16 +619,19 @@ impl CoalgebraDomainEnv<InklingExoIsaProtocol> for ExoEpisodeState {
             || v41_rut;
         let branches = build_exo_isa_branches(
             &legal,
-            ExoBranchOptions { profile: self.wire_profile, arm_visit41_deflator: arm_visit41, fold_hud: Some(FoldHudTelemetry {
-                context_tree: Some(&self.context_tree),
-                turns_elapsed: self.epistemic.turns_elapsed,
-                collapsible_turns: self.epistemic.collapsible_turns,
-                uncommitted_dirty_paths: &self.uncommitted_dirty_paths,
-                dirty_base_rev_short: self.dirty_base_rev_short.as_deref(),
-                neglected_clause_indices: &self.neglected_clause_indices,
-            }),
-            max_plan_tokens: self.max_plan_gear_tokens,
-            max_payload_tokens: self.max_tool_payload_tokens,
+            ExoBranchOptions {
+                profile: self.wire_profile,
+                arm_visit41_deflator: arm_visit41,
+                fold_hud: Some(FoldHudTelemetry {
+                    context_tree: Some(&self.context_tree),
+                    turns_elapsed: self.epistemic.turns_elapsed,
+                    collapsible_turns: self.epistemic.collapsible_turns,
+                    uncommitted_dirty_paths: &self.uncommitted_dirty_paths,
+                    dirty_base_rev_short: self.dirty_base_rev_short.as_deref(),
+                    neglected_clause_indices: &self.neglected_clause_indices,
+                }),
+                max_plan_tokens: eff_plan_tokens,
+                max_payload_tokens: eff_payload_tokens,
             },
         )?;
         let visit41_deflator = arm_visit41.then(|| {
@@ -584,11 +644,6 @@ impl CoalgebraDomainEnv<InklingExoIsaProtocol> for ExoEpisodeState {
             }
             spec
         });
-        let max_orient_thinking_tokens = if self.effort.opens_thinking_envelope() {
-            self.max_orient_thinking_tokens.max(1)
-        } else {
-            0
-        };
         Ok(ExoIsaTurnRequestSpec {
             role_stance_bank: self.turn_role_stance_bank(),
             orient_bank: CartridgeBank::OrientTrunk,
@@ -613,6 +668,7 @@ impl CoalgebraDomainEnv<InklingExoIsaProtocol> for ExoEpisodeState {
             capture_anchor_kinds: Vec::new(),
             states_safetensors_out: None,
             emit_states_blob: false,
+            turn_actuation: self.pending_turn_actuation.clone(),
         })
     }
 

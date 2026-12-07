@@ -287,6 +287,24 @@ impl<'de> Deserialize<'de> for D1AnchorRecord {
 }
 
 impl D1AnchorRecord {
+    /// Causal turn origin recorded in `capture_provenance` (defaults to [`portia_core::exo::ExoTurnOrigin::Stock`]).
+    #[inline]
+    #[must_use]
+    pub const fn turn_origin(&self) -> portia_core::exo::ExoTurnOrigin {
+        match &self.capture_provenance {
+            Some(prov) => prov.turn_origin,
+            None => portia_core::exo::ExoTurnOrigin::Stock,
+        }
+    }
+
+    /// Returns `true` iff Inkling autonomously selected the `ExoChannel` opcode on its own manifold
+    /// (`Stock | DeflatedSibling | SeededThink`), and `false` for teacher-forced `GuidedReplay`.
+    #[inline]
+    #[must_use]
+    pub const fn is_autonomous_coda(&self) -> bool {
+        self.turn_origin().is_autonomous_coda()
+    }
+
     /// Subprocess exit code (`None` when [`ProcessExitState::NotSubprocess`], such as `Edit`/`Read`).
     #[inline]
     #[must_use]

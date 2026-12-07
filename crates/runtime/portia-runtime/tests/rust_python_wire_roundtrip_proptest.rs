@@ -624,6 +624,70 @@ class ExoSamplingParamsModel(StrictBase):
         return out
 
 
+class ExoSeededThinkWireSpecModel(StrictBase):
+    mode: Literal["seeded_think"]
+    stem_markdown: StrictStr
+    stem_token_ids: list[StrictInt] = Field(default_factory=list)
+
+    def to_wire(self) -> dict[str, Any]:
+        if not self.stem_markdown or "\x00" in self.stem_markdown or "\r" in self.stem_markdown:
+            raise ValueError("Invalid stem_markdown")
+        for t in self.stem_token_ids:
+            if not (0 <= t < banks.INKLING_NATURAL_VOCAB_LIMIT):
+                raise ValueError(f"Invalid stem token {t}")
+        out: dict[str, Any] = {
+            "mode": "seeded_think",
+            "stem_markdown": str(self.stem_markdown),
+        }
+        if self.stem_token_ids:
+            out["stem_token_ids"] = [int(t) for t in self.stem_token_ids]
+        return out
+
+
+class ExoGuidedReplayWireSpecModel(StrictBase):
+    mode: Literal["guided_replay"]
+    orient_thinking_md: StrictStr = ""
+    orient_token_ids: list[StrictInt] = Field(default_factory=list)
+    plan_body_md: StrictStr | None = None
+    plan_body_token_ids: list[StrictInt] = Field(default_factory=list)
+    channel: StrictStr
+    raw_payload: StrictStr
+    payload_token_ids: list[StrictInt] = Field(default_factory=list)
+
+    def to_wire(self) -> dict[str, Any]:
+        if "\x00" in self.orient_thinking_md or "\x00" in self.raw_payload:
+            raise ValueError("NUL in guided_replay")
+        if self.plan_body_md is not None and "\x00" in self.plan_body_md:
+            raise ValueError("NUL in plan_body_md")
+        if self.plan_body_md is None and self.plan_body_token_ids:
+            raise ValueError("plan_body_token_ids without plan_body_md")
+        for seq in (self.orient_token_ids, self.plan_body_token_ids, self.payload_token_ids):
+            for t in seq:
+                if not (0 <= t < banks.INKLING_NATURAL_VOCAB_LIMIT):
+                    raise ValueError(f"Invalid guided token {t}")
+        out: dict[str, Any] = {
+            "mode": "guided_replay",
+            "orient_thinking_md": str(self.orient_thinking_md),
+            "channel": _parse_and_reemit_channel(self.channel),
+            "raw_payload": str(self.raw_payload),
+        }
+        if self.orient_token_ids:
+            out["orient_token_ids"] = [int(t) for t in self.orient_token_ids]
+        if self.plan_body_md is not None:
+            out["plan_body_md"] = str(self.plan_body_md)
+        if self.plan_body_token_ids:
+            out["plan_body_token_ids"] = [int(t) for t in self.plan_body_token_ids]
+        if self.payload_token_ids:
+            out["payload_token_ids"] = [int(t) for t in self.payload_token_ids]
+        return out
+
+
+ExoTurnActuationWireUnion = Annotated[
+    Union[ExoSeededThinkWireSpecModel, ExoGuidedReplayWireSpecModel],
+    Field(discriminator="mode"),
+]
+
+
 class ExoIsaTurnRequestSpecModel(StrictBase):
     role_stance_bank: StrictStr
     orient_bank: StrictStr = "OrientTrunk"
@@ -645,6 +709,7 @@ class ExoIsaTurnRequestSpecModel(StrictBase):
     capture_anchor_kinds: list[StrictStr] = Field(default_factory=list)
     states_safetensors_out: StrictStr | None = None
     emit_states_blob: StrictBool = False
+    turn_actuation: ExoTurnActuationWireUnion | None = None
 
     def to_wire(self) -> dict[str, Any]:
         parsed_spans = step_batcher.parse_clause_token_spans(self.clause_token_spans)
@@ -688,6 +753,8 @@ class ExoIsaTurnRequestSpecModel(StrictBase):
             out["states_safetensors_out"] = str(self.states_safetensors_out)
         if self.emit_states_blob:
             out["emit_states_blob"] = True
+        if self.turn_actuation is not None:
+            out["turn_actuation"] = self.turn_actuation.to_wire()
         return out
 
 
@@ -1823,6 +1890,7 @@ class ExoIsaTurnOutputModel(StrictBase):
     k_div_offset: StrictInt | None = None
     k_div_pre_cursor: ExoCursorSiteCaptureModel | None = None
     k_div_post_cursor: ExoCursorSiteCaptureModel | None = None
+    turn_origin: Literal["stock", "deflated_sibling", "seeded_think", "guided_replay"] = "stock"
 
     def to_wire(self) -> dict[str, Any]:
         spans_wire = [sp.to_wire() for sp in self.spans]
@@ -1909,6 +1977,8 @@ class ExoIsaTurnOutputModel(StrictBase):
             out["k_div_pre_cursor"] = self.k_div_pre_cursor.to_wire()
         if self.k_div_post_cursor is not None:
             out["k_div_post_cursor"] = self.k_div_post_cursor.to_wire()
+        if self.turn_origin != "stock":
+            out["turn_origin"] = str(self.turn_origin)
         return out
 
 

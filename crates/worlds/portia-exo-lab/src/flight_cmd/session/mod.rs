@@ -215,6 +215,8 @@ pub struct FlightTurnCheckpoint {
     pub role_stance: ExoRoleStance,
     pub channel: ExoChannel,
     #[serde(default)]
+    pub turn_origin: portia_core::exo::ExoTurnOrigin,
+    #[serde(default)]
     pub pre_turn_jj_op_id: RecordedVcsCoordinate<JjOpId>,
     #[serde(default)]
     pub post_turn_jj_op_id: RecordedVcsCoordinate<JjOpId>,
@@ -428,13 +430,138 @@ impl FlightSessionState {
         self.scheduler_config()
         .resolve_actor_kv_slot(&ActorNodeId::root())
     }
+
+    /// Boundary preflight validating `mode` (`SeededThink` vs `GuidedReplay`) against the target
+    /// actor's persisted [`ExoEpisodeState`] (`legal_channels`, `ExoWireProfile` codec/grammar,
+    /// `MarkdownDoc::GENERATION_LARK`, and active thinking budget) *before* connecting a worker
+    /// or opening a workspace sandbox.
+    pub fn preflight_guided_turn(
+        &self,
+        target_actor: Option<&portia_exo::ActorId>,
+        mode: &portia_core::exo::ExoGuidedTurnMode,
+        bpe_encoder: &dyn PlainBpeEncoder,
+    ) -> Result<(ActorNodeId, portia_exo::VerifiedExoTurnActuation), GymError> {
+        if self.status == FlightStatusKind::Stopped {
+            return Err(GymError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("flight {} is already stopped", self.flight_id),
+            )));
+        }
+        if !self.aborted_attempts.is_empty() {
+            return Err(GymError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "budget-aborted flight has no resumable current turn",
+            )));
+        }
+        let sched_cfg = self.scheduler_config();
+        if let Some(ref tree) = self.persisted_scheduler_state {
+            let mut statuses: BTreeMap<ActorNodeId, portia_exo::ActorRunStatus> = tree
+                .nodes
+                .iter()
+                .map(|(id, pn)| {
+                    let st = if pn.status == portia_exo::ActorRunStatus::WaitingForChildren
+                        && !pn.inbound_mailbox.is_empty()
+                    {
+                        portia_exo::ActorRunStatus::Runnable
+                    } else {
+                        pn.status.clone()
+                    };
+                    (id.clone(), st)
+                })
+                .collect();
+
+            let resolved_id = match target_actor {
+                Some(explicit) => {
+                    let nid = ActorNodeId(explicit.clone());
+                    let Some(st) = statuses.remove(&nid) else {
+                        return Err(portia_exo::SchedulerError::UnknownActor { actor: nid }.into());
+                    };
+                    if st != portia_exo::ActorRunStatus::Runnable {
+                        return Err(
+                            portia_exo::SchedulerError::ActorNotRunnableForInjection {
+                                actor: nid,
+                                status: Box::new(st),
+                            }
+                            .into(),
+                        );
+                    }
+                    nid
+                }
+                None => {
+                    let mut chosen: Option<ActorNodeId> = None;
+                    for id in &tree.spawn_order {
+                        let Some(pn) = tree.nodes.get(id) else {
+                            continue;
+                        };
+                        if statuses.get(id) != Some(&portia_exo::ActorRunStatus::Runnable) {
+                            continue;
+                        }
+                        let has_susp = pn.active_children.iter().any(|cid| {
+                            statuses.get(cid)
+                                == Some(&portia_exo::ActorRunStatus::SuspendedOnParent)
+                        });
+                        if !pn.active_children.is_empty()
+                            || !pn.inbound_mailbox.is_empty()
+                            || has_susp
+                        {
+                            chosen = Some(id.clone());
+                            break;
+                        }
+                    }
+                    if chosen.is_none() {
+                        chosen = tree
+                            .nodes
+                            .values()
+                            .filter(|pn| {
+                                statuses.get(&pn.id)
+                                    == Some(&portia_exo::ActorRunStatus::Runnable)
+                            })
+                            .max_by(|a, b| a.depth.cmp(&b.depth).then_with(|| b.id.cmp(&a.id)))
+                            .map(|pn| pn.id.clone());
+                    }
+                    chosen.ok_or(portia_exo::SchedulerError::NoRunnableActorForInjection)?
+                }
+            };
+            let pn = tree
+                .nodes
+                .get(&resolved_id)
+                .ok_or_else(|| portia_exo::SchedulerError::UnknownActor {
+                    actor: resolved_id.clone(),
+                })?;
+            let mut ep = pn.episode.clone();
+            sched_cfg.configure_actor(&mut ep, resolved_id.actor_id(), self.seed);
+            let verified =
+                portia_exo::VerifiedExoTurnActuation::verify(mode.clone(), &ep, bpe_encoder)
+                    .map_err(portia_exo::SchedulerError::from)?;
+            return Ok((resolved_id, verified));
+        }
+
+        let root_id = ActorNodeId::root();
+        if let Some(explicit) = target_actor {
+            if explicit != root_id.actor_id() {
+                return Err(portia_exo::SchedulerError::UnknownActor {
+                    actor: ActorNodeId(explicit.clone()),
+                }
+                .into());
+            }
+        }
+        let mut ep = self
+            .persisted_root_state
+            .clone()
+            .unwrap_or_else(|| self.root_episode_with_tree(self.root_context_tree.clone()));
+        sched_cfg.configure_actor(&mut ep, root_id.actor_id(), self.seed);
+        let verified =
+            portia_exo::VerifiedExoTurnActuation::verify(mode.clone(), &ep, bpe_encoder)
+                .map_err(portia_exo::SchedulerError::from)?;
+        Ok((root_id, verified))
+    }
 }
 
 mod stepping;
 use stepping::step_scheduler_with_flight_policy_and_history;
 pub use stepping::{
-    prefill_context_tree_spans, resume_root_episode_slice, step_scheduler_with_flight_policy,
-    SteppedFlightSlice,
+    inject_episode_turn, prefill_context_tree_spans, resume_root_episode_slice,
+    step_scheduler_with_flight_policy, SteppedFlightSlice,
 };
 mod lifecycle;
 pub use lifecycle::{parse_hardware_profile_preset, FlightSession};

@@ -1,5 +1,129 @@
 use super::*;
 
+fn parse_cli_actor_id(raw: &str) -> std::result::Result<portia_exo::ActorId, String> {
+    portia_exo::ActorId::new(raw).map_err(|e| e.to_string())
+}
+
+/// CLI boundary parser lowering mutually-exclusive `--seed-think <TEXT>`,
+/// `--seed-think-file <PATH>`, or `--assistant-turn-json <PATH>` directly into the closed
+/// 2-variant [`portia_core::exo::ExoGuidedTurnMode`] sum type (`|Type| == |ValidStates|`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlightGuidedTurnArg(pub portia_core::exo::ExoGuidedTurnMode);
+
+impl clap::FromArgMatches for FlightGuidedTurnArg {
+    fn from_arg_matches(matches: &clap::ArgMatches) -> std::result::Result<Self, clap::Error> {
+        let seed_inline = matches.get_one::<String>("seed_think");
+        let seed_file = matches.get_one::<PathBuf>("seed_think_file");
+        let turn_json = matches.get_one::<PathBuf>("assistant_turn_json");
+        match (seed_inline, seed_file, turn_json) {
+            (Some(raw_stem), None, None) => {
+                let stem =
+                    portia_core::exo::ThinkStem::try_new(raw_stem.clone()).map_err(|e| {
+                        clap::Error::raw(
+                            clap::error::ErrorKind::ValueValidation,
+                            format!("invalid --seed-think: {e}\n"),
+                        )
+                    })?;
+                Ok(Self(portia_core::exo::ExoGuidedTurnMode::SeededThink(stem)))
+            }
+            (None, Some(path), None) => {
+                let raw = std::fs::read_to_string(path).map_err(|e| {
+                    clap::Error::raw(
+                        clap::error::ErrorKind::Io,
+                        format!("failed reading --seed-think-file {}: {e}\n", path.display()),
+                    )
+                })?;
+                let stem = portia_core::exo::ThinkStem::try_new(raw).map_err(|e| {
+                    clap::Error::raw(
+                        clap::error::ErrorKind::ValueValidation,
+                        format!("invalid --seed-think-file {}: {e}\n", path.display()),
+                    )
+                })?;
+                Ok(Self(portia_core::exo::ExoGuidedTurnMode::SeededThink(stem)))
+            }
+            (None, None, Some(path)) => {
+                let raw = std::fs::read_to_string(path).map_err(|e| {
+                    clap::Error::raw(
+                        clap::error::ErrorKind::Io,
+                        format!(
+                            "failed reading --assistant-turn-json {}: {e}\n",
+                            path.display()
+                        ),
+                    )
+                })?;
+                let spec = portia_core::exo::ExoAssistantTurnSpec::from_json_str(&raw).map_err(
+                    |e| {
+                        clap::Error::raw(
+                            clap::error::ErrorKind::ValueValidation,
+                            format!(
+                                "invalid --assistant-turn-json {}: {e}\n",
+                                path.display()
+                            ),
+                        )
+                    },
+                )?;
+                Ok(Self(portia_core::exo::ExoGuidedTurnMode::GuidedReplay(
+                    spec,
+                )))
+            }
+            (None, None, None) => Err(clap::Error::raw(
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "one of `--seed-think <TEXT>`, `--seed-think-file <PATH>`, or `--assistant-turn-json <PATH>` is required\n",
+            )),
+            (Some(_), Some(_), _) | (Some(_), None, Some(_)) | (None, Some(_), Some(_)) => {
+                Err(clap::Error::raw(
+                    clap::error::ErrorKind::ArgumentConflict,
+                    "`--seed-think`, `--seed-think-file`, and `--assistant-turn-json` are mutually exclusive\n",
+                ))
+            }
+        }
+    }
+
+    fn update_from_arg_matches(
+        &mut self,
+        matches: &clap::ArgMatches,
+    ) -> std::result::Result<(), clap::Error> {
+        *self = Self::from_arg_matches(matches)?;
+        Ok(())
+    }
+}
+
+impl clap::Args for FlightGuidedTurnArg {
+    fn augment_args(cmd: clap::Command) -> clap::Command {
+        cmd.arg(
+            clap::Arg::new("seed_think")
+                .long("seed-think")
+                .value_name("TEXT")
+                .help("Seeded inner Markdown `<|content_thinking|>` stem prefilled before autonomous continuation")
+                .value_parser(clap::value_parser!(String)),
+        )
+        .arg(
+            clap::Arg::new("seed_think_file")
+                .long("seed-think-file")
+                .value_name("PATH")
+                .help("UTF-8 Markdown file providing the seeded `<|content_thinking|>` stem (same `SeededThink` mode as `--seed-think`)")
+                .value_parser(clap::value_parser!(PathBuf)),
+        )
+        .arg(
+            clap::Arg::new("assistant_turn_json")
+                .long("assistant-turn-json")
+                .value_name("PATH")
+                .help("JSON file (`{ thinking, plan?, channel, payload }`) teacher-forced and executed as a `GuidedReplay` turn")
+                .value_parser(clap::value_parser!(PathBuf)),
+        )
+        .group(
+            clap::ArgGroup::new("inject_mode")
+                .args(["seed_think", "seed_think_file", "assistant_turn_json"])
+                .required(true)
+                .multiple(false),
+        )
+    }
+
+    fn augment_args_for_update(cmd: clap::Command) -> clap::Command {
+        Self::augment_args(cmd)
+    }
+}
+
 /// Subcommands under `portia-lab flight` (`Interactive Surgical Microscope`).
 #[derive(Subcommand, Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
@@ -108,6 +232,31 @@ pub enum FlightSubcommand {
         /// Keep container and `kv_slot`s warm on pause.
         #[arg(long)]
         keep_warm: Option<bool>,
+        #[arg(long)]
+        worker_url: Option<String>,
+        #[arg(long)]
+        worker_cmd: Option<String>,
+    },
+    /// Step a single guided actor turn (`--seed-think`, `--seed-think-file`, or
+    /// `--assistant-turn-json`) through `ActorScheduler` at `ΔPrefix = 0` (typically right after
+    /// `flight fork --at tN --branch-dir <child>`).
+    InjectTurn {
+        #[arg(long)]
+        run_dir: PathBuf,
+        /// Optional target actor identifier (defaults to the next runnable scheduler actor, e.g. `root`).
+        #[arg(long, value_parser = parse_cli_actor_id)]
+        actor: Option<portia_exo::ActorId>,
+        #[command(flatten)]
+        mode: FlightGuidedTurnArg,
+        /// Keep container, `jj` workspaces, and GPU `kv_slot`s warm after the injected turn.
+        #[arg(
+            long,
+            default_value_t = true,
+            action = clap::ArgAction::Set,
+            num_args = 0..=1,
+            default_missing_value = "true"
+        )]
+        keep_warm: bool,
         #[arg(long)]
         worker_url: Option<String>,
         #[arg(long)]

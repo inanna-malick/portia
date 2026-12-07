@@ -70,6 +70,8 @@ pub struct ExoGenerationBinding {
     thinking_budget_policy: portia_core::ThinkingBudgetPolicy,
     orient_budget: usize,
     branch_budgets: BTreeMap<ExoChannel, (Option<usize>, usize)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn_actuation: Option<portia_core::exo::ExoTurnActuationWire>,
 }
 
 impl ExoGenerationBinding {
@@ -91,6 +93,7 @@ impl ExoGenerationBinding {
             thinking_budget_policy: req.thinking_budget_policy,
             orient_budget: req.max_orient_thinking_tokens,
             branch_budgets,
+            turn_actuation: req.turn_actuation.clone(),
         }
     }
 }

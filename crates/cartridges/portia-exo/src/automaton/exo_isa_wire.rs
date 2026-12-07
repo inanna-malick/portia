@@ -59,7 +59,7 @@ pub const DEFAULT_MAX_TOOL_PAYLOAD_TOKENS: usize = 4_096;
 /// Default per-turn token budget for intra-CoT `## {Op} Plan` gear-shift spans.
 pub const DEFAULT_MAX_PLAN_GEAR_TOKENS: usize = 512;
 
-fn cached_exo_channel_grammar(
+pub(crate) fn cached_exo_channel_grammar(
     profile: ExoWireProfile,
     channel: ExoChannel,
 ) -> Result<GrammarCartridgeSpec, HarnessInternalError> {
@@ -93,7 +93,7 @@ fn cached_exo_channel_grammar(
 /// structural/coordination opcodes (`{Fork, Fold, Rewind, Commit, MsgParent, MsgSubagent}`),
 /// keeping workhorse coding opcodes (`{Read, Rg, Edit, Bash, Python, Escalate, Respond}`) on the
 /// zero-gear-shift fast-path.
-fn default_plan_header_for_channel(channel: ExoChannel) -> Option<&'static str> {
+pub(crate) fn default_plan_header_for_channel(channel: ExoChannel) -> Option<&'static str> {
     match channel {
         ExoChannel::Fork => Some("\n\n## Fork Plan\n"),
         ExoChannel::Fold => Some("\n\n## Fold Plan\n"),
@@ -280,5 +280,15 @@ pub fn parse_channel_payload(
         ExoWireProfile::NativeSympathetic => {
             NativeCodingToolset::decode_exo_call(channel, raw_payload)
         }
+    }
+}
+
+pub fn encode_channel_payload(
+    profile: ExoWireProfile,
+    call: &ExoToolCall,
+) -> Result<String, ModelVisibleToolError> {
+    match profile {
+        ExoWireProfile::LegacyJson => LegacyJsonToolset::encode_exo_call(call),
+        ExoWireProfile::NativeSympathetic => NativeCodingToolset::encode_exo_call(call),
     }
 }

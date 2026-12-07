@@ -671,6 +671,7 @@ class _SiblingsReceipts:
                 sib_dict["visit41_anchor_id"] = int(visit41_anchor_id_k)
             if sib_states_blob_sha is not None:
                 sib_dict["states_blob_sha256"] = sib_states_blob_sha
+            sib_dict["turn_origin"] = "deflated_sibling"
             siblings_out.append(sib_dict)
 
         reply: dict[str, Any] = {

@@ -264,8 +264,9 @@ impl GymTraceDeck {
                     channel, bank_spans_json, pre_turn_jj_op_id, jj_op_id, jj_commit_id,
                     rng_seed, posture_after, outcome_ok, deflation_spec_sha16,
                     visit41_anchor_id, v41_whitened_max_lag4_cos, l23_clause_attn_mass_json,
-                    opcode_logits_13_json, anchor_telemetry_json, thinking_budget_forced, termination, wire_profile, capture_provenance
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
+                    opcode_logits_13_json, anchor_telemetry_json, thinking_budget_forced,
+                    termination, turn_origin, wire_profile, capture_provenance
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)
                 "#,
             )
             .bind(episode_id)
@@ -290,6 +291,7 @@ impl GymTraceDeck {
             .bind(anchor_telemetry_json)
             .bind(rec.thinking_budget_forced)
             .bind(serde_json::to_value(rec.termination)?.as_str())
+            .bind(rec.turn_origin.as_str())
             .bind(serde_json::to_value(rec.wire_profile)?.as_str())
             .bind(rec.capture_provenance.as_ref().map(serde_json::to_string).transpose()?)
             .execute(pool)
@@ -475,7 +477,7 @@ impl GymTraceDeck {
                    bank_spans_json, pre_turn_jj_op_id, jj_op_id, jj_commit_id,
                    rng_seed, posture_after, outcome_ok, deflation_spec_sha16,
                    visit41_anchor_id, v41_whitened_max_lag4_cos, l23_clause_attn_mass_json,
-                   opcode_logits_13_json, anchor_telemetry_json, thinking_budget_forced, termination, wire_profile, capture_provenance
+                   opcode_logits_13_json, anchor_telemetry_json, thinking_budget_forced, turn_origin, termination, wire_profile, capture_provenance
             FROM exo_turns
             WHERE episode_id = ?1 AND channel IS NOT NULL
             ORDER BY global_step ASC
@@ -539,10 +541,26 @@ impl GymTraceDeck {
                 .filter(|s| !s.trim().is_empty())
                 .and_then(|s| serde_json::from_str(&s).ok());
 
-            let capture_provenance = row.try_get::<Option<String>, _>("capture_provenance")?
-                .map(|raw| serde_json::from_str(&raw)).transpose()?;
+            let capture_provenance: Option<portia_core::exo::lab_bridge::D1CaptureProvenance> = row
+                .try_get::<Option<String>, _>("capture_provenance")?
+                .map(|raw| serde_json::from_str(&raw))
+                .transpose()?;
+            let turn_origin = match row
+                .try_get::<Option<String>, _>("turn_origin")
+                .ok()
+                .flatten()
+                .filter(|s| !s.trim().is_empty())
+            {
+                Some(raw_origin) => raw_origin
+                    .parse::<portia_core::exo::ExoTurnOrigin>()
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?,
+                None => capture_provenance
+                    .as_ref()
+                    .map_or(portia_core::exo::ExoTurnOrigin::Stock, |p| p.turn_origin),
+            };
             out.push(ActorTurnStreamRecord {
                 thinking_budget_forced: row.try_get("thinking_budget_forced")?,
+                turn_origin,
                 termination: serde_json::from_value(row.try_get::<String, _>("termination")?.into())?,
                 wire_profile: serde_json::from_value(row.try_get::<String, _>("wire_profile")?.into())?,
                 capture_provenance,

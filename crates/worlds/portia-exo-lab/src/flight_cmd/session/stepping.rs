@@ -279,6 +279,7 @@ where
                     actor_id: rec.actor_id.as_str().to_string(),
                     role_stance: rec.role_stance,
                     channel: rec.channel,
+                    turn_origin: rec.turn_origin,
                     pre_turn_jj_op_id: RecordedVcsCoordinate::from_raw(&rec.pre_turn_jj_op_id),
                     post_turn_jj_op_id: RecordedVcsCoordinate::from_raw(&rec.jj_op_id),
                     post_turn_jj_commit_id: RecordedVcsCoordinate::from_raw(&rec.jj_commit_id),
@@ -398,6 +399,40 @@ where
     )
     .await?;
     session.step_until_pause(worker, step_limit).await?;
+    let root_terminal = session.scheduler.is_root_terminal();
+    *state = session.state;
+    Ok((session.scheduler.into_sandbox(), root_terminal))
+}
+
+/// Surgical single-turn actuation (`portia-lab flight inject-turn`) routed directly through the
+/// single `FlightSession::resume` + `ActorScheduler::stage_guided_turn` + `step_until_pause(Some(1))`
+/// coalgebraic trunk (`0` parallel execution loops).
+pub async fn inject_episode_turn<P, W>(
+    state: &mut FlightSessionState,
+    sandbox: JjSandbox<P>,
+    worker: &mut W,
+    bpe_encoder: Arc<dyn PlainBpeEncoder>,
+    target_actor: Option<&portia_exo::ActorId>,
+    mode: portia_core::exo::ExoGuidedTurnMode,
+    warm_kv_already_live: bool,
+) -> Result<(JjSandbox<P>, bool), GymError>
+where
+    P: GuestExecPort,
+    W: WorkerTransport + ?Sized,
+{
+    let mut session = FlightSession::resume(
+        state.clone(),
+        sandbox,
+        worker,
+        bpe_encoder,
+        warm_kv_already_live,
+    )
+    .await?;
+    let target_node = target_actor.cloned().map(ActorNodeId);
+    let _ = session
+        .scheduler
+        .stage_guided_turn(target_node.as_ref(), mode)?;
+    session.step_until_pause(worker, Some(1)).await?;
     let root_terminal = session.scheduler.is_root_terminal();
     *state = session.state;
     Ok((session.scheduler.into_sandbox(), root_terminal))

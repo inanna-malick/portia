@@ -294,6 +294,7 @@ pub fn arb_exo_isa_turn_request_spec() -> BoxedStrategy<ExoIsaTurnRequestSpec> {
                 capture_anchor_kinds,
                 states_safetensors_out,
                 emit_states_blob,
+                turn_actuation: None,
             },
         )
         .boxed()

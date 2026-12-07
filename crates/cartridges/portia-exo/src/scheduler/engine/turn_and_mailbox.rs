@@ -464,6 +464,9 @@ pub(super) fn format_recoverable_fork_error(err: &SchedulerError) -> String {
         | SchedulerError::IntegrationConflict { .. }
         | SchedulerError::Harness(_)
         | SchedulerError::ThinkingBudgetAborted { .. }
+        | SchedulerError::ActorNotRunnableForInjection { .. }
+        | SchedulerError::NoRunnableActorForInjection
+        | SchedulerError::GuidedTurnRejected(_)
         | SchedulerError::Runtime(_) => err.to_string(),
     }
 }

@@ -1185,6 +1185,7 @@ async fn sustained_80_turn_safetensors_deflation_stream_stays_under_12_mib_with_
             "ep-80-turn-deflation",
             &ActorTurnStreamRecord {
                 thinking_budget_forced: false,
+                turn_origin: Default::default(),
                 termination: portia_core::exo::ExoTurnTerminationKind::Clean,
                 wire_profile: Default::default(),
                 capture_provenance: None,
@@ -2066,6 +2067,7 @@ fn b12_trace_bisect_keys_sqlite_jsonl_and_archives_by_attempt_id_and_rejects_amb
                     let dig = sb.tracked_tree_digest().await.expect("post_op");
                     recs.push(ActorTurnStreamRecord {
                         thinking_budget_forced: false,
+                        turn_origin: Default::default(),
                         termination: portia_core::exo::ExoTurnTerminationKind::Clean,
                         wire_profile: Default::default(),
                         capture_provenance: None,
@@ -2401,6 +2403,7 @@ async fn b2_b4_b12_per_anchor_telemetry_sqlite_d1_roundtrip_distinct_kdiv_guard_
     write_states_safetensors_atomic(&st0, &stage0.join("states.safetensors")).unwrap();
     let mut t0_vec = vec![ActorTurnStreamRecord {
         thinking_budget_forced: false,
+        turn_origin: Default::default(),
         termination: portia_core::exo::ExoTurnTerminationKind::Clean,
         wire_profile: Default::default(),
         capture_provenance: None,
@@ -2507,6 +2510,7 @@ async fn b2_b4_b12_per_anchor_telemetry_sqlite_d1_roundtrip_distinct_kdiv_guard_
     };
     let rec1 = ActorTurnStreamRecord {
         thinking_budget_forced: false,
+        turn_origin: Default::default(),
         termination: portia_core::exo::ExoTurnTerminationKind::Clean,
         wire_profile: Default::default(),
         capture_provenance: None,

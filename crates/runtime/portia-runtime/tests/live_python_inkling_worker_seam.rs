@@ -290,6 +290,7 @@ impl CoalgebraDomainEnv<InklingExoIsaProtocol> for LiveSeamExoEnv {
             capture_anchor_kinds: Vec::new(),
             states_safetensors_out: None,
             emit_states_blob: false,
+            turn_actuation: None,
         })
     }
 

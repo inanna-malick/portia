@@ -1026,12 +1026,14 @@ pub mod optional_capture_source {
     }
 }
 
-/// Measured source weights and sampling settings of a captured D1 anchor.
+/// Measured source weights, sampling settings, and causal turn origin of a captured D1 anchor.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "RawCaptureProvenance")]
 pub struct D1CaptureProvenance {
     pub effort_milli: TmlReasoningEffort,
     pub sampling: super::ExoSamplingParams,
+    #[serde(default)]
+    pub turn_origin: super::ExoTurnOrigin,
     #[serde(flatten)]
     pub cartridge: CaptureCartridgeSource,
 }
@@ -1040,6 +1042,8 @@ pub struct D1CaptureProvenance {
 struct RawCaptureProvenance {
     effort_milli: TmlReasoningEffort,
     sampling: super::ExoSamplingParams,
+    #[serde(default)]
+    turn_origin: super::ExoTurnOrigin,
     #[serde(flatten)]
     cartridge: CaptureCartridgeSource,
 }
@@ -1053,7 +1057,12 @@ impl TryFrom<RawCaptureProvenance> for D1CaptureProvenance {
         {
             return Err(CoreProtocolError::BoundaryViolation("invalid D1 sampling settings".into()));
         }
-        Ok(Self { effort_milli: raw.effort_milli, sampling: raw.sampling, cartridge: raw.cartridge })
+        Ok(Self {
+            effort_milli: raw.effort_milli,
+            sampling: raw.sampling,
+            turn_origin: raw.turn_origin,
+            cartridge: raw.cartridge,
+        })
     }
 }
 
@@ -1061,6 +1070,24 @@ impl D1CaptureProvenance {
     pub fn new(
         effort_milli: TmlReasoningEffort, sampling: super::ExoSamplingParams, cartridge: CaptureCartridgeSource,
     ) -> Result<Self, CoreProtocolError> {
-        RawCaptureProvenance { effort_milli, sampling, cartridge }.try_into()
+        RawCaptureProvenance {
+            effort_milli,
+            sampling,
+            turn_origin: super::ExoTurnOrigin::Stock,
+            cartridge,
+        }
+        .try_into()
+    }
+
+    #[must_use]
+    pub const fn with_turn_origin(mut self, turn_origin: super::ExoTurnOrigin) -> Self {
+        self.turn_origin = turn_origin;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_autonomous_coda(&self) -> bool {
+        self.turn_origin.is_autonomous_coda()
     }
 }

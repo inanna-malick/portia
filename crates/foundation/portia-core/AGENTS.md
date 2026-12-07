@@ -26,7 +26,7 @@ This crate owns the pure protocol and domain types shared by the worker, runtime
 
 ## Inkling thinking closure
 
-`ExoIsaTurnRequestSpec` binds the effort, wire profile, branch budgets, sampling and thinking-budget policy. `InklingExoIsaProtocol` verifies that a forced close follows exactly the active orient or plan budget. The harness consumes `[200010, 200001]` on the resolved orient bank and marks that span. Sampled plain token IDs remain authoritative for retained thinking. The selected Exo profile handles strict payload decoding. [Inkling wire](src/relay/protocol/inkling_exo_isa/)
+`ExoIsaTurnRequestSpec` binds the effort, wire profile, branch budgets, sampling, thinking-budget policy and optional `ExoTurnActuationWire` (`SeededThink` vs `GuidedReplay`, lowered from the closed two-variant `ExoGuidedTurnMode` sum type and validated `ThinkStem`). `InklingExoIsaProtocol` verifies that a forced close follows exactly the active orient or plan budget, that a seeded stem begins `ThinkingBody`, and that a guided replay matches its declared channel and payload. The harness consumes `[200010, 200001]` on the resolved orient bank and marks that span. Sampled plain token IDs remain authoritative for retained thinking. `ExoTurnOrigin` (`Stock | DeflatedSibling | SeededThink | GuidedReplay`) distinguishes autonomous coda selection (`is_autonomous_coda() == true` for `Stock`, `DeflatedSibling` and `SeededThink`) from teacher-forced `GuidedReplay` across `ExoIsaTurnOutput` and `D1CaptureProvenance`. The selected Exo profile handles strict payload decoding. [Inkling wire](src/relay/protocol/inkling_exo_isa/) · [Turn actuation](src/exo/inject.rs)
 
 ## Verification
 

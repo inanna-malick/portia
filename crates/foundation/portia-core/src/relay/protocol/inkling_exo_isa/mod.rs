@@ -79,6 +79,8 @@ pub struct ExoIsaTurnRequestSpec {
     pub states_safetensors_out: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub emit_states_blob: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_actuation: Option<crate::exo::ExoTurnActuationWire>,
 }
 
 impl Default for ExoIsaTurnRequestSpec {
@@ -102,6 +104,7 @@ impl Default for ExoIsaTurnRequestSpec {
             capture_anchor_kinds: Vec::new(),
             states_safetensors_out: None,
             emit_states_blob: false,
+            turn_actuation: None,
         }
     }
 }
@@ -367,6 +370,11 @@ pub struct ExoIsaTurnOutput {
     pub k_div_pre_cursor: Option<ExoCursorSiteCapture>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub k_div_post_cursor: Option<ExoCursorSiteCapture>,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::exo::ExoTurnOrigin::is_stock_ref"
+    )]
+    pub turn_origin: crate::exo::ExoTurnOrigin,
 }
 
 impl Default for ExoIsaTurnOutput {
@@ -407,6 +415,7 @@ impl Default for ExoIsaTurnOutput {
             k_div_offset: None,
             k_div_pre_cursor: None,
             k_div_post_cursor: None,
+            turn_origin: crate::exo::ExoTurnOrigin::Stock,
         }
     }
 }

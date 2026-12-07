@@ -201,11 +201,18 @@ where
     };
 
     Ok(MinedSiblingRollout {
-        capture_provenance: Some(portia_core::exo::lab_bridge::D1CaptureProvenance::new(
-            spec.effort,
-            portia_core::ExoSamplingParams { seed: Some(eff_seed), ..spec.sampling.clone() },
-            source.clone(),
-        ).map_err(portia_exo::HarnessInternalError::CoreProtocol)?),
+        capture_provenance: Some(
+            portia_core::exo::lab_bridge::D1CaptureProvenance::new(
+                spec.effort,
+                portia_core::ExoSamplingParams {
+                    seed: Some(eff_seed),
+                    ..spec.sampling.clone()
+                },
+                source.clone(),
+            )
+            .map_err(portia_exo::HarnessInternalError::CoreProtocol)?
+            .with_turn_origin(portia_core::exo::ExoTurnOrigin::DeflatedSibling),
+        ),
         sibling_index: sib_idx,
         seed: eff_seed,
         discovery_arm,

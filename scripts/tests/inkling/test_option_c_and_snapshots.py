@@ -1031,6 +1031,153 @@ class InklingOptionCSnapshotsAndSlotsTests(unittest.TestCase):
                 )
                 self.assertEqual(rep_evicted["seq_len_after"], len(expected_after))
 
+    def test_seeded_think_and_guided_replay_actuation_and_grammar_guards(self) -> None:
+        import tempfile
+
+        _, _, engine = fresh_mini_engine()
+        encode = engine.plain_codec.encode_plain
+        prefix = [TOK_MESSAGE_USER, TOK_CONTENT_TEXT, 41, 42, TOK_END_MESSAGE]
+        branch_read = {
+            "channel": "read",
+            "payload_bank": "Base",
+            "payload_grammar": {"LarkGrammar": 'start: "src/lib.rs"'},
+            "max_payload_tokens": 16,
+        }
+        branch_commit = {
+            "channel": "commit",
+            "payload_bank": "Base",
+            "payload_grammar": {"LarkGrammar": 'start: "verify: pytest"'},
+            "max_payload_tokens": 16,
+            "plan_gear_shift": {
+                "plan_bank": "Base",
+                "section_header_markdown": "\n\n## Commit Plan\n",
+                "max_plan_tokens": 24,
+                "arm_visit41_deflator": False,
+            },
+        }
+
+        # 1. SeededThink fast-forwards open Markdown code fence across stem_token_ids, preserves
+        #    UTF-8 decoding, rejects early close inside unclosed fence, and completes autonomously:
+        handle_inkling_worker_request(
+            engine,
+            {"op": "prefill", "kv_slot": "inj_seed", "bank": "Base", "token_batches": [prefix], "reset_kv": True},
+        )
+        stem_md = "## [lcp] Inspecting\n```python\nx = 1\n"
+        stem_ids = encode(stem_md)
+        close_fence_ids = encode("```\n")
+        sample_queue = list(close_fence_ids) + [TOK_END_MESSAGE]
+
+        def choose_seeded(logits, **kwargs):
+            if sample_queue:
+                nxt = sample_queue.pop(0)
+                if nxt == close_fence_ids[0]:
+                    # Unclosed code fence from seeded stem MUST mask out TOK_END_MESSAGE!
+                    self.assertFalse(torch.isfinite(logits[TOK_END_MESSAGE]))
+                self.assertTrue(torch.isfinite(logits[nxt]))
+                return nxt
+            if torch.isfinite(logits[EXO_CHANNEL_TOKEN_IDS["read"]]):
+                return EXO_CHANNEL_TOKEN_IDS["read"]
+            return TOK_END_MESSAGE
+
+        with mock.patch.object(engine, "_sample_from_logits", side_effect=choose_seeded):
+            res_seed = handle_inkling_worker_request(
+                engine,
+                {
+                    "op": "generate_span",
+                    "kv_slot": "inj_seed",
+                    "effort": 990,
+                    "max_orient_thinking_tokens": len(stem_ids) + len(close_fence_ids) + 4,
+                    "branches": [branch_read],
+                    "turn_actuation": {
+                        "mode": "seeded_think",
+                        "stem_markdown": stem_md,
+                        "stem_token_ids": stem_ids,
+                    },
+                },
+            )
+        self.assertEqual(res_seed["status"], "generated_span")
+        self.assertEqual(res_seed["turn_origin"], "seeded_think")
+        self.assertEqual(res_seed["channel"], "read")
+        self.assertEqual(res_seed["orient_thinking_md"], stem_md + "```\n")
+        self.assertEqual(res_seed["raw_payload"], "src/lib.rs")
+        verify_option_c_pen_schedule(res_seed["spans"])
+
+        # SeededThink budget violation fails closed before mutating slot KV:
+        seq_before_bad = len(engine._kv_slots["inj_seed"].session_token_ids)
+        with self.assertRaisesRegex(ValueError, "must be < max_orient_thinking_tokens"):
+            handle_inkling_worker_request(
+                engine,
+                {
+                    "op": "generate_span",
+                    "kv_slot": "inj_seed",
+                    "effort": 990,
+                    "max_orient_thinking_tokens": len(stem_ids),
+                    "branches": [branch_read],
+                    "turn_actuation": {
+                        "mode": "seeded_think",
+                        "stem_markdown": stem_md,
+                        "stem_token_ids": stem_ids,
+                    },
+                },
+            )
+        self.assertEqual(len(engine._kv_slots["inj_seed"].session_token_ids), seq_before_bad)
+
+        # 2. GuidedReplay forwards complete thinking + plan + opcode + payload through KV, captures
+        #    on-prefix D1 states + opcode_logits_13, and rejects incomplete Markdown or bad payloads:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            st_out = str(Path(tmpdir) / "states.safetensors")
+            handle_inkling_worker_request(
+                engine,
+                {"op": "prefill", "kv_slot": "inj_guided", "bank": "Base", "token_batches": [prefix], "reset_kv": True},
+            )
+            with self.assertRaisesRegex(ValueError, "incomplete construct at end"):
+                handle_inkling_worker_request(
+                    engine,
+                    {
+                        "op": "generate_span",
+                        "kv_slot": "inj_guided",
+                        "effort": 990,
+                        "max_orient_thinking_tokens": 64,
+                        "branches": [branch_read],
+                        "turn_actuation": {
+                            "mode": "guided_replay",
+                            "orient_thinking_md": "```python\nunclosed\n",
+                            "channel": "read",
+                            "raw_payload": "src/lib.rs",
+                        },
+                    },
+                )
+            self.assertEqual(engine._kv_slots["inj_guided"].session_token_ids, prefix)
+
+            res_guided = handle_inkling_worker_request(
+                engine,
+                {
+                    "op": "generate_span",
+                    "kv_slot": "inj_guided",
+                    "effort": 990,
+                    "max_orient_thinking_tokens": 64,
+                    "branches": [branch_read, branch_commit],
+                    "capture_anchor_kinds": ["cot_end_handoff"],
+                    "states_safetensors_out": st_out,
+                    "turn_actuation": {
+                        "mode": "guided_replay",
+                        "orient_thinking_md": "Ready to seal commit.\n",
+                        "plan_body_md": "Run pytest check.\n",
+                        "channel": "commit",
+                        "raw_payload": "verify: pytest",
+                    },
+                },
+            )
+            self.assertEqual(res_guided["status"], "generated_span")
+            self.assertEqual(res_guided["turn_origin"], "guided_replay")
+            self.assertEqual(res_guided["channel"], "commit")
+            self.assertEqual(res_guided["plan_section_md"], "\n\n## Commit Plan\nRun pytest check.\n")
+            self.assertEqual(res_guided["raw_payload"], "verify: pytest")
+            self.assertIn("commit", res_guided["opcode_logits_13"])
+            self.assertEqual(res_guided["captured_anchor_kinds"], ["cot_end_handoff"])
+            self.assertTrue(Path(st_out).is_file())
+            verify_option_c_pen_schedule(res_guided["spans"])
+
 
 if __name__ == "__main__":
     unittest.main()

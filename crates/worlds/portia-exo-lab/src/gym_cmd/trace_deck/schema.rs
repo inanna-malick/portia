@@ -25,6 +25,7 @@ pub(super) async fn migrate_turns(pool: &SqlitePool) -> Result<(), GymError> {
                         anchor_telemetry_json TEXT,
                         thinking_budget_forced INTEGER NOT NULL DEFAULT 0,
                         termination TEXT NOT NULL DEFAULT 'clean',
+                        turn_origin TEXT NOT NULL DEFAULT 'stock',
                         wire_profile TEXT NOT NULL DEFAULT 'LegacyJson',
                         capture_provenance TEXT,
                         aborted_attempt_json TEXT,
@@ -35,7 +36,9 @@ pub(super) async fn migrate_turns(pool: &SqlitePool) -> Result<(), GymError> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query(SCHEMA).execute(&mut *tx).await?;
     let columns = sqlx::query("PRAGMA table_info(exo_turns)").fetch_all(&mut *tx).await?;
-    if !columns.iter().any(|r| r.get::<String, _>("name") == "termination") {
+    let has_termination = columns.iter().any(|r| r.get::<String, _>("name") == "termination");
+    let has_turn_origin = columns.iter().any(|r| r.get::<String, _>("name") == "turn_origin");
+    if !has_termination {
         sqlx::query(&SCHEMA.replace("IF NOT EXISTS exo_turns", "exo_turns_upgraded"))
             .execute(&mut *tx).await?;
         // Use column names discovered by SQLite. Some historical decks predate the telemetry columns.
@@ -47,6 +50,9 @@ pub(super) async fn migrate_turns(pool: &SqlitePool) -> Result<(), GymError> {
             .execute(&mut *tx).await?;
         sqlx::query("DROP TABLE exo_turns").execute(&mut *tx).await?;
         sqlx::query("ALTER TABLE exo_turns_upgraded RENAME TO exo_turns").execute(&mut *tx).await?;
+    } else if !has_turn_origin {
+        sqlx::query("ALTER TABLE exo_turns ADD COLUMN turn_origin TEXT NOT NULL DEFAULT 'stock'")
+            .execute(&mut *tx).await?;
     }
     tx.commit().await?;
     Ok(())

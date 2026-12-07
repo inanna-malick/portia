@@ -492,7 +492,30 @@ impl WorkerTransport for SurgicalMockWorker {
                 .or_default()
                 .insert(pre_snap.clone(), cur_spans);
         }
-        let planned = self.turns.pop_front().expect("queued mock turn");
+        let (planned, resolved_origin) = match &spec.turn_actuation {
+            None => (
+                self.turns.pop_front().expect("queued mock turn"),
+                portia_core::exo::ExoTurnOrigin::Stock,
+            ),
+            Some(portia_core::exo::ExoTurnActuationWire::SeededThink(seeded)) => {
+                let mut cont = self
+                    .turns
+                    .pop_front()
+                    .expect("queued mock continuation turn for SeededThink");
+                cont.thinking_md = format!("{}{}", seeded.stem_markdown.as_str(), cont.thinking_md);
+                (cont, portia_core::exo::ExoTurnOrigin::SeededThink)
+            }
+            Some(portia_core::exo::ExoTurnActuationWire::GuidedReplay(guided)) => (
+                PlannedTurn {
+                    channel: guided.channel,
+                    thinking_md: guided.orient_thinking_md.clone(),
+                    raw_payload: guided.raw_payload.clone(),
+                    v41_cos: 0.14,
+                    clause_masses: vec![0.52, 0.48],
+                },
+                portia_core::exo::ExoTurnOrigin::GuidedReplay,
+            ),
+        };
         let streamed_aid = match spec.states_safetensors_out.as_deref() {
             Some(st_path) if !spec.capture_anchor_kinds.is_empty() => {
                 use portia_compiler_inkling::d1_bundle::states_io::write_states_safetensors_atomic;
@@ -595,6 +618,7 @@ impl WorkerTransport for SurgicalMockWorker {
             planned.clause_masses,
             streamed_aid,
         );
+        out.turn_origin = resolved_origin;
         if !self.next_opcode_logits_13.is_empty() {
             out.opcode_logits_13 = std::mem::take(&mut self.next_opcode_logits_13);
         }
@@ -3711,4 +3735,501 @@ async fn b7_b9_b11_shortened_warm_prefix_resume_live_child_fork_guard_patch_eval
         drift_err.to_string().contains("cartridge"),
         "expected cartridge drift error, got {drift_err}"
     );
+}
+
+#[tokio::test]
+async fn flight_inject_turn_cli_sum_type_seeded_think_guided_replay_and_downstream_fork_cold_rebuild()
+{
+    use portia_compiler_inkling::{read_d1_anchors_parquet, resolve_d1_bundle_read_paths};
+    use portia_core::exo::{
+        CartridgeRequestSpec, ExoAssistantTurnSpec, ExoGuidedTurnMode, ExoTurnOrigin,
+        ExoWireProfile, ThinkStem,
+    };
+    use portia_exo_lab::{
+        inject_episode_turn, load_turn_records_from_jsonl_file, FlightGuidedTurnArg,
+        FlightSessionState, GymTraceDeck,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let stem_file = tmp.path().join("lcp_stem.md");
+    let multi_kb_stem = format!(
+        "## [lcp] Replaying stock deliberation up to pivot\n{}\n```python\ndef check(x=\"ok\"):\n    return x\n```\nPivot: inspect target file before editing.\n",
+        "Analysis paragraph with `backticks`, \"quotes\", and symbols.\n".repeat(36)
+    );
+    assert!(multi_kb_stem.len() > 2_000);
+    std::fs::write(&stem_file, &multi_kb_stem).expect("write stem file");
+
+    let turn_json_file = tmp.path().join("guided_edit.json");
+    std::fs::write(
+        &turn_json_file,
+        r#"{"thinking":"Apply verified surgical fix.\n","channel":"edit","payload":{"edits":[{"path":"app.py","old":"return 0\n","new":"return 1\n"}]}}"#,
+    )
+    .expect("write turn json");
+
+    // 1. CLI boundary sum-type parsing: `--seed-think` and `--seed-think-file` BOTH lower directly
+    //    into `ExoGuidedTurnMode::SeededThink(ThinkStem)`, and `--assistant-turn-json` lowers into
+    //    `ExoGuidedTurnMode::GuidedReplay(ExoAssistantTurnSpec)`, with strict mutual exclusion!
+    let parsed_inline = LabCli::try_parse_from([
+        "portia-lab",
+        "flight",
+        "inject-turn",
+        "--run-dir",
+        "/tmp/child",
+        "--seed-think",
+        &multi_kb_stem,
+    ])
+    .expect("parse inline --seed-think");
+    let parsed_file = LabCli::try_parse_from([
+        "portia-lab",
+        "flight",
+        "inject-turn",
+        "--run-dir",
+        "/tmp/child",
+        "--seed-think-file",
+        stem_file.to_str().unwrap(),
+    ])
+    .expect("parse --seed-think-file");
+    let (
+        LabCommands::Flight {
+            action:
+                FlightSubcommand::InjectTurn {
+                    mode: FlightGuidedTurnArg(mode_inline),
+                    keep_warm: kw_default,
+                    ..
+                },
+        },
+        LabCommands::Flight {
+            action:
+                FlightSubcommand::InjectTurn {
+                    mode: FlightGuidedTurnArg(mode_file),
+                    ..
+                },
+        },
+    ) = (parsed_inline.command, parsed_file.command)
+    else {
+        panic!("expected FlightSubcommand::InjectTurn");
+    };
+    assert!(kw_default);
+    assert_eq!(mode_inline, mode_file);
+    assert!(matches!(mode_file, ExoGuidedTurnMode::SeededThink(_)));
+
+    let parsed_guided = LabCli::try_parse_from([
+        "portia-lab",
+        "flight",
+        "inject-turn",
+        "--run-dir",
+        "/tmp/child",
+        "--actor",
+        "root",
+        "--assistant-turn-json",
+        turn_json_file.to_str().unwrap(),
+        "--keep-warm=false",
+    ])
+    .expect("parse --assistant-turn-json");
+    let LabCommands::Flight {
+        action:
+            FlightSubcommand::InjectTurn {
+                actor,
+                mode: FlightGuidedTurnArg(mode_guided),
+                keep_warm: kw_false,
+                ..
+            },
+    } = parsed_guided.command
+    else {
+        panic!("expected FlightSubcommand::InjectTurn");
+    };
+    assert_eq!(actor, Some(portia_exo::ActorId::root()));
+    assert!(!kw_false);
+    assert!(matches!(mode_guided, ExoGuidedTurnMode::GuidedReplay(_)));
+
+    // Mutual exclusion & missing-mode rejection at the CLI door:
+    assert!(LabCli::try_parse_from([
+        "portia-lab",
+        "flight",
+        "inject-turn",
+        "--run-dir",
+        "/tmp/child",
+    ])
+    .is_err());
+    assert!(LabCli::try_parse_from([
+        "portia-lab",
+        "flight",
+        "inject-turn",
+        "--run-dir",
+        "/tmp/child",
+        "--seed-think",
+        "a\n",
+        "--seed-think-file",
+        stem_file.to_str().unwrap(),
+    ])
+    .is_err());
+    assert!(LabCli::try_parse_from([
+        "portia-lab",
+        "flight",
+        "inject-turn",
+        "--run-dir",
+        "/tmp/child",
+        "--seed-think-file",
+        stem_file.to_str().unwrap(),
+        "--assistant-turn-json",
+        turn_json_file.to_str().unwrap(),
+    ])
+    .is_err());
+
+    // 2. Boot a local workspace FlightSession, step 1 Stock turn, then `flight fork --at t0` (`ΔPrefix = 0`):
+    let src_repo = tmp.path().join("src_repo");
+    std::fs::create_dir_all(&src_repo).unwrap();
+    run_git(&src_repo, &["init"]);
+    std::fs::write(src_repo.join("app.py"), "def val():\n    return 0\n").unwrap();
+    seed_file_check(&src_repo, "app.py", "def val():\n    return 1\n");
+    run_git(&src_repo, &["add", "."]);
+    let base_sha = GitCommitSha::try_new(run_git(&src_repo, &["commit", "-m", "init"])
+        .lines()
+        .next()
+        .map(|_| run_git(&src_repo, &["rev-parse", "HEAD"]))
+        .unwrap())
+    .unwrap();
+
+    let parent_run_dir = tmp.path().join("parent_flight");
+    let parent_ws = parent_run_dir.join("workspace");
+    let disp_parent = portia_exo::DisposableSandboxDir::from_flight_workspace_source(
+        &portia_exo::FlightWorkspaceSource::SourceRepoToClone(src_repo.clone()),
+        &parent_ws,
+    )
+    .unwrap();
+    let _ = reset_local_git_workspace_to_base_rev(&disp_parent, base_sha.as_str()).unwrap();
+    let parent_sb = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(disp_parent),
+        WorkspaceLease::default(),
+    )
+    .await
+    .unwrap();
+
+    let enc: Arc<dyn PlainBpeEncoder> = Arc::new(BytePlusOneBpeEncoder);
+    let mut worker = SurgicalMockWorker::default();
+    worker.turns.push_back(PlannedTurn {
+        channel: ExoChannel::Read,
+        thinking_md: "Stock turn 0 inspection.\n".to_string(),
+        raw_payload: r#"{"path":"app.py"}"#.to_string(),
+        v41_cos: 0.22,
+        clause_masses: vec![0.6, 0.4],
+    });
+
+    let mut profile = RunResourceProfile::from_preset(HardwareProfilePreset::DeterministicTest);
+    profile.max_orient_thinking_tokens = 4_096;
+    let target = FlightTargetSpec::LocalWorkspace {
+        workspace_root: parent_ws.clone(),
+        prompt: "Fix `val()` in `app.py` to return 1.".to_string(),
+        base_git_rev: base_sha.clone(),
+        test_cmd: Some("python3 -m unittest test_workspace".to_string()),
+    };
+    let mut session = FlightSession::boot(
+        &parent_run_dir,
+        "parent-flight",
+        target,
+        "Fix `val()` in `app.py` to return 1.",
+        "thinkingmachines/Inkling-2-Mini",
+        CartridgeRequestSpec::UnpatchedBase,
+        None,
+        TmlReasoningEffort::XHigh099,
+        ExoWireProfile::LegacyJson,
+        Default::default(),
+        Some(77),
+        profile,
+        true,
+        Some(D1ExperimentArm::Stock),
+        &mut worker,
+        parent_sb,
+        enc.clone(),
+    )
+    .await
+    .unwrap();
+    session.step_until_pause(&mut worker, Some(1)).await.unwrap();
+    assert_eq!(session.state.turn_records.len(), 1);
+    assert_eq!(session.state.turn_records[0].turn_origin, ExoTurnOrigin::Stock);
+    assert_eq!(
+        session.state.turn_checkpoints[0].turn_origin,
+        ExoTurnOrigin::Stock
+    );
+
+    // Fork `--at t0 --branch-dir <child>` (`ΔPrefix = 0`):
+    let child_dir = tmp.path().join("child_branch");
+    let fork_rec = fork_flight_branch_at_turn(
+        &mut session.state,
+        &FlightTurnSelector::GlobalStep(GlobalStep::new(0)),
+        Some("child-inj"),
+        Some(&child_dir),
+        Some(&mut worker),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fork_rec.branch_run_dir, child_dir);
+
+    let mut child_state = FlightSessionState::load(&child_dir).unwrap();
+    assert!(child_state.turn_records.is_empty());
+
+    // 3. Boundary preflight rejects illegal `Respond` (before `VerifiedDiff`) and malformed
+    //    `ExoWireProfile` payload BEFORE touching worker or sandbox:
+    let illegal_resp = ExoGuidedTurnMode::GuidedReplay(
+        ExoAssistantTurnSpec::from_json_str(
+            r#"{"thinking":"Premature.\n","channel":"respond","payload":{"summary":"done"}}"#,
+        )
+        .unwrap(),
+    );
+    assert!(child_state
+        .preflight_guided_turn(None, &illegal_resp, enc.as_ref())
+        .is_err());
+
+    let bad_profile_payload = ExoGuidedTurnMode::GuidedReplay(
+        ExoAssistantTurnSpec::from_json_str(
+            r#"{"thinking":"Native syntax on LegacyJson.\n","channel":"read","payload":"app.py:1-10"}"#,
+        )
+        .unwrap(),
+    );
+    assert!(child_state
+        .preflight_guided_turn(None, &bad_profile_payload, enc.as_ref())
+        .is_err());
+
+    let bad_edit_field = ExoGuidedTurnMode::GuidedReplay(
+        ExoAssistantTurnSpec::from_json_str(
+            r#"{"thinking":"Bad field.\n","channel":"edit","payload":{"edits":[{"path":"app.py","old_string":"a","new_string":"b"}]}}"#,
+        )
+        .unwrap(),
+    );
+    assert!(child_state
+        .preflight_guided_turn(None, &bad_edit_field, enc.as_ref())
+        .is_err());
+
+    // 4. Step Turn 0 on `<child>` via `SeededThink` (multi-KB stem + autonomous continuation):
+    worker.turns.push_back(PlannedTurn {
+        channel: ExoChannel::Read,
+        thinking_md: "Autonomous continuation choosing Read.\n".to_string(),
+        raw_payload: r#"{"path":"app.py"}"#.to_string(),
+        v41_cos: 0.18,
+        clause_masses: vec![0.55, 0.45],
+    });
+    let child_ws_path = match &child_state.target {
+        FlightTargetSpec::LocalWorkspace { workspace_root, .. } => workspace_root.clone(),
+        FlightTargetSpec::DeepSweContainer { .. } => panic!("expected LocalWorkspace"),
+    };
+    let sb_t0 = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(
+            portia_exo::DisposableSandboxDir::open_existing(&child_ws_path).unwrap(),
+        ),
+        WorkspaceLease::default(),
+    )
+    .await
+    .unwrap();
+    let seeded_mode =
+        ExoGuidedTurnMode::SeededThink(ThinkStem::try_new(multi_kb_stem.clone()).unwrap());
+    let (_sb_t0, term_t0) = inject_episode_turn(
+        &mut child_state,
+        sb_t0,
+        &mut worker,
+        enc.clone(),
+        None,
+        seeded_mode,
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(!term_t0);
+    assert_eq!(child_state.turn_records.len(), 1);
+    assert_eq!(
+        child_state.turn_records[0].turn_origin,
+        ExoTurnOrigin::SeededThink
+    );
+    assert_eq!(
+        child_state.turn_checkpoints[0].turn_origin,
+        ExoTurnOrigin::SeededThink
+    );
+    assert!(child_state.turn_checkpoints[0]
+        .post_turn_snapshot_id
+        .is_none());
+    assert!(child_state.turn_checkpoints[0]
+        .pre_turn_snapshot_id
+        .is_some());
+
+    // 5. Step Turn 1 on `<child>` via `GuidedReplay` (`Edit` mutating `app.py` in `jj`, 0 queued turns popped!):
+    let guided_edit_spec =
+        ExoAssistantTurnSpec::from_json_str(&std::fs::read_to_string(&turn_json_file).unwrap())
+            .unwrap();
+    let sb_t1 = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(
+            portia_exo::DisposableSandboxDir::open_existing(&child_ws_path).unwrap(),
+        ),
+        WorkspaceLease::default(),
+    )
+    .await
+    .unwrap();
+    let (_sb_t1, term_t1) = inject_episode_turn(
+        &mut child_state,
+        sb_t1,
+        &mut worker,
+        enc.clone(),
+        Some(&portia_exo::ActorId::root()),
+        ExoGuidedTurnMode::GuidedReplay(guided_edit_spec),
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(!term_t1);
+    assert_eq!(child_state.turn_records.len(), 2);
+    assert_eq!(
+        child_state.turn_records[1].turn_origin,
+        ExoTurnOrigin::GuidedReplay
+    );
+    assert_eq!(child_state.turn_records[1].channel, ExoChannel::Edit);
+    assert_eq!(
+        std::fs::read_to_string(child_ws_path.join("app.py")).unwrap(),
+        "def val():\n    return 1\n"
+    );
+
+    // 6. Subsequent normal `resume_root_episode_slice` turn (`t2`) automatically runs `Stock`
+    //    (`pending_turn_actuation` cleared after 1 turn!) and replay tape verifies on CPU:
+    worker.turns.push_back(PlannedTurn {
+        channel: ExoChannel::Commit,
+        thinking_md: "Verify workspace fix via unittest.\n".to_string(),
+        raw_payload: verify_file_commit("fix val()"),
+        v41_cos: 0.11,
+        clause_masses: vec![0.51, 0.49],
+    });
+    let sb_t2 = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(
+            portia_exo::DisposableSandboxDir::open_existing(&child_ws_path).unwrap(),
+        ),
+        WorkspaceLease::default(),
+    )
+    .await
+    .unwrap();
+    let (_sb_t2, _term_t2) = resume_root_episode_slice(
+        &mut child_state,
+        sb_t2,
+        &mut worker,
+        enc.clone(),
+        Some(1),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(child_state.turn_records.len(), 3);
+    assert_eq!(child_state.turn_records[2].turn_origin, ExoTurnOrigin::Stock);
+    assert_eq!(
+        child_state.root_epistemic.posture,
+        portia_exo::WorktreePosture::VerifiedDiff
+    );
+
+    // Verify CPU `replay_episode_tape_on_cpu` parity on persisted scheduler state:
+    let persisted_sched = child_state
+        .persisted_scheduler_state
+        .as_ref()
+        .expect("persisted scheduler state");
+    let root_node = persisted_sched
+        .nodes
+        .get(&persisted_sched.root_id)
+        .expect("root node");
+    let (replayed_ep, _, _) = portia_exo::replay_episode_tape_on_cpu(
+        &persisted_sched.initial_root_episode_state,
+        &root_node.replay_tape,
+        BankResolutionPolicy::AllRequestedMounted,
+    )
+    .expect("CPU replay tape parity across injected + stock turns");
+    assert_eq!(replayed_ep.epistemic.turns_elapsed, 3);
+
+    // Verify `turns_stream.jsonl`, `trace.sqlite`, and `D1` `anchors.parquet` provenance:
+    let jsonl_recs =
+        load_turn_records_from_jsonl_file(&child_state.turns_jsonl_path(), None).unwrap();
+    assert_eq!(
+        jsonl_recs
+            .iter()
+            .map(|r| r.turn_origin)
+            .collect::<Vec<_>>(),
+        vec![
+            ExoTurnOrigin::SeededThink,
+            ExoTurnOrigin::GuidedReplay,
+            ExoTurnOrigin::Stock
+        ]
+    );
+    let deck = GymTraceDeck::open(None, Some(&child_state.sqlite_db_path()))
+        .await
+        .unwrap();
+    let sql_recs = deck
+        .load_episode_turns(&child_state.flight_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        sql_recs.iter().map(|r| r.turn_origin).collect::<Vec<_>>(),
+        vec![
+            ExoTurnOrigin::SeededThink,
+            ExoTurnOrigin::GuidedReplay,
+            ExoTurnOrigin::Stock
+        ]
+    );
+    let d1_anchors = read_d1_anchors_parquet(
+        &resolve_d1_bundle_read_paths(&child_state.bundle_dir()).anchors_parquet,
+    )
+    .unwrap();
+    assert!(!d1_anchors.is_empty());
+    assert!(d1_anchors.iter().any(|a| a.turn_seq == 0));
+    assert!(d1_anchors.iter().any(|a| a.turn_seq == 1));
+    assert!(d1_anchors.iter().any(|a| a.turn_seq == 2));
+    for anchor in &d1_anchors {
+        match anchor.turn_seq {
+            0 => {
+                assert_eq!(anchor.turn_origin(), ExoTurnOrigin::SeededThink);
+                assert!(anchor.is_autonomous_coda());
+            }
+            1 => {
+                assert_eq!(anchor.turn_origin(), ExoTurnOrigin::GuidedReplay);
+                assert!(!anchor.is_autonomous_coda());
+            }
+            2 => {
+                assert_eq!(anchor.turn_origin(), ExoTurnOrigin::Stock);
+                assert!(anchor.is_autonomous_coda());
+            }
+            other => panic!("unexpected anchor turn_seq {other}"),
+        }
+    }
+
+    // 7. Downstream `flight fork --at t2 --branch-dir <grandchild>` cold-rebuilds cleanly
+    //    across BOTH injected turns (`t0` `SeededThink` and `t1` `GuidedReplay`), preserving
+    //    `app.py` mutation and deterministic prefix token count!
+    worker.fail_next_replay_from_snapshot = true;
+    let grandchild_dir = tmp.path().join("grandchild_after_injected");
+    let gc_fork = fork_flight_branch_at_turn(
+        &mut child_state,
+        &FlightTurnSelector::GlobalStep(GlobalStep::new(2)),
+        Some("gc-cold-rebuild"),
+        Some(&grandchild_dir),
+        Some(&mut worker),
+    )
+    .await
+    .unwrap();
+    let gc_state = FlightSessionState::load(&gc_fork.branch_run_dir).unwrap();
+    assert_eq!(gc_state.turn_records.len(), 2);
+    assert_eq!(
+        gc_state
+            .turn_records
+            .iter()
+            .map(|r| r.turn_origin)
+            .collect::<Vec<_>>(),
+        vec![ExoTurnOrigin::SeededThink, ExoTurnOrigin::GuidedReplay]
+    );
+    let gc_ws = match &gc_state.target {
+        FlightTargetSpec::LocalWorkspace { workspace_root, .. } => workspace_root,
+        FlightTargetSpec::DeepSweContainer { .. } => panic!("expected LocalWorkspace"),
+    };
+    assert_eq!(
+        std::fs::read_to_string(gc_ws.join("app.py")).unwrap(),
+        "def val():\n    return 1\n"
+    );
+    let expected_gc_tokens = portia_exo::flatten_token_tape(&gc_state.root_context_tree).total_tokens;
+    let rebuilt_slot_tokens: usize = worker
+        .spans_by_slot
+        .get(&gc_fork.child_kv_slot)
+        .expect("cold-rebuilt grandchild KV slot")
+        .iter()
+        .map(|s| s.token_ids.len())
+        .sum();
+    assert_eq!(rebuilt_slot_tokens, expected_gc_tokens);
 }

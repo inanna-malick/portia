@@ -318,6 +318,39 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
             }
             resume_flight_slice(state, steps)?;
         }
+        FlightSubcommand::InjectTurn {
+            run_dir,
+            actor,
+            mode,
+            keep_warm,
+            worker_url,
+            worker_cmd,
+        } => {
+            let cli_endpoint =
+                WorkerEndpointSpec::try_from_cli(worker_url.as_deref(), worker_cmd.as_deref())?;
+            let mut state = FlightSessionState::load(&run_dir)?;
+            let (bpe_encoder, _, _) =
+                resolve_plain_bpe_encoder(&state.model, state.tokenizer_json.as_deref())?;
+            let _ = state.preflight_guided_turn(actor.as_ref(), &mode.0, bpe_encoder.as_ref())?;
+            state.keep_warm = keep_warm;
+            match cli_endpoint {
+                WorkerEndpointSpec::ResidentHttp(_) => {
+                    if worker_url.is_some() {
+                        state.worker_url = worker_url;
+                        state.worker_cmd = None;
+                    } else {
+                        state.worker_cmd = worker_cmd;
+                        state.worker_url = None;
+                    }
+                }
+                WorkerEndpointSpec::CustomShellStdio(_) => {
+                    state.worker_cmd = worker_cmd;
+                    state.worker_url = None;
+                }
+                WorkerEndpointSpec::ManagedLocalStdio => {}
+            }
+            inject_flight_turn(state, actor, mode.0, bpe_encoder)?;
+        }
         FlightSubcommand::Status { run_dir } => {
             let state = FlightSessionState::load(&run_dir)
                 .with_context(|| format!("failed loading flight in {}", run_dir.display()))?;

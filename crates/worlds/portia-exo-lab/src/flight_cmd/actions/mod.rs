@@ -242,7 +242,7 @@ pub fn render_flight_turn_zoom_card(
 
     let raw = format!(
         "[flight turn t{} (step={})]\n\
-         actor={} role={:?} ch={} ok={} posture={:?}\n\
+         actor={} role={:?} ch={} origin={} ok={} posture={:?}\n\
          jj_op={pre_short}->{post_short} kv_span=[{tok_lo}..{tok_hi})\n\
          v41_cos={v41_str} min_clause={clause_str}\n\
          top5_opcode_coda_logits=[{coda_str}]",
@@ -251,6 +251,7 @@ pub fn render_flight_turn_zoom_card(
         rec.actor_id,
         rec.role_stance,
         rec.channel.as_str(),
+        rec.turn_origin.as_str(),
         rec.outcome_ok,
         rec.posture_after,
     );

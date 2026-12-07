@@ -37,6 +37,18 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             provenance.cartridge_mounted,
         )
         .map_err(HarnessInternalError::CoreProtocol)?;
+        let turn_origin = match &turn_spec.turn_actuation {
+            Some(act) => act.turn_origin(),
+            None => {
+                if raw_span_out.deflated_intervention.is_some()
+                    || raw_span_out.discovery_arm.is_some()
+                {
+                    portia_core::exo::ExoTurnOrigin::DeflatedSibling
+                } else {
+                    raw_span_out.turn_origin
+                }
+            }
+        };
         let capture_provenance = D1CaptureProvenance::new(
             turn_spec.effort,
             portia_core::exo::ExoSamplingParams {
@@ -45,7 +57,8 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             },
             source,
         )
-        .map_err(HarnessInternalError::CoreProtocol)?;
+        .map_err(HarnessInternalError::CoreProtocol)?
+        .with_turn_origin(turn_origin);
         let deflation_spec_sha16 = raw_span_out
             .deflated_intervention
             .as_ref()
@@ -299,6 +312,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             };
             node.episode.last_v41_whitened_max_lag4_cos = v41_whitened_max_lag4_cos;
             node.episode.rut_v41_cos_threshold = rut_cos_threshold;
+            node.episode.pending_turn_actuation = None;
             let failures = node.episode.epistemic.consecutive_check_failures;
             (next_posture, failures, newly_neglected)
         };
@@ -462,6 +476,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             posture_after,
             outcome_ok: tool_outcome.is_ok(),
             thinking_budget_forced,
+            turn_origin,
             wire_profile: turn_spec.wire_profile,
             capture_provenance: Some(capture_provenance),
             termination,

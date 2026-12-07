@@ -282,6 +282,9 @@ impl InklingExoIsaProtocol {
         if let Some(def) = &spec.visit41_deflator {
             def.validate("ExoIsaTurnRequestSpec.visit41_deflator")?;
         }
+        if let Some(act) = &spec.turn_actuation {
+            act.validate("ExoIsaTurnRequestSpec.turn_actuation")?;
+        }
         if let Some(ref sha) = output.states_blob_sha256 {
             if !is_valid_lowercase_sha256_hex(sha) {
                 return Err(CoreProtocolError::BoundaryViolation(format!(
@@ -501,6 +504,62 @@ impl InklingExoIsaProtocol {
                 "ModeLabel opcode {:?} does not match output.channel {:?}",
                 observed_channel, output.channel
             )));
+        }
+        if let Some(act) = &spec.turn_actuation {
+            if output.turn_origin != crate::exo::ExoTurnOrigin::Stock
+                && output.turn_origin != act.turn_origin()
+            {
+                return Err(CoreProtocolError::BoundaryViolation(format!(
+                    "ExoIsaTurnOutput.turn_origin ({:?}) contradicts requested turn_actuation ({:?})",
+                    output.turn_origin,
+                    act.turn_origin()
+                )));
+            }
+            match act {
+                crate::exo::ExoTurnActuationWire::SeededThink(seeded) => {
+                    if !spec.effort.opens_thinking_envelope()
+                        || seeded.stem_token_ids.len() >= spec.max_orient_thinking_tokens
+                    {
+                        return Err(CoreProtocolError::BoundaryViolation(format!(
+                            "SeededThink stem length ({}) requires open thinking envelope and < max_orient_thinking_tokens ({})",
+                            seeded.stem_token_ids.len(),
+                            spec.max_orient_thinking_tokens
+                        )));
+                    }
+                    if !seeded.stem_token_ids.is_empty() {
+                        let observed_thinking: Vec<u32> = output
+                            .spans
+                            .iter()
+                            .filter(|s| s.phase == RelayPhase::ThinkingBody)
+                            .flat_map(|s| {
+                                let slice = match s.token_ids.last().copied() {
+                                    Some(TOK_END_MESSAGE) => &s.token_ids[..s.token_ids.len() - 1],
+                                    _ => s.token_ids.as_slice(),
+                                };
+                                slice.iter().copied()
+                            })
+                            .collect();
+                        if !observed_thinking.starts_with(&seeded.stem_token_ids) {
+                            return Err(CoreProtocolError::BoundaryViolation(
+                                "SeededThink ThinkingBody tokens do not begin with requested stem_token_ids".to_string(),
+                            ));
+                        }
+                    }
+                }
+                crate::exo::ExoTurnActuationWire::GuidedReplay(guided) => {
+                    if output.channel != guided.channel {
+                        return Err(CoreProtocolError::BoundaryViolation(format!(
+                            "GuidedReplay output.channel ({:?}) does not match requested guided.channel ({:?})",
+                            output.channel, guided.channel
+                        )));
+                    }
+                    if output.raw_payload != guided.raw_payload {
+                        return Err(CoreProtocolError::BoundaryViolation(
+                            "GuidedReplay output.raw_payload does not match requested guided.raw_payload".to_string(),
+                        ));
+                    }
+                }
+            }
         }
 
         // The worker commits the tentative lookahead only after either a natural

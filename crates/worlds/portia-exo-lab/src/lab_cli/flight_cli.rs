@@ -4,15 +4,15 @@
 
 mod command;
 mod dispatch;
-pub use command::FlightSubcommand;
+pub use command::{FlightGuidedTurnArg, FlightSubcommand};
 pub use dispatch::execute_flight_subcommand;
 
 use crate::flight_cmd::{
     apply_break_on_spec, deflate_flight_at_turn_or_bisect, fork_flight_branch_at_turn,
-    parse_hardware_profile_preset, render_flight_ekg, render_flight_status_card,
-    render_flight_turn_zoom_card, resume_root_episode_slice, stop_flight_session,
-    xray_flight_at_turn, ContainerDropGuard, FlightSession, FlightSessionState, FlightStatusKind,
-    FlightTargetSpec,
+    inject_episode_turn, parse_hardware_profile_preset, render_flight_ekg,
+    render_flight_status_card, render_flight_turn_zoom_card, resume_root_episode_slice,
+    stop_flight_session, xray_flight_at_turn, ContainerDropGuard, FlightSession,
+    FlightSessionState, FlightStatusKind, FlightTargetSpec,
 };
 use crate::gym_cmd::{
     cleanup_episode_kv_slots, load_gym_manifest_json, preflight_gym_containers,
@@ -230,6 +230,110 @@ fn resume_flight_slice(mut state: FlightSessionState, steps: Option<u32>) -> Res
                     &mut worker,
                     bpe_encoder,
                     steps,
+                    warm_kv_already_live,
+                )
+                .await?;
+                if root_terminal && !state.keep_warm {
+                    let patch_path = state.model_patch_path();
+                    let _ = GymEpisodeFinalizer::new(
+                        &task.task_id,
+                        container_id.as_str(),
+                        task.base_git_rev.as_deref().unwrap_or(""),
+                        &patch_path,
+                    )
+                    .with_workdir(&task.workdir)
+                    .with_sandbox(Arc::new(sb))
+                    .finalize_shielded()
+                    .await?;
+                    if let Some(img) = ephemeral_fork_image {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(20),
+                            Command::new("docker")
+                                .args(["image", "rm", "-f", img.trim()])
+                                .kill_on_drop(true)
+                                .stdin(Stdio::null())
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .status(),
+                        )
+                        .await;
+                    }
+                    cleanup_episode_kv_slots(
+                        &mut worker,
+                        Some(&state.kv_slot_prefix),
+                        &state.turn_records,
+                    );
+                }
+            }
+        }
+        Ok(())
+    })?;
+    println!("{}", render_flight_status_card(&state));
+    Ok(())
+}
+
+fn inject_flight_turn(
+    mut state: FlightSessionState,
+    target_actor: Option<portia_exo::ActorId>,
+    mode: portia_core::exo::ExoGuidedTurnMode,
+    bpe_encoder: Arc<dyn portia_exo::PlainBpeEncoder>,
+) -> Result<()> {
+    let mut worker = connect_flight_worker(
+        &state.model,
+        &state.cartridge,
+        state.worker_url.as_deref(),
+        state.worker_cmd.as_deref(),
+    )?;
+    let warm_kv_already_live = matches!(worker, ConfiguredWorkerClient::Http(_));
+
+    run_on_lab_runtime(async {
+        match state.target.clone() {
+            FlightTargetSpec::LocalWorkspace { workspace_root, .. } => {
+                let disposable_ws = DisposableSandboxDir::open_existing(&workspace_root)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                let sb = JjSandbox::init_or_attach(
+                    InProcessGuestPort::new(disposable_ws),
+                    WorkspaceLease::default(),
+                )
+                .await?;
+                let (_sb, root_terminal) = inject_episode_turn(
+                    &mut state,
+                    sb,
+                    &mut worker,
+                    bpe_encoder,
+                    target_actor.as_ref(),
+                    mode,
+                    warm_kv_already_live,
+                )
+                .await?;
+                if root_terminal && !state.keep_warm {
+                    cleanup_episode_kv_slots(
+                        &mut worker,
+                        Some(&state.kv_slot_prefix),
+                        &state.turn_records,
+                    );
+                }
+            }
+            FlightTargetSpec::DeepSweContainer {
+                task,
+                container_id,
+                ephemeral_fork_image,
+                ..
+            } => {
+                let guest = ContainerGuestClient::connect_docker_exec(
+                    container_id.as_str(),
+                    &task.workdir,
+                    Path::new("/opt/exo/bin/portia-exo-guest"),
+                )
+                .await?;
+                let sb = JjSandbox::init_or_attach(guest, WorkspaceLease::default()).await?;
+                let (sb, root_terminal) = inject_episode_turn(
+                    &mut state,
+                    sb,
+                    &mut worker,
+                    bpe_encoder,
+                    target_actor.as_ref(),
+                    mode,
                     warm_kv_already_live,
                 )
                 .await?;

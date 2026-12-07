@@ -105,6 +105,7 @@ from .capture import (
     resolve_anchor_site_steps,
     write_turn_anchor_states_blob_file,
 )
+from .inject import _OptionCInject
 from .lookahead import (
     _OptionCOrient,
     _SiblingsOrient,
@@ -401,7 +402,7 @@ class _SiblingTurn(_SiblingsRequest, _SiblingsRadixStep, _SiblingsOrient, _Sibli
     """Per-invocation working state; never shared between requests."""
 
 
-class _OptionCTurn(_OptionCRequest, _OptionCOrient, _OptionCPayload, _OptionCReceipt):
+class _OptionCTurn(_OptionCInject, _OptionCRequest, _OptionCOrient, _OptionCPayload, _OptionCReceipt):
     """Per-invocation working state; never shared between requests."""
 
 

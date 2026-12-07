@@ -4,6 +4,7 @@
 //! splice descriptors (`200_054` reserved as `TOK_IMAGE_PLACEHOLDER`).
 
 pub mod flight_types;
+pub mod inject;
 pub mod lab_bridge;
 pub mod resource_profile;
 pub mod tml_v0;
@@ -12,6 +13,10 @@ pub use flight_types::{
     CartridgeRequestSpec, DeflateSelector, DeflateTurnResolution, DeflationBasisSource,
     ExportedWorkspacePatch, FlightTurnSelector, PatchExportOrigin, PostExecYieldPolicy,
     SidecarExportTarget, WorkerEndpointSpec,
+};
+pub use inject::{
+    ExoAssistantTurnSpec, ExoGuidedPayloadInput, ExoGuidedReplayWireSpec, ExoGuidedTurnMode,
+    ExoSeededThinkWireSpec, ExoTurnActuationWire, ExoTurnOrigin, ThinkStem,
 };
 pub use lab_bridge::{
     AnchorExecVerdict, CaptureSpecItem, CaptureSpecManifest, D1AnchorKind, D1ExperimentArm,

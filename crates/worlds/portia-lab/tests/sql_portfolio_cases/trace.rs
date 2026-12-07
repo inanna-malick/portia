@@ -217,6 +217,7 @@ pq.write_table(attn, os.path.join(d, "attn_spans.parquet"))
     });
     let _ = ActorTurnStreamRecord {
         thinking_budget_forced: false,
+        turn_origin: Default::default(),
         termination: portia_core::exo::ExoTurnTerminationKind::Clean,
         wire_profile: Default::default(),
         capture_provenance: None,
@@ -331,6 +332,7 @@ fn trace_d1_canonical_bundle_failures_jsonl_relative_drop_sandbox_html_and_bisec
     };
     let turn0 = ActorTurnStreamRecord {
         thinking_budget_forced: false,
+        turn_origin: Default::default(),
         termination: portia_core::exo::ExoTurnTerminationKind::Clean,
         wire_profile: Default::default(),
         capture_provenance: None,
@@ -356,6 +358,7 @@ fn trace_d1_canonical_bundle_failures_jsonl_relative_drop_sandbox_html_and_bisec
     };
     let turn1 = ActorTurnStreamRecord {
         thinking_budget_forced: false,
+        turn_origin: Default::default(),
         termination: portia_core::exo::ExoTurnTerminationKind::Clean,
         wire_profile: Default::default(),
         capture_provenance: None,
@@ -633,6 +636,7 @@ fn trace_d1_canonical_bundle_failures_jsonl_relative_drop_sandbox_html_and_bisec
             let dig = sb.tracked_tree_digest().await?;
             recs.push(ActorTurnStreamRecord {
                 thinking_budget_forced: false,
+                turn_origin: Default::default(),
                 termination: portia_core::exo::ExoTurnTerminationKind::Clean,
                 wire_profile: Default::default(),
                 capture_provenance: None,
@@ -728,6 +732,7 @@ fn trace_cli_resolves_and_queries_multiple_jsonl_files_inside_colon_paths() {
 
     let rec = ActorTurnStreamRecord {
         thinking_budget_forced: false,
+        turn_origin: Default::default(),
         termination: portia_core::exo::ExoTurnTerminationKind::Clean,
         wire_profile: Default::default(),
         capture_provenance: None,
