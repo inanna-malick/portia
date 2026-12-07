@@ -15,7 +15,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from safetensors.torch import load_file, save_file
-from transformers import Qwen3Config, Qwen3ForCausalLM
+from transformers import Qwen3Config, Qwen3ForCausalLM, Qwen3_5ForCausalLM, Qwen3_5TextConfig
 
 from mech_interp.circuit_gpu_fitter.__main__ import serve_stages
 from mech_interp.circuit_gpu_fitter.fisher import (
@@ -26,6 +26,7 @@ from mech_interp.circuit_gpu_fitter.fisher import (
     ran_intersection_svd,
     skew_judo_2slot,
 )
+from mech_interp.circuit_gpu_fitter.fisher.induction import _chord_vector_in_nullspace
 from mech_interp.circuit_gpu_fitter.stage_forward import _projected_resolver
 from mech_interp.circuit_gpu_fitter.stage_forward.batch import capture_receivers_batched
 from mech_interp.circuit_gpu_fitter.stage_forward.hooks import capture_actuator_arms, forkable_text_model
@@ -360,8 +361,16 @@ class W2CBugsAndEdgesTests(unittest.TestCase):
         ):
             serve_stages(ckpt_dir, "cpu", frames, acks)
 
-        # Verify 0 .stage.safetensors sidecars were written by micro_probe, and fit succeeded in VRAM!
+        # Verify 0 .stage.safetensors sidecars were written by micro_probe, FP64 W_U cache is preserved, and fit succeeded in VRAM!
         self.assertEqual(list(self.root.glob("*.stage.safetensors")), [])
+        from mech_interp.circuit_gpu_fitter.stage_forward.micro_probe import execute_micro_probe_vram, parse_micro_probe_spec
+
+        wu_cache: dict[int, torch.Tensor] = {}
+        probe_tensors, _ = execute_micro_probe_vram(
+            model, parse_micro_probe_spec(Field(probe_spec)), device=torch.device("cpu"), cached_w_u_top=wu_cache
+        )
+        self.assertEqual(wu_cache[3].dtype, torch.float64)
+        self.assertEqual(probe_tensors["fork.w_u_top_basis"].dtype, torch.float32)
         probe_receipt = json.loads(probe_resp_path.read_bytes())
         self.assertEqual(probe_receipt["tensor_shapes"]["fork.activations"], [2, 8, d])
         self.assertEqual(probe_receipt["tensor_shapes"]["fork.w_u_slice"], [2, d])
@@ -545,6 +554,50 @@ class W2CBugsAndEdgesTests(unittest.TestCase):
         analytic_directional = float((pulled_cot.double() @ delta_r).item())
         self.assertAlmostEqual(fd_directional, analytic_directional, places=4)
 
+        # 2b. ov_cotangent_pullback exact FD check on real Qwen3_5ForCausalLM GatedDeltaNet (`in_proj_qkv` trailing v_dim slice)
+        qwen35_cfg = Qwen3_5TextConfig(
+            hidden_size=d,
+            intermediate_size=24,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=d // 4,
+            linear_num_key_heads=2,
+            linear_num_value_heads=2,
+            linear_key_head_dim=4,
+            linear_value_head_dim=4,
+            linear_conv_kernel_dim=2,
+            vocab_size=32,
+            tie_word_embeddings=False,
+        )
+        qwen35 = Qwen3_5ForCausalLM(qwen35_cfg).eval()
+        lin_blk = qwen35.model.layers[0]
+        self.assertTrue(hasattr(lin_blk.linear_attn, "in_proj_qkv"))
+        self.assertFalse(hasattr(lin_blk.linear_attn, "in_proj_qkvz"))
+        self.assertFalse(hasattr(lin_blk.linear_attn, "v_proj"))
+        pulled_q35, q35_metrics = ov_cotangent_pullback(
+            qwen35, cot_dst, attn_layer=0, pre_attn_residuals=r_pre[:1], q_forb=wu_top
+        )
+        self.assertEqual(q35_metrics["ov_selected_heads"], 1.0)
+        self.assertLessEqual((wu_top.double() @ pulled_q35.double()).norm().item(), 1e-6)
+        pulled_q35_unproj, _ = ov_cotangent_pullback(qwen35, cot_dst, attn_layer=0, pre_attn_residuals=r_pre[:1])
+
+        def _q35_lin_ov(r_vec: torch.Tensor) -> torch.Tensor:
+            normed = lin_blk.input_layernorm(r_vec.float()).double()
+            out_w = lin_blk.linear_attn.out_proj.weight.detach().double()
+            v_dim = int(out_w.shape[1])
+            wv_slice = lin_blk.linear_attn.in_proj_qkv.weight.detach().double()[-v_dim:, :]
+            return out_w @ (wv_slice @ normed)
+
+        fd_q35 = float(
+            (
+                cot_dst.double()
+                @ ((_q35_lin_ov(r_pre[0].double() + eps_fd * delta_r) - _q35_lin_ov(r_pre[0].double() - eps_fd * delta_r)) / (2.0 * eps_fd))
+            ).item()
+        )
+        analytic_q35 = float((pulled_q35_unproj.double() @ delta_r).item())
+        self.assertAlmostEqual(fd_q35, analytic_q35, places=3)
+
         # 3. nullsafe_deficit_pedal: monotonic deficit write + |X_off w_up| <= 0.02 + off-gate <= -7.8 + [2, d] wire
         u_clean = shared_dark
         v_clean = torch.randn(d, dtype=torch.float64)
@@ -575,6 +628,49 @@ class W2CBugsAndEdgesTests(unittest.TestCase):
         # Deep deficit row 0 writes strongly along u_clean; settled row 3 (y=3.5 > tau=2.5) writes ~0!
         self.assertGreater((pos_writes_p[0] @ u_clean).item(), 0.15)
         self.assertLess((pos_writes_p[3].norm()).item(), 0.05)
+
+        # 3b. nullsafe_deficit_pedal under gate_softcap=4.0, up_softcap=25.0: monotonic single-Zener saturation (no deep-deficit collapse!)
+        wg_sc, wu_sc, wd_sc, _ = nullsafe_deficit_pedal(
+            x_pos_p, y_margins, x_neg_p, x_bg_p, res_pos_p, u_clean.float(),
+            angle_rad=0.14, tau=2.5, delta_sat=2.0, q_forb=wu_top,
+            gate_softcap=4.0, up_softcap=25.0,
+        )
+        self.assertTrue(torch.equal(wg_sc[0], wg_sc[1]))
+        self.assertLessEqual((x_off_all @ wg_sc[0].double()).max().item(), -7.8 + 1e-4)
+        self.assertLessEqual((x_pos_p[2:].double() @ wg_sc[0].double()).max().item(), -7.8 + 1e-4)
+        self.assertLessEqual((x_off_all @ wu_sc[0].double()).abs().max().item(), 0.02 + 1e-4)
+        self.assertLessEqual((wu_top.double() @ wd_sc.double().T).norm().item(), 1e-6)
+        target_chord = _chord_vector_in_nullspace(res_pos_p, u_clean.float(), 0.14, q_forb=wu_top.double())
+        chord_unit = target_chord / target_chord.norm()
+        acts_sc = eval_swiglu_gated(
+            x_pos_p.double() @ wg_sc.double().T,
+            x_pos_p.double() @ wu_sc.double().T,
+            gate_softcap=4.0,
+            up_softcap=25.0,
+        )
+        writes_sc = acts_sc @ wd_sc.double()
+        proj_sc = writes_sc @ chord_unit
+        # Deep deficit (y=-1.5) and saturated deficit (y=0.2) both preserve ~100% target chord amplitude on noisy rows (0 collapse!)
+        self.assertAlmostEqual(proj_sc[0].item(), target_chord.norm().item(), delta=0.03 * target_chord.norm().item())
+        self.assertAlmostEqual(proj_sc[1].item(), target_chord.norm().item(), delta=0.03 * target_chord.norm().item())
+        self.assertLess(writes_sc[2:].norm(dim=-1).max().item(), 5e-3)
+        # Strict monotonicity across iso-carrier deficit sweep y = [-1.5, 0.2, 1.0, 2.8, 3.8]: deep >= mild > ramp > settled ~0!
+        x_sweep = torch.stack([(3.2 * u_clean + y_v * m_axis).float() for y_v in (-1.5, 0.2, 1.0, 2.8, 3.8)])
+        writes_sw = (
+            eval_swiglu_gated(
+                x_sweep.double() @ wg_sc.double().T,
+                x_sweep.double() @ wu_sc.double().T,
+                gate_softcap=4.0,
+                up_softcap=25.0,
+            )
+            @ wd_sc.double()
+        )
+        proj_sw = writes_sw @ chord_unit
+        self.assertGreaterEqual(proj_sw[0].item(), proj_sw[1].item())
+        self.assertAlmostEqual(proj_sw[0].item(), target_chord.norm().item(), delta=0.02 * target_chord.norm().item())
+        self.assertGreater(proj_sw[2].item(), 0.15 * target_chord.norm().item())
+        self.assertLess(proj_sw[2].item(), 0.90 * target_chord.norm().item())
+        self.assertLess(writes_sw[3:].norm(dim=-1).max().item(), 5e-3)
 
         # 4. skew_judo_2slot: rotates protector u_clean -> scout v_clean with plane norm conservation
         res_judo = torch.stack([(5.0 * u_clean + 2.0 * q_raw[:, 0]).float() for _ in range(4)])

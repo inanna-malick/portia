@@ -540,13 +540,9 @@ def execute_micro_probe_vram(
         if wu_top_k > 0:
             from ...stages import _extract_model_w_u_top_basis
 
-            if cached_w_u_top is not None and wu_top_k in cached_w_u_top:
-                tensors[f"{prefix}.w_u_top_basis"] = cached_w_u_top[wu_top_k].to(device=dev, dtype=torch.float32)
-            else:
-                basis = _extract_model_w_u_top_basis(model, d_model, wu_top_k, dev).float()
-                if cached_w_u_top is not None:
-                    cached_w_u_top[wu_top_k] = basis.detach()
-                tensors[f"{prefix}.w_u_top_basis"] = basis
+            tensors[f"{prefix}.w_u_top_basis"] = _extract_model_w_u_top_basis(
+                model, d_model, wu_top_k, dev, w_u_top_cache=cached_w_u_top
+            ).float()
 
     if spec["base_delta"] is not None:
         tensors.update(_stream_base_weight_deltas(model, spec["base_delta"], dev, prefix))

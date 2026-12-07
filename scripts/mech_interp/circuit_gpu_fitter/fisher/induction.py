@@ -401,7 +401,8 @@ def nullsafe_deficit_pedal(
         raise ValueError(f"angle_rad must lie in (0, pi/2), got {angle_rad}")
 
     dev = x_pos.device
-    eff_k = min(float(k_steep), 16.0) if (gate_softcap is not None and gate_softcap > 0.0) else float(k_steep)
+    has_gate_cap = gate_softcap is not None and float(gate_softcap) > 0.0
+    eff_k = float(k_steep)
     q_forb_d = (
         _orthonormal_basis_f64(q_forb, d, "w_u_top_basis").to(device=dev)
         if (q_forb is not None and q_forb.numel() > 0)
@@ -448,30 +449,28 @@ def nullsafe_deficit_pedal(
     mp = _row_mass(xp_d, pos_mass)
     off_parts = [t.to(device=dev, dtype=torch.float64) for t in (x_neg, x_bg) if int(t.shape[0]) > 0]
     x_off_d = torch.cat(off_parts, dim=0) if off_parts else xp_d[:0]
-
     b_d = (b_carrier if b_carrier is not None else wu_f).to(device=dev, dtype=torch.float64).reshape(-1)
     b_mean = float((mp @ (xp_d @ b_d)).item())
     if abs(b_mean) > 1e-4 and b_mean < 0.0:
-        b_d = -b_d
-        b_mean = -b_mean
-    if 1e-4 < b_mean < 0.8:
-        b_d = b_d * (1.0 / b_mean)
-
+        b_d, b_mean = -b_d, -b_mean
+    b_d = b_d * (1.0 / b_mean) if (1e-4 < b_mean < 0.8) else b_d
     r_pos = (xp_d @ b_d).clamp_min(0.25)
-    c_vec = _fit_clamped_carrier(xp_d, 1.0 / r_pos, x_off_d, mp, off_cap_abs=0.018)
-
-    # Bilinear carrier scaling guarantee: if rank-deficient small-d fixture still exceeds 0.02 on X_off,
-    # transfer scalar factor into w_down while keeping positive product identical.
+    q_m = None
+    if has_gate_cap and n_pos > 1:
+        m_cov = (xp_d - (mp @ xp_d)).T @ (mp * (y_d - float((mp @ y_d).item())))
+        mu_u = (mp @ xp_d) / (mp @ xp_d).norm().clamp_min(1e-12)
+        if float(m_cov.norm().item()) > 1e-6 and abs(float(((m_cov / m_cov.norm()) @ mu_u).item())) < 0.92:
+            q_m = (m_cov / m_cov.norm()).unsqueeze(0)
+    c_vec = _fit_clamped_carrier(xp_d, torch.ones_like(r_pos) if has_gate_cap else (1.0 / r_pos), x_off_d, mp, off_cap_abs=0.018, q_orth=q_m)
     up_scale = 1.0
-    if int(x_off_d.shape[0]) > 0:
-        peak_off_u = float((x_off_d @ c_vec.float().double()).abs().max().item())
-        if peak_off_u > 0.02:
-            up_scale = 0.0195 / peak_off_u
-            c_vec = c_vec * up_scale
+    if int(x_off_d.shape[0]) > 0 and float((x_off_d @ c_vec.float().double()).abs().max().item()) > 0.02:
+        up_scale = 0.0195 / float((x_off_d @ c_vec.float().double()).abs().max().item())
+        c_vec = c_vec * up_scale
 
     row_e = float((mp @ xp_d.square().sum(dim=-1)).item())
     unit_boost = max(1.0, min(8.0, 4.0 / max(row_e, 0.1))) if (row_e < 2.0 and d >= 8) else 1.0
-    w_pos_g, w_off_g = 180.0 * unit_boost, 240.0 * unit_boost
+    w_pos_g = (900.0 if has_gate_cap else 180.0) * unit_boost
+    w_off_g = 240.0 * unit_boost
     g_mat = (45.0 * max(1.0, row_e / max(1, d))) * torch.eye(d, dtype=torch.float64, device=dev) + w_pos_g * ((xp_d.T * mp) @ xp_d)
     if int(x_off_d.shape[0]) > 0:
         g_mat = g_mat + (w_off_g / float(x_off_d.shape[0])) * (x_off_d.T @ x_off_d)
@@ -486,44 +485,66 @@ def nullsafe_deficit_pedal(
             rz = g_mat @ z_clamp + 1e4 * (c_bad.T @ d_bad)
             z_clamp = _solve_soc_quadratic(gz, rz, q_soc, 0.5 * eps_soc) if has_soc else torch.linalg.solve(gz, rz)
 
-    y_clamped = y_d.clamp(float(tau) - 1.60 * float(delta_sat), float(tau) + 0.50 * float(delta_sat))
-    t_dm = (float(tau) - y_clamped) * r_pos - (float(delta_sat) / eff_k) * (xp_d @ z_clamp)
-    rhs_dm = w_pos_g * (xp_d.T @ (mp * t_dm))
-    delta_m = _solve_soc_quadratic(g_mat, rhs_dm, q_soc, eps_soc) if has_soc else torch.linalg.solve(g_mat, rhs_dm)
+    if has_gate_cap:
+        cap_g = float(gate_softcap)
+        g_zero, g_sat = -8.6, max(float(g_pos), 2.15 * cap_g, 6.0)
+        frac = ((float(tau) - y_d) / float(delta_sat)).clamp(-0.60, 1.80)
+        t_g = (g_zero + frac * (g_sat - g_zero)) - (xp_d @ z_clamp)
+        dg = _solve_soc_quadratic(g_mat, w_pos_g * (xp_d.T @ (mp * t_g)), q_soc, eps_soc) if has_soc else torch.linalg.solve(g_mat, w_pos_g * (xp_d.T @ (mp * t_g)))
+        wg0_base = wg1_base = z_clamp + dg
+        act_mask = y_d < float(tau)
+        xp_lock, mp_lock = (xp_d[act_mask], mp[act_mask]) if bool(act_mask.any().item()) else (xp_d[:0], mp[:0])
+        c_parts = [t for t in (x_off_d, xp_d[~act_mask]) if int(t.shape[0]) > 0]
+        c_clamp = torch.cat(c_parts, dim=0) if c_parts else xp_d[:0]
+    else:
+        g_sat = float(g_pos)
+        y_clamped = y_d.clamp(float(tau) - 1.60 * float(delta_sat), float(tau) + 0.50 * float(delta_sat))
+        t_dm = (float(tau) - y_clamped) * r_pos - (float(delta_sat) / eff_k) * (xp_d @ z_clamp)
+        rhs_dm = w_pos_g * (xp_d.T @ (mp * t_dm))
+        delta_m = _solve_soc_quadratic(g_mat, rhs_dm, q_soc, eps_soc) if has_soc else torch.linalg.solve(g_mat, rhs_dm)
+        slope = eff_k / float(delta_sat)
+        wg0_base = z_clamp + slope * delta_m
+        wg1_base = z_clamp + slope * (delta_m - float(delta_sat) * b_d)
+        xp_lock, mp_lock, c_clamp = xp_d, mp, x_off_d
 
-    slope = eff_k / float(delta_sat)
-    wg0_base = z_clamp + slope * delta_m
-    wg1_base = z_clamp + slope * (delta_m - float(delta_sat) * b_d)
     wg0_d, wg1_d = wg0_base, wg1_base
-    if int(x_off_d.shape[0]) > 0:
-        base_hi = torch.maximum(x_off_d @ wg0_base, x_off_d @ wg1_base)
-        active_hi = torch.zeros((int(x_off_d.shape[0]),), dtype=torch.bool, device=dev)
+    if int(c_clamp.shape[0]) > 0:
+        base_hi = torch.maximum(c_clamp @ wg0_base, c_clamp @ wg1_base)
+        active_hi = torch.zeros((int(c_clamp.shape[0]),), dtype=torch.bool, device=dev)
+        lock_gram = 1e5 * ((xp_lock.T * mp_lock) @ xp_lock) if int(xp_lock.shape[0]) > 0 else 0.0
         for _ in range(6):
-            cur_hi = torch.maximum(x_off_d @ wg0_d, x_off_d @ wg1_d)
-            newly_bad = cur_hi > -7.8
+            newly_bad = torch.maximum(c_clamp @ wg0_d, c_clamp @ wg1_d) > -7.8
             if not bool(newly_bad.any().item()):
                 break
             active_hi = active_hi | newly_bad
-            c_hi = x_off_d[active_hi]
-            shift = -8.4 - base_hi[active_hi]
-            g_pol = g_mat + 1e5 * ((xp_d.T * mp) @ xp_d) + 2.5e4 * (c_hi.T @ c_hi)
-            rhs_pol = 2.5e4 * (c_hi.T @ shift)
+            c_hi = c_clamp[active_hi]
+            g_pol = g_mat + lock_gram + 2.5e4 * (c_hi.T @ c_hi)
+            rhs_pol = 2.5e4 * (c_hi.T @ (-8.4 - base_hi[active_hi]))
             dz = _solve_soc_quadratic(g_pol, rhs_pol, q_soc, eps_soc) if has_soc else torch.linalg.solve(g_pol, rhs_pol)
-            wg0_d = wg0_base + dz
-            wg1_d = wg1_base + dz
+            wg0_d, wg1_d = wg0_base + dz, wg1_base + dz
 
     chord_d = _chord_vector_in_nullspace(
         pos_residuals.to(device=dev), d_target.to(device=dev), angle_rad, pos_mass=pos_mass, q_forb=q_forb_d
     )
-    down_unit = chord_d / (eff_k * up_scale)
-    if int(q_forb_d.shape[0]) > 0:
-        wd0 = _polish_f32_nullspace(down_unit, q_forb_d)
-        wd1 = _polish_f32_nullspace(-down_unit, q_forb_d)
+    wu_row = c_vec.float()
+    if has_gate_cap:
+        wg_row = wg0_d.float()
+        sat_mask = y_d <= (float(tau) - float(delta_sat))
+        g_cal = (xp_d[sat_mask] @ wg_row.double()) if bool(sat_mask.any().item()) else torch.full((n_pos,), g_sat, dtype=torch.float64, device=dev)
+        u_cal = (xp_d[sat_mask] if bool(sat_mask.any().item()) else xp_d) @ wu_row.double()
+        m_cal = (mp[sat_mask] / mp[sat_mask].sum().clamp_min(1e-12)) if bool(sat_mask.any().item()) else mp
+        sat_slot = float((m_cal @ eval_swiglu_gated(g_cal, u_cal, gate_softcap=gate_softcap, up_softcap=up_softcap)).item())
+        if not math.isfinite(sat_slot) or sat_slot <= 1e-6:
+            raise ValueError("nullsafe_deficit_pedal produced non-positive softcapped slot saturation")
+        down_unit = chord_d / (2.0 * sat_slot)
+        wd0 = _polish_f32_nullspace(down_unit, q_forb_d) if int(q_forb_d.shape[0]) > 0 else down_unit.float()
+        wd1, w_gate = wd0.clone(), torch.stack([wg_row, wg_row], dim=0).contiguous()
     else:
-        wd0, wd1 = down_unit.float(), (-down_unit).float()
-
-    w_gate = torch.stack([wg0_d.float(), wg1_d.float()], dim=0).contiguous()
-    w_up = c_vec.float().unsqueeze(0).repeat(2, 1).contiguous()
+        down_unit = chord_d / (eff_k * up_scale)
+        wd0 = _polish_f32_nullspace(down_unit, q_forb_d) if int(q_forb_d.shape[0]) > 0 else down_unit.float()
+        wd1 = _polish_f32_nullspace(-down_unit, q_forb_d) if int(q_forb_d.shape[0]) > 0 else (-down_unit).float()
+        w_gate = torch.stack([wg0_d.float(), wg1_d.float()], dim=0).contiguous()
+    w_up = wu_row.unsqueeze(0).repeat(2, 1).contiguous()
     w_down = torch.stack([wd0, wd1], dim=0).contiguous()
 
     off_gate_max = (
@@ -601,10 +622,17 @@ def ov_cotangent_pullback(
             qkvz = lin_attn.in_proj_qkvz.weight.detach().to(device=dev, dtype=torch.float64)
             qk_half = max(0, (int(qkvz.shape[0]) - 2 * v_dim) // 2)
             wv_lin = qkvz[2 * qk_half : 2 * qk_half + v_dim, :]
+        elif hasattr(lin_attn, "in_proj_qkv"):
+            qkv = lin_attn.in_proj_qkv.weight.detach().to(device=dev, dtype=torch.float64)
+            if int(qkv.shape[0]) <= v_dim:
+                raise ValueError(f"layer {attn_layer} linear_attn in_proj_qkv rows ({qkv.shape[0]}) <= v_dim ({v_dim})")
+            wv_lin = qkv[-v_dim:, :]
         elif hasattr(lin_attn, "v_proj"):
             wv_lin = lin_attn.v_proj.weight.detach().to(device=dev, dtype=torch.float64)
         else:
             raise ValueError(f"layer {attn_layer} linear_attn exposes no value projection")
+        if int(wv_lin.shape[1]) != d or int(out_w.shape[0]) != d:
+            raise ValueError("linear_attn value/out_proj width disagrees with cotangent_dst")
         ov_t = wv_lin.T @ out_w.T
         pulled_pre_norm = w_dst @ ov_t.T
         used_head_count = 1.0
