@@ -163,6 +163,8 @@ impl HttpInklingWorkerClient {
                 self.manifest_mode_grammars.clear();
                 provenance.requested_model = requested_model.to_owned();
                 self.default_dirty.store(false, std::sync::atomic::Ordering::Relaxed);
+                super::http_policy::lock_unpoisoned(&self.owned_kv_slots).clear();
+                super::http_policy::lock_unpoisoned(&self.core.active_slots_registry).clear();
                 self.mount_epoch = mount_epoch;
                 self.worker_pid = worker_pid;
                 self.frontier_max_batch_size = frontier_max_batch_size;

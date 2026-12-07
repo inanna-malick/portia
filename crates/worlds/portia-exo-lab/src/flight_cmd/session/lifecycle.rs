@@ -438,7 +438,10 @@ impl<P: GuestExecPort> FlightSession<P> {
         }
         self.state.status = FlightStatusKind::Running;
         let bundle_dir = self.state.bundle_dir();
+        let flight_id = self.state.flight_id.clone();
         let task_id = self.state.target.task_id().to_string();
+        let arm = self.state.arm;
+        let breakpoints = self.state.resource_profile.breakpoints.clone();
         let prev_sched_turns = self.scheduler.turn_records().len();
         let pre_scheduler_history_len = self
             .state
@@ -448,31 +451,56 @@ impl<P: GuestExecPort> FlightSession<P> {
         let prior_history: Vec<ActorTurnStreamRecord> =
             self.state.turn_records[..pre_scheduler_history_len].to_vec();
 
-        let slice = step_scheduler_with_flight_policy_and_history(
+        let mut committed_sched_turns = prev_sched_turns;
+        let mut committed_slice_checkpoints = 0usize;
+        let state_ref = &mut self.state;
+        let slice = super::execute_flight_slice(
             &mut self.scheduler,
             worker,
-            &self.state.flight_id,
+            &flight_id,
             &task_id,
-            self.state.arm,
-            &self.state.resource_profile.breakpoints,
+            arm,
+            &breakpoints,
             step_limit,
             None,
             Some(&self.trace_deck),
             Some(&bundle_dir),
             &prior_history,
+            |sched, new_ckpts| {
+                let cur_turns = sched.turn_records();
+                if cur_turns.len() > committed_sched_turns {
+                    state_ref
+                        .turn_records
+                        .extend_from_slice(&cur_turns[committed_sched_turns..]);
+                    committed_sched_turns = cur_turns.len();
+                }
+                state_ref.turn_checkpoints.extend_from_slice(new_ckpts);
+                committed_slice_checkpoints += new_ckpts.len();
+                if let Some(root_node) = sched.node(&ActorNodeId::root()) {
+                    state_ref.root_epistemic = root_node.episode.epistemic.clone();
+                    state_ref.root_context_tree = root_node.episode.context_tree.clone();
+                    state_ref.persisted_root_state = Some(root_node.episode.clone());
+                }
+                state_ref.persisted_scheduler_state = Some(sched.export_persisted_state());
+                state_ref.persisted_jj_checkpoints = sched.sandbox().checkpoints().clone();
+                state_ref.save_atomic()?;
+                Ok(())
+            },
         )
         .await;
         let slice = slice?;
         let aborted = !slice.receipt.aborted_attempts.is_empty();
         self.state.aborted_attempts.extend(slice.receipt.aborted_attempts.iter().cloned());
-        if slice.receipt.turn_records.len() > prev_sched_turns {
+        if slice.receipt.turn_records.len() > committed_sched_turns {
             self.state
                 .turn_records
-                .extend_from_slice(&slice.receipt.turn_records[prev_sched_turns..]);
+                .extend_from_slice(&slice.receipt.turn_records[committed_sched_turns..]);
         }
-        self.state
-            .turn_checkpoints
-            .extend(slice.newly_recorded_checkpoints);
+        if slice.newly_recorded_checkpoints.len() > committed_slice_checkpoints {
+            self.state.turn_checkpoints.extend_from_slice(
+                &slice.newly_recorded_checkpoints[committed_slice_checkpoints..],
+            );
+        }
         self.state.root_epistemic = slice.receipt.final_root_epistemic;
         self.state.root_context_tree = slice.receipt.final_root_context_tree;
         self.state.persisted_root_state = self
@@ -489,6 +517,57 @@ impl<P: GuestExecPort> FlightSession<P> {
         };
         self.state.save_atomic()?;
         Ok(slice.pause_reason)
+    }
+}
+
+/// Advisory lockfile name acquired across mutating `flight` subcommands.
+pub const FLIGHT_LOCK_FILENAME: &str = "flight.lock";
+
+/// Non-blocking advisory `flock(LOCK_EX | LOCK_NB)` guard on `<run_dir>/flight.lock`.
+#[derive(Debug)]
+pub struct FlightLockGuard {
+    _file: std::fs::File,
+    lock_path: PathBuf,
+}
+
+impl FlightLockGuard {
+    /// Acquire a non-blocking exclusive advisory lock on `<run_dir>/flight.lock`, optionally
+    /// creating `run_dir` first (for `flight start` / new branch directories).
+    pub fn try_acquire(run_dir: &Path, create_run_dir: bool) -> Result<Self, GymError> {
+        if create_run_dir {
+            std::fs::create_dir_all(run_dir)?;
+        } else if !run_dir.exists() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("flight directory {} does not exist", run_dir.display()),
+            )
+            .into());
+        }
+        let lock_path = run_dir.join(FLIGHT_LOCK_FILENAME);
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        file.try_lock().map_err(|err| {
+            std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                format!(
+                    "cannot acquire exclusive flight.lock on {} (another mutating flight command is active): {err}",
+                    lock_path.display()
+                ),
+            )
+        })?;
+        Ok(Self {
+            _file: file,
+            lock_path,
+        })
+    }
+
+    #[must_use]
+    pub fn lock_path(&self) -> &Path {
+        &self.lock_path
     }
 }
 

@@ -59,6 +59,7 @@ struct SynthWaveParams<'a, C> {
     coordinate: &'a C,
     wave_prompt: &'a str,
     max_turns: usize,
+    decode_policy: portia_runtime::TurnDecodePolicy,
     reset_model_session: bool,
     kv_has_tool_obs: &'a mut bool,
 }
@@ -79,7 +80,7 @@ where
         model_family: worker.provenance.protocol_family(),
         prior_kv_has_tool_obs: *params.kv_has_tool_obs,
         max_turns: params.max_turns,
-        decode_policy: Default::default(),
+        decode_policy: params.decode_policy,
         reset_policy: if params.reset_model_session {
             SessionResetPolicy::ResetModelAndEnvSession
         } else {
@@ -147,6 +148,36 @@ where
     E: EpistemicDomainEnv + ?Sized,
     U: SynthUserEnv<C> + ?Sized,
 {
+    run_synth_user_epistemic_episode_with_decode_policy(
+        env,
+        synth_user,
+        worker,
+        coordinate,
+        max_turns,
+        portia_runtime::TurnDecodePolicy::default(),
+        reset_model_session,
+        kv_has_tool_obs,
+        followup_waves,
+    )
+}
+
+/// Drive a multi-turn [`EpistemicDomainEnv`] episode under an explicit [`portia_runtime::TurnDecodePolicy`].
+#[allow(clippy::too_many_arguments)]
+pub fn run_synth_user_epistemic_episode_with_decode_policy<E, U, C: Clone>(
+    env: &mut E,
+    synth_user: &mut U,
+    worker: &mut StdioQwenWorkerClient,
+    coordinate: &C,
+    max_turns: usize,
+    decode_policy: portia_runtime::TurnDecodePolicy,
+    reset_model_session: bool,
+    kv_has_tool_obs: &mut bool,
+    followup_waves: usize,
+) -> Result<SynthUserEpisodeReceipt<E::Observation, C>>
+where
+    E: EpistemicDomainEnv + ?Sized,
+    U: SynthUserEnv<C> + ?Sized,
+{
     synth_user.reset_episode();
     let opening_prompt = synth_user.opening_prompt(coordinate)?;
     let state_version_before = env.state_version();
@@ -177,6 +208,7 @@ where
                 coordinate,
                 wave_prompt: &wave_prompt,
                 max_turns,
+                decode_policy,
                 reset_model_session: wave_reset_kv,
                 kv_has_tool_obs,
             },

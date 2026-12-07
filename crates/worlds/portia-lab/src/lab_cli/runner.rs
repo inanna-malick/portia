@@ -2,13 +2,13 @@
 //! and combined `--app all` sweeps (`sql_scenario_tree` + `rust_ast_hylo`).
 
 use crate::nursery_cmd::{
-    build_rust_sweep_fixtures, NurserySynthMode, ProceduralTreeSweepReport,
+    build_rust_sweep_fixtures, NurseryDecodePreset, NurserySynthMode, ProceduralTreeSweepReport,
     DEFAULT_CODEX_LUNA_MODEL,
 };
 use crate::synth_user::{
-    run_synth_user_epistemic_episode_with_followups, AutoOpenAiTransport, ChatCompletionTransport,
-    CodexExecChatTransport, DeterministicStewardUserEnv, OpenAiChatSynthUserEnv,
-    OpenAiCoronerDiagnosis, SynthUserEnv, SynthUserEpisodeReceipt,
+    run_synth_user_epistemic_episode_with_decode_policy, AutoOpenAiTransport,
+    ChatCompletionTransport, CodexExecChatTransport, DeterministicStewardUserEnv,
+    OpenAiChatSynthUserEnv, OpenAiCoronerDiagnosis, SynthUserEnv, SynthUserEpisodeReceipt,
 };
 use anyhow::{Context, Result};
 use portia_compiler::model_identity::WorkerLaunchOptions;
@@ -35,9 +35,22 @@ pub struct RustAstSweepRunConfig {
     pub self_check: bool,
     pub openai_model: Option<String>,
     pub max_turns: usize,
+    pub decode_preset: NurseryDecodePreset,
+    pub thinking_budget_policy: Option<portia_runtime::ThinkingBudgetPolicy>,
     pub followup_waves: usize,
     pub run_coroner: bool,
     pub isolation: RustVerifyIsolation,
+}
+
+impl RustAstSweepRunConfig {
+    #[must_use]
+    pub fn decode_policy(&self) -> portia_runtime::TurnDecodePolicy {
+        let mut policy = self.decode_preset.policy();
+        if let Some(override_policy) = self.thinking_budget_policy {
+            policy.thinking_budget_policy = override_policy;
+        }
+        policy
+    }
 }
 
 /// Live worker sweep summary for Rust AST episodes.
@@ -80,6 +93,7 @@ fn drive_rust_ast_coords_with_env<U: SynthUserEnv + ?Sized>(
     synth_user: &mut U,
     worker: &mut StdioQwenWorkerClient,
     max_turns: usize,
+    decode_policy: portia_runtime::TurnDecodePolicy,
     followup_waves: usize,
     isolation: RustVerifyIsolation,
 ) -> Result<(RustAstLiveSweepSummary, Vec<usize>)> {
@@ -95,12 +109,13 @@ fn drive_rust_ast_coords_with_env<U: SynthUserEnv + ?Sized>(
         let mut rust_driver = LiveRustAstDailyDriver::from_spec(spec)
             .context("failed constructing LiveRustAstDailyDriver")?
             .with_rustc_isolation(Some(isolation));
-        let mut rec = run_synth_user_epistemic_episode_with_followups(
+        let mut rec = run_synth_user_epistemic_episode_with_decode_policy(
             &mut rust_driver,
             synth_user,
             worker,
             coord,
             effective_max_turns,
+            decode_policy,
             true,
             &mut false,
             followup_waves,
@@ -143,11 +158,13 @@ fn drive_rust_ast_coords_with_env<U: SynthUserEnv + ?Sized>(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn drive_rust_ast_openai_env<T: ChatCompletionTransport>(
     coords: &[RustFixture],
     synth_user: &mut OpenAiChatSynthUserEnv<T>,
     worker: &mut StdioQwenWorkerClient,
     max_turns: usize,
+    decode_policy: portia_runtime::TurnDecodePolicy,
     followup_waves: usize,
     run_coroner: bool,
     isolation: RustVerifyIsolation,
@@ -157,6 +174,7 @@ fn drive_rust_ast_openai_env<T: ChatCompletionTransport>(
         synth_user,
         worker,
         max_turns,
+        decode_policy,
         followup_waves,
         isolation,
     )?;
@@ -198,6 +216,7 @@ pub(crate) fn run_rust_ast_nursery_sweep_value(
         launch_options,
     )?;
 
+    let decode_policy = cfg.decode_policy();
     let summary = match cfg.synth_mode {
         NurserySynthMode::Oracle => unreachable!(),
         NurserySynthMode::Deterministic => {
@@ -207,6 +226,7 @@ pub(crate) fn run_rust_ast_nursery_sweep_value(
                 &mut det,
                 &mut worker,
                 cfg.max_turns,
+                decode_policy,
                 cfg.followup_waves,
                 cfg.isolation,
             )?
@@ -224,6 +244,7 @@ pub(crate) fn run_rust_ast_nursery_sweep_value(
                 &mut env,
                 &mut worker,
                 cfg.max_turns,
+                decode_policy,
                 cfg.followup_waves,
                 cfg.run_coroner,
                 cfg.isolation,
@@ -238,6 +259,7 @@ pub(crate) fn run_rust_ast_nursery_sweep_value(
                 &mut env,
                 &mut worker,
                 cfg.max_turns,
+                decode_policy,
                 cfg.followup_waves,
                 cfg.run_coroner,
                 cfg.isolation,

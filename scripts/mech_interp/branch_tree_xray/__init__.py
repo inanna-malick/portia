@@ -245,7 +245,11 @@ def run_branch_xray_cli(args: Any) -> Dict[str, Any]:
     # Resolve every recorded identity before model loading or figure publication. A reused
     # path in two archived runs can denote different bytes, even on the same checkpoint.
     grouped_pairs = {}
-    relocation = getattr(args, "cartridge", None) or None
+    raw_relocation = getattr(args, "cartridge", None)
+    explicit_none_cartridge = (
+        isinstance(raw_relocation, str) and raw_relocation.strip().lower() == "none"
+    )
+    relocation = None if explicit_none_cartridge else (raw_relocation or None)
     counterfactual = getattr(args, "counterfactual_cartridge", None) or None
     for idx, pm in enumerate(pairs):
         eff_model_id = (
@@ -263,7 +267,22 @@ def run_branch_xray_cli(args: Any) -> Dict[str, Any]:
 
     groups = []
     for (model_id, identity), items in grouped_pairs.items():
-        manifest, replay = resolve_replay_cartridge(*identity, relocation, counterfactual)
+        rec_path, rec_sha, rec_stock = identity
+        if explicit_none_cartridge and counterfactual is None:
+            has_recorded_cartridge = rec_sha is not None or (
+                rec_path is not None
+                and str(rec_path).strip().lower() not in ("", "none", "stock")
+            )
+            if has_recorded_cartridge:
+                manifest, replay = resolve_replay_cartridge(
+                    rec_path, rec_sha, rec_stock, None, "none"
+                )
+            else:
+                manifest, replay = resolve_replay_cartridge(
+                    rec_path, rec_sha, True, None, None
+                )
+        else:
+            manifest, replay = resolve_replay_cartridge(*identity, relocation, counterfactual)
         groups.append((model_id, manifest, replay, items))
 
     device = "cuda" if torch.cuda.is_available() else "cpu"

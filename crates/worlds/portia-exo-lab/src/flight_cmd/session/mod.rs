@@ -558,10 +558,12 @@ impl FlightSessionState {
 }
 
 mod stepping;
-use stepping::step_scheduler_with_flight_policy_and_history;
+use stepping::{execute_flight_slice, step_scheduler_with_flight_policy_and_history};
 pub use stepping::{
     inject_episode_turn, prefill_context_tree_spans, resume_root_episode_slice,
     step_scheduler_with_flight_policy, SteppedFlightSlice,
 };
 mod lifecycle;
-pub use lifecycle::{parse_hardware_profile_preset, FlightSession};
+pub use lifecycle::{
+    parse_hardware_profile_preset, FlightLockGuard, FlightSession, FLIGHT_LOCK_FILENAME,
+};

@@ -114,6 +114,8 @@ struct SurgicalMockWorker {
     planned_siblings: Vec<(ExoChannel, String, String)>,
     next_opcode_logits_13: BTreeMap<ExoChannel, f32>,
     fail_next_replay_from_snapshot: bool,
+    generate_turn_calls: usize,
+    fail_on_generate_turn_call: Option<usize>,
 }
 
 impl SurgicalMockWorker {
@@ -520,6 +522,15 @@ impl WorkerTransport for SurgicalMockWorker {
         spec: ExoIsaTurnRequestSpec,
         _capture: &CaptureRequest,
     ) -> RuntimeResult<GeneratedSpanOutcome> {
+        let call_idx = self.generate_turn_calls;
+        self.generate_turn_calls += 1;
+        if self.fail_on_generate_turn_call == Some(call_idx) {
+            return Err(portia_runtime::RuntimeError::WorkerFatal(
+                portia_runtime::WorkerFatalError::RemoteWorkerError {
+                    message: format!("simulated worker failure on turn call {call_idx}"),
+                },
+            ));
+        }
         let slot_key = spec
             .kv_slot
             .as_ref()
@@ -4573,4 +4584,144 @@ async fn flight_tml_native_bash_wire_parity_format_retry_obs_error_bank_fork_inj
     .expect("clean CPU replay of TmlNativeBash trajectory");
     assert_eq!(replayed.context_tree, child_state.root_context_tree);
     assert!(replayed.tml_bash_terminal);
+}
+
+#[tokio::test]
+async fn flight_lock_contention_fails_closed_and_step_until_pause_saves_atomically_each_turn() {
+    use portia_exo_lab::{
+        execute_flight_subcommand, FlightLockGuard, FlightSessionState, FlightSubcommand,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws = tmp.path().join("lock_and_per_turn_repo");
+    std::fs::create_dir_all(ws.join("src")).expect("mkdir src");
+    std::fs::write(ws.join("src/calc.txt"), "42\n").expect("write calc.txt");
+    run_git(&ws, &["init", "-q"]);
+    run_git(&ws, &["add", "."]);
+    run_git(&ws, &["commit", "-q", "-m", "base"]);
+    let base_rev = run_git(&ws, &["rev-parse", "HEAD"]);
+
+    let sandbox = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(
+            portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &ws).expect("disposable ws"),
+        ),
+        WorkspaceLease::default(),
+    )
+    .await
+    .expect("init colocated JjSandbox");
+
+    let bash_cat = serde_json::to_string(&BashRequest {
+        cmd: "cat src/calc.txt".to_string(),
+        timeout_ms: Some(5_000),
+    })
+    .expect("bash cat json");
+
+    let mut worker = SurgicalMockWorker {
+        // Turn 0 and Turn 1 succeed; Turn 2 (index 2) raises a fatal worker error mid-slice!
+        fail_on_generate_turn_call: Some(2),
+        ..SurgicalMockWorker::default()
+    };
+    for step_idx in 0..3 {
+        worker.turns.push_back(PlannedTurn {
+            channel: ExoChannel::Bash,
+            thinking_md: format!("Inspecting calc.txt on turn {step_idx}."),
+            raw_payload: bash_cat.clone(),
+            v41_cos: 0.14,
+            clause_masses: vec![0.45, 0.42],
+        });
+    }
+
+    let mut profile = RunResourceProfile::from_preset(HardwareProfilePreset::DeterministicTest);
+    profile.breakpoints = FlightBreakpointPolicy {
+        pause_every_turns: 1000,
+        break_on_rut: false,
+        break_on_clause_drop: false,
+        break_on_truncated: false,
+        break_before_respond: false,
+        catastrophe_max_turns: 20,
+        ..FlightBreakpointPolicy::default()
+    };
+
+    let run_dir = tmp.path().join("flight_atomic_and_lock");
+    let target = FlightTargetSpec::LocalWorkspace {
+        workspace_root: ws.clone(),
+        prompt: "Inspect src/calc.txt across turns.".to_string(),
+        base_git_rev: GitCommitSha::try_new(&base_rev).expect("valid GitCommitSha"),
+        test_cmd: None,
+    };
+    let bpe_enc: Arc<dyn PlainBpeEncoder> = Arc::new(BytePlusOneBpeEncoder);
+
+    let mut session = FlightSession::boot(
+        &run_dir,
+        "atomic-lock",
+        target,
+        "Inspect src/calc.txt across turns.",
+        "thinkingmachines/Inkling-2-Mini",
+        portia_core::CartridgeRequestSpec::AutoDefaultForModel,
+        None,
+        TmlReasoningEffort::XHigh099,
+        Default::default(),
+        Default::default(),
+        Some(20261207),
+        profile,
+        true,
+        None,
+        &mut worker,
+        sandbox,
+        bpe_enc,
+    )
+    .await
+    .expect("boot FlightSession");
+
+    // 1. Mid-slice failure on Turn 2 MUST leave Turn 0 and Turn 1 atomically persisted on disk:
+    let err = session
+        .step_until_pause(&mut worker, None)
+        .await
+        .expect_err("simulated Turn 2 worker failure must abort slice");
+    assert!(
+        err.to_string()
+            .contains("simulated worker failure on turn call 2"),
+        "unexpected error: {err}"
+    );
+    let persisted = FlightSessionState::load(&run_dir).expect("load per-turn persisted flight_state.json");
+    assert_eq!(
+        persisted.turn_records.len(),
+        2,
+        "per-turn save_atomic() callback must commit Turn 0 and Turn 1 before Turn 2 fails"
+    );
+    assert_eq!(persisted.turn_checkpoints.len(), 2);
+
+    // 2. Non-blocking advisory `flight.lock` blocks concurrent mutating subcommands (`WouldBlock`)
+    //    while read-only `Status` remains lock-free:
+    let guard = FlightLockGuard::try_acquire(&run_dir, false).expect("acquire flight.lock");
+    assert_eq!(guard.lock_path(), run_dir.join("flight.lock"));
+    assert!(
+        FlightLockGuard::try_acquire(&run_dir, false)
+            .expect_err("second exclusive flight.lock must fail closed")
+            .to_string()
+            .contains("cannot acquire exclusive flight.lock")
+    );
+    execute_flight_subcommand(FlightSubcommand::Status {
+        run_dir: run_dir.clone(),
+    })
+    .expect("read-only FlightSubcommand::Status must succeed while flight.lock is held");
+
+    let stop_err = execute_flight_subcommand(FlightSubcommand::Stop {
+        run_dir: run_dir.clone(),
+        verify: false,
+        deepswe_tasks_dir: None,
+        out_json: None,
+        worker_url: None,
+        worker_cmd: None,
+    })
+    .expect_err("mutating FlightSubcommand::Stop must fail closed under flight.lock contention");
+    assert!(
+        format!("{stop_err:#}").contains("cannot acquire exclusive flight.lock"),
+        "expected flight.lock contention message, got: {stop_err:#}"
+    );
+    drop(guard);
+    assert!(
+        FlightLockGuard::try_acquire(&run_dir, false).is_ok(),
+        "dropping FlightLockGuard must release flight.lock immediately"
+    );
 }

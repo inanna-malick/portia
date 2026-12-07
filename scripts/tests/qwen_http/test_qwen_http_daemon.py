@@ -201,7 +201,6 @@ class QwenHttpTests(unittest.TestCase):
             health = self.request("/health")[1]
             self.assertEqual((health["mount_epoch"], health["provenance"]["cartridge_sha256"]), (self.epoch, digest))
             self.assertEqual(self.engine._kv_slots["reused"].session_token_ids, [26])
-            self.assertEqual(self.guarded("/rpc", switch)[0], 409)  # Current epoch, but a warm slot remains.
             self.rpc("drop_kv_slot", kv_slot="reused")
             self.assertEqual(self.rpc("runtime_metadata")["mount_epoch"], self.epoch)
 
@@ -209,10 +208,6 @@ class QwenHttpTests(unittest.TestCase):
         self.prefill("keep")
         self.prefill("drop/2")
         self.prefill("drop/1")
-        status, body = self.guarded("/rpc", {"op": "reload_cartridge_bundle", "cartridge_blob_sha256": None,
-                                              "reset_slots": True})
-        self.assertEqual(status, 409, body)
-        self.assertEqual(body["error_kind"], "DaemonBusyError")
         body = self.guarded("/rpc", {"op": "consume_token", "kv_slot": "keep", "token_id": 24},
                             headers={"X-Portia-Bank-Release": "obsolete"})[1]
         self.assertEqual(body["status"], "error")
@@ -233,8 +228,14 @@ class QwenHttpTests(unittest.TestCase):
         self.assertNotIn("fault", self.engine._kv_slots)
         self.rpc("consume_token", kv_slot="keep", token_id=24)
         self.assertEqual(self.engine._kv_slots["keep"].session_token_ids, [26, 24])
-        self.rpc("drop_kv_slot", kv_slot="keep")
-        self.rpc("reload_cartridge_bundle", cartridge_blob_sha256=None, reset_slots=True)
+        # Idle switch succeeds even while a non-default warm slot ("keep") and tombstones exist,
+        # resetting warm slots and clearing tombstones atomically with the mount_epoch bump:
+        self.daemon.dispatch.table.tombstones.add(lambda slot: slot == "keep")
+        before_epoch = self.epoch
+        switched = self.rpc("reload_cartridge_bundle", cartridge_blob_sha256=None, reset_slots=True)
+        self.assertEqual(switched["mount_epoch"], before_epoch + 1)
+        self.assertEqual(len(self.daemon.dispatch.table.tombstones), 0)
+        self.assertNotIn("keep", self.engine._kv_slots)
         self.assertEqual(self.request("/health")[1]["non_empty_kv_slots"], 0)
 
     def gated_forward(self):
@@ -385,3 +386,64 @@ class QwenHttpTests(unittest.TestCase):
             slots_for(req),
             ["default", "room_root", "sib_lane_0", "sib_lane_1", "sib_lane_2"],
         )
+
+    def test_idle_hot_swap_stock_to_pure_k1_recurrent_span_gate_and_back_with_warm_slots(self) -> None:
+        tcfg = getattr(self.engine.model.config, "text_config", self.engine.model.config)
+        layer_types = list(getattr(tcfg, "layer_types", []))
+        lin_layer = next(i for i, kind in enumerate(layer_types) if kind == "linear_attention")
+        n_v_heads = int(tcfg.linear_num_value_heads)
+        base_m = int(tcfg.intermediate_size)
+        pure_k1_manifest = json.dumps({
+            "model_id": "Qwen/Qwen3.5-0.8B",
+            "base_intermediate_size": base_m,
+            "widened_slots": 0,
+            "banks": {},
+            "recurrent_span_gates": {
+                "ThinkingStance": {
+                    str(lin_layer): {
+                        "in_proj_a_bias": [-6.0] * n_v_heads,
+                        "in_proj_b_bias": [-4.0] * n_v_heads,
+                    }
+                },
+                "Prefill:ToolObsError": {
+                    str(lin_layer): {
+                        "in_proj_a_bias": [4.0] * n_v_heads,
+                        "in_proj_b_bias": [2.0] * n_v_heads,
+                    }
+                },
+            },
+        }).encode("utf-8")
+        k1_sha = hashlib.sha256(pure_k1_manifest).hexdigest()
+        self.assertIn(self.request("/blobs/" + k1_sha, pure_k1_manifest, method="PUT")[0], (200, 201))
+
+        # Warm multiple non-default generation slots and leave a tombstone while idle:
+        self.prefill("warm/parent")
+        self.rpc(
+            "generate_raw_tokens",
+            kv_slot="warm/gen",
+            prefix_slot_id="warm/parent",
+            append_token_ids=[24],
+            max_new_tokens=2,
+            temperature=0,
+        )
+        self.daemon.dispatch.table.tombstones.add(lambda s: s.startswith("warm/"))
+        self.assertGreater(len(self.daemon.dispatch.warm - {"default"}), 0)
+
+        # Stock -> pure k=1 RecurrentSpanGate hot-swap succeeds without 409 DaemonBusyError:
+        epoch0 = self.epoch
+        mounted_meta = self.rpc("reload_cartridge_bundle", cartridge_blob_sha256=k1_sha, reset_slots=True)
+        self.assertEqual(mounted_meta["mount_epoch"], epoch0 + 1)
+        self.assertTrue(mounted_meta["provenance"]["cartridge_mounted"])
+        self.assertEqual(mounted_meta["provenance"]["cartridge_sha256"], k1_sha)
+        self.assertEqual(mounted_meta["available_banks"], ["Prefill:ToolObsError", "ThinkingStance"])
+        self.assertEqual(len(self.daemon.dispatch.table.tombstones), 0)
+        self.assertEqual(self.daemon.dispatch.warm - {"default"}, set())
+
+        # Warm another generation slot on the k=1 cartridge, then hot-swap back to Stock:
+        self.prefill("k1/gen", bank="ThinkingStance")
+        unmounted_meta = self.rpc("reload_cartridge_bundle", cartridge_blob_sha256=None, reset_slots=True)
+        self.assertEqual(unmounted_meta["mount_epoch"], epoch0 + 2)
+        self.assertFalse(unmounted_meta["provenance"]["cartridge_mounted"])
+        self.assertIsNone(unmounted_meta["provenance"]["cartridge_sha256"])
+        self.assertEqual(unmounted_meta["available_banks"], [])
+        self.assertEqual(self.daemon.dispatch.warm - {"default"}, set())

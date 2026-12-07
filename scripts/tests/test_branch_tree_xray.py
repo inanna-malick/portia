@@ -1071,6 +1071,114 @@ class TestBranchTreeXray(unittest.TestCase):
             self.assertIn("mech:read_spin_after_zero_rows", rows[0]["tags_csv"])
             self.assertIn("mech:read_spin_after_nonempty_rows", rows[1]["tags_csv"])
 
+    def test_workbench_branch_xray_accepts_cartridge_none_case_insensitive(self) -> None:
+        from unittest.mock import patch
+        import mech_interp.branch_tree_xray as btx_mod
+        from mech_interp.workbench import main as workbench_main
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            stock_rep = _sample_branch_report()
+            stock_rep["recorded_stock"] = True
+            stock_rep["cartridge_path"] = "none"
+            stock_rep.pop("cartridge_sha256", None)
+            eval_p = td_p / "stock_eval.json"
+            eval_p.write_text(json.dumps(stock_rep), encoding="utf-8")
+
+            captured_args = []
+
+            def _spy_run(parsed_args):
+                captured_args.append(parsed_args)
+                return {"pairs": []}
+
+            for flag_val in ("none", "NONE", "None"):
+                out_d = td_p / f"out_{flag_val}"
+                with patch.object(btx_mod, "run_branch_xray_cli", side_effect=_spy_run):
+                    with patch.object(
+                        sys,
+                        "argv",
+                        [
+                            "portia_mech_interp_workbench.py",
+                            "branch-xray",
+                            "--eval-json",
+                            str(eval_p),
+                            "--cartridge",
+                            flag_val,
+                            "--out-dir",
+                            str(out_d),
+                            "--spot-check-only",
+                        ],
+                    ):
+                        workbench_main()
+                self.assertEqual(captured_args[-1].cartridge, "none")
+
+            # Also verify `run_branch_xray_cli` handles `--cartridge NONE` up to model load
+            # on both a stock report (`status == "Stock"`) and a steered report (`status == "Counterfactual"`):
+            class _StopBeforeModelLoad(RuntimeError):
+                pass
+
+            seen_replays = []
+
+            def _fake_resolve(*args, **kwargs):
+                manifest, replay = resolve_replay_cartridge(*args, **kwargs)
+                seen_replays.append((manifest, replay))
+                return manifest, replay
+
+            with patch.object(btx_mod, "resolve_replay_cartridge", side_effect=_fake_resolve), patch.object(
+                btx_mod, "load_qwen_for_mech_interp", side_effect=_StopBeforeModelLoad
+            ):
+                ns_stock = type(
+                    "Args",
+                    (),
+                    {
+                        "eval_json": str(eval_p),
+                        "out_dir": str(td_p / "run_stock"),
+                        "lenses": "overview",
+                        "cartridge": "NONE",
+                        "counterfactual_cartridge": None,
+                        "top_k": 1,
+                        "episode": None,
+                        "fail_node": None,
+                        "pass_node": None,
+                        "spot_check_only": False,
+                    },
+                )()
+                with self.assertRaises(_StopBeforeModelLoad):
+                    btx_mod.run_branch_xray_cli(ns_stock)
+                self.assertIsNone(seen_replays[-1][0])
+                self.assertEqual(seen_replays[-1][1].status, "Stock")
+
+                steered_rep = _sample_branch_report()
+                cart_p = td_p / "recorded_cart.json"
+                cart_p.write_bytes(b'{"banks":{}}\n')
+                cart_sha = hashlib.sha256(cart_p.read_bytes()).hexdigest()
+                steered_rep["recorded_stock"] = False
+                steered_rep["cartridge_path"] = str(cart_p)
+                steered_rep["cartridge_sha256"] = cart_sha
+                steered_p = td_p / "steered_eval.json"
+                steered_p.write_text(json.dumps(steered_rep), encoding="utf-8")
+
+                ns_steered = type(
+                    "Args",
+                    (),
+                    {
+                        "eval_json": str(steered_p),
+                        "out_dir": str(td_p / "run_steered"),
+                        "lenses": "overview",
+                        "cartridge": "None",
+                        "counterfactual_cartridge": None,
+                        "top_k": 1,
+                        "episode": None,
+                        "fail_node": None,
+                        "pass_node": None,
+                        "spot_check_only": False,
+                    },
+                )()
+                with self.assertRaises(_StopBeforeModelLoad):
+                    btx_mod.run_branch_xray_cli(ns_steered)
+                self.assertIsNone(seen_replays[-1][0])
+                self.assertEqual(seen_replays[-1][1].status, "Counterfactual")
+
 
 if __name__ == "__main__":
     unittest.main()

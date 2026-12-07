@@ -9,27 +9,78 @@ from .measurements import _req_cpu
 
 def _chunked_softcapped_topk_logits(
     normed_h_seq: Any,
-    lm_w_t: Any,
+    lm_w_vocab: Any,
     *,
     k_coda: int,
     softcap_val: float,
+    patch_ids: Any = None,
+    patch_mat: Any = None,
     chunk_tokens: int = _pkg.CODA_LOGIT_CHUNK_TOKENS,
 ) -> tuple[Any, Any]:
-    """Project `[T, D]` normed states through `lm_w_t` in `< 50 MB` token chunks (`chunk_tokens = 16`)."""
+    """Project `[T, D]` normed states through native-dtype `lm_head.weight[:vocab_out]` in `< 50 MB`
+    token chunks (`chunk_tokens = 16`), upcast logits to `float32`, and apply any `_unembed_patch_ids`
+    overrides out-of-place without mutating `backbone.lm_head.weight`."""
     import torch
+    import torch.nn.functional as F
 
     total_toks = int(normed_h_seq.shape[0])
+    vocab_out = int(lm_w_vocab.shape[0])
     vals_chunks: list[torch.Tensor] = []
     ids_chunks: list[torch.Tensor] = []
     step = max(1, int(chunk_tokens))
+
+    pids_v = None
+    pmat_v = None
+    if patch_ids is not None and patch_mat is not None:
+        valid = (patch_ids >= 0) & (patch_ids < vocab_out)
+        if bool(valid.any()):
+            pids_v = patch_ids[valid].to(device=lm_w_vocab.device, dtype=torch.long)
+            pmat_v = patch_mat[valid].to(device=lm_w_vocab.device, dtype=lm_w_vocab.dtype)
+
     for start in range(0, total_toks, step):
         end = min(total_toks, start + step)
-        raw_chunk = torch.matmul(normed_h_seq[start:end], lm_w_t)
+        chunk_h = normed_h_seq[start:end].to(device=lm_w_vocab.device, dtype=lm_w_vocab.dtype)
+        raw_chunk = F.linear(chunk_h, lm_w_vocab).to(dtype=torch.float32)
+        if pids_v is not None and pmat_v is not None:
+            patched_cols = F.linear(chunk_h, pmat_v).to(dtype=torch.float32)
+            raw_chunk = raw_chunk.index_copy(-1, pids_v, patched_cols)
         raw_vals, raw_i64 = torch.topk(raw_chunk, k=k_coda, dim=-1)
-        capped_vals = torch.tanh(raw_vals / softcap_val) * softcap_val
+        capped_vals = (
+            torch.tanh(raw_vals / softcap_val) * softcap_val
+            if softcap_val > 0.0
+            else raw_vals
+        )
         vals_chunks.append(capped_vals.detach().cpu().to(torch.float32))
         ids_chunks.append(raw_i64.detach().cpu().to(torch.int32))
     return torch.cat(vals_chunks, dim=0), torch.cat(ids_chunks, dim=0)
+
+
+def _slice_patched_lm_head_rows_cpu(
+    lm_w_native: Any,
+    active_sb: Any,
+    token_ids: list[int],
+    *,
+    out_dtype: Any,
+) -> Any:
+    """Slice only `len(token_ids)` rows from native-dtype `lm_head.weight` to CPU and apply
+    `_unembed_patch_ids` overrides out-of-place without ever mutating `backbone.lm_head.weight`."""
+    import torch
+
+    if not token_ids:
+        return torch.empty((0, int(lm_w_native.shape[1])), dtype=out_dtype, device="cpu")
+    idx_dev = torch.tensor(token_ids, dtype=torch.long, device=lm_w_native.device)
+    rows_cpu = lm_w_native.index_select(0, idx_dev).detach().to(device="cpu", dtype=out_dtype).contiguous()
+    patch_ids = getattr(active_sb, "_unembed_patch_ids", None) if active_sb is not None else None
+    patch_mat = getattr(active_sb, "_unembed_patch_matrix", None) if active_sb is not None else None
+    if patch_ids is not None and patch_mat is not None:
+        patch_lut = {int(pid): r_i for r_i, pid in enumerate(patch_ids.detach().cpu().tolist())}
+        hits = [(out_i, patch_lut[tid]) for out_i, tid in enumerate(token_ids) if tid in patch_lut]
+        if hits:
+            out_idx = torch.tensor([h[0] for h in hits], dtype=torch.long, device="cpu")
+            src_idx = torch.tensor([h[1] for h in hits], dtype=torch.long, device=patch_mat.device)
+            patched_rows = patch_mat.detach().index_select(0, src_idx).to(device="cpu", dtype=out_dtype)
+            rows_cpu = rows_cpu.index_copy(0, out_idx, patched_rows).contiguous()
+    return rows_cpu
 
 
 def _run_coda_block4_from_visit(
@@ -66,7 +117,7 @@ def _run_coda_block4_from_visit(
 
     if v_step >= topology.total_visit_steps - 1:
         final_h = tm.final_input(b_seq, h_seq)[0]
-        return tm.norm(final_h).float()
+        return tm.norm(final_h)
 
     if v_step < coda_first_visit:
         start_layer = loop_end
@@ -156,13 +207,13 @@ def _run_coda_block4_from_visit(
         cur_b = v_res.block_states
 
     final_h = tm.final_input(cur_b, cur_h)[0]
-    return tm.norm(final_h).float()
+    return tm.norm(final_h)
 
 
 def _coda_topk_by_visit(
     engine: Any, backbone: Any, active_sb: Any, *, selected_steps: list[int],
     span_slices: list[tuple[int, int, str]], has_any_sidecar: bool, pre_capture_base_cache: Any,
-    per_step_hidden: list[Any], per_step_b_next_cpu: list[Any], lm_w_t_dev: Any,
+    per_step_hidden: list[Any], per_step_b_next_cpu: list[Any], lm_w_vocab_dev: Any,
     k_coda: int, softcap_val: float, dtype: Any,
 ) -> tuple[Any, Any]:
     """Replay selected visits against the original cache and one advancing mid-coda cache."""
@@ -185,6 +236,8 @@ def _coda_topk_by_visit(
     coda_first_visit = total_steps - (n_layers - loop_end)
     selected_set = set(selected_steps)
     coda_by_step: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+    patch_ids = getattr(active_sb, "_unembed_patch_ids", None)
+    patch_mat = getattr(active_sb, "_unembed_patch_matrix", None)
 
     for s in sorted(x for x in selected_set if x < coda_first_visit or x >= total_steps - 1):
         h_s = _req_cpu(per_step_hidden, s).unsqueeze(0).to(dev, dtype=dtype)
@@ -201,9 +254,11 @@ def _coda_topk_by_visit(
         )[0]
         coda_by_step[s] = _pkg._chunked_softcapped_topk_logits(
             normed_coda_s,
-            lm_w_t_dev,
+            lm_w_vocab_dev,
             k_coda=k_coda,
             softcap_val=softcap_val,
+            patch_ids=patch_ids,
+            patch_mat=patch_mat,
             chunk_tokens=_pkg.CODA_LOGIT_CHUNK_TOKENS,
         )
 
@@ -307,9 +362,11 @@ def _coda_topk_by_visit(
                 )[0]
                 coda_by_step[coda_v] = _pkg._chunked_softcapped_topk_logits(
                     normed_cv,
-                    lm_w_t_dev,
+                    lm_w_vocab_dev,
                     k_coda=k_coda,
                     softcap_val=softcap_val,
+                    patch_ids=patch_ids,
+                    patch_mat=patch_mat,
                     chunk_tokens=_pkg.CODA_LOGIT_CHUNK_TOKENS,
                 )
 
@@ -322,11 +379,12 @@ def _extract_visit48_captured_lm_head_rows(
     all_token_ids: list[int],
     selected_steps: list[int],
     coda_top_ids: Any,
-    lm_w_cpu: Any,
+    lm_w_native: Any,
     vocab_out: int,
     unforced_token_mask: Any,
     first_unforced_locus: int,
     *,
+    active_sb: Any = None,
     max_tokens: int = 64,
 ) -> tuple[Any, Any] | None:
     """Harvest sorted unique `{emitted_token_id} ∪ top_5_coda_competitor_tids(v ∈ {17, 23, 29, 41, 47})`
@@ -382,5 +440,7 @@ def _extract_visit48_captured_lm_head_rows(
         return None
     sorted_tids = sorted(chosen)
     tids_i32 = torch.tensor(sorted_tids, dtype=torch.int32).contiguous()
-    rows_bf16 = lm_w_cpu[tids_i32.long()].to(dtype=torch.bfloat16).contiguous()
+    rows_bf16 = _slice_patched_lm_head_rows_cpu(
+        lm_w_native, active_sb, sorted_tids, out_dtype=torch.bfloat16
+    )
     return tids_i32, rows_bf16

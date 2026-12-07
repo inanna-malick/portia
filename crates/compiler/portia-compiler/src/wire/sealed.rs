@@ -192,6 +192,7 @@ pub(crate) fn seal_verified_manifest(
                     Some(FitDisposition::GrammarOnly { .. })
                 )
                 && manifest.widened_slots == 0
+                && manifest.effective_steered_banks().is_empty()
                 && manifest.banks.is_empty()
                 && manifest.permanent_static.is_empty()
                 && manifest.recurrent_span_gates.is_empty()

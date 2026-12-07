@@ -214,8 +214,23 @@ impl StdioQwenWorkerClient {
                 let release = inspected.provenance().bank_release.clone();
                 let (grammars, mounted) = match inspected {
                     InspectedCartridge::UnpatchedBase { .. } => (Default::default(), false),
-                    InspectedCartridge::Layer { manifest, .. } => (manifest.mode_grammars, release.is_some() || !manifest.banks.is_empty() || !manifest.permanent_static.is_empty()),
-                    InspectedCartridge::Site { manifest, .. } => (manifest.mode_grammars, release.is_some() || !manifest.banks.is_empty() || !manifest.permanent_static.is_empty() || !manifest.vocab_patches.is_empty()),
+                    InspectedCartridge::Layer { manifest, .. } => {
+                        let has_steered = !manifest.effective_steered_banks().is_empty();
+                        (
+                            manifest.mode_grammars,
+                            release.is_some() || has_steered || !manifest.permanent_static.is_empty(),
+                        )
+                    }
+                    InspectedCartridge::Site { manifest, .. } => {
+                        let has_steered = !manifest.effective_steered_banks().is_empty();
+                        (
+                            manifest.mode_grammars,
+                            release.is_some()
+                                || has_steered
+                                || !manifest.permanent_static.is_empty()
+                                || !manifest.vocab_patches.is_empty(),
+                        )
+                    }
                 };
                 self.manifest_mode_grammars = grammars;
                 self.mounted_cartridge = mount;

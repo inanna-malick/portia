@@ -124,6 +124,43 @@ where
     P: GuestExecPort,
     W: WorkerTransport + ?Sized,
 {
+    execute_flight_slice(
+        scheduler,
+        worker,
+        episode_id,
+        task_id,
+        arm,
+        policy,
+        step_limit,
+        deadline,
+        trace_deck,
+        live_bundle_dir,
+        prior_turn_history,
+        |_, _| Ok(()),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn execute_flight_slice<P, W, F>(
+    scheduler: &mut ActorScheduler<P>,
+    worker: &mut W,
+    episode_id: &str,
+    task_id: &str,
+    arm: D1ExperimentArm,
+    policy: &FlightBreakpointPolicy,
+    step_limit: Option<u32>,
+    deadline: Option<tokio::time::Instant>,
+    trace_deck: Option<&GymTraceDeck>,
+    live_bundle_dir: Option<&Path>,
+    prior_turn_history: &[ActorTurnStreamRecord],
+    mut on_turn_committed: F,
+) -> Result<SteppedFlightSlice, GymError>
+where
+    P: GuestExecPort,
+    W: WorkerTransport + ?Sized,
+    F: FnMut(&ActorScheduler<P>, &[FlightTurnCheckpoint]) -> Result<(), GymError>,
+{
     let ceiling = scheduler
         .config()
         .max_total_turns
@@ -211,6 +248,7 @@ where
 
         let all_turns = scheduler.turn_records();
         if all_turns.len() > prev_len {
+            let prev_ckpt_len = checkpoints.len();
             let snap_receipt = scheduler.run_receipt()?;
             for idx in prev_len..all_turns.len() {
                 let rec = &all_turns[idx];
@@ -332,6 +370,8 @@ where
                     )?;
                 }
             }
+
+            on_turn_committed(scheduler, &checkpoints[prev_ckpt_len..])?;
         }
 
         let step_progressed = match progress {

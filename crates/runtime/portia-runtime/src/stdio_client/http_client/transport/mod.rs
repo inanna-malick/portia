@@ -58,10 +58,14 @@ impl RawWorkerRpc for HttpInklingWorkerClient {
         let slot = self.active_kv_slot.clone();
         let (staging, tracked) = self.prepare_http_request(slot.as_deref(), req)?;
         if !tracked.is_empty() {
-            for sid in tracked {
-                self.owned_kv_slots.insert(sid);
+            {
+                let mut owned = lock_unpoisoned(&self.owned_kv_slots);
+                for sid in tracked {
+                    owned.insert(sid);
+                }
             }
-            self.slot_closed = false;
+            self.slot_closed
+                .store(false, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(staging)
     }
@@ -102,10 +106,11 @@ impl WorkerTransport for HttpInklingWorkerClient {
         if trimmed.is_empty() {
             self.active_kv_slot = None;
         } else {
-            self.owned_kv_slots.insert(trimmed.to_string());
+            lock_unpoisoned(&self.owned_kv_slots).insert(trimmed.to_string());
             lock_unpoisoned(&self.core.active_slots_registry).insert(trimmed.to_string());
             self.active_kv_slot = Some(trimmed.to_string());
-            self.slot_closed = false;
+            self.slot_closed
+                .store(false, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -125,9 +130,10 @@ impl WorkerTransport for HttpInklingWorkerClient {
             self.send_raw_rpc_on_slot(None, req)
         })?;
         if outcome.existed {
-            self.owned_kv_slots.insert(outcome.dst_kv_slot.clone());
+            lock_unpoisoned(&self.owned_kv_slots).insert(outcome.dst_kv_slot.clone());
             lock_unpoisoned(&self.core.active_slots_registry).insert(outcome.dst_kv_slot.clone());
-            self.slot_closed = false;
+            self.slot_closed
+                .store(false, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(outcome)
     }
@@ -139,7 +145,7 @@ impl WorkerTransport for HttpInklingWorkerClient {
         } else {
             trimmed
         };
-        self.owned_kv_slots.remove(target);
+        lock_unpoisoned(&self.owned_kv_slots).remove(target);
         lock_unpoisoned(&self.core.active_slots_registry).remove(target);
         if self.active_kv_slot.as_deref() == Some(target) {
             self.active_kv_slot = None;
@@ -152,15 +158,18 @@ impl WorkerTransport for HttpInklingWorkerClient {
         if trimmed.is_empty() {
             return Ok(Vec::new());
         }
-        let matching_owned: Vec<String> = self
-            .owned_kv_slots
-            .iter()
-            .filter(|s| s.starts_with(trimmed))
-            .cloned()
-            .collect();
-        for s in &matching_owned {
-            self.owned_kv_slots.remove(s);
-        }
+        let matching_owned: Vec<String> = {
+            let mut owned = lock_unpoisoned(&self.owned_kv_slots);
+            let matched: Vec<String> = owned
+                .iter()
+                .filter(|s| s.starts_with(trimmed))
+                .cloned()
+                .collect();
+            for s in &matched {
+                owned.remove(s);
+            }
+            matched
+        };
         lock_unpoisoned(&self.core.active_slots_registry).retain(|s| !s.starts_with(trimmed));
         if self
             .active_kv_slot

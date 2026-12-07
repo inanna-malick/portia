@@ -64,32 +64,25 @@ pub(super) fn resolve_and_inspect_worker_cartridge_with_roots(
             provenance,
             manifest,
         } => {
-            let mounted = manifest.bank_release.is_some() || !manifest.banks.is_empty() || !manifest.permanent_static.is_empty();
+            let banks = manifest.effective_steered_banks();
+            let mounted = manifest.bank_release.is_some()
+                || !banks.is_empty()
+                || !manifest.permanent_static.is_empty();
             provenance.cartridge_mounted = mounted;
             let sha = provenance.cartridge_sha256.clone();
-            let banks = manifest
-                .banks
-                .keys()
-                .map(|k| k.bank())
-                .filter(|b| *b != CartridgeBank::Base)
-                .collect();
             (mounted, sha, manifest.mode_grammars.clone(), banks)
         }
         InspectedCartridge::Site {
             provenance,
             manifest,
         } => {
-            let mounted = manifest.bank_release.is_some() || !manifest.banks.is_empty()
+            let banks = manifest.effective_steered_banks();
+            let mounted = manifest.bank_release.is_some()
+                || !banks.is_empty()
                 || !manifest.permanent_static.is_empty()
                 || !manifest.vocab_patches.is_empty();
             provenance.cartridge_mounted = mounted;
             let sha = provenance.cartridge_sha256.clone();
-            let banks = manifest
-                .banks
-                .keys()
-                .map(|k| k.bank())
-                .filter(|b| *b != CartridgeBank::Base)
-                .collect();
             (mounted, sha, manifest.mode_grammars.clone(), banks)
         }
     };

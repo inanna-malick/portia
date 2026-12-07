@@ -19,7 +19,7 @@ impl PreparedFit {
         let Some(declared) = &self.routing else {
             return Ok(None);
         };
-        let present: BTreeSet<_> = candidate.banks.keys().map(|key| key.bank()).collect();
+        let present = candidate.effective_steered_banks();
         if self.request.compilation_mode != CompilationMode::WindTunnelRapid
             || measured.is_none_or(|proof| proof.omitted_groups.is_empty())
         {

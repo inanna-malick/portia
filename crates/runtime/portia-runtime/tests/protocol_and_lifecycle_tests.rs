@@ -2630,27 +2630,33 @@ mod http_cas_and_resilience_suite {
         let server_slots = Arc::clone(&warm);
         rt.spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
-                let Some(req) = read_one_http_request(&mut stream).await.unwrap() else { continue };
-                let row: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
-                let reply = if req.path == "/cancel-slots" {
-                    for slot in row["slot_ids"].as_array().unwrap() {
-                        server_slots.lock().unwrap().remove(slot.as_str().unwrap());
-                    }
-                    serde_json::json!({"status": "ok"})
-                } else if row["op"] == "clone_kv_slot" {
-                    let src = row["src_kv_slot"].as_str().unwrap();
-                    let dst = row["dst_kv_slot"].as_str().unwrap();
-                    let mut slots = server_slots.lock().unwrap();
-                    let existed = slots.contains(src);
-                    if existed {
-                        slots.insert(dst.to_owned());
-                    }
-                    serde_json::json!({"status": "kv_slot_cloned", "src_kv_slot": src, "dst_kv_slot": dst,
-                        "existed": existed, "reprefilled": false, "seq_len": 1})
-                } else {
-                    serde_json::json!({"status": "kv_slot_dropped", "kv_slot": row["kv_slot"], "existed": true})
-                };
-                write_http_response(&mut stream, 200, "OK", "application/json", &serde_json::to_vec(&reply).unwrap()).await;
+                let slots_in = Arc::clone(&server_slots);
+                tokio::spawn(async move {
+                    let Some(req) = read_one_http_request(&mut stream).await.unwrap() else { return };
+                    let row: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                    let reply = if req.path == "/cancel-slots" {
+                        for slot in row["slot_ids"].as_array().unwrap() {
+                            slots_in.lock().unwrap().remove(slot.as_str().unwrap());
+                        }
+                        serde_json::json!({"status": "ok"})
+                    } else if row["op"] == "generate_raw_tokens" {
+                        tokio::time::sleep(Duration::from_millis(350)).await;
+                        return;
+                    } else if row["op"] == "clone_kv_slot" {
+                        let src = row["src_kv_slot"].as_str().unwrap();
+                        let dst = row["dst_kv_slot"].as_str().unwrap();
+                        let mut slots = slots_in.lock().unwrap();
+                        let existed = slots.contains(src);
+                        if existed {
+                            slots.insert(dst.to_owned());
+                        }
+                        serde_json::json!({"status": "kv_slot_cloned", "src_kv_slot": src, "dst_kv_slot": dst,
+                            "existed": existed, "reprefilled": false, "seq_len": 1})
+                    } else {
+                        serde_json::json!({"status": "kv_slot_dropped", "kv_slot": row["kv_slot"], "existed": true})
+                    };
+                    write_http_response(&mut stream, 200, "OK", "application/json", &serde_json::to_vec(&reply).unwrap()).await;
+                });
             }
         });
 
@@ -2658,13 +2664,24 @@ mod http_cas_and_resilience_suite {
             &format!("http://{addr}/rpc"), MountedCartridgeState::UnpatchedBaseTrunk,
             BTreeMap::new(), RuntimeProvenance::default(),
         ).unwrap();
-        let mut child = base.fork_kv_slot("child").with_episode_deadline(Some(Instant::now()));
+        // Pre-send deadline expiry MUST NOT fire `/cancel-slots`:
+        let mut pre_expired = base.fork_kv_slot("child").with_episode_deadline(Some(Instant::now()));
+        let pre_err = pre_expired.generate_raw_tokens(portia_core::relay::protocol::GenerateRawTokensRequest {
+            prefix_slot_id: Some("parent".into()), ..Default::default()
+        }).unwrap_err();
+        assert!(matches!(pre_err, portia_runtime::RuntimeError::WorkerFatal(portia_runtime::WorkerFatalError::Timeout(_))));
+        assert!(warm.lock().unwrap().contains("child"), "pre-send deadline expiry must not cancel warm slot");
+
+        // Post-send in-flight deadline expiry MUST fire `/cancel-slots` on writable output slot only:
+        let mut child = pre_expired.with_episode_deadline(Some(Instant::now() + Duration::from_millis(80)));
         let error = child.generate_raw_tokens(portia_core::relay::protocol::GenerateRawTokensRequest {
             prefix_slot_id: Some("parent".into()), ..Default::default()
         }).unwrap_err();
         assert!(matches!(error, portia_runtime::RuntimeError::WorkerFatal(portia_runtime::WorkerFatalError::Timeout(_))));
         assert!(!warm.lock().unwrap().contains("child"));
+        assert!(warm.lock().unwrap().contains("parent"));
         assert!(base.clone_kv_slot("parent", "child").unwrap());
+        child.set_episode_deadline(Some(Instant::now() + Duration::from_millis(80)));
         let error = child.generate_raw_tokens(portia_core::relay::protocol::GenerateRawTokensRequest {
             prefix_slot_id: Some("parent".into()),
             kv_persistence: portia_core::RawKvPersistence::DiscardEphemeral,
@@ -4023,4 +4040,55 @@ fn stdio_stray_stdout_line_poisons_worker_and_heavy_invalid_utf8_stderr_never_de
         )
         .expect("stderr invalid UTF-8 + \\r flood must never block worker pipe");
     assert_eq!(out.token_ids, vec![99]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_stdio_worker_survives_spawning_thread_exit_and_installs_sigkill_pdeathsig() {
+    let probe_py = concat!(
+        "import ctypes, json, sys\n",
+        "libc = ctypes.CDLL(None)\n",
+        "sig = ctypes.c_int(-1)\n",
+        "rc = libc.prctl(2, ctypes.byref(sig), 0, 0, 0)\n",
+        "pdeath = sig.value if rc == 0 else -1\n",
+        "for line in sys.stdin:\n",
+        "    if not line.strip(): continue\n",
+        "    sys.stdout.write(json.dumps({'status':'prefilled','token_ids':[pdeath]}) + '\\n')\n",
+        "    sys.stdout.flush()\n",
+    );
+    // Spawn on a short-lived OS thread and join immediately: if `PR_SET_PDEATHSIG` were bound
+    // to the caller thread (`tokio::task::spawn_blocking`), exiting this thread would SIGKILL the child!
+    let mut worker = std::thread::spawn(move || {
+        StdioQwenWorkerClient::spawn_argv(
+            "python3",
+            &["-u".into(), "-c".into(), probe_py.into()],
+            MountedCartridgeState::ShellWorkerAllBanks,
+            std::collections::BTreeMap::new(),
+            portia_runtime::RuntimeProvenance::default(),
+        )
+        .expect("spawn stdio worker from transient thread")
+    })
+    .join()
+    .expect("join transient spawner thread");
+
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(
+        worker.is_healthy(),
+        "stdio child must remain alive after caller thread exits"
+    );
+    let out = worker
+        .prefill(
+            CartridgeBank::Base,
+            PenOwner::HarnessPen,
+            NormalizedWireChunk::from_user_prompt_envelope("probe-pdeathsig"),
+            KvPrefillDisposition::ResetSessionKv,
+            &CaptureRequest::none(),
+        )
+        .expect("query PR_GET_PDEATHSIG from live stdio child");
+    assert_eq!(
+        out.token_ids,
+        vec![nix::libc::SIGKILL as u32],
+        "expected Linux kernel PR_GET_PDEATHSIG == SIGKILL (9), got {:?}",
+        out.token_ids
+    );
 }

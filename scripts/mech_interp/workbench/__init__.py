@@ -470,7 +470,11 @@ def main() -> None:
         bx.add_argument("--where", default="", help="SQL WHERE filter over room_runs r (e.g. \"r.scale_tag='2b' AND r.tags_csv LIKE '%%warm_abstain_echo%%'\")")
         bx.add_argument("--model", default="", help="Checkpoint ID (defaults to report['model_id'])")
         cartridge = bx.add_mutually_exclusive_group()
-        cartridge.add_argument("--cartridge", help="Location of the recorded cartridge; relocated bytes must match its SHA-256")
+        cartridge.add_argument(
+            "--cartridge",
+            metavar="PATH|none",
+            help="Location of the recorded cartridge (relocated bytes must match its SHA-256), or 'none' for stock/unsteered",
+        )
         cartridge.add_argument("--counterfactual-cartridge", metavar="PATH|none", help="Analyze these substitute weights and label the figures counterfactual")
         bx.add_argument("--out-dir", required=True, help="Output directory for .png X-rays & spotcheck JSON")
         bx.add_argument(
@@ -492,6 +496,8 @@ def main() -> None:
         )
         bx.add_argument("--spot-check-only", action="store_true", help="Run fast CPU context-window & lineage audit only")
         parsed_bx = bx.parse_args(sys.argv[2:])
+        if parsed_bx.cartridge is not None and parsed_bx.cartridge.strip().lower() == "none":
+            parsed_bx.cartridge = "none"
         if not parsed_bx.eval_json and not (parsed_bx.db and parsed_bx.where):
             bx.error("Supply either --eval-json OR (--db <frontier.sqlite> --where <SQL predicate>)")
         run_branch_xray_cli(parsed_bx)

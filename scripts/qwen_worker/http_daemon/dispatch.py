@@ -193,8 +193,8 @@ class Dispatch:
                     return cached
             if draining and op not in _METADATA and op not in {"drop_kv_slot", "drop_kv_slots_prefix"}:
                 raise DaemonBusyError("resident worker is draining")
-            if switch and (table.leases or table.tombstones or self.warm - {"default"}):
-                raise DaemonBusyError("resident worker has an in-flight request or warm non-default slot")
+            if switch and table.leases:
+                raise DaemonBusyError("resident worker has an in-flight request")
             if len(table.leases) >= MAX_PENDING_RPC:
                 raise RetryCapacityError("resident worker queue is full")
             if key:
@@ -228,6 +228,7 @@ class Dispatch:
                 self.refresh_slots(None if switch or implicit_slots else lease.slots)
                 switched = switch and result.get("status") == "runtime_metadata"
                 if switched:
+                    table.tombstones.clear()
                     next_epoch = self.mount_epoch + 1
                     if next_epoch >= (1 << 64):
                         raise RuntimeError("mount_epoch exhausted u64")

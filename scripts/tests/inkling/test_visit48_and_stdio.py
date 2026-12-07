@@ -607,6 +607,141 @@ class InklingVisit48AndStdioWireTests(unittest.TestCase):
             ekg_png = render_episode_flight_ekg(b_noskel, tmp / "flight_ekg_no_spans.png")
             assert_valid_png(self, ekg_png)
 
+    def test_visit48_bf16_out_of_place_unembed_patch_preserves_lm_head_bits(self) -> None:
+        model, hf_tok, ll_tok = build_miniature_inkling_components()
+        model = model.to(dtype=torch.bfloat16)
+        for mod_name, mod in model.named_modules():
+            if any(k in mod_name for k in ("mlp.gate", "block_attn_res", "message_gate", "final_input")):
+                mod.to(dtype=torch.float32)
+        d_model = int(model.lm_head.weight.shape[1])
+        patched_tid = int(EXO_CHANNEL_TOKEN_IDS["rg"])
+        # Use a large positive vector aligned with all coordinates so patched_tid is deterministic
+        # and verify both coda logits and d1_captured_lm_head_rows reflect the out-of-place patch.
+        raw_unembed = [3.5 if (i % 2 == 0) else -2.25 for i in range(d_model)]
+        raw_embed = [0.125 if (i % 3 == 0) else -0.125 for i in range(d_model)]
+        cart = {
+            "model_id": "thinkingmachines/Inkling-2-Mini",
+            "base_intermediate_size": 32,
+            "widened_slots": 0,
+            "banks": {},
+            "vocab_patches": [
+                {
+                    "token_id": patched_tid,
+                    "donor_token_id": 65,
+                    "label": "exo_rg_patch",
+                    "embed_row": raw_embed,
+                    "unembed_row": raw_unembed,
+                }
+            ],
+        }
+        before_bits = model.lm_head.weight.detach().contiguous().view(torch.int16).clone()
+        engine = LiveInkling2LoopEngine.from_model_and_tokenizer(
+            model, hf_tok, ll_tokenizer=ll_tok, cartridge_bundle=cart, use_compile=False
+        )
+        self.assertEqual(model.lm_head.weight.dtype, torch.bfloat16)
+        self.assertTrue(
+            torch.equal(model.lm_head.weight.detach().contiguous().view(torch.int16), before_bits)
+        )
+        expected_patched_row_bf16 = engine.sidecar_bank._unembed_patch_matrix[0].detach().cpu().to(torch.bfloat16)
+        self.assertFalse(
+            torch.equal(model.lm_head.weight[patched_tid].detach().cpu(), expected_patched_row_bf16)
+        )
+
+        spans = [
+            {
+                "bank": "Base",
+                "phase": "TurnOpenPrefill",
+                "pen": "HarnessPen",
+                "token_ids": [TOK_MESSAGE_USER, TOK_CONTENT_TEXT, 65, TOK_END_MESSAGE],
+            },
+            {
+                "bank": "Base",
+                "phase": "ModeLabel",
+                "pen": "RouterPen",
+                "token_ids": [TOK_MESSAGE_MODEL, patched_tid],
+            },
+            {
+                "bank": "Base",
+                "phase": "TurnComplete",
+                "pen": "HarnessPen",
+                "token_ids": [TOK_END_MESSAGE, TOK_MODEL_END_SAMPLING],
+            },
+        ]
+        with tempfile.TemporaryDirectory() as tmp_str:
+            sc_path = Path(tmp_str) / "patched_bf16_v48.safetensors"
+            capture_visit48_safetensors(engine, sc_path, spans=spans, top_k_coda_logits=16)
+            after_bits = model.lm_head.weight.detach().contiguous().view(torch.int16)
+            self.assertTrue(
+                torch.equal(after_bits, before_bits),
+                "backbone.lm_head.weight must remain bit-identical before and after visit48 capture",
+            )
+            saved = load_file(str(sc_path), device="cpu")
+            cap_ids = saved["d1_captured_lm_head_token_ids"].tolist()
+            cap_rows = saved["d1_captured_lm_head_rows"]
+            self.assertEqual(cap_rows.dtype, torch.bfloat16)
+            self.assertIn(patched_tid, cap_ids)
+            row_idx = cap_ids.index(patched_tid)
+            self.assertTrue(
+                torch.equal(
+                    cap_rows[row_idx].contiguous().view(torch.int16),
+                    expected_patched_row_bf16.contiguous().view(torch.int16),
+                )
+            )
+            # Independently verify visit-47 coda logits match native-BF16 projection + out-of-place
+            # `apply_unembed_overlay` after `tm.final_input` + `tm.norm`:
+            with torch.no_grad():
+                from worker_common.inkling_loop_pass import (
+                    lookup_inkling_inputs_embeds,
+                    unwrap_inkling_text_backbone,
+                )
+
+                backbone = unwrap_inkling_text_backbone(model)
+                all_ids = [tid for sp in spans for tid in sp["token_ids"]]
+                inp_ids = torch.tensor([all_ids], dtype=torch.long)
+                inp_emb = lookup_inkling_inputs_embeds(
+                    backbone.text_model,
+                    inp_ids,
+                    embed_overlay_fn=engine.sidecar_bank.embed_overlay_fn,
+                )
+                normed_v47 = backbone.text_model(inputs_embeds=inp_emb, use_cache=False).last_hidden_state[0]
+                softcap = float(backbone.text_config.final_logit_softcapping)
+                vocab_out = min(
+                    int(backbone.lm_head.weight.shape[0]),
+                    int(getattr(backbone.text_config, "unpadded_vocab_size", backbone.lm_head.weight.shape[0])),
+                )
+                raw_ref = torch.nn.functional.linear(normed_v47, backbone.lm_head.weight[:vocab_out]).to(torch.float32)
+                patched_col = torch.nn.functional.linear(
+                    normed_v47, expected_patched_row_bf16.to(normed_v47.dtype).unsqueeze(0)
+                ).to(torch.float32)
+                raw_ref = raw_ref.index_copy(
+                    -1, torch.tensor([patched_tid], dtype=torch.long), patched_col
+                )
+                capped_ref = torch.tanh(raw_ref / softcap) * softcap
+                ref_top_vals, ref_top_ids = torch.topk(capped_ref, k=16, dim=-1)
+
+                p_logits_v47 = saved["coda_top_logits"][47]
+                p_ids_v47 = saved["coda_top_ids"][47]
+                self.assertGreater(int((p_ids_v47 == patched_tid).sum().item()), 0)
+                self.assertTrue(torch.equal(p_ids_v47.long(), ref_top_ids.long()))
+                self.assertLess(float((p_logits_v47 - ref_top_vals).abs().max().item()), 1e-5)
+
+                stock_sc = Path(tmp_str) / "stock_bf16_v48.safetensors"
+                capture_visit48_safetensors(
+                    engine,
+                    stock_sc,
+                    spans=spans,
+                    sidecar_bank=engine._stock_sidecar_bank,
+                    top_k_coda_logits=16,
+                )
+                self.assertTrue(
+                    torch.equal(
+                        model.lm_head.weight.detach().contiguous().view(torch.int16),
+                        before_bits,
+                    )
+                )
+                sf = load_file(str(stock_sc), device="cpu")
+                self.assertFalse(torch.equal(p_ids_v47, sf["coda_top_ids"][47]))
+
 
 if __name__ == "__main__":
     unittest.main()

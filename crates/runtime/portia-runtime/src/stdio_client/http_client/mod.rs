@@ -254,11 +254,11 @@ pub struct HttpInklingWorkerClient {
     cancel_token: CancellationToken,
     episode_deadline: Option<Instant>,
     active_kv_slot: Option<String>,
-    owned_kv_slots: BTreeSet<String>,
+    owned_kv_slots: Mutex<BTreeSet<String>>,
     default_capture: CaptureRequest,
     manifest_mode_grammars: BTreeMap<Mode, GrammarCartridgeSpec>,
     mounted_cartridge: MountedCartridgeState,
-    slot_closed: bool,
+    slot_closed: AtomicBool,
     default_dirty: AtomicBool,
     remote_cartridge_path: Option<String>,
     mount_epoch: Option<u64>,
@@ -323,11 +323,11 @@ impl HttpInklingWorkerClient {
             cancel_token: CancellationToken::new(),
             episode_deadline: None,
             active_kv_slot: None,
-            owned_kv_slots: BTreeSet::new(),
+            owned_kv_slots: Mutex::new(BTreeSet::new()),
             default_capture: CaptureRequest::none(),
             manifest_mode_grammars,
             mounted_cartridge,
-            slot_closed: false,
+            slot_closed: AtomicBool::new(false),
             default_dirty: AtomicBool::new(false),
             remote_cartridge_path: None,
             mount_epoch: None,
@@ -358,11 +358,11 @@ impl HttpInklingWorkerClient {
             cancel_token: self.cancel_token.child_token(),
             episode_deadline: self.episode_deadline,
             active_kv_slot: Some(resolved),
-            owned_kv_slots: owned,
+            owned_kv_slots: Mutex::new(owned),
             default_capture: self.default_capture.clone(),
             manifest_mode_grammars: self.manifest_mode_grammars.clone(),
             mounted_cartridge: self.mounted_cartridge.clone(),
-            slot_closed: false,
+            slot_closed: AtomicBool::new(false),
             default_dirty: AtomicBool::new(false),
             remote_cartridge_path: self.remote_cartridge_path.clone(),
             mount_epoch: self.mount_epoch,
@@ -553,11 +553,11 @@ impl HttpInklingWorkerClient {
 
     pub fn close_slot(&mut self) {
         let dirty_default = self.default_dirty.swap(false, Ordering::Relaxed);
-        if self.slot_closed && !dirty_default {
+        let was_closed = self.slot_closed.swap(true, Ordering::Relaxed);
+        let mut slots = std::mem::take(&mut *lock_unpoisoned(&self.owned_kv_slots));
+        if was_closed && !dirty_default && slots.is_empty() {
             return;
         }
-        self.slot_closed = true;
-        let mut slots = std::mem::take(&mut self.owned_kv_slots);
         {
             let mut registry = lock_unpoisoned(&self.core.active_slots_registry);
             for slot in &slots {

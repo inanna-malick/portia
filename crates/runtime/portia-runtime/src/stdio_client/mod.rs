@@ -272,6 +272,14 @@ impl StdioQwenWorkerClient {
             cmd.process_group(0);
         }
         apply_runtime_ld_library_path(&mut cmd);
+        #[cfg(target_os = "linux")]
+        let child = spawn_child_with_linux_pdeathsig(cmd).map_err(|source| {
+            WorkerLaunchError::SpawnFailed {
+                program: spawn_err_program,
+                source,
+            }
+        })?;
+        #[cfg(not(target_os = "linux"))]
         let child = cmd
             .spawn()
             .map_err(|source| WorkerLaunchError::SpawnFailed {
@@ -429,4 +437,63 @@ impl StdioQwenWorkerClient {
             }
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_child_with_linux_pdeathsig(cmd: Command) -> std::io::Result<Child> {
+    use std::os::unix::process::CommandExt;
+    use std::sync::{mpsc, OnceLock};
+
+    struct SpawnReq {
+        cmd: Command,
+        reply: mpsc::SyncSender<std::io::Result<Child>>,
+    }
+
+    // Spawn stdio workers from one process-lifetime OS thread so Linux `PR_SET_PDEATHSIG`
+    // fires on parent *process* death rather than transient `tokio::task::spawn_blocking`
+    // thread retirement.
+    static SPAWNER: OnceLock<mpsc::Sender<SpawnReq>> = OnceLock::new();
+    let tx = SPAWNER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<SpawnReq>();
+        let keepalive_tx = tx.clone();
+        std::thread::Builder::new()
+            .name("portia-stdio-spawner".into())
+            .spawn(move || {
+                let _keepalive = keepalive_tx;
+                let expected_ppid = unsafe { nix::libc::getpid() };
+                while let Ok(mut req) = rx.recv() {
+                    unsafe {
+                        req.cmd.pre_exec(move || {
+                            if nix::libc::getppid() != expected_ppid {
+                                nix::libc::_exit(1);
+                            }
+                            if nix::libc::prctl(
+                                nix::libc::PR_SET_PDEATHSIG,
+                                nix::libc::SIGKILL,
+                            ) != 0
+                            {
+                                return Err(std::io::Error::last_os_error());
+                            }
+                            if nix::libc::getppid() != expected_ppid {
+                                nix::libc::_exit(1);
+                            }
+                            Ok(())
+                        });
+                    }
+                    let _ = req.reply.send(req.cmd.spawn());
+                }
+            })
+            .expect("spawn portia-stdio-spawner thread");
+        tx
+    });
+
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    tx.send(SpawnReq {
+        cmd,
+        reply: reply_tx,
+    })
+    .map_err(|_| std::io::Error::other("portia-stdio-spawner thread unavailable"))?;
+    reply_rx
+        .recv()
+        .map_err(|_| std::io::Error::other("portia-stdio-spawner thread dropped reply"))?
 }

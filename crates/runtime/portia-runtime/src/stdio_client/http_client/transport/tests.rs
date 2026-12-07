@@ -414,3 +414,323 @@ fn http_qwen_deflated_loopback_remote_tunnel_stages_blobs_protects_prefix_slot_a
         "read-only prefix_kv_slot MUST NEVER be cancelled: {seen:?}"
     );
 }
+
+#[test]
+fn http_hot_swap_stock_to_pure_k1_recurrent_span_gate_releases_registered_slots_and_cancels_post_send_503() {
+    use crate::stdio_client::connect_configured_http_worker;
+    use portia_arch::model_identity::WorkerLaunchOptions;
+    use portia_core::provenance::{
+        ComputeDtype, MeasuredWorkerHello, QueryLayout, RmsNormWeightConvention,
+    };
+    use portia_core::CartridgeRequestSpec;
+    use std::collections::BTreeSet;
+    use std::time::Instant;
+
+    let _env_guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    const MODEL: &str = "Qwen/Qwen3.5-0.8B-Base";
+    let k1_path = tmp.path().join("pure_k1_mmu.json");
+    let k1_json = serde_json::json!({
+        "model_id": MODEL,
+        "base_intermediate_size": 3584,
+        "widened_slots": 0,
+        "banks": {},
+        "recurrent_span_gates": {
+            "ThinkingStance": {
+                "0": {
+                    "in_proj_a_bias": vec![-6.0_f32; 16],
+                    "in_proj_b_bias": vec![-4.0_f32; 16],
+                }
+            }
+        }
+    });
+    std::fs::write(&k1_path, serde_json::to_vec_pretty(&k1_json).unwrap()).expect("write k1");
+    let (k1_sha, _) = hash_local_file_sha256(&k1_path).expect("hash k1");
+
+    let hello = MeasuredWorkerHello {
+        canonical_model_family: MODEL.into(),
+        config_sha256: "33".repeat(32),
+        tokenizer_sha256: "44".repeat(32),
+        compute_dtype: ComputeDtype::Bfloat16,
+        rmsnorm_convention: RmsNormWeightConvention::OnePlusOffset,
+        rms_norm_eps: 1e-6,
+        query_layout: QueryLayout::InterleavedOutputGate,
+        tie_word_embeddings: true,
+        hidden_size: 1024,
+        intermediate_size: 3584,
+        num_hidden_layers: 24,
+        num_attention_heads: 8,
+        num_key_value_heads: 2,
+        head_dim: 256,
+        vocab_size: 248_320,
+        resident_pin_sha256: None,
+        recurrent_shutter_sha256: None,
+        mounted_banks_sha256: None,
+        eos_token_ids: vec![248_044],
+        capabilities: BTreeSet::new(),
+    };
+
+    let blobs: Arc<Mutex<BTreeSet<String>>> = Arc::new(Mutex::new(BTreeSet::new()));
+    let warm_slots: Arc<Mutex<BTreeSet<String>>> = Arc::new(Mutex::new(BTreeSet::new()));
+    let dropped_slots: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let cancel_batches: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let reload_history: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let state: Arc<Mutex<(u64, Option<String>)>> = Arc::new(Mutex::new((1, None)));
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    let listener = rt.block_on(TcpListener::bind("127.0.0.1:0")).expect("bind");
+    let addr = listener.local_addr().expect("addr");
+
+    let blobs_srv = Arc::clone(&blobs);
+    let warm_srv = Arc::clone(&warm_slots);
+    let dropped_srv = Arc::clone(&dropped_slots);
+    let cancel_srv = Arc::clone(&cancel_batches);
+    let reload_srv = Arc::clone(&reload_history);
+    let state_srv = Arc::clone(&state);
+    let hello_srv = hello.clone();
+
+    rt.spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let blobs_in = Arc::clone(&blobs_srv);
+            let warm_in = Arc::clone(&warm_srv);
+            let dropped_in = Arc::clone(&dropped_srv);
+            let cancel_in = Arc::clone(&cancel_srv);
+            let reload_in = Arc::clone(&reload_srv);
+            let state_in = Arc::clone(&state_srv);
+            let hello_in = hello_srv.clone();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(&mut stream);
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_string();
+                let path = parts.next().unwrap_or("").to_string();
+                let mut cl = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0
+                        || line == "\r\n"
+                        || line == "\n"
+                    {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            cl = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut body = vec![0u8; cl];
+                if cl > 0 {
+                    let _ = reader.read_exact(&mut body).await;
+                }
+                let respond = |code: u16, ctype: &str, payload: Vec<u8>| {
+                    let hdr = format!(
+                        "HTTP/1.1 {code} OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let mut out = hdr.into_bytes();
+                    out.extend_from_slice(&payload);
+                    out
+                };
+                if let Some(sha) = path.strip_prefix("/blobs/") {
+                    if method == "HEAD" {
+                        let code = if blobs_in.lock().unwrap().contains(sha) { 200 } else { 404 };
+                        let _ = stream.write_all(&respond(code, "application/octet-stream", Vec::new())).await;
+                        return;
+                    }
+                    if method == "PUT" {
+                        blobs_in.lock().unwrap().insert(sha.to_string());
+                        let _ = stream.write_all(&respond(201, "application/json", br#"{"status":"stored"}"#.to_vec())).await;
+                        return;
+                    }
+                }
+                if path == "/lease-heartbeat" {
+                    let _ = stream.write_all(&respond(200, "application/json", br#"{"status":"ok"}"#.to_vec())).await;
+                    return;
+                }
+                if path == "/cancel-slots" {
+                    let val: serde_json::Value = serde_json::from_slice(&body).expect("cancel json");
+                    let slots: Vec<String> = val["slot_ids"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.as_str().unwrap().to_string())
+                        .collect();
+                    cancel_in.lock().unwrap().push(slots);
+                    let _ = stream.write_all(&respond(200, "application/json", br#"{"status":"ok"}"#.to_vec())).await;
+                    return;
+                }
+                let val: serde_json::Value = serde_json::from_slice(&body).expect("rpc json");
+                match val["op"].as_str().unwrap_or("") {
+                    "runtime_metadata" => {
+                        let (epoch, active_sha) = state_in.lock().unwrap().clone();
+                        let banks = if active_sha.is_some() {
+                            vec![CartridgeBank::ThinkingStance]
+                        } else {
+                            Vec::new()
+                        };
+                        let rep = serde_json::json!({
+                            "status": "runtime_metadata",
+                            "mount_epoch": epoch,
+                            "worker_pid": 4242,
+                            "executable_ready": true,
+                            "provenance": {
+                                "requested_model": MODEL,
+                                "actual_model_loaded": true,
+                                "cartridge_mounted": active_sha.is_some(),
+                                "cartridge_sha256": active_sha,
+                                "measured_hello": hello_in,
+                            },
+                            "available_banks": banks,
+                        });
+                        let _ = stream.write_all(&respond(200, "application/json", serde_json::to_vec(&rep).unwrap())).await;
+                    }
+                    "reload_cartridge_bundle" => {
+                        let req_sha = val["cartridge_blob_sha256"].as_str().map(str::to_string);
+                        if let Some(ref s) = req_sha {
+                            assert!(blobs_in.lock().unwrap().contains(s));
+                        }
+                        // Lease-only switch gate: warm non-default slots without active leases MUST NOT return 409!
+                        warm_in.lock().unwrap().clear();
+                        reload_in.lock().unwrap().push(req_sha.clone());
+                        let next_epoch = {
+                            let mut st = state_in.lock().unwrap();
+                            st.0 += 1;
+                            st.1 = req_sha.clone();
+                            st.0
+                        };
+                        let banks = if req_sha.is_some() {
+                            vec![CartridgeBank::ThinkingStance]
+                        } else {
+                            Vec::new()
+                        };
+                        let rep = serde_json::json!({
+                            "status": "runtime_metadata",
+                            "mount_epoch": next_epoch,
+                            "worker_pid": 4242,
+                            "executable_ready": true,
+                            "provenance": {
+                                "requested_model": MODEL,
+                                "actual_model_loaded": true,
+                                "cartridge_mounted": req_sha.is_some(),
+                                "cartridge_sha256": req_sha,
+                                "measured_hello": hello_in,
+                            },
+                            "available_banks": banks,
+                        });
+                        let _ = stream.write_all(&respond(200, "application/json", serde_json::to_vec(&rep).unwrap())).await;
+                    }
+                    "drop_kv_slot" => {
+                        let slot = val["kv_slot"].as_str().unwrap_or("").to_string();
+                        warm_in.lock().unwrap().remove(&slot);
+                        dropped_in.lock().unwrap().push(slot.clone());
+                        let rep = WorkerResponse::KvSlotDropped { kv_slot: slot, existed: true };
+                        let _ = stream.write_all(&respond(200, "application/json", serde_json::to_vec(&rep).unwrap())).await;
+                    }
+                    "reset_session" => {
+                        if val["kv_slot"].as_str() == Some("transient_503_slot") {
+                            let _ = stream.write_all(&respond(503, "application/json", br#"{"error":"overloaded"}"#.to_vec())).await;
+                            return;
+                        }
+                        let rep = WorkerResponse::Prefilled {
+                            token_ids: Vec::new(),
+                            captured_layers: Default::default(),
+                            captured_sites: Default::default(),
+                            top_token_ids: Vec::new(),
+                        };
+                        let _ = stream.write_all(&respond(200, "application/json", serde_json::to_vec(&rep).unwrap())).await;
+                    }
+                    other => panic!("unexpected op {other}"),
+                }
+            });
+        }
+    });
+
+    let url = format!("http://{addr}/rpc");
+    let opts = WorkerLaunchOptions::default();
+
+    // 1. Stock connect + `&self` `register_generation_slots_on_slot` records into `owned_kv_slots`
+    //    and releases warm slots cleanly on Drop:
+    let stock_client = connect_configured_http_worker(
+        MODEL,
+        &CartridgeRequestSpec::UnpatchedBase,
+        &url,
+        "none",
+        false,
+        &opts,
+    )
+    .expect("connect stock");
+    assert!(!stock_client.provenance.cartridge_mounted);
+    warm_slots.lock().unwrap().insert("warm_gen_slot_0".into());
+    warm_slots.lock().unwrap().insert("residual_warm_slot".into());
+    let reg = (&stock_client)
+        .register_generation_slots_on_slot(Some("warm_gen_slot_0"), &WorkerRequest::ResetSession);
+    assert_eq!(reg, vec!["warm_gen_slot_0".to_string()]);
+    assert!(stock_client.owned_kv_slots_snapshot().contains("warm_gen_slot_0"));
+    drop(stock_client);
+    assert_eq!(dropped_slots.lock().unwrap().as_slice(), &["warm_gen_slot_0".to_string()]);
+    assert!(warm_slots.lock().unwrap().contains("residual_warm_slot"));
+
+    // 2. Idle hot-swap `Stock -> pure RecurrentSpanGate k=1` succeeds with 0 `409` despite warm slot,
+    //    and agrees with Python worker on `cartridge_mounted == true` + `ThinkingStance`:
+    let k1_client = connect_configured_http_worker(
+        MODEL,
+        &CartridgeRequestSpec::ExplicitFile(k1_path),
+        &url,
+        "pure_k1_mmu.json",
+        false,
+        &opts,
+    )
+    .expect("hot-swap pure k=1 RecurrentSpanGate");
+    assert!(k1_client.provenance.cartridge_mounted);
+    assert_eq!(k1_client.provenance.cartridge_sha256.as_deref(), Some(k1_sha.as_str()));
+    assert!(k1_client.mounted_cartridge.has_manifest_bank(CartridgeBank::ThinkingStance));
+
+    // 3. Hot-swap `pure k=1 -> Stock`:
+    let back_to_stock = connect_configured_http_worker(
+        MODEL,
+        &CartridgeRequestSpec::UnpatchedBase,
+        &url,
+        "none",
+        false,
+        &opts,
+    )
+    .expect("hot-swap back to stock");
+    assert!(!back_to_stock.provenance.cartridge_mounted);
+    assert_eq!(
+        reload_history.lock().unwrap().as_slice(),
+        &[Some(k1_sha), None]
+    );
+
+    // 4. Pre-send deadline expiry fires 0 `/cancel-slots`; post-send `503` retry exhaustion DOES fire `/cancel-slots`:
+    let mut pre_expired = back_to_stock.fork_kv_slot("pre_expired_slot");
+    pre_expired.set_episode_deadline(Some(Instant::now() - Duration::from_millis(20)));
+    assert!(pre_expired.send_raw_rpc_on_slot(Some("pre_expired_slot"), &WorkerRequest::ResetSession).is_err());
+    assert!(
+        cancel_batches.lock().unwrap().is_empty(),
+        "pre-send deadline expiry must NOT fire /cancel-slots"
+    );
+
+    let transient_slot = back_to_stock.fork_kv_slot("transient_503_slot");
+    let err = transient_slot
+        .send_raw_rpc_on_slot(Some("transient_503_slot"), &WorkerRequest::ResetSession)
+        .expect_err("503 retries must fail with HttpTransport");
+    assert!(
+        matches!(
+            err,
+            crate::RuntimeError::WorkerFatal(crate::WorkerFatalError::HttpTransport(_))
+        ),
+        "expected HttpTransport error on 503 exhaustion, got {err:?}"
+    );
+    let cancels = cancel_batches.lock().unwrap().clone();
+    assert_eq!(cancels, vec![vec!["transient_503_slot".to_string()]]);
+    rt.shutdown_background();
+}

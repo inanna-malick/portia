@@ -57,18 +57,8 @@ impl MountedCartridgeState {
         }
         let available_banks = match inspected {
             InspectedCartridge::UnpatchedBase { .. } => return Self::UnpatchedBaseTrunk,
-            InspectedCartridge::Layer { manifest, .. } => manifest
-                .banks
-                .keys()
-                .chain(manifest.recurrent_span_gates.keys())
-                .map(|k| k.bank())
-                .collect(),
-            InspectedCartridge::Site { manifest, .. } => manifest
-                .banks
-                .keys()
-                .chain(manifest.recurrent_span_gates.keys())
-                .map(|k| k.bank())
-                .collect(),
+            InspectedCartridge::Layer { manifest, .. } => manifest.effective_steered_banks(),
+            InspectedCartridge::Site { manifest, .. } => manifest.effective_steered_banks(),
         };
         Self::LoadedManifest { available_banks }
     }

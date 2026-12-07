@@ -415,24 +415,17 @@ def capture_visit48_safetensors(
 
     with torch.no_grad():
         norm_w_cpu = tm.norm.weight.detach().float().cpu()
-        lm_w_dev = backbone.lm_head.weight.detach().float().clone()
-        if active_sb._unembed_patch_ids is not None and active_sb._unembed_patch_matrix is not None:
-            lm_w_dev.index_copy_(
-                0,
-                active_sb._unembed_patch_ids.to(device=lm_w_dev.device),
-                active_sb._unembed_patch_matrix.to(device=lm_w_dev.device, dtype=lm_w_dev.dtype),
-            )
-        lm_w_cpu = lm_w_dev.cpu()
+        lm_w_native = backbone.lm_head.weight.detach()
         softcap_val = float(cfg.final_logit_softcapping)
-        vocab_out = min(int(lm_w_dev.shape[0]), int(getattr(cfg, "unpadded_vocab_size", lm_w_dev.shape[0])))
+        vocab_out = min(int(lm_w_native.shape[0]), int(getattr(cfg, "unpadded_vocab_size", lm_w_native.shape[0])))
         k_coda = max(1, min(int(top_k_coda_logits) if top_k_coda_logits > 0 else 16, vocab_out))
-        lm_w_t_dev = lm_w_dev[:vocab_out].T
+        lm_w_vocab_dev = lm_w_native[:vocab_out]
 
         coda_top_logits, coda_top_ids = _coda_topk_by_visit(
             engine, backbone, active_sb, selected_steps=selected_steps, span_slices=span_slices,
             has_any_sidecar=has_any_sidecar, pre_capture_base_cache=pre_capture_base_cache,
             per_step_hidden=per_step_hidden, per_step_b_next_cpu=per_step_b_next_cpu,
-            lm_w_t_dev=lm_w_t_dev, k_coda=k_coda, softcap_val=softcap_val, dtype=dtype,
+            lm_w_vocab_dev=lm_w_vocab_dev, k_coda=k_coda, softcap_val=softcap_val, dtype=dtype,
         )
 
         # `[3, T, 4]` loop-pass aggregated `MessageGate` norms across `{q, k, v, mlp}`:
@@ -456,13 +449,20 @@ def capture_visit48_safetensors(
         # Exact `final_input` RMSNorm + `sech^2(z / 30)` softcap Jacobian on `dla_*_48`:
         pos_cpu = pos_ids_target.detach().cpu()
         neg_cpu = neg_ids_target.detach().cpu()
+        dla_tids = sorted({int(x) for x in pos_cpu.tolist()} | {int(x) for x in neg_cpu.tolist()})
+        dla_lut = {tid: idx for idx, tid in enumerate(dla_tids)}
+        dla_rows_f32 = _pkg._slice_patched_lm_head_rows_cpu(
+            lm_w_native, active_sb, dla_tids, out_dtype=torch.float32
+        )
+        pos_local = torch.tensor([dla_lut[int(x)] for x in pos_cpu.tolist()], dtype=torch.long)
+        neg_local = torch.tensor([dla_lut[int(x)] for x in neg_cpu.tolist()], dtype=torch.long)
         if softcap_val > 0.0:
             sech2_pos = (1.0 - torch.tanh(z_pos_raw_cpu / softcap_val).square()).unsqueeze(-1)
             sech2_neg = (1.0 - torch.tanh(z_neg_raw_cpu / softcap_val).square()).unsqueeze(-1)
         else:
             sech2_pos = torch.ones((total_toks, 1), dtype=torch.float32)
             sech2_neg = torch.ones((total_toks, 1), dtype=torch.float32)
-        v_weighted = (sech2_pos * lm_w_cpu[pos_cpu] - sech2_neg * lm_w_cpu[neg_cpu]) * norm_w_cpu.unsqueeze(0)
+        v_weighted = (sech2_pos * dla_rows_f32[pos_local] - sech2_neg * dla_rows_f32[neg_local]) * norm_w_cpu.unsqueeze(0)
         final_rms_sq = final_h_cpu.pow(2).mean(dim=-1, keepdim=True) + float(cfg.rms_norm_eps)
         final_rms = torch.sqrt(final_rms_sq)
         radial_proj = (final_h_cpu * v_weighted).mean(dim=-1, keepdim=True) / final_rms_sq
@@ -496,7 +496,14 @@ def capture_visit48_safetensors(
             engine, norm_spans, all_token_ids, payload_grammar
         )
         captured_lm_pair = _pkg._extract_visit48_captured_lm_head_rows(
-            all_token_ids, selected_steps, coda_top_ids, lm_w_cpu, vocab_out, unforced_token_mask, first_unforced_locus
+            all_token_ids,
+            selected_steps,
+            coda_top_ids,
+            lm_w_native,
+            vocab_out,
+            unforced_token_mask,
+            first_unforced_locus,
+            active_sb=active_sb,
         )
 
     token_pieces = [engine.decode_single_token_piece(tid) for tid in all_token_ids]

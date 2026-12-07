@@ -1030,3 +1030,115 @@ fn rebind_capture_from_cli_enforces_conflicts_and_non_aliasing_paths() -> anyhow
     .is_err());
     Ok(())
 }
+
+#[test]
+fn rust_ast_wind_tunnel_rapid_budget_progress_failure_raii_and_enum_spelling_parity() -> anyhow::Result<()> {
+    use crate::lab_cli::runner::RustAstSweepRunConfig;
+    use crate::nursery_cmd::{NurseryActFilter, NurseryAppFilter, NurserySynthMode};
+    use crate::NurseryCommandMode;
+    use portia_runtime::ThinkingBudgetPolicy;
+    use portia_worlds_extra::rust_ast::RustVerifyIsolation;
+    use std::str::FromStr;
+
+    // 1. `--app rust-ast` and `--app all` accept `--decode-preset wind-tunnel-rapid` + `--thinking-budget-policy`
+    //    and propagate the 1024-token rapid thinking cap into `RustAstSweepRunConfig::decode_policy()`:
+    for app in ["rust-ast", "all"] {
+        let cli = LabCli::try_parse_from([
+            "portia-lab",
+            "nursery",
+            "--app",
+            app,
+            "--decode-preset",
+            "wind-tunnel-rapid",
+            "--thinking-budget-policy",
+            "force-close-at-budget",
+            "--episodes",
+            "1",
+        ])?;
+        let mode = NurseryCommandMode::try_from_cli(cli.command)?;
+        match mode {
+            NurseryCommandMode::EvalSweep {
+                episodes,
+                only_episode,
+                synth_mode,
+                effective_self_check,
+                openai_model,
+                max_turns,
+                decode_preset,
+                thinking_budget_policy,
+                followup_waves,
+                coroner,
+                rust_isolation,
+                ..
+            } => {
+                let cfg = RustAstSweepRunConfig {
+                    episodes,
+                    only_episode,
+                    synth_mode,
+                    self_check: effective_self_check,
+                    openai_model,
+                    max_turns,
+                    decode_preset,
+                    thinking_budget_policy,
+                    followup_waves,
+                    run_coroner: coroner,
+                    isolation: RustVerifyIsolation::from(rust_isolation),
+                };
+                let policy = cfg.decode_policy();
+                assert_eq!(policy.max_thinking_tokens, 1_024);
+                assert_eq!(
+                    policy.thinking_budget_policy,
+                    ThinkingBudgetPolicy::ForceCloseAtBudget
+                );
+            }
+            other => panic!("unexpected mode for --app {app}: {other:?}"),
+        }
+    }
+
+    // 2. RAII `--progress-file` failure guard persists `"status": "failed"` + `"error"` on early `Err`:
+    let tmp = tempfile::tempdir()?;
+    let progress_path = tmp.path().join("failed_run_progress.json");
+    let missing_cartridge = tmp.path().join("nonexistent_cartridge.json");
+    let fail_cli = LabCli::try_parse_from([
+        "portia-lab",
+        "nursery",
+        "--app",
+        "rust-ast",
+        "--episodes",
+        "1",
+        "--cartridge",
+        missing_cartridge.to_str().unwrap(),
+        "--progress-file",
+        progress_path.to_str().unwrap(),
+    ])?;
+    let err = crate::execute_lab_command(fail_cli.command)
+        .expect_err("missing cartridge must fail rust-ast nursery command");
+    let snapshot: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&progress_path)?)?;
+    assert_eq!(snapshot["status"], "failed", "progress snapshot: {snapshot}");
+    let err_str = snapshot["error"]
+        .as_str()
+        .expect("failed progress snapshot must record error message");
+    assert!(!err_str.is_empty() && format!("{err:#}").contains(err_str.lines().next().unwrap_or("")));
+
+    // 3. `serde` and `FromStr` accept both snake_case and kebab-case / compact enum spellings:
+    for spelling in ["x_hard", "x-hard", "xhard"] {
+        assert_eq!(NurseryActFilter::from_str(spelling).unwrap(), NurseryActFilter::XHard);
+        let parsed: NurseryActFilter =
+            serde_json::from_value(serde_json::Value::String(spelling.into()))?;
+        assert_eq!(parsed, NurseryActFilter::XHard);
+    }
+    for spelling in ["open_ai", "openai", "open-ai"] {
+        assert_eq!(NurserySynthMode::from_str(spelling).unwrap(), NurserySynthMode::OpenAi);
+        let parsed: NurserySynthMode =
+            serde_json::from_value(serde_json::Value::String(spelling.into()))?;
+        assert_eq!(parsed, NurserySynthMode::OpenAi);
+    }
+    for spelling in ["rust_ast", "rust-ast"] {
+        assert_eq!(NurseryAppFilter::from_str(spelling).unwrap(), NurseryAppFilter::RustAstHylo);
+        let parsed: NurseryAppFilter =
+            serde_json::from_value(serde_json::Value::String(spelling.into()))?;
+        assert_eq!(parsed, NurseryAppFilter::RustAstHylo);
+    }
+    Ok(())
+}

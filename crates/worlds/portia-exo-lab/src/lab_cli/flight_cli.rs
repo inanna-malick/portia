@@ -11,7 +11,7 @@ use crate::flight_cmd::{
     apply_break_on_spec, deflate_flight_at_turn_or_bisect, fork_flight_branch_at_turn,
     inject_episode_turn, parse_hardware_profile_preset, render_flight_ekg,
     render_flight_status_card, render_flight_turn_zoom_card, resume_root_episode_slice,
-    stop_flight_session, xray_flight_at_turn, ContainerDropGuard, FlightSession,
+    stop_flight_session, xray_flight_at_turn, ContainerDropGuard, FlightLockGuard, FlightSession,
     FlightSessionState, FlightStatusKind, FlightTargetSpec,
 };
 use crate::gym_cmd::{

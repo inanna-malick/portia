@@ -235,7 +235,8 @@ impl HttpInklingWorkerClient {
         })
     }
 
-    /// Register writable generation slots in the shared HTTP lease registry for `slot` + `req`.
+    /// Register writable generation slots in the shared HTTP lease registry and per-handle
+    /// `owned_kv_slots` set for `slot` + `req`.
     pub(in crate::stdio_client) fn register_generation_slots_on_slot(
         &self,
         slot: Option<&str>,
@@ -244,6 +245,14 @@ impl HttpInklingWorkerClient {
         if let Some(HttpCancelTarget::ExactSlots(slots)) =
             infer_cancel_target_for_request(slot, req)
         {
+            if !slots.is_empty() {
+                let mut owned = lock_unpoisoned(&self.owned_kv_slots);
+                for sid in &slots {
+                    owned.insert(sid.clone());
+                }
+                self.slot_closed
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+            }
             let mut registry = lock_unpoisoned(&self.core.active_slots_registry);
             for sid in &slots {
                 registry.insert(sid.clone());
@@ -257,14 +266,21 @@ impl HttpInklingWorkerClient {
     pub(in crate::stdio_client) fn unregister_active_slot(&self, slot: &str) {
         let trimmed = slot.trim();
         let target = if trimmed.is_empty() { "default" } else { trimmed };
+        lock_unpoisoned(&self.owned_kv_slots).remove(target);
         lock_unpoisoned(&self.core.active_slots_registry).remove(target);
     }
 
     pub(in crate::stdio_client) fn unregister_active_slots_prefix(&self, prefix: &str) {
         let trimmed = prefix.trim();
         if !trimmed.is_empty() {
+            lock_unpoisoned(&self.owned_kv_slots).retain(|s| !s.starts_with(trimmed));
             lock_unpoisoned(&self.core.active_slots_registry).retain(|s| !s.starts_with(trimmed));
         }
+    }
+
+    #[cfg(test)]
+    pub(in crate::stdio_client) fn owned_kv_slots_snapshot(&self) -> std::collections::BTreeSet<String> {
+        lock_unpoisoned(&self.owned_kv_slots).clone()
     }
 
     #[cfg(test)]
@@ -351,25 +367,18 @@ impl HttpInklingWorkerClient {
         let fallback_url = self.core.fallback_endpoint.clone();
         let request_id = Uuid::new_v4().to_string();
 
-        let overall_timeout = match clamp_timeout_to_deadline(base_timeout, episode_deadline) {
-            Ok(d) => d,
-            Err(zero) => {
-                if let Some(ref target) = cancel_target {
-                    run_http_future(async move {
-                        send_http_cancel_target_async(&client, &origin_url, target, guard).await;
-                        Ok(())
-                    })?;
-                }
-                return Err(WorkerFatalError::Timeout(zero).into());
-            }
-        };
+        let overall_timeout = clamp_timeout_to_deadline(base_timeout, episode_deadline)
+            .map_err(WorkerFatalError::Timeout)?;
 
         let core = self.core.clone();
+        let request_sent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (status, resp_text, latched_fallback) = run_http_future(async move {
+            let sent_flag = std::sync::Arc::clone(&request_sent);
             let send_with_retries = |target_url: String, payload: String, rid: String| {
                 let c = client.clone();
                 let tok = cancel_tok.clone();
                 let core = &core;
+                let sent_outer = std::sync::Arc::clone(&sent_flag);
                 async move {
                     (|| {
                         let c_inner = c.clone();
@@ -377,6 +386,7 @@ impl HttpInklingWorkerClient {
                         let p_inner = payload.clone();
                         let rid_inner = rid.clone();
                         let tok_inner = tok.clone();
+                        let sent_inner = std::sync::Arc::clone(&sent_outer);
                         async move {
                             core.check_worker_health().map_err(HttpAttemptError::Fatal)?;
                             if tok_inner.is_cancelled() {
@@ -386,6 +396,7 @@ impl HttpInklingWorkerClient {
                                 clamp_timeout_to_deadline(base_timeout, episode_deadline)
                                     .map_err(HttpAttemptError::Timeout)?;
 
+                            sent_inner.store(true, std::sync::atomic::Ordering::Relaxed);
                             let resp = guard.apply(c_inner.post(&u_inner))
                                 .header("Content-Type", "application/json")
                                 .header("Idempotency-Key", &rid_inner)
@@ -445,8 +456,10 @@ impl HttpInklingWorkerClient {
             tokio::select! {
                 biased;
                 () = cancel_tok.cancelled() => {
-                    if let Some(ref target) = cancel_target {
-                        send_http_cancel_target_async(&client, &origin_url, target, guard).await;
+                    if request_sent.load(std::sync::atomic::Ordering::Relaxed) {
+                        if let Some(ref target) = cancel_target {
+                            send_http_cancel_target_async(&client, &origin_url, target, guard).await;
+                        }
                     }
                     Err(HttpAttemptError::Cancelled.into_runtime_error())
                 }
@@ -454,7 +467,14 @@ impl HttpInklingWorkerClient {
                     match timed {
                         Ok(Ok(triple)) => Ok(triple),
                         Ok(Err(err)) => {
-                            if matches!(err, HttpAttemptError::Timeout(_) | HttpAttemptError::Cancelled) {
+                            if request_sent.load(std::sync::atomic::Ordering::Relaxed)
+                                && matches!(
+                                    err,
+                                    HttpAttemptError::Timeout(_)
+                                        | HttpAttemptError::Cancelled
+                                        | HttpAttemptError::Transient(_)
+                                )
+                            {
                                 if let Some(ref target) = cancel_target {
                                     send_http_cancel_target_async(&client, &origin_url, target, guard).await;
                                 }
@@ -462,8 +482,10 @@ impl HttpInklingWorkerClient {
                             Err(err.into_runtime_error())
                         }
                         Err(_) => {
-                            if let Some(ref target) = cancel_target {
-                                send_http_cancel_target_async(&client, &origin_url, target, guard).await;
+                            if request_sent.load(std::sync::atomic::Ordering::Relaxed) {
+                                if let Some(ref target) = cancel_target {
+                                    send_http_cancel_target_async(&client, &origin_url, target, guard).await;
+                                }
                             }
                             Err(WorkerFatalError::Timeout(overall_timeout).into())
                         }

@@ -52,8 +52,8 @@ impl TryFrom<AcquisitionRecord> for AcquisitionMount {
                     installed = release.routing.steered_banks;
                     reachable = Some(installed.union(&release.routing.declared_base_passthrough_banks).copied().collect());
                 } else {
-                    // The live Qwen mounter opens one bank for each nonempty layer map.
-                    installed.extend(manifest.banks.iter().filter(|(_, layers)| !layers.is_empty()).map(|(key, _)| key.bank()));
+                    // The live Qwen mounter opens one bank for each nonempty MLP or recurrent span-gate map.
+                    installed = manifest.effective_steered_banks();
                 }
                 installed_substrate_sha256
             }
@@ -158,6 +158,40 @@ mod tests {
         let mut stale = serde_json::to_value(&original)?;
         stale["manifest_json"] = (stale["manifest_json"].as_str().unwrap().to_owned() + "\n").into();
         assert!(serde_json::from_value::<AcquisitionMount>(stale).is_err());
+
+        // Pure k=1 RecurrentSpanGate manifests (`banks = {}`, `widened_slots = 0`) authenticate their steered banks.
+        let mut gate = portia_arch::wire::WireRecurrentSpanGateJson::default();
+        gate.layers.insert(
+            LayerIndex::new(0),
+            portia_arch::wire::WireDeltaNetHeadGateBiasJson {
+                in_proj_a_bias: vec![-6.0_f32; 16],
+                in_proj_b_bias: vec![-4.0_f32; 16],
+            },
+        );
+        let mut k1_mmu = WireCartridgeManifestJson {
+            model_id: Some("Qwen/Qwen3.5-0.8B-Base".into()),
+            base_intermediate_size: 3584,
+            widened_slots: 0,
+            ..Default::default()
+        };
+        k1_mmu
+            .recurrent_span_gates
+            .insert(WireBankKey(CartridgeBank::ThinkingStance), gate);
+        let k1_mount = mount(&k1_mmu)?;
+        let stance_tape = |effective| CaptureHistory {
+            world_id: "mmu-world".into(),
+            pack: "journal".into(),
+            role: EvidenceRole::Positive,
+            fold: EvidenceFold::Fit,
+            intervention: None,
+            spans: vec![CaptureBankSpan {
+                requested_bank: CartridgeBank::ThinkingStance,
+                bank: effective,
+                token_ids: vec![2, 8],
+            }],
+        };
+        k1_mount.verify_history(&stance_tape(CartridgeBank::ThinkingStance))?;
+        assert!(k1_mount.verify_history(&stance_tape(CartridgeBank::Base)).is_err());
         Ok(())
     }
 }

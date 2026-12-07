@@ -581,9 +581,17 @@ impl NurseryCommandMode {
             ensure!(playtest_dir.is_none(), "interactive playtest directories store SQLite sessions");
         }
         if decode_preset != crate::nursery_cmd::NurseryDecodePreset::Release || thinking_budget_policy.is_some() {
-            ensure!(app_filter == NurseryAppFilter::Sql && !bank_only
-                && !build_calibration_bank && from_report_json.is_none() && playtest_dir.is_none()
-                && oracle_capture_out.is_none(), "thinking budget and decode options require a live SQL nursery rollout");
+            ensure!(
+                matches!(
+                    app_filter,
+                    NurseryAppFilter::Sql | NurseryAppFilter::RustAstHylo | NurseryAppFilter::All
+                ) && !bank_only
+                    && !build_calibration_bank
+                    && from_report_json.is_none()
+                    && playtest_dir.is_none()
+                    && oracle_capture_out.is_none(),
+                "thinking budget and decode options require a live nursery rollout"
+            );
         }
         let standard_default = app_filter != NurseryAppFilter::RustAstHylo
             && load_bank_json.is_none() && from_report_json.is_none() && playtest_dir.is_none()

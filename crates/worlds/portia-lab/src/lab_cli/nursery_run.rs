@@ -3,6 +3,82 @@ use anyhow::Context;
 use crate::nursery_cmd::scenario_tree::bank_io::BankSchemaRequest;
 use crate::nursery_cmd::scenario_tree::twinned_bank::{finish_eval_bank, project_loaded_surface};
 use crate::nursery_cmd::ScenarioPromptSurface;
+use std::io::Write;
+
+fn write_bytes_atomic_persist(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    let parent = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => {
+            std::fs::create_dir_all(dir)?;
+            dir
+        }
+        _ => std::path::Path::new("."),
+    };
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("creating temporary file in {}", parent.display()))?;
+    tmp.write_all(bytes)
+        .with_context(|| format!("writing temporary file for {}", path.display()))?;
+    tmp.flush()
+        .with_context(|| format!("flushing temporary file for {}", path.display()))?;
+    tmp.persist(path).map_err(|err| err.error).with_context(|| {
+        format!("persisting atomic output {}", path.display())
+    })?;
+    Ok(())
+}
+
+fn mode_progress_file(mode: &NurseryCommandMode) -> Option<PathBuf> {
+    match mode {
+        NurseryCommandMode::DiagnoseFailures { config, .. }
+        | NurseryCommandMode::ShrinkFailures { config, .. } => config.progress_file.clone(),
+        NurseryCommandMode::RenderReport { progress_file, .. }
+        | NurseryCommandMode::BuildBankOnly { progress_file, .. }
+        | NurseryCommandMode::HarvestOracleCapture { progress_file, .. }
+        | NurseryCommandMode::RebindOracleCapture { progress_file, .. }
+        | NurseryCommandMode::Playtest { progress_file, .. }
+        | NurseryCommandMode::EvalSweep { progress_file, .. } => progress_file.clone(),
+    }
+}
+
+struct ProgressFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl ProgressFileGuard {
+    fn arm(path: Option<PathBuf>) -> Self {
+        Self { path }
+    }
+
+    fn persist_failure(path: &std::path::Path, message: &str) {
+        let mut obj = std::fs::read(path)
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+            .and_then(|val| val.as_object().cloned())
+            .unwrap_or_default();
+        obj.insert("status".to_string(), serde_json::Value::String("failed".to_string()));
+        obj.insert("error".to_string(), serde_json::Value::String(message.to_string()));
+        let _ = crate::write_json_atomic_persist(path, &serde_json::Value::Object(obj));
+    }
+
+    fn record_error(&mut self, err: &anyhow::Error) {
+        if let Some(path) = self.path.take() {
+            Self::persist_failure(&path, &format!("{err:#}"));
+        }
+    }
+
+    fn complete(mut self) -> Result<()> {
+        if let Some(path) = self.path.take() {
+            crate::write_json_atomic_persist(&path, &serde_json::json!({"status": "completed"}))?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ProgressFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            Self::persist_failure(&path, "nursery command aborted before completion");
+        }
+    }
+}
 
 #[derive(serde::Deserialize)]
 struct ShrinkSourceHeader {
@@ -59,10 +135,7 @@ fn emit_saved_bank_receipt(
     summary["surface"] = serde_json::json!(bank.surface);
     let json_txt = serde_json::to_string_pretty(&summary)?;
     if let Some(path) = out_json {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, &json_txt)?;
+        crate::write_json_atomic_persist(path, &summary)?;
     }
     println!("{json_txt}");
     Ok(())
@@ -91,7 +164,9 @@ fn load_verified_channel_bank(
 }
 
 pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
-    let progress_file = match mode {
+    let mut progress_guard = ProgressFileGuard::arm(mode_progress_file(&mode));
+    let run_res: Result<()> = (|| {
+    let _progress_file = match mode {
         NurseryCommandMode::DiagnoseFailures {
             mut config,
             report_path,
@@ -267,16 +342,10 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                 }
             };
             if let Some(ref json_path) = out_json {
-                if let Some(parent) = json_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::write(json_path, json)?;
+                write_bytes_atomic_persist(json_path, json.as_bytes())?;
             }
             if let Some(ref md_path) = out_md {
-                if let Some(parent) = md_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::write(md_path, &md)?;
+                write_bytes_atomic_persist(md_path, md.as_bytes())?;
             } else if out_json.is_none() {
                 print!("{md}");
             }
@@ -509,7 +578,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
             )?;
             let json_txt = serde_json::to_string_pretty(&receipt)?;
             if let Some(ref path) = out_json {
-                std::fs::write(path, &json_txt)?;
+                crate::write_json_atomic_persist(path, &receipt)?;
             }
             println!("{json_txt}");
             progress_file
@@ -817,10 +886,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                 rep.source_bank_sha256 = source_bank_sha256.clone();
                 if let Some(path) = &spec_defects_jsonl { rep.write_spec_defects_jsonl(path)?; }
                 if let Some(ref md_path) = out_md {
-                    if let Some(parent) = md_path.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    std::fs::write(md_path, rep.render_markdown_appendix())?;
+                    write_bytes_atomic_persist(md_path, rep.render_markdown_appendix().as_bytes())?;
                 }
                 Ok(rep)
             };
@@ -841,6 +907,8 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                         self_check: effective_self_check,
                         openai_model,
                         max_turns,
+                        decode_preset,
+                        thinking_budget_policy,
                         followup_waves,
                         run_coroner: coroner,
                         isolation: rust_isolation,
@@ -863,6 +931,8 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                         self_check: effective_self_check,
                         openai_model,
                         max_turns,
+                        decode_preset,
+                        thinking_budget_policy,
                         followup_waves,
                         run_coroner: coroner,
                         isolation: rust_isolation,
@@ -885,10 +955,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
             };
 
             if let Some(ref path) = out_json {
-                if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::write(path, &json_txt)?;
+                write_bytes_atomic_persist(path, json_txt.as_bytes())?;
             }
             println!("{json_txt}");
             if let Some(gate) = canary_gate.filter(|gate| !gate.passed) {
@@ -902,8 +969,12 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
             progress_file
         }
     };
-    if let Some(path) = progress_file {
-        write_json_atomic_persist(&path, &serde_json::json!({"status": "completed"}))?;
+    Ok(())
+    })();
+    if let Err(err) = run_res {
+        progress_guard.record_error(&err);
+        return Err(err);
     }
+    progress_guard.complete()?;
     Ok(())
 }

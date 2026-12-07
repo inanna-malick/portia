@@ -204,11 +204,8 @@ pub(super) fn installed_banks(
     manifest: Option<&crate::wire::WireCartridgeManifestJson>,
 ) -> BTreeSet<CartridgeBank> {
     manifest
-        .into_iter()
-        .flat_map(|m| &m.banks)
-        .filter(|(_, layers)| layers.values().any(|rows| !rows.is_empty()))
-        .map(|(key, _)| key.bank())
-        .collect()
+        .map(crate::wire::WireCartridgeManifest::effective_steered_banks)
+        .unwrap_or_default()
 }
 
 /// The requested protocol phase of a physical receiver, independent of how that phase

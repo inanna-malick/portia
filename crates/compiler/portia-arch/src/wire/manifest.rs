@@ -225,6 +225,41 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
         serde_json::to_string(self).map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))
     }
 
+    /// Return the deterministic sorted union of non-`Base` dynamic banks steered by this manifest
+    /// across `self.banks` (`SwiGLU` slot tables), `self.recurrent_span_gates` (`Gated-DeltaNet`
+    /// span-gate bias tables), and any sealed `bank_release` / `recurrent_shutters` routing.
+    #[must_use]
+    pub fn effective_steered_banks(&self) -> BTreeSet<portia_core::CartridgeBank> {
+        let mut out: BTreeSet<portia_core::CartridgeBank> = self
+            .banks
+            .keys()
+            .chain(self.recurrent_span_gates.keys())
+            .map(|k| k.bank())
+            .filter(|b| *b != portia_core::CartridgeBank::Base)
+            .collect();
+        if let Some(release) = &self.bank_release {
+            out.extend(
+                release
+                    .routing
+                    .steered_banks
+                    .iter()
+                    .copied()
+                    .filter(|b| *b != portia_core::CartridgeBank::Base),
+            );
+            if let Some(shutters) = &release.recurrent_shutters {
+                out.extend(
+                    shutters
+                        .probes
+                        .iter()
+                        .filter(|p| p.driver.is_some())
+                        .map(|p| p.bank)
+                        .filter(|b| *b != portia_core::CartridgeBank::Base),
+                );
+            }
+        }
+        out
+    }
+
     pub fn to_json_pretty(&self) -> Result<String, V2CompilerError> {
         serde_json::to_string_pretty(self)
             .map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))
@@ -867,5 +902,37 @@ mod tests {
         qwen35_ok.model_id = Some("Qwen/Qwen3.5-0.8B-Base".to_string());
         qwen35_ok.vocab_patches = vec![mk_patch(151_660), mk_patch(180_000)];
         assert!(qwen35_ok.verify_schema_integrity().is_ok());
+    }
+
+    #[test]
+    fn pure_k1_recurrent_span_gate_manifest_reports_effective_steered_banks_without_widened_slots() {
+        use crate::wire::{WireDeltaNetHeadGateBiasJson, WireRecurrentSpanGateJson};
+        use std::collections::BTreeSet;
+
+        let mut gate = WireRecurrentSpanGateJson::default();
+        gate.layers.insert(
+            LayerIndex::new(0),
+            WireDeltaNetHeadGateBiasJson {
+                in_proj_a_bias: vec![-6.0_f32; 16],
+                in_proj_b_bias: vec![-4.0_f32; 16],
+            },
+        );
+        let mut manifest = WireCartridgeManifestJson {
+            model_id: Some("Qwen/Qwen3.5-0.8B-Base".to_string()),
+            base_intermediate_size: 3584,
+            widened_slots: 0,
+            ..Default::default()
+        };
+        manifest
+            .recurrent_span_gates
+            .insert(WireBankKey(CartridgeBank::ThinkingStance), gate);
+
+        assert!(manifest.banks.is_empty());
+        assert!(manifest.verify_schema_integrity().is_ok());
+        assert!(manifest.verify_compiled_circuit_integrity().is_ok());
+        assert_eq!(
+            manifest.effective_steered_banks(),
+            BTreeSet::from([CartridgeBank::ThinkingStance])
+        );
     }
 }

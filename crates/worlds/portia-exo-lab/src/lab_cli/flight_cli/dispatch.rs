@@ -1,5 +1,13 @@
 use super::*;
 
+fn lock_existing_flight_run_dir(run_dir: &Path) -> Result<Option<FlightLockGuard>> {
+    if run_dir.is_dir() {
+        Ok(Some(FlightLockGuard::try_acquire(run_dir, false)?))
+    } else {
+        Ok(None)
+    }
+}
+
 /// Execute a parsed [`FlightSubcommand`] and print its `< 180`-token summary card or JSON receipt.
 pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
     match subcmd {
@@ -55,6 +63,7 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
                 resolve_plain_bpe_encoder(&model, tokenizer_json.as_deref())?;
 
             let card = if let Some(ws_root) = workspace {
+                let _flight_lock = FlightLockGuard::try_acquire(&run_dir, true)?;
                 let goal_prompt = prompt.unwrap_or_else(|| {
                     "Inspect the workspace and fix the failing behavior cleanly.".to_string()
                 });
@@ -154,6 +163,7 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
                     .ok_or_else(|| anyhow::anyhow!("task {tid:?} not found in manifest"))?;
                 let verified_bins = resolve_and_verify_exo_static_bins_dir()?;
                 let eff_fid = flight_id.unwrap_or_else(|| task.task_id.clone());
+                let _flight_lock = FlightLockGuard::try_acquire(&run_dir, true)?;
 
                 run_on_lab_runtime(async {
                     preflight_gym_containers(
@@ -283,6 +293,7 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
         } => {
             let cli_endpoint =
                 WorkerEndpointSpec::try_from_cli(worker_url.as_deref(), worker_cmd.as_deref())?;
+            let _flight_lock = lock_existing_flight_run_dir(&run_dir)?;
             let mut state = FlightSessionState::load(&run_dir)?;
             if state.status == FlightStatusKind::Stopped {
                 bail!("flight {} is already stopped", state.flight_id);
@@ -328,6 +339,7 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
         } => {
             let cli_endpoint =
                 WorkerEndpointSpec::try_from_cli(worker_url.as_deref(), worker_cmd.as_deref())?;
+            let _flight_lock = lock_existing_flight_run_dir(&run_dir)?;
             let mut state = FlightSessionState::load(&run_dir)?;
             let (bpe_encoder, _, _) =
                 resolve_plain_bpe_encoder(&state.model, state.tokenizer_json.as_deref())?;
@@ -385,6 +397,7 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
             worker_url,
             worker_cmd,
         } => {
+            let _flight_lock = lock_existing_flight_run_dir(&run_dir)?;
             let mut state = FlightSessionState::load(&run_dir)?;
             let selector: FlightTurnSelector = at_turn.parse()?;
             let mut worker_opt = try_connect_optional_flight_worker(
@@ -414,6 +427,7 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
             worker_url,
             worker_cmd,
         } => {
+            let _flight_lock = lock_existing_flight_run_dir(&run_dir)?;
             let mut state = FlightSessionState::load(&run_dir)?;
             let selector: DeflateSelector = at_spec.parse()?;
             let (_, tok_harness, _) =
@@ -556,6 +570,7 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
             worker_url,
             worker_cmd,
         } => {
+            let _flight_lock = lock_existing_flight_run_dir(&run_dir)?;
             let mut state = FlightSessionState::load(&run_dir)?;
             let mut worker_opt = try_connect_optional_flight_worker(
                 &state,

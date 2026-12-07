@@ -47,11 +47,11 @@ pub enum NurseryActFilter {
     Early,
     #[serde(alias = "main-game")]
     Main,
-    #[serde(alias = "x-hard")]
+    #[serde(alias = "x-hard", alias = "xhard")]
     XHard,
-    #[serde(alias = "xhard-enterprise")]
+    #[serde(alias = "xhard-enterprise", alias = "x-hard-enterprise")]
     XHardEnterprise,
-    #[serde(alias = "xhard-dungeon")]
+    #[serde(alias = "xhard-dungeon", alias = "x-hard-dungeon")]
     XHardDungeon,
     #[serde(alias = "three-act", alias = "all-acts", alias = "all_acts", alias = "three_act", rename = "standard")]
     ThreeAct,
@@ -108,15 +108,19 @@ impl FromStr for NurseryActFilter {
         match raw.trim().to_ascii_lowercase().as_str() {
             "early" | "early-game" | "early_game" => Ok(Self::Early),
             "main" | "main-game" | "main_game" => Ok(Self::Main),
-            "xhard" | "x-hard" => Ok(Self::XHard),
+            "xhard" | "x-hard" | "x_hard" => Ok(Self::XHard),
             "xhard-enterprise"
             | "xhard_enterprise"
+            | "x-hard-enterprise"
+            | "x_hard_enterprise"
             | "xhard-cursed-enterprise"
             | "xhard_cursed_enterprise"
             | "cursed-enterprise"
             | "cursed_enterprise" => Ok(Self::XHardEnterprise),
             "xhard-dungeon"
             | "xhard_dungeon"
+            | "x-hard-dungeon"
+            | "x_hard_dungeon"
             | "xhard-mechanical-dungeon"
             | "xhard_mechanical_dungeon"
             | "mechanical-dungeon"
@@ -145,8 +149,11 @@ pub fn parse_nursery_act_filter(raw: Option<&str>) -> Result<Option<NurseryActFi
 #[serde(rename_all = "snake_case")]
 pub enum NurserySynthMode {
     Oracle,
+    #[serde(alias = "offline")]
     Deterministic,
+    #[serde(alias = "gpt-6-luna", alias = "gpt_6_luna", alias = "gpt6-luna")]
     Luna,
+    #[serde(alias = "openai", alias = "open-ai", alias = "oai", alias = "codex")]
     OpenAi,
 }
 
@@ -174,8 +181,8 @@ impl FromStr for NurserySynthMode {
         match raw.trim().to_ascii_lowercase().as_str() {
             "oracle" => Ok(Self::Oracle),
             "deterministic" | "offline" => Ok(Self::Deterministic),
-            "luna" | "gpt-6-luna" | "gpt6-luna" => Ok(Self::Luna),
-            "openai" | "oai" | "codex" => Ok(Self::OpenAi),
+            "luna" | "gpt-6-luna" | "gpt_6_luna" | "gpt6-luna" => Ok(Self::Luna),
+            "openai" | "open_ai" | "open-ai" | "oai" | "codex" => Ok(Self::OpenAi),
             other => bail!("unrecognized --synth-user mode {other:?}; expected `oracle`, `deterministic`, `luna`, or `openai`"),
         }
     }
@@ -186,8 +193,11 @@ impl FromStr for NurserySynthMode {
 #[serde(rename_all = "snake_case")]
 pub enum NurseryAppFilter {
     All,
+    #[serde(alias = "sql-steward", alias = "sql_steward")]
     Sql,
+    #[serde(alias = "rust", alias = "rust-ast", alias = "rust_ast", alias = "rust-ast-hylo", alias = "hylo")]
     RustAstHylo,
+    #[serde(alias = "wsm-category", alias = "wsm_category")]
     Category,
 }
 

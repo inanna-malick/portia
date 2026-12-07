@@ -6,7 +6,7 @@ use portia_core::WireCartridgeHeader;
 use portia_core::{CartridgeBank, LoopSiteCoord, SiteMap, WireBankKey};
 use portia_runtime::resolve_explicit_cartridge_against_roots;
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 /// Discover candidate on-disk cartridge JSON paths at runtime via direct path, `$PORTIA_HOME`,
@@ -105,6 +105,8 @@ pub struct CartridgeTopologyProbe {
     pub widened_slots: Option<usize>,
     #[serde(default, with = "portia_core::coords::banks_keyed_by_site")]
     pub banks: BTreeMap<WireBankKey, SiteMap<Vec<SlotSpanProbe>>>,
+    #[serde(default, with = "portia_core::coords::banks_keyed_by_site")]
+    pub recurrent_span_gates: BTreeMap<WireBankKey, SiteMap<serde::de::IgnoredAny>>,
     #[serde(default, with = "portia_core::coords::keyed_by_site")]
     pub permanent_static: SiteMap<Vec<SlotSpanProbe>>,
 }
@@ -118,6 +120,18 @@ impl CartridgeTopologyProbe {
             .or(self.model_id.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty())
+    }
+
+    /// Return the deterministic sorted union of non-`Base` steered dynamic banks across
+    /// `self.banks` and `self.recurrent_span_gates`.
+    #[must_use]
+    pub fn effective_steered_banks(&self) -> BTreeSet<CartridgeBank> {
+        self.banks
+            .keys()
+            .chain(self.recurrent_span_gates.keys())
+            .map(|k| k.bank())
+            .filter(|b| *b != CartridgeBank::Base)
+            .collect()
     }
 
     /// Resolve the highest-site `OrientTrunk` (or `ExoRole:*` fallback) [`LoopSiteCoord`] and
@@ -243,5 +257,35 @@ impl CartridgeTopologyProbe {
             .into_iter()
             .map(|(site, (lo, hi))| (site, lo, hi))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn topology_probe_reports_effective_steered_banks_for_pure_k1_recurrent_span_gate() {
+        let raw = serde_json::json!({
+            "model_id": "Qwen/Qwen3.5-0.8B-Base",
+            "base_intermediate_size": 3584,
+            "widened_slots": 0,
+            "banks": {},
+            "recurrent_span_gates": {
+                "ThinkingStance": {
+                    "0": {
+                        "in_proj_a_bias": [-6.0, -6.0],
+                        "in_proj_b_bias": [-4.0, -4.0]
+                    }
+                }
+            }
+        });
+        let probe: CartridgeTopologyProbe =
+            serde_json::from_value(raw).expect("parse pure k=1 topology probe");
+        assert!(probe.banks.is_empty());
+        assert_eq!(
+            probe.effective_steered_banks(),
+            BTreeSet::from([CartridgeBank::ThinkingStance])
+        );
     }
 }
