@@ -35,10 +35,6 @@ PYTHON_SUITES = {
         bins = _CLI,
         env = {"PORTIA_STAGE_FORWARD_E2E": "1"},
     ),
-    "crystal_compiler": dict(
-        modules = ["crystal_compiler/test_*.py"],
-        deps = _FIT + [":crystal_compiler_modules", ":model_hooks"],
-    ),
     "frontier": dict(modules = ["frontier/test_*.py"], deps = _QWEN),
     "garak": dict(
         modules = ["garak/test_*.py"], deps = _COMMON + [":garak_modules", ":model_hooks", ":garak_cartridge"],

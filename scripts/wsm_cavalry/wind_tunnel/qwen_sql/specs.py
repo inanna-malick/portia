@@ -227,7 +227,6 @@ class HostPipelineSpec:
     calibration_thinking_tokens: int | None = None
     with_on_policy_rollout: bool = False
     rebind_source_rel_path: str | None = None
-    crystal_tapes_rel_path: str | None = None
     harvest_only: bool = False
     include_stock_baseline: bool = False
     compile_rungs: tuple[CompileRungSpec, ...] = ()
@@ -264,16 +263,9 @@ class HostPipelineSpec:
             self.has_harvest or self.harvest_cal_seed is not None or self.with_on_policy_rollout
         ):
             raise ValueError("rebind_source_rel_path is mutually exclusive with harvest_cal_* options")
-        if self.crystal_tapes_rel_path is not None:
-            crel = str(self.crystal_tapes_rel_path).strip()
-            if not crel or _pkg.Path(crel).is_absolute() or ".." in _pkg.Path(crel).parts:
-                raise ValueError(f"Invalid crystal_tapes_rel_path {self.crystal_tapes_rel_path!r}")
-            object.__setattr__(self, "crystal_tapes_rel_path", crel)
-        if self.crystal_tapes_rel_path and (self.has_harvest or self.rebind_source_rel_path):
-            raise ValueError("crystal_tapes_rel_path is mutually exclusive with harvest and rebind_source_rel_path")
         if self.compile_rungs and not self.has_capture_input:
             raise ValueError(
-                "compile_rungs require harvest_cal_bank, harvest_cal_worlds, rebind_source_rel_path, or crystal_tapes_rel_path"
+                "compile_rungs require harvest_cal_bank, harvest_cal_worlds, or rebind_source_rel_path"
             )
         object.__setattr__(self, "include_stock_baseline", bool(self.include_stock_baseline))
         object.__setattr__(self, "compile_rungs", tuple(self.compile_rungs))
@@ -285,7 +277,7 @@ class HostPipelineSpec:
 
     @property
     def has_capture_input(self) -> bool:
-        return self.has_harvest or bool(self.rebind_source_rel_path) or bool(self.crystal_tapes_rel_path)
+        return self.has_harvest or bool(self.rebind_source_rel_path)
 
     def calibration_stem(self) -> str | None:
         if self.harvest_cal_bank:
@@ -330,7 +322,6 @@ class HostPipelineSpec:
             calibration_thinking_tokens=int(cal_think) if cal_think is not None else None,
             with_on_policy_rollout=bool(data.get("with_on_policy_rollout", False)),
             rebind_source_rel_path=data.get("rebind_source_rel_path"),
-            crystal_tapes_rel_path=data.get("crystal_tapes_rel_path"),
             harvest_only=bool(data.get("harvest_only", False)),
             include_stock_baseline=bool(data.get("include_stock_baseline", False)),
             compile_rungs=tuple(CompileRungSpec.from_dict(r) for r in (data.get("compile_rungs") or ())),

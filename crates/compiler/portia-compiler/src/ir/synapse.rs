@@ -1,6 +1,7 @@
 //! Diagonal `(Space x Time)` Synapse IR & Bijective `16`-Bit `NoPE` Relational Tag (`ir::synapse`).
 //!
-//! Unifies vertical same-span residual steering, cross-span `SilentCarrierBallast` DeltaNet latches,
+//! Unifies vertical same-span (`src_layer < dst_layer`) and causal cross-span (`src_span < dst_span`,
+//! `src_layer <= dst_layer`) residual steering, cross-span `SilentCarrierBallast` DeltaNet latches,
 //! and `16`-bit `<table_hash_8b, col_type_4b, pk_fk_role_4b>` `NoPE [64..256) ∩ ker(W_V ∪ W_U)` QK
 //! tags with `|Type| == |ValidStates|` and zero wildcard match arms.
 
@@ -282,12 +283,29 @@ impl DiagonalSynapse {
                         reason: "depth_gain must be finite and > 0".into(),
                     });
                 }
-                if src_span != dst_span || src_layer >= dst_layer {
-                    return Err(V2CompilerError::NonCausalLayerHop {
-                        rule: "DiagonalSynapse::VerticalResidual".into(),
-                        upstream: src_layer.get(),
-                        downstream: dst_layer.get(),
-                    });
+                if src_span == dst_span {
+                    if src_layer >= dst_layer {
+                        return Err(V2CompilerError::NonCausalLayerHop {
+                            rule: "DiagonalSynapse::VerticalResidual".into(),
+                            upstream: src_layer.get(),
+                            downstream: dst_layer.get(),
+                        });
+                    }
+                } else {
+                    if src_span.temporal_rank() >= dst_span.temporal_rank() {
+                        return Err(V2CompilerError::InvalidConfig {
+                            context: "DiagonalSynapse::VerticalResidual",
+                            reason: "cross-span VerticalResidual requires strictly causal src_span < dst_span"
+                                .into(),
+                        });
+                    }
+                    if src_layer > dst_layer {
+                        return Err(V2CompilerError::NonCausalLayerHop {
+                            rule: "DiagonalSynapse::VerticalResidual".into(),
+                            upstream: src_layer.get(),
+                            downstream: dst_layer.get(),
+                        });
+                    }
                 }
             }
             SynapseTransport::BallastLatch { slot_plan } => {
@@ -336,6 +354,14 @@ impl DiagonalSynapse {
     #[must_use]
     pub const fn angle(&self) -> ChordalAngleRad { self.angle }
 
+    fn dst_host_span(&self) -> HostSpan {
+        let mut span = self.dst_span.host_span();
+        if self.src_span != self.dst_span {
+            span.fit_history_banks.insert(self.src_span.to_cartridge_bank());
+        }
+        span
+    }
+
     /// Lower this [`DiagonalSynapse`] into a validated [`LoweredSynapsePlan`] consuming its concrete
     /// transport geometry (`depth_gain`, `BallastSlotPlan` + [`SilentCarrierBallast`], or
     /// `NoPeTag16` + [`NoPe16Codebook`]) with zero discarded parameters.
@@ -380,8 +406,13 @@ impl DiagonalSynapse {
                     )
                     .with_name(format!("{name_prefix}_dst")),
                 ));
+                let circuit = if self.src_span == self.dst_span {
+                    (up >> down).mounted_on(self.src_span.host_span())
+                } else {
+                    up.mounted_on(self.src_span.host_span()) & down.mounted_on(self.dst_host_span())
+                };
                 Ok(LoweredSynapsePlan::VerticalResidual {
-                    circuit: (up >> down).mounted_on(self.src_span.host_span()),
+                    circuit,
                     dst_angle,
                 })
             }
@@ -450,7 +481,7 @@ impl DiagonalSynapse {
                     WireLeaf::new(read_locus.into(), read_organ)
                         .with_name(format!("{name_prefix}_ballast_read")),
                 ))
-                .mounted_on(self.dst_span.host_span());
+                .mounted_on(self.dst_host_span());
 
                 Ok(LoweredSynapsePlan::BallastLatch {
                     circuit: write & read,
@@ -529,7 +560,7 @@ impl DiagonalSynapse {
                                 .into(),
                         });
                     }
-                    pointer.mounted_on(self.dst_span.host_span())
+                    pointer.mounted_on(self.dst_host_span())
                 } else {
                     let Some((eff_locus, eff_dir)) = downstream_effector else {
                         return Err(V2CompilerError::InvalidConfig {
@@ -552,7 +583,7 @@ impl DiagonalSynapse {
                         )
                         .with_name(format!("{name_prefix}_dst_effector")),
                     ));
-                    (pointer >> eff).mounted_on(self.dst_span.host_span())
+                    (pointer >> eff).mounted_on(self.dst_host_span())
                 };
 
                 Ok(LoweredSynapsePlan::AssociativeNoPE16 {

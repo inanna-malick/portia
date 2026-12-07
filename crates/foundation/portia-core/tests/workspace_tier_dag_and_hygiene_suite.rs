@@ -235,6 +235,9 @@ fn workspace_normal_dependencies_respect_tiers() {
     );
 }
 
+// Movable visibility tripwire ceiling per source directory.
+const MAX_SOURCE_FILES_PER_DIR: usize = 8;
+
 fn check_directory(dir: &Path, extension: &str, in_source: bool) {
     let mut count = 0;
     for entry in dir.read_dir().unwrap() {
@@ -257,8 +260,11 @@ fn check_directory(dir: &Path, extension: &str, in_source: bool) {
         }
     }
     assert!(
-        count <= 8,
-        "{} contains {count} .{extension} files; maximum is 8",
+        count <= MAX_SOURCE_FILES_PER_DIR,
+        "{} contains {count} .{extension} files (ceiling {MAX_SOURCE_FILES_PER_DIR}); \
+         movable visibility tripwire: exists to make growth visible; carve a focused \
+         submodule directory or bump with a 1-line rationale comment for intentional \
+         structural changes rather than golfing production code",
         dir.display()
     );
 }

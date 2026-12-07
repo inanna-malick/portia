@@ -375,19 +375,14 @@ impl RamHeadWeights {
                 put(&mut self.key, addr + pin, &row);
             }
         }
-        // Exactly one of the BOS carrier and the bound slots fires per write
-        // token, so the summed detector is +1 there and -1 on hold:
-        // sigmoid(+32) == 1 writes, sigmoid(-96) == 0 holds.
-        let mut any_write = card.bos_detector.to_vec();
-        for (i, v) in any_write.iter_mut().enumerate() {
-            *v += card.slots.iter().map(|s| s.write_detector[i]).sum::<f32>()
-                + bound as f32 * card.rail[i];
-        }
-        put(
-            &mut self.beta,
-            vhead,
-            &drive_or_off(&any_write, card.rail, 32.),
-        );
+        // Per-pin `SiLU(<= -96) == 0` on `k` and `v` already silences every
+        // inactive slot and makes hold steps exact no-ops (`k == 0`, `v == 0`),
+        // whereas summing `bos_detector + sum_s write_detector` linearly before
+        // `sigmoid` lets deep negative inactive margins (`< -1`) cancel an active
+        // `+1` write and kill `beta -> 0`. Drive `beta` straight off `32 * rail`
+        // (`sigmoid(+32) == 1.0` in f32 and BF16).
+        let beta_on: Vec<f32> = card.rail.iter().map(|&r| 32. * r).collect();
+        put(&mut self.beta, vhead, &beta_on);
         // Carrier B over channels 0..16 (norm 16 * sqrt(16) == 64) and one
         // private payload lane per slot, so slots never share a channel.
         let carrier = drive_or_off(card.bos_detector, card.rail, inv_silu_pos(16.));

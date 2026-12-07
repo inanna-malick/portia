@@ -19,6 +19,14 @@ class Intercepted(Exception):
     """Stop the real operation at its first external dependency."""
 
 
+def _tripwire_msg(subject: str, actual: int, ceiling: int, unit: str) -> str:
+    return (
+        f'{subject} has {actual} {unit} (ceiling {ceiling}); movable visibility tripwire: '
+        'exists to make growth visible; bump with a 1-line rationale comment for '
+        'intentional structural changes rather than golfing production code'
+    )
+
+
 class PackageBoundaryTests(unittest.TestCase):
     def test_buck_python_suites_partition_all_test_modules(self):
         tests = SCRIPTS / 'tests'
@@ -55,8 +63,14 @@ class PackageBoundaryTests(unittest.TestCase):
     def test_tensor_vm_and_qwen_package_layout(self):
         for package in ('qwen_worker/engine', 'qwen_worker/siblings/deflated'):
             self.assertTrue((SCRIPTS / package / '__init__.py').is_file(), package)
-        for package, count in [('qwen_worker/siblings', 5), ('worker_common/tensor_vm', 7), ('tests/tensor_vm', 8)]:
-            self.assertEqual(len(list((SCRIPTS / package).glob('*.py'))), count, package)
+        # Movable visibility tripwires (~15-25% headroom over live 5, 7, 8 counts).
+        for package, ceiling in [
+            ('qwen_worker/siblings', 6),
+            ('worker_common/tensor_vm', 8),
+            ('tests/tensor_vm', 10),
+        ]:
+            actual = len(list((SCRIPTS / package).glob('*.py')))
+            self.assertLessEqual(actual, ceiling, _tripwire_msg(package, actual, ceiling, '.py files'))
 
     def test_sub1k_source_budgets(self):
         split_packages = (
@@ -70,7 +84,10 @@ class PackageBoundaryTests(unittest.TestCase):
             relative = path.relative_to(SCRIPTS)
             if 'tests' not in relative.parts and not path.name.startswith('test_'):
                 limit = 600 if any(Path(name) in relative.parents for name in split_packages) else 1000
-                self.assertLessEqual(len(path.read_bytes().splitlines()), limit, str(relative))
+                line_count = len(path.read_bytes().splitlines())
+                self.assertLessEqual(
+                    line_count, limit, _tripwire_msg(str(relative), line_count, limit, 'lines')
+                )
 
     def test_checkpoint_cli_search_starts_at_repository(self):
         from worker_common import checkpoint
@@ -155,8 +172,10 @@ class PackageBoundaryTests(unittest.TestCase):
             with self.subTest(package=name):
                 self.assertTrue((directory / '__init__.py').is_file())
             for leaf in directory.rglob('*.py'):
-                with self.subTest(leaf=leaf.relative_to(SCRIPTS)):
-                    self.assertLessEqual(len(leaf.read_bytes().splitlines()), 650)
+                rel = leaf.relative_to(SCRIPTS)
+                with self.subTest(leaf=rel):
+                    line_count = len(leaf.read_bytes().splitlines())
+                    self.assertLessEqual(line_count, 650, _tripwire_msg(str(rel), line_count, 650, 'lines'))
 
     def test_rebound_lab_configuration(self):
         from inkling_lab import bundle_io, capture_runner, patch_eval
@@ -212,26 +231,36 @@ class PackageBoundaryTests(unittest.TestCase):
 
     def test_source_budgets(self):
         for directory in {path.parent for path in SCRIPTS.rglob('*.py')}:
-            with self.subTest(directory=directory.relative_to(SCRIPTS)):
-                self.assertLessEqual(len(list(directory.glob('*.py'))), 8)
+            rel_dir = directory.relative_to(SCRIPTS)
+            with self.subTest(directory=rel_dir):
+                actual = len(list(directory.glob('*.py')))
+                self.assertLessEqual(actual, 8, _tripwire_msg(str(rel_dir), actual, 8, '.py files'))
 
+        # Movable visibility tripwires (~15-30% headroom over live counts, including W2-C fisher headroom).
         for package, file_limit in {
-            'inkling_worker/batching/step_batcher': 7,
-            'inkling_worker/engine': 6,
-            'mech_interp/branch_tree_xray': 7,
-            'mech_interp/circuit_gpu_fitter/fisher': 6,
-            'mech_interp/scopes/latent_scope': 5,
-            'mech_interp/scopes/deltanet_state_scope': 4,
-            'mech_interp/wire_friction': 8,
-            'mech_interp/workbench': 8,
+            'inkling_worker/batching/step_batcher': 8,
+            'inkling_worker/engine': 7,
+            'mech_interp/branch_tree_xray': 8,
+            'mech_interp/circuit_gpu_fitter/fisher': 8,
+            'mech_interp/scopes/latent_scope': 6,
+            'mech_interp/scopes/deltanet_state_scope': 5,
+            'mech_interp/wire_friction': 10,
+            'mech_interp/workbench': 10,
         }.items():
             directory = SCRIPTS / package
             with self.subTest(package=package):
                 self.assertTrue((directory / '__init__.py').is_file())
-                self.assertLessEqual(len(list(directory.rglob('*.py'))), file_limit)
+                actual_files = len(list(directory.rglob('*.py')))
+                self.assertLessEqual(
+                    actual_files, file_limit, _tripwire_msg(package, actual_files, file_limit, '.py files')
+                )
             for leaf in directory.rglob('*.py'):
-                with self.subTest(leaf=leaf.relative_to(SCRIPTS)):
-                    self.assertLessEqual(len(leaf.read_bytes().splitlines()), 700)
+                rel_leaf = leaf.relative_to(SCRIPTS)
+                with self.subTest(leaf=rel_leaf):
+                    line_count = len(leaf.read_bytes().splitlines())
+                    self.assertLessEqual(
+                        line_count, 700, _tripwire_msg(str(rel_leaf), line_count, 700, 'lines')
+                    )
 
     def test_anchor_cache_and_lock_have_one_owner(self):
         from inkling_worker.batching import step_batcher

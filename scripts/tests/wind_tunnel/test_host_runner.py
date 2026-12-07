@@ -500,7 +500,7 @@ class PreflightAndPipelineTests(unittest.TestCase):
                 include_stock_baseline=True,
                 compile_rungs=(
                     CompileRungSpec(rung_tag="r1_orient", enable_stages=("OrientTrunk",)),
-                    CompileRungSpec(rung_tag="r2_full", enable_stages=("OrientTrunk", "ModePlan")),
+                    CompileRungSpec(rung_tag="r1_thinking_3subcone", enable_stages=("ThinkingStance",)),
                 ),
                 eval_suites=(EvalSuiteRunSpec.parse("dev12_luna"),),
                 model_path_override=str(snap_dir),
@@ -568,12 +568,12 @@ class PreflightAndPipelineTests(unittest.TestCase):
                 [
                     "none",
                     str(ws.resolve() / "cartridges" / "cartridge_r1_orient_08b_post.json"),
-                    str(ws.resolve() / "cartridges" / "cartridge_r2_full_08b_post.json"),
+                    str(ws.resolve() / "cartridges" / "cartridge_r1_thinking_3subcone_08b_post.json"),
                 ],
             )
             self.assertEqual(
                 [r["round_tag"] for r in manifest["runs"]],
-                ["wt_stock_dev12_luna", "r1_orient_dev12_luna", "r2_full_dev12_luna"],
+                ["wt_stock_dev12_luna", "r1_orient_dev12_luna", "r1_thinking_3subcone_dev12_luna"],
             )
 
 

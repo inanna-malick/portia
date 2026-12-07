@@ -1112,8 +1112,9 @@ fn diagonal_synapse_validates_space_time_and_reconnected_organs_register() {
     .unwrap();
     assert_eq!(vert.src_layer().get(), 2);
 
-    // Reject cross-span VerticalResidual and backward-time BallastLatch / AssociativeNoPE16:
-    assert!(DiagonalSynapse::try_new(
+    // Admit causal cross-span VerticalResidual (`src_span < dst_span` with `src_layer <= dst_layer`,
+    // including equal-layer `L5 -> L5`) and populate `fit_history_banks`:
+    let cross_vert = DiagonalSynapse::try_new(
         LayerIndex::new(2),
         SynapsePhaseCoord::OrientTrunk,
         LayerIndex::new(5),
@@ -1121,7 +1122,79 @@ fn diagonal_synapse_validates_space_time_and_reconnected_organs_register() {
         SynapseTransport::VerticalResidual { depth_gain: 1.0 },
         angle,
     )
-    .is_err());
+    .unwrap();
+    let cross_plan = cross_vert
+        .lower(
+            SynapseLoweringInput::VerticalResidual {
+                src_locus: Locus::new(),
+                dst_locus: Locus::new(),
+                src_dir: vec![1.0, 0.0],
+                dst_dir: vec![0.0, 1.0],
+            },
+            "cross_vert",
+        )
+        .unwrap();
+    let cross_alloc = allocate_neural_registers(cross_plan.circuit(), 8).unwrap();
+    assert_eq!(cross_plan.circuit().capture_plan().unwrap().stages.len(), 2);
+    let cross_src = cross_alloc.allocated_wires.iter().find(|w| w.label == "cross_vert_src").unwrap();
+    let cross_dst = cross_alloc.allocated_wires.iter().find(|w| w.label == "cross_vert_dst").unwrap();
+    assert_eq!(cross_src.span.mount, MountPolicy::DynamicBank(CartridgeBank::OrientTrunk));
+    assert!(cross_src.span.fit_history_banks.is_empty());
+    assert_eq!(cross_dst.span.mount, MountPolicy::DynamicBank(CartridgeBank::ModePlan(Mode::Read)));
+    assert_eq!(cross_dst.span.fit_history_banks, BTreeSet::from([CartridgeBank::OrientTrunk]));
+    assert!(
+        cross_alloc.coalesced_groups[cross_dst.coalesce_group_id]
+            .conditioning_groups
+            .contains(&cross_src.coalesce_group_id),
+        "lower-layer causal cross-span VerticalResidual writer must condition downstream receiver"
+    );
+
+    let eq_layer_cross = DiagonalSynapse::try_new(
+        LayerIndex::new(5),
+        SynapsePhaseCoord::OrientTrunk,
+        LayerIndex::new(5),
+        SynapsePhaseCoord::ModePlan(Mode::Read),
+        SynapseTransport::VerticalResidual { depth_gain: 1.0 },
+        angle,
+    )
+    .unwrap();
+    let eq_plan = eq_layer_cross
+        .lower(
+            SynapseLoweringInput::VerticalResidual {
+                src_locus: Locus::new(),
+                dst_locus: Locus::new(),
+                src_dir: vec![1.0, 0.0],
+                dst_dir: vec![0.0, 1.0],
+            },
+            "eq_cross",
+        )
+        .unwrap();
+    let eq_alloc = allocate_neural_registers(eq_plan.circuit(), 8).unwrap();
+    assert!(eq_plan.circuit().capture_plan().is_ok());
+    let eq_dst = eq_alloc.allocated_wires.iter().find(|w| w.label == "eq_cross_dst").unwrap();
+    assert_eq!(eq_dst.span.fit_history_banks, BTreeSet::from([CartridgeBank::OrientTrunk]));
+
+    // Reject non-causal VerticalResidual (backward-time span, sibling mode at equal rank,
+    // cross-span `src_layer > dst_layer`, and same-span `src_layer >= dst_layer`):
+    for (sl, ss, dl, ds) in [
+        (2, SynapsePhaseCoord::ModePlan(Mode::Read), 5, SynapsePhaseCoord::OrientTrunk),
+        (2, SynapsePhaseCoord::ModePlan(Mode::Read), 5, SynapsePhaseCoord::ModePlan(Mode::Write)),
+        (6, SynapsePhaseCoord::OrientTrunk, 5, SynapsePhaseCoord::ModePlan(Mode::Read)),
+        (5, SynapsePhaseCoord::OrientTrunk, 5, SynapsePhaseCoord::OrientTrunk),
+    ] {
+        assert!(
+            DiagonalSynapse::try_new(
+                LayerIndex::new(sl),
+                ss,
+                LayerIndex::new(dl),
+                ds,
+                SynapseTransport::VerticalResidual { depth_gain: 1.0 },
+                angle,
+            )
+            .is_err(),
+            "expected ({sl}, {ss:?}) -> ({dl}, {ds:?}) to be rejected"
+        );
+    }
 
     let dn_win = DeltaNetWindow::new(LayerIndex::new(3), LayerIndex::new(4)).unwrap();
     let slot_plan = BallastSlotPlan {
@@ -1202,6 +1275,12 @@ fn diagonal_synapse_validates_space_time_and_reconnected_organs_register() {
             ));
             assert_eq!(latch.active_pins, [16, 17]);
             assert!(wu_syn.leakage_norm(&latch.analytical_readout_dir) <= 1e-12);
+            let latch_alloc = allocate_neural_registers(circuit, 8).unwrap();
+            let latch_read = latch_alloc.allocated_wires.iter().find(|w| w.label == "latch_ballast_read").unwrap();
+            assert_eq!(
+                latch_read.span.fit_history_banks,
+                BTreeSet::from([CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs)])
+            );
         }
         other => panic!("expected BallastLatch plan, got {other:?}"),
     }
@@ -1280,6 +1359,12 @@ fn diagonal_synapse_validates_space_time_and_reconnected_organs_register() {
             assert_eq!(route.query_selector_dir, codebook_syn.encode_query_selector(tag).unwrap());
             assert!(wu_syn.leakage_norm(&route.key_stamp_dir) <= 1e-12);
             assert!(wu_syn.leakage_norm(&route.query_selector_dir) <= 1e-12);
+            let nope_alloc = allocate_neural_registers(circuit, 8).unwrap();
+            let nope_read = nope_alloc.allocated_wires.iter().find(|w| w.label == "schema_fk_query_pointer").unwrap();
+            assert_eq!(
+                nope_read.span.fit_history_banks,
+                BTreeSet::from([CartridgeBank::PrefillSegment(PrefillSegmentKind::Schema)])
+            );
         }
         other => panic!("expected AssociativeNoPE16 plan, got {other:?}"),
     }
@@ -1933,4 +2018,37 @@ fn installed_ballast_head_safetensors_bf16_bisimulation_suppresses_misses_and_is
     );
     let leak1 = w_u_top.leakage_norm(&hit1.iter().map(|&v| f64::from(v)).collect::<Vec<_>>());
     assert!(leak1 < 1e-5, "s1 hit leaks {leak1:.3e} into W_U_top");
+
+    // (6) Regression for Bug #1: certified inactive detector margins can be strongly
+    //     negative (`<= -1`, here `-4.0` on `bos_detector` and sibling `s1_write`) while
+    //     `rail · x == 1.0`. Summing detectors linearly before `sigmoid` previously drove
+    //     `beta -> 0` and erased active writes; `beta = 32 * rail` keeps `beta == 1.0` while
+    //     `SiLU(<= -96) == 0` on `k` and `v` keeps holds exact no-ops.
+    let deep_neg_hold = token([-4.0; 6]);
+    let deep_neg_write_s0 = token([-4.0, -4.0, 1.0, -4.0, -4.0, -4.0]);
+    assert_eq!(phys_dot(&rail, &deep_neg_write_s0), 1.0);
+    assert_eq!(phys_dot(&bos_detector, &deep_neg_write_s0), -4.0);
+    assert_eq!(phys_dot(&s1_write, &deep_neg_write_s0), -4.0);
+    assert_eq!(phys_dot(&s0_write, &deep_neg_write_s0), 1.0);
+    assert_eq!(phys_dot(&head.beta, &deep_neg_write_s0), 32.0);
+
+    let mut deep_state = vec![vec![0.0f32; KDIM]; VDIM];
+    head.step(&mut deep_state, &bos);
+    let latched_snapshot = deep_state.clone();
+    head.step(&mut deep_state, &deep_neg_hold);
+    assert_eq!(
+        deep_state, latched_snapshot,
+        "deep-negative hold must leave DeltaNet state bit-for-bit unchanged even at beta == 1.0"
+    );
+    head.step(&mut deep_state, &deep_neg_write_s0);
+    let (deep_hit0, _) = head.step(&mut deep_state, &read_s0);
+    assert!(
+        phys_cosine(&deep_hit0, &dir0) > 0.999,
+        "deep-negative sibling margin write must still read out along readout_dir_0"
+    );
+    assert!(
+        (phys_l2(&deep_hit0) - target0).abs() <= 2e-2,
+        "deep-negative sibling margin write gain {:.6} must match {target0:.6}",
+        phys_l2(&deep_hit0)
+    );
 }
