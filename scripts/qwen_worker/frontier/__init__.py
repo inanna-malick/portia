@@ -8,9 +8,9 @@ from worker_common.banks import _normalize_kv_slot_id
 
 from ..kv_slot import PoisonedKvSlotError, _KvSlotState
 from ..siblings.raw_tokens import commits_raw_kv
-from .cache import resident_raw_cache
 from .cache import (
-    FrontierForward, FrontierWorkerError, forward_slot_batch, frontier_batch_supported, frontier_model_session,
+    FrontierForward, FrontierWorkerError, forward_slot_batch, frontier_batch_supported,
+    frontier_model_session, resident_raw_cache,
 )
 from .masking import sample_logits
 from .raw_sampling import draw_raw_tokens
@@ -51,15 +51,24 @@ class _Lane:
     response: dict | None = None
 
 
+def _request_error(slot_id: str, message: object) -> dict[str, str]:
+    return {"status": "error", "error_kind": "request_error", "kv_slot": slot_id, "message": str(message)}
+
+
+def _validate_row_envelope(row: dict[str, Any], operation: object, slot_id: str) -> tuple[bool, dict[str, str] | None]:
+    if not isinstance(operation, str) or operation not in _OPERATIONS:
+        return False, _request_error(slot_id, f"unsupported frontier slot operation {operation!r}")
+    if row.get("slot_id") and _normalize_kv_slot_id(row["slot_id"]) != slot_id:
+        return False, _request_error(slot_id, "frontier request slot_id does not match kv_slot")
+    if operation == "generate_raw_tokens":
+        try:
+            return not commits_raw_kv(row), None
+        except ValueError as exc:
+            return False, _request_error(slot_id, exc)
+    return False, None
+
+
 def _request_steps(engine, req, operation, capture_layers, slot_id, writers):
-    if operation not in _OPERATIONS:
-        raise ValueError(f"unsupported frontier slot operation {operation!r}")
-    if req.get("slot_id") and _normalize_kv_slot_id(req["slot_id"]) != slot_id:
-        raise ValueError("frontier request slot_id does not match kv_slot")
-    if operation == "generate_raw_tokens" and req.get("prefix_slot_id"):
-        src = _normalize_kv_slot_id(req["prefix_slot_id"])
-        if src != slot_id and src in writers:
-            raise ValueError("a frontier lane cannot clone another lane undergoing the same batch")
     if operation == "generate_raw_tokens":
         slots, _ = engine._ensure_kv_slot_table()
         target = slots.get(slot_id)
@@ -183,8 +192,6 @@ def _run_stages(engine, lanes):
             try:
                 results = forward_slot_batch(engine, [row for _, row in forwards])
             except Exception as exc:
-                if isinstance(exc, FrontierWorkerError) or getattr(engine, "_worker_poisoned", False):
-                    _poison_worker(engine, exc)
                 for lane, _ in forwards:
                     _poison_lane(engine, lane, exc)
             else:
@@ -217,31 +224,42 @@ def run_frontier_batch(engine, req, capture_layers):
         raise ValueError("frontier_slot_batch requires a nonempty list of request objects")
     raw_only = req.get("op") == "generate_raw_tokens_slots_batch"
     slot_ids = [_normalize_kv_slot_id(row.get("kv_slot")) for row in requests]
-    ids = set(slot_ids)
-    if len(ids) != len(slot_ids):
+    if len(set(slot_ids)) != len(slot_ids):
         raise ValueError("frontier_slot_batch requires distinct kv_slot values")
-    writers = set()
-    lanes = []
+
+    validated = []
+    writers: set[str] = set()
+    for row, slot_id in zip(requests, slot_ids, strict=True):
+        raw_op = "generate_raw_tokens" if raw_only else row.get("op")
+        ephemeral, err = _validate_row_envelope(row, raw_op, slot_id)
+        op = raw_op if isinstance(raw_op, str) else ""
+        if err is None and not ephemeral:
+            writers.add(slot_id)
+        validated.append((row, slot_id, op, ephemeral, err))
+
+    lanes: list[_Lane] = []
     _, previous = engine._ensure_kv_slot_table()
+    primary_exc: BaseException | None = None
     try:
-        for row, slot_id in zip(requests, slot_ids, strict=True):
-            op = "generate_raw_tokens" if raw_only else row.get("op")
-            if not isinstance(op, str):
-                op = ""
-            work = _request_steps(engine, row, op, capture_layers, slot_id, writers)
-            lane = _Lane(slot_id, op, work, False)
-            lanes.append(lane)
-            try:
-                lane.ephemeral = op == "generate_raw_tokens" and not commits_raw_kv(row)
-            except ValueError as exc:
-                _poison_lane(engine, lane, exc)
-            if not lane.ephemeral:
-                writers.add(slot_id)
+        for row, slot_id, op, ephemeral, err in validated:
+            if err is None and op == "generate_raw_tokens" and row.get("prefix_slot_id"):
+                src = _normalize_kv_slot_id(row["prefix_slot_id"])
+                if src != slot_id and src in writers:
+                    err = _request_error(slot_id, "a frontier lane cannot clone another lane undergoing the same batch")
+            work = None if err is not None else _request_steps(engine, row, op, capture_layers, slot_id, writers)
+            lanes.append(_Lane(slot_id, op, work, ephemeral, response=err))
         with frontier_model_session(engine):
             widths = _run_stages(engine, [lane for lane in lanes if lane.response is None])
+    except BaseException as exc:
+        primary_exc = exc
+        raise
     finally:
         if not getattr(engine, "_worker_poisoned", False) and previous != engine._active_kv_slot_id:
-            engine.select_kv_slot(previous)
+            try:
+                engine.select_kv_slot(previous)
+            except Exception:
+                if primary_exc is None:
+                    raise
     return {
         "status": "frontier_slot_batch",
         "outcomes": [{"kv_slot": lane.id, "response": lane.response} for lane in lanes],

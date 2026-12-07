@@ -23,6 +23,10 @@ class RetryReplies:
     def identity(key):
         return sha256(key.encode()).digest()
 
+    @staticmethod
+    def encode(code, reply) -> bytes:
+        return json.dumps((code, reply), separators=(",", ":"), allow_nan=False).encode()
+
     def lookup(self, key, fingerprint):
         identity = self.identity(key)
         recorded = self.identities.get(identity)
@@ -42,10 +46,11 @@ class RetryReplies:
         if len(self.identities) + pending_count >= self.identities.maxsize:
             raise RetryCapacityError("retry identity window is full")
 
-    def record(self, key, fingerprint, code, reply):
+    def record(self, key, fingerprint, code, reply, *, wire=None):
+        if wire is None:
+            wire = self.encode(code, reply)
         identity = self.identity(key)
         self.identities[identity] = fingerprint
-        wire = json.dumps((code, reply), separators=(",", ":")).encode()
         # A reused UUID after its retry window may have an older body in the LRU.
         self.bodies.pop(identity, None)
         if len(wire) <= self.bodies.maxsize:

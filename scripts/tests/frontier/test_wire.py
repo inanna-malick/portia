@@ -717,9 +717,9 @@ class FrontierWireTests(unittest.TestCase):
                         self._assert_slot_unchanged(before, eng._kv_slots[slot])
 
     def test_invalid_raw_lane_does_not_poison_healthy_siblings(self):
-        for overrides, physical_width, diagnostic in (
-            ({"kv_persistence": "discard"}, 2, "kv_persistence"),
-            ({"allowed_vocab_bounds": [64, 65]}, 3, "no finite legal Qwen token"),
+        for overrides, physical_width, expected_kind, diagnostic in (
+            ({"kv_persistence": "discard"}, 2, "request_error", "kv_persistence"),
+            ({"allowed_vocab_bounds": [64, 65]}, 3, "slot_poisoned", "no finite legal Qwen token"),
         ):
             with self.subTest(overrides=overrides):
                 scalar, eng = _engine(), _engine()
@@ -735,12 +735,56 @@ class FrontierWireTests(unittest.TestCase):
                 requests[1].update(overrides)
                 widths, outcomes = _batch(eng, *requests, raw=True)
                 self.assertEqual(widths["raw"], physical_width)
-                self.assertEqual(outcomes["bad"]["error_kind"], "slot_poisoned")
+                self.assertEqual(outcomes["bad"]["error_kind"], expected_kind)
                 self.assertIn(diagnostic, outcomes["bad"]["message"])
+                if expected_kind == "request_error":
+                    self._assert_raw_slot_parity(scalar._kv_slots["bad"], eng._kv_slots["bad"], torch.float32)
                 for request in (requests[0], requests[2]):
                     name = request["kv_slot"]
                     self.assertEqual(outcomes[name], handle_worker_request(scalar, request))
                     self._assert_raw_slot_parity(scalar._kv_slots[name], eng._kv_slots[name], torch.float32)
+
+    def test_malformed_frontier_rows_preserve_warm_slots_and_primary_exception(self):
+        eng = _engine()
+        for name in ("s_missing_op", "s_bad_slot", "s_clone_conflict", "s_writer"):
+            handle_worker_request(eng, _prefill(name, [7, 8, 9], THINK))
+        snapshots = {name: _slot_snapshot(eng._kv_slots[name]) for name in ("s_missing_op", "s_bad_slot", "s_clone_conflict")}
+        _, outcomes = _batch(
+            eng,
+            {"kv_slot": "s_missing_op"},
+            {"op": "consume_token", "kv_slot": "s_bad_slot", "slot_id": "other", "token_id": 11},
+            {"op": "generate_raw_tokens", "kv_slot": "s_clone_conflict", "prefix_slot_id": "s_writer", "max_new_tokens": 1},
+            {"op": "consume_token", "kv_slot": "s_writer", "bank": THINK, "token_id": 11},
+        )
+        for name in ("s_missing_op", "s_bad_slot", "s_clone_conflict"):
+            self.assertEqual(outcomes[name]["error_kind"], "request_error", outcomes[name])
+            self._assert_slot_unchanged(snapshots[name], eng._kv_slots[name])
+        self.assertEqual(outcomes["s_writer"]["status"], "consumed_token")
+
+        eng2 = _engine()
+        handle_worker_request(eng2, _prefill("prev", [7], BASE))
+        handle_worker_request(eng2, _prefill("a", [4], BASE))
+        eng2.select_kv_slot("prev")
+        restore_attempts: list[str] = []
+        orig_select = eng2.select_kv_slot
+
+        def _stage_fault(engine_arg, _lanes):
+            engine_arg.select_kv_slot("a")
+            raise ValueError("primary batch fault")
+
+        with (
+            patch("qwen_worker.frontier._run_stages", side_effect=_stage_fault),
+            patch.object(eng2, "select_kv_slot") as sel,
+        ):
+            def _fail_on_restore(slot_id):
+                restore_attempts.append(slot_id)
+                if slot_id == "prev":
+                    raise RuntimeError("secondary restore fault")
+                return orig_select(slot_id)
+            sel.side_effect = _fail_on_restore
+            with self.assertRaisesRegex(ValueError, "primary batch fault"):
+                _batch(eng2, _prefill("a", [5]))
+        self.assertEqual(restore_attempts, ["a", "prev"])
 
     def test_warm_logit_dtype_error_is_lane_local(self):
         eng = _engine()

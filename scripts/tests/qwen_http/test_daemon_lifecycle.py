@@ -237,3 +237,59 @@ class DaemonLifecycle(unittest.TestCase):
                 await retry
             self.assertEqual(list(store.blob_dir.iterdir()), [])
         asyncio.run(exercise())
+
+    def test_idempotency_serialization_guard_cancel_error_dict_and_blob_startup_cleanup(self):
+        import os as _os
+        from pathlib import Path
+        from worker_common.http_common.blob_store import BlobStore
+
+        dispatch = self.daemon.dispatch
+        epoch = self.headers["X-Portia-Mount-Epoch"]
+        calls = 0
+
+        def non_serializable_worker(_engine, _req):
+            nonlocal calls
+            calls += 1
+            return {"status": "ok", "bad": float("nan")}
+
+        with patch("qwen_worker.http_daemon.dispatch.handle_worker_request", side_effect=non_serializable_worker):
+            req = {"op": "consume_token", "kv_slot": "a"}
+            code1, err1 = dispatch.submit(req, "nan-key", "unreleased", epoch).result()
+            code2, err2 = dispatch.submit(req, "nan-key", "unreleased", epoch).result()
+        self.assertEqual(calls, 1)
+        self.assertEqual((code1, err1["error_kind"]), (200, "request_error"))
+        self.assertEqual((code1, err1), (code2, err2))
+
+        # `_merge_cancelled` surfaces error dicts lacking `"outcomes"` instead of raising `KeyError`.
+        from qwen_worker.http_daemon.dispatch import _merge_cancelled
+
+        batch_req = {"op": "frontier_slot_batch", "requests": [{"op": "prefill", "kv_slot": "a"}]}
+        err_dict = {"status": "error", "error_kind": "request_error", "message": "bad batch"}
+        self.assertEqual(_merge_cancelled(batch_req, err_dict, {"a"}), err_dict)
+        self.assertEqual(_merge_cancelled(batch_req, err_dict, {"a"}, survivor_only=True), err_dict)
+
+        # `BlobStore` cleans aged stale `.put_*`, `.stage_*`, and `.xdev_*` temp files on startup while preserving fresh in-flight uploads.
+        with TemporaryDirectory() as tmp:
+            import time as _time
+            bdir = Path(tmp)
+            old_ts = _time.time() - 3600.0
+            for stale in (".put_deadbeef.tmp", ".stage_123.tmp", ".xdev_abc.tmp"):
+                p = bdir / stale
+                p.write_bytes(b"partial")
+                _os.utime(p, (old_ts, old_ts))
+            inflight = bdir / ".put_inflight.tmp"
+            inflight.write_bytes(b"active")
+            fsynced: list[int] = []
+            with patch.object(_os, "fsync", side_effect=lambda fd: fsynced.append(fd)):
+                fresh = BlobStore(bdir)
+                self.assertEqual(list(bdir.iterdir()), [inflight])
+                inflight.unlink()
+                sha, sz = fresh.put_bytes(b"durable")
+            self.assertEqual(sz, 7)
+            self.assertTrue(fsynced)
+            self.assertEqual(list(bdir.iterdir()), [bdir / sha])
+
+        # `QwenHttpDaemon.close()` passes `cancel_futures=True` to `executor.shutdown`.
+        with patch.object(self.daemon.dispatch.executor, "shutdown", wraps=self.daemon.dispatch.executor.shutdown) as shut:
+            self.daemon.close()
+            shut.assert_called_with(cancel_futures=True)

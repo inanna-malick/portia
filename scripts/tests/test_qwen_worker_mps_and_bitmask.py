@@ -620,6 +620,42 @@ class QwenWorkerMpsAndBitmaskTests(unittest.TestCase):
         self.assertEqual(engine.device.type, "cpu")
         self.assertTrue(all(layer.mlp.gate_proj.weight.shape == (8, 4) for layer in model.layers))
 
+    def test_bitmask_errored_matcher_raises_and_utf8_stream_roundtrips(self) -> None:
+        import threading as _th
+        import torch
+        from worker_common import grammar as grammar_mod
+        from worker_common.utf8_stream import IncrementalUtf8Decoder
+
+        dec, raw = IncrementalUtf8Decoder(), "λ🦀".encode("utf-8")
+        self.assertEqual(dec.push_token_bytes(raw[:1]), "")
+        cloned = dec.clone()
+        self.assertEqual(dec.push_token_bytes(raw[1:]), "λ🦀")
+        self.assertEqual(cloned.push_token_bytes(raw[1:]), "λ🦀")
+        dec.push_token_bytes(b"\xf0\x9f")
+        self.assertEqual((dec.flush(), dec.getstate()[0]), ("\ufffd", b""))
+
+        buf = grammar_mod.PinnedGpuBitmaskBuffer(vocab_size=16, device="cpu", natural_vocab_limit=12, max_slots=2)
+        errored = Mock(is_error=Mock(return_value=True), get_error=Mock(return_value="LexerFuelExhausted"))
+        logits = torch.ones(16, dtype=torch.float32)
+        with self.assertRaisesRegex(RuntimeError, "LexerFuelExhausted"):
+            buf.apply_matcher_mask_inplace(errored, logits, legal_stop_token_ids=(14,))
+        self.assertTrue(torch.all(logits == 1.0))
+
+        cache = grammar_mod.GrammarCache(natural_vocab_limit=16, tokenizer=object())
+        unlocked, fake_ll = [], SimpleNamespace(vocab_size=16)
+
+        def _probe_lock(*_a: object, **_k: object) -> object:
+            ok = [False]
+            t = _th.Thread(target=lambda: cache._lock.acquire(False) and (ok.__setitem__(0, True), cache._lock.release()))
+            t.start()
+            t.join()
+            unlocked.append(ok[0])
+            return fake_ll
+
+        with patch.object(grammar_mod, "build_ll_tokenizer", side_effect=_probe_lock):
+            self.assertIs(cache._resolve_ll_tokenizer(), fake_ll)
+        self.assertEqual(unlocked, [True])
+
 
 if __name__ == '__main__':
     unittest.main()

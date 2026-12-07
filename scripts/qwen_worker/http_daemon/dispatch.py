@@ -36,7 +36,6 @@ class SlotLease:
 
 
 def frontier_lane_slots(row):
-    # The frontier selects kv_slot even when a conflicting slot_id makes a lane fail validation.
     slots = {_normalize_kv_slot_id(row.get("kv_slot"))}
     if row.get("prefix_slot_id"):
         slots.add(_normalize_kv_slot_id(row["prefix_slot_id"]))
@@ -72,6 +71,29 @@ def slots_for(row):
 def poisoned(slot):
     return {"status": "error", "error_kind": "slot_poisoned", "kv_slot": slot,
             "message": str(PoisonedKvSlotError(slot, "cancelled"))}
+
+
+def _merge_cancelled(req, result, cancelled, *, survivor_only=False):
+    if not cancelled or result.get("error_kind") == "worker_poisoned":
+        return result
+    if req.get("op") not in _FRONTIER:
+        return poisoned(sorted(cancelled)[0])
+    outcomes = result.get("outcomes")
+    if not isinstance(outcomes, list):
+        return result
+    it = iter(outcomes)
+    merged = []
+    for row in req["requests"]:
+        targets = cancelled.intersection(frontier_lane_slots(row))
+        if survivor_only and targets:
+            merged.append({"kv_slot": _normalize_kv_slot_id(row.get("kv_slot")),
+                           "response": poisoned(sorted(targets)[0])})
+        else:
+            outcome = dict(next(it))
+            if targets:
+                outcome["response"] = poisoned(sorted(targets)[0])
+            merged.append(outcome)
+    return dict(result, outcomes=merged)
 
 
 class SlotLeaseTable:
@@ -117,7 +139,7 @@ class Dispatch:
                 self.warm.discard(name)
 
     def check_guard(self, release, epoch):
-        bank = self.metadata["provenance"].get("bank_release")
+        bank = (self.metadata.get("provenance") or {}).get("bank_release")
         expected_release = bank["replay_sha256"] if bank else "unreleased"
         if epoch != str(self.mount_epoch) or release != expected_release:
             raise StaleMountEpoch("worker mount epoch or bank release differs from client handshake")
@@ -169,16 +191,14 @@ class Dispatch:
                 cached = self.completed.lookup(key, fingerprint)
                 if cached is not None:
                     return cached
-                self.completed.reserve(len(self.pending))
             if draining and op not in _METADATA and op not in {"drop_kv_slot", "drop_kv_slots_prefix"}:
                 raise DaemonBusyError("resident worker is draining")
-            if switch:
-                if table.leases or table.tombstones or self.warm - {"default"}:
-                    raise DaemonBusyError("resident worker has an in-flight request or warm non-default slot")
-                if self.mount_epoch == (1 << 64) - 1:
-                    raise OverflowError("worker mount epoch exhausted")
+            if switch and (table.leases or table.tombstones or self.warm - {"default"}):
+                raise DaemonBusyError("resident worker has an in-flight request or warm non-default slot")
             if len(table.leases) >= MAX_PENDING_RPC:
                 raise RetryCapacityError("resident worker queue is full")
+            if key:
+                self.completed.reserve(len(self.pending))
             lease = SlotLease(tuple(slots_for(req)))
             for matches in table.tombstones:
                 lease.cancelled.update(s for s in lease.slots if matches(s))
@@ -200,30 +220,35 @@ class Dispatch:
         else:
             code = 200
         with table.lock:
+            switched = False
             try:
-                if lease.cancelled and result.get("error_kind") != "worker_poisoned":
-                    if op in _FRONTIER and result.get("status") == "frontier_slot_batch":
-                        for lane, outcome in zip(req["requests"], result["outcomes"], strict=True):
-                            if targets := lease.cancelled.intersection(frontier_lane_slots(lane)):
-                                outcome["response"] = poisoned(sorted(targets)[0])
-                    else:
-                        result = poisoned(sorted(lease.cancelled)[0])
+                result = _merge_cancelled(req, result, lease.cancelled)
                 implicit_slots = op in {"drop_kv_slots_prefix", "generate_deflated_siblings",
                                         "verify_causal_fork_swap", "inspect_bf16_forward"}
                 self.refresh_slots(None if switch or implicit_slots else lease.slots)
-                if switch and result.get("status") == "runtime_metadata":
-                    self.mount_epoch += 1
-                    result["mount_epoch"] = self.mount_epoch
+                switched = switch and result.get("status") == "runtime_metadata"
+                if switched:
+                    next_epoch = self.mount_epoch + 1
+                    if next_epoch >= (1 << 64):
+                        raise RuntimeError("mount_epoch exhausted u64")
+                    result = dict(result, mount_epoch=next_epoch)
+                    self.mount_epoch = next_epoch
                     self.metadata = result
                     self.completed.clear()
                     self.last_transition = (key, fingerprint, self.pending[key][1]) if key else None
+                wire = self.completed.encode(code, result)
+                if key:
+                    self.completed.record(key, fingerprint, code, result, wire=wire)
+            except Exception as exc:
+                if switched:
+                    self.engine._worker_poisoned = True
+                    self.engine._worker_poison_reason = f"cannot serialize committed cartridge metadata: {exc}"
+                code, result = self.error(exc)
                 if key:
                     self.completed.record(key, fingerprint, code, result)
-            except Exception as exc:
-                code, result = self.error(exc)
             finally:
                 if key:
-                    del self.pending[key]
+                    self.pending.pop(key, None)
                 table.leases.remove(lease)
                 if switch:
                     table.switching = False
@@ -258,13 +283,7 @@ class Dispatch:
             result = (handle_worker_request(self.engine, dict(req, requests=survivors)) if survivors else
                       {"status": "frontier_slot_batch", "outcomes": [], "actual_max_batch_size": 0,
                        "actual_max_batch_size_by_operation": dict.fromkeys(("prefill", "raw", "constrained"), 0)})
-            outcomes = iter(result["outcomes"])
-            result["outcomes"] = [
-                {"kv_slot": _normalize_kv_slot_id(row.get("kv_slot")), "response": poisoned(sorted(targets)[0])}
-                if (targets := cancelled.intersection(frontier_lane_slots(row))) else next(outcomes)
-                for row in req["requests"]
-            ]
-            return result
+            return _merge_cancelled(req, result, cancelled, survivor_only=True)
         response = handle_worker_request(self.engine, req)
         if op in ("runtime_metadata", "hello"):
             response.update(worker_pid=os.getpid(), mount_epoch=self.mount_epoch)

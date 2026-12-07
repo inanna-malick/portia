@@ -410,11 +410,51 @@ class ColabTunnelPoolParallelRuntimeTests(unittest.TestCase):
         tunnels, _, _, gpu0, _ = self._provisioned(
             assign_settle_timeout_secs=0.0, assign_settle_poll_secs=0.0
         )
+        self.assertIsNotNone(tunnels._atexit_cb)
         gpu0.usage_counts = [1]
         with self.assertRaises(tun.ColabTunnelError) as ctx:
             tunnels.teardown()
         self.assertIn("Active assignments: 1", str(ctx.exception))
         self.assertIn(("stop", "--all"), gpu0.colab_calls)
+        # `atexit` safety net stays armed until `zero_active_verified` succeeds (including unparseable usage).
+        self.assertIsNotNone(tunnels._atexit_cb)
+        with patch.object(tunnels, "_active_assignments", return_value=None):
+            with self.assertRaisesRegex(tun.ColabTunnelError, "teardown unverified"):
+                tunnels.teardown()
+        self.assertIsNone(tunnels._teardown_receipt)
+        self.assertIsNotNone(tunnels._atexit_cb)
+        gpu0.usage_counts = [0]
+        receipt = tunnels.teardown()
+        self.assertIs(receipt["zero_active_verified"], True)
+        self.assertIsNone(tunnels._atexit_cb)
+
+    def test_atexit_lifecycle_exact_session_tokens_killpg_and_reopen_guard(self) -> None:
+        import signal
+
+        self.assertTrue(tun._listing_mentions("name: x-gpu1\nstate: idle\n", "x-gpu1"))
+        self.assertFalse(tun._listing_mentions("name: x-gpu10\nstate: idle\n", "x-gpu1"))
+        self.assertFalse(tun._listing_mentions("name: wsm-l4-2\n", "wsm-l4"))
+        tunnels, _, procs, _, _ = self._provisioned(heartbeat_path=None)
+        self.assertIsNotNone(tunnels._atexit_cb)
+        with patch.object(tun, "probe_local_tunnel_health", return_value={}):
+            tunnels.open_tunnels()
+            first_procs = list(procs)
+            tunnels.open_tunnels()
+            self.assertTrue(all(p.terminations >= 1 for p in first_procs))
+        tunnels.teardown()
+        self.assertIsNone(tunnels._atexit_cb)
+        with self.assertRaises(tun.ColabTunnelError):
+            tunnels.open_tunnels()
+
+        signals_sent: list[tuple[int, int]] = []
+        alive = [True]
+        stubborn = SimpleNamespace(
+            pid=42424, poll=lambda: None if alive[0] else -9,
+            wait=lambda timeout=None: (_ for _ in ()).throw(TimeoutError()) if alive[0] else -9,
+        )
+        with patch.object(tun.os, "killpg", side_effect=lambda pg, s: (signals_sent.append((pg, int(s))), alive.__setitem__(0, s != signal.SIGKILL))):
+            tun._terminate_process(stubborn)
+        self.assertEqual(signals_sent, [(42424, int(signal.SIGTERM)), (42424, int(signal.SIGKILL))])
 
 
 if __name__ == "__main__":

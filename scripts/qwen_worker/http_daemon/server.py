@@ -45,7 +45,7 @@ class QwenHttpDaemon:
                         active_kv_slots=self.dispatch.active_count, non_empty_kv_slots=len(self.dispatch.warm),
                         inflight_requests=self.inflight, blob_store_bytes=self.blob_store.total_bytes,
                         executable_ready=not getattr(self.engine, "_worker_poisoned", False)
-                        and meta["executable_ready"])
+                        and bool(meta.get("executable_ready")))
 
     async def watchdog(self):
         deadlines = [d for d in (self.max_wall_secs, self.idle_shutdown_secs) if d > 0]
@@ -78,7 +78,7 @@ class QwenHttpDaemon:
     def close(self):
         self.request_shutdown()
         self.socket.close()
-        self.dispatch.executor.shutdown()
+        self.dispatch.executor.shutdown(cancel_futures=True)
 
 
 def serve_http_daemon(engine, **kwargs):

@@ -3,40 +3,24 @@ from __future__ import annotations
 
 import codecs
 
+_BaseUtf8Decoder = codecs.getincrementaldecoder("utf-8")
 
-class IncrementalUtf8Decoder:
-    """Stateful incremental UTF-8 decoder over BPE byte pieces (compatible with `codecs.IncrementalDecoder`)."""
 
-    def __init__(self) -> None:
-        self._pending = bytearray()
+class IncrementalUtf8Decoder(_BaseUtf8Decoder):  # type: ignore[valid-type,misc]
+    """Stateful incremental UTF-8 decoder over BPE byte pieces."""
 
-    def push_token_bytes(self, raw_bytes: bytes, *, final: bool = False) -> str:
-        if raw_bytes:
-            self._pending.extend(raw_bytes)
-        if not self._pending:
-            return ""
-        decoded, consumed = codecs.utf_8_decode(bytes(self._pending), "replace", bool(final))
-        if consumed:
-            del self._pending[:consumed]
-        elif final:
-            self._pending.clear()
-        return decoded
+    _pending = property(lambda self: self.buffer)
 
-    def decode(self, raw_bytes: bytes, final: bool = False) -> str:
-        return self.push_token_bytes(raw_bytes, final=final)
+    def __init__(self, errors: str = "replace") -> None:
+        super().__init__(errors)
 
-    def getstate(self) -> tuple[bytes, int]:
-        return (bytes(self._pending), 0)
+    def push_token_bytes(self, raw_bytes: bytes, final: bool = False) -> str:
+        return self.decode(raw_bytes, bool(final))
 
-    def setstate(self, state: tuple[bytes, ...]) -> None:
-        self._pending.clear()
-        if state and state[0]:
-            self._pending.extend(state[0])
+    def flush(self) -> str:
+        return self.decode(b"", True)
 
     def clone(self) -> IncrementalUtf8Decoder:
-        out = IncrementalUtf8Decoder()
-        out._pending.extend(self._pending)
+        out = IncrementalUtf8Decoder(self.errors)
+        out.setstate(self.getstate())
         return out
-
-    def reset(self) -> None:
-        self._pending.clear()
