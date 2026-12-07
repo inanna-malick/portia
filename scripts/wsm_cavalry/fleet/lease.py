@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+import sys
 import threading
 from typing import Any
 
@@ -72,6 +73,7 @@ class ColabWorkerLease:
     gpu_fallback_tiers: Sequence[str] | None = None
     account_id: str = "default"
     keep_warm: bool = False
+    teardown_on_error: bool = True
     reuse_existing: bool = False
     high_mem: bool = False
     colab_bin: Path | str | None = None
@@ -81,8 +83,15 @@ class ColabWorkerLease:
     ssh_stream_threshold_bytes: int = _pkg.SSH_STREAM_THRESHOLD_BYTES
     ssh_max_retries_on_429: int = 3
     ssh_retry_backoff_seconds: float = 1.0
+    use_control_master: bool = False
+    control_tmp_dir: Path | str = "/tmp"
+    ssh_bin: str = "ssh"
+    ssh_control_runner: Callable[..., Any] | None = field(default=None, repr=False, compare=False)
+    warn_logger: Callable[[str], None] | None = field(default=None, repr=False, compare=False)
 
     allocated_gpu_tier: str | None = field(default=None, init=False)
+    _control_socket: Path | None = field(default=None, init=False, repr=False)
+    _outbox_drain_hooks: list[Callable[[], Any]] = field(default_factory=list, init=False, repr=False)
     _active: bool = field(default=False, init=False, repr=False)
     _stopped: bool = field(default=False, init=False, repr=False)
     _atexit_registered: bool = field(default=False, init=False, repr=False)
@@ -244,11 +253,78 @@ class ColabWorkerLease:
 
             raise _pkg.ColabProvisionError(self.session_name, tier_errors)
 
+    def register_outbox_drain_hook(self, hook: Callable[[], Any]) -> None:
+        with self._lock:
+            self._outbox_drain_hooks.append(hook)
+
+    def _warn(self, message: str) -> None:
+        if self.warn_logger is not None:
+            self.warn_logger(message)
+        else:
+            print(message, file=sys.stderr, flush=True)
+
+    def _run_outbox_drain_hooks(self) -> None:
+        with self._lock:
+            hooks = list(self._outbox_drain_hooks)
+        for hook in hooks:
+            try:
+                hook()
+            except Exception as exc:
+                self._warn(f"[WARN] outbox drain hook failed for {self.session_name!r}: {exc}")
+
+    def ensure_control_socket(self) -> Path:
+        with self._lock:
+            if self._control_socket is None:
+                self._control_socket = _pkg.ensure_control_socket_path(
+                    self.session_name, base_tmp_dir=self.control_tmp_dir
+                )
+            return self._control_socket
+
+    def close_control_master(self) -> bool:
+        with self._lock:
+            sock, self._control_socket = self._control_socket, None
+        if sock is None:
+            return False
+        eff_runner = self.ssh_control_runner if self.ssh_control_runner is not None else self.runner
+        return _pkg.close_ssh_control_master(
+            sock, ssh_bin=self.ssh_bin, env=self.build_env(), runner=eff_runner
+        )
+
+    def mux_ssh_argv(
+        self,
+        remote_argv: Sequence[str],
+        *,
+        stdin_file: Path | None = None,
+        stdout_file: Path | None = None,
+        timeout: float | None = 1800.0,
+        check: bool = True,
+    ) -> _pkg.CommandResult:
+        if not remote_argv:
+            raise ValueError("mux_ssh_argv requires a non-empty command argv")
+        sock = self.ensure_control_socket()
+        argv = [
+            self.ssh_bin,
+            *_pkg.build_ssh_mux_options(self, control_socket=sock, master_mode="auto"),
+            "root@localhost",
+            "--",
+            _pkg.shlex.join(str(a) for a in remote_argv),
+        ]
+        env = self.build_env()
+        exec_fn = self.runner or _pkg._default_subprocess_runner
+        res = _pkg._invoke_runner(exec_fn, argv, env, timeout, stdin_file=stdin_file, stdout_file=stdout_file)
+        if check and res.returncode != 0:
+            raise _pkg.ColabCommandError(
+                argv, res.returncode, res.stdout, res.stderr, session_name=self.session_name
+            )
+        return res
+
     def stop(self, *, force: bool = False, suppress_errors: bool = False, timeout: float | None = 120.0) -> bool:
         """Release the Colab VM unless `keep_warm=True` (unless `force=True`). Idempotent."""
         with self._lock:
             if self.keep_warm and not force:
+                self.close_control_master()
                 return False
+            self.close_control_master()
             if self._stopped or not self._active:
                 self._unregister_atexit_guard()
                 return False
@@ -340,6 +416,8 @@ class ColabWorkerLease:
     ) -> _pkg.CommandResult:
         if not remote_argv:
             raise ValueError("ssh_argv requires a non-empty command argv (interactive `colab ssh` is forbidden)")
+        if self.use_control_master:
+            return self.mux_ssh_argv(remote_argv, stdin_file=stdin_file, stdout_file=stdout_file, timeout=timeout)
         attempt = 0
         while True:
             res = self.run_colab(
@@ -394,5 +472,14 @@ class ColabWorkerLease:
         return self.provision()
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        self._run_outbox_drain_hooks()
+        if exc_type is not None and (self.keep_warm or not self.teardown_on_error):
+            self.close_control_master()
+            self._unregister_atexit_guard()
+            self._warn(
+                f"[WARN] Host exception ({exc_type.__name__}: {exc}); preserving live Colab "
+                f"session_name={self.session_name!r} for inspection/reattach."
+            )
+            return False
         self.stop(suppress_errors=(exc_type is not None))
         return False

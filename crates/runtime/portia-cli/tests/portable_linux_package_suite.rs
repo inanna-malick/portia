@@ -132,6 +132,19 @@ fn build_pair(dir: &Path, code: &str, link: &[&str]) {
             .unwrap(),
     );
     fs::copy(dir.join(FILES[0]), dir.join(FILES[1])).unwrap();
+    fs::write(
+        dir.join("static_stub.s"),
+        ".globl _start\n_start:\n    mov $60, %eax\n    xor %edi, %edi\n    syscall\n",
+    )
+    .unwrap();
+    success(
+        Command::new("cc")
+            .current_dir(dir)
+            .args(["-nostdlib", "-static", "static_stub.s", "-o", "pueue"])
+            .output()
+            .unwrap(),
+    );
+    fs::copy(dir.join("pueue"), dir.join("pueued")).unwrap();
 }
 
 fn generation(out: &Path) -> [Vec<u8>; 3] {

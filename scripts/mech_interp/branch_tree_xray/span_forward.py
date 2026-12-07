@@ -301,7 +301,7 @@ def _run_token_sliced_mlp_fallback(
         if output_hidden_states:
             kw["output_hidden_states"] = True
         if logits_to_keep is not None:
-            kw["logits_to_keep"] = logits_to_keep
+            kw.update(_pkg.logits_to_keep_kwargs(model, int(logits_to_keep)))
         if inputs_embeds is not None:
             return model(inputs_embeds=inputs_embeds, **kw)
         return model(input_ids=input_ids, **kw)
@@ -339,7 +339,7 @@ def _run_token_sliced_mlp_fallback(
         if output_hidden_states:
             kw_f["output_hidden_states"] = True
         if logits_to_keep is not None:
-            kw_f["logits_to_keep"] = logits_to_keep
+            kw_f.update(_pkg.logits_to_keep_kwargs(model, int(logits_to_keep)))
         if inputs_embeds is not None:
             out = model(inputs_embeds=inputs_embeds, **kw_f)
         else:

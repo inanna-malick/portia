@@ -52,6 +52,10 @@ from mech_interp.model_hooks import (
     _get_norm_multiplier,
     _get_unembedding_and_final_norm,
     _unwrap_language_model,
+    logits_to_keep_kwargs,
+    model_supports_logits_to_keep,
+    select_last_token_logits,
+    slice_sequence_to_pos,
 )
 
 from .attribution import run_atp_and_deltanet_xray, run_repeated_turn_deltanet_and_gqa_xray

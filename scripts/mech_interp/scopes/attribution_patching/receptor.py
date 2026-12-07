@@ -260,7 +260,12 @@ def attribute_upstream_to_neuron_receptor(
 
             handles.append(scorer.final_norm_mod.register_forward_pre_hook(_final_pre))
 
-        out = scorer.model(input_ids=ids_trunc, output_hidden_states=True, use_cache=False)
+        out = scorer.model(
+            input_ids=ids_trunc,
+            output_hidden_states=True,
+            use_cache=False,
+            **_pkg.logits_to_keep_kwargs(scorer.model, 1),
+        )
     finally:
         for h in handles:
             h.remove()
@@ -357,7 +362,7 @@ def attribute_upstream_to_neuron_receptor(
                 h_f_list.append(
                     scorer.layers[l_idx].mlp.register_forward_pre_hook(make_f_pre(l_idx))
                 )
-            scorer.model(input_ids=ids_f, use_cache=False)
+            scorer.model(input_ids=ids_f, use_cache=False, **_pkg.logits_to_keep_kwargs(scorer.model, 1))
         finally:
             for h in h_f_list:
                 h.remove()

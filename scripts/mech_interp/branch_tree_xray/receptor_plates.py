@@ -113,6 +113,8 @@ def render_neuron_atp_and_multitoken_patchscopes_card(
         else fail_tok_spans
     )
 
+    ltk_kw = _pkg.logits_to_keep_kwargs(model, 1)
+
     def _prefill_history_no_grad(
         mounter: CartridgeBankMounter,
         arm_manifest: Optional[Dict[str, Any]],
@@ -129,7 +131,7 @@ def render_neuron_atp_and_multitoken_patchscopes_card(
                     input_ids=_pkg.torch.tensor([seg_ids], device=device),
                     cache=past_h,
                     use_cache=True,
-                    logits_to_keep=1,
+                    **ltk_kw,
                 )
                 if seg_i == 0 and getattr(out_h, "cache", None) is None:
                     return None, False
@@ -175,13 +177,15 @@ def render_neuron_atp_and_multitoken_patchscopes_card(
             if cache_ok and tok_spans:
                 _pkg._mount_bank_grad_safe(mounter, arm_manifest, tok_spans[-1][0], None)
                 cur_ids = _pkg.torch.tensor([tok_spans[-1][2]], device=device)
-                logits = model(input_ids=cur_ids, cache=past_h, use_cache=True, logits_to_keep=1).logits[0, -1].float()
+                out_cur = model(input_ids=cur_ids, cache=past_h, use_cache=True, **ltk_kw)
+                logits = _pkg.select_last_token_logits(out_cur.logits)[0].float()
             else:
                 all_ids_f = [tid for _, _, s_ids in tok_spans for tid in s_ids]
                 full_ids_t = _pkg.torch.tensor([all_ids_f], device=device)
-                logits = _pkg._run_token_sliced_mlp_fallback(
+                out_cur = _pkg._run_token_sliced_mlp_fallback(
                     model, mounter, arm_manifest, tok_spans, input_ids=full_ids_t, logits_to_keep=1
-                ).logits[0, -1].float()
+                )
+                logits = _pkg.select_last_token_logits(out_cur.logits)[0].float()
             metric = logits[pos_tok_id] - logits[neg_tok_id]
             metric.backward()
         finally:
@@ -227,7 +231,7 @@ def render_neuron_atp_and_multitoken_patchscopes_card(
                 if cache_ok and tok_spans:
                     _pkg._mount_bank_grad_safe(mounter, arm_manifest, tok_spans[-1][0], None)
                     cur_ids = _pkg.torch.tensor([tok_spans[-1][2]], device=device)
-                    model(input_ids=cur_ids, cache=past_h, use_cache=True, logits_to_keep=1)
+                    model(input_ids=cur_ids, cache=past_h, use_cache=True, **ltk_kw)
                 else:
                     all_ids_c = [tid for _, _, s_ids in tok_spans for tid in s_ids]
                     full_ids_c = _pkg.torch.tensor([all_ids_c], device=device)

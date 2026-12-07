@@ -32,6 +32,10 @@ from .activations import (
     probe_turn_close_token_id,
     compute_dual_gram_readout,
     load_qwen_for_mech_interp,
+    logits_to_keep_kwargs,
+    model_supports_logits_to_keep,
+    select_last_token_logits,
+    slice_sequence_to_pos,
 )
 
 from .validation import (

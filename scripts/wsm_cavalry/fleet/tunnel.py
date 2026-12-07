@@ -14,12 +14,13 @@ import atexit
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
-import json, os, re, shlex, signal, subprocess, threading, time, urllib.request
+import json, os, re, signal, subprocess, sys, threading, time, urllib.request
 from pathlib import Path
 from typing import Any
 
 from .commands import (
-    MAX_CONCURRENT_COLAB_SESSIONS, ColabCavalryError, CommandRunner, SingleAccountPolicyError, normalize_gpu_tier,
+    MAX_CONCURRENT_COLAB_SESSIONS, ColabCavalryError, CommandRunner, SingleAccountPolicyError,
+    build_ssh_mux_options, close_ssh_control_master, ensure_control_socket_path, normalize_gpu_tier,
 )
 from .lease import ColabAccountSlot, ColabWorkerLease
 from .pool import ColabCavalryPool
@@ -59,40 +60,26 @@ class TunnelledWorkerEndpoint:
         ):
             object.__setattr__(self, name, value)
 
-def tunnel_session_names(
-    count: int = MAX_CONCURRENT_COLAB_SESSIONS, prefix: str = "portia-inkling"
-) -> tuple[str, ...]:
+def tunnel_session_names(count: int = MAX_CONCURRENT_COLAB_SESSIONS, prefix: str = "portia-inkling") -> tuple[str, ...]:
     n = int(count)
     if not 1 <= n <= MAX_CONCURRENT_COLAB_SESSIONS:
-        raise SingleAccountPolicyError(
-            f"tunnel_session_names count must lie in 1..={MAX_CONCURRENT_COLAB_SESSIONS}, got {n}"
-        )
+        raise SingleAccountPolicyError(f"tunnel_session_names count must lie in 1..={MAX_CONCURRENT_COLAB_SESSIONS}, got {n}")
     if not (stem := str(prefix).strip().rstrip("-")):
         raise ValueError("tunnel_session_names prefix must be non-empty")
     return tuple(f"{stem}-gpu{idx}" for idx in range(n))
 
-def build_ssh_proxy_command(lease: ColabWorkerLease) -> str:
-    return shlex.join(lease.build_argv("ssh", "--proxy-mode", "-s", lease.session_name))
-
 def build_ssh_tunnel_argv(
-    lease: ColabWorkerLease, *, local_port: int,
-    remote_port: int = DEFAULT_TUNNEL_REMOTE_PORT, ssh_bin: str = "ssh",
+    lease: ColabWorkerLease, *, local_port: int, remote_port: int = DEFAULT_TUNNEL_REMOTE_PORT,
+    ssh_bin: str = "ssh", control_socket: str | Path | None = None,
 ) -> list[str]:
-    return [
-        str(ssh_bin), "-N", "-L", f"{int(local_port)}:127.0.0.1:{int(remote_port)}",
-        "-o", "ExitOnForwardFailure=yes", "-o", "BatchMode=yes",
-        "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
-        "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
-        "-o", f"ProxyCommand={build_ssh_proxy_command(lease)}", "root@localhost",
-    ]
+    mux = build_ssh_mux_options(lease, control_socket=control_socket, master_mode="master")
+    return [str(ssh_bin), "-N", "-L", f"{int(local_port)}:127.0.0.1:{int(remote_port)}", "-o", "ExitOnForwardFailure=yes", *mux, "root@localhost"]
 
 def parse_active_assignments_count(usage_output: str) -> int | None:
-    match = _ACTIVE_ASSIGNMENTS_RE.search(usage_output or "")
-    return int(match.group(1)) if match is not None else None
+    return int(m.group(1)) if (m := _ACTIVE_ASSIGNMENTS_RE.search(usage_output or "")) is not None else None
 
 def _listing_mentions(listing_text: str, session_name: str) -> bool:
-    name = str(session_name).strip()
-    return bool(name) and re.search(rf"(?<![A-Za-z0-9_.-]){re.escape(name)}(?![A-Za-z0-9_.-])", listing_text or "") is not None
+    return bool(name := str(session_name).strip()) and re.search(rf"(?<![A-Za-z0-9_.-]){re.escape(name)}(?![A-Za-z0-9_.-])", listing_text or "") is not None
 
 def is_transient_assign_error(exc: BaseException) -> bool:
     parts = [str(exc), str(getattr(exc, "stderr", "")), str(getattr(exc, "stdout", ""))]
@@ -153,34 +140,25 @@ def _terminate_process(proc: Any) -> None:
     except Exception:
         pass
 
-def probe_local_tunnel_health(
-    local_port: int, *, host: str = "127.0.0.1", health_path: str = "/health", timeout: float = 1.5
-) -> dict[str, Any] | None:
+def probe_local_tunnel_health(local_port: int, *, host: str = "127.0.0.1", health_path: str = "/health", timeout: float = 1.5) -> dict[str, Any] | None:
     return _http_json(_forward_url(local_port, health_path, host), timeout=timeout)
 
-def post_tunnel_heartbeat(
-    local_port: int, *, host: str = "127.0.0.1", heartbeat_path: str = "/lease/heartbeat", timeout: float = 3.0
-) -> bool:
+def post_tunnel_heartbeat(local_port: int, *, host: str = "127.0.0.1", heartbeat_path: str = "/lease/heartbeat", timeout: float = 3.0) -> bool:
     return bool(_http_json(_forward_url(local_port, heartbeat_path, host), data=b"{}", timeout=timeout))
 
 def build_remote_daemon_argv(
     *, backend_name: str = "inkling", scale_tag: str = "gpu_worker", model_id: str = "",
-    remote_root: str = "/content/portia_wind_tunnel",
-    extra_worker_args: Sequence[str] = (), extra_env: Mapping[str, str] | None = None,
+    remote_root: str = "/content/portia_wind_tunnel", extra_worker_args: Sequence[str] = (),
+    extra_env: Mapping[str, str] | None = None,
 ) -> list[str]:
-    root = str(remote_root).rstrip("/") or "/content/portia_wind_tunnel"
-    tag = str(scale_tag).strip() or "gpu_worker"
+    root, tag = str(remote_root).rstrip("/") or "/content/portia_wind_tunnel", str(scale_tag).strip() or "gpu_worker"
     wrapper = ["env", f"PYTHONPATH={root}/py_overlay:{root}/scripts", f"PORTIA_SCRIPTS_DIR={root}/scripts"]
     if not extra_worker_args and not extra_env:
-        return wrapper + [
-            "python3", "-u", "-m", "wsm_cavalry.wind_tunnel", "daemons", "start",
-            "--backend", str(backend_name), "--local", "--workspace-root", root, "--models", tag,
-        ]
+        return wrapper + ["python3", "-u", "-m", "wsm_cavalry.wind_tunnel", "daemons", "start", "--backend", str(backend_name), "--local", "--workspace-root", root, "--models", tag]
     snippet = (
         "from wsm_cavalry.wind_tunnel.core import WORKER_BACKENDS, DaemonSupervisor\n"
         f"sup = DaemonSupervisor({root!r}, backend=WORKER_BACKENDS[{str(backend_name)!r}])\n"
-        f"print(sup.ensure_daemon({tag!r}, {str(model_id)!r}, "
-        f"extra_args={[str(a) for a in extra_worker_args]!r}, extra_env={dict(extra_env or {})!r}))\n"
+        f"print(sup.ensure_daemon({tag!r}, {str(model_id)!r}, extra_args={[str(a) for a in extra_worker_args]!r}, extra_env={dict(extra_env or {})!r}))\n"
     )
     return wrapper + ["python3", "-u", "-c", snippet]
 
@@ -193,27 +171,34 @@ class ColabTunnelPool:
         remote_port: int = DEFAULT_TUNNEL_REMOTE_PORT, health_path: str = "/health",
         heartbeat_path: str | None = "/lease/heartbeat", heartbeat_interval_secs: float = 30.0,
         assign_settle_timeout_secs: float = 75.0, assign_settle_poll_secs: float = 5.0, ssh_bin: str = "ssh",
-        popen_factory: Callable[..., Any] | None = None,
+        popen_factory: Callable[..., Any] | None = None, teardown_on_error: bool = True,
+        control_tmp_dir: str | Path = "/tmp", ssh_control_runner: Callable[..., Any] | None = None,
+        warn_logger: Callable[[str], None] | None = None,
     ) -> None:
         for lease in pool.leases:
             if lease.high_mem:
                 raise ValueError(f"ColabTunnelPool forbids high_mem=True on session {lease.session_name!r}")
             lease.base_env = {**DEFAULT_COLAB_ASSIGN_ENV, **dict(lease.base_env or {})}
+            lease.control_tmp_dir, lease.ssh_bin = Path(control_tmp_dir), str(ssh_bin)
+            lease.teardown_on_error = bool(teardown_on_error)
+            if ssh_control_runner is not None:
+                lease.ssh_control_runner = ssh_control_runner
         pool._provision_parallelism = 1
         self._pool, self.base_local_port, self.remote_port = pool, int(base_local_port), int(remote_port)
-        self.health_path = str(health_path) or "/health"
-        self.heartbeat_path = str(heartbeat_path) if heartbeat_path else None
+        self.health_path, self.heartbeat_path = str(health_path) or "/health", (str(heartbeat_path) if heartbeat_path else None)
         self.heartbeat_interval_secs = float(heartbeat_interval_secs)
         self.assign_settle_timeout_secs, self.assign_settle_poll_secs = float(assign_settle_timeout_secs), float(assign_settle_poll_secs)
         self.ssh_bin, self._popen_factory = str(ssh_bin), popen_factory
+        self.teardown_on_error, self.control_tmp_dir = bool(teardown_on_error), Path(control_tmp_dir)
+        self._ssh_control_runner, self._warn_logger = ssh_control_runner, warn_logger
         self._lock = threading.RLock()
         self._tunnel_procs: dict[str, Any] = {}
+        self._control_sockets: dict[str, Path] = {}
+        self._outbox_drain_hooks: list[Callable[[], Any]] = []
         self._endpoints: tuple[TunnelledWorkerEndpoint, ...] = ()
-        self._hb_stop = threading.Event()
-        self._hb_thread: threading.Thread | None = None
+        self._hb_stop, self._hb_thread = threading.Event(), None
         self._atexit_cb: Callable[[], None] | None = None
-        self._provisioned = False
-        self._teardown_receipt: dict[str, Any] | None = None
+        self._provisioned, self._teardown_receipt = False, None
 
     @classmethod
     def from_single_account(
@@ -222,47 +207,87 @@ class ColabTunnelPool:
         gpu_tiers: Sequence[str] = DEFAULT_TUNNEL_GPU_TIERS, base_local_port: int = DEFAULT_TUNNEL_BASE_LOCAL_PORT,
         remote_port: int = DEFAULT_TUNNEL_REMOTE_PORT, health_path: str = "/health",
         heartbeat_path: str | None = "/lease/heartbeat", heartbeat_interval_secs: float = 30.0,
-        reuse_existing: bool = False, keep_warm: bool = False, adc_credentials_path: str | Path | None = None,
-        colab_bin: str | Path | None = None, base_env: Mapping[str, str] | None = None,
-        runner: CommandRunner | None = None, ssh_bin: str = "ssh", popen_factory: Callable[..., Any] | None = None,
+        reuse_existing: bool = False, keep_warm: bool = False, teardown_on_error: bool = True,
+        adc_credentials_path: str | Path | None = None, colab_bin: str | Path | None = None,
+        base_env: Mapping[str, str] | None = None, runner: CommandRunner | None = None,
+        ssh_bin: str = "ssh", popen_factory: Callable[..., Any] | None = None,
+        control_tmp_dir: str | Path = "/tmp", ssh_control_runner: Callable[..., Any] | None = None,
+        warn_logger: Callable[[str], None] | None = None,
     ) -> ColabTunnelPool:
-        eff_names = tuple(session_names) if session_names is not None else tunnel_session_names(
-            max_concurrent_sessions, prefix=session_prefix
-        )
-        slot = ColabAccountSlot(
-            adc_credentials_path=adc_credentials_path, max_concurrent_sessions=len(eff_names),
-            gpu_tiers=tuple(gpu_tiers), session_names=eff_names, high_mem=False,
+        eff_names = tuple(session_names) if session_names is not None else tunnel_session_names(max_concurrent_sessions, prefix=session_prefix)
+        slot = ColabAccountSlot(adc_credentials_path=adc_credentials_path, max_concurrent_sessions=len(eff_names), gpu_tiers=tuple(gpu_tiers), session_names=eff_names, high_mem=False)
+        cavalry = ColabCavalryPool.from_single_account(
+            slot, state_root=state_root, keep_warm=keep_warm, reuse_existing=reuse_existing,
+            colab_bin=colab_bin, base_env={**DEFAULT_COLAB_ASSIGN_ENV, **dict(base_env or {})}, runner=runner,
         )
         return cls(
-            ColabCavalryPool.from_single_account(
-                slot, state_root=state_root, keep_warm=keep_warm, reuse_existing=reuse_existing,
-                colab_bin=colab_bin, base_env={**DEFAULT_COLAB_ASSIGN_ENV, **dict(base_env or {})}, runner=runner,
-            ),
-            base_local_port=base_local_port, remote_port=remote_port, health_path=health_path,
-            heartbeat_path=heartbeat_path, heartbeat_interval_secs=heartbeat_interval_secs,
-            ssh_bin=ssh_bin, popen_factory=popen_factory,
+            cavalry, base_local_port=base_local_port, remote_port=remote_port, health_path=health_path,
+            heartbeat_path=heartbeat_path, heartbeat_interval_secs=heartbeat_interval_secs, ssh_bin=ssh_bin,
+            popen_factory=popen_factory, teardown_on_error=teardown_on_error, control_tmp_dir=control_tmp_dir,
+            ssh_control_runner=ssh_control_runner, warn_logger=warn_logger,
         )
 
     @property
-    def pool(self) -> ColabCavalryPool:
-        return self._pool
+    def pool(self) -> ColabCavalryPool: return self._pool
 
     @property
-    def leases(self) -> tuple[ColabWorkerLease, ...]:
-        return self._pool.leases
+    def leases(self) -> tuple[ColabWorkerLease, ...]: return self._pool.leases
 
     @property
     def endpoints(self) -> tuple[TunnelledWorkerEndpoint, ...]:
         with self._lock:
             return self._endpoints
 
-    def local_port_for_index(self, index: int) -> int:
-        return self.base_local_port + int(index)
+    def local_port_for_index(self, index: int) -> int: return self.base_local_port + int(index)
+
+    def register_outbox_drain_hook(self, hook: Callable[[], Any]) -> None:
+        with self._lock:
+            self._outbox_drain_hooks.append(hook)
+
+    def _lease_control_socket(self, lease: Any) -> Path:
+        ensure_fn = getattr(lease, "ensure_control_socket", None)
+        return ensure_fn() if callable(ensure_fn) else ensure_control_socket_path(lease.session_name, base_tmp_dir=self.control_tmp_dir)
+
+    def control_socket_for(self, session_name: str) -> Path:
+        with self._lock:
+            if (sock := self._control_sockets.get(session_name)) is None:
+                lease = next((ln for ln in self.leases if ln.session_name == session_name), None)
+                sock = self._lease_control_socket(lease) if lease is not None else ensure_control_socket_path(session_name, base_tmp_dir=self.control_tmp_dir)
+                self._control_sockets[session_name] = sock
+            return sock
+
+    def _warn(self, message: str) -> None:
+        (self._warn_logger(message) if self._warn_logger is not None else print(message, file=sys.stderr, flush=True))
+
+    def _drain_outboxes(self) -> None:
+        with self._lock:
+            hooks = list(self._outbox_drain_hooks)
+        for hook in hooks:
+            try:
+                hook()
+            except Exception as exc:
+                self._warn(f"[WARN] outbox drain hook failed: {exc}")
+        for lease in self.leases:
+            if callable(drain_fn := getattr(lease, "_run_outbox_drain_hooks", None)):
+                drain_fn()
+
+    def _close_control_sockets(self, sockets: Mapping[str, Path]) -> list[str]:
+        by_name = {ln.session_name: ln for ln in self.leases}
+        for sname, sock in sorted(dict(sockets).items()):
+            lease = by_name.get(sname)
+            if lease is not None and getattr(lease, "_control_socket", None) == sock:
+                lease._control_socket = None
+            if self._popen_factory is None or self._ssh_control_runner is not None:
+                close_ssh_control_master(sock, ssh_bin=self.ssh_bin, env=lease.build_env() if lease else None, runner=self._ssh_control_runner)
+        return sorted(dict(sockets))
+
+    def _any_keep_warm(self) -> bool:
+        return any(bool(getattr(ln, "keep_warm", False)) for ln in self.leases)
 
     def _ensure_atexit_registered(self) -> None:
         with self._lock:
             if self._atexit_cb is None:
-                self._atexit_cb = lambda: self.teardown(suppress_errors=True)  # noqa: E731
+                self._atexit_cb = (lambda: self.close_local_only()) if self._any_keep_warm() else (lambda: self.teardown(suppress_errors=True))  # noqa: E731
                 atexit.register(self._atexit_cb)
 
     def _unregister_atexit(self) -> None:
@@ -404,26 +429,17 @@ class ColabTunnelPool:
         self._for_each_lease(lambda lease: lease.ssh_argv(argv, timeout=timeout))
 
     def _spawn_tunnel(self, argv: Sequence[str], lease: ColabWorkerLease) -> Any:
-        factory = self._popen_factory or subprocess.Popen
-        return factory(
+        return (self._popen_factory or subprocess.Popen)(
             list(argv), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL, env=lease.build_env(), shell=False, start_new_session=True,
         )
 
-    def _await_tunnel_ready(
-        self, endpoint: TunnelledWorkerEndpoint, proc: Any, *, deadline: float, poll_interval: float
-    ) -> None:
+    def _await_tunnel_ready(self, endpoint: TunnelledWorkerEndpoint, proc: Any, *, deadline: float, poll_interval: float) -> None:
         while probe_local_tunnel_health(endpoint.local_port, health_path=self.health_path) is None:
             if proc is not None and proc.poll() is not None:
-                raise ColabTunnelError(
-                    f"OpenSSH tunnel for {endpoint.session_name!r} exited (rc={proc.returncode}) before "
-                    f"{self.health_path} on 127.0.0.1:{endpoint.local_port} became ready"
-                )
+                raise ColabTunnelError(f"OpenSSH tunnel for {endpoint.session_name!r} exited (rc={proc.returncode}) before {self.health_path} on 127.0.0.1:{endpoint.local_port} became ready")
             if time.monotonic() >= deadline:
-                raise ColabTunnelError(
-                    f"Timed out waiting for {self.health_path} on 127.0.0.1:{endpoint.local_port} "
-                    f"({endpoint.session_name!r} OpenSSH `-L` forward)"
-                )
+                raise ColabTunnelError(f"Timed out waiting for {self.health_path} on 127.0.0.1:{endpoint.local_port} ({endpoint.session_name!r} OpenSSH `-L` forward)")
             time.sleep(max(0.01, float(poll_interval)))
 
     @staticmethod
@@ -437,33 +453,35 @@ class ColabTunnelPool:
             if self._teardown_receipt is not None:
                 raise ColabTunnelError("Cannot open OpenSSH tunnels on an already torn-down ColabTunnelPool")
             stale_procs, self._tunnel_procs = dict(self._tunnel_procs), {}
+            stale_socks, self._control_sockets = dict(self._control_sockets), {}
             if stale_procs:
                 self._endpoints = ()
             self._ensure_atexit_registered()
-        if stale_procs:
+        if stale_procs or stale_socks:
             self._stop_heartbeats()
+            self._close_control_sockets(stale_socks)
             self._kill_tunnels(stale_procs)
-        endpoints: list[TunnelledWorkerEndpoint] = []
-        procs: dict[str, Any] = {}
+        endpoints, procs, socks = [], {}, {}
         try:
             for index, lease in enumerate(self._pool.leases):
                 local_port = self.local_port_for_index(index)
-                argv = build_ssh_tunnel_argv(lease, local_port=local_port, remote_port=self.remote_port, ssh_bin=self.ssh_bin)
+                sock = socks[lease.session_name] = self._lease_control_socket(lease)
+                argv = build_ssh_tunnel_argv(lease, local_port=local_port, remote_port=self.remote_port, ssh_bin=self.ssh_bin, control_socket=sock)
                 procs[lease.session_name] = self._spawn_tunnel(argv, lease)
-                endpoints.append(TunnelledWorkerEndpoint(
-                    session_name=lease.session_name, local_port=local_port, remote_port=self.remote_port,
-                    allocated_gpu_tier=lease.allocated_gpu_tier or lease.candidate_gpu_tiers[0],
-                ))
+                endpoints.append(TunnelledWorkerEndpoint(session_name=lease.session_name, local_port=local_port, remote_port=self.remote_port, allocated_gpu_tier=lease.allocated_gpu_tier or lease.candidate_gpu_tiers[0]))
             deadline = time.monotonic() + max(0.0, float(ready_timeout))
             for endpoint in endpoints:
                 self._await_tunnel_ready(endpoint, procs[endpoint.session_name], deadline=deadline, poll_interval=float(poll_interval))
         except BaseException:
+            self._close_control_sockets(socks)
             self._kill_tunnels(procs)
             raise
         with self._lock:
             displaced, self._tunnel_procs = dict(self._tunnel_procs), procs
+            displaced_socks, self._control_sockets = dict(self._control_sockets), socks
             self._endpoints = tuple(endpoints)
-        if displaced:
+        if displaced or displaced_socks:
+            self._close_control_sockets(displaced_socks)
             self._kill_tunnels(displaced)
         self._start_heartbeats()
         return tuple(endpoints)
@@ -471,10 +489,7 @@ class ColabTunnelPool:
     def send_heartbeats_once(self, *, timeout: float = 5.0) -> dict[str, bool]:
         if self.heartbeat_path is None:
             return {}
-        return {
-            ep.session_name: post_tunnel_heartbeat(ep.local_port, heartbeat_path=self.heartbeat_path, timeout=timeout)
-            for ep in self.endpoints
-        }
+        return {ep.session_name: post_tunnel_heartbeat(ep.local_port, heartbeat_path=self.heartbeat_path, timeout=timeout) for ep in self.endpoints}
 
     def _heartbeat_loop(self) -> None:
         while not self._hb_stop.wait(max(0.05, self.heartbeat_interval_secs)):
@@ -499,19 +514,40 @@ class ColabTunnelPool:
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=_TERM_GRACE_SECS)
 
-    def teardown(self, *, suppress_errors: bool = False, verify_zero_active: bool = True) -> dict[str, Any]:
+    def close_local_only(self, *, stop_cold_leases: bool = False) -> dict[str, Any]:
+        with self._lock:
+            procs, self._tunnel_procs = dict(self._tunnel_procs), {}
+            socks, self._control_sockets = dict(self._control_sockets), {}
+            self._endpoints = ()
+        self._stop_heartbeats()
+        closed_set, killed = set(self._close_control_sockets(socks)), self._kill_tunnels(procs)
+        stopped = self._pool.stop_all(force=False, suppress_errors=True) if stop_cold_leases else []
+        preserved: list[str] = []
+        for ln in self.leases:
+            if ln.session_name not in stopped:
+                preserved.append(ln.session_name)
+                if callable(close_mux := getattr(ln, "close_control_master", None)) and close_mux():
+                    closed_set.add(ln.session_name)
+                if callable(unreg := getattr(ln, "_unregister_atexit_guard", None)):
+                    unreg()
+        self._unregister_atexit()
+        return {"terminated_tunnels": killed, "closed_control_sockets": sorted(closed_set), "preserved_sessions": preserved, "stopped_sessions": stopped}
+
+    def teardown(self, *, force: bool = True, suppress_errors: bool = False, verify_zero_active: bool = True) -> dict[str, Any]:
+        self._drain_outboxes()
+        if not force and self._any_keep_warm():
+            return self.close_local_only(stop_cold_leases=True)
         with self._lock:
             if self._teardown_receipt is not None:
                 return dict(self._teardown_receipt)
             procs, self._tunnel_procs = dict(self._tunnel_procs), {}
+            socks, self._control_sockets = dict(self._control_sockets), {}
             self._endpoints = ()
         self._stop_heartbeats()
-        errors: list[str] = []
-        receipt: dict[str, Any] = {
-            "hourly_rate": "0.00/hr", "terminated_tunnels": self._kill_tunnels(procs), "stopped_sessions": [],
-        }
+        errors, closed_socks = [], self._close_control_sockets(socks)
+        receipt: dict[str, Any] = {"hourly_rate": "0.00/hr", "terminated_tunnels": self._kill_tunnels(procs), "closed_control_sockets": closed_socks, "stopped_sessions": []}
         try:
-            receipt["stopped_sessions"] = self._pool.stop_all(force=True, suppress_errors=True)
+            receipt["stopped_sessions"] = self._pool.stop_all(force=bool(force), suppress_errors=True)
         except Exception as exc:
             errors.append(f"stop_all failed: {exc}")
         probe, active = self._pool.leases[0], None
@@ -520,9 +556,7 @@ class ColabTunnelPool:
             if verify_zero_active and active:
                 active = self.reconcile_backend_assignments(expected_active=0)
             listing = self._session_listing(probe)
-            receipt["remaining_sessions"] = [
-                ln.session_name for ln in self._pool.leases if _listing_mentions(listing, ln.session_name)
-            ]
+            receipt["remaining_sessions"] = [ln.session_name for ln in self._pool.leases if _listing_mentions(listing, ln.session_name)]
         except Exception as exc:
             errors.append(str(exc))
             receipt.setdefault("remaining_sessions", [])
@@ -544,10 +578,19 @@ class ColabTunnelPool:
                 self._unregister_atexit()
         return receipt
 
+    def teardown_all(self, *, suppress_errors: bool = False, verify_zero_active: bool = True) -> dict[str, Any]:
+        return self.teardown(force=True, suppress_errors=suppress_errors, verify_zero_active=verify_zero_active)
+
     def __enter__(self) -> ColabTunnelPool:
         self.provision_all()
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
-        self.teardown(suppress_errors=(exc_type is not None))
+        self._drain_outboxes()
+        if self._any_keep_warm() or (exc_type is not None and not self.teardown_on_error):
+            local_rec = self.close_local_only(stop_cold_leases=(exc_type is None or self.teardown_on_error))
+            if exc_type is not None:
+                self._warn(f"[WARN] Host exception ({exc_type.__name__}: {exc}); preserving live Colab session_name={local_rec['preserved_sessions']} for inspection/reattach.")
+            return False
+        self.teardown(force=True, suppress_errors=(exc_type is not None))
         return False

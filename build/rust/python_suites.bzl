@@ -146,4 +146,9 @@ PYTHON_SUITES = {
         deps = _COMMON + [":cavalry_modules", ":stage_forward_modules", ":wheelhouse_overlay"],
         files = ["scripts/package_portable_linux_bins.sh"],
     ),
+    "wsm_cavalry": dict(
+        modules = ["wsm_cavalry/test_*.py"],
+        deps = _COMMON + [":cavalry_modules", ":wheelhouse_overlay"],
+        files = ["scripts/package_portable_linux_bins.sh"],
+    ),
 }

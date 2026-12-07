@@ -45,6 +45,7 @@ def _capture_cursor_pre_mlp_states(
             cleanup.callback(layers[n_layers - 1].register_forward_hook(_cap_out).remove)
         past = None
         active = None
+        ltk_kw = _pkg.logits_to_keep_kwargs(model, 1)
         for req_bank, _, ids in token_spans:
             bank = _pkg._analysis_bank(req_bank, manifest)
             if manifest and bank != active:
@@ -54,7 +55,7 @@ def _capture_cursor_pre_mlp_states(
                 input_ids=_pkg.torch.tensor([ids], device=device),
                 cache=past,
                 use_cache=True,
-                logits_to_keep=1,
+                **ltk_kw,
             )
             past = out.cache
 
@@ -310,6 +311,7 @@ def _compute_branch_forward_and_span_atp(
             cleanup.callback(blk.register_forward_hook(capture_tail(li)).remove)
         past = None
         active = None
+        ltk_kw = _pkg.logits_to_keep_kwargs(model, 1)
         for req_bank, _role, ids in token_spans:
             bank = _analysis_bank(req_bank, manifest)
             if manifest and bank != active:
@@ -319,10 +321,10 @@ def _compute_branch_forward_and_span_atp(
                 input_ids=_pkg.torch.tensor([ids], device=device),
                 cache=past,
                 use_cache=True,
-                logits_to_keep=1,
+                **ltk_kw,
             )
             past = out.cache
-        out_logits = out.logits[0, -1].detach().float()
+        out_logits = _pkg.select_last_token_logits(out.logits)[0].detach().float()
 
     ids_tail = all_ids[-tail_tokens:]
     tok_labels = [repr(tokenizer.decode([tid]))[1:-1][:10] for tid in ids_tail]
@@ -386,13 +388,14 @@ def _compute_branch_forward_and_span_atp(
     top_atp_tokens: List[Tuple[str, str, float]] = []
     try:
         emb_layer = model.get_input_embeddings()
+        ltk_kw = _pkg.logits_to_keep_kwargs(model, 1)
         with _pkg.CartridgeBankMounter(model, manifest) as mounter:
             inp = _pkg.torch.tensor([atp_ids], device=device)
             embeds = emb_layer(inp).detach().clone().requires_grad_(True)
             if len(atp_token_spans) <= 1 or not manifest:
                 if manifest and atp_token_spans:
                     _pkg._mount_bank_grad_safe(mounter, manifest, atp_token_spans[-1][0], None)
-                out_g = model(inputs_embeds=embeds, use_cache=False, logits_to_keep=1)
+                out_g = model(inputs_embeds=embeds, use_cache=False, **ltk_kw)
             else:
                 past_g = _pkg._make_grad_safe_dynamic_cache(model)
                 active_g: Optional[str] = None
@@ -405,7 +408,7 @@ def _compute_branch_forward_and_span_atp(
                         inputs_embeds=embeds[:, offset_g : offset_g + seg_len, :],
                         cache=past_g,
                         use_cache=True,
-                        logits_to_keep=1,
+                        **ltk_kw,
                     )
                     if seg_i == 0 and getattr(out_step, "cache", None) is None:
                         out_g = _pkg._run_token_sliced_mlp_fallback(
@@ -420,7 +423,8 @@ def _compute_branch_forward_and_span_atp(
                     past_g = _pkg._upgrade_cache_grad_safe(out_step.cache)
                     out_g = out_step
                     offset_g += seg_len
-            margin_obj = out_g.logits[0, -1, pos_tok_id].float() - out_g.logits[0, -1, neg_tok_id].float()
+            last_logits_g = _pkg.select_last_token_logits(out_g.logits)[0].float()
+            margin_obj = last_logits_g[pos_tok_id] - last_logits_g[neg_tok_id]
             margin_obj.backward()
             tok_scores = (embeds.grad[0].float() * embeds.detach()[0].float()).norm(dim=-1).cpu().numpy()
         tot_s = float(tok_scores.sum()) + 1e-8

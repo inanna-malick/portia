@@ -96,10 +96,12 @@ pkgs.mkShell rec {
   ] ++ pkgs.lib.optionals pkgs.stdenv.isLinux [
     pkgs.mold
     pkgs.pkgsCross.musl64.stdenv.cc
+    staticPkgs.pueue
   ];
 
   LIBCLANG_PATH = "${pkgs.lib.getLib pkgs.libclang}/lib";
   EXO_STATIC_TOOLS_DIR = "${exoStaticTools}/bin";
+  PORTIA_STATIC_PUEUE_DIR = pkgs.lib.optionalString pkgs.stdenv.isLinux "${staticPkgs.pueue}/bin";
 
   passthru.tests.worktreeVenv = pkgs.runCommandLocal "portia-worktree-venv-test" {
     nativeBuildInputs = [ pkgs.git pkgs.uv pkgs.python3 ];

@@ -53,6 +53,10 @@ from ..model_hooks import (
     _unwrap_language_model,
     apply_exact_rmsnorm,
     load_qwen_for_mech_interp,
+    logits_to_keep_kwargs,
+    model_supports_logits_to_keep,
+    select_last_token_logits,
+    slice_sequence_to_pos,
 )
 from ..scopes.dark_atlas_scope import (
     DarkAtlasBundle,

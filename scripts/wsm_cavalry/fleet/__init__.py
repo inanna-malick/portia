@@ -30,6 +30,7 @@ import time
 from typing import Any
 
 from .commands import (
+    AF_UNIX_SUN_PATH_LIMIT,
     NIXOS_CA_BUNDLE,
     SUPPORTED_COLAB_GPU_TIERS,
     SUPPORTED_AUTH_MODES,
@@ -45,9 +46,14 @@ from .commands import (
     ColabProvisionError,
     CommandResult,
     CommandRunner,
+    build_rsync_ssh_transport,
+    build_ssh_mux_options,
+    build_ssh_proxy_command,
+    close_ssh_control_master,
     default_session_names,
     _default_subprocess_runner,
     _invoke_runner,
+    ensure_control_socket_path,
     resolve_colab_binary,
     normalize_gpu_tier,
     normalize_auth_mode,
@@ -72,6 +78,18 @@ from .relay import (
 )
 
 from .pool import ColabCavalryPool
+from .pueue_lane import (
+    DEFAULT_IDLE_FUSE_S,
+    DEFAULT_POLL_INTERVAL_S,
+    DEFAULT_STALL_WARN_S,
+    DEFAULT_SYNC_INTERVAL_S,
+    DEFAULT_WARN_AFTER_S,
+    bootstrap_pueue,
+    classify_pueue_task,
+    run_gpu_stage,
+    sync_outbox,
+    wait_stage,
+)
 from .tunnel import (
     DEFAULT_COLAB_ASSIGN_ENV,
     DEFAULT_TUNNEL_BASE_LOCAL_PORT,
@@ -81,7 +99,6 @@ from .tunnel import (
     ColabTunnelPool,
     TunnelledWorkerEndpoint,
     build_remote_daemon_argv,
-    build_ssh_proxy_command,
     build_ssh_tunnel_argv,
     is_transient_assign_error,
     parse_active_assignments_count,
@@ -91,18 +108,22 @@ from .tunnel import (
 )
 
 __all__ = [
-    "BinaryRelayArtifact", "ColabAccountSlot", "ColabCavalryError", "ColabCavalryPool",
+    "AF_UNIX_SUN_PATH_LIMIT", "BinaryRelayArtifact", "ColabAccountSlot", "ColabCavalryError", "ColabCavalryPool",
     "ColabCommandError", "ColabProvisionError", "ColabTunnelError", "ColabTunnelPool",
     "ColabWorkerLease", "CommandResult", "CommandRunner", "DEFAULT_COLAB_ASSIGN_ENV",
-    "DEFAULT_REMOTE_CUSTODY_VAULT", "DEFAULT_REMOTE_PORTIA_DIR", "DEFAULT_REMOTE_RELAY_DIR",
-    "DEFAULT_SESSION_NAMES", "DEFAULT_TUNNEL_BASE_LOCAL_PORT", "DEFAULT_TUNNEL_GPU_TIERS",
-    "DEFAULT_TUNNEL_REMOTE_PORT", "MAX_CONCURRENT_COLAB_SESSIONS", "NIXOS_CA_BUNDLE",
-    "SSH_STREAM_THRESHOLD_BYTES", "SUPPORTED_AUTH_MODES", "SUPPORTED_COLAB_GPU_TIERS",
-    "SingleAccountPolicyError", "TunnelledWorkerEndpoint", "build_colab_subprocess_env",
-    "build_remote_daemon_argv", "build_ssh_proxy_command", "build_ssh_tunnel_argv",
-    "default_session_names", "fan_out_binary_relay_to_workers", "hydrate_worker_from_binary_relay",
+    "DEFAULT_IDLE_FUSE_S", "DEFAULT_POLL_INTERVAL_S", "DEFAULT_REMOTE_CUSTODY_VAULT",
+    "DEFAULT_REMOTE_PORTIA_DIR", "DEFAULT_REMOTE_RELAY_DIR", "DEFAULT_SESSION_NAMES",
+    "DEFAULT_STALL_WARN_S", "DEFAULT_SYNC_INTERVAL_S", "DEFAULT_TUNNEL_BASE_LOCAL_PORT",
+    "DEFAULT_TUNNEL_GPU_TIERS", "DEFAULT_TUNNEL_REMOTE_PORT", "DEFAULT_WARN_AFTER_S",
+    "MAX_CONCURRENT_COLAB_SESSIONS", "NIXOS_CA_BUNDLE", "SSH_STREAM_THRESHOLD_BYTES",
+    "SUPPORTED_AUTH_MODES", "SUPPORTED_COLAB_GPU_TIERS", "SingleAccountPolicyError",
+    "TunnelledWorkerEndpoint", "bootstrap_pueue", "build_colab_subprocess_env",
+    "build_remote_daemon_argv", "build_rsync_ssh_transport", "build_ssh_mux_options",
+    "build_ssh_proxy_command", "build_ssh_tunnel_argv", "classify_pueue_task",
+    "close_ssh_control_master", "default_session_names", "ensure_control_socket_path",
+    "fan_out_binary_relay_to_workers", "hydrate_worker_from_binary_relay",
     "is_transient_assign_error", "normalize_auth_mode", "normalize_gpu_tier",
     "parse_active_assignments_count", "post_tunnel_heartbeat", "probe_local_tunnel_health",
-    "resolve_colab_binary", "stage_binary_relay_from_builder", "tunnel_session_names",
-    "verify_local_binary_relay_tarball",
+    "resolve_colab_binary", "run_gpu_stage", "stage_binary_relay_from_builder", "sync_outbox",
+    "tunnel_session_names", "verify_local_binary_relay_tarball", "wait_stage",
 ]

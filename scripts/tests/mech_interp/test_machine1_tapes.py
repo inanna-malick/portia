@@ -135,3 +135,271 @@ class NativePhysicalChronologyTests(unittest.TestCase):
                         del later['tape']['capture_positions']
                     with self.assertRaisesRegex(ValueError, error):
                         self.verify(data)
+
+
+class _AtPToyTokenizer:
+    _SPECIAL = {
+        "<think>": 1,
+        "</think>": 2,
+        "Wait": 3,
+        " Read": 4,
+        " Write": 5,
+        " Probe": 6,
+        " Ask": 7,
+        " Result": 8,
+        " Hold": 9,
+        "]": 10,
+    }
+
+    def __init__(self) -> None:
+        self._vocab = dict(self._SPECIAL)
+        for code in range(32, 127):
+            ch = chr(code)
+            if ch not in self._vocab:
+                self._vocab[ch] = 16 + (code - 32)
+        self._rev = {v: k for k, v in self._vocab.items()}
+        self._pieces = sorted(self._SPECIAL, key=len, reverse=True)
+
+    def get_vocab(self) -> dict[str, int]:
+        return dict(self._vocab)
+
+    def convert_tokens_to_ids(self, tok: str) -> int:
+        return self._vocab.get(tok, 16)
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        del add_special_tokens
+        out: list[int] = []
+        i = 0
+        while i < len(text):
+            matched = next((p for p in self._pieces if text.startswith(p, i)), None)
+            if matched is not None:
+                out.append(self._vocab[matched])
+                i += len(matched)
+            else:
+                out.append(self._vocab.get(text[i], 16))
+                i += 1
+        return out or [16]
+
+    def decode(self, ids: list[int], **_: object) -> str:
+        return "".join(self._rev.get(int(idx), "?") for idx in ids)
+
+    def __call__(self, text: str, return_tensors: str = "pt", add_special_tokens: bool = False):
+        from types import SimpleNamespace
+        import torch
+
+        assert return_tensors == "pt"
+        ids = torch.tensor([self.encode(text, add_special_tokens=add_special_tokens)], dtype=torch.long)
+        return SimpleNamespace(input_ids=ids, to=lambda _dev: SimpleNamespace(input_ids=ids))
+
+
+class AtPLogitsToKeepParityTests(unittest.TestCase):
+    def _build_models(self):
+        from types import SimpleNamespace
+        import torch
+        import torch.nn as nn
+        import torch.nn.functional as F
+
+        class _RMS(nn.Module):
+            def __init__(self, d: int, eps: float = 1e-6) -> None:
+                super().__init__()
+                self.weight = nn.Parameter(torch.ones(d))
+                self.eps = eps
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                rms = torch.sqrt(x.float().pow(2).mean(dim=-1, keepdim=True) + self.eps)
+                return ((x.float() / rms) * self.weight.float()).to(x.dtype)
+
+        class _Attn(nn.Module):
+            def __init__(self, d: int) -> None:
+                super().__init__()
+                self.q_proj = nn.Linear(d, d, bias=False)
+                self.k_proj = nn.Linear(d, d, bias=False)
+                self.v_proj = nn.Linear(d, d, bias=False)
+                self.o_proj = nn.Linear(d, d, bias=False)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                b, t, d = x.shape
+                q = self.q_proj(x).view(b, t, 2, d // 2).transpose(1, 2)
+                k = self.k_proj(x).view(b, t, 2, d // 2).transpose(1, 2)
+                v = self.v_proj(x).view(b, t, 2, d // 2).transpose(1, 2)
+                sc = (q @ k.transpose(-2, -1)) * ((d // 2) ** -0.5)
+                mask = torch.triu(torch.ones((t, t), device=x.device, dtype=torch.bool), diagonal=1)
+                probs = torch.softmax(sc.masked_fill(mask, float("-inf")), dim=-1)
+                return self.o_proj((probs @ v).transpose(1, 2).contiguous().view(b, t, d))
+
+        class _MLP(nn.Module):
+            def __init__(self, d: int, ff: int) -> None:
+                super().__init__()
+                self.gate_proj = nn.Linear(d, ff, bias=False)
+                self.up_proj = nn.Linear(d, ff, bias=False)
+                self.down_proj = nn.Linear(ff, d, bias=False)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+
+        class _Block(nn.Module):
+            def __init__(self, d: int, ff: int) -> None:
+                super().__init__()
+                self.input_layernorm = _RMS(d)
+                self.self_attn = _Attn(d)
+                self.post_attention_layernorm = _RMS(d)
+                self.mlp = _MLP(d, ff)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                x = x + self.self_attn(self.input_layernorm(x))
+                return x + self.mlp(self.post_attention_layernorm(x))
+
+        class _FastModel(nn.Module):
+            def __init__(self, n_layers: int = 4, d: int = 16, ff: int = 24, vocab: int = 128) -> None:
+                super().__init__()
+                torch.manual_seed(7)
+                self.config = SimpleNamespace(
+                    model_type="qwen3", hidden_size=d, intermediate_size=ff,
+                    num_attention_heads=2, num_key_value_heads=2, head_dim=d // 2, rms_norm_eps=1e-6,
+                )
+                self.model = nn.Module()
+                self.model.config = self.config
+                self.model.embed_tokens = nn.Embedding(vocab, d)
+                self.model.layers = nn.ModuleList([_Block(d, ff) for _ in range(n_layers)])
+                self.model.norm = _RMS(d)
+                self.lm_head = nn.Linear(d, vocab, bias=False)
+                self.lm_head_seq_lengths: list[int] = []
+
+            def get_input_embeddings(self): return self.model.embed_tokens
+            def get_output_embeddings(self): return self.lm_head
+
+            def _run(self, input_ids, inputs_embeds, output_hidden_states: bool, logits_to_keep: int):
+                h = inputs_embeds if inputs_embeds is not None else self.model.embed_tokens(input_ids)
+                hs = [h] if output_hidden_states else None
+                for blk in self.model.layers:
+                    h = blk(h)
+                    if hs is not None:
+                        hs.append(h)
+                h_n = self.model.norm(h)
+                h_head = h_n[:, -int(logits_to_keep) :, :] if int(logits_to_keep) > 0 else h_n
+                self.lm_head_seq_lengths.append(int(h_head.shape[1]))
+                return SimpleNamespace(
+                    logits=self.lm_head(h_head),
+                    hidden_states=tuple(hs) if hs is not None else None,
+                    cache=None,
+                )
+
+            def forward(self, input_ids=None, inputs_embeds=None, output_hidden_states=False,
+                        use_cache=False, cache=None, logits_to_keep: int = 0):
+                del use_cache, cache
+                return self._run(input_ids, inputs_embeds, output_hidden_states, logits_to_keep)
+
+        class _FullWrapper(nn.Module):
+            def __init__(self, inner: _FastModel) -> None:
+                super().__init__()
+                self._inner, self.config, self.model, self.lm_head = inner, inner.config, inner.model, inner.lm_head
+
+            def get_input_embeddings(self): return self._inner.get_input_embeddings()
+            def get_output_embeddings(self): return self._inner.get_output_embeddings()
+
+            def forward(self, input_ids=None, inputs_embeds=None, output_hidden_states=False,
+                        use_cache=False, cache=None):
+                del use_cache, cache
+                return self._inner._run(input_ids, inputs_embeds, output_hidden_states, logits_to_keep=0)
+
+        fast = _FastModel().eval()
+        return fast, _FullWrapper(fast).eval(), _AtPToyTokenizer()
+
+    def test_all_four_atp_sites_match_full_logits_on_final_and_interior_positions(self) -> None:
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        import torch
+        from mech_interp.branch_tree_xray import (
+            BranchWireSpan,
+            _compute_branch_forward_and_span_atp,
+            render_neuron_atp_and_multitoken_patchscopes_card,
+        )
+        from mech_interp.scopes.attribution_patching import _run_single_pass_with_backprop_hooks, compute_atp_star
+        from mech_interp.scopes.latent_scope import LatentScorer
+        from mech_interp.workbench.attribution import run_atp_and_deltanet_xray
+
+        fast_model, full_model, tok = self._build_models()
+        fast_scorer = LatentScorer(model=fast_model, tokenizer=tok)
+        full_scorer = LatentScorer(model=full_model, tokenizer=tok)
+
+        seq = torch.tensor([[17, 19, 23, 27, 31, 35, 39]], dtype=torch.long)
+        for pos in (-1, 3):
+            fast_model.lm_head_seq_lengths.clear()
+            p_fast = _run_single_pass_with_backprop_hooks(fast_scorer, seq, 5, 4, target_pos=pos)
+            self.assertEqual(fast_model.lm_head_seq_lengths, [1])
+            seq_ref = seq if pos == -1 else seq[:, : pos + 1]
+            fast_model.lm_head_seq_lengths.clear()
+            p_full = _run_single_pass_with_backprop_hooks(full_scorer, seq_ref, 5, 4)
+            self.assertEqual(fast_model.lm_head_seq_lengths, [int(seq_ref.shape[1])])
+            self.assertAlmostEqual(p_fast["metric"], p_full["metric"], places=6)
+            for l_i in range(fast_scorer.n_layers):
+                torch.testing.assert_close(p_fast["attn_grad"][l_i], p_full["attn_grad"][l_i], rtol=1e-5, atol=1e-6)
+                torch.testing.assert_close(p_fast["mlp_grad"][l_i], p_full["mlp_grad"][l_i], rtol=1e-5, atol=1e-6)
+                torch.testing.assert_close(p_fast["act_grad"][l_i], p_full["act_grad"][l_i], rtol=1e-5, atol=1e-6)
+
+        fast_model.lm_head_seq_lengths.clear()
+        rep_fast = compute_atp_star(fast_scorer, "abcdefghij", "klmnopqrst", t_flow=4, t_flinch=5, cand_a_id=5, cand_b_id=4)
+        self.assertTrue(all(n == 1 for n in fast_model.lm_head_seq_lengths))
+        rep_full = compute_atp_star(full_scorer, "abcdefghij", "klmnopqrst", t_flow=4, t_flinch=5, cand_a_id=5, cand_b_id=4)
+        self.assertAlmostEqual(rep_fast.metric_diff, rep_full.metric_diff, places=6)
+        self.assertAlmostEqual(rep_fast.total_summed_atp_star, rep_full.total_summed_atp_star, places=6)
+
+        p3 = [18, 21, 24, 27, 30, 33]
+        p4 = [18, 21, 24, 36, 39, 42, 45]
+        with TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            (tmp_p / "wb_fast").mkdir()
+            (tmp_p / "wb_full").mkdir()
+            for t3_pos, t4_pos in ((-1, -1), (2, 4)):
+                fast_model.lm_head_seq_lengths.clear()
+                wb_fast = run_atp_and_deltanet_xray(
+                    fast_model, tok, p3, p4, tmp_p / "wb_fast", turn3_pos=t3_pos, turn4_pos=t4_pos
+                )
+                self.assertTrue(all(n == 1 for n in fast_model.lm_head_seq_lengths))
+                wb_full = run_atp_and_deltanet_xray(
+                    full_model, tok, p3, p4, tmp_p / "wb_full", turn3_pos=t3_pos, turn4_pos=t4_pos
+                )
+                self.assertAlmostEqual(wb_fast["turn3_write_minus_read"], wb_full["turn3_write_minus_read"], places=6)
+                self.assertAlmostEqual(wb_fast["turn4_write_minus_read"], wb_full["turn4_write_minus_read"], places=6)
+                for a, b in zip(wb_fast["atp_attn_by_layer"], wb_full["atp_attn_by_layer"]):
+                    self.assertAlmostEqual(a, b, places=6)
+                for a, b in zip(wb_fast["atp_mlp_by_layer"], wb_full["atp_mlp_by_layer"]):
+                    self.assertAlmostEqual(a, b, places=6)
+
+            spans_p = [
+                BranchWireSpan("Base", "Base", "abc", "user_prompt", tuple(tok.encode("abc"))),
+                BranchWireSpan("OrientTrunk", "OrientTrunk", "def", "plan", tuple(tok.encode("def"))),
+            ]
+            spans_f = [
+                BranchWireSpan("Base", "Base", "abc", "user_prompt", tuple(tok.encode("abc"))),
+                BranchWireSpan("OrientTrunk", "OrientTrunk", "xyz", "read_obs", tuple(tok.encode("xyz"))),
+            ]
+            fast_model.lm_head_seq_lengths.clear()
+            ov_fast = _compute_branch_forward_and_span_atp(fast_model, tok, spans_f, 5, 4, None)
+            self.assertTrue(all(n == 1 for n in fast_model.lm_head_seq_lengths))
+            ov_full = _compute_branch_forward_and_span_atp(full_model, tok, spans_f, 5, 4, None)
+            self.assertIsNone(ov_fast.get("span_atp_error"))
+            self.assertGreater(sum(ov_fast["span_attribution"].values()), 0.99)
+            self.assertAlmostEqual(ov_fast["final_layer_margin"], ov_full["final_layer_margin"], places=6)
+            for key in ov_fast["span_attribution"]:
+                self.assertAlmostEqual(ov_fast["span_attribution"][key], ov_full["span_attribution"][key], places=6)
+
+            pm = {
+                "tree_id": "t0", "episode_index": 0, "pass_node_id": 1, "fail_node_id": 2,
+                "pos_mode": "Write", "neg_mode": "Read", "cartridge_header": "Stock",
+            }
+            c2_fast = render_neuron_atp_and_multitoken_patchscopes_card(
+                fast_model, tok, pm, "abcdef", "abcxyz", 5, 4, None, tmp_p / "c2_fast.png",
+                pass_spans=spans_p, fail_spans=spans_f,
+            )
+            c2_full = render_neuron_atp_and_multitoken_patchscopes_card(
+                full_model, tok, pm, "abcdef", "abcxyz", 5, 4, None, tmp_p / "c2_full.png",
+                pass_spans=spans_p, fail_spans=spans_f,
+            )
+            self.assertAlmostEqual(c2_fast["pass_margin"], c2_full["pass_margin"], places=6)
+            self.assertAlmostEqual(c2_fast["fail_margin"], c2_full["fail_margin"], places=6)
+            self.assertEqual(len(c2_fast["top_atp_neurons"]), len(c2_full["top_atp_neurons"]))
+            for nf, nr in zip(c2_fast["top_atp_neurons"], c2_full["top_atp_neurons"]):
+                self.assertEqual(nf["neuron"], nr["neuron"])
+                self.assertAlmostEqual(nf["atp_star"], nr["atp_star"], places=6)
+

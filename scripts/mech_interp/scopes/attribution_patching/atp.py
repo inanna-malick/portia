@@ -26,6 +26,8 @@ def _run_single_pass_with_backprop_hooks(
     input_ids_trunc: torch.Tensor,
     cand_a_id: int,
     cand_b_id: int,
+    *,
+    target_pos: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
     Run a single forward + backward pass on `input_ids_trunc` (`[1, t* + 1]`) with
@@ -35,6 +37,7 @@ def _run_single_pass_with_backprop_hooks(
       - Every MLP sublayer output `Δh_l^MLP(t*)`,
       - Every SwiGLU intermediate activation vector `a_l(t*)` (`[d_ff]`).
     """
+    ids_eval, _ = _pkg.slice_sequence_to_pos(input_ids_trunc, target_pos)
     n_layers = scorer.n_layers
     attn_out_box: Dict[int, torch.Tensor] = {}
     attn_grad_box: Dict[int, torch.Tensor] = {}
@@ -103,10 +106,11 @@ def _run_single_pass_with_backprop_hooks(
             handles.append(scorer.final_norm_mod.register_forward_pre_hook(_final_pre))
 
         embed_mod = scorer.model.get_input_embeddings()
+        ltk_kw = _pkg.logits_to_keep_kwargs(scorer.model, 1)
         with torch.enable_grad():
-            inputs_embeds = embed_mod(input_ids_trunc).detach().requires_grad_(True)
-            out = scorer.model(inputs_embeds=inputs_embeds, use_cache=False)
-            logits_last = out.logits[0, -1].float()
+            inputs_embeds = embed_mod(ids_eval).detach().requires_grad_(True)
+            out = scorer.model(inputs_embeds=inputs_embeds, use_cache=False, **ltk_kw)
+            logits_last = _pkg.select_last_token_logits(out.logits)[0].float()
             metric = logits_last[cand_a_id] - logits_last[cand_b_id]
             metric.backward()
     finally:

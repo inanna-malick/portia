@@ -44,13 +44,13 @@ On a configured `swarm-01` checkout, always build and qualify via Buck2 (`just b
 
 ## Remote GPU execution
 
-Package the Rust executables on x86-64 Linux. The packager checks dynamic dependencies and writes both executables and their checksums to the output directory.
+Package the Rust executables on x86-64 Linux. The packager checks dynamic dependencies (asserting required `GLIBC <= 2.35` with zero bundled glibc shared libraries), stages static musl `pueue` and `pueued` alongside `portia-cli` and `portia-lab` in `bin/`, and writes `BUILD_INFO.json` and `SHA256SUMS` to the output directory.
 
 ```sh
 nix-shell --run 'cargo build --release -p portia-cli -p portia-lab --bins && scripts/package_portable_linux_bins.sh --src-dir "${CARGO_TARGET_DIR:-target}/release" --out-dir target/portable-linux-x86_64'
 ```
 
-Add `--with-scripts` to build a fresh package containing `bin/{portia-cli,portia-lab}`, the matching Python modules under `scripts/`, and a checksum inventory covering both. Transfer the complete package to the GPU host. Run `sha256sum -c SHA256SUMS` in the package directory. **Run the Rust CLI or nursery and its Python worker on that same host.** They exchange per-token sample and consume messages through local pipes. Use SSH to launch the job and retrieve its receipts. For staged fitting, install matching sources in the package’s `scripts/` directory beside `bin/`, or set `PORTIA_SCRIPTS_DIR` to their location. A staged compile keeps one Python process and authenticated checkpoint resident through compatible forward and numerical fit requests. Exo Docker flights also require the verified guest-tool bundle. [Binary packager](scripts/package_portable_linux_bins.sh) · [Exo guest prerequisites](crates/worlds/portia-exo-lab/AGENTS.md)
+Add `--with-scripts` to build a fresh package containing `bin/{portia-cli,portia-lab,pueue,pueued}`, `BUILD_INFO.json`, the matching Python modules under `scripts/`, and a checksum inventory covering both. Transfer the complete package to the GPU host. Run `sha256sum -c SHA256SUMS` in the package directory. **Run the Rust CLI or nursery and its Python worker on that same host.** They exchange per-token sample and consume messages through local pipes. Use SSH to launch the job and retrieve its receipts. For staged fitting, install matching sources in the package’s `scripts/` directory beside `bin/`, or set `PORTIA_SCRIPTS_DIR` to their location. A staged compile keeps one Python process and authenticated checkpoint resident through compatible forward and numerical fit requests. Exo Docker flights also require the verified guest-tool bundle. [Binary packager](scripts/package_portable_linux_bins.sh) · [Exo guest prerequisites](crates/worlds/portia-exo-lab/AGENTS.md)
 
 ## Operator measurement loop
 

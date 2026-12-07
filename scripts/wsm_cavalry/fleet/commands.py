@@ -4,7 +4,9 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+import stat
 import threading
+from typing import Any
 
 from .. import fleet as _pkg
 
@@ -24,6 +26,9 @@ SSH_STREAM_THRESHOLD_BYTES: int = 10 * 1024 * 1024
 DEFAULT_REMOTE_PORTIA_DIR: str = "/content/portia"
 DEFAULT_REMOTE_RELAY_DIR: str = "/content/.portia_cavalry_relay"
 DEFAULT_REMOTE_CUSTODY_VAULT: str = "/content/custody_vault"
+AF_UNIX_SUN_PATH_LIMIT: int = 108
+# OpenSSH `muxserver_listen()` appends `.XXXXXXXXXXXXXXXX` (17 bytes) plus trailing NUL (`\0`, 1 byte) before `rename()`.
+OPENSSH_MUX_TEMP_SUFFIX_BYTES: int = 17 + 1
 
 
 class ColabCavalryError(RuntimeError):
@@ -271,3 +276,103 @@ def _get_config_lock(config_path: Path | None) -> threading.RLock:
             lock = _pkg.threading.RLock()
             _pkg._CONFIG_FILE_LOCKS[key] = lock
         return lock
+
+
+def build_ssh_proxy_command(lease: Any) -> str:
+    return _pkg.shlex.join(lease.build_argv("ssh", "--proxy-mode", "-s", lease.session_name))
+
+
+def ensure_control_socket_path(session_name: str, *, base_tmp_dir: str | Path = "/tmp") -> Path:
+    sname = str(session_name).strip()
+    if not sname:
+        raise ValueError("session_name for OpenSSH ControlMaster socket must be non-empty")
+    uid = _pkg.os.getuid()
+    base_p = _pkg.Path(base_tmp_dir)
+    if _pkg.os.path.lexists(base_p):
+        base_st = _pkg.os.lstat(base_p)
+        if (str(base_p) != "/tmp" and stat.S_ISLNK(base_st.st_mode)) or (
+            not stat.S_ISLNK(base_st.st_mode) and not stat.S_ISDIR(base_st.st_mode)
+        ):
+            raise ColabCavalryError(f"Unsafe ControlMaster base_tmp_dir {base_p}")
+    else:
+        base_p.mkdir(mode=0o700, parents=True, exist_ok=True)
+    user_root = base_p / f"ptssh-{uid}"
+    sid = _pkg.hashlib.sha256(sname.encode("utf-8")).hexdigest()[:8]
+    sock_dir = user_root / sid
+    for d in (user_root, sock_dir):
+        if not _pkg.os.path.lexists(d):
+            d.mkdir(mode=0o700, exist_ok=True)
+        st = _pkg.os.lstat(d)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != uid:
+            raise ColabCavalryError(f"Unsafe ControlMaster socket directory {d}")
+        _pkg.os.chmod(d, 0o700)
+    sock_path = sock_dir / "ctrl-%C"
+    expanded_len = len(str(sock_path).replace("%C", "0" * 40).encode("utf-8"))
+    mux_sun_path_len = expanded_len + OPENSSH_MUX_TEMP_SUFFIX_BYTES
+    if mux_sun_path_len > AF_UNIX_SUN_PATH_LIMIT:
+        raise ColabCavalryError(
+            f"ControlMaster mux sun_path {mux_sun_path_len}B (expanded={expanded_len}B + "
+            f"{OPENSSH_MUX_TEMP_SUFFIX_BYTES}B) > {AF_UNIX_SUN_PATH_LIMIT}B: {sock_path}"
+        )
+    return sock_path
+
+
+def build_ssh_mux_options(
+    lease: Any, *, control_socket: str | Path | None = None, master_mode: str | None = "auto"
+) -> list[str]:
+    if control_socket is not None:
+        sock = str(_pkg.Path(control_socket))
+    elif callable(ensure_fn := getattr(lease, "ensure_control_socket", None)):
+        sock = str(ensure_fn())
+    else:
+        sock = str(
+            ensure_control_socket_path(
+                lease.session_name, base_tmp_dir=getattr(lease, "control_tmp_dir", "/tmp")
+            )
+        )
+    head = (
+        ["-M", "-S", sock, "-o", "ControlPersist=yes"]
+        if master_mode == "master"
+        else (
+            ["-o", f"ControlMaster={master_mode}", "-S", sock, "-o", "ControlPersist=yes"]
+            if master_mode
+            else ["-S", sock]
+        )
+    )
+    return head + [
+        "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+        "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
+        "-o", f"ProxyCommand={build_ssh_proxy_command(lease)}",
+    ]
+
+
+def build_rsync_ssh_transport(
+    lease: Any, *, control_socket: str | Path | None = None, ssh_bin: str = "ssh"
+) -> str:
+    return _pkg.shlex.join([str(ssh_bin), *build_ssh_mux_options(lease, control_socket=control_socket, master_mode="auto")])
+
+
+def close_ssh_control_master(
+    control_socket: str | Path,
+    *,
+    ssh_bin: str = "ssh",
+    env: Mapping[str, str] | None = None,
+    runner: Callable[..., Any] | None = None,
+) -> bool:
+    argv = [str(ssh_bin), "-O", "exit", "-S", str(control_socket), "root@localhost"]
+    try:
+        if runner is not None:
+            res = runner(argv, dict(env or _pkg.os.environ), 5.0)
+            return int(getattr(res, "returncode", 1)) == 0
+        proc = _pkg.subprocess.run(
+            argv,
+            env=dict(env or _pkg.os.environ),
+            stdin=_pkg.subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        return proc.returncode == 0
+    except Exception:
+        return False

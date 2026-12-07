@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+import inspect
 import torch
 import torch.nn as nn
 
@@ -354,3 +355,73 @@ def load_qwen_for_mech_interp(
         model.to(resolved_dev)
     model.eval()
     return model, tokenizer, resolved_path
+
+
+def model_supports_logits_to_keep(model: Any) -> bool:
+    """Return True when `model.forward` (or callable `model`) accepts `logits_to_keep`."""
+    target = getattr(model, "forward", model)
+    try:
+        params = inspect.signature(target).parameters
+    except (TypeError, ValueError):
+        return False
+    if "logits_to_keep" in params:
+        return True
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    return bool(has_var_kw and hasattr(model, "lm_head") and hasattr(model, "config"))
+
+
+def logits_to_keep_kwargs(
+    model: Any,
+    logits_to_keep: int = 1,
+    *,
+    pos: Optional[int] = None,
+    seq_len: Optional[int] = None,
+) -> Dict[str, int]:
+    """Build `{'logits_to_keep': k}` iff `model` supports it and `pos` targets the final token."""
+    if logits_to_keep is None or int(logits_to_keep) <= 0:
+        return {}
+    if pos is not None:
+        if seq_len is not None:
+            eff_pos = int(pos) if int(pos) >= 0 else int(seq_len) + int(pos)
+            if eff_pos != int(seq_len) - 1:
+                return {}
+        elif int(pos) != -1:
+            return {}
+    if model_supports_logits_to_keep(model):
+        return {"logits_to_keep": int(logits_to_keep)}
+    return {}
+
+
+def slice_sequence_to_pos(seq: torch.Tensor, pos: Optional[int] = None) -> Tuple[torch.Tensor, int]:
+    """Slice `[B, T, ...]` to `seq[:, :eff_pos + 1]` when `pos` targets an interior token `0 <= eff_pos < T - 1`."""
+    if seq.ndim < 2 or int(seq.shape[1]) <= 0:
+        raise ValueError(f"Expected sequence tensor with shape [B, T >= 1, ...], got {tuple(seq.shape)}")
+    seq_len = int(seq.shape[1])
+    if pos is None or int(pos) == -1:
+        return seq, seq_len - 1
+    eff_pos = int(pos) if int(pos) >= 0 else seq_len + int(pos)
+    if not 0 <= eff_pos < seq_len:
+        raise IndexError(f"Token position {pos} out of bounds for sequence length {seq_len}")
+    if eff_pos < seq_len - 1:
+        return seq[:, : eff_pos + 1], eff_pos
+    return seq, eff_pos
+
+
+def select_last_token_logits(
+    logits: torch.Tensor,
+    *,
+    pos: int = -1,
+    seq_len: Optional[int] = None,
+) -> torch.Tensor:
+    """Extract `[B, V]` logits at `pos` across `[B, 1, V]` (`logits_to_keep=1`), `[B, T, V]`, or `[B, V]`."""
+    if logits.ndim == 3:
+        if int(logits.shape[1]) == 1:
+            if int(pos) != -1 and (
+                seq_len is None or (int(pos) if int(pos) >= 0 else int(seq_len) + int(pos)) != int(seq_len) - 1
+            ):
+                raise ValueError(f"Cannot index interior token position {pos} from [B, 1, V] tail-only logits")
+            return logits[:, -1, :]
+        return logits[:, int(pos), :]
+    if logits.ndim == 2:
+        return logits
+    raise ValueError(f"Expected 2D or 3D logits tensor, got shape {tuple(logits.shape)}")

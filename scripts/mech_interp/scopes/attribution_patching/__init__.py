@@ -44,7 +44,14 @@ import torch.nn.functional as F
 
 from .. import latent_scope as _latent_scope_mod
 from ..latent_scope import LatentScorer
-from ...model_hooks import _get_norm_eps, _get_norm_multiplier
+from ...model_hooks import (
+    _get_norm_eps,
+    _get_norm_multiplier,
+    logits_to_keep_kwargs,
+    model_supports_logits_to_keep,
+    select_last_token_logits,
+    slice_sequence_to_pos,
+)
 
 from .records import (
     AtPStarReport,

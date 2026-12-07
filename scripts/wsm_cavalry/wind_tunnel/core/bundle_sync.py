@@ -52,7 +52,7 @@ def stage_portable_bundle_tarball(
         if proc.returncode != 0:
             raise ColabCavalryError(f"package_portable_linux_bins.sh failed: {(proc.stderr or proc.stdout).strip()}")
         present = {p.name for p in pkg_dir.iterdir()}
-        if not present.issubset({"bin", "grammars", "scripts", "SHA256SUMS"}):
+        if not present.issubset({"BUILD_INFO.json", "bin", "grammars", "scripts", "SHA256SUMS"}):
             raise ColabCavalryError(f"Unexpected entries in portable package dir: {sorted(present)}")
         return _tar_directory(pkg_dir, dst_tar)
 

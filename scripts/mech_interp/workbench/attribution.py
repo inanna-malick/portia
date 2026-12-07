@@ -18,6 +18,8 @@ def run_atp_and_deltanet_xray(
     *,
     aux_layer: Optional[int] = None,
     target_layer: Optional[int] = None,
+    turn3_pos: int = -1,
+    turn4_pos: int = -1,
 ) -> Dict[str, Any]:
     """
     1. Run Google DeepMind `AtP*` (`compute_atp_star` from `attribution_patching.py`, adapted directly
@@ -33,9 +35,13 @@ def run_atp_and_deltanet_xray(
     vocab_sz = _pkg._get_unembedding_and_final_norm(model)[0].shape[0]
     pos_id = _pkg.require_mode_token_id(tokenizer, "Write", vocab_sz)
     neg_id = _pkg.require_mode_token_id(tokenizer, "Read", vocab_sz)
+    ltk_kw = _pkg.logits_to_keep_kwargs(model, 1)
 
-    def _forward_backward_fork(prefix: Sequence[int]) -> Tuple[List[torch.Tensor], List[torch.Tensor], List[torch.Tensor], List[torch.Tensor], float]:
-        ids = torch.tensor([list(prefix)], device=device, dtype=torch.long)
+    def _forward_backward_fork(
+        prefix: Sequence[int], *, pos: int = -1
+    ) -> Tuple[List[torch.Tensor], List[torch.Tensor], List[torch.Tensor], List[torch.Tensor], float]:
+        ids_full = torch.tensor([list(prefix)], device=device, dtype=torch.long)
+        ids, _ = _pkg.slice_sequence_to_pos(ids_full, pos)
         attn_outs: List[Optional[torch.Tensor]] = [None] * n_layers
         mlp_acts: List[Optional[torch.Tensor]] = [None] * n_layers
         pre_in: Dict[int, torch.Tensor] = {}
@@ -76,7 +82,8 @@ def run_atp_and_deltanet_xray(
             handles.append(blk.register_forward_hook(_mk_out(li)))
 
         model.zero_grad(set_to_none=True)
-        logits = model(input_ids=ids, use_cache=False).logits[0, -1].float()
+        out = model(input_ids=ids, use_cache=False, **ltk_kw)
+        logits = _pkg.select_last_token_logits(out.logits)[0].float()
         metric = logits[pos_id] - logits[neg_id]
         metric.backward()
         for h in handles:
@@ -93,8 +100,8 @@ def run_atp_and_deltanet_xray(
             _pkg.torch.cuda.empty_cache()
         return d_attn, g_attn, a_mlp, g_mlp, val_m
 
-    da3, ga3, am3, gm3, m3 = _forward_backward_fork(turn3_prefix)
-    da4, ga4, am4, gm4, m4 = _forward_backward_fork(turn4_prefix)
+    da3, ga3, am3, gm3, m3 = _forward_backward_fork(turn3_prefix, pos=turn3_pos)
+    da4, ga4, am4, gm4, m4 = _forward_backward_fork(turn4_prefix, pos=turn4_pos)
 
     atp_attn = [
         float(_pkg.torch.dot(da4[i] - da3[i], 0.5 * (ga4[i] + ga3[i])).item())
@@ -134,7 +141,8 @@ def run_atp_and_deltanet_xray(
     top_neurons = neuron_records[:18]
 
     # Open-ended Multi-Token Patchscopes (`Ghandeharioun et al. 2024`) on Turn 4 `[MODE:` hidden states!
-    ids4 = torch.tensor([list(turn4_prefix)], device=device, dtype=torch.long)
+    ids4_full = torch.tensor([list(turn4_prefix)], device=device, dtype=torch.long)
+    ids4, eff_pos4 = _pkg.slice_sequence_to_pos(ids4_full, turn4_pos)
     src_h_by_layer: Dict[int, torch.Tensor] = {}
     h_hooks = []
     for li, blk in enumerate(layers):
@@ -145,7 +153,7 @@ def run_atp_and_deltanet_xray(
             return _fn
         h_hooks.append(blk.register_forward_hook(_mk(li)))
     with _pkg.torch.no_grad():
-        model(input_ids=ids4, use_cache=False)
+        model(input_ids=ids4, use_cache=False, **ltk_kw)
     for h in h_hooks:
         h.remove()
 
@@ -179,7 +187,8 @@ def run_atp_and_deltanet_xray(
                         return (t_clone,) + out[1:] if isinstance(out, tuple) else t_clone
 
                     hk = layers[l_src].register_forward_hook(_patch_hook)
-                    logits_step = model(input_ids=cur_ids, use_cache=False).logits[0, -1]
+                    out_step = model(input_ids=cur_ids, use_cache=False, **ltk_kw)
+                    logits_step = _pkg.select_last_token_logits(out_step.logits)[0]
                     hk.remove()
                     nxt = int(logits_step.argmax().item())
                     gen_toks.append(nxt)
@@ -266,7 +275,8 @@ def run_atp_and_deltanet_xray(
     top_receptor_summary: Optional[Dict[str, Any]] = None
     if top_neurons:
         scorer = _pkg.LatentScorer(model=model, tokenizer=tokenizer)
-        t_pos4 = max(0, int(ids4.shape[1]) - 1)
+        t_pos3 = max(0, int(turn3_pos) if int(turn3_pos) >= 0 else len(turn3_prefix) + int(turn3_pos))
+        t_pos4 = max(0, eff_pos4)
         rec_rep = _pkg.attribute_upstream_to_neuron_receptor(
             scorer=scorer,
             full_text="",
@@ -275,6 +285,7 @@ def run_atp_and_deltanet_xray(
             target_layer=int(top_neurons[0]["layer"]),
             target_col=int(top_neurons[0]["col"]),
             flow_ids_override=turn3_prefix,
+            flow_token_pos=t_pos3,
             cand_a_id=pos_id,
             cand_b_id=neg_id,
             top_k_neurons=8,
