@@ -10,7 +10,10 @@ use super::interventions::{
     compile_deltanet_mmu, DeltaNetMmuOrganSpec, PermanentDenseDelta, RecurrentSpanGate,
     SwiGlu2SlotPedal,
 };
-use super::{HasInput, HasIntervention, InputSlot, RailBase, RailBus, RailRuntime};
+use super::{
+    HasInput, HasIntervention, InputSlot, PredecessorBranchSnapshot, RailBase, RailBus,
+    RailRuntime,
+};
 use crate::error::V2CompilerError;
 use crate::ir::TriggerHandle;
 use crate::numerics::sod::{
@@ -218,13 +221,25 @@ where
     }
 }
 
-/// Causal `Seq(a, b)` barrier committer (`Edge 2`: automatic `DarkLens.put_put`).
+/// Causal `Seq(a, b)` barrier committer (`Edge 2`: automatic `DarkLens.put_put`) and mixed
+/// `Parallel(lhs, rhs)` branch-isolation controller.
 pub trait SeqBarrierCommitter: RailBus {
+    fn current_predecessor_epoch(&self) -> u64;
     fn commit_predecessor_barrier(&mut self) -> Result<u64, Self::Error>;
     fn next_free_slot_lo(&self, mount: MountPolicy, layer: LayerIndex) -> usize;
+    fn begin_parallel_branch(&mut self) -> PredecessorBranchSnapshot;
+    fn rewind_parallel_sibling(&mut self, snap: &PredecessorBranchSnapshot);
+    fn finish_parallel_branches(
+        &mut self,
+        snap: PredecessorBranchSnapshot,
+    ) -> Result<(), Self::Error>;
 }
 
 impl<Rt: RailRuntime, InH, SigH, IntH> SeqBarrierCommitter for RailBase<Rt, InH, SigH, IntH> {
+    fn current_predecessor_epoch(&self) -> u64 {
+        self.rt.predecessor().epoch
+    }
+
     fn commit_predecessor_barrier(&mut self) -> Result<u64, Self::Error> {
         let model_id = self.rt.geometry().model_id.clone();
         let base_m = self.rt.geometry().base_intermediate_size;
@@ -237,29 +252,27 @@ impl<Rt: RailRuntime, InH, SigH, IntH> SeqBarrierCommitter for RailBase<Rt, InH,
 
     fn next_free_slot_lo(&self, mount: MountPolicy, layer: LayerIndex) -> usize {
         let base_m = self.rt.geometry().base_intermediate_size;
-        let mut max_hi = base_m;
-        if let Some(m) = &self.rt.predecessor().manifest {
-            if let Some(entries) = m.permanent_static.get(&layer) {
-                for e in entries {
-                    max_hi = max_hi.max(e.slot_hi);
-                }
-            }
-            for (bk, layers) in &m.banks {
-                if mount.co_mounted_with(MountPolicy::DynamicBank(bk.bank())) {
-                    if let Some(entries) = layers.get(&layer) {
-                        for e in entries {
-                            max_hi = max_hi.max(e.slot_hi);
-                        }
-                    }
-                }
-            }
-        }
-        for (p_mount, p_layer, e) in &self.rt.predecessor().pending_swiglu {
-            if *p_layer == layer && mount.co_mounted_with(*p_mount) {
-                max_hi = max_hi.max(e.slot_hi);
-            }
-        }
-        max_hi
+        self.rt
+            .predecessor()
+            .next_free_slot_lo(mount, layer, base_m)
+    }
+
+    fn begin_parallel_branch(&mut self) -> PredecessorBranchSnapshot {
+        self.rt.predecessor_mut().begin_parallel_branch()
+    }
+
+    fn rewind_parallel_sibling(&mut self, snap: &PredecessorBranchSnapshot) {
+        self.rt.predecessor_mut().rewind_parallel_sibling(snap);
+    }
+
+    fn finish_parallel_branches(
+        &mut self,
+        snap: PredecessorBranchSnapshot,
+    ) -> Result<(), Self::Error> {
+        self.rt
+            .predecessor_mut()
+            .finish_parallel_branches(snap)
+            .map_err(Into::into)
     }
 }
 
@@ -337,17 +350,21 @@ where
     match node {
         CircuitNodePlan::Seq(lhs, rhs) => {
             eval_node(lhs, bus, receipt)?;
-            let prev_epoch = receipt.seq_barriers_committed;
+            let prev_epoch = bus.current_predecessor_epoch();
             let new_epoch = bus.commit_predecessor_barrier()?;
-            if new_epoch as usize > prev_epoch {
-                receipt.seq_barriers_committed = new_epoch as usize;
+            if new_epoch != prev_epoch {
+                receipt.seq_barriers_committed += 1;
             }
             eval_node(rhs, bus, receipt)
         }
         CircuitNodePlan::Parallel(lhs, rhs) => {
-            // Mixed parallel tree containing an internal `Seq`: evaluate left and right branches.
+            // Mixed parallel tree containing an internal `Seq`: isolate incoming predecessor
+            // state across `lhs` and `rhs`, then merge both branches' post-branch overlays.
+            let snap = bus.begin_parallel_branch();
             eval_node(lhs, bus, receipt)?;
-            eval_node(rhs, bus, receipt)
+            bus.rewind_parallel_sibling(&snap);
+            eval_node(rhs, bus, receipt)?;
+            bus.finish_parallel_branches(snap)
         }
         CircuitNodePlan::Leaf(action) => eval_parallel_frontier(vec![(**action).clone()], bus, receipt),
     }
@@ -548,14 +565,28 @@ fn synthesize_clamped_sod_2slot(
         q_forb,
     )?;
 
-    //Contrastive gate direction `mean(pos) - mean(off)` scaled to `g_pos >= +4.2` and `g_off <= -8.0` (`neg_up = 0` on off).
+    // Contrastive gate direction `mean(pos) - mean(off)` scaled to `g_pos >= +4.2` and `g_off <= -8.0` (`neg_up = 0` on off).
     let mut mu_pos = vec![0.0_f64; d];
     for row in pos_acts {
         for (m, &v) in mu_pos.iter_mut().zip(row) {
             *m += v / (pos_acts.len() as f64);
         }
     }
-    let mut gate_dir = mu_pos.clone();
+    let pos_norm = l2_norm(&mu_pos);
+    if !pos_norm.is_finite() || pos_norm <= 1e-12 {
+        return Err(V2CompilerError::InvalidConfig {
+            context: "synthesize_clamped_sod_2slot",
+            reason: "zero mean positive activation".into(),
+        });
+    }
+    let p_hat = normalize_unit_vec(&mu_pos).ok_or_else(|| V2CompilerError::InvalidConfig {
+        context: "synthesize_clamped_sod_2slot",
+        reason: "zero mean positive activation".into(),
+    })?;
+    let mut gate_dir = p_hat.clone();
+    let mut up_dir = mu_pos.clone();
+    let mut mu_off_for_polish: Option<Vec<f64>> = None;
+    let mut q_off_subspace: Option<crate::numerics::subspace::OrthonormalSubspace> = None;
     if !off_acts.is_empty() {
         let mut mu_off = vec![0.0_f64; d];
         for row in off_acts {
@@ -564,12 +595,32 @@ fn synthesize_clamped_sod_2slot(
             }
         }
         // Orthogonalize `w_up` against `mu_off` (`SubconePrism.miss_id`: `w_up · mu_off == 0`)
-        // and steer `w_gate` along `mu_pos - proj_{mu_pos}(mu_off)` / contrastive discriminant.
+        // and steer `w_gate` along the unit-sphere bisector `p_hat - o_hat` so every non-collinear
+        // or antipodal pair `(mu_pos, mu_off)` achieves symmetric positive/reverse-bias separation.
         let off_norm_sq: f64 = mu_off.iter().map(|v| v * v).sum();
-        if off_norm_sq > 1e-12 {
-            let proj: f64 = mu_pos.iter().zip(&mu_off).map(|(a, b)| a * b).sum::<f64>() / off_norm_sq;
-            for (g, &o) in gate_dir.iter_mut().zip(&mu_off) {
-                *g -= (proj + 2.0) * o;
+        if let Some(o_hat) = normalize_unit_vec(&mu_off) {
+            for (g, &o) in gate_dir.iter_mut().zip(&o_hat) {
+                *g -= o;
+            }
+            let proj: f64 =
+                mu_pos.iter().zip(&mu_off).map(|(a, b)| a * b).sum::<f64>() / off_norm_sq;
+            let mut projected_up = mu_pos.clone();
+            for (u, &o) in projected_up.iter_mut().zip(&mu_off) {
+                *u -= proj * o;
+            }
+            if l2_norm(&projected_up) > 1e-9 * pos_norm {
+                up_dir = projected_up;
+                let off_mat = StateMatrix::from_rows("sod_mu_off", std::slice::from_ref(&mu_off))?;
+                let q_off = crate::numerics::subspace::OrthonormalSubspace::from_row_space_svd(
+                    "sod_mu_off",
+                    &off_mat,
+                    1e-9,
+                    1,
+                )?;
+                if q_off.rank() > 0 {
+                    q_off_subspace = Some(q_off);
+                    mu_off_for_polish = Some(mu_off);
+                }
             }
         }
     }
@@ -599,12 +650,43 @@ fn synthesize_clamped_sod_2slot(
         scale_g = scale_g.max(-8.2 / d_off);
     }
 
-    let u_hat = normalize_unit_vec(&mu_pos).ok_or_else(|| V2CompilerError::InvalidConfig {
+    let u_hat = normalize_unit_vec(&up_dir).ok_or_else(|| V2CompilerError::InvalidConfig {
         context: "synthesize_clamped_sod_2slot",
         reason: "zero mean positive activation".into(),
     })?;
     let w_gate_bf16: Vec<bf16> = g_hat.iter().map(|&v| bf16::from_f64(v * scale_g)).collect();
-    let w_up_bf16: Vec<bf16> = u_hat.iter().map(|&v| bf16::from_f64(v)).collect();
+    let mut w_up_bf16: Vec<bf16> =
+        quantize_and_polish_bf16_nullspace(&u_hat, q_off_subspace.as_ref(), 8);
+    if let (Some(mu_off), Some(q_off)) = (&mu_off_for_polish, q_off_subspace.as_ref()) {
+        let off_dot = |cand: &[bf16]| -> f64 {
+            cand.iter()
+                .zip(mu_off)
+                .map(|(w, &m)| w.to_f64() * m)
+                .sum::<f64>()
+                .abs()
+        };
+        let mut best_err = off_dot(&w_up_bf16);
+        if best_err > 1e-7 {
+            // Exploit SwiGLU scale invariance (`mean_act` normalizes `w_down` below) across
+            // `[0.75, 1.25]` so low-dimensional BF16 lattices also achieve `< 1e-6` `miss_id` leakage.
+            let mut scaled_u = vec![0.0_f64; d];
+            for step in 1..=64 {
+                let alpha = 0.75 + 0.5 * (f64::from(step) / 64.0);
+                for (dst, &u) in scaled_u.iter_mut().zip(&u_hat) {
+                    *dst = alpha * u;
+                }
+                let cand = quantize_and_polish_bf16_nullspace(&scaled_u, Some(q_off), 8);
+                let err = off_dot(&cand);
+                if err < best_err {
+                    best_err = err;
+                    w_up_bf16 = cand;
+                    if best_err <= 1e-7 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
 
     let probe_slot = CompiledSlotBf16 {
         slot_offset: 0,

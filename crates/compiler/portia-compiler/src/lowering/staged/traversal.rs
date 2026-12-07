@@ -185,7 +185,7 @@ impl<'a> StageTraversal<'a> {
         Ok(session)
     }
 
-    pub(super) fn new(
+    pub(crate) fn new(
         circuit: &Circuit,
         allocation: &'a RegisterAllocationPlan,
         retained: BTreeSet<usize>,

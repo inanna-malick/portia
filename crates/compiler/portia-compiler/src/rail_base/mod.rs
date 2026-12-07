@@ -45,7 +45,7 @@ use crate::wire::{
 };
 use frunk_core::hlist::{HNil, Selector};
 use portia_core::{CartridgeBank, LayerIndex, MountPolicy, WireBankKey};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Heterogeneous `3`-axis compiler bus (`Runtime × Inputs × Signals × Interventions`).
 pub struct RailBase<Rt, InH, SigH, IntH> {
@@ -243,12 +243,29 @@ where
     }
 }
 
+/// Saved incoming predecessor state at the entry to a mixed `Parallel(lhs, rhs)` subtree
+/// containing at least one internal `Seq` barrier.
+#[derive(Debug, Clone)]
+pub struct PredecessorBranchSnapshot {
+    base_epoch: u64,
+    base_mounted_groups: BTreeSet<usize>,
+    base_layer_a_dense_deltas: Vec<ProjectedDenseEditSpec>,
+    base_manifest: Option<WireCartridgeManifestJson>,
+    outer_pending_layer_a: Vec<ProjectedDenseEditSpec>,
+    outer_pending_recurrent: Vec<(LayerIndex, CartridgeBank, WireDeltaNetHeadGateBiasJson)>,
+    outer_pending_swiglu: Vec<(MountPolicy, LayerIndex, WireSlotEntryJson)>,
+    log_marks: (usize, usize, usize),
+}
+
 /// Active upstream interventions replayed in `stage_forward` & `micro_probe` across `Seq(a, b)`
 /// barriers (`Edge 2`: automatic `DarkLens.put_put` preventing `L1B + L2` double-steering).
 #[derive(Debug, Clone, Default)]
 pub struct PredecessorOverlayState {
     /// Monotone causal barrier counter incremented on every `Seq(a, b)` commit.
     pub epoch: u64,
+    /// Monotone high-water epoch counter so sibling `Parallel(Seq(..), Seq(..))` branches
+    /// never alias `(epoch, stem_id, layer, hook)` keys in `MicroStemCache`.
+    epoch_high_water: u64,
     pub mounted_groups: BTreeSet<usize>,
     /// Upstream `Layer A` projected dense deltas replayed in-place before downstream hooks.
     pub layer_a_dense_deltas: Vec<ProjectedDenseEditSpec>,
@@ -257,12 +274,22 @@ pub struct PredecessorOverlayState {
     pending_layer_a: Vec<ProjectedDenseEditSpec>,
     pending_recurrent: Vec<(LayerIndex, CartridgeBank, WireDeltaNetHeadGateBiasJson)>,
     pending_swiglu: Vec<(MountPolicy, LayerIndex, WireSlotEntryJson)>,
+    /// Monotone slot upper-bound reservations `(mount, layer, slot_hi)` across all branches so
+    /// sibling `Parallel(Seq(..), ..)` branches allocate disjoint widened MLP slot ranges even
+    /// while replaying only the shared incoming predecessor manifest.
+    allocated_swiglu_hi: Vec<(MountPolicy, LayerIndex, usize)>,
+    /// Append-only staging log used to slice exact per-branch overlay deltas across mixed
+    /// `Parallel(lhs, rhs)` subtrees containing internal `Seq` barriers.
+    logged_layer_a: Vec<ProjectedDenseEditSpec>,
+    logged_recurrent: Vec<(LayerIndex, CartridgeBank, WireDeltaNetHeadGateBiasJson)>,
+    logged_swiglu: Vec<(MountPolicy, LayerIndex, WireSlotEntryJson)>,
     /// Committed overlay manifest replayed by `stage_forward` and `micro_probe`.
     pub manifest: Option<WireCartridgeManifestJson>,
 }
 
 impl PredecessorOverlayState {
     pub fn record_pending_dense(&mut self, spec: ProjectedDenseEditSpec) {
+        self.logged_layer_a.push(spec.clone());
         self.pending_layer_a.push(spec);
     }
 
@@ -272,6 +299,7 @@ impl PredecessorOverlayState {
         bank: CartridgeBank,
         bias: WireDeltaNetHeadGateBiasJson,
     ) {
+        self.logged_recurrent.push((layer, bank, bias.clone()));
         self.pending_recurrent.push((layer, bank, bias));
     }
 
@@ -281,7 +309,46 @@ impl PredecessorOverlayState {
         layer: LayerIndex,
         entry: WireSlotEntryJson,
     ) {
+        self.allocated_swiglu_hi.push((mount, layer, entry.slot_hi));
+        self.logged_swiglu.push((mount, layer, entry.clone()));
         self.pending_swiglu.push((mount, layer, entry));
+    }
+
+    #[must_use]
+    pub fn next_free_slot_lo(
+        &self,
+        mount: MountPolicy,
+        layer: LayerIndex,
+        base_intermediate_size: usize,
+    ) -> usize {
+        let mut max_hi = base_intermediate_size;
+        if let Some(m) = &self.manifest {
+            if let Some(entries) = m.permanent_static.get(&layer) {
+                for e in entries {
+                    max_hi = max_hi.max(e.slot_hi);
+                }
+            }
+            for (bk, layers) in &m.banks {
+                if mount.co_mounted_with(MountPolicy::DynamicBank(bk.bank())) {
+                    if let Some(entries) = layers.get(&layer) {
+                        for e in entries {
+                            max_hi = max_hi.max(e.slot_hi);
+                        }
+                    }
+                }
+            }
+        }
+        for (p_mount, p_layer, e) in &self.pending_swiglu {
+            if *p_layer == layer && mount.co_mounted_with(*p_mount) {
+                max_hi = max_hi.max(e.slot_hi);
+            }
+        }
+        for &(a_mount, a_layer, slot_hi) in &self.allocated_swiglu_hi {
+            if a_layer == layer && mount.co_mounted_with(a_mount) {
+                max_hi = max_hi.max(slot_hi);
+            }
+        }
+        max_hi
     }
 
     #[must_use]
@@ -291,8 +358,104 @@ impl PredecessorOverlayState {
             || !self.pending_swiglu.is_empty()
     }
 
+    /// Snapshot the incoming committed predecessor state before evaluating the LHS of a mixed
+    /// `Parallel(lhs, rhs)` subtree, setting aside any outer uncommitted writes so internal
+    /// `Seq` barriers inside `lhs` or `rhs` never commit them prematurely.
+    pub fn begin_parallel_branch(&mut self) -> PredecessorBranchSnapshot {
+        self.epoch_high_water = self.epoch_high_water.max(self.epoch);
+        PredecessorBranchSnapshot {
+            base_epoch: self.epoch,
+            base_mounted_groups: self.mounted_groups.clone(),
+            base_layer_a_dense_deltas: self.layer_a_dense_deltas.clone(),
+            base_manifest: self.manifest.clone(),
+            outer_pending_layer_a: std::mem::take(&mut self.pending_layer_a),
+            outer_pending_recurrent: std::mem::take(&mut self.pending_recurrent),
+            outer_pending_swiglu: std::mem::take(&mut self.pending_swiglu),
+            log_marks: (
+                self.logged_layer_a.len(),
+                self.logged_recurrent.len(),
+                self.logged_swiglu.len(),
+            ),
+        }
+    }
+
+    /// Restore the shared incoming predecessor state before evaluating the RHS sibling of a mixed
+    /// `Parallel(lhs, rhs)` subtree while keeping epoch and slot-allocation watermarks monotonic.
+    pub fn rewind_parallel_sibling(&mut self, snap: &PredecessorBranchSnapshot) {
+        self.epoch_high_water = self.epoch_high_water.max(self.epoch);
+        self.epoch = snap.base_epoch;
+        self.mounted_groups = snap.base_mounted_groups.clone();
+        self.layer_a_dense_deltas = snap.base_layer_a_dense_deltas.clone();
+        self.manifest = snap.base_manifest.clone();
+        self.pending_layer_a.clear();
+        self.pending_recurrent.clear();
+        self.pending_swiglu.clear();
+    }
+
+    /// Merge both branches' staged deltas back onto the incoming committed predecessor state so
+    /// downstream `Seq(Parallel(lhs, rhs), downstream)` commits the union of both branches while
+    /// any outer enclosing `Parallel` still sees `base_*` untouched.
+    pub fn finish_parallel_branches(
+        &mut self,
+        snap: PredecessorBranchSnapshot,
+    ) -> Result<(), V2CompilerError> {
+        self.epoch_high_water = self.epoch_high_water.max(self.epoch);
+        let (m_dense, m_rec, m_swiglu) = snap.log_marks;
+        let branch_dense = self.logged_layer_a[m_dense..].to_vec();
+        let branch_recurrent = self.logged_recurrent[m_rec..].to_vec();
+        let branch_swiglu = self.logged_swiglu[m_swiglu..].to_vec();
+
+        let mut seen_dense: BTreeSet<&str> = snap
+            .base_layer_a_dense_deltas
+            .iter()
+            .chain(&snap.outer_pending_layer_a)
+            .map(|d| d.tensor_name.as_str())
+            .collect();
+        for d in &branch_dense {
+            if !seen_dense.insert(d.tensor_name.as_str()) {
+                return Err(V2CompilerError::WireIntegrity(format!(
+                    "duplicate Layer-A PermanentDenseDelta target {:?} across Parallel branches",
+                    d.tensor_name
+                )));
+            }
+        }
+
+        let mut seen_rec: BTreeMap<(CartridgeBank, LayerIndex), &WireDeltaNetHeadGateBiasJson> =
+            BTreeMap::new();
+        if let Some(m) = &snap.base_manifest {
+            for (bk, gates) in &m.recurrent_span_gates {
+                for (&ly, bias) in &gates.layers {
+                    seen_rec.insert((bk.bank(), ly), bias);
+                }
+            }
+        }
+        for (ly, bank, bias) in snap.outer_pending_recurrent.iter().chain(&branch_recurrent) {
+            if let Some(prev) = seen_rec.insert((*bank, *ly), bias) {
+                if *prev != *bias {
+                    return Err(V2CompilerError::WireIntegrity(format!(
+                        "conflicting RecurrentSpanGate at bank {} layer {ly} across Parallel branches",
+                        bank.wire_key()
+                    )));
+                }
+            }
+        }
+
+        self.epoch = snap.base_epoch;
+        self.mounted_groups = snap.base_mounted_groups;
+        self.layer_a_dense_deltas = snap.base_layer_a_dense_deltas;
+        self.manifest = snap.base_manifest;
+
+        self.pending_layer_a = snap.outer_pending_layer_a;
+        self.pending_layer_a.extend(branch_dense);
+        self.pending_recurrent = snap.outer_pending_recurrent;
+        self.pending_recurrent.extend(branch_recurrent);
+        self.pending_swiglu = snap.outer_pending_swiglu;
+        self.pending_swiglu.extend(branch_swiglu);
+        Ok(())
+    }
+
     /// Commit all staged interventions from the LHS of `Seq(a, b)` into the active predecessor
-    /// overlay (`epoch += 1`), so `b` observes post-`a` `h_pre` (`DarkLens.put_put`).
+    /// overlay (`epoch = epoch_high_water + 1`), so `b` observes post-`a` `h_pre` (`DarkLens.put_put`).
     pub fn commit_barrier(
         &mut self,
         model_id: &str,
@@ -349,7 +512,8 @@ impl PredecessorOverlayState {
                 layers.entry(layer).or_default().push(entry);
             }
         }
-        self.epoch += 1;
+        self.epoch_high_water = self.epoch_high_water.max(self.epoch) + 1;
+        self.epoch = self.epoch_high_water;
         Ok(self.epoch)
     }
 }

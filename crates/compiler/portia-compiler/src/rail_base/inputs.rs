@@ -433,6 +433,16 @@ impl<D: StageDriver> AcquireInput<StageRailRt<'_, D>> for RolloutCaptureInput {
         slot: &mut InputSlot<Self>,
         req: &StageCaptureQuery,
     ) -> Result<Self::Data, Self::Error> {
+        if !rt.active_predecessor.layer_a_dense_deltas.is_empty() {
+            return Err(V2CompilerError::InvalidConfig {
+                context: "RolloutCaptureInput",
+                reason: format!(
+                    "StageCaptureRequest cannot replay {} committed Layer-A PermanentDenseDelta predecessor edit(s); use MicroStemInput (`micro_probe`) or export a Layer-A trunk checkpoint before StageTraversal capture",
+                    rt.active_predecessor.layer_a_dense_deltas.len()
+                ),
+            }
+            .into());
+        }
         let epoch = rt.active_predecessor.epoch;
         if let Some(hit) = slot.state.by_epoch.get(&(epoch, *req)) {
             return Ok(Arc::clone(hit));
