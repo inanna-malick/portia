@@ -1359,3 +1359,172 @@ fn closed_scope_and_bpe_plank_regressions_mask_fake_joins_implicit_alias_order_a
         );
     }
 }
+
+#[test]
+fn stub_first_partial_probe_preserves_relation_bits_rejects_stub_bare_columns_and_accepts_qualified_stub_joins() {
+    let tok = TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap();
+    let stub = TableSchema::new("distractor_stub_0", vec![]);
+    let described_a = TableSchema::new(
+        "described_a",
+        vec![
+            col_new("id", "INTEGER", true),
+            col_new("col", "TEXT", false),
+            col_new("units_a", "INTEGER", false),
+        ],
+    );
+    let described_b = TableSchema::new(
+        "described_b",
+        vec![
+            col_new("id", "INTEGER", true),
+            col_new("col_b", "TEXT", false),
+            col_new("units_b", "INTEGER", false),
+        ],
+    );
+    let described_c = TableSchema::new(
+        "described_c",
+        vec![
+            col_new("id", "INTEGER", true),
+            col_new("col_c", "TEXT", false),
+        ],
+    );
+
+    let stub_first_3 = [stub.clone(), described_a.clone(), described_b.clone()];
+    let stub_first_4 = [stub, described_a, described_b, described_c];
+
+    for (label, schemas) in [
+        ("stub_first_3", &stub_first_3[..]),
+        ("stub_first_4", &stub_first_4[..]),
+    ] {
+        for (tier_label, tier) in [
+            ("default", crate::ReadGrammarTier::default()),
+            (
+                "explicit_analytical",
+                crate::ReadGrammarTier::AnalyticalWithCteAndAliases,
+            ),
+        ] {
+            let analytical = tier == crate::ReadGrammarTier::AnalyticalWithCteAndAliases;
+            // Test both `Mode::Read` (`scoped_read = true, bounded = true`) and
+            // `Mode::Write` with `select_stmt` (`!wide && !bounded`: `scoped_read = false, wide_read = false`).
+            for (cfg_label, mode) in [("bounded_read", Mode::Read), ("unbounded_non_wide", Mode::Write)] {
+                let GrammarCartridgeSpec::LarkGrammar(lark) =
+                    crate::specialize_portable_lark_for_schemas_with_tier(
+                        schemas,
+                        "start: select_stmt \";\\n</sql>\"",
+                        mode,
+                        SqlDialectKind::Sqlite,
+                        &[],
+                        None,
+                        tier,
+                    )
+                else {
+                    panic!("expected LarkGrammar for {label} {tier_label} {cfg_label}");
+                };
+                let verifier = GrammarVerifier::with_limits(
+                    tok.clone(),
+                    GrammarUnderTest::Lark(std::sync::Arc::unwrap_or_clone(lark)),
+                    lark_bpe_proptest::worker_parser_limits(),
+                )
+                .unwrap();
+
+                let mut accepted = vec![
+                    "SELECT col, col_b FROM described_a JOIN described_b ON described_a.id = described_b.id WHERE units_a > 0;\n</sql>",
+                    "SELECT col, SUM(units_b) FROM described_a JOIN described_b ON described_a.id = described_b.id WHERE units_a > 0 GROUP BY col ORDER BY col;\n</sql>",
+                    "SELECT col, col_b FROM described_a JOIN described_b ON described_a.id = described_b.id ORDER BY units_b DESC;\n</sql>",
+                    "SELECT described_a.col FROM described_a JOIN distractor_stub_0 ON described_a.id = distractor_stub_0.any_col;\n</sql>",
+                    "SELECT described_a.col, distractor_stub_0.any_col FROM described_a LEFT JOIN distractor_stub_0 ON described_a.id = distractor_stub_0.any_col WHERE described_a.units_a > 0 ORDER BY described_a.col;\n</sql>",
+                ];
+                if analytical {
+                    accepted.extend([
+                        "SELECT col, col_b FROM described_a a JOIN described_b b ON a.id = b.id WHERE units_a > 0;\n</sql>",
+                        "SELECT col, SUM(units_b) FROM described_a a JOIN described_b b ON a.id = b.id WHERE units_a > 0 GROUP BY col ORDER BY col;\n</sql>",
+                        "SELECT a.col FROM described_a a JOIN distractor_stub_0 d ON a.id = d.any_col;\n</sql>",
+                        "SELECT a.col FROM described_a AS a LEFT JOIN distractor_stub_0 AS d ON a.id = d.any_col WHERE a.units_a > 0 ORDER BY a.col;\n</sql>",
+                        "SELECT a.col, d.any_col FROM described_a a CROSS JOIN distractor_stub_0 d WHERE a.units_a > 0;\n</sql>",
+                    ]);
+                    if schemas.len() == 4 {
+                        accepted.push(
+                            "SELECT col, col_b, col_c FROM described_a a JOIN described_b b ON a.id = b.id JOIN described_c c ON b.id = c.id WHERE units_a > 0 ORDER BY col_c;\n</sql>",
+                        );
+                    }
+                }
+                for sql in accepted {
+                    assert!(
+                        verifier.verify_string_greedy(sql).unwrap().is_accepted(),
+                        "{label}/{tier_label}/{cfg_label} rejected legal SQL: {sql}"
+                    );
+                }
+
+                let mut rejected = vec![
+                    "SELECT col FROM described_a JOIN distractor_stub_0 ON described_a.id = distractor_stub_0.any_col;\n</sql>",
+                    "SELECT described_a.col FROM described_a JOIN distractor_stub_0 ON described_a.id = distractor_stub_0.any_col WHERE col = 'x';\n</sql>",
+                    "SELECT described_a.col FROM described_a LEFT JOIN distractor_stub_0 ON described_a.id = distractor_stub_0.any_col WHERE units_a > 0;\n</sql>",
+                    "SELECT described_a.col FROM described_a CROSS JOIN distractor_stub_0 WHERE col = 'x';\n</sql>",
+                    "SELECT col FROM described_a CROSS JOIN distractor_stub_0;\n</sql>",
+                    "SELECT described_a.col, COUNT(*) FROM described_a JOIN distractor_stub_0 ON described_a.id = distractor_stub_0.any_col GROUP BY col;\n</sql>",
+                    "SELECT described_a.col FROM described_a JOIN distractor_stub_0 ON described_a.id = distractor_stub_0.any_col ORDER BY col;\n</sql>",
+                    "SELECT described_a.col FROM described_a LEFT JOIN distractor_stub_0 ON described_a.id = distractor_stub_0.any_col ORDER BY units_a;\n</sql>",
+                    "SELECT col FROM described_a a JOIN distractor_stub_0 d ON a.id = d.any_col;\n</sql>",
+                    "SELECT a.col FROM described_a a JOIN distractor_stub_0 d ON a.id = d.any_col WHERE col = 'x';\n</sql>",
+                    "SELECT a.col FROM described_a a LEFT JOIN distractor_stub_0 d ON a.id = d.any_col WHERE units_a > 0;\n</sql>",
+                    "SELECT a.col FROM described_a a CROSS JOIN distractor_stub_0 d WHERE col = 'x';\n</sql>",
+                    "SELECT col FROM described_a a CROSS JOIN distractor_stub_0 d;\n</sql>",
+                    "SELECT a.col, COUNT(*) FROM described_a a JOIN distractor_stub_0 d ON a.id = d.any_col GROUP BY col;\n</sql>",
+                    "SELECT a.col FROM described_a a JOIN distractor_stub_0 d ON a.id = d.any_col ORDER BY col;\n</sql>",
+                    "SELECT a.col FROM described_a a CROSS JOIN distractor_stub_0 d ORDER BY units_a;\n</sql>",
+                ];
+                if analytical && schemas.len() == 4 {
+                    // Repeated physical `described_a` must not reuse `described_a`'s original bit index (1 << 1).
+                    rejected.push(
+                        "SELECT col FROM described_a a1 JOIN described_b b ON a1.id = b.id JOIN described_a a2 ON b.id = a2.id;\n</sql>",
+                    );
+                }
+                for sql in rejected {
+                    assert!(
+                        !verifier.verify_string_greedy(sql).unwrap().is_accepted(),
+                        "{label}/{tier_label}/{cfg_label} accepted illegal SQL: {sql}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Exercise `!wide && !bounded && !separate_join` (`INSERT ... SELECT` in `Mode::Write` where
+    // `integrated_join_head = false`, plus `Mode::Write` `WITH ... INSERT`):
+    let GrammarCartridgeSpec::LarkGrammar(write_dml_lark) =
+        crate::specialize_portable_lark_for_schemas_with_tier(
+            &stub_first_3,
+            "start: (update_stmt | insert_stmt | delete_stmt) \";\\n</sql>\"",
+            Mode::Write,
+            SqlDialectKind::Sqlite,
+            &[],
+            None,
+            crate::ReadGrammarTier::AnalyticalWithCteAndAliases,
+        )
+    else {
+        panic!("expected Mode::Write LarkGrammar");
+    };
+    let write_v = GrammarVerifier::with_limits(
+        tok,
+        GrammarUnderTest::Lark(std::sync::Arc::unwrap_or_clone(write_dml_lark)),
+        lark_bpe_proptest::worker_parser_limits(),
+    )
+    .unwrap();
+    assert!(
+        write_v
+            .verify_string_greedy(
+                "INSERT INTO described_a (id, col, units_a) SELECT a.id, a.col, a.units_a FROM described_a a JOIN distractor_stub_0 d ON a.id = d.any_col;\n</sql>"
+            )
+            .unwrap()
+            .is_accepted(),
+        "rejected qualified stub join inside Mode::Write INSERT ... SELECT (!separate_join)"
+    );
+    assert!(
+        !write_v
+            .verify_string_greedy(
+                "INSERT INTO described_a (id, col, units_a) SELECT a.id, col, a.units_a FROM described_a a JOIN distractor_stub_0 d ON a.id = d.any_col;\n</sql>"
+            )
+            .unwrap()
+            .is_accepted(),
+        "accepted bare column with stub join inside Mode::Write INSERT ... SELECT"
+    );
+}

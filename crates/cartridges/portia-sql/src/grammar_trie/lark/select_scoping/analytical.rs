@@ -64,9 +64,12 @@ pub(super) fn emit_grouped_calculation(out: &mut String, prefix: &str, family: &
 /// FROM frame. The source is read left to right, so the native Lark parameter
 /// can carry the set of previously declared tables, even across a long JOIN.
 fn emit_distinct_aliased_source(out: &mut String, relations: &[CompiledReadRelationSpec]) {
-    let typed: Vec<&CompiledReadRelationSpec> =
-        relations.iter().filter(|r| !r.untyped_any).collect();
-    if let [left, right] = typed.as_slice() {
+    let typed: Vec<(usize, &CompiledReadRelationSpec)> = relations
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| !r.untyped_any)
+        .collect();
+    if let [(_, left), (_, right)] = typed.as_slice() {
         // After the second distinct physical table, this FROM frame is complete.
         let left = &left.tbl_term_name;
         let right = &right.tbl_term_name;
@@ -78,9 +81,9 @@ fn emit_distinct_aliased_source(out: &mut String, relations: &[CompiledReadRelat
         return;
     }
     let mut first = Vec::new();
-    for (idx, relation) in typed.iter().enumerate() {
+    for &(rel_idx, relation) in &typed {
         let table = &relation.tbl_term_name;
-        let mask = 1u64 << idx;
+        let mask = 1u64 << rel_idx;
         first.push(format!(
             "{table} aj_needs_alias_hop::{mask} | {table} anal_alias aj_hop::{mask}"
         ));
@@ -89,10 +92,10 @@ fn emit_distinct_aliased_source(out: &mut String, relations: &[CompiledReadRelat
     for (suffix, constraint) in [("on", " aj_constraint"), ("cross", "")] {
         let mut with_alias = Vec::new();
         let mut needs_alias = Vec::new();
-        for (idx, relation) in typed.iter().enumerate() {
+        for &(rel_idx, relation) in &typed {
             let table = &relation.tbl_term_name;
-            let mask = 1u64 << idx;
-            let guard = format!(" %if bit_clear({idx})");
+            let mask = 1u64 << rel_idx;
+            let guard = format!(" %if bit_clear({rel_idx})");
             let more = format!("aj_more::bit_or({mask})");
             with_alias.push(format!("( {table} anal_alias?{constraint} {more} ){guard}"));
             needs_alias.push(format!("( {table}{constraint} aj_needs_alias_hop::bit_or({mask}) ){guard} | ( {table} anal_alias{constraint} {more} ){guard}"));
@@ -143,7 +146,12 @@ fn emit_aliased_physical_join(
             };
             let typing = match partition {
                 super::SelectExprColumnPartition::AllUntyped => {
-                    let any = source("column_name", "qual_any_col", !relations.is_empty());
+                    let raw_col = if relations.iter().any(|r| r.untyped_any) {
+                        "any_name"
+                    } else {
+                        "column_name"
+                    };
+                    let any = source(raw_col, "qual_any_col", !relations.is_empty());
                     ScopedColumnTyping {
                         dialect,
                         physical_scope: None,

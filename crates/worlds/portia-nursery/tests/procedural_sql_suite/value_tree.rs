@@ -700,16 +700,27 @@ fn scenario_tree_valuetree_shrinks_realistic_corporate_to_anodyne_and_rebinds_pe
     sib_op["state"]["projection"] = serde_json::to_value(flipped_billing).unwrap();
     let legacy_sibling: ProceduralSqlWorld = serde_json::from_value(legacy_sibling_json).unwrap();
     let legacy_arms = [*legacy_tree.world.causal_state(), *legacy_sibling.causal_state()];
-    let (shrunk_legacy, _) = portia_nursery::roguelite_lattice::smallest_reproducing_causal_pair(
-        legacy_arms,
-        |pair| -> anyhow::Result<Option<()>> {
-            let _w0 = legacy_tree.world.with_causal_state(pair[0])?;
-            let _w1 = legacy_sibling.with_causal_state(pair[1])?;
-            Ok((pair[0].operational_rows.get() >= 2).then_some(()))
-        },
-    )
-    .unwrap()
-    .unwrap();
+    let (shrunk_legacy, _) =
+        portia_nursery::roguelite_lattice::smallest_reproducing_world_causal_pair(
+            [&legacy_tree.world, &legacy_sibling],
+            |pair| -> anyhow::Result<Option<()>> {
+                let _w0 = legacy_tree.world.with_causal_state(pair[0])?;
+                let _w1 = legacy_sibling.with_causal_state(pair[1])?;
+                Ok((pair[0].operational_rows.get() >= 2).then_some(()))
+            },
+        )
+        .unwrap()
+        .unwrap();
     assert_eq!(shrunk_legacy[0].operational_rows.get(), 2);
     assert!(shrunk_legacy[0].entity_names.is_realistic());
+    let propagated_err = portia_nursery::roguelite_lattice::smallest_reproducing_causal_pair(
+        legacy_arms,
+        |pair| -> Result<Option<()>, &'static str> {
+            if !pair[0].entity_names.is_realistic() {
+                return Err("sqlite replay io failure");
+            }
+            Ok((pair[0].operational_rows.get() >= 2).then_some(()))
+        },
+    );
+    assert_eq!(propagated_err, Err("sqlite replay io failure"));
 }

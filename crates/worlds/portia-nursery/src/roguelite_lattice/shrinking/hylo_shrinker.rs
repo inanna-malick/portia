@@ -283,7 +283,7 @@ pub fn smallest_reproducing_causal_pair<W, E>(
     arms: [CausalWorldState; 2],
     replay: impl FnMut([CausalWorldState; 2]) -> Result<Option<W>, E>,
 ) -> Result<Option<([CausalWorldState; 2], W)>, E> {
-    smallest_reproducing_causal_pair_with_entity_shrink(arms, true, false, replay)
+    smallest_reproducing_causal_pair_with_entity_shrink(arms, true, replay)
 }
 
 pub fn smallest_reproducing_world_causal_pair<W, E>(
@@ -292,13 +292,12 @@ pub fn smallest_reproducing_world_causal_pair<W, E>(
 ) -> Result<Option<([CausalWorldState; 2], W)>, E> {
     let arms = [*worlds[0].causal_state(), *worlds[1].causal_state()];
     let allow_entity_shrink = worlds[0].uses_business_names() && worlds[1].uses_business_names();
-    smallest_reproducing_causal_pair_with_entity_shrink(arms, allow_entity_shrink, true, replay)
+    smallest_reproducing_causal_pair_with_entity_shrink(arms, allow_entity_shrink, replay)
 }
 
 fn smallest_reproducing_causal_pair_with_entity_shrink<W, E>(
     arms: [CausalWorldState; 2],
     allow_entity_shrink: bool,
-    strict_entity_error: bool,
     mut replay: impl FnMut([CausalWorldState; 2]) -> Result<Option<W>, E>,
 ) -> Result<Option<([CausalWorldState; 2], W)>, E> {
     let upper = (
@@ -321,12 +320,8 @@ fn smallest_reproducing_causal_pair_with_entity_shrink<W, E>(
             upper.2
         };
     let floor = (NonZeroU16::MIN, OperationalDisturbances::default(), floor_names);
-    let mut entity_rebindable = true;
     let smaller = visit_coordinates(floor, |&(rows, disturbances, entity_names), queue| {
         if (rows, disturbances, entity_names) == upper {
-            return ControlFlow::Continue(());
-        }
-        if !entity_rebindable && entity_names != upper.2 {
             return ControlFlow::Continue(());
         }
         let candidate = arms.map(|arm| CausalWorldState {
@@ -337,14 +332,7 @@ fn smallest_reproducing_causal_pair_with_entity_shrink<W, E>(
         });
         match replay(candidate) {
             Ok(Some(witness)) => return ControlFlow::Break(Ok((candidate, witness))),
-            Err(error) if strict_entity_error || entity_names == upper.2 => {
-                return ControlFlow::Break(Err(error));
-            }
-            Err(_) => {
-                entity_rebindable = false;
-                queue.push_back((rows, disturbances, upper.2));
-                return ControlFlow::Continue(());
-            }
+            Err(error) => return ControlFlow::Break(Err(error)),
             Ok(None) => {}
         }
         if rows < upper.0 {

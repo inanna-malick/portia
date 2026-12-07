@@ -355,7 +355,16 @@ fn emit_post_expressions(out: &mut String, relations: &[CompiledReadRelationSpec
             let _ = writeln!(out, "{leaf}::_: {}", qualified.join(" | "));
             joined.push(leaf);
         }
-        let repeated = (!joined.is_empty()).then(|| joined.join(" | "));
+        let any_untyped = relations.iter().any(|r| r.untyped_any);
+        let repeated = if any_untyped && matches!(i, 1 | 2) {
+            let mut rep = vec!["aw_leaf_dot any_name".to_owned()];
+            if !qualified.is_empty() {
+                rep.push(format!("aw_leaf_qualified_{kind}"));
+            }
+            Some(rep.join(" | "))
+        } else {
+            (!joined.is_empty()).then(|| joined.join(" | "))
+        };
         let can_track_distinct_untyped = packed && 2 * relations.len() <= HOPS_BIT as usize;
         let untyped_indices: Vec<usize> = relations
             .iter()

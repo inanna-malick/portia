@@ -67,10 +67,12 @@ pub(super) fn emit_homonym_qualified_join_rules(
     let multi_table_available = rel_specs.len() >= 2;
     let any_self_fk = rel_specs.iter().any(|r| r.has_self_fk);
 
-    let bounded = scoped_read && (2..=super::MAX_SCOPED_QUALIFIER_RELATIONS).contains(&rel_specs.len());
+    let bounded = separate_join
+        && scoped_read
+        && (2..=super::MAX_SCOPED_QUALIFIER_RELATIONS).contains(&rel_specs.len());
     let any_untyped = rel_specs.iter().any(|r| r.untyped_any);
-    let allow_unqualified_unique =
-        !unique_columns.is_empty() && (!any_untyped || rel_specs.len() <= u64::BITS as usize);
+    let allow_unqualified_unique = !unique_columns.is_empty()
+        && (!any_untyped || (separate_join && rel_specs.len() <= u64::BITS as usize));
 
     let cross_sets = partition_columns_by_homonym(
         dedup_schemas.iter().flat_map(|sc| sc.columns.iter()),
@@ -282,8 +284,9 @@ pub(super) fn emit_homonym_qualified_join_rules(
         }
     };
     let mut join_typing = build_join_typing(true);
-    let wide_untyped_qualified_head = wide_read && any_untyped && allow_unqualified_unique && separate_join;
-    let qualified_join_typing = wide_untyped_qualified_head.then(|| build_join_typing(false));
+    let untyped_qualified_head =
+        !bounded && any_untyped && allow_unqualified_unique && separate_join;
+    let qualified_join_typing = untyped_qualified_head.then(|| build_join_typing(false));
 
     let open_aliases = analytical_aliases && allow_unqualified_unique;
     if open_aliases {
@@ -452,6 +455,72 @@ pub(super) fn emit_homonym_qualified_join_rules(
             false,
             OrderedEnd::OrderOrCompound,
         );
+        if untyped_qualified_head {
+            let q_ordinary = "jnq_join_constraint";
+            let mut q_branches = Vec::new();
+            if multi_table_available {
+                q_branches.extend(CatalogHops::Ordinary(q_ordinary).emit(
+                    out,
+                    "jnq_bare_source",
+                    rel_specs,
+                    false,
+                    None,
+                ));
+            }
+            for (index, rel) in rel_specs.iter().enumerate().filter(|(_, r)| r.has_self_fk) {
+                let table = &rel.tbl_term_name;
+                let pair = format!(
+                    "{table} K_AS {self_a_lit} join_operator {table} K_AS {self_b_lit} {q_ordinary}"
+                );
+                if !require_unread_in_join || rel.allowed_single {
+                    q_branches.push(pair.clone());
+                }
+                if multi_table_available {
+                    let closed = ClosedSelfPair {
+                        source: pair,
+                        relation_index: index,
+                    };
+                    let name = format!("jnq_self_source_{index}");
+                    q_branches.extend(CatalogHops::Ordinary(q_ordinary).emit(
+                        out,
+                        &name,
+                        rel_specs,
+                        false,
+                        Some(&closed),
+                    ));
+                }
+            }
+            let jnq_constraint_rhs = match all_schemas_using {
+                Some(AllSchemasUsing::EmptySchemaFallback(u_clause))
+                    if discovered_pairs.is_empty() =>
+                {
+                    format!("K_ON jnq_sc_expr | {u_clause}")
+                }
+                Some(AllSchemasUsing::EmptySchemaFallback(_) | AllSchemasUsing::TypedShared(_))
+                | None => "K_ON jnq_sc_expr".to_string(),
+            };
+            let _ = writeln!(
+                out,
+                "join_multi_qualified_clause\t: {}\njnq_join_constraint\t: {jnq_constraint_rhs}\n\
+                 jnq_having_expr\t: jnq_expr\n\
+                 jnq_sc_ordering_term\t: jnq_sc_ord_expr SORT_DIR?\n\
+                 jnq_ordering_term\t: jnq_ord_expr SORT_DIR?",
+                q_branches.join("\n                  | ")
+            );
+            emit_from_tails_ord_and_core(
+                out,
+                "jnq_",
+                Some("join_multi_qualified_clause"),
+                "jnq_sc_expr",
+                "jnq_sc_proj_expr",
+                "jnq_having_expr",
+                "jnq_agg_having_expr",
+                "jnq_sc_ordering_term",
+                "jnq_ordering_term",
+                false,
+                OrderedEnd::OrderOrCompound,
+            );
+        }
         None
     };
     if !separate_join {
@@ -540,7 +609,7 @@ pub(super) fn emit_homonym_qualified_join_rules(
             let other = format!("{name}_unqualified");
             let _ = writeln!(out, "{name}: {plain} | {other}");
             other
-        } else if wide_untyped_qualified_head {
+        } else if untyped_qualified_head {
             let q_head = if ending == "core" {
                 "jnq_core"
             } else {

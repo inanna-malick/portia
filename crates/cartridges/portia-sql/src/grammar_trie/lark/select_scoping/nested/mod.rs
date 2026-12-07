@@ -249,12 +249,19 @@ fn emit_values(
         }
         let table = &relation.tbl_term_name;
         wildcards.push(format!("{table} QUALIFIED_STAR"));
-        let overlaps = matches!(scope, Columns::Visible(_)) && relation
-            .col_keys
-            .iter()
-            .any(|key| owners.get(key.as_str()) != Some(&1));
+        let has_untyped = mask.count_ones() > 1
+            && relations
+                .iter()
+                .enumerate()
+                .any(|(i, r)| mask & (1 << i) != 0 && r.untyped_any);
+        let overlaps = matches!(scope, Columns::Visible(_))
+            && (has_untyped
+                || relation
+                    .col_keys
+                    .iter()
+                    .any(|key| owners.get(key.as_str()) != Some(&1)));
         let bare = format!("NESTED_BARE_{mask}_{index}");
-        let unique = if overlaps {
+        let unique = if overlaps && !has_untyped {
             compile_schema_ident_terminal(
                 schemas[relation.schema_idx]
                     .columns

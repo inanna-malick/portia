@@ -332,4 +332,12 @@ fn operational_shrink_axis_and_causal_pair_shrink_entity_names() {
     .unwrap();
     assert_eq!(kept_realistic[0].operational_rows.get(), 2);
     assert_eq!(kept_realistic[0].entity_names, EntityNameStyle::RealisticCorporate);
+
+    let replay_err = smallest_reproducing_causal_pair(arms, |pair| -> Result<Option<()>, &'static str> {
+        if !pair[0].entity_names.is_realistic() {
+            return Err("replay failure must not be swallowed");
+        }
+        Ok(Some(()))
+    });
+    assert_eq!(replay_err, Err("replay failure must not be swallowed"));
 }
