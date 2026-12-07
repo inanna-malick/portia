@@ -28,9 +28,97 @@ use std::time::{Duration, Instant};
 
 const PING_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 
-#[cfg(unix)]
-unsafe extern "C" {
-    fn geteuid() -> u32;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod peer_cred {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+
+    pub(super) fn stream_peer_effective_uid(stream: &UnixStream) -> std::io::Result<u32> {
+        let mut cred = nix::libc::ucred {
+            pid: 0,
+            uid: nix::libc::uid_t::MAX,
+            gid: nix::libc::gid_t::MAX,
+        };
+        let expected_len =
+            nix::libc::socklen_t::try_from(std::mem::size_of::<nix::libc::ucred>())
+                .map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "invalid libc::ucred layout size",
+                    )
+                })?;
+        let mut len = expected_len;
+        // SAFETY: `stream.as_raw_fd()` is a live Unix domain stream socket FD and `cred` is a
+        // properly aligned `libc::ucred` stack buffer of `expected_len` bytes, using the exact
+        // target-arch `libc::{SOL_SOCKET, SO_PEERCRED}` constants (e.g. `21` on `powerpc64`).
+        let rc = unsafe {
+            nix::libc::getsockopt(
+                stream.as_raw_fd(),
+                nix::libc::SOL_SOCKET,
+                nix::libc::SO_PEERCRED,
+                (&raw mut cred).cast::<nix::libc::c_void>(),
+                &raw mut len,
+            )
+        };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if len != expected_len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("unexpected SO_PEERCRED length {len} (expected {expected_len})"),
+            ));
+        }
+        #[allow(clippy::useless_conversion)]
+        Ok(u32::from(cred.uid))
+    }
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+))]
+mod peer_cred {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+
+    pub(super) fn stream_peer_effective_uid(stream: &UnixStream) -> std::io::Result<u32> {
+        let mut uid: nix::libc::uid_t = nix::libc::uid_t::MAX;
+        let mut gid: nix::libc::gid_t = nix::libc::gid_t::MAX;
+        // SAFETY: `stream.as_raw_fd()` is a live Unix domain stream socket FD and `uid`/`gid`
+        // point to valid writable `libc::{uid_t, gid_t}` stack slots.
+        let rc = unsafe { nix::libc::getpeereid(stream.as_raw_fd(), &raw mut uid, &raw mut gid) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        #[allow(clippy::useless_conversion)]
+        Ok(u32::from(uid))
+    }
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+)))]
+mod peer_cred {
+    use std::os::unix::net::UnixStream;
+
+    pub(super) fn stream_peer_effective_uid(_stream: &UnixStream) -> std::io::Result<u32> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Unix domain socket peer-credential verification is unsupported on this OS",
+        ))
+    }
 }
 
 /// Startup configuration forwarded when `session open` auto-spawns a background `rpc --unix-socket` daemon.
@@ -136,15 +224,29 @@ impl TryFrom<DaemonSpawnConfig> for RpcServerCliArgs {
 /// Return the effective POSIX UID of the current process (`0` subprocesses, immune to `$UID`).
 #[must_use]
 pub fn current_effective_uid() -> u32 {
-    #[cfg(unix)]
-    {
-        // SAFETY: POSIX `geteuid()` is async-signal-safe, takes no arguments, and always succeeds.
-        unsafe { geteuid() }
+    // SAFETY: POSIX `geteuid()` is async-signal-safe, takes no arguments, and always succeeds.
+    #[allow(clippy::useless_conversion)]
+    u32::from(unsafe { nix::libc::geteuid() })
+}
+
+fn verify_unix_stream_peer_uid(
+    stream: &UnixStream,
+    socket_path: &Path,
+    expected_uid: u32,
+) -> Result<()> {
+    let actual_uid = peer_cred::stream_peer_effective_uid(stream).with_context(|| {
+        format!(
+            "failed verifying peer credentials (SO_PEERCRED) on Portia session socket {:?}",
+            socket_path
+        )
+    })?;
+    if actual_uid != expected_uid {
+        bail!(
+            "refusing to talk to untrusted listener on {:?}: socket peer UID {actual_uid} does not match current effective UID {expected_uid}",
+            socket_path
+        );
     }
-    #[cfg(not(unix))]
-    {
-        0
-    }
+    Ok(())
 }
 
 /// Resolve `--socket <PATH>`, falling back to `$PORTIA_SESSION_SOCKET`, then `/tmp/portia-session-$UID.sock`.
@@ -162,11 +264,12 @@ pub fn resolve_default_session_socket_path(explicit: Option<&Path>) -> PathBuf {
     PathBuf::from(format!("/tmp/portia-session-{}.sock", current_effective_uid()))
 }
 
-fn rpc_call_unix_socket_with_timeout(
+pub(super) fn rpc_call_unix_socket_with_expected_uid(
     socket_path: &Path,
     method: &str,
     params: Value,
     io_timeout: Option<Duration>,
+    expected_uid: u32,
 ) -> Result<Value> {
     validate_unix_socket_path_len(socket_path)?;
     let mut stream = UnixStream::connect(socket_path).with_context(|| {
@@ -175,6 +278,7 @@ fn rpc_call_unix_socket_with_timeout(
             socket_path, socket_path
         )
     })?;
+    verify_unix_stream_peer_uid(&stream, socket_path, expected_uid)?;
     if let Some(dur) = io_timeout {
         let _ = stream.set_read_timeout(Some(dur));
         let _ = stream.set_write_timeout(Some(dur));
@@ -203,6 +307,21 @@ fn rpc_call_unix_socket_with_timeout(
             bail!("RPC error ({}): {}", err.code, err.message)
         }
     }
+}
+
+fn rpc_call_unix_socket_with_timeout(
+    socket_path: &Path,
+    method: &str,
+    params: Value,
+    io_timeout: Option<Duration>,
+) -> Result<Value> {
+    rpc_call_unix_socket_with_expected_uid(
+        socket_path,
+        method,
+        params,
+        io_timeout,
+        current_effective_uid(),
+    )
 }
 
 /// Execute one synchronous `JSON-RPC 2.0` call against `socket_path` and return the unwrapped `result`.
@@ -244,9 +363,9 @@ fn read_captured_stderr(file: Option<&mut File>) -> String {
         return String::new();
     };
     let _ = f.seek(SeekFrom::Start(0));
-    let mut buf = String::new();
-    let _ = f.take(16 * 1024).read_to_string(&mut buf);
-    buf.trim().to_string()
+    let mut buf = Vec::new();
+    let _ = f.take(16 * 1024).read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).trim().to_string()
 }
 
 /// Ensure a live `portia-cli rpc --unix-socket <socket_path>` daemon responds to `"ping"`.

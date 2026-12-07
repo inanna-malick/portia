@@ -4280,6 +4280,7 @@ name = "portia-rpc"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "nix 0.29.0",
  "portia-arch",
  "portia-core",
  "portia-runtime",

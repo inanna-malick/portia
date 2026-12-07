@@ -253,7 +253,7 @@ proptest! {
                     match shadow.get_mut(&sid) {
                         Some(st) if st.mode == ShadowMode::Idle => {
                             if st.needs_reset { st.probed = false; st.needs_reset = false; }
-                            if !chitchat && (st.empty_mem || st.read_only) {
+                            if !chitchat && (st.read_only || (st.empty_mem && st.yolo)) {
                                 prop_assert!(matches!(resp.outcome, JsonRpcOutcome::Error(_)));
                                 st.needs_reset = true;
                             } else {
@@ -273,7 +273,7 @@ proptest! {
                                     prop_assert_eq!(&val["options"], &json!(["ALLOW", "DENY"]));
                                     prop_assert_eq!(&val["accepts_revision_note"], &json!(true));
                                     prop_assert_eq!(&val["breakpoint"]["widget"], &json!("write_sql_confirm"));
-                                    st.probed = true;
+                                    st.probed = !st.empty_mem;
                                     st.mode = ShadowMode::AwaitingWriteConfirm;
                                 }
                             }
@@ -292,13 +292,20 @@ proptest! {
                     let resp = server.dispatch_rpc_request(req_id, "session.resume", Some(params));
                     match shadow.get_mut(&sid) {
                         Some(st) if st.mode == ShadowMode::AwaitingWriteConfirm => {
-                            let JsonRpcOutcome::Result(val) = resp.outcome else {
-                                prop_assert!(false, "approve failed: {:?}", resp.outcome);
-                                unreachable!();
-                            };
-                            prop_assert_eq!(val["status"].as_str(), Some("completed"));
-                            prop_assert_eq!(&val["writes_committed"], &json!(1));
-                            st.mode = ShadowMode::Idle;
+                            if st.empty_mem {
+                                prop_assert!(matches!(resp.outcome, JsonRpcOutcome::Error(_)));
+                                st.mode = ShadowMode::Idle;
+                                st.probed = false;
+                                st.needs_reset = true;
+                            } else {
+                                let JsonRpcOutcome::Result(val) = resp.outcome else {
+                                    prop_assert!(false, "approve failed: {:?}", resp.outcome);
+                                    unreachable!();
+                                };
+                                prop_assert_eq!(val["status"].as_str(), Some("completed"));
+                                prop_assert_eq!(&val["writes_committed"], &json!(1));
+                                st.mode = ShadowMode::Idle;
+                            }
                         }
                         _ => prop_assert!(matches!(resp.outcome, JsonRpcOutcome::Error(_))),
                     }

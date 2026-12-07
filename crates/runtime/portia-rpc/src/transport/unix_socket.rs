@@ -45,11 +45,7 @@ impl Drop for SocketCleanupGuard {
 }
 
 fn probe_active_listener(socket_path: &Path) -> bool {
-    let Ok(stream) = StdUnixStream::connect(socket_path) else {
-        return false;
-    };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
-    true
+    StdUnixStream::connect(socket_path).is_ok()
 }
 
 fn prepare_socket_path_for_bind(socket_path: &Path) -> Result<()> {
@@ -194,6 +190,7 @@ async fn serve_bound_listener_async(
     let server = Arc::new(SessionFleetServer::new(defaults));
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let mut client_tasks: JoinSet<()> = JoinSet::new();
+    let mut last_backoff_warn: Option<std::time::Instant> = None;
 
     loop {
         if *shutdown_rx.borrow() {
@@ -210,7 +207,41 @@ async fn serve_bound_listener_async(
                         if *shutdown_rx.borrow() {
                             break;
                         }
-                        return Err(err).context("failed accepting Unix socket connection");
+                        if matches!(
+                            err.raw_os_error(),
+                            Some(nix::libc::EBADF | nix::libc::EINVAL | nix::libc::ENOTSOCK)
+                        ) {
+                            return Err(err).context("failed accepting Unix socket connection");
+                        }
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                        ) {
+                            continue;
+                        }
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::ConnectionAborted
+                                | std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::TimedOut
+                        ) {
+                            continue;
+                        }
+                        let now = std::time::Instant::now();
+                        if last_backoff_warn
+                            .is_none_or(|prev| now.duration_since(prev) >= Duration::from_secs(5))
+                        {
+                            last_backoff_warn = Some(now);
+                            eprintln!(
+                                "portia-rpc: transient accept error on Unix socket (backing off 50ms): {err}"
+                            );
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = shutdown_rx.changed() => break,
+                            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                        }
+                        continue;
                     }
                 };
                 let srv = Arc::clone(&server);
@@ -246,6 +277,18 @@ pub async fn serve_unix_socket_async(socket_path: &Path, defaults: RpcServerCliA
     serve_bound_listener_async(std_listener, defaults).await
 }
 
+fn run_on_fresh_multi_thread_runtime(
+    std_listener: StdUnixListener,
+    defaults: RpcServerCliArgs,
+) -> Result<()> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .context("failed building tokio runtime for Unix socket RPC server")?;
+    rt.block_on(serve_bound_listener_async(std_listener, defaults))
+}
+
 /// Bind `socket_path` (`0600`) and serve concurrent/sequential newline-delimited `JSON-RPC 2.0`
 /// clients against a shared [`SessionFleetServer`] until `"daemon.shutdown"`.
 pub fn serve_unix_socket(socket_path: &Path, defaults: RpcServerCliArgs) -> Result<()> {
@@ -258,14 +301,12 @@ pub fn serve_unix_socket(socket_path: &Path, defaults: RpcServerCliArgs) -> Resu
                 handle.block_on(serve_bound_listener_async(std_listener, defaults))
             })
         }
-        Ok(_) | Err(_) => {
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()
-                .context("failed building tokio runtime for Unix socket RPC server")?;
-            rt.block_on(serve_bound_listener_async(std_listener, defaults))
-        }
+        Ok(_) => std::thread::spawn(move || {
+            run_on_fresh_multi_thread_runtime(std_listener, defaults)
+        })
+        .join()
+        .map_err(|_| anyhow::anyhow!("Unix socket RPC server thread panicked"))?,
+        Err(_) => run_on_fresh_multi_thread_runtime(std_listener, defaults),
     }
 }
 

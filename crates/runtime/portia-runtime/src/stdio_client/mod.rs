@@ -72,7 +72,7 @@ use portia_core::relay::{BankResolutionPolicy, RelayPhase};
 use portia_core::{
     CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, Mode, NormalizedWireChunk, PenOwner,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -87,7 +87,7 @@ pub struct StdioQwenWorkerClient {
     launch_command: Option<Vec<String>>,
     stdin: ChildStdin,
     stdout_rx: Receiver<std::io::Result<String>>,
-    stderr_log: Arc<Mutex<Vec<String>>>,
+    stderr_log: Arc<Mutex<VecDeque<String>>>,
     rpc_timeout: Duration,
     rpc_timeout_explicit: bool,
     own_process_group: bool,
@@ -156,9 +156,16 @@ impl StdioQwenWorkerClient {
         };
         match self.query_stdio_worker_on_slot(None, &req)? {
             WorkerResponse::ReloadedCartridge { reply } => {
-                let banks: std::collections::BTreeSet<_> = reply.available_banks.iter().map(|key|
-                    CartridgeBank::from_wire_key(key).ok_or_else(|| WorkerFatalError::ProtocolMismatch(format!("unknown bank {key}")))
-                ).collect::<std::result::Result<_, _>>()?;
+                let banks: std::collections::BTreeSet<_> = reply
+                    .available_banks
+                    .iter()
+                    .map(|key| {
+                        CartridgeBank::from_wire_key(key).ok_or_else(|| {
+                            WorkerFatalError::ProtocolMismatch(format!("unknown bank {key}"))
+                        })
+                    })
+                    .collect::<std::result::Result<_, _>>()
+                    .map_err(|err| self.fail_fatal(err))?;
                 let mut provenance = self.provenance.clone();
                 provenance.bank_release = inspected.as_ref().and_then(|c| c.provenance().bank_release.clone());
                 provenance.cartridge_mounted = reply.cartridge_mounted;
@@ -182,16 +189,16 @@ impl StdioQwenWorkerClient {
                 self.provenance = provenance;
                 Ok(reply)
             }
-            other => Err(WorkerFatalError::ProtocolMismatch(format!(
+            other => Err(self.fail_fatal(WorkerFatalError::ProtocolMismatch(format!(
                 "expected ReloadedCartridge response, got {other:?}"
-            ))
-            .into()),
+            )))),
         }
     }
 
     fn kill_child_tree(&mut self) {
         #[cfg(unix)]
         if self.own_process_group {
+            self.own_process_group = false;
             if let Ok(pgid) = i32::try_from(self.child.id()) {
                 if pgid > 0 {
                     let _ = nix::sys::signal::killpg(
@@ -248,11 +255,15 @@ impl StdioQwenWorkerClient {
         })
     }
 
-    pub fn spawn_shell(cmd_line: &str) -> Result<Self> {
-        let mut cmd = Command::new("sh");
-        cmd.arg("-c")
-            .arg(cmd_line)
-            .stdin(Stdio::piped())
+    fn spawn_piped(
+        mut cmd: Command,
+        spawn_err_program: String,
+        launch_command: Vec<String>,
+        mounted_cartridge: MountedCartridgeState,
+        manifest_mode_grammars: BTreeMap<Mode, GrammarCartridgeSpec>,
+        provenance: RuntimeProvenance,
+    ) -> Result<Self> {
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         #[cfg(unix)]
@@ -264,18 +275,28 @@ impl StdioQwenWorkerClient {
         let child = cmd
             .spawn()
             .map_err(|source| WorkerLaunchError::SpawnFailed {
-                program: cmd_line.to_string(),
+                program: spawn_err_program,
                 source,
             })?;
-        let mut client = Self::from_child(
-            child,
+        let mut client =
+            Self::from_child(child, mounted_cartridge, manifest_mode_grammars, provenance)?;
+        client.own_process_group = cfg!(unix);
+        client.launch_command = Some(launch_command);
+        Ok(client)
+    }
+
+    pub fn spawn_shell(cmd_line: &str) -> Result<Self> {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg(cmd_line);
+        let mut client = Self::spawn_piped(
+            cmd,
+            cmd_line.to_string(),
+            vec!["sh".into(), "-c".into(), cmd_line.into()],
             MountedCartridgeState::ShellWorkerAllBanks,
             BTreeMap::new(),
             RuntimeProvenance::default(),
         )?;
-        client.own_process_group = cfg!(unix);
         client.is_remote = is_remote_worker_target(Some(cmd_line), None);
-        client.launch_command = Some(vec!["sh".into(), "-c".into(), cmd_line.into()]);
         Ok(client)
     }
 
@@ -297,27 +318,19 @@ impl StdioQwenWorkerClient {
             program.to_string()
         };
         let mut cmd = Command::new(&resolved_program);
-        cmd.args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
-        }
-        apply_runtime_ld_library_path(&mut cmd);
-        let child = cmd
-            .spawn()
-            .map_err(|source| WorkerLaunchError::SpawnFailed {
-                program: format!("{resolved_program} {args:?}"),
-                source,
-            })?;
-        let mut client =
-            Self::from_child(child, mounted_cartridge, manifest_mode_grammars, provenance)?;
-        client.launch_command = Some(std::iter::once(resolved_program).chain(args.iter().cloned()).collect());
-        client.own_process_group = cfg!(unix);
-        Ok(client)
+        cmd.args(args);
+        let spawn_err_program = format!("{resolved_program} {args:?}");
+        let launch_command = std::iter::once(resolved_program)
+            .chain(args.iter().cloned())
+            .collect();
+        Self::spawn_piped(
+            cmd,
+            spawn_err_program,
+            launch_command,
+            mounted_cartridge,
+            manifest_mode_grammars,
+            provenance,
+        )
     }
 
     #[must_use]
@@ -344,8 +357,8 @@ impl StdioQwenWorkerClient {
         self.is_remote = is_remote;
     }
     #[must_use]
-    pub fn is_remote(&self) -> bool {
-        self.is_remote || is_remote_worker_target(None, None)
+    pub const fn is_remote(&self) -> bool {
+        self.is_remote
     }
     pub fn set_default_capture(&mut self, capture: CaptureRequest) {
         self.default_capture = capture;
@@ -366,7 +379,7 @@ impl StdioQwenWorkerClient {
     pub fn stderr_tail(&self) -> Vec<String> {
         self.stderr_log
             .lock()
-            .map(|g| g.clone())
+            .map(|g| g.iter().cloned().collect())
             .unwrap_or_default()
     }
 
@@ -382,6 +395,11 @@ impl StdioQwenWorkerClient {
             .as_ref()
             .filter(|hello| hello.capabilities.contains("frontier_slot_batch"))
             .map(|_| self.frontier_max_batch_size.unwrap_or(8))
+    }
+
+    pub(super) fn fail_fatal(&mut self, err: WorkerFatalError) -> crate::error::RuntimeError {
+        self.mark_unhealthy_poisoned();
+        err.into()
     }
 
     pub(crate) fn mark_unhealthy_poisoned(&mut self) {

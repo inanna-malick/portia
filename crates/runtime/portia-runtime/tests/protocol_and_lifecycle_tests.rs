@@ -3931,3 +3931,96 @@ fn http_batch_partial_outcomes_exact_slot_cancel_404_non_retry_and_anchor_rebase
         "expected exact /cancel-slots [hang_slot_a, hang_slot_b], got {exact_batches:?}"
     );
 }
+
+#[test]
+fn stdio_stray_stdout_line_poisons_worker_and_heavy_invalid_utf8_stderr_never_deadlocks() {
+    let desync_py = concat!(
+        "import json, sys\n",
+        "n = 0\n",
+        "for line in sys.stdin:\n",
+        "    if not line.strip(): continue\n",
+        "    n += 1\n",
+        "    if n == 1:\n",
+        "        sys.stdout.write('stray debug print before json\\n')\n",
+        "        sys.stdout.write(json.dumps({'status':'prefilled','token_ids':[10]}) + '\\n')\n",
+        "    else:\n",
+        "        sys.stdout.write(json.dumps({'status':'prefilled','token_ids':[20]}) + '\\n')\n",
+        "    sys.stdout.flush()\n",
+    );
+    let mut desync_worker = StdioQwenWorkerClient::spawn_argv(
+        "python3",
+        &["-u".into(), "-c".into(), desync_py.into()],
+        MountedCartridgeState::ShellWorkerAllBanks,
+        std::collections::BTreeMap::new(),
+        portia_runtime::RuntimeProvenance::default(),
+    )
+    .expect("spawn desync worker");
+    let first_err = desync_worker
+        .prefill(
+            CartridgeBank::Base,
+            PenOwner::HarnessPen,
+            NormalizedWireChunk::from_user_prompt_envelope("turn-1"),
+            KvPrefillDisposition::ResetSessionKv,
+            &CaptureRequest::none(),
+        )
+        .expect_err("non-JSON stdout line must error");
+    assert!(
+        matches!(
+            first_err,
+            portia_runtime::RuntimeError::WorkerFatal(
+                portia_runtime::WorkerFatalError::InvalidWireJson { .. }
+            )
+        ),
+        "expected InvalidWireJson, got {first_err:?}"
+    );
+    assert!(!desync_worker.is_healthy());
+    let second_err = desync_worker
+        .prefill(
+            CartridgeBank::Base,
+            PenOwner::HarnessPen,
+            NormalizedWireChunk::from_user_prompt_envelope("turn-2"),
+            KvPrefillDisposition::ResetSessionKv,
+            &CaptureRequest::none(),
+        )
+        .expect_err("poisoned worker must refuse subsequent RPCs instead of shifting replies");
+    assert!(
+        matches!(
+            second_err,
+            portia_runtime::RuntimeError::WorkerFatal(
+                portia_runtime::WorkerFatalError::WorkerPoisoned { .. }
+            )
+        ),
+        "expected WorkerPoisoned, got {second_err:?}"
+    );
+
+    let stderr_py = concat!(
+        "import json, sys\n",
+        "for k in range(800):\n",
+        "    sys.stderr.buffer.write(b'\\x80\\xfftqdm ' + str(k).encode() + b'\\r')\n",
+        "sys.stderr.buffer.write(b'B' * 196608 + b'\\xff\\nfinal-stderr-sentinel\\n')\n",
+        "sys.stderr.buffer.flush()\n",
+        "for line in sys.stdin:\n",
+        "    if not line.strip(): continue\n",
+        "    sys.stdout.write(json.dumps({'status':'prefilled','token_ids':[99]}) + '\\n')\n",
+        "    sys.stdout.flush()\n",
+    );
+    let mut noisy_worker = StdioQwenWorkerClient::spawn_argv(
+        "python3",
+        &["-u".into(), "-c".into(), stderr_py.into()],
+        MountedCartridgeState::ShellWorkerAllBanks,
+        std::collections::BTreeMap::new(),
+        portia_runtime::RuntimeProvenance::default(),
+    )
+    .expect("spawn noisy stderr worker");
+    noisy_worker.set_rpc_timeout(std::time::Duration::from_secs(5));
+    let out = noisy_worker
+        .prefill(
+            CartridgeBank::Base,
+            PenOwner::HarnessPen,
+            NormalizedWireChunk::from_user_prompt_envelope("after-stderr-flood"),
+            KvPrefillDisposition::ResetSessionKv,
+            &CaptureRequest::none(),
+        )
+        .expect("stderr invalid UTF-8 + \\r flood must never block worker pipe");
+    assert_eq!(out.token_ids, vec![99]);
+}

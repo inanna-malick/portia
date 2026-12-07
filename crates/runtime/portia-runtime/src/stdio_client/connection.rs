@@ -26,64 +26,69 @@ impl StdioQwenWorkerClient {
             .write_all(line.as_bytes())
             .and_then(|()| self.stdin.flush())
         {
-            self.broken_pipe = true;
-            self.kill_child_tree();
-            return Err(WorkerFatalError::PipeWrite(err.to_string()).into());
+            return Err(self.fail_fatal(WorkerFatalError::PipeWrite(err.to_string())));
         }
         let resp_line = match self.stdout_rx.recv_timeout(timeout) {
             Ok(Ok(s)) => s,
             Ok(Err(io_err)) => {
-                self.broken_pipe = true;
-                return Err(WorkerFatalError::StdoutRead(io_err.to_string()).into());
+                return Err(self.fail_fatal(WorkerFatalError::StdoutRead(io_err.to_string())));
             }
             Err(RecvTimeoutError::Timeout) => {
-                self.broken_pipe = true;
-                self.kill_child_tree();
-                return Err(WorkerFatalError::Timeout(timeout).into());
+                return Err(self.fail_fatal(WorkerFatalError::Timeout(timeout)));
             }
             Err(RecvTimeoutError::Disconnected) => {
-                self.broken_pipe = true;
                 let tail = self.stderr_tail().join("\n");
                 let suffix = if tail.is_empty() {
                     String::new()
                 } else {
                     format!(":\n{tail}")
                 };
-                return Err(WorkerFatalError::UnexpectedEof(suffix).into());
+                return Err(self.fail_fatal(WorkerFatalError::UnexpectedEof(suffix)));
             }
         };
         let trimmed = resp_line.trim();
-        let val: serde_json::Value =
-            serde_json::from_str(trimmed).map_err(|e| WorkerFatalError::InvalidWireJson {
-                raw: resp_line.clone(),
-                detail: e.to_string(),
-            })?;
-        if matches!(
-            req,
-            WorkerRequest::RuntimeMetadata { .. } | WorkerRequest::ReloadCartridgeBundle { .. }
-        ) {
-            self.last_explicit_executable_ready = val
-                .get("executable_ready")
-                .and_then(serde_json::Value::as_bool);
-        }
-        if matches!(req, WorkerRequest::RuntimeMetadata { .. }) {
-            self.frontier_max_batch_size = val
-                .get("frontier_max_batch_size")
-                .and_then(serde_json::Value::as_u64)
-                .and_then(|cap| usize::try_from(cap).ok())
-                .filter(|cap| *cap > 0);
-        }
-        let response: WorkerResponse =
-            serde_json::from_value(val).map_err(|e| WorkerFatalError::InvalidWireJson {
-                raw: resp_line,
-                detail: e.to_string(),
-            })?;
-        decode_raw_worker_response(response, true, |message| {
+        let val: serde_json::Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                return Err(self.fail_fatal(WorkerFatalError::InvalidWireJson {
+                    raw: resp_line,
+                    detail: e.to_string(),
+                }));
+            }
+        };
+        let explicit_executable_ready = val
+            .get("executable_ready")
+            .and_then(serde_json::Value::as_bool);
+        let explicit_frontier_max_batch_size = val
+            .get("frontier_max_batch_size")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|cap| usize::try_from(cap).ok())
+            .filter(|cap| *cap > 0);
+        let response: WorkerResponse = match serde_json::from_value(val) {
+            Ok(r) => r,
+            Err(e) => {
+                return Err(self.fail_fatal(WorkerFatalError::InvalidWireJson {
+                    raw: resp_line,
+                    detail: e.to_string(),
+                }));
+            }
+        };
+        let decoded = decode_raw_worker_response(response, true, |message| {
             self.mark_unhealthy_poisoned();
             WorkerFatalError::WorkerPoisoned {
                 message: message.to_owned(),
             }
-        })
+        })?;
+        if matches!(
+            req,
+            WorkerRequest::RuntimeMetadata { .. } | WorkerRequest::ReloadCartridgeBundle { .. }
+        ) {
+            self.last_explicit_executable_ready = explicit_executable_ready;
+        }
+        if matches!(req, WorkerRequest::RuntimeMetadata { .. }) {
+            self.frontier_max_batch_size = explicit_frontier_max_batch_size;
+        }
+        Ok(decoded)
     }
 
     pub(super) fn send_raw_rpc(&mut self, req: &WorkerRequest) -> Result<WorkerResponse> {

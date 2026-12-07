@@ -21,6 +21,7 @@ use portia_arch::model_identity::{inspect_cartridge_declarations, InspectedCartr
 use portia_core::coords::VisitStepIndex;
 use portia_core::exo::{
     Collar4SpliceWireSpec, ExoDeflatedSiblingsRequest, KvSlotId, ReplaySuffixSpan, SnapshotId,
+    Visit41DeflationWireSpec,
 };
 use portia_core::relay::protocol::inkling_exo_isa::ExoDeflatedTurnInterventionSpec;
 use portia_core::relay::protocol::{
@@ -33,7 +34,7 @@ use portia_core::{
     CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, Mode,
     NormalizedWireChunk, PenOwner,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStderr, ChildStdout, Command};
@@ -55,6 +56,7 @@ pub const DEFAULT_INKLING_SPAN_RPC_TIMEOUT_SECS: u64 = 1800;
 pub const MAX_WORKER_LINE_BYTES: usize = 8 * 1024 * 1024;
 const WORKER_STDOUT_CHANNEL_BOUND: usize = 64;
 const MAX_STDERR_TAIL_LINES: usize = 32;
+const MAX_STDERR_LINE_BYTES: usize = 4096;
 
 pub(super) fn default_worker_rpc_timeout_with_flag() -> (Duration, bool) {
     if let Ok(raw) = std::env::var("PORTIA_WORKER_TIMEOUT_SECS") {
@@ -109,21 +111,28 @@ pub(super) fn effective_timeout_for_request(
     }
 }
 
+fn hydrate_remote_visit41_spec(
+    spec: Option<&mut Visit41DeflationWireSpec>,
+    context: &str,
+) -> Result<()> {
+    if let Some(ws) = spec {
+        portia_arch::inkling::hydrate_visit41_wire_spec_inline(ws)
+            .map_err(|e| WorkerFatalError::ProtocolMismatch(format!("{context}: {e}")))?;
+    }
+    Ok(())
+}
+
 pub(super) fn prepare_remote_safe_turn_spec(
     spec: &mut ExoIsaTurnRequestSpec,
     is_remote: bool,
 ) -> Result<()> {
-    if !is_remote {
-        return Ok(());
+    if is_remote {
+        hydrate_remote_visit41_spec(
+            spec.visit41_deflator.as_mut(),
+            "remote Visit-41 deflation .safetensors hydration failed",
+        )?;
+        spec.states_safetensors_out = None;
     }
-    if let Some(ref mut def) = spec.visit41_deflator {
-        portia_arch::inkling::hydrate_visit41_wire_spec_inline(def).map_err(|e| {
-            WorkerFatalError::ProtocolMismatch(format!(
-                "remote Visit-41 deflation .safetensors hydration failed: {e}"
-            ))
-        })?;
-    }
-    spec.states_safetensors_out = None;
     Ok(())
 }
 
@@ -131,15 +140,11 @@ pub(super) fn prepare_remote_safe_deflated_intervention(
     interv: &mut ExoDeflatedTurnInterventionSpec,
     is_remote: bool,
 ) -> Result<()> {
-    if !is_remote {
-        return Ok(());
-    }
-    if let Some(ref mut ws) = interv.whitener_spec {
-        portia_arch::inkling::hydrate_visit41_wire_spec_inline(ws).map_err(|e| {
-            WorkerFatalError::ProtocolMismatch(format!(
-                "remote deflated intervention whitener_spec hydration failed: {e}"
-            ))
-        })?;
+    if is_remote {
+        hydrate_remote_visit41_spec(
+            interv.whitener_spec.as_mut(),
+            "remote deflated intervention whitener_spec hydration failed",
+        )?;
     }
     Ok(())
 }
@@ -148,18 +153,14 @@ pub(super) fn prepare_remote_safe_deflated_siblings_request(
     req: &mut ExoDeflatedSiblingsRequest,
     is_remote: bool,
 ) -> Result<()> {
-    if !is_remote {
-        return Ok(());
+    if is_remote {
+        hydrate_remote_visit41_spec(
+            req.whitener_spec.as_mut(),
+            "remote whitener_spec .safetensors hydration failed",
+        )?;
+        prepare_remote_safe_turn_spec(&mut req.base_turn, true)?;
+        req.basis_safetensors_out = None;
     }
-    if let Some(ref mut ws) = req.whitener_spec {
-        portia_arch::inkling::hydrate_visit41_wire_spec_inline(ws).map_err(|e| {
-            WorkerFatalError::ProtocolMismatch(format!(
-                "remote whitener_spec .safetensors hydration failed: {e}"
-            ))
-        })?;
-    }
-    prepare_remote_safe_turn_spec(&mut req.base_turn, true)?;
-    req.basis_safetensors_out = None;
     Ok(())
 }
 
@@ -229,7 +230,7 @@ pub(super) fn spawn_stdout_line_reader(stdout: ChildStdout) -> Receiver<std::io:
         loop {
             let mut line = String::new();
             match (&mut reader)
-                .take((MAX_WORKER_LINE_BYTES + 1) as u64)
+                .take((MAX_WORKER_LINE_BYTES + 2) as u64)
                 .read_line(&mut line)
             {
                 Ok(0) => break,
@@ -260,25 +261,51 @@ pub(super) fn spawn_stdout_line_reader(stdout: ChildStdout) -> Receiver<std::io:
     rx
 }
 
-pub(super) fn spawn_stderr_drain(stderr: ChildStderr) -> Arc<Mutex<Vec<String>>> {
-    let buf = Arc::new(Mutex::new(Vec::new()));
+fn push_stderr_line(buf: &Mutex<VecDeque<String>>, pending: &mut Vec<u8>) {
+    if pending.is_empty() {
+        return;
+    }
+    let lossy = String::from_utf8_lossy(pending);
+    let trimmed = lossy.trim_end();
+    if !trimmed.is_empty() {
+        let entry = trimmed.to_owned();
+        let mut guard = buf.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= MAX_STDERR_TAIL_LINES {
+            guard.pop_front();
+        }
+        guard.push_back(entry);
+    }
+    pending.clear();
+}
+
+pub(super) fn spawn_stderr_drain(mut stderr: ChildStderr) -> Arc<Mutex<VecDeque<String>>> {
+    let buf = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_STDERR_TAIL_LINES)));
     let buf_clone = Arc::clone(&buf);
     std::thread::spawn(move || {
-        let mut reader = BufReader::new(stderr);
+        let mut chunk = [0u8; 4096];
+        let mut pending = Vec::with_capacity(256);
         loop {
-            let mut line = String::new();
-            match reader.read_line(&mut line) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    let trimmed = line.trim_end().to_string();
-                    if !trimmed.is_empty() {
-                        if let Ok(mut guard) = buf_clone.lock() {
-                            if guard.len() >= MAX_STDERR_TAIL_LINES {
-                                guard.remove(0);
+            match stderr.read(&mut chunk) {
+                Ok(0) => {
+                    push_stderr_line(&buf_clone, &mut pending);
+                    break;
+                }
+                Ok(n) => {
+                    for &byte in &chunk[..n] {
+                        if byte == b'\n' || byte == b'\r' {
+                            push_stderr_line(&buf_clone, &mut pending);
+                        } else {
+                            pending.push(byte);
+                            if pending.len() >= MAX_STDERR_LINE_BYTES {
+                                push_stderr_line(&buf_clone, &mut pending);
                             }
-                            guard.push(trimmed);
                         }
                     }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    push_stderr_line(&buf_clone, &mut pending);
+                    break;
                 }
             }
         }
@@ -530,3 +557,214 @@ impl SharedStdioWorkerHandle {
 
 mod frontier;
 mod transport;
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use crate::error::RuntimeError;
+
+    #[test]
+    fn stray_stdout_line_poisons_worker_and_prevents_reply_desync() {
+        let script = concat!(
+            "import json, sys\n",
+            "first = True\n",
+            "for line in sys.stdin:\n",
+            "    if not line.strip(): continue\n",
+            "    req = json.loads(line)\n",
+            "    if first:\n",
+            "        first = False\n",
+            "        sys.stdout.write('WARNING: stray library diagnostic\\n')\n",
+            "        sys.stdout.write(json.dumps({'status':'prefilled','token_ids':[111]}) + '\\n')\n",
+            "    else:\n",
+            "        sys.stdout.write(json.dumps({'status':'prefilled','token_ids':[222]}) + '\\n')\n",
+            "    sys.stdout.flush()\n",
+        );
+        let client = StdioQwenWorkerClient::spawn_argv(
+            "python3",
+            &["-u".into(), "-c".into(), script.into()],
+            MountedCartridgeState::ShellWorkerAllBanks,
+            std::collections::BTreeMap::new(),
+            RuntimeProvenance::default(),
+        )
+        .expect("spawn python worker");
+        let physical = PhysicalQwenWorker::from(Arc::new(Mutex::new(client)));
+        let mut handle_a = SharedStdioWorkerHandle::new(physical.clone(), "slot-a");
+        let mut handle_b = SharedStdioWorkerHandle::new(physical.clone(), "slot-b");
+
+        let err_a = handle_a
+            .prefill(
+                CartridgeBank::Base,
+                PenOwner::HarnessPen,
+                NormalizedWireChunk::from_user_prompt_envelope("first"),
+                KvPrefillDisposition::ResetSessionKv,
+                &CaptureRequest::none(),
+            )
+            .expect_err("stray non-JSON stdout line must fail");
+        assert!(
+            matches!(
+                err_a,
+                RuntimeError::WorkerFatal(WorkerFatalError::InvalidWireJson { .. })
+            ),
+            "expected InvalidWireJson, got {err_a:?}"
+        );
+        assert!(
+            !handle_a.is_worker_healthy(),
+            "worker must be marked unhealthy/poisoned immediately on framing desync"
+        );
+
+        let err_b = handle_b
+            .prefill(
+                CartridgeBank::Base,
+                PenOwner::HarnessPen,
+                NormalizedWireChunk::from_user_prompt_envelope("second"),
+                KvPrefillDisposition::ResetSessionKv,
+                &CaptureRequest::none(),
+            )
+            .expect_err("subsequent RPC on shared worker must not read shifted reply [111]");
+        assert!(
+            matches!(
+                err_b,
+                RuntimeError::WorkerFatal(WorkerFatalError::WorkerPoisoned { .. })
+            ),
+            "expected WorkerPoisoned on subsequent request, got {err_b:?}"
+        );
+    }
+
+    #[test]
+    fn invalid_utf8_and_cr_progress_stderr_drains_without_deadlock_or_oom() {
+        let script = concat!(
+            "import json, sys\n",
+            "for i in range(1200):\n",
+            "    sys.stderr.buffer.write(b'\\xff\\xfeprogress ' + str(i).encode() + b'/1200\\r')\n",
+            "sys.stderr.buffer.write(b'X' * 262144 + b'\\xff\\xfe\\n')\n",
+            "sys.stderr.buffer.write(b'tail-cr-line\\rtail-lf-line\\n')\n",
+            "sys.stderr.buffer.flush()\n",
+            "for line in sys.stdin:\n",
+            "    if not line.strip(): continue\n",
+            "    sys.stdout.write(json.dumps({'status':'prefilled','token_ids':[7]}) + '\\n')\n",
+            "    sys.stdout.flush()\n",
+            "    break\n",
+        );
+        let mut client = StdioQwenWorkerClient::spawn_argv(
+            "python3",
+            &["-u".into(), "-c".into(), script.into()],
+            MountedCartridgeState::ShellWorkerAllBanks,
+            std::collections::BTreeMap::new(),
+            RuntimeProvenance::default(),
+        )
+        .expect("spawn stderr flood worker");
+        client.set_rpc_timeout(Duration::from_secs(5));
+        client
+            .reset_session()
+            .expect("worker writing >256 KiB invalid UTF-8 + \\r stderr must not deadlock");
+
+        for _ in 0..200 {
+            if client.stderr_tail().iter().any(|line| line == "tail-lf-line") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let tail = client.stderr_tail();
+        assert!(
+            tail.len() <= MAX_STDERR_TAIL_LINES,
+            "stderr ring buffer exceeded {MAX_STDERR_TAIL_LINES}: {}",
+            tail.len()
+        );
+        assert!(
+            tail.iter().all(|line| line.len() <= MAX_STDERR_LINE_BYTES + 16),
+            "stderr line exceeded bounded chunk limit"
+        );
+        assert!(
+            tail.iter().any(|line| line == "tail-cr-line"),
+            "expected \\r-delimited line in tail, got {tail:?}"
+        );
+        assert!(
+            tail.iter().any(|line| line == "tail-lf-line"),
+            "expected \\n-delimited line in tail, got {tail:?}"
+        );
+    }
+
+    #[test]
+    fn explicit_timeout_override_and_set_remote_worker_false_overrides_env() {
+        struct EnvRestoreGuard {
+            key: &'static str,
+            prev: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvRestoreGuard {
+            fn drop(&mut self) {
+                // SAFETY: serialized under `TEST_ENV_LOCK` for unit-test env restoration.
+                unsafe {
+                    match self.prev.take() {
+                        Some(v) => std::env::set_var(self.key, v),
+                        None => std::env::remove_var(self.key),
+                    }
+                }
+            }
+        }
+
+        let span_req = WorkerRequest::GenerateSpan {
+            spec: ExoIsaTurnRequestSpec::default(),
+        };
+        let control_req = WorkerRequest::ReloadCartridge {
+            request: portia_core::relay::protocol::ReloadCartridgeRequest {
+                cartridge_path: None,
+                expected_sha256: None,
+                expected_recurrent_shutter_sha256: None,
+            },
+        };
+        let short_req = WorkerRequest::ResetSession;
+
+        assert_eq!(
+            effective_timeout_for_request(Duration::from_secs(300), false, &short_req),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            effective_timeout_for_request(Duration::from_secs(300), false, &control_req),
+            Duration::from_secs(DEFAULT_INKLING_CONTROL_RPC_TIMEOUT_SECS)
+        );
+        assert_eq!(
+            effective_timeout_for_request(Duration::from_secs(300), false, &span_req),
+            Duration::from_secs(DEFAULT_INKLING_SPAN_RPC_TIMEOUT_SECS)
+        );
+        assert_eq!(
+            effective_timeout_for_request(Duration::from_secs(30), true, &span_req),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            effective_timeout_for_request(Duration::from_secs(3600), true, &span_req),
+            Duration::from_secs(3600)
+        );
+
+        let _lock = crate::stdio_client::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _restore = EnvRestoreGuard {
+            key: "PORTIA_REMOTE_WORKER",
+            prev: std::env::var_os("PORTIA_REMOTE_WORKER"),
+        };
+        // SAFETY: serialized under `TEST_ENV_LOCK` for unit-test env mutation.
+        unsafe {
+            std::env::set_var("PORTIA_REMOTE_WORKER", "1");
+        }
+        let child = Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn cat");
+        let mut client = StdioQwenWorkerClient::from_child(
+            child,
+            MountedCartridgeState::UnpatchedBaseTrunk,
+            std::collections::BTreeMap::new(),
+            RuntimeProvenance::default(),
+        )
+        .expect("from_child");
+        assert!(client.is_remote(), "PORTIA_REMOTE_WORKER=1 must default is_remote to true");
+        client.set_remote_worker(false);
+        assert!(
+            !client.is_remote(),
+            "set_remote_worker(false) must override PORTIA_REMOTE_WORKER=1"
+        );
+    }
+}

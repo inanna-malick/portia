@@ -289,3 +289,84 @@ fn unix_socket_tokio_loop_serves_sqlx_sessions_and_wakes_idle_clients_on_shutdow
     assert!(!sock.exists(), "socket file must be unlinked on shutdown");
     let _ = std::fs::remove_file(socket_sidecar_lock_path(&sock, ".lock"));
 }
+
+#[test]
+fn serve_unix_socket_runs_cleanly_inside_single_threaded_tokio_runtime() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build current_thread tokio runtime");
+
+    rt.block_on(async {
+        let sock = short_tmp_socket_path("st1");
+        let _ = std::fs::remove_file(&sock);
+        let sock_client = sock.clone();
+
+        let client_thread = std::thread::spawn(move || {
+            wait_for_socket_ready(&sock_client);
+            let listed = rpc_call_unix_socket(&sock_client, "session.list", json!({})).unwrap();
+            assert_eq!(listed, json!({"count": 0, "sessions": []}));
+            let shut = rpc_call_unix_socket(&sock_client, "daemon.shutdown", json!({})).unwrap();
+            assert_eq!(shut["status"], json!("shutting_down"));
+        });
+
+        serve_unix_socket(
+            &sock,
+            RpcServerCliArgs {
+                default_model: "0.8b-base".to_string(),
+                default_cartridge: Default::default(),
+                worker_cmd: None,
+                model_family: None,
+                allow_cartridge_model_mismatch: false,
+            },
+        )
+        .expect("serve_unix_socket inside current_thread runtime must not panic");
+
+        client_thread.join().unwrap();
+        assert!(!sock.exists(), "socket file must be unlinked on shutdown");
+        let _ = std::fs::remove_file(socket_sidecar_lock_path(&sock, ".lock"));
+    });
+}
+
+#[test]
+fn rpc_client_verifies_so_peercred_uid_before_sending_request_bytes() {
+    use super::super::client::{
+        current_effective_uid, rpc_call_unix_socket_with_expected_uid,
+    };
+    use std::io::Read;
+
+    let sock = short_tmp_socket_path("uid");
+    let _ = std::fs::remove_file(&sock);
+    let listener = StdUnixListener::bind(&sock).expect("bind test UnixListener");
+
+    let reader_thread = std::thread::spawn(move || {
+        let (mut accepted, _) = listener.accept().expect("accept client connection");
+        let _ = accepted.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut received = Vec::new();
+        let _ = accepted.read_to_end(&mut received);
+        received
+    });
+
+    let wrong_uid = current_effective_uid().wrapping_add(1);
+    let err = rpc_call_unix_socket_with_expected_uid(
+        &sock,
+        "session.open",
+        json!({ "db": "postgres://secret_user:secret_pass@127.0.0.1:5432/prod" }),
+        Some(Duration::from_secs(2)),
+        wrong_uid,
+    )
+    .expect_err("UID mismatch must reject untrusted Unix socket listener");
+
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("untrusted listener") && msg.contains("effective UID"),
+        "unexpected error message: {msg}"
+    );
+    let leaked_bytes = reader_thread.join().expect("join listener reader");
+    assert!(
+        leaked_bytes.is_empty(),
+        "client must send 0 bytes when SO_PEERCRED UID mismatches, but leaked {} bytes",
+        leaked_bytes.len()
+    );
+    let _ = std::fs::remove_file(&sock);
+}

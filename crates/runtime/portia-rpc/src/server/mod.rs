@@ -50,6 +50,10 @@ impl Drop for SessionFleetServer {
     }
 }
 
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 impl SessionFleetServer {
     #[must_use]
     pub fn new(defaults: RpcServerCliArgs) -> Self {
@@ -72,19 +76,12 @@ impl SessionFleetServer {
 
     pub fn shutdown_all(&self) -> usize {
         let entries: Vec<SessionSlotEntry> = {
-            let mut st = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut st = lock_unpoisoned(&self.state);
             std::mem::take(&mut st.fleet).into_values().collect()
         };
         let count = entries.len();
         for entry in entries {
-            entry
-                .session
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .shutdown();
+            lock_unpoisoned(&entry.session).shutdown();
         }
         count
     }
@@ -125,14 +122,21 @@ impl SessionFleetServer {
     }
 
     fn lookup_entry(&self, session_id: &SessionId) -> Result<SessionSlotEntry> {
-        let st = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let st = lock_unpoisoned(&self.state);
         st.fleet
             .get(session_id)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("unknown session_id {:?}", session_id.as_str()))
+    }
+
+    fn with_session<F: FnOnce(&ManagedSqlSession) -> Result<Value>>(
+        &self,
+        id: &SessionId,
+        f: F,
+    ) -> Result<Value> {
+        let entry = self.lookup_entry(id)?;
+        let sess = lock_unpoisoned(&entry.session);
+        f(&sess)
     }
 
     fn with_session_mut<F: FnOnce(&mut ManagedSqlSession) -> Result<Value>>(
@@ -141,10 +145,7 @@ impl SessionFleetServer {
         f: F,
     ) -> Result<Value> {
         let entry = self.lookup_entry(id)?;
-        let mut sess = entry
-            .session
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut sess = lock_unpoisoned(&entry.session);
         let res = f(&mut sess);
         entry.refresh_cached_summary(&sess);
         res
@@ -167,31 +168,18 @@ impl SessionFleetServer {
             RpcMethodCall::SessionReset(args) => {
                 self.with_session_mut(&args.session_id, ManagedSqlSession::reset_session_context)
             }
-            RpcMethodCall::SessionInspect(args) => {
-                let entry = self.lookup_entry(&args.session_id)?;
-                let sess = entry
-                    .session
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            RpcMethodCall::SessionInspect(args) => self.with_session(&args.session_id, |sess| {
                 sess.inspect_context_window(
                     args.include_token_ids.unwrap_or(false),
                     args.include_captured_norms.unwrap_or(false),
                 )
-            }
+            }),
             RpcMethodCall::SessionQuery(args) => {
-                let entry = self.lookup_entry(&args.session_id)?;
-                let sess = entry
-                    .session
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                sess.query_ground_truth(&args.sql)
+                self.with_session(&args.session_id, |sess| sess.query_ground_truth(&args.sql))
             }
             RpcMethodCall::SessionList => {
                 let entries: Vec<SessionSlotEntry> = {
-                    let st = self
-                        .state
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let st = lock_unpoisoned(&self.state);
                     st.fleet.values().cloned().collect()
                 };
                 let sessions: Vec<Value> = entries
@@ -202,8 +190,8 @@ impl SessionFleetServer {
             }
             RpcMethodCall::SessionClose(args) => self.close_session_slot(args.session_id),
             RpcMethodCall::DaemonShutdown => {
-                let closed = self.shutdown_all();
                 self.shutdown_requested.store(true, Ordering::SeqCst);
+                let closed = self.shutdown_all();
                 Ok(json!({ "status": "shutting_down", "closed_sessions": closed }))
             }
         }
@@ -214,11 +202,14 @@ impl SessionFleetServer {
         args: OpenSessionArgs,
         write_policy: SessionWritePolicy,
     ) -> Result<Value> {
+        if self.shutdown_requested() {
+            bail!("RPC daemon is shutting down; refusing new session.open");
+        }
         let seq = {
-            let mut st = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut st = lock_unpoisoned(&self.state);
+            if self.shutdown_requested() {
+                bail!("RPC daemon is shutting down; refusing new session.open");
+            }
             if st.fleet.len() + st.opening_count >= MAX_FLEET_SESSIONS {
                 bail!("maximum active sessions ({MAX_FLEET_SESSIONS}) reached; call session.close to release a session slot before calling session.open");
             }
@@ -235,13 +226,15 @@ impl SessionFleetServer {
             &self.defaults,
             &self.worker_pool,
         );
-        let mut st = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut st = lock_unpoisoned(&self.state);
         st.opening_count = st.opening_count.saturating_sub(1);
         match opened {
-            Ok((session, mut receipt)) => {
+            Ok((mut session, mut receipt)) => {
+                if self.shutdown_requested() {
+                    drop(st);
+                    session.shutdown();
+                    bail!("RPC daemon is shutting down; refusing new session.open");
+                }
                 let worker_weak = session.worker.downgrade_worker();
                 receipt.shared_worker_sessions = worker_weak.strong_count();
                 let initial_card = session.summary_card();
@@ -256,31 +249,20 @@ impl SessionFleetServer {
                 drop(st);
                 Ok(serde_json::to_value(receipt)?)
             }
-            Err(err) => {
-                if st.opening_count == 0 && st.next_session_seq == seq + 1 {
-                    st.next_session_seq = seq;
-                }
-                Err(err)
-            }
+            Err(err) => Err(err),
         }
     }
 
     fn close_session_slot(&self, session_id: SessionId) -> Result<Value> {
         let (entry, remaining) = {
-            let mut st = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut st = lock_unpoisoned(&self.state);
             let removed = st.fleet.remove(&session_id).ok_or_else(|| {
                 anyhow::anyhow!("unknown session_id {:?}", session_id.as_str())
             })?;
             (removed, st.fleet.len())
         };
         let (was_isolated, working_path, label) = {
-            let mut sess = entry
-                .session
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut sess = lock_unpoisoned(&entry.session);
             sess.shutdown();
             (
                 sess.driver.backend().is_isolated_copy(),
