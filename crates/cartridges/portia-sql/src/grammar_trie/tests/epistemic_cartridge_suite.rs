@@ -1147,9 +1147,12 @@ fn closed_scope_and_bpe_plank_regressions_mask_fake_joins_implicit_alias_order_a
         "SELECT u.usage_day, p.invoiced_cents FROM usage_invoices u JOIN usage_invoice_postings p ON u.invoice_key = p.invoice_key;\n</sql>",
         "SELECT ORDER_ID, GROUP_ID, order_id, group_id FROM usage_invoices WHERE ORDER_ID > 0;\n</sql>",
         "SELECT ord.usage_day FROM usage_invoices ord;\n</sql>",
+        "SELECT ORDERS.usage_day FROM usage_invoices AS ORDERS;\n</sql>",
+        "SELECT GROUPED.usage_day FROM usage_invoices AS GROUPED;\n</sql>",
         "SELECT u.usage_day FROM usage_invoices\n  AS u;\n</sql>",
         "SELECT usage_day, SUM(meter_blocks) AS total_blocks FROM usage_invoices GROUP BY usage_day ORDER BY COUNT(*) DESC;\n</sql>",
         "SELECT SUM(meter_blocks) AS total_blocks FROM usage_invoices ORDER BY total_blocks DESC;\n</sql>",
+        "SELECT SUM(p.invoiced_cents) AS total_cents FROM usage_invoice_postings p JOIN usage_invoices u ON p.invoice_key = u.invoice_key ORDER BY total_cents DESC;\n</sql>",
     ] {
         assert!(
             fresh_v.verify_string_greedy(accepted).unwrap().is_accepted(),
@@ -1160,14 +1163,127 @@ fn closed_scope_and_bpe_plank_regressions_mask_fake_joins_implicit_alias_order_a
         "SELECT posting_key, usage_invoices.meter_blocks FROM usage_invoice_postings ORDERING INNER JOIN usage_invoices ON usage_invoice_postings.invoice_key = usage_invoices.invoice_key;\n</sql>",
         "SELECT posting_key, usage_invoices.meter_blocks FROM usage_invoice_postings GROUPING INNER JOIN usage_invoices ON usage_invoice_postings.invoice_key = usage_invoices.invoice_key;\n</sql>",
         "SELECT u.usage_day FROM usage_invoices\nu;\n</sql>",
-        "SELECT SUM(meter_blocks) AS total_blocks, SUM(invoiced_cents) AS total_cents FROM usage_invoice_postings WHERE invoiced_cents > 0 ORDER BY usage_day;\n</sql>",
+        "SELECT SUM(meter_blocks) AS total_blocks FROM usage_invoices WHERE meter_blocks > 0 ORDER BY usage_day;\n</sql>",
         "SELECT SUM(usage_invoices.meter_blocks) FROM usage_invoice_postings JOIN usage_invoices ON usage_invoice_postings.invoice_key = usage_invoices.invoice_key ORDER BY    GROUP_CONCAT(usage_invoice_postings.usage_day);\n</sql>",
         "SELECT SUM(p.invoiced_cents) FROM usage_invoice_postings p JOIN usage_invoices u ON p.invoice_key = u.invoice_key ORDER BY u.usage_day;\n</sql>",
+        "SELECT SUM(p.invoiced_cents) AS total_cents FROM usage_invoice_postings p JOIN usage_invoices u ON p.invoice_key = u.invoice_key ORDER BY u.usage_day;\n</sql>",
     ] {
         assert!(
             !fresh_v.verify_string_greedy(rejected).unwrap().is_accepted(),
             "accepted plank SQL {rejected}"
         );
+    }
+
+    // Partial-probe join (`H2`): `SHOW TABLES` surfaces `(freight_orders, freight_receipts, distractor_stub)`
+    // and `DESCRIBE` probes only the first two; unambiguous bare columns across joins of described tables
+    // remain legal while ambiguous bare columns and nonexistent tables are rejected.
+    for extra_distractors in [1usize, 3] {
+        let mut ddl = String::from(
+            "CREATE TABLE freight_orders (freight_order_id INTEGER PRIMARY KEY, freight_sku TEXT NOT NULL);
+             CREATE TABLE freight_receipts (receipt_id INTEGER PRIMARY KEY, freight_order_id INTEGER NOT NULL REFERENCES freight_orders(freight_order_id), freight_units INTEGER NOT NULL);",
+        );
+        for d in 0..extra_distractors {
+            ddl.push_str(&format!(
+                "\nCREATE TABLE distractor_stub_{d} (stub_id INTEGER PRIMARY KEY, note TEXT NOT NULL);"
+            ));
+        }
+        let mut partial =
+            LiveSqlSessionDriver::from_setup_sql(&ddl, portia_core::SessionWritePolicy::ReadOnly)
+                .unwrap();
+        assert!(partial.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!()).ok);
+        assert!(
+            partial
+                .execute_turn(
+                    Mode::Probe,
+                    "DESCRIBE freight_orders, freight_receipts;",
+                    |_| unreachable!(),
+                )
+                .ok
+        );
+        let GrammarCartridgeSpec::LarkGrammar(partial_lark) =
+            partial.payload_grammar_spec(Mode::Read).unwrap()
+        else {
+            panic!("expected partial-probe Read LarkGrammar");
+        };
+        let partial_v = GrammarVerifier::with_limits(
+            straddle_tok.clone(),
+            GrammarUnderTest::Lark(std::sync::Arc::unwrap_or_clone(partial_lark)),
+            lark_bpe_proptest::worker_parser_limits(),
+        )
+        .unwrap();
+        for ok_join in [
+            "SELECT freight_sku, freight_units FROM freight_orders JOIN freight_receipts ON freight_orders.freight_order_id = freight_receipts.freight_order_id WHERE freight_units > 0;\n</sql>",
+            "SELECT o.freight_sku, freight_units FROM freight_orders AS o JOIN freight_receipts AS r ON o.freight_order_id = r.freight_order_id WHERE freight_units > 0;\n</sql>",
+            "SELECT freight_sku, freight_units FROM freight_orders o JOIN freight_receipts r ON o.freight_order_id = r.freight_order_id WHERE freight_sku = 'x';\n</sql>",
+            "SELECT freight_orders.freight_sku, distractor_stub_0.note FROM freight_orders JOIN distractor_stub_0 ON freight_orders.freight_order_id = distractor_stub_0.stub_id;\n</sql>",
+            "SELECT o.freight_sku FROM freight_orders o JOIN distractor_stub_0 d ON o.freight_order_id = d.freight_order_id;\n</sql>",
+        ] {
+            assert!(
+                partial_v.verify_string_greedy(ok_join).unwrap().is_accepted(),
+                "extra_distractors={extra_distractors} rejected unambiguous/qualified join {ok_join}"
+            );
+        }
+        for bad_join in [
+            "SELECT freight_sku FROM freight_orders JOIN distractor_stub_0 ON freight_orders.freight_order_id = distractor_stub_0.stub_id;\n</sql>",
+            "SELECT freight_orders.freight_sku FROM freight_orders JOIN distractor_stub_0 ON freight_orders.freight_order_id = distractor_stub_0.stub_id WHERE freight_sku = 'x';\n</sql>",
+            "SELECT freight_sku FROM freight_orders o JOIN distractor_stub_0 d ON o.freight_order_id = d.freight_order_id WHERE freight_sku = 'x';\n</sql>",
+            "SELECT freight_sku FROM freight_orders o JOIN distractor_stub_0 d ON o.freight_order_id = d.freight_order_id;\n</sql>",
+            "SELECT o.freight_sku FROM freight_orders o JOIN distractor_stub_0 d ON o.freight_order_id = d.freight_order_id WHERE freight_sku = 'x';\n</sql>",
+            "SELECT freight_order_id, freight_sku FROM freight_orders JOIN freight_receipts ON freight_orders.freight_order_id = freight_receipts.freight_order_id;\n</sql>",
+            "SELECT freight_sku FROM freight_orders JOIN unexistent_tbl ON freight_orders.freight_order_id = unexistent_tbl.id;\n</sql>",
+        ] {
+            assert!(
+                !partial_v.verify_string_greedy(bad_join).unwrap().is_accepted(),
+                "extra_distractors={extra_distractors} accepted illegal join {bad_join}"
+            );
+        }
+    }
+
+    // Empty discovered catalog (`L2`): `SHOW TABLES` surfaces zero relations -> closed empty `table_name`.
+    for tier in [
+        crate::grammar_trie::ReadGrammarTier::StrictContextFree,
+        crate::grammar_trie::ReadGrammarTier::AnalyticalWithCteAndAliases,
+    ] {
+        let GrammarCartridgeSpec::LarkGrammar(empty_closed_lark) =
+            crate::grammar_trie::lark::assemble_specialized_portable_lark(
+                &[],
+                "start: select_stmt \";\\n</sql>\"",
+                Mode::Read,
+                crate::SqlDialectKind::Sqlite,
+                &crate::grammar_trie::EpochReadScope::default(),
+                &[],
+                tier,
+                false,
+            )
+        else {
+            panic!("expected closed empty Read LarkGrammar");
+        };
+        let empty_v = GrammarVerifier::with_limits(
+            straddle_tok.clone(),
+            GrammarUnderTest::Lark(std::sync::Arc::unwrap_or_clone(empty_closed_lark)),
+            lark_bpe_proptest::worker_parser_limits(),
+        )
+        .unwrap();
+        assert!(
+            empty_v
+                .verify_string_greedy("SELECT 1;\n</sql>")
+                .unwrap()
+                .is_accepted(),
+            "{tier:?} rejected tableless scalar SELECT on discovered empty catalog"
+        );
+        for bad_empty in [
+            "SELECT * FROM bogus;\n</sql>",
+            "SELECT a FROM bogus;\n</sql>",
+            "SELECT 1 FROM bogus;\n</sql>",
+        ] {
+            assert!(
+                !empty_v
+                    .verify_string_greedy(bad_empty)
+                    .unwrap()
+                    .is_accepted(),
+                "{tier:?} accepted open relation {bad_empty} on discovered empty catalog"
+            );
+        }
     }
 
     // Trigger repeat-read exhaustion on `usage_invoices` (`allowed_single = false`, `K_ORDER` masked):

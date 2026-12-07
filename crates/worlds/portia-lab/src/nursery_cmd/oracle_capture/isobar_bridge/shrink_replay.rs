@@ -305,6 +305,11 @@ impl ReplayWorker<'_> {
         state: CausalWorldState,
         original_size: SqliteSize,
     ) -> Result<Option<ReplayArm>> {
+        if !source.world.uses_business_names()
+            && state.entity_names != source.world.causal_state().entity_names
+        {
+            return Ok(None);
+        }
         let world = source.world.with_causal_state(state)?;
         let size = SqliteSize::of(&world)?;
         let Some(restorations) = measure_reduction(original.state, state, original_size, size, |restored| {
@@ -581,7 +586,7 @@ pub(in crate::nursery_cmd) fn shrink_captured_pairs(
                 } else {
                     arm.state
                 };
-                pair.boundaries[index] = start.projection.mine_boundary(start, |state| {
+                pair.boundaries[index] = trees[index].world.mine_boundary(start, |state| {
                     let Some(replay) = driver.replay(trees[index], arm, *state, original_sizes[index])? else {
                         return Ok(BoundaryGrade::Inapplicable);
                     };

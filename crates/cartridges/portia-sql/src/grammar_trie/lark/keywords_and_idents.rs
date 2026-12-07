@@ -578,8 +578,11 @@ fn specialize_portable_lark_for_schemas(
     )
 }
 
-/// Specialize a trusted start rule with the same mode, dialect and replay restrictions as
-/// the live cartridge. The analytical tier requires schema binding before execution.
+/// Specialize a trusted start rule over a closed disclosed catalog (`allow_open_relations`
+/// is `true` only when `schemas.is_empty()`, matching post-`SHOW TABLES` catalog closure
+/// and isolated catalog-only checks; use [`compile_portable_lark_grammar_for_schemas_for_dialect`]
+/// for Turn-0 partial schemas before `SHOW TABLES`). The analytical tier requires schema binding
+/// before execution.
 pub fn specialize_portable_lark_for_schemas_with_tier(
     schemas: &[TableSchema],
     start_rule: &str,
@@ -601,7 +604,9 @@ pub fn specialize_portable_lark_for_schemas_with_tier(
     )
 }
 
-/// Compile a dialect-, mode-, and schema-specialized `llguidance` Lark grammar from `schemas`.
+/// Compile a dialect-, mode-, and schema-specialized `llguidance` Lark grammar from `schemas`,
+/// keeping open dialect-valid relations enabled (`allow_open_relations = true`) so partial
+/// `schemas` match Turn-0 `DESCRIBE`-before-`SHOW TABLES` specialization.
 pub fn compile_portable_lark_grammar_for_schemas_for_dialect(
     schemas: &[TableSchema],
     mode: portia_core::Mode,

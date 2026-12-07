@@ -16,7 +16,10 @@ use super::super::numeric_exprs::{
     column_homonym_key, partition_columns_by_homonym, SelectExprColumnPartition,
 };
 use super::expr_family::{emit_agg_expr_rules, emit_expr_family};
-use super::mealy_heads::{emit_from_tails_ord_and_core, emit_integrated_join_mealy_select, OrderedEnd};
+use super::mealy_heads::{
+    emit_from_tails_ord_and_core, emit_integrated_join_mealy_select, emit_single_head_mealy_select,
+    OrderedEnd,
+};
 use super::using_pairs::emit_shared_using_pair_rules;
 use super::{
     AllSchemasUsing, CompiledReadRelationSpec, DiscoveredUsingPair, QualifiedColumnRules,
@@ -28,7 +31,7 @@ use super::{
 /// Unprobed 0-column stubs (`untyped_any`) are guarded per-frame at the bitmask
 /// leaf rather than erasing unambiguous ownership across probed tables.
 pub(super) fn unique_join_columns(relations: &[CompiledReadRelationSpec]) -> BTreeSet<&str> {
-    if relations.len() < 2 || relations.iter().all(|relation| relation.untyped_any) {
+    if relations.iter().filter(|relation| !relation.untyped_any).count() < 2 {
         return BTreeSet::new();
     }
     let mut owners = BTreeMap::<&str, usize>::new();
@@ -65,7 +68,9 @@ pub(super) fn emit_homonym_qualified_join_rules(
     let any_self_fk = rel_specs.iter().any(|r| r.has_self_fk);
 
     let bounded = scoped_read && (2..=super::MAX_SCOPED_QUALIFIER_RELATIONS).contains(&rel_specs.len());
-    let allow_unqualified_unique = !unique_columns.is_empty();
+    let any_untyped = rel_specs.iter().any(|r| r.untyped_any);
+    let allow_unqualified_unique =
+        !unique_columns.is_empty() && (!any_untyped || rel_specs.len() <= u64::BITS as usize);
 
     let cross_sets = partition_columns_by_homonym(
         dedup_schemas.iter().flat_map(|sc| sc.columns.iter()),
@@ -174,29 +179,37 @@ pub(super) fn emit_homonym_qualified_join_rules(
         }
     }
 
-    let any_untyped = rel_specs.iter().any(|r| r.untyped_any);
-    let mut join_typing = match partition {
+    let build_join_typing = |include_unique: bool| match partition {
         SelectExprColumnPartition::AllUntyped => {
-            let mut parts = Vec::new();
+            let mut non_num_parts = Vec::new();
+            let mut text_parts = Vec::new();
             if multi_table_available && !bounded && qual_rules.has_qual_any {
-                parts.push("qual_any_col".to_string());
+                non_num_parts.push("qual_any_col".to_string());
+                text_parts.push("qual_any_col".to_string());
             }
-            parts.extend(self_any_parts);
-            if !any_untyped {
-                if let Some(u_nn) = uniq_non_num_term {
-                    parts.push(u_nn.to_string());
+            non_num_parts.extend(self_any_parts.iter().cloned());
+            text_parts.extend(self_any_parts.iter().cloned());
+            if include_unique {
+                for u_term in [uniq_num_term, uniq_non_num_term, uniq_bool_term]
+                    .into_iter()
+                    .flatten()
+                {
+                    non_num_parts.push(u_term.to_string());
                 }
-            } else if multi_table_available && dedup_schemas.iter().any(|sc| sc.columns.is_empty())
-            {
-                parts.push("non_num_column_name".to_string());
+                if let Some(u_tx) = uniq_text_term {
+                    text_parts.push(u_tx.to_string());
+                }
             }
-            let joined = (!parts.is_empty()).then(|| parts.join(" | "));
+            if multi_table_available && dedup_schemas.iter().all(|sc| sc.columns.is_empty()) {
+                non_num_parts.push("non_num_column_name".to_string());
+                text_parts.push("non_num_column_name".to_string());
+            }
             ScopedColumnTyping {
                 dialect,
                 physical_scope: None,
                 num_col_ref_rhs: None,
-                non_num_col_ref_rhs: joined.clone(),
-                text_col_ref_rhs: joined,
+                non_num_col_ref_rhs: (!non_num_parts.is_empty()).then(|| non_num_parts.join(" | ")),
+                text_col_ref_rhs: (!text_parts.is_empty()).then(|| text_parts.join(" | ")),
                 bool_col_ref_rhs: None,
             }
         }
@@ -205,8 +218,8 @@ pub(super) fn emit_homonym_qualified_join_rules(
             if multi_table_available && !bounded && qual_rules.has_qual_num {
                 num_parts.push("qual_num_col".to_string());
             }
-            num_parts.extend(self_num_parts);
-            if !any_untyped {
+            num_parts.extend(self_num_parts.iter().cloned());
+            if include_unique {
                 if let Some(u_n) = uniq_num_term {
                     num_parts.push(u_n.to_string());
                 }
@@ -216,8 +229,8 @@ pub(super) fn emit_homonym_qualified_join_rules(
             if multi_table_available && !bounded && qual_rules.has_qual_non_num {
                 non_num_parts.push("qual_non_num_col".to_string());
             }
-            non_num_parts.extend(self_non_num_parts);
-            if !any_untyped {
+            non_num_parts.extend(self_non_num_parts.iter().cloned());
+            if include_unique {
                 if let Some(u_nn) = uniq_non_num_term {
                     non_num_parts.push(u_nn.to_string());
                 }
@@ -227,8 +240,8 @@ pub(super) fn emit_homonym_qualified_join_rules(
             if multi_table_available && !bounded && qual_rules.has_qual_text {
                 text_parts.push("qual_text_col".to_string());
             }
-            text_parts.extend(self_text_parts);
-            if !any_untyped {
+            text_parts.extend(self_text_parts.iter().cloned());
+            if include_unique {
                 if let Some(u_tx) = uniq_text_term {
                     text_parts.push(u_tx.to_string());
                 }
@@ -238,8 +251,8 @@ pub(super) fn emit_homonym_qualified_join_rules(
             if multi_table_available && !bounded && qual_rules.has_qual_bool {
                 bool_parts.push("qual_bool_col".to_string());
             }
-            bool_parts.extend(self_bool_parts);
-            if !any_untyped {
+            bool_parts.extend(self_bool_parts.iter().cloned());
+            if include_unique {
                 if let Some(u_b) = uniq_bool_term {
                     bool_parts.push(u_b.to_string());
                 }
@@ -268,8 +281,11 @@ pub(super) fn emit_homonym_qualified_join_rules(
             }
         }
     };
+    let mut join_typing = build_join_typing(true);
+    let wide_untyped_qualified_head = wide_read && any_untyped && allow_unqualified_unique && separate_join;
+    let qualified_join_typing = wide_untyped_qualified_head.then(|| build_join_typing(false));
 
-    let open_aliases = analytical_aliases && !unique_columns.is_empty();
+    let open_aliases = analytical_aliases && allow_unqualified_unique;
     if open_aliases {
         let prefix = if bounded || wide_read {
             "qualifier_dot"
@@ -333,11 +349,19 @@ pub(super) fn emit_homonym_qualified_join_rules(
     };
     use super::analytical::joins::{CatalogHops, ClosedSelfPair};
     let ordinary = "jn_join_constraint";
-    if multi_table_available && !wide_read {
+    let filtered_typed_specs: Option<Vec<CompiledReadRelationSpec>> =
+        (!wide_read && any_untyped && allow_unqualified_unique)
+            .then(|| rel_specs.iter().filter(|r| !r.untyped_any).cloned().collect());
+    let jn_hop_specs: &[CompiledReadRelationSpec] =
+        filtered_typed_specs.as_deref().unwrap_or(rel_specs);
+    let jn_multi_available = jn_hop_specs.len() >= 2;
+    let jn_require_unread =
+        jn_hop_specs.iter().any(|r| !r.allowed_single) && jn_hop_specs.iter().any(|r| r.allowed_single);
+    if jn_multi_available && !wide_read {
         join_clause_branches.extend(CatalogHops::Ordinary(ordinary).emit(
             out,
             "jn_bare_source",
-            rel_specs,
+            jn_hop_specs,
             false,
             None,
         ));
@@ -347,24 +371,24 @@ pub(super) fn emit_homonym_qualified_join_rules(
                 ordinary,
                 composite: shared.cols.len() != 1,
             };
-            join_clause_branches.extend(mixed.emit(out, "jn_mixed_source", rel_specs, false, None));
+            join_clause_branches.extend(mixed.emit(out, "jn_mixed_source", jn_hop_specs, false, None));
         }
     }
-    for (index, rel) in rel_specs.iter().enumerate().filter(|(_, r)| !wide_read && r.has_self_fk) {
+    for (index, rel) in jn_hop_specs.iter().enumerate().filter(|(_, r)| !wide_read && r.has_self_fk) {
         let table = &rel.tbl_term_name;
         let pair =
             format!("{table} K_AS {self_a_lit} join_operator {table} K_AS {self_b_lit} {ordinary}");
-        if !require_unread_in_join || rel.allowed_single {
+        if !jn_require_unread || rel.allowed_single {
             join_clause_branches.push(pair.clone());
         }
-        if multi_table_available {
+        if jn_multi_available {
             let closed = ClosedSelfPair {
                 source: pair,
                 relation_index: index,
             };
             let name = format!("jn_self_source_{index}");
             join_clause_branches.extend(CatalogHops::Ordinary(ordinary).emit(
-                out, &name, rel_specs, false, Some(&closed),
+                out, &name, jn_hop_specs, false, Some(&closed),
             ));
         }
     }
@@ -450,9 +474,47 @@ pub(super) fn emit_homonym_qualified_join_rules(
         analytical_aliases,
         wide_typing.as_ref(),
     );
+    if let Some(ref q_typing) = qualified_join_typing {
+        let q_wildcard = match (multi_table_available, any_self_fk) {
+            (true, true) => format!("( table_name | {self_a_lit} | {self_b_lit} ) QUALIFIED_STAR"),
+            (true, false) => "table_name QUALIFIED_STAR".to_string(),
+            (false, true) => format!("( {self_a_lit} | {self_b_lit} ) QUALIFIED_STAR"),
+            (false, false) => "table_name QUALIFIED_STAR".to_string(),
+        };
+        emit_expr_family(out, "jnq_", q_typing, true, true, false);
+        emit_expr_family(out, "jnq_sc_", q_typing, true, false, false);
+        emit_agg_expr_rules(out, "jnq_", "jnq_sc_", q_typing);
+        let _ = writeln!(
+            out,
+            concat!(
+                "jnq_sc_res_col\t: \"*\" | {q_wildcard} | jnq_sc_select_value col_alias_opt\n",
+                "jnq_res_col\t: \"*\" | {q_wildcard} | ( jnq_proj_expr | jnq_sc_window ) col_alias_opt"
+            ),
+            q_wildcard = q_wildcard,
+        );
+        for (head, p, end) in [("jnq_ordered", "jnqo_", "ord"), ("jnq_core", "jnqc_", "core")] {
+            emit_single_head_mealy_select(
+                out,
+                head,
+                p,
+                "jnq_sc_res_col",
+                "jnq_agg_res_col",
+                "jnq_res_col",
+                &format!("jnq_f_sc_{end}"),
+                &format!("jnq_f_agg_{end}"),
+                &format!("jnq_f_grp_{end}"),
+            );
+        }
+    }
     // Distinct aliased sources and catalog JOINs use the same typed projections.
     // Choose their FROM continuations after parsing each projection once.
-    let distinct_joins = open_aliases && rel_specs.len() <= u64::BITS as usize;
+    let distinct_joins = open_aliases
+        && rel_specs.len()
+            <= if any_untyped {
+                super::analytical::MAX_DISTINCT_UNTYPED_RELATIONS
+            } else {
+                u64::BITS as usize
+            };
     for (name, prefix, tag, ending) in [
         ("select_join_multi_ordered", "jno_", "o_", "ord"),
         ("select_join_multi", "jnc_", "c_", "core"),
@@ -477,6 +539,15 @@ pub(super) fn emit_homonym_qualified_join_rules(
             };
             let other = format!("{name}_unqualified");
             let _ = writeln!(out, "{name}: {plain} | {other}");
+            other
+        } else if wide_untyped_qualified_head {
+            let q_head = if ending == "core" {
+                "jnq_core"
+            } else {
+                "jnq_ordered"
+            };
+            let other = format!("{name}_unique");
+            let _ = writeln!(out, "{name}: {q_head} | {other}");
             other
         } else {
             name.to_owned()

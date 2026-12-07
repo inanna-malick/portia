@@ -39,6 +39,7 @@ impl EpochReadScope {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct CompiledReadRelationSpec {
     pub schema_idx: usize,
     pub tbl_term_name: String,

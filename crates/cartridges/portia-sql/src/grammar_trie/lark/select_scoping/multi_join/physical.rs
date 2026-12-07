@@ -44,7 +44,7 @@ pub(super) struct Frame {
 }
 
 impl Frame {
-    fn count(self) -> u32 {
+    pub(super) fn count(self) -> u32 {
         self.tables.count_ones() + u32::from(self.self_table.is_some())
     }
 
@@ -289,11 +289,24 @@ impl Sources<'_> {
         let scopes: Vec<_> = frames
             .into_iter()
             .map(|frame| {
+                let allow_unique_bare = operands
+                    .first()
+                    .is_none_or(|op| (u64::from(frame.tables) & op.untyped_mask) == 0);
+                let single_table = frame.count() == 1;
                 let field = |kind: usize| {
                     let arms: Vec<_> = operands
                         .iter()
                         .filter(|op| op.visible_in(frame))
-                        .filter_map(|op| op.column(kind))
+                        .filter_map(|op| {
+                            op.column(
+                                kind,
+                                if op.is_untyped {
+                                    single_table
+                                } else {
+                                    allow_unique_bare
+                                },
+                            )
+                        })
                         .collect();
                     (!arms.is_empty()).then(|| arms.join(" | "))
                 };

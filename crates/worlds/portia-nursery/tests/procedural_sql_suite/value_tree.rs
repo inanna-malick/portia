@@ -515,16 +515,21 @@ fn scenario_tree_valuetree_shrinks_realistic_corporate_to_anodyne_and_rebinds_pe
         assert_eq!(node.language(), ScenarioLanguage::Spanish);
         assert!(node.public_commission_source.as_ref().unwrap().prompt != node.user_prompt);
     }
-    check_current(reduced, &anchor, 1);
+    check_current(reduced.clone(), &anchor, 1);
 
-    // An unsealed free-text rewrite cannot be rebound across entity-name flips,
-    // while structural disturbance shrinks that keep the same entity names still work.
-    let mut custom = anchor;
+    // An unsealed free-text rewrite cannot be rebound across entity-name flips
+    // (nor advertised in `one_step_simplifications`), while structural disturbance
+    // shrinks that keep the same entity names still work.
+    let mut custom = anchor.clone();
     custom.nodes[0].public_commission_source = None;
     custom.nodes[0].canonical_spec = None;
     custom.nodes[0].user_prompt = "Custom unsealed operator ticket.".into();
     let custom_vt =
         ScenarioTreeValueTree::from_tree(&custom, Some(1), RowShrinkPolicy::PreserveRows).unwrap();
+    assert!(!custom_vt
+        .one_step_simplifications(root)
+        .iter()
+        .any(|(coord, _)| *coord == ShrinkCoordinate::EntityNames));
     assert!(custom_vt
         .try_materialize_state(CausalWorldState {
             entity_names: EntityNameStyle::AnodyneFixture,
@@ -537,4 +542,174 @@ fn scenario_tree_valuetree_shrinks_realistic_corporate_to_anodyne_and_rebinds_pe
             ..root
         })
         .is_some());
+
+    // Mixed per-node prompt flavor (`M4`) + custom `ask_reply` preservation (`L6`):
+    // 1. When `RealisticCorporate` and `AnodyneFixture` place `ShiftHandoff` on different beats
+    //    (`corp_beat != anod_beat`), applying `ShiftHandoff` only to `nodes[corp_beat]` must NOT
+    //    leak `ShiftHandoff` onto the `Plain` `nodes[anod_beat]` after rebinding.
+    // 2. When `corp_beat == anod_beat`, `nodes[corp_beat]` must retain `ShiftHandoff` after
+    //    rebinding, while entity-free custom `ask_reply`s survive on both.
+    let beat_for = |tree: &ScenarioBranchTree| -> usize {
+        (0..tree.nodes.len())
+            .find(|&i| {
+                let mut probe = tree.nodes[i].clone();
+                apply_operational_node_overlay(
+                    &tree.world,
+                    &mut probe,
+                    channel,
+                    ScenarioLanguage::English,
+                    OperationalPromptFlavor::ShiftHandoff,
+                )
+                .is_ok()
+                    && probe.user_prompt != tree.nodes[i].user_prompt
+            })
+            .expect("Billing episode must have one ShiftHandoff beat")
+    };
+    let anodyne_root = CausalWorldState {
+        entity_names: EntityNameStyle::AnodyneFixture,
+        ..root
+    };
+    let mut saw_distinct_beats = false;
+    let mut saw_same_beat = false;
+    for s in 800u64..860 {
+        if saw_distinct_beats && saw_same_beat {
+            break;
+        }
+        let corp_world = ProceduralSqlWorld::from_causal(WorldPartition::HeldOutEval, s, root);
+        let mut mixed = operational_tree(corp_world, channel, 17);
+        let anod_world = mixed.world.with_causal_state(anodyne_root).unwrap();
+        let plain_anodyne = operational_tree(anod_world, channel, 17);
+        let corp_beat = beat_for(&mixed);
+        let anod_beat = beat_for(&plain_anodyne);
+        if corp_beat != anod_beat && !saw_distinct_beats {
+            apply_operational_node_overlay(
+                &mixed.world,
+                &mut mixed.nodes[corp_beat],
+                channel,
+                ScenarioLanguage::English,
+                OperationalPromptFlavor::ShiftHandoff,
+            )
+            .unwrap();
+            mixed.nodes[0].ask_reply = Some("Use the verified posted balance only.".into());
+            let mixed_anchor: ScenarioBranchTree =
+                serde_json::from_value(serde_json::to_value(&mixed).unwrap()).unwrap();
+            let mixed_vt = ScenarioTreeValueTree::from_tree(
+                &mixed_anchor,
+                Some(corp_beat),
+                RowShrinkPolicy::PreserveRows,
+            )
+            .unwrap();
+            let mixed_reduced = mixed_vt
+                .try_materialize_state(anodyne_root)
+                .expect("mixed Plain + ShiftHandoff tree with custom ask_reply must rebind");
+            assert_eq!(
+                mixed_reduced.nodes[0].ask_reply.as_deref(),
+                Some("Use the verified posted balance only.")
+            );
+            assert_eq!(
+                mixed_reduced.nodes[anod_beat].user_prompt,
+                plain_anodyne.nodes[anod_beat].user_prompt,
+                "Plain node must not inherit ShiftHandoff from another node"
+            );
+            saw_distinct_beats = true;
+        } else if corp_beat == anod_beat && !saw_same_beat {
+            apply_operational_node_overlay(
+                &mixed.world,
+                &mut mixed.nodes[corp_beat],
+                channel,
+                ScenarioLanguage::English,
+                OperationalPromptFlavor::ShiftHandoff,
+            )
+            .unwrap();
+            let mixed_anchor: ScenarioBranchTree =
+                serde_json::from_value(serde_json::to_value(&mixed).unwrap()).unwrap();
+            let mixed_vt = ScenarioTreeValueTree::from_tree(
+                &mixed_anchor,
+                Some(corp_beat),
+                RowShrinkPolicy::PreserveRows,
+            )
+            .unwrap();
+            let mixed_reduced = mixed_vt
+                .try_materialize_state(anodyne_root)
+                .expect("same-beat ShiftHandoff node must rebind");
+            assert_ne!(
+                mixed_reduced.nodes[anod_beat].user_prompt,
+                plain_anodyne.nodes[anod_beat].user_prompt,
+                "ShiftHandoff node must preserve ShiftHandoff flavor across rebinding"
+            );
+            saw_same_beat = true;
+        }
+    }
+    assert!(saw_distinct_beats && saw_same_beat);
+
+    // Custom `ask_reply` containing a corporate entity literal from the source world blocks
+    // entity-name shrinking (`L4` + `L6`).
+    let anchor_seed_sql = anchor.world.seed_sql();
+    let reduced_seed_sql = reduced.world.seed_sql();
+    let corp_lit = anchor_seed_sql
+        .split('\'')
+        .skip(1)
+        .step_by(2)
+        .find(|s| !s.is_empty() && !reduced_seed_sql.contains(s))
+        .expect("corporate entity literal absent from anodyne seed SQL")
+        .to_owned();
+    let mut corp_ask = anchor.clone();
+    corp_ask.nodes[0].ask_reply = Some(format!("Confirm directly with {corp_lit} accounting."));
+    let corp_ask_vt =
+        ScenarioTreeValueTree::from_tree(&corp_ask, Some(1), RowShrinkPolicy::PreserveRows)
+            .unwrap();
+    assert!(!corp_ask_vt
+        .one_step_simplifications(root)
+        .iter()
+        .any(|(coord, _)| *coord == ShrinkCoordinate::EntityNames));
+    assert!(corp_ask_vt.try_materialize_state(anodyne_floor).is_none());
+
+    // Legacy `DecimalSeed` deserialized world (`public_labels` omitted -> `!uses_business_names()`)
+    // never offers `ShrinkCoordinate::EntityNames` or transitions to `AnodyneFixture` (`L5`).
+    let mut legacy_world_json = serde_json::to_value(&anchor.world).unwrap();
+    let op_obj = legacy_world_json["operational"].as_object_mut().unwrap();
+    op_obj.remove("public_labels");
+    op_obj["state"].as_object_mut().unwrap().remove("entity_names");
+    let legacy_world: ProceduralSqlWorld = serde_json::from_value(legacy_world_json).unwrap();
+    assert!(!legacy_world.uses_business_names());
+    assert!(legacy_world.causal_state().entity_names.is_realistic());
+    let legacy_tree = operational_tree(legacy_world, channel, 17);
+    let legacy_vt =
+        ScenarioTreeValueTree::from_tree(&legacy_tree, Some(0), RowShrinkPolicy::PreserveRows)
+            .unwrap();
+    assert!(!legacy_vt
+        .one_step_simplifications(*legacy_tree.world.causal_state())
+        .iter()
+        .any(|(coord, _)| *coord == ShrinkCoordinate::EntityNames));
+    assert!(legacy_tree.world.with_causal_state(anodyne_floor).is_err());
+    let mut world_vt =
+        CausalStateValueTree::for_world(&legacy_tree.world, RowShrinkPolicy::PreserveRows);
+    while world_vt.simplify() {
+        assert!(world_vt.current().entity_names.is_realistic());
+    }
+    let mut legacy_sibling_json = serde_json::to_value(&anchor.world).unwrap();
+    let sib_op = legacy_sibling_json["operational"].as_object_mut().unwrap();
+    sib_op.remove("public_labels");
+    sib_op["state"].as_object_mut().unwrap().remove("entity_names");
+    let flipped_billing = match anchor.world.causal_state().projection {
+        DbProjectionOp::Billing { retained_history } => DbProjectionOp::Billing {
+            retained_history: !retained_history,
+        },
+        other => panic!("expected Billing anchor projection, got {other:?}"),
+    };
+    sib_op["state"]["projection"] = serde_json::to_value(flipped_billing).unwrap();
+    let legacy_sibling: ProceduralSqlWorld = serde_json::from_value(legacy_sibling_json).unwrap();
+    let legacy_arms = [*legacy_tree.world.causal_state(), *legacy_sibling.causal_state()];
+    let (shrunk_legacy, _) = portia_nursery::roguelite_lattice::smallest_reproducing_causal_pair(
+        legacy_arms,
+        |pair| -> anyhow::Result<Option<()>> {
+            let _w0 = legacy_tree.world.with_causal_state(pair[0])?;
+            let _w1 = legacy_sibling.with_causal_state(pair[1])?;
+            Ok((pair[0].operational_rows.get() >= 2).then_some(()))
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(shrunk_legacy[0].operational_rows.get(), 2);
+    assert!(shrunk_legacy[0].entity_names.is_realistic());
 }

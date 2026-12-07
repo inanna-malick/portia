@@ -333,8 +333,17 @@ impl ProceduralSqlWorld {
         with_sqlite(|| Self::hydrate(OperationalSqlWorld { partition: purpose.partition(), purpose, seed, state, public_labels, physical_pack, billing_inquiry }))
     }
 
+    #[must_use]
+    pub fn uses_business_names(&self) -> bool {
+        self.operational().uses_business_names()
+    }
+
     /// Keep the recorded materialization scheme and case identity during counterfactual replay.
     pub fn with_causal_state(&self, state: CausalWorldState) -> Result<Self> {
+        ensure!(
+            self.uses_business_names() || state.entity_names == self.causal_state().entity_names,
+            "decimal-seed worlds do not vary entity_names"
+        );
         let mut model = self.operational().clone();
         model.state = state;
         with_sqlite(|| Self::hydrate(model))

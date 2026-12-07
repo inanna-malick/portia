@@ -1034,12 +1034,16 @@ pub(in crate::grammar_trie) fn assemble_specialized_portable_lark(
     };
 
     let dml_specs = if matches!(mode, Mode::Write) {
-        Some(compile_table_dml_specs(
+        let specs = compile_table_dml_specs(
             &dedup,
             dialect,
             excluded_write_targets,
             allow_open_relations,
-        ))
+        );
+        if specs.is_empty() {
+            return crate::grammar_trie::sealed_mode_empty_payload_spec(mode);
+        }
+        Some(specs)
     } else {
         None
     };
@@ -1092,8 +1096,11 @@ pub(in crate::grammar_trie) fn assemble_specialized_portable_lark(
 
     if has_schemas {
         out.push_str("table_name\t: SCHEMA_TABLE_IDENT\n");
-    } else {
+    } else if allow_open_relations {
         out.push_str("table_name\t: any_name\n");
+    } else {
+        terminal_defs.push("CLOSED_EMPTY_IDENT: IDENTIFIER & ~IDENTIFIER".to_string());
+        out.push_str("table_name\t: CLOSED_EMPTY_IDENT\n");
     }
     let _ = writeln!(out, "column_name\t: {column_rhs}");
     let scoped_read = mode == Mode::Read
@@ -1187,6 +1194,7 @@ pub(in crate::grammar_trie) fn assemble_specialized_portable_lark(
     // them on prelowered bounded_read for sub-5ms cold specialization and low
     // Earley frontier counts, while compacting empty-analytical and larger graphs.
     let compact_parser = mode != Mode::Read
+        || (!has_schemas && !allow_open_relations)
         || tier == super::ReadGrammarTier::AnalyticalWithCteAndAliases
         || dedup.len() > 2
         || dedup.iter().map(|schema| schema.columns.len()).sum::<usize>() > 12;
@@ -1297,7 +1305,7 @@ mod tests {
                     accept_reads.extend([
                         "WITH c1 AS (SELECT id, v FROM raw_events WHERE v > 0), c2(k, total) AS (SELECT id, SUM(v) FROM c1 GROUP BY id) SELECT d.k, c2.total FROM (SELECT k FROM c2 WHERE total > 10) AS d JOIN c2 ON d.k = c2.k UNION ALL SELECT id, v FROM fallback_tbl;",
                         "SELECT u.id, p.tag FROM u CROSS JOIN p ORDER BY u.id;",
-                        "SELECT COUNT(*) AS cnt FROM events ORDER BY cnt DESC;",
+                        "SELECT COUNT(*) AS cnt FROM events;",
                     ]);
                 }
                 for sql in accept_reads {
@@ -1315,6 +1323,7 @@ mod tests {
                     "SELECT * FROM select;",
                     "SELECT `a` FROM t;",
                     "SELECT 1 FROM t;",
+                    "SELECT COUNT(*) AS cnt FROM events ORDER BY created_at DESC;",
                     "SELECT a FROM t0 JOIN t1 ON t0.a=t1.a JOIN t2 ON t1.a=t2.a JOIN t3 ON t2.a=t3.a JOIN t4 ON t3.a=t4.a JOIN t5 ON t4.a=t5.a;",
                 ] {
                     let verdict = verifier.verify_string_greedy(bad_sql).unwrap();

@@ -102,7 +102,7 @@ AW_PROJECTED_FIELD: SCHEMA_TABLE_IDENT /\.[ \n]?/ ( IDENTIFIER | QUOTED_IDENT )
     use super::joins::{Chain, Prefix, RequiredAlias, ScopedDeclarations, Sources};
     let packed = relations.len() <= HOPS_BIT as usize;
     if packed {
-        emit_compact_hops(out, relations);
+        emit_compact_hops(out, relations, unique.is_some_and(|u| !u.is_empty()));
     }
     let bare = Sources { bare: true, aliased: false, other: None };
     let physical = Sources { aliased: true, ..bare };
@@ -118,8 +118,8 @@ AW_PROJECTED_FIELD: SCHEMA_TABLE_IDENT /\.[ \n]?/ ( IDENTIFIER | QUOTED_IDENT )
         ("body", body, Some("table_name | CTE_NAME"), body, Some("table_name | CTE_NAME"), super::MAX_JOIN_HOPS, 0, RequiredAlias::None, false, &["s", "a", "g"][..]),
         ("derived", derived, Some("aw_derived_query"), physical, Some("table_name"), super::MAX_JOIN_HOPS, 0, RequiredAlias::None, false, &["s", "a", "g"][..]),
         ("derived_compound", derived_compound, Some("aw_derived_compound_query"), physical, Some("table_name"), super::MAX_JOIN_HOPS, 0, RequiredAlias::None, false, &["s", "a", "g"][..]),
-        ("joined", physical, Some("table_name"), physical, Some("table_name"), super::MAX_JOIN_HOPS, 1, RequiredAlias::Anywhere, false, &["s", "a", "g"][..]),
-        ("distinct", physical, Some("table_name"), physical, Some("table_name"), super::MAX_JOIN_HOPS, 1, RequiredAlias::Anywhere, false, &["s", "a", "g"][..]),
+        ("joined", physical, Some("table_name"), physical, Some("table_name"), super::MAX_JOIN_HOPS, 1, RequiredAlias::Anywhere, false, &["s", "a", "g", "ao"][..]),
+        ("distinct", physical, Some("table_name"), physical, Some("table_name"), super::MAX_JOIN_HOPS, 1, RequiredAlias::Anywhere, false, &["s", "a", "g", "ao"][..]),
         ("ctesingle", body, Some("table_name | CTE_NAME"), bare, None, 0, 0, RequiredAlias::None, false, &["where_only", "w"][..]),
         ("inner", physical, Some("table_name"), physical, Some("table_name"), super::MAX_JOIN_HOPS, 0, RequiredAlias::Second, true, &["s", "a", "g", "where_only"][..]),
     ] {
@@ -196,6 +196,7 @@ AW_PROJECTED_FIELD: SCHEMA_TABLE_IDENT /\.[ \n]?/ ( IDENTIFIER | QUOTED_IDENT )
 // clause ending, a relation namespace and three flags. A larger catalog
 // uses Chain's explicit control states and all 64 native bits for names.
 const HOPS_BIT: u32 = 53;
+pub(super) const MAX_DISTINCT_UNTYPED_RELATIONS: usize = (HOPS_BIT as usize) / 2;
 const END_BIT: u32 = 56;
 const SOURCE_BIT: u32 = 59;
 const NEED_ALIAS: u32 = 61;
@@ -355,10 +356,29 @@ fn emit_post_expressions(out: &mut String, relations: &[CompiledReadRelationSpec
             joined.push(leaf);
         }
         let repeated = (!joined.is_empty()).then(|| joined.join(" | "));
-        if !relations.iter().any(|r| r.untyped_any)
-            && unique.is_some_and(|names| unique_sets[i].iter().any(|c| names.contains(column_homonym_key(c, dialect).as_str())))
+        let can_track_distinct_untyped = packed && 2 * relations.len() <= HOPS_BIT as usize;
+        let untyped_indices: Vec<usize> = relations
+            .iter()
+            .enumerate()
+            .filter_map(|(u, r)| (r.untyped_any && u < u64::BITS as usize).then_some(u))
+            .collect();
+        if unique.is_some_and(|names| unique_sets[i].iter().any(|c| names.contains(column_homonym_key(c, dialect).as_str())))
+            && (untyped_indices.is_empty() || can_track_distinct_untyped)
         {
-            joined.push(unique_terms[i].to_owned());
+            if untyped_indices.is_empty() {
+                joined.push(unique_terms[i].to_owned());
+            } else {
+                let mut guard_bits = untyped_indices
+                    .iter()
+                    .flat_map(|&u| [u, u + relations.len()]);
+                let first_bit = guard_bits.next().expect("non-empty untyped_indices");
+                let guard = guard_bits.fold(format!("bit_clear({first_bit})"), |g, bit| {
+                    format!("and(bit_clear({bit}), {g})")
+                });
+                let leaf = format!("aw_leaf_unique_{kind}");
+                let _ = writeln!(out, "{leaf}::_: {} %if {guard}", unique_terms[i]);
+                joined.push(leaf);
+            }
         }
         let choices = [open, single, (!joined.is_empty()).then(|| joined.join(" | ")), repeated];
         if packed {
@@ -368,6 +388,7 @@ fn emit_post_expressions(out: &mut String, relations: &[CompiledReadRelationSpec
                 if let Some(body) = body {
                     let rhs = body.replace("aw_leaf_dot", "aw_leaf_dot::_");
                     let rhs = rhs.replace(&format!("aw_leaf_qualified_{kind}"), &format!("aw_leaf_qualified_{kind}::_"));
+                    let rhs = rhs.replace(&format!("aw_leaf_unique_{kind}"), &format!("aw_leaf_unique_{kind}::_"));
                     arms.push(format!("( {rhs} ) %if eq([62:64], {style})"));
                 }
             }
@@ -408,17 +429,24 @@ fn emit_post_expressions(out: &mut String, relations: &[CompiledReadRelationSpec
             let body = tail.split(' ').map(|w| if w.as_bytes()[0].is_ascii_lowercase() { format!("{prefix}_{w}") } else { w.to_owned() }).collect::<Vec<_>>().join(" ");
             let _ = writeln!(template, "{prefix}_{name}: {body} limit_tail?");
         }
+        let ao_body = if has_catalog_columns {
+            format!(
+                "{prefix}_group {prefix}_order | K_HAVING {prefix}_agg_having_expr K_ORDER K_BY {output_name} SORT_DIR? | K_ORDER K_BY {output_name} SORT_DIR?"
+            )
+        } else {
+            format!("{prefix}_group {prefix}_order")
+        };
         let _ = writeln!(
             template,
             concat!(
                 "{prefix}_grp_ord: {prefix}_group {prefix}_order?\n",
-                "{prefix}_ao_body: {prefix}_group {prefix}_order | K_HAVING {prefix}_agg_having_expr K_ORDER K_BY {output_name} SORT_DIR? | K_ORDER K_BY {output_name} SORT_DIR?\n",
+                "{prefix}_ao_body: {ao_body}\n",
                 "{prefix}_a_body: {prefix}_grp_ord | K_HAVING {prefix}_agg_having_expr\n",
                 "{prefix}_a: {prefix}_where? {prefix}_a_body? limit_tail?\n",
                 "{prefix}_ao: {prefix}_where? {prefix}_ao_body limit_tail?"
             ),
             prefix = prefix,
-            output_name = output_name,
+            ao_body = ao_body,
         );
         let _ = writeln!(template, "{prefix}_where_only: {prefix}_where?");
         if packed {
@@ -451,7 +479,12 @@ fn emit_compact_entry(out: &mut String, name: &str, key: &str, end: &str, max: u
         "inner" => (3, "inner", true, false),
         _ => unreachable!("analytical source shape"),
     };
-    let end = if key == "joined" { end + 3 } else { end };
+    let end = match (key, end) {
+        ("distinct", 5) => 6,
+        ("joined", 5) => 7,
+        ("joined", e) => e + 3,
+        (_, e) => e,
+    };
     let control = ((max as u64) << HOPS_BIT) | ((end as u64) << END_BIT)
         | (source << SOURCE_BIT) | ((needs_alias as u64) << NEED_ALIAS)
         | ((needs_join as u64) << NEED_JOIN);
@@ -462,8 +495,13 @@ fn emit_compact_entry(out: &mut String, name: &str, key: &str, end: &str, max: u
     }
 }
 
-fn emit_compact_hops(out: &mut String, relations: &[CompiledReadRelationSpec]) {
+fn emit_compact_hops(out: &mut String, relations: &[CompiledReadRelationSpec], has_unique_columns: bool) {
     let fields = (1u64 << relations.len()) - 1;
+    let distinct_fields = if 2 * relations.len() <= HOPS_BIT as usize {
+        (1u64 << (2 * relations.len())) - 1
+    } else {
+        fields
+    };
     let all = "le(_, 0xffffffffffffffff)";
     let mut first = Vec::new();
     let mut next = Vec::new();
@@ -492,10 +530,11 @@ fn emit_compact_hops(out: &mut String, relations: &[CompiledReadRelationSpec]) {
         }
         explicit.push(format!("( {} aw_after_alias::set_bit({i}) ) %if {all}", rel.tbl_term_name));
         implicit.push(format!("( WIDE_IMPLICIT_ALIAS_{i} aw_after_alias::set_bit({i}) ) %if {all}"));
-        if 2 * relations.len() <= HOPS_BIT as usize {
+        if 2 * relations.len() <= HOPS_BIT as usize && !(has_unique_columns && rel.untyped_any) {
             // Physical occurrence and visible spelling differ after AS. The
             // distinct-source branch uses both masks when they fit, so a
             // globally unique bare column cannot refer to two occurrences.
+            // Undescribed stubs (`untyped_any`) stay on the qualified `aq` path.
             let visited = i + relations.len();
             let both = (1u64 << i) | (1u64 << visited);
             actual.push(format!("( {} aw_after::bit_or({both:#x}) ) %if and(bit_clear({i}), bit_clear({visited})) | ( {} aw_distinct_alias::set_bit({visited}) ) %if bit_clear({visited})", rel.tbl_term_name, rel.tbl_term_name));
@@ -523,7 +562,7 @@ fn emit_compact_hops(out: &mut String, relations: &[CompiledReadRelationSpec]) {
     }
     let shadow = super::super::nested::outer_shadow_entries(out, "aw_inner", "aw_first_inner_source", relations.len(), super::MAX_JOIN_HOPS);
     let _ = writeln!(out, "aw_first_inner::_: {shadow}::_ %if {all}");
-    let distinct = format!("and(eq([{SOURCE_BIT}:{NEED_ALIAS}], 0), and(bit_set({NEED_JOIN}), lt([{END_BIT}:{SOURCE_BIT}], 3)))");
+    let distinct = format!("and(eq([{SOURCE_BIT}:{NEED_ALIAS}], 0), and(bit_set({NEED_JOIN}), or(lt([{END_BIT}:{SOURCE_BIT}], 3), eq([{END_BIT}:{SOURCE_BIT}], 6))))");
     let ordinary = if actual.is_empty() {
         let _ = writeln!(out, "aw_first_distinct::_: aw_first_physical::_ %if {all}");
         all.to_owned()
@@ -542,16 +581,26 @@ fn emit_compact_hops(out: &mut String, relations: &[CompiledReadRelationSpec]) {
         ("wi", format!("eq([{SOURCE_BIT}:{NEED_ALIAS}], 3)")),
         ("ap", format!("or(eq([{SOURCE_BIT}:{NEED_ALIAS}], 2), and(eq([{SOURCE_BIT}:{NEED_ALIAS}], 0), bit_clear({NEED_JOIN})))")),
         ("at", distinct),
-        ("ar", format!("and(eq([{SOURCE_BIT}:{NEED_ALIAS}], 0), and(bit_set({NEED_JOIN}), ge([{END_BIT}:{SOURCE_BIT}], 3)))")),
+        ("ar", format!("and(eq([{SOURCE_BIT}:{NEED_ALIAS}], 0), and(bit_set({NEED_JOIN}), or(and(ge([{END_BIT}:{SOURCE_BIT}], 3), lt([{END_BIT}:{SOURCE_BIT}], 6)), eq([{END_BIT}:{SOURCE_BIT}], 7))))")),
     ];
-    let checks: Vec<_> = styles.iter().map(|(p, guard)| format!("{p}_on::bit_and({fields:#x}) %if {guard}")).collect();
+    let checks: Vec<_> = styles.iter().map(|(p, guard)| {
+        let mask = if *p == "at" { distinct_fields } else { fields };
+        format!("{p}_on::bit_and({mask:#x}) %if {guard}")
+    }).collect();
     let _ = writeln!(out, "aw_join_check::_: {}", checks.join(" | "));
     let mut resume = vec![format!("aw_join_op::decr([{HOPS_BIT}:{END_BIT}]) %if gt([{HOPS_BIT}:{END_BIT}], 0)")];
     for (i, ending) in ENDINGS.iter().enumerate() {
         resume.push(format!("aw_finish_{ending}::_ %if and(eq([{END_BIT}:{SOURCE_BIT}], {i}), and(bit_clear({NEED_ALIAS}), or(bit_clear({NEED_JOIN}), lt([{HOPS_BIT}:{END_BIT}], {}))))", super::MAX_JOIN_HOPS));
         let clauses: Vec<_> = styles.iter().filter(|(p, _)| *p != "wi" || matches!(*ending, "s" | "a" | "g" | "where_only")).map(|(p, guard)| {
-            let ending = if *p == "ar" && (3..6).contains(&i) { ENDINGS[i - 3] } else { ending };
-            format!("{p}_{ending}::bit_and({fields:#x}) %if {guard}")
+            let ending = if *p == "ar" && (3..6).contains(&i) {
+                ENDINGS[i - 3]
+            } else if (*p == "at" && i == 6) || (*p == "ar" && i == 7) {
+                "ao"
+            } else {
+                ending
+            };
+            let mask = if *p == "at" { distinct_fields } else { fields };
+            format!("{p}_{ending}::bit_and({mask:#x}) %if {guard}")
         }).collect();
         let _ = writeln!(out, "aw_finish_{ending}::_: {}", clauses.join(" | "));
     }

@@ -52,11 +52,7 @@ pub(super) fn emit(
             if let Some(col) = kind.term(relation) {
                 let tbl = &relation.tbl_term_name;
                 arms.push(format!("( {tbl} QUALIFIER_DOT {col} ) %if bit_set({index})"));
-                if relation.untyped_any {
-                    arms.push(format!("{col} %if bit_set({index})"));
-                } else {
-                    arms.push(format!("{col} %if eq(_, {:#x})", 1u64 << index));
-                }
+                arms.push(format!("{col} %if eq(_, {:#x})", 1u64 << index));
             }
         }
         if let Some(col) = unique[kind as usize] {
@@ -103,6 +99,14 @@ pub(super) fn emit(
         out,
         "wide_on::_: ( K_ON pne_sc_expr::_{fallback} ) %if le(_, 0xffffffffffffffff)"
     );
+    let separate_untyped_joins = !untyped_indices.is_empty() && unique.iter().any(Option::is_some);
+    let untyped_clear_guard = separate_untyped_joins.then(|| {
+        let mut iter = untyped_indices.iter();
+        let first = iter.next().expect("non-empty untyped_indices");
+        iter.fold(format!("bit_clear({first})"), |g, &u| {
+            format!("and(bit_clear({u}), {g})")
+        })
+    });
     let closed = self_sources(out, relations, &typing);
     let any_allowed = relations.iter().any(|r| r.allowed_single);
     for kind in ["sc", "agg", "grp", "wsc"] {
@@ -131,48 +135,75 @@ pub(super) fn emit(
             if kind == "wsc" {
                 continue;
             }
-            let name = format!("wj_{kind}_{end}");
-            let mut arms = CatalogHops::Ordinary("wide_on").emit_with_ending(
-                out,
-                &name,
-                relations,
-                false,
-                None,
-                Some(&tail),
-            );
-            if let Some(shared) = shared {
-                arms.extend(
-                    CatalogHops::Mixed {
-                        using: &shared.using_clause,
-                        ordinary: "wide_on",
-                        composite: shared.cols.len() != 1,
-                    }
-                    .emit_with_ending(
-                        out,
-                        &format!("{name}_mixed"),
-                        relations,
-                        false,
-                        None,
-                        Some(&tail),
-                    ),
-                );
-            }
-            for pair in &closed {
-                let source = &pair.source;
-                let self_end = format!("pse_f_{kind}_{end}");
-                if !any_allowed || relations[pair.relation_index].allowed_single {
-                    arms.push(format!("{source} {self_end}::0"));
-                }
-                arms.extend(CatalogHops::Ordinary("wide_self_on").emit_with_ending(
+            let emit_join_from = |out: &mut String, prefix: &str, hop_tail: &str, allow_untyped_self: bool| {
+                let mut arms = CatalogHops::Ordinary("wide_on").emit_with_ending(
                     out,
-                    &format!("{name}_{source}"),
+                    prefix,
                     relations,
                     false,
-                    Some(pair),
-                    Some(&self_end),
-                ));
+                    None,
+                    Some(hop_tail),
+                );
+                if let Some(shared) = shared {
+                    arms.extend(
+                        CatalogHops::Mixed {
+                            using: &shared.using_clause,
+                            ordinary: "wide_on",
+                            composite: shared.cols.len() != 1,
+                        }
+                        .emit_with_ending(
+                            out,
+                            &format!("{prefix}_mixed"),
+                            relations,
+                            false,
+                            None,
+                            Some(hop_tail),
+                        ),
+                    );
+                }
+                for pair in &closed {
+                    if !allow_untyped_self && relations[pair.relation_index].untyped_any {
+                        continue;
+                    }
+                    let source = &pair.source;
+                    let self_end = if allow_untyped_self {
+                        format!("pse_f_{kind}_{end}")
+                    } else {
+                        format!("pse_f_typed_{kind}_{end}")
+                    };
+                    if !any_allowed || relations[pair.relation_index].allowed_single {
+                        arms.push(format!("{source} {self_end}::0"));
+                    }
+                    arms.extend(CatalogHops::Ordinary("wide_self_on").emit_with_ending(
+                        out,
+                        &format!("{prefix}_{source}"),
+                        relations,
+                        false,
+                        Some(pair),
+                        Some(&self_end),
+                    ));
+                }
+                arms
+            };
+            if let Some(ref guard) = untyped_clear_guard {
+                if end != "plain" {
+                    let q_arms = emit_join_from(out, &format!("wjq_{kind}_{end}"), &tail, true);
+                    let _ = writeln!(out, "jnq_f_{kind}_{end}: K_FROM ( {} )", q_arms.join(" | "));
+                }
+                if closed.iter().any(|p| !relations[p.relation_index].untyped_any) {
+                    let _ = writeln!(
+                        out,
+                        "pse_f_typed_{kind}_{end}::_: pse_f_{kind}_{end}::_ %if {guard}"
+                    );
+                }
+                let typed_tail = format!("pne_f_typed_{kind}_{end}");
+                let _ = writeln!(out, "{typed_tail}::_: {tail}::_ %if {guard}");
+                let arms = emit_join_from(out, &format!("wj_{kind}_{end}"), &typed_tail, false);
+                let _ = writeln!(out, "jn_f_{kind}_{end}: K_FROM ( {} )", arms.join(" | "));
+            } else {
+                let arms = emit_join_from(out, &format!("wj_{kind}_{end}"), &tail, true);
+                let _ = writeln!(out, "jn_f_{kind}_{end}: K_FROM ( {} )", arms.join(" | "));
             }
-            let _ = writeln!(out, "jn_f_{kind}_{end}: K_FROM ( {} )", arms.join(" | "));
         }
     }
     typing

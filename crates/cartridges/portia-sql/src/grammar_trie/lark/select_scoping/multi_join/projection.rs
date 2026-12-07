@@ -44,6 +44,8 @@ pub(super) fn fields(
 
 pub(super) struct Operand {
     bit: u64,
+    pub(super) untyped_mask: u64,
+    pub(super) is_untyped: bool,
     qualifier: String,
     columns: [Option<String>; 4],
     bare: [Option<String>; 4],
@@ -60,6 +62,10 @@ pub(super) fn generic_column(operands: &[Operand], frame: Frame) -> Option<Strin
             many => Some(format!("( {} )", many.join(" | "))),
         }
     }
+    let allow_unique_bare = operands
+        .first()
+        .is_none_or(|op| (u64::from(frame.tables) & op.untyped_mask) == 0);
+    let single_table = frame.count() == 1;
     let mut qualified = Vec::new();
     let mut bare = Vec::new();
     for op in operands.iter().filter(|op| op.visible_in(frame)) {
@@ -72,7 +78,13 @@ pub(super) fn generic_column(operands: &[Operand], frame: Frame) -> Option<Strin
         } else if let Some(cols) = choice(&cols) {
             qualified.push(format!("{} QUALIFIER_DOT {cols}", op.qualifier));
         }
-        bare.extend(op.bare[..2].iter().filter_map(Option::as_deref));
+        if if op.is_untyped {
+            single_table
+        } else {
+            allow_unique_bare
+        } {
+            bare.extend(op.bare[..2].iter().filter_map(Option::as_deref));
+        }
     }
     bare.sort_unstable();
     bare.dedup();
@@ -85,22 +97,56 @@ impl Operand {
         self.bit & frame.requirements() != 0
     }
 
-    pub(super) fn column(&self, kind: usize) -> Option<String> {
+    pub(super) fn column(&self, kind: usize, allow_bare: bool) -> Option<String> {
         let col = self.columns[kind].as_deref()?;
         let mut rhs = if self.qualifier.is_empty() {
             col.to_owned()
         } else {
             format!("{} QUALIFIER_DOT {col}", self.qualifier)
         };
-        if let Some(bare) = &self.bare[kind] {
-            let _ = write!(rhs, " | {bare}");
+        if allow_bare {
+            if let Some(bare) = &self.bare[kind] {
+                let _ = write!(rhs, " | {bare}");
+            }
         }
         Some(rhs)
     }
 
     pub(super) fn post_arm(&self, kind: usize) -> Option<String> {
-        self.column(kind)
-            .map(|rhs| format!("( {rhs} ) %if bit_set({})", self.bit.trailing_zeros()))
+        let bit = self.bit.trailing_zeros();
+        if self.is_untyped {
+            let mut arm = self
+                .column(kind, false)
+                .map(|rhs| format!("( {rhs} ) %if bit_set({bit})"))?;
+            if let Some(bare) = &self.bare[kind] {
+                let _ = write!(
+                    arm,
+                    " | {bare} %if eq([0:{}], {:#x})",
+                    super::USING_OFFSET,
+                    self.bit
+                );
+            }
+            return Some(arm);
+        }
+        if self.untyped_mask == 0 {
+            return self
+                .column(kind, true)
+                .map(|rhs| format!("( {rhs} ) %if bit_set({bit})"));
+        }
+        let mut arm = self
+            .column(kind, false)
+            .map(|rhs| format!("( {rhs} ) %if bit_set({bit})"))?;
+        if let Some(bare) = &self.bare[kind] {
+            let mut mask = self.untyped_mask;
+            let mut guard = format!("bit_set({bit})");
+            while mask != 0 {
+                let u = mask.trailing_zeros();
+                guard = format!("and(bit_clear({u}), {guard})");
+                mask &= mask - 1;
+            }
+            let _ = write!(arm, " | {bare} %if {guard}");
+        }
+        Some(arm)
     }
 }
 
@@ -140,8 +186,6 @@ pub(super) fn operands(
                 Some("any_name".to_owned()),
                 None,
             ]
-        } else if untyped_mask != 0 {
-            Default::default()
         } else {
             let partition = partition_columns_by_homonym(&schemas[r.schema_idx].columns, dialect);
             let other: Vec<_> = partition
@@ -171,6 +215,8 @@ pub(super) fn operands(
             let (a, b) = self_aliases(dialect);
             result.push(Operand {
                 bit: 1 << (idx + super::MAX_SCOPED_QUALIFIER_RELATIONS),
+                untyped_mask,
+                is_untyped: r.untyped_any,
                 qualifier: format!("( {a} | {b} )"),
                 columns: columns.clone(),
                 bare: Default::default(),
@@ -178,6 +224,8 @@ pub(super) fn operands(
         }
         result.push(Operand {
             bit: 1 << idx,
+            untyped_mask,
+            is_untyped: r.untyped_any,
             qualifier: r.tbl_term_name.clone(),
             columns,
             bare,
@@ -203,6 +251,8 @@ pub(super) fn operands(
         let in_set = |names: &[&str]| names.iter().any(matches).then(|| symbol.clone());
         result.push(Operand {
             bit: flag << super::USING_OFFSET,
+            untyped_mask,
+            is_untyped: false,
             qualifier: String::new(),
             columns: [
                 in_set(&partition.strictly_numeric),

@@ -2,8 +2,9 @@
 use super::{operational::try_tree_with_training_language, ScenarioBranchNode, ScenarioBranchTree};
 use crate::procedural_sql::{
     CausalWorldState, EntityNameStyle, OperationalDisturbances, ProceduralSqlWorld,
-    ShrinkCoordinate, SqlPromptLexemeScanner,
+    ReferenceTurnStep, ShrinkCoordinate, SqlPromptLexemeScanner, StepDriverEffect,
 };
+use portia_core::SessionInterruptReply;
 use proptest::{num::u16::BinarySearch, strategy::ValueTree};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -44,6 +45,15 @@ impl CausalStateValueTree {
         let can_shrink_entity_names =
             state.projection.uses_entity_names() && state.entity_names.is_realistic();
         Self::with_removable(state, policy, state.disturbances, can_shrink_entity_names)
+    }
+
+    pub fn for_world(world: &ProceduralSqlWorld, policy: RowShrinkPolicy) -> Self {
+        let state = *world.causal_state();
+        let removable = state.disturbances.for_projection(state.projection);
+        let can_shrink_entity_names = world.uses_business_names()
+            && state.projection.uses_entity_names()
+            && state.entity_names.is_realistic();
+        Self::with_removable(state, policy, removable, can_shrink_entity_names)
     }
 
     fn with_removable(
@@ -117,11 +127,100 @@ pub struct ScenarioTreeValueTree {
     anchor: ScenarioBranchTree,
     retained_surfaces: BTreeSet<usize>,
     unrebindable_surfaces: BTreeSet<usize>,
-    shift_handoff: bool,
+    shift_handoff_nodes: BTreeSet<usize>,
+    custom_ask_replies: BTreeSet<usize>,
     row_policy: RowShrinkPolicy,
     inner: CausalStateValueTree,
     current: ScenarioBranchTree,
     previous: Option<ScenarioBranchTree>,
+}
+
+fn steps_match_except_ask_reply(
+    base: &[ReferenceTurnStep],
+    displayed: &[ReferenceTurnStep],
+    custom_reply: Option<&str>,
+) -> bool {
+    if base.len() != displayed.len() {
+        return false;
+    }
+    base.iter().zip(displayed).all(|(b, d)| {
+        if b == d {
+            return true;
+        }
+        if b.mode != d.mode || b.harvest_role != d.harvest_role {
+            return false;
+        }
+        match (&b.driver_effect, &d.driver_effect) {
+            (
+                StepDriverEffect::Execute {
+                    ask_reply: Some(SessionInterruptReply::ClarifyAnswer(_)),
+                },
+                StepDriverEffect::Execute {
+                    ask_reply: Some(SessionInterruptReply::ClarifyAnswer(ans)),
+                },
+            ) => b.payload == d.payload && Some(ans.as_str()) == custom_reply,
+            _ => {
+                b.driver_effect == d.driver_effect
+                    && matches!(d.mode, portia_core::Mode::Abstain | portia_core::Mode::Ask)
+                    && Some(d.payload.as_str()) == custom_reply
+            }
+        }
+    })
+}
+
+fn sync_custom_ask_reply(node: &mut ScenarioBranchNode, displayed: &ScenarioBranchNode) {
+    node.ask_reply.clone_from(&displayed.ask_reply);
+    for (rebound, saved) in node.reference_steps.iter_mut().zip(&displayed.reference_steps) {
+        if matches!(
+            (&rebound.driver_effect, &saved.driver_effect),
+            (
+                StepDriverEffect::Execute {
+                    ask_reply: Some(SessionInterruptReply::ClarifyAnswer(_)),
+                },
+                StepDriverEffect::Execute {
+                    ask_reply: Some(SessionInterruptReply::ClarifyAnswer(_)),
+                },
+            )
+        ) {
+            rebound.driver_effect.clone_from(&saved.driver_effect);
+        } else if matches!(rebound.mode, portia_core::Mode::Abstain | portia_core::Mode::Ask)
+            && Some(saved.payload.as_str()) == displayed.ask_reply.as_deref()
+        {
+            rebound.payload.clone_from(&saved.payload);
+        }
+    }
+}
+
+fn sql_single_quoted_literals(sql: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            i += 1;
+            let mut lit = String::new();
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                        lit.push('\'');
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                let ch = sql[i..].chars().next().expect("valid utf-8 boundary");
+                lit.push(ch);
+                i += ch.len_utf8();
+            }
+            if !lit.is_empty() {
+                out.insert(lit);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
 }
 
 impl ScenarioTreeValueTree {
@@ -144,7 +243,8 @@ impl ScenarioTreeValueTree {
         // A rewritten task can replace both prompt fields with the same new wording.
         let original = rebuild(tree, tree.world.clone());
         let mut unrebindable_surfaces = BTreeSet::new();
-        let mut shift_handoff = false;
+        let mut shift_handoff_nodes = BTreeSet::new();
+        let mut custom_ask_replies = BTreeSet::new();
         for displayed in &tree.nodes {
             let id = displayed.node_id();
             let canonical = original.as_ref().and_then(|t| t.nodes.get(id));
@@ -153,6 +253,7 @@ impl ScenarioTreeValueTree {
                     || n.canonical_spec != displayed.canonical_spec
                     || n.reference_steps != displayed.reference_steps
                     || n.session != displayed.session
+                    || n.ask_reply != displayed.ask_reply
             });
             if differs_from_canonical || displayed.public_commission_source.is_some() {
                 retained_surfaces.insert(id);
@@ -172,35 +273,92 @@ impl ScenarioTreeValueTree {
                 .ok()?;
                 Some(shifted)
             });
+            let matches_base = |base: &ScenarioBranchNode, prompt: &str, spec: &Option<String>| {
+                base.user_prompt == prompt
+                    && &base.canonical_spec == spec
+                    && (base.reference_steps == displayed.reference_steps
+                        || (base.ask_reply != displayed.ask_reply
+                            && steps_match_except_ask_reply(
+                                &base.reference_steps,
+                                &displayed.reference_steps,
+                                displayed.ask_reply.as_deref(),
+                            )))
+            };
             match &displayed.public_commission_source {
                 Some(src) => {
-                    if displayed.canonical_spec.as_ref() != Some(&displayed.user_prompt)
-                        || canonical.is_none_or(|n| n.reference_steps != displayed.reference_steps)
-                    {
+                    if displayed.canonical_spec.as_ref() != Some(&displayed.user_prompt) {
                         unrebindable_surfaces.insert(id);
-                    } else if canonical.is_some_and(|n| {
-                        n.user_prompt == src.prompt && n.canonical_spec == src.task_spec
-                    }) {
-                    } else if shifted_overlay.as_ref().is_some_and(|s| {
-                        s.user_prompt == src.prompt && s.canonical_spec == src.task_spec
-                    }) {
-                        shift_handoff = true;
+                    } else if let Some(base) =
+                        canonical.filter(|n| matches_base(n, &src.prompt, &src.task_spec))
+                    {
+                        if base.ask_reply != displayed.ask_reply {
+                            custom_ask_replies.insert(id);
+                        }
+                    } else if let Some(base) = shifted_overlay
+                        .as_ref()
+                        .filter(|s| matches_base(s, &src.prompt, &src.task_spec))
+                    {
+                        shift_handoff_nodes.insert(id);
+                        if base.ask_reply != displayed.ask_reply {
+                            custom_ask_replies.insert(id);
+                        }
                     } else {
                         unrebindable_surfaces.insert(id);
                     }
                 }
                 None if differs_from_canonical => {
-                    if shifted_overlay.as_ref().is_some_and(|s| {
-                        s.user_prompt == displayed.user_prompt
-                            && s.canonical_spec == displayed.canonical_spec
-                            && s.reference_steps == displayed.reference_steps
-                    }) {
-                        shift_handoff = true;
+                    if let Some(base) = canonical
+                        .filter(|n| matches_base(n, &displayed.user_prompt, &displayed.canonical_spec))
+                    {
+                        if base.ask_reply != displayed.ask_reply {
+                            custom_ask_replies.insert(id);
+                        }
+                    } else if let Some(base) = shifted_overlay
+                        .as_ref()
+                        .filter(|s| matches_base(s, &displayed.user_prompt, &displayed.canonical_spec))
+                    {
+                        shift_handoff_nodes.insert(id);
+                        if base.ask_reply != displayed.ask_reply {
+                            custom_ask_replies.insert(id);
+                        }
                     } else {
                         unrebindable_surfaces.insert(id);
                     }
                 }
                 None => {}
+            }
+        }
+        let state = *tree.world.causal_state();
+        if !custom_ask_replies.is_empty()
+            && unrebindable_surfaces.is_empty()
+            && state.projection.uses_entity_names()
+            && tree.world.uses_business_names()
+            && state.entity_names.is_realistic()
+        {
+            let anodyne_state = CausalWorldState {
+                entity_names: EntityNameStyle::AnodyneFixture,
+                ..state
+            };
+            match tree.world.with_causal_state(anodyne_state) {
+                Ok(anodyne_world) => {
+                    let source_lits = sql_single_quoted_literals(&tree.world.seed_sql());
+                    let anodyne_lits = sql_single_quoted_literals(&anodyne_world.seed_sql());
+                    let corporate_lits: Vec<String> = source_lits
+                        .difference(&anodyne_lits)
+                        .map(|s| s.to_lowercase())
+                        .collect();
+                    for &id in &custom_ask_replies {
+                        if let Some(reply) = &tree.nodes[id].ask_reply {
+                            let lower = reply.to_lowercase();
+                            if corporate_lits.iter().any(|lit| lower.contains(lit)) {
+                                unrebindable_surfaces.insert(id);
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    unrebindable_surfaces.extend(custom_ask_replies.iter().copied());
+                }
             }
         }
         for &id in &retained_surfaces {
@@ -211,7 +369,8 @@ impl ScenarioTreeValueTree {
             tree.clone(),
             retained_surfaces,
             unrebindable_surfaces,
-            shift_handoff,
+            shift_handoff_nodes,
+            custom_ask_replies,
             policy,
         ))
     }
@@ -221,7 +380,8 @@ impl ScenarioTreeValueTree {
             tree,
             BTreeSet::new(),
             BTreeSet::new(),
-            false,
+            BTreeSet::new(),
+            BTreeSet::new(),
             RowShrinkPolicy::PreserveRows,
         )
     }
@@ -230,14 +390,16 @@ impl ScenarioTreeValueTree {
         tree: ScenarioBranchTree,
         retained_surfaces: BTreeSet<usize>,
         unrebindable_surfaces: BTreeSet<usize>,
-        shift_handoff: bool,
+        shift_handoff_nodes: BTreeSet<usize>,
+        custom_ask_replies: BTreeSet<usize>,
         row_policy: RowShrinkPolicy,
     ) -> Self {
         let state = *tree.world.causal_state();
         let removable = state.disturbances.for_projection(state.projection);
         let can_shrink_entity_names = state.projection.uses_entity_names()
-            && tree.world.operational().uses_business_names()
-            && state.entity_names.is_realistic();
+            && tree.world.uses_business_names()
+            && state.entity_names.is_realistic()
+            && unrebindable_surfaces.is_empty();
         Self {
             inner: CausalStateValueTree::with_removable(
                 state,
@@ -249,7 +411,8 @@ impl ScenarioTreeValueTree {
             anchor: tree,
             retained_surfaces,
             unrebindable_surfaces,
-            shift_handoff,
+            shift_handoff_nodes,
+            custom_ask_replies,
             row_policy,
             previous: None,
         }
@@ -359,7 +522,7 @@ impl ScenarioTreeValueTree {
                 {
                     return None;
                 }
-                if self.shift_handoff {
+                if self.shift_handoff_nodes.contains(&id) {
                     use crate::procedural_sql::prompts::{
                         apply_operational_node_overlay, OperationalPromptFlavor,
                     };
@@ -371,6 +534,9 @@ impl ScenarioTreeValueTree {
                         OperationalPromptFlavor::ShiftHandoff,
                     )
                     .ok()?;
+                }
+                if self.custom_ask_replies.contains(&id) {
+                    sync_custom_ask_reply(node, displayed);
                 }
                 node.session.actor.clone_from(&displayed.session.actor);
                 node.english_opening = displayed.english_opening;

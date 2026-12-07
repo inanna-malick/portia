@@ -12,13 +12,13 @@ fn live_turn_loop_seals_a_sampled_mode_outside_the_mounted_grammar() {
     .unwrap();
     assert_eq!(
         driver.legal_modes().unwrap().as_slice(),
-        &[Mode::Probe, Mode::Ask]
+        &[Mode::Probe, Mode::Read, Mode::Ask, Mode::Write]
     );
 
     let mock_worker = tempfile::NamedTempFile::new().unwrap();
     let mock_py_code = r#"import json, sys
 turns = [
-    [(4310, " Read", [4310]), (60, "]", [60]), (1001, " Read.\n", [1001]), (2001, "SELECT 1;\n</sql>", [2001])],
+    [(34, " Result", [34]), (60, "]", [60]), (1001, " Result.\n", [1001]), (2001, "RETURN empty\nSummary: Done.\n", [2001])],
 ]
 turn_idx = 0
 tok_idx = 0

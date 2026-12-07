@@ -625,19 +625,11 @@ fn emit_empty_schema_open_select_rules(
 
     out.push_str(concat!(
         "limit_tail: K_LIMIT NUMERIC_LITERAL ( K_OFFSET NUMERIC_LITERAL )?\n",
-        "op_alias_agg_mark: agg_proj_expr OUTPUT_ALIAS\n",
         "op_grp_val: non_num_col_ref arg_arith_op agg_proj_expr | agg_proj_expr arg_arith_op non_num_col_ref\n",
         "op_grp_calc: op_grp_val | NUM_FUNC1_OPEN op_grp_val \")\" | ROUND_OPEN op_grp_val ( \",\" sc_arg0_num )? \")\" | CAST_OPEN op_grp_val K_AS type_name \")\"\n",
         "op_grp_mark: op_grp_calc col_alias_opt\n",
         "op_lit_col: literal_value col_alias_opt\n",
     ));
-    analytical::emit_marked_projection(
-        out,
-        "op_alias_agg_proj",
-        "agg_proj_expr",
-        "op_alias_agg_mark",
-        "agg_res_col",
-    );
     mealy_heads::emit_from_tails_ord_and_core(
         out,
         "fb_",
@@ -674,10 +666,9 @@ fn emit_empty_schema_open_select_rules(
     emit_open_independent_projection(out, "op_sc_indep", "sc_result_column", "op_lit_col");
     emit_open_independent_projection(out, "op_agg_indep", "agg_res_col", "op_lit_col");
     out.push_str(concat!(
-        "op_alias_sorted_agg: K_SELECT SELECT_MODIFIER? op_alias_agg_proj_1 K_FROM table_name ( K_WHERE sc_expr )? ( K_HAVING agg_having_expr )? K_ORDER K_BY any_name SORT_DIR? limit_tail?\n",
         "op_indep_ord: K_SELECT SELECT_MODIFIER? ( op_sc_indep fb_f_sc_ord | op_agg_indep fb_f_agg_ord )\n",
         "op_indep_core: K_SELECT SELECT_MODIFIER? ( op_sc_indep fb_f_sc_core | op_agg_indep fb_f_agg_core )\n",
-        "op_flat_ord: select_single_ordered | op_indep_ord | op_alias_sorted_agg\n",
+        "op_flat_ord: select_single_ordered | op_indep_ord\n",
         "op_flat_core: select_single_core | op_indep_core\n",
         "op_flat_compound: op_flat_core COMPOUND_OP op_flat_ord\n",
         "op_derived_src: \"(\" ( op_flat_ord | op_flat_compound ) \")\" anal_alias? oj_1\n",
@@ -725,7 +716,7 @@ fn emit_empty_schema_open_select_rules(
         "op_compound: op_arm_core COMPOUND_OP op_arm_ord\n",
         "anal_scalar_row: K_SELECT anal_scalar_item ( \",\" anal_scalar_item ){0,9}\n",
         "anal_scalar_item: scalar_subquery ( arg_arith_op ( scalar_subquery | literal_value ) ){0,4} col_alias_opt\n",
-        "analytical_without_with: op_indep_ord | op_alias_sorted_agg | op_derived_ord | op_compound | anal_scalar_row\n",
+        "analytical_without_with: op_indep_ord | op_derived_ord | op_compound | anal_scalar_row\n",
         "OPEN_CTE_NAME: IDENTIFIER & /[a-z_][a-z_0-9]*|[A-Z_][A-Z_0-9]*/\n",
         "anal_cte_cols: \"(\" any_name ( \",\" any_name ){0,9} \")\"\n",
         "anal_first_cte: OPEN_CTE_NAME anal_cte_cols? CTE_AS_OPEN op_arm_ord \")\"\n",
@@ -1340,6 +1331,32 @@ fn emit_open_unprobed_supplement(
     " | op_root_select"
 }
 
+fn emit_empty_schema_closed_select_rules(
+    out: &mut String,
+    emit_full_select_scoping: bool,
+) -> QualifiedColumnRules {
+    out.push_str(concat!(
+        "limit_tail: K_LIMIT NUMERIC_LITERAL ( K_OFFSET NUMERIC_LITERAL )?\n",
+        "empty_catalog_scalar: K_SELECT SELECT_MODIFIER? literal_value col_alias_opt ( \",\" literal_value col_alias_opt ){0,9}\n",
+        "subquery_stmt: empty_catalog_scalar\n",
+        "exists_subquery_stmt: empty_catalog_scalar\n",
+        "d0_subquery_stmt: empty_catalog_scalar\n",
+        "d0_exists_subquery_stmt: empty_catalog_scalar\n",
+        "d1_subquery_stmt: empty_catalog_scalar\n",
+        "d1_exists_subquery_stmt: empty_catalog_scalar\n",
+    ));
+    if emit_full_select_scoping {
+        out.push_str("select_core: empty_catalog_scalar\nselect_stmt: select_core limit_tail?\n");
+    }
+    QualifiedColumnRules {
+        has_qual_num: false,
+        has_qual_non_num: false,
+        has_qual_text: false,
+        has_qual_bool: false,
+        has_qual_any: false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_select_scoping_rules(
     out: &mut String,
@@ -1356,6 +1373,9 @@ pub(super) fn emit_select_scoping_rules(
     allow_open_relations: bool,
 ) -> QualifiedColumnRules {
     if dedup_schemas.is_empty() {
+        if !allow_open_relations {
+            return emit_empty_schema_closed_select_rules(out, emit_full_select_scoping);
+        }
         return emit_empty_schema_open_select_rules(out, emit_full_select_scoping, analytical);
     }
 

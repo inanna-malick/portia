@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::procedural_sql::{
     CausalWorldState, DbProjectionOp, EntityNameStyle, ModifierCard, OperationalAnswerModifier,
-    OperationalDisturbances,
+    OperationalDisturbances, ProceduralSqlWorld,
 };
 use crate::roguelite_lattice::{RogueliteDimension, RogueliteStressVector};
 
@@ -216,7 +216,7 @@ impl BoundaryShrinkSource for DbProjectionOp {
                 remove(OperationalShrinkAxis::AnswerModifier(axis), next);
             }
         }
-        if seed.projection.uses_entity_names() && seed.entity_names.is_realistic() {
+        if self.uses_entity_names() && seed.entity_names.is_realistic() {
             covers.push((
                 OperationalShrinkAxis::EntityNames,
                 CausalWorldState {
@@ -226,6 +226,21 @@ impl BoundaryShrinkSource for DbProjectionOp {
             ));
         }
         covers
+    }
+}
+
+impl BoundaryShrinkSource for ProceduralSqlWorld {
+    type Seed = CausalWorldState;
+    type Axis = OperationalShrinkAxis;
+
+    fn lower_covers(&self, seed: &CausalWorldState) -> Vec<(Self::Axis, CausalWorldState)> {
+        let allow_entity_shrink = self.uses_business_names();
+        self.causal_state()
+            .projection
+            .lower_covers(seed)
+            .into_iter()
+            .filter(|(axis, _)| allow_entity_shrink || *axis != OperationalShrinkAxis::EntityNames)
+            .collect()
     }
 }
 
@@ -266,6 +281,24 @@ fn visit_coordinates<S: Clone + Ord, B>(
 /// all points strictly below it. Reproduction need not be monotone.
 pub fn smallest_reproducing_causal_pair<W, E>(
     arms: [CausalWorldState; 2],
+    replay: impl FnMut([CausalWorldState; 2]) -> Result<Option<W>, E>,
+) -> Result<Option<([CausalWorldState; 2], W)>, E> {
+    smallest_reproducing_causal_pair_with_entity_shrink(arms, true, false, replay)
+}
+
+pub fn smallest_reproducing_world_causal_pair<W, E>(
+    worlds: [&ProceduralSqlWorld; 2],
+    replay: impl FnMut([CausalWorldState; 2]) -> Result<Option<W>, E>,
+) -> Result<Option<([CausalWorldState; 2], W)>, E> {
+    let arms = [*worlds[0].causal_state(), *worlds[1].causal_state()];
+    let allow_entity_shrink = worlds[0].uses_business_names() && worlds[1].uses_business_names();
+    smallest_reproducing_causal_pair_with_entity_shrink(arms, allow_entity_shrink, true, replay)
+}
+
+fn smallest_reproducing_causal_pair_with_entity_shrink<W, E>(
+    arms: [CausalWorldState; 2],
+    allow_entity_shrink: bool,
+    strict_entity_error: bool,
     mut replay: impl FnMut([CausalWorldState; 2]) -> Result<Option<W>, E>,
 ) -> Result<Option<([CausalWorldState; 2], W)>, E> {
     let upper = (
@@ -281,14 +314,19 @@ pub fn smallest_reproducing_causal_pair<W, E>(
     let Some(original) = replay(arms)? else {
         return Ok(None);
     };
-    let floor_names = if arms[0].projection.uses_entity_names() {
-        EntityNameStyle::AnodyneFixture
-    } else {
-        upper.2
-    };
+    let floor_names =
+        if allow_entity_shrink && arms[0].projection.uses_entity_names() && upper.2.is_realistic() {
+            EntityNameStyle::AnodyneFixture
+        } else {
+            upper.2
+        };
     let floor = (NonZeroU16::MIN, OperationalDisturbances::default(), floor_names);
+    let mut entity_rebindable = true;
     let smaller = visit_coordinates(floor, |&(rows, disturbances, entity_names), queue| {
         if (rows, disturbances, entity_names) == upper {
+            return ControlFlow::Continue(());
+        }
+        if !entity_rebindable && entity_names != upper.2 {
             return ControlFlow::Continue(());
         }
         let candidate = arms.map(|arm| CausalWorldState {
@@ -299,7 +337,14 @@ pub fn smallest_reproducing_causal_pair<W, E>(
         });
         match replay(candidate) {
             Ok(Some(witness)) => return ControlFlow::Break(Ok((candidate, witness))),
-            Err(error) => return ControlFlow::Break(Err(error)),
+            Err(error) if strict_entity_error || entity_names == upper.2 => {
+                return ControlFlow::Break(Err(error));
+            }
+            Err(_) => {
+                entity_rebindable = false;
+                queue.push_back((rows, disturbances, upper.2));
+                return ControlFlow::Continue(());
+            }
             Ok(None) => {}
         }
         if rows < upper.0 {

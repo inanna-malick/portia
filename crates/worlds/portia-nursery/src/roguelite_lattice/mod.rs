@@ -33,6 +33,7 @@ pub use shrinking::cliff_sweep::{
     log_spaced_cliff_ladder, MultiAxisRayCliffReceipt, WipeoutCliffReceipt,
 };
 pub use shrinking::hylo_shrinker::{
-    shrink_failure_antichain, smallest_reproducing_causal_pair, FailureOrder, MinimalFailure,
-    OperationalShrinkAxis, StressAxis, StressCase,
+    shrink_failure_antichain, smallest_reproducing_causal_pair,
+    smallest_reproducing_world_causal_pair, FailureOrder, MinimalFailure, OperationalShrinkAxis,
+    StressAxis, StressCase,
 };

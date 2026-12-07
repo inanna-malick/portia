@@ -10,6 +10,7 @@ use super::mealy_heads::{emit_bounded_comma_tail, emit_single_head_mealy_select,
 use super::{CompiledReadRelationSpec, ScopedColumnTyping, SqlDialectKind, TableSchema, MAX_SELECT_PROJECTION_COLS};
 
 pub(super) const MAX_JOIN_HOPS: usize = 4;
+pub(super) const MAX_DISTINCT_UNTYPED_RELATIONS: usize = named::MAX_DISTINCT_UNTYPED_RELATIONS;
 fn qualified_wildcard(wide_read: bool, fused: bool) -> &'static str {
     if fused {
         "( qualified_star | AW_CATALOG_STAR )"
@@ -63,7 +64,9 @@ pub(super) fn emit_grouped_calculation(out: &mut String, prefix: &str, family: &
 /// FROM frame. The source is read left to right, so the native Lark parameter
 /// can carry the set of previously declared tables, even across a long JOIN.
 fn emit_distinct_aliased_source(out: &mut String, relations: &[CompiledReadRelationSpec]) {
-    if let [left, right] = relations {
+    let typed: Vec<&CompiledReadRelationSpec> =
+        relations.iter().filter(|r| !r.untyped_any).collect();
+    if let [left, right] = typed.as_slice() {
         // After the second distinct physical table, this FROM frame is complete.
         let left = &left.tbl_term_name;
         let right = &right.tbl_term_name;
@@ -75,7 +78,7 @@ fn emit_distinct_aliased_source(out: &mut String, relations: &[CompiledReadRelat
         return;
     }
     let mut first = Vec::new();
-    for (idx, relation) in relations.iter().enumerate() {
+    for (idx, relation) in typed.iter().enumerate() {
         let table = &relation.tbl_term_name;
         let mask = 1u64 << idx;
         first.push(format!(
@@ -86,7 +89,7 @@ fn emit_distinct_aliased_source(out: &mut String, relations: &[CompiledReadRelat
     for (suffix, constraint) in [("on", " aj_constraint"), ("cross", "")] {
         let mut with_alias = Vec::new();
         let mut needs_alias = Vec::new();
-        for (idx, relation) in relations.iter().enumerate() {
+        for (idx, relation) in typed.iter().enumerate() {
             let table = &relation.tbl_term_name;
             let mask = 1u64 << idx;
             let guard = format!(" %if bit_clear({idx})");
@@ -177,7 +180,7 @@ fn emit_aliased_physical_join(
         }
         if wide_read {
             let source = if distinct { "distinct" } else { "joined" };
-            let _ = writeln!(out, "{scope}_from_sc: K_FROM aw_{source}_s\n{scope}_from_agg: K_FROM aw_{source}_a\n{scope}_from_grp: K_FROM aw_{source}_g");
+            let _ = writeln!(out, "{scope}_from_sc: K_FROM aw_{source}_s\n{scope}_from_agg: K_FROM aw_{source}_a\n{scope}_from_ao: K_FROM aw_{source}_ao\n{scope}_from_grp: K_FROM aw_{source}_g");
         } else if distinct {
             emit_distinct_aliased_source(out, relations);
         } else {
@@ -207,10 +210,20 @@ fn emit_aliased_physical_join(
 {scope}_end: ( K_ORDER K_BY {scope}_order_key ( "," {scope}_order_key )* )? limit_tail?
 {scope}_from_sc: {scope}_source {scope}_where? {scope}_group? {scope}_end
 {scope}_from_agg: {scope}_source {scope}_where? ( {scope}_group {scope}_end | ( K_HAVING {expr}_agg_having_expr )? limit_tail? )
+{scope}_from_ao: {scope}_source {scope}_where? ( K_HAVING {expr}_agg_having_expr )? K_ORDER K_BY AJ_OUTPUT_NAME SORT_DIR? limit_tail?
 {scope}_from_grp: {scope}_source {scope}_where? {scope}_group {scope}_end"#
         ); }
         let _ = writeln!(out, r#"{scope}_neutral: ( literal_value | {expr}_sc_query_scalar ) col_alias_opt
+{scope}_alias_agg_mark: {expr}_agg_proj_expr OUTPUT_ALIAS
+{scope}_alias_sorted_agg: K_SELECT SELECT_MODIFIER? {scope}_alias_agg_proj_1 {scope}_from_ao
 {scope}_independent: K_SELECT SELECT_MODIFIER? ( {scope}_sc_independent {scope}_from_sc | {scope}_agg_independent {scope}_from_agg )"#
+        );
+        emit_marked_projection(
+            out,
+            &format!("{scope}_alias_agg_proj"),
+            &format!("{expr}_agg_proj_expr"),
+            &format!("{scope}_alias_agg_mark"),
+            &format!("{expr}_agg_res_col"),
         );
         for (class, item) in [("sc", "sc_res_col"), ("agg", "agg_res_col")] {
             emit_independent_projection(out, &format!("{scope}_{class}_independent"), &format!("{expr}_{item}"), &format!("{scope}_neutral"));
@@ -227,6 +240,7 @@ fn emit_aliased_physical_join(
             &format!("{scope}_from_grp"),
         );
         branches.push(format!("{scope}_independent"));
+        branches.push(format!("{scope}_alias_sorted_agg"));
         if !distinct || !integrated_join_head {
             branches.push(format!("{scope}_stmt"));
         }
@@ -311,7 +325,14 @@ pub(super) fn emit_analytical_select(
     let order_typing = open_typing("output_name");
     emit_scoped_expr_family(out, "output_", &order_typing, true, true);
     emit_scoped_expr_family(out, "output_sc_", &order_typing, true, false);
-    let distinct_joins = join_columns.is_some_and(|columns| !columns.is_empty()) && relations.len() <= u64::BITS as usize;
+    let any_untyped = relations.iter().any(|r| r.untyped_any);
+    let distinct_joins = join_columns.is_some_and(|columns| !columns.is_empty())
+        && relations.len()
+            <= if any_untyped {
+                MAX_DISTINCT_UNTYPED_RELATIONS
+            } else {
+                u64::BITS as usize
+            };
     // A catalog-scoped JOIN and an aliased JOIN can share the token SELECT.
     // Their projections must keep their own FROM continuation until it is resolved.
     let integrated_join_head = integrated_join_head && !scoped_catalog;
