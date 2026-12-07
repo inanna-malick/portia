@@ -227,7 +227,7 @@ pub enum CartridgeBank {
     ExoPlan(ExoChannel),
     /// Per-opcode `Exo` payload cartridge (`"ExoPayload:<op>"`, e.g. `"ExoPayload:fold"`).
     ExoPayload(ExoChannel),
-    /// Deterministic `HarnessPen` prefill segment cartridge (`"Prefill:Schema"`, `"Prefill:User"`, `"Prefill:ToolObs"`).
+    /// Deterministic `HarnessPen` prefill segment cartridge (`"Prefill:Schema"`, `"Prefill:User"`, `"Prefill:ToolObs"`, `"Prefill:ToolObsError"`).
     PrefillSegment(PrefillSegmentKind),
 }
 
@@ -388,7 +388,7 @@ impl CartridgeBank {
     }
 
     /// Parse a wire bank key (`"Base"`, `"OrientTrunk"`, `"ModePlan:Read"`, `"ModePayload:Read"`,
-    /// `"ExoRole:implementer"`, `"ExoPayload:rg"`, `"Prefill:Schema"`) into [`CartridgeBank`].
+    /// `"ExoRole:implementer"`, `"ExoPayload:rg"`, `"Prefill:Schema"`, `"Prefill:ToolObsError"`) into [`CartridgeBank`].
     #[must_use]
     pub fn from_wire_key(raw: &str) -> Option<Self> {
         match raw {

@@ -283,6 +283,65 @@ fn measured_rollout_preserves_partial_final_and_nudged_ask_latches() -> Result<(
     let observed = replayed.execute_turn(Mode::Read, "SELECT qty FROM items;", |_| unreachable!());
     assert!(observed.ok);
     assert!(replayed.legal_modes()?.as_slice().contains(&Mode::Ask));
+
+    let tokenizer = TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>")?;
+    let policy = BankResolutionPolicy::UnpatchedBaseTrunk;
+    let mut ok_live = driver()?;
+    let ok_obs = ok_live.execute_turn(Mode::Read, "SELECT qty FROM items;", |_| unreachable!());
+    assert!(ok_obs.ok);
+    let ok_turn = CompactNodeTranscriptTurn {
+        thinking_budget_forced: false,
+        thinking: ".".into(),
+        plan: "Read.".into(),
+        action: node_runner::observed_action(Mode::Read, "SELECT qty FROM items;", &ok_obs),
+        observation: format_observation_wire_chunk(&ok_obs)?.into_string(),
+        operator_reply: None,
+    };
+    let mut ok_span = recorded_observation(
+        &tokenizer,
+        &policy,
+        0,
+        ok_obs.event_id.clone(),
+        Mode::Read,
+        ok_turn.observation.clone(),
+    );
+    replay::execute(&mut driver()?, &ok_turn, "SELECT qty FROM items;", 0, Some(&ok_span), &node)?;
+    ok_span.requested_bank = CartridgeBank::tool_observation(false);
+    assert!(
+        replay::execute(&mut driver()?, &ok_turn, "SELECT qty FROM items;", 0, Some(&ok_span), &node).is_err(),
+        "ok observation must reject ToolObsError bank during replay"
+    );
+
+    let mut err_live = driver()?;
+    let bad_sql = "SELECT missing_col FROM items;";
+    let err_obs = err_live.execute_turn(Mode::Read, bad_sql, |_| unreachable!());
+    assert!(!err_obs.ok);
+    let err_turn = CompactNodeTranscriptTurn {
+        thinking_budget_forced: false,
+        thinking: ".".into(),
+        plan: "Read.".into(),
+        action: node_runner::observed_action(Mode::Read, bad_sql, &err_obs),
+        observation: format_observation_wire_chunk(&err_obs)?.into_string(),
+        operator_reply: None,
+    };
+    let mut err_span = recorded_observation(
+        &tokenizer,
+        &policy,
+        0,
+        err_obs.event_id.clone(),
+        Mode::Read,
+        err_turn.observation.clone(),
+    );
+    // Legacy V3 reports recorded `requested_bank = Prefill:ToolObs` with `resolved_bank = Base`.
+    replay::execute(&mut driver()?, &err_turn, bad_sql, 0, Some(&err_span), &node)?;
+    err_span.resolved_bank = CartridgeBank::tool_observation(true);
+    assert!(
+        replay::execute(&mut driver()?, &err_turn, bad_sql, 0, Some(&err_span), &node).is_err(),
+        "errored observation must reject non-Base-resolved ToolObs bank during replay"
+    );
+    err_span.requested_bank = CartridgeBank::tool_observation(false);
+    err_span.resolved_bank = CartridgeBank::tool_observation(false);
+    replay::execute(&mut driver()?, &err_turn, bad_sql, 0, Some(&err_span), &node)?;
     Ok(())
 }
 

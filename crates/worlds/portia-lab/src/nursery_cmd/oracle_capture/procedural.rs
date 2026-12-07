@@ -25,7 +25,9 @@ use portia_nursery::procedural_sql::{
     ReferenceTurnStep, ScenarioBranchNode, ScenarioBranchTree, StepDriverEffect, StepHarvestRole,
     CausalAskAssessment, EvidenceTurn, ObservedTurnStep, PublicRoomEvidence, WorldPartition,
 };
-use portia_runtime::{validate_calibration_history, CalibrationHistoryEntry, ObservationWireChunk};
+use portia_runtime::{
+    validate_calibration_history, CalibrationHistoryEntry, EpisodeObservation, ObservationWireChunk,
+};
 use portia_sql::session::{format_observation_wire_chunk, DriverObservation, LiveSqlSessionDriver};
 use std::sync::Arc;
 
@@ -407,10 +409,18 @@ fn advance_ancestor_driver_state(
     Ok(())
 }
 
-fn append_step(history: &mut Vec<CalibrationHistoryEntry>, turn: CalibrationHistoryEntry, observation: String) {
+fn append_step(
+    history: &mut Vec<CalibrationHistoryEntry>,
+    turn: CalibrationHistoryEntry,
+    observation: String,
+    is_ok: bool,
+) {
     history.push(turn);
     if !observation.is_empty() {
-        history.push(CalibrationHistoryEntry::ToolObs(ObservationWireChunk::from_verbatim_envelope(observation)));
+        history.push(CalibrationHistoryEntry::tool_observation(
+            ObservationWireChunk::from_verbatim_envelope(observation),
+            is_ok,
+        ));
     }
 }
 
@@ -680,8 +690,9 @@ fn harvest_trajectory(
         );
         tool_receipts.insert((history.len() - 1) / 2, receipt_t);
         observed.push(EvidenceTurn::from_recorded(action_t, &obs_t));
-        history.push(CalibrationHistoryEntry::ToolObs(
+        history.push(CalibrationHistoryEntry::tool_observation(
             ObservationWireChunk::from_verbatim_envelope(obs_t),
+            outcome_t.is_ok(),
         ));
         key.target_sql_step + 1
     } else {
@@ -753,23 +764,27 @@ fn harvest_trajectory(
                 (turn, (ObservedTurnStep::rejected(*mode, &step.payload), err_obs_wire, Some(failed)))
             }
         };
-        if !obs.is_empty() {
+        let obs_is_ok = if !obs.is_empty() {
             let outcome = driver_observation.as_ref().context("tool observation has no physical action")?;
             let receipt = ToolReceipt::from_driver(&driver, &step.payload, outcome, &obs)?;
             if matches!(step.harvest_role, StepHarvestRole::Harvest(_)) {
                 harvester.evidence.record_reply(&trajectory, step_index, &receipt, &obs)?;
             }
             tool_receipts.insert(history.len() / 2, receipt);
-        } else if matches!(step.harvest_role, StepHarvestRole::Harvest(_))
-            && matches!(step.mode, Mode::Result | Mode::Abstain)
-        {
-            let terminal = driver_observation
-                .as_ref()
-                .context("terminal step has no live SQL observation")?;
-            harvester
-                .evidence
-                .record_terminal(&trajectory, step_index, terminal)?;
-        }
+            outcome.is_ok()
+        } else {
+            if matches!(step.harvest_role, StepHarvestRole::Harvest(_))
+                && matches!(step.mode, Mode::Result | Mode::Abstain)
+            {
+                let terminal = driver_observation
+                    .as_ref()
+                    .context("terminal step has no live SQL observation")?;
+                harvester
+                    .evidence
+                    .record_terminal(&trajectory, step_index, terminal)?;
+            }
+            true
+        };
         if let Some(key) = isobar_key.as_ref().filter(|k| {
             k.target_sql_step == step_index && !harvester.isobar_prefixes.contains_key(*k)
         }) {
@@ -799,7 +814,7 @@ fn harvest_trajectory(
         }
         room_obs_wires.push(obs.clone());
         observed.push(EvidenceTurn::from_recorded(action, &obs));
-        append_step(&mut history, turn, obs);
+        append_step(&mut history, turn, obs, obs_is_ok);
     }
     harvester
         .canonical_room_history

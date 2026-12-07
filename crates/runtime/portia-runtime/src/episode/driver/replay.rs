@@ -40,7 +40,9 @@ where
                 EpisodeStep::Prefill { req, cont },
                 RecordedEffectReply::SqlPrefill { demand, reply },
             ) => {
-                if &req != demand || cont.env_state.sql_session_socket().is_none() {
+                if !compatible_sql_prefill_demand(&req, demand)
+                    || cont.env_state.sql_session_socket().is_none()
+                {
                     return Err(RuntimeError::invalid_transition(format!(
                         "SQL wire prefill demand mismatch at effect {idx}"
                     )));
@@ -161,6 +163,31 @@ where
     }
 }
 
+fn compatible_recorded_prefill_banks(
+    expected_req: CartridgeBank,
+    expected_res: CartridgeBank,
+    recorded_req: CartridgeBank,
+    recorded_res: CartridgeBank,
+) -> bool {
+    expected_res == recorded_res
+        && (expected_req == recorded_req
+            || (expected_req == CartridgeBank::tool_observation(false)
+                && recorded_req == CartridgeBank::tool_observation(true)
+                && recorded_res == CartridgeBank::Base))
+}
+
+fn compatible_sql_prefill_demand(req: &PrefillDemand, recorded: &PrefillDemand) -> bool {
+    compatible_recorded_prefill_banks(
+        req.requested_bank,
+        req.resolved_bank,
+        recorded.requested_bank,
+        recorded.resolved_bank,
+    ) && req.pen == recorded.pen
+        && req.chunk == recorded.chunk
+        && req.token_batches == recorded.token_batches
+        && req.kv_disposition == recorded.kv_disposition
+}
+
 fn demand_mismatch(kind: &str, field: &str, turn: usize, index: usize) -> RuntimeError {
     RuntimeError::invalid_transition(format!(
         "{kind} demand mismatch: {field} at UI turn {turn} (effect index {index})"
@@ -195,8 +222,12 @@ where
                 span_cursor += 1;
                 if rec.kind != cont.span_kind
                     || rec.pen != req.pen
-                    || rec.requested_bank != req.requested_bank
-                    || rec.resolved_bank != req.resolved_bank
+                    || !compatible_recorded_prefill_banks(
+                        req.requested_bank,
+                        req.resolved_bank,
+                        rec.requested_bank,
+                        rec.resolved_bank,
+                    )
                 {
                     return Err(RuntimeError::invalid_transition(format!(
                         "Prefill span mismatch at cursor {}: expected ({:?}, {:?}, {:?}->{:?}), got ({:?}, {:?}, {:?}->{:?})",

@@ -537,7 +537,7 @@ pub fn publish_fit(prepared:PreparedFit, files:Option<(&Path,&Path)>, installed:
 
 pub type FitMeasurements = BTreeMap<String, BTreeMap<String, f64>>;
 
-fn build_release_seal_evidence(
+pub(crate) fn build_release_seal_evidence(
     manifest: &WireCartridgeManifestJson,
 ) -> Result<SealGuardEvidence, crate::error::V2CompilerError> {
     let ceiling = manifest
@@ -612,7 +612,15 @@ fn build_release_seal_evidence(
             }
         }
     }
-    if !saw_positive_guard && (!manifest.pin_intents.is_empty() || !manifest.recurrent_span_gates.is_empty()) {
+    let mmu_or_pin_only = manifest.widened_slots == 0
+        && manifest.banks.is_empty()
+        && manifest.permanent_static.is_empty()
+        && manifest.native_slot_replacements.is_empty()
+        && manifest.vocab_patches.is_empty();
+    if !saw_positive_guard
+        && mmu_or_pin_only
+        && (!manifest.pin_intents.is_empty() || !manifest.recurrent_span_gates.is_empty())
+    {
         positive_margin = 1.0;
         saw_positive_guard = true;
     }

@@ -171,7 +171,11 @@ fn recorded_observation(
     mode: Mode,
     text: String,
 ) -> EpisodeWireSpan {
-    let requested_bank = CartridgeBank::PrefillSegment(portia_core::PrefillSegmentKind::ToolObs);
+    let is_ok = !matches!(
+        portia_sql::session::parse_sql_tool_response_wire(&text),
+        Ok(portia_sql::session::ParsedSqlToolResponse::Error { .. })
+    );
+    let requested_bank = CartridgeBank::tool_observation(is_ok);
     EpisodeWireSpan {
         thinking_budget_forced: false,
         kind: EpisodeSpanKind::ToolObservation {

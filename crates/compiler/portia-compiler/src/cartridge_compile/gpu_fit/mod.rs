@@ -21,7 +21,7 @@ impl FitEvidence {
 mod prepare;
 pub use prepare::{FitKnobs, LeafKnobs, OperationKnobs, prepare_fit, prepare_fit_at_with_knobs, prepare_fit_at,prepare_fit_with_native, FitSelection, FitSource};
 pub use prepare::{VerifiedActivationSidecar, VerifiedFitSource};
-mod publish;
+pub(crate) mod publish;
 pub(super) use publish::join_observations;
 pub use operations::semantic::precursor::{check_pin_projection, materialize_pin_precursor, CheckedPinProjection, PinProjectionSource, PinProjectionRecord, PIN_PROJECTION_RECORD};
 pub use publish::{

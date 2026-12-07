@@ -2,7 +2,9 @@
 use super::*;
 use portia_core::relay::{BankResolutionPolicy, PenSpanRecord, RelayPhase};
 use portia_core::{KvPrefillDisposition, PenOwner};
-use portia_runtime::{CaptureRequest, EpisodeSpanKind, EpisodeWireSpan, WorkerTransport};
+use portia_runtime::{
+    CaptureRequest, EpisodeObservation, EpisodeSpanKind, EpisodeWireSpan, WorkerTransport,
+};
 use portia_sql::session::{
     format_observation_wire_chunk, parse_sql_tool_response_wire, ParsedSqlToolResponse,
 };
@@ -327,8 +329,16 @@ pub(super) fn execute(
     } else {
         driver.execute_turn(mode, payload, |_| Ok(interrupt.clone()))
     };
+    let expected_bank = CartridgeBank::tool_observation(obs.is_ok());
     ensure!(
-        observed_span.is_none_or(|s| matches!(&s.kind, EpisodeSpanKind::ToolObservation { event_id, .. } if event_id == &obs.event_id))
+        observed_span.is_none_or(|s| {
+            let bank_matches = s.requested_bank == expected_bank
+                || (!obs.is_ok()
+                    && s.requested_bank == CartridgeBank::tool_observation(true)
+                    && s.resolved_bank == CartridgeBank::Base);
+            matches!(&s.kind, EpisodeSpanKind::ToolObservation { event_id, .. } if event_id == &obs.event_id)
+                && bank_matches
+        })
             && observed_action(mode, payload, &obs) == turn.action
             && format_observation_wire_chunk(&obs)?.as_ref() == turn.observation,
         "recorded action or public observation disagrees with replay on historical SQLite"

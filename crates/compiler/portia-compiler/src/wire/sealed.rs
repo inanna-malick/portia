@@ -529,5 +529,38 @@ mod tests {
         let mmu_sham =
             synthesize_manifest_sham_c1_receipt(&mmu, DEFAULT_SEAL_SHAM_SEED).expect("mmu sham");
         assert!(mmu_sham.max_cosine_with_active <= MAX_SEALED_SHAM_COSINE_TOL);
+
+        // [witness 6]: `build_release_seal_evidence` synthesizes `positive_margin = 1.0` for pure
+        // MMU-only manifests, but refuses to synthesize positive guard margin when co-mounted
+        // alongside unverified SwiGLU / static / native / vocab weight edits.
+        let mmu_ev =
+            crate::cartridge_compile::gpu_fit::publish::build_release_seal_evidence(&mmu)
+                .expect("mmu seal evidence");
+        assert!(matches!(
+            mmu_ev,
+            SealGuardEvidence::VerifiedTensorGuards {
+                active_minus_sham_guard_margin,
+                ..
+            } if (active_minus_sham_guard_margin - 1.0).abs() < 1e-12
+        ));
+        let mut co_mounted = sealed_test_manifest(CompilationMode::ReleaseSealed);
+        co_mounted.bisimulation_receipt = None;
+        co_mounted.recurrent_span_gates = mmu.recurrent_span_gates.clone();
+        co_mounted.compilation.as_mut().unwrap().executable_sha256 =
+            co_mounted.physical_executable_sha256().unwrap();
+        let co_mounted_ev =
+            crate::cartridge_compile::gpu_fit::publish::build_release_seal_evidence(&co_mounted)
+                .expect("co-mounted seal evidence");
+        assert!(matches!(
+            co_mounted_ev,
+            SealGuardEvidence::VerifiedTensorGuards {
+                active_minus_sham_guard_margin,
+                ..
+            } if active_minus_sham_guard_margin == 0.0
+        ));
+        assert!(
+            seal_verified_manifest(co_mounted, &co_mounted_ev).is_err(),
+            "co-mounting recurrent_span_gates alongside unverified SwiGLU slots must never bypass guard margin"
+        );
     }
 }

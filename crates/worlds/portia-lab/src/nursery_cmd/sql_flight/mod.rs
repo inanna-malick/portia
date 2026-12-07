@@ -30,7 +30,7 @@ use portia_core::relay::protocol::{
     QwenPinSubspaceSpec, QwenSiblingTurnSpec, WhitenerArtifactRef,
 };
 use portia_core::{
-    CartridgeBank, KvPrefillDisposition, Mode, NormalizedWireChunk, PenOwner, PrefillSegmentKind,
+    CartridgeBank, KvPrefillDisposition, Mode, NormalizedWireChunk, PenOwner,
     SessionInterruptReply,
 };
 use portia_nursery::procedural_sql::{
@@ -41,7 +41,9 @@ use portia_runtime::wire::{
     emit_active_replay_spans_for_turn, partition_task_prompt_prefill_spans,
     replay_wire_spans_into_worker,
 };
-use portia_runtime::{CachedTurnGrammar, CaptureRequest, TurnDecodePolicy, WorkerTransport};
+use portia_runtime::{
+    CachedTurnGrammar, CaptureRequest, EpisodeObservation, TurnDecodePolicy, WorkerTransport,
+};
 use portia_sql::session::{parse_sql_tool_response_wire, LiveSqlSessionDriver, ParsedSqlToolResponse};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -299,11 +301,13 @@ pub fn run_sql_flight_deflate_on_worker<W: WorkerTransport + ?Sized>(
     }
     setup_driver.set_interaction_channel(cfg.tree.channel);
     setup_driver.set_current_date(cfg.tree.world.session_date());
+    let mut prior_obs_ok = Vec::with_capacity(cfg.prior_turns.len());
     for prior in &cfg.prior_turns {
         let reply = prior_turn_interrupt_reply(prior);
-        let _ = setup_driver.execute_turn(prior.action.mode(), prior.action.text(), |_| {
+        let obs = setup_driver.execute_turn(prior.action.mode(), prior.action.text(), |_| {
             Ok(reply.clone())
         });
+        prior_obs_ok.push(obs.is_ok());
     }
     let grammar = CachedTurnGrammar::new(&setup_driver)?;
     let socket = setup_driver.session_socket();
@@ -334,9 +338,9 @@ pub fn run_sql_flight_deflate_on_worker<W: WorkerTransport + ?Sized>(
             &CaptureRequest::none(),
         )?;
     }
-    let tool_obs_bank =
-        bank_policy.resolve(CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs));
-    for (t_idx, prior) in cfg.prior_turns.iter().enumerate() {
+    for (t_idx, (prior, &prior_is_ok)) in
+        cfg.prior_turns.iter().zip(&prior_obs_ok).enumerate()
+    {
         let turn_spans = emit_active_replay_spans_for_turn(
             node.depth() + t_idx,
             prior.action.mode(),
@@ -350,6 +354,8 @@ pub fn run_sql_flight_deflate_on_worker<W: WorkerTransport + ?Sized>(
             &turn_spans,
             KvPrefillDisposition::AppendIntraTurnKv,
         )?;
+        let tool_obs_bank =
+            bank_policy.resolve(CartridgeBank::tool_observation(prior_is_ok));
         guard.worker.prefill(
             tool_obs_bank,
             PenOwner::HarnessPen,
